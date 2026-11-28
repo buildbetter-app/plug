@@ -8,6 +8,29 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
+func TestLegacyBeadsRestoreAddsImplicitFieldsWithoutMutatingSnapshot(t *testing.T) {
+	doc := DefaultDocument()
+	doc.Types["gate"] = Type{Name: "Gate", Workflow: "issue", Fields: map[string]Field{"title": {Type: "string"}}}
+	snapshot, problems := Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	original := snapshot.Effective("")
+	legacy := original.LegacyBeadsRestore()
+	if _, declared := original.document.Types["gate"].Fields["priority"]; declared {
+		t.Fatal("current snapshot unexpectedly declared legacy priority on gate")
+	}
+	if _, declared := legacy.document.Types["gate"].Fields["priority"]; !declared {
+		t.Fatal("legacy view omitted implicit priority field")
+	}
+	if _, declared := legacy.document.Types["gate"].Fields["template"]; !declared {
+		t.Fatal("legacy view omitted implicit template field")
+	}
+	if _, declared := original.document.Types["gate"].Fields["template"]; declared {
+		t.Fatal("legacy view mutated the source snapshot")
+	}
+}
+
 func TestEachFixedGuardRequiresItsObservation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

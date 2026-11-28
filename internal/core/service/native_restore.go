@@ -58,6 +58,9 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			}
 			if err == nil {
 				effective := resolve(doc.Project)
+				if sourceID == "ontology/beads-import" {
+					effective = effective.LegacyBeadsRestore()
+				}
 				state := state(doc)
 				// A native image may contain a bead already in any valid
 				// lifecycle status. Validate the final image with the ordinary

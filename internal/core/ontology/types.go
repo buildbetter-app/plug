@@ -3,7 +3,11 @@
 // and recheck graph facts in the write transaction.
 package ontology
 
-import "github.com/buildbetter-app/plugs/internal/core/model"
+import (
+	"encoding/json"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+)
 
 type Category string
 
@@ -181,6 +185,34 @@ type Effective struct {
 	document Document
 	degraded map[string]bool
 }
+
+// LegacyBeadsRestore returns a validation-only view for pre-migration Beads
+// images. Before typed ontology fields, every bead type implicitly accepted
+// the D25 priority and template values. Keep that decoder compatibility in a
+// detached document so the admitted ontology bytes and derived digest remain
+// unchanged. Post-migration writes continue to use the original declarations.
+func (e Effective) LegacyBeadsRestore() Effective {
+	doc, err := cloneDocument(e.document)
+	if err != nil {
+		return e
+	}
+	for name, typ := range doc.Types {
+		if typ.Fields == nil {
+			typ.Fields = map[string]Field{}
+		}
+		if _, declared := typ.Fields["priority"]; !declared {
+			typ.Fields["priority"] = Field{Type: "integer", Default: json.Number("2"), Minimum: legacyInt64ptr(0), Maximum: legacyInt64ptr(4)}
+		}
+		if _, declared := typ.Fields["template"]; !declared {
+			typ.Fields["template"] = Field{Type: "boolean", Default: false}
+		}
+		doc.Types[name] = typ
+	}
+	e.document = doc
+	return e
+}
+
+func legacyInt64ptr(value int64) *int64 { return &value }
 
 type Snapshot struct {
 	base     Effective
