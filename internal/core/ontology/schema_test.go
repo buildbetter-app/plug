@@ -62,6 +62,32 @@ func TestSchemaMatchesTypedFieldsAndTargetRequirements(t *testing.T) {
 	}
 }
 
+func TestLegacyDefaultDocumentKeepsPreMigrationFieldShape(t *testing.T) {
+	current := DefaultDocument()
+	legacy := LegacyDefaultDocument()
+
+	issue := current.Types["issue"]
+	if _, ok := issue.Fields["priority"]; !ok {
+		t.Fatal("current default ontology lost the typed priority field")
+	}
+	if _, ok := issue.Fields["template"]; !ok {
+		t.Fatal("current default ontology lost the typed template field")
+	}
+	legacyIssue := legacy.Types["issue"]
+	if _, ok := legacyIssue.Fields["priority"]; ok {
+		t.Fatal("legacy default ontology declares post-migration priority")
+	}
+	if _, ok := legacyIssue.Fields["template"]; ok {
+		t.Fatal("legacy default ontology declares post-migration template")
+	}
+	if !reflect.DeepEqual(legacyIssue.Fields, map[string]Field{
+		"title": {Type: "string"}, "description": {Type: "string"},
+		"labels": {Type: "strings"}, "blocked": {Type: "boolean"},
+	}) {
+		t.Fatalf("legacy issue fields changed: %#v", legacyIssue.Fields)
+	}
+}
+
 func TestCompilationPlanDigestStabilityAndBinding(t *testing.T) {
 	base := DefaultDocument()
 	left := map[string]Document{"b": {Types: map[string]Type{"issue": {Name: "B", Workflow: "issue"}}}, "a": {}}

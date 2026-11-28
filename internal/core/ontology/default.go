@@ -44,6 +44,23 @@ func DefaultDocument() Document {
 	}
 }
 
+// LegacyDefaultDocument returns the built-in ontology image used by restores
+// from before the projects-as-nodes migration.  The live pre-migration image
+// did not declare priority or template as typed fields, so changing those
+// declarations would change its derived ontology bytes and digest.  Keep this
+// helper separate from DefaultDocument so new writes and post-migration
+// callers receive the current declarations while historical restores retain
+// their exact bytes.
+func LegacyDefaultDocument() Document {
+	doc := DefaultDocument()
+	if issue, ok := doc.Types["issue"]; ok {
+		delete(issue.Fields, "priority")
+		delete(issue.Fields, "template")
+		doc.Types["issue"] = issue
+	}
+	return doc
+}
+
 func Default() Effective {
 	snapshot, problems := Compile(DefaultDocument(), nil, nil)
 	if len(problems) != 0 {
