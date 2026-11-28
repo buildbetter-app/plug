@@ -28,6 +28,7 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 	base := ontology.Default()
 	resolve := func(string) ontology.Effective { return base }
 	var sourceID string
+	legacyBeadsSource := false
 	for _, record := range records {
 		if record.Kind != "ontology" {
 			continue
@@ -45,6 +46,7 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			return nativeRestoreRecordError(record, fmt.Errorf("ontology source does not compile: %s", problems[0].Message))
 		}
 		resolve = snapshot.Effective
+		legacyBeadsSource = record.Ref.ID == "ontology/beads-import" && source.MigrationRevision == nil
 	}
 
 	for _, record := range records {
@@ -58,7 +60,7 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			}
 			if err == nil {
 				effective := resolve(doc.Project)
-				if sourceID == "ontology/beads-import" {
+				if legacyBeadsSource {
 					effective = effective.LegacyBeadsRestore()
 				}
 				state := state(doc)

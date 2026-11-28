@@ -133,6 +133,22 @@ func TestDecodeOntologySourceRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDecodeOntologySourcePreservesMigrationRevisionMarker(t *testing.T) {
+	revision := model.Natural64(42)
+	source := OntologySource{Base: ontology.DefaultDocument(), MigrationRevision: &revision}
+	body, err := MarshalOntologySource(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeOntologySource(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.MigrationRevision == nil || decoded.MigrationRevision.String() != "42" {
+		t.Fatalf("migration revision marker lost: %+v", decoded.MigrationRevision)
+	}
+}
+
 func TestDecodeOntologySourceRejectsAmbiguousAndUnsupportedBodies(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw string

@@ -19,9 +19,10 @@ import (
 // plugin or transport resource schema. The digest is always computed from the
 // decoded documents and is never accepted from the stored body.
 type OntologySource struct {
-	Base     ontology.Document            `json:"base"`
-	Overlays map[string]ontology.Document `json:"overlays,omitempty"`
-	Plugins  ontology.PluginCatalog       `json:"plugins,omitempty"`
+	Base              ontology.Document            `json:"base"`
+	Overlays          map[string]ontology.Document `json:"overlays,omitempty"`
+	Plugins           ontology.PluginCatalog       `json:"plugins,omitempty"`
+	MigrationRevision *model.Revision              `json:"migrationRevision,omitempty"`
 }
 
 // OntologySourceLocator selects the protected source record for a bead's
@@ -213,7 +214,7 @@ func DecodeOntologySource(raw []byte) (OntologySource, error) {
 		return OntologySource{Base: base}, nil
 	}
 	for key := range object {
-		if key != "base" && key != "overlays" && key != "plugins" {
+		if key != "base" && key != "overlays" && key != "plugins" && key != "migrationRevision" {
 			return OntologySource{}, fmt.Errorf("unknown source member %q", key)
 		}
 	}
@@ -230,6 +231,17 @@ func DecodeOntologySource(raw []byte) (OntologySource, error) {
 		return OntologySource{}, err
 	}
 	source := OntologySource{Base: base}
+	if revisionValue, present := object["migrationRevision"]; present {
+		data, err := json.Marshal(revisionValue)
+		if err != nil {
+			return OntologySource{}, err
+		}
+		var revision model.Revision
+		if err := json.Unmarshal(data, &revision); err != nil || revision.IsZero() {
+			return OntologySource{}, fmt.Errorf("migrationRevision must be a positive integer")
+		}
+		source.MigrationRevision = &revision
+	}
 	if overlaysValue, present := object["overlays"]; present {
 		overlays, ok := overlaysValue.(map[string]any)
 		if !ok {
