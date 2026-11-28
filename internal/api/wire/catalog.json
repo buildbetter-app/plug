@@ -15854,6 +15854,14 @@
             "required": true
           },
           {
+            "name": "properties",
+            "required": false,
+            "schema": {
+              "type": "object",
+              "additionalProperties": {}
+            }
+          },
+          {
             "name": "targetKind",
             "required": false,
             "schema": {
