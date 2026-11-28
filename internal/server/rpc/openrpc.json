@@ -692,11 +692,6 @@
             "additionalProperties": {},
             "description": "Ontology-declared typed edge properties. Omitted properties preserve legacy link bytes."
           },
-          "properties": {
-            "type": "object",
-            "additionalProperties": {},
-            "description": "Ontology-declared typed edge properties. Omitted properties preserve legacy link bytes."
-          },
           "targetKind": {
             "$ref": "#/components/schemas/LinkTargetKind"
           }
@@ -4463,10 +4458,6 @@
             "type": "object",
             "additionalProperties": {}
           },
-          "properties": {
-            "type": "object",
-            "additionalProperties": {}
-          },
           "metadata": {
             "type": "object",
             "additionalProperties": true
@@ -4491,10 +4482,6 @@
           "kind": {
             "type": "string",
             "minLength": 1
-          },
-          "properties": {
-            "type": "object",
-            "additionalProperties": {}
           },
           "properties": {
             "type": "object",

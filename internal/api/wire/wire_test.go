@@ -22,7 +22,11 @@ func TestBoundedCatalogParity(t *testing.T) {
 	if got := len(c.ErrorCatalog()); got != 63 {
 		t.Fatalf("error inventory = %d", got)
 	}
+<<<<<<< HEAD
 	if digest(catalogJSON) != "5c43a1a6c4c5cde207140b4f2ca61e6faf184437d9a169dbf89958ef09a37554" {
+=======
+	if digest(catalogJSON) != "377cbbb98ae717781f7b64441e3a05006bdaa640185b9ae360baf535e58d23b0" {
+>>>>>>> 73f3d5959 (test(api): pin updated wire catalog snapshot)
 		t.Fatal("bounded source snapshot changed; reconcile approved contract")
 	}
 	// These changes affect one of two independent descriptor representations.
