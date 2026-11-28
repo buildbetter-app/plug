@@ -124,6 +124,8 @@ type Field struct {
 	Values   []string `json:"values,omitempty"`
 	Required bool     `json:"required,omitempty"`
 	Default  any      `json:"default,omitempty"`
+	Minimum  *int64   `json:"minimum,omitempty"`
+	Maximum  *int64   `json:"maximum,omitempty"`
 	Owner    string   `json:"owner,omitempty"` // installed mutator identity
 }
 

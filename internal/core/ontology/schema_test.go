@@ -135,3 +135,27 @@ func TestOptionalSlotsUseCategoryAndOutcome(t *testing.T) {
 		}
 	}
 }
+
+func TestPriorityAndTemplateAreOptionalTypeFields(t *testing.T) {
+	doc := DefaultDocument()
+	issue := doc.Types["issue"]
+	issue.Fields["priority"] = Field{Type: "integer", Default: 5, Minimum: int64ptr(1), Maximum: int64ptr(9)}
+	delete(issue.Fields, "template")
+	doc.Types["issue"] = issue
+	e := compileForTest(t, doc, nil)
+
+	state, violations := Defaults(e, BeadState{Type: "issue"})
+	if len(violations) != 0 || state.Fields["priority"] != json.Number("5") {
+		t.Fatalf("declared priority default not applied: state=%+v violations=%v", state, violations)
+	}
+	if _, present := state.Fields["template"]; present {
+		t.Fatal("undeclared template field was synthesized")
+	}
+	if value, violations := e.Priority(state); len(violations) != 0 || value != 5 {
+		t.Fatalf("declared priority was not read: value=%d violations=%v", value, violations)
+	}
+	state.Fields["priority"] = 10
+	if _, violations := e.Priority(state); len(violations) == 0 {
+		t.Fatal("priority outside declared bounds was accepted")
+	}
+}

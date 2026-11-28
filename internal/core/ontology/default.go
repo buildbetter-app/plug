@@ -1,5 +1,7 @@
 package ontology
 
+import "encoding/json"
+
 // GateType identifies a gate installed by the host's ontology catalog.
 // Await fields do not select or install a type.
 const GateType = "gate"
@@ -35,6 +37,8 @@ func DefaultDocument() Document {
 			"issue": {Name: "Issue", Workflow: "issue", Fields: map[string]Field{
 				"title": {Type: "string"}, "description": {Type: "string"},
 				"labels": {Type: "strings"}, "blocked": {Type: "boolean"},
+				"priority": {Type: "integer", Default: json.Number("2"), Minimum: int64ptr(0), Maximum: int64ptr(4)},
+				"template": {Type: "boolean", Default: false},
 			}},
 		},
 	}
@@ -57,3 +61,5 @@ func (e Effective) InitialStatus(typ string) (string, bool) {
 	w, ok := e.document.Workflows[t.Workflow]
 	return w.Initial, ok && !w.Archived
 }
+
+func int64ptr(value int64) *int64 { return &value }

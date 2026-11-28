@@ -25,8 +25,6 @@ func (e Effective) Schema(typ, status string) (map[string]any, []Violation) {
 	}
 	sort.Strings(statuses)
 	properties := map[string]any{}
-	properties["priority"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 4, "default": DefaultPriority}
-	properties["template"] = map[string]any{"type": "boolean", "default": false}
 	for name, property := range awaitMemberSchemas() {
 		properties[name] = property
 	}
@@ -46,6 +44,12 @@ func (e Effective) Schema(typ, status string) (map[string]any, []Violation) {
 		}
 		if field.Default != nil && field.Owner == "" {
 			property["default"] = field.Default
+		}
+		if field.Minimum != nil {
+			property["minimum"] = *field.Minimum
+		}
+		if field.Maximum != nil {
+			property["maximum"] = *field.Maximum
 		}
 		if field.Owner != "" {
 			property["readOnly"] = true
