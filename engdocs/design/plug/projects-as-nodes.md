@@ -508,7 +508,8 @@ changeset digest.
    `name` value, refusing a missing name or conflicting explicit name. The
    default rule refuses unresolved projectless scopeable items unless the plan
    supplies an archive or assignment action.
-5. Certify endpoint indexes, declared indexes and any declared closure.
+5. Verify the installed provider mapping and checkpoint identity as described
+   below. Certify endpoint indexes, declared indexes and any declared closure.
    Compare counts and replay from before and after `R` on the rehearsal copy.
 6. Complete the slice 9 consumer switch in the same window. Reopen service
    after index, replay, authorization, claim and consumer readbacks pass.
@@ -543,13 +544,118 @@ rehearsal. Nikhil’s go through the coordinator is required for a live switch.
 | Previous assumption | Revised contract |
 | --- | --- |
 | Both project and scope selectors resolve at once | The live legacy contract serves through `R-1`. At `R`, removed syntax produces a typed replacement error. |
-| A display name identifies a grant, default, overlay or cursor | Current paths resolve typed node IDs. The migration map is confined to legacy history and consumer configuration. |
+| A display name identifies a grant, default, overlay or cursor | Current paths resolve typed node IDs. The sealed import and migration maps bind source correspondence, historical lookups and consumer configuration. |
 | One edge kind or property name implies membership or a home | The relation, property predicate, cardinality and overlay rule are all compiled declarations. |
 | Storage needs a dedicated home lookup | All relations use endpoint indexes. Declared property and field indexes use the same optional index mechanism. |
 | Migration, import and authorization can fill in default names | The sealed migration/import plan and authorization bindings supply typed relations and targets. |
 
 The `title` spelling on Beads-imported node types remains a display-field
 compatibility rule. Priority and `template` placement are still open.
+
+## Installed Beads workflow checkpoint
+
+**Keep the installed checkpoint at `R`.** In namespace
+`plugin/workflow/default/durable`, the `workflow/state` value contains
+mutable runs, items, receipts and audit alongside an immutable source member
+with schema `workflow/source-state/1`. The migration changes the authority for
+scope membership. At `R`, preserve the checkpoint bytes, generation and
+original import receipt. Subsequent workflow writes can advance the generation.
+Even a store with zero active workflow items can still have source routes,
+receipts and physical records needed for recovery. [Provider state](../../../plugins/workflow/workflow.go) · [Source schema](../../../plugins/workflow/source_restore.go)
+
+| Data at `R` | Authority after cutover |
+| --- | --- |
+| Scope of a durable imported bead | The ordinary node and its ontology-declared membership edges. Later moves and archives take effect at the current core head. |
+| Scope of a present provider item | The graph names the existing provider-backed item by its typed target ref and attaches membership edges to that identity. The workflow provider still owns its body, run, claims and lifecycle. This creates no duplicate ordinary bead. Publish creation or retirement of its membership together with the provider mutation in one transaction. |
+| Source routes, raw records and origins | Keep the admitted physical keys (source project, plane and source ID), active and durable target IDs, origin digest and raw bytes. The sealed import or migration plan binds the source partition to its admitted typed scope. Route correspondence is provider data. A historical or terminal route alone creates no live node or membership edge. |
+| Operational routing and close guards | A rebuildable, immutable in-memory projection contains only the route candidates and guard inputs needed by a verified provider binding. Current graph membership, ontology and authorization are evaluated on each request. |
+
+The migration receipt pins the graph head, provider binding, namespace
+generation and checkpoint identity used to build the mapping. At publication,
+recheck those pins and publish the mapping, edges and migration marker
+together. Reject stale, missing or ambiguous bindings before publishing `R`. A typed scope and a source ID
+may address an imported item through that sealed correspondence. If the
+active candidate is present, including a closed item still in its run, check
+its current membership and authorization. A denial ends the lookup. Only
+absence selects the declared durable fallback, which gets its own current
+checks. A known alias with no remaining target stays absent. A move never
+gives its former scope access through an old alias. Legacy project values in
+provider items, owner tuples and receipt keys remain private codec inputs.
+Use the sealed binding to match retained pre-`R` receipts under their original
+principal, request hash, namespace and incarnation rules. [Route resolution](../../../plugins/workflow/source_projection.go)
+
+### Ordinary write path
+
+The measured logical image was **38,622,085 bytes**. One baseline ordinary
+`bead.close` decoded it four times at 255–331 ms each. Candidate `c1270996`
+shares a read-only decode within one staged close. Four scratch closes then
+committed in 1.43–1.56 s. In separate component probes the 281 ms median was
+a *partial* routing/guard JSON scan. A full typed decode plus guard took
+374 ms median. Reading the SQLite head and generation alone took 0.117 ms
+median. These measurements describe the scratch copy. Cross-request latency
+is still unmeasured. [Close receipt](/tmp/plug-swarm/control/close-budget-READY.md) · [Component measurements](/tmp/plug-swarm/reports/close-budget/FOLLOWUP.md)
+
+1. Start with named ordinary `bead.close`. In one pinned driver read, obtain
+   the **fresh core head and namespace generation**. Within the verified
+   runtime binding and lease, key one bounded entry by store ID, incarnation,
+   namespace and generation. Validate on every driver that replacing an image
+   advances generation or changes incarnation. Where a same-generation
+   replacement is possible, add a persisted image identity to both lookup
+   and publication checks before enabling reuse.
+2. Populate on verified startup or a miss from the matching, validated image.
+   Bound entries by bytes and item count. Retain active/durable candidates,
+   presence, owners, status, typed and legacy parents, blocker relations and
+   `waits-for` metadata. Keep the admitted source IDs in this provider
+   projection. Resolve typed membership and any changed topology against the
+   same pinned core head, including the compiled ontology and current
+   authorization facts. Core-only advances can reuse the provider entry.
+   Recompute permission, workflow guards and final child facts for each attempt. Cache hits perform zero checkpoint payload reads, envelope
+   scans, hashes or full decodes across preparation **and publication**.
+3. Fence publication on the observed core head and namespace generation
+   under the current lease. SQLite must compare generation in its immediate
+   write transaction without loading the payload. Preserve the absent-key
+   check. PostgreSQL already locks the key and selects generation alone. A
+   conflict discards the attempt and obtains fresh inputs within the existing
+   deadline. A guard-only close has no checkpoint mutation. [SQLite guard](../../../internal/storage/sqlite/checkpoint_guard.go) · [PostgreSQL guard](../../../internal/storage/postgres/checkpoint_guard.go)
+4. Active-target writes and mixed batches use ordered staging. Each operation
+   sees preceding edits and each successful staged write invalidates its
+   earlier observations. Provider-only mutations keep their lease, head and
+   generation compare-and-swap. Publish changed workflow and graph state
+   together where both participate. On lease rebind, restore or shutdown, discard
+   the cache. On a miss, unsupported path or exceeded cache limit, use the
+   bounded validated path. An invalid authoritative checkpoint produces a
+   refusal. Extend the fast path to another ordinary write only after proving
+   it has all the inputs that write needs.
+
+### Recovery and acceptance
+
+Forward import and Plug-native recovery retain the verified import receipt,
+immutable origin binding and matching provider checkpoint. On restart verify
+the binding and source-origin digest against the admitted archive, including
+after the live workflow generation advances. Check the initial image digest
+when validating the initial generation. Extract the provenance verifier now
+called through `InspectSourceReverseImageContext` before retiring reverse
+execution. A native backup or post-`R` replay needs the matching provider
+state and typed mapping at its recovery boundary. The core changeset log alone
+cannot reconstruct independently advanced workflow state. Rebuild and verify
+the projection from the restored checkpoint. [Forward recovery](../../../internal/integration/converterroundtrip/source_planes_recovery.go)
+
+**Completion contract.** On a disposable copy, named ordinary closes must
+return the expected outcome within the two-second RPC budget under recorded
+representative load. Require zero checkpoint payload reads and full decodes
+on warm hits, with the same authorized outcomes and publication fences as
+the validated full path. On the exact candidate, compare committed graph
+state, checkpoint generation and idempotent replay as well as RPC results.
+Measure cold startup, warm ordinary closes, the first close after a generation
+change, and publication. Instrument payload bytes
+read and decode counts. Report warm p95 against the proposed one-second
+target. Exercise active/durable collisions and missing aliases, an active
+child or blocker changing before
+publication, a core-only membership move, an ordered mixed batch, lease
+rebind and native restore into a new incarnation. A refusal must publish
+neither graph nor provider changes. If misses still exhaust the budget,
+measure a small persisted projection with coverage advanced atomically with
+the checkpoint before proposing a format change.
 
 ## Beads import and retired reverse path
 
@@ -588,7 +694,8 @@ live server working until the migration boundary.
    final-image validation. Exercise direct reads on disposable migrated stores.
 3. **Migration planner and replay.** Add the source scan, project-node and
    edge plan, migration changeset, dual decoder, idempotency digest, and shadow
-   rehearsal harness.
+   rehearsal harness. Include provider-backed membership and the admitted
+   source-to-scope mapping in the sealed plan and restart readback.
 4. **Allocator separation.** Add the global default prefix, trusted
    `PrefixResolver`, decision binding, allocator locks, and replay use of the
    recorded decision.
@@ -597,14 +704,15 @@ live server working until the migration boundary.
    relation bindings. Existing team permissions bind to the migrated node IDs.
 6. **Core reads and writes.** Convert ready, list, history, claim, blocked,
    cycles, gates, brief, compact, and workflow joins to generic scope
-   selection. Add cursor commitments, scope budgets, and claim rechecks.
+   selection. Add cursor commitments, scope budgets and claim rechecks.
+   Qualify the generation-pinned ordinary-close path and publication fence.
 7. **Views, events, transports, and UI.** Update view and watch dependencies,
    event projections, HTTP/WebSocket/stdio/MCP adapters, CLI selectors, and
    typed scope results. Stage all client changes for activation in slice 9.
    Exercise them together against the rehearsal server.
 8. **Beads import restriction.** Gate forward import on `beads-import`, verify
-   scope-node and edge provenance, and remove reverse execution paths from the
-   supported surface.
+   provenance and typed routing on cold recovery, and separate the forward
+   provenance verifier from reverse execution before slice 10.
 9. **Measured cutover.** After rehearsal and Nikhil's go, root quiesces
    writers, publishes `R` and switches the server contract. In that same
    maintenance window root switches the **plug-ledger skill**,
@@ -614,7 +722,8 @@ live server working until the migration boundary.
    from the sealed plan before the window. Verify one normal scoped call
    through each consumer, including coordinator confirmation for BuildBetter,
    and both removed-form errors before reopening traffic. Compare ready, list,
-   claim, view and event readbacks against the rehearsed expectations.
+   claim, view, event and installed-workflow readbacks against the rehearsed
+   expectations, including a cold restart and a warm ordinary close.
 10. **Reverse retirement cleanup.** Remove dead reverse code and
     `rollback_window` configuration only after the exact-head dependency and
     caller census shows no supported path remains.
@@ -656,6 +765,9 @@ receipts.
   byte-identical legacy history and equivalent current projections.
 - The benchmark receipt contains the full matrix and literal pass or fail
   results for the `<50 ms` page and `<250 ms` grouped-count targets.
+- The installed-checkpoint gate above covers origin verification, typed
+  routing, ordered guards, publication fences and measured end-to-end close
+  latency. Retain exact RPC timings and zero warm-hit payload/decode counts.
 - The Beads importer rejects a non-`beads-import` destination and the retired
   reverse surfaces have no supported call path.
 - The live rehearsal receipt contains exact source and output hashes, measured
