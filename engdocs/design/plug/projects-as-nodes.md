@@ -249,10 +249,30 @@ node core. The default ontology declares them on issue-like types as follows.
 
 The migration maps each legacy value into the declared field and applies the
 explicit compatibility defaults when a value was absent. The ontology digest
-records the field declarations. Ready, ordering, template guards, filters and
-indexes read the compiled field definitions for the node type, so another type
-may omit either field or define a different enum, range or default. A missing
-field is never silently treated as a fixed D25 property.
+records the field declarations. Behavior that depends on these fields is also
+an ontology declaration. A default issue-like type may declare this workflow
+shape.
+
+```json
+{
+  "ready_order": [
+    {"field": "fields.priority", "direction": "asc"},
+    {"field": "createdAt", "direction": "asc"},
+    {"field": "id", "direction": "asc"}
+  ],
+  "guards": [
+    {"kind": "field_equals", "field": "fields.template", "value": false}
+  ]
+}
+```
+
+The compiler validates every sort path and guard field against the type's
+schema. Ready and claim use the declared ordered list. If a type or workflow
+declares no ordering, the generic fallback is `createdAt` then `id`. If it
+declares no template guard, no template behavior is applied. Core code does
+not recognize the names `priority` or `template`; the default ontology chooses
+those field paths and any other ontology may choose different fields or omit
+them.
 
 ## Generic scope edge
 
@@ -372,8 +392,9 @@ plug:///payments
 
 The path value is one percent-encoded segment. Resolution authenticates the
 authority against the selected ledger, rejects dot segments, encoded slashes,
-empty values and noncanonical casing, then tries the exact ID namespace before
-the current slug namespace. A reference is unambiguous because the store
+empty values and noncanonical authority or slug casing, then tries the exact ID
+namespace before the current slug namespace. ID matching preserves the prefix
+case chosen by its allocator policy. A reference is unambiguous because the store
 rejects every ID equal to any current or historical slug and every slug equal
 to any current or historical ID. An optional `rev` is a non-negative decimal
 revision and selects the retained node image at that revision after the caller
@@ -412,9 +433,11 @@ type PrefixDecision struct {
 }
 ```
 
-`ResolvePrefix` runs after the request and ontology have produced a typed create
-proposal, and before top-level ID minting, collision checks, and allocator
-locking. It sees the item type, proposed fields, canonical scope set, principal,
+A non-empty prefix matches `[A-Za-z][A-Za-z0-9-]{0,31}-`, contains no URI
+separator or whitespace, and preserves its case. The nil global prefix is the
+only prefix-less decision. `ResolvePrefix` runs after the request and ontology
+have produced a typed create proposal, and before top-level ID minting,
+collision checks, and allocator locking. It sees the item type, proposed fields, canonical scope set, principal,
 workflow, and ontology digest. It cannot inspect or modify a generated ID.
 
 Only trusted mode-1 composition or a host-approved creation hook may implement
@@ -656,6 +679,7 @@ rehearsal. Nikhil’s go through the coordinator is required for a live switch.
 | A display name identifies a grant, default, overlay or cursor | Current paths resolve typed node IDs. The sealed import and migration maps bind source correspondence, historical lookups and consumer configuration. |
 | One edge kind or property name implies membership or a home | The relation, property predicate, cardinality and overlay rule are all compiled declarations. |
 | Storage needs a dedicated home lookup | All relations use endpoint indexes. Declared property and field indexes use the same optional index mechanism. |
+| Core code can infer ticket or project prefixes and slugs | The shipped default plugin owns abbreviation, prefix and slug derivation through trusted hooks. Other ontologies use the same seams without project-name branches. |
 | Migration, import and authorization can fill in default names | The sealed migration/import plan and authorization bindings supply typed relations and targets. |
 
 The `title` spelling on Beads-imported node types remains a display-field
@@ -798,7 +822,8 @@ live server working until the migration boundary.
    property schemas, scope membership validation, typed selector, OpenRPC
    spelling, declared generic property indexes, nullable slugs, and the ID/slug
    reference union. Add the optional priority/template fields to the default
-   issue-like declarations and keep pre-`R` D25 decoding intact. Start this slice
+   issue-like declarations, generic per-type ready ordering and field guards,
+   and keep pre-`R` D25 decoding intact. Start this slice
    in parallel with slice 2.
 2. **Additive graph and storage model.** Implement declared edge kinds and
    properties, generic endpoint indexes, opt-in field/property indexes and
@@ -807,7 +832,7 @@ live server working until the migration boundary.
    edge plan, migration changeset, dual decoder, idempotency digest, and shadow
    rehearsal harness. Include provider-backed membership and the admitted
    source-to-scope mapping in the sealed plan and restart readback.
-4. **Allocator separation.** Add the global default prefix, trusted
+4. **Allocator separation.** Add the nil global default allocator, trusted
    `PrefixResolver`, decision binding, allocator locks, and replay use of the
    recorded decision.
 5. **Ontology overlays and authorization.** Generalize effective ontology,
@@ -829,7 +854,16 @@ live server working until the migration boundary.
    maintenance window root switches the **plug-ledger skill**,
    **`~/.agents/AGENTS.md`**, **`plug-list.py`**, **plug-console** and
    **BuildBetter agents via their coordinator**, plus any additional callers
-   found in the consumer inventory. Stage their per-environment typed IDs
+   found in the consumer inventory. The Plug console owner is agent
+   `1d306c3d`. Its `plug-console.service` at `/home/dev/plug-console` on port
+   `7790` must switch `server.hello`, `view.run`, `history.query`,
+   `history.get`, `bead.blocked`, `bead.get`, `ontology.get` and `presence.list`
+   from `project`/`_meta.project` to the typed scope selector. Its project
+   discovery must use the typed project-node list instead of server defaults,
+   ontology overlays, Paseo workspace names or per-name `view.run` probes.
+   Notify that owner when the typed scope API merges and again before the live
+   cutover. `presence.list` takes a `project` parameter today and must move to
+   the typed scope selector in the same window. Stage their per-environment typed IDs
    from the sealed plan before the window. Verify one normal scoped call
    through each consumer, including coordinator confirmation for BuildBetter,
    and both removed-form errors before reopening traffic. Compare ready, list,
@@ -866,13 +900,21 @@ receipts.
   history, archived edges, final-image cardinality, generic source/target
   indexes, declared property indexes, closure revision, historical predicates,
   and claim lock/recheck.
-- Prefix tests prove the hook runs before minting, its decision is bound into
-  the changeset, replay does not invoke a changed hook, and existing IDs are
-  unchanged.
-- Priority and `template` are present as optional per-type fields on the
-  default issue-like declarations. Migration tests prove P0-P4 and boolean
-  values, explicit defaults, type-aware ready/order/template behavior, and
-  rejection when a type omits a field.
+- Prefix and allocator tests prove the nil global default uses lowercase
+  base36 monotonic IDs at minimum width ten, grows width at the boundary,
+  advances on ID/slug/tombstone collision, and preserves existing IDs. They
+  also prove the plugin's `prj-` project prefix and abbreviation-derived ticket
+  prefixes run before minting, bind the decision into the changeset, and are
+  replayed without invoking a changed hook.
+- Slug and URI tests cover the 64-byte grammar, canonicalization, global
+  ID/slug uniqueness, deterministic collision suffixes, mutable slug tombstones,
+  historical versus current retired-slug behavior, flat DNS and empty-authority
+  forms, percent decoding, optional `rev`, exact-ID-then-slug resolution and
+  canonical ID links. Cursors and grants remain ID-bound in every case.
+- The default issue-like declarations bind `fields.priority` into ready/claim
+  order and `fields.template` into the field guard. Tests prove another type
+  can omit both, uses the generic `createdAt`/`id` fallback, and receives no
+  priority or template behavior from core code.
 - Migration tests replay from before `R`, exactly at `R`, and after `R`, with
   byte-identical legacy history and equivalent current projections.
 - The benchmark receipt contains the full matrix and literal pass or fail
