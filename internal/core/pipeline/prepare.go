@@ -546,6 +546,16 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				if op.Kind == model.OpUnlink && found < 0 && conflictingKind != "" {
 					return nil, failure("not_found", "link of the requested kind does not exist")
 				}
+				var properties model.LinkProperties
+				if op.Link.Properties != nil {
+					if op.Kind != model.OpLink {
+						return nil, failure("invalid_params", "properties are only valid on a link")
+					}
+					if err := model.ValidateLinkProperties(op.Link.Properties); err != nil {
+						return nil, failure("invalid_params", err.Error())
+					}
+					properties = op.Link.Properties.Clone()
+				}
 				var metadata *model.LinkMetadata
 				if op.Link.Metadata != nil {
 					if op.Kind != model.OpLink {
@@ -566,7 +576,13 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 							current.doc.ParentMetadata = &value
 						}
 					} else if found < 0 {
-						current.doc.Links = append(current.doc.Links, Link{To: to, Kind: kind, Metadata: metadata, TargetKind: targetKind})
+						current.doc.Links = append(current.doc.Links, Link{To: to, Kind: kind, Properties: properties, Metadata: metadata, TargetKind: targetKind})
+					} else if properties != nil {
+						current.doc.Links[found].Properties = properties.Clone()
+						if metadata != nil {
+							value := metadata.Retaining(current.doc.Links[found].Metadata)
+							current.doc.Links[found].Metadata = &value
+						}
 					} else if metadata != nil {
 						// Omission preserves the stored predicate. An explicit
 						// replacement participates in ordinary final-image CAS,
