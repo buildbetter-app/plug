@@ -900,9 +900,12 @@ receipts.
   history, archived edges, final-image cardinality, generic source/target
   indexes, declared property indexes, closure revision, historical predicates,
   and claim lock/recheck.
-- Prefix tests prove the hook runs before minting, its decision is bound into
-  the changeset, replay does not invoke a changed hook, and existing IDs are
-  unchanged.
+- Prefix and allocator tests prove the nil global default uses lowercase
+  base36 monotonic IDs at minimum width ten, grows width at the boundary,
+  advances on ID/slug/tombstone collision, and preserves existing IDs. They
+  also prove the plugin's `prj-` project prefix and abbreviation-derived ticket
+  prefixes run before minting, bind the decision into the changeset, and are
+  replayed without invoking a changed hook.
 - Slug and URI tests cover the 64-byte grammar, canonicalization, global
   ID/slug uniqueness, deterministic collision suffixes, mutable slug tombstones,
   historical versus current retired-slug behavior, flat DNS and empty-authority
