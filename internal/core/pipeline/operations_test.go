@@ -85,6 +85,35 @@ func TestConditionalLinksAreAtomicGuardedAndDoNotWriteEndpoints(t *testing.T) {
 	}
 }
 
+func TestLinkPropertyChangesAppearInHistoryPaths(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create("source"), create("target")}}, meta(41))
+	source, target := seed.Results[0].Ref, seed.Results[1].Ref
+	op := link(source, target, "relates-to")
+	op.Link.Properties = model.LinkProperties{"home": json.RawMessage("true")}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(42))
+	log, err := h.read(t).Changesets(context.Background(), nil, 10)
+	if err != nil || len(log) != 2 {
+		t.Fatalf("changesets=%+v err=%v", log, err)
+	}
+	want := []string{"/links", "/links/relates-to/" + target.ID, "/links/relates-to/" + target.ID + "/properties/home"}
+	sort.Strings(want)
+	if got := log[1].Changes[0].ChangedPaths; !reflect.DeepEqual(got, want) {
+		t.Fatalf("link property paths=%v want=%v", got, want)
+	}
+	op.Kind = model.OpUnlink
+	op.Link.Properties = nil
+	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(43))
+	log, err = h.read(t).Changesets(context.Background(), nil, 10)
+	if err != nil || len(log) != 3 {
+		t.Fatalf("unlink changesets=%+v err=%v", log, err)
+	}
+	if got := log[2].Changes[0].ChangedPaths; !reflect.DeepEqual(got, want) {
+		t.Fatalf("unlink property paths=%v want=%v", got, want)
+	}
+}
+
 func TestDependencyEndpointIdentityRefusesRetypeAndWrongKindUnlink(t *testing.T) {
 	h := setup(t)
 	w := h.writer()

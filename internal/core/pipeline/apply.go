@@ -813,6 +813,16 @@ func (p *prepared) changeRecords() []model.ChangeRecord {
 
 func changedPath(path string) string {
 	escape := func(part string) string { return strings.ReplaceAll(strings.ReplaceAll(part, "~", "~0"), "/", "~1") }
+	if name, ok := strings.CutPrefix(path, "links."); ok {
+		parts := strings.Split(name, ".")
+		if len(parts) >= 2 {
+			result := "/links/" + escape(parts[0]) + "/" + escape(parts[1])
+			if len(parts) >= 4 && parts[2] == "properties" {
+				result += "/properties/" + escape(strings.Join(parts[3:], "."))
+			}
+			return result
+		}
+	}
 	if name, ok := strings.CutPrefix(path, "fields."); ok {
 		return "/fields/" + escape(name)
 	}
