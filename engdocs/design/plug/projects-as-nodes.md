@@ -12,7 +12,7 @@ IDs remain immutable.
 | | Before migration revision `R` | From `R` (slice 9) |
 | --- | --- | --- |
 | Membership authority | The stored `body.project` string | Edges interpreted under the pinned ontology |
-| RPC and CLI | Today's public API, including `_meta.project` and `--project` | `_meta.scope: {"type":…, "id":…}` and `--scope <type>/<id>` |
+| RPC and CLI | Today's public API, including `_meta.project` and `--project` | Those forms are removed and return `scope_selector_removed`; use `_meta.scope: {"type":…, "id":…}` and `--scope <type>/<id>` |
 | Discovery and results | Today's response shapes | Typed scope references. A published default is `defaultScope: {type,id}` only. |
 
 Slice 9 switches the public contract once. An operator can stage and rehearse
@@ -72,14 +72,19 @@ strictly rejected by the ontology decoder.
     }
   },
   "allocator": {
-    "default_prefix": "pl",
+    "default_prefix": null,
+    "id_shape": "hex32~",
     "prefix_resolver": "global-default"
   }
 }
 ```
 
-`pl` is an illustrative configured value. The deployment chooses one global
-default prefix before the migration plan is sealed.
+The default allocator has no prefix. With no trusted hook or plugin decision, a
+new ID is exactly 32 lowercase hexadecimal characters followed by `~`, for
+example `4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~`. The trailing `~` is outside the
+slug grammar, so an unprefixed ID cannot be mistaken for a slug. A trusted
+hook may choose a validated prefix before minting. All IDs and slugs still
+share one uniqueness registry, so a custom prefix cannot create a collision.
 
 `scope_types` refers to ordinary entries in `types`. A selector resolves a
 node by immutable ID, checks its declared type and evaluates the declared
@@ -121,10 +126,10 @@ alongside the ontology digest and revision.
 ## Node core versus type fields
 
 Every node has a small fixed core that the ontology cannot remove. The core is
-`id`, `type`, required canonical `name`, workflow-driven `status`, and system
-bookkeeping `createdAt`, `updatedAt`, `createdBy`, and image `revision`.
-`id` is immutable and comes from the global allocator or the trusted creation
-hook. `type` selects the ontology type. `status` accepts the values and named
+`id`, `type`, required canonical `name`, nullable `slug`, workflow-driven
+`status`, and system bookkeeping `createdAt`, `updatedAt`, `createdBy`, and
+image `revision`. `id` is immutable and comes from the global allocator or the
+trusted creation hook. `type` selects the ontology type. `status` accepts the values and named
 transitions of that type's workflow. Bookkeeping is read-only and is stamped by
 the store. It is not a user-defined field and does not participate in typed
 field defaults.
@@ -140,9 +145,10 @@ the compiled per-type fields.
 
 ```json
 {
-  "id": "pl-project-01",
+  "id": "4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~",
   "type": "project",
   "name": "Payments",
+  "slug": "payments",
   "status": "active",
   "createdAt": "2026-11-28T00:00:00Z",
   "updatedAt": "2026-11-28T00:00:00Z",
@@ -151,6 +157,30 @@ the compiled per-type fields.
   "fields": {}
 }
 ```
+
+A slug is nullable at creation, but when present it matches
+`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` and is at most 64 ASCII bytes. The
+canonicalizer lowercases ASCII letters, turns each run of non-alphanumeric
+input into one dash, trims dashes at both ends, and rejects a result that is
+empty or longer than 64 bytes. Explicit API values must already satisfy the
+regular expression. The default plugin applies the canonicalizer to names.
+The store reserves every ID and slug in one namespace, including archived
+records and slug tombstones.
+
+A slug may be changed by an authorized update. The former value becomes a
+non-reusable tombstone with its node ID and retirement revision. There is no
+current-read redirect or alias. A historical read at a revision where that
+slug was live may resolve it, while a current lookup returns a typed
+`slug_retired` or `not_found` result. This preserves unambiguous references
+without making display names or old slugs grant authority.
+
+Every RPC and CLI command that accepts a node reference uses the canonical
+union `{ "id": "..." }` or `{ "slug": "..." }` and rejects requests that
+provide neither or both. Resolution checks the selected namespace, then the
+node's active incarnation and visibility. Cursors, grants, edge endpoints,
+and changeset references always carry the immutable ID even when a caller
+entered a slug. A legacy bare string is accepted only by adapters that must
+serve pre-`R` traffic and is decoded by the legacy contract.
 
 Everything else, including description and labels, belongs to the type's
 ontology fields. The default project type therefore has real typed properties
@@ -164,6 +194,11 @@ in addition to the fixed core.
       "workflow": "project",
       "fields": {
         "description": {"type": "string"},
+        "abbreviation": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9]{0,7}$",
+          "owner": "plugin:default"
+        },
         "owner": {"type": "node_ref", "target_types": ["person"]},
         "lead": {"type": "node_ref", "target_types": ["person"]},
         "target_date": {"type": "date"},
@@ -195,22 +230,23 @@ references. A missing referenced node is rejected on writes that require an
 active target, while historical reads retain the old reference and report the
 same missing-target behavior as other historical links.
 
-Priority and `template` remain an open compatibility decision. The type
-compiler keeps a `core_options` or `reserved_fields` seam so either outcome
-can be selected by a later decision without changing the wire shape.
+Priority and `template` are optional per-type fields. The type compiler keeps
+these names available to a type declaration but does not put them in the fixed
+node core. The default ontology declares them on issue-like types as follows.
 
-- If they remain core, every node keeps the existing P0-P4 and template
-  behavior, indexes, ready guards, and defaults. An ontology cannot remove or
-  redefine them.
-- If they become type fields, the default ontology declares equivalent fields
-  and defaults on the applicable types. Existing values are migrated into
-  those fields, missing values receive explicit compatibility defaults, and
-  ready/order/template indexes and guards become type-aware. The selected mode
-  is included in the ontology digest and migration plan.
+```json
+{
+  "priority": {"type": "integer", "minimum": 0, "maximum": 4, "default": 2},
+  "template": {"type": "boolean", "default": false}
+}
+```
 
-Until Nikhil decides, the implementation uses the current D25 representation
-and behavior for each field. The migration planner records each field's
-chosen placement before applying a change to it.
+The migration maps each legacy value into the declared field and applies the
+explicit compatibility defaults when a value was absent. The ontology digest
+records the field declarations. Ready, ordering, template guards, filters and
+indexes read the compiled field definitions for the node type, so another type
+may omit either field or define a different enum, range or default. A missing
+field is never silently treated as a fixed D25 property.
 
 ## Generic scope edge
 
@@ -219,8 +255,8 @@ continues to carry ordinary dependency and parent edges.
 
 ```json
 {
-  "source": {"id": "pl-item-01", "branch": 0},
-  "target": {"id": "pl-project-01", "branch": 0},
+  "source": {"id": "2d8a0e7b1c4f9a6d3e5f7081b2c4d6e8~", "branch": 0},
+  "target": {"id": "4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~", "branch": 0},
   "kind": "scope",
   "relation": "scope",
   "properties": {"home": true},
@@ -285,7 +321,7 @@ authorization-aware methods. The mapper normalizes it into one internal
   "params": {
     "limit": 50,
     "_meta": {
-      "scope": {"type": "project", "id": "pl-project-01"}
+      "scope": {"type": "project", "id": "4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~"}
     }
   }
 }
@@ -311,6 +347,37 @@ structured details name the input and its replacement.
 An absent required selector with no default yields `scope_selector_required`.
 The cutover removes `defaultProject` and the old scope-name result projection.
 Archived Beads source data and historical bodies keep their original spelling.
+
+## Node references and URI scheme
+
+The canonical URI scheme is `plug://<authority>/node/<kind>/<value>` with an
+optional `rev` query parameter. `<authority>` is a stable logical store
+authority selected in the store configuration. It is not a DNS host, user
+name or project slug, and it maps to one store incarnation at resolution time.
+The `<value>` path segment is percent-encoded as a URI segment, including any
+literal `/`, `?`, `#`, or `%` characters.
+
+```text
+plug://ledger-main/node/id/4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~
+plug://ledger-main/node/slug/payments
+plug://ledger-main/node/id/prj-4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~?rev=812
+plug://ledger-main/node/slug/payments-platform?rev=812
+```
+
+`kind` is exactly `id` or `slug`. `rev` is an optional non-negative decimal
+revision. Resolution first authenticates the authority against the current
+store incarnation, then looks up the selected ID or current slug and checks
+visibility. An ID URI is stable across rename and slug changes. A slug URI
+resolves only while that slug is current. With `rev`, the resolver uses the
+historical node image and slug-tombstone history at that revision, subject to
+the caller's historical-read permission. Invalid authority, kind, encoding or
+revision has a typed URI error. A retired slug has no redirect.
+
+URI values are presentation references. Cursors, grants, edge endpoints,
+changesets, and replay commitments remain ID-based, so a renamed or retired
+slug cannot change authorization or invalidate an ID-bound cursor. Adapters may
+emit a URI alongside the typed `{id}` or `{slug}` reference, but they do not
+invent an authority or silently convert a slug into a grant.
 
 ## Creation-time prefix hook
 
@@ -352,6 +419,37 @@ counter. Imported Beads allocator data remains source provenance. The target
 allocator seeds the global and custom prefix states from the migration or
 restore image and rejects collisions before publication.
 
+## Shipped default plugin
+
+Plug ships a default plugin that composes with the trusted prefix and field
+hooks. Core storage does not inspect project names, abbreviations or these
+fields. The plugin owns an optional `abbreviation` field on the `project` type.
+An explicit override is uppercase ASCII matching `[A-Z][A-Z0-9]{0,7}`. When it
+is absent, the plugin derives an abbreviation from the project name by taking
+its normalized word initials, then fills remaining positions from the first
+available alphanumeric characters. The derived value is recorded in the
+plugin-owned field on project creation, so later renames do not change ticket
+IDs. A duplicate abbreviation is rejected or explicitly overridden before a
+project can be a home scope.
+
+For a project node the plugin's prefix decision is `prj-` followed by the
+allocator's unprefixed suffix. For an issue-like node with exactly one active
+home scope, it reads that project's stored abbreviation and chooses the
+abbreviation plus `-` as the prefix. If the declared membership rule has no
+unique home target, the plugin refuses creation rather than guessing. For
+other node types, or for a missing hook decision, the global nil prefix and
+`hex32~` shape apply. These are plugin decisions passed through the generic
+`PrefixResolver`, not core special cases.
+
+When a caller leaves `slug` unset, the plugin derives it from `name` using the
+slug canonicalizer. It reserves the base candidate in the same transaction as
+node creation. On collision it appends `-2`, `-3`, and so on, trimming the base
+to keep each candidate within 64 bytes. The reservation lock makes the first
+available suffix deterministic under concurrency. Names with no alphanumeric
+characters use `node-` plus the first 16 lowercase hexadecimal characters of
+SHA-256 of the original name. An explicit slug is validated and never
+silently replaced.
+
 ## Scope resolution and read semantics
 
 A read first resolves the typed selector to a scope node and ontology relation.
@@ -383,7 +481,7 @@ scope commitment. The decoded commitment contains the following values.
 
 ```json
 {
-  "scope": {"type": "project", "id": "pl-project-01"},
+  "scope": {"type": "project", "id": "4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~"},
   "relation": "scope",
   "ontologyRevision": 42,
   "ontologyDigest": "sha256:...",
@@ -550,7 +648,8 @@ rehearsal. Nikhil’s go through the coordinator is required for a live switch.
 | Migration, import and authorization can fill in default names | The sealed migration/import plan and authorization bindings supply typed relations and targets. |
 
 The `title` spelling on Beads-imported node types remains a display-field
-compatibility rule. Priority and `template` placement are still open.
+compatibility rule. Priority and `template` are declared type fields, with
+legacy values migrated into the default issue-like declarations.
 
 ## Installed Beads workflow checkpoint
 
@@ -686,8 +785,9 @@ live server working until the migration boundary.
 1. **Contract and ontology declaration.** Add the fixed node core, typed
    project fields, `date`/`timestamp`/`node_ref` field kinds, edge-kind
    property schemas, scope membership validation, typed selector, OpenRPC
-   spelling, and declared generic property indexes. Keep the
-   priority/template choice behind the compatibility seam. Start this slice
+   spelling, declared generic property indexes, nullable slugs, and the ID/slug
+   reference union. Add the optional priority/template fields to the default
+   issue-like declarations and keep pre-`R` D25 decoding intact. Start this slice
    in parallel with slice 2.
 2. **Additive graph and storage model.** Implement declared edge kinds and
    properties, generic endpoint indexes, opt-in field/property indexes and
@@ -758,9 +858,10 @@ receipts.
 - Prefix tests prove the hook runs before minting, its decision is bound into
   the changeset, replay does not invoke a changed hook, and existing IDs are
   unchanged.
-- The priority/template decision is recorded as either fixed core or typed
-  fields, with the selected ontology digest and migration behavior. Neither
-  mode may silently reinterpret an existing value.
+- Priority and `template` are present as optional per-type fields on the
+  default issue-like declarations. Migration tests prove P0-P4 and boolean
+  values, explicit defaults, type-aware ready/order/template behavior, and
+  rejection when a type omits a field.
 - Migration tests replay from before `R`, exactly at `R`, and after `R`, with
   byte-identical legacy history and equivalent current projections.
 - The benchmark receipt contains the full matrix and literal pass or fail
