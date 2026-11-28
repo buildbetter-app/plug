@@ -903,6 +903,11 @@ receipts.
 - Prefix tests prove the hook runs before minting, its decision is bound into
   the changeset, replay does not invoke a changed hook, and existing IDs are
   unchanged.
+- Slug and URI tests cover the 64-byte grammar, canonicalization, global
+  ID/slug uniqueness, deterministic collision suffixes, mutable slug tombstones,
+  historical versus current retired-slug behavior, flat DNS and empty-authority
+  forms, percent decoding, optional `rev`, exact-ID-then-slug resolution and
+  canonical ID links. Cursors and grants remain ID-bound in every case.
 - The default issue-like declarations bind `fields.priority` into ready/claim
   order and `fields.template` into the field guard. Tests prove another type
   can omit both, uses the generic `createdAt`/`id` fallback, and receives no
