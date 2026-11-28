@@ -69,13 +69,12 @@ func TestPropertyIndexKeyRejectsNonCanonicalPredicate(t *testing.T) {
 func TestOverlayPropertyIndexUpdatesAndRemovesSources(t *testing.T) {
 	index := ontology.EdgePropertyIndex{Name: "scope_home", Property: "home"}
 	target := model.RefByID("project", model.Natural64(1))
-	link := driver.SourceLink{Kind: "scope", To: target, Properties: model.LinkProperties{"home": json.RawMessage("true")}}
+	link := driver.SourceLink{Kind: "scope", To: target, Properties: model.LinkProperties{"home": json.RawMessage("true")}, Indexes: []ontology.EdgePropertyIndex{index}}
 	key, found, err := PropertyIndexKey(link.Kind, index, link)
 	if err != nil || !found {
 		t.Fatalf("property index key: found=%v err=%v", found, err)
 	}
 	overlay := Overlay{}
-	overlay.SetPropertyIndexes(map[string][]ontology.EdgePropertyIndex{"scope": {index}})
 	overlay.Replace("source", &Declaration{Graph: true, Links: []driver.SourceLink{link}})
 	if got := overlay.PropertySources("scope", index.Name, string(key)); len(got) != 1 || got[0] != "source" {
 		t.Fatalf("property sources after insert: %v", got)
