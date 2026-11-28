@@ -19,6 +19,21 @@ type hierarchyQueryReader struct {
 	queries int
 }
 
+func TestDecodeDocumentValidatesStoredLinkProperties(t *testing.T) {
+	for name, properties := range map[string]string{
+		"bad key":      `"Bad":true`,
+		"noncanonical": `"value":{"z":1,"a":2}`,
+		"too deep":     `"value":[[[[[[[[[true]]]]]]]]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"id":"pl-child","type":"issue","fields":{},"links":[{"kind":"related","to":{"id":"pl-parent"},"properties":{` + properties + `}}]}`)
+			if _, err := DecodeDocument(body); err == nil {
+				t.Fatal("malformed stored link properties were accepted")
+			}
+		})
+	}
+}
+
 func (r *hierarchyQueryReader) Snapshot() driver.View {
 	revision := model.Natural64(3)
 	return driver.View{Incarnation: "hierarchy-test", At: &revision}

@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -53,5 +54,33 @@ func TestValidateLinkPropertiesRejectsMalformedValues(t *testing.T) {
 		Properties: LinkProperties{"home": json.RawMessage(`true`)},
 	}); err == nil {
 		t.Fatal("unlink with properties unexpectedly validated")
+	}
+}
+
+func TestValidateLinkPropertiesBoundsAndCanonicalJSON(t *testing.T) {
+	tooDeep := json.RawMessage(`[[[[[[[[[true]]]]]]]]]`)
+	tooLarge := json.RawMessage(`"` + strings.Repeat("x", LinkPropertyValueMaxBytes) + `"`)
+	for name, properties := range map[string]LinkProperties{
+		"key grammar": {"Upper": json.RawMessage(`true`)},
+		"depth":       {"nested": tooDeep},
+		"size":        {"large": tooLarge},
+		"whitespace":  {"value": json.RawMessage(" true")},
+		"map order":   {"value": json.RawMessage(`{"z":1,"a":2}`)},
+	} {
+		if err := ValidateLinkProperties(properties); err == nil {
+			t.Fatalf("%s unexpectedly validated", name)
+		}
+	}
+	if err := ValidateLinkProperties(LinkProperties{
+		"value": json.RawMessage(`{"a":2,"z":1}`),
+	}); err != nil {
+		t.Fatalf("canonical object rejected: %v", err)
+	}
+}
+
+func TestLinkPropertiesWireDecodeRejectsNoncanonicalValues(t *testing.T) {
+	var op LinkOp
+	if err := json.Unmarshal([]byte(`{"kind":"link","from":{"id":"a"},"to":{"id":"b"},"linkKind":"related","properties":{"value":{"z":1,"a":2}}}`), &op); err == nil {
+		t.Fatal("wire decoder accepted noncanonical link properties")
 	}
 }
