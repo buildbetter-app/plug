@@ -832,7 +832,7 @@ live server working until the migration boundary.
    edge plan, migration changeset, dual decoder, idempotency digest, and shadow
    rehearsal harness. Include provider-backed membership and the admitted
    source-to-scope mapping in the sealed plan and restart readback.
-4. **Allocator separation.** Add the global default prefix, trusted
+4. **Allocator separation.** Add the nil global default allocator, trusted
    `PrefixResolver`, decision binding, allocator locks, and replay use of the
    recorded decision.
 5. **Ontology overlays and authorization.** Generalize effective ontology,
