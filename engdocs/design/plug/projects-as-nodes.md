@@ -656,6 +656,7 @@ rehearsal. Nikhil’s go through the coordinator is required for a live switch.
 | A display name identifies a grant, default, overlay or cursor | Current paths resolve typed node IDs. The sealed import and migration maps bind source correspondence, historical lookups and consumer configuration. |
 | One edge kind or property name implies membership or a home | The relation, property predicate, cardinality and overlay rule are all compiled declarations. |
 | Storage needs a dedicated home lookup | All relations use endpoint indexes. Declared property and field indexes use the same optional index mechanism. |
+| Core code can infer ticket or project prefixes and slugs | The shipped default plugin owns abbreviation, prefix and slug derivation through trusted hooks. Other ontologies use the same seams without project-name branches. |
 | Migration, import and authorization can fill in default names | The sealed migration/import plan and authorization bindings supply typed relations and targets. |
 
 The `title` spelling on Beads-imported node types remains a display-field
