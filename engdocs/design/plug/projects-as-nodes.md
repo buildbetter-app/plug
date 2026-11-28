@@ -392,8 +392,9 @@ plug:///payments
 
 The path value is one percent-encoded segment. Resolution authenticates the
 authority against the selected ledger, rejects dot segments, encoded slashes,
-empty values and noncanonical casing, then tries the exact ID namespace before
-the current slug namespace. A reference is unambiguous because the store
+empty values and noncanonical authority or slug casing, then tries the exact ID
+namespace before the current slug namespace. ID matching preserves the prefix
+case chosen by its allocator policy. A reference is unambiguous because the store
 rejects every ID equal to any current or historical slug and every slug equal
 to any current or historical ID. An optional `rev` is a non-negative decimal
 revision and selects the retained node image at that revision after the caller
@@ -432,9 +433,11 @@ type PrefixDecision struct {
 }
 ```
 
-`ResolvePrefix` runs after the request and ontology have produced a typed create
-proposal, and before top-level ID minting, collision checks, and allocator
-locking. It sees the item type, proposed fields, canonical scope set, principal,
+A non-empty prefix matches `[A-Za-z][A-Za-z0-9-]{0,31}-`, contains no URI
+separator or whitespace, and preserves its case. The nil global prefix is the
+only prefix-less decision. `ResolvePrefix` runs after the request and ontology
+have produced a typed create proposal, and before top-level ID minting,
+collision checks, and allocator locking. It sees the item type, proposed fields, canonical scope set, principal,
 workflow, and ontology digest. It cannot inspect or modify a generated ID.
 
 Only trusted mode-1 composition or a host-approved creation hook may implement
