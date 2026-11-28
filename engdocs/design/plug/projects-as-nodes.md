@@ -249,10 +249,30 @@ node core. The default ontology declares them on issue-like types as follows.
 
 The migration maps each legacy value into the declared field and applies the
 explicit compatibility defaults when a value was absent. The ontology digest
-records the field declarations. Ready, ordering, template guards, filters and
-indexes read the compiled field definitions for the node type, so another type
-may omit either field or define a different enum, range or default. A missing
-field is never silently treated as a fixed D25 property.
+records the field declarations. Behavior that depends on these fields is also
+an ontology declaration. A default issue-like type may declare this workflow
+shape.
+
+```json
+{
+  "ready_order": [
+    {"field": "fields.priority", "direction": "asc"},
+    {"field": "createdAt", "direction": "asc"},
+    {"field": "id", "direction": "asc"}
+  ],
+  "guards": [
+    {"kind": "field_equals", "field": "fields.template", "value": false}
+  ]
+}
+```
+
+The compiler validates every sort path and guard field against the type's
+schema. Ready and claim use the declared ordered list. If a type or workflow
+declares no ordering, the generic fallback is `createdAt` then `id`. If it
+declares no template guard, no template behavior is applied. Core code does
+not recognize the names `priority` or `template`; the default ontology chooses
+those field paths and any other ontology may choose different fields or omit
+them.
 
 ## Generic scope edge
 
@@ -799,7 +819,8 @@ live server working until the migration boundary.
    property schemas, scope membership validation, typed selector, OpenRPC
    spelling, declared generic property indexes, nullable slugs, and the ID/slug
    reference union. Add the optional priority/template fields to the default
-   issue-like declarations and keep pre-`R` D25 decoding intact. Start this slice
+   issue-like declarations, generic per-type ready ordering and field guards,
+   and keep pre-`R` D25 decoding intact. Start this slice
    in parallel with slice 2.
 2. **Additive graph and storage model.** Implement declared edge kinds and
    properties, generic endpoint indexes, opt-in field/property indexes and
@@ -830,7 +851,16 @@ live server working until the migration boundary.
    maintenance window root switches the **plug-ledger skill**,
    **`~/.agents/AGENTS.md`**, **`plug-list.py`**, **plug-console** and
    **BuildBetter agents via their coordinator**, plus any additional callers
-   found in the consumer inventory. Stage their per-environment typed IDs
+   found in the consumer inventory. The Plug console owner is agent
+   `1d306c3d`. Its `plug-console.service` at `/home/dev/plug-console` on port
+   `7790` must switch `server.hello`, `view.run`, `history.query`,
+   `history.get`, `bead.blocked`, `bead.get`, `ontology.get` and `presence.list`
+   from `project`/`_meta.project` to the typed scope selector. Its project
+   discovery must use the typed project-node list instead of server defaults,
+   ontology overlays, Paseo workspace names or per-name `view.run` probes.
+   Notify that owner when the typed scope API merges and again before the live
+   cutover. `presence.list` takes a `project` parameter today and must move to
+   the typed scope selector in the same window. Stage their per-environment typed IDs
    from the sealed plan before the window. Verify one normal scoped call
    through each consumer, including coordinator confirmation for BuildBetter,
    and both removed-form errors before reopening traffic. Compare ready, list,
@@ -870,10 +900,10 @@ receipts.
 - Prefix tests prove the hook runs before minting, its decision is bound into
   the changeset, replay does not invoke a changed hook, and existing IDs are
   unchanged.
-- Priority and `template` are present as optional per-type fields on the
-  default issue-like declarations. Migration tests prove P0-P4 and boolean
-  values, explicit defaults, type-aware ready/order/template behavior, and
-  rejection when a type omits a field.
+- The default issue-like declarations bind `fields.priority` into ready/claim
+  order and `fields.template` into the field guard. Tests prove another type
+  can omit both, uses the generic `createdAt`/`id` fallback, and receives no
+  priority or template behavior from core code.
 - Migration tests replay from before `R`, exactly at `R`, and after `R`, with
   byte-identical legacy history and equivalent current projections.
 - The benchmark receipt contains the full matrix and literal pass or fail
