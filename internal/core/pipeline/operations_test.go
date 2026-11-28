@@ -114,6 +114,21 @@ func TestLinkPropertyChangesAppearInHistoryPaths(t *testing.T) {
 	}
 }
 
+func TestLegacyLinkHistoryPathStaysAggregateWithoutProperties(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create("source"), create("target")}}, meta(44))
+	source, target := seed.Results[0].Ref, seed.Results[1].Ref
+	apply(t, w, model.ChangeSet{Ops: []model.Op{link(source, target, "blocks")}}, meta(45))
+	log, err := h.read(t).Changesets(context.Background(), nil, 10)
+	if err != nil || len(log) != 2 {
+		t.Fatalf("changesets=%+v err=%v", log, err)
+	}
+	if got := log[1].Changes[0].ChangedPaths; !reflect.DeepEqual(got, []string{"/links"}) {
+		t.Fatalf("legacy link paths=%v", got)
+	}
+}
+
 func TestLinkHistoryPathFramesDotsInRelationAndTarget(t *testing.T) {
 	path := linkPath("custom.kind", "target.with.dots", "health.check")
 	kind, target, property, ok := parseLinkPath(path)
