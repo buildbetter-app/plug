@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
 
 const (
@@ -24,10 +25,14 @@ type SourceLink struct {
 	Kind       string
 	To         model.Ref
 	Properties model.LinkProperties
+	// Indexes carries the pinned ontology declarations for this relation when
+	// a caller has them. It is optional so legacy source decoders remain valid.
+	Indexes []ontology.EdgePropertyIndex
 }
 
 func (link SourceLink) Clone() SourceLink {
 	link.Properties = link.Properties.Clone()
+	link.Indexes = append([]ontology.EdgePropertyIndex(nil), link.Indexes...)
 	return link
 }
 

@@ -1,9 +1,16 @@
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "sourceindex",
     srcs = glob(["*.go"], exclude = ["*_test.go"]),
     importpath = "github.com/buildbetter-app/plugs/internal/storage/sourceindex",
     visibility = ["//internal/storage:__subpackages__"],
-    deps = ["//internal/core/model", "//internal/storage/driver"],
+    deps = ["//internal/core/model", "//internal/core/ontology", "//internal/storage/driver"],
+)
+
+go_test(
+    name = "sourceindex_test",
+    srcs = ["property_index_test.go"],
+    embed = [":sourceindex"],
+    deps = ["//internal/core/model", "//internal/core/ontology", "//internal/storage/driver"],
 )

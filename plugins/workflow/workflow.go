@@ -1850,6 +1850,9 @@ func (p *Provider) relationMutation(ctx context.Context, by model.PrincipalRef, 
 	if req.From.ID == req.To.ID {
 		return model.Commit{}, fail("invalid_params", "workflow item cannot relate to itself")
 	}
+	if err := model.ValidateLinkProperties(req.Properties); err != nil {
+		return model.Commit{}, fail("invalid_params", err.Error())
+	}
 	if req.Metadata != nil {
 		normalized, err := req.Metadata.ForKind(req.Kind)
 		if err != nil {
@@ -1873,12 +1876,13 @@ func (p *Provider) relationMutation(ctx context.Context, by model.PrincipalRef, 
 		return model.Commit{}, err
 	}
 	request := struct {
-		From     model.Ref           `json:"from"`
-		To       model.Ref           `json:"to"`
-		Kind     string              `json:"kind"`
-		Metadata *model.LinkMetadata `json:"metadata,omitempty"`
-		Unlink   bool                `json:"unlink"`
-	}{req.From, req.To, req.Kind, req.Metadata, unlink}
+		From       model.Ref            `json:"from"`
+		To         model.Ref            `json:"to"`
+		Kind       string               `json:"kind"`
+		Properties model.LinkProperties `json:"properties,omitempty"`
+		Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
+		Unlink     bool                 `json:"unlink"`
+	}{req.From, req.To, req.Kind, req.Properties, req.Metadata, unlink}
 	var replay model.Commit
 	if ok, err := p.checkReplay(value, by, meta, request, &replay); err != nil {
 		return model.Commit{}, err

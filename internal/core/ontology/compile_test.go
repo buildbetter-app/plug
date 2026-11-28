@@ -60,6 +60,44 @@ func TestCompileRejectsInvalidRules(t *testing.T) {
 	}
 }
 
+func TestCompileValidatesDeclaredEdgePropertyIndexes(t *testing.T) {
+	doc := DefaultDocument()
+	doc.EdgeKinds = map[string]EdgeKind{
+		"scope": {
+			Name: "scope",
+			Properties: map[string]Field{
+				"home": {Type: "boolean"},
+			},
+			Indexes: []EdgePropertyIndex{{Name: "scope_home", Property: "home"}},
+		},
+	}
+	snapshot, problems := Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	declared, ok := snapshot.Effective("").EdgeKind("scope")
+	if !ok || declared.Indexes[0].Property != "home" {
+		t.Fatalf("edge declaration was not compiled: %+v", declared)
+	}
+
+	for _, edit := range []func(*Document){
+		func(d *Document) { d.EdgeKinds["scope"] = EdgeKind{Name: "other"} },
+		func(d *Document) {
+			d.EdgeKinds["scope"] = EdgeKind{Properties: map[string]Field{"home": {Type: "bogus"}}}
+		},
+		func(d *Document) {
+			d.EdgeKinds["scope"] = EdgeKind{Properties: map[string]Field{"home": {Type: "boolean"}}, Indexes: []EdgePropertyIndex{{Name: "scope_home", Property: "missing"}}}
+		},
+	} {
+		candidate := doc
+		candidate.EdgeKinds = map[string]EdgeKind{"scope": doc.EdgeKinds["scope"]}
+		edit(&candidate)
+		if _, problems := Compile(candidate, nil, nil); len(problems) == 0 {
+			t.Fatalf("accepted invalid edge declaration: %+v", candidate.EdgeKinds)
+		}
+	}
+}
+
 func TestDecodeRejectsUnknownAndAmbiguousConfiguration(t *testing.T) {
 	for _, input := range []string{
 		`null`, `[]`, `{}`, // the empty object decodes as an overlay, tested below

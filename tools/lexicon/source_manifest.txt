@@ -2625,6 +2625,7 @@ internal/storage/sourceindex/BUILD.bazel
 internal/storage/sourceindex/backfill.go
 internal/storage/sourceindex/cycle_topology.go
 internal/storage/sourceindex/import.go
+internal/storage/sourceindex/property_index_test.go
 internal/storage/sourceindex/publication.go
 internal/storage/sourceindex/reader.go
 internal/storage/sourceindex/source.go
