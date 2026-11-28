@@ -21,8 +21,14 @@ const (
 // including opaque custom/association spellings and embedded NUL bytes. Link
 // metadata and its interpretation remain in Body; storage never decodes it.
 type SourceLink struct {
-	Kind string
-	To   model.Ref
+	Kind       string
+	To         model.Ref
+	Properties model.LinkProperties
+}
+
+func (link SourceLink) Clone() SourceLink {
+	link.Properties = link.Properties.Clone()
+	return link
 }
 
 // IncomingLinkKind is the closed domain required by hierarchy guards. It does
@@ -159,6 +165,9 @@ func ValidateGraphSourceRecord(record Record, parent *model.Ref, links []SourceL
 		}
 		if err := ValidateHierarchyRef(link.To); err != nil {
 			return fmt.Errorf("source link %d target: %w", i, err)
+		}
+		if err := model.ValidateLinkProperties(link.Properties); err != nil {
+			return fmt.Errorf("source link %d properties: %w", i, err)
 		}
 	}
 	return nil

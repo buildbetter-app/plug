@@ -272,6 +272,22 @@ func TestHierarchyDetachRequiresExplicitLegacyUnlink(t *testing.T) {
 	}
 }
 
+func TestParentEdgePropertyReplacementRefusesCanonicalMetadataDrop(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create(""), create("")}}, meta(11))
+	parent, child := seed.Results[0].Ref, seed.Results[1].Ref
+	attach := model.Op{Kind: model.OpReparent, Reparent: &model.ReparentOp{Target: child, Parent: &parent}}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{attach}}, meta(12))
+	attach = link(child, parent, "parent-child")
+	attach.Link.Metadata = &model.LinkMetadata{NativeExtensions: map[string]string{"beads.note": `"kept"`}}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{attach}}, meta(13))
+	replacement := link(child, parent, "parent-child")
+	replacement.Link.Properties = model.LinkProperties{"role": json.RawMessage(`"owner"`)}
+	_, err := w.Apply(context.Background(), by, model.ChangeSet{Ops: []model.Op{replacement}}, meta(14))
+	code(t, err, "invalid_params")
+}
+
 func TestHierarchyOrderedWorkCannotCancelTheBound(t *testing.T) {
 	parents := map[string]string{"subtree": "", "ancestor-0": ""}
 	for i := 1; i < 500; i++ {

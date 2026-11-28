@@ -79,7 +79,11 @@ func Declare(record driver.Record, parent *model.Ref, links []driver.SourceLink,
 	if err := driver.ValidateGraphSourceRecord(record, parent, links); err != nil {
 		return Declaration{}, err
 	}
-	declaration := Declaration{Graph: graph, Links: slices.Clone(links)}
+	cloned := make([]driver.SourceLink, len(links))
+	for i, link := range links {
+		cloned[i] = link.Clone()
+	}
+	declaration := Declaration{Graph: graph, Links: cloned}
 	if parent != nil {
 		declaration.ParentKey = key(*parent)
 	}
