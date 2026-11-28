@@ -157,6 +157,14 @@ func nativeStatusDocument(statuses []ProjectStatus) ontology.Document {
 	doc.Types[ontology.GateType] = ontology.Type{Name: "Gate", Workflow: "issue", Fields: map[string]ontology.Field{
 		"title": {Type: "string"}, "description": {Type: "string"},
 		"labels": {Type: "strings"}, "blocked": {Type: "boolean"},
+		// Native status-category images retain the legacy fixed fields on gate
+		// records. Declare them in the imported document so pre-migration
+		// restores validate those bytes while post-migration writes remain
+		// governed by the selected type's declarations.
+		"priority": {Type: "integer", Default: json.Number("2"), Minimum: statusInt64ptr(0), Maximum: statusInt64ptr(4)},
+		"template": {Type: "boolean", Default: false},
 	}}
 	return doc
 }
+
+func statusInt64ptr(value int64) *int64 { return &value }
