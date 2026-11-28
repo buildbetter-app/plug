@@ -375,7 +375,7 @@ func (s *Service) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req
 			if err := namedRef(link.To); err != nil {
 				return workflowplugin.InvokeResult{}, err
 			}
-			ops = append(ops, model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: target, To: link.To, LinkKind: link.Kind, Metadata: link.Metadata}})
+			ops = append(ops, model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: target, To: link.To, LinkKind: link.Kind, Properties: link.Properties.Clone(), Metadata: link.Metadata}})
 		}
 		for _, name := range sortedMetadataKeys(item.Metadata) {
 			raw, err := json.Marshal(item.Metadata[name])
@@ -1035,7 +1035,7 @@ func linkChangeSet(req LinkRequest, kind model.OpKind) (model.ChangeSet, error) 
 		return model.ChangeSet{}, failure("invalid_params", "link kind must not be empty")
 	}
 	return model.ChangeSet{
-		Ops:    []model.Op{{Kind: kind, Link: &model.LinkOp{Kind: kind, From: req.From, To: req.To, LinkKind: req.Kind, TargetKind: targetKind, Metadata: req.Metadata}}},
+		Ops:    []model.Op{{Kind: kind, Link: &model.LinkOp{Kind: kind, From: req.From, To: req.To, LinkKind: req.Kind, TargetKind: targetKind, Properties: req.Properties.Clone(), Metadata: req.Metadata}}},
 		Expect: req.Expect,
 	}, nil
 }
@@ -1070,7 +1070,7 @@ func workflowLinkRequest(req LinkRequest) (workflowplugin.LinkRequest, bool, err
 	if err := validateRefForWorkflowEndpoint(req.To, toWorkflow); err != nil {
 		return workflowplugin.LinkRequest{}, false, err
 	}
-	return workflowplugin.LinkRequest{From: req.From, To: req.To, Kind: req.Kind, Metadata: req.Metadata}, true, nil
+	return workflowplugin.LinkRequest{From: req.From, To: req.To, Kind: req.Kind, Properties: req.Properties.Clone(), Metadata: req.Metadata}, true, nil
 }
 
 func validateRefForWorkflowEndpoint(ref model.Ref, workflow bool) error {

@@ -56,26 +56,29 @@ type ChecklistItem struct {
 // invocation/update boundaries. The workflow provider stores these edges in
 // its checkpoint, so an ephemeral endpoint never creates a core link row.
 type RelationSpec struct {
-	To       model.Ref           `json:"to"`
-	Kind     string              `json:"kind"`
-	Metadata *model.LinkMetadata `json:"metadata,omitempty"`
+	To         model.Ref            `json:"to"`
+	Kind       string               `json:"kind"`
+	Properties model.LinkProperties `json:"properties,omitempty"`
+	Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
 }
 
 type RelationView struct {
-	From     string              `json:"from"`
-	To       model.Ref           `json:"to"`
-	Kind     string              `json:"kind"`
-	Metadata *model.LinkMetadata `json:"metadata,omitempty"`
+	From       string               `json:"from"`
+	To         model.Ref            `json:"to"`
+	Kind       string               `json:"kind"`
+	Properties model.LinkProperties `json:"properties,omitempty"`
+	Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
 }
 
 // LinkRequest is the public typed relation seam used by the standard service
 // adapter. A workflow endpoint may be paired with an ordinary bead endpoint;
 // the ordinary endpoint is represented only as a reference in this checkpoint.
 type LinkRequest struct {
-	From     model.Ref           `json:"from"`
-	To       model.Ref           `json:"to"`
-	Kind     string              `json:"kind"`
-	Metadata *model.LinkMetadata `json:"metadata,omitempty"`
+	From       model.Ref            `json:"from"`
+	To         model.Ref            `json:"to"`
+	Kind       string               `json:"kind"`
+	Properties model.LinkProperties `json:"properties,omitempty"`
+	Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
 }
 
 // PromoteRequest names the active workflow item and the ordinary bead that the
@@ -291,6 +294,9 @@ func validateRelation(link RelationSpec) error {
 			return fail("invalid_params", err.Error())
 		}
 	}
+	if err := model.ValidateLinkProperties(link.Properties); err != nil {
+		return fail("invalid_params", err.Error())
+	}
 	return nil
 }
 
@@ -370,11 +376,12 @@ func relationSpecValues(value any) ([]RelationSpec, error) {
 
 func relationKey(link relationState) string {
 	data, _ := json.Marshal(struct {
-		From     string              `json:"from"`
-		To       model.Ref           `json:"to"`
-		Kind     string              `json:"kind"`
-		Metadata *model.LinkMetadata `json:"metadata,omitempty"`
-	}{link.From, link.To, link.Kind, link.Metadata})
+		From       string               `json:"from"`
+		To         model.Ref            `json:"to"`
+		Kind       string               `json:"kind"`
+		Properties model.LinkProperties `json:"properties,omitempty"`
+		Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
+	}{link.From, link.To, link.Kind, link.Properties, link.Metadata})
 	return string(data)
 }
 
@@ -384,7 +391,7 @@ func relationSpecState(from string, relation RelationSpec) relationState {
 		copy := relation.Metadata.Clone()
 		metadata = &copy
 	}
-	return relationState{From: from, To: relation.To, Kind: relation.Kind, Metadata: metadata}
+	return relationState{From: from, To: relation.To, Kind: relation.Kind, Properties: relation.Properties.Clone(), Metadata: metadata}
 }
 
 func dedupeRelations(values []relationState) []relationState {
@@ -512,12 +519,13 @@ func cloneRelation(link relationState) relationState {
 		metadata := link.Metadata.Clone()
 		clone.Metadata = &metadata
 	}
+	clone.Properties = link.Properties.Clone()
 	return clone
 }
 
 func relationView(link relationState) RelationView {
 	clone := cloneRelation(link)
-	return RelationView{From: clone.From, To: clone.To, Kind: clone.Kind, Metadata: clone.Metadata}
+	return RelationView{From: clone.From, To: clone.To, Kind: clone.Kind, Properties: clone.Properties, Metadata: clone.Metadata}
 }
 
 // persistentState reports the stronger process-restart guarantee. Ordinary
@@ -571,10 +579,11 @@ type itemState struct {
 }
 
 type relationState struct {
-	From     string              `json:"from"`
-	To       model.Ref           `json:"to"`
-	Kind     string              `json:"kind"`
-	Metadata *model.LinkMetadata `json:"metadata,omitempty"`
+	From       string               `json:"from"`
+	To         model.Ref            `json:"to"`
+	Kind       string               `json:"kind"`
+	Properties model.LinkProperties `json:"properties,omitempty"`
+	Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
 }
 type claimState struct {
 	Principal  model.PrincipalRef `json:"principal"`
@@ -994,7 +1003,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 				copy := metadata.Clone()
 				metadata = &copy
 			}
-			links = append(links, relationState{From: itemID, To: link.To, Kind: link.Kind, Metadata: metadata})
+			links = append(links, relationState{From: itemID, To: link.To, Kind: link.Kind, Properties: link.Properties.Clone(), Metadata: metadata})
 		}
 		item := itemState{
 			ID: itemID, RunID: runID, Label: input.Label, Title: input.Title, Type: itemType,
@@ -1548,7 +1557,7 @@ func dedupeRelationViews(values []RelationView) []RelationView {
 	result := make([]RelationView, 0, len(values))
 	seen := make(map[string]struct{}, len(values))
 	for _, relation := range values {
-		state := relationState{From: relation.From, To: relation.To, Kind: relation.Kind, Metadata: relation.Metadata}
+		state := relationState{From: relation.From, To: relation.To, Kind: relation.Kind, Properties: relation.Properties, Metadata: relation.Metadata}
 		key := relationKey(state)
 		if _, ok := seen[key]; ok {
 			continue
@@ -1896,7 +1905,7 @@ func (p *Provider) relationMutation(ctx context.Context, by model.PrincipalRef, 
 			return model.Commit{}, err
 		}
 	}
-	relation := relationState{From: req.From.ID, To: req.To, Kind: req.Kind, Metadata: req.Metadata}
+	relation := relationState{From: req.From.ID, To: req.To, Kind: req.Kind, Properties: req.Properties.Clone(), Metadata: req.Metadata}
 	changed := false
 	if fromWorkflow {
 		var err error
@@ -2148,7 +2157,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		item.Comments = append(item.Comments, commentState{Body: comment.Body, Principal: comment.Principal, Time: comment.Time})
 	}
 	for _, link := range req.Inbound {
-		item.Inbound = append(item.Inbound, relationState{From: link.From, To: model.RefByID(itemID, model.Natural64(0)), Kind: link.Kind, Metadata: link.Metadata})
+		item.Inbound = append(item.Inbound, relationState{From: link.From, To: model.RefByID(itemID, model.Natural64(0)), Kind: link.Kind, Properties: link.Properties.Clone(), Metadata: link.Metadata})
 	}
 	value.Items[itemID] = item
 	// The source may already have mixed edges indexed on workflow targets.

@@ -93,7 +93,7 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 				ref := relation.To
 				row.doc.Parent = &ref
 			} else {
-				row.doc.Links = append(row.doc.Links, pipeline.Link{To: relation.To, Kind: relation.Kind, Metadata: relation.Metadata})
+				row.doc.Links = append(row.doc.Links, pipeline.Link{To: relation.To, Kind: relation.Kind, Properties: relation.Properties.Clone(), Metadata: relation.Metadata})
 			}
 			graph[relation.From] = row
 		}

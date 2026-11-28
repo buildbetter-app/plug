@@ -402,6 +402,7 @@ type LinkRequest struct {
 	From       model.Ref
 	To         model.Ref
 	Kind       string
+	Properties model.LinkProperties
 	Metadata   *model.LinkMetadata
 	Expect     []model.Precondition
 }

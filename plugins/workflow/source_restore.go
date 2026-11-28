@@ -258,7 +258,7 @@ func inspectSourceReverseImage(ctx context.Context, logical []byte, decode func(
 				if !known(link.From) || !known(link.To.ID) || link.From == link.To.ID || index == 0 && link.From != id || index == 1 && link.To.ID != id {
 					return empty, sourceRefusal("unmapped or inconsistent reverse relation")
 				}
-				if err := validateRelation(RelationSpec{To: link.To, Kind: link.Kind, Metadata: link.Metadata}); err != nil {
+				if err := validateRelation(RelationSpec{To: link.To, Kind: link.Kind, Properties: link.Properties, Metadata: link.Metadata}); err != nil {
 					return empty, sourceRefusal("malformed reverse relation: " + err.Error())
 				}
 				key := relationKey(link)
