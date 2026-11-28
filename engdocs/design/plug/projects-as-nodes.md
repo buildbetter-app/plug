@@ -73,18 +73,22 @@ strictly rejected by the ontology decoder.
   },
   "allocator": {
     "default_prefix": null,
-    "id_shape": "hex32~",
+    "id_shape": "base36-counter",
+    "id_min_length": 10,
     "prefix_resolver": "global-default"
   }
 }
 ```
 
-The default allocator has no prefix. With no trusted hook or plugin decision, a
-new ID is exactly 32 lowercase hexadecimal characters followed by `~`, for
-example `4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~`. The trailing `~` is outside the
-slug grammar, so an unprefixed ID cannot be mistaken for a slug. A trusted
-hook may choose a validated prefix before minting. All IDs and slugs still
-share one uniqueness registry, so a custom prefix cannot create a collision.
+The default allocator has no prefix. With no trusted hook or plugin decision,
+a new ID is a lowercase base36 token from the store's monotonic allocator
+counter, left-padded to at least 10 characters, for example
+`0000000001`. The width increases by one when the counter no longer fits the
+current width. This makes no-hook IDs short and readable while preserving a
+deterministic growth rule. Prefix hooks prepend a validated prefix to the same
+suffix. All IDs and slugs share one uniqueness registry, including archived
+records and slug tombstones. A candidate that equals any ID or slug is refused
+and the allocator advances before publication.
 
 `scope_types` refers to ordinary entries in `types`. A selector resolves a
 node by immutable ID, checks its declared type and evaluates the declared
@@ -145,7 +149,7 @@ the compiled per-type fields.
 
 ```json
 {
-  "id": "4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~",
+  "id": "0000000001",
   "type": "project",
   "name": "Payments",
   "slug": "payments",
@@ -168,19 +172,21 @@ The store reserves every ID and slug in one namespace, including archived
 records and slug tombstones.
 
 A slug may be changed by an authorized update. The former value becomes a
-non-reusable tombstone with its node ID and retirement revision. There is no
-current-read redirect or alias. A historical read at a revision where that
-slug was live may resolve it, while a current lookup returns a typed
-`slug_retired` or `not_found` result. This preserves unambiguous references
-without making display names or old slugs grant authority.
+non-reusable tombstone with its node ID and retirement revision. A historical
+read at a revision where that slug was live may resolve it. A current lookup
+returns a typed `slug_retired` result with the canonical ID URI, and HTTP URI
+adapters may represent that result as `410 Gone` or an explicit redirect. This
+preserves unambiguous references without making display names or old slugs
+grant authority.
 
-Every RPC and CLI command that accepts a node reference uses the canonical
-union `{ "id": "..." }` or `{ "slug": "..." }` and rejects requests that
-provide neither or both. Resolution checks the selected namespace, then the
-node's active incarnation and visibility. Cursors, grants, edge endpoints,
-and changeset references always carry the immutable ID even when a caller
-entered a slug. A legacy bare string is accepted only by adapters that must
-serve pre-`R` traffic and is decoded by the legacy contract.
+Every RPC and CLI command that accepts a node reference accepts either the
+canonical union `{ "id": "..." }` or `{ "slug": "..." }`, and rejects a
+structured reference that provides neither or both. Scalar CLI and URI forms
+resolve the exact ID namespace first and then the current slug namespace. The
+node's active incarnation and visibility are checked after resolution. Cursors,
+grants, edge endpoints, and changeset references always carry the immutable ID
+even when a caller entered a slug. Pre-`R` adapters retain their legacy
+project-string decoder until cutover.
 
 Everything else, including description and labels, belongs to the type's
 ontology fields. The default project type therefore has real typed properties
@@ -255,8 +261,8 @@ continues to carry ordinary dependency and parent edges.
 
 ```json
 {
-  "source": {"id": "2d8a0e7b1c4f9a6d3e5f7081b2c4d6e8~", "branch": 0},
-  "target": {"id": "4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~", "branch": 0},
+  "source": {"id": "0000000002", "branch": 0},
+  "target": {"id": "0000000001", "branch": 0},
   "kind": "scope",
   "relation": "scope",
   "properties": {"home": true},
@@ -321,7 +327,7 @@ authorization-aware methods. The mapper normalizes it into one internal
   "params": {
     "limit": 50,
     "_meta": {
-      "scope": {"type": "project", "id": "4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~"}
+      "scope": {"type": "project", "id": "0000000001"}
     }
   }
 }
@@ -350,40 +356,45 @@ Archived Beads source data and historical bodies keep their original spelling.
 
 ## Node references and URI scheme
 
-The canonical URI scheme is `plug://<authority>/node/<kind>/<value>` with an
-optional `rev` query parameter. `<authority>` is a stable logical store
-authority selected in the store configuration. It is not a DNS host, user
-name or project slug, and it maps to one store incarnation at resolution time.
-The `<value>` path segment is percent-encoded as a URI segment, including any
-literal `/`, `?`, `#`, or `%` characters.
+The canonical URI is `plug://<authority>/<id-or-slug>[?rev=<natural>]`.
+`<authority>` is the DNS name that identifies a Plug ledger in a distributed
+deployment. It is lowercase and percent-encoded as an authority. Several
+ledgers may share one host by running one Plug process per ledger behind a
+reverse proxy that routes their DNS names. The empty authority form
+`plug:///<id-or-slug>` addresses the caller's configured default ledger.
 
 ```text
-plug://ledger-main/node/id/4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~
-plug://ledger-main/node/slug/payments
-plug://ledger-main/node/id/prj-4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~?rev=812
-plug://ledger-main/node/slug/payments-platform?rev=812
+plug://ledger-prod/0000000001
+plug://ledger-prod/payments
+plug://ledger-prod/0000000001?rev=812
+plug:///payments
 ```
 
-`kind` is exactly `id` or `slug`. `rev` is an optional non-negative decimal
-revision. Resolution first authenticates the authority against the current
-store incarnation, then looks up the selected ID or current slug and checks
-visibility. An ID URI is stable across rename and slug changes. A slug URI
-resolves only while that slug is current. With `rev`, the resolver uses the
-historical node image and slug-tombstone history at that revision, subject to
-the caller's historical-read permission. Invalid authority, kind, encoding or
-revision has a typed URI error. A retired slug has no redirect.
+The path value is one percent-encoded segment. Resolution authenticates the
+authority against the selected ledger, rejects dot segments, encoded slashes,
+empty values and noncanonical casing, then tries the exact ID namespace before
+the current slug namespace. A reference is unambiguous because the store
+rejects every ID equal to any current or historical slug and every slug equal
+to any current or historical ID. An optional `rev` is a non-negative decimal
+revision and selects the retained node image at that revision after the caller
+passes historical-read authorization. A URI resolved by slug can be rendered
+as the stable ID URI. A retired slug returns a typed `slug_retired` tombstone
+with its former node ID and canonical ID URI. HTTP adapters may expose that
+result as `410 Gone` with the canonical link or an explicit redirect. RPC
+adapters return the typed result and never silently change a grant.
 
-URI values are presentation references. Cursors, grants, edge endpoints,
-changesets, and replay commitments remain ID-based, so a renamed or retired
-slug cannot change authorization or invalidate an ID-bound cursor. Adapters may
-emit a URI alongside the typed `{id}` or `{slug}` reference, but they do not
-invent an authority or silently convert a slug into a grant.
+Every RPC command accepts either an ID or a slug through the canonical
+reference union `{ "id": "..." }` or `{ "slug": "..." }`. A scalar adapter uses
+the same exact-ID-then-current-slug rule. Cursors, grants, edge endpoints,
+changesets and replay commitments always carry the immutable ID, even when a
+caller entered a slug. The flat URI is a presentation reference and cannot be used as an
+authorization token.
 
 ## Creation-time prefix hook
 
-The default allocator has one global prefix. Prefix state is still keyed by
-prefix for collision checks and continuation, but it is no longer selected from
-a home project. Existing IDs, child suffixes, allocator journals, source IDs,
+The allocator supports one global prefix, which is null by default. Prefix
+state is still keyed by prefix for collision checks and continuation, but it is
+not selected from a home project by core code. Existing IDs, child suffixes, allocator journals, source IDs,
 and historical references never change.
 
 The pipeline composition root receives a trusted `PrefixResolver`.
@@ -433,12 +444,12 @@ IDs. A duplicate abbreviation is rejected or explicitly overridden before a
 project can be a home scope.
 
 For a project node the plugin's prefix decision is `prj-` followed by the
-allocator's unprefixed suffix. For an issue-like node with exactly one active
+allocator's base36 suffix. For an issue-like node with exactly one active
 home scope, it reads that project's stored abbreviation and chooses the
 abbreviation plus `-` as the prefix. If the declared membership rule has no
 unique home target, the plugin refuses creation rather than guessing. For
 other node types, or for a missing hook decision, the global nil prefix and
-`hex32~` shape apply. These are plugin decisions passed through the generic
+adaptive base36 shape apply. These are plugin decisions passed through the generic
 `PrefixResolver`, not core special cases.
 
 When a caller leaves `slug` unset, the plugin derives it from `name` using the
@@ -481,7 +492,7 @@ scope commitment. The decoded commitment contains the following values.
 
 ```json
 {
-  "scope": {"type": "project", "id": "4f9c2a0e7b1d4c8f9a2e6d1b3c5f7081~"},
+  "scope": {"type": "project", "id": "0000000001"},
   "relation": "scope",
   "ontologyRevision": 42,
   "ontologyDigest": "sha256:...",
