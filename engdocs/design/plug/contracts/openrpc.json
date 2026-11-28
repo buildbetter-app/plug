@@ -1660,6 +1660,14 @@
           "required": true
         },
         {
+          "name": "properties",
+          "required": false,
+          "schema": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        {
           "name": "targetKind",
           "required": false,
           "schema": {
@@ -7794,6 +7802,11 @@
             "$ref": "#/components/schemas/LinkMetadata",
             "description": "Typed predicates apply only to waits-for; opaque nativeExtensions apply to every kind. Omission preserves existing metadata on re-add; explicit {} selects all-children without also_blocks."
           },
+          "properties": {
+            "type": "object",
+            "additionalProperties": {},
+            "description": "Ontology-declared typed edge properties. Omitted properties preserve legacy link bytes."
+          },
           "targetKind": {
             "$ref": "#/components/schemas/LinkTargetKind"
           }
@@ -11540,6 +11553,10 @@
             "type": "string",
             "minLength": 1
           },
+          "properties": {
+            "type": "object",
+            "additionalProperties": {}
+          },
           "metadata": {
             "type": "object",
             "additionalProperties": true
@@ -11564,6 +11581,10 @@
           "kind": {
             "type": "string",
             "minLength": 1
+          },
+          "properties": {
+            "type": "object",
+            "additionalProperties": {}
           },
           "metadata": {
             "type": "object",

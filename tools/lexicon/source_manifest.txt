@@ -109,6 +109,7 @@ internal/acceptance/harness_test.go
 internal/acceptance/inputs.go
 internal/acceptance/projection.go
 internal/acceptance/trace.go
+internal/api/wire/link_properties_contract_test.go
 internal/cli/BUILD.bazel
 internal/cli/README.md
 internal/cli/agent.go
