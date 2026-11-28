@@ -12,6 +12,7 @@ import (
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,51 @@ import (
 var errStale = errors.New("pipeline stale snapshot")
 var keyPattern = regexp.MustCompile(`(?i)^(?:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|[0-7][0-9A-HJKMNP-TV-Z]{25})$`)
 var uuidLike = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func linkPath(kind, target, property string) string {
+	frame := func(value string) string { return strconv.Itoa(len(value)) + ":" + value }
+	path := "link:" + frame(kind) + frame(target)
+	if property != "" {
+		path += frame("properties") + frame(property)
+	}
+	return path
+}
+
+func parseLinkPath(path string) (kind, target, property string, ok bool) {
+	if !strings.HasPrefix(path, "link:") {
+		return "", "", "", false
+	}
+	rest := strings.TrimPrefix(path, "link:")
+	read := func() (string, bool) {
+		at := strings.IndexByte(rest, ':')
+		if at <= 0 {
+			return "", false
+		}
+		length, err := strconv.Atoi(rest[:at])
+		if err != nil || length < 0 || len(rest) < at+1+length {
+			return "", false
+		}
+		value := rest[at+1 : at+1+length]
+		rest = rest[at+1+length:]
+		return value, true
+	}
+	var present bool
+	if kind, present = read(); !present {
+		return "", "", "", false
+	}
+	if target, present = read(); !present {
+		return "", "", "", false
+	}
+	if rest == "" {
+		return kind, target, "", true
+	}
+	marker, present := read()
+	if !present || marker != "properties" || rest == "" {
+		return "", "", "", false
+	}
+	property, present = read()
+	return kind, target, property, present && rest == ""
+}
 
 func validKey(key string) bool {
 	if keyPattern.MatchString(key) {
@@ -813,15 +859,12 @@ func (p *prepared) changeRecords() []model.ChangeRecord {
 
 func changedPath(path string) string {
 	escape := func(part string) string { return strings.ReplaceAll(strings.ReplaceAll(part, "~", "~0"), "/", "~1") }
-	if name, ok := strings.CutPrefix(path, "links."); ok {
-		parts := strings.Split(name, ".")
-		if len(parts) >= 2 {
-			result := "/links/" + escape(parts[0]) + "/" + escape(parts[1])
-			if len(parts) >= 4 && parts[2] == "properties" {
-				result += "/properties/" + escape(strings.Join(parts[3:], "."))
-			}
-			return result
+	if kind, target, property, ok := parseLinkPath(path); ok {
+		result := "/links/" + escape(kind) + "/" + escape(target)
+		if property != "" {
+			result += "/properties/" + escape(property)
 		}
+		return result
 	}
 	if name, ok := strings.CutPrefix(path, "fields."); ok {
 		return "/fields/" + escape(name)

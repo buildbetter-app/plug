@@ -40,9 +40,9 @@ type pending struct {
 }
 
 func markLinkPropertyPaths(setBy map[string]string, kind string, target model.Ref, properties model.LinkProperties) {
-	setBy["links."+kind+"."+target.ID] = "request"
+	setBy[linkPath(kind, target.ID, "")] = "request"
 	for property := range properties {
-		setBy["links."+kind+"."+target.ID+".properties."+property] = "request"
+		setBy[linkPath(kind, target.ID, property)] = "request"
 	}
 }
 

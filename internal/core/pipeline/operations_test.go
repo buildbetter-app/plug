@@ -114,6 +114,17 @@ func TestLinkPropertyChangesAppearInHistoryPaths(t *testing.T) {
 	}
 }
 
+func TestLinkHistoryPathFramesDotsInRelationAndTarget(t *testing.T) {
+	path := linkPath("custom.kind", "target.with.dots", "health.check")
+	kind, target, property, ok := parseLinkPath(path)
+	if !ok || kind != "custom.kind" || target != "target.with.dots" || property != "health.check" {
+		t.Fatalf("parsed link path=%q, %q, %q, %v", kind, target, property, ok)
+	}
+	if got := changedPath(path); got != "/links/custom.kind/target.with.dots/properties/health.check" {
+		t.Fatalf("changed path=%q", got)
+	}
+}
+
 func TestDependencyEndpointIdentityRefusesRetypeAndWrongKindUnlink(t *testing.T) {
 	h := setup(t)
 	w := h.writer()
