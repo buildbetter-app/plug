@@ -451,7 +451,7 @@ func TestCustomOntologyWritesAcrossMigrationRevision(t *testing.T) {
 func TestDeclaredEdgePropertyTypesCheckedOnWriteAndRestore(t *testing.T) {
 	f := setup(t)
 	doc := ontology.DefaultDocument()
-	doc.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Properties: map[string]ontology.Field{"signed": {Type: "boolean", Required: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "signed", Property: "signed"}}}}
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Properties: map[string]ontology.Field{"signed": {Type: "boolean", Required: true}}}}
 	snapshot, problems := ontology.Compile(doc, nil, nil)
 	if len(problems) != 0 {
 		t.Fatal(problems)

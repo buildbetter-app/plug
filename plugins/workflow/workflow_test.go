@@ -1034,6 +1034,36 @@ func TestClaimNextWithResourcesBindsDirectSelectorAndIntersectsTypes(t *testing.
 	}
 }
 
+func TestStagedWorkflowRefusesInvalidFinalRelationWithoutChangingCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	state := &testDurableState{}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithEdgeValidator(func(project, kind string, properties model.LinkProperties) error {
+		if project == "project" && kind == "custom" && string(properties["flag"]) != "true" {
+			return fail("invalid_params", "invalid flag")
+		}
+		return nil
+	})
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	meta := model.WriteMeta{Method: "x.workflow.invoke", Project: "project", Agent: "owner", AgentLabel: "owner", IdempotencyKey: strings.Repeat("a", 64)}
+	run, err := provider.Invoke(ctx, by, InvokeRequest{Template: "edges", Project: "project", Mode: "ephemeral", Checklist: []ChecklistItem{{Label: "a", Title: "a"}, {Label: "b", Title: "b"}}}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := append([]byte(nil), state.value...)
+	staged, stage := provider.staged()
+	meta.Method, meta.IdempotencyKey = "bead.link", strings.Repeat("b", 64)
+	req := LinkRequest{From: model.Ref{ID: run.Items[0].ID}, To: model.Ref{ID: run.Items[1].ID}, Kind: "custom", Properties: model.LinkProperties{"flag": json.RawMessage(`"true"`)}}
+	_, err = staged.Link(ctx, by, req, meta)
+	var typed *model.Error
+	if !errors.As(err, &typed) || typed.Data.Code != "invalid_params" || stage.written || !bytes.Equal(before, state.value) {
+		t.Fatalf("invalid final edge admitted or changed checkpoint: err=%v staged=%t", err, stage.written)
+	}
+}
+
 func TestRepeatedWorkflowLinkRetainsPropertiesOnBothEndpoints(t *testing.T) {
 	ctx := context.Background()
 	provider, err := New(&testDurableState{})
