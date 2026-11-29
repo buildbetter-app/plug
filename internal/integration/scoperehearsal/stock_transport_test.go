@@ -155,10 +155,43 @@ func TestStockColdStartAfterMarkedWritesRequiresCurrentScopeCoverage(t *testing.
 
 func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 	ctx := t.Context()
-	path, proof, _ := migratedShadow(t, 1)
 	const authority = "plug.example.test"
+	const parentID, ordinaryID, visibleID, deletedID = "private-parent", "private-neighbor", "visible-neighbor", "retained-owner"
 	keys := authnapikey.New(authnapikey.Config{})
 	by := model.PrincipalRef{Kind: "user", ID: "user:viewer"}
+	child := model.RefByID("task-1", "0")
+	var before, at model.Revision
+	path, proof, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		ids := []string{parentID, ordinaryID, visibleID, deletedID}
+		creates := make([]model.Op, 0, len(ids))
+		for _, id := range ids {
+			creates = append(creates, model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Type: "issue", Project: "Current", Fields: map[string]any{"title": id}}})
+		}
+		writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithIDGenerator(func() (string, error) {
+			if len(ids) == 0 {
+				return "", fmt.Errorf("unexpected fixture ID allocation")
+			}
+			id := ids[0]
+			ids = ids[1:]
+			return id, nil
+		}))
+		write := func(key string, ops ...model.Op) model.Revision {
+			t.Helper()
+			commit, err := writer.Apply(ctx, by, model.ChangeSet{Ops: ops}, model.WriteMeta{Method: "tx.apply", Project: "Current", IdempotencyKey: strings.Repeat(key, 32)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return commit.Revision
+		}
+		edge := func(kind, target, note string) model.Op {
+			return model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: child, To: model.RefByID(target, "0"), LinkKind: kind, Properties: model.LinkProperties{"note": testJSON(t, note)}}}
+		}
+		before = write("1", creates...)
+		at = write("2", edge("parent-child", parentID, "private parent"), edge("related", ordinaryID, "private ordinary"), edge("related", visibleID, "visible relation"))
+		write("3", model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: child, Fields: map[string]any{"title": "Updated child"}}},
+			model.Op{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: model.RefByID(deletedID, "0")}})
+		return 3, 3
+	})
 	token, err := keys.Issue(by, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -167,8 +200,12 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 	runtime, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, Project: "Current", Authority: authority, AuthMode: "authenticated",
 		Auth: authn.Config{Provider: keys}, Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
-		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
-			if caller.Kind != by.Kind || caller.ID != by.ID || revoked.Load() && (ref.ID == "scope-now" || ref.ID == "scope-old" || ref.ID == "gone-1") {
+		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			head := current.Snapshot().At
+			if head == nil || *head != model.Natural64(proof.Commitment.Revision) {
+				t.Errorf("authorized %s against revision %v, want current revision %d", ref.ID, head, proof.Commitment.Revision)
+			}
+			if caller.Kind != by.Kind || caller.ID != by.ID || revoked.Load() && (ref.ID == parentID || ref.ID == ordinaryID || ref.ID == deletedID) {
 				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 			}
 			return nil
@@ -178,24 +215,6 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.Close(context.Background())
-	opts := append(service.NodeIdentityOptions(runtime.Store, nil), pipeline.WithOntology(identityOntology(t, runtime.Store)))
-	writer := pipeline.New(runtime.Store, runtime.Lease, opts...)
-	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
-	child := ref("task-1")
-	edge := func(kind, target, note string) model.Op {
-		return model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: child, To: ref(target), LinkKind: kind, Properties: model.LinkProperties{"note": testJSON(t, note)}}}
-	}
-	write := func(key string, ops ...model.Op) model.Revision {
-		t.Helper()
-		commit, err := writer.Apply(ctx, by, model.ChangeSet{Ops: ops}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat(key, 32)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return commit.Revision
-	}
-	at := write("1", edge("parent-child", "scope-now", "private parent"), edge("related", "scope-old", "private ordinary"), edge("related", "scope-gone", "visible relation"))
-	write("2", model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: child, Name: "Updated child", Fields: map[string]any{}}})
-
 	// CLI and raw calls use the authenticated JSON-RPC transport on loopback.
 	// The node request exercises the existing DNS-bound HTTPS handler in process.
 	rpcServer := httptest.NewServer(runtime.HTTPHandler)
@@ -214,6 +233,7 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		var out struct {
 			Bead struct {
 				ID, Name string
+				Fields   struct{ Title string }
 				Parent   any
 				Links    []struct {
 					To         model.Ref
@@ -224,28 +244,25 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		if err := json.Unmarshal(raw, &out); err != nil || out.Bead.ID != child.ID {
 			t.Fatalf("node data: %s %v", raw, err)
 		}
-		wantName := "Updated child"
-		if historical {
-			wantName = child.ID
-		}
-		if out.Bead.Name != wantName {
+		if historical && (out.Bead.Fields.Title != child.ID || out.Bead.Name != "") ||
+			!historical && out.Bead.Name != "Updated child" {
 			t.Fatalf("selected content: %s", raw)
 		}
-		want := map[string]string{"scope-gone": "visible relation"}
+		want := map[string]string{visibleID: "visible relation"}
 		if limited {
 			if !reflect.DeepEqual(out.Bead.Parent, map[string]any{"exists": true}) {
 				t.Fatalf("denied parent: %s", raw)
 			}
-			for _, secret := range []string{"scope-now", "scope-old", "private parent", "private ordinary"} {
+			for _, secret := range []string{parentID, ordinaryID, "private parent", "private ordinary"} {
 				if bytes.Contains(raw, []byte(secret)) {
 					t.Fatalf("hidden endpoint in %s", raw)
 				}
 			}
 		} else {
-			if out.Bead.Parent != "scope-now" {
+			if out.Bead.Parent != parentID {
 				t.Fatalf("permitted parent: %s", raw)
 			}
-			want["scope-now"], want["scope-old"] = "private parent", "private ordinary"
+			want[parentID], want[ordinaryID] = "private parent", "private ordinary"
 		}
 		got := map[string]string{}
 		for _, link := range out.Bead.Links {
@@ -257,16 +274,16 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 	}
 	for _, limited := range []bool{false, true} {
 		revoked.Store(limited)
-		// The fixture deleted gone-1 before migration. Its version at revision
-		// one remains readable by ID under a current grant.
-		deleted := model.NodeRefByID("gone-1")
+		// The retained owner existed at both selected revisions, after the
+		// protected ontology was installed, and was deleted before migration.
+		deleted := model.NodeRefByID(deletedID)
 		for _, request := range []struct {
 			method string
 			params map[string]any
 		}{
-			{"bead.get", map[string]any{"id": deleted, "asOf": map[string]any{"revision": 1}}},
-			{"history.get", map[string]any{"ref": deleted, "asOf": map[string]any{"revision": 1}}},
-			{"history.diff", map[string]any{"ref": deleted, "fromRevision": 1, "toRevision": 2}},
+			{"bead.get", map[string]any{"id": deleted, "asOf": map[string]any{"revision": before}}},
+			{"history.get", map[string]any{"ref": deleted, "asOf": map[string]any{"revision": before}}},
+			{"history.diff", map[string]any{"ref": deleted, "fromRevision": before, "toRevision": at}},
 		} {
 			reply, err := core.Call(ctx, request.method, request.params, "")
 			if limited {
@@ -296,10 +313,10 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 				method string
 				params map[string]any
 			}{
-				{"bead.get", map[string]any{"id": model.NodeRefByID("scope-old")}},
-				{"bead.get", map[string]any{"id": model.NodeRefByID("scope-old"), "asOf": map[string]any{"revision": at}}},
-				{"history.get", map[string]any{"ref": model.NodeRefByID("scope-old"), "asOf": map[string]any{"revision": at}}},
-				{"history.diff", map[string]any{"ref": model.NodeRefByID("scope-old"), "fromRevision": proof.Commitment.Revision, "toRevision": at}},
+				{"bead.get", map[string]any{"id": model.NodeRefByID(ordinaryID)}},
+				{"bead.get", map[string]any{"id": model.NodeRefByID(ordinaryID), "asOf": map[string]any{"revision": at}}},
+				{"history.get", map[string]any{"ref": model.NodeRefByID(ordinaryID), "asOf": map[string]any{"revision": at}}},
+				{"history.diff", map[string]any{"ref": model.NodeRefByID(ordinaryID), "fromRevision": before, "toRevision": at}},
 			} {
 				reply, err := core.Call(ctx, request.method, request.params, "")
 				var denied *wire.Error
@@ -313,7 +330,9 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 			params map[string]any
 		}{
 			{"history.get", map[string]any{"ref": model.NodeRefByID(child.ID), "asOf": map[string]any{"revision": at}}},
-			{"history.diff", map[string]any{"ref": model.NodeRefByID(child.ID), "fromRevision": proof.Commitment.Revision, "toRevision": at}},
+			{"history.diff", map[string]any{"ref": model.NodeRefByID(child.ID), "fromRevision": before, "toRevision": at}},
+			{"history.get", map[string]any{"ref": model.NodeRefByID(child.ID), "asOf": map[string]any{"revision": proof.Commitment.Revision}}},
+			{"history.diff", map[string]any{"ref": model.NodeRefByID(child.ID), "fromRevision": before, "toRevision": proof.Commitment.Revision}},
 		} {
 			reply, err := core.Call(ctx, history.method, history.params, "")
 			if err != nil {
@@ -326,7 +345,7 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 			if !bytes.Contains(reply.JSON, []byte("visible relation")) {
 				t.Fatalf("readable history relation missing: %s", reply.JSON)
 			}
-			for _, token := range []string{"private parent", "private ordinary", "scope-now", "scope-old"} {
+			for _, token := range []string{"private parent", "private ordinary", parentID, ordinaryID} {
 				if bytes.Contains(reply.JSON, []byte(token)) == limited {
 					t.Fatalf("unexpected %s disclosure: %s", history.method, reply.JSON)
 				}
