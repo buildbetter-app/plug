@@ -1,9 +1,11 @@
 package model
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -254,6 +256,38 @@ func ValidateLinkTarget(kind LinkTargetKind, target Ref) error {
 // without making storage aware of individual property names.
 type LinkProperties map[string]json.RawMessage
 
+const (
+	// LinkPropertyKeyMaxBytes bounds names before they enter ontology or index
+	// keys. Keys are lowercase ASCII with optional interior '-' or '_'.
+	LinkPropertyKeyMaxBytes = 64
+	// LinkPropertyValueMaxBytes bounds each canonical JSON value stored on an
+	// edge. The bound applies to the canonical UTF-8 representation.
+	LinkPropertyValueMaxBytes = 64 << 10
+	// LinkPropertyMaxDepth bounds nested arrays and objects in one value.
+	LinkPropertyMaxDepth = 8
+)
+
+var linkPropertyKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+// UnmarshalJSON validates properties at every stored-image and wire boundary,
+// before callers can accidentally retain noncanonical bytes.
+func (p *LinkProperties) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*p = nil
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	properties := LinkProperties(raw)
+	if err := ValidateLinkProperties(properties); err != nil {
+		return err
+	}
+	*p = properties
+	return nil
+}
+
 func (p LinkProperties) Clone() LinkProperties {
 	if p == nil {
 		return nil
@@ -267,14 +301,68 @@ func (p LinkProperties) Clone() LinkProperties {
 
 func ValidateLinkProperties(properties LinkProperties) error {
 	for key, value := range properties {
-		if key == "" || !utf8.ValidString(key) {
-			return fmt.Errorf("link properties require nonempty UTF-8 keys")
+		if len(key) == 0 || len(key) > LinkPropertyKeyMaxBytes || !utf8.ValidString(key) || !linkPropertyKeyPattern.MatchString(key) {
+			return fmt.Errorf("link properties[%q] key must match [a-z][a-z0-9_-]{0,63}", key)
 		}
-		if len(value) == 0 || !json.Valid(value) {
-			return fmt.Errorf("link properties[%q] must be one valid JSON value", key)
+		if len(value) == 0 || len(value) > LinkPropertyValueMaxBytes || !json.Valid(value) {
+			return fmt.Errorf("link properties[%q] must be valid JSON no larger than %d bytes", key, LinkPropertyValueMaxBytes)
+		}
+		canonical, depth, err := canonicalLinkProperty(value)
+		if err != nil {
+			return fmt.Errorf("link properties[%q]: %w", key, err)
+		}
+		if depth > LinkPropertyMaxDepth {
+			return fmt.Errorf("link properties[%q] exceeds maximum nesting depth %d", key, LinkPropertyMaxDepth)
+		}
+		if len(canonical) > LinkPropertyValueMaxBytes {
+			return fmt.Errorf("link properties[%q] canonical value exceeds %d bytes", key, LinkPropertyValueMaxBytes)
+		}
+		if !bytes.Equal(canonical, value) {
+			return fmt.Errorf("link properties[%q] must use canonical JSON", key)
 		}
 	}
 	return nil
+}
+
+func canonicalLinkProperty(raw json.RawMessage) ([]byte, int, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, 0, fmt.Errorf("must be one valid JSON value")
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err == nil {
+		return nil, 0, fmt.Errorf("must contain one JSON value")
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return nil, 0, fmt.Errorf("cannot canonicalize JSON: %w", err)
+	}
+	return canonical, linkPropertyDepth(value), nil
+}
+
+func linkPropertyDepth(value any) int {
+	switch value := value.(type) {
+	case []any:
+		depth := 1
+		for _, item := range value {
+			if child := 1 + linkPropertyDepth(item); child > depth {
+				depth = child
+			}
+		}
+		return depth
+	case map[string]any:
+		depth := 1
+		for _, item := range value {
+			if child := 1 + linkPropertyDepth(item); child > depth {
+				depth = child
+			}
+		}
+		return depth
+	default:
+		return 0
+	}
 }
 
 type LinkOp struct {

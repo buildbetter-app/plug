@@ -19,6 +19,21 @@ type hierarchyQueryReader struct {
 	queries int
 }
 
+func TestDecodeDocumentValidatesStoredLinkProperties(t *testing.T) {
+	for name, properties := range map[string]string{
+		"bad key":      `"Bad":true`,
+		"noncanonical": `"value":{"z":1,"a":2}`,
+		"too deep":     `"value":[[[[[[[[[true]]]]]]]]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"id":"pl-child","type":"issue","fields":{},"links":[{"kind":"related","to":{"id":"pl-parent"},"properties":{` + properties + `}}]}`)
+			if _, err := DecodeDocument(body); err == nil {
+				t.Fatal("malformed stored link properties were accepted")
+			}
+		})
+	}
+}
+
 func (r *hierarchyQueryReader) Snapshot() driver.View {
 	revision := model.Natural64(3)
 	return driver.View{Incarnation: "hierarchy-test", At: &revision}
@@ -255,6 +270,22 @@ func TestHierarchyDetachRequiresExplicitLegacyUnlink(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParentEdgePropertyReplacementRefusesCanonicalMetadataDrop(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create(""), create("")}}, meta(11))
+	parent, child := seed.Results[0].Ref, seed.Results[1].Ref
+	attach := model.Op{Kind: model.OpReparent, Reparent: &model.ReparentOp{Target: child, Parent: &parent}}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{attach}}, meta(12))
+	attach = link(child, parent, "parent-child")
+	attach.Link.Metadata = &model.LinkMetadata{NativeExtensions: map[string]string{"beads.note": `"kept"`}}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{attach}}, meta(13))
+	replacement := link(child, parent, "parent-child")
+	replacement.Link.Properties = model.LinkProperties{"role": json.RawMessage(`"owner"`)}
+	_, err := w.Apply(context.Background(), by, model.ChangeSet{Ops: []model.Op{replacement}}, meta(14))
+	code(t, err, "invalid_params")
 }
 
 func TestHierarchyOrderedWorkCannotCancelTheBound(t *testing.T) {

@@ -1058,7 +1058,7 @@ func TestB26AuxiliaryFieldsBlockersMixedRelationsAndAtomicRollback(t *testing.T)
 	dependent, blocker := model.RefByID(run.Items[0].ID, model.Natural64(0)), model.RefByID(run.Items[1].ID, model.Natural64(0))
 	if _, err := provider.Update(ctx, by, dependent, map[string]any{
 		"parent": blocker,
-		"links":  []RelationSpec{{To: blocker, Kind: "blocks"}},
+		"links":  []RelationSpec{{To: blocker, Kind: "blocks", Properties: model.LinkProperties{"home": json.RawMessage(`true`)}}},
 	}, meta("bead.update", "2")); err != nil {
 		t.Fatal(err)
 	}
@@ -1066,7 +1066,7 @@ func TestB26AuxiliaryFieldsBlockersMixedRelationsAndAtomicRollback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.Blocked || len(got.Labels) != 2 || got.Metadata["owner"] != "team" || got.Parent == nil || got.Parent.ID != blocker.ID || len(got.Links) != 1 {
+	if !got.Blocked || len(got.Labels) != 2 || got.Metadata["owner"] != "team" || got.Parent == nil || got.Parent.ID != blocker.ID || len(got.Links) != 1 || string(got.Links[0].Properties["home"]) != "true" {
 		t.Fatalf("auxiliary fields or blocker state were not exposed: %+v", got)
 	}
 	blockerView, err := provider.Get(ctx, by, blocker, meta("bead.get", "4"))

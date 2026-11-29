@@ -146,7 +146,7 @@ func (s *Service) WorkflowPromote(ctx context.Context, by model.PrincipalRef, re
 			if workflowRef(from) || workflowRef(edge.To) {
 				continue
 			}
-			ops = append(ops, model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: from, To: edge.To, LinkKind: edge.Kind, Metadata: edge.Metadata}})
+			ops = append(ops, model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: from, To: edge.To, LinkKind: edge.Kind, Properties: edge.Properties.Clone(), Metadata: edge.Metadata}})
 		}
 		comments := map[string][]pipeline.Comment{}
 		for _, comment := range item.Comments {
@@ -244,11 +244,11 @@ func (s *Service) WorkflowDemote(ctx context.Context, by model.PrincipalRef, req
 					continue
 				}
 				from := model.RefByID(id, model.Natural64(0))
-				cs.Ops = append(cs.Ops, model.Op{Kind: model.OpUnlink, Link: &model.LinkOp{From: from, To: edge.To, LinkKind: edge.Kind}})
+				cs.Ops = append(cs.Ops, model.Op{Kind: model.OpUnlink, Link: &model.LinkOp{From: from, To: edge.To, LinkKind: edge.Kind, Properties: edge.Properties.Clone()}})
 				if id == req.Source.ID {
-					image.Links = append(image.Links, workflowplugin.RelationSpec{To: edge.To, Kind: edge.Kind, Metadata: edge.Metadata})
+					image.Links = append(image.Links, workflowplugin.RelationSpec{To: edge.To, Kind: edge.Kind, Properties: edge.Properties.Clone(), Metadata: edge.Metadata})
 				} else {
-					image.Inbound = append(image.Inbound, workflowplugin.RelationView{From: id, To: req.Source, Kind: edge.Kind, Metadata: edge.Metadata})
+					image.Inbound = append(image.Inbound, workflowplugin.RelationView{From: id, To: req.Source, Kind: edge.Kind, Properties: edge.Properties.Clone(), Metadata: edge.Metadata})
 				}
 				revision := other.record.Revision
 				cs.Expect = append(cs.Expect, model.Precondition{Ref: from, Revision: &revision})

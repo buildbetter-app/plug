@@ -199,6 +199,9 @@ func DecodeDocument(body []byte) (Document, error) {
 		if err := model.ValidateLinkTarget(link.TargetKind, link.To); err != nil {
 			return d, err
 		}
+		if err := model.ValidateLinkProperties(link.Properties); err != nil {
+			return d, failure("invalid_params", err.Error())
+		}
 		link.TargetKind, _ = link.TargetKind.Normalized()
 	}
 	parent, err := HierarchyParent(d)

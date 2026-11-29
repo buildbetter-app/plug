@@ -66,6 +66,7 @@ func Compile(base Document, overlays map[string]Document, plugins PluginCatalog)
 		mergeDefinitions(merged.Statuses, overlay.Statuses, func(v Status) bool { return v.Archived }, func(v Status) Status { v.Archived = true; return v }, path+".statuses", add)
 		mergeDefinitions(merged.Workflows, overlay.Workflows, func(v Workflow) bool { return v.Archived }, func(v Workflow) Workflow { v.Archived = true; return v }, path+".workflows", add)
 		mergeDefinitions(merged.Types, overlay.Types, func(v Type) bool { return v.Archived }, func(v Type) Type { v.Archived = true; return v }, path+".types", add)
+		mergeDefinitions(merged.EdgeKinds, overlay.EdgeKinds, func(v EdgeKind) bool { return v.Archived }, func(v EdgeKind) EdgeKind { v.Archived = true; return v }, path+".edge_kinds", add)
 		mergeDefinitions(merged.GateKinds, overlay.GateKinds, func(v GateKind) bool { return v.Archived }, func(v GateKind) GateKind { v.Archived = true; return v }, path+".gate_kinds", add)
 		compiled.projects[project] = compileEffective(merged, plugins, path, add)
 	}
@@ -116,6 +117,9 @@ func cloneDocument(doc Document) (Document, error) {
 	}
 	if copy.Types == nil {
 		copy.Types = map[string]Type{}
+	}
+	if copy.EdgeKinds == nil {
+		copy.EdgeKinds = map[string]EdgeKind{}
 	}
 	if copy.GateKinds == nil {
 		copy.GateKinds = map[string]GateKind{}
@@ -170,6 +174,58 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 		if isManualResolver(gate.Resolver) {
 			if _, err := gateMinApprovals(gate); err != nil {
 				add(path+".params.min_approvals", err.Error())
+			}
+		}
+	}
+	for _, key := range keys(doc.EdgeKinds) {
+		edge := doc.EdgeKinds[key]
+		path := prefix + ".edge_kinds." + key
+		checkKey(key, path, add)
+		if edge.Name != "" && edge.Name != string(key) {
+			add(path+".name", "name must match the edge kind key")
+		}
+		if edge.Archived {
+			continue
+		}
+		for property, field := range edge.Properties {
+			fp := path + ".properties." + property
+			checkKey(property, fp, add)
+			validateField(field, fp, plugins, func() { /* edge fields have no type degradation */ }, add)
+		}
+		seenIndexes := map[string]bool{}
+		for i, index := range edge.Indexes {
+			ip := fmt.Sprintf("%s.indexes[%d]", path, i)
+			checkKey(index.Name, ip+".name", add)
+			if index.Name == "" || seenIndexes[index.Name] {
+				add(ip+".name", "index name must be nonempty and unique")
+			}
+			seenIndexes[index.Name] = true
+			if len(index.Key) == 0 && index.Property == "" && len(index.Predicate) == 0 {
+				add(ip+".key", "index key must contain at least one path")
+			}
+			for j, keyPath := range index.Key {
+				validateEdgeIndexPath(keyPath, edge, fmt.Sprintf("%s.key[%d]", ip, j), add)
+			}
+			for predicatePath, value := range index.Predicate {
+				validateEdgeIndexPath(predicatePath, edge, ip+".predicate."+predicatePath, add)
+				if property, ok := edgePropertyName(predicatePath); ok {
+					field, declared := edge.Properties[property]
+					if declared && !validValue(field, value) {
+						add(ip+".predicate."+predicatePath, "predicate value does not match property type")
+					}
+				}
+			}
+			for _, includePath := range index.Include {
+				validateEdgeIndexPath(includePath, edge, ip+".include", add)
+			}
+			if index.Property != "" {
+				if _, ok := edge.Properties[index.Property]; !ok {
+					add(ip+".property", "index property must name a declared edge property")
+				}
+				if _, ok := index.Predicate["properties."+index.Property]; !ok && len(index.Predicate) == 0 {
+					// Preserve the compact v1 spelling as an equality predicate.
+					index.Predicate = map[string]any{"properties." + index.Property: true}
+				}
 			}
 		}
 	}
@@ -370,6 +426,58 @@ func validateGuard(g Guard, path string, add func(string, string)) {
 		if name == "" {
 			add(path, "guard parameters must not be empty")
 		}
+	}
+}
+
+func edgePropertyName(path string) (string, bool) {
+	const prefix = "properties."
+	if !strings.HasPrefix(path, prefix) || len(path) == len(prefix) {
+		return "", false
+	}
+	return strings.TrimPrefix(path, prefix), true
+}
+
+func validateEdgeIndexPath(path string, edge EdgeKind, location string, add func(string, string)) {
+	if path == "source_ref" || path == "target_ref" {
+		return
+	}
+	if property, ok := edgePropertyName(path); ok {
+		if _, declared := edge.Properties[property]; !declared {
+			add(location, "index path must name a declared edge property")
+		}
+		return
+	}
+	if strings.HasPrefix(path, "fields.") && len(path) > len("fields.") {
+		return
+	}
+	add(location, "index path must be source_ref, target_ref, fields.<name> or properties.<name>")
+}
+
+func validateField(field Field, path string, plugins PluginCatalog, markDegraded func(), add func(string, string)) {
+	switch field.Type {
+	case "string", "integer", "number", "boolean", "strings":
+		if len(field.Values) != 0 {
+			add(path, "values are only valid for enum fields")
+		}
+	case "enum":
+		if len(field.Values) == 0 {
+			add(path, "enum requires values")
+		}
+		seen := map[string]bool{}
+		for _, value := range field.Values {
+			if seen[value] {
+				add(path+".values", "duplicate enum value")
+			}
+			seen[value] = true
+		}
+	default:
+		add(path+".type", "unsupported field type")
+	}
+	if field.Default != nil && !validValue(field, field.Default) {
+		add(path+".default", "default does not match field type")
+	}
+	if field.Owner != "" && !plugins[field.Owner] {
+		markDegraded()
 	}
 }
 

@@ -70,6 +70,10 @@ type Document struct {
 	Statuses  map[string]Status   `json:"statuses,omitempty"`
 	Workflows map[string]Workflow `json:"workflows,omitempty"`
 	Types     map[string]Type     `json:"types,omitempty"`
+	// EdgeKinds declares typed properties and optional indexes for graph
+	// relations.  An omitted map preserves the pre-edge-property ontology
+	// bytes and therefore remains backward compatible with existing ledgers.
+	EdgeKinds map[string]EdgeKind `json:"edge_kinds,omitempty"`
 	GateKinds map[string]GateKind `json:"gate_kinds,omitempty"`
 }
 
@@ -106,6 +110,29 @@ type Type struct {
 	Fields        map[string]Field `json:"fields,omitempty"`
 	ReadyEligible *bool            `json:"ready_eligible,omitempty"` // nil infers eligibility from category
 	Archived      bool             `json:"archived,omitempty"`
+}
+
+// EdgeKind is an ontology-owned relation schema. Properties use the same
+// primitive field vocabulary as node type fields. Indexes are opt-in and are
+// interpreted by storage through the generic relation/property key seam.
+type EdgeKind struct {
+	Name       string              `json:"name"`
+	Properties map[string]Field    `json:"properties,omitempty"`
+	Indexes    []EdgePropertyIndex `json:"indexes,omitempty"`
+	Archived   bool                `json:"archived,omitempty"`
+}
+
+// EdgePropertyIndex identifies one canonical property predicate that storage
+// may materialize. It carries no relation semantics by itself. A scope or
+// cardinality rule must bind the declared edge kind separately.
+type EdgePropertyIndex struct {
+	Name      string         `json:"name"`
+	Key       []string       `json:"key,omitempty"`
+	Predicate map[string]any `json:"predicate,omitempty"`
+	Include   []string       `json:"include,omitempty"`
+	// Property is a compatibility shorthand for a single equality predicate.
+	// New declarations should use Predicate with a properties.<name> path.
+	Property string `json:"property,omitempty"`
 }
 
 // GateKind describes the resolver and counting policy for a graph gate. The
@@ -234,6 +261,14 @@ func (s Snapshot) Digest() string { return s.digest }
 func (e Effective) Status(key string) (Status, bool) {
 	s, ok := e.document.Statuses[key]
 	return s, ok
+}
+
+// EdgeKind returns the compiled relation declaration. Callers must use the
+// returned property schema and index declarations rather than assigning
+// semantics to a relation or property spelling.
+func (e Effective) EdgeKind(key string) (EdgeKind, bool) {
+	kind, ok := e.document.EdgeKinds[key]
+	return kind, ok && !kind.Archived
 }
 
 func (e Effective) Category(status string) (Category, bool) {

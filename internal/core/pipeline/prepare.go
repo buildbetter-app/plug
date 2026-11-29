@@ -39,6 +39,16 @@ type pending struct {
 	allocatorHash     *driver.HashInput
 }
 
+func markLinkPropertyPaths(setBy map[string]string, kind string, target model.Ref, properties model.LinkProperties) {
+	if len(properties) == 0 {
+		return
+	}
+	setBy[linkPath(kind, target.ID, "")] = "request"
+	for property := range properties {
+		setBy[linkPath(kind, target.ID, property)] = "request"
+	}
+}
+
 func (p *pending) body() (json.RawMessage, error) {
 	if p.kind == "memory" {
 		if p.rawMemory != nil {
@@ -567,7 +577,14 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					}
 					metadata = &value
 				}
+				removedProperties := model.LinkProperties(nil)
+				if found >= 0 {
+					removedProperties = current.doc.Links[found].Properties.Clone()
+				}
 				if op.Kind == model.OpLink {
+					if localParentChild && parentID(current.doc.Parent) == to.ID && current.doc.ParentMetadata != nil && properties != nil {
+						return nil, failure("invalid_params", "parent-child properties cannot replace canonical parent metadata")
+					}
 					// Plain legacy links retain their existing representation. Only
 					// metadata-bearing canonical parent edges use ParentMetadata.
 					if found < 0 && localParentChild && parentID(current.doc.Parent) == to.ID && (metadata != nil || current.doc.ParentMetadata != nil) {
@@ -622,6 +639,11 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					}
 					current.setBy["parent"] = "request"
 					p.hierarchyEdits = append(p.hierarchyEdits, hierarchyEdit{id: target.ID, parent: parentID(current.doc.Parent)})
+				}
+				if op.Kind == model.OpLink {
+					markLinkPropertyPaths(current.setBy, kind, to, properties)
+				} else if found >= 0 {
+					markLinkPropertyPaths(current.setBy, kind, to, removedProperties)
 				}
 				current.setBy["links"] = "request"
 			case model.OpDelete:

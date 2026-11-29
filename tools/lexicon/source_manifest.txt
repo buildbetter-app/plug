@@ -109,6 +109,7 @@ internal/acceptance/harness_test.go
 internal/acceptance/inputs.go
 internal/acceptance/projection.go
 internal/acceptance/trace.go
+internal/api/wire/link_properties_contract_test.go
 internal/cli/BUILD.bazel
 internal/cli/README.md
 internal/cli/agent.go
@@ -2624,6 +2625,7 @@ internal/storage/sourceindex/BUILD.bazel
 internal/storage/sourceindex/backfill.go
 internal/storage/sourceindex/cycle_topology.go
 internal/storage/sourceindex/import.go
+internal/storage/sourceindex/property_index_test.go
 internal/storage/sourceindex/publication.go
 internal/storage/sourceindex/reader.go
 internal/storage/sourceindex/source.go

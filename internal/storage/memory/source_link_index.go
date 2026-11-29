@@ -34,8 +34,9 @@ type sourceLinkSource struct {
 }
 
 type sourceLink struct {
-	kind   string
-	target model.Ref
+	kind       string
+	target     model.Ref
+	properties model.LinkProperties
 }
 
 type sourceLinkBucket struct{ kind, targetKey string }

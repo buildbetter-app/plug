@@ -52,7 +52,7 @@ func localSourceLinks(links []Link) ([]driver.SourceLink, error) {
 		if driver.ValidateHierarchyRef(link.To) != nil {
 			return nil, failure("ontology_guard_failed", "invalid hierarchy source link")
 		}
-		local = append(local, driver.SourceLink{Kind: link.Kind, To: link.To})
+		local = append(local, driver.SourceLink{Kind: link.Kind, To: link.To, Properties: link.Properties.Clone()})
 	}
 	return local, nil
 }

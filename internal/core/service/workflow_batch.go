@@ -94,7 +94,7 @@ func (s *Service) prepareWorkflowRelation(ctx context.Context, staged *workflowp
 	operationMeta := meta
 	digest := sha256.Sum256([]byte(meta.Method + "\x00" + meta.IdempotencyKey + "\x00" + strconv.Itoa(index)))
 	operationMeta.IdempotencyKey = hex.EncodeToString(digest[:])
-	request := workflowplugin.LinkRequest{From: link.From, To: to, Kind: link.LinkKind, Metadata: link.Metadata}
+	request := workflowplugin.LinkRequest{From: link.From, To: to, Kind: link.LinkKind, Properties: link.Properties.Clone(), Metadata: link.Metadata}
 	var commit model.Commit
 	if op.Kind == model.OpUnlink {
 		operationMeta.Method = "bead.unlink"

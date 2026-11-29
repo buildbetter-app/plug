@@ -750,7 +750,7 @@ func TestServiceBindingsAtByteBoundary(t *testing.T) {
 		params string
 		domain string
 	}{
-		{"bead.link", `{"from":{"id":"p-1"},"to":{"id":"p-2"},"kind":"blocks","expect":[{"ref":{"id":"p-1"},"revision":4}],` + meta + `}`, "link"},
+		{"bead.link", `{"from":{"id":"p-1"},"to":{"id":"p-2"},"kind":"blocks","properties":{"home":true,"role":"owner"},"expect":[{"ref":{"id":"p-1"},"revision":4}],` + meta + `}`, "link"},
 		{"bead.unlink", `{"from":{"id":"p-1"},"to":{"id":"p-2"},"kind":"blocks",` + meta + `}`, "unlink"},
 		{"tx.apply", `{"changeSet":{"ops":[{"kind":"link","from":{"id":"p-1"},"to":{"id":"p-2"},"linkKind":"relates-to"}]},` + meta + `}`, "apply"},
 	} {
@@ -763,6 +763,11 @@ func TestServiceBindingsAtByteBoundary(t *testing.T) {
 			request := p.request.(service.LinkRequest)
 			if request.From.ID != "p-1" || request.To.ID != "p-2" || request.Kind != "blocks" || (tc.domain == "link" && len(request.Expect) != 1) || (tc.domain == "unlink" && len(request.Expect) != 0) {
 				t.Fatalf("%s request mapping: %+v", tc.method, request)
+			}
+			if tc.domain == "link" {
+				if string(request.Properties["home"]) != "true" || string(request.Properties["role"]) != `"owner"` {
+					t.Fatalf("link properties mapping: %+v", request.Properties)
+				}
 			}
 		case "apply":
 			changeSet := p.request.(model.ChangeSet)
