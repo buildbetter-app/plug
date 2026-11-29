@@ -1,0 +1,44 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "scopemigration",
+    srcs = ["images.go", "plan.go", "read.go", "replay.go", "scan.go", "types.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/scopemigration",
+    deps = [
+        "//internal/core/model",
+        "//internal/core/nativeprojection",
+        "//internal/core/ontology",
+        "//internal/core/recordimage",
+        "//internal/core/scopeclosure",
+        "//internal/core/scopeprojection",
+        "//internal/storage/driver",
+        "//plugins/workflow",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+
+go_test(
+    name = "scopemigration_test",
+    srcs = ["migration_test.go"],
+    embed = [":scopemigration"],
+    data = ["//internal/integration/converterroundtrip:public_source_fixtures"],
+    deps = [
+        "//internal/core/dumpformat",
+        "//internal/core/nativeprojection",
+        "//internal/core/scopeprojection",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/recordimage",
+        "//internal/core/scopeclosure",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//plugins/workflow",
+        "//internal/storage/memory",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

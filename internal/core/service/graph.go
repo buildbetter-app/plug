@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"runtime"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -204,7 +206,7 @@ func (o *Ontology) scanBeads(ctx context.Context, r queryReader) (map[string]sto
 	})
 }
 
-func scanBeadRecords(ctx context.Context, r queryReader, decode func(driver.Record) (pipeline.Document, error)) (map[string]storedBead, error) {
+func collectBeadPages(ctx context.Context, r queryReader, collect func([]driver.Record, map[string]storedBead) error) (map[string]storedBead, error) {
 	graph := map[string]storedBead{}
 	var cursor *driver.Cursor
 	for {
@@ -212,28 +214,96 @@ func scanBeadRecords(ctx context.Context, r queryReader, decode func(driver.Reco
 		if err != nil {
 			return nil, mapped(err)
 		}
-		for _, record := range page.Items {
-			doc, err := decode(record)
-			if err != nil {
-				return nil, err
-			}
-			if doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
-				return nil, failure("internal_error", "invalid persisted bead")
-			}
-			if _, exists := graph[doc.ID]; exists {
-				return nil, failure("internal_error", "duplicate bead in snapshot")
-			}
-			graph[doc.ID] = storedBead{record, doc}
+		if err := collect(page.Items, graph); err != nil {
+			return nil, err
 		}
 		if page.NextCursor == nil {
-			break
+			return graph, nil
 		}
 		if len(page.Items) == 0 {
 			return nil, failure("internal_error", "driver returned a non-advancing page")
 		}
 		cursor = page.NextCursor
 	}
-	return graph, nil
+}
+
+func addGraphBead(graph map[string]storedBead, record driver.Record, doc pipeline.Document) error {
+	if doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
+		return failure("internal_error", "invalid persisted bead")
+	}
+	if _, exists := graph[doc.ID]; exists {
+		return failure("internal_error", "duplicate bead in snapshot")
+	}
+	graph[doc.ID] = storedBead{record, doc}
+	return nil
+}
+
+func scanBeadRecords(ctx context.Context, r queryReader, decode func(driver.Record) (pipeline.Document, error)) (map[string]storedBead, error) {
+	return collectBeadPages(ctx, r, func(records []driver.Record, graph map[string]storedBead) error {
+		for _, record := range records {
+			doc, err := decode(record)
+			if err != nil {
+				return err
+			}
+			if err := addGraphBead(graph, record, doc); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Bound additional decoding workers across concurrent requests. Only independent
+// JSON decoding runs in parallel. The pinned reader, ontology resolution,
+// validation and selection of the first error stay in original storage order.
+var readyDecodeSlots = make(chan struct{}, 3)
+
+func (o *Ontology) scanGuardedBeads(ctx context.Context, r queryReader) (map[string]storedBead, error) {
+	return collectBeadPages(ctx, r, func(records []driver.Record, graph map[string]storedBead) error {
+		type result struct {
+			doc pipeline.Document
+			err error
+		}
+		decoded := make([]result, len(records))
+		workers := 1
+		limit := min(1+cap(readyDecodeSlots), runtime.GOMAXPROCS(0), (len(records)+63)/64)
+	reserve:
+		for workers < limit {
+			select {
+			case readyDecodeSlots <- struct{}{}:
+				workers++
+			default:
+				break reserve
+			}
+		}
+		decode := func(start int) {
+			for i := start; i < len(records); i += workers {
+				if ctx.Err() != nil {
+					return
+				}
+				decoded[i].doc, decoded[i].err = decodeDocument(records[i].Body)
+			}
+		}
+		var wg sync.WaitGroup
+		for start := 1; start < workers; start++ {
+			wg.Go(func() { defer func() { <-readyDecodeSlots }(); decode(start) })
+		}
+		decode(0)
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for i, record := range records {
+			doc := decoded[i].doc
+			if decoded[i].err != nil || ValidateStoredBead(o.effective(doc.Project), doc, record.Revision) != nil {
+				return failure("internal_error", "invalid persisted bead")
+			}
+			if err := addGraphBead(graph, record, doc); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func state(doc pipeline.Document) ontology.BeadState {
@@ -397,6 +467,41 @@ func (o *Ontology) importedDeferredParentAllows(parent pipeline.Document, status
 	return true
 }
 
+// A guarded callback or a returned page may edit its fields. The decoded
+// graph reused by another reader must remain immutable, including nested JSON.
+func cloneReadyJSON(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = cloneReadyJSON(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneReadyJSON(item)
+		}
+		return out
+	}
+	return value
+}
+
+func readyBeadValue(row storedBead, guarded bool) (Bead, error) {
+	bead, err := beadValue(row)
+	if err != nil || !guarded {
+		return bead, err
+	}
+	bead.Fields = cloneReadyJSON(bead.Fields).(map[string]any)
+	for i := range bead.Links {
+		if m := bead.Links[i].Metadata; m != nil {
+			v := m.Clone()
+			bead.Links[i].Metadata = &v
+		}
+	}
+	return bead, nil
+}
+
 func beadValue(row storedBead) (Bead, error) {
 	doc := row.doc
 	metadata := map[string]any{}
@@ -414,7 +519,8 @@ func beadValue(row storedBead) (Bead, error) {
 		parent = doc.Parent.ID
 	}
 	createdAt, _ := doc.CreationTime()
-	bead := Bead{ID: doc.ID, Type: doc.Type, Project: doc.Project, Revision: row.record.Revision, Status: state(doc).Status, Fields: doc.Fields, Metadata: metadata, Labels: append([]string(nil), doc.Labels...), Parent: parent, Blocked: doc.Fields["blocked"] == true, CreatedAt: createdAt}
+	status, _ := doc.Fields["status"].(string)
+	bead := Bead{ID: doc.ID, Type: doc.Type, Project: doc.Project, Revision: row.record.Revision, Status: status, Fields: doc.Fields, Metadata: metadata, Labels: append([]string(nil), doc.Labels...), Parent: parent, Blocked: doc.Fields["blocked"] == true, CreatedAt: createdAt}
 	for _, link := range doc.Links {
 		bead.Links = append(bead.Links, workflowplugin.RelationView{From: doc.ID, To: link.To, Kind: link.Kind, Properties: link.Properties.Clone(), Metadata: link.Metadata})
 	}

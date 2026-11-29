@@ -1,0 +1,355 @@
+package sourceindex
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+type PropertyStage struct {
+	Build   *driver.EdgePropertyBuild
+	Sources map[string]driver.EdgePropertySource
+}
+
+func (s *PropertyStage) StageBuild(b driver.EdgePropertyBuild) error {
+	if s.Build != nil {
+		return fmt.Errorf("%w: duplicate edge index publication", driver.ErrUnsupported)
+	}
+	clone, err := b.Clone()
+	if err != nil {
+		return err
+	}
+	if clone.Metadata != nil {
+		for key, gen := range clone.Metadata.Observed {
+			if _, collision := clone.ProviderGenerations[key]; collision || gen == 0 {
+				return driver.ErrUnsupported
+			}
+			if _, ok := clone.Metadata.Owner(key); !ok {
+				return driver.ErrUnsupported
+			}
+		}
+	}
+	if !digestOK(clone.OntologyDigest) || clone.PublicationDigest != "" && !digestOK(clone.PublicationDigest) {
+		return fmt.Errorf("%w: invalid edge index ontology digest", driver.ErrUnsupported)
+	}
+	for ns := range clone.ProviderGenerations {
+		if err := driver.ValidateCheckpointKey(ns); err != nil {
+			return err
+		}
+	}
+	seen := map[[2]string]bool{}
+	for _, source := range clone.Sources {
+		if err := validateSource(source); err != nil {
+			return err
+		}
+		k := [2]string{source.Namespace, source.Anchor.ID}
+		if seen[k] {
+			return fmt.Errorf("%w: duplicate edge index anchor", driver.ErrUnsupported)
+		}
+		seen[k] = true
+		if source.Namespace != "" && clone.ProviderGenerations[source.Namespace] == 0 {
+			return fmt.Errorf("%w: unbound provider source", driver.ErrUnsupported)
+		}
+	}
+	s.Build = &clone
+	return nil
+}
+
+func digestOK(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == sha256.Size && strings.ToLower(s) == s
+}
+
+// Physical anchors and provider node references can contain slashes. The
+// hierarchy sentinel component grammar applies only to its own index.
+func propertyRef(r model.Ref) error {
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	if !r.IsID() || !r.Branch.IsZero() || r.ID == "" || strings.TrimSpace(r.ID) != r.ID || strings.ContainsRune(r.ID, '\x00') || !utf8.ValidString(r.ID) {
+		return fmt.Errorf("%w: invalid canonical edge index reference", driver.ErrUnsupported)
+	}
+	_, err := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &r})
+	return err
+}
+func validateSource(s driver.EdgePropertySource) error {
+	if err := propertyRef(s.Anchor); err != nil {
+		return err
+	}
+	if err := propertyRef(s.Source); err != nil {
+		return err
+	}
+	if s.Namespace == "" && !digestOK(s.BodyDigest) {
+		return fmt.Errorf("%w: missing edge index source image digest", driver.ErrUnsupported)
+	}
+	for _, l := range s.Links {
+		if l.Kind == "" || len(l.Kind) > driver.SourceLinkMaxKindBytes || !utf8.ValidString(l.Kind) {
+			return fmt.Errorf("%w: invalid edge index kind", driver.ErrUnsupported)
+		}
+		if err := propertyRef(l.To); err != nil {
+			return err
+		}
+		if err := model.ValidateLinkProperties(l.Properties); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *PropertyStage) StageSource(source driver.EdgePropertySource) error {
+	if err := validateSource(source); err != nil {
+		return err
+	}
+	if source.Namespace != "" {
+		return fmt.Errorf("%w: provider projections require a generation build", driver.ErrUnsupported)
+	}
+	links := make([]driver.SourceLink, len(source.Links))
+	for i, link := range source.Links {
+		links[i] = link.Clone()
+	}
+	source.Links = links
+	if source.Endpoint != nil {
+		e := *source.Endpoint
+		source.Endpoint = &e
+	}
+	if s.Sources == nil {
+		s.Sources = make(map[string]driver.EdgePropertySource)
+	}
+	s.Sources[key(source.Anchor)] = source
+	return nil
+}
+
+// ChangeSource supplies only the final stage for an ordinary anchor. Raw
+// writes cannot extend certified coverage even if a previous stage existed.
+func (s *PropertyStage) ChangeSource(record driver.Record, d Declaration) (driver.EdgePropertySource, error) {
+	id := key(record.Ref)
+	if source, ok := s.Sources[id]; ok {
+		if source.BodyDigest != driver.EdgePropertyBodyDigest(record.Body) {
+			return source, fmt.Errorf("%w: stale edge index projection", driver.ErrUnsupported)
+		}
+		return source, nil
+	}
+	if record.Kind == "bead" && d.Graph && d.Project != nil {
+		return driver.EdgePropertySource{Source: record.Ref, Anchor: record.Ref, Project: *d.Project, Links: d.Links, Endpoint: d.Endpoint}, nil
+	}
+	return driver.EdgePropertySource{}, fmt.Errorf("%w: missing complete edge index projection for %s", driver.ErrUnsupported, record.Ref.ID)
+}
+
+// OrdinaryBuild is consumed by VerifyImage once for every final ordinary
+// source. Pending entries or an unlisted record invalidate the entire build.
+func OrdinaryBuild(b *driver.EdgePropertyBuild) map[string]string {
+	out := map[string]string{}
+	for _, s := range b.Sources {
+		if s.Namespace == "" {
+			out[key(s.Anchor)] = s.BodyDigest
+		}
+	}
+	return out
+}
+func VerifyImage(pending map[string]string, id string, body []byte) error {
+	want, ok := pending[id]
+	if !ok || want != driver.EdgePropertyBodyDigest(body) {
+		return fmt.Errorf("%w: edge index build omits or changes a live anchor", driver.ErrUnsupported)
+	}
+	delete(pending, id)
+	return nil
+}
+
+type PropertyFact struct{ Bucket, Source, Target string }
+
+func bucket(relation, kind string, index ontology.EdgePropertyIndex, link driver.SourceLink) (string, bool, error) {
+	// The authenticated relation is distinct from the general edge-kind index.
+	// The definition is part of the key so overlay replacements never mix.
+	def, err := json.Marshal(index)
+	if err != nil {
+		return "", false, err
+	}
+	if v, ok := index.Predicate["active"]; ok {
+		flag, isBool := v.(bool)
+		if !isBool || !flag || relation == "" {
+			return "", false, fmt.Errorf("%w: invalid active relation predicate", driver.ErrUnsupported)
+		}
+		if !link.Active {
+			return "", false, nil
+		}
+		index.Predicate = maps.Clone(index.Predicate)
+		delete(index.Predicate, "active")
+	}
+	var predicate []byte
+	if len(index.Predicate) > 0 || index.Property != "" {
+		raw, found, err := PropertyIndexKey(kind, index, link)
+		if !found || err != nil {
+			return "", false, err
+		}
+		predicate = raw
+	}
+	value, err := json.Marshal([]any{relation, kind, json.RawMessage(def), predicate})
+	return string(value), err == nil, err
+}
+
+func SourceFacts(c driver.EdgePropertyCatalog, s driver.EdgePropertySource) (map[PropertyFact]bool, error) {
+	facts := map[PropertyFact]bool{}
+	for _, link := range s.Links {
+		relation := link.Relation
+		if relation == "" {
+			relation = s.Relation
+		}
+		partitions := []string{""}
+		if relation != "" {
+			partitions = append(partitions, relation)
+		}
+		for _, part := range partitions {
+			for _, index := range c.EffectiveRelation(s.Project, part)[link.Kind] {
+				k, match, err := bucket(part, link.Kind, index, link)
+				if err != nil {
+					return nil, err
+				}
+				if match {
+					facts[PropertyFact{k, s.Source.ID, link.To.ID}] = true
+				}
+			}
+		}
+	}
+	return facts, nil
+}
+
+func QueryBucket(c driver.EdgePropertyCatalog, q driver.EdgePropertyQuery) (string, error) {
+	if q.Limit < 0 || q.Limit > driver.SourceLinkMaxLimit {
+		return "", fmt.Errorf("%w: invalid edge index page limit", driver.ErrUnsupported)
+	}
+	for _, r := range []*model.Ref{q.Source, q.Target} {
+		if r != nil {
+			if err := propertyRef(*r); err != nil {
+				return "", err
+			}
+		}
+	}
+	if err := model.ValidateLinkProperties(q.Properties); err != nil {
+		return "", err
+	}
+	for _, index := range c.EffectiveRelation(q.Project, q.Relation)[q.Kind] {
+		if index.Name != q.Index {
+			continue
+		}
+		props := maps.Clone(q.Properties)
+		if props == nil {
+			props = model.LinkProperties{}
+		}
+		for path, v := range index.Predicate {
+			if path == "active" {
+				continue
+			}
+			p := strings.TrimPrefix(path, "properties.")
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return "", err
+			}
+			if given, ok := props[p]; ok && !bytes.Equal(raw, given) {
+				return "", fmt.Errorf("%w: predicate differs from declared value", driver.ErrUnsupported)
+			}
+			props[p] = raw
+		}
+		for k := range props {
+			if _, ok := index.Predicate["properties."+k]; !ok && index.Property != k {
+				return "", fmt.Errorf("%w: property outside declared index", driver.ErrUnsupported)
+			}
+		}
+		k, match, err := bucket(q.Relation, q.Kind, index, driver.SourceLink{Properties: props, Active: true})
+		if err != nil {
+			return "", err
+		}
+		if !match {
+			return "", fmt.Errorf("%w: missing index value", driver.ErrUnsupported)
+		}
+		return k, nil
+	}
+	return "", fmt.Errorf("%w: undeclared edge index", driver.ErrUnsupported)
+}
+
+func CheckGenerations(want, got map[string]uint64) error {
+	for ns, v := range got {
+		if want[ns] != v {
+			return driver.ErrCheckpointConflict
+		}
+	}
+	for ns, v := range want {
+		if got[ns] != v {
+			return driver.ErrCheckpointConflict
+		}
+	}
+	return nil
+}
+
+// EndpointKey uses only the declared admission inputs, independently of other
+// node fields, edge properties or transient store revisions.
+func EndpointKey(s driver.EdgePropertySource) string {
+	if s.Endpoint == nil || s.Endpoint.Type == "" || s.Endpoint.Status == "" {
+		return ""
+	}
+	raw, _ := json.Marshal(struct {
+		Project string
+		State   driver.EdgePropertyEndpoint
+	}{s.Project, *s.Endpoint})
+	return string(raw)
+}
+func HasRelationIndexes(c driver.EdgePropertyCatalog) bool {
+	if len(c.Relations) > 0 {
+		return true
+	}
+	for _, rels := range c.RelationOverlays {
+		if len(rels) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckCheckpointSources checks admitted providers at their exact generation.
+// Changed and newly observed metadata is decoded with its owner contract.
+// An unchanged metadata generation was authenticated at the publication fence.
+func CheckCheckpointSources(s driver.CheckpointSources, got map[string]uint64, all bool, load func(string, uint64) ([]byte, error)) error {
+	for key, expected := range s.Contributors {
+		if got[key] != expected {
+			return driver.ErrCheckpointConflict
+		}
+	}
+	if s.Metadata != nil {
+		for key, expected := range s.Metadata.Observed {
+			if got[key] < expected {
+				return driver.ErrCheckpointConflict
+			}
+		}
+	}
+	for key, generation := range got {
+		if _, isProvider := s.Contributors[key]; isProvider {
+			continue
+		}
+		owner, ok := s.Metadata.Owner(key)
+		if !ok {
+			return driver.ErrCheckpointConflict
+		}
+		if !all && s.Metadata.Observed[key] == generation {
+			continue
+		}
+		raw, err := load(key, generation)
+		if err != nil {
+			return err
+		}
+		if len(raw) > driver.SourcePlaneMaxPlanBytes {
+			return driver.ErrUnsupported
+		}
+		if err := owner.Validate(key, raw); err != nil {
+			return fmt.Errorf("%w: invalid checkpoint owner payload: %v", driver.ErrCheckpointConflict, err)
+		}
+	}
+	return nil
+}

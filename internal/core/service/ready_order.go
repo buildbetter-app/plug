@@ -22,7 +22,12 @@ const (
 // readyRules binds every project visited by a ready graph (including blockers
 // outside the selected project) to its content reader. Static hosts capture
 // the current resolver once, so a concurrent Refresh cannot split a response.
+type readySourceVersion struct {
+	id       string
+	revision model.Revision
+}
 type readyRules struct {
+	sources  map[string]readySourceVersion
 	ontology *Ontology
 	err      error
 }
@@ -38,6 +43,9 @@ func (s *Service) readyRules(ctx context.Context, reader ontologyRecordReader, o
 		locate = s.historicalOntology
 	}
 
+	if locate != nil {
+		rules.sources = make(map[string]readySourceVersion)
+	}
 	projects := map[string]ontology.Effective{}
 	bound.resolve = func(project string) ontology.Effective {
 		if effective, ok := projects[project]; ok {
@@ -59,11 +67,12 @@ func (s *Service) readyRules(ctx context.Context, reader ontologyRecordReader, o
 		}
 		if row != nil {
 			var snapshot ontology.Snapshot
-			snapshot, rules.err = s.compiledOntology(reader.Snapshot().Incarnation, row)
+			snapshot, rules.err = s.compiledOntology(ctx, reader, row)
 			if rules.err != nil {
 				return effective
 			}
 			effective = snapshot.Effective(project)
+			rules.sources[project] = readySourceVersion{id: row.Ref.ID, revision: row.Revision}
 		} else {
 			// The native receiver installs its locator before the first source row.
 			// It can serve the historical built-in rules while the store is empty.

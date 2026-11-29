@@ -168,4 +168,25 @@ CREATE TABLE IF NOT EXISTS graph_link_history (
 );
 CREATE INDEX IF NOT EXISTS graph_link_history_incoming
  ON graph_link_history(incarnation, branch, target_key, link_kind, source_key, start_revision);
+CREATE TABLE IF NOT EXISTS edge_property_epochs (
+ incarnation TEXT NOT NULL, generation TEXT COLLATE BINARY NOT NULL, through_revision TEXT COLLATE BINARY NOT NULL,
+ relation_through TEXT COLLATE BINARY NOT NULL, ontology_digest TEXT NOT NULL, definitions_digest TEXT NOT NULL, publication_digest TEXT NOT NULL DEFAULT '', catalog BLOB NOT NULL, providers BLOB NOT NULL,
+ PRIMARY KEY (incarnation,generation), CHECK(through_revision>=generation)
+);
+CREATE TABLE IF NOT EXISTS edge_property_endpoints (
+ incarnation TEXT NOT NULL,generation TEXT COLLATE BINARY NOT NULL,anchor_key BLOB NOT NULL,admission BLOB NOT NULL,
+ PRIMARY KEY(incarnation,generation,anchor_key),
+ FOREIGN KEY (incarnation,generation) REFERENCES edge_property_epochs(incarnation,generation)
+);
+CREATE TABLE IF NOT EXISTS edge_property_facts (
+ incarnation TEXT NOT NULL, generation TEXT COLLATE BINARY NOT NULL, namespace BLOB NOT NULL, anchor_key BLOB NOT NULL,
+ start_revision TEXT COLLATE BINARY NOT NULL, end_revision TEXT COLLATE BINARY, bucket_hash BLOB NOT NULL, bucket BLOB NOT NULL,
+ source_id BLOB NOT NULL, target_id BLOB NOT NULL,
+ FOREIGN KEY (incarnation,generation) REFERENCES edge_property_epochs(incarnation,generation)
+);
+CREATE INDEX IF NOT EXISTS edge_property_anchor ON edge_property_facts(incarnation,generation,namespace,anchor_key)
+ WHERE end_revision IS NULL;
+CREATE INDEX IF NOT EXISTS edge_property_source ON edge_property_facts(incarnation,generation,bucket_hash,source_id,target_id,start_revision);
+CREATE INDEX IF NOT EXISTS edge_property_target ON edge_property_facts(incarnation,generation,bucket_hash,target_id,source_id,start_revision);
+
 `

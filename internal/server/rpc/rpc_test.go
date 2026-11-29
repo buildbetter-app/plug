@@ -211,6 +211,24 @@ func TestIndeterminateWriteOutranksJoinedRefusal(t *testing.T) {
 	}
 }
 
+func TestPrecutoverReadyRefusesTypedScopeBeforeDispatch(t *testing.T) {
+	r := registry(t)
+	if err := r.Register("bead.ready", func(context.Context, rpc.Call) (any, error) {
+		t.Fatal("staged scope request reached the public Ready handler")
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := server(t, r, rpc.Config{})
+	ctx := rpc.WithPrincipal(context.Background(), model.PrincipalRef{Kind: "user", ID: "reader"})
+	for _, params := range []string{
+		`{"_meta":{"scope":{"type":"team","id":"team-a"}}}`,
+		`{"scope":{"type":"team","id":"team-a"}}`,
+	} {
+		requireCode(t, call(t, s, ctx, "bead.ready", params), "invalid_params")
+	}
+}
+
 func TestCurrentIncarnationResolvesAfterAdmissionForEveryBatchCall(t *testing.T) {
 	current, lookups := "before-restore", 0
 	type requestKey struct{}

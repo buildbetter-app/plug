@@ -24,7 +24,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		return PlanResult{}, err
 	}
 	defer r.Close()
-	current, err := s.source(ctx, by, r, req.Project)
+	current, err := s.readSource(ctx, by, r, req.Project, meta.StoreID)
 	if err != nil {
 		return PlanResult{}, err
 	}
@@ -37,7 +37,11 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 	if s.cfg.ValidatingPre == nil {
 		return PlanResult{}, failure("invalid_params", "planning requires the actual validating-pre inventory or an explicit no-bindings host declaration")
 	}
-	if err := s.checkExpect(ctx, by, r, req.Expect); err != nil {
+	catalog, err := s.rowCatalog(ctx, r, current.compiled)
+	if err != nil {
+		return PlanResult{}, err
+	}
+	if err := s.checkExpect(ctx, by, r, catalog, req.Expect); err != nil {
 		return PlanResult{}, err
 	}
 	document, err := ontology.Decode(req.Document)
@@ -62,14 +66,18 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		}
 		candidate.Overlays[req.Project] = document
 	}
-	compiled, problems := candidate.Compile(current.guard.Revision)
+	compile := candidate.Compile
+	if s.cfg.Coverage != nil {
+		compile = candidate.Candidate
+	}
+	compiled, problems := compile(current.guard.Revision)
 	if len(problems) != 0 {
 		if problem := problems[0]; problem.Code == model.CodeUnsupported {
 			return PlanResult{}, failure(problem.Code, problem.Path+": "+problem.Message)
 		}
 		return PlanResult{}, failure("invalid_params", "candidate ontology does not compile")
 	}
-	if err := validateKeyContinuity(current.document, current.compiled, candidate, compiled); err != nil {
+	if err := validateKeyContinuity(current.document, current.compiled, candidate, compiled, s.cfg.Coverage != nil); err != nil {
 		return PlanResult{}, err
 	}
 	revision, err := current.guard.Revision.Uint64()
@@ -87,7 +95,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		Current:    ontologymigration.Version{Revision: current.guard.Revision, Snapshot: current.compiled},
 		Candidate:  ontologymigration.Version{Revision: model.Natural64(revision + 1), Snapshot: compiled},
 		Directives: directives,
-	}, rowSource{s: s, by: by, r: r, current: current, candidate: compiled, graph: &storedGraph{}}, s.cfg.ValidatingPre)
+	}, rowSource{s: s, by: by, r: r, catalog: catalog, current: current, candidate: compiled, graph: &storedGraph{}}, s.cfg.ValidatingPre)
 	if err != nil {
 		return PlanResult{}, mapped(err)
 	}
@@ -104,6 +112,34 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 	artifact := PlannedRevision{StoreID: meta.StoreID, Incarnation: r.Snapshot().Incarnation, BaseRevision: *r.Snapshot().At, Principal: by, Project: req.Project, Source: current.guard, Document: candidate, Expect: req.Expect, Migration: plan.Report(), Ready: plan.Ready()}
 	if artifact.Expect == nil {
 		artifact.Expect = []model.Precondition{}
+	}
+	if s.cfg.Coverage != nil && ontology.RequiresInventory(current.document, candidate, current.compiled, compiled) {
+		if current.rebuild || !equalJSON(current.document, candidate) || artifact.Migration.Affected != 0 {
+			head, err := artifact.BaseRevision.Uint64()
+			if err != nil || head == math.MaxUint64 {
+				return PlanResult{}, failure("invalid_params", "ontology publication has no supported successor")
+			}
+			publication := model.Natural64(head + 1)
+			artifact.Document.CoverageRevision = &publication
+		}
+		if !artifact.Ready {
+			return PlanResult{}, failure("ontology_guard_failed", "inventory certification requires a valid complete migration")
+		}
+		protected, _, err := s.protectedRequest(ctx, by, artifact)
+		if err != nil {
+			return PlanResult{}, err
+		}
+		publication, err := s.cfg.Coverage(ctx, protected)
+		if err != nil {
+			return PlanResult{}, mapped(err)
+		}
+		if publication == nil {
+			return PlanResult{}, failure(model.CodeUnsupported, "protected coverage is unavailable")
+		}
+		artifact.CoverageDigest, err = publication.Digest()
+		if err != nil {
+			return PlanResult{}, err
+		}
 	}
 	artifact.Digest, err = digest(artifact)
 	if err != nil {
@@ -218,7 +254,7 @@ func (s *Service) revalidate(ctx context.Context, by model.PrincipalRef, plan Pl
 	if meta.StoreID != plan.StoreID || r.Snapshot().Incarnation != plan.Incarnation {
 		return failure("ontology_plan_stale", "plan belongs to a different store incarnation")
 	}
-	src, err := s.source(ctx, by, r, plan.Project)
+	src, err := s.readSource(ctx, by, r, plan.Project, meta.StoreID)
 	if err != nil {
 		return err
 	}
@@ -228,10 +264,14 @@ func (s *Service) revalidate(ctx context.Context, by model.PrincipalRef, plan Pl
 	if err := s.authorizeSource(ctx, by, src); err != nil {
 		return err
 	}
-	if err := s.checkExpect(ctx, by, r, plan.Expect); err != nil {
+	catalog, err := s.rowCatalog(ctx, r, src.compiled)
+	if err != nil {
 		return err
 	}
-	rows, err := (rowSource{s: s, by: by, r: r, current: src}).Inventory(ctx)
+	if err := s.checkExpect(ctx, by, r, catalog, plan.Expect); err != nil {
+		return err
+	}
+	rows, err := (rowSource{s: s, by: by, r: r, catalog: catalog, current: src}).Inventory(ctx)
 	if err != nil {
 		return err
 	}
@@ -249,6 +289,26 @@ func (s *Service) revalidate(ctx context.Context, by model.PrincipalRef, plan Pl
 	if err != nil || manifestDigest != manifest.Digest || manifest.Digest != plan.Migration.PreInventory.Digest || manifest.Candidate != plan.Migration.Candidate {
 		return failure("ontology_plan_stale", "validating-pre binding inventory changed")
 	}
+	if plan.CoverageDigest != "" {
+		if s.cfg.Coverage == nil {
+			return failure("ontology_plan_stale", "protected inventory is unavailable")
+		}
+		protected, _, err := s.protectedRequest(ctx, by, plan)
+		if err != nil {
+			return err
+		}
+		p, err := s.cfg.Coverage(ctx, protected)
+		if err != nil {
+			return mapped(err)
+		}
+		if p == nil {
+			return failure("ontology_plan_stale", "protected inventory is unavailable")
+		}
+		hash, err := p.Digest()
+		if err != nil || hash != plan.CoverageDigest {
+			return failure("ontology_plan_stale", "protected provider or graph inventory changed")
+		}
+	}
 	return s.admit(ctx, by)
 }
 
@@ -257,7 +317,7 @@ func (s *Service) revalidate(ctx context.Context, by model.PrincipalRef, plan Pl
 // cannot detect a key that disappeared or was resurrected between revisions.
 // Compare the base separately, then each effective project: removing an
 // overlay must not silently unarchive a base element in that project.
-func validateKeyContinuity(beforeSource service.OntologySource, before ontology.Snapshot, afterSource service.OntologySource, after ontology.Snapshot) error {
+func validateKeyContinuity(beforeSource service.OntologySource, before ontology.Snapshot, afterSource service.OntologySource, after ontology.Snapshot, certifying bool) error {
 	projects := map[string]bool{"": true}
 	for project := range beforeSource.Overlays {
 		projects[project] = true
@@ -281,6 +341,8 @@ func validateKeyContinuity(beforeSource service.OntologySource, before ontology.
 			definitionContinuity(old.Workflows, next.Workflows, func(v ontology.Workflow) bool { return v.Archived }, path+".workflows"),
 			definitionContinuity(old.Types, next.Types, func(v ontology.Type) bool { return v.Archived }, path+".types"),
 			definitionContinuity(old.EdgeKinds, next.EdgeKinds, func(v ontology.EdgeKind) bool { return v.Archived }, path+".edge_kinds"),
+			definitionContinuity(old.ScopeTypes, next.ScopeTypes, func(v ontology.ScopeType) bool { return v.Archived }, path+".scope_types"),
+			definitionContinuity(old.ScopeRelations, next.ScopeRelations, func(v ontology.ScopeRelation) bool { return v.Archived }, path+".scope_relations"),
 			definitionContinuity(old.GateKinds, next.GateKinds, func(v ontology.GateKind) bool { return v.Archived }, path+".gate_kinds"),
 		} {
 			if err != nil {
@@ -291,7 +353,7 @@ func validateKeyContinuity(beforeSource service.OntologySource, before ontology.
 		// Its source never appears in the durable bead inventory. Admitting
 		// even a new declaration requires checkpoint validation and a fence
 		// covering the same generation at protected publication.
-		if !equalJSON(old.EdgeKinds, next.EdgeKinds) {
+		if !certifying && (!equalJSON(old.EdgeKinds, next.EdgeKinds) || !equalJSON(old.ScopeTypes, next.ScopeTypes) || !equalJSON(old.ScopeRelations, next.ScopeRelations)) {
 			return failure(model.CodeUnsupported, path+".edge_kinds: changing relation schemas requires certified workflow checkpoint inventory")
 		}
 	}
@@ -316,7 +378,7 @@ func definitionContinuity[T any](before, after map[string]T, archived func(T) bo
 	return nil
 }
 
-func (s *Service) checkExpect(ctx context.Context, by model.PrincipalRef, r driver.Reader, expect []model.Precondition) error {
+func (s *Service) checkExpect(ctx context.Context, by model.PrincipalRef, r driver.Reader, catalog rowCatalog, expect []model.Precondition) error {
 	for _, condition := range expect {
 		if condition.Validate() != nil || !condition.Ref.IsID() || !condition.Ref.Branch.IsZero() {
 			return failure("invalid_params", "ontology plan CAS requires resolved branch-zero references")
@@ -329,8 +391,9 @@ func (s *Service) checkExpect(ctx context.Context, by model.PrincipalRef, r driv
 			return failure("ontology_plan_stale", "expected record is absent")
 		}
 		project := ""
+		var doc pipeline.Document
 		if rows[0].Kind == "bead" {
-			doc, err := decodeRow(rows[0].Body)
+			doc, err = catalog.decode(rows[0])
 			if err != nil {
 				return failure("invalid_params", "expected bead image is invalid")
 			}
@@ -347,10 +410,6 @@ func (s *Service) checkExpect(ctx context.Context, by model.PrincipalRef, r driv
 		}
 		if rows[0].Kind != "bead" || condition.Field == "" || condition.Hash == "" {
 			return failure("invalid_params", "field CAS is supported only for bead fields; use revision CAS for protected sources")
-		}
-		doc, err := pipeline.DecodeDocument(rows[0].Body)
-		if err != nil {
-			return failure("invalid_params", "expected bead image is invalid")
 		}
 		hash, err := pipeline.FieldHash(doc.Fields[strings.TrimPrefix(condition.Field, "fields.")])
 		if err != nil {

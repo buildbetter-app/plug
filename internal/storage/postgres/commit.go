@@ -16,6 +16,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 type commitEntryKey struct{}
@@ -403,6 +404,10 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		_ = t.finish()
 		return zero, err
 	}
+	if err = sourceindex.Postgres.PublishProperties(ctx, t.sql, t.meta, mustRevision(revision), &t.propertyStage, t.records, t.identities, t.sourceOverlay.Declarations, t.checkpointWrites); err != nil {
+		_ = t.finish()
+		return zero, err
+	}
 	if err = t.writeStates(ctx, revision); err != nil {
 		_ = t.finish()
 		return zero, err
@@ -619,7 +624,7 @@ func (t *transaction) CommitNoop(ctx context.Context, h driver.ChangesetHeader) 
 	if h.Events != nil {
 		return zero, fmt.Errorf("postgres: no-op cannot contain an event plan")
 	}
-	if len(h.Changes)+len(t.records)+len(t.derived)+len(t.blobs)+len(t.bumps) != 0 {
+	if t.propertyStage.Build != nil || len(t.propertyStage.Sources)+len(h.Changes)+len(t.records)+len(t.derived)+len(t.blobs)+len(t.bumps) != 0 {
 		return zero, fmt.Errorf("postgres: no-op cannot contain staged mutations")
 	}
 	if h.ResponsePending {

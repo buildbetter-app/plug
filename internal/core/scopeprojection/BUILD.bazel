@@ -1,0 +1,35 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "scopeprojection",
+    srcs = ["node.go", "projection.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/scopeprojection",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/pipeline",
+        "//internal/core/recordimage",
+        "//internal/core/scopeclosure",
+        "//internal/storage/driver",
+        "//plugins/workflow",
+    ],
+)
+
+go_test(
+    name = "scopeprojection_test",
+    srcs = ["projection_test.go"],
+    embed = [":scopeprojection"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/storage/driver",
+        "//plugins/workflow",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

@@ -15,6 +15,8 @@ import (
 // A declaration belongs to exactly the image in t.records. Its presence means
 // an explicit Parent; graph also distinguishes complete-empty Links from absent.
 type sourceDeclaration struct {
+	endpoint  *driver.EdgePropertyEndpoint
+	project   *string
 	parentKey string
 	graph     bool
 	links     []sourceLink
@@ -44,14 +46,26 @@ func (t *transaction) validateSourcePut(record driver.Record) (string, error) {
 }
 
 func (t *transaction) PutHierarchyRecord(ctx context.Context, record driver.Record, parent *model.Ref) error {
-	return t.putSourceRecord(ctx, record, parent, nil, false)
+	return t.putSourceRecord(ctx, record, parent, nil, false, nil, nil)
 }
 
 func (t *transaction) PutGraphRecord(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink) error {
-	return t.putSourceRecord(ctx, record, parent, links, true)
+	return t.putSourceRecord(ctx, record, parent, links, true, nil, nil)
 }
 
-func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink, graph bool) error {
+func (t *transaction) PutProjectGraphRecord(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink, project string, states ...driver.EdgePropertyEndpoint) error {
+	var endpoint *driver.EdgePropertyEndpoint
+	if len(states) > 1 {
+		return driver.ErrUnsupported
+	}
+	if len(states) == 1 {
+		e := states[0]
+		endpoint = &e
+	}
+	return t.putSourceRecord(ctx, record, parent, links, true, &project, endpoint)
+}
+
+func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink, graph bool, project *string, endpoint *driver.EdgePropertyEndpoint) error {
 	s := t.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -71,7 +85,7 @@ func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record,
 	if !graph && sourceLinksReady(t.base.sourceLinks) {
 		return fmt.Errorf("%w: certified outgoing links require a complete graph source declaration", driver.ErrUnsupported)
 	}
-	declaration := sourceDeclaration{graph: graph}
+	declaration := sourceDeclaration{graph: graph, project: project, endpoint: endpoint}
 	if parent != nil {
 		declaration.parentKey, err = recordKey(*parent)
 		if err != nil {

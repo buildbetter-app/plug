@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -259,44 +260,116 @@ func validatePosition(position *PagePosition) error {
 	return nil
 }
 
-// Only a trusted ReadyWithFilter traversal carries this detached graph between
-// internal pages. Readers, authorization facts and membership decisions are
-// never retained here. Every page validates the source and reevaluates its live
-// clock, leases, policy and ordering on that page's own reader.
+// A trusted guarded continuation holds the graph selected by its first page.
 type readyGraphSelection struct {
 	owner *Service
-	asOf  AsOf
-	graph map[string]storedBead
+	image *retainedReadyGraph
+}
+
+// A Service belongs to one store. A read-only graph may be shared across
+// requests only for the same view and the same protected sources observed
+// while validating its rows. Providers, grants, leases and decisions are
+// evaluated separately on every request.
+type retainedReadyGraph struct {
+	asOf    AsOf
+	graph   map[string]storedBead
+	sources map[string]readySourceVersion
+}
+
+func (g *retainedReadyGraph) matches(rules *readyRules, asOf AsOf) bool {
+	if g == nil || g.asOf != asOf {
+		return false
+	}
+	for project, version := range g.sources {
+		rules.ontology.effective(project) // verify the certificate on this request's reader
+		if rules.err != nil || rules.sources[project] != version {
+			return false
+		}
+	}
+	return true
+}
+
+func (rules *readyRules) canRetain(project string) bool {
+	if rules.sources == nil {
+		return false
+	}
+	effective := rules.ontology.effective(project)
+	return !effective.LegacyContract() && effective.RequiresScopeCoverage()
+}
+
+func retainableReadyGraph(graph map[string]storedBead) bool {
+	// Bound both retained object count and source bytes, independently of the
+	// number of readers or selectors. Large graphs use the ordinary scan.
+	const maxBytes = 32 << 20
+	if len(graph) > 100000 {
+		return false
+	}
+	total := 0
+	for _, row := range graph {
+		if len(row.record.Body) > maxBytes-total {
+			return false
+		}
+		total += len(row.record.Body)
+	}
+	return true
+}
+
+func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver.Reader, rules *readyRules) (map[string]storedBead, error) {
+	if !req.readySourceBinding || req.readyGraph == nil {
+		return rules.ontology.scanBeads(ctx, r)
+	}
+	selection := req.readyGraph
+	view := r.Snapshot()
+	if selection.owner != s || view.At == nil {
+		return nil, failure("cursor_invalid", "invalid guarded ready source")
+	}
+	asOf := AsOf{Revision: *view.At, Incarnation: view.Incarnation}
+	if selection.image != nil {
+		if !selection.image.matches(rules, asOf) {
+			if rules.err != nil {
+				return nil, rules.err
+			}
+			return nil, failure("cursor_invalid", "durable ready source changed while collecting candidates; restart paging")
+		}
+		return selection.image.graph, nil
+	}
+	cacheable := rules.canRetain(req.Project) && view.Branch.IsZero()
+	if rules.err != nil {
+		return nil, rules.err
+	}
+	if cacheable {
+		retained := s.guardedReadyCache.Load()
+		if retained.matches(rules, asOf) {
+			selection.image = retained
+			return retained.graph, nil
+		}
+		if rules.err != nil {
+			return nil, rules.err
+		}
+	}
+	scan := rules.ontology.scanBeads
+	if cacheable {
+		scan = rules.ontology.scanGuardedBeads
+	}
+	graph, err := scan(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if rules.err != nil {
+		return nil, rules.err
+	}
+	selection.image = &retainedReadyGraph{asOf: asOf, graph: graph}
+	if cacheable && retainableReadyGraph(graph) {
+		selection.image.sources = maps.Clone(rules.sources)
+		s.guardedReadyCache.Store(selection.image)
+	}
+	return graph, nil
 }
 
 func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, rules *readyRules) ([]Bead, map[string]readyOrderKey, error) {
-	var graph map[string]storedBead
-	if req.readySourceBinding && req.readyGraph != nil {
-		selection := req.readyGraph
-		view := r.Snapshot()
-		if selection.owner != s || view.At == nil {
-			return nil, nil, failure("cursor_invalid", "invalid guarded ready source")
-		}
-		if selection.graph != nil {
-			if selection.asOf.Incarnation != view.Incarnation || selection.asOf.Revision.String() != view.At.String() {
-				return nil, nil, failure("cursor_invalid", "durable ready source changed while collecting candidates; restart paging")
-			}
-			graph = selection.graph
-		} else {
-			var err error
-			graph, err = rules.ontology.scanBeads(ctx, r)
-			if err != nil {
-				return nil, nil, err
-			}
-			selection.graph = graph
-			selection.asOf = AsOf{Revision: *view.At, Incarnation: view.Incarnation}
-		}
-	} else {
-		var err error
-		graph, err = rules.ontology.scanBeads(ctx, r)
-		if err != nil {
-			return nil, nil, err
-		}
+	graph, err := s.readReadyGraph(ctx, req, r, rules)
+	if err != nil {
+		return nil, nil, err
 	}
 	graphIDs := sortedIDs(graph)
 	workflowBlocked := map[string]bool{}
@@ -328,6 +401,7 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 		return nil, nil, err
 	}
 	graphIDs := sortedIDs(graph)
+	shared := req.readyGraph != nil && req.readyGraph.image != nil && req.readyGraph.image.sources != nil
 	// Membership is always evaluated against the complete current graph. P74
 	// applies only to the order of this exact set, before any page is cut.
 	eligible := map[string]storedBead{}
@@ -362,7 +436,7 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 		// a denied legacy row with unknown creation time must not prevent an
 		// otherwise valid authorized set from being read.
 		if req.authorizationFilter != nil {
-			bead, err := beadValue(row)
+			bead, err := readyBeadValue(row, shared)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -385,7 +459,7 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 	items := make([]Bead, 0, len(ids))
 	for _, id := range ids {
 		row := eligible[id]
-		bead, err := beadValue(row)
+		bead, err := readyBeadValue(row, shared)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -471,7 +545,13 @@ var errReadyHeadChanged = failure("cursor_invalid", "ready source changed while 
 // checkpoint image. The returned bindings are the only inputs used to cut an
 // aggregate page.
 func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, rules *readyRules) (readyCombinedSnapshot, error) {
-	graph, err := rules.ontology.scanBeads(ctx, r)
+	var graph map[string]storedBead
+	var err error
+	if req.readySourceBinding && rules.canRetain(req.Project) {
+		graph, err = s.readReadyGraph(ctx, req, r, rules)
+	} else {
+		graph, err = rules.ontology.scanBeads(ctx, r)
+	}
 	if rules.err != nil {
 		return readyCombinedSnapshot{}, rules.err
 	}

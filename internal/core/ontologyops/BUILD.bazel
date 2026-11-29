@@ -6,11 +6,17 @@ go_library(
     importpath = "github.com/buildbetter-app/plugs/internal/core/ontologyops",
     visibility = ["//internal:__subpackages__"],
     deps = [
+        "//internal/core/checkpointmeta",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/ontologymigration",
         "//internal/core/pipeline",
         "//internal/core/port",
+        "//internal/core/scopecoverage",
+        "//internal/core/scopeclosure",
+        "//internal/core/scopemigration",
+        "//internal/core/scopeprojection",
+        "//plugins/workflow",
         "//internal/core/service",
         "//internal/storage/driver",
     ],
@@ -21,6 +27,9 @@ go_test(
     srcs = glob(["*_test.go"]),
     embed = [":ontologyops"],
     deps = [
+        "//internal/core/events",
+        "//internal/server/events",
+        "//internal/core/scopecoverage",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/ontologymigration",
@@ -31,6 +40,7 @@ go_test(
         "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/memory",
+        "//internal/storage/sqlite",
     ],
 )
 

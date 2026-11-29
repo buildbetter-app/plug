@@ -1,0 +1,21 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "scopecoverage",
+    srcs = ["publication.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/scopecoverage",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/checkpointmeta",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/scopeclosure",
+        "//internal/storage/driver",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

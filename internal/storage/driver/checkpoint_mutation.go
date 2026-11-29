@@ -58,3 +58,10 @@ type CheckpointMutation struct {
 type CheckpointWriteTx interface {
 	StageCheckpoint(context.Context, string, uint64, []byte) error
 }
+
+// CheckpointInventoryGuardTx fences the entire physical namespace set at
+// final publication, including concurrent insertions of previously unseen keys.
+// A zero generation denotes an explicitly observed absence.
+type CheckpointInventoryGuardTx interface {
+	ExpectCheckpointInventory(context.Context, map[string]uint64) error
+}

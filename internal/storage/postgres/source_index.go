@@ -12,6 +12,7 @@ import (
 
 func (t *transaction) clearSourceOverlay() {
 	t.sourceOverlay = sourceindex.Overlay{}
+	t.propertyStage = sourceindex.PropertyStage{}
 	t.sourceCoverage = sourceindex.CoveragePair{}
 	t.sourceCoverageValid = false
 }
@@ -54,12 +55,24 @@ func (t *transaction) guardSourcePut(ctx context.Context, declaration *sourceind
 	return nil
 }
 func (t *transaction) PutHierarchyRecord(ctx context.Context, record driver.Record, parent *model.Ref) error {
-	return t.putTypedSource(ctx, record, parent, nil, false)
+	return t.putTypedSource(ctx, record, parent, nil, false, nil, nil)
 }
 func (t *transaction) PutGraphRecord(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink) error {
-	return t.putTypedSource(ctx, record, parent, links, true)
+	return t.putTypedSource(ctx, record, parent, links, true, nil, nil)
 }
-func (t *transaction) putTypedSource(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink, graph bool) error {
+func (t *transaction) PutProjectGraphRecord(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink, project string, states ...driver.EdgePropertyEndpoint) error {
+	var endpoint *driver.EdgePropertyEndpoint
+	if len(states) > 1 {
+		return driver.ErrUnsupported
+	}
+	if len(states) == 1 {
+		e := states[0]
+		endpoint = &e
+	}
+	return t.putTypedSource(ctx, record, parent, links, true, &project, endpoint)
+}
+
+func (t *transaction) putTypedSource(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink, graph bool, project *string, endpoint *driver.EdgePropertyEndpoint) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.check(ctx); err != nil {
@@ -69,6 +82,8 @@ func (t *transaction) putTypedSource(ctx context.Context, record driver.Record, 
 	if err != nil {
 		return err
 	}
+	declaration.Project = project
+	declaration.Endpoint = endpoint
 	return t.putSourceRecord(ctx, record, &declaration)
 }
 func (t *transaction) prepareSourcePublication(ctx context.Context, revision model.Revision) (sourceindex.Plan, error) {
@@ -134,3 +149,62 @@ var _ driver.HierarchySourceWriter = (*transaction)(nil)
 var _ driver.GraphSourceWriter = (*transaction)(nil)
 var _ driver.HierarchyChildrenExcludingReader = (*reader)(nil)
 var _ driver.InverseSourceLinksReader = (*reader)(nil)
+
+func (t *transaction) StageEdgePropertyIndex(ctx context.Context, build driver.EdgePropertyBuild) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if t.restore != nil {
+		return driver.ErrUnsupported
+	}
+	if err := build.Base.Check(t.meta); err != nil {
+		return err
+	}
+	return t.propertyStage.StageBuild(build)
+}
+func (t *transaction) StageEdgePropertySource(ctx context.Context, source driver.EdgePropertySource) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	return t.propertyStage.StageSource(source)
+}
+func (r *reader) EdgePropertyInstallation(ctx context.Context, digest string, generation model.Revision) (driver.EdgePropertyCertificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return driver.EdgePropertyCertificate{}, err
+	}
+	if r.writer != nil && (len(r.writer.records)+len(r.writer.checkpointWrites) > 0 || r.writer.propertyStage.Build != nil) {
+		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
+	}
+	return sourceindex.Postgres.PropertyInstallation(ctx, r.sql, r.meta, r.at, digest, generation)
+}
+func (r *reader) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return driver.EdgePropertyCertificate{}, err
+	}
+	if r.writer != nil && (len(r.writer.records)+len(r.writer.checkpointWrites) > 0 || r.writer.propertyStage.Build != nil) {
+		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
+	}
+	return sourceindex.Postgres.PropertyCoverage(ctx, r.sql, r.meta, r.at, digest)
+}
+func (r *reader) LookupEdgeProperty(ctx context.Context, query driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return nil, false, err
+	}
+	if r.writer != nil && (len(r.writer.records)+len(r.writer.checkpointWrites) > 0 || r.writer.propertyStage.Build != nil) {
+		return nil, false, driver.ErrUnsupported
+	}
+	return sourceindex.Postgres.LookupProperty(ctx, r.sql, r.meta, r.at, query)
+}
+
+var _ driver.EdgePropertyIndexReader = (*reader)(nil)
+var _ driver.EdgePropertyIndexWriter = (*transaction)(nil)

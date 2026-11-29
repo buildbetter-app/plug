@@ -661,6 +661,7 @@ func (s *Service) validateHistoricalBead(ctx context.Context, reader driver.Read
 				return ontology.Effective{}, historyGone(err)
 			}
 			defer r.Close()
+			reader = r
 			source, err = readOntologyRecord(ctx, r, ref)
 			if err != nil {
 				return ontology.Effective{}, historyGone(err)
@@ -674,7 +675,7 @@ func (s *Service) validateHistoricalBead(ctx context.Context, reader driver.Read
 			}
 			return ontology.Effective{}, failure("invalid_params", "protected ontology is absent at the requested revision")
 		}
-		snapshot, err := s.compiledOntology(incarnation, source)
+		snapshot, err := s.compiledOntology(ctx, reader, source)
 		return snapshot.Effective(project), err
 	})
 	return err

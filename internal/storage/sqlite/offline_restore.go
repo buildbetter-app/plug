@@ -26,7 +26,7 @@ func restoreEmpty(ctx context.Context, q queryer) error {
  OR EXISTS(SELECT 1 FROM versions) OR EXISTS(SELECT 1 FROM key_history)
  OR EXISTS(SELECT 1 FROM blobs) OR EXISTS(SELECT 1 FROM changesets)
  OR EXISTS(SELECT 1 FROM replays) OR EXISTS(SELECT 1 FROM checkpoints)
- OR EXISTS(SELECT 1 FROM allocator_states)`).Scan(&occupied)
+ OR EXISTS(SELECT 1 FROM allocator_states) OR EXISTS(SELECT 1 FROM edge_property_epochs) OR EXISTS(SELECT 1 FROM edge_property_facts) OR EXISTS(SELECT 1 FROM edge_property_endpoints)`).Scan(&occupied)
 	if err == nil && occupied {
 		return driver.ErrRestoreTargetNotEmpty
 	}

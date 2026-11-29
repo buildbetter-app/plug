@@ -631,6 +631,15 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if p.source != nil && head.String() != p.source.Head.Head.String() {
 		return model.Commit{}, errStale
 	}
+	if generations := p.snapshot.reads.inventory(); generations != nil {
+		guard, ok := tx.(driver.CheckpointInventoryGuardTx)
+		if !ok {
+			return model.Commit{}, driver.ErrUnsupported
+		}
+		if err := guard.ExpectCheckpointInventory(ctx, generations); err != nil {
+			return model.Commit{}, err
+		}
+	}
 	if len(p.checkpointReads) != 0 {
 		guard, ok := tx.(driver.CheckpointGuardTx)
 		if !ok {

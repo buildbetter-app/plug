@@ -78,8 +78,10 @@ type Document struct {
 	// EdgeKinds declares typed properties and optional indexes for graph
 	// relations.  An omitted map preserves the pre-edge-property ontology
 	// bytes and therefore remains backward compatible with existing ledgers.
-	EdgeKinds map[string]EdgeKind `json:"edge_kinds,omitempty"`
-	GateKinds map[string]GateKind `json:"gate_kinds,omitempty"`
+	EdgeKinds      map[string]EdgeKind      `json:"edge_kinds,omitempty"`
+	GateKinds      map[string]GateKind      `json:"gate_kinds,omitempty"`
+	ScopeTypes     map[string]ScopeType     `json:"scope_types,omitempty"`
+	ScopeRelations map[string]ScopeRelation `json:"scope_relations,omitempty"`
 }
 
 type Status struct {
@@ -344,6 +346,7 @@ func (e Effective) ForStoredRevision(at model.Revision) Effective {
 }
 
 type Snapshot struct {
+	coverageRevision  model.Revision
 	base              Effective
 	projects          map[string]Effective
 	digest            string
@@ -370,6 +373,10 @@ func (s Snapshot) HasEdgeKinds() bool {
 // AtSourceRevision binds authored definitions to the observed protected row.
 // Its migration marker is the only authority to change the field contract.
 func (s Snapshot) AtSourceRevision(observed model.Revision, marker *model.Revision) (Snapshot, []Problem) {
+	return s.atRevision(observed, marker, true)
+}
+
+func (s Snapshot) atRevision(observed model.Revision, marker *model.Revision, requireStorage bool) (Snapshot, []Problem) {
 	check := unmarkedSourceProblems
 	s.migrationRevision = ""
 	if marker != nil {
@@ -382,6 +389,12 @@ func (s Snapshot) AtSourceRevision(observed model.Revision, marker *model.Revisi
 	}
 	sourceProblems := func(doc Document, path string) []Problem {
 		problems := check(doc, path)
+		if !requireStorage {
+			return problems
+		}
+		if (Effective{document: doc}).RequiresScopeCoverage() {
+			problems = append(problems, Problem{Code: model.CodeUnsupported, Path: path, Message: "durable scope coverage is unavailable"})
+		}
 		// Endpoint coverage cannot certify an index added to an existing
 		// graph. A protected source can activate indexes only once storage
 		// builds and publishes coverage for the exact definition/generation.
@@ -541,6 +554,31 @@ func (e Effective) ReadyEligible(typ, status string) bool {
 func contains[T comparable](values []T, value T) bool {
 	for _, v := range values {
 		if v == value {
+			return true
+		}
+	}
+	return false
+}
+
+// RequiresStorageCoverage reports active declarations whose installation
+// requires a separately published certificate at the protected source revision.
+func (s Snapshot) RequiresStorageCoverage() bool {
+	if s.coverageRevision != "" || s.RequiresScopeCoverage() {
+		return true
+	}
+	indexed := func(e Effective) bool {
+		for _, kind := range e.document.EdgeKinds {
+			if !kind.Archived && len(kind.Indexes) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if indexed(s.base) {
+		return true
+	}
+	for _, e := range s.projects {
+		if indexed(e) {
 			return true
 		}
 	}

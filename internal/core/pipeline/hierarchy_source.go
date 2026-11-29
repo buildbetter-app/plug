@@ -39,6 +39,10 @@ func putSourceRecord(ctx context.Context, tx driver.WriteTx, record driver.Recor
 	if err != nil {
 		return err
 	}
+	if writer, ok := tx.(driver.ProjectGraphSourceWriter); ok {
+		status, _ := doc.Fields["status"].(string)
+		return writer.PutProjectGraphRecord(ctx, record, doc.Parent, links, doc.Project, driver.EdgePropertyEndpoint{Type: doc.Type, Status: status})
+	}
 	if writer, ok := tx.(driver.GraphSourceWriter); ok {
 		return writer.PutGraphRecord(ctx, record, doc.Parent, links)
 	}

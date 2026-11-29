@@ -150,3 +150,30 @@ func TestObservedEmptyFieldsAndLargeNumbersSurviveRowDigest(t *testing.T) {
 		t.Fatal("row copy rounded an integer")
 	}
 }
+
+func TestRowsDigestRequiresExplicitBaseOverlayForUnscopedNodes(t *testing.T) {
+	row := Row{Revision: "5", State: ontology.BeadState{ID: "unit", Type: "team", Status: "todo", Fields: map[string]any{}}}
+	if _, err := RowDigest(row); err == nil {
+		t.Fatal("accepted missing legacy project")
+	}
+	row.BaseOverlay = true
+	got, err := RowDigest(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, err := detached(row)
+	if err != nil || !observed.BaseOverlay {
+		t.Fatalf("lost base observation %v, %v", observed, err)
+	}
+	if digest, err := RowDigest(observed); err != nil || digest != got {
+		t.Fatalf("base observation is not stable: %s, %v", digest, err)
+	}
+	row.State.Project = "west"
+	if _, err := RowDigest(row); err == nil {
+		t.Fatal("accepted both base and named contexts")
+	}
+	row.BaseOverlay = false
+	if digest, err := RowDigest(row); err != nil || digest == got {
+		t.Fatalf("base and named observations were not distinguished: %s, %v", digest, err)
+	}
+}

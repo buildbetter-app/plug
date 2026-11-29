@@ -22,6 +22,9 @@ const (
 // including opaque custom/association spellings and embedded NUL bytes. Link
 // metadata and its interpretation remain in Body; storage never decodes it.
 type SourceLink struct {
+	// Relation and Active are supplied only by a trusted relation projection.
+	Relation   string `json:"relation,omitempty"`
+	Active     bool   `json:"active,omitempty"`
 	Kind       string
 	To         model.Ref
 	Properties model.LinkProperties

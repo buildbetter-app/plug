@@ -11,10 +11,94 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologymigration"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
-func decodeRow(body []byte) (pipeline.Document, error) {
+// rowCatalog belongs to one pinned read. A durable cutover marker selects the
+// migrated wire format. Ontology field-contract markers can predate that cutover.
+type rowCatalog struct {
+	members   map[string]string
+	documents map[string]ontology.Document
+	snapshot  ontology.Snapshot
+}
+
+func (s *Service) rowCatalog(ctx context.Context, r driver.Reader, snapshot ontology.Snapshot) (rowCatalog, error) {
+	marker, err := r.Get(ctx, []model.Ref{{ID: scopemigration.MarkerID}})
+	if err != nil {
+		return rowCatalog{}, mapped(err)
+	}
+	if len(marker) == 0 {
+		return rowCatalog{}, nil
+	}
+	store, ok := s.store.(driver.Store)
+	capability, capable := s.store.(driver.CheckpointInventoryStore)
+	view := r.Snapshot()
+	if !ok || !capable || view.At == nil {
+		return rowCatalog{}, driver.ErrUnsupported
+	}
+	inventory, err := capability.ReadCheckpointInventory(ctx, view)
+	if err != nil {
+		return rowCatalog{}, err
+	}
+	defer inventory.Close()
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		return rowCatalog{}, err
+	}
+	var admission *workflow.ScopeSourceAdmission
+	if s.cfg.ScopeAdmission != nil {
+		admission, err = s.cfg.ScopeAdmission(ctx)
+		if err != nil {
+			return rowCatalog{}, err
+		}
+	}
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: view.Incarnation, Head: *view.At}
+	provider, err := workflow.ScanScopeCheckpoint(ctx, inventory, head, admission)
+	if err != nil {
+		return rowCatalog{}, err
+	}
+	members, _, err := scopemigration.ReadPinnedOverlayBindings(ctx, store, inventory, snapshot, provider)
+	if err != nil {
+		return rowCatalog{}, err
+	}
+	if members == nil {
+		return rowCatalog{}, driver.ErrUnsupported
+	}
+	return rowCatalog{members: members, documents: map[string]ontology.Document{}, snapshot: snapshot}, nil
+}
+
+// decode returns a detached planner view. Its project, status and optional
+// title alias are never serialized back into a migrated row.
+func (c rowCatalog) decode(row driver.Record) (pipeline.Document, error) {
+	if c.members == nil {
+		return decodeLegacyRow(row.Body)
+	}
+	doc, name, status, err := scopeprojection.MigratedDocument(row)
+	if err != nil {
+		return doc, err
+	}
+	project, ok := c.members[doc.ID]
+	if !ok {
+		return doc, fmt.Errorf("node has no verified member context")
+	}
+	doc.Project = project
+	doc.Fields["status"] = status
+	partition := c.snapshot.EffectiveOverlay(project)
+	decl, ok := c.documents[partition]
+	if !ok {
+		decl = c.snapshot.Effective(project).Document()
+		c.documents[partition] = decl
+	}
+	if _, alias := decl.Types[doc.Type].Fields["title"]; alias {
+		doc.Fields["title"] = name
+	}
+	return doc, nil
+}
+
+func decodeLegacyRow(body []byte) (pipeline.Document, error) {
 	// Keep the existing stored model, while refusing unsupported outer
 	// relationships instead of projecting them away for graph observations.
 	var doc pipeline.Document
@@ -30,7 +114,7 @@ func decodeRow(body []byte) (pipeline.Document, error) {
 	return pipeline.DecodeDocument(body)
 }
 
-func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, check func(pipeline.Document) error) ([]ontologymigration.Row, error) {
+func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, catalog rowCatalog, check func(pipeline.Document) error) ([]ontologymigration.Row, error) {
 	rows := []ontologymigration.Row{}
 	var cursor *driver.Cursor
 	for {
@@ -42,7 +126,7 @@ func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, 
 			return nil, failure("invalid_params", "bead enumeration changed storage snapshot")
 		}
 		for _, record := range page.Items {
-			doc, err := decodeRow(record.Body)
+			doc, err := catalog.decode(record)
 			if err != nil || record.Kind != "bead" || !record.Ref.IsID() || !record.Ref.Branch.IsZero() || doc.ID != record.Ref.ID {
 				return nil, failure("invalid_params", "unsupported or corrupt stored bead image")
 			}
@@ -56,7 +140,7 @@ func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, 
 				return nil, failure("invalid_params", "stored bead is missing its status")
 			}
 			effective := compiled.Effective(doc.Project).ForStoredRevision(record.Revision)
-			rows = append(rows, ontologymigration.Row{Revision: record.Revision, State: beadState(doc, effective)})
+			rows = append(rows, ontologymigration.Row{BaseOverlay: catalog.members != nil && doc.Project == "", Revision: record.Revision, State: beadState(doc, effective)})
 		}
 		if page.NextCursor == nil {
 			return rows, nil
@@ -75,6 +159,7 @@ type rowSource struct {
 	current   source
 	candidate ontology.Snapshot
 	graph     *storedGraph
+	catalog   rowCatalog
 }
 
 type storedGraph struct {
@@ -105,7 +190,7 @@ func (r rowSource) loadGraph(ctx context.Context, rows []ontologymigration.Row) 
 			return nil, failure("invalid_params", "graph enumeration omitted an inventoried bead")
 		}
 		for _, record := range records {
-			doc, err := decodeRow(record.Body)
+			doc, err := r.catalog.decode(record)
 			if err != nil || record.Kind != "bead" || doc.ID != record.Ref.ID {
 				return nil, failure("invalid_params", "graph enumeration returned an invalid bead image")
 			}
@@ -123,7 +208,7 @@ func (r rowSource) loadGraph(ctx context.Context, rows []ontologymigration.Row) 
 }
 
 func (r rowSource) read(ctx context.Context) ([]ontologymigration.Row, error) {
-	return readRows(ctx, r.r, r.current.compiled, func(doc pipeline.Document) error {
+	return readRows(ctx, r.r, r.current.compiled, r.catalog, func(doc pipeline.Document) error {
 		// A single protected source must cover every inventoried project.
 		ref, err := r.s.cfg.Source(doc.Project)
 		if err != nil {

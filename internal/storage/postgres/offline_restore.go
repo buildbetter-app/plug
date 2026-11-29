@@ -18,7 +18,7 @@ func (t *transaction) restoreEmpty(ctx context.Context) error {
 		return driver.ErrRestoreTargetNotEmpty
 	}
 	var occupied bool
-	err = t.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plug_postgres.records) OR EXISTS(SELECT 1 FROM plug_postgres.versions) OR EXISTS(SELECT 1 FROM plug_postgres.states) OR EXISTS(SELECT 1 FROM plug_postgres.blobs) OR EXISTS(SELECT 1 FROM plug_postgres.changesets) OR EXISTS(SELECT 1 FROM plug_postgres.receipts) OR EXISTS(SELECT 1 FROM plug_postgres.checkpoints) OR EXISTS(SELECT 1 FROM plug_postgres.allocator_states)`).Scan(&occupied)
+	err = t.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plug_postgres.records) OR EXISTS(SELECT 1 FROM plug_postgres.versions) OR EXISTS(SELECT 1 FROM plug_postgres.states) OR EXISTS(SELECT 1 FROM plug_postgres.blobs) OR EXISTS(SELECT 1 FROM plug_postgres.changesets) OR EXISTS(SELECT 1 FROM plug_postgres.receipts) OR EXISTS(SELECT 1 FROM plug_postgres.checkpoints) OR EXISTS(SELECT 1 FROM plug_postgres.allocator_states) OR EXISTS(SELECT 1 FROM plug_postgres.edge_property_epochs) OR EXISTS(SELECT 1 FROM plug_postgres.edge_property_facts) OR EXISTS(SELECT 1 FROM plug_postgres.edge_property_endpoints)`).Scan(&occupied)
 	if err == nil && occupied {
 		return driver.ErrRestoreTargetNotEmpty
 	}

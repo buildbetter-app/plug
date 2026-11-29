@@ -3,9 +3,12 @@
 package events
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -221,6 +224,28 @@ type State struct {
 	Stalled            bool           `json:"stalled,omitempty"`
 	Skips              []SkipAudit    `json:"skips,omitempty"`
 	LagAcceptedThrough model.Revision `json:"lagAcceptedThrough,omitempty"`
+}
+
+// DecodeCheckpoint decodes a stored event subscription position and retry
+// disposition. Event subscriptions own this payload; it cannot carry graph
+// nodes or relation facts.
+func DecodeCheckpoint(binding string, payload []byte) (State, error) {
+	var state State
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&state); err != nil {
+		return state, fmt.Errorf("invalid persisted event checkpoint: %w", err)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return state, fmt.Errorf("invalid trailing checkpoint data")
+	}
+	if err := state.Position.Validate(); err != nil {
+		return state, err
+	}
+	if state.Failure != nil && (state.Failure.Key.Binding != binding || state.Failure.Key.Validate() != nil || state.Failure.Attempts == 0) {
+		return state, fmt.Errorf("invalid persisted event failure")
+	}
+	return state, nil
 }
 
 // ProjectionResume is the operator-facing continuation point for a failed

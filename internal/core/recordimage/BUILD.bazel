@@ -4,7 +4,10 @@ go_library(
     name = "recordimage",
     srcs = glob(["*.go"], exclude = ["*_test.go"]),
     importpath = "github.com/buildbetter-app/plugs/internal/core/recordimage",
-    visibility = ["//internal/core:__subpackages__"],
+    visibility = [
+        "//internal/core:__subpackages__",
+        "//internal/integration/scopequeryperf:__pkg__",
+    ],
     deps = ["//internal/core/model", "//internal/storage/driver"],
 )
 

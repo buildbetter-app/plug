@@ -18,11 +18,12 @@ import (
 )
 
 type reader struct {
-	mu          sync.RWMutex
-	state       *state
-	at          uint64
-	incarnation string
-	now         func() time.Time
+	propertyCheckpoints map[string]driver.Checkpoint
+	mu                  sync.RWMutex
+	state               *state
+	at                  uint64
+	incarnation         string
+	now                 func() time.Time
 }
 
 func newReader(s *state, v driver.View, now func() time.Time) (*reader, error) {
@@ -65,6 +66,7 @@ func (r *reader) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.state = nil
+	r.propertyCheckpoints = nil
 	r.now = nil
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 
@@ -112,6 +113,9 @@ func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, ke
 	}
 	if err := s.check(ctx); err != nil {
 		return nil, err
+	}
+	if len(s.state.propertyRoots) > 0 {
+		r.propertyCheckpoints = maps.Clone(s.checkpoints)
 	}
 	return &sourcePlaneSnapshot{reader: r, checkpoints: checkpoints}, nil
 }

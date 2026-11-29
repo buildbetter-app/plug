@@ -1,0 +1,50 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "scoperehearsal",
+    srcs = ["command.go", "history.go", "prepare.go", "publish.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/integration/scoperehearsal",
+    visibility = ["//tools/rehearsal/cmd/scope-rehearsal:__pkg__"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontologyops",
+        "//internal/core/pipeline",
+        "//internal/core/scopecoverage",
+        "//internal/core/scopemigration",
+        "//internal/core/scopeprojection",
+        "//internal/integration/converterroundtrip",
+        "//internal/storage/driver",
+        "//internal/storage/sqlite",
+        "//plugins/workflow",
+    ],
+)
+
+go_test(
+    name = "scoperehearsal_test",
+    srcs = ["command_test.go", "history_test.go", "imported_test.go"],
+    data = [
+        "//internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz",
+        "//tools/native-receive",
+    ],
+    env = {
+        "SCOPE_NATIVE_CAPTURE": "$(rootpath //internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz)",
+        "SCOPE_NATIVE_RECEIVER": "$(rootpath //tools/native-receive)",
+    },
+    embed = [":scoperehearsal"],
+    deps = [
+        "//internal/core/dumpformat",
+        "//internal/integration/graphcertfixture",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontologyops",
+        "//internal/core/pipeline",
+        "//internal/core/scopemigration",
+        "//internal/core/scopeprojection",
+        "//internal/core/service",
+        "//plugins/workflow",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/sqlite",
+    ],
+)

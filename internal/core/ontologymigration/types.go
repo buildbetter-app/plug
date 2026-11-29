@@ -66,22 +66,25 @@ type Request struct {
 
 // Row preserves the complete ontology view, including unknown custom fields
 // and raw fixed priority/template values. The adapter must not project away
-// invalid fields. Fields, ID, project, type, status and revision are required.
+// invalid fields. BaseOverlay records an observed base context after cutover,
+// distinct from a missing project in legacy input.
 type Row struct {
-	Revision model.Revision     `json:"revision"`
-	State    ontology.BeadState `json:"state"`
+	BaseOverlay bool               `json:"baseOverlay,omitempty"`
+	Revision    model.Revision     `json:"revision"`
+	State       ontology.BeadState `json:"state"`
 }
 
 // Preserve an explicitly observed empty fields object across copy boundaries;
 // BeadState's public description otherwise omits empty maps.
 func (row Row) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		Revision model.Revision `json:"revision"`
-		State    struct {
+		BaseOverlay bool           `json:"baseOverlay,omitempty"`
+		Revision    model.Revision `json:"revision"`
+		State       struct {
 			ontology.BeadState
 			Fields map[string]any `json:"fields"`
 		} `json:"state"`
-	}{row.Revision, struct {
+	}{row.BaseOverlay, row.Revision, struct {
 		ontology.BeadState
 		Fields map[string]any `json:"fields"`
 	}{row.State, row.State.Fields}})

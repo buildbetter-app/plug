@@ -155,6 +155,8 @@ internal/core/authz/prepared.go
 internal/core/authz/prepared_differential_test.go
 internal/core/authz/prepared_legacy_test.go
 internal/core/authz/types.go
+internal/core/checkpointmeta/BUILD.bazel
+internal/core/checkpointmeta/owner.go
 internal/core/dumpformat/BUILD.bazel
 internal/core/dumpformat/README.md
 internal/core/dumpformat/catalog.go
@@ -334,6 +336,9 @@ internal/core/ontology/runtime.go
 internal/core/ontology/runtime_test.go
 internal/core/ontology/schema.go
 internal/core/ontology/schema_test.go
+internal/core/ontology/scope.go
+internal/core/ontology/scope_test.go
+internal/core/ontology/source.go
 internal/core/ontology/types.go
 internal/core/ontologymigration/BUILD.bazel
 internal/core/ontologymigration/README.md
@@ -349,6 +354,7 @@ internal/core/ontologymigration/validation_test.go
 internal/core/ontologyops/BUILD.bazel
 internal/core/ontologyops/README.md
 internal/core/ontologyops/apply.go
+internal/core/ontologyops/coverage.go
 internal/core/ontologyops/plan.go
 internal/core/ontologyops/reads.go
 internal/core/ontologyops/rows.go
@@ -402,6 +408,7 @@ internal/core/pipeline/post.go
 internal/core/pipeline/precondition_test.go
 internal/core/pipeline/prepare.go
 internal/core/pipeline/protected.go
+internal/core/pipeline/protected_coverage.go
 internal/core/pipeline/ready_sort.go
 internal/core/pipeline/ready_sort_test.go
 internal/core/pipeline/response.go
@@ -423,6 +430,7 @@ internal/core/port/pipeline.go
 internal/core/recordimage/BUILD.bazel
 internal/core/recordimage/ancestor.go
 internal/core/recordimage/document.go
+internal/core/recordimage/edge.go
 internal/core/restore/BUILD.bazel
 internal/core/restore/archive.go
 internal/core/restore/b17_connected_query_test.go
@@ -455,6 +463,24 @@ internal/core/reverseconverter/reversetest/mapping.go
 internal/core/reverseconverter/source_planes.go
 internal/core/reverseconverter/source_planes_test.go
 internal/core/reverseconverter/types.go
+internal/core/scopeclosure/BUILD.bazel
+internal/core/scopeclosure/build.go
+internal/core/scopeclosure/build_test.go
+internal/core/scopeclosure/image.go
+internal/core/scopecoverage/BUILD.bazel
+internal/core/scopecoverage/publication.go
+internal/core/scopemigration/BUILD.bazel
+internal/core/scopemigration/images.go
+internal/core/scopemigration/migration_test.go
+internal/core/scopemigration/plan.go
+internal/core/scopemigration/read.go
+internal/core/scopemigration/replay.go
+internal/core/scopemigration/scan.go
+internal/core/scopemigration/types.go
+internal/core/scopeprojection/BUILD.bazel
+internal/core/scopeprojection/node.go
+internal/core/scopeprojection/projection.go
+internal/core/scopeprojection/projection_test.go
 internal/core/service/BUILD.bazel
 internal/core/service/audit.go
 internal/core/service/audit_test.go
@@ -2056,6 +2082,17 @@ internal/integration/s1relations/fixture_test.go
 internal/integration/s1relations/preservation_test.go
 internal/integration/s1relations/reference_test.go
 internal/integration/s1relations/subscriber_test.go
+internal/integration/scopequeryperf/BUILD.bazel
+internal/integration/scopequeryperf/fixture_test.go
+internal/integration/scopequeryperf/scope_query_test.go
+internal/integration/scoperehearsal/BUILD.bazel
+internal/integration/scoperehearsal/command.go
+internal/integration/scoperehearsal/command_test.go
+internal/integration/scoperehearsal/history.go
+internal/integration/scoperehearsal/history_test.go
+internal/integration/scoperehearsal/imported_test.go
+internal/integration/scoperehearsal/prepare.go
+internal/integration/scoperehearsal/publish.go
 internal/integration/sqliteacceptance/BUILD.bazel
 internal/integration/sqliteacceptance/README.md
 internal/integration/sqliteacceptance/durability_test.go
@@ -2419,6 +2456,7 @@ internal/storage/conformance/selection.go
 internal/storage/conformance/sourceactivation/BUILD.bazel
 internal/storage/conformance/sourceactivation/activation.go
 internal/storage/conformance/sourceactivation/allocator_cache.go
+internal/storage/conformance/sourceactivation/edge_property.go
 internal/storage/conformance/sourceactivation/independent.go
 internal/storage/conformance/sourceactivation/native.go
 internal/storage/conformance/sourceactivation/upgrade.go
@@ -2441,6 +2479,7 @@ internal/storage/driver/cycle_topology.go
 internal/storage/driver/descendant_filter.go
 internal/storage/driver/descendant_filter_test.go
 internal/storage/driver/driver.go
+internal/storage/driver/edge_property.go
 internal/storage/driver/errors.go
 internal/storage/driver/errors_test.go
 internal/storage/driver/hierarchy.go
@@ -2522,6 +2561,7 @@ internal/storage/memory/clock_test.go
 internal/storage/memory/cycle_topology.go
 internal/storage/memory/derived_prefix_test.go
 internal/storage/memory/derived_reader.go
+internal/storage/memory/edge_property.go
 internal/storage/memory/hierarchy_index.go
 internal/storage/memory/hierarchy_index_test.go
 internal/storage/memory/lease.go
@@ -2627,6 +2667,8 @@ internal/storage/postgres/transaction.go
 internal/storage/sourceindex/BUILD.bazel
 internal/storage/sourceindex/backfill.go
 internal/storage/sourceindex/cycle_topology.go
+internal/storage/sourceindex/edge_property.go
+internal/storage/sourceindex/edge_property_sql.go
 internal/storage/sourceindex/import.go
 internal/storage/sourceindex/property_index_test.go
 internal/storage/sourceindex/publication.go
@@ -2826,6 +2868,8 @@ plugins/workflow/manifest.json
 plugins/workflow/native.go
 plugins/workflow/ordinary_delete.go
 plugins/workflow/scheduling.go
+plugins/workflow/scope_inventory.go
+plugins/workflow/scope_inventory_test.go
 plugins/workflow/source_accounting_test.go
 plugins/workflow/source_comments.go
 plugins/workflow/source_graph.go
@@ -3528,6 +3572,8 @@ tools/rehearsal/README.md
 tools/rehearsal/admin_fixture.go
 tools/rehearsal/cmd/rollback-runtime/BUILD.bazel
 tools/rehearsal/cmd/rollback-runtime/main.go
+tools/rehearsal/cmd/scope-rehearsal/BUILD.bazel
+tools/rehearsal/cmd/scope-rehearsal/main.go
 tools/rehearsal/cmd/shadow-rehearsal/BUILD.bazel
 tools/rehearsal/cmd/shadow-rehearsal/cli_test.sh
 tools/rehearsal/cmd/shadow-rehearsal/main.go

@@ -70,8 +70,8 @@ func RowsDigest(rows []Row) (string, error) {
 	seen := map[string]bool{}
 	for i := range copy {
 		row := &copy[i]
-		if row.State.ID == "" || row.State.Project == "" || row.State.Type == "" || row.State.Status == "" || row.State.Fields == nil || row.Revision == "" {
-			return "", fmt.Errorf("row requires identity, project, type, status, fields and explicit revision")
+		if row.State.ID == "" || (row.State.Project == "") != row.BaseOverlay || row.State.Type == "" || row.State.Status == "" || row.State.Fields == nil || row.Revision == "" {
+			return "", fmt.Errorf("row requires identity, an observed member context, type, status, fields and explicit revision")
 		}
 		if seen[row.State.ID] {
 			return "", fmt.Errorf("duplicate row identity %q", row.State.ID)

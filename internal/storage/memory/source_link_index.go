@@ -35,6 +35,8 @@ type sourceLinkSource struct {
 }
 
 type sourceLink struct {
+	relation   string
+	active     bool
 	kind       string
 	target     model.Ref
 	properties model.LinkProperties
@@ -43,7 +45,7 @@ type sourceLink struct {
 
 func ownedSourceLink(link driver.SourceLink) sourceLink {
 	owned := link.Clone()
-	return sourceLink{kind: owned.Kind, target: owned.To, properties: owned.Properties, indexes: owned.Indexes}
+	return sourceLink{relation: owned.Relation, active: owned.Active, kind: owned.Kind, target: owned.To, properties: owned.Properties, indexes: owned.Indexes}
 }
 
 type sourceLinkBucket struct{ kind, targetKey string }

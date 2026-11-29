@@ -36,10 +36,11 @@ type ProtectedRecordChange struct {
 // usable by a host-controlled protected method after its plan and proof have
 // been admitted by the service layer.
 type ProtectedApplyRequest struct {
-	PlanDigest   string
-	BaseRevision model.Revision
-	Source       ProtectedRecordChange
-	Rows         []ProtectedRecordChange
+	CoverageDigest string `json:"coverageDigest,omitempty"`
+	PlanDigest     string
+	BaseRevision   model.Revision
+	Source         ProtectedRecordChange
+	Rows           []ProtectedRecordChange
 }
 
 // ProtectedApplier is the small seam consumed by ontology and other future
@@ -161,6 +162,9 @@ func (w *Writer) dryRunProtected(ctx context.Context, req ProtectedApplyRequest,
 	defer reader.Close()
 	if reader.Snapshot().At == nil || reader.Snapshot().At.String() != req.BaseRevision.String() {
 		return model.Commit{}, failure("ontology_plan_stale", "protected plan base revision changed")
+	}
+	if _, err := w.protectedCoverage(ctx, req); err != nil {
+		return model.Commit{}, err
 	}
 	changes := protectedRecordChanges(req)
 	refs := make([]model.Ref, 0, 1+len(req.Rows))
@@ -298,7 +302,15 @@ func (w *Writer) applyProtectedOnce(ctx context.Context, by model.PrincipalRef, 
 		return model.Commit{}, failure("ontology_plan_stale", "protected plan base revision changed")
 	}
 	recordChanges := protectedRecordChanges(req)
-	locks := protectedLocks(req)
+	publication, err := w.protectedCoverage(ctx, req)
+	if err != nil {
+		return model.Commit{}, err
+	}
+	var extra []driver.LockKey
+	if publication != nil {
+		extra = publication.Locks()
+	}
+	locks := protectedLocks(req, extra...)
 	changes := protectedChangeRecords(recordChanges)
 	tx, err := w.store.Write(ctx, w.lease)
 	if err != nil {
@@ -336,6 +348,11 @@ func (w *Writer) applyProtectedOnce(ctx context.Context, by model.PrincipalRef, 
 		return model.Commit{}, errStale
 	}
 	if len(changes) == 0 {
+		if publication != nil {
+			if err := publication.Fence(ctx, tx); err != nil {
+				return model.Commit{}, err
+			}
+		}
 		noop, ok := tx.(driver.NoopCommitter)
 		if !ok {
 			return model.Commit{}, driver.ErrUnsupported
@@ -363,6 +380,11 @@ func (w *Writer) applyProtectedOnce(ctx context.Context, by model.PrincipalRef, 
 			result.Record = append([]byte(nil), change.After...)
 		}
 		response.Results = append(response.Results, result)
+	}
+	if publication != nil {
+		if err := publication.Stage(ctx, tx); err != nil {
+			return model.Commit{}, err
+		}
 	}
 	sentinels := protectedSentinels(req)
 	if err := tx.BumpSentinels(ctx, sentinels); err != nil {
@@ -413,7 +435,7 @@ func protectedEvents(revision model.Revision, records []ProtectedRecordChange, c
 
 func protectedRecordChanges(req ProtectedApplyRequest) []ProtectedRecordChange {
 	changes := make([]ProtectedRecordChange, 0, 1+len(req.Rows))
-	if !bytes.Equal(req.Source.Before, req.Source.After) {
+	if !bytes.Equal(req.Source.Before, req.Source.After) || req.CoverageDigest != "" && len(changedRows(req)) != 0 {
 		changes = append(changes, req.Source)
 	}
 	rows := append([]ProtectedRecordChange(nil), req.Rows...)
@@ -426,7 +448,7 @@ func protectedRecordChanges(req ProtectedApplyRequest) []ProtectedRecordChange {
 	return changes
 }
 
-func protectedLocks(req ProtectedApplyRequest) driver.LockSet {
+func protectedLocks(req ProtectedApplyRequest, extra ...driver.LockKey) driver.LockSet {
 	refs := make([]model.Ref, 0, 1+len(req.Rows))
 	refs = append(refs, req.Source.Ref)
 	for _, row := range req.Rows {
@@ -441,6 +463,9 @@ func protectedLocks(req ProtectedApplyRequest) driver.LockSet {
 		}
 		seen[encoded] = true
 		requests = append(requests, driver.LockRequest{Key: key, Mode: driver.LockUpdate})
+	}
+	for _, key := range extra {
+		add(key)
 	}
 	for _, ref := range refs {
 		ref := ref
@@ -474,7 +499,7 @@ func protectedChangeRecords(changes []ProtectedRecordChange) []model.ChangeRecor
 
 func protectedSentinels(req ProtectedApplyRequest) []driver.Sentinel {
 	set := map[driver.Sentinel]bool{driver.SentinelOntology: true}
-	if len(changedRows(req)) != 0 {
+	if req.CoverageDigest != "" || len(changedRows(req)) != 0 {
 		set[driver.SentinelGraphBlocking] = true
 	}
 	for _, row := range changedRows(req) {

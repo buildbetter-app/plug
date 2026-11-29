@@ -73,6 +73,8 @@ func key(ref model.Ref) string {
 }
 
 type Declaration struct {
+	Endpoint  *driver.EdgePropertyEndpoint
+	Project   *string
 	ParentKey string
 	Graph     bool
 	Links     []driver.SourceLink

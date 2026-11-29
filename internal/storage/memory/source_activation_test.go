@@ -84,3 +84,9 @@ func TestSourceCoverageBuildLeaseRenewal(t *testing.T) {
 		})
 	}
 }
+
+func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
+	s := New()
+	defer s.Close()
+	sourceactivation.EdgeProperties(t, s, sourceLease(t, s))
+}

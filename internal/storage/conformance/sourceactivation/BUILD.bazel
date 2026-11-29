@@ -3,11 +3,13 @@ load("@rules_go//go:def.bzl", "go_library")
 go_library(
     name = "sourceactivation",
     testonly = True,
-    srcs = ["allocator_cache.go", "activation.go", "independent.go", "native.go", "upgrade.go"],
+    srcs = ["allocator_cache.go", "activation.go", "edge_property.go", "independent.go", "native.go", "upgrade.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/storage/conformance/sourceactivation",
     visibility = ["//internal/storage:__subpackages__"],
     deps = [
+        "//internal/core/checkpointmeta",
         "//internal/core/model",
+        "//internal/core/ontology",
         "//internal/core/pipeline",
         "//internal/core/service",
         "//internal/storage/conformance",

@@ -464,12 +464,9 @@ func loadConfiguredOntology(ctx context.Context, store driver.Store, meta driver
 		return nil, ontology.Snapshot{}, fmt.Errorf("composition: read installed ontology source at store head: %w", err)
 	}
 	rows, readErr := reader.Get(ctx, []model.Ref{ref})
-	closeErr := reader.Close()
+	defer reader.Close()
 	if readErr != nil {
 		return nil, ontology.Snapshot{}, fmt.Errorf("composition: read installed ontology source: %w", readErr)
-	}
-	if closeErr != nil {
-		return nil, ontology.Snapshot{}, fmt.Errorf("composition: close installed ontology snapshot: %w", closeErr)
 	}
 	if len(rows) != 1 || rows[0].Ref.ID != ref.ID || rows[0].Ref.Branch.String() != ref.Branch.String() || rows[0].Kind != "ontology" || rows[0].Revision.Validate() != nil {
 		return nil, ontology.Snapshot{}, errors.New("composition: installed ontology source is absent, malformed or has the wrong kind")
@@ -478,7 +475,7 @@ func loadConfiguredOntology(ctx context.Context, store driver.Store, meta driver
 	if err != nil {
 		return nil, ontology.Snapshot{}, fmt.Errorf("composition: decode installed ontology source: %w", err)
 	}
-	compiled, problems := source.Compile(rows[0].Revision)
+	compiled, problems := service.CompileStoredOntology(ctx, reader, rows[0], source)
 	if len(problems) != 0 {
 		if problem := problems[0]; problem.Code == model.CodeUnsupported {
 			return nil, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %s: %s", problem.Path, problem.Message)
@@ -489,6 +486,9 @@ func loadConfiguredOntology(ctx context.Context, store driver.Store, meta driver
 	// before publishing it to the Writer and Service. Document() is a deep
 	// detached value and therefore cannot expose a partially compiled map.
 	_ = compiled.Effective(project).Document()
+	if err := reader.Close(); err != nil {
+		return nil, ontology.Snapshot{}, fmt.Errorf("composition: close installed ontology snapshot: %w", err)
+	}
 	return config.Source, compiled, nil
 }
 
@@ -679,6 +679,21 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		pipeline.WithRollbackWindow(config.RollbackWindow),
 		pipeline.WithReverseConverter(r.reverseConverter),
 	}
+	scopeAdmission := func(ctx context.Context) (*workflowplugin.ScopeSourceAdmission, error) {
+		if r.Service == nil {
+			return nil, driver.ErrUnsupported
+		}
+		return r.Service.ScopeSourceAdmission(ctx)
+	}
+	var coverage pipeline.ProtectedCoverageBuilder
+	// Additional plugin runtimes need their own authenticated relation inventory.
+	// The built-in workflow is the sole provider in this composition.
+	if ontologyApplyEnabled && len(config.NativeBindings) == 0 && len(config.NativePlugins) == 0 && r.restoredWASI == nil {
+		if _, err := driver.RequireWorkflowCheckpointStore(r.Store, r.Lease); err == nil {
+			coverage = ontologyops.NewCoverageBuilder(r.Store, scopeAdmission)
+			writerOptions = append(writerOptions, pipeline.WithProtectedCoverage(coverage))
+		}
+	}
 	if config.Ontology != nil {
 		writerOptions = append(writerOptions, pipeline.WithOntologyAudit(service.NewOntologyAudit(ontologyLocator)))
 		if config.Ontology.Authorizer != nil {
@@ -769,7 +784,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		}
 		ontologyService, err = ontologyops.New(r.Store, r.Lease, ontologyops.Config{
 			Source: ontologyLocator, AuthorizeRead: ontologyReadAuthorize, ValidatingPre: pre,
-			ProtectedApplier: protectedApplier, OntologyRefresher: ontology,
+			ScopeAdmission: scopeAdmission, Coverage: coverage, ProtectedApplier: protectedApplier, OntologyRefresher: ontology,
 		})
 		if err != nil {
 			return fmt.Errorf("composition: create ontology service: %w", err)

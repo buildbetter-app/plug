@@ -10,6 +10,7 @@ go_library(
         "parent_counter.go",
         "child_ids.go",
         "driver.go",
+        "edge_property.go",
         "cycle_topology.go",
         "descendant_filter.go",
         "errors.go",
@@ -38,7 +39,7 @@ go_library(
     ],
     importpath = "github.com/buildbetter-app/plugs/internal/storage/driver",
     visibility = ["//:__subpackages__"],
-    deps = ["//internal/core/model", "//internal/core/ontology"],
+    deps = ["//internal/core/checkpointmeta", "//internal/core/model", "//internal/core/ontology"],
 )
 
 go_test(
