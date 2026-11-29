@@ -998,7 +998,9 @@ live server working until the migration boundary.
 7. **Views, events, transports, and UI.** Update view and watch dependencies,
    event projections, HTTP/WebSocket/stdio/MCP adapters, CLI selectors, and
    typed scope results. Stage all client changes for activation in slice 9.
-   Exercise them together against the rehearsal server.
+   Exercise them together against the rehearsal server. Qualify event list,
+   watch and CLI export across the migration revision using the audit
+   representation produced by slice 9.
 8. **Beads import restriction.** Gate forward import on `beads-import`, verify
    provenance and typed routing on cold recovery, and separate the forward
    provenance verifier from reverse execution before slice 10.
@@ -1035,6 +1037,14 @@ live server working until the migration boundary.
    Point-authorization completeness: every read surface that emits record IDs,
    endpoints or edge properties honors point read access, with a per-surface
    denial regression; gated before slice 9 publishes R. Slice 5 owns this gate.
+
+   Before publishing R, the slice 9 publisher must emit an audit representation
+   that the slice 7 transports can replay. On a rehearsal copy, read events
+   from their origin and resume from a pre-R cursor across the migration.
+   Check that authorized events arrive in order and that revoking an endpoint
+   hides its ID and the edge properties. The current rehearsal publisher records
+   a wildcard changed path without event descriptors. CLI export from the
+   beginning currently stops at that revision.
 
    Slice 9 must qualify a Plug-native head backup and restore at live size on
    a copy of the live ledger before publishing `R`. At revision 3080 the head

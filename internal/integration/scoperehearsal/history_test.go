@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/cli"
 	"github.com/buildbetter-app/plugs/internal/client"
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -17,6 +19,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/core/viewops"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
+	"github.com/buildbetter-app/plugs/internal/server/events"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/inprocess"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
@@ -447,6 +450,119 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 		if err := json.Unmarshal(reply.JSON, &page); err != nil || len(page.Events) != 1 || page.Events[0].Durable == nil ||
 			page.Events[0].Durable.Resource != "bead/"+tc.want || bytes.Contains(reply.JSON, []byte(tc.deny)) {
 			t.Fatalf("current denial of %q: %s (%v)", tc.deny, reply.JSON, err)
+		}
+	}
+	t.Run("from_origin_stops_at_rehearsal_migration", func(t *testing.T) {
+		denied = "gone-1"
+		position := coreevents.Position{Incarnation: proof.Commitment.Pins.Incarnation, Revision: model.Natural64(proof.Commitment.Revision)}
+		sets, err := (events.Log{Store: rt.Store}).Scan(ctx, position, 1)
+		if err != nil || len(sets) != 1 || sets[0].Kind != model.ChangesetMigration || sets[0].Events != nil ||
+			len(sets[0].Changes) == 0 || !slices.Contains(sets[0].Changes[0].ChangedPaths, "*") {
+			t.Fatalf("expected a rehearsal migration without event descriptors: %v", err)
+		}
+		_, _, err = (events.HistoryMaterializer{Store: rt.Store}).MaterializeForRead(ctx, sets[0], 0)
+		if !errors.Is(err, driver.ErrUnsupported) || !strings.Contains(err.Error(), "committed changed path is not a JSON Pointer") {
+			t.Fatalf("unexpected migration event diagnostic: %v", err)
+		}
+		var out bytes.Buffer
+		session := cli.Session{Client: c, Out: &out, Err: io.Discard}
+		err = session.Run(rpc.WithPrincipal(ctx, by), []string{"events", "export", "--event", "bead.created", "--page-size", "1"})
+		var failure *wire.Error
+		if !errors.As(err, &failure) || failure.Data.Code != "internal_error" ||
+			!bytes.Contains(out.Bytes(), []byte("bead/task-1")) || bytes.Contains(out.Bytes(), []byte(denied)) {
+			t.Fatalf("expected export to stop after authorized pre-migration events: %v", err)
+		}
+	})
+}
+
+// A reader can resume an existing export at a membership event. The cursor
+// identifies the position, and each replay still requires both current grants.
+func TestMarkedCLIEventExportChecksBothMembershipEndpoints(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1)
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	key := bytes.Repeat([]byte{42}, 32)
+	var hidden string
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current", CursorKey: key,
+		Ontology:           &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0")), AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil }},
+		EventAuthorization: coreevents.AllowAll{},
+		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			if caller.ID != by.ID || current.Snapshot().At == nil {
+				t.Fatal("missing current point check")
+			}
+			if ref.ID == hidden {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	target := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	runtime := identityOntology(t, rt.Store)
+	opts := append(service.NodeIdentityOptions(rt.Store, nil), pipeline.WithOntology(runtime), pipeline.WithAuthorizer(&scopedCreateAccess{}))
+	writer := service.New(rt.Store, rt.Lease, pipeline.New(rt.Store, rt.Lease, opts...), service.WithOntology(runtime))
+	membership := model.CreateMembership{Relation: "assigned", Properties: model.LinkProperties{"primary": json.RawMessage("true")}}
+	created, err := writer.Create(ctx, by, service.CreateRequest{Type: "issue", Name: "Exported item", Membership: &membership}, model.WriteMeta{Scope: &target, IdempotencyKey: strings.Repeat("2c", 16)})
+	if err != nil || len(created.Results) != 1 {
+		t.Fatalf("scoped create: %v", err)
+	}
+	item := created.Results[0].Ref.ID
+	boundary := coreevents.Position{Incarnation: proof.Commitment.Pins.Incarnation, Revision: created.Revision}
+	sets, err := (events.Log{Store: rt.Store}).Scan(ctx, boundary, 1)
+	if err != nil || len(sets) != 1 {
+		t.Fatalf("membership event changeset: %v", err)
+	}
+	edgeIndex := slices.IndexFunc(sets[0].Events, func(d model.EventDescriptor) bool { return d.Type == model.EventEdgeCreated })
+	if edgeIndex < 1 {
+		t.Fatal("membership event must follow its source creation")
+	}
+	boundary.Index = model.Natural64(uint64(edgeIndex - 1))
+	codec, err := events.NewCursorCodec(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter := coreevents.Filter{Types: []string{string(model.EventEdgeCreated)}}
+	binding, err := events.BindingFor("event.list", filter, by, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor, err := codec.Encode(boundary, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.New(inprocess.New(rt.RPC), "Current", "export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, denied := range []string{item, "", target.ID} {
+		hidden = denied
+		var out bytes.Buffer
+		session := cli.Session{Client: c, Out: &out, Err: io.Discard}
+		if err := session.Run(rpc.WithPrincipal(ctx, by), []string{"events", "export", "--after", cursor, "--event", string(model.EventEdgeCreated), "--page-size", "1"}); err != nil {
+			var problem *wire.Error
+			if errors.As(err, &problem) {
+				t.Fatalf("event export: %+v", problem.Data)
+			}
+			t.Fatal(err)
+		}
+		if denied != "" {
+			if out.Len() != 0 {
+				t.Fatal("export returned bytes for an unreadable endpoint")
+			}
+			continue
+		}
+		var event model.Event
+		if err := json.Unmarshal(out.Bytes(), &event); err != nil || event.Durable == nil || event.Durable.Resource != "bead/"+item || !slices.Contains(event.Durable.Changed, "/links/assigned/scope-now/properties/primary") {
+			t.Fatalf("expected writer-produced membership event: %v", err)
+		}
+		for _, token := range []string{target.ID, `"primary":true`} {
+			if !bytes.Contains(out.Bytes(), []byte(token)) {
+				t.Fatalf("missing authorized event value %q", token)
+			}
 		}
 	}
 }
