@@ -115,14 +115,14 @@ func (o *Ontology) ImmutableDefault() (ontology.Effective, bool) {
 	if !o.defaultOnly {
 		return ontology.Effective{}, false
 	}
-	return o.resolve(""), true
+	return o.resolve("").ForRuntime(), true
 }
 
 func (o *Ontology) effective(project string) ontology.Effective {
 	o.mu.RLock()
 	resolve := o.resolve
 	o.mu.RUnlock()
-	return resolve(project)
+	return resolve(project).ForRuntime()
 }
 
 // A detached JSON proposal represents a missing raw-message image as null.

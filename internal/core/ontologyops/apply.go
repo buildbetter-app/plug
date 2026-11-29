@@ -305,7 +305,7 @@ func candidateSnapshot(plan PlannedRevision) ([]byte, ontology.Snapshot, error) 
 	if err != nil {
 		return nil, ontology.Snapshot{}, failure("ontology_plan_stale", "retained ontology candidate cannot be decoded")
 	}
-	snapshot, problems := ontology.Compile(candidate.Base, candidate.Overlays, candidate.Plugins)
+	snapshot, problems := candidate.Compile(plan.Source.Ref)
 	if len(problems) != 0 {
 		return nil, ontology.Snapshot{}, failure("ontology_plan_stale", "retained ontology candidate no longer compiles")
 	}

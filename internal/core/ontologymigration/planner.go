@@ -39,6 +39,13 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 	if len(report.Refusals) > 0 {
 		return finish(report), nil
 	}
+	if revision := req.Candidate.Snapshot.MigrationRevision(); revision != "" {
+		if revision.Validate() != nil || revision.IsZero() {
+			refuse(Refusal{Code: "invalid_params", Message: "candidate source migration revision must be positive"})
+			return finish(report), nil
+		}
+		report.MigrationRevision = revision
+	}
 	if !successor(report.Current.Revision, report.Candidate.Revision) {
 		refuse(Refusal{Code: "invalid_params", Message: "candidate ontology revision must be current revision plus one"})
 	}
@@ -203,8 +210,8 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 		row := RowPlan{Before: before, After: after}
 		matching := matchingDirectives(valid, before)
 		applyDirectives(req, &row, matching, used, refuse)
-		effective := req.Candidate.Snapshot.Effective(before.State.Project)
-		// Defaults come from actual compiled schemas, skip owned fields and
+		effective := req.Candidate.Snapshot.Effective(before.State.Project).ForRuntime()
+		// Defaults come from the compiled runtime schema, skip owned fields and
 		// never replace explicit nulls or other invalid existing values.
 		withDefaults, violations := ontology.Defaults(effective, row.After.State)
 		if len(violations) == 0 {
@@ -294,7 +301,7 @@ func matchingDirectives(directives []Directive, row Row) []Directive {
 // Only rules applicable to this row's type count toward affected-row sizing;
 // an unrelated type addition does not turn every bead into a migration write.
 func rowRules(snapshot ontology.Snapshot, row Row) any {
-	doc := snapshot.Effective(row.State.Project).Document()
+	doc := snapshot.Effective(row.State.Project).ForRuntime().Document()
 	t := doc.Types[row.State.Type]
 	w := doc.Workflows[t.Workflow]
 	statuses := map[string]ontology.Status{}

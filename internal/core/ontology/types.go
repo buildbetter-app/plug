@@ -5,6 +5,7 @@ package ontology
 
 import (
 	"encoding/json"
+	"maps"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
@@ -209,50 +210,93 @@ type GuardFacts struct {
 }
 
 type Effective struct {
-	document Document
-	degraded map[string]bool
+	document     Document
+	degraded     map[string]bool
+	legacyTypes  map[string]Type
+	declaredOnly bool
 }
 
-// LegacyBeadsRestore returns a validation-only view for pre-migration Beads
-// images. Before typed ontology fields, every bead type implicitly accepted
-// the D25 priority and template values. Keep that decoder compatibility in a
-// detached document so the admitted ontology bytes and derived digest remain
-// unchanged. Post-migration writes continue to use the original declarations.
+// Pre-R records may carry both D25 fields on every type. Build the alternate
+// field tables once per compiled base or overlay. All other definitions can
+// share the immutable compiled document.
+func legacyBeadTypes(types map[string]Type) map[string]Type {
+	var legacy map[string]Type
+	for name, typ := range types {
+		_, priority := typ.Fields["priority"]
+		_, template := typ.Fields["template"]
+		if priority && template {
+			continue
+		}
+		if legacy == nil {
+			legacy = maps.Clone(types)
+		}
+		fields := make(map[string]Field, len(typ.Fields)+2)
+		maps.Copy(fields, typ.Fields)
+		if !priority {
+			fields["priority"] = Field{Type: "integer", Default: json.Number("2"), Minimum: int64ptr(0), Maximum: int64ptr(4)}
+		}
+		if !template {
+			fields["template"] = Field{Type: "boolean", Default: false}
+		}
+		typ.Fields = fields
+		legacy[name] = typ
+	}
+	return legacy
+}
+
+// LegacyBeadsRestore supplies the compiled D25 field view for a historical image.
 func (e Effective) LegacyBeadsRestore() Effective {
-	doc, err := cloneDocument(e.document)
-	if err != nil {
-		return e
+	if e.legacyTypes != nil {
+		e.document.Types = e.legacyTypes
 	}
-	for name, typ := range doc.Types {
-		if typ.Fields == nil {
-			typ.Fields = map[string]Field{}
-		}
-		if _, declared := typ.Fields["priority"]; !declared {
-			typ.Fields["priority"] = Field{Type: "integer", Default: json.Number("2"), Minimum: legacyInt64ptr(0), Maximum: legacyInt64ptr(4)}
-		}
-		if _, declared := typ.Fields["template"]; !declared {
-			typ.Fields["template"] = Field{Type: "boolean", Default: false}
-		}
-		doc.Types[name] = typ
-	}
-	e.document = doc
 	return e
 }
 
-func legacyInt64ptr(value int64) *int64 { return &value }
+// ForRuntime selects the field contract for the protected source's migration
+// revision. Effective.Document on the original view retains the exact declarations.
+func (e Effective) ForRuntime() Effective {
+	if e.declaredOnly {
+		return e
+	}
+	return e.LegacyBeadsRestore()
+}
 
 type Snapshot struct {
-	base     Effective
-	projects map[string]Effective
-	digest   string
+	declaredOnly      bool
+	base              Effective
+	projects          map[string]Effective
+	digest            string
+	migrationRevision model.Revision
 }
+
+// WithMigrationRevision binds the ledger cutover recorded in a trusted source
+// envelope. Source decoding requires any explicit revision to be positive.
+func (s Snapshot) WithMigrationRevision(revision *model.Revision) Snapshot {
+	s.migrationRevision = ""
+	if revision != nil {
+		s.migrationRevision = model.Revision(revision.String())
+	}
+	return s
+}
+
+// WithDeclaredFields selects the authored field tables for a source format
+// that requires them even without a recorded cutover revision.
+func (s Snapshot) WithDeclaredFields() Snapshot {
+	s.declaredOnly = true
+	return s
+}
+
+// MigrationRevision is empty for sources written before the cutover.
+func (s Snapshot) MigrationRevision() model.Revision { return s.migrationRevision }
 
 // Effective falls back to the server base for projects without an overlay.
 func (s Snapshot) Effective(project string) Effective {
-	if e, ok := s.projects[project]; ok {
-		return e
+	e, ok := s.projects[project]
+	if !ok {
+		e = s.base
 	}
-	return s.base
+	e.declaredOnly = s.declaredOnly || s.migrationRevision != ""
+	return e
 }
 
 // Digest identifies compilation inputs; it is not a protected apply permit.

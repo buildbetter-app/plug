@@ -284,7 +284,9 @@ func (f *b03Public) call(t *testing.T, method string, params map[string]any, wri
 		t.Fatalf("%s got code=%s want=%s response=%s", method, code, want, raw)
 	}
 	if into != nil {
-		if err = json.Unmarshal(out.Result, into); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(out.Result))
+		decoder.UseNumber()
+		if err = decoder.Decode(into); err != nil {
 			t.Fatalf("%s: %v", method, err)
 		}
 	}

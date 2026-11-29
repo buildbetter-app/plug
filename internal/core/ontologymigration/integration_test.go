@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
 
@@ -268,6 +269,48 @@ func TestGlobalPreBindingUsesEffectiveOverlayTypes(t *testing.T) {
 			}
 			if _, exists := local.Candidate.Snapshot.Effective("").Document().Types["project_type"]; exists {
 				t.Fatal("binding admission fabricated a base type")
+			}
+		})
+	}
+}
+
+func TestSparseRowDefaultsAndCallbackUseCutoverFieldContract(t *testing.T) {
+	revision := model.Revision("1")
+	for _, tc := range []struct {
+		name     string
+		marker   *model.Revision
+		defaults []string
+	}{
+		{"pre-cutover", nil, []string{"planned", "priority", "template"}},
+		{"post-cutover", &revision, []string{"planned"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := ontology.Type{Name: "Project issue", Workflow: "issue"}
+			current := map[string]ontology.Document{"p": {Types: map[string]ontology.Type{"issue": typ}}}
+			typ.Fields = map[string]ontology.Field{"planned": {Type: "boolean", Default: true}}
+			candidate := map[string]ontology.Document{"p": {Types: map[string]ontology.Type{"issue": typ}}}
+			base := ontology.DefaultDocument()
+			req := Request{
+				Current:   Version{Revision: "7", Snapshot: compiled(t, base, current, nil).WithMigrationRevision(tc.marker)},
+				Candidate: Version{Revision: "8", Snapshot: compiled(t, base, candidate, nil).WithMigrationRevision(tc.marker)},
+			}
+			row := Row{Revision: "6", State: ontology.BeadState{ID: "ticket", Project: "p", Type: "issue", Status: "todo", Fields: map[string]any{}}}
+			pre := &fixturePre{bindings: []Binding{{ID: "validator", Type: "issue", Digest: strings.Repeat("a", 64)}},
+				run: func(_ context.Context, _ Binding, change Change) ([]ontology.Violation, error) {
+					want := map[string]any{"planned": true}
+					if tc.marker == nil {
+						want["priority"], want["template"] = json.Number("2"), false
+					}
+					if !equal(change.After.State.Fields, want) {
+						t.Fatalf("callback fields = %v, want %v", change.After.State.Fields, want)
+					}
+					return nil, nil
+				},
+			}
+			plan := build(t, req, rowsFor(t, req, row), pre)
+			report := plan.Report()
+			if !plan.Ready() || pre.calls != 1 || len(report.Rows) != 1 || !slices.Equal(report.Rows[0].Defaults, tc.defaults) {
+				t.Fatalf("calls=%d, plan=%+v", pre.calls, report)
 			}
 		})
 	}

@@ -402,6 +402,7 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 			}
 		}
 	}
+	e.legacyTypes = legacyBeadTypes(doc.Types)
 	return e
 }
 

@@ -192,6 +192,100 @@ func TestPlanPreservesPreMigrationBeadsImportMarker(t *testing.T) {
 	if result.Changes.Document.MigrationRevision != nil {
 		t.Fatalf("pre-migration beads-import plan unexpectedly gained marker %v", result.Changes.Document.MigrationRevision)
 	}
+
+	// The native Beads restore codec treats a markerless source with explicit
+	// D25 declarations as typed. Adding one to an unrelated type must reveal
+	// incompatible rows before that source can be published.
+	row := bead(t, "imported", "p", map[string]any{"status": "todo", "priority": 2, "template": false})
+	sparse := bead(t, "sparse", "p", map[string]any{"status": "todo"})
+	if _, err := conformance.Seed(context.Background(), store, lease, driver.ChangesetHeader{Time: time.Date(2026, 10, 29, 12, 1, 0, 0, time.UTC), Principal: caller}, []conformance.FixtureChange{row, sparse}); err != nil {
+		t.Fatal(err)
+	}
+	base.Types["declared"] = ontology.Type{Name: "Declared", Workflow: "issue", Fields: map[string]ontology.Field{"priority": {Type: "integer"}}}
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre := &validatingPre{violations: []ontology.Violation{{Code: "ontology_guard_failed", Message: "review required"}}}
+	svc.cfg.ValidatingPre = pre
+	result, err = svc.Plan(context.Background(), caller, PlanRequest{Document: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Changes.Ready || result.Changes.Migration.MigrationRevision != "" || len(result.Changes.Migration.Rows) != 2 {
+		t.Fatalf("expected a refused markerless plan: %+v", result.Changes.Migration)
+	}
+	if result.Changes.Migration.Affected != 2 || pre.calls != 2 {
+		t.Fatalf("both issues changed field rules: affected=%d callbacks=%d", result.Changes.Migration.Affected, pre.calls)
+	}
+	sparsePlan := result.Changes.Migration.Rows[1]
+	if sparsePlan.After.State.ID != "sparse" || !sparsePlan.Affected || !equalJSON(sparsePlan.Before, sparsePlan.After) || len(sparsePlan.Findings) != 1 || sparsePlan.Findings[0].Subscriber != "actual-validator" {
+		t.Fatalf("sparse row missed its validator: %+v", sparsePlan)
+	}
+	planned := result.Changes.Migration.Rows[0]
+	findings := map[string]bool{}
+	for _, finding := range planned.Findings {
+		if finding.Violation.Code == "ontology_unknown_field" {
+			findings[finding.Violation.Field] = true
+		}
+	}
+	if !findings["fields.priority"] || !findings["fields.template"] || planned.After.State.Fields["priority"] != json.Number("2") || planned.After.State.Fields["template"] != false {
+		t.Fatalf("expected both undeclared fields and their original values: %+v", planned)
+	}
+}
+
+func TestPlanUsesStoredCutoverForUndeclaredOverlayFields(t *testing.T) {
+	revision := model.Revision("1")
+	for _, tc := range []struct {
+		name   string
+		marker *model.Revision
+	}{
+		{"pre-cutover", nil},
+		{"post-cutover", &revision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.seed(t, conformance.FixtureChange{Ref: f.ref, Kind: "ontology", Op: model.OpPatch,
+				Body: marshalSource(t, service.OntologySource{Base: f.base, MigrationRevision: tc.marker})},
+				bead(t, "ticket", "p", map[string]any{"status": "todo", "priority": 1, "template": true}))
+
+			// Replacing the project's whole type removes both declarations.
+			overlay := ontology.Document{Types: map[string]ontology.Type{"issue": {Name: "Project issue", Workflow: "issue"}}}
+			raw, err := json.Marshal(overlay)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := f.svc.Plan(context.Background(), caller, PlanRequest{Project: "p", Document: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			migration := result.Changes.Migration
+			if len(migration.Rows) != 1 {
+				t.Fatalf("got %d planned rows", len(migration.Rows))
+			}
+			row := migration.Rows[0]
+			if row.After.State.Fields["priority"] != json.Number("1") || row.After.State.Fields["template"] != true {
+				t.Fatalf("lost stored fields in planned image: %+v", row.After)
+			}
+			if tc.marker == nil {
+				if !result.Changes.Ready || len(row.Findings) != 0 || migration.MigrationRevision != "" {
+					t.Fatalf("pre-cutover row refused or marked: %+v", migration)
+				}
+				return
+			}
+			missing := map[string]bool{"fields.priority": true, "fields.template": true}
+			for _, finding := range row.Findings {
+				v := finding.Violation
+				if v.Code != "ontology_unknown_field" || !missing[v.Field] {
+					t.Fatalf("unexpected finding: %+v", v)
+				}
+				delete(missing, v.Field)
+			}
+			if result.Changes.Ready || len(missing) != 0 || migration.MigrationRevision != *tc.marker {
+				t.Fatalf("marked plan omitted its boundary or field findings: %+v", migration)
+			}
+		})
+	}
 }
 
 type validatingPre struct {

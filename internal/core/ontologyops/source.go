@@ -139,7 +139,7 @@ func (s *Service) source(ctx context.Context, by model.PrincipalRef, r driver.Re
 	if err != nil {
 		return source{}, failure("invalid_params", "protected ontology source cannot be decoded")
 	}
-	compiled, problems := ontology.Compile(doc.Base, doc.Overlays, doc.Plugins)
+	compiled, problems := doc.Compile(ref)
 	out := source{document: doc, compiled: compiled, problems: []Problem{}, guard: SourceGuard{Ref: ref, Revision: rows[0].Revision, BodyHash: bytesDigest(rows[0].Body), Digest: compiled.Digest()}}
 	for _, p := range problems {
 		out.problems = append(out.problems, Problem{Path: p.Path, Code: string(p.Code), Message: p.Message})

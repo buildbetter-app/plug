@@ -216,6 +216,18 @@ func TestNativeRestoreLegacyDecoderRequiresLegacyShapeOrMarker(t *testing.T) {
 	if err := ValidateNativeRestoreRecords(records); err == nil {
 		t.Fatal("marked post-migration source was accepted")
 	}
+
+	// A custom pre-cutover catalog can declare optional fields on issue
+	// while its other types still carry implicit D25 fields.
+	records[0].Ref = model.RefByID("ontology/custom", model.Natural64(0))
+	records[0].Body = modernBody
+	if err := ValidateNativeRestoreRecords(records); err != nil {
+		t.Fatalf("unmarked custom source refused its own write: %v", err)
+	}
+	records[0].Body = markedBody
+	if err := ValidateNativeRestoreRecords(records); err == nil {
+		t.Fatal("marked custom source accepted undeclared fields")
+	}
 }
 
 func TestTrackedOntologyAuditPinsSourceAndClassifiesOwnProject(t *testing.T) {

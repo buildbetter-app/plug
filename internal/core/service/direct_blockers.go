@@ -286,7 +286,7 @@ func directBlockerEffective(ctx context.Context, reader driver.Reader, locate On
 	if err != nil {
 		return ontology.Effective{}, false, failure("invalid_params", "unsupported protected ontology source")
 	}
-	snapshot, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins)
+	snapshot, problems := source.Compile(ref)
 	if len(problems) != 0 {
 		return ontology.Effective{}, false, failure("invalid_params", "protected ontology source does not compile")
 	}

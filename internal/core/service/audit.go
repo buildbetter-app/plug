@@ -25,6 +25,54 @@ type OntologySource struct {
 	MigrationRevision *model.Revision              `json:"migrationRevision,omitempty"`
 }
 
+// Compile binds the protected source's migration boundary to runtime field
+// interpretation. The snapshot digest still identifies its authored definitions.
+func (s OntologySource) Compile(ref model.Ref) (ontology.Snapshot, []ontology.Problem) {
+	snapshot, problems := ontology.Compile(s.Base, s.Overlays, s.Plugins)
+	if len(problems) != 0 {
+		return snapshot, problems
+	}
+	snapshot = snapshot.WithMigrationRevision(s.MigrationRevision)
+	// Legacy Beads archives with typed field declarations already require
+	// strict validation on restore. Apply the same contract to new writes
+	// and plans so every accepted row can round-trip through a native backup.
+	if ref.ID == "ontology/beads-import" && !isLegacyBeadsSource(s) {
+		snapshot = snapshot.WithDeclaredFields()
+	}
+	return snapshot, nil
+}
+
+// isLegacyBeadsSource identifies the pre-R Beads ontology image without
+// treating an omitted marker as proof by itself. Before typed ontology fields,
+// priority and template were implicit for every type. A post-R source either
+// carries the migration revision marker or declares at least one of those
+// fields. The shape check keeps old source bodies readable while making marker
+// absence fail closed for a newer source.
+func isLegacyBeadsSource(source OntologySource) bool {
+	if source.MigrationRevision != nil {
+		return false
+	}
+	for _, typ := range source.Base.Types {
+		if _, declared := typ.Fields["priority"]; declared {
+			return false
+		}
+		if _, declared := typ.Fields["template"]; declared {
+			return false
+		}
+	}
+	for _, document := range source.Overlays {
+		for _, typ := range document.Types {
+			if _, declared := typ.Fields["priority"]; declared {
+				return false
+			}
+			if _, declared := typ.Fields["template"]; declared {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // OntologySourceLocator selects the protected source record for a bead's
 // project. The returned reference is still validated and read by the audit
 // adapter; a locator cannot supply a digest or a decision.
@@ -139,7 +187,7 @@ func (a *TrackedOntologyAudit) DecideConditional(ctx context.Context, change por
 	if err != nil {
 		return port.ConditionalDecision{}, auditError("unsupported protected ontology source: " + err.Error())
 	}
-	snapshot, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins)
+	snapshot, problems := source.Compile(sourceRef)
 	if len(problems) != 0 {
 		return port.ConditionalDecision{}, auditError("protected ontology source does not compile")
 	}

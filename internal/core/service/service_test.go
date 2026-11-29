@@ -381,6 +381,70 @@ func TestConditionalBlockerFailureUnlocksReadyAndClose(t *testing.T) {
 	}
 }
 
+func TestCustomOntologyWritesAcrossMigrationRevision(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	source := OntologySource{Base: ontology.DefaultDocument(), Overlays: map[string]ontology.Document{
+		"local": {Types: map[string]ontology.Type{"custom": {Name: "Custom", Workflow: "issue"}}},
+	}}
+	snapshot, problems := source.Compile(model.Ref{ID: "ontology/custom"})
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime := NewOntology(snapshot.Effective)
+	f.writer = pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime))
+	f.svc = New(f.store, f.lease, f.writer, WithOntology(runtime))
+	write := func(fields map[string]any) (model.Commit, error) {
+		return f.svc.Create(ctx, anonymous, CreateRequest{Type: "custom", Fields: fields}, meta(t))
+	}
+	read := func(commit model.Commit) map[string]any {
+		t.Helper()
+		result, err := f.svc.Get(ctx, anonymous, GetRequest{ID: commit.Results[0].Ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Bead.Fields
+	}
+
+	created, err := write(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fields := read(created); fields["priority"] != json.Number("2") || fields["template"] != false {
+		t.Fatalf("missing pre-migration defaults in stored bead: %v", fields)
+	}
+	created, err = write(map[string]any{"priority": 0, "template": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.svc.Close(ctx, anonymous, CloseRequest{ID: created.Results[0].Ref}, meta(t))
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = write(map[string]any{"priority": 5})
+	wantCode(t, err, "invalid_params")
+
+	revision := model.Natural64(42)
+	source.MigrationRevision = &revision
+	marked, problems := source.Compile(model.Ref{ID: "ontology/custom"})
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime.Refresh(marked)
+	for _, field := range []map[string]any{{"priority": 0}, {"template": false}} {
+		_, err = write(field)
+		wantCode(t, err, "ontology_unknown_field")
+	}
+	created, err = write(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := read(created)
+	for _, field := range []string{"priority", "template"} {
+		if _, exists := fields[field]; exists {
+			t.Fatalf("marked source supplied undeclared %s: %v", field, fields)
+		}
+	}
+}
+
 func TestConditionalBlockerUsesBlockerProjectOutcome(t *testing.T) {
 	f := setup(t)
 	doc := ontology.DefaultDocument()
