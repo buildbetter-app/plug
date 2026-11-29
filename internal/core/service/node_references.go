@@ -266,6 +266,22 @@ func (s *Service) retiredSlug(ctx context.Context, by model.PrincipalRef, curren
 	return &model.Error{Data: data}
 }
 
+// Hydrated report members have already passed the graph or provider's
+// existence checks. Marked RPCs must also check each ID under current policy.
+func (s *Service) nodeReportAccess(ctx context.Context, by model.PrincipalRef, current driver.Reader) func(context.Context, model.Ref) (bool, error) {
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); !marked {
+		return nil
+	}
+	return func(ctx context.Context, ref model.Ref) (bool, error) {
+		err := s.authorizeNodeReference(ctx, by, current, ref)
+		var denied *model.Error
+		if errors.As(err, &denied) && denied.Data.Code == "not_found" {
+			return false, nil
+		}
+		return err == nil, err
+	}
+}
+
 func (s *Service) authorizeNodeReference(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
 	if s.nodeReadAccess != nil {
 		err := s.nodeReadAccess(ctx, by, current, ref)
