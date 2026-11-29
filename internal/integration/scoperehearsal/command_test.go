@@ -1785,7 +1785,7 @@ func TestHistoricalWorkflowNamespaceAllowsNullClaimThenMemberRename(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			raw := []byte(`{"values":{"other":` + sibling + tc.state + `}}`)
-			path, cutover, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) {
+			path, cutover, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
 				if _, err := store.(driver.CheckpointStore).SaveCheckpoint(ctx, lease, ns, 0, raw); err != nil {
 					t.Fatal(err)
 				}
@@ -1887,7 +1887,7 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 	}
 	legacyKey, newKey := strings.Repeat("5", 32), strings.Repeat("6", 32)
 	var original driver.Checkpoint
-	path, cutover, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) {
+	path, cutover, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
 		seedNull(openWorkflowProvider(t, store, lease), legacyKey)
 		original = checkpoint(store)
 		return 0, 0
