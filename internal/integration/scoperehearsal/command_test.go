@@ -75,20 +75,34 @@ func migratedShadow(t *testing.T, maxMemberships int, configure ...func(*ontolog
 	src := model.RefByID("ontology/test", "0")
 	task := model.RefByID("task-1", "0")
 	gone := model.RefByID("gone-1", "0")
-	seed := func(rows ...conformance.FixtureChange) {
-		t.Helper()
-		if _, e := conformance.Seed(ctx, source, l, driver.ChangesetHeader{}, rows); e != nil {
-			t.Fatal(e)
+	// Create and delete through the Writer so the legacy store contains the
+	// ancestor closure and source indexes that a later reparent must verify.
+	ids := []string{task.ID, gone.ID}
+	writer := pipeline.New(source, l, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithIDGenerator(func() (string, error) {
+		if len(ids) == 0 {
+			return "", fmt.Errorf("unexpected fixture ID allocation")
 		}
+		id := ids[0]
+		ids = ids[1:]
+		return id, nil
+	}))
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	create := func(ref model.Ref, project string) model.Op {
+		return model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Type: "issue", Project: project, Fields: map[string]any{"title": ref.ID}}}
 	}
-	row := func(ref model.Ref, project string, op model.OpKind) conformance.FixtureChange {
-		return conformance.FixtureChange{Ref: ref, Kind: "bead", Op: op, Graph: &conformance.FixtureGraphSource{}, Body: testJSON(t, map[string]any{"type": "issue", "id": ref.ID, "project": project, "fields": map[string]any{"title": ref.ID, "status": "todo"}})}
+	if _, err := writer.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{create(task, "Former"), create(gone, "Retired")}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("c", 32)}); err != nil {
+		t.Fatal(err)
 	}
-	seed(conformance.FixtureChange{Ref: src, Kind: "ontology", Op: model.OpCreate, Body: testJSON(t, ontology.Source{Base: base})}, row(task, "Former", model.OpCreate), row(gone, "Retired", model.OpCreate))
-	seed(row(task, "Current", model.OpPatch), conformance.FixtureChange{Ref: gone, Kind: "bead", Op: model.OpDelete, Graph: &conformance.FixtureGraphSource{}})
+	current := conformance.FixtureChange{Ref: task, Kind: "bead", Op: model.OpPatch, Graph: &conformance.FixtureGraphSource{}, Body: testJSON(t, map[string]any{"type": "issue", "id": task.ID, "project": "Current", "fields": map[string]any{"title": task.ID, "status": "todo"}})}
+	if _, err := conformance.Seed(ctx, source, l, driver.ChangesetHeader{}, []conformance.FixtureChange{
+		{Ref: src, Kind: "ontology", Op: model.OpCreate, Body: testJSON(t, ontology.Source{Base: base})}, current,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	labels := map[string]any{"labels": []string{"urgent", "stable"}}
 	patch := model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: task, Fields: labels}}
-	commit, err := pipeline.New(source, l, pipeline.WithOntology(service.NewOntology(nil))).Apply(ctx, model.PrincipalRef{Kind: "user", ID: "fixture"}, model.ChangeSet{Ops: []model.Op{patch}}, model.WriteMeta{Method: "tx.apply", Project: "Current", IdempotencyKey: strings.Repeat("d", 32)})
+	remove := model.Op{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: gone}}
+	commit, err := writer.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{patch, remove}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("d", 32)})
 	if err != nil {
 		t.Fatal(err)
 	}
