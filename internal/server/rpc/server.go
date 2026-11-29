@@ -469,6 +469,13 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	}
 	if callErr != nil {
 		if uncertain, ok := driver.Indeterminate(callErr); ok {
+			if bound.commit != 0 && method == "admin.compact" && s.pointLimitedCommitRead(by) {
+				// An unknown publication outcome can also reveal that a row was selected.
+				mapped := s.projectCompactionError(ctx, call, callErr, s.registry.catalog.NewError("busy", "", nil))
+				if mapped.Data.Code == "compaction_unavailable" {
+					return s.errorResponse(id, mapped)
+				}
+			}
 			details := map[string]any{"outcome": "unknown"}
 			if uncertain.IdempotencyKey != "" {
 				details["idempotencyKey"] = uncertain.IdempotencyKey
@@ -488,7 +495,11 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		if bound.commit != 0 && s.pointLimitedCommitRead(by) {
 			// Handler diagnostics can name inaccessible rows independently of
 			// whether the request used a privately lowered spelling.
-			mapped.Data.Hint, mapped.Data.Details, mapped.Data.TraceID = "", nil, ""
+			if method == "admin.compact" {
+				mapped = s.projectCompactionError(ctx, call, callErr, mapped)
+			} else {
+				mapped.Data.Hint, mapped.Data.Details, mapped.Data.TraceID = "", nil, ""
+			}
 		}
 		if strings.HasPrefix(method, "admin.restore.") && mapped.Data.Code == "internal_error" {
 			if mapped.Data.TraceID == "" {

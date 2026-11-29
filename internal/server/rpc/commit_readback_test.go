@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 
+	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 type commitReadbackProbe struct{ nodeProbe }
@@ -18,6 +21,76 @@ func (*commitReadbackProbe) ClaimNextWithOutcome(context.Context, model.Principa
 	return &port.WriteOutcome{Commit: model.Commit{
 		Results: []model.OpResult{{Ref: model.RefByID("workflow:item/private", "0"), Revision: "3"}},
 	}, Replayed: true}, nil
+}
+
+type compactionReadbackProbe struct {
+	nodeProbe
+	readable bool
+}
+
+func (p *compactionReadbackProbe) ProjectCommitResults(_ context.Context, _ model.PrincipalRef, results []model.OpResult, _ bool) ([]model.OpResult, bool) {
+	if !p.readable {
+		return nil, false
+	}
+	return results, true
+}
+
+type indeterminateCompaction struct{ driver.ErrIndeterminate }
+
+func (e indeterminateCompaction) Unwrap() error { return e.ErrIndeterminate }
+func (indeterminateCompaction) CompactionSelection() (string, int) {
+	return "visible-row", 2
+}
+
+func TestMarkedCompactionErrorDetailsAreDetached(t *testing.T) {
+	probe := &compactionReadbackProbe{readable: true}
+	reg := registry(t)
+	if err := rpc.BindService(reg, probe); err != nil {
+		t.Fatal(err)
+	}
+	handlerError := &wire.Error{Data: wire.ErrorData{Code: "busy", Hint: "private-row", TraceID: "private-trace", Details: map[string]any{
+		"id": "visible-row", "tier": 2, "committedRevision": json.Number("9007199254740993"), "otherRows": []string{"private-row"}, "count": 1,
+	}}}
+	before, err := json.Marshal(handlerError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refusal error = handlerError
+	if err := reg.Register("admin.compact", func(context.Context, rpc.Call) (any, error) { return nil, refusal }); err != nil {
+		t.Fatal(err)
+	}
+	s := server(t, reg, rpc.Config{})
+	const params = `{"_meta":{"idempotencyKey":"550e8400-e29b-41d4-a716-446655440000"}}`
+	data := func() map[string]any {
+		t.Helper()
+		got := call(t, s, t.Context(), "admin.compact", params)
+		return got["error"].(map[string]any)["data"].(map[string]any)
+	}
+	legacy := data()
+	if legacy["hint"] != "private-row" || legacy["traceId"] != "private-trace" || legacy["details"].(map[string]any)["count"] != json.Number("1") {
+		t.Fatalf("unmarked diagnostics changed: %v", legacy)
+	}
+	probe.enabled = true
+	marked := data()
+	want := map[string]any{"id": "visible-row", "tier": json.Number("2"), "committedRevision": json.Number("9007199254740993")}
+	if marked["code"] != "busy" || marked["hint"] != nil || marked["traceId"] == "private-trace" || !reflect.DeepEqual(marked["details"], want) {
+		t.Fatalf("unexpected projected details: %v", marked)
+	}
+	probe.readable = false
+	if revoked := data(); revoked["code"] != "compaction_unavailable" || revoked["retryable"] != true || revoked["details"] != nil || revoked["hint"] != nil || revoked["traceId"] == "private-trace" {
+		t.Fatalf("revoked details can distinguish the selected row: %v", revoked)
+	}
+	if after, err := json.Marshal(handlerError); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("projection mutated the handler error: %s vs %s", before, after)
+	}
+	refusal = indeterminateCompaction{driver.ErrIndeterminate{IdempotencyKey: "550e8400-e29b-41d4-a716-446655440000"}}
+	if revoked := data(); revoked["code"] != "compaction_unavailable" || revoked["details"] != nil {
+		t.Fatalf("indeterminate response disclosed a denied selection: %v", revoked)
+	}
+	probe.readable = true
+	if visible := data(); visible["code"] != "busy" || visible["details"].(map[string]any)["outcome"] != "unknown" {
+		t.Fatalf("indeterminate response lost its retry contract: %v", visible)
+	}
 }
 
 func TestMarkedCommitReadbackAcrossBindings(t *testing.T) {

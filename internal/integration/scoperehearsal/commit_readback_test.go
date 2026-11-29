@@ -6,8 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -18,6 +21,183 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
+
+// Select the marked RPC contract over a disposable legacy compaction partition.
+// The migration removes persisted project fields, so this fixture exercises
+// readback independently of how compaction resolves migrated projects.
+type markedCompactionService struct{ *service.Service }
+
+func (markedCompactionService) NodeReferencesEnabled(context.Context) (bool, error) { return true, nil }
+
+func TestMarkedCompactionReadback(t *testing.T) {
+	ctx := t.Context()
+	const project, hidden, first, next = "Current", "compact-hidden", "compact-first", "compact-next"
+	closeTime := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
+	store := openSQLite(t, filepath.Join(t.TempDir(), "compact.sqlite"))
+	defer store.Close()
+	lease, err := store.Lease(ctx, "compact-readback", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	ids := []string{hidden, first, next}
+	ontology := service.NewOntology(nil)
+	seedWriter := pipeline.New(store, lease, pipeline.WithOntology(ontology), pipeline.WithClock(func() time.Time { return closeTime }), pipeline.WithIDGenerator(func() (string, error) {
+		id := ids[0]
+		ids = ids[1:]
+		return id, nil
+	}))
+	seed := service.New(store, lease, seedWriter)
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	var visibleBoundary model.Revision
+	for i, id := range []string{hidden, first, next} {
+		meta := model.WriteMeta{Project: project, IdempotencyKey: fmt.Sprintf("%032x", 40+i*2)}
+		if _, err := seed.Create(ctx, by, service.CreateRequest{Type: "issue", Fields: map[string]any{"title": id, "description": strings.Repeat("source text ", 10)}}, meta); err != nil {
+			t.Fatal(err)
+		}
+		meta.IdempotencyKey = fmt.Sprintf("%032x", 41+i*2)
+		closed, err := seed.Close(ctx, by, service.CloseRequest{ID: ref(id)}, meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == first {
+			visibleBoundary = closed.Revision
+		}
+		closeTime = closeTime.Add(time.Hour)
+	}
+	current := func() driver.Meta {
+		t.Helper()
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+	denied := map[string]bool{hidden: true}
+	var revokeAfterRead, revokeOnSummary bool
+	var summarized []string
+	writer := pipeline.New(&scopedReceiptStore{Store: store}, lease, pipeline.WithOntology(ontology),
+		pipeline.WithPostFailureStore(store.(driver.CheckpointStore)), pipeline.WithPostSubscribers(pipeline.PostBinding{ID: "compact-pending", Subscriber: scopedReceiptPost{}}))
+	svc := service.New(store, lease, writer, service.WithOntology(ontology), service.WithNodeReferenceAccess("", func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, target model.Ref) error {
+		if denied[target.ID] {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		if target.ID == first && revokeAfterRead {
+			revokeAfterRead = false
+			denied[first] = true
+		}
+		return nil
+	}), service.WithClock(func() time.Time { return closeTime.Add(31 * 24 * time.Hour) }), service.WithCompaction(service.CompactionConfig{
+		Summary: service.CompactionSummaryFunc(func(_ context.Context, in service.CompactionInput) (string, error) {
+			summarized = append(summarized, in.Ref.ID)
+			if in.Ref.ID == first {
+				if revokeOnSummary {
+					denied[first] = true
+				}
+				return in.Text["description"], nil
+			}
+			return "short summary", nil
+		}),
+	}))
+	registry, err := rpc.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rpc.BindService(registry, markedCompactionService{svc}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := rpc.NewForLease(ctx, registry, rpc.Config{Incarnation: current().Incarnation, DefaultProject: project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type reply struct {
+		Result *model.Commit
+		Error  *wire.Error
+		Meta   struct{ Replayed bool } `json:"_meta"`
+	}
+	dispatch := func(key int, after string, before model.Revision, dry bool) reply {
+		t.Helper()
+		params := map[string]any{"_meta": map[string]any{"idempotencyKey": fmt.Sprintf("%032x", key)}, "dryRun": dry}
+		if after != "" {
+			params["afterId"] = after
+		}
+		if !before.IsZero() {
+			params["beforeRevision"] = before
+		}
+		raw := s.Dispatch(ctx, testJSON(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "admin.compact", "params": params}))
+		var got reply
+		if err := json.Unmarshal(raw, &got); err != nil || bytes.Contains(raw, []byte(hidden)) {
+			t.Fatalf("compaction reply: %s, %v", raw, err)
+		}
+		if got.Error != nil {
+			got.Error.Data.TraceID = "" // request-local and independent of the selection
+		}
+		return got
+	}
+	head := current().Head
+	legacy, err := svc.CompactWithOutcome(ctx, by, service.CompactionRequest{DryRun: true}, model.WriteMeta{Project: project, IdempotencyKey: fmt.Sprintf("%032x", 69)})
+	if err != nil || !legacy.Commit.WouldCommit || len(legacy.Commit.Results) != 1 || legacy.Commit.Results[0].Ref.ID != hidden {
+		t.Fatalf("unmarked preview changed: %+v, %v", legacy, err)
+	}
+	if got := dispatch(70, "", "", true); got.Result == nil || !got.Result.WouldCommit || len(got.Result.Results) != 1 || got.Result.Results[0].Ref.ID != first {
+		t.Fatalf("preview selected the wrong row: %+v", got)
+	}
+	if deniedCursor, missingCursor := dispatch(71, hidden, "", true), dispatch(71, "unknown-id", "", true); deniedCursor.Error == nil || deniedCursor.Error.Data.Code != "invalid_params" || !reflect.DeepEqual(deniedCursor, missingCursor) {
+		t.Fatalf("denied cursor differs from missing cursor: %+v vs %+v", deniedCursor, missingCursor)
+	}
+	empty := dispatch(72, "", "1", true)
+	if noVisible := dispatch(72, "", visibleBoundary, true); empty.Error == nil || empty.Error.Data.Code != "compaction_unavailable" || !reflect.DeepEqual(empty, noVisible) {
+		t.Fatalf("denied-only and empty previews differ: %+v vs %+v", noVisible, empty)
+	}
+	revokeAfterRead = true
+	if revoked := dispatch(76, "", "", true); !reflect.DeepEqual(revoked, empty) || current().Head != head {
+		t.Fatalf("revoked preview differs from an empty selection or wrote: %+v", revoked)
+	}
+	delete(denied, first)
+	refusal := dispatch(73, "", "", false)
+	if refusal.Error == nil || refusal.Error.Data.Code != "compaction_unavailable" || refusal.Error.Data.Retryable || !reflect.DeepEqual(refusal.Error.Data.Details, map[string]any{"id": first, "tier": float64(1)}) {
+		t.Fatalf("visible refusal lacks the recovery cursor: %+v", refusal.Error)
+	}
+	revokeOnSummary = true
+	if revoked := dispatch(74, "", "", false); !reflect.DeepEqual(revoked, empty) || current().Head != head {
+		t.Fatalf("revoked refusal differs from an empty selection or wrote: %+v", revoked.Error)
+	}
+	delete(denied, first)
+	cursor := refusal.Error.Data.Details["id"].(string)
+	const key = 75
+	pending := dispatch(key, cursor, "", false)
+	revision := current().Head
+	rev, err := revision.Uint64()
+	if err != nil || revision == head {
+		t.Fatalf("pending call did not commit: %s, %v", revision, err)
+	}
+	wantPending := map[string]any{"id": next, "tier": float64(1), "committedRevision": float64(rev), "idempotencyKey": fmt.Sprintf("%032x", key), "responsePending": true}
+	if pending.Error == nil || pending.Error.Data.Code != "busy" || !reflect.DeepEqual(pending.Error.Data.Details, wantPending) {
+		t.Fatalf("pending write lacks recovery metadata: %+v", pending.Error)
+	}
+	if replay := dispatch(key, cursor, "", false); !reflect.DeepEqual(pending, replay) {
+		t.Fatalf("pending replay lost recovery metadata: %+v", replay.Error)
+	}
+	denied[next] = true
+	if revoked := dispatch(key, cursor, "", false); !reflect.DeepEqual(revoked, empty) {
+		t.Fatalf("revoked pending replay differs from an empty selection: %+v", revoked.Error)
+	}
+	delete(denied, next)
+	principal, err := driver.PrincipalKey(by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.(driver.ResponseFinalizer).FinalizeResponse(ctx, lease, principal, "", "admin.compact", fmt.Sprintf("%032x", key), revision, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := dispatch(key, cursor, "", false); !got.Meta.Replayed || got.Result == nil || got.Result.Revision != revision || len(got.Result.Results) != 2 || got.Result.Results[0].Ref.ID != next {
+		t.Fatalf("authorized finalized result: %+v", got)
+	}
+	if !reflect.DeepEqual(summarized, []string{first, first, next}) || current().Head != revision {
+		t.Fatalf("unexpected summary calls or publication: %v, %s", summarized, current().Head)
+	}
+}
 
 func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	ctx := t.Context()

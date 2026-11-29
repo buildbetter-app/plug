@@ -75,7 +75,7 @@ func (s *Server) projectCommitResponse(ctx context.Context, call Call, shape com
 	}
 	memory := call.Method == "memory.save" || call.Method == "memory.delete"
 	visible, complete := s.projectCommitResults(ctx, call, results, memory)
-	if call.Method == "admin.compact" && !replayed && len(results) > 0 && len(visible) == 0 {
+	if call.Method == "admin.compact" && !replayed && len(visible) != len(results) {
 		var selection struct{ DryRun bool }
 		_ = json.Unmarshal(call.Params, &selection)
 		if call.Meta.DryRun || selection.DryRun {

@@ -118,11 +118,9 @@ func compactionUnavailable(hint string) error { return failure("compaction_unava
 // A final refusal (the summary is not smaller) is not retryable: repeating the
 // same call selects the same record again.
 func compactionRefused(candidate compactionCandidate, hint string, final bool) error {
-	return &model.Error{NotRetryable: final, Data: model.ErrorData{Code: "compaction_unavailable", Hint: hint, Details: compactionSelected(candidate)}}
-}
-
-func compactionSelected(candidate compactionCandidate) map[string]any {
-	return map[string]any{"id": candidate.row.doc.ID, "tier": candidate.tier}
+	return &model.Error{NotRetryable: final, Data: model.ErrorData{
+		Code: "compaction_unavailable", Hint: hint, Details: map[string]any{"id": candidate.row.doc.ID, "tier": candidate.tier},
+	}}
 }
 
 // namedCompactionError names the selected record on a failure after selection
@@ -134,40 +132,52 @@ func compactionSelected(candidate compactionCandidate) map[string]any {
 type namedCompactionError struct {
 	cause error
 	named *model.Error
+	id    string
+	tier  int
 }
 
 func (e *namedCompactionError) Error() string { return e.cause.Error() }
 func (e *namedCompactionError) Unwrap() error { return e.cause }
+func (e *namedCompactionError) CompactionSelection() (string, int) {
+	return e.id, e.tier
+}
 func (e *namedCompactionError) As(target any) bool {
 	out, ok := target.(**model.Error)
-	if ok {
+	if ok && e.named != nil {
 		*out = e.named
+		return true
 	}
-	return ok
+	return false
 }
 
-func nameCompactionFailure(err error, candidate compactionCandidate) error {
+func nameCompactionFailure(ctx context.Context, err error, id string, tier int) error {
 	if err == nil {
 		return nil
 	}
+	selected := &namedCompactionError{cause: err, id: id, tier: tier}
 	named := &model.Error{Message: err.Error(), Data: model.ErrorData{Code: "internal_error"}}
 	var typed *model.Error
 	if errors.As(err, &typed) {
 		if code := string(typed.Data.Code); code == "forbidden" || strings.HasPrefix(code, "authz_") || code == "idempotency_key_reused" {
+			if MarkedNodeRequest(ctx) {
+				return selected
+			}
 			return err
 		}
 		copied := *typed
 		named = &copied
 	}
 	details := make(map[string]any, len(named.Data.Details)+2)
-	for key, value := range compactionSelected(candidate) {
-		details[key] = value
+	details["id"] = id
+	if tier != 0 {
+		details["tier"] = tier
 	}
 	for key, value := range named.Data.Details {
 		details[key] = value
 	}
 	named.Data.Details = details
-	return &namedCompactionError{cause: err, named: named}
+	selected.named = named
+	return selected
 }
 
 // CompactWithOutcome selects one record, in closed-time/ID order. Repeating
@@ -188,12 +198,8 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 		meta.CompactionAfterID = *req.AfterID
 	}
 	if !meta.DryRun {
-		cs, found, err := s.compactionReplay(ctx, by, req, meta)
-		if err != nil {
-			return port.WriteOutcome{}, err
-		}
-		if found {
-			return s.apply(ctx, by, meta.Method, cs, meta, true)
+		if outcome, found, err := s.replayCompaction(ctx, by, req, meta); found || err != nil {
+			return outcome, err
 		}
 		if s.compaction.Summary == nil {
 			return port.WriteOutcome{}, compactionUnavailable("a supplied summary provider is required")
@@ -205,7 +211,7 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 	}
 	probe, err := s.authorizeCompaction(ctx, by, candidate.row.record.Ref, meta)
 	if err != nil {
-		return port.WriteOutcome{}, nameCompactionFailure(err, candidate)
+		return port.WriteOutcome{}, nameCompactionFailure(ctx, err, candidate.row.doc.ID, candidate.tier)
 	}
 	if meta.DryRun {
 		// This is a selection preview, not a generated or committed summary.
@@ -231,7 +237,7 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 	}
 	cs := compactionChangeSet(candidate.row, summary, raw, candidate.tier)
 	outcome, err := s.apply(ctx, by, meta.Method, cs, meta, true)
-	return outcome, nameCompactionFailure(err, candidate)
+	return outcome, nameCompactionFailure(ctx, err, candidate.row.doc.ID, candidate.tier)
 }
 
 func (s *Service) authorizeCompaction(ctx context.Context, by model.PrincipalRef, ref model.Ref, meta model.WriteMeta) (port.WriteOutcome, error) {
@@ -292,6 +298,9 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 	if err != nil {
 		return compactionCandidate{}, err
 	}
+	canRead := func(row storedBead) bool {
+		return !MarkedNodeRequest(ctx) || s.authorizeNodeReference(ctx, by, r, row.record.Ref) == nil
+	}
 	candidates := []compactionCandidate{}
 	now := s.now().UTC()
 	for _, id := range sortedIDs(graph) {
@@ -301,6 +310,9 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		}
 		category, ok := s.ontology.effective(project).Category(state(row.doc).Status)
 		if !ok || !category.Completed() {
+			continue
+		}
+		if !canRead(row) {
 			continue
 		}
 		level, err := compactionLevel(row.doc)
@@ -331,7 +343,7 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		// resolved from the same snapshot whether or not it is still eligible.
 		cursor, ok := graph[*req.AfterID]
 		cursorAt := time.Time{}
-		if ok && cursor.doc.Project == project {
+		if ok && cursor.doc.Project == project && canRead(cursor) {
 			category, known := s.ontology.effective(project).Category(state(cursor.doc).Status)
 			if known && category.Completed() {
 				if cursorAt, err = s.compactionClosedAt(ctx, by, r, cursor); err != nil {
@@ -493,40 +505,51 @@ func (s *Service) ordinaryWriteReceipt(ctx context.Context, by model.PrincipalRe
 	return entry, r.Snapshot().Incarnation, mapped(err)
 }
 
-func (s *Service) compactionReplay(ctx context.Context, by model.PrincipalRef, req CompactionRequest, meta model.WriteMeta) (model.ChangeSet, bool, error) {
+func (s *Service) replayCompaction(ctx context.Context, by model.PrincipalRef, req CompactionRequest, meta model.WriteMeta) (port.WriteOutcome, bool, error) {
 	entry, incarnation, err := s.ordinaryWriteReceipt(ctx, by, meta)
 	if err != nil || entry == nil {
-		return model.ChangeSet{}, false, err
+		return port.WriteOutcome{}, false, err
 	}
 	if len(entry.Commit.Results) != 2 || !historyRefEqual(entry.Commit.Results[0].Ref, entry.Commit.Results[1].Ref) {
-		return model.ChangeSet{}, true, failure("internal_error", "invalid compaction receipt")
+		return port.WriteOutcome{}, true, failure("internal_error", "invalid compaction receipt")
 	}
-	after, err := s.compactionRecordAt(ctx, by, entry.Commit.Results[0].Ref, entry.Commit.Revision, incarnation)
+	ref := entry.Commit.Results[0].Ref
+	tier := 0
+	nameReplayFailure := func(err error) error {
+		if MarkedNodeRequest(ctx) {
+			return nameCompactionFailure(ctx, err, ref.ID, tier)
+		}
+		return err
+	}
+	after, err := s.compactionRecordAt(ctx, by, ref, entry.Commit.Revision, incarnation)
 	if err != nil {
-		return model.ChangeSet{}, true, err
+		return port.WriteOutcome{}, true, nameReplayFailure(err)
 	}
 	value, present, err := readCompactionState(after.doc)
 	if err != nil || !present {
-		return model.ChangeSet{}, true, compactionUnavailable("compaction receipt has no retained source")
+		return port.WriteOutcome{}, true, nameReplayFailure(compactionUnavailable("compaction receipt has no retained source"))
 	}
+	tier = value.Tier
 	if (value.BeforeRevision == nil) != (req.BeforeRevision == nil) || value.BeforeRevision != nil && value.BeforeRevision.String() != req.BeforeRevision.String() {
-		return model.ChangeSet{}, true, failure("idempotency_key_reused", "compaction revision boundary changed")
+		return port.WriteOutcome{}, true, nameReplayFailure(failure("idempotency_key_reused", "compaction revision boundary changed"))
 	}
 	before, err := s.compactionRecordAt(ctx, by, after.record.Ref, value.SourceRevision, incarnation)
 	if err != nil {
-		return model.ChangeSet{}, true, err
+		return port.WriteOutcome{}, true, nameReplayFailure(err)
 	}
 	summary, ok := after.doc.Fields["description"].(string)
 	if !ok {
-		return model.ChangeSet{}, true, compactionUnavailable("compaction receipt summary is unavailable")
+		return port.WriteOutcome{}, true, nameReplayFailure(compactionUnavailable("compaction receipt summary is unavailable"))
 	}
 	// History reconstruction may reorder JSON object members. Re-encode the
 	// typed state exactly as on first admission before hashing the Writer request.
 	raw, err := json.Marshal(value)
 	if err != nil {
-		return model.ChangeSet{}, true, err
+		return port.WriteOutcome{}, true, nameReplayFailure(err)
 	}
-	return compactionChangeSet(before, summary, raw, value.Tier), true, nil
+	cs := compactionChangeSet(before, summary, raw, value.Tier)
+	outcome, err := s.apply(ctx, by, meta.Method, cs, meta, true)
+	return outcome, true, nameReplayFailure(err)
 }
 
 // CompactionRevertDigest binds D32 proof to this store incarnation and exact

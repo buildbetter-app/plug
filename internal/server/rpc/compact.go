@@ -2,6 +2,9 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -52,4 +55,59 @@ func dispatchCompaction(ctx context.Context, svc CompactionService, c Call) (any
 
 func invalidCompactionParams(err error) error {
 	return &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
+}
+
+func (s *Server) projectCompactionError(ctx context.Context, call Call, cause error, mapped *wire.Error) *wire.Error {
+	details := mapped.Data.Details
+	mapped.Data.Hint, mapped.Data.Details, mapped.Data.TraceID = "", nil, ""
+	id, _ := details["id"].(string)
+	tier := details["tier"]
+	// The service knows which row it selected even if the underlying error
+	// has a different ID or carries no public details (for example forbidden).
+	var selected interface{ CompactionSelection() (string, int) }
+	if errors.As(cause, &selected) {
+		var level int
+		id, level = selected.CompactionSelection()
+		tier = level
+	}
+	if id == "" {
+		return mapped
+	}
+	ref := model.RefByID(id, "0")
+	visible, _ := s.projectCommitResults(ctx, call, []model.OpResult{{Ref: ref}}, false)
+	if len(visible) != 1 || visible[0].Ref != ref {
+		// Even a refusal code or retry flag can distinguish a hidden candidate
+		// from an empty selection. Match the empty-selection response.
+		return s.registry.catalog.NewError("compaction_unavailable", "", nil)
+	}
+	code := mapped.Data.Code
+	if code == "forbidden" || strings.HasPrefix(code, "authz_") || code == "idempotency_key_reused" {
+		return mapped
+	}
+	safe := map[string]any{"id": id}
+	if level, ok := compactionNatural(tier); ok && (level == "1" || level == "2") {
+		safe["tier"] = level
+	}
+	if code == "busy" {
+		if revision, ok := compactionNatural(details["committedRevision"]); ok {
+			safe["committedRevision"] = revision
+			if key, ok := details["idempotencyKey"].(string); ok && key == call.Meta.IdempotencyKey {
+				safe["idempotencyKey"] = key
+			}
+			if pending, ok := details["responsePending"].(bool); ok {
+				safe["responsePending"] = pending
+			}
+		}
+	}
+	mapped.Data.Details = safe
+	return mapped
+}
+
+func compactionNatural(value any) (model.Natural, bool) {
+	var number model.Natural
+	raw, err := json.Marshal(value)
+	if err != nil || json.Unmarshal(raw, &number) != nil {
+		return "", false
+	}
+	return number, true
 }
