@@ -60,10 +60,7 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 				err = failure("invalid_params", "document ID differs from record reference")
 			}
 			if err == nil {
-				effective := resolve(doc.Project)
-				if effective.BeforeFieldMigration(record.Revision) {
-					effective = effective.LegacyBeadsRestore()
-				}
+				effective := resolve(doc.Project).ForStoredRevision(record.Revision)
 				if err = pipeline.ValidateDocumentEdges(doc, effective); err != nil {
 					break
 				}

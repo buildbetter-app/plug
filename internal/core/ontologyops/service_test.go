@@ -319,6 +319,27 @@ func TestUnmarkedPlanRefusesDeclaredOrderingAndFieldGuards(t *testing.T) {
 	}
 }
 
+func TestIntegrityCheckUsesStoredRowEpochAndReportsInvalidHistoricalValues(t *testing.T) {
+	f := newFixtureWithSource(t, "ontology/beads-import", ontology.LegacyDefaultDocument())
+	f.seed(t, bead(t, "old-valid", "p", map[string]any{"status": "todo", "priority": 1}),
+		bead(t, "old-invalid", "p", map[string]any{"status": "todo", "priority": 5}))
+	doc := ontology.LegacyDefaultDocument()
+	workflow := doc.Workflows["issue"]
+	workflow.Transitions = nil
+	doc.Workflows["issue"] = workflow
+	marker := model.Revision("3")
+	f.seed(t, conformance.FixtureChange{Ref: f.ref, Kind: "ontology", Op: model.OpPatch, Body: marshalSource(t, service.OntologySource{Base: doc, MigrationRevision: &marker})},
+		bead(t, "at-marker", "p", map[string]any{"status": "todo", "priority": 1}))
+	check, err := f.svc.Check(context.Background(), caller, "p")
+	if err != nil || check.OK || !check.Drifted || len(check.Problems) != 2 {
+		t.Fatalf("integrity check: %+v, %v", check, err)
+	}
+	if check.Problems[0].Path != "beads.at-marker.fields.priority" || check.Problems[0].Code != "ontology_unknown_field" ||
+		check.Problems[1].Path != "beads.old-invalid.fields.priority" {
+		t.Fatalf("incorrectly attributed field drift: %+v", check.Problems)
+	}
+}
+
 func TestPlanCountsSparseRowWhenOptionalFieldRulesChange(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t, bead(t, "sparse", "p", map[string]any{"status": "todo", "priority": 2, "template": false}))

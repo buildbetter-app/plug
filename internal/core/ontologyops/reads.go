@@ -105,7 +105,7 @@ func (s *Service) integrity(ctx context.Context, by model.PrincipalRef, r driver
 			if err != nil || !sameRef(ref, src.guard.Ref) {
 				return CheckResult{}, failure("invalid_params", "integrity check requires one authoritative ontology source")
 			}
-			checked := ontology.Check(src.compiled.Effective(row.State.Project).ForRuntime(), &row.State, &row.State, model.FieldSet{"type"}, "ontology.check", ontology.GuardFacts{})
+			checked := ontology.Check(src.compiled.Effective(row.State.Project).ForStoredRevision(row.Revision), &row.State, &row.State, model.FieldSet{"type"}, "ontology.check", ontology.GuardFacts{})
 			for _, violation := range checked.Violations {
 				result.Problems = append(result.Problems, Problem{Path: fmt.Sprintf("beads.%s.%s", row.State.ID, violation.Field), Code: string(violation.Code), Message: violation.Message})
 			}

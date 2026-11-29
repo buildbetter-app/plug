@@ -335,6 +335,14 @@ func (e Effective) BeforeFieldMigration(at model.Revision) bool {
 	return err == nil && order < 0
 }
 
+// ForStoredRevision selects the field table that encoded a persisted image.
+func (e Effective) ForStoredRevision(at model.Revision) Effective {
+	if e.BeforeFieldMigration(at) {
+		return e.LegacyBeadsRestore()
+	}
+	return e
+}
+
 type Snapshot struct {
 	base              Effective
 	projects          map[string]Effective
