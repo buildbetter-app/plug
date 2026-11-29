@@ -177,6 +177,12 @@ func (a *allocationHistory) checkCurrent(ctx context.Context, r driver.Reader, r
 			if err != nil {
 				return err
 			}
+			// Native is the independent physical-ID observation. It is not
+			// serialized into the permanent spelling row.
+			if point.Native != (name == id) {
+				return fmt.Errorf("node %q differs from physical identity catalog", id)
+			}
+			point.Native = false
 			if point != a.names[name] {
 				return fmt.Errorf("node %q differs between registry point read and backup inventory", id)
 			}
