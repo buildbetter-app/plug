@@ -193,7 +193,7 @@ func s4WorkflowCheckpoint(t *testing.T, s driver.Store, f s4Fixture) driver.Chec
 		}
 	}
 	if !active || !ended || !close {
-		t.Fatal("source workflow receipts do not witness both runs and the completed item")
+		t.Fatal("source workflow receipts are missing a run or the completed item")
 	}
 	return cp
 }
