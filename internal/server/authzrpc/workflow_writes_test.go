@@ -13,8 +13,10 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -234,11 +236,191 @@ func (markedWorkflowWriteDelegate) NodeReferencesEnabled(context.Context) (bool,
 	return true, nil
 }
 
+func (d markedWorkflowWriteDelegate) UpdateWithOutcome(ctx context.Context, by model.PrincipalRef, req service.UpdateRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
+	return d.afterOutcome(d.Service.UpdateWithOutcome(ctx, by, req, meta))
+}
+
+func (d markedWorkflowWriteDelegate) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, req service.ClaimRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
+	return d.afterOutcome(d.Service.ClaimWithOutcome(ctx, by, req, meta))
+}
+
+func (d markedWorkflowWriteDelegate) LinkWithOutcome(ctx context.Context, by model.PrincipalRef, req service.LinkRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
+	return d.afterOutcome(d.Service.LinkWithOutcome(ctx, by, req, meta))
+}
+
+func (d markedWorkflowWriteDelegate) UnlinkWithOutcome(ctx context.Context, by model.PrincipalRef, req service.LinkRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
+	return d.afterOutcome(d.Service.UnlinkWithOutcome(ctx, by, req, meta))
+}
+
+func (d markedWorkflowWriteDelegate) ReplayWorkflowClaimNext(ctx context.Context, by model.PrincipalRef, req service.ClaimNextRequest, meta model.WriteMeta) (*port.WriteOutcome, bool, error) {
+	out, found, err := d.Service.ReplayWorkflowClaimNext(ctx, by, req, meta)
+	if err == nil && found && d.after != nil {
+		d.after()
+	}
+	return out, found, err
+}
+
+func (d markedWorkflowWriteDelegate) afterOutcome(out port.WriteOutcome, err error) (port.WriteOutcome, error) {
+	if err == nil && d.after != nil {
+		d.after()
+	}
+	return out, err
+}
+
+func TestMarkedWorkflowCommitsKeepSuccessAndReplayUnderCurrentAndRevokedReadback(t *testing.T) {
+	for _, route := range []string{"bead.update", "bead.claim", "bead.comment", "bead.close", "bead.link", "bead.unlink", "bead.claimNext", "bead.claimNext/late-fallback"} {
+		for _, authority := range []string{"current", "revoked"} {
+			t.Run(route+"/"+authority, func(t *testing.T) {
+				f := newWorkflowClaimNextFixture(t)
+				ctx := rpc.WithPrincipal(t.Context(), f.by)
+				store, err := driver.RequireWorkflowCheckpointStore(f.store, f.lease)
+				if err != nil {
+					t.Fatal(err)
+				}
+				state, err := pluginhost.NewWorkflowRuntimeState(store, f.lease)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.provider, err = workflowplugin.New(state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.provider.WithIdentity(workflowplugin.Alias, "default", f.app.Namespace.Incarnation).WithClock(func() time.Time { return f.now })
+				revoked := false
+				var reads []model.Ref
+				// Keep the synthetic catalog marker used by the guarded tests.
+				// The provider, its joint readback, and its SQLite saves are real.
+				f.domain = service.New(f.store, f.lease, pipeline.New(f.store, f.lease), service.WithWorkflow(f.provider),
+					service.WithNodeReferenceAccess("", func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+						reads = append(reads, ref)
+						if revoked {
+							return notFound()
+						}
+						return nil
+					}))
+				d := markedWorkflowWriteDelegate{&workflowWriteRevokingDelegate{Service: f.domain}}
+				f.app.Service.delegate = d
+				f.app.Service.claimNextPage = f.domain.ClaimNextReadyPage
+				f.app.Service.commitEmpty = f.domain.CommitClaimNextEmpty
+				server := newMarkedWorkflowWriteServer(t, f, ctx)
+
+				items := f.invoke(t, 267, 2)
+				ref := model.RefByID(items[0].ID, "0")
+				other := model.RefByID(items[1].ID, "0")
+				method := route
+				params := map[string]any{"id": model.NodeRefByID(ref.ID)}
+				switch route {
+				case "bead.claimNext/late-fallback":
+					method = "bead.claimNext"
+					f.app.Service.claimNextPage = func(context.Context, model.PrincipalRef, service.ReadyRequest) (service.BeadPage, error) {
+						return service.BeadPage{}, nil
+					}
+					f.app.Service.commitEmpty = func(ctx context.Context, by model.PrincipalRef, req service.ClaimNextRequest, meta model.WriteMeta, probe port.ClaimNextReadyProbe) (port.WriteOutcome, error) {
+						return d.afterOutcome(f.domain.CommitClaimNextEmpty(ctx, by, req, meta, probe))
+					}
+					fallthrough
+				case "bead.claimNext":
+					params = map[string]any{"filter": map[string]any{"resources": []model.NodeRef{model.NodeRefByID(ref.ID)}}}
+				case "bead.update":
+					params["fields"] = map[string]any{"title": "updated title"}
+				case "bead.comment":
+					params["body"] = "durable comment"
+				case "bead.close":
+					params["reason"] = "closed after review"
+				case "bead.link", "bead.unlink":
+					params = map[string]any{"from": model.NodeRefByID(ref.ID), "to": model.NodeRefByID(other.ID), "kind": "related"}
+					if route == "bead.unlink" {
+						_, err := f.domain.LinkWithOutcome(ctx, f.by, service.LinkRequest{From: ref, To: other, Kind: "related"}, workflowClaimNextMeta("bead.link", 268))
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				grants := f.facts.Grants
+				boundaries := 0
+				d.after = func() {
+					boundaries++
+					reads = nil // Count only checks after the provider returned.
+					if authority == "revoked" {
+						revoked = true
+						f.revoke(t)
+					}
+				}
+				before := workflowWriteCheckpoint(t, f)
+				var firstResult json.RawMessage
+				for _, replay := range []bool{false, true} {
+					reads, revoked = nil, false
+					f.facts.Grants = grants
+					if err := f.source.Replace(f.facts); err != nil {
+						t.Fatal(err)
+					}
+					reply := markedWorkflowWriteCall(t, ctx, server, method, params, 269)
+					workflowWriteSuccess(t, reply)
+					if reply.Meta.Replayed != replay {
+						t.Fatalf("replayed = %t, want %t", reply.Meta.Replayed, replay)
+					}
+					if replay && !bytes.Equal(firstResult, reply.Result) {
+						t.Fatalf("replay changed the projected result: first=%s replay=%s", firstResult, reply.Result)
+					}
+					firstResult = reply.Result
+					if len(reads) != 1 || reads[0] != ref {
+						t.Fatalf("readback point checks = %+v, want %v", reads, ref)
+					}
+					var commit model.Commit
+					if err := json.Unmarshal(reply.Result, &commit); err != nil {
+						t.Fatal(err)
+					}
+					if revoked {
+						if len(commit.Results) != 0 || commit.LeaseExpiresAt != nil || commit.LeaseTtlMs != nil || bytes.Contains(reply.Result, []byte(ref.ID)) {
+							t.Fatalf("revoked readback leaked the target or lease: %s", reply.Result)
+						}
+					} else if len(commit.Results) != 1 || commit.Results[0].Ref != ref {
+						t.Fatalf("current readback lost the target: %s", reply.Result)
+					} else if method == "bead.claim" || method == "bead.claimNext" {
+						workflowClaimNextCommit(t, reply)
+					}
+					after := workflowWriteCheckpoint(t, f)
+					if replay && (after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload)) {
+						t.Fatal("receipt replay changed durable provider state")
+					}
+					if !replay && (after.Generation != before.Generation+1 || bytes.Equal(after.Payload, before.Payload)) {
+						t.Fatal("initial write did not publish one durable provider checkpoint")
+					}
+					before = after
+				}
+				if boundaries != 2 {
+					t.Fatalf("provider result boundaries exercised = %d, want 2", boundaries)
+				}
+				if revoked {
+					workflowClaimNextDenied(t, markedWorkflowWriteCall(t, ctx, server, method, params, 269), "forbidden")
+					after := workflowWriteCheckpoint(t, f)
+					if after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+						t.Fatal("denial at preflight changed the provider checkpoint")
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestMarkedWorkflowInvokeKeepsSuccessWhenAuthorityChangesAfterWrite(t *testing.T) {
 	f := newWorkflowClaimNextFixture(t)
 	ctx := rpc.WithPrincipal(t.Context(), f.by)
 	delegate := &workflowWriteRevokingDelegate{Service: f.domain}
 	f.app.Service.delegate = markedWorkflowWriteDelegate{delegate}
+	server := newMarkedWorkflowWriteServer(t, f, ctx)
+	before := workflowWriteCheckpoint(t, f)
+	delegate.after = func() { f.revoke(t) }
+	reply := markedWorkflowWriteCall(t, ctx, server, "x.workflow.invoke", workflowWriteParams(t, f, "x.workflow.invoke"), 266)
+	workflowWriteSuccess(t, reply)
+	after := workflowWriteCheckpoint(t, f)
+	if string(reply.Result) != `{"plane":"ephemeral","items":[]}` || after.Generation <= before.Generation || !bytes.Contains(after.Payload, []byte("private first item")) {
+		t.Fatalf("expected committed invocation and bounded response, generation %d to %d, result %s", before.Generation, after.Generation, reply.Result)
+	}
+}
+
+func newMarkedWorkflowWriteServer(t *testing.T, f *workflowClaimNextFixture, ctx context.Context) *rpc.Server {
+	t.Helper()
 	registry, err := rpc.NewRegistry()
 	if err != nil {
 		t.Fatal(err)
@@ -250,11 +432,13 @@ func TestMarkedWorkflowInvokeKeepsSuccessWhenAuthorityChangesAfterWrite(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := workflowWriteCheckpoint(t, f)
-	delegate.after = func() { f.revoke(t) }
-	params := workflowWriteParams(t, f, "x.workflow.invoke")
-	params["_meta"] = map[string]any{"idempotencyKey": fmt.Sprintf("%032x", 266), "agent": "fixture"}
-	input, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "marked-write", "method": "x.workflow.invoke", "params": params})
+	return server
+}
+
+func markedWorkflowWriteCall(t *testing.T, ctx context.Context, server *rpc.Server, method string, params map[string]any, key int) workflowClaimNextReply {
+	t.Helper()
+	params["_meta"] = map[string]any{"idempotencyKey": fmt.Sprintf("%032x", key), "agent": "fixture"}
+	input, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "marked-write", "method": method, "params": params})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,11 +446,7 @@ func TestMarkedWorkflowInvokeKeepsSuccessWhenAuthorityChangesAfterWrite(t *testi
 	if err := json.Unmarshal(server.Dispatch(ctx, input), &reply); err != nil {
 		t.Fatal(err)
 	}
-	workflowWriteSuccess(t, reply)
-	after := workflowWriteCheckpoint(t, f)
-	if string(reply.Result) != `{"plane":"ephemeral","items":[]}` || after.Generation <= before.Generation || !bytes.Contains(after.Payload, []byte("private first item")) {
-		t.Fatalf("expected committed invocation and bounded response, generation %d to %d, result %s", before.Generation, after.Generation, reply.Result)
-	}
+	return reply
 }
 
 func TestB26LifecycleDeniedProjectDoesNotPublish(t *testing.T) {

@@ -63,3 +63,17 @@ func WorkflowNodeReplay(ctx context.Context) (string, error) {
 	v, _ := ctx.Value(workflowNodeReplayKey{}).(workflowNodeReplay)
 	return v.incarnation, v.refusal
 }
+
+type workflowReplayObserverKey struct{}
+
+// WithWorkflowReplayObserver carries response-only replay metadata from
+// provider methods that return a Commit without an outcome wrapper.
+func WithWorkflowReplayObserver(ctx context.Context, observe func()) context.Context {
+	return context.WithValue(ctx, workflowReplayObserverKey{}, observe)
+}
+
+func ObserveWorkflowReplay(ctx context.Context) {
+	if observe, ok := ctx.Value(workflowReplayObserverKey{}).(func()); ok {
+		observe()
+	}
+}

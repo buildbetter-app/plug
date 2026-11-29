@@ -1233,6 +1233,7 @@ func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.Pr
 	case *DemoteResult:
 		hydrateCreatedAt(&result.Item)
 	}
+	port.ObserveWorkflowReplay(ctx)
 	return true, nil
 }
 

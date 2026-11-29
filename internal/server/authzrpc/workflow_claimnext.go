@@ -6,6 +6,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 )
 
 // workflowModifyAuthority resolves the current immutable project resource for
@@ -13,9 +14,9 @@ import (
 // permit, like the core claimNext terminal receipt; provider ownership is additional
 // scope checking and is never a policy grant.
 //
-// The returned binding fences response publication. The provider's checkpoint
-// CAS has no core ACL dependency input, so this adapter does not make policy
-// revocation atomic with a workflow mutation between preflight and its save.
+// The returned binding also fences unmarked responses. The provider's
+// checkpoint CAS has no core ACL dependency input, so policy may change
+// between preflight and the provider save.
 func (s *GuardedService) workflowModifyAuthority(ctx context.Context, by model.PrincipalRef, project string) (string, error) {
 	_, snapshot, closeReader, err := s.current(ctx, nil)
 	if err != nil {
@@ -57,16 +58,25 @@ func (s *GuardedService) workflowModifyAuthority(ctx context.Context, by model.P
 	return binding, nil
 }
 
-// workflowWrite fences both first writes and receipt replies against current
-// project authority. Publication refusal cannot roll back a provider save.
-func (s *GuardedService) workflowWrite(ctx context.Context, by model.PrincipalRef, project string, write func() (port.WriteOutcome, error)) (port.WriteOutcome, error) {
+// workflowWrite gates provider writes and receipt lookups on current project
+// authority. Marked Commit responses apply fresh point policy in RPC.
+func (s *GuardedService) workflowWrite(ctx context.Context, by model.PrincipalRef, project string, write func(context.Context) (port.WriteOutcome, error)) (port.WriteOutcome, error) {
 	binding, err := s.workflowModifyAuthority(ctx, by, project)
 	if err != nil {
 		return port.WriteOutcome{}, err
 	}
-	out, err := write()
+	marked := service.MarkedNodeRequest(ctx)
+	var replayed bool
+	if marked {
+		ctx = port.WithWorkflowReplayObserver(ctx, func() { replayed = true })
+	}
+	out, err := write(ctx)
 	if err != nil {
 		return port.WriteOutcome{}, err
+	}
+	if marked {
+		out.Replayed = out.Replayed || replayed
+		return out, nil
 	}
 	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return port.WriteOutcome{}, err
