@@ -365,20 +365,23 @@ func Validate(reader io.Reader) (Manifest, error) {
 	return archive.Manifest(), nil
 }
 
+func allowedNativeMember(name string) bool {
+	switch name {
+	case "manifest.json", "config/sources.json", "records/native.ndjson", "versions.ndjson", "changesets.ndjson", NativeAllocatorMember, NativeIdentityMember:
+		return true
+	}
+	suffix, blob := strings.CutPrefix(name, "blobs/")
+	return blob && len(suffix) == 64
+}
+
 func allowedMember(name string) bool {
-	if name == "manifest.json" || name == "config/sources.json" || name == SourceHistoryMember || name == NativeHistoryMember {
+	if allowedNativeMember(name) || name == SourceHistoryMember || name == NativeHistoryMember {
 		return true
 	}
 	if _, ok := scopedNativeMember(name); ok {
 		return true
 	}
 	if _, ok := scopedNativeSourceAttachment(name); ok {
-		return true
-	}
-	if name == "records/native.ndjson" || name == "versions.ndjson" || name == "changesets.ndjson" || name == NativeAllocatorMember || name == NativeIdentityMember {
-		return true
-	}
-	if strings.HasPrefix(name, "blobs/") && len(strings.TrimPrefix(name, "blobs/")) == 64 {
 		return true
 	}
 	if !strings.HasPrefix(name, "records/") || !strings.HasSuffix(name, ".ndjson") {
@@ -407,6 +410,9 @@ func validateNativeArchive(manifest Manifest, members map[string][]byte, paths [
 		return fmt.Errorf("native archive members are not canonical")
 	}
 	for path, file := range manifest.Files {
+		if !allowedNativeMember(path) {
+			return fmt.Errorf("unknown native archive member %q", path)
+		}
 		member, ok := members[path]
 		if !ok || path == "manifest.json" || file.Size != int64(len(member)) || file.SHA256 != digest(member) {
 			return fmt.Errorf("native checksum/size mismatch for %q", path)

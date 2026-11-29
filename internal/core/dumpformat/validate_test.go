@@ -8,6 +8,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -357,16 +358,7 @@ func TestNativeIdentityMemberRequiresBothMigrationRecords(t *testing.T) {
 				NativeHead: "2", NativeIncarnation: "source-inc", History: "head", RecordCount: len(test.records),
 				Projects: []Project{}, Kinds: []Kind{}, Sources: []Disposition{}, Warnings: []string{}, Verification: map[string]string{}, Files: map[string]File{},
 			}
-			hash := sha256.New()
-			for _, path := range slices.Sorted(maps.Keys(members)) {
-				content := members[path]
-				mf.Files[path] = File{SHA256: digest(content), Size: int64(len(content))}
-				hash.Write([]byte(path))
-				hash.Write(content)
-			}
-			mf.NativeDigest = hex.EncodeToString(hash.Sum(nil))
-			members["manifest.json"] = fixtureJSON(t, mf)
-			raw := fixtureTar(t, members)
+			raw := committedNativeTestArchive(t, mf, members)
 			a, err := Read(bytes.NewReader(raw))
 			if a != nil {
 				defer a.ReleaseNativeDecoded()
@@ -399,5 +391,43 @@ func TestNativeIdentityMemberCannotEnterConverterArchive(t *testing.T) {
 	})
 	if _, err := Read(bytes.NewReader(raw)); err == nil || !strings.Contains(err.Error(), "node identity registry requires plug-native-store scope") {
 		t.Fatalf("converter archive accepted native identity data or lost its profile reason: %v", err)
+	}
+}
+
+func committedNativeTestArchive(t *testing.T, mf Manifest, members map[string][]byte) []byte {
+	t.Helper()
+	h := sha256.New()
+	mf.Files = make(map[string]File, len(members))
+	for _, path := range slices.Sorted(maps.Keys(members)) {
+		content := members[path]
+		mf.Files[path] = File{SHA256: digest(content), Size: int64(len(content))}
+		h.Write([]byte(path))
+		h.Write(content)
+	}
+	mf.NativeDigest = hex.EncodeToString(h.Sum(nil))
+	members["manifest.json"] = fixtureJSON(t, mf)
+	return fixtureTar(t, members)
+}
+
+func TestNativeArchiveRejectsForeignMembersWithValidDigests(t *testing.T) {
+	for _, history := range []string{"head", "full"} {
+		for _, path := range []string{SourceHistoryMember, "unrecognized.json"} {
+			t.Run(history+"/"+path, func(t *testing.T) {
+				mf := Manifest{Format: Format, Schema: 1, Scope: "plug-native-store",
+					NativeStoreID: "source", StoreID: "source", NativeIncarnation: "source-inc",
+					NativeHead: "0", History: history, Projects: []Project{}, Kinds: []Kind{}, Sources: []Disposition{},
+					Warnings: []string{}, Verification: map[string]string{}}
+				members := map[string][]byte{"records/native.ndjson": nil, "versions.ndjson": nil,
+					"changesets.ndjson": nil, "config/sources.json": []byte("{}\n"), path: []byte("{}\n")}
+				raw := committedNativeTestArchive(t, mf, members)
+				want := "unknown archive member"
+				if path == SourceHistoryMember {
+					want = "unknown native archive member"
+				}
+				if _, err := Read(bytes.NewReader(raw)); err == nil || !strings.Contains(err.Error(), want+" "+strconv.Quote(path)) {
+					t.Fatalf("fully inventoried %s member %q: %v", history, path, err)
+				}
+			})
+		}
 	}
 }
