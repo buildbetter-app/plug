@@ -32,6 +32,7 @@ cmd/plug/unmarked_bounded_test.go
 cmd/plug/unmarked_cold_restart_test.go
 cmd/plug/unmarked_restore_test.go
 cmd/plug/unmarked_scratch_test.go
+cmd/plug/write_release_parity_test.go
 doc.go
 engdocs/adr/0005-plug-design-decisions.md
 engdocs/design/plug/adversarial-review-2026-10-28.md
