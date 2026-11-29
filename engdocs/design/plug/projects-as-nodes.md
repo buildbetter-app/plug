@@ -916,7 +916,15 @@ live server working until the migration boundary.
    250.754 ms with one membership and 290.872 ms with multiple memberships.
 4. **Allocator separation.** Add the nil global default allocator, trusted
    `PrefixResolver`, decision binding, allocator locks, and replay use of the
-   recorded decision.
+   recorded decision. Start unprefixed IDs at ten lowercase hexadecimal
+   digits and grow them with the counter. Reserve IDs and slug spellings in
+   one namespace and resolve flat node URIs at the selected revision.
+   A type that permits an empty membership set can use the hook immediately
+   after migration. Creating an item whose type requires a scope needs a
+   writer that validates and commits its membership in the same transaction.
+   Until that writer is available, creation refuses before calling the hook
+   or consuming an ID. The default plugin's home-based prefixes depend on
+   that writer and the typed overlay selection in slice 5.
 5. **Ontology overlays and authorization.** Generalize effective ontology,
    scope registry, authorization facts and target checks to typed nodes and
    relation bindings. Existing team permissions bind to the migrated node IDs.
@@ -969,8 +977,14 @@ live server working until the migration boundary.
    that restore writes every row at revision 1 in a fresh incarnation. It
    refuses a later migration marker before opening a write transaction.
    Slice 9 must preserve the decoder boundary in the new incarnation and
-   verify reads and writes after reopen. Recovery paths that retain the
-   original revisions continue to use the archived marker.
+   verify reads and writes after reopen. The marked native dump includes
+   permanent ID and slug reservations, retirement revisions and prefix
+   counters. A full dump also checks creation decisions against changesets
+   and retained receipts. Qualify restoring the spelling registry and its
+   authenticated migration history together. The current head-only restore
+   refuses that image before publication, and the public full-history
+   restore requires driver support for replaying versions and changesets.
+   Check continued allocation and historical slug resolution after recovery.
 10. **Reverse retirement cleanup.** Remove dead reverse code and
     `rollback_window` configuration only after the exact-head dependency and
     caller census shows no supported path remains.
