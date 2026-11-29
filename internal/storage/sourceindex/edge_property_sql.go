@@ -175,6 +175,12 @@ func (d Dialect) LookupProperty(ctx context.Context, tx SQL, meta driver.Meta, a
 	if q.Source != nil {
 		where += " AND source_id=" + b.add([]byte(q.Source.ID))
 	}
+	if q.SourceAfter != nil {
+		if err := propertyRef(*q.SourceAfter); err != nil {
+			return nil, false, err
+		}
+		where += " AND source_id>" + b.add([]byte(q.SourceAfter.ID))
+	}
 	if q.Target != nil {
 		where += " AND target_id=" + b.add([]byte(q.Target.ID))
 	}

@@ -295,8 +295,10 @@ func validatePosition(position *PagePosition) error {
 
 // A trusted guarded continuation holds the graph selected by its first page.
 type readyGraphSelection struct {
-	owner *Service
-	image *retainedReadyGraph
+	owner           *Service
+	image           *retainedReadyGraph
+	scopeCommitment string
+	scopeMembers    map[string]bool
 }
 
 // A Service belongs to one store. A read-only graph may be shared across
@@ -304,9 +306,11 @@ type readyGraphSelection struct {
 // while validating its rows. Providers, grants, leases and decisions are
 // evaluated separately on every request.
 type retainedReadyGraph struct {
-	asOf    AsOf
-	graph   map[string]storedBead
-	sources map[string]readySourceVersion
+	asOf            AsOf
+	graph           map[string]storedBead
+	sources         map[string]readySourceVersion
+	scopeCommitment string
+	scopeMembers    map[string]bool
 }
 
 func (g *retainedReadyGraph) matches(rules *readyRules, asOf AsOf) bool {
@@ -360,6 +364,39 @@ func (s *Service) retainedReadyRows(ctx context.Context, r driver.Reader, image 
 }
 
 func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver.Reader, rules *readyRules) (map[string]storedBead, error) {
+	if req.Scope != nil {
+		if req.readyGraph == nil {
+			return nil, failure("internal_error", "typed scope ready read is missing its selection binding")
+		}
+		selection := req.readyGraph
+		view := r.Snapshot()
+		if selection.owner != s || view.At == nil {
+			return nil, failure("cursor_invalid", "invalid typed scope ready source")
+		}
+		asOf := AsOf{Revision: *view.At, Incarnation: view.Incarnation}
+		if selection.image != nil {
+			if selection.image.asOf != asOf {
+				return nil, failure("cursor_invalid", "typed scope source changed while collecting candidates; restart paging")
+			}
+			selection.scopeCommitment = selection.image.scopeCommitment
+			return selection.image.graph, nil
+		}
+		selected, err := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, false)
+		if err != nil {
+			return nil, err
+		}
+		graph, err := s.expandScopeDependencies(ctx, r, selected.Rows, req.ScopeBudget, false)
+		if err != nil {
+			return nil, err
+		}
+		selection.scopeCommitment = selected.Commitment
+		selection.scopeMembers = make(map[string]bool, len(selected.Rows))
+		for id := range selected.Rows {
+			selection.scopeMembers[id] = true
+		}
+		selection.image = &retainedReadyGraph{asOf: asOf, graph: graph, scopeCommitment: selected.Commitment, scopeMembers: selection.scopeMembers}
+		return graph, nil
+	}
 	if !req.readySourceBinding || req.readyGraph == nil {
 		return rules.ontology.scanBeads(ctx, r, s.identityVerifier)
 	}
@@ -376,6 +413,7 @@ func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver
 			}
 			return nil, failure("cursor_invalid", "durable ready source changed while collecting candidates; restart paging")
 		}
+		selection.scopeCommitment = selection.image.scopeCommitment
 		return s.retainedReadyRows(ctx, r, selection.image)
 	}
 	cacheable := rules.canRetain(req.Project) && view.Branch.IsZero()
@@ -452,6 +490,9 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 	eligible := map[string]storedBead{}
 	effective := rules.ontology.effective(req.Project)
 	for _, id := range graphIDs {
+		if req.Scope != nil && req.readyGraph != nil && !req.readyGraph.scopeMembers[id] {
+			continue
+		}
 		row := graph[id]
 		st := state(row.doc)
 		readyFilter, included := readyFilterForRow(row, req.Filter, !req.claimNext)
@@ -553,6 +594,9 @@ func (s *Service) readyPage(ctx context.Context, by model.PrincipalRef, req Read
 	if err := s.admit(ctx, by); err != nil {
 		return BeadPage{}, err
 	}
+	if req.Position != nil && req.Scope != nil && req.readyGraph != nil && req.Position.ScopeCommitment != req.readyGraph.scopeCommitment {
+		return BeadPage{}, failure("cursor_invalid", "typed scope membership changed; restart paging")
+	}
 	view := r.Snapshot()
 	membership := ""
 	if req.readySourceBinding {
@@ -571,6 +615,12 @@ func (s *Service) readyPage(ctx context.Context, by model.PrincipalRef, req Read
 	page, err := pageResult(items, limit, req.Position, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, false, restartOnRevision)
 	if err == nil {
 		page.ReadyMembership = membership
+		if req.readyGraph != nil {
+			page.ScopeCommitment = req.readyGraph.scopeCommitment
+			if page.Next != nil {
+				page.Next.ScopeCommitment = req.readyGraph.scopeCommitment
+			}
+		}
 	}
 	return page, err
 }
@@ -868,6 +918,9 @@ func spreadClaimNextItems(items []Bead, seed string, order ...map[string]readyOr
 }
 
 func (s *Service) Ready(ctx context.Context, by model.PrincipalRef, req ReadyRequest) (BeadPage, error) {
+	if req.Scope != nil && req.readyGraph == nil {
+		req.readyGraph = &readyGraphSelection{owner: s}
+	}
 	read, closeRead := s.nodeRelationAccess(ctx, by)
 	defer closeRead()
 	if read != nil {
@@ -1035,6 +1088,9 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 	}
 	if end < len(items) {
 		page.Next = &PagePosition{Offset: end, AsOf: page.AsOf, Workflow: true, WorkflowSnapshot: binding}
+		if req.readyGraph != nil {
+			page.Next.ScopeCommitment = req.readyGraph.scopeCommitment
+		}
 	}
 	return page, nil
 }
@@ -1103,10 +1159,13 @@ func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, 
 		page := BeadPage{AsOf: asOf, WorkflowSnapshot: binding}
 		membership := combinedReadyMembership(items)
 		page.ReadyMembership = membership
+		if req.readyGraph != nil {
+			page.ScopeCommitment = req.readyGraph.scopeCommitment
+		}
 		end := min(limit, len(items))
 		page.Items = append([]Bead(nil), items[:end]...)
 		if end < len(items) {
-			page.Next = &PagePosition{Offset: end, AsOf: asOf, WorkflowSnapshot: binding, ReadyMembership: membership}
+			page.Next = &PagePosition{Offset: end, AsOf: asOf, WorkflowSnapshot: binding, ReadyMembership: membership, ScopeCommitment: page.ScopeCommitment}
 		}
 		return page, nil
 	}
@@ -1133,6 +1192,12 @@ func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, 
 			}
 			position = nil
 		}
+		if position != nil && req.readyGraph != nil && position.ScopeCommitment != req.readyGraph.scopeCommitment {
+			if !restartOnRevision {
+				return BeadPage{}, failure("cursor_invalid", "typed scope membership changed; restart paging")
+			}
+			position = nil
+		}
 		if position != nil && position.Offset > len(items) {
 			return BeadPage{}, failure("cursor_invalid", "aggregate ready cursor is beyond the captured ready set")
 		}
@@ -1144,9 +1209,16 @@ func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, 
 	}
 	page.WorkflowSnapshot = binding
 	page.ReadyMembership = membership
+	if req.readyGraph != nil {
+		page.ScopeCommitment = req.readyGraph.scopeCommitment
+		if position != nil && position.ScopeCommitment != page.ScopeCommitment {
+			return BeadPage{}, failure("cursor_invalid", "typed scope membership changed; restart paging")
+		}
+	}
 	if page.Next != nil {
 		page.Next.WorkflowSnapshot = binding
 		page.Next.ReadyMembership = membership
+		page.Next.ScopeCommitment = page.ScopeCommitment
 	}
 	return page, nil
 }
@@ -1249,7 +1321,18 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		return BeadPage{}, err
 	}
 	defer r.Close()
-	graph, err := scanBeadRecords(ctx, r, s.beadReadDecoder(ctx, r, true))
+	var graph map[string]storedBead
+	var scopeCommitment string
+	if req.Scope != nil {
+		selected, selectErr := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, true)
+		if selectErr != nil {
+			return BeadPage{}, selectErr
+		}
+		graph = selected.Rows
+		scopeCommitment = selected.Commitment
+	} else {
+		graph, err = scanBeadRecords(ctx, r, s.beadReadDecoder(ctx, r, true))
+	}
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1296,5 +1379,16 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		return BeadPage{}, err
 	}
 	view := r.Snapshot()
-	return pageResult(items, limit, req.Position, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, true, false)
+	if req.Position != nil && req.Scope != nil && req.Position.ScopeCommitment != scopeCommitment {
+		return BeadPage{}, failure("cursor_invalid", "typed scope membership changed; restart paging")
+	}
+	page, err := pageResult(items, limit, req.Position, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, true, false)
+	if err != nil {
+		return BeadPage{}, err
+	}
+	page.ScopeCommitment = scopeCommitment
+	if page.Next != nil {
+		page.Next.ScopeCommitment = scopeCommitment
+	}
+	return page, nil
 }

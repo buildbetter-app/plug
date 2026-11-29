@@ -329,7 +329,12 @@ func (r *reader) LookupEdgeProperty(ctx context.Context, q driver.EdgePropertyQu
 		})
 	} else if q.Target != nil {
 		pairs = b.byTarget
-		lower = sort.Search(len(pairs), func(i int) bool { return pairs[i].target >= q.Target.ID })
+		lower = sort.Search(len(pairs), func(i int) bool {
+			if pairs[i].target != q.Target.ID {
+				return pairs[i].target > q.Target.ID
+			}
+			return q.SourceAfter == nil || pairs[i].source > q.SourceAfter.ID
+		})
 	}
 	var rows []driver.EdgePropertyMatch
 	for _, p := range pairs[lower:] {

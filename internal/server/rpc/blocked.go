@@ -22,7 +22,7 @@ func dispatchBlocked(ctx context.Context, svc BlockedService, c Call, p serviceP
 	if err != nil {
 		return nil, err
 	}
-	out, err := c.paging.page(c, p, position, service.BeadPage{Items: []service.Bead{}, AsOf: value.AsOf, Next: value.Next, WorkflowSnapshot: value.WorkflowSnapshot, ReadyMembership: value.Membership})
+	out, err := c.paging.page(c, p, position, service.BeadPage{Items: []service.Bead{}, AsOf: value.AsOf, Next: value.Next, WorkflowSnapshot: value.WorkflowSnapshot, ReadyMembership: value.Membership, ScopeCommitment: value.ScopeCommitment})
 	if err != nil {
 		return nil, err
 	}

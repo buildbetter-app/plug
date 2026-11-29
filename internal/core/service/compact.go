@@ -76,6 +76,8 @@ func WithCompaction(config CompactionConfig) Option {
 type CompactionRequest struct {
 	BeforeRevision *model.Revision
 	AfterID        *string
+	Scope          *ScopeSelector
+	ScopeBudget    ScopeBudget
 	DryRun         bool
 }
 
@@ -288,7 +290,16 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		return compactionCandidate{}, err
 	}
 	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
+	var graph map[string]storedBead
+	if req.Scope != nil {
+		selected, selectErr := s.selectScope(ctx, r, project, req.Scope, req.ScopeBudget, false)
+		if selectErr != nil {
+			return compactionCandidate{}, selectErr
+		}
+		graph = selected.Rows
+	} else {
+		graph, err = s.ontology.scanBeads(ctx, r, s.identityVerifier)
+	}
 	if err != nil {
 		return compactionCandidate{}, err
 	}

@@ -25,6 +25,7 @@ type BlockedPage struct {
 	Next             *PagePosition
 	WorkflowSnapshot *WorkflowPageSnapshot
 	Membership       string
+	ScopeCommitment  string `json:"-"`
 }
 
 // Blocked derives a listing from the current graph. Explicit stored blocked
@@ -55,7 +56,23 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		return BlockedPage{}, err
 	}
 	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
+	var graph map[string]storedBead
+	scopeCommitment := ""
+	var scopeMembers map[string]bool
+	if req.Scope != nil {
+		selected, selectErr := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, false)
+		if selectErr != nil {
+			return BlockedPage{}, selectErr
+		}
+		graph, err = s.expandScopeDependencies(ctx, r, selected.Rows, req.ScopeBudget, false)
+		scopeMembers = make(map[string]bool, len(selected.Rows))
+		for id := range selected.Rows {
+			scopeMembers[id] = true
+		}
+		scopeCommitment = selected.Commitment
+	} else {
+		graph, err = s.ontology.scanBeads(ctx, r, s.identityVerifier)
+	}
 	if err != nil {
 		return BlockedPage{}, err
 	}
@@ -139,6 +156,9 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 	}
 	items := []BlockedBead{}
 	for _, id := range sortedIDs(graph) {
+		if scopeMembers != nil && !scopeMembers[id] {
+			continue
+		}
 		row := graph[id]
 		_, isWorkflow := workflow[id]
 		if !visible[id] || len(reasons[id]) == 0 || !matchesFilter(row, req.Project, req.Filter) || req.Filter != nil && req.Filter.Parent != "" && (row.doc.Parent == nil || row.doc.Parent.ID != req.Filter.Parent) || isWorkflow && req.Filter != nil && req.Filter.IncludeEphemeral != nil && !*req.Filter.IncludeEphemeral {
@@ -199,15 +219,15 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 	offset := 0
 	if req.Position != nil {
 		position := req.Position
-		if position.AsOf != asOf || position.Offset > len(items) || position.ReadyMembership != membership || !sameBlockedWorkflow(position.WorkflowSnapshot, binding) {
+		if position.AsOf != asOf || position.Offset > len(items) || position.ReadyMembership != membership || position.ScopeCommitment != scopeCommitment || !sameBlockedWorkflow(position.WorkflowSnapshot, binding) {
 			return BlockedPage{}, failure("cursor_invalid", "blocked cursor does not match the graph and visibility snapshot")
 		}
 		offset = position.Offset
 	}
 	end := min(offset+limit, len(items))
-	page := BlockedPage{Items: items[offset:end], AsOf: asOf, WorkflowSnapshot: binding, Membership: membership}
+	page := BlockedPage{Items: items[offset:end], AsOf: asOf, WorkflowSnapshot: binding, Membership: membership, ScopeCommitment: scopeCommitment}
 	if end < len(items) {
-		page.Next = &PagePosition{Offset: end, AsOf: asOf, WorkflowSnapshot: binding, ReadyMembership: membership}
+		page.Next = &PagePosition{Offset: end, AsOf: asOf, WorkflowSnapshot: binding, ReadyMembership: membership, ScopeCommitment: scopeCommitment}
 	}
 	if err := s.admit(ctx, by); err != nil {
 		return BlockedPage{}, err

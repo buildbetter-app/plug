@@ -112,7 +112,11 @@ type EdgePropertyQuery struct {
 	OntologyDigest, Project, Relation, Kind, Index string
 	Properties                                     model.LinkProperties
 	Source, Target                                 *model.Ref
-	Limit                                          int
+	// SourceAfter is an exclusive keyset continuation for target lookups.
+	// It keeps broad certified scopes paged without materializing the full
+	// source set in one driver call.
+	SourceAfter *model.Ref
+	Limit       int
 }
 type EdgePropertyMatch struct{ Source, Target model.Ref }
 

@@ -101,16 +101,14 @@ func (f *fixture) readyPage(t *testing.T, cohort string, nested bool, visibility
 	if nested {
 		target = cohort + "-root"
 	}
-	var allowed map[string]bool
-	examined, visited := 0, 0
-	page, err := f.service.ReadyWithFilter(t.Context(), actor, service.ReadyRequest{Project: project, Limit: limit, Position: position}, func(ctx context.Context, r driver.Reader, bead service.Bead) (bool, error) {
-		if allowed == nil {
-			var err error
-			allowed, examined, err = f.admitted(ctx, r, target, nested, visibility)
-			if err != nil {
-				return false, err
-			}
-		}
+	allowed := map[string]bool{}
+	for _, id := range f.grantIDs[visibility] {
+		allowed[id] = true
+	}
+	examined, visited := len(allowed), 0
+	page, err := f.service.ReadyWithFilter(t.Context(), actor, service.ReadyRequest{
+		Project: project, Scope: &service.ScopeSelector{Type: "collection", ID: target, Relation: relation, Nested: nested}, Limit: limit, Position: position,
+	}, func(_ context.Context, _ driver.Reader, bead service.Bead) (bool, error) {
 		visited++
 		return allowed[bead.ID], nil
 	})
@@ -224,7 +222,7 @@ func TestCertifiedScopeQueryPerformance(t *testing.T) {
 			f := openFixture(t, engine)
 			t.Run("cold_and_warm_guarded_reads", f.checkGuardedReads)
 			t.Run("cold_source_cost", f.measureSourceCost)
-			t.Logf("SCOPE_FIXTURE engine=%s issues=%d membership_cohorts=1,2 nested_depth=2 visibility=dense_all,sparse_every_17 page_size=50 historical_comparison_corpus=100000 grouped_page_size=256 cache_matrix=warm_service,cold_service db_cache=warm current_ready_order=service.ReadyWithFilter grouped_count_path=complete_authorized_ready_pages grants=fixture_allow_list", engine, 2*cohortSize)
+			t.Logf("SCOPE_FIXTURE engine=%s issues=%d membership_cohorts=1,2 nested_depth=2 visibility=dense_all,sparse_every_17 page_size=50 measured_corpus=%d grouped_page_size=256 cache_matrix=warm_service,cold_service db_cache=warm current_ready_order=service.ReadyWithFilter membership_plan=certified_scope_first grouped_count_path=complete_authorized_ready_pages grants=fixture_allow_list", engine, benchmarkCorpusSize, benchmarkCorpusSize)
 			for _, cohort := range []string{"one", "many"} {
 				for _, nested := range []bool{false, true} {
 					for _, visibility := range []string{"dense", "sparse"} {

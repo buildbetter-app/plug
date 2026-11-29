@@ -25,11 +25,12 @@ import (
 )
 
 const (
-	cohortSize = 1024
-	project    = "scope-query-benchmark"
-	relation   = "affiliation"
-	kind       = "assignment"
-	index      = "members-by-target"
+	cohortSize          = 50000
+	benchmarkCorpusSize = 2 * cohortSize
+	project             = "scope-query-benchmark"
+	relation            = "affiliation"
+	kind                = "assignment"
+	index               = "members-by-target"
 )
 
 var actor = model.PrincipalRef{Kind: "system", ID: "scope-query-benchmark"}

@@ -15,6 +15,8 @@ import (
 
 type CyclesRequest struct {
 	Project          string
+	Scope            *ScopeSelector
+	ScopeBudget      ScopeBudget
 	Agent            string
 	IncludeTracks    bool
 	IncludeEphemeral bool
@@ -74,7 +76,29 @@ func (s *Service) Cycles(ctx context.Context, by model.PrincipalRef, req CyclesR
 		return r.Close()
 	}
 	defer closeContent()
-	result, err := s.ReadCyclesFrom(ctx, by, r, req, nil)
+	var result CyclesResult
+	if req.Scope != nil {
+		selected, selectErr := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, false)
+		if selectErr != nil {
+			return CyclesResult{}, selectErr
+		}
+		graph, expandErr := s.expandScopeDependencies(ctx, r, selected.Rows, req.ScopeBudget, false)
+		if expandErr != nil {
+			return CyclesResult{}, expandErr
+		}
+		rows := make(map[string]cycleRow, len(graph))
+		for id, row := range graph {
+			rows[id] = cycleRow{project: row.doc.Project, links: row.doc.Links}
+		}
+		limit, limitErr := cycleLimit(req)
+		if limitErr != nil {
+			return CyclesResult{}, limitErr
+		}
+		view := r.Snapshot()
+		result, err = readCycleGraph(ctx, rows, req, limit, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, nil)
+	} else {
+		result, err = s.ReadCyclesFrom(ctx, by, r, req, nil)
+	}
 	if err != nil {
 		return CyclesResult{}, err
 	}

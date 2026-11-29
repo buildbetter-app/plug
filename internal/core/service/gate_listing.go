@@ -14,6 +14,8 @@ import (
 // Check callers exclude templates before the limit and select AwaitType after it.
 type GateListRequest struct {
 	Project          string
+	Scope            *ScopeSelector
+	ScopeBudget      ScopeBudget
 	Agent            string
 	All              bool
 	ExcludeTemplates bool
@@ -60,6 +62,16 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		return BeadPage{}, failure("internal_error", "gate reader has no snapshot revision")
 	}
 	page := BeadPage{Items: []Bead{}, AsOf: AsOf{Revision: *view.At, Incarnation: view.Incarnation}}
+	scopeCommitment := ""
+	var scoped map[string]storedBead
+	if req.Scope != nil {
+		selected, err := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, false)
+		if err != nil {
+			return BeadPage{}, err
+		}
+		scoped = selected.Rows
+		scopeCommitment = selected.Commitment
+	}
 	type candidate struct {
 		bead     Bead
 		rank     int
@@ -116,6 +128,22 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	decode := s.beadReadDecoder(ctx, r, false)
 	var cursor *driver.Cursor
 	for {
+		if scoped != nil {
+			for _, row := range scoped {
+				doc, err := decode(row.record)
+				if err != nil {
+					return BeadPage{}, err
+				}
+				bead, err := beadValue(storedBead{row.record, doc})
+				if err != nil {
+					return BeadPage{}, err
+				}
+				if err := accept(bead); err != nil {
+					return BeadPage{}, err
+				}
+			}
+			break
+		}
 		rows, err := r.Query(ctx, driver.Query{Filter: map[string]any{"kind": "bead"}, Limit: 1000, Cursor: cursor})
 		if err != nil {
 			return BeadPage{}, mapped(err)
@@ -145,7 +173,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		}
 		cursor = rows.NextCursor
 	}
-	if provider := s.workflowProvider(); provider != nil {
+	if provider := s.workflowProvider(); provider != nil && scoped == nil {
 		items, err := provider.ListItems(ctx, by, req.Project, workflowMeta(by, "gate.list", req.Project, req.Agent))
 		if err != nil {
 			return BeadPage{}, err
@@ -195,5 +223,6 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 			page.Items = append(page.Items, bead)
 		}
 	}
+	page.ScopeCommitment = scopeCommitment
 	return page, s.admit(ctx, by)
 }
