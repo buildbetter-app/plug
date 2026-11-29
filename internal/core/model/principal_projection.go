@@ -41,6 +41,8 @@ func ProjectRecordActors(image map[string]any, kind string, read func(Ref) (bool
 	switch kind {
 	case "bead":
 		paths = [][]string{{"createdBy"}, {"comments", "principal"}, {"lease", "principal"}}
+	case "workflow_item":
+		paths = [][]string{{"comments", "principal"}, {"claim", "principal"}}
 	case "memory":
 		paths = [][]string{{"sourceOverlay", "principal"}}
 	}

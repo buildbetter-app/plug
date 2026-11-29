@@ -926,6 +926,13 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		service.WithRollbackWindow(config.RollbackWindow),
 		service.WithReverseConverter(r.reverseConverter),
 	}
+	if workflowPermissionConfigured {
+		var authorizer port.Authorizer
+		if config.Ontology != nil {
+			authorizer = config.Ontology.Authorizer
+		}
+		serviceOptions = append(serviceOptions, service.WithNativeWorkflowAuthorizer(authorizer, authConfig.AuthorizationInstalled))
+	}
 	if config.NativeImportOntology && meta.Head.IsZero() {
 		serviceOptions = append(serviceOptions, service.WithBootstrapHistoricalOntology())
 	}

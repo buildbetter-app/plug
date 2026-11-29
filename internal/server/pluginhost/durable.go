@@ -323,7 +323,7 @@ func (d *durableAccess) Put(ctx context.Context, key string, value any, expect p
 	if err != nil {
 		return "", err
 	}
-	return d.replaceAtHead(ctx, key, data, expect, nil, value)
+	return d.replaceAtHead(ctx, key, data, expect, nil, nil, value)
 }
 
 func (d *durableAccess) PutAtHead(ctx context.Context, key string, value any, expect pluginapi.Revision, head driver.CoreSnapshotExpectation) (pluginapi.Revision, error) {
@@ -331,18 +331,31 @@ func (d *durableAccess) PutAtHead(ctx context.Context, key string, value any, ex
 	if err != nil {
 		return "", err
 	}
-	return d.replaceAtHead(ctx, key, data, expect, &head, value)
+	return d.replaceAtHead(ctx, key, data, expect, &head, nil, value)
 }
 
 func (d *durableAccess) Delete(ctx context.Context, key string, expect pluginapi.Revision) error {
 	if d != nil && d.source != nil {
 		return driver.ErrUnsupported
 	}
-	_, err := d.replaceAtHead(ctx, key, nil, expect, nil, nil)
+	_, err := d.replaceAtHead(ctx, key, nil, expect, nil, nil, nil)
 	return err
 }
 
-func (d *durableAccess) replaceAtHead(ctx context.Context, key string, data []byte, expect pluginapi.Revision, head *driver.CoreSnapshotExpectation, proposed any) (pluginapi.Revision, error) {
+// PutAtWorkflowSnapshot publishes only against the physical namespace and
+// graph revision that supplied the item images for authorization.
+func (d *durableAccess) PutAtWorkflowSnapshot(ctx context.Context, key string, value any, expect pluginapi.Revision, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) (pluginapi.Revision, error) {
+	if namespace.Key != d.key || namespace.StoreID != head.StoreID || namespace.Incarnation != head.Incarnation {
+		return "", driver.ErrCheckpointConflict
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	return d.replaceAtHead(ctx, key, data, expect, &head, &namespace.Expected, value)
+}
+
+func (d *durableAccess) replaceAtHead(ctx context.Context, key string, data []byte, expect pluginapi.Revision, head *driver.CoreSnapshotExpectation, physicalGeneration *uint64, proposed any) (pluginapi.Revision, error) {
 	if err := d.sourceKey(key); err != nil {
 		return "", err
 	}
@@ -373,6 +386,9 @@ func (d *durableAccess) replaceAtHead(ctx context.Context, key string, data []by
 	}
 	if err != nil {
 		return "", err
+	}
+	if physicalGeneration != nil && checkpoint.Generation != *physicalGeneration {
+		return "", driver.ErrCheckpointConflict
 	}
 	current := namespace.Values[key]
 	if current.Revision != expected {

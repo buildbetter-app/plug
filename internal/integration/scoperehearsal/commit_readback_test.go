@@ -17,9 +17,11 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // Select the marked RPC contract over a disposable legacy compaction partition.
@@ -448,5 +450,152 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	}
 	if witness.Results[1].PrefixDecision.Parent != parent || len(witness.Results[0].Record) == 0 || len(witness.Warnings[0].Details) == 0 {
 		t.Fatal("projection mutated the handler's retained value")
+	}
+}
+
+func TestMarkedTxApplyProjectsWorkflowClaimAndRunOnReplay(t *testing.T) {
+	ctx := t.Context()
+	const project, public, private, visibleScope, sponsorPrivate = "Current", "task-1", "scope-old", "scope-now", "scope-gone"
+	const key = "abbacddcabbacddcabbacddcabbacddc"
+	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
+	sponsor := model.PrincipalRef{Kind: "user", ID: "user:claim-sponsor"}
+	owner := model.PrincipalRef{Kind: "agent", ID: "agent:workflow-receipt-owner", Sponsor: &sponsor}
+	if err := authn.ValidatePrincipal(owner); err != nil {
+		t.Fatal(err)
+	}
+	// Only the historical claim carries these restrictions. The same
+	// sponsored agent performs the transaction with its current credential.
+	historicalSponsor := sponsor
+	historicalSponsor.Caveats = map[string]any{
+		"scopes": []model.Ref{ref(sponsorPrivate), ref(visibleScope)}, "actions": []string{"read", "modify"},
+	}
+	holder := owner
+	holder.Sponsor = &historicalSponsor
+	var item model.Ref
+	var run string
+	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		provider := openWorkflowProvider(t, store, lease)
+		invoked, err := provider.Invoke(ctx, owner, workflow.InvokeRequest{
+			Project: project, Mode: "ephemeral", Template: "claimed-task",
+			Checklist: []workflow.ChecklistItem{{Type: "issue", Label: "one", Title: "Still readable"}},
+		}, model.WriteMeta{Project: project, Method: invokeMethod, IdempotencyKey: strings.Repeat("1", 32)})
+		if err != nil || len(invoked.Items) != 1 || invoked.Run == nil {
+			t.Fatalf("seed workflow: %+v %v", invoked, err)
+		}
+		item, run = ref(invoked.Items[0].ID), invoked.Run.ID
+		holder.Caveats = map[string]any{"refs": []model.Ref{item, ref(public), ref(private)}}
+		if err := authn.ValidatePrincipal(holder); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := provider.Claim(ctx, holder, item, model.WriteMeta{Project: project, Method: "bead.claim", IdempotencyKey: strings.Repeat("2", 32)}); err != nil {
+			t.Fatal(err)
+		}
+		return 1, 0
+	})
+	denied := map[string]bool{run: true, private: true, sponsorPrivate: true}
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: project,
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(ref("ontology/test"))},
+		NodeReadAccess: func(_ context.Context, by model.PrincipalRef, current driver.Reader, target model.Ref) error {
+			if !reflect.DeepEqual(by, owner) || current.Snapshot().At == nil {
+				t.Fatal("workflow receipt projection used an unbound reader or principal")
+			}
+			if denied[target.ID] {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(ctx)
+	req := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tx.apply", "params": map[string]any{
+		"_meta":     map[string]any{"idempotencyKey": key, "return": "full"},
+		"changeSet": model.ChangeSet{Ops: []model.Op{{Kind: model.OpComment, Comment: &model.CommentOp{Target: item, Body: "Published once"}}}},
+	}})
+	caller := rpc.WithPrincipal(ctx, owner)
+	call := func(replay bool) json.RawMessage {
+		t.Helper()
+		raw := rt.RPC.Dispatch(caller, req)
+		var response struct {
+			Result model.Commit
+			Error  *wire.Error
+			Meta   struct{ Replayed bool } `json:"_meta"`
+		}
+		if err := json.Unmarshal(raw, &response); err != nil || response.Error != nil || response.Meta.Replayed != replay ||
+			len(response.Result.Results) != 1 || response.Result.Results[0].Ref.ID != item.ID {
+			t.Fatalf("tx.apply (replay=%t): %s, %v", replay, raw, err)
+		}
+		return response.Result.Results[0].Record
+	}
+	check := func(raw []byte, wantRun string, wantRefs, wantScopes []model.Ref) {
+		t.Helper()
+		var result workflow.ItemView
+		if err := json.Unmarshal(raw, &result); err != nil || result.ID != item.ID || result.RunID != wantRun || result.Title != "Still readable" ||
+			result.Claim == nil || result.Claim.ExpiresAt.IsZero() || result.Claim.Principal.Kind != holder.Kind || result.Claim.Principal.ID != holder.ID ||
+			result.Claim.Principal.Sponsor == nil || result.Claim.Principal.Sponsor.ID != holder.Sponsor.ID ||
+			len(result.Comments) != 1 || result.Comments[0].Body != "Published once" || !reflect.DeepEqual(result.Comments[0].Principal, owner) {
+			t.Fatalf("unexpected visible workflow record: %s, %v", raw, err)
+		}
+		actor := result.Claim.Principal
+		if err := authn.ValidatePrincipal(actor); err != nil {
+			t.Fatal(err)
+		}
+		checkRefs := func(got any, want []model.Ref) {
+			t.Helper()
+			var refs []model.Ref
+			if err := json.Unmarshal(testJSON(t, got), &refs); err != nil || !reflect.DeepEqual(refs, want) {
+				t.Fatalf("unexpected claim references: %v, want %v", got, want)
+			}
+		}
+		checkRefs(actor.Caveats["refs"], wantRefs)
+		checkRefs(actor.Sponsor.Caveats["scopes"], wantScopes)
+		if string(testJSON(t, actor.Sponsor.Caveats["actions"])) != `["read","modify"]` {
+			t.Fatalf("claim lost its non-reference caveats: %s", raw)
+		}
+		if wantRun == "" && bytes.Contains(raw, []byte(`"runId"`)) {
+			t.Fatalf("denied run field retained: %s", raw)
+		}
+	}
+	first := call(false)
+	check(first, "", []model.Ref{item, ref(public)}, []model.Ref{ref(visibleScope)})
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	principal, err := driver.PrincipalKey(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readReceipt := func() []byte {
+		t.Helper()
+		var raw []byte
+		if err := db.QueryRowContext(ctx, "SELECT response FROM replays WHERE scope = ?", string(driver.ReceiptScopeKey(principal, "", "tx.apply", key))).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	original := readReceipt()
+	// The SQLite receipt also contains private invocation metadata.
+	var stored struct {
+		Revision model.Revision
+		Results  []model.OpResult
+	}
+	if err := json.Unmarshal(original, &stored); err != nil || len(stored.Results) != 1 {
+		t.Fatalf("malformed retained commit: %s, %v", original, err)
+	}
+	check(stored.Results[0].Record, run, []model.Ref{item, ref(public), ref(private)}, []model.Ref{ref(sponsorPrivate), ref(visibleScope)})
+	denied = map[string]bool{public: true, visibleScope: true}
+	check(call(true), run, []model.Ref{item, ref(private)}, []model.Ref{ref(sponsorPrivate)})
+	clear(denied)
+	full := call(true)
+	if !bytes.Equal(full, stored.Results[0].Record) || !bytes.Equal(original, readReceipt()) {
+		t.Fatalf("replay changed the readable or retained workflow image: %s", full)
+	}
+	after, err := rt.Store.Meta(ctx)
+	if err != nil || after.Head != stored.Revision {
+		t.Fatalf("replay published another revision: %+v %v", after, err)
 	}
 }

@@ -569,6 +569,7 @@ internal/core/service/service_test.go
 internal/core/service/source_workflow.go
 internal/core/service/types.go
 internal/core/service/waits_for_consumer_test.go
+internal/core/service/workflow_authorization.go
 internal/core/service/workflow_batch.go
 internal/core/service/workflow_bridge.go
 internal/core/service/workflow_close.go

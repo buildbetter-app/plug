@@ -99,6 +99,20 @@ type CheckpointInventoryGuardTx interface {
 	ExpectCheckpointInventory(context.Context, map[string]uint64) error
 }
 
+type workflowAuthorizationHeadKey struct{}
+
+// BindWorkflowAuthorizationHead joins checkpoint publication and successive
+// authorization decisions to the same graph observation.
+func BindWorkflowAuthorizationHead(ctx context.Context, head CoreSnapshotExpectation) (context.Context, error) {
+	if previous, ok := ctx.Value(workflowAuthorizationHeadKey{}).(CoreSnapshotExpectation); ok {
+		if previous != head {
+			return ctx, ErrCheckpointConflict
+		}
+		return ctx, nil
+	}
+	return context.WithValue(ctx, workflowAuthorizationHeadKey{}, head), nil
+}
+
 type workflowReceiptCheckKey struct{}
 
 // WithWorkflowReceiptCheck requests comparison of the complete checkpoint

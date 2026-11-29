@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,7 +24,9 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
+	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -537,4 +542,251 @@ func TestMarkedWorkflowMovesRequireSeparateWriterAuthority(t *testing.T) {
 	if err != nil || after.Head == meta.Head {
 		t.Fatalf("scoped update did not publish: %v", err)
 	}
+}
+
+type stockWorkflowCheck struct {
+	stage    port.AuthorizationStage
+	proposal port.ProposedChange
+}
+
+type stockWorkflowPolicy struct {
+	mu                      sync.Mutex
+	allowProject, allowItem bool
+	checks                  []stockWorkflowCheck
+}
+
+func (p *stockWorkflowPolicy) setGrants(project, item bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.allowProject, p.allowItem = project, item
+}
+
+func (p *stockWorkflowPolicy) takeChecks() []stockWorkflowCheck {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	checks := p.checks
+	p.checks = nil
+	return checks
+}
+
+func (p *stockWorkflowPolicy) Authorize(_ context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, _ port.SnapshotReader) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.checks = append(p.checks, stockWorkflowCheck{stage, proposal})
+	allowed := p.allowProject
+	if len(proposal.Changes) != 0 {
+		allowed = p.allowItem
+	}
+	if !allowed {
+		return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+	}
+	return nil
+}
+
+func (*stockWorkflowPolicy) EventContext(_ context.Context, p port.ProposedChange, _ port.SnapshotReader) (port.EventContext, error) {
+	return port.EventContext{Cause: model.EventCause{Root: p.RequestID, Depth: "0", Chain: []string{}}, Chain: []string{"stock-workflow-policy"}}, nil
+}
+
+func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t *testing.T) {
+	ctx := t.Context()
+	const project = "Current"
+	owner := model.PrincipalRef{Kind: "user", ID: "user:stock-workflow-owner"}
+	emptySelector := &service.Filter{Types: []string{"team"}}
+	selector, err := service.ClaimNextRequestIdentity(service.ClaimNextRequest{Project: project, Filter: emptySelector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := func(digit string) string { return strings.Repeat(digit, 32) }
+	var item model.Ref
+	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		provider := openWorkflowProvider(t, store, lease)
+		run, err := provider.Invoke(ctx, owner, workflow.InvokeRequest{
+			Project: project, Mode: "ephemeral", Template: "stock-checkpoint",
+			Checklist: []workflow.ChecklistItem{{Label: "one", Title: "Provider item", Type: "issue"}},
+		}, model.WriteMeta{Method: invokeMethod, Project: project, IdempotencyKey: key("1")})
+		if err != nil || len(run.Items) != 1 {
+			t.Fatalf("seed provider item: %+v %v", run, err)
+		}
+		item = model.RefByID(run.Items[0].ID, "0")
+		seedEmpty := func(digit string) {
+			t.Helper()
+			_, found, replayed, err := provider.ClaimNext(ctx, owner, project, emptySelector.Types, model.WriteMeta{
+				Project: project, Method: "bead.claimNext", IdempotencyKey: key(digit), ClaimNextIdentity: selector,
+			})
+			if err != nil || found || replayed {
+				t.Fatalf("seed empty claim receipt: found=%t replayed=%t err=%v", found, replayed, err)
+			}
+		}
+		seedEmpty("2")
+		// Write the expired fixture last so an ordinary provider load cannot
+		// collect it before the marked runtime handles its first request.
+		expiredClock := time.Now().Add(-2 * driver.IdempotencyWindow)
+		provider.WithClock(func() time.Time { return expiredClock })
+		seedEmpty("3")
+		return 1, 0
+	})
+	policy := new(stockWorkflowPolicy)
+	keys := authnapikey.New(authnapikey.Config{})
+	token, err := keys.Issue(owner, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: project, AuthMode: "authenticated",
+		Auth: authn.Config{Provider: keys},
+		Ontology: &composition.OntologyConfig{
+			Source:        service.StaticOntologySource(model.RefByID("ontology/test", "0")),
+			AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil },
+			Authorizer:    policy, EventContext: policy,
+		},
+		NodeReadAccess: func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	c, err := client.New(authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}, project, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := func() driver.Checkpoint {
+		t.Helper()
+		cp, err := rt.Store.(driver.CheckpointStore).LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	type receipt struct {
+		Key, Method, ItemID string
+		ExpiresAt           time.Time
+	}
+	type providerImage struct {
+		Items map[string]struct {
+			Metadata map[string]any
+			Comments []workflow.CommentView
+		}
+		Receipts map[string]receipt
+	}
+	decode := func(cp driver.Checkpoint) providerImage {
+		t.Helper()
+		var envelope struct {
+			Values map[string]struct{ Value providerImage }
+		}
+		if err := json.Unmarshal(cp.Payload, &envelope); err != nil {
+			t.Fatal(err)
+		}
+		return envelope.Values["workflow/state"].Value
+	}
+	receiptFor := func(image providerImage, digit string) receipt {
+		for _, r := range image.Receipts {
+			if r.Key == key(digit) {
+				return r
+			}
+		}
+		return receipt{}
+	}
+	before := checkpoint()
+	initial := decode(before)
+	expired, retained := receiptFor(initial, "3").ExpiresAt, receiptFor(initial, "2").ExpiresAt
+	if now := time.Now(); expired.IsZero() || !expired.Before(now) || !retained.After(now) {
+		t.Fatalf("expected an expired and a retained provider receipt, got %v and %v", expired, retained)
+	}
+	type command struct {
+		method, digit string
+		params        map[string]any
+	}
+	id := map[string]string{"id": item.ID}
+	comment := command{"bead.comment", "4", map[string]any{"id": id, "body": "Checkpoint comment"}}
+	update := command{"bead.update", "5", map[string]any{"id": id, "fields": map[string]any{"metadata": map[string]any{"note": "Checkpoint edit"}}}}
+	claim := func(digit string) command {
+		return command{"bead.claimNext", digit, map[string]any{"filter": map[string]any{"types": emptySelector.Types}}}
+	}
+	checkPolicy := func(cmd command, want ...port.AuthorizationStage) {
+		t.Helper()
+		var stages []port.AuthorizationStage
+		for _, check := range policy.takeChecks() {
+			p := check.proposal
+			if p.Meta.Method != cmd.method || p.Meta.Project != project || !reflect.DeepEqual(p.Principal, owner) {
+				t.Fatalf("%s: unexpected policy proposal method=%q project=%q principal=%+v", cmd.method, p.Meta.Method, p.Meta.Project, p.Principal)
+			}
+			if cmd.method == "bead.claimNext" {
+				if len(p.Changes) != 0 {
+					t.Fatalf("empty selector authorized item changes: %+v", p.Changes)
+				}
+			} else {
+				if len(p.Changes) != 1 {
+					t.Fatalf("%s: expected one workflow item change, got %+v", cmd.method, p.Changes)
+				}
+				target := p.Changes[0].Resource
+				if target.Kind != "workflow_item" || !target.Ref.IsID() || target.Ref.ID != item.ID || !target.Ref.Branch.IsZero() {
+					t.Fatalf("%s: policy checked unexpected target %+v", cmd.method, target)
+				}
+			}
+			stages = append(stages, check.stage)
+		}
+		if !slices.Equal(stages, want) {
+			t.Fatalf("%s %s: policy stages %v, want %v", cmd.method, cmd.digit, stages, want)
+		}
+	}
+	refuse := func(cmd command, expected driver.Checkpoint, stage port.AuthorizationStage) {
+		t.Helper()
+		got, err := c.Call(ctx, cmd.method, cmd.params, key(cmd.digit))
+		var refusal *wire.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != "forbidden" || got.Replayed || len(got.JSON) != 0 {
+			t.Fatalf("%s %s: expected configured write denial, got %+v %v", cmd.method, cmd.digit, got, err)
+		}
+		checkPolicy(cmd, stage)
+		after := checkpoint()
+		if after.Generation != expected.Generation || !bytes.Equal(after.Payload, expected.Payload) {
+			t.Fatalf("%s %s changed the refused checkpoint, generation %d to %d", cmd.method, cmd.digit, expected.Generation, after.Generation)
+		}
+	}
+	policy.setGrants(true, false)
+	for _, cmd := range []command{comment, update} {
+		refuse(cmd, before, port.AuthorizeBefore)
+	}
+	policy.setGrants(false, false)
+	refuse(claim("2"), before, port.AuthorizeReplay)
+	refuse(claim("3"), before, port.AuthorizeBefore)
+	refuse(claim("6"), before, port.AuthorizeBefore)
+	policy.setGrants(true, true)
+	for _, cmd := range []command{claim("2"), comment, update} {
+		got, err := c.Call(ctx, cmd.method, cmd.params, key(cmd.digit))
+		if err != nil {
+			t.Fatalf("%s: allowed operation failed: %+v %v", cmd.method, got, err)
+		}
+		if cmd.method == "bead.claimNext" {
+			checkPolicy(cmd, port.AuthorizeReplay)
+			if !got.Replayed || string(got.JSON) != "null" {
+				t.Fatalf("allowed queue replay: %+v", got)
+			}
+		} else {
+			checkPolicy(cmd, port.AuthorizeBefore, port.AuthorizeAfter)
+			if got.Replayed || !bytes.Contains(got.JSON, []byte(item.ID)) {
+				t.Fatalf("allowed provider write: %+v", got)
+			}
+		}
+	}
+	after := checkpoint()
+	image := decode(after)
+	if after.Generation <= before.Generation || receiptFor(image, "3").Key != "" || !bytes.Contains(after.Payload, []byte("workflow.receipt.gc")) {
+		t.Fatal("allowed operations did not publish the writes and collect the expired receipt")
+	}
+	saved := image.Items[item.ID]
+	if len(saved.Comments) != 1 || saved.Comments[0].Body != "Checkpoint comment" || !reflect.DeepEqual(saved.Comments[0].Principal, owner) || saved.Metadata["note"] != "Checkpoint edit" {
+		t.Fatalf("unexpected committed item %s: %+v", item.ID, saved)
+	}
+	for _, cmd := range []command{comment, update} {
+		r := receiptFor(image, cmd.digit)
+		if r.Key != key(cmd.digit) || r.Method != cmd.method || r.ItemID != item.ID || !r.ExpiresAt.After(time.Now()) {
+			t.Fatalf("%s: missing or incorrect retained receipt: %+v", cmd.method, r)
+		}
+	}
+	policy.setGrants(true, false)
+	for _, cmd := range []command{comment, update} {
+		refuse(cmd, after, port.AuthorizeReplay)
+	}
+	policy.setGrants(false, false)
+	refuse(claim("2"), after, port.AuthorizeReplay)
 }

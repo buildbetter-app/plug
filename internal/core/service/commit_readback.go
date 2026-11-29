@@ -64,10 +64,11 @@ func (s *Service) projectCommitResult(ctx context.Context, by model.PrincipalRef
 	if err != nil || len(rows) > 1 || len(rows) == 1 && !sameResolvedRef(rows[0].Ref, ref) {
 		return model.OpResult{}, false, false
 	}
+	providerItem := len(rows) == 0 && workflowRef(ref)
 	kind := "bead"
 	if len(rows) == 1 {
 		kind = rows[0].Kind
-	} else if memoryWrite || !workflowRef(ref) {
+	} else if memoryWrite || !providerItem {
 		// An absent row could be a deleted bead or a prospective dry-run ID.
 		// Only the permanent native ID reservation identifies the former.
 		names, ok := current.(driver.NameRegistryReader)
@@ -113,7 +114,12 @@ func (s *Service) projectCommitResult(ctx context.Context, by model.PrincipalRef
 		if memoryWrite || !canReadNode(ref) {
 			return model.OpResult{}, false, false
 		}
-		projected, complete := projectCommitBead(result, canReadNode)
+		if providerItem {
+			// A readable item held in the provider checkpoint has an ItemView
+			// receipt. An ordinary row can have unrelated extension fields.
+			kind = "workflow_item"
+		}
+		projected, complete := projectCommitBead(result, kind, canReadNode)
 		if d := projected.PrefixDecision; d != nil && d.Parent != "" && !canReadNode(model.RefByID(d.Parent, "0")) {
 			projected.PrefixDecision = nil
 			complete = false
@@ -149,7 +155,7 @@ func (s *Service) readCommitMemory(ctx context.Context, by model.PrincipalRef, c
 	return err == nil && allowed
 }
 
-func projectCommitBead(result model.OpResult, canRead func(model.Ref) bool) (model.OpResult, bool) {
+func projectCommitBead(result model.OpResult, kind string, canRead func(model.Ref) bool) (model.OpResult, bool) {
 	complete, parentVisible, linksVisible := true, false, false
 	if len(result.Record) > 0 {
 		var image map[string]json.RawMessage
@@ -158,10 +164,18 @@ func projectCommitBead(result model.OpResult, canRead func(model.Ref) bool) (mod
 			result.Record, complete = nil, false
 		} else {
 			parentVisible, linksVisible = projectCommitRelations(image, result.Ref.ID, canRead)
-			actorsChanged, err := projectCommitActors(image, "bead", canRead)
+			runHidden := false
+			if raw, present := image["runId"]; kind == "workflow_item" && present {
+				var id string
+				if json.Unmarshal(raw, &id) != nil || id == "" || !canRead(model.RefByID(id, "0")) {
+					delete(image, "runId")
+					runHidden = true
+				}
+			}
+			actorsChanged, err := projectCommitActors(image, kind, canRead)
 			if err != nil {
 				result.Record, complete = nil, false
-			} else if actorsChanged || !parentVisible || !linksVisible {
+			} else if actorsChanged || runHidden || !parentVisible || !linksVisible {
 				// This map owns its raw fields and contains JSON values only.
 				result.Record, _ = json.Marshal(image)
 				complete = false
@@ -197,8 +211,17 @@ func projectCommitBead(result model.OpResult, canRead func(model.Ref) bool) (mod
 // Decode only actor-bearing members. Unrelated fields retain their raw JSON
 // representation in the returned record, including arbitrary-precision values.
 func projectCommitActors(image map[string]json.RawMessage, kind string, read func(model.Ref) bool) (bool, error) {
+	var keys []string
+	switch kind {
+	case "bead":
+		keys = []string{"createdBy", "comments", "lease"}
+	case "workflow_item":
+		keys = []string{"claim", "comments"}
+	case "memory":
+		keys = []string{"sourceOverlay"}
+	}
 	actors := map[string]any{}
-	for _, key := range []string{"createdBy", "comments", "lease", "sourceOverlay"} {
+	for _, key := range keys {
 		if raw, found := image[key]; found {
 			value, err := decodeJSONValue(raw)
 			if err != nil {
