@@ -155,7 +155,7 @@ func makePlan(ctx context.Context, store driver.Store, spec specification, timin
 	if err != nil {
 		return job, err
 	}
-	identities, err := identityFacts(image.first, input, cfg, preliminary)
+	identities, err := identityFacts(image, input, cfg, preliminary)
 	if err != nil {
 		return job, err
 	}

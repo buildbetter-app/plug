@@ -2,6 +2,7 @@ package scoperehearsal
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -58,7 +59,7 @@ func TestHistoryCaptureRejectsMissingMoveInChangesets(t *testing.T) {
 		if i == 0 {
 			op = model.OpCreate
 		}
-		_, err := conformance.Seed(ctx, s, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Op: op, Kind: "bead", Ref: model.RefByID("item", "0"), Body: testJSON(t, map[string]any{"id": "item", "type": "issue", "project": project, "fields": map[string]any{"title": "item", "status": "todo"}}), Graph: &conformance.FixtureGraphSource{}}})
+		_, err := conformance.Seed(ctx, s, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Op: op, Kind: "bead", Ref: model.RefByID("item", "0"), Body: testJSON(t, map[string]any{"id": "item", "type": "issue", "project": project, "slug": []any{"first", "second", nil}[i], "fields": map[string]any{"title": "item", "status": "todo"}}), Graph: &conformance.FixtureGraphSource{}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,6 +79,16 @@ func TestHistoryCaptureRejectsMissingMoveInChangesets(t *testing.T) {
 	valid, err := capture(ctx, s, r, meta.HistoryFloor)
 	if err != nil || len(valid.input.Versions) != 3 {
 		t.Fatalf("complete history: %v, %d versions", err, len(valid.input.Versions))
+	}
+	// The floor view omits the first version; spelling preservation includes
+	// its retired slug and the later root-replacement and clearing transitions.
+	floor, err := capture(ctx, s, r, model.Natural64(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSlugs := []retainedSlug{{"item", "first", model.Natural64(1)}, {"item", "second", model.Natural64(2)}, {"item", "", model.Natural64(3)}}
+	if !slices.Equal(floor.slugs, wantSlugs) {
+		t.Fatalf("retained spelling changes: %+v", floor.slugs)
 	}
 	for _, tc := range []struct {
 		name, want string

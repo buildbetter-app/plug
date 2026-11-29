@@ -13,10 +13,42 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
+// Storage versions are full bases, tombstones or a single root replacement.
+func physicalSlug(v driver.Version) (string, error) {
+	if v.Deleted {
+		return "", nil
+	}
+	body := v.Body
+	if !v.Base {
+		var patch []struct {
+			Op    string
+			Path  *string
+			Value json.RawMessage
+		}
+		if err := json.Unmarshal(v.Patch, &patch); err != nil {
+			return "", err
+		}
+		if len(patch) != 1 || patch[0].Op != "replace" || patch[0].Path == nil || *patch[0].Path != "" {
+			return "", fmt.Errorf("invalid root replacement")
+		}
+		body = patch[0].Value
+	}
+	var fields struct {
+		Slug *string `json:"slug"`
+	}
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return "", err
+	}
+	if fields.Slug == nil {
+		return "", nil
+	}
+	return *fields.Slug, model.ValidateSlug(*fields.Slug)
+}
+
 // identityFacts seals the lifetime of each spelling, including keys that are
 // present only in the retained version catalog or in a terminal provider route.
 // All IDs are registered before examining any slug.
-func identityFacts(first map[string]model.Revision, input scopemigration.Input, cfg scopemigration.Config, p scopemigration.Plan) ([]driver.NameFact, error) {
+func identityFacts(image retainedImage, input scopemigration.Input, cfg scopemigration.Config, p scopemigration.Plan) ([]driver.NameFact, error) {
 	r := model.Natural64(p.Revision)
 	names := map[string]driver.NameReservation{}
 	addID := func(id string, from model.Revision) {
@@ -24,7 +56,7 @@ func identityFacts(first map[string]model.Revision, input scopemigration.Input, 
 			names[id] = driver.NameReservation{Kind: driver.NameID, ID: id, From: from}
 		}
 	}
-	for id, rev := range first {
+	for id, rev := range image.first {
 		addID(id, rev)
 	}
 	for _, id := range input.ReservedKeys {
@@ -69,20 +101,8 @@ func identityFacts(first map[string]model.Revision, input scopemigration.Input, 
 		names[id] = owner
 		return nil
 	}
-	versions := slices.Clone(input.Versions)
-	slices.SortFunc(versions, func(a, b scopemigration.Version) int {
-		return cmp.Or(cmp.Compare(a.ID, b.ID), cmp.Compare(a.Revision, b.Revision))
-	})
-	for _, v := range versions {
-		var body struct {
-			Slug string `json:"slug"`
-		}
-		if !v.Deleted {
-			if err := json.Unmarshal(v.Body, &body); err != nil {
-				return nil, err
-			}
-		}
-		if err := set(v.ID, body.Slug, model.Natural64(v.Revision)); err != nil {
+	for _, v := range image.slugs {
+		if err := set(v.id, v.slug, v.revision); err != nil {
 			return nil, err
 		}
 	}

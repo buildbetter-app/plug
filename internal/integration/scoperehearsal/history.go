@@ -15,7 +15,13 @@ import (
 
 const pageSize = 256
 
+type retainedSlug struct {
+	id, slug string
+	revision model.Revision
+}
+
 type retainedImage struct {
+	slugs   []retainedSlug
 	input   scopemigration.Input
 	records map[string]driver.Record
 	first   map[string]model.Revision
@@ -195,6 +201,7 @@ func capture(ctx context.Context, store driver.Store, head driver.Reader, floor 
 			reserved[ref.ID] = true
 		}
 		var cursor *driver.Cursor
+		var previousSlug string
 		for {
 			page, err := head.Versions(ctx, ref, driver.PageReq{Cursor: cursor, Limit: pageSize})
 			if err != nil {
@@ -212,6 +219,16 @@ func capture(ctx context.Context, store driver.Store, head driver.Reader, floor 
 					}
 				}
 				if kinds[key] == "bead" {
+					// Even versions before the supported read floor can contain
+					// a former slug. Its spelling must remain unavailable forever.
+					slug, err := physicalSlug(version)
+					if err != nil {
+						return out, fmt.Errorf("read slug of %q at %s: %w", ref.ID, version.Revision, err)
+					}
+					if slug != previousSlug {
+						out.slugs = append(out.slugs, retainedSlug{ref.ID, slug, version.Revision})
+						previousSlug = slug
+					}
 					after, err := version.Revision.Compare(floor)
 					if err != nil {
 						return out, err
