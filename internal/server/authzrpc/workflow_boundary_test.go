@@ -3,6 +3,7 @@ package authzrpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
@@ -170,6 +173,61 @@ func TestB14GuardedExternalWorkflowSpellingPreservesWriterRefusal(t *testing.T) 
 					t.Fatalf("opaque external lost Writer refusal/identity: called=%v request=%+v error=%v", d.called, d.request, err)
 				}
 			})
+		}
+	}
+}
+
+func TestWorkflowGetProjectsIncomingAndOutgoingOrdinaryNeighbors(t *testing.T) {
+	ctx := t.Context()
+	f := newWorkflowClaimNextFixture(t)
+	f.by = *f.by.Sponsor
+	f.app.Checker.chain.Rules = append(f.app.Checker.chain.Rules, &workflowReadRules{namespace: f.app.Namespace})
+	run, err := f.provider.Invoke(ctx, f.by, workflowplugin.InvokeRequest{Template: "template", Project: "project", Mode: "ephemeral", Checklist: []workflowplugin.ChecklistItem{{Label: "first", Title: "Item", Type: "task"}}}, workflowClaimNextMeta("x.workflow.invoke", 932))
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := model.RefByID(run.Items[0].ID, "0")
+	in, out := model.RefByID("incoming-neighbor", "0"), model.RefByID("outgoing-neighbor", "0")
+	for i, ref := range []model.Ref{in, out} {
+		body, err := json.Marshal(map[string]any{"id": ref.ID, "project": "project", "type": "issue", "fields": map[string]any{"title": ref.ID, "status": "todo"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Ref: ref, Kind: "bead", Op: model.OpCreate, Body: body}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		from, to := ref, item
+		if i == 1 {
+			from, to = item, ref
+		}
+		_, err = f.provider.Link(ctx, f.by, workflowplugin.LinkRequest{From: from, To: to, Kind: "related", Properties: model.LinkProperties{"weight": json.RawMessage("3")}}, workflowClaimNextMeta("bead.link", 933+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(by model.PrincipalRef) service.GetResult {
+		t.Helper()
+		got, err := f.app.Service.Get(ctx, by, service.GetRequest{ID: item, Project: "project"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	full := read(f.by)
+	if len(full.Bead.Links) != 2 {
+		t.Fatalf("ordinary neighbors: %+v", full.Bead.Links)
+	}
+	for _, allowed := range []model.Ref{in, out} {
+		by := f.by
+		by.Caveats = map[string]any{"refs": []model.Ref{item, f.facts.Projects[0].Ref, allowed}}
+		got := read(by)
+		if len(got.Bead.Links) != 1 {
+			t.Fatalf("want only %s: %+v", allowed.ID, got.Bead.Links)
+		}
+		link := got.Bead.Links[0]
+		if allowed == in && (link.From != in.ID || link.To.ID != item.ID) || allowed == out && (link.From != item.ID || link.To.ID != out.ID) || string(link.Properties["weight"]) != "3" {
+			t.Fatalf("wrong permitted relation: %+v", link)
 		}
 	}
 }

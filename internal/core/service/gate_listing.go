@@ -24,7 +24,18 @@ type GateListRequest struct {
 type GateVisibility func(context.Context, *Bead) (bool, error)
 
 func (s *Service) GateList(ctx context.Context, by model.PrincipalRef, req GateListRequest) (BeadPage, error) {
-	return s.GateListWithFilter(ctx, by, req, nil)
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
+	if read == nil {
+		return s.GateListWithFilter(ctx, by, req, nil)
+	}
+	return s.GateListWithFilter(ctx, by, req, func(_ context.Context, bead *Bead) (bool, error) {
+		allowed, err := read(bead.Project, model.RefByID(bead.ID, "0"))
+		if err != nil || !allowed {
+			return false, err
+		}
+		return true, bead.projectNodeRelations(read)
+	})
 }
 
 // GateListWithFilter keeps visibility and query selection before the native

@@ -25,6 +25,13 @@ type nodeHTTP struct {
 	rpc       http.Handler
 }
 
+// ServeNodeHTTP handles a request only when it belongs to the configured
+// ledger's node route. Its data reads go through the runtime's RPC handler.
+func (r *Runtime) ServeNodeHTTP(w http.ResponseWriter, req *http.Request) bool {
+	h := nodeHTTP{authority: r.config.Authority, enabled: r.Service.NodeReferencesEnabled, rpc: r.HTTPHandler}
+	return h.serve(w, req)
+}
+
 func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 	if h.authority == "" || r.Method != http.MethodGet {
 		return false

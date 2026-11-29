@@ -1149,8 +1149,7 @@ func (l *runtimeListener) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		defer cancel()
 		defer stop()
 		req = req.WithContext(ctx)
-		nodes := nodeHTTP{authority: r.config.Authority, enabled: r.Service.NodeReferencesEnabled, rpc: r.HTTPHandler}
-		if !nodes.serve(w, req) {
+		if !r.ServeNodeHTTP(w, req) {
 			route.mux.ServeHTTP(w, req)
 		}
 	}

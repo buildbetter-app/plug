@@ -1009,3 +1009,90 @@ func TestHierarchyHTTPParentCustomForbidAndRefCaveat(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthenticatedBeadGetProjectsCurrentAndHistoricalRelationEndpoints(t *testing.T) {
+	f := newHFixture(t, true)
+	by := model.PrincipalRef{Kind: "user", ID: "viewer"}
+	publish := func(version string) model.Revision {
+		t.Helper()
+		var body map[string]any
+		if err := json.Unmarshal(hBody("visible", "child-project", "new", "todo"), &body); err != nil {
+			t.Fatal(err)
+		}
+		link := func(kind, target, marker string) map[string]any {
+			return map[string]any{"kind": kind, "to": hRef(target), "properties": map[string]string{"note": marker + version}}
+		}
+		if version == "before" {
+			delete(body, "parent")
+		}
+		external := link("related", "hidden-one", "external-")
+		external["targetKind"] = "external"
+		body["links"] = []any{link("parent-child", "new", "parent-"), link("blocks", "hidden-one", "dependency-"),
+			link("related", "old", "visible-"), external}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change, err := conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+			{Ref: hRef("visible"), Kind: "bead", Op: model.OpPatch, Body: raw},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return change.Revision
+	}
+	historic := publish("before")
+	publish("after")
+	check := func(version string, restricted bool) {
+		t.Helper()
+		params := map[string]any{"id": hRef("visible")}
+		if version == "before" {
+			params["asOf"] = map[string]any{"revision": historic}
+		}
+		result := f.callRPC(t, by, "bead.get", params)
+		if result.Error != nil {
+			t.Fatalf("get: %+v", result.Error)
+		}
+		var got struct {
+			Bead struct {
+				Parent any
+				Links  []struct {
+					Kind       string
+					To         model.Ref
+					Properties map[string]string
+				}
+			}
+		}
+		if err := json.Unmarshal(result.Result, &got); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{"visible-" + version: "old", "external-" + version: "hidden-one"}
+		if restricted {
+			if !reflect.DeepEqual(got.Bead.Parent, map[string]any{"exists": true}) || bytes.Contains(result.Result, []byte(`"new"`)) {
+				t.Fatalf("parent disclosure %s", result.Result)
+			}
+		} else {
+			want["parent-"+version], want["dependency-"+version] = "new", "hidden-one"
+			if got.Bead.Parent != "new" {
+				t.Fatalf("missing parent: %s", result.Result)
+			}
+		}
+		for _, edge := range got.Bead.Links {
+			n := edge.Properties["note"]
+			if want[n] != edge.To.ID || edge.To.ID == "" {
+				t.Fatalf("unexpected projected link: %+v", edge)
+			}
+			delete(want, n)
+		}
+		if len(want) != 0 {
+			t.Fatalf("missing readable links: %v", want)
+		}
+	}
+	for _, version := range []string{"before", "after"} {
+		check(version, false)
+	}
+	f.app.Checker.chain.Links = []authz.Link{hDeny{ids: map[string]bool{"new": true, "hidden-one": true}, action: authz.Read}}
+	for _, version := range []string{"before", "after"} {
+		check(version, true)
+	}
+}

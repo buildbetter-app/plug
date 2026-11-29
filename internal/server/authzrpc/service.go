@@ -118,12 +118,32 @@ func (s *GuardedService) Get(ctx context.Context, by model.PrincipalRef, req ser
 	if err != nil {
 		return service.GetResult{}, err
 	}
-	parents, err := s.checker.AuthorizeParentProjections(ctx, by, content, []model.Ref{req.ID})
+	_, current, closeCurrent, err := s.current(ctx, nil)
 	if err != nil {
 		return service.GetResult{}, err
 	}
-	projectBeadParent(&result.Bead, parents.Parents[req.ID.ID])
-	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, parents.PolicyBinding); err != nil {
+	defer closeCurrent()
+	caller, err := s.checker.callerFor(ctx, by)
+	if err != nil {
+		return service.GetResult{}, authzError(err)
+	}
+	authority, err := s.checker.load(ctx, current, caller)
+	if err != nil {
+		return service.GetResult{}, hierarchyUnavailable()
+	}
+	parents, err := s.checker.parentProjections(ctx, caller, authority, content, []model.Ref{req.ID})
+	if err != nil {
+		return service.GetResult{}, err
+	}
+	projectBeadParent(&result.Bead, parents[req.ID.ID])
+	if err := s.projectRelations(ctx, caller, authority, &result.Bead); err != nil {
+		return service.GetResult{}, err
+	}
+	binding, err := s.checker.readAuthorityBinding(ctx, caller, authority, current)
+	if err != nil {
+		return service.GetResult{}, err
+	}
+	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return service.GetResult{}, err
 	}
 	return result, nil
@@ -1064,7 +1084,12 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 		}
 	}
 	for i := range out.Items {
-		projectBeadParent(&out.Items[i], parents[out.Items[i].ID])
+		if out.Items[i].Kind != "workflow.item" {
+			projectBeadParent(&out.Items[i], parents[out.Items[i].ID])
+		}
+		if err := s.projectRelations(ctx, caller, authorization, &out.Items[i]); err != nil {
+			return service.BeadPage{}, err
+		}
 	}
 	if end < len(filtered) {
 		out.Next = &service.PagePosition{

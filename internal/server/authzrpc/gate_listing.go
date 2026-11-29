@@ -45,6 +45,7 @@ func (s *GuardedService) GateList(ctx context.Context, by model.PrincipalRef, re
 		}
 		bead.Parent = result.Bead.Parent
 		bead.ParentHidden = result.Bead.ParentHidden
+		bead.Links = result.Bead.Links
 		return true, nil
 	})
 	if err != nil {

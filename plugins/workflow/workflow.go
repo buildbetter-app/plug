@@ -64,6 +64,8 @@ type RelationSpec struct {
 }
 
 type RelationView struct {
+	// External references are opaque data on the source, outside the local node namespace.
+	External   bool                 `json:"-"`
 	From       string               `json:"from"`
 	To         model.Ref            `json:"to"`
 	Kind       string               `json:"kind"`

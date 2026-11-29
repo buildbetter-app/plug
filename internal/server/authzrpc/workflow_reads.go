@@ -68,6 +68,9 @@ func (s *GuardedService) getWorkflow(ctx context.Context, by model.PrincipalRef,
 	if result.Bead.Project != req.Project {
 		return service.GetResult{}, notFound()
 	}
+	if err := s.projectRelations(ctx, caller, authority, &result.Bead); err != nil {
+		return service.GetResult{}, err
+	}
 	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return service.GetResult{}, err
 	}

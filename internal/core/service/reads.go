@@ -42,6 +42,35 @@ func cloneMap(value map[string]any) map[string]any {
 }
 
 func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest) (GetResult, error) {
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
+	if read != nil {
+		allowed, err := read(req.Project, req.ID)
+		if err != nil {
+			return GetResult{}, err
+		}
+		if !allowed {
+			return GetResult{}, failure("not_found", "bead was not found")
+		}
+	}
+	result, err := s.get(ctx, by, req)
+	if err != nil {
+		return GetResult{}, err
+	}
+	if err := result.Bead.projectNodeRelations(read); err != nil {
+		return GetResult{}, err
+	}
+	return result, nil
+}
+
+func (b *Bead) projectNodeRelations(read HistoryLinkAccess) error {
+	if read == nil || b.Parent == "" && len(b.Links) == 0 {
+		return nil
+	}
+	return b.ProjectRelationEndpoints(func(ref model.Ref) (bool, error) { return read(b.Project, ref) })
+}
+
+func (s *Service) get(ctx context.Context, by model.PrincipalRef, req GetRequest) (GetResult, error) {
 	resolved, _, err := s.ResolveSourceAddress(ctx, by, req.Project, req.ID)
 	if err != nil {
 		return GetResult{}, err
@@ -646,7 +675,7 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 		}
 		durable = filtered
 	}
-	provider.Items, err = filterReadyWorkflowItems(provider.Items, req.Filter, parents.workflow)
+	provider.Items, err = req.filterReadyWorkflowItems(provider.Items, parents.workflow)
 	if err != nil {
 		return readyCombinedSnapshot{}, err
 	}
@@ -666,16 +695,26 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 	return readyCombinedSnapshot{durable: durable, durableKeys: keys, workflow: provider, asOf: AsOf{Revision: *view.At, Incarnation: view.Incarnation}, now: now}, nil
 }
 
-func filterReadyWorkflowItems(items []workflowplugin.ItemView, filter *Filter, parents map[string]bool) ([]workflowplugin.ItemView, error) {
-	if filter == nil {
+func (req ReadyRequest) filterReadyWorkflowItems(items []workflowplugin.ItemView, parents map[string]bool) ([]workflowplugin.ItemView, error) {
+	filter := req.Filter
+	if filter == nil && req.nodeRead == nil {
 		return items, nil
 	}
 	filtered := make([]workflowplugin.ItemView, 0, len(items))
 	for _, item := range filterSelectionWorkflowItems(items, filter) {
+		if req.nodeRead != nil {
+			allowed, err := req.nodeRead(item.Project, model.RefByID(item.ID, "0"))
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				continue
+			}
+		}
 		if parents != nil && !parents[item.ID] {
 			continue
 		}
-		if filter.Priority != nil {
+		if filter != nil && filter.Priority != nil {
 			priority, err := beadPriority(workflowBead(item))
 			if err != nil {
 				return nil, err
@@ -825,8 +864,30 @@ func spreadClaimNextItems(items []Bead, seed string, order ...map[string]readyOr
 }
 
 func (s *Service) Ready(ctx context.Context, by model.PrincipalRef, req ReadyRequest) (BeadPage, error) {
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
+	if read != nil {
+		req.nodeRead = read
+		existing := req.authorizationFilter
+		req.authorizationFilter = func(ctx context.Context, r driver.Reader, bead Bead) (bool, error) {
+			if existing != nil {
+				allowed, err := existing(ctx, r, bead)
+				if err != nil || !allowed {
+					return false, err
+				}
+			}
+			return read(bead.Project, model.RefByID(bead.ID, "0"))
+		}
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		page, err := s.readyCombined(ctx, by, req, false)
+		if err == nil && read != nil {
+			for i := range page.Items {
+				if err := page.Items[i].projectNodeRelations(read); err != nil {
+					return BeadPage{}, err
+				}
+			}
+		}
 		if !errors.Is(err, errReadyHeadChanged) || req.Position != nil || req.Cursor != "" {
 			return page, err
 		}
@@ -929,7 +990,7 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 	if !binding.Valid() {
 		return BeadPage{}, failure("internal_error", "invalid workflow ready snapshot")
 	}
-	items, err := filterReadyWorkflowItems(snapshot.Items, req.Filter, nil)
+	items, err := req.filterReadyWorkflowItems(snapshot.Items, nil)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1192,6 +1253,8 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 	if err != nil {
 		return BeadPage{}, err
 	}
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
 	items := []Bead{}
 	for _, id := range sortedIDs(graph) {
 		row := graph[id]
@@ -1201,6 +1264,18 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		bead, err := beadValue(row)
 		if err != nil {
 			return BeadPage{}, err
+		}
+		if read != nil {
+			allowed, err := read(bead.Project, model.RefByID(bead.ID, "0"))
+			if err != nil {
+				return BeadPage{}, err
+			}
+			if !allowed {
+				continue
+			}
+			if err := bead.projectNodeRelations(read); err != nil {
+				return BeadPage{}, err
+			}
 		}
 		items = append(items, bead)
 	}

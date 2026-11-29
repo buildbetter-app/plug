@@ -1,19 +1,32 @@
 package scoperehearsal
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/cli"
+	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
+	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
@@ -137,5 +150,182 @@ func TestStockColdStartAfterMarkedWritesRequiresCurrentScopeCoverage(t *testing.
 	meta, err := reopened.Meta(ctx)
 	if err != nil || meta.Head != committed || meta.Incarnation != proof.Commitment.Pins.Incarnation {
 		t.Fatalf("refused start changed ledger: %+v, %v", meta, err)
+	}
+}
+
+func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1)
+	const authority = "plug.example.test"
+	keys := authnapikey.New(authnapikey.Config{})
+	by := model.PrincipalRef{Kind: "user", ID: "viewer"}
+	token, err := keys.Issue(by, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revoked atomic.Bool
+	runtime, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current", Authority: authority, AuthMode: "authenticated",
+		Auth: authn.Config{Provider: keys}, Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if caller.Kind != by.Kind || caller.ID != by.ID || revoked.Load() && (ref.ID == "scope-now" || ref.ID == "scope-old") {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close(context.Background())
+	opts := append(service.NodeIdentityOptions(runtime.Store, nil), pipeline.WithOntology(identityOntology(t, runtime.Store)))
+	writer := pipeline.New(runtime.Store, runtime.Lease, opts...)
+	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
+	child := ref("task-1")
+	edge := func(kind, target, note string) model.Op {
+		return model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: child, To: ref(target), LinkKind: kind, Properties: model.LinkProperties{"note": testJSON(t, note)}}}
+	}
+	write := func(key string, ops ...model.Op) model.Revision {
+		t.Helper()
+		commit, err := writer.Apply(ctx, by, model.ChangeSet{Ops: ops}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat(key, 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return commit.Revision
+	}
+	at := write("1", edge("parent-child", "scope-now", "private parent"), edge("related", "scope-old", "private ordinary"), edge("related", "scope-gone", "visible relation"))
+	write("2", model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: child, Name: "Updated child"}})
+
+	// CLI and raw calls use the authenticated JSON-RPC transport on loopback.
+	// The node request exercises the existing DNS-bound HTTPS handler in process.
+	rpcServer := httptest.NewServer(runtime.HTTPHandler)
+	defer rpcServer.Close()
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: rpcServer.URL, Token: token.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	core, err := client.New(transport, "Current", "cli-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := func(raw []byte, historical, limited bool) {
+		t.Helper()
+		var out struct {
+			Bead struct {
+				ID, Name string
+				Parent   any
+				Links    []struct {
+					To         model.Ref
+					Properties map[string]string
+				}
+			}
+		}
+		if err := json.Unmarshal(raw, &out); err != nil || out.Bead.ID != child.ID {
+			t.Fatalf("node data: %s %v", raw, err)
+		}
+		wantName := "Updated child"
+		if historical {
+			wantName = child.ID
+		}
+		if out.Bead.Name != wantName {
+			t.Fatalf("selected content: %s", raw)
+		}
+		want := map[string]string{"scope-gone": "visible relation"}
+		if limited {
+			if !reflect.DeepEqual(out.Bead.Parent, map[string]any{"exists": true}) {
+				t.Fatalf("denied parent: %s", raw)
+			}
+			for _, secret := range []string{"scope-now", "scope-old", "private parent", "private ordinary"} {
+				if bytes.Contains(raw, []byte(secret)) {
+					t.Fatalf("hidden endpoint in %s", raw)
+				}
+			}
+		} else {
+			if out.Bead.Parent != "scope-now" {
+				t.Fatalf("permitted parent: %s", raw)
+			}
+			want["scope-now"], want["scope-old"] = "private parent", "private ordinary"
+		}
+		got := map[string]string{}
+		for _, link := range out.Bead.Links {
+			got[link.To.ID] = link.Properties["note"]
+		}
+		if !reflect.DeepEqual(got, want) || len(out.Bead.Links) != len(want) {
+			t.Fatalf("projected links: %s", raw)
+		}
+	}
+	for _, limited := range []bool{false, true} {
+		revoked.Store(limited)
+		if limited {
+			for _, request := range []struct {
+				method string
+				params map[string]any
+			}{
+				{"bead.get", map[string]any{"id": model.NodeRefByID("scope-old")}},
+				{"bead.get", map[string]any{"id": model.NodeRefByID("scope-old"), "asOf": map[string]any{"revision": at}}},
+				{"history.get", map[string]any{"ref": model.NodeRefByID("scope-old"), "asOf": map[string]any{"revision": at}}},
+				{"history.diff", map[string]any{"ref": model.NodeRefByID("scope-old"), "fromRevision": proof.Commitment.Revision, "toRevision": at}},
+			} {
+				reply, err := core.Call(ctx, request.method, request.params, "")
+				var denied *wire.Error
+				if !errors.As(err, &denied) || denied.Data.Code != "not_found" || len(reply.JSON) != 0 {
+					t.Fatalf("%s denied owner by canonical ID: %+v, %v", request.method, reply, err)
+				}
+			}
+		}
+		for _, history := range []struct {
+			method string
+			params map[string]any
+		}{
+			{"history.get", map[string]any{"ref": model.NodeRefByID(child.ID), "asOf": map[string]any{"revision": at}}},
+			{"history.diff", map[string]any{"ref": model.NodeRefByID(child.ID), "fromRevision": proof.Commitment.Revision, "toRevision": at}},
+		} {
+			reply, err := core.Call(ctx, history.method, history.params, "")
+			if err != nil {
+				t.Fatalf("%s: %v", history.method, err)
+			}
+			if !bytes.Contains(reply.JSON, []byte("visible relation")) {
+				t.Fatalf("readable history relation missing: %s", reply.JSON)
+			}
+			for _, token := range []string{"private parent", "private ordinary", "scope-now", "scope-old"} {
+				if bytes.Contains(reply.JSON, []byte(token)) == limited {
+					t.Fatalf("unexpected %s disclosure: %s", history.method, reply.JSON)
+				}
+			}
+			if limited && !bytes.Contains(reply.JSON, []byte(`"exists":true`)) && !(history.method == "history.diff" && bytes.Contains(reply.JSON, []byte(`"/parent/exists"`))) {
+				t.Fatalf("missing existence-only parent: %s", reply.JSON)
+			}
+		}
+		for _, historical := range []bool{false, true} {
+			params := map[string]any{"id": model.NodeRefByID(child.ID)}
+			args := []string{"get", child.ID}
+			url := "https://" + authority + "/" + child.ID
+			if historical {
+				params["asOf"] = map[string]any{"revision": at}
+				args = append(args, "--as-of", at.String())
+				url += "?rev=" + at.String()
+			}
+			reply, err := core.Call(ctx, "bead.get", params, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			verify(reply.JSON, historical, limited)
+			var output bytes.Buffer
+			session := cli.Session{Client: core, Out: &output, Err: io.Discard, JSON: true}
+			if err := session.Run(ctx, args); err != nil {
+				t.Fatal(err)
+			}
+			verify(output.Bytes(), historical, limited)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			req.Header.Set("Accept", "application/vnd.plug.node+json")
+			req.Header.Set("Plug-RPC", "1")
+			req.Header.Set("Authorization", "Bearer "+token.Token)
+			replyHTTP := httptest.NewRecorder()
+			if !runtime.ServeNodeHTTP(replyHTTP, req) || replyHTTP.Code != http.StatusOK {
+				t.Fatalf("node response: %d %s", replyHTTP.Code, replyHTTP.Body.Bytes())
+			}
+			verify(replyHTTP.Body.Bytes(), historical, limited)
+		}
 	}
 }
