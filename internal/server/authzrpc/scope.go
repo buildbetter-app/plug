@@ -240,6 +240,7 @@ func (s *GuardedService) ResolveScopeOverlay(ctx context.Context, by model.Princ
 }
 
 func (c *Checker) AuthorizeScopeCreate(ctx context.Context, by model.PrincipalRef, target model.ScopeSelector, r port.SnapshotReader) error {
+	ctx = model.WithScope(ctx, target)
 	caller, err := c.callerFor(ctx, by)
 	if err != nil {
 		return authzError(err)
@@ -294,7 +295,18 @@ func (c *Checker) authorizeScopeCreates(ctx context.Context, stage port.Authoriz
 	if err != nil {
 		return authzError(err)
 	}
-	s, err := c.load(ctx, r, caller)
+	loadCtx := ctx
+	if p.Meta.Scope != nil {
+		loadCtx = model.WithScope(ctx, *p.Meta.Scope)
+	} else {
+		for _, change := range p.Changes {
+			if target, ok := scopedCreateTarget(change, p.Meta); ok {
+				loadCtx = model.WithScope(ctx, *target)
+				break
+			}
+		}
+	}
+	s, err := c.load(loadCtx, r, caller)
 	if err != nil {
 		return hierarchyUnavailable()
 	}

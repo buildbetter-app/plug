@@ -72,7 +72,19 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 		snapshot: snapshot, facts: facts, expected: expected,
 		authorizationRevision: state.Revision, authorizationBound: true,
 	}
-	if c.store != nil && model.ScopeFromContext(ctx) != nil {
+	needsPolicy := model.ScopeFromContext(ctx) != nil || !c.hierarchy || c.lifecycle
+	if c.store != nil && c.hierarchy && !needsPolicy {
+		// Hierarchy authorization has a legacy unmarked mode whose dependency
+		// set is part of the public contract. Probe the marker through the
+		// tracked snapshot without observing a new lock. Marked ledgers need
+		// the scope policy even when the request has no explicit selector.
+		marker, err := snapshot.Get(ctx, []model.Ref{{ID: scopemigration.MarkerID}})
+		if err != nil {
+			return nil, err
+		}
+		needsPolicy = len(marker) != 0
+	}
+	if c.store != nil && needsPolicy {
 		r, ok := snapshot.(scopemigration.PolicySnapshot)
 		if !ok {
 			return nil, driver.ErrUnsupported
