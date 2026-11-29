@@ -1038,6 +1038,18 @@ live server working until the migration boundary.
    endpoints or edge properties honors point read access, with a per-surface
    denial regression; gated before slice 9 publishes R. Slice 5 owns this gate.
 
+   Legacy parent-counter IDs such as \`FOO.1\` reveal the creation parent's ID
+   spelling to anyone who can read the child. This is accepted. New ordinary
+   IDs under a null global prefix use short lowercase hexadecimal text, and the
+   default plugin's project-abbreviation prefix does not embed a parent ID.
+   Current point projection still redacts the actual parent field, links and
+   \`PrefixDecision.Parent\`.
+
+   Full event export from origin across R must succeed for an authorized caller
+   on CLI and RPC, with correct per-record redaction for a restricted caller.
+   Slice 9 owns the publisher representation and slice 7 owns transport
+   consumption. Gate this before publishing R.
+
    Before publishing R, the slice 9 publisher must emit an audit representation
    that the slice 7 transports can replay. On a rehearsal copy, read events
    from their origin and resume from a pre-R cursor across the migration.

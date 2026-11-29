@@ -391,7 +391,7 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	}
 	denied = map[string]bool{parent: true, "scope-now": true}
 	masked, got := decode(s.Dispatch(caller, req), false)
-	if len(got.Results) != 0 || len(got.Warnings) != 0 || bytes.Contains(masked, []byte(edge.StorageID())) || bytes.Contains(masked, []byte(parent)) {
+	if len(got.Results) != 1 || got.Results[0].Ref.ID != parent+".1" || got.Results[0].PrefixDecision != nil || len(got.Warnings) != 0 || bytes.Contains(masked, []byte(edge.StorageID())) {
 		t.Fatalf("target or prefix parent revocation exposed a dependent result: %s", masked)
 	}
 	if witness.Results[1].PrefixDecision.Parent != parent || len(witness.Results[0].Record) == 0 || len(witness.Warnings[0].Details) == 0 {
