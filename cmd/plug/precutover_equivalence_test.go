@@ -21,15 +21,27 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 )
 
+// Independently recorded SHA-256 values of the deployed control pair. Update
+// these together only when qualifying against a different verified deployment.
+const (
+	deployedPlugSHA256     = "ea89a46c5f51488dcfda4accc92fb5c33ef72fb6e294570a96a0745b1627c239"
+	deployedReceiverSHA256 = "79b3ac62050397ae92666d28952e398b5cc65f6d569e84db8edc612b5e6d4638"
+)
+
 // This qualification needs independently supplied copies of the deployed
 // executables. Normal builds have neither and still run the hermetic tests.
 func TestExecutablePrecutoverBeadsBinaryEquivalence(t *testing.T) {
-	controlServer, controlReceiver := os.Getenv("PLUG_CONTROL_BINARY"), os.Getenv("PLUG_CONTROL_RECEIVER")
-	if controlServer == "" && controlReceiver == "" {
+	serverInput, receiverInput := os.Getenv("PLUG_CONTROL_BINARY"), os.Getenv("PLUG_CONTROL_RECEIVER")
+	if serverInput == "" && receiverInput == "" {
 		t.Skip("set PLUG_CONTROL_BINARY and PLUG_CONTROL_RECEIVER to test a deployed build")
 	}
-	if !filepath.IsAbs(controlServer) || !filepath.IsAbs(controlReceiver) {
-		t.Fatal("both control executables must have absolute paths")
+	controlDir := t.TempDir()
+	controlServer, controlReceiver := filepath.Join(controlDir, "plug"), filepath.Join(controlDir, "native-receive")
+	if err := stageParityControl(serverInput, controlServer, deployedPlugSHA256); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageParityControl(receiverInput, controlReceiver, deployedReceiverSHA256); err != nil {
+		t.Fatal(err)
 	}
 	runfile := func(key string) string {
 		file := os.Getenv(key)
@@ -56,10 +68,9 @@ func TestExecutablePrecutoverBeadsBinaryEquivalence(t *testing.T) {
 	if err := os.WriteFile(requestPath, request, 0600); err != nil {
 		t.Fatal(err)
 	}
-	restore := func(receiver string) (string, restoreDigests) {
+	restore := func(receiver, binaryHash string) (string, restoreDigests) {
 		t.Helper()
 		db := filepath.Join(t.TempDir(), "received.db")
-		binaryHash := graphcertfixture.Hash(readParityFile(t, receiver))
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, receiver, "--driver", "sqlite", "--target", db, "--capture-set", capture, "--request", requestPath, "--expected-binary-sha256", binaryHash)
@@ -88,8 +99,9 @@ func TestExecutablePrecutoverBeadsBinaryEquivalence(t *testing.T) {
 		t.Logf("receiver SHA256=%s archive=%s derived=%s ontology=%s", binaryHash, digests.Archive, digests.Derived, digests.Ontology)
 		return db, digests
 	}
-	seedPath, controlDigests := restore(controlReceiver)
-	_, candidateDigests := restore(runfile("PRE_CUTOVER_RECEIVER"))
+	seedPath, controlDigests := restore(controlReceiver, deployedReceiverSHA256)
+	candidateReceiver := runfile("PRE_CUTOVER_RECEIVER")
+	_, candidateDigests := restore(candidateReceiver, graphcertfixture.Hash(readParityFile(t, candidateReceiver)))
 	if candidateDigests != controlDigests {
 		t.Fatalf("restore commitments differ: deployed=%+v candidate=%+v", controlDigests, candidateDigests)
 	}
@@ -128,6 +140,57 @@ func TestExecutablePrecutoverBeadsBinaryEquivalence(t *testing.T) {
 		} else if !reflect.DeepEqual(control, run) {
 			t.Fatalf("behavior differs:\ndeployed=%s\ncandidate=%s", graphcertfixture.JSON(t, control), graphcertfixture.JSON(t, run))
 		}
+	}
+}
+
+// Stage exactly the bytes that matched the deployment pin. The source path can
+// then be replaced without changing the executable used by this qualification.
+func stageParityControl(source, dest, expectedSHA256 string) error {
+	if !filepath.IsAbs(source) {
+		return fmt.Errorf("%s control requires an absolute executable path", filepath.Base(dest))
+	}
+	raw, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	if actual := graphcertfixture.Hash(raw); actual != expectedSHA256 {
+		return fmt.Errorf("%s control SHA-256 mismatch: got %s, want %s", filepath.Base(dest), actual, expectedSHA256)
+	}
+	return os.WriteFile(dest, raw, 0500)
+}
+
+func TestPrecutoverParityControlIdentity(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "supplied")
+	if err := os.WriteFile(source, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ role, pin string }{
+		{"plug", deployedPlugSHA256},
+		{"native-receive", deployedReceiverSHA256},
+	} {
+		t.Run(tc.role+"-rejects-different-bytes", func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), tc.role)
+			err := stageParityControl(source, dest, tc.pin)
+			if err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+				t.Fatalf("unverified control accepted: %v", err)
+			}
+			if _, err := os.Stat(dest); !os.IsNotExist(err) {
+				t.Fatalf("unexpected staged control: %v", err)
+			}
+		})
+	}
+	// SHA-256("abc") permits a hermetic positive test without a deployed binary.
+	const abcSHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	dest := filepath.Join(dir, "verified")
+	if err := stageParityControl(source, dest, abcSHA256); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source, []byte("changed after verification"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(readParityFile(t, dest)); got != "abc" {
+		t.Fatalf("staged bytes changed with the supplied file: %q", got)
 	}
 }
 
