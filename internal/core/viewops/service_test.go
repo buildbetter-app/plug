@@ -907,7 +907,7 @@ func TestViewsCheckVisibleBlockersAndEpicChildrenAgainstPinnedSchema(t *testing.
 	}
 	t.Cleanup(func() { _ = lease.Release(ctx) })
 	catalog := ontology.LegacyDefaultDocument()
-	catalog.EdgeKinds = map[string]ontology.EdgeKind{"blocks": {Name: "Blocks", Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}}
+	catalog.EdgeKinds = map[string]ontology.EdgeKind{"blocks": {Name: "blocks", Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}}
 	source, err := service.MarshalOntologySource(service.OntologySource{Base: catalog})
 	if err != nil {
 		t.Fatal(err)

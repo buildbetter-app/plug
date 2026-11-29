@@ -161,7 +161,7 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 		source.Base.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Name: "relates-to", Properties: map[string]ontology.Field{
 			"weight": {Type: kind},
 		}}}
-		source.Base.EdgeKinds["blocks"] = ontology.EdgeKind{Name: "Blocks", Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}
+		source.Base.EdgeKinds["blocks"] = ontology.EdgeKind{Name: "blocks", Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}
 		body, err := service.MarshalOntologySource(source)
 		if err != nil {
 			t.Fatal(err)
