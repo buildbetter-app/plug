@@ -1481,6 +1481,73 @@ func TestPreCutoverWorkflowInvokeFencesOnlyTheMigrationMarker(t *testing.T) {
 	}
 }
 
+type nativeWorkflowCheckpoints struct{ driver.WorkflowCheckpointStore }
+
+func (s nativeWorkflowCheckpoints) Persistent() bool {
+	return s.WorkflowCheckpointLifetime() == driver.CheckpointLifetimeRestart
+}
+
+func TestNativeWorkflowHostIssuesThroughPersistentCheckpointFacade(t *testing.T) {
+	ctx := t.Context()
+	fixture := b21Target(t, "sqlite")
+	checkpoints := nativeWorkflowCheckpoints{fixture.cap}
+	metadata, err := fixture.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := model.PrincipalRef{Kind: "user", ID: "native-workflow-user"}
+	request := workflowplugin.InvokeRequest{Mode: "ephemeral", Project: project, Template: "fixture", Checklist: []workflowplugin.ChecklistItem{{Label: "first", Title: "First item"}}}
+	write := b21WriteMeta("host-issue", "x.workflow.invoke")
+	native := workflowplugin.Native(func(call context.Context, p *workflowplugin.Provider, req workflowplugin.InvokeRequest) (workflowplugin.InvokeResult, error) {
+		return p.WithIdentity(workflowplugin.Alias, "default", metadata.Incarnation).Invoke(call, by, req, write)
+	})
+	host, err := pluginhost.New(pluginhost.Config{Natives: []sdk.Native{native}, CheckpointStore: checkpoints, CheckpointLease: fixture.lease, RequireDurableState: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := host.Invoke(ctx, "x.workflow.invoke", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := host.Invoke(ctx, "x.workflow.invoke", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issued, replay workflowplugin.InvokeResult
+	if json.Unmarshal(first, &issued) != nil || json.Unmarshal(again, &replay) != nil || len(issued.Items) != 1 || len(replay.Items) != 1 || issued.Items[0].ID != replay.Items[0].ID {
+		t.Fatalf("native invocation failed to replay one item: %s, %s", first, again)
+	}
+	checkpoint, err := checkpoints.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+	if err != nil || checkpoint.Generation != 1 {
+		t.Fatalf("native invocation published %d generations: %v", checkpoint.Generation, err)
+	}
+
+	// The direct durable constructor accepts a named installation and must
+	// keep its own namespace separate from the default native instance.
+	state := pluginhost.NewDurableState(checkpoints, fixture.lease, workflowplugin.Alias, "second")
+	provider, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := provider.WithIdentity(workflowplugin.Alias, "second", metadata.Incarnation).Invoke(ctx, by, request, write)
+	if err != nil || len(other.Items) != 1 {
+		t.Fatalf("named instance invocation: %+v, %v", other, err)
+	}
+	otherCheckpoint, err := checkpoints.LoadCheckpoint(ctx, "plugin/workflow/second/durable")
+	if err != nil || otherCheckpoint.Generation != 1 {
+		t.Fatalf("named namespace generation %d: %v", otherCheckpoint.Generation, err)
+	}
+	after, err := fixture.store.Meta(ctx)
+	if err != nil || after.Head != metadata.Head {
+		t.Fatalf("legacy issuance advanced graph head to %s: %v", after.Head, err)
+	}
+}
+
 func TestPreCutoverJoinedWorkflowDemotionFencesOnlyTheMigrationMarker(t *testing.T) {
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {

@@ -245,7 +245,7 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 func (d *durableAccess) prepareLegacyWorkflow(ctx context.Context, key string, value any, expect pluginapi.Revision) (driver.CheckpointMutation, driver.CoreSnapshotExpectation, error) {
 	var m driver.CheckpointMutation
 	var head driver.CoreSnapshotExpectation
-	if d.workflow == nil || key != sourceStateKey || d.key != driver.SourcePlaneWorkflowNamespaceV1 {
+	if key != sourceStateKey || !strings.HasPrefix(d.key, "plugin/workflow/") {
 		return m, head, driver.ErrUnsupported
 	}
 	if err := d.available(ctx); err != nil {
@@ -309,11 +309,17 @@ func (d *durableAccess) observeLegacyWorkflow(ctx context.Context, m driver.Chec
 // Some checkpoint-only adapters establish a snapshot with a guarded no-op.
 // A concurrent commit can invalidate the observation before it is returned.
 func (d *durableAccess) currentWorkflowSnapshot(ctx context.Context, key string) (driver.SourcePlaneSnapshot, error) {
+	// Native instances obtain their durable facade directly from the host.
+	// Its backing checkpoint store carries the same snapshot capability.
+	store, ok := d.store.(driver.SourcePlaneSnapshotStore)
+	if !ok {
+		return nil, driver.ErrUnsupported
+	}
 	for range 8 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		r, err := d.workflow.ReadSourcePlaneSnapshot(ctx, driver.View{}, []string{key})
+		r, err := store.ReadSourcePlaneSnapshot(ctx, driver.View{}, []string{key})
 		if _, uncertain := driver.Indeterminate(err); uncertain || !errors.Is(err, driver.ErrCheckpointConflict) {
 			return r, err
 		}
