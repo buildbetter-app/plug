@@ -435,6 +435,21 @@ func TestRegisteredProviderNodeRequiresCurrentOwnedCheckpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			id := invoked.Items[0].ID
+			// This store has no migration. The provider must keep the original
+			// checkpoint-only publication, including its graph head and registry.
+			observed, err := rt.store.Meta(ctx)
+			if err != nil || observed.Head != m.Head {
+				t.Fatalf("legacy workflow advanced graph head: %v, %v", observed.Head, err)
+			}
+			pre, err := ReadAsOf(ctx, rt.store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spelling, err := pre.(driver.NameRegistryReader).NameReservation(ctx, id)
+			pre.Close()
+			if err != nil || spelling.Kind != driver.NameFree {
+				t.Fatalf("legacy workflow installed spelling: %+v, %v", spelling, err)
+			}
 			ref := model.RefByID(id, model.Natural64(0))
 			key := driver.NameRegistryLock(id)
 			tx, err := rt.store.Write(ctx, rt.lease)
