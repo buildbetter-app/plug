@@ -7,8 +7,6 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-
-	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 const (
