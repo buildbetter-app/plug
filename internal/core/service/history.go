@@ -445,9 +445,7 @@ func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req His
 	if record.Kind == "bead" && !version.Deleted {
 		// Validate the exact body the caller receives, including a retained
 		// full base when both the Version and materialized Record carry bytes.
-		image := *record
-		image.Body = version.Body
-		if err := s.validateHistoricalBead(ctx, r, r.Snapshot().Incarnation, image); err != nil {
+		if err := s.validateHistoryVersionImages(ctx, r, *record, version); err != nil {
 			return HistoryVersion{}, err
 		}
 	}
@@ -459,6 +457,39 @@ func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req His
 		return HistoryVersion{}, err
 	}
 	return result, nil
+}
+
+func (s *Service) validateHistoryVersionImages(ctx context.Context, reader driver.Reader, record driver.Record, version driver.Version) error {
+	validate := func(body []byte) error {
+		record.Body = body
+		return s.validateHistoricalBead(ctx, reader, reader.Snapshot().Incarnation, record)
+	}
+	if err := validate(version.Body); err != nil || len(version.Patch) == 0 {
+		return err
+	}
+	// A driver can serve the head record and retained patch from separate
+	// rows. The public patch may itself expose a whole bead. Check its raw
+	// bytes before generic map decoding can collapse duplicate properties.
+	var ops []map[string]json.RawMessage
+	if err := json.Unmarshal(version.Patch, &ops); err != nil {
+		return failure("internal_error", "persisted history patch is invalid")
+	}
+	for _, op := range ops {
+		body, exists := op["value"]
+		if !exists || bytes.Equal(body, version.Body) {
+			continue
+		}
+		var action, path string
+		if json.Unmarshal(op["op"], &action) != nil || json.Unmarshal(op["path"], &path) != nil {
+			return failure("internal_error", "persisted history patch is invalid")
+		}
+		if path == "" && (action == "replace" || action == "add") {
+			if err := validate(body); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func historyRefEqual(a, b model.Ref) bool {

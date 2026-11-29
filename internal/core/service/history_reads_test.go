@@ -759,6 +759,8 @@ func (r historyMaterializationReader) Versions(ctx context.Context, ref driver.R
 		v.Patch = []byte(`[{`)
 	case "non-array-patch":
 		v.Patch = []byte(`{}`)
+	case "duplicate-edge-in-root-patch":
+		v.Patch = []byte(fmt.Sprintf(`[{"op":"replace","path":"","value":{"id":%q,"type":"issue","project":"local","fields":{"status":"todo"},"links":[{"kind":"blocks","to":{"id":"target"},"properties":{"weight":true,"weight":false}}]}}]`, ref.ID))
 	case "missing-base-body":
 		v.Base = true
 	case "wrong-version-ref":
@@ -805,7 +807,7 @@ func TestHistoryPatchMaterializationRefusesInconsistentEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"missing-patch", "malformed-patch", "non-array-patch", "missing-base-body", "wrong-version-ref", "missing-record", "wrong-record-ref", "wrong-record-revision", "missing-body", "malformed-body", "duplicate-record", "truncated-materialization", "changed-incarnation"} {
+	for _, scenario := range []string{"missing-patch", "malformed-patch", "non-array-patch", "duplicate-edge-in-root-patch", "missing-base-body", "wrong-version-ref", "missing-record", "wrong-record-ref", "wrong-record-revision", "missing-body", "malformed-body", "duplicate-record", "truncated-materialization", "changed-incarnation"} {
 		t.Run(scenario, func(t *testing.T) {
 			svc := New(historyMaterializationStore{Store: f.store, scenario: scenario}, f.lease, f.writer)
 			value, err := svc.HistoryGet(context.Background(), anonymous, HistoryVersionRequest{Ref: ref, AsOf: AsOf{Revision: updated.Revision}})
