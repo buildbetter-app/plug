@@ -22,7 +22,7 @@ go_library(
 
 go_test(
     name = "scoperehearsal_test",
-    srcs = ["archive_access_test.go", "command_test.go", "commit_readback_test.go", "history_test.go", "imported_test.go", "ontology_access_test.go", "report_access_test.go", "scope_authority_test.go", "stock_transport_test.go", "workflow_readback_test.go"],
+    srcs = ["archive_access_test.go", "command_test.go", "commit_readback_test.go", "event_transport_test.go", "history_test.go", "imported_test.go", "ontology_access_test.go", "report_access_test.go", "scope_authority_test.go", "stock_transport_test.go", "workflow_readback_test.go"],
     data = [
         "//cmd/plug:plug",
         "//internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz",
@@ -66,10 +66,15 @@ go_test(
         "//internal/server/rpc",
         "//internal/server/transport/httpjson",
         "//internal/server/transport/inprocess",
+        "//internal/server/transport/mcp",
+        "//internal/server/transport/stdio",
+        "//internal/server/transport/websocket",
         "//internal/server/watch",
+        "//internal/server/watchhttp",
         "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/sqlite",
         "//plugins/workflow",
+        "@org_golang_x_net//websocket",
     ],
 )

@@ -2125,6 +2125,7 @@ internal/integration/scoperehearsal/archive_access_test.go
 internal/integration/scoperehearsal/command.go
 internal/integration/scoperehearsal/command_test.go
 internal/integration/scoperehearsal/commit_readback_test.go
+internal/integration/scoperehearsal/event_transport_test.go
 internal/integration/scoperehearsal/history.go
 internal/integration/scoperehearsal/history_test.go
 internal/integration/scoperehearsal/identity.go
