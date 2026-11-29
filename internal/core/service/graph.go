@@ -14,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -170,8 +171,29 @@ func (s *Service) beadReadDecoder(ctx context.Context, reader driver.Reader, his
 	if historical && s.historicalOntology != nil {
 		resolve = historicalOntologyResolver(ctx, reader, s.historicalOntology)
 	}
+	var checked bool
+	var epoch *scopemigration.Commitment
+	var epochErr error
 	return func(record driver.Record) (pipeline.Document, error) {
-		return decodeBeadWithContract(record, resolve)
+		doc, err := decodeBeadWithContract(record, resolve)
+		if err != nil || doc.Name == "" {
+			return doc, err
+		}
+		// A valid-looking core envelope cannot activate identity on a legacy store.
+		if !checked {
+			epoch, epochErr = scopemigration.IdentityEpoch(ctx, s.store, reader)
+			checked = true
+		}
+		if epochErr != nil {
+			return pipeline.Document{}, epochErr
+		}
+		if epoch == nil {
+			return pipeline.Document{}, failure("internal_error", "node image precedes the authenticated migration")
+		}
+		if order, err := record.Revision.Compare(model.Natural64(epoch.Revision)); err != nil || order < 0 {
+			return pipeline.Document{}, failure("internal_error", "invalid node revision at the migration boundary")
+		}
+		return doc, nil
 	}
 }
 

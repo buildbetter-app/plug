@@ -20,6 +20,8 @@ import (
 )
 
 type Service struct {
+	nodeReferencesConfigured     bool
+	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
 	nodeAuthority                string
 	nodeReadAccess               NodeReadAccess
 	store                        driver.Store

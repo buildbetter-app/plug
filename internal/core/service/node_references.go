@@ -16,19 +16,43 @@ type NodeReadAccess func(context.Context, model.PrincipalRef, driver.Reader, mod
 
 func WithNodeReferenceAccess(authority string, access NodeReadAccess) Option {
 	return func(s *Service) {
+		s.nodeReferencesConfigured = true
 		s.nodeAuthority = authority
 		s.nodeReadAccess = access
 	}
 }
 
+type nodeReferenceEpoch struct {
+	incarnation string
+	head, floor model.Revision
+	enabled     bool
+}
+
+// Discovery and request admission share this observation only while the
+// incarnation, head and retention floor match. Writer admission independently
+// fences the marker on each commit.
 func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
-	reader, err := ReadAsOf(ctx, s.store, nil)
+	if !s.nodeReferencesConfigured {
+		return false, nil
+	}
+	meta, err := s.store.Meta(ctx)
 	if err != nil {
-		return false, err
+		return false, mapped(err)
+	}
+	if cached := s.nodeReferenceEpoch.Load(); cached != nil && cached.incarnation == meta.Incarnation && cached.head == meta.Head && cached.floor == meta.HistoryFloor {
+		return cached.enabled, nil
+	}
+	reader, err := s.store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		return false, mapped(err)
 	}
 	defer reader.Close()
 	epoch, err := scopemigration.IdentityEpoch(ctx, s.store, reader)
-	return epoch != nil, err
+	if err != nil {
+		return false, err
+	}
+	s.nodeReferenceEpoch.Store(&nodeReferenceEpoch{incarnation: meta.Incarnation, head: meta.Head, floor: meta.HistoryFloor, enabled: epoch != nil})
+	return epoch != nil, nil
 }
 
 func (s *Service) ResolveNodeReference(ctx context.Context, by model.PrincipalRef, ref model.NodeRef, asOf *AsOf) (model.Ref, error) {
