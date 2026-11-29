@@ -89,6 +89,16 @@ func NewHTTP(config HTTPConfig) (*HTTPTransport, error) {
 	}, nil
 }
 
+// NodeAuthority returns the DNS ledger identity attested by this HTTPS
+// connection. An explicit nonstandard port is a different origin.
+func (h *HTTPTransport) NodeAuthority() string {
+	u, err := url.Parse(h.endpoint)
+	if err != nil || u.Scheme != "https" || u.Port() != "" && u.Port() != "443" {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
 func rpcEndpoint(raw string) (string, error) {
 	invalid := fmt.Errorf("server must be an HTTP(S) origin or exact /rpc/v1 URL without credentials, query or fragment")
 	if raw == "" || raw != strings.TrimSpace(raw) || strings.ContainsAny(raw, "?#\\") {

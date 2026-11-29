@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 const Usage = `Usage: plug [--server URL | --memory] [--project PROJECT] [--agent LABEL] [--json] COMMAND
@@ -27,10 +28,10 @@ Commands:
   memory save --key KEY --content TEXT [--metadata JSON]
   memory delete ID
   ready [--type TYPE] [--limit N] [--cursor TOKEN]
-  get ID [--as-of REVISION]
-  create --title TITLE [--type issue] [--fields JSON]
+  get ID-OR-SLUG [--as-of REVISION]
+  create [--name NAME | --title TITLE] [--slug SLUG] [--type issue] [--fields JSON]
   claim ID [--expect REVISION]
-  update ID [--title TITLE] [--fields JSON] [--expect REVISION]
+  update ID-OR-SLUG [--name NAME] [--slug SLUG | --clear-slug] [--fields JSON] [--expect REVISION]
   comment ID --body TEXT [--expect REVISION]
   close ID [--reason TEXT] [--expect REVISION]
   link FROM TO --kind KIND [--expect REVISION]
@@ -70,6 +71,8 @@ server is an error. Remote calls use POST /rpc/v1. A local config may select a
 server or SQLite storage (driver: sqlite, path: PATH). The shared server also
 reads .plug/config.yaml. In-process --memory storage remains disposable and
 never starts a listener or UI.
+Node arguments accept an ID, slug, JSON reference, or a flat plug:// or https://
+node URI. A revision in the URI selects a historical read.
 Global options precede COMMAND. Command options may precede or follow ID.
 Writes accept --idempotency-key KEY to retry a write whose response was lost.
 `
@@ -158,6 +161,8 @@ func ParseCommand(args []string) (Command, error) {
 	if !allowed[name] {
 		return Command{}, fmt.Errorf("unsupported command %q", name)
 	}
+	var nodeName, slug string
+	var clearSlug bool
 	var title, typ, fields, body, reason, asOf, expect, id, key, cursor, from, to, kind, changeset, output, history string
 	var limit int
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
@@ -171,10 +176,15 @@ func ParseCommand(args []string) (Command, error) {
 	case "get":
 		add(&asOf, "as-of")
 	case "create":
+		add(&nodeName, "name")
+		add(&slug, "slug")
 		add(&title, "title")
 		fs.StringVar(&typ, "type", "issue", "type")
 		add(&fields, "fields")
 	case "update":
+		add(&nodeName, "name")
+		add(&slug, "slug")
+		fs.BoolVar(&clearSlug, "clear-slug", false, "retire the current slug")
 		add(&title, "title")
 		add(&fields, "fields")
 		add(&expect, "expect")
@@ -302,8 +312,26 @@ func ParseCommand(args []string) (Command, error) {
 		if seen["title"] {
 			f["title"] = title
 		}
-		if len(f) == 0 {
-			return c, fmt.Errorf("%s requires --title or nonempty --fields", name)
+		if seen["name"] {
+			if strings.TrimSpace(nodeName) == "" || seen["title"] {
+				return c, fmt.Errorf("--name requires a nonempty name and cannot be combined with --title")
+			}
+			p["name"] = nodeName
+		}
+		if seen["slug"] {
+			if err := model.ValidateSlug(slug); err != nil {
+				return c, err
+			}
+			p["slug"] = slug
+		}
+		if clearSlug {
+			if seen["slug"] {
+				return c, fmt.Errorf("--clear-slug and --slug are mutually exclusive")
+			}
+			p["slug"] = nil
+		}
+		if len(f) == 0 && !seen["name"] && !seen["slug"] && !clearSlug {
+			return c, fmt.Errorf("%s requires --title or nonempty --fields, --name, or a slug change", name)
 		}
 		p["fields"] = f
 		if name == "create" {
@@ -352,6 +380,16 @@ func ParseCommand(args []string) (Command, error) {
 			expectRef = p["from"]
 		}
 		p["expect"] = []any{map[string]any{"ref": expectRef, "revision": n}}
+	}
+	// A revision carried by a flat URI supplies the pin just as --as-of does.
+	if (name == "history.get" || name == "history") && !seen["as-of"] {
+		input := id
+		if name == "history.get" {
+			input = fs.Arg(0)
+		}
+		if uri, err := model.ParseNodeURI(input); err == nil && uri.Revision != nil {
+			asOf, seen["as-of"] = string(*uri.Revision), true
+		}
 	}
 	if name == "history" {
 		c.Method = "history.query"

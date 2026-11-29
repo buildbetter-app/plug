@@ -124,6 +124,8 @@ internal/cli/gate.go
 internal/cli/gate_test.go
 internal/cli/local.go
 internal/cli/local_test.go
+internal/cli/node_args.go
+internal/cli/node_args_test.go
 internal/cli/parse.go
 internal/cli/parse_test.go
 internal/cli/remote_test.go
@@ -2240,6 +2242,8 @@ internal/server/composition/mcp.go
 internal/server/composition/mcp_lifecycle_test.go
 internal/server/composition/native.go
 internal/server/composition/native_test.go
+internal/server/composition/node_http.go
+internal/server/composition/node_http_test.go
 internal/server/composition/ready_contention_test.go
 internal/server/composition/restore_actual_archive_digest_test.go
 internal/server/composition/restore_actual_archive_test.go

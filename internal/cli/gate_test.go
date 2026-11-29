@@ -16,7 +16,8 @@ import (
 )
 
 type gateTransport struct {
-	requests []map[string]any
+	requests    []map[string]any
+	resolutions int
 }
 
 func (t *gateTransport) RoundTrip(_ context.Context, request []byte) ([]byte, error) {
@@ -27,6 +28,10 @@ func (t *gateTransport) RoundTrip(_ context.Context, request []byte) ([]byte, er
 	value, ok := decoded.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("request is not an object")
+	}
+	if value["method"] == "node.resolve" {
+		t.resolutions++
+		return legacyResolverResponse(value["id"])
 	}
 	t.requests = append(t.requests, value)
 	id, _ := value["id"].(string)
@@ -50,7 +55,7 @@ func TestGateResultKeepsSessionAliasesOnNestedCommit(t *testing.T) {
 	if err := s.Run(context.Background(), []string{"gate", "approve", "pl-gate", "--expect", "@revision"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(transport.requests) != 2 {
+	if transport.resolutions != 2 || len(transport.requests) != 2 {
 		t.Fatalf("requests: %d", len(transport.requests))
 	}
 	params, ok := transport.requests[1]["params"].(map[string]any)
@@ -67,9 +72,8 @@ func TestGateResultKeepsSessionAliasesOnNestedCommit(t *testing.T) {
 }
 
 func TestGateReportUsesAdmittedHTTPRPC(t *testing.T) {
-	requests := 0
+	requests, resolutions := 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
 		if r.Method != http.MethodPost || r.URL.Path != "/rpc/v1" || r.Header.Get("Plug-RPC") != "1" {
 			t.Errorf("HTTP admission: method=%s path=%s plug-rpc=%q", r.Method, r.URL.Path, r.Header.Get("Plug-RPC"))
 		}
@@ -83,6 +87,18 @@ func TestGateReportUsesAdmittedHTTPRPC(t *testing.T) {
 			return
 		}
 		request, ok := decoded.(map[string]any)
+		if ok && request["method"] == "node.resolve" {
+			resolutions++
+			w.Header().Set("Content-Type", "application/json")
+			raw, err := legacyResolverResponse(request["id"])
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = w.Write(raw)
+			return
+		}
+		requests++
 		if !ok || request["method"] != "gate.report" {
 			t.Errorf("request method: %#v", decoded)
 		}
@@ -104,7 +120,7 @@ func TestGateReportUsesAdmittedHTTPRPC(t *testing.T) {
 		"--server", server.URL, "--project", "gates", "--json", "gate", "report", "pl-gate",
 		"--state", "resolved", "--details", `{"resolver":"timer"}`,
 	}, strings.NewReader(""), &out, &errOut)
-	if code != 0 || requests != 1 || errOut.Len() != 0 || !strings.Contains(out.String(), `"state":"resolved"`) {
+	if code != 0 || resolutions != 1 || requests != 1 || errOut.Len() != 0 || !strings.Contains(out.String(), `"state":"resolved"`) {
 		t.Fatalf("gate HTTP adapter: code=%d requests=%d stdout=%q stderr=%q", code, requests, out.String(), errOut.String())
 	}
 }

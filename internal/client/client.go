@@ -17,11 +17,12 @@ type Transport interface {
 }
 
 type Client struct {
-	transport Transport
-	catalog   *wire.Catalog
-	project   string
-	agent     string
-	sequence  atomic.Uint64
+	transport   Transport
+	catalog     *wire.Catalog
+	nodeCatalog *wire.Catalog
+	project     string
+	agent       string
+	sequence    atomic.Uint64
 }
 
 func New(transport Transport, project, agent string) (*Client, error) {
@@ -32,7 +33,11 @@ func New(transport Transport, project, agent string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{transport: transport, catalog: catalog, project: project, agent: agent}, nil
+	nodes, err := wire.NodeCatalog()
+	if err != nil {
+		return nil, err
+	}
+	return &Client{transport: transport, catalog: catalog, nodeCatalog: nodes, project: project, agent: agent}, nil
 }
 
 // Project returns the client's default project for commands whose wire
@@ -54,7 +59,12 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any,
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	desc, ok := c.catalog.Descriptor(method)
+	catalog := c.catalog
+	desc, ok := catalog.Descriptor(method)
+	if !ok {
+		catalog = c.nodeCatalog
+		desc, ok = catalog.Descriptor(method)
+	}
 	if !ok {
 		return result, c.catalog.NewError("method_not_found", "", nil)
 	}
@@ -85,8 +95,12 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any,
 	if err != nil {
 		return result, err
 	}
-	if err := c.catalog.ValidateParams(desc, paramsJSON); err != nil {
-		return result, err
+	if err := catalog.ValidateParams(desc, paramsJSON); err != nil {
+		nodeDesc, ok := c.nodeCatalog.Descriptor(method)
+		if !ok || catalog == c.nodeCatalog || c.nodeCatalog.ValidateParams(nodeDesc, paramsJSON) != nil {
+			return result, err
+		}
+		catalog, desc = c.nodeCatalog, nodeDesc
 	}
 	id := fmt.Sprintf("plug-%d", c.sequence.Add(1))
 	request, err := json.Marshal(struct {
@@ -132,7 +146,7 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any,
 		if err != nil {
 			return result, err
 		}
-		remote, err := decodeRemoteError(c.catalog, raw)
+		remote, err := decodeRemoteError(c.nodeCatalog, raw)
 		if err != nil {
 			return result, err
 		}
@@ -142,8 +156,11 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any,
 	if err != nil {
 		return result, err
 	}
-	if err := c.catalog.ValidateResult(desc, result.JSON); err != nil {
-		return result, fmt.Errorf("RPC result violates contract: %w", err)
+	if err := catalog.ValidateResult(desc, result.JSON); err != nil {
+		nodeDesc, ok := c.nodeCatalog.Descriptor(method)
+		if !ok || catalog == c.nodeCatalog || c.nodeCatalog.ValidateResult(nodeDesc, result.JSON) != nil {
+			return result, fmt.Errorf("RPC result violates contract: %w", err)
+		}
 	}
 	return result, nil
 }
