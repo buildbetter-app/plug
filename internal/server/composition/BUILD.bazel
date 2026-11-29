@@ -12,7 +12,6 @@ go_library(
     importpath = "github.com/buildbetter-app/plugs/internal/server/composition",
     visibility = ["//:__subpackages__"],
     deps = [
-        "//internal/api/wire",
         "//internal/core/events",
         "//internal/core/dumpformat",
         "//internal/core/model",

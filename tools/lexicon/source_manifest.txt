@@ -2112,11 +2112,11 @@ internal/integration/scoperehearsal/command.go
 internal/integration/scoperehearsal/command_test.go
 internal/integration/scoperehearsal/history.go
 internal/integration/scoperehearsal/history_test.go
-internal/integration/scoperehearsal/https_test.go
 internal/integration/scoperehearsal/identity.go
 internal/integration/scoperehearsal/imported_test.go
 internal/integration/scoperehearsal/prepare.go
 internal/integration/scoperehearsal/publish.go
+internal/integration/scoperehearsal/stock_transport_test.go
 internal/integration/sqliteacceptance/BUILD.bazel
 internal/integration/sqliteacceptance/README.md
 internal/integration/sqliteacceptance/durability_test.go

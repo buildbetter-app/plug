@@ -394,7 +394,10 @@ Several ledgers may share a host by running one Plug process per ledger behind
 a reverse proxy that routes by hostname. The empty authority form
 `plug:///<id-or-slug>` addresses the caller's configured default ledger.
 Browsers use `https://<authority>/<id-or-slug>[?rev=<natural>]` with the
-same node lookup, revision and authorization rules.
+same node lookup, revision and authorization rules. Serving this URL requires
+an authenticated host integration with a directly verified HTTPS connection.
+The stock CLI retains its existing loopback transport. Public browser service
+through the hostname-routing proxy requires a separate deployment decision.
 
 ```text
 plug://plug.example.com/0000000001

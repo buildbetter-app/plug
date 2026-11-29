@@ -2,20 +2,14 @@ package composition
 
 import (
 	"bytes"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
-	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
-	"github.com/buildbetter-app/plugs/internal/plugins/authnoidc"
 )
 
 const maxConfigBytes = 1 << 20
@@ -35,7 +29,7 @@ func LoadConfigFile(path string) (Config, error) {
 	if len(data) > maxConfigBytes {
 		return Config{}, errors.New("composition: config exceeds 1 MiB")
 	}
-	return parseConfig(data, filepath.Dir(path))
+	return ParseConfig(data)
 }
 
 // ParseConfig parses the supported .plug/config.yaml subset. The parser is
@@ -43,10 +37,6 @@ func LoadConfigFile(path string) (Config, error) {
 // unknown keys are refused, and flow collections/tags/anchors are not
 // accepted. This keeps startup behavior reviewable and secret-free.
 func ParseConfig(data []byte) (Config, error) {
-	return parseConfig(data, ".")
-}
-
-func parseConfig(data []byte, directory string) (Config, error) {
 	values, err := parseConfigMap(data)
 	if err != nil {
 		return Config{}, err
@@ -62,7 +52,6 @@ func parseConfig(data []byte, directory string) (Config, error) {
 	// The local administrator may select an existing protected source identity.
 	// The file supplies no executable binding, source body or authorization;
 	// Open validates the durable source before admitting requests.
-	var certPath, keyPath, oidcPath string
 	for key, raw := range values {
 		switch key {
 		case "driver":
@@ -79,12 +68,6 @@ func parseConfig(data []byte, directory string) (Config, error) {
 			config.UI, err = configBool(raw, key)
 		case "rollback_window":
 			config.RollbackWindow, err = configBool(raw, key)
-		case "tls.cert_file":
-			certPath, err = configFilePath(raw, key, directory)
-		case "tls.key_file":
-			keyPath, err = configFilePath(raw, key, directory)
-		case "auth.oidc_file":
-			oidcPath, err = configFilePath(raw, key, directory)
 		case "auth.mode":
 			config.AuthMode, err = configString(raw, key)
 		case "ontology.source":
@@ -112,72 +95,7 @@ func parseConfig(data []byte, directory string) (Config, error) {
 	if err := validateAddress(config.Address); err != nil {
 		return Config{}, err
 	}
-	if (certPath == "") != (keyPath == "") {
-		return Config{}, errors.New("composition: tls.cert_file and tls.key_file must be provided together")
-	}
-	if certPath != "" {
-		pair, err := tls.LoadX509KeyPair(certPath, keyPath)
-		if err != nil {
-			return Config{}, errors.New("composition: cannot load configured TLS certificate and key")
-		}
-		if config.Authority != "" {
-			leaf, err := x509.ParseCertificate(pair.Certificate[0])
-			if err != nil || leaf.VerifyHostname(config.Authority) != nil {
-				return Config{}, errors.New("composition: TLS certificate does not cover the ledger authority")
-			}
-		}
-		config.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
-	}
-	if oidcPath != "" {
-		config.OIDC, err = loadOIDCSettings(oidcPath)
-		if err != nil {
-			return Config{}, err
-		}
-	}
 	return normalizeConfig(config)
-}
-
-func configFilePath(raw configValue, key, directory string) (string, error) {
-	path, err := configString(raw, key)
-	if err != nil || path == "" {
-		return "", fmt.Errorf("composition: config key %q requires a file path", key)
-	}
-	if filepath.IsAbs(path) {
-		return path, nil
-	}
-	return filepath.Join(directory, path), nil
-}
-
-// Admit only public OIDC settings. The HTTP client, clocks and session store
-// remain owned by composition. Parse errors never echo file contents.
-func loadOIDCSettings(path string) (*authnoidc.Config, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, errors.New("composition: cannot open configured OIDC settings")
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
-	if err != nil || len(data) > maxConfigBytes {
-		return nil, errors.New("composition: cannot read bounded OIDC settings")
-	}
-	var in struct {
-		Issuer                string            `json:"issuer"`
-		ClientID              string            `json:"clientId"`
-		RedirectURI           string            `json:"redirectUri"`
-		AuthorizationEndpoint string            `json:"authorizationEndpoint"`
-		TokenEndpoint         string            `json:"tokenEndpoint"`
-		JWKSURL               string            `json:"jwksUrl"`
-		Users                 map[string]string `json:"users"`
-		AllowedOrigins        []string          `json:"allowedOrigins"`
-	}
-	if err := wire.DecodeInto(data, &in); err != nil {
-		return nil, errors.New("composition: invalid OIDC settings JSON")
-	}
-	return &authnoidc.Config{
-		Issuer: in.Issuer, ClientID: in.ClientID, RedirectURI: in.RedirectURI,
-		AuthorizationEndpoint: in.AuthorizationEndpoint, TokenEndpoint: in.TokenEndpoint,
-		JWKSURL: in.JWKSURL, Users: in.Users, AllowedOrigins: in.AllowedOrigins,
-	}, nil
 }
 
 type configValue struct {
@@ -288,7 +206,7 @@ func parseConfigMap(data []byte) (map[string]configValue, error) {
 }
 
 func validSection(key string) bool {
-	return key == "storage" || key == "server" || key == "auth" || key == "ontology" || key == "tls"
+	return key == "storage" || key == "server" || key == "auth" || key == "ontology"
 }
 
 func canonicalConfigKey(key string) (string, bool) {
@@ -307,8 +225,8 @@ func canonicalConfigKey(key string) (string, bool) {
 		return "ui", true
 	case "rollback_window", "server.rollback_window":
 		return "rollback_window", true
-	case "auth.mode", "auth.oidc_file", "tls.cert_file", "tls.key_file":
-		return key, true
+	case "auth.mode":
+		return "auth.mode", true
 	case "ontology.source":
 		return "ontology.source", true
 	default:

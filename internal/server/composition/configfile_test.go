@@ -1,8 +1,6 @@
 package composition
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -116,31 +114,6 @@ func TestParseConfigSelectsOnlyProtectedInstalledOntologyIdentity(t *testing.T) 
 	} {
 		if _, err := ParseConfig([]byte(data)); err == nil {
 			t.Fatalf("accepted invalid installed source configuration %q", data)
-		}
-	}
-}
-
-func TestStandaloneTLSAndOIDCConfigRefusesIncompleteOrUntrustedSettings(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "server.yaml")
-	for _, tc := range []struct{ config, settings, want string }{
-		{"tls.cert_file: cert.pem", "", "provided together"},
-		{"tls.key_file: key.pem", "", "provided together"},
-		{"tls.cert_file: cert.pem\ntls.key_file: key.pem", "", "cannot load configured TLS"},
-		{"auth.mode: authenticated", "", "requires an authentication provider"},
-		{"auth.oidc_file: parameters.json", `{}`, "requires authenticated mode"},
-		{"auth.mode: authenticated\nauth.oidc_file: parameters.json", `{"httpClient":{"untrusted":"secret"}}`, "invalid OIDC settings"},
-		{"auth.mode: authenticated\nauth.oidc_file: parameters.json", `{"users":{"reader":"user:a","reader":"user:b"}}`, "invalid OIDC settings"},
-	} {
-		if err := os.WriteFile(path, []byte(tc.config), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "parameters.json"), []byte(tc.settings), 0600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := LoadConfigFile(path)
-		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "secret") {
-			t.Fatalf("config error %v; expected %s", err, tc.want)
 		}
 	}
 }
