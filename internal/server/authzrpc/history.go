@@ -150,6 +150,15 @@ func (s *GuardedService) NodeReferencesEnabled(ctx context.Context) (bool, error
 	}
 	return false, nil
 }
+func (s *GuardedService) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
+	if delegate, ok := s.delegate.(interface {
+		PresenceDeliveryRecheck(context.Context) (bool, error)
+	}); ok {
+		return delegate.PresenceDeliveryRecheck(ctx)
+	}
+	return false, &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
+}
+
 func (s *GuardedService) CheckPresenceProject(ctx context.Context, by model.PrincipalRef, project string, ref model.Ref) (string, error) {
 	if delegate, ok := s.delegate.(interface {
 		CheckPresenceProject(context.Context, model.PrincipalRef, string, model.Ref) (string, error)

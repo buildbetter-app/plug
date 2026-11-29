@@ -188,7 +188,7 @@ func (m *Manager) admit(ctx context.Context, by model.PrincipalRef, project stri
 			return err
 		}
 		if marked {
-			_, err = m.checkProject(ctx, by, project, model.Ref{})
+			_, err = m.config.Service.CheckPresenceProject(ctx, by, project, model.Ref{})
 			return err
 		}
 	}

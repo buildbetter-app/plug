@@ -27,22 +27,7 @@ func (m *Manager) capability(by model.PrincipalRef) error {
 // PresenceDeliveryRecheck tells watch whether a queued fingerprint depends on
 // mutable node grants. It is consulted again at delivery on the session lifetime.
 func (m *Manager) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
-	if source, ok := m.config.Service.(interface {
-		NodeReferencesEnabled(context.Context) (bool, error)
-	}); ok {
-		return source.NodeReferencesEnabled(ctx)
-	}
-	return false, nil
-}
-
-func (m *Manager) checkProject(ctx context.Context, by model.PrincipalRef, project string, ref model.Ref) (string, error) {
-	policy, ok := m.config.Service.(interface {
-		CheckPresenceProject(context.Context, model.PrincipalRef, string, model.Ref) (string, error)
-	})
-	if !ok {
-		return "", failure("authz_unavailable", "current presence membership policy is unavailable")
-	}
-	return policy.CheckPresenceProject(ctx, by, project, ref)
+	return m.config.Service.PresenceDeliveryRecheck(ctx)
 }
 
 func resourceID(resource string) (string, error) {
@@ -87,7 +72,7 @@ func (m *Manager) read(ctx context.Context, caller Caller, project, resource str
 	if err == nil && marked && v.Bead.ID == id {
 		// This project exists only in the collaboration policy's read image.
 		// Membership is proven even for providers that return a partition name.
-		v.Bead.Project, err = m.checkProject(ctx, by, project, req.ID)
+		v.Bead.Project, err = m.config.Service.CheckPresenceProject(ctx, by, project, req.ID)
 	}
 	if ctx.Err() != nil {
 		return service.GetResult{}, false, failure("busy", "request was canceled")

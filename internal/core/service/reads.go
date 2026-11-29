@@ -69,6 +69,17 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 	return result, nil
 }
 
+// PresenceDeliveryRecheck authenticates the ledger even when an embedded host
+// omitted the node-reference adapter. A marked store requires an explicit
+// point-read policy before collaboration may expose its resources.
+func (s *Service) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
+	marked, err := s.nodeIdentityEnabled(ctx)
+	if err == nil && marked && (!s.nodeReferencesConfigured || s.nodeReadAccess == nil) {
+		return false, failure("authz_unavailable", "current presence node authorization is unavailable")
+	}
+	return marked, err
+}
+
 // CheckPresenceProject verifies the legacy session partition against the current
 // certified scope and, for a resource read, its current membership and grant.
 // It returns only the sealed name that the collaboration policy can consume.

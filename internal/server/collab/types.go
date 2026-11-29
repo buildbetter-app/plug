@@ -22,6 +22,8 @@ const (
 
 // BeadReader is the actual domain service boundary, never a graph copy.
 type BeadReader interface {
+	PresenceDeliveryRecheck(context.Context) (bool, error)
+	CheckPresenceProject(context.Context, model.PrincipalRef, string, model.Ref) (string, error)
 	Get(context.Context, model.PrincipalRef, service.GetRequest) (service.GetResult, error)
 }
 

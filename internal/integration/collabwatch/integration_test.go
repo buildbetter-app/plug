@@ -145,7 +145,7 @@ type fixture struct {
 // race where the session map is removed before the watch worker observes its
 // canceled lifetime.
 type presencePollGate struct {
-	source      watch.PresenceSource
+	watch.PresenceSource
 	calls       atomic.Int32
 	started     chan struct{}
 	release     chan struct{}
@@ -159,7 +159,7 @@ func (g *presencePollGate) Snapshot(ctx context.Context, principal model.Princip
 		<-g.release
 		return nil, &model.Error{Data: model.ErrorData{Code: "not_found"}}
 	}
-	return g.source.Snapshot(ctx, principal, agent, sessionID, project)
+	return g.PresenceSource.Snapshot(ctx, principal, agent, sessionID, project)
 }
 
 func (g *presencePollGate) Release() {
@@ -1057,7 +1057,7 @@ func TestPresenceWatchCloseDuringInFlightSnapshotReturnsClosed(t *testing.T) {
 	gate := &presencePollGate{started: make(chan struct{}), release: make(chan struct{})}
 	defer gate.Release()
 	f := newConfiguredFixtureWithPresence(t, nil, func(source watch.PresenceSource) watch.PresenceSource {
-		gate.source = source
+		gate.PresenceSource = source
 		return gate
 	})
 	sessionID := f.session(t, alice)

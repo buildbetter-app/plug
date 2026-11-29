@@ -403,7 +403,7 @@ func TestLocalCLIMarkedLedgerRequiresConfiguredServer(t *testing.T) {
 	if err := os.Mkdir(".plug", 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(".plug/config.yaml", []byte("driver: sqlite\ndsn: "+path+"\n"), 0600); err != nil {
+	if err := os.WriteFile(".plug/config.yaml", []byte("driver: sqlite\npath: "+path+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var out, diagnostic bytes.Buffer
@@ -420,6 +420,31 @@ func TestLocalCLIMarkedLedgerRequiresConfiguredServer(t *testing.T) {
 	meta, err := store.Meta(ctx)
 	if err != nil || meta.Head != model.Natural64(proof.Commitment.Revision) {
 		t.Fatalf("local read advanced the ledger: %+v, %v", meta, err)
+	}
+}
+
+func TestMarkedPresenceWithoutConfiguredNodePolicyRefuses(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "presence-without-node-policy", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	o := identityOntology(t, store)
+	domain := service.New(store, lease, pipeline.New(store, lease, pipeline.WithOntology(o)), service.WithOntology(o))
+	sessions, err := collab.New(ctx, collab.Config{Service: domain, Lease: lease, AuthorizationInstalled: func() bool { return false }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessions.Close()
+	caller := collab.Caller{Principal: model.PrincipalRef{Kind: "user", ID: "user:viewer"}}
+	rows, err := sessions.List(ctx, caller, "Current")
+	var denied *model.Error
+	if !errors.As(err, &denied) || denied.Data.Code != "authz_unavailable" || rows != nil {
+		t.Fatalf("marked embedded service without an authority: rows=%v, err=%v", rows, err)
 	}
 }
 

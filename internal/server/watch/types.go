@@ -69,6 +69,7 @@ func (m Method) valid() bool {
 // for the supplied session and project. The watch manager hashes those bytes
 // into its signed cursor; it never reconstructs presence or grants access.
 type PresenceSource interface {
+	PresenceDeliveryRecheck(context.Context) (bool, error)
 	Snapshot(context.Context, model.PrincipalRef, string, string, string) ([]byte, error)
 }
 

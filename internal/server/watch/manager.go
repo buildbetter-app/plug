@@ -1031,13 +1031,7 @@ func (current *watch) closedError() error {
 // A queued snapshot, delta or overflow reset can outlive a node grant without
 // changing the watch's policy version. Re-read the current rows at handoff.
 func (current *watch) revalidatePresence(ctx context.Context, frame Frame) (Frame, error) {
-	source, ok := current.manager.config.Presence.(interface {
-		PresenceDeliveryRecheck(context.Context) (bool, error)
-	})
-	if !ok {
-		return frame, nil
-	}
-	check, err := source.PresenceDeliveryRecheck(ctx)
+	check, err := current.manager.config.Presence.PresenceDeliveryRecheck(ctx)
 	if err != nil || !check {
 		return frame, err
 	}
