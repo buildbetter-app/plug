@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"reflect"
 	"testing"
@@ -173,23 +174,47 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 	rename("updated guard")
 	ready(1)
 	claimed, err := s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
-	if err != nil || claimed == nil || len(claimed.Commit.Results) != 1 || claimed.Commit.Results[0].Ref.ID != ref.ID || claimed.Replayed {
+	if err != nil || claimed == nil || len(claimed.Commit.Results) != 1 || claimed.Commit.Results[0].Ref.ID != ref.ID || claimed.Replayed || claimed.Commit.LeaseExpiresAt == nil || claimed.Commit.LeaseTtlMs == nil {
 		t.Fatalf("new allowed claim: %+v %v", claimed, err)
 	}
-	if _, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta); err != nil {
-		t.Fatal(err)
+	checkReplay := func(want model.Commit) {
+		t.Helper()
+		replayed, err := s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
+		if err != nil || replayed == nil || !replayed.Replayed || replayed.NullResult {
+			t.Fatalf("claim receipt: %+v error=%v", replayed, err)
+		}
+		wantWire, gotWire := mustJSON(t, want), mustJSON(t, replayed.Commit)
+		if !bytes.Equal(gotWire, wantWire) {
+			t.Fatalf("replayed claim commit=%s want %s", gotWire, wantWire)
+		}
 	}
-	writeSource("different after commit", model.OpPatch)
+	writeSource("different while active", model.OpPatch)
 	before = rollbackCheckpoint(t, rt.store)
-	replayed, err := s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
-	if err != nil || replayed == nil || !replayed.Replayed || !reflect.DeepEqual(replayed.Commit, claimed.Commit) {
-		t.Fatalf("retained claim receipt: %+v %v", replayed, err)
+	_, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	checkReplay(claimed.Commit)
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("active replay or refused close published a mutation")
 	}
-	if _, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta); err != nil {
+	writeSource("updated guard", model.OpPatch)
+	closed, err := s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	if err != nil {
 		t.Fatal(err)
+	}
+	writeSource("different after completion", model.OpPatch)
+	before = rollbackCheckpoint(t, rt.store)
+	// Run completion erases operational claim data. The terminal receipt
+	// preserves all other public commit fields, including the original item
+	// revision. A subsequent claimNext must return that exact response.
+	terminal := claimed.Commit
+	terminal.LeaseExpiresAt, terminal.LeaseTtlMs = nil, nil
+	checkReplay(terminal)
+	closedAgain, err := s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	if err != nil || !bytes.Equal(mustJSON(t, closedAgain.Commit), mustJSON(t, closed.Commit)) {
+		t.Fatalf("replayed close commit=%+v want %+v error=%v", closedAgain.Commit, closed.Commit, err)
 	}
 	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
-		t.Fatal("replay published a second mutation")
+		t.Fatal("terminal replay published a second mutation")
 	}
 }
 
