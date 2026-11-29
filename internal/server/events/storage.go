@@ -240,13 +240,29 @@ func (m HistoryMaterializer) MaterializeForRead(ctx context.Context, set model.C
 		}
 		// Standalone unconfigured stores can contain legacy flat event
 		// payloads. Enforce the wire identities even without a typed catalog.
-		var links struct {
-			Links []pipeline.Link `json:"links"`
+		var edges struct {
+			Links          []pipeline.Link `json:"links"`
+			Parent         json.RawMessage `json:"parent"`
+			ParentMetadata json.RawMessage `json:"parentMetadata"`
 		}
-		if err := json.Unmarshal(record.Body, &links); err != nil || model.ValidateBeadRelationMembers(record.Body) != nil {
+		if err := json.Unmarshal(record.Body, &edges); err != nil || model.ValidateBeadRelationMembers(record.Body) != nil {
 			return fmt.Errorf("invalid stored bead edge")
 		}
-		doc := pipeline.Document{Links: links.Links}
+		// A flat legacy field can be scalar. Structured hierarchy images use
+		// the same exact reference and metadata codecs as configured readers.
+		if parent := bytes.TrimSpace(edges.Parent); bytes.HasPrefix(parent, []byte("{")) {
+			var ref model.Ref
+			if err := json.Unmarshal(parent, &ref); err != nil || !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
+				return fmt.Errorf("invalid stored bead edge")
+			}
+		}
+		if metadata := bytes.TrimSpace(edges.ParentMetadata); bytes.HasPrefix(metadata, []byte("{")) {
+			var value model.LinkMetadata
+			if err := json.Unmarshal(metadata, &value); err != nil {
+				return fmt.Errorf("invalid stored bead edge")
+			}
+		}
+		doc := pipeline.Document{Links: edges.Links}
 		if err := doc.ValidateLinkIdentities(); err != nil {
 			return fmt.Errorf("invalid stored bead edge")
 		}

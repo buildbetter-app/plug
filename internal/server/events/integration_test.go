@@ -254,10 +254,12 @@ func (fn authorizationFunc) Read(ctx context.Context, p model.PrincipalRef, e mo
 }
 
 func TestEventImagesValidateOriginalBytesOnlyWhenVisible(t *testing.T) {
-
 	for name, malformed := range map[string]string{
-		"duplicate-property": `{"id":"pl-item","type":"issue","fields":{},"links":[{"kind":"blocks","to":{"id":"other"},"properties":{"x":1,"x":2}}]}`,
-		"shadowed-links":     `{"id":"pl-item","type":"issue","fields":{},"links":[{"kind":"blocks","to":{"id":"other"},"properties":{"x":1}}],"Links":[]}`,
+		"duplicate-property":        `{"id":"pl-item","type":"issue","fields":{},"links":[{"kind":"blocks","to":{"id":"other"},"properties":{"x":1,"x":2}}]}`,
+		"shadowed-parent-id":        `{"parent":{"id":"pl-a","ID":"pl-b"}}`,
+		"shadowed-parent-metadata":  `{"parentMetadata":{"gate":"any-children","Gate":"all-children"}}`,
+		"aliased-native-extensions": `{"parentMetadata":{"NativeExtensions":{"beads.thread_id":"1","beads.thread_id":"2"}}}`,
+		"shadowed-links":            `{"id":"pl-item","type":"issue","fields":{},"links":[{"kind":"blocks","to":{"id":"other"},"properties":{"x":1}}],"Links":[]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
@@ -291,7 +293,6 @@ func TestEventImagesValidateOriginalBytesOnlyWhenVisible(t *testing.T) {
 			}
 		})
 	}
-
 }
 
 func TestCurrentAuthorizationMasksHistoryAndVisibilityControls(t *testing.T) {
