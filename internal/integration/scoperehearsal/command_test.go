@@ -141,7 +141,20 @@ func migratedShadow(t *testing.T, maxMemberships int, configure ...func(*ontolog
 		t.Fatal(err)
 	}
 
-	spec, candidate := rehearsalSpecification(t, maxMemberships, configure...)
+	base = ontology.DefaultDocument()
+	workflow := base.Workflows["issue"]
+	workflow.Transitions = nil
+	base.Workflows["issue"] = workflow
+	base.Types["team"] = ontology.Type{Name: "Team", Workflow: "issue"}
+	base.ScopeTypes = map[string]ontology.ScopeType{"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
+	base.EdgeKinds = map[string]ontology.EdgeKind{"attachment": {Properties: map[string]ontology.Field{"primary": {Type: "boolean", Required: true}}}}
+	one := 1
+	base.ScopeRelations = map[string]ontology.ScopeRelation{"assigned": {SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"group"}, EdgeKind: "attachment", Directed: true, Membership: ontology.ScopeMembership{Active: ontology.ScopeCardinality{Min: 1, Max: &maxMemberships}, Predicates: []ontology.ScopePredicate{{Property: "primary", Equals: true, Min: 1, Max: &one}}, Overlay: ontology.ScopeOverlay{Mode: "from_predicate", Property: "primary", Equals: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "current-owner", Key: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.primary": true}, Include: []string{"target_ref"}}}}}
+	candidate := ontology.Source{Base: base}
+	for _, configureSource := range configure {
+		configureSource(&candidate)
+	}
+	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, candidate), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
 	specPath := filepath.Join(dir, "spec.json")
 	if err := os.WriteFile(specPath, testJSON(t, spec), 0600); err != nil {
 		t.Fatal(err)
@@ -171,25 +184,7 @@ func migratedShadow(t *testing.T, maxMemberships int, configure ...func(*ontolog
 	if !bytes.Equal(atRecord(shadow, commit.Revision), legacy) {
 		t.Fatal("migration changed the historical pipeline label image")
 	}
-	return shadowPath, verified, candidate
-}
-
-func rehearsalSpecification(t *testing.T, maxMemberships int, configure ...func(*ontology.Source)) (specification, ontology.Document) {
-	t.Helper()
-	base := ontology.DefaultDocument()
-	workflow := base.Workflows["issue"]
-	workflow.Transitions = nil
-	base.Workflows["issue"] = workflow
-	base.Types["team"] = ontology.Type{Name: "Team", Workflow: "issue"}
-	base.ScopeTypes = map[string]ontology.ScopeType{"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
-	base.EdgeKinds = map[string]ontology.EdgeKind{"attachment": {Properties: map[string]ontology.Field{"primary": {Type: "boolean", Required: true}}}}
-	one := 1
-	base.ScopeRelations = map[string]ontology.ScopeRelation{"assigned": {SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"group"}, EdgeKind: "attachment", Directed: true, Membership: ontology.ScopeMembership{Active: ontology.ScopeCardinality{Min: 1, Max: &maxMemberships}, Predicates: []ontology.ScopePredicate{{Property: "primary", Equals: true, Min: 1, Max: &one}}, Overlay: ontology.ScopeOverlay{Mode: "from_predicate", Property: "primary", Equals: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "current-owner", Key: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.primary": true}, Include: []string{"target_ref"}}}}}
-	candidate := ontology.Source{Base: base}
-	for _, configureSource := range configure {
-		configureSource(&candidate)
-	}
-	return specification{OntologyID: "ontology/test", Candidate: testJSON(t, candidate), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}, candidate.Base
+	return shadowPath, verified, candidate.Base
 }
 
 func TestShadowCommandPreservesOriginalAndReopensCertifiedMigration(t *testing.T) {
@@ -909,39 +904,74 @@ func TestMarkedMemberTitleEditsRefuseAmbiguousOverlayOwnership(t *testing.T) {
 	}
 }
 
-func TestRetiredSlugOfMigratedSlashID(t *testing.T) {
-	const id = "legacy/7"
+// SQLite writes the node and its slug history under an ordinary allocated ID.
+// This fixture projects just that ID as a retained slash-bearing spelling on
+// point reads. The registry supplies all slug owners and retirement intervals.
+type slashIDReadStore struct {
+	driver.Store
+	storedID string
+}
+
+const retainedSlashID = "legacy/7"
+
+func (s slashIDReadStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+	reader, err := s.Store.Read(ctx, view)
+	if err != nil {
+		return nil, err
+	}
+	return slashIDReader{Reader: reader, storedID: s.storedID}, nil
+}
+
+type slashIDReader struct {
+	driver.Reader
+	storedID string
+}
+
+func (r slashIDReader) NameReservation(ctx context.Context, spelling string) (driver.NameReservation, error) {
+	if spelling == retainedSlashID {
+		spelling = r.storedID
+	}
+	claim, err := r.Reader.(driver.NameRegistryReader).NameReservation(ctx, spelling)
+	if err == nil && claim.ID == r.storedID {
+		claim.ID = retainedSlashID
+	}
+	return claim, err
+}
+
+func (r slashIDReader) Get(ctx context.Context, refs []model.Ref) ([]driver.Record, error) {
+	if len(refs) != 1 || refs[0].ID != retainedSlashID {
+		return r.Reader.Get(ctx, refs)
+	}
+	ref := refs[0]
+	ref.ID = r.storedID
+	rows, err := r.Reader.Get(ctx, []model.Ref{ref})
+	if err != nil || len(rows) == 0 {
+		return rows, err
+	}
+	var body map[string]json.RawMessage
+	if len(rows) != 1 || rows[0].Ref.ID != r.storedID {
+		return nil, fmt.Errorf("unexpected stored node in slash ID fixture")
+	}
+	if err := json.Unmarshal(rows[0].Body, &body); err != nil {
+		return nil, err
+	}
+	var id string
+	if err := json.Unmarshal(body["id"], &id); err != nil || id != r.storedID {
+		return nil, fmt.Errorf("unexpected stored document ID in slash ID fixture")
+	}
+	rows[0].Ref.ID = retainedSlashID
+	body["id"], _ = json.Marshal(retainedSlashID)
+	rows[0].Body, err = json.Marshal(body)
+	return rows, err
+}
+
+func TestPublicRPCAndCLIRetiredSlugWithSlashIDReadFixture(t *testing.T) {
+	const id = retainedSlashID
 	const authority = "plug.example.com"
 	ctx := t.Context()
-	// Start from an older ledger whose ordinary records precede typed graph
-	// indexes. The current allocator cannot mint legacy slash-bearing IDs.
-	path := filepath.Join(t.TempDir(), "old.sqlite")
+	path, _, _ := migratedShadow(t, 1)
 	store := openSQLite(t, path)
 	defer store.Close()
-	seedLease, err := store.Lease(ctx, "legacy-seed", driver.LeaseTTL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spec, _ := rehearsalSpecification(t, 1)
-	delete(spec.Membership.Targets, "Former")
-	delete(spec.Membership.Targets, "Retired")
-	_, err = conformance.Seed(ctx, store, seedLease, driver.ChangesetHeader{}, []conformance.FixtureChange{
-		{Ref: model.RefByID(spec.OntologyID, "0"), Kind: "ontology", Op: model.OpCreate, Body: testJSON(t, ontology.Source{Base: ontology.DefaultDocument()})},
-		{Ref: model.RefByID("other", "0"), Kind: "bead", Op: model.OpCreate, Body: []byte(`{"type":"issue","id":"other","project":"Current","fields":{"title":"Other","status":"todo"}}`)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := seedLease.Release(ctx); err != nil {
-		t.Fatal(err)
-	}
-	job, err := makePlan(ctx, store, spec, map[string]time.Duration{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := commitShadow(ctx, store, job); err != nil {
-		t.Fatal(err)
-	}
 	lease, err := store.Lease(ctx, "retired-slug", driver.LeaseTTL)
 	if err != nil {
 		t.Fatal(err)
@@ -950,14 +980,29 @@ func TestRetiredSlugOfMigratedSlashID(t *testing.T) {
 	ontology := identityOntology(t, store)
 	options := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(ontology))
 	writer := pipeline.New(store, lease, options...)
+	fixture := service.New(store, lease, writer, service.WithOntology(ontology))
 	reader := model.PrincipalRef{Kind: "user", ID: "user:reader"}
+	writeMeta := func(key string) model.WriteMeta {
+		return model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat(key, 32)}
+	}
+	created, err := fixture.Create(ctx, reader, service.CreateRequest{Type: "team", Name: "Legacy", Slug: json.RawMessage(`"old-name"`)}, writeMeta("a"))
+	if err != nil || len(created.Results) != 1 {
+		t.Fatalf("create fixture node: %+v, %v", created, err)
+	}
+	storedRef := created.Results[0].Ref
+	updateSlug := func(value, key string) {
+		t.Helper()
+		if _, err := fixture.Update(ctx, reader, service.UpdateRequest{ID: storedRef, Slug: json.RawMessage(value)}, writeMeta(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	access := func(_ context.Context, by model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
 		if by.ID != reader.ID || ref.ID != id {
 			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 		}
 		return nil
 	}
-	domain := service.New(store, lease, writer, service.WithOntology(ontology), service.WithNodeReferenceAccess(authority, access))
+	domain := service.New(slashIDReadStore{Store: store, storedID: storedRef.ID}, lease, writer, service.WithOntology(ontology), service.WithNodeReferenceAccess(authority, access))
 	registry, err := rpc.NewRegistry()
 	if err != nil {
 		t.Fatal(err)
@@ -979,68 +1024,6 @@ func TestRetiredSlugOfMigratedSlashID(t *testing.T) {
 	}
 	read := rpc.WithPrincipal(ctx, reader)
 	denied := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "user", ID: "user:other"})
-	ref := model.RefByID(id, "0")
-	// Publish each retained record and spelling in one real driver transaction.
-	// Old ordinary IDs have no per-bead sentinel. The graph predicate and the
-	// complete identity lock set still fence this disposable fixture.
-	storeImage := func(op model.OpKind, old, slug string) {
-		t.Helper()
-		tx, err := store.Write(ctx, lease)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Close()
-		keys := append(driver.NodeIdentityLocks(id, old, slug), driver.GraphBlockingSentinelLock)
-		slices.SortFunc(keys, func(a, b driver.LockKey) int {
-			left, _ := driver.EncodeLockKey(a)
-			right, _ := driver.EncodeLockKey(b)
-			return strings.Compare(left, right)
-		})
-		var requests driver.LockSet
-		for _, k := range keys {
-			requests = append(requests, driver.LockRequest{Key: k, Mode: driver.LockUpdate})
-		}
-		states, err := tx.Lock(ctx, requests)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var from model.Revision
-		for _, state := range states {
-			if state.Key.Kind == driver.LockRecord && state.Key.Ref.ID == id {
-				from = state.Revision
-			}
-		}
-		head, err := tx.Head(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := driver.StageNodeIdentity(ctx, tx, id, old, slug, op == model.OpCreate); err != nil {
-			t.Fatal(err)
-		}
-		if op == model.OpDelete {
-			if err := tx.Delete(ctx, ref); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			n, err := head.Uint64()
-			if err != nil {
-				t.Fatal(err)
-			}
-			body := map[string]any{"id": id, "type": "team", "name": "Legacy", "status": "todo", "revision": n + 1, "fields": map[string]any{}, "slug": nil, "updatedAt": "2026-11-29T00:00:00Z"}
-			if slug != "" {
-				body["slug"] = slug
-			}
-			if err := tx.Put(ctx, driver.Record{Ref: ref, Kind: "bead", Body: testJSON(t, body)}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.Commit(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: reader, LockKeys: keys, Changes: []model.ChangeRecord{{Op: op, Ref: ref, FromRevision: from}}}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	var output bytes.Buffer
 	session := cli.Session{Client: c, Authority: authority, Out: &output, Err: io.Discard, JSON: true}
 	check := func(slug, destination string) {
@@ -1070,8 +1053,7 @@ func TestRetiredSlugOfMigratedSlashID(t *testing.T) {
 			}
 		}
 	}
-	storeImage(model.OpCreate, "", "old-name")
-	storeImage(model.OpPatch, "old-name", "current-name")
+	updateSlug(`"current-name"`, "b")
 	check("old-name", "plug://"+authority+"/current-name")
 	for _, value := range []string{id, "current-name"} {
 		output.Reset()
@@ -1079,10 +1061,13 @@ func TestRetiredSlugOfMigratedSlashID(t *testing.T) {
 			t.Fatalf("CLI get %s: %v, %q", value, err, output.String())
 		}
 	}
-	storeImage(model.OpPatch, "current-name", "")
+	updateSlug("null", "e")
 	check("old-name", "")
-	storeImage(model.OpPatch, "", "final-name")
-	storeImage(model.OpDelete, "final-name", "")
+	updateSlug(`"final-name"`, "f")
+	del := model.Op{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: storedRef}}
+	if _, err := fixture.Apply(ctx, reader, model.ChangeSet{Ops: []model.Op{del}}, writeMeta("8")); err != nil {
+		t.Fatal(err)
+	}
 	check("final-name", "")
 }
 
