@@ -59,6 +59,42 @@ func newFixtureWithSource(t *testing.T, id string, base ontology.Document) *fixt
 	return f
 }
 
+func TestOntologyHistoryProjectsActorCaveatsWithoutChangingAudit(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	hidden := model.RefByID("hidden-member", "0")
+	visible := model.RefByID("visible-member", "0")
+	actor := model.PrincipalRef{Kind: "agent", ID: "author", Sponsor: &model.PrincipalRef{
+		Kind: "user", ID: "sponsor", Caveats: map[string]any{"refs": []model.Ref{hidden, visible}},
+	}}
+	_, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{Principal: actor}, []conformance.FixtureChange{{
+		Ref: f.ref, Kind: "ontology", Op: model.OpPatch, Body: marshalSource(t, service.OntologySource{Base: f.base}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	granted := true
+	f.svc.cfg.AuthorizeDisclosure = func(_ context.Context, _ model.PrincipalRef, refs []model.ResourceRef) error {
+		for _, resource := range refs {
+			if !granted && resource.Ref.ID == hidden.ID {
+				return failure("forbidden", "denied")
+			}
+		}
+		return nil
+	}
+	for _, allow := range []bool{true, false, true} {
+		granted = allow
+		page, err := f.svc.History(ctx, caller, "", model.Natural64(1), 1)
+		if err != nil || len(page.Revisions) != 1 {
+			t.Fatalf("history after grant change: %+v, %v", page, err)
+		}
+		raw, err := json.Marshal(page.Revisions[0].Principal)
+		if err != nil || strings.Contains(string(raw), hidden.ID) != allow || !strings.Contains(string(raw), visible.ID) {
+			t.Fatalf("projected actor: %s, %v", raw, err)
+		}
+	}
+}
+
 func marshalSource(t *testing.T, source service.OntologySource) []byte {
 	t.Helper()
 	raw, err := service.MarshalOntologySource(source)

@@ -36,6 +36,9 @@ type OntologyRefresher interface {
 }
 
 type Config struct {
+	// AuthorizeCaller checks principal eligibility on a marked host with no
+	// resource policy. Such a host can admit an unrestricted caller directly.
+	AuthorizeCaller func(model.PrincipalRef) error
 	// ScopeAdmission authenticates the installed import when resolving migrated member contexts.
 	ScopeAdmission SourceAdmission
 	ResolveScope   func(context.Context, model.PrincipalRef, driver.Reader, model.ScopeSelector) (string, error)

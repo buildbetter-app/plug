@@ -66,6 +66,21 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 	if err := result.Bead.projectNodeRelations(read); err != nil {
 		return GetResult{}, err
 	}
+	if MarkedNodeRequest(ctx) {
+		access := read.actorRead(result.Bead.Project)
+		for i := range result.Comments {
+			result.Comments[i].Principal, _, err = result.Comments[i].Principal.ProjectNodeRefs(access)
+			if err != nil {
+				return GetResult{}, err
+			}
+		}
+		if lease := result.Lease; lease != nil {
+			lease.Principal, _, err = lease.Principal.ProjectNodeRefs(access)
+			if err != nil {
+				return GetResult{}, err
+			}
+		}
+	}
 	return result, nil
 }
 
@@ -171,7 +186,7 @@ func (s *Service) get(ctx context.Context, by model.PrincipalRef, req GetRequest
 				if req.AsOf != nil {
 					return GetResult{}, failure("invalid_params", "workflow items have no historical asOf view")
 				}
-				return s.workflowGetResult(item)
+				return s.workflowGetResult(ctx, by, item)
 			}
 			var typed *model.Error
 			if !errors.As(err, &typed) || typed.Data.Code != "not_found" {
@@ -780,12 +795,38 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 	return readyCombinedSnapshot{durable: durable, durableKeys: keys, workflow: provider, asOf: AsOf{Revision: *view.At, Incarnation: view.Incarnation}, now: now}, nil
 }
 
+// A workflow run is a provider identity with its own point permission. The
+// provider has already supplied the item's run from its checkpoint. Check its
+// disclosure directly, since runs have no ordinary node registry reservation.
+func workflowRunProjection(ctx context.Context, read func(context.Context, model.Ref) (bool, error)) func(string) (string, error) {
+	seen := map[string]string{}
+	return func(id string) (string, error) {
+		if read == nil || id == "" {
+			return id, nil
+		}
+		if visible, ok := seen[id]; ok {
+			return visible, nil
+		}
+		allowed, err := read(ctx, model.RefByID(id, "0"))
+		if err != nil {
+			return "", err
+		}
+		visible := ""
+		if allowed {
+			visible = id
+		}
+		seen[id] = visible
+		return visible, nil
+	}
+}
+
 func (req ReadyRequest) filterReadyWorkflowItems(ctx context.Context, items []workflowplugin.ItemView, parents map[string]bool, read func(context.Context, model.Ref) (bool, error)) ([]workflowplugin.ItemView, error) {
 	filter := req.Filter
 	if filter == nil && read == nil {
 		return items, nil
 	}
 	filtered := make([]workflowplugin.ItemView, 0, len(items))
+	visibleRun := workflowRunProjection(ctx, read)
 	for _, item := range filterSelectionWorkflowItems(items, filter) {
 		if read != nil {
 			allowed, err := read(ctx, model.RefByID(item.ID, "0"))
@@ -808,6 +849,11 @@ func (req ReadyRequest) filterReadyWorkflowItems(ctx context.Context, items []wo
 				continue
 			}
 		}
+		run, err := visibleRun(item.RunID)
+		if err != nil {
+			return nil, err
+		}
+		item.RunID = run
 		filtered = append(filtered, item)
 	}
 	return filtered, nil
@@ -1253,7 +1299,19 @@ func refID(ref *model.Ref) string {
 	return ref.ID
 }
 
-func (s *Service) workflowGetResult(item workflowplugin.ItemView) (GetResult, error) {
+func (s *Service) workflowGetResult(ctx context.Context, by model.PrincipalRef, item workflowplugin.ItemView) (GetResult, error) {
+	if MarkedNodeRequest(ctx) && item.RunID != "" {
+		current, err := s.reader(ctx, by, nil)
+		if err != nil {
+			return GetResult{}, err
+		}
+		defer current.Close()
+		run, err := workflowRunProjection(ctx, s.nodeReportAccess(ctx, by, current))(item.RunID)
+		if err != nil {
+			return GetResult{}, err
+		}
+		item.RunID = run
+	}
 	result := GetResult{Bead: workflowBead(item), Comments: []Comment{}}
 	if item.Claim != nil {
 		result.Lease = &Lease{Principal: item.Claim.Principal, Agent: item.Claim.Agent, ExpiresAt: item.Claim.ExpiresAt, TTL: workflowplugin.ClaimTTL, Epoch: item.Claim.Generation}

@@ -25,17 +25,27 @@ type NodeAuthorization struct {
 }
 
 func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, event model.DurableEvent) (core.Visibility, error) {
+	// The event policy receives mutable details. Keep the committed identities
+	// it will disclose so the final point check uses the original pins.
+	var noticeIDs []string
+	if event.Type == model.EventDependencyConditionUnmet {
+		details := event.Details
+		if details == nil {
+			return core.Visibility{}, core.ErrNoticeUnavailable
+		}
+		noticeIDs = []string{details.Dependent.Ref.ID, details.BlockerAfter.Ref.ID, details.Ontology.Ref.ID}
+		if details.Ontology.Project != nil {
+			noticeIDs = append(noticeIDs, details.Ontology.Project.ID)
+		}
+	}
 	visible, err := a.Policy.Read(ctx, by, event)
 	if err != nil || !visible.Readable && !visible.PreviouslyVisible {
 		return visible, err
 	}
 	owner, bead := strings.CutPrefix(event.Resource, "bead/")
 	edge := core.IsStandaloneEdge(event)
-	if !bead && !edge {
-		if a.Restricted == nil || a.Restricted() {
-			return core.Visibility{}, nil
-		}
-		return visible, nil
+	if !bead && !edge && (a.Restricted == nil || a.Restricted()) {
+		return core.Visibility{}, nil
 	}
 	current, err := a.openCurrent(ctx)
 	if err != nil {
@@ -62,11 +72,30 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 	// The independent policy may request a visibility-lost marker. Its
 	// resource name is also a disclosure and must pass the current point check.
 	if !visible.Readable {
-		if edge {
+		if edge || len(noticeIDs) != 0 {
 			return core.Visibility{}, nil
 		}
 		return visible, nil
 	}
+	readRef := func(ref model.Ref) (bool, error) { return read(ref.ID) }
+	// ProjectEvent applies these decisions to the original committed actor.
+	// A policy may edit its detached event or return its own narrower set.
+	// Neither can add an ID or re-expose one removed at enqueue.
+	actorRefs := map[string]bool{}
+	_, _, err = event.Principal.ProjectNodeRefs(func(ref model.Ref) (bool, error) {
+		if visible.ActorRefs != nil && !visible.ActorRefs[ref.ID] {
+			return false, nil
+		}
+		allowed, err := readRef(ref)
+		if allowed {
+			actorRefs[ref.ID] = true
+		}
+		return allowed, err
+	})
+	if err != nil {
+		return core.Visibility{}, err
+	}
+	visible.ActorRefs = actorRefs
 	if edge {
 		// The relation's properties, provenance and changed paths are one
 		// disclosure. The reader also requires the full event-policy images.
@@ -85,15 +114,24 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 		}
 		return visible, nil
 	}
-	if event.Details != nil {
-		// Bind both notice endpoints to this decision, even when the earlier
-		// individual resource checks observed a different policy snapshot.
-		if allowed, err := read(event.Details.BlockerAfter.Ref.ID); err != nil || !allowed {
+	// The earlier per-resource checks can observe different revisions. All
+	// notice pins must also be readable together on this delivery's reader.
+	for _, id := range noticeIDs {
+		if allowed, err := read(id); err != nil || !allowed {
 			return core.Visibility{}, err
 		}
 	}
+	kind, _, _ := strings.Cut(event.Resource, "/")
 	for _, side := range []*map[string]any{&visible.Before, &visible.After} {
-		masked, changed, err := projectNodeRelations(*side, read)
+		if bead {
+			masked, changed, err := projectNodeRelations(*side, read)
+			if err != nil {
+				return core.Visibility{}, err
+			}
+			*side = masked
+			visible.Redacted = visible.Redacted || changed
+		}
+		masked, changed, err := model.ProjectRecordActors(*side, kind, readRef)
 		if err != nil {
 			return core.Visibility{}, err
 		}
@@ -105,7 +143,7 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 
 func (a NodeAuthorization) ReadResource(ctx context.Context, by model.PrincipalRef, resource model.AuditResource) (core.ResourceVisibility, error) {
 	visible, err := a.Policy.ReadResource(ctx, by, resource)
-	if err != nil || !visible.Readable || visible.Redacted || resource.Kind != "bead" {
+	if err != nil || !visible.Readable || visible.Redacted {
 		return visible, err
 	}
 	current, err := a.openCurrent(ctx)

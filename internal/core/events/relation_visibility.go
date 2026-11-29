@@ -23,6 +23,13 @@ func IsStandaloneEdge(event model.DurableEvent) bool {
 func ProjectEvent(original model.DurableEvent, visibility Visibility) (model.DurableEvent, error) {
 	event := original
 	event.Before, event.After = visibility.Before, visibility.After
+	if visibility.ActorRefs != nil {
+		actor, _, err := event.Principal.ProjectNodeRefs(func(ref model.Ref) (bool, error) { return visibility.ActorRefs[ref.ID], nil })
+		if err != nil {
+			return model.DurableEvent{}, err
+		}
+		event.Principal = actor
+	}
 	event, err := cloneDurable(event)
 	if err != nil {
 		return model.DurableEvent{}, fmt.Errorf("invalid authorized event: %w", err)

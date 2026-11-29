@@ -314,6 +314,7 @@ internal/core/model/precondition.go
 internal/core/model/prefix.go
 internal/core/model/prefix_test.go
 internal/core/model/principal.go
+internal/core/model/principal_projection.go
 internal/core/model/ref.go
 internal/core/model/response.go
 internal/core/model/runtime.go
@@ -2132,6 +2133,7 @@ internal/integration/scoperehearsal/identity.go
 internal/integration/scoperehearsal/imported_test.go
 internal/integration/scoperehearsal/ontology_access_test.go
 internal/integration/scoperehearsal/prepare.go
+internal/integration/scoperehearsal/public_list_access_test.go
 internal/integration/scoperehearsal/publish.go
 internal/integration/scoperehearsal/report_access_test.go
 internal/integration/scoperehearsal/scope_authority_test.go

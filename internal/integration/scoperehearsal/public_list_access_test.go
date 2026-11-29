@@ -30,6 +30,7 @@ type pointListEndpoints struct{ parent, public, private string }
 
 type pointListBead struct {
 	ID, Type, Kind string
+	WorkflowRunID  *string
 	Parent         json.RawMessage
 	Links          []workflow.RelationView
 }
@@ -81,6 +82,7 @@ func TestMarkedPublicListsHonorPointAccess(t *testing.T) {
 	historicalInstant := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 	ordinary := pointListEndpoints{"list-parent", "list-public-endpoint", "list-private-endpoint"}
 	var providerReady, providerGates pointListIDs
+	var readyRun, gateRun string
 	var providerEndpoints, gateEndpoints pointListEndpoints
 	var historical model.Revision
 	path, proof, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
@@ -132,7 +134,7 @@ func TestMarkedPublicListsHonorPointAccess(t *testing.T) {
 		})
 		providerEndpoints = pointListEndpoints{endpoints[0].ID, endpoints[1].ID, endpoints[2].ID}
 		providerMembers := len(endpoints)
-		seedCandidates := func(key int, typ, relation string, ends pointListEndpoints) pointListIDs {
+		seedCandidates := func(key int, typ, relation string, ends pointListEndpoints) (pointListIDs, string) {
 			entries := []workflow.ChecklistItem{
 				{Label: "denied", Title: "Initially denied candidate", Type: typ, Fields: map[string]any{"priority": 0}},
 				{Label: "visible", Title: "Visible candidate", Type: typ, Fields: map[string]any{"priority": 1}},
@@ -150,11 +152,11 @@ func TestMarkedPublicListsHonorPointAccess(t *testing.T) {
 			}
 			items := invoke(key, typ+"-candidates", entries)
 			providerMembers += len(items)
-			return pointListIDs{items[0].ID, items[1].ID, items[2].ID}
+			return pointListIDs{items[0].ID, items[1].ID, items[2].ID}, items[1].RunID
 		}
-		providerReady = seedCandidates(23, "issue", "related", providerEndpoints)
+		providerReady, readyRun = seedCandidates(23, "issue", "related", providerEndpoints)
 		gateEndpoints = pointListEndpoints{providerEndpoints.parent, ordinary.public, ordinary.private}
-		providerGates = seedCandidates(24, ontology.GateType, "blocks", gateEndpoints)
+		providerGates, gateRun = seedCandidates(24, ontology.GateType, "blocks", gateEndpoints)
 		return len(ids) + providerMembers, 2
 	}, func(source *ontology.Source) {
 		gate := source.Base.Types["issue"]
@@ -290,6 +292,58 @@ func TestMarkedPublicListsHonorPointAccess(t *testing.T) {
 	}
 	revokeEndpoints := func(endpoints pointListEndpoints) {
 		denied[endpoints.parent], denied[endpoints.public] = true, true
+	}
+
+	// Only the run's point grant changes. Its readable item remains available
+	// through each public projection, including the nested bead in a blocked row.
+	for _, tc := range []struct {
+		method string
+		run    string
+		item   string
+		params map[string]any
+	}{
+		{"bead.get", readyRun, providerReady.tail, map[string]any{"id": model.NodeRefByID(providerReady.tail)}},
+		{"bead.ready", readyRun, providerReady.visible, selection(providerReady)},
+		{"bead.blocked", gateRun, providerGates.visible, map[string]any{"filter": map[string]any{"resources": []model.NodeRef{model.NodeRefByID(providerGates.visible)}}}},
+		{"gate.list", gateRun, providerGates.visible, map[string]any{"limit": 1}},
+	} {
+		t.Run("RunVisibility/"+tc.method, func(t *testing.T) {
+			clear(denied)
+			denied[providerReady.denied], denied[providerGates.denied] = true, true
+			if tc.run == "" {
+				t.Fatal("seeded provider item has no run")
+			}
+			for _, visible := range []bool{true, false, true} {
+				denied[tc.run] = !visible
+				reply, err := scoped.Call(caller, tc.method, tc.params, "")
+				var result struct {
+					pointListPage
+					Bead pointListBead
+				}
+				if err != nil || json.Unmarshal(reply.JSON, &result) != nil {
+					t.Fatalf("%s: %s (%v)", tc.method, reply.JSON, err)
+				}
+				bead := result.Bead
+				if tc.method != "bead.get" {
+					if len(result.Items) != 1 {
+						t.Fatalf("%s returned %d items, want one", tc.method, len(result.Items))
+					}
+					bead = result.Items[0].pointListBead
+					if tc.method == "bead.blocked" {
+						bead = result.Items[0].Bead
+					}
+				}
+				if bead.ID != tc.item {
+					t.Fatalf("expected readable item %q in %s", tc.item, reply.JSON)
+				}
+				if visible && (bead.WorkflowRunID == nil || *bead.WorkflowRunID != tc.run) {
+					t.Fatalf("%s omitted readable run %q: %s", tc.method, tc.run, reply.JSON)
+				}
+				if !visible && (bead.WorkflowRunID != nil || bytes.Contains(reply.JSON, []byte(tc.run))) {
+					t.Fatalf("%s disclosed denied run %q: %s", tc.method, tc.run, reply.JSON)
+				}
+			}
+		})
 	}
 
 	t.Run("Ready/Provider", func(t *testing.T) {

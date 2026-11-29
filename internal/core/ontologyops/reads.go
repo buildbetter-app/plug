@@ -275,6 +275,19 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, project st
 		return HistoryResult{}, failure("cursor_invalid", "after is beyond the stored history")
 	}
 	result := HistoryResult{Revisions: []model.Changeset{}}
+	disclosed := []model.ResourceRef{{Kind: "ontology", Ref: src.guard.Ref}}
+	actorRef := func(ref model.Ref) (bool, error) {
+		resource := model.ResourceRef{Kind: "bead", Ref: ref}
+		err := s.authorizeDisclosure(ctx, by, []model.ResourceRef{resource})
+		if isCode(err, "not_found") {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		disclosed = append(disclosed, resource)
+		return true, nil
+	}
 	cursor := &driver.Cursor{Incarnation: r.Snapshot().Incarnation, Revision: after, Method: "changesets"}
 	authorizedVersions := map[string]bool{src.guard.Revision.String(): true}
 	for len(result.Revisions) < limit {
@@ -310,6 +323,10 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, project st
 					// Allocation fields describe the whole changeset and can
 					// identify nodes or their scopes outside this projection.
 					entry.Allocations, entry.ProviderAllocation, entry.AllocationReceiptDigest = nil, nil, ""
+					entry.Principal, _, err = entry.Principal.ProjectNodeRefs(actorRef)
+					if err != nil {
+						return HistoryResult{}, err
+					}
 				}
 				if entry.Chain == nil {
 					entry.Chain = []string{}
@@ -326,7 +343,7 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, project st
 		}
 	}
 	if len(result.Revisions) != 0 {
-		if err := s.authorizeDisclosure(ctx, by, []model.ResourceRef{{Kind: "ontology", Ref: src.guard.Ref}}); err != nil {
+		if err := s.authorizeDisclosure(ctx, by, disclosed); err != nil {
 			return HistoryResult{}, err
 		}
 	}

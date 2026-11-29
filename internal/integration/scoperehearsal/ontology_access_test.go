@@ -157,6 +157,65 @@ func TestComposedMarkedOntologyUsesCurrentPointPermission(t *testing.T) {
 	}
 }
 
+// A dedicated ontology policy can authorize the source without supplying a
+// point authorizer. All marked report bindings must use the host's fallback.
+func TestMarkedViewsAndOntologyHistoryRequireAvailablePointAuthority(t *testing.T) {
+	ctx := t.Context()
+	path, _, base := migratedShadow(t, 1)
+	source := model.RefByID("ontology/test", "0")
+	caller := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "user", ID: "reader"})
+	queries := []struct {
+		name, method, expected string
+		params                 map[string]any
+	}{
+		{"inline page", "view.run", "task-1", map[string]any{
+			"asOf": map[string]any{"revision": 2}, "definition": map[string]any{"filter": map[string]any{"types": []string{"issue"}}},
+		}},
+		{"grouped count", "view.run", `"count":1`, map[string]any{
+			"asOf": map[string]any{"revision": 2}, "definition": map[string]any{
+				"filter": map[string]any{"query": "project=Current", "types": []string{"issue"}}, "fields": []string{}, "groupBy": []string{"type"},
+			},
+		}},
+		{"protected source", "ontology.history", source.ID, map[string]any{"after": 0, "limit": 1}},
+		{"ontology plan", "ontology.plan", "task-1", map[string]any{"project": "", "document": base}},
+	}
+	for _, mode := range []string{"unrestricted", "ontology policy only"} {
+		t.Run(mode, func(t *testing.T) {
+			config := composition.Config{
+				Driver: "sqlite", DSN: path, Project: "Current",
+				Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(source)},
+			}
+			if mode == "ontology policy only" {
+				config.Ontology.AuthorizeRead = func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil }
+			}
+			host, err := composition.Open(ctx, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer host.Close(context.Background())
+			for _, query := range queries {
+				t.Run(query.name, func(t *testing.T) {
+					result, refusal := dispatchOntologyRead(t, host, caller, query.method, query.params)
+					if mode == "unrestricted" {
+						if refusal != nil || !bytes.Contains(result, []byte(query.expected)) {
+							t.Fatalf("expected visible %s, got %s (%+v)", query.name, result, refusal)
+						}
+						scoped := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "agent", ID: "scoped"})
+						result, refusal = dispatchOntologyRead(t, host, scoped, query.method, query.params)
+						if len(result) != 0 || refusal == nil || refusal.Data.Code != "authz_not_installed" {
+							t.Fatalf("scoped principal without a policy returned %s (%+v)", result, refusal)
+						}
+						return
+					}
+					if len(result) != 0 || refusal == nil || refusal.Data.Code != "authz_unavailable" || len(refusal.Data.Details) != 0 {
+						t.Fatalf("missing point authority returned %s (%+v)", result, refusal)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestComposedUnmarkedOntologyPreservesLegacyReadPolicy(t *testing.T) {
 	ctx := t.Context()
 	path := t.TempDir() + "/legacy.sqlite"

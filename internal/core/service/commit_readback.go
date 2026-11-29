@@ -84,6 +84,22 @@ func (s *Service) projectCommitResult(ctx context.Context, by model.PrincipalRef
 		if !s.readCommitMemory(ctx, by, current, rows[0], result) {
 			return model.OpResult{}, false, false
 		}
+		if len(result.Record) != 0 {
+			var image map[string]json.RawMessage
+			if json.Unmarshal(result.Record, &image) != nil {
+				result.Record = nil
+				return result, true, false
+			}
+			changed, err := projectCommitActors(image, kind, canReadNode)
+			if err != nil {
+				result.Record = nil
+				return result, true, false
+			}
+			if changed {
+				result.Record, _ = json.Marshal(image)
+				return result, true, false
+			}
+		}
 	case "edge":
 		readEdge := func(raw []byte) bool {
 			edge, err := recordimage.DecodeEdge(raw)
@@ -97,11 +113,11 @@ func (s *Service) projectCommitResult(ctx context.Context, by model.PrincipalRef
 		if memoryWrite || !canReadNode(ref) {
 			return model.OpResult{}, false, false
 		}
-		if d := result.PrefixDecision; d != nil && d.Parent != "" && !canReadNode(model.RefByID(d.Parent, "0")) {
-			// A parent-counter ID embeds the parent even without the decision.
-			return model.OpResult{}, false, false
-		}
 		projected, complete := projectCommitBead(result, canReadNode)
+		if d := projected.PrefixDecision; d != nil && d.Parent != "" && !canReadNode(model.RefByID(d.Parent, "0")) {
+			projected.PrefixDecision = nil
+			complete = false
+		}
 		return projected, true, complete
 	default:
 		// Protected rows (for example ontology and instance config) have no
@@ -142,7 +158,10 @@ func projectCommitBead(result model.OpResult, canRead func(model.Ref) bool) (mod
 			result.Record, complete = nil, false
 		} else {
 			parentVisible, linksVisible = projectCommitRelations(image, result.Ref.ID, canRead)
-			if !parentVisible || !linksVisible {
+			actorsChanged, err := projectCommitActors(image, "bead", canRead)
+			if err != nil {
+				result.Record, complete = nil, false
+			} else if actorsChanged || !parentVisible || !linksVisible {
 				// This map owns its raw fields and contains JSON values only.
 				result.Record, _ = json.Marshal(image)
 				complete = false
@@ -173,6 +192,32 @@ func projectCommitBead(result model.OpResult, canRead func(model.Ref) bool) (mod
 	}
 	result.SetBy = setBy
 	return result, complete
+}
+
+// Decode only actor-bearing members. Unrelated fields retain their raw JSON
+// representation in the returned record, including arbitrary-precision values.
+func projectCommitActors(image map[string]json.RawMessage, kind string, read func(model.Ref) bool) (bool, error) {
+	actors := map[string]any{}
+	for _, key := range []string{"createdBy", "comments", "lease", "sourceOverlay"} {
+		if raw, found := image[key]; found {
+			value, err := decodeJSONValue(raw)
+			if err != nil {
+				return false, err
+			}
+			actors[key] = value
+		}
+	}
+	projected, changed, err := model.ProjectRecordActors(actors, kind, func(ref model.Ref) (bool, error) { return read(ref), nil })
+	if err != nil || !changed {
+		return false, err
+	}
+	for key, value := range projected {
+		image[key], err = json.Marshal(value)
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func projectCommitRelations(image map[string]json.RawMessage, owner string, canRead func(model.Ref) bool) (parentVisible, linksVisible bool) {

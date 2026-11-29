@@ -123,6 +123,9 @@ func PinnedDirectBlockers(locate service.OntologySourceLocator, store ReadStore)
 const DirectBlockerExplainLimit = 100
 
 type Config struct {
+	// AuthorizeCaller checks principal eligibility on a marked host with no
+	// resource policy. Such a host can admit an unrestricted caller directly.
+	AuthorizeCaller    func(model.PrincipalRef) error
 	AuthorizeRead      AuthorizeRead
 	AuthorizeReadBatch AuthorizeReadBatch
 	Views              ViewReader

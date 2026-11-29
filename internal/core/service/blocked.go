@@ -138,6 +138,7 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		}
 	}
 	items := []BlockedBead{}
+	visibleRun := workflowRunProjection(ctx, s.nodeReportAccess(ctx, by, r))
 	for _, id := range sortedIDs(graph) {
 		row := graph[id]
 		_, isWorkflow := workflow[id]
@@ -161,6 +162,10 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		}
 		if bead.Parent != "" && !visible[bead.Parent] {
 			bead.Parent, bead.ParentHidden = "", true
+		}
+		bead.WorkflowRunID, err = visibleRun(bead.WorkflowRunID)
+		if err != nil {
+			return BlockedPage{}, err
 		}
 		item := BlockedBead{Bead: bead, BlockedBy: []model.Ref{}, BlockedByCount: len(reasons[id])}
 		for _, reason := range reasons[id] {

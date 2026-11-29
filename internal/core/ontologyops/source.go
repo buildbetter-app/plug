@@ -66,6 +66,9 @@ func (s *Service) admit(ctx context.Context, by model.PrincipalRef) error {
 	case <-s.lease.Lost():
 		return failure("busy", "active storage lease was lost")
 	default:
+		if s.cfg.AuthorizeCaller != nil {
+			return s.cfg.AuthorizeCaller(by)
+		}
 		return nil
 	}
 }

@@ -531,3 +531,72 @@ func TestStorageReadersCloseOnSuccessAndFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkedEventActorRefsAtListAndDelivery(t *testing.T) {
+	f := newFixture(t)
+	actor := model.PrincipalRef{Kind: "agent", ID: "writer", Caveats: map[string]any{
+		"refs": []model.Ref{auditRef("visible"), auditRef("revoked")},
+	}, Sponsor: &model.PrincipalRef{Kind: "user", ID: "sponsor", Caveats: map[string]any{
+		"scopes": []model.Ref{auditRef("revoked")}, "actions": []string{"read"},
+	}}}
+	body, err := json.Marshal(map[string]any{
+		"createdBy": actor, "lease": map[string]any{"principal": actor},
+		"comments": []any{map[string]any{"body": "comment", "principal": actor}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []model.OpKind{model.OpCreate, model.OpPatch} {
+		_, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{Principal: actor}, []conformance.FixtureChange{
+			{Ref: auditRef("owner"), Kind: "bead", Op: op, Body: body, ChangedPaths: []string{"/comments"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	denied := ""
+	point := NodeAuthorization{Store: f.store, Policy: core.AllowAll{}, ReadNode: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+		if ref.ID == denied {
+			return &model.Error{Data: model.ErrorData{Code: "not_found"}}
+		}
+		return nil
+	}}
+	req := request()
+	req.Filter = core.Filter{Types: []string{string(model.EventBeadUpdated)}}
+	list := func() model.DurableEvent {
+		t.Helper()
+		page, err := f.service.List(f.ctx, req)
+		if err != nil || len(page.Events) != 1 || page.Events[0].Durable == nil {
+			t.Fatalf("read actor event: %+v %v", page, err)
+		}
+		return *page.Events[0].Durable
+	}
+	f.reader.Authorization = point
+	queued := list()
+	denied = "revoked"
+	listed := list()
+	decision, err := point.Read(f.ctx, req.Principal, queued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered, err := core.ProjectEvent(queued, decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []model.DurableEvent{listed, delivered} {
+		raw, err := json.Marshal(event)
+		// The top-level actor and three actors on each side have the same
+		// two caveats, including the independently filtered sponsor.
+		if err != nil || strings.Contains(string(raw), "revoked") || strings.Count(string(raw), `"id":"visible"`) != 7 ||
+			strings.Count(string(raw), `"scopes":[]`) != 7 || strings.Count(string(raw), `"actions":["read"]`) != 7 {
+			t.Fatalf("unexpected actor projection: %s %v", raw, err)
+		}
+	}
+	f.reader.Authorization = core.AllowAll{}
+	full := list()
+	queuedBytes, err := json.Marshal(queued)
+	fullBytes, fullErr := json.Marshal(full)
+	if err != nil || fullErr != nil || string(queuedBytes) != string(fullBytes) || !strings.Contains(string(fullBytes), "revoked") {
+		t.Fatal("delivery projection modified the queued or committed event")
+	}
+}

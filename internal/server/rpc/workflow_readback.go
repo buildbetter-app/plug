@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -80,7 +81,24 @@ func projectWorkflowReadback(result any, read func(model.Ref) bool) any {
 		return allowed
 	}
 	readRef := func(ref model.Ref) bool { return ref.IsID() && ref.Branch.IsZero() && readID(ref.ID) }
-	projectItem := func(item workflowplugin.ItemView) workflowReadbackItem {
+	actorRead := func(ref model.Ref) (bool, error) { return readRef(ref), nil }
+	projectItem := func(item workflowplugin.ItemView) (*workflowReadbackItem, error) {
+		if item.Claim != nil {
+			claim := *item.Claim
+			actor, _, err := claim.Principal.ProjectNodeRefs(actorRead)
+			if err != nil {
+				return nil, err
+			}
+			claim.Principal, item.Claim = actor, &claim
+		}
+		item.Comments = slices.Clone(item.Comments)
+		for i, comment := range item.Comments {
+			actor, _, err := comment.Principal.ProjectNodeRefs(actorRead)
+			if err != nil {
+				return nil, err
+			}
+			item.Comments[i].Principal = actor
+		}
 		if item.Parent != nil && !readRef(*item.Parent) {
 			item.Parent = nil
 		}
@@ -93,7 +111,7 @@ func projectWorkflowReadback(result any, read func(model.Ref) bool) any {
 		item.Links = links
 		// These aggregates derive from the full graph, including hidden edges.
 		item.ChildCounter, item.Blocked = 0, false
-		return workflowReadbackItem{ItemView: item}
+		return &workflowReadbackItem{ItemView: item}, nil
 	}
 	readRun := func(run *workflowplugin.RunView, item workflowplugin.ItemView) bool {
 		return run != nil && run.ID == item.RunID && readID(run.ID)
@@ -105,14 +123,17 @@ func projectWorkflowReadback(result any, read func(model.Ref) bool) any {
 			if !readID(item.ID) {
 				continue
 			}
-			projected := projectItem(item)
+			projected, err := projectItem(item)
+			if err != nil {
+				return nil
+			}
 			if readRun(v.Run, item) {
 				out.Run = v.Run
 				projected.RunID = &item.RunID
 			} else if v.Plane == "permanent" {
 				projected.RunID = &item.RunID
 			}
-			out.Items = append(out.Items, projected)
+			out.Items = append(out.Items, *projected)
 		}
 		return out
 	case workflowplugin.PromoteResult:
@@ -128,12 +149,15 @@ func projectWorkflowReadback(result any, read func(model.Ref) bool) any {
 	case workflowplugin.DemoteResult:
 		out := workflowDemoteReadback{}
 		if readID(v.Item.ID) {
-			item := projectItem(v.Item)
+			item, err := projectItem(v.Item)
+			if err != nil {
+				return nil
+			}
 			if readRun(&v.Run, v.Item) {
 				out.Run = &v.Run
 				item.RunID = &v.Item.RunID
 			}
-			out.Item = &item
+			out.Item = item
 		}
 		return out
 	}

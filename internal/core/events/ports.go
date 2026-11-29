@@ -81,6 +81,9 @@ type ReadMaterializer interface {
 }
 
 type Visibility struct {
+	// A non-nil ActorRefs permits only these IDs in the committed actor's
+	// node-valued caveats. Policies can narrow this set at delivery.
+	ActorRefs         map[string]bool
 	Readable          bool
 	PreviouslyVisible bool
 	Redacted          bool

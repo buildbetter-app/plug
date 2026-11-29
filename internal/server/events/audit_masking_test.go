@@ -145,6 +145,112 @@ func TestPersistedNoticeAuthorizationUnavailableRefusesPageAndCheckpoint(t *test
 	}
 }
 
+func TestMarkedConditionNoticeRequiresCurrentPointAccessToProtectedPins(t *testing.T) {
+	f, _ := auditImages(t)
+	policy := &auditAuthorization{store: f.store}
+	for _, method := range []string{"event.list", "event.subscribe"} {
+		t.Run(method, func(t *testing.T) {
+			page := f.service.List
+			if method == "event.subscribe" {
+				page = f.service.Poll
+			}
+			req := auditRequest(t, f, method)
+			f.reader.Authorization = policy // Unmarked hosts use the event policy alone.
+			legacy, err := page(f.ctx, req)
+			if err != nil || !reflect.DeepEqual(eventOrdinals(legacy.Events), []string{"2:0", "2:1", "2:2", "2:3"}) {
+				t.Fatalf("unmarked notices: %+v %v", legacy, err)
+			}
+			var pin string
+			var refusal error
+			f.reader.Authorization = NodeAuthorization{Store: f.store, Policy: policy, ReadNode: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+				if ref.ID == pin {
+					return refusal
+				}
+				return nil
+			}}
+			granted, err := page(f.ctx, req)
+			if err != nil || !reflect.DeepEqual(granted, legacy) {
+				t.Fatalf("full point grants changed the page: %+v %v", granted, err)
+			}
+			for _, pinID := range []string{"pl-ontology", "pl-project"} {
+				pin = pinID
+				for _, code := range []model.ErrorCode{"forbidden", "not_found"} {
+					refusal = &model.Error{Data: model.ErrorData{Code: code}}
+					masked, err := page(f.ctx, req)
+					ordinary := []model.Event{legacy.Events[0], legacy.Events[3]}
+					if err != nil || masked.Cursor != legacy.Cursor || !reflect.DeepEqual(masked.Events, ordinary) {
+						t.Fatalf("%s %s left notice details or changed ordinary events: %+v %v", pin, code, masked, err)
+					}
+				}
+				refusal = &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
+				failed, err := page(f.ctx, req)
+				if !errors.Is(err, refusal) || len(failed.Events) != 0 || failed.Cursor != "" {
+					t.Fatalf("unavailable %s authority published a partial page: %+v %v", pin, failed, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMarkedConditionNoticeRechecksAllPinsOnOneReader(t *testing.T) {
+	f, set := auditImages(t)
+	notice, err := f.reader.Materializer.Materialize(f.ctx, set, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := request().Principal
+	for _, project := range []bool{true, false} {
+		details := *notice.Details
+		if !project {
+			details.Ontology.Project = nil
+		}
+		notice.Details = &details
+		ids := []string{details.Dependent.Ref.ID, details.BlockerAfter.Ref.ID, details.Ontology.Ref.ID}
+		if project {
+			ids = append(ids, details.Ontology.Project.ID)
+		}
+		// A queued notice may have passed every preliminary current-resource
+		// check. Revoke one grant before the joint delivery decision.
+		for _, revoked := range append([]string{""}, ids...) {
+			var checked []string
+			var pinned driver.Reader
+			var deny string
+			point := NodeAuthorization{Store: f.store, Policy: core.AllowAll{}, ReadNode: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+				if pinned != nil && current != pinned || current.Snapshot().At == nil || caller.ID != by.ID {
+					t.Fatalf("point checks used different principals or snapshots: %s %+v", caller.ID, current.Snapshot())
+				}
+				pinned = current
+				checked = append(checked, ref.ID)
+				if ref.ID == deny {
+					return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+				}
+				return nil
+			}}
+			desc := set.Events[1]
+			desc.Details = &details
+			resources, err := desc.RequiredResources()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, resource := range resources {
+				pinned, checked = nil, nil
+				visible, err := point.ReadResource(f.ctx, by, resource)
+				if err != nil || !visible.Readable || !reflect.DeepEqual(checked, []string{resource.Ref.ID}) {
+					t.Fatalf("resource %s omitted its point decision: %+v %v %v", resource.Kind, visible, checked, err)
+				}
+			}
+			pinned, checked, deny = nil, nil, revoked
+			result, err := point.Read(f.ctx, by, notice)
+			if err != nil || result.Readable != (revoked == "") || result.PreviouslyVisible {
+				t.Fatalf("joint notice with revoked %q: %+v %v", revoked, result, err)
+			}
+			if revoked == "" && !reflect.DeepEqual(checked, ids) {
+				t.Fatalf("joint decision checked %v, want %v", checked, ids)
+			}
+		}
+	}
+}
+
 func TestMissingPersistedNoticePinsSuppressWithoutSkippingOrdinaryEvents(t *testing.T) {
 	plan := auditPlan("2")
 	plan[1].Details.Ontology.Ref = auditRef("pl-unavailable")

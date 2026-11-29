@@ -210,6 +210,12 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	link := func(id, kind, note string) model.Op {
 		return model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: ref(child), To: ref(id), LinkKind: kind, Properties: model.LinkProperties{"note": testJSON(t, note)}}}
 	}
+	actor := model.PrincipalRef{Kind: "agent", ID: "credited-agent", Caveats: map[string]any{"refs": []model.Ref{ref(hidden), ref(allowed)}},
+		Sponsor: &model.PrincipalRef{Kind: "user", ID: "credited-sponsor", Caveats: map[string]any{
+			"projects": []model.Ref{ref(parent)}, "scopes": []model.Ref{ref(allowed), ref(hidden)}, "actions": []string{"read"},
+		}},
+	}
+	var commentRevision model.Revision
 	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
 		ids := []string{hidden, allowed, parent, parent + ".1"}
 		writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithIDGenerator(func() (string, error) {
@@ -227,7 +233,13 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return 4, 2
+		comment := model.Op{Kind: model.OpComment, Comment: &model.CommentOp{Target: ref(child), Body: "credited comment"}}
+		written, err := writer.Apply(ctx, actor, model.ChangeSet{Ops: []model.Op{comment}}, model.WriteMeta{Method: "tx.apply", Project: "Current", IdempotencyKey: strings.Repeat("a", 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		commentRevision = written.Revision
+		return 4, 3
 	})
 	denied := map[string]bool{hidden: true, parent: true}
 	var uncertain bool
@@ -278,6 +290,34 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 				t.Fatalf("hidden %q in %s", token, raw)
 			}
 		}
+	}
+	// The stored actor and its sponsor survive migration. Read the same
+	// version through marked Get (including paging) and historical diffs.
+	version, err := rt.Service.HistoryGet(ctx, by, service.HistoryVersionRequest{Ref: ref(child), AsOf: service.AsOf{Revision: commentRevision}})
+	var original model.PrincipalRef
+	if json.Unmarshal(testJSON(t, actor), &original) != nil || err != nil || !reflect.DeepEqual(version.Principal, original) {
+		t.Fatalf("unmarked version lost the original actor: %+v, %v", version, err)
+	}
+	for _, spec := range []struct {
+		method string
+		params map[string]any
+	}{
+		{"bead.get", map[string]any{"id": model.NodeRefByID(child)}},
+		{"bead.get", map[string]any{"id": model.NodeRefByID(child), "commentPage": map[string]any{"limit": 1}}},
+		{"history.get", map[string]any{"ref": model.NodeRefByID(child), "asOf": map[string]any{"revision": commentRevision}}},
+		{"history.diff", map[string]any{"ref": model.NodeRefByID(child), "fromRevision": model.Natural64(3), "toRevision": commentRevision}},
+	} {
+		response := rt.RPC.Dispatch(caller, testJSON(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": spec.method, "params": spec.params}))
+		var envelope struct{ Result json.RawMessage }
+		if json.Unmarshal(response, &envelope) != nil || len(envelope.Result) == 0 {
+			t.Fatalf("%s: %s", spec.method, response)
+		}
+		for _, token := range []string{"credited comment", "credited-agent", "credited-sponsor", allowed, `"actions":["read"]`, `"projects":[]`} {
+			if !bytes.Contains(envelope.Result, []byte(token)) {
+				t.Fatalf("%s omitted %q: %s", spec.method, token, response)
+			}
+		}
+		assertHidden(envelope.Result)
 	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -364,7 +404,10 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	}
 	witness := model.Commit{Revision: commit.Revision, Results: []model.OpResult{
 		{Ref: rows[0].Ref, Revision: rows[0].Revision, Record: rows[0].Body},
-		{Ref: ref(parent + ".1"), Revision: commit.Revision, PrefixDecision: &model.PrefixDecision{
+		{Ref: ref(parent + ".1"), Revision: commit.Revision, Record: testJSON(t, map[string]any{
+			"id": parent + ".1", "name": "Readable child", "createdBy": actor, "lease": map[string]any{"principal": actor},
+			"parent": ref(parent), "parentMetadata": map[string]any{"note": "parent payload"},
+		}), PrefixDecision: &model.PrefixDecision{
 			Source: "parent-counter", ResolverID: "parent-counter", Counter: "1", Parent: parent, PolicyDigest: strings.Repeat("a", 64),
 		}},
 		{Ref: ref(parent + ".1"), Revision: commit.Revision},
@@ -391,8 +434,17 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	}
 	denied = map[string]bool{parent: true, "scope-now": true}
 	masked, got := decode(s.Dispatch(caller, req), false)
-	if len(got.Results) != 1 || got.Results[0].Ref.ID != parent+".1" || got.Results[0].PrefixDecision != nil || len(got.Warnings) != 0 || bytes.Contains(masked, []byte(edge.StorageID())) {
-		t.Fatalf("target or prefix parent revocation exposed a dependent result: %s", masked)
+	if len(got.Results) != 2 || got.Results[0].Ref.ID != parent+".1" || got.Results[1].Ref.ID != parent+".1" ||
+		got.Results[0].PrefixDecision != nil || got.Results[1].PrefixDecision != nil || len(got.Warnings) != 0 || bytes.Contains(masked, []byte(edge.StorageID())) {
+		t.Fatalf("target or prefix parent revocation removed a readable child or exposed allocation details: %s", masked)
+	}
+	childBody := got.Results[0].Record
+	if !bytes.Contains(childBody, []byte("Readable child")) || bytes.Contains(childBody, []byte(`"parent"`)) ||
+		bytes.Contains(childBody, []byte("parent payload")) || bytes.Count(childBody, []byte(`"projects":[]`)) != 2 {
+		t.Fatalf("child record lost readable fields or disclosed its parent: %s", childBody)
+	}
+	if !bytes.Contains(witness.Results[1].Record, []byte("parent payload")) || !bytes.Contains(witness.Results[1].Record, testJSON(t, ref(parent))) {
+		t.Fatal("actor or parent projection changed the original child record")
 	}
 	if witness.Results[1].PrefixDecision.Parent != parent || len(witness.Results[0].Record) == 0 || len(witness.Warnings[0].Details) == 0 {
 		t.Fatal("projection mutated the handler's retained value")
