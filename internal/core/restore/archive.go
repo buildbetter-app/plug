@@ -1825,6 +1825,9 @@ func decodeNativeRecordForArchive(line []byte, streamed bool) (driver.Record, er
 			return driver.Record{}, fmt.Errorf("invalid native ontology source: %w", err)
 		}
 		if _, problems := source.Compile(value.Revision); len(problems) != 0 {
+			if problem := problems[0]; problem.Code == model.CodeUnsupported {
+				return driver.Record{}, fmt.Errorf("native ontology source does not compile: %s: %s", problem.Path, problem.Message)
+			}
 			return driver.Record{}, fmt.Errorf("native ontology source does not compile")
 		}
 	}

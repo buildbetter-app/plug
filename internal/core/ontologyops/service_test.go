@@ -146,6 +146,58 @@ func TestProtectedSourceEffectiveReadsSchemasAndIntegrity(t *testing.T) {
 	wantCode(t, err, "project_required")
 }
 
+func TestPropertyIndexRequiresDurableCoverageBeforePlanAndApply(t *testing.T) {
+	ctx := context.Background()
+	for _, marked := range []bool{false, true} {
+		for _, project := range []string{"", "p"} {
+			t.Run(fmt.Sprintf("marked=%t/project=%s", marked, project), func(t *testing.T) {
+				f := newFixture(t)
+				base := f.base
+				source := service.OntologySource{Base: base}
+				if marked {
+					marker := model.Natural64(1)
+					base = ontology.DeclaredDefaultDocument()
+					source = service.OntologySource{Base: base, MigrationRevision: &marker}
+					f.seed(t, conformance.FixtureChange{Ref: f.ref, Kind: "ontology", Op: model.OpPatch, Body: marshalSource(t, source)})
+				}
+				before, err := f.store.Meta(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				base.EdgeKinds = map[string]ontology.EdgeKind{
+					"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean"}}, Indexes: []ontology.EdgePropertyIndex{{Name: "verification", Property: "verified"}}},
+				}
+				if project == "" {
+					source.Base = base
+				} else {
+					source.Overlays = map[string]ontology.Document{project: base}
+				}
+				if _, problems := ontology.Compile(source.Base, source.Overlays, nil); len(problems) != 0 {
+					t.Fatalf("index declaration itself is invalid: %+v", problems)
+				}
+				raw, err := json.Marshal(base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan, err := f.svc.Plan(ctx, caller, PlanRequest{Project: project, Document: raw})
+				wantCode(t, err, model.CodeUnsupported)
+				var typed *model.Error
+				if !errors.As(err, &typed) || !strings.Contains(typed.Data.Hint, "durable edge property index coverage") || plan.PlanDigest != "" {
+					t.Fatalf("unexpected plan/refusal: %+v, %v", plan, err)
+				}
+				// The apply path recompiles the stored candidate before passing
+				// a protected request to the Writer.
+				_, _, err = candidateSnapshot(PlannedRevision{Document: source, Source: SourceGuard{Revision: before.Head}})
+				wantCode(t, err, "ontology_plan_stale")
+				after, err := f.store.Meta(ctx)
+				if err != nil || after.Head != before.Head || len(f.svc.plans) != 0 {
+					t.Fatalf("refusal changed ledger or retained an apply permit: before=%v after=%v err=%v", before, after, err)
+				}
+			})
+		}
+	}
+}
+
 func TestPlanUsesActualRowsDefaultsAndDetachedRetainedRevision(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t, bead(t, "a", "p", nil))

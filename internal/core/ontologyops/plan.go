@@ -64,6 +64,9 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 	}
 	compiled, problems := candidate.Compile(current.guard.Revision)
 	if len(problems) != 0 {
+		if problem := problems[0]; problem.Code == model.CodeUnsupported {
+			return PlanResult{}, failure(problem.Code, problem.Path+": "+problem.Message)
+		}
 		return PlanResult{}, failure("invalid_params", "candidate ontology does not compile")
 	}
 	if err := validateKeyContinuity(current.document, current.compiled, candidate, compiled); err != nil {

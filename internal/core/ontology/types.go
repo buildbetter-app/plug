@@ -363,9 +363,25 @@ func (s Snapshot) AtSourceRevision(observed model.Revision, marker *model.Revisi
 		s.migrationRevision = model.Revision(marker.String())
 		check = markedBehaviorProblems
 	}
-	problems := check(s.base.document, "base")
+	sourceProblems := func(doc Document, path string) []Problem {
+		problems := check(doc, path)
+		// Endpoint coverage cannot certify an index added to an existing
+		// graph. A protected source can activate indexes only once storage
+		// builds and publishes coverage for the exact definition/generation.
+		for _, name := range keys(doc.EdgeKinds) {
+			edge := doc.EdgeKinds[name]
+			if !edge.Archived && len(edge.Indexes) > 0 {
+				problems = append(problems, Problem{
+					Code: model.CodeUnsupported, Path: path + ".edge_kinds." + name + ".indexes",
+					Message: "durable edge property index coverage is unavailable",
+				})
+			}
+		}
+		return problems
+	}
+	problems := sourceProblems(s.base.document, "base")
 	for _, project := range keys(s.projects) {
-		problems = append(problems, check(s.projects[project].document, "projects."+project)...)
+		problems = append(problems, sourceProblems(s.projects[project].document, "projects."+project)...)
 	}
 	if len(problems) != 0 {
 		return Snapshot{}, problems

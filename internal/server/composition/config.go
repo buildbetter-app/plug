@@ -480,6 +480,9 @@ func loadConfiguredOntology(ctx context.Context, store driver.Store, meta driver
 	}
 	compiled, problems := source.Compile(rows[0].Revision)
 	if len(problems) != 0 {
+		if problem := problems[0]; problem.Code == model.CodeUnsupported {
+			return nil, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %s: %s", problem.Path, problem.Message)
+		}
 		return nil, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %d problem(s)", len(problems))
 	}
 	// Force the selected effective overlay through the same detached snapshot

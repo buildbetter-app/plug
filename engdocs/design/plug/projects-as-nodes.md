@@ -572,6 +572,16 @@ images. Ontology apply certifies a new index before making it available and
 retires removed definitions with their generation. Historical queries use
 revisioned images or indexes with verified coverage at that revision.
 
+Slice 2 exposes the index schema and staged keys. A protected source that
+requests an active property index receives an explicit coverage refusal.
+Endpoint coverage cannot prove that an index added by an ontology edit covers
+edges created under an earlier definition. Slice 3 enables activation after
+its builder scans existing source images, records the definition and ontology
+generation, and atomically publishes the index and its certified revision
+interval. Its acceptance tests cover old rows, concurrent edits, deletion,
+historical lookup, and SQL reopen. Index-free relations retain their typed
+properties across writes and reads.
+
 Removing all optional indexes changes the execution cost. The outgoing edge
 index still supports the same cardinality, overlay and authorization results.
 A budget exhaustion returns the operation's bounded refusal before exposing

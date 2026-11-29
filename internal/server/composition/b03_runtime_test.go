@@ -249,6 +249,14 @@ func TestConfiguredOntologyRuntimeLoadsCatalogAndAuditsLifecycle(t *testing.T) {
 }
 
 func TestConfiguredOntologyStartupRefusesInvalidSourceAndClosesStore(t *testing.T) {
+	indexed := ontology.DefaultDocument()
+	indexed.EdgeKinds = map[string]ontology.EdgeKind{
+		"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean"}}, Indexes: []ontology.EdgePropertyIndex{{Name: "verification", Property: "verified"}}},
+	}
+	indexedBody, err := service.MarshalOntologySource(service.OntologySource{Base: indexed})
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name      string
 		kind      string
@@ -258,6 +266,7 @@ func TestConfiguredOntologyStartupRefusesInvalidSourceAndClosesStore(t *testing.
 		{name: "missing", wantError: "source is absent"},
 		{name: "wrong-kind", kind: "config", body: configuredSourceBody(t), wantError: "wrong kind"},
 		{name: "malformed", kind: "ontology", body: []byte(`{"base":{},"unsupported":true}`), wantError: "decode installed ontology source"},
+		{name: "uncertified-edge-property-index", kind: "ontology", body: indexedBody, wantError: "durable edge property index coverage is unavailable"},
 		{name: "valid-json-uncompilable", kind: "ontology", body: uncompilableSourceBody(t), wantError: "compile installed ontology source"},
 	}
 	for _, tc := range cases {

@@ -454,6 +454,14 @@ func TestNativeOntologyRestoreRefusesMalformedSourcesBeforeWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	indexed := ontology.DefaultDocument()
+	indexed.EdgeKinds = map[string]ontology.EdgeKind{
+		"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean"}}, Indexes: []ontology.EdgePropertyIndex{{Name: "verification", Property: "verified"}}},
+	}
+	indexedBody, err := service.MarshalOntologySource(service.OntologySource{Base: indexed})
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name string
 		ref  model.Ref
@@ -469,6 +477,7 @@ func TestNativeOntologyRestoreRefusesMalformedSourcesBeforeWrite(t *testing.T) {
 		{"asserted-digest", ref, "ontology", append(append([]byte(nil), valid[:len(valid)-1]...), []byte(`,"digest":"asserted"}`)...), "restore_violation"},
 		{"invalid-workflow", ref, "ontology", invalidBody, "restore_violation"},
 		{"invalid-overlay", ref, "ontology", overlayBody, "restore_violation"},
+		{"uncertified-edge-property-index", ref, "ontology", indexedBody, "restore_violation"},
 		{"null-body", ref, "ontology", []byte(`null`), "restore_violation"},
 		{"duplicate-json-key", ref, "ontology", []byte(`{"base":{},"base":{}}`), "restore_checksum_failed"},
 		{"unknown-kind", ref, "future-native-kind", valid, "restore_checksum_failed"},
