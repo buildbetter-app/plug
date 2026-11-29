@@ -617,7 +617,17 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 	expectCode(err, "not_found")
 
 	t.Run("modify-only CLI writes", func(t *testing.T) {
-		checkModifyOnlyNodeWrites(t, store, lease, runtime, id)
+		// The heartbeat holds a real claim through the end of this scenario.
+		// Give that principal its own node so the backup case can clear and
+		// delete the original studio node under its creating principal.
+		request := service.CreateRequest{Type: "team", Name: "Workshop", Slug: json.RawMessage(`"workshop-north"`), Fields: map[string]any{}}
+		write := meta
+		write.IdempotencyKey = strings.Repeat("01", 16)
+		workshop, err := svc.Create(ctx, by, request, write)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkModifyOnlyNodeWrites(t, store, lease, runtime, workshop.Results[0].Ref)
 	})
 	t.Run("full and head backups retain every slug interval", func(t *testing.T) {
 		authorized = true
@@ -797,7 +807,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 			t.Fatalf("refusal disclosed a node: %s", encoded)
 		}
 	}
-	_, err = core.Call(ctx, "node.resolve", map[string]any{"value": "studio-north"}, "")
+	_, err = core.Call(ctx, "node.resolve", map[string]any{"value": "workshop-north"}, "")
 	wantRefusal(err, "not_found")
 	_, err = core.Call(ctx, "bead.get", map[string]any{"id": map[string]any{"id": target.ID}}, "")
 	wantRefusal(err, "not_found")
@@ -805,19 +815,19 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, edit := range []struct{ address, name string }{{target.ID, "Edited by ID"}, {`{"slug":"studio-north"}`, "Edited by slug"}} {
+	for _, edit := range []struct{ address, name string }{{target.ID, "Edited by ID"}, {`{"slug":"workshop-north"}`, "Edited by slug"}} {
 		if err := session.Run(ctx, []string{"update", edit.address, "--name", edit.name}); err != nil {
 			t.Fatalf("update %s: %v", edit.address, err)
 		}
 	}
-	stale := []string{"update", "studio-north", "--name", "Unexpected stale update", "--expect", "1"}
+	stale := []string{"update", "workshop-north", "--name", "Unexpected stale update", "--expect", "1"}
 	wantRefusal(session.Run(ctx, stale), "precondition_failed")
 	grant.maintenance.Store(true)
 	if _, err := core.Call(ctx, "bead.claim", map[string]any{"id": target.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	heartbeatKey := strings.Repeat("7", 32)
-	heartbeatParams := map[string]any{"id": map[string]string{"slug": "studio-north"}}
+	heartbeatParams := map[string]any{"id": map[string]string{"slug": "workshop-north"}}
 	loss := &lostHeartbeatReply{Transport: transport}
 	lossClient, err := client.New(loss, "Current", "cli-test")
 	if err != nil {
@@ -833,7 +843,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	if err := json.Unmarshal(loss.response, &published); err != nil || published.Error != nil || published.Result["leaseExpiresAt"] == "" {
 		t.Fatalf("heartbeat did not publish before connection loss: %s %v", loss.response, err)
 	}
-	rename := []string{"update", "studio-north", "--slug", "studio-west", "--expect", storeMeta().Head.String(), "--idempotency-key", strings.Repeat("c", 32)}
+	rename := []string{"update", "workshop-north", "--slug", "workshop-west", "--expect", storeMeta().Head.String(), "--idempotency-key", strings.Repeat("c", 32)}
 	output.Reset()
 	if err := session.Run(ctx, rename); err != nil || session.LastID != target.ID {
 		t.Fatalf("modify-only rename: %s %v", output.String(), err)
@@ -855,16 +865,16 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	wantRefusal(err, "not_found")
 	// A retired name cannot reserve the new key or advance the lease. The
 	// same key is still available for a fresh heartbeat by its current slug.
-	current, err := core.Call(ctx, "bead.heartbeat", map[string]any{"id": "studio-west"}, newKey)
+	current, err := core.Call(ctx, "bead.heartbeat", map[string]any{"id": "workshop-west"}, newKey)
 	if err != nil || current.Replayed {
 		t.Fatalf("fresh key spent on retired spelling: %+v %v", current, err)
 	}
 	_, err = core.Call(ctx, "bead.heartbeat", heartbeatParams, newKey)
 	wantRefusal(err, "not_found")
-	for _, address := range []string{"studio-north", "current-team", "never-allocated", `{"slug":"never-allocated"}`} {
+	for _, address := range []string{"workshop-north", "current-team", "never-allocated", `{"slug":"never-allocated"}`} {
 		wantRefusal(session.Run(ctx, []string{"update", address, "--name", "Unauthorized"}), "not_found")
 	}
-	wantRefusal(session.Run(ctx, []string{"close", "studio-west"}), "not_found")
+	wantRefusal(session.Run(ctx, []string{"close", "workshop-west"}), "not_found")
 	grant.revoked.Store(true)
 	_, err = core.Call(ctx, "bead.heartbeat", heartbeatParams, heartbeatKey)
 	wantRefusal(err, "not_found")
@@ -888,7 +898,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 		t.Fatalf("stored target: %v", err)
 	}
 	doc, err := pipeline.DecodeDocument(rows[0].Body)
-	if err != nil || doc.Name != "Edited by slug" || doc.Slug == nil || *doc.Slug != "studio-west" || rows[0].Revision != head {
+	if err != nil || doc.Name != "Edited by slug" || doc.Slug == nil || *doc.Slug != "workshop-west" || rows[0].Revision != head {
 		t.Fatalf("stored edit at %s: %s %v", head, rows[0].Body, err)
 	}
 }
