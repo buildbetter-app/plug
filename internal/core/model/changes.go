@@ -471,6 +471,12 @@ func ValidateStoredRelationMember(name string, raw []byte) error {
 // ValidateBeadRelationMembers inspects only the graph-owned members of a
 // stored bead. Other members can contain arbitrary user fields and metadata.
 func ValidateBeadRelationMembers(raw []byte) error {
+	return VisitBeadMembers(raw, nil)
+}
+
+// VisitBeadMembers checks graph-owned members and exposes the same exact outer
+// tokens to the stored node decoder, including null and repeated members.
+func VisitBeadMembers(raw []byte, visit func(string, []byte) error) error {
 	names := [...]string{"links", "parent", "parentMetadata"}
 	var seen [len(names)]bool
 	return VisitJSONObject(raw, func(key string, value []byte) error {
@@ -486,6 +492,9 @@ func ValidateBeadRelationMembers(raw []byte) error {
 				return ValidateStoredRelationMember(name, value)
 			}
 			break
+		}
+		if visit != nil {
+			return visit(key, value)
 		}
 		return nil
 	})

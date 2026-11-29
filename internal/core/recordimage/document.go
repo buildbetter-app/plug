@@ -54,7 +54,12 @@ type Document struct {
 // consumers. Body removes that projection from the persisted fields object.
 func (d *Document) ReadNodeCore(raw []byte) error {
 	if d.Name == "" && d.Slug == nil {
-		return nil
+		return model.VisitBeadMembers(raw, func(key string, _ []byte) error {
+			if strings.EqualFold(key, "slug") || strings.EqualFold(key, "name") {
+				return fmt.Errorf("node identity requires a nonempty canonical name")
+			}
+			return nil
+		})
 	}
 	if strings.TrimSpace(d.Name) == "" {
 		return fmt.Errorf("missing node name")
@@ -64,12 +69,24 @@ func (d *Document) ReadNodeCore(raw []byte) error {
 			return err
 		}
 	}
-	var seen = map[string]bool{}
-	err := model.VisitJSONObject(raw, func(key string, value []byte) error {
+	seen := map[string]bool{}
+	err := model.VisitBeadMembers(raw, func(key string, value []byte) error {
 		if seen[key] {
 			return fmt.Errorf("duplicate node member %q", key)
 		}
 		seen[key] = true
+		if key == "fields" {
+			seenFields := map[string]bool{}
+			if err := model.VisitJSONObject(value, func(name string, _ []byte) error {
+				if seenFields[name] {
+					return fmt.Errorf("duplicate migrated field %q", name)
+				}
+				seenFields[name] = true
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		switch key {
 		case "id", "type", "name", "slug", "status", "revision", "updatedAt", "createdBy", "createdAt", "archived", "fields", "metadata", "parent", "parentMetadata", "comments", "links", "attachments", "lease", "closedAt", "startedAt", "closeReason":
 		case "project", "title", "labels":
@@ -98,6 +115,15 @@ func (d *Document) ReadNodeCore(raw []byte) error {
 	}
 	if d.Status != "" && d.Fields != nil {
 		d.Fields["status"] = d.Status
+	}
+	return nil
+}
+
+// CheckNodeRevision applies only to a persisted envelope. During preparation a
+// create can still be awaiting its initial status and commit revision.
+func (d Document) CheckNodeRevision(revision model.Revision) error {
+	if d.Name != "" && (strings.TrimSpace(d.Status) == "" || revision.IsZero() || d.Revision != revision) {
+		return fmt.Errorf("stored node requires its status and exact record revision")
 	}
 	return nil
 }

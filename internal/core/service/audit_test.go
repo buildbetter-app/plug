@@ -589,3 +589,32 @@ func TestTrackedOntologyAuditSourceChangeInvalidatesWriterPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestCorruptNodeIdentityRefusedOnStoredReadAndNativeImport(t *testing.T) {
+	seed := func(members string) driver.Record {
+		return driver.Record{Ref: model.Ref{ID: "node-1"}, Kind: "bead", Revision: "1", Body: json.RawMessage(`{"id":"node-1","type":"issue","fields":{},"status":"todo","revision":1,` + members + `}`)}
+	}
+	resolve := func(string) (ontology.Effective, error) { return ontology.Default(), nil }
+	good := seed(`"name":"node","slug":"valid"`)
+	if _, err := decodeBeadWithContract(good, resolve); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateNativeRestoreRecords([]driver.Record{good}); err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range []string{
+		`"name":null`, `"name":""`, `"name":"   "`, `"slug":null`,
+		`"name":"node","Slug":null`, `"name":"node","slug":"upperCase"`,
+		`"name":"node","slug":"valid","slug":null`, `"name":"node","Name":"other"`,
+		`"name":"node","retained":{},"archived":"invalid"`,
+	} {
+		record := seed(member)
+		raw := record.Body
+		if _, err := decodeBeadWithContract(record, resolve); err == nil {
+			t.Fatalf("stored read accepted %s", raw)
+		}
+		if err := ValidateNativeRestoreRecords([]driver.Record{record}); err == nil {
+			t.Fatalf("native restore accepted %s", raw)
+		}
+	}
+}

@@ -59,6 +59,9 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			if err != nil {
 				break
 			}
+			if err = doc.CheckNodeRevision(record.Revision); err != nil {
+				break
+			}
 			effective := resolve(doc.Project).ForStoredRevision(record.Revision)
 			if err = violationsError(effective.CheckInputEncoding(doc.Fields)); err != nil {
 				break

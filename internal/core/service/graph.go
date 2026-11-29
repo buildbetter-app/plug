@@ -34,17 +34,24 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&doc); err != nil && (doc.Name == "" || !strings.HasPrefix(err.Error(), "json: unknown field ")) {
-		return doc, failure("invalid_params", "unsupported bead document shape")
+	if err := dec.Decode(&doc); err != nil {
+		if doc.Name == "" || !strings.HasPrefix(err.Error(), "json: unknown field ") {
+			return doc, failure("invalid_params", "unsupported bead document shape")
+		}
+		// The migration retains opaque outer extensions. Decode known fields
+		// again so an earlier extension cannot mask a later type mismatch.
+		doc = pipeline.Document{}
+		dec = json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
+			return doc, failure("invalid_params", "invalid migrated node")
+		}
 	}
 	if err := dec.Decode(new(any)); err != io.EOF || doc.ID == "" || doc.Type == "" || doc.Fields == nil {
 		return doc, failure("invalid_params", "invalid bead document")
 	}
 	if err := doc.ReadNodeCore(raw); err != nil {
 		return doc, failure("invalid_params", err.Error())
-	}
-	if err := model.ValidateBeadRelationMembers(raw); err != nil {
-		return doc, failure("invalid_params", "invalid stored bead relation")
 	}
 	for _, at := range []*time.Time{doc.CreatedAt, doc.StartedAt, doc.ClosedAt} {
 		if at != nil && at.IsZero() {
@@ -186,6 +193,9 @@ func decodeBeadWithContract(record driver.Record, resolve func(string) (ontology
 // ValidateStoredBead checks a structurally decoded image against the field
 // epoch and edge declarations visible in its content snapshot.
 func ValidateStoredBead(contract ontology.Effective, doc pipeline.Document, revision model.Revision) error {
+	if err := doc.CheckNodeRevision(revision); err != nil {
+		return err
+	}
 	if err := violationsError(contract.CheckStoredFields(doc.Type, doc.Fields, revision)); err != nil {
 		return err
 	}
