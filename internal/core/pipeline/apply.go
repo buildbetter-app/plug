@@ -12,7 +12,6 @@ import (
 	"maps"
 	"math"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -596,9 +595,11 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		allocatorKeys = append(allocatorKeys, GraphValidityLockKey())
 	}
 	allocatorKeys = append(allocatorKeys, p.readySort.locks()...)
+	var identityIDs []string
 	for id, pending := range p.writes {
 		old, next, _, changed := pending.identityTransition()
 		if changed {
+			identityIDs = append(identityIDs, id)
 			allocatorKeys = append(allocatorKeys, driver.NodeIdentityLocks(id, old, next)...)
 		}
 	}
@@ -724,7 +725,8 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, port.ErrClaimNextReady
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(p.writes)) {
+	sort.Strings(identityIDs)
+	for _, id := range identityIDs {
 		old, next, create, changed := p.writes[id].identityTransition()
 		if changed {
 			if err := driver.StageNodeIdentity(ctx, tx, id, old, next, create); err != nil {
