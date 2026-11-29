@@ -232,6 +232,12 @@ func WithCreationRevision(source func(context.Context, port.SnapshotReader) (mod
 	return func(c *config) { c.creationRevision = source }
 }
 
+// WithUnmarkedCreationReplay binds receipt checks to an exclusive lease that
+// observed an absent migration marker. Publication still tracks the marker.
+func WithUnmarkedCreationReplay() Option {
+	return func(c *config) { c.unmarkedReplay = true }
+}
+
 func (w *Writer) checkCreationReplay(ctx context.Context, reader driver.Reader, entry *driver.IdempotencyRecord, cs model.ChangeSet, meta model.WriteMeta) error {
 	if err := model.ValidateAllocationReceipt(entry.Changeset.Allocations, entry.Commit.Results); err != nil {
 		return failure("internal_error", err.Error())
@@ -239,7 +245,8 @@ func (w *Writer) checkCreationReplay(ctx context.Context, reader driver.Reader, 
 	if w.cfg.creationRevision == nil || memoryMethod(meta.Method) {
 		return nil
 	}
-	var required *bool
+	epochKnown := w.cfg.unmarkedReplay
+	var required bool
 	source, _ := ctx.Value(sourceOperationsKey{}).(sourceOperations)
 	for index, op := range cs.Ops {
 		if op.Create == nil {
@@ -254,7 +261,7 @@ func (w *Writer) checkCreationReplay(ctx context.Context, reader driver.Reader, 
 				continue
 			}
 		}
-		if required == nil {
+		if !epochKnown {
 			r := &snapshotReader{reader: reader, reads: &readSet{states: map[string]driver.LockState{}}}
 			cutover, err := w.cfg.creationRevision(ctx, r)
 			if err != nil {
@@ -264,10 +271,10 @@ func (w *Writer) checkCreationReplay(ctx context.Context, reader driver.Reader, 
 			if err != nil {
 				return err
 			}
-			value := !cutover.IsZero() && after > 0
-			required = &value
+			required = !cutover.IsZero() && after > 0
+			epochKnown = true
 		}
-		if (result.PrefixDecision != nil) != *required {
+		if (result.PrefixDecision != nil) != required {
 			return failure("internal_error", "node creation receipt differs from its recorded epoch")
 		}
 	}

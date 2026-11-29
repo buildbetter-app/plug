@@ -692,7 +692,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		pipeline.WithRollbackWindow(config.RollbackWindow),
 		pipeline.WithReverseConverter(r.reverseConverter),
 	}
-	writerOptions = append(writerOptions, service.NodeIdentityOptions(r.Store, config.PrefixResolver)...)
+	identityOptions, bindIdentity, err := service.BindNodeIdentity(r.ctx, r.Store, meta.Incarnation, config.PrefixResolver)
+	if err != nil {
+		return fmt.Errorf("composition: bind node identity: %w", err)
+	}
+	writerOptions = append(writerOptions, identityOptions...)
 	scopeAdmission := func(ctx context.Context) (*workflowplugin.ScopeSourceAdmission, error) {
 		if r.Service == nil {
 			return nil, driver.ErrUnsupported
@@ -759,6 +763,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		}
 	}
 	serviceOptions := []service.Option{
+		bindIdentity,
 		service.WithNodeReferenceAccess(config.Authority, nodeAccess),
 		service.WithNodeWriteReferenceAccess(config.NodeWriteAccess),
 		service.WithOntology(ontology),
@@ -963,7 +968,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if limit := config.HTTP.MaxConcurrentRequests; limit > 0 {
 		writeCapacity = min(writeCapacity, max(1, limit-1))
 	}
-	r.RPC, err = rpc.New(registry, rpc.Config{
+	r.RPC, err = rpc.NewForLease(r.ctx, registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: config.Project,
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,

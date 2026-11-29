@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
@@ -34,6 +36,78 @@ func (p *nodeProbe) ResolveNodeReference(_ context.Context, actor model.Principa
 }
 func (p *nodeProbe) ResolveScalarNodeReference(ctx context.Context, actor model.PrincipalRef, value string, at *service.AsOf) (model.Ref, error) {
 	return p.ResolveNodeReference(ctx, actor, model.NodeRefBySlug(value), at)
+}
+
+type leaseProbe struct {
+	nodeProbe
+	readEpoch func(context.Context) (bool, error)
+}
+
+func (p *leaseProbe) NodeReferencesEnabled(ctx context.Context) (bool, error) {
+	return p.readEpoch(ctx)
+}
+
+func TestLeaseCatalogSkipsSlowEpochReadAndRebindsMarkedAddresses(t *testing.T) {
+	ctx := t.Context()
+	var reads int
+	p := &leaseProbe{readEpoch: func(context.Context) (bool, error) {
+		reads++
+		return false, nil
+	}}
+	r := registry(t)
+	if err := rpc.BindService(r, p); err != nil {
+		t.Fatal(err)
+	}
+	config := rpc.Config{Incarnation: "same-store", AuthMode: "authenticated"}
+	legacy, err := rpc.NewForLease(ctx, r, config)
+	if err != nil || reads != 1 {
+		t.Fatalf("unmarked lease bind: reads=%d err=%v", reads, err)
+	}
+	// A stalled marker read would outlive the request's deadline budget.
+	p.readEpoch = func(ctx context.Context) (bool, error) {
+		reads++
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	by := model.PrincipalRef{Kind: "user", ID: "reader"}
+	caller := rpc.WithPrincipal(bounded, by)
+	result(t, call(t, legacy, caller, "rpc.methods", `{"_meta":{"deadlineMs":1000}}`))
+	document, err := legacy.OpenRPC(caller, by)
+	if err != nil || bytes.Contains(document, []byte(`"node.resolve"`)) || reads != 1 {
+		t.Fatalf("unmarked discovery read the epoch: reads=%d err=%v", reads, err)
+	}
+	// The same slow verifier must fail a new bind instead of granting either
+	// contract. Cancel as soon as it enters the simulated store read.
+	bindCtx, stopBind := context.WithCancel(ctx)
+	stalled := p.readEpoch
+	p.readEpoch = func(ctx context.Context) (bool, error) {
+		stopBind()
+		return stalled(ctx)
+	}
+	if bad, err := rpc.NewForLease(bindCtx, r, config); bad != nil || !errors.Is(err, context.Canceled) || reads != 2 {
+		t.Fatalf("canceled bind: server=%p reads=%d err=%v", bad, reads, err)
+	}
+	p.readEpoch = func(context.Context) (bool, error) {
+		reads++
+		return true, nil
+	}
+	marked, err := rpc.NewForLease(ctx, r, config)
+	if err != nil || reads != 3 {
+		t.Fatalf("marked lease bind: reads=%d err=%v", reads, err)
+	}
+	caller = rpc.WithPrincipal(ctx, by)
+	const slug = `{"id":{"slug":"public"}}`
+	requireCode(t, call(t, legacy, caller, "bead.get", slug), "invalid_params")
+	requireCode(t, call(t, marked, ctx, "bead.get", slug), "unauthenticated")
+	if p.lookups != 0 {
+		t.Fatal("unauthorized or unmarked request resolved a slug")
+	}
+	result(t, call(t, marked, caller, "bead.get", slug))
+	if p.actor != by.ID || p.lookups != 1 || p.request.(service.GetRequest).ID.ID != "immutable" || reads != 3 {
+		t.Fatalf("marked lookup actor=%s lookups=%d reads=%d", p.actor, p.lookups, reads)
+	}
 }
 
 func TestNodeReferenceDispatchTracksDurableEpochAndAuthentication(t *testing.T) {

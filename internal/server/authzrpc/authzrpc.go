@@ -166,7 +166,11 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	}
 	ns, chain := checker.chain.Namespace, checker.chain
 	options := []pipeline.Option{pipeline.WithOntology(ontology), pipeline.WithAuthorizer(checker), pipeline.WithEventContext(checker), pipeline.WithClock(now)}
-	options = append(options, service.NodeIdentityOptions(config.Store, config.PrefixResolver)...)
+	identityOptions, bindIdentity, err := service.BindNodeIdentity(ctx, config.Store, meta.Incarnation, config.PrefixResolver)
+	if err != nil {
+		return nil, fmt.Errorf("authzrpc: bind node identity: %w", err)
+	}
+	options = append(options, identityOptions...)
 	if config.Audit != nil {
 		options = append(options, pipeline.WithOntologyAudit(config.Audit))
 	}
@@ -175,6 +179,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	}
 	writer := pipeline.New(config.Store, config.Lease, options...)
 	serviceOptions := []service.Option{
+		bindIdentity,
 		service.WithOntology(ontology),
 		service.WithClock(now),
 		service.WithAuthorizationInstalled(func() bool { return true }),
@@ -203,7 +208,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	if err := claimrpc.Bind(registry, guarded); err != nil {
 		return nil, err
 	}
-	server, err := rpc.New(registry, rpc.Config{
+	server, err := rpc.NewForLease(ctx, registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: config.DefaultProject,
 		AuthMode: "authenticated", OntologyRevision: model.Natural64(1),
 		Visible: checker.Visible,

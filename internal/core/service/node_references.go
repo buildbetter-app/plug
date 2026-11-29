@@ -59,9 +59,9 @@ type nodeReferenceEpoch struct {
 	enabled     bool
 }
 
-// Discovery and request admission share this observation only while the
-// incarnation, head and retention floor match. Writer admission independently
-// fences the marker on each commit.
+// Stock binds the unmarked catalog for the duration of its exclusive lease.
+// Other observations are shared only at the same incarnation, head and floor.
+// Writer admission independently fences the marker on each commit.
 func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
 	if !s.nodeReferencesConfigured {
 		return false, nil
@@ -75,6 +75,9 @@ func (s *Service) nodeIdentityEnabled(ctx context.Context) (bool, error) {
 	}
 	if err := s.checkActiveLease(); err != nil {
 		return false, err
+	}
+	if s.unmarkedNodeLease {
+		return false, nil
 	}
 	meta, err := s.store.Meta(ctx)
 	if err != nil {

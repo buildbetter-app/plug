@@ -19,7 +19,35 @@ import (
 // allocation and ordinary edits. The marker and current ontology source
 // participate in the Writer's tracked read set.
 func NodeIdentityOptions(store driver.Store, hook pipeline.PrefixResolver) []pipeline.Option {
+	return nodeIdentityOptions(scopemigration.NewIdentityVerifier(store), hook)
+}
+
+// BindNodeIdentity authenticates the catalog at the head owned by a newly
+// acquired stock lease. Only the offline migration can publish the marker.
+// A replacement runtime must bind again, even if it reuses the open store.
+func BindNodeIdentity(ctx context.Context, store driver.Store, incarnation string, hook pipeline.PrefixResolver) ([]pipeline.Option, Option, error) {
+	reader, err := store.Read(ctx, driver.View{Incarnation: incarnation})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer reader.Close()
 	verifier := scopemigration.NewIdentityVerifier(store)
+	epoch, err := verifier.Epoch(ctx, reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	unmarked := epoch == nil
+	options := nodeIdentityOptions(verifier, hook)
+	if unmarked {
+		options = append(options, pipeline.WithUnmarkedCreationReplay())
+	}
+	return options, func(s *Service) {
+		s.identityVerifier = verifier
+		s.unmarkedNodeLease = unmarked
+	}, nil
+}
+
+func nodeIdentityOptions(verifier *scopemigration.IdentityVerifier, hook pipeline.PrefixResolver) []pipeline.Option {
 	return []pipeline.Option{
 		pipeline.WithCreationRevision(func(ctx context.Context, r port.SnapshotReader) (model.Revision, error) {
 			epoch, err := verifier.Epoch(ctx, r)
