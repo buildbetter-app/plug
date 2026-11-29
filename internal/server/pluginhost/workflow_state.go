@@ -113,11 +113,12 @@ func (d *durableAccess) PrepareWorkflowItems(ctx context.Context, key string, va
 }
 
 type workflowItemAdmission struct {
-	host   *durableAccess
-	head   driver.CoreSnapshotExpectation
-	marker driver.RecordRevisionExpectation
-	source driver.RecordRevisionExpectation
-	count  int
+	host       *durableAccess
+	checkpoint driver.Checkpoint
+	head       driver.CoreSnapshotExpectation
+	marker     driver.RecordRevisionExpectation
+	source     driver.RecordRevisionExpectation
+	count      int
 }
 
 func (a *workflowItemAdmission) Migrated() bool { return !a.marker.Revision.IsZero() }
@@ -134,14 +135,21 @@ func (d *durableAccess) AdmitWorkflowItems(ctx context.Context, types []string) 
 	a := &workflowItemAdmission{host: d, count: len(types), marker: driver.RecordRevisionExpectation{ID: scopemigration.MarkerID, Revision: model.Natural64(0)}}
 	graph, ok := d.store.(driver.Store)
 	if !ok || d.identities == nil {
-		head, _, err := d.observeLegacyWorkflow(ctx, driver.CheckpointMutation{Key: d.key, AllocationMarker: &a.marker})
+		head, cp, err := d.observeLegacyWorkflow(ctx, driver.CheckpointMutation{Key: d.key, AllocationMarker: &a.marker})
 		if err != nil {
 			return nil, err
 		}
-		a.head = head
+		a.head, a.checkpoint = head, cp
 		return a, nil
 	}
 	meta, err := graph.Meta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The per-key revision can stay unchanged across an outer checkpoint
+	// publication. Preserve the physical generation and its exact namespace
+	// while checking the graph, then use this same image for the final CAS.
+	a.checkpoint, err = d.store.LoadCheckpoint(ctx, d.key)
 	if err != nil {
 		return nil, err
 	}
@@ -207,23 +215,22 @@ func (d *durableAccess) prepareWorkflowItems(ctx context.Context, key string, va
 		return zero, head, driver.ErrUnsupported
 	}
 	head = a.head
-	if _, ok := d.store.(driver.Store); !ok || d.identities == nil {
-		m, observed, err := d.prepareLegacyWorkflow(ctx, key, value, expect)
-		if err != nil {
-			return zero, head, err
-		}
-		if observed.StoreID != head.StoreID || observed.Incarnation != head.Incarnation {
-			return zero, head, driver.ErrCheckpointConflict
-		}
-		return m, observed, nil
+	if err := d.available(ctx); err != nil {
+		return zero, head, err
 	}
-	m, err := d.PrepareCheckpoint(ctx, key, value, expect)
+	expected, err := expect.Uint64()
 	if err != nil {
 		return zero, head, err
 	}
-	if m.StoreID != head.StoreID || m.Incarnation != head.Incarnation {
-		return zero, head, driver.ErrCheckpointConflict
+	namespace, err := decodeDurableNamespace(a.checkpoint)
+	if err != nil {
+		return zero, head, err
 	}
+	payload, err := d.encodeCheckpointValue(key, value, expected, namespace)
+	if err != nil {
+		return zero, head, err
+	}
+	m := driver.CheckpointMutation{StoreID: head.StoreID, Incarnation: head.Incarnation, Key: d.key, Expected: a.checkpoint.Generation, Payload: payload}
 	marker := a.marker
 	m.AllocationMarker = &marker
 	if a.Migrated() {

@@ -1320,6 +1320,12 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 		if err != nil {
 			return InvokeResult{}, p.mapSaveError(err)
 		}
+		// Cleanup advanced the physical namespace generation independently.
+		// Join the new generation and its applicable policy before minting.
+		admission, err = p.admitItems(ctx, types)
+		if err != nil {
+			return InvokeResult{}, p.mapSaveError(err)
+		}
 	}
 	principal, _, agent, _, _, err := p.receiptScope(by, meta)
 	if err != nil {
@@ -2542,6 +2548,12 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	}
 	if p.collectExpiredReceipts(&value) && (admission == nil || !admission.Migrated()) {
 		revision, err = p.state.Put(ctx, stateKey, value, revision)
+		if err != nil {
+			return DemoteResult{}, p.mapSaveError(err)
+		}
+		// Cleanup advanced the physical namespace generation independently.
+		// Join the new generation and its applicable policy before minting.
+		admission, err = p.admitItems(ctx, []string{req.Type})
 		if err != nil {
 			return DemoteResult{}, p.mapSaveError(err)
 		}
