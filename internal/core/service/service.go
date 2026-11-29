@@ -216,6 +216,10 @@ func (s *Service) admit(ctx context.Context, by model.PrincipalRef) error {
 	if _, err := driver.PrincipalKey(by); err != nil {
 		return failure("invalid_params", "invalid principal")
 	}
+	return s.checkActiveLease()
+}
+
+func (s *Service) checkActiveLease() error {
 	select {
 	case <-s.lease.Lost():
 		return failure("busy", "active storage lease was lost")

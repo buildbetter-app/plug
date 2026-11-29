@@ -66,6 +66,12 @@ func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
 	if !s.nodeReferencesConfigured {
 		return false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := s.checkActiveLease(); err != nil {
+		return false, err
+	}
 	meta, err := s.store.Meta(ctx)
 	if err != nil {
 		return false, mapped(err)
