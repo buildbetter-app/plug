@@ -2365,13 +2365,21 @@ func checkMigratedRestoreRefusal(t *testing.T, raw []byte, mf dumpformat.Manifes
 
 func TestNativeDumpAtCutoverBindsReceiptAndCurrentSlug(t *testing.T) {
 	ctx := context.Background()
-	path, _, _ := migratedShadow(t, 1)
+	path, proof, _ := migratedShadow(t, 1)
 	store := openSQLite(t, path)
 	defer store.Close()
 	for _, mode := range []string{"head", "full"} {
 		data, mf, err := restore.Dump(ctx, store, mode)
 		if err != nil || len(data) == 0 || mf.Files["allocator/node-identities.json"].Size == 0 {
 			t.Fatalf("dump %s at R: member=%+v err=%v", mode, mf.Files["allocator/node-identities.json"], err)
+		}
+		archive, err := dumpformat.Read(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("read %s dump at cutover: %v", mode, err)
+		}
+		defer archive.ReleaseNativeDecoded()
+		if got := archive.Manifest().NativeHead; got != model.Natural64(proof.Commitment.Revision).String() {
+			t.Fatalf("read %s head %s, want cutover %d", mode, got, proof.Commitment.Revision)
 		}
 		data, _, err = restore.Dump(ctx, identityDumpFault{store, "current slug"}, mode)
 		if err == nil || data != nil {

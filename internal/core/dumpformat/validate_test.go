@@ -338,6 +338,7 @@ func TestNativeIdentityMemberRequiresBothMigrationRecords(t *testing.T) {
 		{"missing mapping", [][]byte{marker}, []byte("[]"), "requires its migration seal"},
 		{"duplicate seal", [][]byte{marker, marker, bound}, []byte("[]"), "repeated native migration seal"},
 		{"duplicate mapping", [][]byte{marker, bound, bound}, []byte("[]"), "repeated native migration mapping"},
+		{"migration ID reused by another kind", [][]byte{marker, bound, row(model.ScopeMigrationMarkerID, "config", 0, 1, mapping)}, []byte("[]"), "protected migration identity"},
 		{"unknown migration", [][]byte{marker, bound, row("migration/other", "migration", 0, 1, mapping)}, []byte("[]"), "unknown native migration record"},
 		{"unknown kind", [][]byte{marker, bound, row("x", "other", 0, 1, mapping)}, []byte("[]"), "unknown native record kind"},
 		{"branched mapping", [][]byte{marker, row(model.ScopeMigrationMappingID, "migration", 1, 1, mapping)}, []byte("[]"), "invalid native migration record"},

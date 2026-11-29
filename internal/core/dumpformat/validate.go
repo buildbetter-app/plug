@@ -566,8 +566,12 @@ func validateNativeLine(line []byte, label string, migration *nativeMigrationRec
 		if !ok || !knownNativeKinds[kind] {
 			return fmt.Errorf("unknown native record kind %q", kind)
 		}
-		if _, ok := object["ref"].(map[string]any); !ok {
+		ref, ok := object["ref"].(map[string]any)
+		if !ok {
 			return fmt.Errorf("native record ref must be an object")
+		}
+		if migration != nil && (ref["id"] == model.ScopeMigrationMarkerID || ref["id"] == model.ScopeMigrationMappingID) {
+			return fmt.Errorf("protected migration identity has native kind %q", kind)
 		}
 		if _, ok := object["body"]; !ok {
 			return fmt.Errorf("native record body is required")
