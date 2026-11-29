@@ -93,6 +93,9 @@ type Changeset struct {
 	// Events is a complete ordered event plan, atomically stored with this row.
 	// Nil means a legacy row: event indexes remain ChangeRecord indexes.
 	Events []EventDescriptor `json:"events,omitempty"`
+	// AllocationReceiptDigest identifies the issuing G4 receipt even if its
+	// embedded changeset disappears. Only keyed allocation writes carry it.
+	AllocationReceiptDigest string `json:"allocationReceiptDigest,omitempty"`
 }
 type ChangeRecord struct {
 	Ref          Ref      `json:"ref"`

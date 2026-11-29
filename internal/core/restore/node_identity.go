@@ -82,7 +82,9 @@ func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader
 	}
 	// Head-only exports also verify the retained publication and receipts before
 	// discarding the changeset stream. This matters even after every item closes.
-	if full || len(audit.providers) > 0 || slices.ContainsFunc(changes, func(cs model.Changeset) bool { return cs.ProviderAllocation != nil }) {
+	if full || len(audit.providers) > 0 || slices.ContainsFunc(changes, func(cs model.Changeset) bool {
+		return cs.ProviderAllocation != nil || len(cs.Allocations) > 0
+	}) {
 		// The exported log must contain the same independently verified R
 		// receipt even when nothing has been written since cutover.
 		receipts, err := origin.Changesets(ctx, &driver.Cursor{Incarnation: v.Incarnation, Revision: model.Natural64(epoch.Revision - 1)}, 1)
@@ -289,23 +291,32 @@ func (a *allocationHistory) checkDumpLog(ctx context.Context, r driver.Reader, l
 	if !ok {
 		return driver.ErrUnsupported
 	}
-	return check.VisitRetainedAllocationReceipts(ctx, model.Natural64(a.marker), func(receipt driver.IdempotencyRecord) error {
-		cs, has := byRevision[receipt.Commit.Revision]
+	return check.VisitRetainedAllocationReceipts(ctx, model.Natural64(a.marker), func(digest string, receipt driver.IdempotencyRecord) error {
+		cs, allocates := byRevision[receipt.Commit.Revision]
+		if !allocates || cs.AllocationReceiptDigest == "" || digest != cs.AllocationReceiptDigest {
+			// A no-op under another G4 scope can share the issuing revision.
+			// Only the issuer could have published a changeset at that revision.
+			if receipt.Changeset.ProviderAllocation != nil || len(receipt.Changeset.Allocations) != 0 || allocates && receipt.Changeset.Kind != "" {
+				return fmt.Errorf("retained allocation receipt has the wrong issuing identity")
+			}
+			return model.ValidateAllocationReceipt(nil, receipt.Commit.Results)
+		}
 		if receipt.Changeset.Kind == "" {
-			return model.ValidateAllocationReceipt(nil, receipt.Commit.Results)
+			return fmt.Errorf("retained allocation receipt is missing its issuing changeset")
 		}
-		if !has && len(receipt.Changeset.Allocations) == 0 && receipt.Changeset.ProviderAllocation == nil {
-			return model.ValidateAllocationReceipt(nil, receipt.Commit.Results)
+		stored, err := json.Marshal(receipt.Changeset)
+		if err != nil {
+			return err
 		}
-		if !has || receipt.Changeset.Revision != cs.Revision || receipt.Changeset.Incarnation != cs.Incarnation || receipt.Changeset.IdempotencyKey != cs.IdempotencyKey || !maps.Equal(receipt.Changeset.Allocations, cs.Allocations) || !sameProviderAllocation(receipt.Changeset.ProviderAllocation, cs.ProviderAllocation) {
-			return fmt.Errorf("retained allocation receipt differs from its changeset")
+		logged, err := json.Marshal(cs)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(stored, logged) {
+			return fmt.Errorf("retained allocation receipt differs from its issuing changeset")
 		}
 		return model.ValidateAllocationReceipt(cs.Allocations, receipt.Commit.Results)
 	})
-}
-
-func sameProviderAllocation(a, b *model.ProviderAllocation) bool {
-	return a == nil && b == nil || a != nil && b != nil && *a == *b
 }
 
 func encodeIdentityArchive(rows []driver.DerivedRow, head model.Revision) ([]byte, error) {

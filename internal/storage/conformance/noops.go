@@ -20,6 +20,7 @@ func noopReceipts(t *testing.T, factory Factory) {
 	requests := update(recordLock("pl-noop"), driver.LockKey{Kind: driver.LockSentinel, Sentinel: sentinel})
 	h := header(meta, requests)
 	h.Method, h.IdempotencyKey, h.RequestHash = "bead.update", "noop", "digest"
+	h.AttemptID, h.AgentLabel = "abcde12345", "ignored-for-system"
 	h.Response = model.Commit{Results: []model.OpResult{{Ref: ref("pl-noop"), Revision: model.Natural64(1)}}, Warnings: []model.Warning{}}
 	commit := func(h driver.ChangesetHeader) (model.Commit, error) {
 		tx := begin(t, ctx, s, lease, requests)
@@ -54,6 +55,20 @@ func noopReceipts(t *testing.T, factory Factory) {
 	}
 	if entry, err := r.ChangesetByKey(ctx, "system:conformance", "", h.Method, h.IdempotencyKey); err != nil || entry != nil {
 		t.Fatalf("fabricated no-op changeset=%+v %v", entry, err)
+	}
+	// The backup reader must identify the physical receipt even when the
+	// operation published no changeset. Every driver stores the same G4 key.
+	expected := driver.ReceiptDigest([]byte(`["system:conformance","","bead.update","noop"]`), h.RequestHash, h.AttemptID)
+	seen := 0
+	err = r.(driver.NativeAllocationReceiptReader).VisitRetainedAllocationReceipts(ctx, model.Natural64(0), func(digest string, row driver.IdempotencyRecord) error {
+		if digest != expected || row.RequestHash != h.RequestHash || row.AttemptID != h.AttemptID || row.Commit.Revision != first.Revision || row.Changeset.Kind != "" {
+			t.Fatalf("retained no-op differs from its durable G4 scope: %s %+v", digest, row)
+		}
+		seen++
+		return nil
+	})
+	if err != nil || seen != 1 {
+		t.Fatalf("retained no-op count %d: %v", seen, err)
 	}
 	// Advance an unrelated row. Replay retains the original response while a
 	// fresh key uses the current head and preserves the old row revision.

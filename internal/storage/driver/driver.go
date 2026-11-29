@@ -1033,8 +1033,9 @@ type WriteTx interface {
 
 // NativeAllocationReceiptReader streams duplicate responses that are still
 // retained within G4's window, strictly after the given cutover and through
-// the reader's pinned revision. Native full dumps compare these witnesses to
-// immutable changesets. Their expiry cannot remove allocation history.
+// the reader's pinned revision. For each receipt pass its digest derived from
+// its physical G4 key, request hash and attempt independently of the embedded
+// changeset. Expiry does not remove allocation history.
 type NativeAllocationReceiptReader interface {
-	VisitRetainedAllocationReceipts(context.Context, model.Revision, func(IdempotencyRecord) error) error
+	VisitRetainedAllocationReceipts(context.Context, model.Revision, func(string, IdempotencyRecord) error) error
 }

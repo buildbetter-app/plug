@@ -15,6 +15,7 @@ func addAllocationSchemas(schemas map[string]any) {
 	schemas["OpResult"].(map[string]any)["properties"].(map[string]any)["prefixDecision"] = ref
 	schemas["Changeset"].(map[string]any)["properties"].(map[string]any)["allocations"] = map[string]any{"type": "object", "additionalProperties": ref}
 	digest := map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$"}
+	schemas["Changeset"].(map[string]any)["properties"].(map[string]any)["allocationReceiptDigest"] = digest
 	schemas["Changeset"].(map[string]any)["properties"].(map[string]any)["providerAllocation"] = map[string]any{"type": "object", "required": []any{"namespace", "generation", "checkpointDigest", "idsDigest", "count"}, "additionalProperties": false, "properties": map[string]any{
 		"namespace": map[string]any{"type": "string", "minLength": 1, "maxLength": 512}, "generation": map[string]any{"type": "integer", "minimum": 1}, "checkpointDigest": digest, "idsDigest": digest, "count": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000},
 	}}

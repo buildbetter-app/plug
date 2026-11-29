@@ -63,7 +63,34 @@ func PrincipalKey(principal model.PrincipalRef) (string, error) {
 	if _, err := json.Marshal(principal); err != nil {
 		return "", fmt.Errorf("idempotency principal: %w", err)
 	}
-	return principal.Kind + ":" + principal.ID, nil
+	return principalName(principal), nil
+}
+
+func principalName(p model.PrincipalRef) string { return p.Kind + ":" + p.ID }
+
+// ReceiptScopeKey is the durable G4 lookup tuple, encoded identically in SQL
+// and memory. Only anonymous callers use the additional agent label.
+func ReceiptScopeKey(principal, agent, method, key string) []byte {
+	if !strings.HasPrefix(principal, "anonymous:") {
+		agent = ""
+	}
+	raw, _ := json.Marshal([4]string{principal, agent, method, key})
+	return raw
+}
+
+// ReceiptDigest also binds the request and writer attempt. A different request
+// may reuse the same key at the same ledger head once the G4 window expires.
+func ReceiptDigest(scope []byte, requestHash, attemptID string) string {
+	raw, _ := json.Marshal([3]string{string(scope), requestHash, attemptID})
+	return model.CanonicalDigest(raw)
+}
+
+func (h *ChangesetHeader) AllocationReceiptDigest() string {
+	if h.IdempotencyKey == "" || h.ProviderAllocation == nil && len(h.Allocations) == 0 {
+		return ""
+	}
+	scope := ReceiptScopeKey(principalName(h.Principal), h.AgentLabel, h.Method, h.IdempotencyKey)
+	return ReceiptDigest(scope, h.RequestHash, h.AttemptID)
 }
 
 // ValidateCheckpointKey accepts a nonempty opaque key without edge whitespace

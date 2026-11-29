@@ -253,6 +253,10 @@ func cloneAuditStrings(v []string) []string {
 // ValidateEvents checks the complete ordered plan without consulting live
 // graph or ontology state. Only the trusted Writer can establish those facts.
 func (c Changeset) ValidateEvents() error {
+	keyedAllocation := c.IdempotencyKey != "" && (c.ProviderAllocation != nil || len(c.Allocations) != 0)
+	if keyedAllocation && !lowercaseHex(c.AllocationReceiptDigest, 64) || !keyedAllocation && c.AllocationReceiptDigest != "" {
+		return fmt.Errorf("invalid allocation receipt digest")
+	}
 	if a := c.ProviderAllocation; a != nil {
 		if c.Kind != ChangesetWrite {
 			return fmt.Errorf("invalid changeset kind for provider allocation")

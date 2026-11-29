@@ -369,7 +369,7 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 	// publication. Validate it against the actual changes and allocated
 	// revision before touching any graph, version, log or receipt row. Clone
 	// first so the SQL transaction owns every nested collection and source pin.
-	entry := model.Changeset{Revision: revision, Branch: model.Natural64(0), Incarnation: h.Incarnation, Kind: h.Kind, Time: when, Principal: h.Principal, Chain: h.Chain, IdempotencyKey: h.IdempotencyKey, ProviderAllocation: h.ProviderAllocation, Allocations: h.Allocations, Mutators: h.Mutators, Changes: h.Changes, Events: model.CloneEventDescriptors(h.Events)}
+	entry := model.Changeset{Revision: revision, Branch: model.Natural64(0), Incarnation: h.Incarnation, Kind: h.Kind, Time: when, Principal: h.Principal, Chain: h.Chain, IdempotencyKey: h.IdempotencyKey, AllocationReceiptDigest: h.AllocationReceiptDigest(), ProviderAllocation: h.ProviderAllocation, Allocations: h.Allocations, Mutators: h.Mutators, Changes: h.Changes, Events: model.CloneEventDescriptors(h.Events)}
 	if err := model.ValidateAllocationReceipt(h.Allocations, h.Response.Results); err != nil {
 		return zero, err
 	}

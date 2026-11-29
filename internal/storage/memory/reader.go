@@ -537,7 +537,7 @@ func (r *reader) ChangesetByKey(ctx context.Context, principal, agent, method, k
 	return &entry.Changeset, nil
 }
 
-func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after model.Revision, visit func(driver.IdempotencyRecord) error) error {
+func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after model.Revision, visit func(string, driver.IdempotencyRecord) error) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if err := r.check(ctx); err != nil {
@@ -548,7 +548,7 @@ func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after mode
 		return err
 	}
 	now := r.now()
-	for _, entry := range r.state.replays {
+	for key, entry := range r.state.replays {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -563,7 +563,8 @@ func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after mode
 		if err != nil {
 			return err
 		}
-		if err := visit(copy); err != nil {
+		scope := driver.ReceiptScopeKey(key.principal, key.agent, key.method, key.key)
+		if err := visit(driver.ReceiptDigest(scope, copy.RequestHash, copy.AttemptID), copy); err != nil {
 			return err
 		}
 	}

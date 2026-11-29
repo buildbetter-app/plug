@@ -1306,11 +1306,109 @@ func TestClosedWorkflowDemotionReservesItsTerminalIDWithTheOrdinaryDelete(t *tes
 	if err != nil || len(log) != 1 || log[0].Revision != claim.From || log[0].ProviderAllocation == nil || log[0].ProviderAllocation.Seal() != claim.ProviderSeal || len(log[0].Changes) != 1 || log[0].Changes[0].Op != model.OpDelete {
 		t.Fatalf("joint changeset: %+v %v", log, err)
 	}
-	for _, mode := range []string{"head", "full"} {
-		if _, _, err := restore.Dump(ctx, store, mode); err != nil {
-			t.Fatal(mode, err)
-		}
+	receipt, err := r.IdempotencyByKey(ctx, "user:fixture", "", meta.Method, meta.IdempotencyKey)
+	if err != nil || receipt == nil || receipt.Changeset.AllocationReceiptDigest == "" {
+		t.Fatalf("keyed demotion receipt: %+v %v", receipt, err)
 	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("retained receipt proof in offline backups", func(t *testing.T) {
+		// Publish genuine no-ops with the same response revision. Match even
+		// the request hash and attempt so only the physical G4 scope differs.
+		otherMethod := "bead.update"
+		for _, h := range []driver.ChangesetHeader{
+			{Method: meta.Method, IdempotencyKey: strings.Repeat("7", 32)},
+			{Method: otherMethod, IdempotencyKey: meta.IdempotencyKey},
+		} {
+			tx, err := store.Write(ctx, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Close()
+			if _, err = tx.Lock(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tx.Head(ctx); err != nil {
+				t.Fatal(err)
+			}
+			h.Incarnation, h.Principal, h.Kind = head.Incarnation, owner, model.ChangesetWrite
+			h.AttemptID, h.RequestHash = receipt.AttemptID, receipt.RequestHash
+			noop, err := tx.(driver.NoopCommitter).CommitNoop(ctx, h)
+			if err != nil || noop.Revision != claim.From {
+				t.Fatalf("no-op at issuance revision %s: %+v %v", claim.From, noop, err)
+			}
+		}
+		if err := lease.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Alter just the receipt's stored changeset, leaving its physical key,
+		// response, log, registry and checkpoint exactly as the writer left them.
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		issuer := string(driver.ReceiptScopeKey("user:fixture", "", meta.Method, meta.IdempotencyKey))
+		noop := string(driver.ReceiptScopeKey("user:fixture", "", otherMethod, meta.IdempotencyKey))
+		var original []byte
+		if err := db.QueryRowContext(ctx, "SELECT changeset FROM replays WHERE scope=?", issuer).Scan(&original); err != nil || len(original) == 0 {
+			t.Fatalf("stored issuing changeset: %v", err)
+		}
+		write := func(t *testing.T, scope string, data []byte) {
+			t.Helper()
+			res, err := db.ExecContext(ctx, "UPDATE replays SET changeset=? WHERE scope=?", data, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := res.RowsAffected(); err != nil || n != 1 {
+				t.Fatalf("modified %d receipt rows: %v", n, err)
+			}
+		}
+		forged := receipt.Changeset
+		a := *forged.ProviderAllocation
+		a.CheckpointDigest = strings.Repeat("9", 64)
+		forged.ProviderAllocation = &a
+		withoutAllocation := receipt.Changeset
+		withoutAllocation.ProviderAllocation = nil
+		withoutAllocation.AllocationReceiptDigest = ""
+		for _, tc := range []struct {
+			name, scope, want string
+			changeset         []byte
+		}{
+			{"valid same-head no-ops", issuer, "", original},
+			{"absent issuing proof", issuer, "missing its issuing changeset", nil},
+			{"empty issuing proof", issuer, "missing its issuing changeset", []byte{}},
+			{"forged ordinary write", issuer, "differs from its issuing changeset", testJSON(t, withoutAllocation)},
+			{"forged issuing allocation", issuer, "differs from its issuing changeset", testJSON(t, forged)},
+			{"issuing proof on a no-op", noop, "wrong issuing identity", original},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				write(t, tc.scope, tc.changeset)
+				if tc.scope == issuer {
+					defer write(t, issuer, original)
+				} else {
+					defer write(t, noop, nil)
+				}
+				offline := openSQLite(t, path)
+				defer offline.Close()
+				for _, mode := range []string{"head", "full"} {
+					data, _, err := restore.Dump(ctx, offline, mode)
+					if tc.want == "" {
+						if len(data) == 0 || err != nil {
+							t.Fatalf("%s rejected valid same-head receipts: %v", mode, err)
+						}
+					} else if len(data) != 0 || err == nil || !strings.Contains(err.Error(), tc.want) {
+						t.Fatalf("%s exported %d bytes, error %v, want %q", mode, len(data), err, tc.want)
+					}
+				}
+			})
+		}
+	})
 }
 
 // Seed the provider's terminal null through its real SQLite checkpoint owner.
@@ -1726,15 +1824,15 @@ func (r identityDumpReader) Changesets(ctx context.Context, c *driver.Cursor, li
 	}
 	return log, nil
 }
-func (r identityDumpReader) VisitRetainedAllocationReceipts(ctx context.Context, at model.Revision, visit func(driver.IdempotencyRecord) error) error {
-	return r.NativeAllocationReceiptReader.VisitRetainedAllocationReceipts(ctx, at, func(entry driver.IdempotencyRecord) error {
+func (r identityDumpReader) VisitRetainedAllocationReceipts(ctx context.Context, at model.Revision, visit func(string, driver.IdempotencyRecord) error) error {
+	return r.NativeAllocationReceiptReader.VisitRetainedAllocationReceipts(ctx, at, func(digest string, entry driver.IdempotencyRecord) error {
 		if r.fault == "receipt decision" && len(entry.Changeset.Allocations) > 0 {
 			entry.Commit.Results = slices.Clone(entry.Commit.Results)
 			for i := range entry.Commit.Results {
 				entry.Commit.Results[i].PrefixDecision = nil
 			}
 		}
-		return visit(entry)
+		return visit(digest, entry)
 	})
 }
 func TestNativeDumpAtCutoverBindsReceiptAndCurrentSlug(t *testing.T) {

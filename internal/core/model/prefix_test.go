@@ -60,3 +60,21 @@ func TestPrefixDecisionChecksIdentityAndReceipt(t *testing.T) {
 		t.Fatal("invalid prefix grammar")
 	}
 }
+
+// Before identity migration even a keyed write has no allocation metadata.
+// Keep the original encoding and reject this field on unrelated history.
+func TestLegacyKeyedChangesetBytesExcludeAllocationReceiptDigest(t *testing.T) {
+	const legacy = `{"revision":3,"branch":0,"incarnation":"ledger","kind":"write","time":"2026-11-29T00:00:00Z","principal":{"kind":"user","id":"operator"},"chain":[],"idempotencyKey":"old","changes":[]}`
+	var cs Changeset
+	if err := json.Unmarshal([]byte(legacy), &cs); err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(cs)
+	if err != nil || string(got) != legacy {
+		t.Fatalf("legacy bytes: %s %v", got, err)
+	}
+	cs.AllocationReceiptDigest = strings.Repeat("a", 64)
+	if _, err := json.Marshal(cs); err == nil {
+		t.Fatal("accepted a receipt digest on a write without allocations")
+	}
+}
