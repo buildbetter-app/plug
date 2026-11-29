@@ -20,17 +20,6 @@ import (
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
-// memory checkpoints are real transactional checkpoints, but intentionally do
-// not claim restart durability. The rollback-window test needs the workflow
-// provider to exercise its actual checkpoint write path, so this narrow test
-// adapter supplies only the stronger marker; all checkpoint bytes still go to
-// the real memory store.
-type rollbackPersistentCheckpointStore struct {
-	driver.CheckpointStore
-}
-
-func (rollbackPersistentCheckpointStore) Persistent() bool { return true }
-
 type rollbackWindowRuntime struct {
 	store     driver.Store
 	lease     driver.ActiveLease
@@ -81,14 +70,14 @@ func (r *rollbackWindowRuntime) setWindow(enabled bool) {
 
 func (r *rollbackWindowRuntime) installWorkflow(t *testing.T) {
 	t.Helper()
-	checkpoint, ok := r.store.(driver.CheckpointStore)
-	if !ok {
-		t.Fatal("test store lacks the checkpoint capability required by workflow")
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(r.store, r.lease)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, persistent := checkpoint.(driver.PersistentCheckpointStore); !persistent {
-		checkpoint = rollbackPersistentCheckpointStore{CheckpointStore: checkpoint}
+	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, r.lease)
+	if err != nil {
+		t.Fatal(err)
 	}
-	state := pluginhost.NewDurableState(checkpoint, r.lease, workflowplugin.Alias, "default")
 	provider, err := workflowplugin.New(state)
 	if err != nil {
 		t.Fatal(err)

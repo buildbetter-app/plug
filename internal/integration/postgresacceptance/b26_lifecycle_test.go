@@ -1548,6 +1548,40 @@ func TestNativeWorkflowHostIssuesThroughPersistentCheckpointFacade(t *testing.T)
 	}
 }
 
+// Bare Load/Save has no atomic way to prove that migration has not raced
+// issuance. Other durable state use through this facade remains available.
+type plainWorkflowCheckpoint struct{ driver.CheckpointStore }
+
+func (plainWorkflowCheckpoint) Persistent() bool { return true }
+
+func TestWorkflowIssuanceRequiresAnObservableMigrationBoundary(t *testing.T) {
+	fixture := b21Target(t, "sqlite")
+	ctx := t.Context()
+	meta, err := fixture.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := pluginhost.NewDurableState(plainWorkflowCheckpoint{fixture.cap}, fixture.lease, workflowplugin.Alias, "default")
+	p, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := workflowplugin.InvokeRequest{Mode: "ephemeral", Project: project, Template: "fixture", Checklist: []workflowplugin.ChecklistItem{{Label: "one", Title: "One"}}}
+	_, err = p.WithIdentity(workflowplugin.Alias, "default", meta.Incarnation).Invoke(ctx, model.PrincipalRef{Kind: "user", ID: "fixture"}, req, b21WriteMeta("no-marker-observation", "x.workflow.invoke"))
+	var refusal *model.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "graph or joint checkpoint observation") {
+		t.Fatalf("issuance error: %v", err)
+	}
+	cp, err := fixture.cap.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+	if err != nil || cp.Generation != 0 || len(cp.Payload) != 0 {
+		t.Fatalf("checkpoint changed on refusal: generation=%d, err=%v", cp.Generation, err)
+	}
+	after, err := fixture.store.Meta(ctx)
+	if err != nil || after.Head != meta.Head {
+		t.Fatalf("head after refused issuance: %s, %v", after.Head, err)
+	}
+}
+
 func TestPreCutoverJoinedWorkflowDemotionFencesOnlyTheMigrationMarker(t *testing.T) {
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {

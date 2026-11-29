@@ -313,7 +313,7 @@ func (d *durableAccess) currentWorkflowSnapshot(ctx context.Context, key string)
 	// Its backing checkpoint store carries the same snapshot capability.
 	store, ok := d.store.(driver.SourcePlaneSnapshotStore)
 	if !ok {
-		return nil, driver.ErrUnsupported
+		return nil, &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow identity issuance requires a graph or joint checkpoint observation"}}
 	}
 	for range 8 {
 		if err := ctx.Err(); err != nil {
