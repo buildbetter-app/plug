@@ -65,6 +65,13 @@ func openSQLite(t *testing.T, path string) driver.Store {
 
 func migratedShadow(t *testing.T, maxMemberships int, configure ...func(*ontology.Source)) (string, report, ontology.Document) {
 	t.Helper()
+	return migratedShadowWithSeed(t, maxMemberships, nil, configure...)
+}
+
+// A seed may add retained graph history before sealing the shadow. It reports
+// its additional live memberships and commits for the exact receipt checks.
+func migratedShadowWithSeed(t *testing.T, maxMemberships int, seed func(driver.Store, driver.ActiveLease) (int, uint64), configure ...func(*ontology.Source)) (string, report, ontology.Document) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	input := filepath.Join(dir, "input.sqlite")
@@ -130,6 +137,12 @@ func migratedShadow(t *testing.T, maxMemberships int, configure ...func(*ontolog
 	if err != nil || !slices.Equal(doc.Labels, []string{"stable", "urgent"}) || string(testJSON(t, doc.Fields["labels"])) != `["stable","urgent"]` {
 		t.Fatalf("pipeline label mirrors missing: %s, %v", legacy, err)
 	}
+	wantMembers, wantRevision := 1, uint64(4)
+	if seed != nil {
+		members, revisions := seed(source, l)
+		wantMembers += members
+		wantRevision += revisions
+	}
 	if err := l.Release(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +181,7 @@ func migratedShadow(t *testing.T, maxMemberships int, configure ...func(*ontolog
 	if err := json.Unmarshal(stdout.Bytes(), &verified); err != nil {
 		t.Fatal(err)
 	}
-	if verified.Scopes != 3 || verified.Memberships != 1 || verified.Commitment.Revision != 4 || verified.RetainedHistorySHA256 == "" {
+	if verified.Scopes != 3 || verified.Memberships != wantMembers || verified.Commitment.Revision != wantRevision || verified.RetainedHistorySHA256 == "" {
 		t.Fatalf("unexpected receipt: %+v", verified)
 	}
 	if err := Run(ctx, args, io.Discard); err == nil {

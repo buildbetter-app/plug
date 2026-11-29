@@ -1,12 +1,22 @@
 package scoperehearsal
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/server/composition"
+	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	"github.com/buildbetter-app/plugs/internal/server/transport/inprocess"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -98,6 +108,112 @@ func TestHistoryCaptureRejectsMissingMoveInChangesets(t *testing.T) {
 			_, err := capture(ctx, s, missingInterval{r, tc.op}, meta.HistoryFloor)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T) {
+	ctx := t.Context()
+	const privateID = "private-parent"
+	const privateTitle = "Confidential parent"
+	by := model.PrincipalRef{Kind: "user", ID: "view-reader"}
+	var historical model.Revision
+	path, proof, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithIDGenerator(func() (string, error) { return privateID, nil }))
+		changes := model.ChangeSet{Ops: []model.Op{
+			{Kind: model.OpCreate, Create: &model.CreateOp{Key: "parent", Type: "issue", Project: "Current", Fields: map[string]any{"title": privateTitle}}},
+			{Kind: model.OpLink, Link: &model.LinkOp{From: model.RefByID("task-1", "0"), To: model.Ref{Key: "parent"}, LinkKind: "parent-child"}},
+		}}
+		commit, err := writer.Apply(ctx, by, changes, model.WriteMeta{Method: "tx.apply", Project: "Current", IdempotencyKey: strings.Repeat("e", 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		historical = commit.Revision
+		return 1, 1
+	})
+	read := rpc.WithPrincipal(ctx, by)
+	for _, dedicated := range []bool{false, true} {
+		name := "point_policy"
+		if dedicated {
+			name = "dedicated_view_policy"
+		}
+		t.Run(name, func(t *testing.T) {
+			var denyChild bool
+			var pointCalls, viewCalls int
+			cfg := composition.Config{
+				Driver: "sqlite", DSN: path, Project: "Current",
+				Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+				NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+					pointCalls++
+					at := current.Snapshot().At
+					if caller.ID != by.ID || at == nil || at.String() != model.Natural64(proof.Commitment.Revision).String() {
+						t.Fatalf("historical view authorized against wrong principal or snapshot: %+v @ %v", caller, at)
+					}
+					switch {
+					case ref.ID == privateID:
+						return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+					case ref.ID == "task-1" && denyChild:
+						return &model.Error{Data: model.ErrorData{Code: "not_found"}}
+					default:
+						return nil
+					}
+				},
+			}
+			if dedicated {
+				cfg.AuthorizeRead = func(_ context.Context, caller model.PrincipalRef, resource model.ResourceRef, project string) error {
+					viewCalls++
+					if caller.ID != by.ID || project != "Current" || resource.Kind != "bead" {
+						t.Fatalf("unexpected dedicated view subject: %+v %q %+v", caller, project, resource)
+					}
+					if resource.Ref.ID == privateID || denyChild {
+						return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+					}
+					return nil
+				}
+			}
+			rt, err := composition.Open(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close(context.Background())
+			c, err := client.New(inprocess.New(rt.RPC), "Current", "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, revoked := range []bool{false, true} {
+				denyChild = revoked
+				reply, err := c.Call(read, "view.run", map[string]any{
+					"asOf":       map[string]any{"revision": historical},
+					"definition": map[string]any{"filter": map[string]any{"types": []string{"issue"}}},
+				}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var result struct {
+					Items []struct {
+						ID     string
+						Parent map[string]bool
+					}
+				}
+				if err := json.Unmarshal(reply.JSON, &result); err != nil || bytes.Contains(reply.JSON, []byte(privateID)) || bytes.Contains(reply.JSON, []byte(privateTitle)) {
+					t.Fatalf("historical view disclosed a denied row or parent: %s (%v)", reply.JSON, err)
+				}
+				if revoked {
+					if len(result.Items) != 0 {
+						t.Fatalf("revoked row returned: %s", reply.JSON)
+					}
+				} else if len(result.Items) != 1 || result.Items[0].ID != "task-1" || len(result.Items[0].Parent) != 1 || !result.Items[0].Parent["exists"] {
+					t.Fatalf("expected readable child with an existence-only parent: %s", reply.JSON)
+				}
+			}
+			if dedicated && (viewCalls == 0 || pointCalls != 0) || !dedicated && pointCalls == 0 {
+				t.Fatalf("unexpected authorization routing: point=%d dedicated=%d", pointCalls, viewCalls)
+			}
+			reply, err := c.Call(read, "event.list", map[string]any{"filter": map[string]any{}, "limit": 10}, "")
+			var absent *wire.Error
+			if !errors.As(err, &absent) || absent.Data.Code != "method_not_found" || len(reply.JSON) != 0 {
+				t.Fatalf("event.list admitted with no event authority: %s %v", reply.JSON, err)
 			}
 		})
 	}

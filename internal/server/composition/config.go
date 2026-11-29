@@ -446,7 +446,7 @@ func (a runtimeEventAuthorization) ReadResource(ctx context.Context, by model.Pr
 }
 
 func eventAuthorizationRequired(config Config, authConfig authn.Config) bool {
-	return config.AuthorizeRead != nil || config.AuthorizeReadBatch != nil ||
+	return config.NodeReadAccess != nil || config.AuthorizeRead != nil || config.AuthorizeReadBatch != nil ||
 		(authConfig.AuthorizationInstalled != nil && authConfig.AuthorizationInstalled()) ||
 		(config.Ontology != nil && (config.Ontology.AuthorizeRead != nil || config.Ontology.Authorizer != nil))
 }
@@ -922,10 +922,24 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if config.NativeImportOntology && meta.Head.IsZero() {
 		bootstrapOntology = ontology
 	}
+	viewRead := config.AuthorizeRead
+	if viewRead == nil && config.AuthorizeReadBatch == nil && config.NodeReadAccess != nil {
+		// View content may be historical. Evaluate each point decision at the
+		// current head, as for a node lookup; viewops handles denied rows and
+		// discloses only parent existence without an explicit parent projection.
+		viewRead = func(ctx context.Context, by model.PrincipalRef, resource model.ResourceRef, _ string) error {
+			current, err := service.ReadAsOf(ctx, r.Store, nil)
+			if err != nil {
+				return err
+			}
+			defer current.Close()
+			return config.NodeReadAccess(ctx, by, current, resource.Ref)
+		}
+	}
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
 		Views:                config.ViewReader,
 		Readiness:            config.Readiness,
-		AuthorizeRead:        config.AuthorizeRead,
+		AuthorizeRead:        viewRead,
 		AuthorizeReadBatch:   config.AuthorizeReadBatch,
 		EpicProgress:         config.EpicProgress,
 		ParentProjection:     config.ParentProjection,
