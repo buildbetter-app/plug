@@ -421,7 +421,7 @@ func (s *Service) compactionRecordAt(ctx context.Context, by model.PrincipalRef,
 	if record == nil || record.Kind != "bead" {
 		return storedBead{}, failure("not_found", "compaction version was not found")
 	}
-	doc, err := s.ontology.decodeRecord(record)
+	doc, err := s.ontology.decodeRecord(*record)
 	if err != nil || doc.ID != ref.ID {
 		return storedBead{}, failure("internal_error", "invalid compaction history record")
 	}
