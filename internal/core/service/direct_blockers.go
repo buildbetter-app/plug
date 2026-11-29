@@ -372,38 +372,70 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 // rules as the full decoder, without decoding unrelated edges or properties.
 func waitsForParent(body []byte) (*model.Ref, error) {
 	var routing struct {
-		Parent *model.Ref
-		Links  []struct {
-			Kind       json.RawMessage
-			TargetKind json.RawMessage
-			To         json.RawMessage
-		}
+		Parent singleRoutingMember
+		Links  singleRoutingMember
 	}
 	if err := json.Unmarshal(body, &routing); err != nil {
 		return nil, err
 	}
-	doc := pipeline.Document{Parent: routing.Parent}
-	for _, link := range routing.Links {
-		var kind string
-		if json.Unmarshal(link.Kind, &kind) != nil || kind != "parent-child" {
-			continue
-		}
-		var targetKind model.LinkTargetKind
-		if link.TargetKind != nil {
-			if err := json.Unmarshal(link.TargetKind, &targetKind); err != nil {
-				return nil, err
-			}
-		}
-		if targetKind == model.LinkTargetExternal {
-			continue
-		}
-		var target model.Ref
-		if err := json.Unmarshal(link.To, &target); err != nil {
+	doc := pipeline.Document{}
+	if routing.Parent != nil && string(routing.Parent) != "null" {
+		parent, err := waitsForParentRef(routing.Parent)
+		if err != nil {
 			return nil, err
 		}
-		doc.Links = append(doc.Links, pipeline.Link{Kind: kind, To: target, TargetKind: targetKind})
+		doc.Parent = &parent
+	}
+	var links []json.RawMessage
+	if routing.Links != nil {
+		if err := json.Unmarshal(routing.Links, &links); err != nil {
+			return nil, err
+		}
+	}
+	for _, raw := range links {
+		var kind string
+		var targetKind model.LinkTargetKind
+		var target, properties, metadata json.RawMessage
+		members := map[string]any{"kind": &kind, "to": &target, "targetKind": &targetKind, "properties": &properties, "metadata": &metadata}
+		if err := model.DecodeLinkMembers(raw, members); err != nil {
+			return nil, err
+		}
+		if !model.ValidLinkKind(kind) || target == nil {
+			return nil, failure("invalid_params", "stored link requires a kind and target reference")
+		}
+		if kind != "parent-child" || targetKind == model.LinkTargetExternal {
+			continue
+		}
+		parent, err := waitsForParentRef(target)
+		if err != nil {
+			return nil, err
+		}
+		doc.Links = append(doc.Links, pipeline.Link{Kind: kind, To: parent, TargetKind: targetKind})
 	}
 	return pipeline.HierarchyParent(doc)
+}
+
+// A partial decode must not silently select the last of two routing values.
+type singleRoutingMember json.RawMessage
+
+func (r *singleRoutingMember) UnmarshalJSON(raw []byte) error {
+	if *r != nil {
+		return failure("invalid_params", "duplicate stored routing member")
+	}
+	*r = append(singleRoutingMember(nil), raw...)
+	return nil
+}
+
+func waitsForParentRef(raw []byte) (model.Ref, error) {
+	var ref model.Ref
+	members := map[string]any{"id": &ref.ID, "branch": &ref.Branch}
+	if err := model.DecodeLinkMembers(raw, members); err != nil {
+		return model.Ref{}, err
+	}
+	if err := driver.ValidateHierarchyRef(ref); err != nil {
+		return model.Ref{}, err
+	}
+	return ref, nil
 }
 
 // readOntologySource obtains the protected row at the caller's pinned view.

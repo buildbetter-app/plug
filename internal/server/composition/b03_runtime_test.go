@@ -851,4 +851,28 @@ func TestConfiguredBlockerExplanationAuthorizesBeforeEvaluatingStoredTargets(t *
 	}
 	visible = true
 	runtimeRefusal(t, transport, "view.explain", params(), "internal_error")
+	// Last-member-wins decoding could mistake a concealed child for a nonmember
+	// and turn an incomplete all-children predicate into a satisfied verdict.
+	for name, route := range map[string]string{
+		"duplicate-kind":        `"links":[{"kind":"parent-child","kind":"relates-to","to":{"id":"spawner"}}]`,
+		"case-folded-kind":      `"links":[{"Kind":"parent-child","to":{"id":"spawner"}}]`,
+		"duplicate-target-kind": `"links":[{"kind":"parent-child","targetKind":"local","targetKind":"external","to":{"id":"spawner"}}]`,
+		"duplicate-parent-id":   `"parent":{"id":"spawner","id":"another"}`,
+		"duplicate-links":       `"links":[{"kind":"parent-child","to":{"id":"spawner"}}],"links":[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"id":"concealed","type":"issue","project":"private","fields":{"status":"todo"},` + route + `}`)
+			_, err := conformance.Seed(ctx, store, host.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+				Ref: hidden, Kind: "bead", Op: model.OpPatch, Body: body, Graph: &conformance.FixtureGraphSource{},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			visible = false
+			check(viewops.DirectBlockerUnknown)
+			visible = true
+			runtimeRefusal(t, transport, "view.explain", params(), "internal_error")
+		})
+	}
+
 }
