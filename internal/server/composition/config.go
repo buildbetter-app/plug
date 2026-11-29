@@ -109,11 +109,13 @@ type EventAuthorization interface {
 // separate so an invalid combination can be refused before any listener is
 // opened. UI is enabled for shared servers and disabled by in-process callers.
 type Config struct {
-	Driver  string
-	DSN     string
-	Project string
-	Address string
-	UI      bool
+	// Authority is the operator-controlled DNS endpoint used in node URIs.
+	Authority string
+	Driver    string
+	DSN       string
+	Project   string
+	Address   string
+	UI        bool
 	// RollbackWindow refuses newly created user-content kinds without an
 	// actual canonical reverse Beads mapping. It defaults to false and is a
 	// prepared switch-day control; it is never enabled by a live action here.
@@ -505,6 +507,11 @@ func validateOntologySourceRef(ref model.Ref) error {
 }
 
 func normalizeConfig(config Config) (Config, error) {
+	if config.Authority != "" {
+		if err := model.ValidateNodeAuthority(config.Authority); err != nil {
+			return Config{}, err
+		}
+	}
 	config.Driver = strings.ToLower(strings.TrimSpace(config.Driver))
 	if config.Driver == "" {
 		config.Driver = "memory"

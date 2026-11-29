@@ -7,7 +7,7 @@ import (
 )
 
 func TestNodeReferenceUnionAndSlugGrammar(t *testing.T) {
-	for _, raw := range []string{`{}`, `null`, `{"slug":null}`, `{"id":""}`, `{"ID":"a"}`, `{"slug":"X"}`, `{"id":"a","slug":"a"}`, `{"id":"a","\\u0069d":"b"}`} {
+	for _, raw := range []string{`{}`, `null`, `{"slug":null}`, `{"id":""}`, `{"ID":"a"}`, `{"slug":"X"}`, `{"id":"a","slug":"a"}`, `{"id":"a","\u0069d":"b"}`} {
 		r := NodeRefByID("unchanged")
 		if err := json.Unmarshal([]byte(raw), &r); err == nil || r.Value() != "unchanged" {
 			t.Fatalf("invalid input %s changed reference or succeeded", raw)

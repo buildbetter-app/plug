@@ -58,6 +58,8 @@ func ParseConfig(data []byte) (Config, error) {
 			config.Driver, err = configString(raw, key)
 		case "dsn":
 			config.DSN, err = configString(raw, key)
+		case "authority":
+			config.Authority, err = configString(raw, key)
 		case "address":
 			config.Address, err = configString(raw, key)
 		case "project":
@@ -213,6 +215,8 @@ func canonicalConfigKey(key string) (string, bool) {
 		return "driver", true
 	case "dsn", "storage.dsn":
 		return "dsn", true
+	case "authority", "server.authority":
+		return "authority", true
 	case "listen", "address", "server.listen", "server.address":
 		return "address", true
 	case "project", "server.project":
