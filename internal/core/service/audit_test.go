@@ -157,6 +157,9 @@ func TestDecodeOntologySourceRejectsAmbiguousAndUnsupportedBodies(t *testing.T) 
 		{"non-object", `[]`},
 		{"unknown-document-member", `{"digest":"asserted"}`},
 		{"unknown-envelope-member", `{"base":{},"digest":"asserted"}`},
+		{"zero-marker", `{"base":{},"migrationRevision":0}`},
+		{"negative-marker", `{"base":{},"migrationRevision":-1}`},
+		{"null-marker", `{"base":{},"migrationRevision":null}`},
 		{"duplicate-envelope-member", `{"base":{},"base":{}}`},
 		{"duplicate-document-member", `{"base":{"statuses":{},"statuses":{}}}`},
 		{"unknown-overlay-member", `{"base":{},"overlays":{"project":{"decision":true}}}`},
@@ -172,61 +175,56 @@ func TestDecodeOntologySourceRejectsAmbiguousAndUnsupportedBodies(t *testing.T) 
 	}
 }
 
-func TestNativeRestoreLegacyDecoderRequiresLegacyShapeOrMarker(t *testing.T) {
-	customType := ontology.Type{Name: "Custom", Workflow: "issue", Fields: map[string]ontology.Field{"title": {Type: "string"}}}
-	beadBody, err := json.Marshal(pipeline.Document{
-		ID:     "custom-1",
-		Type:   "custom",
-		Fields: map[string]any{"status": "todo", "title": "legacy", "priority": 3, "template": false},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestNativeRestoreSelectsFieldContractOnlyAtPublishedMarker(t *testing.T) {
 	legacy := ontology.LegacyDefaultDocument()
-	legacy.Types["custom"] = customType
-	legacyBody, err := MarshalOntologySource(OntologySource{Base: legacy})
-	if err != nil {
-		t.Fatal(err)
-	}
-	records := []driver.Record{
-		{Ref: model.RefByID("ontology/beads-import", model.Natural64(0)), Kind: "ontology", Revision: model.Natural64(1), Body: legacyBody},
-		{Ref: model.RefByID("custom-1", model.Natural64(0)), Kind: "bead", Revision: model.Natural64(1), Body: beadBody},
-	}
-	if err := ValidateNativeRestoreRecords(records); err != nil {
-		t.Fatalf("legacy source refused: %v", err)
-	}
-
 	modern := ontology.DefaultDocument()
-	modern.Types["custom"] = customType
-	modernBody, err := MarshalOntologySource(OntologySource{Base: modern})
-	if err != nil {
-		t.Fatal(err)
-	}
-	records[0].Body = modernBody
-	if err := ValidateNativeRestoreRecords(records); err == nil {
-		t.Fatal("modern source without marker was accepted")
-	}
-
-	revision := model.Natural64(42)
-	markedBody, err := MarshalOntologySource(OntologySource{Base: legacy, MigrationRevision: &revision})
-	if err != nil {
-		t.Fatal(err)
-	}
-	records[0].Body = markedBody
-	if err := ValidateNativeRestoreRecords(records); err == nil {
-		t.Fatal("marked post-migration source was accepted")
-	}
-
-	// A custom pre-cutover catalog can declare optional fields on issue
-	// while its other types still carry implicit D25 fields.
-	records[0].Ref = model.RefByID("ontology/custom", model.Natural64(0))
-	records[0].Body = modernBody
-	if err := ValidateNativeRestoreRecords(records); err != nil {
-		t.Fatalf("unmarked custom source refused its own write: %v", err)
-	}
-	records[0].Body = markedBody
-	if err := ValidateNativeRestoreRecords(records); err == nil {
-		t.Fatal("marked custom source accepted undeclared fields")
+	custom := ontology.Type{Name: "Custom", Workflow: "issue"}
+	legacy.Types["custom"] = custom
+	modern.Types["custom"] = custom
+	marked := ontology.DefaultDocument()
+	marked.Types["custom"] = custom
+	workflow := marked.Workflows["issue"]
+	workflow.Transitions = nil
+	marked.Workflows["issue"] = workflow
+	marker := model.Revision("42")
+	for _, tc := range []struct {
+		name         string
+		base         ontology.Document
+		marker       *model.Revision
+		observed     model.Revision
+		beadRevision model.Revision
+		priority     any
+		wantError    string
+	}{
+		{"historical", legacy, nil, "1", "1", 3, ""},
+		{"matching-declaration-on-other-type", modern, nil, "1", "1", 3, ""},
+		{"legacy-invalid-value", modern, nil, "1", "1", 5, "native record bead/"},
+		{"future-marker", marked, &marker, "41", "41", 3, "migrationRevision"},
+		{"pre-marker-row", marked, &marker, "42", "41", 3, ""},
+		{"pre-marker-invalid-value", marked, &marker, "42", "41", 5, "native record bead/"},
+		{"at-marker", marked, &marker, "42", "42", 3, "native record bead/"},
+		{"after-marker", marked, &marker, "43", "43", 3, "native record bead/"},
+	} {
+		for _, sourceID := range []string{"ontology/beads-import", "ontology/custom"} {
+			t.Run(tc.name+"/"+sourceID, func(t *testing.T) {
+				source, err := MarshalOntologySource(OntologySource{Base: tc.base, MigrationRevision: tc.marker})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bead, err := json.Marshal(pipeline.Document{ID: "item", Type: "custom", Fields: map[string]any{"status": "todo", "priority": tc.priority, "template": false}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				records := []driver.Record{
+					{Ref: model.Ref{ID: sourceID}, Kind: "ontology", Revision: tc.observed, Body: source},
+					{Ref: model.Ref{ID: "item"}, Kind: "bead", Revision: tc.beadRevision, Body: bead},
+				}
+				err = ValidateNativeRestoreRecords(records)
+				if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+					t.Fatalf("restore = %v, want %q", err, tc.wantError)
+				}
+			})
+		}
 	}
 }
 

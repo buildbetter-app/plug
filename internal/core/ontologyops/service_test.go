@@ -31,13 +31,18 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWithSource(t, "ontology/test", ontology.DefaultDocument())
+}
+
+func newFixtureWithSource(t *testing.T, id string, base ontology.Document) *fixture {
+	t.Helper()
 	s := memory.New()
 	t.Cleanup(func() { _ = s.Close() })
 	lease, err := s.Lease(context.Background(), "ontologyops-test", driver.LeaseTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{store: s, lease: lease, base: ontology.DefaultDocument(), ref: model.Ref{ID: "ontology/test"}}
+	f := &fixture{store: s, lease: lease, base: base, ref: model.Ref{ID: id}}
 	f.seed(t, conformance.FixtureChange{Ref: f.ref, Kind: "ontology", Op: model.OpCreate, Body: marshalSource(t, service.OntologySource{Base: f.base})})
 	f.svc, err = New(s, lease, Config{Source: service.StaticOntologySource(f.ref), ValidatingPre: NoValidatingPre()})
 	if err != nil {
@@ -169,68 +174,163 @@ func TestPlanUsesActualRowsDefaultsAndDetachedRetainedRevision(t *testing.T) {
 	wantCode(t, err, "ontology_plan_stale")
 }
 
-func TestPlanPreservesPreMigrationBeadsImportMarker(t *testing.T) {
-	store := memory.New()
-	t.Cleanup(func() { _ = store.Close() })
-	lease, err := store.Lease(context.Background(), "ontologyops-beads-import", driver.LeaseTTL)
-	if err != nil {
-		t.Fatal(err)
+func TestUnmarkedBeadsEditPreservesWritesAndRestoreAfterApply(t *testing.T) {
+	ctx := context.Background()
+	f := newFixtureWithSource(t, "ontology/beads-import", ontology.LegacyDefaultDocument())
+	current := service.OntologySource{Base: f.base}
+	compiled, problems := current.Compile("1")
+	if len(problems) != 0 {
+		t.Fatal(problems)
 	}
-	ref := model.Ref{ID: "ontology/beads-import"}
-	base := ontology.LegacyDefaultDocument()
-	if _, err := conformance.Seed(context.Background(), store, lease, driver.ChangesetHeader{Time: time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC), Principal: caller}, []conformance.FixtureChange{{Ref: ref, Kind: "ontology", Op: model.OpCreate, Body: marshalSource(t, service.OntologySource{Base: base})}}); err != nil {
-		t.Fatal(err)
-	}
-	svc, err := New(store, lease, Config{Source: service.StaticOntologySource(ref), ValidatingPre: NoValidatingPre()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := svc.Plan(context.Background(), caller, PlanRequest{Document: withField(t, base, ontology.Field{Type: "boolean", Default: false})})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Changes.Document.MigrationRevision != nil {
-		t.Fatalf("pre-migration beads-import plan unexpectedly gained marker %v", result.Changes.Document.MigrationRevision)
-	}
+	runtime := service.NewOntology(compiled.Effective)
+	writer := pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime))
+	f.svc.cfg.ProtectedApplier, f.svc.cfg.OntologyRefresher = writer, runtime
+	beads := service.New(f.store, f.lease, writer, service.WithOntology(runtime))
+	existing := bead(t, "imported", "p", map[string]any{"status": "todo", "priority": 1, "template": false})
+	f.seed(t, existing)
 
-	// The native Beads restore codec treats a markerless source with explicit
-	// D25 declarations as typed. Adding one to an unrelated type must reveal
-	// incompatible rows before that source can be published.
-	row := bead(t, "imported", "p", map[string]any{"status": "todo", "priority": 2, "template": false})
-	sparse := bead(t, "sparse", "p", map[string]any{"status": "todo"})
-	if _, err := conformance.Seed(context.Background(), store, lease, driver.ChangesetHeader{Time: time.Date(2026, 10, 29, 12, 1, 0, 0, time.UTC), Principal: caller}, []conformance.FixtureChange{row, sparse}); err != nil {
-		t.Fatal(err)
-	}
-	base.Types["declared"] = ontology.Type{Name: "Declared", Workflow: "issue", Fields: map[string]ontology.Field{"priority": {Type: "integer"}}}
-	raw, err := json.Marshal(base)
+	// A matching historical declaration on an unrelated type is harmless.
+	doc := ontology.LegacyDefaultDocument()
+	doc.Types["other"] = ontology.Type{Name: "Other", Workflow: "issue", Fields: map[string]ontology.Field{
+		"priority": ontology.DefaultDocument().Types["issue"].Fields["priority"],
+	}}
+	raw, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pre := &validatingPre{violations: []ontology.Violation{{Code: "ontology_guard_failed", Message: "review required"}}}
-	svc.cfg.ValidatingPre = pre
-	result, err = svc.Plan(context.Background(), caller, PlanRequest{Document: raw})
+	plan, err := f.svc.Plan(ctx, caller, PlanRequest{Document: raw})
+	if err != nil || !plan.Changes.Ready || plan.Changes.Document.MigrationRevision != nil ||
+		plan.Changes.Migration.MigrationRevision != "" || plan.Changes.Migration.Affected != 0 {
+		t.Fatalf("unmarked plan changed the imported row's rules: %+v, %v", plan, err)
+	}
+	meta := func(key string) model.WriteMeta {
+		return model.WriteMeta{Project: "p", IdempotencyKey: strings.Repeat(key, 32)}
+	}
+	if _, err := f.svc.Apply(ctx, caller, ApplyRequest{PlanDigest: plan.PlanDigest}, meta("a")); err != nil {
+		t.Fatal(err)
+	}
+	created, err := beads.Create(ctx, caller, service.CreateRequest{Type: "issue", Fields: map[string]any{"title": "fresh"}}, meta("b"))
+	if err != nil || len(created.Results) != 1 {
+		t.Fatalf("create after apply: %+v, %v", created, err)
+	}
+	if _, err := beads.Update(ctx, caller, service.UpdateRequest{ID: existing.Ref, Fields: map[string]any{"title": "updated"}}, meta("c")); err != nil {
+		t.Fatalf("update imported row after apply: %v", err)
+	}
+	head, err := f.store.Meta(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Changes.Ready || result.Changes.Migration.MigrationRevision != "" || len(result.Changes.Migration.Rows) != 2 {
-		t.Fatalf("expected a refused markerless plan: %+v", result.Changes.Migration)
+	reader, err := f.store.Read(ctx, driver.View{Incarnation: head.Incarnation, At: &head.Head})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if result.Changes.Migration.Affected != 2 || pre.calls != 2 {
-		t.Fatalf("both issues changed field rules: affected=%d callbacks=%d", result.Changes.Migration.Affected, pre.calls)
+	defer reader.Close()
+	records, err := reader.Get(ctx, []model.Ref{f.ref, existing.Ref, created.Results[0].Ref})
+	if err != nil || len(records) != 3 {
+		t.Fatalf("stored records: %d, %v", len(records), err)
 	}
-	sparsePlan := result.Changes.Migration.Rows[1]
-	if sparsePlan.After.State.ID != "sparse" || !sparsePlan.Affected || !equalJSON(sparsePlan.Before, sparsePlan.After) || len(sparsePlan.Findings) != 1 || sparsePlan.Findings[0].Subscriber != "actual-validator" {
-		t.Fatalf("sparse row missed its validator: %+v", sparsePlan)
-	}
-	planned := result.Changes.Migration.Rows[0]
-	findings := map[string]bool{}
-	for _, finding := range planned.Findings {
-		if finding.Violation.Code == "ontology_unknown_field" {
-			findings[finding.Violation.Field] = true
+	for _, record := range records {
+		if record.Ref.ID == f.ref.ID {
+			source, err := service.DecodeOntologySource(record.Body)
+			if err != nil || source.MigrationRevision != nil || source.Base.Types["other"].Name != "Other" {
+				t.Fatalf("stored ontology after apply: %+v, %v", source, err)
+			}
+			continue
+		}
+		wantPriority := json.Number("2")
+		if record.Ref.ID == existing.Ref.ID {
+			wantPriority = json.Number("1")
+		}
+		state, err := pipeline.DecodeDocument(record.Body)
+		if err != nil || state.Fields["priority"] != wantPriority || state.Fields["template"] != false {
+			t.Fatalf("stored %s after apply: %+v, %v", record.Ref.ID, state, err)
 		}
 	}
-	if !findings["fields.priority"] || !findings["fields.template"] || planned.After.State.Fields["priority"] != json.Number("2") || planned.After.State.Fields["template"] != false {
-		t.Fatalf("expected both undeclared fields and their original values: %+v", planned)
+	if err := service.ValidateNativeRestoreRecords(records); err != nil {
+		t.Fatalf("restore refused ordinary post-apply writes: %v", err)
+	}
+}
+
+func TestUnmarkedPlanRefusesReservedFieldRedefinitions(t *testing.T) {
+	ctx := context.Background()
+	for _, project := range []string{"", "p"} {
+		for _, name := range []string{"priority", "template"} {
+			t.Run("project="+project+"/field="+name, func(t *testing.T) {
+				f := newFixtureWithSource(t, "ontology/beads-import", ontology.LegacyDefaultDocument())
+				doc := ontology.LegacyDefaultDocument()
+				doc.Types["issue"].Fields[name] = ontology.Field{Type: "string", Default: "changed"}
+				raw, err := json.Marshal(doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan, err := f.svc.Plan(ctx, caller, PlanRequest{Project: project, Document: raw})
+				wantCode(t, err, "invalid_params")
+				head, err := f.store.Meta(ctx)
+				if err != nil || plan.PlanDigest != "" || head.Head.String() != "1" {
+					t.Fatalf("refused edit changed state: %s, plan=%s, %v", head.Head, plan.PlanDigest, err)
+				}
+			})
+		}
+	}
+}
+
+func TestUnmarkedPlanRefusesDeclaredOrderingAndFieldGuards(t *testing.T) {
+	ctx := context.Background()
+	order := []ontology.SortField{{Field: "fields.title", Direction: "asc"}}
+	for _, kind := range []string{"type-order", "workflow-order", "field-guard"} {
+		for _, project := range []string{"", "p"} {
+			t.Run(kind+"/project="+project, func(t *testing.T) {
+				f := newFixture(t)
+				doc := ontology.DefaultDocument()
+				typ := doc.Types["issue"]
+				workflow := doc.Workflows["issue"]
+				workflow.Transitions = []ontology.Rule{{To: "done"}}
+				switch kind {
+				case "type-order":
+					typ.ReadyOrder = order
+				case "workflow-order":
+					workflow.ReadyOrder = order
+				case "field-guard":
+					rule := &workflow.Transitions[0]
+					rule.Guards = append(rule.Guards, ontology.Guard{Kind: ontology.FieldEquals, Field: "fields.title", Value: "reviewed"})
+				}
+				doc.Types["issue"], doc.Workflows["issue"] = typ, workflow
+				// Both inputs compile once the trusted source declares the cutover.
+				marker := model.Revision("1")
+				source := service.OntologySource{Base: doc, MigrationRevision: &marker}
+				if project != "" {
+					source.Base, source.Overlays = ontology.DeclaredDefaultDocument(), map[string]ontology.Document{project: doc}
+				}
+				if _, problems := source.Compile("1"); len(problems) != 0 {
+					t.Fatal(problems)
+				}
+				raw, err := json.Marshal(doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan, err := f.svc.Plan(ctx, caller, PlanRequest{Project: project, Document: raw})
+				wantCode(t, err, "invalid_params")
+				head, err := f.store.Meta(ctx)
+				if err != nil || head.Head.String() != "1" || plan.PlanDigest != "" {
+					t.Fatalf("unmarked behavior edit changed state: %+v, %v", plan, err)
+				}
+			})
+		}
+	}
+}
+
+func TestPlanCountsSparseRowWhenOptionalFieldRulesChange(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t, bead(t, "sparse", "p", map[string]any{"status": "todo", "priority": 2, "template": false}))
+	pre := &validatingPre{violations: []ontology.Violation{{Code: "ontology_guard_failed", Message: "review required"}}}
+	f.svc.cfg.ValidatingPre = pre
+	result, err := f.svc.Plan(context.Background(), caller, PlanRequest{Project: "p", Document: withField(t, f.base, ontology.Field{Type: "string"})})
+	if err != nil || result.Changes.Ready || result.Changes.Migration.Affected != 1 || pre.calls != 1 || len(result.Changes.Migration.Rows) != 1 {
+		t.Fatalf("optional field change missed sparse subscriber: %+v, calls=%d, %v", result, pre.calls, err)
+	}
+	row := result.Changes.Migration.Rows[0]
+	if !row.Affected || !equalJSON(row.Before, row.After) || len(row.Findings) != 1 || row.Findings[0].Subscriber != "actual-validator" {
+		t.Fatalf("sparse row changed or missed its validator: %+v", row)
 	}
 }
 
@@ -245,6 +345,11 @@ func TestPlanUsesStoredCutoverForUndeclaredOverlayFields(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
+			if tc.marker != nil {
+				workflow := f.base.Workflows["issue"]
+				workflow.Transitions = nil
+				f.base.Workflows["issue"] = workflow
+			}
 			f.seed(t, conformance.FixtureChange{Ref: f.ref, Kind: "ontology", Op: model.OpPatch,
 				Body: marshalSource(t, service.OntologySource{Base: f.base, MigrationRevision: tc.marker})},
 				bead(t, "ticket", "p", map[string]any{"status": "todo", "priority": 1, "template": true}))

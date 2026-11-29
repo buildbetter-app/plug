@@ -62,7 +62,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		}
 		candidate.Overlays[req.Project] = document
 	}
-	compiled, problems := candidate.Compile(current.guard.Ref)
+	compiled, problems := candidate.Compile(current.guard.Revision)
 	if len(problems) != 0 {
 		return PlanResult{}, failure("invalid_params", "candidate ontology does not compile")
 	}

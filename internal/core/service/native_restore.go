@@ -32,6 +32,9 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 		if record.Kind != "ontology" {
 			continue
 		}
+		if !protectedOntologyRef(record.Ref) {
+			return nativeRestoreRecordError(record, fmt.Errorf("invalid protected branch-zero ontology identity"))
+		}
 		if sourceID != "" {
 			return nativeRestoreRecordError(record, fmt.Errorf("multiple protected ontology sources (%s and %s) without a selected source identity", sourceID, record.Ref.ID))
 		}
@@ -40,13 +43,11 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 		if err != nil {
 			return nativeRestoreRecordError(record, fmt.Errorf("invalid ontology source: %w", err))
 		}
-		snapshot, problems := source.Compile(record.Ref)
+		snapshot, problems := source.Compile(record.Revision)
 		if len(problems) != 0 {
 			return nativeRestoreRecordError(record, fmt.Errorf("ontology source does not compile: %s", problems[0].Message))
 		}
-		resolve = func(project string) ontology.Effective {
-			return snapshot.Effective(project).ForRuntime()
-		}
+		resolve = snapshot.Effective
 	}
 
 	for _, record := range records {
@@ -60,6 +61,9 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			}
 			if err == nil {
 				effective := resolve(doc.Project)
+				if effective.BeforeFieldMigration(record.Revision) {
+					effective = effective.LegacyBeadsRestore()
+				}
 				state := state(doc)
 				// A native image may contain a bead already in any valid
 				// lifecycle status. Validate the final image with the ordinary

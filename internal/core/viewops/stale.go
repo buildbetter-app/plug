@@ -112,14 +112,14 @@ func (s *Service) staleOntology(ctx context.Context, reader driver.Reader, proje
 	if err != nil {
 		return ontology.Effective{}, mapped(err)
 	}
-	if len(rows) != 1 || rows[0].Kind != "ontology" || rows[0].Ref.ID != ref.ID {
+	if len(rows) != 1 || rows[0].Kind != "ontology" || rows[0].Ref.ID != ref.ID || !rows[0].Ref.Branch.IsZero() {
 		return ontology.Effective{}, failure("invalid_params", "stale selection requires a pinned protected ontology source")
 	}
 	source, err := service.DecodeOntologySource(rows[0].Body)
 	if err != nil {
 		return ontology.Effective{}, failure("invalid_params", "stale ontology source is invalid")
 	}
-	snapshot, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins)
+	snapshot, problems := source.Compile(rows[0].Revision)
 	if len(problems) != 0 {
 		return ontology.Effective{}, failure("invalid_params", "stale ontology source does not compile")
 	}

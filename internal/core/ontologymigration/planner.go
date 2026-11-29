@@ -34,18 +34,19 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 			refuse(Refusal{Code: "missing_facts", Message: pair.name + " requires an explicit revision and successfully compiled snapshot"})
 			continue
 		}
+		if marker := pair.version.Snapshot.MigrationRevision(); marker != "" {
+			order, err := marker.Compare(pair.version.Revision)
+			if err != nil || marker.IsZero() || order > 0 {
+				refuse(Refusal{Code: "invalid_params", Message: pair.name + " migration revision must be positive and no later than its source revision"})
+				continue
+			}
+		}
 		*pair.ref = Reference{Revision: model.Revision(canonical), Digest: pair.version.Snapshot.Digest()}
 	}
 	if len(report.Refusals) > 0 {
 		return finish(report), nil
 	}
-	if revision := req.Candidate.Snapshot.MigrationRevision(); revision != "" {
-		if revision.Validate() != nil || revision.IsZero() {
-			refuse(Refusal{Code: "invalid_params", Message: "candidate source migration revision must be positive"})
-			return finish(report), nil
-		}
-		report.MigrationRevision = revision
-	}
+	report.MigrationRevision = req.Candidate.Snapshot.MigrationRevision()
 	if !successor(report.Current.Revision, report.Candidate.Revision) {
 		refuse(Refusal{Code: "invalid_params", Message: "candidate ontology revision must be current revision plus one"})
 	}

@@ -294,7 +294,7 @@ func epicOntology(ctx context.Context, reader driver.Reader, locate service.Onto
 	if err != nil {
 		return ontology.Effective{}, failure("invalid_params", "invalid protected epic ontology source")
 	}
-	snapshot, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins)
+	snapshot, problems := source.Compile(rows[0].Revision)
 	if len(problems) != 0 {
 		return ontology.Effective{}, failure("invalid_params", "epic ontology source does not compile")
 	}

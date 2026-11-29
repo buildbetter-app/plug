@@ -274,6 +274,29 @@ func TestGlobalPreBindingUsesEffectiveOverlayTypes(t *testing.T) {
 	}
 }
 
+func TestPlannerRejectsSnapshotFromAfterObservedSourceRevision(t *testing.T) {
+	for _, which := range []string{"current", "candidate"} {
+		t.Run(which, func(t *testing.T) {
+			req := request(t, ontology.DeclaredDefaultDocument(), ontology.DeclaredDefaultDocument())
+			version := &req.Current
+			if which == "candidate" {
+				version = &req.Candidate
+			}
+			future := model.Revision("9")
+			snapshot, problems := version.Snapshot.AtSourceRevision(future, &future)
+			if len(problems) != 0 {
+				t.Fatal(problems)
+			}
+			version.Snapshot = snapshot
+			p := build(t, req, rowsFor(t, req), noPre())
+			r := p.Report()
+			if p.Ready() || len(r.Refusals) != 1 || r.Refusals[0].Code != "invalid_params" || !strings.Contains(r.Refusals[0].Message, which+" migration revision") {
+				t.Fatalf("accepted mismatched %s revision: %+v", which, r)
+			}
+		})
+	}
+}
+
 func TestSparseRowDefaultsAndCallbackUseCutoverFieldContract(t *testing.T) {
 	revision := model.Revision("1")
 	for _, tc := range []struct {
@@ -290,9 +313,22 @@ func TestSparseRowDefaultsAndCallbackUseCutoverFieldContract(t *testing.T) {
 			typ.Fields = map[string]ontology.Field{"planned": {Type: "boolean", Default: true}}
 			candidate := map[string]ontology.Document{"p": {Types: map[string]ontology.Type{"issue": typ}}}
 			base := ontology.DefaultDocument()
+			if tc.marker != nil {
+				workflow := base.Workflows["issue"]
+				workflow.Transitions = nil
+				base.Workflows["issue"] = workflow
+			}
+			currentSource, problems := compiled(t, base, current, nil).AtSourceRevision("7", tc.marker)
+			if len(problems) != 0 {
+				t.Fatal(problems)
+			}
+			nextSource, problems := compiled(t, base, candidate, nil).AtSourceRevision("8", tc.marker)
+			if len(problems) != 0 {
+				t.Fatal(problems)
+			}
 			req := Request{
-				Current:   Version{Revision: "7", Snapshot: compiled(t, base, current, nil).WithMigrationRevision(tc.marker)},
-				Candidate: Version{Revision: "8", Snapshot: compiled(t, base, candidate, nil).WithMigrationRevision(tc.marker)},
+				Current:   Version{Revision: "7", Snapshot: currentSource},
+				Candidate: Version{Revision: "8", Snapshot: nextSource},
 			}
 			row := Row{Revision: "6", State: ontology.BeadState{ID: "ticket", Project: "p", Type: "issue", Status: "todo", Fields: map[string]any{}}}
 			pre := &fixturePre{bindings: []Binding{{ID: "validator", Type: "issue", Digest: strings.Repeat("a", 64)}},

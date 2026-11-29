@@ -478,7 +478,7 @@ func loadConfiguredOntology(ctx context.Context, store driver.Store, meta driver
 	if err != nil {
 		return nil, ontology.Snapshot{}, fmt.Errorf("composition: decode installed ontology source: %w", err)
 	}
-	compiled, problems := source.Compile(ref)
+	compiled, problems := source.Compile(rows[0].Revision)
 	if len(problems) != 0 {
 		return nil, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %d problem(s)", len(problems))
 	}

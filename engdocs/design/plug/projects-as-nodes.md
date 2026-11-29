@@ -869,6 +869,14 @@ live server working until the migration boundary.
    and both removed-form errors before reopening traffic. Compare ready, list,
    claim, view, event and installed-workflow readbacks against the rehearsed
    expectations, including a cold restart and a warm ordinary close.
+
+   Before publishing `R`, qualify a Plug-native head-only backup and restore
+   from a rehearsed ledger whose cutover revision is greater than 1. Today
+   that restore writes every row at revision 1 in a fresh incarnation. It
+   refuses a later migration marker before opening a write transaction.
+   Slice 9 must preserve the decoder boundary in the new incarnation and
+   verify reads and writes after reopen. Recovery paths that retain the
+   original revisions continue to use the archived marker.
 10. **Reverse retirement cleanup.** Remove dead reverse code and
     `rollback_window` configuration only after the exact-head dependency and
     caller census shows no supported path remains.

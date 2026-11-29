@@ -210,33 +210,42 @@ type GuardFacts struct {
 }
 
 type Effective struct {
-	document     Document
-	degraded     map[string]bool
-	legacyTypes  map[string]Type
-	declaredOnly bool
+	document          Document
+	degraded          map[string]bool
+	legacyTypes       map[string]Type
+	migrationRevision model.Revision
 }
 
-// Pre-R records may carry both D25 fields on every type. Build the alternate
-// field tables once per compiled base or overlay. All other definitions can
-// share the immutable compiled document.
+// legacyBeadFields describes the fixed fields of the historical ledger format.
+func legacyBeadFields() map[string]Field {
+	return map[string]Field{
+		"priority": {Type: "integer", Default: json.Number("2"), Minimum: int64ptr(0), Maximum: int64ptr(4)},
+		"template": {Type: "boolean", Default: false},
+	}
+}
+
+// Pre-R records may carry the fixed fields on every type. Clone only the types
+// and field maps that need an implicit declaration; preserve the authored image.
 func legacyBeadTypes(types map[string]Type) map[string]Type {
+	fixed := legacyBeadFields()
 	var legacy map[string]Type
 	for name, typ := range types {
-		_, priority := typ.Fields["priority"]
-		_, template := typ.Fields["template"]
-		if priority && template {
+		var fields map[string]Field
+		for key, declaration := range fixed {
+			if authored, present := typ.Fields[key]; present && sameValue(authored, declaration) {
+				continue
+			}
+			if fields == nil {
+				fields = make(map[string]Field, len(typ.Fields)+len(fixed))
+				maps.Copy(fields, typ.Fields)
+			}
+			fields[key] = declaration
+		}
+		if fields == nil {
 			continue
 		}
 		if legacy == nil {
 			legacy = maps.Clone(types)
-		}
-		fields := make(map[string]Field, len(typ.Fields)+2)
-		maps.Copy(fields, typ.Fields)
-		if !priority {
-			fields["priority"] = Field{Type: "integer", Default: json.Number("2"), Minimum: int64ptr(0), Maximum: int64ptr(4)}
-		}
-		if !template {
-			fields["template"] = Field{Type: "boolean", Default: false}
 		}
 		typ.Fields = fields
 		legacy[name] = typ
@@ -246,6 +255,7 @@ func legacyBeadTypes(types map[string]Type) map[string]Type {
 
 // LegacyBeadsRestore supplies the compiled D25 field view for a historical image.
 func (e Effective) LegacyBeadsRestore() Effective {
+	e.migrationRevision = ""
 	if e.legacyTypes != nil {
 		e.document.Types = e.legacyTypes
 	}
@@ -255,35 +265,71 @@ func (e Effective) LegacyBeadsRestore() Effective {
 // ForRuntime selects the field contract for the protected source's migration
 // revision. Effective.Document on the original view retains the exact declarations.
 func (e Effective) ForRuntime() Effective {
-	if e.declaredOnly {
+	if !e.LegacyContract() {
 		return e
 	}
 	return e.LegacyBeadsRestore()
 }
 
+// LegacyContract reports whether the protected source predates its cutover.
+func (e Effective) LegacyContract() bool { return e.migrationRevision == "" }
+
+// BeforeFieldMigration selects the historical decoder for persisted rows.
+// A record written at the cutover revision already uses the declared contract.
+func (e Effective) BeforeFieldMigration(at model.Revision) bool {
+	if e.LegacyContract() {
+		return true
+	}
+	order, err := at.Compare(e.migrationRevision)
+	return err == nil && order < 0
+}
+
 type Snapshot struct {
-	declaredOnly      bool
 	base              Effective
 	projects          map[string]Effective
 	digest            string
 	migrationRevision model.Revision
 }
 
-// WithMigrationRevision binds the ledger cutover recorded in a trusted source
-// envelope. Source decoding requires any explicit revision to be positive.
-func (s Snapshot) WithMigrationRevision(revision *model.Revision) Snapshot {
+// AtSourceRevision binds authored definitions to the observed protected row.
+// Its migration marker is the only authority to change the field contract.
+func (s Snapshot) AtSourceRevision(observed model.Revision, marker *model.Revision) (Snapshot, []Problem) {
+	check := unmarkedSourceProblems
 	s.migrationRevision = ""
-	if revision != nil {
-		s.migrationRevision = model.Revision(revision.String())
+	if marker != nil {
+		order, err := marker.Compare(observed)
+		if err != nil || marker.IsZero() || order > 0 {
+			return Snapshot{}, []Problem{{Code: "invalid_params", Path: "migrationRevision", Message: "migrationRevision must be positive and no later than the protected source revision"}}
+		}
+		s.migrationRevision = model.Revision(marker.String())
+		check = markedBehaviorProblems
 	}
-	return s
+	problems := check(s.base.document, "base")
+	for _, project := range keys(s.projects) {
+		problems = append(problems, check(s.projects[project].document, "projects."+project)...)
+	}
+	if len(problems) != 0 {
+		return Snapshot{}, problems
+	}
+	return s, nil
 }
 
-// WithDeclaredFields selects the authored field tables for a source format
-// that requires them even without a recorded cutover revision.
-func (s Snapshot) WithDeclaredFields() Snapshot {
-	s.declaredOnly = true
-	return s
+func unmarkedSourceProblems(doc Document, path string) []Problem {
+	var problems []Problem
+	if HasDeclaredBehavior(doc) {
+		problems = append(problems, Problem{Code: "invalid_params", Path: path, Message: "declared ordering and field comparisons require a published migration revision"})
+	}
+	fixed := legacyBeadFields()
+	fixedKeys := keys(fixed)
+	for _, name := range keys(doc.Types) {
+		fields := doc.Types[name].Fields
+		for _, key := range fixedKeys {
+			if field, ok := fields[key]; ok && !sameValue(field, fixed[key]) {
+				problems = append(problems, Problem{Code: "invalid_params", Path: path + ".types." + name + ".fields." + key, Message: "field definition differs from the pre-migration contract"})
+			}
+		}
+	}
+	return problems
 }
 
 // MigrationRevision is empty for sources written before the cutover.
@@ -295,7 +341,7 @@ func (s Snapshot) Effective(project string) Effective {
 	if !ok {
 		e = s.base
 	}
-	e.declaredOnly = s.declaredOnly || s.migrationRevision != ""
+	e.migrationRevision = s.migrationRevision
 	return e
 }
 

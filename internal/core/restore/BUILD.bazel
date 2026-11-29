@@ -8,7 +8,6 @@ go_library(
     deps = [
         "//internal/core/dumpformat",
         "//internal/core/model",
-        "//internal/core/ontology",
         "//internal/core/pipeline",
         "//internal/core/service",
         "//internal/storage/driver",

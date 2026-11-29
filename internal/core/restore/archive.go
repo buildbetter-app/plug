@@ -23,7 +23,6 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -1281,6 +1280,11 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		}
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 	}
+	if archive.Native() && archive.Manifest().History == "head" {
+		if err := checkHeadRestoreMigration(records); err != nil {
+			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		}
+	}
 	if projection := archive.Manifest().NativeReverseProjection; projection != nil {
 		if err := expandReverseProjection(records, projection); err != nil {
 			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
@@ -1459,6 +1463,27 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 	}
 	committed, err := tx.Commit(ctx, header)
 	return committed, restoreAdmissionError(err)
+}
+
+// Head-only restore publishes every row at revision one of a fresh incarnation.
+// A later source epoch cannot appear in that history. Reject it before opening
+// a write transaction so the target never contains an unreadable source.
+func checkHeadRestoreMigration(records []driver.Record) error {
+	for _, record := range records {
+		if record.Kind != "ontology" {
+			continue
+		}
+		var boundary struct {
+			MigrationRevision *model.Revision `json:"migrationRevision"`
+		}
+		if err := json.Unmarshal(record.Body, &boundary); err != nil {
+			return err
+		}
+		if marker := boundary.MigrationRevision; marker != nil && marker.String() != "1" {
+			return fmt.Errorf("head-only restore publishes at revision 1 and cannot preserve ontology migration revision %s", marker)
+		}
+	}
+	return nil
 }
 
 func rebindNativeReverseEvidence(records []driver.Record, incarnation string) error {
@@ -1799,7 +1824,7 @@ func decodeNativeRecordForArchive(line []byte, streamed bool) (driver.Record, er
 		if err != nil {
 			return driver.Record{}, fmt.Errorf("invalid native ontology source: %w", err)
 		}
-		if _, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins); len(problems) != 0 {
+		if _, problems := source.Compile(value.Revision); len(problems) != 0 {
 			return driver.Record{}, fmt.Errorf("native ontology source does not compile")
 		}
 	}

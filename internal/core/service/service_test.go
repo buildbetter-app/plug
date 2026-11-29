@@ -387,7 +387,7 @@ func TestCustomOntologyWritesAcrossMigrationRevision(t *testing.T) {
 	source := OntologySource{Base: ontology.DefaultDocument(), Overlays: map[string]ontology.Document{
 		"local": {Types: map[string]ontology.Type{"custom": {Name: "Custom", Workflow: "issue"}}},
 	}}
-	snapshot, problems := source.Compile(model.Ref{ID: "ontology/custom"})
+	snapshot, problems := source.Compile("1")
 	if len(problems) != 0 {
 		t.Fatal(problems)
 	}
@@ -424,7 +424,10 @@ func TestCustomOntologyWritesAcrossMigrationRevision(t *testing.T) {
 
 	revision := model.Natural64(42)
 	source.MigrationRevision = &revision
-	marked, problems := source.Compile(model.Ref{ID: "ontology/custom"})
+	workflow := source.Base.Workflows["issue"]
+	workflow.Transitions = nil // This marked workflow has no field-dependent guard.
+	source.Base.Workflows["issue"] = workflow
+	marked, problems := source.Compile(revision)
 	if len(problems) != 0 {
 		t.Fatal(problems)
 	}
