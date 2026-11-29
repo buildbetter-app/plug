@@ -53,18 +53,23 @@ const (
 )
 
 type CreateOp struct {
-	Kind         OpKind         `json:"kind"`
-	Key          string         `json:"key,omitempty"`
-	Type         string         `json:"type"`
-	Fields       map[string]any `json:"fields"`
-	Parent       *Ref           `json:"parent,omitempty"`
-	Project      string         `json:"project,omitempty"`
-	TargetStatus *string        `json:"targetStatus,omitempty"`
+	Name           string          `json:"name,omitempty"`
+	Slug           json.RawMessage `json:"slug,omitempty"`
+	Kind           OpKind          `json:"kind"`
+	Key            string          `json:"key,omitempty"`
+	Type           string          `json:"type"`
+	Fields         map[string]any  `json:"fields"`
+	Parent         *Ref            `json:"parent,omitempty"`
+	Project        string          `json:"project,omitempty"`
+	TargetStatus   *string         `json:"targetStatus,omitempty"`
+	PrefixDecision *PrefixDecision `json:"-"` // attached only to the trusted, detached create proposal
 }
 type PatchOp struct {
-	Kind   OpKind         `json:"kind"`
-	Target Ref            `json:"target"`
-	Fields map[string]any `json:"fields"`
+	Name   string          `json:"name,omitempty"`
+	Slug   json.RawMessage `json:"slug,omitempty"`
+	Kind   OpKind          `json:"kind"`
+	Target Ref             `json:"target"`
+	Fields map[string]any  `json:"fields"`
 }
 
 // CloseOp enters the close slot or an explicit declared successful terminal
@@ -471,6 +476,12 @@ func ValidateStoredRelationMember(name string, raw []byte) error {
 // ValidateBeadRelationMembers inspects only the graph-owned members of a
 // stored bead. Other members can contain arbitrary user fields and metadata.
 func ValidateBeadRelationMembers(raw []byte) error {
+	return VisitBeadMembers(raw, nil)
+}
+
+// VisitBeadMembers checks graph-owned members and exposes the same exact outer
+// tokens to the stored node decoder, including null and repeated members.
+func VisitBeadMembers(raw []byte, visit func(string, []byte) error) error {
 	names := [...]string{"links", "parent", "parentMetadata"}
 	var seen [len(names)]bool
 	return VisitJSONObject(raw, func(key string, value []byte) error {
@@ -486,6 +497,9 @@ func ValidateBeadRelationMembers(raw []byte) error {
 				return ValidateStoredRelationMember(name, value)
 			}
 			break
+		}
+		if visit != nil {
+			return visit(key, value)
 		}
 		return nil
 	})
@@ -882,8 +896,11 @@ func (o *Op) UnmarshalJSON(data []byte) error {
 	switch kind {
 	case OpCreate:
 		var value CreateOp
-		if err := decodeStrict(data, &value, "kind", "type", "fields"); err != nil {
+		if err := decodeStrict(data, &value, "kind", "type"); err != nil {
 			return err
+		}
+		if _, present := fields["fields"]; !present && (value.Name != "" || value.Slug != nil) {
+			value.Fields = map[string]any{}
 		}
 		if err := validateCreate(value); err != nil {
 			return err
@@ -891,8 +908,11 @@ func (o *Op) UnmarshalJSON(data []byte) error {
 		decoded.Create = &value
 	case OpPatch:
 		var value PatchOp
-		if err := decodeStrict(data, &value, "kind", "target", "fields"); err != nil {
+		if err := decodeStrict(data, &value, "kind", "target"); err != nil {
 			return err
+		}
+		if _, present := fields["fields"]; !present && (value.Name != "" || value.Slug != nil) {
+			value.Fields = map[string]any{}
 		}
 		if err := validatePatch(value); err != nil {
 			return err

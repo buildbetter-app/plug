@@ -82,6 +82,7 @@ func (o *Ontology) indexedGuardGraph(ctx context.Context, proposal port.Proposed
 			return nil, false, nil
 		}
 	}
+	check := NewEnvelopeCheck(ctx, reader, nil)
 	add := func(record driver.Record) error {
 		if record.Kind != "bead" || driver.ValidateHierarchyRef(record.Ref) != nil {
 			return failure("ontology_guard_failed", "invalid indexed guard source")
@@ -89,6 +90,9 @@ func (o *Ontology) indexedGuardGraph(ctx context.Context, proposal port.Proposed
 		doc, err := o.decodeRecord(record)
 		if err != nil || doc.ID != record.Ref.ID {
 			return failure("ontology_guard_failed", "invalid indexed guard source document")
+		}
+		if err := check(doc.Name, record.Revision); err != nil {
+			return err
 		}
 		if _, changed := overlay[doc.ID]; changed {
 			return failure("ontology_guard_failed", "indexed guard returned an excluded source")

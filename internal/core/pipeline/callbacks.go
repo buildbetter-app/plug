@@ -54,6 +54,18 @@ func clone[T any](v T) (T, error) {
 		return result, err
 	}
 	err = decode(data, &result)
+	if err == nil {
+		// Public operation JSON excludes the trusted creation decision. Preserve
+		// it only when detaching proposals already prepared by this Writer.
+		switch original := any(v).(type) {
+		case port.ProposedChange:
+			copyPrefixDecisions(any(result).(port.ProposedChange).Changes, original.Changes)
+		case port.CommittedChange:
+			copyPrefixDecisions(any(result).(port.CommittedChange).Changes, original.Changes)
+		case []port.Change:
+			copyPrefixDecisions(any(result).([]port.Change), original)
+		}
+	}
 	return result, err
 }
 
@@ -108,6 +120,14 @@ func WithClaimOntology(ctx context.Context, bind func(context.Context, port.Snap
 }
 
 func (w *Writer) pre(ctx context.Context, p *prepared) error {
+	if w.cfg.creationRevision != nil {
+		p.snapshot.creationRevision = sync.OnceValues(func() (model.Revision, error) {
+			if w.cfg.identityEpoch != nil && p.cachedIdentityEpoch != nil && !*p.cachedIdentityEpoch {
+				return "", nil
+			}
+			return w.cfg.creationRevision(ctx, p.snapshot)
+		})
+	}
 	var sourceBodies map[string][]byte
 	if len(p.external) != 0 {
 		var err error
@@ -183,6 +203,23 @@ func (w *Writer) pre(ctx context.Context, p *prepared) error {
 	}
 	if err := p.patches(patches, "request", nil); err != nil {
 		return err
+	}
+	// The setter survives ordered operations, mutators and normalization.
+	// Creation resolves its own policy for the initial empty membership set.
+	var nameEdits []NameEdit
+	for _, ref := range p.refs {
+		row := p.writes[ref.ID]
+		if row != nil && row.priorName != "" && row.setBy["name"] != "" {
+			nameEdits = append(nameEdits, NameEdit{Type: row.doc.Type, Setter: row.setBy["name"], Changed: row.doc.Name != row.priorName})
+		}
+	}
+	if len(nameEdits) != 0 {
+		if w.cfg.nameEdits == nil {
+			return failure(model.CodeUnsupported, "node name edits require the certified ontology")
+		}
+		if err := w.cfg.nameEdits(ctx, p.snapshot, nameEdits); err != nil {
+			return err
+		}
 	}
 	proposal, err = clone(p.ontologyProposal())
 	if err != nil {

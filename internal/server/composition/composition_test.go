@@ -22,6 +22,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/server/transport/mcp"
 	"github.com/buildbetter-app/plugs/internal/server/watch"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	sdk "github.com/buildbetter-app/plugs/sdk/go"
@@ -556,6 +557,38 @@ type failingMetaStore struct{ driver.Store }
 
 func (s failingMetaStore) Meta(context.Context) (driver.Meta, error) {
 	return driver.Meta{}, errors.New("metadata unavailable")
+}
+
+func TestReacquireReauthenticatesNodeCatalog(t *testing.T) {
+	ctx := t.Context()
+	r, err := Open(ctx, Config{Driver: "memory", Project: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(context.Background())
+	if err := r.Lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Only the fixture's separate storage lease can install this invalid
+	// marker. The next owner must authenticate it before admitting requests.
+	offline, err := r.Store.Lease(ctx, "invalid-marker-fixture", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, seedErr := conformance.Seed(ctx, r.Store, offline, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: model.RefByID(model.ScopeMigrationMarkerID, model.Natural64(0)), Kind: "migration", Op: model.OpCreate, Body: []byte(`{}`),
+	}})
+	if err := errors.Join(seedErr, offline.Release(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	next, err := r.Reacquire(ctx)
+	if next != nil {
+		defer next.Close(context.Background())
+		t.Fatal("reacquisition served the old catalog over an invalid marker")
+	}
+	if err == nil || !strings.Contains(err.Error(), "bind node identity: invalid stored cutover revision or incarnation") {
+		t.Fatalf("expected new lease to authenticate its marker, got %v", err)
+	}
 }
 
 func TestFailedCompositionClosesStoreAndLease(t *testing.T) {

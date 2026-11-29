@@ -291,12 +291,40 @@ func (w *Writer) Heartbeat(ctx context.Context, by model.PrincipalRef, ref model
 		return port.HeartbeatOutcome{}, failure("internal_error", "heartbeat requires record-guarded checkpoint metadata")
 	}
 
+	address, named := port.HeartbeatAddress(ctx)
+	if named {
+		if address.Incarnation != reader.Snapshot().Incarnation {
+			return port.HeartbeatOutcome{}, failure("incarnation_changed", "heartbeat address belongs to another ledger incarnation")
+		}
+		names, ok := reader.(driver.NameRegistryReader)
+		if !ok {
+			return port.HeartbeatOutcome{}, failure(model.CodeUnsupported, "heartbeat name registry is unavailable")
+		}
+		claim, err := names.NameReservation(ctx, address.Slug)
+		if err != nil {
+			return port.HeartbeatOutcome{}, err
+		}
+		if claim.Kind != driver.NameSlug || claim.ID != ref.ID {
+			return port.HeartbeatOutcome{}, failure("not_found", "node was not found")
+		}
+		if !claim.Retired.IsZero() && address.Retirement == nil {
+			// A rename committed between RPC lookup and the Writer snapshot.
+			address.Retirement = failure("not_found", "node was not found")
+		}
+	}
 	// Look up the target-free receipt before existence or lease details. A
 	// changed target therefore gets idempotency_key_reused before inspecting
 	// that target's existence or lease, after the current policy has allowed it.
 	receipt, _, receiptPresent, err := loadHeartbeatReceipt(ctx, checkpoints, receiptKey)
 	if err != nil {
 		return port.HeartbeatOutcome{}, err
+	}
+	if address.Retirement != nil &&
+		(!receiptPresent || receipt.State != heartbeatReceiptPublished || receipt.Slug != address.Slug ||
+			receipt.Incarnation != address.Incarnation || !heartbeatReceiptMatches(receipt, ref.ID, hash)) {
+		// A retired address can only recover this exact completed request.
+		// Missing and in-flight reservations never enter publication.
+		return port.HeartbeatOutcome{}, address.Retirement
 	}
 	replay := false
 	if receiptPresent {
@@ -310,9 +338,10 @@ func (w *Writer) Heartbeat(ctx context.Context, by model.PrincipalRef, ref model
 			if err := w.authorizeHeartbeatReplayClaim(ctx, by, ref, receipt, snapshot); err != nil {
 				return port.HeartbeatOutcome{}, err
 			}
-			return port.HeartbeatOutcome{LeaseExpiresAt: receipt.LeaseExpiresAt, Replayed: true}, nil
-		}
-		if receipt.State != heartbeatReceiptReserved || receipt.LeaseExpiresAt.IsZero() {
+			if address.Retirement == nil {
+				return port.HeartbeatOutcome{LeaseExpiresAt: receipt.LeaseExpiresAt, Replayed: true}, nil
+			}
+		} else if receipt.State != heartbeatReceiptReserved || receipt.LeaseExpiresAt.IsZero() {
 			return port.HeartbeatOutcome{}, failure("internal_error", "invalid heartbeat receipt state")
 		}
 		// A reserved receipt is completed below by whichever concurrent caller
@@ -347,6 +376,14 @@ func (w *Writer) Heartbeat(ctx context.Context, by model.PrincipalRef, ref model
 	if !now.Before(effective.ExpiresAt) {
 		return port.HeartbeatOutcome{}, failure("lease_expired", "bead claim has expired")
 	}
+	if address.Retirement != nil {
+		if receipt.Overlay == nil || !base.ExpiresAt.Equal(receipt.ClaimExpiresAt) ||
+			!receipt.Overlay.ExpiresAt.Equal(receipt.LeaseExpiresAt) || !sameLeaseIdentity(base, *receipt.Overlay) ||
+			base.TtlMs.String() != receipt.Overlay.TtlMs.String() {
+			return port.HeartbeatOutcome{}, failure("lease_not_held", "heartbeat receipt belongs to a different claim")
+		}
+		return port.HeartbeatOutcome{LeaseExpiresAt: receipt.LeaseExpiresAt, Replayed: true}, nil
+	}
 	ttl, err := leaseDuration(effective.TtlMs, w.cfg.claimTTL)
 	if err != nil {
 		return port.HeartbeatOutcome{}, err
@@ -372,6 +409,7 @@ func (w *Writer) Heartbeat(ctx context.Context, by model.PrincipalRef, ref model
 	if !receiptPresent {
 		candidate := heartbeatReceipt{
 			ID: ref.ID, RequestHash: hash, LeaseExpiresAt: resultExpiry, State: heartbeatReceiptReserved,
+			Slug: address.Slug, Incarnation: address.Incarnation,
 			ClaimExpiresAt: base.ExpiresAt,
 			Overlay:        &leaseOverlay{Principal: effective.Principal, Agent: effective.Agent, ExpiresAt: resultExpiry, TtlMs: effective.TtlMs, Epoch: effective.Epoch, LastHeartbeat: now},
 		}
@@ -400,7 +438,21 @@ func (w *Writer) Heartbeat(ctx context.Context, by model.PrincipalRef, ref model
 				resultExpiry = current.LeaseExpiresAt
 				break
 			}
-			_, saveErr := saveHeartbeatReceipt(ctx, checkpoints, w.lease, receiptKey, generation, candidate)
+			var saveErr error
+			if named {
+				// The name and row revision share a graph transaction. Reserve the
+				// key only if the same named row still exists at publication.
+				payload, err := json.Marshal(candidate)
+				if err != nil {
+					return port.HeartbeatOutcome{}, err
+				}
+				_, saveErr = guarded.SaveCheckpointIfRecord(ctx, w.lease, receiptKey, generation, payload, ref, rows[0].Revision, address.Incarnation)
+				if errors.Is(saveErr, driver.ErrConflict) {
+					return port.HeartbeatOutcome{}, failure("write_conflict", "heartbeat node changed before reservation")
+				}
+			} else {
+				_, saveErr = saveHeartbeatReceipt(ctx, checkpoints, w.lease, receiptKey, generation, candidate)
+			}
 			if saveErr == nil {
 				receipt, receiptPresent = candidate, true
 				break

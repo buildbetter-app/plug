@@ -2,9 +2,13 @@ package scopemigration
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
+	"sync/atomic"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
@@ -15,7 +19,11 @@ import (
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
-func getRecord(ctx context.Context, r driver.Reader, id, kind string) (driver.Record, error) {
+type pointReader interface {
+	Get(context.Context, []model.Ref) ([]driver.Record, error)
+}
+
+func getRecord(ctx context.Context, r pointReader, id, kind string) (driver.Record, error) {
 	rows, err := r.Get(ctx, []model.Ref{{ID: id}})
 	if err != nil {
 		return driver.Record{}, err
@@ -61,6 +69,207 @@ func eachRecord(ctx context.Context, r driver.Reader, kind string, visit func(dr
 	}
 }
 
+// IdentityReader permits both driver snapshots and Writer-tracked point reads.
+// Observing the marker also fences its absence against a concurrent cutover.
+type IdentityReader interface {
+	pointReader
+	Snapshot() driver.View
+	Observe(context.Context, []driver.LockKey) ([]driver.LockState, error)
+}
+
+// IdentityStore supplies only the retained history needed to authenticate the marker.
+type IdentityStore interface {
+	Meta(context.Context) (driver.Meta, error)
+	Read(context.Context, driver.View) (driver.Reader, error)
+}
+
+// IdentityVerifier caches the cold verification of the immutable spelling inventory
+// at R. Every call still observes the marker (including absence) in its own
+// pinned reader and checks receipt retention before reusing a proof.
+type IdentityVerifier struct {
+	store IdentityStore
+	proof atomic.Pointer[identityProof]
+}
+
+type identityProof struct {
+	markerDigest string
+	seal         Commitment
+}
+
+func NewIdentityVerifier(store IdentityStore) *IdentityVerifier {
+	return &IdentityVerifier{store: store}
+}
+
+func (p *identityProof) detached() *Commitment {
+	seal := p.seal
+	seal.Pins.IndexRoots = maps.Clone(seal.Pins.IndexRoots)
+	seal.Pins.Providers = slices.Clone(seal.Pins.Providers)
+	return &seal
+}
+
+// IdentityEpoch returns nil before publication. A deleted marker, an ordinary
+// ontology edit, or a marker without its independent migration receipt cannot
+// enable the post-cutover allocator. This one-shot variant also verifies the
+// archived spelling inventory, as required by dump and repair operations.
+func IdentityEpoch(ctx context.Context, store driver.Store, reader IdentityReader) (*Commitment, error) {
+	return NewIdentityVerifier(store).Epoch(ctx, reader)
+}
+
+func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityReader) (*Commitment, error) {
+	v := reader.Snapshot()
+	if v.At == nil || !v.Branch.IsZero() {
+		return nil, fmt.Errorf("pinned branch-zero view required")
+	}
+	ref := model.RefByID(MarkerID, model.Natural64(0))
+	key := driver.LockKey{Kind: driver.LockRecord, Ref: &ref}
+	states, err := reader.Observe(ctx, []driver.LockKey{key})
+	if err != nil {
+		return nil, err
+	}
+	if len(states) != 1 || states[0].Key.Kind != key.Kind || states[0].Key.Ref == nil ||
+		states[0].Key.Ref.ID != MarkerID || !states[0].Key.Ref.Branch.IsZero() {
+		return nil, fmt.Errorf("missing migration marker observation")
+	}
+	if !states[0].Present {
+		if !states[0].Revision.IsZero() {
+			return nil, fmt.Errorf("migration marker was removed")
+		}
+		return nil, nil
+	}
+	if verifier == nil || verifier.store == nil {
+		return nil, fmt.Errorf("%w: authenticating a published migration requires its retained history", driver.ErrUnsupported)
+	}
+	store := verifier.store
+	marker, err := getRecord(ctx, reader, MarkerID, "migration")
+	if err != nil {
+		return nil, err
+	}
+	if marker.Revision.String() != states[0].Revision.String() {
+		return nil, fmt.Errorf("migration marker observation changed")
+	}
+	markerDigest := bytesHash(marker.Body)
+	if known := verifier.proof.Load(); known != nil && known.markerDigest == markerDigest && v.Incarnation == known.seal.Pins.Incarnation && marker.Revision.String() == model.Natural64(known.seal.Revision).String() {
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if string(meta.StoreID) != known.seal.Pins.StoreID || v.Incarnation != meta.Incarnation {
+			return nil, driver.ErrIncarnationChanged{From: v.Incarnation, To: meta.Incarnation}
+		}
+		retained, err := meta.HistoryFloor.Compare(marker.Revision)
+		if err != nil {
+			return nil, err
+		}
+		if retained >= 0 {
+			return nil, driver.ErrTruncated{Floor: meta.HistoryFloor}
+		}
+		return known.detached(), nil
+	}
+	seal, err := verifyEpoch(ctx, store, v, marker)
+	if err != nil {
+		return nil, err
+	}
+	digest := seal.Pins.IndexRoots["identity"]
+	if !validDigest(digest) {
+		return nil, fmt.Errorf("%w: migration did not seal the permanent name registry", driver.ErrUnsupported)
+	}
+	rev := model.Natural64(seal.Revision)
+	origin, err := store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &rev})
+	if err != nil {
+		return nil, err
+	}
+	defer origin.Close()
+	if err := VerifyIdentity(ctx, origin, digest); err != nil {
+		return nil, err
+	}
+	known := &identityProof{markerDigest: markerDigest, seal: seal}
+	verifier.proof.Store(known)
+	return known.detached(), nil
+}
+
+// verifyEpoch checks the immutable changeset before trusting any marker
+// values. Verifying epoch admission does not require scanning membership rows.
+func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker driver.Record) (Commitment, error) {
+	var seal Commitment
+	if err := strict(marker.Body, &seal); err != nil {
+		return Commitment{}, err
+	}
+	r := model.Natural64(seal.Revision)
+	at, err := v.At.Compare(r)
+	if err != nil || seal.Revision == 0 || at < 0 || marker.Revision.String() != r.String() || v.Incarnation != seal.Pins.Incarnation {
+		return Commitment{}, fmt.Errorf("invalid stored cutover revision or incarnation")
+	}
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		return Commitment{}, err
+	}
+	if string(meta.StoreID) != seal.Pins.StoreID || meta.Incarnation != v.Incarnation {
+		return Commitment{}, fmt.Errorf("migration marker belongs to another store")
+	}
+	floor, err := meta.HistoryFloor.Compare(r)
+	if err != nil {
+		return Commitment{}, err
+	}
+	if floor >= 0 {
+		return Commitment{}, fmt.Errorf("migration receipt requires retained changesets from revision %d: %w", seal.Revision-1, driver.ErrTruncated{Floor: meta.HistoryFloor})
+	}
+	if seal.Class != Class || seal.Revision != seal.Pins.Head+1 ||
+		!validDigest(seal.PlanDigest) || !validDigest(seal.ConfigDigest) || !validDigest(seal.SourceDigest) ||
+		!validDigest(seal.MappingDigest) || !validDigest(seal.EdgesDigest) || len(seal.Pins.IndexRoots) == 0 {
+		return Commitment{}, fmt.Errorf("invalid identity epoch commitment")
+	}
+	if _, err := normalizedPins(seal.Pins); err != nil {
+		return Commitment{}, err
+	}
+	origin, err := store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &r})
+	if err != nil {
+		return Commitment{}, err
+	}
+	defer origin.Close()
+	originalMarker, err := getRecord(ctx, origin, MarkerID, "migration")
+	if err != nil {
+		return Commitment{}, err
+	}
+	if !bytes.Equal(marker.Body, originalMarker.Body) {
+		return Commitment{}, fmt.Errorf("cutover marker differs from archived revision")
+	}
+	// Verify the independent history receipt before trusting any marker pins.
+	rows, err := origin.Changesets(ctx, &driver.Cursor{Incarnation: v.Incarnation, Revision: model.Natural64(seal.Revision - 1), Index: model.Natural64(0)}, 1)
+	if err != nil {
+		return Commitment{}, err
+	}
+	if len(rows) != 1 || rows[0].Kind != model.ChangesetMigration || rows[0].Incarnation != v.Incarnation ||
+		rows[0].Revision != r || !rows[0].Branch.IsZero() || !slices.Equal(rows[0].Chain, receiptChain(marker.Body)) ||
+		!slices.ContainsFunc(rows[0].Changes, func(c model.ChangeRecord) bool {
+			return c.Op == model.OpCreate && c.Ref.Branch.IsZero() && c.Ref.ID == MarkerID && c.FromRevision.IsZero()
+		}) {
+		return Commitment{}, fmt.Errorf("cutover marker differs from independent migration changeset receipt")
+	}
+	target, err := getRecord(ctx, origin, seal.Pins.SourceOntologyID, "ontology")
+	if err != nil {
+		return Commitment{}, err
+	}
+	if target.Revision.String() != r.String() || bytesHash(target.Body) != seal.TargetOntologyDigest {
+		return Commitment{}, fmt.Errorf("cutover ontology absent at publication")
+	}
+	body, err := ontology.DecodeSource(target.Body)
+	if err != nil {
+		return Commitment{}, err
+	}
+	snapshot, problems := body.Candidate(r)
+	if len(problems) != 0 || snapshot.Digest() != seal.Pins.OntologyDigest || snapshot.MigrationRevision().String() != r.String() {
+		return Commitment{}, fmt.Errorf("archived ontology commitment mismatch")
+	}
+	// Slice 3 sealed the scope graph before permanent node identity existed.
+	// Replaying those receipts uses their original catalog contract.
+	if seal.Pins.IndexRoots["identity"] != "" {
+		if err := snapshot.ValidateTitleAliases(); err != nil {
+			return Commitment{}, err
+		}
+	}
+	return seal, nil
+}
+
 func openStore(ctx context.Context, store driver.Store, reader driver.Reader) (*Replay, error) {
 	v := reader.Snapshot()
 	if v.At == nil || !v.Branch.IsZero() {
@@ -70,55 +279,18 @@ func openStore(ctx context.Context, store driver.Store, reader driver.Reader) (*
 	if err != nil {
 		return nil, err
 	}
-	var seal Commitment
-	if err := strict(marker.Body, &seal); err != nil {
+	seal, err := verifyEpoch(ctx, store, v, marker)
+	if err != nil {
 		return nil, err
 	}
 	r := model.Natural64(seal.Revision)
-	at, err := v.At.Compare(r)
-	if err != nil || seal.Revision == 0 || at < 0 || marker.Revision.String() != r.String() || v.Incarnation != seal.Pins.Incarnation {
-		return nil, fmt.Errorf("invalid stored cutover revision or incarnation")
-	}
-	meta, err := store.Meta(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if string(meta.StoreID) != seal.Pins.StoreID || meta.Incarnation != v.Incarnation {
-		return nil, fmt.Errorf("migration marker belongs to another store")
-	}
-	floor, err := meta.HistoryFloor.Compare(r)
-	if err != nil {
-		return nil, err
-	}
-	if floor >= 0 {
-		return nil, fmt.Errorf("migration receipt requires retained changesets from revision %d: %w", seal.Revision-1, driver.ErrTruncated{Floor: meta.HistoryFloor})
-	}
 	origin := reader
-	if at > 0 {
+	if v.At.String() != r.String() {
 		origin, err = store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &r})
 		if err != nil {
 			return nil, err
 		}
 		defer origin.Close()
-	}
-	originalMarker, err := getRecord(ctx, origin, MarkerID, "migration")
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(marker.Body, originalMarker.Body) {
-		return nil, fmt.Errorf("cutover marker differs from archived revision")
-	}
-	// Verify the independent history receipt before trusting any marker pins.
-	rows, err := origin.Changesets(ctx, &driver.Cursor{Incarnation: v.Incarnation, Revision: model.Natural64(seal.Revision - 1), Index: model.Natural64(0)}, 1)
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) != 1 || rows[0].Kind != model.ChangesetMigration || rows[0].Incarnation != v.Incarnation ||
-		rows[0].Revision != r || !rows[0].Branch.IsZero() || !slices.Equal(rows[0].Chain, receiptChain(marker.Body)) ||
-		!slices.ContainsFunc(rows[0].Changes, func(c model.ChangeRecord) bool {
-			return c.Op == model.OpCreate && c.Ref.Branch.IsZero() && c.Ref.ID == MarkerID && c.FromRevision.IsZero()
-		}) {
-		return nil, fmt.Errorf("cutover marker differs from independent migration changeset receipt")
 	}
 	mapping, err := getRecord(ctx, reader, MappingID, "migration")
 	if err != nil {
@@ -126,21 +298,6 @@ func openStore(ctx context.Context, store driver.Store, reader driver.Reader) (*
 	}
 	if mapping.Revision.String() != r.String() {
 		return nil, fmt.Errorf("sealed mapping revised after cutover")
-	}
-	target, err := getRecord(ctx, origin, seal.Pins.SourceOntologyID, "ontology")
-	if err != nil {
-		return nil, err
-	}
-	if target.Revision.String() != r.String() || bytesHash(target.Body) != seal.TargetOntologyDigest {
-		return nil, fmt.Errorf("cutover ontology absent at publication")
-	}
-	body, err := ontology.DecodeSource(target.Body)
-	if err != nil {
-		return nil, err
-	}
-	snapshot, problems := body.Candidate(r)
-	if len(problems) != 0 || snapshot.Digest() != seal.Pins.OntologyDigest {
-		return nil, fmt.Errorf("archived ontology commitment mismatch")
 	}
 	var edgeBodies [][]byte
 	err = eachRecord(ctx, origin, "edge", func(row driver.Record) error {
@@ -199,14 +356,26 @@ func ReadPinnedOverlayBindings(ctx context.Context, store driver.Store, reader d
 // verified cutover mapping. A prospective type change can turn an existing
 // node into a scope again while preserving its independent target workflow.
 func ReadPinnedOverlayInputs(ctx context.Context, store driver.Store, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory) (map[string]string, map[string]string, map[string]string, error) {
+	bindings, err := ReadPinnedOverlayCatalog(ctx, store, reader, snapshot, provider)
+	return bindings.Members, bindings.Targets, bindings.OriginalTargets, err
+}
+
+type OverlayCatalog struct {
+	Members, Targets, OriginalTargets map[string]string
+	Identity                          bool
+}
+
+// ReadPinnedOverlayCatalog returns the scope bindings and format certified by
+// the same receipt. A scope-only publication does not activate identity rules.
+func ReadPinnedOverlayCatalog(ctx context.Context, store driver.Store, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory) (OverlayCatalog, error) {
 	replay, err := openStore(ctx, store, reader)
 	if err != nil {
-		return nil, nil, nil, err
+		return OverlayCatalog{}, err
 	}
 	v := reader.Snapshot()
 	head := driver.CoreSnapshotExpectation{StoreID: driver.StoreID(replay.seal.Pins.StoreID), Incarnation: v.Incarnation, Head: *v.At}
 	if err := provider.VerifySnapshot(reader, head); err != nil {
-		return nil, nil, nil, err
+		return OverlayCatalog{}, err
 	}
 	binding := provider.PlanDigest
 	if binding == "" {
@@ -215,14 +384,14 @@ func ReadPinnedOverlayInputs(ctx context.Context, store driver.Store, reader dri
 	for _, pin := range replay.seal.Pins.Providers {
 		if pin.Binding != binding || pin.Namespace != provider.Namespace.Key || pin.Generation > provider.Namespace.Expected || pin.OriginDigest != provider.OriginSHA256 ||
 			(pin.Generation == provider.Namespace.Expected && pin.CheckpointDigest != provider.CheckpointSHA256) {
-			return nil, nil, nil, fmt.Errorf("provider inventory lineage differs from cutover")
+			return OverlayCatalog{}, fmt.Errorf("provider inventory lineage differs from cutover")
 		}
 	}
 	members, targets, err := readBindings(ctx, reader, snapshot, replay, &provider)
 	if err != nil {
-		return nil, nil, nil, err
+		return OverlayCatalog{}, err
 	}
-	return members, targets, replay.targetWorkflows(), nil
+	return OverlayCatalog{Members: members, Targets: targets, OriginalTargets: replay.targetWorkflows(), Identity: replay.seal.Pins.IndexRoots["identity"] != ""}, nil
 }
 
 func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.Snapshot, replay *Replay, provider *workflow.ScopeCheckpointInventory) (map[string]string, map[string]string, error) {
@@ -340,4 +509,36 @@ func (r *Replay) targetWorkflows() map[string]string {
 		bound[ref.ID] = name
 	}
 	return bound
+}
+
+func IdentityDigest(facts []driver.NameFact) (string, error) {
+	b, err := json.Marshal(facts)
+	if err != nil {
+		return "", err
+	}
+	return bytesHash(b), nil
+}
+
+func VerifyIdentity(ctx context.Context, r driver.Reader, expected string) error {
+	rows, err := r.DerivedRows(ctx, driver.DerivedReferenceIndex, driver.NameRegistryPrefix)
+	if err != nil {
+		return err
+	}
+	facts := make([]driver.NameFact, 0, len(rows))
+	for _, row := range rows {
+		name, claim, err := driver.DecodeNameReservation(row)
+		if err != nil {
+			return err
+		}
+		facts = append(facts, driver.NameFact{Spelling: name, Claim: claim})
+	}
+	slices.SortFunc(facts, func(a, b driver.NameFact) int { return cmp.Compare(a.Spelling, b.Spelling) })
+	got, err := IdentityDigest(facts)
+	if err != nil {
+		return err
+	}
+	if got != expected {
+		return fmt.Errorf("reopened ID and slug reservations differ from the sealed migration")
+	}
+	return nil
 }

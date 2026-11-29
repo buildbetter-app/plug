@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,95 @@ func fixture(t *testing.T) (Input, Config, ontology.Snapshot) {
 		}, ReservedKeys: []string{"retired-slug"}}
 	cfg := Config{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "migration"}, TargetOntologyBody: raw(t, src), TargetType: "team", Relation: "owner", EdgeKind: "assignment", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]Target{"New": {ID: "team-1"}, "Old": {ID: "team-2"}}}
 	return in, cfg, snap
+}
+
+func TestIdentityCertificationValidatesTitleDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, project string
+		field         ontology.Field
+		wantError     string
+	}{
+		{"incompatible base", "", ontology.Field{Type: "integer"}, "base.types.spare.fields.title"},
+		{"incompatible overlay", "Unused", ontology.Field{Type: "integer"}, "projects.Unused.types.spare.fields.title"},
+		{"owned string", "Unused", ontology.Field{Type: "string", Owner: "editor"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, cfg, _ := fixture(t)
+			src, err := ontology.DecodeSource(cfg.TargetOntologyBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spare := ontology.Type{Name: "Spare", Workflow: "issue", Fields: map[string]ontology.Field{"title": tc.field}}
+			if tc.project == "" {
+				src.Base.Types["spare"] = spare
+			} else {
+				src.Overlays = map[string]ontology.Document{tc.project: {Types: map[string]ontology.Type{"spare": spare}}}
+			}
+			src.Plugins = ontology.PluginCatalog{"editor": true}
+			snap, problems := src.Candidate(*src.MigrationRevision)
+			if len(problems) != 0 {
+				t.Fatalf("field-contract compilation: %v", problems)
+			}
+			cfg.TargetOntologyBody = raw(t, src)
+			in.Pins.OntologyDigest = snap.Digest()
+			_, err = Build(in, cfg, snap)
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("identity certification accepted an incompatible alias or refused another field: %v", err)
+			}
+		})
+	}
+	legacy := ontology.DefaultDocument()
+	legacy.Types["spare"] = ontology.Type{Name: "Spare", Workflow: "issue", Fields: map[string]ontology.Field{"title": {Type: "integer"}}}
+	if _, problems := (ontology.Source{Base: legacy}).Compile(model.Natural64(1)); len(problems) != 0 {
+		t.Fatalf("historical title declaration: %v", problems)
+	}
+}
+
+func TestMigratedScopeStoresOneNameWithDeclaredTitle(t *testing.T) {
+	for _, field := range []ontology.Field{{Type: "string", Required: true}, {Type: "string", Default: "Different"}} {
+		in, cfg, _ := fixture(t)
+		src, err := ontology.DecodeSource(cfg.TargetOntologyBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		team := src.Base.Types["team"]
+		team.Fields = map[string]ontology.Field{"title": field}
+		src.Base.Types["team"] = team
+		snap, problems := src.Candidate(*src.MigrationRevision)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		cfg.TargetOntologyBody = raw(t, src)
+		in.Pins.OntologyDigest = snap.Digest()
+		plan, err := Build(in, cfg, snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found bool
+		for _, change := range plan.Changes {
+			if change.ID != "team-1" {
+				continue
+			}
+			found = true
+			var body struct {
+				Name   string
+				Fields map[string]json.RawMessage
+			}
+			if err := json.Unmarshal(change.After, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Name != "New" || body.Fields["title"] != nil {
+				t.Fatalf("migrated target: %s", change.After)
+			}
+		}
+		if !found {
+			t.Fatal("missing migrated target")
+		}
+	}
 }
 
 func TestPinnedFloorAndMigrationBoundary(t *testing.T) {
@@ -225,6 +315,101 @@ func TestStandaloneEdgeStrictDecoder(t *testing.T) {
 		if _, err := recordimage.DecodeEdge(bytes.ReplaceAll([]byte(base), []byte(pair[0]), []byte(pair[1]))); err == nil {
 			t.Fatalf("accepted %s", pair[1])
 		}
+	}
+}
+
+func TestPreIdentityReceiptReplaysUnusedIntegerTitle(t *testing.T) {
+	ctx := t.Context()
+	store := memory.New()
+	defer store.Close()
+	lease, err := store.Lease(ctx, "historical-scope-receipt", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, cfg, _ := fixture(t)
+	in.Versions, in.ReservedKeys, cfg.Targets = nil, nil, nil
+	in.Pins.StoreID, in.Pins.Incarnation = string(meta.StoreID), meta.Incarnation
+	in.Pins.Head, in.Pins.HistoryFloor = 1, 0
+	src, err := ontology.DecodeSource(cfg.TargetOntologyBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := model.Natural64(2)
+	src.MigrationRevision = &cut
+	src.Base.Types["unused"] = ontology.Type{Name: "Unused", Workflow: "issue", Fields: map[string]ontology.Field{"title": {Type: "integer"}}}
+	snapshot, problems := src.Candidate(cut)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	in.Pins.OntologyDigest = snapshot.Digest()
+	cfg.TargetOntologyBody = raw(t, src)
+
+	// Encode the old scope-only receipt directly: the current publisher must
+	// refuse this catalog, while the retained scope history must still open.
+	mapping := raw(t, MappingImage{Relation: cfg.Relation, EdgeKind: cfg.EdgeKind})
+	inventory, err := scanInput(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Plan{Commitment: Commitment{Class: Class, Revision: 2, Pins: in.Pins,
+		MappingDigest: bytesHash(mapping), EdgesDigest: bytesHash(raw(t, []Edge(nil))),
+		ConfigDigest: bytesHash(raw(t, cfg)), SourceDigest: inventory.digest, TargetOntologyDigest: bytesHash(cfg.TargetOntologyBody)},
+		Changes: []Change{
+			{Kind: "migration", ID: MappingID, After: mapping},
+			{Kind: "ontology", ID: in.Pins.SourceOntologyID, FromRevision: 1, Before: in.SourceOntologyBody, After: cfg.TargetOntologyBody},
+		},
+	}
+	plan.PlanDigest, err = planHash(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := raw(t, plan.Commitment)
+	sourceRef := model.Ref{ID: in.Pins.SourceOntologyID}
+	header := driver.ChangesetHeader{Time: cfg.Time, Principal: cfg.Principal}
+	if _, err := conformance.Seed(ctx, store, lease, header, []conformance.FixtureChange{
+		{Ref: sourceRef, Kind: "ontology", Op: model.OpCreate, Body: in.SourceOntologyBody},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	header.Kind, header.Chain = model.ChangesetMigration, receiptChain(seal)
+	if _, err := conformance.Seed(ctx, store, lease, header, []conformance.FixtureChange{
+		{Ref: sourceRef, Kind: "ontology", Op: model.OpPatch, Body: cfg.TargetOntologyBody},
+		{Ref: model.Ref{ID: MappingID}, Kind: "migration", Op: model.OpCreate, Body: mapping},
+		{Ref: model.Ref{ID: MarkerID}, Kind: "migration", Op: model.OpCreate, Body: seal},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &cut})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, _, err := ReadOverlayBindings(ctx, store, reader, snapshot); err != nil {
+		t.Fatalf("scope-only receipt: %v", err)
+	}
+	inv, err := store.ReadCheckpointInventory(ctx, reader.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inv.Close()
+	provider, err := workflow.ScanScopeCheckpoint(ctx, inv, driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: cut}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := ReadPinnedOverlayCatalog(ctx, store, inv, snapshot, provider)
+	if err != nil || catalog.Identity {
+		t.Fatalf("scope-only overlay catalog: %+v, %v", catalog, err)
+	}
+	if epoch, err := IdentityEpoch(ctx, store, reader); epoch != nil || !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("scope-only receipt admitted identity writes: %+v, %v", epoch, err)
+	}
+	if _, err := Build(in, cfg, snapshot); err == nil || !strings.Contains(err.Error(), "base.types.unused.fields.title") {
+		t.Fatalf("new publication accepted unused integer title or failed for a different reason: %v", err)
 	}
 }
 
@@ -401,6 +586,30 @@ func TestReopenedReaderUsesPublishedMembershipAfterMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer atR.Close()
+	t.Run("IdentityEpochUsesIndependentReceipt", func(t *testing.T) {
+		for _, marked := range []bool{false, true} {
+			// Reopen the historical view; the provider inventory at seven is closed.
+			v := atR.Snapshot()
+			if !marked {
+				n := model.Natural64(7)
+				v.At = &n
+			}
+			rd, err := store.Read(ctx, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := IdentityEpoch(ctx, store, rd)
+			rd.Close()
+			if e != nil || marked && !errors.Is(err, driver.ErrUnsupported) || !marked && err != nil {
+				t.Fatalf("identity epoch at %s: %#v %v", v.At, e, err)
+			}
+		}
+		forged := plan.Commitment
+		forged.ConfigDigest = bytesHash([]byte("different allocator input"))
+		if _, err := IdentityEpoch(ctx, store, markerReader{Reader: atR, body: raw(t, forged)}); err == nil {
+			t.Fatal("accepted a marker without the matching changeset")
+		}
+	})
 	for _, floor := range []model.Revision{r8, r9} {
 		short := raisedFloor{Store: store, floor: floor}
 		_, _, err := ReadOverlayBindings(ctx, short, atR, snap)

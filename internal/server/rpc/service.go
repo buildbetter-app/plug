@@ -72,6 +72,8 @@ type ReadyCounter interface {
 }
 
 type serviceParams struct {
+	Name         string                         `json:"name"`
+	Slug         json.RawMessage                `json:"slug"`
 	CountOnly    bool                           `json:"countOnly"`
 	TargetKind   model.LinkTargetKind           `json:"targetKind"`
 	ID           json.RawMessage                `json:"id"`
@@ -237,9 +239,10 @@ func BindService(registry *Registry, svc Service) error {
 			return fmt.Errorf("missing service descriptor: %s", name)
 		}
 	}
+	registry.nodeReferences, _ = svc.(NodeReferenceService)
 	for _, name := range names {
 		d, _ := registry.catalog.Descriptor(name)
-		registry.bindings[name] = binding{desc: d, handler: func(ctx context.Context, c Call) (any, error) { return dispatchService(ctx, svc, c) }}
+		registry.bindings[name] = binding{desc: d, ordinaryNodeWriter: ordinaryNodeWrite(name), handler: func(ctx context.Context, c Call) (any, error) { return dispatchService(ctx, svc, c) }}
 	}
 	return nil
 }
@@ -452,14 +455,14 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		v, err := memory.MemoryDeleteWithOutcome(ctx, c.Principal, service.MemoryDeleteRequest{ID: id, Expect: p.Expect}, meta)
 		return writeOutcome(v), err
 	case "bead.create":
-		v, err := svc.CreateWithOutcome(ctx, c.Principal, service.CreateRequest{Type: p.Type, Fields: p.Fields, Parent: p.Parent, TargetStatus: p.TargetStatus}, meta)
+		v, err := svc.CreateWithOutcome(ctx, c.Principal, service.CreateRequest{Type: p.Type, Name: p.Name, Slug: p.Slug, Fields: p.Fields, Parent: p.Parent, TargetStatus: p.TargetStatus}, meta)
 		return writeOutcome(v), err
 	case "bead.update":
 		id, err := p.refID()
 		if err != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 		}
-		v, err := svc.UpdateWithOutcome(ctx, c.Principal, service.UpdateRequest{ID: id, Fields: p.Fields, Expect: p.Expect}, meta)
+		v, err := svc.UpdateWithOutcome(ctx, c.Principal, service.UpdateRequest{ID: id, Name: p.Name, Slug: p.Slug, Fields: p.Fields, Expect: p.Expect}, meta)
 		return writeOutcome(v), err
 	case "bead.comment":
 		id, err := p.refID()
@@ -760,6 +763,9 @@ func beadGetJSON(v service.GetResult, includeComments bool) map[string]any {
 
 func beadJSON(b service.Bead) map[string]any {
 	out := map[string]any{"id": b.ID, "type": b.Type, "revision": b.Revision}
+	if b.Name != "" {
+		out["name"], out["slug"] = b.Name, b.Slug
+	}
 	for k, v := range map[string]string{"project": b.Project, "status": b.Status, "parent": b.Parent, "assignee": b.Assignee} {
 		if v != "" {
 			out[k] = v

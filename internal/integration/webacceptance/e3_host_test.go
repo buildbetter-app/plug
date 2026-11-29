@@ -321,7 +321,7 @@ func (h *e3BrowserHost) bind(registry *rpc.Registry) error {
 	var directBlockers viewops.DirectBlockerSource
 	if f.ontologySource != nil {
 		locate := service.StaticOntologySource(f.ontologyRef)
-		directBlockers = viewops.PinnedDirectBlockers(locate)
+		directBlockers = viewops.PinnedDirectBlockers(locate, f.store)
 	}
 	progress := &viewops.EpicProgressConfig{
 		ValidateAuthority: h.policy.validateEpicProgress,

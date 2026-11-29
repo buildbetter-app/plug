@@ -42,14 +42,46 @@ type CheckpointExpectation struct {
 	Expected    uint64
 }
 
+// RecordRevisionExpectation binds a decision to one branch-zero record. Zero
+// requires a never-published key. A tombstone has a nonzero revision and fails.
+type RecordRevisionExpectation struct {
+	ID       string
+	Revision model.Revision
+}
+
+func (e RecordRevisionExpectation) LockKey() LockKey {
+	ref := model.RefByID(e.ID, model.Natural64(0))
+	return LockKey{Kind: LockRecord, Ref: &ref}
+}
+
+func (e RecordRevisionExpectation) Check(state LockState) error {
+	if state.Key.Kind != LockRecord || state.Key.Ref == nil || state.Key.Ref.ID != e.ID || !state.Key.Ref.Branch.IsZero() ||
+		state.Present == e.Revision.IsZero() || state.Revision.String() != e.Revision.String() {
+		return ErrCheckpointConflict
+	}
+	return nil
+}
+
+// WorkflowItemAdmission is an opaque host-issued observation obtained before
+// the native workflow provider allocates IDs. Only its originating namespace
+// adapter can use it to prepare a checkpoint mutation.
+type WorkflowItemAdmission interface{ Migrated() bool }
+
 // CheckpointMutation is prepared by a trusted host namespace adapter. It is
 // data only: plugins never receive the transaction that publishes it.
 type CheckpointMutation struct {
-	StoreID     StoreID
-	Incarnation string
-	Key         string
-	Expected    uint64
-	Payload     []byte
+	// AllocationMarker fences the authenticated migration revision or its absence.
+	// A concurrent write to any other record can advance the graph independently.
+	AllocationMarker *RecordRevisionExpectation
+	// AllocationOntology fences the protected source used to admit the exact
+	// checklist types. It is set only for marked issuance.
+	AllocationOntology *RecordRevisionExpectation
+	ProviderIDs        []string
+	StoreID            StoreID
+	Incarnation        string
+	Key                string
+	Expected           uint64
+	Payload            []byte
 }
 
 // CheckpointWriteTx publishes an unversioned checkpoint CAS in the same

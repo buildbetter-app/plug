@@ -92,8 +92,22 @@ func (r *syntheticReader) Get(ctx context.Context, refs []driver.Ref) ([]driver.
 func (r *syntheticReader) Blob(context.Context, driver.Hash) ([]byte, error) {
 	return nil, errors.New("synthetic Blob is not used")
 }
-func (r *syntheticReader) Observe(context.Context, []driver.LockKey) ([]driver.LockState, error) {
-	return nil, errors.New("synthetic Observe is not used")
+func (r *syntheticReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	states := make([]driver.LockState, len(keys))
+	for i, key := range keys {
+		if key.Kind != driver.LockRecord || key.Ref == nil {
+			return nil, errors.New("unsupported synthetic lock")
+		}
+		rows, err := r.Get(ctx, []model.Ref{*key.Ref})
+		if err != nil {
+			return nil, err
+		}
+		states[i].Key = key
+		if len(rows) != 0 {
+			states[i].Present, states[i].Revision, states[i].Record = true, rows[0].Revision, &rows[0]
+		}
+	}
+	return states, nil
 }
 func (r *syntheticReader) DerivedRows(context.Context, driver.DerivedTable, string) ([]driver.DerivedRow, error) {
 	return nil, errors.New("synthetic DerivedRows is not used")

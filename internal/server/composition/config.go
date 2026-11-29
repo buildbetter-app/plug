@@ -109,11 +109,19 @@ type EventAuthorization interface {
 // separate so an invalid combination can be refused before any listener is
 // opened. UI is enabled for shared servers and disabled by in-process callers.
 type Config struct {
-	Driver  string
-	DSN     string
-	Project string
-	Address string
-	UI      bool
+	// PrefixResolver is trusted process configuration. It is used only after
+	// an authenticated projects-as-nodes migration.
+	PrefixResolver pipeline.PrefixResolver
+	// NodeReadAccess evaluates the ID in the current authorization snapshot.
+	NodeReadAccess  service.NodeReadAccess
+	NodeWriteAccess service.NodeWriteAccess
+	// Authority is the operator-controlled DNS endpoint used in node URIs.
+	Authority string
+	Driver    string
+	DSN       string
+	Project   string
+	Address   string
+	UI        bool
 	// RollbackWindow refuses newly created user-content kinds without an
 	// actual canonical reverse Beads mapping. It defaults to false and is a
 	// prepared switch-day control; it is never enabled by a live action here.
@@ -438,7 +446,7 @@ func (a runtimeEventAuthorization) ReadResource(ctx context.Context, by model.Pr
 }
 
 func eventAuthorizationRequired(config Config, authConfig authn.Config) bool {
-	return config.AuthorizeRead != nil || config.AuthorizeReadBatch != nil ||
+	return config.NodeReadAccess != nil || config.AuthorizeRead != nil || config.AuthorizeReadBatch != nil ||
 		(authConfig.AuthorizationInstalled != nil && authConfig.AuthorizationInstalled()) ||
 		(config.Ontology != nil && (config.Ontology.AuthorizeRead != nil || config.Ontology.Authorizer != nil))
 }
@@ -505,6 +513,11 @@ func validateOntologySourceRef(ref model.Ref) error {
 }
 
 func normalizeConfig(config Config) (Config, error) {
+	if config.Authority != "" {
+		if err := model.ValidateNodeAuthority(config.Authority); err != nil {
+			return Config{}, err
+		}
+	}
 	config.Driver = strings.ToLower(strings.TrimSpace(config.Driver))
 	if config.Driver == "" {
 		config.Driver = "memory"
@@ -679,6 +692,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		pipeline.WithRollbackWindow(config.RollbackWindow),
 		pipeline.WithReverseConverter(r.reverseConverter),
 	}
+	identityOptions, bindIdentity, err := service.BindNodeIdentity(r.ctx, r.Store, meta.Incarnation, config.PrefixResolver)
+	if err != nil {
+		return fmt.Errorf("composition: bind node identity: %w", err)
+	}
+	writerOptions = append(writerOptions, identityOptions...)
 	scopeAdmission := func(ctx context.Context) (*workflowplugin.ScopeSourceAdmission, error) {
 		if r.Service == nil {
 			return nil, driver.ErrUnsupported
@@ -732,7 +750,22 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		required: func() bool { return eventAuthorizationRequired(config, authConfig) },
 	}
 	workflowPermissionConfigured := authConfig.AuthorizationInstalled != nil || config.Ontology != nil && config.Ontology.Authorizer != nil
+	nodeAccess := config.NodeReadAccess
+	if nodeAccess == nil {
+		nodeAccess = func(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			if eventAuthorizationRequired(config, authConfig) || config.EventAuthorization != nil {
+				return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "current node-reference authorization is unavailable"}}
+			}
+			if by.Kind == "agent" || by.Sponsor != nil || len(by.Caveats) != 0 {
+				return &model.Error{Data: model.ErrorData{Code: "authz_not_installed", Hint: "scoped principals require an authorization plugin"}}
+			}
+			return nil
+		}
+	}
 	serviceOptions := []service.Option{
+		bindIdentity,
+		service.WithNodeReferenceAccess(config.Authority, nodeAccess),
+		service.WithNodeWriteReferenceAccess(config.NodeWriteAccess),
 		service.WithOntology(ontology),
 		service.WithWorkflowOntologySource(ontologyLocator, workflowPermissionConfigured),
 		service.WithHistoricalOntology(ontologyLocator),
@@ -883,16 +916,30 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	var directBlockers viewops.DirectBlockerSource
 	if config.DirectBlockerOntology != nil {
-		directBlockers = viewops.PinnedDirectBlockers(config.DirectBlockerOntology)
+		directBlockers = viewops.PinnedDirectBlockers(config.DirectBlockerOntology, r.Store)
 	}
 	var bootstrapOntology *service.Ontology
 	if config.NativeImportOntology && meta.Head.IsZero() {
 		bootstrapOntology = ontology
 	}
+	viewRead := config.AuthorizeRead
+	if viewRead == nil && config.AuthorizeReadBatch == nil && config.NodeReadAccess != nil {
+		// View content may be historical. Evaluate each point decision at the
+		// current head, as for a node lookup; viewops handles denied rows and
+		// discloses only parent existence without an explicit parent projection.
+		viewRead = func(ctx context.Context, by model.PrincipalRef, resource model.ResourceRef, _ string) error {
+			current, err := service.ReadAsOf(ctx, r.Store, nil)
+			if err != nil {
+				return err
+			}
+			defer current.Close()
+			return config.NodeReadAccess(ctx, by, current, resource.Ref)
+		}
+	}
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
 		Views:                config.ViewReader,
 		Readiness:            config.Readiness,
-		AuthorizeRead:        config.AuthorizeRead,
+		AuthorizeRead:        viewRead,
 		AuthorizeReadBatch:   config.AuthorizeReadBatch,
 		EpicProgress:         config.EpicProgress,
 		ParentProjection:     config.ParentProjection,
@@ -935,7 +982,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if limit := config.HTTP.MaxConcurrentRequests; limit > 0 {
 		writeCapacity = min(writeCapacity, max(1, limit-1))
 	}
-	r.RPC, err = rpc.New(registry, rpc.Config{
+	r.RPC, err = rpc.NewForLease(r.ctx, registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: config.Project,
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,
@@ -1101,7 +1148,10 @@ func (l *runtimeListener) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		stop := context.AfterFunc(r.ctx, cancel)
 		defer cancel()
 		defer stop()
-		route.mux.ServeHTTP(w, req.WithContext(ctx))
+		req = req.WithContext(ctx)
+		if !r.ServeNodeHTTP(w, req) {
+			route.mux.ServeHTTP(w, req)
+		}
 	}
 }
 

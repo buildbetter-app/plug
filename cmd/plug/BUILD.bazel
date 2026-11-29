@@ -8,41 +8,70 @@ go_binary(
     deps = ["//internal/cli"],
 )
 
+_PLUG_TEST_SRCS = ["i8_heartbeads_fixture_test.go", "integration_test.go", "precutover_equivalence_test.go", "remote_fixture_test.go", "remote_test.go", "server_integration_test.go"]
+
+_PLUG_TEST_DEPS = [
+    "//internal/api/wire",
+    "//internal/client",
+    "//internal/core/dumpformat",
+    "//internal/core/model",
+    "//internal/core/pipeline",
+    "//internal/core/port",
+    "//internal/core/service",
+    "//internal/integration/graphcertfixture",
+    "//internal/plugins/authnapikey",
+    "//internal/server/authn",
+    "//internal/server/rpc",
+    "//internal/server/transport/httpjson",
+    "//internal/server/transport/mcp",
+    "//internal/storage/conformance",
+    "//internal/storage/driver",
+    "//internal/storage/memory",
+    "//internal/storage/sqlite",
+    "@org_modernc_sqlite//:sqlite",
+]
+
 go_test(
     name = "plug_test",
-    srcs = ["i8_heartbeads_fixture_test.go", "integration_test.go", "precutover_equivalence_test.go", "remote_fixture_test.go", "remote_test.go", "server_integration_test.go"],
+    srcs = _PLUG_TEST_SRCS + ["marker_publication_test.go"],
     args = ["-test.v"],
     data = [
         ":plug",
         "testdata/i8/plug-adapter.mjs",
         "//internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz",
         "//tools/native-receive",
+        "//tools/rehearsal/cmd/scope-rehearsal",
     ],
     env = {
         "I8_ADAPTER": "$(rootpath testdata/i8/plug-adapter.mjs)",
         "PLUG_BINARY": "$(rootpath :plug)",
+        "SCOPE_REHEARSAL_BINARY": "$(rootpath //tools/rehearsal/cmd/scope-rehearsal)",
         "PRE_CUTOVER_RECEIVER": "$(rootpath //tools/native-receive)",
         "PRE_CUTOVER_FIXTURE": "$(rootpath //internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz)",
     },
-    deps = [
-        "//internal/api/wire",
-        "//internal/client",
-        "//internal/core/dumpformat",
-        "//internal/core/model",
-        "//internal/core/pipeline",
-        "//internal/core/port",
-        "//internal/core/service",
-        "//internal/integration/graphcertfixture",
-        "//internal/plugins/authnapikey",
-        "//internal/server/authn",
-        "//internal/server/rpc",
-        "//internal/server/transport/httpjson",
-        "//internal/server/transport/mcp",
-        "//internal/storage/conformance",
-        "//internal/storage/driver",
-        "//internal/storage/memory",
-        "//internal/storage/sqlite",
-        "@org_modernc_sqlite//:sqlite",
+    deps = _PLUG_TEST_DEPS,
+)
+
+# The coordinator supplies the pinned backup. The test owns its PostgreSQL engine.
+# This private-data qualification is invoked explicitly and runs both stock builds.
+go_test(
+    name = "unmarked_scratch_test",
+    size = "enormous",
+    srcs = _PLUG_TEST_SRCS + glob(["unmarked*_test.go"]),
+    args = ["-test.v", "-test.timeout=50m"],
+    data = [
+        ":plug",
+        "//internal/server/composition:testdata/server-representative-plug-dump-1.tar",
+    ],
+    env = {"PLUG_BINARY": "$(rootpath :plug)"},
+    tags = ["local", "manual", "requires-network"],
+    deps = _PLUG_TEST_DEPS + [
+        "//internal/cli",
+        "//internal/core/restore",
+        "//internal/integration/converterroundtrip",
+        "//internal/server/composition",
+        "//internal/storage/postgres",
+        "//internal/testclock",
     ],
 )
 

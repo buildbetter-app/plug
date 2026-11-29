@@ -20,6 +20,7 @@ import (
 
 type Session struct {
 	Client        *client.Client
+	Authority     string
 	Out           io.Writer
 	Err           io.Writer
 	JSON          bool
@@ -59,6 +60,9 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.resolveNodeArguments(ctx, cmd); err != nil {
+		return err
+	}
 	if cmd.AllEvents {
 		return s.allEvents(ctx, cmd)
 	}
@@ -72,7 +76,7 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 		if result.IdempotencyKey != "" {
 			fmt.Fprintf(s.Err, "write idempotency key: %s\n", result.IdempotencyKey)
 		}
-		return err
+		return s.nodeRefError(err)
 	}
 	decoded, err := wire.DecodeJSON(result.JSON)
 	if err != nil {
@@ -342,7 +346,10 @@ func (s *Session) format(object map[string]any) error {
 
 func (s *Session) bead(row map[string]any) error {
 	fields, _ := row["fields"].(map[string]any)
-	title, _ := fields["title"].(string)
+	title, _ := row["name"].(string)
+	if title == "" {
+		title, _ = fields["title"].(string)
+	}
 	status, _ := row["status"].(string)
 	_, err := fmt.Fprintf(s.Out, "%v  %s  %s  (revision %v)\n", row["id"], status, title, row["revision"])
 	return err

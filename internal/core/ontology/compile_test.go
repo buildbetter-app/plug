@@ -390,3 +390,37 @@ func TestMigrationMarkerRequiresExplicitFieldGuard(t *testing.T) {
 		t.Fatal("marked legacy guard needs a specific refusal", problems)
 	}
 }
+
+func TestGlobalAllocatorPolicyHasOneNamespaceAndRequiresMarkedSource(t *testing.T) {
+	policy, err := Decode([]byte(`{"allocator":{"default_prefix":null,"id_shape":"hex-counter","id_min_length":10,"prefix_resolver":"global-default"}}`))
+	if err != nil || policy.Allocator.DefaultPrefix != nil {
+		t.Fatal(policy, err)
+	}
+	base := DeclaredDefaultDocument()
+	base.Allocator = policy.Allocator
+	observed := model.Natural64(7)
+	source := Source{Base: base}
+	if _, problems := source.Candidate(observed); len(problems) == 0 {
+		t.Fatal("unmarked allocator accepted")
+	}
+	source.MigrationRevision = &observed
+	snap, problems := source.Candidate(observed)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	prefix := "ACCT-"
+	base.Allocator.DefaultPrefix = &prefix
+	next, problems := source.Candidate(observed)
+	if len(problems) != 0 || next.Digest() == snap.Digest() {
+		t.Fatalf("allocator not bound into ontology digest: %v", problems)
+	}
+	if _, problems := Compile(base, map[string]Document{"team": policy}, nil); len(problems) == 0 {
+		t.Fatal("accepted per-scope allocator policy")
+	}
+	for _, bad := range []string{"", "bad", "a/b-"} {
+		base.Allocator.DefaultPrefix = &bad
+		if _, problems := Compile(base, nil, nil); len(problems) == 0 {
+			t.Errorf("accepted prefix %q", bad)
+		}
+	}
+}

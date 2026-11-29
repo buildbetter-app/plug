@@ -20,14 +20,27 @@ type readSet struct {
 }
 
 type snapshotReader struct {
-	reader          driver.Reader
-	reads           *readSet
-	mu              sync.Mutex
-	points, queries int
-	bounded         bool
+	creationRevision func() (model.Revision, error)
+	reader           driver.Reader
+	reads            *readSet
+	mu               sync.Mutex
+	points, queries  int
+	bounded          bool
 }
 
 var _ port.SnapshotReader = (*snapshotReader)(nil)
+
+// TrackedCreationRevision exposes the authenticated format boundary of an
+// ordinary Writer attempt to its ontology guards, without giving a callback
+// the underlying store. Detached snapshots have no such proof.
+func TrackedCreationRevision(reader port.SnapshotReader) (model.Revision, bool, error) {
+	r, ok := reader.(*snapshotReader)
+	if !ok || r.creationRevision == nil {
+		return "", false, nil
+	}
+	rev, err := r.creationRevision()
+	return rev, true, err
+}
 
 func (r *snapshotReader) Snapshot() driver.View { return r.reader.Snapshot() }
 func (r *snapshotReader) child() *snapshotReader {
@@ -251,6 +264,19 @@ func (r *snapshotReader) EdgePropertyCoverage(ctx context.Context, digest string
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
 	cert, err := index.EdgePropertyCoverage(ctx, digest)
+	return r.trackPropertyInventory(cert, err)
+}
+
+// Static creation policy reads fence the same provider inventory as graph reads.
+func (r *snapshotReader) EdgePropertyDefinitions(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	index, ok := r.reader.(driver.EdgePropertyDefinitionReader)
+	if !ok {
+		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
+	}
+	return r.trackPropertyInventory(index.EdgePropertyDefinitions(ctx, digest))
+}
+
+func (r *snapshotReader) trackPropertyInventory(cert driver.EdgePropertyCertificate, err error) (driver.EdgePropertyCertificate, error) {
 	if err != nil {
 		return cert, err
 	}

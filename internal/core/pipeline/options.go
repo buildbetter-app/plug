@@ -2,6 +2,7 @@
 package pipeline
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -34,6 +35,12 @@ type PostBinding struct {
 }
 
 type config struct {
+	nameEdits           func(context.Context, port.SnapshotReader, []NameEdit) error
+	identityEpoch       func(context.Context, port.SnapshotReader) (bool, error)
+	creationContext     CreationContextSource
+	creationRevision    func(context.Context, port.SnapshotReader) (model.Revision, error)
+	unmarkedReplay      bool
+	prefixResolver      PrefixResolver
 	coverage            ProtectedCoverageBuilder
 	ontology            port.Ontology
 	audit               port.OntologyAudit
@@ -57,6 +64,25 @@ type config struct {
 }
 
 type Option func(*config)
+
+// WithIdentityEpoch verifies the durable projects-as-nodes cutover using this
+// attempt's tracked snapshot. A field-contract marker alone cannot enable it.
+func WithIdentityEpoch(check func(context.Context, port.SnapshotReader) (bool, error)) Option {
+	return func(c *config) { c.identityEpoch = check }
+}
+
+// NameEdit records the writer of a marked name and whether its final value
+// differs from the committed value. Ordered operations can touch it twice.
+type NameEdit struct {
+	Type, Setter string
+	Changed      bool
+}
+
+// WithNameEditPolicy validates edits to existing core names against the
+// protected ontology on this attempt's tracked snapshot.
+func WithNameEditPolicy(check func(context.Context, port.SnapshotReader, []NameEdit) error) Option {
+	return func(c *config) { c.nameEdits = check }
+}
 
 func WithOntology(o port.Ontology) Option { return func(c *config) { c.ontology = o } }
 

@@ -114,7 +114,7 @@ func (s *Service) WorkflowPromote(ctx context.Context, by model.PrincipalRef, re
 			return err
 		}
 		defer reader.Close()
-		graph, err := s.ontology.scanBeads(ctx, reader)
+		graph, err := s.ontology.scanBeads(ctx, reader, s.identityVerifier)
 		if err != nil {
 			return err
 		}
@@ -230,7 +230,7 @@ func (s *Service) WorkflowDemote(ctx context.Context, by model.PrincipalRef, req
 			return workflowplugin.DemoteRequest{}, err
 		}
 		defer reader.Close()
-		graph, err := s.ontology.scanBeads(ctx, reader)
+		graph, err := s.ontology.scanBeads(ctx, reader, s.identityVerifier)
 		if err != nil {
 			return workflowplugin.DemoteRequest{}, err
 		}

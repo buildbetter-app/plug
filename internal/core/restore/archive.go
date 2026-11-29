@@ -24,6 +24,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -224,12 +225,31 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 
 	var versions []driver.Version
 	var changesets []model.Changeset
-	if includeVersions {
+	epoch, err := scopemigration.IdentityEpoch(ctx, store, reader)
+	if err != nil {
+		return nil, dumpformat.Manifest{}, err
+	}
+	if includeVersions || epoch != nil {
 		versions, changesets, err = nativeDumpHistory(ctx, reader, meta, history, records)
 		if err != nil {
 			return nil, dumpformat.Manifest{}, err
 		}
 	}
+
+	members := map[string][]byte{}
+	if err := appendNodeIdentity(ctx, store, reader, epoch, records, members, history == "full", versions, changesets); err != nil {
+		return nil, dumpformat.Manifest{}, err
+	}
+	if !includeVersions {
+		versions, changesets = nil, nil
+	} else if history == "head" {
+		versions, err = latestNativeVersions(versions)
+		if err != nil {
+			return nil, dumpformat.Manifest{}, err
+		}
+		changesets = nil
+	}
+	sort.Slice(versions, func(i, j int) bool { return nativeVersionKey(versions[i]) < nativeVersionKey(versions[j]) })
 
 	var recordData, versionData, changesetData bytes.Buffer
 	for _, record := range records {
@@ -248,13 +268,11 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 		}
 	}
 	configData := []byte("{\"source\":\"plug\",\"history\":\"" + history + "\"}\n")
-	members := map[string][]byte{
-		"config/sources.json":            configData,
-		"records/native.ndjson":          recordData.Bytes(),
-		"versions.ndjson":                versionData.Bytes(),
-		"changesets.ndjson":              changesetData.Bytes(),
-		dumpformat.NativeAllocatorMember: allocatorData,
-	}
+	members["config/sources.json"] = configData
+	members["records/native.ndjson"] = recordData.Bytes()
+	members["versions.ndjson"] = versionData.Bytes()
+	members["changesets.ndjson"] = changesetData.Bytes()
+	members[dumpformat.NativeAllocatorMember] = allocatorData
 	for digest, data := range reverseBlobs {
 		members["blobs/"+digest] = data
 	}
@@ -439,24 +457,24 @@ func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Me
 			versionCursor = page.NextCursor
 		}
 	}
-	if history == "head" {
-		latest := map[string]driver.Version{}
-		for _, version := range versions {
-			key, e := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &version.Ref})
-			if e != nil {
-				return nil, nil, e
-			}
-			latest[key] = version
-		}
-		versions = versions[:0]
-		for _, version := range latest {
-			versions = append(versions, version)
-		}
-		changesets = nil
-	}
-	sort.Slice(versions, func(i, j int) bool { return nativeVersionKey(versions[i]) < nativeVersionKey(versions[j]) })
-
 	return versions, changesets, nil
+}
+
+// Apply the head-only projection after validating all retained identity edits.
+func latestNativeVersions(versions []driver.Version) ([]driver.Version, error) {
+	latest := map[string]driver.Version{}
+	for _, v := range versions {
+		key, err := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &v.Ref})
+		if err != nil {
+			return nil, err
+		}
+		latest[key] = v
+	}
+	versions = versions[:0]
+	for _, v := range latest {
+		versions = append(versions, v)
+	}
+	return versions, nil
 }
 
 func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, records []nativeRecord) (map[string][]byte, error) {
@@ -1281,6 +1299,9 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 	}
 	if archive.Native() && archive.Manifest().History == "head" {
+		if err := checkIdentityRestore(records); err != nil {
+			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		}
 		if err := checkHeadRestoreMigration(records); err != nil {
 			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 		}
@@ -1578,6 +1599,11 @@ func validateSupportedArchive(archive *dumpformat.Archive) error {
 	if snapshot.StoreID != driver.StoreID(manifest.NativeStoreID) || snapshot.Incarnation != manifest.NativeIncarnation || snapshot.At.String() != manifest.NativeHead {
 		return driver.NewNativeAllocatorSnapshotError(driver.NativeAllocatorSourceMismatch, fmt.Errorf("allocator snapshot does not match native manifest"))
 	}
+	// This reader has validated every member and bound the canonical manifest.
+	// Current-image publication at revision one cannot preserve registry history.
+	if _, marked := manifest.Files[dumpformat.NativeIdentityMember]; marked {
+		return fmt.Errorf("head restore cannot preserve the node identity registry and migration history")
+	}
 	return nil
 }
 
@@ -1713,6 +1739,10 @@ func validateNativeHistory(archive *dumpformat.Archive) error {
 		return fmt.Errorf("native archive has no changesets")
 	}
 	var lastRevision uint64
+	allocationAudit, err := readAllocationHistory(archive)
+	if err != nil {
+		return err
+	}
 	seenChangesets := map[string]bool{}
 	for _, line := range nativeLines(changesetsData) {
 		var changeset model.Changeset
@@ -1727,6 +1757,9 @@ func validateNativeHistory(archive *dumpformat.Archive) error {
 			return fmt.Errorf("native changesets are not strictly ordered")
 		}
 		lastRevision = changesetRevision
+		if err := allocationAudit.check(changeset, changesetRevision); err != nil {
+			return err
+		}
 		if seenChangesets[changeset.Revision.String()] {
 			return fmt.Errorf("duplicate native changeset")
 		}
@@ -1739,6 +1772,11 @@ func validateNativeHistory(archive *dumpformat.Archive) error {
 			if fromErr != nil || fromRevision >= changesetRevision {
 				return fmt.Errorf("invalid native changeset record reference")
 			}
+		}
+	}
+	if manifest.History == "full" {
+		if err := allocationAudit.complete(); err != nil {
+			return err
 		}
 	}
 	if manifest.History == "head" && len(seenChangesets) != 0 {

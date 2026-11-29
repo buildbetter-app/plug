@@ -22,11 +22,16 @@ cmd/plug/BUILD.bazel
 cmd/plug/i8_heartbeads_fixture_test.go
 cmd/plug/integration_test.go
 cmd/plug/main.go
+cmd/plug/marker_publication_test.go
 cmd/plug/precutover_equivalence_test.go
 cmd/plug/remote_fixture_test.go
 cmd/plug/remote_test.go
 cmd/plug/server_integration_test.go
 cmd/plug/testdata/i8/plug-adapter.mjs
+cmd/plug/unmarked_bounded_test.go
+cmd/plug/unmarked_cold_restart_test.go
+cmd/plug/unmarked_restore_test.go
+cmd/plug/unmarked_scratch_test.go
 doc.go
 engdocs/adr/0005-plug-design-decisions.md
 engdocs/design/plug/adversarial-review-2026-10-28.md
@@ -110,7 +115,10 @@ internal/acceptance/harness_test.go
 internal/acceptance/inputs.go
 internal/acceptance/projection.go
 internal/acceptance/trace.go
+internal/api/wire/allocation_schema.go
 internal/api/wire/link_properties_contract_test.go
+internal/api/wire/node_catalog.go
+internal/api/wire/node_inputs.go
 internal/cli/BUILD.bazel
 internal/cli/README.md
 internal/cli/agent.go
@@ -124,6 +132,8 @@ internal/cli/gate.go
 internal/cli/gate_test.go
 internal/cli/local.go
 internal/cli/local_test.go
+internal/cli/node_args.go
+internal/cli/node_args_test.go
 internal/cli/parse.go
 internal/cli/parse_test.go
 internal/cli/remote_test.go
@@ -215,6 +225,7 @@ internal/core/dumpformat/native_history.go
 internal/core/dumpformat/native_history_coverage.go
 internal/core/dumpformat/native_history_coverage_test.go
 internal/core/dumpformat/native_history_test.go
+internal/core/dumpformat/native_identity.go
 internal/core/dumpformat/native_joined_input_test.go
 internal/core/dumpformat/native_row_records.go
 internal/core/dumpformat/native_row_records.md
@@ -269,6 +280,7 @@ internal/core/events/reader.go
 internal/core/events/reader_test.go
 internal/core/events/registry.go
 internal/core/events/registry_test.go
+internal/core/events/relation_visibility.go
 internal/core/model/BUILD.bazel
 internal/core/model/audit.go
 internal/core/model/audit_test.go
@@ -293,7 +305,12 @@ internal/core/model/memory_result_test.go
 internal/core/model/native_category_test.go
 internal/core/model/natural.go
 internal/core/model/natural_test.go
+internal/core/model/node_ref.go
+internal/core/model/node_ref_test.go
+internal/core/model/plug_uri.go
 internal/core/model/precondition.go
+internal/core/model/prefix.go
+internal/core/model/prefix_test.go
 internal/core/model/principal.go
 internal/core/model/ref.go
 internal/core/model/response.go
@@ -378,6 +395,8 @@ internal/core/pipeline/callbacks.go
 internal/core/pipeline/callbacks_test.go
 internal/core/pipeline/checkpoint_mutation.go
 internal/core/pipeline/claim_recovery.go
+internal/core/pipeline/creation_identity.go
+internal/core/pipeline/creation_identity_test.go
 internal/core/pipeline/dependency.go
 internal/core/pipeline/document.go
 internal/core/pipeline/gate.go
@@ -426,12 +445,15 @@ internal/core/pipeline/telemetry_test.go
 internal/core/pipeline/workflow_close_ref.go
 internal/core/port/BUILD.bazel
 internal/core/port/gate.go
+internal/core/port/node_replay.go
 internal/core/port/pipeline.go
 internal/core/recordimage/BUILD.bazel
 internal/core/recordimage/ancestor.go
 internal/core/recordimage/document.go
 internal/core/recordimage/edge.go
 internal/core/restore/BUILD.bazel
+internal/core/restore/allocation_history.go
+internal/core/restore/allocation_history_test.go
 internal/core/restore/archive.go
 internal/core/restore/b17_connected_query_test.go
 internal/core/restore/b17_data_test.go
@@ -441,9 +463,12 @@ internal/core/restore/native_ancestor_restore_test.go
 internal/core/restore/native_hierarchy.go
 internal/core/restore/native_ontology_test.go
 internal/core/restore/native_profile_test.go
+internal/core/restore/node_identity.go
+internal/core/restore/node_identity_test.go
 internal/core/restore/restore_test.go
 internal/core/restore/reverse_archive.go
 internal/core/restore/reverse_archive_test.go
+internal/core/restore/slug_history.go
 internal/core/reverseconverter/BUILD.bazel
 internal/core/reverseconverter/README.md
 internal/core/reverseconverter/archive.go
@@ -494,6 +519,7 @@ internal/core/service/claim_recovery_test.go
 internal/core/service/comments.go
 internal/core/service/comments_test.go
 internal/core/service/compact.go
+internal/core/service/creation_identity.go
 internal/core/service/cycles.go
 internal/core/service/cycles_test.go
 internal/core/service/cycles_workflow.go
@@ -517,6 +543,9 @@ internal/core/service/label_rename.go
 internal/core/service/lease.go
 internal/core/service/memories.go
 internal/core/service/native_restore.go
+internal/core/service/node_provider.go
+internal/core/service/node_reference_batch.go
+internal/core/service/node_references.go
 internal/core/service/ontology.go
 internal/core/service/ordered_close.go
 internal/core/service/parent_filter.go
@@ -2090,9 +2119,11 @@ internal/integration/scoperehearsal/command.go
 internal/integration/scoperehearsal/command_test.go
 internal/integration/scoperehearsal/history.go
 internal/integration/scoperehearsal/history_test.go
+internal/integration/scoperehearsal/identity.go
 internal/integration/scoperehearsal/imported_test.go
 internal/integration/scoperehearsal/prepare.go
 internal/integration/scoperehearsal/publish.go
+internal/integration/scoperehearsal/stock_transport_test.go
 internal/integration/sqliteacceptance/BUILD.bazel
 internal/integration/sqliteacceptance/README.md
 internal/integration/sqliteacceptance/durability_test.go
@@ -2189,6 +2220,7 @@ internal/server/authzrpc/hierarchy_test.go
 internal/server/authzrpc/history.go
 internal/server/authzrpc/history_authority_test.go
 internal/server/authzrpc/lifecycle.go
+internal/server/authzrpc/node_reference_batch.go
 internal/server/authzrpc/predicate_count_test.go
 internal/server/authzrpc/prepared_test.go
 internal/server/authzrpc/ready_compiled.go
@@ -2227,12 +2259,16 @@ internal/server/composition/config.go
 internal/server/composition/configfile.go
 internal/server/composition/configfile_test.go
 internal/server/composition/configured_artifact_test.go
+internal/server/composition/dispatch_release_control_test.go
 internal/server/composition/epic_progress_test.go
+internal/server/composition/head_dump_probe_test.go
 internal/server/composition/i8_actual_adapter_boundary_test.go
 internal/server/composition/mcp.go
 internal/server/composition/mcp_lifecycle_test.go
 internal/server/composition/native.go
 internal/server/composition/native_test.go
+internal/server/composition/node_http.go
+internal/server/composition/node_http_test.go
 internal/server/composition/ready_contention_test.go
 internal/server/composition/restore_actual_archive_digest_test.go
 internal/server/composition/restore_actual_archive_test.go
@@ -2242,6 +2278,7 @@ internal/server/composition/source_indexes_test.go
 internal/server/composition/source_workflow.go
 internal/server/composition/telemetry.go
 internal/server/composition/telemetry_test.go
+internal/server/composition/testdata/head_dump_scratch.py
 internal/server/composition/testdata/server-representative-plug-dump-1.tar
 internal/server/composition/workflow_runtime_test.go
 internal/server/events/BUILD.bazel
@@ -2340,6 +2377,8 @@ internal/server/rpc/gate_integration_test.go
 internal/server/rpc/gate_listing.go
 internal/server/rpc/integration_test.go
 internal/server/rpc/label_rename.go
+internal/server/rpc/node_references.go
+internal/server/rpc/node_references_test.go
 internal/server/rpc/openrpc.json
 internal/server/rpc/openrpc_test.go
 internal/server/rpc/restore_logging_test.go
@@ -2458,6 +2497,7 @@ internal/storage/conformance/sourceactivation/activation.go
 internal/storage/conformance/sourceactivation/allocator_cache.go
 internal/storage/conformance/sourceactivation/edge_property.go
 internal/storage/conformance/sourceactivation/independent.go
+internal/storage/conformance/sourceactivation/name_registry.go
 internal/storage/conformance/sourceactivation/native.go
 internal/storage/conformance/sourceactivation/upgrade.go
 internal/storage/conformance/staged_reads.go
@@ -2486,6 +2526,7 @@ internal/storage/driver/hierarchy.go
 internal/storage/driver/hierarchy_contract_test.go
 internal/storage/driver/keys.go
 internal/storage/driver/keys_test.go
+internal/storage/driver/name_registry.go
 internal/storage/driver/native_delta_history.go
 internal/storage/driver/native_delta_history_test.go
 internal/storage/driver/native_reverse_history.go
@@ -2569,6 +2610,7 @@ internal/storage/memory/lease_renewal_test.go
 internal/storage/memory/lifetimes_test.go
 internal/storage/memory/metadata.go
 internal/storage/memory/metadata_test.go
+internal/storage/memory/name_registry.go
 internal/storage/memory/noop.go
 internal/storage/memory/noop_test.go
 internal/storage/memory/offline_history.go
@@ -2670,6 +2712,7 @@ internal/storage/sourceindex/cycle_topology.go
 internal/storage/sourceindex/edge_property.go
 internal/storage/sourceindex/edge_property_sql.go
 internal/storage/sourceindex/import.go
+internal/storage/sourceindex/name_registry.go
 internal/storage/sourceindex/property_index_test.go
 internal/storage/sourceindex/publication.go
 internal/storage/sourceindex/reader.go

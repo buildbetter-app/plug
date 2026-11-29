@@ -45,21 +45,7 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 		server, source = os.Getenv("PLUG_SERVER"), "PLUG_SERVER"
 	}
 	if server != "" {
-		transport, err := client.NewHTTP(client.HTTPConfig{Server: server, Token: os.Getenv("PLUG_TOKEN")})
-		if err != nil {
-			fmt.Fprintf(errOut, "%s: %v\n", source, err)
-			return 2
-		}
-		defer transport.Close()
-		remote, err := client.New(transport, o.Project, o.Agent)
-		if err == nil {
-			err = runSession(ctx, &Session{Client: remote, Out: out, Err: errOut, JSON: o.JSON}, command, in)
-		}
-		if err != nil {
-			fmt.Fprintf(errOut, "%s: %v\n", source, err)
-			return 1
-		}
-		return 0
+		return runRemote(ctx, server, source, o, command, in, out, errOut)
 	}
 	file, err := resolveFileConfig()
 	if err != nil {
@@ -108,7 +94,7 @@ func runRemote(ctx context.Context, server, source string, o Options, command []
 	defer transport.Close()
 	remote, err := client.New(transport, o.Project, o.Agent)
 	if err == nil {
-		err = runSession(ctx, &Session{Client: remote, Out: out, Err: errOut, JSON: o.JSON}, command, in)
+		err = runSession(ctx, &Session{Client: remote, Authority: transport.NodeAuthority(), Out: out, Err: errOut, JSON: o.JSON}, command, in)
 	}
 	if err != nil {
 		fmt.Fprintf(errOut, "%s: %v\n", source, err)

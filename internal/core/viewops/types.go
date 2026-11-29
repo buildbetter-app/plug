@@ -11,6 +11,7 @@ import (
 
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -104,9 +105,10 @@ type DirectBlockerSource func(context.Context, driver.Reader, model.Ref, int, Di
 
 // PinnedDirectBlockers adapts the trusted evaluator for view.explain, including
 // the current read check that must precede inspection of each target.
-func PinnedDirectBlockers(locate service.OntologySourceLocator) DirectBlockerSource {
+func PinnedDirectBlockers(locate service.OntologySourceLocator, store ReadStore) DirectBlockerSource {
+	verifier := scopemigration.NewIdentityVerifier(store)
 	return func(ctx context.Context, reader driver.Reader, dependent model.Ref, limit int, visible DirectBlockerVisibility) (DirectBlockerVerdict, error) {
-		verdict, err := service.ReadVisibleDirectBlockers(ctx, reader, service.DirectBlockerRequest{Dependent: dependent, Ontology: locate, Limit: limit}, visible)
+		verdict, err := service.ReadVisibleDirectBlockers(ctx, reader, service.DirectBlockerRequest{Verifier: verifier, Dependent: dependent, Ontology: locate, Limit: limit}, visible)
 		if err != nil {
 			return DirectBlockerVerdict{}, err
 		}
@@ -190,9 +192,10 @@ type EpicProgressAuthority struct {
 type WatchBinding = coreevents.ViewBinding
 
 type Service struct {
-	store ReadStore
-	lease driver.ActiveLease
-	cfg   Config
+	identityVerifier *scopemigration.IdentityVerifier
+	store            ReadStore
+	lease            driver.ActiveLease
+	cfg              Config
 }
 
 // Filter is the canonical shared filter shape. The query member uses the

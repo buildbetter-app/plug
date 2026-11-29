@@ -8,7 +8,7 @@ test_go_sdk(
 
 go_library(
     name = "composition",
-    srcs = ["artifact.go", "config.go", "configfile.go", "mcp.go", "native.go", "restore_import.go", "source_workflow.go", "telemetry.go"],
+    srcs = ["artifact.go", "config.go", "configfile.go", "mcp.go", "native.go", "node_http.go", "restore_import.go", "source_workflow.go", "telemetry.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/server/composition",
     visibility = ["//:__subpackages__"],
     deps = [
@@ -50,12 +50,18 @@ go_library(
     ],
 )
 
+exports_files(
+    ["testdata/server-representative-plug-dump-1.tar"],
+    visibility = ["//cmd/plug:__pkg__"],
+)
+
 go_test(
     name = "composition_test",
     srcs = glob(["*_test.go"]),
     embed = [":composition"],
     data = [
         ":test_go_sdk",
+        "testdata/head_dump_scratch.py",
         "//internal/integration/converterroundtrip:testdata/synthetic-plug-dump-1.tar",
         "//internal/server/composition:testdata/server-representative-plug-dump-1.tar",
     ],

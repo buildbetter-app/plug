@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -17,8 +16,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/nativeprojection"
 )
-
-var slugPattern = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$")
 
 func named(value string) bool {
 	return value != "" && strings.TrimSpace(value) == value && utf8.ValidString(value) && !strings.ContainsFunc(value, unicode.IsControl)
@@ -107,7 +104,7 @@ func readLegacy(id string, raw []byte) (legacy, error) {
 	var slug string
 	if raw := body["slug"]; raw != nil && !bytes.Equal(raw, []byte("null")) {
 		slug, err = textField(body, "slug")
-		if err != nil || !slugPattern.MatchString(slug) {
+		if err != nil || model.ValidateSlug(slug) != nil {
 			return row, fmt.Errorf("invalid stored slug for %q", id)
 		}
 	}

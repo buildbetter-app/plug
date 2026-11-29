@@ -124,11 +124,59 @@ func (c *Checker) parentProjections(ctx context.Context, caller authz.Caller, au
 }
 
 func projectBeadParent(bead *service.Bead, disclosure ParentDisclosure) {
+	// A local parent-child link can supply the normalized parent when the
+	// historical body has no parent member. The subsequent endpoint check
+	// applies the same current read policy to that parent and the link.
+	if !disclosure.Exists {
+		return
+	}
 	bead.Parent = ""
 	bead.ParentHidden = disclosure.Exists && disclosure.Ref == nil
 	if disclosure.Ref != nil {
 		bead.Parent = disclosure.Ref.ID
 	}
+}
+
+// Both historical and current content use the other endpoint's current
+// existence and point-read authority. The provider also enforces item ownership.
+func (s *GuardedService) canReadRelationEndpoint(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, project string) (bool, error) {
+	if authz.CanonicalRef(ref) != nil {
+		return false, hierarchyUnavailable()
+	}
+	rows, err := authority.snapshot.Get(ctx, []model.Ref{ref})
+	if err != nil {
+		return false, hierarchyUnavailable()
+	}
+	if len(rows) != 0 {
+		if len(rows) != 1 || rows[0].Kind != "bead" || rows[0].Ref.ID != ref.ID || !rows[0].Ref.Branch.IsZero() {
+			return false, hierarchyUnavailable()
+		}
+		return s.checker.hierarchyRead(ctx, caller, authority, ref)
+	}
+	if !workflowItemRef(ref) {
+		return false, nil
+	}
+	var allowed bool
+	if s.sourceRuntimeInstalled() {
+		allowed, err = s.sourceRead(ctx, caller, authority, ref, project, "bead.get")
+	} else {
+		allowed, err = s.checker.workflowRead(ctx, caller, authority, "bead.get", project)
+	}
+	if err != nil || !allowed {
+		return false, err
+	}
+	result, err := s.delegate.Get(ctx, caller.Principal, service.GetRequest{ID: ref, Project: project})
+	var denial *model.Error
+	if errors.As(err, &denial) && (denial.Data.Code == "not_found" || denial.Data.Code == "forbidden") {
+		return false, nil
+	}
+	return err == nil && result.Bead.ID == ref.ID && result.Bead.Project == project, err
+}
+
+func (s *GuardedService) projectRelations(ctx context.Context, caller authz.Caller, authority *slice, bead *service.Bead) error {
+	return bead.ProjectRelationEndpoints(func(ref model.Ref) (bool, error) {
+		return s.canReadRelationEndpoint(ctx, caller, authority, ref, bead.Project)
+	})
 }
 
 // ChildVisibility carries only readable child refs and the exact hidden
@@ -224,6 +272,78 @@ func (c *Checker) ValidateReadAuthorityBinding(ctx context.Context, principal mo
 		return err
 	}
 	if binding != expected {
+		return hierarchyUnavailable()
+	}
+	return nil
+}
+
+// ValidateReadAuthorityBindingOnSnapshot performs the final authority fence
+// without opening another reader when the producer already owns a current
+// content snapshot. A committed head or incarnation change is detected from
+// Meta and fails closed before the existing snapshot is used for the binding.
+// This is suitable for reports that must keep content and authority reads on
+// one pinned reader while retaining the same final-generation guarantee.
+func (c *Checker) ValidateReadAuthorityBindingOnSnapshot(ctx context.Context, principal model.PrincipalRef, expected string, snapshot Snapshot) error {
+	if c == nil || len(expected) != sha256.Size*2 || snapshot == nil || nilValue(c.store) || nilValue(c.lease) {
+		return hierarchyUnavailable()
+	}
+	viewSource, ok := snapshot.(interface{ Snapshot() driver.View })
+	if !ok {
+		return hierarchyUnavailable()
+	}
+	view := viewSource.Snapshot()
+	if view.At == nil || !view.Branch.IsZero() {
+		return hierarchyUnavailable()
+	}
+	select {
+	case <-c.lease.Lost():
+		return &model.Error{Data: model.ErrorData{Code: "busy", Retryable: true, Hint: "active storage lease was lost"}}
+	default:
+	}
+	meta, err := c.store.Meta(ctx)
+	if err != nil {
+		return err
+	}
+	if view.Incarnation != meta.Incarnation || view.At.String() != meta.Head.String() {
+		return hierarchyUnavailable()
+	}
+	binding, err := c.ReadAuthorityBinding(ctx, principal, snapshot)
+	if err != nil {
+		return err
+	}
+	if binding != expected {
+		return hierarchyUnavailable()
+	}
+	return nil
+}
+
+// ValidateReadAuthorityBindingAfterSnapshotClose fences a report after its
+// content reader has been closed. The pre-close check validates the authority
+// binding on the reader itself. This second check catches a graph commit made
+// by a close hook without reopening a reader, preserving the single-read
+// report path.
+func (c *Checker) ValidateReadAuthorityBindingAfterSnapshotClose(ctx context.Context, snapshot Snapshot) error {
+	if c == nil || snapshot == nil || nilValue(c.store) || nilValue(c.lease) {
+		return hierarchyUnavailable()
+	}
+	viewSource, ok := snapshot.(interface{ Snapshot() driver.View })
+	if !ok {
+		return hierarchyUnavailable()
+	}
+	view := viewSource.Snapshot()
+	if view.At == nil || !view.Branch.IsZero() {
+		return hierarchyUnavailable()
+	}
+	select {
+	case <-c.lease.Lost():
+		return &model.Error{Data: model.ErrorData{Code: "busy", Retryable: true, Hint: "active storage lease was lost"}}
+	default:
+	}
+	meta, err := c.store.Meta(ctx)
+	if err != nil {
+		return err
+	}
+	if view.Incarnation != meta.Incarnation || view.At.String() != meta.Head.String() {
 		return hierarchyUnavailable()
 	}
 	return nil

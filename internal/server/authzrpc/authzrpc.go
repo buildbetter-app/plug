@@ -95,6 +95,8 @@ type Config struct {
 	Namespace      authz.Namespace
 	Caller         CallerSource
 	DefaultProject string
+	Authority      string
+	PrefixResolver pipeline.PrefixResolver
 	HTTP           httpjson.Config
 	// Ontology selects a trusted installed catalog for both the Writer and
 	// guarded reads. Nil uses the built-in catalog.
@@ -164,6 +166,11 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	}
 	ns, chain := checker.chain.Namespace, checker.chain
 	options := []pipeline.Option{pipeline.WithOntology(ontology), pipeline.WithAuthorizer(checker), pipeline.WithEventContext(checker), pipeline.WithClock(now)}
+	identityOptions, bindIdentity, err := service.BindNodeIdentity(ctx, config.Store, meta.Incarnation, config.PrefixResolver)
+	if err != nil {
+		return nil, fmt.Errorf("authzrpc: bind node identity: %w", err)
+	}
+	options = append(options, identityOptions...)
 	if config.Audit != nil {
 		options = append(options, pipeline.WithOntologyAudit(config.Audit))
 	}
@@ -172,9 +179,12 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	}
 	writer := pipeline.New(config.Store, config.Lease, options...)
 	serviceOptions := []service.Option{
+		bindIdentity,
 		service.WithOntology(ontology),
 		service.WithClock(now),
 		service.WithAuthorizationInstalled(func() bool { return true }),
+		service.WithNodeReferenceAccess(config.Authority, checker.authorizeNodeReference),
+		service.WithNodeWriteReferenceAccess(checker.authorizeWriteNodeReference),
 	}
 	if config.Workflow != nil {
 		serviceOptions = append(serviceOptions, service.WithWorkflow(config.Workflow))
@@ -198,7 +208,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	if err := claimrpc.Bind(registry, guarded); err != nil {
 		return nil, err
 	}
-	server, err := rpc.New(registry, rpc.Config{
+	server, err := rpc.NewForLease(ctx, registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: config.DefaultProject,
 		AuthMode: "authenticated", OntologyRevision: model.Natural64(1),
 		Visible: checker.Visible,

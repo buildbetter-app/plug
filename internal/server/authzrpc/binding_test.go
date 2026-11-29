@@ -208,6 +208,51 @@ func TestBoundAuthorizationKeepsResourceAndMethodBindingsSeparate(t *testing.T) 
 	}
 }
 
+type claimAddressMethodLink struct {
+	preparationCustomLink
+	method string
+}
+
+func (l claimAddressMethodLink) Check(_ context.Context, _ authz.Slice, requests []authz.CheckRequest) ([]authz.Step, error) {
+	steps := make([]authz.Step, len(requests))
+	for i, r := range requests {
+		steps[i].Effect = authz.NoDecision
+		if r.Method != l.method {
+			steps[i].Effect = authz.Deny
+		}
+	}
+	return steps, nil
+}
+
+func TestClaimAddressUsesFixedMembershipAndActualMethod(t *testing.T) {
+	for _, method := range []string{"bead.heartbeat", "bead.release"} {
+		t.Run(method, func(t *testing.T) {
+			checker, _, _, agent, snapshot := bindingProjectFixture(t)
+			ctx := context.Background()
+			ref := snapshot.rows["allowed"].Ref
+			checker.chain.Links = []authz.Link{claimAddressMethodLink{method: method}}
+			for _, tc := range []struct {
+				by   model.PrincipalRef
+				ref  model.Ref
+				want bool
+			}{
+				{agent, ref, true},
+				{agent, snapshot.rows["other"].Ref, false},
+				{*agent.Sponsor, ref, false},
+			} {
+				got, err := checker.modifyDecision(ctx, snapshot, tc.by, method, tc.ref)
+				if err != nil || got != tc.want {
+					t.Fatalf("address %s as %s = %t, %v; want %t", tc.ref.ID, tc.by.ID, got, err, tc.want)
+				}
+			}
+			checker.chain.Links = []authz.Link{claimAddressMethodLink{method: "bead.update"}}
+			if allowed, err := checker.modifyDecision(ctx, snapshot, agent, method, ref); err != nil || allowed {
+				t.Fatalf("fixed membership bypassed actual-method denial: allowed=%t err=%v", allowed, err)
+			}
+		})
+	}
+}
+
 func TestBoundWriterCallbacksReloadAuthorityAtEachInvocation(t *testing.T) {
 	checker, source, verifications, principal, snapshot := bindingProjectFixture(t)
 	ref := model.RefByID("allowed", model.Natural64(0))

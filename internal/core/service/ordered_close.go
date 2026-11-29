@@ -27,7 +27,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 	if final.Meta.Method != "tx.apply" || len(images) != len(final.Changes) {
 		return failure("invalid_params", "invalid ordered close proposal")
 	}
-	graph, err := o.scanBeads(ctx, reader)
+	graph, err := o.scanBeads(ctx, reader, nil)
 	if err != nil {
 		return err
 	}
@@ -46,7 +46,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 		change := &single.Changes[0]
 		prior, exists := graph[id]
 		if exists {
-			change.Before, err = json.Marshal(prior.doc)
+			change.Before, err = prior.doc.Body()
 			if err != nil {
 				return err
 			}
@@ -111,6 +111,11 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 			if setter == "request" {
 				continue
 			}
+			if path == "name" && finalDoc.Name != "" {
+				after.Name = finalDoc.Name
+				change.SetBy[path] = setter
+				continue
+			}
 			name, ok := strings.CutPrefix(path, "fields.")
 			if !ok {
 				continue
@@ -122,7 +127,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 			}
 			change.SetBy[path] = setter
 		}
-		change.After, err = json.Marshal(after)
+		change.After, err = after.Body()
 		if err != nil {
 			return err
 		}
@@ -153,7 +158,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 				change.SetBy[path] = "request"
 			}
 		}
-		change.After, err = json.Marshal(after)
+		change.After, err = after.Body()
 		if err != nil {
 			return err
 		}

@@ -253,6 +253,36 @@ func cloneAuditStrings(v []string) []string {
 // ValidateEvents checks the complete ordered plan without consulting live
 // graph or ontology state. Only the trusted Writer can establish those facts.
 func (c Changeset) ValidateEvents() error {
+	keyedAllocation := c.IdempotencyKey != "" && (c.ProviderAllocation != nil || len(c.Allocations) != 0)
+	if keyedAllocation && !lowercaseHex(c.AllocationReceiptDigest, 64) || !keyedAllocation && c.AllocationReceiptDigest != "" {
+		return fmt.Errorf("invalid allocation receipt digest")
+	}
+	if a := c.ProviderAllocation; a != nil {
+		if c.Kind != ChangesetWrite {
+			return fmt.Errorf("invalid changeset kind for provider allocation")
+		}
+		if err := a.Validate(); err != nil {
+			return err
+		}
+	}
+	if len(c.Allocations) > 0 && c.Kind != ChangesetWrite && c.Kind != ChangesetRevert {
+		return fmt.Errorf("only ordinary node writes may allocate identities")
+	}
+	for id, decision := range c.Allocations {
+		if err := decision.ValidateID(id); err != nil {
+			return err
+		}
+	}
+	if len(c.Allocations) > 1000 {
+		return fmt.Errorf("too many node allocations")
+	}
+	if len(c.Allocations) > 0 {
+		for _, change := range c.Changes {
+			if _, ok := c.Allocations[change.Ref.ID]; ok && (change.Op != OpCreate || !change.FromRevision.IsZero()) {
+				return fmt.Errorf("allocation is bound to an existing record")
+			}
+		}
+	}
 	if c.Events == nil {
 		return nil
 	}

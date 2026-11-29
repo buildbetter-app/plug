@@ -143,8 +143,17 @@ field defaults.
 `title` is a compatibility alias for `name`. Beads-imported types may retain a
 read projection of `title`, but a create or update that supplies both `name`
 and `title` must resolve to the same value. New writes store `name` as the one
-authority. A migration may add the alias to old projections without changing
-historical bytes.
+authority. At cutover and on subsequent ontology edits, any declared `title`
+must be a string in the base and each effective overlay. Its existing ownership
+and validation rules apply to either spelling. On migrated nodes a
+`fields.title` precondition hashes the core name at the point the precondition
+observes. Historical diffs report the stored path, `/fields/title` on legacy
+images and `/name` on migrated ones. Until slice 5 supplies the current member
+scope to the writer, an edit to an existing name returns `unsupported` when
+the certified type gives `title` different owners in different overlays.
+This check includes mutator edits and ordered close batches. Historical
+scope-only receipts retain the field contract they certified before node
+identity was introduced.
 
 The core portion of a node image is shaped like this. `fields` contains only
 the compiled per-type fields.
@@ -176,10 +185,11 @@ records and slug tombstones.
 A slug may be changed by an authorized update. The former value becomes a
 non-reusable tombstone with its node ID and retirement revision. A historical
 read at a revision where that slug was live may resolve it. A current lookup
-returns a typed `slug_retired` result with the canonical ID URI, and HTTP URI
-adapters may represent that result as `410 Gone` or an explicit redirect. This
-preserves unambiguous references without making display names or old slugs
-grant authority.
+by an authorized reader returns `slug_retired` with the immutable ID. Its destination is the ID URI when the ID fits one flat
+segment, or the verified current slug URI when the ID contains a slash.
+Clearing the current slug or deleting a node with such an ID leaves an
+authorized tombstone without a destination. Denied readers receive the same
+response as for an unknown spelling.
 
 Every RPC and CLI command that accepts a node reference accepts either the
 canonical union `{ "id": "..." }` or `{ "slug": "..." }`, and rejects a
@@ -385,7 +395,13 @@ Several ledgers may share a host by running one Plug process per ledger behind
 a reverse proxy that routes by hostname. The empty authority form
 `plug:///<id-or-slug>` addresses the caller's configured default ledger.
 Browsers use `https://<authority>/<id-or-slug>[?rev=<natural>]` with the
-same node lookup, revision and authorization rules.
+same node lookup, revision and authorization rules. Serving the HTTPS mirror
+publicly is a separate deployment decision pending Nikhil. The current
+authenticated host integration in `node_http.go` requires `request.TLS`.
+Terminating TLS at the hostname-routing proxy and forwarding plain HTTP to
+the listener leaves that field empty. The remote-access decision must
+resolve this with either trusted-proxy configuration or TLS on the listener.
+The stock CLI uses its existing loopback transport.
 
 ```text
 plug://plug.example.com/0000000001
@@ -403,11 +419,25 @@ case chosen by its allocator policy. A reference is unambiguous because the stor
 rejects every ID equal to any current or historical slug and every slug equal
 to any current or historical ID. An optional `rev` is a non-negative decimal
 revision and selects the retained node image at that revision after the caller
-passes historical-read authorization. A URI resolved by slug can be rendered
-as the stable ID URI. A retired slug returns a typed `slug_retired` tombstone
-with its former node ID and canonical ID URI. HTTP adapters may expose that
-result as `410 Gone` with the canonical link or an explicit redirect. RPC
-adapters return the typed result and never silently change a grant.
+passes historical-read authorization. For a retired slug, RPC returns the
+authorized `slug_retired` tombstone with the former node ID and an optional
+`canonicalURI`. HTTPS returns `410 Gone` and provides a canonical link to
+the ID URI or, for a slash-bearing ID, its current slug URI. When that ID
+has no current slug, HTTPS returns the same tombstone status and omits the
+link. A caller-supplied URI containing an encoded slash still fails flat URI
+validation before any node lookup.
+
+Some retained provider IDs contain a slash, for example
+`workflow:item/<hex>`. Their exact scalar spelling resolves over RPC and the
+CLI when the current provider generation confirms membership and the caller
+has access. The flat URI has no spelling for a slash-bearing ID. A provider
+without historical records refuses a revision-pinned lookup. After the migration,
+creating a workflow item publishes its checkpoint and permanent spelling in
+one transaction. This includes demoting a completed ordinary node, even when
+the new item is already retired at publication. The allocation changeset
+records the checkpoint namespace, generation, payload hash and hash of the
+sorted new IDs. Each spelling retains that commitment after the run and its
+private replay receipt expire.
 
 Every RPC command accepts either an ID or a slug through the canonical
 reference union `{ "id": "..." }` or `{ "slug": "..." }`. A scalar adapter uses
@@ -916,14 +946,29 @@ live server working until the migration boundary.
    250.754 ms with one membership and 290.872 ms with multiple memberships.
 4. **Allocator separation.** Add the nil global default allocator, trusted
    `PrefixResolver`, decision binding, allocator locks, and replay use of the
-   recorded decision.
+   recorded decision. Start unprefixed IDs at ten lowercase hexadecimal
+   digits and grow them with the counter. Reserve IDs and slug spellings in
+   one namespace and resolve flat node URIs at the selected revision.
+   A type that permits an empty membership set can use the hook immediately
+   after migration. Creating an item whose type requires a scope needs a
+   writer that validates and commits its membership in the same transaction.
+   Until that writer is available, creation refuses before calling the hook
+   or consuming an ID. The default plugin's home-based prefixes depend on
+   the atomic membership writer and typed overlay selection in slice 5.
 5. **Ontology overlays and authorization.** Generalize effective ontology,
    scope registry, authorization facts and target checks to typed nodes and
    relation bindings. Existing team permissions bind to the migrated node IDs.
+   In one changeset, create a scopeable node, publish its declared membership
+   edge and bind the creation-time prefix decision to the same verified
+   scope. Check the membership and grant again at publication and on replay.
 6. **Core reads and writes.** Convert ready, list, history, claim, blocked,
    cycles, gates, brief, compact, and workflow joins to generic scope
    selection. Add cursor commitments, scope budgets and claim rechecks.
    Qualify the generation-pinned ordinary-close path and publication fence.
+   Keep certificates current across ordinary and provider writes. A stock
+   cold start at the resulting head must pass `CompileStoredOntology` with
+   the same point authorization checks. Exercise a receipt-only checkpoint
+   write followed by a member edit and cold restart without a manual refresh.
    Measure membership-first queries through the public API at 100,000 items
    on SQLite and PostgreSQL. On each engine, measure ordered pages and
    grouped counts for every combination of cold and warm service, direct and
@@ -938,7 +983,10 @@ live server working until the migration boundary.
    provenance and typed routing on cold recovery, and separate the forward
    provenance verifier from reverse execution before slice 10.
 9. **Measured cutover.** Publishing `R` requires certified property and
-   closure indexes. Every cell of the slice 6 public query benchmark must
+   closure indexes, the slice 5 atomic membership writer, and a passing
+   slice 6 stock cold start after the marker following ordinary and provider
+   writes. Run `CompileStoredOntology` at the reopened head and verify
+   allowed and denied point reads there. Every cell of the slice 6 public query benchmark must
    pass on both engines before cutover. On the rehearsal copy, record each
    declared property index and required nested-scope closure, its ontology
    generation and its coverage interval. Verify that every interval covers
@@ -964,13 +1012,37 @@ live server working until the migration boundary.
    claim, view, event and installed-workflow readbacks against the rehearsed
    expectations, including a cold restart and a warm ordinary close.
 
+   Slice 9 must qualify a Plug-native head backup and restore at live size on
+   a copy of the live ledger before publishing `R`. At revision 3080 the head
+   archive measured 424,113,664 bytes against the 128 MiB RPC limit. Use
+   streaming, archive paging, or an offline admin path that can restore this
+   volume. An oversized RPC request must return a typed size refusal. Today
+   the RPC returns `internal_error` before sending the first page.
+
+   The native head archive must also carry the mutable workflow provider
+   checkpoint. The deployed `e8bb81232` archive omits it. Qualify restore
+   through a real presence verifier and check that the active item is
+   available, the completed item's ID remains reserved, and the restored
+   checkpoint has the original generation.
+
    Before publishing `R`, qualify a Plug-native head-only backup and restore
    from a rehearsed ledger whose cutover revision is greater than 1. Today
    that restore writes every row at revision 1 in a fresh incarnation. It
    refuses a later migration marker before opening a write transaction.
    Slice 9 must preserve the decoder boundary in the new incarnation and
-   verify reads and writes after reopen. Recovery paths that retain the
-   original revisions continue to use the archived marker.
+   verify reads and writes after reopen. The marked native dump includes
+   permanent ID and slug reservations, retirement revisions and prefix
+   counters. A full dump also checks creation decisions against changesets
+   and retained receipts. Qualify restoring the spelling registry and its
+   authenticated migration history together. The current head-only restore
+   refuses that image before publication, and the public full-history
+   restore requires driver support for replaying versions and changesets.
+   Check continued allocation and historical slug resolution after recovery.
+   Include an active workflow item and a completed item whose receipt has
+   expired. Verify that both IDs remain reserved and cannot be reissued,
+   that the active item resolves only for its owner, and that the completed
+   item has neither a live body nor an ordinary node. Verify the workflow
+   checkpoint generation and its allocation changesets after reopen.
 10. **Reverse retirement cleanup.** Remove dead reverse code and
     `rollback_window` configuration only after the exact-head dependency and
     caller census shows no supported path remains.

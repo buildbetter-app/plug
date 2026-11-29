@@ -3,6 +3,8 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net/url"
 	"reflect"
 	"testing"
 	"time"
@@ -393,4 +395,140 @@ func TestReadyAndClaimUsePublishedRulesBeforeRefresh(t *testing.T) {
 		}
 		checkItems(t, items, old.ID)
 	})
+}
+
+// The registry entry survives run completion. Resolution must independently
+// establish active membership, checkpoint lineage and both owner checks.
+func TestRegisteredProviderNodeRequiresCurrentOwnedCheckpoint(t *testing.T) {
+	for _, owner := range []model.PrincipalRef{anonymous, {Kind: "user", ID: "owner"}} {
+		t.Run(owner.Kind, func(t *testing.T) {
+			ctx := t.Context()
+			rt := newRollbackWindowRuntime(t, "memory", false, nil)
+			cp, err := driver.RequireWorkflowCheckpointStore(rt.store, rt.lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := pluginhost.NewWorkflowRuntimeState(cp, rt.lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider, err := workflowplugin.New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := rt.store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider.WithIdentity(workflowplugin.Alias, "default", m.Incarnation)
+			allowed := true
+			s := New(rt.store, rt.lease, rt.service.writer, WithOntology(rt.ontology), WithWorkflow(provider), WithNodeReferenceAccess("plug.example.com", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+				if !allowed {
+					return failure("forbidden", "test policy")
+				}
+				return nil
+			}))
+			req := rollbackWorkflowRequest()
+			req.Checklist = req.Checklist[:1]
+			invoked, err := s.WorkflowInvoke(ctx, owner, req, meta(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := invoked.Items[0].ID
+			// This store has no migration. The provider must keep the original
+			// checkpoint-only publication, including its graph head and registry.
+			observed, err := rt.store.Meta(ctx)
+			if err != nil || observed.Head != m.Head {
+				t.Fatalf("legacy workflow advanced graph head: %v, %v", observed.Head, err)
+			}
+			pre, err := ReadAsOf(ctx, rt.store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spelling, err := pre.(driver.NameRegistryReader).NameReservation(ctx, id)
+			pre.Close()
+			if err != nil || spelling.Kind != driver.NameFree {
+				t.Fatalf("legacy workflow installed spelling: %+v, %v", spelling, err)
+			}
+			ref := model.RefByID(id, model.Natural64(0))
+			key := driver.NameRegistryLock(id)
+			tx, err := rt.store.Write(ctx, rt.lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Close()
+			if _, err := tx.Lock(ctx, []driver.LockRequest{{Key: key, Mode: driver.LockUpdate}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Head(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := driver.StageNameFacts(ctx, tx, []driver.NameFact{{Spelling: id, Claim: driver.NameReservation{Kind: driver.NameID, ID: id, From: model.Natural64(1)}}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Commit(ctx, driver.ChangesetHeader{Kind: model.ChangesetMigration, Time: time.Now().UTC(), Principal: model.PrincipalRef{Kind: "system", ID: "fixture"}, Incarnation: m.Incarnation, LockKeys: []driver.LockKey{key}}); err != nil {
+				t.Fatal(err)
+			}
+			reader, err := ReadAsOf(ctx, rt.store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			lookup := func(by model.PrincipalRef, project, agent string, historical bool) (model.Ref, error) {
+				readCtx := WithNodeReferenceCaller(ctx, project, agent)
+				return s.lookupNode(readCtx, by, reader, reader, id, driver.NameFree, historical)
+			}
+			if got, err := lookup(owner, req.Project, "test-agent", false); err != nil || !sameResolvedRef(got, ref) {
+				t.Fatalf("owned active item: %+v %v", got, err)
+			}
+			_, err = lookup(owner, "foreign", "test-agent", false)
+			wantCode(t, err, "not_found")
+			_, err = lookup(model.PrincipalRef{Kind: "user", ID: "visitor"}, req.Project, "test-agent", true)
+			wantCode(t, err, "not_found")
+			if owner.Kind == "anonymous" {
+				_, err = lookup(owner, req.Project, "other-agent", false)
+				wantCode(t, err, "not_found")
+			} else if _, err = lookup(owner, req.Project, "other-agent", false); err != nil {
+				t.Fatal("authenticated identity depends on anonymous label", err)
+			}
+			_, err = lookup(owner, req.Project, "test-agent", true)
+			wantCode(t, err, model.CodeUnsupported)
+			allowed = false
+			_, err = lookup(owner, req.Project, "test-agent", false)
+			wantCode(t, err, "not_found")
+			allowed = true
+			for _, head := range []driver.CoreSnapshotExpectation{
+				{StoreID: "different", Incarnation: m.Incarnation, Head: *reader.Snapshot().At},
+				{StoreID: m.StoreID, Incarnation: "different", Head: *reader.Snapshot().At},
+				{StoreID: m.StoreID, Incarnation: m.Incarnation, Head: m.Head},
+			} {
+				if _, err := provider.ReadActiveItemLookupAt(ctx, head); !errors.Is(err, driver.ErrCheckpointConflict) {
+					t.Fatalf("foreign registry observation accepted: %+v %v", head, err)
+				}
+			}
+			// A batch pins the provider checkpoint independently of the graph
+			// head, which a workflow-only completion need not advance.
+			batchCtx := WithNodeReferenceCaller(ctx, req.Project, "test-agent")
+			if _, err := s.lookupNode(batchCtx, owner, reader, reader, id, driver.NameID, false); err != nil {
+				t.Fatal(err)
+			}
+			endMeta := meta(t)
+			endMeta.Method = "bead.close"
+			if _, err := provider.Close(ctx, owner, ref, "done", endMeta); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.lookupNode(batchCtx, owner, reader, reader, id, driver.NameID, false); err != nil || got.ID != id {
+				t.Fatalf("batch mixed provider generations: %v %v", got, err)
+			}
+			_, err = lookup(owner, req.Project, "test-agent", false)
+			wantCode(t, err, "not_found")
+			claim, err := reader.(driver.NameRegistryReader).NameReservation(ctx, id)
+			if err != nil || claim.ID != id {
+				t.Fatal("standalone reservation must survive provider retirement", claim, err)
+			}
+			if _, err := model.ParseNodeURI("plug://plug.example.com/" + url.PathEscape(id)); err == nil {
+				t.Fatal("slash-bearing checkpoint ID acquired an encoded URI route")
+			}
+		})
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
 )
@@ -63,6 +64,8 @@ type RelationSpec struct {
 }
 
 type RelationView struct {
+	// External references are opaque data on the source, outside the local node namespace.
+	External   bool                 `json:"-"`
 	From       string               `json:"from"`
 	To         model.Ref            `json:"to"`
 	Kind       string               `json:"kind"`
@@ -218,6 +221,7 @@ type Provider struct {
 	// to create, immediately before mutating its checkpoint image. Receipts,
 	// audit entries and other operational state are deliberately not included.
 	userContentGuard    func([]string) error
+	legacyItemAdmission func(context.Context) error
 	edgeValidatorSource func() EdgeValidator
 	mu                  sync.Mutex
 }
@@ -227,6 +231,38 @@ type Provider struct {
 // than a service-side allowlist, so a future provider creation path must name
 // every user-content record it publishes before its checkpoint CAS.
 type UserContentGuard func([]string) error
+
+// WithLegacyItemAdmission checks whether a service-composed, restricted
+// durable state adapter is still eligible to issue using its legacy contract.
+func (p *Provider) WithLegacyItemAdmission(check func(context.Context) error) *Provider {
+	p.legacyItemAdmission = check
+	return p
+}
+
+type itemAdmissionHost interface {
+	AdmitWorkflowItems(context.Context, []string) (driver.WorkflowItemAdmission, error)
+}
+
+func (p *Provider) admitItems(ctx context.Context, types []string) (driver.WorkflowItemAdmission, error) {
+	state := p.state
+	if staged, ok := state.(*stagedState); ok {
+		state = staged.base
+	}
+	if host, ok := state.(itemAdmissionHost); ok {
+		return host.AdmitWorkflowItems(ctx, types)
+	}
+	if p.legacyItemAdmission != nil {
+		return nil, p.legacyItemAdmission(ctx)
+	}
+	return nil, nil
+}
+
+func workflowItemType(typ string) string {
+	if typ == "" {
+		return "task"
+	}
+	return typ
+}
 
 // BlockerResolver bridges a workflow dependency to the canonical core
 // ontology. The workflow provider owns the active endpoint and invokes this
@@ -597,11 +633,12 @@ type persistentState interface {
 }
 
 type persisted struct {
-	Runs     map[string]runState     `json:"runs"`
-	Items    map[string]itemState    `json:"items"`
-	Receipts map[string]receiptState `json:"receipts"`
-	Audit    []auditState            `json:"audit,omitempty"`
-	Source   *sourceState            `json:"source,omitempty"`
+	issuedIDs []string
+	Runs      map[string]runState     `json:"runs"`
+	Items     map[string]itemState    `json:"items"`
+	Receipts  map[string]receiptState `json:"receipts"`
+	Audit     []auditState            `json:"audit,omitempty"`
+	Source    *sourceState            `json:"source,omitempty"`
 }
 
 // Decode through the normal envelope decoder so that the large immutable
@@ -1010,6 +1047,34 @@ func (p *Provider) load(ctx context.Context) (persisted, pluginapi.Revision, err
 	return value, revision, nil
 }
 
+// The host publishes this maintenance write before replay only while the
+// migration marker is absent. A marked issuer carries the detached cleanup
+// into its successful publication; refusals discard it.
+type issuanceReceiptCleanup struct{ persisted }
+
+func (issuanceReceiptCleanup) LegacyWorkflowReceiptCleanup() {}
+
+func (p *Provider) loadForIssuance(ctx context.Context) (persisted, pluginapi.Revision, bool, error) {
+	value, revision, err := p.readState(ctx)
+	if err != nil || !p.collectExpiredReceipts(&value) {
+		return value, revision, false, err
+	}
+	if _, host := p.state.(itemAdmissionHost); !host && p.legacyItemAdmission != nil {
+		if err := p.legacyItemAdmission(ctx); err != nil {
+			var refusal *model.Error
+			if errors.As(err, &refusal) && refusal.Data.Code == model.CodeUnsupported {
+				return value, revision, true, nil
+			}
+			return persisted{}, "", false, err
+		}
+	}
+	next, err := p.state.Put(ctx, stateKey, issuanceReceiptCleanup{value}, revision)
+	if err != nil {
+		return persisted{}, "", false, p.mapSaveError(err)
+	}
+	return value, next, next == revision, nil
+}
+
 // observeState is for read-only guards and routing. They can share one decoded
 // image while the staged revision is current. Mutations must use readState or
 // load to obtain their own maps and only replace the staged image through Put.
@@ -1049,6 +1114,20 @@ func (p *Provider) save(ctx context.Context, value persisted, revision pluginapi
 	_, err := p.state.Put(ctx, stateKey, value, revision)
 	return err
 }
+
+// Host-backed providers join identity publication to the same checkpoint CAS.
+func (p *Provider) saveIssued(ctx context.Context, value persisted, revision pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) error {
+	if store, ok := p.state.(interface {
+		PutWorkflowItems(context.Context, string, any, pluginapi.Revision, []string, driver.WorkflowItemAdmission) (pluginapi.Revision, error)
+	}); ok {
+		_, err := store.PutWorkflowItems(ctx, stateKey, value, revision, ids, admission)
+		return err
+	}
+	value.issuedIDs = ids
+	return p.save(ctx, value, revision)
+}
+
+func (v persisted) WorkflowIssuedIDs() []string { return v.issuedIDs }
 
 func (p *Provider) saveWithResolver(ctx context.Context, value persisted, revision pluginapi.Revision, resolver BlockerResolver) error {
 	if resolver == nil {
@@ -1118,7 +1197,15 @@ func (p *Provider) receiptScope(by model.PrincipalRef, meta model.WriteMeta) (pr
 	return principal, principalHash, agent, project, key, nil
 }
 
-func (p *Provider) checkReplay(value persisted, by model.PrincipalRef, meta model.WriteMeta, request any, dst any) (bool, error) {
+func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.PrincipalRef, meta model.WriteMeta, request any, dst any) (bool, error) {
+	if _, refusal, ordinary := port.NodeWriteReplay(ctx); ordinary {
+		return false, refusal
+	}
+	incarnation, retired := port.WorkflowNodeReplay(ctx)
+	if retired != nil && incarnation != p.incarnation {
+		return false, retired
+	}
+
 	if meta.IdempotencyKey == "" {
 		return false, fail("invalid_params", "idempotency key is required")
 	}
@@ -1132,6 +1219,9 @@ func (p *Provider) checkReplay(value persisted, by model.PrincipalRef, meta mode
 	}
 	receipt, ok := value.Receipts[key]
 	if !ok {
+		if retired != nil {
+			return false, retired
+		}
 		// A restored checkpoint can carry receipts from an earlier store
 		// incarnation. Its scoped map key differs, but the same operation must
 		// fail explicitly rather than creating a second run or claim.
@@ -1146,9 +1236,12 @@ func (p *Provider) checkReplay(value persisted, by model.PrincipalRef, meta mode
 		return false, fail("idempotency_key_reused", "idempotency receipt scope changed")
 	}
 	if !p.receiptRetained(value, receipt) {
-		return false, nil
+		return false, retired
 	}
 	if receipt.Digest != d {
+		if retired != nil {
+			return false, retired
+		}
 		return false, fail("idempotency_key_reused", "idempotency key was used for another request")
 	}
 	if err := json.Unmarshal(receipt.Result, dst); err != nil {
@@ -1229,15 +1322,28 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	if !p.checkpointAvailable() || p.source != nil {
 		return InvokeResult{}, fail("plugin_durable_state_unavailable", "ephemeral workflows require persistent checkpoint storage")
 	}
-	value, revision, err := p.load(ctx)
+	value, revision, pendingCleanup, err := p.loadForIssuance(ctx)
 	if err != nil {
 		return InvokeResult{}, err
 	}
 	var replay InvokeResult
-	if ok, err := p.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return InvokeResult{}, err
 	} else if ok {
+		if pendingCleanup {
+			if err := p.save(ctx, value, revision); err != nil {
+				return InvokeResult{}, p.mapSaveError(err)
+			}
+		}
 		return replay, nil
+	}
+	types := make([]string, len(req.Checklist))
+	for i, input := range req.Checklist {
+		types[i] = workflowItemType(input.Type)
+	}
+	admission, err := p.admitItems(ctx, types)
+	if err != nil {
+		return InvokeResult{}, p.mapSaveError(err)
 	}
 	principal, _, agent, _, _, err := p.receiptScope(by, meta)
 	if err != nil {
@@ -1255,16 +1361,11 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	// Keep the authoritative run timestamp available while constructing item
 	// views; the complete run (including ItemIDs) is published below.
 	value.Runs[runID] = run
-	seen := map[string]bool{}
-	for _, input := range req.Checklist {
-		seen[input.Label] = true
+	for i, input := range req.Checklist {
+		itemType := types[i]
 		itemID, err := newID(ItemPrefix)
 		if err != nil {
 			return InvokeResult{}, err
-		}
-		itemType := input.Type
-		if itemType == "" {
-			itemType = "task"
 		}
 		if input.Parent != nil && workflowTarget(*input.Parent) {
 			parent, ok := value.Items[input.Parent.ID]
@@ -1329,7 +1430,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 		return InvokeResult{}, err
 	}
 	p.appendAudit(&value, "workflow.run.created", receipt)
-	if err := p.mapSaveError(p.save(ctx, value, revision)); err != nil {
+	if err := p.mapSaveError(p.saveIssued(ctx, value, revision, run.ItemIDs, admission)); err != nil {
 		return InvokeResult{}, err
 	}
 	return result, nil
@@ -2047,7 +2148,7 @@ func (p *Provider) Update(ctx context.Context, by model.PrincipalRef, id model.R
 		Fields map[string]any `json:"fields"`
 	}{id, fields}
 	var replay model.Commit
-	if ok, err := p.checkReplay(value, by, meta, request, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, request, &replay); err != nil {
 		return model.Commit{}, err
 	} else if ok {
 		return replay, nil
@@ -2188,7 +2289,7 @@ func (p *Provider) relationMutation(ctx context.Context, by model.PrincipalRef, 
 		Unlink     bool                 `json:"unlink"`
 	}{req.From, req.To, req.Kind, req.Properties, req.Metadata, unlink}
 	var replay model.Commit
-	if ok, err := p.checkReplay(value, by, meta, request, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, request, &replay); err != nil {
 		return model.Commit{}, err
 	} else if ok {
 		return replay, nil
@@ -2296,7 +2397,7 @@ func (p *Provider) Promote(ctx context.Context, by model.PrincipalRef, req Promo
 		return PromoteResult{}, err
 	}
 	var replay PromoteResult
-	if ok, err := p.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return PromoteResult{}, err
 	} else if ok {
 		return replay, nil
@@ -2417,9 +2518,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	if req.Template == "" {
 		req.Template = "demoted"
 	}
-	if req.Type == "" {
-		req.Type = "task"
-	}
+	req.Type = workflowItemType(req.Type)
 	if err := validateLabels(req.Labels); err != nil {
 		return DemoteResult{}, err
 	}
@@ -2446,15 +2545,24 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		meta.Method = "x.workflow.run.demote"
 	}
 	meta.Project = req.Project
-	value, revision, err := p.load(ctx)
+	value, revision, pendingCleanup, err := p.loadForIssuance(ctx)
 	if err != nil {
 		return DemoteResult{}, err
 	}
 	var replay DemoteResult
-	if ok, err := p.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return DemoteResult{}, err
 	} else if ok {
+		if pendingCleanup {
+			if err := p.save(ctx, value, revision); err != nil {
+				return DemoteResult{}, p.mapSaveError(err)
+			}
+		}
 		return replay, nil
+	}
+	admission, err := p.admitItems(ctx, []string{req.Type})
+	if err != nil {
+		return DemoteResult{}, p.mapSaveError(err)
 	}
 	principal, _, agent, _, _, err := p.receiptScope(by, meta)
 	if err != nil {
@@ -2532,7 +2640,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		return DemoteResult{}, err
 	}
 	p.appendAudit(&value, "workflow.demote", receipt)
-	if err := p.mapSaveError(p.save(ctx, value, revision)); err != nil {
+	if err := p.mapSaveError(p.saveIssued(ctx, value, revision, run.ItemIDs, admission)); err != nil {
 		return DemoteResult{}, err
 	}
 	return result, nil
@@ -2629,7 +2737,7 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 	}
 	request := claimNextRequest(project, types, resources, meta)
 	var replay claimNextResult
-	if ok, err := p.checkReplay(value, by, meta, request, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, request, &replay); err != nil {
 		return ItemView{}, false, false, err
 	} else if ok {
 		return replay.Item, replay.Found, true, nil
@@ -2720,7 +2828,7 @@ func (p *Provider) ReplayClaimNext(ctx context.Context, by model.PrincipalRef, p
 	}
 	request := claimNextRequest(project, types, nil, meta)
 	var replay claimNextResult
-	ok, err := p.checkReplay(value, by, meta, request, &replay)
+	ok, err := p.checkReplay(ctx, value, by, meta, request, &replay)
 	return replay.Item, replay.Found, ok, err
 }
 
@@ -2745,7 +2853,7 @@ func (p *Provider) claimWithResolver(ctx context.Context, by model.PrincipalRef,
 		return ItemView{}, err
 	}
 	var replay ItemView
-	if ok, err := p.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return ItemView{}, err
 	} else if ok {
 		return replay, nil
@@ -2792,7 +2900,7 @@ func (p *Provider) Comment(ctx context.Context, by model.PrincipalRef, req model
 		return model.Commit{}, err
 	}
 	var replay model.Commit
-	if ok, err := p.checkReplay(value, by, meta, struct {
+	if ok, err := p.checkReplay(ctx, value, by, meta, struct {
 		ID   model.Ref `json:"id"`
 		Body string    `json:"body"`
 	}{req, body}, &replay); err != nil {
@@ -2854,7 +2962,7 @@ func (p *Provider) closeWithResolver(ctx context.Context, by model.PrincipalRef,
 		return model.Commit{}, err
 	}
 	var replay model.Commit
-	if ok, err := p.checkReplay(value, by, meta, struct {
+	if ok, err := p.checkReplay(ctx, value, by, meta, struct {
 		ID     model.Ref `json:"id"`
 		Reason string    `json:"reason"`
 	}{req, reason}, &replay); err != nil {

@@ -80,3 +80,10 @@ func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
 	check := sourceactivation.EdgeProperties(t, s, testLease(t, s))
 	check(openTest(t, dsn))
 }
+
+func TestNodeNamesUniqueAcrossHistoryAndReopen(t *testing.T) {
+	dsn := freshDSN(t)
+	s := openTest(t, dsn)
+	check := sourceactivation.NodeNames(t, s, testLease(t, s))
+	check(openTest(t, dsn))
+}

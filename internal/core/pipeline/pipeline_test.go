@@ -219,3 +219,46 @@ func TestReparentRetryUsesFreshOperationCopy(t *testing.T) {
 		t.Fatalf("reparented child parent=%v, want %v", child.Parent, commit.Results[0].Ref)
 	}
 }
+
+func TestRetiredNodeReplayRequiresSameScopedWriterReceipt(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	cs := model.ChangeSet{Ops: []model.Op{create("node")}}
+	write := meta(89)
+	first := apply(t, w, cs, write)
+	ctx := context.Background()
+	pk, err := driver.PrincipalKey(by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := h.read(t)
+	entry, err := r.IdempotencyByKey(ctx, pk, "", write.Method, write.IdempotencyKey)
+	if err != nil || entry == nil {
+		t.Fatal(entry, err)
+	}
+	fence := port.NodeWriteReceipt{Principal: pk, Method: write.Method, Key: write.IdempotencyKey, Revision: entry.Commit.Revision, Incarnation: r.Snapshot().Incarnation, RequestHash: entry.RequestHash, AttemptID: entry.AttemptID}
+	retired := failure(model.CodeSlugRetired, "retired")
+	run := func(receipt port.NodeWriteReceipt, request model.ChangeSet, m model.WriteMeta) (port.WriteOutcome, error) {
+		return w.ApplyWithOutcome(port.WithNodeWriteReplay(ctx, receipt, retired), by, request, m)
+	}
+	replay, err := run(fence, cs, write)
+	if err != nil || !replay.Replayed || replay.Commit.Revision != first.Revision {
+		t.Fatal(replay, err)
+	}
+	_, err = run(fence, model.ChangeSet{Ops: []model.Op{create("changed")}}, write)
+	code(t, err, "idempotency_key_reused")
+	_, err = run(fence, cs, meta(90))
+	code(t, err, "slug_retired")
+	stale := fence
+	stale.RequestHash = "replaced-receipt"
+	_, err = run(stale, cs, write)
+	code(t, err, "slug_retired")
+	stale = fence
+	stale.Incarnation = "former-ledger"
+	_, err = run(stale, cs, write)
+	code(t, err, "incarnation_changed")
+	current, err := h.store.Meta(ctx)
+	if err != nil || current.Head != first.Revision {
+		t.Fatal("receipt-only calls advanced the store", current.Head, err)
+	}
+}

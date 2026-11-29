@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/cli"
+	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
@@ -256,6 +258,25 @@ func TestRealHTTPFixedPermissionsFilterListsAndAuthorizeWrites(t *testing.T) {
 	wantCode(t, f.call(t, agent.Token, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "unsupported"}, "_meta": writeMeta(102)}), "forbidden")
 	wantCode(t, f.call(t, agent.Token, "view.run", map[string]any{"_meta": map[string]any{"project": "project"}}), "method_not_found")
 
+	// This Agent has the real fixed modify grant and no read grant. A bare
+	// CLI ID must take the same write path as the explicit ID above.
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: f.url, Token: agent.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	core, err := client.New(transport, "project", "rpc-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := cli.Session{Client: core, Out: io.Discard, Err: io.Discard, JSON: true}
+	if err := session.Run(t.Context(), []string{"update", ref, "--fields", `{"title":"CLI modify-only"}`}); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, f.call(t, agent.Token, "bead.get", map[string]any{"id": map[string]any{"id": ref}}), "not_found")
+	if bead := result(t, f.call(t, user.Token, "bead.get", map[string]any{"id": map[string]any{"id": ref}})); bead["bead"].(map[string]any)["fields"].(map[string]any)["title"] != "CLI modify-only" {
+		t.Fatal(bead)
+	}
 	// Revoking the team-to-project edge changes the real source facts. The
 	// same idempotency receipt is reauthorized and cannot be replayed after
 	// revocation; a new request is denied without advancing the store head.

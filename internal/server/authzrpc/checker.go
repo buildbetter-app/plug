@@ -458,6 +458,16 @@ func (c *Checker) readDecision(ctx context.Context, snapshot Snapshot, p model.P
 }
 
 func (c *Checker) modifyDecision(ctx context.Context, snapshot Snapshot, p model.PrincipalRef, method string, ref model.Ref) (bool, error) {
+	if method == "bead.heartbeat" || method == "bead.release" {
+		if p.Kind != "agent" || p.Sponsor == nil || p.Sponsor.Kind != "user" {
+			return false, nil
+		}
+		// The protected claim Writer adapts only its fixed membership rule.
+		// Keep other installed policies bound to the actual maintenance verb.
+		maintenance := *c
+		maintenance.chain = c.claimMaintenanceChain()
+		c = &maintenance
+	}
 	return c.decision(ctx, snapshot, p, authz.Modify, authz.Bead, ref, method)
 }
 

@@ -51,6 +51,7 @@ level. The supported settings are:
 | `ui` or `server.ui` | `true` or `false`; the default is `true`. Set `false` to omit the embedded UI route. |
 | `rollback_window` or `server.rollback_window` | `true` or `false`; the default is `false`. When enabled, the common write boundary refuses newly created user-content kinds that have no actual reverse Beads mapping, naming the offending kind in a typed `unsupported` error. Canonically mapped kinds remain allowed, and operational receipts/audit metadata remains allowed and is reported as rollback loss. |
 | `ontology.source` | An existing protected branch-zero ontology ID such as `ontology/workspace`. Startup validates the installed source before admitting RPCs. |
+| `authority` or `server.authority` | Operator-controlled lowercase DNS name used to identify node URLs. |
 | `auth.mode` | `anonymous` by default. The standalone CLI has no provider configuration for `authenticated` mode, so it refuses that mode rather than starting without authentication. |
 
 An administrator can select an existing installed ontology with

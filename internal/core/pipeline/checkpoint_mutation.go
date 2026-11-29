@@ -72,6 +72,15 @@ func (w *Writer) ApplyWithCheckpoint(ctx context.Context, by model.PrincipalRef,
 	if current.StoreID != mutation.StoreID || current.Incarnation != mutation.Incarnation {
 		return model.Commit{}, driver.ErrConflict
 	}
+	mutation.ProviderIDs = append([]string(nil), mutation.ProviderIDs...)
+	if mutation.AllocationMarker != nil {
+		marker := *mutation.AllocationMarker
+		mutation.AllocationMarker = &marker
+	}
+	if mutation.AllocationOntology != nil {
+		policy := *mutation.AllocationOntology
+		mutation.AllocationOntology = &policy
+	}
 	mutation.Payload = append([]byte(nil), mutation.Payload...)
 	return w.Apply(context.WithValue(ctx, checkpointMutationKey{}, mutation), by, cs, meta)
 }

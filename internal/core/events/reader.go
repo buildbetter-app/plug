@@ -201,12 +201,16 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 						return page, err
 					}
 				}
-				durable.Before, durable.After = visibility.Before, visibility.After
-				durable, err = cloneDurable(durable)
+				authorized := durable
+				authorized.Before, authorized.After = visibility.Before, visibility.After
+				authorized, err = cloneDurable(authorized)
 				if err != nil {
 					return page, fmt.Errorf("invalid authorized event: %w", err)
 				}
-				event = model.Event{Category: model.EventDurable, Durable: &durable}
+				if err := maskRelationPaths(durable, &authorized, visibility.Redacted); err != nil {
+					return page, err
+				}
+				event = model.Event{Category: model.EventDurable, Durable: &authorized}
 			} else if !notice && visibility.PreviouslyVisible {
 				event = model.Event{Category: model.EventControl, Control: &model.ControlEvent{EventPosition: eventPosition(position), Type: model.EventVisibilityLost, Resource: durable.Resource, Details: model.VisibilityLostDetails{Reason: "authorization_changed"}}}
 			}

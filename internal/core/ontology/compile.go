@@ -52,12 +52,24 @@ func Compile(base Document, overlays map[string]Document, plugins PluginCatalog)
 		add("base", err.Error())
 		return Snapshot{}, problems
 	}
+	if cfg := base.Allocator; cfg != nil {
+		if cfg.DefaultPrefix != nil && !model.ValidNodePrefix(*cfg.DefaultPrefix) {
+			add("base.allocator.default_prefix", "expected a valid prefix ending with a dash or null")
+		}
+		if cfg.IDShape != "hex-counter" || cfg.IDMinLength != 10 {
+			add("base.allocator", "expected hex-counter IDs with minimum length 10")
+		}
+		checkKey(cfg.PrefixResolver, "base.allocator.prefix_resolver", add)
+	}
 	compiled := Snapshot{projects: map[string]Effective{}}
 	compiled.base = compileEffective(base, plugins, "base", add)
 	for _, project := range keys(overlays) {
 		path := "projects." + project
 		if project == "" {
 			add(path, "project key must not be empty")
+		}
+		if overlays[project].Allocator != nil {
+			add(path+".allocator", "allocator policy belongs to the global base")
 		}
 		overlay, err := cloneDocument(overlays[project])
 		if err != nil {

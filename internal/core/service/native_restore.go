@@ -59,6 +59,9 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			if err != nil {
 				break
 			}
+			if err = doc.CheckNodeRevision(record.Revision); err != nil {
+				break
+			}
 			effective := resolve(doc.Project).ForStoredRevision(record.Revision)
 			if err = violationsError(effective.CheckInputEncoding(doc.Fields)); err != nil {
 				break
@@ -73,7 +76,7 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			// Normalize a detached image so omitted historical defaults validate
 			// without changing archived bytes. Restoring an existing lifecycle
 			// status does not represent a create or a status transition.
-			normalized, violations := ontology.Defaults(effective, state(doc))
+			normalized, violations := ontology.Defaults(effective, nodeState(effective, doc))
 			if len(violations) == 0 {
 				violations = ontology.Validate(effective, &normalized, &normalized, "bead.update", ontology.GuardFacts{})
 			}

@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "authzrpc",
-    srcs = ["authority.go", "authzrpc.go", "blocked.go", "checker.go", "claim.go", "cycles.go", "gate_listing.go", "hierarchy.go", "hierarchy_read.go", "history.go", "lifecycle.go", "ready_compiled.go", "ready_count.go", "service.go", "slice.go", "source_workflow.go", "workflow_claimnext.go", "workflow_lifecycle.go", "workflow_reads.go"],
+    srcs = ["authority.go", "authzrpc.go", "blocked.go", "checker.go", "claim.go", "cycles.go", "gate_listing.go", "hierarchy.go", "hierarchy_read.go", "history.go", "lifecycle.go", "node_reference_batch.go", "ready_compiled.go", "ready_count.go", "service.go", "slice.go", "source_workflow.go", "workflow_claimnext.go", "workflow_lifecycle.go", "workflow_reads.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/server/authzrpc",
     visibility = ["//:__subpackages__"],
     deps = [

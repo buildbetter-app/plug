@@ -57,7 +57,7 @@ func (w *Writer) prepareClose(ctx context.Context, p *prepared, current *pending
 	if len(current.before) == 0 && current.doc.Fields["status"] == nil && initial != "" {
 		current.doc.Fields["status"] = initial
 	}
-	before, err := json.Marshal(current.doc)
+	before, err := current.body()
 	if err != nil {
 		return nil, err
 	}

@@ -30,7 +30,14 @@ type BlockedPage struct {
 // Blocked derives a listing from the current graph. Explicit stored blocked
 // flags remain write guards; they are neither trusted nor repaired here.
 func (s *Service) Blocked(ctx context.Context, by model.PrincipalRef, req ReadyRequest) (BlockedPage, error) {
-	return s.BlockedWithFilter(ctx, by, req, nil)
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
+	if read == nil {
+		return s.BlockedWithFilter(ctx, by, req, nil)
+	}
+	return s.BlockedWithFilter(ctx, by, req, func(_ context.Context, _ driver.Reader, bead Bead) (bool, error) {
+		return read(bead.Project, model.RefByID(bead.ID, "0"))
+	})
 }
 
 // BlockedWithFilter applies current subject and reason visibility before the
@@ -48,7 +55,7 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		return BlockedPage{}, err
 	}
 	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r)
+	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
 	if err != nil {
 		return BlockedPage{}, err
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"sort"
 
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
 )
@@ -84,6 +85,17 @@ func (d *durableStateAccess) Put(ctx context.Context, key string, value any, exp
 	return d.instance.durable.Put(ctx, key, value, expect)
 }
 
+// AdmitWorkflowItems is a trusted host-only bridge used by the workflow
+// provider before ephemeral IDs are minted.
+func (d *durableStateAccess) AdmitWorkflowItems(ctx context.Context, types []string) (driver.WorkflowItemAdmission, error) {
+	ctx, cancel, err := d.context(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	return d.instance.durable.AdmitWorkflowItems(ctx, types)
+}
+
 // PutAtHead is a trusted workflow bridge, absent from pluginapi.DurableState.
 // Native calls retain the same live invocation and cancellation checks.
 func (d *durableStateAccess) PutAtHead(ctx context.Context, key string, value any, expect pluginapi.Revision, head driver.CoreSnapshotExpectation) (pluginapi.Revision, error) {
@@ -120,6 +132,7 @@ func (d *durableStateAccess) List(ctx context.Context, prefix string, limit int)
 // checkpoint CAS, so concurrent runtimes either publish a complete namespace
 // or receive a typed conflict.
 type durableAccess struct {
+	identities *scopemigration.IdentityVerifier
 	store      driver.CheckpointStore
 	lease      driver.ActiveLease
 	key        string
@@ -151,7 +164,11 @@ func newDurableAccessWithPersistence(store driver.CheckpointStore, lease driver.
 	if capability, ok := store.(driver.PersistentCheckpointStore); ok {
 		persistent = capability.Persistent()
 	}
-	return &durableAccess{store: store, lease: lease, key: "plugin/" + alias + "/" + instance + "/durable", persistent: persistent}
+	var verifier *scopemigration.IdentityVerifier
+	if graph, ok := store.(scopemigration.IdentityStore); ok {
+		verifier = scopemigration.NewIdentityVerifier(graph)
+	}
+	return &durableAccess{identities: verifier, store: store, lease: lease, key: "plugin/" + alias + "/" + instance + "/durable", persistent: persistent}
 }
 
 // NewDurableState exposes the plugin-scoped capability to a trusted
@@ -197,39 +214,45 @@ func (d *durableAccess) load(ctx context.Context) (driver.Checkpoint, durableNam
 	if err != nil {
 		return driver.Checkpoint{}, namespace, err
 	}
+	namespace, err = decodeDurableNamespace(checkpoint)
+	return checkpoint, namespace, err
+}
+
+func decodeDurableNamespace(checkpoint driver.Checkpoint) (durableNamespace, error) {
+	var namespace durableNamespace
 	namespace.Values = map[string]durableValue{}
 	if checkpoint.Generation == 0 {
-		return checkpoint, namespace, nil
+		return namespace, nil
 	}
 	if len(checkpoint.Payload) == 0 {
-		return driver.Checkpoint{}, namespace, fmt.Errorf("empty durable namespace payload")
+		return namespace, fmt.Errorf("empty durable namespace payload")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(checkpoint.Payload))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&namespace); err != nil {
-		return driver.Checkpoint{}, namespace, fmt.Errorf("invalid durable namespace: %w", err)
+		return namespace, fmt.Errorf("invalid durable namespace: %w", err)
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		if err == nil {
-			return driver.Checkpoint{}, namespace, fmt.Errorf("durable namespace has trailing data")
+			return namespace, fmt.Errorf("durable namespace has trailing data")
 		}
-		return driver.Checkpoint{}, namespace, fmt.Errorf("durable namespace has trailing data")
+		return namespace, fmt.Errorf("durable namespace has trailing data")
 	}
 	if namespace.Values == nil {
 		namespace.Values = map[string]durableValue{}
 	}
 	if namespace.Origin != nil {
-		return driver.Checkpoint{}, namespace, failure(ErrDurableState, "source-restored state requires its bound runtime")
+		return namespace, failure(ErrDurableState, "source-restored state requires its bound runtime")
 	}
 	for key, value := range namespace.Values {
 		if err := driver.ValidateCheckpointKey(key); err != nil {
-			return driver.Checkpoint{}, namespace, err
+			return namespace, err
 		}
 		if value.Revision == 0 && len(value.Value) != 0 {
-			return driver.Checkpoint{}, namespace, fmt.Errorf("durable value %q has a zero revision", key)
+			return namespace, fmt.Errorf("durable value %q has a zero revision", key)
 		}
 	}
-	return checkpoint, namespace, nil
+	return namespace, nil
 }
 
 func (d *durableAccess) Read(ctx context.Context, key string, dst any) (bool, pluginapi.Revision, error) {
@@ -277,6 +300,22 @@ func (d *durableAccess) Revision(ctx context.Context, key string) (pluginapi.Rev
 }
 
 func (d *durableAccess) Put(ctx context.Context, key string, value any, expect pluginapi.Revision) (pluginapi.Revision, error) {
+	if _, cleanup := value.(interface{ LegacyWorkflowReceiptCleanup() }); cleanup {
+		return d.putLegacyReceiptCleanup(ctx, key, value, expect)
+	}
+	// A legacy facade may expose only ordinary Put. Fence the absent marker
+	// through that publication as well. A marked namespace needs typed issuance.
+	if image, ok := value.(interface{ WorkflowIssuedIDs() []string }); ok && len(image.WorkflowIssuedIDs()) > 0 {
+		m, head, err := d.prepareLegacyWorkflow(ctx, key, value, expect)
+		if err != nil {
+			return "", err
+		}
+		if err = d.publishLegacyWorkflow(ctx, m, head); err != nil {
+			return "", err
+		}
+		n, _ := expect.Uint64()
+		return pluginapi.Natural64(n + 1), nil
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return "", err
@@ -415,24 +454,7 @@ func (d *durableAccess) PrepareCheckpoint(ctx context.Context, key string, value
 	if err != nil {
 		return driver.CheckpointMutation{}, err
 	}
-	current := namespace.Values[key]
-	if current.Revision != expected {
-		return driver.CheckpointMutation{}, driver.ErrCheckpointConflict
-	}
-	if current.Revision == ^uint64(0) {
-		return driver.CheckpointMutation{}, fmt.Errorf("durable key generation exhausted")
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return driver.CheckpointMutation{}, err
-	}
-	if d.source != nil {
-		if err := sourceObject(data); err != nil {
-			return driver.CheckpointMutation{}, err
-		}
-	}
-	namespace.Values[key] = durableValue{Revision: expected + 1, Value: data}
-	payload, err := json.Marshal(namespace)
+	payload, err := d.encodeCheckpointValue(key, value, expected, namespace)
 	if err != nil {
 		return driver.CheckpointMutation{}, err
 	}
@@ -450,6 +472,31 @@ func (d *durableAccess) PrepareCheckpoint(ctx context.Context, key string, value
 		return driver.CheckpointMutation{}, err
 	}
 	return driver.CheckpointMutation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Key: d.key, Expected: checkpoint.Generation, Payload: payload}, nil
+}
+
+func (d *durableAccess) encodeCheckpointValue(key string, value any, expected uint64, namespace durableNamespace) ([]byte, error) {
+	current := namespace.Values[key]
+	if current.Revision != expected {
+		return nil, driver.ErrCheckpointConflict
+	}
+	if current.Revision == ^uint64(0) {
+		return nil, fmt.Errorf("durable key generation exhausted")
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	if d.source != nil {
+		if err := sourceObject(data); err != nil {
+			return nil, err
+		}
+	}
+	namespace.Values[key] = durableValue{Revision: expected + 1, Value: data}
+	payload, err := json.Marshal(namespace)
+	if err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 // PrepareCheckpoint retains live invocation/cancellation validation for native

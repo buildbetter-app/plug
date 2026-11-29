@@ -13,11 +13,13 @@ import (
 // namespace adapter can turn it into an ordinary writer transaction participant.
 // No driver or transaction handle is passed to plugin code.
 type PreparedState struct {
-	state  pluginapi.DurableState
-	key    string
-	value  json.RawMessage
-	expect pluginapi.Revision
-	head   *driver.CoreSnapshotExpectation
+	admission driver.WorkflowItemAdmission
+	issued    []string
+	state     pluginapi.DurableState
+	key       string
+	value     json.RawMessage
+	expect    pluginapi.Revision
+	head      *driver.CoreSnapshotExpectation
 }
 
 // CoreSnapshot is the complete ordinary observation consumed while staging.
@@ -30,6 +32,14 @@ func (s PreparedState) CoreSnapshot() (driver.CoreSnapshotExpectation, bool) {
 }
 
 func (s PreparedState) Checkpoint(ctx context.Context) (driver.CheckpointMutation, error) {
+	if len(s.issued) > 0 {
+		if adapter, ok := s.state.(interface {
+			PrepareWorkflowItems(context.Context, string, any, pluginapi.Revision, []string, driver.WorkflowItemAdmission) (driver.CheckpointMutation, error)
+		}); ok {
+			return adapter.PrepareWorkflowItems(ctx, s.key, s.value, s.expect, s.issued, s.admission)
+		}
+		return driver.CheckpointMutation{}, driver.ErrUnsupported
+	}
 	adapter, ok := s.state.(interface {
 		PrepareCheckpoint(context.Context, string, any, pluginapi.Revision) (driver.CheckpointMutation, error)
 	})
@@ -40,6 +50,8 @@ func (s PreparedState) Checkpoint(ctx context.Context) (driver.CheckpointMutatio
 }
 
 type stagedState struct {
+	admission        driver.WorkflowItemAdmission
+	issued           []string
 	base             pluginapi.DurableState
 	key              string
 	value            json.RawMessage
@@ -121,6 +133,17 @@ func (s *stagedState) Revision(ctx context.Context, key string) (pluginapi.Revis
 	}
 	return s.base.Revision(ctx, key)
 }
+func (s *stagedState) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) (pluginapi.Revision, error) {
+	if len(s.issued) != 0 {
+		return "", driver.ErrUnsupported
+	}
+	rev, err := s.Put(ctx, key, value, expect)
+	if err == nil {
+		s.admission = admission
+		s.issued = append(s.issued, ids...)
+	}
+	return rev, err
+}
 func (s *stagedState) Put(ctx context.Context, key string, value any, expect pluginapi.Revision) (pluginapi.Revision, error) {
 	current, err := s.Revision(ctx, key)
 	if err != nil {
@@ -155,7 +178,7 @@ func (s *stagedState) List(context.Context, string, int) ([]pluginapi.DurableEnt
 }
 func (p *Provider) staged() (*Provider, *stagedState) {
 	state := &stagedState{base: p.state}
-	return &Provider{state: state, now: p.now, persistent: p.persistent, plugin: p.plugin, instance: p.instance, incarnation: p.incarnation, source: p.source, userContentGuard: p.userContentGuard, edgeValidatorSource: p.edgeValidatorSource}, state
+	return &Provider{state: state, now: p.now, persistent: p.persistent, plugin: p.plugin, instance: p.instance, incarnation: p.incarnation, source: p.source, userContentGuard: p.userContentGuard, legacyItemAdmission: p.legacyItemAdmission, edgeValidatorSource: p.edgeValidatorSource}, state
 }
 func (s *stagedState) prepared() PreparedState {
 	var head *driver.CoreSnapshotExpectation
@@ -163,7 +186,7 @@ func (s *stagedState) prepared() PreparedState {
 		copy := *s.head
 		head = &copy
 	}
-	return PreparedState{state: s.base, key: s.key, value: append(json.RawMessage(nil), s.value...), expect: s.expect, head: head}
+	return PreparedState{admission: s.admission, issued: append([]string(nil), s.issued...), state: s.base, key: s.key, value: append(json.RawMessage(nil), s.value...), expect: s.expect, head: head}
 }
 
 // PrepareSourceOperations applies ordered active operations to a detached
@@ -224,7 +247,7 @@ func (p *Provider) PromoteAtomic(ctx context.Context, by model.PrincipalRef, req
 		return PromoteResult{}, err
 	}
 	var replay PromoteResult
-	if ok, err := staged.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := staged.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return PromoteResult{}, err
 	} else if ok {
 		return replay, nil
@@ -262,7 +285,7 @@ func (p *Provider) DemoteAtomic(ctx context.Context, by model.PrincipalRef, req 
 		return DemoteResult{}, err
 	}
 	var replay DemoteResult
-	if ok, err := staged.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := staged.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return DemoteResult{}, err
 	} else if ok {
 		return replay, nil
@@ -305,7 +328,7 @@ func (p *Provider) DemoteAtomic(ctx context.Context, by model.PrincipalRef, req 
 		// Terminal receipts intentionally omit payload fields. Decode into a
 		// fresh value so JSON omission cannot retain the hydrated live image.
 		var terminal DemoteResult
-		if ok, err := staged.checkReplay(value, by, meta, req, &terminal); err != nil {
+		if ok, err := staged.checkReplay(ctx, value, by, meta, req, &terminal); err != nil {
 			return DemoteResult{}, err
 		} else if !ok {
 			return DemoteResult{}, fmt.Errorf("completed demotion lost its terminal receipt")

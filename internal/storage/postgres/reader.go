@@ -750,3 +750,38 @@ func (r *reader) observeKeys(ctx context.Context, keys []driver.LockKey) ([]driv
 }
 
 var _ driver.Reader = (*reader)(nil)
+
+func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after model.Revision, visit func(string, driver.IdempotencyRecord) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	start, err := after.Uint64()
+	if err != nil {
+		return err
+	}
+	rows, err := r.sql.QueryContext(ctx, `SELECT scope,revision::text,value FROM plug_postgres.receipts WHERE revision>$1 AND revision<=$2 AND expires>statement_timestamp()`, decimal(start), decimal(r.at))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var revision string
+		var scope, raw []byte
+		if err := rows.Scan(&scope, &revision, &raw); err != nil {
+			return err
+		}
+		entry, err := decodeReceipt(raw)
+		if err != nil {
+			return err
+		}
+		if entry.Commit.Revision.String() != revision {
+			return fmt.Errorf("invalid stored receipt revision")
+		}
+		if err := visit(driver.ReceiptDigest(scope, entry.RequestHash, entry.AttemptID), entry); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}

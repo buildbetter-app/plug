@@ -90,11 +90,11 @@ func scopeKey(principal, agent, method, key string) ([]byte, error) {
 	if !canonical(principal) || !canonical(method) || !canonical(key) || (agent != "" && !canonical(agent)) {
 		return nil, fmt.Errorf("postgres: invalid idempotency scope")
 	}
-	data, err := encode([]string{principal, agent, method, key})
+	data := driver.ReceiptScopeKey(principal, agent, method, key)
 	if len(data) > 2048 {
 		return nil, fmt.Errorf("%w: postgres idempotency scope exceeds 2048 bytes", driver.ErrUnsupported)
 	}
-	return data, err
+	return data, nil
 }
 
 func limitValue(n int) (int, error) {

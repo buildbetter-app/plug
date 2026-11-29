@@ -228,6 +228,14 @@ func (r *reader) EdgePropertyInstallation(ctx context.Context, digest string, ge
 	return sourceindex.SQLite.PropertyInstallation(ctx, r.tx, r.meta, r.at, digest, generation)
 }
 func (r *reader) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	return r.propertyCoverage(ctx, digest, true)
+}
+
+func (r *reader) EdgePropertyDefinitions(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	return r.propertyCoverage(ctx, digest, false)
+}
+
+func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRelations bool) (driver.EdgePropertyCertificate, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.check(ctx); err != nil {
@@ -236,7 +244,7 @@ func (r *reader) EdgePropertyCoverage(ctx context.Context, digest string) (drive
 	if r.owner != nil && (len(r.owner.records)+len(r.owner.checkpointWrites) > 0 || r.owner.propertyStage.Build != nil) {
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
-	return sourceindex.SQLite.PropertyCoverage(ctx, r.tx, r.meta, r.at, digest)
+	return sourceindex.SQLite.PropertyCoverage(ctx, r.tx, r.meta, r.at, digest, requireRelations)
 }
 func (r *reader) LookupEdgeProperty(ctx context.Context, query driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error) {
 	r.mu.Lock()
@@ -252,3 +260,18 @@ func (r *reader) LookupEdgeProperty(ctx context.Context, query driver.EdgeProper
 
 var _ driver.EdgePropertyIndexReader = (*reader)(nil)
 var _ driver.EdgePropertyIndexWriter = (*transaction)(nil)
+
+func (r *reader) NameReservation(ctx context.Context, name string) (driver.NameReservation, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return driver.NameReservation{}, err
+	}
+	if t := r.owner; t != nil {
+		return sourceindex.SQLite.NameReservation(ctx, r.tx, r.meta, r.at, name, t.records, t.derived)
+	}
+	return sourceindex.SQLite.NameReservation(ctx, r.tx, r.meta, r.at, name, nil, nil)
+}
+
+var _ driver.NameRegistryReader = (*reader)(nil)
+var _ driver.NameRegistryReader = (*transaction)(nil)

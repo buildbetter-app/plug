@@ -123,6 +123,12 @@ type EdgePropertyInstallReader interface {
 	EdgePropertyInstallation(context.Context, string, model.Revision) (EdgePropertyCertificate, error)
 }
 
+// EdgePropertyDefinitionReader verifies the installed definitions and current
+// provider inventory. It gives no evidence about current relation membership.
+type EdgePropertyDefinitionReader interface {
+	EdgePropertyDefinitions(context.Context, string) (EdgePropertyCertificate, error)
+}
+
 type EdgePropertyIndexReader interface {
 	EdgePropertyCoverage(context.Context, string) (EdgePropertyCertificate, error)
 	LookupEdgeProperty(context.Context, EdgePropertyQuery) ([]EdgePropertyMatch, bool, error)

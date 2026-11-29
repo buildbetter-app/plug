@@ -15,11 +15,19 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 type Service struct {
+	identityVerifier             *scopemigration.IdentityVerifier
+	nodeReferencesConfigured     bool
+	unmarkedNodeLease            bool
+	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
+	nodeAuthority                string
+	nodeReadAccess               NodeReadAccess
+	nodeWriteAccess              NodeWriteAccess
 	store                        driver.Store
 	lease                        driver.ActiveLease
 	writer                       model.Writer
@@ -102,6 +110,13 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 	return func(s *Service) {
 		s.workflow = provider
 		if provider != nil {
+			provider.WithLegacyItemAdmission(func(ctx context.Context) error {
+				enabled, err := s.nodeIdentityEnabled(ctx)
+				if err == nil && enabled {
+					return failure(model.CodeUnsupported, "workflow issuance requires a membership-aware checkpoint adapter")
+				}
+				return err
+			})
 			provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
 			// The provider owns the native checkpoint mutation. Install the same
 			// classifier used by the common Writer at that boundary so every
@@ -166,7 +181,7 @@ func WithReverseConverter(converter *reverseconverter.Converter) Option {
 // New never opens a transaction or storage driver. The composition root owns
 // the store, active lease and the single Writer, and closes their lifetime.
 func New(store driver.Store, lease driver.ActiveLease, writer model.Writer, options ...Option) *Service {
-	s := &Service{store: store, lease: lease, writer: writer, ontology: NewOntology(nil), now: time.Now}
+	s := &Service{identityVerifier: scopemigration.NewIdentityVerifier(store), store: store, lease: lease, writer: writer, ontology: NewOntology(nil), now: time.Now}
 	for _, option := range options {
 		option(s)
 	}
@@ -209,6 +224,10 @@ func (s *Service) admit(ctx context.Context, by model.PrincipalRef) error {
 	if _, err := driver.PrincipalKey(by); err != nil {
 		return failure("invalid_params", "invalid principal")
 	}
+	return s.checkActiveLease()
+}
+
+func (s *Service) checkActiveLease() error {
 	select {
 	case <-s.lease.Lost():
 		return failure("busy", "active storage lease was lost")
@@ -243,7 +262,19 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 		return port.WriteOutcome{}, err
 	}
 	if strings.TrimSpace(meta.Project) == "" {
-		return port.WriteOutcome{}, failure("project_required", "supply a project")
+		// After migration a new node can have an empty set of memberships.
+		// The writer validates the declared cardinality before allocating its ID.
+		unscopedCreate := false
+		if method == "bead.create" && meta.Project == "" {
+			var err error
+			unscopedCreate, err = s.nodeIdentityEnabled(ctx)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+		}
+		if !unscopedCreate {
+			return port.WriteOutcome{}, failure("project_required", "supply a project")
+		}
 	}
 	meta.Method = method
 	if (method == "bead.claim" || method == "bead.claimNext") && (s.workflowOntologySource != nil || s.historicalOntology != nil) {
@@ -470,6 +501,9 @@ func (s *Service) CreateWithOutcome(ctx context.Context, by model.PrincipalRef, 
 }
 
 func (s *Service) create(ctx context.Context, by model.PrincipalRef, req CreateRequest, meta model.WriteMeta, outcomeRequired bool) (port.WriteOutcome, error) {
+	if req.Fields == nil && (req.Name != "" || req.Slug != nil) {
+		req.Fields = map[string]any{}
+	}
 	if req.Type == "" || req.Fields == nil {
 		return port.WriteOutcome{}, failure("invalid_params", "type and fields are required")
 	}
@@ -478,7 +512,7 @@ func (s *Service) create(ctx context.Context, by model.PrincipalRef, req CreateR
 			return port.WriteOutcome{}, err
 		}
 	}
-	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: req.Type, Fields: req.Fields, Parent: req.Parent, Project: meta.Project, TargetStatus: req.TargetStatus}}}}
+	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: req.Type, Name: req.Name, Slug: req.Slug, Fields: req.Fields, Parent: req.Parent, Project: meta.Project, TargetStatus: req.TargetStatus}}}}
 	return s.apply(ctx, by, "bead.create", cs, meta, outcomeRequired)
 }
 
@@ -492,13 +526,20 @@ func (s *Service) UpdateWithOutcome(ctx context.Context, by model.PrincipalRef, 
 }
 
 func (s *Service) update(ctx context.Context, by model.PrincipalRef, req UpdateRequest, meta model.WriteMeta, outcomeRequired bool) (port.WriteOutcome, error) {
+	identityUpdate := req.Name != "" || req.Slug != nil
+	if identityUpdate && req.Fields == nil {
+		req.Fields = map[string]any{}
+	}
 	if s.SourceRuntimeInstalled() {
-		if len(req.Fields) == 0 {
+		if len(req.Fields) == 0 && !identityUpdate {
 			return port.WriteOutcome{}, failure("invalid_params", "update requires fields")
 		}
-		return s.apply(ctx, by, "bead.update", model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID, Fields: req.Fields}}}, Expect: req.Expect}, meta, outcomeRequired)
+		return s.apply(ctx, by, "bead.update", model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID, Name: req.Name, Slug: req.Slug, Fields: req.Fields}}}, Expect: req.Expect}, meta, outcomeRequired)
 	}
 	if workflowRef(req.ID) {
+		if identityUpdate {
+			return port.WriteOutcome{}, failure("invalid_params", "ephemeral workflow items cannot reserve a node name or slug")
+		}
 		if err := validateWorkflowWrite(req.ID, req.Expect, meta); err != nil {
 			return port.WriteOutcome{}, err
 		}
@@ -518,10 +559,10 @@ func (s *Service) update(ctx context.Context, by model.PrincipalRef, req UpdateR
 	if err := namedRef(req.ID); err != nil {
 		return port.WriteOutcome{}, err
 	}
-	if len(req.Fields) == 0 {
+	if len(req.Fields) == 0 && !identityUpdate {
 		return port.WriteOutcome{}, failure("invalid_params", "update requires fields")
 	}
-	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID, Fields: req.Fields}}}, Expect: req.Expect}
+	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID, Name: req.Name, Slug: req.Slug, Fields: req.Fields}}}, Expect: req.Expect}
 	return s.apply(ctx, by, "bead.update", cs, meta, outcomeRequired)
 }
 
@@ -681,7 +722,8 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	// A successful claim has a durable receipt under the claimNext method. On a
 	// retry after the bead is no longer ready, recover its target and re-enter
 	// the ordinary pipeline so replay authorization remains current.
-	if meta.IdempotencyKey != "" {
+	_, providerReplay := port.WorkflowNodeReplay(ctx)
+	if meta.IdempotencyKey != "" && providerReplay == nil {
 		principal, err := driver.PrincipalKey(by)
 		if err != nil {
 			return nil, failure("invalid_params", "invalid principal")
@@ -716,12 +758,18 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 			return &out, nil
 		}
 	}
+	if _, retired, restricted := port.NodeWriteReplay(ctx); restricted {
+		return nil, retired
+	}
 	if out, replayed, replayErr := s.ReplayWorkflowClaimNext(ctx, by, req, meta); replayErr != nil {
 		return nil, replayErr
 	} else if replayed {
 		return out, nil
 	}
 
+	if providerReplay != nil {
+		return nil, providerReplay
+	}
 	position := (*PagePosition)(nil)
 	fresh := false
 	exhausted := map[string]error{}
@@ -1301,6 +1349,7 @@ func ValidateAsOf(asOf AsOf) error {
 // permission; this function resolves content only. An instant is resolved from
 // one complete committed log snapshot, then reopened at its concrete address.
 func ReadAsOf(ctx context.Context, store driver.Store, asOf *AsOf) (driver.Reader, error) {
+	asOf = PinnedNodeAsOf(ctx, asOf)
 	if asOf != nil {
 		if err := ValidateAsOf(*asOf); err != nil {
 			return nil, err

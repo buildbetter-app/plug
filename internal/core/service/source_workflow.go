@@ -421,6 +421,9 @@ func (s *Service) sourcePreparation(source *sourceWorkflow, by model.PrincipalRe
 					}
 					return op, nil, nil
 				}
+				if op.Kind == model.OpPatch && (op.Patch.Name != "" || op.Patch.Slug != nil) {
+					return model.Op{}, nil, failure("unsupported", "active source workflow items cannot reserve node names or slugs")
+				}
 				if meta.TargetStatus != nil || original.Kind == model.OpClose && original.Close.TargetStatus != nil {
 					return model.Op{}, nil, failure("unsupported", "active source provider does not support targetStatus")
 				}

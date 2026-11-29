@@ -1019,11 +1019,7 @@ func (r *reader) Changesets(ctx context.Context, after *driver.Cursor, limit int
 	return result, rows.Err()
 }
 func scopeKey(principal, agent, method, key string) string {
-	if !strings.HasPrefix(principal, "anonymous:") {
-		agent = ""
-	}
-	data, _ := json.Marshal([]string{principal, agent, method, key})
-	return string(data)
+	return string(driver.ReceiptScopeKey(principal, agent, method, key))
 }
 func (r *reader) IdempotencyByKey(ctx context.Context, principal, agent, method, key string) (*driver.IdempotencyRecord, error) {
 	r.mu.Lock()
@@ -1082,4 +1078,46 @@ func (s *Store) readReplay(ctx context.Context, q queryer, scope string) (*store
 		}
 	}
 	return value, nil
+}
+
+func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after model.Revision, visit func(string, driver.IdempotencyRecord) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	start, err := after.Uint64()
+	if err != nil {
+		return err
+	}
+	rows, err := r.tx.QueryContext(ctx, `SELECT scope,request_hash,rev,response,changeset FROM replays WHERE rev>? AND rev<=? AND created>?`, revKey(start), revKey(r.at), r.store.now().Add(-driver.IdempotencyWindow).UnixNano())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var revision, requestHash string
+		var scope, response, changeset []byte
+		if err := rows.Scan(&scope, &requestHash, &revision, &response, &changeset); err != nil {
+			return err
+		}
+		var body receiptResponse
+		if err := json.Unmarshal(response, &body); err != nil {
+			return err
+		}
+		n, err := body.Commit.Revision.Uint64()
+		if err != nil || revKey(n) != revision {
+			return fmt.Errorf("invalid stored receipt revision")
+		}
+		entry := driver.IdempotencyRecord{Commit: body.Commit, RequestHash: requestHash, AttemptID: body.AttemptID}
+		if len(changeset) > 0 {
+			if err := json.Unmarshal(changeset, &entry.Changeset); err != nil {
+				return err
+			}
+		}
+		if err := visit(driver.ReceiptDigest(scope, requestHash, body.AttemptID), entry); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }

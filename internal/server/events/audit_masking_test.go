@@ -172,3 +172,139 @@ func TestPersistedNoticePolicyHidesDeletedCurrentSource(t *testing.T) {
 		t.Fatalf("policy readers opened=%d closed=%d", store.opened, store.closed)
 	}
 }
+
+func TestReadableOwnerMasksHiddenRelationProvenanceInListAndWatch(t *testing.T) {
+	// These are the Writer's committed spellings. The basic history materializer
+	// instead stores the pointer, without its initial slash, in SetBy.
+	paths := []struct {
+		changed, setBy string
+		readable       bool
+	}{
+		{"/links", "links", true},
+		{"/links/has/concealed~1~0id", "link:3:has13:concealed/~id", false},
+		{"/links/has/shown~1a/properties/public", "link:3:has7:shown/a10:properties6:public", true},
+		{"/links/has/concealed~1~0id/properties/rank", "link:3:has13:concealed/~id10:properties4:rank", false},
+		{"/links/has/removed", "link:3:has7:removed", true},
+		{"/links/has/shown~1a/properties/private", "link:3:has7:shown/a10:properties7:private", false},
+		{"/links/has/shown~1a", "link:3:has7:shown/a", true},
+		{"/links/has/shown~1a/properties/partial", "link:3:has7:shown/a10:properties7:partial", false},
+		{"/links/has/arrival", "link:3:has7:arrival", true},
+		{"/fields/title", "fields.title", true},
+	}
+	body := func(title, sideTarget string) map[string]any {
+		link := func(id string, props map[string]any) any {
+			return map[string]any{"kind": "has", "to": map[string]any{"id": id}, "properties": props}
+		}
+		return map[string]any{"fields": map[string]any{"title": title}, "links": []any{
+			link("concealed/~id", map[string]any{"rank": title}),
+			link("shown/a", map[string]any{"public": title, "private": title, "partial": title}),
+			link(sideTarget, map[string]any{"rank": nil}),
+		}}
+	}
+	for _, history := range []string{"descriptor", "legacy"} {
+		t.Run(history, func(t *testing.T) {
+			f := newFixture(t)
+			f.commit(t, time.Time{}, change{id: "owner", kind: "bead", op: model.OpCreate, fields: body("old", "removed")})
+			update := change{id: "owner", kind: "bead", op: model.OpLink, fields: body("new", "arrival")}
+			allOwners, visibleOwners := map[string]string{}, map[string]string{}
+			var visibleChanges []string
+			for _, path := range paths {
+				update.paths = append(update.paths, path.changed)
+				key, owner := path.setBy, "author"
+				if history == "legacy" {
+					key, owner = strings.TrimPrefix(path.changed, "/"), "request"
+				}
+				allOwners[key] = owner
+				if path.readable {
+					visibleChanges = append(visibleChanges, path.changed)
+					visibleOwners[key] = owner
+				}
+			}
+			var set model.Changeset
+			if history == "descriptor" {
+				p := model.EventProvenance{Method: "bead.link", SetBy: allOwners, Cause: model.EventCause{Root: "links", Chain: []string{}}, Chain: []string{}}
+				set = commitAudit(t, f, []model.EventDescriptor{{Type: model.EventBeadLinked, Resource: model.AuditResource{Kind: "bead", Ref: auditRef("owner")}, Provenance: p}}, update)
+			} else {
+				set = f.commit(t, time.Time{}, update)
+			}
+			original, err := f.reader.Materializer.Materialize(f.ctx, set, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, method := range []struct {
+				name string
+				read func(context.Context, Request) (Page, error)
+			}{{"event.list", f.service.List}, {"event.subscribe", f.service.Poll}} {
+				t.Run(method.name, func(t *testing.T) {
+					req := request()
+					req.Filter = core.Filter{Types: []string{string(model.EventBeadLinked)}}
+					read := func() Page {
+						t.Helper()
+						page, err := method.read(f.ctx, req)
+						if err != nil || len(page.Events) != 1 || page.Events[0].Durable == nil {
+							t.Fatalf("owner event: %+v, %v", page, err)
+						}
+						return page
+					}
+					marshal := func(event model.Event) string {
+						t.Helper()
+						buf, err := json.Marshal(event)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return string(buf)
+					}
+					f.reader.Authorization = core.AllowAll{}
+					full := read()
+					expected := original
+					expected.EventPosition = model.EventPosition{Incarnation: f.incarnation, Revision: set.Revision, Index: model.Natural64(0), Cursor: full.Cursor}
+					originalWire := marshal(model.Event{Category: model.EventDurable, Durable: &expected})
+					if got := marshal(full.Events[0]); got != originalWire {
+						t.Fatalf("public event differs from committed wire: %s", got)
+					}
+					for _, redacted := range []bool{false, true} {
+						f.reader.Authorization = authorizationFunc(func(_ context.Context, _ model.PrincipalRef, e model.DurableEvent) (core.Visibility, error) {
+							for _, image := range []map[string]any{e.Before, e.After} {
+								if image == nil {
+									continue
+								}
+								links := image["links"].([]any)
+								kept := links[:0]
+								for _, v := range links {
+									link := v.(map[string]any)
+									if link["to"].(map[string]any)["id"] == "concealed/~id" {
+										continue
+									}
+									props := link["properties"].(map[string]any)
+									delete(props, "private")
+									if props["partial"] == "new" {
+										delete(props, "partial")
+									}
+									kept = append(kept, v)
+								}
+								image["links"] = kept
+							}
+							return core.Visibility{Readable: true, Before: e.Before, After: e.After, Redacted: redacted}, nil
+						})
+						masked := read()
+						event := masked.Events[0].Durable
+						if event.Resource != "bead/owner" || event.Cursor != full.Cursor || masked.Cursor != full.Cursor ||
+							!reflect.DeepEqual(event.Changed, visibleChanges) || !reflect.DeepEqual(event.SetBy, visibleOwners) {
+							t.Fatalf("redacted=%t event=%+v", redacted, event)
+						}
+						wire := marshal(masked.Events[0])
+						for _, hidden := range []string{"concealed", "private"} {
+							if strings.Contains(wire, hidden) {
+								t.Fatalf("redacted=%t disclosed %q in %s", redacted, hidden, wire)
+							}
+						}
+					}
+					f.reader.Authorization = core.AllowAll{}
+					if got := marshal(read().Events[0]); got != originalWire {
+						t.Fatalf("masked read changed subsequent public event: %s", got)
+					}
+				})
+			}
+		})
+	}
+}

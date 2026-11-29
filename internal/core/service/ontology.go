@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"reflect"
 	"sync"
 	"time"
@@ -264,7 +265,7 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 			patches = append(patches, patch)
 			continue
 		}
-		before := state(doc)
+		before := nodeState(e, doc)
 		after := before
 		if !hasDocument(change.Before) {
 			var violations []ontology.Violation
@@ -486,7 +487,7 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 				return err
 			}
 			if !complete {
-				graph, err = o.scanBeads(ctx, reader)
+				graph, err = o.scanBeads(ctx, reader, nil)
 				if err != nil {
 					return err
 				}
@@ -521,17 +522,23 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		if err := pipeline.ValidateDocumentEdges(doc, o.effective(doc.Project)); err != nil {
 			return err
 		}
-		after := state(doc)
+		after := nodeState(o.effective(doc.Project), doc)
 		var before *ontology.BeadState
 		if hasDocument(change.Before) {
 			old, err := decodeDocument(change.Before)
 			if err != nil {
 				return failure("internal_error", "invalid prior bead")
 			}
-			v := state(old)
+			v := nodeState(o.effective(old.Project), old)
 			before = &v
 		}
 		facts := ontology.GuardFacts{SetBy: change.SetBy, TargetStatus: requestedStatus(proposal, change)}
+		if setter, ok := change.SetBy["name"]; ok && doc.Name != "" && o.effective(doc.Project).DeclaresField(doc.Type, "title") {
+			// The stored change belongs to /name. Its field projection needs
+			// the same writer for the ontology's ownership check.
+			facts.SetBy = maps.Clone(change.SetBy)
+			facts.SetBy["fields.title"] = setter
+		}
 		if before == nil && change.Op.Create == nil && change.Op.Close == nil {
 			facts.TargetStatus = createTargets[statusResource(change.Resource)]
 		}

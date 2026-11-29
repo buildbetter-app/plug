@@ -300,7 +300,7 @@ func (h *consumerHost) bind() {
 		AuthorizeRead: func(ctx context.Context, by model.PrincipalRef, resource model.ResourceRef, _ string) error {
 			return h.read(ctx, by, "view.explain", resource.Ref)
 		},
-		DirectBlockers: viewops.PinnedDirectBlockers(service.StaticOntologySource(h.sourceID)),
+		DirectBlockers: viewops.PinnedDirectBlockers(service.StaticOntologySource(h.sourceID), f.store),
 	})
 	if err != nil {
 		f.t.Fatal(err)

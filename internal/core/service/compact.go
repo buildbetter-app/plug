@@ -288,7 +288,7 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		return compactionCandidate{}, err
 	}
 	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r)
+	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
 	if err != nil {
 		return compactionCandidate{}, err
 	}
@@ -421,7 +421,7 @@ func (s *Service) compactionRecordAt(ctx context.Context, by model.PrincipalRef,
 	if record == nil || record.Kind != "bead" {
 		return storedBead{}, failure("not_found", "compaction version was not found")
 	}
-	doc, err := s.ontology.decodeRecord(*record)
+	doc, err := s.beadReadDecoder(ctx, r, true)(*record)
 	if err != nil || doc.ID != ref.ID {
 		return storedBead{}, failure("internal_error", "invalid compaction history record")
 	}
@@ -472,7 +472,7 @@ func (s *Service) compactionClosedAt(ctx context.Context, by model.PrincipalRef,
 	return closedAt, nil
 }
 
-func (s *Service) compactionReceipt(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (*driver.IdempotencyRecord, string, error) {
+func (s *Service) ordinaryWriteReceipt(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (*driver.IdempotencyRecord, string, error) {
 	r, err := s.reader(ctx, by, nil)
 	if err != nil {
 		return nil, "", err
@@ -494,7 +494,7 @@ func (s *Service) compactionReceipt(ctx context.Context, by model.PrincipalRef, 
 }
 
 func (s *Service) compactionReplay(ctx context.Context, by model.PrincipalRef, req CompactionRequest, meta model.WriteMeta) (model.ChangeSet, bool, error) {
-	entry, incarnation, err := s.compactionReceipt(ctx, by, meta)
+	entry, incarnation, err := s.ordinaryWriteReceipt(ctx, by, meta)
 	if err != nil || entry == nil {
 		return model.ChangeSet{}, false, err
 	}

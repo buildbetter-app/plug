@@ -216,9 +216,14 @@ type HealthReader interface {
 	Health(context.Context, model.PrincipalRef) (driver.StoreHealth, error)
 }
 
+// HistoryLinkAccess authorizes a historical local endpoint under current
+// policy. Both sides of a history diff use the same authority.
+type HistoryLinkAccess func(project string, ref model.Ref) (bool, error)
+
 type HistoryVersionRequest struct {
-	Ref  model.Ref
-	AsOf AsOf
+	LinkAccess HistoryLinkAccess `json:"-"`
+	Ref        model.Ref
+	AsOf       AsOf
 }
 
 type HistoryVersion struct {
@@ -233,6 +238,7 @@ type HistoryVersion struct {
 }
 
 type HistoryDiffRequest struct {
+	LinkAccess   HistoryLinkAccess `json:"-"`
 	Ref          model.Ref
 	FromRevision model.Revision
 	ToRevision   model.Revision
@@ -281,6 +287,8 @@ type ReadyRequest struct {
 	// RPC adapter. The core service applies it to each complete ready candidate
 	// before cutting a page; it is never populated from wire input.
 	authorizationFilter ReadyAuthorizer
+	// nodeRead also covers provider-owned candidates in marked public reads.
+	nodeRead HistoryLinkAccess
 	// Only the trusted guarded capability requests complete internal order metadata.
 	readySourceBinding bool
 	readyGraph         *readyGraphSelection
@@ -294,6 +302,8 @@ type ReadyRequest struct {
 type ReadyAuthorizer func(context.Context, driver.Reader, Bead) (bool, error)
 
 type CreateRequest struct {
+	Name         string
+	Slug         json.RawMessage
 	TargetStatus *string
 	Type         string
 	Fields       map[string]any
@@ -301,6 +311,8 @@ type CreateRequest struct {
 }
 
 type UpdateRequest struct {
+	Name   string
+	Slug   json.RawMessage
 	ID     model.Ref
 	Fields map[string]any
 	Expect []model.Precondition
@@ -444,6 +456,8 @@ type HistoryRequest struct {
 }
 
 type Bead struct {
+	Name     string
+	Slug     *string
 	ID       string
 	Type     string
 	Project  string
@@ -499,6 +513,57 @@ type Comment struct {
 	Origin       string
 	SourceAuthor string
 	SourceTime   *time.Time
+}
+
+// ProjectRelationEndpoints applies current read decisions to the opposite end of
+// each relation on a pinned bead. An external target is owned by the source
+// and never resolves against the local ledger, even when its spelling matches.
+func (b *Bead) ProjectRelationEndpoints(readable func(model.Ref) (bool, error)) error {
+	seen := map[model.Ref]bool{}
+	check := func(ref model.Ref) (bool, error) {
+		if allowed, ok := seen[ref]; ok {
+			return allowed, nil
+		}
+		allowed, err := readable(ref)
+		seen[ref] = allowed
+		return allowed, err
+	}
+	if b.Parent != "" {
+		allowed, err := check(model.RefByID(b.Parent, model.Natural64(0)))
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			b.Parent, b.ParentHidden = "", true
+		}
+	}
+	if len(b.Links) == 0 {
+		return nil
+	}
+	links := make([]workflowplugin.RelationView, 0, len(b.Links))
+	for _, link := range b.Links {
+		ref := link.To
+		switch {
+		case link.From == b.ID:
+			if link.External {
+				links = append(links, link)
+				continue
+			}
+		case link.To.ID == b.ID && !link.External:
+			ref = model.RefByID(link.From, model.Natural64(0))
+		default:
+			return failure("internal_error", "stored relation is unrelated to returned node")
+		}
+		allowed, err := check(ref)
+		if err != nil {
+			return err
+		}
+		if allowed {
+			links = append(links, link)
+		}
+	}
+	b.Links = links
+	return nil
 }
 
 type BeadPage struct {

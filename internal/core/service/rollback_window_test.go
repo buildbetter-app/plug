@@ -20,16 +20,15 @@ import (
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
-// memory checkpoints are real transactional checkpoints, but intentionally do
-// not claim restart durability. The rollback-window test needs the workflow
-// provider to exercise its actual checkpoint write path, so this narrow test
-// adapter supplies only the stronger marker; all checkpoint bytes still go to
-// the real memory store.
-type rollbackPersistentCheckpointStore struct {
-	driver.CheckpointStore
+// Demotion requires restart persistence before it evaluates the rollback
+// policy. As in the original memory fixture, enable that admission to test
+// the policy, forwarding the graph and checkpoint methods to the real store.
+type rollbackPersistentCheckpoints struct {
+	driver.Store
+	driver.WorkflowCheckpointStore
 }
 
-func (rollbackPersistentCheckpointStore) Persistent() bool { return true }
+func (rollbackPersistentCheckpoints) Persistent() bool { return true }
 
 type rollbackWindowRuntime struct {
 	store     driver.Store
@@ -81,14 +80,17 @@ func (r *rollbackWindowRuntime) setWindow(enabled bool) {
 
 func (r *rollbackWindowRuntime) installWorkflow(t *testing.T) {
 	t.Helper()
-	checkpoint, ok := r.store.(driver.CheckpointStore)
-	if !ok {
-		t.Fatal("test store lacks the checkpoint capability required by workflow")
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(r.store, r.lease)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, persistent := checkpoint.(driver.PersistentCheckpointStore); !persistent {
-		checkpoint = rollbackPersistentCheckpointStore{CheckpointStore: checkpoint}
+	if checkpoints.WorkflowCheckpointLifetime() == driver.CheckpointLifetimeProcess {
+		checkpoints = rollbackPersistentCheckpoints{r.store, checkpoints}
 	}
-	state := pluginhost.NewDurableState(checkpoint, r.lease, workflowplugin.Alias, "default")
+	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, r.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
 	provider, err := workflowplugin.New(state)
 	if err != nil {
 		t.Fatal(err)

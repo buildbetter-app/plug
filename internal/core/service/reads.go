@@ -42,6 +42,39 @@ func cloneMap(value map[string]any) map[string]any {
 }
 
 func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest) (GetResult, error) {
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked {
+		current, err := s.reader(ctx, by, nil)
+		if err != nil {
+			return GetResult{}, err
+		}
+		// A current grant can authorize retained content after its owner was
+		// deleted. Existence of the selected version is checked by get.
+		err = s.authorizeNodeReference(ctx, by, current, req.ID)
+		current.Close()
+		if err != nil {
+			return GetResult{}, err
+		}
+	}
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
+	result, err := s.get(ctx, by, req)
+	if err != nil {
+		return GetResult{}, err
+	}
+	if err := result.Bead.projectNodeRelations(read); err != nil {
+		return GetResult{}, err
+	}
+	return result, nil
+}
+
+func (b *Bead) projectNodeRelations(read HistoryLinkAccess) error {
+	if read == nil || b.Parent == "" && len(b.Links) == 0 {
+		return nil
+	}
+	return b.ProjectRelationEndpoints(func(ref model.Ref) (bool, error) { return read(b.Project, ref) })
+}
+
+func (s *Service) get(ctx context.Context, by model.PrincipalRef, req GetRequest) (GetResult, error) {
 	resolved, _, err := s.ResolveSourceAddress(ctx, by, req.Project, req.ID)
 	if err != nil {
 		return GetResult{}, err
@@ -314,9 +347,21 @@ func retainableReadyGraph(graph map[string]storedBead) bool {
 	return true
 }
 
+// A retained graph was validated at this exact content revision, but the
+// receipt retention floor may have moved since then. Recheck availability
+// before publishing the cached rows.
+func (s *Service) retainedReadyRows(ctx context.Context, r driver.Reader, image *retainedReadyGraph) (map[string]storedBead, error) {
+	if len(image.graph) != 0 {
+		if _, err := s.identityVerifier.Epoch(ctx, r); err != nil {
+			return nil, mapped(err)
+		}
+	}
+	return image.graph, nil
+}
+
 func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver.Reader, rules *readyRules) (map[string]storedBead, error) {
 	if !req.readySourceBinding || req.readyGraph == nil {
-		return rules.ontology.scanBeads(ctx, r)
+		return rules.ontology.scanBeads(ctx, r, s.identityVerifier)
 	}
 	selection := req.readyGraph
 	view := r.Snapshot()
@@ -331,7 +376,7 @@ func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver
 			}
 			return nil, failure("cursor_invalid", "durable ready source changed while collecting candidates; restart paging")
 		}
-		return selection.image.graph, nil
+		return s.retainedReadyRows(ctx, r, selection.image)
 	}
 	cacheable := rules.canRetain(req.Project) && view.Branch.IsZero()
 	if rules.err != nil {
@@ -341,7 +386,7 @@ func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver
 		retained := s.guardedReadyCache.Load()
 		if retained.matches(rules, asOf) {
 			selection.image = retained
-			return retained.graph, nil
+			return s.retainedReadyRows(ctx, r, retained)
 		}
 		if rules.err != nil {
 			return nil, rules.err
@@ -351,7 +396,7 @@ func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver
 	if cacheable {
 		scan = rules.ontology.scanGuardedBeads
 	}
-	graph, err := scan(ctx, r)
+	graph, err := scan(ctx, r, s.identityVerifier)
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +595,7 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 	if req.readySourceBinding && rules.canRetain(req.Project) {
 		graph, err = s.readReadyGraph(ctx, req, r, rules)
 	} else {
-		graph, err = rules.ontology.scanBeads(ctx, r)
+		graph, err = rules.ontology.scanBeads(ctx, r, s.identityVerifier)
 	}
 	if rules.err != nil {
 		return readyCombinedSnapshot{}, rules.err
@@ -634,7 +679,7 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 		}
 		durable = filtered
 	}
-	provider.Items, err = filterReadyWorkflowItems(provider.Items, req.Filter, parents.workflow)
+	provider.Items, err = req.filterReadyWorkflowItems(provider.Items, parents.workflow)
 	if err != nil {
 		return readyCombinedSnapshot{}, err
 	}
@@ -654,16 +699,26 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 	return readyCombinedSnapshot{durable: durable, durableKeys: keys, workflow: provider, asOf: AsOf{Revision: *view.At, Incarnation: view.Incarnation}, now: now}, nil
 }
 
-func filterReadyWorkflowItems(items []workflowplugin.ItemView, filter *Filter, parents map[string]bool) ([]workflowplugin.ItemView, error) {
-	if filter == nil {
+func (req ReadyRequest) filterReadyWorkflowItems(items []workflowplugin.ItemView, parents map[string]bool) ([]workflowplugin.ItemView, error) {
+	filter := req.Filter
+	if filter == nil && req.nodeRead == nil {
 		return items, nil
 	}
 	filtered := make([]workflowplugin.ItemView, 0, len(items))
 	for _, item := range filterSelectionWorkflowItems(items, filter) {
+		if req.nodeRead != nil {
+			allowed, err := req.nodeRead(item.Project, model.RefByID(item.ID, "0"))
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				continue
+			}
+		}
 		if parents != nil && !parents[item.ID] {
 			continue
 		}
-		if filter.Priority != nil {
+		if filter != nil && filter.Priority != nil {
 			priority, err := beadPriority(workflowBead(item))
 			if err != nil {
 				return nil, err
@@ -813,8 +868,30 @@ func spreadClaimNextItems(items []Bead, seed string, order ...map[string]readyOr
 }
 
 func (s *Service) Ready(ctx context.Context, by model.PrincipalRef, req ReadyRequest) (BeadPage, error) {
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
+	if read != nil {
+		req.nodeRead = read
+		existing := req.authorizationFilter
+		req.authorizationFilter = func(ctx context.Context, r driver.Reader, bead Bead) (bool, error) {
+			if existing != nil {
+				allowed, err := existing(ctx, r, bead)
+				if err != nil || !allowed {
+					return false, err
+				}
+			}
+			return read(bead.Project, model.RefByID(bead.ID, "0"))
+		}
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		page, err := s.readyCombined(ctx, by, req, false)
+		if err == nil && read != nil {
+			for i := range page.Items {
+				if err := page.Items[i].projectNodeRelations(read); err != nil {
+					return BeadPage{}, err
+				}
+			}
+		}
 		if !errors.Is(err, errReadyHeadChanged) || req.Position != nil || req.Cursor != "" {
 			return page, err
 		}
@@ -917,7 +994,7 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 	if !binding.Valid() {
 		return BeadPage{}, failure("internal_error", "invalid workflow ready snapshot")
 	}
-	items, err := filterReadyWorkflowItems(snapshot.Items, req.Filter, nil)
+	items, err := req.filterReadyWorkflowItems(snapshot.Items, nil)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1180,6 +1257,16 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 	if err != nil {
 		return BeadPage{}, err
 	}
+	var current driver.Reader
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked {
+		current, err = s.reader(ctx, by, nil)
+		if err != nil {
+			return BeadPage{}, err
+		}
+		defer current.Close()
+	}
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
 	items := []Bead{}
 	for _, id := range sortedIDs(graph) {
 		row := graph[id]
@@ -1188,6 +1275,19 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		}
 		bead, err := beadValue(row)
 		if err != nil {
+			return BeadPage{}, err
+		}
+		if current != nil {
+			err := s.authorizeNodeReference(ctx, by, current, row.record.Ref)
+			var denied *model.Error
+			if errors.As(err, &denied) && denied.Data.Code == "not_found" {
+				continue
+			}
+			if err != nil {
+				return BeadPage{}, err
+			}
+		}
+		if err := bead.projectNodeRelations(read); err != nil {
 			return BeadPage{}, err
 		}
 		items = append(items, bead)

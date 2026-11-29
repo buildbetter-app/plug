@@ -61,6 +61,9 @@ type sourcePlaneSnapshot struct {
 // holding the SAME publication mutex. Historical core plus current provider
 // state is unsupported, including at a repeated zero graph head.
 func (s *Store) ReadSourcePlaneSnapshot(ctx context.Context, view driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
+	if view.Incarnation == "" && view.At == nil && view.Branch.IsZero() {
+		return driver.CurrentSourcePlaneSnapshot(ctx, s, keys)
+	}
 	return s.readCheckpointSnapshot(ctx, view, keys, false)
 }
 

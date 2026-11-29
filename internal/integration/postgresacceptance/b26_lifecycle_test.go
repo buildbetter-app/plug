@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,15 +20,18 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
+	"github.com/buildbetter-app/plugs/pluginapi"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 	sdk "github.com/buildbetter-app/plugs/sdk/go"
 )
@@ -1257,6 +1261,401 @@ func b26ExplicitBlocker(t *testing.T, h *b26HTTP) {
 			after, err := h.store.Meta(context.Background())
 			if err != nil || after != meta || !reflect.DeepEqual(checkpoint, workflowCheckpoint(t, h.store.(driver.CheckpointStore))) {
 				t.Fatal("blocked replay republished graph or checkpoint")
+			}
+		})
+	}
+}
+
+// Interleave a real competing commit after the provider's verified reader
+// closes and before the host publishes its checkpoint. The writer uses the
+// original store, so it can finish independently of the provider call.
+type workflowInterleaveStore struct {
+	driver.Store
+	driver.WorkflowCheckpointStore
+	afterRead func()
+}
+
+func (s *workflowInterleaveStore) Read(ctx context.Context, v driver.View) (driver.Reader, error) {
+	r, err := s.Store.Read(ctx, v)
+	if err != nil || s.afterRead == nil {
+		return r, err
+	}
+	hook := s.afterRead
+	s.afterRead = nil
+	return workflowInterleaveReader{r, hook}, nil
+}
+
+type workflowInterleaveReader struct {
+	driver.Reader
+	afterRead func()
+}
+
+func (r workflowInterleaveReader) Close() error {
+	err := r.Reader.Close()
+	r.afterRead()
+	return err
+}
+
+// Older restart-persistent drivers expose guarded checkpoint saves and the
+// standard graph transaction. RequireWorkflowCheckpointStore adapts this set.
+type workflowLegacyStore struct {
+	driver.Store
+	driver.CheckpointStore
+	driver.HeadGuardedCheckpointStore
+	lifetime driver.CheckpointLifetime
+}
+
+func (s workflowLegacyStore) Persistent() bool { return s.lifetime == driver.CheckpointLifetimeRestart }
+func (s workflowLegacyStore) WorkflowCheckpointLifetime() driver.CheckpointLifetime {
+	return s.lifetime
+}
+func (s workflowLegacyStore) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	tx, err := s.Store.Write(ctx, lease)
+	if err != nil {
+		return nil, err
+	}
+	return struct{ driver.WriteTx }{tx}, nil
+}
+
+// This forwarding adapter deliberately exposes precisely WorkflowCheckpointStore.
+// A caller choosing it still gets one pre-cutover issuance after unrelated writes.
+type workflowCheckpointOnly struct {
+	driver.WorkflowCheckpointStore
+	afterRead           func()
+	observationConflict bool
+}
+
+func (s *workflowCheckpointOnly) ReadSourcePlaneSnapshot(ctx context.Context, v driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
+	if s.observationConflict {
+		s.observationConflict = false
+		return nil, driver.ErrCheckpointConflict
+	}
+	r, err := s.WorkflowCheckpointStore.ReadSourcePlaneSnapshot(ctx, v, keys)
+	if err != nil || s.afterRead == nil {
+		return r, err
+	}
+	hook := s.afterRead
+	s.afterRead = nil
+	return workflowCheckpointOnlyReader{r, hook}, nil
+}
+
+type workflowCheckpointOnlyReader struct {
+	driver.SourcePlaneSnapshot
+	afterRead func()
+}
+
+func (r workflowCheckpointOnlyReader) Close() error {
+	err := r.SourcePlaneSnapshot.Close()
+	r.afterRead()
+	return err
+}
+
+func TestPreCutoverWorkflowInvokeFencesOnlyTheMigrationMarker(t *testing.T) {
+	for _, engine := range []string{"memory", "sqlite", "postgres"} {
+		for _, adapter := range []string{"graph", "checkpoint_only", "legacy_graph"} {
+			t.Run(engine+"/"+adapter, func(t *testing.T) {
+				ctx := t.Context()
+				fixture := b21Target(t, engine)
+				wrapped := &workflowInterleaveStore{Store: fixture.store, WorkflowCheckpointStore: fixture.cap}
+				var selected driver.WorkflowCheckpointStore = wrapped
+				hook := &wrapped.afterRead
+				switch adapter {
+				case "legacy_graph":
+					legacy := workflowLegacyStore{Store: wrapped, CheckpointStore: fixture.cap, HeadGuardedCheckpointStore: fixture.cap, lifetime: fixture.cap.WorkflowCheckpointLifetime()}
+					adapted, err := driver.RequireWorkflowCheckpointStore(legacy, fixture.lease)
+					if err != nil {
+						t.Fatal(err)
+					}
+					selected = adapted
+				case "checkpoint_only":
+					forwarded := &workflowCheckpointOnly{WorkflowCheckpointStore: fixture.cap, observationConflict: true}
+					selected = forwarded
+					hook = &forwarded.afterRead
+				}
+				state, err := pluginhost.NewWorkflowRuntimeState(selected, fixture.lease)
+				if err != nil {
+					t.Fatal(err)
+				}
+				provider, err := workflowplugin.New(state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				metadata, err := fixture.store.Meta(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				provider.WithIdentity(workflowplugin.Alias, "default", metadata.Incarnation)
+				request := workflowplugin.InvokeRequest{Mode: "ephemeral", Project: project, Template: "fixture", Checklist: []workflowplugin.ChecklistItem{{Label: "first", Title: "First item"}}}
+				var wantGeneration uint64
+				for _, race := range []string{"ordinary", "namespace", "marker"} {
+					before, err := fixture.cap.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					head := metadata.Head
+					var interveningCheckpoint driver.Checkpoint
+					*hook = func() {
+						if race == "namespace" {
+							// Change only the outer generation; the stale writer must preserve
+							// the competing namespace bytes, including its existing scoped receipt.
+							interveningCheckpoint, err = fixture.cap.SaveCheckpoint(ctx, fixture.lease, driver.SourcePlaneWorkflowNamespaceV1, before.Generation, before.Payload)
+							if err != nil {
+								t.Fatal(err)
+							}
+							return
+						}
+						id := "unrelated"
+						if race == "marker" {
+							id = scopemigration.MarkerID
+						}
+						edit, err := conformance.Seed(ctx, fixture.store, fixture.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Ref: ref(id), Kind: "migration", Op: model.OpCreate, Body: []byte("{}")}})
+						if err != nil {
+							t.Fatal(err)
+						}
+						head = edit.Revision
+					}
+					result, invokeErr := provider.Invoke(ctx, actor, request, b21WriteMeta("provider-fence-"+race, "x.workflow.invoke"))
+					if *hook != nil {
+						t.Fatal("interleaving did not run")
+					}
+					cp, err := fixture.cap.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					switch race {
+					case "ordinary":
+						if invokeErr != nil || len(result.Items) != 1 {
+							t.Fatalf("unrelated commit invalidated workflow invocation: %+v %v", result, invokeErr)
+						}
+						again, err := provider.Invoke(ctx, actor, request, b21WriteMeta("provider-fence-"+race, "x.workflow.invoke"))
+						if err != nil || len(again.Items) != 1 || again.Items[0].ID != result.Items[0].ID {
+							t.Fatalf("replayed invocation: %+v %v", again, err)
+						}
+						cp, err = fixture.cap.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var image struct {
+							Values map[string]struct {
+								Value struct {
+									Items map[string]json.RawMessage
+									Runs  map[string]json.RawMessage
+								}
+							}
+						}
+						if err = json.Unmarshal(cp.Payload, &image); err != nil {
+							t.Fatal(err)
+						}
+						value := image.Values["workflow/state"].Value
+						if len(value.Items) != 1 || len(value.Runs) != 1 || value.Items[result.Items[0].ID] == nil {
+							t.Fatal("retry allocated a second identity")
+						}
+						wantGeneration = before.Generation + 1
+					case "namespace", "marker":
+						var e *model.Error
+						if !errors.As(invokeErr, &e) || e.Data.Code != "write_conflict" {
+							t.Fatalf("%s race: want write_conflict, got %v", race, invokeErr)
+						}
+						winner := before
+						if race == "namespace" {
+							winner = interveningCheckpoint
+						}
+						wantGeneration = winner.Generation
+						if !bytes.Equal(cp.Payload, winner.Payload) {
+							t.Fatalf("%s race changed checkpoint payload", race)
+						}
+					}
+					metadata, err = fixture.store.Meta(ctx)
+					if err != nil || metadata.Head != head || cp.Generation != wantGeneration {
+						t.Fatalf("%s: head=%s want %s, checkpoint=%d want %d, err=%v", race, metadata.Head, head, cp.Generation, wantGeneration, err)
+					}
+				}
+				if adapter == "checkpoint_only" {
+					_, err = provider.Invoke(ctx, actor, request, b21WriteMeta("already-marked", "x.workflow.invoke"))
+					var e *model.Error
+					if !errors.As(err, &e) || e.Data.Code != model.CodeUnsupported {
+						t.Fatalf("checkpoint-only marked invocation: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+type nativeWorkflowCheckpoints struct{ driver.WorkflowCheckpointStore }
+
+func (s nativeWorkflowCheckpoints) Persistent() bool {
+	return s.WorkflowCheckpointLifetime() == driver.CheckpointLifetimeRestart
+}
+
+func TestNativeWorkflowHostIssuesThroughPersistentCheckpointFacade(t *testing.T) {
+	ctx := t.Context()
+	fixture := b21Target(t, "sqlite")
+	checkpoints := nativeWorkflowCheckpoints{fixture.cap}
+	metadata, err := fixture.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := model.PrincipalRef{Kind: "user", ID: "native-workflow-user"}
+	request := workflowplugin.InvokeRequest{Mode: "ephemeral", Project: project, Template: "fixture", Checklist: []workflowplugin.ChecklistItem{{Label: "first", Title: "First item"}}}
+	write := b21WriteMeta("host-issue", "x.workflow.invoke")
+	native := workflowplugin.Native(func(call context.Context, p *workflowplugin.Provider, req workflowplugin.InvokeRequest) (workflowplugin.InvokeResult, error) {
+		return p.WithIdentity(workflowplugin.Alias, "default", metadata.Incarnation).Invoke(call, by, req, write)
+	})
+	host, err := pluginhost.New(pluginhost.Config{Natives: []sdk.Native{native}, CheckpointStore: checkpoints, CheckpointLease: fixture.lease, RequireDurableState: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := host.Invoke(ctx, "x.workflow.invoke", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := host.Invoke(ctx, "x.workflow.invoke", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issued, replay workflowplugin.InvokeResult
+	if json.Unmarshal(first, &issued) != nil || json.Unmarshal(again, &replay) != nil || len(issued.Items) != 1 || len(replay.Items) != 1 || issued.Items[0].ID != replay.Items[0].ID {
+		t.Fatalf("native invocation failed to replay one item: %s, %s", first, again)
+	}
+	checkpoint, err := checkpoints.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+	if err != nil || checkpoint.Generation != 1 {
+		t.Fatalf("native invocation published %d generations: %v", checkpoint.Generation, err)
+	}
+
+	// The direct durable constructor accepts a named installation and must
+	// keep its own namespace separate from the default native instance.
+	state := pluginhost.NewDurableState(checkpoints, fixture.lease, workflowplugin.Alias, "second")
+	provider, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := provider.WithIdentity(workflowplugin.Alias, "second", metadata.Incarnation).Invoke(ctx, by, request, write)
+	if err != nil || len(other.Items) != 1 {
+		t.Fatalf("named instance invocation: %+v, %v", other, err)
+	}
+	otherCheckpoint, err := checkpoints.LoadCheckpoint(ctx, "plugin/workflow/second/durable")
+	if err != nil || otherCheckpoint.Generation != 1 {
+		t.Fatalf("named namespace generation %d: %v", otherCheckpoint.Generation, err)
+	}
+	after, err := fixture.store.Meta(ctx)
+	if err != nil || after.Head != metadata.Head {
+		t.Fatalf("legacy issuance advanced graph head to %s: %v", after.Head, err)
+	}
+}
+
+// Bare Load/Save has no atomic way to prove that migration has not raced
+// issuance. Other durable state use through this facade remains available.
+type plainWorkflowCheckpoint struct{ driver.CheckpointStore }
+
+func (plainWorkflowCheckpoint) Persistent() bool { return true }
+
+func TestWorkflowIssuanceRequiresAnObservableMigrationBoundary(t *testing.T) {
+	fixture := b21Target(t, "sqlite")
+	ctx := t.Context()
+	meta, err := fixture.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := pluginhost.NewDurableState(plainWorkflowCheckpoint{fixture.cap}, fixture.lease, workflowplugin.Alias, "default")
+	p, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := workflowplugin.InvokeRequest{Mode: "ephemeral", Project: project, Template: "fixture", Checklist: []workflowplugin.ChecklistItem{{Label: "one", Title: "One"}}}
+	_, err = p.WithIdentity(workflowplugin.Alias, "default", meta.Incarnation).Invoke(ctx, model.PrincipalRef{Kind: "user", ID: "fixture"}, req, b21WriteMeta("no-marker-observation", "x.workflow.invoke"))
+	var refusal *model.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "graph or joint checkpoint observation") {
+		t.Fatalf("issuance error: %v", err)
+	}
+	cp, err := fixture.cap.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+	if err != nil || cp.Generation != 0 || len(cp.Payload) != 0 {
+		t.Fatalf("checkpoint changed on refusal: generation=%d, err=%v", cp.Generation, err)
+	}
+	after, err := fixture.store.Meta(ctx)
+	if err != nil || after.Head != meta.Head {
+		t.Fatalf("head after refused issuance: %s, %v", after.Head, err)
+	}
+}
+
+func TestPreCutoverJoinedWorkflowDemotionFencesOnlyTheMigrationMarker(t *testing.T) {
+	for _, engine := range []string{"memory", "sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			ctx := t.Context()
+			fixture := b21Target(t, engine)
+			owner := model.PrincipalRef{Kind: "user", ID: "fixture"}
+			state, err := pluginhost.NewWorkflowRuntimeState(fixture.cap, fixture.lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := state.(interface {
+				AdmitWorkflowItems(context.Context, []string) (driver.WorkflowItemAdmission, error)
+				PrepareWorkflowItems(context.Context, string, any, pluginapi.Revision, []string, driver.WorkflowItemAdmission) (driver.CheckpointMutation, error)
+			})
+			ontology := service.NewOntology(nil)
+			writer := pipeline.New(fixture.store, fixture.lease, pipeline.WithOntology(ontology))
+			domain := service.New(fixture.store, fixture.lease, writer, service.WithOntology(ontology))
+			for _, race := range []string{"ordinary", "marker"} {
+				created, err := domain.Create(ctx, owner, service.CreateRequest{Type: "issue", Fields: map[string]any{"title": "Demotion source"}}, b21WriteMeta("prepare-demotion-"+race, "bead.create"))
+				if err != nil || len(created.Results) != 1 {
+					t.Fatalf("demotion source: %+v %v", created, err)
+				}
+				target := created.Results[0].Ref
+				generation, err := state.Revision(ctx, "workflow/state")
+				if err != nil {
+					t.Fatal(err)
+				}
+				admission, err := host.AdmitWorkflowItems(ctx, []string{"task"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, err := host.PrepareWorkflowItems(ctx, "workflow/state", map[string]any{"items": map[string]any{}}, generation, []string{"workflow:item/0123456789abcdef0123456789abcdef"}, admission)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, err := fixture.cap.LoadCheckpoint(ctx, m.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := "unrelated"
+				if race == "marker" {
+					id = scopemigration.MarkerID
+				}
+				edit, err := conformance.Seed(ctx, fixture.store, fixture.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Ref: ref(id), Kind: "migration", Op: model.OpCreate, Body: []byte("{}")}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: target}}}}
+				result, applyErr := writer.ApplyWorkflowMove(ctx, owner, cs, b21WriteMeta("demote-fence-"+race, "x.workflow.run.demote"), m, nil)
+				after, err := fixture.cap.LoadCheckpoint(ctx, m.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				metadata, err := fixture.store.Meta(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := fixture.store.Read(ctx, driver.View{Incarnation: metadata.Incarnation})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := r.Get(ctx, []model.Ref{target})
+				r.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if race == "ordinary" {
+					if applyErr != nil || len(rows) != 0 || after.Generation != before.Generation+1 || !bytes.Equal(after.Payload, m.Payload) || metadata.Head != result.Revision || metadata.Head == edit.Revision {
+						t.Fatalf("unrelated commit invalidated joint move: %+v %v", result, applyErr)
+					}
+				} else if !errors.Is(applyErr, driver.ErrCheckpointConflict) || len(rows) != 1 || after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) || metadata.Head != edit.Revision {
+					t.Fatalf("crossed marker changed source, namespace or head: %+v %v", result, applyErr)
+				}
 			}
 		})
 	}

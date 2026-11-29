@@ -29,6 +29,22 @@ path does not dispatch converter archives to the separate offline seam described
 below. Admin operations require a host-injected, method-and-digest-bound human-presence
 verifier and fail closed when that verifier is unavailable.
 
+After the projects-as-nodes migration, a native dump includes
+`allocator/node-identities.json`. Both native history modes bind the sorted
+ID reservations, current and retired slug intervals, and prefix counters to
+the manifest and aggregate digest. The complete reader checks the registry
+at the archived head and requires the immutable migration seal and its bound
+mapping at the same revision. Full dumps also retain the source versions,
+changesets and issuing allocation receipt digests. The producer checks those
+digests against the source's retained allocation receipts.
+
+The public restore manager refuses a marked head because publishing a new
+incarnation at revision one would discard that history. A full-history
+request returns the driver's existing `not-yet-supported` refusal. Publishing
+a migrated recovery with replayable receipts and verifying it after reopen
+is a slice 9 prerequisite. The streamed reverse reader accepts its existing
+source recovery profile. The offline converter has its own member registry.
+
 Native head images retain protected ontology source records alongside ordinary
 records. An ontology source must have kind `ontology`, an ID of `ontology` or
 `ontology/...`, and branch zero. Before opening a write transaction, restore

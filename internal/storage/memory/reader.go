@@ -536,3 +536,37 @@ func (r *reader) ChangesetByKey(ctx context.Context, principal, agent, method, k
 	}
 	return &entry.Changeset, nil
 }
+
+func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after model.Revision, visit func(string, driver.IdempotencyRecord) error) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	start, err := after.Uint64()
+	if err != nil {
+		return err
+	}
+	now := r.now()
+	for key, entry := range r.state.replays {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rev, err := entry.value.Commit.Revision.Uint64()
+		if err != nil {
+			return err
+		}
+		if rev <= start || rev > r.at || !now.Before(entry.at.Add(driver.IdempotencyWindow)) {
+			continue
+		}
+		copy, err := copyIdempotency(entry.value)
+		if err != nil {
+			return err
+		}
+		scope := driver.ReceiptScopeKey(key.principal, key.agent, key.method, key.key)
+		if err := visit(driver.ReceiptDigest(scope, copy.RequestHash, copy.AttemptID), copy); err != nil {
+			return err
+		}
+	}
+	return nil
+}

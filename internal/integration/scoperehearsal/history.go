@@ -15,9 +15,16 @@ import (
 
 const pageSize = 256
 
+type retainedSlug struct {
+	id, slug string
+	revision model.Revision
+}
+
 type retainedImage struct {
+	slugs   []retainedSlug
 	input   scopemigration.Input
 	records map[string]driver.Record
+	first   map[string]model.Revision
 	history string
 }
 
@@ -26,7 +33,7 @@ type retainedImage struct {
 // the same reader. Each historical Get is explicitly pinned to its revision.
 func capture(ctx context.Context, store driver.Store, head driver.Reader, floor model.Revision) (retainedImage, error) {
 	view := head.Snapshot()
-	out := retainedImage{records: make(map[string]driver.Record)}
+	out := retainedImage{records: make(map[string]driver.Record), first: make(map[string]model.Revision)}
 	if view.At == nil {
 		return out, fmt.Errorf("migration requires a revision-pinned reader")
 	}
@@ -194,13 +201,34 @@ func capture(ctx context.Context, store driver.Store, head driver.Reader, floor 
 			reserved[ref.ID] = true
 		}
 		var cursor *driver.Cursor
+		var previousSlug string
 		for {
 			page, err := head.Versions(ctx, ref, driver.PageReq{Cursor: cursor, Limit: pageSize})
 			if err != nil {
 				return out, err
 			}
 			for _, version := range page.Items {
+				if ref.IsID() {
+					first, ok := out.first[ref.ID]
+					cmp, err := version.Revision.Compare(first)
+					if err != nil {
+						return out, err
+					}
+					if !ok || cmp < 0 {
+						out.first[ref.ID] = version.Revision
+					}
+				}
 				if kinds[key] == "bead" {
+					// Even versions before the supported read floor can contain
+					// a former slug. Its spelling must remain unavailable forever.
+					slug, err := physicalSlug(version)
+					if err != nil {
+						return out, fmt.Errorf("read slug of %q at %s: %w", ref.ID, version.Revision, err)
+					}
+					if slug != previousSlug {
+						out.slugs = append(out.slugs, retainedSlug{ref.ID, slug, version.Revision})
+						previousSlug = slug
+					}
 					after, err := version.Revision.Compare(floor)
 					if err != nil {
 						return out, err

@@ -16,6 +16,7 @@ go_library(
         "errors.go",
         "hierarchy.go",
         "keys.go",
+        "name_registry.go",
         "read_work.go",
         "offline_restore.go",
         "offline_restore_accounting.go",

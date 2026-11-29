@@ -36,6 +36,9 @@ type Meta struct {
 	HistoryFloor  model.Revision
 }
 type View struct {
+	// StoreID is returned by an unqualified current source-plane snapshot.
+	// Ordinary reads continue to require an explicit Incarnation.
+	StoreID     StoreID `json:"-"`
 	Branch      model.Branch
 	At          *model.Revision
 	Incarnation string // required; must match Meta.Incarnation
@@ -402,6 +405,8 @@ const (
 )
 
 type ChangesetHeader struct {
+	ProviderAllocation *model.ProviderAllocation
+	Allocations        map[string]model.PrefixDecision
 	// AttemptID identifies an invocation, independently of request equivalence.
 	// It is private receipt metadata, never public changeset provenance.
 	AttemptID      string
@@ -1024,4 +1029,13 @@ type WriteTx interface {
 	// A completed transaction rejects further data operations with ErrTxClosed;
 	// Rollback and Close remain idempotent.
 	Rollback(context.Context) error
+}
+
+// NativeAllocationReceiptReader streams duplicate responses that are still
+// retained within G4's window, strictly after the given cutover and through
+// the reader's pinned revision. For each receipt pass its digest derived from
+// its physical G4 key, request hash and attempt independently of the embedded
+// changeset. Expiry does not remove allocation history.
+type NativeAllocationReceiptReader interface {
+	VisitRetainedAllocationReceipts(context.Context, model.Revision, func(string, IdempotencyRecord) error) error
 }

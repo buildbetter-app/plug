@@ -21,14 +21,14 @@ go_library(
     ],
     importpath = "github.com/buildbetter-app/plugs/plugins/workflow",
     visibility = ["//:__subpackages__"],
-    deps = ["//internal/core/dumpformat", "//internal/core/model", "//internal/storage/driver", "//pluginapi", "//sdk/go:sdk_go"],
+    deps = ["//internal/core/dumpformat", "//internal/core/model", "//internal/core/port", "//internal/storage/driver", "//pluginapi", "//sdk/go:sdk_go"],
 )
 
 go_test(
     name = "workflow_test",
     srcs = ["scope_inventory_test.go", "source_accounting_test.go", "source_reverse_size_test.go", "workflow_test.go"],
     embed = [":workflow"],
-    deps = ["//internal/core/dumpformat", "//internal/core/model", "//internal/storage/driver", "//pluginapi"],
+    deps = ["//internal/core/dumpformat", "//internal/core/model", "//internal/core/port", "//internal/storage/driver", "//pluginapi"],
 )
 
 filegroup(

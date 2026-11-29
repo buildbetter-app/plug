@@ -32,14 +32,17 @@ type Outcome struct {
 }
 
 type binding struct {
-	desc    wire.MethodDesc
-	handler Handler
+	desc                wire.MethodDesc
+	handler             Handler
+	ordinaryNodeWriter  bool
+	heartbeatNodeWriter bool
 }
 
 type Registry struct {
-	mu       sync.RWMutex
-	catalog  *wire.Catalog
-	bindings map[string]binding
+	mu             sync.RWMutex
+	catalog        *wire.Catalog
+	nodeReferences NodeReferenceService
+	bindings       map[string]binding
 }
 
 func NewRegistry() (*Registry, error) {
@@ -54,6 +57,25 @@ func NewRegistry() (*Registry, error) {
 // inventory method is unsupported and never appears in runtime discovery.
 // Register all handlers before New; New snapshots the registry.
 func (r *Registry) Register(name string, handler Handler) error {
+	return r.register(name, handler, false, false)
+}
+
+// RegisterOrdinaryWriter binds a named handler whose only publication route
+// is the scoped Writer. This permits its exact receipt to serve a retired slug.
+func (r *Registry) RegisterOrdinaryWriter(name string, handler Handler) error {
+	if !ordinaryNodeWrite(name) {
+		return fmt.Errorf("method has no ordinary node Writer: %s", name)
+	}
+	return r.register(name, handler, true, false)
+}
+
+// RegisterHeartbeatWriter binds the checkpoint owner that enforces
+// replay-only admission for a retired heartbeat address.
+func (r *Registry) RegisterHeartbeatWriter(handler Handler) error {
+	return r.register("bead.heartbeat", handler, false, true)
+}
+
+func (r *Registry) register(name string, handler Handler, ordinaryWriter, heartbeatWriter bool) error {
 	d, ok := r.catalog.Descriptor(name)
 	if !ok {
 		return fmt.Errorf("method outside bounded inventory: %s", name)
@@ -72,7 +94,7 @@ func (r *Registry) Register(name string, handler Handler) error {
 	if _, exists := r.bindings[name]; exists {
 		return fmt.Errorf("duplicate handler: %s", name)
 	}
-	r.bindings[name] = binding{d, handler}
+	r.bindings[name] = binding{desc: d, handler: handler, ordinaryNodeWriter: ordinaryWriter, heartbeatNodeWriter: heartbeatWriter}
 	return nil
 }
 
@@ -93,7 +115,7 @@ func (r *Registry) Catalog() *wire.Catalog { return r.catalog }
 func (r *Registry) snapshot() *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	copy := &Registry{catalog: r.catalog, bindings: map[string]binding{}}
+	copy := &Registry{catalog: r.catalog, nodeReferences: r.nodeReferences, bindings: map[string]binding{}}
 	for n, b := range r.bindings {
 		copy.bindings[n] = b
 	}

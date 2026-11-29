@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 func TestBoundedCatalogParity(t *testing.T) {
@@ -198,5 +200,28 @@ func TestStrictParameters(t *testing.T) {
 				t.Fatalf("valid=%v: %v", tc.valid, err)
 			}
 		})
+	}
+}
+
+func TestMarkedInputPreservesOpaqueJSONBytes(t *testing.T) {
+	c, err := NodeCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := c.Descriptor("tx.apply")
+	raw := []byte("{ \"changeSet\" : {\"ops\" : [\n" +
+		`{"kind":"patch", "fields" : {"z":1.20e3, "a":"\u0061","ref":{"slug":"literal"}}, "target" : {"slug" : "public"}}` + "\n]}}")
+	if err := c.ValidateParams(d, raw); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.LowerNodeInputs(d, raw, func(ref string, scalar bool) (model.Ref, error) {
+		if ref != "public" || scalar {
+			t.Fatal("resolved opaque value", ref)
+		}
+		return model.RefByID("node-1", model.Natural64(0)), nil
+	})
+	want := bytes.Replace(raw, []byte(`{"slug" : "public"}`), []byte(`{"id":"node-1"}`), 1)
+	if err != nil || !bytes.Equal(want, got) {
+		t.Fatalf("got %s, want %s, error %v", got, want, err)
 	}
 }

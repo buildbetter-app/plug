@@ -90,3 +90,9 @@ func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
 	defer s.Close()
 	sourceactivation.EdgeProperties(t, s, sourceLease(t, s))
 }
+
+func TestNodeNamesUniqueAcrossHistoryAndReopen(t *testing.T) {
+	s := New()
+	defer s.Close()
+	sourceactivation.NodeNames(t, s, sourceLease(t, s))
+}

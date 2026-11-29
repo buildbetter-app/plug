@@ -170,6 +170,9 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 }
 
 func validateNativeHeadManifest(m Manifest) error {
+	if _, marked := m.Files[NativeIdentityMember]; marked {
+		return fmt.Errorf("streamed reverse head cannot preserve the node identity registry")
+	}
 	if m.Format != Format || m.Schema != 1 || m.Scope != "plug-native-store" || m.History != "head" ||
 		m.NativeStoreID == "" || m.NativeHead == "" || m.NativeIncarnation == "" || m.NativeDigest == "" ||
 		m.RecordCount < 0 || m.VersionCount != 0 || m.ChangesetCount != 0 ||

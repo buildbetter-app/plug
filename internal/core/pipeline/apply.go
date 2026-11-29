@@ -120,6 +120,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 		w.observeOutcome(result)
 		w.observePhaseResult(PhaseApply, time.Since(started), result)
 	}()
+	if _, retired := port.WorkflowNodeReplay(ctx); retired != nil {
+		return port.WriteOutcome{}, retired
+	}
 	if meta.Method == "bead.release" && release == nil {
 		return port.WriteOutcome{}, failure("invalid_params", "bead.release requires the protected claim release entry point")
 	}
@@ -272,6 +275,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 			w.observePhaseSince(preCtx, PhaseAudit, phaseStarted, err)
 		}
 		if err == nil && meta.DryRun {
+			if err := p.previewIdentityClaims(preCtx); err != nil {
+				return port.WriteOutcome{}, err
+			}
 			if p.audit != nil {
 				n, e := reader.Snapshot().At.Uint64()
 				if e != nil || n == math.MaxUint64 {
@@ -284,7 +290,7 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 			phaseStarted = time.Now()
 			commit, err := p.response(*reader.Snapshot().At, meta)
 			w.observePhaseSince(preCtx, PhaseResponse, phaseStarted, err)
-			commit.WouldCommit = err == nil && len(p.changed) > 0
+			commit.WouldCommit = err == nil && (len(p.changed) > 0 || len(p.allocations) > 0)
 			return port.WriteOutcome{Commit: commit}, err
 		}
 		var commit model.Commit
@@ -394,6 +400,9 @@ func (w *Writer) replay(ctx context.Context, reader driver.Reader, principal str
 	if err != nil {
 		return model.Commit{}, false, err
 	}
+	if err := checkNodeReplayReceipt(ctx, reader, entry, principal, meta); err != nil {
+		return model.Commit{}, true, err
+	}
 	if entry == nil {
 		return model.Commit{}, false, nil
 	}
@@ -402,6 +411,21 @@ func (w *Writer) replay(ctx context.Context, reader driver.Reader, principal str
 	}
 	result, err := w.replayEntry(ctx, reader, entry, principal, by, cs, meta, hash)
 	return result, true, replayOutcomeError(err)
+}
+
+// checkNodeReplayReceipt fences admission and each pending-response reload.
+func checkNodeReplayReceipt(ctx context.Context, reader driver.Reader, entry *driver.IdempotencyRecord, principal string, meta model.WriteMeta) error {
+	receipt, refusal, restricted := port.NodeWriteReplay(ctx)
+	if !restricted {
+		return nil
+	}
+	if reader.Snapshot().Incarnation != receipt.Incarnation {
+		return failure("incarnation_changed", "node write receipt belongs to a former incarnation")
+	}
+	if entry == nil || receipt.Principal != principal || receipt.Agent != meta.AgentLabel || receipt.Method != meta.Method || receipt.Key != meta.IdempotencyKey || entry.RequestHash != receipt.RequestHash || entry.Commit.Revision != receipt.Revision || entry.AttemptID != receipt.AttemptID {
+		return refusal
+	}
+	return nil
 }
 
 func (w *Writer) replayEntry(ctx context.Context, reader driver.Reader, entry *driver.IdempotencyRecord, principal string, by model.PrincipalRef, cs model.ChangeSet, meta model.WriteMeta, hash string) (model.Commit, error) {
@@ -432,7 +456,17 @@ func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry 
 				kind = selected
 			}
 		}
-		p.Changes = append(p.Changes, port.Change{Resource: model.ResourceRef{Kind: kind, Ref: result.Ref}, Op: cs.Ops[i], After: result.Record, SetBy: result.SetBy})
+		op := cs.Ops[i]
+		if result.PrefixDecision != nil {
+			if op.Create == nil {
+				return model.Commit{}, failure("internal_error", "recorded create does not match request")
+			}
+			d := *result.PrefixDecision
+			create := *op.Create
+			create.PrefixDecision = &d
+			op.Create = &create
+		}
+		p.Changes = append(p.Changes, port.Change{Resource: model.ResourceRef{Kind: kind, Ref: result.Ref}, Op: op, After: result.Record, SetBy: result.SetBy})
 		if memoryMethod(meta.Method) {
 			guards, err := memoryReplayGuards(ctx, snapshot, result.Ref, meta.Method)
 			if err != nil {
@@ -442,6 +476,9 @@ func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry 
 		}
 	}
 	if err := w.authorize(ctx, port.AuthorizeReplay, p, snapshot); err != nil {
+		return model.Commit{}, err
+	}
+	if err := w.checkCreationReplay(ctx, reader, entry, cs, meta); err != nil {
 		return model.Commit{}, err
 	}
 	return clone(entry.Commit)
@@ -490,6 +527,9 @@ func (p *prepared) response(revision model.Revision, meta model.WriteMeta) (mode
 		}
 		pending := p.writes[ref.ID]
 		result := model.OpResult{Ref: ref, Revision: revision, SetBy: cloneMap(pending.setBy), Replaced: pending.replaced}
+		if p.proposal.Changes[i].Op.Kind == model.OpCreate {
+			result.PrefixDecision = pending.prefixDecision
+		}
 		if !p.changed[ref.ID] {
 			result.Revision = pending.revision
 		}
@@ -509,6 +549,40 @@ func (p *prepared) response(revision model.Revision, meta model.WriteMeta) (mode
 	return clone(commit)
 }
 
+// Dry runs use the same final namespace as publication. Each acquired
+// spelling must be free in the pinned store and unique within the request.
+func (p *prepared) previewIdentityClaims(ctx context.Context) error {
+	claims := map[string]bool{}
+	for id, pending := range p.writes {
+		old, next, create, changed := pending.identityTransition()
+		if !changed {
+			continue
+		}
+		reader, ok := p.snapshot.reader.(driver.NameRegistryReader)
+		if !ok {
+			return driver.ErrUnsupported
+		}
+		var proposed []string
+		if create {
+			proposed = append(proposed, id)
+		}
+		if next != "" && next != old {
+			proposed = append(proposed, next)
+		}
+		for _, name := range proposed {
+			prior, err := reader.NameReservation(ctx, name)
+			if err != nil {
+				return err
+			}
+			if claims[name] || prior.Kind != driver.NameFree {
+				return failure("write_conflict", "node identity is already reserved")
+			}
+			claims[name] = true
+		}
+	}
+	return nil
+}
+
 func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRef, meta model.WriteMeta, principal, hash, attemptID string, terminalProbe port.ClaimNextReadyProbe) (model.Commit, error) {
 	sentinels := p.sentinels()
 	writes := map[string]*pending{}
@@ -524,7 +598,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		// Receipt-only no-ops consume no previews. In an ordinary commit,
 		// include transient creates too: deleting a preview later in the
 		// batch removes its final row, not its consumed number.
-		if len(writes) == 0 || (pending.allocatorPrefix == "" && pending.allocatorChild == "") {
+		if (len(writes) == 0 && len(p.allocations) == 0) || (pending.allocatorPrefix == "" && pending.allocatorChild == "") {
 			continue
 		}
 		ref := pending.ref
@@ -556,7 +630,32 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if (p.graphValidated || p.graphPreserved) && len(writes) != 0 {
 		allocatorKeys = append(allocatorKeys, GraphValidityLockKey())
 	}
+	allocatorKeys = append(allocatorKeys, p.counterLocks()...)
 	allocatorKeys = append(allocatorKeys, p.readySort.locks()...)
+	var identityIDs []string
+	for id, pending := range p.writes {
+		old, next, _, changed := pending.identityTransition()
+		if changed {
+			identityIDs = append(identityIDs, id)
+			allocatorKeys = append(allocatorKeys, driver.NodeIdentityLocks(id, old, next)...)
+		}
+	}
+	move, _ := ctx.Value(checkpointMutationKey{}).(driver.CheckpointMutation)
+	for _, marker := range []*driver.RecordRevisionExpectation{move.AllocationMarker, move.AllocationOntology} {
+		if marker == nil {
+			continue
+		}
+		// A tracked observation joins the complete shared lock set. check(states)
+		// below fences this exact revision until the checkpoint and graph commit.
+		observed, err := p.snapshot.observe(ctx, []driver.LockKey{marker.LockKey()})
+		if err != nil {
+			return model.Commit{}, err
+		}
+		if err := marker.Check(observed[0]); err != nil {
+			return model.Commit{}, err
+		}
+	}
+	allocatorKeys = append(allocatorKeys, driver.ProviderIdentityLocks(move.ProviderIDs)...)
 	locks, err := p.snapshot.locks(writes, sentinels, allocatorKeys...)
 	if err != nil {
 		return model.Commit{}, err
@@ -628,6 +727,13 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if err != nil {
 		return model.Commit{}, err
 	}
+	providerAllocation, err := driver.StageProviderIdentities(ctx, tx, move, head)
+	if err != nil {
+		return model.Commit{}, err
+	}
+	if len(p.allocations) != 0 && head != p.proposal.BaseRevision {
+		return model.Commit{}, errStale
+	}
 	if p.source != nil && head.String() != p.source.Head.Head.String() {
 		return model.Commit{}, errStale
 	}
@@ -679,6 +785,15 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, port.ErrClaimNextReady
 		}
 	}
+	sort.Strings(identityIDs)
+	for _, id := range identityIDs {
+		old, next, create, changed := p.writes[id].identityTransition()
+		if changed {
+			if err := driver.StageNodeIdentity(ctx, tx, id, old, next, create); err != nil {
+				return model.Commit{}, err
+			}
+		}
+	}
 	if len(allocatorPrefixes) > 0 || len(parentCounters) > 0 {
 		allocator, supportsProfiles := tx.(driver.AllocatorContinuation)
 		parentAllocator, supportsParents := tx.(driver.ParentCounterContinuation)
@@ -726,7 +841,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	// semantics. claimNext's terminal null is different: the contract gives
 	// it a durable H+1 receipt, with no graph changes, so it continues through
 	// the ordinary changeset commit path below.
-	if len(writes) == 0 && meta.Method != "bead.claimNext" {
+	if len(writes) == 0 && len(p.allocations) == 0 && providerAllocation == nil && meta.Method != "bead.claimNext" {
 		noop, ok := tx.(driver.NoopCommitter)
 		if !ok {
 			return model.Commit{}, driver.ErrUnsupported
@@ -749,6 +864,15 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		return model.Commit{}, failure("write_conflict", "driver revision space is exhausted")
 	}
 	revision := model.Natural64(n + 1)
+	for _, pending := range writes {
+		if !pending.deleted && pending.doc.Name != "" {
+			stamp := w.cfg.now().UTC()
+			pending.doc.Revision, pending.doc.UpdatedAt = revision, &stamp
+		}
+	}
+	if err := p.publishCounters(ctx, tx); err != nil {
+		return model.Commit{}, err
+	}
 	commit, err := p.response(revision, meta)
 	if err != nil {
 		return model.Commit{}, err
@@ -796,7 +920,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, err
 		}
 	}
-	entry, err := tx.Commit(ctx, driver.ChangesetHeader{AttemptID: attemptID, Incarnation: p.snapshot.Snapshot().Incarnation, Kind: kind, Time: w.cfg.now().UTC(), Principal: by, Chain: chain, IdempotencyKey: meta.IdempotencyKey, Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: hash, Response: commit, ResponsePending: len(p.changed) != 0 && len(w.cfg.posts) > 0, Mutators: p.mutators, Changes: changes, Events: events, LockKeys: keys})
+	entry, err := tx.Commit(ctx, driver.ChangesetHeader{AttemptID: attemptID, Incarnation: p.snapshot.Snapshot().Incarnation, Kind: kind, Time: w.cfg.now().UTC(), Principal: by, Chain: chain, IdempotencyKey: meta.IdempotencyKey, Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: hash, Response: commit, ResponsePending: len(p.changed) != 0 && len(w.cfg.posts) > 0, ProviderAllocation: providerAllocation, Allocations: p.allocations, Mutators: p.mutators, Changes: changes, Events: events, LockKeys: keys})
 	if err != nil {
 		if unknown, ok := driver.Indeterminate(err); ok {
 			return model.Commit{}, unknown

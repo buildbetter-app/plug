@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -35,6 +37,28 @@ type CycleSnapshot struct {
 func (p *Provider) ReadCycleSnapshot(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (CycleSnapshot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	image, err := p.readPinnedImage(ctx)
+	if err != nil {
+		return CycleSnapshot{}, err
+	}
+	result, err := p.cycleGraph(ctx, image.state, by, meta)
+	if err != nil {
+		return CycleSnapshot{}, err
+	}
+	result.Head, result.Namespace, result.Revision = image.head, image.namespace, image.revision
+	return result, nil
+}
+
+type pinnedWorkflowImage struct {
+	state     persisted
+	head      driver.CoreSnapshotExpectation
+	namespace driver.CheckpointExpectation
+	revision  pluginapi.Revision
+}
+
+// readPinnedImage reads the host's joint core/checkpoint snapshot under p.mu.
+// The source adapter verifies the installed import binding and origin.
+func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, error) {
 	var logical json.RawMessage
 	var revision pluginapi.Revision
 	var head driver.CoreSnapshotExpectation
@@ -49,16 +73,16 @@ func (p *Provider) ReadCycleSnapshot(ctx context.Context, by model.PrincipalRef,
 	}); ok && p.source != nil {
 		logical, revision, head, namespace, err = snapshot.ReadSourceRuntimeCheckpoint(ctx)
 	} else {
-		return CycleSnapshot{}, driver.ErrUnsupported
+		return pinnedWorkflowImage{}, driver.ErrUnsupported
 	}
 	if err != nil {
-		return CycleSnapshot{}, err
+		return pinnedWorkflowImage{}, err
 	}
 	if head.StoreID == "" || head.Incarnation == "" || namespace.StoreID != head.StoreID || namespace.Incarnation != head.Incarnation || driver.ValidateCheckpointKey(namespace.Key) != nil {
-		return CycleSnapshot{}, driver.ErrCheckpointConflict
+		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
 	if p.source == nil && namespace.Key != "plugin/"+p.plugin+"/"+p.instance+"/durable" {
-		return CycleSnapshot{}, driver.ErrCheckpointConflict
+		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
 	var value persisted
 	if len(logical) != 0 {
@@ -66,27 +90,57 @@ func (p *Provider) ReadCycleSnapshot(ctx context.Context, by model.PrincipalRef,
 		decoder.UseNumber()
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(value.decodeTarget()); err != nil {
-			return CycleSnapshot{}, err
+			return pinnedWorkflowImage{}, err
 		}
 		if err := decoder.Decode(new(any)); err != io.EOF {
-			return CycleSnapshot{}, fail("internal_error", "workflow cycle image has trailing data")
+			return pinnedWorkflowImage{}, fail("internal_error", "workflow image has trailing data")
 		}
 		if value.Items == nil || value.Runs == nil || value.Receipts == nil {
-			return CycleSnapshot{}, fail("internal_error", "workflow cycle image is incomplete")
+			return pinnedWorkflowImage{}, fail("internal_error", "workflow image is incomplete")
 		}
 	}
 	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema || namespace.Key != p.source.Provider.Namespace) {
-		return CycleSnapshot{}, driver.ErrCheckpointConflict
+		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
 	if err := validateCheckpointEdges(ctx, value.Items, p.edgeValidator()); err != nil {
-		return CycleSnapshot{}, err
+		return pinnedWorkflowImage{}, err
 	}
-	result, err := p.cycleGraph(ctx, value, by, meta)
+	return pinnedWorkflowImage{state: value, head: head, namespace: namespace, revision: revision}, nil
+}
+
+// ActiveItemLookup performs read-only membership and owner checks on the same
+// provider generation for every reference in a request.
+type ActiveItemLookup func(context.Context, model.PrincipalRef, model.Ref, model.WriteMeta) error
+
+func (p *Provider) ReadActiveItemLookupAt(ctx context.Context, expected driver.CoreSnapshotExpectation) (ActiveItemLookup, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	image, err := p.readPinnedImage(ctx)
 	if err != nil {
-		return CycleSnapshot{}, err
+		return nil, err
 	}
-	result.Head, result.Namespace, result.Revision = head, namespace, revision
-	return result, nil
+	if image.head != expected || p.incarnation != expected.Incarnation {
+		return nil, driver.ErrCheckpointConflict
+	}
+	// The request only retains the member maps. It does not need the potentially
+	// large import provenance, operation receipts or cycle topology.
+	items, runs := image.state.Items, image.state.Runs
+	return func(ctx context.Context, by model.PrincipalRef, ref model.Ref, meta model.WriteMeta) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item, ok := items[ref.ID]
+		if !ok || !ref.IsID() || !ref.Branch.IsZero() || p.authorized(item, by, meta) != nil {
+			return fail("not_found", "node was not found")
+		}
+		run, ok := runs[item.RunID]
+		if !ok || item.ID != ref.ID || !workflowTarget(ref) || item.Project == "" || item.Owner.Project != item.Project ||
+			run.ID != item.RunID || !strings.HasPrefix(run.ID, "workflow:run/") || run.State != "active" ||
+			run.Project != item.Project || run.Owner != item.Owner || item.Owner.Principal == "" || !slices.Contains(run.ItemIDs, ref.ID) {
+			return fail("internal_error", "inconsistent workflow item membership")
+		}
+		return nil
+	}, nil
 }
 
 // StagedCycleGraph reads only the caller's detached ordered-operation image.

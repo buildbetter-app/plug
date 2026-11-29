@@ -99,10 +99,16 @@ func NewCoverageBuilder(store driver.Store, admission SourceAdmission) pipeline.
 			if len(problems) != 0 {
 				return nil, driver.ErrUnsupported
 			}
-			sources, targets, sealed, err = scopemigration.ReadPinnedOverlayInputs(ctx, store, inv, current, provider)
+			catalog, err := scopemigration.ReadPinnedOverlayCatalog(ctx, store, inv, current, provider)
 			if err != nil {
 				return nil, err
 			}
+			if catalog.Identity {
+				if err := snap.ValidateTitleAliases(); err != nil {
+					return nil, failure("invalid_params", err.Error())
+				}
+			}
+			sources, targets, sealed = catalog.Members, catalog.Targets, catalog.OriginalTargets
 		}
 		graph, err := scopeprojection.CollectWithBindings(snap, records, provider, sources, targets)
 		if err != nil {

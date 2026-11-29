@@ -64,6 +64,9 @@ func (s *workflowCheckpointAdapter) Persistent() bool { return s.persistent }
 // expectation over the COMPLETE snapshot, not two unrelated reads. The guard
 // transaction has no key, receipt, mutation, checkpoint stage or head advance.
 func (s *workflowCheckpointAdapter) ReadSourcePlaneSnapshot(ctx context.Context, view View, keys []string) (SourcePlaneSnapshot, error) {
+	if view.Incarnation == "" && view.At == nil && view.Branch.IsZero() {
+		return CurrentSourcePlaneSnapshot(ctx, s, keys)
+	}
 	if len(keys) > SourcePlaneMaxListEntries {
 		return nil, ErrUnsupported
 	}
@@ -229,3 +232,36 @@ func (r *checkedSourcePlaneSnapshot) Close() error {
 }
 
 var _ WorkflowCheckpointStore = (*workflowCheckpointAdapter)(nil)
+
+// CurrentSourcePlaneSnapshot serves an unqualified current joint observation.
+// Bind the explicit read to an incarnation before opening the snapshot. A
+// restore racing that read refuses normally. The returned head comes from the
+// actual pinned snapshot, which may be later than the metadata lookup.
+func CurrentSourcePlaneSnapshot(ctx context.Context, store interface {
+	Meta(context.Context) (Meta, error)
+	SourcePlaneSnapshotStore
+}, keys []string) (SourcePlaneSnapshot, error) {
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if meta.StoreID == "" || meta.Incarnation == "" {
+		return nil, ErrUnsupported
+	}
+	r, err := store.ReadSourcePlaneSnapshot(ctx, View{Incarnation: meta.Incarnation}, keys)
+	if err != nil {
+		return nil, err
+	}
+	return currentSourcePlaneSnapshot{SourcePlaneSnapshot: r, id: meta.StoreID}, nil
+}
+
+type currentSourcePlaneSnapshot struct {
+	SourcePlaneSnapshot
+	id StoreID
+}
+
+func (r currentSourcePlaneSnapshot) Snapshot() View {
+	v := r.SourcePlaneSnapshot.Snapshot()
+	v.StoreID = r.id
+	return v
+}

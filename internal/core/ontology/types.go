@@ -68,10 +68,20 @@ const (
 	Permission       GuardKind = "permission"
 )
 
+// Allocator declares the one store-wide policy. The host supplies the implementation
+// of a trusted prefix resolver; an ontology cannot install executable code.
+type Allocator struct {
+	DefaultPrefix  *string `json:"default_prefix"`
+	IDShape        string  `json:"id_shape"`
+	IDMinLength    int     `json:"id_min_length"`
+	PrefixResolver string  `json:"prefix_resolver"`
+}
+
 // Document definitions are replaced whole by key, never recursively merged.
 // Fixed v1 templates, priorities, dependencies and role policy are intentionally
 // absent: Decode refuses attempts to configure those kernel-owned definitions.
 type Document struct {
+	Allocator *Allocator          `json:"allocator,omitempty"`
 	Statuses  map[string]Status   `json:"statuses,omitempty"`
 	Workflows map[string]Workflow `json:"workflows,omitempty"`
 	Types     map[string]Type     `json:"types,omitempty"`
@@ -421,6 +431,9 @@ func (s Snapshot) atRevision(observed model.Revision, marker *model.Revision, re
 
 func unmarkedSourceProblems(doc Document, path string) []Problem {
 	var problems []Problem
+	if doc.Allocator != nil {
+		problems = append(problems, Problem{Code: "invalid_params", Path: path + ".allocator", Message: "declaring an allocator requires a published migration revision"})
+	}
 	if HasDeclaredBehavior(doc) {
 		problems = append(problems, Problem{Code: "invalid_params", Path: path, Message: "declared ordering and field comparisons require a published migration revision"})
 	}
@@ -435,6 +448,42 @@ func unmarkedSourceProblems(doc Document, path string) []Problem {
 		}
 	}
 	return problems
+}
+
+// UniformFieldOwner returns an owner only when every effective definition agrees.
+// An undeclared field contributes no owner.
+func (s Snapshot) UniformFieldOwner(typ, field string) (string, bool) {
+	owner := s.base.document.Types[typ].Fields[field].Owner
+	for _, overlay := range s.projects {
+		if overlay.document.Types[typ].Fields[field].Owner != owner {
+			return "", false
+		}
+	}
+	return owner, true
+}
+
+// ValidateTitleAliases checks the schema used to publish or edit an identity
+// catalog. A field-contract revision alone does not turn historical titles
+// into aliases. Check even unpopulated types in each effective overlay.
+func (s Snapshot) ValidateTitleAliases() error {
+	check := func(path string, effective Effective) error {
+		for _, name := range keys(effective.document.Types) {
+			field, ok := effective.document.Types[name].Fields["title"]
+			if ok && field.Type != "string" {
+				return fmt.Errorf("%s.types.%s.fields.title: the core name alias requires a string", path, name)
+			}
+		}
+		return nil
+	}
+	if err := check("base", s.base); err != nil {
+		return err
+	}
+	for _, project := range keys(s.projects) {
+		if err := check("projects."+project, s.projects[project]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // MigrationRevision is empty for sources written before the cutover.

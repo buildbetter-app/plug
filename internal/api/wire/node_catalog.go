@@ -1,0 +1,225 @@
+package wire
+
+import (
+	"encoding/json"
+	"slices"
+	"sync"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+)
+
+// NodeCatalog overlays only the public request and result shapes enabled by a
+// verified migration epoch. In particular, Ref in stored changesets, cursor
+// bindings and result schemas continues to describe immutable references.
+func NodeCatalog() (*Catalog, error) { return cachedNodeCatalog() }
+
+var cachedNodeCatalog = sync.OnceValues(newNodeCatalog)
+
+type schemaObject = map[string]any
+
+const schemaPrefix = "#/components/schemas/"
+
+func component(name string) schemaObject { return schemaObject{"$ref": schemaPrefix + name} }
+
+func schemaBytes(s any) json.RawMessage {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		panic(err) // all schema values originate in JSON or built-in literals
+	}
+	return raw
+}
+
+func copySchema(s any) schemaObject {
+	value, err := DecodeJSON(schemaBytes(s))
+	if err != nil {
+		panic(err)
+	}
+	return value.(schemaObject)
+}
+
+func properties(schema any) schemaObject {
+	return schema.(schemaObject)["properties"].(schemaObject)
+}
+
+func requiredObject(props schemaObject, required ...string) schemaObject {
+	names := make([]any, len(required))
+	for i, name := range required {
+		names[i] = name
+	}
+	return schemaObject{"type": "object", "properties": props, "required": names, "additionalProperties": false}
+}
+
+func newNodeCatalog() (*Catalog, error) {
+	c, err := DefaultCatalog()
+	if err != nil {
+		return nil, err
+	}
+	components := c.root["components"].(schemaObject)
+	schemas := components["schemas"].(schemaObject)
+	text := schemaObject{"type": "string", "minLength": json.Number("1")}
+	slug := schemaObject{"type": "string", "pattern": model.SlugPattern}
+	nullableSlug := schemaObject{"oneOf": []any{slug, schemaObject{"type": "null"}}}
+	idArm := requiredObject(schemaObject{"id": text}, "id")
+	slugArm := requiredObject(schemaObject{"slug": slug}, "slug")
+	schemas["NodeRef"] = schemaObject{"oneOf": []any{idArm, slugArm}}
+	schemas["NodeWriteAddress"] = schemaObject{"oneOf": []any{component("NodeRef"), text}}
+	// Existing transaction-local keys and explicit branch-qualified immutable
+	// addresses retain their meaning. Scalars use the durable ID/slug registry.
+	schemas["TransactionNodeRef"] = schemaObject{"oneOf": []any{component("Ref"), slugArm, text}}
+	for _, name := range []string{"NodeIDInput", "NodeResourceInput"} {
+		schemas[name] = schemaObject{"oneOf": []any{schemaObject{"type": "string"}, component("NodeRef")}}
+	}
+	// These input-specific copies prevent accepted slug arms from appearing
+	// in saved view results, history records or operation result references.
+	for _, name := range []string{"ExpectRevision", "ExpectFieldHash", "Expect", "ChangeSet", "CreateOp", "PatchOp", "ReparentOp", "CloseOp", "LinkOp", "AttachOp", "CommentOp", "DeleteOp", "SetMetaOp", "WorkflowChecklistItem", "WorkflowRelationSpec", "Filter", "ViewDefinition"} {
+		schemas["Input"+name] = copySchema(schemas[name])
+	}
+	for name, members := range map[string][]string{
+		"CreateOp": {"parent"}, "PatchOp": {"target"}, "CloseOp": {"target"}, "ReparentOp": {"target", "parent"},
+		"LinkOp": {"from", "to"}, "AttachOp": {"target"}, "CommentOp": {"target"}, "DeleteOp": {"target"}, "SetMetaOp": {"target"},
+		"ExpectRevision": {"ref"}, "ExpectFieldHash": {"ref"},
+	} {
+		for _, member := range members {
+			properties(schemas["Input"+name])[member] = component("TransactionNodeRef")
+		}
+	}
+	for _, name := range []string{"CreateOp", "PatchOp"} {
+		op := schemas["Input"+name].(schemaObject)
+		props := properties(op)
+		props["name"], props["slug"] = text, nullableSlug
+		op["required"] = slices.DeleteFunc(op["required"].([]any), func(v any) bool { return v == "fields" })
+	}
+	ops := properties(schemas["InputChangeSet"])["ops"].(schemaObject)["items"].(schemaObject)["oneOf"].([]any)
+	for i, op := range ops {
+		name := op.(schemaObject)["$ref"].(string)[len(schemaPrefix):]
+		ops[i] = component("Input" + name)
+	}
+	for _, name := range []string{"InputCloseOp", "InputChangeSet"} {
+		properties(schemas[name])["expect"].(schemaObject)["items"] = component("InputExpect")
+	}
+	schemas["InputExpect"].(schemaObject)["oneOf"] = []any{component("InputExpectRevision"), component("InputExpectFieldHash")}
+	properties(schemas["InputWorkflowChecklistItem"])["parent"] = component("NodeRef")
+	properties(schemas["InputWorkflowChecklistItem"])["links"].(schemaObject)["items"] = component("InputWorkflowRelationSpec")
+	properties(schemas["InputWorkflowRelationSpec"])["to"] = component("NodeRef")
+	properties(schemas["InputFilter"])["parent"] = component("NodeIDInput")
+	properties(schemas["InputFilter"])["resources"].(schemaObject)["items"] = component("NodeIDInput")
+	schemas["InputEventFilter"] = copySchema(schemas["InputFilter"])
+	properties(schemas["InputEventFilter"])["resources"].(schemaObject)["items"] = component("NodeResourceInput")
+	properties(schemas["InputViewDefinition"])["filter"] = component("InputFilter")
+	properties(schemas["Bead"])["name"], properties(schemas["Bead"])["slug"] = text, nullableSlug
+	addAllocationSchemas(schemas)
+
+	const errRef = "#/components/errors/SlugRetired"
+	c.addRetiredSlugError(components, schemas, text)
+	c.nodeInputs = map[string]*nodeInputPath{}
+	for name, method := range c.methods {
+		path := new(nodeInputPath)
+		for i, param := range method.Params {
+			schema, err := DecodeJSON(param.Schema)
+			if err != nil {
+				return nil, err
+			}
+			ref := schema.(schemaObject)["$ref"]
+			var replacement any
+			switch {
+			case ref == schemaPrefix+"Ref":
+				replacement = component("NodeRef")
+				if HasNodeWriteAddress(name) {
+					replacement = component("NodeWriteAddress")
+				}
+			case ref == schemaPrefix+"ChangeSet":
+				replacement = component("InputChangeSet")
+			case ref == schemaPrefix+"Filter":
+				if name == "event.list" || name == "event.subscribe" {
+					replacement = component("InputEventFilter")
+				} else {
+					replacement = component("InputFilter")
+				}
+			case ref == schemaPrefix+"ViewDefinition":
+				replacement = component("InputViewDefinition")
+			case name == "x.workflow.invoke" && param.Name == "checklist":
+				schema.(schemaObject)["items"] = component("InputWorkflowChecklistItem")
+				replacement = schema
+			case param.Name == "expect" && HasNodeWriteAddress(name):
+				schema.(schemaObject)["items"] = component("InputExpect")
+				replacement = schema
+			case name == "view.explain" && param.Name == "itemId":
+				replacement = component("NodeIDInput")
+			case name == "presence.set" && param.Name == "focus":
+				replacement = component("NodeResourceInput")
+			case name == "presence.set" && param.Name == "workingOn":
+				schema.(schemaObject)["items"] = component("NodeResourceInput")
+				replacement = schema
+			}
+			if replacement != nil {
+				method.Params[i].Schema = schemaBytes(replacement)
+				if err := c.collectNodeInputs(path.member(param.Name), replacement, 0); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if name == "bead.create" || name == "bead.update" {
+			for i, p := range method.Params {
+				if p.Name == "fields" {
+					method.Params[i].Required = false
+				}
+			}
+			method.Params = append(method.Params, Param{Name: "name", Schema: schemaBytes(text)}, Param{Name: "slug", Schema: schemaBytes(nullableSlug)})
+		}
+		if len(path.members) > 0 {
+			c.nodeInputs[name] = path
+			method.Errors = append(method.Errors, errRef)
+		}
+		c.methods[name] = method
+	}
+	resolve := MethodDesc{Name: "node.resolve", Effect: "read", Idempotency: "none", Permission: "read", Stability: "v1", Params: []Param{
+		{Name: "value", Required: true, Schema: schemaBytes(text)}, {Name: "asOf", Schema: schemaBytes(component("AsOfSelector"))},
+		{Name: "_meta", Schema: schemaBytes(component("Meta"))},
+	}, Result: schemaBytes(idArm), Errors: []string{"#/components/errors/NotFound", "#/components/errors/Unauthenticated", "#/components/errors/Forbidden", "#/components/errors/InvalidParams", "#/components/errors/HistoryGone", "#/components/errors/IncarnationChanged", errRef}}
+	capabilities := MethodDesc{Name: "node.capabilities", Effect: "read", Idempotency: "none", Permission: "none", Stability: "v1",
+		Params: []Param{{Name: "_meta", Schema: schemaBytes(component("Meta"))}},
+		Result: schemaBytes(requiredObject(schemaObject{"scalarWriteReferences": schemaObject{"const": true}}, "scalarWriteReferences")),
+		Errors: []string{"#/components/errors/Unauthenticated", "#/components/errors/InvalidParams"},
+	}
+	c.methods[capabilities.Name] = capabilities
+	c.methods[resolve.Name] = resolve
+	c.components = schemaBytes(components)
+	if err := c.checkReferences(components); err != nil {
+		return nil, err
+	}
+	for _, d := range c.methods {
+		if err := d.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+// HasNodeWriteAddress identifies methods that authorize a mutation of the
+// named node. References in saved filters, presence and workflow templates
+// retain their read-disclosure policy.
+func HasNodeWriteAddress(method string) bool {
+	switch method {
+	case "tx.apply", "bead.create", "bead.update", "bead.claim", "bead.heartbeat", "bead.release", "bead.close", "bead.cancel", "bead.comment", "bead.attach", "bead.fail", "bead.defer", "bead.reopen", "bead.link", "bead.unlink", "gate.approve", "gate.report", "history.redact", "history.revert":
+		return true
+	}
+	return false
+}
+
+func (c *Catalog) addRetiredSlugError(components, schemas, text schemaObject) {
+	const code = string(model.CodeSlugRetired)
+	const message = "node slug is retired"
+	d := ErrorDesc{Code: code, JSONRPC: -32058, Audience: "client"}
+	c.errors[code], c.messages[code], c.errorRefs[code] = d, message, "#/components/errors/SlugRetired/data"
+	c.errorOrder = append(c.errorOrder, code)
+	errors := components["errors"].(schemaObject)
+	entry := copySchema(errors["NotFound"])
+	entry["code"], entry["message"] = d.JSONRPC, message
+	data := entry["data"].(schemaObject)
+	properties(data)["code"] = schemaObject{"const": code}
+	properties(data)["details"] = requiredObject(schemaObject{"id": text, "canonicalURI": text}, "id")
+	data["required"] = append(data["required"].([]any), "details")
+	errors["SlugRetired"] = entry
+	codes := schemas["ErrorCode"].(schemaObject)
+	codes["enum"] = append(codes["enum"].([]any), code)
+}

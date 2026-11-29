@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
@@ -253,4 +254,87 @@ func recreatedHistoryRefusal(t *testing.T, got reply, code model.ErrorCode) {
 	if got.Error == nil || got.Error.Data.Code != code || got.Error.Data.Retryable || len(got.Error.Data.Details) != 0 || len(got.Result) != 0 {
 		t.Fatalf("expected exact %s refusal without content or history details: %+v", code, got)
 	}
+}
+
+func TestHistoryBodiesAndPatchesHideUnreadableLinkEndpoints(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := context.Background()
+	owner := model.RefByID(beadID, model.Natural64(0))
+	parent := fixtureRef(2)
+	related := fixtureRef(3)
+	visible := fixtureRef(4)
+
+	doc := func(ref model.Ref, project string) map[string]any {
+		return map[string]any{"id": ref.ID, "type": "issue", "project": project,
+			"fields": map[string]any{"title": "issue", "priority": 0, "status": "todo"}}
+	}
+	change := func(ref model.Ref, op model.OpKind, body map[string]any) conformance.FixtureChange {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conformance.FixtureChange{Ref: ref, Kind: "bead", Op: op, Body: raw}
+	}
+	seed := func(changes ...conformance.FixtureChange) model.Revision {
+		t.Helper()
+		cs, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cs.Revision
+	}
+	begin := seed(change(parent, model.OpCreate, doc(parent, "project")), change(related, model.OpCreate, doc(related, "project")),
+		change(visible, model.OpCreate, doc(visible, "project")))
+	link := func(kind string, to model.Ref, value string) map[string]any {
+		return map[string]any{"kind": kind, "to": to, "properties": map[string]any{"label": value}}
+	}
+	body := doc(owner, "project")
+	body["parent"] = parent
+	body["links"] = []any{link("parent-child", parent, "parent-edge-value"), link("blocks", related, "related-edge-value"), link("blocks", visible, "visible-edge-value")}
+	at := seed(change(owner, model.OpPatch, body))
+
+	viewer := model.PrincipalRef{Kind: "user", ID: "user:history", Caveats: map[string]any{
+		"projects": []model.Ref{model.RefByID("project", model.Natural64(0))},
+	}}
+	check := func(permit bool) {
+		t.Helper()
+		for _, method := range []string{"history.get", "history.diff"} {
+			params := map[string]any{"ref": owner}
+			if method == "history.get" {
+				params["asOf"] = map[string]any{"revision": at}
+			} else {
+				params["fromRevision"], params["toRevision"] = begin, at
+			}
+			got := f.call(t, viewer, method, params, 19300)
+			success(t, got)
+			for _, value := range []string{parent.ID, related.ID, "parent-edge-value", "related-edge-value"} {
+				if strings.Contains(string(got.Result), value) != permit {
+					t.Fatalf("%s unexpected endpoint visibility for %q: %s", method, value, got.Result)
+				}
+			}
+			if !strings.Contains(string(got.Result), "visible-edge-value") {
+				t.Fatalf("%s lost the readable link: %s", method, got.Result)
+			}
+			if method == "history.get" {
+				var result struct {
+					Body  map[string]any
+					Patch []map[string]any
+				}
+				if err := json.Unmarshal(got.Result, &result); err != nil {
+					t.Fatal(err)
+				}
+				if len(result.Patch) != 1 || !reflect.DeepEqual(result.Patch[0]["value"], result.Body) {
+					t.Fatal("historical forward patch must describe the same visible body")
+				}
+				if !permit && !reflect.DeepEqual(result.Body["parent"], map[string]any{"exists": true}) {
+					t.Fatal("a hidden parent must contribute only its existence")
+				}
+			}
+		}
+	}
+	check(true)
+	// Both endpoints move outside the reader's current project caveat.
+	// The historical links and their values are unchanged in storage.
+	seed(change(parent, model.OpPatch, doc(parent, "other")), change(related, model.OpPatch, doc(related, "other")))
+	check(false)
 }

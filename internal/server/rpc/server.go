@@ -15,6 +15,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -45,11 +46,13 @@ type Config struct {
 }
 
 type Server struct {
-	registry   *Registry
-	config     Config
-	paging     *pageCodec
-	graphWrite chan struct{}
-	graphSlots chan struct{}
+	marked        *Server
+	nodeAddresses bool
+	registry      *Registry
+	config        Config
+	paging        *pageCodec
+	graphWrite    chan struct{}
+	graphSlots    chan struct{}
 }
 type principalKey struct{}
 
@@ -95,9 +98,71 @@ func New(registry *Registry, config Config) (*Server, error) {
 		s.graphWrite = make(chan struct{}, 1)
 		s.graphSlots = make(chan struct{}, config.GraphWriteCapacity)
 	}
+	if s.registry.nodeReferences != nil {
+		catalog, err := wire.NodeCatalog()
+		if err != nil {
+			return nil, err
+		}
+		marked := *s
+		marked.nodeAddresses = true
+		marked.registry = s.registry.snapshot()
+		marked.registry.catalog = catalog
+		for name, b := range marked.registry.bindings {
+			b.desc, _ = catalog.Descriptor(name)
+			marked.registry.bindings[name] = b
+		}
+		if err := marked.registry.Register("node.resolve", marked.resolveScalar); err != nil {
+			return nil, err
+		}
+		if err := marked.registry.Register("node.capabilities", func(context.Context, Call) (any, error) {
+			return map[string]bool{"scalarWriteReferences": true}, nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := marked.registerDiscovery(); err != nil {
+			return nil, err
+		}
+		s.marked = &marked
+	}
+	if err := s.registerDiscovery(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// NewForLease selects the catalog from the authenticated migration marker
+// before admission. The stock APIs cannot publish or remove that marker.
+// An offline migration or lease replacement binds a fresh server.
+func NewForLease(ctx context.Context, registry *Registry, config Config) (*Server, error) {
+	s, err := New(registry, config)
+	if err != nil {
+		return nil, err
+	}
+	selected, err := s.requestServer(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("bind RPC catalog: %w", err)
+	}
+	selected.marked = nil
+	return selected, nil
+}
+
+func (s *Server) registerDiscovery() error {
 	for name, handler := range map[string]Handler{"server.hello": s.hello, "rpc.methods": s.methods, "rpc.describe": s.describe, "rpc.discover": s.discover} {
 		if err := s.registry.Register(name, handler); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) requestServer(ctx context.Context) (*Server, error) {
+	if s.marked != nil {
+		enabled, err := s.registry.nodeReferences.NodeReferencesEnabled(ctx)
+		if err != nil {
 			return nil, err
+		}
+		if enabled {
+			return s.marked, nil
 		}
 	}
 	return s, nil
@@ -131,6 +196,16 @@ func (s *Server) Dispatch(ctx context.Context, data []byte) []byte {
 		return append(out, ']')
 	}
 	return s.dispatchOne(ctx, data)
+}
+
+func withRequestDeadline(ctx context.Context, meta wire.Meta) (context.Context, context.CancelFunc) {
+	if !meta.DeadlineMS.IsZero() {
+		ms, err := meta.DeadlineMS.Uint64()
+		if err == nil && ms <= uint64((time.Duration(1<<63-1))/time.Millisecond) {
+			return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+		}
+	}
+	return ctx, func() {}
 }
 
 func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
@@ -167,6 +242,51 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return s.failure(id, code, hint, details)
 	}
+	params, exists := raw["params"]
+	if !exists {
+		params = json.RawMessage(`{}`)
+	}
+	var envelope struct {
+		Meta wire.Meta `json:"_meta"`
+	}
+	_ = json.Unmarshal(params, &envelope)
+	meta := envelope.Meta
+	var validated *wire.Catalog
+	dynamic := s.marked != nil
+	if dynamic {
+		legacy, base := s.registry.bindings[method]
+		modern, node := s.marked.registry.bindings[method]
+		if !base && !node {
+			return respond("method_not_found", "method has no bound handler", nil)
+		}
+		if base && node && (idPresent || legacy.desc.Idempotency != "required") {
+			// Both contracts refuse this request without a storage dependency.
+			// Preserve the deployed diagnostic even if the epoch source fails.
+			validated = s.registry.catalog
+			if invalid := validated.ValidateParams(legacy.desc, params); invalid != nil {
+				validated = s.marked.registry.catalog
+				if validated.ValidateParams(modern.desc, params) != nil {
+					return respond("invalid_params", invalid.Error(), nil)
+				}
+			}
+		}
+		// Embedded registries may select their catalog per request. Bound even
+		// this selection by the request deadline before consulting storage.
+		var cancel context.CancelFunc
+		ctx, cancel = withRequestDeadline(ctx, meta)
+		defer cancel()
+		selected, err := s.requestServer(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return respond("busy", "request deadline or cancellation reached", nil)
+			}
+			if !idPresent {
+				return nil
+			}
+			return s.errorResponse(id, s.registry.catalog.MapError(err))
+		}
+		s = selected
+	}
 	bound, exists := s.registry.bindings[method]
 	if !exists {
 		return respond("method_not_found", "method has no bound handler", nil)
@@ -179,19 +299,11 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return nil
 	}
-	params, exists := raw["params"]
-	if !exists {
-		params = json.RawMessage(`{}`)
+	if validated != s.registry.catalog {
+		if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
+			return respond("invalid_params", err.Error(), nil)
+		}
 	}
-	if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
-		return respond("invalid_params", err.Error(), nil)
-	}
-	var envelope struct {
-		Meta wire.Meta `json:"_meta"`
-	}
-	// Params have already been schema-checked; this decode extracts only metadata.
-	_ = json.Unmarshal(params, &envelope)
-	meta := envelope.Meta
 	if bound.desc.Idempotency == "required" {
 		if err = wire.ValidateIdempotencyKey(meta.IdempotencyKey); err != nil {
 			return respond("invalid_params", err.Error(), nil)
@@ -210,13 +322,10 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if _, err = json.Marshal(by); err != nil {
 		return respond("unauthenticated", "invalid authenticated principal", nil)
 	}
-	if !meta.DeadlineMS.IsZero() {
-		ms, convErr := meta.DeadlineMS.Uint64()
-		if convErr == nil && ms <= uint64((time.Duration(1<<63-1))/time.Millisecond) {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
-			defer cancel()
-		}
+	if !dynamic {
+		var cancel context.CancelFunc
+		ctx, cancel = withRequestDeadline(ctx, meta)
+		defer cancel()
 	}
 	if err = ctx.Err(); err != nil {
 		return respond("busy", "request deadline or cancellation reached", nil)
@@ -264,6 +373,16 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if write {
 		ctx = driver.WithPublicationTiming(ctx, queueWait)
 	}
+	var privateAddress bool
+	if s.nodeAddresses {
+		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
+		if err != nil {
+			if !idPresent {
+				return nil
+			}
+			return s.errorResponse(id, s.nodeError(err, privateAddress))
+		}
+	}
 	result, callErr := invoke(driver.WithPublicationMethod(ctx, method), bound.handler, Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging})
 	if !idPresent {
 		return nil
@@ -285,7 +404,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 				return respond("busy", "request deadline or cancellation reached", nil)
 			}
 		}
-		mapped := s.registry.catalog.MapError(callErr)
+		mapped := s.nodeError(callErr, privateAddress)
 		if strings.HasPrefix(method, "admin.restore.") && mapped.Data.Code == "internal_error" {
 			if mapped.Data.TraceID == "" {
 				mapped.Data.TraceID = newTraceID()
@@ -297,6 +416,11 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	replayed := false
 	if outcome, ok := result.(Outcome); ok {
 		result, replayed = outcome.Result, outcome.Replayed
+	}
+	// A constrained provider call can return successfully only after verifying
+	// its retained receipt under the live operation's authorization.
+	if _, retired := port.WorkflowNodeReplay(ctx); retired != nil {
+		replayed = true
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
@@ -382,6 +506,11 @@ func (s *Server) visible(ctx context.Context, by model.PrincipalRef) ([]wire.Met
 		names = append(names, d.Name)
 	}
 	encoded, _ := json.Marshal(names)
+	if _, enabled := s.registry.bindings["node.resolve"]; enabled {
+		// A principal may see the same method names across the epoch even as
+		// their parameter schemas change. Bind discovery caches to that change.
+		encoded = append([]byte("node-references-v2\x00"), encoded...)
+	}
 	sum := sha256.Sum256(encoded)
 	return descriptors, names, hex.EncodeToString(sum[:]), nil
 }
@@ -441,6 +570,11 @@ func (s *Server) discover(ctx context.Context, c Call) (any, error) {
 
 // OpenRPC returns a complete generated schema document for this principal.
 func (s *Server) OpenRPC(ctx context.Context, by model.PrincipalRef) ([]byte, error) {
+	selected, err := s.requestServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s = selected
 	descriptors, _, _, err := s.visible(ctx, by)
 	if err != nil {
 		return nil, err

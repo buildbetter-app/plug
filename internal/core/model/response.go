@@ -40,6 +40,11 @@ func (r *Record) UnmarshalJSON(data []byte) error {
 }
 
 func (r OpResult) Validate() error {
+	if r.PrefixDecision != nil {
+		if err := r.PrefixDecision.ValidateID(r.Ref.ID); err != nil {
+			return err
+		}
+	}
 	if err := r.Ref.Validate(); err != nil {
 		return err
 	}

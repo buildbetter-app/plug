@@ -9,6 +9,7 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -515,5 +516,115 @@ func TestMetadataNoopReceiptReplayAndStoredNull(t *testing.T) {
 	for _, raw := range []string{``, `{"x":`, `1 2`, `null {}`, `[NaN]`} {
 		_, err := expectationHash(Document{Metadata: map[string]json.RawMessage{"bad": json.RawMessage(raw)}}, "metadata.bad")
 		code(t, err, "precondition_failed")
+	}
+}
+
+func TestNodeIdentityChangesPreserveMigratedEnvelope(t *testing.T) {
+	raw := []byte(`{"id":"node-1","type":"issue","name":"First","slug":"first","status":"open","revision":7,"fields":{"rank":1},"imported":{"v":2},"createdBy":{"kind":"user","id":"author"}}`)
+	doc, err := DecodeDocument(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := &pending{kind: "bead", before: raw, doc: doc, priorSlug: "first", setBy: map[string]string{}}
+	if err := setNodeIdentity(edit, "Renamed", nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := setNodeIdentity(edit, "", json.RawMessage(`"second"`), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	image, err := edit.body()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Name, Slug, Status  string
+		Fields              map[string]json.RawMessage
+		Imported, CreatedBy json.RawMessage
+		Revision            uint64
+	}
+	if err := json.Unmarshal(image, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Name != "Renamed" || wire.Slug != "second" || wire.Status != "open" || wire.Revision != 7 || len(wire.Fields) != 1 || string(wire.Fields["rank"]) != "1" || string(wire.Imported) != `{"v":2}` || len(wire.CreatedBy) == 0 {
+		t.Fatalf("wrong updated image: %s", image)
+	}
+	old, next, create, changed := edit.identityTransition()
+	if old != "first" || next != "second" || create || !changed {
+		t.Fatalf("bad transition %q -> %q create=%v changed=%v", old, next, create, changed)
+	}
+	if err := setNodeIdentity(edit, "", json.RawMessage("null"), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	image, err = edit.body()
+	if err != nil || !bytes.Contains(image, []byte(`"slug":null`)) {
+		t.Fatalf("nullable slug: %s %v", image, err)
+	}
+	if err := setNodeIdentity(edit, "other", nil, map[string]any{"title": "conflict"}, false); err == nil {
+		t.Fatal("accepted conflicting title alias")
+	}
+	if err := setNodeIdentity(edit, "", json.RawMessage(`"Bad Slug"`), nil, false); err == nil {
+		t.Fatal("accepted noncanonical slug")
+	}
+}
+
+func TestNodeSlugMoveRollbackDeleteAndPermanentReservation(t *testing.T) {
+	ctx := context.Background()
+	h := setup(t)
+	source := func(_ context.Context, _ port.SnapshotReader, principal model.PrincipalRef, op model.CreateOp) (*CreateContext, error) {
+		return &CreateContext{Type: op.Type, Name: op.Name, Principal: principal, OntologyDigest: strings.Repeat("a", 64)}, nil
+	}
+	w := h.writer(WithIdentityEpoch(func(context.Context, port.SnapshotReader) (bool, error) { return true, nil }), WithCreationIdentity(source, nil))
+	makeNode := func(name, slug string) model.Op {
+		raw, _ := json.Marshal(slug)
+		return model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Type: "issue", Name: name, Slug: raw, Fields: map[string]any{}}}
+	}
+	setSlug := func(ref model.Ref, name string) model.Op {
+		raw, _ := json.Marshal(name)
+		return model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref, Slug: raw, Fields: map[string]any{}}}
+	}
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{makeNode("First", "first"), makeNode("Second", "second")}}, meta(80))
+	first, second := seed.Results[0].Ref, seed.Results[1].Ref
+	move := apply(t, w, model.ChangeSet{Ops: []model.Op{setSlug(first, "moved")}}, meta(81))
+	at := func(pin model.Revision, name string) driver.NameReservation {
+		t.Helper()
+		reader, err := h.store.Read(ctx, driver.View{Incarnation: "pipeline-test", At: &pin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		c, err := reader.(driver.NameRegistryReader).NameReservation(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if c := at(seed.Revision, "first"); c.Kind != driver.NameSlug || c.ID != first.ID || !c.Retired.IsZero() {
+		t.Fatalf("historical slug=%+v", c)
+	}
+	if c := at(move.Revision, "first"); c.Retired != move.Revision {
+		t.Fatalf("former slug=%+v", c)
+	}
+	if _, err := w.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{setSlug(first, "temporary"), setSlug(second, "first")}}, meta(82)); err == nil {
+		t.Fatal("reused a retired slug")
+	}
+	current, err := h.store.Meta(ctx)
+	if err != nil || current.Head != move.Revision {
+		t.Fatalf("rollback moved head: %+v %v", current, err)
+	}
+	if c := at(current.Head, "temporary"); c.Kind != driver.NameFree {
+		t.Fatalf("rollback retained a claim: %+v", c)
+	}
+	if c := at(current.Head, "moved"); !c.Retired.IsZero() || c.ID != first.ID {
+		t.Fatalf("rollback retired current slug: %+v", c)
+	}
+	gone := apply(t, w, model.ChangeSet{Ops: []model.Op{{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: first}}}}, meta(83))
+	if c := at(gone.Revision, "moved"); c.Retired != gone.Revision || c.ID != first.ID {
+		t.Fatalf("delete lost tombstone: %+v", c)
+	}
+	if c := at(gone.Revision, first.ID); c.Kind != driver.NameID || c.CurrentSlug != "" {
+		t.Fatalf("deleted ID became reusable: %+v", c)
+	}
+	if _, err := w.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{setSlug(second, "moved")}}, meta(84)); err == nil {
+		t.Fatal("delete released slug for reuse")
 	}
 }

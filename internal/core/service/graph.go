@@ -7,12 +7,15 @@ import (
 	"io"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -34,13 +37,23 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	dec.UseNumber()
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&doc); err != nil {
-		return doc, failure("invalid_params", "unsupported bead document shape")
+		if doc.Name == "" || !strings.HasPrefix(err.Error(), "json: unknown field ") {
+			return doc, failure("invalid_params", "unsupported bead document shape")
+		}
+		// The migration retains opaque outer extensions. Decode known fields
+		// again so an earlier extension cannot mask a later type mismatch.
+		doc = pipeline.Document{}
+		dec = json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
+			return doc, failure("invalid_params", "invalid migrated node")
+		}
 	}
 	if err := dec.Decode(new(any)); err != io.EOF || doc.ID == "" || doc.Type == "" || doc.Fields == nil {
 		return doc, failure("invalid_params", "invalid bead document")
 	}
-	if err := model.ValidateBeadRelationMembers(raw); err != nil {
-		return doc, failure("invalid_params", "invalid stored bead relation")
+	if err := doc.ReadNodeCore(raw); err != nil {
+		return doc, failure("invalid_params", err.Error())
 	}
 	for _, at := range []*time.Time{doc.CreatedAt, doc.StartedAt, doc.ClosedAt} {
 		if at != nil && at.IsZero() {
@@ -151,16 +164,60 @@ func (o *Ontology) decodeRecord(record driver.Record) (pipeline.Document, error)
 	return doc, ValidateStoredBead(o.effective(doc.Project), doc, record.Revision)
 }
 
+// EnvelopeCheck validates a decoded core name against its stored record revision.
+type EnvelopeCheck func(name string, revision model.Revision) error
+
+// NewEnvelopeCheck binds the identity format to the reader which supplied the
+// rows. All pages use one observation, including proof of marker absence.
+// Pre-cutover history keeps its original envelope after publication.
+func NewEnvelopeCheck(ctx context.Context, reader port.SnapshotReader, verifier *scopemigration.IdentityVerifier) EnvelopeCheck {
+	epoch := sync.OnceValues(func() (model.Revision, error) {
+		// Writer guards can use the creation epoch authenticated on this tracked
+		// snapshot. A reader without that capability must observe the marker.
+		if verifier == nil {
+			if revision, supplied, err := pipeline.TrackedCreationRevision(reader); supplied || err != nil {
+				return revision, err
+			}
+		}
+		seal, err := verifier.Epoch(ctx, reader)
+		if err != nil || seal == nil {
+			return "", err
+		}
+		return model.Natural64(seal.Revision), nil
+	})
+	return func(name string, revision model.Revision) error {
+		since, err := epoch()
+		if err != nil {
+			return mapped(err)
+		}
+		modern := false
+		if since != "" && since != "0" {
+			order, err := revision.Compare(since)
+			if err != nil {
+				return failure("internal_error", "invalid node revision at the migration boundary")
+			}
+			modern = order >= 0
+		}
+		if (name != "") != modern {
+			return failure("internal_error", "stored bead envelope disagrees with the authenticated migration revision")
+		}
+		return nil
+	}
+}
+
 // Get and historical pages decode with the contract visible to their reader.
-// A current Get retains the existing runtime resolver, including when called
-// during an ordinary write.
 func (s *Service) beadReadDecoder(ctx context.Context, reader driver.Reader, historical bool) func(driver.Record) (pipeline.Document, error) {
 	resolve := func(project string) (ontology.Effective, error) { return s.ontology.effective(project), nil }
 	if historical && s.historicalOntology != nil {
 		resolve = historicalOntologyResolver(ctx, reader, s.historicalOntology)
 	}
+	check := NewEnvelopeCheck(ctx, reader, s.identityVerifier)
 	return func(record driver.Record) (pipeline.Document, error) {
-		return decodeBeadWithContract(record, resolve)
+		doc, err := decodeBeadWithContract(record, resolve)
+		if err != nil {
+			return doc, err
+		}
+		return doc, check(doc.Name, record.Revision)
 	}
 }
 
@@ -182,6 +239,9 @@ func decodeBeadWithContract(record driver.Record, resolve func(string) (ontology
 // ValidateStoredBead checks a structurally decoded image against the field
 // epoch and edge declarations visible in its content snapshot.
 func ValidateStoredBead(contract ontology.Effective, doc pipeline.Document, revision model.Revision) error {
+	if err := doc.CheckNodeRevision(revision); err != nil {
+		return err
+	}
 	if err := violationsError(contract.CheckStoredFields(doc.Type, doc.Fields, revision)); err != nil {
 		return err
 	}
@@ -196,13 +256,14 @@ func priority(doc pipeline.Document) (int, error) {
 // scanBeads reads one pinned snapshot, including every page, and never reports
 // a partial graph as complete. ClaimNext relies on this uncapped lazy walk so
 // large ready sets remain traversable without a hidden terminal null.
-func (o *Ontology) scanBeads(ctx context.Context, r queryReader) (map[string]storedBead, error) {
+func (o *Ontology) scanBeads(ctx context.Context, r port.SnapshotReader, verifier *scopemigration.IdentityVerifier) (map[string]storedBead, error) {
+	check := NewEnvelopeCheck(ctx, r, verifier)
 	return scanBeadRecords(ctx, r, func(record driver.Record) (pipeline.Document, error) {
 		doc, err := o.decodeRecord(record)
 		if err != nil {
 			return doc, failure("internal_error", "invalid persisted bead")
 		}
-		return doc, nil
+		return doc, check(doc.Name, record.Revision)
 	})
 }
 
@@ -258,7 +319,8 @@ func scanBeadRecords(ctx context.Context, r queryReader, decode func(driver.Reco
 // validation and selection of the first error stay in original storage order.
 var readyDecodeSlots = make(chan struct{}, 3)
 
-func (o *Ontology) scanGuardedBeads(ctx context.Context, r queryReader) (map[string]storedBead, error) {
+func (o *Ontology) scanGuardedBeads(ctx context.Context, r port.SnapshotReader, verifier *scopemigration.IdentityVerifier) (map[string]storedBead, error) {
+	check := NewEnvelopeCheck(ctx, r, verifier)
 	return collectBeadPages(ctx, r, func(records []driver.Record, graph map[string]storedBead) error {
 		type result struct {
 			doc pipeline.Document
@@ -298,6 +360,9 @@ func (o *Ontology) scanGuardedBeads(ctx context.Context, r queryReader) (map[str
 			if decoded[i].err != nil || ValidateStoredBead(o.effective(doc.Project), doc, record.Revision) != nil {
 				return failure("internal_error", "invalid persisted bead")
 			}
+			if err := check(doc.Name, record.Revision); err != nil {
+				return err
+			}
 			if err := addGraphBead(graph, record, doc); err != nil {
 				return err
 			}
@@ -315,6 +380,16 @@ func state(doc pipeline.Document) ontology.BeadState {
 	}
 	status, _ := doc.Fields["status"].(string)
 	return ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Fields: fields}
+}
+
+// nodeState presents the core name to a type that declares the historical
+// title alias. The detached fields do not become a second stored authority.
+func nodeState(e ontology.Effective, doc pipeline.Document) ontology.BeadState {
+	row := state(doc)
+	if doc.Name != "" && e.DeclaresField(doc.Type, "title") {
+		row.Fields["title"] = doc.Name
+	}
+	return row
 }
 
 func (o *Ontology) noOpenBlockers(doc pipeline.Document, graph map[string]storedBead) (bool, error) {
@@ -520,9 +595,9 @@ func beadValue(row storedBead) (Bead, error) {
 	}
 	createdAt, _ := doc.CreationTime()
 	status, _ := doc.Fields["status"].(string)
-	bead := Bead{ID: doc.ID, Type: doc.Type, Project: doc.Project, Revision: row.record.Revision, Status: status, Fields: doc.Fields, Metadata: metadata, Labels: append([]string(nil), doc.Labels...), Parent: parent, Blocked: doc.Fields["blocked"] == true, CreatedAt: createdAt}
+	bead := Bead{ID: doc.ID, Name: doc.Name, Slug: doc.Slug, Type: doc.Type, Project: doc.Project, Revision: row.record.Revision, Status: status, Fields: doc.Fields, Metadata: metadata, Labels: append([]string(nil), doc.Labels...), Parent: parent, Blocked: doc.Fields["blocked"] == true, CreatedAt: createdAt}
 	for _, link := range doc.Links {
-		bead.Links = append(bead.Links, workflowplugin.RelationView{From: doc.ID, To: link.To, Kind: link.Kind, Properties: link.Properties.Clone(), Metadata: link.Metadata})
+		bead.Links = append(bead.Links, workflowplugin.RelationView{From: doc.ID, To: link.To, External: link.TargetKind == model.LinkTargetExternal, Kind: link.Kind, Properties: link.Properties.Clone(), Metadata: link.Metadata})
 	}
 	return bead, nil
 }

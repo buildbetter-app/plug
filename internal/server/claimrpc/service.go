@@ -36,7 +36,7 @@ func Bind(registry *rpc.Registry, svc Service) error {
 	if registry == nil || svc == nil {
 		return fmt.Errorf("nil claim service or registry")
 	}
-	if err := registry.Register("bead.release", func(ctx context.Context, c rpc.Call) (any, error) {
+	if err := registry.RegisterOrdinaryWriter("bead.release", func(ctx context.Context, c rpc.Call) (any, error) {
 		var p params
 		if err := wire.DecodeInto(c.Params, &p); err != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
@@ -66,7 +66,7 @@ func Bind(registry *rpc.Registry, svc Service) error {
 		return err
 	}
 	if heartbeat, ok := any(svc).(heartbeatService); ok {
-		return registry.Register("bead.heartbeat", func(ctx context.Context, c rpc.Call) (any, error) {
+		handler := func(ctx context.Context, c rpc.Call) (any, error) {
 			var p params
 			if err := wire.DecodeInto(c.Params, &p); err != nil {
 				return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
@@ -77,7 +77,11 @@ func Bind(registry *rpc.Registry, svc Service) error {
 				return nil, err
 			}
 			return rpc.Outcome{Result: map[string]any{"leaseExpiresAt": v.LeaseExpiresAt.UTC().Format(time.RFC3339Nano)}, Replayed: v.Replayed}, nil
-		})
+		}
+		if owner, ok := heartbeat.(interface{ HeartbeatNodeAddresses() bool }); ok && owner.HeartbeatNodeAddresses() {
+			return registry.RegisterHeartbeatWriter(handler)
+		}
+		return registry.Register("bead.heartbeat", handler)
 	}
 	return nil
 }

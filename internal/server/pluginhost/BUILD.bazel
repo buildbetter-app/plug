@@ -7,8 +7,11 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/scopecoverage",
         "//internal/core/pipeline",
         "//internal/core/port",
+        "//internal/core/scopemigration",
         "//internal/storage/driver",
         "//pluginapi",
         "//sdk/go:sdk_go",

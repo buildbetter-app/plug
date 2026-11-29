@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -317,6 +318,9 @@ func readArchiveMembers(input io.Reader, data []byte, sha string, nativeDeltaAtt
 		}
 		return &Archive{sha256: sha, manifest: manifest, members: members, native: true, nativeBudget: budget}, nil
 	}
+	if _, present := members[NativeIdentityMember]; present {
+		return nil, fmt.Errorf("node identity registry requires plug-native-store scope")
+	}
 	if _, present := members[NativeAllocatorMember]; present || manifest.NativeAllocatorProfile != "" || manifest.NativeAllocatorDigest != "" || manifest.NativeReverseProjection != nil {
 		return nil, fmt.Errorf("native allocator snapshot requires plug-native-store scope")
 	}
@@ -361,20 +365,23 @@ func Validate(reader io.Reader) (Manifest, error) {
 	return archive.Manifest(), nil
 }
 
+func allowedNativeMember(name string) bool {
+	switch name {
+	case "manifest.json", "config/sources.json", "records/native.ndjson", "versions.ndjson", "changesets.ndjson", NativeAllocatorMember, NativeIdentityMember:
+		return true
+	}
+	suffix, blob := strings.CutPrefix(name, "blobs/")
+	return blob && len(suffix) == 64
+}
+
 func allowedMember(name string) bool {
-	if name == "manifest.json" || name == "config/sources.json" || name == SourceHistoryMember || name == NativeHistoryMember {
+	if allowedNativeMember(name) || name == SourceHistoryMember || name == NativeHistoryMember {
 		return true
 	}
 	if _, ok := scopedNativeMember(name); ok {
 		return true
 	}
 	if _, ok := scopedNativeSourceAttachment(name); ok {
-		return true
-	}
-	if name == "records/native.ndjson" || name == "versions.ndjson" || name == "changesets.ndjson" || name == NativeAllocatorMember {
-		return true
-	}
-	if strings.HasPrefix(name, "blobs/") && len(strings.TrimPrefix(name, "blobs/")) == 64 {
 		return true
 	}
 	if !strings.HasPrefix(name, "records/") || !strings.HasSuffix(name, ".ndjson") {
@@ -395,13 +402,17 @@ func validateNativeArchive(manifest Manifest, members map[string][]byte, paths [
 	if manifest.History != "full" && manifest.History != "head" {
 		return fmt.Errorf("unsupported native history claim %q", manifest.History)
 	}
-	if _, err := strconv.ParseUint(manifest.NativeHead, 10, 64); err != nil {
+	head, err := strconv.ParseUint(manifest.NativeHead, 10, 64)
+	if err != nil {
 		return fmt.Errorf("invalid native head revision")
 	}
 	if len(paths) < 4 || paths[0] != "manifest.json" || !sort.StringsAreSorted(paths[1:]) {
 		return fmt.Errorf("native archive members are not canonical")
 	}
 	for path, file := range manifest.Files {
+		if !allowedNativeMember(path) {
+			return fmt.Errorf("unknown native archive member %q", path)
+		}
 		member, ok := members[path]
 		if !ok || path == "manifest.json" || file.Size != int64(len(member)) || file.SHA256 != digest(member) {
 			return fmt.Errorf("native checksum/size mismatch for %q", path)
@@ -447,13 +458,23 @@ func validateNativeArchive(manifest Manifest, members map[string][]byte, paths [
 			}
 		}
 	}
-	if err := validateNativeLines(members["records/native.ndjson"], manifest.RecordCount, "record"); err != nil {
+	var migration *nativeMigrationRecords
+	if registry, marked := members[NativeIdentityMember]; marked {
+		if _, err := DecodeNativeIdentityMember(registry, model.Natural64(head)); err != nil {
+			return err
+		}
+		migration = &nativeMigrationRecords{head: head}
+	}
+	if err := validateNativeLines(members["records/native.ndjson"], manifest.RecordCount, "record", migration); err != nil {
 		return err
 	}
-	if err := validateNativeLines(members["versions.ndjson"], manifest.VersionCount, "version"); err != nil {
+	if migration != nil && (migration.seal == 0 || migration.seal != migration.mapping || migration.claimedDigest != migration.mappingDigest) {
+		return fmt.Errorf("native identity registry requires its migration seal and bound mapping")
+	}
+	if err := validateNativeLines(members["versions.ndjson"], manifest.VersionCount, "version", nil); err != nil {
 		return err
 	}
-	if err := validateNativeLines(members["changesets.ndjson"], manifest.ChangesetCount, "changeset"); err != nil {
+	if err := validateNativeLines(members["changesets.ndjson"], manifest.ChangesetCount, "changeset", nil); err != nil {
 		return err
 	}
 	// NativeDigest binds all non-manifest members in canonical path order. The
@@ -512,7 +533,7 @@ func validateNativeAllocatorMember(raw []byte) error {
 	return nil
 }
 
-func validateNativeLines(data []byte, want int, label string) error {
+func validateNativeLines(data []byte, want int, label string, migration *nativeMigrationRecords) error {
 	if want == 0 {
 		if len(data) != 0 {
 			return fmt.Errorf("native %s member is not empty", label)
@@ -527,14 +548,14 @@ func validateNativeLines(data []byte, want int, label string) error {
 		return fmt.Errorf("native %s count mismatch", label)
 	}
 	for _, line := range lines {
-		if err := validateNativeLine(line, label); err != nil {
+		if err := validateNativeLine(line, label, migration); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateNativeLine(line []byte, label string) error {
+func validateNativeLine(line []byte, label string, migration *nativeMigrationRecords) error {
 	var value any
 	if err := decodeJSON(line, &value); err != nil {
 		return fmt.Errorf("invalid native %s: %w", label, err)
@@ -545,11 +566,18 @@ func validateNativeLine(line []byte, label string) error {
 	}
 	if label == "record" {
 		kind, ok := object["kind"].(string)
+		if kind == "migration" && migration != nil {
+			return migration.record(line)
+		}
 		if !ok || !knownNativeKinds[kind] {
 			return fmt.Errorf("unknown native record kind %q", kind)
 		}
-		if _, ok := object["ref"].(map[string]any); !ok {
+		ref, ok := object["ref"].(map[string]any)
+		if !ok {
 			return fmt.Errorf("native record ref must be an object")
+		}
+		if migration != nil && (ref["id"] == model.ScopeMigrationMarkerID || ref["id"] == model.ScopeMigrationMappingID) {
+			return fmt.Errorf("protected migration identity has native kind %q", kind)
 		}
 		if _, ok := object["body"]; !ok {
 			return fmt.Errorf("native record body is required")

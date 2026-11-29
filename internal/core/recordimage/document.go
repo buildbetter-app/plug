@@ -3,8 +3,10 @@
 package recordimage
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 	"unicode"
@@ -15,10 +17,19 @@ import (
 )
 
 type Document struct {
-	ID      string     `json:"id"`
-	Type    string     `json:"type"`
-	Project string     `json:"project,omitempty"`
-	Parent  *model.Ref `json:"parent,omitempty"`
+	ID        string              `json:"id"`
+	Type      string              `json:"type"`
+	Project   string              `json:"project,omitempty"`
+	Name      string              `json:"name,omitempty"`
+	Slug      *string             `json:"slug,omitempty"`
+	Status    string              `json:"status,omitempty"`
+	UpdatedAt *time.Time          `json:"updatedAt,omitempty"`
+	CreatedBy *model.PrincipalRef `json:"createdBy,omitempty"`
+	Revision  model.Revision      `json:"revision,omitempty"`
+	Archived  bool                `json:"archived,omitempty"`
+	// Extensions holds opaque top-level members retained by the scope migration.
+	Extensions map[string]json.RawMessage `json:"-"`
+	Parent     *model.Ref                 `json:"parent,omitempty"`
 	// Imported hierarchy has one parent edge, without a duplicate generic link.
 	ParentMetadata *model.LinkMetadata        `json:"parentMetadata,omitempty"`
 	Fields         map[string]any             `json:"fields"`
@@ -36,6 +47,127 @@ type Document struct {
 	// CloseReason records the first typed close, including an explicit empty
 	// reason. Comments can carry later settlement text without replacing it.
 	CloseReason *string `json:"closeReason,omitempty"`
+}
+
+// ReadNodeCore validates the original tokens before a write can replace them.
+// Migrated documents use a detached status projection for existing workflow
+// consumers. Body removes that projection from the persisted fields object.
+func (d *Document) ReadNodeCore(raw []byte) error {
+	if d.Name == "" && d.Slug == nil {
+		return model.VisitBeadMembers(raw, func(key string, _ []byte) error {
+			if strings.EqualFold(key, "slug") || strings.EqualFold(key, "name") {
+				return fmt.Errorf("node identity requires a nonempty canonical name")
+			}
+			return nil
+		})
+	}
+	if strings.TrimSpace(d.Name) == "" {
+		return fmt.Errorf("missing node name")
+	}
+	if d.Slug != nil {
+		if *d.Slug == d.ID {
+			return fmt.Errorf("node slug collides with its immutable ID")
+		}
+		if err := model.ValidateSlug(*d.Slug); err != nil {
+			return err
+		}
+	}
+	seen := map[string]bool{}
+	err := model.VisitBeadMembers(raw, func(key string, value []byte) error {
+		if seen[key] {
+			return fmt.Errorf("duplicate node member %q", key)
+		}
+		seen[key] = true
+		if key == "fields" {
+			seenFields := map[string]bool{}
+			if err := model.VisitJSONObject(value, func(name string, _ []byte) error {
+				if seenFields[name] {
+					return fmt.Errorf("duplicate migrated field %q", name)
+				}
+				seenFields[name] = true
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		switch key {
+		case "id", "type", "name", "slug", "status", "revision", "updatedAt", "createdBy", "createdAt", "archived", "fields", "metadata", "parent", "parentMetadata", "comments", "links", "attachments", "lease", "closedAt", "startedAt", "closeReason":
+		case "project", "title", "labels":
+			return fmt.Errorf("legacy member %q on a migrated node", key)
+		default:
+			for _, known := range []string{"id", "type", "name", "slug", "status", "revision", "updatedAt", "createdBy", "createdAt", "archived", "fields", "metadata", "parent", "parentMetadata", "comments", "links", "attachments", "lease", "closedAt", "startedAt", "closeReason", "project", "title", "labels"} {
+				if strings.EqualFold(known, key) {
+					return fmt.Errorf("noncanonical node member %q", key)
+				}
+			}
+			if d.Extensions == nil {
+				d.Extensions = make(map[string]json.RawMessage)
+			}
+			d.Extensions[key] = bytes.Clone(value)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if _, ok := d.Fields["status"]; ok {
+		return fmt.Errorf("node stores a second status in fields")
+	}
+	if title, ok := d.Fields["title"]; ok && title != d.Name {
+		return fmt.Errorf("node stores a conflicting title")
+	}
+	if d.Status != "" && d.Fields != nil {
+		d.Fields["status"] = d.Status
+	}
+	return nil
+}
+
+// FieldValue resolves public typed-field selectors against the decoded image.
+func (d Document) FieldValue(name string) any {
+	if d.Name != "" && name == "title" {
+		return d.Name
+	}
+	return d.Fields[name]
+}
+
+// CheckNodeRevision applies only to a persisted envelope. During preparation a
+// create can still be awaiting its initial status and commit revision.
+func (d Document) CheckNodeRevision(revision model.Revision) error {
+	if d.Name != "" && (strings.TrimSpace(d.Status) == "" || revision.IsZero() || d.Revision != revision) {
+		return fmt.Errorf("stored node requires its status and exact record revision")
+	}
+	return nil
+}
+
+// Body returns the edition appropriate for this document. Legacy documents
+// keep their original struct encoder, including the original member order.
+func (d Document) Body() ([]byte, error) {
+	if d.Name == "" {
+		return json.Marshal(d)
+	}
+	d.Fields = maps.Clone(d.Fields)
+	if status, ok := d.Fields["status"].(string); ok {
+		d.Status = status
+	}
+	delete(d.Fields, "status")
+	delete(d.Fields, "title")
+	d.Project = ""
+	d.Labels = nil
+	raw, err := json.Marshal(d)
+	if err != nil {
+		return nil, err
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, err
+	}
+	if d.Slug == nil {
+		body["slug"] = json.RawMessage("null")
+	}
+	for key, value := range d.Extensions {
+		body[key] = value
+	}
+	return json.Marshal(body)
 }
 
 type MemoryDocument struct {

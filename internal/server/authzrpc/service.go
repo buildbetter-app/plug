@@ -118,12 +118,32 @@ func (s *GuardedService) Get(ctx context.Context, by model.PrincipalRef, req ser
 	if err != nil {
 		return service.GetResult{}, err
 	}
-	parents, err := s.checker.AuthorizeParentProjections(ctx, by, content, []model.Ref{req.ID})
+	_, current, closeCurrent, err := s.current(ctx, nil)
 	if err != nil {
 		return service.GetResult{}, err
 	}
-	projectBeadParent(&result.Bead, parents.Parents[req.ID.ID])
-	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, parents.PolicyBinding); err != nil {
+	defer closeCurrent()
+	caller, err := s.checker.callerFor(ctx, by)
+	if err != nil {
+		return service.GetResult{}, authzError(err)
+	}
+	authority, err := s.checker.load(ctx, current, caller)
+	if err != nil {
+		return service.GetResult{}, hierarchyUnavailable()
+	}
+	parents, err := s.checker.parentProjections(ctx, caller, authority, content, []model.Ref{req.ID})
+	if err != nil {
+		return service.GetResult{}, err
+	}
+	projectBeadParent(&result.Bead, parents[req.ID.ID])
+	if err := s.projectRelations(ctx, caller, authority, &result.Bead); err != nil {
+		return service.GetResult{}, err
+	}
+	binding, err := s.checker.readAuthorityBinding(ctx, caller, authority, current)
+	if err != nil {
+		return service.GetResult{}, err
+	}
+	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return service.GetResult{}, err
 	}
 	return result, nil
@@ -552,6 +572,11 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return nil, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
+	if _, _, restricted := port.NodeWriteReplay(ctx); restricted {
+		// An ordinary receipt was already observed. The domain Writer must
+		// reauthorize and compare it; no workflow or live queue fallback.
+		return s.delegate.ClaimNextWithOutcome(ctx, by, req, meta)
+	}
 	identity, err := service.ClaimNextRequestIdentity(req)
 	if err != nil {
 		return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "invalid claimNext selector"}}
@@ -565,7 +590,8 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 	} else if meta.AgentLabel == "" {
 		meta.AgentLabel = meta.Agent
 	}
-	if meta.IdempotencyKey != "" {
+	_, providerReplay := port.WorkflowNodeReplay(ctx)
+	if meta.IdempotencyKey != "" && providerReplay == nil {
 		principal, err := driver.PrincipalKey(by)
 		if err != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params"}}
@@ -603,6 +629,9 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			}
 			return out, nil
 		}
+	}
+	if providerReplay != nil {
+		return nil, providerReplay
 	}
 	position := (*service.PagePosition)(nil)
 	fresh := false
@@ -870,6 +899,7 @@ func (s *GuardedService) checkRead(ctx context.Context, by model.PrincipalRef, m
 }
 
 func (s *GuardedService) current(ctx context.Context, asOf *service.AsOf) (driver.Reader, Snapshot, func(), error) {
+	asOf = service.PinnedNodeAsOf(ctx, asOf)
 	if s == nil || s.checker == nil || s.checker.store == nil || s.lease == nil {
 		return nil, nil, func() {}, errors.New("authorization store is unavailable")
 	}
@@ -1054,7 +1084,12 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 		}
 	}
 	for i := range out.Items {
-		projectBeadParent(&out.Items[i], parents[out.Items[i].ID])
+		if out.Items[i].Kind != "workflow.item" {
+			projectBeadParent(&out.Items[i], parents[out.Items[i].ID])
+		}
+		if err := s.projectRelations(ctx, caller, authorization, &out.Items[i]); err != nil {
+			return service.BeadPage{}, err
+		}
 	}
 	if end < len(filtered) {
 		out.Next = &service.PagePosition{

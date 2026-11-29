@@ -66,12 +66,18 @@ func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req 
 	if err != nil {
 		return service.CyclesResult{}, err
 	}
-	// No lazy content read or reader close may run after the final authority,
-	// cancellation and lease fences. A close failure publishes no report.
+	// The report already owns the current content reader. Meta fences its head
+	// and incarnation before reusing that reader for the final authority check,
+	// so no second Store.Read can splice a different snapshot into publication.
+	if err := s.checker.ValidateReadAuthorityBindingOnSnapshot(ctx, by, binding, snapshot); err != nil {
+		return service.CyclesResult{}, err
+	}
+	// No lazy content read may run after the final authority fence. A close
+	// failure publishes no report.
 	if err := closeContent(); err != nil {
 		return service.CyclesResult{}, hierarchyUnavailable()
 	}
-	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
+	if err := s.checker.ValidateReadAuthorityBindingAfterSnapshotClose(ctx, snapshot); err != nil {
 		return service.CyclesResult{}, err
 	}
 	// The final authority reader is closed before validation returns. Lease
