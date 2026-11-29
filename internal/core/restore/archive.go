@@ -255,7 +255,7 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 		"changesets.ndjson":              changesetData.Bytes(),
 		dumpformat.NativeAllocatorMember: allocatorData,
 	}
-	if err := appendNodeIdentity(ctx, reader, records, members); err != nil {
+	if err := appendNodeIdentity(ctx, store, reader, records, members, history == "full", changesets); err != nil {
 		return nil, dumpformat.Manifest{}, err
 	}
 	for digest, data := range reverseBlobs {

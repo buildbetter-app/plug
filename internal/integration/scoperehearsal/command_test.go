@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 	"io"
@@ -549,6 +550,15 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 		t.Fatalf("create: %+v %v", minted, err)
 	}
 	id := minted.Results[0].Ref
+	if _, mf, err := restore.Dump(ctx, store, "full"); err != nil || mf.Files["allocator/node-identities.json"].Size == 0 {
+		t.Fatalf("full archive after allocation with retained receipt: member=%+v err=%v", mf.Files["allocator/node-identities.json"], err)
+	}
+	for _, fault := range []string{"missing decision", "receipt decision"} {
+		bad := identityDumpFault{Store: store, fault: fault}
+		if data, _, err := restore.Dump(ctx, bad, "full"); err == nil || data != nil {
+			t.Fatalf("full dump published with %s: err=%v", fault, err)
+		}
+	}
 	first := &service.AsOf{Revision: minted.Revision}
 	current := func(name string) (model.Ref, error) { return svc.ResolveScalarNodeReference(ctx, by, name, nil) }
 	got, err := current("studio")
@@ -593,4 +603,85 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 	}
 	_, err = svc.ResolveNodeReference(ctx, by, model.NodeRefBySlug("studio"), first)
 	expectCode(err, "not_found")
+}
+
+// These reader decorators corrupt only the exported enumeration or the
+// retained duplicate response. The origin point reads still see the database.
+type identityDumpFault struct {
+	driver.Store
+	fault string
+}
+type identityDumpReader struct {
+	driver.Reader
+	driver.AllocatorSnapshotReader
+	driver.NameRegistryReader
+	driver.NativeAllocationReceiptReader
+	fault string
+}
+
+func (s identityDumpFault) Read(ctx context.Context, v driver.View) (driver.Reader, error) {
+	r, err := s.Store.Read(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	return identityDumpReader{r, r.(driver.AllocatorSnapshotReader), r.(driver.NameRegistryReader), r.(driver.NativeAllocationReceiptReader), s.fault}, nil
+}
+func (r identityDumpReader) Query(ctx context.Context, q driver.Query) (driver.Page[driver.Record], error) {
+	p, err := r.Reader.Query(ctx, q)
+	if err == nil && r.fault == "current slug" {
+		for i, row := range p.Items {
+			if row.Ref.ID == "scope-now" {
+				p.Items[i].Body = bytes.Replace(row.Body, []byte(`"current-team"`), []byte(`"plausible"`), 1)
+			}
+		}
+	}
+	return p, err
+}
+func (r identityDumpReader) Changesets(ctx context.Context, c *driver.Cursor, limit int) ([]model.Changeset, error) {
+	log, err := r.Reader.Changesets(ctx, c, limit)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		for i, cs := range log {
+			if r.fault == "cutover receipt" && cs.Kind == model.ChangesetMigration {
+				log[i].Chain = []string{"incorrect"}
+			}
+			if r.fault == "missing decision" && len(cs.Allocations) > 0 {
+				log[i].Allocations = nil
+			}
+		}
+	}
+	return log, nil
+}
+func (r identityDumpReader) VisitRetainedAllocationReceipts(ctx context.Context, at model.Revision, visit func(driver.IdempotencyRecord) error) error {
+	return r.NativeAllocationReceiptReader.VisitRetainedAllocationReceipts(ctx, at, func(entry driver.IdempotencyRecord) error {
+		if r.fault == "receipt decision" && len(entry.Changeset.Allocations) > 0 {
+			entry.Commit.Results = slices.Clone(entry.Commit.Results)
+			for i := range entry.Commit.Results {
+				entry.Commit.Results[i].PrefixDecision = nil
+			}
+		}
+		return visit(entry)
+	})
+}
+func TestNativeDumpAtCutoverBindsReceiptAndCurrentSlug(t *testing.T) {
+	ctx := context.Background()
+	path, _, _ := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	for _, mode := range []string{"head", "full"} {
+		data, mf, err := restore.Dump(ctx, store, mode)
+		if err != nil || len(data) == 0 || mf.Files["allocator/node-identities.json"].Size == 0 {
+			t.Fatalf("dump %s at R: member=%+v err=%v", mode, mf.Files["allocator/node-identities.json"], err)
+		}
+		data, _, err = restore.Dump(ctx, identityDumpFault{store, "current slug"}, mode)
+		if err == nil || data != nil {
+			t.Fatalf("dump %s accepted mismatched slug: %v", mode, err)
+		}
+	}
+	data, _, err := restore.Dump(ctx, identityDumpFault{store, "cutover receipt"}, "full")
+	if err == nil || data != nil {
+		t.Fatalf("dump at R accepted wrong exported receipt: %v", err)
+	}
 }

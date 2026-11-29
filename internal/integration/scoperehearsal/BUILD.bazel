@@ -42,6 +42,7 @@ go_test(
         "//internal/core/scopemigration",
         "//internal/core/scopeprojection",
         "//internal/core/service",
+        "//internal/core/restore",
         "//plugins/workflow",
         "//internal/storage/conformance",
         "//internal/storage/driver",

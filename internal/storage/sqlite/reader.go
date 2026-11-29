@@ -1083,3 +1083,45 @@ func (s *Store) readReplay(ctx context.Context, q queryer, scope string) (*store
 	}
 	return value, nil
 }
+
+func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after model.Revision, visit func(driver.IdempotencyRecord) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	start, err := after.Uint64()
+	if err != nil {
+		return err
+	}
+	rows, err := r.tx.QueryContext(ctx, `SELECT rev,response,changeset FROM replays WHERE rev>? AND rev<=? AND created>?`, revKey(start), revKey(r.at), r.store.now().Add(-driver.IdempotencyWindow).UnixNano())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var revision string
+		var response, changeset []byte
+		if err := rows.Scan(&revision, &response, &changeset); err != nil {
+			return err
+		}
+		var body receiptResponse
+		if err := json.Unmarshal(response, &body); err != nil {
+			return err
+		}
+		n, err := body.Commit.Revision.Uint64()
+		if err != nil || revKey(n) != revision {
+			return fmt.Errorf("invalid stored receipt revision")
+		}
+		entry := driver.IdempotencyRecord{Commit: body.Commit}
+		if len(changeset) > 0 {
+			if err := json.Unmarshal(changeset, &entry.Changeset); err != nil {
+				return err
+			}
+		}
+		if err := visit(entry); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}

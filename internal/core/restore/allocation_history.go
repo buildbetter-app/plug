@@ -1,10 +1,9 @@
 package restore
 
 import (
-	"encoding/binary"
+	"bytes"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -31,27 +30,20 @@ func readAllocationHistory(a *dumpformat.Archive) (*allocationHistory, error) {
 	if err := decodeNativeLine(data, &rows); err != nil {
 		return nil, err
 	}
-	out := &allocationHistory{names: map[string]driver.NameReservation{}, counters: map[string]uint64{}, minted: map[string]bool{}, high: map[string]uint64{}}
-	var decoded []driver.DerivedRow
+	decoded := make([]driver.DerivedRow, 0, len(rows))
 	for _, row := range rows {
-		d := driver.DerivedRow{Key: row.Key, Value: row.Value}
-		decoded = append(decoded, d)
-		if strings.HasPrefix(d.Key, driver.NameRegistryPrefix) {
-			spelling, name, err := driver.DecodeNameReservation(d)
-			if err != nil {
-				return nil, err
-			}
-			out.names[spelling] = name
-		} else if prefix, ok := strings.CutPrefix(d.Key, "identity/v1/counter/"); ok && len(d.Value) == 8 {
-			out.counters[prefix] = binary.BigEndian.Uint64(d.Value)
-		}
+		decoded = append(decoded, driver.DerivedRow{Key: row.Key, Value: row.Value})
 	}
 	head, err := strconv.ParseUint(a.Manifest().NativeHead, 10, 64)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := encodeIdentityArchive(decoded, model.Natural64(head)); err != nil {
+	canonical, out, err := checkedIdentityArchive(decoded, model.Natural64(head))
+	if err != nil {
 		return nil, err
+	}
+	if !bytes.Equal(canonical, data) {
+		return nil, fmt.Errorf("noncanonical native identity archive")
 	}
 	records, ok := a.NativeMember("records/native.ndjson")
 	if !ok {

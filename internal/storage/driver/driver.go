@@ -1026,3 +1026,11 @@ type WriteTx interface {
 	// Rollback and Close remain idempotent.
 	Rollback(context.Context) error
 }
+
+// NativeAllocationReceiptReader streams duplicate responses that are still
+// retained within G4's window, strictly after the given cutover and through
+// the reader's pinned revision. Native full dumps compare these witnesses to
+// immutable changesets. Their expiry cannot remove allocation history.
+type NativeAllocationReceiptReader interface {
+	VisitRetainedAllocationReceipts(context.Context, model.Revision, func(IdempotencyRecord) error) error
+}
