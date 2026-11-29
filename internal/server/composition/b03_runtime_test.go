@@ -192,8 +192,11 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 	numeric := json.RawMessage("7")
 	legacy := seed(catalog(model.OpCreate, "integer", false), row(model.OpCreate, item, numeric), row(model.OpCreate, target, nil))
 	marked := seed(catalog(model.OpPatch, "integer", true), row(model.OpPatch, item, numeric))
+	// The selected bead still belongs to its earlier integer catalog when
+	// history.get pins a later revision at which only its catalog changed.
+	newerCatalog := seed(catalog(model.OpPatch, "string", true))
 	// This damaged version has a value the future schema would accept.
-	damaged := seed(row(model.OpPatch, item, json.RawMessage(`"wrong while numeric"`)))
+	damaged := seed(catalog(model.OpPatch, "integer", true), row(model.OpPatch, item, json.RawMessage(`"wrong while numeric"`)))
 	// The bead fields are valid at this revision. Only the edge violates its schema.
 	properties := model.LinkProperties{"weight": json.RawMessage(`"heavy"`)}
 	edgeOnly, err := json.Marshal(pipeline.Document{ID: item.ID, Type: "issue", Project: "b03-runtime",
@@ -268,6 +271,16 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 			}
 		})
 	}
+	t.Run("unchanged-version-crosses-a-catalog-change", func(t *testing.T) {
+		raw := runtimeJSONCall(t, transport, "history.get", map[string]any{"ref": item, "asOf": map[string]any{"revision": newerCatalog}}, "b03-runtime", "000000000000000000000000000000a6")
+		var got struct {
+			Revision model.Revision
+			Body     bead
+		}
+		if err := json.Unmarshal(raw, &got); err != nil || got.Revision != marked || string(got.Body.Fields.Estimate) != "7" || len(got.Body.Links) != 1 || string(got.Body.Links[0].Properties["weight"]) != "7" {
+			t.Fatalf("history.get = %s, error=%v", raw, err)
+		}
+	})
 	badAt := map[string]any{"revision": damaged}
 	runtimeRefusal(t, transport, "bead.get", map[string]any{"id": item, "asOf": badAt}, "internal_error")
 	runtimeRefusal(t, transport, "history.query", map[string]any{"asOf": badAt}, "internal_error")
