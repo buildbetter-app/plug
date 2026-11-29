@@ -73,14 +73,6 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 	if err != nil || revision == math.MaxUint64 {
 		return PlanResult{}, failure("invalid_params", "ontology source revision has no supported successor")
 	}
-	// The Beads-import source crosses the projects-as-nodes decoder boundary
-	// when its ontology is changed. Pin the candidate ontology revision in the
-	// stored source so native restore can distinguish a post-migration source
-	// from an older body that predates typed priority/template fields.
-	if current.guard.Ref.ID == "ontology/beads-import" {
-		candidateRevision := model.Natural64(revision + 1)
-		candidate.MigrationRevision = &candidateRevision
-	}
 	directives := make([]ontologymigration.Directive, 0, len(req.TypeMappings))
 	for _, mapping := range req.TypeMappings {
 		if mapping.Kind != string(ontologymigration.MapType) {

@@ -169,7 +169,7 @@ func TestPlanUsesActualRowsDefaultsAndDetachedRetainedRevision(t *testing.T) {
 	wantCode(t, err, "ontology_plan_stale")
 }
 
-func TestPlanPinsBeadsImportMigrationRevision(t *testing.T) {
+func TestPlanPreservesPreMigrationBeadsImportMarker(t *testing.T) {
 	store := memory.New()
 	t.Cleanup(func() { _ = store.Close() })
 	lease, err := store.Lease(context.Background(), "ontologyops-beads-import", driver.LeaseTTL)
@@ -189,8 +189,8 @@ func TestPlanPinsBeadsImportMigrationRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Changes.Document.MigrationRevision == nil || result.Changes.Document.MigrationRevision.String() != "2" {
-		t.Fatalf("beads-import plan marker=%v, want revision 2", result.Changes.Document.MigrationRevision)
+	if result.Changes.Document.MigrationRevision != nil {
+		t.Fatalf("pre-migration beads-import plan unexpectedly gained marker %v", result.Changes.Document.MigrationRevision)
 	}
 }
 
