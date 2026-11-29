@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sort"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -249,7 +250,7 @@ func (s *Service) protectedRequest(ctx context.Context, by model.PrincipalRef, p
 		if !exists || actual.record.Revision.String() != row.Before.Revision.String() {
 			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("ontology_plan_stale", "planned bead row revision changed")
 		}
-		beforeState := beadState(actual.doc)
+		beforeState := beadState(actual.doc, current.compiled.Effective(actual.doc.Project).ForStoredRevision(actual.record.Revision))
 		if !equalJSON(beforeState, row.Before.State) {
 			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("ontology_plan_stale", "planned bead row image changed")
 		}
@@ -343,12 +344,11 @@ func readFullBeads(ctx context.Context, r driver.Reader) ([]fullBead, error) {
 	}
 }
 
-func beadState(doc pipeline.Document) ontology.BeadState {
-	fields := cloneFields(doc.Fields)
+func beadState(doc pipeline.Document, effective ontology.Effective) ontology.BeadState {
+	fields := maps.Clone(doc.Fields)
 	status, _ := fields["status"].(string)
 	delete(fields, "status")
-	template, _ := fields["template"].(bool)
-	return ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Template: template, Fields: fields}
+	return effective.MigrationState(ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Fields: fields})
 }
 
 func cloneFields(fields map[string]any) map[string]any {

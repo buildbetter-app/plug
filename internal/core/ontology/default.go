@@ -145,3 +145,12 @@ func historicalFlagPasses(row BeadState) bool {
 	}
 	return matchFieldGuard(defaultFlagGuard(), Field{Type: "boolean", Default: false}, row.Fields)
 }
+
+// MigrationState retains the original v1 row digest, which also included
+// the projected flag. A marked source encodes only its authored type fields.
+func (e Effective) MigrationState(state BeadState) BeadState {
+	if e.LegacyContract() {
+		state.Template, _ = state.Fields[legacyFlagField].(bool)
+	}
+	return state
+}

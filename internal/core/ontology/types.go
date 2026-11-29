@@ -270,8 +270,8 @@ type Effective struct {
 // legacyBeadFields describes the fixed fields of the historical ledger format.
 func legacyBeadFields() map[string]Field {
 	return map[string]Field{
-		"priority": {Type: "integer", Default: json.Number("2"), Minimum: int64ptr(0), Maximum: int64ptr(4)},
-		"template": {Type: "boolean", Default: false},
+		legacyRankField: {Type: "integer", Default: json.Number("2"), Minimum: int64ptr(0), Maximum: int64ptr(4)},
+		legacyFlagField: {Type: "boolean", Default: false},
 	}
 }
 

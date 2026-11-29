@@ -30,7 +30,7 @@ func decodeRow(body []byte) (pipeline.Document, error) {
 	return pipeline.DecodeDocument(body)
 }
 
-func readRows(ctx context.Context, r driver.Reader, check func(pipeline.Document) error) ([]ontologymigration.Row, error) {
+func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, check func(pipeline.Document) error) ([]ontologymigration.Row, error) {
 	rows := []ontologymigration.Row{}
 	var cursor *driver.Cursor
 	for {
@@ -55,14 +55,8 @@ func readRows(ctx context.Context, r driver.Reader, check func(pipeline.Document
 			if !ok || status == "" {
 				return nil, failure("invalid_params", "stored bead is missing its status")
 			}
-			fields := make(map[string]any, len(doc.Fields))
-			for k, v := range doc.Fields {
-				if k != "status" {
-					fields[k] = v
-				}
-			}
-			template, _ := fields["template"].(bool)
-			rows = append(rows, ontologymigration.Row{Revision: record.Revision, State: ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Template: template, Fields: fields}})
+			effective := compiled.Effective(doc.Project).ForStoredRevision(record.Revision)
+			rows = append(rows, ontologymigration.Row{Revision: record.Revision, State: beadState(doc, effective)})
 		}
 		if page.NextCursor == nil {
 			return rows, nil
@@ -129,7 +123,7 @@ func (r rowSource) loadGraph(ctx context.Context, rows []ontologymigration.Row) 
 }
 
 func (r rowSource) read(ctx context.Context) ([]ontologymigration.Row, error) {
-	return readRows(ctx, r.r, func(doc pipeline.Document) error {
+	return readRows(ctx, r.r, r.current.compiled, func(doc pipeline.Document) error {
 		// A single protected source must cover every inventoried project.
 		ref, err := r.s.cfg.Source(doc.Project)
 		if err != nil {

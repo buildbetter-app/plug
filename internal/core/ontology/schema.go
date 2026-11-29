@@ -147,8 +147,8 @@ var historicalReadFields = legacyBeadFields()
 
 // The decoder's error order and public messages are part of the v1 wire contract.
 var historicalFieldChecks = [...]struct{ name, message string }{
-	{"template", "template must be a boolean consistent with the record view"},
-	{"priority", "priority must be an integer from P0 through P4"},
+	{legacyFlagField, "template must be a boolean consistent with the record view"},
+	{legacyRankField, "priority must be an integer from P0 through P4"},
 }
 
 func checkHistoricalFields(fields map[string]any) []Violation {
