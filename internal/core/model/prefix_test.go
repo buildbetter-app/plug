@@ -26,6 +26,30 @@ func TestPrefixDecisionChecksIdentityAndReceipt(t *testing.T) {
 			t.Fatalf("accepted %s", name)
 		}
 	}
+	for _, reserved := range []string{"global-default", "parent-counter"} {
+		for _, role := range []string{"source", "resolver"} {
+			t.Run(reserved+"_"+role, func(t *testing.T) {
+				decision := d
+				if role == "source" {
+					decision.Source = reserved
+				} else {
+					decision.ResolverID = reserved
+				}
+				result := OpResult{Ref: Ref{ID: id}, PrefixDecision: &decision}
+				data, err := json.Marshal(result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var decoded OpResult
+				if err := json.Unmarshal(data, &decoded); err == nil {
+					t.Fatal("decoded a receipt with conflicting resolver identities")
+				}
+				if ValidateAllocationReceipt(map[string]PrefixDecision{id: decision}, []OpResult{result}) == nil {
+					t.Fatal("accepted a conflicting resolver in both allocation and receipt")
+				}
+			})
+		}
+	}
 	var supplied Op
 	if json.Unmarshal([]byte(`{"kind":"create","type":"ordinary","fields":{},"prefixDecision":{}}`), &supplied) == nil {
 		t.Fatal("accepted caller-supplied decision")

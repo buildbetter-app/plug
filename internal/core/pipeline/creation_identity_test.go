@@ -231,3 +231,26 @@ func TestExplicitGlobalDefaultBypassesHostPrefixHook(t *testing.T) {
 		t.Fatalf("explicit global decision %+v, hook calls %d", created, called.Load())
 	}
 }
+
+func TestPrefixHookCannotMintWithBuiltInResolverIdentity(t *testing.T) {
+	for _, reserved := range []string{"global-default", "parent-counter"} {
+		t.Run(reserved, func(t *testing.T) {
+			h := setup(t)
+			hook := identityResolver(func(_ context.Context, c CreateContext) (model.PrefixDecision, error) {
+				return model.PrefixDecision{Prefix: "TEST-", Source: "custom", ResolverID: reserved, PolicyDigest: c.OntologyDigest}, nil
+			})
+			req := model.ChangeSet{Ops: []model.Op{namedOp("node")}}
+			writer := h.writer(WithCreationIdentity(markedIdentity, hook))
+			_, err := writer.Apply(t.Context(), by, req, meta(881))
+			var refusal *model.Error
+			if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported {
+				t.Fatalf("spoofed resolver identity returned %v", err)
+			}
+			fresh := h.writer(WithCreationIdentity(markedIdentity, nil))
+			got, err := fresh.Apply(t.Context(), by, req, meta(881))
+			if err != nil || got.Results[0].Ref.ID != "0000000001" {
+				t.Fatalf("refused hook consumed the key or the first ID: %+v, %v", got, err)
+			}
+		})
+	}
+}

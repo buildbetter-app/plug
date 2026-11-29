@@ -51,7 +51,7 @@ func (d PrefixDecision) ValidatePolicy() error {
 	if d.Prefix != "" && !ValidNodePrefix(d.Prefix) {
 		return fmt.Errorf("invalid node prefix")
 	}
-	if d.Source == "global-default" || d.Source == "parent-counter" {
+	if builtInResolver(d.Source) || builtInResolver(d.ResolverID) {
 		if d.ResolverID != d.Source {
 			return fmt.Errorf("invalid built-in creation policy identity")
 		}
@@ -59,6 +59,10 @@ func (d PrefixDecision) ValidatePolicy() error {
 		return fmt.Errorf("empty prefix requires the global default")
 	}
 	return nil
+}
+
+func builtInResolver(id string) bool {
+	return id == "global-default" || id == "parent-counter"
 }
 
 // ValidateID checks recorded evidence without consulting current policy.
