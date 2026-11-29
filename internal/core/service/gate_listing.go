@@ -51,14 +51,16 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	page := BeadPage{Items: []Bead{}, AsOf: AsOf{Revision: *view.At, Incarnation: view.Incarnation}}
 	type candidate struct {
 		bead     Bead
-		priority int
+		rank     int
+		declared ontology.ReadyTuple
 	}
+	effective := s.ontology.effective(req.Project)
 	candidates := map[string]candidate{}
 	accept := func(bead Bead) error {
 		if bead.Project != req.Project || bead.Type != ontology.GateType {
 			return nil
 		}
-		closed, _ := s.ontology.effective(bead.Project).SlotStatus(bead.Type, ontology.Close)
+		closed, _ := effective.SlotStatus(bead.Type, ontology.Close)
 		isClosed := closed != "" && bead.Status == closed
 		if bead.Kind == "workflow.item" {
 			isClosed = bead.Status == "closed"
@@ -66,8 +68,17 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		if !req.All && isClosed {
 			return nil
 		}
-		if template, _ := bead.Fields["template"].(bool); req.ExcludeTemplates && template {
-			return nil
+		if req.ExcludeTemplates {
+			st := ontology.BeadState{Type: bead.Type, Status: bead.Status, Fields: bead.Fields}
+			if effective.LegacyContract() {
+				// The Beads list projected a boolean flag on provider rows. A missing
+				// or non-boolean flag was not an exclusion.
+				if excluded, _ := ontology.IsTemplate(st); excluded {
+					return nil
+				}
+			} else if !effective.ReadyFieldsPass(st) {
+				return nil
+			}
 		}
 		if visible != nil {
 			allowed, err := visible(ctx, &bead)
@@ -78,11 +89,17 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 				return nil
 			}
 		}
-		priority, err := beadPriority(bead)
-		if err != nil {
-			return err
+		selected := candidate{bead: bead}
+		var violations []ontology.Violation
+		if effective.LegacyContract() {
+			selected.rank, violations = ontology.HistoricalReadyRank(bead.Fields)
+		} else {
+			selected.declared, violations = effective.ReadyTuple(bead.Type, bead.ID, bead.Fields, bead.CreatedAt)
 		}
-		candidates[bead.ID] = candidate{bead: bead, priority: priority}
+		if len(violations) != 0 {
+			return violationsError(violations)
+		}
+		candidates[bead.ID] = selected
 		return nil
 	}
 	var cursor *driver.Cursor
@@ -145,8 +162,11 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	}
 	sort.Slice(ordered, func(i, j int) bool {
 		a, b := ordered[i], ordered[j]
-		if a.priority != b.priority {
-			return a.priority < b.priority
+		if a.declared != nil {
+			return a.declared.Compare(b.declared) < 0
+		}
+		if a.rank != b.rank {
+			return a.rank < b.rank
 		}
 		if !a.bead.CreatedAt.Equal(b.bead.CreatedAt) {
 			return a.bead.CreatedAt.After(b.bead.CreatedAt)

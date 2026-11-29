@@ -2137,3 +2137,112 @@ func TestMarkedWorkflowReadyClaimAndCloseUseDeclaredFields(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMarkedGateListUsesDeclaredOrderAndRefusesLegacyFilter(t *testing.T) {
+	ctx := context.Background()
+	doc := ontology.DeclaredDefaultDocument()
+	gate := doc.Types["issue"]
+	gate.Name = "Gate"
+	gate.Fields = map[string]ontology.Field{
+		"priority": {Type: "string"}, "template": {Type: "boolean"},
+		"importance": {Type: "integer"}, "sample": {Type: "boolean", Default: false},
+	}
+	delete(doc.Types, "issue")
+	doc.Types[ontology.GateType] = gate
+	workflow := doc.Workflows[gate.Workflow]
+	workflow.ReadyOrder = []ontology.SortField{{Field: "fields.importance", Direction: "desc"}}
+	for _, rule := range workflow.Transitions {
+		for i, guard := range rule.Guards {
+			if guard.Kind == ontology.FieldEquals {
+				rule.Guards[i].Field = "fields.sample"
+			}
+		}
+	}
+	doc.Workflows[gate.Workflow] = workflow
+	snap, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(1)
+	snap, problems = snap.AtSourceRevision(rev, &rev)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	f := setup(t)
+	runtime := NewOntology(snap.Effective)
+	writer := pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime))
+	svc := New(f.store, f.lease, writer, WithOntology(runtime))
+	create := func(rank int, sample bool) string {
+		t.Helper()
+		result, err := svc.Create(ctx, anonymous, CreateRequest{Type: ontology.GateType, Fields: map[string]any{
+			"priority": "display", "template": true, "importance": rank, "sample": sample,
+		}}, meta(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Results[0].Ref.ID
+	}
+	low := create(1, false)
+	high := create(3, false)
+	hidden := create(5, true)
+	for _, tc := range []struct {
+		exclude bool
+		want    []string
+	}{{true, []string{high, low}}, {false, []string{hidden, high, low}}} {
+		page, err := svc.GateList(ctx, anonymous, GateListRequest{Project: "local", ExcludeTemplates: tc.exclude})
+		var ids []string
+		for _, item := range page.Items {
+			ids = append(ids, item.ID)
+		}
+		if err != nil || !slices.Equal(ids, tc.want) {
+			t.Fatalf("excludeTemplates=%t got %v, %v; want %v", tc.exclude, ids, err, tc.want)
+		}
+	}
+	requireLegacyFilterRefusal := func(err error) {
+		t.Helper()
+		wantCode(t, err, "invalid_params")
+		var typed *model.Error
+		if !errors.As(err, &typed) || typed.Data.Hint != "filter.priority is only available on a pre-migration Beads source" {
+			t.Fatal("missing specific filter refusal", err)
+		}
+	}
+
+	rank := 2
+	req := ReadyRequest{Project: "local", Filter: &Filter{Priority: &rank}}
+	_, err := svc.Ready(ctx, anonymous, req)
+	requireLegacyFilterRefusal(err)
+	_, err = svc.Blocked(ctx, anonymous, req)
+	requireLegacyFilterRefusal(err)
+	_, err = svc.History(ctx, anonymous, HistoryRequest{Project: req.Project, Filter: req.Filter})
+	requireLegacyFilterRefusal(err)
+	_, err = svc.ClaimNextWithOutcome(ctx, anonymous, ClaimNextRequest{Project: req.Project, Filter: req.Filter}, meta(t))
+	requireLegacyFilterRefusal(err)
+}
+
+func TestMarkedReadyRefusesLegacyWorkflowContinuations(t *testing.T) {
+	f := newRollbackWindowRuntime(t, "memory", false, nil)
+	snap, problems := ontology.Compile(ontology.DeclaredDefaultDocument(), nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(1)
+	snap, problems = snap.AtSourceRevision(rev, &rev)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	f.ontology.Refresh(snap)
+	ctx := context.Background()
+	current, err := f.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := PagePosition{AsOf: AsOf{Revision: current.Head, Incarnation: current.Incarnation}}
+	for _, phase := range []bool{false, true} {
+		pos.Workflow = phase
+		page, err := f.service.Ready(ctx, anonymous, ReadyRequest{Project: "local", Position: &pos})
+		var typed *model.Error
+		if !errors.As(err, &typed) || typed.Data.Code != "cursor_invalid" || typed.Data.Hint != "workflow cursor predates declared ready ordering; restart paging" || len(page.Items) != 0 {
+			t.Fatalf("legacy workflow phase %t has no marked ordering binding: page=%+v err=%+v", phase, page, err)
+		}
+	}
+}

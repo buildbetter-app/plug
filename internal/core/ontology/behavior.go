@@ -205,7 +205,7 @@ func (e Effective) ReadyTuple(typ, id string, fields map[string]any, created tim
 			case "enum", "string":
 				v.kind = "text"
 			}
-			if x == nil {
+			if !ok && x == nil {
 				v.missing = true
 				break
 			}

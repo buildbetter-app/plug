@@ -72,7 +72,7 @@ func liveReadyOrderKey(createdAt, at time.Time, priority int, revision model.Rev
 // readyOrderKeys reads the same pinned snapshot as the complete graph. Missing
 // or outdated projections are repaired in the answer from real creation time;
 // this read never publishes a derived changeset or invents a creation instant.
-func (o *Ontology) readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]storedBead, now time.Time) (map[string]readyOrderKey, error) {
+func readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]storedBead, now time.Time, effective ontology.Effective) (map[string]readyOrderKey, error) {
 	stored := map[string]pipeline.ReadySortKey{}
 	rows, err := r.DerivedRows(ctx, driver.DerivedSortKey, readyOrderPrefix)
 	if err != nil {
@@ -94,7 +94,6 @@ func (o *Ontology) readyOrderKeys(ctx context.Context, r driver.Reader, graph ma
 		if !known {
 			return nil, &model.Error{Message: "ready order requires persisted creation time", Data: model.ErrorData{Code: "internal_error", Details: map[string]any{"reason": "ready_creation_time_unavailable"}}}
 		}
-		effective := o.effective(row.doc.Project)
 		if !effective.LegacyContract() {
 			tuple, problems := effective.ReadyTuple(row.doc.Type, id, row.doc.Fields, createdAt)
 			if len(problems) != 0 {

@@ -149,6 +149,22 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 	return result, nil
 }
 
+// filter.priority belongs to the historical Beads selector. A marked ledger
+// may use the same spelling for an unrelated field of any declared type.
+func (s *Service) validateLegacyFilter(project string, filter *Filter) error {
+	if filter != nil && filter.Priority != nil && !s.ontology.effective(project).LegacyContract() {
+		return failure("invalid_params", "filter.priority is only available on a pre-migration Beads source")
+	}
+	return nil
+}
+
+func (s *Service) pageOptions(project, viewID, cursor string, filter *Filter, limit int) (int, error) {
+	if err := s.validateLegacyFilter(project, filter); err != nil {
+		return 0, err
+	}
+	return pageOptions(project, viewID, cursor, filter, limit)
+}
+
 func pageOptions(project, viewID, cursor string, filter *Filter, limit int) (int, error) {
 	if strings.TrimSpace(project) == "" {
 		return 0, failure("project_required", "supply a project")
@@ -307,11 +323,11 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 	// Membership is always evaluated against the complete current graph. P74
 	// applies only to the order of this exact set, before any page is cut.
 	eligible := map[string]storedBead{}
+	effective := s.ontology.effective(req.Project)
 	for _, id := range graphIDs {
 		row := graph[id]
 		st := state(row.doc)
 		readyFilter, included := readyFilterForRow(row, req.Filter, !req.claimNext)
-		effective := s.ontology.effective(st.Project)
 		if (parents != nil && !parents[id]) || !included || !matchesReadyFilter(row, req.Project, readyFilter) || !effective.ReadyFieldsPass(st) || !effective.ReadyEligible(st.Type, st.Status) {
 			continue
 		}
@@ -352,7 +368,7 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 		}
 		eligible[id] = row
 	}
-	keys, err := s.ontology.readyOrderKeys(ctx, r, eligible, now)
+	keys, err := readyOrderKeys(ctx, r, eligible, now, effective)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -376,7 +392,7 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 }
 
 func (s *Service) readyPage(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool) (BeadPage, error) {
-	limit, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
+	limit, err := s.pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -763,7 +779,7 @@ func (s *Service) ReadyWithFilter(ctx context.Context, by model.PrincipalRef, re
 }
 
 func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool) (BeadPage, error) {
-	limit, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
+	limit, err := s.pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -777,6 +793,9 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 		return s.readyPage(ctx, by, req, restartOnRevision)
 	}
 	workflowPhase := req.Position != nil && req.Position.Workflow
+	if req.Position != nil && (workflowPhase || req.Position.WorkflowSnapshot == nil) && !s.ontology.effective(req.Project).LegacyContract() {
+		return BeadPage{}, failure("cursor_invalid", "workflow cursor predates declared ready ordering; restart paging")
+	}
 	if req.Position != nil && !workflowPhase && req.Position.WorkflowSnapshot == nil && req.Position.ReadyMembership != "" {
 		return BeadPage{}, failure("cursor_invalid", "aggregate ready cursor is missing its snapshot binding")
 	}
@@ -1031,7 +1050,7 @@ func (s *Service) ClaimNextReadyPage(ctx context.Context, by model.PrincipalRef,
 // ClaimNext's terminal transaction probe uses this to inspect the same fresh
 // write snapshot after head acquisition without opening a second reader.
 func (s *Service) ReadyCandidates(ctx context.Context, by model.PrincipalRef, req ReadyRequest, reader driver.Reader) ([]Bead, error) {
-	if _, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, 1000); err != nil {
+	if _, err := s.pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, 1000); err != nil {
 		return nil, err
 	}
 	if reader == nil {
@@ -1043,7 +1062,7 @@ func (s *Service) ReadyCandidates(ctx context.Context, by model.PrincipalRef, re
 }
 
 func (s *Service) History(ctx context.Context, by model.PrincipalRef, req HistoryRequest) (BeadPage, error) {
-	limit, err := pageOptions(req.Project, "", req.Cursor, req.Filter, req.Limit)
+	limit, err := s.pageOptions(req.Project, "", req.Cursor, req.Filter, req.Limit)
 	if err != nil {
 		return BeadPage{}, err
 	}

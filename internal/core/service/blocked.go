@@ -36,7 +36,7 @@ func (s *Service) Blocked(ctx context.Context, by model.PrincipalRef, req ReadyR
 // BlockedWithFilter applies current subject and reason visibility before the
 // page boundary. A hidden or unresolved reason contributes only to counts.
 func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, req ReadyRequest, allowed ReadyAuthorizer) (BlockedPage, error) {
-	limit, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
+	limit, err := s.pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
 	if err != nil {
 		return BlockedPage{}, err
 	}

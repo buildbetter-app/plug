@@ -544,6 +544,9 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	if strings.TrimSpace(req.Project) == "" {
 		return nil, false, failure("project_required", "supply a project")
 	}
+	if err := s.validateLegacyFilter(req.Project, req.Filter); err != nil {
+		return nil, false, err
+	}
 	identity, err := ClaimNextRequestIdentity(req)
 	if err != nil {
 		return nil, false, failure("invalid_params", "invalid claimNext selector")
@@ -590,6 +593,9 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	}
 	if strings.TrimSpace(req.Project) == "" {
 		return nil, failure("project_required", "supply a project")
+	}
+	if err := s.validateLegacyFilter(req.Project, req.Filter); err != nil {
+		return nil, err
 	}
 	identity, err := ClaimNextRequestIdentity(req)
 	if err != nil {
@@ -745,6 +751,9 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 	}
 	if strings.TrimSpace(req.Project) == "" {
 		return port.WriteOutcome{}, failure("project_required", "supply a project")
+	}
+	if err := s.validateLegacyFilter(req.Project, req.Filter); err != nil {
+		return port.WriteOutcome{}, err
 	}
 	identity, err := ClaimNextRequestIdentity(req)
 	if err != nil {
