@@ -71,6 +71,9 @@ func (link *Link) UnmarshalJSON(data []byte) error {
 	}); err != nil {
 		return err
 	}
+	if err := model.ValidateStoredLinkIdentity(v.Kind, v.To); err != nil {
+		return err
+	}
 	*link = v
 	return nil
 }

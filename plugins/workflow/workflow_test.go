@@ -1507,6 +1507,53 @@ func TestB26RelationsRetainDistinctMetadata(t *testing.T) {
 	}
 }
 
+func checkWorkflowCheckpointLink(t *testing.T, direction, edge string, valid bool) {
+	t.Helper()
+	id := "a"
+	if direction == "inbound" {
+		id = "b"
+	}
+	raw := `{"runs":{},"items":{"` + id + `":{"id":"` + id + `","` + direction + `":[` + edge + `]}}, "receipts":{}}`
+	store := &testDurableState{value: []byte(raw), rev: 1}
+	p, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = p.readState(context.Background())
+	if (err == nil) != valid || string(store.value) != raw || store.rev != 1 {
+		t.Fatalf("checkpoint read err=%v, revision=%d; want valid %t and identical bytes", err, store.rev, valid)
+	}
+}
+
+func TestWorkflowCheckpointRequiresResolvedLinkIdentity(t *testing.T) {
+	for _, direction := range []string{"links", "inbound"} {
+		for name, edge := range map[string]string{
+			"missing source":    `{"to":{"id":"b"},"kind":"related"}`,
+			"null source":       `{"from":null,"to":{"id":"b"},"kind":"related"}`,
+			"empty source":      `{"from":"","to":{"id":"b"},"kind":"related"}`,
+			"wrong source type": `{"from":{"id":"a"},"to":{"id":"b"},"kind":"related"}`,
+			"missing kind":      `{"from":"a","to":{"id":"b"}}`,
+			"null kind":         `{"from":"a","to":{"id":"b"},"kind":null}`,
+			"empty kind":        `{"from":"a","to":{"id":"b"},"kind":""}`,
+			"missing target":    `{"from":"a","kind":"related"}`,
+			"null target":       `{"from":"a","to":null,"kind":"related"}`,
+			"empty target":      `{"from":"a","to":{"id":""},"kind":"related"}`,
+			"unresolved target": `{"from":"a","to":{"key":"b"},"kind":"related"}`,
+			"nonzero branch":    `{"from":"a","to":{"id":"b","branch":1},"kind":"related"}`,
+		} {
+			t.Run(direction+"/"+name, func(t *testing.T) {
+				checkWorkflowCheckpointLink(t, direction, edge, false)
+			})
+		}
+	}
+	t.Run("workflow target", func(t *testing.T) {
+		checkWorkflowCheckpointLink(t, "links", `{"from":"a","to":{"id":"workflow:item/b"},"kind":"related"}`, true)
+	})
+	t.Run("workflow source", func(t *testing.T) {
+		checkWorkflowCheckpointLink(t, "inbound", `{"from":"workflow:item/a","to":{"id":"b"},"kind":"a\u0000b"}`, true)
+	})
+}
+
 func TestWorkflowCheckpointRejectsAmbiguousPropertyContainers(t *testing.T) {
 	for _, direction := range []string{"links", "inbound"} {
 		for _, test := range []struct {
@@ -1521,16 +1568,7 @@ func TestWorkflowCheckpointRejectsAmbiguousPropertyContainers(t *testing.T) {
 		} {
 			t.Run(direction+"/"+test.name, func(t *testing.T) {
 				edge := `{"from":"a","to":{"id":"b"},"kind":"related"` + test.members + `}`
-				raw := `{"runs":{},"items":{"a":{"id":"a","` + direction + `":[` + edge + `]}},"receipts":{}}`
-				store := &testDurableState{value: []byte(raw), rev: 1}
-				p, err := New(store)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, _, err = p.readState(context.Background())
-				if (err == nil) != test.valid || string(store.value) != raw || store.rev != 1 {
-					t.Fatalf("checkpoint read err=%v, revision=%d; want valid %t and identical bytes", err, store.rev, test.valid)
-				}
+				checkWorkflowCheckpointLink(t, direction, edge, test.valid)
 			})
 		}
 	}

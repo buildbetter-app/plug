@@ -301,7 +301,7 @@ func validateLabels(labels []string) error {
 }
 
 func validateRelation(link RelationSpec) error {
-	if (link.Kind == "" || len(link.Kind) > 32 || !utf8.ValidString(link.Kind)) || !link.To.IsID() || link.To.Branch.String() != "0" || link.To.ID == "" {
+	if err := model.ValidateStoredLinkIdentity(link.Kind, link.To); err != nil {
 		return fail("invalid_params", "workflow relations require a kind and branch-zero target")
 	}
 	if link.Metadata != nil {
@@ -607,6 +607,12 @@ func (relation *relationState) UnmarshalJSON(data []byte) error {
 		"from": &v.From, "to": &v.To, "kind": &v.Kind,
 		"properties": &v.Properties, "metadata": &v.Metadata,
 	}); err != nil {
+		return err
+	}
+	if v.From == "" {
+		return fmt.Errorf("stored workflow link requires a nonempty source ID")
+	}
+	if err := model.ValidateStoredLinkIdentity(v.Kind, v.To); err != nil {
 		return err
 	}
 	*relation = v

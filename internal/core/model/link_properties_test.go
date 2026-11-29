@@ -142,3 +142,59 @@ func TestLinkOperationRejectsAmbiguousPropertyContainers(t *testing.T) {
 		t.Fatalf("legacy encoding changed: %s, %v", raw, err)
 	}
 }
+
+func TestLinkOperationRequiresTypedIdentityMembers(t *testing.T) {
+	for _, field := range []string{"kind", "linkKind", "from", "to"} {
+		for _, value := range []string{"missing", "null", "123"} {
+			t.Run(field+"/"+value, func(t *testing.T) {
+				members := map[string]json.RawMessage{
+					"kind":     json.RawMessage(`"link"`),
+					"linkKind": json.RawMessage(`"related"`),
+					"from":     json.RawMessage(`{"id":"a"}`),
+					"to":       json.RawMessage(`{"key":"b"}`),
+				}
+				if value == "missing" {
+					delete(members, field)
+				} else {
+					members[field] = json.RawMessage(value)
+				}
+				raw, err := json.Marshal(members)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, dst := range []any{new(LinkOp), new(Op)} {
+					if err := json.Unmarshal(raw, dst); err == nil {
+						t.Fatalf("%T accepted %s", dst, raw)
+					}
+				}
+			})
+		}
+	}
+	for _, raw := range []string{
+		`{"targetKind":"external","kind":"link","from":{"id":"a"},"to":{"key":"b"},"linkKind":"related"}`,
+		`{"targetKind":"external","kind":"link","from":{"id":"a"},"to":{"id":"b","branch":1},"linkKind":"related"}`,
+		`{"kind":"unlink","from":{"id":"a"},"to":{"id":"b"},"linkKind":"related","properties":{}}`,
+	} {
+		for _, dst := range []any{new(LinkOp), new(Op)} {
+			if err := json.Unmarshal([]byte(raw), dst); err == nil {
+				t.Fatalf("%T accepted %s", dst, raw)
+			}
+		}
+	}
+	for _, raw := range []string{
+		`{"kind":"link","from":{"key":"a"},"to":{"key":"b"},"linkKind":"related"}`,
+		`{"targetKind":"external","kind":"unlink","from":{"id":"a"},"to":{"id":"tracker/1"},"linkKind":"a\u0000b"}`,
+		// The v1 public schema leaves empty strings to write-time validation.
+		`{"kind":"link","from":{"id":"a"},"to":{"id":"b"},"linkKind":""}`,
+	} {
+		for _, dst := range []any{new(LinkOp), new(Op)} {
+			if err := json.Unmarshal([]byte(raw), dst); err != nil {
+				t.Fatalf("%T rejected %s: %v", dst, raw, err)
+			}
+			encoded, err := json.Marshal(dst)
+			if err != nil || string(encoded) != raw {
+				t.Fatalf("%T changed historical encoding %s to %s: %v", dst, raw, encoded, err)
+			}
+		}
+	}
+}

@@ -237,6 +237,23 @@ func (k *LinkTargetKind) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ValidLinkKind accepts historical opaque dependency kinds as well as named ones.
+func ValidLinkKind(kind string) bool {
+	return kind != "" && len(kind) <= 32 && utf8.ValidString(kind)
+}
+
+// ValidateStoredLinkIdentity checks the resolved edge written into a record or
+// workflow checkpoint. A request can still reference an earlier create by key.
+func ValidateStoredLinkIdentity(kind string, target Ref) error {
+	if !ValidLinkKind(kind) {
+		return fmt.Errorf("link kind must contain 1 to 32 UTF-8 bytes")
+	}
+	if err := target.Validate(); err != nil || !target.IsID() || target.ID == "" || !utf8.ValidString(target.ID) || !target.Branch.IsZero() {
+		return fmt.Errorf("stored link target requires a nonempty ID on branch zero")
+	}
+	return nil
+}
+
 // ValidateLinkTarget validates the explicit external arm without interpreting
 // its ID. Local references retain the producer's ordinary resolution rules.
 func ValidateLinkTarget(kind LinkTargetKind, target Ref) error {
@@ -429,6 +446,9 @@ type LinkOp struct {
 // presence before encoding/json can overwrite a duplicate or fold its case.
 // The caller supplies a fresh table of exact JSON names and destinations.
 func DecodeLinkMembers(data []byte, members map[string]any) error {
+	if !utf8.Valid(data) {
+		return fmt.Errorf("link must be valid UTF-8")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
@@ -460,10 +480,30 @@ func DecodeLinkMembers(data []byte, members map[string]any) error {
 
 func (op *LinkOp) UnmarshalJSON(data []byte) error {
 	var v LinkOp
-	if err := DecodeLinkMembers(data, map[string]any{
+	// OpenRPC permits an explicit empty string here. The write pipeline
+	// validates its value, but both wire decoders require a string member.
+	var linkKind *string
+	members := map[string]any{
 		"targetKind": &v.TargetKind, "kind": &v.Kind, "from": &v.From, "to": &v.To,
-		"linkKind": &v.LinkKind, "properties": &v.Properties, "metadata": &v.Metadata,
-	}); err != nil {
+		"linkKind": &linkKind, "properties": &v.Properties, "metadata": &v.Metadata,
+	}
+	if err := DecodeLinkMembers(data, members); err != nil {
+		return err
+	}
+	if linkKind == nil {
+		return fmt.Errorf("link operation requires a string linkKind")
+	}
+	v.LinkKind = *linkKind
+	if _, omitted := members["metadata"]; !omitted && v.Metadata == nil {
+		return fmt.Errorf("link metadata must be an object")
+	}
+	if err := v.From.Validate(); err != nil {
+		return fmt.Errorf("link from: %w", err)
+	}
+	if err := v.To.Validate(); err != nil {
+		return fmt.Errorf("link to: %w", err)
+	}
+	if err := validateLink(v); err != nil {
 		return err
 	}
 	*op = v
@@ -818,10 +858,7 @@ func (o *Op) UnmarshalJSON(data []byte) error {
 		decoded.Reparent = &value
 	case OpLink, OpUnlink:
 		var value LinkOp
-		if err := decodeStrict(data, &value, "kind", "from", "to", "linkKind"); err != nil {
-			return err
-		}
-		if err := validateLink(value); err != nil {
+		if err := value.UnmarshalJSON(data); err != nil {
 			return err
 		}
 		decoded.Link = &value

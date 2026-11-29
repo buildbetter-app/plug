@@ -448,8 +448,44 @@ func TestCustomOntologyWritesAcrossMigrationRevision(t *testing.T) {
 	}
 }
 
+func checkStoredLink(t *testing.T, edge string, valid bool) {
+	t.Helper()
+	body := []byte(`{"id":"a","type":"issue","fields":{"status":"todo"},"links":[` + edge + `]}`)
+	record := driver.Record{Ref: model.Ref{ID: "a"}, Kind: "bead", Revision: model.Natural64(1), Body: body}
+	_, pipelineErr := pipeline.DecodeDocument(body)
+	_, readErr := NewOntology(nil).decodeRecord(record)
+	restoreErr := ValidateNativeRestoreRecords([]driver.Record{record})
+	if (pipelineErr == nil) != valid || (readErr == nil) != valid || (restoreErr == nil) != valid {
+		t.Fatalf("pipeline=%v, service=%v, restore=%v; want valid %t", pipelineErr, readErr, restoreErr, valid)
+	}
+}
+
+func TestDurableReadAndRestoreRequireResolvedLinkIdentity(t *testing.T) {
+	for name, edge := range map[string]string{
+		"missing kind":       `{"to":{"id":"b"}}`,
+		"null kind":          `{"kind":null,"to":{"id":"b"}}`,
+		"empty kind":         `{"kind":"","to":{"id":"b"}}`,
+		"long kind":          `{"kind":"123456789012345678901234567890123","to":{"id":"b"}}`,
+		"invalid UTF-8 kind": `{"kind":"` + string([]byte{0xff}) + `","to":{"id":"b"}}`,
+		"missing target":     `{"kind":"related"}`,
+		"null target":        `{"kind":"related","to":null}`,
+		"missing target ID":  `{"kind":"related","to":{}}`,
+		"null target ID":     `{"kind":"related","to":{"id":null}}`,
+		"empty target ID":    `{"kind":"related","to":{"id":""}}`,
+		"unresolved target":  `{"kind":"related","to":{"key":"b"}}`,
+		"nonzero branch":     `{"kind":"related","to":{"id":"b","branch":1}}`,
+	} {
+		t.Run(name, func(t *testing.T) { checkStoredLink(t, edge, false) })
+	}
+	t.Run("legacy local", func(t *testing.T) {
+		checkStoredLink(t, `{"to":{"id":"b"},"kind":"related"}`, true)
+	})
+	t.Run("opaque external", func(t *testing.T) {
+		checkStoredLink(t, `{"targetKind":"external","to":{"id":"tracker/1","branch":0},"kind":"a\u0000b"}`, true)
+	})
+}
+
 func TestDurableReadAndRestoreRejectAmbiguousPropertyContainers(t *testing.T) {
-	runtime := NewOntology(nil)
 	for _, test := range []struct {
 		name, members string
 		valid         bool
@@ -461,14 +497,7 @@ func TestDurableReadAndRestoreRejectAmbiguousPropertyContainers(t *testing.T) {
 		{"case alias", `,"properties":{},"Properties":{}`, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			body := []byte(`{"id":"a","type":"issue","fields":{"status":"todo"},"links":[{"kind":"related","to":{"id":"b"}` + test.members + `}]}`)
-			record := driver.Record{Ref: model.Ref{ID: "a"}, Kind: "bead", Revision: model.Natural64(1), Body: body}
-			_, pipelineErr := pipeline.DecodeDocument(body)
-			_, readErr := runtime.decodeRecord(record)
-			restoreErr := ValidateNativeRestoreRecords([]driver.Record{record})
-			if (pipelineErr == nil) != test.valid || (readErr == nil) != test.valid || (restoreErr == nil) != test.valid {
-				t.Fatalf("pipeline=%v, service=%v, restore=%v; want valid %t", pipelineErr, readErr, restoreErr, test.valid)
-			}
+			checkStoredLink(t, `{"kind":"related","to":{"id":"b"}`+test.members+`}`, test.valid)
 		})
 	}
 }
