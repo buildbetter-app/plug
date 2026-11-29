@@ -54,6 +54,18 @@ func clone[T any](v T) (T, error) {
 		return result, err
 	}
 	err = decode(data, &result)
+	if err == nil {
+		// Public operation JSON excludes the trusted creation decision. Preserve
+		// it only when detaching proposals already prepared by this Writer.
+		switch original := any(v).(type) {
+		case port.ProposedChange:
+			copyPrefixDecisions(any(result).(port.ProposedChange).Changes, original.Changes)
+		case port.CommittedChange:
+			copyPrefixDecisions(any(result).(port.CommittedChange).Changes, original.Changes)
+		case []port.Change:
+			copyPrefixDecisions(any(result).([]port.Change), original)
+		}
+	}
 	return result, err
 }
 

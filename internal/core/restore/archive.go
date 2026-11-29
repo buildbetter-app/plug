@@ -1719,6 +1719,10 @@ func validateNativeHistory(archive *dumpformat.Archive) error {
 		return fmt.Errorf("native archive has no changesets")
 	}
 	var lastRevision uint64
+	allocationAudit, err := readAllocationHistory(archive)
+	if err != nil {
+		return err
+	}
 	seenChangesets := map[string]bool{}
 	for _, line := range nativeLines(changesetsData) {
 		var changeset model.Changeset
@@ -1733,6 +1737,9 @@ func validateNativeHistory(archive *dumpformat.Archive) error {
 			return fmt.Errorf("native changesets are not strictly ordered")
 		}
 		lastRevision = changesetRevision
+		if err := allocationAudit.check(changeset, changesetRevision); err != nil {
+			return err
+		}
 		if seenChangesets[changeset.Revision.String()] {
 			return fmt.Errorf("duplicate native changeset")
 		}
@@ -1745,6 +1752,11 @@ func validateNativeHistory(archive *dumpformat.Archive) error {
 			if fromErr != nil || fromRevision >= changesetRevision {
 				return fmt.Errorf("invalid native changeset record reference")
 			}
+		}
+	}
+	if manifest.History == "full" {
+		if err := allocationAudit.complete(); err != nil {
+			return err
 		}
 	}
 	if manifest.History == "head" && len(seenChangesets) != 0 {

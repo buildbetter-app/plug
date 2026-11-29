@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "wire",
-    srcs = ["catalog.go", "error.go", "json.go", "meta.go", "node_catalog.go", "node_inputs.go", "schema.go"],
+    srcs = ["allocation_schema.go", "catalog.go", "error.go", "json.go", "meta.go", "node_catalog.go", "node_inputs.go", "schema.go"],
     embedsrcs = ["catalog.json"],
     importpath = "github.com/buildbetter-app/plugs/internal/api/wire",
     visibility = ["//:__subpackages__"],

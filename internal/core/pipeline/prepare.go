@@ -19,17 +19,18 @@ import (
 )
 
 type pending struct {
-	priorSlug string
-	ref       model.Ref
-	kind      string
-	doc       Document
-	memory    *MemoryDocument
-	rawMemory json.RawMessage
-	before    json.RawMessage
-	revision  model.Revision
-	deleted   bool
-	setBy     map[string]string
-	replaced  *bool
+	priorSlug      string
+	ref            model.Ref
+	kind           string
+	doc            Document
+	memory         *MemoryDocument
+	rawMemory      json.RawMessage
+	before         json.RawMessage
+	revision       model.Revision
+	deleted        bool
+	setBy          map[string]string
+	replaced       *bool
+	prefixDecision *model.PrefixDecision
 	// allocatorPrefix/Expected are set only for IDs previewed from a
 	// transaction-capable allocator. A parent with no prefix uses its internal
 	// parent-only counter. The expected value is checked
@@ -77,11 +78,14 @@ func memoryMethod(method string) bool {
 }
 
 type prepared struct {
-	cachedIdentityEpoch *bool
-	population          *populationCache
-	snapshot            *snapshotReader
-	writes              map[string]*pending
-	proposal            port.ProposedChange
+	cachedIdentityEpoch    *bool
+	population             *populationCache
+	snapshot               *snapshotReader
+	writes                 map[string]*pending
+	proposal               port.ProposedChange
+	identityCounters       map[string]uint64
+	inheritedChildCounters map[string]uint64
+	allocations            map[string]model.PrefixDecision
 	// Ordered images are private core input for typed close guard validation.
 	ordered []port.Change
 	closes  map[string]bool
@@ -301,7 +305,36 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			var allocatorHash *driver.HashInput
 			var e error
 			createdAt := w.cfg.now().UTC()
-			if parent != nil {
+			creationContext, e := w.creationPolicy(ctx, p, by, c)
+			if e != nil {
+				return nil, e
+			}
+			if creationContext != nil {
+				d, err := w.decidePrefix(ctx, *creationContext, parent)
+				if err != nil {
+					return nil, err
+				}
+				if p.allocations == nil {
+					p.allocations = map[string]model.PrefixDecision{}
+				}
+				if parent == nil {
+					id, e = p.nextNodeID(ctx, &d, c.Slug)
+				} else {
+					id, e = p.fallbackChildID(ctx, parent.ID)
+					if e == nil {
+						var n uint64
+						n, e = driver.ChildNumber(parent.ID, id)
+						d.Counter = fmt.Sprint(n)
+						allocatorChild, allocatorExpected = parent.ID, id
+					}
+				}
+				if e == nil {
+					e = p.recordAllocation(id, d)
+				}
+				c.PrefixDecision = &d
+			} else if c.Name != "" || len(c.Slug) != 0 {
+				return nil, failure(model.CodeUnsupported, "node name and slug require the identity migration")
+			} else if parent != nil {
 				id, allocatorPrefix, allocatorExpected, allocatorChild, e = p.nextChildAllocatorID(ctx, project, parent.ID, w.cfg.newID, w.cfg.newAllocatorChildID)
 			} else {
 				creator, principalErr := driver.PrincipalKey(by)
@@ -330,12 +363,20 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				return nil, errStale
 			}
 			current = &pending{ref: target, kind: "bead", doc: Document{ID: id, Type: c.Type, Project: project, Parent: parent, Fields: map[string]any{}, CreatedAt: &createdAt}, setBy: map[string]string{"createdAt": "core"}, allocatorPrefix: allocatorPrefix, allocatorExpected: allocatorExpected, allocatorChild: allocatorChild, allocatorHash: allocatorHash}
+			current.prefixDecision = c.PrefixDecision
 			p.writes[id] = current
 			p.createdBeadIDs = append(p.createdBeadIDs, id)
 			if parent != nil {
 				current.setBy["parent"] = "request"
 			}
 			p.hierarchyEdits = append(p.hierarchyEdits, hierarchyEdit{id: id, parent: parentID(parent), create: true})
+			if creationContext != nil {
+				if err = setNodeIdentity(current, creationContext.Name, c.Slug, c.Fields, true); err != nil {
+					return nil, err
+				}
+				current.doc.CreatedBy = &by
+				current.doc.UpdatedAt = &createdAt
+			}
 			if err = applyFields(current, c.Fields, "request"); err != nil {
 				return nil, err
 			}
@@ -1270,12 +1311,25 @@ func (p *prepared) fallbackChildID(ctx context.Context, parent string) (string, 
 	if err != nil {
 		return "", err
 	}
+	if p.allocations != nil {
+		if _, newParent := p.allocations[parent]; !newParent {
+			inherited, err := p.inheritedChildCounter(ctx, parent)
+			if err != nil {
+				return "", err
+			}
+			observed = max(observed, inherited)
+		}
+	}
 	for {
 		id, err := state.Next(observed)
 		if err != nil {
 			return "", err
 		}
-		used, err := p.allocatorOccupied(ctx, id)
+		occupied := p.allocatorOccupied
+		if p.allocations != nil {
+			occupied = p.identityOccupied
+		}
+		used, err := occupied(ctx, id)
 		if err != nil || !used {
 			return id, err
 		}

@@ -253,6 +253,9 @@ func (p *prepared) events(revision model.Revision, changes []model.ChangeRecord)
 	if p.audit == nil {
 		return nil, nil, nil
 	}
+	if len(changes) == 0 && len(p.allocations) != 0 {
+		return nil, p.audit.context.Chain, nil
+	}
 	events := make([]model.EventDescriptor, 0, len(changes))
 	for index, change := range changes {
 		pending := p.writes[change.Ref.ID]

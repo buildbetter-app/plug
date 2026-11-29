@@ -553,10 +553,13 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 	if when.IsZero() {
 		when = s.now().UTC()
 	}
-	entry := model.Changeset{Revision: revision, Branch: model.Natural64(0), Incarnation: header.Incarnation, Kind: header.Kind, Time: when, Principal: header.Principal, Chain: header.Chain, IdempotencyKey: header.IdempotencyKey, Mutators: header.Mutators, Changes: header.Changes, Events: header.Events}
+	entry := model.Changeset{Revision: revision, Branch: model.Natural64(0), Incarnation: header.Incarnation, Kind: header.Kind, Time: when, Principal: header.Principal, Chain: header.Chain, IdempotencyKey: header.IdempotencyKey, Allocations: header.Allocations, Mutators: header.Mutators, Changes: header.Changes, Events: header.Events}
 	// Validate the complete plan against the actual changes and allocated
 	// revision before preparing any graph, log or receipt publication. Nil
 	// retains the legacy ChangeRecord index space; an empty plan is invalid.
+	if err := model.ValidateAllocationReceipt(header.Allocations, header.Response.Results); err != nil {
+		return model.Changeset{}, err
+	}
 	if err := entry.ValidateEvents(); err != nil {
 		return model.Changeset{}, fmt.Errorf("memory: event plan: %w", err)
 	}

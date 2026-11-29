@@ -110,6 +110,7 @@ internal/acceptance/harness_test.go
 internal/acceptance/inputs.go
 internal/acceptance/projection.go
 internal/acceptance/trace.go
+internal/api/wire/allocation_schema.go
 internal/api/wire/link_properties_contract_test.go
 internal/cli/BUILD.bazel
 internal/cli/README.md
@@ -299,6 +300,8 @@ internal/core/model/node_ref.go
 internal/core/model/node_ref_test.go
 internal/core/model/plug_uri.go
 internal/core/model/precondition.go
+internal/core/model/prefix.go
+internal/core/model/prefix_test.go
 internal/core/model/principal.go
 internal/core/model/ref.go
 internal/core/model/response.go
@@ -383,6 +386,8 @@ internal/core/pipeline/callbacks.go
 internal/core/pipeline/callbacks_test.go
 internal/core/pipeline/checkpoint_mutation.go
 internal/core/pipeline/claim_recovery.go
+internal/core/pipeline/creation_identity.go
+internal/core/pipeline/creation_identity_test.go
 internal/core/pipeline/dependency.go
 internal/core/pipeline/document.go
 internal/core/pipeline/gate.go
@@ -437,6 +442,8 @@ internal/core/recordimage/ancestor.go
 internal/core/recordimage/document.go
 internal/core/recordimage/edge.go
 internal/core/restore/BUILD.bazel
+internal/core/restore/allocation_history.go
+internal/core/restore/allocation_history_test.go
 internal/core/restore/archive.go
 internal/core/restore/b17_connected_query_test.go
 internal/core/restore/b17_data_test.go

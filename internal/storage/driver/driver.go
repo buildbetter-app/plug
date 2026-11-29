@@ -402,6 +402,7 @@ const (
 )
 
 type ChangesetHeader struct {
+	Allocations map[string]model.PrefixDecision
 	// AttemptID identifies an invocation, independently of request equivalence.
 	// It is private receipt metadata, never public changeset provenance.
 	AttemptID      string

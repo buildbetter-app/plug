@@ -36,6 +36,9 @@ type PostBinding struct {
 
 type config struct {
 	identityEpoch       func(context.Context, port.SnapshotReader) (bool, error)
+	creationContext     CreationContextSource
+	creationRevision    func(context.Context, port.SnapshotReader) (model.Revision, error)
+	prefixResolver      PrefixResolver
 	coverage            ProtectedCoverageBuilder
 	ontology            port.Ontology
 	audit               port.OntologyAudit

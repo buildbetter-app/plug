@@ -33,6 +33,9 @@ func (w *Writer) resolvePublication(ctx context.Context, principal string, by mo
 	// Only this invocation's token proves it published. Its existing write
 	// authorization covers returning its own result, even after a lost ack.
 	if entry.AttemptID == attemptID {
+		if model.ValidateAllocationReceipt(entry.Changeset.Allocations, entry.Commit.Results) != nil {
+			return port.WriteOutcome{}, true, responseUnavailable(meta, entry.Commit.Revision, false)
+		}
 		if entry.ResponsePending {
 			err := responseUnavailable(meta, entry.Commit.Revision, true)
 			w.observePhaseSince(ctx, PhaseReplay, started, err)
@@ -147,6 +150,9 @@ func (w *Writer) loadResponse(ctx context.Context, principal string, meta model.
 	}
 	if entry.RequestHash != hash || entry.Commit.Revision.String() != revision.String() {
 		return nil, responseUnavailable(meta, revision, true)
+	}
+	if err := model.ValidateAllocationReceipt(entry.Changeset.Allocations, entry.Commit.Results); err != nil {
+		return nil, err
 	}
 	return entry, nil
 }

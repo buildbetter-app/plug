@@ -53,15 +53,16 @@ const (
 )
 
 type CreateOp struct {
-	Name         string          `json:"name,omitempty"`
-	Slug         json.RawMessage `json:"slug,omitempty"`
-	Kind         OpKind          `json:"kind"`
-	Key          string          `json:"key,omitempty"`
-	Type         string          `json:"type"`
-	Fields       map[string]any  `json:"fields"`
-	Parent       *Ref            `json:"parent,omitempty"`
-	Project      string          `json:"project,omitempty"`
-	TargetStatus *string         `json:"targetStatus,omitempty"`
+	Name           string          `json:"name,omitempty"`
+	Slug           json.RawMessage `json:"slug,omitempty"`
+	Kind           OpKind          `json:"kind"`
+	Key            string          `json:"key,omitempty"`
+	Type           string          `json:"type"`
+	Fields         map[string]any  `json:"fields"`
+	Parent         *Ref            `json:"parent,omitempty"`
+	Project        string          `json:"project,omitempty"`
+	TargetStatus   *string         `json:"targetStatus,omitempty"`
+	PrefixDecision *PrefixDecision `json:"-"` // attached only to the trusted, detached create proposal
 }
 type PatchOp struct {
 	Name   string          `json:"name,omitempty"`
