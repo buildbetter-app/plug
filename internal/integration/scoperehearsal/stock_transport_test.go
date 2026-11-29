@@ -194,7 +194,7 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		return commit.Revision
 	}
 	at := write("1", edge("parent-child", "scope-now", "private parent"), edge("related", "scope-old", "private ordinary"), edge("related", "scope-gone", "visible relation"))
-	write("2", model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: child, Name: "Updated child"}})
+	write("2", model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: child, Name: "Updated child", Fields: map[string]any{}}})
 
 	// CLI and raw calls use the authenticated JSON-RPC transport on loopback.
 	// The node request exercises the existing DNS-bound HTTPS handler in process.
