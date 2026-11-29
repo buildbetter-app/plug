@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "restore",
-    srcs = ["allocation_history.go", "archive.go", "native_hierarchy.go", "node_identity.go", "reverse_archive.go"],
+    srcs = ["allocation_history.go", "archive.go", "native_hierarchy.go", "node_identity.go", "reverse_archive.go", "slug_history.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/restore",
     visibility = ["//:__subpackages__"],
     deps = [

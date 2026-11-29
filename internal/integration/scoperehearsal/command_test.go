@@ -619,6 +619,44 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 	t.Run("modify-only CLI writes", func(t *testing.T) {
 		checkModifyOnlyNodeWrites(t, store, lease, runtime, id)
 	})
+	t.Run("full and head backups retain every slug interval", func(t *testing.T) {
+		authorized = true
+		// Keep the acquisition offset inside a valid interval even when this
+		// subtest runs alone and the CLI edits above are skipped.
+		meta.IdempotencyKey = strings.Repeat("4", 32)
+		if _, err := svc.Update(ctx, by, service.UpdateRequest{ID: id, Name: "Studio backup fixture"}, meta); err != nil {
+			t.Fatal(err)
+		}
+		for _, edit := range []struct{ slug, key string }{{`"studio-south"`, "5"}, {"null", "e"}, {`"studio-final"`, "f"}} {
+			meta.IdempotencyKey = strings.Repeat(edit.key, 32)
+			if _, err := svc.Update(ctx, by, service.UpdateRequest{ID: id, Slug: json.RawMessage(edit.slug)}, meta); err != nil {
+				t.Fatal(err)
+			}
+		}
+		del := model.Op{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: id}}
+		if _, err := writer.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{del}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("8", 32)}); err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{"full", "head"} {
+			raw, mf, err := restore.Dump(ctx, store, mode)
+			if err != nil || len(raw) == 0 || mf.Files["allocator/node-identities.json"].Size == 0 {
+				t.Fatalf("healthy %s dump after rename, clear and delete: %v", mode, err)
+			}
+			for _, fault := range []string{"omit retired studio", "omit cleared studio-south", "omit deleted studio-final", "later studio retirement", "later studio-north acquisition", "wrong retired owner", "invented retired slug", "missing retained slug version"} {
+				out, _, err := restore.Dump(ctx, identityDumpFault{store, fault}, mode)
+				if err == nil || len(out) != 0 {
+					t.Fatalf("%s published archive with %s", mode, fault)
+				}
+				want := "permanent slug intervals"
+				if fault == "missing retained slug version" {
+					want = "matching retained version"
+				}
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("%s/%s refused for unrelated reason: %v", mode, fault, err)
+				}
+			}
+		}
+	})
 }
 
 // The address check and all Writer stages share one sponsored agent's
@@ -886,6 +924,53 @@ func (r identityDumpReader) Query(ctx context.Context, q driver.Query) (driver.P
 		}
 	}
 	return p, err
+}
+func (r identityDumpReader) DerivedRows(ctx context.Context, table driver.DerivedTable, prefix string) ([]driver.DerivedRow, error) {
+	rows, err := r.Reader.DerivedRows(ctx, table, prefix)
+	if err != nil || table != driver.DerivedReferenceIndex || prefix != "identity/v1/" {
+		return rows, err
+	}
+	out := make([]driver.DerivedRow, 0, len(rows))
+	for _, row := range rows {
+		if strings.HasPrefix(row.Key, driver.NameRegistryPrefix) {
+			name, claim, err := driver.DecodeNameReservation(row)
+			if err != nil {
+				return nil, err
+			}
+			if claim.Kind == driver.NameSlug && !claim.Retired.IsZero() {
+				switch {
+				case r.fault == "omit retired studio" && name == "studio", r.fault == "omit cleared studio-south" && name == "studio-south", r.fault == "omit deleted studio-final" && name == "studio-final":
+					continue
+				case r.fault == "later studio retirement" && name == "studio":
+					n, _ := claim.Retired.Uint64()
+					claim.Retired = model.Natural64(n + 1)
+				case r.fault == "later studio-north acquisition" && name == "studio-north":
+					n, _ := claim.From.Uint64()
+					claim.From = model.Natural64(n + 1)
+				case r.fault == "wrong retired owner" && name == "studio":
+					claim.ID = "scope-now"
+				case r.fault == "invented retired slug" && name == "studio":
+					out = append(out, driver.DerivedRow{Key: driver.NameRegistryKey("never-observed").Key, Value: row.Value})
+				}
+				row.Value, err = json.Marshal(claim)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		out = append(out, row)
+	}
+	slices.SortFunc(out, func(a, b driver.DerivedRow) int { return strings.Compare(a.Key, b.Key) })
+	return out, nil
+}
+func (r identityDumpReader) Versions(ctx context.Context, ref model.Ref, q driver.PageReq) (driver.Page[driver.Version], error) {
+	page, err := r.Reader.Versions(ctx, ref, q)
+	if err == nil && r.fault == "missing retained slug version" {
+		page.Items = slices.DeleteFunc(page.Items, func(v driver.Version) bool {
+			return bytes.Contains(v.Body, []byte(`"studio-final"`)) || bytes.Contains(v.Patch, []byte(`"studio-final"`))
+		})
+	}
+	return page, err
 }
 func (r identityDumpReader) Changesets(ctx context.Context, c *driver.Cursor, limit int) ([]model.Changeset, error) {
 	log, err := r.Reader.Changesets(ctx, c, limit)

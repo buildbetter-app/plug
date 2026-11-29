@@ -461,6 +461,7 @@ internal/core/restore/node_identity_test.go
 internal/core/restore/restore_test.go
 internal/core/restore/reverse_archive.go
 internal/core/restore/reverse_archive_test.go
+internal/core/restore/slug_history.go
 internal/core/reverseconverter/BUILD.bazel
 internal/core/reverseconverter/README.md
 internal/core/reverseconverter/archive.go

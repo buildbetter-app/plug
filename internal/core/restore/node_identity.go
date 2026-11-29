@@ -26,11 +26,7 @@ type archiveIdentityRow struct {
 
 // appendNodeIdentity copies the permanent spelling and prefix counters at the
 // same pinned head as records. The tar digest binds their exact logical bytes.
-func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader, records []nativeRecord, members map[string][]byte, full bool, changes []model.Changeset) error {
-	epoch, err := scopemigration.IdentityEpoch(ctx, store, r)
-	if err != nil {
-		return err
-	}
+func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader, epoch *scopemigration.Commitment, records []nativeRecord, members map[string][]byte, full bool, versions []driver.Version, changes []model.Changeset) error {
 	if epoch == nil {
 		for _, rec := range records {
 			if rec.Ref.ID == scopemigration.MarkerID {
@@ -79,6 +75,9 @@ func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader
 		return err
 	}
 	if err := audit.checkCurrent(ctx, r, records, sealRows[0]); err != nil {
+		return err
+	}
+	if err := audit.checkSlugHistory(ctx, origin, seed, versions, changes, *v.At); err != nil {
 		return err
 	}
 	if full {
