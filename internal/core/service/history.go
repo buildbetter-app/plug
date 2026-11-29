@@ -185,9 +185,12 @@ func (s *Service) beginHistoryMemoryAccess(ctx context.Context, by model.Princip
 		return historyMemoryAccess{}, historyMemoryNotFound()
 	}
 	access := historyMemoryAccess{kind: record.Kind, incarnation: r.Snapshot().Incarnation}
-	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked && record.Kind == "bead" {
-		// A typed ID can reach this reader without a preceding slug lookup.
-		// The retained version supplies content, never authority for its owner.
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked && record.Kind != "memory" {
+		// A typed ID can bypass spelling resolution. Only bead and memory
+		// history has a public read policy in the marked catalog.
+		if record.Kind != "bead" {
+			return historyMemoryAccess{}, historyMemoryNotFound()
+		}
 		if err := s.authorizeNodeReference(ctx, by, r, ref); err != nil {
 			return historyMemoryAccess{}, err
 		}
@@ -232,7 +235,20 @@ func (s *Service) beginHistoryMemoryAccess(ctx context.Context, by model.Princip
 
 func (s *Service) finishHistoryMemoryAccess(ctx context.Context, by model.PrincipalRef, ref model.Ref, access historyMemoryAccess) error {
 	if access.kind != "memory" {
-		return nil
+		if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); !marked {
+			return nil
+		}
+		// Authority can change while materializing the version or diff. Recheck
+		// the owner at a fresh head before publishing retained bead content.
+		current, err := s.reader(ctx, by, nil)
+		if err != nil {
+			return err
+		}
+		defer current.Close()
+		if current.Snapshot().Incarnation != access.incarnation {
+			return historyMemoryNotFound()
+		}
+		return s.authorizeNodeReference(ctx, by, current, ref)
 	}
 	installed, err := s.memoryAuthorizationState(by)
 	if err != nil {

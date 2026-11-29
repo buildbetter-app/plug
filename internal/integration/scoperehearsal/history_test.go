@@ -261,3 +261,105 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 		})
 	}
 }
+
+func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
+	ctx := t.Context()
+	by := model.PrincipalRef{Kind: "user", ID: "user:history-reader"}
+	memory := model.RefByID("retained-memory", "0")
+	var historical model.Revision
+	path, proof, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		for i, content := range []string{"first memory", "latest memory"} {
+			op := model.OpCreate
+			if i == 1 {
+				op = model.OpPatch
+			}
+			commit, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+				Ref: memory, Kind: "memory", Op: op, Body: testJSON(t, pipeline.MemoryDocument{ID: memory.ID, Key: "shared", Content: content}),
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				historical = commit.Revision
+			}
+		}
+		return 0, 2
+	})
+	head := model.Natural64(proof.Commitment.Revision)
+	var revoked bool
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current",
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, reader driver.Reader, ref model.Ref) error {
+			current := reader.Snapshot().At
+			if current == nil || *current != head || caller.ID != by.ID || ref.ID != "task-1" {
+				t.Fatalf("unexpected bead authority input %v %v %v", current, caller, ref)
+			}
+			if revoked {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(ctx)
+	reader, err := service.ReadAsOf(ctx, rt.Store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges, err := reader.Query(ctx, driver.Query{Filter: map[string]any{"kind": "edge"}, Limit: 2})
+	reader.Close()
+	if err != nil || len(edges.Items) != 1 {
+		t.Fatalf("expected the published membership edge, got %v (%v)", edges.Items, err)
+	}
+	// Trusted administrative readers use retained storage history without the
+	// node RPC context, including on the same certified store.
+	mapping := model.RefByID(model.ScopeMigrationMappingID, "0")
+	version, err := rt.Service.HistoryGet(ctx, by, service.HistoryVersionRequest{Ref: mapping, AsOf: service.AsOf{Revision: head}})
+	if err != nil || version.Ref.ID != mapping.ID || len(version.Body) == 0 {
+		t.Fatalf("trusted mapping history unavailable: %+v %v", version, err)
+	}
+	c, err := client.New(inprocess.New(rt.RPC), "Current", "history-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, denied := range []bool{false, true} {
+		revoked = denied
+		for _, id := range []string{edges.Items[0].Ref.ID, model.ScopeMigrationMappingID, model.ScopeMigrationMarkerID, "ontology/test", "missing-record", "task-1", memory.ID} {
+			ref := model.NodeRefByID(id)
+			for _, read := range []struct {
+				method string
+				params map[string]any
+				token  string
+			}{
+				{"history.get", map[string]any{"ref": ref, "asOf": map[string]any{"revision": historical}}, "first memory"},
+				{"history.get", map[string]any{"ref": ref, "asOf": map[string]any{"revision": head}}, "latest memory"},
+				{"history.diff", map[string]any{"ref": ref, "fromRevision": historical, "toRevision": head}, "latest memory"},
+				{"history.diff", map[string]any{"ref": ref, "fromRevision": head, "toRevision": head}, ""},
+			} {
+				reply, err := c.Call(rpc.WithPrincipal(ctx, by), read.method, read.params, "")
+				if id != memory.ID && (id != "task-1" || denied) {
+					var refusal *wire.Error
+					if !errors.As(err, &refusal) || refusal.Data.Code != "not_found" || len(refusal.Data.Details) != 0 || len(reply.JSON) != 0 {
+						t.Fatalf("%s disclosed %s (revoked=%v): %s %v", read.method, id, denied, reply.JSON, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%s refused %s (revoked=%v): %v", read.method, id, denied, err)
+				}
+				want := read.token
+				if want == "" {
+					want = `"patch":[]`
+				} else if id != memory.ID {
+					want = "task-1"
+				}
+				if !bytes.Contains(reply.JSON, []byte(want)) {
+					t.Fatalf("%s returned the wrong retained content for %s: %s", read.method, id, reply.JSON)
+				}
+			}
+		}
+	}
+}
