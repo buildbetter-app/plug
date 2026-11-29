@@ -29,6 +29,7 @@ type Service struct {
 	authorizationInstalled func() bool
 	events                 EventProvider
 	workflow               *workflowplugin.Provider
+	workflowOntologySource OntologySourceLocator
 	rollbackWindow         bool
 	reverseConverter       *reverseconverter.Converter
 	source                 atomic.Pointer[sourceWorkflow]
@@ -64,6 +65,12 @@ func WithAuthorizationInstalled(installed func() bool) Option {
 
 func WithEventProvider(provider EventProvider) Option {
 	return func(s *Service) { s.events = provider }
+}
+
+// WithWorkflowOntologySource identifies the durable declarations to recheck
+// when a workflow checkpoint mutation is selected outside the core Writer.
+func WithWorkflowOntologySource(locate OntologySourceLocator) Option {
+	return func(s *Service) { s.workflowOntologySource = locate }
 }
 
 // WithWorkflow installs the compiled-in workflow plugin's Option C provider.

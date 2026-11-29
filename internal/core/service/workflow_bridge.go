@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -41,19 +42,147 @@ func (s *Service) workflowBlockerResolverForGraph(ctx context.Context, by model.
 		service:   s,
 		principal: by,
 		graph:     graph,
+		reader:    r,
 		head:      driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: view.Incarnation, Head: *view.At},
 	}, nil
 }
 
 type workflowCoreResolver struct {
-	service   *Service
-	principal model.PrincipalRef
-	graph     map[string]storedBead
-	head      driver.CoreSnapshotExpectation
+	service       *Service
+	principal     model.PrincipalRef
+	graph         map[string]storedBead
+	head          driver.CoreSnapshotExpectation
+	reader        driver.Reader
+	guardProject  string
+	guardOntology *ontology.Effective
 }
 
 func (r *workflowCoreResolver) CheckpointHead() (driver.CoreSnapshotExpectation, bool) {
-	return r.head, r.graph != nil
+	return r.head, r.head.StoreID != ""
+}
+
+// openReader uses the same core view for the ontology and any ordinary blocker
+// facts, irrespective of which the provider observes first.
+func (r *workflowCoreResolver) openReader(ctx context.Context, by model.PrincipalRef) (driver.Reader, error) {
+	if r.head.StoreID != "" {
+		return r.service.reader(ctx, by, &AsOf{Revision: r.head.Head, Incarnation: r.head.Incarnation})
+	}
+	return r.service.reader(ctx, by, nil)
+}
+
+func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project string) (ontology.Effective, error) {
+	s := r.service
+	var empty ontology.Effective
+	if s.workflowOntologySource == nil {
+		return s.ontology.effective(project), nil
+	}
+	if r.guardOntology != nil && r.guardProject == project {
+		return *r.guardOntology, nil
+	}
+	reader := r.reader
+	if reader == nil {
+		var err error
+		reader, err = r.openReader(ctx, r.principal)
+		if err != nil {
+			return empty, err
+		}
+		defer reader.Close()
+	}
+	at := reader.Snapshot()
+	if at.At == nil {
+		return empty, failure("unsupported", "workflow ontology requires a pinned core revision")
+	}
+	if r.head.StoreID == "" {
+		meta, err := s.store.Meta(ctx)
+		if err != nil {
+			return empty, mapped(err)
+		}
+		if meta.Incarnation != at.Incarnation {
+			return empty, mapped(driver.ErrIncarnationChanged{From: at.Incarnation, To: meta.Incarnation})
+		}
+		r.head = driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: at.Incarnation, Head: *at.At}
+	}
+	// The native import locator is installed before the first core record.
+	// Only an empty store can stand in for an absent historical source. The
+	// pinned Head also fences a concurrent first import or migration.
+	effective, found, err := effectiveAtOntologySource(ctx, reader, s.workflowOntologySource, project)
+	if err != nil {
+		return empty, err
+	}
+	if !found {
+		if !at.At.IsZero() || !s.ontology.effective(project).LegacyContract() {
+			return empty, failure("unsupported", "workflow ontology source is unavailable")
+		}
+		effective = s.ontology.effective(project)
+	}
+	r.guardProject, r.guardOntology = project, &effective
+	return effective, nil
+}
+
+func (r *workflowCoreResolver) WorkflowItemReady(ctx context.Context, item workflowplugin.ItemView) (bool, error) {
+	e, err := r.workflowOntology(ctx, item.Project)
+	if err != nil {
+		return false, err
+	}
+	if e.LegacyContract() {
+		return true, nil
+	}
+	if r.service.workflowOntologySource == nil {
+		return false, nil
+	}
+	return workflowTransition(e, item, ontology.Claim, r.permissionRequired()) == nil, nil
+}
+
+func (r *workflowCoreResolver) permissionRequired() bool {
+	s := r.service
+	return s.ontology.permissionConfigured || s.authorizationInstalled != nil && s.authorizationInstalled()
+}
+
+func (r *workflowCoreResolver) CheckWorkflowLifecycle(ctx context.Context, project, method string, item *workflowplugin.ItemView) error {
+	e, err := r.workflowOntology(ctx, project)
+	if err != nil || e.LegacyContract() {
+		return err
+	}
+	if r.service.workflowOntologySource == nil {
+		return failure("unsupported", "workflow publication requires a durable marked ontology source")
+	}
+	if item == nil {
+		return failure("unsupported", "marked workflow claimNext requires a joint terminal readiness proof")
+	}
+	slot := ontology.Claim
+	if method == "bead.close" {
+		slot = ontology.Close
+	}
+	return workflowTransition(e, *item, slot, r.permissionRequired())
+}
+
+// The provider owns three internal states. Interpret each through the type's
+// compiled workflow before evaluating ordinary field and transition guards.
+func workflowTransition(e ontology.Effective, item workflowplugin.ItemView, slot ontology.Slot, authz bool) error {
+	var status string
+	var ok bool
+	switch item.Status {
+	case "open":
+		status, ok = e.InitialStatus(item.Type)
+	case "claimed":
+		status, ok = e.SlotStatus(item.Type, ontology.Claim)
+	case "closed":
+		status, ok = e.SlotStatus(item.Type, ontology.Close)
+	}
+	if !ok {
+		return failure("unsupported", "provider status has no corresponding ontology slot")
+	}
+	if slot == ontology.Claim && !e.ReadyEligible(item.Type, status) {
+		return failure("ontology_guard_failed", "workflow item is not eligible for claim")
+	}
+	row := ontology.BeadState{ID: item.ID, Type: item.Type, Project: item.Project, Status: status, Fields: workflowBead(item).Fields}
+	// The provider checked blockers on this checkpoint, with any core blockers
+	// fenced at the same head. Missing child, permission, evidence or gate
+	// observations deliberately retain the ontology evaluator's refusal.
+	noBlockers := item.Status != "closed"
+	facts := ontology.GuardFacts{NoOpenBlockers: &noBlockers, AuthzInstalled: authz}
+	_, violations := ontology.Transition(e, row, slot, facts)
+	return violationsError(violations)
 }
 
 func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.PrincipalRef, _ model.WriteMeta, target model.Ref, kind string, metadata *model.LinkMetadata) (bool, error) {
@@ -61,7 +190,7 @@ func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.Pr
 		if principal.Kind == "" {
 			principal = r.principal
 		}
-		reader, err := r.service.reader(ctx, principal, nil)
+		reader, err := r.openReader(ctx, principal)
 		if err != nil {
 			return true, err
 		}

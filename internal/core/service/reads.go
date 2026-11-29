@@ -650,9 +650,6 @@ func (o *Ontology) combinedReadyItems(durable []Bead, durableKeys map[string]rea
 	for _, item := range workflow {
 		bead := workflowBead(item)
 		effective := o.effective(item.Project)
-		if !effective.LegacyContract() && !effective.ReadyFieldsPass(ontology.BeadState{Type: bead.Type, Status: bead.Status, Fields: bead.Fields}) {
-			continue
-		}
 		key, err := workflowReadyOrderKey(effective, bead, now)
 		if err != nil {
 			return nil, nil, err

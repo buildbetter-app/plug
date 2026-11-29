@@ -371,7 +371,7 @@ func (s *Service) sourcePreparation(source *sourceWorkflow, by model.PrincipalRe
 				for id, doc := range docs {
 					graph[id] = storedBead{doc: doc}
 				}
-				resolver := &workflowCoreResolver{service: s, principal: by, graph: graph, head: driver.CoreSnapshotExpectation{StoreID: namespace.StoreID, Incarnation: reader.Snapshot().Incarnation, Head: *reader.Snapshot().At}}
+				resolver := &workflowCoreResolver{service: s, principal: by, graph: graph, reader: reader, head: driver.CoreSnapshotExpectation{StoreID: namespace.StoreID, Incarnation: reader.Snapshot().Incarnation, Head: *reader.Snapshot().At}}
 				if op.Kind == model.OpLink || op.Kind == model.OpUnlink {
 					linked, active, err := s.prepareWorkflowRelation(ctx, staged, by, op, opIndex, cs, meta, graph, resolver, resolve)
 					if err != nil || active != nil {

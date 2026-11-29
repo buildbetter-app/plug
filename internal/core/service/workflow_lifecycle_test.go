@@ -1,0 +1,160 @@
+package service
+
+import (
+	"context"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
+)
+
+// The hook advances the actual core Head after the provider has consulted the
+// source and before it attempts the SQLite checkpoint CAS.
+type changedWorkflowHead struct {
+	*workflowCoreResolver
+	advance func()
+}
+
+func (r changedWorkflowHead) CheckWorkflowLifecycle(ctx context.Context, project, method string, item *workflowplugin.ItemView) error {
+	if err := r.workflowCoreResolver.CheckWorkflowLifecycle(ctx, project, method, item); err != nil {
+		return err
+	}
+	r.advance()
+	return nil
+}
+
+func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing.T) {
+	ctx := context.Background()
+	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	s := rt.service
+	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
+	s.workflowOntologySource = StaticOntologySource(sourceRef)
+	marker := model.Natural64(1)
+	writeSource := func(allowed string, kind model.OpKind) {
+		t.Helper()
+		doc := ontology.DeclaredDefaultDocument()
+		wf := doc.Workflows["issue"]
+		for i, rule := range wf.Transitions {
+			if rule.To == wf.Slots[ontology.Claim] || rule.To == wf.Slots[ontology.Close] {
+				wf.Transitions[i].Guards = []ontology.Guard{{Kind: ontology.FieldEquals, Field: "fields.title", Value: allowed}}
+			}
+		}
+		doc.Workflows["issue"] = wf
+		source := OntologySource{Base: doc, MigrationRevision: &marker}
+		body, err := MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = conformance.Seed(ctx, rt.store, rt.lease, driver.ChangesetHeader{Time: time.Now().UTC()}, []conformance.FixtureChange{{Kind: "ontology", Ref: sourceRef, Op: kind, Body: body}}); err != nil {
+			t.Fatal(err)
+		}
+		snap, problems := source.Compile(marker)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		rt.ontology.Refresh(snap)
+	}
+	// An empty import target already has its locator but has no ontology row.
+	// Retain the old null receipt across the first marked source publication.
+	emptyMeta := meta(t)
+	emptyQueue := ClaimNextRequest{Project: "local"}
+	identity, err := ClaimNextRequestIdentity(emptyQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyMeta.ClaimNextIdentity = identity
+	_, found, replayedEmpty, err := s.workflowProvider().ClaimNextWithResourcesWithResolver(ctx, anonymous, "local", nil, nil, emptyMeta, s.workflowBlockerResolver(ctx, anonymous, emptyMeta))
+	if err != nil || found || replayedEmpty {
+		t.Fatalf("pre-import queue receipt: found=%v replay=%v error=%v", found, replayedEmpty, err)
+	}
+	writeSource("allowed", model.OpCreate)
+	req := rollbackWorkflowRequest()
+	req.Checklist = []workflowplugin.ChecklistItem{{Label: "only", Title: "guarded", Type: "issue"}}
+	invoked, err := s.WorkflowInvoke(ctx, anonymous, req, meta(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := model.RefByID(invoked.Items[0].ID, model.Natural64(0))
+	ready := func(want int) {
+		t.Helper()
+		page, err := s.Ready(ctx, anonymous, ReadyRequest{Project: "local", Agent: "test-agent"})
+		if err != nil || len(page.Items) != want || want == 1 && page.Items[0].ID != ref.ID {
+			t.Fatalf("ready items=%+v error=%v want %d", page.Items, err, want)
+		}
+	}
+	rename := func(name string) {
+		t.Helper()
+		m := meta(t)
+		m.Method = "bead.update"
+		if _, err := s.UpdateWithOutcome(ctx, anonymous, UpdateRequest{ID: ref, Fields: map[string]any{"title": name}}, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimMeta := meta(t)
+	claimMeta.Method = "bead.claim"
+	closeMeta := meta(t)
+	closeMeta.Method = "bead.close"
+	queue := ClaimNextRequest{Project: "local"}
+	queueMeta := meta(t)
+	ready(0)
+	replayedNull, receiptFound, err := s.ReplayWorkflowClaimNext(ctx, anonymous, emptyQueue, emptyMeta)
+	if err != nil || !receiptFound || replayedNull == nil || !replayedNull.Replayed || !replayedNull.NullResult {
+		t.Fatalf("historical empty receipt: %+v found=%v error=%v", replayedNull, receiptFound, err)
+	}
+	before := rollbackCheckpoint(t, rt.store)
+	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = s.ApplyWithOutcome(ctx, anonymous, model.ChangeSet{Ops: []model.Op{{Kind: model.OpClose, Close: &model.CloseOp{Target: ref}}}}, meta(t))
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
+	wantCode(t, err, "unsupported")
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("refusal persisted a workflow mutation or receipt")
+	}
+	rename("allowed")
+	ready(1)
+	// A captured candidate can be edited between the queue read and the write.
+	rename("guarded")
+	selectedMeta := meta(t)
+	selectedMeta.Method = "bead.claimNext"
+	selectedMeta.ClaimNextIdentity = "selected"
+	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, selectedMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	rename("allowed")
+	before = rollbackCheckpoint(t, rt.store)
+	resolver := changedWorkflowHead{workflowCoreResolver: &workflowCoreResolver{service: s, principal: anonymous}, advance: func() { writeSource("updated guard", model.OpPatch) }}
+	_, err = s.workflowProvider().ClaimWithResolver(ctx, anonymous, ref, claimMeta, resolver)
+	wantCode(t, err, "write_conflict")
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("stale ontology head published a checkpoint")
+	}
+	ready(0)
+	rename("updated guard")
+	ready(1)
+	claimed, err := s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
+	if err != nil || claimed == nil || len(claimed.Commit.Results) != 1 || claimed.Commit.Results[0].Ref.ID != ref.ID || claimed.Replayed {
+		t.Fatalf("new allowed claim: %+v %v", claimed, err)
+	}
+	if _, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta); err != nil {
+		t.Fatal(err)
+	}
+	writeSource("different after commit", model.OpPatch)
+	before = rollbackCheckpoint(t, rt.store)
+	replayed, err := s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
+	if err != nil || replayed == nil || !replayed.Replayed || !reflect.DeepEqual(replayed.Commit, claimed.Commit) {
+		t.Fatalf("retained claim receipt: %+v %v", replayed, err)
+	}
+	if _, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("replay published a second mutation")
+	}
+}

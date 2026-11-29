@@ -232,7 +232,7 @@ func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record drive
 
 func (e *directBlockerEvaluation) effective(ctx context.Context, project string) (ontology.Effective, bool, error) {
 	if !e.known[project] {
-		effective, ok, err := directBlockerEffective(ctx, e.reader, e.locate, project)
+		effective, ok, err := effectiveAtOntologySource(ctx, e.reader, e.locate, project)
 		if err != nil {
 			return ontology.Effective{}, false, err
 		}
@@ -288,7 +288,7 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 	return DirectBlockerUnsatisfied, nil
 }
 
-func directBlockerEffective(ctx context.Context, reader driver.Reader, locate OntologySourceLocator, project string) (ontology.Effective, bool, error) {
+func effectiveAtOntologySource(ctx context.Context, reader driver.Reader, locate OntologySourceLocator, project string) (ontology.Effective, bool, error) {
 	ref, err := locate(project)
 	if err != nil {
 		return ontology.Effective{}, false, err

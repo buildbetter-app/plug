@@ -242,6 +242,20 @@ type BlockerPublicationFence interface {
 	CheckpointHead() (driver.CoreSnapshotExpectation, bool)
 }
 
+// LifecycleResolver checks a service-selected workflow item against the ontology
+// governing this publication. A nil item denotes the fallback queue scan.
+type LifecycleResolver interface {
+	WorkflowItemReady(context.Context, ItemView) (bool, error)
+	CheckWorkflowLifecycle(context.Context, string, string, *ItemView) error
+}
+
+func checkLifecycle(ctx context.Context, resolver BlockerResolver, project, method string, item *ItemView) error {
+	if policy, ok := resolver.(LifecycleResolver); ok {
+		return policy.CheckWorkflowLifecycle(ctx, project, method, item)
+	}
+	return nil
+}
+
 // BlockerResolverFunc adapts a trusted service closure to BlockerResolver.
 type BlockerResolverFunc func(context.Context, model.PrincipalRef, model.WriteMeta, model.Ref, string, *model.LinkMetadata) (bool, error)
 
@@ -1322,6 +1336,15 @@ func (p *Provider) readySnapshot(ctx context.Context, value persisted, revision 
 			view.Blocked, err = itemBlockedWithResolver(ctx, value, item, by, meta, resolver)
 			if err != nil {
 				return ReadySnapshot{}, err
+			}
+			if policy, ok := resolver.(LifecycleResolver); ok {
+				allowed, err := policy.WorkflowItemReady(ctx, view)
+				if err != nil {
+					return ReadySnapshot{}, err
+				}
+				if !allowed {
+					continue
+				}
 			}
 			snapshot.Items = append(snapshot.Items, view)
 		} else if (item.Status == "open" || item.Status == "claimed") && item.Claim != nil && now.Before(item.Claim.ExpiresAt) {
@@ -2442,6 +2465,11 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 	} else if ok {
 		return replay.Item, replay.Found, true, nil
 	}
+	if selectedRef == nil {
+		if err := checkLifecycle(ctx, resolver, project, "bead.claimNext", nil); err != nil {
+			return ItemView{}, false, false, err
+		}
+	}
 	principal, _, err := principalScope(by, effectiveAgent(by, meta))
 	if err != nil {
 		return ItemView{}, false, false, fail("invalid_params", "invalid principal")
@@ -2479,6 +2507,12 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 			return ItemView{}, false, false, err
 		}
 		return ItemView{}, false, false, nil
+	}
+	if selectedRef != nil {
+		view := itemViewAt(*selected, p.now())
+		if err := checkLifecycle(ctx, resolver, project, "bead.claimNext", &view); err != nil {
+			return ItemView{}, false, false, err
+		}
 	}
 	selected.Status = "claimed"
 	selected.Generation++
@@ -2560,6 +2594,10 @@ func (p *Provider) claimWithResolver(ctx context.Context, by model.PrincipalRef,
 	}
 	if !ready {
 		return ItemView{}, fail("busy", "workflow item already has a live claim")
+	}
+	before := itemViewAt(item, p.now())
+	if err := checkLifecycle(ctx, resolver, item.Project, "bead.claim", &before); err != nil {
+		return ItemView{}, err
 	}
 	item.Status = "claimed"
 	item.Generation++
@@ -2670,6 +2708,10 @@ func (p *Provider) closeWithResolver(ctx context.Context, by model.PrincipalRef,
 		if blocked {
 			return model.Commit{}, fail("ontology_guard_failed", "workflow dependency is not satisfied")
 		}
+	}
+	before := itemViewAt(item, p.now())
+	if err := checkLifecycle(ctx, resolver, item.Project, "bead.close", &before); err != nil {
+		return model.Commit{}, err
 	}
 	item.Status = "closed"
 	item.Claim = nil
