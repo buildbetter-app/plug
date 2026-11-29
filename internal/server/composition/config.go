@@ -233,7 +233,12 @@ type Runtime struct {
 	restoredWASI         *restoredWASI
 	ontologyRuntime      *service.Ontology
 	nativeImportOntology bool
-	sourceMarker         sourceWorkflowMarker
+	// beadsImportMarked records the durable destination admission. A
+	// configured ontology must be the marked Beads-import source before a
+	// source-plane archive can open a write path. Hosts without a configured
+	// ontology retain the pre-R compatibility route.
+	beadsImportMarked bool
+	sourceMarker      sourceWorkflowMarker
 
 	config    Config
 	ctx       context.Context
@@ -673,6 +678,16 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			}
 		}
 	}
+	// The source identity alone is insufficient. The pre-R live server used
+	// ontology/beads-import without migrationRevision, so it remains an
+	// unmarked destination until the projects-as-nodes source is installed.
+	r.beadsImportMarked = config.Ontology == nil || config.NativeImportOntology
+	if config.Ontology != nil && !config.NativeImportOntology && !meta.Head.IsZero() {
+		ref, refErr := config.Ontology.Source(config.Project)
+		if refErr == nil && ref.ID == converterroundtrip.ImportedOntologySourceID && !ontologySnapshot.MigrationRevision().IsZero() {
+			r.beadsImportMarked = true
+		}
+	}
 	ontologyRuntime := service.NewOntology(nil)
 	if config.Ontology != nil && !(config.NativeImportOntology && meta.Head.IsZero()) {
 		ontologyRuntime.Refresh(ontologySnapshot)
@@ -847,6 +862,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	r.restoreImport.sourcePlanner = config.RestoreSourcePlanner
 	r.restoreImport.installSource = r.installSourceWorkflow
 	r.restoreImport.nativeOntology = config.NativeImportOntology
+	r.restoreImport.beadsImportMarked = r.beadsImportMarked
 	manager := restore.NewManager(r.Store, r.Lease, config.RestorePresence)
 	manager.SetImportHook(r.restoreImport.Import)
 	if err := rpc.BindAdmin(registry, manager); err != nil {

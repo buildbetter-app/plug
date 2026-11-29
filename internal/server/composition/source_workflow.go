@@ -13,6 +13,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/core/sourceprovenance"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -57,11 +58,11 @@ func (r *Runtime) newSourceProvider(ctx context.Context, binding driver.SourcePl
 	var verify func([]byte) error
 	if originDigest != "" {
 		verify = func(logical []byte) error {
-			digest, err := workflowplugin.SourceOriginDigest(ctx, logical)
+			digest, err := sourceprovenance.VerifySourceOrigin(ctx, logical, originDigest)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if err != nil || digest != originDigest {
+			if err != nil {
 				return driver.ErrRestoreBindingMismatch{Field: "source.originDigest"}
 			}
 			return nil
@@ -153,6 +154,9 @@ func sourceAdmissionDigest(base, joint string) string {
 }
 
 func (a *restoreImportAdapter) importSourceArchive(ctx context.Context, principal model.PrincipalRef, data []byte, request RestoreImportRequest, archive *dumpformat.Archive) (converterroundtrip.Report, error) {
+	if !a.beadsImportMarked {
+		return converterroundtrip.Report{}, driver.ErrRestoreBindingMismatch{Field: "destination.beadsImport"}
+	}
 	if (archive.Manifest().StatusCategoryContract == dumpformat.StatusCategoryContract) != a.nativeOntology {
 		return converterroundtrip.Report{}, driver.ErrUnsupported
 	}

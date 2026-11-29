@@ -506,6 +506,9 @@ internal/core/scopeprojection/BUILD.bazel
 internal/core/scopeprojection/node.go
 internal/core/scopeprojection/projection.go
 internal/core/scopeprojection/projection_test.go
+internal/core/sourceprovenance/BUILD.bazel
+internal/core/sourceprovenance/provenance.go
+internal/core/sourceprovenance/provenance_test.go
 internal/core/service/BUILD.bazel
 internal/core/service/audit.go
 internal/core/service/audit_test.go
@@ -2274,6 +2277,7 @@ internal/server/composition/restore_actual_archive_digest_test.go
 internal/server/composition/restore_actual_archive_test.go
 internal/server/composition/restore_import.go
 internal/server/composition/restore_import_test.go
+internal/server/composition/source_import_gate_test.go
 internal/server/composition/source_indexes_test.go
 internal/server/composition/source_workflow.go
 internal/server/composition/telemetry.go
