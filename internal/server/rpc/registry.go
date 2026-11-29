@@ -56,6 +56,19 @@ func NewRegistry() (*Registry, error) {
 // inventory method is unsupported and never appears in runtime discovery.
 // Register all handlers before New; New snapshots the registry.
 func (r *Registry) Register(name string, handler Handler) error {
+	return r.register(name, handler, false)
+}
+
+// RegisterOrdinaryWriter binds a named handler whose only publication route
+// is the scoped Writer. This permits its exact receipt to serve a retired slug.
+func (r *Registry) RegisterOrdinaryWriter(name string, handler Handler) error {
+	if !ordinaryNodeWrite(name) {
+		return fmt.Errorf("method has no ordinary node Writer: %s", name)
+	}
+	return r.register(name, handler, true)
+}
+
+func (r *Registry) register(name string, handler Handler, ordinaryWriter bool) error {
 	d, ok := r.catalog.Descriptor(name)
 	if !ok {
 		return fmt.Errorf("method outside bounded inventory: %s", name)
@@ -74,7 +87,7 @@ func (r *Registry) Register(name string, handler Handler) error {
 	if _, exists := r.bindings[name]; exists {
 		return fmt.Errorf("duplicate handler: %s", name)
 	}
-	r.bindings[name] = binding{desc: d, handler: handler}
+	r.bindings[name] = binding{desc: d, handler: handler, ordinaryNodeWriter: ordinaryWriter}
 	return nil
 }
 

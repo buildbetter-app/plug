@@ -36,7 +36,7 @@ func Bind(registry *rpc.Registry, svc Service) error {
 	if registry == nil || svc == nil {
 		return fmt.Errorf("nil claim service or registry")
 	}
-	if err := registry.Register("bead.release", func(ctx context.Context, c rpc.Call) (any, error) {
+	if err := registry.RegisterOrdinaryWriter("bead.release", func(ctx context.Context, c rpc.Call) (any, error) {
 		var p params
 		if err := wire.DecodeInto(c.Params, &p); err != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}

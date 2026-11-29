@@ -128,7 +128,7 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 
 func ordinaryNodeWrite(name string) bool {
 	switch name {
-	case "tx.apply", "bead.create", "bead.update", "bead.claim", "bead.comment", "bead.close", "bead.reopen", "bead.defer", "bead.cancel", "bead.fail", "bead.link", "bead.unlink", "gate.approve", "gate.report", "bead.claimNext", "history.revert", "x.workflow.invoke":
+	case "tx.apply", "bead.create", "bead.update", "bead.claim", "bead.release", "bead.comment", "bead.close", "bead.reopen", "bead.defer", "bead.cancel", "bead.fail", "bead.link", "bead.unlink", "gate.approve", "gate.report", "bead.claimNext", "history.revert", "x.workflow.invoke":
 		return true
 	}
 	return false
