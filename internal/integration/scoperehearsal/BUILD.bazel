@@ -22,12 +22,15 @@ go_library(
 
 go_test(
     name = "scoperehearsal_test",
-    srcs = ["command_test.go", "history_test.go", "imported_test.go"],
+    srcs = ["command_test.go", "history_test.go", "https_test.go", "imported_test.go"],
+    tags = ["requires-network"],  # Exercise a private backend address with normal DNS/TLS admission.
     data = [
+        "//cmd/plug:plug",
         "//internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz",
         "//tools/native-receive",
     ],
     env = {
+        "PLUG_BINARY": "$(rootpath //cmd/plug:plug)",
         "SCOPE_NATIVE_CAPTURE": "$(rootpath //internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz)",
         "SCOPE_NATIVE_RECEIVER": "$(rootpath //tools/native-receive)",
     },

@@ -51,7 +51,10 @@ level. The supported settings are:
 | `ui` or `server.ui` | `true` or `false`; the default is `true`. Set `false` to omit the embedded UI route. |
 | `rollback_window` or `server.rollback_window` | `true` or `false`; the default is `false`. When enabled, the common write boundary refuses newly created user-content kinds that have no actual reverse Beads mapping, naming the offending kind in a typed `unsupported` error. Canonically mapped kinds remain allowed, and operational receipts/audit metadata remains allowed and is reported as rollback loss. |
 | `ontology.source` | An existing protected branch-zero ontology ID such as `ontology/workspace`. Startup validates the installed source before admitting RPCs. |
-| `auth.mode` | `anonymous` by default. The standalone CLI has no provider configuration for `authenticated` mode, so it refuses that mode rather than starting without authentication. |
+| `authority` or `server.authority` | The ledger's lowercase DNS name, for example `plug.example.com`. It identifies this process's node URLs. |
+| `tls.cert_file`, `tls.key_file` | The PEM certificate chain and private key for direct HTTPS. Configure both files. The certificate must cover the configured authority. |
+| `auth.mode` | Defaults to `anonymous`. To verify issued OIDC sessions, use `authenticated` and configure `auth.oidc_file`. |
+| `auth.oidc_file` | A JSON file containing the public OIDC provider settings. Sessions use this process's SQLite or PostgreSQL store. Relative TLS and OIDC file paths resolve beside `.plug/config.yaml`. |
 
 An administrator can select an existing installed ontology with
 `ontology.source: ontology/<id>` (or a nested `ontology` / `source` map).
@@ -101,6 +104,43 @@ ui: true
 auth:
   mode: anonymous
 ```
+
+To serve a ledger behind a hostname-routing proxy, bind its process to a
+private network address, configure its DNS authority, and use TLS on the
+backend connection. Configure the proxy to verify the backend certificate
+and preserve the public Host header. Several ledgers can use separate ports
+and DNS names on the same machine. For example, these settings can accompany
+the SQLite configuration above.
+
+```yaml
+listen: 10.0.1.6:8443
+authority: plug.example.com
+tls:
+  cert_file: ledger-chain.pem
+  key_file: ledger-key.pem
+auth:
+  mode: authenticated
+  oidc_file: issuer.json
+```
+
+The OIDC file names the existing issuer and its provisioned users.
+
+```json
+{
+  "issuer": "https://id.example.com",
+  "clientId": "plug",
+  "redirectUri": "https://login.example.com/callback",
+  "authorizationEndpoint": "https://id.example.com/authorize",
+  "tokenEndpoint": "https://id.example.com/token",
+  "jwksUrl": "https://id.example.com/keys",
+  "users": {"reader-subject": "user:reader"}
+}
+```
+
+An existing trusted OIDC login integration must issue an unexpired Plug core
+session in this ledger. The stock server verifies that session on each
+authenticated read. After node-identity migration, opening
+`https://plug.example.com/<id-or-slug>` presents the token form.
 
 Memory is explicit when it is selected in the server config, although
 `plug server --local` is the simpler disposable path:
@@ -177,9 +217,8 @@ identifies the admitted request but never proves interactive human presence. A
 valid `plg_s_` token is a live `CoreSession` reference issued after verified
 interactive login. The `RequireInteractiveUser` check uses that session as
 interactive proof and rechecks current revocation and expiry on every call.
-A host-composed authenticated server must supply its provider and TLS boundary;
-setting `auth.mode: authenticated` in the standalone CLI config cannot create
-those providers.
+A standalone HTTPS process selects its existing OIDC provider and certificate
+through the operator settings above.
 
 There are two separate uses of “session”:
 

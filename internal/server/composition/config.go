@@ -116,11 +116,13 @@ type Config struct {
 	NodeReadAccess service.NodeReadAccess
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
 	Authority string
-	Driver    string
-	DSN       string
-	Project   string
-	Address   string
-	UI        bool
+	// TLS is the operator-configured certificate for the standalone listener.
+	TLS     *tls.Config
+	Driver  string
+	DSN     string
+	Project string
+	Address string
+	UI      bool
 	// RollbackWindow refuses newly created user-content kinds without an
 	// actual canonical reverse Beads mapping. It defaults to false and is a
 	// prepared switch-day control; it is never enabled by a live action here.
@@ -132,8 +134,7 @@ type Config struct {
 	AuthMode         string
 	Auth             authn.Config
 	// OIDC enables the existing OIDC provider. Its SessionStore is owned by
-	// composition and is replaced with the selected SQLite/PostgreSQL store;
-	// the typed config is not parsed from .plug/config.yaml yet.
+	// composition and is replaced with the selected SQLite/PostgreSQL store.
 	OIDC         *authnoidc.Config
 	OIDCFactory  OIDCFactory
 	HTTP         httpjson.Config
@@ -1061,6 +1062,9 @@ func (r *Runtime) Listen(ctx context.Context, address string, tlsConfig *tls.Con
 	}
 	listener := &runtimeListener{}
 	listener.route.Store(r.httpRoute())
+	if tlsConfig == nil {
+		tlsConfig = r.config.TLS
+	}
 	server, err := r.HTTPHandler.ListenHandler(ctx, address, tlsConfig, listener)
 	if err != nil {
 		return nil, err
