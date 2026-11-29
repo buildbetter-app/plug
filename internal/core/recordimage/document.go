@@ -65,16 +65,29 @@ type Link struct {
 
 func (link *Link) UnmarshalJSON(data []byte) error {
 	var v Link
-	if err := model.DecodeLinkMembers(data, map[string]any{
+	members := map[string]any{
 		"targetKind": &v.TargetKind, "to": &v.To, "kind": &v.Kind,
 		"properties": &v.Properties, "metadata": &v.Metadata,
-	}); err != nil {
+	}
+	if err := model.DecodeLinkMembers(data, members); err != nil {
 		return err
 	}
-	if err := model.ValidateStoredLinkIdentity(v.Kind, v.To); err != nil {
-		return err
+	if _, missing := members["to"]; missing || !model.ValidLinkKind(v.Kind) {
+		return fmt.Errorf("stored link requires a kind and target reference")
 	}
 	*link = v
+	return nil
+}
+
+// ValidateLinkIdentities checks semantic endpoints before a decoded document
+// is used. Structural decoding preserves valid Ref shapes so that hierarchy
+// readers can report their specific legacy-parent errors first.
+func (d Document) ValidateLinkIdentities() error {
+	for _, link := range d.Links {
+		if err := model.ValidateStoredLinkIdentity(link.Kind, link.To); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

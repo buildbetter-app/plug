@@ -417,6 +417,8 @@ func checkCensusEdgeProjections(t *testing.T, capture *Capture, store driver.Sto
 		{name: "missing-metadata", change: func(link map[string]any) { delete(link, "metadata") }},
 		{name: "null-metadata", change: func(link map[string]any) { link["metadata"] = nil }},
 		{name: "missing-extensions", change: func(link map[string]any) { delete(link["metadata"].(map[string]any), "nativeExtensions") }},
+		{name: "unresolved-target", change: func(link map[string]any) { link["to"] = map[string]any{"key": to} }},
+		{name: "nonzero-target-branch", change: func(link map[string]any) { link["to"].(map[string]any)["branch"] = 1 }},
 		{name: "empty-extensions", change: func(link map[string]any) { link["metadata"].(map[string]any)["nativeExtensions"] = map[string]any{} }},
 		{name: "missing-thread", change: func(link map[string]any) { delete(tokens(link), "beads.thread_id") }},
 		{name: "null-thread", change: func(link map[string]any) { tokens(link)["beads.thread_id"] = "null" }},

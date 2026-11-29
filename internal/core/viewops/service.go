@@ -199,6 +199,9 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return pipeline.Document{}, fmt.Errorf("bead document has trailing data")
 	}
+	if err := doc.ValidateLinkIdentities(); err != nil {
+		return pipeline.Document{}, err
+	}
 	return doc, nil
 }
 

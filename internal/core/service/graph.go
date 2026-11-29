@@ -61,6 +61,9 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	if err != nil {
 		return doc, err
 	}
+	if err := doc.ValidateLinkIdentities(); err != nil {
+		return doc, failure("invalid_params", "invalid stored link target")
+	}
 	doc.Parent = parent
 	// Preserve member presence before Go zero values erase null/empty provenance.
 	var envelope struct {

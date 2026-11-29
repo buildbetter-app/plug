@@ -833,6 +833,27 @@ func TestEpicProgressRowsMapIndexedAndParentErrorsWithoutScanning(t *testing.T) 
 	}
 }
 
+func TestViewScanRefusesUnresolvedStoredLinks(t *testing.T) {
+	for _, kind := range []string{"parent-child", "related"} {
+		for name, target := range map[string]string{
+			"key":            `{"key":"parent"}`,
+			"empty ID":       `{"id":""}`,
+			"nonzero branch": `{"id":"parent","branch":1}`,
+		} {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				record := epicSourceRecord(t, "child", nil)
+				record.Body = []byte(`{"id":"child","type":"issue","fields":{},"links":[{"kind":"` + kind + `","to":` + target + `}]}`)
+				r := &syntheticReader{rows: []driver.Record{record}, snapshot: driver.View{At: ptr(model.Natural64(3)), Incarnation: "inc"}}
+				rows, err := scan(context.Background(), r)
+				var typed *model.Error
+				if rows != nil || !errors.As(err, &typed) || typed.Data.Code != "internal_error" || typed.Data.Hint != "invalid persisted bead document" {
+					t.Fatalf("view scan rows=%v error=%v", rows, err)
+				}
+			})
+		}
+	}
+}
+
 func TestEpicProgressRowsRejectInvalidIndexedImages(t *testing.T) {
 	parent := epicSourceRecord(t, "epic", nil)
 	child := epicSourceRecord(t, "child", &parent.Ref)

@@ -208,6 +208,9 @@ func DecodeDocument(body []byte) (Document, error) {
 	if err != nil {
 		return d, err
 	}
+	if err := d.ValidateLinkIdentities(); err != nil {
+		return d, failure("invalid_params", err.Error())
+	}
 	d.Parent = parent
 	for _, comment := range d.Comments {
 		if err := comment.Validate(); err != nil {
