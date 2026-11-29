@@ -75,7 +75,7 @@ func TestExecutablePrecutoverBeadsBinaryEquivalence(t *testing.T) {
 			Request      string `json:"request_sha256"`
 			Archive      string `json:"archive_sha256"`
 			Verification struct {
-				Reopened bool `json:"reopened_readback"`
+				Reopened bool `json:"reopened_byte_readback"`
 			} `json:"capture_set_verification"`
 		}
 		if err := json.Unmarshal(raw, &receipt); err != nil || receipt.Binary != binaryHash || receipt.Archive != archive.SHA256() || receipt.Request != graphcertfixture.Hash(request) || !receipt.Verification.Reopened {
