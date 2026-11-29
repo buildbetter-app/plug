@@ -361,6 +361,25 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 		}
 	}
 
+	t.Run("shadowed-links-on-public-read-and-write", func(t *testing.T) {
+		shadowed := row(model.OpPatch, item, nil)
+		shadowed.Body = []byte(`{"id":"item","type":"issue","project":"b03-runtime","fields":{"status":"todo","priority":2},"links":[{"kind":"blocks","to":{"id":"target"},"properties":{"weight":true}}],"links":[]}`)
+		set, err := conformance.Seed(ctx, runtime.Store, runtime.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{shadowed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := map[string]any{"revision": set.Revision}
+		runtimeRefusal(t, transport, "bead.get", map[string]any{"id": item}, "internal_error")
+		runtimeRefusal(t, transport, "history.get", map[string]any{"ref": item, "asOf": at}, "internal_error")
+		runtimeRefusal(t, transport, "history.diff", map[string]any{"ref": item, "fromRevision": current, "toRevision": set.Revision}, "internal_error")
+		runtimeRefusal(t, transport, "view.run", map[string]any{"definition": map[string]any{"filter": map[string]any{"resources": []string{item.ID}}}, "asOf": at}, "internal_error")
+		runtimeRefusal(t, transport, "bead.update", map[string]any{"id": item, "fields": map[string]any{"title": "unrelated change"}}, "invalid_params")
+		after, err := runtime.Store.Meta(ctx)
+		if err != nil || after.Head != set.Revision {
+			t.Fatalf("rejected update changed head: %+v %v", after, err)
+		}
+	})
+
 }
 
 func TestConfiguredOntologyRuntimeLoadsCatalogAndAuditsLifecycle(t *testing.T) {

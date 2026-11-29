@@ -480,6 +480,7 @@ func TestNativeOntologyRestoreRefusesMalformedSourcesBeforeWrite(t *testing.T) {
 		{"uncertified-edge-property-index", ref, "ontology", indexedBody, "restore_violation"},
 		{"null-body", ref, "ontology", []byte(`null`), "restore_violation"},
 		{"duplicate-json-key", ref, "ontology", []byte(`{"base":{},"base":{}}`), "restore_checksum_failed"},
+		{"case-shadowed-bead-links", model.Ref{ID: "item"}, "bead", []byte(`{"id":"item","type":"issue","fields":{"status":"todo"},"links":[{"kind":"related","to":{"id":"target"},"properties":{"weight":3}}],"Links":[]}`), "restore_violation"},
 		{"unknown-kind", ref, "future-native-kind", valid, "restore_checksum_failed"},
 	}
 	for _, tc := range cases {

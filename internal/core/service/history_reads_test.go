@@ -890,3 +890,38 @@ func TestHistoryRootReplacementMatchesTheMaterializedBody(t *testing.T) {
 		})
 	}
 }
+
+func TestStoredBeadRelationMembersKeepUserDataOpaque(t *testing.T) {
+	const core = `{"id":"item","type":"issue","fields":{"status":"todo"}`
+	const edge = `[{"kind":"related","to":{"id":"other"},"properties":{"weight":1}}]`
+	for _, tc := range []struct {
+		name, members string
+		valid         bool
+	}{
+		{"repeated-links", `"links":` + edge + `,"links":[]`, false},
+		{"case-alias", `"links":` + edge + `,"Links":[]`, false},
+		{"case-alias-only", `"LINKS":` + edge, false},
+		{"escaped-repetition", `"lin\u006bs":` + edge + `,"links":[]`, false},
+		{"unicode-folded-alias", `"lin\u212As":` + edge, false},
+		{"repeated-parent", `"parent":{"id":"a"},"parent":null`, false},
+		{"parent-case-alias", `"PARENT":null`, false},
+		{"shadowed-parent-id", `"parent":{"id":"a","id":"b"}`, false},
+		{"shadowed-parent-branch", `"parent":{"id":"b","branch":1,"branch":0}`, false},
+		{"parent-metadata-alias", `"parentMetadata":{},"ParentMetadata":null`, false},
+		{"shadowed-parent-extension", `"parentMetadata":{"nativeExtensions":{"beads.thread_id":"1","beads.thread_id":"2"}}`, false},
+		{"escaped-canonical-key", `"lin\u006bs":` + edge, true},
+		{"nested-user-data", `"metadata":{"data":{"links":{},"Links":[],"parent":{},"Parent":"opaque","parentMetadata":"value"}},"links":` + edge, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(core + "," + tc.members + "}")
+			ref := model.Ref{ID: "item"}
+			record := driver.Record{Kind: "bead", Ref: ref, Revision: model.Natural64(1), Body: raw}
+			_, loadErr := pipeline.DecodeDocument(raw)
+			_, readErr := NewOntology(nil).decodeRecord(record)
+			restoreErr := ValidateNativeRestoreRecords([]driver.Record{record})
+			if (loadErr == nil) != tc.valid || (readErr == nil) != tc.valid || (restoreErr == nil) != tc.valid {
+				t.Fatalf("write=%v read=%v restore=%v, want valid=%t", loadErr, readErr, restoreErr, tc.valid)
+			}
+		})
+	}
+}
