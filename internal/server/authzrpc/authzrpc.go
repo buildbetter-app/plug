@@ -179,6 +179,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 		service.WithClock(now),
 		service.WithAuthorizationInstalled(func() bool { return true }),
 		service.WithNodeReferenceAccess(config.Authority, checker.authorizeNodeReference),
+		service.WithNodeWriteReferenceAccess(checker.authorizeWriteNodeReference),
 	}
 	if config.Workflow != nil {
 		serviceOptions = append(serviceOptions, service.WithWorkflow(config.Workflow))

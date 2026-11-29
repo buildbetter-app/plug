@@ -111,6 +111,11 @@ func New(registry *Registry, config Config) (*Server, error) {
 		if err := marked.registry.Register("node.resolve", marked.resolveScalar); err != nil {
 			return nil, err
 		}
+		if err := marked.registry.Register("node.capabilities", func(context.Context, Call) (any, error) {
+			return map[string]bool{"scalarWriteReferences": true}, nil
+		}); err != nil {
+			return nil, err
+		}
 		if err := marked.registerDiscovery(); err != nil {
 			return nil, err
 		}
@@ -319,13 +324,14 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if err = ctx.Err(); err != nil {
 		return respond("busy", "request deadline or cancellation reached", nil)
 	}
+	var privateAddress bool
 	if marked {
-		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params)
+		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
 		if err != nil {
 			if !idPresent {
 				return nil
 			}
-			return s.errorResponse(id, s.registry.catalog.MapError(err))
+			return s.errorResponse(id, s.nodeError(err, privateAddress))
 		}
 	}
 	paging := s.paging
@@ -372,7 +378,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 				return respond("busy", "request deadline or cancellation reached", nil)
 			}
 		}
-		mapped := s.registry.catalog.MapError(callErr)
+		mapped := s.nodeError(callErr, privateAddress)
 		if strings.HasPrefix(method, "admin.restore.") && mapped.Data.Code == "internal_error" {
 			if mapped.Data.TraceID == "" {
 				mapped.Data.TraceID = newTraceID()
@@ -472,7 +478,7 @@ func (s *Server) visible(ctx context.Context, by model.PrincipalRef) ([]wire.Met
 	if _, enabled := s.registry.bindings["node.resolve"]; enabled {
 		// A principal may see the same method names across the epoch even as
 		// their parameter schemas change. Bind discovery caches to that change.
-		encoded = append([]byte("node-references-v1\x00"), encoded...)
+		encoded = append([]byte("node-references-v2\x00"), encoded...)
 	}
 	sum := sha256.Sum256(encoded)
 	return descriptors, names, hex.EncodeToString(sum[:]), nil

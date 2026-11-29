@@ -6,26 +6,36 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
-	"github.com/buildbetter-app/plugs/internal/core/pipeline"
-	"github.com/buildbetter-app/plugs/internal/core/restore"
-	"github.com/buildbetter-app/plugs/internal/core/service"
-	"github.com/buildbetter-app/plugs/plugins/workflow"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/cli"
+	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
+	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
+	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 func testJSON(t *testing.T, v any) []byte {
@@ -604,6 +614,174 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 	}
 	_, err = svc.ResolveNodeReference(ctx, by, model.NodeRefBySlug("studio"), first)
 	expectCode(err, "not_found")
+
+	t.Run("modify-only CLI writes", func(t *testing.T) {
+		checkModifyOnlyNodeWrites(t, store, lease, runtime, id)
+	})
+}
+
+// The address check and all Writer stages share one sponsored agent's
+// bead.update grant on a single immutable node.
+type nodeUpdateGrant struct {
+	agent, target string
+	revoked       atomic.Bool
+	replays       atomic.Uint32
+}
+
+func (g *nodeUpdateGrant) check(by model.PrincipalRef, ref model.Ref, method string) error {
+	if !g.revoked.Load() && by.Kind == "agent" && by.ID == g.agent && ref.ID == g.target && method == "bead.update" {
+		return nil
+	}
+	return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+}
+
+func (g *nodeUpdateGrant) Authorize(_ context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, _ port.SnapshotReader) error {
+	if len(proposal.Changes) == 0 && len(proposal.Expect) == 0 {
+		return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+	}
+	for _, change := range proposal.Changes {
+		if err := g.check(proposal.Principal, change.Resource.Ref, proposal.Meta.Method); err != nil {
+			return err
+		}
+	}
+	for _, expect := range proposal.Expect {
+		if err := g.check(proposal.Principal, expect.Ref, proposal.Meta.Method); err != nil {
+			return err
+		}
+	}
+	if stage == port.AuthorizeReplay {
+		g.replays.Add(1)
+	}
+	return nil
+}
+
+type modifyOnlyNodeService struct{ *service.Service }
+
+func (modifyOnlyNodeService) Get(context.Context, model.PrincipalRef, service.GetRequest) (service.GetResult, error) {
+	return service.GetResult{}, &model.Error{Data: model.ErrorData{Code: "not_found"}}
+}
+
+func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.ActiveLease, runtime *service.Ontology, target model.Ref) {
+	t.Helper()
+	ctx := t.Context()
+	agent := model.PrincipalRef{Kind: "agent", ID: "agent:writer", Sponsor: &model.PrincipalRef{Kind: "user", ID: "user:fixture"}}
+	grant := &nodeUpdateGrant{agent: agent.ID, target: target.ID}
+	opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime), pipeline.WithAuthorizer(grant))
+	writer := pipeline.New(store, lease, opts...)
+	installed := func() bool { return true }
+	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithAuthorizationInstalled(installed),
+		service.WithNodeReferenceAccess("plug.example.com", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+			return &model.Error{Data: model.ErrorData{Code: "not_found"}}
+		}),
+		service.WithNodeWriteReferenceAccess(func(_ context.Context, by model.PrincipalRef, _ driver.Reader, ref model.Ref, method string) error {
+			return grant.check(by, ref, method)
+		}))
+	registry, err := rpc.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rpc.BindService(registry, modifyOnlyNodeService{domain}); err != nil {
+		t.Fatal(err)
+	}
+	storeMeta := func() driver.Meta {
+		t.Helper()
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+	server, err := rpc.New(registry, rpc.Config{Incarnation: storeMeta().Incarnation, AuthMode: "authenticated", DefaultProject: "Current"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: installed})
+	key, err := keys.Issue(agent, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission, err := authn.New(authn.Config{Provider: keys, AuthorizationInstalled: installed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := httpjson.New(server, admission, httpjson.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := httptest.NewServer(handler)
+	defer host.Close()
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL, Token: key.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	core, err := client.New(transport, "Current", "cli-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	session := cli.Session{Client: core, Out: &output, Err: io.Discard, JSON: true}
+	wantRefusal := func(err error, code string) {
+		t.Helper()
+		var refusal *wire.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != code {
+			t.Fatalf("want %s, got %v", code, err)
+		}
+		encoded := string(testJSON(t, refusal))
+		if strings.Contains(encoded, target.ID) || strings.Contains(encoded, "scope-now") || strings.Contains(encoded, "plug://") || code == "not_found" && len(refusal.Data.Details) != 0 {
+			t.Fatalf("refusal disclosed a node: %s", encoded)
+		}
+	}
+	_, err = core.Call(ctx, "node.resolve", map[string]any{"value": "studio-north"}, "")
+	wantRefusal(err, "not_found")
+	_, err = core.Call(ctx, "bead.get", map[string]any{"id": map[string]any{"id": target.ID}}, "")
+	wantRefusal(err, "not_found")
+	_, err = core.Call(ctx, "bead.update", map[string]any{"id": map[string]string{"id": target.ID}, "name": "Edited by RPC"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, edit := range []struct{ address, name string }{{target.ID, "Edited by ID"}, {`{"slug":"studio-north"}`, "Edited by slug"}} {
+		if err := session.Run(ctx, []string{"update", edit.address, "--name", edit.name}); err != nil {
+			t.Fatalf("update %s: %v", edit.address, err)
+		}
+	}
+	stale := []string{"update", "studio-north", "--name", "Unexpected stale update", "--expect", "1"}
+	wantRefusal(session.Run(ctx, stale), "precondition_failed")
+	rename := []string{"update", "studio-north", "--slug", "studio-west", "--expect", session.LastRevision, "--idempotency-key", strings.Repeat("c", 32)}
+	output.Reset()
+	if err := session.Run(ctx, rename); err != nil || session.LastID != target.ID {
+		t.Fatalf("modify-only rename: %s %v", output.String(), err)
+	}
+	receipt := output.String()
+	head := storeMeta().Head
+	output.Reset()
+	if err := session.Run(ctx, rename); err != nil || output.String() != receipt || storeMeta().Head != head || grant.replays.Load() == 0 {
+		t.Fatalf("rename replay from retired spelling: %s %v", output.String(), err)
+	}
+	for _, address := range []string{"studio-north", "current-team", "never-allocated", `{"slug":"never-allocated"}`} {
+		wantRefusal(session.Run(ctx, []string{"update", address, "--name", "Unauthorized"}), "not_found")
+	}
+	wantRefusal(session.Run(ctx, []string{"close", "studio-west"}), "not_found")
+	grant.revoked.Store(true)
+	wantRefusal(session.Run(ctx, rename), "not_found")
+	wantRefusal(session.Run(ctx, []string{"update", target.ID, "--name", "After revocation"}), "forbidden")
+	if got := storeMeta().Head; got != head {
+		t.Fatalf("refused writes moved the head from %s to %s", head, got)
+	}
+	// Inspect the durable value independently of the agent's public read policy.
+	read, err := service.ReadAsOf(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	rows, err := read.Get(ctx, []model.Ref{target})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("stored target: %v", err)
+	}
+	doc, err := pipeline.DecodeDocument(rows[0].Body)
+	if err != nil || doc.Name != "Edited by slug" || doc.Slug == nil || *doc.Slug != "studio-west" || rows[0].Revision != head {
+		t.Fatalf("stored edit at %s: %s %v", head, rows[0].Body, err)
+	}
 }
 
 // These reader decorators corrupt only the exported enumeration or the

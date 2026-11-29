@@ -38,7 +38,7 @@ func (c *Catalog) collectNodeInputs(path *nodeInputPath, schema any, depth int) 
 	}
 	if ref, ok := s["$ref"].(string); ok {
 		switch ref {
-		case schemaPrefix + "NodeRef", schemaPrefix + "TransactionNodeRef", schemaPrefix + "NodeIDInput", schemaPrefix + "NodeResourceInput":
+		case schemaPrefix + "NodeWriteAddress", schemaPrefix + "NodeRef", schemaPrefix + "TransactionNodeRef", schemaPrefix + "NodeIDInput", schemaPrefix + "NodeResourceInput":
 			path.form = ref
 			return nil
 		}
@@ -84,24 +84,29 @@ func (p *nodeInputPath) empty() bool { return p.form == "" && len(p.members) == 
 // LowerNodeInputs is called after public schema validation and authentication,
 // before handler decoding, hashing, cursor checks or publication. A name lookup
 // supplies only an ID. The original handler authorizes the requested operation.
-func (c *Catalog) LowerNodeInputs(d MethodDesc, raw json.RawMessage, resolve func(model.NodeRef) (model.Ref, error)) (json.RawMessage, error) {
+func (c *Catalog) LowerNodeInputs(d MethodDesc, raw json.RawMessage, resolve func(value string, scalar bool) (model.Ref, error)) (json.RawMessage, error) {
 	path := c.nodeInputs[d.Name]
 	if path == nil {
 		return raw, nil
 	}
-	resolved := map[string]string{}
-	lookup := func(slug string) (string, error) {
-		if id, ok := resolved[slug]; ok {
+	type address struct {
+		value  string
+		scalar bool
+	}
+	resolved := map[address]string{}
+	lookup := func(value string, scalar bool) (string, error) {
+		key := address{value, scalar}
+		if id, ok := resolved[key]; ok {
 			return id, nil
 		}
-		ref, err := resolve(model.NodeRefBySlug(slug))
+		ref, err := resolve(value, scalar)
 		if err != nil {
 			return "", err
 		}
 		if !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
 			return "", fmt.Errorf("node resolver returned a noncanonical ID")
 		}
-		resolved[slug] = ref.ID
+		resolved[key] = ref.ID
 		return ref.ID, nil
 	}
 	return path.lower(raw, lookup)
@@ -109,9 +114,20 @@ func (c *Catalog) LowerNodeInputs(d MethodDesc, raw json.RawMessage, resolve fun
 
 // Rewrite only a declared reference token. Keep every byte between edits,
 // including order, whitespace, escapes and number spelling in opaque values.
-func (p *nodeInputPath) lower(raw json.RawMessage, resolve func(string) (string, error)) (json.RawMessage, error) {
+func (p *nodeInputPath) lower(raw json.RawMessage, resolve func(string, bool) (string, error)) (json.RawMessage, error) {
 	value := bytes.TrimSpace(raw)
 	if p.form != "" {
+		if len(value) > 0 && value[0] == '"' && (p.form == schemaPrefix+"NodeWriteAddress" || p.form == schemaPrefix+"TransactionNodeRef") {
+			var address string
+			if err := json.Unmarshal(value, &address); err != nil {
+				return nil, err
+			}
+			id, err := resolve(address, true)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(map[string]string{"id": id})
+		}
 		if len(value) == 0 || value[0] != '{' {
 			return raw, nil
 		}
@@ -125,10 +141,10 @@ func (p *nodeInputPath) lower(raw json.RawMessage, resolve func(string) (string,
 		id := ref.ID
 		if ref.Slug != nil {
 			var err error
-			if id, err = resolve(*ref.Slug); err != nil {
+			if id, err = resolve(*ref.Slug, false); err != nil {
 				return nil, err
 			}
-			if p.form == schemaPrefix+"NodeRef" || p.form == schemaPrefix+"TransactionNodeRef" {
+			if p.form == schemaPrefix+"NodeRef" || p.form == schemaPrefix+"NodeWriteAddress" || p.form == schemaPrefix+"TransactionNodeRef" {
 				return json.Marshal(map[string]string{"id": id})
 			}
 		}
@@ -143,12 +159,13 @@ func (p *nodeInputPath) lower(raw json.RawMessage, resolve func(string) (string,
 	if _, hasTarget := p.members["to"]; hasTarget {
 		var link struct {
 			TargetKind string
-			To         struct{ Slug *string }
+			To         json.RawMessage
 		}
 		if err := json.Unmarshal(value, &link); err != nil {
 			return nil, err
 		}
-		if link.TargetKind == "external" && link.To.Slug != nil {
+		var external model.Ref
+		if link.TargetKind == "external" && (json.Unmarshal(link.To, &external) != nil || !external.IsID()) {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "an external endpoint requires an external ID"}}
 		}
 	}

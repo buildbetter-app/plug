@@ -214,8 +214,8 @@ func TestMarkedInputPreservesOpaqueJSONBytes(t *testing.T) {
 	if err := c.ValidateParams(d, raw); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.LowerNodeInputs(d, raw, func(ref model.NodeRef) (model.Ref, error) {
-		if ref.Value() != "public" {
+	got, err := c.LowerNodeInputs(d, raw, func(ref string, scalar bool) (model.Ref, error) {
+		if ref != "public" || scalar {
 			t.Fatal("resolved opaque value", ref)
 		}
 		return model.RefByID("node-1", model.Natural64(0)), nil

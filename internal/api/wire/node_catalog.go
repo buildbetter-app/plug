@@ -62,9 +62,10 @@ func newNodeCatalog() (*Catalog, error) {
 	idArm := requiredObject(schemaObject{"id": text}, "id")
 	slugArm := requiredObject(schemaObject{"slug": slug}, "slug")
 	schemas["NodeRef"] = schemaObject{"oneOf": []any{idArm, slugArm}}
+	schemas["NodeWriteAddress"] = schemaObject{"oneOf": []any{component("NodeRef"), text}}
 	// Existing transaction-local keys and explicit branch-qualified immutable
-	// addresses retain their meaning. Only the slug arm requires a lookup.
-	schemas["TransactionNodeRef"] = schemaObject{"oneOf": []any{component("Ref"), slugArm}}
+	// addresses retain their meaning. Scalars use the durable ID/slug registry.
+	schemas["TransactionNodeRef"] = schemaObject{"oneOf": []any{component("Ref"), slugArm, text}}
 	for _, name := range []string{"NodeIDInput", "NodeResourceInput"} {
 		schemas[name] = schemaObject{"oneOf": []any{schemaObject{"type": "string"}, component("NodeRef")}}
 	}
@@ -123,6 +124,9 @@ func newNodeCatalog() (*Catalog, error) {
 			switch {
 			case ref == schemaPrefix+"Ref":
 				replacement = component("NodeRef")
+				if HasNodeWriteAddress(name) {
+					replacement = component("NodeWriteAddress")
+				}
 			case ref == schemaPrefix+"ChangeSet":
 				replacement = component("InputChangeSet")
 			case ref == schemaPrefix+"Filter":
@@ -136,7 +140,7 @@ func newNodeCatalog() (*Catalog, error) {
 			case name == "x.workflow.invoke" && param.Name == "checklist":
 				schema.(schemaObject)["items"] = component("InputWorkflowChecklistItem")
 				replacement = schema
-			case param.Name == "expect" && (name == "tx.apply" || isNodeWrite(name)):
+			case param.Name == "expect" && HasNodeWriteAddress(name):
 				schema.(schemaObject)["items"] = component("InputExpect")
 				replacement = schema
 			case name == "view.explain" && param.Name == "itemId":
@@ -172,6 +176,12 @@ func newNodeCatalog() (*Catalog, error) {
 		{Name: "value", Required: true, Schema: schemaBytes(text)}, {Name: "asOf", Schema: schemaBytes(component("AsOfSelector"))},
 		{Name: "_meta", Schema: schemaBytes(component("Meta"))},
 	}, Result: schemaBytes(idArm), Errors: []string{"#/components/errors/NotFound", "#/components/errors/Unauthenticated", "#/components/errors/Forbidden", "#/components/errors/InvalidParams", "#/components/errors/HistoryGone", "#/components/errors/IncarnationChanged", errRef}}
+	capabilities := MethodDesc{Name: "node.capabilities", Effect: "read", Idempotency: "none", Permission: "none", Stability: "v1",
+		Params: []Param{{Name: "_meta", Schema: schemaBytes(component("Meta"))}},
+		Result: schemaBytes(requiredObject(schemaObject{"scalarWriteReferences": schemaObject{"const": true}}, "scalarWriteReferences")),
+		Errors: []string{"#/components/errors/Unauthenticated", "#/components/errors/InvalidParams"},
+	}
+	c.methods[capabilities.Name] = capabilities
 	c.methods[resolve.Name] = resolve
 	c.components = schemaBytes(components)
 	if err := c.checkReferences(components); err != nil {
@@ -185,9 +195,12 @@ func newNodeCatalog() (*Catalog, error) {
 	return c, nil
 }
 
-func isNodeWrite(method string) bool {
+// HasNodeWriteAddress identifies methods that authorize a mutation of the
+// named node. References in saved filters, presence and workflow templates
+// retain their read-disclosure policy.
+func HasNodeWriteAddress(method string) bool {
 	switch method {
-	case "bead.update", "bead.claim", "bead.close", "bead.cancel", "bead.comment", "bead.attach", "bead.fail", "bead.defer", "bead.reopen", "bead.link", "bead.unlink", "gate.approve", "gate.report", "history.redact", "history.revert":
+	case "tx.apply", "bead.create", "bead.update", "bead.claim", "bead.heartbeat", "bead.release", "bead.close", "bead.cancel", "bead.comment", "bead.attach", "bead.fail", "bead.defer", "bead.reopen", "bead.link", "bead.unlink", "gate.approve", "gate.report", "history.redact", "history.revert":
 		return true
 	}
 	return false

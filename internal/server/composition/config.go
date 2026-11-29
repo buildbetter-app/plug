@@ -113,7 +113,8 @@ type Config struct {
 	// an authenticated projects-as-nodes migration.
 	PrefixResolver pipeline.PrefixResolver
 	// NodeReadAccess evaluates the ID in the current authorization snapshot.
-	NodeReadAccess service.NodeReadAccess
+	NodeReadAccess  service.NodeReadAccess
+	NodeWriteAccess service.NodeWriteAccess
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
 	Authority string
 	// TLS is the operator-configured certificate for the standalone listener.
@@ -760,6 +761,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	serviceOptions := []service.Option{
 		service.WithNodeReferenceAccess(config.Authority, nodeAccess),
+		service.WithNodeWriteReferenceAccess(config.NodeWriteAccess),
 		service.WithOntology(ontology),
 		service.WithWorkflowOntologySource(ontologyLocator, workflowPermissionConfigured),
 		service.WithHistoricalOntology(ontologyLocator),

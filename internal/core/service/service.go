@@ -26,6 +26,7 @@ type Service struct {
 	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
 	nodeAuthority                string
 	nodeReadAccess               NodeReadAccess
+	nodeWriteAccess              NodeWriteAccess
 	store                        driver.Store
 	lease                        driver.ActiveLease
 	writer                       model.Writer

@@ -12,7 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/client"
 )
 
-func legacyResolverResponse(id any) ([]byte, error) {
+func legacyCapabilitiesResponse(id any) ([]byte, error) {
 	catalog, err := wire.DefaultCatalog()
 	if err != nil {
 		return nil, err
@@ -25,8 +25,7 @@ type nodeArgTransport struct {
 		Method string
 		Params map[string]any
 	}
-	resolveErr *wire.Error
-	writeErr   *wire.Error
+	writeErr *wire.Error
 }
 
 func (f *nodeArgTransport) RoundTrip(ctx context.Context, raw []byte) ([]byte, error) {
@@ -44,12 +43,8 @@ func (f *nodeArgTransport) RoundTrip(ctx context.Context, raw []byte) ([]byte, e
 	}{call.Method, call.Params})
 	reply := map[string]any{"jsonrpc": "2.0", "id": call.ID}
 	switch call.Method {
-	case "node.resolve":
-		if f.resolveErr != nil {
-			reply["error"] = f.resolveErr
-		} else {
-			reply["result"] = map[string]string{"id": "0000000001"}
-		}
+	case "node.capabilities":
+		reply["result"] = map[string]bool{"scalarWriteReferences": true}
 	case "gate.approve":
 		if f.writeErr != nil {
 			reply["error"] = f.writeErr
@@ -72,12 +67,12 @@ func TestCLIScalarLookupAndAuthorityBeforeMutation(t *testing.T) {
 	for _, arg := range []string{"payments", "plug:///payments", "plug://plug.example.com/payments", "https://plug.example.com/payments"} {
 		f.calls = nil
 		err := session.Run(t.Context(), []string{"gate", "approve", arg, "--expect", "1"})
-		if err != nil || len(f.calls) != 2 || f.calls[0].Method != "node.resolve" || f.calls[0].Params["value"] != "payments" {
+		if err != nil || len(f.calls) != 2 || f.calls[0].Method != "node.capabilities" || f.calls[0].Params["value"] != nil {
 			t.Fatalf("%s: %+v %v", arg, f.calls, err)
 		}
-		target := f.calls[1].Params["id"].(map[string]any)
-		expect := f.calls[1].Params["expect"].([]any)[0].(map[string]any)["ref"].(map[string]any)
-		if target["slug"] != "payments" || expect["slug"] != target["slug"] || target["id"] != nil {
+		target := f.calls[1].Params["id"]
+		expect := f.calls[1].Params["expect"].([]any)[0].(map[string]any)["ref"]
+		if target != "payments" || expect != target {
 			t.Fatal(f.calls[1])
 		}
 	}
@@ -91,15 +86,14 @@ func TestCLIScalarLookupAndAuthorityBeforeMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.resolveErr = catalog.NewError("slug_retired", "", map[string]any{"id": "0000000001", "canonicalURI": "plug://plug.example.com/0000000001"})
+	f.writeErr = catalog.NewError("slug_retired", "", map[string]any{"id": "0000000001", "canonicalURI": "plug://plug.example.com/0000000001"})
 	// The second request presents the original slug and the caller's key. Only
 	// the writer decides whether it is a committed replay or a new mutation.
 	key := strings.Repeat("a", 32)
-	f.writeErr = f.resolveErr
 	if err := session.Run(t.Context(), []string{"gate", "approve", "retired", "--idempotency-key", key}); err == nil || !strings.Contains(err.Error(), "plug://plug.example.com/0000000001") || len(f.calls) != 2 {
 		t.Fatalf("retired mutation: %+v %v", f.calls, err)
 	}
-	if ref := f.calls[1].Params["id"].(map[string]any); len(ref) != 1 || ref["slug"] != "retired" || f.calls[1].Params["_meta"].(map[string]any)["idempotencyKey"] != key {
+	if ref := f.calls[1].Params["id"]; ref != "retired" || f.calls[1].Params["_meta"].(map[string]any)["idempotencyKey"] != key {
 		t.Fatal("retired write lost its spelling or receipt key", f.calls[1])
 	}
 	f.writeErr = nil

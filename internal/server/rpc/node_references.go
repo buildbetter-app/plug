@@ -13,8 +13,8 @@ import (
 )
 
 // NodeReferenceService is installed by the same service that authorizes the
-// eventual resource operation. It checks current read authority before
-// returning a resolved ID or the canonical link of a retired slug.
+// eventual resource operation. Public lookups and tombstone details require
+// read authority. Write-only targets are lowered privately inside that write.
 type NodeReferenceService interface {
 	NodeReferencesEnabled(context.Context) (bool, error)
 	ResolveNodeReference(context.Context, model.PrincipalRef, model.NodeRef, *service.AsOf) (model.Ref, error)
@@ -45,8 +45,12 @@ type NodeReferenceBatchService interface {
 	NodeWriteReplayReceipt(context.Context, model.PrincipalRef, model.WriteMeta) (*port.NodeWriteReceipt, error)
 }
 
-func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef, d wire.MethodDesc, meta wire.Meta, params json.RawMessage) (context.Context, json.RawMessage, error) {
+func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef, d wire.MethodDesc, meta wire.Meta, params json.RawMessage, private *bool) (context.Context, json.RawMessage, error) {
 	ctx = service.WithNodeReferenceCaller(ctx, meta.Project, meta.Agent)
+	lookupCtx := ctx
+	if wire.HasNodeWriteAddress(d.Name) {
+		lookupCtx = service.WithNodeWriteMethod(ctx, d.Name, func() { *private = true })
+	}
 	var selectors struct {
 		AsOf       *asOfSelector   `json:"asOf"`
 		ToRevision *model.Revision `json:"toRevision"`
@@ -67,21 +71,43 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 	}()
 	var receipt *port.NodeWriteReceipt
 	var retirement error
-	lowered, err := s.registry.catalog.LowerNodeInputs(d, params, func(ref model.NodeRef) (model.Ref, error) {
+	lowered, err := s.registry.catalog.LowerNodeInputs(d, params, func(value string, scalar bool) (model.Ref, error) {
+		ref := model.NodeRefBySlug(value)
 		if batcher == nil {
-			return s.registry.nodeReferences.ResolveNodeReference(ctx, by, ref, at)
+			if scalar {
+				return s.registry.nodeReferences.ResolveScalarNodeReference(lookupCtx, by, value, at)
+			}
+			return s.registry.nodeReferences.ResolveNodeReference(lookupCtx, by, ref, at)
 		}
 		var err error
 		if lookup.Resolve == nil {
-			lookup, err = batcher.OpenNodeReferenceLookup(ctx, by, at)
+			lookup, err = batcher.OpenNodeReferenceLookup(lookupCtx, by, at)
 			if err != nil {
 				return model.Ref{}, err
 			}
 		}
-		id, err := lookup.Resolve(ref)
-		var refusal *model.Error
-		if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeSlugRetired || !s.registry.bindings[d.Name].ordinaryNodeWriter {
+		var id model.Ref
+		if scalar {
+			id, err = lookup.ResolveScalar(value)
+		} else {
+			id, err = lookup.Resolve(ref)
+		}
+		if err == nil || !s.registry.bindings[d.Name].ordinaryNodeWriter {
 			return id, err
+		}
+		var refusal *model.Error
+		var private *service.RetiredWriteReference
+		var formerID string
+		switch {
+		case errors.As(err, &private):
+			formerID = private.Ref.ID
+		case errors.As(err, &refusal) && refusal.Data.Code == model.CodeSlugRetired:
+			formerID, _ = refusal.Data.Details["id"].(string)
+		default:
+			return model.Ref{}, err
+		}
+		if formerID == "" {
+			return model.Ref{}, err
 		}
 		if receipt == nil {
 			var lookupErr error
@@ -93,10 +119,6 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 				return model.Ref{}, err
 			}
 			retirement = err
-		}
-		formerID, ok := refusal.Data.Details["id"].(string)
-		if !ok || formerID == "" {
-			return model.Ref{}, err
 		}
 		return model.RefByID(formerID, model.Natural64(0)), nil
 	})
@@ -124,6 +146,19 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 		ctx = service.WithNodeHistoricalPin(ctx, *at, lookup.At)
 	}
 	return ctx, lowered, nil
+}
+
+// A write-only address may reach a CAS refusal or a policy adapter that
+// includes the lowered immutable ID in its hint or structured details.
+func (s *Server) nodeError(err error, private bool) *wire.Error {
+	mapped := s.registry.catalog.MapError(err)
+	if private {
+		if mapped.Data.Code == "not_found" || mapped.Data.Code == string(model.CodeSlugRetired) {
+			return s.registry.catalog.NewError("not_found", "node was not found", nil)
+		}
+		mapped.Data.Hint, mapped.Data.Details, mapped.Data.TraceID = "", nil, ""
+	}
+	return mapped
 }
 
 func ordinaryNodeWrite(name string) bool {

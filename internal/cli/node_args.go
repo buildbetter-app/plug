@@ -16,6 +16,7 @@ type nodeArgument struct {
 	typed          *model.NodeRef
 	uri            *model.PlugURI
 	target         map[string]any
+	targetKey      string
 	resource       []string
 	resourcePrefix string
 }
@@ -46,7 +47,7 @@ func parseNodeArgument(value, authority string) (nodeArgument, error) {
 // retain their own RPC semantics. The expectation shares the target map.
 func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 	var args []nodeArgument
-	writeRefs := strings.HasPrefix(cmd.Method, "gate.") || strings.HasPrefix(cmd.Method, "bead.") && cmd.Method != "bead.get"
+	writeRefs := wire.HasNodeWriteAddress(cmd.Method)
 	switch cmd.Method {
 	case "bead.get", "bead.update", "bead.claim", "bead.comment", "bead.close", "bead.reopen", "bead.cancel", "bead.defer", "bead.fail", "bead.link", "bead.unlink", "gate.approve", "gate.report", "history.get", "history.diff":
 		for _, key := range []string{"id", "ref", "from", "to"} {
@@ -62,7 +63,7 @@ func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 			if err != nil {
 				return err
 			}
-			arg.target = target
+			arg.target, arg.targetKey = target, key
 			args = append(args, arg)
 		}
 	case "history.query", "event.list":
@@ -109,7 +110,34 @@ func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 			cmd.Params["asOf"] = asOf
 		}
 	}
+	var checkedCapabilities, scalarWriteRefs bool
 	for _, arg := range args {
+		if writeRefs && arg.target != nil && arg.typed == nil {
+			// Negotiate wire syntax without a read or classification of the
+			// target. One actual write resolves all endpoints under its policy.
+			if !checkedCapabilities {
+				var err error
+				scalarWriteRefs, err = s.scalarWriteReferences(ctx)
+				if err != nil {
+					return err
+				}
+				checkedCapabilities = true
+			}
+			if !scalarWriteRefs {
+				if arg.uri != nil {
+					return fmt.Errorf("node URIs require a ledger with scalar write references")
+				}
+				continue
+			}
+			cmd.Params[arg.targetKey] = arg.value
+			if arg.targetKey == "id" || arg.targetKey == "from" {
+				expect, _ := cmd.Params["expect"].([]any)
+				for _, entry := range expect {
+					entry.(map[string]any)["ref"] = arg.value
+				}
+			}
+			continue
+		}
 		if arg.typed != nil && arg.target != nil {
 			if arg.typed.IsID() {
 				arg.target["id"] = arg.value
@@ -126,22 +154,9 @@ func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 		result, err := s.Client.Call(ctx, "node.resolve", params, "")
 		if err != nil {
 			var refusal *wire.Error
-			if errors.As(err, &refusal) {
-				switch refusal.Data.Code {
-				case "method_not_found":
-					// An older ledger accepts only its existing scalar ID spelling.
-					if arg.uri == nil && arg.typed == nil {
-						continue
-					}
-				case "slug_retired":
-					if writeRefs && arg.target != nil && model.ValidateSlug(arg.value) == nil {
-						// Only the actual write can distinguish an existing receipt
-						// from a fresh request. Keep the retired spelling for it.
-						delete(arg.target, "id")
-						arg.target["slug"] = arg.value
-						continue
-					}
-				}
+			// An older ledger accepts only its existing scalar ID spelling.
+			if errors.As(err, &refusal) && refusal.Data.Code == "method_not_found" && arg.uri == nil && arg.typed == nil {
+				continue
 			}
 			return s.nodeRefError(err)
 		}
@@ -152,17 +167,27 @@ func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 		if arg.typed != nil && arg.typed.IsID() != (arg.value == resolved.ID) {
 			return fmt.Errorf("not_found: node reference does not match the requested kind")
 		}
-		if writeRefs && arg.target != nil && resolved.ID != arg.value {
-			// Preserve the caller's spelling across a lost reply and later rename.
-			delete(arg.target, "id")
-			arg.target["slug"] = arg.value
-		} else if arg.target != nil {
+		if arg.target != nil {
 			arg.target["id"] = resolved.ID
 		} else {
 			arg.resource[0] = arg.resourcePrefix + resolved.ID
 		}
 	}
 	return nil
+}
+
+// The probe carries no target. Legacy ledgers do not bind this method.
+func (s *Session) scalarWriteReferences(ctx context.Context) (bool, error) {
+	_, err := s.Client.Call(ctx, "node.capabilities", nil, "")
+	if err != nil {
+		var refusal *wire.Error
+		if errors.As(err, &refusal) && refusal.Data.Code == "method_not_found" {
+			return false, nil
+		}
+		return false, err
+	}
+	// Client.Call requires scalarWriteReferences:true in a successful reply.
+	return true, nil
 }
 
 // Present only a validated, authorized tombstone URI from this ledger.

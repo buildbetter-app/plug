@@ -10,9 +10,10 @@ import (
 )
 
 type NodeReferenceLookup struct {
-	Resolve func(model.NodeRef) (model.Ref, error)
-	At      AsOf
-	Close   func()
+	Resolve       func(model.NodeRef) (model.Ref, error)
+	ResolveScalar func(string) (model.Ref, error)
+	At            AsOf
+	Close         func()
 }
 
 // OpenNodeReferenceLookup pins the current authority and selected content once
@@ -49,7 +50,9 @@ func (s *Service) OpenNodeReferenceLookup(ctx context.Context, by model.Principa
 			return NodeReferenceLookup{}, failure("incarnation_changed", "node reference readers belong to different incarnations")
 		}
 	}
-	return NodeReferenceLookup{At: AsOf{Revision: *content.Snapshot().At, Incarnation: content.Snapshot().Incarnation}, Close: closeReaders, Resolve: func(ref model.NodeRef) (model.Ref, error) {
+	return NodeReferenceLookup{At: AsOf{Revision: *content.Snapshot().At, Incarnation: content.Snapshot().Incarnation}, Close: closeReaders, ResolveScalar: func(value string) (model.Ref, error) {
+		return s.lookupNode(ctx, by, current, content, value, driver.NameFree, at != nil)
+	}, Resolve: func(ref model.NodeRef) (model.Ref, error) {
 		if err := ref.Validate(); err != nil {
 			return model.Ref{}, failure("invalid_params", err.Error())
 		}

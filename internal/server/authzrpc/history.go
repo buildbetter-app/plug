@@ -145,6 +145,28 @@ func (c *Checker) authorizeNodeReference(ctx context.Context, by model.Principal
 	return c.ValidateReadAuthorityBinding(ctx, by, binding)
 }
 
+func (c *Checker) authorizeWriteNodeReference(ctx context.Context, by model.PrincipalRef, r driver.Reader, ref model.Ref, method string) error {
+	binding, err := c.ReadAuthorityBinding(ctx, by, r)
+	if err != nil {
+		return err
+	}
+	// The hierarchy Writer maps only its fixed membership rule. The actual
+	// proposal still checks its operation, images, parent and project.
+	if c.hierarchy && hierarchyMethod(method) {
+		hierarchy := *c
+		hierarchy.chain = c.hierarchyChain()
+		c = &hierarchy
+	}
+	allowed, err := c.modifyDecision(ctx, r, by, method, ref)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return notFound()
+	}
+	return c.ValidateReadAuthorityBinding(ctx, by, binding)
+}
+
 func (s *GuardedService) NodeReferencesEnabled(ctx context.Context) (bool, error) {
 	if delegate, ok := s.delegate.(rpc.NodeReferenceService); ok {
 		return delegate.NodeReferencesEnabled(ctx)

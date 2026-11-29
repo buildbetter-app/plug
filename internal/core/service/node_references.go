@@ -13,6 +13,38 @@ import (
 // current, never the caller's historical content reader.
 type NodeReadAccess func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error
 
+// NodeWriteAccess admits an address under the actual dispatched write method.
+// The Writer still checks the complete proposal and its current authorization.
+type NodeWriteAccess func(context.Context, model.PrincipalRef, driver.Reader, model.Ref, string) error
+
+func WithNodeWriteReferenceAccess(access NodeWriteAccess) Option {
+	return func(s *Service) { s.nodeWriteAccess = access }
+}
+
+type nodeWriteMethodKey struct{}
+
+type nodeWriteMethod struct {
+	name        string
+	markPrivate func()
+}
+
+// WithNodeWriteMethod binds only the RPC's name lookup to its actual method.
+// markPrivate tells the dispatcher that refusal details need read protection.
+func WithNodeWriteMethod(ctx context.Context, method string, markPrivate func()) context.Context {
+	return context.WithValue(ctx, nodeWriteMethodKey{}, nodeWriteMethod{method, markPrivate})
+}
+
+// RetiredWriteReference carries an owner solely for internal matching against
+// the Writer's existing receipt. A principal lacking read access receives only
+// the non-disclosing underlying error on a fresh write.
+type RetiredWriteReference struct {
+	Ref     model.Ref
+	refusal error
+}
+
+func (e *RetiredWriteReference) Error() string { return e.refusal.Error() }
+func (e *RetiredWriteReference) Unwrap() error { return e.refusal }
+
 func WithNodeReferenceAccess(authority string, access NodeReadAccess) Option {
 	return func(s *Service) {
 		s.nodeReferencesConfigured = true
@@ -111,12 +143,33 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 		return model.Ref{}, mapped(err)
 	}
 	missing := failure("not_found", "node was not found")
+	write, _ := ctx.Value(nodeWriteMethodKey{}).(nodeWriteMethod)
+	if write.name != "" && want == driver.NameFree && claim.Kind == driver.NameID {
+		// The caller supplied this exact ID. Hand the original spelling to
+		// the Writer just as an explicit ID does.
+		return model.RefByID(name, model.Natural64(0)), nil
+	}
 	if claim.Kind == driver.NameFree || (want != driver.NameFree && claim.Kind != want) {
 		return model.Ref{}, missing
 	}
 	ref := model.RefByID(claim.ID, model.Natural64(0))
-	if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
-		return model.Ref{}, err
+	readErr := s.authorizeNodeReference(ctx, by, current, ref)
+	if readErr != nil {
+		var denied *model.Error
+		if write.name == "" || s.nodeWriteAccess == nil || !errors.As(readErr, &denied) || denied.Data.Code != "not_found" {
+			return model.Ref{}, readErr
+		}
+		write.markPrivate()
+		err := s.nodeWriteAccess(ctx, by, current, ref, write.name)
+		if errors.As(err, &denied) && (denied.Data.Code == "forbidden" || denied.Data.Code == "not_found") {
+			return model.Ref{}, missing
+		}
+		if err != nil {
+			return model.Ref{}, err
+		}
+		if !claim.Retired.IsZero() {
+			return model.Ref{}, &RetiredWriteReference{Ref: ref, refusal: missing}
+		}
 	}
 	if !claim.Retired.IsZero() {
 		if historical {

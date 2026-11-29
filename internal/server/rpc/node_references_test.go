@@ -53,6 +53,7 @@ func TestNodeReferenceDispatchTracksDurableEpochAndAuthentication(t *testing.T) 
 		t.Fatal("pre-migration discovery exposed node reference contract")
 	}
 	requireCode(t, call(t, s, ctx, "node.resolve", `{"value":"public"}`), "method_not_found")
+	requireCode(t, call(t, s, ctx, "node.capabilities", `{}`), "method_not_found")
 	const get = `{"id":{"slug":"public"},"asOf":{"revision":9007199254740993}}`
 	requireCode(t, call(t, s, ctx, "bead.get", get), "invalid_params")
 	probe.enabled = true
@@ -63,6 +64,10 @@ func TestNodeReferenceDispatchTracksDurableEpochAndAuthentication(t *testing.T) 
 	if !bytes.Contains(after, []byte(`"node.resolve"`)) || !bytes.Contains(after, []byte(`"slug_retired"`)) {
 		t.Fatal("marked discovery missing node reference contract")
 	}
+	if value := result(t, call(t, s, ctx, "node.capabilities", `{}`)); value["scalarWriteReferences"] != true {
+		t.Fatal("missing marked write syntax", value)
+	}
+	requireCode(t, call(t, s, ctx, "node.capabilities", `{"value":"private"}`), "invalid_params")
 	requireCode(t, call(t, s, context.Background(), "bead.get", get), "unauthenticated")
 	for _, invalid := range []string{`{}`, `{"id":"immutable","slug":"public"}`, `{"slug":"Public"}`, `{"slug":null}`} {
 		requireCode(t, call(t, s, ctx, "bead.get", `{"id":`+invalid+`}`), "invalid_params")
