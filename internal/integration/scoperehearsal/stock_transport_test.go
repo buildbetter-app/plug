@@ -283,6 +283,10 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		} {
 			reply, err := core.Call(ctx, history.method, history.params, "")
 			if err != nil {
+				var problem *wire.Error
+				if errors.As(err, &problem) {
+					t.Fatalf("%s: %+v", history.method, problem.Data)
+				}
 				t.Fatalf("%s: %v", history.method, err)
 			}
 			if !bytes.Contains(reply.JSON, []byte("visible relation")) {
