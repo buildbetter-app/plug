@@ -64,6 +64,9 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 				if effective.BeforeFieldMigration(record.Revision) {
 					effective = effective.LegacyBeadsRestore()
 				}
+				if err = pipeline.ValidateDocumentEdges(doc, effective); err != nil {
+					break
+				}
 				state := state(doc)
 				// A native image may contain a bead already in any valid
 				// lifecycle status. Validate the final image with the ordinary

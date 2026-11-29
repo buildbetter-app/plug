@@ -85,6 +85,12 @@ func TestCompileValidatesDeclaredEdgePropertyIndexes(t *testing.T) {
 	}
 
 	for _, edit := range []func(*Document){
+		func(d *Document) {
+			d.EdgeKinds["scope"] = EdgeKind{Properties: map[string]Field{"Upper": {Type: "boolean"}}}
+		},
+		func(d *Document) {
+			d.EdgeKinds["scope"] = EdgeKind{Properties: map[string]Field{strings.Repeat("a", 65): {Type: "string"}}}
+		},
 		func(d *Document) { d.EdgeKinds["scope"] = EdgeKind{Name: "other"} },
 		func(d *Document) {
 			d.EdgeKinds["scope"] = EdgeKind{Properties: map[string]Field{"home": {Type: "bogus"}}}
@@ -99,6 +105,29 @@ func TestCompileValidatesDeclaredEdgePropertyIndexes(t *testing.T) {
 		if _, problems := Compile(candidate, nil, nil); len(problems) == 0 {
 			t.Fatalf("accepted invalid edge declaration: %+v", candidate.EdgeKinds)
 		}
+	}
+}
+
+func TestCompileRefusesUnsupportedEdgeDefaultsOwnershipAndIndexShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field Field
+		index EdgePropertyIndex
+	}{
+		{"default", Field{Type: "boolean", Default: false}, EdgePropertyIndex{Name: "by_flag", Property: "flag"}},
+		{"owner", Field{Type: "boolean", Owner: "publisher"}, EdgePropertyIndex{Name: "by_flag", Property: "flag"}},
+		{"unfiltered", Field{Type: "boolean"}, EdgePropertyIndex{Name: "by_flag", Key: []string{"source_ref"}}},
+		{"covering", Field{Type: "boolean"}, EdgePropertyIndex{Name: "by_flag", Property: "flag", Include: []string{"target_ref"}}},
+		{"node_field", Field{Type: "boolean"}, EdgePropertyIndex{Name: "by_flag", Property: "flag", Key: []string{"fields.title"}}},
+		{"noncanonical_predicate", Field{Type: "number"}, EdgePropertyIndex{Name: "by_flag", Predicate: map[string]any{"properties.flag": json.Number("1.0")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := DefaultDocument()
+			doc.EdgeKinds = map[string]EdgeKind{"relation": {Properties: map[string]Field{"flag": tc.field}, Indexes: []EdgePropertyIndex{tc.index}}}
+			if _, problems := Compile(doc, nil, PluginCatalog{"publisher": true}); len(problems) == 0 {
+				t.Fatal("accepted edge declaration that cannot be enforced")
+			}
+		})
 	}
 }
 

@@ -91,7 +91,7 @@ func (s *Store) BuildGraphSourceIndexes(ctx context.Context, lease driver.Active
 			source := sourceLinkSource{record: copyRecord(record)}
 			seen := map[sourceLinkBucket]bool{}
 			for _, link := range metadata.Links {
-				fact := sourceLink{kind: link.Kind, target: link.To, properties: link.Properties.Clone()}
+				fact := ownedSourceLink(link)
 				bucket, _ := sourceLinkKey(fact)
 				if !seen[bucket] {
 					source.links = append(source.links, fact)

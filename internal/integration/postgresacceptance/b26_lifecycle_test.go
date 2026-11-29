@@ -431,7 +431,7 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 	if _, ok := h.get(t, item)["lease"]; ok {
 		t.Fatal("excluded claimNext created an operational claim")
 	}
-	b26OK(t, h.call(t, "bead.link", map[string]any{"from": ref(item), "to": ref(blocker), "kind": "blocks"}, "ephemeral-durable-block"))
+	b26OK(t, h.call(t, "bead.link", map[string]any{"from": ref(item), "to": ref(blocker), "kind": "blocks", "properties": map[string]any{"direction": "out"}}, "ephemeral-durable-block"))
 	if h.ready(t, true)[item] {
 		t.Fatal("open durable blocker did not block workflow item")
 	}
@@ -439,7 +439,7 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 	if !h.ready(t, true)[item] || h.get(t, item)["bead"].(map[string]any)["blocked"] == true {
 		t.Fatal("closed durable blocker did not release workflow item")
 	}
-	b26OK(t, h.call(t, "bead.link", map[string]any{"from": ref(dependent), "to": ref(item), "kind": "blocks"}, "durable-ephemeral-block"))
+	b26OK(t, h.call(t, "bead.link", map[string]any{"from": ref(dependent), "to": ref(item), "kind": "blocks", "properties": map[string]any{"direction": "in"}}, "durable-ephemeral-block"))
 	if h.ready(t, true)[dependent] {
 		t.Fatal("active workflow blocker did not block durable dependent")
 	}
@@ -514,6 +514,20 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 	if !reflect.DeepEqual(moved["comments"], beforeItem["comments"]) || demoted.Item.Metadata["user.note"] != "value" || len(demoted.Item.Links) < 2 {
 		t.Fatalf("demotion lost comments/metadata/inbound/outbound relations: %+v %v", demoted, moved)
 	}
+	t.Run("DurableDemotionPreservesInboundAndOutboundProperties", func(t *testing.T) {
+		var in, out bool
+		for _, link := range demoted.Item.Links {
+			if link.From == demoted.Item.ID && link.To.ID == blocker && string(link.Properties["direction"]) == `"out"` {
+				out = true
+			}
+			if link.From == dependent && link.To.ID == demoted.Item.ID && string(link.Properties["direction"]) == `"in"` {
+				in = true
+			}
+		}
+		if !in || !out {
+			t.Fatalf("properties lost during promotion or demotion: %v", demoted.Item.Links)
+		}
+	})
 	b26NoVersion(t, h.store, demoted.Item.ID)
 	b26OK(t, h.call(t, "bead.claim", map[string]any{"id": ref(keeper)}, "claim-keeper"))
 	if _, ok := h.get(t, keeper)["lease"]; !ok {

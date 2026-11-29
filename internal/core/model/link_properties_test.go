@@ -84,3 +84,22 @@ func TestLinkPropertiesWireDecodeRejectsNoncanonicalValues(t *testing.T) {
 		t.Fatal("wire decoder accepted noncanonical link properties")
 	}
 }
+
+func TestLinkPropertiesOnlyAcceptOneExactDecimalSpelling(t *testing.T) {
+	for _, raw := range []string{"1.0", "1e0", "1E+0", "-0", "0.0100", "1e99999999999999999999", "0e-100", "[1,1e0]"} {
+		if err := ValidateLinkProperties(LinkProperties{"weight": json.RawMessage(raw)}); err == nil {
+			t.Errorf("accepted alternate number spelling %s", raw)
+		}
+	}
+	for _, raw := range []string{"1", "0", "-0.01", "9007199254740993000000000000000001.000000000001", "0." + strings.Repeat("0", 200) + "1"} {
+		properties := LinkProperties{"weight": json.RawMessage(raw)}
+		data, err := json.Marshal(properties)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded LinkProperties
+		if err := json.Unmarshal(data, &decoded); err != nil || !reflect.DeepEqual(decoded, properties) {
+			t.Errorf("exact decimal failed round trip: %s %v", raw, err)
+		}
+	}
+}

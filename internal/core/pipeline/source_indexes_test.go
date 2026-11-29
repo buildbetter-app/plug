@@ -8,10 +8,41 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 )
+
+type edgeSchemaFixture struct{ ontology.Snapshot }
+
+func (schemas edgeSchemaFixture) EdgeOntology(project string) ontology.Effective {
+	return schemas.Effective(project)
+}
+
+func TestSourceProjectionCarriesProjectSpecificEdgeIndexes(t *testing.T) {
+	doc := ontology.DefaultDocument()
+	overlay := ontology.Document{EdgeKinds: map[string]ontology.EdgeKind{"custom": {Properties: map[string]ontology.Field{"weight": {Type: "number"}}, Indexes: []ontology.EdgePropertyIndex{{Name: "by_weight", Property: "weight"}}}}}
+	rules, problems := ontology.Compile(doc, map[string]ontology.Document{"regional": overlay}, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	image := Document{Project: "regional", Links: []Link{{Kind: "custom", To: model.Ref{ID: "target"}, Properties: model.LinkProperties{"weight": json.RawMessage("2")}}}}
+	for _, project := range []string{"regional", "other"} {
+		image.Project = project
+		links, err := localSourceLinks(image, edgeSchemaFixture{rules})
+		if err != nil || len(links) != 1 {
+			t.Fatalf("projection: %v %v", links, err)
+		}
+		if project == "regional" {
+			if len(links[0].Indexes) != 1 || links[0].Indexes[0].Property != "weight" {
+				t.Fatalf("pinned index missing: %+v", links)
+			}
+		} else if len(links[0].Indexes) != 0 {
+			t.Fatalf("unexpected index from another project: %+v", links)
+		}
+	}
+}
 
 func TestSourceIndexStartupRejectsMismatchedCoreDocument(t *testing.T) {
 	ctx := context.Background()

@@ -81,7 +81,7 @@ func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record,
 	// Validate and detach all arguments before replacing any staged component.
 	declaration.links = make([]sourceLink, len(links))
 	for i, link := range links {
-		declaration.links[i] = sourceLink{kind: link.Kind, target: link.To, properties: link.Properties.Clone()}
+		declaration.links[i] = ownedSourceLink(link)
 	}
 	t.stageSourceRecord(key, record, &declaration)
 	return nil

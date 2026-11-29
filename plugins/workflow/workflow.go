@@ -218,6 +218,7 @@ type Provider struct {
 	// to create, immediately before mutating its checkpoint image. Receipts,
 	// audit entries and other operational state are deliberately not included.
 	userContentGuard func([]string) error
+	edgeValidator    func(project, kind string, properties model.LinkProperties) error
 	mu               sync.Mutex
 }
 
@@ -669,6 +670,42 @@ func (p *Provider) WithUserContentGuard(guard UserContentGuard) *Provider {
 	return p
 }
 
+// WithEdgeValidator installs the host's effective ontology check. Staged
+// moves and ordinary workflow edits use the same final edge image.
+func (p *Provider) WithEdgeValidator(validate func(project, kind string, properties model.LinkProperties) error) *Provider {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.edgeValidator = validate
+	return p
+}
+
+func (p *Provider) validateItemEdges(item itemState) error {
+	if p.edgeValidator == nil {
+		return nil
+	}
+	parentRepresented := false
+	for _, relation := range item.Links {
+		if err := p.edgeValidator(item.Project, relation.Kind, relation.Properties); err != nil {
+			return err
+		}
+		if relation.Kind == "parent-child" && sameRef(&relation.To, item.Parent) {
+			parentRepresented = true
+		}
+	}
+	if item.Parent != nil && !parentRepresented {
+		if err := p.edgeValidator(item.Project, "parent-child", nil); err != nil {
+			return err
+		}
+	}
+	// Workflow edges and their durable endpoints share the authorized project.
+	for _, relation := range item.Inbound {
+		if err := p.edgeValidator(item.Project, relation.Kind, relation.Properties); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *Provider) guardUserContent(kinds ...string) error {
 	if p.userContentGuard == nil || len(kinds) == 0 {
 		return nil
@@ -1009,6 +1046,9 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 			ID: itemID, RunID: runID, Label: input.Label, Title: input.Title, Type: itemType,
 			Project: req.Project, Owner: run.Owner, Status: "open", Fields: cloneMetadata(input.Fields), Labels: normalizeLabels(input.Labels),
 			Metadata: cloneMetadata(input.Metadata), Parent: cloneRef(input.Parent), Links: links, Blocked: input.Blocked,
+		}
+		if err := p.validateItemEdges(item); err != nil {
+			return InvokeResult{}, err
 		}
 		value.Items[itemID] = item
 		run.ItemIDs = append(run.ItemIDs, itemID)
@@ -1668,6 +1708,9 @@ func workflowTarget(ref model.Ref) bool {
 }
 
 func (p *Provider) applyAuxiliary(value *persisted, old, next itemState) error {
+	if err := p.validateItemEdges(next); err != nil {
+		return err
+	}
 	if next.Parent != nil && workflowTarget(*next.Parent) {
 		if next.Parent.ID == next.ID {
 			return fail("invalid_params", "workflow item cannot parent itself")
@@ -1826,6 +1869,9 @@ func mutateCanonicalRelation(links []relationState, incoming relationState, unli
 		return append(links[:found:found], links[found+1:]...), true, nil
 	}
 	previous := links[found]
+	if len(incoming.Properties) == 0 {
+		incoming.Properties = previous.Properties
+	}
 	if incoming.Metadata == nil {
 		incoming.Metadata = previous.Metadata
 	} else {
@@ -1849,6 +1895,9 @@ func (p *Provider) relationMutation(ctx context.Context, by model.PrincipalRef, 
 	}
 	if req.From.ID == req.To.ID {
 		return model.Commit{}, fail("invalid_params", "workflow item cannot relate to itself")
+	}
+	if unlink && len(req.Properties) != 0 {
+		return model.Commit{}, fail("invalid_params", "properties are only valid on a link")
 	}
 	if err := model.ValidateLinkProperties(req.Properties); err != nil {
 		return model.Commit{}, fail("invalid_params", err.Error())
@@ -1937,6 +1986,9 @@ func (p *Provider) relationMutation(ctx context.Context, by model.PrincipalRef, 
 		if err != nil {
 			return model.Commit{}, err
 		}
+	}
+	if err := p.validateItemEdges(endpoint); err != nil {
+		return model.Commit{}, err
 	}
 	if changed {
 		endpoint.Generation++
@@ -2107,6 +2159,14 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	}
 	for _, relation := range req.Links {
 		if err := validateRelation(relation); err != nil {
+			return DemoteResult{}, err
+		}
+	}
+	for _, relation := range req.Inbound {
+		if err := validateRef(model.RefByID(relation.From, model.Natural64(0))); err != nil {
+			return DemoteResult{}, err
+		}
+		if err := validateRelation(RelationSpec{To: relation.To, Kind: relation.Kind, Properties: relation.Properties, Metadata: relation.Metadata}); err != nil {
 			return DemoteResult{}, err
 		}
 	}

@@ -168,15 +168,12 @@ func (o *Overlay) SetPropertyIndexes(indexes map[string][]ontology.EdgePropertyI
 	}
 	o.PropertyIndexes = make(map[string][]ontology.EdgePropertyIndex, len(indexes))
 	for kind, declared := range indexes {
-		o.PropertyIndexes[kind] = append([]ontology.EdgePropertyIndex(nil), declared...)
+		o.PropertyIndexes[kind] = ontology.CloneEdgeIndexes(declared)
 	}
 }
 
-func (o *Overlay) propertyBuckets(link driver.SourceLink) []PropertyBucket {
-	declared := o.PropertyIndexes[link.Kind]
-	if len(declared) == 0 {
-		declared = link.Indexes
-	}
+func propertyBuckets(link driver.SourceLink) []PropertyBucket {
+	declared := link.Indexes
 	result := make([]PropertyBucket, 0, len(declared))
 	for _, index := range declared {
 		key, found, err := PropertyIndexKey(link.Kind, index, link)
@@ -219,7 +216,7 @@ func (o *Overlay) Replace(id string, declaration *Declaration) {
 		for _, link := range old.Links {
 			bucket := Bucket{link.Kind, key(link.To)}
 			o.Incoming[bucket] = remove(o.Incoming[bucket], id)
-			for _, property := range o.propertyBuckets(link) {
+			for _, property := range propertyBuckets(link) {
 				o.PropertyIncoming[property] = remove(o.PropertyIncoming[property], id)
 				if len(o.PropertyIncoming[property]) == 0 {
 					delete(o.PropertyIncoming, property)
@@ -239,22 +236,24 @@ func (o *Overlay) Replace(id string, declaration *Declaration) {
 	if o.PropertyIncoming == nil {
 		o.PropertyIncoming = make(map[PropertyBucket][]string)
 	}
-	if o.PropertyIndexes == nil {
-		o.PropertyIndexes = make(map[string][]ontology.EdgePropertyIndex)
-	}
-	for _, link := range declaration.Links {
-		if len(link.Indexes) != 0 {
-			o.PropertyIndexes[link.Kind] = append([]ontology.EdgePropertyIndex(nil), link.Indexes...)
+	// Retain the declarations that built these rows. A later ontology or a
+	// different source may use another set of indexes for the same link kind.
+	stored := *declaration
+	stored.Links = make([]driver.SourceLink, len(declaration.Links))
+	for i, link := range declaration.Links {
+		if link.Indexes == nil {
+			link.Indexes = o.PropertyIndexes[link.Kind]
 		}
+		stored.Links[i] = link.Clone()
 	}
-	o.Declarations[id] = *declaration
-	if declaration.ParentKey != "" {
-		o.Parents[declaration.ParentKey] = insert(o.Parents[declaration.ParentKey], id)
+	o.Declarations[id] = stored
+	if stored.ParentKey != "" {
+		o.Parents[stored.ParentKey] = insert(o.Parents[stored.ParentKey], id)
 	}
-	for _, link := range declaration.Links {
+	for _, link := range stored.Links {
 		bucket := Bucket{link.Kind, key(link.To)}
 		o.Incoming[bucket] = insert(o.Incoming[bucket], id)
-		for _, property := range o.propertyBuckets(link) {
+		for _, property := range propertyBuckets(link) {
 			o.PropertyIncoming[property] = insert(o.PropertyIncoming[property], id)
 		}
 	}

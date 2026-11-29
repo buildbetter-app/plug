@@ -73,6 +73,7 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 	return func(s *Service) {
 		s.workflow = provider
 		if provider != nil {
+			provider.WithEdgeValidator(s.validateWorkflowEdge)
 			// The provider owns the native checkpoint mutation. Install the same
 			// classifier used by the common Writer at that boundary so every
 			// provider-created user-content kind is checked immediately before
@@ -91,6 +92,13 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 			})
 		}
 	}
+}
+
+func (s *Service) validateWorkflowEdge(project, kind string, properties model.LinkProperties) error {
+	if _, err := s.ontology.effective(project).CheckEdge(kind, properties); err != nil {
+		return failure("invalid_params", err.Error())
+	}
+	return nil
 }
 
 // WithRollbackWindow enables the server-wide admission guard for newly

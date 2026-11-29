@@ -114,6 +114,17 @@ func TestLinkPropertyChangesAppearInHistoryPaths(t *testing.T) {
 	}
 }
 
+func TestLinkRequestHashRejectsAlternateDecimalSpellings(t *testing.T) {
+	op := link(model.Ref{ID: "source"}, model.Ref{ID: "target"}, "relates-to")
+	for _, value := range []string{"1", "1.0", "1e0"} {
+		op.Link.Properties = model.LinkProperties{"amount": json.RawMessage(value)}
+		hash, err := requestHash(model.ChangeSet{Ops: []model.Op{op}}, meta(42))
+		if value == "1" && (err != nil || hash == "") || value != "1" && (err == nil || hash != "") {
+			t.Fatalf("unexpected request hash for %s: %q %v", value, hash, err)
+		}
+	}
+}
+
 func TestLegacyLinkHistoryPathStaysAggregateWithoutProperties(t *testing.T) {
 	h := setup(t)
 	w := h.writer()

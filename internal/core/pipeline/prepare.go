@@ -582,12 +582,12 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					removedProperties = current.doc.Links[found].Properties.Clone()
 				}
 				if op.Kind == model.OpLink {
-					if localParentChild && parentID(current.doc.Parent) == to.ID && current.doc.ParentMetadata != nil && properties != nil {
-						return nil, failure("invalid_params", "parent-child properties cannot replace canonical parent metadata")
-					}
 					// Plain legacy links retain their existing representation. Only
 					// metadata-bearing canonical parent edges use ParentMetadata.
 					if found < 0 && localParentChild && parentID(current.doc.Parent) == to.ID && (metadata != nil || current.doc.ParentMetadata != nil) {
+						if len(properties) != 0 {
+							return nil, failure("invalid_params", "canonical parent metadata cannot carry link properties")
+						}
 						if metadata != nil {
 							value := metadata.Retaining(current.doc.ParentMetadata)
 							current.doc.ParentMetadata = &value

@@ -32,7 +32,7 @@ type SourceLink struct {
 
 func (link SourceLink) Clone() SourceLink {
 	link.Properties = link.Properties.Clone()
-	link.Indexes = append([]ontology.EdgePropertyIndex(nil), link.Indexes...)
+	link.Indexes = ontology.CloneEdgeIndexes(link.Indexes)
 	return link
 }
 

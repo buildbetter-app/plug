@@ -590,11 +590,6 @@ func openStore(ctx context.Context, config Config) (driver.Store, error) {
 }
 
 func (r *Runtime) bind(config Config, previous *Runtime) error {
-	// Renewal is already running. Complete the current-image upgrade before
-	// any request is admitted; ordinary writes retain their two-second pre phase.
-	if err := pipeline.BuildSourceIndexes(r.ctx, r.Store, r.Lease); err != nil {
-		return fmt.Errorf("composition: activate graph source indexes: %w", err)
-	}
 	meta, err := r.Store.Meta(r.ctx)
 	if err != nil {
 		return fmt.Errorf("composition: read store metadata: %w", err)
@@ -667,6 +662,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		ontologyRuntime = service.NewOntology(nil)
 	} else {
 		ontologyRuntime = service.NewOntology(ontologySnapshot.Effective)
+	}
+	// Renewal is already running. Complete the current-image upgrade before
+	// any request is admitted; ordinary writes retain their two-second pre phase.
+	if err := pipeline.BuildSourceIndexesWithOntology(r.ctx, r.Store, r.Lease, ontologyRuntime); err != nil {
+		return fmt.Errorf("composition: activate graph source indexes: %w", err)
 	}
 	ontology := ontologyRuntime
 	r.ontologyRuntime = ontologyRuntime

@@ -195,6 +195,9 @@ func (s *Service) WorkflowDemote(ctx context.Context, by model.PrincipalRef, req
 		if row.doc.Lease != nil {
 			return workflowplugin.DemoteRequest{}, failure("busy", "release the ordinary claim before demotion")
 		}
+		if row.doc.ParentMetadata != nil {
+			return workflowplugin.DemoteRequest{}, failure("unsupported", "workflow parent cannot represent canonical parent metadata")
+		}
 		if len(row.doc.Attachments) != 0 {
 			return workflowplugin.DemoteRequest{}, failure("unsupported", "workflow items do not support attachment migration")
 		}
@@ -240,11 +243,14 @@ func (s *Service) WorkflowDemote(ctx context.Context, by model.PrincipalRef, req
 				return image, failure("unsupported", "demoting a durable parent requires a cross-plane hierarchy bridge")
 			}
 			for _, edge := range other.doc.Links {
-				if id != req.Source.ID && edge.To.ID != req.Source.ID {
+				if id != req.Source.ID && (edge.TargetKind == model.LinkTargetExternal || edge.To.ID != req.Source.ID) {
 					continue
 				}
 				from := model.RefByID(id, model.Natural64(0))
-				cs.Ops = append(cs.Ops, model.Op{Kind: model.OpUnlink, Link: &model.LinkOp{From: from, To: edge.To, LinkKind: edge.Kind, Properties: edge.Properties.Clone()}})
+				if edge.TargetKind == model.LinkTargetExternal {
+					return image, failure("unsupported", "workflow relations cannot represent external target identities")
+				}
+				cs.Ops = append(cs.Ops, model.Op{Kind: model.OpUnlink, Link: &model.LinkOp{From: from, To: edge.To, LinkKind: edge.Kind}})
 				if id == req.Source.ID {
 					image.Links = append(image.Links, workflowplugin.RelationSpec{To: edge.To, Kind: edge.Kind, Properties: edge.Properties.Clone(), Metadata: edge.Metadata})
 				} else {

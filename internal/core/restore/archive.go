@@ -1807,7 +1807,7 @@ func decodeNativeRecordForArchive(line []byte, streamed bool) (driver.Record, er
 		return driver.Record{}, err
 	}
 	if !(streamed && driver.IsNativeHeadHistoryMarker(value.Ref, value.Kind)) {
-		var body map[string]any
+		var body map[string]json.RawMessage
 		if err := json.Unmarshal(value.Body, &body); err != nil || body == nil {
 			return driver.Record{}, fmt.Errorf("native record body must be an object")
 		}

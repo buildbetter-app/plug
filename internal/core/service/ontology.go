@@ -125,6 +125,10 @@ func (o *Ontology) effective(project string) ontology.Effective {
 	return resolve(project).ForRuntime()
 }
 
+// EdgeOntology supplies the same compiled overlay used for link admission and
+// source-index publication. The writer fences its generation at commit.
+func (o *Ontology) EdgeOntology(project string) ontology.Effective { return o.effective(project) }
+
 // A detached JSON proposal represents a missing raw-message image as null.
 func hasDocument(raw []byte) bool {
 	return len(raw) != 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
@@ -506,6 +510,9 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		}
 		doc, err := decodeDocument(change.After)
 		if err != nil {
+			return err
+		}
+		if err := pipeline.ValidateDocumentEdges(doc, o.effective(doc.Project)); err != nil {
 			return err
 		}
 		after := state(doc)

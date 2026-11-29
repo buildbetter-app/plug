@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 // Decode rejects unknown configuration, including attempts to redefine v1's
@@ -181,6 +183,9 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 		edge := doc.EdgeKinds[key]
 		path := prefix + ".edge_kinds." + key
 		checkKey(key, path, add)
+		if len(key) > 32 {
+			add(path, "edge kind exceeds the 32-byte link kind limit")
+		}
 		if edge.Name != "" && edge.Name != string(key) {
 			add(path+".name", "name must match the edge kind key")
 		}
@@ -189,8 +194,18 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 		}
 		for property, field := range edge.Properties {
 			fp := path + ".properties." + property
-			checkKey(property, fp, add)
-			validateField(field, fp, plugins, func() { /* edge fields have no type degradation */ }, add)
+			if !model.ValidLinkPropertyKey(property) {
+				add(fp, "property key must match [a-z][a-z0-9_-]{0,63}")
+			}
+			if field.Default != nil || field.Owner != "" {
+				add(fp, "edge property defaults and owners require a schema-aware edge mutator")
+			}
+			if field.Minimum != nil || field.Maximum != nil {
+				if field.Type != "integer" && field.Type != "number" || field.Minimum != nil && field.Maximum != nil && *field.Minimum > *field.Maximum {
+					add(fp, "numeric bounds require a numeric type and minimum <= maximum")
+				}
+			}
+			validateField(field, fp, plugins, func() {}, add)
 		}
 		seenIndexes := map[string]bool{}
 		for i, index := range edge.Indexes {
@@ -200,31 +215,37 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 				add(ip+".name", "index name must be nonempty and unique")
 			}
 			seenIndexes[index.Name] = true
-			if len(index.Key) == 0 && index.Property == "" && len(index.Predicate) == 0 {
-				add(ip+".key", "index key must contain at least one path")
+			if index.Property == "" && len(index.Predicate) == 0 {
+				add(ip+".predicate", "edge property index requires a property or an equality predicate")
 			}
-			for j, keyPath := range index.Key {
-				validateEdgeIndexPath(keyPath, edge, fmt.Sprintf("%s.key[%d]", ip, j), add)
+			if len(index.Key) != 0 && (len(index.Key) != 1 || index.Key[0] != "source_ref") {
+				add(ip+".key", "edge property index returns source_ref keys")
 			}
 			for predicatePath, value := range index.Predicate {
-				validateEdgeIndexPath(predicatePath, edge, ip+".predicate."+predicatePath, add)
 				if property, ok := edgePropertyName(predicatePath); ok {
+					raw, err := json.Marshal(value)
+					if err != nil || model.ValidateLinkProperties(model.LinkProperties{property: raw}) != nil {
+						add(ip+".predicate."+predicatePath, "predicate must use a canonical property value")
+					}
 					field, declared := edge.Properties[property]
-					if declared && !validValue(field, value) {
+					if !declared {
+						add(ip+".predicate."+predicatePath, "predicate must name a declared edge property")
+					} else if !validValue(field, value) {
 						add(ip+".predicate."+predicatePath, "predicate value does not match property type")
 					}
+				} else {
+					add(ip+".predicate."+predicatePath, "predicate must select a property")
 				}
 			}
-			for _, includePath := range index.Include {
-				validateEdgeIndexPath(includePath, edge, ip+".include", add)
+			if len(index.Include) != 0 {
+				add(ip+".include", "covering edge index columns require a certified index")
 			}
 			if index.Property != "" {
 				if _, ok := edge.Properties[index.Property]; !ok {
 					add(ip+".property", "index property must name a declared edge property")
 				}
-				if _, ok := index.Predicate["properties."+index.Property]; !ok && len(index.Predicate) == 0 {
-					// Preserve the compact v1 spelling as an equality predicate.
-					index.Predicate = map[string]any{"properties." + index.Property: true}
+				if len(index.Predicate) != 0 {
+					add(ip+".property", "property shorthand cannot be combined with predicates")
 				}
 			}
 		}
@@ -463,22 +484,6 @@ func edgePropertyName(path string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimPrefix(path, prefix), true
-}
-
-func validateEdgeIndexPath(path string, edge EdgeKind, location string, add func(string, string)) {
-	if path == "source_ref" || path == "target_ref" {
-		return
-	}
-	if property, ok := edgePropertyName(path); ok {
-		if _, declared := edge.Properties[property]; !declared {
-			add(location, "index path must name a declared edge property")
-		}
-		return
-	}
-	if strings.HasPrefix(path, "fields.") && len(path) > len("fields.") {
-		return
-	}
-	add(location, "index path must be source_ref, target_ref, fields.<name> or properties.<name>")
 }
 
 func validateField(field Field, path string, plugins PluginCatalog, markDegraded func(), add func(string, string)) {

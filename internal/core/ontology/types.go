@@ -4,8 +4,11 @@
 package ontology
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
@@ -144,6 +147,44 @@ type EdgePropertyIndex struct {
 	// Property is a compatibility shorthand for a single equality predicate.
 	// New declarations should use Predicate with a properties.<name> path.
 	Property string `json:"property,omitempty"`
+}
+
+// CloneEdgeIndexes detaches the compiler's JSON predicate trees from mutable
+// caller and transaction state.
+func CloneEdgeIndexes(indexes []EdgePropertyIndex) []EdgePropertyIndex {
+	copy := slices.Clone(indexes)
+	for i, index := range copy {
+		copy[i].Key = slices.Clone(index.Key)
+		copy[i].Include = slices.Clone(index.Include)
+		copy[i].Predicate = maps.Clone(index.Predicate)
+		for path, value := range index.Predicate {
+			copy[i].Predicate[path] = cloneEdgeValue(value)
+		}
+	}
+	return copy
+}
+
+func cloneEdgeValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		copy := maps.Clone(value)
+		for k, v := range value {
+			copy[k] = cloneEdgeValue(v)
+		}
+		return copy
+	case []any:
+		copy := slices.Clone(value)
+		for i, v := range value {
+			copy[i] = cloneEdgeValue(v)
+		}
+		return copy
+	case []string:
+		return slices.Clone(value)
+	case json.RawMessage:
+		return slices.Clone(value)
+	default:
+		return value
+	}
 }
 
 // GateKind describes the resolver and counting policy for a graph gate. The
@@ -368,7 +409,56 @@ func (e Effective) Status(key string) (Status, bool) {
 // semantics to a relation or property spelling.
 func (e Effective) EdgeKind(key string) (EdgeKind, bool) {
 	kind, ok := e.document.EdgeKinds[key]
-	return kind, ok && !kind.Archived
+	if !ok || kind.Archived {
+		return EdgeKind{}, false
+	}
+	kind.Indexes = CloneEdgeIndexes(kind.Indexes)
+	kind.Properties = maps.Clone(kind.Properties)
+	for name, field := range kind.Properties {
+		field.Values = slices.Clone(field.Values)
+		field.Default = cloneEdgeValue(field.Default)
+		if field.Minimum != nil {
+			minimum := *field.Minimum
+			field.Minimum = &minimum
+		}
+		if field.Maximum != nil {
+			maximum := *field.Maximum
+			field.Maximum = &maximum
+		}
+		kind.Properties[name] = field
+	}
+	return kind, true
+}
+
+// CheckEdge validates the complete stored or proposed property image and
+// returns that relation's pinned index definitions. Undeclared legacy kinds
+// retain their existing link semantics and acquire no property indexes.
+func (e Effective) CheckEdge(kind string, properties model.LinkProperties) ([]EdgePropertyIndex, error) {
+	edge, declared := e.document.EdgeKinds[kind]
+	if !declared {
+		return nil, nil
+	}
+	if edge.Archived {
+		return nil, fmt.Errorf("edge kind %q is archived", kind)
+	}
+	for _, name := range keys(properties) {
+		field, ok := edge.Properties[name]
+		if !ok {
+			return nil, fmt.Errorf("edge kind %q has no property %q", kind, name)
+		}
+		var value any
+		dec := json.NewDecoder(bytes.NewReader(properties[name]))
+		dec.UseNumber()
+		if err := dec.Decode(&value); err != nil || !validValue(field, value) {
+			return nil, fmt.Errorf("edge kind %q property %q requires %s", kind, name, field.Type)
+		}
+	}
+	for _, name := range keys(edge.Properties) {
+		if _, ok := properties[name]; !ok && edge.Properties[name].Required {
+			return nil, fmt.Errorf("edge kind %q requires property %q", kind, name)
+		}
+	}
+	return CloneEdgeIndexes(edge.Indexes), nil
 }
 
 func (e Effective) Category(status string) (Category, bool) {

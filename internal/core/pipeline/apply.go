@@ -758,7 +758,8 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			if e != nil {
 				return model.Commit{}, e
 			}
-			err = PutSourceRecord(ctx, tx, driver.Record{Ref: pending.ref, Kind: pending.kind, Body: body})
+			schemas, _ := w.cfg.ontology.(EdgeOntology)
+			err = putSourceRecord(ctx, tx, driver.Record{Ref: pending.ref, Kind: pending.kind, Body: body}, schemas)
 		}
 		if err != nil {
 			return model.Commit{}, err

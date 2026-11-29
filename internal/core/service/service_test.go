@@ -448,6 +448,54 @@ func TestCustomOntologyWritesAcrossMigrationRevision(t *testing.T) {
 	}
 }
 
+func TestDeclaredEdgePropertyTypesCheckedOnWriteAndRestore(t *testing.T) {
+	f := setup(t)
+	doc := ontology.DefaultDocument()
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Properties: map[string]ontology.Field{"signed": {Type: "boolean", Required: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "signed", Property: "signed"}}}}
+	snapshot, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	o := NewOntology(snapshot.Effective)
+	f.writer = pipeline.New(f.store, f.lease, pipeline.WithOntology(o))
+	f.svc = New(f.store, f.lease, f.writer, WithOntology(o))
+	from, _ := create(t, f, "source")
+	to, _ := create(t, f, "target")
+	req := LinkRequest{From: from, To: to, Kind: "relates-to"}
+	source, err := MarshalOntologySource(OntologySource{Base: doc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name       string
+		properties model.LinkProperties
+		valid      bool
+	}{
+		{"missing", nil, false},
+		{"wrong-type", model.LinkProperties{"signed": json.RawMessage(`"true"`)}, false},
+		{"undeclared", model.LinkProperties{"signed": json.RawMessage("true"), "extra": json.RawMessage("true")}, false},
+		{"valid", model.LinkProperties{"signed": json.RawMessage("true")}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req.Properties = test.properties
+			_, writeErr := f.svc.Link(context.Background(), anonymous, req, meta(t))
+			image, err := json.Marshal(pipeline.Document{ID: from.ID, Type: "issue", Fields: map[string]any{"title": "source", "status": "todo"}, Links: []pipeline.Link{{Kind: req.Kind, To: to, Properties: test.properties}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restoreErr := ValidateNativeRestoreRecords([]driver.Record{{Ref: model.Ref{ID: "ontology/custom"}, Kind: "ontology", Revision: model.Natural64(1), Body: source}, {Ref: from, Kind: "bead", Revision: model.Natural64(2), Body: image}})
+			if test.valid {
+				if writeErr != nil || restoreErr != nil {
+					t.Fatalf("valid edge, write=%v restore=%v", writeErr, restoreErr)
+				}
+			} else {
+				wantCode(t, writeErr, "invalid_params")
+				wantCode(t, restoreErr, "invalid_params")
+			}
+		})
+	}
+}
+
 func TestConditionalBlockerUsesBlockerProjectOutcome(t *testing.T) {
 	f := setup(t)
 	doc := ontology.DefaultDocument()

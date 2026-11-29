@@ -90,7 +90,7 @@ func (s *Service) Check(ctx context.Context, by model.PrincipalRef, project stri
 func (s *Service) integrity(ctx context.Context, by model.PrincipalRef, r driver.Reader, src source, project string) (CheckResult, error) {
 	result := CheckResult{Problems: src.problems}
 	if len(src.problems) == 0 {
-		rows, err := readRows(ctx, r)
+		rows, err := readRows(ctx, r, nil)
 		if err != nil {
 			return CheckResult{}, err
 		}

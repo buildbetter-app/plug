@@ -1034,6 +1034,40 @@ func TestClaimNextWithResourcesBindsDirectSelectorAndIntersectsTypes(t *testing.
 	}
 }
 
+func TestRepeatedWorkflowLinkRetainsPropertiesOnBothEndpoints(t *testing.T) {
+	ctx := context.Background()
+	provider, err := New(&testDurableState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	meta := model.WriteMeta{Method: "x.workflow.invoke", Project: "project", Agent: "owner", AgentLabel: "owner", IdempotencyKey: strings.Repeat("1", 64)}
+	run, err := provider.Invoke(ctx, by, InvokeRequest{Template: "edges", Project: "project", Mode: "ephemeral", Checklist: []ChecklistItem{{Label: "a", Title: "a"}, {Label: "b", Title: "b"}}}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, right := model.RefByID(run.Items[0].ID, model.Natural64(0)), model.RefByID(run.Items[1].ID, model.Natural64(0))
+	meta.Method = "bead.link"
+	request := LinkRequest{From: left, To: right, Kind: "relates-to"}
+	for i, properties := range []model.LinkProperties{{"rank": json.RawMessage("123")}, nil, {}, {"rank": json.RawMessage("4")}} {
+		request.Properties = properties
+		meta.IdempotencyKey = strings.Repeat(string(rune('2'+i)), 64)
+		if _, err := provider.Link(ctx, by, request, meta); err != nil {
+			t.Fatal(err)
+		}
+		want := "123"
+		if i == 3 {
+			want = "4"
+		}
+		for _, ref := range []model.Ref{left, right} {
+			item, err := provider.Get(ctx, by, ref, meta)
+			if err != nil || len(item.Links) != 1 || string(item.Links[0].Properties["rank"]) != want {
+				t.Fatalf("step %d endpoint %s: links=%v err=%v", i, ref.ID, item.Links, err)
+			}
+		}
+	}
+}
+
 func TestB26AuxiliaryFieldsBlockersMixedRelationsAndAtomicRollback(t *testing.T) {
 	ctx := context.Background()
 	state := &testDurableState{}
