@@ -39,13 +39,20 @@ type pending struct {
 	allocatorHash     *driver.HashInput
 }
 
-func markLinkPropertyPaths(setBy map[string]string, kind string, target model.Ref, properties model.LinkProperties) {
-	if len(properties) == 0 {
-		return
-	}
-	setBy[linkPath(kind, target.ID, "")] = "request"
-	for property := range properties {
+func markLinkPropertyPaths(setBy map[string]string, kind string, target model.Ref, before, after model.LinkProperties) {
+	mark := func(property string) {
+		setBy[linkPath(kind, target.ID, "")] = "request"
 		setBy[linkPath(kind, target.ID, property)] = "request"
+	}
+	for property, value := range after {
+		if !bytes.Equal(before[property], value) {
+			mark(property)
+		}
+	}
+	for property := range before {
+		if _, exists := after[property]; !exists {
+			mark(property)
+		}
 	}
 }
 
@@ -577,9 +584,9 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					}
 					metadata = &value
 				}
-				removedProperties := model.LinkProperties(nil)
+				var previousProperties model.LinkProperties
 				if found >= 0 {
-					removedProperties = current.doc.Links[found].Properties.Clone()
+					previousProperties = current.doc.Links[found].Properties
 				}
 				if op.Kind == model.OpLink {
 					// Plain legacy links retain their existing representation. Only
@@ -640,10 +647,8 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					current.setBy["parent"] = "request"
 					p.hierarchyEdits = append(p.hierarchyEdits, hierarchyEdit{id: target.ID, parent: parentID(current.doc.Parent)})
 				}
-				if op.Kind == model.OpLink {
-					markLinkPropertyPaths(current.setBy, kind, to, properties)
-				} else if found >= 0 {
-					markLinkPropertyPaths(current.setBy, kind, to, removedProperties)
+				if properties != nil || op.Kind == model.OpUnlink {
+					markLinkPropertyPaths(current.setBy, kind, to, previousProperties, properties)
 				}
 				current.setBy["links"] = "request"
 			case model.OpDelete:

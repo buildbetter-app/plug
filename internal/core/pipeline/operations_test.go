@@ -91,27 +91,32 @@ func TestLinkPropertyChangesAppearInHistoryPaths(t *testing.T) {
 	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create("source"), create("target")}}, meta(41))
 	source, target := seed.Results[0].Ref, seed.Results[1].Ref
 	op := link(source, target, "relates-to")
-	op.Link.Properties = model.LinkProperties{"home": json.RawMessage("true")}
+	op.Link.Properties = model.LinkProperties{"removed": json.RawMessage("true"), "updated": json.RawMessage("true"), "retained": json.RawMessage("false")}
 	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(42))
-	log, err := h.read(t).Changesets(context.Background(), nil, 10)
-	if err != nil || len(log) != 2 {
-		t.Fatalf("changesets=%+v err=%v", log, err)
+	checkPaths := func(index int, properties ...string) {
+		t.Helper()
+		log, err := h.read(t).Changesets(context.Background(), nil, 10)
+		if err != nil || len(log) != index+1 {
+			t.Fatalf("changesets=%+v err=%v", log, err)
+		}
+		edge := "/links/relates-to/" + target.ID
+		want := []string{"/links", edge}
+		for _, property := range properties {
+			want = append(want, edge+"/properties/"+property)
+		}
+		sort.Strings(want)
+		if got := log[index].Changes[0].ChangedPaths; !reflect.DeepEqual(got, want) {
+			t.Fatalf("link property paths=%v want=%v", got, want)
+		}
 	}
-	want := []string{"/links", "/links/relates-to/" + target.ID, "/links/relates-to/" + target.ID + "/properties/home"}
-	sort.Strings(want)
-	if got := log[1].Changes[0].ChangedPaths; !reflect.DeepEqual(got, want) {
-		t.Fatalf("link property paths=%v want=%v", got, want)
-	}
+	checkPaths(1, "removed", "updated", "retained")
+	op.Link.Properties = model.LinkProperties{"updated": json.RawMessage("false"), "retained": json.RawMessage("false"), "added": json.RawMessage("true")}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(43))
+	checkPaths(2, "removed", "updated", "added")
 	op.Kind = model.OpUnlink
 	op.Link.Properties = nil
-	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(43))
-	log, err = h.read(t).Changesets(context.Background(), nil, 10)
-	if err != nil || len(log) != 3 {
-		t.Fatalf("unlink changesets=%+v err=%v", log, err)
-	}
-	if got := log[2].Changes[0].ChangedPaths; !reflect.DeepEqual(got, want) {
-		t.Fatalf("unlink property paths=%v want=%v", got, want)
-	}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(44))
+	checkPaths(3, "updated", "retained", "added")
 }
 
 func TestLinkRequestHashRejectsAlternateDecimalSpellings(t *testing.T) {
