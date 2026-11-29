@@ -26,6 +26,7 @@ type nodeArgTransport struct {
 		Params map[string]any
 	}
 	resolveErr *wire.Error
+	writeErr   *wire.Error
 }
 
 func (f *nodeArgTransport) RoundTrip(ctx context.Context, raw []byte) ([]byte, error) {
@@ -50,6 +51,10 @@ func (f *nodeArgTransport) RoundTrip(ctx context.Context, raw []byte) ([]byte, e
 			reply["result"] = map[string]string{"id": "0000000001"}
 		}
 	case "gate.approve":
+		if f.writeErr != nil {
+			reply["error"] = f.writeErr
+			break
+		}
 		reply["result"] = map[string]any{"commit": map[string]any{"revision": 2, "results": []any{map[string]any{"ref": map[string]any{"id": "0000000001"}, "revision": 2}}, "warnings": []any{}}, "state": "resolved", "approvals": 1}
 	default:
 		return nil, fmt.Errorf("unexpected test method %s", call.Method)
@@ -72,7 +77,7 @@ func TestCLIScalarLookupAndAuthorityBeforeMutation(t *testing.T) {
 		}
 		target := f.calls[1].Params["id"].(map[string]any)
 		expect := f.calls[1].Params["expect"].([]any)[0].(map[string]any)["ref"].(map[string]any)
-		if target["id"] != "0000000001" || expect["id"] != target["id"] {
+		if target["slug"] != "payments" || expect["slug"] != target["slug"] || target["id"] != nil {
 			t.Fatal(f.calls[1])
 		}
 	}
@@ -87,8 +92,19 @@ func TestCLIScalarLookupAndAuthorityBeforeMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.resolveErr = catalog.NewError("slug_retired", "", map[string]any{"id": "0000000001", "canonicalURI": "plug://plug.example.com/0000000001"})
-	if err := session.Run(t.Context(), []string{"gate", "approve", "retired"}); err == nil || !strings.Contains(err.Error(), "slug_retired") || len(f.calls) != 1 {
+	// The second request presents the original slug and the caller's key. Only
+	// the writer decides whether it is a committed replay or a new mutation.
+	key := strings.Repeat("a", 32)
+	f.writeErr = f.resolveErr
+	if err := session.Run(t.Context(), []string{"gate", "approve", "retired", "--idempotency-key", key}); err == nil || !strings.Contains(err.Error(), "plug://plug.example.com/0000000001") || len(f.calls) != 2 {
 		t.Fatalf("retired mutation: %+v %v", f.calls, err)
+	}
+	if ref := f.calls[1].Params["id"].(map[string]any); len(ref) != 1 || ref["slug"] != "retired" || f.calls[1].Params["_meta"].(map[string]any)["idempotencyKey"] != key {
+		t.Fatal("retired write lost its spelling or receipt key", f.calls[1])
+	}
+	f.writeErr = nil
+	if err := session.Run(t.Context(), []string{"gate", "approve", "retired", "--idempotency-key", key}); err != nil {
+		t.Fatal("writer's replay was not returned", err)
 	}
 }
 

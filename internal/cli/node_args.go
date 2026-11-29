@@ -46,6 +46,7 @@ func parseNodeArgument(value, authority string) (nodeArgument, error) {
 // retain their own RPC semantics. The expectation shares the target map.
 func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 	var args []nodeArgument
+	writeRefs := strings.HasPrefix(cmd.Method, "gate.") || strings.HasPrefix(cmd.Method, "bead.") && cmd.Method != "bead.get"
 	switch cmd.Method {
 	case "bead.get", "bead.update", "bead.claim", "bead.comment", "bead.close", "bead.reopen", "bead.cancel", "bead.defer", "bead.fail", "bead.link", "bead.unlink", "gate.approve", "gate.report", "history.get", "history.diff":
 		for _, key := range []string{"id", "ref", "from", "to"} {
@@ -125,9 +126,22 @@ func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 		result, err := s.Client.Call(ctx, "node.resolve", params, "")
 		if err != nil {
 			var refusal *wire.Error
-			if arg.uri == nil && arg.typed == nil && errors.As(err, &refusal) && refusal.Data.Code == "method_not_found" {
-				// An older ledger accepts only its existing scalar ID spelling.
-				continue
+			if errors.As(err, &refusal) {
+				switch refusal.Data.Code {
+				case "method_not_found":
+					// An older ledger accepts only its existing scalar ID spelling.
+					if arg.uri == nil && arg.typed == nil {
+						continue
+					}
+				case "slug_retired":
+					if writeRefs && arg.target != nil && model.ValidateSlug(arg.value) == nil {
+						// Only the actual write can distinguish an existing receipt
+						// from a fresh request. Keep the retired spelling for it.
+						delete(arg.target, "id")
+						arg.target["slug"] = arg.value
+						continue
+					}
+				}
 			}
 			return s.nodeRefError(err)
 		}
@@ -138,7 +152,11 @@ func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 		if arg.typed != nil && arg.typed.IsID() != (arg.value == resolved.ID) {
 			return fmt.Errorf("not_found: node reference does not match the requested kind")
 		}
-		if arg.target != nil {
+		if writeRefs && arg.target != nil && resolved.ID != arg.value {
+			// Preserve the caller's spelling across a lost reply and later rename.
+			delete(arg.target, "id")
+			arg.target["slug"] = arg.value
+		} else if arg.target != nil {
 			arg.target["id"] = resolved.ID
 		} else {
 			arg.resource[0] = arg.resourcePrefix + resolved.ID
