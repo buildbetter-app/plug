@@ -128,6 +128,16 @@ func TestNativeStatusOntologyIsolatesSameNameAcrossProjects(t *testing.T) {
 			t.Fatalf("native pre-R base type %q declares template", name)
 		}
 	}
+	for project, document := range source.Overlays {
+		for name, typ := range document.Types {
+			if _, declared := typ.Fields["priority"]; declared {
+				t.Fatalf("native pre-R overlay %q type %q declares priority", project, name)
+			}
+			if _, declared := typ.Fields["template"]; declared {
+				t.Fatalf("native pre-R overlay %q type %q declares template", project, name)
+			}
+		}
+	}
 }
 
 func TestNativeStatusRecordsRefuseUnknownNameAndForgedCategory(t *testing.T) {
