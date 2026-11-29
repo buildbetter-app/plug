@@ -2193,6 +2193,8 @@ internal/server/authn/http.go
 internal/server/authn/http_test.go
 internal/server/authn/session.go
 internal/server/authn/session_test.go
+internal/server/authn/transport.go
+internal/server/authn/transport_test.go
 internal/server/authzrpc/BUILD.bazel
 internal/server/authzrpc/README.md
 internal/server/authzrpc/atomic_close_test.go

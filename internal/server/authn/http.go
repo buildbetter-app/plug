@@ -295,7 +295,7 @@ func peerIP(address string) (netip.Addr, error) {
 	if err != nil || ip.Zone() != "" {
 		return netip.Addr{}, ErrForbidden
 	}
-	return ip, nil
+	return ip.Unmap(), nil
 }
 
 func validPort(port string, allowZero bool) bool {

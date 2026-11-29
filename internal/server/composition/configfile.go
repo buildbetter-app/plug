@@ -59,6 +59,8 @@ func parseConfig(data []byte, directory string) (Config, error) {
 	// Open validates the durable source before admitting requests.
 	var transportMode, certPath, keyPath string
 	var trustedProxies []string
+	transportPresent := false
+	modePresent := false
 	for key, raw := range values {
 		switch key {
 		case "driver":
@@ -76,18 +78,23 @@ func parseConfig(data []byte, directory string) (Config, error) {
 		case "rollback_window":
 			config.RollbackWindow, err = configBool(raw, key)
 		case "transport.mode":
+			transportPresent = true
+			modePresent = true
 			transportMode, err = configString(raw, key)
 		case "transport.cert_file":
+			transportPresent = true
 			certPath, err = configString(raw, key)
 			if err == nil {
 				certPath = configFilePath(certPath, directory)
 			}
 		case "transport.key_file":
+			transportPresent = true
 			keyPath, err = configString(raw, key)
 			if err == nil {
 				keyPath = configFilePath(keyPath, directory)
 			}
 		case "transport.trusted_proxies":
+			transportPresent = true
 			trustedProxies, err = configStringList(raw, key)
 		case "auth.mode":
 			config.AuthMode, err = configString(raw, key)
@@ -116,7 +123,7 @@ func parseConfig(data []byte, directory string) (Config, error) {
 	if err := validateAddress(config.Address); err != nil {
 		return Config{}, err
 	}
-	if transportMode != "" || certPath != "" || keyPath != "" || trustedProxies != nil {
+	if transportPresent || modePresent || transportMode != "" || certPath != "" || keyPath != "" || trustedProxies != nil {
 		config.Transport = &TransportConfig{Mode: transportMode, CertFile: certPath, KeyFile: keyPath, TrustedProxies: trustedProxies}
 	}
 	return normalizeConfig(config)
@@ -204,6 +211,18 @@ func parseConfigMap(data []byte) (map[string]configValue, error) {
 		if indent == 0 {
 			section = ""
 			sectionIndent = -1
+			if key == "transport" && bytes.Equal(valueRaw, []byte("{}")) {
+				if sections[key] {
+					return nil, fmt.Errorf("composition: duplicate config section %q", key)
+				}
+				sections[key] = true
+				sectionValues[key] = true
+				if _, exists := values["transport.mode"]; exists {
+					return nil, fmt.Errorf("composition: duplicate config key %q", "transport.mode")
+				}
+				values["transport.mode"] = configValue{kind: configStringValue}
+				continue
+			}
 			if len(valueRaw) == 0 {
 				if !validSection(key) {
 					return nil, fmt.Errorf("composition: unsupported config section %q", key)
@@ -245,6 +264,13 @@ func parseConfigMap(data []byte) (map[string]configValue, error) {
 	}
 	for name := range sections {
 		if !sectionValues[name] {
+			if name == "transport" {
+				if _, exists := values["transport.mode"]; exists {
+					return nil, fmt.Errorf("composition: duplicate config key %q", "transport.mode")
+				}
+				values["transport.mode"] = configValue{kind: configStringValue}
+				continue
+			}
 			return nil, fmt.Errorf("composition: config section %q is empty", name)
 		}
 	}

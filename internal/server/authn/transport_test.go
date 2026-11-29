@@ -46,6 +46,31 @@ func TestTrustedProxyIgnoresHeadersFromUntrustedPeer(t *testing.T) {
 	}
 }
 
+func TestTrustedProxyNormalizesIPv4MappedPeers(t *testing.T) {
+	a, err := New(Config{Transport: TransportConfig{
+		Mode:           TransportTrustedProxy,
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trusted := httptest.NewRequest(http.MethodPost, "http://backend.invalid/rpc/v1", nil)
+	trusted.RemoteAddr = "[::ffff:192.0.2.10]:4444"
+	trusted.Header.Set("Forwarded", "for=198.51.100.7;proto=https;host=ledger.example")
+	a.PrepareRequest(trusted)
+	if got := EffectiveRequestFor(trusted); !got.TrustedProxy || got.Scheme != "https" || got.Host != "ledger.example" {
+		t.Fatalf("mapped trusted peer was not normalized: %+v", got)
+	}
+
+	untrusted := httptest.NewRequest(http.MethodPost, "http://backend.invalid/rpc/v1", nil)
+	untrusted.RemoteAddr = "[::ffff:198.51.100.2]:4444"
+	untrusted.Header.Set("Forwarded", "for=127.0.0.1;proto=https;host=localhost")
+	a.PrepareRequest(untrusted)
+	if got := EffectiveRequestFor(untrusted); got.TrustedProxy || got.Scheme != "http" || got.Host != "backend.invalid" {
+		t.Fatalf("mapped untrusted peer was admitted: %+v", got)
+	}
+}
+
 func TestLegacyRequestsIgnoreForwardedHeaders(t *testing.T) {
 	a, err := New(Config{})
 	if err != nil {

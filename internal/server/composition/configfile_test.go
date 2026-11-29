@@ -139,6 +139,9 @@ func TestParseConfigValidatesTransportModesAndAuthGuardrail(t *testing.T) {
 		{"native missing cert", "auth.mode: authenticated\ntransport:\n  mode: native-tls\n", "cert_file"},
 		{"anonymous guardrail", "transport:\n  mode: trusted-proxy\n  trusted_proxies: [192.0.2.0/24]\n", "requires auth.mode authenticated"},
 		{"unknown mode", "auth.mode: authenticated\ntransport:\n  mode: plain\n  trusted_proxies: [192.0.2.0/24]\n", "native-tls or trusted-proxy"},
+		{"explicit empty mode", "auth.mode: authenticated\ntransport:\n  mode: \"\"\n", "transport mode must be native-tls or trusted-proxy"},
+		{"empty transport section", "auth.mode: authenticated\ntransport:\n", "transport mode must be native-tls or trusted-proxy"},
+		{"empty transport map", "auth.mode: authenticated\ntransport: {}\n", "transport mode must be native-tls or trusted-proxy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := ParseConfig([]byte(tc.data))

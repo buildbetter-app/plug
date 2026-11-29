@@ -117,12 +117,22 @@ func effectiveRequest(r *http.Request, config TransportConfig) EffectiveRequest 
 }
 
 func trustedPeer(peer netip.Addr, prefixes []netip.Prefix) bool {
+	peer = peer.Unmap()
 	for _, prefix := range prefixes {
+		prefix = normalizePrefix(prefix)
 		if prefix.Contains(peer) {
 			return true
 		}
 	}
 	return false
+}
+
+func normalizePrefix(prefix netip.Prefix) netip.Prefix {
+	addr := prefix.Addr()
+	if addr.Is4In6() && prefix.Bits() >= 96 {
+		return netip.PrefixFrom(addr.Unmap(), prefix.Bits()-96).Masked()
+	}
+	return prefix.Masked()
 }
 
 func validScheme(value string) string {
@@ -161,7 +171,7 @@ func validForwardedIP(value string) netip.Addr {
 	if err != nil || ip.Zone() != "" {
 		return netip.Addr{}
 	}
-	return ip
+	return ip.Unmap()
 }
 
 func firstForwardedValue(header http.Header, name string) string {
