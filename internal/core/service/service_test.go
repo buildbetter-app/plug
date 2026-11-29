@@ -485,6 +485,24 @@ func TestDurableReadAndRestoreRequireResolvedLinkIdentity(t *testing.T) {
 	})
 }
 
+func TestDurableReadAndRestoreRejectAmbiguousPropertyEdges(t *testing.T) {
+	const local = `{"kind":"related","to":{"id":"b"}}`
+	const valued = `{"targetKind":"local","kind":"related","to":{"id":"b","branch":0},"properties":{"weight":1}}`
+	const external = `{"targetKind":"external","kind":"related","to":{"id":"b"},"properties":{"weight":2}}`
+	for _, test := range []struct {
+		name, edges string
+		valid       bool
+	}{
+		{"valued first", valued + "," + local, false},
+		{"valued last", local + "," + valued, false},
+		{"both valued", valued + "," + valued, false},
+		{"separate domains", valued + "," + external, true},
+		{"historical image", local + "," + local, true},
+	} {
+		t.Run(test.name, func(t *testing.T) { checkStoredLink(t, test.edges, test.valid) })
+	}
+}
+
 func TestDurableReadAndRestoreRejectAmbiguousPropertyContainers(t *testing.T) {
 	for _, test := range []struct {
 		name, members string

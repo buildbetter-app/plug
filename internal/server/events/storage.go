@@ -246,10 +246,9 @@ func (m HistoryMaterializer) MaterializeForRead(ctx context.Context, set model.C
 		if err := json.Unmarshal(record.Body, &links); err != nil {
 			return fmt.Errorf("invalid stored bead edge")
 		}
-		for _, link := range links.Links {
-			if model.ValidateStoredLinkIdentity(link.Kind, link.To) != nil || model.ValidateLinkTarget(link.TargetKind, link.To) != nil {
-				return fmt.Errorf("invalid stored bead edge")
-			}
+		doc := pipeline.Document{Links: links.Links}
+		if err := doc.ValidateLinkIdentities(); err != nil {
+			return fmt.Errorf("invalid stored bead edge")
 		}
 		return nil
 	}

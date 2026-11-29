@@ -83,10 +83,35 @@ func (link *Link) UnmarshalJSON(data []byte) error {
 // is used. Structural decoding preserves valid Ref shapes so that hierarchy
 // readers can report their specific legacy-parent errors first.
 func (d Document) ValidateLinkIdentities() error {
+	hasProperties := false
 	for _, link := range d.Links {
 		if err := model.ValidateStoredLinkIdentity(link.Kind, link.To); err != nil {
 			return err
 		}
+		hasProperties = hasProperties || len(link.Properties) > 0
+	}
+	// Historical property-free images keep their original interpretation. A
+	// property-bearing edge must have a single address for updates and history.
+	if !hasProperties || len(d.Links) < 2 {
+		return nil
+	}
+	type endpoint struct {
+		domain model.LinkTargetKind
+		id     string
+		kind   string
+	}
+	seen := make(map[endpoint]bool, len(d.Links))
+	for _, link := range d.Links {
+		domain, err := link.TargetKind.Normalized()
+		if err != nil {
+			return err
+		}
+		key := endpoint{domain, link.To.ID, link.Kind}
+		valued := len(link.Properties) > 0
+		if previous, exists := seen[key]; exists && (valued || previous) {
+			return fmt.Errorf("duplicate identity for a property-bearing link")
+		}
+		seen[key] = valued
 	}
 	return nil
 }
