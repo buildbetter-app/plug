@@ -439,7 +439,7 @@ func waitsForParentRef(raw []byte) (model.Ref, error) {
 }
 
 // readOntologySource obtains the protected row at the caller's pinned view.
-func readOntologySource(ctx context.Context, reader driver.Reader, locate OntologySourceLocator, project string) (*driver.Record, error) {
+func readOntologySource(ctx context.Context, reader ontologyRecordReader, locate OntologySourceLocator, project string) (*driver.Record, error) {
 	ref, err := locate(project)
 	if err != nil {
 		return nil, err

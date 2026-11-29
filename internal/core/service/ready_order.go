@@ -9,6 +9,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -17,6 +18,109 @@ const (
 	readyOrderMaxLag  = time.Minute
 	readyOrderPrefix  = "ready/"
 )
+
+// readyRules binds every project visited by a ready graph (including blockers
+// outside the selected project) to its content reader. Static hosts capture
+// the current resolver once, so a concurrent Refresh cannot split a response.
+type readyRules struct {
+	ontology *Ontology
+	err      error
+}
+
+func (s *Service) readyRules(ctx context.Context, reader ontologyRecordReader, o *Ontology) *readyRules {
+	o.mu.RLock()
+	fallback := o.resolve
+	bound := &Ontology{now: o.now, permissionObserver: o.permissionObserver, permissionConfigured: o.permissionConfigured}
+	o.mu.RUnlock()
+	rules := &readyRules{ontology: bound}
+	locate := s.workflowOntologySource
+	if locate == nil {
+		locate = s.historicalOntology
+	}
+
+	projects := map[string]ontology.Effective{}
+	bound.resolve = func(project string) ontology.Effective {
+		if effective, ok := projects[project]; ok {
+			return effective
+		}
+		var effective ontology.Effective
+		if rules.err != nil {
+			return effective
+		}
+		if locate == nil {
+			effective = fallback(project)
+			projects[project] = effective
+			return effective
+		}
+		var row *driver.Record
+		row, rules.err = readOntologySource(ctx, reader, locate, project)
+		if rules.err != nil {
+			return effective
+		}
+		if row != nil {
+			var snapshot ontology.Snapshot
+			snapshot, rules.err = s.compiledOntology(reader.Snapshot().Incarnation, row)
+			if rules.err != nil {
+				return effective
+			}
+			effective = snapshot.Effective(project)
+		} else {
+			// The native receiver installs its locator before the first source row.
+			// It can serve the historical built-in rules while the store is empty.
+			at := reader.Snapshot().At
+			effective = fallback(project)
+			if at == nil || !at.IsZero() || !effective.LegacyContract() {
+				rules.err = failure("unsupported", "ready ontology source is unavailable at the content revision")
+				return ontology.Effective{}
+			}
+		}
+		projects[project] = effective
+		return effective
+	}
+	return rules
+}
+
+func (rules *readyRules) selectProject(project string, filter *Filter) (ontology.Effective, error) {
+	effective := rules.ontology.effective(project)
+	if rules.err != nil {
+		return ontology.Effective{}, rules.err
+	}
+	return effective, checkLegacyFilter(effective, filter)
+}
+
+// The tracked reader records each source lookup in the claim's existing
+// commit guard. A racing protected edit makes the Writer retry.
+func (s *Service) bindClaimOntology(ctx context.Context, r port.SnapshotReader, configured port.Ontology) (port.Ontology, error) {
+	o, ok := configured.(*Ontology)
+	if !ok {
+		return configured, nil
+	}
+	return s.readyRules(ctx, r, o), nil
+}
+
+func (rules *readyRules) Normalize(ctx context.Context, p port.ProposedChange, r port.SnapshotReader) ([]port.Patch, error) {
+	patches, err := rules.ontology.Normalize(ctx, p, r)
+	if rules.err != nil {
+		return nil, rules.err
+	}
+	return patches, err
+}
+
+func (rules *readyRules) Validate(ctx context.Context, p port.ProposedChange, r port.SnapshotReader) error {
+	err := rules.ontology.Validate(ctx, p, r)
+	if rules.err != nil {
+		return rules.err
+	}
+	return err
+}
+
+func (rules *readyRules) ReadySortKey(doc pipeline.Document, at time.Time) (int, int, bool, error) {
+	bucket, rank, known, err := rules.ontology.ReadySortKey(doc, at)
+	if rules.err != nil {
+		return 0, 0, false, rules.err
+	}
+	return bucket, rank, known, err
+}
 
 // The consumer uses the pipeline-owned persisted shape and codec. Semantic
 // bucket/rank classification and P74 freshness remain B01's responsibility.

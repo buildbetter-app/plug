@@ -269,3 +269,128 @@ func TestProviderBlockerUsesPinnedOntologyWhileRuntimeRefreshIsPending(t *testin
 	check(resolver(), true)
 	check(historical, false)
 }
+
+func TestReadyAndClaimUsePublishedRulesBeforeRefresh(t *testing.T) {
+	ctx := context.Background()
+	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
+	locate := StaticOntologySource(sourceRef)
+	WithWorkflowOntologySource(locate, false)(rt.service)
+	marker := model.Natural64(1)
+	publish := func(op model.OpKind, direction string, allowed bool) (ontology.Snapshot, model.Revision) {
+		t.Helper()
+		doc := ontology.DeclaredDefaultDocument()
+		fields := doc.Types["issue"].Fields
+		fields["rank"] = ontology.Field{Type: "integer"}
+		fields["allowed"] = ontology.Field{Type: "boolean"}
+		w := doc.Workflows["issue"]
+		w.ReadyOrder = []ontology.SortField{{Field: "fields.rank", Direction: direction}}
+		for i, rule := range w.Transitions {
+			if rule.To == w.Slots[ontology.Claim] {
+				w.Transitions[i].Guards = []ontology.Guard{{Kind: ontology.FieldEquals, Field: "fields.allowed", Value: allowed}, {Kind: ontology.Permission}}
+			}
+		}
+		doc.Workflows["issue"] = w
+		source := OntologySource{Base: doc, MigrationRevision: &marker}
+		body, err := MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change, err := conformance.Seed(ctx, rt.store, rt.lease, driver.ChangesetHeader{Time: time.Now().UTC()}, []conformance.FixtureChange{{Ref: sourceRef, Kind: "ontology", Op: op, Body: body}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, problems := source.Compile(change.Revision)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		return snapshot, change.Revision
+	}
+	initial, _ := publish(model.OpCreate, "asc", false)
+	rt.ontology.Refresh(initial)
+	fields := func(rank int, allowed bool) map[string]any { return map[string]any{"rank": rank, "allowed": allowed} }
+	create := func(rank int, allowed bool) model.Ref {
+		t.Helper()
+		c, err := rt.service.Create(ctx, anonymous, CreateRequest{Type: "issue", Fields: fields(rank, allowed)}, meta(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Results[0].Ref
+	}
+	old := create(1, false)
+	low, high := create(3, true), create(9, true)
+	invoke := rollbackWorkflowRequest()
+	invoke.Checklist = []workflowplugin.ChecklistItem{
+		{Label: "old", Title: "Old workflow member", Type: "issue", Fields: fields(2, false)},
+		{Label: "new", Title: "New workflow member", Type: "issue", Fields: fields(6, true)},
+	}
+	workflow, err := rt.service.WorkflowInvoke(ctx, anonymous, invoke, meta(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ReadyRequest{Project: "local", Agent: "test-agent"}
+	checkItems := func(t *testing.T, items []Bead, want ...string) {
+		t.Helper()
+		var ids []string
+		for _, item := range items {
+			ids = append(ids, item.ID)
+		}
+		if !reflect.DeepEqual(ids, want) {
+			t.Fatalf("ready IDs %v, want %v", ids, want)
+		}
+	}
+	before, err := rt.service.Ready(ctx, anonymous, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkItems(t, before.Items, old.ID, workflow.Items[0].ID)
+
+	// Publish both changes to the protected store while the service and its
+	// writer still have the previous resolver, as between Apply and Refresh.
+	current, revision := publish(model.OpPatch, "desc", true)
+	t.Run("combined membership and order", func(t *testing.T) {
+		page, err := rt.service.Ready(ctx, anonymous, req)
+		if err != nil || page.AsOf.Revision.String() != revision.String() {
+			t.Fatalf("ready revision %v, want %v, error %v", page.AsOf, revision, err)
+		}
+		checkItems(t, page.Items, high.ID, workflow.Items[1].ID, low.ID)
+	})
+	core := New(rt.store, rt.lease, rt.service.writer, WithOntology(rt.ontology), WithHistoricalOntology(locate))
+	t.Run("durable ready", func(t *testing.T) {
+		page, err := core.Ready(ctx, anonymous, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkItems(t, page.Items, high.ID, low.ID)
+	})
+	t.Run("refused durable claim", func(t *testing.T) {
+		_, err := rt.service.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: old}, meta(t))
+		wantCode(t, err, "ontology_guard_failed")
+		current, err := rt.store.Meta(ctx)
+		if err != nil || current.Head.String() != revision.String() {
+			t.Fatalf("refused claim changed head: %+v, error %v", current, err)
+		}
+	})
+	t.Run("claim next commits first durable member", func(t *testing.T) {
+		out, err := rt.service.ClaimNextWithOutcome(ctx, anonymous, ClaimNextRequest{Project: req.Project}, meta(t))
+		if err != nil || out == nil || len(out.Commit.Results) != 1 || out.Commit.Results[0].Ref.ID != high.ID {
+			t.Fatalf("claimNext %+v, want %s, error %v", out, high.ID, err)
+		}
+	})
+
+	// A probe supplied an older reader must retain that reader's rules even
+	// after Refresh catches up and a successful claim changes the live head.
+	rt.ontology.Refresh(current)
+	t.Run("probe on earlier revision", func(t *testing.T) {
+		r, err := rt.store.Read(ctx, driver.View{Incarnation: before.AsOf.Incarnation, At: &before.AsOf.Revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		items, err := core.ReadyCandidates(ctx, anonymous, req, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkItems(t, items, old.ID)
+	})
+}

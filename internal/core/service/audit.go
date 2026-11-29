@@ -115,8 +115,13 @@ func readOntologySnapshot(ctx context.Context, reader driver.Reader, ref model.R
 	return snapshot, err == nil, err
 }
 
+type ontologyRecordReader interface {
+	Snapshot() driver.View
+	Get(context.Context, []model.Ref) ([]driver.Record, error)
+}
+
 // readOntologyRecord verifies identity and revision even on compiled-cache hits.
-func readOntologyRecord(ctx context.Context, reader driver.Reader, ref model.Ref) (*driver.Record, error) {
+func readOntologyRecord(ctx context.Context, reader ontologyRecordReader, ref model.Ref) (*driver.Record, error) {
 	rows, err := reader.Get(ctx, []model.Ref{ref})
 	if err != nil {
 		return nil, mapped(err)

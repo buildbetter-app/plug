@@ -98,6 +98,15 @@ func invokeTimedPost(ctx context.Context, timeout time.Duration, fn func(context
 	return fn(ctx, timeout)
 }
 
+type claimOntologyKey struct{}
+type claimOntologyBinder func(context.Context, port.SnapshotReader, port.Ontology) (port.Ontology, error)
+
+// WithClaimOntology binds an ordinary claim to its authenticated, tracked
+// pre-image reader on each Writer attempt, after receipt lookup.
+func WithClaimOntology(ctx context.Context, bind func(context.Context, port.SnapshotReader, port.Ontology) (port.Ontology, error)) context.Context {
+	return context.WithValue(ctx, claimOntologyKey{}, claimOntologyBinder(bind))
+}
+
 func (w *Writer) pre(ctx context.Context, p *prepared) error {
 	var sourceBodies map[string][]byte
 	if len(p.external) != 0 {
@@ -160,7 +169,15 @@ func (w *Writer) pre(ctx context.Context, p *prepared) error {
 		// bead.release, so this translation is trusted pipeline context only.
 		proposal.Meta.Method = "bead.reopen"
 	}
-	patches, err := w.cfg.ontology.Normalize(ctx, proposal, p.snapshot)
+	rules := w.cfg.ontology
+	if bind, _ := ctx.Value(claimOntologyKey{}).(claimOntologyBinder); bind != nil && isClaim(proposal.Meta.Method) {
+		rules, err = bind(ctx, p.snapshot, rules)
+		if err != nil {
+			return err
+		}
+		p.claimOntology = rules
+	}
+	patches, err := rules.Normalize(ctx, proposal, p.snapshot)
 	if err != nil {
 		return err
 	}
@@ -175,7 +192,7 @@ func (w *Writer) pre(ctx context.Context, p *prepared) error {
 		proposal.Meta.Method = "bead.reopen"
 	}
 	if p.closes != nil {
-		ordered, ok := w.cfg.ontology.(orderedCloseOntology)
+		ordered, ok := rules.(orderedCloseOntology)
 		if !ok {
 			return failure("invalid_params", "ontology does not support ordered close validation")
 		}
@@ -192,7 +209,7 @@ func (w *Writer) pre(ctx context.Context, p *prepared) error {
 		if err := ordered.ValidateOrdered(ctx, images, proposal, p.snapshot); err != nil {
 			return err
 		}
-	} else if err := w.cfg.ontology.Validate(ctx, proposal, p.snapshot); err != nil {
+	} else if err := rules.Validate(ctx, proposal, p.snapshot); err != nil {
 		return err
 	}
 	if err := w.authorize(ctx, port.AuthorizeAfter, p.proposal, p.snapshot); err != nil {

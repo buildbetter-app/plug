@@ -245,6 +245,9 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 		return port.WriteOutcome{}, failure("project_required", "supply a project")
 	}
 	meta.Method = method
+	if (method == "bead.claim" || method == "bead.claimNext") && (s.workflowOntologySource != nil || s.historicalOntology != nil) {
+		ctx = pipeline.WithClaimOntology(ctx, s.bindClaimOntology)
+	}
 	if method != "bead.close" && method != "bead.reopen" {
 		meta.TargetStatus = nil
 	}
@@ -571,6 +574,22 @@ func (s *Service) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, r
 	return v, err
 }
 
+func (s *Service) checkClaimFilter(ctx context.Context, by model.PrincipalRef, project string, filter *Filter) error {
+	if filter == nil || filter.Priority == nil {
+		return nil
+	}
+	if s.workflowOntologySource == nil && s.historicalOntology == nil {
+		return s.validateLegacyFilter(project, filter)
+	}
+	r, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	_, err = s.readyRules(ctx, r, s.ontology).selectProject(project, filter)
+	return err
+}
+
 // ReplayWorkflowClaimNext checks only the provider-owned durable receipt for
 // this exact selector. It is an optional adapter seam used by the guarded RPC
 // service before it walks the live ready set; a miss must never consume a new
@@ -591,7 +610,7 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	if strings.TrimSpace(req.Project) == "" {
 		return nil, false, failure("project_required", "supply a project")
 	}
-	if err := s.validateLegacyFilter(req.Project, req.Filter); err != nil {
+	if err := s.checkClaimFilter(ctx, by, req.Project, req.Filter); err != nil {
 		return nil, false, err
 	}
 	identity, err := ClaimNextRequestIdentity(req)
@@ -641,7 +660,7 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	if strings.TrimSpace(req.Project) == "" {
 		return nil, failure("project_required", "supply a project")
 	}
-	if err := s.validateLegacyFilter(req.Project, req.Filter); err != nil {
+	if err := s.checkClaimFilter(ctx, by, req.Project, req.Filter); err != nil {
 		return nil, err
 	}
 	identity, err := ClaimNextRequestIdentity(req)
@@ -799,7 +818,7 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 	if strings.TrimSpace(req.Project) == "" {
 		return port.WriteOutcome{}, failure("project_required", "supply a project")
 	}
-	if err := s.validateLegacyFilter(req.Project, req.Filter); err != nil {
+	if err := s.checkClaimFilter(ctx, by, req.Project, req.Filter); err != nil {
 		return port.WriteOutcome{}, err
 	}
 	identity, err := ClaimNextRequestIdentity(req)

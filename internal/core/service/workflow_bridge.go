@@ -23,7 +23,7 @@ func (s *Service) workflowBlockerResolver(ctx context.Context, by model.Principa
 // exact core reader used to build a combined ready page. The provider may call
 // this resolver while holding its checkpoint read lock; it must never open a
 // second core reader for the same page.
-func (s *Service) workflowBlockerResolverForGraph(ctx context.Context, by model.PrincipalRef, r driver.Reader, graph map[string]storedBead) (*workflowCoreResolver, error) {
+func (s *Service) workflowBlockerResolverForGraph(ctx context.Context, by model.PrincipalRef, r driver.Reader, graph map[string]storedBead, rules *readyRules) (*workflowCoreResolver, error) {
 	view := r.Snapshot()
 	if view.At == nil || view.Incarnation == "" {
 		return nil, failure("internal_error", "ready reader has no snapshot binding")
@@ -39,11 +39,12 @@ func (s *Service) workflowBlockerResolverForGraph(ctx context.Context, by model.
 		return nil, errReadyHeadChanged
 	}
 	return &workflowCoreResolver{
-		service:   s,
-		principal: by,
-		graph:     graph,
-		reader:    r,
-		head:      driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: view.Incarnation, Head: *view.At},
+		service:    s,
+		principal:  by,
+		graph:      graph,
+		reader:     r,
+		readyRules: rules,
+		head:       driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: view.Incarnation, Head: *view.At},
 	}, nil
 }
 
@@ -54,6 +55,7 @@ type workflowCoreResolver struct {
 	head          driver.CoreSnapshotExpectation
 	reader        driver.Reader
 	guardOntology map[string]ontology.Effective
+	readyRules    *readyRules
 }
 
 func (r *workflowCoreResolver) CheckpointHead() (driver.CoreSnapshotExpectation, bool) {
@@ -70,6 +72,10 @@ func (r *workflowCoreResolver) openReader(ctx context.Context, by model.Principa
 }
 
 func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project string) (ontology.Effective, error) {
+	if r.readyRules != nil {
+		effective := r.readyRules.ontology.effective(project)
+		return effective, r.readyRules.err
+	}
 	s := r.service
 	var empty ontology.Effective
 	if s.workflowOntologySource == nil {
@@ -199,7 +205,9 @@ func workflowTransition(e ontology.Effective, item workflowplugin.ItemView, slot
 func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.PrincipalRef, _ model.WriteMeta, target model.Ref, kind string, metadata *model.LinkMetadata) (bool, error) {
 	graphOntology := r.service.ontology
 	var sourceErr error
-	if r.service.workflowOntologySource != nil {
+	if r.readyRules != nil {
+		graphOntology = r.readyRules.ontology
+	} else if r.service.workflowOntologySource != nil {
 		// Hierarchy and waits-for may visit more than one project. Each lookup
 		// must use this observation's core revision, including recursive ones.
 		graphOntology = NewOntology(func(project string) ontology.Effective {
@@ -215,15 +223,16 @@ func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.Pr
 		if principal.Kind == "" {
 			principal = r.principal
 		}
-		reader, err := r.openReader(ctx, principal)
-		if err != nil {
-			return true, err
+		reader := r.reader
+		if reader == nil {
+			var err error
+			reader, err = r.openReader(ctx, principal)
+			if err != nil {
+				return true, err
+			}
+			r.reader = reader
+			defer func() { r.reader = nil; reader.Close() }()
 		}
-		r.reader = reader
-		defer func() {
-			r.reader = nil
-			reader.Close()
-		}()
 		graph, err := graphOntology.scanBeads(ctx, reader)
 		if sourceErr != nil {
 			return true, sourceErr
@@ -272,6 +281,9 @@ func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.Pr
 	}
 	if sourceErr != nil {
 		return true, sourceErr
+	}
+	if r.readyRules != nil && r.readyRules.err != nil {
+		return true, r.readyRules.err
 	}
 	return !satisfied, nil
 }
@@ -362,11 +374,15 @@ func (s *Service) workflowWriteGuard(ctx context.Context, proposal port.Proposed
 			return driver.CheckpointExpectation{}, err
 		}
 		defer reader.Close()
-		graph, err := s.ontology.scanBeads(ctx, reader)
+		rules := s.readyRules(ctx, reader, s.ontology)
+		graph, err := rules.ontology.scanBeads(ctx, reader)
+		if rules.err != nil {
+			return driver.CheckpointExpectation{}, rules.err
+		}
 		if err != nil {
 			return driver.CheckpointExpectation{}, err
 		}
-		resolver := &workflowCoreResolver{service: s, principal: proposal.Principal, graph: graph}
+		resolver := &workflowCoreResolver{service: s, principal: proposal.Principal, graph: graph, reader: reader, readyRules: rules}
 		facts, expectation, err := s.workflowProvider().OrdinaryParentSnapshot(ctx, proposal.Principal, sortedIDs(graph), proposal.Meta, resolver)
 		if err != nil {
 			return driver.CheckpointExpectation{}, err

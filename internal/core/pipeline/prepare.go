@@ -113,6 +113,7 @@ type prepared struct {
 	graphPreserved    bool
 	checkpointReads   map[string]uint64
 	readySort         readySortPlan
+	claimOntology     port.Ontology
 	source            *SourcePublication
 	external          map[int]SourceOperation
 }

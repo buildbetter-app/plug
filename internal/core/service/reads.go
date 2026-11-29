@@ -153,7 +153,14 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 // filter.priority belongs to the historical Beads selector. A marked ledger
 // may use the same spelling for an unrelated field of any declared type.
 func (s *Service) validateLegacyFilter(project string, filter *Filter) error {
-	if filter != nil && filter.Priority != nil && !s.ontology.effective(project).LegacyContract() {
+	if filter == nil || filter.Priority == nil {
+		return nil
+	}
+	return checkLegacyFilter(s.ontology.effective(project), filter)
+}
+
+func checkLegacyFilter(effective ontology.Effective, filter *Filter) error {
+	if filter != nil && filter.Priority != nil && !effective.LegacyContract() {
 		return failure("invalid_params", "filter.priority is only available on a pre-migration Beads source")
 	}
 	return nil
@@ -262,7 +269,7 @@ type readyGraphSelection struct {
 	graph map[string]storedBead
 }
 
-func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader) ([]Bead, map[string]readyOrderKey, error) {
+func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, rules *readyRules) ([]Bead, map[string]readyOrderKey, error) {
 	var graph map[string]storedBead
 	if req.readySourceBinding && req.readyGraph != nil {
 		selection := req.readyGraph
@@ -277,7 +284,7 @@ func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req Rea
 			graph = selection.graph
 		} else {
 			var err error
-			graph, err = s.ontology.scanBeads(ctx, r)
+			graph, err = rules.ontology.scanBeads(ctx, r)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -286,7 +293,7 @@ func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req Rea
 		}
 	} else {
 		var err error
-		graph, err = s.ontology.scanBeads(ctx, r)
+		graph, err = rules.ontology.scanBeads(ctx, r)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -294,7 +301,7 @@ func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req Rea
 	graphIDs := sortedIDs(graph)
 	workflowBlocked := map[string]bool{}
 	if s.workflowProvider() != nil {
-		resolver := &workflowCoreResolver{service: s, principal: by, graph: graph}
+		resolver := &workflowCoreResolver{service: s, principal: by, graph: graph, reader: r, readyRules: rules}
 		facts, _, err := s.workflowProvider().OrdinaryParentSnapshot(ctx, by, graphIDs, workflowMeta(by, "bead.ready", req.Project, req.Agent), resolver)
 		if err != nil {
 			return nil, nil, err
@@ -308,14 +315,14 @@ func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req Rea
 			workflowBlocked[id] = blocked
 		}
 	}
-	return s.readyItemsFromGraph(ctx, by, req, r, graph, workflowBlocked, s.now().UTC())
+	return s.readyItemsFromGraph(ctx, by, req, r, graph, workflowBlocked, s.now().UTC(), rules)
 }
 
 // readyItemsFromGraph evaluates durable membership and ordering against the
 // supplied core reader and provider blocker facts. Combined reads use this
 // path after collecting both facts from one provider checkpoint, so no later
 // eligibility call can silently observe a different plane.
-func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, graph map[string]storedBead, workflowBlocked map[string]bool, now time.Time) ([]Bead, map[string]readyOrderKey, error) {
+func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, graph map[string]storedBead, workflowBlocked map[string]bool, now time.Time, rules *readyRules) ([]Bead, map[string]readyOrderKey, error) {
 	parents, err := s.parentFilter(ctx, r, req.Filter, true)
 	if err != nil {
 		return nil, nil, err
@@ -324,7 +331,7 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 	// Membership is always evaluated against the complete current graph. P74
 	// applies only to the order of this exact set, before any page is cut.
 	eligible := map[string]storedBead{}
-	effective := s.ontology.effective(req.Project)
+	effective := rules.ontology.effective(req.Project)
 	for _, id := range graphIDs {
 		row := graph[id]
 		st := state(row.doc)
@@ -344,7 +351,7 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 				continue
 			}
 		}
-		unblocked, err := s.ontology.readyDependencies(row.doc, graph)
+		unblocked, err := rules.ontology.readyDependencies(row.doc, graph)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -392,20 +399,11 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 	return items, keys, nil
 }
 
-func (s *Service) readyPage(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool) (BeadPage, error) {
-	limit, err := s.pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
-	if err != nil {
-		return BeadPage{}, err
+func (s *Service) readyPage(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool, limit int, r driver.Reader, rules *readyRules) (BeadPage, error) {
+	items, keys, err := s.readyItems(ctx, by, req, r, rules)
+	if rules.err != nil {
+		return BeadPage{}, rules.err
 	}
-	if err := validatePosition(req.Position); err != nil {
-		return BeadPage{}, err
-	}
-	r, err := s.reader(ctx, by, nil)
-	if err != nil {
-		return BeadPage{}, err
-	}
-	defer r.Close()
-	items, keys, err := s.readyItems(ctx, by, req, r)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -458,17 +456,6 @@ func (s *Service) readyPage(ctx context.Context, by model.PrincipalRef, req Read
 	return page, err
 }
 
-// readyCandidateItems returns the complete durable candidate order before a
-// page is cut. Combined durable/workflow reads use this same admission and
-// ordering path so a durable continuation cannot bypass the workflow plane.
-func (s *Service) readyCandidateItems(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool) ([]Bead, map[string]readyOrderKey, AsOf, error) {
-	combined, err := s.readyCombinedSnapshot(ctx, by, req, restartOnRevision)
-	if err != nil {
-		return nil, nil, AsOf{}, err
-	}
-	return combined.durable, combined.durableKeys, combined.asOf, nil
-}
-
 type readyCombinedSnapshot struct {
 	durable     []Bead
 	durableKeys map[string]readyOrderKey
@@ -483,13 +470,11 @@ var errReadyHeadChanged = failure("cursor_invalid", "ready source changed while 
 // pinned and the provider supplies all of its eligibility facts from one
 // checkpoint image. The returned bindings are the only inputs used to cut an
 // aggregate page.
-func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool) (readyCombinedSnapshot, error) {
-	r, err := s.reader(ctx, by, nil)
-	if err != nil {
-		return readyCombinedSnapshot{}, err
+func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, rules *readyRules) (readyCombinedSnapshot, error) {
+	graph, err := rules.ontology.scanBeads(ctx, r)
+	if rules.err != nil {
+		return readyCombinedSnapshot{}, rules.err
 	}
-	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r)
 	if err != nil {
 		return readyCombinedSnapshot{}, err
 	}
@@ -497,7 +482,7 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 	if view.At == nil {
 		return readyCombinedSnapshot{}, failure("internal_error", "ready reader has no snapshot revision")
 	}
-	resolver, err := s.workflowBlockerResolverForGraph(ctx, by, r, graph)
+	resolver, err := s.workflowBlockerResolverForGraph(ctx, by, r, graph, rules)
 	if err != nil {
 		return readyCombinedSnapshot{}, err
 	}
@@ -553,7 +538,10 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 		filter.Parent = ""
 		coreReq.Filter = &filter
 	}
-	durable, keys, err := s.readyItemsFromGraph(ctx, by, coreReq, r, graph, workflowBlocked, now)
+	durable, keys, err := s.readyItemsFromGraph(ctx, by, coreReq, r, graph, workflowBlocked, now, rules)
+	if rules.err != nil {
+		return readyCombinedSnapshot{}, rules.err
+	}
 	if err != nil {
 		return readyCombinedSnapshot{}, err
 	}
@@ -637,7 +625,7 @@ func workflowReadyOrderKey(effective ontology.Effective, item Bead, now time.Tim
 	return readyOrderKey{ReadySortKey: pipeline.ReadySortKey{CreatedAt: created}, declared: tuple}, nil
 }
 
-func (o *Ontology) combinedReadyItems(durable []Bead, durableKeys map[string]readyOrderKey, workflow []workflowplugin.ItemView, now time.Time) ([]Bead, map[string]readyOrderKey, error) {
+func combinedReadyItems(effective ontology.Effective, durable []Bead, durableKeys map[string]readyOrderKey, workflow []workflowplugin.ItemView, now time.Time) ([]Bead, map[string]readyOrderKey, error) {
 	entries := make([]combinedReadyEntry, 0, len(durable)+len(workflow))
 	keys := make(map[string]readyOrderKey, len(durable)+len(workflow))
 	for _, item := range durable {
@@ -650,7 +638,6 @@ func (o *Ontology) combinedReadyItems(durable []Bead, durableKeys map[string]rea
 	}
 	for _, item := range workflow {
 		bead := workflowBead(item)
-		effective := o.effective(item.Project)
 		key, err := workflowReadyOrderKey(effective, bead, now)
 		if err != nil {
 			return nil, nil, err
@@ -777,37 +764,49 @@ func (s *Service) ReadyWithFilter(ctx context.Context, by model.PrincipalRef, re
 }
 
 func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool) (BeadPage, error) {
-	limit, err := s.pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
+	limit, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
 	if err != nil {
 		return BeadPage{}, err
 	}
 	if err := validatePosition(req.Position); err != nil {
 		return BeadPage{}, err
 	}
+	r, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return BeadPage{}, err
+	}
+	defer r.Close()
+	rules := s.readyRules(ctx, r, s.ontology)
+	effective, err := rules.selectProject(req.Project, req.Filter)
+	if err != nil {
+		return BeadPage{}, err
+	}
+
 	if s.workflowProvider() == nil {
 		if req.Position != nil && (req.Position.Workflow || req.Position.WorkflowSnapshot != nil) {
 			return BeadPage{}, failure("cursor_invalid", "workflow provider is unavailable; restart paging")
 		}
-		return s.readyPage(ctx, by, req, restartOnRevision)
+		return s.readyPage(ctx, by, req, restartOnRevision, limit, r, rules)
 	}
 	workflowPhase := req.Position != nil && req.Position.Workflow
-	if req.Position != nil && (workflowPhase || req.Position.WorkflowSnapshot == nil) && !s.ontology.effective(req.Project).LegacyContract() {
+	if req.Position != nil && (workflowPhase || req.Position.WorkflowSnapshot == nil) && !effective.LegacyContract() {
 		return BeadPage{}, failure("cursor_invalid", "workflow cursor predates declared ready ordering; restart paging")
 	}
 	if req.Position != nil && !workflowPhase && req.Position.WorkflowSnapshot == nil && req.Position.ReadyMembership != "" {
 		return BeadPage{}, failure("cursor_invalid", "aggregate ready cursor is missing its snapshot binding")
 	}
 	coreReq := req
+	coreLimit := limit
 	if workflowPhase {
 		// Observe the current core incarnation without applying a provider
 		// offset to core content or re-emitting the first phase.
 		coreReq.Position = nil
-		coreReq.Limit = 1
+		coreLimit = 1
 	}
 	if !workflowPhase && (req.Position == nil || req.Position.WorkflowSnapshot != nil) {
-		return s.readyCombinedPage(ctx, by, coreReq, limit, restartOnRevision)
+		return s.readyCombinedPage(ctx, by, coreReq, limit, restartOnRevision, r, rules)
 	}
-	page, err := s.readyPage(ctx, by, coreReq, restartOnRevision)
+	page, err := s.readyPage(ctx, by, coreReq, restartOnRevision, coreLimit, r, rules)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -827,7 +826,10 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 	if req.Filter != nil && req.Filter.IncludeEphemeral != nil {
 		includeEphemeral = *req.Filter.IncludeEphemeral
 	}
-	snapshot, err := s.workflowProvider().ReadySnapshotWithResolver(ctx, by, req.Project, types, workflowMeta(by, "bead.ready", req.Project, req.Agent), includeEphemeral, s.workflowBlockerResolver(ctx, by, workflowMeta(by, "bead.ready", req.Project, req.Agent)))
+	snapshot, err := s.workflowProvider().ReadySnapshotWithResolver(ctx, by, req.Project, types, workflowMeta(by, "bead.ready", req.Project, req.Agent), includeEphemeral, &workflowCoreResolver{service: s, principal: by, reader: r, readyRules: rules})
+	if rules.err != nil {
+		return BeadPage{}, rules.err
+	}
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -880,7 +882,7 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 	return page, nil
 }
 
-func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, req ReadyRequest, limit int, restartOnRevision bool) (BeadPage, error) {
+func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, req ReadyRequest, limit int, restartOnRevision bool, r driver.Reader, rules *readyRules) (BeadPage, error) {
 	if req.Position != nil && req.Position.AsOf.Incarnation != "" {
 		meta, err := s.store.Meta(ctx)
 		if err != nil {
@@ -890,7 +892,7 @@ func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, 
 			return BeadPage{}, mapped(driver.ErrIncarnationChanged{From: req.Position.AsOf.Incarnation, To: meta.Incarnation})
 		}
 	}
-	combined, err := s.readyCombinedSnapshot(ctx, by, req, restartOnRevision)
+	combined, err := s.readyCombinedSnapshot(ctx, by, req, r, rules)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -925,7 +927,7 @@ func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, 
 		}
 		workflowItems = filtered
 	}
-	items, keys, err := s.ontology.combinedReadyItems(durable, durableKeys, workflowItems, combined.now)
+	items, keys, err := combinedReadyItems(rules.ontology.effective(req.Project), durable, durableKeys, workflowItems, combined.now)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1048,14 +1050,21 @@ func (s *Service) ClaimNextReadyPage(ctx context.Context, by model.PrincipalRef,
 // ClaimNext's terminal transaction probe uses this to inspect the same fresh
 // write snapshot after head acquisition without opening a second reader.
 func (s *Service) ReadyCandidates(ctx context.Context, by model.PrincipalRef, req ReadyRequest, reader driver.Reader) ([]Bead, error) {
-	if _, err := s.pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, 1000); err != nil {
+	if _, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, 1000); err != nil {
 		return nil, err
 	}
 	if reader == nil {
 		return nil, failure("internal_error", "ready probe reader is unavailable")
 	}
+	rules := s.readyRules(ctx, reader, s.ontology)
+	if _, err := rules.selectProject(req.Project, req.Filter); err != nil {
+		return nil, err
+	}
 	req.claimNext = true
-	items, _, err := s.readyItems(ctx, by, req, reader)
+	items, _, err := s.readyItems(ctx, by, req, reader, rules)
+	if rules.err != nil {
+		return nil, rules.err
+	}
 	return items, err
 }
 

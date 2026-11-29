@@ -98,7 +98,11 @@ func onlyMetadataRestamp(before, after Document, setBy map[string]string) bool {
 }
 
 func (w *Writer) prepareReadySortKeys(p *prepared) error {
-	source, supported := w.cfg.ontology.(readySortSource)
+	rules := w.cfg.ontology
+	if p.claimOntology != nil {
+		rules = p.claimOntology
+	}
+	source, supported := rules.(readySortSource)
 	ids := make([]string, 0, len(p.changed))
 	for id := range p.changed {
 		ids = append(ids, id)
