@@ -159,7 +159,13 @@ func priority(doc pipeline.Document) (int, error) {
 // a partial graph as complete. ClaimNext relies on this uncapped lazy walk so
 // large ready sets remain traversable without a hidden terminal null.
 func (o *Ontology) scanBeads(ctx context.Context, r queryReader) (map[string]storedBead, error) {
-	return scanBeadRecords(ctx, r, o.decodeRecord)
+	return scanBeadRecords(ctx, r, func(record driver.Record) (pipeline.Document, error) {
+		doc, err := o.decodeRecord(record)
+		if err != nil {
+			return doc, failure("internal_error", "invalid persisted bead")
+		}
+		return doc, nil
+	})
 }
 
 func scanBeadRecords(ctx context.Context, r queryReader, decode func(driver.Record) (pipeline.Document, error)) (map[string]storedBead, error) {
@@ -172,7 +178,10 @@ func scanBeadRecords(ctx context.Context, r queryReader, decode func(driver.Reco
 		}
 		for _, record := range page.Items {
 			doc, err := decode(record)
-			if err != nil || doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
+			if err != nil {
+				return nil, err
+			}
+			if doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
 				return nil, failure("internal_error", "invalid persisted bead")
 			}
 			if _, exists := graph[doc.ID]; exists {

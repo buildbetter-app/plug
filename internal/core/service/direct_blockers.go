@@ -91,7 +91,10 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology,
 		compiled: map[string]ontology.Effective{}, known: map[string]bool{}, available: map[string]bool{}}
 	dependent, err := evaluation.decodeRecord(ctx, rows[0])
-	if err != nil || dependent.ID != req.Dependent.ID {
+	if err != nil {
+		return DirectBlockerVerdict{}, err
+	}
+	if dependent.ID != req.Dependent.ID {
 		return DirectBlockerVerdict{}, failure("internal_error", "invalid persisted dependent bead")
 	}
 	links := make([]pipeline.Link, 0, len(dependent.Links))
@@ -148,7 +151,10 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 			continue
 		}
 		blocker, decodeErr := evaluation.decodeRecord(ctx, row)
-		if decodeErr != nil || blocker.ID != row.Ref.ID {
+		if decodeErr != nil {
+			return DirectBlockerVerdict{}, decodeErr
+		}
+		if blocker.ID != row.Ref.ID {
 			return DirectBlockerVerdict{}, failure("internal_error", "invalid persisted blocker bead")
 		}
 		edge.Project = blocker.Project
@@ -212,13 +218,16 @@ type directBlockerEvaluation struct {
 func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record driver.Record) (pipeline.Document, error) {
 	doc, err := decodeDocument(record.Body)
 	if err != nil {
-		return doc, err
+		return doc, failure("internal_error", "invalid persisted bead")
 	}
 	contract, _, err := e.effective(ctx, doc.Project)
 	if err != nil {
 		return doc, err
 	}
-	return doc, checkRecordImage(contract, doc, record.Revision)
+	if err := checkRecordImage(contract, doc, record.Revision); err != nil {
+		return doc, failure("internal_error", "invalid persisted bead")
+	}
+	return doc, nil
 }
 
 func (e *directBlockerEvaluation) effective(ctx context.Context, project string) (ontology.Effective, bool, error) {
