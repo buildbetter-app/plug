@@ -251,12 +251,24 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	}
 	_ = json.Unmarshal(params, &envelope)
 	meta := envelope.Meta
+	var validated *wire.Catalog
 	dynamic := s.marked != nil
 	if dynamic {
-		_, base := s.registry.bindings[method]
-		_, node := s.marked.registry.bindings[method]
+		legacy, base := s.registry.bindings[method]
+		modern, node := s.marked.registry.bindings[method]
 		if !base && !node {
 			return respond("method_not_found", "method has no bound handler", nil)
+		}
+		if base && node && (idPresent || legacy.desc.Idempotency != "required") {
+			// Both contracts refuse this request without a storage dependency.
+			// Preserve the deployed diagnostic even if the epoch source fails.
+			validated = s.registry.catalog
+			if invalid := validated.ValidateParams(legacy.desc, params); invalid != nil {
+				validated = s.marked.registry.catalog
+				if validated.ValidateParams(modern.desc, params) != nil {
+					return respond("invalid_params", invalid.Error(), nil)
+				}
+			}
 		}
 		// Embedded registries may select their catalog per request. Bound even
 		// this selection by the request deadline before consulting storage.
@@ -287,8 +299,10 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return nil
 	}
-	if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
-		return respond("invalid_params", err.Error(), nil)
+	if validated != s.registry.catalog {
+		if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
+			return respond("invalid_params", err.Error(), nil)
+		}
 	}
 	if bound.desc.Idempotency == "required" {
 		if err = wire.ValidateIdempotencyKey(meta.IdempotencyKey); err != nil {

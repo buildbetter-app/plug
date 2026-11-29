@@ -110,6 +110,20 @@ func TestLeaseCatalogSkipsSlowEpochReadAndRebindsMarkedAddresses(t *testing.T) {
 	}
 }
 
+func TestInvalidDiscoveryPrecedesDynamicEpochFailure(t *testing.T) {
+	p := &leaseProbe{readEpoch: func(context.Context) (bool, error) {
+		t.Fatal("invalid discovery consulted the epoch")
+		return false, context.DeadlineExceeded
+	}}
+	r := registry(t)
+	if err := rpc.BindService(r, p); err != nil {
+		t.Fatal(err)
+	}
+	s := server(t, r, rpc.Config{})
+	requireCode(t, call(t, s, context.Background(), "rpc.describe", `{"method":123}`), "invalid_params")
+	requireCode(t, call(t, s, context.Background(), "method.absent", `{}`), "method_not_found")
+}
+
 func TestNodeReferenceDispatchTracksDurableEpochAndAuthentication(t *testing.T) {
 	probe := new(nodeProbe)
 	r := registry(t)
