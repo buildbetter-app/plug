@@ -14,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/core/viewops"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/inprocess"
@@ -113,6 +114,12 @@ func TestHistoryCaptureRejectsMissingMoveInChangesets(t *testing.T) {
 	}
 }
 
+type disclosureView struct{}
+
+func (disclosureView) GetView(context.Context, model.PrincipalRef, string) (viewops.Definition, error) {
+	return viewops.Definition{Filter: &viewops.Filter{Types: []string{"issue"}}}, nil
+}
+
 func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T) {
 	ctx := t.Context()
 	const privateID = "private-parent"
@@ -140,9 +147,10 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 		}
 		t.Run(name, func(t *testing.T) {
 			var denyChild bool
-			var pointCalls, viewCalls int
+			var pointCalls, viewCalls, batchCalls int
+			var viewDenies bool
 			cfg := composition.Config{
-				Driver: "sqlite", DSN: path, Project: "Current",
+				Driver: "sqlite", DSN: path, Project: "Current", ViewReader: disclosureView{},
 				Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
 				NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
 					pointCalls++
@@ -163,13 +171,21 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 			if dedicated {
 				cfg.AuthorizeRead = func(_ context.Context, caller model.PrincipalRef, resource model.ResourceRef, project string) error {
 					viewCalls++
-					if caller.ID != by.ID || project != "Current" || resource.Kind != "bead" {
+					if caller.ID != by.ID || resource.Kind != "bead" {
 						t.Fatalf("unexpected dedicated view subject: %+v %q %+v", caller, project, resource)
 					}
-					if resource.Ref.ID == privateID || denyChild {
+					if viewDenies {
 						return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 					}
 					return nil
+				}
+				cfg.AuthorizeReadBatch = func(_ context.Context, _ model.PrincipalRef, refs []model.ResourceRef) ([]bool, error) {
+					batchCalls++
+					decisions := make([]bool, len(refs))
+					for i := range decisions {
+						decisions[i] = !viewDenies
+					}
+					return decisions, nil
 				}
 			}
 			rt, err := composition.Open(ctx, cfg)
@@ -199,6 +215,20 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 				if err := json.Unmarshal(reply.JSON, &result); err != nil || bytes.Contains(reply.JSON, []byte(privateID)) || bytes.Contains(reply.JSON, []byte(privateTitle)) {
 					t.Fatalf("historical view disclosed a denied row or parent: %s (%v)", reply.JSON, err)
 				}
+				explanation, explainErr := c.Call(read, "view.explain", map[string]any{"viewId": "issues", "itemId": "task-1"}, "")
+				var denied *wire.Error
+				if revoked {
+					if !errors.As(explainErr, &denied) || denied.Data.Code != "not_found" || len(explanation.JSON) != 0 {
+						t.Fatalf("revoked explanation: %s, %v", explanation.JSON, explainErr)
+					}
+				} else if explainErr != nil || !bytes.Contains(explanation.JSON, []byte("task-1")) {
+					t.Fatalf("authorized explanation: %s, %v", explanation.JSON, explainErr)
+				}
+				count, err := c.Call(read, "view.run", map[string]any{"viewId": "issues", "countOnly": true, "asOf": map[string]any{"revision": historical}}, "")
+				var counted struct{ Count *int }
+				if err != nil || json.Unmarshal(count.JSON, &counted) != nil || counted.Count == nil || *counted.Count != len(result.Items) {
+					t.Fatalf("view count and readable items disagree: %s, %v", count.JSON, err)
+				}
 				if revoked {
 					if len(result.Items) != 0 {
 						t.Fatalf("revoked row returned: %s", reply.JSON)
@@ -207,7 +237,20 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 					t.Fatalf("expected readable child with an existence-only parent: %s", reply.JSON)
 				}
 			}
-			if dedicated && (viewCalls == 0 || pointCalls != 0) || !dedicated && pointCalls == 0 {
+			if dedicated {
+				denyChild, viewDenies = false, true
+				for _, countOnly := range []bool{false, true} {
+					reply, err := c.Call(read, "view.run", map[string]any{"viewId": "issues", "countOnly": countOnly, "asOf": map[string]any{"revision": historical}}, "")
+					var result struct {
+						Items []json.RawMessage
+						Count *int
+					}
+					if err != nil || json.Unmarshal(reply.JSON, &result) != nil || len(result.Items) != 0 || countOnly && (result.Count == nil || *result.Count != 0) {
+						t.Fatalf("view policy denial was lost: %s, %v", reply.JSON, err)
+					}
+				}
+			}
+			if pointCalls == 0 || dedicated && (viewCalls == 0 || batchCalls == 0) {
 				t.Fatalf("unexpected authorization routing: point=%d dedicated=%d", pointCalls, viewCalls)
 			}
 			reply, err := c.Call(read, "event.list", map[string]any{"filter": map[string]any{}, "limit": 10}, "")

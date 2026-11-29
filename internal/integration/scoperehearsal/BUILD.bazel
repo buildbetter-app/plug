@@ -51,6 +51,7 @@ go_test(
         "//internal/core/scopemigration",
         "//internal/core/scopeprojection",
         "//internal/core/service",
+        "//internal/core/viewops",
         "//internal/integration/graphcertfixture",
         "//internal/plugins/authnapikey",
         "//internal/server/authn",

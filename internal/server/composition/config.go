@@ -447,6 +447,57 @@ func (a runtimeEventAuthorization) ReadResource(ctx context.Context, by model.Pr
 	return (coreevents.AllowAll{}).ReadResource(ctx, by, resource)
 }
 
+// Each view decision requires the current point grant as well as the view
+// policy. A historical content reader never supplies current authority.
+func viewPointAuthorization(store driver.Store, point service.NodeReadAccess, single viewops.AuthorizeRead, batch viewops.AuthorizeReadBatch) (viewops.AuthorizeRead, viewops.AuthorizeReadBatch) {
+	read := func(ctx context.Context, by model.PrincipalRef, resource model.ResourceRef, project string) error {
+		if single != nil {
+			if err := single(ctx, by, resource, project); err != nil {
+				return err
+			}
+		}
+		current, err := service.ReadAsOf(ctx, store, nil)
+		if err != nil {
+			return err
+		}
+		defer current.Close()
+		return point(ctx, by, current, resource.Ref)
+	}
+	if batch == nil {
+		return read, nil
+	}
+	return read, func(ctx context.Context, by model.PrincipalRef, refs []model.ResourceRef) ([]bool, error) {
+		decisions, err := batch(ctx, by, refs)
+		if err != nil {
+			return nil, err
+		}
+		if len(decisions) != len(refs) {
+			return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "batch view authorization returned incomplete decisions"}}
+		}
+		current, err := service.ReadAsOf(ctx, store, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer current.Close()
+		visible := make([]bool, len(refs))
+		for i, ref := range refs {
+			if !decisions[i] {
+				continue
+			}
+			err := point(ctx, by, current, ref.Ref)
+			var denied *model.Error
+			if errors.As(err, &denied) && (denied.Data.Code == "forbidden" || denied.Data.Code == "not_found") {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			visible[i] = true
+		}
+		return visible, nil
+	}
+}
+
 func eventAuthorizationRequired(config Config, authConfig authn.Config) bool {
 	return config.NodeReadAccess != nil || config.AuthorizeRead != nil || config.AuthorizeReadBatch != nil ||
 		(authConfig.AuthorizationInstalled != nil && authConfig.AuthorizationInstalled()) ||
@@ -932,25 +983,21 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if config.NativeImportOntology && meta.Head.IsZero() {
 		bootstrapOntology = ontology
 	}
-	viewRead := config.AuthorizeRead
-	if viewRead == nil && config.AuthorizeReadBatch == nil && config.NodeReadAccess != nil {
-		// View content may be historical. Evaluate each point decision at the
-		// current head, as for a node lookup; viewops handles denied rows and
-		// discloses only parent existence without an explicit parent projection.
-		viewRead = func(ctx context.Context, by model.PrincipalRef, resource model.ResourceRef, _ string) error {
-			current, err := service.ReadAsOf(ctx, r.Store, nil)
-			if err != nil {
-				return err
-			}
-			defer current.Close()
-			return config.NodeReadAccess(ctx, by, current, resource.Ref)
+	viewRead, viewBatch := config.AuthorizeRead, config.AuthorizeReadBatch
+	if config.NodeReadAccess != nil {
+		marked, err := r.Service.NodeReferencesEnabled(r.ctx)
+		if err != nil {
+			return fmt.Errorf("composition: bind view point authorization: %w", err)
+		}
+		if marked || viewRead == nil && viewBatch == nil {
+			viewRead, viewBatch = viewPointAuthorization(r.Store, config.NodeReadAccess, viewRead, viewBatch)
 		}
 	}
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
 		Views:                config.ViewReader,
 		Readiness:            config.Readiness,
 		AuthorizeRead:        viewRead,
-		AuthorizeReadBatch:   config.AuthorizeReadBatch,
+		AuthorizeReadBatch:   viewBatch,
 		EpicProgress:         config.EpicProgress,
 		ParentProjection:     config.ParentProjection,
 		DirectBlockers:       directBlockers,
