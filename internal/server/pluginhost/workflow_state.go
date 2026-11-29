@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -98,4 +99,116 @@ func (d *durableAccess) ReadWorkflowRuntimeCheckpoint(ctx context.Context) (logi
 	value := namespace.Values[sourceStateKey]
 	expectation = driver.CheckpointExpectation{StoreID: head.StoreID, Incarnation: head.Incarnation, Key: d.key, Expected: cp.Generation}
 	return append(json.RawMessage(nil), value.Value...), pluginapi.Natural64(value.Revision), head, expectation, nil
+}
+
+// PrepareWorkflowItems binds the verified migration epoch (including absence)
+// to the actual namespace CAS. The coordinated writer checks this head before
+// publishing a demotion; standalone invocation uses the same decision below.
+func (d *durableAccess) PrepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (driver.CheckpointMutation, error) {
+	var zero driver.CheckpointMutation
+	if !strings.HasPrefix(d.key, "plugin/workflow/") || key != sourceStateKey {
+		return zero, driver.ErrUnsupported
+	}
+	graph, ok := d.store.(driver.Store)
+	if !ok || d.identities == nil {
+		return zero, driver.ErrUnsupported
+	}
+	m, err := d.PrepareCheckpoint(ctx, key, value, expect)
+	if err != nil {
+		return zero, err
+	}
+	r, err := graph.Read(ctx, driver.View{Incarnation: m.Incarnation})
+	if err != nil {
+		return zero, err
+	}
+	defer r.Close()
+	seal, err := d.identities.Epoch(ctx, r)
+	if err != nil {
+		return zero, err
+	}
+	m.AllocationHead = &driver.CoreSnapshotExpectation{StoreID: m.StoreID, Incarnation: m.Incarnation, Head: *r.Snapshot().At}
+	if seal != nil {
+		if _, err := model.ProviderIDsDigest(ids); err != nil {
+			return zero, fmt.Errorf("%w: %v", driver.ErrConflict, err)
+		}
+		m.ProviderIDs = append([]string(nil), ids...)
+	}
+	return m, nil
+}
+func (d *durableStateAccess) PrepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (driver.CheckpointMutation, error) {
+	ctx, cancel, err := d.context(ctx, true)
+	if err != nil {
+		return driver.CheckpointMutation{}, err
+	}
+	defer cancel()
+	return d.instance.durable.PrepareWorkflowItems(ctx, key, value, expect, ids)
+}
+func (d *durableStateAccess) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (pluginapi.Revision, error) {
+	ctx, cancel, err := d.context(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	defer cancel()
+	return d.instance.durable.PutWorkflowItems(ctx, key, value, expect, ids)
+}
+
+func (d *durableAccess) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (pluginapi.Revision, error) {
+	m, err := d.PrepareWorkflowItems(ctx, key, value, expect, ids)
+	if err != nil {
+		return "", err
+	}
+	if len(m.ProviderIDs) == 0 {
+		guarded, ok := d.store.(driver.HeadGuardedCheckpointStore)
+		if !ok {
+			return "", driver.ErrUnsupported
+		}
+		_, err = guarded.SaveCheckpointAtHead(ctx, d.lease, m.Key, m.Expected, m.Payload, *m.AllocationHead)
+	} else {
+		err = d.publishWorkflowItems(ctx, m)
+	}
+	if err != nil {
+		return "", err
+	}
+	n, _ := expect.Uint64()
+	return pluginapi.Natural64(n + 1), nil
+}
+
+func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.CheckpointMutation) error {
+	graph := d.store.(driver.Store)
+	tx, err := graph.Write(ctx, d.lease)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	keys := driver.ProviderIdentityLocks(m.ProviderIDs)
+	locks := make(driver.LockSet, len(keys))
+	for i, key := range keys {
+		locks[i] = driver.LockRequest{Key: key, Mode: driver.LockUpdate}
+	}
+	if _, err := tx.Lock(ctx, locks); err != nil {
+		return err
+	}
+	head, err := tx.Head(ctx)
+	if err != nil {
+		return err
+	}
+	if head != m.AllocationHead.Head || tx.Snapshot().Incarnation != m.Incarnation {
+		return driver.ErrCheckpointConflict
+	}
+	stage, ok := tx.(driver.CheckpointWriteTx)
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	if err := stage.StageCheckpoint(ctx, m.Key, m.Expected, m.Payload); err != nil {
+		return err
+	}
+	a, err := driver.StageProviderIdentities(ctx, tx, m, head)
+	if err != nil {
+		return err
+	}
+	// The user-scoped receipt lives in the checkpoint. Retain only the issuing
+	// provider in graph history, including when its private receipt expires.
+	_, err = tx.Commit(ctx, driver.ChangesetHeader{Incarnation: m.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"}, ProviderAllocation: a, LockKeys: keys})
+	return err
 }

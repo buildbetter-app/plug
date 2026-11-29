@@ -34,7 +34,7 @@ func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader
 			}
 		}
 		for _, cs := range changes {
-			if len(cs.Allocations) > 0 {
+			if len(cs.Allocations) > 0 || cs.ProviderAllocation != nil {
 				return fmt.Errorf("allocation precedes identity migration")
 			}
 		}
@@ -80,7 +80,9 @@ func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader
 	if err := audit.checkSlugHistory(ctx, origin, seed, versions, changes, *v.At); err != nil {
 		return err
 	}
-	if full {
+	// Head-only exports also verify the retained publication and receipts before
+	// discarding the changeset stream. This matters even after every item closes.
+	if full || len(audit.providers) > 0 || slices.ContainsFunc(changes, func(cs model.Changeset) bool { return cs.ProviderAllocation != nil }) {
 		// The exported log must contain the same independently verified R
 		// receipt even when nothing has been written since cutover.
 		receipts, err := origin.Changesets(ctx, &driver.Cursor{Incarnation: v.Incarnation, Revision: model.Natural64(epoch.Revision - 1)}, 1)
@@ -102,7 +104,7 @@ func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader
 func (a *allocationHistory) checkSeed(seed *allocationHistory) error {
 	for name, before := range seed.names {
 		after, ok := a.names[name]
-		if !ok || after.Kind != before.Kind || after.ID != before.ID || after.From != before.From || before.Retired != "" && after.Retired != before.Retired {
+		if !ok || after.Kind != before.Kind || after.ID != before.ID || after.From != before.From || after.ProviderSeal != before.ProviderSeal || before.Retired != "" && after.Retired != before.Retired {
 			return fmt.Errorf("node identity diverges from its cutover reservation")
 		}
 		if before.Retired == "" && after.Retired != "" {
@@ -194,6 +196,15 @@ func (a *allocationHistory) checkCurrent(ctx context.Context, r driver.Reader, r
 		return fmt.Errorf("verified cutover missing from dump records")
 	}
 	for spelling, c := range a.names {
+		if c.ProviderSeal != "" {
+			point, err := lookup.NameReservation(ctx, spelling)
+			if err != nil {
+				return err
+			}
+			if point != c {
+				return fmt.Errorf("provider spelling differs from its physical catalog")
+			}
+		}
 		if c.Kind == driver.NameSlug && c.Retired == "" && !liveSlugs[spelling] {
 			return fmt.Errorf("live slug has no corresponding node")
 		}
@@ -259,7 +270,7 @@ func (a *allocationHistory) checkDumpLog(ctx context.Context, r driver.Reader, l
 		if err := a.check(cs, n); err != nil {
 			return err
 		}
-		if len(cs.Allocations) > 0 {
+		if len(cs.Allocations) > 0 || cs.ProviderAllocation != nil {
 			byRevision[cs.Revision] = cs
 		}
 	}
@@ -283,14 +294,18 @@ func (a *allocationHistory) checkDumpLog(ctx context.Context, r driver.Reader, l
 		if receipt.Changeset.Kind == "" {
 			return model.ValidateAllocationReceipt(nil, receipt.Commit.Results)
 		}
-		if !has && len(receipt.Changeset.Allocations) == 0 {
+		if !has && len(receipt.Changeset.Allocations) == 0 && receipt.Changeset.ProviderAllocation == nil {
 			return model.ValidateAllocationReceipt(nil, receipt.Commit.Results)
 		}
-		if !has || receipt.Changeset.Revision != cs.Revision || receipt.Changeset.Incarnation != cs.Incarnation || receipt.Changeset.IdempotencyKey != cs.IdempotencyKey || !maps.Equal(receipt.Changeset.Allocations, cs.Allocations) {
+		if !has || receipt.Changeset.Revision != cs.Revision || receipt.Changeset.Incarnation != cs.Incarnation || receipt.Changeset.IdempotencyKey != cs.IdempotencyKey || !maps.Equal(receipt.Changeset.Allocations, cs.Allocations) || !sameProviderAllocation(receipt.Changeset.ProviderAllocation, cs.ProviderAllocation) {
 			return fmt.Errorf("retained allocation receipt differs from its changeset")
 		}
 		return model.ValidateAllocationReceipt(cs.Allocations, receipt.Commit.Results)
 	})
+}
+
+func sameProviderAllocation(a, b *model.ProviderAllocation) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
 }
 
 func encodeIdentityArchive(rows []driver.DerivedRow, head model.Revision) ([]byte, error) {
@@ -302,6 +317,7 @@ func checkedIdentityArchive(rows []driver.DerivedRow, head model.Revision) ([]by
 	entries := make([]archiveIdentityRow, 0, len(rows))
 	counters := map[string]uint64{}
 	names := map[string]driver.NameReservation{}
+	providers := map[model.Revision][]string{}
 	for _, row := range rows {
 		if len(entries) > 0 && entries[len(entries)-1].Key >= row.Key || row.Index != nil {
 			return nil, nil, fmt.Errorf("invalid node identity archive ordering or index")
@@ -318,6 +334,9 @@ func checkedIdentityArchive(rows []driver.DerivedRow, head model.Revision) ([]by
 				}
 			}
 			names[name] = claim
+			if claim.ProviderSeal != "" {
+				providers[claim.From] = append(providers[claim.From], name)
+			}
 		case strings.HasPrefix(row.Key, "identity/v1/counter/"):
 			prefix := strings.TrimPrefix(row.Key, "identity/v1/counter/")
 			if prefix != "" && !model.ValidNodePrefix(prefix) || len(row.Value) != 8 || binary.BigEndian.Uint64(row.Value) == 0 {
@@ -346,7 +365,7 @@ func checkedIdentityArchive(rows []driver.DerivedRow, head model.Revision) ([]by
 		}
 	}
 	data, err := json.Marshal(entries)
-	return data, &allocationHistory{names: names, counters: counters, minted: map[string]bool{}, high: map[string]uint64{}}, err
+	return data, &allocationHistory{providers: providers, names: names, counters: counters, minted: map[string]bool{}, high: map[string]uint64{}}, err
 }
 
 // Native head restore creates revision one of a new incarnation. It cannot

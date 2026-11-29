@@ -640,6 +640,8 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			allocatorKeys = append(allocatorKeys, driver.NodeIdentityLocks(id, old, next)...)
 		}
 	}
+	move, _ := ctx.Value(checkpointMutationKey{}).(driver.CheckpointMutation)
+	allocatorKeys = append(allocatorKeys, driver.ProviderIdentityLocks(move.ProviderIDs)...)
 	locks, err := p.snapshot.locks(writes, sentinels, allocatorKeys...)
 	if err != nil {
 		return model.Commit{}, err
@@ -708,6 +710,13 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		}
 	}
 	head, err := tx.Head(ctx)
+	if err != nil {
+		return model.Commit{}, err
+	}
+	if move.AllocationHead != nil && (move.AllocationHead.Head != head || move.AllocationHead.Incarnation != p.snapshot.Snapshot().Incarnation) {
+		return model.Commit{}, driver.ErrCheckpointConflict
+	}
+	providerAllocation, err := driver.StageProviderIdentities(ctx, tx, move, head)
 	if err != nil {
 		return model.Commit{}, err
 	}
@@ -821,7 +830,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	// semantics. claimNext's terminal null is different: the contract gives
 	// it a durable H+1 receipt, with no graph changes, so it continues through
 	// the ordinary changeset commit path below.
-	if len(writes) == 0 && len(p.allocations) == 0 && meta.Method != "bead.claimNext" {
+	if len(writes) == 0 && len(p.allocations) == 0 && providerAllocation == nil && meta.Method != "bead.claimNext" {
 		noop, ok := tx.(driver.NoopCommitter)
 		if !ok {
 			return model.Commit{}, driver.ErrUnsupported
@@ -900,7 +909,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, err
 		}
 	}
-	entry, err := tx.Commit(ctx, driver.ChangesetHeader{AttemptID: attemptID, Incarnation: p.snapshot.Snapshot().Incarnation, Kind: kind, Time: w.cfg.now().UTC(), Principal: by, Chain: chain, IdempotencyKey: meta.IdempotencyKey, Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: hash, Response: commit, ResponsePending: len(p.changed) != 0 && len(w.cfg.posts) > 0, Allocations: p.allocations, Mutators: p.mutators, Changes: changes, Events: events, LockKeys: keys})
+	entry, err := tx.Commit(ctx, driver.ChangesetHeader{AttemptID: attemptID, Incarnation: p.snapshot.Snapshot().Incarnation, Kind: kind, Time: w.cfg.now().UTC(), Principal: by, Chain: chain, IdempotencyKey: meta.IdempotencyKey, Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: hash, Response: commit, ResponsePending: len(p.changed) != 0 && len(w.cfg.posts) > 0, ProviderAllocation: providerAllocation, Allocations: p.allocations, Mutators: p.mutators, Changes: changes, Events: events, LockKeys: keys})
 	if err != nil {
 		if unknown, ok := driver.Indeterminate(err); ok {
 			return model.Commit{}, unknown

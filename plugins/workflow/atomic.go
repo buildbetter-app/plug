@@ -13,6 +13,7 @@ import (
 // namespace adapter can turn it into an ordinary writer transaction participant.
 // No driver or transaction handle is passed to plugin code.
 type PreparedState struct {
+	issued []string
 	state  pluginapi.DurableState
 	key    string
 	value  json.RawMessage
@@ -30,6 +31,14 @@ func (s PreparedState) CoreSnapshot() (driver.CoreSnapshotExpectation, bool) {
 }
 
 func (s PreparedState) Checkpoint(ctx context.Context) (driver.CheckpointMutation, error) {
+	if len(s.issued) > 0 {
+		if adapter, ok := s.state.(interface {
+			PrepareWorkflowItems(context.Context, string, any, pluginapi.Revision, []string) (driver.CheckpointMutation, error)
+		}); ok {
+			return adapter.PrepareWorkflowItems(ctx, s.key, s.value, s.expect, s.issued)
+		}
+		return driver.CheckpointMutation{}, driver.ErrUnsupported
+	}
 	adapter, ok := s.state.(interface {
 		PrepareCheckpoint(context.Context, string, any, pluginapi.Revision) (driver.CheckpointMutation, error)
 	})
@@ -40,6 +49,7 @@ func (s PreparedState) Checkpoint(ctx context.Context) (driver.CheckpointMutatio
 }
 
 type stagedState struct {
+	issued           []string
 	base             pluginapi.DurableState
 	key              string
 	value            json.RawMessage
@@ -121,6 +131,13 @@ func (s *stagedState) Revision(ctx context.Context, key string) (pluginapi.Revis
 	}
 	return s.base.Revision(ctx, key)
 }
+func (s *stagedState) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (pluginapi.Revision, error) {
+	rev, err := s.Put(ctx, key, value, expect)
+	if err == nil {
+		s.issued = append(s.issued, ids...)
+	}
+	return rev, err
+}
 func (s *stagedState) Put(ctx context.Context, key string, value any, expect pluginapi.Revision) (pluginapi.Revision, error) {
 	current, err := s.Revision(ctx, key)
 	if err != nil {
@@ -163,7 +180,7 @@ func (s *stagedState) prepared() PreparedState {
 		copy := *s.head
 		head = &copy
 	}
-	return PreparedState{state: s.base, key: s.key, value: append(json.RawMessage(nil), s.value...), expect: s.expect, head: head}
+	return PreparedState{issued: append([]string(nil), s.issued...), state: s.base, key: s.key, value: append(json.RawMessage(nil), s.value...), expect: s.expect, head: head}
 }
 
 // PrepareSourceOperations applies ordered active operations to a detached

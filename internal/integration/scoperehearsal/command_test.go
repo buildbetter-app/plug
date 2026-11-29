@@ -1040,6 +1040,21 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 		t.Fatalf("invoke: %s %v", result.JSON, err)
 	}
 	id := created.Items[0].ID
+	issued, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issued.Head == meta.Head {
+		t.Fatal("workflow creation did not publish its spelling")
+	}
+	again, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, strings.Repeat("a", 32))
+	if err != nil || !bytes.Equal(again.JSON, result.JSON) {
+		t.Fatalf("invoke retry: %s %v", again.JSON, err)
+	}
+	retryHead, err := store.Meta(ctx)
+	if err != nil || retryHead.Head != issued.Head {
+		t.Fatalf("retry advanced graph head: %v %v", retryHead.Head, err)
+	}
 	ref := model.RefByID(id, model.Natural64(0))
 	verifyProviderOnly := func() {
 		t.Helper()
@@ -1049,8 +1064,8 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 		}
 		defer r.Close()
 		claim, err := r.(driver.NameRegistryReader).NameReservation(ctx, id)
-		if err != nil || claim.Kind != driver.NameFree {
-			t.Fatalf("provider ID became an ordinary reservation: %+v %v", claim, err)
+		if err != nil || claim.Kind != driver.NameID || claim.Native || claim.ID != id || claim.ProviderSeal == "" {
+			t.Fatalf("provider ID lacks its permanent reservation: %+v %v", claim, err)
 		}
 		rows, err := r.Get(ctx, []model.Ref{ref})
 		if err != nil || len(rows) != 0 {
@@ -1087,6 +1102,8 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	_, err = client.Call(foreignCtx, "bead.get", typed, "")
 	requireWireCode(err, "forbidden")
 	_, err = client.Call(ownerCtx, "node.resolve", map[string]any{"value": id, "asOf": map[string]any{"revision": meta.Head}}, "")
+	requireWireCode(err, "not_found")
+	_, err = client.Call(ownerCtx, "node.resolve", map[string]any{"value": id, "asOf": map[string]any{"revision": issued.Head}}, "")
 	requireWireCode(err, "unsupported")
 	if _, err = domain.ResolveNodeReference(ctx, owner, model.NodeRefBySlug(id), nil); err == nil {
 		t.Fatal("provider ID accepted as a slug")
@@ -1116,6 +1133,184 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	_, err = client.Call(ownerCtx, "bead.get", typed, "")
 	requireWireCode(err, "not_found")
 	verifyProviderOnly()
+	provider.WithClock(func() time.Time { return time.Now().Add(2 * driver.IdempotencyWindow) })
+	_, err = client.Call(ownerCtx, "bead.close", closeParams, closeKey)
+	requireWireCode(err, "not_found")
+	verifyProviderOnly()
+	checkProviderCollision(ctx, t, store, lease, id, false)
+	checkProviderCollision(ctx, t, store, lease, "workflow:item/"+strings.Repeat("e", 32), true)
+	for _, mode := range []string{"head", "full"} {
+		raw, _, err := restore.Dump(ctx, store, mode)
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("%s provider identity dump: %v", mode, err)
+		}
+		for _, fault := range []string{"omit provider spelling", "omit provider allocation", "alter provider generation"} {
+			out, _, err := restore.Dump(ctx, identityDumpFault{store, fault}, mode)
+			if err == nil || out != nil {
+				t.Fatalf("%s accepted %s", mode, fault)
+			}
+		}
+	}
+	reopened := openSQLite(t, path)
+	defer reopened.Close()
+	r, err := service.ReadAsOf(ctx, reopened, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	c, err := r.(driver.NameRegistryReader).NameReservation(ctx, id)
+	if err != nil || c.Kind != driver.NameID || c.Native || c.ProviderSeal == "" {
+		t.Fatalf("reopened provider spelling: %+v %v", c, err)
+	}
+}
+
+// Exercise the raw storage publication port too. A real but unrelated
+// checkpoint and a well-formed fresh ID must never authorize each other.
+func checkProviderCollision(ctx context.Context, t *testing.T, store driver.Store, lease driver.ActiveLease, id string, fresh bool) {
+	t.Helper()
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpstore := store.(driver.CheckpointStore)
+	ns := driver.SourcePlaneWorkflowNamespaceV1
+	before, err := cpstore.LoadCheckpoint(ctx, ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := driver.CheckpointMutation{Key: ns, Expected: before.Generation, Payload: before.Payload, ProviderIDs: []string{id}}
+	tx, err := store.Write(ctx, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	keys := driver.ProviderIdentityLocks(m.ProviderIDs)
+	locks := make(driver.LockSet, len(keys))
+	for i, k := range keys {
+		locks[i] = driver.LockRequest{Key: k, Mode: driver.LockUpdate}
+	}
+	if _, err := tx.Lock(ctx, locks); err != nil {
+		t.Fatal(err)
+	}
+	at, err := tx.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.(driver.CheckpointWriteTx).StageCheckpoint(ctx, m.Key, m.Expected, m.Payload); err != nil {
+		t.Fatal(err)
+	}
+	witness, err := driver.StageProviderIdentities(ctx, tx, m, at)
+	if fresh {
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = tx.Commit(ctx, driver.ChangesetHeader{Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"}, Incarnation: meta.Incarnation, LockKeys: keys, ProviderAllocation: witness})
+	}
+	if !errors.Is(err, driver.ErrConflict) {
+		t.Fatalf("invalid allocation for %s accepted or wrong refusal: %v", id, err)
+	}
+	tx.Rollback(ctx)
+	after, err := cpstore.LoadCheckpoint(ctx, ns)
+	if err != nil || after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+		t.Fatalf("refused provider allocation changed checkpoint: %v", err)
+	}
+	head, err := store.Meta(ctx)
+	if err != nil || head.Head != meta.Head {
+		t.Fatalf("refused provider allocation changed head: %v", err)
+	}
+}
+
+func TestClosedWorkflowDemotionReservesItsTerminalIDWithTheOrdinaryDelete(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "demote-after-r", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	runtime := identityOntology(t, store)
+	writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
+	svc := service.New(store, lease, writer, service.WithOntology(runtime))
+	owner := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	meta := model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("b", 32)}
+	ordinary, err := svc.Create(ctx, owner, service.CreateRequest{Type: "team", Name: "Finished", Fields: map[string]any{}}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := ordinary.Results[0].Ref
+	cp, err := driver.RequireWorkflowCheckpointStore(store, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := pluginhost.NewWorkflowRuntimeState(cp, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflow.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(workflow.Alias, "default", head.Incarnation)
+	meta.IdempotencyKey = strings.Repeat("f", 32)
+	meta.Method = "x.workflow.run.demote"
+	req := workflow.DemoteRequest{Source: source, Project: meta.Project, Label: "done"}
+	publishCount := 0
+	demote := func() (workflow.DemoteResult, error) {
+		return provider.DemoteAtomic(ctx, owner, req, meta, func() (workflow.DemoteRequest, error) {
+			image := req
+			image.Title = "Finished"
+			image.Status = "closed"
+			return image, nil
+		}, func(_ workflow.DemoteResult, prepared workflow.PreparedState) error {
+			m, err := prepared.Checkpoint(ctx)
+			if err != nil {
+				return err
+			}
+			if len(m.ProviderIDs) != 1 {
+				t.Fatal("terminal demotion lost its new identity")
+			}
+			cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: source}}}}
+			_, err = writer.ApplyWorkflowMove(ctx, owner, cs, meta, m, nil)
+			publishCount++
+			return err
+		})
+	}
+	result, err := demote()
+	if err != nil || result.Item.Status != "closed" {
+		t.Fatalf("terminal demotion: %+v %v", result, err)
+	}
+	replay, err := demote()
+	if err != nil || replay.Item.ID != result.Item.ID || publishCount != 1 {
+		t.Fatalf("terminal demotion retry: %+v %v", replay, err)
+	}
+	r, err := service.ReadAsOf(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	claim, err := r.(driver.NameRegistryReader).NameReservation(ctx, result.Item.ID)
+	if err != nil || claim.Kind != driver.NameID || claim.Native || claim.ProviderSeal == "" {
+		t.Fatalf("terminal spelling: %+v %v", claim, err)
+	}
+	rows, err := r.Get(ctx, []model.Ref{source, model.RefByID(claim.ID, "0")})
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("ordinary/terminal images: %v %v", rows, err)
+	}
+	log, err := r.Changesets(ctx, &driver.Cursor{Incarnation: head.Incarnation, Revision: head.Head}, 1)
+	if err != nil || len(log) != 1 || log[0].Revision != claim.From || log[0].ProviderAllocation == nil || log[0].ProviderAllocation.Seal() != claim.ProviderSeal || len(log[0].Changes) != 1 || log[0].Changes[0].Op != model.OpDelete {
+		t.Fatalf("joint changeset: %+v %v", log, err)
+	}
+	for _, mode := range []string{"head", "full"} {
+		if _, _, err := restore.Dump(ctx, store, mode); err != nil {
+			t.Fatal(mode, err)
+		}
+	}
 }
 
 // Seed the provider's terminal null through its real SQLite checkpoint owner.
@@ -1466,6 +1661,9 @@ func (r identityDumpReader) DerivedRows(ctx context.Context, table driver.Derive
 			if err != nil {
 				return nil, err
 			}
+			if claim.ProviderSeal != "" && r.fault == "omit provider spelling" {
+				continue
+			}
 			if claim.Kind == driver.NameSlug && !claim.Retired.IsZero() {
 				switch {
 				case r.fault == "omit retired studio" && name == "studio", r.fault == "omit cleared studio-south" && name == "studio-south", r.fault == "omit deleted studio-final" && name == "studio-final":
@@ -1510,6 +1708,16 @@ func (r identityDumpReader) Changesets(ctx context.Context, c *driver.Cursor, li
 		for i, cs := range log {
 			if r.fault == "cutover receipt" && cs.Kind == model.ChangesetMigration {
 				log[i].Chain = []string{"incorrect"}
+			}
+			if cs.ProviderAllocation != nil {
+				if r.fault == "omit provider allocation" {
+					log[i].ProviderAllocation = nil
+				}
+				if r.fault == "alter provider generation" {
+					copy := *cs.ProviderAllocation
+					copy.Generation = model.Natural64(982)
+					log[i].ProviderAllocation = &copy
+				}
 			}
 			if r.fault == "missing decision" && len(cs.Allocations) > 0 {
 				log[i].Allocations = nil

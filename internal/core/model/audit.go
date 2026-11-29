@@ -253,6 +253,14 @@ func cloneAuditStrings(v []string) []string {
 // ValidateEvents checks the complete ordered plan without consulting live
 // graph or ontology state. Only the trusted Writer can establish those facts.
 func (c Changeset) ValidateEvents() error {
+	if a := c.ProviderAllocation; a != nil {
+		if c.Kind != ChangesetWrite {
+			return fmt.Errorf("invalid changeset kind for provider allocation")
+		}
+		if err := a.Validate(); err != nil {
+			return err
+		}
+	}
 	if len(c.Allocations) > 0 && c.Kind != ChangesetWrite && c.Kind != ChangesetRevert {
 		return fmt.Errorf("only ordinary node writes may allocate identities")
 	}

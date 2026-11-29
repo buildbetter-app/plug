@@ -45,11 +45,15 @@ type CheckpointExpectation struct {
 // CheckpointMutation is prepared by a trusted host namespace adapter. It is
 // data only: plugins never receive the transaction that publishes it.
 type CheckpointMutation struct {
-	StoreID     StoreID
-	Incarnation string
-	Key         string
-	Expected    uint64
-	Payload     []byte
+	// AllocationHead fences the verified cutover (including absence). ProviderIDs
+	// is populated only on its marked side.
+	AllocationHead *CoreSnapshotExpectation
+	ProviderIDs    []string
+	StoreID        StoreID
+	Incarnation    string
+	Key            string
+	Expected       uint64
+	Payload        []byte
 }
 
 // CheckpointWriteTx publishes an unversioned checkpoint CAS in the same

@@ -8,6 +8,7 @@ import (
 	"io"
 	"sort"
 
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
 )
@@ -120,6 +121,7 @@ func (d *durableStateAccess) List(ctx context.Context, prefix string, limit int)
 // checkpoint CAS, so concurrent runtimes either publish a complete namespace
 // or receive a typed conflict.
 type durableAccess struct {
+	identities *scopemigration.IdentityVerifier
 	store      driver.CheckpointStore
 	lease      driver.ActiveLease
 	key        string
@@ -151,7 +153,11 @@ func newDurableAccessWithPersistence(store driver.CheckpointStore, lease driver.
 	if capability, ok := store.(driver.PersistentCheckpointStore); ok {
 		persistent = capability.Persistent()
 	}
-	return &durableAccess{store: store, lease: lease, key: "plugin/" + alias + "/" + instance + "/durable", persistent: persistent}
+	var verifier *scopemigration.IdentityVerifier
+	if graph, ok := store.(scopemigration.IdentityStore); ok {
+		verifier = scopemigration.NewIdentityVerifier(graph)
+	}
+	return &durableAccess{identities: verifier, store: store, lease: lease, key: "plugin/" + alias + "/" + instance + "/durable", persistent: persistent}
 }
 
 // NewDurableState exposes the plugin-scoped capability to a trusted

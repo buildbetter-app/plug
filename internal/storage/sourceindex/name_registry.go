@@ -104,7 +104,7 @@ func (d Dialect) NameReservation(ctx context.Context, sqlTx SQL, meta driver.Met
 	return c, err
 }
 
-func (d Dialect) ValidateNamePublication(ctx context.Context, db SQL, meta driver.Meta, h driver.ChangesetHeader, revision model.Revision, records map[string]*driver.Record, allocated map[string]bool, derived map[string]driver.LockState) error {
+func (d Dialect) ValidateNamePublication(ctx context.Context, db SQL, meta driver.Meta, h driver.ChangesetHeader, revision model.Revision, records map[string]*driver.Record, allocated map[string]bool, derived map[string]driver.LockState, checkpoints map[string]driver.Checkpoint) error {
 	at, err := meta.Head.Uint64()
 	if err != nil {
 		return err
@@ -140,5 +140,5 @@ func (d Dialect) ValidateNamePublication(ctx context.Context, db SQL, meta drive
 		err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+d.table("records")+" WHERE "+where+")", b.args...).Scan(&yes)
 		return yes, err
 	}
-	return driver.ValidateNamePublication(h, revision, records, allocated, derived, installed, previous, live)
+	return driver.ValidateNamePublication(h, revision, records, allocated, derived, checkpoints, installed, previous, live)
 }

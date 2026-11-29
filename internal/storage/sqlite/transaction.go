@@ -530,7 +530,7 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		if when.IsZero() {
 			when = t.store.now().UTC()
 		}
-		entry := model.Changeset{Revision: revision, Branch: model.Natural64(0), Incarnation: h.Incarnation, Kind: h.Kind, Time: when, Principal: h.Principal, Chain: h.Chain, IdempotencyKey: h.IdempotencyKey, Allocations: h.Allocations, Mutators: h.Mutators, Changes: h.Changes, Events: model.CloneEventDescriptors(h.Events)}
+		entry := model.Changeset{Revision: revision, Branch: model.Natural64(0), Incarnation: h.Incarnation, Kind: h.Kind, Time: when, Principal: h.Principal, Chain: h.Chain, IdempotencyKey: h.IdempotencyKey, ProviderAllocation: h.ProviderAllocation, Allocations: h.Allocations, Mutators: h.Mutators, Changes: h.Changes, Events: model.CloneEventDescriptors(h.Events)}
 		// Validate the complete plan against the actual changes and allocated
 		// revision before preparing any graph, log, or receipt publication. Nil
 		// retains the legacy history discriminator; an empty plan is invalid.
@@ -548,7 +548,7 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		if err = json.Unmarshal(data, &result); err != nil {
 			return err
 		}
-		if err := sourceindex.SQLite.ValidateNamePublication(ctx, c, meta, h, revision, t.records, t.allocated, t.derived); err != nil {
+		if err := sourceindex.SQLite.ValidateNamePublication(ctx, c, meta, h, revision, t.records, t.allocated, t.derived, t.checkpointWrites); err != nil {
 			return err
 		}
 		sourcePlan, err := t.prepareSourcePublication(ctx, c, meta, revision)

@@ -155,30 +155,7 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 	missing := failure("not_found", "node was not found")
 	write, _ := ctx.Value(nodeWriteMethodKey{}).(nodeWriteMethod)
 	ref := model.RefByID(claim.ID, model.Natural64(0))
-	if claim.Kind == driver.NameFree {
-		// Ephemeral items created after migration live only in the workflow
-		// checkpoint. Its exact item ID grammar cannot be a slug or a minted
-		// ordinary ID. An absent registry entry alone never proves existence.
-		ref = model.RefByID(name, model.Natural64(0))
-		if want == driver.NameSlug || !workflowRef(ref) || validateWorkflowRef(ref) != nil {
-			return model.Ref{}, missing
-		}
-		if historical {
-			// A name reserved only later has no identity in this content
-			// snapshot. Do not replace a historical miss with a current owner.
-			currentNames, ok := current.(driver.NameRegistryReader)
-			if !ok {
-				return model.Ref{}, failure(model.CodeUnsupported, "node registry is unavailable")
-			}
-			lifetime, err := currentNames.NameReservation(ctx, name)
-			if err != nil {
-				return model.Ref{}, mapped(err)
-			}
-			if lifetime.Kind != driver.NameFree {
-				return model.Ref{}, missing
-			}
-		}
-	} else if want != driver.NameFree && claim.Kind != want {
+	if claim.Kind == driver.NameFree || want != driver.NameFree && claim.Kind != want {
 		return model.Ref{}, missing
 	}
 	if write.name != "" && want == driver.NameFree && claim.Kind != driver.NameSlug {
@@ -232,7 +209,7 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 		}
 		return ref, nil
 	}
-	if claim.Kind == driver.NameFree || len(records) != 1 || records[0].Kind != "bead" || !sameResolvedRef(records[0].Ref, ref) {
+	if len(records) != 1 || records[0].Kind != "bead" || !sameResolvedRef(records[0].Ref, ref) {
 		return model.Ref{}, missing
 	}
 	return ref, nil

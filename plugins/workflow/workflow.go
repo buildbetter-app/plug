@@ -1051,6 +1051,17 @@ func (p *Provider) save(ctx context.Context, value persisted, revision pluginapi
 	return err
 }
 
+// Host-backed providers join identity publication to the same checkpoint CAS.
+func (p *Provider) saveIssued(ctx context.Context, value persisted, revision pluginapi.Revision, ids []string) error {
+	if store, ok := p.state.(interface {
+		PutWorkflowItems(context.Context, string, any, pluginapi.Revision, []string) (pluginapi.Revision, error)
+	}); ok {
+		_, err := store.PutWorkflowItems(ctx, stateKey, value, revision, ids)
+		return err
+	}
+	return p.save(ctx, value, revision)
+}
+
 func (p *Provider) saveWithResolver(ctx context.Context, value persisted, revision pluginapi.Revision, resolver BlockerResolver) error {
 	if resolver == nil {
 		return p.save(ctx, value, revision)
@@ -1344,7 +1355,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 		return InvokeResult{}, err
 	}
 	p.appendAudit(&value, "workflow.run.created", receipt)
-	if err := p.mapSaveError(p.save(ctx, value, revision)); err != nil {
+	if err := p.mapSaveError(p.saveIssued(ctx, value, revision, run.ItemIDs)); err != nil {
 		return InvokeResult{}, err
 	}
 	return result, nil
@@ -2547,7 +2558,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		return DemoteResult{}, err
 	}
 	p.appendAudit(&value, "workflow.demote", receipt)
-	if err := p.mapSaveError(p.save(ctx, value, revision)); err != nil {
+	if err := p.mapSaveError(p.saveIssued(ctx, value, revision, run.ItemIDs)); err != nil {
 		return DemoteResult{}, err
 	}
 	return result, nil

@@ -422,7 +422,13 @@ Some retained provider IDs contain a slash, for example
 `workflow:item/<hex>`. Their exact scalar spelling resolves over RPC and the
 CLI when the current provider generation confirms membership and the caller
 has access. The flat URI has no spelling for a slash-bearing ID. A provider
-without historical records refuses a revision-pinned lookup.
+without historical records refuses a revision-pinned lookup. After the migration,
+creating a workflow item publishes its checkpoint and permanent spelling in
+one transaction. This includes demoting a completed ordinary node, even when
+the new item is already retired at publication. The allocation changeset
+records the checkpoint namespace, generation, payload hash and hash of the
+sorted new IDs. Each spelling retains that commitment after the run and its
+private replay receipt expire.
 
 Every RPC command accepts either an ID or a slug through the canonical
 reference union `{ "id": "..." }` or `{ "slug": "..." }`. A scalar adapter uses
@@ -1000,6 +1006,11 @@ live server working until the migration boundary.
    refuses that image before publication, and the public full-history
    restore requires driver support for replaying versions and changesets.
    Check continued allocation and historical slug resolution after recovery.
+   Include an active workflow item and a completed item whose receipt has
+   expired. Verify that both IDs remain reserved and cannot be reissued,
+   that the active item resolves only for its owner, and that the completed
+   item has neither a live body nor an ordinary node. Verify the workflow
+   checkpoint generation and its allocation changesets after reopen.
 10. **Reverse retirement cleanup.** Remove dead reverse code and
     `rollback_window` configuration only after the exact-head dependency and
     caller census shows no supported path remains.

@@ -89,5 +89,5 @@ func (t *transaction) validateNamePublication(s *state, h driver.ChangesetHeader
 	}
 	previous := func(name string) (driver.NameReservation, error) { return nameReservation(s, head, name, nil, nil) }
 	live := func(key string) (bool, error) { _, ok := s.records[key]; return ok, nil }
-	return driver.ValidateNamePublication(h, revision, t.records, t.allocated, t.derived, installed, previous, live)
+	return driver.ValidateNamePublication(h, revision, t.records, t.allocated, t.derived, t.checkpointWrites, installed, previous, live)
 }

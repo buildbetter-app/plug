@@ -27,12 +27,13 @@ const (
 )
 
 type NameReservation struct {
-	Kind        NameKind       `json:"kind"`
-	ID          string         `json:"id"`
-	From        model.Revision `json:"from"`
-	Retired     model.Revision `json:"retired,omitempty"`
-	CurrentSlug string         `json:"currentSlug,omitempty"`
-	Native      bool           `json:"-"`
+	Kind         NameKind       `json:"kind"`
+	ID           string         `json:"id"`
+	From         model.Revision `json:"from"`
+	Retired      model.Revision `json:"retired,omitempty"`
+	CurrentSlug  string         `json:"currentSlug,omitempty"`
+	ProviderSeal string         `json:"providerSeal,omitempty"`
+	Native       bool           `json:"-"`
 }
 
 type NameRegistryReader interface {
@@ -93,7 +94,7 @@ func DecodeNameReservation(row DerivedRow) (string, NameReservation, error) {
 		return "", zero, fmt.Errorf("%w: invalid registry spelling", ErrUnsupported)
 	}
 	var c NameReservation
-	members := map[string]any{"kind": &c.Kind, "id": &c.ID, "from": &c.From, "retired": &c.Retired, "currentSlug": &c.CurrentSlug}
+	members := map[string]any{"kind": &c.Kind, "id": &c.ID, "from": &c.From, "retired": &c.Retired, "currentSlug": &c.CurrentSlug, "providerSeal": &c.ProviderSeal}
 	if err := model.DecodeLinkMembers(row.Value, members); err != nil {
 		return "", zero, err
 	}
@@ -116,6 +117,9 @@ func DecodeNameReservation(row DerivedRow) (string, NameReservation, error) {
 	from, err := c.From.Uint64()
 	if err != nil || c.From == "" || c.ID == "" {
 		return "", zero, fmt.Errorf("%w: invalid registry identity", ErrUnsupported)
+	}
+	if c.ProviderSeal != "" && (c.Kind != NameID || c.CurrentSlug != "" || len(c.ProviderSeal) != 64 || strings.Trim(c.ProviderSeal, "0123456789abcdef") != "") {
+		return "", zero, ErrUnsupported
 	}
 	switch c.Kind {
 	case NameID:
@@ -156,7 +160,7 @@ func VisibleName(spelling string, row *DerivedRow, nativeFrom *model.Revision, a
 		if err != nil {
 			return NameReservation{}, err
 		}
-		if key != spelling || c.Kind == NameSlug && nativeFrom != nil {
+		if key != spelling || (c.Kind == NameSlug || c.ProviderSeal != "") && nativeFrom != nil {
 			return NameReservation{}, fmt.Errorf("%w: conflicting name registry and record catalog", ErrConflict)
 		}
 		n, err := at.Uint64()
@@ -291,7 +295,7 @@ func isNameState(state LockState) bool {
 // ValidateNamePublication runs under the physical head fence. It checks the
 // staged result against the committed snapshot, including writes from legacy
 // allocators and callers that use the raw record/derived storage ports.
-func ValidateNamePublication(h ChangesetHeader, revision model.Revision, records map[string]*Record, allocated map[string]bool, derived map[string]LockState, installed func() (bool, error), previous func(string) (NameReservation, error), live func(string) (bool, error)) error {
+func ValidateNamePublication(h ChangesetHeader, revision model.Revision, records map[string]*Record, allocated map[string]bool, derived map[string]LockState, checkpoints map[string]Checkpoint, installed func() (bool, error), previous func(string) (NameReservation, error), live func(string) (bool, error)) error {
 	changes := map[string]NameReservation{}
 	for _, state := range derived {
 		if !isNameState(state) {
@@ -306,7 +310,21 @@ func ValidateNamePublication(h ChangesetHeader, revision model.Revision, records
 		}
 		changes[spelling] = c
 	}
-	if len(changes) == 0 {
+	var issued []string
+	if a := h.ProviderAllocation; a != nil {
+		cp, ok := checkpoints[a.Namespace]
+		if !ok || a.Validate() != nil || h.Kind != model.ChangesetWrite || model.Natural64(cp.Generation) != a.Generation || model.CanonicalDigest(cp.Payload) != a.CheckpointDigest {
+			return fmt.Errorf("%w: provider allocation lacks its exact staged checkpoint", ErrConflict)
+		}
+		active, err := installed()
+		if err != nil {
+			return err
+		}
+		if !active {
+			return ErrConflict
+		}
+	}
+	if len(changes) == 0 && h.ProviderAllocation == nil {
 		if len(records)+len(allocated) == 0 {
 			return nil
 		}
@@ -340,6 +358,20 @@ func ValidateNamePublication(h ChangesetHeader, revision model.Revision, records
 		old, err := before(name)
 		if err != nil {
 			return err
+		}
+		if old.ProviderSeal != "" || c.ProviderSeal != "" {
+			if old.Kind != NameFree || c.Kind != NameID || c.From != revision || h.ProviderAllocation == nil || c.ProviderSeal != h.ProviderAllocation.Seal() {
+				return conflict(name)
+			}
+			ref := model.RefByID(name, model.Natural64(0))
+			k, _ := EncodeLockKey(LockKey{Kind: LockRecord, Ref: &ref})
+			_, physical := records[k]
+			_, ordinary := h.Allocations[name]
+			if physical || ordinary || allocated[k] {
+				return conflict(name)
+			}
+			issued = append(issued, name)
+			continue
 		}
 		from, _ := c.From.Compare(revision)
 		end, _ := c.Retired.Compare(revision)
@@ -391,6 +423,12 @@ func ValidateNamePublication(h ChangesetHeader, revision model.Revision, records
 					}
 				}
 			}
+		}
+	}
+	if a := h.ProviderAllocation; a != nil {
+		digest, err := model.ProviderIDsDigest(issued)
+		if err != nil || len(issued) != a.Count || digest != a.IDsDigest || !workflowCheckpointIssued(checkpoints[a.Namespace], issued) {
+			return fmt.Errorf("%w: provider allocation differs from permanent names", ErrConflict)
 		}
 	}
 	creates := map[string]bool{}
@@ -459,4 +497,109 @@ func ValidateNamePublication(h ChangesetHeader, revision model.Revision, records
 		}
 	}
 	return nil
+}
+
+// ProviderIdentityLocks covers both physical and permanent spelling ownership.
+func ProviderIdentityLocks(ids []string) []LockKey {
+	var keys []LockKey
+	for _, id := range ids {
+		keys = append(keys, NodeIdentityLocks(id, "", "")...)
+	}
+	slices.SortFunc(keys, func(a, b LockKey) int {
+		x, _ := EncodeLockKey(a)
+		y, _ := EncodeLockKey(b)
+		return strings.Compare(x, y)
+	})
+	return keys
+}
+
+// StageProviderIdentities runs after all spelling locks and Head are held. It
+// never stages an ordinary node, even if the item retired within this request.
+func StageProviderIdentities(ctx context.Context, tx WriteTx, m CheckpointMutation, head model.Revision) (*model.ProviderAllocation, error) {
+	if len(m.ProviderIDs) == 0 {
+		return nil, nil
+	}
+	digest, err := model.ProviderIDsDigest(m.ProviderIDs)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrConflict, err)
+	}
+	n, err := head.Uint64()
+	if err != nil || n == ^uint64(0) || m.Expected == ^uint64(0) {
+		return nil, ErrUnsupported
+	}
+	a := &model.ProviderAllocation{Namespace: m.Key, Generation: model.Natural64(m.Expected + 1), CheckpointDigest: model.CanonicalDigest(m.Payload), IDsDigest: digest, Count: len(m.ProviderIDs)}
+	r, ok := tx.(NameRegistryReader)
+	if !ok {
+		return nil, ErrUnsupported
+	}
+	seal := a.Seal()
+	var facts []NameFact
+	for _, id := range slices.Sorted(slices.Values(m.ProviderIDs)) {
+		prior, err := r.NameReservation(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if prior.Kind != NameFree {
+			return nil, fmt.Errorf("%w: provider spelling already reserved", ErrConflict)
+		}
+		facts = append(facts, NameFact{Spelling: id, Claim: NameReservation{Kind: NameID, ID: id, From: model.Natural64(n + 1), ProviderSeal: seal}})
+	}
+	return a, StageNameFacts(ctx, tx, facts)
+}
+
+// Validate the issuing run or an immediately terminal demotion against the
+// final staged bytes. A hash of arbitrary checkpoint bytes cannot issue IDs.
+func workflowCheckpointIssued(cp Checkpoint, ids []string) bool {
+	type run struct {
+		ID      string
+		ItemIDs []string
+	}
+	type item struct{ ID, RunID string }
+	type receipt struct {
+		Method, RunID, ItemID string
+		Terminal              bool
+		Result                struct{ Item item }
+	}
+	var envelope struct {
+		Values map[string]struct {
+			Revision uint64
+			Value    struct {
+				Runs     map[string]run
+				Items    map[string]item
+				Receipts map[string]receipt
+			}
+		}
+	}
+	if json.Unmarshal(cp.Payload, &envelope) != nil {
+		return false
+	}
+	state := envelope.Values["workflow/state"]
+	if state.Revision == 0 {
+		return false
+	}
+	live := state.Value.Items[ids[0]]
+	if live.ID == ids[0] && live.RunID != "" {
+		r := state.Value.Runs[live.RunID]
+		if r.ID != live.RunID || !slices.Equal(slices.Sorted(slices.Values(r.ItemIDs)), slices.Sorted(slices.Values(ids))) {
+			return false
+		}
+		for _, id := range ids {
+			i := state.Value.Items[id]
+			if i.ID != id || i.RunID != r.ID {
+				return false
+			}
+		}
+		return true
+	}
+	if len(ids) != 1 {
+		return false
+	}
+	for _, r := range state.Value.Receipts {
+		_, hasRun := state.Value.Runs[r.RunID]
+		_, hasItem := state.Value.Items[ids[0]]
+		if !hasRun && !hasItem && r.Terminal && r.Method == "x.workflow.run.demote" && r.ItemID == ids[0] && r.RunID != "" && r.Result.Item.ID == ids[0] && r.Result.Item.RunID == r.RunID {
+			return true
+		}
+	}
+	return false
 }

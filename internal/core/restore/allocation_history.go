@@ -14,11 +14,13 @@ import (
 // Full history links minted identities (including a create+delete in one
 // changeset) to the permanent ID row and a retained allocator high-water mark.
 type allocationHistory struct {
-	marker   uint64
-	names    map[string]driver.NameReservation
-	counters map[string]uint64
-	minted   map[string]bool
-	high     map[string]uint64
+	providers   map[model.Revision][]string
+	generations map[string]uint64
+	marker      uint64
+	names       map[string]driver.NameReservation
+	counters    map[string]uint64
+	minted      map[string]bool
+	high        map[string]uint64
 }
 
 func readAllocationHistory(a *dumpformat.Archive) (*allocationHistory, error) {
@@ -73,11 +75,14 @@ func readAllocationHistory(a *dumpformat.Archive) (*allocationHistory, error) {
 }
 
 func (a *allocationHistory) check(cs model.Changeset, revision uint64) error {
-	if len(cs.Allocations) > 0 && (a == nil || revision <= a.marker) {
+	if (len(cs.Allocations) > 0 || cs.ProviderAllocation != nil) && (a == nil || revision <= a.marker) {
 		return fmt.Errorf("allocation precedes identity migration")
 	}
 	if a == nil {
 		return nil
+	}
+	if err := a.checkProvider(cs, revision); err != nil {
+		return err
 	}
 	next := map[string]uint64{}
 	for id, d := range cs.Allocations {
@@ -85,7 +90,7 @@ func (a *allocationHistory) check(cs model.Changeset, revision uint64) error {
 			return err
 		}
 		row := a.names[id]
-		if a.minted[id] || row.Kind != driver.NameID || row.From != cs.Revision {
+		if a.minted[id] || row.ProviderSeal != "" || row.Kind != driver.NameID || row.From != cs.Revision {
 			return fmt.Errorf("allocation differs from permanent name reservation")
 		}
 		a.minted[id] = true
@@ -123,6 +128,38 @@ func (a *allocationHistory) complete() error {
 		if name.Kind == driver.NameID && n > a.marker && !a.minted[id] {
 			return fmt.Errorf("node identity missing its recorded allocation")
 		}
+	}
+	return nil
+}
+
+func (a *allocationHistory) checkProvider(cs model.Changeset, revision uint64) error {
+	ids := a.providers[cs.Revision]
+	w := cs.ProviderAllocation
+	if w == nil && len(ids) == 0 {
+		return nil
+	}
+	if w == nil || revision <= a.marker || cs.Kind != model.ChangesetWrite || w.Validate() != nil {
+		return fmt.Errorf("missing or invalid provider identity publication")
+	}
+	digest, err := model.ProviderIDsDigest(ids)
+	if err != nil || w.Count != len(ids) || w.IDsDigest != digest {
+		return fmt.Errorf("provider allocation differs from its permanent spelling set")
+	}
+	if a.generations == nil {
+		a.generations = map[string]uint64{}
+	}
+	generation, _ := w.Generation.Uint64()
+	if generation <= a.generations[w.Namespace] {
+		return fmt.Errorf("nonadvancing provider checkpoint generation")
+	}
+	a.generations[w.Namespace] = generation
+	seal := w.Seal()
+	for _, id := range ids {
+		row := a.names[id]
+		if row.ProviderSeal != seal || row.From != cs.Revision || row.Kind != driver.NameID || a.minted[id] {
+			return fmt.Errorf("provider checkpoint differs from its permanent spelling reservation")
+		}
+		a.minted[id] = true
 	}
 	return nil
 }
