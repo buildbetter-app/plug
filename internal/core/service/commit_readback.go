@@ -97,6 +97,12 @@ func (s *Service) projectCommitResult(ctx context.Context, by model.PrincipalRef
 		if memoryWrite || !canReadNode(ref) {
 			return model.OpResult{}, false, false
 		}
+		// Parent-counter identities retain the parent spelling in the
+		// canonical ID even on later updates whose receipt has no allocation
+		// decision. Keep that provenance behind the same parent read check.
+		if parent, ok := parentCounterID(ref.ID); ok && !canReadNode(model.RefByID(parent, "0")) {
+			return model.OpResult{}, false, false
+		}
 		if d := result.PrefixDecision; d != nil && d.Parent != "" && !canReadNode(model.RefByID(d.Parent, "0")) {
 			// A parent-counter ID embeds the parent even without the decision.
 			return model.OpResult{}, false, false
@@ -109,6 +115,19 @@ func (s *Service) projectCommitResult(ctx context.Context, by model.PrincipalRef
 		return model.OpResult{}, false, false
 	}
 	return result, true, true
+}
+
+func parentCounterID(id string) (string, bool) {
+	parent, counter, ok := strings.Cut(id, ".")
+	if !ok || parent == "" || counter == "" {
+		return "", false
+	}
+	for _, r := range counter {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return parent, true
 }
 
 func (s *Service) readCommitMemory(ctx context.Context, by model.PrincipalRef, current driver.Reader, row driver.Record, result model.OpResult) bool {

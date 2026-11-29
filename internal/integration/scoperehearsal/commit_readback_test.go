@@ -367,6 +367,7 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 		{Ref: ref(parent + ".1"), Revision: commit.Revision, PrefixDecision: &model.PrefixDecision{
 			Source: "parent-counter", ResolverID: "parent-counter", Counter: "1", Parent: parent, PolicyDigest: strings.Repeat("a", 64),
 		}},
+		{Ref: ref(parent + ".1"), Revision: commit.Revision},
 	}, Warnings: []model.Warning{{Code: "post_subscriber_failed", Message: "private payload", Details: map[string]any{"id": hidden}}},
 		Violations: []model.Violation{{Guard: hidden, Message: "private payload"}}}
 	reg, err := rpc.NewRegistry()
@@ -385,7 +386,7 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	}
 	req := []byte(`{"jsonrpc":"2.0","id":1,"method":"ontology.apply","params":{"planDigest":"synthetic","expect":[],"humanPresence":{"mode":"presence_check","challenge":"","proof":""},"_meta":{"idempotencyKey":"12345678123456781234567812345678"}}}`)
 	positive, got := decode(s.Dispatch(caller, req), false)
-	if len(got.Results) != 2 || got.Results[1].PrefixDecision == nil || len(got.Warnings) != 1 || got.Warnings[0].Details != nil || len(got.Violations) != 0 || bytes.Contains(positive, []byte("private payload")) {
+	if len(got.Results) != 3 || got.Results[1].PrefixDecision == nil || len(got.Warnings) != 1 || got.Warnings[0].Details != nil || len(got.Violations) != 0 || bytes.Contains(positive, []byte("private payload")) {
 		t.Fatalf("expected visible endpoint results with safe diagnostics: %s", positive)
 	}
 	denied = map[string]bool{parent: true, "scope-now": true}
