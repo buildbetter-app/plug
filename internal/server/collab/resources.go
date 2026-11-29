@@ -24,6 +24,27 @@ func (m *Manager) capability(by model.PrincipalRef) error {
 	return nil
 }
 
+// PresenceDeliveryRecheck tells watch whether a queued fingerprint depends on
+// mutable node grants. It is consulted again at delivery on the session lifetime.
+func (m *Manager) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
+	if source, ok := m.config.Service.(interface {
+		NodeReferencesEnabled(context.Context) (bool, error)
+	}); ok {
+		return source.NodeReferencesEnabled(ctx)
+	}
+	return false, nil
+}
+
+func (m *Manager) checkProject(ctx context.Context, by model.PrincipalRef, project string, ref model.Ref) (string, error) {
+	policy, ok := m.config.Service.(interface {
+		CheckPresenceProject(context.Context, model.PrincipalRef, string, model.Ref) (string, error)
+	})
+	if !ok {
+		return "", failure("authz_unavailable", "current presence membership policy is unavailable")
+	}
+	return policy.CheckPresenceProject(ctx, by, project, ref)
+}
+
 func resourceID(resource string) (string, error) {
 	id, found := strings.CutPrefix(resource, "bead/")
 	if !found || id == "" || len(resource) > MaxResourceBytes {
@@ -39,11 +60,12 @@ func isAbsent(err error) bool {
 
 // read returns no resource on denial/absence. Arbitrary service/policy errors
 // refuse the entire response instead of manufacturing an empty/allowed result.
-func (m *Manager) read(ctx context.Context, by model.PrincipalRef, resource string) (service.GetResult, bool, error) {
+func (m *Manager) read(ctx context.Context, caller Caller, project, resource string) (service.GetResult, bool, error) {
 	id, err := resourceID(resource)
 	if err != nil {
 		return service.GetResult{}, false, err
 	}
+	by := caller.Principal
 	if err := m.capability(by); err != nil {
 		return service.GetResult{}, false, err
 	}
@@ -52,7 +74,21 @@ func (m *Manager) read(ctx context.Context, by model.PrincipalRef, resource stri
 	if err != nil {
 		return service.GetResult{}, false, err
 	}
-	v, err := m.config.Service.Get(ctx, p, service.GetRequest{ID: model.RefByID(id, model.Natural64(0))})
+	req := service.GetRequest{ID: model.RefByID(id, model.Natural64(0))}
+	marked, err := m.PresenceDeliveryRecheck(ctx)
+	if err != nil {
+		return service.GetResult{}, false, err
+	}
+	if marked {
+		req.Project, req.Agent = project, caller.Agent
+		ctx = service.WithNodeReferenceCaller(ctx, project, caller.Agent)
+	}
+	v, err := m.config.Service.Get(ctx, p, req)
+	if err == nil && marked && v.Bead.ID == id {
+		// This project exists only in the collaboration policy's read image.
+		// Membership is proven even for providers that return a partition name.
+		v.Bead.Project, err = m.checkProject(ctx, by, project, req.ID)
+	}
 	if ctx.Err() != nil {
 		return service.GetResult{}, false, failure("busy", "request was canceled")
 	}

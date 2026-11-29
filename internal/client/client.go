@@ -70,6 +70,16 @@ type Result struct {
 }
 
 func (c *Client) Call(ctx context.Context, method string, params map[string]any, key string) (Result, error) {
+	return c.call(ctx, method, params, key, true)
+}
+
+// ServerHello discovers the server's configured default without supplying a
+// client-local project. This request works with both public catalog versions.
+func (c *Client) ServerHello(ctx context.Context) (Result, error) {
+	return c.call(ctx, "server.hello", nil, "", false)
+}
+
+func (c *Client) call(ctx context.Context, method string, params map[string]any, key string, includeMeta bool) (Result, error) {
 	var result Result
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -111,7 +121,9 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any,
 	for k, v := range params {
 		copy[k] = v
 	}
-	copy["_meta"] = wire.Meta{Project: c.project, Scope: c.scope, Agent: c.agent, IdempotencyKey: key}
+	if includeMeta {
+		copy["_meta"] = wire.Meta{Project: c.project, Scope: c.scope, Agent: c.agent, IdempotencyKey: key}
+	}
 	paramsJSON, err := json.Marshal(copy)
 	if err != nil {
 		return result, err

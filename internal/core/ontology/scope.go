@@ -268,6 +268,19 @@ func (s Snapshot) RequiresScopeCoverage() bool {
 	return false
 }
 
+// ScopeTypesForNode returns the declared selector keys for a node type.
+// A scope's selector key can differ from its node type.
+func (e Effective) ScopeTypesForNode(nodeType string) []string {
+	var names []string
+	for key, scope := range e.document.ScopeTypes {
+		if !scope.Archived && scope.NodeType == nodeType {
+			names = append(names, key)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 func (e Effective) ScopeType(name string) (ScopeType, bool) {
 	scope, ok := e.document.ScopeTypes[name]
 	scope.Active.StatusCategories = slices.Clone(scope.Active.StatusCategories)

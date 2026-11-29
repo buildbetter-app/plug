@@ -26,8 +26,10 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
+	"github.com/buildbetter-app/plugs/internal/server/collab"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
+	"github.com/buildbetter-app/plugs/internal/server/watch"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -384,5 +386,189 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 			}
 			verify(replyHTTP.Body.Bytes(), historical, limited)
 		}
+	}
+}
+
+func TestLocalCLIMarkedLedgerRequiresConfiguredServer(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1)
+	local, err := cli.OpenLocal(ctx, cli.LocalConfig{Factory: cli.SQLiteFactory, Storage: cli.StorageConfig{Driver: "sqlite", DSN: path}})
+	var refusal *model.Error
+	if local != nil || !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "--server") {
+		t.Fatalf("local policy admission: %v, %v", local, err)
+	}
+	// The real CLI must refuse before it can dispatch a read and release its lease.
+	t.Setenv("PLUG_SERVER", "")
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(".plug", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".plug/config.yaml", []byte("driver: sqlite\ndsn: "+path+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diagnostic bytes.Buffer
+	if code := cli.Execute(ctx, []string{"--json", "get", "task-1"}, nil, &out, &diagnostic); code != 1 || out.Len() != 0 || !strings.Contains(diagnostic.String(), "--server") || strings.Contains(diagnostic.String(), "task-1") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out.Bytes(), diagnostic.Bytes())
+	}
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "after-local-policy-refusal", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	meta, err := store.Meta(ctx)
+	if err != nil || meta.Head != model.Natural64(proof.Commitment.Revision) {
+		t.Fatalf("local read advanced the ledger: %+v, %v", meta, err)
+	}
+}
+
+func TestMarkedPresenceUsesCurrentResourceAndScopeGrantsThroughDelivery(t *testing.T) {
+	ctx := t.Context()
+	by := model.PrincipalRef{Kind: "user", ID: "user:viewer"}
+	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		o := service.NewOntology(nil)
+		s := service.New(store, lease, pipeline.New(store, lease, pipeline.WithOntology(o)), service.WithOntology(o))
+		_, err := s.Claim(ctx, by, service.ClaimRequest{ID: model.RefByID("task-1", "0")}, model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("5", 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return 0, 1
+	})
+	keys := authnapikey.New(authnapikey.Config{})
+	token, err := keys.Issue(by, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revokeNode, revokeScope atomic.Bool
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	runtime, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current", DefaultScope: &scope, Authority: "plug.example.test",
+		AuthMode: "authenticated", Auth: authn.Config{Provider: keys},
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if caller.Kind != by.Kind || caller.ID != by.ID || ref.ID == "task-1" && revokeNode.Load() || ref.ID == scope.ID && revokeScope.Load() {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close(context.Background())
+	host := httptest.NewServer(runtime.HTTPHandler)
+	defer host.Close()
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL, Token: token.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	const agent = "presence-test"
+	core, err := client.New(transport, "Current", agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method string, params map[string]any) []byte {
+		t.Helper()
+		reply, err := core.Call(ctx, method, params, "")
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return reply.JSON
+	}
+	wantDenied := func(c *client.Client, method string, params map[string]any, code string) {
+		t.Helper()
+		reply, err := c.Call(ctx, method, params, "")
+		var denial *wire.Error
+		if !errors.As(err, &denial) || denial.Data.Code != code || len(reply.JSON) != 0 || strings.Contains(err.Error(), "task-1") {
+			t.Fatalf("%s: got %s, %v; want %s", method, reply.JSON, err, code)
+		}
+	}
+	t.Setenv("PLUG_TOKEN", token.Token)
+	discover := func(allowed bool) {
+		t.Helper()
+		result, err := core.ServerHello(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out, diagnostic bytes.Buffer
+		if code := cli.Execute(ctx, []string{"--server", host.URL, "--json", "hello"}, nil, &out, &diagnostic); code != 0 {
+			t.Fatalf("CLI discovery: %s", diagnostic.Bytes())
+		}
+		for _, raw := range [][]byte{result.JSON, out.Bytes()} {
+			var hello struct {
+				DefaultScope   *model.ScopeSelector
+				DefaultProject string
+			}
+			if err := json.Unmarshal(raw, &hello); err != nil || hello.DefaultProject != "" || allowed && !reflect.DeepEqual(hello.DefaultScope, &scope) || !allowed && (hello.DefaultScope != nil || bytes.Contains(raw, []byte(scope.ID))) {
+				t.Fatalf("default scope (allowed=%v): %s, %v", allowed, raw, err)
+			}
+		}
+	}
+	discover(true)
+	var session struct{ SessionID string }
+	if err := json.Unmarshal(call("session.open", map[string]any{}), &session); err != nil || session.SessionID == "" {
+		t.Fatalf("open: %+v, %v", session, err)
+	}
+	const resource = "bead/task-1"
+	set := map[string]any{"sessionId": session.SessionID, "focus": resource, "workingOn": []string{resource}}
+	rows := func(raw []byte, allowed bool) {
+		t.Helper()
+		var result struct {
+			Presence []struct {
+				SessionID, Focus string
+				WorkingOn        []string
+			}
+		}
+		if err := json.Unmarshal(raw, &result); err != nil || len(result.Presence) != 1 || result.Presence[0].SessionID != session.SessionID {
+			t.Fatalf("presence rows: %s, %v", raw, err)
+		}
+		row := result.Presence[0]
+		if allowed && (row.Focus != resource || !reflect.DeepEqual(row.WorkingOn, []string{resource})) || !allowed && (row.Focus != "" || len(row.WorkingOn) != 0 || bytes.Contains(raw, []byte("task-1"))) {
+			t.Fatalf("focus and claim (allowed=%v): %s", allowed, raw)
+		}
+	}
+	call("presence.set", set)
+	query := map[string]any{"project": "Current"}
+	rows(call("presence.list", query), true)
+	other, err := client.New(transport, "Former", agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDenied(other, "presence.set", set, "not_found")
+	// This is the same detached collaboration lifetime used by watchhttp.
+	lifetime, err := runtime.Sessions.SessionContext(ctx, collab.Caller{Principal: by, Agent: agent}, session.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := watch.Request{Method: watch.MethodPresenceWatch, Project: "Current", Principal: by, Agent: agent, SessionID: session.SessionID, Ontology: "1"}
+	sub, err := runtime.Watches.Open(lifetime, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	before := sub.Cursor()
+	revokeNode.Store(true)
+	frame, err := sub.Next(ctx)
+	if err != nil || frame.Kind != watch.FrameReset || frame.Reason != "visibility_changed" || frame.Cursor == before || frame.FromCursor != "" || len(frame.Events) != 0 {
+		t.Fatalf("queued readable presence after revocation: %+v, %v", frame, err)
+	}
+	after, err := runtime.Watches.Open(lifetime, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Close()
+	if frame.Cursor != after.Cursor() {
+		t.Fatal("reset fingerprint differs from a fresh viewer-filtered snapshot")
+	}
+	rows(call("presence.list", query), false)
+	wantDenied(core, "presence.set", set, "not_found")
+	wantDenied(core, "presence.set", map[string]any{"sessionId": session.SessionID, "focus": "", "workingOn": []string{resource}}, "forbidden")
+	revokeScope.Store(true)
+	discover(false)
+	wantDenied(core, "presence.list", query, "not_found")
+	if frame, err := after.Next(ctx); err == nil || frame.Cursor != "" {
+		t.Fatalf("scope-revoked delivery: %+v, %v", frame, err)
 	}
 }

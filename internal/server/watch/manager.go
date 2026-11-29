@@ -972,6 +972,13 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	if current.lifetimeEnded() {
 		return Frame{}, current.closedError()
 	}
+	if current.request.Method == MethodPresenceWatch {
+		var err error
+		frame, err = current.revalidatePresence(checkCtx, frame)
+		if err != nil {
+			return Frame{}, current.fail(err)
+		}
+	}
 	if err := frame.validate(); err != nil {
 		return Frame{}, current.fail(err)
 	}
@@ -1018,6 +1025,53 @@ func (current *watch) closedError() error {
 		return current.closeErr
 	}
 	return ErrSubscriptionClosed
+}
+
+// The presence cursor contains a fingerprint of visible focus and claim rows.
+// A queued snapshot, delta or overflow reset can outlive a node grant without
+// changing the watch's policy version. Re-read the current rows at handoff.
+func (current *watch) revalidatePresence(ctx context.Context, frame Frame) (Frame, error) {
+	source, ok := current.manager.config.Presence.(interface {
+		PresenceDeliveryRecheck(context.Context) (bool, error)
+	})
+	if !ok {
+		return frame, nil
+	}
+	check, err := source.PresenceDeliveryRecheck(ctx)
+	if err != nil || !check {
+		return frame, err
+	}
+	binding, err := current.manager.binding(ctx, current.request)
+	if err != nil {
+		return Frame{}, err
+	}
+	fresh, err := current.presencePoll(ctx, "", binding)
+	if err != nil {
+		return Frame{}, err
+	}
+	// Gap cursors are durable log positions. Preserve their mandatory control
+	// after validating that the viewer still has a live, readable session.
+	for _, event := range frame.Events {
+		if event.Control != nil && event.Control.Type == model.EventGap {
+			return frame, nil
+		}
+	}
+	if frame.position.Incarnation != binding.Incarnation {
+		gap, err := current.presenceGapPoll(ctx, frame.Cursor, frame.binding)
+		if err != nil {
+			return Frame{}, err
+		}
+		return current.frame(FrameReset, "", gap.page, gap.position, frame.binding), nil
+	}
+	if frame.Cursor != fresh.page.Cursor {
+		reason := frame.Reason
+		if reason == "" {
+			reason = "visibility_changed"
+		}
+		frame = current.frame(FrameReset, "", fresh.page, fresh.position, binding)
+		frame.Reason = reason
+	}
+	return frame, nil
 }
 
 func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error) {

@@ -16,6 +16,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -65,6 +67,74 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 		return GetResult{}, err
 	}
 	return result, nil
+}
+
+// CheckPresenceProject verifies the legacy session partition against the current
+// certified scope and, for a resource read, its current membership and grant.
+// It returns only the sealed name that the collaboration policy can consume.
+func (s *Service) CheckPresenceProject(ctx context.Context, by model.PrincipalRef, project string, ref model.Ref) (string, error) {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return "", err
+	}
+	defer current.Close()
+	absent := failure("not_found", "presence resource was not found")
+	if ref.ID != "" {
+		if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+			return "", err
+		}
+	}
+	view, err := scopemigration.PolicyAt(ctx, s.store, current)
+	if err != nil {
+		return "", mapped(err)
+	}
+	if view == nil {
+		return "", failure("authz_unavailable", "current scope policy is unavailable")
+	}
+	if project == "" {
+		// A session without a partition may acquire one only from a unique
+		// governing scope. Multiple memberships cannot guess the session's scope.
+		if ref.ID == "" {
+			return "", absent
+		}
+		member, err := view.Member(ctx, ref.ID, nil)
+		if err != nil {
+			return "", mapped(err)
+		}
+		target, ok := view.SourceScope(member.Overlay)
+		if !ok || target.ID != member.Scope.ID {
+			return "", absent
+		}
+		project = member.Overlay
+	}
+	target, ok := view.SourceScope(project)
+	if !ok {
+		return "", absent
+	}
+	if err := s.authorizeNodeReference(ctx, by, current, model.RefByID(target.ID, "0")); err != nil {
+		return "", err
+	}
+	governing, err := view.Member(ctx, target.ID, nil)
+	if err != nil {
+		return "", mapped(err)
+	}
+	for _, key := range view.Ontology.Effective(governing.Overlay).ScopeTypesForNode(target.Type) {
+		selector := model.ScopeSelector{Type: key, ID: target.ID}
+		if ref.ID == "" || ref.ID == target.ID {
+			_, err = view.Target(ctx, selector)
+		} else {
+			_, err = view.Member(ctx, ref.ID, &selector)
+		}
+		switch {
+		case err == nil:
+			return project, nil
+		case errors.Is(err, scopeclosure.ErrInvalid), errors.Is(err, scopeclosure.ErrNotMember):
+			continue
+		default:
+			return "", mapped(err)
+		}
+	}
+	return "", absent
 }
 
 func (b *Bead) projectNodeRelations(read HistoryLinkAccess) error {

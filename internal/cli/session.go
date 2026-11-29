@@ -71,7 +71,12 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 			cmd.Params["project"] = s.Client.Project()
 		}
 	}
-	result, err := s.Client.Call(ctx, cmd.Method, cmd.Params, cmd.Key)
+	var result client.Result
+	if cmd.Method == "server.hello" {
+		result, err = s.Client.ServerHello(ctx)
+	} else {
+		result, err = s.Client.Call(ctx, cmd.Method, cmd.Params, cmd.Key)
+	}
 	if err != nil {
 		if result.IdempotencyKey != "" {
 			fmt.Fprintf(s.Err, "write idempotency key: %s\n", result.IdempotencyKey)

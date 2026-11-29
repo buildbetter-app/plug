@@ -444,3 +444,28 @@ func TestReadyCursorTraversesRealByteBoundary(t *testing.T) {
 		t.Fatalf("page traversal failed: first=%+v second=%+v", first, second)
 	}
 }
+
+func TestUnmarkedLocalHelloUsesServerDefaultAndNormalReads(t *testing.T) {
+	ctx := t.Context()
+	local, err := OpenLocal(ctx, LocalConfig{Project: "existing", Storage: StorageConfig{Driver: "memory"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	var out, diagnostic bytes.Buffer
+	session := &Session{Client: local.Client, Out: &out, Err: &diagnostic, JSON: true}
+	if err := session.Run(ctx, []string{"hello"}); err != nil {
+		t.Fatal(err)
+	}
+	var hello struct{ DefaultProject string }
+	if err := json.Unmarshal(out.Bytes(), &hello); err != nil || hello.DefaultProject != "existing" || bytes.Contains(out.Bytes(), []byte("defaultScope")) {
+		t.Fatalf("legacy discovery: %s, %v", out.Bytes(), err)
+	}
+	if err := session.Run(ctx, []string{"create", "--title", "Legacy local node"}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := session.Run(ctx, []string{"get", "@last"}); err != nil || !bytes.Contains(out.Bytes(), []byte("Legacy local node")) {
+		t.Fatalf("legacy read: %s, %v", out.Bytes(), err)
+	}
+}
