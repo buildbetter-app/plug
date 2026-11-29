@@ -29,7 +29,11 @@ type LeaseOverlay struct {
 }
 
 type HeartbeatReceipt struct {
-	ID             string    `json:"id"`
+	ID string `json:"id"`
+	// Only a heartbeat originally submitted by slug can replay that retired
+	// spelling. Older receipts remain valid for their exact immutable ID.
+	Slug           string    `json:"slug,omitempty"`
+	Incarnation    string    `json:"incarnation,omitempty"`
 	RequestHash    string    `json:"requestHash"`
 	LeaseExpiresAt time.Time `json:"leaseExpiresAt"`
 	// State makes receipt publication a durable two-phase operation. A
@@ -185,6 +189,9 @@ func (owner Owner) Validate(key string, payload []byte) error {
 		var receipt HeartbeatReceipt
 		if err := strict(&receipt); err != nil {
 			return err
+		}
+		if (receipt.Slug == "") != (receipt.Incarnation == "") || receipt.Slug != "" && model.ValidateSlug(receipt.Slug) != nil {
+			return errors.New("invalid heartbeat node address")
 		}
 		if receipt.ID == "" || !lowerHash(receipt.RequestHash) || receipt.LeaseExpiresAt.IsZero() || receipt.State != "" && receipt.State != HeartbeatReserved && receipt.State != HeartbeatPublished {
 			return errors.New("invalid heartbeat metadata")

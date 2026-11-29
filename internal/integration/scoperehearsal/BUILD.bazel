@@ -52,6 +52,7 @@ go_test(
         "//internal/integration/graphcertfixture",
         "//internal/plugins/authnapikey",
         "//internal/server/authn",
+        "//internal/server/claimrpc",
         "//internal/server/rpc",
         "//internal/server/transport/httpjson",
         "//internal/storage/conformance",

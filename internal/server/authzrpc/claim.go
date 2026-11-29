@@ -197,3 +197,8 @@ func (s *GuardedService) ReleaseWithOutcome(ctx context.Context, by model.Princi
 	}
 	return delegate.ReleaseWithOutcome(ctx, by, req, meta)
 }
+
+func (s *GuardedService) HeartbeatNodeAddresses() bool {
+	delegate, ok := s.delegate.(interface{ HeartbeatNodeAddresses() bool })
+	return ok && delegate.HeartbeatNodeAddresses()
+}

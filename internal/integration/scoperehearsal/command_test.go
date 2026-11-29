@@ -30,6 +30,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
+	"github.com/buildbetter-app/plugs/internal/server/claimrpc"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
@@ -55,7 +56,7 @@ func openSQLite(t *testing.T, path string) driver.Store {
 	return s
 }
 
-func migratedShadow(t *testing.T, maxMemberships int) (string, report, ontology.Document) {
+func migratedShadow(t *testing.T, maxMemberships int, transitions ...ontology.Rule) (string, report, ontology.Document) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -121,7 +122,7 @@ func migratedShadow(t *testing.T, maxMemberships int) (string, report, ontology.
 
 	base = ontology.DefaultDocument()
 	workflow := base.Workflows["issue"]
-	workflow.Transitions = nil
+	workflow.Transitions = transitions
 	base.Workflows["issue"] = workflow
 	base.Types["team"] = ontology.Type{Name: "Team", Workflow: "issue"}
 	base.ScopeTypes = map[string]ontology.ScopeType{"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
@@ -512,7 +513,7 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 
 func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 	ctx := context.Background()
-	path, report, _ := migratedShadow(t, 1)
+	path, report, _ := migratedShadow(t, 1, ontology.Rule{From: []string{"todo"}, To: "in_progress"})
 	store := openSQLite(t, path)
 	defer store.Close()
 	lease, err := store.Lease(ctx, "identity-check", driver.LeaseTTL)
@@ -623,13 +624,15 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 // The address check and all Writer stages share one sponsored agent's
 // bead.update grant on a single immutable node.
 type nodeUpdateGrant struct {
-	agent, target string
-	revoked       atomic.Bool
-	replays       atomic.Uint32
+	agent, target    string
+	revoked          atomic.Bool
+	replays          atomic.Uint32
+	maintenance      atomic.Bool
+	heartbeatReplays atomic.Uint32
 }
 
 func (g *nodeUpdateGrant) check(by model.PrincipalRef, ref model.Ref, method string) error {
-	if !g.revoked.Load() && by.Kind == "agent" && by.ID == g.agent && ref.ID == g.target && method == "bead.update" {
+	if !g.revoked.Load() && by.Kind == "agent" && by.ID == g.agent && ref.ID == g.target && (method == "bead.update" || g.maintenance.Load() && (method == "bead.claim" || method == "bead.heartbeat")) {
 		return nil
 	}
 	return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
@@ -651,6 +654,9 @@ func (g *nodeUpdateGrant) Authorize(_ context.Context, stage port.AuthorizationS
 	}
 	if stage == port.AuthorizeReplay {
 		g.replays.Add(1)
+		if proposal.Meta.Method == "bead.heartbeat" {
+			g.heartbeatReplays.Add(1)
+		}
 	}
 	return nil
 }
@@ -661,12 +667,30 @@ func (modifyOnlyNodeService) Get(context.Context, model.PrincipalRef, service.Ge
 	return service.GetResult{}, &model.Error{Data: model.ErrorData{Code: "not_found"}}
 }
 
+// lostHeartbeatReply records the real successful public response, then
+// reports a transport failure as if the connection closed before delivery.
+type lostHeartbeatReply struct {
+	client.Transport
+	response []byte
+}
+
+func (t *lostHeartbeatReply) RoundTrip(ctx context.Context, req []byte) ([]byte, error) {
+	reply, err := t.Transport.RoundTrip(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	t.response = reply
+	return nil, io.ErrUnexpectedEOF
+}
+
 func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.ActiveLease, runtime *service.Ontology, target model.Ref) {
 	t.Helper()
 	ctx := t.Context()
 	agent := model.PrincipalRef{Kind: "agent", ID: "agent:writer", Sponsor: &model.PrincipalRef{Kind: "user", ID: "user:fixture"}}
 	grant := &nodeUpdateGrant{agent: agent.ID, target: target.ID}
-	opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime), pipeline.WithAuthorizer(grant))
+	var clockOffset atomic.Int64
+	now := func() time.Time { return time.Now().Add(time.Duration(clockOffset.Load())) }
+	opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime), pipeline.WithAuthorizer(grant), pipeline.WithClock(now))
 	writer := pipeline.New(store, lease, opts...)
 	installed := func() bool { return true }
 	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithAuthorizationInstalled(installed),
@@ -678,6 +702,9 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 		}))
 	registry, err := rpc.NewRegistry()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := claimrpc.Bind(registry, domain); err != nil {
 		t.Fatal(err)
 	}
 	if err := rpc.BindService(registry, modifyOnlyNodeService{domain}); err != nil {
@@ -747,7 +774,28 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	}
 	stale := []string{"update", "studio-north", "--name", "Unexpected stale update", "--expect", "1"}
 	wantRefusal(session.Run(ctx, stale), "precondition_failed")
-	rename := []string{"update", "studio-north", "--slug", "studio-west", "--expect", session.LastRevision, "--idempotency-key", strings.Repeat("c", 32)}
+	grant.maintenance.Store(true)
+	if _, err := core.Call(ctx, "bead.claim", map[string]any{"id": target.ID}, ""); err != nil {
+		t.Fatal(err)
+	}
+	heartbeatKey := strings.Repeat("7", 32)
+	heartbeatParams := map[string]any{"id": map[string]string{"slug": "studio-north"}}
+	loss := &lostHeartbeatReply{Transport: transport}
+	lossClient, err := client.New(loss, "Current", "cli-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = lossClient.Call(ctx, "bead.heartbeat", heartbeatParams, heartbeatKey); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("lost response: %v", err)
+	}
+	var published struct {
+		Result map[string]string
+		Error  *wire.Error
+	}
+	if err := json.Unmarshal(loss.response, &published); err != nil || published.Error != nil || published.Result["leaseExpiresAt"] == "" {
+		t.Fatalf("heartbeat did not publish before connection loss: %s %v", loss.response, err)
+	}
+	rename := []string{"update", "studio-north", "--slug", "studio-west", "--expect", storeMeta().Head.String(), "--idempotency-key", strings.Repeat("c", 32)}
 	output.Reset()
 	if err := session.Run(ctx, rename); err != nil || session.LastID != target.ID {
 		t.Fatalf("modify-only rename: %s %v", output.String(), err)
@@ -758,16 +806,39 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	if err := session.Run(ctx, rename); err != nil || output.String() != receipt || storeMeta().Head != head || grant.replays.Load() == 0 {
 		t.Fatalf("rename replay from retired spelling: %s %v", output.String(), err)
 	}
+	beforeHeartbeatReplays := grant.heartbeatReplays.Load()
+	recovered, err := core.Call(ctx, "bead.heartbeat", heartbeatParams, heartbeatKey)
+	var heartbeat map[string]string
+	if err != nil || !recovered.Replayed || json.Unmarshal(recovered.JSON, &heartbeat) != nil || heartbeat["leaseExpiresAt"] != published.Result["leaseExpiresAt"] || grant.heartbeatReplays.Load() <= beforeHeartbeatReplays {
+		t.Fatalf("retired heartbeat did not recover and reauthorize the stored response: %+v %v", recovered, err)
+	}
+	newKey := strings.Repeat("8", 32)
+	_, err = core.Call(ctx, "bead.heartbeat", heartbeatParams, newKey)
+	wantRefusal(err, "not_found")
+	// A retired name cannot reserve the new key or advance the lease. The
+	// same key is still available for a fresh heartbeat by its current slug.
+	current, err := core.Call(ctx, "bead.heartbeat", map[string]any{"id": "studio-west"}, newKey)
+	if err != nil || current.Replayed {
+		t.Fatalf("fresh key spent on retired spelling: %+v %v", current, err)
+	}
+	_, err = core.Call(ctx, "bead.heartbeat", heartbeatParams, newKey)
+	wantRefusal(err, "not_found")
 	for _, address := range []string{"studio-north", "current-team", "never-allocated", `{"slug":"never-allocated"}`} {
 		wantRefusal(session.Run(ctx, []string{"update", address, "--name", "Unauthorized"}), "not_found")
 	}
 	wantRefusal(session.Run(ctx, []string{"close", "studio-west"}), "not_found")
 	grant.revoked.Store(true)
+	_, err = core.Call(ctx, "bead.heartbeat", heartbeatParams, heartbeatKey)
+	wantRefusal(err, "not_found")
 	wantRefusal(session.Run(ctx, rename), "not_found")
 	wantRefusal(session.Run(ctx, []string{"update", target.ID, "--name", "After revocation"}), "forbidden")
 	if got := storeMeta().Head; got != head {
 		t.Fatalf("refused writes moved the head from %s to %s", head, got)
 	}
+	grant.revoked.Store(false)
+	clockOffset.Store(int64(48 * time.Hour))
+	_, err = core.Call(ctx, "bead.heartbeat", heartbeatParams, heartbeatKey)
+	wantRefusal(err, "lease_expired")
 	// Inspect the durable value independently of the agent's public read policy.
 	read, err := service.ReadAsOf(ctx, store, nil)
 	if err != nil {

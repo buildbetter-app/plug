@@ -30,3 +30,19 @@ func NodeWriteReplay(ctx context.Context) (NodeWriteReceipt, error, bool) {
 	v, ok := ctx.Value(nodeReplayContextKey{}).(nodeReplayConstraint)
 	return v.receipt, v.refusal, ok
 }
+
+// HeartbeatNodeAddress binds a public spelling to the selected ledger. A
+// retirement makes this request replay-only at the checkpoint owner.
+type HeartbeatNodeAddress struct {
+	Slug, Incarnation string
+	Retirement        error
+}
+type heartbeatNodeAddressKey struct{}
+
+func WithHeartbeatNodeAddress(ctx context.Context, address HeartbeatNodeAddress) context.Context {
+	return context.WithValue(ctx, heartbeatNodeAddressKey{}, address)
+}
+func HeartbeatAddress(ctx context.Context) (HeartbeatNodeAddress, bool) {
+	address, ok := ctx.Value(heartbeatNodeAddressKey{}).(HeartbeatNodeAddress)
+	return address, ok
+}

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 )
 
@@ -54,4 +55,11 @@ func (s *Service) HeartbeatWithOutcome(ctx context.Context, by model.PrincipalRe
 		return port.HeartbeatOutcome{}, mapped(err)
 	}
 	return outcome, nil
+}
+
+// HeartbeatNodeAddresses reports whether this service has the checkpoint
+// writer that validates a named request and forbids fresh retired writes.
+func (s *Service) HeartbeatNodeAddresses() bool {
+	_, ok := s.writer.(*pipeline.Writer)
+	return ok
 }

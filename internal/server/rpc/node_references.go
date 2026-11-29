@@ -92,7 +92,14 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 		} else {
 			id, err = lookup.Resolve(ref)
 		}
-		if err == nil || !s.registry.bindings[d.Name].ordinaryNodeWriter {
+		binding := s.registry.bindings[d.Name]
+		if err == nil {
+			if binding.heartbeatNodeWriter && value != id.ID {
+				ctx = port.WithHeartbeatNodeAddress(ctx, port.HeartbeatNodeAddress{Slug: value, Incarnation: lookup.At.Incarnation})
+			}
+			return id, nil
+		}
+		if !binding.ordinaryNodeWriter && !binding.heartbeatNodeWriter {
 			return id, err
 		}
 		var refusal *model.Error
@@ -108,6 +115,10 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 		}
 		if formerID == "" {
 			return model.Ref{}, err
+		}
+		if binding.heartbeatNodeWriter {
+			ctx = port.WithHeartbeatNodeAddress(ctx, port.HeartbeatNodeAddress{Slug: value, Incarnation: lookup.At.Incarnation, Retirement: err})
+			return model.RefByID(formerID, model.Natural64(0)), nil
 		}
 		if receipt == nil {
 			var lookupErr error
