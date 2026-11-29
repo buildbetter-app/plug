@@ -14,7 +14,9 @@ import (
 
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -156,6 +158,53 @@ type stored struct {
 	doc    pipeline.Document
 }
 
+// A request resolves each protected source on the pinned content reader.
+type viewContracts struct {
+	*service.PinnedOntologies
+	source    service.OntologySourceLocator
+	bootstrap *service.Ontology
+}
+
+func (s *Service) contracts(ctx context.Context, reader driver.Reader, featureSource service.OntologySourceLocator) viewContracts {
+	contracts := viewContracts{PinnedOntologies: service.NewPinnedOntologies(ctx, reader), source: s.cfg.OntologySource, bootstrap: s.cfg.BootstrapOntology}
+	if contracts.source == nil {
+		contracts.source = featureSource
+		contracts.bootstrap = nil
+	}
+	return contracts
+}
+
+func (v viewContracts) schema(project string) (ontology.Effective, error) {
+	if v.source == nil {
+		// Standalone views have the historical field contract and open edges.
+		return ontology.Effective{}, nil
+	}
+	effective, found, err := v.Lookup(v.source, project)
+	if err != nil || found {
+		return effective, err
+	}
+	if builtin, ok := v.bootstrap.ImmutableDefault(); ok {
+		return builtin, nil
+	}
+	return ontology.Effective{}, failure("invalid_params", "protected ontology is absent at the requested revision")
+}
+
+func (v viewContracts) validate(row stored) error {
+	effective, err := v.schema(row.doc.Project)
+	if err != nil {
+		return mapped(err)
+	}
+	if status, present := row.doc.Fields["status"]; present {
+		if _, ok := status.(string); !ok {
+			return failure("internal_error", "invalid persisted bead document")
+		}
+	}
+	if err := service.ValidateStoredBead(effective, row.doc, row.record.Revision); err != nil {
+		return failure("internal_error", "invalid persisted bead document")
+	}
+	return nil
+}
+
 func scan(ctx context.Context, r driver.Reader) ([]stored, error) {
 	var cursor *driver.Cursor
 	rows := make([]stored, 0)
@@ -187,6 +236,8 @@ func scan(ctx context.Context, r driver.Reader) ([]stored, error) {
 	}
 }
 
+var errInvalidParent = errors.New("invalid persisted parent reference")
+
 func decodeDocument(raw []byte) (pipeline.Document, error) {
 	var doc pipeline.Document
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))
@@ -199,10 +250,42 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return pipeline.Document{}, fmt.Errorf("bead document has trailing data")
 	}
+	parent, err := pipeline.HierarchyParent(doc)
+	if err != nil {
+		return pipeline.Document{}, errInvalidParent
+	}
+	doc.Parent = parent
 	if err := doc.ValidateLinkIdentities(); err != nil {
 		return pipeline.Document{}, err
 	}
 	return doc, nil
+}
+
+// Point reads authorize using the stored project before reporting a malformed
+// image. On the error path, recover just that routing field from the envelope.
+func (s *Service) readableImage(ctx context.Context, by model.PrincipalRef, ref model.Ref, record driver.Record, project string, contracts viewContracts) (stored, bool, error) {
+	doc, decodeErr := decodeDocument(record.Body)
+	if decodeErr == nil {
+		project = doc.Project
+	} else {
+		var routing struct{ Project string }
+		if json.Unmarshal(record.Body, &routing) == nil {
+			project = routing.Project
+		} else if s.cfg.AuthorizeRead != nil {
+			// The resource's project cannot be established.
+			_, err := s.authorizeRef(ctx, by, ref, project)
+			return stored{}, false, mapped(err)
+		}
+	}
+	allowed, err := s.authorizeRef(ctx, by, ref, project)
+	if err != nil || !allowed {
+		return stored{}, false, mapped(err)
+	}
+	if decodeErr != nil || doc.ID != ref.ID || record.Ref.ID != ref.ID || !record.Ref.Branch.IsZero() {
+		return stored{}, false, failure("internal_error", "invalid persisted bead document")
+	}
+	row := stored{record: record, doc: doc}
+	return row, true, contracts.validate(row)
 }
 
 func isDenied(err error) bool {

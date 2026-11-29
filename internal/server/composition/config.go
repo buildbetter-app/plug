@@ -887,6 +887,10 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			return out, nil
 		}
 	}
+	var bootstrapOntology *service.Ontology
+	if config.NativeImportOntology && meta.Head.IsZero() {
+		bootstrapOntology = ontology
+	}
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
 		Views:                config.ViewReader,
 		Readiness:            config.Readiness,
@@ -895,6 +899,8 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		EpicProgress:         config.EpicProgress,
 		ParentProjection:     config.ParentProjection,
 		DirectBlockers:       directBlockers,
+		OntologySource:       ontologyLocator,
+		BootstrapOntology:    bootstrapOntology,
 		StaleOntologySource:  staleOntologySource,
 		StaleDefaultOntology: ontology,
 		ProjectionStatus:     r.ProjectionStatus,

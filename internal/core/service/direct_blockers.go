@@ -88,7 +88,7 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 	if len(rows) != 1 || rows[0].Kind != "bead" {
 		return DirectBlockerVerdict{}, failure("not_found", "dependent bead was not found")
 	}
-	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology,
+	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology, sources: NewPinnedOntologies(ctx, reader),
 		compiled: map[string]ontology.Effective{}, known: map[string]bool{}, available: map[string]bool{}}
 	dependent, err := evaluation.decodeRecord(ctx, rows[0])
 	if err != nil {
@@ -207,6 +207,7 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 }
 
 type directBlockerEvaluation struct {
+	sources   *PinnedOntologies
 	reader    driver.Reader
 	locate    OntologySourceLocator
 	compiled  map[string]ontology.Effective
@@ -224,7 +225,7 @@ func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record drive
 	if err != nil {
 		return doc, err
 	}
-	if err := checkRecordImage(contract, doc, record.Revision); err != nil {
+	if err := ValidateStoredBead(contract, doc, record.Revision); err != nil {
 		return doc, failure("internal_error", "invalid persisted bead")
 	}
 	return doc, nil
@@ -232,7 +233,7 @@ func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record drive
 
 func (e *directBlockerEvaluation) effective(ctx context.Context, project string) (ontology.Effective, bool, error) {
 	if !e.known[project] {
-		effective, ok, err := effectiveAtOntologySource(ctx, e.reader, e.locate, project)
+		effective, ok, err := e.sources.Lookup(e.locate, project)
 		if err != nil {
 			return ontology.Effective{}, false, err
 		}
@@ -310,16 +311,4 @@ func compileOntologyRecord(row *driver.Record) (ontology.Snapshot, error) {
 		return ontology.Snapshot{}, failure("invalid_params", "protected ontology source does not compile")
 	}
 	return snapshot, nil
-}
-
-func effectiveAtOntologySource(ctx context.Context, reader driver.Reader, locate OntologySourceLocator, project string) (ontology.Effective, bool, error) {
-	row, err := readOntologySource(ctx, reader, locate, project)
-	if err != nil || row == nil {
-		return ontology.Effective{}, false, err
-	}
-	snapshot, err := compileOntologyRecord(row)
-	if err != nil {
-		return ontology.Effective{}, false, err
-	}
-	return snapshot.Effective(project), true, nil
 }

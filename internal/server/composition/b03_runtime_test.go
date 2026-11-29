@@ -161,6 +161,7 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 		source.Base.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Name: "relates-to", Properties: map[string]ontology.Field{
 			"weight": {Type: kind},
 		}}}
+		source.Base.EdgeKinds["blocks"] = ontology.EdgeKind{Name: "Blocks", Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}
 		body, err := service.MarshalOntologySource(source)
 		if err != nil {
 			t.Fatal(err)
@@ -191,6 +192,22 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 	marked := seed(catalog(model.OpPatch, "integer", true), row(model.OpPatch, item, numeric))
 	// This damaged version has a value the future schema would accept.
 	damaged := seed(row(model.OpPatch, item, json.RawMessage(`"wrong while numeric"`)))
+	// The bead fields are valid at this revision. Only the edge violates its schema.
+	properties := model.LinkProperties{"weight": json.RawMessage(`"heavy"`)}
+	edgeOnly, err := json.Marshal(pipeline.Document{ID: item.ID, Type: "issue", Project: "b03-runtime",
+		Fields: map[string]any{"status": "todo", "priority": 2},
+		Links:  []pipeline.Link{{Kind: "blocks", To: target, Properties: properties}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEdge := conformance.FixtureChange{Kind: "bead", Ref: item, Body: edgeOnly, Op: model.OpPatch,
+		Graph: &conformance.FixtureGraphSource{Links: []driver.SourceLink{{Kind: "blocks", To: target, Properties: properties}}},
+	}
+	damagedEdge := seed(badEdge)
+	malformedTitle := row(model.OpPatch, item, nil)
+	malformedTitle.Body = []byte(`{"id":"item","type":"issue","project":"b03-runtime","fields":{"status":"todo","title":false}}`)
+	damagedTitle := seed(malformedTitle)
 	removed := seed(row(model.OpPatch, item, nil))
 	seed(catalog(model.OpPatch, "string", true))
 	current := seed(row(model.OpPatch, item, json.RawMessage(`"seven"`)))
@@ -223,6 +240,12 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 			if err := json.Unmarshal(get, &point); err != nil {
 				t.Fatal(err)
 			}
+			definition := map[string]any{"filter": map[string]any{"resources": []string{item.ID}}}
+			view := runtimeJSONCall(t, transport, "view.run", map[string]any{"asOf": at, "definition": definition}, "b03-runtime", "000000000000000000000000000000a3")
+			var visible struct{ Items []bead }
+			if err := json.Unmarshal(view, &visible); err != nil || len(visible.Items) != 1 || visible.Items[0].ID != item.ID || string(visible.Items[0].Fields.Estimate) != tc.want {
+				t.Fatalf("view.run = %s, %v", view, err)
+			}
 			history := runtimeJSONCall(t, transport, "history.query", map[string]any{"asOf": at, "filter": map[string]any{"resources": []string{item.ID}}}, "b03-runtime", "000000000000000000000000000000a2")
 			var page struct{ Items []bead }
 			if err := json.Unmarshal(history, &page); err != nil || len(page.Items) != 1 {
@@ -244,6 +267,34 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 	// Historical content uses its original schema. Request vocabulary comes
 	// from the serving API, which has already retired the numeric selector.
 	runtimeRefusal(t, transport, "history.query", map[string]any{"asOf": map[string]any{"revision": legacy}, "filter": map[string]any{"priority": 2}}, "invalid_params")
+	runtimeRefusal(t, transport, "view.run", map[string]any{
+		"asOf": map[string]any{"revision": damagedTitle}, "countOnly": true,
+		"definition": map[string]any{"filter": map[string]any{"query": "title=search"}},
+	}, "internal_error")
+	// Exercise both historical and current reads through normal RPC dispatch.
+	// A narrow projection, an exact count and an aggregate all consume the image.
+	if _, err := conformance.Seed(ctx, runtime.Store, runtime.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{badEdge}); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []model.Revision{damagedEdge, ""} {
+		for _, mode := range []string{"page", "count", "group"} {
+			t.Run("typed-edge/"+at.String()+"/"+mode, func(t *testing.T) {
+				def := map[string]any{"filter": map[string]any{"resources": []string{item.ID}}, "fields": []string{}}
+				params := map[string]any{"definition": def}
+				if at != "" {
+					params["asOf"] = map[string]any{"revision": at}
+				}
+				switch mode {
+				case "count":
+					params["countOnly"] = true
+				case "group":
+					def["groupBy"] = []string{"type"}
+				}
+				runtimeRefusal(t, transport, "view.run", params, "internal_error")
+			})
+		}
+	}
+
 }
 
 func TestConfiguredOntologyRuntimeLoadsCatalogAndAuditsLifecycle(t *testing.T) {

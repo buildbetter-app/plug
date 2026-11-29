@@ -151,22 +151,23 @@ func (s *Service) runEpicProgress(ctx context.Context, by model.PrincipalRef, re
 	}
 	// Load ontology sources from the same content reader, never a process-local
 	// default or the current authority reader. Hidden child statuses are unread.
-	effective := map[string]ontology.Effective{}
-	parentOntology, err := epicOntology(ctx, content, cfg.OntologySource, parentRow.doc.Project)
-	if err != nil {
+	contracts := s.contracts(ctx, content, cfg.OntologySource)
+	rowOntology := func(row stored) (ontology.Effective, error) {
+		if err := contracts.validate(row); err != nil {
+			return ontology.Effective{}, err
+		}
+		categories, err := contracts.Require(cfg.OntologySource, row.doc.Project)
+		return categories, mapped(err)
+	}
+	if _, err := rowOntology(parentRow); err != nil {
 		return Result{}, err
 	}
-	effective[parentRow.doc.Project] = parentOntology
 	counts := map[string]int{}
 	for _, ref := range visible {
 		row := direct[ref.ID]
-		e, ok := effective[row.doc.Project]
-		if !ok {
-			e, err = epicOntology(ctx, content, cfg.OntologySource, row.doc.Project)
-			if err != nil {
-				return Result{}, err
-			}
-			effective[row.doc.Project] = e
+		e, err := rowOntology(row)
+		if err != nil {
+			return Result{}, err
 		}
 		status, ok := row.doc.Fields["status"].(string)
 		definition, known := e.Status(status)
@@ -240,6 +241,9 @@ func epicProgressRows(ctx context.Context, reader driver.Reader, parent model.Re
 			return stored{}, failure("internal_error", "invalid persisted bead identity")
 		}
 		doc, err := decodeDocument(record.Body)
+		if errors.Is(err, errInvalidParent) {
+			return stored{}, failure("internal_error", err.Error())
+		}
 		if err != nil || doc.ID != record.Ref.ID {
 			return stored{}, failure("internal_error", "invalid persisted bead document")
 		}
@@ -273,32 +277,6 @@ func epicProgressRows(ctx context.Context, reader driver.Reader, parent model.Re
 		rows = append(rows, row)
 	}
 	return rows, nil
-}
-
-func epicOntology(ctx context.Context, reader driver.Reader, locate service.OntologySourceLocator, project string) (ontology.Effective, error) {
-	ref, err := locate(project)
-	if err != nil {
-		return ontology.Effective{}, mapped(err)
-	}
-	if ref.Validate() != nil || !ref.IsID() || !ref.Branch.IsZero() || (ref.ID != "ontology" && !strings.HasPrefix(ref.ID, "ontology/")) {
-		return ontology.Effective{}, failure("invalid_params", "epic ontology locator must select a protected branch-zero ID")
-	}
-	rows, err := reader.Get(ctx, []model.Ref{ref})
-	if err != nil {
-		return ontology.Effective{}, mapped(err)
-	}
-	if len(rows) != 1 || rows[0].Kind != "ontology" || rows[0].Ref.ID != ref.ID || !rows[0].Ref.Branch.IsZero() {
-		return ontology.Effective{}, failure("invalid_params", "epic ontology source is unavailable in the content snapshot")
-	}
-	source, err := service.DecodeOntologySource(rows[0].Body)
-	if err != nil {
-		return ontology.Effective{}, failure("invalid_params", "invalid protected epic ontology source")
-	}
-	snapshot, problems := source.Compile(rows[0].Revision)
-	if len(problems) != 0 {
-		return ontology.Effective{}, failure("invalid_params", "epic ontology source does not compile")
-	}
-	return snapshot.Effective(project), nil
 }
 
 // Scope adapter failures are retryable refusals at the core boundary too.

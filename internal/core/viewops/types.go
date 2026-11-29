@@ -106,6 +106,11 @@ type Config struct {
 	Views              ViewReader
 	Readiness          ReadinessReader
 	DirectBlockers     DirectBlockerSource
+	// OntologySource selects the authoritative bead schema on the content reader.
+	OntologySource service.OntologySourceLocator
+	// BootstrapOntology supplies the built-in schema while native import awaits
+	// installation on an initially empty store. Refresh ends this fallback.
+	BootstrapOntology *service.Ontology
 	// StaleOntologySource selects the configured protected ontology from the
 	// same pinned reader as an age query. If configured, missing/invalid source
 	// refuses and never falls back to the process-local resolver.

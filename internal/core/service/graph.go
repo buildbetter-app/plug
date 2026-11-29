@@ -143,7 +143,7 @@ func (o *Ontology) decodeRecord(record driver.Record) (pipeline.Document, error)
 	if err != nil {
 		return doc, err
 	}
-	return doc, checkRecordImage(o.effective(doc.Project), doc, record.Revision)
+	return doc, ValidateStoredBead(o.effective(doc.Project), doc, record.Revision)
 }
 
 // Get and historical pages decode with the contract visible to their reader.
@@ -163,14 +163,16 @@ func (s *Service) beadReadDecoder(ctx context.Context, reader driver.Reader, his
 		if err != nil {
 			return doc, err
 		}
-		if err := checkRecordImage(contract, doc, record.Revision); err != nil {
+		if err := ValidateStoredBead(contract, doc, record.Revision); err != nil {
 			return doc, failure("internal_error", "invalid persisted bead")
 		}
 		return doc, nil
 	}
 }
 
-func checkRecordImage(contract ontology.Effective, doc pipeline.Document, revision model.Revision) error {
+// ValidateStoredBead checks a structurally decoded image against the field
+// epoch and edge declarations visible in its content snapshot.
+func ValidateStoredBead(contract ontology.Effective, doc pipeline.Document, revision model.Revision) error {
 	if err := violationsError(contract.CheckStoredFields(doc.Type, doc.Fields, revision)); err != nil {
 		return err
 	}

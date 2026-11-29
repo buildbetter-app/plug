@@ -48,32 +48,60 @@ func StaticOntologySource(ref model.Ref) OntologySourceLocator {
 	return func(string) (model.Ref, error) { return ref, nil }
 }
 
-// Overlays for distinct projects can share one protected source. Keep the
-// compiled source for the lifetime of this reader, never across revisions.
-func historicalOntologyResolver(ctx context.Context, reader driver.Reader, locate OntologySourceLocator) func(string) (ontology.Effective, error) {
-	sources := make(map[string]ontology.Snapshot)
-	return func(project string) (ontology.Effective, error) {
-		ref, err := locate(project)
-		if err != nil {
-			return ontology.Effective{}, err
-		}
-		if ref.Validate() != nil || !protectedOntologyRef(ref) {
-			return ontology.Effective{}, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
-		}
-		snapshot, cached := sources[ref.ID]
-		if !cached {
-			var available bool
-			snapshot, available, err = readOntologySnapshot(ctx, reader, ref)
-			if err != nil {
-				return ontology.Effective{}, err
-			}
-			if !available {
-				return ontology.Effective{}, failure("invalid_params", "protected ontology is absent at the requested revision")
-			}
-			sources[ref.ID] = snapshot
-		}
-		return snapshot.Effective(project), nil
+// PinnedOntologies compiles each protected source at most once for one content
+// reader. Different project overlays, and consumers with different locators,
+// can share that source without sharing results across revisions.
+type PinnedOntologies struct {
+	ctx     context.Context
+	reader  driver.Reader
+	sources map[string]*ontology.Snapshot
+}
+
+func NewPinnedOntologies(ctx context.Context, reader driver.Reader) *PinnedOntologies {
+	return &PinnedOntologies{ctx: ctx, reader: reader, sources: make(map[string]*ontology.Snapshot)}
+}
+
+// Lookup distinguishes an absent protected source from an invalid one. Only a
+// host with an explicit bootstrap default may interpret absence as a default.
+func (p *PinnedOntologies) Lookup(locate OntologySourceLocator, project string) (ontology.Effective, bool, error) {
+	if locate == nil {
+		return ontology.Effective{}, false, failure("invalid_params", "a protected ontology source locator is required")
 	}
+	ref, err := locate(project)
+	if err != nil {
+		return ontology.Effective{}, false, err
+	}
+	if ref.Validate() != nil || !protectedOntologyRef(ref) {
+		return ontology.Effective{}, false, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
+	}
+	source, cached := p.sources[ref.ID]
+	if !cached {
+		snapshot, available, err := readOntologySnapshot(p.ctx, p.reader, ref)
+		if err != nil {
+			return ontology.Effective{}, false, err
+		}
+		if available {
+			source = &snapshot
+		}
+		p.sources[ref.ID] = source
+	}
+	if source == nil {
+		return ontology.Effective{}, false, nil
+	}
+	return source.Effective(project), true, nil
+}
+
+func (p *PinnedOntologies) Require(locate OntologySourceLocator, project string) (ontology.Effective, error) {
+	effective, ok, err := p.Lookup(locate, project)
+	if err == nil && !ok {
+		err = failure("invalid_params", "protected ontology is absent at the requested revision")
+	}
+	return effective, err
+}
+
+func historicalOntologyResolver(ctx context.Context, reader driver.Reader, locate OntologySourceLocator) func(string) (ontology.Effective, error) {
+	pinned := NewPinnedOntologies(ctx, reader)
+	return func(project string) (ontology.Effective, error) { return pinned.Require(locate, project) }
 }
 
 // readOntologySnapshot loads the protected source visible in the caller's
