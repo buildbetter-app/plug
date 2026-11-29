@@ -1034,6 +1034,98 @@ func TestClaimNextWithResourcesBindsDirectSelectorAndIntersectsTypes(t *testing.
 	}
 }
 
+func TestReopenedWorkflowChecksStoredRelationsBeforeReadOrCleanup(t *testing.T) {
+	ctx := context.Background()
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	meta := model.WriteMeta{Project: "p", AgentLabel: "owner"}
+	ref := model.Ref{ID: ItemPrefix + "bad-row"}
+	durable := model.Ref{ID: "durable"}
+	for _, direction := range []string{"outbound", "inbound", "parent"} {
+		t.Run(direction, func(t *testing.T) {
+			item := itemState{ID: ref.ID, Project: "p", Status: "open"}
+			bad := model.LinkProperties{"verified": json.RawMessage(`"yes"`)}
+			switch direction {
+			case "outbound":
+				item.Links = []relationState{{From: ref.ID, To: durable, Kind: "review", Properties: bad}}
+			case "inbound":
+				item.Inbound = []relationState{{From: durable.ID, To: ref, Kind: "review", Properties: bad}}
+			case "parent":
+				item.Parent = &durable
+			}
+			raw, err := json.Marshal(persisted{
+				Items:    map[string]itemState{ref.ID: item},
+				Receipts: map[string]receiptState{"expired": {Terminal: true, ExpiresAt: time.Unix(1, 0)}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			storage := &snapshotReadState{testDurableState: &testDurableState{value: append([]byte(nil), raw...), rev: 7}}
+			reopened, err := New(storage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened.WithEdgeValidator(func(project, kind string, props model.LinkProperties) error {
+				if project != "p" || (kind != "review" && kind != "parent-child") {
+					t.Fatalf("wrong schema selection: %s %s", project, kind)
+				}
+				if string(props["verified"]) != "true" {
+					return errors.New("required boolean")
+				}
+				return nil
+			})
+			operations := []func() error{
+				func() error { return reopened.ValidateCheckpointEdges(ctx) },
+				func() error {
+					v, err := reopened.Get(ctx, by, ref, meta)
+					if v.ID != "" {
+						t.Fatal(v.ID)
+					}
+					return err
+				},
+				func() error {
+					v, err := reopened.Relations(ctx, by, durable, meta)
+					if len(v) != 0 {
+						t.Fatal(v)
+					}
+					return err
+				},
+				func() error {
+					v, err := reopened.ListItems(ctx, by, "p", meta)
+					if len(v) != 0 {
+						t.Fatal(v)
+					}
+					return err
+				},
+				func() error {
+					_, err := reopened.Update(ctx, by, ref, map[string]any{"title": "attempt"}, meta)
+					return err
+				},
+			}
+			for i, operation := range operations {
+				var typed *model.Error
+				if err := operation(); !errors.As(err, &typed) || typed.Data.Code != "invalid_params" || typed.Data.Hint != "workflow checkpoint relation violates its ontology" {
+					t.Fatalf("operation %d: %v", i, err)
+				}
+				if storage.reads != i+1 || storage.rev != 7 || !bytes.Equal(raw, storage.value) {
+					t.Fatalf("operation %d replayed a read or changed the checkpoint: reads=%d revision=%d", i, storage.reads, storage.rev)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkflowStartupSkipsCheckpointReadWithoutDeclaredEdges(t *testing.T) {
+	state := &snapshotReadState{testDurableState: &testDurableState{}}
+	p, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.WithEdgeValidatorSource(func() EdgeValidator { return nil })
+	if err := p.ValidateCheckpointEdges(context.Background()); err != nil || state.reads != 0 {
+		t.Fatalf("legacy ontology opened checkpoint during admission: reads=%d err=%v", state.reads, err)
+	}
+}
+
 func TestStagedWorkflowRefusesInvalidFinalRelationWithoutChangingCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	state := &testDurableState{}

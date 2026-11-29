@@ -73,7 +73,7 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 	return func(s *Service) {
 		s.workflow = provider
 		if provider != nil {
-			provider.WithEdgeValidator(s.validateWorkflowEdge)
+			provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
 			// The provider owns the native checkpoint mutation. Install the same
 			// classifier used by the common Writer at that boundary so every
 			// provider-created user-content kind is checked immediately before
@@ -94,9 +94,28 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 	}
 }
 
-func (s *Service) validateWorkflowEdge(project, kind string, properties model.LinkProperties) error {
-	if _, err := s.ontology.effective(project).CheckEdge(kind, properties); err != nil {
-		return failure("invalid_params", err.Error())
+// Resolve once per checkpoint read so every endpoint uses the same immutable
+// ontology. A legacy source with no declared relations needs no edge scan.
+func (s *Service) workflowEdgeValidator() workflowplugin.EdgeValidator {
+	s.ontology.mu.RLock()
+	resolve, enabled := s.ontology.resolve, s.ontology.hasEdgeKinds
+	s.ontology.mu.RUnlock()
+	if !enabled {
+		return nil
+	}
+	return func(project, kind string, properties model.LinkProperties) error {
+		if _, err := resolve(project).CheckEdge(kind, properties); err != nil {
+			return failure("invalid_params", err.Error())
+		}
+		return nil
+	}
+}
+
+// ValidateWorkflowCheckpoint verifies the installed ordinary or source
+// provider during startup. It never performs receipt maintenance.
+func (s *Service) ValidateWorkflowCheckpoint(ctx context.Context) error {
+	if provider := s.workflowProvider(); provider != nil {
+		return provider.ValidateCheckpointEdges(ctx)
 	}
 	return nil
 }

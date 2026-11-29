@@ -767,6 +767,12 @@ func (p *Provider) PrepareSourceRestore(ctx context.Context, plan driver.SourceP
 	if err := prepareSourceRelations(ctx, &value, plan, byHash, raw, entities, used); err != nil {
 		return PreparedSourceRestore{}, err
 	}
+	p.mu.Lock()
+	validate := p.edgeValidator()
+	p.mu.Unlock()
+	if err := validateCheckpointEdges(ctx, value.Items, validate); err != nil {
+		return PreparedSourceRestore{}, err
+	}
 	if err := prepareSourceOrigins(ctx, &value, plan, byHash, raw, entities, used); err != nil {
 		return PreparedSourceRestore{}, err
 	}

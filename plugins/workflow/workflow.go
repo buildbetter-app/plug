@@ -217,9 +217,9 @@ type Provider struct {
 	// provider calls it with the complete set of user-content kinds it is about
 	// to create, immediately before mutating its checkpoint image. Receipts,
 	// audit entries and other operational state are deliberately not included.
-	userContentGuard func([]string) error
-	edgeValidator    func(project, kind string, properties model.LinkProperties) error
-	mu               sync.Mutex
+	userContentGuard    func([]string) error
+	edgeValidatorSource func() EdgeValidator
+	mu                  sync.Mutex
 }
 
 // UserContentGuard is the common rollback-window admission seam for native
@@ -670,22 +670,41 @@ func (p *Provider) WithUserContentGuard(guard UserContentGuard) *Provider {
 	return p
 }
 
-// WithEdgeValidator installs the host's effective ontology check. Staged
-// moves and ordinary workflow edits use the same final edge image.
-func (p *Provider) WithEdgeValidator(validate func(project, kind string, properties model.LinkProperties) error) *Provider {
+// EdgeValidator checks the complete property image of a link in its source
+// project. A nil validator means the compiled ontology has no edge kinds.
+type EdgeValidator func(project, kind string, properties model.LinkProperties) error
+
+func (p *Provider) WithEdgeValidator(validate EdgeValidator) *Provider {
+	return p.WithEdgeValidatorSource(func() EdgeValidator { return validate })
+}
+
+// WithEdgeValidatorSource pins the current ontology for an entire checkpoint
+// observation, including both relation directions and canonical parents.
+func (p *Provider) WithEdgeValidatorSource(resolve func() EdgeValidator) *Provider {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.edgeValidator = validate
+	p.edgeValidatorSource = resolve
 	return p
 }
 
-func (p *Provider) validateItemEdges(item itemState) error {
-	if p.edgeValidator == nil {
+func (p *Provider) edgeValidator() EdgeValidator {
+	if p.edgeValidatorSource == nil {
 		return nil
 	}
+	return p.edgeValidatorSource()
+}
+
+func (p *Provider) validateItemEdges(item itemState) error {
+	if validate := p.edgeValidator(); validate != nil {
+		return validateItemEdges(item, validate)
+	}
+	return nil
+}
+
+func validateItemEdges(item itemState, validate EdgeValidator) error {
 	parentRepresented := false
 	for _, relation := range item.Links {
-		if err := p.edgeValidator(item.Project, relation.Kind, relation.Properties); err != nil {
+		if err := validate(item.Project, relation.Kind, relation.Properties); err != nil {
 			return err
 		}
 		if relation.Kind == "parent-child" && sameRef(&relation.To, item.Parent) {
@@ -693,13 +712,13 @@ func (p *Provider) validateItemEdges(item itemState) error {
 		}
 	}
 	if item.Parent != nil && !parentRepresented {
-		if err := p.edgeValidator(item.Project, "parent-child", nil); err != nil {
+		if err := validate(item.Project, "parent-child", nil); err != nil {
 			return err
 		}
 	}
 	// Workflow edges and their durable endpoints share the authorized project.
 	for _, relation := range item.Inbound {
-		if err := p.edgeValidator(item.Project, relation.Kind, relation.Properties); err != nil {
+		if err := validate(item.Project, relation.Kind, relation.Properties); err != nil {
 			return err
 		}
 	}
@@ -728,6 +747,24 @@ func (p *Provider) WithIdentity(plugin, instance, incarnation string) *Provider 
 }
 
 func (p *Provider) readState(ctx context.Context) (persisted, pluginapi.Revision, error) {
+	return p.readCheckedState(ctx, p.edgeValidator())
+}
+
+// ValidateCheckpointEdges checks an installed or reopened provider before
+// admission. An ontology without edge declarations requires no checkpoint
+// read. This method never expires receipts or writes a replacement image.
+func (p *Provider) ValidateCheckpointEdges(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	validate := p.edgeValidator()
+	if validate == nil {
+		return nil
+	}
+	_, _, err := p.readCheckedState(ctx, validate)
+	return err
+}
+
+func (p *Provider) readCheckedState(ctx context.Context, validate EdgeValidator) (persisted, pluginapi.Revision, error) {
 	var value persisted
 	found, revision, err := p.state.Read(ctx, stateKey, &value)
 	if err != nil {
@@ -748,7 +785,29 @@ func (p *Provider) readState(ctx context.Context) (persisted, pluginapi.Revision
 	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema) {
 		return persisted{}, "", sourceRefusal("missing source-restored image")
 	}
+	if err := validateCheckpointEdges(ctx, value.Items, validate); err != nil {
+		return persisted{}, "", err
+	}
 	return value, revision, nil
+}
+
+// The state decoder has already materialized active items. Walk only their
+// relation maps, without re-decoding source records, origins, or receipts.
+func validateCheckpointEdges(ctx context.Context, items map[string]itemState, validate EdgeValidator) error {
+	if validate == nil {
+		return nil
+	}
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := validateItemEdges(item, validate); err != nil {
+			// The reader may have access to only one project. Keep offending
+			// relation names and identities out of a cross-project refusal.
+			return fail("invalid_params", "workflow checkpoint relation violates its ontology")
+		}
+	}
+	return nil
 }
 
 func (p *Provider) load(ctx context.Context) (persisted, pluginapi.Revision, error) {

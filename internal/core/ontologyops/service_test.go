@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,9 +15,11 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontologymigration"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
+	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 var caller = model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
@@ -144,6 +147,120 @@ func TestProtectedSourceEffectiveReadsSchemasAndIntegrity(t *testing.T) {
 	wantCode(t, err, "not_found")
 	_, err = f.svc.Schema(ctx, caller, "", "issue", "")
 	wantCode(t, err, "project_required")
+}
+
+func TestWorkflowOnlyEdgePreventsUncertifiedSchemaChange(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(f.store, f.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, f.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := model.WriteMeta{Method: "x.workflow.invoke", Project: "p", AgentLabel: "tester", IdempotencyKey: strings.Repeat("1", 64)}
+	run, err := provider.Invoke(ctx, caller, workflowplugin.InvokeRequest{Template: "review", Project: "p", Mode: "ephemeral", Checklist: []workflowplugin.ChecklistItem{{Label: "a", Title: "A"}, {Label: "b", Title: "B"}}}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, right := model.Ref{ID: run.Items[0].ID}, model.Ref{ID: run.Items[1].ID}
+	meta.Method, meta.IdempotencyKey = "bead.link", strings.Repeat("2", 64)
+	if _, err := provider.Link(ctx, caller, workflowplugin.LinkRequest{From: left, To: right, Kind: "review", Properties: model.LinkProperties{"verified": json.RawMessage(`"yes"`)}}, meta); err != nil {
+		t.Fatal(err)
+	}
+	before, err := f.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlay := ontology.Document{EdgeKinds: map[string]ontology.EdgeKind{"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean", Required: true}}}}}
+	raw, err := json.Marshal(overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := f.svc.Plan(ctx, caller, PlanRequest{Project: "p", Document: raw})
+	wantCode(t, err, model.CodeUnsupported)
+	var typed *model.Error
+	if !errors.As(err, &typed) || !strings.Contains(typed.Data.Hint, "workflow checkpoint inventory") || plan.PlanDigest != "" || len(f.svc.plans) != 0 {
+		t.Fatalf("unexpected plan/refusal: %+v, %v", plan, err)
+	}
+	after, err := f.store.Meta(ctx)
+	if err != nil || before.Head != after.Head {
+		t.Fatalf("refused plan changed head: %v -> %v (%v)", before.Head, after.Head, err)
+	}
+	for _, ref := range []model.Ref{left, right} {
+		item, err := provider.Get(ctx, caller, ref, meta)
+		if err != nil || len(item.Links) != 1 || string(item.Links[0].Properties["verified"]) != `"yes"` {
+			t.Fatalf("refused plan changed workflow edge: %+v, %v", item.Links, err)
+		}
+	}
+	// Simulate reopening archived data under a separately supplied protected
+	// catalog. Validation must use the item's project override on admission.
+	snapshot, problems := ontology.Compile(f.base, map[string]ontology.Document{"p": overlay}, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime := service.NewOntology(nil)
+	runtime.Refresh(snapshot)
+	reopened, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := service.New(f.store, f.lease, nil, service.WithWorkflow(reopened), service.WithOntology(runtime))
+	const namespace = "plugin/workflow/default/durable"
+	stored, err := checkpoints.LoadCheckpoint(ctx, namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, host.ValidateWorkflowCheckpoint(ctx), "invalid_params")
+	afterRead, err := checkpoints.LoadCheckpoint(ctx, namespace)
+	if err != nil || !reflect.DeepEqual(stored, afterRead) {
+		t.Fatalf("checking a reopened invalid checkpoint changed it: %v", err)
+	}
+
+}
+
+func TestRelationKeyContinuityPreservesTombstonesAcrossOverlays(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		old, next map[string]ontology.EdgeKind
+		project   string
+		want      model.ErrorCode
+	}{
+		{"remove", map[string]ontology.EdgeKind{"review": {}}, nil, "", "invalid_params"},
+		{"remove_archived", map[string]ontology.EdgeKind{"review": {Archived: true}}, nil, "", "invalid_params"},
+		{"resurrect", map[string]ontology.EdgeKind{"review": {Archived: true}}, map[string]ontology.EdgeKind{"review": {}}, "", "invalid_params"},
+		{"retire_before_certification", map[string]ontology.EdgeKind{"review": {}}, map[string]ontology.EdgeKind{"review": {Archived: true}}, "", model.CodeUnsupported},
+		{"change_property_contract", map[string]ontology.EdgeKind{"review": {Properties: map[string]ontology.Field{"checked": {Type: "boolean"}}}}, map[string]ontology.EdgeKind{"review": {Properties: map[string]ontology.Field{"checked": {Type: "string"}}}}, "", model.CodeUnsupported},
+		{"overlay_fallback_would_resurrect", map[string]ontology.EdgeKind{"review": {}}, nil, "p", "invalid_params"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base := ontology.DefaultDocument()
+			base.EdgeKinds = test.old
+			f := newFixtureWithSource(t, "ontology/test", base)
+			next := base
+			next.EdgeKinds = test.next
+			if test.project != "" {
+				source := service.OntologySource{Base: base, Overlays: map[string]ontology.Document{"p": {EdgeKinds: map[string]ontology.EdgeKind{"review": {Archived: true}}}}}
+				f.seed(t, conformance.FixtureChange{Ref: f.ref, Kind: "ontology", Op: model.OpPatch, Body: marshalSource(t, source)})
+				next = ontology.Document{EdgeKinds: test.next}
+			}
+			raw, err := json.Marshal(next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := f.svc.Plan(context.Background(), caller, PlanRequest{Project: test.project, Document: raw})
+			wantCode(t, err, test.want)
+			if plan.PlanDigest != "" || len(f.svc.plans) != 0 {
+				t.Fatal("an invalid edge plan received an apply permit")
+			}
+		})
+	}
 }
 
 func TestPropertyIndexRequiresDurableCoverageBeforePlanAndApply(t *testing.T) {

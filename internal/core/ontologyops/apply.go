@@ -230,6 +230,9 @@ func (s *Service) protectedRequest(ctx context.Context, by model.PrincipalRef, p
 	if err != nil {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
 	}
+	if err := validateKeyContinuity(current.document, current.compiled, plan.Document, candidate); err != nil {
+		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
+	}
 	beads, err := readFullBeads(ctx, r)
 	if err != nil {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err

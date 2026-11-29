@@ -660,11 +660,9 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			}
 		}
 	}
-	var ontologyRuntime *service.Ontology
-	if config.Ontology == nil || config.NativeImportOntology && meta.Head.IsZero() {
-		ontologyRuntime = service.NewOntology(nil)
-	} else {
-		ontologyRuntime = service.NewOntology(ontologySnapshot.Effective)
+	ontologyRuntime := service.NewOntology(nil)
+	if config.Ontology != nil && !(config.NativeImportOntology && meta.Head.IsZero()) {
+		ontologyRuntime.Refresh(ontologySnapshot)
 	}
 	// Renewal is already running. Complete the current-image upgrade before
 	// any request is admitted; ordinary writes retain their two-second pre phase.
@@ -743,6 +741,12 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	r.Service = service.New(r.Store, r.Lease, writer, serviceOptions...)
 	if err := r.bindSourceWorkflow(r.ctx, meta, previous); err != nil {
 		return fmt.Errorf("composition: recover source workflow: %w", err)
+	}
+	// Recovery already validates source providers before installing them.
+	if !r.Service.SourceRuntimeInstalled() {
+		if err := r.Service.ValidateWorkflowCheckpoint(r.ctx); err != nil {
+			return fmt.Errorf("composition: validate workflow checkpoint edges: %w", err)
+		}
 	}
 	var ontologyService *ontologyops.Service
 	if config.Ontology != nil {

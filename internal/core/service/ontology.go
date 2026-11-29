@@ -24,7 +24,8 @@ type Ontology struct {
 	permissionObserver   TransitionPermissionObserver
 	permissionConfigured bool
 	// Configured resolvers are never advertised as immutable no-plugin sources.
-	defaultOnly bool
+	defaultOnly  bool
+	hasEdgeKinds bool
 }
 
 // TransitionPermissionRequest carries the existing A3 permission guard's
@@ -78,11 +79,15 @@ func WithTransitionPermissionObserver(observer TransitionPermissionObserver) Ont
 
 func NewOntology(resolve func(string) ontology.Effective, options ...OntologyOption) *Ontology {
 	defaultOnly := resolve == nil
+	// A custom resolver may provide declarations on any project. Once we
+	// have a compiled snapshot, Refresh can prove the whole catalog empty.
+	hasEdgeKinds := true
 	if resolve == nil {
 		base := ontology.Default()
+		hasEdgeKinds = base.HasEdgeKinds()
 		resolve = func(string) ontology.Effective { return base }
 	}
-	o := &Ontology{resolve: resolve, now: time.Now, defaultOnly: defaultOnly}
+	o := &Ontology{resolve: resolve, now: time.Now, defaultOnly: defaultOnly, hasEdgeKinds: hasEdgeKinds}
 	for _, option := range options {
 		if option != nil {
 			option(o)
@@ -99,6 +104,7 @@ func (o *Ontology) Refresh(snapshot ontology.Snapshot) {
 	o.mu.Lock()
 	o.resolve = snapshot.Effective
 	o.defaultOnly = false
+	o.hasEdgeKinds = snapshot.HasEdgeKinds()
 	o.mu.Unlock()
 }
 

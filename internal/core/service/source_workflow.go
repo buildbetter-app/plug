@@ -87,7 +87,10 @@ func (s *Service) InstallVerifiedSourceWorkflow(ctx context.Context, provider *w
 	if matched != 1 {
 		return driver.ErrConflict
 	}
-	provider.WithEdgeValidator(s.validateWorkflowEdge)
+	provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
+	if err := provider.ValidateCheckpointEdges(ctx); err != nil {
+		return err
+	}
 	installed := &sourceWorkflow{
 		provider: provider, binding: commit.Providers[0], commitRecord: evidence, originDigest: originDigest,
 		digest: commit.RequestHash, profile: bound, restoreTime: change.Time,
@@ -144,7 +147,10 @@ func (s *Service) RebindSourceWorkflow(ctx context.Context, previous *Service, b
 		return false, err
 	}
 	rebound := *bound
-	rebound.provider = provider.WithEdgeValidator(s.validateWorkflowEdge)
+	rebound.provider = provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
+	if err := provider.ValidateCheckpointEdges(ctx); err != nil {
+		return false, err
+	}
 	if !s.source.CompareAndSwap(nil, &rebound) {
 		return false, driver.ErrConflict
 	}

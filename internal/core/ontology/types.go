@@ -350,6 +350,23 @@ type Snapshot struct {
 	migrationRevision model.Revision
 }
 
+// HasEdgeKinds includes archived declarations because records using an
+// archived kind still require validation.
+func (e Effective) HasEdgeKinds() bool { return len(e.document.EdgeKinds) != 0 }
+
+// HasEdgeKinds covers the base and every effective project override.
+func (s Snapshot) HasEdgeKinds() bool {
+	if s.base.HasEdgeKinds() {
+		return true
+	}
+	for _, e := range s.projects {
+		if e.HasEdgeKinds() {
+			return true
+		}
+	}
+	return false
+}
+
 // AtSourceRevision binds authored definitions to the observed protected row.
 // Its migration marker is the only authority to change the field contract.
 func (s Snapshot) AtSourceRevision(observed model.Revision, marker *model.Revision) (Snapshot, []Problem) {
