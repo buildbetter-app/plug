@@ -144,3 +144,91 @@ func decodeJSON(data []byte, dst any) error {
 	}
 	return nil
 }
+
+// VisitJSONObject visits the immediate members of a syntactically validated
+// JSON object in wire order, including repeated names. Values borrow the input
+// buffer. The caller's normal JSON decoder still validates nested value syntax.
+func VisitJSONObject(raw []byte, visit func(name string, value []byte) error) error {
+	const space = " \t\n\r"
+	raw = bytes.Trim(raw, space)
+	if len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' {
+		return fmt.Errorf("expected JSON object")
+	}
+	raw = bytes.TrimSpace(raw[1 : len(raw)-1])
+	for len(raw) != 0 {
+		if raw[0] != '"' {
+			return fmt.Errorf("expected JSON member name")
+		}
+		end := quotedJSONEnd(raw)
+		if end < 0 {
+			return fmt.Errorf("unterminated JSON member name")
+		}
+		var name string
+		if err := json.Unmarshal(raw[:end], &name); err != nil {
+			return err
+		}
+		raw = bytes.TrimLeft(raw[end:], space)
+		if len(raw) == 0 || raw[0] != ':' {
+			return fmt.Errorf("missing JSON member value")
+		}
+		raw = bytes.TrimLeft(raw[1:], space)
+		i, depth := 0, 0
+		for i < len(raw) {
+			switch raw[i] {
+			case '"':
+				n := quotedJSONEnd(raw[i:])
+				if n < 0 {
+					return fmt.Errorf("unterminated JSON string")
+				}
+				i += n
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth < 0 {
+					return fmt.Errorf("unexpected JSON closing delimiter")
+				}
+			}
+			if raw[i] == ',' && depth == 0 {
+				break
+			}
+			i++
+		}
+		value := bytes.TrimRight(raw[:i], space)
+		if len(value) == 0 || depth != 0 {
+			return fmt.Errorf("incomplete JSON member value")
+		}
+		if err := visit(name, value); err != nil {
+			return err
+		}
+		if i == len(raw) {
+			break
+		}
+		raw = bytes.TrimLeft(raw[i+1:], space)
+		if len(raw) == 0 {
+			return fmt.Errorf("trailing JSON member separator")
+		}
+	}
+	return nil
+}
+
+// Find the closing quote without walking long ordinary strings byte by byte.
+func quotedJSONEnd(raw []byte) int {
+	for start := 1; start < len(raw); {
+		n := bytes.IndexByte(raw[start:], '"')
+		if n < 0 {
+			break
+		}
+		quote := start + n
+		j := quote
+		for j > 0 && raw[j-1] == '\\' {
+			j--
+		}
+		if (quote-j)%2 == 0 {
+			return quote + 1
+		}
+		start = quote + 1
+	}
+	return -1
+}
