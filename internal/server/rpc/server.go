@@ -507,6 +507,9 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if _, retired := port.WorkflowNodeReplay(ctx); retired != nil {
 		replayed = true
 	}
+	if s.nodeAddresses && isWorkflowReadback(method) {
+		return response(id, "result", s.workflowReadback(ctx, by, bound.desc, meta, params, result), replayed)
+	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return s.failure(id, "internal_error", "", nil)

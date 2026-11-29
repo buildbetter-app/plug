@@ -15,6 +15,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
@@ -224,6 +225,47 @@ func TestWorkflowWritesPublicationAuthorityFence(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type markedWorkflowWriteDelegate struct{ *workflowWriteRevokingDelegate }
+
+func (markedWorkflowWriteDelegate) NodeReferencesEnabled(context.Context) (bool, error) {
+	return true, nil
+}
+
+func TestMarkedWorkflowInvokeKeepsSuccessWhenAuthorityChangesAfterWrite(t *testing.T) {
+	f := newWorkflowClaimNextFixture(t)
+	ctx := rpc.WithPrincipal(t.Context(), f.by)
+	delegate := &workflowWriteRevokingDelegate{Service: f.domain}
+	f.app.Service.delegate = markedWorkflowWriteDelegate{delegate}
+	registry, err := rpc.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rpc.BindService(registry, f.app.Service); err != nil {
+		t.Fatal(err)
+	}
+	server, err := rpc.NewForLease(ctx, registry, rpc.Config{Incarnation: f.app.Namespace.Incarnation, DefaultProject: "project", AuthMode: "authenticated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := workflowWriteCheckpoint(t, f)
+	delegate.after = func() { f.revoke(t) }
+	params := workflowWriteParams(t, f, "x.workflow.invoke")
+	params["_meta"] = map[string]any{"idempotencyKey": fmt.Sprintf("%032x", 266), "agent": "fixture"}
+	input, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "marked-write", "method": "x.workflow.invoke", "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply workflowClaimNextReply
+	if err := json.Unmarshal(server.Dispatch(ctx, input), &reply); err != nil {
+		t.Fatal(err)
+	}
+	workflowWriteSuccess(t, reply)
+	after := workflowWriteCheckpoint(t, f)
+	if string(reply.Result) != `{"plane":"ephemeral","items":[]}` || after.Generation <= before.Generation || !bytes.Contains(after.Payload, []byte("private first item")) {
+		t.Fatalf("expected committed invocation and bounded response, generation %d to %d, result %s", before.Generation, after.Generation, reply.Result)
 	}
 }
 

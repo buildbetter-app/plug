@@ -2135,6 +2135,7 @@ internal/integration/scoperehearsal/publish.go
 internal/integration/scoperehearsal/report_access_test.go
 internal/integration/scoperehearsal/scope_authority_test.go
 internal/integration/scoperehearsal/stock_transport_test.go
+internal/integration/scoperehearsal/workflow_readback_test.go
 internal/integration/sqliteacceptance/BUILD.bazel
 internal/integration/sqliteacceptance/README.md
 internal/integration/sqliteacceptance/durability_test.go
@@ -2402,6 +2403,7 @@ internal/server/rpc/rpc_test.go
 internal/server/rpc/server.go
 internal/server/rpc/service.go
 internal/server/rpc/workflow_integration_test.go
+internal/server/rpc/workflow_readback.go
 internal/server/transport/httpjson/BUILD.bazel
 internal/server/transport/httpjson/README.md
 internal/server/transport/httpjson/admission_test.go

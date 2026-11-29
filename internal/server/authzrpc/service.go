@@ -555,6 +555,9 @@ func (s *GuardedService) WorkflowInvoke(ctx context.Context, by model.PrincipalR
 	if err != nil {
 		return workflowplugin.InvokeResult{}, err
 	}
+	if service.MarkedNodeRequest(ctx) {
+		return out, nil
+	}
 	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return workflowplugin.InvokeResult{}, err
 	}

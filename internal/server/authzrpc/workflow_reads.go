@@ -8,6 +8,40 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/service"
 )
 
+// WithWorkflowReadback fences the complete marked projection with the current
+// authority. A failed read check here only affects disclosure of the result.
+func (s *GuardedService) WithWorkflowReadback(ctx context.Context, by model.PrincipalRef, project, agent string, projectResult func(func(model.Ref) bool)) bool {
+	delegate, ok := s.delegate.(interface {
+		WithWorkflowReadback(context.Context, model.PrincipalRef, string, string, func(func(model.Ref) bool)) bool
+	})
+	if !ok {
+		return false
+	}
+	_, snapshot, closeReader, err := s.current(ctx, nil)
+	if err != nil {
+		return false
+	}
+	defer closeReader()
+	decision, err := s.checker.BindAuthorization(ctx, snapshot, by, authz.Read, authz.Bead, "bead.get")
+	if err != nil {
+		return false
+	}
+	binding, err := s.checker.readAuthorityBinding(ctx, decision.request.Request().Caller, decision.slice, snapshot)
+	if err != nil {
+		return false
+	}
+	projected := delegate.WithWorkflowReadback(ctx, by, project, agent, func(read func(model.Ref) bool) {
+		projectResult(func(ref model.Ref) bool {
+			if !read(ref) {
+				return false
+			}
+			allowed, err := decision.Check(ctx, []model.Ref{ref})
+			return err == nil && allowed[0]
+		})
+	})
+	return projected && s.checker.ValidateReadAuthorityBinding(ctx, by, binding) == nil
+}
+
 // Workflow ownership is enforced by the provider. It does not replace the
 // current project policy, whose resource is the immutable registry Ref.
 func (c *Checker) workflowRead(ctx context.Context, caller authz.Caller, authority *slice, method, project string) (bool, error) {
