@@ -27,8 +27,11 @@ authorization benchmark. The impact census is at
 ## Ontology shape
 
 The current ontology document keeps `statuses`, `workflows`, `types`, and
-`gate_kinds`. The following top-level members are added. Unknown members remain
-strictly rejected by the ontology decoder.
+`gate_kinds`. The following example shows the planned default after index
+certification. The default ontology in slices 1 and 2 declares no property
+index. It may declare `membership-by-source` once slice 3 supplies certified
+coverage.
+The ontology decoder rejects unknown members.
 
 ```json
 {
@@ -73,7 +76,7 @@ strictly rejected by the ontology decoder.
   },
   "allocator": {
     "default_prefix": null,
-    "id_shape": "base36-counter",
+    "id_shape": "hex-counter",
     "id_min_length": 10,
     "prefix_resolver": "global-default"
   }
@@ -81,12 +84,11 @@ strictly rejected by the ontology decoder.
 ```
 
 The default allocator has no prefix. With no trusted hook or plugin decision,
-a new ID is a lowercase base36 token from the store's monotonic allocator
-counter, left-padded to at least 10 characters, for example
-`0000000001`. The width increases by one when the counter no longer fits the
-current width. This makes no-hook IDs short and readable while preserving a
-deterministic growth rule. Prefix hooks prepend a validated prefix to the same
-suffix. All IDs and slugs share one uniqueness registry, including archived
+a new ID encodes the store's monotonic allocator counter in lowercase
+hexadecimal (`0–9`, `a–f`), left-padded with zeros to at least ten characters.
+Counter 26 produces `000000001a`. After `ffffffffff` the next token is
+`10000000000`. Prefix hooks prepend a validated prefix to the same suffix.
+All IDs and slugs share one uniqueness registry, including archived
 records and slug tombstones. A candidate that equals any ID or slug is refused
 and the allocator advances before publication.
 
@@ -377,17 +379,20 @@ Archived Beads source data and historical bodies keep their original spelling.
 ## Node references and URI scheme
 
 The canonical URI is `plug://<authority>/<id-or-slug>[?rev=<natural>]`.
-`<authority>` is the DNS name that identifies a Plug ledger in a distributed
-deployment. It is lowercase and percent-encoded as an authority. Several
-ledgers may share one host by running one Plug process per ledger behind a
-reverse proxy that routes their DNS names. The empty authority form
+`<authority>` is an operator-controlled lowercase DNS name for the reachable
+ledger endpoint. Moving the ledger preserves its URIs by repointing DNS.
+Several ledgers may share a host by running one Plug process per ledger behind
+a reverse proxy that routes by hostname. The empty authority form
 `plug:///<id-or-slug>` addresses the caller's configured default ledger.
+Browsers use `https://<authority>/<id-or-slug>[?rev=<natural>]` with the
+same node lookup, revision and authorization rules.
 
 ```text
-plug://ledger-prod/0000000001
-plug://ledger-prod/payments
-plug://ledger-prod/0000000001?rev=812
+plug://plug.example.com/0000000001
+plug://plug.example.com/payments
+plug://plug.example.com/0000000001?rev=812
 plug:///payments
+https://plug.example.com/payments?rev=812
 ```
 
 The path value is one percent-encoded segment. Resolution authenticates the
@@ -467,13 +472,13 @@ IDs. A duplicate abbreviation is rejected or explicitly overridden before a
 project can be a home scope.
 
 For a project node the plugin's prefix decision is `prj-` followed by the
-allocator's base36 suffix. For an issue-like node with exactly one active
+allocator's lowercase hexadecimal suffix. For an issue-like node with exactly one active
 home scope, it reads that project's stored abbreviation and chooses the
 abbreviation plus `-` as the prefix. If the declared membership rule has no
 unique home target, the plugin refuses creation rather than guessing. For
 other node types, or for a missing hook decision, the global nil prefix and
-adaptive base36 shape apply. These are plugin decisions passed through the generic
-`PrefixResolver`, not core special cases.
+adaptive hexadecimal shape apply. The plugin passes its prefix decisions
+through the generic `PrefixResolver`.
 
 When a caller leaves `slug` unset, the plugin derives it from `name` using the
 slug canonicalizer. It reserves the base candidate in the same transaction as
@@ -572,8 +577,11 @@ images. Ontology apply certifies a new index before making it available and
 retires removed definitions with their generation. Historical queries use
 revisioned images or indexes with verified coverage at that revision.
 
-Slice 2 exposes the index schema and staged keys. A protected source that
-requests an active property index receives an explicit coverage refusal.
+Slices 1 and 2 expose the declaration schema and stage property-index keys
+within a transaction. A protected ontology plan that requests an active
+property index returns `unsupported` without a plan digest. Apply revalidates
+the stored candidate and returns `ontology_plan_stale` if it requests an
+uncertified index.
 Endpoint coverage cannot prove that an index added by an ontology edit covers
 edges created under an earlier definition. Slice 3 enables activation after
 its builder scans existing source images, records the definition and ontology
@@ -834,18 +842,22 @@ live server working until the migration boundary.
 1. **Contract and ontology declaration.** Add the fixed node core, typed
    project fields, `date`/`timestamp`/`node_ref` field kinds, edge-kind
    property schemas, scope membership validation, typed selector, OpenRPC
-   spelling, declared generic property indexes, nullable slugs, and the ID/slug
-   reference union. Add the optional priority/template fields to the default
-   issue-like declarations, generic per-type ready ordering and field guards,
+   spelling, the property-index declaration format, nullable slugs and the
+   ID/slug reference union. Add the optional priority/template fields to the
+   default issue-like declarations, generic per-type ready ordering and field guards,
    and keep pre-`R` D25 decoding intact. Start this slice
    in parallel with slice 2.
 2. **Additive graph and storage model.** Implement declared edge kinds and
-   properties, generic endpoint indexes, opt-in field/property indexes and
-   final-image validation. Exercise direct reads on disposable migrated stores.
+   typed properties, generic endpoint indexes, opt-in field indexes, staged
+   property-index keys and final-image validation. Exercise direct reads on
+   disposable migrated stores.
 3. **Migration planner and replay.** Add the source scan, project-node and
    edge plan, migration changeset, dual decoder, idempotency digest, and shadow
    rehearsal harness. Include provider-backed membership and the admitted
-   source-to-scope mapping in the sealed plan and restart readback.
+   source-to-scope mapping in the sealed plan and restart readback. Build
+   and certify durable property indexes and any declared scope closure over
+   existing ordinary and workflow records. The default ontology can add its
+   home-lookup declaration with this certification or in a later slice.
 4. **Allocator separation.** Add the nil global default allocator, trusted
    `PrefixResolver`, decision binding, allocator locks, and replay use of the
    recorded decision.
@@ -863,9 +875,14 @@ live server working until the migration boundary.
 8. **Beads import restriction.** Gate forward import on `beads-import`, verify
    provenance and typed routing on cold recovery, and separate the forward
    provenance verifier from reverse execution before slice 10.
-9. **Measured cutover.** After rehearsal and Nikhil's go, root quiesces
-   writers, publishes `R` and switches the server contract. In that same
-   maintenance window root switches the **plug-ledger skill**,
+9. **Measured cutover.** Certified property and closure indexes are a
+   prerequisite for publishing `R`. On the rehearsal copy, record each
+   declared property index and required nested-scope closure, its ontology
+   generation and its coverage interval. Verify that every interval covers
+   the rehearsed migration revision. After rehearsal and Nikhil's go, root
+   quiesces writers, verifies coverage at the live migration revision,
+   publishes `R` and switches the server contract. In the same maintenance
+   window root switches the **plug-ledger skill**,
    **`~/.agents/AGENTS.md`**, **`plug-list.py`**, **plug-console** and
    **BuildBetter agents via their coordinator**, plus any additional callers
    found in the consumer inventory. The Plug console owner is agent
@@ -923,7 +940,7 @@ receipts.
   indexes, declared property indexes, closure revision, historical predicates,
   and claim lock/recheck.
 - Prefix and allocator tests prove the nil global default uses lowercase
-  base36 monotonic IDs at minimum width ten, grows width at the boundary,
+  hexadecimal monotonic IDs at minimum width ten, grows width at the boundary,
   advances on ID/slug/tombstone collision, and preserves existing IDs. They
   also prove the plugin's `prj-` project prefix and abbreviation-derived ticket
   prefixes run before minting, bind the decision into the changeset, and are
