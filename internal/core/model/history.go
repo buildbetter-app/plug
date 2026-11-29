@@ -10,6 +10,13 @@ import (
 	"time"
 )
 
+// Scope migration records are immutable, revision-bound history identities.
+const (
+	ScopeMigrationClass     = "projects-as-nodes/v1"
+	ScopeMigrationMarkerID  = "migration/" + ScopeMigrationClass
+	ScopeMigrationMappingID = ScopeMigrationMarkerID + "/mapping"
+)
+
 // ProviderAllocation binds the newly issued opaque IDs to the exact checkpoint
 // published at this revision. No provider body or private item ID enters history.
 type ProviderAllocation struct {

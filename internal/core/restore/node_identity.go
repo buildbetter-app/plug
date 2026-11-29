@@ -3,12 +3,10 @@ package restore
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -16,13 +14,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
-
-const identityMember = "allocator/node-identities.json"
-
-type archiveIdentityRow struct {
-	Key   string `json:"key"`
-	Value []byte `json:"value"`
-}
 
 // appendNodeIdentity copies the permanent spelling and prefix counters at the
 // same pinned head as records. The tar digest binds their exact logical bytes.
@@ -98,7 +89,7 @@ func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader
 			return err
 		}
 	}
-	members[identityMember] = data
+	members[dumpformat.NativeIdentityMember] = data
 	return nil
 }
 
@@ -325,66 +316,16 @@ func encodeIdentityArchive(rows []driver.DerivedRow, head model.Revision) ([]byt
 }
 
 func checkedIdentityArchive(rows []driver.DerivedRow, head model.Revision) ([]byte, *allocationHistory, error) {
-	entries := make([]archiveIdentityRow, 0, len(rows))
-	counters := map[string]uint64{}
-	names := map[string]driver.NameReservation{}
-	providers := map[model.Revision][]string{}
-	for _, row := range rows {
-		if len(entries) > 0 && entries[len(entries)-1].Key >= row.Key || row.Index != nil {
-			return nil, nil, fmt.Errorf("invalid node identity archive ordering or index")
-		}
-		switch {
-		case strings.HasPrefix(row.Key, driver.NameRegistryPrefix):
-			name, claim, err := driver.DecodeNameReservation(row)
-			if err != nil {
-				return nil, nil, err
-			}
-			for _, rev := range []model.Revision{claim.From, claim.Retired} {
-				if cmp, err := rev.Compare(head); err != nil || cmp > 0 {
-					return nil, nil, fmt.Errorf("node identity revision exceeds dump head")
-				}
-			}
-			names[name] = claim
-			if claim.ProviderSeal != "" {
-				providers[claim.From] = append(providers[claim.From], name)
-			}
-		case strings.HasPrefix(row.Key, "identity/v1/counter/"):
-			prefix := strings.TrimPrefix(row.Key, "identity/v1/counter/")
-			if prefix != "" && !model.ValidNodePrefix(prefix) || len(row.Value) != 8 || binary.BigEndian.Uint64(row.Value) == 0 {
-				return nil, nil, fmt.Errorf("invalid node allocation counter")
-			}
-			counters[prefix] = binary.BigEndian.Uint64(row.Value)
-		default:
-			return nil, nil, fmt.Errorf("unknown identity row %q", row.Key)
-		}
-		entries = append(entries, archiveIdentityRow{row.Key, row.Value})
+	data, inventory, err := dumpformat.EncodeNativeIdentityMember(rows, head)
+	if err != nil {
+		return nil, nil, err
 	}
-	for name, claim := range names {
-		switch claim.Kind {
-		case driver.NameSlug:
-			owner := names[claim.ID]
-			if owner.Kind != driver.NameID || (owner.CurrentSlug == name) != claim.Retired.IsZero() {
-				return nil, nil, fmt.Errorf("slug reservation differs from its owner")
-			}
-		case driver.NameID:
-			if claim.CurrentSlug != "" {
-				slug := names[claim.CurrentSlug]
-				if slug.Kind != driver.NameSlug || slug.ID != claim.ID || !slug.Retired.IsZero() {
-					return nil, nil, fmt.Errorf("node reservation differs from its current slug")
-				}
-			}
-		}
-	}
-	data, err := json.Marshal(entries)
-	return data, &allocationHistory{providers: providers, names: names, counters: counters, minted: map[string]bool{}, high: map[string]uint64{}}, err
+	return data, newAllocationHistory(inventory), nil
 }
 
 // Native head restore creates revision one of a new incarnation. It cannot
 // preserve the cutover's revision-bound seal, slug intervals or receipts.
-func checkIdentityRestore(a *dumpformat.Archive, rows []driver.Record) error {
-	if _, ok := a.NativeMember(identityMember); ok {
-		return fmt.Errorf("head restore cannot preserve the node identity registry and migration history")
-	}
+func checkIdentityRestore(rows []driver.Record) error {
 	for _, row := range rows {
 		if row.Ref.ID == scopemigration.MarkerID {
 			return fmt.Errorf("head restore cannot preserve the projects-as-nodes migration seal")

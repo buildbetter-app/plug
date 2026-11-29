@@ -1,7 +1,6 @@
 package restore
 
 import (
-	"bytes"
 	"fmt"
 	"strconv"
 
@@ -23,30 +22,27 @@ type allocationHistory struct {
 	high        map[string]uint64
 }
 
+func newAllocationHistory(inventory *dumpformat.NativeIdentityInventory) *allocationHistory {
+	return &allocationHistory{
+		providers: inventory.Providers, names: inventory.Names, counters: inventory.Counters,
+		minted: map[string]bool{}, high: map[string]uint64{},
+	}
+}
+
 func readAllocationHistory(a *dumpformat.Archive) (*allocationHistory, error) {
-	data, ok := a.NativeMember(identityMember)
+	data, ok := a.NativeMember(dumpformat.NativeIdentityMember)
 	if !ok {
 		return nil, nil
-	}
-	var rows []archiveIdentityRow
-	if err := decodeNativeLine(data, &rows); err != nil {
-		return nil, err
-	}
-	decoded := make([]driver.DerivedRow, 0, len(rows))
-	for _, row := range rows {
-		decoded = append(decoded, driver.DerivedRow{Key: row.Key, Value: row.Value})
 	}
 	head, err := strconv.ParseUint(a.Manifest().NativeHead, 10, 64)
 	if err != nil {
 		return nil, err
 	}
-	canonical, out, err := checkedIdentityArchive(decoded, model.Natural64(head))
+	inventory, err := dumpformat.DecodeNativeIdentityMember(data, model.Natural64(head))
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(canonical, data) {
-		return nil, fmt.Errorf("noncanonical native identity archive")
-	}
+	out := newAllocationHistory(inventory)
 	records, ok := a.NativeMember("records/native.ndjson")
 	if !ok {
 		return nil, fmt.Errorf("missing native records for identity archive")

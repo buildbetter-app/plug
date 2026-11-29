@@ -10,9 +10,9 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 )
 
-const Class = "projects-as-nodes/v1"
-const MappingID = "migration/" + Class + "/mapping"
-const MarkerID = "migration/" + Class
+const Class = model.ScopeMigrationClass
+const MappingID = model.ScopeMigrationMappingID
+const MarkerID = model.ScopeMigrationMarkerID
 
 type NodeRef = recordimage.NodeRef
 

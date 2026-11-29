@@ -29,7 +29,7 @@ func TestNativeIdentityArchivePreservesRetirementsAndRefusesHeadRestore(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decoded []archiveIdentityRow
+	var decoded []driver.DerivedRow
 	if err := json.Unmarshal(raw, &decoded); err != nil || len(decoded) != len(rows) {
 		t.Fatalf("decoded %s: %v", raw, err)
 	}
@@ -41,10 +41,10 @@ func TestNativeIdentityArchivePreservesRetirementsAndRefusesHeadRestore(t *testi
 	if _, err := encodeIdentityArchive(rows, "3"); err == nil {
 		t.Fatal("dump accepted a future retirement")
 	}
-	if err := checkIdentityRestore(nil, []driver.Record{{Ref: model.Ref{ID: "item-1"}, Kind: "bead", Body: json.RawMessage(`{"id":"item-1","name":"Item","slug":"new"}`)}}); err == nil {
+	if err := checkIdentityRestore([]driver.Record{{Ref: model.Ref{ID: "item-1"}, Kind: "bead", Body: json.RawMessage(`{"id":"item-1","name":"Item","slug":"new"}`)}}); err == nil {
 		t.Fatal("head restore admitted identity without exact migration history")
 	}
-	if err := checkIdentityRestore(nil, []driver.Record{{Ref: model.Ref{ID: "item-1"}, Kind: "bead", Body: json.RawMessage(`{"id":"item-1","fields":{"title":"Item"}}`)}}); err != nil {
+	if err := checkIdentityRestore([]driver.Record{{Ref: model.Ref{ID: "item-1"}, Kind: "bead", Body: json.RawMessage(`{"id":"item-1","fields":{"title":"Item"}}`)}}); err != nil {
 		t.Fatal(err)
 	}
 }

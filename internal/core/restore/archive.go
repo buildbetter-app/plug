@@ -1299,7 +1299,7 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 	}
 	if archive.Native() && archive.Manifest().History == "head" {
-		if err := checkIdentityRestore(archive, records); err != nil {
+		if err := checkIdentityRestore(records); err != nil {
 			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 		}
 		if err := checkHeadRestoreMigration(records); err != nil {
@@ -1598,6 +1598,11 @@ func validateSupportedArchive(archive *dumpformat.Archive) error {
 	}
 	if snapshot.StoreID != driver.StoreID(manifest.NativeStoreID) || snapshot.Incarnation != manifest.NativeIncarnation || snapshot.At.String() != manifest.NativeHead {
 		return driver.NewNativeAllocatorSnapshotError(driver.NativeAllocatorSourceMismatch, fmt.Errorf("allocator snapshot does not match native manifest"))
+	}
+	// This reader has validated every member and bound the canonical manifest.
+	// Current-image publication at revision one cannot preserve registry history.
+	if _, marked := manifest.Files[dumpformat.NativeIdentityMember]; marked {
+		return fmt.Errorf("head restore cannot preserve the node identity registry and migration history")
 	}
 	return nil
 }

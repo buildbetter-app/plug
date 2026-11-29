@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/cli"
 	"github.com/buildbetter-app/plugs/internal/client"
+	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
@@ -658,9 +660,14 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 
 func identityOntology(t *testing.T, store driver.Store) *service.Ontology {
 	t.Helper()
+	return identityOntologyAt(t, store, nil)
+}
+
+func identityOntologyAt(t *testing.T, store driver.Store, at *service.AsOf) *service.Ontology {
+	t.Helper()
 	ctx := t.Context()
 	ref := model.RefByID("ontology/test", "0")
-	r, err := service.ReadAsOf(ctx, store, nil)
+	r, err := service.ReadAsOf(ctx, store, at)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2146,6 +2153,216 @@ func (r identityDumpReader) VisitRetainedAllocationReceipts(ctx context.Context,
 		return visit(digest, entry)
 	})
 }
+func TestMigratedNativeDumpReadAndRestore(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1, func(source *ontology.Source) {
+		workflow := source.Base.Workflows["issue"]
+		workflow.Transitions = []ontology.Rule{{From: []string{"todo"}, To: "in_progress"}}
+		source.Base.Workflows["issue"] = workflow
+	})
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	open := func() (driver.Store, *service.Service, func()) {
+		t.Helper()
+		store := openSQLite(t, path)
+		lease, err := store.Lease(ctx, "native-backup", driver.LeaseTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeStore := func() {
+			lease.Release(ctx)
+			store.Close()
+		}
+		// The fixture edits node names only. Load the unchanged protected source
+		// at its certified revision on both opens. Receipt replay exercises the
+		// reopened store independently of current-head selection coverage.
+		runtime := identityOntologyAt(t, store, &service.AsOf{Revision: model.Natural64(proof.Commitment.Revision)})
+		writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
+		access := func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil }
+		svc := service.New(store, lease, writer, service.WithOntology(runtime), service.WithNodeReferenceAccess("plug.example.com", access))
+		if marked, err := svc.NodeReferencesEnabled(ctx); err != nil || !marked {
+			closeStore()
+			t.Fatalf("reopened node reference service: marked=%t, %v", marked, err)
+		}
+		return store, svc, closeStore
+	}
+
+	create := service.CreateRequest{Type: "team", Name: "Studio", Slug: json.RawMessage(`"studio"`), Fields: map[string]any{}}
+	write := model.WriteMeta{Project: "ignored", IdempotencyKey: strings.Repeat("ab", 16)}
+	var minted, renamed model.Commit
+	func() {
+		_, svc, closeStore := open()
+		defer closeStore()
+		var err error
+		minted, err = svc.Create(ctx, by, create, write)
+		if err != nil || len(minted.Results) != 1 || minted.Results[0].PrefixDecision == nil || minted.Results[0].PrefixDecision.Counter != "1" {
+			t.Fatalf("create: %+v, %v", minted, err)
+		}
+		renamed, err = svc.Update(ctx, by, service.UpdateRequest{ID: minted.Results[0].Ref, Slug: json.RawMessage(`"studio-north"`)}, model.WriteMeta{Project: write.Project, IdempotencyKey: strings.Repeat("ba", 16)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}()
+	store, svc, closeStore := open()
+	defer closeStore()
+	replay, err := svc.Create(ctx, by, create, write)
+	if err != nil || !bytes.Equal(testJSON(t, replay), testJSON(t, minted)) {
+		t.Fatalf("allocation receipt on reopen: %+v, %v", replay, err)
+	}
+	meta, err := store.Meta(ctx)
+	if err != nil || meta.Head != renamed.Revision {
+		t.Fatalf("reopened head: %+v, %v", meta, err)
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	changes, err := reader.Changesets(ctx, nil, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var history bytes.Buffer
+	var cutover, issuing bool
+	for _, cs := range changes {
+		history.Write(testJSON(t, cs))
+		history.WriteByte('\n')
+		if cs.Revision == model.Natural64(proof.Commitment.Revision) {
+			cutover = cs.Kind == model.ChangesetMigration && len(cs.Chain) > 0
+		}
+		if cs.Revision == minted.Revision {
+			issuing = cs.Allocations[minted.Results[0].Ref.ID].Counter == "1" && cs.AllocationReceiptDigest != ""
+		}
+	}
+	if !cutover || !issuing {
+		t.Fatalf("source receipt coverage: migration=%t allocation=%t", cutover, issuing)
+	}
+	versions, err := reader.Versions(ctx, minted.Results[0].Ref, driver.PageReq{Limit: 100})
+	if err != nil || len(versions.Items) != 2 {
+		t.Fatalf("source versions: %v, %v", versions.Items, err)
+	}
+	for _, mode := range []string{"full", "head"} {
+		raw, mf, err := restore.Dump(ctx, store, mode)
+		if err != nil {
+			t.Fatalf("%s dump: %v", mode, err)
+		}
+		t.Run(mode+" reader", func(t *testing.T) {
+			archive, err := dumpformat.Read(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer archive.ReleaseNativeDecoded()
+			if !archive.Native() || archive.SHA256() != hashBytes(raw) || !bytes.Equal(testJSON(t, archive.Manifest()), testJSON(t, mf)) {
+				t.Fatal("portable reader changed the native archive commitment")
+			}
+			registry, ok := archive.NativeMember("allocator/node-identities.json")
+			if !ok || hashBytes(registry) != mf.Files["allocator/node-identities.json"].SHA256 {
+				t.Fatal("missing or altered identity registry")
+			}
+			var rows []driver.DerivedRow
+			if err := json.Unmarshal(registry, &rows); err != nil {
+				t.Fatal(err)
+			}
+			actual, err := reader.DerivedRows(ctx, driver.DerivedReferenceIndex, "identity/v1/")
+			if err != nil || !slices.EqualFunc(rows, actual, func(a, b driver.DerivedRow) bool { return a.Key == b.Key && bytes.Equal(a.Value, b.Value) }) {
+				t.Fatalf("archive differs from reopened identity rows: %v", err)
+			}
+			names := map[string]driver.NameReservation{}
+			var counter uint64
+			for _, row := range rows {
+				if row.Key == "identity/v1/counter/" && len(row.Value) == 8 {
+					counter = binary.BigEndian.Uint64(row.Value)
+				}
+				if strings.HasPrefix(row.Key, driver.NameRegistryPrefix) {
+					name, claim, err := driver.DecodeNameReservation(row)
+					if err != nil {
+						t.Fatal(err)
+					}
+					names[name] = claim
+				}
+			}
+			id := minted.Results[0].Ref.ID
+			if counter != 1 || names[id].CurrentSlug != "studio-north" || names["studio"].ID != id || names["studio"].From != minted.Revision || names["studio"].Retired != renamed.Revision || names["studio-north"].From != renamed.Revision {
+				t.Fatalf("archived identity intervals: counter=%d, claims=%+v", counter, names)
+			}
+			if mode == "full" {
+				log, present := archive.NativeMember("changesets.ndjson")
+				if !present || !bytes.Equal(log, history.Bytes()) {
+					t.Fatal("native archive differs from the reopened changesets and allocation receipt binding")
+				}
+				archived, present := archive.NativeMember("versions.ndjson")
+				lines := bytes.Split(bytes.TrimSuffix(archived, []byte{'\n'}), []byte{'\n'})
+				for _, v := range versions.Items {
+					if !present || !slices.ContainsFunc(lines, func(line []byte) bool { return bytes.Equal(line, testJSON(t, v)) }) {
+						t.Fatalf("absent version at revision %v", v.Revision)
+					}
+				}
+			}
+		})
+		t.Run(mode+" restore admission", func(t *testing.T) {
+			checkMigratedRestoreRefusal(t, raw, mf, by)
+		})
+	}
+}
+
+func checkMigratedRestoreRefusal(t *testing.T, raw []byte, mf dumpformat.Manifest, by model.PrincipalRef) {
+	t.Helper()
+	ctx := t.Context()
+	target := openSQLite(t, filepath.Join(t.TempDir(), "target.sqlite"))
+	defer target.Close()
+	lease, err := target.Lease(ctx, "restore", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	before, err := target.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var admitted map[string]any
+	canonical := testJSON(t, mf)
+	if err := json.Unmarshal(canonical, &admitted); err != nil {
+		t.Fatal(err)
+	}
+	verifier := restore.PresenceVerifierFunc(func(context.Context, string, string, restore.Presence) error { return nil })
+	manager := restore.NewManager(target, lease, verifier)
+	presence := restore.Presence{"mode": "presence_check", "challenge": "fixture", "proof": "fixture"}
+	s, err := manager.BeginAs(ctx, by, admitted, mf.History, presence)
+	var refusal *model.Error
+	if mf.History == "full" {
+		if !errors.As(err, &refusal) || refusal.Data.Code != "restore_violation" || refusal.Data.Details["reason"] != string(driver.RestoreHistoryReasonNotYetSupported) || refusal.Data.Details["mode"] != "full" {
+			t.Fatalf("full restore admission: %#v, %v", refusal, err)
+		}
+	} else {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.ChunkAs(ctx, by, s.RestoreID, 0, raw, hashBytes(raw), presence); err != nil {
+			t.Fatal(err)
+		}
+		status, err := manager.Finish(ctx, s.RestoreID, hashBytes(canonical), by, model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: strings.Repeat("bc", 16)}, presence)
+		if !errors.As(err, &refusal) || refusal.Data.Code != "restore_violation" || !strings.Contains(refusal.Data.Hint, "node identity registry") || status.State != "failed" {
+			t.Fatalf("marked head restore: state=%s, refusal=%#v, err=%v", status.State, refusal, err)
+		}
+	}
+	after, err := target.Meta(ctx)
+	if err != nil || before != after {
+		t.Fatalf("restore refusal changed target metadata: before=%+v after=%+v err=%v", before, after, err)
+	}
+	view, err := target.Read(ctx, driver.View{Incarnation: after.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	rows, err := view.DerivedRows(ctx, driver.DerivedReferenceIndex, "identity/v1/")
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("restore refusal wrote registry: %+v, %v", rows, err)
+	}
+	page, err := view.Query(ctx, driver.Query{Limit: 1})
+	if err != nil || len(page.Items) != 0 {
+		t.Fatalf("restore refusal wrote records: %+v, %v", page.Items, err)
+	}
+}
+
 func TestNativeDumpAtCutoverBindsReceiptAndCurrentSlug(t *testing.T) {
 	ctx := context.Background()
 	path, _, _ := migratedShadow(t, 1)

@@ -5,9 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 func TestMemoryArchivePreservesVerbatimKeyAndTrimmedNeighbor(t *testing.T) {
@@ -308,5 +312,91 @@ func TestNativeAllocatorMemberCannotEnterConverterArchive(t *testing.T) {
 	})
 	if _, err := Read(bytes.NewReader(data)); err == nil {
 		t.Fatal("converter archive admitted native-only allocator member")
+	}
+}
+
+func TestNativeIdentityMemberRequiresBothMigrationRecords(t *testing.T) {
+	row := func(id, kind string, branch, rev uint64, body json.RawMessage) []byte {
+		return fixtureJSON(t, map[string]any{"ref": model.RefByID(id, model.Natural64(branch)), "kind": kind, "revision": rev, "body": body})
+	}
+	mapping := json.RawMessage(`{"bindings":[]}`)
+	seal := func(d string) []byte {
+		body := fixtureJSON(t, map[string]any{"class": model.ScopeMigrationClass, "mappingDigest": d, "revision": 1})
+		return row(model.ScopeMigrationMarkerID, "migration", 0, 1, body)
+	}
+	marker := seal(digest(mapping))
+	bound := row(model.ScopeMigrationMappingID, "migration", 0, 1, mapping)
+	for _, test := range []struct {
+		name     string
+		records  [][]byte
+		registry []byte
+		want     string
+	}{
+		{"bound records", [][]byte{marker, bound}, []byte("[]"), ""},
+		{"registry omitted", [][]byte{marker, bound}, nil, "unknown native record kind"},
+		{"missing seal", [][]byte{bound}, []byte("[]"), "requires its migration seal"},
+		{"missing mapping", [][]byte{marker}, []byte("[]"), "requires its migration seal"},
+		{"duplicate seal", [][]byte{marker, marker, bound}, []byte("[]"), "repeated native migration seal"},
+		{"duplicate mapping", [][]byte{marker, bound, bound}, []byte("[]"), "repeated native migration mapping"},
+		{"unknown migration", [][]byte{marker, bound, row("migration/other", "migration", 0, 1, mapping)}, []byte("[]"), "unknown native migration record"},
+		{"unknown kind", [][]byte{marker, bound, row("x", "other", 0, 1, mapping)}, []byte("[]"), "unknown native record kind"},
+		{"branched mapping", [][]byte{marker, row(model.ScopeMigrationMappingID, "migration", 1, 1, mapping)}, []byte("[]"), "invalid native migration record"},
+		{"revised mapping", [][]byte{marker, row(model.ScopeMigrationMappingID, "migration", 0, 2, mapping)}, []byte("[]"), "requires its migration seal"},
+		{"unbound mapping", [][]byte{seal(digest([]byte("other"))), bound}, []byte("[]"), "requires its migration seal"},
+		{"noncanonical registry", [][]byte{marker, bound}, []byte("[ ]"), "noncanonical native identity archive"},
+		{"unknown identity row", [][]byte{marker, bound}, []byte(`[{"key":"unknown","value":"AA=="}]`), "unknown identity row"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			members := map[string][]byte{"records/native.ndjson": bytes.Join(test.records, nil), "changesets.ndjson": nil, "versions.ndjson": nil, "config/sources.json": []byte("{}\n")}
+			if test.registry != nil {
+				members[NativeIdentityMember] = test.registry
+			}
+			mf := Manifest{
+				Format: Format, Schema: 1, Scope: "plug-native-store", StoreID: "source", NativeStoreID: "source",
+				NativeHead: "2", NativeIncarnation: "source-inc", History: "head", RecordCount: len(test.records),
+				Projects: []Project{}, Kinds: []Kind{}, Sources: []Disposition{}, Warnings: []string{}, Verification: map[string]string{}, Files: map[string]File{},
+			}
+			hash := sha256.New()
+			for _, path := range slices.Sorted(maps.Keys(members)) {
+				content := members[path]
+				mf.Files[path] = File{SHA256: digest(content), Size: int64(len(content))}
+				hash.Write([]byte(path))
+				hash.Write(content)
+			}
+			mf.NativeDigest = hex.EncodeToString(hash.Sum(nil))
+			members["manifest.json"] = fixtureJSON(t, mf)
+			raw := fixtureTar(t, members)
+			a, err := Read(bytes.NewReader(raw))
+			if a != nil {
+				defer a.ReleaseNativeDecoded()
+			}
+			if test.want != "" {
+				if err == nil || !strings.Contains(err.Error(), test.want) {
+					t.Fatalf("want %q: %v", test.want, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadNativeHeadStream(t.Context(), bytes.NewReader(raw), int64(len(raw))); err == nil || !strings.Contains(err.Error(), "streamed reverse head cannot preserve") {
+				t.Fatalf("streamed reverse accepted the marked image or lost its profile reason: %v", err)
+			}
+			members[NativeIdentityMember] = []byte("[ ]")
+			if _, err := Read(bytes.NewReader(fixtureTar(t, members))); err == nil || !strings.Contains(err.Error(), "checksum/size mismatch") {
+				t.Fatalf("registry alteration passed file commitment: %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeIdentityMemberCannotEnterConverterArchive(t *testing.T) {
+	raw := newMergeFixture(t, "alpha").bytes(t, func(manifest *Manifest, members map[string][]byte) {
+		data := []byte("[]")
+		members[NativeIdentityMember] = data
+		manifest.Files[NativeIdentityMember] = File{SHA256: digest(data), Size: int64(len(data))}
+	})
+	if _, err := Read(bytes.NewReader(raw)); err == nil || !strings.Contains(err.Error(), "node identity registry requires plug-native-store scope") {
+		t.Fatalf("converter archive accepted native identity data or lost its profile reason: %v", err)
 	}
 }
