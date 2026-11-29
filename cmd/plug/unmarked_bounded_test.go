@@ -421,8 +421,21 @@ func TestUnmarkedScratchBoundedFixture(t *testing.T) {
 	f.Retired = child.ID
 	s4WriteOp(t, h, model.Op{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: child}})
 	s4Absent(t, h, f.Retired)
+	// Distinct priorities make the restored ordinary order observable after
+	// removing the one provider item omitted by this archive format.
+	readyProbe := func(priority int) string {
+		return s4WriteOp(t, h, model.Op{Kind: model.OpCreate, Create: &model.CreateOp{
+			Type: "issue", Project: f.Project,
+			Fields: map[string]any{"title": fmt.Sprintf("Order probe P%d", priority), "priority": priority},
+		}}).ID
+	}
+	lower := readyProbe(4)
+	higher := readyProbe(0)
 	s4WorkflowFixture(t, h, &f)
 	f.Ready = s4OwnerReady(t, h)
+	if first, last := slices.Index(f.Ready, higher), slices.Index(f.Ready, lower); first < 0 || last <= first {
+		t.Fatal("source did not return both ordinary probes in priority order")
+	}
 	if !slices.Contains(f.Ready, f.ActiveID) || slices.Contains(f.Ready, f.EndedID) || !slices.Contains(f.Ready, f.Parent) {
 		t.Fatal("source queue must include ordinary and active workflow items")
 	}
@@ -654,7 +667,7 @@ func TestUnmarkedScratchBoundedHeadRestore(t *testing.T) {
 		t.Fatal("reopened sealed fixture differs from producer state")
 	}
 	ordinary := slices.DeleteFunc(slices.Clone(f.Ready), func(id string) bool { return id == f.ActiveID })
-	if len(ordinary)+1 != len(f.Ready) || len(ordinary) == 0 {
+	if len(ordinary)+1 != len(f.Ready) || len(ordinary) < 3 {
 		t.Fatal("source did not expose exactly one active workflow item and ordinary ready work")
 	}
 	for _, producer := range []struct{ name, dir, sha, manifest string }{
