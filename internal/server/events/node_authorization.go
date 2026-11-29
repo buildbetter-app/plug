@@ -8,7 +8,6 @@ import (
 
 	core "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -21,7 +20,7 @@ type NodeAuthorization struct {
 		core.ResourceAuthorization
 	}
 	Store    driver.Store
-	ReadNode service.NodeReadAccess
+	ReadNode func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error
 }
 
 func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, event model.DurableEvent) (core.Visibility, error) {
@@ -34,7 +33,7 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 	if !bead && !edge {
 		return visible, nil
 	}
-	current, err := service.ReadAsOf(ctx, a.Store, nil)
+	current, err := a.openCurrent(ctx)
 	if err != nil {
 		return core.Visibility{}, err
 	}
@@ -102,13 +101,21 @@ func (a NodeAuthorization) ReadResource(ctx context.Context, by model.PrincipalR
 	if err != nil || !visible.Readable || visible.Redacted || resource.Kind != "bead" {
 		return visible, err
 	}
-	current, err := service.ReadAsOf(ctx, a.Store, nil)
+	current, err := a.openCurrent(ctx)
 	if err != nil {
 		return core.ResourceVisibility{}, err
 	}
 	defer current.Close()
 	allowed, err := a.canRead(ctx, by, current, resource.Ref)
 	return core.ResourceVisibility{Readable: allowed}, err
+}
+
+func (a NodeAuthorization) openCurrent(ctx context.Context) (driver.Reader, error) {
+	meta, err := a.Store.Meta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return a.Store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
 }
 
 func (a NodeAuthorization) canRead(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) (bool, error) {

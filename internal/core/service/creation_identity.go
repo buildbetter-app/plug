@@ -22,7 +22,7 @@ import (
 // allocation and ordinary edits. The marker and current ontology source
 // participate in the Writer's tracked read set.
 func NodeIdentityOptions(store driver.Store, hook pipeline.PrefixResolver) []pipeline.Option {
-	return nodeIdentityOptions(scopemigration.NewIdentityVerifier(store), hook)
+	return nodeIdentityOptions(store, scopemigration.NewIdentityVerifier(store), hook)
 }
 
 // BindNodeIdentity authenticates the catalog at the head owned by a newly
@@ -40,7 +40,7 @@ func BindNodeIdentity(ctx context.Context, store driver.Store, incarnation strin
 		return nil, nil, err
 	}
 	unmarked := epoch == nil
-	options := nodeIdentityOptions(verifier, hook)
+	options := nodeIdentityOptions(store, verifier, hook)
 	if unmarked {
 		options = append(options, pipeline.WithUnmarkedCreationReplay())
 	}
@@ -50,7 +50,7 @@ func BindNodeIdentity(ctx context.Context, store driver.Store, incarnation strin
 	}, nil
 }
 
-func nodeIdentityOptions(verifier *scopemigration.IdentityVerifier, hook pipeline.PrefixResolver) []pipeline.Option {
+func nodeIdentityOptions(store driver.Store, verifier *scopemigration.IdentityVerifier, hook pipeline.PrefixResolver) []pipeline.Option {
 	return []pipeline.Option{
 		pipeline.WithCreationRevision(func(ctx context.Context, r port.SnapshotReader) (model.Revision, error) {
 			epoch, err := verifier.Epoch(ctx, r)
