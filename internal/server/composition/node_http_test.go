@@ -40,14 +40,13 @@ func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
 			t.Fatalf("%s status=%d checks=%d", raw, w.Code, checks)
 		}
 	}
-	if served, _ := goTo("https://plug.example.com/old"); served || checks != 1 {
-		t.Fatal("unmarked route was published")
-	}
-	active = true
-	for _, input := range []string{"old", "missing"} {
-		served, w := goTo("https://plug.example.com/" + input)
-		if !served || w.Code != 200 || w.Body.String() != nodePage || w.Header().Get("Link") != "" || w.Header().Get("Content-Security-Policy") == "" {
-			t.Fatal("nonpublic data or missing page headers", input)
+	for _, marked := range []bool{false, true} {
+		active = marked
+		for _, input := range []string{"old", "missing", "mcp", "ui"} {
+			served, w := goTo("https://plug.example.com/" + input)
+			if served || w.Body.Len() != 0 || len(w.Header()) != 0 || checks != 0 {
+				t.Fatalf("browser navigation installed a node page for %s (marked=%t)", input, marked)
+			}
 		}
 	}
 	if _, err := ParseConfig([]byte("authority: Plug.example.com\n")); err == nil {

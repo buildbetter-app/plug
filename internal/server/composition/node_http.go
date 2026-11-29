@@ -3,11 +3,8 @@ package composition
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -18,8 +15,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/transport/mcp"
 )
 
-// A navigation is public HTML. A node representation always goes through the
-// admitted RPC transport with the caller's own headers and current policy.
+// Node data goes through the admitted RPC transport with the caller's own
+// headers and current policy.
 const nodeMedia = "application/vnd.plug.node+json"
 
 type nodeHTTP struct {
@@ -33,7 +30,7 @@ func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	path := r.URL.EscapedPath()
-	if r.URL.Path == mcp.Path && !strings.Contains(r.Header.Get("Accept"), "text/html") && r.Header.Get("Accept") != nodeMedia {
+	if r.URL.Path == mcp.Path && r.Header.Get("Accept") != nodeMedia {
 		return false
 	}
 	if path == "/" || strings.Count(path, "/") != 1 {
@@ -62,6 +59,9 @@ func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 		http.NotFound(w, r)
 		return true
 	}
+	if refusal == nil && len(r.Header.Values("Plug-RPC")) == 0 {
+		return false
+	}
 	active, err := h.enabled(r.Context())
 	if err != nil {
 		http.Error(w, "ledger unavailable", http.StatusServiceUnavailable)
@@ -83,12 +83,6 @@ func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(refusal.Data)
-		return true
-	}
-	if len(r.Header.Values("Plug-RPC")) == 0 {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", nodeCSP)
-		_, _ = fmt.Fprint(w, nodePage)
 		return true
 	}
 	h.read(w, r, u)
@@ -205,34 +199,3 @@ func nodeRPCOK(w http.ResponseWriter, response nodeRPCEnvelope, status int) bool
 	http.Error(w, http.StatusText(status), status)
 	return false
 }
-
-const nodeScript = `const form=document.querySelector("form"), token=form.elements.token, output=document.querySelector("pre"), canonical=document.querySelector("a");
-form.addEventListener("submit",async event=>{
-  event.preventDefault();
-  const bearer=token.value;
-  token.value="";
-  output.textContent="Loading…";
-  canonical.hidden=true;canonical.removeAttribute("href");
-  try {
-    const response=await fetch(location.href,{credentials:"omit",redirect:"error",cache:"no-store",headers:{"Accept":"application/vnd.plug.node+json","Plug-RPC":"1","Authorization":"Bearer "+bearer}});
-    if(response.ok){output.textContent=JSON.stringify(await response.json(),null,2);return;}
-    if(response.status===410 && response.headers.get("Content-Type")==="application/json"){
-      const value=await response.json();
-      if(value.code==="slug_retired"){
-        output.textContent="This slug has been retired.";
-        if(!value.canonical){output.textContent+=" No current node URL is available.";return;}
-        const url=new URL(value.canonical);
-        if(url.origin===location.origin){canonical.href=url.href;canonical.hidden=false;}
-        return;
-      }
-    }
-    output.textContent="Node unavailable ("+response.status+").";
-  }catch{output.textContent="Unable to read this node.";}
-});`
-
-const nodePage = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Plug node</title><main><h1>Plug node</h1><form><label>Ledger access token <input name="token" type="password" autocomplete="off" required></label> <button>Read node</button></form><pre aria-live="polite"></pre><a hidden>Open canonical node</a></main><script>` + nodeScript + `</script></html>`
-
-var nodeCSP = func() string {
-	digest := sha256.Sum256([]byte(nodeScript))
-	return "default-src 'none'; script-src 'sha256-" + base64.StdEncoding.EncodeToString(digest[:]) + "'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-}()
