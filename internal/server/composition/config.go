@@ -716,9 +716,10 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		trusted:  config.EventAuthorization,
 		required: func() bool { return eventAuthorizationRequired(config, authConfig) },
 	}
+	workflowPermissionConfigured := authConfig.AuthorizationInstalled != nil || config.Ontology != nil && config.Ontology.Authorizer != nil
 	serviceOptions := []service.Option{
 		service.WithOntology(ontology),
-		service.WithWorkflowOntologySource(ontologyLocator),
+		service.WithWorkflowOntologySource(ontologyLocator, workflowPermissionConfigured),
 		service.WithHistoricalOntology(ontologyLocator),
 		service.WithRollbackWindow(config.RollbackWindow),
 		service.WithReverseConverter(r.reverseConverter),

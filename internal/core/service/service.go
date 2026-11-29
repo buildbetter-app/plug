@@ -20,21 +20,22 @@ import (
 )
 
 type Service struct {
-	store                  driver.Store
-	lease                  driver.ActiveLease
-	writer                 model.Writer
-	ontology               *Ontology
-	historicalOntology     OntologySourceLocator
-	now                    func() time.Time
-	memoryReadAuthorizer   MemoryReadAuthorizer
-	authorizationInstalled func() bool
-	events                 EventProvider
-	workflow               *workflowplugin.Provider
-	workflowOntologySource OntologySourceLocator
-	rollbackWindow         bool
-	reverseConverter       *reverseconverter.Converter
-	source                 atomic.Pointer[sourceWorkflow]
-	compaction             CompactionConfig
+	store                        driver.Store
+	lease                        driver.ActiveLease
+	writer                       model.Writer
+	ontology                     *Ontology
+	historicalOntology           OntologySourceLocator
+	now                          func() time.Time
+	memoryReadAuthorizer         MemoryReadAuthorizer
+	authorizationInstalled       func() bool
+	events                       EventProvider
+	workflow                     *workflowplugin.Provider
+	workflowOntologySource       OntologySourceLocator
+	workflowPermissionConfigured bool
+	rollbackWindow               bool
+	reverseConverter             *reverseconverter.Converter
+	source                       atomic.Pointer[sourceWorkflow]
+	compaction                   CompactionConfig
 }
 
 // claimNextConflictRestartBudget bounds only the extra full-walk restart used
@@ -76,8 +77,13 @@ func WithEventProvider(provider EventProvider) Option {
 
 // WithWorkflowOntologySource identifies the durable declarations to recheck
 // when a workflow checkpoint mutation is selected outside the core Writer.
-func WithWorkflowOntologySource(locate OntologySourceLocator) Option {
-	return func(s *Service) { s.workflowOntologySource = locate }
+// A configured transition authority requires a tracked decision. The provider
+// cannot use ordinary write authorization to satisfy that guard.
+func WithWorkflowOntologySource(locate OntologySourceLocator, permissionConfigured bool) Option {
+	return func(s *Service) {
+		s.workflowOntologySource = locate
+		s.workflowPermissionConfigured = permissionConfigured
+	}
 }
 
 // WithWorkflow installs the compiled-in workflow plugin's Option C provider.

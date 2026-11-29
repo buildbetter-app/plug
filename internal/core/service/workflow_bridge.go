@@ -135,7 +135,9 @@ func (r *workflowCoreResolver) WorkflowItemReady(ctx context.Context, item workf
 
 func (r *workflowCoreResolver) permissionRequired() bool {
 	s := r.service
-	return s.ontology.permissionConfigured || s.authorizationInstalled != nil && s.authorizationInstalled()
+	// A dynamic authority cannot be sampled outside the checkpoint CAS. Its
+	// presence therefore requires the same tracked observation as a fixed one.
+	return s.workflowPermissionConfigured || s.ontology.permissionConfigured || s.authorizationInstalled != nil
 }
 
 func (r *workflowCoreResolver) CheckWorkflowLifecycle(ctx context.Context, project, method string, item *workflowplugin.ItemView) error {

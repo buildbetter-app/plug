@@ -59,7 +59,7 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 		wf := doc.Workflows["issue"]
 		for i, rule := range wf.Transitions {
 			if rule.To == wf.Slots[ontology.Claim] || rule.To == wf.Slots[ontology.Close] {
-				wf.Transitions[i].Guards = []ontology.Guard{{Kind: ontology.FieldEquals, Field: "fields.title", Value: allowed}}
+				wf.Transitions[i].Guards = []ontology.Guard{{Kind: ontology.FieldEquals, Field: "fields.title", Value: allowed}, {Kind: ontology.Permission}}
 			}
 		}
 		doc.Workflows["issue"] = wf
@@ -137,6 +137,22 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 		t.Fatal("refusal persisted a workflow mutation or receipt")
 	}
 	rename("allowed")
+	before = rollbackCheckpoint(t, rt.store)
+	WithWorkflowOntologySource(StaticOntologySource(sourceRef), true)(s)
+	ready(0)
+	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	WithWorkflowOntologySource(StaticOntologySource(sourceRef), false)(s)
+	s.authorizationInstalled = func() bool { return false }
+	ready(0)
+	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	s.authorizationInstalled = nil
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("missing tracked permission observation published a mutation")
+	}
 	ready(1)
 	// A captured candidate can be edited between the queue read and the write.
 	rename("guarded")
