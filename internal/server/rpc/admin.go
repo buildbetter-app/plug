@@ -144,6 +144,26 @@ func BindAdmin(registry *Registry, manager *restore.Manager) error {
 	})
 }
 
+// A native archive is indivisible. The presence proof binds its bytes, while
+// a point grant covers individual rows. Recheck each page at admission and
+// delivery because making the snapshot can outlive a change in authorization.
+func markedDumpHandler(next Handler, nodes NodeReferenceService) Handler {
+	policy, known := nodes.(interface{ ReadPolicyInstalled() bool })
+	return func(ctx context.Context, call Call) (any, error) {
+		refused := func() error {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden", Hint: "a native dump requires whole-ledger read access"}}
+		}
+		if !known || policy.ReadPolicyInstalled() {
+			return nil, refused()
+		}
+		page, err := next(ctx, call)
+		if policy.ReadPolicyInstalled() {
+			return nil, refused()
+		}
+		return page, err
+	}
+}
+
 // requireAdminCaller keeps the existing anonymous-local route while ensuring
 // every authenticated admin call is backed by a live interactive User proof.
 // A provider/API-key User, service, agent, or caller-shaped principal cannot

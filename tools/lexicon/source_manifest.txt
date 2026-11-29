@@ -2119,6 +2119,7 @@ internal/integration/scopequeryperf/BUILD.bazel
 internal/integration/scopequeryperf/fixture_test.go
 internal/integration/scopequeryperf/scope_query_test.go
 internal/integration/scoperehearsal/BUILD.bazel
+internal/integration/scoperehearsal/archive_access_test.go
 internal/integration/scoperehearsal/command.go
 internal/integration/scoperehearsal/command_test.go
 internal/integration/scoperehearsal/history.go

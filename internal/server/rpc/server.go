@@ -119,6 +119,9 @@ func New(registry *Registry, config Config) (*Server, error) {
 		marked.registry.catalog = catalog
 		for name, b := range marked.registry.bindings {
 			b.desc, _ = catalog.Descriptor(name)
+			if name == "admin.dump" {
+				b.handler = markedDumpHandler(b.handler, marked.registry.nodeReferences)
+			}
 			marked.registry.bindings[name] = b
 		}
 		if err := marked.registry.Register("node.resolve", marked.resolveScalar); err != nil {

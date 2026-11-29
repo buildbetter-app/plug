@@ -26,6 +26,7 @@ type Service struct {
 	unmarkedNodeLease            bool
 	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
 	nodeAuthority                string
+	nodeReadRestrictions         func() bool
 	nodeReadAccess               NodeReadAccess
 	nodeWriteAccess              NodeWriteAccess
 	store                        driver.Store

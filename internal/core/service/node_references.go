@@ -55,6 +55,24 @@ func WithNodeReferenceAccess(authority string, access NodeReadAccess) Option {
 	}
 }
 
+// WithNodeReadRestrictions distinguishes the stock no-policy fallback from
+// an installed read policy. Evaluate it again when releasing retained data.
+func WithNodeReadRestrictions(installed func() bool) Option {
+	return func(s *Service) { s.nodeReadRestrictions = installed }
+}
+
+// ReadPolicyInstalled reports whether an indivisible archive could contain
+// records subject to a read policy. No existing point grant covers an archive.
+func (s *Service) ReadPolicyInstalled() bool {
+	if s.memoryReadAuthorizer != nil || s.authorizationInstalled != nil && s.authorizationInstalled() {
+		return true
+	}
+	if s.nodeReadRestrictions != nil {
+		return s.nodeReadRestrictions()
+	}
+	return s.nodeReadAccess != nil
+}
+
 type nodeReferenceEpoch struct {
 	incarnation string
 	head, floor model.Revision

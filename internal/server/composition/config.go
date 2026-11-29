@@ -825,6 +825,9 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	serviceOptions := []service.Option{
 		bindIdentity,
 		service.WithNodeReferenceAccess(config.Authority, nodeAccess),
+		service.WithNodeReadRestrictions(func() bool {
+			return eventAuthorizationRequired(config, authConfig) || config.EventAuthorization != nil
+		}),
 		service.WithNodeWriteReferenceAccess(config.NodeWriteAccess),
 		service.WithOntology(ontology),
 		service.WithWorkflowOntologySource(ontologyLocator, workflowPermissionConfigured),
