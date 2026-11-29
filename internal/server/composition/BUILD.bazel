@@ -50,6 +50,11 @@ go_library(
     ],
 )
 
+exports_files(
+    ["testdata/server-representative-plug-dump-1.tar"],
+    visibility = ["//cmd/plug:__pkg__"],
+)
+
 go_test(
     name = "composition_test",
     srcs = glob(["*_test.go"]),
