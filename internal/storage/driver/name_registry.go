@@ -381,7 +381,14 @@ func ValidateNamePublication(h ChangesetHeader, revision model.Revision, records
 				ref := model.RefByID(name, model.Natural64(0))
 				k, _ := EncodeLockKey(LockKey{Kind: LockRecord, Ref: &ref})
 				if _, ok := records[k]; !ok {
-					return conflict(name)
+					// A create followed by delete can return an ID in the same
+					// batch without ever publishing a live record. The changeset
+					// and response must attest to that exact allocation.
+					d, recorded := h.Allocations[name]
+					if old.Kind != NameFree || c.CurrentSlug != "" || !recorded || d.ValidateID(name) != nil ||
+						model.ValidateAllocationReceipt(h.Allocations, h.Response.Results) != nil {
+						return conflict(name)
+					}
 				}
 			}
 		}

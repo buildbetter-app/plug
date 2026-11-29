@@ -181,7 +181,7 @@ func (s *Service) beadReadDecoder(ctx context.Context, reader driver.Reader, his
 		}
 		// A valid-looking core envelope cannot activate identity on a legacy store.
 		if !checked {
-			epoch, epochErr = scopemigration.IdentityEpoch(ctx, s.store, reader)
+			epoch, epochErr = s.identityVerifier.Epoch(ctx, reader)
 			checked = true
 		}
 		if epochErr != nil {

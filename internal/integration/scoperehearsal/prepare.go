@@ -159,7 +159,7 @@ func makePlan(ctx context.Context, store driver.Store, spec specification, timin
 	if err != nil {
 		return job, err
 	}
-	identityRoot, err := identityDigest(identities)
+	identityRoot, err := scopemigration.IdentityDigest(identities)
 	if err != nil {
 		return job, err
 	}

@@ -2,9 +2,13 @@ package scopemigration
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
+	"sync/atomic"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
@@ -73,10 +77,40 @@ type IdentityReader interface {
 	Observe(context.Context, []driver.LockKey) ([]driver.LockState, error)
 }
 
+// IdentityVerifier caches the cold verification of the immutable spelling inventory
+// at R. Every call still observes the marker (including absence) in its own
+// pinned reader and checks receipt retention before reusing a proof.
+type IdentityVerifier struct {
+	store driver.Store
+	proof atomic.Pointer[identityProof]
+}
+
+type identityProof struct {
+	markerDigest string
+	seal         Commitment
+}
+
+func NewIdentityVerifier(store driver.Store) *IdentityVerifier {
+	return &IdentityVerifier{store: store}
+}
+
+func (p *identityProof) detached() *Commitment {
+	seal := p.seal
+	seal.Pins.IndexRoots = maps.Clone(seal.Pins.IndexRoots)
+	seal.Pins.Providers = slices.Clone(seal.Pins.Providers)
+	return &seal
+}
+
 // IdentityEpoch returns nil before publication. A deleted marker, an ordinary
 // ontology edit, or a marker without its independent migration receipt cannot
-// enable the post-cutover allocator. Only point reads are needed on this path.
+// enable the post-cutover allocator. This one-shot variant also verifies the
+// archived spelling inventory, as required by dump and repair operations.
 func IdentityEpoch(ctx context.Context, store driver.Store, reader IdentityReader) (*Commitment, error) {
+	return NewIdentityVerifier(store).Epoch(ctx, reader)
+}
+
+func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityReader) (*Commitment, error) {
+	store := verifier.store
 	v := reader.Snapshot()
 	if v.At == nil || !v.Branch.IsZero() {
 		return nil, fmt.Errorf("pinned branch-zero view required")
@@ -104,11 +138,44 @@ func IdentityEpoch(ctx context.Context, store driver.Store, reader IdentityReade
 	if marker.Revision.String() != states[0].Revision.String() {
 		return nil, fmt.Errorf("migration marker observation changed")
 	}
+	markerDigest := bytesHash(marker.Body)
+	if known := verifier.proof.Load(); known != nil && known.markerDigest == markerDigest && v.Incarnation == known.seal.Pins.Incarnation && marker.Revision.String() == model.Natural64(known.seal.Revision).String() {
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if string(meta.StoreID) != known.seal.Pins.StoreID || v.Incarnation != meta.Incarnation {
+			return nil, driver.ErrIncarnationChanged{From: v.Incarnation, To: meta.Incarnation}
+		}
+		retained, err := meta.HistoryFloor.Compare(marker.Revision)
+		if err != nil {
+			return nil, err
+		}
+		if retained >= 0 {
+			return nil, driver.ErrTruncated{Floor: meta.HistoryFloor}
+		}
+		return known.detached(), nil
+	}
 	seal, err := verifyEpoch(ctx, store, v, marker)
 	if err != nil {
 		return nil, err
 	}
-	return &seal, nil
+	digest := seal.Pins.IndexRoots["identity"]
+	if !validDigest(digest) {
+		return nil, fmt.Errorf("%w: migration did not seal the permanent name registry", driver.ErrUnsupported)
+	}
+	rev := model.Natural64(seal.Revision)
+	origin, err := store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &rev})
+	if err != nil {
+		return nil, err
+	}
+	defer origin.Close()
+	if err := VerifyIdentity(ctx, origin, digest); err != nil {
+		return nil, err
+	}
+	known := &identityProof{markerDigest: markerDigest, seal: seal}
+	verifier.proof.Store(known)
+	return known.detached(), nil
 }
 
 // verifyEpoch checks the immutable changeset before trusting any marker
@@ -414,4 +481,36 @@ func (r *Replay) targetWorkflows() map[string]string {
 		bound[ref.ID] = name
 	}
 	return bound
+}
+
+func IdentityDigest(facts []driver.NameFact) (string, error) {
+	b, err := json.Marshal(facts)
+	if err != nil {
+		return "", err
+	}
+	return bytesHash(b), nil
+}
+
+func VerifyIdentity(ctx context.Context, r driver.Reader, expected string) error {
+	rows, err := r.DerivedRows(ctx, driver.DerivedReferenceIndex, driver.NameRegistryPrefix)
+	if err != nil {
+		return err
+	}
+	facts := make([]driver.NameFact, 0, len(rows))
+	for _, row := range rows {
+		name, claim, err := driver.DecodeNameReservation(row)
+		if err != nil {
+			return err
+		}
+		facts = append(facts, driver.NameFact{Spelling: name, Claim: claim})
+	}
+	slices.SortFunc(facts, func(a, b driver.NameFact) int { return cmp.Compare(a.Spelling, b.Spelling) })
+	got, err := IdentityDigest(facts)
+	if err != nil {
+		return err
+	}
+	if got != expected {
+		return fmt.Errorf("reopened ID and slug reservations differ from the sealed migration")
+	}
+	return nil
 }

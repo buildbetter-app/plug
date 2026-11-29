@@ -1,8 +1,6 @@
 package scoperehearsal
 
 import (
-	"cmp"
-	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -116,36 +114,4 @@ func identityFacts(image retainedImage, input scopemigration.Input, cfg scopemig
 		facts = append(facts, driver.NameFact{Spelling: name, Claim: names[name]})
 	}
 	return facts, nil
-}
-
-func identityDigest(facts []driver.NameFact) (string, error) {
-	b, err := json.Marshal(facts)
-	if err != nil {
-		return "", err
-	}
-	return hashBytes(b), nil
-}
-
-func verifyIdentity(ctx context.Context, r driver.Reader, expected string) error {
-	rows, err := r.DerivedRows(ctx, driver.DerivedReferenceIndex, driver.NameRegistryPrefix)
-	if err != nil {
-		return err
-	}
-	facts := make([]driver.NameFact, 0, len(rows))
-	for _, row := range rows {
-		name, claim, err := driver.DecodeNameReservation(row)
-		if err != nil {
-			return err
-		}
-		facts = append(facts, driver.NameFact{Spelling: name, Claim: claim})
-	}
-	slices.SortFunc(facts, func(a, b driver.NameFact) int { return cmp.Compare(a.Spelling, b.Spelling) })
-	got, err := identityDigest(facts)
-	if err != nil {
-		return err
-	}
-	if got != expected {
-		return fmt.Errorf("reopened ID and slug reservations differ from the sealed migration")
-	}
-	return nil
 }

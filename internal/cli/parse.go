@@ -634,11 +634,13 @@ func interspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 		}
 		key := strings.TrimLeft(a, "-")
 		key, _, hasValue := strings.Cut(key, "=")
-		if fs.Lookup(key) == nil {
+		entry := fs.Lookup(key)
+		if entry == nil {
 			return nil, fmt.Errorf("unknown option %s", a)
 		}
 		flags = append(flags, a)
-		if !hasValue {
+		boolean, ok := entry.Value.(interface{ IsBoolFlag() bool })
+		if !hasValue && !(ok && boolean.IsBoolFlag()) {
 			if i+1 == len(args) {
 				return nil, fmt.Errorf("%s requires a value", a)
 			}

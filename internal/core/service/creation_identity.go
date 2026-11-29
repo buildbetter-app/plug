@@ -19,20 +19,21 @@ import (
 // allocation and ordinary edits. The marker and current ontology source
 // participate in the Writer's tracked read set.
 func NodeIdentityOptions(store driver.Store, hook pipeline.PrefixResolver) []pipeline.Option {
+	verifier := scopemigration.NewIdentityVerifier(store)
 	return []pipeline.Option{
 		pipeline.WithCreationRevision(func(ctx context.Context, r port.SnapshotReader) (model.Revision, error) {
-			epoch, err := scopemigration.IdentityEpoch(ctx, store, r)
+			epoch, err := verifier.Epoch(ctx, r)
 			if err != nil || epoch == nil {
 				return model.Natural64(0), err
 			}
 			return model.Natural64(epoch.Revision), nil
 		}),
 		pipeline.WithIdentityEpoch(func(ctx context.Context, r port.SnapshotReader) (bool, error) {
-			epoch, err := scopemigration.IdentityEpoch(ctx, store, r)
+			epoch, err := verifier.Epoch(ctx, r)
 			return epoch != nil, err
 		}),
 		pipeline.WithCreationIdentity(func(ctx context.Context, r port.SnapshotReader, by model.PrincipalRef, op model.CreateOp) (*pipeline.CreateContext, error) {
-			epoch, err := scopemigration.IdentityEpoch(ctx, store, r)
+			epoch, err := verifier.Epoch(ctx, r)
 			if err != nil || epoch == nil {
 				return nil, err
 			}

@@ -5,7 +5,6 @@ import (
 	"errors"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -47,7 +46,7 @@ func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
 		return false, mapped(err)
 	}
 	defer reader.Close()
-	epoch, err := scopemigration.IdentityEpoch(ctx, s.store, reader)
+	epoch, err := s.identityVerifier.Epoch(ctx, reader)
 	if err != nil {
 		return false, err
 	}
@@ -81,7 +80,7 @@ func (s *Service) resolveNode(ctx context.Context, by model.PrincipalRef, name s
 		return model.Ref{}, err
 	}
 	defer current.Close()
-	epoch, err := scopemigration.IdentityEpoch(ctx, s.store, current)
+	epoch, err := s.identityVerifier.Epoch(ctx, current)
 	if err != nil {
 		return model.Ref{}, err
 	}

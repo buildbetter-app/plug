@@ -154,7 +154,7 @@ func commitShadow(ctx context.Context, store driver.Store, job prepared) error {
 	if head.String() != model.Natural64(job.plan.Pins.Head).String() || tx.Snapshot().Incarnation != job.plan.Pins.Incarnation {
 		return fmt.Errorf("migration source head changed before publication")
 	}
-	digest, err := identityDigest(job.identities)
+	digest, err := scopemigration.IdentityDigest(job.identities)
 	if err != nil {
 		return err
 	}
@@ -236,7 +236,7 @@ func verifyShadow(ctx context.Context, store driver.Store, job prepared) error {
 		return err
 	}
 	defer current.Close()
-	if err := verifyIdentity(ctx, current, plan.Pins.IndexRoots["identity"]); err != nil {
+	if err := scopemigration.VerifyIdentity(ctx, current, plan.Pins.IndexRoots["identity"]); err != nil {
 		return err
 	}
 	var edges [][]byte

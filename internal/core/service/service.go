@@ -15,11 +15,13 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 type Service struct {
+	identityVerifier             *scopemigration.IdentityVerifier
 	nodeReferencesConfigured     bool
 	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
 	nodeAuthority                string
@@ -170,7 +172,7 @@ func WithReverseConverter(converter *reverseconverter.Converter) Option {
 // New never opens a transaction or storage driver. The composition root owns
 // the store, active lease and the single Writer, and closes their lifetime.
 func New(store driver.Store, lease driver.ActiveLease, writer model.Writer, options ...Option) *Service {
-	s := &Service{store: store, lease: lease, writer: writer, ontology: NewOntology(nil), now: time.Now}
+	s := &Service{identityVerifier: scopemigration.NewIdentityVerifier(store), store: store, lease: lease, writer: writer, ontology: NewOntology(nil), now: time.Now}
 	for _, option := range options {
 		option(s)
 	}

@@ -415,7 +415,7 @@ func TestReopenedReaderUsesPublishedMembershipAfterMove(t *testing.T) {
 			}
 			e, err := IdentityEpoch(ctx, store, rd)
 			rd.Close()
-			if err != nil || (e != nil) != marked || e != nil && e.PlanDigest != plan.PlanDigest {
+			if e != nil || marked && !errors.Is(err, driver.ErrUnsupported) || !marked && err != nil {
 				t.Fatalf("identity epoch at %s: %#v %v", v.At, e, err)
 			}
 		}
