@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
+	"github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
@@ -202,7 +203,13 @@ func EdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) 
 	// Registered owners may introduce a new relation-free namespace at the
 	// same graph revision. Its actual codec must validate every changed value.
 	cursorKey := "events:property-audit"
-	cursor := []byte(`{"position":{"incarnation":"property-test","revision":"1","index":"0"},"class":"projection"}`)
+	cursor, err := json.Marshal(events.State{
+		Position: events.Position{Incarnation: meta.Incarnation, Revision: moved, Index: model.Natural64(0)},
+		Class:    events.Projection,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.(driver.CheckpointStore).SaveCheckpoint(ctx, lease, cursorKey, 0, cursor); err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ go_library(
     visibility = ["//internal/storage:__subpackages__"],
     deps = [
         "//internal/core/checkpointmeta",
+        "//internal/core/events",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/pipeline",
