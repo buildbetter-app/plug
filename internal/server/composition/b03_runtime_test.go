@@ -158,7 +158,7 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 			source.Base, source.MigrationRevision = ontology.DeclaredDefaultDocument(), &marker
 		}
 		source.Base.Types["issue"].Fields["estimate"] = ontology.Field{Type: kind}
-		source.Base.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Name: "Related", Properties: map[string]ontology.Field{
+		source.Base.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Name: "relates-to", Properties: map[string]ontology.Field{
 			"weight": {Type: kind},
 		}}}
 		body, err := service.MarshalOntologySource(source)
