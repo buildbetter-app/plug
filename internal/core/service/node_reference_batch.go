@@ -6,7 +6,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
-	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -24,7 +23,7 @@ func (s *Service) OpenNodeReferenceLookup(ctx context.Context, by model.Principa
 	if err != nil {
 		return NodeReferenceLookup{}, err
 	}
-	epoch, err := scopemigration.IdentityEpoch(ctx, s.store, current)
+	epoch, err := s.identityVerifier.Epoch(ctx, current)
 	if err != nil || epoch == nil {
 		_ = current.Close()
 		if err == nil {
