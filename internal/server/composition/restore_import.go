@@ -137,9 +137,6 @@ func (a *restoreImportAdapter) validateRequest(ctx context.Context, request *Res
 }
 
 func (a *restoreImportAdapter) importValidatedArchive(ctx context.Context, principal model.PrincipalRef, data []byte, request RestoreImportRequest, archive *dumpformat.Archive) (converterroundtrip.Report, error) {
-	if !a.beadsImportMarked {
-		return converterroundtrip.Report{}, driver.ErrRestoreBindingMismatch{Field: "destination.beadsImport"}
-	}
 	if archive == nil || archive.Manifest().Scope != dumpformat.Scope {
 		return converterroundtrip.Report{}, driver.ErrUnsupported
 	}
@@ -150,6 +147,9 @@ func (a *restoreImportAdapter) importValidatedArchive(ctx context.Context, princ
 	}
 	archiveDigest := archive.SHA256()
 	if archive.Manifest().SourcePlaneAddressContract != "" {
+		if !a.beadsImportMarked {
+			return converterroundtrip.Report{}, driver.ErrRestoreBindingMismatch{Field: "destination.beadsImport"}
+		}
 		return a.importSourceArchive(ctx, principal, data, request, archive)
 	}
 	if _, _, _, _, err := a.binding(ctx, principal, request.AgentLabel); err != nil {
