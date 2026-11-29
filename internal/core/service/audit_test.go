@@ -172,6 +172,52 @@ func TestDecodeOntologySourceRejectsAmbiguousAndUnsupportedBodies(t *testing.T) 
 	}
 }
 
+func TestNativeRestoreLegacyDecoderRequiresLegacyShapeOrMarker(t *testing.T) {
+	customType := ontology.Type{Name: "Custom", Workflow: "issue", Fields: map[string]ontology.Field{"title": {Type: "string"}}}
+	beadBody, err := json.Marshal(pipeline.Document{
+		ID:     "custom-1",
+		Type:   "custom",
+		Fields: map[string]any{"status": "todo", "title": "legacy", "priority": 3, "template": false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := ontology.LegacyDefaultDocument()
+	legacy.Types["custom"] = customType
+	legacyBody, err := MarshalOntologySource(OntologySource{Base: legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []driver.Record{
+		{Ref: model.RefByID("ontology/beads-import", model.Natural64(0)), Kind: "ontology", Revision: model.Natural64(1), Body: legacyBody},
+		{Ref: model.RefByID("custom-1", model.Natural64(0)), Kind: "bead", Revision: model.Natural64(1), Body: beadBody},
+	}
+	if err := ValidateNativeRestoreRecords(records); err != nil {
+		t.Fatalf("legacy source refused: %v", err)
+	}
+
+	modern := ontology.DefaultDocument()
+	modern.Types["custom"] = customType
+	modernBody, err := MarshalOntologySource(OntologySource{Base: modern})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records[0].Body = modernBody
+	if err := ValidateNativeRestoreRecords(records); err == nil {
+		t.Fatal("modern source without marker was accepted")
+	}
+
+	revision := model.Natural64(42)
+	markedBody, err := MarshalOntologySource(OntologySource{Base: legacy, MigrationRevision: &revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records[0].Body = markedBody
+	if err := ValidateNativeRestoreRecords(records); err == nil {
+		t.Fatal("marked post-migration source was accepted")
+	}
+}
+
 func TestTrackedOntologyAuditPinsSourceAndClassifiesOwnProject(t *testing.T) {
 	overlay := ontology.Document{
 		Statuses: map[string]ontology.Status{"project_failed": {Name: "Project failed", Category: ontology.Completed, Outcome: ontology.Failure}},

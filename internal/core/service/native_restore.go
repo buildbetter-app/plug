@@ -46,7 +46,7 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			return nativeRestoreRecordError(record, fmt.Errorf("ontology source does not compile: %s", problems[0].Message))
 		}
 		resolve = snapshot.Effective
-		legacyBeadsSource = record.Ref.ID == "ontology/beads-import" && source.MigrationRevision == nil
+		legacyBeadsSource = record.Ref.ID == "ontology/beads-import" && isLegacyBeadsSource(source)
 	}
 
 	for _, record := range records {
@@ -113,6 +113,37 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 		}
 	}
 	return nil
+}
+
+// isLegacyBeadsSource identifies the pre-R Beads ontology image without
+// treating an omitted marker as proof by itself. Before typed ontology fields,
+// priority and template were implicit for every type. A post-R source either
+// carries the migration revision marker or declares at least one of those
+// fields. The shape check keeps old source bodies readable while making marker
+// absence fail closed for a newer source.
+func isLegacyBeadsSource(source OntologySource) bool {
+	if source.MigrationRevision != nil {
+		return false
+	}
+	for _, typ := range source.Base.Types {
+		if _, declared := typ.Fields["priority"]; declared {
+			return false
+		}
+		if _, declared := typ.Fields["template"]; declared {
+			return false
+		}
+	}
+	for _, document := range source.Overlays {
+		for _, typ := range document.Types {
+			if _, declared := typ.Fields["priority"]; declared {
+				return false
+			}
+			if _, declared := typ.Fields["template"]; declared {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func nativeRestoreRecordError(record driver.Record, err error) error {

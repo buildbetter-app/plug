@@ -169,6 +169,31 @@ func TestPlanUsesActualRowsDefaultsAndDetachedRetainedRevision(t *testing.T) {
 	wantCode(t, err, "ontology_plan_stale")
 }
 
+func TestPlanPinsBeadsImportMigrationRevision(t *testing.T) {
+	store := memory.New()
+	t.Cleanup(func() { _ = store.Close() })
+	lease, err := store.Lease(context.Background(), "ontologyops-beads-import", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := model.Ref{ID: "ontology/beads-import"}
+	base := ontology.LegacyDefaultDocument()
+	if _, err := conformance.Seed(context.Background(), store, lease, driver.ChangesetHeader{Time: time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC), Principal: caller}, []conformance.FixtureChange{{Ref: ref, Kind: "ontology", Op: model.OpCreate, Body: marshalSource(t, service.OntologySource{Base: base})}}); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(store, lease, Config{Source: service.StaticOntologySource(ref), ValidatingPre: NoValidatingPre()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.Plan(context.Background(), caller, PlanRequest{Document: withField(t, base, ontology.Field{Type: "boolean", Default: false})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Changes.Document.MigrationRevision == nil || result.Changes.Document.MigrationRevision.String() != "2" {
+		t.Fatalf("beads-import plan marker=%v, want revision 2", result.Changes.Document.MigrationRevision)
+	}
+}
+
 type validatingPre struct {
 	calls      int
 	mutate     func()
