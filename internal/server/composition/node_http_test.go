@@ -3,10 +3,13 @@ package composition
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
@@ -32,7 +35,7 @@ func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
 			t.Fatalf("UI redirect changed: %d %q", w.Code, w.Header().Get("Location"))
 		}
 	}
-	for _, raw := range []string{"https://foreign.example/old", "http://plug.example.com/old", "https://plug.example.com/%2f", "https://plug.example.com/../old"} {
+	for _, raw := range []string{"https://foreign.example/old", "http://plug.example.com/old", "https://foreign.example/a%2fb", "http://plug.example.com/a%2fb", "https://plug.example.com/../old"} {
 		if served, w := goTo(raw); !served || w.Code != 404 || checks != 0 || w.Header().Get("Link") != "" {
 			t.Fatalf("%s status=%d checks=%d", raw, w.Code, checks)
 		}
@@ -53,6 +56,76 @@ func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
 	cfg, err := ParseConfig([]byte("authority: plug.example.com\n"))
 	if err != nil || cfg.Authority != authority {
 		t.Fatal(cfg, err)
+	}
+}
+
+func TestNodeHTTPSEncodedSlashSuggestsSlugOnlyAfterCutover(t *testing.T) {
+	const authority = "plug.example.com"
+	for _, tc := range []struct {
+		name   string
+		active bool
+		err    error
+	}{{"unmarked", false, nil}, {"marked", true, nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := nodeHTTP{
+				authority: authority,
+				enabled:   func(context.Context) (bool, error) { return tc.active, tc.err },
+				rpc: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					t.Error("malformed link reached node lookup")
+					http.NotFound(w, r)
+				}),
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !h.serve(w, r) {
+					t.Error("encoded slash reached another route")
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			var first string
+			for _, path := range []string{"workflow:item%2Fab12", "absent%2fnode?rev=7", "%2f", "rpc%2fv1"} {
+				for _, token := range []string{"", "reader", "denied"} {
+					r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/"+path, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					r.Host = authority
+					if token == "" {
+						r.Header.Set("Accept", "text/html")
+					} else {
+						r.Header.Set("Accept", nodeMedia)
+						r.Header.Set("Plug-RPC", "1")
+						r.Header.Set("Authorization", "Bearer "+token)
+					}
+					response, err := server.Client().Do(r)
+					if err != nil {
+						t.Fatal(err)
+					}
+					body, err := io.ReadAll(response.Body)
+					response.Body.Close()
+					if err != nil || response.Header.Get("Link") != "" || response.Header.Get("Location") != "" {
+						t.Fatalf("%s: headers %v, err %v", path, response.Header, err)
+					}
+					if !tc.active {
+						if response.StatusCode != http.StatusNotFound || string(body) != "404 page not found\n" {
+							t.Fatalf("%s: %d %q", path, response.StatusCode, body)
+						}
+						continue
+					}
+					var data model.ErrorData
+					if response.StatusCode != http.StatusBadRequest || response.Header.Get("Content-Type") != "application/json" ||
+						response.Header.Get("Cache-Control") != "no-store" || json.Unmarshal(body, &data) != nil ||
+						data.Code != model.CodeUnsupported || data.Retryable || !strings.Contains(data.Hint, "slug") || len(data.Details) != 0 {
+						t.Fatalf("%s: %d %q", path, response.StatusCode, body)
+					}
+					if first == "" {
+						first = string(body)
+					} else if first != string(body) {
+						t.Fatalf("%s: diagnostic varies by input or caller: %q", path, body)
+					}
+				}
+			}
+		})
 	}
 }
 

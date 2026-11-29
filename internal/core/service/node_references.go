@@ -195,6 +195,10 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 					return model.Ref{}, err
 				}
 			}
+			var refusal *model.Error
+			if errors.As(err, &refusal) && refusal.Data.Code == model.CodeUnsupported {
+				return model.Ref{}, refusal
+			}
 			return model.Ref{}, failure(model.CodeUnsupported, "this node ID cannot be represented in a flat node URI")
 		}
 		return model.Ref{}, &model.Error{Data: model.ErrorData{Code: "slug_retired", Hint: "slug is retired", Details: map[string]any{"id": ref.ID, "canonicalURI": uri.String()}}}

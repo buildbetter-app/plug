@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1091,6 +1092,15 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	cliSession := cli.Session{Client: client, Out: &output, Err: io.Discard, JSON: true}
 	if err := cliSession.Run(ownerCtx, []string{"get", id}); err != nil || !strings.Contains(output.String(), id) {
 		t.Fatalf("bare CLI: %s %v", output.String(), err)
+	}
+	for _, caller := range []context.Context{ownerCtx, foreignCtx} {
+		output.Reset()
+		err := cliSession.Run(caller, []string{"get", "plug:///" + url.PathEscape(id)})
+		var refusal *model.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported ||
+			!strings.Contains(refusal.Data.Hint, "slug") || len(refusal.Data.Details) != 0 || output.Len() != 0 {
+			t.Fatalf("encoded provider ID: %v, output %q", err, output.String())
+		}
 	}
 	answer, err = client.Call(ownerCtx, "bead.get", typed, "")
 	var read struct{ Bead struct{ ID string } }

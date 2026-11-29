@@ -1,15 +1,20 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/client"
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 func legacyCapabilitiesResponse(id any) ([]byte, error) {
@@ -18,6 +23,34 @@ func legacyCapabilitiesResponse(id any) ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": catalog.NewError("method_not_found", "", nil)})
+}
+
+func TestCLIEncodedSlashSuggestsSlugBeforeRPC(t *testing.T) {
+	const uri = "plug:///workflow:item%2fab12"
+	transport := new(nodeArgTransport)
+	c, err := client.New(transport, "local", "node-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := Session{Client: c, Out: io.Discard, Err: io.Discard}
+	for _, args := range [][]string{{"get", uri}, {"gate", "approve", uri}, {"history", "get", uri}, {"history", "--id", uri + "?rev=7"}} {
+		err := session.Run(t.Context(), args)
+		var refusal *model.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "slug") || len(transport.calls) != 0 {
+			t.Fatalf("%v: %v, RPC calls %v", args, err, transport.calls)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected HTTP request to %s", r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	t.Setenv("PLUG_TOKEN", "")
+	var stderr bytes.Buffer
+	if exit := Execute(t.Context(), []string{"--server", server.URL, "get", uri}, nil, io.Discard, &stderr); exit != 1 ||
+		!strings.Contains(stderr.String(), "unsupported") || !strings.Contains(stderr.String(), "slug") || strings.Contains(stderr.String(), "ab12") {
+		t.Fatalf("exit %d, stderr %q", exit, stderr.String())
+	}
 }
 
 type nodeArgTransport struct {

@@ -46,12 +46,16 @@ func (u PlugURI) Validate() error {
 			return err
 		}
 	}
-	if u.Ref == "" || u.Ref == "." || u.Ref == ".." || strings.ContainsAny(u.Ref, "/\\") ||
+	if u.Ref == "" || u.Ref == "." || u.Ref == ".." || strings.Contains(u.Ref, "\\") ||
 		!utf8.ValidString(u.Ref) || strings.IndexFunc(u.Ref, unicode.IsControl) >= 0 {
 		return fmt.Errorf("node URI requires one nonempty node reference segment")
 	}
 	if u.Revision != nil && !decimalRevision.MatchString(string(*u.Revision)) {
 		return fmt.Errorf("node URI rev must be canonical nonnegative decimal")
+	}
+	if strings.Contains(u.Ref, "/") {
+		const hint = "A flat node URI cannot contain a slash in its reference. Use a current slug in the URI if available, or pass the exact ID directly to the CLI or RPC."
+		return &Error{Message: string(CodeUnsupported) + ": " + hint, Data: ErrorData{Code: CodeUnsupported, Hint: hint}}
 	}
 	return nil
 }
@@ -84,6 +88,15 @@ func ParseNodeURI(raw string) (PlugURI, error) {
 	if err != nil || parsed.Scheme != "plug" && parsed.Scheme != "https" {
 		return PlugURI{}, fmt.Errorf("expected plug:// or https:// node URI")
 	}
+	// A literal slash starts another segment and retains the historical
+	// validation error. A slash decoded inside the single segment receives the
+	// typed diagnostic from Validate.
+	if parsed.User != nil {
+		return PlugURI{}, fmt.Errorf("noncanonical node URI")
+	}
+	if strings.Contains(strings.TrimPrefix(parsed.EscapedPath(), "/"), "/") {
+		return PlugURI{}, fmt.Errorf("node URI requires one nonempty node reference segment")
+	}
 	u := PlugURI{Authority: parsed.Host, Ref: strings.TrimPrefix(parsed.Path, "/")}
 	if parsed.RawQuery != "" {
 		digits, ok := strings.CutPrefix(parsed.RawQuery, "rev=")
@@ -96,7 +109,7 @@ func ParseNodeURI(raw string) (PlugURI, error) {
 	if err := u.Validate(); err != nil {
 		return PlugURI{}, err
 	}
-	if parsed.User != nil || u.render(parsed.Scheme) != raw {
+	if u.render(parsed.Scheme) != raw {
 		return PlugURI{}, fmt.Errorf("noncanonical node URI")
 	}
 	return u, nil

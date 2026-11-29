@@ -387,8 +387,14 @@ func ParseCommand(args []string) (Command, error) {
 		if name == "history.get" {
 			input = fs.Arg(0)
 		}
-		if uri, err := model.ParseNodeURI(input); err == nil && uri.Revision != nil {
-			asOf, seen["as-of"] = string(*uri.Revision), true
+		if strings.HasPrefix(input, "plug://") || strings.HasPrefix(input, "https://") {
+			uri, err := model.ParseNodeURI(input)
+			if err != nil {
+				return c, err
+			}
+			if uri.Revision != nil {
+				asOf, seen["as-of"] = string(*uri.Revision), true
+			}
 		}
 	}
 	if name == "history" {

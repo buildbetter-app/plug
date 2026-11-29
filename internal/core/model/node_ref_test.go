@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -25,6 +26,26 @@ func TestNodeReferenceUnionAndSlugGrammar(t *testing.T) {
 	}
 	if ValidateSlug(strings.Repeat("a", 64)) != nil || ValidateSlug(strings.Repeat("a", 65)) == nil {
 		t.Fatal("slug byte limit")
+	}
+}
+
+func TestFlatNodeURIWithEncodedSlashSuggestsSlug(t *testing.T) {
+	const id = "workflow:item/ab12"
+	if err := NodeRefByID(id).Validate(); err != nil {
+		t.Fatalf("exact ID: %v", err)
+	}
+	for _, raw := range []string{
+		"plug:///workflow:item%2Fab12",
+		"plug://plug.example.com/workflow:item%2fab12?rev=7",
+		"https://plug.example.com/workflow:item%2Fab12",
+	} {
+		_, err := ParseNodeURI(raw)
+		var refusal *Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != CodeUnsupported || refusal.Data.Retryable ||
+			!strings.Contains(refusal.Data.Hint, "slug") || !strings.Contains(err.Error(), refusal.Data.Hint) ||
+			strings.Contains(err.Error(), "ab12") || len(refusal.Data.Details) != 0 {
+			t.Errorf("%s: %+v", raw, err)
+		}
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -56,7 +57,8 @@ func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	u, err := model.ParseNodeURI("https://" + r.Host + r.URL.RequestURI())
-	if err != nil {
+	var refusal *model.Error
+	if err != nil && (!errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported) {
 		http.NotFound(w, r)
 		return true
 	}
@@ -66,12 +68,23 @@ func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if !active {
+		// Publish the new URI diagnostic only after confirming cutover.
+		if refusal != nil {
+			http.NotFound(w, r)
+			return true
+		}
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	if refusal != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(refusal.Data)
+		return true
+	}
 	if len(r.Header.Values("Plug-RPC")) == 0 {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", nodeCSP)
