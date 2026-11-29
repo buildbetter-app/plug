@@ -208,3 +208,18 @@ func (r *reader) LookupEdgeProperty(ctx context.Context, query driver.EdgeProper
 
 var _ driver.EdgePropertyIndexReader = (*reader)(nil)
 var _ driver.EdgePropertyIndexWriter = (*transaction)(nil)
+
+func (r *reader) NameReservation(ctx context.Context, name string) (driver.NameReservation, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return driver.NameReservation{}, err
+	}
+	if t := r.writer; t != nil {
+		return sourceindex.Postgres.NameReservation(ctx, r.sql, r.meta, r.at, name, t.records, t.derived)
+	}
+	return sourceindex.Postgres.NameReservation(ctx, r.sql, r.meta, r.at, name, nil, nil)
+}
+
+var _ driver.NameRegistryReader = (*reader)(nil)
+var _ driver.NameRegistryReader = (*transaction)(nil)

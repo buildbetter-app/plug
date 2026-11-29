@@ -384,6 +384,9 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 	if err != nil {
 		return zero, err
 	}
+	if err := sourceindex.Postgres.ValidateNamePublication(ctx, t.sql, t.meta, h, revision, t.records, t.allocated, t.derived); err != nil {
+		return zero, err
+	}
 	sourcePlan, err := t.prepareSourcePublication(ctx, revision)
 	if err != nil {
 		return zero, err

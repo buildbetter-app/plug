@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "scoperehearsal",
-    srcs = ["command.go", "history.go", "prepare.go", "publish.go"],
+    srcs = ["command.go", "history.go", "identity.go", "prepare.go", "publish.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/integration/scoperehearsal",
     visibility = ["//tools/rehearsal/cmd/scope-rehearsal:__pkg__"],
     deps = [

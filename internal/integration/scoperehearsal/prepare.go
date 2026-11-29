@@ -24,6 +24,7 @@ import (
 
 type prepared struct {
 	plan        scopemigration.Plan
+	identities  []driver.NameFact
 	batch       scopemigration.Changeset
 	cfg         scopemigration.Config
 	source      driver.Record
@@ -154,7 +155,15 @@ func makePlan(ctx context.Context, store driver.Store, spec specification, timin
 	if err != nil {
 		return job, err
 	}
-	input.Pins.IndexRoots = map[string]string{"coverage": root}
+	identities, err := identityFacts(image.first, input, cfg, preliminary)
+	if err != nil {
+		return job, err
+	}
+	identityRoot, err := identityDigest(identities)
+	if err != nil {
+		return job, err
+	}
+	input.Pins.IndexRoots = map[string]string{"coverage": root, "identity": identityRoot}
 	timings["index_build"] = time.Since(start)
 	plan, err := scopemigration.Build(input, cfg, snap)
 	if err != nil {
@@ -164,7 +173,7 @@ func makePlan(ctx context.Context, store driver.Store, spec specification, timin
 	if err != nil {
 		return job, err
 	}
-	return prepared{plan: plan, batch: changes, cfg: cfg, source: source, target: snap, publication: pub}, nil
+	return prepared{plan: plan, identities: identities, batch: changes, cfg: cfg, source: source, target: snap, publication: pub}, nil
 }
 
 func scanProvider(ctx context.Context, store driver.Store, inventory driver.CheckpointInventory, head driver.CoreSnapshotExpectation) (workflow.ScopeCheckpointInventory, driver.CheckpointSources, error) {

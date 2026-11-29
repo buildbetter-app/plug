@@ -90,3 +90,11 @@ func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
 	check := sourceactivation.EdgeProperties(t, s, getLease(t, ctx, s, driver.LeaseTTL))
 	check(openStore(t, ctx, path))
 }
+
+func TestNodeNamesUniqueAcrossHistoryAndReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "node-names.db")
+	s := openStore(t, ctx, path)
+	check := sourceactivation.NodeNames(t, s, getLease(t, ctx, s, driver.LeaseTTL))
+	check(openStore(t, ctx, path))
+}

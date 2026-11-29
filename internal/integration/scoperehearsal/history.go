@@ -18,6 +18,7 @@ const pageSize = 256
 type retainedImage struct {
 	input   scopemigration.Input
 	records map[string]driver.Record
+	first   map[string]model.Revision
 	history string
 }
 
@@ -26,7 +27,7 @@ type retainedImage struct {
 // the same reader. Each historical Get is explicitly pinned to its revision.
 func capture(ctx context.Context, store driver.Store, head driver.Reader, floor model.Revision) (retainedImage, error) {
 	view := head.Snapshot()
-	out := retainedImage{records: make(map[string]driver.Record)}
+	out := retainedImage{records: make(map[string]driver.Record), first: make(map[string]model.Revision)}
 	if view.At == nil {
 		return out, fmt.Errorf("migration requires a revision-pinned reader")
 	}
@@ -200,6 +201,16 @@ func capture(ctx context.Context, store driver.Store, head driver.Reader, floor 
 				return out, err
 			}
 			for _, version := range page.Items {
+				if ref.IsID() {
+					first, ok := out.first[ref.ID]
+					cmp, err := version.Revision.Compare(first)
+					if err != nil {
+						return out, err
+					}
+					if !ok || cmp < 0 {
+						out.first[ref.ID] = version.Revision
+					}
+				}
 				if kinds[key] == "bead" {
 					after, err := version.Revision.Compare(floor)
 					if err != nil {

@@ -116,7 +116,7 @@ func migratedShadow(t *testing.T, maxMemberships int) (string, report, ontology.
 	base.EdgeKinds = map[string]ontology.EdgeKind{"attachment": {Properties: map[string]ontology.Field{"primary": {Type: "boolean", Required: true}}}}
 	one := 1
 	base.ScopeRelations = map[string]ontology.ScopeRelation{"assigned": {SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"group"}, EdgeKind: "attachment", Directed: true, Membership: ontology.ScopeMembership{Active: ontology.ScopeCardinality{Min: 1, Max: &maxMemberships}, Predicates: []ontology.ScopePredicate{{Property: "primary", Equals: true, Min: 1, Max: &one}}, Overlay: ontology.ScopeOverlay{Mode: "from_predicate", Property: "primary", Equals: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "current-owner", Key: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.primary": true}, Include: []string{"target_ref"}}}}}
-	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, ontology.Source{Base: base}), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now"}, "Retired": {ID: "scope-gone"}}}}
+	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, ontology.Source{Base: base}), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
 	specPath := filepath.Join(dir, "spec.json")
 	if err := os.WriteFile(specPath, testJSON(t, spec), 0600); err != nil {
 		t.Fatal(err)
@@ -164,6 +164,26 @@ func TestShadowCommandPreservesOriginalAndReopensCertifiedMigration(t *testing.T
 		t.Fatal(err)
 	}
 	defer reader.Close()
+	if verified.Commitment.Pins.IndexRoots["identity"] == "" {
+		t.Fatal("unsealed ID and slug registry")
+	}
+	names := reader.(driver.NameRegistryReader)
+	for spelling, want := range map[string]string{"current-team": "scope-now", "gone-1": "gone-1"} {
+		claim, err := names.NameReservation(ctx, spelling)
+		if err != nil || claim.ID != want {
+			t.Fatalf("migrated spelling %q: %+v %v", spelling, claim, err)
+		}
+	}
+	before := model.Natural64(verified.Commitment.Revision - 1)
+	history, err := shadow.Read(ctx, driver.View{At: &before, Incarnation: meta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	prior, err := history.(driver.NameRegistryReader).NameReservation(ctx, "current-team")
+	if err != nil || prior.Kind != driver.NameFree {
+		t.Fatalf("new scope slug visible before cutover: %+v %v", prior, err)
+	}
 	indexed := reader.(driver.EdgePropertyIndexReader)
 	matches, more, err := indexed.LookupEdgeProperty(ctx, driver.EdgePropertyQuery{OntologyDigest: verified.Commitment.Pins.OntologyDigest, Relation: "assigned", Kind: "attachment", Index: "current-owner", Source: &task, Limit: 2})
 	if err != nil || more || len(matches) != 1 || matches[0].Target.ID != "scope-now" {

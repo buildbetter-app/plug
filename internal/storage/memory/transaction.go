@@ -549,6 +549,9 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 		return model.Changeset{}, fmt.Errorf("memory: revision exhausted")
 	}
 	revision := model.Natural64(head + 1)
+	if err := t.validateNamePublication(s.state, header, head, revision); err != nil {
+		return model.Changeset{}, err
+	}
 	when := header.Time
 	if when.IsZero() {
 		when = s.now().UTC()

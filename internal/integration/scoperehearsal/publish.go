@@ -102,6 +102,11 @@ func commitShadow(ctx context.Context, store driver.Store, job prepared) error {
 		}
 		return err
 	}
+	for _, fact := range job.identities {
+		if err := add(driver.NameRegistryLock(fact.Spelling)); err != nil {
+			return err
+		}
+	}
 	for _, lk := range job.publication.Locks() {
 		if err := add(lk); err != nil {
 			return err
@@ -148,6 +153,16 @@ func commitShadow(ctx context.Context, store driver.Store, job prepared) error {
 	}
 	if head.String() != model.Natural64(job.plan.Pins.Head).String() || tx.Snapshot().Incarnation != job.plan.Pins.Incarnation {
 		return fmt.Errorf("migration source head changed before publication")
+	}
+	digest, err := identityDigest(job.identities)
+	if err != nil {
+		return err
+	}
+	if digest != job.plan.Pins.IndexRoots["identity"] {
+		return fmt.Errorf("name reservations changed after planning")
+	}
+	if err := driver.StageNameFacts(ctx, tx, job.identities); err != nil {
+		return err
 	}
 	for _, change := range job.batch.Changes {
 		ref := model.RefByID(change.ID, "0")
@@ -221,6 +236,9 @@ func verifyShadow(ctx context.Context, store driver.Store, job prepared) error {
 		return err
 	}
 	defer current.Close()
+	if err := verifyIdentity(ctx, current, plan.Pins.IndexRoots["identity"]); err != nil {
+		return err
+	}
 	var edges [][]byte
 	var marker, mapping []byte
 	for _, c := range job.batch.Changes {

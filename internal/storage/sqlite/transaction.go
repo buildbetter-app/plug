@@ -548,6 +548,9 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		if err = json.Unmarshal(data, &result); err != nil {
 			return err
 		}
+		if err := sourceindex.SQLite.ValidateNamePublication(ctx, c, meta, h, revision, t.records, t.allocated, t.derived); err != nil {
+			return err
+		}
 		sourcePlan, err := t.prepareSourcePublication(ctx, c, meta, revision)
 		if err != nil {
 			return err

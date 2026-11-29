@@ -2106,6 +2106,7 @@ internal/integration/scoperehearsal/command.go
 internal/integration/scoperehearsal/command_test.go
 internal/integration/scoperehearsal/history.go
 internal/integration/scoperehearsal/history_test.go
+internal/integration/scoperehearsal/identity.go
 internal/integration/scoperehearsal/imported_test.go
 internal/integration/scoperehearsal/prepare.go
 internal/integration/scoperehearsal/publish.go
@@ -2478,6 +2479,7 @@ internal/storage/conformance/sourceactivation/activation.go
 internal/storage/conformance/sourceactivation/allocator_cache.go
 internal/storage/conformance/sourceactivation/edge_property.go
 internal/storage/conformance/sourceactivation/independent.go
+internal/storage/conformance/sourceactivation/name_registry.go
 internal/storage/conformance/sourceactivation/native.go
 internal/storage/conformance/sourceactivation/upgrade.go
 internal/storage/conformance/staged_reads.go
@@ -2506,6 +2508,7 @@ internal/storage/driver/hierarchy.go
 internal/storage/driver/hierarchy_contract_test.go
 internal/storage/driver/keys.go
 internal/storage/driver/keys_test.go
+internal/storage/driver/name_registry.go
 internal/storage/driver/native_delta_history.go
 internal/storage/driver/native_delta_history_test.go
 internal/storage/driver/native_reverse_history.go
@@ -2589,6 +2592,7 @@ internal/storage/memory/lease_renewal_test.go
 internal/storage/memory/lifetimes_test.go
 internal/storage/memory/metadata.go
 internal/storage/memory/metadata_test.go
+internal/storage/memory/name_registry.go
 internal/storage/memory/noop.go
 internal/storage/memory/noop_test.go
 internal/storage/memory/offline_history.go
@@ -2690,6 +2694,7 @@ internal/storage/sourceindex/cycle_topology.go
 internal/storage/sourceindex/edge_property.go
 internal/storage/sourceindex/edge_property_sql.go
 internal/storage/sourceindex/import.go
+internal/storage/sourceindex/name_registry.go
 internal/storage/sourceindex/property_index_test.go
 internal/storage/sourceindex/publication.go
 internal/storage/sourceindex/reader.go
