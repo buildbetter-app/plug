@@ -247,7 +247,6 @@ func removedScopeSelector(method string, params map[string]any) string {
 	}
 	return ""
 }
-}
 
 func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	value, err := wire.DecodeJSON(data)
@@ -312,7 +311,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			validated = s.registry.catalog
 			if invalid := validated.ValidateParams(legacy.desc, params); invalid != nil {
 				validated = s.marked.registry.catalog
-				if validated.ValidateParams(modern.desc, params) != nil {
+				if removedSelector == "" && validated.ValidateParams(modern.desc, params) != nil {
 					return respond("invalid_params", invalid.Error(), nil)
 				}
 			}
