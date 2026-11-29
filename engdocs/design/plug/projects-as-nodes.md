@@ -27,8 +27,11 @@ authorization benchmark. The impact census is at
 ## Ontology shape
 
 The current ontology document keeps `statuses`, `workflows`, `types`, and
-`gate_kinds`. The following top-level members are added. Unknown members remain
-strictly rejected by the ontology decoder.
+`gate_kinds`. The following example shows the planned default after index
+certification. The default ontology in slices 1 and 2 declares no property
+index. It may declare `membership-by-source` once slice 3 supplies certified
+coverage.
+The ontology decoder rejects unknown members.
 
 ```json
 {
@@ -572,8 +575,11 @@ images. Ontology apply certifies a new index before making it available and
 retires removed definitions with their generation. Historical queries use
 revisioned images or indexes with verified coverage at that revision.
 
-Slice 2 exposes the index schema and staged keys. A protected source that
-requests an active property index receives an explicit coverage refusal.
+Slices 1 and 2 expose the declaration schema and stage property-index keys
+within a transaction. A protected ontology plan that requests an active
+property index returns `unsupported` without a plan digest. Apply revalidates
+the stored candidate and returns `ontology_plan_stale` if it requests an
+uncertified index.
 Endpoint coverage cannot prove that an index added by an ontology edit covers
 edges created under an earlier definition. Slice 3 enables activation after
 its builder scans existing source images, records the definition and ontology
@@ -834,18 +840,22 @@ live server working until the migration boundary.
 1. **Contract and ontology declaration.** Add the fixed node core, typed
    project fields, `date`/`timestamp`/`node_ref` field kinds, edge-kind
    property schemas, scope membership validation, typed selector, OpenRPC
-   spelling, declared generic property indexes, nullable slugs, and the ID/slug
-   reference union. Add the optional priority/template fields to the default
-   issue-like declarations, generic per-type ready ordering and field guards,
+   spelling, the property-index declaration format, nullable slugs and the
+   ID/slug reference union. Add the optional priority/template fields to the
+   default issue-like declarations, generic per-type ready ordering and field guards,
    and keep pre-`R` D25 decoding intact. Start this slice
    in parallel with slice 2.
 2. **Additive graph and storage model.** Implement declared edge kinds and
-   properties, generic endpoint indexes, opt-in field/property indexes and
-   final-image validation. Exercise direct reads on disposable migrated stores.
+   typed properties, generic endpoint indexes, opt-in field indexes, staged
+   property-index keys and final-image validation. Exercise direct reads on
+   disposable migrated stores.
 3. **Migration planner and replay.** Add the source scan, project-node and
    edge plan, migration changeset, dual decoder, idempotency digest, and shadow
    rehearsal harness. Include provider-backed membership and the admitted
-   source-to-scope mapping in the sealed plan and restart readback.
+   source-to-scope mapping in the sealed plan and restart readback. Build
+   and certify durable property indexes and any declared scope closure over
+   existing ordinary and workflow records. The default ontology can add its
+   home-lookup declaration with this certification or in a later slice.
 4. **Allocator separation.** Add the nil global default allocator, trusted
    `PrefixResolver`, decision binding, allocator locks, and replay use of the
    recorded decision.
@@ -863,9 +873,14 @@ live server working until the migration boundary.
 8. **Beads import restriction.** Gate forward import on `beads-import`, verify
    provenance and typed routing on cold recovery, and separate the forward
    provenance verifier from reverse execution before slice 10.
-9. **Measured cutover.** After rehearsal and Nikhil's go, root quiesces
-   writers, publishes `R` and switches the server contract. In that same
-   maintenance window root switches the **plug-ledger skill**,
+9. **Measured cutover.** Certified property and closure indexes are a
+   prerequisite for publishing `R`. On the rehearsal copy, record each
+   declared property index and required nested-scope closure, its ontology
+   generation and its coverage interval. Verify that every interval covers
+   the rehearsed migration revision. After rehearsal and Nikhil's go, root
+   quiesces writers, verifies coverage at the live migration revision,
+   publishes `R` and switches the server contract. In the same maintenance
+   window root switches the **plug-ledger skill**,
    **`~/.agents/AGENTS.md`**, **`plug-list.py`**, **plug-console** and
    **BuildBetter agents via their coordinator**, plus any additional callers
    found in the consumer inventory. The Plug console owner is agent
