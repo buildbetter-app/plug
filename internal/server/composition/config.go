@@ -719,6 +719,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	serviceOptions := []service.Option{
 		service.WithOntology(ontology),
 		service.WithWorkflowOntologySource(ontologyLocator),
+		service.WithHistoricalOntology(ontologyLocator),
 		service.WithRollbackWindow(config.RollbackWindow),
 		service.WithReverseConverter(r.reverseConverter),
 	}

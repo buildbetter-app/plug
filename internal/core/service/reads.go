@@ -82,9 +82,10 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 	if len(rows) == 0 || rows[0].Kind != "bead" {
 		return GetResult{}, failure("not_found", "bead was not found")
 	}
-	doc, err := s.ontology.decodeRecord(rows[0])
-	if err != nil || doc.ID != rows[0].Ref.ID {
-		return GetResult{}, failure("internal_error", "invalid persisted bead")
+	decode := s.beadReadDecoder(ctx, r, req.AsOf != nil)
+	doc, err := decode(rows[0])
+	if err != nil {
+		return GetResult{}, err
 	}
 	bead, err := beadValue(storedBead{rows[0], doc})
 	if err != nil {
@@ -1082,7 +1083,7 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		return BeadPage{}, err
 	}
 	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r)
+	graph, err := scanBeadRecords(ctx, r, s.beadReadDecoder(ctx, r, true))
 	if err != nil {
 		return BeadPage{}, err
 	}

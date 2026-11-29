@@ -143,6 +143,30 @@ func (o *Ontology) decodeRecord(record driver.Record) (pipeline.Document, error)
 	return doc, checkRecordImage(o.effective(doc.Project), doc, record.Revision)
 }
 
+// Get and historical pages decode with the contract visible to their reader.
+// A current Get retains the existing runtime resolver, including when called
+// during an ordinary write.
+func (s *Service) beadReadDecoder(ctx context.Context, reader driver.Reader, historical bool) func(driver.Record) (pipeline.Document, error) {
+	resolve := func(project string) (ontology.Effective, error) { return s.ontology.effective(project), nil }
+	if historical && s.historicalOntology != nil {
+		resolve = historicalOntologyResolver(ctx, reader, s.historicalOntology)
+	}
+	return func(record driver.Record) (pipeline.Document, error) {
+		doc, err := decodeDocument(record.Body)
+		if err != nil || doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
+			return doc, failure("internal_error", "invalid persisted bead")
+		}
+		contract, err := resolve(doc.Project)
+		if err != nil {
+			return doc, err
+		}
+		if err := checkRecordImage(contract, doc, record.Revision); err != nil {
+			return doc, failure("internal_error", "invalid persisted bead")
+		}
+		return doc, nil
+	}
+}
+
 func checkRecordImage(contract ontology.Effective, doc pipeline.Document, revision model.Revision) error {
 	if err := violationsError(contract.CheckStoredFields(doc.Type, doc.Fields, revision)); err != nil {
 		return err

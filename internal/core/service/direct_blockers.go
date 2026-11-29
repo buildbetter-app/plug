@@ -296,23 +296,9 @@ func effectiveAtOntologySource(ctx context.Context, reader driver.Reader, locate
 	if err := ref.Validate(); err != nil || !protectedOntologyRef(ref) {
 		return ontology.Effective{}, false, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
 	}
-	rows, err := reader.Get(ctx, []model.Ref{ref})
-	if err != nil {
-		return ontology.Effective{}, false, mapped(err)
-	}
-	if len(rows) == 0 {
-		return ontology.Effective{}, false, nil
-	}
-	if len(rows) != 1 || rows[0].Kind != "ontology" || !sameResolvedRef(rows[0].Ref, ref) {
-		return ontology.Effective{}, false, failure("invalid_params", "ontology source record has an unsupported kind or identity")
-	}
-	source, err := DecodeOntologySource(rows[0].Body)
-	if err != nil {
-		return ontology.Effective{}, false, failure("invalid_params", "unsupported protected ontology source")
-	}
-	snapshot, problems := source.Compile(rows[0].Revision)
-	if len(problems) != 0 {
-		return ontology.Effective{}, false, failure("invalid_params", "protected ontology source does not compile")
+	snapshot, available, err := readOntologySnapshot(ctx, reader, ref)
+	if !available || err != nil {
+		return ontology.Effective{}, available, err
 	}
 	return snapshot.Effective(project), true, nil
 }

@@ -24,6 +24,7 @@ type Service struct {
 	lease                  driver.ActiveLease
 	writer                 model.Writer
 	ontology               *Ontology
+	historicalOntology     OntologySourceLocator
 	now                    func() time.Time
 	memoryReadAuthorizer   MemoryReadAuthorizer
 	authorizationInstalled func() bool
@@ -48,6 +49,12 @@ type Option func(*Service)
 // WithOntology shares the same project ontology resolver used by the pipeline.
 func WithOntology(o *Ontology) Option       { return func(s *Service) { s.ontology = o } }
 func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = now } }
+
+// WithHistoricalOntology selects the protected source for as-of reads. Static
+// hosts use the resolver supplied to WithOntology when no locator is installed.
+func WithHistoricalOntology(source OntologySourceLocator) Option {
+	return func(s *Service) { s.historicalOntology = source }
+}
 
 // WithMemoryReadAuthorizer installs the host's current-read policy for core
 // memories. Denied memories are omitted from lists/briefs and appear as

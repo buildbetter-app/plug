@@ -133,6 +133,80 @@ func TestDecodeOntologySourceRoundTrip(t *testing.T) {
 	}
 }
 
+type ontologyReadCounter struct {
+	driver.Reader
+	gets map[string]int
+	fail error
+}
+
+func (r *ontologyReadCounter) Get(ctx context.Context, refs []model.Ref) ([]driver.Record, error) {
+	for _, ref := range refs {
+		r.gets[ref.ID]++
+	}
+	if r.fail != nil {
+		return nil, r.fail
+	}
+	return r.Reader.Get(ctx, refs)
+}
+
+func TestHistoricalOntologyCacheSharesProtectedSourceAcrossProjects(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	source := OntologySource{Base: ontology.LegacyDefaultDocument(), Overlays: map[string]ontology.Document{
+		"a": {Types: map[string]ontology.Type{"issue": {Name: "Overlay A", Workflow: "issue"}}},
+	}}
+	body, err := MarshalOntologySource(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := model.Ref{ID: "ontology/first"}, model.Ref{ID: "ontology/second"}
+	_, err = conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+		{Ref: first, Kind: "ontology", Op: model.OpCreate, Body: body},
+		{Ref: second, Kind: "ontology", Op: model.OpCreate, Body: body},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := f.svc.reader(ctx, anonymous, &AsOf{Revision: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	counter := &ontologyReadCounter{Reader: reader, gets: map[string]int{}}
+	locate := func(project string) (model.Ref, error) {
+		if project == "c" {
+			return second, nil
+		}
+		return first, nil
+	}
+	resolve := historicalOntologyResolver(ctx, counter, locate)
+	for _, project := range []string{"a", "b", "c", "a"} {
+		effective, err := resolve(project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "Issue"
+		if project == "a" {
+			want = "Overlay A"
+		}
+		if got := effective.Document().Types["issue"].Name; got != want {
+			t.Fatalf("project %s got %s, want %s", project, got, want)
+		}
+	}
+	if counter.gets[first.ID] != 1 || counter.gets[second.ID] != 1 {
+		t.Fatalf("protected source read counts: %v", counter.gets)
+	}
+	counter.fail = errors.New("pinned source read failed")
+	if _, err := historicalOntologyResolver(ctx, counter, locate)("a"); !errors.Is(err, counter.fail) {
+		t.Fatalf("new request reused the prior source or lost the storage error: %v", err)
+	}
+	missing := model.Ref{ID: "ontology/missing"}
+	counter.fail = nil
+	if _, err := historicalOntologyResolver(ctx, counter, StaticOntologySource(missing))("a"); err == nil {
+		t.Fatal("missing protected source fell back to current rules")
+	}
+}
+
 func TestDecodeOntologySourcePreservesMigrationRevisionMarker(t *testing.T) {
 	revision := model.Natural64(42)
 	source := OntologySource{Base: ontology.DefaultDocument(), MigrationRevision: &revision}

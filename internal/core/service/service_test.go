@@ -2163,6 +2163,26 @@ func TestMarkedWorkflowReadyClaimAndCloseUseDeclaredFields(t *testing.T) {
 	}
 }
 
+func TestNumericHistoryFilterBeforeAPICutover(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	ref := model.Ref{ID: "ontology/beads-import"}
+	source, err := MarshalOntologySource(OntologySource{Base: ontology.LegacyDefaultDocument()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Ref: ref, Kind: "ontology", Op: model.OpCreate, Body: source}}); err != nil {
+		t.Fatal(err)
+	}
+	f.svc = New(f.store, f.lease, f.writer, WithHistoricalOntology(StaticOntologySource(ref)))
+	item, change := create(t, f, "default rank")
+	rank := 2
+	page, err := f.svc.History(ctx, anonymous, HistoryRequest{Project: "local", AsOf: AsOf{Revision: change.Revision}, Filter: &Filter{Priority: &rank}})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != item.ID {
+		t.Fatalf("pre-cutover priority filter = %+v, %v", page, err)
+	}
+}
+
 func TestMarkedGateListUsesDeclaredOrderAndRefusesLegacyFilter(t *testing.T) {
 	ctx := context.Background()
 	doc := ontology.DeclaredDefaultDocument()

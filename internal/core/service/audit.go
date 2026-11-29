@@ -12,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // OntologySource is the internal body of one protected ontology record. It is
@@ -45,6 +46,66 @@ type OntologySourceLocator func(project string) (model.Ref, error)
 // durable and pinned because the adapter reads the record on every decision.
 func StaticOntologySource(ref model.Ref) OntologySourceLocator {
 	return func(string) (model.Ref, error) { return ref, nil }
+}
+
+// Overlays for distinct projects can share one protected source. Keep the
+// compiled source for the lifetime of this reader, never across revisions.
+func historicalOntologyResolver(ctx context.Context, reader driver.Reader, locate OntologySourceLocator) func(string) (ontology.Effective, error) {
+	sources := make(map[string]ontology.Snapshot)
+	return func(project string) (ontology.Effective, error) {
+		ref, err := locate(project)
+		if err != nil {
+			return ontology.Effective{}, err
+		}
+		if ref.Validate() != nil || !protectedOntologyRef(ref) {
+			return ontology.Effective{}, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
+		}
+		snapshot, cached := sources[ref.ID]
+		if !cached {
+			var available bool
+			snapshot, available, err = readOntologySnapshot(ctx, reader, ref)
+			if err != nil {
+				return ontology.Effective{}, err
+			}
+			if !available {
+				return ontology.Effective{}, failure("invalid_params", "protected ontology is absent at the requested revision")
+			}
+			sources[ref.ID] = snapshot
+		}
+		return snapshot.Effective(project), nil
+	}
+}
+
+// readOntologySnapshot loads the protected source visible in the caller's
+// reader. Callers determine whether an absent source can produce a result.
+func readOntologySnapshot(ctx context.Context, reader driver.Reader, ref model.Ref) (ontology.Snapshot, bool, error) {
+	rows, err := reader.Get(ctx, []model.Ref{ref})
+	if err != nil {
+		return ontology.Snapshot{}, false, mapped(err)
+	}
+	if len(rows) == 0 {
+		return ontology.Snapshot{}, false, nil
+	}
+	if len(rows) != 1 || rows[0].Kind != "ontology" || !sameResolvedRef(rows[0].Ref, ref) ||
+		rows[0].Revision == "" || rows[0].Revision.Validate() != nil {
+		return ontology.Snapshot{}, false, failure("invalid_params", "invalid protected ontology record in the snapshot")
+	}
+	at := reader.Snapshot().At
+	if at == nil {
+		return ontology.Snapshot{}, false, failure("invalid_params", "protected ontology requires a pinned snapshot")
+	}
+	if order, err := rows[0].Revision.Compare(*at); err != nil || order > 0 {
+		return ontology.Snapshot{}, false, failure("invalid_params", "protected ontology source exceeds snapshot revision")
+	}
+	source, err := DecodeOntologySource(rows[0].Body)
+	if err != nil {
+		return ontology.Snapshot{}, false, failure("invalid_params", "unsupported protected ontology source")
+	}
+	compiled, problems := source.Compile(rows[0].Revision)
+	if len(problems) != 0 {
+		return ontology.Snapshot{}, false, failure("invalid_params", "protected ontology source does not compile")
+	}
+	return compiled, true, nil
 }
 
 // TrackedOntologyAudit is the service-owned implementation of the optional

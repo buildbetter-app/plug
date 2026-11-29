@@ -11,6 +11,7 @@ import (
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
@@ -130,6 +131,119 @@ func runtimeEventListContains(t *testing.T, transport *inprocess.Transport, proj
 		cursor = page.Cursor
 	}
 	return false
+}
+
+func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	t.Cleanup(func() { _ = store.Close() })
+	lease, err := store.Lease(ctx, "historical-ontology", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lease.Release(ctx) })
+	seed := func(changes ...conformance.FixtureChange) model.Revision {
+		t.Helper()
+		change, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return change.Revision
+	}
+	marker := model.Natural64(2)
+	catalog := func(op model.OpKind, kind string, migrated bool) conformance.FixtureChange {
+		t.Helper()
+		source := service.OntologySource{Base: ontology.LegacyDefaultDocument()}
+		if migrated {
+			source.Base, source.MigrationRevision = ontology.DeclaredDefaultDocument(), &marker
+		}
+		source.Base.Types["issue"].Fields["estimate"] = ontology.Field{Type: kind}
+		source.Base.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Name: "Related", Properties: map[string]ontology.Field{
+			"weight": {Type: kind},
+		}}}
+		body, err := service.MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conformance.FixtureChange{Kind: "ontology", Ref: configuredOntologyRef, Body: body, Op: op}
+	}
+	item, target := model.Ref{ID: "item"}, model.Ref{ID: "target"}
+	row := func(op model.OpKind, ref model.Ref, value json.RawMessage) conformance.FixtureChange {
+		t.Helper()
+		graph := &conformance.FixtureGraphSource{}
+		doc := pipeline.Document{Project: "b03-runtime", ID: ref.ID, Type: "issue", Fields: map[string]any{"status": "todo", "priority": 2}}
+		if value != nil {
+			doc.Fields["estimate"] = value
+			properties := model.LinkProperties{"weight": value}
+			doc.Links = []pipeline.Link{{Kind: "relates-to", To: target, Properties: properties}}
+			graph.Links = []driver.SourceLink{{Kind: "relates-to", To: target, Properties: properties}}
+		}
+		body, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conformance.FixtureChange{Kind: "bead", Ref: ref, Body: body, Graph: graph, Op: op}
+	}
+	// Reconstruct a trusted historical ledger. The later source is installed
+	// only after the numeric field and typed edge have both been removed.
+	numeric := json.RawMessage("7")
+	legacy := seed(catalog(model.OpCreate, "integer", false), row(model.OpCreate, item, numeric), row(model.OpCreate, target, nil))
+	marked := seed(catalog(model.OpPatch, "integer", true), row(model.OpPatch, item, numeric))
+	// This damaged version has a value the future schema would accept.
+	damaged := seed(row(model.OpPatch, item, json.RawMessage(`"wrong while numeric"`)))
+	removed := seed(row(model.OpPatch, item, nil))
+	seed(catalog(model.OpPatch, "string", true))
+	current := seed(row(model.OpPatch, item, json.RawMessage(`"seven"`)))
+	if err := lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := Open(ctx, Config{
+		Driver: "memory", Project: "b03-runtime", Address: DefaultAddress,
+		StoreFactory: func(context.Context, string, driver.Config) (driver.Store, error) { return store, nil },
+		Ontology:     &OntologyConfig{Source: service.StaticOntologySource(configuredOntologyRef)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close(ctx) })
+	transport := inprocess.New(runtime.RPC)
+	type bead struct {
+		ID     string
+		Fields struct{ Estimate json.RawMessage }
+		Links  []struct{ Properties model.LinkProperties }
+	}
+	for _, tc := range []struct {
+		at   model.Revision
+		want string
+	}{{legacy, "7"}, {marked, "7"}, {removed, ""}, {current, `"seven"`}} {
+		t.Run("revision="+tc.at.String(), func(t *testing.T) {
+			at := map[string]any{"revision": tc.at}
+			get := runtimeJSONCall(t, transport, "bead.get", map[string]any{"id": item, "asOf": at}, "b03-runtime", "000000000000000000000000000000a1")
+			var point struct{ Bead bead }
+			if err := json.Unmarshal(get, &point); err != nil {
+				t.Fatal(err)
+			}
+			history := runtimeJSONCall(t, transport, "history.query", map[string]any{"asOf": at, "filter": map[string]any{"resources": []string{item.ID}}}, "b03-runtime", "000000000000000000000000000000a2")
+			var page struct{ Items []bead }
+			if err := json.Unmarshal(history, &page); err != nil || len(page.Items) != 1 {
+				t.Fatalf("history.query = %s, %v", history, err)
+			}
+			for _, got := range []bead{point.Bead, page.Items[0]} {
+				if got.ID != item.ID || string(got.Fields.Estimate) != tc.want {
+					t.Fatalf("wrong historical bead: %+v", got)
+				}
+				if tc.want == "" && len(got.Links) != 0 || tc.want != "" && (len(got.Links) != 1 || string(got.Links[0].Properties["weight"]) != tc.want) {
+					t.Fatalf("wrong historical edge: %+v", got.Links)
+				}
+			}
+		})
+	}
+	badAt := map[string]any{"revision": damaged}
+	runtimeRefusal(t, transport, "bead.get", map[string]any{"id": item, "asOf": badAt}, "internal_error")
+	runtimeRefusal(t, transport, "history.query", map[string]any{"asOf": badAt}, "internal_error")
+	// Historical content uses its original schema. Request vocabulary comes
+	// from the serving API, which has already retired the numeric selector.
+	runtimeRefusal(t, transport, "history.query", map[string]any{"asOf": map[string]any{"revision": legacy}, "filter": map[string]any{"priority": 2}}, "invalid_params")
 }
 
 func TestConfiguredOntologyRuntimeLoadsCatalogAndAuditsLifecycle(t *testing.T) {
