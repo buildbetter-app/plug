@@ -737,9 +737,8 @@ The shadow has no server configuration. Slice 6 must qualify normal node
 writes against the migrated envelope, including typed labels and scope
 membership, before slice 9 can serve it. The slice 3 benchmark exercises the
 guarded Ready reader and certified membership indexes on 2,048 issues.
-Slice 6 must measure membership-first public scope queries at 100,000 items
-on both SQLite and PostgreSQL. Slice 9 requires page p95 below 50 ms with
-either a cold or warm service and grouped-count p95 below 250 ms.
+See the [slice 6 public query benchmark](#slices-and-ownership-boundaries)
+for the cutover requirements.
 
 ## Default-specific shortcut audit
 
@@ -906,6 +905,15 @@ live server working until the migration boundary.
    and certify durable property indexes and any declared scope closure over
    existing ordinary and workflow records. The default ontology can add its
    home-lookup declaration with this certification or in a later slice.
+   Slice 3 qualifies migration and index correctness. Public `bead.ready`
+   returns `invalid_params` before dispatch for a typed scope selector.
+   The staged reader scans the whole ready graph before filtering by membership.
+   At 2,048 items it missed 16 of 64 latency targets on `c4a5efaa7` and
+   20 of 64 on `c28181556`. All 16 cold-service page p95s exceeded 50 ms
+   in each run. The four additional misses involved dense grants and nested
+   scopes. Warm pages with multiple memberships reached 57.608 ms on SQLite
+   and 53.502 ms on PostgreSQL. Cold grouped counts on SQLite reached
+   250.754 ms with one membership and 290.872 ms with multiple memberships.
 4. **Allocator separation.** Add the nil global default allocator, trusted
    `PrefixResolver`, decision binding, allocator locks, and replay use of the
    recorded decision.
@@ -916,6 +924,12 @@ live server working until the migration boundary.
    cycles, gates, brief, compact, and workflow joins to generic scope
    selection. Add cursor commitments, scope budgets and claim rechecks.
    Qualify the generation-pinned ordinary-close path and publication fence.
+   Measure membership-first queries through the public API at 100,000 items
+   on SQLite and PostgreSQL. On each engine, measure ordered pages and
+   grouped counts for every combination of cold and warm service, direct and
+   nested scopes, sparse and dense grants, and one and multiple memberships.
+   Every combination must meet both strict p95 limits, below 50 ms for a page
+   and below 250 ms for a grouped count.
 7. **Views, events, transports, and UI.** Update view and watch dependencies,
    event projections, HTTP/WebSocket/stdio/MCP adapters, CLI selectors, and
    typed scope results. Stage all client changes for activation in slice 9.
@@ -923,8 +937,9 @@ live server working until the migration boundary.
 8. **Beads import restriction.** Gate forward import on `beads-import`, verify
    provenance and typed routing on cold recovery, and separate the forward
    provenance verifier from reverse execution before slice 10.
-9. **Measured cutover.** Certified property and closure indexes are a
-   prerequisite for publishing `R`. On the rehearsal copy, record each
+9. **Measured cutover.** Publishing `R` requires certified property and
+   closure indexes. Every cell of the slice 6 public query benchmark must
+   pass on both engines before cutover. On the rehearsal copy, record each
    declared property index and required nested-scope closure, its ontology
    generation and its coverage interval. Verify that every interval covers
    the rehearsed migration revision. After rehearsal and Nikhil's go, root
