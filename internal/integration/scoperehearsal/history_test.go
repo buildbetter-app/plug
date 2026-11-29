@@ -328,6 +328,17 @@ func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 	}
 	for _, denied := range []bool{false, true} {
 		revoked = denied
+		current := rpc.WithPrincipal(ctx, by)
+		reply, err := c.Call(current, "memory.get", map[string]any{"id": memory.ID}, "")
+		var missing *wire.Error
+		if !errors.As(err, &missing) || missing.Data.Code != "not_found" || len(reply.JSON) != 0 {
+			t.Fatalf("memory.get with only a bead policy: %s %v", reply.JSON, err)
+		}
+		reply, err = c.Call(current, "memory.list", map[string]any{}, "")
+		var page struct{ Items []service.Memory }
+		if err != nil || json.Unmarshal(reply.JSON, &page) != nil || page.Items == nil || len(page.Items) != 0 {
+			t.Fatalf("memory.list with only a bead policy: %s %v", reply.JSON, err)
+		}
 		for _, id := range []string{edges.Items[0].Ref.ID, model.ScopeMigrationMappingID, model.ScopeMigrationMarkerID, "ontology/test", "missing-record", "task-1", memory.ID} {
 			ref := model.NodeRefByID(id)
 			for _, read := range []struct {
@@ -341,7 +352,7 @@ func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 				{"history.diff", map[string]any{"ref": ref, "fromRevision": head, "toRevision": head}, ""},
 			} {
 				reply, err := c.Call(rpc.WithPrincipal(ctx, by), read.method, read.params, "")
-				if id != memory.ID && (id != "task-1" || denied) {
+				if id != "task-1" || denied {
 					var refusal *wire.Error
 					if !errors.As(err, &refusal) || refusal.Data.Code != "not_found" || len(refusal.Data.Details) != 0 || len(reply.JSON) != 0 {
 						t.Fatalf("%s disclosed %s (revoked=%v): %s %v", read.method, id, denied, reply.JSON, err)

@@ -760,7 +760,7 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 		}
 		durable = filtered
 	}
-	provider.Items, err = req.filterReadyWorkflowItems(provider.Items, parents.workflow)
+	provider.Items, err = req.filterReadyWorkflowItems(ctx, provider.Items, parents.workflow, s.nodeReportAccess(ctx, by, r))
 	if err != nil {
 		return readyCombinedSnapshot{}, err
 	}
@@ -780,15 +780,15 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 	return readyCombinedSnapshot{durable: durable, durableKeys: keys, workflow: provider, asOf: AsOf{Revision: *view.At, Incarnation: view.Incarnation}, now: now}, nil
 }
 
-func (req ReadyRequest) filterReadyWorkflowItems(items []workflowplugin.ItemView, parents map[string]bool) ([]workflowplugin.ItemView, error) {
+func (req ReadyRequest) filterReadyWorkflowItems(ctx context.Context, items []workflowplugin.ItemView, parents map[string]bool, read func(context.Context, model.Ref) (bool, error)) ([]workflowplugin.ItemView, error) {
 	filter := req.Filter
-	if filter == nil && req.nodeRead == nil {
+	if filter == nil && read == nil {
 		return items, nil
 	}
 	filtered := make([]workflowplugin.ItemView, 0, len(items))
 	for _, item := range filterSelectionWorkflowItems(items, filter) {
-		if req.nodeRead != nil {
-			allowed, err := req.nodeRead(item.Project, model.RefByID(item.ID, "0"))
+		if read != nil {
+			allowed, err := read(ctx, model.RefByID(item.ID, "0"))
 			if err != nil {
 				return nil, err
 			}
@@ -952,7 +952,6 @@ func (s *Service) Ready(ctx context.Context, by model.PrincipalRef, req ReadyReq
 	read, closeRead := s.nodeRelationAccess(ctx, by)
 	defer closeRead()
 	if read != nil {
-		req.nodeRead = read
 		existing := req.authorizationFilter
 		req.authorizationFilter = func(ctx context.Context, r driver.Reader, bead Bead) (bool, error) {
 			if existing != nil {
@@ -1075,7 +1074,7 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 	if !binding.Valid() {
 		return BeadPage{}, failure("internal_error", "invalid workflow ready snapshot")
 	}
-	items, err := req.filterReadyWorkflowItems(snapshot.Items, nil)
+	items, err := req.filterReadyWorkflowItems(ctx, snapshot.Items, nil, s.nodeReportAccess(ctx, by, r))
 	if err != nil {
 		return BeadPage{}, err
 	}

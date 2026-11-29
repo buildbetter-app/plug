@@ -128,6 +128,11 @@ func (s *Service) authorizeMemory(ctx context.Context, by model.PrincipalRef, me
 		return false, err
 	}
 	if !installed {
+		// A bead point grant cannot authorize a memory. Without a current
+		// memory policy, hide it consistently in points, lists and history.
+		if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked && s.ReadPolicyInstalled() {
+			return false, nil
+		}
 		return true, nil
 	}
 	principal, err := clonePrincipalValue(by)

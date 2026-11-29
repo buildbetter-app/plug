@@ -949,7 +949,11 @@ func TestMarkedHistoryRechecksBeadOwnerAfterReadingContent(t *testing.T) {
 				return nil
 			}))
 			value, err := read.run(WithNodeReferenceCaller(t.Context(), "local", "test"), svc, anonymous)
-			assertHistoryRefusal(t, value, err, "not_found")
+			var denied *model.Error
+			if !errors.As(err, &denied) || denied.Data.Code != "not_found" || denied.Data.Hint != "node was not found" ||
+				len(denied.Data.Details) != 0 || !reflect.ValueOf(value).IsZero() {
+				t.Fatalf("revoked bead returned a result or a disclosing diagnostic: %#v, %v", value, err)
+			}
 			if !revoked || calls != 2 {
 				t.Fatalf("expected read authority checks before and after revocation, got %d", calls)
 			}

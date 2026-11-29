@@ -13,6 +13,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
@@ -50,6 +51,28 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
 	meta := func(key string) model.WriteMeta {
 		return model.WriteMeta{IdempotencyKey: strings.Repeat(key, 32), Project: project}
+	}
+	var issued workflow.InvokeResult
+	checklist := []workflow.ChecklistItem{
+		{Label: "first", Title: "First item", Type: "issue"},
+		{Label: "second", Title: "Second item", Type: "issue"},
+		{Label: "anchor", Title: "Mixed cycle anchor", Type: "issue"},
+	}
+	openProvider := func(store driver.Store, lease driver.ActiveLease, incarnation string) *workflow.Provider {
+		t.Helper()
+		checkpoints, err := driver.RequireWorkflowCheckpointStore(store, lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider, err := workflow.New(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return provider.WithIdentity(workflow.Alias, "default", incarnation)
 	}
 	var beforeCalls int
 	path, proof, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
@@ -105,7 +128,18 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 		if err != nil || !bytes.Contains(got.JSON, []byte("parent detail")) || !bytes.Contains(got.JSON, []byte("neighbor detail")) || beforeCalls != 0 {
 			t.Fatalf("unmarked claim projection: %s calls=%d err=%v", got.JSON, beforeCalls, err)
 		}
-		return 2, 5
+		// Issue before migration so the installed certificate includes the
+		// operational checkpoint used by the marked Ready read.
+		provider := openProvider(store, lease, head.Incarnation)
+		issued, err = provider.Invoke(ctx, by, workflow.InvokeRequest{Template: "reports", Project: project, Mode: "ephemeral", Checklist: checklist}, meta("6"))
+		if err != nil || len(issued.Items) != len(checklist) {
+			t.Fatalf("workflow items: %+v %v", issued, err)
+		}
+		return 5, 5
+	}, func(source *ontology.Source) {
+		workflow := source.Base.Workflows["issue"]
+		workflow.Transitions = []ontology.Rule{{From: []string{"todo"}, To: "in_progress"}}
+		source.Base.Workflows["issue"] = workflow
 	})
 	store := openSQLite(t, path)
 	defer store.Close()
@@ -115,23 +149,12 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 	}
 	defer lease.Release(ctx)
 	installed := identityOntology(t, store)
-	checkpoints, err := driver.RequireWorkflowCheckpointStore(store, lease)
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, lease)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider, err := workflow.New(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider.WithIdentity(workflow.Alias, "default", proof.Commitment.Pins.Incarnation)
+	provider := openProvider(store, lease, proof.Commitment.Pins.Incarnation)
 	denied := map[string]bool{}
 	checks := map[string]int{}
 	var unavailable string
 	svc := service.New(store, lease, pipeline.New(store, lease), service.WithOntology(installed), service.WithWorkflow(provider),
+		service.WithWorkflowOntologySource(service.StaticOntologySource(ref("ontology/test")), false),
 		service.WithMemoryReadAuthorizer(service.MemoryReadAuthorizerFunc(func(_ context.Context, who model.PrincipalRef, memory service.Memory) (bool, error) {
 			return who.ID == by.ID && memory.Key != "denied-memory", nil
 		})),
@@ -150,16 +173,6 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 		}))
 	global := reportClient(t, svc, proof.Commitment.Pins.Incarnation, "")
 	scoped := reportClient(t, svc, proof.Commitment.Pins.Incarnation, project)
-	checklist := []workflow.ChecklistItem{
-		{Label: "first", Title: "First item", Type: "team"},
-		{Label: "second", Title: "Second item", Type: "team"},
-		{Label: "anchor", Title: "Mixed cycle anchor", Type: "team"},
-	}
-	reply, err := scoped.Call(caller, "x.workflow.invoke", map[string]any{"template": "reports", "project": project, "mode": "ephemeral", "checklist": checklist}, strings.Repeat("6", 32))
-	var issued workflow.InvokeResult
-	if err != nil || json.Unmarshal(reply.JSON, &issued) != nil || len(issued.Items) != len(checklist) {
-		t.Fatalf("workflow items: %s %v", reply.JSON, err)
-	}
 	first, second := issued.Items[0].ID, issued.Items[1].ID
 	t.Run("BriefClaimsAndSections", func(t *testing.T) {
 		for _, stage := range []string{"readable", "parent_revoked", "neighbor_revoked", "claim_owner_revoked"} {
@@ -236,7 +249,7 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 			got, err := scoped.Call(caller, "agent.brief", nil, "")
 			var out struct{ ReadyTop []struct{ ID string } }
 			if err != nil || json.Unmarshal(got.JSON, &out) != nil {
-				t.Fatalf("scoped brief: %s %v", got.JSON, err)
+				t.Fatalf("scoped brief: %s %#v", got.JSON, err)
 			}
 			ids := []string{}
 			for _, b := range out.ReadyTop {

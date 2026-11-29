@@ -287,8 +287,6 @@ type ReadyRequest struct {
 	// RPC adapter. The core service applies it to each complete ready candidate
 	// before cutting a page; it is never populated from wire input.
 	authorizationFilter ReadyAuthorizer
-	// nodeRead also covers provider-owned candidates in marked public reads.
-	nodeRead HistoryLinkAccess
 	// Only the trusted guarded capability requests complete internal order metadata.
 	readySourceBinding bool
 	readyGraph         *readyGraphSelection
