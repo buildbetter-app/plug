@@ -280,6 +280,7 @@ internal/core/events/reader.go
 internal/core/events/reader_test.go
 internal/core/events/registry.go
 internal/core/events/registry_test.go
+internal/core/events/relation_visibility.go
 internal/core/model/BUILD.bazel
 internal/core/model/audit.go
 internal/core/model/audit_test.go
