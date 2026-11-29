@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"strings"
 )
 
 const MaxSlugBytes = 64
@@ -17,32 +16,6 @@ func ValidateSlug(value string) error {
 		return fmt.Errorf("slug must match %s and be at most %d bytes", SlugPattern, MaxSlugBytes)
 	}
 	return nil
-}
-
-// CanonicalizeSlug converts a display name into the default plugin's slug stem.
-func CanonicalizeSlug(name string) (string, error) {
-	var out strings.Builder
-	separator := false
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
-			separator = out.Len() > 0
-			continue
-		}
-		if separator {
-			out.WriteByte('-')
-			separator = false
-		}
-		out.WriteByte(c)
-		if out.Len() > MaxSlugBytes {
-			return "", fmt.Errorf("derived slug exceeds %d bytes", MaxSlugBytes)
-		}
-	}
-	slug := out.String()
-	return slug, ValidateSlug(slug)
 }
 
 // NodeRef is an exact ID or an exact slug. Scalar adapters have a separate

@@ -23,9 +23,6 @@ func TestNodeReferenceUnionAndSlugGrammar(t *testing.T) {
 			t.Fatalf("round trip %s: %v", raw, err)
 		}
 	}
-	if slug, err := CanonicalizeSlug(" (PAYMENTS / v2!) "); err != nil || slug != "payments-v2" {
-		t.Fatalf("canonical slug %q: %v", slug, err)
-	}
 	if ValidateSlug(strings.Repeat("a", 64)) != nil || ValidateSlug(strings.Repeat("a", 65)) == nil {
 		t.Fatal("slug byte limit")
 	}
