@@ -523,6 +523,7 @@ internal/core/service/claim_recovery_integration_test.go
 internal/core/service/claim_recovery_test.go
 internal/core/service/comments.go
 internal/core/service/comments_test.go
+internal/core/service/commit_readback.go
 internal/core/service/compact.go
 internal/core/service/creation_identity.go
 internal/core/service/cycles.go
@@ -2123,6 +2124,7 @@ internal/integration/scoperehearsal/BUILD.bazel
 internal/integration/scoperehearsal/archive_access_test.go
 internal/integration/scoperehearsal/command.go
 internal/integration/scoperehearsal/command_test.go
+internal/integration/scoperehearsal/commit_readback_test.go
 internal/integration/scoperehearsal/history.go
 internal/integration/scoperehearsal/history_test.go
 internal/integration/scoperehearsal/identity.go
@@ -2380,6 +2382,8 @@ internal/server/rpc/blocked.go
 internal/server/rpc/cmd/openrpcgen/BUILD.bazel
 internal/server/rpc/cmd/openrpcgen/main.go
 internal/server/rpc/comments.go
+internal/server/rpc/commit_readback.go
+internal/server/rpc/commit_readback_test.go
 internal/server/rpc/compact.go
 internal/server/rpc/cursor.go
 internal/server/rpc/cursor_test.go

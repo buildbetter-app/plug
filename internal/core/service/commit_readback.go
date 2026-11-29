@@ -1,0 +1,225 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+// ProjectCommitResults uses a fresh authority snapshot to release parts of a
+// response or retained receipt. A failed proof affects disclosure only.
+func (s *Service) ProjectCommitResults(ctx context.Context, by model.PrincipalRef, results []model.OpResult, memoryWrite bool) ([]model.OpResult, bool) {
+	visible := make([]model.OpResult, 0, len(results))
+	if len(results) == 0 {
+		return visible, true
+	}
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return visible, false
+	}
+	defer current.Close()
+	snapshot := current.Snapshot()
+	nodes := map[string]bool{}
+	canReadNode := func(ref model.Ref) bool {
+		if !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
+			return false
+		}
+		if allowed, seen := nodes[ref.ID]; seen {
+			return allowed
+		}
+		allowed := s.authorizeNodeReference(ctx, by, current, ref) == nil
+		if allowed && workflowRef(ref) {
+			allowed = s.resolveProviderNode(ctx, by, current, ref, false) == nil
+		}
+		nodes[ref.ID] = allowed
+		return allowed
+	}
+	complete := true
+	for _, result := range results {
+		projected, keep, unchanged := s.projectCommitResult(ctx, by, current, result, memoryWrite, canReadNode)
+		if keep {
+			visible = append(visible, projected)
+		}
+		complete = complete && keep && unchanged
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil || ctx.Err() != nil || s.checkActiveLease() != nil || meta.Incarnation != snapshot.Incarnation || meta.Head != *snapshot.At {
+		return visible[:0], false
+	}
+	return visible, complete
+}
+
+func (s *Service) projectCommitResult(ctx context.Context, by model.PrincipalRef, current driver.Reader, result model.OpResult, memoryWrite bool, canReadNode func(model.Ref) bool) (model.OpResult, bool, bool) {
+	ref := result.Ref
+	if !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
+		return model.OpResult{}, false, false
+	}
+	rows, err := current.Get(ctx, []model.Ref{ref})
+	if err != nil || len(rows) > 1 || len(rows) == 1 && !sameResolvedRef(rows[0].Ref, ref) {
+		return model.OpResult{}, false, false
+	}
+	kind := "bead"
+	if len(rows) == 1 {
+		kind = rows[0].Kind
+	} else if memoryWrite || !workflowRef(ref) {
+		// An absent row could be a deleted bead or a prospective dry-run ID.
+		// Only the permanent native ID reservation identifies the former.
+		names, ok := current.(driver.NameRegistryReader)
+		if !ok || memoryWrite {
+			return model.OpResult{}, false, false
+		}
+		claim, err := names.NameReservation(ctx, ref.ID)
+		if err != nil || claim.Kind != driver.NameID || !claim.Native || claim.ID != ref.ID {
+			return model.OpResult{}, false, false
+		}
+	}
+	switch kind {
+	case "memory":
+		if !s.readCommitMemory(ctx, by, current, rows[0], result) {
+			return model.OpResult{}, false, false
+		}
+	case "edge":
+		readEdge := func(raw []byte) bool {
+			edge, err := recordimage.DecodeEdge(raw)
+			return err == nil && edge.StorageID() == ref.ID && canReadNode(model.RefByID(edge.Source.ID, "0")) && canReadNode(model.RefByID(edge.Target.ID, "0"))
+		}
+		if !readEdge(rows[0].Body) || len(result.Record) != 0 && !readEdge(result.Record) {
+			return model.OpResult{}, false, false
+		}
+		// Both endpoints authorize the edge and its relation-scoped provenance.
+	case "bead":
+		if memoryWrite || !canReadNode(ref) {
+			return model.OpResult{}, false, false
+		}
+		if d := result.PrefixDecision; d != nil && d.Parent != "" && !canReadNode(model.RefByID(d.Parent, "0")) {
+			// A parent-counter ID embeds the parent even without the decision.
+			return model.OpResult{}, false, false
+		}
+		projected, complete := projectCommitBead(result, canReadNode)
+		return projected, true, complete
+	default:
+		// Protected rows (for example ontology and instance config) have no
+		// bead or memory point grant. Their IDs are protected too.
+		return model.OpResult{}, false, false
+	}
+	return result, true, true
+}
+
+func (s *Service) readCommitMemory(ctx context.Context, by model.PrincipalRef, current driver.Reader, row driver.Record, result model.OpResult) bool {
+	memory, eligible, err := readPublicMemory(ctx, current, row)
+	if err != nil || !eligible {
+		return false
+	}
+	allowed, err := s.authorizeMemory(ctx, by, memory)
+	if err != nil || !allowed {
+		return false
+	}
+	if len(result.Record) == 0 || bytes.Equal(row.Body, result.Record) {
+		return true
+	}
+	// A receipt can carry older content under a content-sensitive policy.
+	row.Body, row.Revision = result.Record, result.Revision
+	memory, err = decodeMemoryRecord(row)
+	if err != nil {
+		return false
+	}
+	allowed, err = s.authorizeMemory(ctx, by, memory)
+	return err == nil && allowed
+}
+
+func projectCommitBead(result model.OpResult, canRead func(model.Ref) bool) (model.OpResult, bool) {
+	complete, parentVisible, linksVisible := true, false, false
+	if len(result.Record) > 0 {
+		var image map[string]json.RawMessage
+		var id string
+		if json.Unmarshal(result.Record, &image) != nil || json.Unmarshal(image["id"], &id) != nil || id != result.Ref.ID {
+			result.Record, complete = nil, false
+		} else {
+			parentVisible, linksVisible = projectCommitRelations(image, result.Ref.ID, canRead)
+			if !parentVisible || !linksVisible {
+				// This map owns its raw fields and contains JSON values only.
+				result.Record, _ = json.Marshal(image)
+				complete = false
+			}
+		}
+	}
+	setBy := make(map[string]string, len(result.SetBy))
+	for path, setter := range result.SetBy {
+		switch {
+		case strings.HasPrefix(path, "link:"):
+			_, id, _, ok := pipeline.ParseLinkPath(path)
+			if !ok || !canRead(model.RefByID(id, "0")) {
+				complete = false
+				continue
+			}
+		case path == "parent" || path == "parentMetadata":
+			if !parentVisible {
+				complete = false
+				continue
+			}
+		case path == "links":
+			if !linksVisible {
+				complete = false
+				continue
+			}
+		}
+		setBy[path] = setter
+	}
+	result.SetBy = setBy
+	return result, complete
+}
+
+func projectCommitRelations(image map[string]json.RawMessage, owner string, canRead func(model.Ref) bool) (parentVisible, linksVisible bool) {
+	readRef := func(raw json.RawMessage) bool {
+		var ref model.Ref
+		return json.Unmarshal(raw, &ref) == nil && canRead(ref)
+	}
+	parent, hasParent := image["parent"]
+	_, hasParentMetadata := image["parentMetadata"]
+	parentVisible = !hasParent && !hasParentMetadata || hasParent && readRef(parent)
+	if !parentVisible {
+		delete(image, "parent")
+		delete(image, "parentMetadata")
+	}
+	linksVisible = true
+	if raw, hasLinks := image["links"]; hasLinks {
+		var links []json.RawMessage
+		if json.Unmarshal(raw, &links) != nil || links == nil {
+			delete(image, "links")
+			delete(image, "blocked")
+			delete(image, "childCounter")
+			return parentVisible, false
+		}
+		kept := make([]json.RawMessage, 0, len(links))
+		for _, raw := range links {
+			var link struct {
+				From       string
+				To         model.Ref
+				TargetKind model.LinkTargetKind
+			}
+			if json.Unmarshal(raw, &link) != nil || !link.To.IsID() || link.To.ID == "" || !link.To.Branch.IsZero() ||
+				link.From != "" && link.From != owner && !canRead(model.RefByID(link.From, "0")) ||
+				link.TargetKind != model.LinkTargetExternal && !canRead(link.To) {
+				linksVisible = false
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		if !linksVisible && len(kept) == 0 {
+			delete(image, "links")
+		} else if !linksVisible {
+			image["links"], _ = json.Marshal(kept)
+		}
+	}
+	if !parentVisible || !linksVisible {
+		delete(image, "blocked")
+		delete(image, "childCounter")
+	}
+	return parentVisible, linksVisible
+}

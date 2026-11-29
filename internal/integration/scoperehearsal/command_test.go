@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -2074,6 +2075,26 @@ type lostHeartbeatReply struct {
 	response []byte
 }
 
+type authenticatedFixtureRPC struct {
+	handler http.Handler
+	token   string
+}
+
+func (transport authenticatedFixtureRPC) RoundTrip(ctx context.Context, raw []byte) ([]byte, error) {
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1"+httpjson.Path, bytes.NewReader(raw))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Plug-RPC", "1")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+transport.token)
+	reply := httptest.NewRecorder()
+	transport.handler.ServeHTTP(reply, req)
+	if reply.Code != http.StatusOK {
+		return nil, fmt.Errorf("unexpected test transport status %d: %s", reply.Code, reply.Body.Bytes())
+	}
+	return reply.Body.Bytes(), nil
+}
+
 func (t *lostHeartbeatReply) RoundTrip(ctx context.Context, req []byte) ([]byte, error) {
 	reply, err := t.Transport.RoundTrip(ctx, req)
 	if err != nil {
@@ -2135,13 +2156,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := httptest.NewServer(handler)
-	defer host.Close()
-	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL, Token: key.Token})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer transport.Close()
+	transport := authenticatedFixtureRPC{handler: handler, token: key.Token}
 	core, err := client.New(transport, "Current", "cli-test")
 	if err != nil {
 		t.Fatal(err)
@@ -2175,8 +2190,10 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	stale := []string{"update", "workshop-north", "--name", "Unexpected stale update", "--expect", "1"}
 	wantRefusal(session.Run(ctx, stale), "precondition_failed")
 	grant.maintenance.Store(true)
-	if _, err := core.Call(ctx, "bead.claim", map[string]any{"id": target.ID}, ""); err != nil {
-		t.Fatal(err)
+	claimed, err := core.Call(ctx, "bead.claim", map[string]any{"id": target.ID}, "")
+	var claim model.Commit
+	if err != nil || json.Unmarshal(claimed.JSON, &claim) != nil || len(claim.Results) != 0 || claim.LeaseExpiresAt != nil || claim.LeaseTtlMs != nil || claim.Revision != storeMeta().Head {
+		t.Fatalf("modify-only claim did not succeed with a masked receipt: %s %v", claimed.JSON, err)
 	}
 	heartbeatKey := strings.Repeat("7", 32)
 	heartbeatParams := map[string]any{"id": map[string]string{"slug": "workshop-north"}}
@@ -2197,7 +2214,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	}
 	rename := []string{"update", "workshop-north", "--slug", "workshop-west", "--expect", storeMeta().Head.String(), "--idempotency-key", strings.Repeat("c", 32)}
 	output.Reset()
-	if err := session.Run(ctx, rename); err != nil || session.LastID != target.ID {
+	if err := session.Run(ctx, rename); err != nil || session.LastID != "" || strings.Contains(output.String(), target.ID) {
 		t.Fatalf("modify-only rename: %s %v", output.String(), err)
 	}
 	receipt := output.String()

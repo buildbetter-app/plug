@@ -35,7 +35,8 @@ func linkPath(kind, target, property string) string {
 	return path
 }
 
-func parseLinkPath(path string) (kind, target, property string, ok bool) {
+// ParseLinkPath decodes endpoint-qualified provenance in a write receipt.
+func ParseLinkPath(path string) (kind, target, property string, ok bool) {
 	if !strings.HasPrefix(path, "link:") {
 		return "", "", "", false
 	}
@@ -1072,7 +1073,7 @@ func (p *prepared) changeRecords() []model.ChangeRecord {
 
 func changedPath(path string) string {
 	escape := func(part string) string { return strings.ReplaceAll(strings.ReplaceAll(part, "~", "~0"), "/", "~1") }
-	if kind, target, property, ok := parseLinkPath(path); ok {
+	if kind, target, property, ok := ParseLinkPath(path); ok {
 		result := "/links/" + escape(kind) + "/" + escape(target)
 		if property != "" {
 			result += "/properties/" + escape(property)

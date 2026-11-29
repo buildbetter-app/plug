@@ -36,6 +36,7 @@ type binding struct {
 	handler             Handler
 	ordinaryNodeWriter  bool
 	heartbeatNodeWriter bool
+	commit              commitShape
 }
 
 type Registry struct {

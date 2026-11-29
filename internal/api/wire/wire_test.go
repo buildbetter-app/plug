@@ -151,6 +151,32 @@ func TestWorkflowTerminalClaimSchemaPreservesLiveLeaseRequirements(t *testing.T)
 	}
 }
 
+func TestMarkedClaimSchemaAcceptsOnlyEmptyProjectionWithoutLease(t *testing.T) {
+	c, err := NodeCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"bead.claim", "bead.claimNext"} {
+		method, _ := c.Descriptor(name)
+		for _, tc := range []struct {
+			result string
+			valid  bool
+		}{
+			{`{"revision":6,"results":[],"warnings":[]}`, true},
+			{`{"revision":0,"results":[],"warnings":[]}`, true},
+			{`{"revision":0,"results":[{"ref":{"id":"workflow:item/one"},"revision":3}],"warnings":[]}`, true},
+			{`{"revision":6,"results":[{"ref":{"id":"ordinary"},"revision":6}],"warnings":[],"leaseExpiresAt":"2026-11-03T01:00:00Z","leaseTtlMs":1}`, true},
+			{`{"revision":6,"results":[],"warnings":[],"leaseTtlMs":1}`, false},
+			{`{"revision":6,"results":[{"ref":{"id":"ordinary"},"revision":6}],"warnings":[]}`, false},
+			{`{"revision":6,"results":[],"warnings":[{"code":"visibility_lost","message":"masked"}]}`, false},
+		} {
+			if err := c.ValidateResult(method, []byte(tc.result)); (err == nil) != tc.valid {
+				t.Fatalf("%s valid=%v result=%s error=%v", name, tc.valid, tc.result, err)
+			}
+		}
+	}
+}
+
 func TestStrictParameters(t *testing.T) {
 	c, err := DefaultCatalog()
 	if err != nil {

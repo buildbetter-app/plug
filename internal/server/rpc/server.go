@@ -119,6 +119,7 @@ func New(registry *Registry, config Config) (*Server, error) {
 		marked.registry.catalog = catalog
 		for name, b := range marked.registry.bindings {
 			b.desc, _ = catalog.Descriptor(name)
+			b.commit = commitResultShape(b.desc.Result)
 			if name == "admin.dump" {
 				b.handler = markedDumpHandler(b.handler, marked.registry.nodeReferences)
 			}
@@ -461,7 +462,8 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			return s.errorResponse(id, s.nodeError(err, privateAddress))
 		}
 	}
-	result, callErr := invoke(driver.WithPublicationMethod(ctx, method), bound.handler, Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging})
+	call := Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging}
+	result, callErr := invoke(driver.WithPublicationMethod(ctx, method), bound.handler, call)
 	if !idPresent {
 		return nil
 	}
@@ -483,6 +485,11 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			}
 		}
 		mapped := s.nodeError(callErr, privateAddress)
+		if bound.commit != 0 && s.pointLimitedCommitRead(by) {
+			// Handler diagnostics can name inaccessible rows independently of
+			// whether the request used a privately lowered spelling.
+			mapped.Data.Hint, mapped.Data.Details, mapped.Data.TraceID = "", nil, ""
+		}
 		if strings.HasPrefix(method, "admin.restore.") && mapped.Data.Code == "internal_error" {
 			if mapped.Data.TraceID == "" {
 				mapped.Data.TraceID = newTraceID()
@@ -503,6 +510,12 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return s.failure(id, "internal_error", "", nil)
+	}
+	if bound.commit != 0 && s.pointLimitedCommitRead(by) {
+		encoded = s.projectCommitResponse(ctx, call, bound.commit, encoded, replayed)
+		if encoded == nil {
+			return respond("compaction_unavailable", "", nil)
+		}
 	}
 	if err = s.registry.catalog.ValidateResult(bound.desc, encoded); err != nil {
 		return s.failure(id, "internal_error", "handler returned an invalid result", nil)

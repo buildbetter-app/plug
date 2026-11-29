@@ -109,6 +109,14 @@ func newNodeCatalog() (*Catalog, error) {
 	properties(schemas["Bead"])["name"], properties(schemas["Bead"])["slug"] = text, nullableSlug
 	addAllocationSchemas(schemas)
 	addScopeSchemas(schemas, text)
+	claim := schemas["ClaimResult"].(schemaObject)
+	// A successful claim can have no readable target or lease. This arm is
+	// disjoint from both a lease-bearing claim and a workflow item receipt.
+	claim["oneOf"] = append(claim["oneOf"].([]any), requiredObject(schemaObject{
+		"revision": properties(claim)["revision"],
+		"results":  schemaObject{"type": "array", "maxItems": json.Number("0")},
+		"warnings": schemaObject{"type": "array", "maxItems": json.Number("0")},
+	}, "revision", "results", "warnings"))
 
 	const errRef = "#/components/errors/SlugRetired"
 	c.addRetiredSlugError(components, schemas, text)

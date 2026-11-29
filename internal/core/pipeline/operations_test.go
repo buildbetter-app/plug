@@ -148,7 +148,7 @@ func TestLegacyLinkHistoryPathStaysAggregateWithoutProperties(t *testing.T) {
 
 func TestLinkHistoryPathFramesDotsInRelationAndTarget(t *testing.T) {
 	path := linkPath("custom.kind", "target.with.dots", "health.check")
-	kind, target, property, ok := parseLinkPath(path)
+	kind, target, property, ok := ParseLinkPath(path)
 	if !ok || kind != "custom.kind" || target != "target.with.dots" || property != "health.check" {
 		t.Fatalf("parsed link path=%q, %q, %q, %v", kind, target, property, ok)
 	}

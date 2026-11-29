@@ -22,7 +22,7 @@ go_library(
 
 go_test(
     name = "scoperehearsal_test",
-    srcs = ["archive_access_test.go", "command_test.go", "history_test.go", "imported_test.go", "ontology_access_test.go", "report_access_test.go", "scope_authority_test.go", "stock_transport_test.go"],
+    srcs = ["archive_access_test.go", "command_test.go", "commit_readback_test.go", "history_test.go", "imported_test.go", "ontology_access_test.go", "report_access_test.go", "scope_authority_test.go", "stock_transport_test.go"],
     data = [
         "//cmd/plug:plug",
         "//internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz",
@@ -48,6 +48,7 @@ go_test(
         "//internal/core/ontology",
         "//internal/core/ontologyops",
         "//internal/core/pipeline",
+        "//internal/core/recordimage",
         "//internal/core/restore",
         "//internal/core/scopemigration",
         "//internal/core/scopeprojection",
