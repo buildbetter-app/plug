@@ -199,7 +199,7 @@ func readParityRestore(t *testing.T, path string) restoreDigests {
 
 type parityRun struct {
 	States         map[string]parityBead
-	Refusals       map[string]string
+	Refusals       map[string]json.RawMessage
 	Ready, Claimed []string
 }
 
@@ -211,7 +211,7 @@ type parityBead struct {
 
 func observeParity(t *testing.T, endpoint, project, imported string) parityRun {
 	t.Helper()
-	run := parityRun{States: map[string]parityBead{}, Refusals: map[string]string{}}
+	run := parityRun{States: map[string]parityBead{}, Refusals: map[string]json.RawMessage{}}
 	sequence := 0
 	call := func(method string, params map[string]any) sqliteRestartResponse {
 		t.Helper()
@@ -258,7 +258,27 @@ func observeParity(t *testing.T, endpoint, project, imported string) parityRun {
 		if response.Error == nil || response.Error.Data.Code != want {
 			t.Fatalf("%s returned error=%v result=%s; want %s", name, response.Error, response.Result, want)
 		}
-		run.Refusals[name] = response.Error.Data.Code
+		// Preserve the entire typed error. Only the tracing token and the exact
+		// generated request target are allowed to differ between processes.
+		failure := response.Error
+		failure.Data.TraceID = ""
+		if _, ok := failure.Data.Details["violations"].([]any); !ok {
+			t.Fatalf("%s omitted its validation details: %+v", name, failure.Data)
+		}
+		if observed, present := failure.Data.Details["ref"]; present {
+			target, ok := observed.(map[string]any)
+			requestTarget := params["id"].(map[string]any)
+			if !ok || target["id"] != requestTarget["id"] {
+				t.Fatalf("%s refusal references %v, want the request target %v", name, observed, requestTarget)
+			}
+			target["id"] = "$request.id"
+		}
+		raw, err := json.Marshal(failure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.Refusals[name] = raw
+		t.Logf("%s stable RPC error=%s", name, raw)
 	}
 	check := func(name, id, status string, p int, template bool) {
 		t.Helper()
@@ -325,6 +345,6 @@ func observeParity(t *testing.T, endpoint, project, imported string) parityRun {
 	if !slices.Equal(run.Ready, want) || !slices.Equal(run.Claimed, want) {
 		t.Fatalf("priority order: ready=%v claims=%v want=%v", run.Ready, run.Claimed, want)
 	}
-	t.Logf("compared %d Bead images; validation=%v ready=%v claims=%v", len(run.States), run.Refusals, run.Ready, run.Claimed)
+	t.Logf("compared %d Bead images and %d complete RPC refusals; ready=%v claims=%v", len(run.States), len(run.Refusals), run.Ready, run.Claimed)
 	return run
 }
