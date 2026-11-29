@@ -28,7 +28,7 @@ func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
 			t.Fatalf("node route claimed the UI directory at %s", raw)
 		}
 		mux.ServeHTTP(w, r)
-		if w.Code != http.StatusMovedPermanently || w.Header().Get("Location") != "/ui/" {
+		if w.Code != http.StatusTemporaryRedirect || w.Header().Get("Location") != "/ui/" {
 			t.Fatalf("UI redirect changed: %d %q", w.Code, w.Header().Get("Location"))
 		}
 	}

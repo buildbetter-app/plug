@@ -94,10 +94,7 @@ func TestStockServerResolvesNodeOverAuthenticatedHTTPS(t *testing.T) {
 	write("issuer.json", []byte(`{"issuer":"https://idp.example.test","clientId":"plug","redirectUri":"https://plug.example.test/callback","authorizationEndpoint":"https://idp.example.test/authorize","tokenEndpoint":"https://idp.example.test/token","jwksUrl":"https://idp.example.test/keys","users":{"sub":"user:reader"}}`))
 	ip := privateBackend(t)
 	write("config.yaml", fmt.Appendf(nil, "driver: sqlite\ndsn: %s\nlisten: '%s'\nauthority: %s\nproject: Current\nontology.source: ontology/test\nauth.mode: authenticated\nauth.oidc_file: issuer.json\ntls.cert_file: cert.pem\ntls.key_file: key.pem\n", ledger, net.JoinHostPort(ip, "0"), dns))
-	binary, err := filepath.Abs(os.Getenv("PLUG_BINARY"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	binary := filepath.Join(os.Getenv("TEST_SRCDIR"), os.Getenv("TEST_WORKSPACE"), os.Getenv("PLUG_BINARY"))
 	cmd := exec.CommandContext(ctx, binary, "server")
 	cmd.Dir = dir
 	var stderr bytes.Buffer
