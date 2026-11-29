@@ -27,7 +27,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 	if final.Meta.Method != "tx.apply" || len(images) != len(final.Changes) {
 		return failure("invalid_params", "invalid ordered close proposal")
 	}
-	graph, err := scanBeads(ctx, reader)
+	graph, err := o.scanBeads(ctx, reader)
 	if err != nil {
 		return err
 	}

@@ -126,6 +126,10 @@ func cycleLimit(req CyclesRequest) (int, error) {
 // supplies a current-read decision callback and fences that authority before
 // publishing the result. No graph write, receipt or lease renewal occurs.
 func ReadCycles(ctx context.Context, reader driver.Reader, req CyclesRequest, readable func(context.Context, model.Ref) (bool, error)) (CyclesResult, error) {
+	return NewOntology(nil).readCycles(ctx, reader, req, readable)
+}
+
+func (o *Ontology) readCycles(ctx context.Context, reader driver.Reader, req CyclesRequest, readable func(context.Context, model.Ref) (bool, error)) (CyclesResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CyclesResult{}, err
 	}
@@ -139,7 +143,7 @@ func ReadCycles(ctx context.Context, reader driver.Reader, req CyclesRequest, re
 	if req.IncludeEphemeral {
 		return CyclesResult{}, ephemeralCycleCapabilityFailure()
 	}
-	graph, err := readCycleRows(ctx, reader)
+	graph, err := o.readCycleRows(ctx, reader)
 	if err != nil {
 		return CyclesResult{}, err
 	}
@@ -147,8 +151,8 @@ func ReadCycles(ctx context.Context, reader driver.Reader, req CyclesRequest, re
 	return readCycleGraph(ctx, graph, req, limit, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, readable)
 }
 
-func readCycleRows(ctx context.Context, reader driver.Reader) (map[string]cycleRow, error) {
-	rows, err := scanBeads(ctx, reader)
+func (o *Ontology) readCycleRows(ctx context.Context, reader driver.Reader) (map[string]cycleRow, error) {
+	rows, err := o.scanBeads(ctx, reader)
 	if err != nil {
 		return nil, err
 	}

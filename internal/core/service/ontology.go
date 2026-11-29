@@ -221,6 +221,10 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 		if err != nil {
 			return nil, err
 		}
+		e := o.effective(doc.Project)
+		if err := violationsError(e.CheckInputEncoding(doc.Fields)); err != nil {
+			return nil, err
+		}
 		if patch, selected := normalizeAwaitWaiters(change, doc.Fields); selected {
 			doc.Fields["waiters"] = []any{}
 			patches = append(patches, patch)
@@ -252,7 +256,6 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 		}
 		before := state(doc)
 		after := before
-		e := o.effective(doc.Project)
 		if !hasDocument(change.Before) {
 			var violations []ontology.Violation
 			after, violations = ontology.Defaults(e, before)
@@ -468,12 +471,12 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		graph = prefix
 		if graph == nil {
 			var complete bool
-			graph, complete, err = indexedGuardGraph(ctx, proposal, reader)
+			graph, complete, err = o.indexedGuardGraph(ctx, proposal, reader)
 			if err != nil {
 				return err
 			}
 			if !complete {
-				graph, err = scanBeads(ctx, reader)
+				graph, err = o.scanBeads(ctx, reader)
 				if err != nil {
 					return err
 				}

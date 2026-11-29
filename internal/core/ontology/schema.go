@@ -1,6 +1,10 @@
 package ontology
 
-import "sort"
+import (
+	"sort"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+)
 
 // Schema describes the ontology view of a bead and its typed fields. Metadata,
 // links and other core record data belong to their own schemas. A target status
@@ -128,4 +132,45 @@ func (e Effective) Guards(typ, from, to string) ([]Guard, bool) {
 		}
 	}
 	return result, matched
+}
+
+// Persisted bead images predate general field schemas. Those images check the
+// fields defined by the historical format even if read after a later cutover.
+// Newer images use the type schema, independent of the field's spelling.
+var historicalReadFields = legacyBeadFields()
+
+// The decoder's error order and public messages are part of the v1 wire contract.
+var historicalFieldChecks = [...]struct{ name, message string }{
+	{"template", "template must be a boolean consistent with the record view"},
+	{"priority", "priority must be an integer from P0 through P4"},
+}
+
+func checkHistoricalFields(fields map[string]any) []Violation {
+	for _, rule := range historicalFieldChecks {
+		if value, present := fields[rule.name]; present && !validValue(historicalReadFields[rule.name], value) {
+			return invalid("fields."+rule.name, rule.message)
+		}
+	}
+	return nil
+}
+
+// CheckInputEncoding preserves errors raised by the old decoder before
+// normalization. Marked proposals are validated against their own type.
+func (e Effective) CheckInputEncoding(fields map[string]any) []Violation {
+	if e.LegacyContract() {
+		return checkHistoricalFields(fields)
+	}
+	return nil
+}
+
+func (e Effective) CheckStoredFields(typ string, fields map[string]any, revision model.Revision) []Violation {
+	if e.BeforeFieldMigration(revision) {
+		return checkHistoricalFields(fields)
+	}
+	for name, schema := range e.document.Types[typ].Fields {
+		if value, exists := fields[name]; exists && !validValue(schema, value) {
+			return invalid("fields."+name, "stored value does not match the declared type")
+		}
+	}
+	return nil
 }

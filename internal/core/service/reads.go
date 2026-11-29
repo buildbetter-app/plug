@@ -81,7 +81,7 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 	if len(rows) == 0 || rows[0].Kind != "bead" {
 		return GetResult{}, failure("not_found", "bead was not found")
 	}
-	doc, err := decodeDocument(rows[0].Body)
+	doc, err := s.ontology.decodeRecord(rows[0])
 	if err != nil || doc.ID != rows[0].Ref.ID {
 		return GetResult{}, failure("internal_error", "invalid persisted bead")
 	}
@@ -259,7 +259,7 @@ func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req Rea
 			graph = selection.graph
 		} else {
 			var err error
-			graph, err = scanBeads(ctx, r)
+			graph, err = s.ontology.scanBeads(ctx, r)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -268,7 +268,7 @@ func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req Rea
 		}
 	} else {
 		var err error
-		graph, err = scanBeads(ctx, r)
+		graph, err = s.ontology.scanBeads(ctx, r)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -466,7 +466,7 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 		return readyCombinedSnapshot{}, err
 	}
 	defer r.Close()
-	graph, err := scanBeads(ctx, r)
+	graph, err := s.ontology.scanBeads(ctx, r)
 	if err != nil {
 		return readyCombinedSnapshot{}, err
 	}
@@ -1061,7 +1061,7 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		return BeadPage{}, err
 	}
 	defer r.Close()
-	graph, err := scanBeads(ctx, r)
+	graph, err := s.ontology.scanBeads(ctx, r)
 	if err != nil {
 		return BeadPage{}, err
 	}

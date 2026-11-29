@@ -145,3 +145,27 @@ func TestCompiledReadyRefusesInvalidPersistedPriorityBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestReadyMembershipPreservesLegacyCommitmentAndBindsDeclaredImages(t *testing.T) {
+	rank := 2
+	item := service.Bead{
+		ID: "example", Type: "issue", Project: "ledger", Status: "open", Revision: model.Natural64(7),
+		Fields: map[string]any{"priority": rank}, LegacyReadyRank: &rank,
+	}
+	membership, err := readyMembershipV2([]service.Bead{item})
+	const legacy = "v2:22838fb20b9bb9b2dbf54e725b5b559782a023e1ec27665eb8c997d72630cc87"
+	if err != nil || membership != legacy {
+		t.Fatalf("legacy v2 commitment = %q, %v; want %q", membership, err, legacy)
+	}
+	item.LegacyReadyRank = nil
+	item.Fields["priority"] = "green"
+	first, err := readyMembershipV2([]service.Bead{item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Fields["priority"] = "blue"
+	second, err := readyMembershipV2([]service.Bead{item})
+	if err != nil || first == second || first == legacy {
+		t.Fatalf("declared v2 commitments = %q, %q, %v", first, second, err)
+	}
+}

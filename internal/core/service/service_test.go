@@ -1423,7 +1423,7 @@ func TestScanBeadsTraversesBeyondTheFormerQueueCap(t *testing.T) {
 		}
 		records = append(records, driver.Record{Ref: model.RefByID(id, model.Natural64(0)), Kind: "bead", Body: body})
 	}
-	graph, err := scanBeads(context.Background(), unboundedQueryReader{records: records})
+	graph, err := NewOntology(nil).scanBeads(context.Background(), unboundedQueryReader{records: records})
 	if err != nil || len(graph) != count {
 		t.Fatalf("uncapped graph walk returned %d/%d records: %v", len(graph), count, err)
 	}
@@ -1981,6 +1981,46 @@ func TestCanonicalParentCannotSatisfyNoOpenChildren(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal("unrelated root lifecycle refused", err)
+			}
+		})
+	}
+}
+
+func TestStoredFieldsUseRecordRevisionAcrossCutover(t *testing.T) {
+	doc := ontology.DefaultDocument()
+	typ := doc.Types["issue"]
+	typ.Fields["priority"] = ontology.Field{Type: "string"}
+	typ.Fields["template"] = ontology.Field{Type: "string"}
+	workflow := doc.Workflows[typ.Workflow]
+	workflow.Transitions = nil
+	workflow.ReadyOrder = nil
+	doc.Workflows[typ.Workflow] = workflow
+	doc.Types["issue"] = typ
+	snap, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatalf("compile: %v", problems)
+	}
+	cutover := model.Natural64(9)
+	snap, problems = snap.AtSourceRevision(cutover, &cutover)
+	if len(problems) != 0 {
+		t.Fatalf("bind revision: %v", problems)
+	}
+	runtime := NewOntology(snap.Effective)
+	for _, tc := range []struct {
+		name     string
+		revision uint64
+		fields   string
+		valid    bool
+	}{
+		{"historical integer", 8, `"priority":3,"template":false`, true},
+		{"historical corrupt numeric", 8, `"priority":"green"`, false},
+		{"marked string", 9, `"priority":"green","template":"document"`, true},
+		{"marked wrong type", 10, `"priority":3`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runtime.decodeRecord(driver.Record{Revision: model.Natural64(tc.revision), Body: []byte(`{"id":"sample","type":"issue","fields":{` + tc.fields + `}}`)})
+			if (err == nil) != tc.valid {
+				t.Fatalf("decodeRecord error = %v, want valid %t", err, tc.valid)
 			}
 		})
 	}

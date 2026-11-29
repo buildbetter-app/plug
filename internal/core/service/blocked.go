@@ -48,7 +48,7 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		return BlockedPage{}, err
 	}
 	defer r.Close()
-	graph, err := scanBeads(ctx, r)
+	graph, err := s.ontology.scanBeads(ctx, r)
 	if err != nil {
 		return BlockedPage{}, err
 	}

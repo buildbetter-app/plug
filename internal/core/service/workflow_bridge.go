@@ -66,7 +66,7 @@ func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.Pr
 			return true, err
 		}
 		defer reader.Close()
-		graph, err := scanBeads(ctx, reader)
+		graph, err := r.service.ontology.scanBeads(ctx, reader)
 		if err != nil {
 			return true, err
 		}
@@ -133,7 +133,7 @@ func (s *Service) validateWorkflowEndpoints(ctx context.Context, by model.Princi
 		return err
 	}
 	defer reader.Close()
-	graph, err := scanBeads(ctx, reader)
+	graph, err := s.ontology.scanBeads(ctx, reader)
 	if err != nil {
 		return err
 	}
@@ -198,7 +198,7 @@ func (s *Service) workflowWriteGuard(ctx context.Context, proposal port.Proposed
 			return driver.CheckpointExpectation{}, err
 		}
 		defer reader.Close()
-		graph, err := scanBeads(ctx, reader)
+		graph, err := s.ontology.scanBeads(ctx, reader)
 		if err != nil {
 			return driver.CheckpointExpectation{}, err
 		}

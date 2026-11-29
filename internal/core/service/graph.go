@@ -131,13 +131,16 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 			return doc, failure("invalid_params", "status must be a string")
 		}
 	}
-	if _, violations := ontology.IsTemplate(state(doc)); len(violations) != 0 {
-		return doc, violationsError(violations)
-	}
-	if _, err := priority(doc); err != nil {
+
+	return doc, nil
+}
+
+func (o *Ontology) decodeRecord(record driver.Record) (pipeline.Document, error) {
+	doc, err := decodeDocument(record.Body)
+	if err != nil {
 		return doc, err
 	}
-	return doc, nil
+	return doc, violationsError(o.effective(doc.Project).CheckStoredFields(doc.Type, doc.Fields, record.Revision))
 }
 
 func priority(doc pipeline.Document) (int, error) {
@@ -148,7 +151,11 @@ func priority(doc pipeline.Document) (int, error) {
 // scanBeads reads one pinned snapshot, including every page, and never reports
 // a partial graph as complete. ClaimNext relies on this uncapped lazy walk so
 // large ready sets remain traversable without a hidden terminal null.
-func scanBeads(ctx context.Context, r queryReader) (map[string]storedBead, error) {
+func (o *Ontology) scanBeads(ctx context.Context, r queryReader) (map[string]storedBead, error) {
+	return scanBeadRecords(ctx, r, o.decodeRecord)
+}
+
+func scanBeadRecords(ctx context.Context, r queryReader, decode func(driver.Record) (pipeline.Document, error)) (map[string]storedBead, error) {
 	graph := map[string]storedBead{}
 	var cursor *driver.Cursor
 	for {
@@ -157,7 +164,7 @@ func scanBeads(ctx context.Context, r queryReader) (map[string]storedBead, error
 			return nil, mapped(err)
 		}
 		for _, record := range page.Items {
-			doc, err := decodeDocument(record.Body)
+			doc, err := decode(record)
 			if err != nil || doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
 				return nil, failure("internal_error", "invalid persisted bead")
 			}
@@ -185,8 +192,7 @@ func state(doc pipeline.Document) ontology.BeadState {
 		}
 	}
 	status, _ := doc.Fields["status"].(string)
-	template, _ := doc.Fields["template"].(bool)
-	return ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Template: template, Fields: fields}
+	return ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Fields: fields}
 }
 
 func (o *Ontology) noOpenBlockers(doc pipeline.Document, graph map[string]storedBead) (bool, error) {

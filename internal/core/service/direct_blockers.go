@@ -88,7 +88,9 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 	if len(rows) != 1 || rows[0].Kind != "bead" {
 		return DirectBlockerVerdict{}, failure("not_found", "dependent bead was not found")
 	}
-	dependent, err := decodeDocument(rows[0].Body)
+	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology,
+		compiled: map[string]ontology.Effective{}, known: map[string]bool{}, available: map[string]bool{}}
+	dependent, err := evaluation.decodeRecord(ctx, rows[0])
 	if err != nil || dependent.ID != req.Dependent.ID {
 		return DirectBlockerVerdict{}, failure("internal_error", "invalid persisted dependent bead")
 	}
@@ -131,8 +133,7 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 			byID[row.Ref.ID] = row
 		}
 	}
-	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology,
-		compiled: map[string]ontology.Effective{}, known: map[string]bool{}, available: map[string]bool{}}
+
 	for _, link := range links {
 		edge := DirectBlockerEdge{Blocker: link.To, Kind: link.Kind, TargetKind: link.TargetKind}
 		if link.TargetKind == model.LinkTargetExternal || !link.To.IsID() || !link.To.Branch.IsZero() {
@@ -146,7 +147,7 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 			verdict.Edges = append(verdict.Edges, edge)
 			continue
 		}
-		blocker, decodeErr := decodeDocument(row.Body)
+		blocker, decodeErr := evaluation.decodeRecord(ctx, row)
 		if decodeErr != nil || blocker.ID != row.Ref.ID {
 			return DirectBlockerVerdict{}, failure("internal_error", "invalid persisted blocker bead")
 		}
@@ -208,6 +209,18 @@ type directBlockerEvaluation struct {
 	graph     map[string]storedBead
 }
 
+func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record driver.Record) (pipeline.Document, error) {
+	doc, err := decodeDocument(record.Body)
+	if err != nil {
+		return doc, err
+	}
+	contract, _, err := e.effective(ctx, doc.Project)
+	if err != nil {
+		return doc, err
+	}
+	return doc, violationsError(contract.CheckStoredFields(doc.Type, doc.Fields, record.Revision))
+}
+
 func (e *directBlockerEvaluation) effective(ctx context.Context, project string) (ontology.Effective, bool, error) {
 	if !e.known[project] {
 		effective, ok, err := directBlockerEffective(ctx, e.reader, e.locate, project)
@@ -230,7 +243,9 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 	if e.graph == nil {
 		// A complete paginated scan on this reader is necessary for both Parent
 		// and legacy parent-child edges. A failed page cannot mean no children.
-		graph, err := scanBeads(ctx, e.reader)
+		graph, err := scanBeadRecords(ctx, e.reader, func(record driver.Record) (pipeline.Document, error) {
+			return e.decodeRecord(ctx, record)
+		})
 		if err != nil {
 			return "", err
 		}

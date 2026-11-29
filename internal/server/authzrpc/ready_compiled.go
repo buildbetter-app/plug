@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -88,27 +87,8 @@ func writeReadyCount(h interface{ Write([]byte) (int, error) }, count uint64) {
 	_, _ = h.Write(encoded[:])
 }
 
-func readyMembershipPriority(item service.Bead) (int, error) {
-	value, present := item.Fields["priority"]
-	if !present {
-		return 2, nil
-	}
-	// Natural canonicalizes JSON integer spellings symbolically (including
-	// decimal and exponent forms) using the same lossless path as ontology
-	// Priority, before the fixed P0 through P4 bound is applied.
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return 0, fmt.Errorf("priority is not an integer")
-	}
-	priority, err := model.Natural(string(raw)).Uint64()
-	if err != nil || priority > 4 {
-		return 0, fmt.Errorf("priority is not an integer from P0 through P4")
-	}
-	return int(priority), nil
-}
-
 // readyMembershipV2 commits the complete authorized sequence, including the
-// numeric priority/ID tie inputs and the workflow tail. The v2 domain marker
+// compiled rank, identity and workflow tail. The v2 domain marker
 // is separate from the legacy length-prefixed digest; old signed cursors keep
 // using the latter until their normal expiry.
 func readyMembershipV2(items []service.Bead) (string, error) {
@@ -124,15 +104,13 @@ func readyMembershipV2(items []service.Bead) (string, error) {
 			workflow = append(workflow, image)
 			continue
 		}
-		priority, err := readyMembershipPriority(item)
-		if err != nil {
-			return "", err
-		}
+		// Legacy pages signed the integer rank in this position. A declared
+		// ordering is bound by the sequence and its complete field images.
 		leaf, err := json.Marshal(struct {
-			ID       string          `json:"id"`
-			Priority int             `json:"priority"`
-			Image    json.RawMessage `json:"image"`
-		}{ID: item.ID, Priority: priority, Image: image})
+			ID    string          `json:"id"`
+			Rank  *int            `json:"priority,omitempty"`
+			Image json.RawMessage `json:"image"`
+		}{ID: item.ID, Rank: item.LegacyReadyRank, Image: image})
 		if err != nil {
 			return "", err
 		}

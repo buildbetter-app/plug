@@ -36,7 +36,7 @@ func (s *Service) linkWorkflowChecked(ctx context.Context, by model.PrincipalRef
 		if err != nil {
 			return err
 		}
-		graph, err := scanBeads(ctx, reader)
+		graph, err := s.ontology.scanBeads(ctx, reader)
 		closeErr := reader.Close()
 		if err != nil {
 			return err
