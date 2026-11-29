@@ -641,6 +641,17 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		}
 	}
 	move, _ := ctx.Value(checkpointMutationKey{}).(driver.CheckpointMutation)
+	if marker := move.AllocationMarker; marker != nil {
+		// A tracked observation joins the complete shared lock set. check(states)
+		// below fences this exact revision until the checkpoint and graph commit.
+		observed, err := p.snapshot.observe(ctx, []driver.LockKey{marker.LockKey()})
+		if err != nil {
+			return model.Commit{}, err
+		}
+		if err := marker.Check(observed[0]); err != nil {
+			return model.Commit{}, err
+		}
+	}
 	allocatorKeys = append(allocatorKeys, driver.ProviderIdentityLocks(move.ProviderIDs)...)
 	locks, err := p.snapshot.locks(writes, sentinels, allocatorKeys...)
 	if err != nil {
@@ -712,9 +723,6 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	head, err := tx.Head(ctx)
 	if err != nil {
 		return model.Commit{}, err
-	}
-	if move.AllocationHead != nil && (move.AllocationHead.Head != head || move.AllocationHead.Incarnation != p.snapshot.Snapshot().Incarnation) {
-		return model.Commit{}, driver.ErrCheckpointConflict
 	}
 	providerAllocation, err := driver.StageProviderIdentities(ctx, tx, move, head)
 	if err != nil {

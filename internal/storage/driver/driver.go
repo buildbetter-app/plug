@@ -36,6 +36,9 @@ type Meta struct {
 	HistoryFloor  model.Revision
 }
 type View struct {
+	// StoreID is returned by an unqualified current source-plane snapshot.
+	// Ordinary reads continue to require an explicit Incarnation.
+	StoreID     StoreID `json:"-"`
 	Branch      model.Branch
 	At          *model.Revision
 	Incarnation string // required; must match Meta.Incarnation

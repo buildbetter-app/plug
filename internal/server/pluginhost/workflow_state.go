@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
 )
@@ -102,8 +103,8 @@ func (d *durableAccess) ReadWorkflowRuntimeCheckpoint(ctx context.Context) (logi
 }
 
 // PrepareWorkflowItems binds the verified migration epoch (including absence)
-// to the actual namespace CAS. The coordinated writer checks this head before
-// publishing a demotion; standalone invocation uses the same decision below.
+// to the namespace CAS. A demotion and a standalone invocation both lock and
+// check the marker through publication.
 func (d *durableAccess) PrepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (driver.CheckpointMutation, error) {
 	var zero driver.CheckpointMutation
 	if !strings.HasPrefix(d.key, "plugin/workflow/") || key != sourceStateKey {
@@ -111,7 +112,8 @@ func (d *durableAccess) PrepareWorkflowItems(ctx context.Context, key string, va
 	}
 	graph, ok := d.store.(driver.Store)
 	if !ok || d.identities == nil {
-		return zero, driver.ErrUnsupported
+		m, _, err := d.prepareLegacyWorkflow(ctx, key, value, expect)
+		return m, err
 	}
 	m, err := d.PrepareCheckpoint(ctx, key, value, expect)
 	if err != nil {
@@ -126,11 +128,12 @@ func (d *durableAccess) PrepareWorkflowItems(ctx context.Context, key string, va
 	if err != nil {
 		return zero, err
 	}
-	m.AllocationHead = &driver.CoreSnapshotExpectation{StoreID: m.StoreID, Incarnation: m.Incarnation, Head: *r.Snapshot().At}
+	m.AllocationMarker = &driver.RecordRevisionExpectation{ID: scopemigration.MarkerID, Revision: model.Natural64(0)}
 	if seal != nil {
 		if _, err := model.ProviderIDsDigest(ids); err != nil {
 			return zero, fmt.Errorf("%w: %v", driver.ErrConflict, err)
 		}
+		m.AllocationMarker.Revision = model.Natural64(seal.Revision)
 		m.ProviderIDs = append([]string(nil), ids...)
 	}
 	return m, nil
@@ -153,20 +156,22 @@ func (d *durableStateAccess) PutWorkflowItems(ctx context.Context, key string, v
 }
 
 func (d *durableAccess) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (pluginapi.Revision, error) {
+	if _, graph := d.store.(driver.Store); !graph {
+		m, head, err := d.prepareLegacyWorkflow(ctx, key, value, expect)
+		if err != nil {
+			return "", err
+		}
+		if err := d.publishLegacyWorkflow(ctx, m, head); err != nil {
+			return "", err
+		}
+		n, _ := expect.Uint64()
+		return pluginapi.Natural64(n + 1), nil
+	}
 	m, err := d.PrepareWorkflowItems(ctx, key, value, expect, ids)
 	if err != nil {
 		return "", err
 	}
-	if len(m.ProviderIDs) == 0 {
-		guarded, ok := d.store.(driver.HeadGuardedCheckpointStore)
-		if !ok {
-			return "", driver.ErrUnsupported
-		}
-		_, err = guarded.SaveCheckpointAtHead(ctx, d.lease, m.Key, m.Expected, m.Payload, *m.AllocationHead)
-	} else {
-		err = d.publishWorkflowItems(ctx, m)
-	}
-	if err != nil {
+	if err := d.publishWorkflowItems(ctx, m); err != nil {
 		return "", err
 	}
 	n, _ := expect.Uint64()
@@ -181,19 +186,33 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	}
 	defer tx.Close()
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	keys := driver.ProviderIdentityLocks(m.ProviderIDs)
+	marker := m.AllocationMarker.LockKey()
+	keys := driver.ProviderIdentityLocks(m.ProviderIDs, marker)
 	locks := make(driver.LockSet, len(keys))
+	markerIndex := -1
 	for i, key := range keys {
-		locks[i] = driver.LockRequest{Key: key, Mode: driver.LockUpdate}
+		mode := driver.LockUpdate
+		if key == marker {
+			markerIndex = i
+			mode = driver.LockShare
+		}
+		locks[i] = driver.LockRequest{Key: key, Mode: mode}
 	}
-	if _, err := tx.Lock(ctx, locks); err != nil {
+	states, err := tx.Lock(ctx, locks)
+	if err != nil {
+		return err
+	}
+	if len(states) != len(locks) || markerIndex < 0 {
+		return driver.ErrCheckpointConflict
+	}
+	if err := m.AllocationMarker.Check(states[markerIndex]); err != nil {
 		return err
 	}
 	head, err := tx.Head(ctx)
 	if err != nil {
 		return err
 	}
-	if head != m.AllocationHead.Head || tx.Snapshot().Incarnation != m.Incarnation {
+	if tx.Snapshot().Incarnation != m.Incarnation {
 		return driver.ErrCheckpointConflict
 	}
 	stage, ok := tx.(driver.CheckpointWriteTx)
@@ -203,12 +222,110 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	if err := stage.StageCheckpoint(ctx, m.Key, m.Expected, m.Payload); err != nil {
 		return err
 	}
+	header := driver.ChangesetHeader{Incarnation: m.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"}, LockKeys: keys}
+	if len(m.ProviderIDs) == 0 {
+		// The legacy provider only advances its namespace. CommitNoop publishes
+		// the CAS with its lease and marker lock, without a graph entry or receipt.
+		noop, ok := tx.(driver.NoopCommitter)
+		if !ok {
+			return driver.ErrUnsupported
+		}
+		_, err := noop.CommitNoop(ctx, header)
+		return err
+	}
 	a, err := driver.StageProviderIdentities(ctx, tx, m, head)
 	if err != nil {
 		return err
 	}
 	// The user-scoped receipt lives in the checkpoint. Retain only the issuing
 	// provider in graph history, including when its private receipt expires.
-	_, err = tx.Commit(ctx, driver.ChangesetHeader{Incarnation: m.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"}, ProviderAllocation: a, LockKeys: keys})
+	header.ProviderAllocation = a
+	_, err = tx.Commit(ctx, header)
 	return err
+}
+
+// A checkpoint-only adapter can establish absence at a joint namespace and
+// graph snapshot. It cannot publish or authenticate marked graph allocations.
+func (d *durableAccess) prepareLegacyWorkflow(ctx context.Context, key string, value any, expect pluginapi.Revision) (driver.CheckpointMutation, driver.CoreSnapshotExpectation, error) {
+	var m driver.CheckpointMutation
+	var head driver.CoreSnapshotExpectation
+	if d.workflow == nil || key != sourceStateKey || d.key != driver.SourcePlaneWorkflowNamespaceV1 {
+		return m, head, driver.ErrUnsupported
+	}
+	if err := d.available(ctx); err != nil {
+		return m, head, err
+	}
+	expected, err := expect.Uint64()
+	if err != nil {
+		return m, head, err
+	}
+	m.Key = d.key
+	m.AllocationMarker = &driver.RecordRevisionExpectation{ID: scopemigration.MarkerID, Revision: model.Natural64(0)}
+	head, cp, err := d.observeLegacyWorkflow(ctx, m)
+	if err != nil {
+		return m, head, err
+	}
+	namespace, err := decodeDurableNamespace(cp)
+	if err != nil {
+		return m, head, err
+	}
+	m.StoreID, m.Incarnation, m.Expected = head.StoreID, head.Incarnation, cp.Generation
+	m.Payload, err = d.encodeCheckpointValue(key, value, expected, namespace)
+	return m, head, err
+}
+func (d *durableAccess) observeLegacyWorkflow(ctx context.Context, m driver.CheckpointMutation) (driver.CoreSnapshotExpectation, driver.Checkpoint, error) {
+	var zero driver.CoreSnapshotExpectation
+	r, err := d.workflow.ReadSourcePlaneSnapshot(ctx, driver.View{}, []string{m.Key})
+	if err != nil {
+		return zero, driver.Checkpoint{}, err
+	}
+	defer r.Close()
+	v := r.Snapshot()
+	if v.At == nil || v.Incarnation == "" || v.StoreID == "" || !v.Branch.IsZero() {
+		return zero, driver.Checkpoint{}, driver.ErrUnsupported
+	}
+	if m.Incarnation != "" && (m.Incarnation != v.Incarnation || m.StoreID != v.StoreID) {
+		return zero, driver.Checkpoint{}, driver.ErrCheckpointConflict
+	}
+	cp, err := r.SourcePlaneCheckpoint(m.Key)
+	if err != nil {
+		return zero, driver.Checkpoint{}, err
+	}
+	if m.Incarnation != "" && cp.Generation != m.Expected {
+		return zero, driver.Checkpoint{}, driver.ErrCheckpointConflict
+	}
+	marker, err := r.Observe(ctx, []driver.LockKey{m.AllocationMarker.LockKey()})
+	if err != nil {
+		return zero, driver.Checkpoint{}, err
+	}
+	if len(marker) != 1 {
+		return zero, driver.Checkpoint{}, driver.ErrUnsupported
+	}
+	if err := m.AllocationMarker.Check(marker[0]); err != nil {
+		if m.Incarnation != "" {
+			return zero, driver.Checkpoint{}, err
+		}
+		return zero, driver.Checkpoint{}, &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow identities require graph publication after migration"}}
+	}
+	return driver.CoreSnapshotExpectation{StoreID: v.StoreID, Incarnation: v.Incarnation, Head: *v.At}, cp, nil
+}
+
+func (d *durableAccess) publishLegacyWorkflow(ctx context.Context, m driver.CheckpointMutation, head driver.CoreSnapshotExpectation) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := d.workflow.SaveCheckpointAtHead(ctx, d.lease, m.Key, m.Expected, m.Payload, head)
+		if _, uncertain := driver.Indeterminate(err); uncertain || !errors.Is(err, driver.ErrCheckpointConflict) {
+			return err
+		}
+		next, _, err := d.observeLegacyWorkflow(ctx, m)
+		if err != nil {
+			return err
+		}
+		if order, err := next.Head.Compare(head.Head); err != nil || order <= 0 {
+			return driver.ErrCheckpointConflict
+		}
+		head = next
+	}
 }

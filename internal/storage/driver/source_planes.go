@@ -35,6 +35,9 @@ type WorkflowCheckpointStore interface {
 
 // SourcePlaneSnapshotStore pins graph and checkpoint data in one observation.
 // The returned Reader owns the snapshot; Close releases every participant.
+// On a zero View, discover the current incarnation and return the bound StoreID
+// in Snapshot(). Historical or incarnation-qualified requests retain their
+// existing semantics.
 type SourcePlaneSnapshotStore interface {
 	ReadSourcePlaneSnapshot(context.Context, View, []string) (SourcePlaneSnapshot, error)
 }

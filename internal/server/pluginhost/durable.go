@@ -203,39 +203,45 @@ func (d *durableAccess) load(ctx context.Context) (driver.Checkpoint, durableNam
 	if err != nil {
 		return driver.Checkpoint{}, namespace, err
 	}
+	namespace, err = decodeDurableNamespace(checkpoint)
+	return checkpoint, namespace, err
+}
+
+func decodeDurableNamespace(checkpoint driver.Checkpoint) (durableNamespace, error) {
+	var namespace durableNamespace
 	namespace.Values = map[string]durableValue{}
 	if checkpoint.Generation == 0 {
-		return checkpoint, namespace, nil
+		return namespace, nil
 	}
 	if len(checkpoint.Payload) == 0 {
-		return driver.Checkpoint{}, namespace, fmt.Errorf("empty durable namespace payload")
+		return namespace, fmt.Errorf("empty durable namespace payload")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(checkpoint.Payload))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&namespace); err != nil {
-		return driver.Checkpoint{}, namespace, fmt.Errorf("invalid durable namespace: %w", err)
+		return namespace, fmt.Errorf("invalid durable namespace: %w", err)
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		if err == nil {
-			return driver.Checkpoint{}, namespace, fmt.Errorf("durable namespace has trailing data")
+			return namespace, fmt.Errorf("durable namespace has trailing data")
 		}
-		return driver.Checkpoint{}, namespace, fmt.Errorf("durable namespace has trailing data")
+		return namespace, fmt.Errorf("durable namespace has trailing data")
 	}
 	if namespace.Values == nil {
 		namespace.Values = map[string]durableValue{}
 	}
 	if namespace.Origin != nil {
-		return driver.Checkpoint{}, namespace, failure(ErrDurableState, "source-restored state requires its bound runtime")
+		return namespace, failure(ErrDurableState, "source-restored state requires its bound runtime")
 	}
 	for key, value := range namespace.Values {
 		if err := driver.ValidateCheckpointKey(key); err != nil {
-			return driver.Checkpoint{}, namespace, err
+			return namespace, err
 		}
 		if value.Revision == 0 && len(value.Value) != 0 {
-			return driver.Checkpoint{}, namespace, fmt.Errorf("durable value %q has a zero revision", key)
+			return namespace, fmt.Errorf("durable value %q has a zero revision", key)
 		}
 	}
-	return checkpoint, namespace, nil
+	return namespace, nil
 }
 
 func (d *durableAccess) Read(ctx context.Context, key string, dst any) (bool, pluginapi.Revision, error) {
@@ -421,24 +427,7 @@ func (d *durableAccess) PrepareCheckpoint(ctx context.Context, key string, value
 	if err != nil {
 		return driver.CheckpointMutation{}, err
 	}
-	current := namespace.Values[key]
-	if current.Revision != expected {
-		return driver.CheckpointMutation{}, driver.ErrCheckpointConflict
-	}
-	if current.Revision == ^uint64(0) {
-		return driver.CheckpointMutation{}, fmt.Errorf("durable key generation exhausted")
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return driver.CheckpointMutation{}, err
-	}
-	if d.source != nil {
-		if err := sourceObject(data); err != nil {
-			return driver.CheckpointMutation{}, err
-		}
-	}
-	namespace.Values[key] = durableValue{Revision: expected + 1, Value: data}
-	payload, err := json.Marshal(namespace)
+	payload, err := d.encodeCheckpointValue(key, value, expected, namespace)
 	if err != nil {
 		return driver.CheckpointMutation{}, err
 	}
@@ -456,6 +445,31 @@ func (d *durableAccess) PrepareCheckpoint(ctx context.Context, key string, value
 		return driver.CheckpointMutation{}, err
 	}
 	return driver.CheckpointMutation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Key: d.key, Expected: checkpoint.Generation, Payload: payload}, nil
+}
+
+func (d *durableAccess) encodeCheckpointValue(key string, value any, expected uint64, namespace durableNamespace) ([]byte, error) {
+	current := namespace.Values[key]
+	if current.Revision != expected {
+		return nil, driver.ErrCheckpointConflict
+	}
+	if current.Revision == ^uint64(0) {
+		return nil, fmt.Errorf("durable key generation exhausted")
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	if d.source != nil {
+		if err := sourceObject(data); err != nil {
+			return nil, err
+		}
+	}
+	namespace.Values[key] = durableValue{Revision: expected + 1, Value: data}
+	payload, err := json.Marshal(namespace)
+	if err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 // PrepareCheckpoint retains live invocation/cancellation validation for native

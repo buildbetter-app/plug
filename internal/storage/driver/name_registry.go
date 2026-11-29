@@ -500,8 +500,8 @@ func ValidateNamePublication(h ChangesetHeader, revision model.Revision, records
 }
 
 // ProviderIdentityLocks covers both physical and permanent spelling ownership.
-func ProviderIdentityLocks(ids []string) []LockKey {
-	var keys []LockKey
+func ProviderIdentityLocks(ids []string, additional ...LockKey) []LockKey {
+	keys := slices.Clone(additional)
 	for _, id := range ids {
 		keys = append(keys, NodeIdentityLocks(id, "", "")...)
 	}

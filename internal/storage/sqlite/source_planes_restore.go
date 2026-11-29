@@ -81,6 +81,9 @@ var _ driver.SourcePlaneRestoreTx = (*transaction)(nil)
 // transaction that pins the core. Historical core cannot be paired with a
 // current namespace. Recovery needs no writer, lease acquisition or receipt.
 func (s *Store) ReadSourcePlaneSnapshot(ctx context.Context, view driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
+	if view.Incarnation == "" && view.At == nil && view.Branch.IsZero() {
+		return driver.CurrentSourcePlaneSnapshot(ctx, s, keys)
+	}
 	return s.readCheckpointSnapshot(ctx, view, keys, false)
 }
 
