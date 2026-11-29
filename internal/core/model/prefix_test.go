@@ -36,7 +36,9 @@ func TestPrefixDecisionChecksIdentityAndReceipt(t *testing.T) {
 					decision.ResolverID = reserved
 				}
 				result := OpResult{Ref: Ref{ID: id}, PrefixDecision: &decision}
-				data, err := json.Marshal(result)
+				// Construct stored bytes without using the validating result encoder.
+				type storedResult OpResult
+				data, err := json.Marshal(storedResult(result))
 				if err != nil {
 					t.Fatal(err)
 				}
