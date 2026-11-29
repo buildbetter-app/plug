@@ -1,40 +1,19 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
-// OntologySource is the internal body of one protected ontology record. It is
-// deliberately composed of the existing pure ontology types; it is not a
-// plugin or transport resource schema. The digest is always computed from the
-// decoded documents and is never accepted from the stored body.
-type OntologySource struct {
-	Base              ontology.Document            `json:"base"`
-	Overlays          map[string]ontology.Document `json:"overlays,omitempty"`
-	Plugins           ontology.PluginCatalog       `json:"plugins,omitempty"`
-	MigrationRevision *model.Revision              `json:"migrationRevision,omitempty"`
-}
-
-// Compile binds the protected source's migration boundary to runtime field
-// interpretation. The snapshot digest still identifies its authored definitions.
-func (s OntologySource) Compile(sourceRevision model.Revision) (ontology.Snapshot, []ontology.Problem) {
-	snapshot, problems := ontology.Compile(s.Base, s.Overlays, s.Plugins)
-	if len(problems) != 0 {
-		return snapshot, problems
-	}
-	return snapshot.AtSourceRevision(sourceRevision, s.MigrationRevision)
-}
+type OntologySource = ontology.Source
 
 // OntologySourceLocator selects the protected source record for a bead's
 // project. The returned reference is still validated and read by the audit
@@ -111,11 +90,12 @@ func readOntologySnapshot(ctx context.Context, reader driver.Reader, ref model.R
 	if err != nil || row == nil {
 		return ontology.Snapshot{}, false, err
 	}
-	snapshot, err := compileOntologyRecord(row)
+	snapshot, err := compileOntologyRecord(ctx, reader, row)
 	return snapshot, err == nil, err
 }
 
 type ontologyRecordReader interface {
+	scopecoverage.Reader
 	Snapshot() driver.View
 	Get(context.Context, []model.Ref) ([]driver.Record, error)
 }
@@ -146,6 +126,7 @@ func readOntologyRecord(ctx context.Context, reader ontologyRecordReader, ref mo
 // A service belongs to one store. A protected record's identity, revision and
 // store incarnation identify its immutable compiled source across requests.
 type compiledOntologySnapshot struct {
+	coverage    bool
 	incarnation string
 	ref         model.Ref
 	revision    model.Revision
@@ -154,14 +135,20 @@ type compiledOntologySnapshot struct {
 
 // compiledOntology shares only immutable source rows, identified by their
 // verified protected reference, record revision and store incarnation.
-func (s *Service) compiledOntology(incarnation string, row *driver.Record) (ontology.Snapshot, error) {
+func (s *Service) compiledOntology(ctx context.Context, reader ontologyRecordReader, row *driver.Record) (ontology.Snapshot, error) {
+	incarnation := reader.Snapshot().Incarnation
 	cached := s.ontologySourceCache.Load()
 	if cached != nil && cached.incarnation == incarnation && cached.ref == row.Ref && cached.revision == row.Revision {
+		if cached.coverage {
+			if _, err := scopecoverage.Read(ctx, reader, *row, cached.snapshot); err != nil {
+				return ontology.Snapshot{}, err
+			}
+		}
 		return cached.snapshot, nil
 	}
-	snapshot, err := compileOntologyRecord(row)
+	snapshot, err := compileOntologyRecord(ctx, reader, row)
 	if err == nil {
-		s.ontologySourceCache.Store(&compiledOntologySnapshot{incarnation: incarnation, ref: row.Ref, revision: row.Revision, snapshot: snapshot})
+		s.ontologySourceCache.Store(&compiledOntologySnapshot{coverage: snapshot.RequiresStorageCoverage(), incarnation: incarnation, ref: row.Ref, revision: row.Revision, snapshot: snapshot})
 	}
 	return snapshot, err
 }
@@ -268,7 +255,7 @@ func (a *TrackedOntologyAudit) DecideConditional(ctx context.Context, change por
 	if err != nil {
 		return port.ConditionalDecision{}, auditError("unsupported protected ontology source: " + err.Error())
 	}
-	snapshot, problems := source.Compile(rows[0].Revision)
+	snapshot, problems := CompileStoredOntology(ctx, reader, rows[0], source)
 	if len(problems) != 0 {
 		return port.ConditionalDecision{}, auditError("protected ontology source does not compile")
 	}
@@ -317,160 +304,21 @@ func conditionDecision(effective ontology.Effective, typ, status string) (model.
 	return decision, nil
 }
 
-// DecodeOntologySource accepts either the internal {base, overlays, plugins}
-// envelope or a plain ontology.Document for the base-only case. Both forms
-// use the pure decoder; unknown members, duplicate JSON keys and arbitrary
-// digest/project assertions are refused. Callers must separately validate the
-// protected source record and compile the decoded documents before use.
-func DecodeOntologySource(raw []byte) (OntologySource, error) {
-	value, err := uniqueJSON(raw)
-	if err != nil {
-		return OntologySource{}, err
-	}
-	object, ok := value.(map[string]any)
-	if !ok {
-		return OntologySource{}, fmt.Errorf("source must be a JSON object")
-	}
-	if _, hasBase := object["base"]; !hasBase {
-		data, err := json.Marshal(object)
-		if err != nil {
-			return OntologySource{}, err
-		}
-		base, err := ontology.Decode(data)
-		if err != nil {
-			return OntologySource{}, err
-		}
-		return OntologySource{Base: base}, nil
-	}
-	for key := range object {
-		if key != "base" && key != "overlays" && key != "plugins" && key != "migrationRevision" {
-			return OntologySource{}, fmt.Errorf("unknown source member %q", key)
-		}
-	}
-	baseValue, ok := object["base"].(map[string]any)
-	if !ok {
-		return OntologySource{}, fmt.Errorf("base must be an ontology document")
-	}
-	baseData, err := json.Marshal(baseValue)
-	if err != nil {
-		return OntologySource{}, err
-	}
-	base, err := ontology.Decode(baseData)
-	if err != nil {
-		return OntologySource{}, err
-	}
-	source := OntologySource{Base: base}
-	if revisionValue, present := object["migrationRevision"]; present {
-		data, err := json.Marshal(revisionValue)
-		if err != nil {
-			return OntologySource{}, err
-		}
-		var revision model.Revision
-		if err := json.Unmarshal(data, &revision); err != nil || revision.IsZero() {
-			return OntologySource{}, fmt.Errorf("migrationRevision must be a positive integer")
-		}
-		source.MigrationRevision = &revision
-	}
-	if overlaysValue, present := object["overlays"]; present {
-		overlays, ok := overlaysValue.(map[string]any)
-		if !ok {
-			return OntologySource{}, fmt.Errorf("overlays must be an object")
-		}
-		source.Overlays = map[string]ontology.Document{}
-		for project, value := range overlays {
-			document, ok := value.(map[string]any)
-			if !ok || project == "" {
-				return OntologySource{}, fmt.Errorf("overlay %q must be a nonempty project ontology document", project)
-			}
-			data, err := json.Marshal(document)
-			if err != nil {
-				return OntologySource{}, err
-			}
-			decoded, err := ontology.Decode(data)
-			if err != nil {
-				return OntologySource{}, fmt.Errorf("overlay %q: %w", project, err)
-			}
-			source.Overlays[project] = decoded
-		}
-	}
-	if pluginsValue, present := object["plugins"]; present {
-		plugins, ok := pluginsValue.(map[string]any)
-		if !ok {
-			return OntologySource{}, fmt.Errorf("plugins must be an object")
-		}
-		source.Plugins = ontology.PluginCatalog{}
-		for name, value := range plugins {
-			available, ok := value.(bool)
-			if !ok || name == "" {
-				return OntologySource{}, fmt.Errorf("plugin catalog entry %q must be a boolean", name)
-			}
-			source.Plugins[name] = available
-		}
-	}
-	return source, nil
-}
+func DecodeOntologySource(raw []byte) (OntologySource, error) { return ontology.DecodeSource(raw) }
 
-func uniqueJSON(raw []byte) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	value, err := uniqueJSONValue(dec)
-	if err != nil {
-		return nil, err
+// CompileStoredOntology authenticates an indexed source with its durable
+// publication at the same pinned view. Raw document decoders have no evidence.
+func CompileStoredOntology(ctx context.Context, reader scopecoverage.Reader, row driver.Record, source OntologySource) (ontology.Snapshot, []ontology.Problem) {
+	if source.CoverageRevision != nil && *source.CoverageRevision != row.Revision {
+		return ontology.Snapshot{}, []ontology.Problem{{Code: model.CodeUnsupported, Path: "coverageRevision", Message: "protected source and coverage revision differ"}}
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		if err == nil {
-			return nil, fmt.Errorf("source has trailing JSON")
-		}
-		return nil, err
+	snapshot, issues := source.Candidate(row.Revision)
+	if len(issues) != 0 || !snapshot.RequiresStorageCoverage() {
+		return snapshot, issues
 	}
-	return value, nil
-}
-
-func uniqueJSONValue(dec *json.Decoder) (any, error) {
-	token, err := dec.Token()
-	if err != nil {
-		return nil, err
+	if err := scopecoverage.VerifyInstallation(ctx, reader, row, snapshot); err != nil {
+		_, issues = source.Compile(row.Revision)
+		return ontology.Snapshot{}, issues
 	}
-	switch token {
-	case json.Delim('{'):
-		object := map[string]any{}
-		for dec.More() {
-			member, err := dec.Token()
-			if err != nil {
-				return nil, err
-			}
-			key, ok := member.(string)
-			if !ok {
-				return nil, fmt.Errorf("source object key is not a string")
-			}
-			if _, exists := object[key]; exists {
-				return nil, fmt.Errorf("duplicate source member %q", key)
-			}
-			value, err := uniqueJSONValue(dec)
-			if err != nil {
-				return nil, err
-			}
-			object[key] = value
-		}
-		if _, err := dec.Token(); err != nil {
-			return nil, err
-		}
-		return object, nil
-	case json.Delim('['):
-		values := []any{}
-		for dec.More() {
-			value, err := uniqueJSONValue(dec)
-			if err != nil {
-				return nil, err
-			}
-			values = append(values, value)
-		}
-		if _, err := dec.Token(); err != nil {
-			return nil, err
-		}
-		return values, nil
-	default:
-		return token, nil
-	}
+	return snapshot, nil
 }

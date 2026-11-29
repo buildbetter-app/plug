@@ -108,6 +108,17 @@ func TestCompileValidatesDeclaredEdgePropertyIndexes(t *testing.T) {
 	}
 }
 
+func TestCompileAcceptsCoveringEdgePropertyEndpoints(t *testing.T) {
+	doc := DefaultDocument()
+	doc.EdgeKinds = map[string]EdgeKind{"delivery": {Properties: map[string]Field{"label": {Type: "string"}}, Indexes: []EdgePropertyIndex{
+		{Name: "outgoing", Property: "label", Key: []string{"source_ref"}, Include: []string{"target_ref"}},
+		{Name: "incoming", Predicate: map[string]any{"properties.label": "done"}, Key: []string{"target_ref"}, Include: []string{"source_ref"}},
+	}}}
+	if _, problems := Compile(doc, nil, nil); len(problems) != 0 {
+		t.Fatal(problems)
+	}
+}
+
 func TestCompileRefusesUnsupportedEdgeDefaultsOwnershipAndIndexShapes(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -117,7 +128,7 @@ func TestCompileRefusesUnsupportedEdgeDefaultsOwnershipAndIndexShapes(t *testing
 		{"default", Field{Type: "boolean", Default: false}, EdgePropertyIndex{Name: "by_flag", Property: "flag"}},
 		{"owner", Field{Type: "boolean", Owner: "publisher"}, EdgePropertyIndex{Name: "by_flag", Property: "flag"}},
 		{"unfiltered", Field{Type: "boolean"}, EdgePropertyIndex{Name: "by_flag", Key: []string{"source_ref"}}},
-		{"covering", Field{Type: "boolean"}, EdgePropertyIndex{Name: "by_flag", Property: "flag", Include: []string{"target_ref"}}},
+		{"same_endpoint", Field{Type: "boolean"}, EdgePropertyIndex{Name: "by_flag", Property: "flag", Include: []string{"source_ref"}}},
 		{"node_field", Field{Type: "boolean"}, EdgePropertyIndex{Name: "by_flag", Property: "flag", Key: []string{"fields.title"}}},
 		{"noncanonical_predicate", Field{Type: "number"}, EdgePropertyIndex{Name: "by_flag", Predicate: map[string]any{"properties.flag": json.Number("1.0")}}},
 	} {

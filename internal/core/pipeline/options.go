@@ -34,6 +34,7 @@ type PostBinding struct {
 }
 
 type config struct {
+	coverage            ProtectedCoverageBuilder
 	ontology            port.Ontology
 	audit               port.OntologyAudit
 	auditSet            bool

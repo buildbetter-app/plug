@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 
@@ -13,8 +14,9 @@ import (
 )
 
 type readSet struct {
-	mu     sync.Mutex
-	states map[string]driver.LockState
+	checkpointInventory map[string]uint64
+	mu                  sync.Mutex
+	states              map[string]driver.LockState
 }
 
 type snapshotReader struct {
@@ -238,4 +240,33 @@ func (r *snapshotReader) check(states []driver.LockState) error {
 		}
 	}
 	return nil
+}
+
+// EdgePropertyCoverage records the full provider inventory for the same final
+// transaction guard as tracked graph reads. A new checkpoint namespace counts
+// as a change even when the protected row and the graph Head are unchanged.
+func (r *snapshotReader) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	index, ok := r.reader.(driver.EdgePropertyIndexReader)
+	if !ok {
+		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
+	}
+	cert, err := index.EdgePropertyCoverage(ctx, digest)
+	if err != nil {
+		return cert, err
+	}
+	r.reads.mu.Lock()
+	defer r.reads.mu.Unlock()
+	if r.reads.checkpointInventory != nil && !maps.Equal(r.reads.checkpointInventory, cert.ObservedInventory) {
+		return driver.EdgePropertyCertificate{}, driver.ErrCheckpointConflict
+	}
+	if cert.ObservedInventory == nil {
+		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
+	}
+	r.reads.checkpointInventory = maps.Clone(cert.ObservedInventory)
+	return cert, nil
+}
+func (r *readSet) inventory() map[string]uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return maps.Clone(r.checkpointInventory)
 }

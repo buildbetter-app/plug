@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/server/transport/mcp"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	_ "modernc.org/sqlite"
 )
 
@@ -531,8 +533,8 @@ func sqliteRestartSnapshot(t *testing.T, path string) sqliteRestartState {
 	if state.Head == "" {
 		state.Head = "0"
 	}
-	for _, table := range []string{"meta", "objects", "records", "versions", "key_history", "blobs", "changesets", "replays", "checkpoints", "core_sessions", "allocator_states"} {
-		rows, err := tx.QueryContext(ctx, "SELECT * FROM "+table+" ORDER BY 1, 2")
+	for _, table := range conformance.DurableSQLTables(t, "sqlite") {
+		rows, err := tx.QueryContext(ctx, "SELECT * FROM "+table)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -576,6 +578,7 @@ func sqliteRestartSnapshot(t *testing.T, path string) sqliteRestartState {
 		if err := rows.Close(); err != nil {
 			t.Fatal(err)
 		}
+		slices.SortFunc(values, slices.Compare[[]string])
 		raw, err := json.Marshal(values)
 		if err != nil {
 			t.Fatal(err)

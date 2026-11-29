@@ -254,6 +254,17 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 		if e != nil {
 			return e
 		}
+		// Older property-only epochs have no independent ontology publication.
+		// Leave that commitment empty until a fresh certified build supplies it.
+		var hasPublication bool
+		if e = c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('edge_property_epochs') WHERE name='publication_digest')`).Scan(&hasPublication); e != nil {
+			return e
+		}
+		if !hasPublication {
+			if _, e = c.ExecContext(ctx, `ALTER TABLE edge_property_epochs ADD COLUMN publication_digest TEXT NOT NULL DEFAULT ''`); e != nil {
+				return e
+			}
+		}
 		if e = ensureHistoricalQueryFields(ctx, c); e != nil {
 			return e
 		}

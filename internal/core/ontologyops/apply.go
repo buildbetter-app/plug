@@ -55,7 +55,7 @@ func (s *Service) Apply(ctx context.Context, by model.PrincipalRef, req ApplyReq
 		if decodeErr := json.Unmarshal(retained.protected, &protected); decodeErr != nil {
 			return port.WriteOutcome{}, err
 		}
-		_, candidate, candidateErr := candidateSnapshot(plan)
+		_, candidate, candidateErr := candidateSnapshotFor(plan, s.cfg.Coverage != nil)
 		if candidateErr != nil {
 			return port.WriteOutcome{}, candidateErr
 		}
@@ -102,7 +102,7 @@ func (s *Service) refreshRuntime(ctx context.Context, by model.PrincipalRef, met
 	if meta.DryRun || s.cfg.OntologyRefresher == nil {
 		return nil
 	}
-	if replayed {
+	if replayed || candidate.RequiresStorageCoverage() {
 		// A receipt certifies a historical commit, not the current source.
 		// Another apply may have superseded its candidate, so publish the
 		// latest durable source rather than the retained plan's snapshot.
@@ -212,7 +212,7 @@ func (s *Service) protectedRequest(ctx context.Context, by model.PrincipalRef, p
 	if meta.StoreID == "" || r.Snapshot().At == nil || r.Snapshot().At.String() != plan.BaseRevision.String() {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("ontology_plan_stale", "protected apply snapshot changed")
 	}
-	current, err := s.source(ctx, by, r, plan.Project)
+	current, err := s.readSource(ctx, by, r, plan.Project, meta.StoreID)
 	if err != nil {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
 	}
@@ -226,14 +226,18 @@ func (s *Service) protectedRequest(ctx context.Context, by model.PrincipalRef, p
 	if len(sourceRecords) != 1 || sourceRecords[0].Kind != "ontology" || sourceRecords[0].Revision.String() != plan.Source.Revision.String() || bytesDigest(sourceRecords[0].Body) != plan.Source.BodyHash {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("ontology_plan_stale", "protected ontology source image changed")
 	}
-	candidateBody, candidate, err := candidateSnapshot(plan)
+	candidateBody, candidate, err := candidateSnapshotFor(plan, s.cfg.Coverage != nil)
 	if err != nil {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
 	}
-	if err := validateKeyContinuity(current.document, current.compiled, plan.Document, candidate); err != nil {
+	if err := validateKeyContinuity(current.document, current.compiled, plan.Document, candidate, s.cfg.Coverage != nil); err != nil {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
 	}
-	beads, err := readFullBeads(ctx, r)
+	catalog, err := s.rowCatalog(ctx, r, current.compiled)
+	if err != nil {
+		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
+	}
+	beads, err := readFullBeads(ctx, r, catalog)
 	if err != nil {
 		return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
 	}
@@ -257,40 +261,29 @@ func (s *Service) protectedRequest(ctx context.Context, by model.PrincipalRef, p
 		if !equalJSON(beforeState, row.Before.State) {
 			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("ontology_plan_stale", "planned bead row image changed")
 		}
-		desired := actual.doc
 		if row.After.State.ID != actual.doc.ID || row.After.State.Project != actual.doc.Project || row.After.State.Type == "" || row.After.State.Fields == nil {
 			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("ontology_plan_stale", "planned bead after image is incomplete")
 		}
-		desired.Type = row.After.State.Type
-		desired.Fields = cloneFields(row.After.State.Fields)
-		if desired.Fields == nil {
-			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("ontology_plan_stale", "planned bead after fields are missing")
-		}
-		desired.Fields["status"] = row.After.State.Status
-		afterBody, err := json.Marshal(desired)
-		if err != nil {
-			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
-		}
-		// Preserve the exact before bytes for an unchanged row. This keeps the
-		// protected writer from manufacturing a body-only change when only the
-		// ontology rules changed.
-		if equalJSON(beforeState, row.After.State) {
-			afterBody = append([]byte(nil), actual.record.Body...)
-		}
-		if _, err := pipeline.DecodeDocument(afterBody); err != nil {
-			return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, failure("invalid_params", "planned bead after image cannot be decoded")
-		}
+		afterBody := actual.record.Body
 		paths := []string{}
-		if !bytes.Equal(actual.record.Body, afterBody) {
-			paths = []string{"/fields", "/type"}
+		if !equalJSON(beforeState, row.After.State) {
+			afterBody, paths, err = actual.after(row.After.State, plan.BaseRevision, catalog.members != nil)
+			if err != nil {
+				return pipeline.ProtectedApplyRequest{}, ontology.Snapshot{}, err
+			}
 		}
 		rows = append(rows, pipeline.ProtectedRecordChange{Ref: actual.record.Ref, Kind: "bead", FromRevision: actual.record.Revision, Before: append([]byte(nil), actual.record.Body...), After: afterBody, ChangedPaths: paths, Operation: model.OpPatch})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Ref.ID < rows[j].Ref.ID })
-	sourceAfter := append([]byte(nil), candidateBody...)
+	sourceAfter := candidateBody
+	if s.cfg.Coverage != nil && equalJSON(current.document, plan.Document) && plan.Migration.Affected == 0 {
+		sourceAfter = sourceRecords[0].Body
+	}
+	sourceAfter = append([]byte(nil), sourceAfter...)
 	return pipeline.ProtectedApplyRequest{
-		PlanDigest:   plan.Digest,
-		BaseRevision: plan.BaseRevision,
+		CoverageDigest: plan.CoverageDigest,
+		PlanDigest:     plan.Digest,
+		BaseRevision:   plan.BaseRevision,
 		Source: pipeline.ProtectedRecordChange{
 			Ref: current.guard.Ref, Kind: "ontology", FromRevision: current.guard.Revision,
 			Before: append([]byte(nil), sourceRecords[0].Body...), After: sourceAfter,
@@ -301,6 +294,9 @@ func (s *Service) protectedRequest(ctx context.Context, by model.PrincipalRef, p
 }
 
 func candidateSnapshot(plan PlannedRevision) ([]byte, ontology.Snapshot, error) {
+	return candidateSnapshotFor(plan, false)
+}
+func candidateSnapshotFor(plan PlannedRevision, certifying bool) ([]byte, ontology.Snapshot, error) {
 	candidateBody, err := service.MarshalOntologySource(plan.Document)
 	if err != nil {
 		return nil, ontology.Snapshot{}, failure("invalid_params", "retained ontology candidate cannot be encoded")
@@ -309,14 +305,94 @@ func candidateSnapshot(plan PlannedRevision) ([]byte, ontology.Snapshot, error) 
 	if err != nil {
 		return nil, ontology.Snapshot{}, failure("ontology_plan_stale", "retained ontology candidate cannot be decoded")
 	}
-	snapshot, problems := candidate.Compile(plan.Source.Revision)
+	compile := candidate.Compile
+	if certifying {
+		compile = candidate.Candidate
+	}
+	revision := plan.Source.Revision
+	if certifying {
+		head, err := plan.BaseRevision.Uint64()
+		if err != nil || head == ^uint64(0) {
+			return nil, ontology.Snapshot{}, failure("ontology_plan_stale", "invalid publication revision")
+		}
+		revision = model.Natural64(head + 1)
+	}
+	snapshot, problems := compile(revision)
 	if len(problems) != 0 {
 		return nil, ontology.Snapshot{}, failure("ontology_plan_stale", "retained ontology candidate no longer compiles")
 	}
 	return candidateBody, snapshot, nil
 }
 
-func readFullBeads(ctx context.Context, r driver.Reader) ([]fullBead, error) {
+// after is called only for a semantic row change. A no-op retains every
+// original byte, including the original revision and JSON spelling.
+func (b fullBead) after(state ontology.BeadState, head model.Revision, migrated bool) ([]byte, []string, error) {
+	fields := cloneFields(state.Fields)
+	if fields == nil {
+		return nil, nil, failure("ontology_plan_stale", "planned bead after fields are missing")
+	}
+	if !migrated {
+		desired := b.doc
+		desired.Type = state.Type
+		desired.Fields = fields
+		desired.Fields["status"] = state.Status
+		body, err := json.Marshal(desired)
+		if err == nil {
+			_, err = pipeline.DecodeDocument(body)
+		}
+		return body, []string{"/fields", "/type"}, err
+	}
+	next, err := head.Uint64()
+	if err != nil || next == ^uint64(0) {
+		return nil, nil, failure("ontology_plan_stale", "invalid publication revision")
+	}
+	revision := model.Natural64(next + 1)
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(b.record.Body, &envelope); err != nil {
+		return nil, nil, err
+	}
+	paths := []string{"/revision"}
+	if state.Type != b.doc.Type {
+		paths = append(paths, "/type")
+	}
+	if state.Status != b.doc.Fields["status"] {
+		paths = append(paths, "/status")
+	}
+	edits := map[string]any{"revision": revision, "type": state.Type, "status": state.Status}
+	if alias, ok := fields["title"]; ok {
+		title, ok := alias.(string)
+		var oldName string
+		if !ok || json.Unmarshal(envelope["name"], &oldName) != nil || title != oldName {
+			return nil, nil, failure("ontology_plan_stale", "planned title alias disagrees with the core name")
+		}
+		delete(fields, "title")
+	}
+	var oldFields map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(envelope["fields"]))
+	decoder.UseNumber()
+	if err := decoder.Decode(&oldFields); err != nil {
+		return nil, nil, err
+	}
+	if !equalJSON(oldFields, fields) {
+		paths = append(paths, "/fields")
+		edits["fields"] = fields
+	}
+	for key, value := range edits {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return nil, nil, err
+		}
+		envelope[key] = raw
+	}
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, nil, err
+	}
+	sort.Strings(paths)
+	return body, paths, nil
+}
+
+func readFullBeads(ctx context.Context, r driver.Reader, catalog rowCatalog) ([]fullBead, error) {
 	result := []fullBead{}
 	var cursor *driver.Cursor
 	for {
@@ -331,7 +407,7 @@ func readFullBeads(ctx context.Context, r driver.Reader) ([]fullBead, error) {
 			if record.Kind != "bead" || !record.Ref.IsID() || !record.Ref.Branch.IsZero() {
 				return nil, failure("invalid_params", "unsupported stored bead identity")
 			}
-			doc, err := decodeRow(record.Body)
+			doc, err := catalog.decode(record)
 			if err != nil || doc.ID != record.Ref.ID {
 				return nil, failure("invalid_params", "stored bead image is invalid")
 			}

@@ -568,3 +568,22 @@ func (s *Service) knownSourceWorkflowRef(project string, ref model.Ref) bool {
 	source := s.source.Load()
 	return source != nil && ref.Validate() == nil && ref.IsID() && ref.Branch.IsZero() && source.active[ref.ID] == project
 }
+
+// ScopeSourceAdmission returns only the detached authenticated import binding
+// used to install this workflow. The cold inventory scanner checks the pinned
+// commit marker and immutable origin again before consuming any relations.
+func (s *Service) ScopeSourceAdmission(ctx context.Context) (*workflowplugin.ScopeSourceAdmission, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	installed := s.source.Load()
+	if installed == nil {
+		return nil, nil
+	}
+	if installed.originDigest == "" || installed.profile.SourcePlanes == nil {
+		return nil, driver.ErrUnsupported
+	}
+	plan := *installed.profile.SourcePlanes
+	plan.CanonicalPlan = bytes.Clone(plan.CanonicalPlan)
+	return &workflowplugin.ScopeSourceAdmission{Binding: installed.binding, Plan: plan, OriginSHA256: installed.originDigest}, nil
+}

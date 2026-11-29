@@ -1,0 +1,479 @@
+package scoperehearsal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
+)
+
+func testJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+func openSQLite(t *testing.T, path string) driver.Store {
+	t.Helper()
+	s, err := (sqlite.Driver{}).Open(context.Background(), driver.Config{DSN: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func migratedShadow(t *testing.T, maxMemberships int) (string, report, ontology.Document) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	input := filepath.Join(dir, "input.sqlite")
+	source := openSQLite(t, input)
+	l, err := source.Lease(ctx, "seed", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := ontology.DefaultDocument()
+	src := model.RefByID("ontology/test", "0")
+	task := model.RefByID("task-1", "0")
+	gone := model.RefByID("gone-1", "0")
+	seed := func(rows ...conformance.FixtureChange) {
+		t.Helper()
+		if _, e := conformance.Seed(ctx, source, l, driver.ChangesetHeader{}, rows); e != nil {
+			t.Fatal(e)
+		}
+	}
+	row := func(ref model.Ref, project string, op model.OpKind) conformance.FixtureChange {
+		return conformance.FixtureChange{Ref: ref, Kind: "bead", Op: op, Graph: &conformance.FixtureGraphSource{}, Body: testJSON(t, map[string]any{"type": "issue", "id": ref.ID, "project": project, "fields": map[string]any{"title": ref.ID, "status": "todo"}})}
+	}
+	seed(conformance.FixtureChange{Ref: src, Kind: "ontology", Op: model.OpCreate, Body: testJSON(t, ontology.Source{Base: base})}, row(task, "Former", model.OpCreate), row(gone, "Retired", model.OpCreate))
+	seed(row(task, "Current", model.OpPatch), conformance.FixtureChange{Ref: gone, Kind: "bead", Op: model.OpDelete, Graph: &conformance.FixtureGraphSource{}})
+	labels := map[string]any{"labels": []string{"urgent", "stable"}}
+	patch := model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: task, Fields: labels}}
+	commit, err := pipeline.New(source, l, pipeline.WithOntology(service.NewOntology(nil))).Apply(ctx, model.PrincipalRef{Kind: "user", ID: "fixture"}, model.ChangeSet{Ops: []model.Op{patch}}, model.WriteMeta{Method: "tx.apply", Project: "Current", IdempotencyKey: strings.Repeat("d", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	atRecord := func(store driver.Store, rev model.Revision) []byte {
+		t.Helper()
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &rev})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		rows, err := view.Get(ctx, []model.Ref{task})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("read real pipeline image: %v", err)
+		}
+		return rows[0].Body
+	}
+	legacy := atRecord(source, commit.Revision)
+	doc, err := pipeline.DecodeDocument(legacy)
+	if err != nil || !slices.Equal(doc.Labels, []string{"stable", "urgent"}) || string(testJSON(t, doc.Fields["labels"])) != `["stable","urgent"]` {
+		t.Fatalf("pipeline label mirrors missing: %s, %v", legacy, err)
+	}
+	if err := l.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base = ontology.DefaultDocument()
+	workflow := base.Workflows["issue"]
+	workflow.Transitions = nil
+	base.Workflows["issue"] = workflow
+	base.Types["team"] = ontology.Type{Name: "Team", Workflow: "issue"}
+	base.ScopeTypes = map[string]ontology.ScopeType{"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
+	base.EdgeKinds = map[string]ontology.EdgeKind{"attachment": {Properties: map[string]ontology.Field{"primary": {Type: "boolean", Required: true}}}}
+	one := 1
+	base.ScopeRelations = map[string]ontology.ScopeRelation{"assigned": {SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"group"}, EdgeKind: "attachment", Directed: true, Membership: ontology.ScopeMembership{Active: ontology.ScopeCardinality{Min: 1, Max: &maxMemberships}, Predicates: []ontology.ScopePredicate{{Property: "primary", Equals: true, Min: 1, Max: &one}}, Overlay: ontology.ScopeOverlay{Mode: "from_predicate", Property: "primary", Equals: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "current-owner", Key: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.primary": true}, Include: []string{"target_ref"}}}}}
+	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, ontology.Source{Base: base}), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now"}, "Retired": {ID: "scope-gone"}}}}
+	specPath := filepath.Join(dir, "spec.json")
+	if err := os.WriteFile(specPath, testJSON(t, spec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-sqlite-backup", input, "-spec", specPath, "-out", filepath.Join(dir, "trial")}
+	var stdout bytes.Buffer
+	if err := Run(ctx, args, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	var verified report
+	if err := json.Unmarshal(stdout.Bytes(), &verified); err != nil {
+		t.Fatal(err)
+	}
+	if verified.Scopes != 3 || verified.Memberships != 1 || verified.Commitment.Revision != 4 || verified.RetainedHistorySHA256 == "" {
+		t.Fatalf("unexpected receipt: %+v", verified)
+	}
+	if err := Run(ctx, args, io.Discard); err == nil {
+		t.Fatal("reused a prior shadow")
+	}
+	after, err := os.ReadFile(input)
+	if err != nil || !bytes.Equal(original, after) {
+		t.Fatalf("source backup changed: %v", err)
+	}
+	shadowPath := filepath.Join(dir, "trial", "shadow.sqlite")
+	shadow := openSQLite(t, shadowPath)
+	defer shadow.Close()
+	if !bytes.Equal(atRecord(shadow, commit.Revision), legacy) {
+		t.Fatal("migration changed the historical pipeline label image")
+	}
+	return shadowPath, verified, base
+}
+
+func TestShadowCommandPreservesOriginalAndReopensCertifiedMigration(t *testing.T) {
+	ctx := context.Background()
+	path, verified, _ := migratedShadow(t, 1)
+	task := model.Ref{ID: "task-1"}
+	shadow := openSQLite(t, path)
+	defer shadow.Close()
+	meta, err := shadow.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := shadow.Read(ctx, driver.View{At: &meta.Head, Incarnation: meta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	indexed := reader.(driver.EdgePropertyIndexReader)
+	matches, more, err := indexed.LookupEdgeProperty(ctx, driver.EdgePropertyQuery{OntologyDigest: verified.Commitment.Pins.OntologyDigest, Relation: "assigned", Kind: "attachment", Index: "current-owner", Source: &task, Limit: 2})
+	if err != nil || more || len(matches) != 1 || matches[0].Target.ID != "scope-now" {
+		t.Fatalf("certified current membership: %v more=%v err=%v", matches, more, err)
+	}
+}
+
+func TestPublicPlanApplyOnMigratedScopeMember(t *testing.T) {
+	ctx := context.Background()
+	path, _, base := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "post-migration-edit", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	task := model.Ref{ID: "task-1"}
+	scope := model.Ref{ID: "scope-now"}
+	read := func(ref model.Ref) driver.Record {
+		t.Helper()
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		rows, err := r.Get(ctx, []model.Ref{ref})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("read %v: %v, %v", ref, rows, err)
+		}
+		return rows[0]
+	}
+	oldScope := read(scope)
+	original := read(task)
+	admission := func(context.Context) (*workflow.ScopeSourceAdmission, error) { return nil, nil }
+	build := ontologyops.NewCoverageBuilder(store, admission)
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	edit, err := ontologyops.New(store, lease, ontologyops.Config{
+		Source:         service.StaticOntologySource(model.Ref{ID: "ontology/test"}),
+		ScopeAdmission: admission, ValidatingPre: ontologyops.NoValidatingPre(), Coverage: build,
+		ProtectedApplier: pipeline.New(store, lease, pipeline.WithProtectedCoverage(build)),
+		AuthorizeRead: func(_ context.Context, _ model.PrincipalRef, resource model.ResourceRef, project string) error {
+			if resource.Kind == "bead" && resource.Ref.ID == task.ID && project != "Current" {
+				t.Fatalf("authorized member in %q", project)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := base.Types["issue"]
+	issue.Fields["reviewed"] = ontology.Field{Type: "boolean", Default: true}
+	// Only the selected overlay supplies this field. Planning against the
+	// base would leave this row untouched.
+	doc := ontology.Document{Types: map[string]ontology.Type{"issue": issue}}
+	hash, err := pipeline.FieldHash("todo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect := []model.Precondition{{Ref: task, Field: "status", Hash: hash}}
+	plan, err := edit.Plan(ctx, by, ontologyops.PlanRequest{Project: "Current", Document: testJSON(t, doc), Expect: expect})
+	if err != nil || !plan.Changes.Ready {
+		t.Fatalf("plan %+v, %v", plan, err)
+	}
+	found := false
+	for _, row := range plan.Changes.Migration.Rows {
+		if row.Before.State.ID == task.ID {
+			found = true
+			if row.Before.State.Project != "Current" || row.Before.State.Status != "todo" || row.Before.State.Fields["title"] != task.ID || row.After.State.Fields["reviewed"] != true {
+				t.Fatalf("wrong member view %+v", row)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("plan omitted migrated member")
+	}
+	result, err := edit.Apply(ctx, by, ontologyops.ApplyRequest{PlanDigest: plan.PlanDigest, Expect: expect}, model.WriteMeta{IdempotencyKey: strings.Repeat("e", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := read(task)
+	if now.Revision != result.Commit.Revision || now.Revision == original.Revision {
+		t.Fatal("migration row not published at receipt revision")
+	}
+	var before, after map[string]json.RawMessage
+	if err := json.Unmarshal(original.Body, &before); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(now.Body, &after); err != nil {
+		t.Fatal(err)
+	}
+	for key, v := range before {
+		if key != "fields" && key != "revision" && !bytes.Equal(after[key], v) {
+			t.Fatalf("core or opaque member %s changed: %s -> %s", key, v, after[key])
+		}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(after["fields"], &fields); err != nil {
+		t.Fatal(err)
+	}
+	if before["labels"] != nil || after["labels"] != nil || string(fields["labels"]) != `["stable","urgent"]` {
+		t.Fatalf("candidate apply lost or duplicated the migrated labels: %s", now.Body)
+	}
+	if string(after["name"]) != `"task-1"` || string(after["status"]) != `"todo"` || string(after["revision"]) != now.Revision.String() || after["project"] != nil || fields["status"] != nil || fields["title"] != nil || string(fields["reviewed"]) != "true" {
+		t.Fatalf("stored migrated row: %s", now.Body)
+	}
+	if got := read(scope); got.Revision != oldScope.Revision || !bytes.Equal(got.Body, oldScope.Body) {
+		t.Fatal("unaffected scope was rewritten")
+	}
+	check, err := edit.Check(ctx, by, "Current")
+	if err != nil || !check.OK {
+		t.Fatalf("checking applied member: %+v, %v", check, err)
+	}
+}
+
+func TestPublicPlanRefusesReboundMemberAndApplyPreservesInstalledOverlay(t *testing.T) {
+	ctx := context.Background()
+	path, _, base := migratedShadow(t, 2)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "verify-overlay-rebind", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	ref := model.Ref{ID: "ontology/test"}
+	task := model.Ref{ID: "task-1"}
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	admission := func(context.Context) (*workflow.ScopeSourceAdmission, error) { return nil, nil }
+	build := ontologyops.NewCoverageBuilder(store, admission)
+	edit, err := ontologyops.New(store, lease, ontologyops.Config{
+		Source: service.StaticOntologySource(ref), ScopeAdmission: admission,
+		ValidatingPre: ontologyops.NoValidatingPre(), Coverage: build,
+		ProtectedApplier: pipeline.New(store, lease, pipeline.WithProtectedCoverage(build)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() (driver.Meta, []driver.Record) {
+		t.Helper()
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		rows, err := r.Get(ctx, []model.Ref{ref, task})
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("reading catalog and member: %v", err)
+		}
+		return meta, rows
+	}
+	current, records := read()
+	var originalSource driver.Record
+	for _, r := range records {
+		if r.Kind == "ontology" {
+			originalSource = r
+		}
+	}
+	// Prepare a valid public plan while the installation still has one scope.
+	// A second, conflicting scope is introduced before Apply.
+	relation := base.ScopeRelations["assigned"]
+	relation.Membership.Overlay = ontology.ScopeOverlay{Mode: ontology.ScopeOverlayAllAgree}
+	base.ScopeRelations["assigned"] = relation
+	held, err := edit.Plan(ctx, by, ontologyops.PlanRequest{Document: testJSON(t, base)})
+	if err != nil || !held.Changes.Ready || held.PlanDigest == "" {
+		t.Fatalf("safe selector edit: %+v, %v", held, err)
+	}
+	n, err := current.Head.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := scopemigration.Edge{
+		Kind: "attachment", Relation: "assigned", Source: scopemigration.NodeRef{ID: task.ID, Type: "issue"}, Target: scopemigration.NodeRef{ID: "scope-old", Type: "team"},
+		Properties: model.LinkProperties{"primary": json.RawMessage("false")}, Revision: n + 1,
+	}
+	seedCertifiedEdge(t, ctx, store, lease, current, originalSource, edge)
+	before, beforeRows := read()
+	// The candidate selects Former by flipping the predicate, although the
+	// installed rule still selects Current on precisely the same two edges.
+	relation.Membership.Overlay = ontology.ScopeOverlay{Mode: ontology.ScopeOverlayFromPredicate, Property: "primary", Equals: false}
+	one := 1
+	relation.Membership.Predicates = []ontology.ScopePredicate{{Property: "primary", Equals: false, Min: 1, Max: &one}}
+	base.ScopeRelations["assigned"] = relation
+	denied, err := edit.Plan(ctx, by, ontologyops.PlanRequest{Document: testJSON(t, base)})
+	var rpc *model.Error
+	if !errors.As(err, &rpc) || rpc.Data.Code != model.CodeUnsupported || !strings.Contains(rpc.Data.Hint, "would change a member") || denied.PlanDigest != "" {
+		t.Fatalf("rebound member obtained a plan %+v, error %+v", denied, rpc)
+	}
+	if _, err = edit.Apply(ctx, by, ontologyops.ApplyRequest{PlanDigest: held.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("a", 32)}); err == nil {
+		t.Fatal("published a previously valid selector after membership changed")
+	}
+	after, afterRows := read()
+	if after.Head != before.Head {
+		t.Fatalf("refusal advanced head %s to %s", before.Head, after.Head)
+	}
+	for i, row := range afterRows {
+		if row.Revision != beforeRows[i].Revision || !bytes.Equal(row.Body, beforeRows[i].Body) {
+			t.Fatal("refusal changed protected source or member bytes")
+		}
+		if row.Kind == "ontology" && !bytes.Equal(row.Body, originalSource.Body) {
+			t.Fatal("original selector disappeared")
+		}
+	}
+}
+
+// Stage one standalone membership using the ordinary physical anchor and the
+// same final-graph source descriptor used by complete protected publication.
+func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, lease driver.ActiveLease, meta driver.Meta, source driver.Record, edge scopemigration.Edge) {
+	t.Helper()
+	inv, err := store.(driver.CheckpointInventoryStore).ReadCheckpointInventory(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inv.Close()
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+	provider, err := workflow.ScanScopeCheckpoint(ctx, inv, head, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := ontology.DecodeSource(source.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, problems := doc.Candidate(source.Revision)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	members, targets, err := scopemigration.ReadPinnedOverlayBindings(ctx, store, inv, snapshot, provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := driver.Record{Ref: model.Ref{ID: "edge/alternate"}, Kind: "edge", Body: testJSON(t, edge), Revision: model.Natural64(edge.Revision)}
+	records := []driver.Record{physical}
+	if err := visitRecords(ctx, inv, func(row driver.Record) error {
+		if row.Kind == "bead" || row.Kind == "edge" {
+			records = append(records, row)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph, err := scopeprojection.CollectWithBindings(snapshot, records, provider, members, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projection *driver.EdgePropertySource
+	for i := range graph.Sources {
+		s := &graph.Sources[i]
+		if s.Namespace == "" && s.Anchor.ID == physical.Ref.ID {
+			projection = s
+			break
+		}
+	}
+	if projection == nil || projection.Source.ID != edge.Source.ID || len(projection.Links) != 1 {
+		t.Fatal("missing physical membership projection")
+	}
+	tx, err := store.Write(ctx, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	key := driver.LockKey{Kind: driver.LockRecord, Ref: &physical.Ref}
+	states, err := tx.Lock(ctx, driver.LockSet{{Key: key, Mode: driver.LockUpdate}, {Key: driver.GraphBlockingSentinelLock, Mode: driver.LockUpdate}})
+	if err != nil || len(states) != 2 || states[0].Present {
+		t.Fatalf("lock fresh edge: %v, %v", states, err)
+	}
+	at, err := tx.Head(ctx)
+	if err != nil || at != meta.Head {
+		t.Fatalf("unbound setup head: %v, %v", at, err)
+	}
+	if err := tx.Put(ctx, physical); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.(driver.EdgePropertyIndexWriter).StageEdgePropertySource(ctx, *projection); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := tx.Commit(ctx, driver.ChangesetHeader{
+		Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "system", ID: "scope-fixture"}, Time: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC),
+		LockKeys: []driver.LockKey{key, driver.GraphBlockingSentinelLock}, Changes: []model.ChangeRecord{{Ref: physical.Ref, Op: model.OpCreate, FromRevision: states[0].Revision}},
+	})
+	if err != nil || entry.Revision != physical.Revision {
+		t.Fatalf("commit indexed edge: revision %v, %v", entry.Revision, err)
+	}
+	r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &entry.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	// The fixture index admits only primary=true. The newly added false
+	// edge is stored but excluded, and coverage advances to this revision.
+	index := r.(driver.EdgePropertyIndexReader)
+	cert, err := index.EdgePropertyCoverage(ctx, snapshot.Digest())
+	if err != nil || cert.Revision != entry.Revision {
+		t.Fatalf("index coverage %+v, %v", cert, err)
+	}
+	ref := model.Ref{ID: edge.Source.ID}
+	matches, more, err := index.LookupEdgeProperty(ctx, driver.EdgePropertyQuery{OntologyDigest: snapshot.Digest(), Project: members[ref.ID], Relation: edge.Relation, Kind: edge.Kind, Index: "current-owner", Source: &ref, Limit: 2})
+	if err != nil || more || len(matches) != 1 || matches[0].Target.ID != "scope-now" {
+		t.Fatalf("index after alternate scope: %+v, more=%t, %v", matches, more, err)
+	}
+}

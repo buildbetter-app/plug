@@ -70,6 +70,8 @@ func Compile(base Document, overlays map[string]Document, plugins PluginCatalog)
 		mergeDefinitions(merged.Types, overlay.Types, func(v Type) bool { return v.Archived }, func(v Type) Type { v.Archived = true; return v }, path+".types", add)
 		mergeDefinitions(merged.EdgeKinds, overlay.EdgeKinds, func(v EdgeKind) bool { return v.Archived }, func(v EdgeKind) EdgeKind { v.Archived = true; return v }, path+".edge_kinds", add)
 		mergeDefinitions(merged.GateKinds, overlay.GateKinds, func(v GateKind) bool { return v.Archived }, func(v GateKind) GateKind { v.Archived = true; return v }, path+".gate_kinds", add)
+		mergeDefinitions(merged.ScopeTypes, overlay.ScopeTypes, func(v ScopeType) bool { return v.Archived }, func(v ScopeType) ScopeType { v.Archived = true; return v }, path+".scope_types", add)
+		mergeDefinitions(merged.ScopeRelations, overlay.ScopeRelations, func(v ScopeRelation) bool { return v.Archived }, func(v ScopeRelation) ScopeRelation { v.Archived = true; return v }, path+".scope_relations", add)
 		compiled.projects[project] = compileEffective(merged, plugins, path, add)
 	}
 	if len(problems) != 0 {
@@ -126,6 +128,12 @@ func cloneDocument(doc Document) (Document, error) {
 	if copy.GateKinds == nil {
 		copy.GateKinds = map[string]GateKind{}
 	}
+	if copy.ScopeTypes == nil {
+		copy.ScopeTypes = map[string]ScopeType{}
+	}
+	if copy.ScopeRelations == nil {
+		copy.ScopeRelations = map[string]ScopeRelation{}
+	}
 	return copy, err
 }
 
@@ -149,6 +157,7 @@ func mergeDefinitions[T any](base, overlay map[string]T, archived func(T) bool, 
 
 func compileEffective(doc Document, plugins PluginCatalog, prefix string, add func(string, string)) Effective {
 	e := Effective{document: doc, degraded: map[string]bool{}}
+	validateScopeDefinitions(doc, prefix, add)
 	for _, key := range keys(doc.GateKinds) {
 		gate := doc.GateKinds[key]
 		path := prefix + ".gate_kinds." + key
@@ -218,8 +227,12 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 			if index.Property == "" && len(index.Predicate) == 0 {
 				add(ip+".predicate", "edge property index requires a property or an equality predicate")
 			}
-			if len(index.Key) != 0 && (len(index.Key) != 1 || index.Key[0] != "source_ref") {
-				add(ip+".key", "edge property index returns source_ref keys")
+			endpoint := "source_ref"
+			if len(index.Key) == 1 {
+				endpoint = index.Key[0]
+			}
+			if len(index.Key) > 1 || (endpoint != "source_ref" && endpoint != "target_ref") {
+				add(ip+".key", "edge property index key must be one endpoint")
 			}
 			for predicatePath, value := range index.Predicate {
 				if property, ok := edgePropertyName(predicatePath); ok {
@@ -237,8 +250,8 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 					add(ip+".predicate."+predicatePath, "predicate must select a property")
 				}
 			}
-			if len(index.Include) != 0 {
-				add(ip+".include", "covering edge index columns require a certified index")
+			if len(index.Include) > 1 || len(index.Include) == 1 && (index.Include[0] == endpoint || index.Include[0] != "source_ref" && index.Include[0] != "target_ref") {
+				add(ip+".include", "edge property index can include the opposite endpoint")
 			}
 			if index.Property != "" {
 				if _, ok := edge.Properties[index.Property]; !ok {

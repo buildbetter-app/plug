@@ -2358,3 +2358,58 @@ func TestMarkedReadyRefusesLegacyWorkflowContinuations(t *testing.T) {
 		}
 	}
 }
+
+func TestRetainedReadyGraphChecksSourceRevisionsAndIncarnation(t *testing.T) {
+	view := AsOf{Incarnation: "bench-a", Revision: model.Natural64(8)}
+	a := readySourceVersion{id: "ontology/a", revision: model.Natural64(2)}
+	b := readySourceVersion{id: "ontology/b", revision: model.Natural64(3)}
+	cache := retainedReadyGraph{asOf: view, sources: map[string]readySourceVersion{"a": a, "b": b}}
+	current := map[string]readySourceVersion{"a": a, "b": b}
+	var refused bool
+	check := func(view AsOf) bool {
+		rules := &readyRules{sources: map[string]readySourceVersion{}}
+		rules.ontology = NewOntology(func(project string) ontology.Effective {
+			rules.sources[project] = current[project]
+			if refused {
+				rules.err = driver.ErrCheckpointConflict
+			}
+			return ontology.Effective{}
+		})
+		return cache.matches(rules, view)
+	}
+	if !check(view) {
+		t.Fatal("unchanged view was refused")
+	}
+	for _, other := range []AsOf{{Incarnation: view.Incarnation, Revision: model.Natural64(9)}, {Incarnation: "other", Revision: view.Revision}} {
+		if check(other) {
+			t.Fatal("reused graph across a different view")
+		}
+	}
+	current["b"] = readySourceVersion{id: "ontology/other", revision: b.revision}
+	if check(view) {
+		t.Fatal("reused graph across protected sources")
+	}
+	current["b"] = readySourceVersion{id: b.id, revision: a.revision}
+	if check(view) {
+		t.Fatal("reused graph across protected source revisions")
+	}
+	current["b"] = b
+	refused = true
+	if check(view) {
+		t.Fatal("reused graph after a provider coverage refusal")
+	}
+}
+
+func TestGuardedReadyBeadDetachesNestedFieldsAndLinkMetadata(t *testing.T) {
+	row := storedBead{doc: pipeline.Document{ID: "x", Type: "issue", Fields: map[string]any{"status": "todo", "nested": []any{map[string]any{"value": "original"}}}, Links: []pipeline.Link{{Kind: "blocks", To: model.Ref{ID: "target"}, Metadata: &model.LinkMetadata{NativeExtensions: map[string]string{"original": "value"}}}}}}
+	bead, err := readyBeadValue(row, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bead.Fields["nested"].([]any)[0].(map[string]any)["value"] = "changed"
+	bead.Links[0].Metadata.NativeExtensions["original"] = "changed"
+	again, err := readyBeadValue(row, true)
+	if err != nil || again.Fields["nested"].([]any)[0].(map[string]any)["value"] != "original" || again.Links[0].Metadata.NativeExtensions["original"] != "value" {
+		t.Fatalf("independent guarded reader saw a changed value: %+v %v", again, err)
+	}
+}

@@ -46,7 +46,9 @@ type transaction struct {
 	commitEntered     *bool
 
 	checkpointGuards          map[string]uint64
+	checkpointInventory       map[string]uint64
 	checkpointWrites          map[string]driver.Checkpoint
+	propertyStage             sourceindex.PropertyStage
 	sourceOverlay             sourceindex.Overlay
 	sourceCoverage            sourceindex.CoveragePair
 	sourceCoverageHead        model.Revision

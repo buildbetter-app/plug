@@ -11,6 +11,7 @@ go_library(
         "native.go",
         "ordinary_delete.go",
         "scheduling.go",
+        "scope_inventory.go",
         "source_comments.go",
         "source_graph.go",
         "source_projection.go",
@@ -25,7 +26,7 @@ go_library(
 
 go_test(
     name = "workflow_test",
-    srcs = ["source_accounting_test.go", "source_reverse_size_test.go", "workflow_test.go"],
+    srcs = ["scope_inventory_test.go", "source_accounting_test.go", "source_reverse_size_test.go", "workflow_test.go"],
     embed = [":workflow"],
     deps = ["//internal/core/dumpformat", "//internal/core/model", "//internal/storage/driver", "//pluginapi"],
 )

@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -103,6 +104,7 @@ func (s *Service) reader(ctx context.Context, by model.PrincipalRef, at *model.R
 }
 
 type source struct {
+	rebuild  bool
 	document service.OntologySource
 	compiled ontology.Snapshot
 	problems []Problem
@@ -114,6 +116,9 @@ func sameRef(a, b model.Ref) bool {
 }
 
 func (s *Service) source(ctx context.Context, by model.PrincipalRef, r driver.Reader, project string) (source, error) {
+	return s.readSource(ctx, by, r, project, "")
+}
+func (s *Service) readSource(ctx context.Context, by model.PrincipalRef, r driver.Reader, project string, rebuildStore driver.StoreID) (source, error) {
 	ref, err := s.cfg.Source(project)
 	if err != nil {
 		return source{}, err
@@ -139,8 +144,18 @@ func (s *Service) source(ctx context.Context, by model.PrincipalRef, r driver.Re
 	if err != nil {
 		return source{}, failure("invalid_params", "protected ontology source cannot be decoded")
 	}
-	compiled, problems := doc.Compile(rows[0].Revision)
-	out := source{document: doc, compiled: compiled, problems: []Problem{}, guard: SourceGuard{Ref: ref, Revision: rows[0].Revision, BodyHash: bytesDigest(rows[0].Body), Digest: compiled.Digest()}}
+	compiled, problems := service.CompileStoredOntology(ctx, r, rows[0], doc)
+	// An independently maintained property index may cover a newer head
+	// while the authenticated closure still covers only its publication.
+	rebuild := s.cfg.Coverage != nil && rebuildStore != "" && len(problems) == 0 &&
+		compiled.RequiresScopeCoverage() && !scopecoverage.ClosureCovers(r.Snapshot(), rows[0].Revision)
+	if len(problems) != 0 && s.cfg.Coverage != nil && rebuildStore != "" && (doc.CoverageRevision == nil || *doc.CoverageRevision == rows[0].Revision) {
+		candidate, issues := doc.Candidate(rows[0].Revision)
+		if len(issues) == 0 && candidate.RequiresStorageCoverage() && scopecoverage.VerifyForRebuild(ctx, r, rebuildStore, rows[0], candidate) == nil {
+			compiled, problems, rebuild = candidate, nil, true
+		}
+	}
+	out := source{rebuild: rebuild, document: doc, compiled: compiled, problems: []Problem{}, guard: SourceGuard{Ref: ref, Revision: rows[0].Revision, BodyHash: bytesDigest(rows[0].Body), Digest: compiled.Digest()}}
 	for _, p := range problems {
 		out.problems = append(out.problems, Problem{Path: p.Path, Code: string(p.Code), Message: p.Message})
 	}

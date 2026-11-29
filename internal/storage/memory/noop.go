@@ -43,7 +43,7 @@ func (t *transaction) CommitNoop(ctx context.Context, header driver.ChangesetHea
 	if header.Events != nil {
 		return model.Commit{}, fmt.Errorf("memory: no-op commit cannot contain an event plan")
 	}
-	if len(header.Changes) != 0 || len(t.records) != 0 || len(t.blobs) != 0 || len(t.derived) != 0 || len(t.bumps) != 0 {
+	if t.propertyStage.Build != nil || len(t.propertyStage.Sources) != 0 || len(header.Changes) != 0 || len(t.records) != 0 || len(t.blobs) != 0 || len(t.derived) != 0 || len(t.bumps) != 0 {
 		return model.Commit{}, fmt.Errorf("memory: no-op commit cannot contain staged mutations")
 	}
 	id := normalizedScope(principal, header.AgentLabel, header.Method, header.IdempotencyKey)

@@ -15,40 +15,18 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
-type leaseOverlay struct {
-	Principal     model.PrincipalRef `json:"principal"`
-	Agent         string             `json:"agent,omitempty"`
-	ExpiresAt     time.Time          `json:"expiresAt"`
-	TtlMs         model.Natural      `json:"ttlMs"`
-	Epoch         model.Natural      `json:"epoch"`
-	LastHeartbeat time.Time          `json:"lastHeartbeat"`
-}
-
-type heartbeatReceipt struct {
-	ID             string    `json:"id"`
-	RequestHash    string    `json:"requestHash"`
-	LeaseExpiresAt time.Time `json:"leaseExpiresAt"`
-	// State makes receipt publication a durable two-phase operation. A
-	// reserved receipt owns the idempotency key while its overlay is being
-	// published; only the published state may be returned as a replay.
-	// An empty state is the pre-reservation format and remains final for
-	// receipts written by an earlier host.
-	State string `json:"state,omitempty"`
-	// The exact overlay and durable claim boundary are reserved with the
-	// response, so a retry after a crash cannot pick a new heartbeat time or
-	// apply an old reservation to a later claim.
-	Overlay        *leaseOverlay `json:"overlay,omitempty"`
-	ClaimExpiresAt time.Time     `json:"claimExpiresAt,omitempty"`
-}
+type leaseOverlay = checkpointmeta.LeaseOverlay
+type heartbeatReceipt = checkpointmeta.HeartbeatReceipt
 
 const (
-	heartbeatReceiptReserved  = "reserved"
-	heartbeatReceiptPublished = "published"
+	heartbeatReceiptReserved  = checkpointmeta.HeartbeatReserved
+	heartbeatReceiptPublished = checkpointmeta.HeartbeatPublished
 )
 
 func leaseCheckpointKey(id string) string {
@@ -84,17 +62,7 @@ func cloneLease(value *ClaimLease) *ClaimLease {
 }
 
 func decodeLeaseOverlay(payload []byte) (leaseOverlay, bool, error) {
-	if len(payload) == 0 {
-		return leaseOverlay{}, false, nil
-	}
-	var value leaseOverlay
-	if err := json.Unmarshal(payload, &value); err != nil {
-		return leaseOverlay{}, false, fmt.Errorf("invalid lease overlay: %w", err)
-	}
-	if value.ExpiresAt.IsZero() || value.LastHeartbeat.IsZero() || value.TtlMs == "" || value.Epoch == "" {
-		return leaseOverlay{}, false, errors.New("invalid lease overlay fields")
-	}
-	return value, true, nil
+	return checkpointmeta.DecodeLeaseOverlay(payload)
 }
 
 func loadLeaseOverlay(ctx context.Context, store driver.CheckpointStore, id string) (leaseOverlay, uint64, bool, error) {
@@ -520,4 +488,17 @@ func (w *Writer) Heartbeat(ctx context.Context, by model.PrincipalRef, ref model
 		}
 	}
 	return port.HeartbeatOutcome{}, failure("busy", "heartbeat response changed concurrently")
+}
+
+// ValidateMetadataCheckpoint admits lease, heartbeat and post metadata.
+func ValidateMetadataCheckpoint(key string, cp driver.Checkpoint) error {
+	contract := checkpointmeta.CoreOwners()
+	owner, ok := contract.Owner(key)
+	if !ok || owner == checkpointmeta.Events || cp.Generation == 0 {
+		return driver.ErrUnsupported
+	}
+	if err := owner.Validate(key, cp.Payload); err != nil {
+		return fmt.Errorf("%w: %v", driver.ErrUnsupported, err)
+	}
+	return nil
 }

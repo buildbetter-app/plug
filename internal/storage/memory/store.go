@@ -55,9 +55,10 @@ type state struct {
 	replays          map[scope]replay
 	allocators       map[string]driver.OfflineAllocator
 	parentCounters   map[string]driver.ParentCounter
-	childIDs         *childIDNode     // persistent numeric-identity catalog; bodies remain in records
-	childIDHistory   *childIDNode     // historical identity catalog, visibility from version headers
-	hierarchy        *hierarchyIndex  // immutable; nil/empty roots never certify coverage
+	childIDs         *childIDNode    // persistent numeric-identity catalog; bodies remain in records
+	childIDHistory   *childIDNode    // historical identity catalog, visibility from version headers
+	hierarchy        *hierarchyIndex // immutable; nil/empty roots never certify coverage
+	propertyRoots    []*propertyRoot
 	sourceLinks      *sourceLinkIndex // separate complete outgoing-link coverage
 }
 
@@ -224,7 +225,14 @@ func (s *Store) Read(ctx context.Context, view driver.View) (driver.Reader, erro
 	if err := s.check(ctx); err != nil {
 		return nil, err
 	}
-	return newReader(s.state, view, s.now)
+	r, err := newReader(s.state, view, s.now)
+	if err != nil {
+		return nil, err
+	}
+	if len(s.state.propertyRoots) > 0 {
+		r.propertyCheckpoints = maps.Clone(s.checkpoints)
+	}
+	return r, nil
 }
 
 func (s *Store) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {

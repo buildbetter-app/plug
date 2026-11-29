@@ -13,6 +13,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 type heldLock struct {
@@ -42,8 +43,10 @@ type transaction struct {
 	allocators                          map[string]driver.OfflineAllocator
 	parentCounters                      map[string]driver.ParentCounter
 	allocated                           map[string]bool
+	checkpointInventory                 map[string]uint64
 	checkpointGuards                    map[string]uint64
 	checkpointWrites                    map[string]driver.Checkpoint
+	propertyStage                       sourceindex.PropertyStage
 	sourceDeclarations                  map[string]sourceDeclaration
 	stagedParents                       map[string][]string
 	stagedIncoming                      map[sourceLinkBucket][]string
@@ -127,6 +130,7 @@ func (t *transaction) finish() {
 	t.allocators = nil
 	t.parentCounters = nil
 	t.allocated = nil
+	t.propertyStage = sourceindex.PropertyStage{}
 	t.sourceDeclarations = nil
 	t.stagedParents = nil
 	t.stagedIncoming = nil
@@ -640,6 +644,9 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 		next.meta = *t.restore
 	}
 	if err := t.publishSourceIndexes(next); err != nil {
+		return model.Changeset{}, err
+	}
+	if err := t.publishProperties(ctx, next); err != nil {
 		return model.Changeset{}, err
 	}
 	next.log = append(append([]model.Changeset(nil), next.log...), entry)

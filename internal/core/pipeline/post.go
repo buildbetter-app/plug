@@ -2,12 +2,11 @@ package pipeline
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -16,21 +15,10 @@ import (
 // Only metadata is retained; images remain in canonical graph history. This
 // is distinct from an event dispatcher's per-event delivery checkpoint. A
 // failure never advances that checkpoint or claims native crash redelivery.
-type PostDeadLetter struct {
-	Incarnation string         `json:"incarnation"`
-	Revision    model.Revision `json:"revision"`
-	Binding     string         `json:"binding"`
-	FailedAt    time.Time      `json:"failedAt"`
-	Reason      string         `json:"reason"`
-}
+type PostDeadLetter = checkpointmeta.PostDeadLetter
 
-// PostDeadLetterKey is deterministic and bounds the storage key even when a
-// configured binding ID is long. Each committed invocation has its own entry,
-// so concurrent failures and later successes cannot overwrite earlier ones.
 func PostDeadLetterKey(incarnation string, revision model.Revision, binding string) string {
-	data, _ := json.Marshal([]string{incarnation, revision.String(), binding})
-	digest := sha256.Sum256(data)
-	return "post-dead-letter:" + hex.EncodeToString(digest[:])
+	return checkpointmeta.PostDeadLetterKey(incarnation, revision, binding)
 }
 
 func (w *Writer) deadLetterPost(ctx context.Context, incarnation string, revision model.Revision, binding string) error {

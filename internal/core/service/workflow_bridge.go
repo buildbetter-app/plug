@@ -121,7 +121,7 @@ func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project str
 			return empty, failure("unsupported", "workflow ontology source is unavailable")
 		}
 	} else {
-		snapshot, err := s.compiledOntology(at.Incarnation, row)
+		snapshot, err := s.compiledOntology(ctx, reader, row)
 		if err != nil {
 			return empty, err
 		}

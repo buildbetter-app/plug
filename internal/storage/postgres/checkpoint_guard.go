@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"sort"
 
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 // Both checkpoint publication and guarded graph Commit take this same key
@@ -63,7 +65,32 @@ func (t *transaction) checkCheckpointGuards(ctx context.Context) error {
 			return driver.ErrCheckpointConflict
 		}
 	}
+	if t.checkpointInventory != nil {
+		return sourceindex.Postgres.FencePropertyInventory(ctx, t.sql, t.checkpointInventory)
+	}
 	return nil
 }
 
+func (t *transaction) ExpectCheckpointInventory(ctx context.Context, generations map[string]uint64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if generations == nil || len(generations) > driver.SourcePlaneMaxListEntries {
+		return driver.ErrUnsupported
+	}
+	for key := range generations {
+		if _, err := checkpointKey(key); err != nil {
+			return err
+		}
+	}
+	if t.checkpointInventory != nil && !maps.Equal(t.checkpointInventory, generations) {
+		return driver.ErrCheckpointConflict
+	}
+	t.checkpointInventory = maps.Clone(generations)
+	return nil
+}
+
+var _ driver.CheckpointInventoryGuardTx = (*transaction)(nil)
 var _ driver.CheckpointGuardTx = (*transaction)(nil)

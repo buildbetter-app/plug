@@ -866,11 +866,14 @@ func assertB09SQLReopen(t *testing.T, before, after *b09SQLCensus) {
 	}
 }
 
-// The primary-key census is explicit for every table in the two driver schemas.
+// The schema census names the primary key for each keyed table. Facts are a
+// multiset and are compared directly from the sorted physical census.
 // Unknown tables are a source/schema change, not permission to omit their rows.
 var b09SQLPrimary = map[string][]string{
 	"meta": {"singleton"}, "active_lease": {"singleton"}, "lease": {"singleton"}, "locks": {"key"}, "objects": {"key"}, "records": {"key"}, "versions": {"key", "rev"}, "key_history": {"key", "rev"}, "states": {"key", "revision"}, "blobs": {"hash"}, "changesets": {"rev"}, "replays": {"scope"}, "receipts": {"scope"}, "checkpoints": {"key"}, "core_sessions": {"id"}, "allocator_states": {"prefix"},
 	"hierarchy_index_coverage": {"incarnation", "branch"}, "hierarchy_source_current": {"incarnation", "branch", "child_key"}, "hierarchy_source_history": {"incarnation", "branch", "child_key", "start_revision"}, "graph_link_index_coverage": {"incarnation", "branch"}, "graph_link_source_current": {"incarnation", "branch", "source_key"}, "graph_link_current": {"incarnation", "branch", "source_key", "link_kind", "target_key"}, "graph_link_source_history": {"incarnation", "branch", "source_key", "start_revision"}, "graph_link_history": {"incarnation", "branch", "source_key", "start_revision", "link_kind", "target_key"},
+	"edge_property_epochs": {"incarnation", "generation"}, "edge_property_endpoints": {"incarnation", "generation", "anchor_key"},
+	"edge_property_facts": nil,
 }
 
 func b09SQLRows(t *testing.T, engine, name string, table b09SQLTable) map[string]string {
@@ -993,6 +996,11 @@ func (r *b09ReplayTarget) assertSQLMutation(before, after b09ReplayStage, id, op
 			t.Fatalf("lost physical table %s", name)
 		}
 		b09Equal(t, "physical SQL schema "+name, old.Columns, next.Columns)
+		if name == "edge_property_facts" {
+			// The collector sorts the complete rows and retains duplicates.
+			b09Equal(t, "conserve all edge property facts", old.Rows, next.Rows)
+			continue
+		}
 		a, b := b09SQLRows(t, r.engine, name, old), b09SQLRows(t, r.engine, name, next)
 		added, updated, removed := []string{}, []string{}, []string{}
 		for key, row := range a {

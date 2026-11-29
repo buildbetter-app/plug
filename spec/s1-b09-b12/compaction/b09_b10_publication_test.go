@@ -139,7 +139,7 @@ func TestB09B10CompactionPublicationVisibilityRefusalAndReplay(t *testing.T) {
 			if allocator.Mode != driver.AllocatorHash || allocator.MaxHashLength != 10 || allocator.Children[parent["id"].(string)] != 2 {
 				t.Fatalf("fixture omitted live hash policy/direct-child state: %+v", allocator)
 			}
-			sqlBefore := b09B10SQLImage(t, f)
+			sqlBefore := compactionSQLImage(t, f)
 			fault := &b09B10PublicationStore{Store: f.store, refuse: true}
 			fault.beforeCommit = func(tx driver.WriteTx, header driver.ChangesetHeader) {
 				staged, err := tx.Get(ctx, []model.Ref{decodedRef(t, children[0])})
@@ -158,7 +158,7 @@ func TestB09B10CompactionPublicationVisibilityRefusalAndReplay(t *testing.T) {
 				}
 				b09B10Equal(t, "fresh reader during staged compaction", before, b09B10FreshImage(t, f, key, predicates))
 				b09B10Equal(t, "pinned reader during staged compaction", before, b09B10ReadImage(t, pinned, meta.HistoryFloor, key, predicates))
-				b09B10Equal(t, "independent SQL during staged compaction", sqlBefore, b09B10SQLImage(t, f))
+				b09B10Equal(t, "independent SQL during staged compaction", sqlBefore, compactionSQLImage(t, f))
 			}
 			f.store = fault
 			f.bind()
@@ -170,7 +170,7 @@ func TestB09B10CompactionPublicationVisibilityRefusalAndReplay(t *testing.T) {
 			f.assertNoReceipt("admin.compact", key)
 			b09B10Equal(t, "determinate refusal", before, b09B10FreshImage(t, f, key, predicates))
 			b09B10Equal(t, "pinned reader after determinate refusal", before, b09B10ReadImage(t, pinned, meta.HistoryFloor, key, predicates))
-			b09B10Equal(t, "SQL refusal", sqlBefore, b09B10SQLImage(t, f))
+			b09B10Equal(t, "SQL refusal", sqlBefore, compactionSQLImage(t, f))
 
 			// The identical failed key remains retryable. Only a real publication
 			// is followed by an uncertain acknowledgment; Writer must resolve it.
@@ -302,7 +302,7 @@ func TestB09B10CompactionPublicationVisibilityRefusalAndReplay(t *testing.T) {
 			if err := pinned.Close(); err != nil {
 				t.Fatal(err)
 			}
-			sqlAfter := b09B10SQLImage(t, f)
+			sqlAfter := compactionSQLImage(t, f)
 
 			// Remove the provider before reopen/replay. Selection now points at
 			// child .2; the old key must reconstruct child .1 from durable history.
@@ -315,7 +315,7 @@ func TestB09B10CompactionPublicationVisibilityRefusalAndReplay(t *testing.T) {
 				f.bind()
 			}
 			b09B10Equal(t, "reopened publication", after, b09B10FreshImage(t, f, key, predicates))
-			b09B10Equal(t, "reopened SQL publication", sqlAfter, b09B10SQLImage(t, f))
+			b09B10Equal(t, "reopened SQL publication", sqlAfter, compactionSQLImage(t, f))
 			replay := f.call("admin.compact", key, map[string]any{}, "")
 			assertReplayed(t, f)
 			b09B10Equal(t, "replayed public response", commit, replay)
@@ -324,7 +324,7 @@ func TestB09B10CompactionPublicationVisibilityRefusalAndReplay(t *testing.T) {
 				t.Fatal("replay or changed-key refusal regenerated or republished compaction")
 			}
 			b09B10Equal(t, "replay and changed-request conservation", after, b09B10FreshImage(t, f, key, predicates))
-			b09B10Equal(t, "SQL replay and changed-request conservation", sqlAfter, b09B10SQLImage(t, f))
+			b09B10Equal(t, "SQL replay and changed-request conservation", sqlAfter, compactionSQLImage(t, f))
 			t.Logf("engine=%s; late refusal=1; real publication=1; provider calls=2; lost acknowledgment resolved by receipt; SQL reopen=%t", engine, engine != "memory")
 		})
 	}

@@ -34,6 +34,7 @@ type Service struct {
 	workflowOntologySource       OntologySourceLocator
 	workflowPermissionConfigured bool
 	ontologySourceCache          atomic.Pointer[compiledOntologySnapshot]
+	guardedReadyCache            atomic.Pointer[retainedReadyGraph]
 	rollbackWindow               bool
 	reverseConverter             *reverseconverter.Converter
 	source                       atomic.Pointer[sourceWorkflow]

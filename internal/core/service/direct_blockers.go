@@ -450,12 +450,12 @@ func readOntologySource(ctx context.Context, reader ontologyRecordReader, locate
 	return readOntologyRecord(ctx, reader, ref)
 }
 
-func compileOntologyRecord(row *driver.Record) (ontology.Snapshot, error) {
+func compileOntologyRecord(ctx context.Context, reader ontologyRecordReader, row *driver.Record) (ontology.Snapshot, error) {
 	source, err := DecodeOntologySource(row.Body)
 	if err != nil {
 		return ontology.Snapshot{}, failure("invalid_params", "unsupported protected ontology source")
 	}
-	snapshot, problems := source.Compile(row.Revision)
+	snapshot, problems := CompileStoredOntology(ctx, reader, *row, source)
 	if len(problems) != 0 {
 		return ontology.Snapshot{}, failure("invalid_params", "protected ontology source does not compile")
 	}

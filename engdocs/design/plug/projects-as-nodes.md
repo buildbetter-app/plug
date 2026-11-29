@@ -682,6 +682,22 @@ that spans `R` uses the old decoder before that boundary and the edge decoder
 after it. A replay beginning after `R` never calls the legacy string a
 membership source.
 
+The publisher records a digest of the complete cutover commitment in the
+migration changeset at `R`. Cold readers verify the marker bytes against that
+receipt and verify the mapping, archived ontology and membership edges at
+`R`. Native restore must preserve these records, the migration changeset and
+a history floor of at most `R - 1`, the cursor used to read the receipt.
+Bindings fail with a truncated-history error once the floor reaches `R`.
+Any future compactor that advances beyond this point must first publish a
+separately authenticated successor snapshot and teach readers to verify it.
+
+The provider inventory sealed at cutover supports historical reads at `R`.
+Later reads pair the requested graph revision with an authenticated inventory
+from the same graph and checkpoint observation. A checkpoint-only mutation
+therefore permits recertification at the same graph head with the new provider
+generation. A historical revision without its matching retained checkpoint
+cannot certify provider membership.
+
 This dual decoder keeps byte-identical historical replay. A requirement to
 remove the field from every retained historical byte would instead require a
 new incarnation and a rebuilt revision stream. That is a separate offline
@@ -692,6 +708,38 @@ scan, node/edge creation, index build, commit, reopen, replay, and readback
 wall times, along with exact source and output hashes. The 740 MB size and
 reported revision count are not a downtime estimate. The coordinator owns the
 rehearsal. Nikhil’s go through the coordinator is required for a live switch.
+
+### Running the slice 3 shadow rehearsal
+
+Build the `//tools/rehearsal/cmd/scope-rehearsal` binary. Pass an existing
+SQLite backup, the migration specification, and a new output directory.
+
+```sh
+scope-rehearsal -sqlite-backup scratch/received.db -spec scratch/migration.json -out scratch/trial-01
+```
+
+The JSON specification has three members. `ontologyId` identifies the installed
+protected source. `candidate` contains the proposed ontology document.
+`membership` supplies the timestamp, principal, relation, edge kind, source
+types, target type, optional edge properties, and the target ID for each exact
+legacy name. An explicit `assignments` map can place an eligible item that
+has no legacy assignment.
+
+The command opens the input read-only and uses Python’s SQLite backup API to
+create `shadow.sqlite`. It commits to that copy, closes it, then reopens it
+and checks the retained changesets and versions, membership map, checkpoint
+lineage and index roots. A successful run writes `plan.json` and `report.json`
+in the output directory. The report counts scopes and memberships and gives
+timings for copying, scanning, planning, indexing, committing and cold
+verification. A retry takes a new output directory.
+
+The shadow has no server configuration. Slice 6 must qualify normal node
+writes against the migrated envelope, including typed labels and scope
+membership, before slice 9 can serve it. The slice 3 benchmark exercises the
+guarded Ready reader and certified membership indexes on 2,048 issues.
+Slice 6 must measure membership-first public scope queries at 100,000 items
+on both SQLite and PostgreSQL. Slice 9 requires page p95 below 50 ms with
+either a cold or warm service and grouped-count p95 below 250 ms.
 
 ## Default-specific shortcut audit
 

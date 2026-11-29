@@ -5,20 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologymigration"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	serverevents "github.com/buildbetter-app/plugs/internal/server/events"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
+	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
@@ -884,4 +889,529 @@ func TestCrossOverlayDiagnosticsAndHistoricalPathsRequireCurrentAccess(t *testin
 			t.Fatalf("authorized actual source history = %+v, %v", history, err)
 		}
 	})
+}
+
+func TestCertifiedRelationPublicationAndPinnedReadback(t *testing.T) {
+	ctx := context.Background()
+	for _, race := range []bool{false, true} {
+		t.Run(fmt.Sprintf("phantom=%t", race), func(t *testing.T) {
+			f := newFixture(t)
+			build := NewCoverageBuilder(f.store, func(context.Context) (*workflowplugin.ScopeSourceAdmission, error) { return nil, nil })
+			f.svc.cfg.Coverage = build
+			writerBuild := build
+			if race {
+				writerBuild = func(ctx context.Context, req pipeline.ProtectedApplyRequest) (*scopecoverage.Publication, error) {
+					p, err := build(ctx, req)
+					if err != nil {
+						return nil, err
+					}
+					if _, err = f.store.SaveCheckpoint(ctx, f.lease, "plugin/late/default/durable", 0, []byte("{}")); err != nil {
+						return nil, err
+					}
+					return p, nil
+				}
+			}
+			f.svc.cfg.ProtectedApplier = pipeline.New(f.store, f.lease, pipeline.WithProtectedCoverage(writerBuild))
+			doc := f.base
+			doc.EdgeKinds = map[string]ontology.EdgeKind{"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean"}}, Indexes: []ontology.EdgePropertyIndex{{Name: "verification", Property: "verified"}}}}
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := f.svc.Plan(ctx, caller, PlanRequest{Document: raw})
+			if err != nil || !plan.Changes.Ready || len(plan.Changes.CoverageDigest) != 64 {
+				t.Fatalf("certified plan = %+v, %v", plan, err)
+			}
+			before, err := f.store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta := model.WriteMeta{IdempotencyKey: strings.Repeat("b", 32)}
+			outcome, applyErr := f.svc.Apply(ctx, caller, ApplyRequest{PlanDigest: plan.PlanDigest}, meta)
+			after, err := f.store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := f.store.Read(ctx, driver.View{Incarnation: after.Incarnation, At: &after.Head})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			rows, err := r.Get(ctx, []model.Ref{f.ref})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("read source: %v, %v", rows, err)
+			}
+			if race {
+				publications, err := r.DerivedRows(ctx, driver.DerivedOntology, "coverage/")
+				if err != nil || len(publications) != 0 || applyErr == nil || before.Head != after.Head || rows[0].Revision != before.Head {
+					t.Fatalf("namespace phantom published a partial plan: head=%v, %v, rows=%v, err=%v", after.Head, applyErr, publications, err)
+				}
+				return
+			}
+			if applyErr != nil || outcome.Commit.Revision != after.Head || before.Head == after.Head {
+				t.Fatalf("certified apply: %+v, %v", outcome, applyErr)
+			}
+			source, err := service.DecodeOntologySource(rows[0].Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, issues := source.Compile(rows[0].Revision); len(issues) == 0 {
+				t.Fatal("body-only source admitted unverified declarations")
+			}
+			installed, issues := service.CompileStoredOntology(ctx, r, rows[0], source)
+			if len(issues) != 0 {
+				t.Fatal(issues)
+			}
+			image, err := scopecoverage.ReadClosure(ctx, r, rows[0], installed, "")
+			if err != nil || image.Binding.Revision != after.Head {
+				t.Fatalf("closure readback: %+v, %v", image, err)
+			}
+			replay, err := f.svc.Apply(ctx, caller, ApplyRequest{PlanDigest: plan.PlanDigest}, meta)
+			if err != nil || !replay.Replayed || replay.Commit.Revision != outcome.Commit.Revision {
+				t.Fatalf("certified replay: %+v, %v", replay, err)
+			}
+		})
+	}
+}
+
+// Supply one inconsistent derived row through a detached read adapter. The
+// protected source and property certificate remain the genuine SQLite data.
+type damagedClosureReader struct{ driver.Reader }
+
+func (r damagedClosureReader) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	return r.Reader.(driver.EdgePropertyIndexReader).EdgePropertyCoverage(ctx, digest)
+}
+func (r damagedClosureReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	states, err := r.Reader.Observe(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i := range states {
+		if states[i].Derived != nil && strings.Contains(states[i].Derived.Key, "/closure/") {
+			row := states[i].Derived.Clone()
+			row.Value = []byte("{}")
+			states[i].Derived = &row
+		}
+	}
+	return states, nil
+}
+func TestCertifiedScopeSourceReopensAndRejectsDamagedImage(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "scope.db")
+	open := func() driver.Store {
+		store, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	store := open()
+	lease, err := store.Lease(ctx, "scope-reopen", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := model.Ref{ID: "ontology/test"}
+	doc := ontology.DefaultDocument()
+	_, err = conformance.Seed(ctx, store, lease, driver.ChangesetHeader{Time: time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC), Principal: caller}, []conformance.FixtureChange{{Ref: ref, Kind: "ontology", Op: model.OpCreate, Body: marshalSource(t, service.OntologySource{Base: doc})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := NewCoverageBuilder(store, func(context.Context) (*workflowplugin.ScopeSourceAdmission, error) { return nil, nil })
+	writer := pipeline.New(store, lease, pipeline.WithProtectedCoverage(builder))
+	svc, err := New(store, lease, Config{Source: service.StaticOntologySource(ref), ValidatingPre: NoValidatingPre(), ProtectedApplier: writer, Coverage: builder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.ScopeTypes = map[string]ontology.ScopeType{"team": {NodeType: "issue", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := svc.Plan(ctx, caller, PlanRequest{Document: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := svc.Apply(ctx, caller, ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("c", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := open()
+	defer reopened.Close()
+	meta, err := reopened.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := reopened.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &out.Commit.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	rows, err := reader.Get(ctx, []model.Ref{ref})
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	source, err := service.DecodeOntologySource(rows[0].Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, p := service.CompileStoredOntology(ctx, reader, rows[0], source); len(p) != 0 {
+		t.Fatal(p)
+	}
+	if _, p := service.CompileStoredOntology(ctx, damagedClosureReader{reader}, rows[0], source); len(p) == 0 {
+		t.Fatal("damaged scope closure admitted on restart")
+	}
+}
+
+// Leave every claimed identity and generation intact but substitute another
+// syntactically valid SHA-256 in the protected derived row.
+type alteredCertificateReader struct{ driver.Reader }
+
+func (r alteredCertificateReader) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	return r.Reader.(driver.EdgePropertyIndexReader).EdgePropertyCoverage(ctx, digest)
+}
+func (r alteredCertificateReader) EdgePropertyInstallation(ctx context.Context, digest string, generation model.Revision) (driver.EdgePropertyCertificate, error) {
+	return r.Reader.(driver.EdgePropertyInstallReader).EdgePropertyInstallation(ctx, digest, generation)
+}
+func (r alteredCertificateReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	states, err := r.Reader.Observe(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i, state := range states {
+		if state.Derived == nil || !strings.Contains(state.Derived.Key, "/certificate/") {
+			continue
+		}
+		row := state.Derived.Clone()
+		var cert scopecoverage.Certificate
+		if err := json.Unmarshal(row.Value, &cert); err != nil {
+			return nil, err
+		}
+		cert.ProviderDigest = strings.Repeat("f", 64)
+		row.Value, err = json.Marshal(cert)
+		if err != nil {
+			return nil, err
+		}
+		states[i].Derived = &row
+	}
+	return states, nil
+}
+
+func TestPlainRelationEditRequiresStoredEvidenceAfterCertification(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	build := NewCoverageBuilder(f.store, func(context.Context) (*workflowplugin.ScopeSourceAdmission, error) { return nil, nil })
+	f.svc.cfg.Coverage = build
+	f.svc.cfg.ProtectedApplier = pipeline.New(f.store, f.lease, pipeline.WithProtectedCoverage(build))
+	doc := f.base
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean"}}}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := f.svc.Plan(ctx, caller, PlanRequest{Document: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Changes.Document.CoverageRevision == nil || plan.Changes.Document.MigrationRevision != nil {
+		t.Fatal("plain edit did not independently bind coverage", plan.Changes.Document)
+	}
+	out, err := f.svc.Apply(ctx, caller, ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("d", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *plan.Changes.Document.CoverageRevision != out.Commit.Revision {
+		t.Fatal("wrong source publication revision")
+	}
+	if _, issues := plan.Changes.Document.Compile(out.Commit.Revision); len(issues) == 0 {
+		t.Fatal("published plain schema admitted solely from source bytes")
+	}
+	checked, err := f.svc.Check(ctx, caller, "")
+	if err != nil || !checked.OK {
+		t.Fatalf("certified plain edit: %+v %v", checked, err)
+	}
+	checkProof := func(stale bool) {
+		t.Helper()
+		meta, err := f.store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := f.store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		rows, err := r.Get(ctx, []model.Ref{f.ref})
+		if err != nil || len(rows) != 1 {
+			t.Fatal(rows, err)
+		}
+		compiled, issues := plan.Changes.Document.Candidate(rows[0].Revision)
+		if len(issues) != 0 {
+			t.Fatal(issues)
+		}
+		damaged := alteredCertificateReader{r}
+		_, err = scopecoverage.Read(ctx, r, rows[0], compiled)
+		if (err != nil) != stale {
+			t.Fatalf("dynamic coverage stale=%t: %v", stale, err)
+		}
+		if _, err := scopecoverage.Read(ctx, damaged, rows[0], compiled); err == nil {
+			t.Fatal("altered certificate admitted")
+		}
+		if err := scopecoverage.VerifyForRebuild(ctx, r, meta.StoreID, rows[0], compiled); err != nil {
+			t.Fatalf("original install proof stale=%t: %v", stale, err)
+		}
+		if err := scopecoverage.VerifyForRebuild(ctx, damaged, meta.StoreID, rows[0], compiled); err == nil {
+			t.Fatal("altered install certificate admitted for recertification")
+		}
+	}
+	checkProof(false)
+	if _, err := f.store.SaveCheckpoint(ctx, f.lease, driver.SourcePlaneWorkflowNamespaceV1, 0, []byte(`{"values":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	invalid, err := f.svc.Check(ctx, caller, "")
+	if err != nil || invalid.OK {
+		t.Fatalf("drift exposed stale coverage: %+v, %v", invalid, err)
+	}
+	checkProof(true)
+	repair, err := f.svc.Plan(ctx, caller, PlanRequest{Document: raw})
+	if err != nil || repair.Changes.CoverageDigest == plan.Changes.CoverageDigest {
+		t.Fatalf("repair reused stale coverage: %+v, %v", repair, err)
+	}
+	repaired, err := f.svc.Apply(ctx, caller, ApplyRequest{PlanDigest: repair.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("e", 32)})
+	if err != nil || repaired.Commit.Revision == out.Commit.Revision {
+		t.Fatalf("repair publication: %+v %v", repaired, err)
+	}
+	checked, err = f.svc.Check(ctx, caller, "")
+	if err != nil || !checked.OK {
+		t.Fatalf("rebuilt source: %+v %v", checked, err)
+	}
+
+}
+
+func TestCheckpointInventoryRequiresOwnedMetadataCodec(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	meta, err := f.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "plug/heartbeat/" + strings.Repeat("1", 64)
+	good := []byte(`{"id":"issue-a","requestHash":"` + strings.Repeat("2", 64) + `","leaseExpiresAt":"2026-11-29T00:00:00Z"}`)
+	check := func() (map[string]uint64, error) {
+		inv, err := f.store.ReadCheckpointInventory(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+		if err != nil {
+			return nil, err
+		}
+		defer inv.Close()
+		return CheckpointGenerations(ctx, inv, driver.CheckpointExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Key: driver.SourcePlaneWorkflowNamespaceV1})
+	}
+	if _, err = f.store.SaveCheckpoint(ctx, f.lease, key, 0, good); err != nil {
+		t.Fatal(err)
+	}
+	gens, err := check()
+	if err != nil || len(gens) != 2 || gens[key] != 1 || gens[driver.SourcePlaneWorkflowNamespaceV1] != 0 {
+		t.Fatal(gens, err)
+	}
+	if _, err = f.store.SaveCheckpoint(ctx, f.lease, key, 1, []byte(`{"relations":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := check(); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("non-metadata payload admitted: %v", err)
+	}
+	if _, err = f.store.SaveCheckpoint(ctx, f.lease, key, 2, good); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.SaveCheckpoint(ctx, f.lease, "plugin/custom/default/durable", 0, good); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := check(); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("unknown namespace admitted: %v", err)
+	}
+}
+
+func TestSameDocumentRefreshesClosureOnlyAfterHeadAdvances(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	build := NewCoverageBuilder(f.store, func(context.Context) (*workflowplugin.ScopeSourceAdmission, error) { return nil, nil })
+	f.svc.cfg.Coverage = build
+	f.svc.cfg.ProtectedApplier = pipeline.New(f.store, f.lease, pipeline.WithProtectedCoverage(build))
+	doc := f.base
+	doc.ScopeTypes = map[string]ontology.ScopeType{"team": {NodeType: "issue", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
+	body, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(key string) model.Revision {
+		t.Helper()
+		plan, err := f.svc.Plan(ctx, caller, PlanRequest{Document: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := f.svc.Apply(ctx, caller, ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat(key, 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Commit.Revision
+	}
+	read := func() (model.Revision, error) {
+		t.Helper()
+		meta, err := f.store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := f.store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		rows, err := r.Get(ctx, []model.Ref{f.ref})
+		if err != nil || len(rows) != 1 {
+			t.Fatal(rows, err)
+		}
+		source, err := service.DecodeOntologySource(rows[0].Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Isolate closure expiry from property/provider invalidation. The
+		// independent source and property installation must still authenticate.
+		compiled, issues := service.CompileStoredOntology(ctx, r, rows[0], source)
+		if len(issues) != 0 {
+			t.Fatal(issues)
+		}
+		image, err := scopecoverage.ReadClosure(ctx, r, rows[0], compiled, "")
+		return image.Binding.Revision, err
+	}
+	first := apply("1")
+	if rev, err := read(); err != nil || rev != first {
+		t.Fatalf("initial closure at %s: %s %v", first, rev, err)
+	}
+	if got := apply("2"); got != first {
+		t.Fatalf("already covered closure advanced %s -> %s", first, got)
+	}
+	write := f.seed(t, conformance.FixtureChange{Ref: model.Ref{ID: "audit-marker"}, Kind: "instance_config", Op: model.OpCreate, Body: []byte(`{"note":"unrelated graph revision"}`)})
+	if _, err := read(); err == nil {
+		t.Fatalf("stale closure admitted at %s", write.Revision)
+	}
+	refresh := apply("3")
+	if cmp, err := refresh.Compare(write.Revision); err != nil || cmp <= 0 {
+		t.Fatalf("missing closure refresh: %s -> %s", write.Revision, refresh)
+	}
+	if got, err := read(); err != nil || got != refresh {
+		t.Fatalf("refreshed closure at %s: %s %v", refresh, got, err)
+	}
+	if got := apply("4"); got != refresh {
+		t.Fatalf("covered refresh advanced %s -> %s", refresh, got)
+	}
+}
+func TestPublicPlanApplyPreservesUnchangedLegacyBodyBytes(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	f.svc.cfg.ProtectedApplier = pipeline.New(f.store, f.lease)
+	ref := model.Ref{ID: "legacy-1"}
+	body := []byte(`{ "fields":{ "template":false,"priority":2,"status":"todo","title":"Legacy" },"project":"west","type":"issue","id":"legacy-1" }`)
+	entry := f.seed(t, conformance.FixtureChange{Ref: ref, Kind: "bead", Op: model.OpCreate, Body: body})
+	doc := withField(t, f.base, ontology.Field{Type: "boolean"})
+	plan, err := f.svc.Plan(ctx, caller, PlanRequest{Document: doc})
+	if err != nil || !plan.Changes.Ready {
+		t.Fatalf("legacy plan %+v, %v", plan, err)
+	}
+	out, err := f.svc.Apply(ctx, caller, ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("c", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := f.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.store.Read(ctx, driver.View{At: &out.Commit.Revision, Incarnation: meta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	rows, err := r.Get(ctx, []model.Ref{ref})
+	if err != nil || len(rows) != 1 || rows[0].Revision != entry.Revision || string(rows[0].Body) != string(body) {
+		t.Fatalf("legacy row was rewritten: %+v, %v", rows, err)
+	}
+}
+
+func TestPreCutoverOntologySurvivesOwnedEventCursorAdvances(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	build := NewCoverageBuilder(f.store, func(context.Context) (*workflowplugin.ScopeSourceAdmission, error) { return nil, nil })
+	f.svc.cfg.Coverage = build
+	f.svc.cfg.ProtectedApplier = pipeline.New(f.store, f.lease, pipeline.WithProtectedCoverage(build))
+	owner, err := serverevents.NewCheckpoints(f.store, f.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := f.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	position := coreevents.State{Class: coreevents.Projection, Position: coreevents.Position{Incarnation: base.Incarnation, Revision: base.Head, Index: "0"}}
+	gen, err := owner.Save(ctx, "view-refresh", 0, position)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := f.base
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean"}}, Indexes: []ontology.EdgePropertyIndex{{Name: "verification", Property: "verified"}}}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := f.svc.Plan(ctx, caller, PlanRequest{Document: raw})
+	if err != nil || !plan.Changes.Ready || plan.Changes.Document.MigrationRevision != nil {
+		t.Fatalf("precutover plan: %+v %v", plan, err)
+	}
+	out, err := f.svc.Apply(ctx, caller, ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("f", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	position.Position.Revision = out.Commit.Revision
+	if _, err := owner.Save(ctx, "view-refresh", gen, position); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Save(ctx, "new-view", 0, position); err != nil {
+		t.Fatal(err)
+	}
+	check, err := f.svc.Check(ctx, caller, "")
+	if err != nil || !check.OK {
+		t.Fatalf("valid event cursors blocked public ontology.check: %+v %v", check, err)
+	}
+	r, err := f.store.Read(ctx, driver.View{Incarnation: base.Incarnation, At: &out.Commit.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	comp, issues := plan.Changes.Document.Candidate(out.Commit.Revision)
+	if len(issues) != 0 {
+		t.Fatal(issues)
+	}
+	cert, err := r.(driver.EdgePropertyIndexReader).EdgePropertyCoverage(ctx, comp.Digest())
+	if err != nil || cert.Revision != out.Commit.Revision || len(cert.ProviderGenerations) != 1 || cert.ObservedInventory["events:view-refresh"] != gen+1 || cert.ObservedInventory["events:new-view"] != 1 {
+		t.Fatalf("graph contributors and commit fence: %+v %v", cert, err)
+	}
+	for _, bad := range []struct {
+		key        string
+		generation uint64
+		raw        []byte
+	}{{"events:view-refresh", gen + 1, []byte(`{"graph":{}}`)}, {"plugin/unknown/relations", 0, []byte("{}")}} {
+		if _, err := f.store.SaveCheckpoint(ctx, f.lease, bad.key, bad.generation, bad.raw); err != nil {
+			t.Fatal(err)
+		}
+		check, err := f.svc.Check(ctx, caller, "")
+		if err != nil || check.OK {
+			t.Fatalf("unverified namespace %s passed check: %+v %v", bad.key, check, err)
+		}
+		if bad.key == "events:view-refresh" {
+			if _, err := owner.Save(ctx, "view-refresh", bad.generation+1, position); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }

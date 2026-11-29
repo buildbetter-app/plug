@@ -151,23 +151,8 @@ func (c *Checkpoints) Load(ctx context.Context, binding string) (core.State, uin
 		}
 		return state, 0, nil
 	}
-	decoder := json.NewDecoder(bytes.NewReader(record.Payload))
-	decoder.DisallowUnknownFields()
-	if err = decoder.Decode(&state); err != nil {
-		return state, record.Generation, fmt.Errorf("invalid persisted event checkpoint: %w", err)
-	}
-	if err = decoder.Decode(new(any)); err != io.EOF {
-		return state, record.Generation, fmt.Errorf("invalid trailing checkpoint data")
-	}
-	if err = state.Position.Validate(); err != nil {
-		return state, record.Generation, err
-	}
-	if state.Failure != nil {
-		if state.Failure.Key.Binding != binding || state.Failure.Key.Validate() != nil || state.Failure.Attempts == 0 {
-			return state, record.Generation, fmt.Errorf("invalid persisted event failure")
-		}
-	}
-	return state, record.Generation, nil
+	state, err = core.DecodeCheckpoint(binding, record.Payload)
+	return state, record.Generation, err
 }
 func (c *Checkpoints) Save(ctx context.Context, binding string, generation uint64, state core.State) (uint64, error) {
 	if err := driver.ValidateCheckpointKey(binding); err != nil {

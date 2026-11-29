@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "scopequeryperf_test",
+    srcs = ["fixture_test.go", "scope_query_test.go"],
+    size = "enormous",
+    tags = ["manual"],
+    timeout = "eternal",
+    args = ["-test.timeout=120m"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/pipeline",
+        "//internal/core/recordimage",
+        "//internal/core/ontologyops",
+        "//internal/core/scopecoverage",
+        "//internal/core/service",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+        "//internal/testclock",
+        "//plugins/workflow",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

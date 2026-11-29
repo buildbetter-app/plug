@@ -9,6 +9,30 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
+// DurableSQLTables lists the permanent application tables expected in an ordinary
+// SQLite or PostgreSQL fixture. Check this inventory independently of the driver
+// DDL. SQLite's active_lease and PostgreSQL's lease and locks are coordination
+// state. SQLite's optional streamed-restore format has an additional blob table.
+func DurableSQLTables(t testing.TB, engine string) []string {
+	t.Helper()
+	tables := []string{
+		"meta", "records", "versions", "blobs", "changesets", "checkpoints", "core_sessions", "allocator_states",
+		"hierarchy_index_coverage", "hierarchy_source_current", "hierarchy_source_history",
+		"graph_link_index_coverage", "graph_link_source_current", "graph_link_current",
+		"graph_link_source_history", "graph_link_history",
+		"edge_property_epochs", "edge_property_endpoints", "edge_property_facts",
+	}
+	switch engine {
+	case "sqlite":
+		return append(tables, "objects", "key_history", "replays")
+	case "postgres":
+		return append(tables, "states", "receipts")
+	default:
+		t.Fatalf("unsupported SQL fixture engine %q", engine)
+		return nil
+	}
+}
+
 func ref(id string) driver.Ref { return model.RefByID(id, model.Natural64(0)) }
 func recordLock(id string) driver.LockKey {
 	value := ref(id)

@@ -11,6 +11,7 @@ go_library(
         "//internal/core/ontology",
         "//internal/core/pipeline",
         "//internal/core/port",
+        "//internal/core/scopecoverage",
 		"//internal/core/reverseconverter",
         "//internal/storage/driver",
 		"//plugins/workflow",

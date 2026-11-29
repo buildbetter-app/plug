@@ -31,6 +31,18 @@ func (t *transaction) ExpectCheckpoint(ctx context.Context, key string, generati
 
 // Commit owns the same store mutex as SaveCheckpoint, including absent keys.
 func (t *transaction) checkCheckpointGuards() error {
+	if t.checkpointInventory != nil {
+		for key, value := range t.store.checkpoints {
+			if generation, ok := t.checkpointInventory[key]; !ok || generation != value.Generation {
+				return driver.ErrCheckpointConflict
+			}
+		}
+		for key, generation := range t.checkpointInventory {
+			if t.store.checkpoints[key].Generation != generation {
+				return driver.ErrCheckpointConflict
+			}
+		}
+	}
 	for key, generation := range t.checkpointGuards {
 		if t.store.checkpoints[key].Generation != generation {
 			return driver.ErrCheckpointConflict
@@ -94,3 +106,24 @@ func (t *transaction) prepareCheckpointPublication() map[string]driver.Checkpoin
 }
 
 var _ driver.CheckpointWriteTx = (*transaction)(nil)
+
+func (t *transaction) ExpectCheckpointInventory(ctx context.Context, generations map[string]uint64) error {
+	t.store.mu.Lock()
+	defer t.store.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if generations == nil || len(generations) > driver.SourcePlaneMaxListEntries {
+		return driver.ErrUnsupported
+	}
+	for key := range generations {
+		if err := driver.ValidateCheckpointKey(key); err != nil {
+			return err
+		}
+	}
+	if t.checkpointInventory != nil && !maps.Equal(t.checkpointInventory, generations) {
+		return driver.ErrCheckpointConflict
+	}
+	t.checkpointInventory = maps.Clone(generations)
+	return nil
+}

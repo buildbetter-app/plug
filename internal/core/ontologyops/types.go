@@ -36,9 +36,12 @@ type OntologyRefresher interface {
 }
 
 type Config struct {
-	Source        service.OntologySourceLocator
-	AuthorizeRead AuthorizeRead
-	ValidatingPre ontologymigration.ValidatingPre
+	// ScopeAdmission authenticates the installed import when resolving migrated member contexts.
+	ScopeAdmission SourceAdmission
+	Coverage       pipeline.ProtectedCoverageBuilder
+	Source         service.OntologySourceLocator
+	AuthorizeRead  AuthorizeRead
+	ValidatingPre  ontologymigration.ValidatingPre
 	// ProtectedApplier is optional so read-only composition roots do not
 	// advertise ontology.apply. It must be the canonical pipeline Writer.
 	ProtectedApplier pipeline.ProtectedApplier
@@ -115,17 +118,18 @@ type SourceGuard struct {
 // PlannedRevision is detached when returned. Its digest also binds the caller,
 // store identity, project, explicit CAS and real complete planner report.
 type PlannedRevision struct {
-	Digest       string                   `json:"planDigest"`
-	StoreID      driver.StoreID           `json:"storeId"`
-	Incarnation  string                   `json:"incarnation"`
-	BaseRevision model.Revision           `json:"baseRevision"`
-	Principal    model.PrincipalRef       `json:"principal"`
-	Project      string                   `json:"project,omitempty"`
-	Source       SourceGuard              `json:"source"`
-	Document     service.OntologySource   `json:"document"`
-	Expect       []model.Precondition     `json:"expect"`
-	Migration    ontologymigration.Report `json:"migration"`
-	Ready        bool                     `json:"ready"`
+	CoverageDigest string                   `json:"coverageDigest,omitempty"`
+	Digest         string                   `json:"planDigest"`
+	StoreID        driver.StoreID           `json:"storeId"`
+	Incarnation    string                   `json:"incarnation"`
+	BaseRevision   model.Revision           `json:"baseRevision"`
+	Principal      model.PrincipalRef       `json:"principal"`
+	Project        string                   `json:"project,omitempty"`
+	Source         SourceGuard              `json:"source"`
+	Document       service.OntologySource   `json:"document"`
+	Expect         []model.Precondition     `json:"expect"`
+	Migration      ontologymigration.Report `json:"migration"`
+	Ready          bool                     `json:"ready"`
 }
 
 type PlanResult struct {

@@ -82,3 +82,11 @@ func TestSourceCoverageBuildLeaseRenewal(t *testing.T) {
 		})
 	}
 }
+
+func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "edge-properties.db")
+	s := openStore(t, ctx, path)
+	check := sourceactivation.EdgeProperties(t, s, getLease(t, ctx, s, driver.LeaseTTL))
+	check(openStore(t, ctx, path))
+}

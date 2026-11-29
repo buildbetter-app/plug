@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -139,19 +140,11 @@ func (f *fixture) sqlState() map[string][]string {
 	if f.db == nil {
 		return nil
 	}
-	tables := []string{"meta", "objects", "records", "versions", "key_history", "blobs", "changesets", "replays", "checkpoints", "core_sessions", "allocator_states"}
+	tables := conformance.DurableSQLTables(f.t, f.engine)
 	prefix := ""
 	if f.engine == "postgres" {
 		prefix = "plug_postgres."
-		tables = []string{"meta", "records", "versions", "states", "blobs", "changesets", "receipts", "checkpoints", "core_sessions", "allocator_states"}
 	}
-	// Source indexes and coverage markers are durable state on both engines.
-	// Refusals, replay and physical reopens must conserve their complete rows.
-	tables = append(tables,
-		"hierarchy_index_coverage", "hierarchy_source_current", "hierarchy_source_history",
-		"graph_link_index_coverage", "graph_link_source_current", "graph_link_current",
-		"graph_link_source_history", "graph_link_history",
-	)
 	tx, err := f.db.BeginTx(f.ctx, nil)
 	if err != nil {
 		f.t.Fatal(err)
@@ -159,7 +152,7 @@ func (f *fixture) sqlState() map[string][]string {
 	defer tx.Rollback()
 	state := map[string][]string{}
 	for _, table := range tables {
-		// Table identifiers come exclusively from the fixed lists above.
+		// Table identifiers come from the reviewed fixture inventory.
 		rows, err := tx.QueryContext(f.ctx, "SELECT * FROM "+prefix+table)
 		if err != nil {
 			f.t.Fatal(err)

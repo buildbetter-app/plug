@@ -163,6 +163,28 @@ CREATE TABLE IF NOT EXISTS plug_postgres.graph_link_history (
 );
 CREATE INDEX IF NOT EXISTS graph_link_history_incoming
  ON plug_postgres.graph_link_history(incarnation, branch, target_key, link_kind, source_key, start_revision);
+CREATE TABLE IF NOT EXISTS plug_postgres.edge_property_epochs (
+ incarnation TEXT NOT NULL, generation numeric(20,0) NOT NULL, through_revision numeric(20,0) NOT NULL,
+ relation_through numeric(20,0) NOT NULL, ontology_digest TEXT NOT NULL, definitions_digest TEXT NOT NULL, publication_digest TEXT NOT NULL DEFAULT '', catalog bytea NOT NULL, providers bytea NOT NULL,
+ PRIMARY KEY (incarnation,generation), CHECK(through_revision>=generation)
+);
+ALTER TABLE plug_postgres.edge_property_epochs ADD COLUMN IF NOT EXISTS publication_digest TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS plug_postgres.edge_property_endpoints (
+ incarnation TEXT NOT NULL,generation numeric(20,0) NOT NULL,anchor_key bytea NOT NULL,admission bytea NOT NULL,
+ PRIMARY KEY(incarnation,generation,anchor_key),
+ FOREIGN KEY (incarnation,generation) REFERENCES plug_postgres.edge_property_epochs(incarnation,generation)
+);
+CREATE TABLE IF NOT EXISTS plug_postgres.edge_property_facts (
+ incarnation TEXT NOT NULL, generation numeric(20,0) NOT NULL, namespace bytea NOT NULL, anchor_key bytea NOT NULL,
+ start_revision numeric(20,0) NOT NULL, end_revision numeric(20,0), bucket_hash bytea NOT NULL, bucket bytea NOT NULL,
+ source_id bytea NOT NULL, target_id bytea NOT NULL,
+ FOREIGN KEY (incarnation,generation) REFERENCES plug_postgres.edge_property_epochs(incarnation,generation)
+);
+CREATE INDEX IF NOT EXISTS edge_property_anchor ON plug_postgres.edge_property_facts(incarnation,generation,namespace,anchor_key)
+ WHERE end_revision IS NULL;
+CREATE INDEX IF NOT EXISTS edge_property_source ON plug_postgres.edge_property_facts(incarnation,generation,bucket_hash,source_id,target_id,start_revision);
+CREATE INDEX IF NOT EXISTS edge_property_target ON plug_postgres.edge_property_facts(incarnation,generation,bucket_hash,target_id,source_id,start_revision);
+
 `
 
 // allocator_states is intentionally additive to schema version 1. initialize

@@ -45,8 +45,10 @@ type transaction struct {
 
 	nativeRestoreBlobs driver.NativeRestoreBlobSource
 
+	checkpointInventory       map[string]uint64
 	checkpointGuards          map[string]uint64
 	checkpointWrites          map[string]driver.Checkpoint
+	propertyStage             sourceindex.PropertyStage
 	sourceOverlay             sourceindex.Overlay
 	sourceIdentities          map[string]driver.Record
 	sourceCoverage            sourceindex.CoveragePair
@@ -617,6 +619,9 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 			}
 		}
 		if err = sourcePlan.Publish(ctx, c); err != nil {
+			return err
+		}
+		if err = sourceindex.SQLite.PublishProperties(ctx, c, meta, head+1, &t.propertyStage, t.records, t.sourceIdentities, t.sourceOverlay.Declarations, t.checkpointWrites); err != nil {
 			return err
 		}
 		for _, v := range t.derived {

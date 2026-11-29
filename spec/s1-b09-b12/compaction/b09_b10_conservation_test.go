@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -195,16 +196,19 @@ func b09B10Equal(t *testing.T, label string, want, got any) {
 // SQL is an independent connection to the real disposable database. Include
 // every durable data table, even empty ones; exclude only lease/lock mechanics.
 // Ordering encoded whole rows avoids relying on engine-specific primary keys.
-func b09B10SQLImage(t *testing.T, f *fixture) map[string][]string {
+func compactionSQLImage(t *testing.T, f *fixture) map[string][]string {
 	t.Helper()
 	if f.engine == "memory" {
 		return nil
 	}
 	name, schema := "sqlite", ""
-	tables := []string{"meta", "objects", "records", "versions", "key_history", "blobs", "changesets", "replays", "checkpoints", "core_sessions", "allocator_states"}
+	tables := conformance.DurableSQLTables(t, f.engine)
+	inventoryQuery := "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name"
+	excluded := []string{"active_lease"}
 	if f.engine == "postgres" {
 		name, schema = "pgx", "plug_postgres."
-		tables = []string{"meta", "records", "versions", "states", "blobs", "changesets", "receipts", "checkpoints", "core_sessions", "allocator_states"}
+		inventoryQuery = "SELECT table_name FROM information_schema.tables WHERE table_schema='plug_postgres' AND table_type='BASE TABLE' ORDER BY table_name"
+		excluded = []string{"lease", "locks"}
 	}
 	db, err := sql.Open(name, f.dsn)
 	if err != nil {
@@ -213,6 +217,31 @@ func b09B10SQLImage(t *testing.T, f *fixture) map[string][]string {
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// Only lease and lock bookkeeping may change on physical reopen. Keep an
+	// explicit inventory so a new durable table forces the oracle to cover it.
+	expected := append(excluded, tables...)
+	sort.Strings(expected)
+	catalog, err := db.QueryContext(ctx, inventoryQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actual []string
+	for catalog.Next() {
+		var table string
+		if err := catalog.Scan(&table); err != nil {
+			_ = catalog.Close()
+			t.Fatal(err)
+		}
+		actual = append(actual, table)
+	}
+	if err := catalog.Err(); err != nil {
+		_ = catalog.Close()
+		t.Fatal(err)
+	}
+	if err := catalog.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b09B10Equal(t, "actual application SQL table inventory including explicit lease/lock exclusions", expected, actual)
 	image := map[string][]string{}
 	for _, table := range tables {
 		rows, err := db.QueryContext(ctx, "SELECT * FROM "+schema+table)
