@@ -8,14 +8,20 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/client"
+	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -373,5 +379,162 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 				t.Fatalf("ephemeral dry run invoked readback policy: %s %+v, reads %d to %d", bad, refusal, before, reads)
 			}
 		})
+	}
+}
+
+func TestMarkedWorkflowMovesRequireSeparateWriterAuthority(t *testing.T) {
+	ctx := t.Context()
+	const project = "Current"
+	by := model.PrincipalRef{Kind: "agent", ID: "agent:workflow-worker", Sponsor: &model.PrincipalRef{Kind: "user", ID: "user:workflow-sponsor"}}
+	var item model.Ref
+	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		provider := openWorkflowProvider(t, store, lease)
+		result, err := provider.Invoke(ctx, by, workflow.InvokeRequest{
+			Project: project, Mode: "ephemeral", Template: "move-boundary",
+			Checklist: []workflow.ChecklistItem{{Label: "one", Title: moveTitle, Type: "issue"}},
+		}, model.WriteMeta{Project: project, Method: invokeMethod, IdempotencyKey: strings.Repeat("1", 32)})
+		if err != nil || len(result.Items) != 1 {
+			t.Fatalf("seed workflow: %+v %v", result, err)
+		}
+		item = model.RefByID(result.Items[0].ID, "0")
+		return 1, 0 // One additional membership at migration. The seed only writes a checkpoint.
+	})
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "workflow-move-boundary", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(store, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflow.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(workflow.Alias, "default", meta.Incarnation)
+	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
+	target := ref("task-1")
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	ns := authz.Namespace{StoreID: string(meta.StoreID), Incarnation: meta.Incarnation, InstallationID: "fixed", Authority: ref("authority")}
+	facts := authzfixed.Facts{
+		Namespace:  ns,
+		NodeScopes: []authzfixed.NodeScope{{Ref: ref(scope.ID), Type: "team", InstallationID: ns.InstallationID}},
+		Grants: []authz.Grant{{
+			Subject: authz.SubjectRef{Kind: "user", ID: by.Sponsor.ID},
+			Scope:   authz.Scope{Kind: authz.NodeScope, Ref: ref(scope.ID)}, Role: "involved",
+		}},
+	}
+	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+	app, err := authzrpc.New(ctx, authzrpc.Config{
+		Store: store, Lease: lease, Provider: keys, Facts: authzrpc.StaticFacts{Facts: facts}, Namespace: ns,
+		DefaultProject: project, Ontology: identityOntology(t, store), Workflow: provider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := service.ReadAsOf(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	policy, err := scopemigration.PolicyAt(ctx, store, reader)
+	if err != nil || policy == nil {
+		t.Fatalf("missing certified policy: %v", err)
+	}
+	rows, err := reader.Get(ctx, []model.Ref{target})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("read ordinary endpoint: %v", err)
+	}
+	doc, err := pipeline.DecodeDocument(rows[0].Body)
+	if err != nil || doc.Project != "" || doc.Name == "" {
+		t.Fatalf("expected a marked ordinary endpoint: %s %v", rows[0].Body, err)
+	}
+	for _, endpoint := range []model.Ref{target, item} {
+		member, err := policy.Member(ctx, endpoint.ID, &scope)
+		if err != nil || member.Scope != scope || member.Overlay != project {
+			t.Fatalf("certified membership for %s: %+v %v", endpoint.ID, member, err)
+		}
+	}
+	if partition, ok, err := policy.ProviderPartition(ctx, item.ID); err != nil || !ok || partition != project {
+		t.Fatalf("provider partition for %s: %q %t %v", item.ID, partition, ok, err)
+	}
+	scoped := model.WithScope(ctx, scope)
+	check := func(ctx context.Context, kind authz.ResourceKind, method string, resource model.Ref, want bool) {
+		t.Helper()
+		bound, err := app.Checker.BindAuthorization(ctx, reader, by, authz.Modify, kind, method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed, err := bound.Check(ctx, []model.Ref{resource})
+		if err != nil || len(allowed) != 1 || allowed[0] != want {
+			t.Fatalf("%s %s allowed=%v, want %t, error=%v", kind, method, allowed, want, err)
+		}
+	}
+	check(scoped, authz.Project, "", ref(scope.ID), true)
+	check(scoped, authz.Bead, "bead.update", target, true)
+	check(scoped, authz.Bead, "bead.update", item, true)
+	check(model.WithScope(ctx, model.ScopeSelector{Type: "group", ID: "scope-old"}), authz.Bead, "bead.update", target, false)
+	// The Writer checks the actual move method on the ordinary endpoint.
+	for _, method := range []string{promoteMethod, demoteMethod} {
+		check(scoped, authz.Bead, method, target, false)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := func() driver.Checkpoint {
+		t.Helper()
+		cp, err := checkpoints.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	issued, err := keys.Issue(by, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcClient, err := client.New(authenticatedFixtureRPC{handler: app.Handler, token: issued.Token}, project, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := checkpoint()
+	address := func(ref model.Ref) map[string]string { return map[string]string{"id": ref.ID} }
+	for _, move := range []struct {
+		method, key string
+		params      map[string]any
+	}{
+		{promoteMethod, "2", map[string]any{"item": address(item), "target": address(target)}},
+		{demoteMethod, "3", map[string]any{"source": address(target), "template": "move-boundary", "label": "move"}},
+	} {
+		t.Run(move.method, func(t *testing.T) {
+			_, err := rpcClient.Call(ctx, move.method, move.params, strings.Repeat(move.key, 32))
+			var refusal *wire.Error
+			if !errors.As(err, &refusal) || refusal.Data.Code != "forbidden" || refusal.Data.Hint != "workflow project is not authorized" {
+				t.Fatalf("expected the production project authority refusal, got %v", err)
+			}
+			after, err := store.Meta(ctx)
+			cp := checkpoint()
+			if err != nil || after.Head != meta.Head || cp.Generation != before.Generation || !bytes.Equal(cp.Payload, before.Payload) {
+				t.Fatalf("refused move changed the graph head or provider checkpoint: %v", err)
+			}
+		})
+	}
+	if _, err := rpcClient.Call(ctx, "bead.update", map[string]any{"id": address(target), "name": "Scoped update", "fields": map[string]any{}}, strings.Repeat("4", 32)); err != nil {
+		t.Fatalf("the same grant must authorize the stock update: %v", err)
+	}
+	after, err := store.Meta(ctx)
+	if err != nil || after.Head == meta.Head {
+		t.Fatalf("scoped update did not publish: %v", err)
 	}
 }
