@@ -86,16 +86,18 @@ func (e Effective) Schema(typ, status string) (map[string]any, []Violation) {
 	if status == "" {
 		statusSchema["default"] = w.Initial
 	}
+	members := map[string]any{
+		"id": map[string]any{"type": "string"}, "project": map[string]any{"type": "string"},
+		"type": map[string]any{"type": "string", "const": typ}, "status": statusSchema, "fields": fields,
+	}
+	if e.LegacyContract() {
+		members[legacyFlagField] = map[string]any{"type": "boolean"}
+	}
 	result := map[string]any{
 		"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": false,
-		"required": []string{"type", "status"},
-		"properties": map[string]any{
-			"id": map[string]any{"type": "string"}, "project": map[string]any{"type": "string"},
-			"type": map[string]any{"type": "string", "const": typ}, "status": statusSchema,
-			"template": map[string]any{"type": "boolean"},
-			"fields":   fields,
-		},
+		"required": []string{"type", "status"}, "properties": members,
 	}
+
 	if len(required) != 0 {
 		result["required"] = []string{"type", "status", "fields"}
 	}
@@ -128,6 +130,10 @@ func (e Effective) Guards(typ, from, to string) ([]Guard, bool) {
 		for _, guard := range rule.Guards {
 			guard.Fields = append([]string{}, guard.Fields...)
 			guard.Kinds = append([]string{}, guard.Kinds...)
+			if guard.Value != nil {
+				copy, _ := copyState(BeadState{Fields: map[string]any{"value": guard.Value}})
+				guard.Value = copy.Fields["value"]
+			}
 			result = append(result, guard)
 		}
 	}

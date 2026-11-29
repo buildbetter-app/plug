@@ -6,6 +6,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 func compileForTest(t *testing.T, doc Document, plugins PluginCatalog) Effective {
@@ -225,5 +228,125 @@ func TestCompilationProblemsAreDeterministicallyOrdered(t *testing.T) {
 	}
 	if !strings.HasPrefix(a[0].Path, "projects.a") {
 		t.Fatal(a)
+	}
+}
+
+func TestDeclaredBehaviorCompilerChecksEffectiveFieldPaths(t *testing.T) {
+	base := DeclaredDefaultDocument()
+	accepted := base.Types["issue"]
+	delete(accepted.Fields, "template")
+	if _, problems := Compile(DeclaredDefaultDocument(), map[string]Document{"p": {Types: map[string]Type{"issue": accepted}}}, nil); len(problems) == 0 {
+		t.Fatal("overlay removed a referenced guard field")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*Document)
+	}{
+		{"unknown sort field", func(d *Document) { d.Workflows["issue"].ReadyOrder[0].Field = "fields.unknown" }},
+		{"list sort field", func(d *Document) { d.Workflows["issue"].ReadyOrder[0].Field = "fields.labels" }},
+		{"no direction", func(d *Document) { d.Workflows["issue"].ReadyOrder[0].Direction = "" }},
+		{"duplicate path", func(d *Document) { d.Workflows["issue"].ReadyOrder[0].Field = "id" }},
+		{"guard value type", func(d *Document) { d.Workflows["issue"].Transitions[0].Guards[0].Value = "false" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := DeclaredDefaultDocument()
+			tc.edit(&d)
+			if _, problems := Compile(d, nil, nil); len(problems) == 0 {
+				t.Fatal("invalid behavior compiled")
+			}
+		})
+	}
+}
+
+func TestMarkedTypeMayOmitOrderingAndGuards(t *testing.T) {
+	doc := DefaultDocument()
+	typ := doc.Types["issue"]
+	typ.Fields = map[string]Field{"priority": {Type: "string"}, "template": {Type: "string"}}
+	doc.Types["issue"] = typ
+	wf := doc.Workflows["issue"]
+	for i := range wf.Transitions {
+		wf.Transitions[i].Guards = nil
+	}
+	doc.Workflows["issue"] = wf
+	snap, problems := Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(1)
+	snap, problems = snap.AtSourceRevision(rev, &rev)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	e := snap.Effective("").ForRuntime()
+	row, vs := Defaults(e, BeadState{Type: "issue", Fields: map[string]any{"priority": "display", "template": "example"}})
+	if len(vs) != 0 {
+		t.Fatal(vs)
+	}
+	if vs = Validate(e, nil, &row, "bead.create", GuardFacts{}); len(vs) != 0 {
+		t.Fatal(vs)
+	}
+	if _, vs := Transition(e, row, Claim, GuardFacts{}); len(vs) != 0 || !e.ReadyFieldsPass(row) {
+		t.Fatalf("omitted guard influenced claim or eligibility: %+v", vs)
+	}
+	older, _ := e.ReadyTuple("issue", "z", row.Fields, time.Unix(0, 0))
+	newerA, _ := e.ReadyTuple("issue", "a", row.Fields, time.Unix(1, 0))
+	newerB, _ := e.ReadyTuple("issue", "b", row.Fields, time.Unix(1, 0))
+	if older.Compare(newerA) >= 0 || newerA.Compare(newerB) >= 0 {
+		t.Fatal("missing ready_order must use createdAt, ID")
+	}
+}
+
+func TestDeclaredReadyOrderComparesScalarsWithoutRounding(t *testing.T) {
+	doc := DeclaredDefaultDocument()
+	typ := doc.Types["issue"]
+	typ.Fields["rank"] = Field{Type: "number"}
+	typ.Fields["label"] = Field{Type: "string"}
+	typ.ReadyOrder = []SortField{{"fields.rank", "asc"}, {"fields.label", "desc"}}
+	doc.Types["issue"] = typ
+	snapshot, problems := Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(4)
+	snapshot, problems = snapshot.AtSourceRevision(rev, &rev)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	effective := snapshot.Effective("")
+	key := func(n, label string) ReadyTuple {
+		t.Helper()
+		fields := map[string]any{"rank": json.Number(n), "label": label}
+		tuple, violations := effective.ReadyTuple("issue", "same", fields, time.Unix(0, 0))
+		if len(violations) != 0 {
+			t.Fatal(violations)
+		}
+		return tuple
+	}
+	for _, pair := range [][2]string{{"-1e1000000000", "-1"}, {"-0.03", "-0.002"}, {"-1e-1000000000", "0"}, {"9007199254740992", "9007199254740993"}, {"1e999999999", "1e1000000000"}} {
+		if key(pair[0], "x").Compare(key(pair[1], "x")) >= 0 {
+			t.Fatal("numeric order", pair)
+		}
+	}
+	if key("1.00", "abc").Compare(key("10e-1", "abc")) != 0 {
+		t.Fatal("equal decimal spellings must compare equally")
+	}
+	if key("1", "ab").Compare(key("1", "a")) >= 0 || key("1", "é").Compare(key("1", "z")) >= 0 {
+		t.Fatal("descending string order must compare the original UTF-8 strings")
+	}
+}
+
+func TestMigrationMarkerRequiresExplicitFieldGuard(t *testing.T) {
+	base := DefaultDocument()
+	snap, problems := Compile(base, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(1)
+	if _, problems = snap.AtSourceRevision(rev, nil); len(problems) != 0 {
+		t.Fatal("pre-cutover source refused", problems)
+	}
+	_, problems = snap.AtSourceRevision(rev, &rev)
+	if len(problems) == 0 || !strings.Contains(problems[0].Path, ".guards[") || !strings.Contains(problems[0].Message, "field_equals") {
+		t.Fatal("marked legacy guard needs a specific refusal", problems)
 	}
 }

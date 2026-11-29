@@ -315,6 +315,7 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 				add(path+".slots."+string(slot), "unknown slot or incompatible category/outcome")
 			}
 		}
+		validateSortFields(w.ReadyOrder, path+".ready_order", add)
 		for i, rule := range w.Transitions {
 			rp := fmt.Sprintf("%s.transitions[%d]", path, i)
 			if !seen[rule.To] {
@@ -392,8 +393,27 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 				e.degraded[key] = true
 			}
 		}
+		validateSortFields(t.ReadyOrder, path+".ready_order", add)
+		order := t.ReadyOrder
+		if len(order) == 0 {
+			order = w.ReadyOrder
+		}
+		for _, sortField := range order {
+			if name, ok := strings.CutPrefix(sortField.Field, "fields."); ok {
+				f, declared := t.Fields[name]
+				if !declared || f.Type == "strings" {
+					add(path+".ready_order", "sort path must name a declared scalar field: "+sortField.Field)
+				}
+			}
+		}
 		for _, rule := range w.Transitions {
 			for _, guard := range rule.Guards {
+				if guard.Kind == FieldEquals {
+					name := strings.TrimPrefix(guard.Field, "fields.")
+					if field, ok := t.Fields[name]; !ok || !validValue(field, guard.Value) {
+						add(path+".fields."+name, "field_equals requires a declared field and a matching value")
+					}
+				}
 				for _, name := range guard.Fields {
 					if _, ok := t.Fields[name]; !ok {
 						add(path+".fields."+name, "guard refers to unknown field")
@@ -407,7 +427,14 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 }
 
 func validateGuard(g Guard, path string, add func(string, string)) {
+	if g.Kind != FieldEquals && (g.Field != "" || g.Value != nil) {
+		add(path, "this guard does not accept field or value")
+	}
 	switch g.Kind {
+	case FieldEquals:
+		if !strings.HasPrefix(g.Field, "fields.") || g.Value == nil || len(g.Fields)+len(g.Kinds) != 0 {
+			add(path, "field_equals requires a fields.<name> path and a value")
+		}
 	case FieldsRequired:
 		if len(g.Fields) == 0 || len(g.Kinds) != 0 {
 			add(path, "fields_required needs fields only")

@@ -55,6 +55,7 @@ const (
 type GuardKind string
 
 const (
+	FieldEquals      GuardKind = "field_equals"
 	FieldsRequired   GuardKind = "fields_required"
 	EvidenceRequired GuardKind = "evidence_required"
 	NoOpenChildren   GuardKind = "no_open_children"
@@ -86,6 +87,7 @@ type Status struct {
 }
 
 type Workflow struct {
+	ReadyOrder  []SortField     `json:"ready_order,omitempty"`
 	Statuses    []string        `json:"statuses,omitempty"`
 	Initial     string          `json:"initial,omitempty"`
 	Slots       map[Slot]string `json:"slots,omitempty"`
@@ -100,12 +102,20 @@ type Rule struct {
 }
 
 type Guard struct {
+	Field  string    `json:"field,omitempty"`
+	Value  any       `json:"value,omitempty"`
 	Kind   GuardKind `json:"kind"`
 	Fields []string  `json:"fields,omitempty"`
 	Kinds  []string  `json:"kinds,omitempty"` // evidence or gate kinds
 }
 
+type SortField struct {
+	Field     string `json:"field"`
+	Direction string `json:"direction"`
+}
+
 type Type struct {
+	ReadyOrder    []SortField      `json:"ready_order,omitempty"`
 	Name          string           `json:"name"`
 	Workflow      string           `json:"workflow"`
 	Fields        map[string]Field `json:"fields,omitempty"`

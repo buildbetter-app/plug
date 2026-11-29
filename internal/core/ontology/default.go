@@ -1,6 +1,11 @@
 package ontology
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+)
 
 // GateType identifies a gate installed by the host's ontology catalog.
 // Await fields do not select or install a type.
@@ -80,3 +85,63 @@ func (e Effective) InitialStatus(typ string) (string, bool) {
 }
 
 func int64ptr(value int64) *int64 { return &value }
+
+// D25 supplied these bindings even where a stored workflow did not name a
+// sort key or its type did not spell out the corresponding fields.
+const legacyRankField = "priority"
+const legacyFlagField = "template"
+
+func defaultFlagGuard() Guard {
+	return Guard{Kind: FieldEquals, Field: "fields." + legacyFlagField, Value: false}
+}
+
+// DeclaredDefaultDocument is the built-in graph definition for a marked
+// source. Historical constructors retain their original serialized shape.
+func DeclaredDefaultDocument() Document {
+	doc := DefaultDocument()
+	workflow := doc.Workflows["issue"]
+	workflow.ReadyOrder = defaultReadyOrder()
+	for _, rule := range workflow.Transitions {
+		for i, g := range rule.Guards {
+			if g.Kind == NotTemplate {
+				rule.Guards[i] = defaultFlagGuard()
+			}
+		}
+	}
+	doc.Workflows["issue"] = workflow
+	return doc
+}
+
+// HistoricalFieldRule identifies protected D25 rules for the pre-cutover planner.
+func (e Effective) HistoricalFieldRule(v Violation) bool {
+	return e.LegacyContract() && (v.Field == "fields."+legacyRankField || v.Field == "fields."+legacyFlagField || v.Guard == NotTemplate)
+}
+
+func defaultReadyOrder() []SortField {
+	return []SortField{{"fields." + legacyRankField, "asc"}, {"createdAt", "asc"}, {"id", "asc"}}
+}
+
+// HistoricalReadyRank reads the field selected by the frozen Beads ordering
+// declaration. The integer cache has a P0..P4 domain on this source format.
+func HistoricalReadyRank(fields map[string]any) (int, []Violation) {
+	path := defaultReadyOrder()[0].Field
+	value, ok := fields[strings.TrimPrefix(path, "fields.")]
+	if !ok {
+		return DefaultPriority, nil
+	}
+	raw, err := json.Marshal(value)
+	if err == nil {
+		rank, err := model.Natural(string(raw)).Uint64()
+		if err == nil && rank <= 4 {
+			return int(rank), nil
+		}
+	}
+	return 0, invalid(path, "priority must be an integer from P0 through P4")
+}
+
+func historicalFlagPasses(row BeadState) bool {
+	if row.Template {
+		return false
+	}
+	return matchFieldGuard(defaultFlagGuard(), Field{Type: "boolean", Default: false}, row.Fields)
+}

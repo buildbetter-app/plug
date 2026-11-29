@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
@@ -310,7 +311,8 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 		row := graph[id]
 		st := state(row.doc)
 		readyFilter, included := readyFilterForRow(row, req.Filter, !req.claimNext)
-		if (parents != nil && !parents[id]) || !included || !matchesReadyFilter(row, req.Project, readyFilter) || st.Template || !s.ontology.effective(st.Project).ReadyEligible(st.Type, st.Status) {
+		effective := s.ontology.effective(st.Project)
+		if (parents != nil && !parents[id]) || !included || !matchesReadyFilter(row, req.Project, readyFilter) || !effective.ReadyFieldsPass(st) || !effective.ReadyEligible(st.Type, st.Status) {
 			continue
 		}
 		if workflowBlocked[row.doc.ID] || row.doc.Fields["blocked"] == true {
@@ -350,7 +352,7 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 		}
 		eligible[id] = row
 	}
-	keys, err := readyOrderKeys(ctx, r, eligible, now)
+	keys, err := s.ontology.readyOrderKeys(ctx, r, eligible, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -363,7 +365,11 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 		if err != nil {
 			return nil, nil, err
 		}
-		bead.CreatedAt = keys[id].CreatedAt
+		key := keys[id]
+		bead.CreatedAt = key.CreatedAt
+		if key.declared == nil {
+			bead.LegacyReadyRank = &key.sourceRank
+		}
 		items = append(items, bead)
 	}
 	return items, keys, nil
@@ -586,45 +592,35 @@ func filterReadyWorkflowItems(items []workflowplugin.ItemView, filter *Filter, p
 	return filtered, nil
 }
 
-// combinedReadyEntry is the service-owned merge key for the two ready
-// planes. Durable rows retain the persisted hybrid bucket/rank key. Workflow
-// rows use the same key when they expose a creation time. Legacy workflow
-// rows without a creation field retain their priority bucket and use a zero
-// creation tie, so they can still interleave with durable rows instead of
-// becoming a second concatenated page. Their final tie is provider ID.
+// The combined queue compares durable and workflow items using the same
+// ordering rule before cutting the page.
 type combinedReadyEntry struct {
-	item        Bead
-	key         readyOrderKey
-	knownCreate bool
-	plane       int
+	item  Bead
+	key   readyOrderKey
+	plane int
 }
 
-func workflowReadyCreatedAt(item workflowplugin.ItemView) (time.Time, bool) {
-	// This is provider-owned run provenance. User fields and metadata are not
-	// ordering inputs because callers may edit them or omit them entirely.
-	if !item.CreatedAt.IsZero() {
-		return item.CreatedAt.UTC(), true
+func workflowReadyOrderKey(effective ontology.Effective, item Bead, now time.Time) (readyOrderKey, error) {
+	created := item.CreatedAt
+	if created.IsZero() {
+		return readyOrderKey{}, failure("internal_error", "workflow ready item has no authoritative creation time")
 	}
-	return time.Time{}, false
+	if effective.LegacyContract() {
+		rank, problems := ontology.HistoricalReadyRank(item.Fields)
+		err := violationsError(problems)
+		if err != nil {
+			return readyOrderKey{}, err
+		}
+		return liveReadyOrderKey(created, now, rank, item.Revision), nil
+	}
+	tuple, problems := effective.ReadyTuple(item.Type, item.ID, item.Fields, created)
+	if len(problems) != 0 {
+		return readyOrderKey{}, failure("internal_error", "invalid workflow ready field")
+	}
+	return readyOrderKey{ReadySortKey: pipeline.ReadySortKey{CreatedAt: created}, declared: tuple}, nil
 }
 
-func workflowReadyOrderKey(item workflowplugin.ItemView, now time.Time) (readyOrderKey, bool, error) {
-	bead := workflowBead(item)
-	priority, err := beadPriority(bead)
-	if err != nil {
-		return readyOrderKey{}, false, err
-	}
-	created, known := workflowReadyCreatedAt(item)
-	if !known {
-		// Every normal provider item is required to carry its run's authoritative
-		// creation instant. Falling back to a synthetic bucket would recreate the
-		// rejected second ordering plane and make the page boundary unstable.
-		return readyOrderKey{}, false, failure("internal_error", "workflow ready item has no authoritative creation time")
-	}
-	return liveReadyOrderKey(created, now, priority, item.Revision), true, nil
-}
-
-func combinedReadyItems(durable []Bead, durableKeys map[string]readyOrderKey, workflow []workflowplugin.ItemView, now time.Time) ([]Bead, map[string]readyOrderKey, error) {
+func (o *Ontology) combinedReadyItems(durable []Bead, durableKeys map[string]readyOrderKey, workflow []workflowplugin.ItemView, now time.Time) ([]Bead, map[string]readyOrderKey, error) {
 	entries := make([]combinedReadyEntry, 0, len(durable)+len(workflow))
 	keys := make(map[string]readyOrderKey, len(durable)+len(workflow))
 	for _, item := range durable {
@@ -632,31 +628,26 @@ func combinedReadyItems(durable []Bead, durableKeys map[string]readyOrderKey, wo
 		if !ok {
 			return nil, nil, failure("internal_error", "durable ready order is missing a candidate key")
 		}
-		entries = append(entries, combinedReadyEntry{item: item, key: key, knownCreate: true})
+		entries = append(entries, combinedReadyEntry{item: item, key: key})
 		keys[item.ID] = key
 	}
 	for _, item := range workflow {
 		bead := workflowBead(item)
-		key, known, err := workflowReadyOrderKey(item, now)
+		effective := o.effective(item.Project)
+		if !effective.LegacyContract() && !effective.ReadyFieldsPass(ontology.BeadState{Type: bead.Type, Status: bead.Status, Fields: bead.Fields}) {
+			continue
+		}
+		key, err := workflowReadyOrderKey(effective, bead, now)
 		if err != nil {
 			return nil, nil, err
 		}
-		entries = append(entries, combinedReadyEntry{item: bead, key: key, knownCreate: known, plane: 1})
+		entries = append(entries, combinedReadyEntry{item: bead, key: key, plane: 1})
 		keys[bead.ID] = key
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
 		a, b := entries[i], entries[j]
-		if a.key.Bucket != b.key.Bucket {
-			return a.key.Bucket < b.key.Bucket
-		}
-		if a.key.Rank != b.key.Rank {
-			return a.key.Rank < b.key.Rank
-		}
-		if a.knownCreate != b.knownCreate {
-			return a.knownCreate
-		}
-		if a.knownCreate && !a.key.CreatedAt.Equal(b.key.CreatedAt) {
-			return a.key.CreatedAt.Before(b.key.CreatedAt)
+		if n := compareReadyPosition(a.key, b.key); n != 0 {
+			return n < 0
 		}
 		if a.item.ID != b.item.ID {
 			return a.item.ID < b.item.ID
@@ -692,20 +683,34 @@ func spreadClaimNextItems(items []Bead, seed string, order ...map[string]readyOr
 	}
 	ordered := append([]Bead(nil), items...)
 	for start := 0; start < len(ordered); {
-		groupPriority, err := beadPriority(ordered[start])
-		if err != nil {
-			return nil, err
-		}
-		end := start + 1
-		for end < len(ordered) {
-			priority, err := beadPriority(ordered[end])
+		var groupPriority int
+		if len(order) > 0 {
+			key := order[0][ordered[start].ID]
+			// The authored tuple includes an ID tie-breaker, so distinct rows are
+			// never interchangeable for a marked queue.
+			if key.declared != nil {
+				start++
+				continue
+			}
+			groupPriority = key.sourceRank
+		} else {
+			var err error
+			groupPriority, err = beadPriority(ordered[start])
 			if err != nil {
 				return nil, err
 			}
-			same := priority == groupPriority
-			if len(order) != 0 {
-				a, b := order[0][ordered[start].ID], order[0][ordered[end].ID]
-				same = a.Bucket == b.Bucket && a.Rank == b.Rank && a.CreatedAt.Equal(b.CreatedAt)
+		}
+		end := start + 1
+		for end < len(ordered) {
+			var same bool
+			if len(order) > 0 {
+				same = compareReadyPosition(order[0][ordered[start].ID], order[0][ordered[end].ID]) == 0
+			} else {
+				rank, err := beadPriority(ordered[end])
+				if err != nil {
+					return nil, err
+				}
+				same = rank == groupPriority
 			}
 			if !same {
 				break
@@ -903,7 +908,7 @@ func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, 
 		}
 		workflowItems = filtered
 	}
-	items, keys, err := combinedReadyItems(durable, durableKeys, workflowItems, combined.now)
+	items, keys, err := s.ontology.combinedReadyItems(durable, durableKeys, workflowItems, combined.now)
 	if err != nil {
 		return BeadPage{}, err
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -155,18 +156,9 @@ func Defaults(e Effective, state BeadState) (BeadState, []Violation) {
 	if copy.Fields == nil {
 		copy.Fields = map[string]any{}
 	}
-	if field, declared := t.Fields["priority"]; declared {
-		if _, present := copy.Fields["priority"]; !present && field.Default != nil {
-			copy.Fields["priority"] = field.Default
-		}
-	}
-	if field, declared := t.Fields["template"]; declared {
-		if _, present := copy.Fields["template"]; !present {
-			if copy.Template {
-				copy.Fields["template"] = true
-			} else if field.Default != nil {
-				copy.Fields["template"] = field.Default
-			}
+	if e.LegacyContract() && copy.Template {
+		if _, exists := copy.Fields[legacyFlagField]; !exists {
+			copy.Fields[legacyFlagField] = true
 		}
 	}
 	for name, field := range t.Fields {
@@ -257,13 +249,8 @@ func Validate(e Effective, before, after *BeadState, method string, facts GuardF
 	if !ok || t.Archived {
 		return append(violations, invalid("type", "unknown or archived type")...)
 	}
-	if _, declared := t.Fields["priority"]; declared {
-		_, priorityViolations := e.Priority(*after)
-		violations = append(violations, priorityViolations...)
-	}
-	if _, declared := t.Fields["template"]; declared {
-		_, templateViolations := e.TemplateValue(*after)
-		violations = append(violations, templateViolations...)
+	if e.LegacyContract() && after.Template && after.Fields[legacyFlagField] == false {
+		violations = append(violations, invalid("fields."+legacyFlagField, "record view contradicts field value")...)
 	}
 	if e.degraded[after.Type] {
 		return append(violations, Violation{Code: "subscriber_unavailable", Field: "type", Message: "type is degraded: field owner unavailable"})
@@ -276,11 +263,6 @@ func Validate(e Effective, before, after *BeadState, method string, facts GuardF
 	for _, name := range keys(after.Fields) {
 		if isAwaitMember(name) {
 			continue
-		}
-		if name == "priority" || name == "template" {
-			if _, declared := t.Fields[name]; declared {
-				continue
-			}
 		}
 		if isGateField(name) {
 			continue
@@ -321,7 +303,7 @@ func Validate(e Effective, before, after *BeadState, method string, facts GuardF
 			violations = append(violations, Violation{Code: "ontology_use_slot_verb", Field: "status", Message: "new beads must enter the selected create status"})
 		}
 		if facts.TargetStatus != nil && target != w.Initial {
-			matched, guards := transitionGuards(w, w.Initial, target, *after, facts)
+			matched, guards := e.transitionGuards(w, w.Initial, target, *after, facts)
 			violations = append(violations, guards...)
 			if !matched {
 				violations = append(violations, invalid("status", "transition from initial is not allowed")...)
@@ -348,7 +330,7 @@ func Validate(e Effective, before, after *BeadState, method string, facts GuardF
 	if category, found := e.Category(before.Status); !found || (slot == Claim && !category.ReadyEligible()) {
 		return append(violations, invalid("status", "claim requires an unstarted source")...)
 	}
-	matched, guardViolations := transitionGuards(w, before.Status, target, *after, facts)
+	matched, guardViolations := e.transitionGuards(w, before.Status, target, *after, facts)
 	violations = append(violations, guardViolations...)
 	if !matched {
 		violations = append(violations, invalid("status", "transition is not allowed")...)
@@ -372,11 +354,11 @@ func ValidateCloseSettlement(e Effective, before, after *BeadState, facts GuardF
 	}
 	violations := Validate(e, before, after, "bead.update", facts)
 	w := e.document.Workflows[e.document.Types[before.Type].Workflow]
-	_, guards := transitionGuards(w, before.Status, target, *after, facts)
+	_, guards := e.transitionGuards(w, before.Status, target, *after, facts)
 	return append(violations, guards...)
 }
 
-func transitionGuards(w Workflow, from, to string, after BeadState, facts GuardFacts) (bool, []Violation) {
+func (e Effective) transitionGuards(w Workflow, from, to string, after BeadState, facts GuardFacts) (bool, []Violation) {
 	matched := false
 	var violations []Violation
 	for _, rule := range w.Transitions {
@@ -385,7 +367,7 @@ func transitionGuards(w Workflow, from, to string, after BeadState, facts GuardF
 		}
 		matched = true
 		for _, guard := range rule.Guards {
-			violations = append(violations, evaluateGuard(guard, after, facts)...)
+			violations = append(violations, e.evaluateGuard(guard, after, facts)...)
 		}
 	}
 	return matched, violations
@@ -399,22 +381,7 @@ const DefaultPriority = 2
 // parsing or range rules. JSON numbers remain lossless until the checked 0..4
 // conversion; string, boolean, fractional and null values are refused.
 func Priority(state BeadState) (int, []Violation) {
-	value, present := state.Fields["priority"]
-	if !present {
-		return DefaultPriority, nil
-	}
-	if !validValue(Field{Type: "integer"}, value) {
-		return 0, invalid("fields.priority", "priority must be an integer from P0 through P4")
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return 0, invalid("fields.priority", "priority must be an integer from P0 through P4")
-	}
-	priority, err := model.Natural(string(data)).Uint64()
-	if err != nil || priority > 4 {
-		return 0, invalid("fields.priority", "priority must be an integer from P0 through P4")
-	}
-	return int(priority), nil
+	return HistoricalReadyRank(state.Fields)
 }
 
 // IsTemplate validates the fixed kernel template flag. Adapters must preserve
@@ -422,7 +389,7 @@ func Priority(state BeadState) (int, []Violation) {
 // Template member remains a trusted compatibility view for existing callers;
 // it cannot override a contradictory raw value.
 func IsTemplate(state BeadState) (bool, []Violation) {
-	value, present := state.Fields["template"]
+	value, present := state.Fields[legacyFlagField]
 	if !present {
 		return state.Template, nil
 	}
@@ -433,7 +400,7 @@ func IsTemplate(state BeadState) (bool, []Violation) {
 	return flag, nil
 }
 
-func evaluateGuard(guard Guard, after BeadState, facts GuardFacts) []Violation {
+func (e Effective) evaluateGuard(guard Guard, after BeadState, facts GuardFacts) []Violation {
 	failed := false
 	switch guard.Kind {
 	case FieldsRequired:
@@ -449,9 +416,8 @@ func evaluateGuard(guard Guard, after BeadState, facts GuardFacts) []Violation {
 		failed = facts.NoOpenChildren == nil || !*facts.NoOpenChildren
 	case NoOpenBlockers:
 		failed = facts.NoOpenBlockers == nil || !*facts.NoOpenBlockers
-	case NotTemplate:
-		flag, problems := IsTemplate(after)
-		failed = flag || len(problems) != 0
+	case FieldEquals, NotTemplate:
+		failed = !e.FieldGuardPasses(guard, after)
 	case GatesResolved:
 		for _, kind := range guard.Kinds {
 			failed = failed || !facts.Gates[kind]
@@ -514,14 +480,11 @@ func numericWithinBounds(field Field, encoded string) bool {
 	if field.Minimum == nil && field.Maximum == nil {
 		return true
 	}
-	rational, ok := new(big.Rat).SetString(encoded)
-	if !ok {
+	value := decimalOf(encoded)
+	if field.Minimum != nil && value.compare(decimalOf(strconv.FormatInt(*field.Minimum, 10))) < 0 {
 		return false
 	}
-	if field.Minimum != nil && rational.Cmp(new(big.Rat).SetInt64(*field.Minimum)) < 0 {
-		return false
-	}
-	if field.Maximum != nil && rational.Cmp(new(big.Rat).SetInt64(*field.Maximum)) > 0 {
+	if field.Maximum != nil && value.compare(decimalOf(strconv.FormatInt(*field.Maximum, 10))) > 0 {
 		return false
 	}
 	return true
@@ -586,7 +549,7 @@ func (e Effective) Priority(state BeadState) (int, []Violation) {
 	if !declared {
 		return 0, nil
 	}
-	value, present := state.Fields["priority"]
+	value, present := state.Fields[legacyRankField]
 	if !present {
 		value = field.Default
 		if value == nil {
@@ -614,7 +577,7 @@ func (e Effective) TemplateValue(state BeadState) (bool, []Violation) {
 	if !declared {
 		return false, nil
 	}
-	value, present := state.Fields["template"]
+	value, present := state.Fields[legacyFlagField]
 	if !present {
 		if field.Default != nil {
 			value = field.Default

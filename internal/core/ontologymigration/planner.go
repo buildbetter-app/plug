@@ -74,7 +74,7 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 			continue
 		}
 		used[d.ID] = false
-		if err := directiveShape(d); err != nil {
+		if err := directiveShape(req.Candidate.Snapshot.Effective(d.Target.Project), d); err != nil {
 			refuse(Refusal{Code: "invalid_params", Directive: d.ID, Message: err.Error()})
 			continue
 		}
@@ -276,7 +276,7 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 			sort.Slice(checked, func(i, j int) bool { return digest(checked[i]) < digest(checked[j]) })
 			row.PreRuns = append(row.PreRuns, PreRun{Binding: binding.ID, Violations: checked})
 		}
-		report.Grandfathered += dispose(row, matchingDirectives(valid, row.Before), used, refuse)
+		report.Grandfathered += dispose(req.Candidate.Snapshot.Effective(row.After.State.Project), row, matchingDirectives(valid, row.Before), used, refuse)
 	}
 	for _, d := range valid {
 		if !used[d.ID] {

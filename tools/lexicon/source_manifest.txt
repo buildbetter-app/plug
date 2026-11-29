@@ -319,6 +319,7 @@ internal/core/nativeprojection/source_projection.go
 internal/core/ontology/BUILD.bazel
 internal/core/ontology/await_members.go
 internal/core/ontology/await_members_test.go
+internal/core/ontology/behavior.go
 internal/core/ontology/check.go
 internal/core/ontology/compile.go
 internal/core/ontology/compile_test.go

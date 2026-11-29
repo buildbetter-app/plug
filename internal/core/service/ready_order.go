@@ -1,11 +1,13 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"sort"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -18,7 +20,11 @@ const (
 
 // The consumer uses the pipeline-owned persisted shape and codec. Semantic
 // bucket/rank classification and P74 freshness remain B01's responsibility.
-type readyOrderKey = pipeline.ReadySortKey
+type readyOrderKey struct {
+	pipeline.ReadySortKey
+	declared   ontology.ReadyTuple
+	sourceRank int // used by the historical queue rotation and cursor commitments
+}
 
 // ReadySortKey supplies the pipeline-owned rank producer with the pure B01
 // bucket/rank rule. Unknown legacy creation time remains unknown; membership
@@ -32,8 +38,8 @@ func ReadySortKey(doc pipeline.Document, at time.Time) (bucket int, rank int, kn
 	if !known {
 		return 0, 0, false, nil
 	}
-	p, err := priority(doc)
-	if err != nil {
+	p, problems := ontology.HistoricalReadyRank(doc.Fields)
+	if err := violationsError(problems); err != nil {
 		return 0, 0, false, err
 	}
 	key := liveReadyOrderKey(createdAt, at, p, model.Natural64(0))
@@ -44,11 +50,16 @@ func ReadySortKey(doc pipeline.Document, at time.Time) (bucket int, rank int, kn
 // adapter. Pipeline can consume this optional capability without importing
 // service and creating a package cycle.
 func (o *Ontology) ReadySortKey(doc pipeline.Document, at time.Time) (bucket int, rank int, known bool, err error) {
+	if !o.effective(doc.Project).LegacyContract() {
+		// A marked ontology can order by any scalar tuple. The old integer cache
+		// cannot represent this order; the pinned source row supplies the tuple.
+		return 0, 0, false, nil
+	}
 	return ReadySortKey(doc, at)
 }
 
 func liveReadyOrderKey(createdAt, at time.Time, priority int, revision model.Revision) readyOrderKey {
-	key := readyOrderKey{CreatedAt: createdAt, RankedAt: at, Revision: revision}
+	key := readyOrderKey{ReadySortKey: pipeline.ReadySortKey{CreatedAt: createdAt, RankedAt: at, Revision: revision}, sourceRank: priority}
 	// The reference CASE uses >=: a bead exactly 48 hours old is recent.
 	if createdAt.Before(at.Add(-readyRecentWindow)) {
 		key.Bucket, key.Rank = 1, 999
@@ -61,8 +72,8 @@ func liveReadyOrderKey(createdAt, at time.Time, priority int, revision model.Rev
 // readyOrderKeys reads the same pinned snapshot as the complete graph. Missing
 // or outdated projections are repaired in the answer from real creation time;
 // this read never publishes a derived changeset or invents a creation instant.
-func readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]storedBead, now time.Time) (map[string]readyOrderKey, error) {
-	stored := map[string]readyOrderKey{}
+func (o *Ontology) readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]storedBead, now time.Time) (map[string]readyOrderKey, error) {
+	stored := map[string]pipeline.ReadySortKey{}
 	rows, err := r.DerivedRows(ctx, driver.DerivedSortKey, readyOrderPrefix)
 	if err != nil {
 		return nil, mapped(err)
@@ -83,7 +94,17 @@ func readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]store
 		if !known {
 			return nil, &model.Error{Message: "ready order requires persisted creation time", Data: model.ErrorData{Code: "internal_error", Details: map[string]any{"reason": "ready_creation_time_unavailable"}}}
 		}
-		p, err := priority(row.doc)
+		effective := o.effective(row.doc.Project)
+		if !effective.LegacyContract() {
+			tuple, problems := effective.ReadyTuple(row.doc.Type, id, row.doc.Fields, createdAt)
+			if len(problems) != 0 {
+				return nil, failure("internal_error", "invalid persisted ready order field")
+			}
+			keys[id] = readyOrderKey{ReadySortKey: pipeline.ReadySortKey{CreatedAt: createdAt}, declared: tuple}
+			continue
+		}
+		p, problems := ontology.HistoricalReadyRank(row.doc.Fields)
+		err := violationsError(problems)
 		if err != nil {
 			return nil, err
 		}
@@ -95,7 +116,7 @@ func readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]store
 			if key.Bucket != expected.Bucket || key.Rank != expected.Rank {
 				return nil, failure("internal_error", "persisted ready order disagrees with its source")
 			}
-			keys[id] = key
+			keys[id] = readyOrderKey{ReadySortKey: key, sourceRank: p}
 			continue
 		}
 		keys[id] = liveReadyOrderKey(createdAt, now, p, row.record.Revision)
@@ -103,17 +124,29 @@ func readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]store
 	return keys, nil
 }
 
+func compareReadyPosition(a, b readyOrderKey) int {
+	if a.declared != nil && b.declared != nil {
+		return a.declared.Compare(b.declared)
+	}
+	if a.declared != nil {
+		return 1
+	}
+	if b.declared != nil {
+		return -1
+	}
+	if n := cmp.Compare(a.Bucket, b.Bucket); n != 0 {
+		return n
+	}
+	if n := cmp.Compare(a.Rank, b.Rank); n != 0 {
+		return n
+	}
+	return a.CreatedAt.Compare(b.CreatedAt)
+}
+
 func sortReadyIDs(ids []string, keys map[string]readyOrderKey) {
 	sort.Slice(ids, func(i, j int) bool {
-		a, b := keys[ids[i]], keys[ids[j]]
-		if a.Bucket != b.Bucket {
-			return a.Bucket < b.Bucket
-		}
-		if a.Rank != b.Rank {
-			return a.Rank < b.Rank
-		}
-		if !a.CreatedAt.Equal(b.CreatedAt) {
-			return a.CreatedAt.Before(b.CreatedAt)
+		if n := compareReadyPosition(keys[ids[i]], keys[ids[j]]); n != 0 {
+			return n < 0
 		}
 		return ids[i] < ids[j]
 	})

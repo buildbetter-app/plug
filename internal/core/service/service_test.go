@@ -2028,3 +2028,61 @@ func TestStoredFieldsUseRecordRevisionAcrossCutover(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkedWorkflowReadyClaimAndCloseUseDeclaredFields(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	doc := ontology.DeclaredDefaultDocument()
+	issue := doc.Types["issue"]
+	delete(issue.Fields, "template")
+	issue.Fields["priority"] = ontology.Field{Type: "string"}
+	issue.Fields["urgency"] = ontology.Field{Type: "number"}
+	issue.Fields["is_blueprint"] = ontology.Field{Type: "boolean", Default: false}
+	wf := doc.Workflows[issue.Workflow]
+	wf.ReadyOrder = []ontology.SortField{{Field: "fields.urgency", Direction: "desc"}, {Field: "id", Direction: "asc"}}
+	for _, rule := range wf.Transitions {
+		for i, g := range rule.Guards {
+			if g.Kind == ontology.FieldEquals {
+				rule.Guards[i].Field = "fields.is_blueprint"
+			}
+		}
+	}
+	doc.Workflows[issue.Workflow] = wf
+	snap, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(1)
+	snap, problems = snap.AtSourceRevision(rev, &rev)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime := NewOntology(snap.Effective)
+	writer := pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime), pipeline.WithClock(func() time.Time { return f.now }))
+	f.svc = New(f.store, f.lease, writer, WithOntology(runtime), WithClock(func() time.Time { return f.now }))
+	create := func(urgency json.Number, blueprint bool) model.Ref {
+		t.Helper()
+		result, err := f.svc.Create(ctx, anonymous, CreateRequest{Type: "issue", Fields: map[string]any{"priority": "display only", "urgency": urgency, "is_blueprint": blueprint}}, meta(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Results[0].Ref
+	}
+	low := create("9007199254740992", false)
+	high := create("9007199254740993", false)
+	blueprint := create("9007199254741000", true)
+	ready, err := f.svc.Ready(ctx, anonymous, ReadyRequest{Project: "local"})
+	if err != nil || len(ready.Items) != 2 || ready.Items[0].ID != high.ID || ready.Items[1].ID != low.ID {
+		t.Fatalf("declared ready order and claim guard: %+v %v", ready, err)
+	}
+	result, err := f.svc.ClaimNextWithOutcome(ctx, anonymous, ClaimNextRequest{Project: "local"}, meta(t))
+	if err != nil || result == nil || len(result.Commit.Results) != 1 || result.Commit.Results[0].Ref.ID != high.ID {
+		t.Fatalf("declared claim order: %+v %v", result, err)
+	}
+	_, err = f.svc.Close(ctx, anonymous, CloseRequest{ID: blueprint}, meta(t))
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = f.svc.Close(ctx, anonymous, CloseRequest{ID: low}, meta(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
