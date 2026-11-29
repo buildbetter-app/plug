@@ -20,6 +20,16 @@ import (
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
+// Demotion requires restart persistence before it evaluates the rollback
+// policy. As in the original memory fixture, enable that admission to test
+// the policy, forwarding the graph and checkpoint methods to the real store.
+type rollbackPersistentCheckpoints struct {
+	driver.Store
+	driver.WorkflowCheckpointStore
+}
+
+func (rollbackPersistentCheckpoints) Persistent() bool { return true }
+
 type rollbackWindowRuntime struct {
 	store     driver.Store
 	lease     driver.ActiveLease
@@ -73,6 +83,9 @@ func (r *rollbackWindowRuntime) installWorkflow(t *testing.T) {
 	checkpoints, err := driver.RequireWorkflowCheckpointStore(r.store, r.lease)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if checkpoints.WorkflowCheckpointLifetime() == driver.CheckpointLifetimeProcess {
+		checkpoints = rollbackPersistentCheckpoints{r.store, checkpoints}
 	}
 	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, r.lease)
 	if err != nil {
