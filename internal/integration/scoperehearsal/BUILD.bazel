@@ -43,6 +43,7 @@ go_test(
         "//internal/plugins/authzfixed",
         "//internal/server/authzrpc",
         "//internal/core/dumpformat",
+        "//internal/core/events",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/ontologyops",

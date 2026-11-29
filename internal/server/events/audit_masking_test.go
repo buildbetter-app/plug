@@ -308,3 +308,107 @@ func TestReadableOwnerMasksHiddenRelationProvenanceInListAndWatch(t *testing.T) 
 		})
 	}
 }
+
+func TestPointPolicyMasksBothEventImagesAndRetainsIndependentDenials(t *testing.T) {
+	f := newFixture(t)
+	body := func(value string) map[string]any {
+		return map[string]any{
+			"parent":         map[string]any{"id": "concealed"},
+			"parentMetadata": map[string]any{"nativeExtensions": map[string]any{"beads.thread_id": "99"}},
+			"links": []any{
+				map[string]any{"kind": "blocks", "to": map[string]any{"id": "concealed"}, "properties": map[string]any{"secret": value}},
+				map[string]any{"kind": "blocks", "to": map[string]any{"id": "shown"}, "properties": map[string]any{"public": value}},
+				map[string]any{"kind": "relates-to", "to": map[string]any{"id": "opaque-external"}, "targetKind": "external"},
+			},
+		}
+	}
+	f.commit(t, time.Time{}, change{id: "owner", kind: "bead", op: model.OpCreate, fields: body("before")})
+	const hidden = "/links/blocks/concealed/properties/secret"
+	const public = "/links/blocks/shown/properties/public"
+	f.commit(t, time.Time{}, change{id: "owner", kind: "bead", op: model.OpLink, fields: body("after"), paths: []string{hidden, public, "/parentMetadata"}})
+	deny := "concealed"
+	unavailable := errors.New("point policy unavailable")
+	point := NodeAuthorization{Store: f.store, Policy: core.AllowAll{}, ReadNode: func(_ context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+		if by.ID != "reader" || current.Snapshot().At == nil || current.Snapshot().At.String() != "2" || ref.ID == "opaque-external" {
+			t.Fatalf("unexpected current point check: %s %+v %+v", by.ID, current.Snapshot(), ref)
+		}
+		if deny == "unavailable" {
+			return unavailable
+		}
+		if ref.ID == deny {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		return nil
+	}}
+	f.reader.Authorization = point
+	req := request()
+	req.Filter = core.Filter{Types: []string{string(model.EventBeadLinked)}}
+	page, err := f.service.List(f.ctx, req)
+	if err != nil || len(page.Events) != 1 || page.Events[0].Durable == nil {
+		t.Fatalf("list: %+v %v", page, err)
+	}
+	e := page.Events[0].Durable
+	for _, side := range []map[string]any{e.Before, e.After} {
+		parent := side["parent"].(map[string]any)
+		if len(side["links"].([]any)) != 2 || len(parent) != 1 || parent["exists"] != true {
+			t.Fatalf("wrong node projection: %+v", side)
+		}
+	}
+	raw, err := json.Marshal(e)
+	if err != nil || strings.Contains(string(raw), "concealed") || strings.Contains(string(raw), "secret") ||
+		strings.Contains(string(raw), "parentMetadata") || strings.Contains(string(raw), "thread_id") ||
+		!reflect.DeepEqual(e.Changed, []string{public}) || !reflect.DeepEqual(e.SetBy, map[string]string{strings.TrimPrefix(public, "/"): "request"}) {
+		t.Fatalf("projection lost visible provenance or disclosed a hidden endpoint: %s %v", raw, err)
+	}
+	deny = "owner"
+	if page, err := f.service.List(f.ctx, req); err != nil || len(page.Events) != 0 {
+		t.Fatalf("denied owner returned: %+v %v", page, err)
+	}
+	deny = "unavailable"
+	if page, err := f.service.List(f.ctx, req); !errors.Is(err, unavailable) || page.Cursor != "" || len(page.Events) != 0 {
+		t.Fatalf("unavailable point policy published a page: %+v %v", page, err)
+	}
+	// Even an unavailable point policy must never override an independent denial.
+	point.Policy = denyOrdinaryEvent{}
+	f.reader.Authorization = point
+	if page, err := f.service.List(f.ctx, req); err != nil || len(page.Events) != 0 {
+		t.Fatalf("independent denial did not suppress the event: %+v %v", page, err)
+	}
+}
+
+type denyOrdinaryEvent struct{ core.AllowAll }
+
+func (denyOrdinaryEvent) Read(context.Context, model.PrincipalRef, model.DurableEvent) (core.Visibility, error) {
+	return core.Visibility{}, nil
+}
+
+func TestSourceAnchoredEdgeEventRequiresBothCurrentEndpoints(t *testing.T) {
+	f := newFixture(t)
+	edge := model.DurableEvent{
+		Type: "edge.created", Resource: "bead/member",
+		Changed: []string{"/links/assigned/team/properties/secret"}, SetBy: map[string]string{"link:8:assigned4:team": "private-plugin"},
+		After: map[string]any{"source": map[string]any{"type": "issue", "id": "member"}, "target": map[string]any{"type": "team", "id": "team"},
+			"relation": "assigned", "properties": map[string]any{"secret": "private"}, "sourceName": "private-source", "provider": "private-provider"},
+	}
+	for _, denied := range []string{"member", "team", ""} {
+		var seen []string
+		point := NodeAuthorization{Store: f.store, Policy: core.AllowAll{}, ReadNode: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			seen = append(seen, ref.ID)
+			if ref.ID == denied {
+				return &model.Error{Data: model.ErrorData{Code: "not_found"}}
+			}
+			return nil
+		}}
+		visible, err := point.Read(f.ctx, request().Principal, edge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if denied != "" {
+			if visible.Readable || visible.PreviouslyVisible || visible.Before != nil || visible.After != nil {
+				t.Fatalf("edge with denied %s disclosed metadata: %+v", denied, visible)
+			}
+		} else if !visible.Readable || !reflect.DeepEqual(visible.After, edge.After) || !reflect.DeepEqual(seen, []string{"member", "team"}) {
+			t.Fatalf("complete edge: %+v, checks %v", visible, seen)
+		}
+	}
+}

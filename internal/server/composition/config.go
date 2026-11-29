@@ -938,6 +938,13 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Materializer:  servertsevents.HistoryMaterializer{Store: r.Store, ValidateBead: r.Service.ValidateHistoricalBead},
 		Authorization: eventAuthorization,
 	}
+	marked, err := r.Service.NodeReferencesEnabled(r.ctx)
+	if err != nil {
+		return fmt.Errorf("composition: bind event point authorization: %w", err)
+	}
+	if marked {
+		eventReader.Authorization = servertsevents.NodeAuthorization{Policy: eventAuthorization, Store: r.Store, ReadNode: nodeAccess}
+	}
 	eventService := &servertsevents.Service{Reader: eventReader, Cursors: cursors}
 	eventProvider.events = eventService
 	checkpoints, err := servertsevents.NewCheckpoints(r.Store, r.Lease)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -432,5 +433,59 @@ func TestAuthorizationPortRechecksEveryNoticeResourceBeforeDelivery(t *testing.T
 				}
 			})
 		}
+	}
+}
+
+func TestQueuedRelationRevocationMasksImagesAndProvenanceAtDelivery(t *testing.T) {
+	f := newWatchFixture(t, 8, 5*time.Millisecond, time.Second)
+	var revoked atomic.Bool
+	f.manager.config.Events.Reader.Authorization = serverevents.NodeAuthorization{
+		Policy: coreevents.AllowAll{}, Store: f.store,
+		ReadNode: func(_ context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			if by.ID != "reader" || current.Snapshot().At == nil {
+				return fmt.Errorf("unexpected point-read binding")
+			}
+			if ref.ID == "concealed" && revoked.Load() {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	}
+	sub := f.open(t, f.request("queued-link"))
+	_ = nextFrame(t, sub, time.Second)
+	const body = `{"parent":{"id":"concealed"},"parentMetadata":{"nativeExtensions":{"beads.thread_id":"99"}},"links":[{"kind":"blocks","to":{"id":"concealed"},"properties":{"confidential":"secret-value"}},{"kind":"blocks","to":{"id":"shared"},"properties":{"public":"seen"}}]}`
+	_, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: model.RefByID("owner", "0"), Kind: "bead", Op: model.OpCreate, Body: []byte(body),
+		ChangedPaths: []string{"/links/blocks/concealed/properties/confidential", "/links/blocks/shared/properties/public", "/parentMetadata"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitQueued(t, sub)
+	sub.watch.queueMu.Lock()
+	queued := <-sub.watch.queue
+	sub.watch.queue <- queued
+	sub.watch.queueMu.Unlock()
+	if len(queued.Events) != 1 || queued.Events[0].Durable == nil || queued.Events[0].Durable.SetBy["links/blocks/concealed/properties/confidential"] != "request" {
+		t.Fatalf("expected complete relation provenance in the queue: %+v", queued)
+	}
+	revoked.Store(true)
+	frame := nextFrame(t, sub, time.Second)
+	if len(frame.Events) != 1 || frame.Events[0].Durable == nil || frame.Cursor != queued.Cursor || frame.Terminal() {
+		t.Fatalf("lost readable owner or its queued cursor: %+v", frame)
+	}
+	e := frame.Events[0].Durable
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hidden := range []string{"concealed", "confidential", "secret-value", "parentMetadata", "thread_id"} {
+		if strings.Contains(string(raw), hidden) {
+			t.Fatalf("queued event disclosed %q: %s", hidden, raw)
+		}
+	}
+	if len(e.Changed) != 1 || e.Changed[0] != "/links/blocks/shared/properties/public" ||
+		len(e.SetBy) != 1 || e.SetBy["links/blocks/shared/properties/public"] != "request" || !strings.Contains(string(raw), "seen") {
+		t.Fatalf("lost readable link, value or provenance: %s", raw)
 	}
 }

@@ -1059,16 +1059,20 @@ func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error
 		if err != nil {
 			return Frame{}, err
 		}
-		if notice && (visibility.Redacted || !reflect.DeepEqual(visibility.Before, value.Before) || !reflect.DeepEqual(visibility.After, value.After)) {
+		joint := notice || coreevents.IsStandaloneEdge(value)
+		if joint && (visibility.Redacted || !reflect.DeepEqual(visibility.Before, value.Before) || !reflect.DeepEqual(visibility.After, value.After)) {
 			continue
 		}
 		if visibility.Readable {
-			value.Before, value.After = visibility.Before, visibility.After
+			value, err = coreevents.ProjectEvent(value, visibility)
+			if err != nil {
+				return Frame{}, err
+			}
 			checked = append(checked, model.Event{Category: model.EventDurable, Durable: &value})
 			continue
 		}
-		// A notice denial cannot reveal even that the notice existed.
-		if notice {
+		// A joint event can reveal a denied endpoint even through a reset.
+		if joint {
 			continue
 		}
 		if visibility.PreviouslyVisible {

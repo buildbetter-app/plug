@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/client"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
@@ -360,6 +361,60 @@ func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 					t.Fatalf("%s returned the wrong retained content for %s: %s", read.method, id, reply.JSON)
 				}
 			}
+		}
+	}
+}
+
+// The independent policy permits every event envelope while withholding its
+// images. Even ID-only historical envelopes require current node authority.
+type eventEnvelopePolicy struct{ coreevents.AllowAll }
+
+func (eventEnvelopePolicy) Read(context.Context, model.PrincipalRef, model.DurableEvent) (coreevents.Visibility, error) {
+	return coreevents.Visibility{Readable: true, Redacted: true}, nil
+}
+
+func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1)
+	by := model.PrincipalRef{Kind: "user", ID: "event-reader"}
+	denied := ""
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current",
+		Ontology: &composition.OntologyConfig{
+			Source:        service.StaticOntologySource(model.RefByID("ontology/test", "0")),
+			AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil },
+		},
+		EventAuthorization: eventEnvelopePolicy{},
+		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, r driver.Reader, ref model.Ref) error {
+			if caller.ID != by.ID || r.Snapshot().At == nil || *r.Snapshot().At != model.Natural64(proof.Commitment.Revision) {
+				t.Fatalf("retained event used the wrong policy snapshot: %+v %+v", caller, r.Snapshot())
+			}
+			if ref.ID == denied {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	c, err := client.New(inprocess.New(rt.RPC), "Current", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both owners were created in the first changeset. gone-1 was deleted
+	// before migration, but its retained event still follows current policy.
+	for _, tc := range []struct{ deny, want string }{{"task-1", "gone-1"}, {"gone-1", "task-1"}} {
+		denied = tc.deny
+		reply, err := c.Call(rpc.WithPrincipal(ctx, by), "event.list", map[string]any{"filter": map[string]any{"events": []string{"bead.created"}}, "limit": 1}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page struct{ Events []model.Event }
+		if err := json.Unmarshal(reply.JSON, &page); err != nil || len(page.Events) != 1 || page.Events[0].Durable == nil ||
+			page.Events[0].Durable.Resource != "bead/"+tc.want || bytes.Contains(reply.JSON, []byte(tc.deny)) {
+			t.Fatalf("current denial of %q: %s (%v)", tc.deny, reply.JSON, err)
 		}
 	}
 }
