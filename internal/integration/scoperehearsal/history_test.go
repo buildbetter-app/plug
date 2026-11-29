@@ -147,7 +147,7 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 			name = "dedicated_view_policy"
 		}
 		t.Run(name, func(t *testing.T) {
-			var denyChild bool
+			var denyChild, denyView bool
 			var pointCalls, viewCalls, batchCalls int
 			var viewDenies bool
 			cfg := composition.Config{
@@ -160,7 +160,7 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 						t.Fatalf("historical view authorized against wrong principal or snapshot: %+v @ %v", caller, at)
 					}
 					switch {
-					case ref.ID == privateID:
+					case ref.ID == privateID || ref.ID == "issues" && denyView:
 						return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 					case ref.ID == "task-1" && denyChild:
 						return &model.Error{Data: model.ErrorData{Code: "not_found"}}
@@ -250,6 +250,27 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 						t.Fatalf("view policy denial was lost: %s, %v", reply.JSON, err)
 					}
 				}
+			}
+			// Revoke the saved view itself while its rows remain readable. Run,
+			// explain and the watch resolver must lose the same definition.
+			denyChild, viewDenies, denyView = false, false, true
+			for _, readView := range []struct {
+				method string
+				params map[string]any
+			}{
+				{"view.run", map[string]any{"viewId": "issues", "asOf": map[string]any{"revision": historical}}},
+				{"view.explain", map[string]any{"viewId": "issues", "itemId": "task-1"}},
+			} {
+				reply, err := c.Call(read, readView.method, readView.params, "")
+				var refused *wire.Error
+				if !errors.As(err, &refused) || refused.Data.Code != "not_found" || len(reply.JSON) != 0 {
+					t.Fatalf("revoked saved view in %s: %s %v", readView.method, reply.JSON, err)
+				}
+			}
+			binding, err := rt.Views.WatchBinding(ctx, by, "issues")
+			var hidden *model.Error
+			if !errors.As(err, &hidden) || hidden.Data.Code != "not_found" || binding.PolicyVersion != "" || binding.Incarnation != "" {
+				t.Fatalf("revoked saved view produced a watch binding: %+v %v", binding, err)
 			}
 			if pointCalls == 0 || dedicated && (viewCalls == 0 || batchCalls == 0) {
 				t.Fatalf("unexpected authorization routing: point=%d dedicated=%d", pointCalls, viewCalls)

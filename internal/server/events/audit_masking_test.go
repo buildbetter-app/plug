@@ -422,3 +422,28 @@ func TestSourceAnchoredEdgeEventRequiresBothCurrentEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkedRestrictedEventReaderSuppressesUnprojectableRecords(t *testing.T) {
+	f := newFixture(t)
+	restricted := false
+	point := NodeAuthorization{Store: f.store, Policy: core.AllowAll{}, Restricted: func() bool { return restricted }}
+	for _, resource := range []string{"memory/m", "ontology/source", "scope-mapping/move"} {
+		event := model.DurableEvent{Resource: resource, After: map[string]any{"retained": "content"}}
+		restricted = false
+		allowed, err := point.Read(f.ctx, request().Principal, event)
+		if err != nil || !allowed.Readable || !reflect.DeepEqual(allowed.After, event.After) {
+			t.Fatalf("whole-ledger event: %+v %v", allowed, err)
+		}
+		restricted = true
+		denied, err := point.Read(f.ctx, request().Principal, event)
+		if err != nil || denied.Readable || denied.PreviouslyVisible || denied.After != nil || denied.Before != nil {
+			t.Fatalf("restricted record event: %+v %v", denied, err)
+		}
+	}
+	point.Policy = denyOrdinaryEvent{previouslyVisible: true}
+	edge := model.DurableEvent{Type: model.EventEdgeCreated, Resource: "edge/membership"}
+	marker, err := point.Read(f.ctx, request().Principal, edge)
+	if err != nil || marker.Readable || marker.PreviouslyVisible {
+		t.Fatalf("denied edge returned a visibility marker: %+v %v", marker, err)
+	}
+}

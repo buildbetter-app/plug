@@ -447,6 +447,41 @@ func (a runtimeEventAuthorization) ReadResource(ctx context.Context, by model.Pr
 	return (coreevents.AllowAll{}).ReadResource(ctx, by, resource)
 }
 
+// The host resolves saved definitions under its own policy. The marked point
+// decision also covers the definition ID on execution, explanation and watch.
+type pointViewReader struct {
+	viewops.ViewReader
+	store driver.Store
+	read  service.NodeReadAccess
+}
+
+func (v pointViewReader) GetView(ctx context.Context, by model.PrincipalRef, id string) (viewops.Definition, error) {
+	check := func() error {
+		current, err := service.ReadAsOf(ctx, v.store, nil)
+		if err != nil {
+			return err
+		}
+		defer current.Close()
+		err = v.read(ctx, by, current, model.RefByID(id, "0"))
+		var denied *model.Error
+		if errors.As(err, &denied) && (denied.Data.Code == "forbidden" || denied.Data.Code == "not_found") {
+			return &model.Error{Data: model.ErrorData{Code: "not_found", Hint: "saved view was not found"}}
+		}
+		return err
+	}
+	if err := check(); err != nil {
+		return viewops.Definition{}, err
+	}
+	def, err := v.ViewReader.GetView(ctx, by, id)
+	if err != nil {
+		return viewops.Definition{}, err
+	}
+	if err := check(); err != nil {
+		return viewops.Definition{}, err
+	}
+	return def, nil
+}
+
 // Each view decision requires the current point grant as well as the view
 // policy. A historical content reader never supplies current authority.
 func viewPointAuthorization(store driver.Store, point service.NodeReadAccess, single viewops.AuthorizeRead, batch viewops.AuthorizeReadBatch) (viewops.AuthorizeRead, viewops.AuthorizeReadBatch) {
@@ -454,6 +489,17 @@ func viewPointAuthorization(store driver.Store, point service.NodeReadAccess, si
 		if single != nil {
 			if err := single(ctx, by, resource, project); err != nil {
 				return err
+			}
+		} else if batch != nil {
+			decisions, err := batch(ctx, by, []model.ResourceRef{resource})
+			if err != nil {
+				return err
+			}
+			if len(decisions) != 1 {
+				return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "batch view authorization returned incomplete decisions"}}
+			}
+			if !decisions[0] {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 			}
 		}
 		current, err := service.ReadAsOf(ctx, store, nil)
@@ -943,7 +989,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		return fmt.Errorf("composition: bind event point authorization: %w", err)
 	}
 	if marked {
-		eventReader.Authorization = servertsevents.NodeAuthorization{Policy: eventAuthorization, Store: r.Store, ReadNode: nodeAccess}
+		eventReader.Authorization = servertsevents.NodeAuthorization{Policy: eventAuthorization, Store: r.Store, ReadNode: nodeAccess, Restricted: r.Service.ReadPolicyInstalled}
 	}
 	eventService := &servertsevents.Service{Reader: eventReader, Cursors: cursors}
 	eventProvider.events = eventService
@@ -993,18 +1039,18 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if config.NativeImportOntology && meta.Head.IsZero() {
 		bootstrapOntology = ontology
 	}
+	viewReader := config.ViewReader
+	if marked && viewReader != nil {
+		viewReader = pointViewReader{ViewReader: viewReader, store: r.Store, read: nodeAccess}
+	}
 	viewRead, viewBatch := config.AuthorizeRead, config.AuthorizeReadBatch
 	if config.NodeReadAccess != nil {
-		marked, err := r.Service.NodeReferencesEnabled(r.ctx)
-		if err != nil {
-			return fmt.Errorf("composition: bind view point authorization: %w", err)
-		}
 		if marked || viewRead == nil && viewBatch == nil {
 			viewRead, viewBatch = viewPointAuthorization(r.Store, config.NodeReadAccess, viewRead, viewBatch)
 		}
 	}
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
-		Views:                config.ViewReader,
+		Views:                viewReader,
 		Readiness:            config.Readiness,
 		AuthorizeRead:        viewRead,
 		AuthorizeReadBatch:   viewBatch,

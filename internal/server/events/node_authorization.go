@@ -19,8 +19,9 @@ type NodeAuthorization struct {
 		core.Authorization
 		core.ResourceAuthorization
 	}
-	Store    driver.Store
-	ReadNode func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error
+	Restricted func() bool
+	Store      driver.Store
+	ReadNode   func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error
 }
 
 func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, event model.DurableEvent) (core.Visibility, error) {
@@ -31,6 +32,9 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 	owner, bead := strings.CutPrefix(event.Resource, "bead/")
 	edge := core.IsStandaloneEdge(event)
 	if !bead && !edge {
+		if a.Restricted == nil || a.Restricted() {
+			return core.Visibility{}, nil
+		}
 		return visible, nil
 	}
 	current, err := a.openCurrent(ctx)
@@ -58,6 +62,9 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 	// The independent policy may request a visibility-lost marker. Its
 	// resource name is also a disclosure and must pass the current point check.
 	if !visible.Readable {
+		if edge {
+			return core.Visibility{}, nil
+		}
 		return visible, nil
 	}
 	if edge {
