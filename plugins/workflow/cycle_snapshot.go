@@ -108,29 +108,39 @@ func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, er
 	return pinnedWorkflowImage{state: value, head: head, namespace: namespace, revision: revision}, nil
 }
 
-// ResolveActiveItemAt verifies present membership and ownership in one
-// read-only checkpoint observation tied to the caller's registry and policy.
-func (p *Provider) ResolveActiveItemAt(ctx context.Context, by model.PrincipalRef, ref model.Ref, meta model.WriteMeta, expected driver.CoreSnapshotExpectation) error {
+// ActiveItemLookup performs read-only membership and owner checks on the same
+// provider generation for every reference in a request.
+type ActiveItemLookup func(context.Context, model.PrincipalRef, model.Ref, model.WriteMeta) error
+
+func (p *Provider) ReadActiveItemLookupAt(ctx context.Context, expected driver.CoreSnapshotExpectation) (ActiveItemLookup, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	image, err := p.readPinnedImage(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if image.head != expected || p.incarnation != expected.Incarnation || !ref.IsID() || !ref.Branch.IsZero() {
-		return driver.ErrCheckpointConflict
+	if image.head != expected || p.incarnation != expected.Incarnation {
+		return nil, driver.ErrCheckpointConflict
 	}
-	item, ok := image.state.Items[ref.ID]
-	if !ok || p.authorized(item, by, meta) != nil {
-		return fail("not_found", "node was not found")
-	}
-	run, ok := image.state.Runs[item.RunID]
-	if !ok || item.ID != ref.ID || !workflowTarget(ref) || item.Project == "" || item.Owner.Project != item.Project ||
-		run.ID != item.RunID || !strings.HasPrefix(run.ID, "workflow:run/") || run.State != "active" ||
-		run.Project != item.Project || run.Owner != item.Owner || item.Owner.Principal == "" || !slices.Contains(run.ItemIDs, ref.ID) {
-		return fail("internal_error", "inconsistent workflow item membership")
-	}
-	return ctx.Err()
+	// The request only retains the member maps. It does not need the potentially
+	// large import provenance, operation receipts or cycle topology.
+	items, runs := image.state.Items, image.state.Runs
+	return func(ctx context.Context, by model.PrincipalRef, ref model.Ref, meta model.WriteMeta) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item, ok := items[ref.ID]
+		if !ok || !ref.IsID() || !ref.Branch.IsZero() || p.authorized(item, by, meta) != nil {
+			return fail("not_found", "node was not found")
+		}
+		run, ok := runs[item.RunID]
+		if !ok || item.ID != ref.ID || !workflowTarget(ref) || item.Project == "" || item.Owner.Project != item.Project ||
+			run.ID != item.RunID || !strings.HasPrefix(run.ID, "workflow:run/") || run.State != "active" ||
+			run.Project != item.Project || run.Owner != item.Owner || item.Owner.Principal == "" || !slices.Contains(run.ItemIDs, ref.ID) {
+			return fail("internal_error", "inconsistent workflow item membership")
+		}
+		return nil
+	}, nil
 }
 
 // StagedCycleGraph reads only the caller's detached ordered-operation image.

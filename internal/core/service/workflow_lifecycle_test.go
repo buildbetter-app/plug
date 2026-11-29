@@ -487,14 +487,23 @@ func TestRegisteredProviderNodeRequiresCurrentOwnedCheckpoint(t *testing.T) {
 				{StoreID: m.StoreID, Incarnation: "different", Head: *reader.Snapshot().At},
 				{StoreID: m.StoreID, Incarnation: m.Incarnation, Head: m.Head},
 			} {
-				if err := provider.ResolveActiveItemAt(ctx, owner, ref, workflowMeta(owner, "bead.get", req.Project, "test-agent"), head); !errors.Is(err, driver.ErrCheckpointConflict) {
+				if _, err := provider.ReadActiveItemLookupAt(ctx, head); !errors.Is(err, driver.ErrCheckpointConflict) {
 					t.Fatalf("foreign registry observation accepted: %+v %v", head, err)
 				}
+			}
+			// A batch pins the provider checkpoint independently of the graph
+			// head, which a workflow-only completion need not advance.
+			batchCtx := WithNodeReferenceCaller(ctx, req.Project, "test-agent")
+			if _, err := s.lookupNode(batchCtx, owner, reader, reader, id, driver.NameID, false); err != nil {
+				t.Fatal(err)
 			}
 			endMeta := meta(t)
 			endMeta.Method = "bead.close"
 			if _, err := provider.Close(ctx, owner, ref, "done", endMeta); err != nil {
 				t.Fatal(err)
+			}
+			if got, err := s.lookupNode(batchCtx, owner, reader, reader, id, driver.NameID, false); err != nil || got.ID != id {
+				t.Fatalf("batch mixed provider generations: %v %v", got, err)
 			}
 			_, err = lookup(owner, req.Project, "test-agent", false)
 			wantCode(t, err, "not_found")
