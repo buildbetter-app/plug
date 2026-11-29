@@ -1295,14 +1295,40 @@ func (r workflowInterleaveReader) Close() error {
 	return err
 }
 
+// Older restart-persistent drivers expose guarded checkpoint saves and the
+// standard graph transaction. RequireWorkflowCheckpointStore adapts this set.
+type workflowLegacyStore struct {
+	driver.Store
+	driver.CheckpointStore
+	driver.HeadGuardedCheckpointStore
+	lifetime driver.CheckpointLifetime
+}
+
+func (s workflowLegacyStore) Persistent() bool { return s.lifetime == driver.CheckpointLifetimeRestart }
+func (s workflowLegacyStore) WorkflowCheckpointLifetime() driver.CheckpointLifetime {
+	return s.lifetime
+}
+func (s workflowLegacyStore) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	tx, err := s.Store.Write(ctx, lease)
+	if err != nil {
+		return nil, err
+	}
+	return struct{ driver.WriteTx }{tx}, nil
+}
+
 // This forwarding adapter deliberately exposes precisely WorkflowCheckpointStore.
 // A caller choosing it still gets one pre-cutover issuance after unrelated writes.
 type workflowCheckpointOnly struct {
 	driver.WorkflowCheckpointStore
-	afterRead func()
+	afterRead           func()
+	observationConflict bool
 }
 
 func (s *workflowCheckpointOnly) ReadSourcePlaneSnapshot(ctx context.Context, v driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
+	if s.observationConflict {
+		s.observationConflict = false
+		return nil, driver.ErrCheckpointConflict
+	}
 	r, err := s.WorkflowCheckpointStore.ReadSourcePlaneSnapshot(ctx, v, keys)
 	if err != nil || s.afterRead == nil {
 		return r, err
@@ -1325,19 +1351,23 @@ func (r workflowCheckpointOnlyReader) Close() error {
 
 func TestPreCutoverWorkflowInvokeFencesOnlyTheMigrationMarker(t *testing.T) {
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
-		for _, narrow := range []bool{false, true} {
-			name := engine + "/graph"
-			if narrow {
-				name = engine + "/checkpoint_only"
-			}
-			t.Run(name, func(t *testing.T) {
+		for _, adapter := range []string{"graph", "checkpoint_only", "legacy_graph"} {
+			t.Run(engine+"/"+adapter, func(t *testing.T) {
 				ctx := t.Context()
 				fixture := b21Target(t, engine)
 				wrapped := &workflowInterleaveStore{Store: fixture.store, WorkflowCheckpointStore: fixture.cap}
 				var selected driver.WorkflowCheckpointStore = wrapped
 				hook := &wrapped.afterRead
-				if narrow {
-					forwarded := &workflowCheckpointOnly{WorkflowCheckpointStore: fixture.cap}
+				switch adapter {
+				case "legacy_graph":
+					legacy := workflowLegacyStore{Store: wrapped, CheckpointStore: fixture.cap, HeadGuardedCheckpointStore: fixture.cap, lifetime: fixture.cap.WorkflowCheckpointLifetime()}
+					adapted, err := driver.RequireWorkflowCheckpointStore(legacy, fixture.lease)
+					if err != nil {
+						t.Fatal(err)
+					}
+					selected = adapted
+				case "checkpoint_only":
+					forwarded := &workflowCheckpointOnly{WorkflowCheckpointStore: fixture.cap, observationConflict: true}
 					selected = forwarded
 					hook = &forwarded.afterRead
 				}
@@ -1439,7 +1469,7 @@ func TestPreCutoverWorkflowInvokeFencesOnlyTheMigrationMarker(t *testing.T) {
 						t.Fatalf("%s: head=%s want %s, checkpoint=%d want %d, err=%v", race, metadata.Head, head, cp.Generation, wantGeneration, err)
 					}
 				}
-				if narrow {
+				if adapter == "checkpoint_only" {
 					_, err = provider.Invoke(ctx, actor, request, b21WriteMeta("already-marked", "x.workflow.invoke"))
 					var e *model.Error
 					if !errors.As(err, &e) || e.Data.Code != model.CodeUnsupported {
