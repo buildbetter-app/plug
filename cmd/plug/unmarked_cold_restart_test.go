@@ -87,13 +87,19 @@ func coldOpen(t *testing.T, binary, dir, kind, project string) (*plugServerProce
 	start := time.Now()
 	s := startPlugServerBinary(t, dir, false, binary)
 	t.Cleanup(func() { s.stop(t) })
-	var h coldHealth
-	raw := coldCall(t, s.endpoint, project, "admin.health", "", nil).result(t)
-	if err := json.Unmarshal(raw, &h); err != nil || h.Driver != kind || h.Role != "active" || h.Incarnation == "" || h.LeaseEpoch == 0 {
-		t.Fatalf("stock cold-start health: driver=%s role=%s head=%d, err=%v", h.Driver, h.Role, h.Head, err)
-	}
+	h := coldReadHealth(t, s.endpoint, kind, project)
 	t.Logf("cold start to active %s head=%d leaseEpoch=%d elapsed=%s", kind, h.Head, h.LeaseEpoch, time.Since(start))
 	return s, h
+}
+
+func coldReadHealth(t *testing.T, endpoint, kind, project string) coldHealth {
+	t.Helper()
+	var h coldHealth
+	raw := coldCall(t, endpoint, project, "admin.health", "", nil).result(t)
+	if err := json.Unmarshal(raw, &h); err != nil || h.Driver != kind || h.Role != "active" || h.Incarnation == "" || h.LeaseEpoch == 0 {
+		t.Fatalf("stock health: driver=%s role=%s head=%d, err=%v", h.Driver, h.Role, h.Head, err)
+	}
+	return h
 }
 
 type coldCheckpoint struct {
@@ -303,6 +309,10 @@ func TestUnmarkedScratchStockNativeProviderWriteThenColdRestart(t *testing.T) {
 					if !bytes.Equal(claim.result(t), []byte("null")) || claim.Meta.Replayed {
 						t.Fatal("expected a fresh terminal null")
 					}
+					committed := coldReadHealth(t, s.endpoint, kind, project)
+					if committed.Head != h.Head+1 || committed.Incarnation != h.Incarnation || committed.LeaseEpoch != h.LeaseEpoch {
+						t.Fatalf("terminal claim publication changed health from %+v to %+v", h, committed)
+					}
 					s.stop(t)
 					first := coldReadCheckpoint(t, kind, dsn)
 					if first.Generation != 1 {
@@ -331,7 +341,7 @@ func TestUnmarkedScratchStockNativeProviderWriteThenColdRestart(t *testing.T) {
 						}
 					}
 					s, reopened := coldOpen(t, binary, dir, kind, project)
-					if reopened.Incarnation != h.Incarnation || reopened.LeaseEpoch <= h.LeaseEpoch || reopened.Head != h.Head {
+					if reopened.Incarnation != committed.Incarnation || reopened.LeaseEpoch <= committed.LeaseEpoch || reopened.Head != committed.Head {
 						t.Fatal("terminal null lost head, incarnation or lease progression")
 					}
 					page := s4Ready(t, binary, s.endpoint, []string{project})
