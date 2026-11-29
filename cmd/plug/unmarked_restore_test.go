@@ -1,0 +1,442 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/cli"
+	"github.com/buildbetter-app/plugs/internal/client"
+	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/restore"
+	"github.com/buildbetter-app/plugs/internal/server/composition"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/postgres"
+	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
+)
+
+func s4OpenStore(t *testing.T, kind, dsn string) driver.Store {
+	t.Helper()
+	var d driver.Driver = sqlite.Driver{}
+	if kind == "postgres" {
+		d = postgres.Driver{}
+	}
+	s, err := d.Open(t.Context(), driver.Config{DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func s4Client(t *testing.T, endpoint, project string) *client.Client {
+	t.Helper()
+	tr, err := client.NewHTTP(client.HTTPConfig{Server: endpoint, Timeout: 2 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tr.Close)
+	c, err := client.New(tr, project, "restore-acceptance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// Rebinding a native head rewrites exactly these host-owned identity fields.
+// Compare every other stored member (including opaque user fields) losslessly.
+func s4Rows(t *testing.T, s driver.Store) map[string]string {
+	t.Helper()
+	all := map[string]string{}
+	s4ReadStore(t, s, func(r driver.Record) {
+		v, err := wire.DecodeJSON(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := v.(map[string]any)
+		if r.Kind == "restore-archive" && r.Ref.ID == "restore/archive" {
+			delete(body, "native_incarnation")
+			// The exporter may add evidence for the original restore receipt.
+			delete(body, "history_binding")
+		}
+		if r.Kind == "instance_config" && r.Ref.ID == driver.SourcePlaneCommitRecordID {
+			delete(body, "incarnation")
+			delete(body, "revision")
+			list, _ := body["providers"].([]any)
+			for _, p := range list {
+				m, _ := p.(map[string]any)
+				origin, _ := m["origin"].(map[string]any)
+				delete(origin, "incarnation")
+			}
+		}
+		all[string(s4JSON(t, []string{r.Kind, r.Ref.ID, r.Ref.Branch.String()}))] = s4SHA(s4JSON(t, v))
+	})
+	return all
+}
+
+func s4ReadAllocators(t *testing.T, s driver.Store) driver.AllocatorInventory {
+	t.Helper()
+	ctx := t.Context()
+	meta, err := s.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	a, err := r.(driver.AllocatorSnapshotReader).AllocatorSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, counter := range a.Inventory.Parents {
+		if err := counter.Validate(meta.Incarnation, counter.Parent); err != nil {
+			t.Fatal(err)
+		}
+		a.Inventory.Parents[i].Incarnation = "" // Store-local, checked above.
+	}
+	return a.Inventory
+}
+
+func s4ScratchInput(t *testing.T) string {
+	t.Helper()
+	db := os.Getenv("PLUG_S4_SCRATCH_SQLITE")
+	if db == "" {
+		t.Fatal("requires coordinator-supplied unmarked SQLite backup")
+	}
+	return stageUnmarkedScratch(t, db, s4ScratchSHA)
+}
+
+// The signer is owned by the disposable test client. Only the public key
+// enters composition. Each operation verifies a distinct signature over its
+// actual method and digest; later chunk/finish calls authorize the manifest
+// whose member hashes bind the bytes being received.
+type s4Verifier ed25519.PublicKey
+
+func (v s4Verifier) Verify(ctx context.Context, method, digest string, p restore.Presence) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	challenge, _ := p["challenge"].(string)
+	bundle, _ := p["proof"].(string)
+	signatures := map[string]string{}
+	if challenge != digest || digest == "" || json.Unmarshal([]byte(bundle), &signatures) != nil {
+		return fmt.Errorf("scratch proof has wrong digest or encoding")
+	}
+	sig, err := base64.StdEncoding.DecodeString(signatures[method])
+	if err != nil || !ed25519.Verify(ed25519.PublicKey(v), []byte(method+"\x00"+digest), sig) {
+		return fmt.Errorf("invalid scratch signature for %s", method)
+	}
+	return nil
+}
+
+func s4Proof(t *testing.T, key ed25519.PrivateKey, digest string, methods ...string) map[string]any {
+	t.Helper()
+	sigs := map[string]string{}
+	for _, m := range methods {
+		sigs[m] = base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(m+"\x00"+digest)))
+	}
+	return map[string]any{"mode": "presence_check", "challenge": digest, "proof": string(s4JSON(t, sigs))}
+}
+
+type s4Host struct {
+	runtime  *composition.Runtime
+	server   *httptest.Server
+	project  string
+	attempts atomic.Int64
+}
+
+func s4HostOpen(t *testing.T, kind, dsn, project string, key ed25519.PublicKey) *s4Host {
+	t.Helper()
+	dir := stockScratchConfig(t, kind, dsn, project)
+	cfg, err := composition.LoadConfigFile(filepath.Join(dir, ".plug", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s4OpenConfigured(t, cfg, project, key)
+}
+
+func s4Native(t *testing.T, kind, dsn string, key ed25519.PublicKey) *s4Host {
+	t.Helper()
+	return s4OpenConfigured(t, composition.Config{Driver: kind, DSN: dsn, Project: "pl", Address: "127.0.0.1:0", AuthMode: "anonymous"}, "pl", key)
+}
+
+type s4CountingVerifier struct {
+	verifier s4Verifier
+	attempts *atomic.Int64
+}
+
+func (v s4CountingVerifier) Verify(ctx context.Context, method, digest string, p restore.Presence) error {
+	v.attempts.Add(1)
+	return v.verifier.Verify(ctx, method, digest, p)
+}
+
+func s4OpenConfigured(t *testing.T, cfg composition.Config, project string, key ed25519.PublicKey) *s4Host {
+	t.Helper()
+	h := &s4Host{project: project}
+	cfg.RestorePresence = s4CountingVerifier{s4Verifier(key), &h.attempts}
+	r, err := composition.Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.runtime, h.server = r, httptest.NewServer(r.HTTPHandler)
+	t.Cleanup(func() { h.close(t) })
+	return h
+}
+func (h *s4Host) close(t *testing.T) {
+	t.Helper()
+	if h.runtime == nil {
+		return
+	}
+	h.server.Close()
+	if err := h.runtime.Close(context.Background()); err != nil {
+		t.Error(err)
+	}
+	h.runtime = nil
+}
+
+func (h *s4Host) archiveCommand(t *testing.T, presence map[string]any, args ...string) error {
+	t.Helper()
+	sess := cli.Session{Client: s4Client(t, h.server.URL, h.project), Out: io.Discard, Err: io.Discard, HumanPresence: presence}
+	return sess.Run(t.Context(), args)
+}
+
+func s4Produce(t *testing.T, h *s4Host, key ed25519.PrivateKey, history string) string {
+	t.Helper()
+	// Establish the digest on this same pinned, quiescent store. Discard these
+	// bytes: the archive exercised below must come from the public paged RPC.
+	prepare := func() (string, error) {
+		raw, _, err := restore.Dump(t.Context(), h.runtime.Store, history)
+		if err != nil {
+			return "", err
+		}
+		return s4SHA(raw), nil
+	}
+	digest, prepareErr := prepare()
+	dest := filepath.Join(t.TempDir(), history+".tar")
+	if prepareErr != nil {
+		t.Fatalf("prepare %s dump: %v", history, prepareErr)
+	}
+	if err := h.archiveCommand(t, s4Proof(t, key, digest, "admin.dump"), "dump", "--history", history, "--output", dest, "--page-size", "1048576"); err != nil {
+		t.Fatalf("signed public %s dump: %v", history, err)
+	}
+	if got := s4FileDigest(t, dest); got != digest {
+		t.Fatal("paged dump differs from admitted archive digest")
+	}
+	t.Logf("configured candidate composition archive history=%s sha256=%s", history, digest)
+	return dest
+}
+
+func s4Manifest(t *testing.T, path string) dumpformat.Manifest {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ar, err := dumpformat.Read(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ar.ReleaseNativeDecoded()
+	return ar.Manifest()
+}
+
+func s4Restore(t *testing.T, h *s4Host, key ed25519.PrivateKey, path, history string) error {
+	t.Helper()
+	m := s4Manifest(t, path)
+	manifest := s4SHA(s4JSON(t, m))
+	return h.archiveCommand(t, s4Proof(t, key, manifest, "admin.restore.begin", "admin.restore.chunk", "admin.restore.finish"), "restore", path, "--history", history)
+}
+
+func s4Target(t *testing.T, kind string) string {
+	t.Helper()
+	if kind == "postgres" {
+		return s4FreshPostgres(t)
+	}
+	return filepath.Join(t.TempDir(), "restored.db")
+}
+
+func TestUnmarkedScratchConfiguredFullSizeHeadRefusal(t *testing.T) {
+	db := s4ScratchInput(t)
+	pub, key := s4Keys(t)
+	h := s4HostOpen(t, "sqlite", db, "ops", pub)
+	meta := s4Meta(t, h.runtime.Store)
+	if meta.Head.String() != "3080" {
+		t.Fatal("requires the pinned revision 3080 backup")
+	}
+	before := s4CheckpointState(t, h.runtime.Store)
+	// Compare the same input and exact release-side measurement, not a reduced export.
+	const releaseReceipt = "/tmp/plug-swarm/reports/pan-head-dump-controls/run-9vij_o1_/head-dump-result.json"
+	if s4FileDigest(t, s4ScratchFile(t, releaseReceipt)) != "2df5437ef1a19f972a58c8784c5e0994e35dead9837c417853f9613e572f4c2f" {
+		t.Fatal("deployed-source overflow receipt changed")
+	}
+	raw, _, err := restore.Dump(t.Context(), h.runtime.Store, "head")
+	var overflow *restore.ArchiveTooLargeError
+	if len(raw) != 0 || !errors.As(err, &overflow) || overflow.Code() != "archive_too_large" || overflow.ArchiveBytes != 424113664 || overflow.LimitBytes != 134217728 {
+		t.Fatalf("release/candidate overflow mismatch: %v", err)
+	}
+	dest := filepath.Join(t.TempDir(), "head.tar")
+	err = h.archiveCommand(t, s4Proof(t, key, s4SHA(nil), "admin.dump"), "dump", "--history", "head", "--output", dest)
+	var rpc *wire.Error
+	if !errors.As(err, &rpc) || rpc.Code != -32603 || rpc.Data.Code != "internal_error" || h.attempts.Load() != 0 {
+		t.Fatalf("oversize wire outcome: %v", err)
+	}
+	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) || meta != s4Meta(t, h.runtime.Store) || !maps.Equal(before, s4CheckpointState(t, h.runtime.Store)) {
+		t.Fatal("oversize request published an archive or changed the source")
+	}
+	t.Logf("deployed/candidate same head refusal: revision 3080, %d bytes, limit %d, wire %d/%s, zero pages and zero verifier calls", overflow.ArchiveBytes, overflow.LimitBytes, rpc.Code, rpc.Data.Code)
+}
+
+// Both stock executables must agree on fail-closed admission. Only the
+// explicitly configured source compositions can supply a verified archive.
+func TestUnmarkedScratchStockArchiveCompatibility(t *testing.T) {
+	db := s4ScratchInput(t)
+	projects := scratchProjects(t, db)
+	binaries := map[string]string{"deployed": s4StockControl(t), "candidate": plugBinary(t)}
+	faults := map[string]string{}
+	var ref map[string]s4Order
+	for _, role := range []string{"deployed", "candidate"} {
+		t.Run(role+"_dump", func(t *testing.T) {
+			binary := binaries[role]
+			dsn := s4ScratchInput(t)
+			proc := startPlugServerBinary(t, stockScratchConfig(t, "sqlite", dsn, "ops"), false, binary)
+			t.Cleanup(func() { proc.stop(t) })
+			actual := s4Ready(t, binary, proc.endpoint, projects)
+			gold := map[string]struct {
+				count  int
+				digest string
+			}{"ops": {114, "08be2a6a35d0a7f0c0dd6d69c7d64a3a1230e49dd6cc060393bd0daf52ac1a60"}, "sv2": {33, "26c2415a0b4179aff083260c387a0bea4d8b291b05b4ff2ad7b1d8fa17349d4d"}, "plugs-coordinator": {1, "96303fb6a75b2e11727816243316cb2323874478ffcf6cd63e481b7ad25f3a57"}}
+			for p, g := range gold {
+				if actual[p].First != g.digest || actual[p].Count < g.count {
+					t.Fatalf("stock ready mismatch for %s", p)
+				}
+			}
+			if role == "deployed" {
+				ref = actual
+			} else if !maps.Equal(ref, actual) {
+				t.Fatal("binary ready counts or order differ")
+			}
+			dest := filepath.Join(t.TempDir(), "head.tar")
+			out, err := s4RunStock(t, binary, proc.endpoint, "ops", "dump", "--output", dest, "--history", "head")
+			if err == nil || !strings.Contains(string(out), "human_presence_required") {
+				t.Fatalf("unexpected stock dump result: %v, sha256=%s", err, s4SHA(out))
+			}
+			if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("stock dump refusal produced a file")
+			}
+			faults[role] = strings.TrimSpace(string(out))
+		})
+	}
+	if faults["candidate"] == "" || faults["candidate"] != faults["deployed"] {
+		t.Fatal("stock dump refusals differ")
+	}
+	path := s4Representative(t)
+	refusal := ""
+	for _, d := range []struct{ caseName, receiver string }{{"candidate_to_candidate", "candidate"}, {"deployed_to_candidate", "candidate"}, {"candidate_to_deployed", "deployed"}} {
+		t.Run(d.caseName, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "empty.db")
+			work := t.TempDir()
+			if err := os.Mkdir(filepath.Join(work, ".plug"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			s4WriteNew(t, filepath.Join(work, ".plug/config.yaml"), s4NativeConfig(dsn))
+			binary := binaries[d.receiver]
+			proc := startPlugServerBinary(t, work, false, binary)
+			t.Cleanup(func() { proc.stop(t) })
+			s := s4OpenStore(t, "sqlite", dsn)
+			defer s.Close()
+			before := s4Meta(t, s)
+			rows := s4Rows(t, s)
+			aftercp := s4CheckpointState(t, s)
+			out, err := s4RunStock(t, binary, proc.endpoint, "pl", "restore", path, "--history", "head")
+			response := strings.TrimSpace(string(out))
+			if err == nil || !strings.Contains(response, "human_presence_required") || before != s4Meta(t, s) || !maps.Equal(rows, s4Rows(t, s)) || !maps.Equal(aftercp, s4CheckpointState(t, s)) {
+				t.Fatalf("unexpected stock restore result: %v, sha256=%s", err, s4SHA(out))
+			}
+			if refusal == "" {
+				refusal = response
+			} else if refusal != response {
+				t.Fatal("stock restore refusals differ")
+			}
+			t.Logf("stock receiver %s: %s; no stock-produced archive; same known input refused before publication", d.receiver, response)
+		})
+	}
+}
+
+func TestUnmarkedScratchPresenceBindsMethodAndDigest(t *testing.T) {
+	public, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	check := s4Verifier(public)
+	digest := s4SHA([]byte("one archive"))
+	p := s4Proof(t, key, digest, "admin.dump")
+	if check.Verify(ctx, "admin.dump", digest, p) != nil || check.Verify(ctx, "admin.restore.finish", digest, p) == nil || check.Verify(ctx, "admin.dump", s4SHA([]byte("other archive")), p) == nil {
+		t.Fatal("scratch D32 proof did not bind the exact RPC method and archive")
+	}
+}
+
+func s4CheckpointState(t *testing.T, s driver.Store) map[string]string {
+	t.Helper()
+	meta, err := s.Meta(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := s.(driver.CheckpointInventoryStore).ReadCheckpointInventory(t.Context(), driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inv.Close()
+	keys, err := inv.CheckpointKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := map[string]string{}
+	for _, k := range keys {
+		cp, err := inv.SourcePlaneCheckpoint(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result[k] = fmt.Sprintf("%d/%s", cp.Generation, s4SHA(cp.Payload))
+	}
+	return result
+}
+
+func s4Representative(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(os.Getenv("TEST_SRCDIR"), os.Getenv("TEST_WORKSPACE"), "internal/server/composition/testdata/server-representative-plug-dump-1.tar")
+	if s4FileDigest(t, path) != "1b70534a5ff3e1da6cd9826fbdfae6ffea3436853b5e26162c588ab58fda5f67" {
+		t.Fatal("representative archive digest changed")
+	}
+	return path
+}
+
+func s4WriteOp(t *testing.T, h *s4Host, op model.Op) model.Ref {
+	t.Helper()
+	res, err := s4Client(t, h.server.URL, h.project).Call(t.Context(), "tx.apply", map[string]any{"changeSet": model.ChangeSet{Ops: []model.Op{op}}}, "")
+	if err != nil {
+		t.Fatalf("fixture %s: %v", op.Kind, err)
+	}
+	var c model.Commit
+	if err := json.Unmarshal(res.JSON, &c); err != nil || len(c.Results) != 1 {
+		t.Fatalf("unexpected %s response: %v", op.Kind, err)
+	}
+	return c.Results[0].Ref
+}

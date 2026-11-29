@@ -28,7 +28,9 @@ cmd/plug/remote_fixture_test.go
 cmd/plug/remote_test.go
 cmd/plug/server_integration_test.go
 cmd/plug/testdata/i8/plug-adapter.mjs
+cmd/plug/unmarked_bounded_test.go
 cmd/plug/unmarked_cold_restart_test.go
+cmd/plug/unmarked_restore_test.go
 cmd/plug/unmarked_scratch_test.go
 doc.go
 engdocs/adr/0005-plug-design-decisions.md
