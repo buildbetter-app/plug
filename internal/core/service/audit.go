@@ -79,33 +79,35 @@ func historicalOntologyResolver(ctx context.Context, reader driver.Reader, locat
 // readOntologySnapshot loads the protected source visible in the caller's
 // reader. Callers determine whether an absent source can produce a result.
 func readOntologySnapshot(ctx context.Context, reader driver.Reader, ref model.Ref) (ontology.Snapshot, bool, error) {
+	row, err := readOntologyRecord(ctx, reader, ref)
+	if err != nil || row == nil {
+		return ontology.Snapshot{}, false, err
+	}
+	snapshot, err := compileOntologyRecord(row)
+	return snapshot, err == nil, err
+}
+
+// readOntologyRecord verifies identity and revision even on compiled-cache hits.
+func readOntologyRecord(ctx context.Context, reader driver.Reader, ref model.Ref) (*driver.Record, error) {
 	rows, err := reader.Get(ctx, []model.Ref{ref})
 	if err != nil {
-		return ontology.Snapshot{}, false, mapped(err)
+		return nil, mapped(err)
 	}
 	if len(rows) == 0 {
-		return ontology.Snapshot{}, false, nil
+		return nil, nil
 	}
 	if len(rows) != 1 || rows[0].Kind != "ontology" || !sameResolvedRef(rows[0].Ref, ref) ||
 		rows[0].Revision == "" || rows[0].Revision.Validate() != nil {
-		return ontology.Snapshot{}, false, failure("invalid_params", "invalid protected ontology record in the snapshot")
+		return nil, failure("invalid_params", "invalid protected ontology record in the snapshot")
 	}
 	at := reader.Snapshot().At
 	if at == nil {
-		return ontology.Snapshot{}, false, failure("invalid_params", "protected ontology requires a pinned snapshot")
+		return nil, failure("invalid_params", "protected ontology requires a pinned snapshot")
 	}
 	if order, err := rows[0].Revision.Compare(*at); err != nil || order > 0 {
-		return ontology.Snapshot{}, false, failure("invalid_params", "protected ontology source exceeds snapshot revision")
+		return nil, failure("invalid_params", "protected ontology source exceeds snapshot revision")
 	}
-	source, err := DecodeOntologySource(rows[0].Body)
-	if err != nil {
-		return ontology.Snapshot{}, false, failure("invalid_params", "unsupported protected ontology source")
-	}
-	compiled, problems := source.Compile(rows[0].Revision)
-	if len(problems) != 0 {
-		return ontology.Snapshot{}, false, failure("invalid_params", "protected ontology source does not compile")
-	}
-	return compiled, true, nil
+	return &rows[0], nil
 }
 
 // TrackedOntologyAudit is the service-owned implementation of the optional

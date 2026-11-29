@@ -192,3 +192,55 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 		t.Fatal("replay published a second mutation")
 	}
 }
+
+func TestProviderBlockerUsesPinnedOntologyWhileRuntimeRefreshIsPending(t *testing.T) {
+	ctx := context.Background()
+	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
+	rt.service.workflowOntologySource = StaticOntologySource(sourceRef)
+	blocker := model.RefByID("ordinary-blocker", model.Natural64(0))
+	marker := model.Natural64(1)
+	doc := ontology.DeclaredDefaultDocument()
+	wf := doc.Workflows["issue"]
+	wf.Statuses = append(wf.Statuses, "reviewed")
+	doc.Workflows["issue"] = wf
+	publish := func(status ontology.Status, kind model.OpKind) OntologySource {
+		t.Helper()
+		doc.Statuses["reviewed"] = status
+		source := OntologySource{Base: doc, MigrationRevision: &marker}
+		body, err := MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes := []conformance.FixtureChange{{Ref: sourceRef, Kind: "ontology", Op: kind, Body: body}}
+		if kind == model.OpCreate {
+			changes = append(changes, conformance.FixtureChange{Ref: blocker, Kind: "bead", Op: kind, Body: []byte(`{"id":"ordinary-blocker","type":"issue","project":"local","fields":{"status":"reviewed"}}`)})
+		}
+		if _, err := conformance.Seed(ctx, rt.store, rt.lease, driver.ChangesetHeader{Time: time.Now().UTC()}, changes); err != nil {
+			t.Fatal(err)
+		}
+		return source
+	}
+	initial := publish(ontology.Status{Name: "Reviewed", Category: ontology.Completed, Outcome: ontology.Success}, model.OpCreate)
+	snap, problems := initial.Compile(marker)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rt.ontology.Refresh(snap)
+	resolver := func() *workflowCoreResolver { return &workflowCoreResolver{service: rt.service, principal: anonymous} }
+	check := func(r *workflowCoreResolver, want bool) {
+		t.Helper()
+		blocked, err := r.IsBlocked(ctx, anonymous, model.WriteMeta{}, blocker, "blocks", nil)
+		if err != nil || blocked != want {
+			t.Fatalf("blocker=%v error=%v want %v", blocked, err, want)
+		}
+	}
+	historical := resolver()
+	check(historical, false)
+	publish(ontology.Status{Name: "Reviewed", Category: ontology.Started}, model.OpPatch)
+	// The service still carries the old compiled resolver. A new provider
+	// decision must use the new record, while the former observation keeps its
+	// old Head and can only publish if that Head still matches.
+	check(resolver(), true)
+	check(historical, false)
+}

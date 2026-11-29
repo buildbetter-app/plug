@@ -47,14 +47,22 @@ func (s *Service) workflowBlockerResolverForGraph(ctx context.Context, by model.
 	}, nil
 }
 
+// A service belongs to one store. A protected record's identity, revision and
+// store incarnation identify its immutable compiled source across requests.
+type workflowOntologySnapshot struct {
+	incarnation string
+	ref         model.Ref
+	revision    model.Revision
+	snapshot    ontology.Snapshot
+}
+
 type workflowCoreResolver struct {
 	service       *Service
 	principal     model.PrincipalRef
 	graph         map[string]storedBead
 	head          driver.CoreSnapshotExpectation
 	reader        driver.Reader
-	guardProject  string
-	guardOntology *ontology.Effective
+	guardOntology map[string]ontology.Effective
 }
 
 func (r *workflowCoreResolver) CheckpointHead() (driver.CoreSnapshotExpectation, bool) {
@@ -76,8 +84,8 @@ func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project str
 	if s.workflowOntologySource == nil {
 		return s.ontology.effective(project), nil
 	}
-	if r.guardOntology != nil && r.guardProject == project {
-		return *r.guardOntology, nil
+	if effective, ok := r.guardOntology[project]; ok {
+		return effective, nil
 	}
 	reader := r.reader
 	if reader == nil {
@@ -105,17 +113,32 @@ func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project str
 	// The native import locator is installed before the first core record.
 	// Only an empty store can stand in for an absent historical source. The
 	// pinned Head also fences a concurrent first import or migration.
-	effective, found, err := effectiveAtOntologySource(ctx, reader, s.workflowOntologySource, project)
+	row, err := readOntologySource(ctx, reader, s.workflowOntologySource, project)
 	if err != nil {
 		return empty, err
 	}
-	if !found {
-		if !at.At.IsZero() || !s.ontology.effective(project).LegacyContract() {
+	var effective ontology.Effective
+	if row == nil {
+		effective = s.ontology.effective(project)
+		if !at.At.IsZero() || !effective.LegacyContract() {
 			return empty, failure("unsupported", "workflow ontology source is unavailable")
 		}
-		effective = s.ontology.effective(project)
+	} else {
+		cached := s.workflowOntologyCache.Load()
+		if cached == nil || cached.incarnation != at.Incarnation || cached.ref != row.Ref || cached.revision != row.Revision {
+			snapshot, err := compileOntologyRecord(row)
+			if err != nil {
+				return empty, err
+			}
+			cached = &workflowOntologySnapshot{incarnation: at.Incarnation, ref: row.Ref, revision: row.Revision, snapshot: snapshot}
+			s.workflowOntologyCache.Store(cached)
+		}
+		effective = cached.snapshot.Effective(project)
 	}
-	r.guardProject, r.guardOntology = project, &effective
+	if r.guardOntology == nil {
+		r.guardOntology = make(map[string]ontology.Effective)
+	}
+	r.guardOntology[project] = effective
 	return effective, nil
 }
 
@@ -188,6 +211,20 @@ func workflowTransition(e ontology.Effective, item workflowplugin.ItemView, slot
 }
 
 func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.PrincipalRef, _ model.WriteMeta, target model.Ref, kind string, metadata *model.LinkMetadata) (bool, error) {
+	graphOntology := r.service.ontology
+	var sourceErr error
+	if r.service.workflowOntologySource != nil {
+		// Hierarchy and waits-for may visit more than one project. Each lookup
+		// must use this observation's core revision, including recursive ones.
+		graphOntology = NewOntology(func(project string) ontology.Effective {
+			if sourceErr != nil {
+				return ontology.Effective{}
+			}
+			var effective ontology.Effective
+			effective, sourceErr = r.workflowOntology(ctx, project)
+			return effective
+		}, WithOntologyClock(graphOntology.now))
+	}
 	if r.graph == nil {
 		if principal.Kind == "" {
 			principal = r.principal
@@ -196,8 +233,15 @@ func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.Pr
 		if err != nil {
 			return true, err
 		}
-		defer reader.Close()
-		graph, err := r.service.ontology.scanBeads(ctx, reader)
+		r.reader = reader
+		defer func() {
+			r.reader = nil
+			reader.Close()
+		}()
+		graph, err := graphOntology.scanBeads(ctx, reader)
+		if sourceErr != nil {
+			return true, sourceErr
+		}
 		if err != nil {
 			return true, err
 		}
@@ -216,7 +260,7 @@ func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.Pr
 	if !ok || !target.IsID() || !target.Branch.IsZero() {
 		return true, nil
 	}
-	effective := r.service.ontology.effective(row.doc.Project)
+	effective := graphOntology.effective(row.doc.Project)
 	status := state(row.doc).Status
 	satisfied := false
 	switch kind {
@@ -229,16 +273,19 @@ func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.Pr
 		satisfied = known && category != "backlog"
 		if satisfied {
 			var err error
-			satisfied, err = r.service.ontology.readyDependencies(row.doc, r.graph)
+			satisfied, err = graphOntology.readyDependencies(row.doc, r.graph)
 			if err != nil {
 				return false, err
 			}
 		}
 	case "waits-for":
 		link := pipeline.Link{To: target, Kind: kind, Metadata: metadata}
-		satisfied = r.service.ontology.waitsForSatisfied(link, row, r.graph)
+		satisfied = graphOntology.waitsForSatisfied(link, row, r.graph)
 	default:
 		return false, nil
+	}
+	if sourceErr != nil {
+		return true, sourceErr
 	}
 	return !satisfied, nil
 }

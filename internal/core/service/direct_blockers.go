@@ -288,17 +288,38 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 	return DirectBlockerUnsatisfied, nil
 }
 
-func effectiveAtOntologySource(ctx context.Context, reader driver.Reader, locate OntologySourceLocator, project string) (ontology.Effective, bool, error) {
+// readOntologySource obtains the protected row at the caller's pinned view.
+func readOntologySource(ctx context.Context, reader driver.Reader, locate OntologySourceLocator, project string) (*driver.Record, error) {
 	ref, err := locate(project)
 	if err != nil {
+		return nil, err
+	}
+	if ref.Validate() != nil || !protectedOntologyRef(ref) {
+		return nil, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
+	}
+	return readOntologyRecord(ctx, reader, ref)
+}
+
+func compileOntologyRecord(row *driver.Record) (ontology.Snapshot, error) {
+	source, err := DecodeOntologySource(row.Body)
+	if err != nil {
+		return ontology.Snapshot{}, failure("invalid_params", "unsupported protected ontology source")
+	}
+	snapshot, problems := source.Compile(row.Revision)
+	if len(problems) != 0 {
+		return ontology.Snapshot{}, failure("invalid_params", "protected ontology source does not compile")
+	}
+	return snapshot, nil
+}
+
+func effectiveAtOntologySource(ctx context.Context, reader driver.Reader, locate OntologySourceLocator, project string) (ontology.Effective, bool, error) {
+	row, err := readOntologySource(ctx, reader, locate, project)
+	if err != nil || row == nil {
 		return ontology.Effective{}, false, err
 	}
-	if err := ref.Validate(); err != nil || !protectedOntologyRef(ref) {
-		return ontology.Effective{}, false, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
-	}
-	snapshot, available, err := readOntologySnapshot(ctx, reader, ref)
-	if !available || err != nil {
-		return ontology.Effective{}, available, err
+	snapshot, err := compileOntologyRecord(row)
+	if err != nil {
+		return ontology.Effective{}, false, err
 	}
 	return snapshot.Effective(project), true, nil
 }

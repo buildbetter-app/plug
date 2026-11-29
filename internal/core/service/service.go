@@ -32,6 +32,7 @@ type Service struct {
 	workflow                     *workflowplugin.Provider
 	workflowOntologySource       OntologySourceLocator
 	workflowPermissionConfigured bool
+	workflowOntologyCache        atomic.Pointer[workflowOntologySnapshot]
 	rollbackWindow               bool
 	reverseConverter             *reverseconverter.Converter
 	source                       atomic.Pointer[sourceWorkflow]
