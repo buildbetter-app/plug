@@ -267,6 +267,31 @@ func s4ImportedRows(t *testing.T, h *s4Host) {
 	}
 }
 
+const s4BlockingSource = "pl-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+func s4CheckBlockingProperties(t *testing.T, h *s4Host) {
+	t.Helper()
+	var result struct {
+		Bead struct {
+			Links []struct {
+				To         model.Ref
+				Kind       string
+				Properties model.LinkProperties
+			}
+		}
+	}
+	if err := json.Unmarshal(s4Call(t, h, "bead.get", s4Ref(s4BlockingSource), ""), &result); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range result.Bead.Links {
+		if link.Kind == "blocks" && link.To.ID == s4FixtureParent &&
+			len(link.Properties) == 2 && string(link.Properties["active"]) == "true" && string(link.Properties["weight"]) == "7" {
+			return
+		}
+	}
+	t.Fatal("blocking relation lost its endpoint or typed properties")
+}
+
 func s4RejectUnmarkedSlug(t *testing.T, h *s4Host) {
 	t.Helper()
 	meta := s4Meta(t, h.runtime.Store)
@@ -377,6 +402,11 @@ func TestUnmarkedScratchBoundedFixture(t *testing.T) {
 	h := s4Native(t, "sqlite", original, pub)
 	s4ImportRepresentative(t, h, key)
 	s4ImportedRows(t, h)
+	s4WriteOp(t, h, model.Op{Kind: model.OpLink, Link: &model.LinkOp{
+		From: model.Ref{ID: s4BlockingSource}, To: model.Ref{ID: s4FixtureParent}, LinkKind: "blocks",
+		Properties: model.LinkProperties{"active": json.RawMessage("true"), "weight": json.RawMessage("7")},
+	}})
+	s4CheckBlockingProperties(t, h)
 	s4RejectUnmarkedSlug(t, h)
 	f := s4Fixture{Project: "pl", Parent: s4FixtureParent, TestHead: os.Getenv("GITHUB_SHA")}
 	exe, err := os.Executable()
@@ -660,6 +690,7 @@ func TestUnmarkedScratchBoundedHeadRestore(t *testing.T) {
 						t.Fatal("normalized graph, statuses, property values or allocator changed after reopen")
 					}
 					s4Evidence(t, reopened.runtime.Store, path)
+					s4CheckBlockingProperties(t, reopened)
 					t.Run("ArchiveOmitsOperationalWorkflowCheckpoint", func(t *testing.T) { s4CheckOmission(t, path, cp, f, reopened) })
 					got := s4OwnerReady(t, reopened)
 					if !slices.Equal(ordinary, got) {
