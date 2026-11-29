@@ -208,6 +208,70 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return s.failure(id, code, hint, details)
 	}
+	params, exists := raw["params"]
+	if !exists {
+		params = json.RawMessage(`{}`)
+	}
+	var envelope struct {
+		Meta wire.Meta `json:"_meta"`
+	}
+	// Extract the common request deadline before the first store read. The
+	// selected catalog validates every parameter below.
+	_ = json.Unmarshal(params, &envelope)
+	meta := envelope.Meta
+	if !meta.DeadlineMS.IsZero() {
+		ms, convErr := meta.DeadlineMS.Uint64()
+		if convErr == nil && ms <= uint64((time.Duration(1<<63-1))/time.Millisecond) {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+			defer cancel()
+		}
+	}
+
+	// A catalog lookup can open a storage reader to authenticate the migration
+	// marker. It is part of the graph write and must share its queue and budget.
+	var validated *Server
+	var queueWait time.Duration
+	base, known := s.registry.bindings[method]
+	graphWrite := known && base.desc.Effect == "write" && method != "bead.heartbeat" &&
+		(strings.HasPrefix(method, "bead.") || method == "tx.apply")
+	if s.graphWrite != nil && graphWrite && (idPresent || base.desc.Idempotency != "required") {
+		// Discard malformed and unauthenticated calls before reserving capacity.
+		// Both catalogs share method effects, credentials and idempotency rules.
+		validated = s
+		if err := s.registry.catalog.ValidateParams(base.desc, params); err != nil {
+			if s.marked == nil || s.marked.registry.catalog.ValidateParams(s.marked.registry.bindings[method].desc, params) != nil {
+				return respond("invalid_params", err.Error(), nil)
+			}
+			validated = s.marked
+		}
+		if base.desc.Idempotency == "required" {
+			if err := wire.ValidateIdempotencyKey(meta.IdempotencyKey); err != nil {
+				return respond("invalid_params", err.Error(), nil)
+			}
+		}
+		if _, ok := principal(ctx); !ok && s.config.AuthMode == "authenticated" {
+			return respond("unauthenticated", "", nil)
+		}
+		select {
+		case s.graphSlots <- struct{}{}:
+			defer func() { <-s.graphSlots }()
+		default:
+			return respond("busy", "graph write queue is full", nil)
+		}
+		queuedAt := time.Now()
+		select {
+		case s.graphWrite <- struct{}{}:
+			defer func() { <-s.graphWrite }()
+			queueWait = time.Since(queuedAt)
+		case <-ctx.Done():
+			return respond("busy", "graph write admission deadline or cancellation reached", nil)
+		}
+		if ctx.Err() != nil {
+			return respond("busy", "graph write admission deadline or cancellation reached", nil)
+		}
+		ctx = driver.WithPublicationTiming(ctx, queueWait)
+	}
 	selected, err := s.requestServer(ctx)
 	if err != nil {
 		if !idPresent {
@@ -229,19 +293,11 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return nil
 	}
-	params, exists := raw["params"]
-	if !exists {
-		params = json.RawMessage(`{}`)
+	if validated != s {
+		if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
+			return respond("invalid_params", err.Error(), nil)
+		}
 	}
-	if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
-		return respond("invalid_params", err.Error(), nil)
-	}
-	var envelope struct {
-		Meta wire.Meta `json:"_meta"`
-	}
-	// Params have already been schema-checked; this decode extracts only metadata.
-	_ = json.Unmarshal(params, &envelope)
-	meta := envelope.Meta
 	if bound.desc.Idempotency == "required" {
 		if err = wire.ValidateIdempotencyKey(meta.IdempotencyKey); err != nil {
 			return respond("invalid_params", err.Error(), nil)
@@ -259,14 +315,6 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	}
 	if _, err = json.Marshal(by); err != nil {
 		return respond("unauthenticated", "invalid authenticated principal", nil)
-	}
-	if !meta.DeadlineMS.IsZero() {
-		ms, convErr := meta.DeadlineMS.Uint64()
-		if convErr == nil && ms <= uint64((time.Duration(1<<63-1))/time.Millisecond) {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
-			defer cancel()
-		}
 	}
 	if err = ctx.Err(); err != nil {
 		return respond("busy", "request deadline or cancellation reached", nil)
@@ -300,28 +348,8 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		paging = &copy
 	}
 	write := bound.desc.Effect == "write"
-	var queueWait time.Duration
-	if s.graphWrite != nil && write && method != "bead.heartbeat" && (strings.HasPrefix(method, "bead.") || method == "tx.apply") {
-		select {
-		case s.graphSlots <- struct{}{}:
-			defer func() { <-s.graphSlots }()
-		default:
-			return respond("busy", "graph write queue is full", nil)
-		}
-		queuedAt := time.Now()
-		select {
-		case s.graphWrite <- struct{}{}:
-			defer func() { <-s.graphWrite }()
-			queueWait = time.Since(queuedAt)
-		case <-ctx.Done():
-			return respond("busy", "graph write admission deadline or cancellation reached", nil)
-		}
-		if ctx.Err() != nil {
-			return respond("busy", "graph write admission deadline or cancellation reached", nil)
-		}
-	}
-	if write {
-		ctx = driver.WithPublicationTiming(ctx, queueWait)
+	if write && validated == nil {
+		ctx = driver.WithPublicationTiming(ctx, 0)
 	}
 	result, callErr := invoke(driver.WithPublicationMethod(ctx, method), bound.handler, Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging})
 	if !idPresent {
