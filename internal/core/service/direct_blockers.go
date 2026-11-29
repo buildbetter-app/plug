@@ -218,7 +218,7 @@ func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record drive
 	if err != nil {
 		return doc, err
 	}
-	return doc, violationsError(contract.CheckStoredFields(doc.Type, doc.Fields, record.Revision))
+	return doc, checkRecordImage(contract, doc, record.Revision)
 }
 
 func (e *directBlockerEvaluation) effective(ctx context.Context, project string) (ontology.Effective, bool, error) {

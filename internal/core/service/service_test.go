@@ -483,13 +483,16 @@ func TestDeclaredEdgePropertyTypesCheckedOnWriteAndRestore(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			restoreErr := ValidateNativeRestoreRecords([]driver.Record{{Ref: model.Ref{ID: "ontology/custom"}, Kind: "ontology", Revision: model.Natural64(1), Body: source}, {Ref: from, Kind: "bead", Revision: model.Natural64(2), Body: image}})
+			record := driver.Record{Ref: from, Kind: "bead", Revision: model.Natural64(2), Body: image}
+			_, readErr := o.decodeRecord(record)
+			restoreErr := ValidateNativeRestoreRecords([]driver.Record{{Ref: model.Ref{ID: "ontology/custom"}, Kind: "ontology", Revision: model.Natural64(1), Body: source}, record})
 			if test.valid {
-				if writeErr != nil || restoreErr != nil {
-					t.Fatalf("valid edge, write=%v restore=%v", writeErr, restoreErr)
+				if writeErr != nil || readErr != nil || restoreErr != nil {
+					t.Fatalf("valid edge, write=%v read=%v restore=%v", writeErr, readErr, restoreErr)
 				}
 			} else {
 				wantCode(t, writeErr, "invalid_params")
+				wantCode(t, readErr, "invalid_params")
 				wantCode(t, restoreErr, "invalid_params")
 			}
 		})

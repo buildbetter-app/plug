@@ -140,7 +140,14 @@ func (o *Ontology) decodeRecord(record driver.Record) (pipeline.Document, error)
 	if err != nil {
 		return doc, err
 	}
-	return doc, violationsError(o.effective(doc.Project).CheckStoredFields(doc.Type, doc.Fields, record.Revision))
+	return doc, checkRecordImage(o.effective(doc.Project), doc, record.Revision)
+}
+
+func checkRecordImage(contract ontology.Effective, doc pipeline.Document, revision model.Revision) error {
+	if err := violationsError(contract.CheckStoredFields(doc.Type, doc.Fields, revision)); err != nil {
+		return err
+	}
+	return pipeline.ValidateDocumentEdges(doc, contract)
 }
 
 func priority(doc pipeline.Document) (int, error) {
