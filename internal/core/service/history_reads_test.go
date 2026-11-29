@@ -3,9 +3,11 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
@@ -726,7 +728,8 @@ func TestHistoryReadsMapFutureRevisionToNotFound(t *testing.T) {
 // inconsistent driver evidence to verify typed refusal without a partial body.
 type historyMaterializationStore struct {
 	driver.Store
-	scenario string
+	scenario        string
+	rootReplacement string
 }
 
 func (s historyMaterializationStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
@@ -734,13 +737,14 @@ func (s historyMaterializationStore) Read(ctx context.Context, view driver.View)
 	if err != nil {
 		return nil, err
 	}
-	return historyMaterializationReader{Reader: r, scenario: s.scenario, historical: view.At != nil}, nil
+	return historyMaterializationReader{Reader: r, scenario: s.scenario, rootReplacement: s.rootReplacement, historical: view.At != nil}, nil
 }
 
 type historyMaterializationReader struct {
 	driver.Reader
-	scenario   string
-	historical bool
+	scenario        string
+	rootReplacement string
+	historical      bool
 }
 
 func (r historyMaterializationReader) Versions(ctx context.Context, ref driver.Ref, req driver.PageReq) (driver.Page[driver.Version], error) {
@@ -750,6 +754,10 @@ func (r historyMaterializationReader) Versions(ctx context.Context, ref driver.R
 	}
 	page.Items = append([]driver.Version(nil), page.Items...)
 	v := &page.Items[len(page.Items)-1]
+	if r.rootReplacement != "" {
+		v.Patch = []byte(`[{"op":"replace","path":"","value":` + r.rootReplacement + `}]`)
+		return page, nil
+	}
 	v.Patch = []byte(`[{"op":"replace","path":"","value":` + string(v.Body) + `}]`)
 	v.Body = nil
 	switch r.scenario {
@@ -826,6 +834,58 @@ func TestHistoryPatchMaterializationRefusesInconsistentEvidence(t *testing.T) {
 			wantCode(t, err, code)
 			if !reflect.DeepEqual(value, HistoryVersion{}) {
 				t.Fatalf("refusal returned a partial history value: %+v", value)
+			}
+		})
+	}
+}
+
+func TestHistoryRootReplacementMatchesTheMaterializedBody(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	ref := model.Ref{ID: "item"}
+	const fields = `"fields":{"title":"part & parcel","status":"todo"}`
+	const metadata = `"metadata":{"units":1.0,"count":9007199254740993}`
+	const links = `"links":[{"kind":"blocks","to":{"id":"target"},"properties":{"weight":true}}]`
+	const body = `{"id":"item","type":"issue","project":"local",` + fields + `,` + metadata + `,` + links + `}`
+	const reformatted = `{ ` + links + `, "project":"local", ` + metadata + `, "fields":{"status":"todo","title":"part \u0026 parcel"}, "type":"issue", "id":"item" }`
+	_, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: ref, Kind: "bead", Op: model.OpCreate, Body: []byte(`{"id":"item","type":"issue","project":"local","fields":{"status":"todo"}}`),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: ref, Kind: "bead", Op: model.OpPatch, Body: []byte(body),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, replacement string
+		refuse            bool
+	}{
+		{"different-title", strings.Replace(body, "part & parcel", "another title", 1), true},
+		{"different-edge-property", strings.Replace(body, `"weight":true`, `"weight":false`, 1), true},
+		{"adjacent-large-integer", strings.Replace(body, "9007199254740993", "9007199254740992", 1), true},
+		{"different-number-spelling", strings.Replace(body, `"units":1.0`, `"units":1`, 1), true},
+		{"equivalent-reformat", reformatted, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := New(historyMaterializationStore{Store: f.store, rootReplacement: tc.replacement}, f.lease, f.writer)
+			version, err := svc.HistoryGet(ctx, anonymous, HistoryVersionRequest{Ref: ref, AsOf: AsOf{Revision: updated.Revision}})
+			if tc.refuse {
+				wantCode(t, err, "internal_error")
+				if !reflect.DeepEqual(version, HistoryVersion{}) {
+					t.Fatalf("partial response: %+v", version)
+				}
+				return
+			}
+			if err != nil || version.Revision != updated.Revision || len(version.Patch) != 1 || !reflect.DeepEqual(version.Patch[0]["value"], version.Body) {
+				t.Fatalf("equivalent retained patch: %+v, error=%v", version, err)
+			}
+			got := version.Body["metadata"].(map[string]any)
+			if got["units"] != json.Number("1.0") || got["count"] != json.Number("9007199254740993") {
+				t.Fatalf("number spelling in history response changed: %+v", got)
 			}
 		})
 	}

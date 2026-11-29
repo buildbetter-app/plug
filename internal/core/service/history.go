@@ -453,6 +453,15 @@ func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req His
 	if err != nil {
 		return HistoryVersion{}, err
 	}
+	if record.Kind == "bead" && !version.Deleted && len(result.Patch) != 0 {
+		// A final root replacement is the complete post-image. Compare the
+		// public values decoded with UseNumber so property order and string
+		// escaping are immaterial and numeric literals retain their precision.
+		last := result.Patch[len(result.Patch)-1]
+		if last["path"] == "" && (last["op"] == "replace" || last["op"] == "add") && !reflect.DeepEqual(last["value"], result.Body) {
+			return HistoryVersion{}, failure("internal_error", "persisted history patch does not match its version body")
+		}
+	}
 	if err := s.finishHistoryMemoryAccess(ctx, by, req.Ref, memoryAccess); err != nil {
 		return HistoryVersion{}, err
 	}
