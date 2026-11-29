@@ -482,8 +482,8 @@ func decodeWorkflowJSON(data []byte, dst any) error {
 func (item *itemState) UnmarshalJSON(data []byte) error {
 	// Only the active item's own indexes can replace its relations. Names
 	// inside user fields and metadata belong to those objects.
-	var links, inbound bool
-	if err := model.VisitJSONObject(data, func(name string, _ []byte) error {
+	var links, inbound, parent bool
+	if err := model.VisitJSONObject(data, func(name string, raw []byte) error {
 		switch {
 		case strings.EqualFold(name, "links"):
 			if links || name != "links" {
@@ -495,6 +495,14 @@ func (item *itemState) UnmarshalJSON(data []byte) error {
 				return fail("invalid_params", "ambiguous workflow inbound member")
 			}
 			inbound = true
+		case strings.EqualFold(name, "parent"):
+			if parent || name != "parent" {
+				return fail("invalid_params", "ambiguous workflow parent member")
+			}
+			parent = true
+			if err := model.ValidateStoredRelationMember(name, raw); err != nil {
+				return fail("invalid_params", "ambiguous workflow parent reference")
+			}
 		}
 		return nil
 	}); err != nil {

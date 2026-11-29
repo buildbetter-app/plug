@@ -1702,6 +1702,9 @@ func TestWorkflowStoredRelationAndItemContainers(t *testing.T) {
 	}{
 		{"canonical", `"items":` + items, true},
 		{"lone_historical_envelope_alias", `"Items":` + items, true},
+		{"parent_twice", entry(`"parent":{"id":"p"},"parent":null`), false},
+		{"parent_alias", entry(`"Parent":{"id":"p"},"parent":{"id":"q"}`), false},
+		{"shadowed_parent_id", entry(`"parent":{"id":"p","id":"q"}`), false},
 		{"outbound_twice", entry(`"links":` + outgoing + `,"links":[]`), false},
 		{"inbound_twice", entry(`"inbound":` + incoming + `,"inbound":[]`), false},
 		{"outbound_case_after", entry(`"links":` + outgoing + `,"LINKS":[]`), false},
