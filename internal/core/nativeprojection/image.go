@@ -146,7 +146,10 @@ func rebuildDerived(plan *restorePlan, docs map[string]recordimage.Document, arc
 		plan.derived = append(plan.derived, DerivedImage{table, key, data})
 		return nil
 	}
-	ontologyDocument := ontology.DefaultDocument()
+	// A legacy restore must rebuild the exact pre-migration ontology image.
+	// DefaultDocument includes the post-migration typed priority/template
+	// declarations, which would change the derived digest for old archives.
+	ontologyDocument := ontology.LegacyDefaultDocument()
 	if plan.migration != nil {
 		ontologyDocument = plan.migration.Document()
 	}

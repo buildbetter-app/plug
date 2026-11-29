@@ -127,7 +127,10 @@ func (a *Archive) NativeStatusOntology() (NativeStatusOntology, bool) {
 }
 
 func nativeStatusDocument(statuses []ProjectStatus) ontology.Document {
-	doc := ontology.DefaultDocument()
+	// Native Beads imports are pre-R source images. Keep their historical
+	// ontology bytes unchanged. The restore validator supplies the implicit
+	// priority/template fields only in its detached legacy decode view.
+	doc := ontology.LegacyDefaultDocument()
 	doc.Statuses = map[string]ontology.Status{}
 	workflow := ontology.Workflow{Initial: "open", Slots: map[ontology.Slot]string{ontology.Claim: "in_progress", ontology.Close: "closed", ontology.Reopen: "open", ontology.Defer: "deferred"}}
 	var active []string

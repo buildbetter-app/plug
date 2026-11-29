@@ -59,6 +59,7 @@ type Link struct {
 	TargetKind model.LinkTargetKind `json:"targetKind,omitempty"`
 	To         model.Ref            `json:"to"`
 	Kind       string               `json:"kind"`
+	Properties model.LinkProperties `json:"properties,omitempty"`
 	Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
 }
 

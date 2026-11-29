@@ -249,12 +249,41 @@ func ValidateLinkTarget(kind LinkTargetKind, target Ref) error {
 	return nil
 }
 
+// LinkProperties carries ontology-declared edge values. Raw JSON preserves
+// the exact value for history and lets the pinned ontology validate its type
+// without making storage aware of individual property names.
+type LinkProperties map[string]json.RawMessage
+
+func (p LinkProperties) Clone() LinkProperties {
+	if p == nil {
+		return nil
+	}
+	clone := make(LinkProperties, len(p))
+	for key, value := range p {
+		clone[key] = append(json.RawMessage(nil), value...)
+	}
+	return clone
+}
+
+func ValidateLinkProperties(properties LinkProperties) error {
+	for key, value := range properties {
+		if key == "" || !utf8.ValidString(key) {
+			return fmt.Errorf("link properties require nonempty UTF-8 keys")
+		}
+		if len(value) == 0 || !json.Valid(value) {
+			return fmt.Errorf("link properties[%q] must be one valid JSON value", key)
+		}
+	}
+	return nil
+}
+
 type LinkOp struct {
 	TargetKind LinkTargetKind `json:"targetKind,omitempty"`
 	Kind       OpKind         `json:"kind"`
 	From       Ref            `json:"from"`
 	To         Ref            `json:"to"`
 	LinkKind   string         `json:"linkKind"`
+	Properties LinkProperties `json:"properties,omitempty"`
 	Metadata   *LinkMetadata  `json:"metadata,omitempty"`
 }
 type CommentOp struct {
@@ -362,6 +391,12 @@ func validateLink(value LinkOp) error {
 	}
 	if value.Kind != OpLink && value.Kind != OpUnlink {
 		return fmt.Errorf("link operation has kind %q", value.Kind)
+	}
+	if value.Kind != OpLink && value.Properties != nil {
+		return fmt.Errorf("properties are only valid on a link")
+	}
+	if err := ValidateLinkProperties(value.Properties); err != nil {
+		return err
 	}
 	if value.Metadata != nil {
 		if value.Kind != OpLink {

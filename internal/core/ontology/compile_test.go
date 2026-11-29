@@ -46,8 +46,9 @@ func TestCompileRejectsInvalidRules(t *testing.T) {
 		{"enum duplicate", func(d *Document) {
 			d.Types["issue"].Fields["severity"] = Field{Type: "enum", Values: []string{"high", "high"}}
 		}},
-		{"fixed priority", func(d *Document) { d.Types["issue"].Fields["priority"] = Field{Type: "string"} }},
-		{"fixed template", func(d *Document) { d.Types["issue"].Fields["template"] = Field{Type: "boolean"} }},
+		{"numeric bounds reversed", func(d *Document) {
+			d.Types["issue"].Fields["rank"] = Field{Type: "integer", Minimum: int64ptr(4), Maximum: int64ptr(1)}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := DefaultDocument()

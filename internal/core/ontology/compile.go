@@ -298,8 +298,17 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 			field := t.Fields[name]
 			fp := path + ".fields." + name
 			checkKey(name, fp, add)
-			if contains([]string{"status", "type", "project", "template", "priority", "metadata", "id"}, name) || isAwaitMember(name) {
+			if contains([]string{"status", "type", "project", "metadata", "id"}, name) || isAwaitMember(name) {
 				add(fp, "kernel field cannot be redefined as a typed field")
+			}
+			if field.Minimum != nil && field.Maximum != nil && *field.Minimum > *field.Maximum {
+				add(fp, "minimum must not exceed maximum")
+			}
+			if field.Minimum != nil && field.Type != "integer" && field.Type != "number" {
+				add(fp+".minimum", "minimum is only valid for numeric fields")
+			}
+			if field.Maximum != nil && field.Type != "integer" && field.Type != "number" {
+				add(fp+".maximum", "maximum is only valid for numeric fields")
 			}
 			switch field.Type {
 			case "string", "integer", "number", "boolean", "strings":

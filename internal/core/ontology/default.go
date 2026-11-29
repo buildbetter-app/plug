@@ -1,5 +1,7 @@
 package ontology
 
+import "encoding/json"
+
 // GateType identifies a gate installed by the host's ontology catalog.
 // Await fields do not select or install a type.
 const GateType = "gate"
@@ -35,9 +37,28 @@ func DefaultDocument() Document {
 			"issue": {Name: "Issue", Workflow: "issue", Fields: map[string]Field{
 				"title": {Type: "string"}, "description": {Type: "string"},
 				"labels": {Type: "strings"}, "blocked": {Type: "boolean"},
+				"priority": {Type: "integer", Default: json.Number("2"), Minimum: int64ptr(0), Maximum: int64ptr(4)},
+				"template": {Type: "boolean", Default: false},
 			}},
 		},
 	}
+}
+
+// LegacyDefaultDocument returns the built-in ontology image used by restores
+// from before the projects-as-nodes migration.  The live pre-migration image
+// did not declare priority or template as typed fields, so changing those
+// declarations would change its derived ontology bytes and digest.  Keep this
+// helper separate from DefaultDocument so new writes and post-migration
+// callers receive the current declarations while historical restores retain
+// their exact bytes.
+func LegacyDefaultDocument() Document {
+	doc := DefaultDocument()
+	if issue, ok := doc.Types["issue"]; ok {
+		delete(issue.Fields, "priority")
+		delete(issue.Fields, "template")
+		doc.Types["issue"] = issue
+	}
+	return doc
 }
 
 func Default() Effective {
@@ -57,3 +78,5 @@ func (e Effective) InitialStatus(typ string) (string, bool) {
 	w, ok := e.document.Workflows[t.Workflow]
 	return w.Initial, ok && !w.Archived
 }
+
+func int64ptr(value int64) *int64 { return &value }

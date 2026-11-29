@@ -155,11 +155,19 @@ func Defaults(e Effective, state BeadState) (BeadState, []Violation) {
 	if copy.Fields == nil {
 		copy.Fields = map[string]any{}
 	}
-	if _, present := copy.Fields["priority"]; !present {
-		copy.Fields["priority"] = DefaultPriority
+	if field, declared := t.Fields["priority"]; declared {
+		if _, present := copy.Fields["priority"]; !present && field.Default != nil {
+			copy.Fields["priority"] = field.Default
+		}
 	}
-	if _, present := copy.Fields["template"]; !present {
-		copy.Fields["template"] = copy.Template
+	if field, declared := t.Fields["template"]; declared {
+		if _, present := copy.Fields["template"]; !present {
+			if copy.Template {
+				copy.Fields["template"] = true
+			} else if field.Default != nil {
+				copy.Fields["template"] = field.Default
+			}
+		}
 	}
 	for name, field := range t.Fields {
 		if _, exists := copy.Fields[name]; !exists && field.Default != nil && field.Owner == "" {
@@ -244,14 +252,18 @@ func Validate(e Effective, before, after *BeadState, method string, facts GuardF
 		}
 		violations = append(violations, Violation{Code: "ontology_use_slot_verb", Field: "fields." + name, Message: "gate state must be changed through a gate verb"})
 	}
-	_, priorityViolations := Priority(*after)
-	violations = append(violations, priorityViolations...)
-	_, templateViolations := IsTemplate(*after)
-	violations = append(violations, templateViolations...)
 	violations = append(violations, validateAwaitMembers(before, after, facts)...)
 	t, ok := e.document.Types[after.Type]
 	if !ok || t.Archived {
 		return append(violations, invalid("type", "unknown or archived type")...)
+	}
+	if _, declared := t.Fields["priority"]; declared {
+		_, priorityViolations := e.Priority(*after)
+		violations = append(violations, priorityViolations...)
+	}
+	if _, declared := t.Fields["template"]; declared {
+		_, templateViolations := e.TemplateValue(*after)
+		violations = append(violations, templateViolations...)
 	}
 	if e.degraded[after.Type] {
 		return append(violations, Violation{Code: "subscriber_unavailable", Field: "type", Message: "type is degraded: field owner unavailable"})
@@ -262,9 +274,14 @@ func Validate(e Effective, before, after *BeadState, method string, facts GuardF
 		violations = append(violations, invalid("status", "status is outside the active type workflow")...)
 	}
 	for _, name := range keys(after.Fields) {
-		if name == "priority" || name == "template" || isAwaitMember(name) {
+		if isAwaitMember(name) {
 			continue
-		} // fixed kernel field, checked above
+		}
+		if name == "priority" || name == "template" {
+			if _, declared := t.Fields[name]; declared {
+				continue
+			}
+		}
 		if isGateField(name) {
 			continue
 		}
@@ -484,10 +501,30 @@ func validValue(field Field, value any) bool {
 		if err != nil || len(data) == 0 || (data[0] != '-' && (data[0] < '0' || data[0] > '9')) {
 			return false
 		}
-		return field.Type == "number" || integralJSON(string(data))
+		if field.Type == "integer" && !integralJSON(string(data)) {
+			return false
+		}
+		return numericWithinBounds(field, string(data))
 	default:
 		return false
 	}
+}
+
+func numericWithinBounds(field Field, encoded string) bool {
+	if field.Minimum == nil && field.Maximum == nil {
+		return true
+	}
+	rational, ok := new(big.Rat).SetString(encoded)
+	if !ok {
+		return false
+	}
+	if field.Minimum != nil && rational.Cmp(new(big.Rat).SetInt64(*field.Minimum)) < 0 {
+		return false
+	}
+	if field.Maximum != nil && rational.Cmp(new(big.Rat).SetInt64(*field.Maximum)) > 0 {
+		return false
+	}
+	return true
 }
 
 // integralJSON never expands an exponent. A short value such as 1e1000000000
@@ -539,4 +576,55 @@ func sameValue(left, right any) bool {
 	}
 	r, err := json.Marshal(right)
 	return err == nil && bytes.Equal(l, r)
+}
+
+// Priority reads the declared priority field for this type. It is the
+// type-aware counterpart to the legacy package function, which retains the
+// D25 P0-P4 interpretation for adapters that have no compiled type.
+func (e Effective) Priority(state BeadState) (int, []Violation) {
+	field, declared := e.document.Types[state.Type].Fields["priority"]
+	if !declared {
+		return 0, nil
+	}
+	value, present := state.Fields["priority"]
+	if !present {
+		value = field.Default
+		if value == nil {
+			return 0, nil
+		}
+	}
+	if !validValue(field, value) {
+		return 0, invalid("fields.priority", "priority does not match the declared type field")
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return 0, invalid("fields.priority", "priority does not match the declared type field")
+	}
+	rational, ok := new(big.Rat).SetString(string(data))
+	if !ok || !rational.IsInt() || !rational.Num().IsInt64() {
+		return 0, invalid("fields.priority", "priority must be an integer")
+	}
+	return int(rational.Num().Int64()), nil
+}
+
+// TemplateValue reads the declared template field for this type. The
+// compatibility Template member is used only when the field is absent.
+func (e Effective) TemplateValue(state BeadState) (bool, []Violation) {
+	field, declared := e.document.Types[state.Type].Fields["template"]
+	if !declared {
+		return false, nil
+	}
+	value, present := state.Fields["template"]
+	if !present {
+		if field.Default != nil {
+			value = field.Default
+		} else {
+			return state.Template, nil
+		}
+	}
+	flag, ok := value.(bool)
+	if !ok || (state.Template && !flag) {
+		return false, invalid("fields.template", "template does not match the declared type field")
+	}
+	return flag, nil
 }
