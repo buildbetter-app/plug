@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
+	"sort"
+	"strings"
+
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
-	"sort"
-	"strings"
 )
 
 func sortedMetadataKeys(values map[string]any) []string {
@@ -57,6 +59,36 @@ func (s *Service) workflowMoveCommit(ctx context.Context, by model.PrincipalRef,
 	}
 	_, err = writer.ApplyWorkflowMove(ctx, by, cs, meta, checkpoint, comments)
 	return mapped(err)
+}
+
+// Promotion combines two existing graphs. A same-endpoint link may be
+// coalesced only when its payload survives the move exactly.
+func validatePromotionEdge(doc pipeline.Document, edge workflowplugin.RelationView) error {
+	equal := func(properties model.LinkProperties, metadata *model.LinkMetadata) bool {
+		if !maps.EqualFunc(properties, edge.Properties, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+			return false
+		}
+		if metadata == nil || edge.Metadata == nil {
+			return metadata == edge.Metadata
+		}
+		return metadata.Gate == edge.Metadata.Gate && metadata.AlsoBlocks == edge.Metadata.AlsoBlocks &&
+			maps.Equal(metadata.NativeExtensions, edge.Metadata.NativeExtensions)
+	}
+	found := false
+	for _, link := range doc.Links {
+		if link.TargetKind == model.LinkTargetExternal || link.To.ID != edge.To.ID || link.Kind != edge.Kind {
+			continue
+		}
+		found = true
+		if !equal(link.Properties, link.Metadata) {
+			return failure("write_conflict", "promotion collides with an ordinary relation with different edge data")
+		}
+	}
+	if edge.Kind == "parent-child" && doc.Parent != nil && doc.Parent.ID == edge.To.ID &&
+		(!found || doc.ParentMetadata != nil) && !equal(nil, doc.ParentMetadata) {
+		return failure("write_conflict", "promotion collides with an ordinary parent with different edge data")
+	}
+	return nil
 }
 
 // WorkflowPromote materializes the source into an existing, caller-authorized
@@ -131,6 +163,9 @@ func (s *Service) WorkflowPromote(ctx context.Context, by model.PrincipalRef, re
 		if item.Parent != nil && workflowRef(*item.Parent) {
 			return failure("unsupported", "promoting a workflow-parented item requires a durable hierarchy bridge")
 		}
+		if target.doc.ParentMetadata != nil && target.doc.Parent != nil && (item.Parent == nil || item.Parent.ID != target.doc.Parent.ID) {
+			return failure("write_conflict", "promotion would remove metadata from the ordinary parent relation")
+		}
 		if item.Parent != nil || target.doc.Parent != nil {
 			ops = append(ops, model.Op{Kind: model.OpReparent, Reparent: &model.ReparentOp{Target: req.Target, Parent: item.Parent}})
 		}
@@ -141,10 +176,25 @@ func (s *Service) WorkflowPromote(ctx context.Context, by model.PrincipalRef, re
 			}
 			ops = append(ops, model.Op{Kind: model.OpSetMeta, SetMeta: &model.SetMetaOp{Target: req.Target, Key: name, Value: raw}})
 		}
+		// Fence every ordinary source whose outgoing edge set we inspect.
+		// Incoming moves can write a source other than the promotion target.
+		expect := []model.Precondition{model.PreconditionByRevision(req.Target, target.record.Revision)}
+		fenced := map[string]bool{req.Target.ID: true}
 		for _, edge := range result.Relations {
 			from := model.RefByID(edge.From, model.Natural64(0))
 			if workflowRef(from) || workflowRef(edge.To) {
 				continue
+			}
+			source, ok := graph[from.ID]
+			if !ok {
+				return failure("not_found", "promotion relation source was not found")
+			}
+			if err := validatePromotionEdge(source.doc, edge); err != nil {
+				return err
+			}
+			if !fenced[from.ID] {
+				expect = append(expect, model.PreconditionByRevision(from, source.record.Revision))
+				fenced[from.ID] = true
 			}
 			ops = append(ops, model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: from, To: edge.To, LinkKind: edge.Kind, Properties: edge.Properties.Clone(), Metadata: edge.Metadata}})
 		}
@@ -152,8 +202,7 @@ func (s *Service) WorkflowPromote(ctx context.Context, by model.PrincipalRef, re
 		for _, comment := range item.Comments {
 			comments[req.Target.ID] = append(comments[req.Target.ID], pipeline.Comment{Body: comment.Body, Principal: comment.Principal, Time: comment.Time})
 		}
-		revision := target.record.Revision
-		return s.workflowMoveCommit(ctx, by, model.ChangeSet{Ops: ops, Expect: []model.Precondition{{Ref: req.Target, Revision: &revision}}}, meta, prepared, comments)
+		return s.workflowMoveCommit(ctx, by, model.ChangeSet{Ops: ops, Expect: expect}, meta, prepared, comments)
 	})
 }
 
