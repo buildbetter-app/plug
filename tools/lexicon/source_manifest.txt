@@ -293,6 +293,9 @@ internal/core/model/memory_result_test.go
 internal/core/model/native_category_test.go
 internal/core/model/natural.go
 internal/core/model/natural_test.go
+internal/core/model/node_ref.go
+internal/core/model/node_ref_test.go
+internal/core/model/plug_uri.go
 internal/core/model/precondition.go
 internal/core/model/principal.go
 internal/core/model/ref.go
