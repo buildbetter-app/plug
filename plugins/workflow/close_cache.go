@@ -53,6 +53,17 @@ func (p *Provider) clearCloseCache() {
 	p.closeCache.mu.Unlock()
 }
 
+// Shutdown discards the retained close projection before a runtime is
+// released. Host shutdown paths may call it before dropping the provider.
+func (p *Provider) Shutdown() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.clearCloseCache()
+	p.mu.Unlock()
+}
+
 func (p *Provider) closeMetadata(ctx context.Context) (driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error) {
 	if p.source != nil {
 		reader, ok := p.state.(sourceCheckpointMetadata)
@@ -80,7 +91,7 @@ func (p *Provider) closeFull(ctx context.Context) (persisted, pluginapi.Revision
 		if err != nil {
 			return persisted{}, "", driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
 		}
-		value, err := decodePersisted(logical)
+		value, err := p.decodeValidatedCheckpoint(ctx, logical)
 		return value, revision, head, expectation, err
 	}
 	reader, ok := p.state.(interface {
@@ -93,20 +104,32 @@ func (p *Provider) closeFull(ctx context.Context) (persisted, pluginapi.Revision
 	if err != nil {
 		return persisted{}, "", driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
 	}
-	value, err := decodePersisted(logical)
+	value, err := p.decodeValidatedCheckpoint(ctx, logical)
 	return value, revision, head, expectation, err
 }
 
-func decodePersisted(logical []byte) (persisted, error) {
+func (p *Provider) decodeValidatedCheckpoint(ctx context.Context, logical []byte) (persisted, error) {
 	var value persisted
 	if len(logical) == 0 {
 		return persisted{Items: map[string]itemState{}}, nil
 	}
-	if err := json.Unmarshal(logical, &value); err != nil {
+	if err := json.Unmarshal(logical, value.decodeTarget()); err != nil {
 		return persisted{}, err
+	}
+	if value.Runs == nil {
+		value.Runs = map[string]runState{}
 	}
 	if value.Items == nil {
 		value.Items = map[string]itemState{}
+	}
+	if value.Receipts == nil {
+		value.Receipts = map[string]receiptState{}
+	}
+	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema) {
+		return persisted{}, sourceRefusal("missing source-restored image")
+	}
+	if err := validateCheckpointEdges(ctx, value.Items, p.edgeValidator()); err != nil {
+		return persisted{}, err
 	}
 	return value, nil
 }

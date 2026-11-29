@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -12,6 +13,7 @@ import (
 
 type closeCacheState struct {
 	value      persisted
+	raw        []byte
 	generation uint64
 	reads      int
 	head       driver.CoreSnapshotExpectation
@@ -25,6 +27,9 @@ func (s *closeCacheState) ReadWorkflowRuntimeCheckpoint(ctx context.Context) (js
 		return nil, "", driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
 	}
 	payload, err := json.Marshal(s.value)
+	if s.raw != nil {
+		payload = append([]byte(nil), s.raw...)
+	}
 	return payload, pluginapi.Natural64(s.generation), s.head, driver.CheckpointExpectation{StoreID: s.head.StoreID, Incarnation: s.head.Incarnation, Key: stateKey, Expected: s.generation}, err
 }
 
@@ -99,10 +104,107 @@ func TestOrdinaryCloseSnapshotCacheClearsOnRebind(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider.WithIdentity(Alias, "default", "rebound")
+	state.head.Incarnation = "restored-incarnation"
 	if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil {
 		t.Fatal(err)
 	}
 	if state.reads != 2 {
 		t.Fatalf("rebind retained close projection, payload reads=%d", state.reads)
+	}
+}
+
+func TestOrdinaryCloseSnapshotMalformedMissRefusesAndDoesNotCache(t *testing.T) {
+	state := &closeCacheState{
+		raw:        []byte(`{"runs":{},"items":{},"items":{},"receipts":{}}`),
+		generation: 1,
+		head:       driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)},
+	}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err == nil {
+			t.Fatal("malformed authoritative checkpoint was accepted")
+		}
+	}
+	if state.reads != 2 {
+		t.Fatalf("malformed image was cached after refusal, reads=%d", state.reads)
+	}
+}
+
+func TestOrdinaryCloseSnapshotBoundedProjectionFallsBack(t *testing.T) {
+	items := make(map[string]itemState, closeCacheItems+1)
+	for i := 0; i <= closeCacheItems; i++ {
+		id := fmt.Sprintf("workflow:item/%d", i)
+		items[id] = itemState{ID: id, Project: "test", Status: "open"}
+	}
+	state := &closeCacheState{value: persisted{Items: items}, generation: 1, head: driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)}}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if state.reads != 2 {
+		t.Fatalf("oversized projection was cached, reads=%d", state.reads)
+	}
+}
+
+func TestOrdinaryCloseSnapshotGenerationFenceRefusesBeforeDecode(t *testing.T) {
+	state := &closeCacheState{generation: 1, head: driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)}, value: persisted{Items: map[string]itemState{}}}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := state.head
+	wrong.Head = model.Natural64(2)
+	if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, wrong); err == nil {
+		t.Fatal("stale core head was accepted")
+	}
+	if state.reads != 0 {
+		t.Fatalf("head conflict decoded payload, reads=%d", state.reads)
+	}
+}
+
+func TestOrdinaryCloseSnapshotEvictsOldGenerations(t *testing.T) {
+	state := &closeCacheState{generation: 1, head: driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)}, value: persisted{Items: map[string]itemState{}}}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for generation := uint64(1); generation <= closeCacheEntries+1; generation++ {
+		state.generation = generation
+		if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state.generation = 1
+	if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil {
+		t.Fatal(err)
+	}
+	if state.reads != closeCacheEntries+2 {
+		t.Fatalf("evicted generation reused cached projection, reads=%d", state.reads)
+	}
+}
+
+func TestOrdinaryCloseSnapshotShutdownClearsProjection(t *testing.T) {
+	state := &closeCacheState{generation: 1, head: driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)}, value: persisted{Items: map[string]itemState{}}}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil {
+		t.Fatal(err)
+	}
+	provider.Shutdown()
+	if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil {
+		t.Fatal(err)
+	}
+	if state.reads != 2 {
+		t.Fatalf("shutdown retained close projection, reads=%d", state.reads)
 	}
 }

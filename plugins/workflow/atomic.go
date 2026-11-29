@@ -68,16 +68,6 @@ type stagedState struct {
 	head                  *driver.CoreSnapshotExpectation
 	namespace             *driver.CheckpointExpectation
 	observed              *persisted
-	issued                []string
-	base                  pluginapi.DurableState
-	key                   string
-	value                 json.RawMessage
-	expect, revision      pluginapi.Revision
-	written               bool
-	loaded                bool
-	head                  *driver.CoreSnapshotExpectation
-	namespace             *driver.CheckpointExpectation
-	observed              *persisted
 }
 
 // A staged decision uses the virtual image after prior ordered operations,

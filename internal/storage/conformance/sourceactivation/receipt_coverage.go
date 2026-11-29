@@ -112,6 +112,15 @@ func ReceiptCoverage(t *testing.T, store driver.Store, lease driver.ActiveLease)
 		t.Fatal(err)
 	}
 	verify(store, 0, 2)
+	// Carry the receipt-only proof through a subsequent ordinary graph writer
+	// publication before reopening the store. This is the cold-start boundary
+	// that used to require a manual coverage refresh.
+	if _, err := conformance.Seed(ctx, propertyFixtureStore{store}, lease, driver.ChangesetHeader{Principal: admin}, conformance.FixtureChange{
+		Kind: "bead", Ref: model.RefByID("member", model.Natural64(0)), Op: model.OpCreate, Body: []byte(`{"status":"open"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verify(store, 0, 2)
 	// A genuine provider change wins the CAS after a receipt was prepared.
 	// Even a subsequent valid receipt cannot bridge that missing proof.
 	member := `{"node":{"fields":{"flag":true},"links":[{"to":"team"}]}}`
