@@ -76,7 +76,7 @@ The ontology decoder rejects unknown members.
   },
   "allocator": {
     "default_prefix": null,
-    "id_shape": "base36-counter",
+    "id_shape": "hex-counter",
     "id_min_length": 10,
     "prefix_resolver": "global-default"
   }
@@ -84,12 +84,11 @@ The ontology decoder rejects unknown members.
 ```
 
 The default allocator has no prefix. With no trusted hook or plugin decision,
-a new ID is a lowercase base36 token from the store's monotonic allocator
-counter, left-padded to at least 10 characters, for example
-`0000000001`. The width increases by one when the counter no longer fits the
-current width. This makes no-hook IDs short and readable while preserving a
-deterministic growth rule. Prefix hooks prepend a validated prefix to the same
-suffix. All IDs and slugs share one uniqueness registry, including archived
+a new ID encodes the store's monotonic allocator counter in lowercase
+hexadecimal (`0–9`, `a–f`), left-padded with zeros to at least ten characters.
+Counter 26 produces `000000001a`. After `ffffffffff` the next token is
+`10000000000`. Prefix hooks prepend a validated prefix to the same suffix.
+All IDs and slugs share one uniqueness registry, including archived
 records and slug tombstones. A candidate that equals any ID or slug is refused
 and the allocator advances before publication.
 
@@ -380,17 +379,20 @@ Archived Beads source data and historical bodies keep their original spelling.
 ## Node references and URI scheme
 
 The canonical URI is `plug://<authority>/<id-or-slug>[?rev=<natural>]`.
-`<authority>` is the DNS name that identifies a Plug ledger in a distributed
-deployment. It is lowercase and percent-encoded as an authority. Several
-ledgers may share one host by running one Plug process per ledger behind a
-reverse proxy that routes their DNS names. The empty authority form
+`<authority>` is an operator-controlled lowercase DNS name for the reachable
+ledger endpoint. Moving the ledger preserves its URIs by repointing DNS.
+Several ledgers may share a host by running one Plug process per ledger behind
+a reverse proxy that routes by hostname. The empty authority form
 `plug:///<id-or-slug>` addresses the caller's configured default ledger.
+Browsers use `https://<authority>/<id-or-slug>[?rev=<natural>]` with the
+same node lookup, revision and authorization rules.
 
 ```text
-plug://ledger-prod/0000000001
-plug://ledger-prod/payments
-plug://ledger-prod/0000000001?rev=812
+plug://plug.example.com/0000000001
+plug://plug.example.com/payments
+plug://plug.example.com/0000000001?rev=812
 plug:///payments
+https://plug.example.com/payments?rev=812
 ```
 
 The path value is one percent-encoded segment. Resolution authenticates the
@@ -470,13 +472,13 @@ IDs. A duplicate abbreviation is rejected or explicitly overridden before a
 project can be a home scope.
 
 For a project node the plugin's prefix decision is `prj-` followed by the
-allocator's base36 suffix. For an issue-like node with exactly one active
+allocator's lowercase hexadecimal suffix. For an issue-like node with exactly one active
 home scope, it reads that project's stored abbreviation and chooses the
 abbreviation plus `-` as the prefix. If the declared membership rule has no
 unique home target, the plugin refuses creation rather than guessing. For
 other node types, or for a missing hook decision, the global nil prefix and
-adaptive base36 shape apply. These are plugin decisions passed through the generic
-`PrefixResolver`, not core special cases.
+adaptive hexadecimal shape apply. The plugin passes its prefix decisions
+through the generic `PrefixResolver`.
 
 When a caller leaves `slug` unset, the plugin derives it from `name` using the
 slug canonicalizer. It reserves the base candidate in the same transaction as
@@ -938,7 +940,7 @@ receipts.
   indexes, declared property indexes, closure revision, historical predicates,
   and claim lock/recheck.
 - Prefix and allocator tests prove the nil global default uses lowercase
-  base36 monotonic IDs at minimum width ten, grows width at the boundary,
+  hexadecimal monotonic IDs at minimum width ten, grows width at the boundary,
   advances on ID/slug/tombstone collision, and preserves existing IDs. They
   also prove the plugin's `prj-` project prefix and abbreviation-derived ticket
   prefixes run before minting, bind the decision into the changeset, and are
