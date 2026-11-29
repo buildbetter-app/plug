@@ -2257,6 +2257,7 @@ internal/server/composition/configfile.go
 internal/server/composition/configfile_test.go
 internal/server/composition/configured_artifact_test.go
 internal/server/composition/epic_progress_test.go
+internal/server/composition/head_dump_probe_test.go
 internal/server/composition/i8_actual_adapter_boundary_test.go
 internal/server/composition/mcp.go
 internal/server/composition/mcp_lifecycle_test.go
@@ -2273,6 +2274,7 @@ internal/server/composition/source_indexes_test.go
 internal/server/composition/source_workflow.go
 internal/server/composition/telemetry.go
 internal/server/composition/telemetry_test.go
+internal/server/composition/testdata/head_dump_scratch.py
 internal/server/composition/testdata/server-representative-plug-dump-1.tar
 internal/server/composition/workflow_runtime_test.go
 internal/server/events/BUILD.bazel

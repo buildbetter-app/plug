@@ -61,6 +61,7 @@ go_test(
     embed = [":composition"],
     data = [
         ":test_go_sdk",
+        "testdata/head_dump_scratch.py",
         "//internal/integration/converterroundtrip:testdata/synthetic-plug-dump-1.tar",
         "//internal/server/composition:testdata/server-representative-plug-dump-1.tar",
     ],
