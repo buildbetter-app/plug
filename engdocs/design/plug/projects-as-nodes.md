@@ -409,6 +409,12 @@ with its former node ID and canonical ID URI. HTTP adapters may expose that
 result as `410 Gone` with the canonical link or an explicit redirect. RPC
 adapters return the typed result and never silently change a grant.
 
+Some retained provider IDs contain a slash, for example
+`workflow:item/<hex>`. Their exact scalar spelling resolves over RPC and the
+CLI when the current provider generation confirms membership and the caller
+has access. The flat URI has no spelling for a slash-bearing ID. A provider
+without historical records refuses a revision-pinned lookup.
+
 Every RPC command accepts either an ID or a slug through the canonical
 reference union `{ "id": "..." }` or `{ "slug": "..." }`. A scalar adapter uses
 the same exact-ID-then-current-slug rule. Cursors, grants, edge endpoints,
