@@ -138,6 +138,29 @@ func readOntologyRecord(ctx context.Context, reader driver.Reader, ref model.Ref
 	return &rows[0], nil
 }
 
+// A service belongs to one store. A protected record's identity, revision and
+// store incarnation identify its immutable compiled source across requests.
+type compiledOntologySnapshot struct {
+	incarnation string
+	ref         model.Ref
+	revision    model.Revision
+	snapshot    ontology.Snapshot
+}
+
+// compiledOntology shares only immutable source rows, identified by their
+// verified protected reference, record revision and store incarnation.
+func (s *Service) compiledOntology(incarnation string, row *driver.Record) (ontology.Snapshot, error) {
+	cached := s.ontologySourceCache.Load()
+	if cached != nil && cached.incarnation == incarnation && cached.ref == row.Ref && cached.revision == row.Revision {
+		return cached.snapshot, nil
+	}
+	snapshot, err := compileOntologyRecord(row)
+	if err == nil {
+		s.ontologySourceCache.Store(&compiledOntologySnapshot{incarnation: incarnation, ref: row.Ref, revision: row.Revision, snapshot: snapshot})
+	}
+	return snapshot, err
+}
+
 // TrackedOntologyAudit is the service-owned implementation of the optional
 // conditional audit port. Normal lifecycle validation remains on Ontology and
 // must be installed separately with pipeline.WithOntology.

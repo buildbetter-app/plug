@@ -155,19 +155,23 @@ func (s *Service) beadReadDecoder(ctx context.Context, reader driver.Reader, his
 		resolve = historicalOntologyResolver(ctx, reader, s.historicalOntology)
 	}
 	return func(record driver.Record) (pipeline.Document, error) {
-		doc, err := decodeDocument(record.Body)
-		if err != nil || doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
-			return doc, failure("internal_error", "invalid persisted bead")
-		}
-		contract, err := resolve(doc.Project)
-		if err != nil {
-			return doc, err
-		}
-		if err := ValidateStoredBead(contract, doc, record.Revision); err != nil {
-			return doc, failure("internal_error", "invalid persisted bead")
-		}
-		return doc, nil
+		return decodeBeadWithContract(record, resolve)
 	}
+}
+
+func decodeBeadWithContract(record driver.Record, resolve func(string) (ontology.Effective, error)) (pipeline.Document, error) {
+	doc, err := decodeDocument(record.Body)
+	if err != nil || !record.Ref.IsID() || doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
+		return doc, failure("internal_error", "invalid persisted bead")
+	}
+	contract, err := resolve(doc.Project)
+	if err != nil {
+		return doc, err
+	}
+	if err := ValidateStoredBead(contract, doc, record.Revision); err != nil {
+		return doc, failure("internal_error", "invalid persisted bead")
+	}
+	return doc, nil
 }
 
 // ValidateStoredBead checks a structurally decoded image against the field

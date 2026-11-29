@@ -25,6 +25,7 @@ type Service struct {
 	writer                       model.Writer
 	ontology                     *Ontology
 	historicalOntology           OntologySourceLocator
+	historicalBootstrap          bool
 	now                          func() time.Time
 	memoryReadAuthorizer         MemoryReadAuthorizer
 	authorizationInstalled       func() bool
@@ -32,7 +33,7 @@ type Service struct {
 	workflow                     *workflowplugin.Provider
 	workflowOntologySource       OntologySourceLocator
 	workflowPermissionConfigured bool
-	workflowOntologyCache        atomic.Pointer[workflowOntologySnapshot]
+	ontologySourceCache          atomic.Pointer[compiledOntologySnapshot]
 	rollbackWindow               bool
 	reverseConverter             *reverseconverter.Converter
 	source                       atomic.Pointer[sourceWorkflow]
@@ -56,6 +57,12 @@ func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = 
 // hosts use the resolver supplied to WithOntology when no locator is installed.
 func WithHistoricalOntology(source OntologySourceLocator) Option {
 	return func(s *Service) { s.historicalOntology = source }
+}
+
+// WithBootstrapHistoricalOntology allows an empty native import receiver to
+// use its immutable built-in contract until its protected source is installed.
+func WithBootstrapHistoricalOntology() Option {
+	return func(s *Service) { s.historicalBootstrap = true }
 }
 
 // WithMemoryReadAuthorizer installs the host's current-read policy for core

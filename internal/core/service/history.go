@@ -14,6 +14,7 @@ import (
 
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -441,6 +442,15 @@ func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req His
 		// any of the selected version's metadata.
 		version.Body = record.Body
 	}
+	if record.Kind == "bead" && !version.Deleted {
+		// Validate the exact body the caller receives, including a retained
+		// full base when both the Version and materialized Record carry bytes.
+		image := *record
+		image.Body = version.Body
+		if err := s.validateHistoricalBead(ctx, r, r.Snapshot().Incarnation, image); err != nil {
+			return HistoryVersion{}, err
+		}
+	}
 	result, err := decodeHistoryVersion(version)
 	if err != nil {
 		return HistoryVersion{}, err
@@ -565,11 +575,69 @@ func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref mo
 	if record == nil {
 		return nil, nil
 	}
+	if record.Kind == "bead" {
+		if err := s.validateHistoricalBead(ctx, r, r.Snapshot().Incarnation, *record); err != nil {
+			return nil, err
+		}
+	}
 	body, err := decodeJSONObject(record.Body)
 	if err != nil {
 		return nil, failure("internal_error", "persisted history body is invalid")
 	}
 	return body, nil
+}
+
+// ValidateHistoricalBead validates an event's original stored image after
+// authorization, preserving its raw public representation. Event materializers
+// supply the same incarnation that certified the image.
+func (s *Service) ValidateHistoricalBead(ctx context.Context, incarnation string, record driver.Record) error {
+	return s.validateHistoricalBead(ctx, nil, incarnation, record)
+}
+
+func (s *Service) validateHistoricalBead(ctx context.Context, reader driver.Reader, incarnation string, record driver.Record) error {
+	_, err := decodeBeadWithContract(record, func(project string) (ontology.Effective, error) {
+		if s.historicalOntology == nil {
+			return s.ontology.effective(project), nil
+		}
+		ref, err := s.historicalOntology(project)
+		if err != nil {
+			return ontology.Effective{}, err
+		}
+		if ref.Validate() != nil || !protectedOntologyRef(ref) {
+			return ontology.Effective{}, failure("invalid_params", "invalid historical ontology source reference")
+		}
+		var source *driver.Record
+		if reader != nil {
+			source, err = readOntologyRecord(ctx, reader, ref)
+			if err != nil {
+				return ontology.Effective{}, historyGone(err)
+			}
+		}
+		// An unchanged source in the caller's view proves the older contract
+		// even for a retained base whose own revision precedes the history floor.
+		if reader == nil || (source == nil || compareNatural(source.Revision, record.Revision) > 0) && compareNatural(*reader.Snapshot().At, record.Revision) != 0 {
+			r, err := s.store.Read(ctx, driver.View{Incarnation: incarnation, At: &record.Revision})
+			if err != nil {
+				return ontology.Effective{}, historyGone(err)
+			}
+			defer r.Close()
+			source, err = readOntologyRecord(ctx, r, ref)
+			if err != nil {
+				return ontology.Effective{}, historyGone(err)
+			}
+		}
+		if source == nil {
+			if s.historicalBootstrap {
+				if bootstrap, ok := s.ontology.ImmutableDefault(); ok {
+					return bootstrap, nil
+				}
+			}
+			return ontology.Effective{}, failure("invalid_params", "protected ontology is absent at the requested revision")
+		}
+		snapshot, err := s.compiledOntology(incarnation, source)
+		return snapshot.Effective(project), err
+	})
+	return err
 }
 
 func decodeJSONValue(raw []byte) (any, error) {

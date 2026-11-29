@@ -253,7 +253,12 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 			if err := json.Unmarshal(history, &page); err != nil || len(page.Items) != 1 {
 				t.Fatalf("history.query = %s, %v", history, err)
 			}
-			for _, got := range []bead{point.Bead, page.Items[0]} {
+			version := runtimeJSONCall(t, transport, "history.get", map[string]any{"asOf": at, "ref": item}, "b03-runtime", "000000000000000000000000000000a4")
+			var historical struct{ Body bead }
+			if err := json.Unmarshal(version, &historical); err != nil {
+				t.Fatal(err)
+			}
+			for _, got := range []bead{point.Bead, page.Items[0], historical.Body} {
 				if got.ID != item.ID || string(got.Fields.Estimate) != tc.want {
 					t.Fatalf("wrong historical bead: %+v", got)
 				}
@@ -266,6 +271,52 @@ func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testin
 	badAt := map[string]any{"revision": damaged}
 	runtimeRefusal(t, transport, "bead.get", map[string]any{"id": item, "asOf": badAt}, "internal_error")
 	runtimeRefusal(t, transport, "history.query", map[string]any{"asOf": badAt}, "internal_error")
+	t.Run("history-validates-each-image", func(t *testing.T) {
+		runtimeRefusal(t, transport, "history.get", map[string]any{"ref": item, "asOf": map[string]any{"revision": damagedEdge}}, "internal_error")
+		for _, pair := range [][2]model.Revision{{marked, damagedEdge}, {damagedEdge, current}} {
+			runtimeRefusal(t, transport, "history.diff", map[string]any{"ref": item, "fromRevision": pair[0], "toRevision": pair[1]}, "internal_error")
+		}
+		diff := runtimeJSONCall(t, transport, "history.diff", map[string]any{"ref": item, "fromRevision": marked, "toRevision": current}, "b03-runtime", "000000000000000000000000000000a5")
+		var out service.HistoryDiff
+		if err := json.Unmarshal(diff, &out); err != nil || len(out.Patch) == 0 {
+			t.Fatalf("cross-schema diff: %s error=%v", diff, err)
+		}
+	})
+	t.Run("events-validate-both-image-pins", func(t *testing.T) {
+		// Use the release composition's materializer and the real historical
+		// rows. Both public log formats must obey the same image contract.
+		storeMeta, err := runtime.Store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, descriptor := range []bool{false, true} {
+			for _, pair := range [][2]model.Revision{{marked, current}, {marked, damagedEdge}, {damagedEdge, current}} {
+				set := model.Changeset{Incarnation: storeMeta.Incarnation, Revision: pair[1], Kind: model.ChangesetWrite,
+					Principal: model.PrincipalRef{Kind: "system", ID: "test"}, Changes: []model.ChangeRecord{{Ref: item, Op: model.OpLink, FromRevision: pair[0], ChangedPaths: []string{"/links"}}}}
+				if descriptor {
+					set.Events = []model.EventDescriptor{{Index: "0", ChangeIndex: "0", Type: model.EventBeadLinked, Resource: model.AuditResource{Kind: "bead", Ref: item},
+						Provenance: model.EventProvenance{Method: "bead.link", Chain: []string{}, SetBy: map[string]string{"links": "request"}, Cause: model.EventCause{Root: "fixture", Chain: []string{}}}}}
+				}
+				event, err := runtime.Dispatcher.Reader.Materializer.Materialize(ctx, set, 0)
+				if pair[0] == damagedEdge || pair[1] == damagedEdge {
+					var typed *model.Error
+					if !errors.As(err, &typed) || typed.Data.Code != "internal_error" || event.Before != nil || event.After != nil {
+						t.Fatalf("bad event pins %v descriptor=%v: %+v %v", pair, descriptor, event, err)
+					}
+					continue
+				}
+				if err != nil || event.Before == nil || event.After == nil {
+					t.Fatalf("valid event pins %v descriptor=%v: %+v %v", pair, descriptor, event, err)
+				}
+				weight := func(image map[string]any) any {
+					return image["links"].([]any)[0].(map[string]any)["properties"].(map[string]any)["weight"]
+				}
+				if weight(event.Before) != json.Number("7") || weight(event.After) != "seven" {
+					t.Fatalf("raw historical weights: %v %v", event.Before, event.After)
+				}
+			}
+		}
+	})
 	// Historical content uses its original schema. Request vocabulary comes
 	// from the serving API, which has already retired the numeric selector.
 	runtimeRefusal(t, transport, "history.query", map[string]any{"asOf": map[string]any{"revision": legacy}, "filter": map[string]any{"priority": 2}}, "invalid_params")

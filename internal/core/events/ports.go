@@ -69,6 +69,14 @@ type Materializer interface {
 	Materialize(context.Context, model.Changeset, int) (model.DurableEvent, error)
 }
 
+// ImageValidation checks the original bytes of each side that authorization
+// permits the reader to publish. A hidden event cannot disclose image errors.
+type ImageValidation func(before, after bool) error
+
+type ReadMaterializer interface {
+	MaterializeForRead(context.Context, model.Changeset, int) (model.DurableEvent, ImageValidation, error)
+}
+
 type Visibility struct {
 	Readable          bool
 	PreviouslyVisible bool

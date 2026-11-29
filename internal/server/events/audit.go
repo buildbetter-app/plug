@@ -9,7 +9,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
-func (m HistoryMaterializer) materializeDescriptor(ctx context.Context, set model.Changeset, index int) (model.DurableEvent, error) {
+func (m HistoryMaterializer) materializeDescriptor(ctx context.Context, set model.Changeset, index int, images *eventImages) (model.DurableEvent, error) {
 	var event model.DurableEvent
 	if index < 0 || index >= len(set.Events) {
 		return event, core.ErrCursorInvalid
@@ -65,6 +65,7 @@ func (m HistoryMaterializer) materializeDescriptor(ctx context.Context, set mode
 			return event, err
 		}
 	}
+	images.before, images.after = before, after
 	event.Before, err = body(before)
 	if err != nil {
 		return event, err

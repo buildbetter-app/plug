@@ -253,6 +253,39 @@ func (fn authorizationFunc) Read(ctx context.Context, p model.PrincipalRef, e mo
 	return fn(ctx, p, e)
 }
 
+func TestEventImagesValidateOriginalBytesOnlyWhenVisible(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t, time.Time{}, bead("pl-item", "first"))
+	malformed := []byte(`{"id":"pl-item","type":"issue","fields":{},"links":[{"kind":"blocks","to":{"id":"other"},"properties":{"x":1,"x":2}}]}`)
+	set, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: model.RefByID("pl-item", model.Natural64(0)), Kind: "bead", Op: model.OpPatch, ChangedPaths: []string{"/links"}, Body: malformed,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := core.ReadRequest{After: core.Position{Incarnation: f.incarnation, Revision: "1", Index: "0"}, Limit: 5, Principal: request().Principal}
+	visible := false
+	f.reader.Authorization = authorizationFunc(func(_ context.Context, _ model.PrincipalRef, event model.DurableEvent) (core.Visibility, error) {
+		if visible {
+			return core.Visibility{Readable: true, Before: event.Before, After: event.After}, nil
+		}
+		return core.Visibility{Readable: true, Before: event.Before}, nil
+	})
+	page, err := f.reader.Read(f.ctx, req)
+	if err != nil || len(page.Events()) != 1 || page.Events()[0].Durable == nil || page.Events()[0].Durable.After != nil {
+		t.Fatalf("hidden after image affected delivery: %+v %v", page, err)
+	}
+	visible = true
+	page, err = f.reader.Read(f.ctx, req)
+	if err == nil || len(page.Events()) != 0 {
+		t.Fatalf("visible duplicate property escaped validation: %+v %v", page, err)
+	}
+	event, err := f.reader.Materializer.Materialize(f.ctx, set, 0)
+	if err == nil || event.Before != nil || event.After != nil {
+		t.Fatalf("materializer returned damaged image: %+v %v", event, err)
+	}
+}
+
 func TestCurrentAuthorizationMasksHistoryAndVisibilityControls(t *testing.T) {
 	f := newFixture(t)
 	f.commit(t, time.Time{}, change{id: "pl-secret", kind: "bead", op: model.OpCreate, fields: map[string]any{"title": "visible-title", "secret": "must-not-leak"}, paths: []string{"/title", "/secret"}})

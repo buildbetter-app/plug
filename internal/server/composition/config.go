@@ -724,6 +724,9 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		service.WithRollbackWindow(config.RollbackWindow),
 		service.WithReverseConverter(r.reverseConverter),
 	}
+	if config.NativeImportOntology && meta.Head.IsZero() {
+		serviceOptions = append(serviceOptions, service.WithBootstrapHistoricalOntology())
+	}
 	if config.EventAuthorization != nil || !eventAuthorization.required() {
 		serviceOptions = append(serviceOptions, service.WithEventProvider(eventProvider))
 	}
@@ -820,7 +823,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	eventReader := &coreevents.Reader{
 		Log:           servertsevents.Log{Store: r.Store},
-		Materializer:  servertsevents.HistoryMaterializer{Store: r.Store},
+		Materializer:  servertsevents.HistoryMaterializer{Store: r.Store, ValidateBead: r.Service.ValidateHistoricalBead},
 		Authorization: eventAuthorization,
 	}
 	eventService := &servertsevents.Service{Reader: eventReader, Cursors: cursors}

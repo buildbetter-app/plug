@@ -47,15 +47,6 @@ func (s *Service) workflowBlockerResolverForGraph(ctx context.Context, by model.
 	}, nil
 }
 
-// A service belongs to one store. A protected record's identity, revision and
-// store incarnation identify its immutable compiled source across requests.
-type workflowOntologySnapshot struct {
-	incarnation string
-	ref         model.Ref
-	revision    model.Revision
-	snapshot    ontology.Snapshot
-}
-
 type workflowCoreResolver struct {
 	service       *Service
 	principal     model.PrincipalRef
@@ -124,16 +115,11 @@ func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project str
 			return empty, failure("unsupported", "workflow ontology source is unavailable")
 		}
 	} else {
-		cached := s.workflowOntologyCache.Load()
-		if cached == nil || cached.incarnation != at.Incarnation || cached.ref != row.Ref || cached.revision != row.Revision {
-			snapshot, err := compileOntologyRecord(row)
-			if err != nil {
-				return empty, err
-			}
-			cached = &workflowOntologySnapshot{incarnation: at.Incarnation, ref: row.Ref, revision: row.Revision, snapshot: snapshot}
-			s.workflowOntologyCache.Store(cached)
+		snapshot, err := s.compiledOntology(at.Incarnation, row)
+		if err != nil {
+			return empty, err
 		}
-		effective = cached.snapshot.Effective(project)
+		effective = snapshot.Effective(project)
 	}
 	if r.guardOntology == nil {
 		r.guardOntology = make(map[string]ontology.Effective)
