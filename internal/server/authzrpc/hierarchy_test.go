@@ -1012,7 +1012,7 @@ func TestHierarchyHTTPParentCustomForbidAndRefCaveat(t *testing.T) {
 
 func TestAuthenticatedBeadGetProjectsCurrentAndHistoricalRelationEndpoints(t *testing.T) {
 	f := newHFixture(t, true)
-	by := model.PrincipalRef{Kind: "user", ID: "viewer"}
+	by := model.PrincipalRef{Kind: "user", ID: "user:viewer"}
 	publish := func(version string) model.Revision {
 		t.Helper()
 		var body map[string]any

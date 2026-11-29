@@ -158,7 +158,7 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 	path, proof, _ := migratedShadow(t, 1)
 	const authority = "plug.example.test"
 	keys := authnapikey.New(authnapikey.Config{})
-	by := model.PrincipalRef{Kind: "user", ID: "viewer"}
+	by := model.PrincipalRef{Kind: "user", ID: "user:viewer"}
 	token, err := keys.Issue(by, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
