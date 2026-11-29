@@ -109,6 +109,13 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 	return func(s *Service) {
 		s.workflow = provider
 		if provider != nil {
+			provider.WithLegacyItemAdmission(func(ctx context.Context) error {
+				enabled, err := s.nodeIdentityEnabled(ctx)
+				if err == nil && enabled {
+					return failure(model.CodeUnsupported, "workflow issuance requires a membership-aware checkpoint adapter")
+				}
+				return err
+			})
 			provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
 			// The provider owns the native checkpoint mutation. Install the same
 			// classifier used by the common Writer at that boundary so every

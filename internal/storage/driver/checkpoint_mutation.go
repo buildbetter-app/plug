@@ -62,18 +62,26 @@ func (e RecordRevisionExpectation) Check(state LockState) error {
 	return nil
 }
 
+// WorkflowItemAdmission is an opaque host-issued observation obtained before
+// the native workflow provider allocates IDs. Only its originating namespace
+// adapter can use it to prepare a checkpoint mutation.
+type WorkflowItemAdmission interface{ Migrated() bool }
+
 // CheckpointMutation is prepared by a trusted host namespace adapter. It is
 // data only: plugins never receive the transaction that publishes it.
 type CheckpointMutation struct {
 	// AllocationMarker fences the authenticated migration revision or its absence.
 	// A concurrent write to any other record can advance the graph independently.
 	AllocationMarker *RecordRevisionExpectation
-	ProviderIDs      []string
-	StoreID          StoreID
-	Incarnation      string
-	Key              string
-	Expected         uint64
-	Payload          []byte
+	// AllocationOntology fences the protected source used to admit the exact
+	// checklist types. It is set only for marked issuance.
+	AllocationOntology *RecordRevisionExpectation
+	ProviderIDs        []string
+	StoreID            StoreID
+	Incarnation        string
+	Key                string
+	Expected           uint64
+	Payload            []byte
 }
 
 // CheckpointWriteTx publishes an unversioned checkpoint CAS in the same

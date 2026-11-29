@@ -219,6 +219,7 @@ type Provider struct {
 	// to create, immediately before mutating its checkpoint image. Receipts,
 	// audit entries and other operational state are deliberately not included.
 	userContentGuard    func([]string) error
+	legacyItemAdmission func(context.Context) error
 	edgeValidatorSource func() EdgeValidator
 	mu                  sync.Mutex
 }
@@ -228,6 +229,38 @@ type Provider struct {
 // than a service-side allowlist, so a future provider creation path must name
 // every user-content record it publishes before its checkpoint CAS.
 type UserContentGuard func([]string) error
+
+// WithLegacyItemAdmission checks whether a service-composed, restricted
+// durable state adapter is still eligible to issue using its legacy contract.
+func (p *Provider) WithLegacyItemAdmission(check func(context.Context) error) *Provider {
+	p.legacyItemAdmission = check
+	return p
+}
+
+type itemAdmissionHost interface {
+	AdmitWorkflowItems(context.Context, []string) (driver.WorkflowItemAdmission, error)
+}
+
+func (p *Provider) admitItems(ctx context.Context, types []string) (driver.WorkflowItemAdmission, error) {
+	state := p.state
+	if staged, ok := state.(*stagedState); ok {
+		state = staged.base
+	}
+	if host, ok := state.(itemAdmissionHost); ok {
+		return host.AdmitWorkflowItems(ctx, types)
+	}
+	if p.legacyItemAdmission != nil {
+		return nil, p.legacyItemAdmission(ctx)
+	}
+	return nil, nil
+}
+
+func workflowItemType(typ string) string {
+	if typ == "" {
+		return "task"
+	}
+	return typ
+}
 
 // BlockerResolver bridges a workflow dependency to the canonical core
 // ontology. The workflow provider owns the active endpoint and invokes this
@@ -598,11 +631,12 @@ type persistentState interface {
 }
 
 type persisted struct {
-	Runs     map[string]runState     `json:"runs"`
-	Items    map[string]itemState    `json:"items"`
-	Receipts map[string]receiptState `json:"receipts"`
-	Audit    []auditState            `json:"audit,omitempty"`
-	Source   *sourceState            `json:"source,omitempty"`
+	issuedIDs []string
+	Runs      map[string]runState     `json:"runs"`
+	Items     map[string]itemState    `json:"items"`
+	Receipts  map[string]receiptState `json:"receipts"`
+	Audit     []auditState            `json:"audit,omitempty"`
+	Source    *sourceState            `json:"source,omitempty"`
 }
 
 // Decode through the normal envelope decoder so that the large immutable
@@ -1052,15 +1086,18 @@ func (p *Provider) save(ctx context.Context, value persisted, revision pluginapi
 }
 
 // Host-backed providers join identity publication to the same checkpoint CAS.
-func (p *Provider) saveIssued(ctx context.Context, value persisted, revision pluginapi.Revision, ids []string) error {
+func (p *Provider) saveIssued(ctx context.Context, value persisted, revision pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) error {
 	if store, ok := p.state.(interface {
-		PutWorkflowItems(context.Context, string, any, pluginapi.Revision, []string) (pluginapi.Revision, error)
+		PutWorkflowItems(context.Context, string, any, pluginapi.Revision, []string, driver.WorkflowItemAdmission) (pluginapi.Revision, error)
 	}); ok {
-		_, err := store.PutWorkflowItems(ctx, stateKey, value, revision, ids)
+		_, err := store.PutWorkflowItems(ctx, stateKey, value, revision, ids, admission)
 		return err
 	}
+	value.issuedIDs = ids
 	return p.save(ctx, value, revision)
 }
+
+func (v persisted) WorkflowIssuedIDs() []string { return v.issuedIDs }
 
 func (p *Provider) saveWithResolver(ctx context.Context, value persisted, revision pluginapi.Revision, resolver BlockerResolver) error {
 	if resolver == nil {
@@ -1255,7 +1292,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	if !p.checkpointAvailable() || p.source != nil {
 		return InvokeResult{}, fail("plugin_durable_state_unavailable", "ephemeral workflows require persistent checkpoint storage")
 	}
-	value, revision, err := p.load(ctx)
+	value, revision, err := p.readState(ctx)
 	if err != nil {
 		return InvokeResult{}, err
 	}
@@ -1263,7 +1300,26 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return InvokeResult{}, err
 	} else if ok {
+		if p.collectExpiredReceipts(&value) {
+			if err := p.save(ctx, value, revision); err != nil {
+				return InvokeResult{}, p.mapSaveError(err)
+			}
+		}
 		return replay, nil
+	}
+	types := make([]string, len(req.Checklist))
+	for i, input := range req.Checklist {
+		types[i] = workflowItemType(input.Type)
+	}
+	admission, err := p.admitItems(ctx, types)
+	if err != nil {
+		return InvokeResult{}, p.mapSaveError(err)
+	}
+	if p.collectExpiredReceipts(&value) && (admission == nil || !admission.Migrated()) {
+		revision, err = p.state.Put(ctx, stateKey, value, revision)
+		if err != nil {
+			return InvokeResult{}, p.mapSaveError(err)
+		}
 	}
 	principal, _, agent, _, _, err := p.receiptScope(by, meta)
 	if err != nil {
@@ -1281,16 +1337,11 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	// Keep the authoritative run timestamp available while constructing item
 	// views; the complete run (including ItemIDs) is published below.
 	value.Runs[runID] = run
-	seen := map[string]bool{}
-	for _, input := range req.Checklist {
-		seen[input.Label] = true
+	for i, input := range req.Checklist {
+		itemType := types[i]
 		itemID, err := newID(ItemPrefix)
 		if err != nil {
 			return InvokeResult{}, err
-		}
-		itemType := input.Type
-		if itemType == "" {
-			itemType = "task"
 		}
 		if input.Parent != nil && workflowTarget(*input.Parent) {
 			parent, ok := value.Items[input.Parent.ID]
@@ -1355,7 +1406,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 		return InvokeResult{}, err
 	}
 	p.appendAudit(&value, "workflow.run.created", receipt)
-	if err := p.mapSaveError(p.saveIssued(ctx, value, revision, run.ItemIDs)); err != nil {
+	if err := p.mapSaveError(p.saveIssued(ctx, value, revision, run.ItemIDs, admission)); err != nil {
 		return InvokeResult{}, err
 	}
 	return result, nil
@@ -2443,9 +2494,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	if req.Template == "" {
 		req.Template = "demoted"
 	}
-	if req.Type == "" {
-		req.Type = "task"
-	}
+	req.Type = workflowItemType(req.Type)
 	if err := validateLabels(req.Labels); err != nil {
 		return DemoteResult{}, err
 	}
@@ -2472,7 +2521,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		meta.Method = "x.workflow.run.demote"
 	}
 	meta.Project = req.Project
-	value, revision, err := p.load(ctx)
+	value, revision, err := p.readState(ctx)
 	if err != nil {
 		return DemoteResult{}, err
 	}
@@ -2480,7 +2529,22 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return DemoteResult{}, err
 	} else if ok {
+		if p.collectExpiredReceipts(&value) {
+			if err := p.save(ctx, value, revision); err != nil {
+				return DemoteResult{}, p.mapSaveError(err)
+			}
+		}
 		return replay, nil
+	}
+	admission, err := p.admitItems(ctx, []string{req.Type})
+	if err != nil {
+		return DemoteResult{}, p.mapSaveError(err)
+	}
+	if p.collectExpiredReceipts(&value) && (admission == nil || !admission.Migrated()) {
+		revision, err = p.state.Put(ctx, stateKey, value, revision)
+		if err != nil {
+			return DemoteResult{}, p.mapSaveError(err)
+		}
 	}
 	principal, _, agent, _, _, err := p.receiptScope(by, meta)
 	if err != nil {
@@ -2558,7 +2622,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		return DemoteResult{}, err
 	}
 	p.appendAudit(&value, "workflow.demote", receipt)
-	if err := p.mapSaveError(p.saveIssued(ctx, value, revision, run.ItemIDs)); err != nil {
+	if err := p.mapSaveError(p.saveIssued(ctx, value, revision, run.ItemIDs, admission)); err != nil {
 		return DemoteResult{}, err
 	}
 	return result, nil

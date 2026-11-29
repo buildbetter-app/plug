@@ -2028,3 +2028,127 @@ func TestGetAndGraphReadsEnforceStoredEnvelopeEpoch(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkflowIssuanceFencesProtectedMembershipEdit(t *testing.T) {
+	for _, route := range []string{"native invoke", "joined demotion"} {
+		t.Run(route, func(t *testing.T) {
+			ctx := t.Context()
+			path, _, base := migratedShadow(t, 1, func(source *ontology.Source) {
+				source.Base.Types["task"] = ontology.Type{Name: "Task", Workflow: "issue"}
+			})
+			store := openSQLite(t, path)
+			defer store.Close()
+			lease, err := store.Lease(ctx, "workflow-policy", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			runtime := identityOntology(t, store)
+			writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
+			owner := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+			cp, err := driver.RequireWorkflowCheckpointStore(store, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := pluginhost.NewWorkflowRuntimeState(cp, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider, err := workflow.New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider))
+			sourceAdmission := func(context.Context) (*workflow.ScopeSourceAdmission, error) { return nil, nil }
+			build := ontologyops.NewCoverageBuilder(store, sourceAdmission)
+			edit, err := ontologyops.New(store, lease, ontologyops.Config{Source: service.StaticOntologySource(model.Ref{ID: "ontology/test"}), ScopeAdmission: sourceAdmission, ValidatingPre: ontologyops.NoValidatingPre(), Coverage: build, ProtectedApplier: pipeline.New(store, lease, pipeline.WithProtectedCoverage(build))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			relation := base.ScopeRelations["assigned"]
+			relation.SourceTypes = append(relation.SourceTypes, "task")
+			base.ScopeRelations["assigned"] = relation
+			plan, err := edit.Plan(ctx, owner, ontologyops.PlanRequest{Document: testJSON(t, base)})
+			if err != nil || !plan.Changes.Ready {
+				t.Fatalf("plan: %+v %v", plan, err)
+			}
+			var applied model.Revision
+			provider.WithUserContentGuard(func([]string) error {
+				if applied != "" {
+					t.Fatal("unexpected second mint")
+				}
+				result, err := edit.Apply(ctx, owner, ontologyops.ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("3", 32)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				applied = result.Commit.Revision
+				return nil
+			})
+			before, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write := model.WriteMeta{Method: "x.workflow.invoke", Project: "Current", IdempotencyKey: strings.Repeat("7", 32)}
+			req := workflow.InvokeRequest{Template: "fixture", Project: write.Project, Mode: "ephemeral", Checklist: []workflow.ChecklistItem{{Label: "one", Title: "Default task"}}}
+			target := model.RefByID("scope-gone", "0")
+			if route == "native invoke" {
+				_, err = provider.Invoke(ctx, owner, req, write)
+			} else {
+				move := workflow.DemoteRequest{Source: target, Project: write.Project, Label: "team"}
+				write.Method = "x.workflow.run.demote"
+				_, err = provider.DemoteAtomic(ctx, owner, move, write, func() (workflow.DemoteRequest, error) {
+					move.Title, move.Type = "Retired", "team"
+					return move, nil
+				}, func(_ workflow.DemoteResult, prepared workflow.PreparedState) error {
+					mutation, err := prepared.Checkpoint(ctx)
+					if err != nil {
+						return err
+					}
+					cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: target}}}}
+					_, err = writer.ApplyWorkflowMove(ctx, owner, cs, write, mutation, nil)
+					return err
+				})
+			}
+			var refusal *model.Error
+			if applied == "" || !(errors.Is(err, driver.ErrCheckpointConflict) || errors.As(err, &refusal) && refusal.Data.Code == "write_conflict") {
+				t.Fatalf("stale membership admission: edit=%s err=%v", applied, err)
+			}
+			verify := func() {
+				t.Helper()
+				r, err := service.ReadAsOf(ctx, store, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				rows, err := r.Get(ctx, []model.Ref{target})
+				if err != nil || len(rows) != 1 || *r.Snapshot().At != applied {
+					t.Fatalf("source or graph changed: %+v %v", rows, err)
+				}
+				after, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+				if err != nil || after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+					t.Fatalf("checkpoint changed: %d -> %d (%v)", before.Generation, after.Generation, err)
+				}
+			}
+			verify()
+			// The service still holds the original runtime. A fresh admission
+			// must use the just-committed declarations, including the provider's
+			// implicit task type, before reaching the mint guard above.
+			_, err = domain.WorkflowInvoke(ctx, owner, req, write)
+			if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "atomic membership") {
+				t.Fatalf("implicit type accepted stale policy: %v", err)
+			}
+			verify()
+			demote := workflow.DemoteRequest{Source: target, Project: write.Project, Label: "demoted", Title: "Recheck typed membership", Type: "issue"}
+			_, err = provider.Demote(ctx, owner, demote, write)
+			if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "atomic membership") {
+				t.Fatalf("direct demotion bypassed typed membership: %v", err)
+			}
+			verify()
+			provider.WithUserContentGuard(nil)
+			req.Checklist[0].Type = "team"
+			if _, err = domain.WorkflowInvoke(ctx, owner, req, write); err != nil {
+				t.Fatalf("permitted type could not issue at new ontology revision: %v", err)
+			}
+		})
+	}
+}

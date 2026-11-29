@@ -44,6 +44,22 @@ func (b ScopeCardinality) Allows(count int) bool {
 	return count >= b.Min && (b.Max == nil || count <= *b.Max)
 }
 
+// CheckUnscopedCreation checks an empty membership set against each applicable
+// declaration. An auxiliary workflow link or a legacy project label supplies
+// no certified membership for a newly issued item.
+func (e Effective) CheckUnscopedCreation(typ string) error {
+	for _, name := range keys(e.document.ScopeRelations) {
+		rel := e.document.ScopeRelations[name]
+		if rel.Archived || !slices.Contains(rel.SourceTypes, typ) {
+			continue
+		}
+		if !rel.Membership.Active.Allows(0) || slices.ContainsFunc(rel.Membership.Predicates, func(p ScopePredicate) bool { return p.Min > 0 }) {
+			return &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "creating this type requires an atomic membership for relation " + name}}
+		}
+	}
+	return nil
+}
+
 type ScopePredicate struct {
 	Property string `json:"property"`
 	Equals   any    `json:"equals"`

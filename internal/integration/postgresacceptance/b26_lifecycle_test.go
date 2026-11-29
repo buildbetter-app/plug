@@ -1594,7 +1594,8 @@ func TestPreCutoverJoinedWorkflowDemotionFencesOnlyTheMigrationMarker(t *testing
 				t.Fatal(err)
 			}
 			host := state.(interface {
-				PrepareWorkflowItems(context.Context, string, any, pluginapi.Revision, []string) (driver.CheckpointMutation, error)
+				AdmitWorkflowItems(context.Context, []string) (driver.WorkflowItemAdmission, error)
+				PrepareWorkflowItems(context.Context, string, any, pluginapi.Revision, []string, driver.WorkflowItemAdmission) (driver.CheckpointMutation, error)
 			})
 			ontology := service.NewOntology(nil)
 			writer := pipeline.New(fixture.store, fixture.lease, pipeline.WithOntology(ontology))
@@ -1609,7 +1610,11 @@ func TestPreCutoverJoinedWorkflowDemotionFencesOnlyTheMigrationMarker(t *testing
 				if err != nil {
 					t.Fatal(err)
 				}
-				m, err := host.PrepareWorkflowItems(ctx, "workflow/state", map[string]any{"items": map[string]any{}}, generation, []string{"workflow:item/0123456789abcdef0123456789abcdef"})
+				admission, err := host.AdmitWorkflowItems(ctx, []string{"task"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, err := host.PrepareWorkflowItems(ctx, "workflow/state", map[string]any{"items": map[string]any{}}, generation, []string{"workflow:item/0123456789abcdef0123456789abcdef"}, admission)
 				if err != nil {
 					t.Fatal(err)
 				}

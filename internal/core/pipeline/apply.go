@@ -641,7 +641,10 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		}
 	}
 	move, _ := ctx.Value(checkpointMutationKey{}).(driver.CheckpointMutation)
-	if marker := move.AllocationMarker; marker != nil {
+	for _, marker := range []*driver.RecordRevisionExpectation{move.AllocationMarker, move.AllocationOntology} {
+		if marker == nil {
+			continue
+		}
 		// A tracked observation joins the complete shared lock set. check(states)
 		// below fences this exact revision until the checkpoint and graph commit.
 		observed, err := p.snapshot.observe(ctx, []driver.LockKey{marker.LockKey()})

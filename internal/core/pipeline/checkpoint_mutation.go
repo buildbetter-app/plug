@@ -77,6 +77,10 @@ func (w *Writer) ApplyWithCheckpoint(ctx context.Context, by model.PrincipalRef,
 		marker := *mutation.AllocationMarker
 		mutation.AllocationMarker = &marker
 	}
+	if mutation.AllocationOntology != nil {
+		policy := *mutation.AllocationOntology
+		mutation.AllocationOntology = &policy
+	}
 	mutation.Payload = append([]byte(nil), mutation.Payload...)
 	return w.Apply(context.WithValue(ctx, checkpointMutationKey{}, mutation), by, cs, meta)
 }

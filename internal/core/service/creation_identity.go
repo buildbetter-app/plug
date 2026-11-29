@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
-	"slices"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -107,14 +106,8 @@ func creationIdentity(ctx context.Context, r port.SnapshotReader, epoch *scopemi
 	// Until create and membership publish together, the verified scope set
 	// for a new node is empty. A required membership must never be invented
 	// from an inherited project flag or an unrelated parent.
-	for _, key := range slices.Sorted(maps.Keys(document.ScopeRelations)) {
-		rel := document.ScopeRelations[key]
-		if rel.Archived || !slices.Contains(rel.SourceTypes, op.Type) {
-			continue
-		}
-		if !rel.Membership.Active.Allows(0) || slices.ContainsFunc(rel.Membership.Predicates, func(p ontology.ScopePredicate) bool { return p.Min > 0 }) {
-			return nil, failure(model.CodeUnsupported, "creating this type requires an atomic membership for relation "+key)
-		}
+	if err := effective.CheckUnscopedCreation(op.Type); err != nil {
+		return nil, err
 	}
 	name := op.Name
 	fields := maps.Clone(op.Fields)

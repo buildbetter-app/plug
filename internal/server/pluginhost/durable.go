@@ -85,6 +85,17 @@ func (d *durableStateAccess) Put(ctx context.Context, key string, value any, exp
 	return d.instance.durable.Put(ctx, key, value, expect)
 }
 
+// AdmitWorkflowItems is a trusted host-only bridge used by the workflow
+// provider before ephemeral IDs are minted.
+func (d *durableStateAccess) AdmitWorkflowItems(ctx context.Context, types []string) (driver.WorkflowItemAdmission, error) {
+	ctx, cancel, err := d.context(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	return d.instance.durable.AdmitWorkflowItems(ctx, types)
+}
+
 // PutAtHead is a trusted workflow bridge, absent from pluginapi.DurableState.
 // Native calls retain the same live invocation and cancellation checks.
 func (d *durableStateAccess) PutAtHead(ctx context.Context, key string, value any, expect pluginapi.Revision, head driver.CoreSnapshotExpectation) (pluginapi.Revision, error) {
@@ -289,6 +300,19 @@ func (d *durableAccess) Revision(ctx context.Context, key string) (pluginapi.Rev
 }
 
 func (d *durableAccess) Put(ctx context.Context, key string, value any, expect pluginapi.Revision) (pluginapi.Revision, error) {
+	// A legacy facade may expose only ordinary Put. Fence the absent marker
+	// through that publication as well. A marked namespace needs typed issuance.
+	if image, ok := value.(interface{ WorkflowIssuedIDs() []string }); ok && len(image.WorkflowIssuedIDs()) > 0 {
+		m, head, err := d.prepareLegacyWorkflow(ctx, key, value, expect)
+		if err != nil {
+			return "", err
+		}
+		if err = d.publishLegacyWorkflow(ctx, m, head); err != nil {
+			return "", err
+		}
+		n, _ := expect.Uint64()
+		return pluginapi.Natural64(n + 1), nil
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return "", err

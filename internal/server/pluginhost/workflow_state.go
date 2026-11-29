@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
@@ -105,70 +107,154 @@ func (d *durableAccess) ReadWorkflowRuntimeCheckpoint(ctx context.Context) (logi
 // PrepareWorkflowItems binds the verified migration epoch (including absence)
 // to the namespace CAS. The joined graph writer locks and checks this marker
 // through publication.
-func (d *durableAccess) PrepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (driver.CheckpointMutation, error) {
-	m, _, err := d.prepareWorkflowItems(ctx, key, value, expect, ids)
+func (d *durableAccess) PrepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) (driver.CheckpointMutation, error) {
+	m, _, err := d.prepareWorkflowItems(ctx, key, value, expect, ids, admission)
 	return m, err
 }
 
-// A standalone legacy save compares both the namespace generation and the
-// observed graph head. Joined graph writes guard just the marker record.
-func (d *durableAccess) prepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (driver.CheckpointMutation, driver.CoreSnapshotExpectation, error) {
-	var head driver.CoreSnapshotExpectation
-	var zero driver.CheckpointMutation
-	if !strings.HasPrefix(d.key, "plugin/workflow/") || key != sourceStateKey {
-		return zero, head, driver.ErrUnsupported
+type workflowItemAdmission struct {
+	host   *durableAccess
+	head   driver.CoreSnapshotExpectation
+	marker driver.RecordRevisionExpectation
+	source driver.RecordRevisionExpectation
+	count  int
+}
+
+func (a *workflowItemAdmission) Migrated() bool { return !a.marker.Revision.IsZero() }
+
+// AdmitWorkflowItems checks the empty membership set of every new item before
+// the first mint. Only the authenticated source can supply these declarations.
+func (d *durableAccess) AdmitWorkflowItems(ctx context.Context, types []string) (driver.WorkflowItemAdmission, error) {
+	if len(types) == 0 || !strings.HasPrefix(d.key, "plugin/workflow/") {
+		return nil, driver.ErrUnsupported
 	}
+	if err := d.available(ctx); err != nil {
+		return nil, err
+	}
+	a := &workflowItemAdmission{host: d, count: len(types), marker: driver.RecordRevisionExpectation{ID: scopemigration.MarkerID, Revision: model.Natural64(0)}}
 	graph, ok := d.store.(driver.Store)
 	if !ok || d.identities == nil {
-		return d.prepareLegacyWorkflow(ctx, key, value, expect)
+		head, _, err := d.observeLegacyWorkflow(ctx, driver.CheckpointMutation{Key: d.key, AllocationMarker: &a.marker})
+		if err != nil {
+			return nil, err
+		}
+		a.head = head
+		return a, nil
+	}
+	meta, err := graph.Meta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r, err := graph.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	v := r.Snapshot()
+	if v.At == nil || !v.Branch.IsZero() || v.Incarnation != meta.Incarnation {
+		return nil, driver.ErrCheckpointConflict
+	}
+	a.head = driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: *v.At}
+	epoch, err := d.identities.Epoch(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if epoch == nil {
+		return a, nil
+	}
+	a.marker.Revision = model.Natural64(epoch.Revision)
+	ref := model.RefByID(epoch.Pins.SourceOntologyID, model.Natural64(0))
+	rows, err := r.Get(ctx, []model.Ref{ref})
+	if err != nil {
+		return nil, err
+	}
+	unsupported := &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow membership requires the installed ontology"}}
+	if len(rows) != 1 || rows[0].Kind != "ontology" || !rows[0].Ref.IsID() || rows[0].Ref.ID != ref.ID || !rows[0].Ref.Branch.IsZero() {
+		return nil, unsupported
+	}
+	row := rows[0]
+	source, err := ontology.DecodeSource(row.Body)
+	if err != nil || source.CoverageRevision == nil || *source.CoverageRevision != row.Revision {
+		return nil, unsupported
+	}
+	catalog, issues := source.Candidate(row.Revision)
+	if len(issues) != 0 || catalog.MigrationRevision() != a.marker.Revision {
+		return nil, unsupported
+	}
+	// No membership or mutable provider data is inferred. Authenticate the
+	// installed definitions even after an unrelated checkpoint write.
+	if err := scopecoverage.VerifyFieldDefinitions(ctx, r, meta.StoreID, row, catalog); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, unsupported
+	}
+	effective := catalog.Effective("")
+	for _, typ := range types {
+		if err := effective.CheckUnscopedCreation(typ); err != nil {
+			return nil, err
+		}
+	}
+	a.source = driver.RecordRevisionExpectation{ID: ref.ID, Revision: row.Revision}
+	return a, nil
+}
+
+func (d *durableAccess) prepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) (driver.CheckpointMutation, driver.CoreSnapshotExpectation, error) {
+	var zero driver.CheckpointMutation
+	var head driver.CoreSnapshotExpectation
+	a, ok := admission.(*workflowItemAdmission)
+	if !ok || a == nil || a.host != d || a.count != len(ids) || key != sourceStateKey {
+		return zero, head, driver.ErrUnsupported
+	}
+	head = a.head
+	if _, ok := d.store.(driver.Store); !ok || d.identities == nil {
+		m, observed, err := d.prepareLegacyWorkflow(ctx, key, value, expect)
+		if err != nil {
+			return zero, head, err
+		}
+		if observed.StoreID != head.StoreID || observed.Incarnation != head.Incarnation {
+			return zero, head, driver.ErrCheckpointConflict
+		}
+		return m, observed, nil
 	}
 	m, err := d.PrepareCheckpoint(ctx, key, value, expect)
 	if err != nil {
 		return zero, head, err
 	}
-	r, err := graph.Read(ctx, driver.View{Incarnation: m.Incarnation})
-	if err != nil {
-		return zero, head, err
-	}
-	defer r.Close()
-	seal, err := d.identities.Epoch(ctx, r)
-	if err != nil {
-		return zero, head, err
-	}
-	v := r.Snapshot()
-	if v.At == nil || v.Incarnation != m.Incarnation || !v.Branch.IsZero() {
+	if m.StoreID != head.StoreID || m.Incarnation != head.Incarnation {
 		return zero, head, driver.ErrCheckpointConflict
 	}
-	m.AllocationMarker = &driver.RecordRevisionExpectation{ID: scopemigration.MarkerID, Revision: model.Natural64(0)}
-	head = driver.CoreSnapshotExpectation{StoreID: m.StoreID, Incarnation: m.Incarnation, Head: *v.At}
-	if seal != nil {
+	marker := a.marker
+	m.AllocationMarker = &marker
+	if a.Migrated() {
 		if _, err := model.ProviderIDsDigest(ids); err != nil {
 			return zero, head, fmt.Errorf("%w: %v", driver.ErrConflict, err)
 		}
-		m.AllocationMarker.Revision = model.Natural64(seal.Revision)
+		source := a.source
+		m.AllocationOntology = &source
 		m.ProviderIDs = append([]string(nil), ids...)
 	}
 	return m, head, nil
 }
-func (d *durableStateAccess) PrepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (driver.CheckpointMutation, error) {
+func (d *durableStateAccess) PrepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) (driver.CheckpointMutation, error) {
 	ctx, cancel, err := d.context(ctx, true)
 	if err != nil {
 		return driver.CheckpointMutation{}, err
 	}
 	defer cancel()
-	return d.instance.durable.PrepareWorkflowItems(ctx, key, value, expect, ids)
+	return d.instance.durable.PrepareWorkflowItems(ctx, key, value, expect, ids, admission)
 }
-func (d *durableStateAccess) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (pluginapi.Revision, error) {
+func (d *durableStateAccess) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) (pluginapi.Revision, error) {
 	ctx, cancel, err := d.context(ctx, true)
 	if err != nil {
 		return "", err
 	}
 	defer cancel()
-	return d.instance.durable.PutWorkflowItems(ctx, key, value, expect, ids)
+	return d.instance.durable.PutWorkflowItems(ctx, key, value, expect, ids, admission)
 }
 
-func (d *durableAccess) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string) (pluginapi.Revision, error) {
-	m, head, err := d.prepareWorkflowItems(ctx, key, value, expect, ids)
+func (d *durableAccess) PutWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) (pluginapi.Revision, error) {
+	m, head, err := d.prepareWorkflowItems(ctx, key, value, expect, ids, admission)
 	if err != nil {
 		return "", err
 	}
@@ -192,14 +278,16 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	}
 	defer tx.Close()
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	marker := m.AllocationMarker.LockKey()
-	keys := driver.ProviderIdentityLocks(m.ProviderIDs, marker)
+	if m.AllocationMarker == nil || m.AllocationOntology == nil {
+		return driver.ErrCheckpointConflict
+	}
+	marker, source := m.AllocationMarker, m.AllocationOntology
+	keys := driver.ProviderIdentityLocks(m.ProviderIDs, marker.LockKey(), source.LockKey())
 	locks := make(driver.LockSet, len(keys))
-	markerIndex := -1
+	expected := map[string]*driver.RecordRevisionExpectation{marker.ID: marker, source.ID: source}
 	for i, key := range keys {
 		mode := driver.LockUpdate
-		if key == marker {
-			markerIndex = i
+		if key.Kind == driver.LockRecord && key.Ref != nil && expected[key.Ref.ID] != nil {
 			mode = driver.LockShare
 		}
 		locks[i] = driver.LockRequest{Key: key, Mode: mode}
@@ -208,11 +296,15 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	if err != nil {
 		return err
 	}
-	if len(states) != len(locks) || markerIndex < 0 {
+	if len(states) != len(locks) {
 		return driver.ErrCheckpointConflict
 	}
-	if err := m.AllocationMarker.Check(states[markerIndex]); err != nil {
-		return err
+	for i, lock := range locks {
+		if lock.Mode == driver.LockShare {
+			if err := expected[lock.Key.Ref.ID].Check(states[i]); err != nil {
+				return err
+			}
+		}
 	}
 	head, err := tx.Head(ctx)
 	if err != nil {
