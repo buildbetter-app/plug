@@ -15,7 +15,7 @@ import (
 // Its source node is the public event resource. A denial of its target must
 // suppress the whole event even when a watch has already seen that source.
 func IsStandaloneEdge(event model.DurableEvent) bool {
-	return event.Type == "edge.created" || strings.HasPrefix(event.Resource, "edge/")
+	return event.Type == model.EventEdgeCreated || strings.HasPrefix(event.Resource, "edge/")
 }
 
 // ProjectEvent applies the image and provenance decision at list, enqueue and

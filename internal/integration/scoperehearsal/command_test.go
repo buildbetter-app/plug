@@ -24,6 +24,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/cli"
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
@@ -3418,6 +3419,81 @@ func TestAtomicScopedCreationChecksTargetPolicyAndReplaysOneRevision(t *testing.
 	if props, ok := evt.After["properties"].(map[string]any); !ok || props["primary"] != true {
 		t.Fatalf("wrong event property image: %+v", evt.After)
 	}
+	t.Run("source_anchored_event_replay_checks_both_nodes", func(t *testing.T) {
+		if edgeEvent < 1 {
+			t.Fatal("expected membership event after its allocated source")
+		}
+		catalog, err := wire.NodeCatalog()
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, ok := catalog.Descriptor("event.list")
+		if !ok {
+			t.Fatal("event.list is missing from the marked catalog")
+		}
+		codec, err := events.NewCursorCodec([]byte(strings.Repeat("s", 32)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		denied := ""
+		auth := events.NodeAuthorization{
+			Store: store, Policy: coreevents.AllowAll{},
+			ReadNode: func(_ context.Context, caller model.PrincipalRef, r driver.Reader, ref model.Ref) error {
+				if caller.ID != by.ID || r.Snapshot().At == nil || *r.Snapshot().At != first.Commit.Revision {
+					t.Fatalf("wrong authorization snapshot: %s %+v", caller.ID, r.Snapshot())
+				}
+				if ref.ID == denied {
+					return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+				}
+				return nil
+			},
+		}
+		reader := events.Service{Cursors: codec, Reader: &coreevents.Reader{
+			Log: events.Log{Store: store}, Materializer: events.HistoryMaterializer{Store: store}, Authorization: auth,
+		}}
+		req := events.Request{Principal: by, Limit: 1, Ontology: "1", PolicyVersion: "current"}
+		position := coreevents.Position{Incarnation: cursor.Incarnation, Revision: first.Commit.Revision, Index: model.Natural64(uint64(edgeEvent - 1))}
+		for _, method := range []struct {
+			name string
+			read func(context.Context, events.Request) (events.Page, error)
+		}{{"event.list", reader.List}, {"event.subscribe", reader.Poll}} {
+			t.Run(method.name, func(t *testing.T) {
+				binding, err := events.BindingFor(method.name, req.Filter, by, req.Ontology, req.PolicyVersion)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.After, err = codec.Encode(position, binding)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fullCursor string
+				for _, deny := range []string{"", minted.Ref.ID, selector.ID} {
+					denied = deny
+					page, err := method.read(ctx, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if deny == "" {
+						if len(page.Events) != 1 || page.Events[0].Durable == nil {
+							t.Fatalf("missing produced edge: %+v", page)
+						}
+						e := page.Events[0].Durable
+						if e.Type != model.EventEdgeCreated || e.Resource != "bead/"+minted.Ref.ID ||
+							!slices.Contains(e.Changed, "/links/assigned/scope-now/properties/primary") ||
+							e.After["target"].(map[string]any)["id"] != selector.ID || e.After["properties"].(map[string]any)["primary"] != true {
+							t.Fatalf("incomplete produced edge: %+v", e)
+						}
+						if err := catalog.ValidateResult(list, testJSON(t, page)); err != nil {
+							t.Fatalf("marked catalog rejected produced event: %v", err)
+						}
+						fullCursor = page.Cursor
+					} else if len(page.Events) != 0 || page.Cursor != fullCursor || page.Reset {
+						t.Fatalf("denial of %s disclosed membership or stalled replay: %+v", deny, page)
+					}
+				}
+			})
+		}
+	})
 	if _, _, err := restore.Dump(ctx, store, "full"); err != nil {
 		t.Fatalf("scoped creation full archive: %v", err)
 	}
