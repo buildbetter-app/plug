@@ -65,6 +65,18 @@ const (
 	DefaultProject = "default"
 )
 
+// TransportConfig selects the server's explicit external HTTP posture. A nil
+// pointer means the historical loopback HTTP/TLS behavior and ignores all
+// forwarded headers. Certificate files are loaded before storage opens.
+type TransportConfig struct {
+	Mode            string
+	CertFile        string
+	KeyFile         string
+	TrustedProxies  []string
+	TLS             *tls.Config
+	trustedPrefixes []netip.Prefix
+}
+
 // StoreFactory is a test seam for a real driver.Store. Production uses the
 // driver selected by Driver and never substitutes an in-memory store for a
 // persistent configuration.
@@ -117,6 +129,7 @@ type Config struct {
 	NodeWriteAccess service.NodeWriteAccess
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
 	Authority string
+	Transport *TransportConfig
 	Driver    string
 	DSN       string
 	Project   string
@@ -544,6 +557,14 @@ func normalizeConfig(config Config) (Config, error) {
 	if config.AuthMode != "anonymous" && config.AuthMode != "authenticated" {
 		return Config{}, fmt.Errorf("composition: unsupported authentication mode %q", config.AuthMode)
 	}
+	transport, err := normalizeTransport(config.Transport)
+	if err != nil {
+		return Config{}, err
+	}
+	config.Transport = transport
+	if transport != nil && config.AuthMode != "authenticated" {
+		return Config{}, errors.New("composition: transport mode requires auth.mode authenticated")
+	}
 	if config.OIDC != nil && config.AuthMode != "authenticated" {
 		return Config{}, errors.New("composition: OIDC authentication requires authenticated mode")
 	}
@@ -582,6 +603,59 @@ func normalizeConfig(config Config) (Config, error) {
 	return config, nil
 }
 
+func normalizeTransport(input *TransportConfig) (*TransportConfig, error) {
+	if input == nil {
+		return nil, nil
+	}
+	transport := *input
+	transport.Mode = strings.TrimSpace(transport.Mode)
+	switch transport.Mode {
+	case "native-tls":
+		if (strings.TrimSpace(transport.CertFile) == "") != (strings.TrimSpace(transport.KeyFile) == "") {
+			return nil, errors.New("composition: transport cert_file and key_file must be provided together")
+		}
+		if transport.TLS == nil {
+			if transport.CertFile == "" || transport.KeyFile == "" {
+				return nil, errors.New("composition: native-tls requires cert_file and key_file")
+			}
+			pair, err := tls.LoadX509KeyPair(transport.CertFile, transport.KeyFile)
+			if err != nil {
+				return nil, errors.New("composition: cannot load native-tls certificate and key")
+			}
+			transport.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+		}
+		transport.TLS = transport.TLS.Clone()
+		if transport.TLS.MinVersion < tls.VersionTLS12 {
+			transport.TLS.MinVersion = tls.VersionTLS12
+		}
+		if len(transport.TLS.Certificates) == 0 && transport.TLS.GetCertificate == nil {
+			return nil, errors.New("composition: native-tls requires a certificate and key")
+		}
+		if len(transport.TrustedProxies) != 0 {
+			return nil, errors.New("composition: native-tls does not accept trusted_proxies")
+		}
+	case "trusted-proxy":
+		if transport.CertFile != "" || transport.KeyFile != "" || transport.TLS != nil {
+			return nil, errors.New("composition: trusted-proxy does not accept certificate settings")
+		}
+		if len(transport.TrustedProxies) == 0 {
+			return nil, errors.New("composition: trusted-proxy requires a non-empty trusted_proxies list")
+		}
+		transport.trustedPrefixes = make([]netip.Prefix, 0, len(transport.TrustedProxies))
+		for _, raw := range transport.TrustedProxies {
+			prefix, err := netip.ParsePrefix(strings.TrimSpace(raw))
+			if err != nil || !prefix.IsValid() {
+				return nil, errors.New("composition: trusted_proxies must contain valid CIDRs")
+			}
+			transport.trustedPrefixes = append(transport.trustedPrefixes, prefix.Masked())
+		}
+	default:
+		return nil, errors.New("composition: transport mode must be native-tls or trusted-proxy")
+	}
+	transport.TrustedProxies = append([]string(nil), transport.TrustedProxies...)
+	return &transport, nil
+}
+
 func openStore(ctx context.Context, config Config) (driver.Store, error) {
 	if config.StoreFactory != nil {
 		store, err := config.StoreFactory(ctx, config.Driver, driver.Config{DSN: config.DSN})
@@ -615,6 +689,12 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		return err
 	}
 	r.OIDC = oidc
+	if config.Transport != nil {
+		authConfig.Transport = authn.TransportConfig{
+			Mode:           authn.TransportMode(config.Transport.Mode),
+			TrustedProxies: append([]netip.Prefix(nil), config.Transport.trustedPrefixes...),
+		}
+	}
 	if config.EpicProgress != nil && config.EpicProgress.AnonymousOnly &&
 		(config.AuthMode == "authenticated" || authConfig.Provider != nil || authConfig.CoreSessions != nil ||
 			(authConfig.AuthorizationInstalled != nil && authConfig.AuthorizationInstalled())) {
@@ -1080,6 +1160,9 @@ func (r *Runtime) Listen(ctx context.Context, address string, tlsConfig *tls.Con
 	if err := validateAddress(address); err != nil {
 		return nil, err
 	}
+	if tlsConfig == nil && r.config.Transport != nil {
+		tlsConfig = r.config.Transport.TLS
+	}
 	listener := &runtimeListener{}
 	listener.route.Store(r.httpRoute())
 	server, err := r.HTTPHandler.ListenHandler(ctx, address, tlsConfig, listener)
@@ -1149,6 +1232,7 @@ func (l *runtimeListener) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		defer cancel()
 		defer stop()
 		req = req.WithContext(ctx)
+		r.Authenticator.PrepareRequest(req)
 		if !r.ServeNodeHTTP(w, req) {
 			route.mux.ServeHTTP(w, req)
 		}

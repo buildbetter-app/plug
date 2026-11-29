@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
+	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 )
 
 func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
@@ -55,6 +58,58 @@ func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
 	cfg, err := ParseConfig([]byte("authority: plug.example.com\n"))
 	if err != nil || cfg.Authority != authority {
 		t.Fatal(cfg, err)
+	}
+}
+
+func TestNodeHTTPSResolutionUsesTrustedProxyEffectiveAuthority(t *testing.T) {
+	h := nodeHTTP{
+		authority: "ledger.example",
+		enabled:   func(context.Context) (bool, error) { return true, nil },
+		rpc: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Host != "ledger.example" || authn.EffectiveScheme(r) != "https" {
+				t.Fatalf("node RPC lost effective request: host=%q scheme=%q", r.Host, authn.EffectiveScheme(r))
+			}
+			if r.URL.Path != httpjson.Path {
+				t.Fatalf("RPC path=%q", r.URL.Path)
+			}
+			if strings.Contains(string(body), "node.resolve") {
+				_, _ = w.Write([]byte(`{"result":{"id":"node-1"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"result":{"id":"node-1","name":"Ledger node"}}`))
+		}),
+	}
+	a, err := authn.New(authn.Config{Transport: authn.TransportConfig{
+		Mode: authn.TransportTrustedProxy, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "http://backend.invalid/active", nil)
+	r.RemoteAddr = "192.0.2.10:4000"
+	r.Header.Set("Plug-RPC", "1")
+	r.Header.Set("Accept", nodeMedia)
+	r.Header.Set("Forwarded", "for=198.51.100.7;proto=https;host=ledger.example")
+	a.PrepareRequest(r)
+	w := httptest.NewRecorder()
+	served := h.serve(w, r)
+	if !served || w.Code != http.StatusOK {
+		t.Fatalf("trusted node request served=%t status=%d body=%q", served, w.Code, w.Body.String())
+	}
+
+	untrusted := httptest.NewRequest(http.MethodGet, "http://backend.invalid/active", nil)
+	untrusted.RemoteAddr = "198.51.100.2:4000"
+	untrusted.Header = r.Header.Clone()
+	untrusted.Host = "backend.invalid"
+	a.PrepareRequest(untrusted)
+	denied := httptest.NewRecorder()
+	served = h.serve(denied, untrusted)
+	if !served || denied.Code != http.StatusNotFound {
+		t.Fatalf("untrusted forwarded node request served=%t status=%d", served, denied.Code)
 	}
 }
 

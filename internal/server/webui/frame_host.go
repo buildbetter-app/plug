@@ -5,6 +5,8 @@ import (
 	"html"
 	"net/http"
 	"strings"
+
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 )
 
 // Each trusted wrapper owns exactly one opaque plugin browsing context. Its
@@ -22,11 +24,7 @@ func (h *Handler) serveFrameHost(w http.ResponseWriter, r *http.Request, asset s
 		h.writeError(w, r.Method == http.MethodGet, http.StatusNotFound, "UI frame host not found")
 		return
 	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	base := scheme + "://" + r.Host + h.cfg.MountPath
+	base := authn.EffectiveScheme(r) + "://" + authn.EffectiveHost(r) + h.cfg.MountPath
 	entry := base + "frames/" + bundle.ID + "/index.html"
 	script := base + "frame-host.js"
 	w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; base-uri 'none'; object-src 'none'; frame-src %s; frame-ancestors 'self'; form-action 'none'; script-src %s; connect-src 'none'", entry, script))

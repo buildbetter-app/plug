@@ -100,7 +100,11 @@ func executeServer(ctx context.Context, args []string, out, errOut io.Writer) in
 		return 1
 	}
 	address := server.Addr().String()
-	endpoint := "http://" + address
+	scheme := "http"
+	if config.Transport != nil && config.Transport.Mode == "native-tls" {
+		scheme = "https"
+	}
+	endpoint := scheme + "://" + address
 	fmt.Fprintf(out, "plug server listening on %s\n", endpoint)
 	if options.local || config.Driver == "memory" {
 		fmt.Fprintln(errOut, "warning: memory storage is disposable; data is discarded when this server exits")

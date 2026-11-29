@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -29,7 +30,7 @@ func LoadConfigFile(path string) (Config, error) {
 	if len(data) > maxConfigBytes {
 		return Config{}, errors.New("composition: config exceeds 1 MiB")
 	}
-	return ParseConfig(data)
+	return parseConfig(data, filepath.Dir(path))
 }
 
 // ParseConfig parses the supported .plug/config.yaml subset. The parser is
@@ -37,6 +38,10 @@ func LoadConfigFile(path string) (Config, error) {
 // unknown keys are refused, and flow collections/tags/anchors are not
 // accepted. This keeps startup behavior reviewable and secret-free.
 func ParseConfig(data []byte) (Config, error) {
+	return parseConfig(data, ".")
+}
+
+func parseConfig(data []byte, directory string) (Config, error) {
 	values, err := parseConfigMap(data)
 	if err != nil {
 		return Config{}, err
@@ -52,6 +57,8 @@ func ParseConfig(data []byte) (Config, error) {
 	// The local administrator may select an existing protected source identity.
 	// The file supplies no executable binding, source body or authorization;
 	// Open validates the durable source before admitting requests.
+	var transportMode, certPath, keyPath string
+	var trustedProxies []string
 	for key, raw := range values {
 		switch key {
 		case "driver":
@@ -68,6 +75,20 @@ func ParseConfig(data []byte) (Config, error) {
 			config.UI, err = configBool(raw, key)
 		case "rollback_window":
 			config.RollbackWindow, err = configBool(raw, key)
+		case "transport.mode":
+			transportMode, err = configString(raw, key)
+		case "transport.cert_file":
+			certPath, err = configString(raw, key)
+			if err == nil {
+				certPath = configFilePath(certPath, directory)
+			}
+		case "transport.key_file":
+			keyPath, err = configString(raw, key)
+			if err == nil {
+				keyPath = configFilePath(keyPath, directory)
+			}
+		case "transport.trusted_proxies":
+			trustedProxies, err = configStringList(raw, key)
 		case "auth.mode":
 			config.AuthMode, err = configString(raw, key)
 		case "ontology.source":
@@ -95,12 +116,23 @@ func ParseConfig(data []byte) (Config, error) {
 	if err := validateAddress(config.Address); err != nil {
 		return Config{}, err
 	}
+	if transportMode != "" || certPath != "" || keyPath != "" || trustedProxies != nil {
+		config.Transport = &TransportConfig{Mode: transportMode, CertFile: certPath, KeyFile: keyPath, TrustedProxies: trustedProxies}
+	}
 	return normalizeConfig(config)
+}
+
+func configFilePath(path, directory string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(directory, path)
 }
 
 type configValue struct {
 	text string
 	kind configValueKind
+	list []string
 }
 
 type configValueKind uint8
@@ -108,6 +140,7 @@ type configValueKind uint8
 const (
 	configStringValue configValueKind = iota + 1
 	configBoolValue
+	configListValue
 )
 
 func configString(value configValue, key string) (string, error) {
@@ -122,6 +155,13 @@ func configBool(value configValue, key string) (bool, error) {
 		return false, fmt.Errorf("composition: config key %q must be true or false", key)
 	}
 	return value.text == "true", nil
+}
+
+func configStringList(value configValue, key string) ([]string, error) {
+	if value.kind != configListValue || len(value.list) == 0 {
+		return nil, fmt.Errorf("composition: config key %q must be a non-empty string list", key)
+	}
+	return append([]string(nil), value.list...), nil
 }
 
 func parseConfigMap(data []byte) (map[string]configValue, error) {
@@ -188,7 +228,13 @@ func parseConfigMap(data []byte) (map[string]configValue, error) {
 		if _, exists := values[canonical]; exists {
 			return nil, fmt.Errorf("composition: duplicate config key %q", canonical)
 		}
-		value, err := parseScalar(valueRaw, lineNumber)
+		var value configValue
+		var err error
+		if canonical == "transport.trusted_proxies" {
+			value, err = parseStringList(valueRaw, lineNumber)
+		} else {
+			value, err = parseScalar(valueRaw, lineNumber)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -206,7 +252,7 @@ func parseConfigMap(data []byte) (map[string]configValue, error) {
 }
 
 func validSection(key string) bool {
-	return key == "storage" || key == "server" || key == "auth" || key == "ontology"
+	return key == "storage" || key == "server" || key == "auth" || key == "ontology" || key == "transport"
 }
 
 func canonicalConfigKey(key string) (string, bool) {
@@ -227,6 +273,8 @@ func canonicalConfigKey(key string) (string, bool) {
 		return "rollback_window", true
 	case "auth.mode":
 		return "auth.mode", true
+	case "transport.mode", "transport.cert_file", "transport.key_file", "transport.trusted_proxies":
+		return key, true
 	case "ontology.source":
 		return "ontology.source", true
 	default:
@@ -283,6 +331,41 @@ func parseScalar(raw []byte, line int) (configValue, error) {
 		return configValue{}, fmt.Errorf("composition: malformed config value on line %d", line)
 	}
 	return configValue{text: text, kind: configStringValue}, nil
+}
+
+func parseStringList(raw []byte, line int) (configValue, error) {
+	text := string(raw)
+	if !strings.HasPrefix(text, "[") {
+		return configValue{}, fmt.Errorf("composition: config key %q must be a non-empty string list", "transport.trusted_proxies")
+	}
+	if !strings.HasSuffix(text, "]") {
+		return configValue{}, fmt.Errorf("composition: malformed config value on line %d", line)
+	}
+	body := strings.TrimSpace(text[1 : len(text)-1])
+	if body == "" {
+		return configValue{}, fmt.Errorf("composition: malformed config value on line %d", line)
+	}
+	var list []string
+	for _, item := range strings.Split(body, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			return configValue{}, fmt.Errorf("composition: malformed config value on line %d", line)
+		}
+		if strings.HasPrefix(item, "\"") && strings.HasSuffix(item, "\"") {
+			decoded, err := strconv.Unquote(item)
+			if err != nil {
+				return configValue{}, fmt.Errorf("composition: malformed config value on line %d", line)
+			}
+			item = decoded
+		} else if strings.HasPrefix(item, "'") && strings.HasSuffix(item, "'") {
+			item = strings.ReplaceAll(item[1:len(item)-1], "''", "'")
+		}
+		if item == "" || strings.ContainsAny(item, "[]{}\r\n\x00") {
+			return configValue{}, fmt.Errorf("composition: malformed config value on line %d", line)
+		}
+		list = append(list, item)
+	}
+	return configValue{kind: configListValue, list: list}, nil
 }
 
 func stripComment(line []byte) []byte {

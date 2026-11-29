@@ -317,13 +317,10 @@ func (h *Handler) serveFrame(w http.ResponseWriter, r *http.Request, asset strin
 		return
 	}
 	contentType := frameContentType(parts[1])
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
+	scheme := authn.EffectiveScheme(r)
 	// Host and actual listener/peer posture were checked before serving any
 	// asset. The bundle path consists only of validated configuration values.
-	bundleURL := scheme + "://" + r.Host + h.cfg.MountPath + "frames/" + bundle.ID + "/"
+	bundleURL := scheme + "://" + authn.EffectiveHost(r) + h.cfg.MountPath + "frames/" + bundle.ID + "/"
 	w.Header().Set("Content-Security-Policy", frameContentSecurityPolicy(bundleURL))
 	// The frame has an opaque origin, so same-origin CORP would block its own
 	// external scripts. These are public, digest-checked static assets with no

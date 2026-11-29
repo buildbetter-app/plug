@@ -15,11 +15,31 @@ import (
 
 // Listen creates a listener without DNS resolution. Anonymous listeners always
 // bind a literal loopback address (localhost is pinned to 127.0.0.1), with no
-// override. Network listeners require a provider and directly configured TLS.
-// Trusted-proxy termination is deliberately unsupported in this slice.
+// override. A native-tls mode wraps the socket with the configured TLS
+// listener. A trusted-proxy mode deliberately leaves TLS termination to the
+// operator's proxy and uses its configured request-header policy.
 func (a *Authenticator) Listen(ctx context.Context, address string, tlsConfig *tls.Config) (net.Listener, error) {
 	address, loopback, err := listenAddress(address)
-	if err != nil || (!loopback && (!a.configured() || tlsConfig == nil)) {
+	if err != nil {
+		return nil, ErrForbidden
+	}
+	if a.transport.Mode != "" && !a.configured() {
+		return nil, ErrForbidden
+	}
+	switch a.transport.Mode {
+	case TransportNativeTLS:
+		if tlsConfig == nil {
+			return nil, ErrForbidden
+		}
+	case TransportTrustedProxy:
+		if tlsConfig != nil {
+			return nil, ErrForbidden
+		}
+	case "":
+		if !loopback && (!a.configured() || tlsConfig == nil) {
+			return nil, ErrForbidden
+		}
+	default:
 		return nil, ErrForbidden
 	}
 	if !a.configured() && a.hasAuthorization() {
@@ -65,7 +85,7 @@ func listenAddress(address string) (string, bool, error) {
 
 // AdmitHTTP is for RPC HTTP requests, including /mcp. It requires Plug-RPC: 1
 // even when no Origin header is present. Browser origins, when present, must
-// match this request's authority and actual TLS scheme, or be admitted by the
+// match this request's effective authority and scheme, or be admitted by the
 // configured core-session cross-origin authorizer.
 func (a *Authenticator) AdmitHTTP(r *http.Request) (Identity, error) {
 	if r == nil || !oneHeader(r.Header, "Plug-RPC", "1") {
@@ -134,13 +154,11 @@ func (a *Authenticator) AdmitWebSocket(r *http.Request) (Identity, error) {
 }
 
 func (a *Authenticator) admitRequest(r *http.Request) (Identity, error) {
+	r = a.PrepareRequest(r)
 	if err := a.checkHTTPPosture(r); err != nil {
 		return Identity{}, err
 	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
+	scheme := EffectiveScheme(r)
 	origins := r.Header.Values("Origin")
 	token, err := bearerToken(r.Header)
 	if err != nil {
@@ -158,12 +176,13 @@ func (a *Authenticator) admitRequest(r *http.Request) (Identity, error) {
 }
 
 func (a *Authenticator) checkHTTPPosture(r *http.Request) error {
-	host, _, err := authority(r.Host)
+	r = a.PrepareRequest(r)
+	host, _, err := authority(EffectiveHost(r))
 	if err != nil {
 		return ErrForbidden
 	}
-	peer, err := peerIP(r.RemoteAddr)
-	if err != nil {
+	peer := EffectiveClientIP(r)
+	if !peer.IsValid() {
 		return ErrForbidden
 	}
 	loopback := !a.configured() || isLoopbackHost(host)
@@ -177,7 +196,7 @@ func (a *Authenticator) checkHTTPPosture(r *http.Request) error {
 	if loopback && (!isLoopbackHost(host) || !peer.IsLoopback()) {
 		return ErrForbidden
 	}
-	if !loopback && r.TLS == nil {
+	if !loopback && EffectiveScheme(r) != "https" {
 		return ErrForbidden
 	}
 	return nil
