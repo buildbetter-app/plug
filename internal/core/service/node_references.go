@@ -124,13 +124,26 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 		}
 		uri := model.PlugURI{Authority: s.nodeAuthority, Ref: ref.ID}
 		if err := uri.Validate(); err != nil {
-			return model.Ref{}, failure("internal_error", "cannot form a canonical URI for the retired slug")
+			// Imported provider IDs can contain '/'. The flat URI grammar
+			// forbids that separator even when it is percent-encoded.
+			if workflowRef(ref) {
+				if err := s.resolveProviderNode(ctx, by, current, ref, false); err != nil {
+					return model.Ref{}, err
+				}
+			}
+			return model.Ref{}, failure(model.CodeUnsupported, "this node ID cannot be represented in a flat node URI")
 		}
 		return model.Ref{}, &model.Error{Data: model.ErrorData{Code: "slug_retired", Hint: "slug is retired", Details: map[string]any{"id": ref.ID, "canonicalURI": uri.String()}}}
 	}
 	records, err := content.Get(ctx, []model.Ref{ref})
 	if err != nil {
 		return model.Ref{}, mapped(err)
+	}
+	if len(records) == 0 && workflowRef(ref) {
+		if err := s.resolveProviderNode(ctx, by, current, ref, historical); err != nil {
+			return model.Ref{}, err
+		}
+		return ref, nil
 	}
 	if len(records) != 1 || records[0].Kind != "bead" || !sameResolvedRef(records[0].Ref, ref) {
 		return model.Ref{}, missing

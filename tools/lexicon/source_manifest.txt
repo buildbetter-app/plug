@@ -533,6 +533,7 @@ internal/core/service/label_rename.go
 internal/core/service/lease.go
 internal/core/service/memories.go
 internal/core/service/native_restore.go
+internal/core/service/node_provider.go
 internal/core/service/node_reference_batch.go
 internal/core/service/node_references.go
 internal/core/service/ontology.go
