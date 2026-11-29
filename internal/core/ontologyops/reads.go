@@ -128,7 +128,7 @@ func (s *Service) integrity(ctx context.Context, by model.PrincipalRef, r driver
 				return CheckResult{}, failure("invalid_params", "integrity check requires one authoritative ontology source")
 			}
 			checked := ontology.Check(src.compiled.Effective(row.State.Project).ForStoredRevision(row.Revision), &row.State, &row.State, model.FieldSet{"type"}, "ontology.check", ontology.GuardFacts{})
-			if src.policy != nil && s.cfg.AuthorizeRead != nil && len(checked.Violations) != 0 {
+			if len(checked.Violations) != 0 {
 				problemRefs = append(problemRefs, member)
 				problemOverlay = row.State.Project
 			}
@@ -148,7 +148,15 @@ func (s *Service) integrity(ctx context.Context, by model.PrincipalRef, r driver
 	if err := s.recheckScope(ctx, by, r, src); err != nil {
 		return CheckResult{}, err
 	}
-	if err := s.authorizeFindings(ctx, by, problemRefs, problemOverlay); err != nil {
+	if src.policy != nil && s.cfg.AuthorizeRead != nil {
+		if err := s.authorizeFindings(ctx, by, problemRefs, problemOverlay); err != nil {
+			return CheckResult{}, err
+		}
+	}
+	if target := model.ScopeFromContext(ctx); src.policy != nil && target != nil && len(problemRefs) != 0 && s.cfg.AuthorizeDisclosure != nil {
+		problemRefs = append(problemRefs, model.ResourceRef{Kind: "bead", Ref: model.RefByID(target.ID, "0")})
+	}
+	if err := s.authorizeDisclosure(ctx, by, problemRefs); err != nil {
 		return CheckResult{}, err
 	}
 	return result, nil
@@ -202,6 +210,8 @@ func memberReadError(err error) error {
 
 // Diff uses the driver's historical reconstruction and current permissions.
 // One root replacement is a complete valid JSON Patch, including removals.
+// The patch is definition metadata. It does not include the source record ref
+// or the rows governed by either revision.
 func (s *Service) Diff(ctx context.Context, by model.PrincipalRef, project string, from, to model.Revision) (DiffResult, error) {
 	meta, a, err := s.reader(ctx, by, &from)
 	if err != nil {
@@ -267,7 +277,7 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, project st
 	result := HistoryResult{Revisions: []model.Changeset{}}
 	cursor := &driver.Cursor{Incarnation: r.Snapshot().Incarnation, Revision: after, Method: "changesets"}
 	authorizedVersions := map[string]bool{src.guard.Revision.String(): true}
-	for {
+	for len(result.Revisions) < limit {
 		entries, err := r.Changesets(ctx, cursor, 1000)
 		if err != nil {
 			return HistoryResult{}, mapped(err)
@@ -296,20 +306,31 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, project st
 					}
 				}
 				entry.Changes, entry.Events = changes, nil
+				if s.cfg.AuthorizeDisclosure != nil {
+					// Allocation fields describe the whole changeset and can
+					// identify nodes or their scopes outside this projection.
+					entry.Allocations, entry.ProviderAllocation, entry.AllocationReceiptDigest = nil, nil, ""
+				}
 				if entry.Chain == nil {
 					entry.Chain = []string{}
 				}
 				result.Revisions = append(result.Revisions, entry)
 				if len(result.Revisions) == limit {
-					return result, nil
+					break
 				}
 			}
 			cursor.Revision = entry.Revision
 		}
 		if len(entries) < 1000 {
-			return result, nil
+			break
 		}
 	}
+	if len(result.Revisions) != 0 {
+		if err := s.authorizeDisclosure(ctx, by, []model.ResourceRef{{Kind: "ontology", Ref: src.guard.Ref}}); err != nil {
+			return HistoryResult{}, err
+		}
+	}
+	return result, nil
 }
 
 func (s *Service) authorizeSourceVersion(ctx context.Context, by model.PrincipalRef, project, incarnation string, ref model.Ref, at model.Revision) error {
@@ -343,6 +364,9 @@ func (s *Service) scopedSource(ctx context.Context, by model.PrincipalRef, r dri
 	}
 	overlay, err := s.cfg.ResolveScope(ctx, by, r, *target)
 	if err != nil {
+		if s.cfg.AuthorizeDisclosure != nil {
+			err = memberReadError(err)
+		}
 		return source{}, "", err
 	}
 	view, err := scopemigration.PolicyAt(ctx, store, r)

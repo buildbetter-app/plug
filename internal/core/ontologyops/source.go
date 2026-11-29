@@ -72,9 +72,20 @@ func (s *Service) admit(ctx context.Context, by model.PrincipalRef) error {
 
 func (s *Service) authorize(ctx context.Context, by model.PrincipalRef, ref model.Ref, kind, project string) error {
 	if s.cfg.AuthorizeRead != nil {
-		return s.cfg.AuthorizeRead(ctx, by, model.ResourceRef{Kind: kind, Ref: ref}, project)
+		err := s.cfg.AuthorizeRead(ctx, by, model.ResourceRef{Kind: kind, Ref: ref}, project)
+		if s.cfg.AuthorizeDisclosure != nil {
+			return memberReadError(err)
+		}
+		return err
 	}
 	return nil
+}
+
+func (s *Service) authorizeDisclosure(ctx context.Context, by model.PrincipalRef, refs []model.ResourceRef) error {
+	if s.cfg.AuthorizeDisclosure == nil || len(refs) == 0 {
+		return nil
+	}
+	return memberReadError(s.cfg.AuthorizeDisclosure(ctx, by, refs))
 }
 
 // Reports containing the entire source or its changed paths require current

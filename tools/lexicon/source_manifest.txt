@@ -2126,6 +2126,7 @@ internal/integration/scoperehearsal/history.go
 internal/integration/scoperehearsal/history_test.go
 internal/integration/scoperehearsal/identity.go
 internal/integration/scoperehearsal/imported_test.go
+internal/integration/scoperehearsal/ontology_access_test.go
 internal/integration/scoperehearsal/prepare.go
 internal/integration/scoperehearsal/publish.go
 internal/integration/scoperehearsal/report_access_test.go

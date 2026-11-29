@@ -544,6 +544,47 @@ func viewPointAuthorization(store driver.Store, point service.NodeReadAccess, si
 	}
 }
 
+// Ontology reports can disclose nodes and protected ontology source records.
+// Resolve arbitrary CAS addresses against the same head used for point checks.
+func ontologyPointAuthorization(store driver.Store, point service.NodeReadAccess) func(context.Context, model.PrincipalRef, []model.ResourceRef) error {
+	return func(ctx context.Context, by model.PrincipalRef, refs []model.ResourceRef) error {
+		current, err := service.ReadAsOf(ctx, store, nil)
+		if err != nil {
+			return err
+		}
+		defer current.Close()
+		missing := &model.Error{Data: model.ErrorData{Code: "not_found"}}
+		for _, resource := range refs {
+			ref, kind := resource.Ref, resource.Kind
+			if kind != "bead" {
+				records, err := current.Get(ctx, []model.Ref{ref})
+				if err != nil {
+					return err
+				}
+				if len(records) != 1 || kind != "" && kind != records[0].Kind {
+					return missing
+				}
+				kind = records[0].Kind
+			}
+			if kind != "bead" && kind != "ontology" {
+				return missing
+			}
+			if err := point(ctx, by, current, ref); err != nil {
+				return err
+			}
+		}
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			return err
+		}
+		at := current.Snapshot()
+		if at.Incarnation != meta.Incarnation || *at.At != meta.Head {
+			return &model.Error{Data: model.ErrorData{Code: "stale_snapshot"}}
+		}
+		return nil
+	}
+}
+
 func eventAuthorizationRequired(config Config, authConfig authn.Config) bool {
 	return config.NodeReadAccess != nil || config.AuthorizeRead != nil || config.AuthorizeReadBatch != nil ||
 		(authConfig.AuthorizationInstalled != nil && authConfig.AuthorizationInstalled()) ||
@@ -924,10 +965,21 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		if ontologyApplyEnabled {
 			protectedApplier = writer
 		}
+		var disclosure func(context.Context, model.PrincipalRef, []model.ResourceRef) error
+		if config.NodeReadAccess != nil {
+			marked, err := r.Service.NodeReferencesEnabled(r.ctx)
+			if err != nil {
+				return fmt.Errorf("composition: bind ontology point authorization: %w", err)
+			}
+			if marked {
+				disclosure = ontologyPointAuthorization(r.Store, config.NodeReadAccess)
+			}
+		}
 		ontologyService, err = ontologyops.New(r.Store, r.Lease, ontologyops.Config{
 			Source: ontologyLocator, AuthorizeRead: ontologyReadAuthorize, AuthorizeReadBatch: ontologyReadBatch, ValidatingPre: pre,
-			ResolveScope:   r.Service.ResolveScopeOverlay,
-			ScopeAdmission: scopeAdmission, Coverage: coverage, ProtectedApplier: protectedApplier, OntologyRefresher: ontology,
+			AuthorizeDisclosure: disclosure,
+			ResolveScope:        r.Service.ResolveScopeOverlay,
+			ScopeAdmission:      scopeAdmission, Coverage: coverage, ProtectedApplier: protectedApplier, OntologyRefresher: ontology,
 		})
 		if err != nil {
 			return fmt.Errorf("composition: create ontology service: %w", err)

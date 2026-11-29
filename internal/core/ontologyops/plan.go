@@ -41,7 +41,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 	if err != nil {
 		return PlanResult{}, err
 	}
-	if err := s.checkExpect(ctx, by, r, catalog, req.Expect); err != nil {
+	if err := s.checkExpect(ctx, by, r, catalog, req.Expect, true); err != nil {
 		return PlanResult{}, err
 	}
 	document, err := ontology.Decode(req.Document)
@@ -100,7 +100,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		Current:    ontologymigration.Version{Revision: current.guard.Revision, Snapshot: current.compiled},
 		Candidate:  ontologymigration.Version{Revision: model.Natural64(revision + 1), Snapshot: compiled},
 		Directives: directives,
-	}, rowSource{s: s, by: by, r: r, catalog: catalog, current: current, candidate: compiled, graph: &storedGraph{}}, s.cfg.ValidatingPre)
+	}, rowSource{s: s, by: by, r: r, catalog: catalog, current: current, candidate: compiled, graph: &storedGraph{}, checkDisclosure: true}, s.cfg.ValidatingPre)
 	if err != nil {
 		return PlanResult{}, mapped(err)
 	}
@@ -163,18 +163,21 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 	if err := s.revalidate(ctx, by, artifact); err != nil {
 		return PlanResult{}, err
 	}
-	if artifact.Ready {
-		var protectedBytes []byte
-		if s.cfg.ProtectedApplier != nil {
-			protected, _, protectedErr := s.protectedRequest(ctx, by, artifact)
-			if protectedErr != nil {
-				return PlanResult{}, protectedErr
-			}
-			protectedBytes, err = json.Marshal(protected)
-			if err != nil {
-				return PlanResult{}, err
-			}
+	var protectedBytes []byte
+	if artifact.Ready && s.cfg.ProtectedApplier != nil {
+		protected, _, err := s.protectedRequest(ctx, by, artifact)
+		if err != nil {
+			return PlanResult{}, err
 		}
+		protectedBytes, err = json.Marshal(protected)
+		if err != nil {
+			return PlanResult{}, err
+		}
+	}
+	if err := s.authorizePlan(ctx, by, artifact); err != nil {
+		return PlanResult{}, err
+	}
+	if artifact.Ready {
 		s.mu.Lock()
 		if _, exists := s.plans[artifact.Digest]; !exists {
 			if len(s.order) == s.cfg.MaxPlans {
@@ -235,7 +238,25 @@ func (s *Service) Planned(ctx context.Context, by model.PrincipalRef, digest str
 	if err := s.revalidate(ctx, by, plan); err != nil {
 		return PlannedRevision{}, err
 	}
+	if err := s.authorizePlan(ctx, by, plan); err != nil {
+		return PlannedRevision{}, err
+	}
 	return plan, nil
+}
+
+func (s *Service) authorizePlan(ctx context.Context, by model.PrincipalRef, plan PlannedRevision) error {
+	if s.cfg.AuthorizeDisclosure == nil {
+		return nil
+	}
+	refs := make([]model.ResourceRef, 0, 1+len(plan.Expect)+len(plan.Migration.Rows))
+	refs = append(refs, model.ResourceRef{Kind: "ontology", Ref: plan.Source.Ref})
+	for _, condition := range plan.Expect {
+		refs = append(refs, model.ResourceRef{Ref: condition.Ref})
+	}
+	for _, row := range plan.Migration.Rows {
+		refs = append(refs, model.ResourceRef{Kind: "bead", Ref: model.RefByID(row.Before.State.ID, "0")})
+	}
+	return s.authorizeDisclosure(ctx, by, refs)
 }
 
 func (s *Service) revalidate(ctx context.Context, by model.PrincipalRef, plan PlannedRevision) error {
@@ -273,7 +294,7 @@ func (s *Service) revalidate(ctx context.Context, by model.PrincipalRef, plan Pl
 	if err != nil {
 		return err
 	}
-	if err := s.checkExpect(ctx, by, r, catalog, plan.Expect); err != nil {
+	if err := s.checkExpect(ctx, by, r, catalog, plan.Expect, false); err != nil {
 		return err
 	}
 	rows, err := (rowSource{s: s, by: by, r: r, catalog: catalog, current: src}).Inventory(ctx)
@@ -383,10 +404,15 @@ func definitionContinuity[T any](before, after map[string]T, archived func(T) bo
 	return nil
 }
 
-func (s *Service) checkExpect(ctx context.Context, by model.PrincipalRef, r driver.Reader, catalog rowCatalog, expect []model.Precondition) error {
+func (s *Service) checkExpect(ctx context.Context, by model.PrincipalRef, r driver.Reader, catalog rowCatalog, expect []model.Precondition, disclose bool) error {
 	for _, condition := range expect {
 		if condition.Validate() != nil || !condition.Ref.IsID() || !condition.Ref.Branch.IsZero() {
 			return failure("invalid_params", "ontology plan CAS requires resolved branch-zero references")
+		}
+		if disclose {
+			if err := s.authorizeDisclosure(ctx, by, []model.ResourceRef{{Ref: condition.Ref}}); err != nil {
+				return err
+			}
 		}
 		rows, err := r.Get(ctx, []model.Ref{condition.Ref})
 		if err != nil {

@@ -46,7 +46,11 @@ type Config struct {
 	// the same current policy as AuthorizeRead. The adapter must fence its
 	// authority snapshot before returning one decision per reference.
 	AuthorizeReadBatch service.ReadBatchAuthorizer
-	ValidatingPre      ontologymigration.ValidatingPre
+	// AuthorizeDisclosure checks addressed records under the current point
+	// policy on a marked host. An empty kind denotes a CAS reference whose
+	// current record kind must be verified by the adapter.
+	AuthorizeDisclosure func(context.Context, model.PrincipalRef, []model.ResourceRef) error
+	ValidatingPre       ontologymigration.ValidatingPre
 	// ProtectedApplier is optional so read-only composition roots do not
 	// advertise ontology.apply. It must be the canonical pipeline Writer.
 	ProtectedApplier pipeline.ProtectedApplier
