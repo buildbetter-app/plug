@@ -53,18 +53,22 @@ const (
 )
 
 type CreateOp struct {
-	Kind         OpKind         `json:"kind"`
-	Key          string         `json:"key,omitempty"`
-	Type         string         `json:"type"`
-	Fields       map[string]any `json:"fields"`
-	Parent       *Ref           `json:"parent,omitempty"`
-	Project      string         `json:"project,omitempty"`
-	TargetStatus *string        `json:"targetStatus,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	Slug         json.RawMessage `json:"slug,omitempty"`
+	Kind         OpKind          `json:"kind"`
+	Key          string          `json:"key,omitempty"`
+	Type         string          `json:"type"`
+	Fields       map[string]any  `json:"fields"`
+	Parent       *Ref            `json:"parent,omitempty"`
+	Project      string          `json:"project,omitempty"`
+	TargetStatus *string         `json:"targetStatus,omitempty"`
 }
 type PatchOp struct {
-	Kind   OpKind         `json:"kind"`
-	Target Ref            `json:"target"`
-	Fields map[string]any `json:"fields"`
+	Name   string          `json:"name,omitempty"`
+	Slug   json.RawMessage `json:"slug,omitempty"`
+	Kind   OpKind          `json:"kind"`
+	Target Ref             `json:"target"`
+	Fields map[string]any  `json:"fields"`
 }
 
 // CloseOp enters the close slot or an explicit declared successful terminal
@@ -891,8 +895,11 @@ func (o *Op) UnmarshalJSON(data []byte) error {
 	switch kind {
 	case OpCreate:
 		var value CreateOp
-		if err := decodeStrict(data, &value, "kind", "type", "fields"); err != nil {
+		if err := decodeStrict(data, &value, "kind", "type"); err != nil {
 			return err
+		}
+		if _, present := fields["fields"]; !present && (value.Name != "" || value.Slug != nil) {
+			value.Fields = map[string]any{}
 		}
 		if err := validateCreate(value); err != nil {
 			return err
@@ -900,8 +907,11 @@ func (o *Op) UnmarshalJSON(data []byte) error {
 		decoded.Create = &value
 	case OpPatch:
 		var value PatchOp
-		if err := decodeStrict(data, &value, "kind", "target", "fields"); err != nil {
+		if err := decodeStrict(data, &value, "kind", "target"); err != nil {
 			return err
+		}
+		if _, present := fields["fields"]; !present && (value.Name != "" || value.Slug != nil) {
+			value.Fields = map[string]any{}
 		}
 		if err := validatePatch(value); err != nil {
 			return err

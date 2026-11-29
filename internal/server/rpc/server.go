@@ -45,6 +45,7 @@ type Config struct {
 }
 
 type Server struct {
+	marked     *Server
 	registry   *Registry
 	config     Config
 	paging     *pageCodec
@@ -95,9 +96,49 @@ func New(registry *Registry, config Config) (*Server, error) {
 		s.graphWrite = make(chan struct{}, 1)
 		s.graphSlots = make(chan struct{}, config.GraphWriteCapacity)
 	}
+	if s.registry.nodeReferences != nil {
+		catalog, err := wire.NodeCatalog()
+		if err != nil {
+			return nil, err
+		}
+		marked := *s
+		marked.registry = s.registry.snapshot()
+		marked.registry.catalog = catalog
+		for name, b := range marked.registry.bindings {
+			b.desc, _ = catalog.Descriptor(name)
+			marked.registry.bindings[name] = b
+		}
+		if err := marked.registry.Register("node.resolve", marked.resolveScalar); err != nil {
+			return nil, err
+		}
+		if err := marked.registerDiscovery(); err != nil {
+			return nil, err
+		}
+		s.marked = &marked
+	}
+	if err := s.registerDiscovery(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Server) registerDiscovery() error {
 	for name, handler := range map[string]Handler{"server.hello": s.hello, "rpc.methods": s.methods, "rpc.describe": s.describe, "rpc.discover": s.discover} {
 		if err := s.registry.Register(name, handler); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) requestServer(ctx context.Context) (*Server, error) {
+	if s.marked != nil {
+		enabled, err := s.registry.nodeReferences.NodeReferencesEnabled(ctx)
+		if err != nil {
 			return nil, err
+		}
+		if enabled {
+			return s.marked, nil
 		}
 	}
 	return s, nil
@@ -167,6 +208,15 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return s.failure(id, code, hint, details)
 	}
+	selected, err := s.requestServer(ctx)
+	if err != nil {
+		if !idPresent {
+			return nil
+		}
+		return s.errorResponse(id, s.registry.catalog.MapError(err))
+	}
+	marked := selected != s
+	s = selected
 	bound, exists := s.registry.bindings[method]
 	if !exists {
 		return respond("method_not_found", "method has no bound handler", nil)
@@ -220,6 +270,15 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	}
 	if err = ctx.Err(); err != nil {
 		return respond("busy", "request deadline or cancellation reached", nil)
+	}
+	if marked {
+		params, err = s.lowerNodeReferences(ctx, by, bound.desc, params)
+		if err != nil {
+			if !idPresent {
+				return nil
+			}
+			return s.errorResponse(id, s.registry.catalog.MapError(err))
+		}
 	}
 	paging := s.paging
 	if s.config.CurrentIncarnation != nil && (method == "bead.blocked" || method == "bead.ready" || method == "bead.get" && selectsCommentPage(params) || method == "history.query" || method == "server.hello" || method == "memory.list") {
@@ -382,6 +441,11 @@ func (s *Server) visible(ctx context.Context, by model.PrincipalRef) ([]wire.Met
 		names = append(names, d.Name)
 	}
 	encoded, _ := json.Marshal(names)
+	if _, enabled := s.registry.bindings["node.resolve"]; enabled {
+		// A principal may see the same method names across the epoch even as
+		// their parameter schemas change. Bind discovery caches to that change.
+		encoded = append([]byte("node-references-v1\x00"), encoded...)
+	}
 	sum := sha256.Sum256(encoded)
 	return descriptors, names, hex.EncodeToString(sum[:]), nil
 }
@@ -441,6 +505,11 @@ func (s *Server) discover(ctx context.Context, c Call) (any, error) {
 
 // OpenRPC returns a complete generated schema document for this principal.
 func (s *Server) OpenRPC(ctx context.Context, by model.PrincipalRef) ([]byte, error) {
+	selected, err := s.requestServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s = selected
 	descriptors, _, _, err := s.visible(ctx, by)
 	if err != nil {
 		return nil, err

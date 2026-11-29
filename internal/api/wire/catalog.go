@@ -48,6 +48,7 @@ type ErrorDesc struct {
 }
 
 type Catalog struct {
+	nodeInputs map[string]*nodeInputPath
 	version    string
 	info       json.RawMessage
 	components json.RawMessage

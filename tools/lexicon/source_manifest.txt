@@ -2347,6 +2347,8 @@ internal/server/rpc/gate_integration_test.go
 internal/server/rpc/gate_listing.go
 internal/server/rpc/integration_test.go
 internal/server/rpc/label_rename.go
+internal/server/rpc/node_references.go
+internal/server/rpc/node_references_test.go
 internal/server/rpc/openrpc.json
 internal/server/rpc/openrpc_test.go
 internal/server/rpc/restore_logging_test.go

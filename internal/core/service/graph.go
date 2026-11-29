@@ -544,7 +544,7 @@ func beadValue(row storedBead) (Bead, error) {
 	}
 	createdAt, _ := doc.CreationTime()
 	status, _ := doc.Fields["status"].(string)
-	bead := Bead{ID: doc.ID, Type: doc.Type, Project: doc.Project, Revision: row.record.Revision, Status: status, Fields: doc.Fields, Metadata: metadata, Labels: append([]string(nil), doc.Labels...), Parent: parent, Blocked: doc.Fields["blocked"] == true, CreatedAt: createdAt}
+	bead := Bead{ID: doc.ID, Name: doc.Name, Slug: doc.Slug, Type: doc.Type, Project: doc.Project, Revision: row.record.Revision, Status: status, Fields: doc.Fields, Metadata: metadata, Labels: append([]string(nil), doc.Labels...), Parent: parent, Blocked: doc.Fields["blocked"] == true, CreatedAt: createdAt}
 	for _, link := range doc.Links {
 		bead.Links = append(bead.Links, workflowplugin.RelationView{From: doc.ID, To: link.To, Kind: link.Kind, Properties: link.Properties.Clone(), Metadata: link.Metadata})
 	}

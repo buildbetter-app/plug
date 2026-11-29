@@ -294,6 +294,8 @@ type ReadyRequest struct {
 type ReadyAuthorizer func(context.Context, driver.Reader, Bead) (bool, error)
 
 type CreateRequest struct {
+	Name         string
+	Slug         json.RawMessage
 	TargetStatus *string
 	Type         string
 	Fields       map[string]any
@@ -301,6 +303,8 @@ type CreateRequest struct {
 }
 
 type UpdateRequest struct {
+	Name   string
+	Slug   json.RawMessage
 	ID     model.Ref
 	Fields map[string]any
 	Expect []model.Precondition
@@ -444,6 +448,8 @@ type HistoryRequest struct {
 }
 
 type Bead struct {
+	Name     string
+	Slug     *string
 	ID       string
 	Type     string
 	Project  string

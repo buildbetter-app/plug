@@ -37,9 +37,10 @@ type binding struct {
 }
 
 type Registry struct {
-	mu       sync.RWMutex
-	catalog  *wire.Catalog
-	bindings map[string]binding
+	mu             sync.RWMutex
+	catalog        *wire.Catalog
+	nodeReferences NodeReferenceService
+	bindings       map[string]binding
 }
 
 func NewRegistry() (*Registry, error) {
@@ -93,7 +94,7 @@ func (r *Registry) Catalog() *wire.Catalog { return r.catalog }
 func (r *Registry) snapshot() *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	copy := &Registry{catalog: r.catalog, bindings: map[string]binding{}}
+	copy := &Registry{catalog: r.catalog, nodeReferences: r.nodeReferences, bindings: map[string]binding{}}
 	for n, b := range r.bindings {
 		copy.bindings[n] = b
 	}
