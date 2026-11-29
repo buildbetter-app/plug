@@ -1012,6 +1012,19 @@ live server working until the migration boundary.
    claim, view, event and installed-workflow readbacks against the rehearsed
    expectations, including a cold restart and a warm ordinary close.
 
+   Slice 9 must qualify a Plug-native head backup and restore at live size on
+   a copy of the live ledger before publishing `R`. At revision 3080 the head
+   archive measured 424,113,664 bytes against the 128 MiB RPC limit. Use
+   streaming, archive paging, or an offline admin path that can restore this
+   volume. An oversized RPC request must return a typed size refusal. Today
+   the RPC returns `internal_error` before sending the first page.
+
+   The native head archive must also carry the mutable workflow provider
+   checkpoint. The deployed `e8bb81232` archive omits it. Qualify restore
+   through a real presence verifier and check that the active item is
+   available, the completed item's ID remains reserved, and the restored
+   checkpoint has the original generation.
+
    Before publishing `R`, qualify a Plug-native head-only backup and restore
    from a rehearsed ledger whose cutover revision is greater than 1. Today
    that restore writes every row at revision 1 in a fresh incarnation. It
