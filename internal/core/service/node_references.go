@@ -154,15 +154,39 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 	}
 	missing := failure("not_found", "node was not found")
 	write, _ := ctx.Value(nodeWriteMethodKey{}).(nodeWriteMethod)
-	if write.name != "" && want == driver.NameFree && claim.Kind == driver.NameID {
-		// The caller supplied this exact ID. Hand the original spelling to
-		// the Writer just as an explicit ID does.
-		return model.RefByID(name, model.Natural64(0)), nil
-	}
-	if claim.Kind == driver.NameFree || (want != driver.NameFree && claim.Kind != want) {
+	ref := model.RefByID(claim.ID, model.Natural64(0))
+	if claim.Kind == driver.NameFree {
+		// Ephemeral items created after migration live only in the workflow
+		// checkpoint. Its exact item ID grammar cannot be a slug or a minted
+		// ordinary ID. An absent registry entry alone never proves existence.
+		ref = model.RefByID(name, model.Natural64(0))
+		if want == driver.NameSlug || !workflowRef(ref) || validateWorkflowRef(ref) != nil {
+			return model.Ref{}, missing
+		}
+		if historical {
+			// A name reserved only later has no identity in this content
+			// snapshot. Do not replace a historical miss with a current owner.
+			currentNames, ok := current.(driver.NameRegistryReader)
+			if !ok {
+				return model.Ref{}, failure(model.CodeUnsupported, "node registry is unavailable")
+			}
+			lifetime, err := currentNames.NameReservation(ctx, name)
+			if err != nil {
+				return model.Ref{}, mapped(err)
+			}
+			if lifetime.Kind != driver.NameFree {
+				return model.Ref{}, missing
+			}
+		}
+	} else if want != driver.NameFree && claim.Kind != want {
 		return model.Ref{}, missing
 	}
-	ref := model.RefByID(claim.ID, model.Natural64(0))
+	if write.name != "" && want == driver.NameFree && claim.Kind != driver.NameSlug {
+		// The caller already supplied an exact ID. Its write owner checks
+		// authorization and replay, including a just-completed workflow whose
+		// active item has been removed from the checkpoint.
+		return ref, nil
+	}
 	readErr := s.authorizeNodeReference(ctx, by, current, ref)
 	if readErr != nil {
 		var denied *model.Error
@@ -202,13 +226,13 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 	if err != nil {
 		return model.Ref{}, mapped(err)
 	}
-	if len(records) == 0 && workflowRef(ref) {
+	if len(records) == 0 && !claim.Native && workflowRef(ref) {
 		if err := s.resolveProviderNode(ctx, by, current, ref, historical); err != nil {
 			return model.Ref{}, err
 		}
 		return ref, nil
 	}
-	if len(records) != 1 || records[0].Kind != "bead" || !sameResolvedRef(records[0].Ref, ref) {
+	if claim.Kind == driver.NameFree || len(records) != 1 || records[0].Kind != "bead" || !sameResolvedRef(records[0].Ref, ref) {
 		return model.Ref{}, missing
 	}
 	return ref, nil

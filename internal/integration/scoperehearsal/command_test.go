@@ -35,6 +35,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
+	"github.com/buildbetter-app/plugs/internal/server/transport/inprocess"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
@@ -888,6 +889,143 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 	t.Run("retired workflow selector", func(t *testing.T) {
 		checkRetiredWorkflowSelector(t, store, lease, runtime, model.RefByID("scope-now", model.Natural64(0)))
 	})
+}
+
+func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "provider-after-r", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	cp, err := driver.RequireWorkflowCheckpointStore(store, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := pluginhost.NewWorkflowRuntimeState(cp, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflow.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(workflow.Alias, "default", meta.Incarnation)
+	allowed := true
+	domain := service.New(store, lease, pipeline.New(store, lease), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+		if !allowed {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		return nil
+	}))
+	reg, err := rpc.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rpc.BindService(reg, domain); err != nil {
+		t.Fatal(err)
+	}
+	server, err := rpc.New(reg, rpc.Config{Incarnation: meta.Incarnation, DefaultProject: "Current", AuthMode: "authenticated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const project = "Current"
+	client, err := client.New(inprocess.New(server), project, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := model.PrincipalRef{Kind: "user", ID: "user:owner"}
+	ownerCtx := rpc.WithPrincipal(ctx, owner)
+	foreignCtx := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "user", ID: "user:visitor"})
+	result, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, strings.Repeat("a", 32))
+	var created workflow.InvokeResult
+	if err != nil || json.Unmarshal(result.JSON, &created) != nil || len(created.Items) != 1 {
+		t.Fatalf("invoke: %s %v", result.JSON, err)
+	}
+	id := created.Items[0].ID
+	ref := model.RefByID(id, model.Natural64(0))
+	verifyProviderOnly := func() {
+		t.Helper()
+		r, err := service.ReadAsOf(ctx, store, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		claim, err := r.(driver.NameRegistryReader).NameReservation(ctx, id)
+		if err != nil || claim.Kind != driver.NameFree {
+			t.Fatalf("provider ID became an ordinary reservation: %+v %v", claim, err)
+		}
+		rows, err := r.Get(ctx, []model.Ref{ref})
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("provider ID acquired an ordinary twin: %+v %v", rows, err)
+		}
+	}
+	verifyProviderOnly()
+	requireWireCode := func(err error, code string) {
+		t.Helper()
+		var refusal *wire.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != code {
+			t.Fatalf("expected %s, got %v", code, err)
+		}
+	}
+	scalar := map[string]any{"value": id}
+	typed := map[string]any{"id": map[string]string{"id": id}}
+	answer, err := client.Call(ownerCtx, "node.resolve", scalar, "")
+	var resolved struct{ ID string }
+	if err != nil || json.Unmarshal(answer.JSON, &resolved) != nil || resolved.ID != id {
+		t.Fatalf("resolve: %s %v", answer.JSON, err)
+	}
+	var output bytes.Buffer
+	cliSession := cli.Session{Client: client, Out: &output, Err: io.Discard, JSON: true}
+	if err := cliSession.Run(ownerCtx, []string{"get", id}); err != nil || !strings.Contains(output.String(), id) {
+		t.Fatalf("bare CLI: %s %v", output.String(), err)
+	}
+	answer, err = client.Call(ownerCtx, "bead.get", typed, "")
+	var read struct{ Bead struct{ ID string } }
+	if err != nil || json.Unmarshal(answer.JSON, &read) != nil || read.Bead.ID != id {
+		t.Fatalf("typed get: %s %v", answer.JSON, err)
+	}
+	_, err = client.Call(foreignCtx, "node.resolve", scalar, "")
+	requireWireCode(err, "not_found")
+	_, err = client.Call(foreignCtx, "bead.get", typed, "")
+	requireWireCode(err, "forbidden")
+	_, err = client.Call(ownerCtx, "node.resolve", map[string]any{"value": id, "asOf": map[string]any{"revision": meta.Head}}, "")
+	requireWireCode(err, "unsupported")
+	if _, err = domain.ResolveNodeReference(ctx, owner, model.NodeRefBySlug(id), nil); err == nil {
+		t.Fatal("provider ID accepted as a slug")
+	}
+	allowed = false
+	_, err = client.Call(ownerCtx, "node.resolve", scalar, "")
+	requireWireCode(err, "not_found")
+	allowed = true
+	closeParams := map[string]any{"id": id, "reason": "done"}
+	closeKey := strings.Repeat("b", 32)
+	closed, err := client.Call(ownerCtx, "bead.close", closeParams, closeKey)
+	if err != nil {
+		t.Fatalf("scalar close: %v", err)
+	}
+	replay, err := client.Call(ownerCtx, "bead.close", closeParams, closeKey)
+	if err != nil || !bytes.Equal(replay.JSON, closed.JSON) {
+		t.Fatalf("scalar close retry: %s %v", replay.JSON, err)
+	}
+	_, err = client.Call(foreignCtx, "bead.close", closeParams, closeKey)
+	requireWireCode(err, "not_found")
+	_, err = client.Call(ownerCtx, "bead.close", closeParams, strings.Repeat("c", 32))
+	requireWireCode(err, "not_found")
+	_, err = client.Call(ownerCtx, "bead.close", map[string]any{"id": id, "reason": "changed"}, closeKey)
+	requireWireCode(err, "idempotency_key_reused")
+	_, err = client.Call(ownerCtx, "node.resolve", scalar, "")
+	requireWireCode(err, "not_found")
+	_, err = client.Call(ownerCtx, "bead.get", typed, "")
+	requireWireCode(err, "not_found")
+	verifyProviderOnly()
 }
 
 // Seed the provider's terminal null through its real SQLite checkpoint owner.
