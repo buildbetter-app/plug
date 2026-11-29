@@ -2267,22 +2267,24 @@ func TestWorkflowReceiptCleanupOnConflictingIssuanceReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 				write.IdempotencyKey = strings.Repeat("3", 32)
+				// The request label is part of the receipt digest on both routes.
+				// Demotion derives the title from the ordinary source.
 				var replay func(string) error
 				if route == "invoke" {
 					write.Method = "x.workflow.invoke"
-					replay = func(title string) error {
-						req.Checklist[0].Title = title
+					replay = func(label string) error {
+						req.Checklist[0].Label = label
 						_, err := provider.Invoke(ctx, owner, req, write)
 						return err
 					}
 				} else {
 					write.Method = "x.workflow.run.demote"
-					replay = func(title string) error {
-						_, err := provider.Demote(ctx, owner, workflow.DemoteRequest{Source: model.RefByID("ref-1", "0"), Project: write.Project, Type: "team", Label: "source", Title: title}, write)
+					replay = func(label string) error {
+						_, err := provider.Demote(ctx, owner, workflow.DemoteRequest{Source: model.RefByID("ref-1", "0"), Project: write.Project, Type: "team", Label: label, Title: "Source"}, write)
 						return err
 					}
 				}
-				if err := replay("Live item"); err != nil {
+				if err := replay("initial"); err != nil {
 					t.Fatal(err)
 				}
 				read := func(ns string) driver.Checkpoint {
@@ -2353,7 +2355,7 @@ func TestWorkflowReceiptCleanupOnConflictingIssuanceReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 				var refusal *model.Error
-				if err = replay("Different valid title"); !errors.As(err, &refusal) || refusal.Data.Code != "idempotency_key_reused" {
+				if err = replay("revised"); !errors.As(err, &refusal) || refusal.Data.Code != "idempotency_key_reused" {
 					t.Fatalf("conflicting replay: %v", err)
 				}
 				after := read(driver.SourcePlaneWorkflowNamespaceV1)
