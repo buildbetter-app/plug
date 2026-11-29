@@ -1687,3 +1687,61 @@ func TestPromotionRefusesCollidingMixedWorkflowPropertyEdges(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkflowStoredRelationAndItemContainers(t *testing.T) {
+	const outgoing = `[{"from":"workflow:item/a","to":{"id":"peer"},"kind":"blocks","properties":{"weight":1}}]`
+	const incoming = `[{"from":"peer","to":{"id":"workflow:item/a"},"kind":"blocks","properties":{"weight":2}}]`
+	const prefix = `"id":"workflow:item/a","metadata":{"links":"opaque","LINKS":"distinct","items":{"inbound":9007199254740993}},`
+	const row = `{` + prefix + `"links":` + outgoing + `,"inbound":` + incoming + `}`
+	const key = `"workflow:item/a"`
+	const items = `{` + key + `:` + row + `}`
+	entry := func(members string) string { return `"items":{` + key + `:{` + prefix + members + `}}` }
+	for _, tc := range []struct {
+		name, sections string
+		valid          bool
+	}{
+		{"canonical", `"items":` + items, true},
+		{"lone_historical_envelope_alias", `"Items":` + items, true},
+		{"outbound_twice", entry(`"links":` + outgoing + `,"links":[]`), false},
+		{"inbound_twice", entry(`"inbound":` + incoming + `,"inbound":[]`), false},
+		{"outbound_case_after", entry(`"links":` + outgoing + `,"LINKS":[]`), false},
+		{"outbound_case_before", entry(`"Links":[],"links":` + outgoing), false},
+		{"inbound_case_after", entry(`"inbound":` + incoming + `,"INBOUND":null`), false},
+		{"inbound_case_before", entry(`"Inbound":null,"inbound":` + incoming), false},
+		{"escaped_equivalent_member", entry(`"links":` + outgoing + `,"li\u006eks":[]`), false},
+		{"duplicate_section", `"items":` + items + `,"items":{}`, false},
+		{"section_case_after", `"items":` + items + `,"ItEmS":null`, false},
+		{"section_case_before", `"ItEmS":null,"items":` + items, false},
+		{"escaped_section_before", `"it\u0065ms":null,"items":` + items, false},
+		{"duplicate_key", `"items":{` + key + `:` + row + `,` + key + `:{"id":"workflow:item/a"}}`, false},
+		{"escaped_equivalent_key", `"items":{` + key + `:` + row + `,"workflow:item/\u0061":{"id":"workflow:item/a"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"runs":{},` + tc.sections + `,"receipts":{}}`
+			store := &testDurableState{value: []byte(raw), rev: 4}
+			provider, err := New(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, _, err := provider.readState(context.Background())
+			if string(store.value) != raw || store.rev != 4 {
+				t.Fatal("checkpoint read changed the original bytes or revision")
+			}
+			if !tc.valid {
+				var refusal *model.Error
+				if !errors.As(err, &refusal) || refusal.Data.Code != "invalid_params" || len(state.Items) != 0 {
+					t.Fatalf("ambiguous image returned rows=%d error=%v", len(state.Items), err)
+				}
+				return
+			}
+			item := state.Items["workflow:item/a"]
+			if err != nil || len(item.Links) != 1 || len(item.Inbound) != 1 || string(item.Links[0].Properties["weight"]) != "1" || string(item.Inbound[0].Properties["weight"]) != "2" {
+				t.Fatalf("valid read lost links: %+v, %v", item, err)
+			}
+			nested, ok := item.Metadata["items"].(map[string]any)
+			if !ok || nested["inbound"] != json.Number("9007199254740993") || item.Metadata["links"] != "opaque" || item.Metadata["LINKS"] != "distinct" {
+				t.Fatalf("changed opaque metadata: %+v", item.Metadata)
+			}
+		})
+	}
+}

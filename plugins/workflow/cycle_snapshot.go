@@ -65,7 +65,7 @@ func (p *Provider) ReadCycleSnapshot(ctx context.Context, by model.PrincipalRef,
 		decoder := json.NewDecoder(bytes.NewReader(logical))
 		decoder.UseNumber()
 		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&value); err != nil {
+		if err := decoder.Decode(value.decodeTarget()); err != nil {
 			return CycleSnapshot{}, err
 		}
 		if err := decoder.Decode(new(any)); err != io.EOF {

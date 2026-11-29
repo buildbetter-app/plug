@@ -480,6 +480,26 @@ func decodeWorkflowJSON(data []byte, dst any) error {
 }
 
 func (item *itemState) UnmarshalJSON(data []byte) error {
+	// Only the active item's own indexes can replace its relations. Names
+	// inside user fields and metadata belong to those objects.
+	var links, inbound bool
+	if err := model.VisitJSONObject(data, func(name string, _ []byte) error {
+		switch {
+		case strings.EqualFold(name, "links"):
+			if links || name != "links" {
+				return fail("invalid_params", "ambiguous workflow links member")
+			}
+			links = true
+		case strings.EqualFold(name, "inbound"):
+			if inbound || name != "inbound" {
+				return fail("invalid_params", "ambiguous workflow inbound member")
+			}
+			inbound = true
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	type wire itemState
 	var value wire
 	if err := decodeWorkflowJSON(data, &value); err != nil {
@@ -575,6 +595,51 @@ type persisted struct {
 	Audit    []auditState            `json:"audit,omitempty"`
 	Source   *sourceState            `json:"source,omitempty"`
 }
+
+// Decode through the normal envelope decoder so that the large immutable
+// source is decoded once. Its case-insensitive lookup sends every spelling
+// of "items" to the same slot, including explicit nulls. A single historical
+// spelling still works, but a second section cannot shadow the first.
+func (value *persisted) decodeTarget() any {
+	return &struct {
+		*persisted
+		Items checkpointItemSection `json:"items"`
+	}{persisted: value, Items: checkpointItemSection{dst: &value.Items}}
+}
+
+type checkpointItemSection struct {
+	dst  *map[string]itemState
+	seen bool
+}
+
+func (section *checkpointItemSection) UnmarshalJSON(data []byte) error {
+	if section.seen {
+		return fail("invalid_params", "repeated workflow items section")
+	}
+	section.seen = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*section.dst = nil
+		return nil
+	}
+	items := make(map[string]itemState)
+	err := model.VisitJSONObject(data, func(id string, raw []byte) error {
+		if _, exists := items[id]; exists {
+			return fail("invalid_params", "repeated workflow item ID in checkpoint")
+		}
+		var item itemState
+		// The envelope decoder has already validated the JSON syntax.
+		if err := item.UnmarshalJSON(raw); err != nil {
+			return err
+		}
+		items[id] = item
+		return nil
+	})
+	if err == nil {
+		*section.dst = items
+	}
+	return err
+}
+
 type ownerState struct {
 	Principal string `json:"principal"`
 	Agent     string `json:"agent,omitempty"`
@@ -845,7 +910,7 @@ func (p *Provider) ValidateCheckpointEdges(ctx context.Context) error {
 
 func (p *Provider) readCheckedState(ctx context.Context, validate EdgeValidator) (persisted, pluginapi.Revision, error) {
 	var value persisted
-	found, revision, err := p.state.Read(ctx, stateKey, &value)
+	found, revision, err := p.state.Read(ctx, stateKey, value.decodeTarget())
 	if err != nil {
 		return persisted{}, "", err
 	}

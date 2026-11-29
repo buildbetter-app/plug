@@ -111,7 +111,7 @@ func inspectSourceReverseImage(ctx context.Context, logical []byte, decode func(
 		return empty, err
 	}
 	var value persisted
-	if err := decode(logical, &value); err != nil {
+	if err := decode(logical, value.decodeTarget()); err != nil {
 		return empty, sourceRefusal("malformed reverse logical image: " + err.Error())
 	}
 	work.ReleaseBytes("workflow_reverse_input", uint64(len(logical)))

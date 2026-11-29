@@ -605,14 +605,47 @@ func b26AmbiguousWorkflowProperties(t *testing.T, h *b26HTTP, db *sql.DB, engine
 	if err != nil {
 		t.Fatal(err)
 	}
-	damaged := json.RawMessage(bytes.Replace(logical, original, damagedItem, 1))
-	revision, err = durable.Put(ctx, "workflow/state", damaged, revision)
+	// The second image of the same item is valid in isolation but lacks its
+	// outbound link. Ordinary peers have no checkpoint mirror to reveal loss.
+	idKey, err := json.Marshal(id)
 	if err != nil {
 		t.Fatal(err)
 	}
+	indexedItem := append(append(idKey, ':'), original...)
+	if bytes.Count(logical, indexedItem) != 1 {
+		t.Fatal("expected exactly one keyed active item")
+	}
+	delete(item, "links")
+	edgeless, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicateKey := append(bytes.Clone(indexedItem), ',')
+	duplicateKey = append(duplicateKey, idKey...)
+	duplicateKey = append(duplicateKey, ':')
+	duplicateKey = append(duplicateKey, edgeless...)
+	shadowedList := append(bytes.Clone(original[:len(original)-1]), `,"Links":[]}`...)
 	promote := map[string]any{"item": ref(id), "target": target}
-	b26SQLRefusal(t, h, db, engine, "bead.get", map[string]any{"id": ref(id)}, "", "invalid_params")
-	b26SQLRefusal(t, h, db, engine, "x.workflow.run.promote", promote, "move-edge-identity", "invalid_params")
+	for _, tc := range []struct {
+		name             string
+		old, replacement []byte
+	}{
+		{"ParallelEdges", original, damagedItem},
+		{"ShadowedRelationList", original, shadowedList},
+		{"ShadowedActiveItem", indexedItem, duplicateKey},
+	} {
+		if !t.Run(tc.name, func(t *testing.T) {
+			damaged := json.RawMessage(bytes.Replace(logical, tc.old, tc.replacement, 1))
+			revision, err = durable.Put(ctx, "workflow/state", damaged, revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b26SQLRefusal(t, h, db, engine, "x.workflow.run.promote", promote, "move-edge-identity", "invalid_params")
+			b26SQLRefusal(t, h, db, engine, "bead.get", map[string]any{"id": ref(id)}, "", "invalid_params")
+		}) {
+			t.FailNow()
+		}
+	}
 	if _, err := durable.Put(ctx, "workflow/state", logical, revision); err != nil {
 		t.Fatal(err)
 	}
