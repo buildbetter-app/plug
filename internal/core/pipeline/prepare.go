@@ -19,6 +19,7 @@ import (
 )
 
 type pending struct {
+	priorSlug string
 	ref       model.Ref
 	kind      string
 	doc       Document
@@ -67,7 +68,7 @@ func (p *pending) body() (json.RawMessage, error) {
 		body, err := json.Marshal(p.memory)
 		return body, err
 	}
-	body, err := json.Marshal(p.doc)
+	body, err := p.doc.Body()
 	return body, err
 }
 
@@ -76,10 +77,11 @@ func memoryMethod(method string) bool {
 }
 
 type prepared struct {
-	population *populationCache
-	snapshot   *snapshotReader
-	writes     map[string]*pending
-	proposal   port.ProposedChange
+	cachedIdentityEpoch *bool
+	population          *populationCache
+	snapshot            *snapshotReader
+	writes              map[string]*pending
+	proposal            port.ProposedChange
 	// Ordered images are private core input for typed close guard validation.
 	ordered []port.Change
 	closes  map[string]bool
@@ -209,7 +211,7 @@ func (p *prepared) load(ctx context.Context, ref model.Ref) (*pending, error) {
 	if doc.ID != ref.ID {
 		return nil, failure("internal_error", "record identity differs from body")
 	}
-	pending := &pending{ref: ref, kind: "bead", doc: doc, before: append(json.RawMessage(nil), r.Body...), revision: r.Revision, setBy: map[string]string{}}
+	pending := &pending{ref: ref, kind: "bead", doc: doc, priorSlug: slugText(doc.Slug), before: append(json.RawMessage(nil), r.Body...), revision: r.Revision, setBy: map[string]string{}}
 	p.writes[ref.ID] = pending
 	return pending, nil
 }
@@ -393,7 +395,17 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			if err != nil {
 				return nil, err
 			}
-			before, err = json.Marshal(current.doc)
+			active, checkErr := p.nodeIdentityEnabled(ctx, w)
+			if checkErr != nil {
+				return nil, checkErr
+			}
+			if active != (current.doc.Name != "") || active && current.revision != "" && current.doc.Revision != current.revision {
+				return nil, failure("invalid_params", "stored node identity does not match its verified migration epoch or revision")
+			}
+			if op.Patch != nil && !active && (op.Patch.Name != "" || op.Patch.Slug != nil) {
+				return nil, failure("invalid_params", "name and slug require the projects-as-nodes migration")
+			}
+			before, err = current.body()
 			if err != nil {
 				return nil, err
 			}
@@ -462,6 +474,11 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					return nil, err
 				}
 			case model.OpPatch:
+				if active {
+					if err := setNodeIdentity(current, op.Patch.Name, op.Patch.Slug, op.Patch.Fields, false); err != nil {
+						return nil, err
+					}
+				}
 				if err = applyFields(current, op.Patch.Fields, "request"); err != nil {
 					return nil, err
 				}
@@ -1414,12 +1431,85 @@ func (p *prepared) nextChildAllocatorID(ctx context.Context, project, parent str
 	return "", "", "", "", fmt.Errorf("%w: child counter exhausted", driver.ErrUnsupported)
 }
 
+func (p *prepared) nodeIdentityEnabled(ctx context.Context, w *Writer) (bool, error) {
+	if p.cachedIdentityEpoch != nil {
+		return *p.cachedIdentityEpoch, nil
+	}
+	active := false
+	if w.cfg.identityEpoch != nil {
+		var err error
+		active, err = w.cfg.identityEpoch(ctx, p.snapshot)
+		if err != nil {
+			return false, err
+		}
+	}
+	p.cachedIdentityEpoch = &active
+	return active, nil
+}
+
+func slugText(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func setNodeIdentity(p *pending, name string, slug json.RawMessage, fields map[string]any, create bool) error {
+	if alias, supplied := fields["title"]; supplied {
+		title, ok := alias.(string)
+		if !ok || strings.TrimSpace(title) == "" || name != "" && name != title {
+			return failure("invalid_params", "title must match the nonempty node name")
+		}
+		name = title
+	}
+	if name != "" || create {
+		if strings.TrimSpace(name) == "" {
+			return failure("invalid_params", "a node requires a nonempty name")
+		}
+		p.doc.Name = name
+		p.setBy["name"] = "request"
+		delete(p.doc.Fields, "title")
+	}
+	if slug != nil {
+		var value *string
+		if err := json.Unmarshal(slug, &value); err != nil || value != nil && model.ValidateSlug(*value) != nil {
+			return failure("invalid_params", "slug must be null or a canonical lowercase slug of at most 64 bytes")
+		}
+		p.doc.Slug = value
+		p.setBy["slug"] = "request"
+	}
+	return nil
+}
+
+// identityTransition collapses all edits to this row into its committed
+// before/after pair. A never-visible transient slug acquires no reservation.
+func (p *pending) identityTransition() (old, next string, create, changed bool) {
+	if p.kind != "bead" || p.doc.Name == "" {
+		return
+	}
+	old, create = p.priorSlug, len(p.before) == 0
+	if !p.deleted {
+		next = slugText(p.doc.Slug)
+	}
+	changed = create || old != next
+	return
+}
+
 func applyFields(p *pending, fields map[string]any, setter string) error {
 	for name, value := range fields {
 		if name == "" || strings.ContainsAny(name, "./\x00") {
 			return failure("invalid_params", "field names must be nonempty unqualified keys")
 		}
-		if name == "labels" {
+		if name == "title" && p.doc.Name != "" {
+			title, ok := value.(string)
+			if !ok || strings.TrimSpace(title) == "" {
+				return failure("invalid_params", "title must be a nonempty node name")
+			}
+			p.doc.Name = title
+			p.setBy["name"] = setter
+			continue
+		}
+		if name == "labels" && p.doc.Name == "" {
 			if err := setLabels(p, value, setter); err != nil {
 				return err
 			}
@@ -1724,7 +1814,7 @@ func (p *prepared) detectChanges() error {
 			if decodeErr != nil {
 				return decodeErr
 			}
-			oldBody, err = json.Marshal(before)
+			oldBody, err = before.Body()
 		}
 		if err != nil {
 			return err

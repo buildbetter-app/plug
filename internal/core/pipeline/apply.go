@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -272,6 +274,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 			w.observePhaseSince(preCtx, PhaseAudit, phaseStarted, err)
 		}
 		if err == nil && meta.DryRun {
+			if err := p.previewIdentityClaims(preCtx); err != nil {
+				return port.WriteOutcome{}, err
+			}
 			if p.audit != nil {
 				n, e := reader.Snapshot().At.Uint64()
 				if e != nil || n == math.MaxUint64 {
@@ -509,6 +514,40 @@ func (p *prepared) response(revision model.Revision, meta model.WriteMeta) (mode
 	return clone(commit)
 }
 
+// Dry runs use the same final namespace as publication. Each acquired
+// spelling must be free in the pinned store and unique within the request.
+func (p *prepared) previewIdentityClaims(ctx context.Context) error {
+	claims := map[string]bool{}
+	for id, pending := range p.writes {
+		old, next, create, changed := pending.identityTransition()
+		if !changed {
+			continue
+		}
+		reader, ok := p.snapshot.reader.(driver.NameRegistryReader)
+		if !ok {
+			return driver.ErrUnsupported
+		}
+		var proposed []string
+		if create {
+			proposed = append(proposed, id)
+		}
+		if next != "" && next != old {
+			proposed = append(proposed, next)
+		}
+		for _, name := range proposed {
+			prior, err := reader.NameReservation(ctx, name)
+			if err != nil {
+				return err
+			}
+			if claims[name] || prior.Kind != driver.NameFree {
+				return failure("write_conflict", "node identity is already reserved")
+			}
+			claims[name] = true
+		}
+	}
+	return nil
+}
+
 func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRef, meta model.WriteMeta, principal, hash, attemptID string, terminalProbe port.ClaimNextReadyProbe) (model.Commit, error) {
 	sentinels := p.sentinels()
 	writes := map[string]*pending{}
@@ -557,6 +596,12 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		allocatorKeys = append(allocatorKeys, GraphValidityLockKey())
 	}
 	allocatorKeys = append(allocatorKeys, p.readySort.locks()...)
+	for id, pending := range p.writes {
+		old, next, _, changed := pending.identityTransition()
+		if changed {
+			allocatorKeys = append(allocatorKeys, driver.NodeIdentityLocks(id, old, next)...)
+		}
+	}
 	locks, err := p.snapshot.locks(writes, sentinels, allocatorKeys...)
 	if err != nil {
 		return model.Commit{}, err
@@ -679,6 +724,14 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, port.ErrClaimNextReady
 		}
 	}
+	for _, id := range slices.Sorted(maps.Keys(p.writes)) {
+		old, next, create, changed := p.writes[id].identityTransition()
+		if changed {
+			if err := driver.StageNodeIdentity(ctx, tx, id, old, next, create); err != nil {
+				return model.Commit{}, err
+			}
+		}
+	}
 	if len(allocatorPrefixes) > 0 || len(parentCounters) > 0 {
 		allocator, supportsProfiles := tx.(driver.AllocatorContinuation)
 		parentAllocator, supportsParents := tx.(driver.ParentCounterContinuation)
@@ -749,6 +802,12 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		return model.Commit{}, failure("write_conflict", "driver revision space is exhausted")
 	}
 	revision := model.Natural64(n + 1)
+	for _, pending := range writes {
+		if !pending.deleted && pending.doc.Name != "" {
+			stamp := w.cfg.now().UTC()
+			pending.doc.Revision, pending.doc.UpdatedAt = revision, &stamp
+		}
+	}
 	commit, err := p.response(revision, meta)
 	if err != nil {
 		return model.Commit{}, err

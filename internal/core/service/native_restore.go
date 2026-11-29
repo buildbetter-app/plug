@@ -73,7 +73,7 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			// Normalize a detached image so omitted historical defaults validate
 			// without changing archived bytes. Restoring an existing lifecycle
 			// status does not represent a create or a status transition.
-			normalized, violations := ontology.Defaults(effective, state(doc))
+			normalized, violations := ontology.Defaults(effective, nodeState(effective, doc))
 			if len(violations) == 0 {
 				violations = ontology.Validate(effective, &normalized, &normalized, "bead.update", ontology.GuardFacts{})
 			}

@@ -264,7 +264,7 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 			patches = append(patches, patch)
 			continue
 		}
-		before := state(doc)
+		before := nodeState(e, doc)
 		after := before
 		if !hasDocument(change.Before) {
 			var violations []ontology.Violation
@@ -521,14 +521,14 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		if err := pipeline.ValidateDocumentEdges(doc, o.effective(doc.Project)); err != nil {
 			return err
 		}
-		after := state(doc)
+		after := nodeState(o.effective(doc.Project), doc)
 		var before *ontology.BeadState
 		if hasDocument(change.Before) {
 			old, err := decodeDocument(change.Before)
 			if err != nil {
 				return failure("internal_error", "invalid prior bead")
 			}
-			v := state(old)
+			v := nodeState(o.effective(old.Project), old)
 			before = &v
 		}
 		facts := ontology.GuardFacts{SetBy: change.SetBy, TargetStatus: requestedStatus(proposal, change)}

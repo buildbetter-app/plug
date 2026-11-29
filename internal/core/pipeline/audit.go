@@ -139,7 +139,7 @@ func (w *Writer) prepareAudit(ctx context.Context, p *prepared) error {
 	sort.Strings(ids)
 	for _, id := range ids {
 		pending := p.writes[id]
-		after, err := json.Marshal(pending.doc)
+		after, err := pending.body()
 		if err != nil {
 			return err
 		}

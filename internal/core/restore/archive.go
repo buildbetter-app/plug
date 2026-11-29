@@ -255,6 +255,9 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 		"changesets.ndjson":              changesetData.Bytes(),
 		dumpformat.NativeAllocatorMember: allocatorData,
 	}
+	if err := appendNodeIdentity(ctx, reader, records, members); err != nil {
+		return nil, dumpformat.Manifest{}, err
+	}
 	for digest, data := range reverseBlobs {
 		members["blobs/"+digest] = data
 	}
@@ -1281,6 +1284,9 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 	}
 	if archive.Native() && archive.Manifest().History == "head" {
+		if err := checkIdentityRestore(archive, records); err != nil {
+			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		}
 		if err := checkHeadRestoreMigration(records); err != nil {
 			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 		}

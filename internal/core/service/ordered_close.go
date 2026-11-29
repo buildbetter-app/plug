@@ -46,7 +46,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 		change := &single.Changes[0]
 		prior, exists := graph[id]
 		if exists {
-			change.Before, err = json.Marshal(prior.doc)
+			change.Before, err = prior.doc.Body()
 			if err != nil {
 				return err
 			}
@@ -122,7 +122,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 			}
 			change.SetBy[path] = setter
 		}
-		change.After, err = json.Marshal(after)
+		change.After, err = after.Body()
 		if err != nil {
 			return err
 		}
@@ -153,7 +153,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 				change.SetBy[path] = "request"
 			}
 		}
-		change.After, err = json.Marshal(after)
+		change.After, err = after.Body()
 		if err != nil {
 			return err
 		}

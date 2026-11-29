@@ -444,6 +444,8 @@ internal/core/restore/native_ancestor_restore_test.go
 internal/core/restore/native_hierarchy.go
 internal/core/restore/native_ontology_test.go
 internal/core/restore/native_profile_test.go
+internal/core/restore/node_identity.go
+internal/core/restore/node_identity_test.go
 internal/core/restore/restore_test.go
 internal/core/restore/reverse_archive.go
 internal/core/restore/reverse_archive_test.go

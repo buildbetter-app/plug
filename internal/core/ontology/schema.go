@@ -213,3 +213,9 @@ func (e Effective) CreationFields(typ string, fields map[string]any, target *str
 	}
 	return state.Fields, nil
 }
+
+// DeclaresField tests a field against the compiled type without cloning the document.
+func (e Effective) DeclaresField(typ, name string) bool {
+	_, ok := e.document.Types[typ].Fields[name]
+	return ok
+}

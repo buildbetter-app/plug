@@ -517,3 +517,51 @@ func TestMetadataNoopReceiptReplayAndStoredNull(t *testing.T) {
 		code(t, err, "precondition_failed")
 	}
 }
+
+func TestNodeIdentityChangesPreserveMigratedEnvelope(t *testing.T) {
+	raw := []byte(`{"id":"node-1","type":"issue","name":"First","slug":"first","status":"open","revision":7,"fields":{"rank":1},"imported":{"v":2},"createdBy":{"kind":"user","id":"author"}}`)
+	doc, err := DecodeDocument(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := &pending{kind: "bead", before: raw, doc: doc, priorSlug: "first", setBy: map[string]string{}}
+	if err := setNodeIdentity(edit, "Renamed", nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := setNodeIdentity(edit, "", json.RawMessage(`"second"`), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	image, err := edit.body()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Name, Slug, Status  string
+		Fields              map[string]json.RawMessage
+		Imported, CreatedBy json.RawMessage
+		Revision            uint64
+	}
+	if err := json.Unmarshal(image, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Name != "Renamed" || wire.Slug != "second" || wire.Status != "open" || wire.Revision != 7 || len(wire.Fields) != 1 || string(wire.Fields["rank"]) != "1" || string(wire.Imported) != `{"v":2}` || len(wire.CreatedBy) == 0 {
+		t.Fatalf("wrong updated image: %s", image)
+	}
+	old, next, create, changed := edit.identityTransition()
+	if old != "first" || next != "second" || create || !changed {
+		t.Fatalf("bad transition %q -> %q create=%v changed=%v", old, next, create, changed)
+	}
+	if err := setNodeIdentity(edit, "", json.RawMessage("null"), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	image, err = edit.body()
+	if err != nil || !bytes.Contains(image, []byte(`"slug":null`)) {
+		t.Fatalf("nullable slug: %s %v", image, err)
+	}
+	if err := setNodeIdentity(edit, "other", nil, map[string]any{"title": "conflict"}, false); err == nil {
+		t.Fatal("accepted conflicting title alias")
+	}
+	if err := setNodeIdentity(edit, "", json.RawMessage(`"Bad Slug"`), nil, false); err == nil {
+		t.Fatal("accepted noncanonical slug")
+	}
+}

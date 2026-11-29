@@ -188,6 +188,9 @@ func DecodeDocument(body []byte) (Document, error) {
 	if d.ID == "" || d.Type == "" || d.Fields == nil {
 		return d, fmt.Errorf("invalid bead document")
 	}
+	if err := d.ReadNodeCore(body); err != nil {
+		return d, err
+	}
 	if err := d.ValidateLifecycleTimes(); err != nil {
 		return d, err
 	}

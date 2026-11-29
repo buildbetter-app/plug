@@ -7,6 +7,7 @@ import (
 	"io"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,11 +34,14 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&doc); err != nil {
+	if err := dec.Decode(&doc); err != nil && (doc.Name == "" || !strings.HasPrefix(err.Error(), "json: unknown field ")) {
 		return doc, failure("invalid_params", "unsupported bead document shape")
 	}
 	if err := dec.Decode(new(any)); err != io.EOF || doc.ID == "" || doc.Type == "" || doc.Fields == nil {
 		return doc, failure("invalid_params", "invalid bead document")
+	}
+	if err := doc.ReadNodeCore(raw); err != nil {
+		return doc, failure("invalid_params", err.Error())
 	}
 	if err := model.ValidateBeadRelationMembers(raw); err != nil {
 		return doc, failure("invalid_params", "invalid stored bead relation")
@@ -315,6 +319,16 @@ func state(doc pipeline.Document) ontology.BeadState {
 	}
 	status, _ := doc.Fields["status"].(string)
 	return ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Fields: fields}
+}
+
+// nodeState presents the core name to a type that declares the historical
+// title alias. The detached fields do not become a second stored authority.
+func nodeState(e ontology.Effective, doc pipeline.Document) ontology.BeadState {
+	row := state(doc)
+	if doc.Name != "" && e.DeclaresField(doc.Type, "title") {
+		row.Fields["title"] = doc.Name
+	}
+	return row
 }
 
 func (o *Ontology) noOpenBlockers(doc pipeline.Document, graph map[string]storedBead) (bool, error) {

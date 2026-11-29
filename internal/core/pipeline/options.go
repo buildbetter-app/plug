@@ -2,6 +2,7 @@
 package pipeline
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -34,6 +35,7 @@ type PostBinding struct {
 }
 
 type config struct {
+	identityEpoch       func(context.Context, port.SnapshotReader) (bool, error)
 	coverage            ProtectedCoverageBuilder
 	ontology            port.Ontology
 	audit               port.OntologyAudit
@@ -57,6 +59,12 @@ type config struct {
 }
 
 type Option func(*config)
+
+// WithIdentityEpoch verifies the durable projects-as-nodes cutover using this
+// attempt's tracked snapshot. A field-contract marker alone cannot enable it.
+func WithIdentityEpoch(check func(context.Context, port.SnapshotReader) (bool, error)) Option {
+	return func(c *config) { c.identityEpoch = check }
+}
 
 func WithOntology(o port.Ontology) Option { return func(c *config) { c.ontology = o } }
 
