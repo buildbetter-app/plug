@@ -77,6 +77,9 @@ func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req 
 	if err := closeContent(); err != nil {
 		return service.CyclesResult{}, hierarchyUnavailable()
 	}
+	if err := s.checker.ValidateReadAuthorityBindingAfterSnapshotClose(ctx, snapshot); err != nil {
+		return service.CyclesResult{}, err
+	}
 	// The final authority reader is closed before validation returns. Lease
 	// loss during that read/close must still fence this response.
 	select {
