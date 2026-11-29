@@ -977,6 +977,10 @@ live server working until the migration boundary.
    Slice 5 refuses these requests while the edge is active and allows a proven
    zero-edge retirement. Implement atomic reassignment and edge archival in
    slice 6, and rehearse both before the slice 9 cutover.
+   Inventory the public and embedded read paths, including CLI and HTTPS
+   adapters, historical records of every kind, cycles, briefs, views, events,
+   watches and exports. Exercise each projection with current grants and
+   again after revocation.
 6. **Core reads and writes.** Convert ready, list, history, claim, blocked,
    cycles, gates, brief, compact, and workflow joins to generic scope
    selection. Add cursor commitments, scope budgets and claim rechecks.
@@ -1027,6 +1031,10 @@ live server working until the migration boundary.
    and both removed-form errors before reopening traffic. Compare ready, list,
    claim, view, event and installed-workflow readbacks against the rehearsed
    expectations, including a cold restart and a warm ordinary close.
+
+   Point-authorization completeness: every read surface that emits record IDs,
+   endpoints or edge properties honors point read access, with a per-surface
+   denial regression; gated before slice 9 publishes R. Slice 5 owns this gate.
 
    Slice 9 must qualify a Plug-native head backup and restore at live size on
    a copy of the live ledger before publishing `R`. At revision 3080 the head
