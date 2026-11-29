@@ -42,17 +42,21 @@ func cloneMap(value map[string]any) map[string]any {
 }
 
 func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest) (GetResult, error) {
-	read, closeRead := s.nodeRelationAccess(ctx, by)
-	defer closeRead()
-	if read != nil {
-		allowed, err := read(req.Project, req.ID)
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked {
+		current, err := s.reader(ctx, by, nil)
 		if err != nil {
 			return GetResult{}, err
 		}
-		if !allowed {
-			return GetResult{}, failure("not_found", "bead was not found")
+		// A current grant can authorize retained content after its owner was
+		// deleted. Existence of the selected version is checked by get.
+		err = s.authorizeNodeReference(ctx, by, current, req.ID)
+		current.Close()
+		if err != nil {
+			return GetResult{}, err
 		}
 	}
+	read, closeRead := s.nodeRelationAccess(ctx, by)
+	defer closeRead()
 	result, err := s.get(ctx, by, req)
 	if err != nil {
 		return GetResult{}, err
@@ -1253,6 +1257,14 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 	if err != nil {
 		return BeadPage{}, err
 	}
+	var current driver.Reader
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked {
+		current, err = s.reader(ctx, by, nil)
+		if err != nil {
+			return BeadPage{}, err
+		}
+		defer current.Close()
+	}
 	read, closeRead := s.nodeRelationAccess(ctx, by)
 	defer closeRead()
 	items := []Bead{}
@@ -1265,17 +1277,18 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		if err != nil {
 			return BeadPage{}, err
 		}
-		if read != nil {
-			allowed, err := read(bead.Project, model.RefByID(bead.ID, "0"))
+		if current != nil {
+			err := s.authorizeNodeReference(ctx, by, current, row.record.Ref)
+			var denied *model.Error
+			if errors.As(err, &denied) && denied.Data.Code == "not_found" {
+				continue
+			}
 			if err != nil {
 				return BeadPage{}, err
 			}
-			if !allowed {
-				continue
-			}
-			if err := bead.projectNodeRelations(read); err != nil {
-				return BeadPage{}, err
-			}
+		}
+		if err := bead.projectNodeRelations(read); err != nil {
+			return BeadPage{}, err
 		}
 		items = append(items, bead)
 	}

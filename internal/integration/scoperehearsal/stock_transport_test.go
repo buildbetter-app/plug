@@ -168,7 +168,7 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		Driver: "sqlite", DSN: path, Project: "Current", Authority: authority, AuthMode: "authenticated",
 		Auth: authn.Config{Provider: keys}, Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
 		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
-			if caller.Kind != by.Kind || caller.ID != by.ID || revoked.Load() && (ref.ID == "scope-now" || ref.ID == "scope-old") {
+			if caller.Kind != by.Kind || caller.ID != by.ID || revoked.Load() && (ref.ID == "scope-now" || ref.ID == "scope-old" || ref.ID == "gone-1") {
 				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 			}
 			return nil
@@ -257,6 +257,40 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 	}
 	for _, limited := range []bool{false, true} {
 		revoked.Store(limited)
+		// The fixture deleted gone-1 before migration. Its version at revision
+		// one remains readable by ID under a current grant.
+		deleted := model.NodeRefByID("gone-1")
+		for _, request := range []struct {
+			method string
+			params map[string]any
+		}{
+			{"bead.get", map[string]any{"id": deleted, "asOf": map[string]any{"revision": 1}}},
+			{"history.get", map[string]any{"ref": deleted, "asOf": map[string]any{"revision": 1}}},
+			{"history.diff", map[string]any{"ref": deleted, "fromRevision": 1, "toRevision": 2}},
+		} {
+			reply, err := core.Call(ctx, request.method, request.params, "")
+			if limited {
+				var denial *wire.Error
+				if !errors.As(err, &denial) || denial.Data.Code != "not_found" || len(reply.JSON) != 0 {
+					t.Fatalf("%s returned denied retained owner: %s, %v", request.method, reply.JSON, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("%s failed to read authorized retained owner: %v", request.method, err)
+				}
+				if request.method == "history.diff" {
+					var got struct {
+						Patch        []json.RawMessage
+						ChangedPaths []string
+					}
+					if err := json.Unmarshal(reply.JSON, &got); err != nil || got.Patch == nil || len(got.Patch) != 0 || got.ChangedPaths == nil || len(got.ChangedPaths) != 0 {
+						t.Fatalf("unchanged retained version: %s, %v", reply.JSON, err)
+					}
+				} else if !bytes.Contains(reply.JSON, []byte(deleted.Value())) {
+					t.Fatalf("%s returned wrong retained owner: %s", request.method, reply.JSON)
+				}
+			}
+		}
 		if limited {
 			for _, request := range []struct {
 				method string
