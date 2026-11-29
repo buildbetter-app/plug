@@ -78,6 +78,9 @@ func (p *Provider) ReadCycleSnapshot(ctx context.Context, by model.PrincipalRef,
 	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema || namespace.Key != p.source.Provider.Namespace) {
 		return CycleSnapshot{}, driver.ErrCheckpointConflict
 	}
+	if err := validateCheckpointEdges(ctx, value.Items, p.edgeValidator()); err != nil {
+		return CycleSnapshot{}, err
+	}
 	result, err := p.cycleGraph(ctx, value, by, meta)
 	if err != nil {
 		return CycleSnapshot{}, err

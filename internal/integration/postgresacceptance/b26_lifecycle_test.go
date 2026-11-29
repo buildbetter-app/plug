@@ -409,6 +409,9 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 	t.Run("WaitsForWorkflowChildGates", func(t *testing.T) { b26WaitsForWorkflow(t, h) })
 	t.Run("PromotionDoesNotPersistDerivedBlockers", func(t *testing.T) { b26PromotionBlockers(t, h) })
 	t.Run("ExplicitBlockerFlagMoves", func(t *testing.T) { b26ExplicitBlocker(t, h) })
+	t.Run("AmbiguousWorkflowPropertiesRefuseBeforePromotion", func(t *testing.T) {
+		b26AmbiguousWorkflowProperties(t, h, db, engine)
+	})
 	ctx := context.Background()
 	target := h.create(t, "b26 target")
 	blocker := h.create(t, "b26 durable blocker")
@@ -554,6 +557,79 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 		t.Fatal("completion did not delete mixed-plane blocker")
 	}
 	t.Log("real authenticated HTTP, explicit inclusion, both blocker directions, comments/labels, no core shadow versions/leases, atomic SQL auxiliary rollback, promotion/demotion and replay")
+}
+
+func b26AmbiguousWorkflowProperties(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
+	t.Helper()
+	ctx := context.Background()
+	peer := ref(h.create(t, "edge identity peer"))
+	target := ref(h.create(t, "edge identity promotion"))
+	first := workflowplugin.RelationSpec{To: peer, Kind: "blocks", Properties: model.LinkProperties{"weight": json.RawMessage("1")}}
+	second := workflowplugin.RelationSpec{To: peer, Kind: "blocks", Properties: model.LinkProperties{"weight": json.RawMessage("2")}}
+	duplicates := []workflowplugin.RelationSpec{first, second}
+	check := workflowplugin.ChecklistItem{Label: "move", Title: "move", Type: "issue", Links: duplicates}
+	invoke := map[string]any{"mode": "ephemeral", "template": "identities", "project": project, "checklist": []workflowplugin.ChecklistItem{check}}
+	b26SQLRefusal(t, h, db, engine, "x.workflow.invoke", invoke, "two-edge-images", "invalid_params")
+	check.Links = []workflowplugin.RelationSpec{first}
+	invoke["checklist"] = []workflowplugin.ChecklistItem{check}
+	run := decode[workflowplugin.InvokeResult](t, b26OK(t, h.call(t, "x.workflow.invoke", invoke, "two-edge-images")))
+	id := run.Items[0].ID
+	update := map[string]any{"id": ref(id), "fields": map[string]any{"title": "must roll back", "links": duplicates}}
+	b26SQLRefusal(t, h, db, engine, "bead.update", update, "replace-with-two-edges", "invalid_params")
+
+	// Reproduce a checkpoint written by the old implementation. Replace
+	// only the active item, leaving the original receipts and audit intact.
+	checkpoints := h.store.(driver.PersistentCheckpointStore)
+	durable := pluginhost.NewDurableState(checkpoints, h.lease, "workflow", "default")
+	var logical json.RawMessage
+	found, revision, err := durable.Read(ctx, "workflow/state", &logical)
+	if err != nil || !found {
+		t.Fatalf("read workflow checkpoint: found=%v err=%v", found, err)
+	}
+	original := workflowCheckpoint(t, checkpoints).Items[id]
+	if len(original) == 0 || bytes.Count(logical, original) != 1 {
+		t.Fatal("expected exactly one active item image in checkpoint")
+	}
+	item := decode[map[string]json.RawMessage](t, original)
+	links := decode[[]workflowplugin.RelationView](t, item["links"])
+	if len(links) != 1 || links[0].From != id {
+		t.Fatalf("unexpected original edges: %+v", links)
+	}
+	conflict := links[0]
+	conflict.Properties = second.Properties
+	item["links"], err = json.Marshal(append(links, conflict))
+	if err != nil {
+		t.Fatal(err)
+	}
+	damagedItem, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := json.RawMessage(bytes.Replace(logical, original, damagedItem, 1))
+	revision, err = durable.Put(ctx, "workflow/state", damaged, revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	promote := map[string]any{"item": ref(id), "target": target}
+	b26SQLRefusal(t, h, db, engine, "bead.get", map[string]any{"id": ref(id)}, "", "invalid_params")
+	b26SQLRefusal(t, h, db, engine, "x.workflow.run.promote", promote, "move-edge-identity", "invalid_params")
+	if _, err := durable.Put(ctx, "workflow/state", logical, revision); err != nil {
+		t.Fatal(err)
+	}
+	result := decode[workflowplugin.PromoteResult](t, b26OK(t, h.call(t, "x.workflow.run.promote", promote, "move-edge-identity")))
+	if len(result.Relations) != 1 || result.Relations[0].From != target.ID || result.Relations[0].To.ID != peer.ID || string(result.Relations[0].Properties["weight"]) != "1" {
+		t.Fatalf("restored single edge did not promote intact: %+v", result.Relations)
+	}
+	r := reader(t, h.store)
+	defer r.Close()
+	rows, err := r.Get(ctx, []model.Ref{target})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("read promoted record: rows=%d err=%v", len(rows), err)
+	}
+	doc, err := pipeline.DecodeDocument(rows[0].Body)
+	if err != nil || len(doc.Links) != 1 || doc.Links[0].To.ID != peer.ID || string(doc.Links[0].Properties["weight"]) != "1" {
+		t.Fatalf("promoted storage differs from returned relation: %+v %v", doc.Links, err)
+	}
 }
 
 // This is a real native host registration and callback boundary. It is not

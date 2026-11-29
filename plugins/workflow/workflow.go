@@ -281,10 +281,8 @@ func ValidateInvokeRequest(req InvokeRequest) error {
 		if input.Parent != nil && (!input.Parent.IsID() || input.Parent.Branch.String() != "0" || input.Parent.ID == "") {
 			return fail("invalid_params", "workflow parent must be a branch-zero ID reference")
 		}
-		for _, link := range input.Links {
-			if err := validateRelation(link); err != nil {
-				return err
-			}
+		if err := validateRelationSpecs(input.Links); err != nil {
+			return err
 		}
 		seen[input.Label] = true
 	}
@@ -295,6 +293,33 @@ func validateLabels(labels []string) error {
 	for _, label := range labels {
 		if !utf8.ValidString(label) || utf8.RuneCountInString(label) > 255 {
 			return fail("invalid_params", "a label must contain at most 255 Unicode scalars")
+		}
+	}
+	return nil
+}
+
+// Historical checkpoints can contain parallel property-free dependency facts
+// for cycle diagnostics. Once either image carries properties the endpoint
+// pair must identify exactly one edge, as it does in the ordinary writer.
+type relationPeers map[string]bool
+
+func (peers relationPeers) add(peer string, properties model.LinkProperties) error {
+	hasProperties := len(properties) != 0
+	if previous, seen := peers[peer]; seen && (previous || hasProperties) {
+		return fail("invalid_params", "workflow link properties require a unique endpoint pair")
+	}
+	peers[peer] = hasProperties
+	return nil
+}
+
+func validateRelationSpecs(links []RelationSpec) error {
+	peers := relationPeers{}
+	for _, link := range links {
+		if err := validateRelation(link); err != nil {
+			return err
+		}
+		if err := peers.add(link.To.ID, link.Properties); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -366,12 +391,7 @@ func relationSpecValues(value any) ([]RelationSpec, error) {
 		return nil, nil
 	}
 	if values, ok := value.([]RelationSpec); ok {
-		for _, relation := range values {
-			if err := validateRelation(relation); err != nil {
-				return nil, err
-			}
-		}
-		return values, nil
+		return values, validateRelationSpecs(values)
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
@@ -381,12 +401,7 @@ func relationSpecValues(value any) ([]RelationSpec, error) {
 	if err := json.Unmarshal(data, &values); err != nil {
 		return nil, fail("invalid_params", "workflow links must be an array of typed relations")
 	}
-	for _, relation := range values {
-		if err := validateRelation(relation); err != nil {
-			return nil, err
-		}
-	}
-	return values, nil
+	return values, validateRelationSpecs(values)
 }
 
 func relationKey(link relationState) string {
@@ -468,6 +483,9 @@ func (item *itemState) UnmarshalJSON(data []byte) error {
 	type wire itemState
 	var value wire
 	if err := decodeWorkflowJSON(data, &value); err != nil {
+		return err
+	}
+	if err := itemState(value).validateRelationIdentities(); err != nil {
 		return err
 	}
 	*item = itemState(value)
@@ -591,6 +609,31 @@ type itemState struct {
 	Generation   uint64          `json:"generation"`
 	Claim        *claimState     `json:"claim,omitempty"`
 	Comments     []commentState  `json:"comments,omitempty"`
+}
+
+// Inbound is the reverse index of another item's outbound edge. Check the
+// two directions separately and leave the canonical Parent representation
+// outside these auxiliary relation lists.
+func (item itemState) validateRelationIdentities() error {
+	for index, links := range [][]relationState{item.Links, item.Inbound} {
+		if !slices.ContainsFunc(links, func(link relationState) bool { return len(link.Properties) > 0 }) {
+			continue
+		}
+		peers := relationPeers{}
+		for _, link := range links {
+			owner, peer := link.From, link.To.ID
+			if index == 1 {
+				owner, peer = peer, owner
+			}
+			if owner != item.ID || owner == peer {
+				return fail("invalid_params", "workflow link is indexed on an inconsistent endpoint")
+			}
+			if err := peers.add(peer, link.Properties); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type relationState struct {
@@ -728,6 +771,9 @@ func (p *Provider) edgeValidator() EdgeValidator {
 }
 
 func (p *Provider) validateItemEdges(item itemState) error {
+	if err := item.validateRelationIdentities(); err != nil {
+		return err
+	}
 	if validate := p.edgeValidator(); validate != nil {
 		return validateItemEdges(item, validate)
 	}
@@ -827,18 +873,49 @@ func (p *Provider) readCheckedState(ctx context.Context, validate EdgeValidator)
 // The state decoder has already materialized active items. Walk only their
 // relation maps, without re-decoding source records, origins, or receipts.
 func validateCheckpointEdges(ctx context.Context, items map[string]itemState, validate EdgeValidator) error {
-	if validate == nil {
-		return nil
-	}
-	for _, item := range items {
+	type endpoints struct{ from, to string }
+	// Only property-bearing edges between workflow items require a second
+	// checkpoint image. Match their two representations without serializing
+	// or indexing the historical property-free graph.
+	var mirrors map[endpoints]relationState
+	for id, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := validateItemEdges(item, validate); err != nil {
-			// The reader may have access to only one project. Keep offending
-			// relation names and identities out of a cross-project refusal.
-			return fail("invalid_params", "workflow checkpoint relation violates its ontology")
+		if validate != nil {
+			if err := validateItemEdges(item, validate); err != nil {
+				// Keep cross-project identities and schema names out of refusals.
+				return fail("invalid_params", "workflow checkpoint relation violates its ontology")
+			}
 		}
+		for _, links := range [][]relationState{item.Links, item.Inbound} {
+			for _, link := range links {
+				if len(link.Properties) == 0 {
+					continue
+				}
+				if id != item.ID {
+					return fail("invalid_params", "workflow link is indexed on an inconsistent endpoint")
+				}
+				if !strings.HasPrefix(link.From, ItemPrefix) || !workflowTarget(link.To) {
+					continue
+				}
+				key := endpoints{link.From, link.To.ID}
+				if previous, found := mirrors[key]; found {
+					if relationKey(previous) != relationKey(link) {
+						return fail("invalid_params", "workflow link mirrors disagree")
+					}
+					delete(mirrors, key)
+				} else {
+					if mirrors == nil {
+						mirrors = make(map[endpoints]relationState)
+					}
+					mirrors[key] = link
+				}
+			}
+		}
+	}
+	if len(mirrors) != 0 {
+		return fail("invalid_params", "workflow link has no matching mirror")
 	}
 	return nil
 }
@@ -1727,7 +1804,7 @@ func metadataValue(value any) (map[string]any, error) {
 	return metadata, nil
 }
 
-func parseUpdateFields(item itemState, fields map[string]any) (itemState, error) {
+func parseUpdateFields(item itemState, fields map[string]any, links []RelationSpec) (itemState, error) {
 	if fields == nil {
 		return itemState{}, fail("invalid_params", "update requires fields")
 	}
@@ -1781,12 +1858,8 @@ func parseUpdateFields(item itemState, fields map[string]any) (itemState, error)
 			}
 			next.Parent = cloneRef(&parent)
 		case "links":
-			relations, err := relationSpecValues(value)
-			if err != nil {
-				return itemState{}, err
-			}
-			next.Links = make([]relationState, 0, len(relations))
-			for _, relation := range relations {
+			next.Links = make([]relationState, 0, len(links))
+			for _, relation := range links {
 				next.Links = append(next.Links, relationSpecState(item.ID, relation))
 			}
 		default:
@@ -1866,6 +1939,9 @@ func (p *Provider) applyAuxiliary(value *persisted, old, next itemState) error {
 		if !hasRelation(target.Inbound, relation) {
 			target.Inbound = append(target.Inbound, cloneRelation(relation))
 			target.Inbound = dedupeRelations(target.Inbound)
+			if err := target.validateRelationIdentities(); err != nil {
+				return err
+			}
 			value.Items[target.ID] = target
 		}
 	}
@@ -1883,6 +1959,11 @@ func (p *Provider) Update(ctx context.Context, by model.PrincipalRef, id model.R
 	}
 	if meta.Method == "" {
 		meta.Method = "bead.update"
+	}
+	// Refuse an ambiguous replacement before loading can collect receipts.
+	links, err := relationSpecValues(fields["links"])
+	if err != nil {
+		return model.Commit{}, err
 	}
 	value, revision, err := p.load(ctx)
 	if err != nil {
@@ -1905,7 +1986,7 @@ func (p *Provider) Update(ctx context.Context, by model.PrincipalRef, id model.R
 	if err := p.authorized(item, by, meta); err != nil {
 		return model.Commit{}, err
 	}
-	next, err := parseUpdateFields(item, fields)
+	next, err := parseUpdateFields(item, fields, links)
 	if err != nil {
 		return model.Commit{}, err
 	}
@@ -2159,11 +2240,17 @@ func (p *Provider) Promote(ctx context.Context, by model.PrincipalRef, req Promo
 	}
 	result := PromoteResult{Source: req.Item, Target: req.Target, ChildCount: item.ChildCounter, Generation: model.Natural64(item.Generation)}
 	for _, relation := range item.Links {
+		if relation.To.ID == req.Target.ID && len(relation.Properties) != 0 {
+			return PromoteResult{}, fail("write_conflict", "promotion would create a property-bearing self-link")
+		}
 		moved := cloneRelation(relation)
 		moved.From = req.Target.ID
 		result.Relations = append(result.Relations, relationView(moved))
 	}
 	for _, relation := range item.Inbound {
+		if relation.From == req.Target.ID && len(relation.Properties) != 0 {
+			return PromoteResult{}, fail("write_conflict", "promotion would create a property-bearing self-link")
+		}
 		moved := cloneRelation(relation)
 		moved.To = req.Target
 		result.Relations = append(result.Relations, relationView(moved))
@@ -2203,6 +2290,11 @@ func (p *Provider) Promote(ctx context.Context, by model.PrincipalRef, req Promo
 			other.Inbound = append(other.Inbound, relation)
 		}
 		if changed {
+			// Replacing the workflow ID with an existing ordinary ID can make
+			// two previously distinct mixed edges occupy one endpoint pair.
+			if err := other.validateRelationIdentities(); err != nil {
+				return PromoteResult{}, fail("write_conflict", "promotion would collide with an existing workflow relation")
+			}
 			other.Generation++
 			value.Items[id] = other
 		}
@@ -2258,10 +2350,8 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	if err := validateLabels(req.Labels); err != nil {
 		return DemoteResult{}, err
 	}
-	for _, relation := range req.Links {
-		if err := validateRelation(relation); err != nil {
-			return DemoteResult{}, err
-		}
+	if err := validateRelationSpecs(req.Links); err != nil {
+		return DemoteResult{}, err
 	}
 	for _, relation := range req.Inbound {
 		if err := validateRef(model.RefByID(relation.From, model.Natural64(0))); err != nil {

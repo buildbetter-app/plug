@@ -1573,3 +1573,105 @@ func TestWorkflowCheckpointRejectsAmbiguousPropertyContainers(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointRejectsPropertyBearingParallelRelations(t *testing.T) {
+	plain := `{"from":"a","to":{"id":"b"},"kind":"relates-to"}`
+	weighted := `{"from":"a","to":{"id":"b"},"kind":"blocks","properties":{"weight":1}}`
+	other := `{"from":"a","to":{"id":"b"},"kind":"blocks","properties":{"weight":2}}`
+	for _, direction := range []string{"links", "inbound"} {
+		for _, tc := range []struct {
+			name, edges string
+			valid       bool
+		}{
+			{"different_properties", weighted + "," + other, false},
+			{"identical_properties", weighted + "," + weighted, false},
+			{"plain_before_properties", plain + "," + weighted, false},
+			{"properties_before_plain", weighted + "," + plain, false},
+			{"historical_diagnostic_facts", plain + `,{"from":"a","to":{"id":"b"},"kind":"blocks"}`, true},
+		} {
+			t.Run(direction+"/"+tc.name, func(t *testing.T) {
+				checkWorkflowCheckpointLink(t, direction, tc.edges, tc.valid)
+			})
+		}
+	}
+}
+
+func TestCheckpointRequiresMatchingWorkflowPropertyMirrors(t *testing.T) {
+	from, to := ItemPrefix+"from", ItemPrefix+"to"
+	out := relationState{From: from, To: model.Ref{ID: to}, Kind: "blocks", Properties: model.LinkProperties{"weight": json.RawMessage("1")}}
+	for _, tc := range []struct {
+		name  string
+		in    []relationState
+		valid bool
+	}{
+		{"matching", []relationState{out}, true},
+		{"missing", nil, false},
+		{"plain", []relationState{{From: from, To: out.To, Kind: out.Kind}}, false},
+		{"different", []relationState{{From: from, To: out.To, Kind: out.Kind, Properties: model.LinkProperties{"weight": json.RawMessage("2")}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			image, err := json.Marshal(persisted{Items: map[string]itemState{
+				from: {ID: from, Links: []relationState{out}},
+				to:   {ID: to, Inbound: tc.in},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := &testDurableState{value: image, rev: 3}
+			provider, err := New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = provider.readState(context.Background())
+			if (err == nil) != tc.valid || state.rev != 3 || !bytes.Equal(state.value, image) {
+				t.Fatalf("checkpoint mirrors valid=%t: err=%v revision=%d", tc.valid, err, state.rev)
+			}
+		})
+	}
+}
+
+func TestPromotionRefusesCollidingMixedWorkflowPropertyEdges(t *testing.T) {
+	for _, direction := range []string{"outbound", "inbound"} {
+		t.Run(direction, func(t *testing.T) {
+			ctx := context.Background()
+			state := &testDurableState{}
+			p, err := New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+			meta := func(method, key string) model.WriteMeta {
+				return model.WriteMeta{Method: method, Project: "p", AgentLabel: "owner", IdempotencyKey: key}
+			}
+			run, err := p.Invoke(ctx, by, InvokeRequest{Template: "identity", Project: "p", Mode: "ephemeral", Checklist: []ChecklistItem{
+				{Label: "moving", Title: "moving"}, {Label: "keeper", Title: "keeper"},
+			}}, meta("x.workflow.invoke", "invoke"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			moving, keeper, target := model.Ref{ID: run.Items[0].ID}, model.Ref{ID: run.Items[1].ID}, model.Ref{ID: "ordinary-target"}
+			for _, edge := range []struct {
+				endpoint model.Ref
+				weight   string
+			}{{moving, "1"}, {target, "2"}} {
+				from, to := keeper, edge.endpoint
+				if direction == "inbound" {
+					from, to = edge.endpoint, keeper
+				}
+				link := LinkRequest{From: from, To: to, Kind: "blocks", Properties: model.LinkProperties{"weight": json.RawMessage(edge.weight)}}
+				if _, err := p.Link(ctx, by, link, meta("bead.link", edge.weight)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, revision := bytes.Clone(state.value), state.rev
+			_, err = p.PromoteAtomic(ctx, by, PromoteRequest{Item: moving, Target: target}, meta("x.workflow.run.promote", "promote"), func(ItemView, PromoteResult, PreparedState) error {
+				t.Fatal("ambiguous move reached its durable publisher")
+				return nil
+			})
+			var typed *model.Error
+			if !errors.As(err, &typed) || typed.Data.Code != "write_conflict" || revision != state.rev || !bytes.Equal(before, state.value) {
+				t.Fatalf("ambiguous promotion err=%v revision=%d", err, state.rev)
+			}
+		})
+	}
+}
