@@ -604,7 +604,7 @@ func TestCorruptNodeIdentityRefusedOnStoredReadAndNativeImport(t *testing.T) {
 	}
 	for _, member := range []string{
 		`"name":null`, `"name":""`, `"name":"   "`, `"slug":null`,
-		`"name":"node","Slug":null`, `"name":"node","slug":"upperCase"`,
+		`"name":"node","Slug":null`, `"name":"node","slug":"upperCase"`, `"name":"node","slug":"node-1"`,
 		`"name":"node","slug":"valid","slug":null`, `"name":"node","Name":"other"`,
 		`"name":"node","retained":{},"archived":"invalid"`,
 	} {

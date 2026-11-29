@@ -65,6 +65,9 @@ func (d *Document) ReadNodeCore(raw []byte) error {
 		return fmt.Errorf("missing node name")
 	}
 	if d.Slug != nil {
+		if *d.Slug == d.ID {
+			return fmt.Errorf("node slug collides with its immutable ID")
+		}
 		if err := model.ValidateSlug(*d.Slug); err != nil {
 			return err
 		}
