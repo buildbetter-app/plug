@@ -77,6 +77,11 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		}
 		return PlanResult{}, failure("invalid_params", "candidate ontology does not compile")
 	}
+	if catalog.members != nil {
+		if err := compiled.ValidateTitleAliases(); err != nil {
+			return PlanResult{}, failure("invalid_params", err.Error())
+		}
+	}
 	if err := validateKeyContinuity(current.document, current.compiled, candidate, compiled, s.cfg.Coverage != nil); err != nil {
 		return PlanResult{}, err
 	}
@@ -411,7 +416,7 @@ func (s *Service) checkExpect(ctx context.Context, by model.PrincipalRef, r driv
 		if rows[0].Kind != "bead" || condition.Field == "" || condition.Hash == "" {
 			return failure("invalid_params", "field CAS is supported only for bead fields; use revision CAS for protected sources")
 		}
-		hash, err := pipeline.FieldHash(doc.Fields[strings.TrimPrefix(condition.Field, "fields.")])
+		hash, err := pipeline.FieldHash(doc.FieldValue(strings.TrimPrefix(condition.Field, "fields.")))
 		if err != nil {
 			return err
 		}

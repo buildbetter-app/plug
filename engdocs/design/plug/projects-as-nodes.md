@@ -143,8 +143,12 @@ field defaults.
 `title` is a compatibility alias for `name`. Beads-imported types may retain a
 read projection of `title`, but a create or update that supplies both `name`
 and `title` must resolve to the same value. New writes store `name` as the one
-authority. A migration may add the alias to old projections without changing
-historical bytes.
+authority. At cutover and on subsequent ontology edits, any declared `title`
+must be a string in the base and each effective overlay. Its existing ownership
+and validation rules apply to either spelling. On migrated nodes a
+`fields.title` precondition hashes the core name at the point the precondition
+observes. Historical diffs report the stored path, `/fields/title` on legacy
+images and `/name` on migrated ones.
 
 The core portion of a node image is shaped like this. `fields` contains only
 the compiled per-type fields.

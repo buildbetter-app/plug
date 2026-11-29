@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,95 @@ func fixture(t *testing.T) (Input, Config, ontology.Snapshot) {
 		}, ReservedKeys: []string{"retired-slug"}}
 	cfg := Config{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "migration"}, TargetOntologyBody: raw(t, src), TargetType: "team", Relation: "owner", EdgeKind: "assignment", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]Target{"New": {ID: "team-1"}, "Old": {ID: "team-2"}}}
 	return in, cfg, snap
+}
+
+func TestIdentityCertificationValidatesTitleDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, project string
+		field         ontology.Field
+		wantError     string
+	}{
+		{"incompatible base", "", ontology.Field{Type: "integer"}, "base.types.spare.fields.title"},
+		{"incompatible overlay", "Unused", ontology.Field{Type: "integer"}, "projects.Unused.types.spare.fields.title"},
+		{"owned string", "Unused", ontology.Field{Type: "string", Owner: "editor"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, cfg, _ := fixture(t)
+			src, err := ontology.DecodeSource(cfg.TargetOntologyBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spare := ontology.Type{Name: "Spare", Workflow: "issue", Fields: map[string]ontology.Field{"title": tc.field}}
+			if tc.project == "" {
+				src.Base.Types["spare"] = spare
+			} else {
+				src.Overlays = map[string]ontology.Document{tc.project: {Types: map[string]ontology.Type{"spare": spare}}}
+			}
+			src.Plugins = ontology.PluginCatalog{"editor": true}
+			snap, problems := src.Candidate(*src.MigrationRevision)
+			if len(problems) != 0 {
+				t.Fatalf("field-contract compilation: %v", problems)
+			}
+			cfg.TargetOntologyBody = raw(t, src)
+			in.Pins.OntologyDigest = snap.Digest()
+			_, err = Build(in, cfg, snap)
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("identity certification accepted an incompatible alias or refused another field: %v", err)
+			}
+		})
+	}
+	legacy := ontology.DefaultDocument()
+	legacy.Types["spare"] = ontology.Type{Name: "Spare", Workflow: "issue", Fields: map[string]ontology.Field{"title": {Type: "integer"}}}
+	if _, problems := (ontology.Source{Base: legacy}).Compile(model.Natural64(1)); len(problems) != 0 {
+		t.Fatalf("historical title declaration: %v", problems)
+	}
+}
+
+func TestMigratedScopeStoresOneNameWithDeclaredTitle(t *testing.T) {
+	for _, field := range []ontology.Field{{Type: "string", Required: true}, {Type: "string", Default: "Different"}} {
+		in, cfg, _ := fixture(t)
+		src, err := ontology.DecodeSource(cfg.TargetOntologyBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		team := src.Base.Types["team"]
+		team.Fields = map[string]ontology.Field{"title": field}
+		src.Base.Types["team"] = team
+		snap, problems := src.Candidate(*src.MigrationRevision)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		cfg.TargetOntologyBody = raw(t, src)
+		in.Pins.OntologyDigest = snap.Digest()
+		plan, err := Build(in, cfg, snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found bool
+		for _, change := range plan.Changes {
+			if change.ID != "team-1" {
+				continue
+			}
+			found = true
+			var body struct {
+				Name   string
+				Fields map[string]json.RawMessage
+			}
+			if err := json.Unmarshal(change.After, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Name != "New" || body.Fields["title"] != nil {
+				t.Fatalf("migrated target: %s", change.After)
+			}
+		}
+		if !found {
+			t.Fatal("missing migrated target")
+		}
+	}
 }
 
 func TestPinnedFloorAndMigrationBoundary(t *testing.T) {

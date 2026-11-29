@@ -91,6 +91,9 @@ func NewCoverageBuilder(store driver.Store, admission SourceAdmission) pipeline.
 		}
 		var sources, targets, sealed map[string]string
 		if len(marker) != 0 {
+			if err := snap.ValidateTitleAliases(); err != nil {
+				return nil, failure("invalid_params", err.Error())
+			}
 			old, err := ontology.DecodeSource(req.Source.Before)
 			if err != nil {
 				return nil, err

@@ -1676,7 +1676,7 @@ func expectationHash(doc Document, selector string, refusing ...model.Ref) (stri
 		return hex.EncodeToString(digest[:]), nil
 	}
 	name := strings.TrimPrefix(selector, "fields.")
-	return FieldHash(doc.Fields[name])
+	return FieldHash(doc.FieldValue(name))
 }
 
 // canonicalMetadataJSON is local to metadata expectations. Object keys are

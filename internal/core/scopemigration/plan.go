@@ -31,6 +31,9 @@ func checkSource(input Input, cfg Config, snap ontology.Snapshot) (ontology.Sour
 	if len(problems) > 0 || compiled.Digest() != input.Pins.OntologyDigest || snap.Digest() != compiled.Digest() {
 		return ontology.Source{}, fmt.Errorf("target ontology digest does not match the pinned compiled declarations")
 	}
+	if err := compiled.ValidateTitleAliases(); err != nil {
+		return ontology.Source{}, err
+	}
 	return candidate, nil
 }
 
@@ -213,6 +216,15 @@ func (b *builder) addTarget(name string, target Target) error {
 			return err
 		}
 	}
+	if alias, supplied := fields["title"]; supplied {
+		if value, ok := alias.(string); !ok || value != name {
+			return fmt.Errorf("target %q: title must match the core name", name)
+		}
+		delete(fields, "title")
+	}
+	if e.DeclaresField(b.cfg.TargetType, "title") {
+		fields["title"] = name
+	}
 	state, invalid := ontology.Defaults(e, ontology.BeadState{ID: target.ID, Type: b.cfg.TargetType, Status: target.Status, Fields: fields})
 	if len(invalid) != 0 {
 		return fmt.Errorf("invalid target %q: %s", name, invalid[0].Message)
@@ -226,6 +238,7 @@ func (b *builder) addTarget(name string, target Target) error {
 	ref := NodeRef{state.Type, target.ID}
 	b.targets[name] = ref
 	b.plan.Mapping = append(b.plan.Mapping, Binding{name, ref})
+	delete(state.Fields, "title")
 	body := map[string]any{"id": target.ID, "type": state.Type, "status": state.Status, "name": name, "fields": state.Fields, "slug": nil, "revision": b.plan.Revision, "createdAt": b.cfg.Time, "updatedAt": b.cfg.Time, "createdBy": b.cfg.Principal}
 	if target.Slug != "" {
 		body["slug"] = target.Slug

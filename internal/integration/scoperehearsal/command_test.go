@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -57,7 +58,7 @@ func openSQLite(t *testing.T, path string) driver.Store {
 	return s
 }
 
-func migratedShadow(t *testing.T, maxMemberships int, transitions ...ontology.Rule) (string, report, ontology.Document) {
+func migratedShadow(t *testing.T, maxMemberships int, configure ...func(*ontology.Source)) (string, report, ontology.Document) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -123,14 +124,18 @@ func migratedShadow(t *testing.T, maxMemberships int, transitions ...ontology.Ru
 
 	base = ontology.DefaultDocument()
 	workflow := base.Workflows["issue"]
-	workflow.Transitions = transitions
+	workflow.Transitions = nil
 	base.Workflows["issue"] = workflow
 	base.Types["team"] = ontology.Type{Name: "Team", Workflow: "issue"}
 	base.ScopeTypes = map[string]ontology.ScopeType{"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
 	base.EdgeKinds = map[string]ontology.EdgeKind{"attachment": {Properties: map[string]ontology.Field{"primary": {Type: "boolean", Required: true}}}}
 	one := 1
 	base.ScopeRelations = map[string]ontology.ScopeRelation{"assigned": {SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"group"}, EdgeKind: "attachment", Directed: true, Membership: ontology.ScopeMembership{Active: ontology.ScopeCardinality{Min: 1, Max: &maxMemberships}, Predicates: []ontology.ScopePredicate{{Property: "primary", Equals: true, Min: 1, Max: &one}}, Overlay: ontology.ScopeOverlay{Mode: "from_predicate", Property: "primary", Equals: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "current-owner", Key: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.primary": true}, Include: []string{"target_ref"}}}}}
-	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, ontology.Source{Base: base}), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
+	candidate := ontology.Source{Base: base}
+	for _, configureSource := range configure {
+		configureSource(&candidate)
+	}
+	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, candidate), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
 	specPath := filepath.Join(dir, "spec.json")
 	if err := os.WriteFile(specPath, testJSON(t, spec), 0600); err != nil {
 		t.Fatal(err)
@@ -160,7 +165,7 @@ func migratedShadow(t *testing.T, maxMemberships int, transitions ...ontology.Ru
 	if !bytes.Equal(atRecord(shadow, commit.Revision), legacy) {
 		t.Fatal("migration changed the historical pipeline label image")
 	}
-	return shadowPath, verified, base
+	return shadowPath, verified, candidate.Base
 }
 
 func TestShadowCommandPreservesOriginalAndReopensCertifiedMigration(t *testing.T) {
@@ -253,6 +258,27 @@ func TestPublicPlanApplyOnMigratedScopeMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	invalid := ontology.Document{Types: map[string]ontology.Type{"unused": {Name: "Unused", Workflow: "issue", Fields: map[string]ontology.Field{"title": {Type: "integer"}}}}}
+	checkAliasRefusal := func(err error) {
+		t.Helper()
+		var refusal *model.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != "invalid_params" || !strings.Contains(refusal.Data.Hint, "projects.Current.types.unused.fields.title") {
+			t.Fatalf("incompatible overlay title: %v", err)
+		}
+	}
+	_, err = edit.Plan(ctx, by, ontologyops.PlanRequest{Project: "Current", Document: testJSON(t, invalid)})
+	checkAliasRefusal(err)
+	// Exercise the Writer's coverage recheck independently of the plan API.
+	installed := read(model.Ref{ID: "ontology/test"})
+	forged, err := ontology.DecodeSource(installed.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged.Overlays = map[string]ontology.Document{"Current": invalid}
+	_, err = build(ctx, pipeline.ProtectedApplyRequest{BaseRevision: installed.Revision, Source: pipeline.ProtectedRecordChange{
+		Ref: installed.Ref, Kind: installed.Kind, FromRevision: installed.Revision, Before: installed.Body, After: testJSON(t, forged),
+	}})
+	checkAliasRefusal(err)
 	issue := base.Types["issue"]
 	issue.Fields["reviewed"] = ontology.Field{Type: "boolean", Default: true}
 	// Only the selected overlay supplies this field. Planning against the
@@ -262,7 +288,11 @@ func TestPublicPlanApplyOnMigratedScopeMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expect := []model.Precondition{{Ref: task, Field: "status", Hash: hash}}
+	nameHash, err := pipeline.FieldHash("Current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect := []model.Precondition{model.PreconditionByHash(task, "status", hash), model.PreconditionByHash(scope, "fields.title", nameHash)}
 	plan, err := edit.Plan(ctx, by, ontologyops.PlanRequest{Project: "Current", Document: testJSON(t, doc), Expect: expect})
 	if err != nil || !plan.Changes.Ready {
 		t.Fatalf("plan %+v, %v", plan, err)
@@ -512,21 +542,15 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 	}
 }
 
-func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
-	ctx := context.Background()
-	path, report, _ := migratedShadow(t, 1, ontology.Rule{From: []string{"todo"}, To: "in_progress"})
-	store := openSQLite(t, path)
-	defer store.Close()
-	lease, err := store.Lease(ctx, "identity-check", driver.LeaseTTL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release(ctx)
+func identityOntology(t *testing.T, store driver.Store) *service.Ontology {
+	t.Helper()
+	ctx := t.Context()
 	ref := model.RefByID("ontology/test", "0")
 	r, err := service.ReadAsOf(ctx, store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer r.Close()
 	rows, err := r.Get(ctx, []model.Ref{ref})
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("protected source: %v", err)
@@ -536,12 +560,160 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap, problems := service.CompileStoredOntology(ctx, r, rows[0], source)
-	r.Close()
 	if len(problems) != 0 {
 		t.Fatal(problems)
 	}
 	runtime := service.NewOntology(nil)
 	runtime.Refresh(snap)
+	return runtime
+}
+
+type titleEditor struct{}
+
+func (titleEditor) Mutate(_ context.Context, p port.ProposedChange, _ port.SnapshotReader) ([]port.Patch, error) {
+	return []port.Patch{{Resource: p.Changes[0].Resource, Paths: map[string]json.RawMessage{"fields.title": json.RawMessage(`"Editor rename"`)}}}, nil
+}
+
+func TestMarkedTitleCASUsesCommittedAndOrderedCoreName(t *testing.T) {
+	ctx := t.Context()
+	path, _, base := migratedShadow(t, 1, func(source *ontology.Source) {
+		team := source.Base.Types["team"]
+		team.Fields = map[string]ontology.Field{"title": {Type: "string", Owner: "editor"}}
+		source.Base.Types["team"] = team
+		source.Base.Types["studio"] = ontology.Type{Name: "Studio", Workflow: "issue", Fields: map[string]ontology.Field{"title": {Type: "string", Default: "Other"}}}
+		source.Plugins = ontology.PluginCatalog{"editor": true}
+		w := source.Base.Workflows["issue"]
+		w.Transitions = []ontology.Rule{{To: w.Slots[ontology.Close]}}
+		source.Base.Workflows["issue"] = w
+	})
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "title-cas", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	runtime := identityOntology(t, store)
+	opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))
+	svc := service.New(store, lease, pipeline.New(store, lease, opts...), service.WithOntology(runtime))
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	counter := 0
+	meta := func() model.WriteMeta {
+		counter++
+		return model.WriteMeta{Project: "ignored", IdempotencyKey: fmt.Sprintf("%032x", counter)}
+	}
+	var refusal *model.Error
+	_, err = svc.Create(ctx, by, service.CreateRequest{Type: "team", Name: "Editor only"}, meta())
+	if !errors.As(err, &refusal) || refusal.Data.Code != "field_owned" {
+		t.Fatalf("name bypassed optional declared title ownership: %v", err)
+	}
+	minted, err := svc.Create(ctx, by, service.CreateRequest{Type: "studio", Name: "Initial"}, meta())
+	if err != nil || len(minted.Results) != 1 {
+		t.Fatalf("create: %+v %v", minted, err)
+	}
+	ref := minted.Results[0].Ref
+	expect := func(value any) []model.Precondition {
+		t.Helper()
+		hash, err := pipeline.FieldHash(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []model.Precondition{model.PreconditionByHash(ref, "fields.title", hash)}
+	}
+	verify := func(revision model.Revision, name, status string) {
+		t.Helper()
+		metadata, err := store.Meta(ctx)
+		if err != nil || metadata.Head != revision {
+			t.Fatalf("want head %s, got %s, %v", revision, metadata.Head, err)
+		}
+		version, err := svc.HistoryGet(ctx, by, service.HistoryVersionRequest{Ref: ref, AsOf: service.AsOf{Revision: revision}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields, ok := version.Body["fields"].(map[string]any)
+		_, duplicate := fields["title"]
+		if !ok || version.Body["name"] != name || version.Body["status"] != status || duplicate {
+			t.Fatalf("wrong stored title or status at %s: %+v", revision, version.Body)
+		}
+	}
+	checkRefusal := func(err error) {
+		t.Helper()
+		var refusal *model.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != "precondition_failed" {
+			t.Fatalf("want precondition_failed, got %v", err)
+		}
+	}
+	w := base.Workflows["issue"]
+	verify(minted.Revision, "Initial", w.Initial)
+	update := func(value any) (model.Commit, error) {
+		return svc.Update(ctx, by, service.UpdateRequest{ID: ref, Name: "Renamed", Expect: expect(value)}, meta())
+	}
+	for _, wrong := range []any{nil, "Stale"} {
+		_, err := update(wrong)
+		checkRefusal(err)
+		verify(minted.Revision, "Initial", w.Initial)
+	}
+	renamed, err := update("Initial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify(renamed.Revision, "Renamed", w.Initial)
+	diff, err := svc.HistoryDiff(ctx, by, service.HistoryDiffRequest{Ref: ref, FromRevision: minted.Revision, ToRevision: renamed.Revision})
+	if err != nil || !slices.Contains(diff.ChangedPaths, "/name") || slices.Contains(diff.ChangedPaths, "/fields/title") {
+		t.Fatalf("renamed node history: %+v %v", diff, err)
+	}
+	ordered := func(value any) (model.Commit, error) {
+		return svc.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{
+			{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref, Name: "Batch rename", Fields: map[string]any{}}},
+			{Kind: model.OpClose, Close: &model.CloseOp{Target: ref, Expect: expect(value)}},
+		}}, meta())
+	}
+	for _, wrong := range []any{nil, "Renamed"} {
+		_, err := ordered(wrong)
+		checkRefusal(err)
+		verify(renamed.Revision, "Renamed", w.Initial)
+	}
+	closed, err := ordered("Batch rename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify(closed.Revision, "Batch rename", w.Slots[ontology.Close])
+	owned := model.RefByID("scope-gone", "0")
+	for _, update := range []service.UpdateRequest{{ID: owned, Name: "Direct rename"}, {ID: owned, Fields: map[string]any{"title": "Direct rename"}}} {
+		_, err := svc.Update(ctx, by, update, meta())
+		if !errors.As(err, &refusal) || refusal.Data.Code != "field_owned" {
+			t.Fatalf("owned rename: %v", err)
+		}
+		verify(closed.Revision, "Batch rename", w.Slots[ontology.Close])
+	}
+	editor := pipeline.WithMutators(pipeline.MutatorBinding{ID: "editor", Owns: []string{"fields.title"}, Mutator: titleEditor{}})
+	editorService := service.New(store, lease, pipeline.New(store, lease, append(opts, editor)...), service.WithOntology(runtime))
+	edited, err := editorService.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{{Kind: model.OpClose, Close: &model.CloseOp{Target: owned}}}}, meta())
+	if err != nil {
+		t.Fatalf("owner editing through the title alias: %v", err)
+	}
+	history, err := svc.HistoryGet(ctx, by, service.HistoryVersionRequest{Ref: owned, AsOf: service.AsOf{Revision: edited.Revision}})
+	if err != nil || history.Body["name"] != "Editor rename" {
+		t.Fatalf("owned title history: %v, %v", history.Body, err)
+	}
+
+}
+
+func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
+	ctx := context.Background()
+	path, report, _ := migratedShadow(t, 1, func(source *ontology.Source) {
+		workflow := source.Base.Workflows["issue"]
+		workflow.Transitions = []ontology.Rule{{From: []string{"todo"}, To: "in_progress"}}
+		source.Base.Workflows["issue"] = workflow
+	})
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "identity-check", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	runtime := identityOntology(t, store)
 	opts := service.NodeIdentityOptions(store, nil)
 	writer := pipeline.New(store, lease, append(opts, pipeline.WithOntology(runtime))...)
 	authorized := true

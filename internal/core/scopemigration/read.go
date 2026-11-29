@@ -260,6 +260,9 @@ func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker
 	if len(problems) != 0 || snapshot.Digest() != seal.Pins.OntologyDigest || snapshot.MigrationRevision().String() != r.String() {
 		return Commitment{}, fmt.Errorf("archived ontology commitment mismatch")
 	}
+	if err := snapshot.ValidateTitleAliases(); err != nil {
+		return Commitment{}, err
+	}
 	return seal, nil
 }
 

@@ -122,6 +122,14 @@ func (d *Document) ReadNodeCore(raw []byte) error {
 	return nil
 }
 
+// FieldValue resolves public typed-field selectors against the decoded image.
+func (d Document) FieldValue(name string) any {
+	if d.Name != "" && name == "title" {
+		return d.Name
+	}
+	return d.Fields[name]
+}
+
 // CheckNodeRevision applies only to a persisted envelope. During preparation a
 // create can still be awaiting its initial status and commit revision.
 func (d Document) CheckNodeRevision(revision model.Revision) error {

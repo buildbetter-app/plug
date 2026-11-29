@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"reflect"
 	"sync"
 	"time"
@@ -532,6 +533,12 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 			before = &v
 		}
 		facts := ontology.GuardFacts{SetBy: change.SetBy, TargetStatus: requestedStatus(proposal, change)}
+		if setter, ok := change.SetBy["name"]; ok && doc.Name != "" && o.effective(doc.Project).DeclaresField(doc.Type, "title") {
+			// The stored change belongs to /name. Its field projection needs
+			// the same writer for the ontology's ownership check.
+			facts.SetBy = maps.Clone(change.SetBy)
+			facts.SetBy["fields.title"] = setter
+		}
 		if before == nil && change.Op.Create == nil && change.Op.Close == nil {
 			facts.TargetStatus = createTargets[statusResource(change.Resource)]
 		}

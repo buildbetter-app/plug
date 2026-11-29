@@ -450,6 +450,30 @@ func unmarkedSourceProblems(doc Document, path string) []Problem {
 	return problems
 }
 
+// ValidateTitleAliases checks the schema used to publish or edit an identity
+// catalog. A field-contract revision alone does not turn historical titles
+// into aliases. Check even unpopulated types in each effective overlay.
+func (s Snapshot) ValidateTitleAliases() error {
+	check := func(path string, effective Effective) error {
+		for _, name := range keys(effective.document.Types) {
+			field, ok := effective.document.Types[name].Fields["title"]
+			if ok && field.Type != "string" {
+				return fmt.Errorf("%s.types.%s.fields.title: the core name alias requires a string", path, name)
+			}
+		}
+		return nil
+	}
+	if err := check("base", s.base); err != nil {
+		return err
+	}
+	for _, project := range keys(s.projects) {
+		if err := check("projects."+project, s.projects[project]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // MigrationRevision is empty for sources written before the cutover.
 func (s Snapshot) MigrationRevision() model.Revision { return s.migrationRevision }
 

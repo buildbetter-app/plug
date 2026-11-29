@@ -111,6 +111,11 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 			if setter == "request" {
 				continue
 			}
+			if path == "name" && finalDoc.Name != "" {
+				after.Name = finalDoc.Name
+				change.SetBy[path] = setter
+				continue
+			}
 			name, ok := strings.CutPrefix(path, "fields.")
 			if !ok {
 				continue

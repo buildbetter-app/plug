@@ -86,7 +86,7 @@ func creationIdentity(ctx context.Context, r port.SnapshotReader, epoch *scopemi
 	if strings.TrimSpace(name) == "" {
 		return nil, failure("invalid_params", "a node requires a nonempty name")
 	}
-	if title, ok := document.Types[op.Type].Fields["title"]; ok && title.Required {
+	if effective.DeclaresField(op.Type, "title") {
 		if fields == nil {
 			fields = map[string]any{}
 		}
