@@ -2,16 +2,20 @@ package compaction_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -37,12 +41,12 @@ type b12LateUpdateTx struct {
 	store *b12LateUpdateStore
 }
 
-func (tx *b12LateUpdateTx) PutGraphRecord(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink) error {
-	writer, ok := tx.WriteTx.(driver.GraphSourceWriter)
+func (tx *b12LateUpdateTx) PutProjectGraphRecord(ctx context.Context, record driver.Record, parent *model.Ref, links []driver.SourceLink, project string, states ...driver.EdgePropertyEndpoint) error {
+	writer, ok := tx.WriteTx.(driver.ProjectGraphSourceWriter)
 	if !ok {
 		return driver.ErrUnsupported
 	}
-	if err := writer.PutGraphRecord(ctx, record, parent, links); err != nil {
+	if err := writer.PutProjectGraphRecord(ctx, record, parent, links, project, states...); err != nil {
 		return err
 	}
 	tx.store.puts++
@@ -67,6 +71,93 @@ func (tx *b12LateUpdateTx) Commit(ctx context.Context, header driver.ChangesetHe
 func (tx *b12LateUpdateTx) Rollback(ctx context.Context) error {
 	tx.store.rollbacks++
 	return tx.WriteTx.Rollback(ctx)
+}
+
+// Seed one real edge on the existing beads, then publish its property index
+// and scope closure with the protected writer. Neither bead needs a new version.
+func b12SeedCertifiedMembership(t *testing.T, f *fixture, member, scope model.Ref) (verify func(driver.Reader)) {
+	t.Helper()
+	ctx := context.Background()
+	source := model.Ref{ID: "ontology/b12"}
+	edgeRef := model.Ref{ID: "edge/b12-placement"}
+	doc := f.ontologyDocument()
+	before, err := service.MarshalOntologySource(service.OntologySource{Base: doc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := revisionAfter(t, f.meta().Head).Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := scopemigration.Edge{
+		Kind: "assigned", Relation: "placement",
+		Source: scopemigration.NodeRef{ID: member.ID, Type: "issue"}, Target: scopemigration.NodeRef{ID: scope.ID, Type: "issue"},
+		Revision: rev, Properties: model.LinkProperties{"verified": json.RawMessage("true")},
+	}
+	edgeBody, err := json.Marshal(edge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{Time: f.clock}, []conformance.FixtureChange{
+		{Ref: source, Kind: "ontology", Op: model.OpCreate, Body: before},
+		{Ref: edgeRef, Kind: "edge", Op: model.OpCreate, Body: edgeBody},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	doc.ScopeTypes = map[string]ontology.ScopeType{"archive": {NodeType: "issue", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Completed}}}}
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"assigned": {Properties: map[string]ontology.Field{"verified": {Type: "boolean", Required: true}}}}
+	doc.ScopeRelations = map[string]ontology.ScopeRelation{"placement": {
+		Directed: true, EdgeKind: "assigned", SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"archive"},
+		Membership: ontology.ScopeMembership{AllowNestedScopes: true, Overlay: ontology.ScopeOverlay{Mode: ontology.ScopeOverlaySelected}},
+		Indexes:    []ontology.EdgePropertyIndex{{Name: "members", Key: []string{"target_ref"}, Include: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.verified": true}}},
+	}}
+	candidate, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := ontologyops.NewCoverageBuilder(f.store, f.domain.ScopeSourceAdmission)
+	api, err := ontologyops.New(f.store, f.lease, ontologyops.Config{
+		Source: service.StaticOntologySource(source), ValidatingPre: ontologyops.NoValidatingPre(), Coverage: builder,
+		ProtectedApplier: pipeline.New(f.store, f.lease, pipeline.WithClock(func() time.Time { return f.clock }), pipeline.WithProtectedCoverage(builder)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := model.PrincipalRef{Kind: "system", ID: "b12-fixture"}
+	plan, err := api.Plan(ctx, actor, ontologyops.PlanRequest{Document: candidate})
+	if err != nil || !plan.Changes.Ready || plan.Changes.CoverageDigest == "" {
+		t.Fatalf("fixture certification plan: %+v, %v", plan, err)
+	}
+	applied, err := api.Apply(ctx, actor, ontologyops.ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("a", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(reader driver.Reader) {
+		t.Helper()
+		records, err := reader.Get(ctx, []model.Ref{source})
+		if err != nil || len(records) != 1 || records[0].Revision != applied.Commit.Revision {
+			t.Fatalf("certified ontology at %v: %+v, %v", applied.Commit.Revision, records, err)
+		}
+		stored, err := service.DecodeOntologySource(records[0].Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, issues := service.CompileStoredOntology(ctx, reader, records[0], stored)
+		if len(issues) != 0 {
+			t.Fatalf("certificate failed verification: %+v", issues)
+		}
+		closure, err := scopecoverage.ReadClosure(ctx, reader, records[0], snap, "")
+		if err != nil || len(closure.Rows) != 1 || closure.Rows[0].Member != member.ID || closure.Rows[0].Ancestor != scope.ID || closure.Rows[0].Depth != 1 {
+			t.Fatalf("certified membership closure: %+v, %v", closure.Rows, err)
+		}
+		rows, more, err := reader.(driver.EdgePropertyIndexReader).LookupEdgeProperty(ctx, driver.EdgePropertyQuery{
+			OntologyDigest: snap.Digest(), Relation: edge.Relation, Kind: edge.Kind, Index: "members", Target: &scope, Limit: 1,
+		})
+		if err != nil || more || len(rows) != 1 || rows[0].Source.ID != member.ID || rows[0].Target.ID != scope.ID {
+			t.Fatalf("certified membership lookup: %+v, more=%v, %v", rows, more, err)
+		}
+	}
 }
 
 // Done = a public compaction that fails after staging preserves every original
@@ -119,14 +210,16 @@ func TestB12LateUpdateFailureConservesTextAndPermanentAudit(t *testing.T) {
 						assertTextAndTier(t, f, ref, intermediate, 1)
 						f.clock = closedAt.Add(90 * 24 * time.Hour)
 					}
+					member, scope := decodedRef(t, ref), decodedRef(t, other)
+					verifyMembership := b12SeedCertifiedMembership(t, f, member, scope)
 					predicates := b09B10PredicateKeys(t, decodedRef(t, ref), decodedRef(t, other))
 					before := b09B10FreshImage(t, f, key, predicates)
 					meta := f.meta()
-					sqlBefore := b12LateUpdateSQLImage(t, f)
+					sqlBefore := compactionSQLImage(t, f)
 					publicBefore := f.call("bead.get", "late-before", map[string]any{"id": ref}, "")
 					auditBefore := f.call("history.get", "late-original-audit", map[string]any{"ref": ref, "asOf": map[string]any{"revision": closed["revision"]}}, "")
 					wantVersions := tier + 1 // create, close, and existing tier one
-					if before.Receipt != nil || len(before.Records) != 2 || len(before.Versions[ref["id"].(string)]) != wantVersions || calls != tier-1 {
+					if before.Receipt != nil || len(before.Records) != 4 || len(before.Versions[member.ID]) != wantVersions || len(before.Versions[scope.ID]) != 2 || calls != tier-1 {
 						t.Fatalf("unproven tier-%d baseline: calls=%d versions=%d receipt=%+v", tier, calls, len(before.Versions[ref["id"].(string)]), before.Receipt)
 					}
 					pinned, err := f.store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
@@ -134,6 +227,14 @@ func TestB12LateUpdateFailureConservesTextAndPermanentAudit(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer pinned.Close()
+					verifyMembership(pinned)
+					if f.engine != "memory" {
+						for _, name := range []string{"edge_property_epochs", "edge_property_endpoints", "edge_property_facts"} {
+							if len(sqlBefore[name]) == 0 {
+								t.Fatalf("certified baseline missing rows in %s", name)
+							}
+						}
+					}
 					fault := &b12LateUpdateStore{Store: f.store}
 					fault.beforeFailure = func(tx driver.WriteTx) {
 						staged, err := tx.Get(ctx, []model.Ref{decodedRef(t, ref)})
@@ -172,7 +273,7 @@ func TestB12LateUpdateFailureConservesTextAndPermanentAudit(t *testing.T) {
 						}
 						b09B10Equal(t, "fresh reader during late failure", before, b09B10FreshImage(t, f, key, predicates))
 						b09B10Equal(t, "pinned reader during late failure", before, b09B10ReadImage(t, pinned, meta.HistoryFloor, key, predicates))
-						b09B10Equal(t, "independent SQL during late failure", sqlBefore, b12LateUpdateSQLImage(t, f))
+						b09B10Equal(t, "independent SQL during late failure", sqlBefore, compactionSQLImage(t, f))
 					}
 					f.store = fault
 					f.bind()
@@ -181,10 +282,16 @@ func TestB12LateUpdateFailureConservesTextAndPermanentAudit(t *testing.T) {
 						t.Fatalf("wrong failure branch: calls=%d faults=%d commits=%d rollbacks=%d", calls, fault.failures, fault.commits, fault.rollbacks)
 					}
 					assertConserved := func(label string) {
+						reader, err := f.store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer reader.Close()
+						verifyMembership(reader)
 						f.assertSameHead(meta)
 						f.assertNoReceipt("admin.compact", key)
 						b09B10Equal(t, label+" complete committed image", before, b09B10FreshImage(t, f, key, predicates))
-						b09B10Equal(t, label+" all durable SQL tables", sqlBefore, b12LateUpdateSQLImage(t, f))
+						b09B10Equal(t, label+" all durable SQL tables", sqlBefore, compactionSQLImage(t, f))
 						b09B10Equal(t, label+" public text and metadata", publicBefore, f.call("bead.get", "late-conserved-"+label, map[string]any{"id": ref}, ""))
 						b09B10Equal(t, label+" original full public audit", auditBefore, f.call("history.get", "late-audit-"+label, map[string]any{"ref": ref, "asOf": map[string]any{"revision": closed["revision"]}}, ""))
 						assertHistoricalText(t, f, ref, closed["revision"], original["description"].(string))
@@ -238,106 +345,4 @@ func TestB12LateUpdateFailureConservesTextAndPermanentAudit(t *testing.T) {
 			}
 		})
 	}
-}
-
-// Keep the accepted generic SQL oracle, then add the typed source tables that
-// PutGraphRecord also publishes. The live schema inventory must match exactly:
-// a future durable table cannot silently escape the conservation comparison.
-func b12LateUpdateSQLImage(t *testing.T, f *fixture) map[string][]string {
-	t.Helper()
-	image := b09B10SQLImage(t, f)
-	if f.engine == "memory" {
-		return image
-	}
-	name, schema := "sqlite", ""
-	inventoryQuery := "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name"
-	// Lease ownership and lock bookkeeping may change across physical reopen;
-	// they are the only application tables excluded from data conservation.
-	excluded := []string{"active_lease"}
-	if f.engine == "postgres" {
-		name, schema = "pgx", "plug_postgres."
-		inventoryQuery = "SELECT table_name FROM information_schema.tables WHERE table_schema='plug_postgres' AND table_type='BASE TABLE' ORDER BY table_name"
-		excluded = []string{"lease", "locks"}
-	}
-	typed := []string{
-		"hierarchy_index_coverage", "hierarchy_source_current", "hierarchy_source_history",
-		"graph_link_index_coverage", "graph_link_source_current", "graph_link_current",
-		"graph_link_source_history", "graph_link_history",
-	}
-	expected := append([]string{}, excluded...)
-	for table := range image {
-		expected = append(expected, table)
-	}
-	expected = append(expected, typed...)
-	sort.Strings(expected)
-	db, err := sql.Open(name, f.dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rows, err := db.QueryContext(ctx, inventoryQuery)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var actual []string
-	for rows.Next() {
-		var table string
-		if err := rows.Scan(&table); err != nil {
-			_ = rows.Close()
-			t.Fatal(err)
-		}
-		actual = append(actual, table)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		t.Fatal(err)
-	}
-	if err := rows.Close(); err != nil {
-		t.Fatal(err)
-	}
-	b09B10Equal(t, "actual application SQL table inventory including explicit lease/lock exclusions", expected, actual)
-	for _, table := range typed {
-		// Table names are the fixed source inventory above, never RPC input.
-		rows, err := db.QueryContext(ctx, "SELECT * FROM "+schema+table)
-		if err != nil {
-			t.Fatal(err)
-		}
-		columns, err := rows.Columns()
-		if err != nil {
-			_ = rows.Close()
-			t.Fatal(err)
-		}
-		image[table] = []string{}
-		for rows.Next() {
-			values, pointers := make([]any, len(columns)), make([]any, len(columns))
-			for i := range values {
-				pointers[i] = &values[i]
-			}
-			if err := rows.Scan(pointers...); err != nil {
-				_ = rows.Close()
-				t.Fatal(err)
-			}
-			row := make([]string, len(values))
-			for i, value := range values {
-				row[i] = fmt.Sprintf("%T:%v", value, value)
-			}
-			raw, err := json.Marshal(row)
-			if err != nil {
-				_ = rows.Close()
-				t.Fatal(err)
-			}
-			image[table] = append(image[table], string(raw))
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			t.Fatal(err)
-		}
-		if err := rows.Close(); err != nil {
-			t.Fatal(err)
-		}
-		sort.Strings(image[table])
-	}
-	return image
 }

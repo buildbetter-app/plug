@@ -186,23 +186,28 @@ func (f *fixture) open() {
 	f.bind()
 }
 
+func (f *fixture) ontologyDocument() ontology.Document {
+	doc := ontology.DefaultDocument()
+	if f.extendedOntology {
+		for _, name := range []string{"design", "notes", "acceptance_criteria", "closed_at"} {
+			doc.Types["issue"].Fields[name] = ontology.Field{Type: "string"}
+		}
+		doc.Types["issue"].Fields["compaction_level"] = ontology.Field{Type: "integer"}
+	}
+	if f.initialStatus != "" {
+		workflow := doc.Workflows["issue"]
+		workflow.Initial = f.initialStatus
+		doc.Workflows["issue"] = workflow
+	}
+	return doc
+}
+
 func (f *fixture) bind() {
 	f.t.Helper()
 	ctx := context.Background()
 	o := service.NewOntology(nil)
 	if f.extendedOntology || f.initialStatus != "" {
-		doc := ontology.DefaultDocument()
-		if f.extendedOntology {
-			for _, name := range []string{"design", "notes", "acceptance_criteria", "closed_at"} {
-				doc.Types["issue"].Fields[name] = ontology.Field{Type: "string"}
-			}
-			doc.Types["issue"].Fields["compaction_level"] = ontology.Field{Type: "integer"}
-		}
-		if f.initialStatus != "" {
-			workflow := doc.Workflows["issue"]
-			workflow.Initial = f.initialStatus
-			doc.Workflows["issue"] = workflow
-		}
+		doc := f.ontologyDocument()
 		snapshot, problems := ontology.Compile(doc, nil, nil)
 		if len(problems) != 0 {
 			f.t.Fatalf("invalid declared test ontology: %v", problems)

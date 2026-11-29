@@ -17,6 +17,7 @@ go_test(
         "//internal/server/pluginhost",
         "//internal/server/rpc",
         "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/postgres",
         "//internal/storage/sqlite",

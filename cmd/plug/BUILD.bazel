@@ -38,6 +38,7 @@ go_test(
         "//internal/server/rpc",
         "//internal/server/transport/httpjson",
         "//internal/server/transport/mcp",
+        "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/memory",
         "//internal/storage/sqlite",

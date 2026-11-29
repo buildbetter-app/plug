@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
@@ -624,6 +626,14 @@ func (r *b09ReplayTarget) sqlCensus() *b09SQLCensus {
 	if err := list.Close(); err != nil {
 		r.t.Fatal(err)
 	}
+	wantTables := conformance.DurableSQLTables(r.t, r.engine)
+	if r.engine == "postgres" {
+		wantTables = append(wantTables, "lease", "locks")
+	} else {
+		wantTables = append(wantTables, "active_lease")
+	}
+	slices.Sort(wantTables)
+	b09Equal(r.t, "complete physical SQL catalog", wantTables, tables)
 	census.Commands = append(census.Commands, listTables)
 	for _, table := range tables {
 		query := "SELECT * FROM " + schema + table

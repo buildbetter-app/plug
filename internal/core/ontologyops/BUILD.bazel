@@ -4,7 +4,10 @@ go_library(
     name = "ontologyops",
     srcs = glob(["*.go"], exclude = ["*_test.go"]),
     importpath = "github.com/buildbetter-app/plugs/internal/core/ontologyops",
-    visibility = ["//internal:__subpackages__"],
+    visibility = [
+        "//internal:__subpackages__",
+        "//spec/s1-b09-b12/compaction:__pkg__",
+    ],
     deps = [
         "//internal/core/checkpointmeta",
         "//internal/core/model",

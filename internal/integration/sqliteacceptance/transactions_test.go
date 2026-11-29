@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -370,8 +372,8 @@ func metadataSQLiteGraph(t *testing.T, f *fixture) durableState {
 func metadataSQLState(t *testing.T, db *sql.DB) map[string][][]string {
 	t.Helper()
 	state := map[string][][]string{}
-	for _, table := range []string{"meta", "objects", "records", "versions", "key_history", "blobs", "changesets", "replays", "checkpoints", "core_sessions", "allocator_states"} {
-		rows, err := db.Query("SELECT * FROM " + table + " ORDER BY 1, 2")
+	for _, table := range conformance.DurableSQLTables(t, "sqlite") {
+		rows, err := db.Query("SELECT * FROM " + table)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -379,6 +381,7 @@ func metadataSQLState(t *testing.T, db *sql.DB) map[string][][]string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		state[table] = nil
 		for rows.Next() {
 			values := make([]any, len(columns))
 			pointers := make([]any, len(columns))
@@ -400,6 +403,7 @@ func metadataSQLState(t *testing.T, db *sql.DB) map[string][][]string {
 		if err := rows.Close(); err != nil {
 			t.Fatal(err)
 		}
+		slices.SortFunc(state[table], slices.Compare[[]string])
 	}
 	return state
 }

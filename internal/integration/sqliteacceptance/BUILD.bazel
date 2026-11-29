@@ -13,6 +13,7 @@ go_test(
         "//internal/server/authn",
         "//internal/server/rpc",
         "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/sqlite",
     ],
