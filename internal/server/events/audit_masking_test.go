@@ -374,12 +374,22 @@ func TestPointPolicyMasksBothEventImagesAndRetainsIndependentDenials(t *testing.
 	if page, err := f.service.List(f.ctx, req); err != nil || len(page.Events) != 0 {
 		t.Fatalf("independent denial did not suppress the event: %+v %v", page, err)
 	}
+	deny = "owner"
+	point.Policy = denyOrdinaryEvent{previouslyVisible: true}
+	f.reader.Authorization = point
+	req.Filter = core.Filter{}
+	if page, err := f.service.List(f.ctx, req); err != nil || len(page.Events) != 0 {
+		t.Fatalf("independent visibility marker named a point-denied owner: %+v %v", page, err)
+	}
 }
 
-type denyOrdinaryEvent struct{ core.AllowAll }
+type denyOrdinaryEvent struct {
+	core.AllowAll
+	previouslyVisible bool
+}
 
-func (denyOrdinaryEvent) Read(context.Context, model.PrincipalRef, model.DurableEvent) (core.Visibility, error) {
-	return core.Visibility{}, nil
+func (p denyOrdinaryEvent) Read(context.Context, model.PrincipalRef, model.DurableEvent) (core.Visibility, error) {
+	return core.Visibility{PreviouslyVisible: p.previouslyVisible}, nil
 }
 
 func TestSourceAnchoredEdgeEventRequiresBothCurrentEndpoints(t *testing.T) {

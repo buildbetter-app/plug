@@ -26,7 +26,7 @@ type NodeAuthorization struct {
 
 func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, event model.DurableEvent) (core.Visibility, error) {
 	visible, err := a.Policy.Read(ctx, by, event)
-	if err != nil || !visible.Readable {
+	if err != nil || !visible.Readable && !visible.PreviouslyVisible {
 		return visible, err
 	}
 	owner, bead := strings.CutPrefix(event.Resource, "bead/")
@@ -55,6 +55,11 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 		if allowed, err := read(owner); err != nil || !allowed {
 			return core.Visibility{}, err
 		}
+	}
+	// The independent policy may request a visibility-lost marker. Its
+	// resource name is also a disclosure and must pass the current point check.
+	if !visible.Readable {
+		return visible, nil
 	}
 	if edge {
 		// The relation's properties, provenance and changed paths are one
