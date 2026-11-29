@@ -254,7 +254,19 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 		return port.WriteOutcome{}, err
 	}
 	if strings.TrimSpace(meta.Project) == "" {
-		return port.WriteOutcome{}, failure("project_required", "supply a project")
+		// After migration a new node can have an empty set of memberships.
+		// The writer validates the declared cardinality before allocating its ID.
+		unscopedCreate := false
+		if method == "bead.create" && meta.Project == "" {
+			var err error
+			unscopedCreate, err = s.nodeIdentityEnabled(ctx)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+		}
+		if !unscopedCreate {
+			return port.WriteOutcome{}, failure("project_required", "supply a project")
+		}
 	}
 	meta.Method = method
 	if (method == "bead.claim" || method == "bead.claimNext") && (s.workflowOntologySource != nil || s.historicalOntology != nil) {

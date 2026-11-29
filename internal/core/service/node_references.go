@@ -66,6 +66,10 @@ func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
 	if !s.nodeReferencesConfigured {
 		return false, nil
 	}
+	return s.nodeIdentityEnabled(ctx)
+}
+
+func (s *Service) nodeIdentityEnabled(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}

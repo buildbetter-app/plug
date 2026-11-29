@@ -1119,6 +1119,8 @@ func TestUnsupportedReadsAndMalformedParentRefuseWithoutPartialSuccess(t *testin
 	wantCode(t, err, "invalid_params")
 	_, err = f.svc.Ready(ctx, anonymous, ReadyRequest{})
 	wantCode(t, err, "project_required")
+	_, err = f.svc.Create(ctx, anonymous, CreateRequest{Type: "issue", Fields: map[string]any{"title": "Legacy"}}, model.WriteMeta{})
+	wantCode(t, err, "project_required")
 	parentAlias := model.RefByKey("unresolved-parent")
 	_, err = f.svc.Create(ctx, anonymous, CreateRequest{Type: "issue", Fields: map[string]any{}, Parent: &parentAlias}, meta(t))
 	wantCode(t, err, "invalid_params")
