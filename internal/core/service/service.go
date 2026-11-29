@@ -702,7 +702,8 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	// A successful claim has a durable receipt under the claimNext method. On a
 	// retry after the bead is no longer ready, recover its target and re-enter
 	// the ordinary pipeline so replay authorization remains current.
-	if meta.IdempotencyKey != "" {
+	_, providerReplay := port.WorkflowNodeReplay(ctx)
+	if meta.IdempotencyKey != "" && providerReplay == nil {
 		principal, err := driver.PrincipalKey(by)
 		if err != nil {
 			return nil, failure("invalid_params", "invalid principal")
@@ -746,6 +747,9 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 		return out, nil
 	}
 
+	if providerReplay != nil {
+		return nil, providerReplay
+	}
 	position := (*PagePosition)(nil)
 	fresh := false
 	exhausted := map[string]error{}

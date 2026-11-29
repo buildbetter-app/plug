@@ -46,3 +46,20 @@ func HeartbeatAddress(ctx context.Context) (HeartbeatNodeAddress, bool) {
 	address, ok := ctx.Value(heartbeatNodeAddressKey{}).(HeartbeatNodeAddress)
 	return address, ok
 }
+
+type workflowNodeReplayKey struct{}
+type workflowNodeReplay struct {
+	incarnation string
+	refusal     error
+}
+
+// WithWorkflowNodeReplay confines a retired alias to the provider's retained
+// response at this incarnation. Neither the provider nor the ordinary Writer
+// may turn a missing or mismatched receipt into a fresh mutation.
+func WithWorkflowNodeReplay(ctx context.Context, incarnation string, refusal error) context.Context {
+	return context.WithValue(ctx, workflowNodeReplayKey{}, workflowNodeReplay{incarnation, refusal})
+}
+func WorkflowNodeReplay(ctx context.Context) (string, error) {
+	v, _ := ctx.Value(workflowNodeReplayKey{}).(workflowNodeReplay)
+	return v.incarnation, v.refusal
+}

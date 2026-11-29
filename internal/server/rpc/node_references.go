@@ -69,8 +69,10 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 			lookup.Close()
 		}
 	}()
-	var receipt *port.NodeWriteReceipt
 	var retirement error
+	provider, _ := s.registry.nodeReferences.(interface{ WorkflowNodeReplayAvailable() bool })
+	withProvider := provider != nil && provider.WorkflowNodeReplayAvailable()
+	providerMove := d.Name == "x.workflow.run.promote" || d.Name == "x.workflow.run.demote"
 	lowered, err := s.registry.catalog.LowerNodeInputs(d, params, func(value string, scalar bool) (model.Ref, error) {
 		ref := model.NodeRefBySlug(value)
 		if batcher == nil {
@@ -99,7 +101,7 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 			}
 			return id, nil
 		}
-		if !binding.ordinaryNodeWriter && !binding.heartbeatNodeWriter {
+		if !binding.ordinaryNodeWriter && !binding.heartbeatNodeWriter && !(withProvider && providerMove) {
 			return id, err
 		}
 		var refusal *model.Error
@@ -120,15 +122,7 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 			ctx = port.WithHeartbeatNodeAddress(ctx, port.HeartbeatNodeAddress{Slug: value, Incarnation: lookup.At.Incarnation, Retirement: err})
 			return model.RefByID(formerID, model.Natural64(0)), nil
 		}
-		if receipt == nil {
-			var lookupErr error
-			receipt, lookupErr = batcher.NodeWriteReplayReceipt(ctx, by, model.WriteMeta{Method: d.Name, IdempotencyKey: meta.IdempotencyKey, Agent: meta.Agent})
-			if lookupErr != nil {
-				return model.Ref{}, lookupErr
-			}
-			if receipt == nil || receipt.Incarnation != lookup.At.Incarnation {
-				return model.Ref{}, err
-			}
+		if retirement == nil {
 			retirement = err
 		}
 		return model.RefByID(formerID, model.Natural64(0)), nil
@@ -136,22 +130,37 @@ func (s *Server) lowerNodeReferences(ctx context.Context, by model.PrincipalRef,
 	if err != nil {
 		return ctx, nil, err
 	}
-	if receipt != nil {
-		// Named verbs can also dispatch to the ephemeral workflow provider,
-		// which owns a different receipt store. Its routes never receive an
-		// ordinary Writer receipt or a retired alias as a fresh address.
+	if retirement != nil {
 		var targets struct {
-			ID, From, To model.Ref
-			TargetKind   string
-			Mode         string
+			ID, From, To     model.Ref
+			TargetKind, Mode string
 		}
 		if err := json.Unmarshal(lowered, &targets); err != nil {
 			return ctx, nil, err
 		}
-		if d.Name == "x.workflow.invoke" && targets.Mode != "permanent" || strings.HasPrefix(targets.ID.ID, "workflow:") || strings.HasPrefix(targets.From.ID, "workflow:") || targets.TargetKind != "external" && strings.HasPrefix(targets.To.ID, "workflow:") {
+		providerRoute := providerMove
+		switch d.Name {
+		case "x.workflow.invoke":
+			providerRoute = targets.Mode == "ephemeral"
+		case "bead.update", "bead.claim", "bead.comment", "bead.close":
+			providerRoute = withProvider && strings.HasPrefix(targets.ID.ID, "workflow:")
+		case "bead.link", "bead.unlink":
+			providerRoute = withProvider && (strings.HasPrefix(targets.From.ID, "workflow:") || targets.TargetKind != "external" && strings.HasPrefix(targets.To.ID, "workflow:"))
+		}
+		if !providerRoute && s.registry.bindings[d.Name].ordinaryNodeWriter {
+			receipt, err := batcher.NodeWriteReplayReceipt(ctx, by, model.WriteMeta{Method: d.Name, IdempotencyKey: meta.IdempotencyKey, Agent: meta.Agent})
+			if err != nil {
+				return ctx, nil, err
+			}
+			if receipt != nil && receipt.Incarnation == lookup.At.Incarnation {
+				return port.WithNodeWriteReplay(ctx, *receipt, retirement), lowered, nil
+			}
+			providerRoute = withProvider && d.Name == "bead.claimNext"
+		}
+		if !providerRoute || !withProvider {
 			return ctx, nil, retirement
 		}
-		ctx = port.WithNodeWriteReplay(ctx, *receipt, retirement)
+		ctx = port.WithWorkflowNodeReplay(ctx, lookup.At.Incarnation, retirement)
 	}
 	if lookup.Resolve != nil && at != nil {
 		ctx = service.WithNodeHistoricalPin(ctx, *at, lookup.At)

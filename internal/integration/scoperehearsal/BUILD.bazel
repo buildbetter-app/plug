@@ -53,6 +53,7 @@ go_test(
         "//internal/plugins/authnapikey",
         "//internal/server/authn",
         "//internal/server/claimrpc",
+        "//internal/server/pluginhost",
         "//internal/server/rpc",
         "//internal/server/transport/httpjson",
         "//internal/storage/conformance",

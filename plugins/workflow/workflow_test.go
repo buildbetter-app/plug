@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
 )
@@ -140,6 +141,53 @@ func (s *testDurableState) List(_ context.Context, prefix string, limit int) ([]
 }
 
 var _ pluginapi.DurableState = (*testDurableState)(nil)
+
+func TestRetiredNodeReplaysOnlyTheRetainedWorkflowRequest(t *testing.T) {
+	ctx := t.Context()
+	state := new(testDurableState)
+	p, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const incarnation = "workflow-node-test"
+	p.WithIdentity(Alias, "default", incarnation)
+	by := model.PrincipalRef{Kind: "user", ID: "owner"}
+	endpoint := model.RefByID("scope-node", model.Natural64(0))
+	req := InvokeRequest{Project: "one", Mode: "ephemeral", Template: "sample", Checklist: []ChecklistItem{{Label: "task", Title: "task", Parent: &endpoint}}}
+	meta := model.WriteMeta{Method: "x.workflow.invoke", Project: "one", IdempotencyKey: strings.Repeat("9", 32)}
+	first, err := p.Invoke(ctx, by, req, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, snapshot := state.rev, string(state.value)
+	retired := errors.New("retired spelling")
+	retry := port.WithWorkflowNodeReplay(ctx, incarnation, retired)
+	again, err := p.Invoke(retry, by, req, meta)
+	if err != nil || again.Run.ID != first.Run.ID || len(again.Items) != 1 || again.Items[0].ID != first.Items[0].ID {
+		t.Fatalf("lost workflow receipt: %+v %v", again, err)
+	}
+	other := meta
+	other.IdempotencyKey = strings.Repeat("8", 32)
+	changed := req
+	changed.Template = "different"
+	for _, tc := range []struct {
+		ctx  context.Context
+		by   model.PrincipalRef
+		req  InvokeRequest
+		meta model.WriteMeta
+	}{
+		{retry, by, req, other}, {retry, by, changed, meta}, {retry, model.PrincipalRef{Kind: "user", ID: "other"}, req, meta},
+		{port.WithWorkflowNodeReplay(ctx, "restored", retired), by, req, meta},
+		{port.WithNodeWriteReplay(ctx, port.NodeWriteReceipt{}, retired), by, req, meta},
+	} {
+		if _, err := p.Invoke(tc.ctx, tc.by, tc.req, tc.meta); !errors.Is(err, retired) {
+			t.Fatalf("unexpected replay: %v", err)
+		}
+	}
+	if state.rev != rev || string(state.value) != snapshot {
+		t.Fatal("retired request published a workflow checkpoint")
+	}
+}
 
 func TestUserContentGuardRunsAtNativeCreationBoundary(t *testing.T) {
 	ctx := context.Background()

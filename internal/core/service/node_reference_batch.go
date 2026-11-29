@@ -107,3 +107,9 @@ func (s *Service) NodeWriteReplayReceipt(ctx context.Context, by model.Principal
 	}
 	return &port.NodeWriteReceipt{Incarnation: inc, RequestHash: entry.RequestHash, Revision: entry.Commit.Revision, AttemptID: entry.AttemptID, Principal: principal, Agent: agent, Method: meta.Method, Key: meta.IdempotencyKey}, nil
 }
+
+// WorkflowNodeReplayAvailable identifies the standalone provider receipt
+// owner. Imported source operations run through the ordinary Writer instead.
+func (s *Service) WorkflowNodeReplayAvailable() bool {
+	return !s.SourceRuntimeInstalled() && s.workflowProvider() != nil
+}

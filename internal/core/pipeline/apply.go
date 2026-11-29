@@ -120,6 +120,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 		w.observeOutcome(result)
 		w.observePhaseResult(PhaseApply, time.Since(started), result)
 	}()
+	if _, retired := port.WorkflowNodeReplay(ctx); retired != nil {
+		return port.WriteOutcome{}, retired
+	}
 	if meta.Method == "bead.release" && release == nil {
 		return port.WriteOutcome{}, failure("invalid_params", "bead.release requires the protected claim release entry point")
 	}

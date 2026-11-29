@@ -224,7 +224,7 @@ func (p *Provider) PromoteAtomic(ctx context.Context, by model.PrincipalRef, req
 		return PromoteResult{}, err
 	}
 	var replay PromoteResult
-	if ok, err := staged.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := staged.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return PromoteResult{}, err
 	} else if ok {
 		return replay, nil
@@ -262,7 +262,7 @@ func (p *Provider) DemoteAtomic(ctx context.Context, by model.PrincipalRef, req 
 		return DemoteResult{}, err
 	}
 	var replay DemoteResult
-	if ok, err := staged.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := staged.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return DemoteResult{}, err
 	} else if ok {
 		return replay, nil
@@ -305,7 +305,7 @@ func (p *Provider) DemoteAtomic(ctx context.Context, by model.PrincipalRef, req 
 		// Terminal receipts intentionally omit payload fields. Decode into a
 		// fresh value so JSON omission cannot retain the hydrated live image.
 		var terminal DemoteResult
-		if ok, err := staged.checkReplay(value, by, meta, req, &terminal); err != nil {
+		if ok, err := staged.checkReplay(ctx, value, by, meta, req, &terminal); err != nil {
 			return DemoteResult{}, err
 		} else if !ok {
 			return DemoteResult{}, fmt.Errorf("completed demotion lost its terminal receipt")

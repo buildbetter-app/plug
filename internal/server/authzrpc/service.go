@@ -570,7 +570,8 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 	} else if meta.AgentLabel == "" {
 		meta.AgentLabel = meta.Agent
 	}
-	if meta.IdempotencyKey != "" {
+	_, providerReplay := port.WorkflowNodeReplay(ctx)
+	if meta.IdempotencyKey != "" && providerReplay == nil {
 		principal, err := driver.PrincipalKey(by)
 		if err != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params"}}
@@ -608,6 +609,9 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			}
 			return out, nil
 		}
+	}
+	if providerReplay != nil {
+		return nil, providerReplay
 	}
 	position := (*service.PagePosition)(nil)
 	fresh := false

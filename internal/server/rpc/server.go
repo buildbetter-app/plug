@@ -15,6 +15,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -390,6 +391,11 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	replayed := false
 	if outcome, ok := result.(Outcome); ok {
 		result, replayed = outcome.Result, outcome.Replayed
+	}
+	// A constrained provider call can return successfully only after verifying
+	// its retained receipt under the live operation's authorization.
+	if _, retired := port.WorkflowNodeReplay(ctx); retired != nil {
+		replayed = true
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {

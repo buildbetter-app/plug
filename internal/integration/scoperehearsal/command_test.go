@@ -31,6 +31,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/claimrpc"
+	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
@@ -667,6 +668,79 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 			}
 		}
 	})
+	t.Run("retired workflow selector", func(t *testing.T) {
+		checkRetiredWorkflowSelector(t, store, lease, runtime, model.RefByID("scope-now", model.Natural64(0)))
+	})
+}
+
+// Seed the provider's terminal null through its real SQLite checkpoint owner.
+// Its public queue walk has separate cutover readiness gates; recovery of a
+// retained result must never enter that walk.
+func checkRetiredWorkflowSelector(t *testing.T, store driver.Store, lease driver.ActiveLease, runtime *service.Ontology, ref model.Ref) {
+	ctx := t.Context()
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflow.New(pluginhost.NewDurableState(store.(driver.CheckpointStore), lease, workflow.Alias, "default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(workflow.Alias, "default", meta.Incarnation)
+	writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
+	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", nil))
+	by := model.PrincipalRef{Kind: "user", ID: "queue-reader"}
+	write := model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("6", 32)}
+	req := service.ClaimNextRequest{Project: write.Project, Filter: &service.Filter{Resources: []string{ref.ID}}}
+	write.ClaimNextIdentity, err = service.ClaimNextRequestIdentity(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, found, replayed, err := provider.ClaimNextWithResources(ctx, by, write.Project, nil, req.Filter.Resources, write)
+	if err != nil || found || replayed {
+		t.Fatalf("seed provider null: found=%v replay=%v err=%v", found, replayed, err)
+	}
+	reg, err := rpc.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rpc.BindService(reg, domain); err != nil {
+		t.Fatal(err)
+	}
+	server, err := rpc.New(reg, rpc.Config{Incarnation: meta.Incarnation, DefaultProject: write.Project, AuthMode: "authenticated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(key string) map[string]any {
+		t.Helper()
+		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "retry", "method": "bead.claimNext", "params": map[string]any{"filter": map[string]any{"resources": []any{map[string]any{"slug": "current-team"}}}, "_meta": map[string]any{"project": write.Project, "idempotencyKey": key}}})
+		var reply map[string]any
+		if err := json.Unmarshal(server.Dispatch(rpc.WithPrincipal(ctx, by), raw), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	requireNull := func(key string) {
+		t.Helper()
+		reply := call(key)
+		metadata, _ := reply["_meta"].(map[string]any)
+		if result, exists := reply["result"]; !exists || result != nil || metadata["replayed"] != true {
+			t.Fatalf("retained provider null: %+v", reply)
+		}
+	}
+	requireNull(write.IdempotencyKey)
+	rename := model.WriteMeta{Project: write.Project, IdempotencyKey: strings.Repeat("4", 32)}
+	_, err = domain.Update(ctx, by, service.UpdateRequest{ID: ref, Slug: json.RawMessage(`"queue-renamed"`)}, rename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireNull(write.IdempotencyKey)
+	fresh := call(strings.Repeat("3", 32))
+	errorValue, _ := fresh["error"].(map[string]any)
+	data, _ := errorValue["data"].(map[string]any)
+	if data["code"] != "slug_retired" {
+		t.Fatalf("fresh retired selector: %+v", fresh)
+	}
 }
 
 // The address check and all Writer stages share one sponsored agent's

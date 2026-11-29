@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
 )
@@ -1118,7 +1119,15 @@ func (p *Provider) receiptScope(by model.PrincipalRef, meta model.WriteMeta) (pr
 	return principal, principalHash, agent, project, key, nil
 }
 
-func (p *Provider) checkReplay(value persisted, by model.PrincipalRef, meta model.WriteMeta, request any, dst any) (bool, error) {
+func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.PrincipalRef, meta model.WriteMeta, request any, dst any) (bool, error) {
+	if _, refusal, ordinary := port.NodeWriteReplay(ctx); ordinary {
+		return false, refusal
+	}
+	incarnation, retired := port.WorkflowNodeReplay(ctx)
+	if retired != nil && incarnation != p.incarnation {
+		return false, retired
+	}
+
 	if meta.IdempotencyKey == "" {
 		return false, fail("invalid_params", "idempotency key is required")
 	}
@@ -1132,6 +1141,9 @@ func (p *Provider) checkReplay(value persisted, by model.PrincipalRef, meta mode
 	}
 	receipt, ok := value.Receipts[key]
 	if !ok {
+		if retired != nil {
+			return false, retired
+		}
 		// A restored checkpoint can carry receipts from an earlier store
 		// incarnation. Its scoped map key differs, but the same operation must
 		// fail explicitly rather than creating a second run or claim.
@@ -1146,9 +1158,12 @@ func (p *Provider) checkReplay(value persisted, by model.PrincipalRef, meta mode
 		return false, fail("idempotency_key_reused", "idempotency receipt scope changed")
 	}
 	if !p.receiptRetained(value, receipt) {
-		return false, nil
+		return false, retired
 	}
 	if receipt.Digest != d {
+		if retired != nil {
+			return false, retired
+		}
 		return false, fail("idempotency_key_reused", "idempotency key was used for another request")
 	}
 	if err := json.Unmarshal(receipt.Result, dst); err != nil {
@@ -1234,7 +1249,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 		return InvokeResult{}, err
 	}
 	var replay InvokeResult
-	if ok, err := p.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return InvokeResult{}, err
 	} else if ok {
 		return replay, nil
@@ -2047,7 +2062,7 @@ func (p *Provider) Update(ctx context.Context, by model.PrincipalRef, id model.R
 		Fields map[string]any `json:"fields"`
 	}{id, fields}
 	var replay model.Commit
-	if ok, err := p.checkReplay(value, by, meta, request, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, request, &replay); err != nil {
 		return model.Commit{}, err
 	} else if ok {
 		return replay, nil
@@ -2188,7 +2203,7 @@ func (p *Provider) relationMutation(ctx context.Context, by model.PrincipalRef, 
 		Unlink     bool                 `json:"unlink"`
 	}{req.From, req.To, req.Kind, req.Properties, req.Metadata, unlink}
 	var replay model.Commit
-	if ok, err := p.checkReplay(value, by, meta, request, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, request, &replay); err != nil {
 		return model.Commit{}, err
 	} else if ok {
 		return replay, nil
@@ -2296,7 +2311,7 @@ func (p *Provider) Promote(ctx context.Context, by model.PrincipalRef, req Promo
 		return PromoteResult{}, err
 	}
 	var replay PromoteResult
-	if ok, err := p.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return PromoteResult{}, err
 	} else if ok {
 		return replay, nil
@@ -2451,7 +2466,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		return DemoteResult{}, err
 	}
 	var replay DemoteResult
-	if ok, err := p.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return DemoteResult{}, err
 	} else if ok {
 		return replay, nil
@@ -2629,7 +2644,7 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 	}
 	request := claimNextRequest(project, types, resources, meta)
 	var replay claimNextResult
-	if ok, err := p.checkReplay(value, by, meta, request, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, request, &replay); err != nil {
 		return ItemView{}, false, false, err
 	} else if ok {
 		return replay.Item, replay.Found, true, nil
@@ -2720,7 +2735,7 @@ func (p *Provider) ReplayClaimNext(ctx context.Context, by model.PrincipalRef, p
 	}
 	request := claimNextRequest(project, types, nil, meta)
 	var replay claimNextResult
-	ok, err := p.checkReplay(value, by, meta, request, &replay)
+	ok, err := p.checkReplay(ctx, value, by, meta, request, &replay)
 	return replay.Item, replay.Found, ok, err
 }
 
@@ -2745,7 +2760,7 @@ func (p *Provider) claimWithResolver(ctx context.Context, by model.PrincipalRef,
 		return ItemView{}, err
 	}
 	var replay ItemView
-	if ok, err := p.checkReplay(value, by, meta, req, &replay); err != nil {
+	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return ItemView{}, err
 	} else if ok {
 		return replay, nil
@@ -2792,7 +2807,7 @@ func (p *Provider) Comment(ctx context.Context, by model.PrincipalRef, req model
 		return model.Commit{}, err
 	}
 	var replay model.Commit
-	if ok, err := p.checkReplay(value, by, meta, struct {
+	if ok, err := p.checkReplay(ctx, value, by, meta, struct {
 		ID   model.Ref `json:"id"`
 		Body string    `json:"body"`
 	}{req, body}, &replay); err != nil {
@@ -2854,7 +2869,7 @@ func (p *Provider) closeWithResolver(ctx context.Context, by model.PrincipalRef,
 		return model.Commit{}, err
 	}
 	var replay model.Commit
-	if ok, err := p.checkReplay(value, by, meta, struct {
+	if ok, err := p.checkReplay(ctx, value, by, meta, struct {
 		ID     model.Ref `json:"id"`
 		Reason string    `json:"reason"`
 	}{req, reason}, &replay); err != nil {

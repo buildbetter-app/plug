@@ -21,3 +21,8 @@ func (s *GuardedService) NodeWriteReplayReceipt(ctx context.Context, by model.Pr
 	}
 	return nil, nil
 }
+
+func (s *GuardedService) WorkflowNodeReplayAvailable() bool {
+	delegate, ok := s.delegate.(interface{ WorkflowNodeReplayAvailable() bool })
+	return ok && delegate.WorkflowNodeReplayAvailable()
+}
