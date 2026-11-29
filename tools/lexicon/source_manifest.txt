@@ -22,6 +22,7 @@ cmd/plug/BUILD.bazel
 cmd/plug/i8_heartbeads_fixture_test.go
 cmd/plug/integration_test.go
 cmd/plug/main.go
+cmd/plug/precutover_equivalence_test.go
 cmd/plug/remote_fixture_test.go
 cmd/plug/remote_test.go
 cmd/plug/server_integration_test.go
@@ -109,6 +110,7 @@ internal/acceptance/harness_test.go
 internal/acceptance/inputs.go
 internal/acceptance/projection.go
 internal/acceptance/trace.go
+internal/api/wire/link_properties_contract_test.go
 internal/cli/BUILD.bazel
 internal/cli/README.md
 internal/cli/agent.go
@@ -283,6 +285,7 @@ internal/core/model/encodings_test.go
 internal/core/model/events.go
 internal/core/model/history.go
 internal/core/model/json.go
+internal/core/model/link_properties_test.go
 internal/core/model/link_target_test.go
 internal/core/model/memory_result_test.go
 internal/core/model/native_category_test.go
@@ -316,6 +319,7 @@ internal/core/nativeprojection/source_projection.go
 internal/core/ontology/BUILD.bazel
 internal/core/ontology/await_members.go
 internal/core/ontology/await_members_test.go
+internal/core/ontology/behavior.go
 internal/core/ontology/check.go
 internal/core/ontology/compile.go
 internal/core/ontology/compile_test.go
@@ -507,6 +511,7 @@ internal/core/service/workflow_batch.go
 internal/core/service/workflow_bridge.go
 internal/core/service/workflow_close.go
 internal/core/service/workflow_delete.go
+internal/core/service/workflow_lifecycle_test.go
 internal/core/service/workflow_metadata.go
 internal/core/service/workflow_moves.go
 internal/core/service/workflow_permanent_test.go
@@ -2623,6 +2628,7 @@ internal/storage/sourceindex/BUILD.bazel
 internal/storage/sourceindex/backfill.go
 internal/storage/sourceindex/cycle_topology.go
 internal/storage/sourceindex/import.go
+internal/storage/sourceindex/property_index_test.go
 internal/storage/sourceindex/publication.go
 internal/storage/sourceindex/reader.go
 internal/storage/sourceindex/source.go

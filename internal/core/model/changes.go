@@ -1,9 +1,12 @@
 package model
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -234,6 +237,23 @@ func (k *LinkTargetKind) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ValidLinkKind accepts historical opaque dependency kinds as well as named ones.
+func ValidLinkKind(kind string) bool {
+	return kind != "" && len(kind) <= 32 && utf8.ValidString(kind)
+}
+
+// ValidateStoredLinkIdentity checks the resolved edge written into a record or
+// workflow checkpoint. A request can still reference an earlier create by key.
+func ValidateStoredLinkIdentity(kind string, target Ref) error {
+	if !ValidLinkKind(kind) {
+		return fmt.Errorf("link kind must contain 1 to 32 UTF-8 bytes")
+	}
+	if err := target.Validate(); err != nil || !target.IsID() || target.ID == "" || !utf8.ValidString(target.ID) || !target.Branch.IsZero() {
+		return fmt.Errorf("stored link target requires a nonempty ID on branch zero")
+	}
+	return nil
+}
+
 // ValidateLinkTarget validates the explicit external arm without interpreting
 // its ID. Local references retain the producer's ordinary resolution rules.
 func ValidateLinkTarget(kind LinkTargetKind, target Ref) error {
@@ -249,14 +269,307 @@ func ValidateLinkTarget(kind LinkTargetKind, target Ref) error {
 	return nil
 }
 
+// LinkProperties carries ontology-declared edge values. Raw JSON preserves
+// the exact value for history and lets the pinned ontology validate its type
+// without making storage aware of individual property names.
+type LinkProperties map[string]json.RawMessage
+
+const (
+	// LinkPropertyKeyMaxBytes bounds names before they enter ontology or index
+	// keys. A lowercase letter may be followed by lowercase letters, digits, '-' or '_'.
+	LinkPropertyKeyMaxBytes = 64
+	// LinkPropertyValueMaxBytes bounds each canonical JSON value stored on an
+	// edge. The bound applies to the canonical UTF-8 representation.
+	LinkPropertyValueMaxBytes = 64 << 10
+	// LinkPropertyMaxDepth bounds nested arrays and objects in one value.
+	LinkPropertyMaxDepth = 8
+)
+
+var linkPropertyKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+// ValidLinkPropertyKey is shared by wire values and ontology declarations.
+func ValidLinkPropertyKey(key string) bool {
+	return len(key) <= LinkPropertyKeyMaxBytes && linkPropertyKeyPattern.MatchString(key)
+}
+
+// UnmarshalJSON checks each property before insertion, including at restore
+// boundaries that bypass the public wire parser.
+func (p *LinkProperties) UnmarshalJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return fmt.Errorf("link properties must be a JSON object")
+	}
+	properties := LinkProperties{}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyToken.(string)
+		if !ok || !ValidLinkPropertyKey(key) {
+			return fmt.Errorf("invalid link property key %q", key)
+		}
+		if _, duplicate := properties[key]; duplicate {
+			return fmt.Errorf("duplicate link property %q", key)
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return err
+		}
+		if err := validateLinkProperty(key, raw); err != nil {
+			return err
+		}
+		properties[key] = raw
+	}
+	if _, err := decoder.Token(); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("expected a single link properties object")
+	}
+	*p = properties
+	return nil
+}
+
+func (p LinkProperties) Clone() LinkProperties {
+	if p == nil {
+		return nil
+	}
+	clone := make(LinkProperties, len(p))
+	for key, value := range p {
+		clone[key] = append(json.RawMessage(nil), value...)
+	}
+	return clone
+}
+
+func ValidateLinkProperties(properties LinkProperties) error {
+	for key, value := range properties {
+		if err := validateLinkProperty(key, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateLinkProperty(key string, raw json.RawMessage) error {
+	if !ValidLinkPropertyKey(key) {
+		return fmt.Errorf("link properties[%q] key must match [a-z][a-z0-9_-]{0,63}", key)
+	}
+	if len(raw) == 0 || len(raw) > LinkPropertyValueMaxBytes {
+		return fmt.Errorf("link properties[%q] must be valid JSON no larger than %d bytes", key, LinkPropertyValueMaxBytes)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	value, err := linkPropertyValue(decoder, 0)
+	if err != nil {
+		return fmt.Errorf("link properties[%q]: %w", key, err)
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil || !bytes.Equal(raw, canonical) {
+		return fmt.Errorf("link properties[%q] must use canonical JSON", key)
+	}
+	return nil
+}
+
+// Read bounded containers before a map decoder can discard duplicate keys.
+// Numbers use plain decimal notation with no redundant fractional zeros or
+// negative zero. This represents integers and fractions exactly and never
+// expands a caller-supplied exponent. The byte limit applies to this form.
+func linkPropertyValue(decoder *json.Decoder, depth int) (any, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if number, ok := token.(json.Number); ok {
+		digits := number.String()
+		if digits == "-0" || strings.ContainsAny(digits, "eE") || (strings.Contains(digits, ".") && strings.HasSuffix(digits, "0")) {
+			return nil, fmt.Errorf("number must use canonical decimal notation")
+		}
+	}
+	delim, container := token.(json.Delim)
+	if !container {
+		return token, nil
+	}
+	if depth >= LinkPropertyMaxDepth {
+		return nil, fmt.Errorf("exceeds maximum nesting depth %d", LinkPropertyMaxDepth)
+	}
+	var value any
+	switch delim {
+	case '{':
+		object := map[string]any{}
+		for decoder.More() {
+			name, err := decoder.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := name.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected JSON object key")
+			}
+			if _, exists := object[key]; exists {
+				return nil, fmt.Errorf("duplicate JSON object key %q", key)
+			}
+			object[key], err = linkPropertyValue(decoder, depth+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		value = object
+	case '[':
+		array := []any{}
+		for decoder.More() {
+			element, err := linkPropertyValue(decoder, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			array = append(array, element)
+		}
+		value = array
+	default:
+		return nil, fmt.Errorf("unexpected JSON delimiter")
+	}
+	_, err = decoder.Token()
+	return value, err
+}
+
 type LinkOp struct {
 	TargetKind LinkTargetKind `json:"targetKind,omitempty"`
 	Kind       OpKind         `json:"kind"`
 	From       Ref            `json:"from"`
 	To         Ref            `json:"to"`
 	LinkKind   string         `json:"linkKind"`
+	Properties LinkProperties `json:"properties,omitempty"`
 	Metadata   *LinkMetadata  `json:"metadata,omitempty"`
 }
+
+// ValidateStoredRelationMember rejects repeated names in the structured parts
+// of one edge. The ordinary typed decoder handles missing members, nulls and
+// reference semantics. Native extension values remain opaque token strings.
+func ValidateStoredRelationMember(name string, raw []byte) error {
+	switch name {
+	case "from", "to", "parent", "metadata", "parentMetadata", "nativeExtensions":
+	default:
+		return nil
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	seen := make(map[string]bool)
+	return VisitJSONObject(raw, func(member string, value []byte) error {
+		if seen[member] {
+			return fmt.Errorf("duplicate link %s member %q", name, member)
+		}
+		seen[member] = true
+		if (name == "metadata" || name == "parentMetadata") && member == "nativeExtensions" {
+			return ValidateStoredRelationMember(member, value)
+		}
+		return nil
+	})
+}
+
+// ValidateBeadRelationMembers inspects only the graph-owned members of a
+// stored bead. Other members can contain arbitrary user fields and metadata.
+func ValidateBeadRelationMembers(raw []byte) error {
+	names := [...]string{"links", "parent", "parentMetadata"}
+	var seen [len(names)]bool
+	return VisitJSONObject(raw, func(key string, value []byte) error {
+		for i, name := range names {
+			if !strings.EqualFold(key, name) {
+				continue
+			}
+			if key != name || seen[i] {
+				return fmt.Errorf("repeated or noncanonical bead member %q", name)
+			}
+			seen[i] = true
+			if name != "links" {
+				return ValidateStoredRelationMember(name, value)
+			}
+			break
+		}
+		return nil
+	})
+}
+
+// DecodeLinkMembers reads an edge object in one pass, preserving member
+// presence before encoding/json can overwrite a duplicate or fold its case.
+// The caller supplies a fresh table of exact JSON names and destinations.
+func DecodeLinkMembers(data []byte, members map[string]any) error {
+	if !utf8.Valid(data) {
+		return fmt.Errorf("link must be valid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
+		return fmt.Errorf("expected a link object")
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := key.(string)
+		dst, known := members[name]
+		if !ok || !known {
+			return fmt.Errorf("unknown or repeated link member %q", key)
+		}
+		delete(members, name)
+		afterKey := dec.InputOffset()
+		if err := dec.Decode(dst); err != nil {
+			return err
+		}
+		switch dst.(type) {
+		case *Ref, **LinkMetadata:
+			// The bytes consumed since the key contain its colon and value.
+			// Inspect that original span before the caller publishes the
+			// decoded link. A RawMessage projection validates what it uses.
+			raw := bytes.TrimLeft(data[afterKey:dec.InputOffset()], " \t\r\n:")
+			if err := ValidateStoredRelationMember(name, raw); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("expected a single link object")
+	}
+	return nil
+}
+
+func (op *LinkOp) UnmarshalJSON(data []byte) error {
+	var v LinkOp
+	// OpenRPC permits an explicit empty string here. The write pipeline
+	// validates its value, but both wire decoders require a string member.
+	var linkKind *string
+	members := map[string]any{
+		"targetKind": &v.TargetKind, "kind": &v.Kind, "from": &v.From, "to": &v.To,
+		"linkKind": &linkKind, "properties": &v.Properties, "metadata": &v.Metadata,
+	}
+	if err := DecodeLinkMembers(data, members); err != nil {
+		return err
+	}
+	if linkKind == nil {
+		return fmt.Errorf("link operation requires a string linkKind")
+	}
+	v.LinkKind = *linkKind
+	if _, omitted := members["metadata"]; !omitted && v.Metadata == nil {
+		return fmt.Errorf("link metadata must be an object")
+	}
+	if err := v.From.Validate(); err != nil {
+		return fmt.Errorf("link from: %w", err)
+	}
+	if err := v.To.Validate(); err != nil {
+		return fmt.Errorf("link to: %w", err)
+	}
+	if err := validateLink(v); err != nil {
+		return err
+	}
+	*op = v
+	return nil
+}
+
 type CommentOp struct {
 	Kind   OpKind `json:"kind"`
 	Target Ref    `json:"target"`
@@ -362,6 +675,12 @@ func validateLink(value LinkOp) error {
 	}
 	if value.Kind != OpLink && value.Kind != OpUnlink {
 		return fmt.Errorf("link operation has kind %q", value.Kind)
+	}
+	if value.Kind != OpLink && value.Properties != nil {
+		return fmt.Errorf("properties are only valid on a link")
+	}
+	if err := ValidateLinkProperties(value.Properties); err != nil {
+		return err
 	}
 	if value.Metadata != nil {
 		if value.Kind != OpLink {
@@ -599,10 +918,7 @@ func (o *Op) UnmarshalJSON(data []byte) error {
 		decoded.Reparent = &value
 	case OpLink, OpUnlink:
 		var value LinkOp
-		if err := decodeStrict(data, &value, "kind", "from", "to", "linkKind"); err != nil {
-			return err
-		}
-		if err := validateLink(value); err != nil {
+		if err := value.UnmarshalJSON(data); err != nil {
 			return err
 		}
 		decoded.Link = &value

@@ -3,6 +3,7 @@ package composition
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,7 +12,9 @@ import (
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/core/viewops"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -132,6 +135,253 @@ func runtimeEventListContains(t *testing.T, transport *inprocess.Transport, proj
 	return false
 }
 
+func TestConfiguredHistoricalReadsUseTheOntologyAtTheRequestedRevision(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	t.Cleanup(func() { _ = store.Close() })
+	lease, err := store.Lease(ctx, "historical-ontology", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lease.Release(ctx) })
+	seed := func(changes ...conformance.FixtureChange) model.Revision {
+		t.Helper()
+		change, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return change.Revision
+	}
+	marker := model.Natural64(2)
+	catalog := func(op model.OpKind, kind string, migrated bool) conformance.FixtureChange {
+		t.Helper()
+		source := service.OntologySource{Base: ontology.LegacyDefaultDocument()}
+		if migrated {
+			source.Base, source.MigrationRevision = ontology.DeclaredDefaultDocument(), &marker
+		}
+		source.Base.Types["issue"].Fields["estimate"] = ontology.Field{Type: kind}
+		source.Base.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Name: "relates-to", Properties: map[string]ontology.Field{
+			"weight": {Type: kind},
+		}}}
+		source.Base.EdgeKinds["blocks"] = ontology.EdgeKind{Name: "blocks", Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}
+		body, err := service.MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conformance.FixtureChange{Kind: "ontology", Ref: configuredOntologyRef, Body: body, Op: op}
+	}
+	item, target := model.Ref{ID: "item"}, model.Ref{ID: "target"}
+	row := func(op model.OpKind, ref model.Ref, value json.RawMessage) conformance.FixtureChange {
+		t.Helper()
+		graph := &conformance.FixtureGraphSource{}
+		doc := pipeline.Document{Project: "b03-runtime", ID: ref.ID, Type: "issue", Fields: map[string]any{"status": "todo", "priority": 2}}
+		if value != nil {
+			doc.Fields["estimate"] = value
+			properties := model.LinkProperties{"weight": value}
+			doc.Links = []pipeline.Link{{Kind: "relates-to", To: target, Properties: properties}}
+			graph.Links = []driver.SourceLink{{Kind: "relates-to", To: target, Properties: properties}}
+		}
+		body, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conformance.FixtureChange{Kind: "bead", Ref: ref, Body: body, Graph: graph, Op: op}
+	}
+	// Reconstruct a trusted historical ledger. The later source is installed
+	// only after the numeric field and typed edge have both been removed.
+	numeric := json.RawMessage("7")
+	legacy := seed(catalog(model.OpCreate, "integer", false), row(model.OpCreate, item, numeric), row(model.OpCreate, target, nil))
+	marked := seed(catalog(model.OpPatch, "integer", true), row(model.OpPatch, item, numeric))
+	// The selected bead still belongs to its earlier integer catalog when
+	// history.get pins a later revision at which only its catalog changed.
+	newerCatalog := seed(catalog(model.OpPatch, "string", true))
+	// This damaged version has a value the future schema would accept.
+	damaged := seed(catalog(model.OpPatch, "integer", true), row(model.OpPatch, item, json.RawMessage(`"wrong while numeric"`)))
+	// The bead fields are valid at this revision. Only the edge violates its schema.
+	properties := model.LinkProperties{"weight": json.RawMessage(`"heavy"`)}
+	edgeOnly, err := json.Marshal(pipeline.Document{ID: item.ID, Type: "issue", Project: "b03-runtime",
+		Fields: map[string]any{"status": "todo", "priority": 2},
+		Links:  []pipeline.Link{{Kind: "blocks", To: target, Properties: properties}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEdge := conformance.FixtureChange{Kind: "bead", Ref: item, Body: edgeOnly, Op: model.OpPatch,
+		Graph: &conformance.FixtureGraphSource{Links: []driver.SourceLink{{Kind: "blocks", To: target, Properties: properties}}},
+	}
+	damagedEdge := seed(badEdge)
+	malformedTitle := row(model.OpPatch, item, nil)
+	malformedTitle.Body = []byte(`{"id":"item","type":"issue","project":"b03-runtime","fields":{"status":"todo","title":false}}`)
+	damagedTitle := seed(malformedTitle)
+	removed := seed(row(model.OpPatch, item, nil))
+	seed(catalog(model.OpPatch, "string", true))
+	current := seed(row(model.OpPatch, item, json.RawMessage(`"seven"`)))
+	if err := lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := Open(ctx, Config{
+		Driver: "memory", Project: "b03-runtime", Address: DefaultAddress,
+		StoreFactory: func(context.Context, string, driver.Config) (driver.Store, error) { return store, nil },
+		Ontology:     &OntologyConfig{Source: service.StaticOntologySource(configuredOntologyRef)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close(ctx) })
+	transport := inprocess.New(runtime.RPC)
+	type bead struct {
+		ID     string
+		Fields struct{ Estimate json.RawMessage }
+		Links  []struct{ Properties model.LinkProperties }
+	}
+	for _, tc := range []struct {
+		at   model.Revision
+		want string
+	}{{legacy, "7"}, {marked, "7"}, {removed, ""}, {current, `"seven"`}} {
+		t.Run("revision="+tc.at.String(), func(t *testing.T) {
+			at := map[string]any{"revision": tc.at}
+			get := runtimeJSONCall(t, transport, "bead.get", map[string]any{"id": item, "asOf": at}, "b03-runtime", "000000000000000000000000000000a1")
+			var point struct{ Bead bead }
+			if err := json.Unmarshal(get, &point); err != nil {
+				t.Fatal(err)
+			}
+			definition := map[string]any{"filter": map[string]any{"resources": []string{item.ID}}}
+			view := runtimeJSONCall(t, transport, "view.run", map[string]any{"asOf": at, "definition": definition}, "b03-runtime", "000000000000000000000000000000a3")
+			var visible struct{ Items []bead }
+			if err := json.Unmarshal(view, &visible); err != nil || len(visible.Items) != 1 || visible.Items[0].ID != item.ID || string(visible.Items[0].Fields.Estimate) != tc.want {
+				t.Fatalf("view.run = %s, %v", view, err)
+			}
+			history := runtimeJSONCall(t, transport, "history.query", map[string]any{"asOf": at, "filter": map[string]any{"resources": []string{item.ID}}}, "b03-runtime", "000000000000000000000000000000a2")
+			var page struct{ Items []bead }
+			if err := json.Unmarshal(history, &page); err != nil || len(page.Items) != 1 {
+				t.Fatalf("history.query = %s, %v", history, err)
+			}
+			version := runtimeJSONCall(t, transport, "history.get", map[string]any{"asOf": at, "ref": item}, "b03-runtime", "000000000000000000000000000000a4")
+			var historical struct{ Body bead }
+			if err := json.Unmarshal(version, &historical); err != nil {
+				t.Fatal(err)
+			}
+			for _, got := range []bead{point.Bead, page.Items[0], historical.Body} {
+				if got.ID != item.ID || string(got.Fields.Estimate) != tc.want {
+					t.Fatalf("wrong historical bead: %+v", got)
+				}
+				if tc.want == "" && len(got.Links) != 0 || tc.want != "" && (len(got.Links) != 1 || string(got.Links[0].Properties["weight"]) != tc.want) {
+					t.Fatalf("wrong historical edge: %+v", got.Links)
+				}
+			}
+		})
+	}
+	t.Run("unchanged-version-crosses-a-catalog-change", func(t *testing.T) {
+		raw := runtimeJSONCall(t, transport, "history.get", map[string]any{"ref": item, "asOf": map[string]any{"revision": newerCatalog}}, "b03-runtime", "000000000000000000000000000000a6")
+		var got struct {
+			Revision model.Revision
+			Body     bead
+		}
+		if err := json.Unmarshal(raw, &got); err != nil || got.Revision != marked || string(got.Body.Fields.Estimate) != "7" || len(got.Body.Links) != 1 || string(got.Body.Links[0].Properties["weight"]) != "7" {
+			t.Fatalf("history.get = %s, error=%v", raw, err)
+		}
+	})
+	badAt := map[string]any{"revision": damaged}
+	runtimeRefusal(t, transport, "bead.get", map[string]any{"id": item, "asOf": badAt}, "internal_error")
+	runtimeRefusal(t, transport, "history.query", map[string]any{"asOf": badAt}, "internal_error")
+	t.Run("history-validates-each-image", func(t *testing.T) {
+		runtimeRefusal(t, transport, "history.get", map[string]any{"ref": item, "asOf": map[string]any{"revision": damagedEdge}}, "internal_error")
+		for _, pair := range [][2]model.Revision{{marked, damagedEdge}, {damagedEdge, current}} {
+			runtimeRefusal(t, transport, "history.diff", map[string]any{"ref": item, "fromRevision": pair[0], "toRevision": pair[1]}, "internal_error")
+		}
+		diff := runtimeJSONCall(t, transport, "history.diff", map[string]any{"ref": item, "fromRevision": marked, "toRevision": current}, "b03-runtime", "000000000000000000000000000000a5")
+		var out service.HistoryDiff
+		if err := json.Unmarshal(diff, &out); err != nil || len(out.Patch) == 0 {
+			t.Fatalf("cross-schema diff: %s error=%v", diff, err)
+		}
+	})
+	t.Run("events-validate-both-image-pins", func(t *testing.T) {
+		// Use the release composition's materializer and the real historical
+		// rows. Both public log formats must obey the same image contract.
+		storeMeta, err := runtime.Store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, descriptor := range []bool{false, true} {
+			for _, pair := range [][2]model.Revision{{marked, current}, {marked, damagedEdge}, {damagedEdge, current}} {
+				set := model.Changeset{Incarnation: storeMeta.Incarnation, Revision: pair[1], Kind: model.ChangesetWrite,
+					Principal: model.PrincipalRef{Kind: "system", ID: "test"}, Changes: []model.ChangeRecord{{Ref: item, Op: model.OpLink, FromRevision: pair[0], ChangedPaths: []string{"/links"}}}}
+				if descriptor {
+					set.Events = []model.EventDescriptor{{Index: "0", ChangeIndex: "0", Type: model.EventBeadLinked, Resource: model.AuditResource{Kind: "bead", Ref: item},
+						Provenance: model.EventProvenance{Method: "bead.link", Chain: []string{}, SetBy: map[string]string{"links": "request"}, Cause: model.EventCause{Root: "fixture", Chain: []string{}}}}}
+				}
+				event, err := runtime.Dispatcher.Reader.Materializer.Materialize(ctx, set, 0)
+				if pair[0] == damagedEdge || pair[1] == damagedEdge {
+					var typed *model.Error
+					if !errors.As(err, &typed) || typed.Data.Code != "internal_error" || event.Before != nil || event.After != nil {
+						t.Fatalf("bad event pins %v descriptor=%v: %+v %v", pair, descriptor, event, err)
+					}
+					continue
+				}
+				if err != nil || event.Before == nil || event.After == nil {
+					t.Fatalf("valid event pins %v descriptor=%v: %+v %v", pair, descriptor, event, err)
+				}
+				weight := func(image map[string]any) any {
+					return image["links"].([]any)[0].(map[string]any)["properties"].(map[string]any)["weight"]
+				}
+				if weight(event.Before) != json.Number("7") || weight(event.After) != "seven" {
+					t.Fatalf("raw historical weights: %v %v", event.Before, event.After)
+				}
+			}
+		}
+	})
+	// Historical content uses its original schema. Request vocabulary comes
+	// from the serving API, which has already retired the numeric selector.
+	runtimeRefusal(t, transport, "history.query", map[string]any{"asOf": map[string]any{"revision": legacy}, "filter": map[string]any{"priority": 2}}, "invalid_params")
+	runtimeRefusal(t, transport, "view.run", map[string]any{
+		"asOf": map[string]any{"revision": damagedTitle}, "countOnly": true,
+		"definition": map[string]any{"filter": map[string]any{"query": "title=search"}},
+	}, "internal_error")
+	// Exercise both historical and current reads through normal RPC dispatch.
+	// A narrow projection, an exact count and an aggregate all consume the image.
+	if _, err := conformance.Seed(ctx, runtime.Store, runtime.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{badEdge}); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []model.Revision{damagedEdge, ""} {
+		for _, mode := range []string{"page", "count", "group"} {
+			t.Run("typed-edge/"+at.String()+"/"+mode, func(t *testing.T) {
+				def := map[string]any{"filter": map[string]any{"resources": []string{item.ID}}, "fields": []string{}}
+				params := map[string]any{"definition": def}
+				if at != "" {
+					params["asOf"] = map[string]any{"revision": at}
+				}
+				switch mode {
+				case "count":
+					params["countOnly"] = true
+				case "group":
+					def["groupBy"] = []string{"type"}
+				}
+				runtimeRefusal(t, transport, "view.run", params, "internal_error")
+			})
+		}
+	}
+
+	t.Run("shadowed-links-on-public-read-and-write", func(t *testing.T) {
+		shadowed := row(model.OpPatch, item, nil)
+		shadowed.Body = []byte(`{"id":"item","type":"issue","project":"b03-runtime","fields":{"status":"todo","priority":2},"links":[{"kind":"blocks","to":{"id":"target"},"properties":{"weight":true}}],"links":[]}`)
+		set, err := conformance.Seed(ctx, runtime.Store, runtime.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{shadowed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := map[string]any{"revision": set.Revision}
+		runtimeRefusal(t, transport, "bead.get", map[string]any{"id": item}, "internal_error")
+		runtimeRefusal(t, transport, "history.get", map[string]any{"ref": item, "asOf": at}, "internal_error")
+		runtimeRefusal(t, transport, "history.diff", map[string]any{"ref": item, "fromRevision": current, "toRevision": set.Revision}, "internal_error")
+		runtimeRefusal(t, transport, "view.run", map[string]any{"definition": map[string]any{"filter": map[string]any{"resources": []string{item.ID}}}, "asOf": at}, "internal_error")
+		runtimeRefusal(t, transport, "bead.update", map[string]any{"id": item, "fields": map[string]any{"title": "unrelated change"}}, "invalid_params")
+		after, err := runtime.Store.Meta(ctx)
+		if err != nil || after.Head != set.Revision {
+			t.Fatalf("rejected update changed head: %+v %v", after, err)
+		}
+	})
+
+}
+
 func TestConfiguredOntologyRuntimeLoadsCatalogAndAuditsLifecycle(t *testing.T) {
 	body := configuredSourceBody(t)
 	store := seedConfiguredStore(t, "ontology", body)
@@ -249,6 +499,14 @@ func TestConfiguredOntologyRuntimeLoadsCatalogAndAuditsLifecycle(t *testing.T) {
 }
 
 func TestConfiguredOntologyStartupRefusesInvalidSourceAndClosesStore(t *testing.T) {
+	indexed := ontology.DefaultDocument()
+	indexed.EdgeKinds = map[string]ontology.EdgeKind{
+		"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean"}}, Indexes: []ontology.EdgePropertyIndex{{Name: "verification", Property: "verified"}}},
+	}
+	indexedBody, err := service.MarshalOntologySource(service.OntologySource{Base: indexed})
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name      string
 		kind      string
@@ -258,6 +516,7 @@ func TestConfiguredOntologyStartupRefusesInvalidSourceAndClosesStore(t *testing.
 		{name: "missing", wantError: "source is absent"},
 		{name: "wrong-kind", kind: "config", body: configuredSourceBody(t), wantError: "wrong kind"},
 		{name: "malformed", kind: "ontology", body: []byte(`{"base":{},"unsupported":true}`), wantError: "decode installed ontology source"},
+		{name: "uncertified-edge-property-index", kind: "ontology", body: indexedBody, wantError: "durable edge property index coverage is unavailable"},
 		{name: "valid-json-uncompilable", kind: "ontology", body: uncompilableSourceBody(t), wantError: "compile installed ontology source"},
 	}
 	for _, tc := range cases {
@@ -495,4 +754,157 @@ func TestConfiguredOntologyInstalledAuthorityRequiresReadAdapterAndDisablesApply
 		runtimeRefusal(t, transport, "ontology.get", map[string]any{}, "forbidden")
 		runtimeRefusal(t, transport, "event.list", map[string]any{"filter": map[string]any{}, "limit": 100}, "authz_postfilter_cap")
 	})
+}
+
+func TestConfiguredBlockerExplanationAuthorizesBeforeEvaluatingStoredTargets(t *testing.T) {
+	ctx := context.Background()
+	doc := ontology.LegacyDefaultDocument()
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"blocks": {Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}}
+	source, err := service.MarshalOntologySource(service.OntologySource{Base: doc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := seedConfiguredStore(t, "ontology", source)
+	waiter, spawner, hidden := model.Ref{ID: "waiter"}, model.Ref{ID: "spawner"}, model.Ref{ID: "concealed"}
+	visible := false
+	hiddenOntologyReads := 0
+	locate := func(project string) (model.Ref, error) {
+		if project == "private" {
+			hiddenOntologyReads++
+		}
+		return configuredOntologyRef, nil
+	}
+	host, err := Open(ctx, Config{
+		Driver: "memory", Project: "b03-runtime", Address: DefaultAddress,
+		StoreFactory:          func(context.Context, string, driver.Config) (driver.Store, error) { return store, nil },
+		Ontology:              &OntologyConfig{Source: service.StaticOntologySource(configuredOntologyRef)},
+		ViewReader:            compositionViews{"items": {Filter: &viewops.Filter{}}},
+		DirectBlockerOntology: locate,
+		AuthorizeRead: func(_ context.Context, _ model.PrincipalRef, row model.ResourceRef, project string) error {
+			if row.Ref.ID == "remote" || row.Ref.ID == "missing" {
+				return fmt.Errorf("unexpected target authorization for %q", row.Ref.ID)
+			}
+			if row.Ref.ID == hidden.ID {
+				if project != "private" {
+					return fmt.Errorf("wrong authorization project %q", project)
+				}
+				if !visible {
+					return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.Close(ctx) })
+	seed := func(op model.OpKind, ref model.Ref, project, status string, parent *model.Ref, links ...pipeline.Link) {
+		t.Helper()
+		body, err := json.Marshal(pipeline.Document{ID: ref.ID, Type: "issue", Project: project, Parent: parent, Fields: map[string]any{"status": status}, Links: links})
+		if err != nil {
+			t.Fatal(err)
+		}
+		graph := &conformance.FixtureGraphSource{Parent: parent}
+		for _, link := range links {
+			if link.TargetKind != model.LinkTargetExternal {
+				graph.Links = append(graph.Links, driver.SourceLink{Kind: link.Kind, To: link.To, Properties: link.Properties})
+			}
+		}
+		if _, err := conformance.Seed(ctx, host.Store, host.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Kind: "bead", Ref: ref, Op: op, Body: body, Graph: graph}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	await := func(ref model.Ref) pipeline.Link {
+		return pipeline.Link{Kind: "waits-for", To: ref, Metadata: &model.LinkMetadata{Gate: "all-children"}}
+	}
+	corrupt := pipeline.Link{Kind: "blocks", To: waiter, Properties: model.LinkProperties{"weight": json.RawMessage(`"private-value"`)}}
+	seed(model.OpCreate, spawner, "b03-runtime", "todo", nil)
+	seed(model.OpCreate, hidden, "private", "todo", nil, corrupt)
+	seed(model.OpCreate, model.Ref{ID: "remote"}, "local-collision", "todo", nil, corrupt)
+	seed(model.OpCreate, waiter, "b03-runtime", "todo", nil, await(spawner), await(hidden), pipeline.Link{Kind: "blocks", To: hidden},
+		pipeline.Link{Kind: "blocks", To: model.Ref{ID: "missing"}}, pipeline.Link{Kind: "blocks", To: model.Ref{ID: "remote"}, TargetKind: model.LinkTargetExternal})
+	transport := inprocess.New(host.RPC)
+	params := func() map[string]any { return map[string]any{"viewId": "items", "itemId": waiter.ID} }
+	check := func(want viewops.DirectBlockerState) {
+		t.Helper()
+		raw := runtimeJSONCall(t, transport, "view.explain", params(), "b03-runtime", "000000000000000000000000000000bf")
+		var got viewops.ExplainResult
+		if err := json.Unmarshal(raw, &got); err != nil || got.DirectBlockers == nil || got.DirectBlockers.HiddenCount != 2 || got.HiddenBlockers != 2 || len(got.DirectBlockers.Edges) != 3 {
+			t.Fatalf("hidden explanation %s, %v", raw, err)
+		}
+		expected := map[string]viewops.DirectBlockerState{spawner.ID: want, "missing": viewops.DirectBlockerUnknown, "remote": viewops.DirectBlockerUnknown}
+		for _, edge := range got.DirectBlockers.Edges {
+			if state, ok := expected[edge.Blocker.ID]; !ok || state != edge.State {
+				t.Fatalf("unexpected visible edge %+v in %s", edge, raw)
+			}
+			delete(expected, edge.Blocker.ID)
+		}
+		if len(expected) != 0 || strings.Contains(string(raw), hidden.ID) || strings.Contains(string(raw), "private") {
+			t.Fatalf("concealed target disclosed in %s", raw)
+		}
+	}
+	check(viewops.DirectBlockerSatisfied)
+	if hiddenOntologyReads != 0 {
+		t.Fatalf("looked up the ontology of an unrelated concealed target %d times", hiddenOntologyReads)
+	}
+
+	// Once this row is also a direct child of a readable spawner, its status
+	// participates in that aggregate. Its unrelated malformed edge remains private.
+	seed(model.OpPatch, hidden, "private", "todo", &spawner)
+	check(viewops.DirectBlockerUnsatisfied)
+	for _, tc := range []struct {
+		status string
+		want   viewops.DirectBlockerState
+	}{
+		{"todo", viewops.DirectBlockerUnsatisfied}, {"done", viewops.DirectBlockerSatisfied}, {"unknown-status", viewops.DirectBlockerUnknown},
+	} {
+		seed(model.OpPatch, hidden, "private", tc.status, &spawner, corrupt)
+		check(tc.want)
+	}
+	if hiddenOntologyReads == 0 {
+		t.Fatal("the child aggregate skipped the child's project ontology")
+	}
+
+	// The trusted evaluator and a view granted access both reject this image.
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	_, err = service.ReadDirectBlockers(ctx, reader, service.DirectBlockerRequest{Dependent: waiter, Ontology: locate})
+	var invalid *model.Error
+	if !errors.As(err, &invalid) || invalid.Data.Code != "internal_error" {
+		t.Fatalf("trusted evaluator accepted corrupt image: %v", err)
+	}
+	visible = true
+	runtimeRefusal(t, transport, "view.explain", params(), "internal_error")
+	// Last-member-wins decoding could mistake a concealed child for a nonmember
+	// and turn an incomplete all-children predicate into a satisfied verdict.
+	for name, route := range map[string]string{
+		"duplicate-kind":        `"links":[{"kind":"parent-child","kind":"relates-to","to":{"id":"spawner"}}]`,
+		"case-folded-kind":      `"links":[{"Kind":"parent-child","to":{"id":"spawner"}}]`,
+		"duplicate-target-kind": `"links":[{"kind":"parent-child","targetKind":"local","targetKind":"external","to":{"id":"spawner"}}]`,
+		"duplicate-parent-id":   `"parent":{"id":"spawner","id":"another"}`,
+		"duplicate-links":       `"links":[{"kind":"parent-child","to":{"id":"spawner"}}],"links":[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"id":"concealed","type":"issue","project":"private","fields":{"status":"todo"},` + route + `}`)
+			_, err := conformance.Seed(ctx, store, host.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+				Ref: hidden, Kind: "bead", Op: model.OpPatch, Body: body, Graph: &conformance.FixtureGraphSource{},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			visible = false
+			check(viewops.DirectBlockerUnknown)
+			visible = true
+			runtimeRefusal(t, transport, "view.explain", params(), "internal_error")
+		})
+	}
+
 }

@@ -300,14 +300,7 @@ func (h *consumerHost) bind() {
 		AuthorizeRead: func(ctx context.Context, by model.PrincipalRef, resource model.ResourceRef, _ string) error {
 			return h.read(ctx, by, "view.explain", resource.Ref)
 		},
-		DirectBlockers: func(ctx context.Context, reader driver.Reader, dependent model.Ref, limit int) (viewops.DirectBlockerVerdict, error) {
-			verdict, err := service.ReadDirectBlockers(ctx, reader, service.DirectBlockerRequest{Dependent: dependent, Ontology: service.StaticOntologySource(h.sourceID), Limit: limit})
-			out := viewops.DirectBlockerVerdict{Edges: make([]viewops.DirectBlockerEdge, 0, len(verdict.Edges))}
-			for _, edge := range verdict.Edges {
-				out.Edges = append(out.Edges, viewops.DirectBlockerEdge{Blocker: edge.Blocker, TargetKind: edge.TargetKind, Kind: edge.Kind, State: viewops.DirectBlockerState(edge.State), Reason: edge.Reason})
-			}
-			return out, err
-		},
+		DirectBlockers: viewops.PinnedDirectBlockers(service.StaticOntologySource(h.sourceID)),
 	})
 	if err != nil {
 		f.t.Fatal(err)

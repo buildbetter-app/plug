@@ -37,6 +37,9 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	if err := dec.Decode(new(any)); err != io.EOF || doc.ID == "" || doc.Type == "" || doc.Fields == nil {
 		return doc, failure("invalid_params", "invalid bead document")
 	}
+	if err := model.ValidateBeadRelationMembers(raw); err != nil {
+		return doc, failure("invalid_params", "invalid stored bead relation")
+	}
 	for _, at := range []*time.Time{doc.CreatedAt, doc.StartedAt, doc.ClosedAt} {
 		if at != nil && at.IsZero() {
 			return doc, failure("invalid_params", "invalid stored lifecycle time")
@@ -60,6 +63,9 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	parent, err := pipeline.HierarchyParent(doc)
 	if err != nil {
 		return doc, err
+	}
+	if err := doc.ValidateLinkIdentities(); err != nil {
+		return doc, failure("invalid_params", "invalid stored link target")
 	}
 	doc.Parent = parent
 	// Preserve member presence before Go zero values erase null/empty provenance.
@@ -131,13 +137,53 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 			return doc, failure("invalid_params", "status must be a string")
 		}
 	}
-	if _, violations := ontology.IsTemplate(state(doc)); len(violations) != 0 {
-		return doc, violationsError(violations)
-	}
-	if _, err := priority(doc); err != nil {
+
+	return doc, nil
+}
+
+func (o *Ontology) decodeRecord(record driver.Record) (pipeline.Document, error) {
+	doc, err := decodeDocument(record.Body)
+	if err != nil {
 		return doc, err
 	}
+	return doc, ValidateStoredBead(o.effective(doc.Project), doc, record.Revision)
+}
+
+// Get and historical pages decode with the contract visible to their reader.
+// A current Get retains the existing runtime resolver, including when called
+// during an ordinary write.
+func (s *Service) beadReadDecoder(ctx context.Context, reader driver.Reader, historical bool) func(driver.Record) (pipeline.Document, error) {
+	resolve := func(project string) (ontology.Effective, error) { return s.ontology.effective(project), nil }
+	if historical && s.historicalOntology != nil {
+		resolve = historicalOntologyResolver(ctx, reader, s.historicalOntology)
+	}
+	return func(record driver.Record) (pipeline.Document, error) {
+		return decodeBeadWithContract(record, resolve)
+	}
+}
+
+func decodeBeadWithContract(record driver.Record, resolve func(string) (ontology.Effective, error)) (pipeline.Document, error) {
+	doc, err := decodeDocument(record.Body)
+	if err != nil || !record.Ref.IsID() || doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
+		return doc, failure("internal_error", "invalid persisted bead")
+	}
+	contract, err := resolve(doc.Project)
+	if err != nil {
+		return doc, err
+	}
+	if err := ValidateStoredBead(contract, doc, record.Revision); err != nil {
+		return doc, failure("internal_error", "invalid persisted bead")
+	}
 	return doc, nil
+}
+
+// ValidateStoredBead checks a structurally decoded image against the field
+// epoch and edge declarations visible in its content snapshot.
+func ValidateStoredBead(contract ontology.Effective, doc pipeline.Document, revision model.Revision) error {
+	if err := violationsError(contract.CheckStoredFields(doc.Type, doc.Fields, revision)); err != nil {
+		return err
+	}
+	return pipeline.ValidateDocumentEdges(doc, contract)
 }
 
 func priority(doc pipeline.Document) (int, error) {
@@ -148,7 +194,17 @@ func priority(doc pipeline.Document) (int, error) {
 // scanBeads reads one pinned snapshot, including every page, and never reports
 // a partial graph as complete. ClaimNext relies on this uncapped lazy walk so
 // large ready sets remain traversable without a hidden terminal null.
-func scanBeads(ctx context.Context, r queryReader) (map[string]storedBead, error) {
+func (o *Ontology) scanBeads(ctx context.Context, r queryReader) (map[string]storedBead, error) {
+	return scanBeadRecords(ctx, r, func(record driver.Record) (pipeline.Document, error) {
+		doc, err := o.decodeRecord(record)
+		if err != nil {
+			return doc, failure("internal_error", "invalid persisted bead")
+		}
+		return doc, nil
+	})
+}
+
+func scanBeadRecords(ctx context.Context, r queryReader, decode func(driver.Record) (pipeline.Document, error)) (map[string]storedBead, error) {
 	graph := map[string]storedBead{}
 	var cursor *driver.Cursor
 	for {
@@ -157,8 +213,11 @@ func scanBeads(ctx context.Context, r queryReader) (map[string]storedBead, error
 			return nil, mapped(err)
 		}
 		for _, record := range page.Items {
-			doc, err := decodeDocument(record.Body)
-			if err != nil || doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
+			doc, err := decode(record)
+			if err != nil {
+				return nil, err
+			}
+			if doc.ID != record.Ref.ID || !record.Ref.Branch.IsZero() {
 				return nil, failure("internal_error", "invalid persisted bead")
 			}
 			if _, exists := graph[doc.ID]; exists {
@@ -185,8 +244,7 @@ func state(doc pipeline.Document) ontology.BeadState {
 		}
 	}
 	status, _ := doc.Fields["status"].(string)
-	template, _ := doc.Fields["template"].(bool)
-	return ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Template: template, Fields: fields}
+	return ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Fields: fields}
 }
 
 func (o *Ontology) noOpenBlockers(doc pipeline.Document, graph map[string]storedBead) (bool, error) {
@@ -358,7 +416,7 @@ func beadValue(row storedBead) (Bead, error) {
 	createdAt, _ := doc.CreationTime()
 	bead := Bead{ID: doc.ID, Type: doc.Type, Project: doc.Project, Revision: row.record.Revision, Status: state(doc).Status, Fields: doc.Fields, Metadata: metadata, Labels: append([]string(nil), doc.Labels...), Parent: parent, Blocked: doc.Fields["blocked"] == true, CreatedAt: createdAt}
 	for _, link := range doc.Links {
-		bead.Links = append(bead.Links, workflowplugin.RelationView{From: doc.ID, To: link.To, Kind: link.Kind, Metadata: link.Metadata})
+		bead.Links = append(bead.Links, workflowplugin.RelationView{From: doc.ID, To: link.To, Kind: link.Kind, Properties: link.Properties.Clone(), Metadata: link.Metadata})
 	}
 	return bead, nil
 }

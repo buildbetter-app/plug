@@ -96,8 +96,13 @@ func TestStrictConfigUnionCompleteRawAndEffectiveImage(t *testing.T) {
 	if len(doc.Types) != 4 || len(doc.Workflows) != 1 || len(doc.Workflows["issue"].Statuses) != 11 {
 		t.Fatalf("incomplete union document: %+v", doc)
 	}
+	wantFields := map[string]ontology.Field{
+		"title": {Type: "string"}, "description": {Type: "string"},
+		"labels": {Type: "strings"}, "blocked": {Type: "boolean"},
+	}
 	for _, name := range []string{"issue", "decision", "proposal", "incident"} {
-		if typ, ok := doc.Types[name]; !ok || typ.Workflow != "issue" || len(typ.Fields) != 4 || typ.Fields["labels"].Type != "strings" || !reflect.DeepEqual(typ.Fields["blocked"], ontology.Field{Type: "boolean"}) {
+		typ, ok := doc.Types[name]
+		if !ok || typ.Workflow != "issue" || !reflect.DeepEqual(typ.Fields, wantFields) {
 			t.Fatalf("missing effective type %s: %+v", name, typ)
 		}
 	}

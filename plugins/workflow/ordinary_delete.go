@@ -207,7 +207,7 @@ func (p *Provider) prepareOrdinaryDelete(ctx context.Context, by model.Principal
 		if err != nil {
 			return nil, err
 		}
-		relation := relationState{From: link.From.ID, To: link.To, Kind: strings.TrimSpace(link.LinkKind)}
+		relation := relationState{From: link.From.ID, To: link.To, Kind: strings.TrimSpace(link.LinkKind), Properties: link.Properties.Clone()}
 		found := false
 		if fromWorkflow {
 			item.Links, found = removeDeleteRelations(item.Links, relation)

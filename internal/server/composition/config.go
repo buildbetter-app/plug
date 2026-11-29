@@ -478,8 +478,11 @@ func loadConfiguredOntology(ctx context.Context, store driver.Store, meta driver
 	if err != nil {
 		return nil, ontology.Snapshot{}, fmt.Errorf("composition: decode installed ontology source: %w", err)
 	}
-	compiled, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins)
+	compiled, problems := source.Compile(rows[0].Revision)
 	if len(problems) != 0 {
+		if problem := problems[0]; problem.Code == model.CodeUnsupported {
+			return nil, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %s: %s", problem.Path, problem.Message)
+		}
 		return nil, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %d problem(s)", len(problems))
 	}
 	// Force the selected effective overlay through the same detached snapshot
@@ -590,11 +593,6 @@ func openStore(ctx context.Context, config Config) (driver.Store, error) {
 }
 
 func (r *Runtime) bind(config Config, previous *Runtime) error {
-	// Renewal is already running. Complete the current-image upgrade before
-	// any request is admitted; ordinary writes retain their two-second pre phase.
-	if err := pipeline.BuildSourceIndexes(r.ctx, r.Store, r.Lease); err != nil {
-		return fmt.Errorf("composition: activate graph source indexes: %w", err)
-	}
 	meta, err := r.Store.Meta(r.ctx)
 	if err != nil {
 		return fmt.Errorf("composition: read store metadata: %w", err)
@@ -662,11 +660,14 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			}
 		}
 	}
-	var ontologyRuntime *service.Ontology
-	if config.Ontology == nil || config.NativeImportOntology && meta.Head.IsZero() {
-		ontologyRuntime = service.NewOntology(nil)
-	} else {
-		ontologyRuntime = service.NewOntology(ontologySnapshot.Effective)
+	ontologyRuntime := service.NewOntology(nil)
+	if config.Ontology != nil && !(config.NativeImportOntology && meta.Head.IsZero()) {
+		ontologyRuntime.Refresh(ontologySnapshot)
+	}
+	// Renewal is already running. Complete the current-image upgrade before
+	// any request is admitted; ordinary writes retain their two-second pre phase.
+	if err := pipeline.BuildSourceIndexesWithOntology(r.ctx, r.Store, r.Lease, ontologyRuntime); err != nil {
+		return fmt.Errorf("composition: activate graph source indexes: %w", err)
 	}
 	ontology := ontologyRuntime
 	r.ontologyRuntime = ontologyRuntime
@@ -715,10 +716,16 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		trusted:  config.EventAuthorization,
 		required: func() bool { return eventAuthorizationRequired(config, authConfig) },
 	}
+	workflowPermissionConfigured := authConfig.AuthorizationInstalled != nil || config.Ontology != nil && config.Ontology.Authorizer != nil
 	serviceOptions := []service.Option{
 		service.WithOntology(ontology),
+		service.WithWorkflowOntologySource(ontologyLocator, workflowPermissionConfigured),
+		service.WithHistoricalOntology(ontologyLocator),
 		service.WithRollbackWindow(config.RollbackWindow),
 		service.WithReverseConverter(r.reverseConverter),
+	}
+	if config.NativeImportOntology && meta.Head.IsZero() {
+		serviceOptions = append(serviceOptions, service.WithBootstrapHistoricalOntology())
 	}
 	if config.EventAuthorization != nil || !eventAuthorization.required() {
 		serviceOptions = append(serviceOptions, service.WithEventProvider(eventProvider))
@@ -740,6 +747,12 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	r.Service = service.New(r.Store, r.Lease, writer, serviceOptions...)
 	if err := r.bindSourceWorkflow(r.ctx, meta, previous); err != nil {
 		return fmt.Errorf("composition: recover source workflow: %w", err)
+	}
+	// Recovery already validates source providers before installing them.
+	if !r.Service.SourceRuntimeInstalled() {
+		if err := r.Service.ValidateWorkflowCheckpoint(r.ctx); err != nil {
+			return fmt.Errorf("composition: validate workflow checkpoint edges: %w", err)
+		}
 	}
 	var ontologyService *ontologyops.Service
 	if config.Ontology != nil {
@@ -810,7 +823,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	eventReader := &coreevents.Reader{
 		Log:           servertsevents.Log{Store: r.Store},
-		Materializer:  servertsevents.HistoryMaterializer{Store: r.Store},
+		Materializer:  servertsevents.HistoryMaterializer{Store: r.Store, ValidateBead: r.Service.ValidateHistoricalBead},
 		Authorization: eventAuthorization,
 	}
 	eventService := &servertsevents.Service{Reader: eventReader, Cursors: cursors}
@@ -855,27 +868,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	var directBlockers viewops.DirectBlockerSource
 	if config.DirectBlockerOntology != nil {
-		directBlockers = func(ctx context.Context, reader driver.Reader, dependent model.Ref, limit int) (viewops.DirectBlockerVerdict, error) {
-			verdict, err := service.ReadDirectBlockers(ctx, reader, service.DirectBlockerRequest{
-				Dependent: dependent,
-				Ontology:  config.DirectBlockerOntology,
-				Limit:     limit,
-			})
-			if err != nil {
-				return viewops.DirectBlockerVerdict{}, err
-			}
-			out := viewops.DirectBlockerVerdict{Edges: make([]viewops.DirectBlockerEdge, 0, len(verdict.Edges))}
-			for _, edge := range verdict.Edges {
-				out.Edges = append(out.Edges, viewops.DirectBlockerEdge{
-					Blocker:    edge.Blocker,
-					TargetKind: edge.TargetKind,
-					Kind:       edge.Kind,
-					State:      viewops.DirectBlockerState(edge.State),
-					Reason:     edge.Reason,
-				})
-			}
-			return out, nil
-		}
+		directBlockers = viewops.PinnedDirectBlockers(config.DirectBlockerOntology)
+	}
+	var bootstrapOntology *service.Ontology
+	if config.NativeImportOntology && meta.Head.IsZero() {
+		bootstrapOntology = ontology
 	}
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
 		Views:                config.ViewReader,
@@ -885,6 +882,8 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		EpicProgress:         config.EpicProgress,
 		ParentProjection:     config.ParentProjection,
 		DirectBlockers:       directBlockers,
+		OntologySource:       ontologyLocator,
+		BootstrapOntology:    bootstrapOntology,
 		StaleOntologySource:  staleOntologySource,
 		StaleDefaultOntology: ontology,
 		ProjectionStatus:     r.ProjectionStatus,

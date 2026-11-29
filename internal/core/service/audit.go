@@ -12,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // OntologySource is the internal body of one protected ontology record. It is
@@ -19,9 +20,20 @@ import (
 // plugin or transport resource schema. The digest is always computed from the
 // decoded documents and is never accepted from the stored body.
 type OntologySource struct {
-	Base     ontology.Document            `json:"base"`
-	Overlays map[string]ontology.Document `json:"overlays,omitempty"`
-	Plugins  ontology.PluginCatalog       `json:"plugins,omitempty"`
+	Base              ontology.Document            `json:"base"`
+	Overlays          map[string]ontology.Document `json:"overlays,omitempty"`
+	Plugins           ontology.PluginCatalog       `json:"plugins,omitempty"`
+	MigrationRevision *model.Revision              `json:"migrationRevision,omitempty"`
+}
+
+// Compile binds the protected source's migration boundary to runtime field
+// interpretation. The snapshot digest still identifies its authored definitions.
+func (s OntologySource) Compile(sourceRevision model.Revision) (ontology.Snapshot, []ontology.Problem) {
+	snapshot, problems := ontology.Compile(s.Base, s.Overlays, s.Plugins)
+	if len(problems) != 0 {
+		return snapshot, problems
+	}
+	return snapshot.AtSourceRevision(sourceRevision, s.MigrationRevision)
 }
 
 // OntologySourceLocator selects the protected source record for a bead's
@@ -34,6 +46,124 @@ type OntologySourceLocator func(project string) (model.Ref, error)
 // durable and pinned because the adapter reads the record on every decision.
 func StaticOntologySource(ref model.Ref) OntologySourceLocator {
 	return func(string) (model.Ref, error) { return ref, nil }
+}
+
+// PinnedOntologies compiles each protected source at most once for one content
+// reader. Different project overlays, and consumers with different locators,
+// can share that source without sharing results across revisions.
+type PinnedOntologies struct {
+	ctx     context.Context
+	reader  driver.Reader
+	sources map[string]*ontology.Snapshot
+}
+
+func NewPinnedOntologies(ctx context.Context, reader driver.Reader) *PinnedOntologies {
+	return &PinnedOntologies{ctx: ctx, reader: reader, sources: make(map[string]*ontology.Snapshot)}
+}
+
+// Lookup distinguishes an absent protected source from an invalid one. Only a
+// host with an explicit bootstrap default may interpret absence as a default.
+func (p *PinnedOntologies) Lookup(locate OntologySourceLocator, project string) (ontology.Effective, bool, error) {
+	if locate == nil {
+		return ontology.Effective{}, false, failure("invalid_params", "a protected ontology source locator is required")
+	}
+	ref, err := locate(project)
+	if err != nil {
+		return ontology.Effective{}, false, err
+	}
+	if ref.Validate() != nil || !protectedOntologyRef(ref) {
+		return ontology.Effective{}, false, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
+	}
+	source, cached := p.sources[ref.ID]
+	if !cached {
+		snapshot, available, err := readOntologySnapshot(p.ctx, p.reader, ref)
+		if err != nil {
+			return ontology.Effective{}, false, err
+		}
+		if available {
+			source = &snapshot
+		}
+		p.sources[ref.ID] = source
+	}
+	if source == nil {
+		return ontology.Effective{}, false, nil
+	}
+	return source.Effective(project), true, nil
+}
+
+func (p *PinnedOntologies) Require(locate OntologySourceLocator, project string) (ontology.Effective, error) {
+	effective, ok, err := p.Lookup(locate, project)
+	if err == nil && !ok {
+		err = failure("invalid_params", "protected ontology is absent at the requested revision")
+	}
+	return effective, err
+}
+
+func historicalOntologyResolver(ctx context.Context, reader driver.Reader, locate OntologySourceLocator) func(string) (ontology.Effective, error) {
+	pinned := NewPinnedOntologies(ctx, reader)
+	return func(project string) (ontology.Effective, error) { return pinned.Require(locate, project) }
+}
+
+// readOntologySnapshot loads the protected source visible in the caller's
+// reader. Callers determine whether an absent source can produce a result.
+func readOntologySnapshot(ctx context.Context, reader driver.Reader, ref model.Ref) (ontology.Snapshot, bool, error) {
+	row, err := readOntologyRecord(ctx, reader, ref)
+	if err != nil || row == nil {
+		return ontology.Snapshot{}, false, err
+	}
+	snapshot, err := compileOntologyRecord(row)
+	return snapshot, err == nil, err
+}
+
+type ontologyRecordReader interface {
+	Snapshot() driver.View
+	Get(context.Context, []model.Ref) ([]driver.Record, error)
+}
+
+// readOntologyRecord verifies identity and revision even on compiled-cache hits.
+func readOntologyRecord(ctx context.Context, reader ontologyRecordReader, ref model.Ref) (*driver.Record, error) {
+	rows, err := reader.Get(ctx, []model.Ref{ref})
+	if err != nil {
+		return nil, mapped(err)
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	if len(rows) != 1 || rows[0].Kind != "ontology" || !sameResolvedRef(rows[0].Ref, ref) ||
+		rows[0].Revision == "" || rows[0].Revision.Validate() != nil {
+		return nil, failure("invalid_params", "invalid protected ontology record in the snapshot")
+	}
+	at := reader.Snapshot().At
+	if at == nil {
+		return nil, failure("invalid_params", "protected ontology requires a pinned snapshot")
+	}
+	if order, err := rows[0].Revision.Compare(*at); err != nil || order > 0 {
+		return nil, failure("invalid_params", "protected ontology source exceeds snapshot revision")
+	}
+	return &rows[0], nil
+}
+
+// A service belongs to one store. A protected record's identity, revision and
+// store incarnation identify its immutable compiled source across requests.
+type compiledOntologySnapshot struct {
+	incarnation string
+	ref         model.Ref
+	revision    model.Revision
+	snapshot    ontology.Snapshot
+}
+
+// compiledOntology shares only immutable source rows, identified by their
+// verified protected reference, record revision and store incarnation.
+func (s *Service) compiledOntology(incarnation string, row *driver.Record) (ontology.Snapshot, error) {
+	cached := s.ontologySourceCache.Load()
+	if cached != nil && cached.incarnation == incarnation && cached.ref == row.Ref && cached.revision == row.Revision {
+		return cached.snapshot, nil
+	}
+	snapshot, err := compileOntologyRecord(row)
+	if err == nil {
+		s.ontologySourceCache.Store(&compiledOntologySnapshot{incarnation: incarnation, ref: row.Ref, revision: row.Revision, snapshot: snapshot})
+	}
+	return snapshot, err
 }
 
 // TrackedOntologyAudit is the service-owned implementation of the optional
@@ -138,7 +268,7 @@ func (a *TrackedOntologyAudit) DecideConditional(ctx context.Context, change por
 	if err != nil {
 		return port.ConditionalDecision{}, auditError("unsupported protected ontology source: " + err.Error())
 	}
-	snapshot, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins)
+	snapshot, problems := source.Compile(rows[0].Revision)
 	if len(problems) != 0 {
 		return port.ConditionalDecision{}, auditError("protected ontology source does not compile")
 	}
@@ -213,7 +343,7 @@ func DecodeOntologySource(raw []byte) (OntologySource, error) {
 		return OntologySource{Base: base}, nil
 	}
 	for key := range object {
-		if key != "base" && key != "overlays" && key != "plugins" {
+		if key != "base" && key != "overlays" && key != "plugins" && key != "migrationRevision" {
 			return OntologySource{}, fmt.Errorf("unknown source member %q", key)
 		}
 	}
@@ -230,6 +360,17 @@ func DecodeOntologySource(raw []byte) (OntologySource, error) {
 		return OntologySource{}, err
 	}
 	source := OntologySource{Base: base}
+	if revisionValue, present := object["migrationRevision"]; present {
+		data, err := json.Marshal(revisionValue)
+		if err != nil {
+			return OntologySource{}, err
+		}
+		var revision model.Revision
+		if err := json.Unmarshal(data, &revision); err != nil || revision.IsZero() {
+			return OntologySource{}, fmt.Errorf("migrationRevision must be a positive integer")
+		}
+		source.MigrationRevision = &revision
+	}
 	if overlaysValue, present := object["overlays"]; present {
 		overlays, ok := overlaysValue.(map[string]any)
 		if !ok {

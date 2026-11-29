@@ -46,7 +46,7 @@ func (b Bead) MarshalJSON() ([]byte, error) {
 	}{plain: plain(b), Parent: parent})
 }
 
-func (s *Service) projectParents(ctx context.Context, by model.PrincipalRef, content driver.Reader, rows []stored, fields []string, result *Result) error {
+func (s *Service) projectParents(ctx context.Context, by model.PrincipalRef, content driver.Reader, contracts viewContracts, rows []stored, fields []string, result *Result) error {
 	cfg := s.cfg.ParentProjection
 	if cfg == nil || (fields != nil && !hasField(fields, "parent")) {
 		return s.admit(ctx, by)
@@ -99,6 +99,9 @@ func (s *Service) projectParents(ctx context.Context, by model.PrincipalRef, con
 				return mapped(err)
 			}
 			if allowed {
+				if err := contracts.validate(parent); err != nil {
+					return err
+				}
 				item.Parent = ref.ID
 			} else {
 				item.ParentHidden = true

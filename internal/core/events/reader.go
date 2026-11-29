@@ -153,7 +153,13 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 					continue
 				}
 			}
-			durable, err := r.Materializer.Materialize(ctx, set, i)
+			var durable model.DurableEvent
+			var validate ImageValidation
+			if m, ok := r.Materializer.(ReadMaterializer); ok {
+				durable, validate, err = m.MaterializeForRead(ctx, set, i)
+			} else {
+				durable, err = r.Materializer.Materialize(ctx, set, i)
+			}
 			if notice && errors.Is(err, ErrNoticeUnavailable) {
 				group.End, page.Position = position, position
 				continue
@@ -190,6 +196,11 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 				visibility.Readable = false
 			}
 			if visibility.Readable {
+				if validate != nil {
+					if err := validate(visibility.Before != nil, visibility.After != nil); err != nil {
+						return page, err
+					}
+				}
 				durable.Before, durable.After = visibility.Before, visibility.After
 				durable, err = cloneDurable(durable)
 				if err != nil {

@@ -131,7 +131,7 @@ func TestIndexedGuardGraphIncludesCanonicalAndLegacyChildren(t *testing.T) {
 	legacy := guardRecord(t, "legacy", "", pipeline.Link{Kind: "parent-child", To: parent.Ref})
 	r := &indexedGuardReader{records: map[string]driver.Record{"parent": parent, "canonical": canonical, "legacy": legacy}}
 	proposal := port.ProposedChange{Changes: []port.Change{guardChange(t, parent, parent)}}
-	graph, complete, err := indexedGuardGraph(context.Background(), proposal, r)
+	graph, complete, err := NewOntology(nil).indexedGuardGraph(context.Background(), proposal, r)
 	if err != nil || !complete || r.queries != 0 || len(graph) != 3 || r.reads == 0 {
 		t.Fatalf("complete=%t graph=%d reads=%d queries=%d err=%v", complete, len(graph), r.reads, r.queries, err)
 	}
@@ -147,7 +147,7 @@ func TestIndexedGuardGraphExcludesPreparedMoveBeforeLimit(t *testing.T) {
 	moved := guardRecord(t, "child", "other")
 	r := &indexedGuardReader{records: map[string]driver.Record{"parent": parent, "other": other, "child": oldChild}}
 	proposal := port.ProposedChange{Changes: []port.Change{guardChange(t, oldChild, moved)}}
-	graph, complete, err := indexedGuardGraph(context.Background(), proposal, r)
+	graph, complete, err := NewOntology(nil).indexedGuardGraph(context.Background(), proposal, r)
 	if err != nil || !complete || r.queries != 0 || graph["child"].doc.Parent.ID != "other" {
 		t.Fatalf("complete=%t queries=%d graph=%v err=%v", complete, r.queries, graph, err)
 	}
@@ -160,14 +160,14 @@ func TestIndexedGuardGraphIncompleteAndDeleteUseCompleteFallback(t *testing.T) {
 	parent := guardRecord(t, "parent", "")
 	r := &indexedGuardReader{records: map[string]driver.Record{"parent": parent}, more: true}
 	proposal := port.ProposedChange{Changes: []port.Change{guardChange(t, parent, parent)}}
-	_, complete, err := indexedGuardGraph(context.Background(), proposal, r)
+	_, complete, err := NewOntology(nil).indexedGuardGraph(context.Background(), proposal, r)
 	if err != nil || complete || r.reads == 0 {
 		t.Fatalf("incomplete membership used as absence: complete=%t reads=%d err=%v", complete, r.reads, err)
 	}
 	proposal.Changes[0].Op.Kind = model.OpDelete
 	proposal.Changes[0].After = nil
 	r.reads = 0
-	_, complete, err = indexedGuardGraph(context.Background(), proposal, r)
+	_, complete, err = NewOntology(nil).indexedGuardGraph(context.Background(), proposal, r)
 	if err != nil || complete || r.reads != 0 {
 		t.Fatalf("delete used closed hierarchy link domain: complete=%t reads=%d err=%v", complete, r.reads, err)
 	}
@@ -178,7 +178,7 @@ func TestIndexedGuardGraphBoundsAncestorReadsAndIgnoresCustomLinks(t *testing.T)
 	custom := guardRecord(t, "custom", "", pipeline.Link{Kind: "relates-to", To: root.Ref})
 	r := &indexedGuardReader{records: map[string]driver.Record{"root": root, "custom": custom}}
 	proposal := port.ProposedChange{Changes: []port.Change{guardChange(t, custom, custom)}}
-	graph, complete, err := indexedGuardGraph(context.Background(), proposal, r)
+	graph, complete, err := NewOntology(nil).indexedGuardGraph(context.Background(), proposal, r)
 	if err != nil || !complete || r.gets != 0 || len(graph) != 1 {
 		t.Fatalf("custom link expanded guard graph: complete=%t graph=%d gets=%d err=%v", complete, len(graph), r.gets, err)
 	}
@@ -194,7 +194,7 @@ func TestIndexedGuardGraphBoundsAncestorReadsAndIgnoresCustomLinks(t *testing.T)
 	leaf := guardRecord(t, "leaf", "node-00000")
 	r = &indexedGuardReader{records: chain}
 	proposal = port.ProposedChange{Changes: []port.Change{guardChange(t, leaf, leaf)}}
-	_, complete, err = indexedGuardGraph(context.Background(), proposal, r)
+	_, complete, err = NewOntology(nil).indexedGuardGraph(context.Background(), proposal, r)
 	if err != nil || complete || r.gets > indexedHierarchyLimit || r.queries != 0 {
 		t.Fatalf("ancestor chain escaped bound: complete=%t gets=%d queries=%d err=%v", complete, r.gets, r.queries, err)
 	}
@@ -208,7 +208,7 @@ func TestIndexedGuardGraphStopsAtOutgoingFanoutBound(t *testing.T) {
 	root := guardRecord(t, "fanout", "", links...)
 	r := &indexedGuardReader{records: map[string]driver.Record{"fanout": root}}
 	proposal := port.ProposedChange{Changes: []port.Change{guardChange(t, root, root)}}
-	_, complete, err := indexedGuardGraph(context.Background(), proposal, r)
+	_, complete, err := NewOntology(nil).indexedGuardGraph(context.Background(), proposal, r)
 	if err != nil || complete || r.gets != 0 || r.reads != 0 || r.queries != 0 {
 		t.Fatalf("fanout escaped bound: complete=%t gets=%d reads=%d queries=%d err=%v", complete, r.gets, r.reads, r.queries, err)
 	}

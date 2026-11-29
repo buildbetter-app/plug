@@ -34,11 +34,19 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 			refuse(Refusal{Code: "missing_facts", Message: pair.name + " requires an explicit revision and successfully compiled snapshot"})
 			continue
 		}
+		if marker := pair.version.Snapshot.MigrationRevision(); marker != "" {
+			order, err := marker.Compare(pair.version.Revision)
+			if err != nil || marker.IsZero() || order > 0 {
+				refuse(Refusal{Code: "invalid_params", Message: pair.name + " migration revision must be positive and no later than its source revision"})
+				continue
+			}
+		}
 		*pair.ref = Reference{Revision: model.Revision(canonical), Digest: pair.version.Snapshot.Digest()}
 	}
 	if len(report.Refusals) > 0 {
 		return finish(report), nil
 	}
+	report.MigrationRevision = req.Candidate.Snapshot.MigrationRevision()
 	if !successor(report.Current.Revision, report.Candidate.Revision) {
 		refuse(Refusal{Code: "invalid_params", Message: "candidate ontology revision must be current revision plus one"})
 	}
@@ -66,7 +74,7 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 			continue
 		}
 		used[d.ID] = false
-		if err := directiveShape(d); err != nil {
+		if err := directiveShape(req.Candidate.Snapshot.Effective(d.Target.Project), d); err != nil {
 			refuse(Refusal{Code: "invalid_params", Directive: d.ID, Message: err.Error()})
 			continue
 		}
@@ -203,8 +211,8 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 		row := RowPlan{Before: before, After: after}
 		matching := matchingDirectives(valid, before)
 		applyDirectives(req, &row, matching, used, refuse)
-		effective := req.Candidate.Snapshot.Effective(before.State.Project)
-		// Defaults come from actual compiled schemas, skip owned fields and
+		effective := req.Candidate.Snapshot.Effective(before.State.Project).ForRuntime()
+		// Defaults come from the compiled runtime schema, skip owned fields and
 		// never replace explicit nulls or other invalid existing values.
 		withDefaults, violations := ontology.Defaults(effective, row.After.State)
 		if len(violations) == 0 {
@@ -268,7 +276,7 @@ func Build(ctx context.Context, req Request, source RowSource, pre ValidatingPre
 			sort.Slice(checked, func(i, j int) bool { return digest(checked[i]) < digest(checked[j]) })
 			row.PreRuns = append(row.PreRuns, PreRun{Binding: binding.ID, Violations: checked})
 		}
-		report.Grandfathered += dispose(row, matchingDirectives(valid, row.Before), used, refuse)
+		report.Grandfathered += dispose(req.Candidate.Snapshot.Effective(row.After.State.Project), row, matchingDirectives(valid, row.Before), used, refuse)
 	}
 	for _, d := range valid {
 		if !used[d.ID] {
@@ -294,7 +302,7 @@ func matchingDirectives(directives []Directive, row Row) []Directive {
 // Only rules applicable to this row's type count toward affected-row sizing;
 // an unrelated type addition does not turn every bead into a migration write.
 func rowRules(snapshot ontology.Snapshot, row Row) any {
-	doc := snapshot.Effective(row.State.Project).Document()
+	doc := snapshot.Effective(row.State.Project).ForRuntime().Document()
 	t := doc.Types[row.State.Type]
 	w := doc.Workflows[t.Workflow]
 	statuses := map[string]ontology.Status{}

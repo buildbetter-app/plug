@@ -1,6 +1,10 @@
 package ontology
 
-import "sort"
+import (
+	"sort"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+)
 
 // Schema describes the ontology view of a bead and its typed fields. Metadata,
 // links and other core record data belong to their own schemas. A target status
@@ -25,8 +29,6 @@ func (e Effective) Schema(typ, status string) (map[string]any, []Violation) {
 	}
 	sort.Strings(statuses)
 	properties := map[string]any{}
-	properties["priority"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 4, "default": DefaultPriority}
-	properties["template"] = map[string]any{"type": "boolean", "default": false}
 	for name, property := range awaitMemberSchemas() {
 		properties[name] = property
 	}
@@ -46,6 +48,12 @@ func (e Effective) Schema(typ, status string) (map[string]any, []Violation) {
 		}
 		if field.Default != nil && field.Owner == "" {
 			property["default"] = field.Default
+		}
+		if field.Minimum != nil {
+			property["minimum"] = *field.Minimum
+		}
+		if field.Maximum != nil {
+			property["maximum"] = *field.Maximum
 		}
 		if field.Owner != "" {
 			property["readOnly"] = true
@@ -78,16 +86,18 @@ func (e Effective) Schema(typ, status string) (map[string]any, []Violation) {
 	if status == "" {
 		statusSchema["default"] = w.Initial
 	}
+	members := map[string]any{
+		"id": map[string]any{"type": "string"}, "project": map[string]any{"type": "string"},
+		"type": map[string]any{"type": "string", "const": typ}, "status": statusSchema, "fields": fields,
+	}
+	if e.LegacyContract() {
+		members[legacyFlagField] = map[string]any{"type": "boolean"}
+	}
 	result := map[string]any{
 		"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": false,
-		"required": []string{"type", "status"},
-		"properties": map[string]any{
-			"id": map[string]any{"type": "string"}, "project": map[string]any{"type": "string"},
-			"type": map[string]any{"type": "string", "const": typ}, "status": statusSchema,
-			"template": map[string]any{"type": "boolean"},
-			"fields":   fields,
-		},
+		"required": []string{"type", "status"}, "properties": members,
 	}
+
 	if len(required) != 0 {
 		result["required"] = []string{"type", "status", "fields"}
 	}
@@ -120,8 +130,53 @@ func (e Effective) Guards(typ, from, to string) ([]Guard, bool) {
 		for _, guard := range rule.Guards {
 			guard.Fields = append([]string{}, guard.Fields...)
 			guard.Kinds = append([]string{}, guard.Kinds...)
+			if guard.Value != nil {
+				copy, _ := copyState(BeadState{Fields: map[string]any{"value": guard.Value}})
+				guard.Value = copy.Fields["value"]
+			}
 			result = append(result, guard)
 		}
 	}
 	return result, matched
+}
+
+// Persisted bead images predate general field schemas. Those images check the
+// fields defined by the historical format even if read after a later cutover.
+// Newer images use the type schema, independent of the field's spelling.
+var historicalReadFields = legacyBeadFields()
+
+// The decoder's error order and public messages are part of the v1 wire contract.
+var historicalFieldChecks = [...]struct{ name, message string }{
+	{legacyFlagField, "template must be a boolean consistent with the record view"},
+	{legacyRankField, "priority must be an integer from P0 through P4"},
+}
+
+func checkHistoricalFields(fields map[string]any) []Violation {
+	for _, rule := range historicalFieldChecks {
+		if value, present := fields[rule.name]; present && !validValue(historicalReadFields[rule.name], value) {
+			return invalid("fields."+rule.name, rule.message)
+		}
+	}
+	return nil
+}
+
+// CheckInputEncoding preserves errors raised by the old decoder before
+// normalization. Marked proposals are validated against their own type.
+func (e Effective) CheckInputEncoding(fields map[string]any) []Violation {
+	if e.LegacyContract() {
+		return checkHistoricalFields(fields)
+	}
+	return nil
+}
+
+func (e Effective) CheckStoredFields(typ string, fields map[string]any, revision model.Revision) []Violation {
+	if e.BeforeFieldMigration(revision) {
+		return checkHistoricalFields(fields)
+	}
+	for name, schema := range e.document.Types[typ].Fields {
+		if value, exists := fields[name]; exists && !validValue(schema, value) {
+			return invalid("fields."+name, "stored value does not match the declared type")
+		}
+	}
+	return nil
 }

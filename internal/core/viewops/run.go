@@ -160,7 +160,7 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 	if err := validateStale(req.Stale); err != nil {
 		return Result{}, err
 	}
-	if req.Stale != nil && s.cfg.StaleOntologySource == nil && s.cfg.StaleDefaultOntology == nil {
+	if req.Stale != nil && s.cfg.StaleOntologySource == nil && s.cfg.StaleDefaultOntology == nil && s.cfg.OntologySource == nil {
 		return Result{}, failure("invalid_params", "stale selection requires an ontology source")
 	}
 	if req.CountOnly && (req.Cursor != nil || len(definition.GroupBy) != 0) {
@@ -214,109 +214,86 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 	if err != nil {
 		return Result{}, err
 	}
-	// Legacy point authorizers, including the guarded service Get adapter,
-	// receive one request-local candidate set so their host can load current
-	// permission facts once and return independent per-resource decisions.
-	if s.cfg.AuthorizeRead != nil {
-		resources := make([]model.ResourceRef, 0, len(rows))
-		for _, row := range rows {
-			if matches(row, filter, project, terms) {
-				resources = append(resources, model.ResourceRef{Kind: "bead", Ref: row.record.Ref})
+	// A stale cursor uses the full query order, including rows that may no
+	// longer be readable. Only authorized rows enter schema and age checks.
+	var featureSource coreservice.OntologySourceLocator
+	if cutoff != nil {
+		featureSource = s.cfg.StaleOntologySource
+	}
+	contracts := s.contracts(ctx, reader, featureSource)
+	var contentTerms []queryTerm
+	routingTerms := terms
+	if contracts.source != nil {
+		// A malformed declared field cannot remove its own row from a count
+		// or page by causing an equality/text predicate to return false.
+		routingTerms = nil
+		for _, term := range terms {
+			if term.key == "title" || term.key == "status" {
+				contentTerms = append(contentTerms, term)
+			} else {
+				routingTerms = append(routingTerms, term)
 			}
-		}
-		if len(resources) != 0 {
-			ctx, _ = coreservice.WithReadBatchSession(ctx, resources)
 		}
 	}
-	typeSummary := len(definition.GroupBy) == 1 && definition.GroupBy[0] == "type" && definition.Fields != nil && len(definition.Fields) == 0
-	useBatchAuthorization := (req.CountOnly || typeSummary) && s.cfg.AuthorizeReadBatch != nil
-	// Cache current authorization on every request. For stale reads, the
-	// query/order stream is the paging coordinate: authorization is checked
-	// before any age or protected-ontology read, then only authorized rows are
-	// admitted to the stale predicate. This keeps denied rows opaque while
-	// preventing a changed allowed set from shifting a signed cursor offset.
-	authorized := make(map[string]bool, len(rows))
 	var queryOrder []stored
-	var candidates []stored
+	for _, row := range rows {
+		if matches(row, filter, project, routingTerms) {
+			queryOrder = append(queryOrder, row)
+		}
+	}
 	if cutoff != nil {
-		for _, row := range rows {
-			if matches(row, filter, project, terms) {
-				queryOrder = append(queryOrder, row)
-			}
-		}
 		sortStored(queryOrder, definition.Sort)
-		if useBatchAuthorization {
-			refs := make([]model.ResourceRef, 0, len(queryOrder))
-			for _, row := range queryOrder {
-				refs = append(refs, model.ResourceRef{Kind: "bead", Ref: row.record.Ref})
+	}
+	typeSummary := len(definition.GroupBy) == 1 && definition.GroupBy[0] == "type" && definition.Fields != nil && len(definition.Fields) == 0
+	authorized := make(map[string]bool, len(queryOrder))
+	if s.cfg.AuthorizeRead != nil && len(queryOrder) != 0 {
+		refs := make([]model.ResourceRef, 0, len(queryOrder))
+		for _, row := range queryOrder {
+			refs = append(refs, model.ResourceRef{Kind: "bead", Ref: row.record.Ref})
+		}
+		ctx, _ = coreservice.WithReadBatchSession(ctx, refs)
+		if (req.CountOnly || typeSummary) && s.cfg.AuthorizeReadBatch != nil {
+			decisions, err := s.cfg.AuthorizeReadBatch(ctx, by, refs)
+			if err != nil {
+				return Result{}, mapped(err)
 			}
-			if len(refs) != 0 {
-				decisions, err := s.cfg.AuthorizeReadBatch(ctx, by, refs)
-				if err != nil {
-					return Result{}, mapped(err)
-				}
-				if len(decisions) != len(refs) {
-					return Result{}, failure("authz_unavailable", "batch read authorization returned incomplete decisions")
-				}
-				for i, ref := range refs {
-					authorized[ref.Ref.ID] = decisions[i]
-				}
+			if len(decisions) != len(refs) {
+				return Result{}, failure("authz_unavailable", "batch read authorization returned incomplete decisions")
 			}
-		} else {
-			for _, row := range queryOrder {
-				ok, err := s.authorize(ctx, by, row)
-				if err != nil {
-					return Result{}, mapped(err)
-				}
-				authorized[row.doc.ID] = ok
+			for i, ref := range refs {
+				authorized[ref.Ref.ID] = decisions[i]
 			}
 		}
-		for _, row := range queryOrder {
-			if !authorized[row.doc.ID] {
-				continue
-			}
-			stale, err := s.staleCandidates(ctx, reader, []stored{row}, *req.Stale, *cutoff)
+	}
+	var candidates []stored
+	matchingOrder := queryOrder[:0]
+	for _, row := range queryOrder {
+		allowed, checked := authorized[row.doc.ID]
+		if !checked {
+			allowed, err = s.authorize(ctx, by, row)
 			if err != nil {
+				return Result{}, mapped(err)
+			}
+			authorized[row.doc.ID] = allowed
+		}
+		if allowed {
+			if err := contracts.validate(row); err != nil {
 				return Result{}, err
 			}
-			candidates = append(candidates, stale...)
 		}
-	} else {
-		if useBatchAuthorization {
-			refs := make([]model.ResourceRef, 0, len(rows))
-			for _, row := range rows {
-				if matches(row, filter, project, terms) {
-					refs = append(refs, model.ResourceRef{Kind: "bead", Ref: row.record.Ref})
-				}
-			}
-			if len(refs) != 0 {
-				decisions, err := s.cfg.AuthorizeReadBatch(ctx, by, refs)
-				if err != nil {
-					return Result{}, mapped(err)
-				}
-				if len(decisions) != len(refs) {
-					return Result{}, failure("authz_unavailable", "batch read authorization returned incomplete decisions")
-				}
-				for i, ref := range refs {
-					authorized[ref.Ref.ID] = decisions[i]
-				}
-			}
-		} else {
-			for _, row := range rows {
-				if !matches(row, filter, project, terms) {
-					continue
-				}
-				ok, err := s.authorize(ctx, by, row)
-				if err != nil {
-					return Result{}, mapped(err)
-				}
-				authorized[row.doc.ID] = ok
-			}
+		if !matches(row, Filter{}, "", contentTerms) {
+			continue
 		}
-		for _, row := range rows {
-			if matches(row, filter, project, terms) && authorized[row.doc.ID] {
-				candidates = append(candidates, row)
-			}
+		matchingOrder = append(matchingOrder, row)
+		if allowed {
+			candidates = append(candidates, row)
+		}
+	}
+	queryOrder = matchingOrder
+	if cutoff != nil {
+		candidates, err = s.staleCandidates(ctx, reader, contracts, candidates, *req.Stale, *cutoff)
+		if err != nil {
+			return Result{}, err
 		}
 	}
 	if !req.CountOnly {
@@ -341,6 +318,11 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 				ok, err := s.authorize(ctx, by, target)
 				if err != nil {
 					return Result{}, mapped(err)
+				}
+				if ok {
+					if err := contracts.validate(target); err != nil {
+						return Result{}, err
+					}
 				}
 				authorized[target.doc.ID] = ok
 			}
@@ -447,7 +429,7 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 			}
 		}
 	}
-	if err := s.projectParents(ctx, by, reader, rows, definition.Fields, &result); err != nil {
+	if err := s.projectParents(ctx, by, reader, contracts, rows, definition.Fields, &result); err != nil {
 		return Result{}, err
 	}
 	return result, nil
@@ -800,16 +782,12 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 		}
 		return ExplainResult{}, failure("not_found", "bead is not readable")
 	}
-	doc, err := decodeDocument(rows[0].Body)
-	if err != nil || doc.ID != req.ItemID {
-		if _, authErr := s.authorizeRef(ctx, by, ref, project); authErr != nil {
-			return ExplainResult{}, authErr
-		}
-		return ExplainResult{}, failure("not_found", "bead is not readable")
+	contracts := s.contracts(ctx, reader, nil)
+	row, allowed, err := s.readableImage(ctx, by, ref, rows[0], project, contracts)
+	if err != nil {
+		return ExplainResult{}, err
 	}
-	row := stored{record: rows[0], doc: doc}
-	ok, err := s.authorize(ctx, by, row)
-	if err != nil || !ok {
+	if !allowed {
 		return ExplainResult{}, failure("not_found", "bead is not readable")
 	}
 	projection, err := s.projectionStatus(ctx)
@@ -820,17 +798,29 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 	if result.Included {
 		result.Reasons = append(result.Reasons, "included")
 		if s.cfg.DirectBlockers != nil {
-			verdict, sourceErr := s.cfg.DirectBlockers(ctx, reader, ref, DirectBlockerExplainLimit)
+			visible := func(record driver.Record) (bool, error) {
+				if s.cfg.AuthorizeRead == nil {
+					return true, nil
+				}
+				var routing struct{ Project string }
+				if json.Unmarshal(record.Body, &routing) != nil {
+					// The record cannot establish its authorization scope.
+					_, err := s.authorizeRef(ctx, by, record.Ref, "")
+					return false, err
+				}
+				return s.authorizeRef(ctx, by, record.Ref, routing.Project)
+			}
+			verdict, sourceErr := s.cfg.DirectBlockers(ctx, reader, ref, DirectBlockerExplainLimit, visible)
 			if sourceErr != nil {
 				return ExplainResult{}, mapped(sourceErr)
 			}
-			result.DirectBlockers, err = s.projectDirectBlockers(ctx, by, reader, verdict)
+			result.DirectBlockers, err = s.projectDirectBlockers(ctx, by, reader, contracts, verdict)
 			if err != nil {
 				return ExplainResult{}, err
 			}
 			result.HiddenBlockers = result.DirectBlockers.HiddenCount
 		} else {
-			result.HiddenBlockers, err = s.hiddenBlockers(ctx, by, reader, row)
+			result.HiddenBlockers, err = s.hiddenBlockers(ctx, by, reader, contracts, row)
 			if err != nil {
 				return ExplainResult{}, err
 			}
@@ -849,11 +839,11 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 	return result, nil
 }
 
-func (s *Service) projectDirectBlockers(ctx context.Context, by model.PrincipalRef, reader driver.Reader, verdict DirectBlockerVerdict) (*DirectBlockerResult, error) {
-	if len(verdict.Edges) > DirectBlockerExplainLimit {
+func (s *Service) projectDirectBlockers(ctx context.Context, by model.PrincipalRef, reader driver.Reader, contracts viewContracts, verdict DirectBlockerVerdict) (*DirectBlockerResult, error) {
+	if verdict.HiddenCount < 0 || verdict.HiddenCount > DirectBlockerExplainLimit || len(verdict.Edges) > DirectBlockerExplainLimit-verdict.HiddenCount {
 		return nil, failure("closure_too_large", "direct blocker result exceeds the 100-edge bound")
 	}
-	result := &DirectBlockerResult{Edges: make([]DirectBlockerEdge, 0, len(verdict.Edges))}
+	result := &DirectBlockerResult{Edges: make([]DirectBlockerEdge, 0, len(verdict.Edges)), HiddenCount: verdict.HiddenCount}
 	if len(verdict.Edges) == 0 {
 		return result, nil
 	}
@@ -874,16 +864,11 @@ func (s *Service) projectDirectBlockers(ctx context.Context, by model.PrincipalR
 			return nil, mapped(err)
 		}
 	}
-	byID := make(map[string]stored, len(rows))
+	byID := make(map[string]driver.Record, len(rows))
 	for _, record := range rows {
-		if record.Kind != "bead" {
-			continue
+		if record.Kind == "bead" {
+			byID[record.Ref.ID] = record
 		}
-		doc, decodeErr := decodeDocument(record.Body)
-		if decodeErr != nil || doc.ID != record.Ref.ID {
-			return nil, failure("internal_error", "invalid persisted blocker document")
-		}
-		byID[doc.ID] = stored{record: record, doc: doc}
 	}
 	for _, edge := range verdict.Edges {
 		if edge.Kind != "blocks" && edge.Kind != "conditional-blocks" && edge.Kind != "waits-for" {
@@ -909,7 +894,7 @@ func (s *Service) projectDirectBlockers(ctx context.Context, by model.PrincipalR
 			result.Edges = append(result.Edges, edge)
 			continue
 		}
-		allowed, authErr := s.authorize(ctx, by, target)
+		_, allowed, authErr := s.readableImage(ctx, by, edge.Blocker, target, "", contracts)
 		if authErr != nil {
 			return nil, mapped(authErr)
 		}
@@ -943,7 +928,7 @@ func safeDirectBlockerVerdict(state DirectBlockerState, reason string) (DirectBl
 	}
 }
 
-func (s *Service) hiddenBlockers(ctx context.Context, by model.PrincipalRef, reader driver.Reader, row stored) (int, error) {
+func (s *Service) hiddenBlockers(ctx context.Context, by model.PrincipalRef, reader driver.Reader, contracts viewContracts, row stored) (int, error) {
 	refs := make([]driver.Ref, 0, len(row.doc.Links))
 	for _, link := range row.doc.Links {
 		if link.TargetKind != model.LinkTargetExternal && (link.Kind == "blocks" || link.Kind == "conditional-blocks") && link.To.IsID() && link.To.Branch.IsZero() {
@@ -957,16 +942,11 @@ func (s *Service) hiddenBlockers(ctx context.Context, by model.PrincipalRef, rea
 	if err != nil {
 		return 0, mapped(err)
 	}
-	byID := make(map[string]stored, len(records))
+	byID := make(map[string]driver.Record, len(records))
 	for _, record := range records {
-		if record.Kind != "bead" {
-			continue
+		if record.Kind == "bead" {
+			byID[record.Ref.ID] = record
 		}
-		doc, err := decodeDocument(record.Body)
-		if err != nil || doc.ID != record.Ref.ID {
-			return 0, failure("internal_error", "invalid persisted blocker document")
-		}
-		byID[doc.ID] = stored{record: record, doc: doc}
 	}
 	hidden := 0
 	for _, ref := range refs {
@@ -974,7 +954,7 @@ func (s *Service) hiddenBlockers(ctx context.Context, by model.PrincipalRef, rea
 		if !exists {
 			continue
 		}
-		ok, err := s.authorize(ctx, by, target)
+		_, ok, err := s.readableImage(ctx, by, ref, target, "", contracts)
 		if err != nil {
 			return 0, mapped(err)
 		}

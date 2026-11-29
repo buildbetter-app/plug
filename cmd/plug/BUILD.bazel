@@ -10,17 +10,29 @@ go_binary(
 
 go_test(
     name = "plug_test",
-    srcs = ["i8_heartbeads_fixture_test.go", "integration_test.go", "remote_fixture_test.go", "remote_test.go", "server_integration_test.go"],
+    srcs = ["i8_heartbeads_fixture_test.go", "integration_test.go", "precutover_equivalence_test.go", "remote_fixture_test.go", "remote_test.go", "server_integration_test.go"],
     args = ["-test.v"],
-    data = [":plug", "testdata/i8/plug-adapter.mjs"],
-    env = {"I8_ADAPTER": "$(rootpath testdata/i8/plug-adapter.mjs)", "PLUG_BINARY": "$(rootpath :plug)"},
+    data = [
+        ":plug",
+        "testdata/i8/plug-adapter.mjs",
+        "//internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz",
+        "//tools/native-receive",
+    ],
+    env = {
+        "I8_ADAPTER": "$(rootpath testdata/i8/plug-adapter.mjs)",
+        "PLUG_BINARY": "$(rootpath :plug)",
+        "PRE_CUTOVER_RECEIVER": "$(rootpath //tools/native-receive)",
+        "PRE_CUTOVER_FIXTURE": "$(rootpath //internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz)",
+    },
     deps = [
         "//internal/api/wire",
         "//internal/client",
+        "//internal/core/dumpformat",
         "//internal/core/model",
         "//internal/core/pipeline",
         "//internal/core/port",
         "//internal/core/service",
+        "//internal/integration/graphcertfixture",
         "//internal/plugins/authnapikey",
         "//internal/server/authn",
         "//internal/server/rpc",
@@ -28,6 +40,7 @@ go_test(
         "//internal/server/transport/mcp",
         "//internal/storage/driver",
         "//internal/storage/memory",
+        "//internal/storage/sqlite",
         "@org_modernc_sqlite//:sqlite",
     ],
 )

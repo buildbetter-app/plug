@@ -17,7 +17,7 @@ const indexedHierarchyLimit = 5000
 // Deletion retains the full scan because custom/association incoming links are
 // outside the inverse selector's closed domain. Unavailable or exhausted
 // membership also returns to that scan; it is never treated as absence.
-func indexedGuardGraph(ctx context.Context, proposal port.ProposedChange, reader port.SnapshotReader) (map[string]storedBead, bool, error) {
+func (o *Ontology) indexedGuardGraph(ctx context.Context, proposal port.ProposedChange, reader port.SnapshotReader) (map[string]storedBead, bool, error) {
 	indexed, ok := reader.(port.HierarchySnapshotReader)
 	if !ok || len(proposal.Changes) == 0 || len(proposal.Changes) > driver.SourceLinkMaxExcluded {
 		return nil, false, nil
@@ -86,7 +86,7 @@ func indexedGuardGraph(ctx context.Context, proposal port.ProposedChange, reader
 		if record.Kind != "bead" || driver.ValidateHierarchyRef(record.Ref) != nil {
 			return failure("ontology_guard_failed", "invalid indexed guard source")
 		}
-		doc, err := decodeDocument(record.Body)
+		doc, err := o.decodeRecord(record)
 		if err != nil || doc.ID != record.Ref.ID {
 			return failure("ontology_guard_failed", "invalid indexed guard source document")
 		}

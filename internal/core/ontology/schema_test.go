@@ -62,6 +62,32 @@ func TestSchemaMatchesTypedFieldsAndTargetRequirements(t *testing.T) {
 	}
 }
 
+func TestLegacyDefaultDocumentKeepsPreMigrationFieldShape(t *testing.T) {
+	current := DefaultDocument()
+	legacy := LegacyDefaultDocument()
+
+	issue := current.Types["issue"]
+	if _, ok := issue.Fields["priority"]; !ok {
+		t.Fatal("current default ontology lost the typed priority field")
+	}
+	if _, ok := issue.Fields["template"]; !ok {
+		t.Fatal("current default ontology lost the typed template field")
+	}
+	legacyIssue := legacy.Types["issue"]
+	if _, ok := legacyIssue.Fields["priority"]; ok {
+		t.Fatal("legacy default ontology declares post-migration priority")
+	}
+	if _, ok := legacyIssue.Fields["template"]; ok {
+		t.Fatal("legacy default ontology declares post-migration template")
+	}
+	if !reflect.DeepEqual(legacyIssue.Fields, map[string]Field{
+		"title": {Type: "string"}, "description": {Type: "string"},
+		"labels": {Type: "strings"}, "blocked": {Type: "boolean"},
+	}) {
+		t.Fatalf("legacy issue fields changed: %#v", legacyIssue.Fields)
+	}
+}
+
 func TestCompilationPlanDigestStabilityAndBinding(t *testing.T) {
 	base := DefaultDocument()
 	left := map[string]Document{"b": {Types: map[string]Type{"issue": {Name: "B", Workflow: "issue"}}}, "a": {}}
@@ -133,5 +159,41 @@ func TestOptionalSlotsUseCategoryAndOutcome(t *testing.T) {
 		if len(violations) != 0 || !e.ReadyEligible(reopened.Type, reopened.Status) {
 			t.Fatal("reopen did not enter unstarted slot", violations)
 		}
+	}
+}
+
+func TestPriorityAndTemplateAreOptionalTypeFields(t *testing.T) {
+	doc := DeclaredDefaultDocument()
+	workflow := doc.Workflows["issue"]
+	workflow.Transitions = nil
+	doc.Workflows["issue"] = workflow
+	issue := doc.Types["issue"]
+	issue.Fields["priority"] = Field{Type: "integer", Default: 5, Minimum: int64ptr(1), Maximum: int64ptr(9)}
+	delete(issue.Fields, "template")
+	doc.Types["issue"] = issue
+	snapshot, problems := Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	cutover := model.Natural64(1)
+	snapshot, problems = snapshot.AtSourceRevision(cutover, &cutover)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	e := snapshot.Effective("")
+
+	state, violations := Defaults(e, BeadState{Type: "issue"})
+	if len(violations) != 0 || state.Fields["priority"] != json.Number("5") {
+		t.Fatalf("declared priority default not applied: state=%+v violations=%v", state, violations)
+	}
+	if _, present := state.Fields["template"]; present {
+		t.Fatal("undeclared template field was synthesized")
+	}
+	if violations := Validate(e, &state, &state, "bead.update", GuardFacts{}); len(violations) != 0 {
+		t.Fatalf("declared default failed field validation: %v", violations)
+	}
+	state.Fields["priority"] = 10
+	if violations := Validate(e, &state, &state, "bead.update", GuardFacts{}); len(violations) == 0 {
+		t.Fatal("priority outside declared bounds was accepted")
 	}
 }

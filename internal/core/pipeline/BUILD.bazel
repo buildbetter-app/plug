@@ -21,6 +21,7 @@ go_test(
     embed = [":pipeline"],
     deps = [
         "//internal/core/model",
+        "//internal/core/ontology",
         "//internal/core/port",
         "//internal/storage/conformance",
         "//internal/storage/driver",

@@ -3,8 +3,10 @@
 package sourceindex
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -75,11 +78,71 @@ type Declaration struct {
 	Links     []driver.SourceLink
 }
 
+// PropertyIndexKey constructs the generic storage key for an ontology-
+// declared edge-property index. A missing property has no index row. The
+// canonical JSON bytes are already validated by SourceLink, so framing the
+// relation, index name and value with NUL separators is deterministic and
+// avoids treating a property spelling as core membership semantics.
+func PropertyIndexKey(kind string, index ontology.EdgePropertyIndex, link driver.SourceLink) ([]byte, bool, error) {
+	if kind == "" || index.Name == "" {
+		return nil, false, fmt.Errorf("property index declaration is incomplete")
+	}
+	predicates := index.Predicate
+	if index.Property != "" {
+		if len(predicates) != 0 {
+			return nil, false, fmt.Errorf("property shorthand cannot be combined with predicates")
+		}
+		predicates = map[string]any{"properties." + index.Property: nil}
+	}
+	if len(predicates) == 0 {
+		return nil, false, fmt.Errorf("property index declaration has no property predicate")
+	}
+	key := make([]byte, 0, len(kind)+len(index.Name)+64)
+	key = append(key, kind...)
+	key = append(key, 0)
+	key = append(key, index.Name...)
+	paths := make([]string, 0, len(predicates))
+	for path := range predicates {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		expected := predicates[path]
+		const prefix = "properties."
+		if !strings.HasPrefix(path, prefix) || len(path) == len(prefix) {
+			return nil, false, fmt.Errorf("property index predicate %q is not a property path", path)
+		}
+		property := strings.TrimPrefix(path, prefix)
+		value, ok := link.Properties[property]
+		if !ok {
+			return nil, false, nil
+		}
+		if err := model.ValidateLinkProperties(model.LinkProperties{property: value}); err != nil {
+			return nil, false, err
+		}
+		if expected != nil {
+			want, err := json.Marshal(expected)
+			if err != nil || !bytes.Equal(want, value) {
+				return nil, false, nil
+			}
+		}
+		key = append(key, 0)
+		key = append(key, path...)
+		key = append(key, 0)
+		key = append(key, value...)
+	}
+	return key, true, nil
+}
+
 func Declare(record driver.Record, parent *model.Ref, links []driver.SourceLink, graph bool) (Declaration, error) {
 	if err := driver.ValidateGraphSourceRecord(record, parent, links); err != nil {
 		return Declaration{}, err
 	}
-	declaration := Declaration{Graph: graph, Links: slices.Clone(links)}
+	cloned := make([]driver.SourceLink, len(links))
+	for i, link := range links {
+		cloned[i] = link.Clone()
+	}
+	declaration := Declaration{Graph: graph, Links: cloned}
 	if parent != nil {
 		declaration.ParentKey = key(*parent)
 	}
@@ -87,10 +150,49 @@ func Declare(record driver.Record, parent *model.Ref, links []driver.SourceLink,
 }
 
 type Bucket struct{ Kind, Target string }
+type PropertyBucket struct{ Kind, Index, Value string }
 type Overlay struct {
-	Declarations map[string]Declaration
-	Parents      map[string][]string
-	Incoming     map[Bucket][]string
+	Declarations     map[string]Declaration
+	Parents          map[string][]string
+	Incoming         map[Bucket][]string
+	PropertyIncoming map[PropertyBucket][]string
+	PropertyIndexes  map[string][]ontology.EdgePropertyIndex
+}
+
+// SetPropertyIndexes installs the optional ontology declarations used by the
+// generic overlay. The map is keyed by relation kind. An empty declaration
+// leaves legacy endpoint indexes as the complete behavior.
+func (o *Overlay) SetPropertyIndexes(indexes map[string][]ontology.EdgePropertyIndex) {
+	if o == nil {
+		return
+	}
+	o.PropertyIndexes = make(map[string][]ontology.EdgePropertyIndex, len(indexes))
+	for kind, declared := range indexes {
+		o.PropertyIndexes[kind] = ontology.CloneEdgeIndexes(declared)
+	}
+}
+
+func propertyBuckets(link driver.SourceLink) []PropertyBucket {
+	declared := link.Indexes
+	result := make([]PropertyBucket, 0, len(declared))
+	for _, index := range declared {
+		key, found, err := PropertyIndexKey(link.Kind, index, link)
+		if err != nil || !found {
+			continue
+		}
+		result = append(result, PropertyBucket{Kind: link.Kind, Index: index.Name, Value: string(key)})
+	}
+	return result
+}
+
+// PropertySources returns source keys matching one declared property index.
+// It is an overlay-only fast path. Durable SQL publication remains governed
+// by its independent endpoint coverage until a declared index is certified.
+func (o *Overlay) PropertySources(kind, index, value string) []string {
+	if o == nil {
+		return nil
+	}
+	return append([]string(nil), o.PropertyIncoming[PropertyBucket{Kind: kind, Index: index, Value: value}]...)
 }
 
 func remove(keys []string, id string) []string {
@@ -114,6 +216,12 @@ func (o *Overlay) Replace(id string, declaration *Declaration) {
 		for _, link := range old.Links {
 			bucket := Bucket{link.Kind, key(link.To)}
 			o.Incoming[bucket] = remove(o.Incoming[bucket], id)
+			for _, property := range propertyBuckets(link) {
+				o.PropertyIncoming[property] = remove(o.PropertyIncoming[property], id)
+				if len(o.PropertyIncoming[property]) == 0 {
+					delete(o.PropertyIncoming, property)
+				}
+			}
 		}
 		delete(o.Declarations, id)
 	}
@@ -125,13 +233,29 @@ func (o *Overlay) Replace(id string, declaration *Declaration) {
 		o.Parents = make(map[string][]string)
 		o.Incoming = make(map[Bucket][]string)
 	}
-	o.Declarations[id] = *declaration
-	if declaration.ParentKey != "" {
-		o.Parents[declaration.ParentKey] = insert(o.Parents[declaration.ParentKey], id)
+	if o.PropertyIncoming == nil {
+		o.PropertyIncoming = make(map[PropertyBucket][]string)
 	}
-	for _, link := range declaration.Links {
+	// Retain the declarations that built these rows. A later ontology or a
+	// different source may use another set of indexes for the same link kind.
+	stored := *declaration
+	stored.Links = make([]driver.SourceLink, len(declaration.Links))
+	for i, link := range declaration.Links {
+		if link.Indexes == nil {
+			link.Indexes = o.PropertyIndexes[link.Kind]
+		}
+		stored.Links[i] = link.Clone()
+	}
+	o.Declarations[id] = stored
+	if stored.ParentKey != "" {
+		o.Parents[stored.ParentKey] = insert(o.Parents[stored.ParentKey], id)
+	}
+	for _, link := range stored.Links {
 		bucket := Bucket{link.Kind, key(link.To)}
 		o.Incoming[bucket] = insert(o.Incoming[bucket], id)
+		for _, property := range propertyBuckets(link) {
+			o.PropertyIncoming[property] = insert(o.PropertyIncoming[property], id)
+		}
 	}
 }
 

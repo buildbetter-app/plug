@@ -189,6 +189,7 @@ type RowPlan struct {
 type Report struct {
 	Format             string                   `json:"format"`
 	PlanDigest         string                   `json:"planDigest"`
+	MigrationRevision  model.Revision           `json:"migrationRevision,omitempty"`
 	Current            Reference                `json:"current"`
 	Candidate          Reference                `json:"candidate"`
 	Compilation        ontology.CompilationPlan `json:"compilation"`

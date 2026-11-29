@@ -62,8 +62,11 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		}
 		candidate.Overlays[req.Project] = document
 	}
-	compiled, problems := ontology.Compile(candidate.Base, candidate.Overlays, candidate.Plugins)
+	compiled, problems := candidate.Compile(current.guard.Revision)
 	if len(problems) != 0 {
+		if problem := problems[0]; problem.Code == model.CodeUnsupported {
+			return PlanResult{}, failure(problem.Code, problem.Path+": "+problem.Message)
+		}
 		return PlanResult{}, failure("invalid_params", "candidate ontology does not compile")
 	}
 	if err := validateKeyContinuity(current.document, current.compiled, candidate, compiled); err != nil {
@@ -277,11 +280,19 @@ func validateKeyContinuity(beforeSource service.OntologySource, before ontology.
 			definitionContinuity(old.Statuses, next.Statuses, func(v ontology.Status) bool { return v.Archived }, path+".statuses"),
 			definitionContinuity(old.Workflows, next.Workflows, func(v ontology.Workflow) bool { return v.Archived }, path+".workflows"),
 			definitionContinuity(old.Types, next.Types, func(v ontology.Type) bool { return v.Archived }, path+".types"),
+			definitionContinuity(old.EdgeKinds, next.EdgeKinds, func(v ontology.EdgeKind) bool { return v.Archived }, path+".edge_kinds"),
 			definitionContinuity(old.GateKinds, next.GateKinds, func(v ontology.GateKind) bool { return v.Archived }, path+".gate_kinds"),
 		} {
 			if err != nil {
 				return err
 			}
+		}
+		// An already stored workflow-only edge can use an undeclared kind.
+		// Its source never appears in the durable bead inventory. Admitting
+		// even a new declaration requires checkpoint validation and a fence
+		// covering the same generation at protected publication.
+		if !equalJSON(old.EdgeKinds, next.EdgeKinds) {
+			return failure(model.CodeUnsupported, path+".edge_kinds: changing relation schemas requires certified workflow checkpoint inventory")
 		}
 	}
 	return nil

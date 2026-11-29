@@ -15,6 +15,7 @@ go_test(
         "bead_contract_test.go",
         "boundary_test.go",
         "display_name_contract_test.go",
+        "link_properties_contract_test.go",
         "restore_contract_test.go",
         "session_contract_test.go",
         "view_contract_test.go",

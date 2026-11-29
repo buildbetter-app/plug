@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -34,8 +35,15 @@ type sourceLinkSource struct {
 }
 
 type sourceLink struct {
-	kind   string
-	target model.Ref
+	kind       string
+	target     model.Ref
+	properties model.LinkProperties
+	indexes    []ontology.EdgePropertyIndex
+}
+
+func ownedSourceLink(link driver.SourceLink) sourceLink {
+	owned := link.Clone()
+	return sourceLink{kind: owned.Kind, target: owned.To, properties: owned.Properties, indexes: owned.Indexes}
 }
 
 type sourceLinkBucket struct{ kind, targetKey string }

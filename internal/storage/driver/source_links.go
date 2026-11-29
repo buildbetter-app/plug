@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
 
 const (
@@ -21,8 +22,18 @@ const (
 // including opaque custom/association spellings and embedded NUL bytes. Link
 // metadata and its interpretation remain in Body; storage never decodes it.
 type SourceLink struct {
-	Kind string
-	To   model.Ref
+	Kind       string
+	To         model.Ref
+	Properties model.LinkProperties
+	// Indexes carries the pinned ontology declarations for this relation when
+	// a caller has them. It is optional so legacy source decoders remain valid.
+	Indexes []ontology.EdgePropertyIndex
+}
+
+func (link SourceLink) Clone() SourceLink {
+	link.Properties = link.Properties.Clone()
+	link.Indexes = ontology.CloneEdgeIndexes(link.Indexes)
+	return link
 }
 
 // IncomingLinkKind is the closed domain required by hierarchy guards. It does
@@ -159,6 +170,9 @@ func ValidateGraphSourceRecord(record Record, parent *model.Ref, links []SourceL
 		}
 		if err := ValidateHierarchyRef(link.To); err != nil {
 			return fmt.Errorf("source link %d target: %w", i, err)
+		}
+		if err := model.ValidateLinkProperties(link.Properties); err != nil {
+			return fmt.Errorf("source link %d properties: %w", i, err)
 		}
 	}
 	return nil

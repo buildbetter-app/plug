@@ -572,6 +572,20 @@ images. Ontology apply certifies a new index before making it available and
 retires removed definitions with their generation. Historical queries use
 revisioned images or indexes with verified coverage at that revision.
 
+Slice 2 exposes the index schema and staged keys. A protected source that
+requests an active property index receives an explicit coverage refusal.
+Endpoint coverage cannot prove that an index added by an ontology edit covers
+edges created under an earlier definition. Slice 3 enables activation after
+its builder scans existing source images, records the definition and ontology
+generation, and atomically publishes the index and its certified revision
+interval. Its acceptance tests cover old rows, concurrent edits, deletion,
+historical lookup, and SQL reopen. Until that scan also covers workflow
+checkpoints, protected ontology plan and apply refuse changes to an effective
+edge schema, including a newly declared relation without an index. An
+installed index-free schema continues to validate writes, stored graph rows,
+and workflow checkpoint reads. Slice 3 must certify existing relations in
+both stores before enabling these edits.
+
 Removing all optional indexes changes the execution cost. The outgoing edge
 index still supports the same cardinality, overlay and authorization results.
 A budget exhaustion returns the operation's bounded refusal before exposing
@@ -869,6 +883,14 @@ live server working until the migration boundary.
    and both removed-form errors before reopening traffic. Compare ready, list,
    claim, view, event and installed-workflow readbacks against the rehearsed
    expectations, including a cold restart and a warm ordinary close.
+
+   Before publishing `R`, qualify a Plug-native head-only backup and restore
+   from a rehearsed ledger whose cutover revision is greater than 1. Today
+   that restore writes every row at revision 1 in a fresh incarnation. It
+   refuses a later migration marker before opening a write transaction.
+   Slice 9 must preserve the decoder boundary in the new incarnation and
+   verify reads and writes after reopen. Recovery paths that retain the
+   original revisions continue to use the archived marker.
 10. **Reverse retirement cleanup.** Remove dead reverse code and
     `rollback_window` configuration only after the exact-head dependency and
     caller census shows no supported path remains.

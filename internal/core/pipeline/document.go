@@ -182,6 +182,9 @@ func DecodeDocument(body []byte) (Document, error) {
 	if err := dec.Decode(&d); err != nil {
 		return d, err
 	}
+	if err := model.ValidateBeadRelationMembers(body); err != nil {
+		return d, failure("invalid_params", "invalid stored bead relation")
+	}
 	if d.ID == "" || d.Type == "" || d.Fields == nil {
 		return d, fmt.Errorf("invalid bead document")
 	}
@@ -199,11 +202,17 @@ func DecodeDocument(body []byte) (Document, error) {
 		if err := model.ValidateLinkTarget(link.TargetKind, link.To); err != nil {
 			return d, err
 		}
+		if err := model.ValidateLinkProperties(link.Properties); err != nil {
+			return d, failure("invalid_params", err.Error())
+		}
 		link.TargetKind, _ = link.TargetKind.Normalized()
 	}
 	parent, err := HierarchyParent(d)
 	if err != nil {
 		return d, err
+	}
+	if err := d.ValidateLinkIdentities(); err != nil {
+		return d, failure("invalid_params", err.Error())
 	}
 	d.Parent = parent
 	for _, comment := range d.Comments {

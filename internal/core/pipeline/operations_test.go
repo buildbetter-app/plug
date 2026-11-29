@@ -85,6 +85,77 @@ func TestConditionalLinksAreAtomicGuardedAndDoNotWriteEndpoints(t *testing.T) {
 	}
 }
 
+func TestLinkPropertyChangesAppearInHistoryPaths(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create("source"), create("target")}}, meta(41))
+	source, target := seed.Results[0].Ref, seed.Results[1].Ref
+	op := link(source, target, "relates-to")
+	op.Link.Properties = model.LinkProperties{"removed": json.RawMessage("true"), "updated": json.RawMessage("true"), "retained": json.RawMessage("false")}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(42))
+	checkPaths := func(index int, properties ...string) {
+		t.Helper()
+		log, err := h.read(t).Changesets(context.Background(), nil, 10)
+		if err != nil || len(log) != index+1 {
+			t.Fatalf("changesets=%+v err=%v", log, err)
+		}
+		edge := "/links/relates-to/" + target.ID
+		want := []string{"/links", edge}
+		for _, property := range properties {
+			want = append(want, edge+"/properties/"+property)
+		}
+		sort.Strings(want)
+		if got := log[index].Changes[0].ChangedPaths; !reflect.DeepEqual(got, want) {
+			t.Fatalf("link property paths=%v want=%v", got, want)
+		}
+	}
+	checkPaths(1, "removed", "updated", "retained")
+	op.Link.Properties = model.LinkProperties{"updated": json.RawMessage("false"), "retained": json.RawMessage("false"), "added": json.RawMessage("true")}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(43))
+	checkPaths(2, "removed", "updated", "added")
+	op.Kind = model.OpUnlink
+	op.Link.Properties = nil
+	apply(t, w, model.ChangeSet{Ops: []model.Op{op}}, meta(44))
+	checkPaths(3, "updated", "retained", "added")
+}
+
+func TestLinkRequestHashRejectsAlternateDecimalSpellings(t *testing.T) {
+	op := link(model.Ref{ID: "source"}, model.Ref{ID: "target"}, "relates-to")
+	for _, value := range []string{"1", "1.0", "1e0"} {
+		op.Link.Properties = model.LinkProperties{"amount": json.RawMessage(value)}
+		hash, err := requestHash(model.ChangeSet{Ops: []model.Op{op}}, meta(42))
+		if value == "1" && (err != nil || hash == "") || value != "1" && (err == nil || hash != "") {
+			t.Fatalf("unexpected request hash for %s: %q %v", value, hash, err)
+		}
+	}
+}
+
+func TestLegacyLinkHistoryPathStaysAggregateWithoutProperties(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create("source"), create("target")}}, meta(44))
+	source, target := seed.Results[0].Ref, seed.Results[1].Ref
+	apply(t, w, model.ChangeSet{Ops: []model.Op{link(source, target, "blocks")}}, meta(45))
+	log, err := h.read(t).Changesets(context.Background(), nil, 10)
+	if err != nil || len(log) != 2 {
+		t.Fatalf("changesets=%+v err=%v", log, err)
+	}
+	if got := log[1].Changes[0].ChangedPaths; !reflect.DeepEqual(got, []string{"/links"}) {
+		t.Fatalf("legacy link paths=%v", got)
+	}
+}
+
+func TestLinkHistoryPathFramesDotsInRelationAndTarget(t *testing.T) {
+	path := linkPath("custom.kind", "target.with.dots", "health.check")
+	kind, target, property, ok := parseLinkPath(path)
+	if !ok || kind != "custom.kind" || target != "target.with.dots" || property != "health.check" {
+		t.Fatalf("parsed link path=%q, %q, %q, %v", kind, target, property, ok)
+	}
+	if got := changedPath(path); got != "/links/custom.kind/target.with.dots/properties/health.check" {
+		t.Fatalf("changed path=%q", got)
+	}
+}
+
 func TestDependencyEndpointIdentityRefusesRetypeAndWrongKindUnlink(t *testing.T) {
 	h := setup(t)
 	w := h.writer()

@@ -14,7 +14,7 @@ import (
 // The durable-only entry point remains usable by hosts without that port.
 func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, reader driver.Reader, req CyclesRequest, readable func(context.Context, model.Ref) (bool, error)) (CyclesResult, error) {
 	if !req.IncludeEphemeral {
-		return ReadCycles(ctx, reader, req, readable)
+		return s.ontology.readCycles(ctx, reader, req, readable)
 	}
 	limit, err := cycleLimit(req)
 	if err != nil {
@@ -27,7 +27,7 @@ func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, rea
 	if provider == nil {
 		return CyclesResult{}, ephemeralCycleCapabilityFailure()
 	}
-	graph, err := readCycleRows(ctx, reader)
+	graph, err := s.ontology.readCycleRows(ctx, reader)
 	if err != nil {
 		return CyclesResult{}, err
 	}

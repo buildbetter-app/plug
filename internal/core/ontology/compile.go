@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 // Decode rejects unknown configuration, including attempts to redefine v1's
@@ -66,6 +68,7 @@ func Compile(base Document, overlays map[string]Document, plugins PluginCatalog)
 		mergeDefinitions(merged.Statuses, overlay.Statuses, func(v Status) bool { return v.Archived }, func(v Status) Status { v.Archived = true; return v }, path+".statuses", add)
 		mergeDefinitions(merged.Workflows, overlay.Workflows, func(v Workflow) bool { return v.Archived }, func(v Workflow) Workflow { v.Archived = true; return v }, path+".workflows", add)
 		mergeDefinitions(merged.Types, overlay.Types, func(v Type) bool { return v.Archived }, func(v Type) Type { v.Archived = true; return v }, path+".types", add)
+		mergeDefinitions(merged.EdgeKinds, overlay.EdgeKinds, func(v EdgeKind) bool { return v.Archived }, func(v EdgeKind) EdgeKind { v.Archived = true; return v }, path+".edge_kinds", add)
 		mergeDefinitions(merged.GateKinds, overlay.GateKinds, func(v GateKind) bool { return v.Archived }, func(v GateKind) GateKind { v.Archived = true; return v }, path+".gate_kinds", add)
 		compiled.projects[project] = compileEffective(merged, plugins, path, add)
 	}
@@ -116,6 +119,9 @@ func cloneDocument(doc Document) (Document, error) {
 	}
 	if copy.Types == nil {
 		copy.Types = map[string]Type{}
+	}
+	if copy.EdgeKinds == nil {
+		copy.EdgeKinds = map[string]EdgeKind{}
 	}
 	if copy.GateKinds == nil {
 		copy.GateKinds = map[string]GateKind{}
@@ -170,6 +176,77 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 		if isManualResolver(gate.Resolver) {
 			if _, err := gateMinApprovals(gate); err != nil {
 				add(path+".params.min_approvals", err.Error())
+			}
+		}
+	}
+	for _, key := range keys(doc.EdgeKinds) {
+		edge := doc.EdgeKinds[key]
+		path := prefix + ".edge_kinds." + key
+		checkKey(key, path, add)
+		if len(key) > 32 {
+			add(path, "edge kind exceeds the 32-byte link kind limit")
+		}
+		if edge.Name != "" && edge.Name != string(key) {
+			add(path+".name", "name must match the edge kind key")
+		}
+		if edge.Archived {
+			continue
+		}
+		for property, field := range edge.Properties {
+			fp := path + ".properties." + property
+			if !model.ValidLinkPropertyKey(property) {
+				add(fp, "property key must match [a-z][a-z0-9_-]{0,63}")
+			}
+			if field.Default != nil || field.Owner != "" {
+				add(fp, "edge property defaults and owners require a schema-aware edge mutator")
+			}
+			if field.Minimum != nil || field.Maximum != nil {
+				if field.Type != "integer" && field.Type != "number" || field.Minimum != nil && field.Maximum != nil && *field.Minimum > *field.Maximum {
+					add(fp, "numeric bounds require a numeric type and minimum <= maximum")
+				}
+			}
+			validateField(field, fp, plugins, func() {}, add)
+		}
+		seenIndexes := map[string]bool{}
+		for i, index := range edge.Indexes {
+			ip := fmt.Sprintf("%s.indexes[%d]", path, i)
+			checkKey(index.Name, ip+".name", add)
+			if index.Name == "" || seenIndexes[index.Name] {
+				add(ip+".name", "index name must be nonempty and unique")
+			}
+			seenIndexes[index.Name] = true
+			if index.Property == "" && len(index.Predicate) == 0 {
+				add(ip+".predicate", "edge property index requires a property or an equality predicate")
+			}
+			if len(index.Key) != 0 && (len(index.Key) != 1 || index.Key[0] != "source_ref") {
+				add(ip+".key", "edge property index returns source_ref keys")
+			}
+			for predicatePath, value := range index.Predicate {
+				if property, ok := edgePropertyName(predicatePath); ok {
+					raw, err := json.Marshal(value)
+					if err != nil || model.ValidateLinkProperties(model.LinkProperties{property: raw}) != nil {
+						add(ip+".predicate."+predicatePath, "predicate must use a canonical property value")
+					}
+					field, declared := edge.Properties[property]
+					if !declared {
+						add(ip+".predicate."+predicatePath, "predicate must name a declared edge property")
+					} else if !validValue(field, value) {
+						add(ip+".predicate."+predicatePath, "predicate value does not match property type")
+					}
+				} else {
+					add(ip+".predicate."+predicatePath, "predicate must select a property")
+				}
+			}
+			if len(index.Include) != 0 {
+				add(ip+".include", "covering edge index columns require a certified index")
+			}
+			if index.Property != "" {
+				if _, ok := edge.Properties[index.Property]; !ok {
+					add(ip+".property", "index property must name a declared edge property")
+				}
+				if len(index.Predicate) != 0 {
+					add(ip+".property", "property shorthand cannot be combined with predicates")
+				}
 			}
 		}
 	}
@@ -259,6 +336,7 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 				add(path+".slots."+string(slot), "unknown slot or incompatible category/outcome")
 			}
 		}
+		validateSortFields(w.ReadyOrder, path+".ready_order", add)
 		for i, rule := range w.Transitions {
 			rp := fmt.Sprintf("%s.transitions[%d]", path, i)
 			if !seen[rule.To] {
@@ -298,8 +376,17 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 			field := t.Fields[name]
 			fp := path + ".fields." + name
 			checkKey(name, fp, add)
-			if contains([]string{"status", "type", "project", "template", "priority", "metadata", "id"}, name) || isAwaitMember(name) {
+			if contains([]string{"status", "type", "project", "metadata", "id"}, name) || isAwaitMember(name) {
 				add(fp, "kernel field cannot be redefined as a typed field")
+			}
+			if field.Minimum != nil && field.Maximum != nil && *field.Minimum > *field.Maximum {
+				add(fp, "minimum must not exceed maximum")
+			}
+			if field.Minimum != nil && field.Type != "integer" && field.Type != "number" {
+				add(fp+".minimum", "minimum is only valid for numeric fields")
+			}
+			if field.Maximum != nil && field.Type != "integer" && field.Type != "number" {
+				add(fp+".maximum", "maximum is only valid for numeric fields")
 			}
 			switch field.Type {
 			case "string", "integer", "number", "boolean", "strings":
@@ -327,8 +414,27 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 				e.degraded[key] = true
 			}
 		}
+		validateSortFields(t.ReadyOrder, path+".ready_order", add)
+		order := t.ReadyOrder
+		if len(order) == 0 {
+			order = w.ReadyOrder
+		}
+		for _, sortField := range order {
+			if name, ok := strings.CutPrefix(sortField.Field, "fields."); ok {
+				f, declared := t.Fields[name]
+				if !declared || f.Type == "strings" {
+					add(path+".ready_order", "sort path must name a declared scalar field: "+sortField.Field)
+				}
+			}
+		}
 		for _, rule := range w.Transitions {
 			for _, guard := range rule.Guards {
+				if guard.Kind == FieldEquals {
+					name := strings.TrimPrefix(guard.Field, "fields.")
+					if field, ok := t.Fields[name]; !ok || !validValue(field, guard.Value) {
+						add(path+".fields."+name, "field_equals requires a declared field and a matching value")
+					}
+				}
 				for _, name := range guard.Fields {
 					if _, ok := t.Fields[name]; !ok {
 						add(path+".fields."+name, "guard refers to unknown field")
@@ -337,11 +443,19 @@ func compileEffective(doc Document, plugins PluginCatalog, prefix string, add fu
 			}
 		}
 	}
+	e.legacyTypes = legacyBeadTypes(doc.Types)
 	return e
 }
 
 func validateGuard(g Guard, path string, add func(string, string)) {
+	if g.Kind != FieldEquals && (g.Field != "" || g.Value != nil) {
+		add(path, "this guard does not accept field or value")
+	}
 	switch g.Kind {
+	case FieldEquals:
+		if !strings.HasPrefix(g.Field, "fields.") || g.Value == nil || len(g.Fields)+len(g.Kinds) != 0 {
+			add(path, "field_equals requires a fields.<name> path and a value")
+		}
 	case FieldsRequired:
 		if len(g.Fields) == 0 || len(g.Kinds) != 0 {
 			add(path, "fields_required needs fields only")
@@ -361,6 +475,42 @@ func validateGuard(g Guard, path string, add func(string, string)) {
 		if name == "" {
 			add(path, "guard parameters must not be empty")
 		}
+	}
+}
+
+func edgePropertyName(path string) (string, bool) {
+	const prefix = "properties."
+	if !strings.HasPrefix(path, prefix) || len(path) == len(prefix) {
+		return "", false
+	}
+	return strings.TrimPrefix(path, prefix), true
+}
+
+func validateField(field Field, path string, plugins PluginCatalog, markDegraded func(), add func(string, string)) {
+	switch field.Type {
+	case "string", "integer", "number", "boolean", "strings":
+		if len(field.Values) != 0 {
+			add(path, "values are only valid for enum fields")
+		}
+	case "enum":
+		if len(field.Values) == 0 {
+			add(path, "enum requires values")
+		}
+		seen := map[string]bool{}
+		for _, value := range field.Values {
+			if seen[value] {
+				add(path+".values", "duplicate enum value")
+			}
+			seen[value] = true
+		}
+	default:
+		add(path+".type", "unsupported field type")
+	}
+	if field.Default != nil && !validValue(field, field.Default) {
+		add(path+".default", "default does not match field type")
+	}
+	if field.Owner != "" && !plugins[field.Owner] {
+		markDegraded()
 	}
 }
 

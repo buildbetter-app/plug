@@ -1,13 +1,11 @@
 package pipeline
 
-import "unicode/utf8"
+import "github.com/buildbetter-app/plugs/internal/core/model"
 
 // The Beads dependency column is VARCHAR(32). Plug keeps the v1 vocabulary
 // closed for known workflow/graph/entity/tracker meanings while retaining
 // opaque custom values for import and round-trip. Custom values have no core
 // readiness, guard, or cycle effect.
-const maxDependencyKindBytes = 32
-
 var wellKnownDependencyKinds = map[string]struct{}{
 	"blocks": {}, "parent-child": {}, "conditional-blocks": {}, "waits-for": {},
 	"related": {}, "discovered-from": {}, "replies-to": {}, "relates-to": {},
@@ -17,7 +15,7 @@ var wellKnownDependencyKinds = map[string]struct{}{
 }
 
 func validDependencyKind(kind string) bool {
-	return kind != "" && len(kind) <= maxDependencyKindBytes && utf8.ValidString(kind)
+	return model.ValidLinkKind(kind)
 }
 
 func dependencyAffectsReady(kind string) bool {

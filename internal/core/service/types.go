@@ -402,6 +402,7 @@ type LinkRequest struct {
 	From       model.Ref
 	To         model.Ref
 	Kind       string
+	Properties model.LinkProperties
 	Metadata   *model.LinkMetadata
 	Expect     []model.Precondition
 }
@@ -469,6 +470,9 @@ type Bead struct {
 	Kind          string
 	Plugin        string
 	WorkflowRunID string
+	// LegacyReadyRank binds the historical v2 cursor to the same rank as the
+	// ready traversal. Marked sources commit the declared field image instead.
+	LegacyReadyRank *int `json:"-"`
 }
 
 type Lease struct {

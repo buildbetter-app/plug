@@ -111,7 +111,8 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	l := &Local{cancel: cancel, done: make(chan struct{}), lease: lease, closeStore: closeStore}
 	go l.renew(localCtx)
 	fail := func(err error) (*Local, error) { _ = l.Close(); return nil, err }
-	if cfg.Ontology == nil {
+	configuredOntology := cfg.Ontology != nil
+	if !configuredOntology {
 		cfg.Ontology = service.NewOntology(nil)
 	}
 	opts := append([]pipeline.Option(nil), cfg.PipelineOptions...)
@@ -132,6 +133,9 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	}
 	eventService := serverevents.Service{Reader: eventReader, Cursors: eventCursors}
 	svc := service.New(store, lease, writer, service.WithOntology(cfg.Ontology), service.WithEventProvider(localEventProvider{service: eventService}))
+	if configuredOntology {
+		eventReader.Materializer = serverevents.HistoryMaterializer{Store: store, ValidateBead: svc.ValidateHistoricalBead}
+	}
 	registry, err := rpc.NewRegistry()
 	if err != nil {
 		return fail(err)

@@ -381,6 +381,216 @@ func TestConditionalBlockerFailureUnlocksReadyAndClose(t *testing.T) {
 	}
 }
 
+func TestCustomOntologyWritesAcrossMigrationRevision(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	source := OntologySource{Base: ontology.DefaultDocument(), Overlays: map[string]ontology.Document{
+		"local": {Types: map[string]ontology.Type{"custom": {Name: "Custom", Workflow: "issue"}}},
+	}}
+	snapshot, problems := source.Compile("1")
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime := NewOntology(snapshot.Effective)
+	f.writer = pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime))
+	f.svc = New(f.store, f.lease, f.writer, WithOntology(runtime))
+	write := func(fields map[string]any) (model.Commit, error) {
+		return f.svc.Create(ctx, anonymous, CreateRequest{Type: "custom", Fields: fields}, meta(t))
+	}
+	read := func(commit model.Commit) map[string]any {
+		t.Helper()
+		result, err := f.svc.Get(ctx, anonymous, GetRequest{ID: commit.Results[0].Ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Bead.Fields
+	}
+
+	created, err := write(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fields := read(created); fields["priority"] != json.Number("2") || fields["template"] != false {
+		t.Fatalf("missing pre-migration defaults in stored bead: %v", fields)
+	}
+	created, err = write(map[string]any{"priority": 0, "template": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.svc.Close(ctx, anonymous, CloseRequest{ID: created.Results[0].Ref}, meta(t))
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = write(map[string]any{"priority": 5})
+	wantCode(t, err, "invalid_params")
+
+	revision := model.Natural64(42)
+	source.MigrationRevision = &revision
+	workflow := source.Base.Workflows["issue"]
+	workflow.Transitions = nil // This marked workflow has no field-dependent guard.
+	source.Base.Workflows["issue"] = workflow
+	marked, problems := source.Compile(revision)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime.Refresh(marked)
+	for _, field := range []map[string]any{{"priority": 0}, {"template": false}} {
+		_, err = write(field)
+		wantCode(t, err, "ontology_unknown_field")
+	}
+	created, err = write(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := read(created)
+	for _, field := range []string{"priority", "template"} {
+		if _, exists := fields[field]; exists {
+			t.Fatalf("marked source supplied undeclared %s: %v", field, fields)
+		}
+	}
+}
+
+func checkStoredLink(t *testing.T, edge string, valid bool) {
+	t.Helper()
+	body := []byte(`{"id":"a","type":"issue","fields":{"status":"todo"},"links":[` + edge + `]}`)
+	record := driver.Record{Ref: model.Ref{ID: "a"}, Kind: "bead", Revision: model.Natural64(1), Body: body}
+	_, pipelineErr := pipeline.DecodeDocument(body)
+	_, readErr := NewOntology(nil).decodeRecord(record)
+	restoreErr := ValidateNativeRestoreRecords([]driver.Record{record})
+	if (pipelineErr == nil) != valid || (readErr == nil) != valid || (restoreErr == nil) != valid {
+		t.Fatalf("pipeline=%v, service=%v, restore=%v; want valid %t", pipelineErr, readErr, restoreErr, valid)
+	}
+}
+
+func TestDurableReadAndRestoreRejectShadowedLinkEndpointAndMetadata(t *testing.T) {
+	for name, edge := range map[string]string{
+		"endpoint ID":         `{"kind":"related","to":{"id":"discarded","id":"b"},"properties":{"rank":1}}`,
+		"endpoint branch":     `{"kind":"related","to":{"id":"b","branch":2,"br\u0061nch":0},"properties":{"rank":1}}`,
+		"predicate":           `{"kind":"waits-for","to":{"id":"b"},"properties":{"rank":1},"metadata":{"gate":"all-children","g\u0061te":"any-children"}}`,
+		"also blocks":         `{"kind":"waits-for","to":{"id":"b"},"properties":{"rank":1},"metadata":{"also_blocks":true,"also_blocks":false}}`,
+		"extension container": `{"kind":"related","to":{"id":"b"},"properties":{"rank":1},"metadata":{"nativeExtensions":{"beads.thread_id":"1"},"nativeExtensions":{"beads.thread_id":"2"}}}`,
+		"extension token":     `{"kind":"related","to":{"id":"b"},"properties":{"rank":1},"metadata":{"nativeExtensions":{"beads.thread_id":"1","beads.thread_\u0069d":"2"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) { checkStoredLink(t, edge, false) })
+	}
+	t.Run("property-free legacy", func(t *testing.T) {
+		checkStoredLink(t, `{"kind":"related","to":{"id":"b"}}`, true)
+	})
+	t.Run("opaque extension value", func(t *testing.T) {
+		checkStoredLink(t, `{"kind":"related","to":{"id":"b"},"metadata":{"nativeExtensions":{"beads.thread_id":"{\"rank\":1,\"rank\":2}"}}}`, true)
+	})
+}
+
+func TestDurableReadAndRestoreRequireResolvedLinkIdentity(t *testing.T) {
+	for name, edge := range map[string]string{
+		"missing kind":       `{"to":{"id":"b"}}`,
+		"null kind":          `{"kind":null,"to":{"id":"b"}}`,
+		"empty kind":         `{"kind":"","to":{"id":"b"}}`,
+		"long kind":          `{"kind":"123456789012345678901234567890123","to":{"id":"b"}}`,
+		"invalid UTF-8 kind": `{"kind":"` + string([]byte{0xff}) + `","to":{"id":"b"}}`,
+		"missing target":     `{"kind":"related"}`,
+		"null target":        `{"kind":"related","to":null}`,
+		"missing target ID":  `{"kind":"related","to":{}}`,
+		"null target ID":     `{"kind":"related","to":{"id":null}}`,
+		"empty target ID":    `{"kind":"related","to":{"id":""}}`,
+		"unresolved target":  `{"kind":"related","to":{"key":"b"}}`,
+		"nonzero branch":     `{"kind":"related","to":{"id":"b","branch":1}}`,
+	} {
+		t.Run(name, func(t *testing.T) { checkStoredLink(t, edge, false) })
+	}
+	t.Run("legacy local", func(t *testing.T) {
+		checkStoredLink(t, `{"to":{"id":"b"},"kind":"related"}`, true)
+	})
+	t.Run("opaque external", func(t *testing.T) {
+		checkStoredLink(t, `{"targetKind":"external","to":{"id":"tracker/1","branch":0},"kind":"a\u0000b"}`, true)
+	})
+}
+
+func TestDurableReadAndRestoreRejectAmbiguousPropertyEdges(t *testing.T) {
+	const local = `{"kind":"related","to":{"id":"b"}}`
+	const valued = `{"targetKind":"local","kind":"related","to":{"id":"b","branch":0},"properties":{"weight":1}}`
+	const external = `{"targetKind":"external","kind":"related","to":{"id":"b"},"properties":{"weight":2}}`
+	for _, test := range []struct {
+		name, edges string
+		valid       bool
+	}{
+		{"valued first", valued + "," + local, false},
+		{"valued last", local + "," + valued, false},
+		{"both valued", valued + "," + valued, false},
+		{"conflicting kind", valued + `,{"kind":"blocks","to":{"id":"b"}}`, false},
+		{"separate domains", valued + "," + external, true},
+		{"historical image", local + "," + local, true},
+	} {
+		t.Run(test.name, func(t *testing.T) { checkStoredLink(t, test.edges, test.valid) })
+	}
+}
+
+func TestDurableReadAndRestoreRejectAmbiguousPropertyContainers(t *testing.T) {
+	for _, test := range []struct {
+		name, members string
+		valid         bool
+	}{
+		{"omitted", "", true},
+		{"empty object", `,"properties":{}`, true},
+		{"explicit null", `,"properties":null`, false},
+		{"repeated", `,"properties":{"one":1},"properties":{"two":2}`, false},
+		{"case alias", `,"properties":{},"Properties":{}`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkStoredLink(t, `{"kind":"related","to":{"id":"b"}`+test.members+`}`, test.valid)
+		})
+	}
+}
+
+func TestDeclaredEdgePropertyTypesCheckedOnWriteAndRestore(t *testing.T) {
+	f := setup(t)
+	doc := ontology.DefaultDocument()
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"relates-to": {Properties: map[string]ontology.Field{"signed": {Type: "boolean", Required: true}}}}
+	snapshot, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	o := NewOntology(snapshot.Effective)
+	f.writer = pipeline.New(f.store, f.lease, pipeline.WithOntology(o))
+	f.svc = New(f.store, f.lease, f.writer, WithOntology(o))
+	from, _ := create(t, f, "source")
+	to, _ := create(t, f, "target")
+	req := LinkRequest{From: from, To: to, Kind: "relates-to"}
+	source, err := MarshalOntologySource(OntologySource{Base: doc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name       string
+		properties model.LinkProperties
+		valid      bool
+	}{
+		{"missing", nil, false},
+		{"wrong-type", model.LinkProperties{"signed": json.RawMessage(`"true"`)}, false},
+		{"undeclared", model.LinkProperties{"signed": json.RawMessage("true"), "extra": json.RawMessage("true")}, false},
+		{"valid", model.LinkProperties{"signed": json.RawMessage("true")}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req.Properties = test.properties
+			_, writeErr := f.svc.Link(context.Background(), anonymous, req, meta(t))
+			image, err := json.Marshal(pipeline.Document{ID: from.ID, Type: "issue", Fields: map[string]any{"title": "source", "status": "todo"}, Links: []pipeline.Link{{Kind: req.Kind, To: to, Properties: test.properties}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := driver.Record{Ref: from, Kind: "bead", Revision: model.Natural64(2), Body: image}
+			_, readErr := o.decodeRecord(record)
+			restoreErr := ValidateNativeRestoreRecords([]driver.Record{{Ref: model.Ref{ID: "ontology/custom"}, Kind: "ontology", Revision: model.Natural64(1), Body: source}, record})
+			if test.valid {
+				if writeErr != nil || readErr != nil || restoreErr != nil {
+					t.Fatalf("valid edge, write=%v read=%v restore=%v", writeErr, readErr, restoreErr)
+				}
+			} else {
+				wantCode(t, writeErr, "invalid_params")
+				wantCode(t, readErr, "invalid_params")
+				wantCode(t, restoreErr, "invalid_params")
+			}
+		})
+	}
+}
+
 func TestConditionalBlockerUsesBlockerProjectOutcome(t *testing.T) {
 	f := setup(t)
 	doc := ontology.DefaultDocument()
@@ -1359,7 +1569,7 @@ func TestScanBeadsTraversesBeyondTheFormerQueueCap(t *testing.T) {
 		}
 		records = append(records, driver.Record{Ref: model.RefByID(id, model.Natural64(0)), Kind: "bead", Body: body})
 	}
-	graph, err := scanBeads(context.Background(), unboundedQueryReader{records: records})
+	graph, err := NewOntology(nil).scanBeads(context.Background(), unboundedQueryReader{records: records})
 	if err != nil || len(graph) != count {
 		t.Fatalf("uncapped graph walk returned %d/%d records: %v", len(graph), count, err)
 	}
@@ -1919,5 +2129,232 @@ func TestCanonicalParentCannotSatisfyNoOpenChildren(t *testing.T) {
 				t.Fatal("unrelated root lifecycle refused", err)
 			}
 		})
+	}
+}
+
+func TestStoredFieldsUseRecordRevisionAcrossCutover(t *testing.T) {
+	doc := ontology.DefaultDocument()
+	typ := doc.Types["issue"]
+	typ.Fields["priority"] = ontology.Field{Type: "string"}
+	typ.Fields["template"] = ontology.Field{Type: "string"}
+	workflow := doc.Workflows[typ.Workflow]
+	workflow.Transitions = nil
+	workflow.ReadyOrder = nil
+	doc.Workflows[typ.Workflow] = workflow
+	doc.Types["issue"] = typ
+	snap, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatalf("compile: %v", problems)
+	}
+	cutover := model.Natural64(9)
+	snap, problems = snap.AtSourceRevision(cutover, &cutover)
+	if len(problems) != 0 {
+		t.Fatalf("bind revision: %v", problems)
+	}
+	runtime := NewOntology(snap.Effective)
+	for _, tc := range []struct {
+		name     string
+		revision uint64
+		fields   string
+		valid    bool
+	}{
+		{"historical integer", 8, `"priority":3,"template":false`, true},
+		{"historical corrupt numeric", 8, `"priority":"green"`, false},
+		{"marked string", 9, `"priority":"green","template":"document"`, true},
+		{"marked wrong type", 10, `"priority":3`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runtime.decodeRecord(driver.Record{Revision: model.Natural64(tc.revision), Body: []byte(`{"id":"sample","type":"issue","fields":{` + tc.fields + `}}`)})
+			if (err == nil) != tc.valid {
+				t.Fatalf("decodeRecord error = %v, want valid %t", err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestMarkedWorkflowReadyClaimAndCloseUseDeclaredFields(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	doc := ontology.DeclaredDefaultDocument()
+	issue := doc.Types["issue"]
+	delete(issue.Fields, "template")
+	issue.Fields["priority"] = ontology.Field{Type: "string"}
+	issue.Fields["urgency"] = ontology.Field{Type: "number"}
+	issue.Fields["is_blueprint"] = ontology.Field{Type: "boolean", Default: false}
+	wf := doc.Workflows[issue.Workflow]
+	wf.ReadyOrder = []ontology.SortField{{Field: "fields.urgency", Direction: "desc"}, {Field: "id", Direction: "asc"}}
+	for _, rule := range wf.Transitions {
+		for i, g := range rule.Guards {
+			if g.Kind == ontology.FieldEquals {
+				rule.Guards[i].Field = "fields.is_blueprint"
+			}
+		}
+	}
+	doc.Workflows[issue.Workflow] = wf
+	snap, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(1)
+	snap, problems = snap.AtSourceRevision(rev, &rev)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime := NewOntology(snap.Effective)
+	writer := pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime), pipeline.WithClock(func() time.Time { return f.now }))
+	f.svc = New(f.store, f.lease, writer, WithOntology(runtime), WithClock(func() time.Time { return f.now }))
+	create := func(urgency json.Number, blueprint bool) model.Ref {
+		t.Helper()
+		result, err := f.svc.Create(ctx, anonymous, CreateRequest{Type: "issue", Fields: map[string]any{"priority": "display only", "urgency": urgency, "is_blueprint": blueprint}}, meta(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Results[0].Ref
+	}
+	low := create("9007199254740992", false)
+	high := create("9007199254740993", false)
+	blueprint := create("9007199254741000", true)
+	ready, err := f.svc.Ready(ctx, anonymous, ReadyRequest{Project: "local"})
+	if err != nil || len(ready.Items) != 2 || ready.Items[0].ID != high.ID || ready.Items[1].ID != low.ID {
+		t.Fatalf("declared ready order and claim guard: %+v %v", ready, err)
+	}
+	result, err := f.svc.ClaimNextWithOutcome(ctx, anonymous, ClaimNextRequest{Project: "local"}, meta(t))
+	if err != nil || result == nil || len(result.Commit.Results) != 1 || result.Commit.Results[0].Ref.ID != high.ID {
+		t.Fatalf("declared claim order: %+v %v", result, err)
+	}
+	_, err = f.svc.Close(ctx, anonymous, CloseRequest{ID: blueprint}, meta(t))
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = f.svc.Close(ctx, anonymous, CloseRequest{ID: low}, meta(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNumericHistoryFilterBeforeAPICutover(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	ref := model.Ref{ID: "ontology/beads-import"}
+	source, err := MarshalOntologySource(OntologySource{Base: ontology.LegacyDefaultDocument()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Ref: ref, Kind: "ontology", Op: model.OpCreate, Body: source}}); err != nil {
+		t.Fatal(err)
+	}
+	f.svc = New(f.store, f.lease, f.writer, WithHistoricalOntology(StaticOntologySource(ref)))
+	item, change := create(t, f, "default rank")
+	rank := 2
+	page, err := f.svc.History(ctx, anonymous, HistoryRequest{Project: "local", AsOf: AsOf{Revision: change.Revision}, Filter: &Filter{Priority: &rank}})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != item.ID {
+		t.Fatalf("pre-cutover priority filter = %+v, %v", page, err)
+	}
+}
+
+func TestMarkedGateListUsesDeclaredOrderAndRefusesLegacyFilter(t *testing.T) {
+	ctx := context.Background()
+	doc := ontology.DeclaredDefaultDocument()
+	gate := doc.Types["issue"]
+	gate.Name = "Gate"
+	gate.Fields = map[string]ontology.Field{
+		"priority": {Type: "string"}, "template": {Type: "boolean"},
+		"importance": {Type: "integer"}, "sample": {Type: "boolean", Default: false},
+	}
+	delete(doc.Types, "issue")
+	doc.Types[ontology.GateType] = gate
+	workflow := doc.Workflows[gate.Workflow]
+	workflow.ReadyOrder = []ontology.SortField{{Field: "fields.importance", Direction: "desc"}}
+	for _, rule := range workflow.Transitions {
+		for i, guard := range rule.Guards {
+			if guard.Kind == ontology.FieldEquals {
+				rule.Guards[i].Field = "fields.sample"
+			}
+		}
+	}
+	doc.Workflows[gate.Workflow] = workflow
+	snap, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(1)
+	snap, problems = snap.AtSourceRevision(rev, &rev)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	f := setup(t)
+	runtime := NewOntology(snap.Effective)
+	writer := pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime))
+	svc := New(f.store, f.lease, writer, WithOntology(runtime))
+	create := func(rank int, sample bool) string {
+		t.Helper()
+		result, err := svc.Create(ctx, anonymous, CreateRequest{Type: ontology.GateType, Fields: map[string]any{
+			"priority": "display", "template": true, "importance": rank, "sample": sample,
+		}}, meta(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Results[0].Ref.ID
+	}
+	low := create(1, false)
+	high := create(3, false)
+	hidden := create(5, true)
+	for _, tc := range []struct {
+		exclude bool
+		want    []string
+	}{{true, []string{high, low}}, {false, []string{hidden, high, low}}} {
+		page, err := svc.GateList(ctx, anonymous, GateListRequest{Project: "local", ExcludeTemplates: tc.exclude})
+		var ids []string
+		for _, item := range page.Items {
+			ids = append(ids, item.ID)
+		}
+		if err != nil || !slices.Equal(ids, tc.want) {
+			t.Fatalf("excludeTemplates=%t got %v, %v; want %v", tc.exclude, ids, err, tc.want)
+		}
+	}
+	requireLegacyFilterRefusal := func(err error) {
+		t.Helper()
+		wantCode(t, err, "invalid_params")
+		var typed *model.Error
+		if !errors.As(err, &typed) || typed.Data.Hint != "filter.priority is only available on a pre-migration Beads source" {
+			t.Fatal("missing specific filter refusal", err)
+		}
+	}
+
+	rank := 2
+	req := ReadyRequest{Project: "local", Filter: &Filter{Priority: &rank}}
+	_, err := svc.Ready(ctx, anonymous, req)
+	requireLegacyFilterRefusal(err)
+	_, err = svc.Blocked(ctx, anonymous, req)
+	requireLegacyFilterRefusal(err)
+	_, err = svc.History(ctx, anonymous, HistoryRequest{Project: req.Project, Filter: req.Filter})
+	requireLegacyFilterRefusal(err)
+	_, err = svc.ClaimNextWithOutcome(ctx, anonymous, ClaimNextRequest{Project: req.Project, Filter: req.Filter}, meta(t))
+	requireLegacyFilterRefusal(err)
+}
+
+func TestMarkedReadyRefusesLegacyWorkflowContinuations(t *testing.T) {
+	f := newRollbackWindowRuntime(t, "memory", false, nil)
+	snap, problems := ontology.Compile(ontology.DeclaredDefaultDocument(), nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rev := model.Natural64(1)
+	snap, problems = snap.AtSourceRevision(rev, &rev)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	f.ontology.Refresh(snap)
+	ctx := context.Background()
+	current, err := f.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := PagePosition{AsOf: AsOf{Revision: current.Head, Incarnation: current.Incarnation}}
+	for _, phase := range []bool{false, true} {
+		pos.Workflow = phase
+		page, err := f.service.Ready(ctx, anonymous, ReadyRequest{Project: "local", Position: &pos})
+		var typed *model.Error
+		if !errors.As(err, &typed) || typed.Data.Code != "cursor_invalid" || typed.Data.Hint != "workflow cursor predates declared ready ordering; restart paging" || len(page.Items) != 0 {
+			t.Fatalf("legacy workflow phase %t has no marked ordering binding: page=%+v err=%+v", phase, page, err)
+		}
 	}
 }

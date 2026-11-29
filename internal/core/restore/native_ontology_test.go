@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
@@ -315,12 +316,15 @@ func (r nativeOntologyBranchReader) Versions(ctx context.Context, ref driver.Ref
 
 // Even malformed records get their checksums and manifest from the actual
 // native producer. Refusals cannot be caused by a broken tar envelope.
-func rawNativeOntologyArchive(t *testing.T, row conformance.FixtureChange) ([]byte, map[string]any, string) {
+func rawNativeOntologyArchive(t *testing.T, row conformance.FixtureChange, previous ...conformance.FixtureChange) ([]byte, map[string]any, string) {
 	t.Helper()
 	var store driver.Store = memory.New()
 	defer store.Close()
 	branch := row.Ref.Branch
 	row.Ref.Branch = model.Natural64(0)
+	for _, prior := range previous {
+		seedNativeOntology(t, store, prior)
+	}
 	seedNativeOntology(t, store, row)
 	if !branch.IsZero() {
 		store = nativeOntologyBranchStore{Store: store, branch: branch}
@@ -379,6 +383,63 @@ func assertNativeOntologyRefusal(t *testing.T, store *nativeOntologyWriteCounter
 	}
 }
 
+func TestHeadOnlyRestoreRequiresRepresentableMigrationRevision(t *testing.T) {
+	ref, original := nativeOntologySource(t, false)
+	for _, marker := range []model.Revision{"1", "2"} {
+		t.Run("marker="+marker.String(), func(t *testing.T) {
+			ctx := context.Background()
+			body, err := service.MarshalOntologySource(service.OntologySource{Base: ontology.DeclaredDefaultDocument(), MigrationRevision: &marker})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, manifest, hash := rawNativeOntologyArchive(t,
+				conformance.FixtureChange{Ref: ref, Kind: "ontology", Op: model.OpPatch, Body: body},
+				conformance.FixtureChange{Ref: ref, Kind: "ontology", Op: model.OpCreate, Body: original})
+			store := &nativeOntologyWriteCounter{Store: memory.New()}
+			defer store.Close()
+			before, err := store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := store.Lease(ctx, "head-restore-marker", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			manager := restore.NewManager(store, lease, trustedPresenceVerifier())
+			status, err := manager.BeginAs(ctx, nativeOntologyOwner, manifest, "head", restore.Presence(presence))
+			if err != nil {
+				t.Fatal(err)
+			}
+			uploadNativeOntologyAs(t, manager, status.RestoreID, data)
+			status, err = manager.Finish(ctx, status.RestoreID, hash, nativeOntologyOwner, nativeOntologyFinishMeta, restore.Presence(presence))
+			if marker == "2" {
+				assertNativeOntologyRefusal(t, store, before, err, "restore_violation")
+				var refusal *model.Error
+				if !errors.As(err, &refusal) || !strings.Contains(refusal.Data.Hint, "cannot preserve ontology migration revision 2") {
+					t.Fatalf("unexpected refusal: %#v", err)
+				}
+				return
+			}
+			if err != nil || status.State != "complete" {
+				t.Fatalf("representable marker refused: %+v, %v", status, err)
+			}
+			reader, err := store.Read(ctx, driver.View{Incarnation: status.Incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			rows, err := reader.Get(ctx, []model.Ref{ref})
+			if err != nil || len(rows) != 1 || rows[0].Revision.String() != "1" || !bytes.Equal(rows[0].Body, body) {
+				t.Fatalf("protected source bytes or revision changed: %+v, %v", rows, err)
+			}
+			if err := service.ValidateNativeRestoreRecords(rows); err != nil {
+				t.Fatalf("restored source cannot be read: %v", err)
+			}
+		})
+	}
+}
+
 func TestNativeOntologyRestoreRefusesMalformedSourcesBeforeWrite(t *testing.T) {
 	ref, valid := nativeOntologySource(t, false)
 	invalid := ontology.DefaultDocument()
@@ -390,6 +451,14 @@ func TestNativeOntologyRestoreRefusesMalformedSourcesBeforeWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	overlayBody, err := service.MarshalOntologySource(service.OntologySource{Base: ontology.DefaultDocument(), Overlays: map[string]ontology.Document{"fixture": invalid}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexed := ontology.DefaultDocument()
+	indexed.EdgeKinds = map[string]ontology.EdgeKind{
+		"review": {Properties: map[string]ontology.Field{"verified": {Type: "boolean"}}, Indexes: []ontology.EdgePropertyIndex{{Name: "verification", Property: "verified"}}},
+	}
+	indexedBody, err := service.MarshalOntologySource(service.OntologySource{Base: indexed})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,8 +477,10 @@ func TestNativeOntologyRestoreRefusesMalformedSourcesBeforeWrite(t *testing.T) {
 		{"asserted-digest", ref, "ontology", append(append([]byte(nil), valid[:len(valid)-1]...), []byte(`,"digest":"asserted"}`)...), "restore_violation"},
 		{"invalid-workflow", ref, "ontology", invalidBody, "restore_violation"},
 		{"invalid-overlay", ref, "ontology", overlayBody, "restore_violation"},
+		{"uncertified-edge-property-index", ref, "ontology", indexedBody, "restore_violation"},
 		{"null-body", ref, "ontology", []byte(`null`), "restore_violation"},
 		{"duplicate-json-key", ref, "ontology", []byte(`{"base":{},"base":{}}`), "restore_checksum_failed"},
+		{"case-shadowed-bead-links", model.Ref{ID: "item"}, "bead", []byte(`{"id":"item","type":"issue","fields":{"status":"todo"},"links":[{"kind":"related","to":{"id":"target"},"properties":{"weight":3}}],"Links":[]}`), "restore_violation"},
 		{"unknown-kind", ref, "future-native-kind", valid, "restore_checksum_failed"},
 	}
 	for _, tc := range cases {

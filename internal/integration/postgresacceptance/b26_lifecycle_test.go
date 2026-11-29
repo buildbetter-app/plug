@@ -409,6 +409,9 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 	t.Run("WaitsForWorkflowChildGates", func(t *testing.T) { b26WaitsForWorkflow(t, h) })
 	t.Run("PromotionDoesNotPersistDerivedBlockers", func(t *testing.T) { b26PromotionBlockers(t, h) })
 	t.Run("ExplicitBlockerFlagMoves", func(t *testing.T) { b26ExplicitBlocker(t, h) })
+	t.Run("AmbiguousWorkflowPropertiesRefuseBeforePromotion", func(t *testing.T) {
+		b26AmbiguousWorkflowProperties(t, h, db, engine)
+	})
 	ctx := context.Background()
 	target := h.create(t, "b26 target")
 	blocker := h.create(t, "b26 durable blocker")
@@ -431,7 +434,7 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 	if _, ok := h.get(t, item)["lease"]; ok {
 		t.Fatal("excluded claimNext created an operational claim")
 	}
-	b26OK(t, h.call(t, "bead.link", map[string]any{"from": ref(item), "to": ref(blocker), "kind": "blocks"}, "ephemeral-durable-block"))
+	b26OK(t, h.call(t, "bead.link", map[string]any{"from": ref(item), "to": ref(blocker), "kind": "blocks", "properties": map[string]any{"direction": "out"}}, "ephemeral-durable-block"))
 	if h.ready(t, true)[item] {
 		t.Fatal("open durable blocker did not block workflow item")
 	}
@@ -439,7 +442,7 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 	if !h.ready(t, true)[item] || h.get(t, item)["bead"].(map[string]any)["blocked"] == true {
 		t.Fatal("closed durable blocker did not release workflow item")
 	}
-	b26OK(t, h.call(t, "bead.link", map[string]any{"from": ref(dependent), "to": ref(item), "kind": "blocks"}, "durable-ephemeral-block"))
+	b26OK(t, h.call(t, "bead.link", map[string]any{"from": ref(dependent), "to": ref(item), "kind": "blocks", "properties": map[string]any{"direction": "in"}}, "durable-ephemeral-block"))
 	if h.ready(t, true)[dependent] {
 		t.Fatal("active workflow blocker did not block durable dependent")
 	}
@@ -514,6 +517,20 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 	if !reflect.DeepEqual(moved["comments"], beforeItem["comments"]) || demoted.Item.Metadata["user.note"] != "value" || len(demoted.Item.Links) < 2 {
 		t.Fatalf("demotion lost comments/metadata/inbound/outbound relations: %+v %v", demoted, moved)
 	}
+	t.Run("DurableDemotionPreservesInboundAndOutboundProperties", func(t *testing.T) {
+		var in, out bool
+		for _, link := range demoted.Item.Links {
+			if link.From == demoted.Item.ID && link.To.ID == blocker && string(link.Properties["direction"]) == `"out"` {
+				out = true
+			}
+			if link.From == dependent && link.To.ID == demoted.Item.ID && string(link.Properties["direction"]) == `"in"` {
+				in = true
+			}
+		}
+		if !in || !out {
+			t.Fatalf("properties lost during promotion or demotion: %v", demoted.Item.Links)
+		}
+	})
 	b26NoVersion(t, h.store, demoted.Item.ID)
 	b26OK(t, h.call(t, "bead.claim", map[string]any{"id": ref(keeper)}, "claim-keeper"))
 	if _, ok := h.get(t, keeper)["lease"]; !ok {
@@ -540,6 +557,112 @@ func b26Lifecycle(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
 		t.Fatal("completion did not delete mixed-plane blocker")
 	}
 	t.Log("real authenticated HTTP, explicit inclusion, both blocker directions, comments/labels, no core shadow versions/leases, atomic SQL auxiliary rollback, promotion/demotion and replay")
+}
+
+func b26AmbiguousWorkflowProperties(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
+	t.Helper()
+	ctx := context.Background()
+	peer := ref(h.create(t, "edge identity peer"))
+	target := ref(h.create(t, "edge identity promotion"))
+	first := workflowplugin.RelationSpec{To: peer, Kind: "blocks", Properties: model.LinkProperties{"weight": json.RawMessage("1")}}
+	second := workflowplugin.RelationSpec{To: peer, Kind: "blocks", Properties: model.LinkProperties{"weight": json.RawMessage("2")}}
+	duplicates := []workflowplugin.RelationSpec{first, second}
+	check := workflowplugin.ChecklistItem{Label: "move", Title: "move", Type: "issue", Links: duplicates}
+	invoke := map[string]any{"mode": "ephemeral", "template": "identities", "project": project, "checklist": []workflowplugin.ChecklistItem{check}}
+	b26SQLRefusal(t, h, db, engine, "x.workflow.invoke", invoke, "two-edge-images", "invalid_params")
+	check.Links = []workflowplugin.RelationSpec{first}
+	invoke["checklist"] = []workflowplugin.ChecklistItem{check}
+	run := decode[workflowplugin.InvokeResult](t, b26OK(t, h.call(t, "x.workflow.invoke", invoke, "two-edge-images")))
+	id := run.Items[0].ID
+	update := map[string]any{"id": ref(id), "fields": map[string]any{"title": "must roll back", "links": duplicates}}
+	b26SQLRefusal(t, h, db, engine, "bead.update", update, "replace-with-two-edges", "invalid_params")
+
+	// Reproduce a checkpoint written by the old implementation. Replace
+	// only the active item, leaving the original receipts and audit intact.
+	checkpoints := h.store.(driver.PersistentCheckpointStore)
+	durable := pluginhost.NewDurableState(checkpoints, h.lease, "workflow", "default")
+	var logical json.RawMessage
+	found, revision, err := durable.Read(ctx, "workflow/state", &logical)
+	if err != nil || !found {
+		t.Fatalf("read workflow checkpoint: found=%v err=%v", found, err)
+	}
+	original := workflowCheckpoint(t, checkpoints).Items[id]
+	if len(original) == 0 || bytes.Count(logical, original) != 1 {
+		t.Fatal("expected exactly one active item image in checkpoint")
+	}
+	item := decode[map[string]json.RawMessage](t, original)
+	links := decode[[]workflowplugin.RelationView](t, item["links"])
+	if len(links) != 1 || links[0].From != id {
+		t.Fatalf("unexpected original edges: %+v", links)
+	}
+	conflict := links[0]
+	conflict.Properties = second.Properties
+	item["links"], err = json.Marshal(append(links, conflict))
+	if err != nil {
+		t.Fatal(err)
+	}
+	damagedItem, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second image of the same item is valid in isolation but lacks its
+	// outbound link. Ordinary peers have no checkpoint mirror to reveal loss.
+	idKey, err := json.Marshal(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexedItem := append(append(idKey, ':'), original...)
+	if bytes.Count(logical, indexedItem) != 1 {
+		t.Fatal("expected exactly one keyed active item")
+	}
+	delete(item, "links")
+	edgeless, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicateKey := append(bytes.Clone(indexedItem), ',')
+	duplicateKey = append(duplicateKey, idKey...)
+	duplicateKey = append(duplicateKey, ':')
+	duplicateKey = append(duplicateKey, edgeless...)
+	shadowedList := append(bytes.Clone(original[:len(original)-1]), `,"Links":[]}`...)
+	promote := map[string]any{"item": ref(id), "target": target}
+	for _, tc := range []struct {
+		name             string
+		old, replacement []byte
+	}{
+		{"ParallelEdges", original, damagedItem},
+		{"ShadowedRelationList", original, shadowedList},
+		{"ShadowedActiveItem", indexedItem, duplicateKey},
+	} {
+		if !t.Run(tc.name, func(t *testing.T) {
+			damaged := json.RawMessage(bytes.Replace(logical, tc.old, tc.replacement, 1))
+			revision, err = durable.Put(ctx, "workflow/state", damaged, revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b26SQLRefusal(t, h, db, engine, "x.workflow.run.promote", promote, "move-edge-identity", "invalid_params")
+			b26SQLRefusal(t, h, db, engine, "bead.get", map[string]any{"id": ref(id)}, "", "invalid_params")
+		}) {
+			t.FailNow()
+		}
+	}
+	if _, err := durable.Put(ctx, "workflow/state", logical, revision); err != nil {
+		t.Fatal(err)
+	}
+	result := decode[workflowplugin.PromoteResult](t, b26OK(t, h.call(t, "x.workflow.run.promote", promote, "move-edge-identity")))
+	if len(result.Relations) != 1 || result.Relations[0].From != target.ID || result.Relations[0].To.ID != peer.ID || string(result.Relations[0].Properties["weight"]) != "1" {
+		t.Fatalf("restored single edge did not promote intact: %+v", result.Relations)
+	}
+	r := reader(t, h.store)
+	defer r.Close()
+	rows, err := r.Get(ctx, []model.Ref{target})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("read promoted record: rows=%d err=%v", len(rows), err)
+	}
+	doc, err := pipeline.DecodeDocument(rows[0].Body)
+	if err != nil || len(doc.Links) != 1 || doc.Links[0].To.ID != peer.ID || string(doc.Links[0].Properties["weight"]) != "1" {
+		t.Fatalf("promoted storage differs from returned relation: %+v %v", doc.Links, err)
+	}
 }
 
 // This is a real native host registration and callback boundary. It is not

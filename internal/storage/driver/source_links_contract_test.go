@@ -85,7 +85,7 @@ func TestGraphSourceMetadataPreservesOpaqueAllKindDeclaration(t *testing.T) {
 	record := Record{Ref: child, Kind: "bead", Revision: model.Natural64(7), Body: body}
 	beforeBody := bytes.Clone(body)
 	links := []SourceLink{
-		{Kind: "parent-child", To: target},
+		{Kind: "parent-child", To: target, Properties: model.LinkProperties{"role": []byte(`"owner"`)}},
 		{Kind: "blocks", To: target},
 		{Kind: "conditional-blocks", To: target},
 		{Kind: "waits-for", To: target},
@@ -94,6 +94,11 @@ func TestGraphSourceMetadataPreservesOpaqueAllKindDeclaration(t *testing.T) {
 		{Kind: strings.Repeat("x", 32), To: target},
 		{Kind: strings.Repeat("é", 16), To: target},
 		{Kind: "blocks", To: target},
+	}
+	clone := links[0].Clone()
+	clone.Properties["role"][0] = 'x'
+	if string(links[0].Properties["role"]) != `"owner"` {
+		t.Fatal("source-link property clone aliases caller bytes")
 	}
 	beforeLinks := append([]SourceLink(nil), links...)
 	beforeParent := parent

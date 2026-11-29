@@ -59,7 +59,60 @@ type Link struct {
 	TargetKind model.LinkTargetKind `json:"targetKind,omitempty"`
 	To         model.Ref            `json:"to"`
 	Kind       string               `json:"kind"`
+	Properties model.LinkProperties `json:"properties,omitempty"`
 	Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
+}
+
+func (link *Link) UnmarshalJSON(data []byte) error {
+	var v Link
+	members := map[string]any{
+		"targetKind": &v.TargetKind, "to": &v.To, "kind": &v.Kind,
+		"properties": &v.Properties, "metadata": &v.Metadata,
+	}
+	if err := model.DecodeLinkMembers(data, members); err != nil {
+		return err
+	}
+	if _, missing := members["to"]; missing || !model.ValidLinkKind(v.Kind) {
+		return fmt.Errorf("stored link requires a kind and target reference")
+	}
+	*link = v
+	return nil
+}
+
+// ValidateLinkIdentities checks semantic endpoints before a decoded document
+// is used. Structural decoding preserves valid Ref shapes so that hierarchy
+// readers can report their specific legacy-parent errors first.
+func (d Document) ValidateLinkIdentities() error {
+	hasProperties := false
+	for _, link := range d.Links {
+		if err := model.ValidateStoredLinkIdentity(link.Kind, link.To); err != nil {
+			return err
+		}
+		hasProperties = hasProperties || len(link.Properties) > 0
+	}
+	// Historical property-free images keep their original interpretation. A
+	// property-bearing edge must have a single address for updates and history.
+	if !hasProperties || len(d.Links) < 2 {
+		return nil
+	}
+	type endpoint struct {
+		domain model.LinkTargetKind
+		id     string
+	}
+	seen := make(map[endpoint]bool, len(d.Links))
+	for _, link := range d.Links {
+		domain, err := link.TargetKind.Normalized()
+		if err != nil {
+			return err
+		}
+		key := endpoint{domain, link.To.ID}
+		valued := len(link.Properties) > 0
+		if previous, exists := seen[key]; exists && (valued || previous) {
+			return fmt.Errorf("duplicate identity for a property-bearing link")
+		}
+		seen[key] = valued
+	}
+	return nil
 }
 
 type ClaimLease struct {

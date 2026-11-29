@@ -26,6 +26,8 @@ go_test(
         "//internal/core/ontologymigration",
         "//internal/core/pipeline",
         "//internal/core/service",
+        "//internal/server/pluginhost",
+        "//plugins/workflow",
         "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/memory",

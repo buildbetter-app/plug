@@ -1660,6 +1660,14 @@
           "required": true
         },
         {
+          "name": "properties",
+          "required": false,
+          "schema": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        {
           "name": "targetKind",
           "required": false,
           "schema": {
@@ -7794,6 +7802,11 @@
             "$ref": "#/components/schemas/LinkMetadata",
             "description": "Typed predicates apply only to waits-for; opaque nativeExtensions apply to every kind. Omission preserves existing metadata on re-add; explicit {} selects all-children without also_blocks."
           },
+          "properties": {
+            "type": "object",
+            "additionalProperties": {},
+            "description": "Ontology-declared typed edge properties. Omitted properties preserve legacy link bytes."
+          },
           "targetKind": {
             "$ref": "#/components/schemas/LinkTargetKind"
           }
@@ -11556,6 +11569,10 @@
             "type": "string",
             "minLength": 1
           },
+          "properties": {
+            "type": "object",
+            "additionalProperties": {}
+          },
           "metadata": {
             "type": "object",
             "additionalProperties": true
@@ -11580,6 +11597,10 @@
           "kind": {
             "type": "string",
             "minLength": 1
+          },
+          "properties": {
+            "type": "object",
+            "additionalProperties": {}
           },
           "metadata": {
             "type": "object",
@@ -14462,7 +14483,7 @@
     "methodCount": 87,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
     "nameSha256": "50abe444c30fbc487fbcb43271eceebfc686c4c2b8b563d45d0b7e859f52d6e6",
-    "descriptorSha256": "9b5db5199a81aeed5965eac6224c148bf7cf3de9ba6dce6863fc08830eb92ada",
+    "descriptorSha256": "d1d264729fdb412dfb901f68bb337b84ae751e8e025c8f6526d41b8e177cd44c",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -15831,6 +15852,14 @@
               "type": "string"
             },
             "required": true
+          },
+          {
+            "name": "properties",
+            "required": false,
+            "schema": {
+              "type": "object",
+              "additionalProperties": {}
+            }
           },
           {
             "name": "targetKind",

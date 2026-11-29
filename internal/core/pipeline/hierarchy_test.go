@@ -19,6 +19,26 @@ type hierarchyQueryReader struct {
 	queries int
 }
 
+func TestDecodeDocumentValidatesStoredLinkProperties(t *testing.T) {
+	for name, properties := range map[string]string{
+		"duplicate":               `"rank":1,"rank":2`,
+		"escaped duplicate":       `"rank":1,"r\u0061nk":2`,
+		"invalid first duplicate": `"weight":[[[[[[[[[1]]]]]]]]],"weight":1`,
+		"duplicate nested key":    `"weight":{"rank":1,"rank":2}`,
+		"noncanonical number":     `"weight":1.0`,
+		"bad key":                 `"Bad":true`,
+		"noncanonical":            `"value":{"z":1,"a":2}`,
+		"too deep":                `"value":[[[[[[[[[true]]]]]]]]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"id":"pl-child","type":"issue","fields":{},"links":[{"kind":"related","to":{"id":"pl-parent"},"properties":{` + properties + `}}]}`)
+			if _, err := DecodeDocument(body); err == nil {
+				t.Fatal("malformed stored link properties were accepted")
+			}
+		})
+	}
+}
+
 func (r *hierarchyQueryReader) Snapshot() driver.View {
 	revision := model.Natural64(3)
 	return driver.View{Incarnation: "hierarchy-test", At: &revision}
@@ -254,6 +274,39 @@ func TestHierarchyDetachRequiresExplicitLegacyUnlink(t *testing.T) {
 				t.Fatalf("detach did not persist an unparented child: %+v", stored)
 			}
 		})
+	}
+}
+
+func TestParentEdgePropertyReplacementRefusesCanonicalMetadataDrop(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create(""), create("")}}, meta(11))
+	parent, child := seed.Results[0].Ref, seed.Results[1].Ref
+	attach := model.Op{Kind: model.OpReparent, Reparent: &model.ReparentOp{Target: child, Parent: &parent}}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{attach}}, meta(12))
+	attach = link(child, parent, "parent-child")
+	attach.Link.Metadata = &model.LinkMetadata{NativeExtensions: map[string]string{"beads.note": `"kept"`}}
+	apply(t, w, model.ChangeSet{Ops: []model.Op{attach}}, meta(13))
+	replacement := link(child, parent, "parent-child")
+	replacement.Link.Properties = model.LinkProperties{"role": json.RawMessage(`"owner"`)}
+	_, err := w.Apply(context.Background(), by, model.ChangeSet{Ops: []model.Op{replacement}}, meta(14))
+	code(t, err, "invalid_params")
+}
+
+func TestParentEdgeFirstMetadataAndPropertiesRefusedAtomically(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	seed := apply(t, w, model.ChangeSet{Ops: []model.Op{create(""), create("")}}, meta(11))
+	parent, child := seed.Results[0].Ref, seed.Results[1].Ref
+	apply(t, w, model.ChangeSet{Ops: []model.Op{{Kind: model.OpReparent, Reparent: &model.ReparentOp{Target: child, Parent: &parent}}}}, meta(12))
+	before := metadataGraph(t, h)
+	request := link(child, parent, "parent-child")
+	request.Link.Metadata = &model.LinkMetadata{NativeExtensions: map[string]string{"beads.note": `"keep"`}}
+	request.Link.Properties = model.LinkProperties{"role": json.RawMessage(`"owner"`)}
+	_, err := w.Apply(context.Background(), by, model.ChangeSet{Ops: []model.Op{patch(child, map[string]any{"title": "must roll back"}), request}}, meta(13))
+	code(t, err, "invalid_params")
+	if !reflect.DeepEqual(before, metadataGraph(t, h)) {
+		t.Fatal("refused first metadata/property write changed records, history, or versions")
 	}
 }
 

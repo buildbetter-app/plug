@@ -23,11 +23,12 @@ func targetGuards(e ontology.Effective, row Row) []ontology.Guard {
 }
 
 func externalGuard(g ontology.Guard) bool {
-	return g.Kind != ontology.FieldsRequired && g.Kind != ontology.NotTemplate
+	return g.Kind != ontology.FieldsRequired && g.Kind != ontology.NotTemplate && g.Kind != ontology.FieldEquals
 }
 
 func guardFindings(ctx context.Context, req Request, inventory Inventory, source RowSource, row *RowPlan, candidate Reference, refuse func(Refusal)) error {
-	guards := targetGuards(req.Candidate.Snapshot.Effective(row.After.State.Project), row.After)
+	effective := req.Candidate.Snapshot.Effective(row.After.State.Project).ForRuntime()
+	guards := targetGuards(effective, row.After)
 	var facts ontology.GuardFacts
 	for _, guard := range guards {
 		if !externalGuard(guard) {
@@ -66,7 +67,7 @@ func guardFindings(ctx context.Context, req Request, inventory Inventory, source
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		observed, passes := evaluateGuard(guard, row.After, facts)
+		observed, passes := evaluateGuard(effective, guard, row.After, facts)
 		if !observed {
 			refuse(Refusal{Code: "missing_facts", Row: rowKey(row.Before), Message: "required target guard observation missing: " + string(guard.Kind)})
 		} else if !passes {
@@ -76,7 +77,7 @@ func guardFindings(ctx context.Context, req Request, inventory Inventory, source
 	return nil
 }
 
-func evaluateGuard(guard ontology.Guard, row Row, facts ontology.GuardFacts) (observed, passes bool) {
+func evaluateGuard(effective ontology.Effective, guard ontology.Guard, row Row, facts ontology.GuardFacts) (observed, passes bool) {
 	observed, passes = true, true
 	switch guard.Kind {
 	case ontology.FieldsRequired:
@@ -84,9 +85,8 @@ func evaluateGuard(guard ontology.Guard, row Row, facts ontology.GuardFacts) (ob
 			value, exists := row.State.Fields[name]
 			passes = passes && exists && value != nil && value != ""
 		}
-	case ontology.NotTemplate:
-		flag, violations := ontology.IsTemplate(row.State)
-		passes = !flag && len(violations) == 0
+	case ontology.NotTemplate, ontology.FieldEquals:
+		passes = effective.FieldGuardPasses(guard, row.State)
 	case ontology.NoOpenChildren:
 		observed = facts.NoOpenChildren != nil
 		passes = observed && *facts.NoOpenChildren
@@ -130,7 +130,7 @@ func addFinding(row *RowPlan, candidate Reference, violation ontology.Violation,
 	row.Findings = append(row.Findings, finding)
 }
 
-func dispose(row *RowPlan, directives []Directive, used map[string]bool, refuse func(Refusal)) int {
+func dispose(effective ontology.Effective, row *RowPlan, directives []Directive, used map[string]bool, refuse func(Refusal)) int {
 	count := 0
 	for _, d := range directives {
 		if d.Kind != Grandfather {
@@ -142,7 +142,7 @@ func dispose(row *RowPlan, directives []Directive, used map[string]bool, refuse 
 				continue
 			}
 			v := finding.Violation
-			if v.Code == "field_owned" || v.Code == "subscriber_unavailable" || v.Field == "fields.priority" || v.Field == "fields.template" || v.Field == "id" || v.Guard == ontology.NotTemplate {
+			if v.Code == "field_owned" || v.Code == "subscriber_unavailable" || effective.HistoricalFieldRule(v) || v.Field == "id" {
 				refuse(Refusal{Code: "invalid_params", Row: rowKey(row.Before), Directive: d.ID, Message: "fixed rules and missing/owned plugin behavior cannot be grandfathered"})
 				continue
 			}

@@ -3,7 +3,15 @@
 // and recheck graph facts in the write transaction.
 package ontology
 
-import "github.com/buildbetter-app/plugs/internal/core/model"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+)
 
 type Category string
 
@@ -50,6 +58,7 @@ const (
 type GuardKind string
 
 const (
+	FieldEquals      GuardKind = "field_equals"
 	FieldsRequired   GuardKind = "fields_required"
 	EvidenceRequired GuardKind = "evidence_required"
 	NoOpenChildren   GuardKind = "no_open_children"
@@ -66,6 +75,10 @@ type Document struct {
 	Statuses  map[string]Status   `json:"statuses,omitempty"`
 	Workflows map[string]Workflow `json:"workflows,omitempty"`
 	Types     map[string]Type     `json:"types,omitempty"`
+	// EdgeKinds declares typed properties and optional indexes for graph
+	// relations.  An omitted map preserves the pre-edge-property ontology
+	// bytes and therefore remains backward compatible with existing ledgers.
+	EdgeKinds map[string]EdgeKind `json:"edge_kinds,omitempty"`
 	GateKinds map[string]GateKind `json:"gate_kinds,omitempty"`
 }
 
@@ -77,6 +90,7 @@ type Status struct {
 }
 
 type Workflow struct {
+	ReadyOrder  []SortField     `json:"ready_order,omitempty"`
 	Statuses    []string        `json:"statuses,omitempty"`
 	Initial     string          `json:"initial,omitempty"`
 	Slots       map[Slot]string `json:"slots,omitempty"`
@@ -91,17 +105,86 @@ type Rule struct {
 }
 
 type Guard struct {
+	Field  string    `json:"field,omitempty"`
+	Value  any       `json:"value,omitempty"`
 	Kind   GuardKind `json:"kind"`
 	Fields []string  `json:"fields,omitempty"`
 	Kinds  []string  `json:"kinds,omitempty"` // evidence or gate kinds
 }
 
+type SortField struct {
+	Field     string `json:"field"`
+	Direction string `json:"direction"`
+}
+
 type Type struct {
+	ReadyOrder    []SortField      `json:"ready_order,omitempty"`
 	Name          string           `json:"name"`
 	Workflow      string           `json:"workflow"`
 	Fields        map[string]Field `json:"fields,omitempty"`
 	ReadyEligible *bool            `json:"ready_eligible,omitempty"` // nil infers eligibility from category
 	Archived      bool             `json:"archived,omitempty"`
+}
+
+// EdgeKind is an ontology-owned relation schema. Properties use the same
+// primitive field vocabulary as node type fields. Indexes are opt-in and are
+// interpreted by storage through the generic relation/property key seam.
+type EdgeKind struct {
+	Name       string              `json:"name"`
+	Properties map[string]Field    `json:"properties,omitempty"`
+	Indexes    []EdgePropertyIndex `json:"indexes,omitempty"`
+	Archived   bool                `json:"archived,omitempty"`
+}
+
+// EdgePropertyIndex identifies one canonical property predicate that storage
+// may materialize. It carries no relation semantics by itself. A scope or
+// cardinality rule must bind the declared edge kind separately.
+type EdgePropertyIndex struct {
+	Name      string         `json:"name"`
+	Key       []string       `json:"key,omitempty"`
+	Predicate map[string]any `json:"predicate,omitempty"`
+	Include   []string       `json:"include,omitempty"`
+	// Property is a compatibility shorthand for a single equality predicate.
+	// New declarations should use Predicate with a properties.<name> path.
+	Property string `json:"property,omitempty"`
+}
+
+// CloneEdgeIndexes detaches the compiler's JSON predicate trees from mutable
+// caller and transaction state.
+func CloneEdgeIndexes(indexes []EdgePropertyIndex) []EdgePropertyIndex {
+	copy := slices.Clone(indexes)
+	for i, index := range copy {
+		copy[i].Key = slices.Clone(index.Key)
+		copy[i].Include = slices.Clone(index.Include)
+		copy[i].Predicate = maps.Clone(index.Predicate)
+		for path, value := range index.Predicate {
+			copy[i].Predicate[path] = cloneEdgeValue(value)
+		}
+	}
+	return copy
+}
+
+func cloneEdgeValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		copy := maps.Clone(value)
+		for k, v := range value {
+			copy[k] = cloneEdgeValue(v)
+		}
+		return copy
+	case []any:
+		copy := slices.Clone(value)
+		for i, v := range value {
+			copy[i] = cloneEdgeValue(v)
+		}
+		return copy
+	case []string:
+		return slices.Clone(value)
+	case json.RawMessage:
+		return slices.Clone(value)
+	default:
+		return value
+	}
 }
 
 // GateKind describes the resolver and counting policy for a graph gate. The
@@ -124,6 +207,8 @@ type Field struct {
 	Values   []string `json:"values,omitempty"`
 	Required bool     `json:"required,omitempty"`
 	Default  any      `json:"default,omitempty"`
+	Minimum  *int64   `json:"minimum,omitempty"`
+	Maximum  *int64   `json:"maximum,omitempty"`
 	Owner    string   `json:"owner,omitempty"` // installed mutator identity
 }
 
@@ -176,22 +261,180 @@ type GuardFacts struct {
 }
 
 type Effective struct {
-	document Document
-	degraded map[string]bool
+	document          Document
+	degraded          map[string]bool
+	legacyTypes       map[string]Type
+	migrationRevision model.Revision
+}
+
+// legacyBeadFields describes the fixed fields of the historical ledger format.
+func legacyBeadFields() map[string]Field {
+	return map[string]Field{
+		legacyRankField: {Type: "integer", Default: json.Number("2"), Minimum: int64ptr(0), Maximum: int64ptr(4)},
+		legacyFlagField: {Type: "boolean", Default: false},
+	}
+}
+
+// Pre-R records may carry the fixed fields on every type. Clone only the types
+// and field maps that need an implicit declaration; preserve the authored image.
+func legacyBeadTypes(types map[string]Type) map[string]Type {
+	fixed := legacyBeadFields()
+	var legacy map[string]Type
+	for name, typ := range types {
+		var fields map[string]Field
+		for key, declaration := range fixed {
+			if authored, present := typ.Fields[key]; present && sameValue(authored, declaration) {
+				continue
+			}
+			if fields == nil {
+				fields = make(map[string]Field, len(typ.Fields)+len(fixed))
+				maps.Copy(fields, typ.Fields)
+			}
+			fields[key] = declaration
+		}
+		if fields == nil {
+			continue
+		}
+		if legacy == nil {
+			legacy = maps.Clone(types)
+		}
+		typ.Fields = fields
+		legacy[name] = typ
+	}
+	return legacy
+}
+
+// LegacyBeadsRestore supplies the compiled D25 field view for a historical image.
+func (e Effective) LegacyBeadsRestore() Effective {
+	e.migrationRevision = ""
+	if e.legacyTypes != nil {
+		e.document.Types = e.legacyTypes
+	}
+	return e
+}
+
+// ForRuntime selects the field contract for the protected source's migration
+// revision. Effective.Document on the original view retains the exact declarations.
+func (e Effective) ForRuntime() Effective {
+	if !e.LegacyContract() {
+		return e
+	}
+	return e.LegacyBeadsRestore()
+}
+
+// LegacyContract reports whether the protected source predates its cutover.
+func (e Effective) LegacyContract() bool { return e.migrationRevision == "" }
+
+// BeforeFieldMigration selects the historical decoder for persisted rows.
+// A record written at the cutover revision already uses the declared contract.
+func (e Effective) BeforeFieldMigration(at model.Revision) bool {
+	if e.LegacyContract() {
+		return true
+	}
+	order, err := at.Compare(e.migrationRevision)
+	return err == nil && order < 0
+}
+
+// ForStoredRevision selects the field table that encoded a persisted image.
+func (e Effective) ForStoredRevision(at model.Revision) Effective {
+	if e.BeforeFieldMigration(at) {
+		return e.LegacyBeadsRestore()
+	}
+	return e
 }
 
 type Snapshot struct {
-	base     Effective
-	projects map[string]Effective
-	digest   string
+	base              Effective
+	projects          map[string]Effective
+	digest            string
+	migrationRevision model.Revision
 }
+
+// HasEdgeKinds includes archived declarations because records using an
+// archived kind still require validation.
+func (e Effective) HasEdgeKinds() bool { return len(e.document.EdgeKinds) != 0 }
+
+// HasEdgeKinds covers the base and every effective project override.
+func (s Snapshot) HasEdgeKinds() bool {
+	if s.base.HasEdgeKinds() {
+		return true
+	}
+	for _, e := range s.projects {
+		if e.HasEdgeKinds() {
+			return true
+		}
+	}
+	return false
+}
+
+// AtSourceRevision binds authored definitions to the observed protected row.
+// Its migration marker is the only authority to change the field contract.
+func (s Snapshot) AtSourceRevision(observed model.Revision, marker *model.Revision) (Snapshot, []Problem) {
+	check := unmarkedSourceProblems
+	s.migrationRevision = ""
+	if marker != nil {
+		order, err := marker.Compare(observed)
+		if err != nil || marker.IsZero() || order > 0 {
+			return Snapshot{}, []Problem{{Code: "invalid_params", Path: "migrationRevision", Message: "migrationRevision must be positive and no later than the protected source revision"}}
+		}
+		s.migrationRevision = model.Revision(marker.String())
+		check = markedBehaviorProblems
+	}
+	sourceProblems := func(doc Document, path string) []Problem {
+		problems := check(doc, path)
+		// Endpoint coverage cannot certify an index added to an existing
+		// graph. A protected source can activate indexes only once storage
+		// builds and publishes coverage for the exact definition/generation.
+		for _, name := range keys(doc.EdgeKinds) {
+			edge := doc.EdgeKinds[name]
+			if !edge.Archived && len(edge.Indexes) > 0 {
+				problems = append(problems, Problem{
+					Code: model.CodeUnsupported, Path: path + ".edge_kinds." + name + ".indexes",
+					Message: "durable edge property index coverage is unavailable",
+				})
+			}
+		}
+		return problems
+	}
+	problems := sourceProblems(s.base.document, "base")
+	for _, project := range keys(s.projects) {
+		problems = append(problems, sourceProblems(s.projects[project].document, "projects."+project)...)
+	}
+	if len(problems) != 0 {
+		return Snapshot{}, problems
+	}
+	return s, nil
+}
+
+func unmarkedSourceProblems(doc Document, path string) []Problem {
+	var problems []Problem
+	if HasDeclaredBehavior(doc) {
+		problems = append(problems, Problem{Code: "invalid_params", Path: path, Message: "declared ordering and field comparisons require a published migration revision"})
+	}
+	fixed := legacyBeadFields()
+	fixedKeys := keys(fixed)
+	for _, name := range keys(doc.Types) {
+		fields := doc.Types[name].Fields
+		for _, key := range fixedKeys {
+			if field, ok := fields[key]; ok && !sameValue(field, fixed[key]) {
+				problems = append(problems, Problem{Code: "invalid_params", Path: path + ".types." + name + ".fields." + key, Message: "field definition differs from the pre-migration contract"})
+			}
+		}
+	}
+	return problems
+}
+
+// MigrationRevision is empty for sources written before the cutover.
+func (s Snapshot) MigrationRevision() model.Revision { return s.migrationRevision }
 
 // Effective falls back to the server base for projects without an overlay.
 func (s Snapshot) Effective(project string) Effective {
-	if e, ok := s.projects[project]; ok {
-		return e
+	e, ok := s.projects[project]
+	if !ok {
+		e = s.base
 	}
-	return s.base
+	e.migrationRevision = s.migrationRevision
+	return e
 }
 
 // Digest identifies compilation inputs; it is not a protected apply permit.
@@ -200,6 +443,63 @@ func (s Snapshot) Digest() string { return s.digest }
 func (e Effective) Status(key string) (Status, bool) {
 	s, ok := e.document.Statuses[key]
 	return s, ok
+}
+
+// EdgeKind returns the compiled relation declaration. Callers must use the
+// returned property schema and index declarations rather than assigning
+// semantics to a relation or property spelling.
+func (e Effective) EdgeKind(key string) (EdgeKind, bool) {
+	kind, ok := e.document.EdgeKinds[key]
+	if !ok || kind.Archived {
+		return EdgeKind{}, false
+	}
+	kind.Indexes = CloneEdgeIndexes(kind.Indexes)
+	kind.Properties = maps.Clone(kind.Properties)
+	for name, field := range kind.Properties {
+		field.Values = slices.Clone(field.Values)
+		field.Default = cloneEdgeValue(field.Default)
+		if field.Minimum != nil {
+			minimum := *field.Minimum
+			field.Minimum = &minimum
+		}
+		if field.Maximum != nil {
+			maximum := *field.Maximum
+			field.Maximum = &maximum
+		}
+		kind.Properties[name] = field
+	}
+	return kind, true
+}
+
+// CheckEdge validates the complete stored or proposed property image and
+// returns that relation's pinned index definitions. Undeclared legacy kinds
+// retain their existing link semantics and acquire no property indexes.
+func (e Effective) CheckEdge(kind string, properties model.LinkProperties) ([]EdgePropertyIndex, error) {
+	edge, declared := e.document.EdgeKinds[kind]
+	if !declared {
+		return nil, nil
+	}
+	if edge.Archived {
+		return nil, fmt.Errorf("edge kind %q is archived", kind)
+	}
+	for _, name := range keys(properties) {
+		field, ok := edge.Properties[name]
+		if !ok {
+			return nil, fmt.Errorf("edge kind %q has no property %q", kind, name)
+		}
+		var value any
+		dec := json.NewDecoder(bytes.NewReader(properties[name]))
+		dec.UseNumber()
+		if err := dec.Decode(&value); err != nil || !validValue(field, value) {
+			return nil, fmt.Errorf("edge kind %q property %q requires %s", kind, name, field.Type)
+		}
+	}
+	for _, name := range keys(edge.Properties) {
+		if _, ok := properties[name]; !ok && edge.Properties[name].Required {
+			return nil, fmt.Errorf("edge kind %q requires property %q", kind, name)
+		}
+	}
+	return CloneEdgeIndexes(edge.Indexes), nil
 }
 
 func (e Effective) Category(status string) (Category, bool) {

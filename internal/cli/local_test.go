@@ -6,13 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
@@ -93,6 +98,62 @@ func TestLocalReadRPCsAndCLICommandsUseRealByteTransport(t *testing.T) {
 	}
 	if !bytes.Contains(out.Bytes(), []byte(`"driver":"memory"`)) {
 		t.Fatalf("CLI health output=%s", out.String())
+	}
+}
+
+func TestLocalEventListUsesConfiguredEdgeProperties(t *testing.T) {
+	ctx := context.Background()
+	doc := ontology.DefaultDocument()
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"blocks": {Name: "blocks", Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}}
+	snapshot, problems := ontology.Compile(doc, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	for _, tc := range []struct {
+		name       string
+		configured *service.Ontology
+		body       string
+		refuse     bool
+	}{
+		{"valid-declared-edge", service.NewOntology(snapshot.Effective), `{"id":"item","project":"local","type":"issue","fields":{"status":"todo"},"links":[{"kind":"blocks","to":{"id":"target"},"properties":{"weight":true}}]}`, false},
+		{"invalid-declared-edge", service.NewOntology(snapshot.Effective), `{"id":"item","project":"local","type":"issue","fields":{"status":"todo"},"links":[{"kind":"blocks","to":{"id":"target"},"properties":{"weight":"heavy"}}]}`, true},
+		{"legacy-flat-local-image", nil, `{"title":"historical flat image"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := memory.New()
+			local, err := OpenLocal(ctx, LocalConfig{Project: "local", Ontology: tc.configured, Factory: func(context.Context, StorageConfig) (driver.Store, func() error, error) {
+				return store, store.Close, nil
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = local.Close() })
+			_, err = conformance.Seed(ctx, store, local.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+				Ref: model.Ref{ID: "item"}, Kind: "bead", Op: model.OpCreate, Body: []byte(tc.body),
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, err := local.Client.Call(ctx, "event.list", map[string]any{"filter": map[string]any{}, "limit": 1}, "")
+			if tc.refuse {
+				var typed *wire.Error
+				if !errors.As(err, &typed) || typed.Data.Code != "internal_error" || len(page.JSON) != 0 {
+					t.Fatalf("malformed configured edge returned page=%s error=%v", page.JSON, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct{ Events []model.Event }
+			if err := json.Unmarshal(page.JSON, &got); err != nil || len(got.Events) != 1 || got.Events[0].Durable == nil {
+				t.Fatalf("event.list = %s, error=%v", page.JSON, err)
+			}
+			want := decodeReadResult(t, []byte(tc.body))
+			if !reflect.DeepEqual(got.Events[0].Durable.After, want) {
+				t.Fatalf("event after=%v, want %v", got.Events[0].Durable.After, want)
+			}
+		})
 	}
 }
 

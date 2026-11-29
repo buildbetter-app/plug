@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
@@ -38,8 +39,9 @@ type DirectBlockerEdge struct {
 // Waits-for evaluates their direct child fanout, never transitive blockers,
 // and all source reads remain on the supplied pinned reader.
 type DirectBlockerVerdict struct {
-	Dependent model.Ref
-	Edges     []DirectBlockerEdge
+	Dependent   model.Ref
+	Edges       []DirectBlockerEdge
+	HiddenCount int
 }
 
 // DirectBlockerRequest identifies one dependent and the durable ontology
@@ -62,6 +64,24 @@ const (
 // store, live readiness query, writer, receipt or authorization callback is
 // consulted.
 func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlockerRequest) (DirectBlockerVerdict, error) {
+	return readDirectBlockers(ctx, reader, req, nil)
+}
+
+// DirectBlockerVisibility checks current read access to a stored direct target.
+// The view supplies this capability; missing and external targets never call it.
+type DirectBlockerVisibility func(driver.Record) (bool, error)
+
+// ReadVisibleDirectBlockers evaluates only readable direct targets. A denied
+// target contributes one hidden edge without consulting its ontology or state.
+// A visible waits-for may independently need that row's child status.
+func ReadVisibleDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlockerRequest, visible DirectBlockerVisibility) (DirectBlockerVerdict, error) {
+	if visible == nil {
+		return DirectBlockerVerdict{}, failure("invalid_params", "view blocker evaluation requires current read authorization")
+	}
+	return readDirectBlockers(ctx, reader, req, visible)
+}
+
+func readDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlockerRequest, visible DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 	if err := ctx.Err(); err != nil {
 		return DirectBlockerVerdict{}, err
 	}
@@ -88,8 +108,13 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 	if len(rows) != 1 || rows[0].Kind != "bead" {
 		return DirectBlockerVerdict{}, failure("not_found", "dependent bead was not found")
 	}
-	dependent, err := decodeDocument(rows[0].Body)
-	if err != nil || dependent.ID != req.Dependent.ID {
+	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology, sources: NewPinnedOntologies(ctx, reader),
+		compiled: map[string]ontology.Effective{}, known: map[string]bool{}, available: map[string]bool{}}
+	dependent, err := evaluation.decodeRecord(ctx, rows[0])
+	if err != nil {
+		return DirectBlockerVerdict{}, err
+	}
+	if dependent.ID != req.Dependent.ID {
 		return DirectBlockerVerdict{}, failure("internal_error", "invalid persisted dependent bead")
 	}
 	links := make([]pipeline.Link, 0, len(dependent.Links))
@@ -131,8 +156,22 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 			byID[row.Ref.ID] = row
 		}
 	}
-	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology,
-		compiled: map[string]ontology.Effective{}, known: map[string]bool{}, available: map[string]bool{}}
+
+	if visible != nil {
+		evaluation.hidden = make(map[string]bool)
+		for _, ref := range refs {
+			row, found := byID[ref.ID]
+			if !found {
+				continue
+			}
+			allowed, err := visible(row)
+			if err != nil {
+				return DirectBlockerVerdict{}, err
+			}
+			evaluation.hidden[ref.ID] = !allowed
+		}
+	}
+
 	for _, link := range links {
 		edge := DirectBlockerEdge{Blocker: link.To, Kind: link.Kind, TargetKind: link.TargetKind}
 		if link.TargetKind == model.LinkTargetExternal || !link.To.IsID() || !link.To.Branch.IsZero() {
@@ -146,8 +185,15 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 			verdict.Edges = append(verdict.Edges, edge)
 			continue
 		}
-		blocker, decodeErr := decodeDocument(row.Body)
-		if decodeErr != nil || blocker.ID != row.Ref.ID {
+		if evaluation.hidden[link.To.ID] {
+			verdict.HiddenCount++
+			continue
+		}
+		blocker, decodeErr := evaluation.decodeRecord(ctx, row)
+		if decodeErr != nil {
+			return DirectBlockerVerdict{}, decodeErr
+		}
+		if blocker.ID != row.Ref.ID {
 			return DirectBlockerVerdict{}, failure("internal_error", "invalid persisted blocker bead")
 		}
 		edge.Project = blocker.Project
@@ -200,17 +246,35 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 }
 
 type directBlockerEvaluation struct {
-	reader    driver.Reader
-	locate    OntologySourceLocator
-	compiled  map[string]ontology.Effective
-	known     map[string]bool
-	available map[string]bool
-	graph     map[string]storedBead
+	sources           *PinnedOntologies
+	reader            driver.Reader
+	locate            OntologySourceLocator
+	compiled          map[string]ontology.Effective
+	known             map[string]bool
+	available         map[string]bool
+	graph             map[string]storedBead
+	hidden            map[string]bool
+	unknownMembership bool
+}
+
+func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record driver.Record) (pipeline.Document, error) {
+	doc, err := decodeDocument(record.Body)
+	if err != nil {
+		return doc, failure("internal_error", "invalid persisted bead")
+	}
+	contract, _, err := e.effective(ctx, doc.Project)
+	if err != nil {
+		return doc, err
+	}
+	if err := ValidateStoredBead(contract, doc, record.Revision); err != nil {
+		return doc, failure("internal_error", "invalid persisted bead")
+	}
+	return doc, nil
 }
 
 func (e *directBlockerEvaluation) effective(ctx context.Context, project string) (ontology.Effective, bool, error) {
 	if !e.known[project] {
-		effective, ok, err := directBlockerEffective(ctx, e.reader, e.locate, project)
+		effective, ok, err := e.sources.Lookup(e.locate, project)
 		if err != nil {
 			return ontology.Effective{}, false, err
 		}
@@ -230,11 +294,28 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 	if e.graph == nil {
 		// A complete paginated scan on this reader is necessary for both Parent
 		// and legacy parent-child edges. A failed page cannot mean no children.
-		graph, err := scanBeads(ctx, e.reader)
+		graph, err := scanBeadRecords(ctx, e.reader, func(record driver.Record) (pipeline.Document, error) {
+			if e.hidden != nil {
+				// A view needs only membership to select the spawner's children.
+				// Unrelated rows cannot affect its verdict through field or edge errors.
+				parent, err := waitsForParent(record.Body)
+				if err != nil {
+					if !e.hidden[record.Ref.ID] {
+						return pipeline.Document{}, failure("internal_error", "invalid persisted hierarchy")
+					}
+					e.unknownMembership = true
+				}
+				return pipeline.Document{ID: record.Ref.ID, Parent: parent}, nil
+			}
+			return e.decodeRecord(ctx, record)
+		})
 		if err != nil {
 			return "", err
 		}
 		e.graph = graph
+	}
+	if e.unknownMembership {
+		return DirectBlockerUnknown, nil
 	}
 	for _, child := range e.graph {
 		member := child.doc.Parent != nil && child.doc.Parent.ID == spawner.doc.ID
@@ -243,6 +324,28 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 		}
 		if !member {
 			continue
+		}
+		if e.hidden != nil && child.doc.Type == "" {
+			if e.hidden[child.doc.ID] {
+				// This row is concealed as a direct target. The visible
+				// aggregate still consumes its own child's status and project.
+				var fact struct {
+					Project string
+					Fields  struct{ Status string }
+				}
+				if json.Unmarshal(child.record.Body, &fact) != nil || fact.Fields.Status == "" {
+					return DirectBlockerUnknown, nil
+				}
+				child.doc.Project = fact.Project
+				child.doc.Fields = map[string]any{"status": fact.Fields.Status}
+			} else {
+				doc, err := e.decodeRecord(ctx, child.record)
+				if err != nil {
+					return "", err
+				}
+				child.doc = doc
+			}
+			e.graph[child.doc.ID] = child
 		}
 		effective, available, err := e.effective(ctx, child.doc.Project)
 		if err != nil {
@@ -264,31 +367,97 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 	return DirectBlockerUnsatisfied, nil
 }
 
-func directBlockerEffective(ctx context.Context, reader driver.Reader, locate OntologySourceLocator, project string) (ontology.Effective, bool, error) {
+// waitsForParent projects only the membership needed by the aggregate.
+// Validate the two supported parent representations with the same hierarchy
+// rules as the full decoder, without decoding unrelated edges or properties.
+func waitsForParent(body []byte) (*model.Ref, error) {
+	var routing struct {
+		Parent singleRoutingMember
+		Links  singleRoutingMember
+	}
+	if err := json.Unmarshal(body, &routing); err != nil {
+		return nil, err
+	}
+	doc := pipeline.Document{}
+	if routing.Parent != nil && string(routing.Parent) != "null" {
+		parent, err := waitsForParentRef(routing.Parent)
+		if err != nil {
+			return nil, err
+		}
+		doc.Parent = &parent
+	}
+	var links []json.RawMessage
+	if routing.Links != nil {
+		if err := json.Unmarshal(routing.Links, &links); err != nil {
+			return nil, err
+		}
+	}
+	for _, raw := range links {
+		var kind string
+		var targetKind model.LinkTargetKind
+		var target, properties, metadata json.RawMessage
+		members := map[string]any{"kind": &kind, "to": &target, "targetKind": &targetKind, "properties": &properties, "metadata": &metadata}
+		if err := model.DecodeLinkMembers(raw, members); err != nil {
+			return nil, err
+		}
+		if !model.ValidLinkKind(kind) || target == nil {
+			return nil, failure("invalid_params", "stored link requires a kind and target reference")
+		}
+		if kind != "parent-child" || targetKind == model.LinkTargetExternal {
+			continue
+		}
+		parent, err := waitsForParentRef(target)
+		if err != nil {
+			return nil, err
+		}
+		doc.Links = append(doc.Links, pipeline.Link{Kind: kind, To: parent, TargetKind: targetKind})
+	}
+	return pipeline.HierarchyParent(doc)
+}
+
+// A partial decode must not silently select the last of two routing values.
+type singleRoutingMember json.RawMessage
+
+func (r *singleRoutingMember) UnmarshalJSON(raw []byte) error {
+	if *r != nil {
+		return failure("invalid_params", "duplicate stored routing member")
+	}
+	*r = append(singleRoutingMember(nil), raw...)
+	return nil
+}
+
+func waitsForParentRef(raw []byte) (model.Ref, error) {
+	var ref model.Ref
+	members := map[string]any{"id": &ref.ID, "branch": &ref.Branch}
+	if err := model.DecodeLinkMembers(raw, members); err != nil {
+		return model.Ref{}, err
+	}
+	if err := driver.ValidateHierarchyRef(ref); err != nil {
+		return model.Ref{}, err
+	}
+	return ref, nil
+}
+
+// readOntologySource obtains the protected row at the caller's pinned view.
+func readOntologySource(ctx context.Context, reader ontologyRecordReader, locate OntologySourceLocator, project string) (*driver.Record, error) {
 	ref, err := locate(project)
 	if err != nil {
-		return ontology.Effective{}, false, err
+		return nil, err
 	}
-	if err := ref.Validate(); err != nil || !protectedOntologyRef(ref) {
-		return ontology.Effective{}, false, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
+	if ref.Validate() != nil || !protectedOntologyRef(ref) {
+		return nil, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
 	}
-	rows, err := reader.Get(ctx, []model.Ref{ref})
+	return readOntologyRecord(ctx, reader, ref)
+}
+
+func compileOntologyRecord(row *driver.Record) (ontology.Snapshot, error) {
+	source, err := DecodeOntologySource(row.Body)
 	if err != nil {
-		return ontology.Effective{}, false, mapped(err)
+		return ontology.Snapshot{}, failure("invalid_params", "unsupported protected ontology source")
 	}
-	if len(rows) == 0 {
-		return ontology.Effective{}, false, nil
-	}
-	if len(rows) != 1 || rows[0].Kind != "ontology" || !sameResolvedRef(rows[0].Ref, ref) {
-		return ontology.Effective{}, false, failure("invalid_params", "ontology source record has an unsupported kind or identity")
-	}
-	source, err := DecodeOntologySource(rows[0].Body)
-	if err != nil {
-		return ontology.Effective{}, false, failure("invalid_params", "unsupported protected ontology source")
-	}
-	snapshot, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins)
+	snapshot, problems := source.Compile(row.Revision)
 	if len(problems) != 0 {
-		return ontology.Effective{}, false, failure("invalid_params", "protected ontology source does not compile")
+		return ontology.Snapshot{}, failure("invalid_params", "protected ontology source does not compile")
 	}
-	return snapshot.Effective(project), true, nil
+	return snapshot, nil
 }

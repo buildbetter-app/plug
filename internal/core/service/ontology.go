@@ -24,7 +24,8 @@ type Ontology struct {
 	permissionObserver   TransitionPermissionObserver
 	permissionConfigured bool
 	// Configured resolvers are never advertised as immutable no-plugin sources.
-	defaultOnly bool
+	defaultOnly  bool
+	hasEdgeKinds bool
 }
 
 // TransitionPermissionRequest carries the existing A3 permission guard's
@@ -78,11 +79,15 @@ func WithTransitionPermissionObserver(observer TransitionPermissionObserver) Ont
 
 func NewOntology(resolve func(string) ontology.Effective, options ...OntologyOption) *Ontology {
 	defaultOnly := resolve == nil
+	// A custom resolver may provide declarations on any project. Once we
+	// have a compiled snapshot, Refresh can prove the whole catalog empty.
+	hasEdgeKinds := true
 	if resolve == nil {
 		base := ontology.Default()
+		hasEdgeKinds = base.HasEdgeKinds()
 		resolve = func(string) ontology.Effective { return base }
 	}
-	o := &Ontology{resolve: resolve, now: time.Now, defaultOnly: defaultOnly}
+	o := &Ontology{resolve: resolve, now: time.Now, defaultOnly: defaultOnly, hasEdgeKinds: hasEdgeKinds}
 	for _, option := range options {
 		if option != nil {
 			option(o)
@@ -99,6 +104,7 @@ func (o *Ontology) Refresh(snapshot ontology.Snapshot) {
 	o.mu.Lock()
 	o.resolve = snapshot.Effective
 	o.defaultOnly = false
+	o.hasEdgeKinds = snapshot.HasEdgeKinds()
 	o.mu.Unlock()
 }
 
@@ -115,15 +121,19 @@ func (o *Ontology) ImmutableDefault() (ontology.Effective, bool) {
 	if !o.defaultOnly {
 		return ontology.Effective{}, false
 	}
-	return o.resolve(""), true
+	return o.resolve("").ForRuntime(), true
 }
 
 func (o *Ontology) effective(project string) ontology.Effective {
 	o.mu.RLock()
 	resolve := o.resolve
 	o.mu.RUnlock()
-	return resolve(project)
+	return resolve(project).ForRuntime()
 }
+
+// EdgeOntology supplies the same compiled overlay used for link admission and
+// source-index publication. The writer fences its generation at commit.
+func (o *Ontology) EdgeOntology(project string) ontology.Effective { return o.effective(project) }
 
 // A detached JSON proposal represents a missing raw-message image as null.
 func hasDocument(raw []byte) bool {
@@ -221,6 +231,10 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 		if err != nil {
 			return nil, err
 		}
+		e := o.effective(doc.Project)
+		if err := violationsError(e.CheckInputEncoding(doc.Fields)); err != nil {
+			return nil, err
+		}
 		if patch, selected := normalizeAwaitWaiters(change, doc.Fields); selected {
 			doc.Fields["waiters"] = []any{}
 			patches = append(patches, patch)
@@ -252,7 +266,6 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 		}
 		before := state(doc)
 		after := before
-		e := o.effective(doc.Project)
 		if !hasDocument(change.Before) {
 			var violations []ontology.Violation
 			after, violations = ontology.Defaults(e, before)
@@ -468,12 +481,12 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		graph = prefix
 		if graph == nil {
 			var complete bool
-			graph, complete, err = indexedGuardGraph(ctx, proposal, reader)
+			graph, complete, err = o.indexedGuardGraph(ctx, proposal, reader)
 			if err != nil {
 				return err
 			}
 			if !complete {
-				graph, err = scanBeads(ctx, reader)
+				graph, err = o.scanBeads(ctx, reader)
 				if err != nil {
 					return err
 				}
@@ -503,6 +516,9 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		}
 		doc, err := decodeDocument(change.After)
 		if err != nil {
+			return err
+		}
+		if err := pipeline.ValidateDocumentEdges(doc, o.effective(doc.Project)); err != nil {
 			return err
 		}
 		after := state(doc)

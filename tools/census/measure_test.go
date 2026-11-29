@@ -406,6 +406,26 @@ func checkCensusEdgeProjections(t *testing.T, capture *Capture, store driver.Sto
 		t.Fatal(err)
 	}
 	sourceBefore := capture.Summary()
+	t.Run("case-aliased-stored-links", func(t *testing.T) {
+		observed := &observedCensusStore{Store: store, changeRecord: func(row driver.Record) driver.Record {
+			if row.Kind == "bead" && row.Ref.ID == id {
+				var body map[string]json.RawMessage
+				mustDecode(t, row.Body, &body)
+				if len(body["links"]) == 0 {
+					t.Fatal("missing edge fixture")
+				}
+				body["Links"] = body["links"]
+				delete(body, "links")
+				row.Body = mustEncode(t, body)
+			}
+			return row
+		}}
+		got, err := capture.MeasureStore(ctx, observed, 7)
+		var refusal CensusError
+		if !errors.As(err, &refusal) || refusal.Code != TargetDiffers || !reflect.DeepEqual(got, Snapshot{}) || observed.writes != 0 || observed.closes != 1 {
+			t.Fatalf("case-aliased relation projection: %+v, %v", got, err)
+		}
+	})
 	tokens := func(link map[string]any) map[string]any {
 		return link["metadata"].(map[string]any)["nativeExtensions"].(map[string]any)
 	}
@@ -417,6 +437,8 @@ func checkCensusEdgeProjections(t *testing.T, capture *Capture, store driver.Sto
 		{name: "missing-metadata", change: func(link map[string]any) { delete(link, "metadata") }},
 		{name: "null-metadata", change: func(link map[string]any) { link["metadata"] = nil }},
 		{name: "missing-extensions", change: func(link map[string]any) { delete(link["metadata"].(map[string]any), "nativeExtensions") }},
+		{name: "unresolved-target", change: func(link map[string]any) { link["to"] = map[string]any{"key": to} }},
+		{name: "nonzero-target-branch", change: func(link map[string]any) { link["to"].(map[string]any)["branch"] = 1 }},
 		{name: "empty-extensions", change: func(link map[string]any) { link["metadata"].(map[string]any)["nativeExtensions"] = map[string]any{} }},
 		{name: "missing-thread", change: func(link map[string]any) { delete(tokens(link), "beads.thread_id") }},
 		{name: "null-thread", change: func(link map[string]any) { tokens(link)["beads.thread_id"] = "null" }},

@@ -104,6 +104,7 @@ type serviceParams struct {
 	From         model.Ref                      `json:"from"`
 	To           model.Ref                      `json:"to"`
 	Kind         string                         `json:"kind"`
+	Properties   model.LinkProperties           `json:"properties"`
 	State        string                         `json:"state"`
 	Details      map[string]any                 `json:"details"`
 	Template     string                         `json:"template"`
@@ -521,7 +522,7 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 				return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 			}
 		}
-		v, err := svc.LinkWithOutcome(ctx, c.Principal, service.LinkRequest{From: p.From, To: p.To, TargetKind: p.TargetKind, Kind: p.Kind, Metadata: metadata, Expect: p.Expect}, meta)
+		v, err := svc.LinkWithOutcome(ctx, c.Principal, service.LinkRequest{From: p.From, To: p.To, TargetKind: p.TargetKind, Kind: p.Kind, Properties: p.Properties.Clone(), Metadata: metadata, Expect: p.Expect}, meta)
 		return writeOutcome(v), err
 	case "bead.unlink":
 		v, err := svc.UnlinkWithOutcome(ctx, c.Principal, service.LinkRequest{From: p.From, To: p.To, TargetKind: p.TargetKind, Kind: p.Kind, Expect: p.Expect}, meta)

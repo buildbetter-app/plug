@@ -36,7 +36,7 @@ func (s *Service) linkWorkflowChecked(ctx context.Context, by model.PrincipalRef
 		if err != nil {
 			return err
 		}
-		graph, err := scanBeads(ctx, reader)
+		graph, err := s.ontology.scanBeads(ctx, reader)
 		closeErr := reader.Close()
 		if err != nil {
 			return err
@@ -56,7 +56,7 @@ func (s *Service) linkWorkflowChecked(ctx context.Context, by model.PrincipalRef
 				return failure("forbidden", "workflow ordinary endpoint is outside the project")
 			}
 		}
-		return validateWorkflowCycleLink(ctx, staged, by, meta, graph, model.LinkOp{From: req.From, To: req.To, LinkKind: req.Kind, Metadata: req.Metadata})
+		return validateWorkflowCycleLink(ctx, staged, by, meta, graph, model.LinkOp{From: req.From, To: req.To, LinkKind: req.Kind, Properties: req.Properties.Clone(), Metadata: req.Metadata})
 	})
 	if err != nil {
 		return port.WriteOutcome{}, mapped(err)

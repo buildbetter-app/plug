@@ -20,19 +20,24 @@ import (
 )
 
 type Service struct {
-	store                  driver.Store
-	lease                  driver.ActiveLease
-	writer                 model.Writer
-	ontology               *Ontology
-	now                    func() time.Time
-	memoryReadAuthorizer   MemoryReadAuthorizer
-	authorizationInstalled func() bool
-	events                 EventProvider
-	workflow               *workflowplugin.Provider
-	rollbackWindow         bool
-	reverseConverter       *reverseconverter.Converter
-	source                 atomic.Pointer[sourceWorkflow]
-	compaction             CompactionConfig
+	store                        driver.Store
+	lease                        driver.ActiveLease
+	writer                       model.Writer
+	ontology                     *Ontology
+	historicalOntology           OntologySourceLocator
+	historicalBootstrap          bool
+	now                          func() time.Time
+	memoryReadAuthorizer         MemoryReadAuthorizer
+	authorizationInstalled       func() bool
+	events                       EventProvider
+	workflow                     *workflowplugin.Provider
+	workflowOntologySource       OntologySourceLocator
+	workflowPermissionConfigured bool
+	ontologySourceCache          atomic.Pointer[compiledOntologySnapshot]
+	rollbackWindow               bool
+	reverseConverter             *reverseconverter.Converter
+	source                       atomic.Pointer[sourceWorkflow]
+	compaction                   CompactionConfig
 }
 
 // claimNextConflictRestartBudget bounds only the extra full-walk restart used
@@ -47,6 +52,18 @@ type Option func(*Service)
 // WithOntology shares the same project ontology resolver used by the pipeline.
 func WithOntology(o *Ontology) Option       { return func(s *Service) { s.ontology = o } }
 func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = now } }
+
+// WithHistoricalOntology selects the protected source for as-of reads. Static
+// hosts use the resolver supplied to WithOntology when no locator is installed.
+func WithHistoricalOntology(source OntologySourceLocator) Option {
+	return func(s *Service) { s.historicalOntology = source }
+}
+
+// WithBootstrapHistoricalOntology allows an empty native import receiver to
+// use its immutable built-in contract until its protected source is installed.
+func WithBootstrapHistoricalOntology() Option {
+	return func(s *Service) { s.historicalBootstrap = true }
+}
 
 // WithMemoryReadAuthorizer installs the host's current-read policy for core
 // memories. Denied memories are omitted from lists/briefs and appear as
@@ -66,6 +83,17 @@ func WithEventProvider(provider EventProvider) Option {
 	return func(s *Service) { s.events = provider }
 }
 
+// WithWorkflowOntologySource identifies the durable declarations to recheck
+// when a workflow checkpoint mutation is selected outside the core Writer.
+// A configured transition authority requires a tracked decision. The provider
+// cannot use ordinary write authorization to satisfy that guard.
+func WithWorkflowOntologySource(locate OntologySourceLocator, permissionConfigured bool) Option {
+	return func(s *Service) {
+		s.workflowOntologySource = locate
+		s.workflowPermissionConfigured = permissionConfigured
+	}
+}
+
 // WithWorkflow installs the compiled-in workflow plugin's Option C provider.
 // The service keeps the standard bead tools as the public adapter while the
 // provider owns only its unversioned active-run state.
@@ -73,6 +101,7 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 	return func(s *Service) {
 		s.workflow = provider
 		if provider != nil {
+			provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
 			// The provider owns the native checkpoint mutation. Install the same
 			// classifier used by the common Writer at that boundary so every
 			// provider-created user-content kind is checked immediately before
@@ -91,6 +120,32 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 			})
 		}
 	}
+}
+
+// Resolve once per checkpoint read so every endpoint uses the same immutable
+// ontology. A legacy source with no declared relations needs no edge scan.
+func (s *Service) workflowEdgeValidator() workflowplugin.EdgeValidator {
+	s.ontology.mu.RLock()
+	resolve, enabled := s.ontology.resolve, s.ontology.hasEdgeKinds
+	s.ontology.mu.RUnlock()
+	if !enabled {
+		return nil
+	}
+	return func(project, kind string, properties model.LinkProperties) error {
+		if _, err := resolve(project).CheckEdge(kind, properties); err != nil {
+			return failure("invalid_params", err.Error())
+		}
+		return nil
+	}
+}
+
+// ValidateWorkflowCheckpoint verifies the installed ordinary or source
+// provider during startup. It never performs receipt maintenance.
+func (s *Service) ValidateWorkflowCheckpoint(ctx context.Context) error {
+	if provider := s.workflowProvider(); provider != nil {
+		return provider.ValidateCheckpointEdges(ctx)
+	}
+	return nil
 }
 
 // WithRollbackWindow enables the server-wide admission guard for newly
@@ -190,6 +245,9 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 		return port.WriteOutcome{}, failure("project_required", "supply a project")
 	}
 	meta.Method = method
+	if (method == "bead.claim" || method == "bead.claimNext") && (s.workflowOntologySource != nil || s.historicalOntology != nil) {
+		ctx = pipeline.WithClaimOntology(ctx, s.bindClaimOntology)
+	}
 	if method != "bead.close" && method != "bead.reopen" {
 		meta.TargetStatus = nil
 	}
@@ -375,7 +433,7 @@ func (s *Service) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req
 			if err := namedRef(link.To); err != nil {
 				return workflowplugin.InvokeResult{}, err
 			}
-			ops = append(ops, model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: target, To: link.To, LinkKind: link.Kind, Metadata: link.Metadata}})
+			ops = append(ops, model.Op{Kind: model.OpLink, Link: &model.LinkOp{From: target, To: link.To, LinkKind: link.Kind, Properties: link.Properties.Clone(), Metadata: link.Metadata}})
 		}
 		for _, name := range sortedMetadataKeys(item.Metadata) {
 			raw, err := json.Marshal(item.Metadata[name])
@@ -516,6 +574,22 @@ func (s *Service) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, r
 	return v, err
 }
 
+func (s *Service) checkClaimFilter(ctx context.Context, by model.PrincipalRef, project string, filter *Filter) error {
+	if filter == nil || filter.Priority == nil {
+		return nil
+	}
+	if s.workflowOntologySource == nil && s.historicalOntology == nil {
+		return s.validateLegacyFilter(project, filter)
+	}
+	r, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	_, err = s.readyRules(ctx, r, s.ontology).selectProject(project, filter)
+	return err
+}
+
 // ReplayWorkflowClaimNext checks only the provider-owned durable receipt for
 // this exact selector. It is an optional adapter seam used by the guarded RPC
 // service before it walks the live ready set; a miss must never consume a new
@@ -535,6 +609,9 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	}
 	if strings.TrimSpace(req.Project) == "" {
 		return nil, false, failure("project_required", "supply a project")
+	}
+	if err := s.checkClaimFilter(ctx, by, req.Project, req.Filter); err != nil {
+		return nil, false, err
 	}
 	identity, err := ClaimNextRequestIdentity(req)
 	if err != nil {
@@ -582,6 +659,9 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	}
 	if strings.TrimSpace(req.Project) == "" {
 		return nil, failure("project_required", "supply a project")
+	}
+	if err := s.checkClaimFilter(ctx, by, req.Project, req.Filter); err != nil {
+		return nil, err
 	}
 	identity, err := ClaimNextRequestIdentity(req)
 	if err != nil {
@@ -737,6 +817,9 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 	}
 	if strings.TrimSpace(req.Project) == "" {
 		return port.WriteOutcome{}, failure("project_required", "supply a project")
+	}
+	if err := s.checkClaimFilter(ctx, by, req.Project, req.Filter); err != nil {
+		return port.WriteOutcome{}, err
 	}
 	identity, err := ClaimNextRequestIdentity(req)
 	if err != nil {
@@ -1035,7 +1118,7 @@ func linkChangeSet(req LinkRequest, kind model.OpKind) (model.ChangeSet, error) 
 		return model.ChangeSet{}, failure("invalid_params", "link kind must not be empty")
 	}
 	return model.ChangeSet{
-		Ops:    []model.Op{{Kind: kind, Link: &model.LinkOp{Kind: kind, From: req.From, To: req.To, LinkKind: req.Kind, TargetKind: targetKind, Metadata: req.Metadata}}},
+		Ops:    []model.Op{{Kind: kind, Link: &model.LinkOp{Kind: kind, From: req.From, To: req.To, LinkKind: req.Kind, TargetKind: targetKind, Properties: req.Properties.Clone(), Metadata: req.Metadata}}},
 		Expect: req.Expect,
 	}, nil
 }
@@ -1070,7 +1153,7 @@ func workflowLinkRequest(req LinkRequest) (workflowplugin.LinkRequest, bool, err
 	if err := validateRefForWorkflowEndpoint(req.To, toWorkflow); err != nil {
 		return workflowplugin.LinkRequest{}, false, err
 	}
-	return workflowplugin.LinkRequest{From: req.From, To: req.To, Kind: req.Kind, Metadata: req.Metadata}, true, nil
+	return workflowplugin.LinkRequest{From: req.From, To: req.To, Kind: req.Kind, Properties: req.Properties.Clone(), Metadata: req.Metadata}, true, nil
 }
 
 func validateRefForWorkflowEndpoint(ref model.Ref, workflow bool) error {

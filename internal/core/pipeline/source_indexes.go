@@ -13,6 +13,10 @@ import (
 // serving requests. An unavailable capability leaves ordinary fail-closed
 // readers/fallbacks unchanged; incompatible data or a failed build is an error.
 func BuildSourceIndexes(ctx context.Context, store driver.Store, lease driver.ActiveLease) error {
+	return BuildSourceIndexesWithOntology(ctx, store, lease, nil)
+}
+
+func BuildSourceIndexesWithOntology(ctx context.Context, store driver.Store, lease driver.ActiveLease, schemas EdgeOntology) error {
 	builder, ok := store.(driver.GraphSourceIndexBuilder)
 	if !ok {
 		return nil
@@ -22,7 +26,7 @@ func BuildSourceIndexes(ctx context.Context, store driver.Store, lease driver.Ac
 		if err != nil || doc.ID != record.Ref.ID {
 			return driver.GraphSourceMetadata{}, fmt.Errorf("%w: invalid core source document during index activation", driver.ErrUnsupported)
 		}
-		links, err := localSourceLinks(doc.Links)
+		links, err := localSourceLinks(doc, schemas)
 		if err != nil {
 			return driver.GraphSourceMetadata{}, err
 		}

@@ -10,8 +10,12 @@ import (
 
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/memory"
 )
 
 type testLease struct{ lost chan struct{} }
@@ -229,7 +233,7 @@ func TestExplainDirectBlockersOptionalProjectionAndPinnedReader(t *testing.T) {
 	var gotReader driver.Reader
 	var gotDependent model.Ref
 	var gotLimit int
-	svc := explainService(t, store, func(_ context.Context, reader driver.Reader, ref model.Ref, limit int) (DirectBlockerVerdict, error) {
+	svc := explainService(t, store, func(_ context.Context, reader driver.Reader, ref model.Ref, limit int, _ DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 		gotReader, gotDependent, gotLimit = reader, ref, limit
 		return DirectBlockerVerdict{Edges: []DirectBlockerEdge{}}, nil
 	}, nil)
@@ -273,7 +277,7 @@ func TestExplainDirectBlockersUsesCurrentTargetProjectAndRedactsDeniedEdges(t *t
 		meta: driver.Meta{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)},
 	}
 	var checkedProjects []string
-	svc := explainService(t, store, func(_ context.Context, _ driver.Reader, _ model.Ref, _ int) (DirectBlockerVerdict, error) {
+	svc := explainService(t, store, func(_ context.Context, _ driver.Reader, _ model.Ref, _ int, _ DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 		return DirectBlockerVerdict{Edges: []DirectBlockerEdge{
 			{Blocker: visible, Kind: "blocks", State: DirectBlockerSatisfied},
 			{Blocker: hidden, Kind: "blocks", State: DirectBlockerUnsatisfied},
@@ -321,7 +325,7 @@ func TestExplainDirectBlockersRefusesOverflowAndMapsCancellationWithoutPartial(t
 		meta: driver.Meta{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)},
 	}
 	mode := "overflow"
-	svc := explainService(t, store, func(context.Context, driver.Reader, model.Ref, int) (DirectBlockerVerdict, error) {
+	svc := explainService(t, store, func(context.Context, driver.Reader, model.Ref, int, DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 		if mode == "cancel" {
 			return DirectBlockerVerdict{}, context.Canceled
 		}
@@ -833,6 +837,27 @@ func TestEpicProgressRowsMapIndexedAndParentErrorsWithoutScanning(t *testing.T) 
 	}
 }
 
+func TestViewScanRefusesUnresolvedStoredLinks(t *testing.T) {
+	for _, kind := range []string{"parent-child", "related"} {
+		for name, target := range map[string]string{
+			"key":            `{"key":"parent"}`,
+			"empty ID":       `{"id":""}`,
+			"nonzero branch": `{"id":"parent","branch":1}`,
+		} {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				record := epicSourceRecord(t, "child", nil)
+				record.Body = []byte(`{"id":"child","type":"issue","fields":{},"links":[{"kind":"` + kind + `","to":` + target + `}]}`)
+				r := &syntheticReader{rows: []driver.Record{record}, snapshot: driver.View{At: ptr(model.Natural64(3)), Incarnation: "inc"}}
+				rows, err := scan(context.Background(), r)
+				var typed *model.Error
+				if rows != nil || !errors.As(err, &typed) || typed.Data.Code != "internal_error" || typed.Data.Hint != "invalid persisted bead document" {
+					t.Fatalf("view scan rows=%v error=%v", rows, err)
+				}
+			})
+		}
+	}
+}
+
 func TestEpicProgressRowsRejectInvalidIndexedImages(t *testing.T) {
 	parent := epicSourceRecord(t, "epic", nil)
 	child := epicSourceRecord(t, "child", &parent.Ref)
@@ -870,4 +895,181 @@ func TestEpicProgressRowsRejectInvalidIndexedImages(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestViewsCheckVisibleBlockersAndEpicChildrenAgainstPinnedSchema(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	t.Cleanup(func() { _ = store.Close() })
+	lease, err := store.Lease(ctx, "views", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lease.Release(ctx) })
+	catalog := ontology.LegacyDefaultDocument()
+	catalog.EdgeKinds = map[string]ontology.EdgeKind{"blocks": {Name: "blocks", Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}}
+	source, err := service.MarshalOntologySource(service.OntologySource{Base: catalog})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, child, sourceRef := model.Ref{ID: "epic"}, model.Ref{ID: "child"}, model.Ref{ID: "ontology/views"}
+	weight := model.LinkProperties{"weight": json.RawMessage(`"heavy"`)}
+	childBody, err := json.Marshal(pipeline.Document{ID: child.ID, Type: "issue", Project: "child-project", Parent: &parent,
+		Fields: map[string]any{"status": "todo"}, Links: []pipeline.Link{{Kind: "blocks", To: parent, Properties: weight}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+		{Kind: "ontology", Ref: sourceRef, Body: source, Op: model.OpCreate},
+		{Kind: "bead", Ref: parent, Body: explainDocument(t, parent.ID, "parent-project", pipeline.Link{Kind: "blocks", To: child}), Op: model.OpCreate,
+			Graph: &conformance.FixtureGraphSource{Links: []driver.SourceLink{{Kind: "blocks", To: child}}}},
+		{Kind: "bead", Ref: child, Body: childBody, Op: model.OpCreate,
+			Graph: &conformance.FixtureGraphSource{Parent: &parent, Links: []driver.SourceLink{{Kind: "blocks", To: parent, Properties: weight}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := model.PrincipalRef{Kind: "user", ID: "reader"}
+	for _, hidden := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hidden=%t", hidden), func(t *testing.T) {
+			locate := func(project string) (model.Ref, error) {
+				if hidden && project == "child-project" {
+					t.Fatal("read the schema of a denied row")
+				}
+				return sourceRef, nil
+			}
+			cfg := Config{
+				Views:          savedViewMap{"items": {Filter: &Filter{}}},
+				OntologySource: locate,
+				AuthorizeRead: func(_ context.Context, _ model.PrincipalRef, r model.ResourceRef, _ string) error {
+					if hidden && r.Ref.ID == child.ID {
+						return failure("forbidden", "hidden")
+					}
+					return nil
+				},
+				EpicProgress: &EpicProgressConfig{OntologySource: locate,
+					ValidateAuthority: func(context.Context, model.PrincipalRef, string) error { return nil },
+					AuthorizeScope: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, _ model.Ref, children []model.Ref) (EpicProgressAuthority, error) {
+						return EpicProgressAuthority{Visible: children, Hidden: model.Natural64(0), PolicyBinding: "policy"}, nil
+					},
+				},
+			}
+			view, err := New(store, lease, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireInvalid := func(t *testing.T, err error) {
+				t.Helper()
+				var typed *model.Error
+				if !errors.As(err, &typed) || typed.Data.Code != "internal_error" {
+					t.Fatalf("got %v, want invalid stored image", err)
+				}
+			}
+			for _, id := range []string{parent.ID, child.ID} {
+				result, err := view.Explain(ctx, by, ExplainRequest{ViewID: "items", ItemID: id})
+				switch {
+				case !hidden:
+					requireInvalid(t, err)
+				case id == child.ID:
+					if !isDenied(err) {
+						t.Fatalf("hidden point read: %v", err)
+					}
+				case err != nil || result.HiddenBlockers != 1:
+					t.Fatalf("hidden blocker: %+v, %v", result, err)
+				}
+			}
+			view.cfg.DirectBlockers = func(context.Context, driver.Reader, model.Ref, int, DirectBlockerVisibility) (DirectBlockerVerdict, error) {
+				return DirectBlockerVerdict{Edges: []DirectBlockerEdge{{Blocker: child, Kind: "blocks", State: DirectBlockerUnsatisfied}}}, nil
+			}
+			explain, err := view.Explain(ctx, by, ExplainRequest{ViewID: "items", ItemID: parent.ID})
+			if !hidden {
+				requireInvalid(t, err)
+			} else if err != nil || explain.HiddenBlockers != 1 || explain.DirectBlockers == nil || len(explain.DirectBlockers.Edges) != 0 {
+				t.Fatalf("visible direct blockers: %+v, %v", explain, err)
+			}
+			progress, err := view.Run(ctx, by, RunRequest{Definition: &Definition{Filter: &Filter{Query: "parent=epic"}, Fields: []string{}, GroupBy: []string{EpicProgressGrouping}}})
+			if !hidden {
+				requireInvalid(t, err)
+			} else if err != nil || len(progress.Groups) != 1 || progress.Groups[0].Count != 0 || progress.Groups[0].Elided == nil || progress.Groups[0].Elided.Count != 1 {
+				t.Fatalf("epic progress with a hidden child: %+v, %v", progress, err)
+			}
+		})
+	}
+}
+
+func TestViewHierarchyChecksAllParentRepresentations(t *testing.T) {
+	for name, envelope := range map[string]string{
+		"slash":       `"parent":{"id":"parent/child"}`,
+		"space":       `"links":[{"kind":"parent-child","to":{"id":" trailing-space "}}]`,
+		"duplicate":   `"links":[{"kind":"parent-child","to":{"id":"parent"}},{"kind":"parent-child","to":{"id":"parent"}}]`,
+		"conflicting": `"parent":{"id":"parent"},"links":[{"kind":"parent-child","to":{"id":"other"}}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			child := epicSourceRecord(t, "child", nil)
+			child.Body = []byte(`{"id":"child","type":"issue","fields":{},` + envelope + `}`)
+			parent := epicSourceRecord(t, "parent", nil)
+			base := &syntheticReader{rows: []driver.Record{parent, child}, snapshot: driver.View{At: ptr(model.Natural64(3)), Incarnation: "inc"}}
+			if rows, err := scan(context.Background(), base); err == nil || rows != nil {
+				t.Fatalf("scan accepted invalid hierarchy: %+v, %v", rows, err)
+			}
+			indexed := &epicIndexedReader{Reader: base, children: []driver.Record{child}}
+			var typed *model.Error
+			if rows, err := epicProgressRows(context.Background(), indexed, parent.Ref); rows != nil || !errors.As(err, &typed) || typed.Data.Hint != "invalid persisted parent reference" {
+				t.Fatalf("indexed view accepted invalid hierarchy: %+v, %v", rows, err)
+			}
+		})
+	}
+}
+
+func TestViewNativeBootstrapUsesDefaultOnlyBeforeInstall(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	t.Cleanup(func() { _ = store.Close() })
+	lease, err := store.Lease(ctx, "view-bootstrap", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lease.Release(ctx) })
+	ref, source := model.Ref{ID: "row"}, model.Ref{ID: "ontology/bootstrap"}
+	seed := func(change conformance.FixtureChange) {
+		t.Helper()
+		if _, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{change}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(conformance.FixtureChange{Ref: ref, Kind: "bead", Body: explainDocument(t, ref.ID, "p", pipeline.Link{
+		Kind: "blocks", To: model.Ref{ID: "other"}, Properties: model.LinkProperties{"free": json.RawMessage(`"historical"`)},
+	}), Op: model.OpCreate})
+	runtime := service.NewOntology(nil)
+	cfg := Config{OntologySource: service.StaticOntologySource(source), BootstrapOntology: runtime}
+	check := func(cfg Config, want model.ErrorCode) {
+		t.Helper()
+		v, err := New(store, lease, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := v.Run(ctx, model.PrincipalRef{Kind: "user", ID: "reader"}, RunRequest{Definition: &Definition{Filter: &Filter{}}, CountOnly: true})
+		if want == "" {
+			if err != nil || got.Count == nil || *got.Count != 1 {
+				t.Fatalf("default catalog view = %+v, %v", got, err)
+			}
+		} else {
+			var typed *model.Error
+			if !errors.As(err, &typed) || typed.Data.Code != want || got.Count != nil {
+				t.Fatalf("view = %+v, %v, want %s", got, err, want)
+			}
+		}
+	}
+	check(Config{}, "")
+	check(Config{OntologySource: cfg.OntologySource}, "invalid_params")
+	check(cfg, "")
+	seed(conformance.FixtureChange{Ref: source, Kind: "ontology", Body: []byte(`{"unexpected":true}`), Op: model.OpCreate})
+	check(cfg, "invalid_params")
+	snapshot, problems := ontology.Compile(ontology.LegacyDefaultDocument(), nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime.Refresh(snapshot)
+	seed(conformance.FixtureChange{Ref: source, Kind: "ontology", Op: model.OpDelete})
+	check(cfg, "invalid_params")
 }

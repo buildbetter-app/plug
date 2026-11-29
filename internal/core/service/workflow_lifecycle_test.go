@@ -1,0 +1,396 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
+)
+
+// The hook advances the actual core Head after the provider has consulted the
+// source and before it attempts the SQLite checkpoint CAS.
+type changedWorkflowHead struct {
+	*workflowCoreResolver
+	advance func()
+}
+
+func (r changedWorkflowHead) CheckWorkflowLifecycle(ctx context.Context, project, method string, item *workflowplugin.ItemView) error {
+	if err := r.workflowCoreResolver.CheckWorkflowLifecycle(ctx, project, method, item); err != nil {
+		return err
+	}
+	r.advance()
+	return nil
+}
+
+func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing.T) {
+	ctx := context.Background()
+	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	// Composition's workflow runtime adapter supports joint tx.apply staging.
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(rt.store, rt.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, rt.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeMeta, err := rt.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(rt.store, rt.lease, rt.service.writer, WithOntology(rt.ontology), WithWorkflow(provider.WithIdentity(workflowplugin.Alias, "default", storeMeta.Incarnation)))
+	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
+	s.workflowOntologySource = StaticOntologySource(sourceRef)
+	marker := model.Natural64(1)
+	writeSource := func(allowed string, kind model.OpKind) {
+		t.Helper()
+		doc := ontology.DeclaredDefaultDocument()
+		wf := doc.Workflows["issue"]
+		for i, rule := range wf.Transitions {
+			if rule.To == wf.Slots[ontology.Claim] || rule.To == wf.Slots[ontology.Close] {
+				wf.Transitions[i].Guards = []ontology.Guard{{Kind: ontology.FieldEquals, Field: "fields.title", Value: allowed}, {Kind: ontology.Permission}}
+			}
+		}
+		doc.Workflows["issue"] = wf
+		source := OntologySource{Base: doc, MigrationRevision: &marker}
+		body, err := MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = conformance.Seed(ctx, rt.store, rt.lease, driver.ChangesetHeader{Time: time.Now().UTC()}, []conformance.FixtureChange{{Kind: "ontology", Ref: sourceRef, Op: kind, Body: body}}); err != nil {
+			t.Fatal(err)
+		}
+		snap, problems := source.Compile(marker)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		rt.ontology.Refresh(snap)
+	}
+	// An empty import target already has its locator but has no ontology row.
+	// Retain the old null receipt across the first marked source publication.
+	emptyMeta := meta(t)
+	emptyQueue := ClaimNextRequest{Project: "local"}
+	identity, err := ClaimNextRequestIdentity(emptyQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyMeta.ClaimNextIdentity = identity
+	_, found, replayedEmpty, err := s.workflowProvider().ClaimNextWithResourcesWithResolver(ctx, anonymous, "local", nil, nil, emptyMeta, s.workflowBlockerResolver(ctx, anonymous, emptyMeta))
+	if err != nil || found || replayedEmpty {
+		t.Fatalf("pre-import queue receipt: found=%v replay=%v error=%v", found, replayedEmpty, err)
+	}
+	writeSource("allowed", model.OpCreate)
+	req := rollbackWorkflowRequest()
+	req.Checklist = []workflowplugin.ChecklistItem{{Label: "only", Title: "guarded", Type: "issue"}}
+	invoked, err := s.WorkflowInvoke(ctx, anonymous, req, meta(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := model.RefByID(invoked.Items[0].ID, model.Natural64(0))
+	ready := func(want int) {
+		t.Helper()
+		page, err := s.Ready(ctx, anonymous, ReadyRequest{Project: "local", Agent: "test-agent"})
+		if err != nil || len(page.Items) != want || want == 1 && page.Items[0].ID != ref.ID {
+			t.Fatalf("ready items=%+v error=%v want %d", page.Items, err, want)
+		}
+	}
+	rename := func(name string) {
+		t.Helper()
+		m := meta(t)
+		m.Method = "bead.update"
+		if _, err := s.UpdateWithOutcome(ctx, anonymous, UpdateRequest{ID: ref, Fields: map[string]any{"title": name}}, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimMeta := meta(t)
+	claimMeta.Method = "bead.claim"
+	closeMeta := meta(t)
+	closeMeta.Method = "bead.close"
+	queue := ClaimNextRequest{Project: "local"}
+	queueMeta := meta(t)
+	ready(0)
+	replayedNull, receiptFound, err := s.ReplayWorkflowClaimNext(ctx, anonymous, emptyQueue, emptyMeta)
+	if err != nil || !receiptFound || replayedNull == nil || !replayedNull.Replayed || !replayedNull.NullResult {
+		t.Fatalf("historical empty receipt: %+v found=%v error=%v", replayedNull, receiptFound, err)
+	}
+	before := rollbackCheckpoint(t, rt.store)
+	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = s.ApplyWithOutcome(ctx, anonymous, model.ChangeSet{Ops: []model.Op{{Kind: model.OpClose, Close: &model.CloseOp{Target: ref}}}}, meta(t))
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
+	wantCode(t, err, "unsupported")
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("refusal persisted a workflow mutation or receipt")
+	}
+	rename("allowed")
+	before = rollbackCheckpoint(t, rt.store)
+	WithWorkflowOntologySource(StaticOntologySource(sourceRef), true)(s)
+	ready(0)
+	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	_, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	WithWorkflowOntologySource(StaticOntologySource(sourceRef), false)(s)
+	s.authorizationInstalled = func() bool { return false }
+	ready(0)
+	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	s.authorizationInstalled = nil
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("missing tracked permission observation published a mutation")
+	}
+	ready(1)
+	// A captured candidate can be edited between the queue read and the write.
+	rename("guarded")
+	selectedMeta := meta(t)
+	selectedMeta.Method = "bead.claimNext"
+	selectedMeta.ClaimNextIdentity = "selected"
+	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, selectedMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	rename("allowed")
+	before = rollbackCheckpoint(t, rt.store)
+	resolver := changedWorkflowHead{workflowCoreResolver: &workflowCoreResolver{service: s, principal: anonymous}, advance: func() { writeSource("updated guard", model.OpPatch) }}
+	_, err = s.workflowProvider().ClaimWithResolver(ctx, anonymous, ref, claimMeta, resolver)
+	wantCode(t, err, "write_conflict")
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("stale ontology head published a checkpoint")
+	}
+	ready(0)
+	rename("updated guard")
+	ready(1)
+	claimed, err := s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
+	if err != nil || claimed == nil || len(claimed.Commit.Results) != 1 || claimed.Commit.Results[0].Ref.ID != ref.ID || claimed.Replayed || claimed.Commit.LeaseExpiresAt == nil || claimed.Commit.LeaseTtlMs == nil {
+		t.Fatalf("new allowed claim: %+v %v", claimed, err)
+	}
+	checkReplay := func(want model.Commit) {
+		t.Helper()
+		replayed, err := s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
+		if err != nil || replayed == nil || !replayed.Replayed || replayed.NullResult {
+			t.Fatalf("claim receipt: %+v error=%v", replayed, err)
+		}
+		wantWire, gotWire := mustJSON(t, want), mustJSON(t, replayed.Commit)
+		if !bytes.Equal(gotWire, wantWire) {
+			t.Fatalf("replayed claim commit=%s want %s", gotWire, wantWire)
+		}
+	}
+	writeSource("different while active", model.OpPatch)
+	before = rollbackCheckpoint(t, rt.store)
+	_, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	wantCode(t, err, "ontology_guard_failed")
+	checkReplay(claimed.Commit)
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("active replay or refused close published a mutation")
+	}
+	writeSource("updated guard", model.OpPatch)
+	closed, err := s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSource("different after completion", model.OpPatch)
+	before = rollbackCheckpoint(t, rt.store)
+	// Run completion erases operational claim data. The terminal receipt
+	// preserves all other public commit fields, including the original item
+	// revision. A subsequent claimNext must return that exact response.
+	terminal := claimed.Commit
+	terminal.LeaseExpiresAt, terminal.LeaseTtlMs = nil, nil
+	checkReplay(terminal)
+	closedAgain, err := s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
+	if err != nil || !bytes.Equal(mustJSON(t, closedAgain.Commit), mustJSON(t, closed.Commit)) {
+		t.Fatalf("replayed close commit=%+v want %+v error=%v", closedAgain.Commit, closed.Commit, err)
+	}
+	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+		t.Fatal("terminal replay published a second mutation")
+	}
+}
+
+func TestProviderBlockerUsesPinnedOntologyWhileRuntimeRefreshIsPending(t *testing.T) {
+	ctx := context.Background()
+	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
+	rt.service.workflowOntologySource = StaticOntologySource(sourceRef)
+	blocker := model.RefByID("ordinary-blocker", model.Natural64(0))
+	marker := model.Natural64(1)
+	doc := ontology.DeclaredDefaultDocument()
+	wf := doc.Workflows["issue"]
+	wf.Statuses = append(wf.Statuses, "reviewed")
+	doc.Workflows["issue"] = wf
+	publish := func(status ontology.Status, kind model.OpKind) OntologySource {
+		t.Helper()
+		doc.Statuses["reviewed"] = status
+		source := OntologySource{Base: doc, MigrationRevision: &marker}
+		body, err := MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes := []conformance.FixtureChange{{Ref: sourceRef, Kind: "ontology", Op: kind, Body: body}}
+		if kind == model.OpCreate {
+			changes = append(changes, conformance.FixtureChange{Ref: blocker, Kind: "bead", Op: kind, Body: []byte(`{"id":"ordinary-blocker","type":"issue","project":"local","fields":{"status":"reviewed"}}`)})
+		}
+		if _, err := conformance.Seed(ctx, rt.store, rt.lease, driver.ChangesetHeader{Time: time.Now().UTC()}, changes); err != nil {
+			t.Fatal(err)
+		}
+		return source
+	}
+	initial := publish(ontology.Status{Name: "Reviewed", Category: ontology.Completed, Outcome: ontology.Success}, model.OpCreate)
+	snap, problems := initial.Compile(marker)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	rt.ontology.Refresh(snap)
+	resolver := func() *workflowCoreResolver { return &workflowCoreResolver{service: rt.service, principal: anonymous} }
+	check := func(r *workflowCoreResolver, want bool) {
+		t.Helper()
+		blocked, err := r.IsBlocked(ctx, anonymous, model.WriteMeta{}, blocker, "blocks", nil)
+		if err != nil || blocked != want {
+			t.Fatalf("blocker=%v error=%v want %v", blocked, err, want)
+		}
+	}
+	historical := resolver()
+	check(historical, false)
+	publish(ontology.Status{Name: "Reviewed", Category: ontology.Started}, model.OpPatch)
+	// The service still carries the old compiled resolver. A new provider
+	// decision must use the new record, while the former observation keeps its
+	// old Head and can only publish if that Head still matches.
+	check(resolver(), true)
+	check(historical, false)
+}
+
+func TestReadyAndClaimUsePublishedRulesBeforeRefresh(t *testing.T) {
+	ctx := context.Background()
+	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
+	locate := StaticOntologySource(sourceRef)
+	WithWorkflowOntologySource(locate, false)(rt.service)
+	marker := model.Natural64(1)
+	publish := func(op model.OpKind, direction string, allowed bool) (ontology.Snapshot, model.Revision) {
+		t.Helper()
+		doc := ontology.DeclaredDefaultDocument()
+		fields := doc.Types["issue"].Fields
+		fields["rank"] = ontology.Field{Type: "integer"}
+		fields["allowed"] = ontology.Field{Type: "boolean"}
+		w := doc.Workflows["issue"]
+		w.ReadyOrder = []ontology.SortField{{Field: "fields.rank", Direction: direction}}
+		for i, rule := range w.Transitions {
+			if rule.To == w.Slots[ontology.Claim] {
+				w.Transitions[i].Guards = []ontology.Guard{{Kind: ontology.FieldEquals, Field: "fields.allowed", Value: allowed}, {Kind: ontology.Permission}}
+			}
+		}
+		doc.Workflows["issue"] = w
+		source := OntologySource{Base: doc, MigrationRevision: &marker}
+		body, err := MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change, err := conformance.Seed(ctx, rt.store, rt.lease, driver.ChangesetHeader{Time: time.Now().UTC()}, []conformance.FixtureChange{{Ref: sourceRef, Kind: "ontology", Op: op, Body: body}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, problems := source.Compile(change.Revision)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		return snapshot, change.Revision
+	}
+	initial, _ := publish(model.OpCreate, "asc", false)
+	rt.ontology.Refresh(initial)
+	fields := func(rank int, allowed bool) map[string]any { return map[string]any{"rank": rank, "allowed": allowed} }
+	create := func(rank int, allowed bool) model.Ref {
+		t.Helper()
+		c, err := rt.service.Create(ctx, anonymous, CreateRequest{Type: "issue", Fields: fields(rank, allowed)}, meta(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Results[0].Ref
+	}
+	old := create(1, false)
+	low, high := create(3, true), create(9, true)
+	invoke := rollbackWorkflowRequest()
+	invoke.Checklist = []workflowplugin.ChecklistItem{
+		{Label: "old", Title: "Old workflow member", Type: "issue", Fields: fields(2, false)},
+		{Label: "new", Title: "New workflow member", Type: "issue", Fields: fields(6, true)},
+	}
+	workflow, err := rt.service.WorkflowInvoke(ctx, anonymous, invoke, meta(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ReadyRequest{Project: "local", Agent: "test-agent"}
+	checkItems := func(t *testing.T, items []Bead, want ...string) {
+		t.Helper()
+		var ids []string
+		for _, item := range items {
+			ids = append(ids, item.ID)
+		}
+		if !reflect.DeepEqual(ids, want) {
+			t.Fatalf("ready IDs %v, want %v", ids, want)
+		}
+	}
+	before, err := rt.service.Ready(ctx, anonymous, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkItems(t, before.Items, old.ID, workflow.Items[0].ID)
+
+	// Publish both changes to the protected store while the service and its
+	// writer still have the previous resolver, as between Apply and Refresh.
+	current, revision := publish(model.OpPatch, "desc", true)
+	t.Run("combined membership and order", func(t *testing.T) {
+		page, err := rt.service.Ready(ctx, anonymous, req)
+		if err != nil || page.AsOf.Revision.String() != revision.String() {
+			t.Fatalf("ready revision %v, want %v, error %v", page.AsOf, revision, err)
+		}
+		checkItems(t, page.Items, high.ID, workflow.Items[1].ID, low.ID)
+	})
+	core := New(rt.store, rt.lease, rt.service.writer, WithOntology(rt.ontology), WithHistoricalOntology(locate))
+	t.Run("durable ready", func(t *testing.T) {
+		page, err := core.Ready(ctx, anonymous, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkItems(t, page.Items, high.ID, low.ID)
+	})
+	t.Run("refused durable claim", func(t *testing.T) {
+		_, err := rt.service.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: old}, meta(t))
+		wantCode(t, err, "ontology_guard_failed")
+		current, err := rt.store.Meta(ctx)
+		if err != nil || current.Head.String() != revision.String() {
+			t.Fatalf("refused claim changed head: %+v, error %v", current, err)
+		}
+	})
+	t.Run("claim next commits first durable member", func(t *testing.T) {
+		out, err := rt.service.ClaimNextWithOutcome(ctx, anonymous, ClaimNextRequest{Project: req.Project}, meta(t))
+		if err != nil || out == nil || len(out.Commit.Results) != 1 || out.Commit.Results[0].Ref.ID != high.ID {
+			t.Fatalf("claimNext %+v, want %s, error %v", out, high.ID, err)
+		}
+	})
+
+	// A probe supplied an older reader must retain that reader's rules even
+	// after Refresh catches up and a successful claim changes the live head.
+	rt.ontology.Refresh(current)
+	t.Run("probe on earlier revision", func(t *testing.T) {
+		r, err := rt.store.Read(ctx, driver.View{Incarnation: before.AsOf.Incarnation, At: &before.AsOf.Revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		items, err := core.ReadyCandidates(ctx, anonymous, req, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkItems(t, items, old.ID)
+	})
+}

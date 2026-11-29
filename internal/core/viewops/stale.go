@@ -6,9 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
-	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -51,16 +49,16 @@ func (s *Service) staleCutoff(filter *StaleFilter, cursor *Cursor) (*time.Time, 
 // Each version and ontology source is read from the same pinned content reader
 // as the row. It neither creates a transaction nor consults process-local
 // ontology, lease expiry, body fields or a reconstructed final-image time.
-func (s *Service) staleCandidates(ctx context.Context, reader driver.Reader, candidates []stored, filter StaleFilter, cutoff time.Time) ([]stored, error) {
+func (s *Service) staleCandidates(ctx context.Context, reader driver.Reader, contracts viewContracts, candidates []stored, filter StaleFilter, cutoff time.Time) ([]stored, error) {
 	byProject := map[string]ontology.Effective{}
 	selected := make([]stored, 0, len(candidates))
 	for _, row := range candidates {
 		effective, ok := byProject[row.doc.Project]
 		if !ok {
 			var err error
-			effective, err = s.staleOntology(ctx, reader, row.doc.Project)
+			effective, err = s.staleOntology(contracts, row.doc.Project)
 			if err != nil {
-				return nil, err
+				return nil, mapped(err)
 			}
 			byProject[row.doc.Project] = effective
 		}
@@ -93,37 +91,18 @@ func (s *Service) staleCandidates(ctx context.Context, reader driver.Reader, can
 	return selected, nil
 }
 
-func (s *Service) staleOntology(ctx context.Context, reader driver.Reader, project string) (ontology.Effective, error) {
-	if s.cfg.StaleOntologySource == nil {
-		effective, ok := s.cfg.StaleDefaultOntology.ImmutableDefault()
-		if !ok {
-			return ontology.Effective{}, failure("invalid_params", "stale selection requires a pinned ontology source after ontology refresh")
-		}
-		return effective, nil
+func (s *Service) staleOntology(contracts viewContracts, project string) (ontology.Effective, error) {
+	if s.cfg.StaleOntologySource != nil {
+		return contracts.Require(s.cfg.StaleOntologySource, project)
 	}
-	ref, err := s.cfg.StaleOntologySource(project)
-	if err != nil {
-		return ontology.Effective{}, mapped(err)
+	if s.cfg.OntologySource != nil {
+		return contracts.schema(project)
 	}
-	if err := ref.Validate(); err != nil || !ref.IsID() || !ref.Branch.IsZero() || ref.ID != "ontology" && !strings.HasPrefix(ref.ID, "ontology/") {
-		return ontology.Effective{}, failure("invalid_params", "stale ontology locator returned an invalid protected source")
+	effective, ok := s.cfg.StaleDefaultOntology.ImmutableDefault()
+	if !ok {
+		return ontology.Effective{}, failure("invalid_params", "stale selection requires a pinned ontology source after ontology refresh")
 	}
-	rows, err := reader.Get(ctx, []model.Ref{ref})
-	if err != nil {
-		return ontology.Effective{}, mapped(err)
-	}
-	if len(rows) != 1 || rows[0].Kind != "ontology" || rows[0].Ref.ID != ref.ID {
-		return ontology.Effective{}, failure("invalid_params", "stale selection requires a pinned protected ontology source")
-	}
-	source, err := service.DecodeOntologySource(rows[0].Body)
-	if err != nil {
-		return ontology.Effective{}, failure("invalid_params", "stale ontology source is invalid")
-	}
-	snapshot, problems := ontology.Compile(source.Base, source.Overlays, source.Plugins)
-	if len(problems) != 0 {
-		return ontology.Effective{}, failure("invalid_params", "stale ontology source does not compile")
-	}
-	return snapshot.Effective(project), nil
+	return effective, nil
 }
 
 func latestPersistedUpdate(ctx context.Context, reader driver.Reader, record driver.Record) (time.Time, error) {

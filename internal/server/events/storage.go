@@ -13,6 +13,7 @@ import (
 
 	core "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -197,12 +198,90 @@ type Describer interface {
 type HistoryMaterializer struct {
 	Store     ReadStore
 	Describer Describer
+	// ValidateBead binds an installed ontology to its exact content version.
+	ValidateBead func(context.Context, string, driver.Record) error
+}
+
+type eventImages struct {
+	before, after *driver.Record
 }
 
 func (m HistoryMaterializer) Materialize(ctx context.Context, set model.Changeset, index int) (model.DurableEvent, error) {
-	if set.Events != nil {
-		return m.materializeDescriptor(ctx, set, index)
+	event, validate, err := m.MaterializeForRead(ctx, set, index)
+	if err == nil && validate != nil {
+		err = validate(true, true)
 	}
+	if err != nil {
+		return model.DurableEvent{}, err
+	}
+	return event, nil
+}
+
+// MaterializeForRead preserves the unmasked bytes independently of the maps
+// inspected by current authorization. A denied side never runs its validator.
+func (m HistoryMaterializer) MaterializeForRead(ctx context.Context, set model.Changeset, index int) (model.DurableEvent, core.ImageValidation, error) {
+	var images eventImages
+	var event model.DurableEvent
+	var err error
+	if set.Events != nil {
+		event, err = m.materializeDescriptor(ctx, set, index, &images)
+	} else {
+		event, err = m.materializeChange(ctx, set, index, &images)
+	}
+	if err != nil {
+		return model.DurableEvent{}, nil, err
+	}
+	validate := func(record *driver.Record) error {
+		if record == nil || record.Kind != "bead" {
+			return nil
+		}
+		if m.ValidateBead != nil {
+			return m.ValidateBead(ctx, set.Incarnation, *record)
+		}
+		// Standalone unconfigured stores can contain legacy flat event
+		// payloads. Enforce the wire identities even without a typed catalog.
+		var edges struct {
+			Links          []pipeline.Link `json:"links"`
+			Parent         json.RawMessage `json:"parent"`
+			ParentMetadata json.RawMessage `json:"parentMetadata"`
+		}
+		if err := json.Unmarshal(record.Body, &edges); err != nil || model.ValidateBeadRelationMembers(record.Body) != nil {
+			return fmt.Errorf("invalid stored bead edge")
+		}
+		// A flat legacy field can be scalar. Structured hierarchy images use
+		// the same exact reference and metadata codecs as configured readers.
+		if parent := bytes.TrimSpace(edges.Parent); bytes.HasPrefix(parent, []byte("{")) {
+			var ref model.Ref
+			if err := json.Unmarshal(parent, &ref); err != nil || !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
+				return fmt.Errorf("invalid stored bead edge")
+			}
+		}
+		if metadata := bytes.TrimSpace(edges.ParentMetadata); bytes.HasPrefix(metadata, []byte("{")) {
+			var value model.LinkMetadata
+			if err := json.Unmarshal(metadata, &value); err != nil {
+				return fmt.Errorf("invalid stored bead edge")
+			}
+		}
+		doc := pipeline.Document{Links: edges.Links}
+		if err := doc.ValidateLinkIdentities(); err != nil {
+			return fmt.Errorf("invalid stored bead edge")
+		}
+		return nil
+	}
+	return event, func(before, after bool) error {
+		if before {
+			if err := validate(images.before); err != nil {
+				return err
+			}
+		}
+		if after {
+			return validate(images.after)
+		}
+		return nil
+	}, nil
+}
+
+func (m HistoryMaterializer) materializeChange(ctx context.Context, set model.Changeset, index int, images *eventImages) (model.DurableEvent, error) {
 	var event model.DurableEvent
 	if index < 0 || index >= len(set.Changes) {
 		return event, core.ErrCursorInvalid
@@ -246,6 +325,7 @@ func (m HistoryMaterializer) Materialize(ctx context.Context, set model.Changese
 	if err != nil {
 		return event, err
 	}
+	images.before, images.after = before, after
 	beforeBody, err := body(before)
 	if err != nil {
 		return event, err

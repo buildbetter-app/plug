@@ -1034,6 +1034,162 @@ func TestClaimNextWithResourcesBindsDirectSelectorAndIntersectsTypes(t *testing.
 	}
 }
 
+func TestReopenedWorkflowChecksStoredRelationsBeforeReadOrCleanup(t *testing.T) {
+	ctx := context.Background()
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	meta := model.WriteMeta{Project: "p", AgentLabel: "owner"}
+	ref := model.Ref{ID: ItemPrefix + "bad-row"}
+	durable := model.Ref{ID: "durable"}
+	for _, direction := range []string{"outbound", "inbound", "parent"} {
+		t.Run(direction, func(t *testing.T) {
+			item := itemState{ID: ref.ID, Project: "p", Status: "open"}
+			bad := model.LinkProperties{"verified": json.RawMessage(`"yes"`)}
+			switch direction {
+			case "outbound":
+				item.Links = []relationState{{From: ref.ID, To: durable, Kind: "review", Properties: bad}}
+			case "inbound":
+				item.Inbound = []relationState{{From: durable.ID, To: ref, Kind: "review", Properties: bad}}
+			case "parent":
+				item.Parent = &durable
+			}
+			raw, err := json.Marshal(persisted{
+				Items:    map[string]itemState{ref.ID: item},
+				Receipts: map[string]receiptState{"expired": {Terminal: true, ExpiresAt: time.Unix(1, 0)}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			storage := &snapshotReadState{testDurableState: &testDurableState{value: append([]byte(nil), raw...), rev: 7}}
+			reopened, err := New(storage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened.WithEdgeValidator(func(project, kind string, props model.LinkProperties) error {
+				if project != "p" || (kind != "review" && kind != "parent-child") {
+					t.Fatalf("wrong schema selection: %s %s", project, kind)
+				}
+				if string(props["verified"]) != "true" {
+					return errors.New("required boolean")
+				}
+				return nil
+			})
+			operations := []func() error{
+				func() error { return reopened.ValidateCheckpointEdges(ctx) },
+				func() error {
+					v, err := reopened.Get(ctx, by, ref, meta)
+					if v.ID != "" {
+						t.Fatal(v.ID)
+					}
+					return err
+				},
+				func() error {
+					v, err := reopened.Relations(ctx, by, durable, meta)
+					if len(v) != 0 {
+						t.Fatal(v)
+					}
+					return err
+				},
+				func() error {
+					v, err := reopened.ListItems(ctx, by, "p", meta)
+					if len(v) != 0 {
+						t.Fatal(v)
+					}
+					return err
+				},
+				func() error {
+					_, err := reopened.Update(ctx, by, ref, map[string]any{"title": "attempt"}, meta)
+					return err
+				},
+			}
+			for i, operation := range operations {
+				var typed *model.Error
+				if err := operation(); !errors.As(err, &typed) || typed.Data.Code != "invalid_params" || typed.Data.Hint != "workflow checkpoint relation violates its ontology" {
+					t.Fatalf("operation %d: %v", i, err)
+				}
+				if storage.reads != i+1 || storage.rev != 7 || !bytes.Equal(raw, storage.value) {
+					t.Fatalf("operation %d replayed a read or changed the checkpoint: reads=%d revision=%d", i, storage.reads, storage.rev)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkflowStartupSkipsCheckpointReadWithoutDeclaredEdges(t *testing.T) {
+	state := &snapshotReadState{testDurableState: &testDurableState{}}
+	p, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.WithEdgeValidatorSource(func() EdgeValidator { return nil })
+	if err := p.ValidateCheckpointEdges(context.Background()); err != nil || state.reads != 0 {
+		t.Fatalf("legacy ontology opened checkpoint during admission: reads=%d err=%v", state.reads, err)
+	}
+}
+
+func TestStagedWorkflowRefusesInvalidFinalRelationWithoutChangingCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	state := &testDurableState{}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithEdgeValidator(func(project, kind string, properties model.LinkProperties) error {
+		if project == "project" && kind == "custom" && string(properties["flag"]) != "true" {
+			return fail("invalid_params", "invalid flag")
+		}
+		return nil
+	})
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	meta := model.WriteMeta{Method: "x.workflow.invoke", Project: "project", Agent: "owner", AgentLabel: "owner", IdempotencyKey: strings.Repeat("a", 64)}
+	run, err := provider.Invoke(ctx, by, InvokeRequest{Template: "edges", Project: "project", Mode: "ephemeral", Checklist: []ChecklistItem{{Label: "a", Title: "a"}, {Label: "b", Title: "b"}}}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := append([]byte(nil), state.value...)
+	staged, stage := provider.staged()
+	meta.Method, meta.IdempotencyKey = "bead.link", strings.Repeat("b", 64)
+	req := LinkRequest{From: model.Ref{ID: run.Items[0].ID}, To: model.Ref{ID: run.Items[1].ID}, Kind: "custom", Properties: model.LinkProperties{"flag": json.RawMessage(`"true"`)}}
+	_, err = staged.Link(ctx, by, req, meta)
+	var typed *model.Error
+	if !errors.As(err, &typed) || typed.Data.Code != "invalid_params" || stage.written || !bytes.Equal(before, state.value) {
+		t.Fatalf("invalid final edge admitted or changed checkpoint: err=%v staged=%t", err, stage.written)
+	}
+}
+
+func TestRepeatedWorkflowLinkRetainsPropertiesOnBothEndpoints(t *testing.T) {
+	ctx := context.Background()
+	provider, err := New(&testDurableState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	meta := model.WriteMeta{Method: "x.workflow.invoke", Project: "project", Agent: "owner", AgentLabel: "owner", IdempotencyKey: strings.Repeat("1", 64)}
+	run, err := provider.Invoke(ctx, by, InvokeRequest{Template: "edges", Project: "project", Mode: "ephemeral", Checklist: []ChecklistItem{{Label: "a", Title: "a"}, {Label: "b", Title: "b"}}}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, right := model.RefByID(run.Items[0].ID, model.Natural64(0)), model.RefByID(run.Items[1].ID, model.Natural64(0))
+	meta.Method = "bead.link"
+	request := LinkRequest{From: left, To: right, Kind: "relates-to"}
+	for i, properties := range []model.LinkProperties{{"rank": json.RawMessage("123")}, nil, {}, {"rank": json.RawMessage("4")}} {
+		request.Properties = properties
+		meta.IdempotencyKey = strings.Repeat(string(rune('2'+i)), 64)
+		if _, err := provider.Link(ctx, by, request, meta); err != nil {
+			t.Fatal(err)
+		}
+		want := "123"
+		if i == 3 {
+			want = "4"
+		}
+		for _, ref := range []model.Ref{left, right} {
+			item, err := provider.Get(ctx, by, ref, meta)
+			if err != nil || len(item.Links) != 1 || string(item.Links[0].Properties["rank"]) != want {
+				t.Fatalf("step %d endpoint %s: links=%v err=%v", i, ref.ID, item.Links, err)
+			}
+		}
+	}
+}
+
 func TestB26AuxiliaryFieldsBlockersMixedRelationsAndAtomicRollback(t *testing.T) {
 	ctx := context.Background()
 	state := &testDurableState{}
@@ -1058,7 +1214,7 @@ func TestB26AuxiliaryFieldsBlockersMixedRelationsAndAtomicRollback(t *testing.T)
 	dependent, blocker := model.RefByID(run.Items[0].ID, model.Natural64(0)), model.RefByID(run.Items[1].ID, model.Natural64(0))
 	if _, err := provider.Update(ctx, by, dependent, map[string]any{
 		"parent": blocker,
-		"links":  []RelationSpec{{To: blocker, Kind: "blocks"}},
+		"links":  []RelationSpec{{To: blocker, Kind: "blocks", Properties: model.LinkProperties{"home": json.RawMessage(`true`)}}},
 	}, meta("bead.update", "2")); err != nil {
 		t.Fatal(err)
 	}
@@ -1066,7 +1222,7 @@ func TestB26AuxiliaryFieldsBlockersMixedRelationsAndAtomicRollback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.Blocked || len(got.Labels) != 2 || got.Metadata["owner"] != "team" || got.Parent == nil || got.Parent.ID != blocker.ID || len(got.Links) != 1 {
+	if !got.Blocked || len(got.Labels) != 2 || got.Metadata["owner"] != "team" || got.Parent == nil || got.Parent.ID != blocker.ID || len(got.Links) != 1 || string(got.Links[0].Properties["home"]) != "true" {
 		t.Fatalf("auxiliary fields or blocker state were not exposed: %+v", got)
 	}
 	blockerView, err := provider.Get(ctx, by, blocker, meta("bead.get", "4"))
@@ -1348,5 +1504,247 @@ func TestB26RelationsRetainDistinctMetadata(t *testing.T) {
 	got, err = p.Get(ctx, by, from, meta("bead.get", "read-again"))
 	if err != nil || len(got.Links) != 0 {
 		t.Fatalf("typed endpoint unlink retained a metadata sibling: %+v %v", got, err)
+	}
+}
+
+func checkWorkflowCheckpointLink(t *testing.T, direction, edge string, valid bool) {
+	t.Helper()
+	id := "a"
+	if direction == "inbound" {
+		id = "b"
+	}
+	raw := `{"runs":{},"items":{"` + id + `":{"id":"` + id + `","` + direction + `":[` + edge + `]}}, "receipts":{}}`
+	store := &testDurableState{value: []byte(raw), rev: 1}
+	p, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = p.readState(context.Background())
+	if (err == nil) != valid || string(store.value) != raw || store.rev != 1 {
+		t.Fatalf("checkpoint read err=%v, revision=%d; want valid %t and identical bytes", err, store.rev, valid)
+	}
+}
+
+func TestWorkflowCheckpointRejectsShadowedLinkEndpointAndMetadata(t *testing.T) {
+	for _, direction := range []string{"links", "inbound"} {
+		for name, edge := range map[string]string{
+			"target":       `{"from":"a","to":{"id":"discarded","\u0069d":"b"},"kind":"related","properties":{"rank":1}}`,
+			"metadata":     `{"from":"a","to":{"id":"b"},"kind":"waits-for","properties":{"rank":1},"metadata":{"gate":"all-children","gate":"any-children"}}`,
+			"native token": `{"from":"a","to":{"id":"b"},"kind":"related","properties":{"rank":1},"metadata":{"nativeExtensions":{"beads.thread_id":"1","beads.thread_id":"2"}}}`,
+		} {
+			t.Run(direction+"/"+name, func(t *testing.T) { checkWorkflowCheckpointLink(t, direction, edge, false) })
+		}
+	}
+}
+
+func TestWorkflowCheckpointRequiresResolvedLinkIdentity(t *testing.T) {
+	for _, direction := range []string{"links", "inbound"} {
+		for name, edge := range map[string]string{
+			"missing source":    `{"to":{"id":"b"},"kind":"related"}`,
+			"null source":       `{"from":null,"to":{"id":"b"},"kind":"related"}`,
+			"empty source":      `{"from":"","to":{"id":"b"},"kind":"related"}`,
+			"wrong source type": `{"from":{"id":"a"},"to":{"id":"b"},"kind":"related"}`,
+			"missing kind":      `{"from":"a","to":{"id":"b"}}`,
+			"null kind":         `{"from":"a","to":{"id":"b"},"kind":null}`,
+			"empty kind":        `{"from":"a","to":{"id":"b"},"kind":""}`,
+			"missing target":    `{"from":"a","kind":"related"}`,
+			"null target":       `{"from":"a","to":null,"kind":"related"}`,
+			"empty target":      `{"from":"a","to":{"id":""},"kind":"related"}`,
+			"unresolved target": `{"from":"a","to":{"key":"b"},"kind":"related"}`,
+			"nonzero branch":    `{"from":"a","to":{"id":"b","branch":1},"kind":"related"}`,
+		} {
+			t.Run(direction+"/"+name, func(t *testing.T) {
+				checkWorkflowCheckpointLink(t, direction, edge, false)
+			})
+		}
+	}
+	t.Run("workflow target", func(t *testing.T) {
+		checkWorkflowCheckpointLink(t, "links", `{"from":"a","to":{"id":"workflow:item/b"},"kind":"related"}`, true)
+	})
+	t.Run("workflow source", func(t *testing.T) {
+		checkWorkflowCheckpointLink(t, "inbound", `{"from":"workflow:item/a","to":{"id":"b"},"kind":"a\u0000b"}`, true)
+	})
+}
+
+func TestWorkflowCheckpointRejectsAmbiguousPropertyContainers(t *testing.T) {
+	for _, direction := range []string{"links", "inbound"} {
+		for _, test := range []struct {
+			name, members string
+			valid         bool
+		}{
+			{"omitted", "", true},
+			{"present", `,"properties":{"verified":true}`, true},
+			{"null", `,"properties":null`, false},
+			{"duplicate", `,"properties":{},"properties":{"verified":true}`, false},
+			{"escaped alias", `,"properties":{},"propert\u0069es":{}`, false},
+		} {
+			t.Run(direction+"/"+test.name, func(t *testing.T) {
+				edge := `{"from":"a","to":{"id":"b"},"kind":"related"` + test.members + `}`
+				checkWorkflowCheckpointLink(t, direction, edge, test.valid)
+			})
+		}
+	}
+}
+
+func TestCheckpointRejectsPropertyBearingParallelRelations(t *testing.T) {
+	plain := `{"from":"a","to":{"id":"b"},"kind":"relates-to"}`
+	weighted := `{"from":"a","to":{"id":"b"},"kind":"blocks","properties":{"weight":1}}`
+	other := `{"from":"a","to":{"id":"b"},"kind":"blocks","properties":{"weight":2}}`
+	for _, direction := range []string{"links", "inbound"} {
+		for _, tc := range []struct {
+			name, edges string
+			valid       bool
+		}{
+			{"different_properties", weighted + "," + other, false},
+			{"identical_properties", weighted + "," + weighted, false},
+			{"plain_before_properties", plain + "," + weighted, false},
+			{"properties_before_plain", weighted + "," + plain, false},
+			{"historical_diagnostic_facts", plain + `,{"from":"a","to":{"id":"b"},"kind":"blocks"}`, true},
+		} {
+			t.Run(direction+"/"+tc.name, func(t *testing.T) {
+				checkWorkflowCheckpointLink(t, direction, tc.edges, tc.valid)
+			})
+		}
+	}
+}
+
+func TestCheckpointRequiresMatchingWorkflowPropertyMirrors(t *testing.T) {
+	from, to := ItemPrefix+"from", ItemPrefix+"to"
+	out := relationState{From: from, To: model.Ref{ID: to}, Kind: "blocks", Properties: model.LinkProperties{"weight": json.RawMessage("1")}}
+	for _, tc := range []struct {
+		name  string
+		in    []relationState
+		valid bool
+	}{
+		{"matching", []relationState{out}, true},
+		{"missing", nil, false},
+		{"plain", []relationState{{From: from, To: out.To, Kind: out.Kind}}, false},
+		{"different", []relationState{{From: from, To: out.To, Kind: out.Kind, Properties: model.LinkProperties{"weight": json.RawMessage("2")}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			image, err := json.Marshal(persisted{Items: map[string]itemState{
+				from: {ID: from, Links: []relationState{out}},
+				to:   {ID: to, Inbound: tc.in},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := &testDurableState{value: image, rev: 3}
+			provider, err := New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = provider.readState(context.Background())
+			if (err == nil) != tc.valid || state.rev != 3 || !bytes.Equal(state.value, image) {
+				t.Fatalf("checkpoint mirrors valid=%t: err=%v revision=%d", tc.valid, err, state.rev)
+			}
+		})
+	}
+}
+
+func TestPromotionRefusesCollidingMixedWorkflowPropertyEdges(t *testing.T) {
+	for _, direction := range []string{"outbound", "inbound"} {
+		t.Run(direction, func(t *testing.T) {
+			ctx := context.Background()
+			state := &testDurableState{}
+			p, err := New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+			meta := func(method, key string) model.WriteMeta {
+				return model.WriteMeta{Method: method, Project: "p", AgentLabel: "owner", IdempotencyKey: key}
+			}
+			run, err := p.Invoke(ctx, by, InvokeRequest{Template: "identity", Project: "p", Mode: "ephemeral", Checklist: []ChecklistItem{
+				{Label: "moving", Title: "moving"}, {Label: "keeper", Title: "keeper"},
+			}}, meta("x.workflow.invoke", "invoke"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			moving, keeper, target := model.Ref{ID: run.Items[0].ID}, model.Ref{ID: run.Items[1].ID}, model.Ref{ID: "ordinary-target"}
+			for _, edge := range []struct {
+				endpoint model.Ref
+				weight   string
+			}{{moving, "1"}, {target, "2"}} {
+				from, to := keeper, edge.endpoint
+				if direction == "inbound" {
+					from, to = edge.endpoint, keeper
+				}
+				link := LinkRequest{From: from, To: to, Kind: "blocks", Properties: model.LinkProperties{"weight": json.RawMessage(edge.weight)}}
+				if _, err := p.Link(ctx, by, link, meta("bead.link", edge.weight)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, revision := bytes.Clone(state.value), state.rev
+			_, err = p.PromoteAtomic(ctx, by, PromoteRequest{Item: moving, Target: target}, meta("x.workflow.run.promote", "promote"), func(ItemView, PromoteResult, PreparedState) error {
+				t.Fatal("ambiguous move reached its durable publisher")
+				return nil
+			})
+			var typed *model.Error
+			if !errors.As(err, &typed) || typed.Data.Code != "write_conflict" || revision != state.rev || !bytes.Equal(before, state.value) {
+				t.Fatalf("ambiguous promotion err=%v revision=%d", err, state.rev)
+			}
+		})
+	}
+}
+
+func TestWorkflowStoredRelationAndItemContainers(t *testing.T) {
+	const outgoing = `[{"from":"workflow:item/a","to":{"id":"peer"},"kind":"blocks","properties":{"weight":1}}]`
+	const incoming = `[{"from":"peer","to":{"id":"workflow:item/a"},"kind":"blocks","properties":{"weight":2}}]`
+	const prefix = `"id":"workflow:item/a","metadata":{"links":"opaque","LINKS":"distinct","items":{"inbound":9007199254740993}},`
+	const row = `{` + prefix + `"links":` + outgoing + `,"inbound":` + incoming + `}`
+	const key = `"workflow:item/a"`
+	const items = `{` + key + `:` + row + `}`
+	entry := func(members string) string { return `"items":{` + key + `:{` + prefix + members + `}}` }
+	for _, tc := range []struct {
+		name, sections string
+		valid          bool
+	}{
+		{"canonical", `"items":` + items, true},
+		{"lone_historical_envelope_alias", `"Items":` + items, true},
+		{"parent_twice", entry(`"parent":{"id":"p"},"parent":null`), false},
+		{"parent_alias", entry(`"Parent":{"id":"p"},"parent":{"id":"q"}`), false},
+		{"shadowed_parent_id", entry(`"parent":{"id":"p","id":"q"}`), false},
+		{"outbound_twice", entry(`"links":` + outgoing + `,"links":[]`), false},
+		{"inbound_twice", entry(`"inbound":` + incoming + `,"inbound":[]`), false},
+		{"outbound_case_after", entry(`"links":` + outgoing + `,"LINKS":[]`), false},
+		{"outbound_case_before", entry(`"Links":[],"links":` + outgoing), false},
+		{"inbound_case_after", entry(`"inbound":` + incoming + `,"INBOUND":null`), false},
+		{"inbound_case_before", entry(`"Inbound":null,"inbound":` + incoming), false},
+		{"escaped_equivalent_member", entry(`"links":` + outgoing + `,"li\u006eks":[]`), false},
+		{"duplicate_section", `"items":` + items + `,"items":{}`, false},
+		{"section_case_after", `"items":` + items + `,"ItEmS":null`, false},
+		{"section_case_before", `"ItEmS":null,"items":` + items, false},
+		{"escaped_section_before", `"it\u0065ms":null,"items":` + items, false},
+		{"duplicate_key", `"items":{` + key + `:` + row + `,` + key + `:{"id":"workflow:item/a"}}`, false},
+		{"escaped_equivalent_key", `"items":{` + key + `:` + row + `,"workflow:item/\u0061":{"id":"workflow:item/a"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"runs":{},` + tc.sections + `,"receipts":{}}`
+			store := &testDurableState{value: []byte(raw), rev: 4}
+			provider, err := New(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, _, err := provider.readState(context.Background())
+			if string(store.value) != raw || store.rev != 4 {
+				t.Fatal("checkpoint read changed the original bytes or revision")
+			}
+			if !tc.valid {
+				var refusal *model.Error
+				if !errors.As(err, &refusal) || refusal.Data.Code != "invalid_params" || len(state.Items) != 0 {
+					t.Fatalf("ambiguous image returned rows=%d error=%v", len(state.Items), err)
+				}
+				return
+			}
+			item := state.Items["workflow:item/a"]
+			if err != nil || len(item.Links) != 1 || len(item.Inbound) != 1 || string(item.Links[0].Properties["weight"]) != "1" || string(item.Inbound[0].Properties["weight"]) != "2" {
+				t.Fatalf("valid read lost links: %+v, %v", item, err)
+			}
+			nested, ok := item.Metadata["items"].(map[string]any)
+			if !ok || nested["inbound"] != json.Number("9007199254740993") || item.Metadata["links"] != "opaque" || item.Metadata["LINKS"] != "distinct" {
+				t.Fatalf("changed opaque metadata: %+v", item.Metadata)
+			}
+		})
 	}
 }

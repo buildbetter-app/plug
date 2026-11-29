@@ -10,7 +10,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
 
-func directiveShape(d Directive) error {
+func directiveShape(effective ontology.Effective, d Directive) error {
 	if strings.TrimSpace(d.ID) == "" || d.Target.Project == "" || d.Target.Type == "" {
 		return fmt.Errorf("directive ID, project and original type are required")
 	}
@@ -53,7 +53,7 @@ func directiveShape(d Directive) error {
 			return fmt.Errorf("%s is not valid for %s", key, d.Kind)
 		}
 	}
-	if d.Field != "" && (strings.ContainsAny(d.Field, ". /\t\n") || slices.Contains([]string{"id", "project", "type", "status", "priority", "template", "metadata"}, d.Field)) {
+	if d.Field != "" && (strings.ContainsAny(d.Field, ". /\t\n") || slices.Contains([]string{"id", "project", "type", "status", "metadata"}, d.Field) || effective.HistoricalFieldRule(ontology.Violation{Field: "fields." + d.Field})) {
 		return fmt.Errorf("field must name a custom typed field; kernel fields are immutable")
 	}
 	return nil

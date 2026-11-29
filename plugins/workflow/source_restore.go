@@ -111,7 +111,7 @@ func inspectSourceReverseImage(ctx context.Context, logical []byte, decode func(
 		return empty, err
 	}
 	var value persisted
-	if err := decode(logical, &value); err != nil {
+	if err := decode(logical, value.decodeTarget()); err != nil {
 		return empty, sourceRefusal("malformed reverse logical image: " + err.Error())
 	}
 	work.ReleaseBytes("workflow_reverse_input", uint64(len(logical)))
@@ -258,7 +258,7 @@ func inspectSourceReverseImage(ctx context.Context, logical []byte, decode func(
 				if !known(link.From) || !known(link.To.ID) || link.From == link.To.ID || index == 0 && link.From != id || index == 1 && link.To.ID != id {
 					return empty, sourceRefusal("unmapped or inconsistent reverse relation")
 				}
-				if err := validateRelation(RelationSpec{To: link.To, Kind: link.Kind, Metadata: link.Metadata}); err != nil {
+				if err := validateRelation(RelationSpec{To: link.To, Kind: link.Kind, Properties: link.Properties, Metadata: link.Metadata}); err != nil {
 					return empty, sourceRefusal("malformed reverse relation: " + err.Error())
 				}
 				key := relationKey(link)
@@ -765,6 +765,12 @@ func (p *Provider) PrepareSourceRestore(ctx context.Context, plan driver.SourceP
 		value.Runs[declared.TargetID] = run
 	}
 	if err := prepareSourceRelations(ctx, &value, plan, byHash, raw, entities, used); err != nil {
+		return PreparedSourceRestore{}, err
+	}
+	p.mu.Lock()
+	validate := p.edgeValidator()
+	p.mu.Unlock()
+	if err := validateCheckpointEdges(ctx, value.Items, validate); err != nil {
 		return PreparedSourceRestore{}, err
 	}
 	if err := prepareSourceOrigins(ctx, &value, plan, byHash, raw, entities, used); err != nil {

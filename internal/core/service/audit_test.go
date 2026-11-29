@@ -133,6 +133,96 @@ func TestDecodeOntologySourceRoundTrip(t *testing.T) {
 	}
 }
 
+type ontologyReadCounter struct {
+	driver.Reader
+	gets map[string]int
+	fail error
+}
+
+func (r *ontologyReadCounter) Get(ctx context.Context, refs []model.Ref) ([]driver.Record, error) {
+	for _, ref := range refs {
+		r.gets[ref.ID]++
+	}
+	if r.fail != nil {
+		return nil, r.fail
+	}
+	return r.Reader.Get(ctx, refs)
+}
+
+func TestHistoricalOntologyCacheSharesProtectedSourceAcrossProjects(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	source := OntologySource{Base: ontology.LegacyDefaultDocument(), Overlays: map[string]ontology.Document{
+		"a": {Types: map[string]ontology.Type{"issue": {Name: "Overlay A", Workflow: "issue"}}},
+	}}
+	body, err := MarshalOntologySource(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := model.Ref{ID: "ontology/first"}, model.Ref{ID: "ontology/second"}
+	_, err = conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+		{Ref: first, Kind: "ontology", Op: model.OpCreate, Body: body},
+		{Ref: second, Kind: "ontology", Op: model.OpCreate, Body: body},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := f.svc.reader(ctx, anonymous, &AsOf{Revision: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	counter := &ontologyReadCounter{Reader: reader, gets: map[string]int{}}
+	locate := func(project string) (model.Ref, error) {
+		if project == "c" {
+			return second, nil
+		}
+		return first, nil
+	}
+	resolve := historicalOntologyResolver(ctx, counter, locate)
+	for _, project := range []string{"a", "b", "c", "a"} {
+		effective, err := resolve(project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "Issue"
+		if project == "a" {
+			want = "Overlay A"
+		}
+		if got := effective.Document().Types["issue"].Name; got != want {
+			t.Fatalf("project %s got %s, want %s", project, got, want)
+		}
+	}
+	if counter.gets[first.ID] != 1 || counter.gets[second.ID] != 1 {
+		t.Fatalf("protected source read counts: %v", counter.gets)
+	}
+	counter.fail = errors.New("pinned source read failed")
+	if _, err := historicalOntologyResolver(ctx, counter, locate)("a"); !errors.Is(err, counter.fail) {
+		t.Fatalf("new request reused the prior source or lost the storage error: %v", err)
+	}
+	missing := model.Ref{ID: "ontology/missing"}
+	counter.fail = nil
+	if _, err := historicalOntologyResolver(ctx, counter, StaticOntologySource(missing))("a"); err == nil {
+		t.Fatal("missing protected source fell back to current rules")
+	}
+}
+
+func TestDecodeOntologySourcePreservesMigrationRevisionMarker(t *testing.T) {
+	revision := model.Natural64(42)
+	source := OntologySource{Base: ontology.DefaultDocument(), MigrationRevision: &revision}
+	body, err := MarshalOntologySource(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeOntologySource(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.MigrationRevision == nil || decoded.MigrationRevision.String() != "42" {
+		t.Fatalf("migration revision marker lost: %+v", decoded.MigrationRevision)
+	}
+}
+
 func TestDecodeOntologySourceRejectsAmbiguousAndUnsupportedBodies(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw string
@@ -141,6 +231,9 @@ func TestDecodeOntologySourceRejectsAmbiguousAndUnsupportedBodies(t *testing.T) 
 		{"non-object", `[]`},
 		{"unknown-document-member", `{"digest":"asserted"}`},
 		{"unknown-envelope-member", `{"base":{},"digest":"asserted"}`},
+		{"zero-marker", `{"base":{},"migrationRevision":0}`},
+		{"negative-marker", `{"base":{},"migrationRevision":-1}`},
+		{"null-marker", `{"base":{},"migrationRevision":null}`},
 		{"duplicate-envelope-member", `{"base":{},"base":{}}`},
 		{"duplicate-document-member", `{"base":{"statuses":{},"statuses":{}}}`},
 		{"unknown-overlay-member", `{"base":{},"overlays":{"project":{"decision":true}}}`},
@@ -153,6 +246,72 @@ func TestDecodeOntologySourceRejectsAmbiguousAndUnsupportedBodies(t *testing.T) 
 				t.Fatal("unsupported source body was accepted")
 			}
 		})
+	}
+}
+
+func TestNativeRestoreSelectsFieldContractOnlyAtPublishedMarker(t *testing.T) {
+	legacy := ontology.LegacyDefaultDocument()
+	modern := ontology.DefaultDocument()
+	custom := ontology.Type{Name: "Custom", Workflow: "issue"}
+	legacy.Types["custom"] = custom
+	modern.Types["custom"] = custom
+	marked := ontology.DefaultDocument()
+	marked.Types["custom"] = custom
+	workflow := marked.Workflows["issue"]
+	workflow.Transitions = nil
+	marked.Workflows["issue"] = workflow
+	wide := ontology.DefaultDocument()
+	wide.Workflows["issue"] = workflow
+	wide.Types["custom"] = ontology.Type{Name: "Custom", Workflow: "issue", Fields: map[string]ontology.Field{
+		"priority": {Type: "integer"},
+		"template": {Type: "boolean"},
+	}}
+	marker := model.Revision("42")
+	const rankError = "native record bead/item: priority must be an integer from P0 through P4: invalid_params"
+	const flagError = "native record bead/item: template must be a boolean consistent with the record view: invalid_params"
+	for _, tc := range []struct {
+		name         string
+		base         ontology.Document
+		marker       *model.Revision
+		observed     model.Revision
+		beadRevision model.Revision
+		priority     any
+		template     any
+		wantError    string
+	}{
+		{"historical", legacy, nil, "1", "1", 3, false, ""},
+		{"matching-declaration-on-other-type", modern, nil, "1", "1", 3, false, ""},
+		{"legacy-invalid-value", modern, nil, "1", "1", 5, false, rankError},
+		{"legacy-invalid-template-and-priority", modern, nil, "1", "1", 5, "invalid", flagError},
+		{"future-marker", marked, &marker, "41", "41", 3, false, "migrationRevision"},
+		{"pre-marker-row", marked, &marker, "42", "41", 3, false, ""},
+		{"pre-marker-invalid-value", marked, &marker, "42", "41", 5, false, rankError},
+		{"pre-marker-declared-range", wide, &marker, "42", "41", 5, false, rankError},
+		{"at-marker", marked, &marker, "42", "42", 3, false, "native record bead/"},
+		{"after-marker", marked, &marker, "43", "43", 3, false, "native record bead/"},
+		{"at-marker-declared-range", wide, &marker, "42", "42", 5, false, ""},
+		{"after-marker-declared-range", wide, &marker, "43", "43", 5, false, ""},
+	} {
+		for _, sourceID := range []string{"ontology/beads-import", "ontology/custom"} {
+			t.Run(tc.name+"/"+sourceID, func(t *testing.T) {
+				source, err := MarshalOntologySource(OntologySource{Base: tc.base, MigrationRevision: tc.marker})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bead, err := json.Marshal(pipeline.Document{ID: "item", Type: "custom", Fields: map[string]any{"status": "todo", "priority": tc.priority, "template": tc.template}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				records := []driver.Record{
+					{Ref: model.Ref{ID: sourceID}, Kind: "ontology", Revision: tc.observed, Body: source},
+					{Ref: model.Ref{ID: "item"}, Kind: "bead", Revision: tc.beadRevision, Body: bead},
+				}
+				err = ValidateNativeRestoreRecords(records)
+				if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+					t.Fatalf("restore = %v, want %q", err, tc.wantError)
+				}
+			})
+		}
 	}
 }
 

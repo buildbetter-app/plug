@@ -177,6 +177,9 @@ func TestB26PublicMoveMetadataPrecisionPostgreSQL(t *testing.T) {
 // independent JSON-number oracle rather than decoding through float64 again.
 func b26PublicMoveMetadataPrecision(t *testing.T, open func() driver.Store, db *sql.DB, engine string) {
 	h := b26Host(t, open())
+	t.Run("PromotionPreservesExistingOrdinaryEdgeData", func(t *testing.T) {
+		b26PromotionEdgeCollisions(t, h, db, engine)
+	})
 	canonical := func(raw json.RawMessage) []byte {
 		t.Helper()
 		decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -287,6 +290,131 @@ func b26PublicMoveMetadataPrecision(t *testing.T, open func() driver.Store, db *
 	if !bytes.Equal(canonical(replay), canonical(actualReceipt)) || !reflect.DeepEqual(before, b26CompleteSQL(t, db, engine)) {
 		t.Fatal("promotion replay changed the complete stored result or SQL state")
 	}
+}
+
+// Each failed move must leave both the workflow checkpoint and every ordinary
+// row intact. Correcting the conflicting edge permits retry with the same key.
+func b26PromotionEdgeCollisions(t *testing.T, h *b26HTTP, db *sql.DB, engine string) {
+	item := b26Invoke(t, h, "edge-collision", 2)[0].ID
+	target := h.create(t, "edge-collision-target")
+	outgoing := h.create(t, "edge-collision-outgoing")
+	incoming := h.create(t, "edge-collision-incoming")
+	plain := h.create(t, "edge-collision-plain")
+	params := map[string]any{"item": ref(item), "target": ref(target)}
+	link := func(from, to, kind, key string, payload map[string]any) {
+		t.Helper()
+		request := map[string]any{"from": ref(from), "to": ref(to), "kind": kind}
+		for name, value := range payload {
+			request[name] = value
+		}
+		b26OK(t, h.call(t, "bead.link", request, key))
+	}
+	moved := map[string]any{"properties": map[string]string{"role": "lead"}}
+	link(item, outgoing, "relates-to", "collision-workflow-out", moved)
+	link(target, outgoing, "relates-to", "collision-durable-out", map[string]any{"properties": map[string]string{"role": "owner"}})
+	const method, moveKey = "x.workflow.run.promote", "collision-move"
+	t.Run("outgoing-properties", func(t *testing.T) {
+		b26SQLRefusal(t, h, db, engine, method, params, moveKey, "write_conflict")
+	})
+	link(target, outgoing, "relates-to", "collision-correct-out", moved)
+	wait := map[string]any{"metadata": map[string]any{"gate": "any-children"}}
+	link(incoming, item, "waits-for", "collision-workflow-in", wait)
+	link(incoming, target, "waits-for", "collision-durable-in", map[string]any{"metadata": map[string]any{"gate": "all-children"}})
+	t.Run("incoming-metadata", func(t *testing.T) {
+		b26SQLRefusal(t, h, db, engine, method, params, moveKey, "write_conflict")
+	})
+	link(incoming, target, "waits-for", "collision-correct-in", wait)
+	link(item, plain, "relates-to", "collision-workflow-plain", nil)
+	link(target, plain, "relates-to", "collision-durable-plain", nil)
+
+	readLinks := func(id string) []pipeline.Link {
+		t.Helper()
+		meta, err := h.store.Meta(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := h.store.Read(context.Background(), driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		records, err := reader.Get(context.Background(), []model.Ref{ref(id)})
+		if err != nil || len(records) != 1 {
+			t.Fatalf("read ordinary links for %s: %v, %v", id, records, err)
+		}
+		doc, err := pipeline.DecodeDocument(records[0].Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc.Links
+	}
+	wantOutgoing, wantIncoming := readLinks(target), readLinks(incoming)
+	if len(wantOutgoing) != 2 || len(wantIncoming) != 1 {
+		t.Fatalf("unexpected collision fixture links: outgoing=%+v incoming=%+v", wantOutgoing, wantIncoming)
+	}
+	result := decode[workflowplugin.PromoteResult](t, b26OK(t, h.call(t, method, params, moveKey)))
+	if result.Source.ID != item || result.Target.ID != target || len(result.Relations) != 3 {
+		t.Fatalf("corrected promotion returned %+v", result)
+	}
+	if !reflect.DeepEqual(readLinks(target), wantOutgoing) || !reflect.DeepEqual(readLinks(incoming), wantIncoming) {
+		t.Fatal("promotion altered an identical ordinary edge")
+	}
+	t.Run("canonical-parent-metadata", func(t *testing.T) {
+		parent := h.create(t, "collision-parent")
+		child := decode[model.Commit](t, b26OK(t, h.call(t, "bead.create", map[string]any{
+			"type": "issue", "parent": ref(parent), "fields": map[string]any{"title": "collision-child"},
+		}, "collision-child"))).Results[0].Ref.ID
+		link(child, parent, "parent-child", "collision-parent-metadata", map[string]any{
+			"metadata": map[string]any{"nativeExtensions": map[string]string{"beads.thread_id": `"retained"`}},
+		})
+		item := b26Invoke(t, h, "parentless-promotion", 1)[0].ID
+		params := map[string]any{"item": ref(item), "target": ref(child)}
+		b26SQLRefusal(t, h, db, engine, method, params, "collision-move-parent", "write_conflict")
+	})
+	t.Run("concurrent-incoming-edge", func(t *testing.T) {
+		ctx := context.Background()
+		item := b26Invoke(t, h, "racing-promotion", 1)[0].ID
+		target := h.create(t, "racing-promotion-target")
+		from := h.create(t, "racing-promotion-source")
+		link(from, item, "relates-to", "racing-workflow-edge", moved)
+
+		storeMeta, err := h.store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider, err := workflowplugin.New(pluginhost.NewDurableState(h.store.(driver.PersistentCheckpointStore), h.lease, "workflow", "default"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ontology := service.NewOntology(nil)
+		writer := pipeline.New(h.store, h.lease, pipeline.WithOntology(ontology))
+		var afterConcurrentWrite map[string][]string
+		before := func() {
+			link(from, target, "relates-to", "racing-durable-edge", map[string]any{"properties": map[string]string{"role": "owner"}})
+			afterConcurrentWrite = b26CompleteSQL(t, db, engine)
+		}
+		domain := service.New(h.store, h.lease, b26BeforeMoveWriter{writer, before}, service.WithOntology(ontology),
+			service.WithWorkflow(provider.WithIdentity("workflow", "default", storeMeta.Incarnation)))
+		by := model.PrincipalRef{Kind: "user", ID: "user:b26-public"}
+		meta := model.WriteMeta{Project: project, AgentLabel: "b26-public", IdempotencyKey: key("racing-move")}
+		_, err = domain.WorkflowPromote(ctx, by, workflowplugin.PromoteRequest{Item: ref(item), Target: ref(target)}, meta)
+		b26MixedParentCode(t, err, "precondition_failed")
+		if afterConcurrentWrite == nil || !reflect.DeepEqual(b26CompleteSQL(t, db, engine), afterConcurrentWrite) {
+			t.Fatal("stale promotion changed the concurrent edge or workflow checkpoint")
+		}
+	})
+}
+
+// Interleave the real ordinary commit after the service has assembled the
+// move and before its writer takes the transactional snapshot.
+type b26BeforeMoveWriter struct {
+	*pipeline.Writer
+	before func()
+}
+
+func (w b26BeforeMoveWriter) ApplyWorkflowMove(ctx context.Context, by model.PrincipalRef, cs model.ChangeSet, meta model.WriteMeta, mutation driver.CheckpointMutation, comments map[string][]pipeline.Comment) (model.Commit, error) {
+	w.before()
+	return w.Writer.ApplyWorkflowMove(ctx, by, cs, meta, mutation, comments)
 }
 
 func TestB26PublicMixedParentReadinessSQLite(t *testing.T) {

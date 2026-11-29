@@ -39,6 +39,23 @@ type pending struct {
 	allocatorHash     *driver.HashInput
 }
 
+func markLinkPropertyPaths(setBy map[string]string, kind string, target model.Ref, before, after model.LinkProperties) {
+	mark := func(property string) {
+		setBy[linkPath(kind, target.ID, "")] = "request"
+		setBy[linkPath(kind, target.ID, property)] = "request"
+	}
+	for property, value := range after {
+		if !bytes.Equal(before[property], value) {
+			mark(property)
+		}
+	}
+	for property := range before {
+		if _, exists := after[property]; !exists {
+			mark(property)
+		}
+	}
+}
+
 func (p *pending) body() (json.RawMessage, error) {
 	if p.kind == "memory" {
 		if p.rawMemory != nil {
@@ -96,6 +113,7 @@ type prepared struct {
 	graphPreserved    bool
 	checkpointReads   map[string]uint64
 	readySort         readySortPlan
+	claimOntology     port.Ontology
 	source            *SourcePublication
 	external          map[int]SourceOperation
 }
@@ -546,6 +564,16 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				if op.Kind == model.OpUnlink && found < 0 && conflictingKind != "" {
 					return nil, failure("not_found", "link of the requested kind does not exist")
 				}
+				var properties model.LinkProperties
+				if op.Link.Properties != nil {
+					if op.Kind != model.OpLink {
+						return nil, failure("invalid_params", "properties are only valid on a link")
+					}
+					if err := model.ValidateLinkProperties(op.Link.Properties); err != nil {
+						return nil, failure("invalid_params", err.Error())
+					}
+					properties = op.Link.Properties.Clone()
+				}
 				var metadata *model.LinkMetadata
 				if op.Link.Metadata != nil {
 					if op.Kind != model.OpLink {
@@ -557,16 +585,29 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					}
 					metadata = &value
 				}
+				var previousProperties model.LinkProperties
+				if found >= 0 {
+					previousProperties = current.doc.Links[found].Properties
+				}
 				if op.Kind == model.OpLink {
 					// Plain legacy links retain their existing representation. Only
 					// metadata-bearing canonical parent edges use ParentMetadata.
 					if found < 0 && localParentChild && parentID(current.doc.Parent) == to.ID && (metadata != nil || current.doc.ParentMetadata != nil) {
+						if len(properties) != 0 {
+							return nil, failure("invalid_params", "canonical parent metadata cannot carry link properties")
+						}
 						if metadata != nil {
 							value := metadata.Retaining(current.doc.ParentMetadata)
 							current.doc.ParentMetadata = &value
 						}
 					} else if found < 0 {
-						current.doc.Links = append(current.doc.Links, Link{To: to, Kind: kind, Metadata: metadata, TargetKind: targetKind})
+						current.doc.Links = append(current.doc.Links, Link{To: to, Kind: kind, Properties: properties, Metadata: metadata, TargetKind: targetKind})
+					} else if properties != nil {
+						current.doc.Links[found].Properties = properties.Clone()
+						if metadata != nil {
+							value := metadata.Retaining(current.doc.Links[found].Metadata)
+							current.doc.Links[found].Metadata = &value
+						}
 					} else if metadata != nil {
 						// Omission preserves the stored predicate. An explicit
 						// replacement participates in ordinary final-image CAS,
@@ -606,6 +647,9 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					}
 					current.setBy["parent"] = "request"
 					p.hierarchyEdits = append(p.hierarchyEdits, hierarchyEdit{id: target.ID, parent: parentID(current.doc.Parent)})
+				}
+				if properties != nil || op.Kind == model.OpUnlink {
+					markLinkPropertyPaths(current.setBy, kind, to, previousProperties, properties)
 				}
 				current.setBy["links"] = "request"
 			case model.OpDelete:

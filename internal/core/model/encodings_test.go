@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -154,5 +155,28 @@ func TestNativeInvalidEncodingsFailExplicitly(t *testing.T) {
 		if err := json.Unmarshal(encoded, &decoded); err != nil || decoded.Kind != kind || decoded.Changes[0].Op != OpPatch {
 			t.Fatal("changeset header roundtrip failed", err)
 		}
+	}
+}
+
+func TestVisitJSONObjectBorrowsValuesAndPreservesRepeatedNames(t *testing.T) {
+	const opaque = `{"text":"quoted \"},{[],\": and slash \\","nested":[{},[4]]}`
+	raw := []byte(`{ "opaque": ` + opaque + `, "lin\u006bs":[0,{}],"links": [] }`)
+	if !json.Valid(raw) {
+		t.Fatal("invalid fixture")
+	}
+	want := []struct{ name, raw string }{{"opaque", opaque}, {"links", "[0,{}]"}, {"links", "[]"}}
+	i := 0
+	err := VisitJSONObject(raw, func(name string, value []byte) error {
+		if i >= len(want) || name != want[i].name || string(value) != want[i].raw {
+			t.Fatalf("unexpected member %d: %s %s", i, name, value)
+		}
+		if offset := bytes.LastIndex(raw, value); offset < 0 || &raw[offset] != &value[0] {
+			t.Fatal("object member value did not borrow input bytes")
+		}
+		i++
+		return nil
+	})
+	if err != nil || i != len(want) {
+		t.Fatalf("visited %d members: %v", i, err)
 	}
 }

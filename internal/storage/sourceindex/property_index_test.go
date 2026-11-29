@@ -1,0 +1,148 @@
+package sourceindex
+
+import (
+	"bytes"
+	"encoding/json"
+	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+func TestPropertyIndexKeyUsesCanonicalPredicateBytes(t *testing.T) {
+	index := ontology.EdgePropertyIndex{Name: "scope_home", Property: "home"}
+	link := driver.SourceLink{Kind: "scope", To: model.RefByID("project", model.Natural64(1)), Properties: model.LinkProperties{"home": json.RawMessage("true")}}
+	key, found, err := PropertyIndexKey("scope", index, link)
+	if err != nil || !found {
+		t.Fatalf("property index key: found=%v err=%v", found, err)
+	}
+	want := []byte("scope\x00scope_home\x00properties.home\x00true")
+	if !bytes.Equal(key, want) {
+		t.Fatalf("key=%q want %q", key, want)
+	}
+	link.Properties = nil
+	if key, found, err := PropertyIndexKey("scope", index, link); err != nil || found || key != nil {
+		t.Fatalf("missing predicate: key=%q found=%v err=%v", key, found, err)
+	}
+}
+
+func TestPropertyIndexKeyEvaluatesTypedPredicates(t *testing.T) {
+	index := ontology.EdgePropertyIndex{Name: "scope_home", Key: []string{"source_ref"}, Predicate: map[string]any{"properties.home": true}, Include: []string{"target_ref"}}
+	link := driver.SourceLink{Kind: "scope", To: model.RefByID("project", model.Natural64(1)), Properties: model.LinkProperties{"home": json.RawMessage("true")}}
+	if _, found, err := PropertyIndexKey("scope", index, link); err != nil || !found {
+		t.Fatalf("matching predicate: found=%v err=%v", found, err)
+	}
+	link.Properties["home"] = json.RawMessage("false")
+	if _, found, err := PropertyIndexKey("scope", index, link); err != nil || found {
+		t.Fatalf("nonmatching predicate: found=%v err=%v", found, err)
+	}
+}
+
+func TestOverlayRemovesReplacedPropertyIndexRows(t *testing.T) {
+	index := ontology.EdgePropertyIndex{Name: "scope_home", Property: "home"}
+	link := driver.SourceLink{Kind: "scope", To: model.RefByID("project", model.Natural64(1)), Properties: model.LinkProperties{"home": json.RawMessage("true")}}
+	key, found, err := PropertyIndexKey("scope", index, link)
+	if err != nil || !found {
+		t.Fatal(err)
+	}
+	overlay := Overlay{}
+	overlay.SetPropertyIndexes(map[string][]ontology.EdgePropertyIndex{"scope": {index}})
+	overlay.Replace("source", &Declaration{Links: []driver.SourceLink{link}})
+	if got := overlay.PropertySources("scope", index.Name, string(key)); len(got) != 1 || got[0] != "source" {
+		t.Fatalf("property rows=%v", got)
+	}
+	overlay.Replace("source", nil)
+	if got := overlay.PropertySources("scope", index.Name, string(key)); len(got) != 0 {
+		t.Fatalf("stale property rows=%v", got)
+	}
+}
+
+func TestPropertyIndexKeyRejectsNonCanonicalPredicate(t *testing.T) {
+	index := ontology.EdgePropertyIndex{Name: "scope_home", Property: "home"}
+	link := driver.SourceLink{Kind: "scope", To: model.RefByID("project", model.Natural64(1)), Properties: model.LinkProperties{"home": json.RawMessage(`{"b":2,"a":1}`)}}
+	if _, _, err := PropertyIndexKey("scope", index, link); err == nil {
+		t.Fatal("accepted noncanonical predicate")
+	}
+}
+
+func TestOverlayPropertyIndexUpdatesAndRemovesSources(t *testing.T) {
+	index := ontology.EdgePropertyIndex{Name: "scope_home", Property: "home"}
+	target := model.RefByID("project", model.Natural64(1))
+	link := driver.SourceLink{Kind: "scope", To: target, Properties: model.LinkProperties{"home": json.RawMessage("true")}, Indexes: []ontology.EdgePropertyIndex{index}}
+	key, found, err := PropertyIndexKey(link.Kind, index, link)
+	if err != nil || !found {
+		t.Fatalf("property index key: found=%v err=%v", found, err)
+	}
+	overlay := Overlay{}
+	overlay.Replace("source", &Declaration{Graph: true, Links: []driver.SourceLink{link}})
+	if got := overlay.PropertySources("scope", index.Name, string(key)); len(got) != 1 || got[0] != "source" {
+		t.Fatalf("property sources after insert: %v", got)
+	}
+	overlay.Replace("source", nil)
+	if got := overlay.PropertySources("scope", index.Name, string(key)); len(got) != 0 {
+		t.Fatalf("property sources retained after removal: %v", got)
+	}
+}
+
+func TestOverlayOwnsIndexDefinitionsAcrossReplacement(t *testing.T) {
+	idx := ontology.EdgePropertyIndex{Name: "roles", Key: []string{"source_ref"}, Include: []string{"target_ref"}, Predicate: map[string]any{"properties.role": []any{"lead"}}}
+	link := driver.SourceLink{Kind: "membership", To: model.RefByID("node", model.Natural64(0)), Properties: model.LinkProperties{"role": json.RawMessage(`["lead"]`)}}
+	want, ok, err := PropertyIndexKey(link.Kind, idx, link)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	overlay := Overlay{}
+	overlay.SetPropertyIndexes(map[string][]ontology.EdgePropertyIndex{link.Kind: {idx}})
+	decl := Declaration{Links: []driver.SourceLink{link}}
+	overlay.Replace("source", &decl)
+	idx.Predicate["properties.role"].([]any)[0] = "changed"
+	idx.Key[0], idx.Include[0] = "changed", "changed"
+	link.Properties["role"][2] = 'x'
+	stored := overlay.Declarations["source"].Links[0]
+	if stored.Indexes[0].Key[0] != "source_ref" || stored.Indexes[0].Include[0] != "target_ref" || stored.Indexes[0].Predicate["properties.role"].([]any)[0] != "lead" || string(stored.Properties["role"]) != `["lead"]` {
+		t.Fatalf("staged index aliases caller state: %+v", stored)
+	}
+	overlay.SetPropertyIndexes(nil)
+	other := link.Clone()
+	other.Indexes = []ontology.EdgePropertyIndex{{Name: "new", Property: "role"}}
+	overlay.Replace("other", &Declaration{Links: []driver.SourceLink{other}})
+	overlay.Replace("source", nil)
+	if got := overlay.PropertySources(link.Kind, idx.Name, string(want)); len(got) != 0 {
+		t.Fatalf("replacing the kind's declarations left a stale source: %v", got)
+	}
+}
+
+func TestIndexRejectsAlternateDecimalEncodings(t *testing.T) {
+	idx := ontology.EdgePropertyIndex{Name: "score", Predicate: map[string]any{"properties.score": json.Number("1")}}
+	link := driver.SourceLink{Kind: "ranked", Properties: model.LinkProperties{"score": json.RawMessage("1")}}
+	if _, found, err := PropertyIndexKey(link.Kind, idx, link); !found || err != nil {
+		t.Fatalf("canonical numeric equality: found=%t err=%v", found, err)
+	}
+	for _, raw := range []string{"1.0", "1e0"} {
+		link.Properties["score"] = json.RawMessage(raw)
+		if _, _, err := PropertyIndexKey(link.Kind, idx, link); err == nil {
+			t.Fatalf("alternate encoding %s accepted by index", raw)
+		}
+	}
+}
+
+func TestIndexEqualityPreservesNumbersAcrossCodecAndGoTypes(t *testing.T) {
+	const number = "9007199254740993"
+	link := driver.SourceLink{Kind: "ranked"}
+	if err := json.Unmarshal([]byte(`{"weight":`+number+`}`), &link.Properties); err != nil {
+		t.Fatal(err)
+	}
+	var want []byte
+	for _, n := range []any{int64(9007199254740993), json.Number(number)} {
+		index := ontology.EdgePropertyIndex{Name: "rank", Predicate: map[string]any{"properties.weight": n}}
+		got, found, err := PropertyIndexKey(link.Kind, index, link)
+		if !found || err != nil || (want != nil && !bytes.Equal(want, got)) {
+			t.Fatalf("bad equality key for %T: %q found=%v err=%v", n, got, found, err)
+		}
+		want = got
+	}
+	if !bytes.HasSuffix(want, []byte(number)) {
+		t.Fatalf("index rounded the integer: %q", want)
+	}
+}

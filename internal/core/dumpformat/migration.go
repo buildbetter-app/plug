@@ -250,7 +250,7 @@ func validateMigrationDirectives(directives []OntologyDirective, projects []Proj
 			if d.Target.Type != "issue" || builtInSourceStatus(d.From) {
 				return migrationRefusal("malformed-declaration", d.ID, d.From)
 			}
-			if _, ok := ontology.DefaultDocument().Statuses[d.To]; !ok {
+			if _, ok := ontology.LegacyDefaultDocument().Statuses[d.To]; !ok {
 				return migrationRefusal("unknown-target", d.ID, d.To)
 			}
 		case "map_type":
@@ -303,7 +303,8 @@ func compileImportMigration(manifest Manifest, records map[string][]Record, conf
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	doc := ontology.DefaultDocument()
+	// The v1 strict-union certificate hashes this schema and every alias copied from it.
+	doc := ontology.LegacyDefaultDocument()
 	statusTemplates := map[string]string{}
 	typeNames := map[string]bool{}
 	used := map[string]bool{}

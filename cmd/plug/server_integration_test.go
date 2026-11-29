@@ -35,11 +35,16 @@ type plugServerProcess struct {
 
 func startPlugServer(t *testing.T, dir string, local bool) *plugServerProcess {
 	t.Helper()
+	return startPlugServerBinary(t, dir, local, plugBinary(t))
+}
+
+func startPlugServerBinary(t *testing.T, dir string, local bool, binary string) *plugServerProcess {
+	t.Helper()
 	args := []string{"server"}
 	if local {
 		args = append(args, "--local")
 	}
-	cmd := exec.Command(plugBinary(t), args...)
+	cmd := exec.Command(binary, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "PLUG_SERVER=", "PLUG_TOKEN=")
 	stdout, err := cmd.StdoutPipe()

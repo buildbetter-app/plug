@@ -30,7 +30,7 @@ func decodeRow(body []byte) (pipeline.Document, error) {
 	return pipeline.DecodeDocument(body)
 }
 
-func readRows(ctx context.Context, r driver.Reader) ([]ontologymigration.Row, error) {
+func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, check func(pipeline.Document) error) ([]ontologymigration.Row, error) {
 	rows := []ontologymigration.Row{}
 	var cursor *driver.Cursor
 	for {
@@ -46,18 +46,17 @@ func readRows(ctx context.Context, r driver.Reader) ([]ontologymigration.Row, er
 			if err != nil || record.Kind != "bead" || !record.Ref.IsID() || !record.Ref.Branch.IsZero() || doc.ID != record.Ref.ID {
 				return nil, failure("invalid_params", "unsupported or corrupt stored bead image")
 			}
+			if check != nil {
+				if err := check(doc); err != nil {
+					return nil, err
+				}
+			}
 			status, ok := doc.Fields["status"].(string)
 			if !ok || status == "" {
 				return nil, failure("invalid_params", "stored bead is missing its status")
 			}
-			fields := make(map[string]any, len(doc.Fields))
-			for k, v := range doc.Fields {
-				if k != "status" {
-					fields[k] = v
-				}
-			}
-			template, _ := fields["template"].(bool)
-			rows = append(rows, ontologymigration.Row{Revision: record.Revision, State: ontology.BeadState{ID: doc.ID, Project: doc.Project, Type: doc.Type, Status: status, Template: template, Fields: fields}})
+			effective := compiled.Effective(doc.Project).ForStoredRevision(record.Revision)
+			rows = append(rows, ontologymigration.Row{Revision: record.Revision, State: beadState(doc, effective)})
 		}
 		if page.NextCursor == nil {
 			return rows, nil
@@ -124,26 +123,20 @@ func (r rowSource) loadGraph(ctx context.Context, rows []ontologymigration.Row) 
 }
 
 func (r rowSource) read(ctx context.Context) ([]ontologymigration.Row, error) {
-	rows, err := readRows(ctx, r.r)
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		// A single compiled envelope must really be authoritative for every
-		// project in this complete inventory. A multi-source deployment needs
-		// a future coordinated planner; it cannot silently reuse this source.
-		ref, err := r.s.cfg.Source(row.State.Project)
+	return readRows(ctx, r.r, r.current.compiled, func(doc pipeline.Document) error {
+		// A single protected source must cover every inventoried project.
+		ref, err := r.s.cfg.Source(doc.Project)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !sameRef(ref, r.current.guard.Ref) {
-			return nil, failure("invalid_params", "planning across separate protected ontology sources is unsupported")
+			return failure("invalid_params", "planning across separate protected ontology sources is unsupported")
 		}
-		if err := r.s.authorize(ctx, r.by, model.Ref{ID: row.State.ID}, "bead", row.State.Project); err != nil {
-			return nil, err
+		if err := r.s.authorize(ctx, r.by, model.Ref{ID: doc.ID}, "bead", doc.Project); err != nil {
+			return err
 		}
-	}
-	return rows, nil
+		return pipeline.ValidateDocumentEdges(doc, r.candidate.Effective(doc.Project))
+	})
 }
 
 func (r rowSource) Inventory(ctx context.Context) (ontologymigration.Inventory, error) {

@@ -234,10 +234,39 @@ func configUnionProfile(t *testing.T, data []byte) driver.RestoreImportProfile {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return configUnionRestoreProfile(inspection)
+}
+
+func configUnionRestoreProfile(verification converterroundtrip.ImportInspection) driver.RestoreImportProfile {
 	return driver.RestoreImportProfile{
 		Admission:     driver.RestoreImportAdmission{Mode: "authenticated", Actor: acceptancePrincipal, Authority: "restore-admin", AdmissionDigest: strings.Repeat("a", 64)},
-		SourceStoreID: inspection.SourceStoreID, Method: "offline.restore.import", IdempotencyKey: strings.Repeat("b", 32),
-		ArchiveDigest: inspection.ArchiveSHA256, DerivedDigest: inspection.DerivedSHA256, HistoryMode: driver.RestoreHistoryModeSnapshot,
+		SourceStoreID: verification.SourceStoreID, Method: "offline.restore.import", IdempotencyKey: strings.Repeat("b", 32),
+		ArchiveDigest: verification.ArchiveSHA256, DerivedDigest: verification.DerivedSHA256, HistoryMode: driver.RestoreHistoryModeSnapshot,
+	}
+}
+
+func TestStrictUnionMainRecoveryVerification(t *testing.T) {
+	// This verification was captured by restoring this authored archive on main
+	// (83a8e7c1c). Supply it directly so changes to InspectImport and restore
+	// cannot silently agree on a different image for the same v1 profile.
+	data := configUnionArchive(t, nil)
+	profile := configUnionRestoreProfile(converterroundtrip.ImportInspection{
+		SourceStoreID: "synthetic-store",
+		ArchiveSHA256: "56562d3ea6291910efed684c871fc54257eaa709926c6920f862de15ffe53df7",
+		DerivedSHA256: "cd53229143d443d7a01f365b060d899b47486072ec6146945a9aadc6d55f201a",
+	})
+	s := openStack(t, "memory", nil)
+	if _, err := converterroundtrip.RestoreImportWithLease(s.ctx, bytes.NewReader(data), s.store, s.lease, profile); err != nil {
+		t.Fatal(err)
+	}
+	assertStoredConfigUnion(t, s, data, profile)
+	state := configUnionSnapshotState(t, s, data, profile)
+	rows := state.Derived[driver.DerivedOntology]
+	if len(rows) != 1 || rows[0].Key != "builtin" {
+		t.Fatalf("unexpected strict-union ontology rows: %v", rows)
+	}
+	if got := digest(rows[0].Value); got != "e2799a7abb8d25c0c4fd598ca1a2b516e112e9fe579dfd4ca30aec619691d1dd" {
+		t.Fatalf("restored strict-union ontology digest = %s", got)
 	}
 }
 

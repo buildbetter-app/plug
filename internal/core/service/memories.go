@@ -444,7 +444,7 @@ func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project st
 		return nil, err
 	}
 	defer r.Close()
-	graph, err := scanBeads(ctx, r)
+	graph, err := s.ontology.scanBeads(ctx, r)
 	if err != nil {
 		return nil, err
 	}
