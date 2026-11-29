@@ -102,6 +102,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		candidates[bead.ID] = selected
 		return nil
 	}
+	decode := s.beadReadDecoder(ctx, r, false)
 	var cursor *driver.Cursor
 	for {
 		rows, err := r.Query(ctx, driver.Query{Filter: map[string]any{"kind": "bead"}, Limit: 1000, Cursor: cursor})
@@ -113,7 +114,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 			if row.Kind != "bead" || len(row.Body) == 0 {
 				continue
 			}
-			doc, err := s.ontology.decodeRecord(row)
+			doc, err := decode(row)
 			if err != nil || doc.ID != row.Ref.ID || !row.Ref.Branch.IsZero() {
 				return BeadPage{}, failure("internal_error", "invalid persisted gate query row")
 			}

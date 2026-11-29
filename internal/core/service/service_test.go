@@ -1534,7 +1534,14 @@ func TestClaimNextContinuationRestartsAfterFreshSnapshotRevision(t *testing.T) {
 }
 
 type unboundedQueryReader struct {
-	records []driver.Record
+	driver.Reader
+	observations int
+	records      []driver.Record
+}
+
+func (r *unboundedQueryReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	r.observations += len(keys)
+	return r.Reader.Observe(ctx, keys)
 }
 
 func (r unboundedQueryReader) Query(_ context.Context, q driver.Query) (driver.Page[driver.Record], error) {
@@ -1569,7 +1576,18 @@ func TestScanBeadsTraversesBeyondTheFormerQueueCap(t *testing.T) {
 		}
 		records = append(records, driver.Record{Ref: model.RefByID(id, model.Natural64(0)), Kind: "bead", Body: body})
 	}
-	graph, err := NewOntology(nil).scanBeads(context.Background(), unboundedQueryReader{records: records})
+	ctx := context.Background()
+	f := setup(t)
+	pinned, err := f.svc.reader(ctx, anonymous, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	reader := &unboundedQueryReader{Reader: pinned, records: records}
+	graph, err := NewOntology(nil).scanBeads(ctx, reader, f.svc.identityVerifier)
+	if reader.observations != 1 {
+		t.Fatalf("observed %d marker keys across the paged scan, want 1", reader.observations)
+	}
 	if err != nil || len(graph) != count {
 		t.Fatalf("uncapped graph walk returned %d/%d records: %v", len(graph), count, err)
 	}

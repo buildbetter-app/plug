@@ -7,6 +7,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -47,6 +48,7 @@ type DirectBlockerVerdict struct {
 // DirectBlockerRequest identifies one dependent and the durable ontology
 // source used for each blocker project in the same reader snapshot.
 type DirectBlockerRequest struct {
+	Verifier  *scopemigration.IdentityVerifier
 	Dependent model.Ref
 	Ontology  OntologySourceLocator
 	Limit     int
@@ -60,9 +62,8 @@ const (
 // ReadDirectBlockers evaluates the dependent's direct blocks,
 // conditional-blocks and waits-for links against the caller's pinned reader.
 // Waits-for uses the same child predicate as readiness and close guards.
-// Ontology, blocker and child records use that same snapshot; no service
-// store, live readiness query, writer, receipt or authorization callback is
-// consulted.
+// Ontology, blocker and child records use that same snapshot. A published
+// identity migration additionally requires its independently retained receipt.
 func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlockerRequest) (DirectBlockerVerdict, error) {
 	return readDirectBlockers(ctx, reader, req, nil)
 }
@@ -108,7 +109,7 @@ func readDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 	if len(rows) != 1 || rows[0].Kind != "bead" {
 		return DirectBlockerVerdict{}, failure("not_found", "dependent bead was not found")
 	}
-	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology, sources: NewPinnedOntologies(ctx, reader),
+	evaluation := directBlockerEvaluation{reader: reader, locate: req.Ontology, checkEnvelope: NewEnvelopeCheck(ctx, reader, req.Verifier), sources: NewPinnedOntologies(ctx, reader),
 		compiled: map[string]ontology.Effective{}, known: map[string]bool{}, available: map[string]bool{}}
 	dependent, err := evaluation.decodeRecord(ctx, rows[0])
 	if err != nil {
@@ -246,6 +247,7 @@ func readDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 }
 
 type directBlockerEvaluation struct {
+	checkEnvelope     EnvelopeCheck
 	sources           *PinnedOntologies
 	reader            driver.Reader
 	locate            OntologySourceLocator
@@ -269,7 +271,7 @@ func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record drive
 	if err := ValidateStoredBead(contract, doc, record.Revision); err != nil {
 		return doc, failure("internal_error", "invalid persisted bead")
 	}
-	return doc, nil
+	return doc, e.checkEnvelope(doc.Name, record.Revision)
 }
 
 func (e *directBlockerEvaluation) effective(ctx context.Context, project string) (ontology.Effective, bool, error) {

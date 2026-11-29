@@ -469,9 +469,10 @@ func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req His
 }
 
 func (s *Service) validateHistoryVersionImages(ctx context.Context, reader driver.Reader, record driver.Record, version driver.Version) error {
+	check := NewEnvelopeCheck(ctx, reader, s.identityVerifier)
 	validate := func(body []byte) error {
 		record.Body = body
-		return s.validateHistoricalBead(ctx, reader, reader.Snapshot().Incarnation, record)
+		return s.validateHistoricalBead(ctx, reader, reader.Snapshot().Incarnation, record, check)
 	}
 	if err := validate(version.Body); err != nil || len(version.Patch) == 0 {
 		return err
@@ -616,7 +617,7 @@ func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref mo
 		return nil, nil
 	}
 	if record.Kind == "bead" {
-		if err := s.validateHistoricalBead(ctx, r, r.Snapshot().Incarnation, *record); err != nil {
+		if err := s.validateHistoricalBead(ctx, r, r.Snapshot().Incarnation, *record, NewEnvelopeCheck(ctx, r, s.identityVerifier)); err != nil {
 			return nil, err
 		}
 	}
@@ -631,11 +632,16 @@ func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref mo
 // authorization, preserving its raw public representation. Event materializers
 // supply the same incarnation that certified the image.
 func (s *Service) ValidateHistoricalBead(ctx context.Context, incarnation string, record driver.Record) error {
-	return s.validateHistoricalBead(ctx, nil, incarnation, record)
+	reader, err := s.store.Read(ctx, driver.View{Incarnation: incarnation, At: &record.Revision})
+	if err != nil {
+		return historyGone(err)
+	}
+	defer reader.Close()
+	return s.validateHistoricalBead(ctx, reader, incarnation, record, NewEnvelopeCheck(ctx, reader, s.identityVerifier))
 }
 
-func (s *Service) validateHistoricalBead(ctx context.Context, reader driver.Reader, incarnation string, record driver.Record) error {
-	_, err := decodeBeadWithContract(record, func(project string) (ontology.Effective, error) {
+func (s *Service) validateHistoricalBead(ctx context.Context, reader driver.Reader, incarnation string, record driver.Record, check EnvelopeCheck) error {
+	doc, err := decodeBeadWithContract(record, func(project string) (ontology.Effective, error) {
 		if s.historicalOntology == nil {
 			return s.ontology.effective(project), nil
 		}
@@ -646,16 +652,13 @@ func (s *Service) validateHistoricalBead(ctx context.Context, reader driver.Read
 		if ref.Validate() != nil || !protectedOntologyRef(ref) {
 			return ontology.Effective{}, failure("invalid_params", "invalid historical ontology source reference")
 		}
-		var source *driver.Record
-		if reader != nil {
-			source, err = readOntologyRecord(ctx, reader, ref)
-			if err != nil {
-				return ontology.Effective{}, historyGone(err)
-			}
+		source, err := readOntologyRecord(ctx, reader, ref)
+		if err != nil {
+			return ontology.Effective{}, historyGone(err)
 		}
 		// An unchanged source in the caller's view proves the older contract
 		// even for a retained base whose own revision precedes the history floor.
-		if reader == nil || (source == nil || compareNatural(source.Revision, record.Revision) > 0) && compareNatural(*reader.Snapshot().At, record.Revision) != 0 {
+		if (source == nil || compareNatural(source.Revision, record.Revision) > 0) && compareNatural(*reader.Snapshot().At, record.Revision) != 0 {
 			r, err := s.store.Read(ctx, driver.View{Incarnation: incarnation, At: &record.Revision})
 			if err != nil {
 				return ontology.Effective{}, historyGone(err)
@@ -678,7 +681,10 @@ func (s *Service) validateHistoricalBead(ctx context.Context, reader driver.Read
 		snapshot, err := s.compiledOntology(ctx, reader, source)
 		return snapshot.Effective(project), err
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	return historyGone(check(doc.Name, record.Revision))
 }
 
 func decodeJSONValue(raw []byte) (any, error) {

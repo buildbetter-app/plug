@@ -314,9 +314,21 @@ func retainableReadyGraph(graph map[string]storedBead) bool {
 	return true
 }
 
+// A retained graph was validated at this exact content revision, but the
+// receipt retention floor may have moved since then. Recheck availability
+// before publishing the cached rows.
+func (s *Service) retainedReadyRows(ctx context.Context, r driver.Reader, image *retainedReadyGraph) (map[string]storedBead, error) {
+	if len(image.graph) != 0 {
+		if _, err := s.identityVerifier.Epoch(ctx, r); err != nil {
+			return nil, mapped(err)
+		}
+	}
+	return image.graph, nil
+}
+
 func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver.Reader, rules *readyRules) (map[string]storedBead, error) {
 	if !req.readySourceBinding || req.readyGraph == nil {
-		return rules.ontology.scanBeads(ctx, r)
+		return rules.ontology.scanBeads(ctx, r, s.identityVerifier)
 	}
 	selection := req.readyGraph
 	view := r.Snapshot()
@@ -331,7 +343,7 @@ func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver
 			}
 			return nil, failure("cursor_invalid", "durable ready source changed while collecting candidates; restart paging")
 		}
-		return selection.image.graph, nil
+		return s.retainedReadyRows(ctx, r, selection.image)
 	}
 	cacheable := rules.canRetain(req.Project) && view.Branch.IsZero()
 	if rules.err != nil {
@@ -341,7 +353,7 @@ func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver
 		retained := s.guardedReadyCache.Load()
 		if retained.matches(rules, asOf) {
 			selection.image = retained
-			return retained.graph, nil
+			return s.retainedReadyRows(ctx, r, retained)
 		}
 		if rules.err != nil {
 			return nil, rules.err
@@ -351,7 +363,7 @@ func (s *Service) readReadyGraph(ctx context.Context, req ReadyRequest, r driver
 	if cacheable {
 		scan = rules.ontology.scanGuardedBeads
 	}
-	graph, err := scan(ctx, r)
+	graph, err := scan(ctx, r, s.identityVerifier)
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +562,7 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 	if req.readySourceBinding && rules.canRetain(req.Project) {
 		graph, err = s.readReadyGraph(ctx, req, r, rules)
 	} else {
-		graph, err = rules.ontology.scanBeads(ctx, r)
+		graph, err = rules.ontology.scanBeads(ctx, r, s.identityVerifier)
 	}
 	if rules.err != nil {
 		return readyCombinedSnapshot{}, rules.err

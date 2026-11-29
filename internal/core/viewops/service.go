@@ -16,6 +16,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -50,7 +51,7 @@ func New(store ReadStore, lease driver.ActiveLease, cfg Config) (*Service, error
 		copy := *cfg.ParentProjection
 		cfg.ParentProjection = &copy
 	}
-	return &Service{store: store, lease: lease, cfg: cfg}, nil
+	return &Service{store: store, lease: lease, cfg: cfg, identityVerifier: scopemigration.NewIdentityVerifier(store)}, nil
 }
 
 func failure(code model.ErrorCode, hint string) error {
@@ -160,13 +161,14 @@ type stored struct {
 
 // A request resolves each protected source on the pinned content reader.
 type viewContracts struct {
+	checkEnvelope service.EnvelopeCheck
 	*service.PinnedOntologies
 	source    service.OntologySourceLocator
 	bootstrap *service.Ontology
 }
 
 func (s *Service) contracts(ctx context.Context, reader driver.Reader, featureSource service.OntologySourceLocator) viewContracts {
-	contracts := viewContracts{PinnedOntologies: service.NewPinnedOntologies(ctx, reader), source: s.cfg.OntologySource, bootstrap: s.cfg.BootstrapOntology}
+	contracts := viewContracts{checkEnvelope: service.NewEnvelopeCheck(ctx, reader, s.identityVerifier), PinnedOntologies: service.NewPinnedOntologies(ctx, reader), source: s.cfg.OntologySource, bootstrap: s.cfg.BootstrapOntology}
 	if contracts.source == nil {
 		contracts.source = featureSource
 		contracts.bootstrap = nil
@@ -202,7 +204,7 @@ func (v viewContracts) validate(row stored) error {
 	if err := service.ValidateStoredBead(effective, row.doc, row.record.Revision); err != nil {
 		return failure("internal_error", "invalid persisted bead document")
 	}
-	return nil
+	return v.checkEnvelope(row.doc.Name, row.record.Revision)
 }
 
 func scan(ctx context.Context, r driver.Reader) ([]stored, error) {
@@ -243,14 +245,19 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))
 	decoder.UseNumber()
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&doc); err != nil || doc.ID == "" || doc.Type == "" || doc.Fields == nil {
+	err := decoder.Decode(&doc)
+	if err != nil && doc.Name != "" && strings.HasPrefix(err.Error(), "json: unknown field ") {
+		// Migrated nodes may retain opaque outer extension members.
+		return pipeline.DecodeDocument(raw)
+	}
+	if err != nil || doc.ID == "" || doc.Type == "" || doc.Fields == nil {
 		return pipeline.Document{}, fmt.Errorf("unsupported bead document shape")
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return pipeline.Document{}, fmt.Errorf("bead document has trailing data")
 	}
-	if err := model.ValidateBeadRelationMembers(raw); err != nil {
+	if err := doc.ReadNodeCore(raw); err != nil {
 		return pipeline.Document{}, fmt.Errorf("invalid stored bead relation")
 	}
 	parent, err := pipeline.HierarchyParent(doc)

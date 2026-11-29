@@ -486,7 +486,7 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 				return err
 			}
 			if !complete {
-				graph, err = o.scanBeads(ctx, reader)
+				graph, err = o.scanBeads(ctx, reader, nil)
 				if err != nil {
 					return err
 				}

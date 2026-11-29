@@ -77,11 +77,17 @@ type IdentityReader interface {
 	Observe(context.Context, []driver.LockKey) ([]driver.LockState, error)
 }
 
+// IdentityStore supplies only the retained history needed to authenticate the marker.
+type IdentityStore interface {
+	Meta(context.Context) (driver.Meta, error)
+	Read(context.Context, driver.View) (driver.Reader, error)
+}
+
 // IdentityVerifier caches the cold verification of the immutable spelling inventory
 // at R. Every call still observes the marker (including absence) in its own
 // pinned reader and checks receipt retention before reusing a proof.
 type IdentityVerifier struct {
-	store driver.Store
+	store IdentityStore
 	proof atomic.Pointer[identityProof]
 }
 
@@ -90,7 +96,7 @@ type identityProof struct {
 	seal         Commitment
 }
 
-func NewIdentityVerifier(store driver.Store) *IdentityVerifier {
+func NewIdentityVerifier(store IdentityStore) *IdentityVerifier {
 	return &IdentityVerifier{store: store}
 }
 
@@ -110,7 +116,6 @@ func IdentityEpoch(ctx context.Context, store driver.Store, reader IdentityReade
 }
 
 func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityReader) (*Commitment, error) {
-	store := verifier.store
 	v := reader.Snapshot()
 	if v.At == nil || !v.Branch.IsZero() {
 		return nil, fmt.Errorf("pinned branch-zero view required")
@@ -131,6 +136,10 @@ func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityRead
 		}
 		return nil, nil
 	}
+	if verifier == nil || verifier.store == nil {
+		return nil, fmt.Errorf("%w: authenticating a published migration requires its retained history", driver.ErrUnsupported)
+	}
+	store := verifier.store
 	marker, err := getRecord(ctx, reader, MarkerID, "migration")
 	if err != nil {
 		return nil, err
@@ -180,7 +189,7 @@ func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityRead
 
 // verifyEpoch checks the immutable changeset before trusting any marker
 // values. Verifying epoch admission does not require scanning membership rows.
-func verifyEpoch(ctx context.Context, store driver.Store, v driver.View, marker driver.Record) (Commitment, error) {
+func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker driver.Record) (Commitment, error) {
 	var seal Commitment
 	if err := strict(marker.Body, &seal); err != nil {
 		return Commitment{}, err

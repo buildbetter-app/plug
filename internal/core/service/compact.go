@@ -288,7 +288,7 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		return compactionCandidate{}, err
 	}
 	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r)
+	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
 	if err != nil {
 		return compactionCandidate{}, err
 	}
@@ -421,7 +421,7 @@ func (s *Service) compactionRecordAt(ctx context.Context, by model.PrincipalRef,
 	if record == nil || record.Kind != "bead" {
 		return storedBead{}, failure("not_found", "compaction version was not found")
 	}
-	doc, err := s.ontology.decodeRecord(*record)
+	doc, err := s.beadReadDecoder(ctx, r, true)(*record)
 	if err != nil || doc.ID != ref.ID {
 		return storedBead{}, failure("internal_error", "invalid compaction history record")
 	}

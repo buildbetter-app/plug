@@ -910,7 +910,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	var directBlockers viewops.DirectBlockerSource
 	if config.DirectBlockerOntology != nil {
-		directBlockers = viewops.PinnedDirectBlockers(config.DirectBlockerOntology)
+		directBlockers = viewops.PinnedDirectBlockers(config.DirectBlockerOntology, r.Store)
 	}
 	var bootstrapOntology *service.Ontology
 	if config.NativeImportOntology && meta.Head.IsZero() {

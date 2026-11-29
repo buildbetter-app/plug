@@ -20,14 +20,27 @@ type readSet struct {
 }
 
 type snapshotReader struct {
-	reader          driver.Reader
-	reads           *readSet
-	mu              sync.Mutex
-	points, queries int
-	bounded         bool
+	creationRevision func() (model.Revision, error)
+	reader           driver.Reader
+	reads            *readSet
+	mu               sync.Mutex
+	points, queries  int
+	bounded          bool
 }
 
 var _ port.SnapshotReader = (*snapshotReader)(nil)
+
+// TrackedCreationRevision exposes the authenticated format boundary of an
+// ordinary Writer attempt to its ontology guards, without giving a callback
+// the underlying store. Detached snapshots have no such proof.
+func TrackedCreationRevision(reader port.SnapshotReader) (model.Revision, bool, error) {
+	r, ok := reader.(*snapshotReader)
+	if !ok || r.creationRevision == nil {
+		return "", false, nil
+	}
+	rev, err := r.creationRevision()
+	return rev, true, err
+}
 
 func (r *snapshotReader) Snapshot() driver.View { return r.reader.Snapshot() }
 func (r *snapshotReader) child() *snapshotReader {

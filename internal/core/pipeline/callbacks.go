@@ -120,6 +120,14 @@ func WithClaimOntology(ctx context.Context, bind func(context.Context, port.Snap
 }
 
 func (w *Writer) pre(ctx context.Context, p *prepared) error {
+	if w.cfg.creationRevision != nil {
+		p.snapshot.creationRevision = sync.OnceValues(func() (model.Revision, error) {
+			if w.cfg.identityEpoch != nil && p.cachedIdentityEpoch != nil && !*p.cachedIdentityEpoch {
+				return "", nil
+			}
+			return w.cfg.creationRevision(ctx, p.snapshot)
+		})
+	}
 	var sourceBodies map[string][]byte
 	if len(p.external) != 0 {
 		var err error

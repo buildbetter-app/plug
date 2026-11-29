@@ -3,6 +3,7 @@ package scoperehearsal
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
@@ -683,5 +684,117 @@ func TestNativeDumpAtCutoverBindsReceiptAndCurrentSlug(t *testing.T) {
 	data, _, err := restore.Dump(ctx, identityDumpFault{store, "cutover receipt"}, "full")
 	if err == nil || data != nil {
 		t.Fatalf("dump at R accepted wrong exported receipt: %v", err)
+	}
+}
+
+func TestGetAndGraphReadsEnforceStoredEnvelopeEpoch(t *testing.T) {
+	ctx := context.Background()
+	ref := model.Ref{ID: "task-1"}
+	ontologyRef := model.Ref{ID: "ontology/test"}
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	legacy := testJSON(t, pipeline.Document{ID: ref.ID, Type: "issue", Project: "Current", Fields: map[string]any{"title": ref.ID, "status": "todo"}})
+	for _, migrated := range []bool{false, true} {
+		name := "named_before_migration"
+		if migrated {
+			name = "legacy_at_migration"
+		}
+		t.Run(name, func(t *testing.T) {
+			var revision model.Revision
+			path := filepath.Join(t.TempDir(), "unmarked.sqlite")
+			if migrated {
+				var receipt report
+				path, receipt, _ = migratedShadow(t, 1)
+				revision = model.Natural64(receipt.Commitment.Revision)
+			}
+			store := openSQLite(t, path)
+			defer store.Close()
+			lease, err := store.Lease(ctx, "read-envelope", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			if !migrated {
+				entry, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+					{Ref: ontologyRef, Kind: "ontology", Op: model.OpCreate, Body: testJSON(t, ontology.Source{Base: ontology.DefaultDocument()})},
+					{Ref: ref, Kind: "bead", Op: model.OpCreate, Graph: &conformance.FixtureGraphSource{}, Body: legacy},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				revision = entry.Revision
+			}
+			svc := func() *service.Service {
+				return service.New(store, lease, pipeline.New(store, lease), service.WithHistoricalOntology(service.StaticOntologySource(ontologyRef)))
+			}
+			check := func(t *testing.T, valid bool) {
+				t.Helper()
+				s := svc()
+				// Use a different project so a read cannot fail on missing legacy
+				// ordering inputs. The graph must still authenticate all its rows.
+				req := service.ReadyRequest{Project: "Other"}
+				for _, read := range []struct {
+					name string
+					run  func() error
+				}{
+					{"get", func() error { _, err := s.Get(ctx, by, service.GetRequest{ID: ref}); return err }},
+					{"ready", func() error { _, err := s.Ready(ctx, by, req); return err }},
+					{"guarded_ready", func() error { _, err := s.ReadyWithFilter(ctx, by, req, nil); return err }},
+					{"blocked", func() error { _, err := s.Blocked(ctx, by, req); return err }},
+					{"gate_list", func() error { _, err := s.GateList(ctx, by, service.GateListRequest{Project: req.Project}); return err }},
+				} {
+					t.Run(read.name, func(t *testing.T) {
+						err := read.run()
+						if valid {
+							if err != nil {
+								t.Fatal(err)
+							}
+							return
+						}
+						var rpc *model.Error
+						if !errors.As(err, &rpc) || rpc.Data.Code != "internal_error" {
+							t.Fatalf("accepted the wrong stored envelope or returned the wrong error: %v", err)
+						}
+					})
+				}
+			}
+			t.Run("valid_image", func(t *testing.T) { check(t, true) })
+
+			// Corrupt only the disposable current post-image. Keep its identity,
+			// record revision, migration receipt, index certificates and history.
+			// Otherwise a damaged prerequisite could mask a missing envelope check.
+			wrong := legacy
+			if !migrated {
+				wrong = testJSON(t, pipeline.Document{ID: ref.ID, Type: "issue", Name: ref.ID, Status: "todo", Revision: revision, Fields: map[string]any{}})
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			key, err := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &ref})
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := driver.Record{Ref: ref, Kind: "bead", Revision: revision, Body: wrong}
+			res, err := db.ExecContext(ctx, "UPDATE records SET data=? WHERE key=?", testJSON(t, row), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := res.RowsAffected(); err != nil || changed != 1 {
+				t.Fatalf("changed %d fixture records: %v", changed, err)
+			}
+			t.Run("wrong_image", func(t *testing.T) { check(t, false) })
+			if migrated {
+				r, err := revision.Uint64()
+				if err != nil {
+					t.Fatal(err)
+				}
+				prior := &service.AsOf{Revision: model.Natural64(r - 1)}
+				got, err := svc().Get(ctx, by, service.GetRequest{ID: ref, AsOf: prior})
+				if err != nil || got.Bead.ID != ref.ID || got.Bead.Project != "Current" || got.Bead.Name != "" {
+					t.Fatalf("legacy historical read at R-1: %+v, %v", got.Bead, err)
+				}
+			}
+		})
 	}
 }
