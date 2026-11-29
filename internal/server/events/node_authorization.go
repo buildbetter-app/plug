@@ -44,7 +44,8 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 	}
 	owner, bead := strings.CutPrefix(event.Resource, "bead/")
 	edge := core.IsStandaloneEdge(event)
-	if !bead && !edge && (a.Restricted == nil || a.Restricted()) {
+	restrictedCaller := by.Kind == "agent" || by.Sponsor != nil || len(by.Caveats) != 0
+	if !bead && !edge && (restrictedCaller || a.Restricted == nil || a.Restricted()) {
 		return core.Visibility{}, nil
 	}
 	current, err := a.openCurrent(ctx)
@@ -78,6 +79,30 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 		return visible, nil
 	}
 	readRef := func(ref model.Ref) (bool, error) { return read(ref.ID) }
+	if edge {
+		// The relation's properties, provenance and changed paths are one
+		// disclosure. The reader also requires the full event-policy images.
+		if visible.Redacted || visible.Before == nil && visible.After == nil {
+			return core.Visibility{}, nil
+		}
+		for _, image := range []map[string]any{visible.Before, visible.After} {
+			if image == nil {
+				continue
+			}
+			for _, end := range []string{"source", "target"} {
+				if allowed, err := read(endpointID(image[end])); err != nil || !allowed {
+					return core.Visibility{}, err
+				}
+			}
+		}
+	}
+	// The earlier per-resource checks can observe different revisions. All
+	// notice pins must also be readable together on this delivery's reader.
+	for _, id := range noticeIDs {
+		if allowed, err := read(id); err != nil || !allowed {
+			return core.Visibility{}, err
+		}
+	}
 	// ProjectEvent applies these decisions to the original committed actor.
 	// A policy may edit its detached event or return its own narrower set.
 	// Neither can add an ID or re-expose one removed at enqueue.
@@ -97,29 +122,7 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 	}
 	visible.ActorRefs = actorRefs
 	if edge {
-		// The relation's properties, provenance and changed paths are one
-		// disclosure. The reader also requires the full event-policy images.
-		if visible.Redacted || visible.Before == nil && visible.After == nil {
-			return core.Visibility{}, nil
-		}
-		for _, image := range []map[string]any{visible.Before, visible.After} {
-			if image == nil {
-				continue
-			}
-			for _, end := range []string{"source", "target"} {
-				if allowed, err := read(endpointID(image[end])); err != nil || !allowed {
-					return core.Visibility{}, err
-				}
-			}
-		}
 		return visible, nil
-	}
-	// The earlier per-resource checks can observe different revisions. All
-	// notice pins must also be readable together on this delivery's reader.
-	for _, id := range noticeIDs {
-		if allowed, err := read(id); err != nil || !allowed {
-			return core.Visibility{}, err
-		}
 	}
 	kind, _, _ := strings.Cut(event.Resource, "/")
 	for _, side := range []*map[string]any{&visible.Before, &visible.After} {

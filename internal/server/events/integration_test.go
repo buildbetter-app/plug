@@ -532,6 +532,15 @@ func TestStorageReadersCloseOnSuccessAndFailure(t *testing.T) {
 	}
 }
 
+type narrowEventActor struct{ core.AllowAll }
+
+func (p narrowEventActor) Read(ctx context.Context, by model.PrincipalRef, event model.DurableEvent) (core.Visibility, error) {
+	visible, err := p.AllowAll.Read(ctx, by, event)
+	visible.ActorRefs = map[string]bool{"revoked": true, "injected": true}
+	event.Principal.Caveats["refs"] = []model.Ref{auditRef("injected")}
+	return visible, err
+}
+
 func TestMarkedEventActorRefsAtListAndDelivery(t *testing.T) {
 	f := newFixture(t)
 	actor := model.PrincipalRef{Kind: "agent", ID: "writer", Caveats: map[string]any{
@@ -547,7 +556,7 @@ func TestMarkedEventActorRefsAtListAndDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, op := range []model.OpKind{model.OpCreate, model.OpPatch} {
-		_, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{Principal: actor}, []conformance.FixtureChange{
+		_, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{Principal: actor, Chain: []string{}}, []conformance.FixtureChange{
 			{Ref: auditRef("owner"), Kind: "bead", Op: op, Body: body, ChangedPaths: []string{"/comments"}},
 		})
 		if err != nil {
@@ -591,6 +600,13 @@ func TestMarkedEventActorRefsAtListAndDelivery(t *testing.T) {
 			strings.Count(string(raw), `"scopes":[]`) != 7 || strings.Count(string(raw), `"actions":["read"]`) != 7 {
 			t.Fatalf("unexpected actor projection: %s %v", raw, err)
 		}
+	}
+	point.Policy = narrowEventActor{}
+	f.reader.Authorization = point
+	narrow := list()
+	actorBytes, err := json.Marshal(narrow.Principal)
+	if err != nil || strings.Contains(string(actorBytes), "revoked") || strings.Contains(string(actorBytes), "visible") || strings.Contains(string(actorBytes), "injected") {
+		t.Fatalf("independent actor restriction changed the committed identity or restored a denied reference: %s %v", actorBytes, err)
 	}
 	f.reader.Authorization = core.AllowAll{}
 	full := list()

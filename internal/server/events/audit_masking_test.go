@@ -540,6 +540,10 @@ func TestMarkedRestrictedEventReaderSuppressesUnprojectableRecords(t *testing.T)
 		if err != nil || !allowed.Readable || !reflect.DeepEqual(allowed.After, event.After) {
 			t.Fatalf("whole-ledger event: %+v %v", allowed, err)
 		}
+		scoped, err := point.Read(f.ctx, model.PrincipalRef{Kind: "agent", ID: "limited"}, event)
+		if err != nil || scoped.Readable || scoped.PreviouslyVisible || scoped.After != nil {
+			t.Fatalf("scoped caller received protected event: %+v %v", scoped, err)
+		}
 		restricted = true
 		denied, err := point.Read(f.ctx, request().Principal, event)
 		if err != nil || denied.Readable || denied.PreviouslyVisible || denied.After != nil || denied.Before != nil {
