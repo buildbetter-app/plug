@@ -20,6 +20,8 @@ import (
 )
 
 type Service struct {
+	nodeAuthority                string
+	nodeReadAccess               NodeReadAccess
 	store                        driver.Store
 	lease                        driver.ActiveLease
 	writer                       model.Writer

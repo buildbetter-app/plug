@@ -6,6 +6,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -124,4 +125,41 @@ func (s *GuardedService) currentAsOf(ctx context.Context, asOf *service.AsOf) (d
 		return nil, nil, func() {}, err
 	}
 	return reader, reader, func() { _ = reader.Close() }, nil
+}
+
+// authorizeNodeReference checks the same immutable target used by bead.get.
+// A historical spelling and a retired slug are both disclosed under current
+// authority. The binding is checked after the decision, as in history.get.
+func (c *Checker) authorizeNodeReference(ctx context.Context, by model.PrincipalRef, r driver.Reader, ref model.Ref) error {
+	binding, err := c.ReadAuthorityBinding(ctx, by, r)
+	if err != nil {
+		return err
+	}
+	allowed, err := c.readDecision(ctx, r, by, "bead.get", ref)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return notFound()
+	}
+	return c.ValidateReadAuthorityBinding(ctx, by, binding)
+}
+
+func (s *GuardedService) NodeReferencesEnabled(ctx context.Context) (bool, error) {
+	if delegate, ok := s.delegate.(rpc.NodeReferenceService); ok {
+		return delegate.NodeReferencesEnabled(ctx)
+	}
+	return false, nil
+}
+func (s *GuardedService) ResolveNodeReference(ctx context.Context, by model.PrincipalRef, ref model.NodeRef, at *service.AsOf) (model.Ref, error) {
+	if delegate, ok := s.delegate.(rpc.NodeReferenceService); ok {
+		return delegate.ResolveNodeReference(ctx, by, ref, at)
+	}
+	return model.Ref{}, notFound()
+}
+func (s *GuardedService) ResolveScalarNodeReference(ctx context.Context, by model.PrincipalRef, name string, at *service.AsOf) (model.Ref, error) {
+	if delegate, ok := s.delegate.(rpc.NodeReferenceService); ok {
+		return delegate.ResolveScalarNodeReference(ctx, by, name, at)
+	}
+	return model.Ref{}, notFound()
 }

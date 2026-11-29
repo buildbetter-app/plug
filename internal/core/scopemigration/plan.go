@@ -193,7 +193,7 @@ func (b *builder) addTarget(name string, target Target) error {
 		return err
 	}
 	if target.Slug != "" {
-		if !slugPattern.MatchString(target.Slug) {
+		if model.ValidateSlug(target.Slug) != nil {
 			return fmt.Errorf("invalid target slug %q", target.Slug)
 		}
 		if err := b.reserve(target.Slug); err != nil {

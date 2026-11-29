@@ -1,0 +1,134 @@
+package service
+
+import (
+	"context"
+	"errors"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+// NodeReadAccess authorizes disclosure of an immutable ID under current policy,
+// even when the spelling was resolved at a historical revision. The snapshot is
+// current, never the caller's historical content reader.
+type NodeReadAccess func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error
+
+func WithNodeReferenceAccess(authority string, access NodeReadAccess) Option {
+	return func(s *Service) {
+		s.nodeAuthority = authority
+		s.nodeReadAccess = access
+	}
+}
+
+func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
+	reader, err := ReadAsOf(ctx, s.store, nil)
+	if err != nil {
+		return false, err
+	}
+	defer reader.Close()
+	epoch, err := scopemigration.IdentityEpoch(ctx, s.store, reader)
+	return epoch != nil, err
+}
+
+func (s *Service) ResolveNodeReference(ctx context.Context, by model.PrincipalRef, ref model.NodeRef, asOf *AsOf) (model.Ref, error) {
+	if err := ref.Validate(); err != nil {
+		return model.Ref{}, failure("invalid_params", err.Error())
+	}
+	kind := driver.NameID
+	if ref.Slug != nil {
+		kind = driver.NameSlug
+	}
+	return s.resolveNode(ctx, by, ref.Value(), kind, asOf)
+}
+
+func (s *Service) ResolveScalarNodeReference(ctx context.Context, by model.PrincipalRef, name string, asOf *AsOf) (model.Ref, error) {
+	if name == "" {
+		return model.Ref{}, failure("invalid_params", "a node ID or slug is required")
+	}
+	// There is one permanent registry for both kinds. A scalar may use either
+	// claim; the registry refuses collisions before either spelling is published.
+	return s.resolveNode(ctx, by, name, driver.NameFree, asOf)
+}
+
+func (s *Service) resolveNode(ctx context.Context, by model.PrincipalRef, name string, want driver.NameKind, asOf *AsOf) (model.Ref, error) {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return model.Ref{}, err
+	}
+	defer current.Close()
+	epoch, err := scopemigration.IdentityEpoch(ctx, s.store, current)
+	if err != nil {
+		return model.Ref{}, err
+	}
+	if epoch == nil {
+		return model.Ref{}, failure(model.CodeUnsupported, "node references require a published projects-as-nodes migration")
+	}
+	content := current
+	if asOf != nil {
+		content, err = s.reader(ctx, by, asOf)
+		if err != nil {
+			return model.Ref{}, err
+		}
+		defer content.Close()
+		if content.Snapshot().Incarnation != current.Snapshot().Incarnation {
+			return model.Ref{}, failure("incarnation_changed", "node reference readers belong to different incarnations")
+		}
+	}
+	return s.lookupNode(ctx, by, current, content, name, want, asOf != nil)
+}
+
+func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current, content driver.Reader, name string, want driver.NameKind, historical bool) (model.Ref, error) {
+	names, ok := content.(driver.NameRegistryReader)
+	if !ok {
+		return model.Ref{}, failure(model.CodeUnsupported, "node registry is unavailable")
+	}
+	claim, err := names.NameReservation(ctx, name)
+	if err != nil {
+		return model.Ref{}, mapped(err)
+	}
+	missing := failure("not_found", "node was not found")
+	if claim.Kind == driver.NameFree || (want != driver.NameFree && claim.Kind != want) {
+		return model.Ref{}, missing
+	}
+	ref := model.RefByID(claim.ID, model.Natural64(0))
+	if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+		return model.Ref{}, err
+	}
+	if !claim.Retired.IsZero() {
+		if historical {
+			return model.Ref{}, missing
+		}
+		uri := model.PlugURI{Authority: s.nodeAuthority, Ref: ref.ID}
+		if err := uri.Validate(); err != nil {
+			return model.Ref{}, failure("internal_error", "cannot form a canonical URI for the retired slug")
+		}
+		return model.Ref{}, &model.Error{Data: model.ErrorData{Code: "slug_retired", Hint: "slug is retired", Details: map[string]any{"id": ref.ID, "canonicalURI": uri.String()}}}
+	}
+	records, err := content.Get(ctx, []model.Ref{ref})
+	if err != nil {
+		return model.Ref{}, mapped(err)
+	}
+	if len(records) != 1 || records[0].Kind != "bead" || !sameResolvedRef(records[0].Ref, ref) {
+		return model.Ref{}, missing
+	}
+	return ref, nil
+}
+
+func (s *Service) authorizeNodeReference(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+	if s.nodeReadAccess != nil {
+		err := s.nodeReadAccess(ctx, by, current, ref)
+		var denied *model.Error
+		if errors.As(err, &denied) && (denied.Data.Code == "forbidden" || denied.Data.Code == "not_found") {
+			return failure("not_found", "node was not found")
+		}
+		return err
+	}
+	if s.authorizationInstalled != nil && s.authorizationInstalled() {
+		return failure("authz_unavailable", "current node read authorization is unavailable")
+	}
+	if by.Kind == "agent" || by.Sponsor != nil || len(by.Caveats) != 0 {
+		return failure("authz_not_installed", "scoped principals require an authorization plugin")
+	}
+	return nil
+}

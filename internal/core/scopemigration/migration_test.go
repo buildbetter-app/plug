@@ -401,6 +401,30 @@ func TestReopenedReaderUsesPublishedMembershipAfterMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer atR.Close()
+	t.Run("IdentityEpochUsesIndependentReceipt", func(t *testing.T) {
+		for _, marked := range []bool{false, true} {
+			// Reopen the historical view; the provider inventory at seven is closed.
+			v := atR.Snapshot()
+			if !marked {
+				n := model.Natural64(7)
+				v.At = &n
+			}
+			rd, err := store.Read(ctx, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := IdentityEpoch(ctx, store, rd)
+			rd.Close()
+			if err != nil || (e != nil) != marked || e != nil && e.PlanDigest != plan.PlanDigest {
+				t.Fatalf("identity epoch at %s: %#v %v", v.At, e, err)
+			}
+		}
+		forged := plan.Commitment
+		forged.ConfigDigest = bytesHash([]byte("different allocator input"))
+		if _, err := IdentityEpoch(ctx, store, markerReader{Reader: atR, body: raw(t, forged)}); err == nil {
+			t.Fatal("accepted a marker without the matching changeset")
+		}
+	})
 	for _, floor := range []model.Revision{r8, r9} {
 		short := raisedFloor{Store: store, floor: floor}
 		_, _, err := ReadOverlayBindings(ctx, short, atR, snap)

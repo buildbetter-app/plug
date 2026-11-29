@@ -95,6 +95,8 @@ type Config struct {
 	Namespace      authz.Namespace
 	Caller         CallerSource
 	DefaultProject string
+	Authority      string
+	PrefixResolver pipeline.PrefixResolver
 	HTTP           httpjson.Config
 	// Ontology selects a trusted installed catalog for both the Writer and
 	// guarded reads. Nil uses the built-in catalog.
@@ -164,6 +166,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	}
 	ns, chain := checker.chain.Namespace, checker.chain
 	options := []pipeline.Option{pipeline.WithOntology(ontology), pipeline.WithAuthorizer(checker), pipeline.WithEventContext(checker), pipeline.WithClock(now)}
+	options = append(options, service.NodeIdentityOptions(config.Store, config.PrefixResolver)...)
 	if config.Audit != nil {
 		options = append(options, pipeline.WithOntologyAudit(config.Audit))
 	}
@@ -175,6 +178,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 		service.WithOntology(ontology),
 		service.WithClock(now),
 		service.WithAuthorizationInstalled(func() bool { return true }),
+		service.WithNodeReferenceAccess(config.Authority, checker.authorizeNodeReference),
 	}
 	if config.Workflow != nil {
 		serviceOptions = append(serviceOptions, service.WithWorkflow(config.Workflow))

@@ -68,10 +68,20 @@ const (
 	Permission       GuardKind = "permission"
 )
 
+// Allocator declares the one store-wide policy. The host supplies the implementation
+// of a trusted prefix resolver; an ontology cannot install executable code.
+type Allocator struct {
+	DefaultPrefix  *string `json:"default_prefix"`
+	IDShape        string  `json:"id_shape"`
+	IDMinLength    int     `json:"id_min_length"`
+	PrefixResolver string  `json:"prefix_resolver"`
+}
+
 // Document definitions are replaced whole by key, never recursively merged.
 // Fixed v1 templates, priorities, dependencies and role policy are intentionally
 // absent: Decode refuses attempts to configure those kernel-owned definitions.
 type Document struct {
+	Allocator *Allocator          `json:"allocator,omitempty"`
 	Statuses  map[string]Status   `json:"statuses,omitempty"`
 	Workflows map[string]Workflow `json:"workflows,omitempty"`
 	Types     map[string]Type     `json:"types,omitempty"`
@@ -421,6 +431,9 @@ func (s Snapshot) atRevision(observed model.Revision, marker *model.Revision, re
 
 func unmarkedSourceProblems(doc Document, path string) []Problem {
 	var problems []Problem
+	if doc.Allocator != nil {
+		problems = append(problems, Problem{Code: "invalid_params", Path: path + ".allocator", Message: "declaring an allocator requires a published migration revision"})
+	}
 	if HasDeclaredBehavior(doc) {
 		problems = append(problems, Problem{Code: "invalid_params", Path: path, Message: "declared ordering and field comparisons require a published migration revision"})
 	}

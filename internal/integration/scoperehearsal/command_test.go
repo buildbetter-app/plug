@@ -477,3 +477,100 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 		t.Fatalf("index after alternate scope: %+v, more=%t, %v", matches, more, err)
 	}
 }
+
+func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
+	ctx := context.Background()
+	path, report, _ := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "identity-check", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	ref := model.RefByID("ontology/test", "0")
+	r, err := service.ReadAsOf(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.Get(ctx, []model.Ref{ref})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("protected source: %v", err)
+	}
+	source, err := ontology.DecodeSource(rows[0].Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, problems := service.CompileStoredOntology(ctx, r, rows[0], source)
+	r.Close()
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtime := service.NewOntology(nil)
+	runtime.Refresh(snap)
+	opts := service.NodeIdentityOptions(store, nil)
+	writer := pipeline.New(store, lease, append(opts, pipeline.WithOntology(runtime))...)
+	authorized := true
+	access := func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, _ model.Ref) error {
+		if !authorized {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		return nil
+	}
+	svc := service.New(store, lease, writer, service.WithOntology(runtime), service.WithNodeReferenceAccess("plug.example.com", access))
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	if active, err := svc.NodeReferencesEnabled(ctx); err != nil || !active {
+		t.Fatalf("verified epoch %d: %t %v", report.Commitment.Revision, active, err)
+	}
+	meta := model.WriteMeta{Project: "ignored", IdempotencyKey: strings.Repeat("a", 32)}
+	create := service.CreateRequest{Type: "team", Name: "Studio", Slug: json.RawMessage(`"studio"`), Fields: map[string]any{}}
+	minted, err := svc.Create(ctx, by, create, meta)
+	if err != nil || len(minted.Results) != 1 || minted.Results[0].Ref.ID != "0000000001" {
+		t.Fatalf("create: %+v %v", minted, err)
+	}
+	id := minted.Results[0].Ref
+	first := &service.AsOf{Revision: minted.Revision}
+	current := func(name string) (model.Ref, error) { return svc.ResolveScalarNodeReference(ctx, by, name, nil) }
+	got, err := current("studio")
+	if err != nil || got.ID != id.ID {
+		t.Fatalf("initial slug: %v %v", got, err)
+	}
+	expectCode := func(err error, want string) *model.Error {
+		t.Helper()
+		var cause *model.Error
+		if !errors.As(err, &cause) || string(cause.Data.Code) != want {
+			t.Fatalf("expected %s, got %v", want, err)
+		}
+		return cause
+	}
+	meta.IdempotencyKey = strings.Repeat("b", 32)
+	_, err = svc.Update(ctx, by, service.UpdateRequest{ID: id, Slug: json.RawMessage(`"studio-north"`)}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = current("studio")
+	retired := expectCode(err, "slug_retired")
+	if retired.Data.Details["canonicalURI"] != "plug://plug.example.com/"+id.ID {
+		t.Fatal(retired.Data)
+	}
+	for _, spelling := range []string{id.ID, "studio-north"} {
+		got, err = current(spelling)
+		if err != nil || got.ID != id.ID {
+			t.Fatalf("current %q: %v %v", spelling, got, err)
+		}
+	}
+	got, err = svc.ResolveNodeReference(ctx, by, model.NodeRefBySlug("studio"), first)
+	if err != nil || got.ID != id.ID {
+		t.Fatalf("historical slug: %v %v", got, err)
+	}
+	_, err = svc.ResolveNodeReference(ctx, by, model.NodeRefByID("studio-north"), nil)
+	expectCode(err, "not_found")
+	authorized = false
+	_, err = current("studio")
+	denied := expectCode(err, "not_found")
+	if len(denied.Data.Details) != 0 {
+		t.Fatal("denied tombstone disclosed its owner")
+	}
+	_, err = svc.ResolveNodeReference(ctx, by, model.NodeRefBySlug("studio"), first)
+	expectCode(err, "not_found")
+}

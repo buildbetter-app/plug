@@ -92,6 +92,10 @@ func checkShape(value any, typ reflect.Type, path string) error {
 			if !ok {
 				return fmt.Errorf("%s.%s: unknown member", path, name)
 			}
+			// The no-prefix allocator is the sole explicit null scalar in the ontology.
+			if typ == reflect.TypeFor[Allocator]() && name == "default_prefix" && object[name] == nil {
+				continue
+			}
 			if err := checkShape(object[name], fieldType, path+"."+name); err != nil {
 				return err
 			}

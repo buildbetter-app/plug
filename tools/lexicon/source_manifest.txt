@@ -497,6 +497,7 @@ internal/core/service/claim_recovery_test.go
 internal/core/service/comments.go
 internal/core/service/comments_test.go
 internal/core/service/compact.go
+internal/core/service/creation_identity.go
 internal/core/service/cycles.go
 internal/core/service/cycles_test.go
 internal/core/service/cycles_workflow.go
@@ -520,6 +521,7 @@ internal/core/service/label_rename.go
 internal/core/service/lease.go
 internal/core/service/memories.go
 internal/core/service/native_restore.go
+internal/core/service/node_references.go
 internal/core/service/ontology.go
 internal/core/service/ordered_close.go
 internal/core/service/parent_filter.go

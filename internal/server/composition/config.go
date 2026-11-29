@@ -109,6 +109,11 @@ type EventAuthorization interface {
 // separate so an invalid combination can be refused before any listener is
 // opened. UI is enabled for shared servers and disabled by in-process callers.
 type Config struct {
+	// PrefixResolver is trusted process configuration. It is used only after
+	// an authenticated projects-as-nodes migration.
+	PrefixResolver pipeline.PrefixResolver
+	// NodeReadAccess evaluates the ID in the current authorization snapshot.
+	NodeReadAccess service.NodeReadAccess
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
 	Authority string
 	Driver    string
@@ -686,6 +691,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		pipeline.WithRollbackWindow(config.RollbackWindow),
 		pipeline.WithReverseConverter(r.reverseConverter),
 	}
+	writerOptions = append(writerOptions, service.NodeIdentityOptions(r.Store, config.PrefixResolver)...)
 	scopeAdmission := func(ctx context.Context) (*workflowplugin.ScopeSourceAdmission, error) {
 		if r.Service == nil {
 			return nil, driver.ErrUnsupported
@@ -739,7 +745,20 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		required: func() bool { return eventAuthorizationRequired(config, authConfig) },
 	}
 	workflowPermissionConfigured := authConfig.AuthorizationInstalled != nil || config.Ontology != nil && config.Ontology.Authorizer != nil
+	nodeAccess := config.NodeReadAccess
+	if nodeAccess == nil {
+		nodeAccess = func(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			if eventAuthorizationRequired(config, authConfig) || config.EventAuthorization != nil {
+				return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "current node-reference authorization is unavailable"}}
+			}
+			if by.Kind == "agent" || by.Sponsor != nil || len(by.Caveats) != 0 {
+				return &model.Error{Data: model.ErrorData{Code: "authz_not_installed", Hint: "scoped principals require an authorization plugin"}}
+			}
+			return nil
+		}
+	}
 	serviceOptions := []service.Option{
+		service.WithNodeReferenceAccess(config.Authority, nodeAccess),
 		service.WithOntology(ontology),
 		service.WithWorkflowOntologySource(ontologyLocator, workflowPermissionConfigured),
 		service.WithHistoricalOntology(ontologyLocator),

@@ -180,3 +180,36 @@ func (e Effective) CheckStoredFields(typ string, fields map[string]any, revision
 	}
 	return nil
 }
+
+// CreationFields checks the proposal available before ID allocation. Required
+// plugin-owned fields are populated later by their mutators. The ordinary
+// Writer still validates the complete post-mutation image and transition guards.
+func (e Effective) CreationFields(typ string, fields map[string]any, target *string) (map[string]any, []Violation) {
+	if _, ok := e.CreateStatus(typ, target); !ok {
+		return nil, invalid("targetStatus", "create target must name a declared nonterminal workflow status")
+	}
+	state, problems := Defaults(e, BeadState{Type: typ, Fields: fields})
+	if len(problems) != 0 {
+		return nil, problems
+	}
+	decl := e.document.Types[typ]
+	for _, key := range keys(state.Fields) {
+		field, exists := decl.Fields[key]
+		if !exists {
+			return nil, invalid("fields."+key, "unknown typed field")
+		}
+		if field.Owner != "" {
+			return nil, []Violation{{Code: "field_owned", Field: "fields." + key, Message: "field may only be written by its owner"}}
+		}
+		if !validValue(field, state.Fields[key]) {
+			return nil, invalid("fields."+key, "value does not match field schema")
+		}
+	}
+	for _, key := range keys(decl.Fields) {
+		f := decl.Fields[key]
+		if f.Required && f.Owner == "" && state.Fields[key] == nil {
+			return nil, invalid("fields."+key, "required field missing")
+		}
+	}
+	return state.Fields, nil
+}
