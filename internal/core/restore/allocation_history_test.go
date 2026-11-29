@@ -67,12 +67,12 @@ func TestRetainedProviderAllocationsBindEverySpellingAndCheckpointGeneration(t *
 	if err := a.check(receipt, 2); err == nil {
 		t.Fatal("repeated provider publication accepted")
 	}
-	for _, fault := range []string{"missing witness", "missing spelling", "different spelling", "different payload", "different namespace", "different generation", "different count", "crossed revision", "rewound generation", "before migration"} {
+	for _, fault := range []string{"missing proof", "missing spelling", "different spelling", "different payload", "different namespace", "different generation", "different count", "crossed revision", "rewound generation", "before migration"} {
 		t.Run(fault, func(t *testing.T) {
 			a := history()
 			cs := newEntry(2, 4, ids)
 			switch fault {
-			case "missing witness":
+			case "missing proof":
 				cs.ProviderAllocation = nil
 			case "missing spelling":
 				a.providers[cs.Revision] = ids[:1]

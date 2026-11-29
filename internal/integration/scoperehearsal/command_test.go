@@ -1199,12 +1199,12 @@ func checkProviderCollision(ctx context.Context, t *testing.T, store driver.Stor
 	if err := tx.(driver.CheckpointWriteTx).StageCheckpoint(ctx, m.Key, m.Expected, m.Payload); err != nil {
 		t.Fatal(err)
 	}
-	witness, err := driver.StageProviderIdentities(ctx, tx, m, at)
+	proof, err := driver.StageProviderIdentities(ctx, tx, m, at)
 	if fresh {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = tx.Commit(ctx, driver.ChangesetHeader{Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"}, Incarnation: meta.Incarnation, LockKeys: keys, ProviderAllocation: witness})
+		_, err = tx.Commit(ctx, driver.ChangesetHeader{Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"}, Incarnation: meta.Incarnation, LockKeys: keys, ProviderAllocation: proof})
 	}
 	if !errors.Is(err, driver.ErrConflict) {
 		t.Fatalf("invalid allocation for %s accepted or wrong refusal: %v", id, err)
