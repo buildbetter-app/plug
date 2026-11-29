@@ -8,6 +8,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
@@ -31,7 +32,24 @@ func (r changedWorkflowHead) CheckWorkflowLifecycle(ctx context.Context, project
 func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing.T) {
 	ctx := context.Background()
 	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
-	s := rt.service
+	// Composition's workflow runtime adapter supports joint tx.apply staging.
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(rt.store, rt.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, rt.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeMeta, err := rt.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(rt.store, rt.lease, rt.service.writer, WithOntology(rt.ontology), WithWorkflow(provider.WithIdentity(workflowplugin.Alias, "default", storeMeta.Incarnation)))
 	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
 	s.workflowOntologySource = StaticOntologySource(sourceRef)
 	marker := model.Natural64(1)
