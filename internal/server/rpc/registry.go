@@ -32,8 +32,9 @@ type Outcome struct {
 }
 
 type binding struct {
-	desc    wire.MethodDesc
-	handler Handler
+	desc               wire.MethodDesc
+	handler            Handler
+	ordinaryNodeWriter bool
 }
 
 type Registry struct {
@@ -73,7 +74,7 @@ func (r *Registry) Register(name string, handler Handler) error {
 	if _, exists := r.bindings[name]; exists {
 		return fmt.Errorf("duplicate handler: %s", name)
 	}
-	r.bindings[name] = binding{d, handler}
+	r.bindings[name] = binding{desc: d, handler: handler}
 	return nil
 }
 

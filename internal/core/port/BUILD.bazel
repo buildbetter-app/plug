@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "port",
-    srcs = ["gate.go", "pipeline.go"],
+    srcs = ["gate.go", "node_replay.go", "pipeline.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/port",
     visibility = ["//:__subpackages__"],
     deps = [

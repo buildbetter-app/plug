@@ -732,6 +732,9 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 			return &out, nil
 		}
 	}
+	if _, retired, restricted := port.NodeWriteReplay(ctx); restricted {
+		return nil, retired
+	}
 	if out, replayed, replayErr := s.ReplayWorkflowClaimNext(ctx, by, req, meta); replayErr != nil {
 		return nil, replayErr
 	} else if replayed {
@@ -1317,6 +1320,7 @@ func ValidateAsOf(asOf AsOf) error {
 // permission; this function resolves content only. An instant is resolved from
 // one complete committed log snapshot, then reopened at its concrete address.
 func ReadAsOf(ctx context.Context, store driver.Store, asOf *AsOf) (driver.Reader, error) {
+	asOf = PinnedNodeAsOf(ctx, asOf)
 	if asOf != nil {
 		if err := ValidateAsOf(*asOf); err != nil {
 			return nil, err

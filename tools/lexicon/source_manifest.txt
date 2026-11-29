@@ -436,6 +436,7 @@ internal/core/pipeline/telemetry_test.go
 internal/core/pipeline/workflow_close_ref.go
 internal/core/port/BUILD.bazel
 internal/core/port/gate.go
+internal/core/port/node_replay.go
 internal/core/port/pipeline.go
 internal/core/recordimage/BUILD.bazel
 internal/core/recordimage/ancestor.go
@@ -532,6 +533,7 @@ internal/core/service/label_rename.go
 internal/core/service/lease.go
 internal/core/service/memories.go
 internal/core/service/native_restore.go
+internal/core/service/node_reference_batch.go
 internal/core/service/node_references.go
 internal/core/service/ontology.go
 internal/core/service/ordered_close.go
@@ -2206,6 +2208,7 @@ internal/server/authzrpc/hierarchy_test.go
 internal/server/authzrpc/history.go
 internal/server/authzrpc/history_authority_test.go
 internal/server/authzrpc/lifecycle.go
+internal/server/authzrpc/node_reference_batch.go
 internal/server/authzrpc/predicate_count_test.go
 internal/server/authzrpc/prepared_test.go
 internal/server/authzrpc/ready_compiled.go

@@ -120,6 +120,12 @@ func (w *Writer) waitResponse(ctx context.Context, principal string, by model.Pr
 			return model.Commit{}, responseUnavailable(meta, revision, true)
 		}
 		entry, err := reader.IdempotencyByKey(ctx, principal, meta.AgentLabel, meta.Method, meta.IdempotencyKey)
+		if err == nil {
+			if refusal := checkNodeReplayReceipt(ctx, reader, entry, principal, meta); refusal != nil {
+				_ = reader.Close()
+				return model.Commit{}, refusal
+			}
+		}
 		if err != nil || entry == nil || entry.Commit.Revision.String() != revision.String() {
 			_ = reader.Close()
 			return model.Commit{}, responseUnavailable(meta, revision, true)

@@ -1,9 +1,9 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"sort"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
@@ -89,10 +89,6 @@ func (c *Catalog) LowerNodeInputs(d MethodDesc, raw json.RawMessage, resolve fun
 	if path == nil {
 		return raw, nil
 	}
-	params, err := DecodeJSON(raw)
-	if err != nil {
-		return nil, err
-	}
 	resolved := map[string]string{}
 	lookup := func(slug string) (string, error) {
 		if id, ok := resolved[slug]; ok {
@@ -108,82 +104,91 @@ func (c *Catalog) LowerNodeInputs(d MethodDesc, raw json.RawMessage, resolve fun
 		resolved[slug] = ref.ID
 		return ref.ID, nil
 	}
-	_, changed, err := path.lower(params, lookup)
-	if err != nil {
-		return nil, err
-	}
-	if !changed {
-		return raw, nil
-	}
-	return json.Marshal(params)
+	return path.lower(raw, lookup)
 }
 
-func (p *nodeInputPath) lower(value any, resolve func(string) (string, error)) (any, bool, error) {
+// Rewrite only a declared reference token. Keep every byte between edits,
+// including order, whitespace, escapes and number spelling in opaque values.
+func (p *nodeInputPath) lower(raw json.RawMessage, resolve func(string) (string, error)) (json.RawMessage, error) {
+	value := bytes.TrimSpace(raw)
 	if p.form != "" {
-		ref, ok := value.(map[string]any)
-		if !ok {
-			return value, false, nil
-		} // existing scalar spelling
-		id, _ := ref["id"].(string)
-		if slug, ok := ref["slug"].(string); ok {
+		if len(value) == 0 || value[0] != '{' {
+			return raw, nil
+		}
+		var ref struct {
+			ID   string
+			Slug *string
+		}
+		if err := json.Unmarshal(value, &ref); err != nil {
+			return nil, err
+		}
+		id := ref.ID
+		if ref.Slug != nil {
 			var err error
-			id, err = resolve(slug)
-			if err != nil {
-				return nil, false, err
+			if id, err = resolve(*ref.Slug); err != nil {
+				return nil, err
 			}
 			if p.form == schemaPrefix+"NodeRef" || p.form == schemaPrefix+"TransactionNodeRef" {
-				return map[string]any{"id": id}, true, nil
+				return json.Marshal(map[string]string{"id": id})
 			}
 		}
 		switch p.form {
 		case schemaPrefix + "NodeIDInput":
-			return id, true, nil
+			return json.Marshal(id)
 		case schemaPrefix + "NodeResourceInput":
-			return "bead/" + id, true, nil
+			return json.Marshal("bead/" + id)
 		}
-		return value, false, nil
+		return raw, nil
 	}
-	changed := false
-	switch v := value.(type) {
-	case []any:
-		if p.element == nil {
-			break
+	if _, hasTarget := p.members["to"]; hasTarget {
+		var link struct {
+			TargetKind string
+			To         struct{ Slug *string }
 		}
-		for i, item := range v {
-			next, update, err := p.element.lower(item, resolve)
-			if err != nil {
-				return nil, false, err
-			}
-			if update {
-				v[i], changed = next, true
-			}
+		if err := json.Unmarshal(value, &link); err != nil {
+			return nil, err
 		}
-	case map[string]any:
-		// External endpoints inhabit a separate identity domain. Explicit ID
-		// forms pass straight to model.ValidateLinkTarget without node lookup.
-		if v["targetKind"] == "external" && p.members["to"] != nil {
-			if to, ok := v["to"].(map[string]any); ok && to["slug"] != nil {
-				return nil, false, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "an external endpoint requires an external ID"}}
-			}
-		}
-		names := make([]string, 0, len(p.members))
-		for name := range p.members {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			item, exists := v[name]
-			if !exists {
-				continue
-			}
-			next, update, err := p.members[name].lower(item, resolve)
-			if err != nil {
-				return nil, false, err
-			}
-			if update {
-				v[name], changed = next, true
-			}
+		if link.TargetKind == "external" && link.To.Slug != nil {
+			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "an external endpoint requires an external ID"}}
 		}
 	}
-	return value, changed, nil
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	start, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	var out []byte
+	last := 0
+	for decoder.More() {
+		child := p.element
+		if start == json.Delim('{') {
+			key, err := decoder.Token()
+			if err != nil {
+				return nil, err
+			}
+			child = p.members[key.(string)]
+		}
+		var original json.RawMessage
+		if err := decoder.Decode(&original); err != nil {
+			return nil, err
+		}
+		if child == nil {
+			continue
+		}
+		replacement, err := child.lower(original, resolve)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Equal(original, replacement) {
+			continue
+		}
+		end := int(decoder.InputOffset())
+		out = append(out, raw[last:end-len(original)]...)
+		out = append(out, replacement...)
+		last = end
+	}
+	if last == 0 {
+		return raw, nil
+	}
+	return append(out, raw[last:]...), nil
 }

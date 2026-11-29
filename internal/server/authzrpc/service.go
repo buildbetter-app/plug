@@ -552,6 +552,11 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return nil, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
+	if _, _, restricted := port.NodeWriteReplay(ctx); restricted {
+		// An ordinary receipt was already observed. The domain Writer must
+		// reauthorize and compare it; no workflow or live queue fallback.
+		return s.delegate.ClaimNextWithOutcome(ctx, by, req, meta)
+	}
 	identity, err := service.ClaimNextRequestIdentity(req)
 	if err != nil {
 		return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "invalid claimNext selector"}}
@@ -870,6 +875,7 @@ func (s *GuardedService) checkRead(ctx context.Context, by model.PrincipalRef, m
 }
 
 func (s *GuardedService) current(ctx context.Context, asOf *service.AsOf) (driver.Reader, Snapshot, func(), error) {
+	asOf = service.PinnedNodeAsOf(ctx, asOf)
 	if s == nil || s.checker == nil || s.checker.store == nil || s.lease == nil {
 		return nil, nil, func() {}, errors.New("authorization store is unavailable")
 	}

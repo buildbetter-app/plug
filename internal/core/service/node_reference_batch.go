@@ -1,0 +1,107 @@
+package service
+
+import (
+	"context"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+type NodeReferenceLookup struct {
+	Resolve func(model.NodeRef) (model.Ref, error)
+	At      AsOf
+	Close   func()
+}
+
+// OpenNodeReferenceLookup pins the current authority and selected content once
+// for a request with any number of named endpoints. lookupNode applies the
+// normal authority binding recheck before disclosing each resolved identity.
+func (s *Service) OpenNodeReferenceLookup(ctx context.Context, by model.PrincipalRef, at *AsOf) (NodeReferenceLookup, error) {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return NodeReferenceLookup{}, err
+	}
+	epoch, err := scopemigration.IdentityEpoch(ctx, s.store, current)
+	if err != nil || epoch == nil {
+		_ = current.Close()
+		if err == nil {
+			err = failure(model.CodeUnsupported, "node references require a published projects-as-nodes migration")
+		}
+		return NodeReferenceLookup{}, err
+	}
+	content := current
+	closeReaders := func() { _ = current.Close() }
+	if at != nil {
+		selector := *at
+		if selector.Incarnation == "" {
+			selector.Incarnation = current.Snapshot().Incarnation
+		}
+		content, err = s.reader(ctx, by, &selector)
+		if err != nil {
+			closeReaders()
+			return NodeReferenceLookup{}, err
+		}
+		closeReaders = func() { _ = content.Close(); _ = current.Close() }
+		if content.Snapshot().Incarnation != current.Snapshot().Incarnation {
+			closeReaders()
+			return NodeReferenceLookup{}, failure("incarnation_changed", "node reference readers belong to different incarnations")
+		}
+	}
+	return NodeReferenceLookup{At: AsOf{Revision: *content.Snapshot().At, Incarnation: content.Snapshot().Incarnation}, Close: closeReaders, Resolve: func(ref model.NodeRef) (model.Ref, error) {
+		if err := ref.Validate(); err != nil {
+			return model.Ref{}, failure("invalid_params", err.Error())
+		}
+		kind := driver.NameID
+		if ref.Slug != nil {
+			kind = driver.NameSlug
+		}
+		return s.lookupNode(ctx, by, current, content, ref.Value(), kind, at != nil)
+	}}, nil
+}
+
+type nodeHistoricalPin struct{ requested, resolved AsOf }
+type nodeHistoricalPinKey struct{}
+
+// WithNodeHistoricalPin preserves the original public selector for cursor
+// validation, while the content reader subsequently opens the concrete revision
+// used for all named references. Current authorization reads remain current.
+func WithNodeHistoricalPin(ctx context.Context, requested, resolved AsOf) context.Context {
+	return context.WithValue(ctx, nodeHistoricalPinKey{}, nodeHistoricalPin{requested, resolved})
+}
+
+// PinnedNodeAsOf returns the request-local concrete address for a matching historical selector.
+func PinnedNodeAsOf(ctx context.Context, requested *AsOf) *AsOf {
+	pin, ok := ctx.Value(nodeHistoricalPinKey{}).(nodeHistoricalPin)
+	if !ok || requested == nil || requested.Incarnation != pin.requested.Incarnation && requested.Incarnation != pin.resolved.Incarnation {
+		return requested
+	}
+	if requested.Instant != nil && pin.requested.Instant != nil && requested.Instant.Equal(*pin.requested.Instant) ||
+		requested.Instant == nil && pin.requested.Instant == nil && requested.Revision == pin.requested.Revision {
+		return &pin.resolved
+	}
+	return requested
+}
+
+// NodeWriteReplayReceipt restricts retired aliases to the ordinary Writer,
+// whose replay path checks the request hash and reauthorizes the exact receipt.
+func (s *Service) NodeWriteReplayReceipt(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (*port.NodeWriteReceipt, error) {
+	if _, ok := s.writer.(*pipeline.Writer); !ok {
+		return nil, nil
+	}
+	entry, inc, err := s.ordinaryWriteReceipt(ctx, by, meta)
+	if err != nil || entry == nil {
+		return nil, err
+	}
+	principal, err := driver.PrincipalKey(by)
+	if err != nil {
+		return nil, err
+	}
+	agent := ""
+	if by.Kind == "anonymous" {
+		agent = meta.Agent
+	}
+	return &port.NodeWriteReceipt{Incarnation: inc, RequestHash: entry.RequestHash, Revision: entry.Commit.Revision, AttemptID: entry.AttemptID, Principal: principal, Agent: agent, Method: meta.Method, Key: meta.IdempotencyKey}, nil
+}

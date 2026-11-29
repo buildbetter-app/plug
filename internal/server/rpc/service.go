@@ -242,7 +242,7 @@ func BindService(registry *Registry, svc Service) error {
 	registry.nodeReferences, _ = svc.(NodeReferenceService)
 	for _, name := range names {
 		d, _ := registry.catalog.Descriptor(name)
-		registry.bindings[name] = binding{desc: d, handler: func(ctx context.Context, c Call) (any, error) { return dispatchService(ctx, svc, c) }}
+		registry.bindings[name] = binding{desc: d, ordinaryNodeWriter: ordinaryNodeWrite(name), handler: func(ctx context.Context, c Call) (any, error) { return dispatchService(ctx, svc, c) }}
 	}
 	return nil
 }

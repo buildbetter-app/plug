@@ -272,7 +272,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		return respond("busy", "request deadline or cancellation reached", nil)
 	}
 	if marked {
-		params, err = s.lowerNodeReferences(ctx, by, bound.desc, params)
+		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params)
 		if err != nil {
 			if !idPresent {
 				return nil

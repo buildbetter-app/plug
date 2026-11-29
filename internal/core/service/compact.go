@@ -472,7 +472,7 @@ func (s *Service) compactionClosedAt(ctx context.Context, by model.PrincipalRef,
 	return closedAt, nil
 }
 
-func (s *Service) compactionReceipt(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (*driver.IdempotencyRecord, string, error) {
+func (s *Service) ordinaryWriteReceipt(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (*driver.IdempotencyRecord, string, error) {
 	r, err := s.reader(ctx, by, nil)
 	if err != nil {
 		return nil, "", err
@@ -494,7 +494,7 @@ func (s *Service) compactionReceipt(ctx context.Context, by model.PrincipalRef, 
 }
 
 func (s *Service) compactionReplay(ctx context.Context, by model.PrincipalRef, req CompactionRequest, meta model.WriteMeta) (model.ChangeSet, bool, error) {
-	entry, incarnation, err := s.compactionReceipt(ctx, by, meta)
+	entry, incarnation, err := s.ordinaryWriteReceipt(ctx, by, meta)
 	if err != nil || entry == nil {
 		return model.ChangeSet{}, false, err
 	}

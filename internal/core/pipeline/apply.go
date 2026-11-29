@@ -397,6 +397,9 @@ func (w *Writer) replay(ctx context.Context, reader driver.Reader, principal str
 	if err != nil {
 		return model.Commit{}, false, err
 	}
+	if err := checkNodeReplayReceipt(ctx, reader, entry, principal, meta); err != nil {
+		return model.Commit{}, true, err
+	}
 	if entry == nil {
 		return model.Commit{}, false, nil
 	}
@@ -405,6 +408,21 @@ func (w *Writer) replay(ctx context.Context, reader driver.Reader, principal str
 	}
 	result, err := w.replayEntry(ctx, reader, entry, principal, by, cs, meta, hash)
 	return result, true, replayOutcomeError(err)
+}
+
+// checkNodeReplayReceipt fences admission and each pending-response reload.
+func checkNodeReplayReceipt(ctx context.Context, reader driver.Reader, entry *driver.IdempotencyRecord, principal string, meta model.WriteMeta) error {
+	receipt, refusal, restricted := port.NodeWriteReplay(ctx)
+	if !restricted {
+		return nil
+	}
+	if reader.Snapshot().Incarnation != receipt.Incarnation {
+		return failure("incarnation_changed", "node write receipt belongs to a former incarnation")
+	}
+	if entry == nil || receipt.Principal != principal || receipt.Agent != meta.AgentLabel || receipt.Method != meta.Method || receipt.Key != meta.IdempotencyKey || entry.RequestHash != receipt.RequestHash || entry.Commit.Revision != receipt.Revision || entry.AttemptID != receipt.AttemptID {
+		return refusal
+	}
+	return nil
 }
 
 func (w *Writer) replayEntry(ctx context.Context, reader driver.Reader, entry *driver.IdempotencyRecord, principal string, by model.PrincipalRef, cs model.ChangeSet, meta model.WriteMeta, hash string) (model.Commit, error) {
