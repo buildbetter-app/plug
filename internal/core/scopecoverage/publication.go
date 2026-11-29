@@ -276,18 +276,37 @@ func readCertificate(ctx context.Context, r Reader, source driver.Record, compil
 	return cert, certificateHash(data), nil
 }
 func Read(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot) (Certificate, error) {
-	cert, hash, err := readCertificate(ctx, r, source, compiled)
-	if err != nil {
-		return Certificate{}, err
-	}
-	view := r.Snapshot()
 	index, ok := r.(interface {
 		EdgePropertyCoverage(context.Context, string) (driver.EdgePropertyCertificate, error)
 	})
 	if !ok {
 		return Certificate{}, driver.ErrUnsupported
 	}
-	evidence, err := index.EdgePropertyCoverage(ctx, compiled.Digest())
+	return verifiedCertificate(ctx, r, source, compiled, index.EdgePropertyCoverage)
+}
+
+// VerifyDefinitions checks the current source bytes, published images and
+// provider generations for policy that does not use graph membership. Relation
+// queries continue to require Read or ReadClosure at their own revision.
+func VerifyDefinitions(ctx context.Context, r Reader, source driver.Record, snapshot ontology.Snapshot) error {
+	index, ok := r.(driver.EdgePropertyDefinitionReader)
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	cert, err := verifiedCertificate(ctx, r, source, snapshot, index.EdgePropertyDefinitions)
+	if err != nil {
+		return err
+	}
+	return verifyImages(ctx, r, source, cert)
+}
+
+func verifiedCertificate(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot, evidenceAt func(context.Context, string) (driver.EdgePropertyCertificate, error)) (Certificate, error) {
+	cert, hash, err := readCertificate(ctx, r, source, compiled)
+	if err != nil {
+		return Certificate{}, err
+	}
+	view := r.Snapshot()
+	evidence, err := evidenceAt(ctx, compiled.Digest())
 	if err != nil {
 		return Certificate{}, err
 	}

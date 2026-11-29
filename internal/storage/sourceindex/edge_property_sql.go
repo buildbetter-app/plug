@@ -125,12 +125,12 @@ func (d Dialect) readPropertyEpoch(ctx context.Context, tx SQL, meta driver.Meta
 	return e, nil
 }
 
-func (d Dialect) PropertyCoverage(ctx context.Context, tx SQL, meta driver.Meta, at uint64, digest string) (driver.EdgePropertyCertificate, error) {
+func (d Dialect) PropertyCoverage(ctx context.Context, tx SQL, meta driver.Meta, at uint64, digest string, requireRelations bool) (driver.EdgePropertyCertificate, error) {
 	e, err := d.readPropertyEpoch(ctx, tx, meta, at, digest)
 	if err != nil {
 		return driver.EdgePropertyCertificate{}, err
 	}
-	if at > e.RelationThrough {
+	if requireRelations && at > e.RelationThrough {
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
 	return e.certificate(meta, at), nil

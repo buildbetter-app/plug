@@ -346,6 +346,44 @@ func TestPublicPlanApplyOnMigratedScopeMember(t *testing.T) {
 	if err != nil || !check.OK {
 		t.Fatalf("checking applied member: %+v, %v", check, err)
 	}
+
+	t.Run("creation authenticates the applied source revision", func(t *testing.T) {
+		current, problems := plan.Changes.Document.Candidate(result.Commit.Revision)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		runtime := service.NewOntology(nil)
+		runtime.Refresh(current)
+		opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))
+		writer := pipeline.New(store, lease, opts...)
+		domain := service.New(store, lease, writer, service.WithOntology(runtime))
+		caller := model.PrincipalRef{Kind: "user", ID: "fixture"}
+		request := service.CreateRequest{Type: "team", Name: "After apply", Fields: map[string]any{}}
+		minted, err := domain.Create(ctx, caller, request, model.WriteMeta{IdempotencyKey: strings.Repeat("1a", 16)})
+		if err != nil || len(minted.Results) != 1 || minted.Results[0].PrefixDecision == nil || minted.Results[0].PrefixDecision.PolicyDigest != current.Digest() {
+			t.Fatalf("allocation against the installed ontology.apply revision: %+v, %#v", minted, err)
+		}
+		// Copy a valid source to a new revision and give it a matching
+		// coverage marker without the corresponding protected publication.
+		next, _ := minted.Revision.Uint64()
+		forgedRevision := model.Natural64(next + 1)
+		forged := plan.Changes.Document
+		forged.CoverageRevision = &forgedRevision
+		onto := model.RefByID("ontology/test", "0")
+		_, err = conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Ref: onto, Kind: "ontology", Op: model.OpPatch, Body: testJSON(t, forged)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = domain.Create(ctx, caller, request, model.WriteMeta{IdempotencyKey: strings.Repeat("1b", 16)})
+		var refusal *model.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "installation certificate") {
+			t.Fatalf("uninstalled source supplied creation policy: %#v", err)
+		}
+		meta, err := store.Meta(ctx)
+		if err != nil || meta.Head != forgedRevision {
+			t.Fatalf("refused create consumed a revision: %+v, %v", meta, err)
+		}
+	})
 }
 
 func TestPublicPlanRefusesReboundMemberAndApplyPreservesInstalledOverlay(t *testing.T) {
@@ -793,12 +831,19 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 		// The heartbeat holds a real claim through the end of this scenario.
 		// Give that principal its own node so the backup case can clear and
 		// delete the original studio node under its creating principal.
+		// Creating a node with a mandatory membership still refuses. It
+		// cannot derive an edge from this metadata-only policy read.
+		refused := service.CreateRequest{Type: "issue", Name: "Unscoped", Fields: map[string]any{}}
+		_, err := svc.Create(ctx, by, refused, model.WriteMeta{IdempotencyKey: strings.Repeat("0e", 16)})
+		if why := expectCode(err, "unsupported"); !strings.Contains(why.Data.Hint, "atomic membership") {
+			t.Fatalf("unscoped issue refused for the wrong reason: %+v", why.Data)
+		}
 		request := service.CreateRequest{Type: "team", Name: "Workshop", Slug: json.RawMessage(`"workshop-north"`), Fields: map[string]any{}}
 		write := meta
 		write.IdempotencyKey = strings.Repeat("01", 16)
 		workshop, err := svc.Create(ctx, by, request, write)
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || len(workshop.Results) != 1 || workshop.Results[0].Ref.ID != "0000000002" || workshop.Results[0].PrefixDecision == nil || workshop.Results[0].PrefixDecision.Counter != "2" {
+			t.Fatalf("second allocation after relation coverage expired: %+v, %#v", workshop, err)
 		}
 		checkModifyOnlyNodeWrites(t, store, lease, runtime, workshop.Results[0].Ref)
 	})

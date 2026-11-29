@@ -195,6 +195,10 @@ func EdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) 
 	if _, err := stale.(driver.EdgePropertyIndexReader).EdgePropertyCoverage(ctx, build.OntologyDigest); err == nil {
 		t.Fatal("changed endpoint kept relation certificate")
 	}
+	definition, err := stale.(driver.EdgePropertyDefinitionReader).EdgePropertyDefinitions(ctx, build.OntologyDigest)
+	if err != nil || definition.Generation != activated || definition.Revision != staleAt || definition.PublicationDigest != originalPublication || definition.ObservedInventory[ns] != 1 {
+		t.Fatalf("installed declaration and provider fence after endpoint change: %+v, %v", definition, err)
+	}
 	check(stale, bySource, "item/operations", false)
 	stale.Close()
 	historical := read(store, moved)

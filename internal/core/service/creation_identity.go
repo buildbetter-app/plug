@@ -11,6 +11,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -55,9 +56,20 @@ func creationIdentity(ctx context.Context, r port.SnapshotReader, epoch *scopemi
 	if err != nil {
 		return nil, err
 	}
-	snapshot, issues := CompileStoredOntology(ctx, r, rows[0], source)
-	if len(issues) != 0 || snapshot.MigrationRevision().String() != model.Natural64(epoch.Revision).String() {
-		return nil, failure(model.CodeUnsupported, "creation requires the certified ontology at the cutover boundary")
+	// Only a protected publication may supply creation policy, even if a
+	// replacement source has stripped every declaration that needs an index.
+	if source.CoverageRevision == nil || *source.CoverageRevision != rows[0].Revision {
+		return nil, failure(model.CodeUnsupported, "creation policy lacks a coverage marker for this ontology revision")
+	}
+	snapshot, issues := source.Candidate(rows[0].Revision)
+	if len(issues) != 0 || snapshot.MigrationRevision() != model.Natural64(epoch.Revision) {
+		return nil, failure(model.CodeUnsupported, "creation policy does not match the verified migration revision")
+	}
+	if err := scopecoverage.VerifyDefinitions(ctx, r, rows[0], snapshot); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, failure(model.CodeUnsupported, "creation policy lacks a valid installation certificate at ontology revision "+rows[0].Revision.String()+": "+err.Error())
 	}
 	effective := snapshot.Effective("")
 	document := effective.Document()

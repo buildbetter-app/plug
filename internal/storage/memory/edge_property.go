@@ -275,6 +275,14 @@ func (r *reader) EdgePropertyInstallation(ctx context.Context, digest string, ge
 	return c, nil
 }
 func (r *reader) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	return r.propertyCoverage(ctx, digest, true)
+}
+
+func (r *reader) EdgePropertyDefinitions(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	return r.propertyCoverage(ctx, digest, false)
+}
+
+func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRelations bool) (driver.EdgePropertyCertificate, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if err := r.check(ctx); err != nil {
@@ -284,7 +292,7 @@ func (r *reader) EdgePropertyCoverage(ctx context.Context, digest string) (drive
 	if err != nil {
 		return driver.EdgePropertyCertificate{}, err
 	}
-	if root.relationStale {
+	if requireRelations && root.relationStale {
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
 	c := root.cert
@@ -358,6 +366,13 @@ func (t *transaction) EdgePropertyInstallation(ctx context.Context, digest strin
 		return driver.EdgePropertyCertificate{}, err
 	}
 	return r.EdgePropertyInstallation(ctx, digest, generation)
+}
+func (t *transaction) EdgePropertyDefinitions(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	r, err := t.propertyReader(ctx)
+	if err != nil {
+		return driver.EdgePropertyCertificate{}, err
+	}
+	return r.EdgePropertyDefinitions(ctx, digest)
 }
 func (t *transaction) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
 	r, err := t.propertyReader(ctx)

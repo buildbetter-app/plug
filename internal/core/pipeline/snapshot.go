@@ -264,6 +264,19 @@ func (r *snapshotReader) EdgePropertyCoverage(ctx context.Context, digest string
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
 	cert, err := index.EdgePropertyCoverage(ctx, digest)
+	return r.trackPropertyInventory(cert, err)
+}
+
+// Static creation policy reads fence the same provider inventory as graph reads.
+func (r *snapshotReader) EdgePropertyDefinitions(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	index, ok := r.reader.(driver.EdgePropertyDefinitionReader)
+	if !ok {
+		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
+	}
+	return r.trackPropertyInventory(index.EdgePropertyDefinitions(ctx, digest))
+}
+
+func (r *snapshotReader) trackPropertyInventory(cert driver.EdgePropertyCertificate, err error) (driver.EdgePropertyCertificate, error) {
 	if err != nil {
 		return cert, err
 	}
