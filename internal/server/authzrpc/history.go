@@ -37,7 +37,12 @@ func guardedHistory[T any](ctx context.Context, s *GuardedService, by model.Prin
 		return read(reader, nil)
 	}
 	// Missing and non-bead rows still traverse the same read decision.
-	decision, err := s.checker.BindAuthorization(ctx, snapshot, by, authz.Read, authz.Bead, "bead.get")
+	prepared, err := authz.PrepareRequest(authz.ListRequest{Caller: authz.Caller{Principal: by}})
+	if err != nil {
+		return zero, authzError(err)
+	}
+	principal := prepared.Request().Caller.Principal
+	decision, err := s.checker.BindAuthorization(ctx, snapshot, principal, authz.Read, authz.Bead, "bead.get")
 	if err != nil {
 		return zero, err
 	}
@@ -59,7 +64,7 @@ func guardedHistory[T any](ctx context.Context, s *GuardedService, by model.Prin
 	if err != nil {
 		return zero, err
 	}
-	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
+	if err := s.checker.ValidateReadAuthorityBinding(ctx, principal, binding); err != nil {
 		return zero, err
 	}
 	return result, nil
