@@ -47,6 +47,11 @@ func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if r.Host != h.authority || r.TLS == nil {
+		// The existing UI route redirects its directory name to /ui/. A
+		// request outside the HTTPS node authority still uses that route.
+		if path == "/ui" {
+			return false
+		}
 		http.NotFound(w, r)
 		return true
 	}

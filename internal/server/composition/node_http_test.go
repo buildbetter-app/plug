@@ -19,6 +19,19 @@ func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
 		w := httptest.NewRecorder()
 		return h.serve(w, r), w
 	}
+	mux := http.NewServeMux()
+	mux.Handle("/ui/", http.NotFoundHandler())
+	for _, raw := range []string{"http://localhost/ui", "http://plug.example.com/ui", "https://foreign.example/ui"} {
+		r := httptest.NewRequest(http.MethodGet, raw, nil)
+		w := httptest.NewRecorder()
+		if h.serve(w, r) {
+			t.Fatalf("node route claimed the UI directory at %s", raw)
+		}
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusMovedPermanently || w.Header().Get("Location") != "/ui/" {
+			t.Fatalf("UI redirect changed: %d %q", w.Code, w.Header().Get("Location"))
+		}
+	}
 	for _, raw := range []string{"https://foreign.example/old", "http://plug.example.com/old", "https://plug.example.com/%2f", "https://plug.example.com/../old"} {
 		if served, w := goTo(raw); !served || w.Code != 404 || checks != 0 || w.Header().Get("Link") != "" {
 			t.Fatalf("%s status=%d checks=%d", raw, w.Code, checks)
