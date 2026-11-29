@@ -412,6 +412,76 @@ func s4Evidence(t *testing.T, s driver.Store, path string) {
 	t.Logf("verified %d archive and persisted evidence blobs, %d bytes", count, total)
 }
 
+// Native restore resets graph history at revision one. Compute the complete
+// expected target from the actual exported records, changing only the identity
+// fields which the storage contract explicitly rebinds at publication.
+func s4CheckPublishedRows(t *testing.T, s driver.Store, path string) {
+	t.Helper()
+	meta := s4Meta(t, s)
+	archive, err := dumpformat.Read(bytes.NewReader(s4Read(t, path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.ReleaseNativeDecoded()
+	records, ok := archive.NativeMember("records/native.ndjson")
+	if !ok {
+		t.Fatal("missing native records")
+	}
+	expected := map[string]string{}
+	decoder := json.NewDecoder(bytes.NewReader(records))
+	for {
+		var row struct {
+			Kind string
+			Ref  model.Ref
+			Body json.RawMessage
+		}
+		err := decoder.Decode(&row)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := wire.DecodeJSON(row.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := v.(map[string]any)
+		switch {
+		case row.Ref.ID == "restore/archive" && row.Kind == "restore-archive":
+			if incarnation, _ := body["native_incarnation"].(string); incarnation != "" {
+				body["native_incarnation"] = meta.Incarnation
+				if binding, ok := body["history_binding"].(map[string]any); ok {
+					binding["incarnation"] = meta.Incarnation
+				}
+			}
+		case row.Ref.ID == driver.SourcePlaneCommitRecordID && row.Kind == "instance_config":
+			body["incarnation"] = meta.Incarnation
+			body["revision"] = json.Number("1")
+			providers, _ := body["providers"].([]any)
+			for _, provider := range providers {
+				binding, ok := provider.(map[string]any)
+				if !ok {
+					t.Fatal("invalid archived provider")
+				}
+				origin, ok := binding["origin"].(map[string]any)
+				if !ok {
+					t.Fatal("invalid archived provider origin")
+				}
+				origin["incarnation"] = meta.Incarnation
+			}
+		}
+		k := s4RowKey(t, row.Kind, row.Ref)
+		if _, duplicate := expected[k]; duplicate {
+			t.Fatal("duplicate native row")
+		}
+		expected[k] = s4SHA(s4JSON(t, v))
+	}
+	if len(expected) != archive.Manifest().RecordCount || !maps.Equal(expected, s4Rows(t, s)) {
+		t.Fatal("reopened rows differ from full archived bodies after required incarnation rebinding")
+	}
+}
+
 // The two historical producers omit operational plugin state from a native
 // dump. Pin that boundary even if a future encoder adds a new opaque member.
 func s4CheckOmission(t *testing.T, path string, cp driver.Checkpoint, f s4Fixture, target *s4Host) {
@@ -528,7 +598,8 @@ func TestUnmarkedScratchBoundedHeadRestore(t *testing.T) {
 					}
 					target.close(t)
 					reopened := s4Native(t, kind, dsn, pub)
-					if s4Meta(t, reopened.runtime.Store) != published || !maps.Equal(rows, s4Rows(t, reopened.runtime.Store)) || !reflect.DeepEqual(alloc, s4ReadAllocators(t, reopened.runtime.Store)) {
+					s4CheckPublishedRows(t, reopened.runtime.Store, path)
+					if s4Meta(t, reopened.runtime.Store) != published || !reflect.DeepEqual(alloc, s4ReadAllocators(t, reopened.runtime.Store)) {
 						t.Fatal("normalized graph, statuses, property values or allocator changed after reopen")
 					}
 					s4Evidence(t, reopened.runtime.Store, path)

@@ -57,8 +57,7 @@ func s4Client(t *testing.T, endpoint, project string) *client.Client {
 	return c
 }
 
-// Rebinding a native head rewrites exactly these host-owned identity fields.
-// Compare every other stored member (including opaque user fields) losslessly.
+// Hash every member of each actual persisted body, preserving JSON numbers.
 func s4Rows(t *testing.T, s driver.Store) map[string]string {
 	t.Helper()
 	all := map[string]string{}
@@ -67,25 +66,17 @@ func s4Rows(t *testing.T, s driver.Store) map[string]string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, _ := v.(map[string]any)
-		if r.Kind == "restore-archive" && r.Ref.ID == "restore/archive" {
-			delete(body, "native_incarnation")
-			// The exporter may add evidence for the original restore receipt.
-			delete(body, "history_binding")
+		k := s4RowKey(t, r.Kind, r.Ref)
+		if _, exists := all[k]; exists {
+			t.Fatal("duplicate stored row", k)
 		}
-		if r.Kind == "instance_config" && r.Ref.ID == driver.SourcePlaneCommitRecordID {
-			delete(body, "incarnation")
-			delete(body, "revision")
-			list, _ := body["providers"].([]any)
-			for _, p := range list {
-				m, _ := p.(map[string]any)
-				origin, _ := m["origin"].(map[string]any)
-				delete(origin, "incarnation")
-			}
-		}
-		all[string(s4JSON(t, []string{r.Kind, r.Ref.ID, r.Ref.Branch.String()}))] = s4SHA(s4JSON(t, v))
+		all[k] = s4SHA(s4JSON(t, v))
 	})
 	return all
+}
+func s4RowKey(t *testing.T, kind string, ref model.Ref) string {
+	t.Helper()
+	return string(s4JSON(t, []string{kind, ref.ID, ref.Branch.String(), ref.Key}))
 }
 
 func s4ReadAllocators(t *testing.T, s driver.Store) driver.AllocatorInventory {
@@ -363,10 +354,10 @@ func TestUnmarkedScratchStockArchiveCompatibility(t *testing.T) {
 			defer s.Close()
 			before := s4Meta(t, s)
 			rows := s4Rows(t, s)
-			aftercp := s4CheckpointState(t, s)
+			beforeCp := s4CheckpointState(t, s)
 			out, err := s4RunStock(t, binary, proc.endpoint, "pl", "restore", path, "--history", "head")
 			response := strings.TrimSpace(string(out))
-			if err == nil || !strings.Contains(response, "human_presence_required") || before != s4Meta(t, s) || !maps.Equal(rows, s4Rows(t, s)) || !maps.Equal(aftercp, s4CheckpointState(t, s)) {
+			if err == nil || !strings.Contains(response, "human_presence_required") || before != s4Meta(t, s) || !maps.Equal(rows, s4Rows(t, s)) || !maps.Equal(beforeCp, s4CheckpointState(t, s)) {
 				t.Fatalf("unexpected stock restore result: %v, sha256=%s", err, s4SHA(out))
 			}
 			if refusal == "" {
