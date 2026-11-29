@@ -260,7 +260,15 @@ func TestNativeRestoreSelectsFieldContractOnlyAtPublishedMarker(t *testing.T) {
 	workflow := marked.Workflows["issue"]
 	workflow.Transitions = nil
 	marked.Workflows["issue"] = workflow
+	wide := ontology.DefaultDocument()
+	wide.Workflows["issue"] = workflow
+	wide.Types["custom"] = ontology.Type{Name: "Custom", Workflow: "issue", Fields: map[string]ontology.Field{
+		"priority": {Type: "integer"},
+		"template": {Type: "boolean"},
+	}}
 	marker := model.Revision("42")
+	const rankError = "native record bead/item: priority must be an integer from P0 through P4: invalid_params"
+	const flagError = "native record bead/item: template must be a boolean consistent with the record view: invalid_params"
 	for _, tc := range []struct {
 		name         string
 		base         ontology.Document
@@ -268,16 +276,21 @@ func TestNativeRestoreSelectsFieldContractOnlyAtPublishedMarker(t *testing.T) {
 		observed     model.Revision
 		beadRevision model.Revision
 		priority     any
+		template     any
 		wantError    string
 	}{
-		{"historical", legacy, nil, "1", "1", 3, ""},
-		{"matching-declaration-on-other-type", modern, nil, "1", "1", 3, ""},
-		{"legacy-invalid-value", modern, nil, "1", "1", 5, "native record bead/"},
-		{"future-marker", marked, &marker, "41", "41", 3, "migrationRevision"},
-		{"pre-marker-row", marked, &marker, "42", "41", 3, ""},
-		{"pre-marker-invalid-value", marked, &marker, "42", "41", 5, "native record bead/"},
-		{"at-marker", marked, &marker, "42", "42", 3, "native record bead/"},
-		{"after-marker", marked, &marker, "43", "43", 3, "native record bead/"},
+		{"historical", legacy, nil, "1", "1", 3, false, ""},
+		{"matching-declaration-on-other-type", modern, nil, "1", "1", 3, false, ""},
+		{"legacy-invalid-value", modern, nil, "1", "1", 5, false, rankError},
+		{"legacy-invalid-template-and-priority", modern, nil, "1", "1", 5, "invalid", flagError},
+		{"future-marker", marked, &marker, "41", "41", 3, false, "migrationRevision"},
+		{"pre-marker-row", marked, &marker, "42", "41", 3, false, ""},
+		{"pre-marker-invalid-value", marked, &marker, "42", "41", 5, false, rankError},
+		{"pre-marker-declared-range", wide, &marker, "42", "41", 5, false, rankError},
+		{"at-marker", marked, &marker, "42", "42", 3, false, "native record bead/"},
+		{"after-marker", marked, &marker, "43", "43", 3, false, "native record bead/"},
+		{"at-marker-declared-range", wide, &marker, "42", "42", 5, false, ""},
+		{"after-marker-declared-range", wide, &marker, "43", "43", 5, false, ""},
 	} {
 		for _, sourceID := range []string{"ontology/beads-import", "ontology/custom"} {
 			t.Run(tc.name+"/"+sourceID, func(t *testing.T) {
@@ -285,7 +298,7 @@ func TestNativeRestoreSelectsFieldContractOnlyAtPublishedMarker(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				bead, err := json.Marshal(pipeline.Document{ID: "item", Type: "custom", Fields: map[string]any{"status": "todo", "priority": tc.priority, "template": false}})
+				bead, err := json.Marshal(pipeline.Document{ID: "item", Type: "custom", Fields: map[string]any{"status": "todo", "priority": tc.priority, "template": tc.template}})
 				if err != nil {
 					t.Fatal(err)
 				}

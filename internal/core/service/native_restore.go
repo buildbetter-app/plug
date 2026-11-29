@@ -56,31 +56,28 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 		case "bead":
 			var doc pipeline.Document
 			doc, err = decodeDocument(record.Body)
-			if err == nil && doc.ID != record.Ref.ID {
+			if err != nil {
+				break
+			}
+			effective := resolve(doc.Project).ForStoredRevision(record.Revision)
+			if err = violationsError(effective.CheckInputEncoding(doc.Fields)); err != nil {
+				break
+			}
+			if doc.ID != record.Ref.ID {
 				err = failure("invalid_params", "document ID differs from record reference")
+				break
 			}
-			if err == nil {
-				effective := resolve(doc.Project).ForStoredRevision(record.Revision)
-				if err = pipeline.ValidateDocumentEdges(doc, effective); err != nil {
-					break
-				}
-				state := state(doc)
-				// A native image may contain a bead already in any valid
-				// lifecycle status. Validate the final image with the ordinary
-				// field/type/status rules, without treating restore as a new
-				// lifecycle create transition.
-				// Ordinary writes normalize implicit status, priority, template,
-				// and field defaults before this final validation. Do the same
-				// against a detached candidate so legacy native images that omit
-				// those implicit values remain admissible without changing bytes
-				// that the restore publishes.
-				normalized, defaultsViolations := ontology.Defaults(effective, state)
-				if len(defaultsViolations) != 0 {
-					err = violationsError(defaultsViolations)
-				} else if violations := ontology.Validate(effective, &normalized, &normalized, "bead.update", ontology.GuardFacts{}); len(violations) != 0 {
-					err = violationsError(violations)
-				}
+			if err = pipeline.ValidateDocumentEdges(doc, effective); err != nil {
+				break
 			}
+			// Normalize a detached image so omitted historical defaults validate
+			// without changing archived bytes. Restoring an existing lifecycle
+			// status does not represent a create or a status transition.
+			normalized, violations := ontology.Defaults(effective, state(doc))
+			if len(violations) == 0 {
+				violations = ontology.Validate(effective, &normalized, &normalized, "bead.update", ontology.GuardFacts{})
+			}
+			err = violationsError(violations)
 		case "memory":
 			var doc pipeline.MemoryDocument
 			// Restore preserves an existing memory image, including legacy
