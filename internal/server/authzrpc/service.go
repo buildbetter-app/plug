@@ -624,6 +624,11 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			// A receipt hit needs the project permit in effect at entry to
 			// the provider. A miss must leave the live core queue path open.
 			_, replayAuthorityErr = s.workflowModifyAuthority(ctx, by, req.Project)
+			if replayAuthorityErr != nil {
+				// A provider miss can still lead to an authorized ordinary
+				// claim. Keep the receipt probe and any queue reads read-only.
+				ctx = workflowplugin.WithoutReceiptCleanup(ctx)
+			}
 		}
 		out, replayed, replayErr := workflow.ReplayWorkflowClaimNext(ctx, by, req, meta)
 		if replayErr != nil {

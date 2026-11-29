@@ -1023,6 +1023,14 @@ func validateCheckpointEdges(ctx context.Context, items map[string]itemState, va
 	return nil
 }
 
+type deferReceiptCleanupKey struct{}
+
+// WithoutReceiptCleanup lets a queue probe observe the provider without
+// publishing maintenance writes. Replay still checks each receipt's lifetime.
+func WithoutReceiptCleanup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deferReceiptCleanupKey{}, true)
+}
+
 func (p *Provider) load(ctx context.Context) (persisted, pluginapi.Revision, error) {
 	value, revision, err := p.readState(ctx)
 	if err != nil {
@@ -1031,7 +1039,7 @@ func (p *Provider) load(ctx context.Context) (persisted, pluginapi.Revision, err
 	// Ordinary workflow access also performs eligible receipt cleanup. Publish
 	// it with the revision read alongside this complete map, then carry the new
 	// revision into any following mutation. Unfinished runs are never collected.
-	if p.collectExpiredReceipts(&value) {
+	if ctx.Value(deferReceiptCleanupKey{}) != true && p.collectExpiredReceipts(&value) {
 		revision, err = p.state.Put(driver.WithWorkflowReceiptCheck(ctx), stateKey, value, revision)
 		if err != nil {
 			return persisted{}, "", p.mapSaveError(err)

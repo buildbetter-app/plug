@@ -403,6 +403,62 @@ func TestMarkedWorkflowCommitsKeepSuccessAndReplayUnderCurrentAndRevokedReadback
 	}
 }
 
+func TestDeniedMarkedClaimNextLeavesExpiredWorkflowReceiptsForAuthorizedCleanup(t *testing.T) {
+	f := newWorkflowClaimNextFixture(t)
+	ctx := rpc.WithPrincipal(t.Context(), f.by)
+	f.app.Service.delegate = markedWorkflowWriteDelegate{&workflowWriteRevokingDelegate{Service: f.domain}}
+	server := newMarkedWorkflowWriteServer(t, f, ctx)
+	identity, err := service.ClaimNextRequestIdentity(service.ClaimNextRequest{Project: "project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putEmpty := func(key int) {
+		t.Helper()
+		meta := workflowClaimNextMeta("bead.claimNext", key)
+		meta.ClaimNextIdentity = identity
+		if _, found, replayed, err := f.provider.ClaimNext(ctx, f.by, meta.Project, nil, meta); err != nil || found || replayed {
+			t.Fatalf("initial empty receipt %d: found=%v replayed=%v error=%v", key, found, replayed, err)
+		}
+	}
+	const expired, retained = 340, 341
+	putEmpty(expired)
+	f.now = f.now.Add(driver.IdempotencyWindow / 2)
+	putEmpty(retained)
+	f.now = f.now.Add(driver.IdempotencyWindow / 2)
+	before := workflowWriteCheckpoint(t, f)
+	grants := f.facts.Grants
+	f.revoke(t)
+	walks := 0
+	f.app.Service.claimNextPage = func(ctx context.Context, by model.PrincipalRef, req service.ReadyRequest) (service.BeadPage, error) {
+		walks++
+		return f.domain.ClaimNextReadyPage(ctx, by, req)
+	}
+	call := func(key int) workflowClaimNextReply {
+		return markedWorkflowWriteCall(t, ctx, server, "bead.claimNext", map[string]any{}, key)
+	}
+	for _, key := range []int{retained, expired} {
+		workflowClaimNextDenied(t, call(key), "forbidden")
+		if (walks != 0) != (key == expired) {
+			t.Fatalf("key %d: queue walks=%d, only an expired receipt should reach the live queue", key, walks)
+		}
+		after := workflowWriteCheckpoint(t, f)
+		if after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+			t.Fatalf("denied claim for key %d changed the workflow checkpoint", key)
+		}
+	}
+	f.facts.Grants = grants
+	if err := f.source.Replace(f.facts); err != nil {
+		t.Fatal(err)
+	}
+	if reply := call(retained); reply.Error != nil || !reply.Meta.Replayed || string(reply.Result) != "null" {
+		t.Fatalf("authorized empty replay: %+v", reply)
+	}
+	after := workflowWriteCheckpoint(t, f)
+	if after.Generation != before.Generation+1 || !bytes.Contains(after.Payload, []byte("workflow.receipt.gc")) {
+		t.Fatal("authorized replay did not collect the expired receipt")
+	}
+}
+
 func TestMarkedWorkflowInvokeKeepsSuccessWhenAuthorityChangesAfterWrite(t *testing.T) {
 	f := newWorkflowClaimNextFixture(t)
 	ctx := rpc.WithPrincipal(t.Context(), f.by)
