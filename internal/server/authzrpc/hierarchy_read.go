@@ -277,6 +277,46 @@ func (c *Checker) ValidateReadAuthorityBinding(ctx context.Context, principal mo
 	return nil
 }
 
+// ValidateReadAuthorityBindingOnSnapshot performs the final authority fence
+// without opening another reader when the producer already owns a current
+// content snapshot. A committed head or incarnation change is detected from
+// Meta and fails closed before the existing snapshot is used for the binding.
+// This is suitable for reports that must keep content and authority reads on
+// one pinned reader while retaining the same final-generation guarantee.
+func (c *Checker) ValidateReadAuthorityBindingOnSnapshot(ctx context.Context, principal model.PrincipalRef, expected string, snapshot Snapshot) error {
+	if c == nil || len(expected) != sha256.Size*2 || snapshot == nil || nilValue(c.store) || nilValue(c.lease) {
+		return hierarchyUnavailable()
+	}
+	viewSource, ok := snapshot.(interface{ Snapshot() driver.View })
+	if !ok {
+		return hierarchyUnavailable()
+	}
+	view := viewSource.Snapshot()
+	if view.At == nil || !view.Branch.IsZero() {
+		return hierarchyUnavailable()
+	}
+	select {
+	case <-c.lease.Lost():
+		return &model.Error{Data: model.ErrorData{Code: "busy", Retryable: true, Hint: "active storage lease was lost"}}
+	default:
+	}
+	meta, err := c.store.Meta(ctx)
+	if err != nil {
+		return err
+	}
+	if view.Incarnation != meta.Incarnation || view.At.String() != meta.Head.String() {
+		return hierarchyUnavailable()
+	}
+	binding, err := c.ReadAuthorityBinding(ctx, principal, snapshot)
+	if err != nil {
+		return err
+	}
+	if binding != expected {
+		return hierarchyUnavailable()
+	}
+	return nil
+}
+
 func (c *Checker) ParentDisclosure(ctx context.Context, principal model.PrincipalRef, child model.Ref, snapshot Snapshot) (ParentDisclosure, error) {
 	if err := c.requireHierarchyRead(ctx, principal, child, snapshot); err != nil {
 		return ParentDisclosure{}, err
