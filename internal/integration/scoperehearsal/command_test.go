@@ -1035,7 +1035,58 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	owner := model.PrincipalRef{Kind: "user", ID: "user:owner"}
 	ownerCtx := rpc.WithPrincipal(ctx, owner)
 	foreignCtx := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "user", ID: "user:visitor"})
-	result, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, strings.Repeat("a", 32))
+	const invokeKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	t.Run("ephemeral checklist requires atomic membership", func(t *testing.T) {
+		// The portable identity member binds every spelling, retirement and
+		// node allocation counter. The workflow checkpoint owns the run,
+		// checklist, idempotency receipt and provider audit.
+		type snapshot struct {
+			head       string
+			graph      string
+			identities string
+			allocator  string
+			generation uint64
+			checkpoint string
+		}
+		observe := func() snapshot {
+			t.Helper()
+			_, manifest, err := restore.Dump(ctx, store, "full")
+			if err != nil {
+				t.Fatal(err)
+			}
+			identities := manifest.Files["allocator/node-identities.json"]
+			if identities.Size == 0 || identities.SHA256 == "" || manifest.NativeAllocatorDigest == "" || manifest.NativeDigest == "" {
+				t.Fatalf("missing graph or allocation commitments at %s", manifest.NativeHead)
+			}
+			checkpoint, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return snapshot{
+				head: manifest.NativeHead, graph: manifest.NativeDigest, identities: identities.SHA256,
+				allocator: manifest.NativeAllocatorDigest, generation: checkpoint.Generation, checkpoint: hashBytes(checkpoint.Payload),
+			}
+		}
+		before := observe()
+		// The configured 'assigned' relation requires exactly one active
+		// membership for issue. Even the preceding unrestricted item must
+		// remain unissued if the second checklist item cannot be published.
+		checklist := []workflow.ChecklistItem{
+			{Label: "first", Title: "Allowed", Type: "team"},
+			{Label: "second", Title: "Needs a membership", Type: "issue"},
+		}
+		_, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": checklist}, invokeKey)
+		var refusal *wire.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != string(model.CodeUnsupported) || !strings.Contains(refusal.Data.Hint, "membership") {
+			t.Errorf("expected membership refusal, got %+v (%v)", refusal, err)
+		}
+		if after := observe(); before != after {
+			t.Fatalf("refused checklist changed durable state: before=%+v after=%+v", before, after)
+		}
+	})
+	// A permitted invocation under the same principal and key must still
+	// create its item and return the original result on retry.
+	result, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, invokeKey)
 	var created workflow.InvokeResult
 	if err != nil || json.Unmarshal(result.JSON, &created) != nil || len(created.Items) != 1 {
 		t.Fatalf("invoke: %s %v", result.JSON, err)
@@ -1048,7 +1099,7 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	if issued.Head == meta.Head {
 		t.Fatal("workflow creation did not publish its spelling")
 	}
-	again, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, strings.Repeat("a", 32))
+	again, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, invokeKey)
 	if err != nil || !bytes.Equal(again.JSON, result.JSON) {
 		t.Fatalf("invoke retry: %s %v", again.JSON, err)
 	}
