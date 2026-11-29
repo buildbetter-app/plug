@@ -185,6 +185,13 @@ func (s *Service) beginHistoryMemoryAccess(ctx context.Context, by model.Princip
 		return historyMemoryAccess{}, historyMemoryNotFound()
 	}
 	access := historyMemoryAccess{kind: record.Kind, incarnation: r.Snapshot().Incarnation}
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked && record.Kind == "bead" {
+		// A typed ID can reach this reader without a preceding slug lookup.
+		// The retained version supplies content, never authority for its owner.
+		if err := s.authorizeNodeReference(ctx, by, r, ref); err != nil {
+			return historyMemoryAccess{}, err
+		}
+	}
 	if access.kind != "memory" {
 		return access, nil
 	}
