@@ -899,7 +899,7 @@ func TestHierarchyOptInAuthenticatedWriterAndReplay(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatal("authorized create did not persist its child", err)
 	}
-	value, err := hierarchyRaw(rows[0].Ref, rows[0].Revision, rows[0].Body)
+	value, err := (hierarchyImages{}).raw(rows[0].Ref, rows[0].Revision, rows[0].Body)
 	if err != nil || value.Body["project"] != "child-project" {
 		t.Fatal("created child lost its explicit own project", err)
 	}

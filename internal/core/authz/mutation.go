@@ -15,6 +15,16 @@ import (
 // Claim eligibility/leases, ontology, setters and transaction guards remain
 // host responsibilities. This component grants no deputy or transition right.
 func ValidateBeadWrite(method string, before, after model.Record, setter model.PrincipalRef, caller Caller, required []Action) error {
+	return validateBeadWrite(method, before, after, setter, caller, required, false)
+}
+
+// ValidateScopedBeadWrite applies the same immutable assignment checks after
+// the host proved membership and target activity from the tracked graph.
+func ValidateScopedBeadWrite(method string, before, after model.Record, setter model.PrincipalRef, caller Caller, required []Action) error {
+	return validateBeadWrite(method, before, after, setter, caller, required, true)
+}
+
+func validateBeadWrite(method string, before, after model.Record, setter model.PrincipalRef, caller Caller, required []Action, graph bool) error {
 	if method != "bead.claim" && method != "bead.claimNext" && method != "bead.update" {
 		return errors.New("unsupported authorization write adapter")
 	}
@@ -32,7 +42,11 @@ func ValidateBeadWrite(method string, before, after model.Record, setter model.P
 		}
 	}
 	p, ok := before.Body["project"].(string)
-	if !ok || !ValidID(p) {
+	if graph {
+		if _, present := before.Body["project"]; present {
+			return errors.New("migrated record contains a legacy project assignment")
+		}
+	} else if !ok || !ValidID(p) {
 		return errors.New("explicit stored project assignment required")
 	}
 	if p, present := before.Body["parent"]; present && p != nil {

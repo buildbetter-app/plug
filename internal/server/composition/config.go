@@ -90,11 +90,12 @@ type OIDCFactory func(authnoidc.Config) (*authnoidc.Provider, error)
 // ValidatingPre is converted to ontologyops.NoValidatingPre only when the
 // actual host inventory contains no validating-pre bindings.
 type OntologyConfig struct {
-	Source        service.OntologySourceLocator
-	AuthorizeRead ontologyops.AuthorizeRead
-	ValidatingPre ontologymigration.ValidatingPre
-	Authorizer    port.Authorizer
-	EventContext  port.EventContextSource
+	Source             service.OntologySourceLocator
+	AuthorizeRead      ontologyops.AuthorizeRead
+	AuthorizeReadBatch service.ReadBatchAuthorizer
+	ValidatingPre      ontologymigration.ValidatingPre
+	Authorizer         port.Authorizer
+	EventContext       port.EventContextSource
 }
 
 // EventAuthorization is the trusted current-read capability for both ordinary
@@ -116,12 +117,13 @@ type Config struct {
 	NodeReadAccess  service.NodeReadAccess
 	NodeWriteAccess service.NodeWriteAccess
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
-	Authority string
-	Driver    string
-	DSN       string
-	Project   string
-	Address   string
-	UI        bool
+	Authority    string
+	Driver       string
+	DSN          string
+	Project      string
+	DefaultScope *model.ScopeSelector
+	Address      string
+	UI           bool
 	// RollbackWindow refuses newly created user-content kinds without an
 	// actual canonical reverse Beads mapping. It defaults to false and is a
 	// prepared switch-day control; it is never enabled by a live action here.
@@ -623,6 +625,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	var ontologyLocator service.OntologySourceLocator
 	var ontologySnapshot ontology.Snapshot
 	var ontologyReadAuthorize ontologyops.AuthorizeRead
+	var ontologyReadBatch service.ReadBatchAuthorizer
 	var ontologyApplyEnabled bool
 	if config.NativeImportOntology {
 		installed := OntologyConfig{}
@@ -635,14 +638,20 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	if config.Ontology != nil {
 		readAuthorize := config.Ontology.AuthorizeRead
+		ontologyReadBatch = config.Ontology.AuthorizeReadBatch
+		// Inherit the generic batch only alongside its matching scalar policy.
+		// A dedicated ontology policy must supply its own batch authorizer.
 		if readAuthorize == nil && config.AuthorizeRead != nil {
 			readAuthorize = ontologyops.AuthorizeRead(config.AuthorizeRead)
+			if ontologyReadBatch == nil {
+				ontologyReadBatch = service.ReadBatchAuthorizer(config.AuthorizeReadBatch)
+			}
 		}
 		installed := func() bool {
 			return config.Ontology.Authorizer != nil ||
 				(authConfig.AuthorizationInstalled != nil && authConfig.AuthorizationInstalled())
 		}
-		if readAuthorize == nil && (installed() || config.AuthorizeReadBatch != nil || config.EventAuthorization != nil) {
+		if readAuthorize == nil && (installed() || ontologyReadBatch != nil || config.AuthorizeReadBatch != nil || config.EventAuthorization != nil) {
 			return errors.New("composition: installed ontology with configured authorization requires a current read authorizer")
 		}
 		// A nil callback is the canonical absence of an authorization chain in
@@ -816,7 +825,8 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			protectedApplier = writer
 		}
 		ontologyService, err = ontologyops.New(r.Store, r.Lease, ontologyops.Config{
-			Source: ontologyLocator, AuthorizeRead: ontologyReadAuthorize, ValidatingPre: pre,
+			Source: ontologyLocator, AuthorizeRead: ontologyReadAuthorize, AuthorizeReadBatch: ontologyReadBatch, ValidatingPre: pre,
+			ResolveScope:   r.Service.ResolveScopeOverlay,
 			ScopeAdmission: scopeAdmission, Coverage: coverage, ProtectedApplier: protectedApplier, OntologyRefresher: ontology,
 		})
 		if err != nil {
@@ -983,7 +993,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		writeCapacity = min(writeCapacity, max(1, limit-1))
 	}
 	r.RPC, err = rpc.NewForLease(r.ctx, registry, rpc.Config{
-		Incarnation: meta.Incarnation, DefaultProject: config.Project,
+		Incarnation: meta.Incarnation, DefaultProject: config.Project, DefaultScope: config.DefaultScope, ScopeVisible: r.Service.CheckScopeAccess,
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {

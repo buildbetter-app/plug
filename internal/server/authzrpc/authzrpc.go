@@ -246,6 +246,7 @@ func cloneFacts(in authzfixed.Facts) (authzfixed.Facts, error) {
 	}
 	out := in
 	out.Teams = append([]authzfixed.Team(nil), in.Teams...)
+	out.NodeScopes = append([]authzfixed.NodeScope(nil), in.NodeScopes...)
 	out.Projects = append([]authzfixed.Project(nil), in.Projects...)
 	out.Grants = append([]authz.Grant(nil), in.Grants...)
 	return out, nil

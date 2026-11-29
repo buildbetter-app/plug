@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "scopeclosure",
-    srcs = ["build.go", "image.go"],
+    srcs = ["build.go", "image.go", "policy.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/scopeclosure",
     visibility = ["//internal:__subpackages__"],
     deps = [
@@ -13,7 +13,7 @@ go_library(
 
 go_test(
     name = "scopeclosure_test",
-    srcs = ["build_test.go"],
+    srcs = ["build_test.go", "policy_test.go"],
     embed = [":scopeclosure"],
     deps = [
         "//internal/core/model",

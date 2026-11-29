@@ -289,6 +289,12 @@ func (c Changeset) ValidateEvents() error {
 	if len(c.Events) == 0 || len(c.Events) > MaxChangesetEvents || len(c.Changes) == 0 {
 		return fmt.Errorf("event plan must contain 1..%d events for actual changes", MaxChangesetEvents)
 	}
+	createdMembers := map[string]bool{}
+	for _, ch := range c.Changes {
+		if _, allocated := c.Allocations[ch.Ref.ID]; allocated && ch.Op == OpCreate && ch.FromRevision.IsZero() {
+			createdMembers[ch.Ref.ID] = true
+		}
+	}
 	change := -1
 	var ordinary EventDescriptor
 	lastDependent := ""
@@ -320,7 +326,11 @@ func (c Changeset) ValidateEvents() error {
 			}
 			change++
 			ordinary, lastDependent = event, ""
-			if !sameAuditRef(event.Resource.Ref, c.Changes[change].Ref) {
+			if event.Type == EventEdgeCreated {
+				if !createdMembers[event.Resource.Ref.ID] || !c.Changes[change].FromRevision.IsZero() || sameAuditRef(event.Resource.Ref, c.Changes[change].Ref) {
+					return fmt.Errorf("created membership must link its edge change to its newly allocated member")
+				}
+			} else if !sameAuditRef(event.Resource.Ref, c.Changes[change].Ref) {
 				return fmt.Errorf("ordinary event/changed resource mismatch")
 			}
 			if err := validateOrdinaryOp(event.Type, c.Changes[change].Op); err != nil {
@@ -366,7 +376,7 @@ func validateOrdinaryOp(event DurableEventType, op OpKind) error {
 		}
 		return fmt.Errorf("close event needs its close slot or same-slot reason")
 	}
-	expected := map[DurableEventType]OpKind{EventBeadCreated: OpCreate, EventBeadReparented: OpReparent, EventBeadLinked: OpLink, EventBeadUnlinked: OpUnlink, EventBeadCommented: OpComment, EventBeadAttached: OpAttach, EventBeadDeleted: OpDelete, EventBeadClaimed: OpPatch, EventBeadReleased: OpPatch, EventBeadClosed: OpPatch, EventBeadFailed: OpPatch, EventBeadCanceled: OpPatch, EventBeadReopened: OpPatch, EventBeadDeferred: OpPatch, EventBeadLeaseReclaimed: OpPatch}
+	expected := map[DurableEventType]OpKind{EventEdgeCreated: OpCreate, EventBeadCreated: OpCreate, EventBeadReparented: OpReparent, EventBeadLinked: OpLink, EventBeadUnlinked: OpUnlink, EventBeadCommented: OpComment, EventBeadAttached: OpAttach, EventBeadDeleted: OpDelete, EventBeadClaimed: OpPatch, EventBeadReleased: OpPatch, EventBeadClosed: OpPatch, EventBeadFailed: OpPatch, EventBeadCanceled: OpPatch, EventBeadReopened: OpPatch, EventBeadDeferred: OpPatch, EventBeadLeaseReclaimed: OpPatch}
 	if kind, ok := expected[event]; ok && op != kind {
 		return fmt.Errorf("ordinary event/operation mismatch")
 	}

@@ -210,7 +210,7 @@ func (w *Writer) pre(ctx context.Context, p *prepared) error {
 	for _, ref := range p.refs {
 		row := p.writes[ref.ID]
 		if row != nil && row.priorName != "" && row.setBy["name"] != "" {
-			nameEdits = append(nameEdits, NameEdit{Type: row.doc.Type, Setter: row.setBy["name"], Changed: row.doc.Name != row.priorName})
+			nameEdits = append(nameEdits, NameEdit{Type: row.doc.Type, Overlay: row.doc.Project, Setter: row.setBy["name"], Changed: row.doc.Name != row.priorName})
 		}
 	}
 	if len(nameEdits) != 0 {

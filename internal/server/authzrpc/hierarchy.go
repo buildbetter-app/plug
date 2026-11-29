@@ -53,7 +53,12 @@ func (c *Checker) AuthorizeHierarchy(ctx context.Context, stage port.Authorizati
 	if err != nil {
 		return hierarchyUnavailable()
 	}
+	return c.authorizeHierarchyOn(ctx, stage, proposal, reader, base, caller)
+}
+
+func (c *Checker) authorizeHierarchyOn(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, reader port.SnapshotReader, base *slice, caller authz.Caller) error {
 	s := &hierarchySlice{slice: base, staged: map[string]model.Record{}}
+	images := s.images()
 	var batch *hierarchyCheckBatch
 	if c.canBatchHierarchyChecks() {
 		batch = &hierarchyCheckBatch{caller: caller}
@@ -80,7 +85,7 @@ func (c *Checker) AuthorizeHierarchy(ctx context.Context, stage port.Authorizati
 		if value, ok := stored[ref.ID]; ok {
 			return value, nil
 		}
-		value, err := hierarchySource(ctx, reader, ref)
+		value, err := images.source(ctx, reader, ref)
 		if err == nil {
 			stored[ref.ID] = value
 			loaded[ref.ID] = true
@@ -126,7 +131,7 @@ func (c *Checker) AuthorizeHierarchy(ctx context.Context, stage port.Authorizati
 				return hierarchyUnavailable()
 			}
 			seenRows[row.Ref.ID] = struct{}{}
-			value, err := hierarchyRaw(row.Ref, row.Revision, row.Body)
+			value, err := images.raw(row.Ref, row.Revision, row.Body)
 			if err != nil {
 				return hierarchyUnavailable()
 			}
@@ -172,12 +177,12 @@ func (c *Checker) AuthorizeHierarchy(ctx context.Context, stage port.Authorizati
 			return forbidden("hierarchy source mismatch")
 		}
 		if source != nil {
-			before, err := hierarchyRaw(ref, source.Revision, change.Before)
+			before, err := images.raw(ref, source.Revision, change.Before)
 			if err != nil || !reflect.DeepEqual(before.Body, source.Body) {
 				return forbidden("hierarchy source mismatch")
 			}
 		}
-		after, err := hierarchyRaw(ref, model.Natural64(0), change.After)
+		after, err := images.raw(ref, model.Natural64(0), change.After)
 		if err != nil {
 			return forbidden("invalid hierarchy final image")
 		}
@@ -219,7 +224,7 @@ func (c *Checker) AuthorizeHierarchy(ctx context.Context, stage port.Authorizati
 				return forbidden("hierarchy project moves are unsupported")
 			}
 		}
-		target, err := authz.ValidateHierarchyWrite(change.Op.Kind, before, staged, proposal.Principal, caller)
+		target, err := images.ValidateWrite(change.Op.Kind, before, staged, proposal.Principal, caller)
 		if err != nil {
 			return forbidden("invalid hierarchy write image")
 		}
@@ -245,8 +250,8 @@ func (c *Checker) AuthorizeHierarchy(ctx context.Context, stage port.Authorizati
 		}
 	}
 	for id, state := range states {
-		actual, err := authz.HierarchyImage(final[id])
-		expected, expectedErr := authz.HierarchyImage(state)
+		actual, err := images.Image(final[id])
+		expected, expectedErr := images.Image(state)
 		if err != nil || expectedErr != nil || !sameHierarchyParent(actual.Parent, expected.Parent) {
 			return forbidden("hierarchy final parent mismatch")
 		}
@@ -326,6 +331,26 @@ func (s *hierarchySlice) ProjectForBead(ctx context.Context, ref model.Ref) (aut
 		return authz.ProjectBinding{Name: name, Ref: project, Found: found}, nil
 	}
 	return s.slice.ProjectForBead(ctx, ref)
+}
+
+func (s *hierarchySlice) images() hierarchyImages {
+	return hierarchyImages{HierarchyImages: authz.HierarchyImages{Scoped: s.scopes != nil}}
+}
+
+// An unscoped request still needs the current governing scope of each endpoint.
+// A selected scope must contain each endpoint. No parent grant flows to a child.
+func (s *hierarchySlice) requireMember(ctx context.Context, resource authz.Resource) error {
+	if s.scopes == nil {
+		return nil
+	}
+	_, found, err := s.targetBinding(ctx, resource)
+	if err != nil {
+		return hierarchyUnavailable()
+	}
+	if !found {
+		return forbidden("hierarchy target is outside the active scope")
+	}
+	return nil
 }
 
 type hierarchyCheckGroup struct {
@@ -416,10 +441,15 @@ func (c *Checker) checkHierarchyRights(ctx context.Context, s *hierarchySlice, c
 			}
 			parent = *stored
 		}
-		if _, err := authz.HierarchyImage(parent); err != nil {
+		if _, err := s.images().Image(parent); err != nil {
 			return forbidden("hierarchy write not authorized")
 		}
 		requests = append(requests, authz.CheckRequest{Caller: caller, Action: authz.Modify, Resource: authz.Resource{Kind: authz.Bead, Ref: *target.Parent}, Method: method})
+	}
+	for _, req := range requests {
+		if err := s.requireMember(ctx, req.Resource); err != nil {
+			return err
+		}
 	}
 	if batch != nil {
 		indices := make([]int, 0, len(requests))
@@ -512,12 +542,12 @@ func (c *Checker) hierarchyReplay(ctx context.Context, s *hierarchySlice, caller
 	// Current creates may have acquired ordinary comments/leases/metadata since
 	// the receipt. Replay validates their source but does not treat that as a
 	// fresh creation or reapply the original final image.
-	target, err := authz.HierarchyImage(after)
+	target, err := s.images().Image(after)
 	if err != nil || caller.Principal.Kind != "agent" || caller.Principal.Sponsor == nil || caller.Principal.Sponsor.Kind != "user" {
 		return forbidden("hierarchy write not authorized")
 	}
 	if before != nil {
-		if _, err := authz.ValidateHierarchyWrite(model.OpReparent, before, after, proposal.Principal, caller); err != nil {
+		if _, err := s.images().ValidateWrite(model.OpReparent, before, after, proposal.Principal, caller); err != nil {
 			return forbidden("hierarchy write not authorized")
 		}
 	}
@@ -735,6 +765,19 @@ func (c *Checker) AuthorizeHierarchyLifecycle(ctx context.Context, stage port.Au
 		}
 	}
 
+	caller, err := c.callerFor(ctx, proposal.Principal)
+	if err != nil {
+		return authzError(err)
+	}
+	base, err := c.load(ctx, reader, caller)
+	if err != nil {
+		return hierarchyUnavailable()
+	}
+	s := &hierarchySlice{slice: base, staged: map[string]model.Record{}}
+	images := s.images()
+	if images.Scoped && (len(creates) != 0 || c.lifecycle) {
+		return forbidden("scoped hierarchy and close require existing members and a compatible transaction policy")
+	}
 	// Every Change describes the same stored Before and final After for its
 	// target. A create followed by close therefore already contains the reason
 	// comments, first reason and core closedAt in After. Remove ONLY verified
@@ -746,21 +789,20 @@ func (c *Checker) AuthorizeHierarchyLifecycle(ctx context.Context, stage port.Au
 	// The original chain below covers all expectation-only resources, including
 	// staged creates. Do not substitute the hierarchy membership adapter here.
 	hierarchy.Expect = nil
-	staged := map[string]model.Record{}
 	finals := map[string]model.Record{}
 	for _, change := range proposal.Changes {
 		if change.Op.Kind == model.OpClose {
 			continue
 		}
 		if stage != port.AuthorizeReplay {
-			final, err := hierarchyRaw(change.Resource.Ref, model.Natural64(0), change.After)
+			final, err := images.raw(change.Resource.Ref, model.Natural64(0), change.After)
 			if err != nil {
 				return forbidden("invalid hierarchy lifecycle final image")
 			}
 			finals[change.Resource.Ref.ID] = final
 		}
 		if _, created := creates[change.Resource.Ref.ID]; created && stage != port.AuthorizeReplay {
-			image, err := hierarchyRaw(change.Resource.Ref, model.Natural64(0), change.After)
+			image, err := images.raw(change.Resource.Ref, model.Natural64(0), change.After)
 			if err != nil {
 				return forbidden("invalid hierarchy lifecycle final image")
 			}
@@ -771,22 +813,16 @@ func (c *Checker) AuthorizeHierarchyLifecycle(ctx context.Context, stage port.Au
 			if err != nil {
 				return hierarchyUnavailable()
 			}
-			staged[change.Resource.Ref.ID] = image
+			s.staged[change.Resource.Ref.ID] = image
 		}
 		hierarchy.Changes = append(hierarchy.Changes, change)
 	}
-	if err := c.AuthorizeHierarchy(ctx, stage, hierarchy, reader); err != nil {
+	if stage != port.AuthorizeBefore && stage != port.AuthorizeAfter && stage != port.AuthorizeReplay {
+		return forbidden("unsupported hierarchy authorization stage")
+	}
+	if err := c.authorizeHierarchyOn(ctx, stage, hierarchy, reader, base, caller); err != nil {
 		return err
 	}
-	caller, err := c.callerFor(ctx, proposal.Principal)
-	if err != nil {
-		return authzError(err)
-	}
-	base, err := c.load(ctx, reader, caller)
-	if err != nil {
-		return hierarchyUnavailable()
-	}
-	s := &hierarchySlice{slice: base, staged: staged}
 	requests := make([]authz.CheckRequest, 0, len(proposal.Changes)*2+len(proposal.Expect))
 	for _, change := range proposal.Changes {
 		requests = append(requests, authz.CheckRequest{Caller: caller, Action: authz.Modify, Resource: authz.Resource{Kind: authz.Bead, Ref: change.Resource.Ref}, Method: "tx.apply"})
@@ -799,6 +835,11 @@ func (c *Checker) AuthorizeHierarchyLifecycle(ctx context.Context, stage port.Au
 			return forbidden("invalid expectation target")
 		}
 		requests = append(requests, authz.CheckRequest{Caller: caller, Action: authz.Modify, Resource: authz.Resource{Kind: authz.Bead, Ref: expect.Ref}, Method: "tx.apply"})
+	}
+	for _, req := range requests {
+		if err := s.requireMember(ctx, req.Resource); err != nil {
+			return err
+		}
 	}
 	decisions, err := c.chain.Check(ctx, s, requests)
 	if err != nil {
@@ -816,7 +857,7 @@ func (c *Checker) AuthorizeHierarchyLifecycle(ctx context.Context, stage port.Au
 		if change.Op.Kind != model.OpClose {
 			continue
 		}
-		source, err := hierarchySource(ctx, reader, change.Resource.Ref)
+		source, err := images.source(ctx, reader, change.Resource.Ref)
 		if err != nil {
 			return err
 		}
@@ -826,7 +867,7 @@ func (c *Checker) AuthorizeHierarchyLifecycle(ctx context.Context, stage port.Au
 			}
 			continue // current source and rights checked; return the stored response.
 		}
-		after, err := hierarchyRaw(change.Resource.Ref, model.Natural64(0), change.After)
+		after, err := images.raw(change.Resource.Ref, model.Natural64(0), change.After)
 		if err != nil {
 			return forbidden("invalid hierarchy close image")
 		}
@@ -841,18 +882,22 @@ func (c *Checker) AuthorizeHierarchyLifecycle(ctx context.Context, stage port.Au
 			}
 			continue // strict create validation plus verified close reasons above.
 		}
-		before, err := hierarchyRaw(change.Resource.Ref, source.Revision, change.Before)
+		before, err := images.raw(change.Resource.Ref, source.Revision, change.Before)
 		if err != nil || !reflect.DeepEqual(source.Body, before.Body) {
 			return forbidden("hierarchy close source mismatch")
 		}
 		if moves[change.Resource.Ref.ID] {
 			// The hierarchy adapter already checked the ordered parent changes
 			// and the final parent. Close adds no parent or project authority.
-			target, _ := authz.HierarchyImage(after)
+			target, _ := images.Image(after)
 			before = withHierarchyParent(before, target.Parent)
 			after = withHierarchyParent(after, target.Parent)
 		}
-		if err := authz.ValidateBeadWrite("bead.update", before, after, proposal.Principal, caller, []authz.Action{authz.Modify}); err != nil {
+		validate := authz.ValidateBeadWrite
+		if images.Scoped {
+			validate = authz.ValidateScopedBeadWrite
+		}
+		if err := validate("bead.update", before, after, proposal.Principal, caller, []authz.Action{authz.Modify}); err != nil {
 			return forbidden("invalid hierarchy close assignment")
 		}
 	}
@@ -962,4 +1007,32 @@ func (r *hierarchyLifecycleSnapshot) Get(ctx context.Context, refs []model.Ref) 
 }
 func (r *hierarchyLifecycleSnapshot) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
 	return hierarchyLifecycleRead(ctx, r, "observe", keys, func() ([]driver.LockState, error) { return r.SnapshotReader.Observe(ctx, keys) })
+}
+
+// Preserve optional capabilities from the same tracked snapshot. The definition
+// certificate carries a non-JSON provider inventory, so forward it intact.
+func (r *hierarchyLifecycleSnapshot) EdgePropertyDefinitions(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	reader, ok := r.SnapshotReader.(driver.EdgePropertyDefinitionReader)
+	if !ok {
+		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
+	}
+	return reader.EdgePropertyDefinitions(ctx, digest)
+}
+
+func (r *hierarchyLifecycleSnapshot) LookupEdgeProperty(ctx context.Context, q driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error) {
+	reader, ok := r.SnapshotReader.(interface {
+		LookupEdgeProperty(context.Context, driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error)
+	})
+	if !ok {
+		return nil, false, driver.ErrUnsupported
+	}
+	type group struct {
+		Matches []driver.EdgePropertyMatch
+		More    bool
+	}
+	result, err := hierarchyLifecycleRead(ctx, r, "scope-posting", q, func() (group, error) {
+		matches, more, err := reader.LookupEdgeProperty(ctx, q)
+		return group{matches, more}, err
+	})
+	return result.Matches, result.More, err
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -262,4 +264,40 @@ func (s *Service) authorizeNodeReference(ctx context.Context, by model.Principal
 		return failure("authz_not_installed", "scoped principals require an authorization plugin")
 	}
 	return nil
+}
+
+// ResolveScopeOverlay verifies both scope activity and current access before a
+// caller can use the workflow this node supplies to its members.
+func (s *Service) ResolveScopeOverlay(ctx context.Context, by model.PrincipalRef, r driver.Reader, target model.ScopeSelector) (string, error) {
+	if err := target.Validate(); err != nil {
+		return "", failure("invalid_params", err.Error())
+	}
+	if err := s.authorizeNodeReference(ctx, by, r, model.RefByID(target.ID, "0")); err != nil {
+		return "", err
+	}
+	view, err := scopemigration.PolicyAt(ctx, s.store, r)
+	if err != nil {
+		return "", mapped(err)
+	}
+	if view == nil {
+		return "", failure(model.CodeUnsupported, "the typed scope contract requires a published migration")
+	}
+	node, err := view.Target(ctx, target)
+	if errors.Is(err, scopeclosure.ErrInvalid) || errors.Is(err, driver.ErrNotFound) {
+		return "", failure("not_found", "scope was not found")
+	}
+	if err != nil {
+		return "", mapped(err)
+	}
+	return node.Overlay, nil
+}
+
+func (s *Service) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, target model.ScopeSelector) error {
+	r, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	_, err = s.ResolveScopeOverlay(ctx, by, r, target)
+	return err
 }

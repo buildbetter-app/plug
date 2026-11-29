@@ -41,6 +41,7 @@ const (
 	EventMemoryDeleted            DurableEventType = "memory.deleted"
 	EventSyncPushed               DurableEventType = "sync.pushed"
 	EventSyncImported             DurableEventType = "sync.imported"
+	EventEdgeCreated              DurableEventType = "edge.created"
 	EventDerivedUpdated           DurableEventType = "derived.updated"
 	EventDependencyConditionUnmet DurableEventType = "dependency.conditionUnmet"
 
@@ -325,7 +326,7 @@ func validDurableEventType(kind DurableEventType) bool {
 		EventBeadClosed, EventBeadFailed, EventBeadCanceled, EventBeadReopened, EventBeadDeferred,
 		EventBeadLeaseReclaimed, EventGateApproved, EventGateReported, EventGateEscalated, EventOntologyApplied,
 		EventPluginApplied, EventViewSaved, EventViewDeleted, EventMemorySaved, EventMemoryDeleted,
-		EventSyncPushed, EventSyncImported, EventDerivedUpdated, EventDependencyConditionUnmet:
+		EventSyncPushed, EventSyncImported, EventEdgeCreated, EventDerivedUpdated, EventDependencyConditionUnmet:
 		return true
 	default:
 		return false

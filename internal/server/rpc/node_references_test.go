@@ -222,3 +222,71 @@ func TestNodeReferenceLoweringLeavesOpaqueFieldsAndTransactionKeysAlone(t *testi
 		t.Fatal("resolved a slug in an external endpoint")
 	}
 }
+
+func TestScopeSelectorSwitchesWithThePinnedCatalog(t *testing.T) {
+	ctx := context.Background()
+	probe := new(nodeProbe)
+	r := registry(t)
+	if err := rpc.BindService(r, probe); err != nil {
+		t.Fatal(err)
+	}
+	const key = "305fc179-e43f-43df-b556-87bb73436719"
+	scope := model.ScopeSelector{Type: "group", ID: "team-1"}
+	visible := true
+	s := server(t, r, rpc.Config{DefaultProject: "before", DefaultScope: &scope, GraphWriteCapacity: 1, ScopeVisible: func(_ context.Context, _ model.PrincipalRef, got model.ScopeSelector) error {
+		if !visible || got != scope {
+			return &model.Error{Data: model.ErrorData{Code: "not_found"}}
+		}
+		return nil
+	}})
+	const oldCreate = `{"type":"task","fields":{"title":"Old"},"_meta":{"idempotencyKey":"` + key + `","project":"legacy"}}`
+	const scopedCreate = `{"type":"task","name":"Named","membership":{"relation":"assigned","properties":{"primary":true}},"_meta":{"scope":{"type":"group","id":"team-1"},"idempotencyKey":"` + key + `"}}`
+	result(t, call(t, s, ctx, "bead.create", oldCreate))
+	if probe.meta.Project != "legacy" || probe.meta.Scope != nil {
+		t.Fatal(probe.meta)
+	}
+	requireCode(t, call(t, s, ctx, "bead.create", scopedCreate), "invalid_params")
+	if got := result(t, call(t, s, ctx, "server.hello", `{}`)); got["defaultProject"] != "before" || got["defaultScope"] != nil {
+		t.Fatal(got)
+	}
+	probe.enabled = true
+	hello := result(t, call(t, s, ctx, "server.hello", `{}`))
+	if hello["defaultProject"] != nil || hello["defaultScope"].(map[string]any)["id"] != scope.ID {
+		t.Fatal(hello)
+	}
+	const explicitScope = `{"_meta":{"scope":{"type":"group","id":"another-team"}}}`
+	hello = result(t, call(t, s, ctx, "server.hello", explicitScope))
+	if hello["defaultScope"].(map[string]any)["id"] != scope.ID {
+		t.Fatalf("request selector changed the configured default: %v", hello)
+	}
+	withoutDefault := server(t, r, rpc.Config{ScopeVisible: func(context.Context, model.PrincipalRef, model.ScopeSelector) error {
+		t.Fatal("scope visibility called with no configured default")
+		return nil
+	}})
+	if got := result(t, call(t, withoutDefault, ctx, "server.hello", explicitScope)); got["defaultScope"] != nil {
+		t.Fatalf("request invented a server default: %v", got)
+	}
+	visible = false
+	if got := result(t, call(t, s, ctx, "server.hello", explicitScope)); got["defaultScope"] != nil || got["defaultProject"] != nil {
+		t.Fatal("denied default disclosed", got)
+	}
+	visible = true
+	for _, old := range []string{oldCreate, `{"type":"task","name":"Mixed","_meta":{"project":"","scope":{"type":"group","id":"team-1"},"idempotencyKey":"` + key + `"}}`} {
+		got := call(t, s, ctx, "bead.create", old)
+		requireCode(t, got, "scope_selector_removed")
+		details := got["error"].(map[string]any)["data"].(map[string]any)["details"].(map[string]any)
+		if details["input"] != "_meta.project" || details["replacement"] != "_meta.scope" {
+			t.Fatal(details)
+		}
+	}
+	result(t, call(t, s, ctx, "bead.create", scopedCreate))
+	req := probe.request.(service.CreateRequest)
+	if probe.meta.Project != "" || probe.meta.Scope == nil || *probe.meta.Scope != scope || req.Membership == nil || req.Membership.Relation != "assigned" || string(req.Membership.Properties["primary"]) != "true" {
+		t.Fatalf("typed request lost scope or membership: %+v, %+v", probe.meta, req)
+	}
+	const tx = `{"_meta":{"idempotencyKey":"` + key + `"},"changeSet":{"ops":[{"kind":"create","type":"task","name":"Mixed","project":"legacy"}]}}`
+	requireCode(t, call(t, s, ctx, "tx.apply", tx), "scope_selector_removed")
+	requireCode(t, call(t, s, ctx, "bead.create", `{"type":"task","name":"Invalid","_meta":{"scope":{"id":"team-1"},"idempotencyKey":"`+key+`"}}`), "invalid_params")
+	probe.enabled = false
+	result(t, call(t, s, ctx, "bead.create", oldCreate))
+}

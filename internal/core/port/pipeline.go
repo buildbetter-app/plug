@@ -80,11 +80,14 @@ type SelectionSnapshotReader interface {
 }
 
 type Change struct {
-	Resource model.ResourceRef
-	Op       model.Op
-	Before   json.RawMessage
-	After    json.RawMessage
-	SetBy    map[string]string
+	// OntologyOverlay is trusted writer context for a named node. Its persisted
+	// body has no project field.
+	OntologyOverlay string `json:",omitempty"`
+	Resource        model.ResourceRef
+	Op              model.Op
+	Before          json.RawMessage
+	After           json.RawMessage
+	SetBy           map[string]string
 }
 
 type ProposedChange struct {

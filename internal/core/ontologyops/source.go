@@ -12,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -19,6 +20,9 @@ import (
 func New(store ReadStore, lease driver.ActiveLease, cfg Config) (*Service, error) {
 	if store == nil || lease == nil || cfg.Source == nil {
 		return nil, fmt.Errorf("ontology operations require a store, active lease and protected source locator")
+	}
+	if cfg.AuthorizeReadBatch != nil && cfg.AuthorizeRead == nil {
+		return nil, fmt.Errorf("ontology batch read authorization requires its current read authorizer")
 	}
 	if cfg.MaxPlans == 0 {
 		cfg.MaxPlans = 64
@@ -104,6 +108,7 @@ func (s *Service) reader(ctx context.Context, by model.PrincipalRef, at *model.R
 }
 
 type source struct {
+	policy   *scopemigration.PolicyView
 	rebuild  bool
 	document service.OntologySource
 	compiled ontology.Snapshot

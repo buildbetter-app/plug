@@ -44,6 +44,7 @@ const (
 	AuthorityScope ScopeKind = "authority"
 	TeamScope      ScopeKind = "team"
 	ProjectScope   ScopeKind = "project"
+	NodeScope      ScopeKind = "node"
 )
 
 type SubjectRef struct{ Kind, ID string }
@@ -90,7 +91,7 @@ func sameNamespace(a, b Namespace) bool {
 }
 
 func (s Scope) Validate() error {
-	if s.Kind != AuthorityScope && s.Kind != TeamScope && s.Kind != ProjectScope {
+	if s.Kind != AuthorityScope && s.Kind != TeamScope && s.Kind != ProjectScope && s.Kind != NodeScope {
 		return fmt.Errorf("invalid scope kind %q", s.Kind)
 	}
 	return CanonicalRef(s.Ref)
@@ -128,6 +129,7 @@ type CheckRequest struct {
 }
 
 type TransitionContext struct {
+	Scope                model.ScopeSelector `json:",omitzero"`
 	Project, Type        string
 	FromStatus, ToStatus string
 }

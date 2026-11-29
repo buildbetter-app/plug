@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -20,12 +22,208 @@ import (
 // attempt's tracked snapshot. A nil context preserves historical allocation.
 type CreationContextSource func(context.Context, port.SnapshotReader, model.PrincipalRef, model.CreateOp) (*CreateContext, error)
 
+func bindCreationScopes(cs model.ChangeSet, selected *model.ScopeSelector) error {
+	for _, op := range cs.Ops {
+		if op.Create == nil {
+			continue
+		}
+		m := op.Create.Membership
+		if m == nil {
+			if selected != nil {
+				return failure("invalid_params", "scoped create requires a membership relation")
+			}
+			continue
+		}
+		if m.Target == nil && selected != nil {
+			target := *selected
+			m.Target = &target
+		}
+		if m.Target == nil || selected != nil && *m.Target != *selected {
+			return failure("invalid_params", "create membership must identify the selected scope")
+		}
+	}
+	return nil
+}
+
+func (p *prepared) resolveMemberOverlay(ctx context.Context, w *Writer, id string, selected *model.ScopeSelector) (string, error) {
+	if p.memberPolicy == nil {
+		if w.cfg.memberPolicy == nil {
+			return "", failure(model.CodeUnsupported, "verified member policy unavailable")
+		}
+		resolver, err := w.cfg.memberPolicy(ctx, p.snapshot)
+		if err != nil {
+			return "", err
+		}
+		p.memberPolicy = resolver
+	}
+	overlay, deps, err := p.memberPolicy.ResolveOverlay(ctx, id, selected)
+	if err != nil {
+		return "", err
+	}
+	for _, dependency := range deps {
+		if dependency != id {
+			p.guardScope(dependency)
+		}
+	}
+	return overlay, nil
+}
+
+// Secondary point reads also have to be inside a selected scope. A transaction
+// alias can only identify a preceding create already bound to that scope.
+func (p *prepared) verifySecondaryScopeRefs(ctx context.Context, w *Writer, cs model.ChangeSet, selected *model.ScopeSelector) error {
+	refs := map[string]bool{}
+	add := func(r *model.Ref) {
+		if r != nil && r.IsID() {
+			refs[r.ID] = true
+		}
+	}
+	for _, e := range cs.Expect {
+		add(&e.Ref)
+	}
+	for _, op := range cs.Ops {
+		switch {
+		case op.Create != nil:
+			add(op.Create.Parent)
+		case op.Close != nil:
+			for _, e := range op.Close.Expect {
+				add(&e.Ref)
+			}
+		case op.Reparent != nil:
+			add(op.Reparent.Parent)
+		case op.Link != nil && op.Link.TargetKind != model.LinkTargetExternal:
+			add(&op.Link.To)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(refs)) {
+		if _, err := p.resolveMemberOverlay(ctx, w, id, selected); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Writer) authorizeCreationScope(ctx context.Context, by model.PrincipalRef, target model.ScopeSelector, reader port.SnapshotReader) error {
+	if w.cfg.authorizer == nil {
+		return nil
+	}
+	gate, ok := w.cfg.authorizer.(interface {
+		AuthorizeScopeCreate(context.Context, model.PrincipalRef, model.ScopeSelector, port.SnapshotReader) error
+	})
+	if !ok {
+		return failure("authz_unavailable", "scope creation authorization is unavailable")
+	}
+	_, err := invoke(ctx, 100*time.Millisecond, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, gate.AuthorizeScopeCreate(ctx, by, target, reader)
+	})
+	return err
+}
+
 type CreationScope struct {
 	Type, ID, Name, Relation string
 	Fields, Properties       map[string]any
 }
 
+// CreationMembership carries verified policy into the atomic record publication.
+// Only the detached Scopes projection is visible to the prefix hook.
+type CreationMembership struct {
+	Overlay, TargetType, TargetID, Relation, Kind string
+	Indexes                                       []ontology.EdgePropertyIndex
+	PolicyNodes                                   []string
+}
+
+type pendingMembership struct {
+	edge    recordimage.Edge
+	indexes []ontology.EdgePropertyIndex
+	overlay string
+}
+
+func (p *prepared) prepareMembership(ctx context.Context, node *pending, policy *CreationMembership, input *model.CreateMembership) error {
+	if input == nil && policy == nil {
+		return nil
+	}
+	if input == nil || policy == nil || input.Target == nil || policy.TargetID != input.Target.ID || policy.Relation != input.Relation {
+		return failure(model.CodeUnsupported, "unbound scope membership decision")
+	}
+	edge := recordimage.Edge{Kind: policy.Kind, Relation: policy.Relation, Source: recordimage.NodeRef{Type: node.doc.Type, ID: node.ref.ID}, Target: recordimage.NodeRef{Type: policy.TargetType, ID: policy.TargetID}, Properties: input.Properties.Clone()}
+	ref := model.RefByID(edge.StorageID(), model.Natural64(0))
+	states, err := p.snapshot.observe(ctx, []driver.LockKey{{Kind: driver.LockRecord, Ref: &ref}})
+	if err != nil {
+		return err
+	}
+	if len(states) != 1 || states[0].Present || !states[0].Revision.IsZero() {
+		return failure("write_conflict", "scope relationship identity is already reserved")
+	}
+	if p.memberships == nil {
+		p.memberships = map[string]pendingMembership{}
+	}
+	for _, id := range policy.PolicyNodes {
+		p.guardScope(id)
+	}
+	p.memberships[ref.ID] = pendingMembership{edge: edge, indexes: policy.Indexes, overlay: policy.Overlay}
+	return nil
+}
+
+// A prefix and membership were decided from the same pinned target and its
+// governing scopes. An edit of a consulted endpoint in this batch needs a new
+// point proof; never publish the decision under the changed endpoint.
+func (p *prepared) guardScope(id string) {
+	if p.consultedScopes == nil {
+		p.consultedScopes = map[string]bool{}
+	}
+	p.consultedScopes[id] = true
+}
+
+func (p *prepared) checkMembershipTargets(ctx context.Context) error {
+	for id := range p.consultedScopes {
+		if p.changed[id] {
+			return failure("write_conflict", "scope policy has a modified endpoint in this transaction")
+		}
+	}
+	if p.memberPolicy != nil {
+		for _, id := range slices.Sorted(maps.Keys(p.changed)) {
+			node := p.writes[id]
+			if !node.memberPolicyChecked || !node.deleted && !statusChanged(node) {
+				continue
+			}
+			before, err := DecodeDocument(node.before)
+			if err != nil {
+				return err
+			}
+			oldStatus, _ := before.Fields["status"].(string)
+			newStatus, _ := node.doc.Fields["status"].(string)
+			if err := p.memberPolicy.CheckRetirement(ctx, id, node.doc.Type, node.doc.Project, oldStatus, newStatus, node.deleted); err != nil {
+				return err
+			}
+		}
+	}
+	for _, op := range p.external {
+		if p.consultedScopes[op.Result.Ref.ID] {
+			return failure("write_conflict", "scope policy has a modified provider endpoint in this transaction")
+		}
+	}
+	return nil
+}
+
+func (m pendingMembership) publish(ctx context.Context, tx driver.WriteTx, revision uint64) error {
+	edge := m.edge
+	edge.Revision = revision
+	ref := model.RefByID(edge.StorageID(), model.Natural64(0))
+	raw, err := json.Marshal(edge)
+	if err != nil {
+		return err
+	}
+	index, ok := tx.(driver.EdgePropertyIndexWriter)
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	if err := tx.Put(ctx, driver.Record{Ref: ref, Kind: "edge", Body: raw}); err != nil {
+		return err
+	}
+	return index.StageEdgePropertySource(ctx, driver.EdgePropertySource{Anchor: ref, Source: model.Ref{ID: edge.Source.ID}, Relation: edge.Relation, Project: m.overlay, BodyDigest: driver.EdgePropertyBodyDigest(raw), Links: []driver.SourceLink{{Kind: edge.Kind, Relation: edge.Relation, Active: true, To: model.Ref{ID: edge.Target.ID}, Properties: edge.Properties.Clone(), Indexes: m.indexes}}})
+}
+
 type CreateContext struct {
+	Membership                                                             *CreationMembership `json:"-"`
 	Type, Name, Workflow, OntologyDigest, GlobalPrefix, ExpectedResolverID string
 	Fields                                                                 map[string]any
 	Principal                                                              model.PrincipalRef
@@ -41,6 +239,11 @@ func WithCreationIdentity(source CreationContextSource, resolver PrefixResolver)
 }
 
 func (w *Writer) creationPolicy(ctx context.Context, p *prepared, by model.PrincipalRef, op *model.CreateOp) (*CreateContext, error) {
+	if op.Membership != nil {
+		if err := w.authorizeCreationScope(ctx, by, *op.Membership.Target, p.snapshot); err != nil {
+			return nil, err
+		}
+	}
 	if w.cfg.creationContext == nil {
 		active, err := p.nodeIdentityEnabled(ctx, w)
 		if err != nil {

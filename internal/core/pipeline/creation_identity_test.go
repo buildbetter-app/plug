@@ -254,3 +254,29 @@ func TestPrefixHookCannotMintWithBuiltInResolverIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestScopeMembershipCannotCreateOrConsumeAnIDBeforeMigration(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	scoped := namedOp("blocked")
+	scoped.Create.Name = ""
+	scoped.Create.Membership = &model.CreateMembership{Target: &model.ScopeSelector{Type: "group", ID: "target"}, Relation: "assigned"}
+	before, err := h.store.Meta(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = w.Apply(t.Context(), by, model.ChangeSet{Ops: []model.Op{scoped}}, meta(851))
+	var rejected *model.Error
+	if !errors.As(err, &rejected) || rejected.Data.Code != model.CodeUnsupported {
+		t.Fatalf("pre-migration scoped create: %v", err)
+	}
+	after, err := h.store.Meta(t.Context())
+	if err != nil || after.Head != before.Head {
+		t.Fatalf("legacy store changed: %+v %v", after, err)
+	}
+	ordinary := namedOp("allowed")
+	ordinary.Create.Name = ""
+	if _, err := w.Apply(t.Context(), by, model.ChangeSet{Ops: []model.Op{ordinary}}, meta(852)); err != nil {
+		t.Fatalf("legacy creation: %v", err)
+	}
+}

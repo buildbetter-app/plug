@@ -961,6 +961,22 @@ live server working until the migration boundary.
    In one changeset, create a scopeable node, publish its declared membership
    edge and bind the creation-time prefix decision to the same verified
    scope. Check the membership and grant again at publication and on replay.
+   The migrated catalog accepts `_meta.scope` on server discovery, ontology
+   reads and supported graph writes as each handler acquires a pinned scope
+   reader. For a named create, `membership` supplies `relation` and
+   `properties` and `_meta.scope` supplies the target. Within a transaction,
+   a create can supply its own typed `membership.target`. Each committed
+   membership binds the immutable target ID to its creation decision. Before
+   cutover the deployed ledger continues to use its legacy catalog. Slice 9
+   requires the complete public method and consumer inventory to switch.
+   A YAML `defaultScope` map has exactly `type` and `id`. Discovery only
+   returns that default after checking access to the active scope node.
+   Scoped creation publishes the node, allocation, slug and validated membership
+   in one revision. Deleting either endpoint of an active membership or moving
+   its target to an ineligible status requires retiring or reassigning that edge.
+   Slice 5 refuses these requests while the edge is active and allows a proven
+   zero-edge retirement. Implement atomic reassignment and edge archival in
+   slice 6, and rehearse both before the slice 9 cutover.
 6. **Core reads and writes.** Convert ready, list, history, claim, blocked,
    cycles, gates, brief, compact, and workflow joins to generic scope
    selection. Add cursor commitments, scope budgets and claim rechecks.

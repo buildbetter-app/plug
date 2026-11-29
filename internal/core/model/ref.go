@@ -3,6 +3,9 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type Ref struct {
@@ -106,6 +109,30 @@ func (r *Ref) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*r = decoded
+	return nil
+}
+
+// ScopeSelector names a compiled scope type and an immutable node ID.
+// Reference spelling is resolved by the transport before policy evaluation.
+type ScopeSelector struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+// ValidOntologyKey is the grammar used for authored ontology map keys.
+func ValidOntologyKey(key string) bool {
+	return key != "" && !strings.ContainsAny(key, ". /\\\t\r\n*")
+}
+
+// Validate checks syntax only. The graph authenticates the immutable ID,
+// active node type and scope declaration at the caller's pinned revision.
+func (s ScopeSelector) Validate() error {
+	if !ValidOntologyKey(s.Type) || !utf8.ValidString(s.Type) || strings.ContainsFunc(s.Type, unicode.IsControl) || strings.TrimSpace(s.Type) != s.Type {
+		return fmt.Errorf("invalid scope type")
+	}
+	if s.ID == "" || !utf8.ValidString(s.ID) || strings.TrimSpace(s.ID) != s.ID || strings.ContainsFunc(s.ID, unicode.IsControl) {
+		return fmt.Errorf("invalid scope id")
+	}
 	return nil
 }
 

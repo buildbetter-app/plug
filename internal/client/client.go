@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 type Transport interface {
@@ -20,6 +21,7 @@ type Client struct {
 	transport   Transport
 	catalog     *wire.Catalog
 	nodeCatalog *wire.Catalog
+	scope       *model.ScopeSelector
 	project     string
 	agent       string
 	sequence    atomic.Uint64
@@ -38,6 +40,19 @@ func New(transport Transport, project, agent string) (*Client, error) {
 		return nil, err
 	}
 	return &Client{transport: transport, catalog: catalog, nodeCatalog: nodes, project: project, agent: agent}, nil
+}
+
+// NewScoped addresses one declared scope on a migrated ledger.
+func NewScoped(transport Transport, scope model.ScopeSelector, agent string) (*Client, error) {
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
+	c, err := New(transport, "", agent)
+	if err != nil {
+		return nil, err
+	}
+	c.scope = &scope
+	return c, nil
 }
 
 // Project returns the client's default project for commands whose wire
@@ -60,6 +75,12 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any,
 		return result, err
 	}
 	catalog := c.catalog
+	if c.scope != nil {
+		if !wire.ScopedMethod(method) {
+			return result, c.nodeCatalog.NewError("unsupported", "this method does not yet support a typed scope", nil)
+		}
+		catalog = c.nodeCatalog
+	}
 	desc, ok := catalog.Descriptor(method)
 	if !ok {
 		catalog = c.nodeCatalog
@@ -90,7 +111,7 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any,
 	for k, v := range params {
 		copy[k] = v
 	}
-	copy["_meta"] = wire.Meta{Project: c.project, Agent: c.agent, IdempotencyKey: key}
+	copy["_meta"] = wire.Meta{Project: c.project, Scope: c.scope, Agent: c.agent, IdempotencyKey: key}
 	paramsJSON, err := json.Marshal(copy)
 	if err != nil {
 		return result, err

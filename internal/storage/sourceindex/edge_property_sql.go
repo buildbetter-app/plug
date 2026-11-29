@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -16,6 +17,7 @@ import (
 
 type propertyEpoch struct {
 	observed                             map[string]uint64
+	receiptProgress                      *ReceiptProgress
 	Generation, Through, RelationThrough uint64
 	Ontology, Definitions, Publication   string
 	Catalog                              driver.EdgePropertyCatalog
@@ -52,11 +54,11 @@ func (d Dialect) propertyEpoch(ctx context.Context, sqlTx SQL, inc string, at ui
 	// Older epochs encoded the complete inventory as an unpartitioned map.
 	// Those epochs retain exact-generation reads until explicitly rebuilt.
 	if len(providers) > 0 && providers[0] == '[' {
-		var source []driver.CheckpointSources
+		var source []propertyProviderState
 		if err := json.Unmarshal(providers, &source); err != nil || len(source) != 1 || source[0].Metadata == nil {
 			return e, false, driver.ErrUnsupported
 		}
-		e.Sources = source[0]
+		e.Sources, e.receiptProgress = source[0].CheckpointSources, source[0].ReceiptProgress
 	} else if err := json.Unmarshal(providers, &e.Sources.Contributors); err != nil {
 		return e, false, err
 	}
@@ -115,11 +117,21 @@ func (d Dialect) readPropertyEpoch(ctx context.Context, tx SQL, meta driver.Meta
 	if err != nil {
 		return e, err
 	}
-	if err := d.checkPropertySources(ctx, tx, e.Sources, gens, nil, false); err != nil {
+	observedSources := e.Sources
+	if p := e.receiptProgress; p != nil {
+		if !p.Covers(e.certificate(meta, at)) {
+			return e, driver.ErrCheckpointConflict
+		}
+		observedSources.Contributors = maps.Clone(e.Sources.Contributors)
+		observedSources.Contributors[p.Namespace] = p.Through
+	}
+	if err := d.checkPropertySources(ctx, tx, observedSources, gens, nil, false); err != nil {
 		return e, err
 	}
-	for key, v := range e.Sources.Contributors {
-		gens[key] = v
+	for key := range e.Sources.Contributors {
+		if _, present := gens[key]; !present {
+			gens[key] = 0
+		}
 	}
 	e.observed = gens
 	return e, nil
@@ -418,4 +430,71 @@ func (d Dialect) checkPropertySources(ctx context.Context, tx SQL, s driver.Chec
 		}
 		return raw, err
 	})
+}
+
+// ReceiptProgress is separate from the immutable installation inputs. Older
+// binaries ignore it and continue to require exact contributor generations.
+type propertyProviderState struct {
+	driver.CheckpointSources
+	ReceiptProgress *ReceiptProgress `json:"receiptProgress,omitempty"`
+}
+
+// VerifyReceiptPublication runs inside the checkpoint CAS under the same Head
+// fence as an epoch installation. A gap leaves the old proof untouched.
+func (d Dialect) VerifyReceiptPublication(ctx context.Context, tx SQL, meta driver.Meta, key string, before *driver.Checkpoint, next driver.Checkpoint) error {
+	head, err := meta.Head.Uint64()
+	if err != nil {
+		return err
+	}
+	e, ok, err := d.propertyEpoch(ctx, tx, meta.Incarnation, head)
+	if err != nil || !ok || e.Publication == "" || e.Sources.Metadata == nil {
+		return err
+	}
+	expected, contributor := e.Sources.Contributors[key]
+	if !contributor || key != driver.SourcePlaneWorkflowNamespaceV1 {
+		return nil
+	}
+	cert := e.certificate(meta, head)
+	if p := e.receiptProgress; p != nil {
+		if !p.Covers(cert) {
+			return nil
+		}
+		expected = p.Through
+	}
+	if next.Generation == 0 || expected != next.Generation-1 {
+		return nil
+	}
+	if before == nil {
+		before = &driver.Checkpoint{Generation: expected}
+		if expected != 0 {
+			b := bindings{d: d}
+			where := " WHERE key=" + b.add(d.key(key)) + " AND generation=" + b.add(d.revision(expected))
+			err := tx.QueryRowContext(ctx, "SELECT payload FROM "+d.table("checkpoints")+where, b.args...).Scan(&before.Payload)
+			if errors.Is(err, sql.ErrNoRows) {
+				return driver.ErrCheckpointConflict
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	progress := AdvanceReceipt(cert, e.receiptProgress, *before, next)
+	if progress == nil {
+		return nil
+	}
+	providers, err := json.Marshal([]propertyProviderState{{CheckpointSources: e.Sources, ReceiptProgress: progress}})
+	if err != nil {
+		return err
+	}
+	b := bindings{d: d}
+	query := "UPDATE " + d.table("edge_property_epochs") + " SET providers=" + b.add(providers) + " WHERE incarnation=" + b.add(meta.Incarnation) + " AND generation=" + b.add(d.revision(e.Generation)) + " AND publication_digest=" + b.add(e.Publication)
+	result, err := tx.ExecContext(ctx, query, b.args...)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return driver.ErrCheckpointConflict
+	}
+	return err
 }

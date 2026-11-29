@@ -262,17 +262,14 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 		return port.WriteOutcome{}, err
 	}
 	if strings.TrimSpace(meta.Project) == "" {
-		// After migration a new node can have an empty set of memberships.
-		// The writer validates the declared cardinality before allocating its ID.
-		unscopedCreate := false
-		if method == "bead.create" && meta.Project == "" {
-			var err error
-			unscopedCreate, err = s.nodeIdentityEnabled(ctx)
-			if err != nil {
-				return port.WriteOutcome{}, err
-			}
+		if meta.Project != "" || (method != "bead.create" && method != "tx.apply" && meta.Scope == nil) {
+			return port.WriteOutcome{}, failure("project_required", "supply a project")
 		}
-		if !unscopedCreate {
+		marked, err := s.nodeIdentityEnabled(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		if !marked {
 			return port.WriteOutcome{}, failure("project_required", "supply a project")
 		}
 	}
@@ -512,7 +509,7 @@ func (s *Service) create(ctx context.Context, by model.PrincipalRef, req CreateR
 			return port.WriteOutcome{}, err
 		}
 	}
-	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: req.Type, Name: req.Name, Slug: req.Slug, Fields: req.Fields, Parent: req.Parent, Project: meta.Project, TargetStatus: req.TargetStatus}}}}
+	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: req.Type, Membership: req.Membership, Name: req.Name, Slug: req.Slug, Fields: req.Fields, Parent: req.Parent, Project: meta.Project, TargetStatus: req.TargetStatus}}}}
 	return s.apply(ctx, by, "bead.create", cs, meta, outcomeRequired)
 }
 

@@ -351,7 +351,7 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	if !ok {
 		return driver.ErrUnsupported
 	}
-	if err := stage.StageCheckpoint(ctx, m.Key, m.Expected, m.Payload); err != nil {
+	if err := m.Stage(ctx, stage); err != nil {
 		return err
 	}
 	header := driver.ChangesetHeader{Incarnation: m.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"}, LockKeys: keys}

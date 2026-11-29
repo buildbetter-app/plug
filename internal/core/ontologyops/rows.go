@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologymigration"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -21,6 +23,8 @@ import (
 // migrated wire format. Ontology field-contract markers can predate that cutover.
 type rowCatalog struct {
 	identity  bool
+	policy    *scopemigration.PolicyView
+	selector  *model.ScopeSelector
 	members   map[string]string
 	documents map[string]ontology.Document
 	snapshot  ontology.Snapshot
@@ -127,6 +131,16 @@ func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, 
 			return nil, failure("invalid_params", "bead enumeration changed storage snapshot")
 		}
 		for _, record := range page.Items {
+			if catalog.policy != nil {
+				member, err := catalog.policy.Member(ctx, record.Ref.ID, catalog.selector)
+				if errors.Is(err, scopeclosure.ErrNotMember) {
+					continue
+				}
+				if err != nil {
+					return nil, mapped(err)
+				}
+				catalog.members[record.Ref.ID] = member.Overlay
+			}
 			doc, err := catalog.decode(record)
 			if err != nil || record.Kind != "bead" || !record.Ref.IsID() || !record.Ref.Branch.IsZero() || doc.ID != record.Ref.ID {
 				return nil, failure("invalid_params", "unsupported or corrupt stored bead image")

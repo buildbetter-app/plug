@@ -141,6 +141,14 @@ func hasDocument(raw []byte) bool {
 	return len(raw) != 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
+func decodeChangeDocument(raw []byte, change port.Change) (pipeline.Document, error) {
+	doc, err := decodeDocument(raw)
+	if err == nil && doc.Name != "" {
+		doc.Project = change.OntologyOverlay
+	}
+	return doc, err
+}
+
 func violationsError(violations []ontology.Violation) error {
 	if len(violations) == 0 {
 		return nil
@@ -228,7 +236,7 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 		if change.Op.Kind == model.OpClose && lastClose[statusResource(change.Resource)] != i {
 			continue
 		}
-		doc, err := decodeDocument(change.After)
+		doc, err := decodeChangeDocument(change.After, change)
 		if err != nil {
 			return nil, err
 		}
@@ -247,7 +255,7 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 			if !hasDocument(change.Before) {
 				return nil, failure("invalid_params", "gate operation requires an existing bead")
 			}
-			before, err := decodeDocument(change.Before)
+			before, err := decodeChangeDocument(change.Before, change)
 			if err != nil {
 				return nil, failure("internal_error", "invalid prior gate bead")
 			}
@@ -460,7 +468,7 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 			if !hasDocument(change.After) {
 				continue
 			}
-			doc, err := decodeDocument(change.After)
+			doc, err := decodeChangeDocument(change.After, change)
 			if err != nil {
 				return failure("internal_error", "invalid proposed gate bead")
 			}
@@ -504,7 +512,7 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 				delete(graph, change.Resource.Ref.ID)
 				continue
 			}
-			doc, err := decodeDocument(change.After)
+			doc, err := decodeChangeDocument(change.After, change)
 			if err != nil {
 				return failure("internal_error", "invalid proposed bead")
 			}
@@ -515,7 +523,7 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		if change.Resource.Kind != "bead" || !hasDocument(change.After) {
 			continue
 		}
-		doc, err := decodeDocument(change.After)
+		doc, err := decodeChangeDocument(change.After, change)
 		if err != nil {
 			return err
 		}
@@ -525,7 +533,7 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		after := nodeState(o.effective(doc.Project), doc)
 		var before *ontology.BeadState
 		if hasDocument(change.Before) {
-			old, err := decodeDocument(change.Before)
+			old, err := decodeChangeDocument(change.Before, change)
 			if err != nil {
 				return failure("internal_error", "invalid prior bead")
 			}
@@ -694,7 +702,7 @@ func (o *Ontology) closeSettlement(p port.ProposedChange) bool {
 		if c.Resource.Kind != "bead" || !hasDocument(c.Before) {
 			return false
 		}
-		before, err := decodeDocument(c.Before)
+		before, err := decodeChangeDocument(c.Before, c)
 		if err != nil {
 			return false
 		}
@@ -708,7 +716,7 @@ func (o *Ontology) closeSettlement(p port.ProposedChange) bool {
 	if first.Resource.Kind != "bead" || first.Op.Kind != model.OpPatch || first.Op.Patch == nil || len(first.Op.Patch.Fields) != 0 || !hasDocument(first.Before) {
 		return false
 	}
-	before, err := decodeDocument(first.Before)
+	before, err := decodeChangeDocument(first.Before, first)
 	if err != nil {
 		return false
 	}

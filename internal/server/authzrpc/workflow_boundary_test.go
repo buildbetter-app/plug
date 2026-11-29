@@ -8,8 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
@@ -229,5 +231,81 @@ func TestWorkflowGetProjectsIncomingAndOutgoingOrdinaryNeighbors(t *testing.T) {
 		if allowed == in && (link.From != in.ID || link.To.ID != item.ID) || allowed == out && (link.From != item.ID || link.To.ID != out.ID) || string(link.Properties["weight"]) != "3" {
 			t.Fatalf("wrong permitted relation: %+v", link)
 		}
+	}
+}
+
+type partitionPolicy struct {
+	scopePolicy
+	selector model.ScopeSelector
+	id       string
+}
+
+func (p partitionPolicy) ProviderPartition(_ context.Context, id string) (string, bool, error) {
+	return "physical", id == p.id, nil
+}
+func (p partitionPolicy) Member(_ context.Context, id string, selector *model.ScopeSelector) (scopeclosure.MemberPolicy, error) {
+	if id != p.id || selector != nil && *selector != p.selector {
+		return scopeclosure.MemberPolicy{}, scopeclosure.ErrNotMember
+	}
+	return scopeclosure.MemberPolicy{Scope: p.selector, Overlay: "workflow-overlay"}, nil
+}
+
+func TestMarkedWorkflowAuthorizationProvesProviderPartitionAtEveryStage(t *testing.T) {
+	policy := partitionPolicy{id: "workflow:item/one", selector: model.ScopeSelector{Type: "collection", ID: "node"}}
+	base := &slice{selected: &policy.selector, scopes: &scopeFactsView{policy: policy}}
+	ctx := context.Background()
+	ref := model.Ref{ID: policy.id}
+	image := []byte(`{"id":"workflow:item/one","project":"physical"}`)
+	change := port.Change{Resource: model.ResourceRef{Kind: "workflow_item", Ref: ref}, Before: image, After: image, Op: model.Op{Kind: model.OpPatch}}
+	propose := func(ch port.Change, stage port.AuthorizationStage, physical string, want bool) {
+		t.Helper()
+		p := port.ProposedChange{Changes: []port.Change{ch}, Meta: model.WriteMeta{Method: "bead.update", Project: physical}}
+		facts, err := sourceAuthorizationSlice(ctx, base, stage, p)
+		if want {
+			if err != nil || facts != base {
+				t.Fatalf("lost scoped authority: %v", err)
+			}
+		} else {
+			workflowBoundaryError(t, err, "forbidden")
+		}
+	}
+	for _, stage := range []port.AuthorizationStage{port.AuthorizeBefore, port.AuthorizeAfter, port.AuthorizeReplay} {
+		propose(change, stage, "", true)
+		propose(change, stage, "physical", true)
+		propose(change, stage, "workflow-overlay", false)
+		absent := change
+		absent.Resource.Ref = model.Ref{ID: "workflow:item/missing"}
+		propose(absent, stage, "physical", false)
+		other := model.ScopeSelector{Type: "collection", ID: "foreign"}
+		base.selected = &other
+		propose(change, stage, "", false)
+		base.selected = &policy.selector
+	}
+	for _, bad := range []string{`{"id":"workflow:item/one","project":"workflow-overlay"}`, `{"id":"other","project":"physical"}`,
+		`{"id":"workflow:item/one","Project":"physical"}`, `{"id":"other","id":"workflow:item/one","project":"physical"}`} {
+		for _, stage := range []port.AuthorizationStage{port.AuthorizeBefore, port.AuthorizeAfter} {
+			ch := change
+			ch.Before = []byte(bad)
+			propose(ch, stage, "", false)
+			ch.Before, ch.After = image, []byte(bad)
+			propose(ch, stage, "", false)
+		}
+	}
+	ch := change
+	ch.After = nil
+	propose(ch, port.AuthorizeAfter, "", false)
+	ch.Op.Kind = model.OpClose
+	propose(ch, port.AuthorizeAfter, "", true)
+
+	// A slash-shaped name alone cannot refer to a provider item even for
+	// an unscoped public read. Source-facing aliases await a pinned resolver.
+	base.selected = nil
+	ok, err := base.AdmitResource(ctx, authz.Resource{Kind: authz.Bead, Ref: model.Ref{ID: "workflow:item/invented"}})
+	if err != nil || ok {
+		t.Fatalf("invented provider identity admitted: %v / %v", ok, err)
+	}
+	ok, err = (&GuardedService{}).sourceReadAddress(ctx, authz.Caller{}, base, ref, "physical", "bead.get")
+	if err != nil || ok {
+		t.Fatalf("source alias admitted without a pinned resolver: %v / %v", ok, err)
 	}
 }

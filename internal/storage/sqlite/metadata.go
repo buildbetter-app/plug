@@ -14,6 +14,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 func canonicalPart(value string) bool {
@@ -279,6 +280,15 @@ func (s *Store) saveCheckpoint(ctx context.Context, value driver.ActiveLease, ke
 			return fmt.Errorf("sqlite: checkpoint generation exhausted")
 		}
 		result = driver.Checkpoint{Generation: expected + 1, Payload: payload}
+		if driver.WorkflowReceiptCheckRequested(ctx, key) {
+			meta, err := readMeta(ctx, c)
+			if err != nil {
+				return err
+			}
+			if err := sourceindex.SQLite.VerifyReceiptPublication(ctx, c, meta, key, &current, result); err != nil {
+				return err
+			}
+		}
 		_, err = c.ExecContext(ctx, `INSERT INTO checkpoints(key,generation,payload) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET generation=excluded.generation,payload=excluded.payload`, key, revKey(expected+1), payload)
 		return err
 	})

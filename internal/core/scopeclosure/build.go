@@ -31,10 +31,10 @@ func BuildContext(ctx context.Context, snapshot ontology.Snapshot, binding Bindi
 		return Image{}, ErrBudget
 	}
 	b := budget{Limits: limits, ctx: ctx}
-	return buildPartition(ctx, snapshot, binding, nodes, edges, &b)
+	return buildPartition(ctx, snapshot, binding, nodes, edges, &b, true)
 }
 
-func buildPartition(ctx context.Context, snapshot ontology.Snapshot, binding Binding, nodes []Node, edges []Edge, b *budget) (Image, error) {
+func buildPartition(ctx context.Context, snapshot ontology.Snapshot, binding Binding, nodes []Node, edges []Edge, b *budget, localClosure bool) (Image, error) {
 	if err := b.use(len(nodes)); err != nil {
 		return Image{}, err
 	}
@@ -98,7 +98,7 @@ func buildPartition(ctx context.Context, snapshot ontology.Snapshot, binding Bin
 			return Image{}, fmt.Errorf("%w: invalid endpoints of relation %q", ErrInvalid, edge.Relation)
 		}
 		targetRules := snapshot.Effective(target.SourceOverlay)
-		if r.Membership.AllowNestedScopes && target.SourceOverlay != binding.Overlay && targetRules.ScopeSource(edge.Relation, edge.Kind, target.Type) {
+		if localClosure && r.Membership.AllowNestedScopes && target.SourceOverlay != binding.Overlay && targetRules.ScopeSource(edge.Relation, edge.Kind, target.Type) {
 			// This partition does not own the target's outgoing edges. An empty
 			// local list cannot certify the absence of more remote ancestors.
 			return Image{}, fmt.Errorf("%w: nested membership requires another overlay", ErrCoverage)
@@ -121,14 +121,17 @@ func buildPartition(ctx context.Context, snapshot ontology.Snapshot, binding Bin
 		}
 		groups[edge.Relation][edge.Source] = append(groups[edge.Relation][edge.Source], edge)
 	}
-	sourceDigest, err := digest("plug/scope-closure/source/1", struct {
-		Nodes []Node
-		Edges []Edge
-	}{sorted, relevant})
-	if err != nil {
-		return Image{}, err
+	image := Image{Binding: binding, OntologyDigest: snapshot.Digest(), Rows: []Row{}, Overlays: []OverlayRow{}}
+	if localClosure {
+		digest, err := digest("plug/scope-closure/source/1", struct {
+			Nodes []Node
+			Edges []Edge
+		}{sorted, relevant})
+		if err != nil {
+			return Image{}, err
+		}
+		image.SourceDigest = digest
 	}
-	image := Image{Binding: binding, OntologyDigest: snapshot.Digest(), SourceDigest: sourceDigest, Rows: []Row{}, Overlays: []OverlayRow{}}
 	names := make([]string, 0, len(defs.ScopeRelations))
 	for name, r := range defs.ScopeRelations {
 		if !r.Archived {
@@ -150,8 +153,10 @@ func buildPartition(ctx context.Context, snapshot ontology.Snapshot, binding Bin
 				return Image{}, err
 			}
 		}
-		if err := buildRows(name, r.EdgeKind, outgoing, &image, b); err != nil {
-			return Image{}, err
+		if localClosure {
+			if err := buildRows(name, r.EdgeKind, outgoing, &image, b, nil); err != nil {
+				return Image{}, err
+			}
 		}
 	}
 	slices.SortFunc(image.Rows, func(a, b Row) int {
@@ -218,7 +223,7 @@ func validateGroup(relation string, rule ontology.ScopeMembership, source string
 // the shortest distance for reads and the longest for enforcing the nesting
 // limit even when a shorter direct path also exists. Repeated DAG paths are
 // merged at every node before propagation.
-func buildRows(name, kind string, outgoing map[string][]Edge, image *Image, b *budget) error {
+func buildRows(name, kind string, outgoing map[string][]Edge, image *Image, b *budget, nested func(string) bool) error {
 	type distances struct{ shortest, longest int }
 	parents := map[string]int{}
 	children := map[string][]string{}
@@ -264,9 +269,11 @@ func buildRows(name, kind string, outgoing map[string][]Edge, image *Image, b *b
 			if err := merge(parent, distances{1, 1}); err != nil {
 				return err
 			}
-			for id, d := range known[parent] {
-				if err := merge(id, distances{d.shortest + 1, d.longest + 1}); err != nil {
-					return err
+			if nested == nil || nested(child) {
+				for id, d := range known[parent] {
+					if err := merge(id, distances{d.shortest + 1, d.longest + 1}); err != nil {
+						return err
+					}
 				}
 			}
 			parents[child]--
@@ -296,11 +303,15 @@ func ResolveOverlays(ctx context.Context, snapshot ontology.Snapshot, binding Bi
 // ResolveOverlaysWithStatus resolves provider lifecycle states through the
 // member's selected workflow before validating active membership endpoints.
 func ResolveOverlaysWithStatus(ctx context.Context, snapshot ontology.Snapshot, binding Binding, nodes []Node, edges []Edge, limits Limits, status func(Node, ontology.Effective) (string, error)) (map[string]string, map[string]string, error) {
+	b := budget{Limits: limits, ctx: ctx}
+	return resolveOverlays(ctx, snapshot, binding, nodes, edges, &b, status, nil)
+}
+
+func resolveOverlays(ctx context.Context, snapshot ontology.Snapshot, binding Binding, nodes []Node, edges []Edge, b *budget, status func(Node, ontology.Effective) (string, error), point *policyPoint) (map[string]string, map[string]string, error) {
 	if !binding.valid() || binding.Overlay != "" || snapshot.Digest() == "" {
 		return nil, nil, ErrCoverage
 	}
-	b := budget{Limits: limits, ctx: ctx}
-	if limits.MaxDepth < 1 || limits.MaxRows < 1 || limits.MaxWork < 1 {
+	if b.MaxDepth < 1 || b.MaxRows < 1 || b.MaxWork < 1 {
 		return nil, nil, ErrBudget
 	}
 	if err := b.use(len(nodes)); err != nil {
@@ -350,35 +361,25 @@ func ResolveOverlaysWithStatus(ctx context.Context, snapshot ontology.Snapshot, 
 		if err := b.use(1); err != nil {
 			return nil, nil, err
 		}
-		selected := ""
-		groups := outgoing[n.ID]
-		if len(groups) != 0 {
-			candidates := map[string]bool{"": true}
-			for _, group := range groups {
-				for _, e := range group {
-					t := byID[e.Target]
-					candidates[snapshot.EffectiveOverlay(targetWorkflow(t))] = true
-				}
+		var selected string
+		if len(outgoing[n.ID]) != 0 {
+			var err error
+			var selector *model.ScopeSelector
+			if point != nil && point.member == n.ID {
+				selector = point.selector
 			}
-			matches := 0
-			for candidate := range candidates {
-				trial := b
-				trial.rows = 0
-				raw, err := selectMemberOverlay(n, document(candidate), groups, byID, snapshot, candidate, &trial)
-				b.work = trial.work
-				if errors.Is(err, ErrInvalid) {
-					continue
-				}
-				if err != nil {
-					return nil, nil, err
-				}
-				if snapshot.EffectiveOverlay(raw) == candidate {
-					matches++
-					selected = raw
-				}
+			selected, err = resolveMemberOverlay(n, outgoing[n.ID], byID, snapshot, document, selector, b)
+			if selector != nil && errors.Is(err, ErrCoverage) {
+				point.usedAlternateTarget = true
+				selected, err = directTargetOverlay(n, outgoing[n.ID], byID, snapshot, document, b, false)
+			} else if point != nil && (point.member != n.ID || point.targetOnly) && errors.Is(err, ErrCoverage) {
+				// A target's own activity can be interpreted if all admissible
+				// choices of its parent workflow agree. This never supplies a
+				// missing selector for an operation on the member itself.
+				selected, err = directTargetOverlay(n, outgoing[n.ID], byID, snapshot, document, b, true)
 			}
-			if matches != 1 {
-				return nil, nil, fmt.Errorf("%w: %d self-consistent overlay bindings for %q", ErrCoverage, matches, n.ID)
+			if err != nil {
+				return nil, nil, err
 			}
 		}
 		members[n.ID] = selected
@@ -426,7 +427,12 @@ func ResolveOverlaysWithStatus(ctx context.Context, snapshot ontology.Snapshot, 
 	}
 	for overlay, local := range partitionNodes {
 		binding.Overlay = overlay
-		if _, err := buildPartition(ctx, snapshot, binding, local, partitionEdges[overlay], &b); err != nil {
+		if _, err := buildPartition(ctx, snapshot, binding, local, partitionEdges[overlay], b, point == nil); err != nil {
+			return nil, nil, err
+		}
+	}
+	if point != nil {
+		if err := point.finish(byID, outgoing, snapshot, document, b); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -440,7 +446,41 @@ func targetWorkflow(n Node) string {
 	return n.ID
 }
 
-func selectMemberOverlay(n Node, doc ontology.Document, groups map[string][]Edge, nodes map[string]Node, snapshot ontology.Snapshot, candidate string, b *budget) (string, error) {
+// Only a partition selected by its own final membership rules can govern
+// this source. Distinct unconfigured workflow names still have distinct
+// identities even though they share the base declaration partition.
+func resolveMemberOverlay(n Node, groups map[string][]Edge, nodes map[string]Node, snapshot ontology.Snapshot, document func(string) ontology.Document, selector *model.ScopeSelector, b *budget) (string, error) {
+	candidates := map[string]bool{"": true}
+	for _, edges := range groups {
+		for _, edge := range edges {
+			candidates[snapshot.EffectiveOverlay(targetWorkflow(nodes[edge.Target]))] = true
+		}
+	}
+	var selected string
+	matches := 0
+	for candidate := range candidates {
+		trial := *b
+		trial.rows = 0
+		raw, err := selectMemberOverlay(n, document(candidate), groups, nodes, snapshot, candidate, selector, &trial)
+		b.work = trial.work
+		if errors.Is(err, ErrInvalid) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if snapshot.EffectiveOverlay(raw) == candidate {
+			matches++
+			selected = raw
+		}
+	}
+	if matches != 1 {
+		return "", fmt.Errorf("%w: %d self-consistent overlay bindings for %q", ErrCoverage, matches, n.ID)
+	}
+	return selected, nil
+}
+
+func selectMemberOverlay(n Node, doc ontology.Document, groups map[string][]Edge, nodes map[string]Node, snapshot ontology.Snapshot, candidate string, selector *model.ScopeSelector, b *budget) (string, error) {
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
 		edges := groups[name]
 		if err := b.use(len(edges) + 1); err != nil {
@@ -472,8 +512,18 @@ func selectMemberOverlay(n Node, doc ontology.Document, groups map[string][]Edge
 	explicit := map[string]bool{}
 	for _, o := range image.Overlays {
 		if o.Target != "" {
-			explicit[o.Relation] = explicit[o.Relation] || snapshot.EffectiveOverlay(o.Overlay) == candidate
-			continue
+			if _, exists := explicit[o.Relation]; !exists {
+				explicit[o.Relation] = false
+			}
+			if selector == nil {
+				explicit[o.Relation] = explicit[o.Relation] || snapshot.EffectiveOverlay(o.Overlay) == candidate
+				continue
+			}
+			if o.Target != selector.ID || !slices.Contains(doc.ScopeRelations[o.Relation].TargetScopeTypes, selector.Type) ||
+				doc.ScopeTypes[selector.Type].NodeType != nodes[o.Target].Type {
+				continue
+			}
+			explicit[o.Relation] = true
 		}
 		if selected != "" && selected != o.Overlay {
 			return "", ErrInvalid
@@ -489,7 +539,9 @@ func selectMemberOverlay(n Node, doc ontology.Document, groups map[string][]Edge
 				return "", ErrInvalid
 			}
 		}
-		return "", fmt.Errorf("%w: explicit scope selection required for %q", ErrCoverage, n.ID)
+		if selector == nil {
+			return "", fmt.Errorf("%w: explicit scope selection required for %q", ErrCoverage, n.ID)
+		}
 	}
 	return selected, nil
 }

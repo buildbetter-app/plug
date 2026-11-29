@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 )
 
@@ -26,13 +28,14 @@ type LifecyclePolicy struct {
 }
 
 type LifecycleGrant struct {
-	Principal  model.PrincipalRef `json:"principal"`
-	Project    model.Ref          `json:"project"`
-	Type       string             `json:"type"`
-	FromStatus string             `json:"fromStatus"`
-	ToStatus   string             `json:"toStatus"`
-	Actions    []authz.Action     `json:"actions"`
-	Effect     authz.Effect       `json:"effect"`
+	Principal  model.PrincipalRef   `json:"principal"`
+	Project    model.Ref            `json:"project,omitzero"`
+	Scope      *model.ScopeSelector `json:"scope,omitempty"`
+	Type       string               `json:"type"`
+	FromStatus string               `json:"fromStatus"`
+	ToStatus   string               `json:"toStatus"`
+	Actions    []authz.Action       `json:"actions"`
+	Effect     authz.Effect         `json:"effect"`
 }
 
 type lifecycleRuleSet struct {
@@ -53,7 +56,7 @@ func (r *lifecycleRuleSet) Compile(q authz.ListRequest) (authz.FilterTemplate, e
 func closeCheck(q authz.CheckRequest) bool {
 	return q.Resource.Kind == authz.Bead && (q.Method == "bead.close" || q.Method == "tx.apply") &&
 		(q.Action == authz.Modify || q.Action == authz.Transition || q.Action == authz.OverrideGuard) &&
-		authz.ValidID(q.Transition.Project) && authz.ValidID(q.Transition.Type) &&
+		(authz.ValidID(q.Transition.Project) || q.Transition.Scope.Validate() == nil) && authz.ValidID(q.Transition.Type) &&
 		authz.ValidID(q.Transition.FromStatus) && authz.ValidID(q.Transition.ToStatus)
 }
 
@@ -98,7 +101,7 @@ func (r *lifecycleRuleSet) Eval(ctx context.Context, source authz.Slice, request
 	}
 	for _, grant := range policy.Grants {
 		if grant.Principal.Kind != "user" || grant.Principal.Sponsor != nil || len(grant.Principal.Caveats) != 0 || !authz.ValidID(grant.Principal.ID) ||
-			authz.CanonicalRef(grant.Project) != nil || !authz.ValidID(grant.Type) || !authz.ValidID(grant.FromStatus) || !authz.ValidID(grant.ToStatus) ||
+			!grant.validScope(s.scopes != nil) || !authz.ValidID(grant.Type) || !authz.ValidID(grant.FromStatus) || !authz.ValidID(grant.ToStatus) ||
 			(grant.Effect != authz.Allow && grant.Effect != authz.Deny) || len(grant.Actions) == 0 {
 			return nil, fmt.Errorf("invalid lifecycle grant")
 		}
@@ -112,29 +115,19 @@ func (r *lifecycleRuleSet) Eval(ctx context.Context, source authz.Slice, request
 		if !closeCheck(q) || q.Caller.Principal.Kind != "user" {
 			continue
 		}
-		binding, err := s.ProjectForBead(ctx, q.Resource.Ref)
+		legacy, target, err := s.lifecycleScopes(ctx, q)
 		if err != nil {
 			return nil, err
-		}
-		if !binding.Found || binding.Name != q.Transition.Project {
-			continue
-		}
-		dep, err := authz.GrantDependency(r.namespace, authz.Scope{Kind: authz.ProjectScope, Ref: binding.Ref})
-		if err != nil {
-			return nil, err
-		}
-		if err := s.Record(ctx, dep); err != nil {
-			return nil, err
-		}
-		active, err := s.ProjectActive(ctx, binding.Ref)
-		if err != nil {
-			return nil, err
-		}
-		if !active {
-			continue
 		}
 		for _, grant := range policy.Grants {
-			if !samePrincipal(grant.Principal, q.Caller.Principal) || grant.Project != binding.Ref || grant.Type != q.Transition.Type || grant.FromStatus != q.Transition.FromStatus || grant.ToStatus != q.Transition.ToStatus {
+			match := grant.Project == legacy && legacy.ID != ""
+			if s.scopes != nil && grant.Scope == nil {
+				match = legacy.ID != "" && grant.Project.ID == legacy.ID
+			}
+			if grant.Scope != nil {
+				match = *grant.Scope == target
+			}
+			if !match || !samePrincipal(grant.Principal, q.Caller.Principal) || grant.Type != q.Transition.Type || grant.FromStatus != q.Transition.FromStatus || grant.ToStatus != q.Transition.ToStatus {
 				continue
 			}
 			for _, action := range grant.Actions {
@@ -147,16 +140,92 @@ func (r *lifecycleRuleSet) Eval(ctx context.Context, source authz.Slice, request
 	return out, nil
 }
 
-func (c *Checker) closeContext(ctx context.Context, reader Snapshot, ref model.Ref) (authz.TransitionContext, error) {
-	if c == nil || c.ontology == nil || reader == nil {
+func (g LifecycleGrant) validScope(marked bool) bool {
+	if g.Scope != nil {
+		return marked && g.Project == (model.Ref{}) && g.Scope.Validate() == nil
+	}
+	return authz.CanonicalRef(g.Project) == nil
+}
+
+// Resolve both grant namespaces on the same snapshot as the pinned policy.
+// A legacy grant matches only its original active registry ref. A native
+// grant matches the active declared selector carried by the close proof.
+func (s *slice) lifecycleScopes(ctx context.Context, q authz.CheckRequest) (model.Ref, model.ScopeSelector, error) {
+	var legacy model.Ref
+	var target model.ScopeSelector
+	if s.scopes == nil {
+		binding, err := s.ProjectForBead(ctx, q.Resource.Ref)
+		if err != nil || !binding.Found || binding.Name != q.Transition.Project {
+			return legacy, target, err
+		}
+		// Record the dependency before observing activity, including a miss.
+		if err := s.observeLifecycleScope(ctx, authz.ProjectScope, binding.Ref); err != nil {
+			return legacy, target, err
+		}
+		active, err := s.ProjectActive(ctx, binding.Ref)
+		if active {
+			legacy = binding.Ref
+		}
+		return legacy, target, err
+	}
+	current, found, err := s.targetBinding(ctx, q.Resource)
+	if err != nil || !found || current != q.Transition.Scope {
+		return legacy, target, err
+	}
+	if err := s.observeLifecycleScope(ctx, authz.NodeScope, model.Ref{ID: current.ID}); err != nil {
+		return legacy, target, err
+	}
+	if p, ok := s.scopes.legacy[current.ID]; ok {
+		if err := s.observeLifecycleScope(ctx, authz.ProjectScope, p.Ref); err != nil {
+			return legacy, target, err
+		}
+		original, eligible, err := s.ScopeCaveat(ctx, q.Resource, "projects")
+		if err != nil {
+			return legacy, target, err
+		}
+		if eligible {
+			legacy = original
+		}
+	}
+	return legacy, current, nil
+}
+
+func (s *slice) observeLifecycleScope(ctx context.Context, kind authz.ScopeKind, ref model.Ref) error {
+	dep, err := authz.GrantDependency(s.Namespace(), authz.Scope{Kind: kind, Ref: ref})
+	if err != nil {
+		return err
+	}
+	return s.Record(ctx, dep)
+}
+
+func (c *Checker) closeContext(ctx context.Context, s *slice, ref model.Ref) (authz.TransitionContext, error) {
+	if c == nil || c.ontology == nil || s == nil || s.snapshot == nil {
 		return authz.TransitionContext{}, fmt.Errorf("close authority unavailable")
 	}
-	rows, err := reader.Get(ctx, []model.Ref{ref})
+	rows, err := s.snapshot.Get(ctx, []model.Ref{ref})
 	if err != nil {
 		return authz.TransitionContext{}, err
 	}
 	if len(rows) != 1 || rows[0].Kind != "bead" {
 		return authz.TransitionContext{}, fmt.Errorf("existing close target required")
+	}
+	if s.scopes != nil {
+		proof, err := s.scopes.member(ctx, ref.ID, s.selected)
+		if err != nil {
+			if _, _, e := scopeDecision(proof.Scope, err); e != nil {
+				return authz.TransitionContext{}, hierarchyUnavailable()
+			}
+			return authz.TransitionContext{}, forbidden("close target is outside the active scope")
+		}
+		doc, _, from, err := scopeprojection.MigratedDocument(rows[0])
+		if err != nil {
+			return authz.TransitionContext{}, err
+		}
+		to, ok := s.scopes.policy.CloseStatus(proof.Overlay, doc.Type)
+		if !ok || proof.Scope.Validate() != nil {
+			return authz.TransitionContext{}, forbidden("missing scope or close slot")
+		}
+		return authz.TransitionContext{Scope: proof.Scope, Project: proof.Overlay, Type: doc.Type, FromStatus: from, ToStatus: to}, nil
 	}
 	doc, err := pipeline.DecodeDocument(rows[0].Body)
 	if err != nil {
@@ -185,7 +254,18 @@ func (c *Checker) ObserveTransitionPermission(ctx context.Context, q service.Tra
 	if err != nil {
 		return observation, authzError(err)
 	}
-	requests := []authz.CheckRequest{{Caller: caller, Action: authz.Transition, Resource: authz.Resource{Kind: authz.Bead, Ref: q.Resource.Ref}, Method: q.Method, Transition: authz.TransitionContext{Project: q.Project, Type: q.Type, FromStatus: q.FromStatus, ToStatus: q.ToStatus}}}
+	transition := authz.TransitionContext{Project: q.Project, Type: q.Type, FromStatus: q.FromStatus, ToStatus: q.ToStatus}
+	if c.lifecycle && s.scopes != nil && (q.Method == "bead.close" || q.Method == "tx.apply") {
+		current, err := c.closeContext(ctx, s, q.Resource.Ref)
+		if err != nil {
+			return observation, authzError(err)
+		}
+		if current.Type != q.Type || current.FromStatus != q.FromStatus || current.ToStatus != q.ToStatus || q.Project != "" && current.Project != q.Project {
+			return observation, forbidden("transition differs from the current scoped close")
+		}
+		transition = current
+	}
+	requests := []authz.CheckRequest{{Caller: caller, Action: authz.Transition, Resource: authz.Resource{Kind: authz.Bead, Ref: q.Resource.Ref}, Method: q.Method, Transition: transition}}
 	decisions, err := c.chain.Check(ctx, s, requests)
 	if err != nil {
 		return observation, authzError(err)
@@ -196,6 +276,27 @@ func (c *Checker) ObserveTransitionPermission(ctx context.Context, q service.Tra
 	allowed := decisions[0].Effect == authz.Allow
 	observation.Permission = &allowed
 	return observation, nil
+}
+
+// The Writer stamps revision and updatedAt after authorization. Both must
+// still match the stored body here. Status is the sole new mutable core field.
+func validateScopedLifecycleImage(before, after model.Record, transition authz.TransitionContext, by model.PrincipalRef, caller authz.Caller, setters map[string]string) error {
+	if transition.Scope.Validate() != nil || before.Body["status"] != transition.FromStatus || after.Body["status"] != transition.ToStatus {
+		return forbidden("scoped lifecycle status changed outside the authorized transition")
+	}
+	for _, body := range []map[string]any{before.Body, after.Body} {
+		fields, ok := body["fields"].(map[string]any)
+		if _, present := fields["status"]; !ok || present {
+			return forbidden("invalid scoped lifecycle fields")
+		}
+	}
+	after.Body = maps.Clone(after.Body)
+	// Preserve the stored absence for comparison when the Writer encodes its null slug.
+	if _, hadSlug := before.Body["slug"]; !hadSlug && after.Body["slug"] == nil {
+		delete(after.Body, "slug")
+	}
+	after.Body["status"] = before.Body["status"]
+	return validateLifecycleImage(before, after, by, caller, setters)
 }
 
 // Lifecycle checks do not widen the existing CP7 Agent adapter. This narrow

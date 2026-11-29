@@ -18,10 +18,10 @@ type EdgeOntology interface {
 // this adapter does not repair hierarchy state or certify a populated store.
 // Drivers without the optional typed writer retain ordinary unindexed writes.
 func PutSourceRecord(ctx context.Context, tx driver.WriteTx, record driver.Record) error {
-	return putSourceRecord(ctx, tx, record, nil)
+	return putSourceRecord(ctx, tx, record, nil, "")
 }
 
-func putSourceRecord(ctx context.Context, tx driver.WriteTx, record driver.Record, schemas EdgeOntology) error {
+func putSourceRecord(ctx context.Context, tx driver.WriteTx, record driver.Record, schemas EdgeOntology, overlay string) error {
 	if record.Kind != "bead" {
 		return tx.Put(ctx, record)
 	}
@@ -34,6 +34,9 @@ func putSourceRecord(ctx context.Context, tx driver.WriteTx, record driver.Recor
 	}
 	if err := driver.ValidateHierarchyRecord(record, doc.Parent); err != nil {
 		return failure("ontology_guard_failed", "invalid hierarchy source parent")
+	}
+	if doc.Name != "" {
+		doc.Project = overlay
 	}
 	links, err := localSourceLinks(doc, schemas)
 	if err != nil {

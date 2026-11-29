@@ -411,8 +411,7 @@ func (b *builder) addProviders() error {
 }
 
 func edgeID(edge Edge) string {
-	raw, _ := json.Marshal([]string{edge.Relation, edge.Source.Type, edge.Source.ID, edge.Target.Type, edge.Target.ID})
-	return MarkerID + "/edge/" + bytesHash(raw)
+	return edge.StorageID()
 }
 
 func planHash(p Plan) (string, error) {

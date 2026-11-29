@@ -262,3 +262,22 @@ func TestHierarchyCloseCreateImageBindsExactFirstReasonOnlyInDetachedView(t *tes
 		})
 	}
 }
+
+func TestLifecycleGrantScopeRequiresMigrationAndOneNamespace(t *testing.T) {
+	target := model.ScopeSelector{Type: "collection", ID: "node"}
+	legacy := model.RefByID("registry", "0")
+	for _, tc := range []struct {
+		grant     LifecycleGrant
+		pre, post bool
+	}{
+		{LifecycleGrant{Project: legacy}, true, true},
+		{LifecycleGrant{Scope: &target}, false, true},
+		{LifecycleGrant{Project: legacy, Scope: &target}, false, false},
+		{LifecycleGrant{Scope: &model.ScopeSelector{ID: target.ID}}, false, false},
+		{LifecycleGrant{}, false, false},
+	} {
+		if tc.grant.validScope(false) != tc.pre || tc.grant.validScope(true) != tc.post {
+			t.Fatalf("unexpected grant admission across cutover: %+v", tc)
+		}
+	}
+}

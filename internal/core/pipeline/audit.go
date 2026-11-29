@@ -59,7 +59,7 @@ func (w *Writer) prepareAudit(ctx context.Context, p *prepared) error {
 			overlay = overlay || value.memory != nil && value.memory.Overlay != nil
 		}
 	}
-	if len(p.changed) == 0 || (!w.cfg.auditSet && p.release == nil && !gate && !ordinaryClose && !attachment && !overlay && len(p.closes) == 0) {
+	if len(p.changed) == 0 || (!w.cfg.auditSet && p.release == nil && !gate && !ordinaryClose && !attachment && !overlay && len(p.memberships) == 0 && len(p.closes) == 0) {
 		return nil
 	}
 	coreRecovery := p.release != nil && p.release.reclaim
@@ -257,6 +257,15 @@ func (p *prepared) events(revision model.Revision, changes []model.ChangeRecord)
 	}
 	events := make([]model.EventDescriptor, 0, len(changes))
 	for index, change := range changes {
+		if membership, ok := p.memberships[change.Ref.ID]; ok {
+			edge := membership.edge
+			owners := make(map[string]string, len(change.ChangedPaths))
+			for _, path := range change.ChangedPaths {
+				owners[path] = "request"
+			}
+			events = append(events, model.EventDescriptor{Index: model.Natural64(uint64(len(events))), ChangeIndex: model.Natural64(uint64(index)), Type: model.EventEdgeCreated, Resource: model.AuditResource{Kind: "bead", Ref: model.Ref{ID: edge.Source.ID}}, Provenance: model.EventProvenance{Method: p.proposal.Meta.Method, SetBy: owners, Cause: p.audit.context.Cause, Chain: p.audit.context.Chain}})
+			continue
+		}
 		pending := p.writes[change.Ref.ID]
 		kind, err := p.ordinaryEvent(pending, change.Op)
 		if err != nil {
@@ -304,7 +313,7 @@ func (p *prepared) events(revision model.Revision, changes []model.ChangeRecord)
 			events = append(events, model.EventDescriptor{Index: model.Natural64(uint64(len(events))), ChangeIndex: model.Natural64(uint64(index)), Type: model.EventDependencyConditionUnmet, Resource: model.AuditResource{Kind: "bead", Ref: dependent.ref}, Provenance: provenance, Details: details})
 		}
 	}
-	entry := model.Changeset{Revision: revision, Changes: changes, Chain: p.audit.context.Chain, Events: events}
+	entry := model.Changeset{Kind: model.ChangesetWrite, Allocations: p.allocations, Revision: revision, Changes: changes, Chain: p.audit.context.Chain, Events: events}
 	if err := entry.ValidateEvents(); err != nil {
 		return nil, nil, failure("invalid_params", "invalid complete event plan: "+err.Error())
 	}

@@ -119,6 +119,7 @@ internal/api/wire/allocation_schema.go
 internal/api/wire/link_properties_contract_test.go
 internal/api/wire/node_catalog.go
 internal/api/wire/node_inputs.go
+internal/api/wire/scope_contract.go
 internal/cli/BUILD.bazel
 internal/cli/README.md
 internal/cli/agent.go
@@ -492,12 +493,15 @@ internal/core/scopeclosure/BUILD.bazel
 internal/core/scopeclosure/build.go
 internal/core/scopeclosure/build_test.go
 internal/core/scopeclosure/image.go
+internal/core/scopeclosure/policy.go
+internal/core/scopeclosure/policy_test.go
 internal/core/scopecoverage/BUILD.bazel
 internal/core/scopecoverage/publication.go
 internal/core/scopemigration/BUILD.bazel
 internal/core/scopemigration/images.go
 internal/core/scopemigration/migration_test.go
 internal/core/scopemigration/plan.go
+internal/core/scopemigration/policy.go
 internal/core/scopemigration/read.go
 internal/core/scopemigration/replay.go
 internal/core/scopemigration/scan.go
@@ -2123,6 +2127,7 @@ internal/integration/scoperehearsal/identity.go
 internal/integration/scoperehearsal/imported_test.go
 internal/integration/scoperehearsal/prepare.go
 internal/integration/scoperehearsal/publish.go
+internal/integration/scoperehearsal/scope_authority_test.go
 internal/integration/scoperehearsal/stock_transport_test.go
 internal/integration/sqliteacceptance/BUILD.bazel
 internal/integration/sqliteacceptance/README.md
@@ -2226,6 +2231,7 @@ internal/server/authzrpc/prepared_test.go
 internal/server/authzrpc/ready_compiled.go
 internal/server/authzrpc/ready_compiled_number_test.go
 internal/server/authzrpc/ready_count.go
+internal/server/authzrpc/scope.go
 internal/server/authzrpc/service.go
 internal/server/authzrpc/slice.go
 internal/server/authzrpc/source_workflow.go
@@ -2499,6 +2505,7 @@ internal/storage/conformance/sourceactivation/edge_property.go
 internal/storage/conformance/sourceactivation/independent.go
 internal/storage/conformance/sourceactivation/name_registry.go
 internal/storage/conformance/sourceactivation/native.go
+internal/storage/conformance/sourceactivation/receipt_coverage.go
 internal/storage/conformance/sourceactivation/upgrade.go
 internal/storage/conformance/staged_reads.go
 internal/storage/depid/BUILD.bazel
@@ -2561,6 +2568,8 @@ internal/storage/driver/source_planes_snapshot.go
 internal/storage/driver/source_planes_snapshot_test.go
 internal/storage/driver/source_planes_test.go
 internal/storage/driver/source_planes_validate.go
+internal/storage/driver/workflow_receipt.go
+internal/storage/driver/workflow_receipt_test.go
 internal/storage/hierarchy-index-design.md
 internal/storage/historystream/BUILD.bazel
 internal/storage/historystream/context.go

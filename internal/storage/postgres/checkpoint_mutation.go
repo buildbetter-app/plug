@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 	"math"
 	"sort"
 )
@@ -27,6 +28,9 @@ func (t *transaction) StageCheckpoint(ctx context.Context, key string, expected 
 	if prior, ok := t.checkpointWrites[key]; ok && (prior.Generation != expected+1 || !bytes.Equal(prior.Payload, payload)) {
 		return driver.ErrCheckpointConflict
 	}
+	if driver.WorkflowReceiptCheckRequested(ctx, key) {
+		t.checkWorkflowReceipts = true
+	}
 	t.checkpointWrites[key] = driver.Checkpoint{Generation: expected + 1, Payload: append([]byte(nil), payload...)}
 	return nil
 }
@@ -39,6 +43,11 @@ func (t *transaction) publishCheckpoints(ctx context.Context) error {
 	sort.Strings(keys)
 	for _, key := range keys {
 		value := t.checkpointWrites[key]
+		if t.checkWorkflowReceipts && key == driver.SourcePlaneWorkflowNamespaceV1 {
+			if err := sourceindex.Postgres.VerifyReceiptPublication(ctx, t.sql, t.meta, key, nil, value); err != nil {
+				return err
+			}
+		}
 		if _, err := t.sql.ExecContext(ctx, `INSERT INTO plug_postgres.checkpoints(key,generation,payload) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET generation=excluded.generation,payload=excluded.payload`, []byte(key), decimal(value.Generation), value.Payload); err != nil {
 			return err
 		}

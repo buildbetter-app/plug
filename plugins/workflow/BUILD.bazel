@@ -21,7 +21,7 @@ go_library(
     ],
     importpath = "github.com/buildbetter-app/plugs/plugins/workflow",
     visibility = ["//:__subpackages__"],
-    deps = ["//internal/core/dumpformat", "//internal/core/model", "//internal/core/port", "//internal/storage/driver", "//pluginapi", "//sdk/go:sdk_go"],
+    deps = ["//internal/core/checkpointmeta", "//internal/core/dumpformat", "//internal/core/model", "//internal/core/port", "//internal/storage/driver", "//pluginapi", "//sdk/go:sdk_go"],
 )
 
 go_test(

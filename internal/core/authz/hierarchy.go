@@ -25,6 +25,14 @@ type HierarchyTarget struct {
 // misses, ontology/closure integrity and the complete final graph remain host
 // responsibilities, as they are for ValidateBeadWrite.
 func HierarchyImage(record model.Record) (HierarchyTarget, error) {
+	return (HierarchyImages{}).Image(record)
+}
+
+// HierarchyImages is chosen from the authenticated store epoch. Scope membership
+// comes from the graph; a migrated image may not supply a project assignment.
+type HierarchyImages struct{ Scoped bool }
+
+func (f HierarchyImages) Image(record model.Record) (HierarchyTarget, error) {
 	if CanonicalRef(record.Ref) != nil || strings.Contains(record.Ref.ID, "/") || record.Kind != "bead" || record.Body == nil || record.Revision.Validate() != nil {
 		return HierarchyTarget{}, errors.New("canonical hierarchy bead image required")
 	}
@@ -33,7 +41,16 @@ func HierarchyImage(record model.Record) (HierarchyTarget, error) {
 		return HierarchyTarget{}, errors.New("hierarchy image identity mismatch")
 	}
 	project, ok := record.Body["project"].(string)
-	if !ok || !ValidID(project) {
+	if f.Scoped {
+		name, _ := record.Body["name"].(string)
+		status, _ := record.Body["status"].(string)
+		revision, numeric := record.Body["revision"].(json.Number)
+		n := model.Natural(revision)
+		if _, present := record.Body["project"]; present || strings.TrimSpace(name) == "" || !ValidID(status) ||
+			!numeric || n.Validate() != nil || n.IsZero() || !record.Revision.IsZero() && n.String() != record.Revision.String() {
+			return HierarchyTarget{}, errors.New("invalid migrated hierarchy image")
+		}
+	} else if !ok || !ValidID(project) {
 		return HierarchyTarget{}, errors.New("explicit child project required")
 	}
 	kind, ok := record.Body["type"].(string)
@@ -62,16 +79,20 @@ func HierarchyImage(record model.Record) (HierarchyTarget, error) {
 // The caller must still pass through the installed chain, including caveats,
 // current context and restrictions, before and after mutation and on replay.
 func ValidateHierarchyWrite(kind model.OpKind, before *model.Record, after model.Record, setter model.PrincipalRef, caller Caller) (HierarchyTarget, error) {
+	return (HierarchyImages{}).ValidateWrite(kind, before, after, setter, caller)
+}
+
+func (f HierarchyImages) ValidateWrite(kind model.OpKind, before *model.Record, after model.Record, setter model.PrincipalRef, caller Caller) (HierarchyTarget, error) {
 	if caller.Principal.Kind != "agent" || caller.Principal.Sponsor == nil || caller.Principal.Sponsor.Kind != "user" || !reflect.DeepEqual(setter, caller.Principal) {
 		return HierarchyTarget{}, errors.New("hierarchy requires the authenticated sponsored Agent")
 	}
-	target, err := HierarchyImage(after)
+	target, err := f.Image(after)
 	if err != nil {
 		return HierarchyTarget{}, err
 	}
 	switch kind {
 	case model.OpCreate:
-		if before != nil {
+		if f.Scoped || before != nil {
 			return HierarchyTarget{}, errors.New("hierarchy create requires a tracked source miss")
 		}
 		// No owner/assignee/restricted/label/deputy assignment is introduced by
@@ -95,12 +116,20 @@ func ValidateHierarchyWrite(kind model.OpKind, before *model.Record, after model
 		if before == nil {
 			return HierarchyTarget{}, errors.New("hierarchy move requires a bound child source")
 		}
-		if _, err := HierarchyImage(*before); err != nil || before.Ref.ID != after.Ref.ID {
+		if _, err := f.Image(*before); err != nil || before.Ref.ID != after.Ref.ID {
 			return HierarchyTarget{}, errors.New("invalid hierarchy child source")
 		}
-		for _, key := range []string{"project", "owner", "assignee", "type", "labels", "restricted"} {
+		keys := []string{"project", "owner", "assignee", "type", "labels", "restricted"}
+		if f.Scoped {
+			keys = append(keys, "name", "slug", "createdBy", "createdAt", "updatedAt", "revision", "archived")
+		}
+		for _, key := range keys {
 			old, had := before.Body[key]
 			next, has := after.Body[key]
+			// The first write to a migrated row spells an absent slug as JSON null.
+			if f.Scoped && key == "slug" && !had && next == nil {
+				continue
+			}
 			if had != has || !reflect.DeepEqual(old, next) {
 				return HierarchyTarget{}, errors.New("permission-bearing hierarchy reassignment is unsupported")
 			}

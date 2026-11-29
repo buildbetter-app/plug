@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -784,43 +785,8 @@ type commentState struct {
 	Time      time.Time            `json:"time"`
 	Source    *SourceCommentOrigin `json:"source,omitempty"`
 }
-type receiptState struct {
-	Principal     string          `json:"principal"`
-	PrincipalHash string          `json:"principalHash"`
-	Agent         string          `json:"agent,omitempty"`
-	Project       string          `json:"project"`
-	Plugin        string          `json:"plugin"`
-	Instance      string          `json:"instance"`
-	Incarnation   string          `json:"incarnation"`
-	Method        string          `json:"method"`
-	Key           string          `json:"key"`
-	Digest        string          `json:"digest"`
-	RunID         string          `json:"runId,omitempty"`
-	ItemID        string          `json:"itemId,omitempty"`
-	Terminal      bool            `json:"terminal,omitempty"`
-	ExpiresAt     time.Time       `json:"expiresAt"`
-	Result        json.RawMessage `json:"result"`
-}
-
-// auditState is the durable, identity-only lifecycle ledger. It carries no
-// title, field, comment, claim, or run body, so ephemeral deletion remains
-// outside permanent bead history while P45 deletion/GC provenance survives.
-type auditState struct {
-	Event         string    `json:"event"`
-	At            time.Time `json:"at"`
-	Principal     string    `json:"principal"`
-	PrincipalHash string    `json:"principalHash"`
-	Agent         string    `json:"agent,omitempty"`
-	Project       string    `json:"project"`
-	Plugin        string    `json:"plugin"`
-	Instance      string    `json:"instance"`
-	Incarnation   string    `json:"incarnation"`
-	Method        string    `json:"method"`
-	Key           string    `json:"key"`
-	Digest        string    `json:"digest"`
-	RunID         string    `json:"runId,omitempty"`
-	ItemID        string    `json:"itemId,omitempty"`
-}
+type receiptState = checkpointmeta.WorkflowReceipt
+type auditState = checkpointmeta.WorkflowAudit
 
 func New(state pluginapi.DurableState) (*Provider, error) {
 	if state == nil {
@@ -1039,7 +1005,7 @@ func (p *Provider) load(ctx context.Context) (persisted, pluginapi.Revision, err
 	// it with the revision read alongside this complete map, then carry the new
 	// revision into any following mutation. Unfinished runs are never collected.
 	if p.collectExpiredReceipts(&value) {
-		revision, err = p.state.Put(ctx, stateKey, value, revision)
+		revision, err = p.state.Put(driver.WithWorkflowReceiptCheck(ctx), stateKey, value, revision)
 		if err != nil {
 			return persisted{}, "", p.mapSaveError(err)
 		}
@@ -1331,7 +1297,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 		return InvokeResult{}, err
 	} else if ok {
 		if pendingCleanup {
-			if err := p.save(ctx, value, revision); err != nil {
+			if err := p.save(driver.WithWorkflowReceiptCheck(ctx), value, revision); err != nil {
 				return InvokeResult{}, p.mapSaveError(err)
 			}
 		}
@@ -2554,7 +2520,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		return DemoteResult{}, err
 	} else if ok {
 		if pendingCleanup {
-			if err := p.save(ctx, value, revision); err != nil {
+			if err := p.save(driver.WithWorkflowReceiptCheck(ctx), value, revision); err != nil {
 				return DemoteResult{}, p.mapSaveError(err)
 			}
 		}
@@ -2780,7 +2746,7 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 			return ItemView{}, false, false, err
 		}
 		p.appendAudit(&value, "workflow.claim_next.empty", receipt)
-		if err := p.mapSaveError(p.saveWithResolver(ctx, value, revision, resolver)); err != nil {
+		if err := p.mapSaveError(p.saveWithResolver(driver.WithWorkflowReceiptCheck(ctx), value, revision, resolver)); err != nil {
 			return ItemView{}, false, false, err
 		}
 		return ItemView{}, false, false, nil

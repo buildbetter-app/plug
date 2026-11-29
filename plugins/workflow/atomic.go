@@ -13,13 +13,14 @@ import (
 // namespace adapter can turn it into an ordinary writer transaction participant.
 // No driver or transaction handle is passed to plugin code.
 type PreparedState struct {
-	admission driver.WorkflowItemAdmission
-	issued    []string
-	state     pluginapi.DurableState
-	key       string
-	value     json.RawMessage
-	expect    pluginapi.Revision
-	head      *driver.CoreSnapshotExpectation
+	checkWorkflowReceipts bool
+	admission             driver.WorkflowItemAdmission
+	issued                []string
+	state                 pluginapi.DurableState
+	key                   string
+	value                 json.RawMessage
+	expect                pluginapi.Revision
+	head                  *driver.CoreSnapshotExpectation
 }
 
 // CoreSnapshot is the complete ordinary observation consumed while staging.
@@ -46,21 +47,27 @@ func (s PreparedState) Checkpoint(ctx context.Context) (driver.CheckpointMutatio
 	if !ok {
 		return driver.CheckpointMutation{}, driver.ErrUnsupported
 	}
-	return adapter.PrepareCheckpoint(ctx, s.key, s.value, s.expect)
+	m, err := adapter.PrepareCheckpoint(ctx, s.key, s.value, s.expect)
+	if err != nil {
+		return driver.CheckpointMutation{}, err
+	}
+	m.CheckWorkflowReceipts = s.checkWorkflowReceipts
+	return m, nil
 }
 
 type stagedState struct {
-	admission        driver.WorkflowItemAdmission
-	issued           []string
-	base             pluginapi.DurableState
-	key              string
-	value            json.RawMessage
-	expect, revision pluginapi.Revision
-	written          bool
-	loaded           bool
-	head             *driver.CoreSnapshotExpectation
-	namespace        *driver.CheckpointExpectation
-	observed         *persisted
+	checkWorkflowReceipts bool
+	admission             driver.WorkflowItemAdmission
+	issued                []string
+	base                  pluginapi.DurableState
+	key                   string
+	value                 json.RawMessage
+	expect, revision      pluginapi.Revision
+	written               bool
+	loaded                bool
+	head                  *driver.CoreSnapshotExpectation
+	namespace             *driver.CheckpointExpectation
+	observed              *persisted
 }
 
 // A staged decision uses the virtual image after prior ordered operations,
@@ -166,6 +173,7 @@ func (s *stagedState) Put(ctx context.Context, key string, value any, expect plu
 	if !s.written {
 		s.expect = expect
 	}
+	s.checkWorkflowReceipts = driver.WorkflowReceiptCheckRequested(ctx, driver.SourcePlaneWorkflowNamespaceV1)
 	s.key, s.value, s.revision, s.written = key, data, pluginapi.Natural64(number+1), true
 	s.observed = nil
 	return s.revision, nil
@@ -186,7 +194,7 @@ func (s *stagedState) prepared() PreparedState {
 		copy := *s.head
 		head = &copy
 	}
-	return PreparedState{admission: s.admission, issued: append([]string(nil), s.issued...), state: s.base, key: s.key, value: append(json.RawMessage(nil), s.value...), expect: s.expect, head: head}
+	return PreparedState{admission: s.admission, checkWorkflowReceipts: s.checkWorkflowReceipts, issued: append([]string(nil), s.issued...), state: s.base, key: s.key, value: append(json.RawMessage(nil), s.value...), expect: s.expect, head: head}
 }
 
 // PrepareSourceOperations applies ordered active operations to a detached

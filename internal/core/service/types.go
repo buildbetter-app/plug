@@ -302,6 +302,7 @@ type ReadyRequest struct {
 type ReadyAuthorizer func(context.Context, driver.Reader, Bead) (bool, error)
 
 type CreateRequest struct {
+	Membership   *model.CreateMembership
 	Name         string
 	Slug         json.RawMessage
 	TargetStatus *string

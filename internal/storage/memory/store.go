@@ -13,6 +13,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 type Driver struct{}
@@ -58,6 +59,7 @@ type state struct {
 	childIDs         *childIDNode    // persistent numeric-identity catalog; bodies remain in records
 	childIDHistory   *childIDNode    // historical identity catalog, visibility from version headers
 	hierarchy        *hierarchyIndex // immutable; nil/empty roots never certify coverage
+	receiptProgress  *sourceindex.ReceiptProgress
 	propertyRoots    []*propertyRoot
 	sourceLinks      *sourceLinkIndex // separate complete outgoing-link coverage
 }

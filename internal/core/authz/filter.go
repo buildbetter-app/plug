@@ -250,6 +250,9 @@ func prepare(ctx context.Context, s Slice, n Namespace, r CheckRequest) (bool, e
 	if r.Resource.Kind == Bead && !validBeadReference(s, r.Resource.Ref) {
 		return false, nil
 	}
+	if allowed, err := admitResource(ctx, s, r.Resource); err != nil || !allowed {
+		return false, err
+	}
 	for _, d := range []Dependency{ContextDependency(n), ACLDependency(n), {Kind: "sentinel", Key: "plugins"}, {Kind: "sentinel", Key: "ontology"}} {
 		if err := s.Record(ctx, d); err != nil {
 			return false, unavailable(err)
@@ -271,6 +274,35 @@ func subject(r CheckRequest, b SubjectBinding) (SubjectRef, bool) {
 		return SubjectRef{}, false
 	}
 	return SubjectRef{Kind: "user", ID: p.ID}, true
+}
+
+// ScopedResourceFacts supplies an additional restriction from a trusted
+// graph snapshot. Admission runs even for a plain User read and on cached
+// prepared contexts. It cannot add a permit to the installed chain.
+type ScopedResourceFacts interface {
+	ScopeCaveatsEnabled() bool
+	AdmitResource(context.Context, Resource) (bool, error)
+	ScopeCaveat(context.Context, Resource, string) (model.Ref, bool, error)
+}
+
+func admitResource(ctx context.Context, s Slice, r Resource) (bool, error) {
+	if f, ok := s.(ScopedResourceFacts); ok {
+		allowed, err := f.AdmitResource(ctx, r)
+		if err != nil {
+			return false, unavailable(err)
+		}
+		return allowed, nil
+	}
+	return true, nil
+}
+func caveatScope(ctx context.Context, s Slice, r Resource, key string) (model.Ref, bool, error) {
+	if f, ok := s.(ScopedResourceFacts); ok && f.ScopeCaveatsEnabled() {
+		return f.ScopeCaveat(ctx, r, key)
+	}
+	if key == "scopes" {
+		return model.Ref{}, false, nil
+	}
+	return targetProject(ctx, s, r)
 }
 
 func targetProject(ctx context.Context, s Slice, r Resource) (model.Ref, bool, error) {
@@ -429,7 +461,7 @@ func caveatsAllow(ctx context.Context, s Slice, r CheckRequest) (bool, error) {
 				if !found {
 					return false, nil
 				}
-			case "projects", "refs":
+			case "projects", "scopes", "refs":
 				b, err := json.Marshal(v)
 				if err != nil {
 					return false, nil
@@ -439,9 +471,9 @@ func caveatsAllow(ctx context.Context, s Slice, r CheckRequest) (bool, error) {
 					return false, nil
 				}
 				target := r.Resource.Ref
-				if k == "projects" {
+				if k == "projects" || k == "scopes" {
 					var ok bool
-					target, ok, err = targetProject(ctx, s, r.Resource)
+					target, ok, err = caveatScope(ctx, s, r.Resource, k)
 					if err != nil {
 						return false, unavailable(err)
 					}

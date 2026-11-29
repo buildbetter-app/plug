@@ -143,7 +143,11 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		ProviderDigest: in.ProviderDigest, ProviderGenerations: maps.Clone(in.ProviderGenerations), Metadata: in.Metadata.Clone(), ClosureDigests: map[string]string{}}
 	p := new(Publication)
 	for _, project := range projects {
-		kinds, rels := indexes(snapshot.Effective(project).Document())
+		document := snapshot.Effective(project).Document()
+		if len(document.ScopeTypes) != 0 || len(document.ScopeRelations) != 0 {
+			catalog.ScopePoints = true
+		}
+		kinds, rels := indexes(document)
 		if project == "" {
 			catalog.Base, catalog.Relations = kinds, rels
 		} else {
@@ -163,6 +167,17 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 			return nil, err
 		}
 		p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, in.Source.Revision, "closure", project), Value: raw})
+	}
+	if catalog.ScopePoints {
+		for _, src := range in.Sources {
+			if len(src.ProviderNode) == 0 {
+				continue
+			}
+			if src.Namespace != in.WorkflowNamespace || src.Source.ID != src.Anchor.ID || generation == 0 {
+				return nil, scopeclosure.ErrCoverage
+			}
+			p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, in.Source.Revision, "provider-node", src.Source.ID), Value: slices.Clone(src.ProviderNode)})
+		}
 	}
 	build := driver.EdgePropertyBuild{Base: in.Base, OntologyDigest: snapshot.Digest(), Catalog: catalog, Sources: in.Sources, ProviderGenerations: in.ProviderGenerations, Metadata: in.Metadata}
 	p.properties, err = build.Clone()
@@ -275,6 +290,21 @@ func readCertificate(ctx context.Context, r Reader, source driver.Record, compil
 	}
 	return cert, certificateHash(data), nil
 }
+
+// ProviderNode reads one provider-owned node after the independently
+// certified point index has returned its expected image digest.
+func ProviderNode(ctx context.Context, r Reader, source driver.Record, id, hash string) (driver.ScopeProviderNode, error) {
+	var n driver.ScopeProviderNode
+	raw, err := readRow(ctx, r, rowKey(source.Ref, source.Revision, "provider-node", id), source.Revision)
+	if err != nil {
+		return n, err
+	}
+	if !validHash(hash) || certificateHash(raw) != hash || json.Unmarshal(raw, &n) != nil || n.ID != id || n.Type == "" || n.Status == "" || n.Name == "" || n.Partition == "" {
+		return driver.ScopeProviderNode{}, scopeclosure.ErrCoverage
+	}
+	return n, nil
+}
+
 func Read(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot) (Certificate, error) {
 	index, ok := r.(interface {
 		EdgePropertyCoverage(context.Context, string) (driver.EdgePropertyCertificate, error)

@@ -86,6 +86,9 @@ func (t *transaction) StageCheckpoint(ctx context.Context, key string, expected 
 		t.checkpointWrites = make(map[string]driver.Checkpoint)
 	}
 	t.checkpointGuards[key] = expected
+	if driver.WorkflowReceiptCheckRequested(ctx, key) {
+		t.checkWorkflowReceipts = true
+	}
 	t.checkpointWrites[key] = value
 	return nil
 }

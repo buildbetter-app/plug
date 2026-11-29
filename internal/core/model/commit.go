@@ -80,6 +80,7 @@ type WriteMeta struct {
 	GateDetails    map[string]any
 	AgentLabel     string
 	Project        string
+	Scope          *ScopeSelector `json:",omitempty"`
 	IdempotencyKey string
 	// ClaimNextIdentity is the canonical queue selector identity. It is set
 	// only by the claimNext domain seam and participates in the request hash so
@@ -93,4 +94,20 @@ type WriteMeta struct {
 	Return            string // full or minimal
 	Traceparent       string
 	Agent             string
+}
+
+type scopeContextKey struct{}
+
+// WithScope carries the immutable request selector to authorization and other
+// dependencies. The selector does not grant access to the node or its members.
+func WithScope(ctx context.Context, scope ScopeSelector) context.Context {
+	return context.WithValue(ctx, scopeContextKey{}, scope)
+}
+
+func ScopeFromContext(ctx context.Context) *ScopeSelector {
+	scope, ok := ctx.Value(scopeContextKey{}).(ScopeSelector)
+	if !ok {
+		return nil
+	}
+	return &scope
 }

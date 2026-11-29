@@ -3,6 +3,9 @@ package events
 import (
 	"context"
 	"fmt"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
+	"slices"
 
 	core "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -47,6 +50,31 @@ func (m HistoryMaterializer) materializeDescriptor(ctx context.Context, set mode
 			return event, err
 		}
 		return event, nil
+	}
+	if d.Type == model.EventEdgeCreated {
+		if change.Op != model.OpCreate || !change.FromRevision.IsZero() {
+			return event, fmt.Errorf("invalid membership creation anchor")
+		}
+		record, err := m.pinnedImage(ctx, set.Incarnation, model.EventImage{Ref: change.Ref, Revision: set.Revision}, "edge")
+		if err != nil {
+			return event, err
+		}
+		edge, err := recordimage.DecodeEdge(record.Body)
+		if err != nil || edge.Archived || edge.StorageID() != change.Ref.ID || edge.Source.ID != d.Resource.Ref.ID || model.Natural64(edge.Revision) != set.Revision || !slices.Equal(edge.ChangedPaths(), change.ChangedPaths) {
+			return event, fmt.Errorf("invalid membership event image")
+		}
+		member, err := m.pinnedImage(ctx, set.Incarnation, model.EventImage{Ref: d.Resource.Ref, Revision: set.Revision}, "bead")
+		if err != nil {
+			return event, err
+		}
+		source, err := pipeline.DecodeDocument(member.Body)
+		if err != nil || source.ID != edge.Source.ID || source.Type != edge.Source.Type || source.Name == "" || source.Revision != set.Revision {
+			return event, fmt.Errorf("invalid membership event source")
+		}
+		images.after = record
+		event.After, err = body(record)
+		event.Changed = append([]string{}, change.ChangedPaths...)
+		return event, err
 	}
 	if change.Ref.ID != d.Resource.Ref.ID || !change.Ref.IsID() || !change.Ref.Branch.IsZero() {
 		return event, fmt.Errorf("descriptor changed-resource mismatch")

@@ -62,7 +62,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 			validated = append(validated, *change)
 			continue
 		}
-		after, err := decodeDocument(image.After)
+		after, err := decodeChangeDocument(image.After, image)
 		if err != nil {
 			return err
 		}
@@ -87,7 +87,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 				change.SetBy["fields."+name] = "request"
 			}
 		case model.OpClose:
-			selected, err := decodeDocument(image.After)
+			selected, err := decodeChangeDocument(image.After, image)
 			if err != nil {
 				return err
 			}
@@ -102,7 +102,7 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 		last := latest[id]
 		var finalDoc pipeline.Document
 		if hasDocument(last.After) {
-			finalDoc, err = decodeDocument(last.After)
+			finalDoc, err = decodeChangeDocument(last.After, last)
 			if err != nil {
 				return err
 			}

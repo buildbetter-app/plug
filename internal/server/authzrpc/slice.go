@@ -14,6 +14,10 @@ import (
 )
 
 type slice struct {
+	scopes                *scopeFactsView
+	selected              *model.ScopeSelector
+	directTarget          bool
+	proposedScopes        map[string]model.ScopeSelector
 	snapshot              Snapshot
 	facts                 authzfixed.Facts
 	expected              authz.Caller
@@ -76,7 +80,28 @@ func (s *slice) CheckContext(_ context.Context, caller authz.Caller) (bool, erro
 		s.expected.CapturedEpoch.String() == caller.CapturedEpoch.String(), nil
 }
 
-func (s *slice) HasGrant(_ context.Context, subject authz.SubjectRef, scope authz.Scope, role string) (bool, error) {
+func (s *slice) HasGrant(ctx context.Context, subject authz.SubjectRef, scope authz.Scope, role string) (bool, error) {
+	if scope.Kind == authz.NodeScope || (s.scopes != nil && scope.Kind == authz.ProjectScope) {
+		if s.scopes == nil {
+			return false, nil
+		}
+		// Observe the graph grant namespace AND the original registry grant
+		// namespace for an imported binding, including each absent tuple.
+		kinds := []authz.Scope{{Kind: authz.NodeScope, Ref: scope.Ref}}
+		if p, ok := s.scopes.legacy[scope.Ref.ID]; ok {
+			kinds = append(kinds, authz.Scope{Kind: authz.ProjectScope, Ref: p.Ref})
+		}
+		for _, key := range kinds {
+			dep, err := authz.GrantDependency(s.Namespace(), key)
+			if err != nil {
+				return false, err
+			}
+			if err = s.Record(ctx, dep); err != nil {
+				return false, err
+			}
+		}
+		return s.scopes.involved(ctx, subject, scope.Ref, role)
+	}
 	for _, grant := range s.facts.Grants {
 		if grant.Subject == subject && grant.Scope.Kind == scope.Kind && grant.Scope.Ref.ID == scope.Ref.ID && grant.Role == role {
 			return true, nil
@@ -104,7 +129,12 @@ func (s *slice) TeamActive(_ context.Context, ref model.Ref) (bool, error) {
 	return false, nil
 }
 
-func (s *slice) ProjectActive(_ context.Context, ref model.Ref) (bool, error) {
+func (s *slice) ProjectActive(ctx context.Context, ref model.Ref) (bool, error) {
+	if s.scopes != nil {
+		// targetProject can return this ref only after AdmitResource proves
+		// the active target or linked membership on this same snapshot.
+		return s.scopes.eligible(ctx, ref)
+	}
 	for _, project := range s.facts.Projects {
 		if project.Ref.ID == ref.ID {
 			return project.Active, nil
@@ -114,7 +144,7 @@ func (s *slice) ProjectActive(_ context.Context, ref model.Ref) (bool, error) {
 }
 
 func (s *slice) projectByName(name string) (model.Ref, bool) {
-	if s == nil || name == "" {
+	if s == nil || name == "" || s.scopes != nil {
 		return model.Ref{}, false
 	}
 	for _, project := range s.facts.Projects {
@@ -126,6 +156,10 @@ func (s *slice) projectByName(name string) (model.Ref, bool) {
 }
 
 func (s *slice) ProjectForBead(ctx context.Context, ref model.Ref) (authz.ProjectBinding, error) {
+	if s.scopes != nil {
+		target, ok, err := s.targetBinding(ctx, authz.Resource{Kind: authz.Bead, Ref: ref})
+		return authz.ProjectBinding{Name: target.ID, Ref: model.Ref{ID: target.ID}, Found: ok}, err
+	}
 	rows, err := s.snapshot.Get(ctx, []model.Ref{ref})
 	if err != nil {
 		return authz.ProjectBinding{}, err

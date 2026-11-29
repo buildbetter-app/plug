@@ -76,6 +76,10 @@ func (c *Checker) parentProjections(ctx context.Context, caller authz.Caller, au
 	if content == nil || content.Snapshot().Incarnation != c.chain.Namespace.Incarnation {
 		return nil, hierarchyUnavailable()
 	}
+	images := hierarchyImages{}
+	if authority.scopes != nil {
+		images.cutover = authority.scopes.policy.MigrationRevision()
+	}
 	parents := make(map[string]ParentDisclosure, len(children))
 	for _, child := range children {
 		if hierarchyRef(child) != nil {
@@ -91,19 +95,19 @@ func (c *Checker) parentProjections(ctx context.Context, caller authz.Caller, au
 		if !allowed {
 			return nil, notFound()
 		}
-		row, err := hierarchySource(ctx, content, child)
+		row, err := images.source(ctx, content, child)
 		if err != nil {
 			return nil, err
 		}
 		if row == nil {
 			return nil, notFound()
 		}
-		target, _ := authz.HierarchyImage(*row)
+		target, _ := images.Image(*row)
 		projection := ParentDisclosure{Exists: target.Parent != nil}
 		if target.Parent != nil {
 			// Historical content never carries an older read grant. A missing
 			// or currently denied parent contributes existence only.
-			current, err := hierarchySource(ctx, authority.snapshot, *target.Parent)
+			current, err := images.source(ctx, authority.snapshot, *target.Parent)
 			if err != nil {
 				return nil, err
 			}
@@ -555,6 +559,13 @@ func (c *Checker) readAuthorityBinding(ctx context.Context, caller authz.Caller,
 		}
 		states = append(states, values[0])
 	}
+	var scopeInputs any
+	if s.scopes != nil {
+		scopeInputs = struct {
+			Selected  *model.ScopeSelector
+			Inventory map[string]uint64
+		}{s.selected, s.scopes.policy.Inventory()}
+	}
 	data, err := json.Marshal(struct {
 		Version string
 		View    driver.View
@@ -562,7 +573,8 @@ func (c *Checker) readAuthorityBinding(ctx context.Context, caller authz.Caller,
 		Facts   any
 		ACL     model.Revision
 		States  []driver.LockState
-	}{"ep2/read-scope/2", view, caller, s.facts, s.authorizationRevision, states})
+		Scope   any `json:",omitempty"`
+	}{"ep2/read-scope/2", view, caller, s.facts, s.authorizationRevision, states, scopeInputs})
 	if err != nil {
 		return "", hierarchyUnavailable()
 	}
@@ -585,6 +597,28 @@ func (c *Checker) requireHierarchyRead(ctx context.Context, principal model.Prin
 }
 
 func hierarchySource(ctx context.Context, snapshot Snapshot, ref model.Ref) (*model.Record, error) {
+	return (hierarchyImages{}).source(ctx, snapshot, ref)
+}
+
+type hierarchyImages struct {
+	authz.HierarchyImages
+	// Historical content uses the original record revision and the authenticated
+	// cutover revision. Permissions still come from the current authority slice.
+	cutover model.Revision
+}
+
+func (f hierarchyImages) Image(record model.Record) (authz.HierarchyTarget, error) {
+	if !f.cutover.IsZero() {
+		order, err := record.Revision.Compare(f.cutover)
+		if err != nil {
+			return authz.HierarchyTarget{}, err
+		}
+		f.Scoped = order >= 0
+	}
+	return f.HierarchyImages.Image(record)
+}
+
+func (f hierarchyImages) source(ctx context.Context, snapshot Snapshot, ref model.Ref) (*model.Record, error) {
 	if snapshot == nil || hierarchyRef(ref) != nil {
 		return nil, hierarchyUnavailable()
 	}
@@ -598,14 +632,14 @@ func hierarchySource(ctx context.Context, snapshot Snapshot, ref model.Ref) (*mo
 	if len(rows) != 1 || rows[0].Kind != "bead" || hierarchyRef(rows[0].Ref) != nil || rows[0].Ref.ID != ref.ID || rows[0].Revision.IsZero() {
 		return nil, hierarchyUnavailable()
 	}
-	value, err := hierarchyRaw(ref, rows[0].Revision, rows[0].Body)
+	value, err := f.raw(ref, rows[0].Revision, rows[0].Body)
 	if err != nil {
 		return nil, hierarchyUnavailable()
 	}
 	return &value, nil
 }
 
-func hierarchyRaw(ref model.Ref, revision model.Revision, raw []byte) (model.Record, error) {
+func (f hierarchyImages) raw(ref model.Ref, revision model.Revision, raw []byte) (model.Record, error) {
 	var body map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -617,7 +651,7 @@ func hierarchyRaw(ref model.Ref, revision model.Revision, raw []byte) (model.Rec
 		return model.Record{}, hierarchyUnavailable()
 	}
 	value := model.Record{Ref: ref, Kind: "bead", Revision: revision, Body: body}
-	if _, err := authz.HierarchyImage(value); err != nil {
+	if _, err := f.Image(value); err != nil {
 		return model.Record{}, err
 	}
 	return value, nil

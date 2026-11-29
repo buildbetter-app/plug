@@ -108,9 +108,11 @@ func newNodeCatalog() (*Catalog, error) {
 	properties(schemas["InputViewDefinition"])["filter"] = component("InputFilter")
 	properties(schemas["Bead"])["name"], properties(schemas["Bead"])["slug"] = text, nullableSlug
 	addAllocationSchemas(schemas)
+	addScopeSchemas(schemas, text)
 
 	const errRef = "#/components/errors/SlugRetired"
 	c.addRetiredSlugError(components, schemas, text)
+	c.addScopeErrors(components, schemas, text)
 	c.nodeInputs = map[string]*nodeInputPath{}
 	for name, method := range c.methods {
 		path := new(nodeInputPath)
@@ -169,6 +171,9 @@ func newNodeCatalog() (*Catalog, error) {
 		if len(path.members) > 0 {
 			c.nodeInputs[name] = path
 			method.Errors = append(method.Errors, errRef)
+		}
+		if ScopedMethod(name) {
+			method = applyScopeContract(method)
 		}
 		c.methods[name] = method
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -67,10 +68,25 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 	if err != nil {
 		return nil, err
 	}
-	return &slice{
+	s := &slice{
 		snapshot: snapshot, facts: facts, expected: expected,
 		authorizationRevision: state.Revision, authorizationBound: true,
-	}, nil
+	}
+	if c.store != nil {
+		r, ok := snapshot.(scopemigration.PolicySnapshot)
+		if !ok {
+			return nil, driver.ErrUnsupported
+		}
+		policy, err := scopemigration.PolicyAt(ctx, c.store, r)
+		if err != nil {
+			return nil, err
+		}
+		if policy != nil {
+			s.scopes = scopeFacts(policy, facts)
+			s.selected = model.ScopeFromContext(ctx)
+		}
+	}
+	return s, nil
 }
 
 // BoundAuthorization is one authenticated action/kind/method bound to one
@@ -148,11 +164,17 @@ func (b *BoundAuthorization) Check(ctx context.Context, refs []model.Ref) ([]boo
 		request := b.request.Request()
 		requests := make([]authz.CheckRequest, len(resources))
 		for i, resource := range resources {
-			transition, err := b.checker.closeContext(ctx, b.slice.snapshot, resource.Ref)
+			requests[i] = authz.CheckRequest{Caller: request.Caller, Action: request.Action, Resource: resource, Method: request.Method}
+			if b.slice.scopes != nil && workflowItemRef(resource.Ref) {
+				// Provider closes retain their own owner and lifecycle checks.
+				// The installed chain still checks this exact resource and method.
+				continue
+			}
+			transition, err := b.checker.closeContext(ctx, b.slice, resource.Ref)
 			if err != nil {
 				return nil, authzError(err)
 			}
-			requests[i] = authz.CheckRequest{Caller: request.Caller, Action: request.Action, Resource: resource, Method: request.Method, Transition: transition}
+			requests[i].Transition = transition
 		}
 		checks = authz.PrepareChecks(requests)
 	}
@@ -212,6 +234,17 @@ func (c *Checker) decisions(ctx context.Context, snapshot Snapshot, principal mo
 // cannot be smuggled through a permitted update. Replay rechecks the current
 // chain only and never trusts a receipt as a grant.
 func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, reader port.SnapshotReader) error {
+	if proposal.Meta.Scope != nil {
+		ctx = model.WithScope(ctx, *proposal.Meta.Scope)
+	}
+	for _, ch := range proposal.Changes {
+		if _, ok := scopedCreateTarget(ch, proposal.Meta); ok {
+			if reader == nil {
+				return hierarchyUnavailable()
+			}
+			return c.authorizeScopeCreates(ctx, stage, proposal, reader)
+		}
+	}
 	heartbeat := proposal.Meta.Method == "bead.heartbeat"
 	claimMaintenance := heartbeat || proposal.Meta.Method == "bead.release"
 	if claimMaintenance {
@@ -243,7 +276,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 	if err != nil {
 		return &model.Error{Message: "authorization facts unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
-	sourceSlice, err := sourceAuthorizationSlice(s, stage, proposal)
+	sourceSlice, err := sourceAuthorizationSlice(ctx, s, stage, proposal)
 	if err != nil {
 		return err
 	}
@@ -311,7 +344,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 		}
 		for i := range requests {
 			if closeRefs[requests[i].Resource.Ref] {
-				requests[i].Transition, err = c.closeContext(ctx, reader, requests[i].Resource.Ref)
+				requests[i].Transition, err = c.closeContext(ctx, s, requests[i].Resource.Ref)
 				if err != nil {
 					return authzError(err)
 				}
@@ -321,7 +354,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 		// original publication's decision is never a reusable grant.
 		if stage == port.AuthorizeReplay {
 			for ref := range closeRefs {
-				transition, err := c.closeContext(ctx, reader, ref)
+				transition, err := c.closeContext(ctx, s, ref)
 				if err != nil {
 					return authzError(err)
 				}
@@ -332,7 +365,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 	var checkSlice authz.Slice = sourceSlice
 	if claimMaintenance {
 		chain = c.claimMaintenanceChain()
-		checkSlice = &claimMaintenanceSlice{Slice: s, recorded: make(map[authz.Dependency]struct{})}
+		checkSlice = &claimMaintenanceSlice{slice: s, recorded: make(map[authz.Dependency]struct{})}
 	}
 	decisions, err := chain.Check(ctx, checkSlice, requests)
 	if err != nil {
@@ -346,7 +379,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 			return forbidden(strings.Join(decision.Reasons, ","))
 		}
 		if stage == port.AuthorizeAfter && i < changeCount && !heartbeat && proposal.Changes[i].Resource.Kind == "bead" {
-			if err := c.validateExistingWrite(ctx, reader, proposal, proposal.Changes[i], caller); err != nil {
+			if err := c.validateExistingWriteInScope(ctx, s, proposal, proposal.Changes[i], caller); err != nil {
 				return err
 			}
 		}
@@ -364,7 +397,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 				return forbidden("heartbeat requires an existing authorized bead")
 			}
 			change.Before, change.After = rows[0].Body, rows[0].Body
-			if err := c.validateExistingWrite(ctx, reader, proposal, change, caller); err != nil {
+			if err := c.validateExistingWriteInScope(ctx, s, proposal, change, caller); err != nil {
 				return err
 			}
 			if err := c.validateHeartbeatClaim(ctx, proposal.Principal, change.Resource.Ref, rows[0]); err != nil {
@@ -375,11 +408,11 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 	return nil
 }
 
-func (c *Checker) validateExistingWrite(ctx context.Context, reader Snapshot, proposal port.ProposedChange, change port.Change, caller authz.Caller) error {
+func (c *Checker) validateExistingWriteInScope(ctx context.Context, s *slice, proposal port.ProposedChange, change port.Change, caller authz.Caller) error {
 	if change.Before == nil || change.After == nil {
 		return forbidden("fixed authorization supports existing bead writes only")
 	}
-	rows, err := reader.Get(ctx, []model.Ref{change.Resource.Ref})
+	rows, err := s.snapshot.Get(ctx, []model.Ref{change.Resource.Ref})
 	if err != nil {
 		return &model.Error{Message: "authorization source unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
@@ -402,6 +435,13 @@ func (c *Checker) validateExistingWrite(ctx context.Context, reader Snapshot, pr
 		return forbidden("invalid proposed bead image")
 	}
 	if c.lifecycle && (proposal.Meta.Method == "bead.close" || change.Op.Kind == model.OpClose) {
+		if s.scopes != nil {
+			current, err := c.closeContext(ctx, s, change.Resource.Ref)
+			if err != nil {
+				return err
+			}
+			return validateScopedLifecycleImage(before, after, current, proposal.Principal, caller, change.SetBy)
+		}
 		return validateLifecycleImage(before, after, proposal.Principal, caller, change.SetBy)
 	}
 	method := proposal.Meta.Method
@@ -416,7 +456,11 @@ func (c *Checker) validateExistingWrite(ctx context.Context, reader Snapshot, pr
 		// image adapter only checks immutable permission-bearing assignment.
 		method = "bead.update"
 	}
-	if err := authz.ValidateBeadWrite(method, before, after, proposal.Principal, caller, []authz.Action{authz.Modify}); err != nil {
+	validate := authz.ValidateBeadWrite
+	if s.scopes != nil {
+		validate = authz.ValidateScopedBeadWrite
+	}
+	if err := validate(method, before, after, proposal.Principal, caller, []authz.Action{authz.Modify}); err != nil {
 		return forbidden(err.Error())
 	}
 	return nil

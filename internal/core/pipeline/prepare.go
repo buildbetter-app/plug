@@ -19,19 +19,20 @@ import (
 )
 
 type pending struct {
-	priorName      string
-	priorSlug      string
-	ref            model.Ref
-	kind           string
-	doc            Document
-	memory         *MemoryDocument
-	rawMemory      json.RawMessage
-	before         json.RawMessage
-	revision       model.Revision
-	deleted        bool
-	setBy          map[string]string
-	replaced       *bool
-	prefixDecision *model.PrefixDecision
+	memberPolicyChecked bool
+	priorName           string
+	priorSlug           string
+	ref                 model.Ref
+	kind                string
+	doc                 Document
+	memory              *MemoryDocument
+	rawMemory           json.RawMessage
+	before              json.RawMessage
+	revision            model.Revision
+	deleted             bool
+	setBy               map[string]string
+	replaced            *bool
+	prefixDecision      *model.PrefixDecision
 	// allocatorPrefix/Expected are set only for IDs previewed from a
 	// transaction-capable allocator. A parent with no prefix uses its internal
 	// parent-only counter. The expected value is checked
@@ -79,6 +80,9 @@ func memoryMethod(method string) bool {
 }
 
 type prepared struct {
+	memberPolicy           MemberPolicy
+	consultedScopes        map[string]bool
+	memberships            map[string]pendingMembership
 	cachedIdentityEpoch    *bool
 	population             *populationCache
 	snapshot               *snapshotReader
@@ -227,6 +231,18 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 		return nil, err
 	}
 	p := &prepared{population: &w.population, snapshot: snapshot, writes: map[string]*pending{}, release: release, proposal: port.ProposedChange{RequestID: meta.IdempotencyKey, Principal: by, BaseRevision: *reader.Snapshot().At, DryRun: meta.DryRun, Meta: meta, Changes: []port.Change{}}, warnings: []model.Warning{}, allocatorCursors: map[string]uint64{}, allocatorSeen: map[string]bool{}, allocatorCounts: map[string]uint64{}, maxHierarchyDepth: w.cfg.hierarchyMaxDepth}
+	if meta.Scope != nil {
+		active, err := p.nodeIdentityEnabled(ctx, w)
+		if err != nil {
+			return nil, err
+		}
+		if !active {
+			return nil, failure(model.CodeUnsupported, "typed scope requires the scope migration")
+		}
+		if err := p.verifySecondaryScopeRefs(ctx, w, cs, meta.Scope); err != nil {
+			return nil, err
+		}
+	}
 	aliases := map[string]model.Ref{}
 	for _, op := range cs.Ops {
 		if op.Kind == model.OpClose {
@@ -263,11 +279,18 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 		var err error
 		if handle, _ := ctx.Value(sourceHandlerKey{}).(SourceOperationHandler); handle != nil {
 			var active *SourceOperation
+			requestedMembership := op.Create != nil && op.Create.Membership != nil
 			op, active, err = handle(ctx, op, p.sourceCoreImage)
 			if err != nil {
 				return nil, err
 			}
+			if requestedMembership && (active != nil || op.Create == nil || op.Create.Membership == nil) {
+				return nil, failure(model.CodeUnsupported, "provider cannot lower an atomic scope membership")
+			}
 			if active != nil {
+				if meta.Scope != nil {
+					return nil, failure(model.CodeUnsupported, "scoped provider writes require a scope-aware provider transaction")
+				}
 				if p.external == nil {
 					p.external = map[int]SourceOperation{}
 				}
@@ -311,6 +334,10 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				return nil, e
 			}
 			if creationContext != nil {
+				project = ""
+				if creationContext.Membership != nil {
+					project = creationContext.Membership.Overlay
+				}
 				d, err := w.decidePrefix(ctx, *creationContext, parent)
 				if err != nil {
 					return nil, err
@@ -333,6 +360,8 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					e = p.recordAllocation(id, d)
 				}
 				c.PrefixDecision = &d
+			} else if c.Membership != nil {
+				return nil, failure(model.CodeUnsupported, "scope membership requires the scope migration")
 			} else if c.Name != "" || len(c.Slug) != 0 {
 				return nil, failure(model.CodeUnsupported, "node name and slug require the identity migration")
 			} else if parent != nil {
@@ -365,6 +394,11 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			}
 			current = &pending{ref: target, kind: "bead", doc: Document{ID: id, Type: c.Type, Project: project, Parent: parent, Fields: map[string]any{}, CreatedAt: &createdAt}, setBy: map[string]string{"createdAt": "core"}, allocatorPrefix: allocatorPrefix, allocatorExpected: allocatorExpected, allocatorChild: allocatorChild, allocatorHash: allocatorHash}
 			current.prefixDecision = c.PrefixDecision
+			if creationContext != nil {
+				if err := p.prepareMembership(ctx, current, creationContext.Membership, c.Membership); err != nil {
+					return nil, err
+				}
+			}
 			p.writes[id] = current
 			p.createdBeadIDs = append(p.createdBeadIDs, id)
 			if parent != nil {
@@ -443,6 +477,13 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			}
 			if active != (current.doc.Name != "") || active && current.revision != "" && current.doc.Revision != current.revision {
 				return nil, failure("invalid_params", "stored node identity does not match its verified migration epoch or revision")
+			}
+			if active && len(current.before) > 0 && !current.memberPolicyChecked && (meta.Scope != nil || w.cfg.memberPolicy != nil) {
+				current.doc.Project, err = p.resolveMemberOverlay(ctx, w, target.ID, meta.Scope)
+				if err != nil {
+					return nil, err
+				}
+				current.memberPolicyChecked = true
 			}
 			if op.Patch != nil && !active && (op.Patch.Name != "" || op.Patch.Slug != nil) {
 				return nil, failure("invalid_params", "name and slug require the projects-as-nodes migration")
@@ -748,6 +789,9 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 		}
 		p.refs = append(p.refs, target)
 		change := port.Change{Resource: model.ResourceRef{Kind: "bead", Ref: target}, Op: op, Before: before}
+		if current.doc.Name != "" {
+			change.OntologyOverlay = current.doc.Project
+		}
 		if p.closes != nil {
 			if !current.deleted {
 				change.After, err = current.body()
@@ -1591,6 +1635,9 @@ func (p *prepared) refresh() error {
 		// A later patch of a batch-created record therefore still has no
 		// committed pre-image, even after ontology defaults are supplied.
 		c.Before = append(json.RawMessage(nil), pending.before...)
+		if pending.doc.Name != "" {
+			c.OntologyOverlay = pending.doc.Project
+		}
 		if pending.deleted {
 			c.After = nil
 		} else {

@@ -217,7 +217,12 @@ func (s *Store) saveCheckpoint(ctx context.Context, lease driver.ActiveLease, ke
 	if err := s.checkLease(lease); err != nil {
 		return driver.Checkpoint{}, err
 	}
-	if err := s.withLeasePublication(lease, func() {
+	next := s.state
+	if driver.WorkflowReceiptCheckRequested(ctx, key) {
+		next = next.withWorkflowReceipt(current, value)
+	}
+	if err := s.withLeasePublicationContext(ctx, lease, func() {
+		s.state = next
 		s.checkpoints[key] = value
 	}); err != nil {
 		return driver.Checkpoint{}, err

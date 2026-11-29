@@ -450,16 +450,9 @@ func unmarkedSourceProblems(doc Document, path string) []Problem {
 	return problems
 }
 
-// UniformFieldOwner returns an owner only when every effective definition agrees.
-// An undeclared field contributes no owner.
-func (s Snapshot) UniformFieldOwner(typ, field string) (string, bool) {
-	owner := s.base.document.Types[typ].Fields[field].Owner
-	for _, overlay := range s.projects {
-		if overlay.document.Types[typ].Fields[field].Owner != owner {
-			return "", false
-		}
-	}
-	return owner, true
+// FieldOwner returns the owner in this effective node type, if declared.
+func (e Effective) FieldOwner(typ, field string) string {
+	return e.document.Types[typ].Fields[field].Owner
 }
 
 // ValidateTitleAliases checks the schema used to publish or edit an identity

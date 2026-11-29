@@ -6,6 +6,7 @@ go_library(
     importpath = "github.com/buildbetter-app/plugs/internal/core/recordimage",
     visibility = [
         "//internal/core:__subpackages__",
+        "//internal/server/events:__pkg__",
         "//internal/integration/scopequeryperf:__pkg__",
     ],
     deps = ["//internal/core/model", "//internal/storage/driver"],

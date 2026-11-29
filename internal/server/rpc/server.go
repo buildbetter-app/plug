@@ -29,8 +29,11 @@ type Config struct {
 	ProtocolVersion  string
 	OntologyRevision model.Revision
 	DefaultProject   string
-	AuthMode         string
-	Incarnation      string
+	DefaultScope     *model.ScopeSelector
+	// ScopeVisible authorizes disclosure of a configured default or selected scope.
+	ScopeVisible func(context.Context, model.PrincipalRef, model.ScopeSelector) error
+	AuthMode     string
+	Incarnation  string
 	// CurrentIncarnation reads committed store metadata for each paging/hello
 	// call. An installed provider must succeed; only an absent provider uses
 	// the startup Incarnation. It must be safe for concurrent requests.
@@ -70,6 +73,13 @@ func New(registry *Registry, config Config) (*Server, error) {
 	}
 	if config.Incarnation == "" {
 		return nil, fmt.Errorf("RPC requires store incarnation")
+	}
+	if config.DefaultScope != nil {
+		scope := *config.DefaultScope
+		if err := scope.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid defaultScope: %w", err)
+		}
+		config.DefaultScope = &scope
 	}
 	if config.ServerVersion == "" {
 		config.ServerVersion = "0.1.0"
@@ -208,6 +218,33 @@ func withRequestDeadline(ctx context.Context, meta wire.Meta) (context.Context, 
 	return ctx, func() {}
 }
 
+// Inspect only former selector positions. Application fields and edge
+// properties may themselves contain arbitrary keys named project.
+func removedScopeSelector(method string, params map[string]any) string {
+	if meta, ok := params["_meta"].(map[string]any); ok {
+		if _, present := meta["project"]; present {
+			return "_meta.project"
+		}
+	}
+	if _, present := params["project"]; present {
+		return "project"
+	}
+	if method == "tx.apply" {
+		cs, _ := params["changeSet"].(map[string]any)
+		ops, _ := cs["ops"].([]any)
+		for i, raw := range ops {
+			op, _ := raw.(map[string]any)
+			if op["kind"] == "create" {
+				if _, present := op["project"]; present {
+					return fmt.Sprintf("changeSet.ops[%d].project", i)
+				}
+			}
+		}
+	}
+	return ""
+}
+}
+
 func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	value, err := wire.DecodeJSON(data)
 	if err != nil {
@@ -253,6 +290,12 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	meta := envelope.Meta
 	var validated *wire.Catalog
 	dynamic := s.marked != nil
+	var removedSelector string
+	marked := s.nodeAddresses
+	if dynamic && wire.ScopedMethod(method) {
+		args, _ := object["params"].(map[string]any)
+		removedSelector = removedScopeSelector(method, args)
+	}
 	if dynamic {
 		legacy, base := s.registry.bindings[method]
 		modern, node := s.marked.registry.bindings[method]
@@ -285,7 +328,16 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			}
 			return s.errorResponse(id, s.registry.catalog.MapError(err))
 		}
+		marked = selected != s || selected.nodeAddresses
 		s = selected
+		typedScope := marked && wire.ScopedMethod(method)
+		if typedScope && removedSelector != "" {
+			return respond(string(model.CodeScopeSelectorRemoved), "use _meta.scope with type and id", map[string]any{"input": removedSelector, "replacement": "_meta.scope"})
+		}
+	}
+	typedScope := marked && wire.ScopedMethod(method)
+	if typedScope && removedSelector != "" {
+		return respond(string(model.CodeScopeSelectorRemoved), "use _meta.scope with type and id", map[string]any{"input": removedSelector, "replacement": "_meta.scope"})
 	}
 	bound, exists := s.registry.bindings[method]
 	if !exists {
@@ -309,7 +361,12 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			return respond("invalid_params", err.Error(), nil)
 		}
 	}
-	if meta.Project == "" {
+	if typedScope {
+		if meta.Scope == nil && s.config.DefaultScope != nil {
+			scope := *s.config.DefaultScope
+			meta.Scope = &scope
+		}
+	} else if meta.Project == "" {
 		meta.Project = s.config.DefaultProject
 	}
 	by, authenticated := principal(ctx)
@@ -319,8 +376,27 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		by = model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
 	}
+	if typedScope && strings.HasPrefix(method, "ontology.") && meta.Scope == nil {
+		return respond(string(model.CodeScopeSelectorRequired), "supply _meta.scope with type and id", nil)
+	}
 	if _, err = json.Marshal(by); err != nil {
 		return respond("unauthenticated", "invalid authenticated principal", nil)
+	}
+	if typedScope && meta.Scope != nil {
+		if err := meta.Scope.Validate(); err != nil {
+			return respond("invalid_params", err.Error(), nil)
+		}
+		ctx = model.WithScope(ctx, *meta.Scope)
+	}
+	var privateAddress bool
+	if marked {
+		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
+		if err != nil {
+			if !idPresent {
+				return nil
+			}
+			return s.errorResponse(id, s.nodeError(err, privateAddress))
+		}
 	}
 	if !dynamic {
 		var cancel context.CancelFunc
@@ -373,8 +449,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if write {
 		ctx = driver.WithPublicationTiming(ctx, queueWait)
 	}
-	var privateAddress bool
-	if s.nodeAddresses {
+	if s.nodeAddresses && !marked {
 		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
 		if err != nil {
 			if !idPresent {
@@ -509,7 +584,7 @@ func (s *Server) visible(ctx context.Context, by model.PrincipalRef) ([]wire.Met
 	if _, enabled := s.registry.bindings["node.resolve"]; enabled {
 		// A principal may see the same method names across the epoch even as
 		// their parameter schemas change. Bind discovery caches to that change.
-		encoded = append([]byte("node-references-v2\x00"), encoded...)
+		encoded = append([]byte("typed-scope-v1\x00"), encoded...)
 	}
 	sum := sha256.Sum256(encoded)
 	return descriptors, names, hex.EncodeToString(sum[:]), nil
@@ -521,6 +596,20 @@ func (s *Server) hello(ctx context.Context, c Call) (any, error) {
 		return nil, err
 	}
 	result := map[string]any{"serverVersion": s.config.ServerVersion, "protocolVersion": s.config.ProtocolVersion, "methodsHash": hash, "ontologyRevision": s.config.OntologyRevision, "authMode": s.config.AuthMode, "incarnation": c.paging.incarnation}
+	if _, marked := s.registry.bindings["node.resolve"]; marked {
+		if scope := s.config.DefaultScope; scope != nil && s.config.ScopeVisible != nil {
+			err := s.config.ScopeVisible(model.WithScope(ctx, *scope), c.Principal, *scope)
+			if err == nil {
+				result["defaultScope"] = *scope
+			} else {
+				var denied *model.Error
+				if !errors.As(err, &denied) || denied.Data.Code != "forbidden" && denied.Data.Code != "not_found" {
+					return nil, err
+				}
+			}
+		}
+		return result, nil
+	}
 	if c.Meta.Project != "" {
 		result["defaultProject"] = c.Meta.Project
 	} else if s.config.DefaultProject != "" {
