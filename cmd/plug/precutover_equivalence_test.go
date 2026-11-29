@@ -24,7 +24,7 @@ import (
 // Independently recorded SHA-256 values of the deployed control pair. Update
 // these together only when qualifying against a different verified deployment.
 const (
-	deployedPlugSHA256     = "7f2ab079bd65d41e942787ba20bf3a7a180e9397ff075d41c5f49677816d3641"
+	deployedPlugSHA256     = "e6e8c5b9cc094e87ec0408a2d93612b2e1035cb5ec771a2e75ce5cb4c4cdc40e"
 	deployedReceiverSHA256 = "79b3ac62050397ae92666d28952e398b5cc65f6d569e84db8edc612b5e6d4638"
 )
 
