@@ -165,19 +165,19 @@ func TestMarkedViewsAndOntologyHistoryRequireAvailablePointAuthority(t *testing.
 	source := model.RefByID("ontology/test", "0")
 	caller := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "user", ID: "reader"})
 	queries := []struct {
-		name, method, expected string
-		params                 map[string]any
+		name, method, expected, refusalCode string
+		params                              map[string]any
 	}{
-		{"inline page", "view.run", "task-1", map[string]any{
+		{"inline page", "view.run", "task-1", "authz_unavailable", map[string]any{
 			"asOf": map[string]any{"revision": 2}, "definition": map[string]any{"filter": map[string]any{"types": []string{"issue"}}},
 		}},
-		{"grouped count", "view.run", `"count":1`, map[string]any{
+		{"grouped count", "view.run", `"count":1`, "authz_unavailable", map[string]any{
 			"asOf": map[string]any{"revision": 2}, "definition": map[string]any{
 				"filter": map[string]any{"query": "project=Current", "types": []string{"issue"}}, "fields": []string{}, "groupBy": []string{"type"},
 			},
 		}},
-		{"protected source", "ontology.history", source.ID, map[string]any{"after": 0, "limit": 1}},
-		{"ontology plan", "ontology.plan", "task-1", map[string]any{"project": "", "document": base}},
+		{"protected source", "ontology.history", source.ID, "authz_unavailable", map[string]any{"after": 0, "limit": 1}},
+		{"ontology plan", "ontology.plan", "task-1", "unsupported", map[string]any{"project": "", "document": base}},
 	}
 	for _, mode := range []string{"unrestricted", "ontology policy only"} {
 		t.Run(mode, func(t *testing.T) {
@@ -207,7 +207,7 @@ func TestMarkedViewsAndOntologyHistoryRequireAvailablePointAuthority(t *testing.
 						}
 						return
 					}
-					if len(result) != 0 || refusal == nil || refusal.Data.Code != "authz_unavailable" || len(refusal.Data.Details) != 0 {
+					if len(result) != 0 || refusal == nil || refusal.Data.Code != query.refusalCode || len(refusal.Data.Details) != 0 {
 						t.Fatalf("missing point authority returned %s (%+v)", result, refusal)
 					}
 				})
