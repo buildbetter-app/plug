@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -736,6 +737,95 @@ func TestMarkedTitleCASUsesCommittedAndOrderedCoreName(t *testing.T) {
 		t.Fatalf("owned title history: %v, %v", history.Body, err)
 	}
 
+}
+
+func TestMarkedMemberTitleEditsRefuseAmbiguousOverlayOwnership(t *testing.T) {
+	ctx := t.Context()
+	path, report, _ := migratedShadow(t, 1, func(source *ontology.Source) {
+		issue := source.Base.Types["issue"]
+		issue.Fields = maps.Clone(issue.Fields)
+		issue.Fields["title"] = ontology.Field{Type: "string", Owner: "editor"}
+		source.Overlays = map[string]ontology.Document{"Current": {Types: map[string]ontology.Type{"issue": issue}}}
+		source.Plugins = ontology.PluginCatalog{"editor": true}
+		w := source.Base.Workflows["issue"]
+		w.Transitions = []ontology.Rule{{To: w.Slots[ontology.Close]}}
+		source.Base.Workflows["issue"] = w
+	})
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "overlay-name-ownership", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	task := model.RefByID("task-1", "0")
+	origin, err := service.ReadAsOf(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origin.Close()
+	matches, more, err := origin.(driver.EdgePropertyIndexReader).LookupEdgeProperty(ctx, driver.EdgePropertyQuery{
+		OntologyDigest: report.Commitment.Pins.OntologyDigest, Relation: "assigned", Kind: "attachment", Index: "current-owner", Source: &task, Limit: 2,
+	})
+	if err != nil || more || len(matches) != 1 || matches[0].Target.ID != "scope-now" {
+		t.Fatalf("fixture membership: %v, %v", matches, err)
+	}
+	start := *origin.Snapshot().At
+	rows, err := origin.Get(ctx, []model.Ref{task})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("fixture member: %v, %v", rows, err)
+	}
+	before := rows[0]
+	runtime := identityOntology(t, store)
+	opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))
+	normal := service.New(store, lease, pipeline.New(store, lease, opts...), service.WithOntology(runtime))
+	foreign := pipeline.WithMutators(pipeline.MutatorBinding{ID: "other", Owns: []string{"fields.title"}, Mutator: titleEditor{}})
+	plugin := service.New(store, lease, pipeline.New(store, lease, append(opts, foreign)...), service.WithOntology(runtime))
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	patch := func(name string, fields map[string]any) model.Op {
+		return model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: task, Name: name, Fields: fields}}
+	}
+	closeOp := model.Op{Kind: model.OpClose, Close: &model.CloseOp{Target: task}}
+	key := func(n int) model.WriteMeta {
+		return model.WriteMeta{IdempotencyKey: fmt.Sprintf("%032x", n), Project: "unrelated"}
+	}
+	for i, tc := range []struct {
+		name string
+		svc  *service.Service
+		ops  []model.Op
+	}{
+		{"name", normal, []model.Op{patch("Unauthorized", map[string]any{})}},
+		{"title", normal, []model.Op{patch("", map[string]any{"title": "Unauthorized"})}},
+		{"indirect mutator", plugin, []model.Op{patch("", map[string]any{"description": "Change"})}},
+		{"ordered rename", normal, []model.Op{patch("Unauthorized", map[string]any{}), closeOp}},
+		{"ordered mutator", plugin, []model.Op{closeOp}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if len(tc.ops) == 1 && tc.ops[0].Patch != nil {
+				op := tc.ops[0].Patch
+				_, err = tc.svc.Update(ctx, by, service.UpdateRequest{ID: task, Name: op.Name, Fields: op.Fields}, key(i+1))
+			} else {
+				_, err = tc.svc.Apply(ctx, by, model.ChangeSet{Ops: tc.ops}, key(i+1))
+			}
+			var refusal *model.Error
+			if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "title owner") {
+				t.Fatalf("overlay-owned rename: %v", err)
+			}
+			reader, err := service.ReadAsOf(ctx, store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			rows, err := reader.Get(ctx, []model.Ref{task})
+			if err != nil || *reader.Snapshot().At != start || len(rows) != 1 || rows[0].Revision != before.Revision || !bytes.Equal(rows[0].Body, before.Body) {
+				t.Fatalf("refusal changed member or head: %+v, %v", rows, err)
+			}
+		})
+	}
+	if _, err := normal.Update(ctx, by, service.UpdateRequest{ID: task, Fields: map[string]any{"description": "Allowed"}}, key(6)); err != nil {
+		t.Fatalf("unrelated field edit: %v", err)
+	}
 }
 
 func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {

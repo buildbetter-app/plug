@@ -33,6 +33,29 @@ func NodeIdentityOptions(store driver.Store, hook pipeline.PrefixResolver) []pip
 			epoch, err := verifier.Epoch(ctx, r)
 			return epoch != nil, err
 		}),
+		pipeline.WithNameEditPolicy(func(ctx context.Context, r port.SnapshotReader, edits []pipeline.NameEdit) error {
+			epoch, err := verifier.Epoch(ctx, r)
+			if err != nil {
+				return err
+			}
+			if epoch == nil {
+				return failure(model.CodeUnsupported, "node name edits require a verified migration")
+			}
+			snapshot, err := certifiedIdentityCatalog(ctx, r, epoch)
+			if err != nil {
+				return err
+			}
+			for _, edit := range edits {
+				owner, uniform := snapshot.UniformFieldOwner(edit.Type, "title")
+				if !uniform {
+					return failure(model.CodeUnsupported, "editing this node name requires its verified scope to select the title owner")
+				}
+				if edit.Changed && owner != "" && owner != edit.Setter {
+					return violationsError([]ontology.Violation{{Code: "field_owned", Field: "fields.title", Message: "field may only be written by its owner"}})
+				}
+			}
+			return nil
+		}),
 		pipeline.WithCreationIdentity(func(ctx context.Context, r port.SnapshotReader, by model.PrincipalRef, op model.CreateOp) (*pipeline.CreateContext, error) {
 			epoch, err := verifier.Epoch(ctx, r)
 			if err != nil || epoch == nil {
@@ -43,33 +66,41 @@ func NodeIdentityOptions(store driver.Store, hook pipeline.PrefixResolver) []pip
 	}
 }
 
-func creationIdentity(ctx context.Context, r port.SnapshotReader, epoch *scopemigration.Commitment, by model.PrincipalRef, op model.CreateOp) (*pipeline.CreateContext, error) {
+func certifiedIdentityCatalog(ctx context.Context, r port.SnapshotReader, epoch *scopemigration.Commitment) (ontology.Snapshot, error) {
 	ref := model.RefByID(epoch.Pins.SourceOntologyID, model.Natural64(0))
 	rows, err := r.Get(ctx, []model.Ref{ref})
 	if err != nil {
-		return nil, err
+		return ontology.Snapshot{}, err
 	}
 	if len(rows) != 1 || !sameResolvedRef(rows[0].Ref, ref) || rows[0].Kind != "ontology" {
-		return nil, failure(model.CodeUnsupported, "cutover ontology is unavailable")
+		return ontology.Snapshot{}, failure(model.CodeUnsupported, "cutover ontology is unavailable")
 	}
 	source, err := DecodeOntologySource(rows[0].Body)
 	if err != nil {
-		return nil, err
+		return ontology.Snapshot{}, err
 	}
-	// Only a protected publication may supply creation policy, even if a
+	// Only a protected publication may supply identity policy, even if a
 	// replacement source has stripped every declaration that needs an index.
 	if source.CoverageRevision == nil || *source.CoverageRevision != rows[0].Revision {
-		return nil, failure(model.CodeUnsupported, "creation policy lacks a coverage marker for this ontology revision")
+		return ontology.Snapshot{}, failure(model.CodeUnsupported, "identity policy lacks a coverage marker for this ontology revision")
 	}
 	snapshot, issues := source.Candidate(rows[0].Revision)
 	if len(issues) != 0 || snapshot.MigrationRevision() != model.Natural64(epoch.Revision) {
-		return nil, failure(model.CodeUnsupported, "creation policy does not match the verified migration revision")
+		return ontology.Snapshot{}, failure(model.CodeUnsupported, "identity policy does not match the verified migration revision")
 	}
 	if err := scopecoverage.VerifyDefinitions(ctx, r, rows[0], snapshot); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ontology.Snapshot{}, ctx.Err()
 		}
-		return nil, failure(model.CodeUnsupported, "creation policy lacks a valid installation certificate at ontology revision "+rows[0].Revision.String()+": "+err.Error())
+		return ontology.Snapshot{}, failure(model.CodeUnsupported, "identity policy lacks a valid installation certificate at ontology revision "+rows[0].Revision.String()+": "+err.Error())
+	}
+	return snapshot, nil
+}
+
+func creationIdentity(ctx context.Context, r port.SnapshotReader, epoch *scopemigration.Commitment, by model.PrincipalRef, op model.CreateOp) (*pipeline.CreateContext, error) {
+	snapshot, err := certifiedIdentityCatalog(ctx, r, epoch)
+	if err != nil {
+		return nil, err
 	}
 	effective := snapshot.Effective("")
 	document := effective.Document()

@@ -20,6 +20,7 @@ import (
 // rowCatalog belongs to one pinned read. A durable cutover marker selects the
 // migrated wire format. Ontology field-contract markers can predate that cutover.
 type rowCatalog struct {
+	identity  bool
 	members   map[string]string
 	documents map[string]ontology.Document
 	snapshot  ontology.Snapshot
@@ -60,14 +61,14 @@ func (s *Service) rowCatalog(ctx context.Context, r driver.Reader, snapshot onto
 	if err != nil {
 		return rowCatalog{}, err
 	}
-	members, _, err := scopemigration.ReadPinnedOverlayBindings(ctx, store, inventory, snapshot, provider)
+	catalog, err := scopemigration.ReadPinnedOverlayCatalog(ctx, store, inventory, snapshot, provider)
 	if err != nil {
 		return rowCatalog{}, err
 	}
-	if members == nil {
+	if catalog.Members == nil {
 		return rowCatalog{}, driver.ErrUnsupported
 	}
-	return rowCatalog{members: members, documents: map[string]ontology.Document{}, snapshot: snapshot}, nil
+	return rowCatalog{identity: catalog.Identity, members: catalog.Members, documents: map[string]ontology.Document{}, snapshot: snapshot}, nil
 }
 
 // decode returns a detached planner view. Its project, status and optional

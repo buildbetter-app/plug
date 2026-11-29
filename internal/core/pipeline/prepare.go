@@ -19,6 +19,7 @@ import (
 )
 
 type pending struct {
+	priorName      string
 	priorSlug      string
 	ref            model.Ref
 	kind           string
@@ -215,7 +216,7 @@ func (p *prepared) load(ctx context.Context, ref model.Ref) (*pending, error) {
 	if doc.ID != ref.ID {
 		return nil, failure("internal_error", "record identity differs from body")
 	}
-	pending := &pending{ref: ref, kind: "bead", doc: doc, priorSlug: slugText(doc.Slug), before: append(json.RawMessage(nil), r.Body...), revision: r.Revision, setBy: map[string]string{}}
+	pending := &pending{ref: ref, kind: "bead", doc: doc, priorName: doc.Name, priorSlug: slugText(doc.Slug), before: append(json.RawMessage(nil), r.Body...), revision: r.Revision, setBy: map[string]string{}}
 	p.writes[ref.ID] = pending
 	return pending, nil
 }

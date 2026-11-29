@@ -318,6 +318,101 @@ func TestStandaloneEdgeStrictDecoder(t *testing.T) {
 	}
 }
 
+func TestPreIdentityReceiptReplaysUnusedIntegerTitle(t *testing.T) {
+	ctx := t.Context()
+	store := memory.New()
+	defer store.Close()
+	lease, err := store.Lease(ctx, "historical-scope-receipt", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, cfg, _ := fixture(t)
+	in.Versions, in.ReservedKeys, cfg.Targets = nil, nil, nil
+	in.Pins.StoreID, in.Pins.Incarnation = string(meta.StoreID), meta.Incarnation
+	in.Pins.Head, in.Pins.HistoryFloor = 1, 0
+	src, err := ontology.DecodeSource(cfg.TargetOntologyBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := model.Natural64(2)
+	src.MigrationRevision = &cut
+	src.Base.Types["unused"] = ontology.Type{Name: "Unused", Workflow: "issue", Fields: map[string]ontology.Field{"title": {Type: "integer"}}}
+	snapshot, problems := src.Candidate(cut)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	in.Pins.OntologyDigest = snapshot.Digest()
+	cfg.TargetOntologyBody = raw(t, src)
+
+	// Encode the old scope-only receipt directly: the current publisher must
+	// refuse this catalog, while the retained scope history must still open.
+	mapping := raw(t, MappingImage{Relation: cfg.Relation, EdgeKind: cfg.EdgeKind})
+	inventory, err := scanInput(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Plan{Commitment: Commitment{Class: Class, Revision: 2, Pins: in.Pins,
+		MappingDigest: bytesHash(mapping), EdgesDigest: bytesHash(raw(t, []Edge(nil))),
+		ConfigDigest: bytesHash(raw(t, cfg)), SourceDigest: inventory.digest, TargetOntologyDigest: bytesHash(cfg.TargetOntologyBody)},
+		Changes: []Change{
+			{Kind: "migration", ID: MappingID, After: mapping},
+			{Kind: "ontology", ID: in.Pins.SourceOntologyID, FromRevision: 1, Before: in.SourceOntologyBody, After: cfg.TargetOntologyBody},
+		},
+	}
+	plan.PlanDigest, err = planHash(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := raw(t, plan.Commitment)
+	sourceRef := model.Ref{ID: in.Pins.SourceOntologyID}
+	header := driver.ChangesetHeader{Time: cfg.Time, Principal: cfg.Principal}
+	if _, err := conformance.Seed(ctx, store, lease, header, []conformance.FixtureChange{
+		{Ref: sourceRef, Kind: "ontology", Op: model.OpCreate, Body: in.SourceOntologyBody},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	header.Kind, header.Chain = model.ChangesetMigration, receiptChain(seal)
+	if _, err := conformance.Seed(ctx, store, lease, header, []conformance.FixtureChange{
+		{Ref: sourceRef, Kind: "ontology", Op: model.OpPatch, Body: cfg.TargetOntologyBody},
+		{Ref: model.Ref{ID: MappingID}, Kind: "migration", Op: model.OpCreate, Body: mapping},
+		{Ref: model.Ref{ID: MarkerID}, Kind: "migration", Op: model.OpCreate, Body: seal},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &cut})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, _, err := ReadOverlayBindings(ctx, store, reader, snapshot); err != nil {
+		t.Fatalf("scope-only receipt: %v", err)
+	}
+	inv, err := store.ReadCheckpointInventory(ctx, reader.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inv.Close()
+	provider, err := workflow.ScanScopeCheckpoint(ctx, inv, driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: cut}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := ReadPinnedOverlayCatalog(ctx, store, inv, snapshot, provider)
+	if err != nil || catalog.Identity {
+		t.Fatalf("scope-only overlay catalog: %+v, %v", catalog, err)
+	}
+	if epoch, err := IdentityEpoch(ctx, store, reader); epoch != nil || !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("scope-only receipt admitted identity writes: %+v, %v", epoch, err)
+	}
+	if _, err := Build(in, cfg, snapshot); err == nil || !strings.Contains(err.Error(), "base.types.unused.fields.title") {
+		t.Fatalf("new publication accepted unused integer title or failed for a different reason: %v", err)
+	}
+}
+
 func TestReopenedReaderUsesPublishedMembershipAfterMove(t *testing.T) {
 	ctx := context.Background()
 	store := memory.New()

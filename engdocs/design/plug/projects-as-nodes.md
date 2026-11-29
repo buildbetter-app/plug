@@ -148,7 +148,12 @@ must be a string in the base and each effective overlay. Its existing ownership
 and validation rules apply to either spelling. On migrated nodes a
 `fields.title` precondition hashes the core name at the point the precondition
 observes. Historical diffs report the stored path, `/fields/title` on legacy
-images and `/name` on migrated ones.
+images and `/name` on migrated ones. Until slice 5 supplies the current member
+scope to the writer, an edit to an existing name returns `unsupported` when
+the certified type gives `title` different owners in different overlays.
+This check includes mutator edits and ordered close batches. Historical
+scope-only receipts retain the field contract they certified before node
+identity was introduced.
 
 The core portion of a node image is shaped like this. `fields` contains only
 the compiled per-type fields.

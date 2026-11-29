@@ -77,7 +77,7 @@ func (s *Service) Plan(ctx context.Context, by model.PrincipalRef, req PlanReque
 		}
 		return PlanResult{}, failure("invalid_params", "candidate ontology does not compile")
 	}
-	if catalog.members != nil {
+	if catalog.identity {
 		if err := compiled.ValidateTitleAliases(); err != nil {
 			return PlanResult{}, failure("invalid_params", err.Error())
 		}

@@ -260,8 +260,12 @@ func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker
 	if len(problems) != 0 || snapshot.Digest() != seal.Pins.OntologyDigest || snapshot.MigrationRevision().String() != r.String() {
 		return Commitment{}, fmt.Errorf("archived ontology commitment mismatch")
 	}
-	if err := snapshot.ValidateTitleAliases(); err != nil {
-		return Commitment{}, err
+	// Slice 3 sealed the scope graph before permanent node identity existed.
+	// Replaying those receipts uses their original catalog contract.
+	if seal.Pins.IndexRoots["identity"] != "" {
+		if err := snapshot.ValidateTitleAliases(); err != nil {
+			return Commitment{}, err
+		}
 	}
 	return seal, nil
 }
@@ -352,14 +356,26 @@ func ReadPinnedOverlayBindings(ctx context.Context, store driver.Store, reader d
 // verified cutover mapping. A prospective type change can turn an existing
 // node into a scope again while preserving its independent target workflow.
 func ReadPinnedOverlayInputs(ctx context.Context, store driver.Store, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory) (map[string]string, map[string]string, map[string]string, error) {
+	bindings, err := ReadPinnedOverlayCatalog(ctx, store, reader, snapshot, provider)
+	return bindings.Members, bindings.Targets, bindings.OriginalTargets, err
+}
+
+type OverlayCatalog struct {
+	Members, Targets, OriginalTargets map[string]string
+	Identity                          bool
+}
+
+// ReadPinnedOverlayCatalog returns the scope bindings and format certified by
+// the same receipt. A scope-only publication does not activate identity rules.
+func ReadPinnedOverlayCatalog(ctx context.Context, store driver.Store, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory) (OverlayCatalog, error) {
 	replay, err := openStore(ctx, store, reader)
 	if err != nil {
-		return nil, nil, nil, err
+		return OverlayCatalog{}, err
 	}
 	v := reader.Snapshot()
 	head := driver.CoreSnapshotExpectation{StoreID: driver.StoreID(replay.seal.Pins.StoreID), Incarnation: v.Incarnation, Head: *v.At}
 	if err := provider.VerifySnapshot(reader, head); err != nil {
-		return nil, nil, nil, err
+		return OverlayCatalog{}, err
 	}
 	binding := provider.PlanDigest
 	if binding == "" {
@@ -368,14 +384,14 @@ func ReadPinnedOverlayInputs(ctx context.Context, store driver.Store, reader dri
 	for _, pin := range replay.seal.Pins.Providers {
 		if pin.Binding != binding || pin.Namespace != provider.Namespace.Key || pin.Generation > provider.Namespace.Expected || pin.OriginDigest != provider.OriginSHA256 ||
 			(pin.Generation == provider.Namespace.Expected && pin.CheckpointDigest != provider.CheckpointSHA256) {
-			return nil, nil, nil, fmt.Errorf("provider inventory lineage differs from cutover")
+			return OverlayCatalog{}, fmt.Errorf("provider inventory lineage differs from cutover")
 		}
 	}
 	members, targets, err := readBindings(ctx, reader, snapshot, replay, &provider)
 	if err != nil {
-		return nil, nil, nil, err
+		return OverlayCatalog{}, err
 	}
-	return members, targets, replay.targetWorkflows(), nil
+	return OverlayCatalog{Members: members, Targets: targets, OriginalTargets: replay.targetWorkflows(), Identity: replay.seal.Pins.IndexRoots["identity"] != ""}, nil
 }
 
 func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.Snapshot, replay *Replay, provider *workflow.ScopeCheckpointInventory) (map[string]string, map[string]string, error) {

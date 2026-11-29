@@ -204,6 +204,23 @@ func (w *Writer) pre(ctx context.Context, p *prepared) error {
 	if err := p.patches(patches, "request", nil); err != nil {
 		return err
 	}
+	// The setter survives ordered operations, mutators and normalization.
+	// Creation resolves its own policy for the initial empty membership set.
+	var nameEdits []NameEdit
+	for _, ref := range p.refs {
+		row := p.writes[ref.ID]
+		if row != nil && row.priorName != "" && row.setBy["name"] != "" {
+			nameEdits = append(nameEdits, NameEdit{Type: row.doc.Type, Setter: row.setBy["name"], Changed: row.doc.Name != row.priorName})
+		}
+	}
+	if len(nameEdits) != 0 {
+		if w.cfg.nameEdits == nil {
+			return failure(model.CodeUnsupported, "node name edits require the certified ontology")
+		}
+		if err := w.cfg.nameEdits(ctx, p.snapshot, nameEdits); err != nil {
+			return err
+		}
+	}
 	proposal, err = clone(p.ontologyProposal())
 	if err != nil {
 		return err
