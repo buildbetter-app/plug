@@ -300,6 +300,9 @@ func (d *durableAccess) Revision(ctx context.Context, key string) (pluginapi.Rev
 }
 
 func (d *durableAccess) Put(ctx context.Context, key string, value any, expect pluginapi.Revision) (pluginapi.Revision, error) {
+	if _, cleanup := value.(interface{ LegacyWorkflowReceiptCleanup() }); cleanup {
+		return d.putLegacyReceiptCleanup(ctx, key, value, expect)
+	}
 	// A legacy facade may expose only ordinary Put. Fence the absent marker
 	// through that publication as well. A marked namespace needs typed issuance.
 	if image, ok := value.(interface{ WorkflowIssuedIDs() []string }); ok && len(image.WorkflowIssuedIDs()) > 0 {

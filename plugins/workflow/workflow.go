@@ -1045,6 +1045,34 @@ func (p *Provider) load(ctx context.Context) (persisted, pluginapi.Revision, err
 	return value, revision, nil
 }
 
+// The host publishes this maintenance write before replay only while the
+// migration marker is absent. A marked issuer carries the detached cleanup
+// into its successful publication; refusals discard it.
+type issuanceReceiptCleanup struct{ persisted }
+
+func (issuanceReceiptCleanup) LegacyWorkflowReceiptCleanup() {}
+
+func (p *Provider) loadForIssuance(ctx context.Context) (persisted, pluginapi.Revision, bool, error) {
+	value, revision, err := p.readState(ctx)
+	if err != nil || !p.collectExpiredReceipts(&value) {
+		return value, revision, false, err
+	}
+	if _, host := p.state.(itemAdmissionHost); !host && p.legacyItemAdmission != nil {
+		if err := p.legacyItemAdmission(ctx); err != nil {
+			var refusal *model.Error
+			if errors.As(err, &refusal) && refusal.Data.Code == model.CodeUnsupported {
+				return value, revision, true, nil
+			}
+			return persisted{}, "", false, err
+		}
+	}
+	next, err := p.state.Put(ctx, stateKey, issuanceReceiptCleanup{value}, revision)
+	if err != nil {
+		return persisted{}, "", false, p.mapSaveError(err)
+	}
+	return value, next, next == revision, nil
+}
+
 // observeState is for read-only guards and routing. They can share one decoded
 // image while the staged revision is current. Mutations must use readState or
 // load to obtain their own maps and only replace the staged image through Put.
@@ -1292,7 +1320,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	if !p.checkpointAvailable() || p.source != nil {
 		return InvokeResult{}, fail("plugin_durable_state_unavailable", "ephemeral workflows require persistent checkpoint storage")
 	}
-	value, revision, err := p.readState(ctx)
+	value, revision, pendingCleanup, err := p.loadForIssuance(ctx)
 	if err != nil {
 		return InvokeResult{}, err
 	}
@@ -1300,7 +1328,7 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return InvokeResult{}, err
 	} else if ok {
-		if p.collectExpiredReceipts(&value) {
+		if pendingCleanup {
 			if err := p.save(ctx, value, revision); err != nil {
 				return InvokeResult{}, p.mapSaveError(err)
 			}
@@ -1314,18 +1342,6 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	admission, err := p.admitItems(ctx, types)
 	if err != nil {
 		return InvokeResult{}, p.mapSaveError(err)
-	}
-	if p.collectExpiredReceipts(&value) && (admission == nil || !admission.Migrated()) {
-		revision, err = p.state.Put(ctx, stateKey, value, revision)
-		if err != nil {
-			return InvokeResult{}, p.mapSaveError(err)
-		}
-		// Cleanup advanced the physical namespace generation independently.
-		// Join the new generation and its applicable policy before minting.
-		admission, err = p.admitItems(ctx, types)
-		if err != nil {
-			return InvokeResult{}, p.mapSaveError(err)
-		}
 	}
 	principal, _, agent, _, _, err := p.receiptScope(by, meta)
 	if err != nil {
@@ -2527,7 +2543,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		meta.Method = "x.workflow.run.demote"
 	}
 	meta.Project = req.Project
-	value, revision, err := p.readState(ctx)
+	value, revision, pendingCleanup, err := p.loadForIssuance(ctx)
 	if err != nil {
 		return DemoteResult{}, err
 	}
@@ -2535,7 +2551,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	if ok, err := p.checkReplay(ctx, value, by, meta, req, &replay); err != nil {
 		return DemoteResult{}, err
 	} else if ok {
-		if p.collectExpiredReceipts(&value) {
+		if pendingCleanup {
 			if err := p.save(ctx, value, revision); err != nil {
 				return DemoteResult{}, p.mapSaveError(err)
 			}
@@ -2545,18 +2561,6 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	admission, err := p.admitItems(ctx, []string{req.Type})
 	if err != nil {
 		return DemoteResult{}, p.mapSaveError(err)
-	}
-	if p.collectExpiredReceipts(&value) && (admission == nil || !admission.Migrated()) {
-		revision, err = p.state.Put(ctx, stateKey, value, revision)
-		if err != nil {
-			return DemoteResult{}, p.mapSaveError(err)
-		}
-		// Cleanup advanced the physical namespace generation independently.
-		// Join the new generation and its applicable policy before minting.
-		admission, err = p.admitItems(ctx, []string{req.Type})
-		if err != nil {
-			return DemoteResult{}, p.mapSaveError(err)
-		}
 	}
 	principal, _, agent, _, _, err := p.receiptScope(by, meta)
 	if err != nil {

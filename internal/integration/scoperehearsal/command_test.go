@@ -2220,3 +2220,163 @@ func TestWorkflowIssuanceFencesProtectedMembershipEdit(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkflowReceiptCleanupOnConflictingIssuanceReplay(t *testing.T) {
+	for _, marker := range []string{"unmarked", "marked"} {
+		for _, route := range []string{"invoke", "demote"} {
+			t.Run(marker+"/"+route, func(t *testing.T) {
+				ctx := t.Context()
+				path := filepath.Join(t.TempDir(), "receipts.sqlite")
+				if marker == "marked" {
+					path, _, _ = migratedShadow(t, 1)
+				}
+				store := openSQLite(t, path)
+				defer store.Close()
+				lease, err := store.Lease(ctx, "receipt-cleanup", driver.LeaseTTL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lease.Release(ctx)
+				cp, err := driver.RequireWorkflowCheckpointStore(store, lease)
+				if err != nil {
+					t.Fatal(err)
+				}
+				state, err := pluginhost.NewWorkflowRuntimeState(cp, lease)
+				if err != nil {
+					t.Fatal(err)
+				}
+				provider, err := workflow.New(state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				meta, err := store.Meta(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				provider.WithIdentity(workflow.Alias, "default", meta.Incarnation).WithClock(func() time.Time { now = now.Add(time.Nanosecond); return now })
+				owner := model.PrincipalRef{Kind: "user", ID: "fixture"}
+				write := model.WriteMeta{Method: "x.workflow.invoke", Project: "test", IdempotencyKey: strings.Repeat("1", 32)}
+				req := workflow.InvokeRequest{Mode: "ephemeral", Template: "template", Project: write.Project, Checklist: []workflow.ChecklistItem{{Label: "one", Title: "First", Type: "team"}}}
+				terminal, err := provider.Invoke(ctx, owner, req, write)
+				if err != nil || len(terminal.Items) != 1 {
+					t.Fatalf("seed completed run: %+v %v", terminal, err)
+				}
+				write.Method, write.IdempotencyKey = "bead.close", strings.Repeat("2", 32)
+				if _, err = provider.Close(ctx, owner, model.RefByID(terminal.Items[0].ID, "0"), "complete", write); err != nil {
+					t.Fatal(err)
+				}
+				write.IdempotencyKey = strings.Repeat("3", 32)
+				var replay func(string) error
+				if route == "invoke" {
+					write.Method = "x.workflow.invoke"
+					replay = func(title string) error {
+						req.Checklist[0].Title = title
+						_, err := provider.Invoke(ctx, owner, req, write)
+						return err
+					}
+				} else {
+					write.Method = "x.workflow.run.demote"
+					replay = func(title string) error {
+						_, err := provider.Demote(ctx, owner, workflow.DemoteRequest{Source: model.RefByID("ref-1", "0"), Project: write.Project, Type: "team", Label: "source", Title: title}, write)
+						return err
+					}
+				}
+				if err := replay("Live item"); err != nil {
+					t.Fatal(err)
+				}
+				read := func(ns string) driver.Checkpoint {
+					t.Helper()
+					saved, err := cp.LoadCheckpoint(ctx, ns)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return saved
+				}
+				before := read(driver.SourcePlaneWorkflowNamespaceV1)
+				type receipt struct {
+					Terminal  bool
+					ExpiresAt time.Time
+				}
+				type image struct {
+					Values map[string]struct {
+						Revision uint64
+						Value    struct {
+							Receipts map[string]receipt
+							Audit    []struct{ Event string }
+						}
+					}
+				}
+				var original image
+				if err := json.Unmarshal(before.Payload, &original); err != nil {
+					t.Fatal(err)
+				}
+				saved := original.Values["workflow/state"]
+				// The real close sanitizes both terminal receipts. Position the
+				// clock exactly at the first expiry so a single audit append
+				// has byte-deterministic order, even across independent stores.
+				var expiries []time.Time
+				for _, r := range saved.Value.Receipts {
+					if r.Terminal {
+						expiries = append(expiries, r.ExpiresAt)
+					}
+				}
+				if len(saved.Value.Receipts) != 3 || len(expiries) != 2 || expiries[0].Equal(expiries[1]) {
+					t.Fatalf("expected distinct terminal and retained receipts: %+v", saved.Value.Receipts)
+				}
+				now = expiries[0]
+				if expiries[1].Before(now) {
+					now = expiries[1]
+				}
+				fixed := func() time.Time { return now }
+				provider.WithClock(fixed)
+				var want []byte
+				if marker == "unmarked" {
+					// Ordinary GC uses the same load-and-clean sequence that
+					// the deployed provider ran before checking replay.
+					const control = "plugin/workflow/control/durable"
+					if _, err = cp.SaveCheckpoint(ctx, lease, control, 0, before.Payload); err != nil {
+						t.Fatal(err)
+					}
+					legacy, err := workflow.New(pluginhost.NewDurableState(cp, lease, workflow.Alias, "control"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					legacy.WithIdentity(workflow.Alias, "default", meta.Incarnation).WithClock(fixed)
+					if err = legacy.GC(ctx); err != nil {
+						t.Fatal(err)
+					}
+					want = read(control).Payload
+				}
+				head, err := store.Meta(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var refusal *model.Error
+				if err = replay("Different valid title"); !errors.As(err, &refusal) || refusal.Data.Code != "idempotency_key_reused" {
+					t.Fatalf("conflicting replay: %v", err)
+				}
+				after := read(driver.SourcePlaneWorkflowNamespaceV1)
+				end, err := store.Meta(ctx)
+				if err != nil || end.Head != head.Head {
+					t.Fatalf("conflicting replay changed graph head: %v %v", end.Head, err)
+				}
+				if marker == "marked" {
+					if after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+						t.Fatal("marked refusal wrote the checkpoint")
+					}
+					return
+				}
+				var got image
+				if err := json.Unmarshal(after.Payload, &got); err != nil {
+					t.Fatal(err)
+				}
+				cleanup := got.Values["workflow/state"]
+				if after.Generation != before.Generation+1 || cleanup.Revision != saved.Revision+1 || !bytes.Equal(after.Payload, want) ||
+					len(cleanup.Value.Receipts) != len(saved.Value.Receipts)-1 || len(cleanup.Value.Audit) != len(saved.Value.Audit)+1 || cleanup.Value.Audit[len(saved.Value.Audit)].Event != "workflow.receipt.gc" {
+					t.Fatalf("pre-marker refusal omitted legacy receipt maintenance: generation %d -> %d, revision %d -> %d, receipts %d, audits %d", before.Generation, after.Generation, saved.Revision, cleanup.Revision, len(cleanup.Value.Receipts), len(cleanup.Value.Audit))
+				}
+			})
+		}
+	}
+}

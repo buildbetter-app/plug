@@ -126,7 +126,16 @@ func (a *workflowItemAdmission) Migrated() bool { return !a.marker.Revision.IsZe
 // AdmitWorkflowItems checks the empty membership set of every new item before
 // the first mint. Only the authenticated source can supply these declarations.
 func (d *durableAccess) AdmitWorkflowItems(ctx context.Context, types []string) (driver.WorkflowItemAdmission, error) {
-	if len(types) == 0 || !strings.HasPrefix(d.key, "plugin/workflow/") {
+	if len(types) == 0 {
+		return nil, driver.ErrUnsupported
+	}
+	return d.workflowItemAdmission(ctx, types)
+}
+
+// An empty type list is reserved for pre-migration receipt cleanup. It
+// observes the boundary without deciding whether a particular type can issue.
+func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []string) (*workflowItemAdmission, error) {
+	if !strings.HasPrefix(d.key, "plugin/workflow/") {
 		return nil, driver.ErrUnsupported
 	}
 	if err := d.available(ctx); err != nil {
@@ -171,6 +180,9 @@ func (d *durableAccess) AdmitWorkflowItems(ctx context.Context, types []string) 
 		return a, nil
 	}
 	a.marker.Revision = model.Natural64(epoch.Revision)
+	if len(types) == 0 {
+		return a, nil
+	}
 	ref := model.RefByID(epoch.Pins.SourceOntologyID, model.Natural64(0))
 	rows, err := r.Get(ctx, []model.Ref{ref})
 	if err != nil {
@@ -205,6 +217,21 @@ func (d *durableAccess) AdmitWorkflowItems(ctx context.Context, types []string) 
 	}
 	a.source = driver.RecordRevisionExpectation{ID: ref.ID, Revision: row.Revision}
 	return a, nil
+}
+
+// A receipt-only cleanup can return the same key revision after cutover.
+func (d *durableAccess) putLegacyReceiptCleanup(ctx context.Context, key string, value any, expect pluginapi.Revision) (pluginapi.Revision, error) {
+	a, err := d.workflowItemAdmission(ctx, nil)
+	if errors.Is(err, errWorkflowMarkerPresent) {
+		return expect, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if a.Migrated() {
+		return expect, nil
+	}
+	return d.PutWorkflowItems(ctx, key, value, expect, nil, a)
 }
 
 func (d *durableAccess) prepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) (driver.CheckpointMutation, driver.CoreSnapshotExpectation, error) {
@@ -368,6 +395,9 @@ func (d *durableAccess) prepareLegacyWorkflow(ctx context.Context, key string, v
 	m.Payload, err = d.encodeCheckpointValue(key, value, expected, namespace)
 	return m, head, err
 }
+
+var errWorkflowMarkerPresent = &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow identities require graph publication after migration"}}
+
 func (d *durableAccess) observeLegacyWorkflow(ctx context.Context, m driver.CheckpointMutation) (driver.CoreSnapshotExpectation, driver.Checkpoint, error) {
 	var zero driver.CoreSnapshotExpectation
 	r, err := d.currentWorkflowSnapshot(ctx, m.Key)
@@ -400,7 +430,7 @@ func (d *durableAccess) observeLegacyWorkflow(ctx context.Context, m driver.Chec
 		if m.Incarnation != "" {
 			return zero, driver.Checkpoint{}, err
 		}
-		return zero, driver.Checkpoint{}, &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow identities require graph publication after migration"}}
+		return zero, driver.Checkpoint{}, errWorkflowMarkerPresent
 	}
 	return driver.CoreSnapshotExpectation{StoreID: v.StoreID, Incarnation: v.Incarnation, Head: *v.At}, cp, nil
 }
