@@ -798,7 +798,19 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 	if result.Included {
 		result.Reasons = append(result.Reasons, "included")
 		if s.cfg.DirectBlockers != nil {
-			verdict, sourceErr := s.cfg.DirectBlockers(ctx, reader, ref, DirectBlockerExplainLimit)
+			visible := func(record driver.Record) (bool, error) {
+				if s.cfg.AuthorizeRead == nil {
+					return true, nil
+				}
+				var routing struct{ Project string }
+				if json.Unmarshal(record.Body, &routing) != nil {
+					// The record cannot establish its authorization scope.
+					_, err := s.authorizeRef(ctx, by, record.Ref, "")
+					return false, err
+				}
+				return s.authorizeRef(ctx, by, record.Ref, routing.Project)
+			}
+			verdict, sourceErr := s.cfg.DirectBlockers(ctx, reader, ref, DirectBlockerExplainLimit, visible)
 			if sourceErr != nil {
 				return ExplainResult{}, mapped(sourceErr)
 			}
@@ -828,10 +840,10 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 }
 
 func (s *Service) projectDirectBlockers(ctx context.Context, by model.PrincipalRef, reader driver.Reader, contracts viewContracts, verdict DirectBlockerVerdict) (*DirectBlockerResult, error) {
-	if len(verdict.Edges) > DirectBlockerExplainLimit {
+	if verdict.HiddenCount < 0 || verdict.HiddenCount > DirectBlockerExplainLimit || len(verdict.Edges) > DirectBlockerExplainLimit-verdict.HiddenCount {
 		return nil, failure("closure_too_large", "direct blocker result exceeds the 100-edge bound")
 	}
-	result := &DirectBlockerResult{Edges: make([]DirectBlockerEdge, 0, len(verdict.Edges))}
+	result := &DirectBlockerResult{Edges: make([]DirectBlockerEdge, 0, len(verdict.Edges)), HiddenCount: verdict.HiddenCount}
 	if len(verdict.Edges) == 0 {
 		return result, nil
 	}

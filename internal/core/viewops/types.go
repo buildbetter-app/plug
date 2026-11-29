@@ -89,14 +89,34 @@ type DirectBlockerEdge struct {
 }
 
 // DirectBlockerVerdict is the bounded verdict returned by a configured host
-// adapter. The adapter never authorizes targets; viewops does that below.
+// adapter. HiddenCount covers targets denied before evaluation.
 type DirectBlockerVerdict struct {
-	Edges []DirectBlockerEdge
+	Edges       []DirectBlockerEdge
+	HiddenCount int
 }
 
-// DirectBlockerSource evaluates direct edges against the reader already pinned
-// by view.explain. The limit is fixed by the consumer and is not RPC input.
-type DirectBlockerSource func(context.Context, driver.Reader, model.Ref, int) (DirectBlockerVerdict, error)
+// DirectBlockerVisibility is the current target read decision supplied by the view.
+type DirectBlockerVisibility = service.DirectBlockerVisibility
+
+// DirectBlockerSource evaluates direct edges on the content reader pinned by
+// view.explain. The consumer supplies the edge bound and current visibility.
+type DirectBlockerSource func(context.Context, driver.Reader, model.Ref, int, DirectBlockerVisibility) (DirectBlockerVerdict, error)
+
+// PinnedDirectBlockers adapts the trusted evaluator for view.explain, including
+// the current read check that must precede inspection of each target.
+func PinnedDirectBlockers(locate service.OntologySourceLocator) DirectBlockerSource {
+	return func(ctx context.Context, reader driver.Reader, dependent model.Ref, limit int, visible DirectBlockerVisibility) (DirectBlockerVerdict, error) {
+		verdict, err := service.ReadVisibleDirectBlockers(ctx, reader, service.DirectBlockerRequest{Dependent: dependent, Ontology: locate, Limit: limit}, visible)
+		if err != nil {
+			return DirectBlockerVerdict{}, err
+		}
+		result := DirectBlockerVerdict{Edges: make([]DirectBlockerEdge, 0, len(verdict.Edges)), HiddenCount: verdict.HiddenCount}
+		for _, edge := range verdict.Edges {
+			result.Edges = append(result.Edges, DirectBlockerEdge{Blocker: edge.Blocker, Kind: edge.Kind, TargetKind: edge.TargetKind, State: DirectBlockerState(edge.State), Reason: edge.Reason})
+		}
+		return result, nil
+	}
+}
 
 const DirectBlockerExplainLimit = 100
 

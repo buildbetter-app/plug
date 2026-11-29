@@ -3,6 +3,7 @@ package composition
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/core/viewops"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -669,4 +671,133 @@ func TestConfiguredOntologyInstalledAuthorityRequiresReadAdapterAndDisablesApply
 		runtimeRefusal(t, transport, "ontology.get", map[string]any{}, "forbidden")
 		runtimeRefusal(t, transport, "event.list", map[string]any{"filter": map[string]any{}, "limit": 100}, "authz_postfilter_cap")
 	})
+}
+
+func TestConfiguredBlockerExplanationAuthorizesBeforeEvaluatingStoredTargets(t *testing.T) {
+	ctx := context.Background()
+	doc := ontology.LegacyDefaultDocument()
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"blocks": {Properties: map[string]ontology.Field{"weight": {Type: "boolean"}}}}
+	source, err := service.MarshalOntologySource(service.OntologySource{Base: doc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := seedConfiguredStore(t, "ontology", source)
+	waiter, spawner, hidden := model.Ref{ID: "waiter"}, model.Ref{ID: "spawner"}, model.Ref{ID: "concealed"}
+	visible := false
+	hiddenOntologyReads := 0
+	locate := func(project string) (model.Ref, error) {
+		if project == "private" {
+			hiddenOntologyReads++
+		}
+		return configuredOntologyRef, nil
+	}
+	host, err := Open(ctx, Config{
+		Driver: "memory", Project: "b03-runtime", Address: DefaultAddress,
+		StoreFactory:          func(context.Context, string, driver.Config) (driver.Store, error) { return store, nil },
+		Ontology:              &OntologyConfig{Source: service.StaticOntologySource(configuredOntologyRef)},
+		ViewReader:            compositionViews{"items": {Filter: &viewops.Filter{}}},
+		DirectBlockerOntology: locate,
+		AuthorizeRead: func(_ context.Context, _ model.PrincipalRef, row model.ResourceRef, project string) error {
+			if row.Ref.ID == "remote" || row.Ref.ID == "missing" {
+				return fmt.Errorf("unexpected target authorization for %q", row.Ref.ID)
+			}
+			if row.Ref.ID == hidden.ID {
+				if project != "private" {
+					return fmt.Errorf("wrong authorization project %q", project)
+				}
+				if !visible {
+					return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.Close(ctx) })
+	seed := func(op model.OpKind, ref model.Ref, project, status string, parent *model.Ref, links ...pipeline.Link) {
+		t.Helper()
+		body, err := json.Marshal(pipeline.Document{ID: ref.ID, Type: "issue", Project: project, Parent: parent, Fields: map[string]any{"status": status}, Links: links})
+		if err != nil {
+			t.Fatal(err)
+		}
+		graph := &conformance.FixtureGraphSource{Parent: parent}
+		for _, link := range links {
+			if link.TargetKind != model.LinkTargetExternal {
+				graph.Links = append(graph.Links, driver.SourceLink{Kind: link.Kind, To: link.To, Properties: link.Properties})
+			}
+		}
+		if _, err := conformance.Seed(ctx, host.Store, host.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{Kind: "bead", Ref: ref, Op: op, Body: body, Graph: graph}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	await := func(ref model.Ref) pipeline.Link {
+		return pipeline.Link{Kind: "waits-for", To: ref, Metadata: &model.LinkMetadata{Gate: "all-children"}}
+	}
+	corrupt := pipeline.Link{Kind: "blocks", To: waiter, Properties: model.LinkProperties{"weight": json.RawMessage(`"private-value"`)}}
+	seed(model.OpCreate, spawner, "b03-runtime", "todo", nil)
+	seed(model.OpCreate, hidden, "private", "todo", nil, corrupt)
+	seed(model.OpCreate, model.Ref{ID: "remote"}, "local-collision", "todo", nil, corrupt)
+	seed(model.OpCreate, waiter, "b03-runtime", "todo", nil, await(spawner), await(hidden), pipeline.Link{Kind: "blocks", To: hidden},
+		pipeline.Link{Kind: "blocks", To: model.Ref{ID: "missing"}}, pipeline.Link{Kind: "blocks", To: model.Ref{ID: "remote"}, TargetKind: model.LinkTargetExternal})
+	transport := inprocess.New(host.RPC)
+	params := func() map[string]any { return map[string]any{"viewId": "items", "itemId": waiter.ID} }
+	check := func(want viewops.DirectBlockerState) {
+		t.Helper()
+		raw := runtimeJSONCall(t, transport, "view.explain", params(), "b03-runtime", "000000000000000000000000000000bf")
+		var got viewops.ExplainResult
+		if err := json.Unmarshal(raw, &got); err != nil || got.DirectBlockers == nil || got.DirectBlockers.HiddenCount != 2 || got.HiddenBlockers != 2 || len(got.DirectBlockers.Edges) != 3 {
+			t.Fatalf("hidden explanation %s, %v", raw, err)
+		}
+		expected := map[string]viewops.DirectBlockerState{spawner.ID: want, "missing": viewops.DirectBlockerUnknown, "remote": viewops.DirectBlockerUnknown}
+		for _, edge := range got.DirectBlockers.Edges {
+			if state, ok := expected[edge.Blocker.ID]; !ok || state != edge.State {
+				t.Fatalf("unexpected visible edge %+v in %s", edge, raw)
+			}
+			delete(expected, edge.Blocker.ID)
+		}
+		if len(expected) != 0 || strings.Contains(string(raw), hidden.ID) || strings.Contains(string(raw), "private") {
+			t.Fatalf("concealed target disclosed in %s", raw)
+		}
+	}
+	check(viewops.DirectBlockerSatisfied)
+	if hiddenOntologyReads != 0 {
+		t.Fatalf("looked up the ontology of an unrelated concealed target %d times", hiddenOntologyReads)
+	}
+
+	// Once this row is also a direct child of a readable spawner, its status
+	// participates in that aggregate. Its unrelated malformed edge remains private.
+	seed(model.OpPatch, hidden, "private", "todo", &spawner)
+	check(viewops.DirectBlockerUnsatisfied)
+	for _, tc := range []struct {
+		status string
+		want   viewops.DirectBlockerState
+	}{
+		{"todo", viewops.DirectBlockerUnsatisfied}, {"done", viewops.DirectBlockerSatisfied}, {"unknown-status", viewops.DirectBlockerUnknown},
+	} {
+		seed(model.OpPatch, hidden, "private", tc.status, &spawner, corrupt)
+		check(tc.want)
+	}
+	if hiddenOntologyReads == 0 {
+		t.Fatal("the child aggregate skipped the child's project ontology")
+	}
+
+	// The trusted evaluator and a view granted access both reject this image.
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	_, err = service.ReadDirectBlockers(ctx, reader, service.DirectBlockerRequest{Dependent: waiter, Ontology: locate})
+	var invalid *model.Error
+	if !errors.As(err, &invalid) || invalid.Data.Code != "internal_error" {
+		t.Fatalf("trusted evaluator accepted corrupt image: %v", err)
+	}
+	visible = true
+	runtimeRefusal(t, transport, "view.explain", params(), "internal_error")
 }

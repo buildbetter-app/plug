@@ -865,27 +865,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	var directBlockers viewops.DirectBlockerSource
 	if config.DirectBlockerOntology != nil {
-		directBlockers = func(ctx context.Context, reader driver.Reader, dependent model.Ref, limit int) (viewops.DirectBlockerVerdict, error) {
-			verdict, err := service.ReadDirectBlockers(ctx, reader, service.DirectBlockerRequest{
-				Dependent: dependent,
-				Ontology:  config.DirectBlockerOntology,
-				Limit:     limit,
-			})
-			if err != nil {
-				return viewops.DirectBlockerVerdict{}, err
-			}
-			out := viewops.DirectBlockerVerdict{Edges: make([]viewops.DirectBlockerEdge, 0, len(verdict.Edges))}
-			for _, edge := range verdict.Edges {
-				out.Edges = append(out.Edges, viewops.DirectBlockerEdge{
-					Blocker:    edge.Blocker,
-					TargetKind: edge.TargetKind,
-					Kind:       edge.Kind,
-					State:      viewops.DirectBlockerState(edge.State),
-					Reason:     edge.Reason,
-				})
-			}
-			return out, nil
-		}
+		directBlockers = viewops.PinnedDirectBlockers(config.DirectBlockerOntology)
 	}
 	var bootstrapOntology *service.Ontology
 	if config.NativeImportOntology && meta.Head.IsZero() {

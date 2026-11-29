@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
@@ -38,8 +39,9 @@ type DirectBlockerEdge struct {
 // Waits-for evaluates their direct child fanout, never transitive blockers,
 // and all source reads remain on the supplied pinned reader.
 type DirectBlockerVerdict struct {
-	Dependent model.Ref
-	Edges     []DirectBlockerEdge
+	Dependent   model.Ref
+	Edges       []DirectBlockerEdge
+	HiddenCount int
 }
 
 // DirectBlockerRequest identifies one dependent and the durable ontology
@@ -62,6 +64,24 @@ const (
 // store, live readiness query, writer, receipt or authorization callback is
 // consulted.
 func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlockerRequest) (DirectBlockerVerdict, error) {
+	return readDirectBlockers(ctx, reader, req, nil)
+}
+
+// DirectBlockerVisibility checks current read access to a stored direct target.
+// The view supplies this capability; missing and external targets never call it.
+type DirectBlockerVisibility func(driver.Record) (bool, error)
+
+// ReadVisibleDirectBlockers evaluates only readable direct targets. A denied
+// target contributes one hidden edge without consulting its ontology or state.
+// A visible waits-for may independently need that row's child status.
+func ReadVisibleDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlockerRequest, visible DirectBlockerVisibility) (DirectBlockerVerdict, error) {
+	if visible == nil {
+		return DirectBlockerVerdict{}, failure("invalid_params", "view blocker evaluation requires current read authorization")
+	}
+	return readDirectBlockers(ctx, reader, req, visible)
+}
+
+func readDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlockerRequest, visible DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 	if err := ctx.Err(); err != nil {
 		return DirectBlockerVerdict{}, err
 	}
@@ -137,6 +157,21 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 		}
 	}
 
+	if visible != nil {
+		evaluation.hidden = make(map[string]bool)
+		for _, ref := range refs {
+			row, found := byID[ref.ID]
+			if !found {
+				continue
+			}
+			allowed, err := visible(row)
+			if err != nil {
+				return DirectBlockerVerdict{}, err
+			}
+			evaluation.hidden[ref.ID] = !allowed
+		}
+	}
+
 	for _, link := range links {
 		edge := DirectBlockerEdge{Blocker: link.To, Kind: link.Kind, TargetKind: link.TargetKind}
 		if link.TargetKind == model.LinkTargetExternal || !link.To.IsID() || !link.To.Branch.IsZero() {
@@ -148,6 +183,10 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 		if !ok {
 			edge.State, edge.Reason = DirectBlockerUnknown, "blocker is missing from the snapshot"
 			verdict.Edges = append(verdict.Edges, edge)
+			continue
+		}
+		if evaluation.hidden[link.To.ID] {
+			verdict.HiddenCount++
 			continue
 		}
 		blocker, decodeErr := evaluation.decodeRecord(ctx, row)
@@ -207,13 +246,15 @@ func ReadDirectBlockers(ctx context.Context, reader driver.Reader, req DirectBlo
 }
 
 type directBlockerEvaluation struct {
-	sources   *PinnedOntologies
-	reader    driver.Reader
-	locate    OntologySourceLocator
-	compiled  map[string]ontology.Effective
-	known     map[string]bool
-	available map[string]bool
-	graph     map[string]storedBead
+	sources           *PinnedOntologies
+	reader            driver.Reader
+	locate            OntologySourceLocator
+	compiled          map[string]ontology.Effective
+	known             map[string]bool
+	available         map[string]bool
+	graph             map[string]storedBead
+	hidden            map[string]bool
+	unknownMembership bool
 }
 
 func (e *directBlockerEvaluation) decodeRecord(ctx context.Context, record driver.Record) (pipeline.Document, error) {
@@ -254,12 +295,27 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 		// A complete paginated scan on this reader is necessary for both Parent
 		// and legacy parent-child edges. A failed page cannot mean no children.
 		graph, err := scanBeadRecords(ctx, e.reader, func(record driver.Record) (pipeline.Document, error) {
+			if e.hidden != nil {
+				// A view needs only membership to select the spawner's children.
+				// Unrelated rows cannot affect its verdict through field or edge errors.
+				parent, err := waitsForParent(record.Body)
+				if err != nil {
+					if !e.hidden[record.Ref.ID] {
+						return pipeline.Document{}, failure("internal_error", "invalid persisted hierarchy")
+					}
+					e.unknownMembership = true
+				}
+				return pipeline.Document{ID: record.Ref.ID, Parent: parent}, nil
+			}
 			return e.decodeRecord(ctx, record)
 		})
 		if err != nil {
 			return "", err
 		}
 		e.graph = graph
+	}
+	if e.unknownMembership {
+		return DirectBlockerUnknown, nil
 	}
 	for _, child := range e.graph {
 		member := child.doc.Parent != nil && child.doc.Parent.ID == spawner.doc.ID
@@ -268,6 +324,28 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 		}
 		if !member {
 			continue
+		}
+		if e.hidden != nil && child.doc.Type == "" {
+			if e.hidden[child.doc.ID] {
+				// This row is concealed as a direct target. The visible
+				// aggregate still consumes its own child's status and project.
+				var fact struct {
+					Project string
+					Fields  struct{ Status string }
+				}
+				if json.Unmarshal(child.record.Body, &fact) != nil || fact.Fields.Status == "" {
+					return DirectBlockerUnknown, nil
+				}
+				child.doc.Project = fact.Project
+				child.doc.Fields = map[string]any{"status": fact.Fields.Status}
+			} else {
+				doc, err := e.decodeRecord(ctx, child.record)
+				if err != nil {
+					return "", err
+				}
+				child.doc = doc
+			}
+			e.graph[child.doc.ID] = child
 		}
 		effective, available, err := e.effective(ctx, child.doc.Project)
 		if err != nil {
@@ -287,6 +365,45 @@ func (e *directBlockerEvaluation) waitsFor(ctx context.Context, link pipeline.Li
 		return DirectBlockerSatisfied, nil
 	}
 	return DirectBlockerUnsatisfied, nil
+}
+
+// waitsForParent projects only the membership needed by the aggregate.
+// Validate the two supported parent representations with the same hierarchy
+// rules as the full decoder, without decoding unrelated edges or properties.
+func waitsForParent(body []byte) (*model.Ref, error) {
+	var routing struct {
+		Parent *model.Ref
+		Links  []struct {
+			Kind       json.RawMessage
+			TargetKind json.RawMessage
+			To         json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(body, &routing); err != nil {
+		return nil, err
+	}
+	doc := pipeline.Document{Parent: routing.Parent}
+	for _, link := range routing.Links {
+		var kind string
+		if json.Unmarshal(link.Kind, &kind) != nil || kind != "parent-child" {
+			continue
+		}
+		var targetKind model.LinkTargetKind
+		if link.TargetKind != nil {
+			if err := json.Unmarshal(link.TargetKind, &targetKind); err != nil {
+				return nil, err
+			}
+		}
+		if targetKind == model.LinkTargetExternal {
+			continue
+		}
+		var target model.Ref
+		if err := json.Unmarshal(link.To, &target); err != nil {
+			return nil, err
+		}
+		doc.Links = append(doc.Links, pipeline.Link{Kind: kind, To: target, TargetKind: targetKind})
+	}
+	return pipeline.HierarchyParent(doc)
 }
 
 // readOntologySource obtains the protected row at the caller's pinned view.

@@ -321,17 +321,7 @@ func (h *e3BrowserHost) bind(registry *rpc.Registry) error {
 	var directBlockers viewops.DirectBlockerSource
 	if f.ontologySource != nil {
 		locate := service.StaticOntologySource(f.ontologyRef)
-		directBlockers = func(ctx context.Context, reader driver.Reader, dependent model.Ref, limit int) (viewops.DirectBlockerVerdict, error) {
-			verdict, err := service.ReadDirectBlockers(ctx, reader, service.DirectBlockerRequest{Dependent: dependent, Ontology: locate, Limit: limit})
-			if err != nil {
-				return viewops.DirectBlockerVerdict{}, err
-			}
-			out := viewops.DirectBlockerVerdict{Edges: make([]viewops.DirectBlockerEdge, 0, len(verdict.Edges))}
-			for _, edge := range verdict.Edges {
-				out.Edges = append(out.Edges, viewops.DirectBlockerEdge{Blocker: edge.Blocker, TargetKind: edge.TargetKind, Kind: edge.Kind, State: viewops.DirectBlockerState(edge.State), Reason: edge.Reason})
-			}
-			return out, nil
-		}
+		directBlockers = viewops.PinnedDirectBlockers(locate)
 	}
 	progress := &viewops.EpicProgressConfig{
 		ValidateAuthority: h.policy.validateEpicProgress,

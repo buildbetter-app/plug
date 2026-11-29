@@ -233,7 +233,7 @@ func TestExplainDirectBlockersOptionalProjectionAndPinnedReader(t *testing.T) {
 	var gotReader driver.Reader
 	var gotDependent model.Ref
 	var gotLimit int
-	svc := explainService(t, store, func(_ context.Context, reader driver.Reader, ref model.Ref, limit int) (DirectBlockerVerdict, error) {
+	svc := explainService(t, store, func(_ context.Context, reader driver.Reader, ref model.Ref, limit int, _ DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 		gotReader, gotDependent, gotLimit = reader, ref, limit
 		return DirectBlockerVerdict{Edges: []DirectBlockerEdge{}}, nil
 	}, nil)
@@ -277,7 +277,7 @@ func TestExplainDirectBlockersUsesCurrentTargetProjectAndRedactsDeniedEdges(t *t
 		meta: driver.Meta{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)},
 	}
 	var checkedProjects []string
-	svc := explainService(t, store, func(_ context.Context, _ driver.Reader, _ model.Ref, _ int) (DirectBlockerVerdict, error) {
+	svc := explainService(t, store, func(_ context.Context, _ driver.Reader, _ model.Ref, _ int, _ DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 		return DirectBlockerVerdict{Edges: []DirectBlockerEdge{
 			{Blocker: visible, Kind: "blocks", State: DirectBlockerSatisfied},
 			{Blocker: hidden, Kind: "blocks", State: DirectBlockerUnsatisfied},
@@ -325,7 +325,7 @@ func TestExplainDirectBlockersRefusesOverflowAndMapsCancellationWithoutPartial(t
 		meta: driver.Meta{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)},
 	}
 	mode := "overflow"
-	svc := explainService(t, store, func(context.Context, driver.Reader, model.Ref, int) (DirectBlockerVerdict, error) {
+	svc := explainService(t, store, func(context.Context, driver.Reader, model.Ref, int, DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 		if mode == "cancel" {
 			return DirectBlockerVerdict{}, context.Canceled
 		}
@@ -978,7 +978,7 @@ func TestViewsCheckVisibleBlockersAndEpicChildrenAgainstPinnedSchema(t *testing.
 					t.Fatalf("hidden blocker: %+v, %v", result, err)
 				}
 			}
-			view.cfg.DirectBlockers = func(context.Context, driver.Reader, model.Ref, int) (DirectBlockerVerdict, error) {
+			view.cfg.DirectBlockers = func(context.Context, driver.Reader, model.Ref, int, DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 				return DirectBlockerVerdict{Edges: []DirectBlockerEdge{{Blocker: child, Kind: "blocks", State: DirectBlockerUnsatisfied}}}, nil
 			}
 			explain, err := view.Explain(ctx, by, ExplainRequest{ViewID: "items", ItemID: parent.ID})

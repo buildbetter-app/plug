@@ -17,7 +17,7 @@ func TestExternalDirectBlockerProjectionNeverAuthorizesLocalCollision(t *testing
 			{Ref: target, Kind: "bead", Revision: model.Natural64(1), Body: explainDocument(t, target.ID, "target-project")},
 		}, meta: driver.Meta{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)}}
 		checked := 0
-		svc := explainService(t, store, func(context.Context, driver.Reader, model.Ref, int) (DirectBlockerVerdict, error) {
+		svc := explainService(t, store, func(context.Context, driver.Reader, model.Ref, int, DirectBlockerVisibility) (DirectBlockerVerdict, error) {
 			local := DirectBlockerEdge{Blocker: target, Kind: "blocks", State: DirectBlockerUnsatisfied}
 			external := DirectBlockerEdge{Blocker: target, Kind: "blocks", State: DirectBlockerUnknown, TargetKind: model.LinkTargetExternal}
 			edges := []DirectBlockerEdge{local, external}
