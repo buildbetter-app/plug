@@ -14,14 +14,19 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
+// All fixture records belong to one branch-zero view at revision one.
+const indexedGuardRevision model.Revision = "1"
+
 type indexedGuardReader struct {
-	port.SnapshotReader
-	records map[string]driver.Record
-	queries int
-	reads   int
-	gets    int
-	more    bool
+	records      map[string]driver.Record
+	observations int
+	queries      int
+	reads        int
+	gets         int
+	more         bool
 }
+
+var _ port.HierarchySnapshotReader = (*indexedGuardReader)(nil)
 
 func guardRecord(t *testing.T, id, parent string, links ...pipeline.Link) driver.Record {
 	t.Helper()
@@ -33,7 +38,33 @@ func guardRecord(t *testing.T, id, parent string, links ...pipeline.Link) driver
 	if err != nil {
 		t.Fatal(err)
 	}
-	return driver.Record{Ref: model.Ref{ID: id}, Kind: "bead", Revision: model.Natural64(1), Body: body}
+	return driver.Record{Ref: model.Ref{ID: id}, Kind: "bead", Revision: indexedGuardRevision, Body: body}
+}
+
+func (r *indexedGuardReader) Snapshot() driver.View {
+	at := indexedGuardRevision
+	return driver.View{Incarnation: "indexed-guard", At: &at}
+}
+
+func (r *indexedGuardReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	states := make([]driver.LockState, len(keys))
+	for i, key := range keys {
+		if key.Kind != driver.LockRecord || key.Ref == nil || !key.Ref.IsID() || !key.Ref.Branch.IsZero() {
+			return nil, errors.New("unsupported fixture lock")
+		}
+		if _, err := driver.EncodeLockKey(key); err != nil {
+			return nil, err
+		}
+		states[i].Key = key
+		if row, ok := r.records[key.Ref.ID]; ok {
+			states[i].Present, states[i].Revision, states[i].Record = true, row.Revision, &row
+		}
+	}
+	r.observations += len(keys)
+	return states, nil
 }
 
 func (r *indexedGuardReader) Get(_ context.Context, refs []model.Ref) ([]driver.Record, error) {
@@ -132,8 +163,8 @@ func TestIndexedGuardGraphIncludesCanonicalAndLegacyChildren(t *testing.T) {
 	r := &indexedGuardReader{records: map[string]driver.Record{"parent": parent, "canonical": canonical, "legacy": legacy}}
 	proposal := port.ProposedChange{Changes: []port.Change{guardChange(t, parent, parent)}}
 	graph, complete, err := NewOntology(nil).indexedGuardGraph(context.Background(), proposal, r)
-	if err != nil || !complete || r.queries != 0 || len(graph) != 3 || r.reads == 0 {
-		t.Fatalf("complete=%t graph=%d reads=%d queries=%d err=%v", complete, len(graph), r.reads, r.queries, err)
+	if err != nil || !complete || r.queries != 0 || len(graph) != 3 || r.reads == 0 || r.observations != 1 {
+		t.Fatalf("complete=%t graph=%d reads=%d queries=%d observations=%d err=%v", complete, len(graph), r.reads, r.queries, r.observations, err)
 	}
 	if NewOntology(nil).noOpenChildren(graph["parent"].doc, graph) {
 		t.Fatal("legacy and canonical open children were omitted")

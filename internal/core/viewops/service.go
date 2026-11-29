@@ -204,7 +204,7 @@ func (v viewContracts) validate(row stored) error {
 	if err := service.ValidateStoredBead(effective, row.doc, row.record.Revision); err != nil {
 		return failure("internal_error", "invalid persisted bead document")
 	}
-	return v.checkEnvelope(row.doc.Name, row.record.Revision)
+	return mapped(v.checkEnvelope(row.doc.Name, row.record.Revision))
 }
 
 func scan(ctx context.Context, r driver.Reader) ([]stored, error) {
