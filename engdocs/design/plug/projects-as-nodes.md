@@ -579,8 +579,12 @@ edges created under an earlier definition. Slice 3 enables activation after
 its builder scans existing source images, records the definition and ontology
 generation, and atomically publishes the index and its certified revision
 interval. Its acceptance tests cover old rows, concurrent edits, deletion,
-historical lookup, and SQL reopen. Index-free relations retain their typed
-properties across writes and reads.
+historical lookup, and SQL reopen. Until that scan also covers workflow
+checkpoints, protected ontology plan and apply refuse changes to an effective
+edge schema, including a newly declared relation without an index. An
+installed index-free schema continues to validate writes, stored graph rows,
+and workflow checkpoint reads. Slice 3 must certify existing relations in
+both stores before enabling these edits.
 
 Removing all optional indexes changes the execution cost. The outgoing edge
 index still supports the same cardinality, overlay and authorization results.
