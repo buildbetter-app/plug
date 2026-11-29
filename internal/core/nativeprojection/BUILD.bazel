@@ -5,6 +5,7 @@ go_library(
     srcs = glob(["*.go"], exclude = ["*_test.go"]),
     importpath = "github.com/buildbetter-app/plugs/internal/core/nativeprojection",
     visibility = [
+        "//internal/core/scopemigration:__pkg__",
         "//internal/integration/converterroundtrip:__pkg__",
         "//internal/storage/historyverify:__pkg__",
     ],
