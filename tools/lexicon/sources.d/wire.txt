@@ -7,8 +7,6 @@ internal/api/wire/display_name_contract_test.go
 internal/api/wire/error.go
 internal/api/wire/json.go
 internal/api/wire/meta.go
-internal/api/wire/node_catalog.go
-internal/api/wire/node_inputs.go
 internal/api/wire/restore_contract_test.go
 internal/api/wire/schema.go
 internal/api/wire/session_contract_test.go

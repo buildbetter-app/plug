@@ -112,6 +112,8 @@ internal/acceptance/projection.go
 internal/acceptance/trace.go
 internal/api/wire/allocation_schema.go
 internal/api/wire/link_properties_contract_test.go
+internal/api/wire/node_catalog.go
+internal/api/wire/node_inputs.go
 internal/cli/BUILD.bazel
 internal/cli/README.md
 internal/cli/agent.go
