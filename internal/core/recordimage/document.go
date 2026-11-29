@@ -98,7 +98,6 @@ func (d Document) ValidateLinkIdentities() error {
 	type endpoint struct {
 		domain model.LinkTargetKind
 		id     string
-		kind   string
 	}
 	seen := make(map[endpoint]bool, len(d.Links))
 	for _, link := range d.Links {
@@ -106,7 +105,7 @@ func (d Document) ValidateLinkIdentities() error {
 		if err != nil {
 			return err
 		}
-		key := endpoint{domain, link.To.ID, link.Kind}
+		key := endpoint{domain, link.To.ID}
 		valued := len(link.Properties) > 0
 		if previous, exists := seen[key]; exists && (valued || previous) {
 			return fmt.Errorf("duplicate identity for a property-bearing link")

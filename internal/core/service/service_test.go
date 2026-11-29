@@ -496,6 +496,7 @@ func TestDurableReadAndRestoreRejectAmbiguousPropertyEdges(t *testing.T) {
 		{"valued first", valued + "," + local, false},
 		{"valued last", local + "," + valued, false},
 		{"both valued", valued + "," + valued, false},
+		{"conflicting kind", valued + `,{"kind":"blocks","to":{"id":"b"}}`, false},
 		{"separate domains", valued + "," + external, true},
 		{"historical image", local + "," + local, true},
 	} {
