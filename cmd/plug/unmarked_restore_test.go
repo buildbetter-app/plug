@@ -253,6 +253,17 @@ func s4Manifest(t *testing.T, path string) dumpformat.Manifest {
 		t.Fatal(err)
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > dumpformat.MaxArchiveBytes {
+		stream, streamErr := dumpformat.ReadNativeHeadStream(t.Context(), f, info.Size())
+		if streamErr != nil {
+			t.Fatal(streamErr)
+		}
+		return stream.Archive.Manifest()
+	}
 	ar, err := dumpformat.Read(f)
 	if err != nil {
 		t.Fatal(err)
@@ -276,7 +287,7 @@ func s4Target(t *testing.T, kind string) string {
 	return filepath.Join(t.TempDir(), "restored.db")
 }
 
-func TestUnmarkedScratchConfiguredFullSizeHeadRefusal(t *testing.T) {
+func TestUnmarkedScratchConfiguredFullSizeHeadStreaming(t *testing.T) {
 	db := s4ScratchInput(t)
 	pub, key := s4Keys(t)
 	h := s4HostOpen(t, "sqlite", db, "ops", pub)
@@ -298,13 +309,32 @@ func TestUnmarkedScratchConfiguredFullSizeHeadRefusal(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "head.tar")
 	err = h.archiveCommand(t, s4Proof(t, key, s4SHA(nil), "admin.dump"), "dump", "--history", "head", "--output", dest)
 	var rpc *wire.Error
-	if !errors.As(err, &rpc) || rpc.Code != -32603 || rpc.Data.Code != "internal_error" || h.attempts.Load() != 0 {
-		t.Fatalf("oversize wire outcome: %v", err)
+	if !errors.As(err, &rpc) || rpc.Data.Code != "human_presence_required" || h.attempts.Load() == 0 {
+		t.Fatalf("invalid oversize proof outcome: %v", err)
 	}
 	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) || meta != s4Meta(t, h.runtime.Store) || !maps.Equal(before, s4CheckpointState(t, h.runtime.Store)) {
 		t.Fatal("oversize request published an archive or changed the source")
 	}
-	t.Logf("deployed/candidate same head refusal: revision 3080, %d bytes, limit %d, wire %d/%s, zero pages and zero verifier calls", overflow.ArchiveBytes, overflow.LimitBytes, rpc.Code, rpc.Data.Code)
+	probe := filepath.Join(t.TempDir(), "expected-head.tar")
+	output, err := os.Create(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restore.WriteNativeHead(t.Context(), h.runtime.Store, output); err != nil {
+		_ = output.Close()
+		t.Fatal(err)
+	}
+	if err := output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	digest := s4FileDigest(t, probe)
+	if err := h.archiveCommand(t, s4Proof(t, key, digest, "admin.dump"), "dump", "--history", "head", "--output", dest, "--page-size", "1048576"); err != nil {
+		t.Fatalf("streamed live-size dump: %v", err)
+	}
+	if got := s4FileDigest(t, dest); got != digest {
+		t.Fatalf("streamed live-size archive digest changed: got=%s want=%s", got, digest)
+	}
+	t.Logf("live-size native head streamed: revision 3080, %d bytes, typed core ceiling %d, invalid proof=%s, archive digest=%s", overflow.ArchiveBytes, overflow.LimitBytes, rpc.Data.Code, digest)
 }
 
 // Both stock executables must agree on fail-closed admission. Only the

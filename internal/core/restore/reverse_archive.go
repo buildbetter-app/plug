@@ -60,7 +60,18 @@ func WriteReverseHead(ctx context.Context, store driver.Store, out io.Writer) (d
 	return writeReverseHead(ctx, store, out, MaxReverseArchiveBytes)
 }
 
+// WriteNativeHead writes a live-size native head image. The record stream is
+// staged on disk and the archive is emitted incrementally, so the 2 GiB typed
+// ceiling does not become a single RPC or heap allocation.
+func WriteNativeHead(ctx context.Context, store driver.Store, out io.Writer) (dumpformat.Manifest, error) {
+	return writeReverseHeadWithBounds(ctx, store, out, MaxReverseArchiveBytes, MaxReverseArchiveBytes, MaxReverseArchiveBytes)
+}
+
 func writeReverseHead(ctx context.Context, store driver.Store, out io.Writer, limit int64) (dumpformat.Manifest, error) {
+	return writeReverseHeadWithBounds(ctx, store, out, limit, reverseMaterialBytes, maxDumpBytes)
+}
+
+func writeReverseHeadWithBounds(ctx context.Context, store driver.Store, out io.Writer, limit, materialLimit, archiveLimit int64) (dumpformat.Manifest, error) {
 	fail := func(err error) (dumpformat.Manifest, error) { return dumpformat.Manifest{}, err }
 	ctx = driver.WithNativeReverseRead(ctx)
 	source, err := openNativeDumpSource(ctx, store)
@@ -74,7 +85,7 @@ func writeReverseHead(ctx context.Context, store driver.Store, out io.Writer, li
 	}
 	defer os.Remove(records.Name())
 	defer records.Close()
-	recordMember, count, evidence, projection, err := stageReverseRecords(ctx, source, records)
+	recordMember, count, evidence, projection, err := stageReverseRecords(ctx, source, records, materialLimit, archiveLimit)
 	if err != nil {
 		return fail(err)
 	}
@@ -85,7 +96,14 @@ func writeReverseHead(ctx context.Context, store driver.Store, out io.Writer, li
 		"versions.ndjson":                reverseBytesMember(nil),
 		"changesets.ndjson":              reverseBytesMember(nil),
 	}
-	if err := collectReverseMembers(ctx, source.reader, evidence, members); err != nil {
+	if source.workflowCheckpoint != nil {
+		checkpointData, checkpointErr := dumpformat.EncodeNativeWorkflowCheckpoint(*source.workflowCheckpoint)
+		if checkpointErr != nil {
+			return fail(checkpointErr)
+		}
+		members[dumpformat.NativeWorkflowCheckpointMember] = reverseBytesMember(checkpointData)
+	}
+	if err := collectReverseMembers(ctx, source.reader, evidence, members, archiveLimit); err != nil {
 		return fail(err)
 	}
 	paths := make([]string, 0, len(members))
@@ -114,7 +132,7 @@ func writeReverseHead(ctx context.Context, store driver.Store, out io.Writer, li
 		return fail(&ArchiveTooLargeError{ArchiveBytes: archiveSize, LimitBytes: limit})
 	}
 	if len(bound)+1 > dumpformat.MaxNativeHeadManifestBytes ||
-		len(source.allocatorData) > dumpformat.MaxNativeHeadManifestBytes || materialBytes > maxDumpBytes {
+		len(source.allocatorData) > dumpformat.MaxNativeHeadManifestBytes || materialBytes > materialLimit {
 		return fail(fmt.Errorf("reverse archive metadata or material image exceeds buffer bound"))
 	}
 
@@ -214,7 +232,7 @@ type reverseRecordSpan struct {
 
 // Snapshot scans one record at a time. Keep only the canonical sort index in
 // memory, so retained bodies never accumulate while preparing the tar.
-func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.File) (reverseMember, int, []nativeRecord, *dumpformat.NativeReverseProjection, error) {
+func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.File, materialLimit, archiveLimit int64) (reverseMember, int, []nativeRecord, *dumpformat.NativeReverseProjection, error) {
 	fail := func(err error) (reverseMember, int, []nativeRecord, *dumpformat.NativeReverseProjection, error) {
 		return reverseMember{}, 0, nil, nil, err
 	}
@@ -244,7 +262,7 @@ func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.Fi
 	var offset, indexBytes int64
 	var index []reverseRecordSpan
 	var evidence []nativeRecord
-	var materialBytes int
+	var materialBytes int64
 	var scanIndex uint64
 	visit := func(row driver.Record) error {
 		elementIndex := scanIndex
@@ -281,8 +299,8 @@ func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.Fi
 			return nil
 		}
 		bindNativeDumpRecord(&record, s.meta, history)
-		materialBytes += len(record.Body)
-		if materialBytes > reverseMaterialBytes {
+		materialBytes += int64(len(record.Body))
+		if materialBytes > materialLimit {
 			return fmt.Errorf("reverse archive material image exceeds buffer bound")
 		}
 		if profile != nil && isReverseProjectRecord(record.Ref, record.Kind) {
@@ -300,7 +318,7 @@ func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.Fi
 			return driver.LocateReverseJSONLimit(err, reverseRecordsMember, "$", elementIndex)
 		}
 		indexBytes += int64(len(key) + 64)
-		if indexBytes > reverseIndexBytes || offset+size > maxDumpBytes {
+		if indexBytes > reverseIndexBytes || offset+size > archiveLimit {
 			return fmt.Errorf("reverse archive material image exceeds buffer bound")
 		}
 		index = append(index, reverseRecordSpan{key, offset, size})
@@ -399,7 +417,7 @@ func (r *reverseRecordReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func collectReverseMembers(ctx context.Context, reader driver.Reader, evidence []nativeRecord, members map[string]reverseMember) error {
+func collectReverseMembers(ctx context.Context, reader driver.Reader, evidence []nativeRecord, members map[string]reverseMember, memberLimit int64) error {
 	digests, joined := nativeReverseEvidenceDigests(evidence)
 	if len(digests) == 0 {
 		return nil
@@ -420,7 +438,7 @@ func collectReverseMembers(ctx context.Context, reader driver.Reader, evidence [
 		if err := r.Close(); err != nil {
 			return err
 		}
-		if size < 0 || size > maxDumpBytes {
+		if size < 0 || size > memberLimit {
 			return fmt.Errorf("reverse archive evidence member exceeds per-member bound")
 		}
 		members["blobs/"+digest] = reverseMember{size, func() (io.ReadCloser, error) {
@@ -503,6 +521,10 @@ func reverseHeadBlobSource(stream *dumpformat.NativeHeadStream) driver.NativeRes
 }
 
 func restoreStreamRecords(ctx context.Context, stream *dumpformat.NativeHeadStream) ([]driver.Record, error) {
+	return restoreStreamRecordsWithLimit(ctx, stream, reverseMaterialBytes)
+}
+
+func restoreStreamRecordsWithLimit(ctx context.Context, stream *dumpformat.NativeHeadStream, materialLimit int64) ([]driver.Record, error) {
 	raw, ok := stream.Member(reverseRecordsMember)
 	if !ok {
 		return nil, fmt.Errorf("reverse records member missing")
@@ -531,7 +553,7 @@ func restoreStreamRecords(ctx context.Context, stream *dumpformat.NativeHeadStre
 			return nil, fmt.Errorf("reverse record count differs")
 		}
 		line := scan.Bytes()
-		if len(line)+materialBytes > reverseMaterialBytes {
+		if int64(len(line))+int64(materialBytes) > materialLimit {
 			return nil, fmt.Errorf("native material image exceeds buffer bound")
 		}
 		if err := dumpformat.ValidateNativeHeadRecord(line); err != nil {

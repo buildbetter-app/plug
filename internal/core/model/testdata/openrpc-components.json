@@ -604,6 +604,7 @@
         "restore_requires_empty",
         "restore_checksum_failed",
         "restore_violation",
+        "archive_too_large",
         "human_presence_required",
         "authz_verify_failed",
         "invalid_cursor",

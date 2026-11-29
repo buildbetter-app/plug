@@ -31,6 +31,28 @@ func (t *transaction) StageCheckpoint(ctx context.Context, key string, expected 
 	return nil
 }
 
+func (t *transaction) StageNativeRestoreCheckpoint(ctx context.Context, key string, generation uint64, payload []byte) error {
+	if generation == 0 || driver.ValidateCheckpointKey(key) != nil {
+		return driver.ErrCheckpointConflict
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if t.nativeRestore == nil || t.restore == nil {
+		return fmt.Errorf("postgres: native restore checkpoint is not admissible")
+	}
+	if t.checkpointWrites == nil {
+		t.checkpointWrites = map[string]driver.Checkpoint{}
+	}
+	if prior, ok := t.checkpointWrites[key]; ok && (prior.Generation != generation || !bytes.Equal(prior.Payload, payload)) {
+		return driver.ErrCheckpointConflict
+	}
+	t.checkpointWrites[key] = driver.Checkpoint{Generation: generation, Payload: append([]byte(nil), payload...)}
+	return nil
+}
+
 func (t *transaction) publishCheckpoints(ctx context.Context) error {
 	keys := make([]string, 0, len(t.checkpointWrites))
 	for key := range t.checkpointWrites {
@@ -47,3 +69,4 @@ func (t *transaction) publishCheckpoints(ctx context.Context) error {
 }
 
 var _ driver.CheckpointWriteTx = (*transaction)(nil)
+var _ driver.NativeRestoreCheckpointTx = (*transaction)(nil)

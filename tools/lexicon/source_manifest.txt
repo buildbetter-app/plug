@@ -189,6 +189,8 @@ internal/core/dumpformat/migration_sources.go
 internal/core/dumpformat/migration_test.go
 internal/core/dumpformat/native_collection.go
 internal/core/dumpformat/native_collection_test.go
+internal/core/dumpformat/native_checkpoint.go
+internal/core/dumpformat/native_checkpoint_test.go
 internal/core/dumpformat/native_commit_initial_test.go
 internal/core/dumpformat/native_commit_schema.go
 internal/core/dumpformat/native_commit_schema_test.go

@@ -4865,6 +4865,9 @@
           "$ref": "#/components/errors/HumanPresenceRequired"
         },
         {
+          "$ref": "#/components/errors/ArchiveTooLarge"
+        },
+        {
           "$ref": "#/components/errors/Busy"
         },
         {
@@ -9587,6 +9590,7 @@
           "restore_requires_empty",
           "restore_checksum_failed",
           "restore_violation",
+          "archive_too_large",
           "human_presence_required",
           "authz_verify_failed",
           "invalid_cursor",
@@ -13682,6 +13686,40 @@
           "additionalProperties": false
         }
       },
+      "ArchiveTooLarge": {
+        "code": -32058,
+        "message": "archive is too large",
+        "data": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "const": "archive_too_large"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "retryAfterMs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hint": {
+              "type": "string"
+            },
+            "traceId": {
+              "type": "string"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "required": [
+            "code",
+            "retryable"
+          ],
+          "additionalProperties": false
+        }
+      },
       "RestoreChecksumFailed": {
         "code": -32049,
         "message": "restore checksum failed",
@@ -14418,6 +14456,13 @@
       "warningCapable": false
     },
     {
+      "code": "archive_too_large",
+      "jsonRpc": -32058,
+      "retryable": false,
+      "audience": "operator",
+      "warningCapable": false
+    },
+    {
       "code": "human_presence_required",
       "jsonRpc": -32051,
       "retryable": false,
@@ -14686,6 +14731,7 @@
         "errors": [
           "#/components/errors/Forbidden",
           "#/components/errors/HumanPresenceRequired",
+          "#/components/errors/ArchiveTooLarge",
           "#/components/errors/Busy",
           "#/components/errors/RateLimited",
           "#/components/errors/CursorExpired",

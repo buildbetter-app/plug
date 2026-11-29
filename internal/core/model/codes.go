@@ -28,7 +28,7 @@ func validErrorCode(code ErrorCode) bool {
 		"plugin_egress_in_hot_path", "plugin_reentrant_write", "plugin_patch_out_of_scope", "subscriber_skipped",
 		"post_subscriber_failed", "history_gone", "visibility_lost", "too_many_sessions", "filter_too_broad",
 		"scope_too_large", "destination_paused", "ref_moved", "unknown_field", "restore_requires_empty",
-		"restore_checksum_failed", "restore_violation", "human_presence_required", "authz_verify_failed",
+		"restore_checksum_failed", "restore_violation", "archive_too_large", "human_presence_required", "authz_verify_failed",
 		"invalid_cursor", "compaction_unavailable", "stale_snapshot", "plugin_durable_state_unavailable", CodeUnsupported, CodeSlugRetired:
 		return true
 	default:

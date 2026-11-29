@@ -82,6 +82,13 @@ type NativeRestoreTx interface {
 	PrepareNativeRestore(context.Context, NativeRestoreProfile) (Meta, error)
 }
 
+// NativeRestoreCheckpointTx publishes an exact checkpoint image as part of
+// the same empty-store restore commit. Unlike ordinary checkpoint CAS writes,
+// restore must retain the source generation instead of renumbering it from 1.
+type NativeRestoreCheckpointTx interface {
+	StageNativeRestoreCheckpoint(context.Context, string, uint64, []byte) error
+}
+
 // Detached validates and copies mutable attribution before preparation binds
 // it. It never repairs identity, normalizes keys, or selects a caller profile
 // from a commit header. The source identity is also checked by metadata staging.

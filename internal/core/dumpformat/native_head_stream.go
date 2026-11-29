@@ -32,7 +32,7 @@ const MaxNativeHeadManifestBytes = 1 << 20
 // small metadata members are retained. Record and blob bodies remain in the
 // caller's seekable input until publication.
 func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*NativeHeadStream, error) {
-	if raw == nil || size < 1024 || size%512 != 0 {
+	if raw == nil || size < 1024 || size > MaxNativeHeadArchiveBytes || size%512 != 0 {
 		return nil, fmt.Errorf("invalid native tar size")
 	}
 	section := io.NewSectionReader(raw, 0, size)
@@ -58,7 +58,7 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			return nil, err
 		}
 		path := header.Name
-		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > MaxArchiveBytes ||
+		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > MaxNativeHeadArchiveBytes ||
 			header.Mode != 0o600 || header.Uid != 0 || header.Gid != 0 || header.Linkname != "" || header.Uname != "" || header.Gname != "" || header.Devmajor != 0 || header.Devminor != 0 ||
 			len(header.PAXRecords) != 0 || header.Format != tar.FormatUSTAR || !header.ModTime.Equal(time.Unix(0, 0)) || !allowedMember(path) {
 			return nil, fmt.Errorf("noncanonical native member %q", path)
@@ -81,6 +81,7 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			if err := json.Unmarshal(manifestRaw, &fields); err != nil {
 				return nil, err
 			}
+			members[path] = append([]byte(nil), manifestRaw...)
 			for _, name := range []string{"source_fields_contract", "source_plane_address_contract", "status_category_contract", "native_history_contract", "source_family_contract", "source_identity_contract"} {
 				if _, ok := fields[name]; ok {
 					return nil, fmt.Errorf("offline source marker %q is unsupported in a native head", name)
@@ -104,9 +105,13 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			if err != nil || len(decoded) != sha256.Size || name != file.SHA256 {
 				return nil, fmt.Errorf("invalid native evidence path %q", path)
 			}
-		} else {
+		} else if path != "records/native.ndjson" {
 			material += header.Size
-			if material > MaxArchiveBytes {
+			materialLimit := int64(MaxArchiveBytes)
+			if path == NativeWorkflowCheckpointMember {
+				materialLimit = int64(MaxNativeHeadArchiveBytes)
+			}
+			if material > materialLimit {
 				return nil, fmt.Errorf("native material image exceeds buffer bound")
 			}
 		}
@@ -121,8 +126,12 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			if err != nil || n != header.Size {
 				return nil, fmt.Errorf("incomplete native member %q", path)
 			}
-		case path == NativeAllocatorMember || path == "config/sources.json" || path == "versions.ndjson" || path == "changesets.ndjson":
-			if header.Size > MaxNativeHeadManifestBytes {
+		case path == NativeAllocatorMember || path == NativeWorkflowCheckpointMember || path == "config/sources.json" || path == "versions.ndjson" || path == "changesets.ndjson":
+			metadataLimit := int64(MaxNativeHeadManifestBytes)
+			if path == NativeWorkflowCheckpointMember {
+				metadataLimit = int64(MaxNativeHeadArchiveBytes)
+			}
+			if header.Size > metadataLimit {
 				return nil, fmt.Errorf("native metadata %q exceeds buffer bound", path)
 			}
 			data := make([]byte, header.Size)
@@ -161,6 +170,11 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 	}
 	if err := validateNativeAllocatorMember(members[NativeAllocatorMember]); err != nil {
 		return nil, err
+	}
+	if checkpoint, ok := members[NativeWorkflowCheckpointMember]; ok {
+		if _, err := DecodeNativeWorkflowCheckpoint(checkpoint); err != nil {
+			return nil, err
+		}
 	}
 	if len(members["versions.ndjson"])+len(members["changesets.ndjson"]) != 0 {
 		return nil, fmt.Errorf("reverse archive cannot declare version history")

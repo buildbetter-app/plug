@@ -482,19 +482,48 @@ func s4Evidence(t *testing.T, s driver.Store, path string) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	ar, err := dumpformat.Read(bytes.NewReader(s4Read(t, path)))
+	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ar.ReleaseNativeDecoded()
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive *dumpformat.Archive
+	var stream *dumpformat.NativeHeadStream
+	if info.Size() > dumpformat.MaxArchiveBytes {
+		var streamErr error
+		stream, streamErr = dumpformat.ReadNativeHeadStream(t.Context(), f, info.Size())
+		if streamErr != nil {
+			t.Fatal(streamErr)
+		}
+		archive = stream.Archive
+	} else {
+		archive, err = dumpformat.Read(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer archive.ReleaseNativeDecoded()
+	}
 	count := 0
 	var total int
-	for k, f := range ar.Manifest().Files {
+	for k, f := range archive.Manifest().Files {
 		hash, ok := strings.CutPrefix(k, "blobs/")
 		if !ok {
 			continue
 		}
-		image, ok := ar.Member(k)
+		var image []byte
+		if stream != nil {
+			member, memberOK := stream.Member(k)
+			if memberOK {
+				image, err = io.ReadAll(member)
+			}
+			ok = memberOK
+		} else {
+			image, ok = archive.Member(k)
+		}
 		if !ok || s4SHA(image) != hash || f.SHA256 != hash || f.Size != int64(len(image)) {
 			t.Fatal("invalid archive evidence member", k)
 		}
@@ -518,17 +547,42 @@ func s4Evidence(t *testing.T, s driver.Store, path string) {
 func s4CheckPublishedRows(t *testing.T, s driver.Store, path string) {
 	t.Helper()
 	meta := s4Meta(t, s)
-	archive, err := dumpformat.Read(bytes.NewReader(s4Read(t, path)))
+	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer archive.ReleaseNativeDecoded()
-	records, ok := archive.NativeMember("records/native.ndjson")
-	if !ok {
-		t.Fatal("missing native records")
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive *dumpformat.Archive
+	var records io.Reader
+	if info.Size() > dumpformat.MaxArchiveBytes {
+		stream, streamErr := dumpformat.ReadNativeHeadStream(t.Context(), f, info.Size())
+		if streamErr != nil {
+			t.Fatal(streamErr)
+		}
+		archive = stream.Archive
+		var ok bool
+		records, ok = stream.Member("records/native.ndjson")
+		if !ok {
+			t.Fatal("missing native records")
+		}
+	} else {
+		archive, err = dumpformat.Read(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer archive.ReleaseNativeDecoded()
+		data, ok := archive.NativeMember("records/native.ndjson")
+		if !ok {
+			t.Fatal("missing native records")
+		}
+		records = bytes.NewReader(data)
 	}
 	expected := map[string]string{}
-	decoder := json.NewDecoder(bytes.NewReader(records))
+	decoder := json.NewDecoder(records)
 	for {
 		var row struct {
 			Kind string
@@ -582,15 +636,22 @@ func s4CheckPublishedRows(t *testing.T, s driver.Store, path string) {
 	}
 }
 
-// The two historical producers omit operational plugin state from a native
-// dump. Pin that boundary even if a future encoder adds a new opaque member.
-func s4CheckOmission(t *testing.T, path string, cp driver.Checkpoint, f s4Fixture, target *s4Host) {
+// Native head archives carry the mutable workflow provider image alongside
+// graph rows so active ownership and permanent completed-ID reservations
+// survive restore.
+func s4CheckWorkflowCheckpoint(t *testing.T, path string, cp driver.Checkpoint, f s4Fixture, target *s4Host) {
 	t.Helper()
 	if cp.Generation != f.CheckpointGeneration || s4SHA(cp.Payload) != f.CheckpointSHA || cp.Generation == 0 {
-		t.Fatal("wrong source checkpoint for omission check")
+		t.Fatal("wrong source checkpoint for inclusion check")
 	}
-	tr := tar.NewReader(bytes.NewReader(s4Read(t, path)))
-	formatMembers := map[string]bool{"manifest.json": true, "config/sources.json": true, "records/native.ndjson": true, "versions.ndjson": true, "changesets.ndjson": true, dumpformat.NativeAllocatorMember: true}
+	archiveFile, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archiveFile.Close()
+	tr := tar.NewReader(archiveFile)
+	formatMembers := map[string]bool{"manifest.json": true, "config/sources.json": true, "records/native.ndjson": true, "versions.ndjson": true, "changesets.ndjson": true, dumpformat.NativeAllocatorMember: true, dumpformat.NativeWorkflowCheckpointMember: true}
+	var checkpointMember []byte
 	for {
 		header, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -600,25 +661,42 @@ func s4CheckOmission(t *testing.T, path string, cp driver.Checkpoint, f s4Fixtur
 			t.Fatal(err)
 		}
 		if !formatMembers[header.Name] && !strings.HasPrefix(header.Name, "blobs/") {
-			t.Fatalf("new native archive member %q: recheck the checkpoint omission contract", header.Name)
+			t.Fatalf("new native archive member %q: recheck the checkpoint contract", header.Name)
 		}
 		data, err := io.ReadAll(tr)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, needle := range [][]byte{cp.Payload, []byte(f.ActiveID), []byte(f.EndedID), []byte(f.ActiveRun), []byte(f.EndedRun)} {
-			if bytes.Contains(data, needle) {
-				t.Fatalf("provider checkpoint or identity now carried by %s", header.Name)
-			}
+		if header.Name == dumpformat.NativeWorkflowCheckpointMember {
+			checkpointMember = data
 		}
 	}
-	got, err := target.runtime.Store.(driver.CheckpointStore).LoadCheckpoint(t.Context(), driver.SourcePlaneWorkflowNamespaceV1)
-	if err != nil || got.Generation != 0 || len(got.Payload) != 0 {
-		t.Fatalf("native head now restores operational workflow state: generation=%d bytes=%d %v", got.Generation, len(got.Payload), err)
+	if len(checkpointMember) == 0 {
+		t.Fatal("native archive omitted the workflow checkpoint member")
 	}
-	s4Absent(t, target, f.ActiveID)
+	encoded, err := dumpformat.DecodeNativeWorkflowCheckpoint(checkpointMember)
+	if err != nil || encoded.Generation != cp.Generation || !bytes.Equal(encoded.Payload, cp.Payload) {
+		t.Fatalf("native workflow checkpoint changed in transit: generation=%d/%d err=%v", encoded.Generation, cp.Generation, err)
+	}
+	got, err := target.runtime.Store.(driver.CheckpointStore).LoadCheckpoint(t.Context(), driver.SourcePlaneWorkflowNamespaceV1)
+	if err != nil || got.Generation != cp.Generation {
+		t.Fatalf("native head did not restore operational workflow generation: generation=%d/%d bytes=%d/%d %v", got.Generation, cp.Generation, len(got.Payload), len(cp.Payload), err)
+	}
+	var sourcePayload, restoredPayload map[string]any
+	if json.Unmarshal(cp.Payload, &sourcePayload) != nil || json.Unmarshal(got.Payload, &restoredPayload) != nil {
+		t.Fatal("workflow checkpoint payload is not JSON")
+	}
+	if origin, ok := restoredPayload["sourceOrigin"].(map[string]any); ok {
+		origin["incarnation"] = s4Meta(t, target.runtime.Store).Incarnation
+	}
+	if !reflect.DeepEqual(sourcePayload, restoredPayload) {
+		t.Fatalf("native head changed workflow state beyond target incarnation rebinding")
+	}
 	s4Absent(t, target, f.EndedID)
-	t.Logf("source workflow generation=%d payload_sha256=%s; restored generation=0, active and completed items absent", cp.Generation, f.CheckpointSHA)
+	if !bytes.Contains(s4Call(t, target, "bead.get", s4Ref(f.ActiveID), ""), s4JSON(t, f.ActiveID)) {
+		t.Fatal("restored active workflow item is not available to its owner")
+	}
+	t.Logf("source/restored workflow generation=%d payload_sha256=%s; active item present and completed item reserved", cp.Generation, f.CheckpointSHA)
 }
 
 type s4ReleaseReceipt struct {
@@ -704,7 +782,7 @@ func TestUnmarkedScratchBoundedHeadRestore(t *testing.T) {
 					}
 					s4Evidence(t, reopened.runtime.Store, path)
 					s4CheckBlockingProperties(t, reopened)
-					t.Run("ArchiveOmitsOperationalWorkflowCheckpoint", func(t *testing.T) { s4CheckOmission(t, path, cp, f, reopened) })
+					t.Run("ArchiveIncludesOperationalWorkflowCheckpoint", func(t *testing.T) { s4CheckWorkflowCheckpoint(t, path, cp, f, reopened) })
 					got := s4OwnerReady(t, reopened)
 					if !slices.Equal(ordinary, got) {
 						t.Fatalf("restored ready ordering differs outside the single omitted operational item: %v vs %v", got, ordinary)

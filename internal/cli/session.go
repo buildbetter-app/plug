@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -147,6 +149,39 @@ func (s *Session) dump(ctx context.Context, args []string) error {
 	history := cmd.Params["history"].(string)
 	pageSize := cmd.Params["pageSize"].(int)
 	var archive bytes.Buffer
+	var spool *os.File
+	var total int64
+	appendChunk := func(chunk []byte) error {
+		if spool == nil && total+int64(len(chunk)) > dumpformat.MaxArchiveBytes {
+			file, createErr := os.CreateTemp(filepath.Dir(path), ".plug-dump-*")
+			if createErr != nil {
+				return createErr
+			}
+			if _, createErr = file.Write(archive.Bytes()); createErr != nil {
+				_ = file.Close()
+				_ = os.Remove(file.Name())
+				return createErr
+			}
+			archive.Reset()
+			spool = file
+		}
+		if spool != nil {
+			_, err := spool.Write(chunk)
+			if err != nil {
+				return err
+			}
+		} else {
+			_, _ = archive.Write(chunk)
+		}
+		total += int64(len(chunk))
+		return nil
+	}
+	defer func() {
+		if spool != nil {
+			_ = spool.Close()
+			_ = os.Remove(spool.Name())
+		}
+	}()
 	cursor := ""
 	dumpID := ""
 	var page uint64
@@ -190,7 +225,9 @@ func (s *Session) dump(ctx context.Context, args []string) error {
 				return fmt.Errorf("dump page checksum mismatch")
 			}
 		}
-		archive.Write(chunk)
+		if err := appendChunk(chunk); err != nil {
+			return err
+		}
 		done, _ := object["done"].(bool)
 		if done {
 			break
@@ -200,16 +237,36 @@ func (s *Session) dump(ctx context.Context, args []string) error {
 			return fmt.Errorf("admin.dump omitted nextPage")
 		}
 		page, err = strconv.ParseUint(next.String(), 10, 64)
-		if err != nil || page != uint64(archive.Len()/pageSize) {
+		if err != nil || page != uint64(total/int64(pageSize)) {
 			return fmt.Errorf("admin.dump returned an invalid nextPage")
 		}
 		cursor = dumpID + ":" + next.String()
 	}
-	if _, err := dumpformat.Read(bytes.NewReader(archive.Bytes())); err != nil {
-		return fmt.Errorf("dump failed final validation: %w", err)
-	}
-	if err := os.WriteFile(path, archive.Bytes(), 0o600); err != nil {
-		return err
+	if spool == nil {
+		if _, err := dumpformat.Read(bytes.NewReader(archive.Bytes())); err != nil {
+			return fmt.Errorf("dump failed final validation: %w", err)
+		}
+		if err := os.WriteFile(path, archive.Bytes(), 0o600); err != nil {
+			return err
+		}
+	} else {
+		if err := spool.Sync(); err != nil {
+			return err
+		}
+		info, err := spool.Stat()
+		if err != nil {
+			return err
+		}
+		if _, err := dumpformat.ReadNativeHeadStream(ctx, spool, info.Size()); err != nil {
+			return fmt.Errorf("dump failed final validation: %w", err)
+		}
+		if err := spool.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(spool.Name(), path); err != nil {
+			return err
+		}
+		spool = nil
 	}
 	_, err = fmt.Fprintf(s.Out, "wrote %s\n", path)
 	return err
@@ -222,13 +279,38 @@ func (s *Session) restore(ctx context.Context, args []string) error {
 	}
 	path := cmd.Params["path"].(string)
 	history := cmd.Params["history"].(string)
-	data, err := os.ReadFile(path)
+	var data []byte
+	var file *os.File
+	var size int64
+	var archive *dumpformat.Archive
+	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
-	archive, err := dumpformat.Read(bytes.NewReader(data))
-	if err != nil {
-		return fmt.Errorf("restore archive validation failed: %w", err)
+	if info.Size() > dumpformat.MaxArchiveBytes {
+		file, err = os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		size = info.Size()
+		stream, streamErr := dumpformat.ReadNativeHeadStream(ctx, file, size)
+		if streamErr != nil {
+			return fmt.Errorf("restore archive validation failed: %w", streamErr)
+		}
+		archive = stream.Archive
+	} else {
+		data, err = os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		archive, err = dumpformat.Read(bytes.NewReader(data))
+		if err != nil {
+			return fmt.Errorf("restore archive validation failed: %w", err)
+		}
+	}
+	if archive != nil {
+		defer archive.ReleaseNativeDecoded()
 	}
 	manifestBytes, ok := archive.Member("manifest.json")
 	if !ok {
@@ -263,12 +345,23 @@ func (s *Session) restore(ctx context.Context, args []string) error {
 		return fmt.Errorf("restore begin omitted restoreId")
 	}
 	pageSize := 1 << 20
-	for page, offset := uint64(0), 0; offset < len(data); page++ {
-		end := offset + pageSize
-		if end > len(data) {
-			end = len(data)
+	for page, offset := uint64(0), int64(0); offset < size || file == nil && offset < int64(len(data)); page++ {
+		end := offset + int64(pageSize)
+		limit := int64(len(data))
+		if file != nil {
+			limit = size
 		}
-		chunk := data[offset:end]
+		if end > limit {
+			end = limit
+		}
+		chunk := make([]byte, int(end-offset))
+		if file != nil {
+			if _, err := file.ReadAt(chunk, offset); err != nil && !(errors.Is(err, io.EOF) && end == limit) {
+				return err
+			}
+		} else {
+			copy(chunk, data[offset:end])
+		}
 		sum := sha256.Sum256(chunk)
 		chunkParams := map[string]any{
 			"restoreId": restoreID, "page": page, "data": base64.StdEncoding.EncodeToString(chunk), "sha256": fmt.Sprintf("%x", sum[:]),
