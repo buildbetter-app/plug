@@ -63,6 +63,18 @@ type Link struct {
 	Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
 }
 
+func (link *Link) UnmarshalJSON(data []byte) error {
+	var v Link
+	if err := model.DecodeLinkMembers(data, map[string]any{
+		"targetKind": &v.TargetKind, "to": &v.To, "kind": &v.Kind,
+		"properties": &v.Properties, "metadata": &v.Metadata,
+	}); err != nil {
+		return err
+	}
+	*link = v
+	return nil
+}
+
 type ClaimLease struct {
 	Principal model.PrincipalRef `json:"principal"`
 	Agent     string             `json:"agent,omitempty"`

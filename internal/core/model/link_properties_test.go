@@ -103,3 +103,42 @@ func TestLinkPropertiesOnlyAcceptOneExactDecimalSpelling(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkOperationRejectsAmbiguousPropertyContainers(t *testing.T) {
+	const base = `"kind":"link","from":{"id":"a"},"to":{"id":"b"},"linkKind":"waits-for"`
+	for name, members := range map[string]string{
+		"repeated":           `"properties":{"rank":1},"properties":{}`,
+		"empty first":        `"properties":{},"properties":{"rank":1}`,
+		"case alias":         `"Properties":{},"properties":{"rank":1}`,
+		"escaped duplicate":  `"prope\u0072ties":{},"properties":{"rank":1}`,
+		"null":               `"properties":null`,
+		"metadata duplicate": `"metadata":{"gate":"all-children"},"metadata":{"gate":"any-children"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := []byte("{" + base + "," + members + "}")
+			for _, dst := range []any{new(LinkOp), new(Op)} {
+				if err := json.Unmarshal(data, dst); err == nil {
+					t.Fatalf("%T accepted %s", dst, data)
+				}
+			}
+		})
+	}
+	var op LinkOp
+	for _, members := range []string{
+		`"properties":{"properties":"literal"},"metadata":{"gate":"any-children"}`,
+		`"metadata":{"gate":"any-children"},"properties":{"properties":"literal"}`,
+	} {
+		if err := json.Unmarshal([]byte("{"+base+","+members+"}"), &op); err != nil ||
+			string(op.Properties["properties"]) != `"literal"` || op.Metadata == nil || op.Metadata.Gate != "any-children" {
+			t.Fatalf("valid members failed: %+v, %v", op, err)
+		}
+	}
+	legacy := "{" + base + "}"
+	if err := json.Unmarshal([]byte(legacy), &op); err != nil || op.Properties != nil {
+		t.Fatalf("legacy decode: %+v, %v", op, err)
+	}
+	raw, err := json.Marshal(op)
+	if err != nil || string(raw) != legacy {
+		t.Fatalf("legacy encoding changed: %s, %v", raw, err)
+	}
+}

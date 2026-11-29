@@ -278,10 +278,6 @@ func ValidLinkPropertyKey(key string) bool {
 // UnmarshalJSON checks each property before insertion, including at restore
 // boundaries that bypass the public wire parser.
 func (p *LinkProperties) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		*p = nil
-		return nil
-	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return fmt.Errorf("link properties must be a JSON object")
@@ -428,6 +424,52 @@ type LinkOp struct {
 	Properties LinkProperties `json:"properties,omitempty"`
 	Metadata   *LinkMetadata  `json:"metadata,omitempty"`
 }
+
+// DecodeLinkMembers reads an edge object in one pass, preserving member
+// presence before encoding/json can overwrite a duplicate or fold its case.
+// The caller supplies a fresh table of exact JSON names and destinations.
+func DecodeLinkMembers(data []byte, members map[string]any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
+		return fmt.Errorf("expected a link object")
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := key.(string)
+		dst, known := members[name]
+		if !ok || !known {
+			return fmt.Errorf("unknown or repeated link member %q", key)
+		}
+		delete(members, name)
+		if err := dec.Decode(dst); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("expected a single link object")
+	}
+	return nil
+}
+
+func (op *LinkOp) UnmarshalJSON(data []byte) error {
+	var v LinkOp
+	if err := DecodeLinkMembers(data, map[string]any{
+		"targetKind": &v.TargetKind, "kind": &v.Kind, "from": &v.From, "to": &v.To,
+		"linkKind": &v.LinkKind, "properties": &v.Properties, "metadata": &v.Metadata,
+	}); err != nil {
+		return err
+	}
+	*op = v
+	return nil
+}
+
 type CommentOp struct {
 	Kind   OpKind `json:"kind"`
 	Target Ref    `json:"target"`

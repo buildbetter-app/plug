@@ -1506,3 +1506,32 @@ func TestB26RelationsRetainDistinctMetadata(t *testing.T) {
 		t.Fatalf("typed endpoint unlink retained a metadata sibling: %+v %v", got, err)
 	}
 }
+
+func TestWorkflowCheckpointRejectsAmbiguousPropertyContainers(t *testing.T) {
+	for _, direction := range []string{"links", "inbound"} {
+		for _, test := range []struct {
+			name, members string
+			valid         bool
+		}{
+			{"omitted", "", true},
+			{"present", `,"properties":{"verified":true}`, true},
+			{"null", `,"properties":null`, false},
+			{"duplicate", `,"properties":{},"properties":{"verified":true}`, false},
+			{"escaped alias", `,"properties":{},"propert\u0069es":{}`, false},
+		} {
+			t.Run(direction+"/"+test.name, func(t *testing.T) {
+				edge := `{"from":"a","to":{"id":"b"},"kind":"related"` + test.members + `}`
+				raw := `{"runs":{},"items":{"a":{"id":"a","` + direction + `":[` + edge + `]}},"receipts":{}}`
+				store := &testDurableState{value: []byte(raw), rev: 1}
+				p, err := New(store)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = p.readState(context.Background())
+				if (err == nil) != test.valid || string(store.value) != raw || store.rev != 1 {
+					t.Fatalf("checkpoint read err=%v, revision=%d; want valid %t and identical bytes", err, store.rev, test.valid)
+				}
+			})
+		}
+	}
+}

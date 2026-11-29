@@ -586,6 +586,19 @@ type relationState struct {
 	Properties model.LinkProperties `json:"properties,omitempty"`
 	Metadata   *model.LinkMetadata  `json:"metadata,omitempty"`
 }
+
+func (relation *relationState) UnmarshalJSON(data []byte) error {
+	var v relationState
+	if err := model.DecodeLinkMembers(data, map[string]any{
+		"from": &v.From, "to": &v.To, "kind": &v.Kind,
+		"properties": &v.Properties, "metadata": &v.Metadata,
+	}); err != nil {
+		return err
+	}
+	*relation = v
+	return nil
+}
+
 type claimState struct {
 	Principal  model.PrincipalRef `json:"principal"`
 	Agent      string             `json:"agent,omitempty"`

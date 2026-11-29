@@ -448,6 +448,31 @@ func TestCustomOntologyWritesAcrossMigrationRevision(t *testing.T) {
 	}
 }
 
+func TestDurableReadAndRestoreRejectAmbiguousPropertyContainers(t *testing.T) {
+	runtime := NewOntology(nil)
+	for _, test := range []struct {
+		name, members string
+		valid         bool
+	}{
+		{"omitted", "", true},
+		{"empty object", `,"properties":{}`, true},
+		{"explicit null", `,"properties":null`, false},
+		{"repeated", `,"properties":{"one":1},"properties":{"two":2}`, false},
+		{"case alias", `,"properties":{},"Properties":{}`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := []byte(`{"id":"a","type":"issue","fields":{"status":"todo"},"links":[{"kind":"related","to":{"id":"b"}` + test.members + `}]}`)
+			record := driver.Record{Ref: model.Ref{ID: "a"}, Kind: "bead", Revision: model.Natural64(1), Body: body}
+			_, pipelineErr := pipeline.DecodeDocument(body)
+			_, readErr := runtime.decodeRecord(record)
+			restoreErr := ValidateNativeRestoreRecords([]driver.Record{record})
+			if (pipelineErr == nil) != test.valid || (readErr == nil) != test.valid || (restoreErr == nil) != test.valid {
+				t.Fatalf("pipeline=%v, service=%v, restore=%v; want valid %t", pipelineErr, readErr, restoreErr, test.valid)
+			}
+		})
+	}
+}
+
 func TestDeclaredEdgePropertyTypesCheckedOnWriteAndRestore(t *testing.T) {
 	f := setup(t)
 	doc := ontology.DefaultDocument()
