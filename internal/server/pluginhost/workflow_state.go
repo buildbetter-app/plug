@@ -104,6 +104,9 @@ func (d *durableAccess) ReadWorkflowRuntimeCheckpoint(ctx context.Context) (logi
 	return append(json.RawMessage(nil), value.Value...), pluginapi.Natural64(value.Revision), head, expectation, nil
 }
 
+func (d *durableAccess) WorkflowFieldPublication() bool      { return true }
+func (d *durableStateAccess) WorkflowFieldPublication() bool { return true }
+
 // PrepareWorkflowItems binds the verified migration epoch (including absence)
 // to the namespace CAS. The joined graph writer locks and checks this marker
 // through publication.
@@ -112,19 +115,27 @@ func (d *durableAccess) PrepareWorkflowItems(ctx context.Context, key string, va
 	return m, err
 }
 
-type workflowItemAdmission struct {
-	host       *durableAccess
+// Both membership admission and field ownership consume these authenticated
+// definitions. The checkpoint is the physical namespace used for the final CAS.
+type workflowPolicyObservation struct {
 	checkpoint driver.Checkpoint
 	head       driver.CoreSnapshotExpectation
 	marker     driver.RecordRevisionExpectation
 	source     driver.RecordRevisionExpectation
-	count      int
+	effective  ontology.Effective
+	fields     ontology.UnversionedFieldPolicy
 }
 
-func (a *workflowItemAdmission) Migrated() bool { return !a.marker.Revision.IsZero() }
+type workflowItemAdmission struct {
+	*workflowPolicyObservation
+	host  *durableAccess
+	count int
+}
+
+func (a *workflowPolicyObservation) Migrated() bool { return !a.marker.Revision.IsZero() }
 
 // AdmitWorkflowItems checks the empty membership set of every new item before
-// the first mint. Only the authenticated source can supply these declarations.
+// the first mint. The same observation validates its fields at publication.
 func (d *durableAccess) AdmitWorkflowItems(ctx context.Context, types []string) (driver.WorkflowItemAdmission, error) {
 	if len(types) == 0 {
 		return nil, driver.ErrUnsupported
@@ -138,15 +149,35 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 	if !strings.HasPrefix(d.key, "plugin/workflow/") {
 		return nil, driver.ErrUnsupported
 	}
+	a, err := d.observeWorkflowPolicy(ctx, nil, len(types) != 0)
+	if err != nil {
+		return nil, err
+	}
+	if a.Migrated() {
+		for _, typ := range types {
+			if err := a.effective.CheckUnscopedCreation(typ); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return &workflowItemAdmission{workflowPolicyObservation: a, host: d, count: len(types)}, nil
+}
+
+// Edits have already read their physical checkpoint. Issuance captures it here
+// before minting. In both cases a concurrent physical change fails the final CAS.
+func (d *durableAccess) observeWorkflowPolicy(ctx context.Context, checkpoint *driver.Checkpoint, withDefinitions bool) (*workflowPolicyObservation, error) {
 	if err := d.available(ctx); err != nil {
 		return nil, err
 	}
-	a := &workflowItemAdmission{host: d, count: len(types), marker: driver.RecordRevisionExpectation{ID: scopemigration.MarkerID, Revision: model.Natural64(0)}}
+	a := &workflowPolicyObservation{marker: driver.RecordRevisionExpectation{ID: scopemigration.MarkerID, Revision: model.Natural64(0)}}
 	graph, ok := d.store.(driver.Store)
 	if !ok || d.identities == nil {
 		head, cp, err := d.observeLegacyWorkflow(ctx, driver.CheckpointMutation{Key: d.key, AllocationMarker: &a.marker})
 		if err != nil {
 			return nil, err
+		}
+		if checkpoint != nil && checkpoint.Generation != cp.Generation {
+			return nil, driver.ErrCheckpointConflict
 		}
 		a.head, a.checkpoint = head, cp
 		return a, nil
@@ -158,9 +189,13 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 	// The per-key revision can stay unchanged across an outer checkpoint
 	// publication. Preserve the physical generation and its exact namespace
 	// while checking the graph, then use this same image for the final CAS.
-	a.checkpoint, err = d.store.LoadCheckpoint(ctx, d.key)
-	if err != nil {
-		return nil, err
+	if checkpoint == nil {
+		a.checkpoint, err = d.store.LoadCheckpoint(ctx, d.key)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		a.checkpoint = *checkpoint
 	}
 	r, err := graph.Read(ctx, driver.View{Incarnation: meta.Incarnation})
 	if err != nil {
@@ -180,7 +215,7 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 		return a, nil
 	}
 	a.marker.Revision = model.Natural64(epoch.Revision)
-	if len(types) == 0 {
+	if !withDefinitions {
 		return a, nil
 	}
 	ref := model.RefByID(epoch.Pins.SourceOntologyID, model.Natural64(0))
@@ -188,7 +223,7 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 	if err != nil {
 		return nil, err
 	}
-	unsupported := &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow membership requires the installed ontology"}}
+	unsupported := &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow policy requires the installed ontology"}}
 	if len(rows) != 1 || rows[0].Kind != "ontology" || !rows[0].Ref.IsID() || rows[0].Ref.ID != ref.ID || !rows[0].Ref.Branch.IsZero() {
 		return nil, unsupported
 	}
@@ -209,12 +244,8 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 		}
 		return nil, unsupported
 	}
-	effective := catalog.Effective("")
-	for _, typ := range types {
-		if err := effective.CheckUnscopedCreation(typ); err != nil {
-			return nil, err
-		}
-	}
+	a.effective = catalog.Effective("")
+	a.fields = catalog.UnversionedFieldPolicy()
 	a.source = driver.RecordRevisionExpectation{ID: ref.ID, Revision: row.Revision}
 	return a, nil
 }
@@ -232,6 +263,53 @@ func (d *durableAccess) putLegacyReceiptCleanup(ctx context.Context, key string,
 		return expect, nil
 	}
 	return d.PutWorkflowItems(ctx, key, value, expect, nil, a)
+}
+
+// Field changes are detached process data supplied by the trusted provider,
+// including in a staged write. Receipts, comments and status-only writes can
+// publish without loading the policy when they carry no field changes.
+func workflowFieldChanges(value any) []ontology.UnversionedFieldChange {
+	image, ok := value.(interface {
+		WorkflowFieldChanges() []ontology.UnversionedFieldChange
+	})
+	if !ok {
+		return nil
+	}
+	return image.WorkflowFieldChanges()
+}
+
+func (a *workflowPolicyObservation) bind(m *driver.CheckpointMutation, changes []ontology.UnversionedFieldChange) error {
+	if m.Expected != a.checkpoint.Generation || m.Key == "" || (m.Incarnation != "" && (m.StoreID != a.head.StoreID || m.Incarnation != a.head.Incarnation)) {
+		return driver.ErrCheckpointConflict
+	}
+	m.StoreID, m.Incarnation = a.head.StoreID, a.head.Incarnation
+	marker := a.marker
+	m.AllocationMarker = &marker
+	if a.Migrated() {
+		for _, change := range changes {
+			if err := a.fields.CheckChange(change); err != nil {
+				return &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: err.Error()}}
+			}
+		}
+		source := a.source
+		m.AllocationOntology = &source
+	}
+	return nil
+}
+
+func (d *durableAccess) bindWorkflowFields(ctx context.Context, value any, checkpoint driver.Checkpoint, m *driver.CheckpointMutation) (*driver.CoreSnapshotExpectation, error) {
+	changes := workflowFieldChanges(value)
+	if len(changes) == 0 {
+		return nil, nil
+	}
+	a, err := d.observeWorkflowPolicy(ctx, &checkpoint, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.bind(m, changes); err != nil {
+		return nil, err
+	}
+	return &a.head, nil
 }
 
 func (d *durableAccess) prepareWorkflowItems(ctx context.Context, key string, value any, expect pluginapi.Revision, ids []string, admission driver.WorkflowItemAdmission) (driver.CheckpointMutation, driver.CoreSnapshotExpectation, error) {
@@ -257,15 +335,14 @@ func (d *durableAccess) prepareWorkflowItems(ctx context.Context, key string, va
 	if err != nil {
 		return zero, head, err
 	}
-	m := driver.CheckpointMutation{StoreID: head.StoreID, Incarnation: head.Incarnation, Key: d.key, Expected: a.checkpoint.Generation, Payload: payload}
-	marker := a.marker
-	m.AllocationMarker = &marker
+	m := driver.CheckpointMutation{Key: d.key, Expected: a.checkpoint.Generation, Payload: payload}
+	if err := a.bind(&m, workflowFieldChanges(value)); err != nil {
+		return zero, head, err
+	}
 	if a.Migrated() {
 		if _, err := model.ProviderIDsDigest(ids); err != nil {
 			return zero, head, fmt.Errorf("%w: %v", driver.ErrConflict, err)
 		}
-		source := a.source
-		m.AllocationOntology = &source
 		m.ProviderIDs = append([]string(nil), ids...)
 	}
 	return m, head, nil

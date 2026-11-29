@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 func scopeDefinition() Document {
@@ -87,5 +89,64 @@ func TestScopeDeclarationsRefuseAmbiguityAndUntypedRules(t *testing.T) {
 				t.Fatal("invalid scope declaration compiled")
 			}
 		})
+	}
+}
+
+func TestUnversionedFieldOwnershipCoversEveryOverlayAndProviderSlot(t *testing.T) {
+	base := DefaultDocument()
+	flow := base.Workflows["issue"]
+	flow.Transitions = nil
+	base.Workflows["issue"] = flow
+	base.Types["device"] = Type{Name: "Device", Workflow: "issue"}
+	device := base.Types["device"]
+	device.Fields = map[string]Field{
+		"title":   {Type: "string", Owner: "editor"},
+		"labels":  {Type: "strings", Owner: "editor"},
+		"blocked": {Type: "boolean", Owner: "editor"},
+		"code":    {Type: "string", Owner: "editor", Default: "X"},
+	}
+	overlay := Document{Types: map[string]Type{
+		"device":     device,
+		"calibrated": {Name: "Calibrated", Workflow: "issue", Fields: map[string]Field{"seal": {Type: "string", Required: true, Owner: "editor"}}},
+	}}
+	snapshot, issues := Compile(base, map[string]Document{"north": overlay}, PluginCatalog{"editor": true})
+	if len(issues) != 0 {
+		t.Fatal(issues)
+	}
+	empty := UnversionedFieldImage{Type: "device"}
+	alias := UnversionedFieldImage{Type: "device", Title: "Assigned"}
+	legacy := snapshot.UnversionedFieldPolicy()
+	if err := legacy.CheckChange(UnversionedFieldChange{After: alias}); err != nil {
+		t.Fatal("pre-migration provider contract", err)
+	}
+	revision := model.Natural64(1)
+	snapshot, issues = snapshot.AtSourceRevision(revision, &revision)
+	if len(issues) != 0 {
+		t.Fatal(issues)
+	}
+	policy := snapshot.UnversionedFieldPolicy()
+	for _, image := range []UnversionedFieldImage{
+		alias,
+		{Type: "device", Labels: []string{"red"}},
+		{Type: "device", Blocked: true},
+		{Type: "device", Fields: map[string]any{"code": nil}},
+	} {
+		for _, change := range []UnversionedFieldChange{
+			{After: image}, {Before: empty, After: image}, {Before: image, After: empty},
+			{Before: image, After: UnversionedFieldImage{Type: "other", Fields: image.Fields}},
+		} {
+			if err := policy.CheckChange(change); err == nil {
+				t.Fatalf("accepted change to owned field: %+v", change)
+			}
+		}
+		if err := policy.CheckChange(UnversionedFieldChange{Before: image, After: image}); err != nil {
+			t.Fatal("retaining existing value", err)
+		}
+	}
+	if err := policy.CheckChange(UnversionedFieldChange{After: empty}); err != nil {
+		t.Fatal("optional owner field can be omitted", err)
+	}
+	if err := policy.CheckChange(UnversionedFieldChange{After: UnversionedFieldImage{Type: "calibrated"}}); err == nil {
+		t.Fatal("created a type with required owner field")
 	}
 }

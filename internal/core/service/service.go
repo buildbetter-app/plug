@@ -111,14 +111,7 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 	return func(s *Service) {
 		s.workflow = provider
 		if provider != nil {
-			provider.WithLegacyItemAdmission(func(ctx context.Context) error {
-				enabled, err := s.nodeIdentityEnabled(ctx)
-				if err == nil && enabled {
-					return failure(model.CodeUnsupported, "workflow issuance requires a membership-aware checkpoint adapter")
-				}
-				return err
-			})
-			provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
+			s.configureWorkflowPolicy(provider)
 			// The provider owns the native checkpoint mutation. Install the same
 			// classifier used by the common Writer at that boundary so every
 			// provider-created user-content kind is checked immediately before
@@ -137,6 +130,16 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 			})
 		}
 	}
+}
+
+func (s *Service) configureWorkflowPolicy(provider *workflowplugin.Provider) *workflowplugin.Provider {
+	return provider.WithEdgeValidatorSource(s.workflowEdgeValidator).WithLegacyItemAdmission(func(ctx context.Context) error {
+		enabled, err := s.nodeIdentityEnabled(ctx)
+		if err == nil && enabled {
+			return failure(model.CodeUnsupported, "workflow item writes require a policy-aware checkpoint adapter after migration")
+		}
+		return err
+	})
 }
 
 // Resolve once per checkpoint read so every endpoint uses the same immutable

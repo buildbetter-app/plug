@@ -87,7 +87,7 @@ func (s *Service) InstallVerifiedSourceWorkflow(ctx context.Context, provider *w
 	if matched != 1 {
 		return driver.ErrConflict
 	}
-	provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
+	s.configureWorkflowPolicy(provider)
 	if err := provider.ValidateCheckpointEdges(ctx); err != nil {
 		return err
 	}
@@ -147,7 +147,7 @@ func (s *Service) RebindSourceWorkflow(ctx context.Context, previous *Service, b
 		return false, err
 	}
 	rebound := *bound
-	rebound.provider = provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
+	rebound.provider = s.configureWorkflowPolicy(provider)
 	if err := provider.ValidateCheckpointEdges(ctx); err != nil {
 		return false, err
 	}

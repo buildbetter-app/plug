@@ -342,3 +342,88 @@ func (e Effective) ScopeSource(relation, kind, nodeType string) bool {
 	r, ok := e.document.ScopeRelations[relation]
 	return ok && !r.Archived && r.EdgeKind == kind && slices.Contains(r.SourceTypes, nodeType)
 }
+
+// UnversionedFieldImage contains the provider slots that can supply a typed
+// field. The provider stores its title, labels and explicit blocked flag
+// separately from the field map.
+type UnversionedFieldImage struct {
+	Type, Title string
+	Labels      []string
+	Blocked     bool
+	Fields      map[string]any
+}
+
+type UnversionedFieldChange struct {
+	Before, After UnversionedFieldImage
+}
+
+// A provider partition carries no certified scope membership. Ownership in
+// any effective overlay therefore protects the field. The flag records
+// whether creating the type requires the owner to supply that field.
+type UnversionedFieldPolicy struct {
+	owners map[string]map[string]bool
+}
+
+func (s Snapshot) UnversionedFieldPolicy() UnversionedFieldPolicy {
+	var policy UnversionedFieldPolicy
+	if s.migrationRevision == "" {
+		return policy
+	}
+	policy.owners = map[string]map[string]bool{}
+	collect := func(e Effective) {
+		for typ, definition := range e.document.Types {
+			for name, field := range definition.Fields {
+				if field.Owner == "" {
+					continue
+				}
+				if policy.owners[typ] == nil {
+					policy.owners[typ] = map[string]bool{}
+				}
+				policy.owners[typ][name] = policy.owners[typ][name] || field.Required
+			}
+		}
+	}
+	collect(s.base)
+	for _, overlay := range s.projects {
+		collect(overlay)
+	}
+	return policy
+}
+
+func (p UnversionedFieldPolicy) CheckChange(change UnversionedFieldChange) error {
+	// Checking both directions detects omission from a full replacement. A
+	// type change releases the old field and acquires a new field contract.
+	retyped := change.Before.Type != change.After.Type
+	changesOwnedValue := func(image, other UnversionedFieldImage, creating bool) bool {
+		for key, required := range p.owners[image.Type] {
+			if creating && required {
+				return true
+			}
+			if value, present := image.Fields[key]; present {
+				prior, existed := other.Fields[key]
+				if retyped || !existed || !sameValue(value, prior) {
+					return true
+				}
+			}
+			switch key {
+			case "title":
+				if image.Title != "" && (retyped || image.Title != other.Title) {
+					return true
+				}
+			case "labels":
+				if len(image.Labels) != 0 && (retyped || !slices.Equal(image.Labels, other.Labels)) {
+					return true
+				}
+			case "blocked":
+				if image.Blocked && (retyped || !other.Blocked) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if changesOwnedValue(change.After, change.Before, retyped) || changesOwnedValue(change.Before, change.After, false) {
+		return fmt.Errorf("unversioned provider cannot assign or remove an owner-controlled node field")
+	}
+	return nil
+}

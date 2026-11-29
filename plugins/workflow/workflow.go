@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
@@ -234,7 +236,7 @@ type Provider struct {
 type UserContentGuard func([]string) error
 
 // WithLegacyItemAdmission checks whether a service-composed, restricted
-// durable state adapter is still eligible to issue using its legacy contract.
+// durable state adapter may issue or edit fields using its legacy contract.
 func (p *Provider) WithLegacyItemAdmission(check func(context.Context) error) *Provider {
 	p.legacyItemAdmission = check
 	return p
@@ -633,13 +635,38 @@ type persistentState interface {
 	Persistent() bool
 }
 
+func (i itemState) fieldImage() ontology.UnversionedFieldImage {
+	return ontology.UnversionedFieldImage{Type: i.Type, Title: i.Title, Labels: i.Labels, Blocked: i.Blocked, Fields: i.Fields}
+}
+
+// This ordered delta is trusted process data. Checkpoint and receipt bytes
+// retain their historical format. The host binds policy at final publication.
+func (v persisted) WorkflowFieldChanges() []ontology.UnversionedFieldChange { return v.fieldChanges }
+
+func (p *Provider) checkFieldChange(ctx context.Context, v *persisted, before, after itemState) error {
+	if before.Type == after.Type && before.Title == after.Title && before.Blocked == after.Blocked && slices.Equal(before.Labels, after.Labels) && reflect.DeepEqual(before.Fields, after.Fields) {
+		return nil
+	}
+	// Keep the delta on the value even when a restricted facade exposes only
+	// Put. The underlying host can still check the marker at its final CAS.
+	publisher, ok := p.state.(interface{ WorkflowFieldPublication() bool })
+	if (!ok || !publisher.WorkflowFieldPublication()) && p.legacyItemAdmission != nil {
+		if err := p.legacyItemAdmission(ctx); err != nil {
+			return err
+		}
+	}
+	v.fieldChanges = append(v.fieldChanges, ontology.UnversionedFieldChange{Before: before.fieldImage(), After: after.fieldImage()})
+	return nil
+}
+
 type persisted struct {
-	issuedIDs []string
-	Runs      map[string]runState     `json:"runs"`
-	Items     map[string]itemState    `json:"items"`
-	Receipts  map[string]receiptState `json:"receipts"`
-	Audit     []auditState            `json:"audit,omitempty"`
-	Source    *sourceState            `json:"source,omitempty"`
+	issuedIDs    []string
+	fieldChanges []ontology.UnversionedFieldChange
+	Runs         map[string]runState     `json:"runs"`
+	Items        map[string]itemState    `json:"items"`
+	Receipts     map[string]receiptState `json:"receipts"`
+	Audit        []auditState            `json:"audit,omitempty"`
+	Source       *sourceState            `json:"source,omitempty"`
 }
 
 // Decode through the normal envelope decoder so that the large immutable
@@ -1357,6 +1384,9 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 			Project: req.Project, Owner: run.Owner, Status: "open", Fields: cloneMetadata(input.Fields), Labels: normalizeLabels(input.Labels),
 			Metadata: cloneMetadata(input.Metadata), Parent: cloneRef(input.Parent), Links: links, Blocked: input.Blocked,
 		}
+		if err := p.checkFieldChange(ctx, &value, itemState{}, item); err != nil {
+			return InvokeResult{}, err
+		}
 		if err := p.validateItemEdges(item); err != nil {
 			return InvokeResult{}, err
 		}
@@ -2022,7 +2052,10 @@ func workflowTarget(ref model.Ref) bool {
 	return strings.HasPrefix(ref.ID, ItemPrefix)
 }
 
-func (p *Provider) applyAuxiliary(value *persisted, old, next itemState) error {
+func (p *Provider) applyAuxiliary(ctx context.Context, value *persisted, old, next itemState) error {
+	if err := p.checkFieldChange(ctx, value, old, next); err != nil {
+		return err
+	}
 	if err := p.validateItemEdges(next); err != nil {
 		return err
 	}
@@ -2146,7 +2179,7 @@ func (p *Provider) Update(ctx context.Context, by model.PrincipalRef, id model.R
 			return commit, nil
 		}
 	}
-	if err := p.applyAuxiliary(&value, item, next); err != nil {
+	if err := p.applyAuxiliary(ctx, &value, item, next); err != nil {
 		return model.Commit{}, err
 	}
 	next.Generation++
@@ -2596,7 +2629,7 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 		value.Items[id] = target
 	}
 	value.Items[itemID] = item
-	if err := p.applyAuxiliary(&value, itemState{ID: itemID}, item); err != nil {
+	if err := p.applyAuxiliary(ctx, &value, itemState{ID: itemID}, item); err != nil {
 		delete(value.Items, itemID)
 		return DemoteResult{}, err
 	}

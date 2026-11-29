@@ -323,7 +323,7 @@ func (d *durableAccess) Put(ctx context.Context, key string, value any, expect p
 	if err != nil {
 		return "", err
 	}
-	return d.replace(ctx, key, data, expect)
+	return d.replaceAtHead(ctx, key, data, expect, nil, value)
 }
 
 func (d *durableAccess) PutAtHead(ctx context.Context, key string, value any, expect pluginapi.Revision, head driver.CoreSnapshotExpectation) (pluginapi.Revision, error) {
@@ -331,22 +331,18 @@ func (d *durableAccess) PutAtHead(ctx context.Context, key string, value any, ex
 	if err != nil {
 		return "", err
 	}
-	return d.replaceAtHead(ctx, key, data, expect, &head)
+	return d.replaceAtHead(ctx, key, data, expect, &head, value)
 }
 
 func (d *durableAccess) Delete(ctx context.Context, key string, expect pluginapi.Revision) error {
 	if d != nil && d.source != nil {
 		return driver.ErrUnsupported
 	}
-	_, err := d.replace(ctx, key, nil, expect)
+	_, err := d.replaceAtHead(ctx, key, nil, expect, nil, nil)
 	return err
 }
 
-func (d *durableAccess) replace(ctx context.Context, key string, data []byte, expect pluginapi.Revision) (pluginapi.Revision, error) {
-	return d.replaceAtHead(ctx, key, data, expect, nil)
-}
-
-func (d *durableAccess) replaceAtHead(ctx context.Context, key string, data []byte, expect pluginapi.Revision, head *driver.CoreSnapshotExpectation) (pluginapi.Revision, error) {
+func (d *durableAccess) replaceAtHead(ctx context.Context, key string, data []byte, expect pluginapi.Revision, head *driver.CoreSnapshotExpectation, proposed any) (pluginapi.Revision, error) {
 	if err := d.sourceKey(key); err != nil {
 		return "", err
 	}
@@ -391,6 +387,23 @@ func (d *durableAccess) replaceAtHead(ctx context.Context, key string, data []by
 	payload, err := json.Marshal(namespace)
 	if err != nil {
 		return "", err
+	}
+	m := driver.CheckpointMutation{Key: d.key, Expected: checkpoint.Generation, Payload: payload}
+	observed, err := d.bindWorkflowFields(ctx, proposed, checkpoint, &m)
+	if err != nil {
+		return "", err
+	}
+	if observed != nil {
+		if head != nil && *head != *observed {
+			return "", driver.ErrCheckpointConflict
+		}
+		if head == nil && m.AllocationMarker.Revision.IsZero() {
+			if err := d.publishLegacyWorkflow(ctx, m, *observed); err != nil {
+				return "", err
+			}
+			return pluginapi.Natural64(current.Revision), nil
+		}
+		head = observed
 	}
 	if head == nil {
 		_, err = d.store.SaveCheckpoint(ctx, d.lease, d.key, checkpoint.Generation, payload)
@@ -474,7 +487,9 @@ func (d *durableAccess) PrepareCheckpoint(ctx context.Context, key string, value
 	if err := d.sourceMeta(meta); err != nil {
 		return driver.CheckpointMutation{}, err
 	}
-	return driver.CheckpointMutation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Key: d.key, Expected: checkpoint.Generation, Payload: payload}, nil
+	m := driver.CheckpointMutation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Key: d.key, Expected: checkpoint.Generation, Payload: payload}
+	_, err = d.bindWorkflowFields(ctx, value, checkpoint, &m)
+	return m, err
 }
 
 func (d *durableAccess) encodeCheckpointValue(key string, value any, expected uint64, namespace durableNamespace) ([]byte, error) {

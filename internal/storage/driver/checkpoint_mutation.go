@@ -74,8 +74,8 @@ type CheckpointMutation struct {
 	// AllocationMarker fences the authenticated migration revision or its absence.
 	// A concurrent write to any other record can advance the graph independently.
 	AllocationMarker *RecordRevisionExpectation
-	// AllocationOntology fences the protected source used to admit the exact
-	// checklist types. It is set only for marked issuance.
+	// AllocationOntology fences the protected source whose declarations admit
+	// marked workflow issuance and field changes.
 	AllocationOntology *RecordRevisionExpectation
 	ProviderIDs        []string
 	StoreID            StoreID

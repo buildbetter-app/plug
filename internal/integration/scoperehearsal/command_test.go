@@ -3792,3 +3792,151 @@ func TestTxApplyPendingScopedCreateRechecksMembershipAndGrantOnReload(t *testing
 		})
 	}
 }
+
+// Interleave a real protected publication immediately before the provider's
+// transaction or checkpoint CAS. All storage operations still use SQLite.
+type workflowPublicationBarrier struct {
+	driver.Store
+	driver.WorkflowCheckpointStore
+	publish func()
+}
+
+func (b *workflowPublicationBarrier) interleave() {
+	if publish := b.publish; publish != nil {
+		b.publish = nil
+		publish()
+	}
+}
+func (b *workflowPublicationBarrier) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	b.interleave()
+	return b.Store.Write(ctx, lease)
+}
+func (b *workflowPublicationBarrier) SaveCheckpointAtHead(ctx context.Context, lease driver.ActiveLease, key string, expected uint64, data []byte, head driver.CoreSnapshotExpectation) (driver.Checkpoint, error) {
+	b.interleave()
+	return b.WorkflowCheckpointStore.SaveCheckpointAtHead(ctx, lease, key, expected, data, head)
+}
+
+func TestProviderFieldOwnershipFollowsCommittedOntologyAcrossPublication(t *testing.T) {
+	for _, path := range []string{"invoke", "replacement"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			db, _, _ := migratedShadow(t, 1, func(s *ontology.Source) {
+				s.Base.Types["device"] = ontology.Type{Name: "Device", Workflow: "issue", Fields: map[string]ontology.Field{"code": {Type: "string"}}}
+				s.Plugins = ontology.PluginCatalog{"inventory": true}
+			})
+			store := openSQLite(t, db)
+			defer store.Close()
+			lease, err := store.Lease(ctx, "provider-contract", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			cp, err := driver.RequireWorkflowCheckpointStore(store, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			barrier := &workflowPublicationBarrier{Store: store, WorkflowCheckpointStore: cp}
+			state, err := pluginhost.NewWorkflowRuntimeState(barrier, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider, err := workflow.New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, err := store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider.WithIdentity(workflow.Alias, "default", meta.Incarnation)
+			// Keep the service's original ontology after a successful protected apply.
+			svc := service.New(store, lease, pipeline.New(store, lease), service.WithOntology(identityOntology(t, store)), service.WithWorkflow(provider))
+			by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+			write := func(key int) model.WriteMeta {
+				return model.WriteMeta{Project: "Current", IdempotencyKey: fmt.Sprintf("%032x", key)}
+			}
+			invoke := func(typ string, fields map[string]any, key int) (workflow.InvokeResult, error) {
+				return svc.WorkflowInvoke(ctx, by, workflow.InvokeRequest{Template: "workflow-fields", Mode: "ephemeral", Project: "Current",
+					Checklist: []workflow.ChecklistItem{{Label: "part", Title: "Part", Type: typ, Fields: fields}}}, write(key))
+			}
+			initial, err := invoke("device", map[string]any{"code": "EXISTING"}, 1)
+			if err != nil || len(initial.Items) != 1 {
+				t.Fatalf("initial item: %+v, %v", initial, err)
+			}
+			ref := model.Ref{ID: initial.Items[0].ID}
+			update := func(fields map[string]any, key int) error {
+				_, err := svc.Update(ctx, by, service.UpdateRequest{ID: ref, Fields: fields}, write(key))
+				return err
+			}
+			admission := func(context.Context) (*workflow.ScopeSourceAdmission, error) { return nil, nil }
+			build := ontologyops.NewCoverageBuilder(store, admission)
+			editor, err := ontologyops.New(store, lease, ontologyops.Config{Source: service.StaticOntologySource(model.Ref{ID: "ontology/test"}),
+				ScopeAdmission: admission, ValidatingPre: ontologyops.NoValidatingPre(), Coverage: build,
+				ProtectedApplier: pipeline.New(store, lease, pipeline.WithProtectedCoverage(build)),
+				AuthorizeRead:    func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc := ontology.Document{Types: map[string]ontology.Type{"device": {Name: "Device", Workflow: "issue", Fields: map[string]ontology.Field{
+				"code": {Type: "string", Owner: "inventory"},
+			}}}}
+			plan, err := editor.Plan(ctx, by, ontologyops.PlanRequest{Project: "Current", Document: testJSON(t, doc)})
+			if err != nil || !plan.Changes.Ready {
+				t.Fatalf("plan: %+v %v", plan, err)
+			}
+			barrier.publish = func() {
+				if _, err := editor.Apply(ctx, by, ontologyops.ApplyRequest{PlanDigest: plan.PlanDigest}, write(10)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			attempt := func() error {
+				switch path {
+				case "invoke":
+					_, err := invoke("device", map[string]any{"code": "NEW"}, 2)
+					return err
+				default:
+					return update(map[string]any{"fields": map[string]any{"code": "NEW"}}, 2)
+				}
+			}
+			expect := func(err error, want model.ErrorCode) {
+				t.Helper()
+				var typed *model.Error
+				if !errors.As(err, &typed) || typed.Data.Code != want {
+					t.Fatalf("expected %s, got %v", want, err)
+				}
+			}
+			expect(attempt(), "write_conflict")
+			if barrier.publish != nil {
+				t.Fatal("provider did not reach the publication boundary")
+			}
+			expect(attempt(), model.CodeUnsupported)
+			expect(update(map[string]any{"fields": map[string]any{}}, 3), model.CodeUnsupported)
+			expect(update(map[string]any{"fields": nil}, 4), model.CodeUnsupported)
+			expect(update(map[string]any{"type": "other"}, 5), model.CodeUnsupported)
+			// tx.apply stages the provider patch before handing its checkpoint
+			// to the graph writer. Its private field checks must survive staging.
+			batch := model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref, Fields: map[string]any{"fields": map[string]any{"code": "STAGED"}}}}}}
+			_, err = svc.Apply(ctx, by, batch, write(9))
+			expect(err, model.CodeUnsupported)
+			if err := update(map[string]any{"fields": map[string]any{"code": "EXISTING", "description": "retained"}}, 7); err != nil {
+				t.Fatal(err)
+			}
+			if err := update(map[string]any{"title": "Renamed"}, 8); err != nil {
+				t.Fatal(err)
+			}
+			got, err := svc.Get(ctx, by, service.GetRequest{ID: ref, Project: "Current"})
+			if err != nil || got.Bead.Type != "device" || got.Bead.Fields["code"] != "EXISTING" || got.Bead.Fields["description"] != "retained" || got.Bead.Fields["title"] != "Renamed" {
+				t.Fatalf("retained provider fields: %+v %v", got, err)
+			}
+			if path == "invoke" {
+				_, err = invoke("device", map[string]any{"description": "allowed"}, 2)
+			} else {
+				err = update(map[string]any{"title": "Valid retry"}, 2)
+			}
+			if err != nil {
+				t.Fatal("refusal spent the idempotency key", err)
+			}
+		})
+	}
+}
