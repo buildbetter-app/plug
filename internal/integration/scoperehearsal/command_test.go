@@ -227,6 +227,60 @@ func TestShadowCommandPreservesOriginalAndReopensCertifiedMigration(t *testing.T
 	}
 }
 
+func TestMigrationCreatesUsableHierarchyRoots(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "migrated-hierarchy", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	before := model.Natural64(proof.Commitment.Revision - 1)
+	prior, err := service.ReadAsOf(ctx, store, &service.AsOf{Revision: before})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prior.Close()
+	parent := model.RefByID("scope-now", "0")
+	prefix, err := pipeline.AncestorPrefix(parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := prior.DerivedRows(ctx, driver.DerivedAncestorClosure, prefix)
+	if err != nil || len(previous) != 0 {
+		t.Fatalf("root closure before migration: %+v, %v", previous, err)
+	}
+	runtime := identityOntology(t, store)
+	writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
+	child := model.RefByID("task-1", "0")
+	op := model.Op{Kind: model.OpReparent, Reparent: &model.ReparentOp{Target: child, Parent: &parent}}
+	_, err = writer.Apply(ctx, model.PrincipalRef{Kind: "user", ID: "fixture"}, model.ChangeSet{Ops: []model.Op{op}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("31", 16)})
+	if err != nil {
+		t.Fatalf("reparent under a new migration root: %v", err)
+	}
+	current, err := service.ReadAsOf(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	childPrefix, err := pipeline.AncestorPrefix(child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := current.DerivedRows(ctx, driver.DerivedAncestorClosure, childPrefix)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("child closure after reparent: %+v, %v", rows, err)
+	}
+	for _, row := range rows {
+		id, ancestor, depth, err := pipeline.DecodeAncestorRow(row)
+		if err != nil || id != child.ID || !(ancestor == parent.ID && depth == 1 || ancestor == child.ID && depth == 0) {
+			t.Fatalf("unexpected child ancestor row: %+v, %v", row, err)
+		}
+	}
+}
+
 func TestPublicPlanApplyOnMigratedScopeMember(t *testing.T) {
 	ctx := context.Background()
 	path, _, base := migratedShadow(t, 1)

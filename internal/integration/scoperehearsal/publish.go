@@ -102,6 +102,27 @@ func commitShadow(ctx context.Context, store driver.Store, job prepared) error {
 		}
 		return err
 	}
+	// The plan creates every mapping target as an ordinary hierarchy root.
+	// Source indexes and the scope closure do not publish its ancestor self row.
+	var rootRows []driver.DerivedRow
+	for _, binding := range job.plan.Mapping {
+		id := binding.Target.ID
+		self, err := pipeline.AncestorRow(id, id, 0)
+		if err != nil {
+			return err
+		}
+		if err := add(driver.LockKey{Kind: driver.LockDerived, Derived: &driver.DerivedRowKey{Table: driver.DerivedAncestorClosure, Key: self.Key}}); err != nil {
+			return err
+		}
+		sentinel, err := driver.NewClosureSentinel(id)
+		if err != nil {
+			return err
+		}
+		if err := add(driver.LockKey{Kind: driver.LockSentinel, Sentinel: sentinel}); err != nil {
+			return err
+		}
+		rootRows = append(rootRows, self)
+	}
 	for _, fact := range job.identities {
 		if err := add(driver.NameRegistryLock(fact.Spelling)); err != nil {
 			return err
@@ -186,6 +207,14 @@ func commitShadow(ctx context.Context, store driver.Store, job prepared) error {
 		}
 		header.Changes = append(header.Changes, model.ChangeRecord{Ref: ref, Op: op, FromRevision: model.Natural64(change.FromRevision), ChangedPaths: []string{"*"}})
 	}
+	for _, binding := range job.plan.Mapping {
+		if err := checkRootClosure(ctx, tx, binding.Target.ID, false); err != nil {
+			return err
+		}
+	}
+	if err := tx.PutDerived(ctx, driver.DerivedAncestorClosure, nil, rootRows); err != nil {
+		return err
+	}
 	if err := job.publication.Stage(ctx, tx); err != nil {
 		return fmt.Errorf("stage certified indexes: %w", err)
 	}
@@ -264,6 +293,9 @@ func verifyShadow(ctx context.Context, store driver.Store, job prepared) error {
 	}
 	bindings := map[string]scopemigration.NodeRef{}
 	for _, mapping := range plan.Mapping {
+		if err := checkRootClosure(ctx, current, mapping.Target.ID, true); err != nil {
+			return err
+		}
 		bindings[mapping.SourceName] = mapping.Target
 	}
 	for _, v := range origin.input.Versions {
@@ -317,4 +349,28 @@ func verifyShadow(ctx context.Context, store driver.Store, job prepared) error {
 	}
 	_, _, err = scopemigration.ReadPinnedOverlayBindings(ctx, store, current, job.target, provider)
 	return err
+}
+
+func checkRootClosure(ctx context.Context, r driver.Reader, id string, published bool) error {
+	prefix, err := pipeline.AncestorPrefix(id)
+	if err != nil {
+		return err
+	}
+	rows, err := r.DerivedRows(ctx, driver.DerivedAncestorClosure, prefix)
+	if err != nil {
+		return err
+	}
+	if !published {
+		if len(rows) != 0 {
+			return fmt.Errorf("new root %q already has ancestor rows", id)
+		}
+		return nil
+	}
+	if len(rows) == 1 {
+		descendant, ancestor, depth, err := pipeline.DecodeAncestorRow(rows[0])
+		if err == nil && descendant == id && ancestor == id && depth == 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("reopened root %q has invalid ancestor rows", id)
 }
