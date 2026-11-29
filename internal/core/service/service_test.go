@@ -460,6 +460,25 @@ func checkStoredLink(t *testing.T, edge string, valid bool) {
 	}
 }
 
+func TestDurableReadAndRestoreRejectShadowedLinkEndpointAndMetadata(t *testing.T) {
+	for name, edge := range map[string]string{
+		"endpoint ID":         `{"kind":"related","to":{"id":"discarded","id":"b"},"properties":{"rank":1}}`,
+		"endpoint branch":     `{"kind":"related","to":{"id":"b","branch":2,"br\u0061nch":0},"properties":{"rank":1}}`,
+		"predicate":           `{"kind":"waits-for","to":{"id":"b"},"properties":{"rank":1},"metadata":{"gate":"all-children","g\u0061te":"any-children"}}`,
+		"also blocks":         `{"kind":"waits-for","to":{"id":"b"},"properties":{"rank":1},"metadata":{"also_blocks":true,"also_blocks":false}}`,
+		"extension container": `{"kind":"related","to":{"id":"b"},"properties":{"rank":1},"metadata":{"nativeExtensions":{"beads.thread_id":"1"},"nativeExtensions":{"beads.thread_id":"2"}}}`,
+		"extension token":     `{"kind":"related","to":{"id":"b"},"properties":{"rank":1},"metadata":{"nativeExtensions":{"beads.thread_id":"1","beads.thread_\u0069d":"2"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) { checkStoredLink(t, edge, false) })
+	}
+	t.Run("property-free legacy", func(t *testing.T) {
+		checkStoredLink(t, `{"kind":"related","to":{"id":"b"}}`, true)
+	})
+	t.Run("opaque extension value", func(t *testing.T) {
+		checkStoredLink(t, `{"kind":"related","to":{"id":"b"},"metadata":{"nativeExtensions":{"beads.thread_id":"{\"rank\":1,\"rank\":2}"}}}`, true)
+	})
+}
+
 func TestDurableReadAndRestoreRequireResolvedLinkIdentity(t *testing.T) {
 	for name, edge := range map[string]string{
 		"missing kind":       `{"to":{"id":"b"}}`,

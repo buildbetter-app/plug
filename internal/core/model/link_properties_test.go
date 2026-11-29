@@ -143,6 +143,20 @@ func TestLinkOperationRejectsAmbiguousPropertyContainers(t *testing.T) {
 	}
 }
 
+func TestLinkOperationRejectsShadowedReferenceArms(t *testing.T) {
+	for _, raw := range []string{
+		`{"kind":"link","from":{"key":"x","k\u0065y":"y"},"to":{"key":"z"},"linkKind":"related","properties":{"rank":1}}`,
+		`{"kind":"link","from":{"id":"x","id":"y"},"to":{"key":"z"},"linkKind":"related"}`,
+		`{"kind":"unlink","from":{"id":"a"},"to":{"id":"b","branch":1,"branch":0},"linkKind":"related"}`,
+	} {
+		for _, dst := range []any{new(LinkOp), new(Op)} {
+			if err := json.Unmarshal([]byte(raw), dst); err == nil {
+				t.Fatalf("%T accepted %s", dst, raw)
+			}
+		}
+	}
+}
+
 func TestLinkOperationRequiresTypedIdentityMembers(t *testing.T) {
 	for _, field := range []string{"kind", "linkKind", "from", "to"} {
 		for _, value := range []string{"missing", "null", "123"} {

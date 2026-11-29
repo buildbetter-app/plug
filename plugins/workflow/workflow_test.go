@@ -1525,6 +1525,18 @@ func checkWorkflowCheckpointLink(t *testing.T, direction, edge string, valid boo
 	}
 }
 
+func TestWorkflowCheckpointRejectsShadowedLinkEndpointAndMetadata(t *testing.T) {
+	for _, direction := range []string{"links", "inbound"} {
+		for name, edge := range map[string]string{
+			"target":       `{"from":"a","to":{"id":"discarded","\u0069d":"b"},"kind":"related","properties":{"rank":1}}`,
+			"metadata":     `{"from":"a","to":{"id":"b"},"kind":"waits-for","properties":{"rank":1},"metadata":{"gate":"all-children","gate":"any-children"}}`,
+			"native token": `{"from":"a","to":{"id":"b"},"kind":"related","properties":{"rank":1},"metadata":{"nativeExtensions":{"beads.thread_id":"1","beads.thread_id":"2"}}}`,
+		} {
+			t.Run(direction+"/"+name, func(t *testing.T) { checkWorkflowCheckpointLink(t, direction, edge, false) })
+		}
+	}
+}
+
 func TestWorkflowCheckpointRequiresResolvedLinkIdentity(t *testing.T) {
 	for _, direction := range []string{"links", "inbound"} {
 		for name, edge := range map[string]string{

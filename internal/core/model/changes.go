@@ -442,6 +442,32 @@ type LinkOp struct {
 	Metadata   *LinkMetadata  `json:"metadata,omitempty"`
 }
 
+// ValidateStoredRelationMember rejects repeated names in the structured parts
+// of one edge. The ordinary typed decoder handles missing members, nulls and
+// reference semantics. Native extension values remain opaque token strings.
+func ValidateStoredRelationMember(name string, raw []byte) error {
+	switch name {
+	case "from", "to", "parent", "metadata", "parentMetadata", "nativeExtensions":
+	default:
+		return nil
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	seen := make(map[string]bool)
+	return VisitJSONObject(raw, func(member string, value []byte) error {
+		if seen[member] {
+			return fmt.Errorf("duplicate link %s member %q", name, member)
+		}
+		seen[member] = true
+		if (name == "metadata" || name == "parentMetadata") && member == "nativeExtensions" {
+			return ValidateStoredRelationMember(member, value)
+		}
+		return nil
+	})
+}
+
 // DecodeLinkMembers reads an edge object in one pass, preserving member
 // presence before encoding/json can overwrite a duplicate or fold its case.
 // The caller supplies a fresh table of exact JSON names and destinations.
@@ -465,8 +491,19 @@ func DecodeLinkMembers(data []byte, members map[string]any) error {
 			return fmt.Errorf("unknown or repeated link member %q", key)
 		}
 		delete(members, name)
+		afterKey := dec.InputOffset()
 		if err := dec.Decode(dst); err != nil {
 			return err
+		}
+		switch dst.(type) {
+		case *Ref, **LinkMetadata:
+			// The bytes consumed since the key contain its colon and value.
+			// Inspect that original span before the caller publishes the
+			// decoded link. A RawMessage projection validates what it uses.
+			raw := bytes.TrimLeft(data[afterKey:dec.InputOffset()], " \t\r\n:")
+			if err := ValidateStoredRelationMember(name, raw); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := dec.Token(); err != nil {
