@@ -157,7 +157,11 @@ func TestNodeHTTPSResolutionHidesDeniedTombstoneAndPinsHistory(t *testing.T) {
 			if in.Params.AsOf != nil && in.Params.AsOf.Revision == 7 || in.Params.Value == "active" {
 				_, _ = w.Write([]byte(`{"result":{"id":"node-1"}}`))
 			} else if r.Header.Get("Authorization") == "Bearer reader" && in.Params.Value == "old" {
-				_, _ = w.Write([]byte(`{"error":{"data":{"code":"slug_retired","details":{"id":"node-1"}}}}`))
+				_, _ = w.Write([]byte(`{"error":{"data":{"code":"slug_retired","details":{"id":"node-1","canonicalURI":"plug://plug.example.com/node-1"}}}}`))
+			} else if r.Header.Get("Authorization") == "Bearer reader" && in.Params.Value == "old-name" {
+				_, _ = w.Write([]byte(`{"error":{"data":{"code":"slug_retired","details":{"id":"legacy/7","canonicalURI":"plug://plug.example.com/current-name"}}}}`))
+			} else if r.Header.Get("Authorization") == "Bearer reader" && in.Params.Value == "cleared-name" {
+				_, _ = w.Write([]byte(`{"error":{"data":{"code":"slug_retired","details":{"id":"legacy/7"}}}}`))
 			} else {
 				_, _ = w.Write([]byte(`{"error":{"data":{"code":"not_found"}}}`))
 			}
@@ -177,6 +181,8 @@ func TestNodeHTTPSResolutionHidesDeniedTombstoneAndPinsHistory(t *testing.T) {
 		{"old", "", 401, 1, ""}, {"old", "denied", 404, 1, ""}, {"missing", "reader", 404, 1, ""},
 		{"old", "reader", 410, 1, ledger + "/node-1"}, {"active", "reader", 200, 2, ledger + "/node-1"},
 		{"old?rev=7", "reader", 200, 2, ledger + "/node-1?rev=7"},
+		{"old-name", "reader", 410, 1, ledger + "/current-name"}, {"old-name", "denied", 404, 1, ""},
+		{"cleared-name", "reader", 410, 1, ""}, {"cleared-name", "denied", 404, 1, ""},
 	} {
 		calls = nil
 		r := httptest.NewRequest("GET", ledger+"/"+tc.path, nil)
@@ -194,6 +200,18 @@ func TestNodeHTTPSResolutionHidesDeniedTombstoneAndPinsHistory(t *testing.T) {
 		}
 		if w.Header().Get("Link") != wantLink || wantLink == "" && strings.Contains(w.Body.String(), "node-1") {
 			t.Fatalf("%s canonical disclosure %v %q", tc.path, w.Header(), w.Body.String())
+		}
+		if tc.status == http.StatusGone {
+			var tombstone map[string]string
+			if json.Unmarshal(w.Body.Bytes(), &tombstone) != nil || tombstone["code"] != "slug_retired" || tombstone["canonical"] != tc.canonical {
+				t.Fatalf("%s: malformed tombstone %s", tc.path, w.Body.String())
+			}
+			if _, present := tombstone["canonical"]; present != (tc.canonical != "") {
+				t.Fatalf("%s: unexpected destination %s", tc.path, w.Body.String())
+			}
+		}
+		if tc.status == http.StatusNotFound && w.Body.String() != "Not Found\n" {
+			t.Fatalf("%s: denied lookup disclosed tombstone %s", tc.path, w.Body.String())
 		}
 		if strings.Contains(tc.path, "rev=") && !strings.Contains(w.Body.String(), `"Revision":7`) {
 			t.Fatalf("pin dropped in content read: %s", w.Body.String())

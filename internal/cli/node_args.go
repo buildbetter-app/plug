@@ -196,9 +196,11 @@ func (s *Session) nodeRefError(err error) error {
 	if errors.As(err, &refusal) && refusal.Data.Code == "slug_retired" {
 		id, _ := refusal.Data.Details["id"].(string)
 		raw, _ := refusal.Data.Details["canonicalURI"].(string)
-		uri, parseErr := model.ParsePlugURI(raw)
-		if parseErr == nil && uri.Ref == id && uri.Revision == nil && (s.Authority == "" || uri.Authority == "" || uri.Authority == s.Authority) {
+		if uri, ok := model.RetiredNodeDestination(id, raw, s.Authority); ok {
 			return fmt.Errorf("%w (canonical node %s)", err, uri.String())
+		}
+		if raw == "" && id != "" {
+			return fmt.Errorf("%w (no current flat node URI)", err)
 		}
 	}
 	return err

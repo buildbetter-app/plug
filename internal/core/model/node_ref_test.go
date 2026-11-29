@@ -65,3 +65,23 @@ func TestNodeURIFlatRoundTripAndStrictParsing(t *testing.T) {
 		}
 	}
 }
+
+func TestRetiredNodeDestinationUsesOnlyLedgerAddresses(t *testing.T) {
+	const authority = "plug.example.com"
+	for _, tc := range []struct {
+		id, uri string
+		ok      bool
+	}{
+		{"node-1", "plug://plug.example.com/node-1", true},
+		{"legacy/7", "plug:///current-name", true},
+		{"node-1", "plug:///other-node", false},
+		{"legacy/7", "plug://other.example/current-name", false},
+		{"legacy/7", "plug:///current-name?rev=7", false},
+		{"legacy/7", "plug:///legacy%2F7", false},
+		{"legacy/7", "", false},
+	} {
+		if _, ok := RetiredNodeDestination(tc.id, tc.uri, authority); ok != tc.ok {
+			t.Errorf("destination %q for %q: accepted=%t", tc.uri, tc.id, ok)
+		}
+	}
+}

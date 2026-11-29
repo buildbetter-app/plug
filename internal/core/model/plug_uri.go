@@ -81,6 +81,19 @@ func ParsePlugURI(raw string) (PlugURI, error) {
 	return ParseNodeURI(raw)
 }
 
+// RetiredNodeDestination validates the authorized destination supplied by the
+// ledger. A current slug can replace the ID only when the ID has no flat URI.
+func RetiredNodeDestination(id, raw, authority string) (PlugURI, bool) {
+	uri, err := ParsePlugURI(raw)
+	if id == "" || err != nil || uri.Revision != nil || (authority != "" && uri.Authority != "" && uri.Authority != authority) {
+		return PlugURI{}, false
+	}
+	if uri.Ref != id && ((PlugURI{Ref: id}).Validate() == nil || ValidateSlug(uri.Ref) != nil) {
+		return PlugURI{}, false
+	}
+	return uri, true
+}
+
 // ParseNodeURI admits only the canonical flat spelling. Comparing the raw
 // input also rejects alternate escaping, fragments, userinfo and extra queries.
 func ParseNodeURI(raw string) (PlugURI, error) {

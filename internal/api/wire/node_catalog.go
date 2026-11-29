@@ -217,7 +217,7 @@ func (c *Catalog) addRetiredSlugError(components, schemas, text schemaObject) {
 	entry["code"], entry["message"] = d.JSONRPC, message
 	data := entry["data"].(schemaObject)
 	properties(data)["code"] = schemaObject{"const": code}
-	properties(data)["details"] = requiredObject(schemaObject{"id": text, "canonicalURI": text}, "id", "canonicalURI")
+	properties(data)["details"] = requiredObject(schemaObject{"id": text, "canonicalURI": text}, "id")
 	data["required"] = append(data["required"].([]any), "details")
 	errors["SlugRetired"] = entry
 	codes := schemas["ErrorCode"].(schemaObject)

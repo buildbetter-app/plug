@@ -186,22 +186,7 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 		if historical {
 			return model.Ref{}, missing
 		}
-		uri := model.PlugURI{Authority: s.nodeAuthority, Ref: ref.ID}
-		if err := uri.Validate(); err != nil {
-			// Imported provider IDs can contain '/'. The flat URI grammar
-			// forbids that separator even when it is percent-encoded.
-			if workflowRef(ref) {
-				if err := s.resolveProviderNode(ctx, by, current, ref, false); err != nil {
-					return model.Ref{}, err
-				}
-			}
-			var refusal *model.Error
-			if errors.As(err, &refusal) && refusal.Data.Code == model.CodeUnsupported {
-				return model.Ref{}, refusal
-			}
-			return model.Ref{}, failure(model.CodeUnsupported, "this node ID cannot be represented in a flat node URI")
-		}
-		return model.Ref{}, &model.Error{Data: model.ErrorData{Code: "slug_retired", Hint: "slug is retired", Details: map[string]any{"id": ref.ID, "canonicalURI": uri.String()}}}
+		return model.Ref{}, s.retiredSlug(ctx, by, current, names, ref)
 	}
 	records, err := content.Get(ctx, []model.Ref{ref})
 	if err != nil {
@@ -217,6 +202,45 @@ func (s *Service) lookupNode(ctx context.Context, by model.PrincipalRef, current
 		return model.Ref{}, missing
 	}
 	return ref, nil
+}
+
+// The caller has authorized disclosure of the immutable ID. Only the current
+// snapshot can supply a replacement spelling for a retired slug.
+func (s *Service) retiredSlug(ctx context.Context, by model.PrincipalRef, current driver.Reader, names driver.NameRegistryReader, ref model.Ref) error {
+	uri := model.PlugURI{Authority: s.nodeAuthority, Ref: ref.ID}
+	destination := uri.String()
+	if destination == "" {
+		owner, err := names.NameReservation(ctx, ref.ID)
+		if err != nil {
+			return mapped(err)
+		}
+		if owner.Kind != driver.NameID || owner.ID != ref.ID {
+			return failure("internal_error", "retired slug has no matching ID reservation")
+		}
+		if !owner.Native && workflowRef(ref) {
+			if err := s.resolveProviderNode(ctx, by, current, ref, false); err != nil {
+				return err
+			}
+		}
+		if owner.CurrentSlug != "" {
+			active, err := names.NameReservation(ctx, owner.CurrentSlug)
+			if err != nil {
+				return mapped(err)
+			}
+			if active.Kind != driver.NameSlug || active.ID != ref.ID || !active.Retired.IsZero() {
+				return failure("internal_error", "retired slug has no matching current slug reservation")
+			}
+			uri.Ref = owner.CurrentSlug
+			destination = uri.String()
+		}
+	}
+	data := model.ErrorData{Code: model.CodeSlugRetired, Hint: "slug is retired", Details: map[string]any{"id": ref.ID}}
+	if destination != "" {
+		data.Details["canonicalURI"] = destination
+	} else {
+		data.Hint = "slug is retired and the node has no current flat URI"
+	}
+	return &model.Error{Data: data}
 }
 
 func (s *Service) authorizeNodeReference(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {

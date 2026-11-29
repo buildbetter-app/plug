@@ -100,7 +100,7 @@ type nodeRPCEnvelope struct {
 	Error  *struct {
 		Data struct {
 			Code    string
-			Details struct{ ID string }
+			Details struct{ ID, CanonicalURI string }
 		}
 	}
 }
@@ -151,15 +151,18 @@ func (h nodeHTTP) read(w http.ResponseWriter, r *http.Request, u model.PlugURI) 
 	}
 	resolved, status := h.call(r, "node.resolve", args)
 	if resolved.Error != nil && resolved.Error.Data.Code == "slug_retired" && status == http.StatusOK {
-		id := resolved.Error.Data.Details.ID
-		u.Ref, u.Revision = id, nil
-		if canonical := u.HTTPS(); canonical != "" {
+		details := resolved.Error.Data.Details
+		body := map[string]string{"code": "slug_retired"}
+		if dest, ok := model.RetiredNodeDestination(details.ID, details.CanonicalURI, h.authority); ok {
+			dest.Authority = h.authority
+			canonical := dest.HTTPS()
 			w.Header().Set("Link", "<"+canonical+">; rel=\"canonical\"")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusGone)
-			_ = json.NewEncoder(w).Encode(map[string]string{"code": "slug_retired", "canonical": canonical})
-			return
+			body["canonical"] = canonical
 		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusGone)
+		_ = json.NewEncoder(w).Encode(body)
+		return
 	}
 	if !nodeRPCOK(w, resolved, status) {
 		return
@@ -214,8 +217,14 @@ form.addEventListener("submit",async event=>{
     const response=await fetch(location.href,{credentials:"omit",redirect:"error",cache:"no-store",headers:{"Accept":"application/vnd.plug.node+json","Plug-RPC":"1","Authorization":"Bearer "+bearer}});
     if(response.ok){output.textContent=JSON.stringify(await response.json(),null,2);return;}
     if(response.status===410 && response.headers.get("Content-Type")==="application/json"){
-      const value=await response.json(), url=new URL(value.canonical);
-      if(value.code==="slug_retired" && url.origin===location.origin){output.textContent="This slug has been retired.";canonical.href=url.href;canonical.hidden=false;return;}
+      const value=await response.json();
+      if(value.code==="slug_retired"){
+        output.textContent="This slug has been retired.";
+        if(!value.canonical){output.textContent+=" No current node URL is available.";return;}
+        const url=new URL(value.canonical);
+        if(url.origin===location.origin){canonical.href=url.href;canonical.hidden=false;}
+        return;
+      }
     }
     output.textContent="Node unavailable ("+response.status+").";
   }catch{output.textContent="Unable to read this node.";}

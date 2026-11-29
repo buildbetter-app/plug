@@ -185,10 +185,11 @@ records and slug tombstones.
 A slug may be changed by an authorized update. The former value becomes a
 non-reusable tombstone with its node ID and retirement revision. A historical
 read at a revision where that slug was live may resolve it. A current lookup
-returns a typed `slug_retired` result with the canonical ID URI, and HTTP URI
-adapters may represent that result as `410 Gone` or an explicit redirect. This
-preserves unambiguous references without making display names or old slugs
-grant authority.
+by an authorized reader returns `slug_retired` with the immutable ID. Its destination is the ID URI when the ID fits one flat
+segment, or the verified current slug URI when the ID contains a slash.
+Clearing the current slug or deleting a node with such an ID leaves an
+authorized tombstone without a destination. Denied readers receive the same
+response as for an unknown spelling.
 
 Every RPC and CLI command that accepts a node reference accepts either the
 canonical union `{ "id": "..." }` or `{ "slug": "..." }`, and rejects a
@@ -415,11 +416,13 @@ case chosen by its allocator policy. A reference is unambiguous because the stor
 rejects every ID equal to any current or historical slug and every slug equal
 to any current or historical ID. An optional `rev` is a non-negative decimal
 revision and selects the retained node image at that revision after the caller
-passes historical-read authorization. A URI resolved by slug can be rendered
-as the stable ID URI. A retired slug returns a typed `slug_retired` tombstone
-with its former node ID and canonical ID URI. HTTP adapters may expose that
-result as `410 Gone` with the canonical link or an explicit redirect. RPC
-adapters return the typed result and never silently change a grant.
+passes historical-read authorization. For a retired slug, RPC returns the
+authorized `slug_retired` tombstone with the former node ID and an optional
+`canonicalURI`. HTTPS returns `410 Gone` and provides a canonical link to
+the ID URI or, for a slash-bearing ID, its current slug URI. When that ID
+has no current slug, HTTPS returns the same tombstone status and omits the
+link. A caller-supplied URI containing an encoded slash still fails flat URI
+validation before any node lookup.
 
 Some retained provider IDs contain a slash, for example
 `workflow:item/<hex>`. Their exact scalar spelling resolves over RPC and the
