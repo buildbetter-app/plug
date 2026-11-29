@@ -353,3 +353,40 @@ func CheckCheckpointSources(s driver.CheckpointSources, got map[string]uint64, a
 	}
 	return nil
 }
+
+// ReceiptProgress is the storage-local result of verifying every receipt-only
+// checkpoint CAS after one installation. It cannot be moved to another root.
+type ReceiptProgress struct {
+	StoreID      driver.StoreID `json:"storeId"`
+	Incarnation  string         `json:"incarnation"`
+	Publication  string         `json:"publication"`
+	Installation model.Revision `json:"installation"`
+	Namespace    string         `json:"namespace"`
+	Base         uint64         `json:"base"`
+	Through      uint64         `json:"through"`
+}
+
+func (p *ReceiptProgress) Covers(cert driver.EdgePropertyCertificate) bool {
+	if p == nil {
+		return false
+	}
+	base, ok := cert.ProviderGenerations[p.Namespace]
+	return ok && p.Namespace == driver.SourcePlaneWorkflowNamespaceV1 && p.Through > base && p.Base == base &&
+		cert.PublicationDigest != "" && p.Publication == cert.PublicationDigest && p.StoreID == cert.StoreID &&
+		p.Incarnation == cert.Incarnation && p.Installation == cert.Generation
+}
+func AdvanceReceipt(cert driver.EdgePropertyCertificate, progress *ReceiptProgress, before, after driver.Checkpoint) *ReceiptProgress {
+	key := driver.SourcePlaneWorkflowNamespaceV1
+	base, ok := cert.ProviderGenerations[key]
+	if !ok || cert.Metadata == nil || cert.PublicationDigest == "" {
+		return nil
+	}
+	expected := base
+	if progress.Covers(cert) {
+		expected = progress.Through
+	}
+	if expected != before.Generation || !driver.WorkflowReceiptOnly(before, after) {
+		return nil
+	}
+	return &ReceiptProgress{StoreID: cert.StoreID, Incarnation: cert.Incarnation, Publication: cert.PublicationDigest, Installation: cert.Generation, Namespace: key, Base: base, Through: after.Generation}
+}

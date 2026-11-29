@@ -137,6 +137,15 @@ func (s *workflowCheckpointAdapter) ReadSourcePlaneSnapshot(ctx context.Context,
 	return newCheckedSourcePlaneSnapshot(r, checkpoints), nil
 }
 
+func (s *workflowCheckpointAdapter) ReadSourcePlaneSnapshotMetadata(ctx context.Context, view View, keys []string) (SourcePlaneSnapshot, error) {
+	if metadata, ok := s.Store.(SourcePlaneMetadataSnapshotStore); ok {
+		return metadata.ReadSourcePlaneSnapshotMetadata(ctx, view, keys)
+	}
+	// Older stores remain correct. They lose the payload-read optimization but
+	// retain the same pinned head and generation semantics.
+	return s.ReadSourcePlaneSnapshot(ctx, view, keys)
+}
+
 func newCheckedSourcePlaneSnapshot(r Reader, checkpoints map[string]Checkpoint) SourcePlaneSnapshot {
 	checked := &checkedSourcePlaneSnapshot{Reader: r, checkpoints: checkpoints}
 	// Optional reader capabilities belong to the pinned observation. Preserve
@@ -220,6 +229,19 @@ func (r *checkedSourcePlaneSnapshot) SourcePlaneCheckpoint(key string) (Checkpoi
 	cp.Payload = bytes.Clone(cp.Payload)
 	return cp, nil
 }
+
+func (r *checkedSourcePlaneSnapshot) SourcePlaneCheckpointGeneration(key string) (uint64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed {
+		return 0, ErrTxClosed
+	}
+	cp, ok := r.checkpoints[key]
+	if !ok {
+		return 0, ErrUnsupported
+	}
+	return cp.Generation, nil
+}
 func (r *checkedSourcePlaneSnapshot) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -248,7 +270,12 @@ func CurrentSourcePlaneSnapshot(ctx context.Context, store interface {
 	if meta.StoreID == "" || meta.Incarnation == "" {
 		return nil, ErrUnsupported
 	}
-	r, err := store.ReadSourcePlaneSnapshot(ctx, View{Incarnation: meta.Incarnation}, keys)
+	var r SourcePlaneSnapshot
+	if metadata, ok := store.(SourcePlaneMetadataSnapshotStore); ok {
+		r, err = metadata.ReadSourcePlaneSnapshotMetadata(ctx, View{Incarnation: meta.Incarnation}, keys)
+	} else {
+		r, err = store.ReadSourcePlaneSnapshot(ctx, View{Incarnation: meta.Incarnation}, keys)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -2499,6 +2499,7 @@ internal/storage/conformance/sourceactivation/edge_property.go
 internal/storage/conformance/sourceactivation/independent.go
 internal/storage/conformance/sourceactivation/name_registry.go
 internal/storage/conformance/sourceactivation/native.go
+internal/storage/conformance/sourceactivation/receipt_coverage.go
 internal/storage/conformance/sourceactivation/upgrade.go
 internal/storage/conformance/staged_reads.go
 internal/storage/depid/BUILD.bazel
@@ -2561,6 +2562,8 @@ internal/storage/driver/source_planes_snapshot.go
 internal/storage/driver/source_planes_snapshot_test.go
 internal/storage/driver/source_planes_test.go
 internal/storage/driver/source_planes_validate.go
+internal/storage/driver/workflow_receipt.go
+internal/storage/driver/workflow_receipt_test.go
 internal/storage/hierarchy-index-design.md
 internal/storage/historystream/BUILD.bazel
 internal/storage/historystream/context.go
@@ -2905,6 +2908,8 @@ plugins/workflow/BUILD.bazel
 plugins/workflow/atomic.go
 plugins/workflow/batch_operations.go
 plugins/workflow/blocked_graph.go
+plugins/workflow/close_cache.go
+plugins/workflow/close_cache_test.go
 plugins/workflow/cycle_snapshot.go
 plugins/workflow/listing.go
 plugins/workflow/manifest.json

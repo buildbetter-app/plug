@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"maps"
 	"strconv"
 
@@ -63,11 +64,17 @@ func (t *transaction) checkCheckpointGuards(ctx context.Context, c *sql.Conn) er
 		}
 	}
 	for key, generation := range t.checkpointGuards {
-		current, err := loadCheckpoint(ctx, c, key)
+		var raw string
+		err := c.QueryRowContext(ctx, "SELECT generation FROM checkpoints WHERE key=?", key).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			raw = "0"
+			err = nil
+		}
 		if err != nil {
 			return err
 		}
-		if current.Generation != generation {
+		current, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || current != generation {
 			return driver.ErrCheckpointConflict
 		}
 	}

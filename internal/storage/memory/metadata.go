@@ -67,11 +67,18 @@ func (s *Store) ReadSourcePlaneSnapshot(ctx context.Context, view driver.View, k
 	return s.readCheckpointSnapshot(ctx, view, keys, false)
 }
 
+func (s *Store) ReadSourcePlaneSnapshotMetadata(ctx context.Context, view driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
+	if view.Incarnation == "" && view.At == nil && view.Branch.IsZero() {
+		return driver.CurrentSourcePlaneSnapshot(ctx, s, keys)
+	}
+	return s.readCheckpointSnapshot(ctx, view, keys, false, true)
+}
+
 func (s *Store) ReadCheckpointInventory(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
 	return s.readCheckpointSnapshot(ctx, view, nil, true)
 }
 
-func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, keys []string, all bool) (*sourcePlaneSnapshot, error) {
+func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, keys []string, all bool, metadataOnly ...bool) (*sourcePlaneSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(keys) > driver.SourcePlaneMaxListEntries {
@@ -94,6 +101,7 @@ func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, ke
 		sort.Strings(keys)
 	}
 	checkpoints := make(map[string]driver.Checkpoint, len(keys))
+	metadata := len(metadataOnly) != 0 && metadataOnly[0]
 	totalBytes := 0
 	for i, key := range keys {
 		if err := driver.ValidateCheckpointKey(key); err != nil {
@@ -107,7 +115,11 @@ func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, ke
 		if all && totalBytes > driver.SourcePlaneMaxPlanBytes {
 			return nil, driver.ErrUnsupported
 		}
-		value.Payload = bytes.Clone(value.Payload)
+		if metadata {
+			value.Payload = nil
+		} else {
+			value.Payload = bytes.Clone(value.Payload)
+		}
 		checkpoints[key] = value
 	}
 	r, err := newReader(s.state, view, s.now)
@@ -152,6 +164,19 @@ func (r *sourcePlaneSnapshot) SourcePlaneCheckpoint(key string) (driver.Checkpoi
 	}
 	value.Payload = bytes.Clone(value.Payload)
 	return value, nil
+}
+
+func (r *sourcePlaneSnapshot) SourcePlaneCheckpointGeneration(key string) (uint64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.state == nil {
+		return 0, driver.ErrTxClosed
+	}
+	cp, ok := r.checkpoints[key]
+	if !ok {
+		return 0, driver.ErrUnsupported
+	}
+	return cp.Generation, nil
 }
 
 func (r *sourcePlaneSnapshot) Close() error {
@@ -217,7 +242,12 @@ func (s *Store) saveCheckpoint(ctx context.Context, lease driver.ActiveLease, ke
 	if err := s.checkLease(lease); err != nil {
 		return driver.Checkpoint{}, err
 	}
-	if err := s.withLeasePublication(lease, func() {
+	next := s.state
+	if driver.WorkflowReceiptCheckRequested(ctx, key) {
+		next = next.withWorkflowReceipt(current, value)
+	}
+	if err := s.withLeasePublicationContext(ctx, lease, func() {
+		s.state = next
 		s.checkpoints[key] = value
 	}); err != nil {
 		return driver.Checkpoint{}, err

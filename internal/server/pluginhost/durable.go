@@ -49,6 +49,9 @@ func (d *durableStateAccess) context(ctx context.Context, write bool) (context.C
 	// supplies context.WithoutCancel(callCtx). Caller cancellation may only
 	// narrow that lifetime; it can never replace or extend it.
 	operation, cancel := context.WithCancel(call.ctx)
+	if write && driver.WorkflowReceiptCheckRequested(ctx, i.durable.key) {
+		operation = driver.WithWorkflowReceiptCheck(operation)
+	}
 	stop := context.AfterFunc(ctx, cancel)
 	return operation, func() { stop(); cancel() }, nil
 }

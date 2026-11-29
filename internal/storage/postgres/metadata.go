@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 func checkpointKey(key string) ([]byte, error) {
@@ -104,15 +105,20 @@ func (s *Store) saveCheckpoint(ctx context.Context, lease driver.ActiveLease, ke
 	if _, err = s.checkLease(ctx, tx, lease, true); err != nil {
 		return zero, err
 	}
-	if head != nil {
+	var receiptMeta driver.Meta
+	verifyReceipt := driver.WorkflowReceiptCheckRequested(ctx, key)
+	if head != nil || verifyReceipt {
 		// Match ordinary Head -> checkpoint lock ordering. FOR SHARE pins the
 		// full graph through publication, including absent/predicate child reads.
 		meta, err := readMeta(ctx, tx, " FOR SHARE")
 		if err != nil {
 			return zero, err
 		}
-		if err := head.Check(meta); err != nil {
-			return zero, err
+		receiptMeta = meta
+		if head != nil {
+			if err := head.Check(meta); err != nil {
+				return zero, err
+			}
 		}
 	}
 	if err = lockCheckpoint(ctx, tx, key); err != nil {
@@ -124,6 +130,11 @@ func (s *Store) saveCheckpoint(ctx context.Context, lease driver.ActiveLease, ke
 		}
 	}
 	data := append([]byte{}, payload...)
+	if verifyReceipt {
+		if err := sourceindex.Postgres.VerifyReceiptPublication(ctx, tx, receiptMeta, key, nil, driver.Checkpoint{Generation: expected + 1, Payload: data}); err != nil {
+			return zero, err
+		}
+	}
 	var generation string
 	if expected == 0 {
 		err = tx.QueryRowContext(ctx, `INSERT INTO plug_postgres.checkpoints VALUES ($1,1,$2) ON CONFLICT DO NOTHING RETURNING generation::text`, id, data).Scan(&generation)

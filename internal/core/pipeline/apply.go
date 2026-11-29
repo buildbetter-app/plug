@@ -704,7 +704,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, driver.ErrUnsupported
 		}
 		mutation := p.source.Mutation
-		if err := staged.StageCheckpoint(ctx, mutation.Key, mutation.Expected, mutation.Payload); err != nil {
+		if err := mutation.Stage(ctx, staged); err != nil {
 			if errors.Is(err, driver.ErrCheckpointConflict) {
 				return model.Commit{}, errStale
 			}
@@ -719,7 +719,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		if !ok {
 			return model.Commit{}, driver.ErrUnsupported
 		}
-		if err := staged.StageCheckpoint(ctx, mutation.Key, mutation.Expected, mutation.Payload); err != nil {
+		if err := mutation.Stage(ctx, staged); err != nil {
 			return model.Commit{}, err
 		}
 	}

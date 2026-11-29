@@ -70,6 +70,7 @@ type WorkflowItemAdmission interface{ Migrated() bool }
 // CheckpointMutation is prepared by a trusted host namespace adapter. It is
 // data only: plugins never receive the transaction that publishes it.
 type CheckpointMutation struct {
+	CheckWorkflowReceipts bool `json:"-"`
 	// AllocationMarker fences the authenticated migration revision or its absence.
 	// A concurrent write to any other record can advance the graph independently.
 	AllocationMarker *RecordRevisionExpectation
@@ -96,4 +97,23 @@ type CheckpointWriteTx interface {
 // A zero generation denotes an explicitly observed absence.
 type CheckpointInventoryGuardTx interface {
 	ExpectCheckpointInventory(context.Context, map[string]uint64) error
+}
+
+type workflowReceiptCheckKey struct{}
+
+// WithWorkflowReceiptCheck requests comparison of the complete checkpoint
+// transition at its physical CAS. The request alone never extends coverage.
+func WithWorkflowReceiptCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, workflowReceiptCheckKey{}, true)
+}
+func WorkflowReceiptCheckRequested(ctx context.Context, namespace string) bool {
+	return namespace == SourcePlaneWorkflowNamespaceV1 && ctx.Value(workflowReceiptCheckKey{}) == true
+}
+
+// Stage carries the owner request into the same checkpoint and graph publication.
+func (m CheckpointMutation) Stage(ctx context.Context, tx CheckpointWriteTx) error {
+	if m.CheckWorkflowReceipts {
+		ctx = WithWorkflowReceiptCheck(ctx)
+	}
+	return tx.StageCheckpoint(ctx, m.Key, m.Expected, m.Payload)
 }

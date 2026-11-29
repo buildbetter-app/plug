@@ -245,6 +245,10 @@ func (r *reader) propertyRoot(digest string) (*propertyRoot, error) {
 		return nil, driver.ErrUnsupported
 	}
 	owners := driver.CheckpointSources{Contributors: root.cert.ProviderGenerations, Metadata: root.cert.Metadata}
+	if r.state.receiptProgress.Covers(root.cert) {
+		owners.Contributors = maps.Clone(owners.Contributors)
+		owners.Contributors[driver.SourcePlaneWorkflowNamespaceV1] = r.state.receiptProgress.Through
+	}
 	if err := sourceindex.CheckCheckpointSources(owners, checkpointGenerations(r.propertyCheckpoints), false, func(key string, _ uint64) ([]byte, error) { return r.propertyCheckpoints[key].Payload, nil }); err != nil {
 		return nil, err
 	}
@@ -297,7 +301,11 @@ func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRel
 	}
 	c := root.cert
 	c.ObservedInventory = checkpointGenerations(r.propertyCheckpoints)
-	maps.Copy(c.ObservedInventory, c.ProviderGenerations)
+	for key := range c.ProviderGenerations {
+		if _, present := c.ObservedInventory[key]; !present {
+			c.ObservedInventory[key] = 0
+		}
+	}
 	c.Revision = model.Natural64(r.at)
 	c.ProviderGenerations = maps.Clone(c.ProviderGenerations)
 	c.Metadata = c.Metadata.Clone()
@@ -392,3 +400,19 @@ func (t *transaction) LookupEdgeProperty(ctx context.Context, q driver.EdgePrope
 var _ driver.EdgePropertyIndexReader = (*reader)(nil)
 var _ driver.EdgePropertyIndexReader = (*transaction)(nil)
 var _ driver.EdgePropertyIndexWriter = (*transaction)(nil)
+
+// A checkpoint-only save forks the small state header so existing readers
+// retain both the previous physical generation and its installation proof.
+func (s *state) withWorkflowReceipt(before, after driver.Checkpoint) *state {
+	if len(s.propertyRoots) == 0 {
+		return s
+	}
+	cert := s.propertyRoots[len(s.propertyRoots)-1].cert
+	progress := sourceindex.AdvanceReceipt(cert, s.receiptProgress, before, after)
+	if progress == nil || cert.Incarnation != s.meta.Incarnation {
+		return s
+	}
+	next := *s
+	next.receiptProgress = progress
+	return &next
+}

@@ -81,6 +81,13 @@ func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
 	check(openTest(t, dsn))
 }
 
+func TestScopeCoverageAcrossReceiptOnlyCheckpointCAS(t *testing.T) {
+	dsn := freshDSN(t)
+	s := openTest(t, dsn)
+	check := sourceactivation.ReceiptCoverage(t, s, testLease(t, s))
+	check(openTest(t, dsn))
+}
+
 func TestNodeNamesUniqueAcrossHistoryAndReopen(t *testing.T) {
 	dsn := freshDSN(t)
 	s := openTest(t, dsn)

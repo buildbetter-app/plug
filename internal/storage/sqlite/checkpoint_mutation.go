@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 	"math"
 	"sort"
 )
@@ -28,6 +29,9 @@ func (t *transaction) StageCheckpoint(ctx context.Context, key string, expected 
 	if prior, ok := t.checkpointWrites[key]; ok && (prior.Generation != expected+1 || !bytes.Equal(prior.Payload, payload)) {
 		return driver.ErrCheckpointConflict
 	}
+	if driver.WorkflowReceiptCheckRequested(ctx, key) {
+		t.checkWorkflowReceipts = true
+	}
 	t.checkpointWrites[key] = driver.Checkpoint{Generation: expected + 1, Payload: append([]byte(nil), payload...)}
 	return nil
 }
@@ -40,6 +44,15 @@ func (t *transaction) publishCheckpoints(ctx context.Context, c *sql.Conn) error
 	sort.Strings(keys)
 	for _, key := range keys {
 		value := t.checkpointWrites[key]
+		if t.checkWorkflowReceipts && key == driver.SourcePlaneWorkflowNamespaceV1 {
+			meta, err := readMeta(ctx, c)
+			if err != nil {
+				return err
+			}
+			if err := sourceindex.SQLite.VerifyReceiptPublication(ctx, c, meta, key, nil, value); err != nil {
+				return err
+			}
+		}
 		if _, err := c.ExecContext(ctx, `INSERT INTO checkpoints(key,generation,payload) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET generation=excluded.generation,payload=excluded.payload`, key, revKey(value.Generation), value.Payload); err != nil {
 			return err
 		}

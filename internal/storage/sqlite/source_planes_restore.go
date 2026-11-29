@@ -87,11 +87,18 @@ func (s *Store) ReadSourcePlaneSnapshot(ctx context.Context, view driver.View, k
 	return s.readCheckpointSnapshot(ctx, view, keys, false)
 }
 
+func (s *Store) ReadSourcePlaneSnapshotMetadata(ctx context.Context, view driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
+	if view.Incarnation == "" && view.At == nil && view.Branch.IsZero() {
+		return driver.CurrentSourcePlaneSnapshot(ctx, s, keys)
+	}
+	return s.readCheckpointSnapshot(ctx, view, keys, false, true)
+}
+
 func (s *Store) ReadCheckpointInventory(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
 	return s.readCheckpointSnapshot(ctx, view, nil, true)
 }
 
-func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, keys []string, all bool) (*sourcePlaneSnapshot, error) {
+func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, keys []string, all bool, metadataOnly ...bool) (*sourcePlaneSnapshot, error) {
 	if len(keys) > driver.SourcePlaneMaxListEntries {
 		return nil, driver.ErrUnsupported
 	}
@@ -112,7 +119,7 @@ func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, ke
 		}
 	}()
 	r.mu.Lock()
-	checkpoints, err := r.sourceCheckpoints(ctx, keys, all)
+	checkpoints, err := r.sourceCheckpoints(ctx, keys, all, metadataOnly...)
 	r.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -120,7 +127,7 @@ func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, ke
 	keep = true
 	return &sourcePlaneSnapshot{reader: r, checkpoints: checkpoints}, nil
 }
-func (r *reader) sourceCheckpoints(ctx context.Context, keys []string, all bool) (map[string]driver.Checkpoint, error) {
+func (r *reader) sourceCheckpoints(ctx context.Context, keys []string, all bool, metadataOnly ...bool) (map[string]driver.Checkpoint, error) {
 	if err := r.check(ctx); err != nil {
 		return nil, err
 	}
@@ -155,6 +162,7 @@ func (r *reader) sourceCheckpoints(ctx context.Context, keys []string, all bool)
 	}
 	checkpoints := make(map[string]driver.Checkpoint, len(keys))
 	var totalBytes uint64
+	metadata := len(metadataOnly) != 0 && metadataOnly[0]
 	bounded := driver.RetainedSourceRead(ctx)
 	for index, key := range keys {
 		workflow := bounded && key == driver.SourcePlaneWorkflowNamespaceV1
@@ -162,11 +170,11 @@ func (r *reader) sourceCheckpoints(ctx context.Context, keys []string, all bool)
 		if all && !workflow {
 			limit = driver.SourcePlaneMaxPlanBytes - totalBytes
 		}
-		cp, err := r.sourceCheckpoint(ctx, key, limit, uint64(index))
+		cp, err := r.sourceCheckpoint(ctx, key, limit, uint64(index), metadata)
 		if err != nil {
 			return nil, err
 		}
-		if all && !workflow {
+		if all && !workflow && !metadata {
 			totalBytes += uint64(len(cp.Payload))
 			if totalBytes > driver.SourcePlaneMaxPlanBytes {
 				return nil, driver.ErrUnsupported
@@ -176,7 +184,20 @@ func (r *reader) sourceCheckpoints(ctx context.Context, keys []string, all bool)
 	}
 	return checkpoints, nil
 }
-func (r *reader) sourceCheckpoint(ctx context.Context, key string, limit, index uint64) (driver.Checkpoint, error) {
+
+func (r *reader) sourceCheckpoint(ctx context.Context, key string, limit, index uint64, metadataOnly ...bool) (driver.Checkpoint, error) {
+	if len(metadataOnly) != 0 && metadataOnly[0] {
+		var generation string
+		err := r.tx.QueryRowContext(ctx, `SELECT generation FROM checkpoints WHERE key=?`, key).Scan(&generation)
+		if errors.Is(err, sql.ErrNoRows) {
+			return driver.Checkpoint{}, nil
+		}
+		if err != nil {
+			return driver.Checkpoint{}, err
+		}
+		n, err := strconv.ParseUint(generation, 10, 64)
+		return driver.Checkpoint{Generation: n}, err
+	}
 	if !driver.RetainedSourceRead(ctx) {
 		return loadCheckpoint(ctx, r.tx, key)
 	}
@@ -230,6 +251,19 @@ func (r *sourcePlaneSnapshot) SourcePlaneCheckpoint(key string) (driver.Checkpoi
 	}
 	cp.Payload = bytes.Clone(cp.Payload)
 	return cp, nil
+}
+
+func (r *sourcePlaneSnapshot) SourcePlaneCheckpointGeneration(key string) (uint64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, driver.ErrTxClosed
+	}
+	cp, ok := r.checkpoints[key]
+	if !ok {
+		return 0, driver.ErrUnsupported
+	}
+	return cp.Generation, nil
 }
 func (s *Store) WorkflowCheckpointLifetime() driver.CheckpointLifetime {
 	return driver.CheckpointLifetimeRestart
