@@ -72,7 +72,7 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 		snapshot: snapshot, facts: facts, expected: expected,
 		authorizationRevision: state.Revision, authorizationBound: true,
 	}
-	if c.store != nil {
+	if c.store != nil && model.ScopeFromContext(ctx) != nil {
 		r, ok := snapshot.(scopemigration.PolicySnapshot)
 		if !ok {
 			return nil, driver.ErrUnsupported

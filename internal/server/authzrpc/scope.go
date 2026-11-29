@@ -167,7 +167,7 @@ func (s *slice) AdmitResource(ctx context.Context, r authz.Resource) (bool, erro
 	return ok, err
 }
 
-func (s *slice) ScopeCaveatsEnabled() bool { return s.scopes != nil }
+func (s *slice) ScopeCaveatsEnabled() bool { return s.scopes != nil && s.selected != nil }
 
 func (s *slice) ScopeCaveat(ctx context.Context, r authz.Resource, key string) (model.Ref, bool, error) {
 	if s.scopes == nil {

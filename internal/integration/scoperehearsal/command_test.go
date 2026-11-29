@@ -1789,6 +1789,7 @@ func TestHistoricalWorkflowNamespaceAllowsNullClaimThenMemberRename(t *testing.T
 				if _, err := store.(driver.CheckpointStore).SaveCheckpoint(ctx, lease, ns, 0, raw); err != nil {
 					t.Fatal(err)
 				}
+				return 0, 0
 			})
 			pins := cutover.Commitment.Pins
 			if len(pins.Providers) != 1 || pins.Providers[0].Namespace != ns || pins.Providers[0].Generation != 1 || pins.Providers[0].CheckpointDigest != hashBytes(raw) {
@@ -1889,6 +1890,7 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 	path, cutover, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) {
 		seedNull(openWorkflowProvider(t, store, lease), legacyKey)
 		original = checkpoint(store)
+		return 0, 0
 	})
 	pins := cutover.Commitment.Pins.Providers
 	if len(pins) != 1 || pins[0].Namespace != driver.SourcePlaneWorkflowNamespaceV1 || original.Generation == 0 ||

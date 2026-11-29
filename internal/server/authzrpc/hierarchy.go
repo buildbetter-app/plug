@@ -340,7 +340,7 @@ func (s *hierarchySlice) images() hierarchyImages {
 // An unscoped request still needs the current governing scope of each endpoint.
 // A selected scope must contain each endpoint. No parent grant flows to a child.
 func (s *hierarchySlice) requireMember(ctx context.Context, resource authz.Resource) error {
-	if s.scopes == nil {
+	if s.scopes == nil || s.selected == nil {
 		return nil
 	}
 	_, found, err := s.targetBinding(ctx, resource)

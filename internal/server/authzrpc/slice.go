@@ -81,7 +81,7 @@ func (s *slice) CheckContext(_ context.Context, caller authz.Caller) (bool, erro
 }
 
 func (s *slice) HasGrant(ctx context.Context, subject authz.SubjectRef, scope authz.Scope, role string) (bool, error) {
-	if scope.Kind == authz.NodeScope || (s.scopes != nil && scope.Kind == authz.ProjectScope) {
+	if scope.Kind == authz.NodeScope || (s.scopes != nil && s.selected != nil && scope.Kind == authz.ProjectScope) {
 		if s.scopes == nil {
 			return false, nil
 		}
@@ -130,7 +130,7 @@ func (s *slice) TeamActive(_ context.Context, ref model.Ref) (bool, error) {
 }
 
 func (s *slice) ProjectActive(ctx context.Context, ref model.Ref) (bool, error) {
-	if s.scopes != nil {
+	if s.scopes != nil && s.selected != nil {
 		// targetProject can return this ref only after AdmitResource proves
 		// the active target or linked membership on this same snapshot.
 		return s.scopes.eligible(ctx, ref)
@@ -144,7 +144,7 @@ func (s *slice) ProjectActive(ctx context.Context, ref model.Ref) (bool, error) 
 }
 
 func (s *slice) projectByName(name string) (model.Ref, bool) {
-	if s == nil || name == "" || s.scopes != nil {
+	if s == nil || name == "" || s.scopes != nil && s.selected != nil {
 		return model.Ref{}, false
 	}
 	for _, project := range s.facts.Projects {
@@ -156,7 +156,7 @@ func (s *slice) projectByName(name string) (model.Ref, bool) {
 }
 
 func (s *slice) ProjectForBead(ctx context.Context, ref model.Ref) (authz.ProjectBinding, error) {
-	if s.scopes != nil {
+	if s.scopes != nil && s.selected != nil {
 		target, ok, err := s.targetBinding(ctx, authz.Resource{Kind: authz.Bead, Ref: ref})
 		return authz.ProjectBinding{Name: target.ID, Ref: model.Ref{ID: target.ID}, Found: ok}, err
 	}
