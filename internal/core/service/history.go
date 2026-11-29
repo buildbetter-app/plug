@@ -462,14 +462,20 @@ func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req His
 			return HistoryVersion{}, failure("internal_error", "persisted history patch does not match its version body")
 		}
 	}
-	if req.ProjectBead != nil && record.Kind == "bead" && !version.Deleted {
-		if err := req.ProjectBead(result.Body); err != nil {
-			return HistoryVersion{}, err
+	if req.ProjectBead != nil && record.Kind == "bead" {
+		if result.Body != nil {
+			if err := req.ProjectBead(result.Body); err != nil {
+				return HistoryVersion{}, err
+			}
 		}
 		if len(result.Patch) > 0 {
-			// Native forward versions replace the root. Emit that operation
-			// over the visible body so its value cannot reintroduce a link.
-			result.Patch = []map[string]any{{"op": "replace", "path": "", "value": result.Body}}
+			// Native forward versions replace the root. Bind the patch to
+			// the projected body. Tombstones and base versions have no patch.
+			op := result.Patch[0]
+			if result.Body == nil || result.Base || len(result.Patch) != 1 || len(op) != 3 || op["op"] != "replace" || op["path"] != "" {
+				return HistoryVersion{}, failure("internal_error", "invalid stored forward patch")
+			}
+			op["value"] = result.Body
 		}
 	}
 	if err := s.finishHistoryMemoryAccess(ctx, by, req.Ref, memoryAccess); err != nil {
