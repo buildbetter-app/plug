@@ -280,7 +280,7 @@ func (c *Capture) checkRecords(ctx context.Context, r driver.Reader, target map[
 		measured := source
 		if source.Kind == "bead" {
 			var doc pipeline.Document
-			if !decodeRow(row.Body, &doc) || doc.ValidateLinkIdentities() != nil || !c.checkBead(source, doc) {
+			if !decodeRow(row.Body, &doc) || model.ValidateBeadRelationMembers(row.Body) != nil || doc.ValidateLinkIdentities() != nil || !c.checkBead(source, doc) {
 				return nil, refused(TargetDiffers)
 			}
 			var fields dumpformat.Row

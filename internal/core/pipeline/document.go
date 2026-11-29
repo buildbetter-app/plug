@@ -182,6 +182,9 @@ func DecodeDocument(body []byte) (Document, error) {
 	if err := dec.Decode(&d); err != nil {
 		return d, err
 	}
+	if err := model.ValidateBeadRelationMembers(body); err != nil {
+		return d, failure("invalid_params", "invalid stored bead relation")
+	}
 	if d.ID == "" || d.Type == "" || d.Fields == nil {
 		return d, fmt.Errorf("invalid bead document")
 	}

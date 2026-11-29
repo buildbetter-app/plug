@@ -250,6 +250,9 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return pipeline.Document{}, fmt.Errorf("bead document has trailing data")
 	}
+	if err := model.ValidateBeadRelationMembers(raw); err != nil {
+		return pipeline.Document{}, fmt.Errorf("invalid stored bead relation")
+	}
 	parent, err := pipeline.HierarchyParent(doc)
 	if err != nil {
 		return pipeline.Document{}, errInvalidParent

@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 )
 
 // decodeStrict is the one JSON boundary used by every custom wire codec in
@@ -154,7 +155,7 @@ func VisitJSONObject(raw []byte, visit func(name string, value []byte) error) er
 	if len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' {
 		return fmt.Errorf("expected JSON object")
 	}
-	raw = bytes.TrimSpace(raw[1 : len(raw)-1])
+	raw = bytes.Trim(raw[1:len(raw)-1], space)
 	for len(raw) != 0 {
 		if raw[0] != '"' {
 			return fmt.Errorf("expected JSON member name")
@@ -163,8 +164,11 @@ func VisitJSONObject(raw []byte, visit func(name string, value []byte) error) er
 		if end < 0 {
 			return fmt.Errorf("unterminated JSON member name")
 		}
+		key := raw[1 : end-1]
 		var name string
-		if err := json.Unmarshal(raw[:end], &name); err != nil {
+		if bytes.IndexByte(key, '\\') < 0 && utf8.Valid(key) {
+			name = string(key)
+		} else if err := json.Unmarshal(raw[:end], &name); err != nil {
 			return err
 		}
 		raw = bytes.TrimLeft(raw[end:], space)

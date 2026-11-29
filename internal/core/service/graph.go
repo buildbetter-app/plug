@@ -37,6 +37,9 @@ func decodeDocument(raw []byte) (pipeline.Document, error) {
 	if err := dec.Decode(new(any)); err != io.EOF || doc.ID == "" || doc.Type == "" || doc.Fields == nil {
 		return doc, failure("invalid_params", "invalid bead document")
 	}
+	if err := model.ValidateBeadRelationMembers(raw); err != nil {
+		return doc, failure("invalid_params", "invalid stored bead relation")
+	}
 	for _, at := range []*time.Time{doc.CreatedAt, doc.StartedAt, doc.ClosedAt} {
 		if at != nil && at.IsZero() {
 			return doc, failure("invalid_params", "invalid stored lifecycle time")

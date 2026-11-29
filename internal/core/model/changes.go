@@ -468,6 +468,29 @@ func ValidateStoredRelationMember(name string, raw []byte) error {
 	})
 }
 
+// ValidateBeadRelationMembers inspects only the graph-owned members of a
+// stored bead. Other members can contain arbitrary user fields and metadata.
+func ValidateBeadRelationMembers(raw []byte) error {
+	names := [...]string{"links", "parent", "parentMetadata"}
+	var seen [len(names)]bool
+	return VisitJSONObject(raw, func(key string, value []byte) error {
+		for i, name := range names {
+			if !strings.EqualFold(key, name) {
+				continue
+			}
+			if key != name || seen[i] {
+				return fmt.Errorf("repeated or noncanonical bead member %q", name)
+			}
+			seen[i] = true
+			if name != "links" {
+				return ValidateStoredRelationMember(name, value)
+			}
+			break
+		}
+		return nil
+	})
+}
+
 // DecodeLinkMembers reads an edge object in one pass, preserving member
 // presence before encoding/json can overwrite a duplicate or fold its case.
 // The caller supplies a fresh table of exact JSON names and destinations.
