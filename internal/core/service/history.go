@@ -381,6 +381,58 @@ func (access *historyMemoryAccess) observeRecord(record *driver.Record, snapshot
 	return nil
 }
 
+// projectHistoryRelations edits only the parent and links on this response.
+// Opaque external endpoints are outside the local node namespace.
+func (access HistoryLinkAccess) projectHistoryRelations(body map[string]any) error {
+	project, _ := body["project"].(string)
+	canRead := func(value any) (bool, error) {
+		// Stored-image validation has checked that this is a branch-zero ID.
+		ref, _ := value.(map[string]any)
+		id, _ := ref["id"].(string)
+		if id == "" {
+			return false, failure("internal_error", "invalid stored relation endpoint")
+		}
+		return access(project, model.RefByID(id, model.Natural64(0)))
+	}
+	if parent := body["parent"]; parent != nil {
+		allowed, err := canRead(parent)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			body["parent"] = map[string]any{"exists": true}
+			delete(body, "parentMetadata")
+		}
+	}
+	links, _ := body["links"].([]any)
+	visible := links[:0]
+	for _, item := range links {
+		link, _ := item.(map[string]any)
+		if link["targetKind"] != string(model.LinkTargetExternal) {
+			allowed, err := canRead(link["to"])
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				if link["kind"] == "parent-child" {
+					body["parent"] = map[string]any{"exists": true}
+					delete(body, "parentMetadata")
+				}
+				continue
+			}
+		}
+		visible = append(visible, item)
+	}
+	if len(visible) != len(links) {
+		if len(visible) == 0 {
+			delete(body, "links")
+		} else {
+			body["links"] = visible
+		}
+	}
+	return nil
+}
+
 func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req HistoryVersionRequest) (HistoryVersion, error) {
 	if err := req.Ref.Validate(); err != nil {
 		return HistoryVersion{}, failure("invalid_params", "invalid history reference")
@@ -462,9 +514,14 @@ func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req His
 			return HistoryVersion{}, failure("internal_error", "persisted history patch does not match its version body")
 		}
 	}
-	if req.ProjectBead != nil && record.Kind == "bead" {
+	if req.LinkAccess == nil {
+		access, close := s.nodeRelationAccess(ctx, by)
+		defer close()
+		req.LinkAccess = access
+	}
+	if req.LinkAccess != nil && record.Kind == "bead" {
 		if result.Body != nil {
-			if err := req.ProjectBead(result.Body); err != nil {
+			if err := req.LinkAccess.projectHistoryRelations(result.Body); err != nil {
 				return HistoryVersion{}, err
 			}
 		}
@@ -575,7 +632,7 @@ func (s *Service) HistoryDiff(ctx context.Context, by model.PrincipalRef, req Hi
 		return HistoryDiff{}, failure("invalid_params", "invalid history revision")
 	}
 	if req.FromRevision.String() == req.ToRevision.String() {
-		if _, err := s.HistoryGet(ctx, by, HistoryVersionRequest{Ref: req.Ref, AsOf: AsOf{Revision: req.ToRevision}, ProjectBead: req.ProjectBead}); err != nil {
+		if _, err := s.HistoryGet(ctx, by, HistoryVersionRequest{Ref: req.Ref, AsOf: AsOf{Revision: req.ToRevision}, LinkAccess: req.LinkAccess}); err != nil {
 			return HistoryDiff{}, err
 		}
 		return HistoryDiff{Patch: []JSONPatchOperation{}, ChangedPaths: []string{}}, nil
@@ -587,11 +644,16 @@ func (s *Service) HistoryDiff(ctx context.Context, by model.PrincipalRef, req Hi
 	if err != nil {
 		return HistoryDiff{}, err
 	}
-	from, err := s.historyBody(ctx, by, req.Ref, AsOf{Revision: req.FromRevision}, &memoryAccess, req.ProjectBead)
+	if req.LinkAccess == nil {
+		access, close := s.nodeRelationAccess(ctx, by)
+		defer close()
+		req.LinkAccess = access
+	}
+	from, err := s.historyBody(ctx, by, req.Ref, AsOf{Revision: req.FromRevision}, &memoryAccess, req.LinkAccess)
 	if err != nil {
 		return HistoryDiff{}, err
 	}
-	to, err := s.historyBody(ctx, by, req.Ref, AsOf{Revision: req.ToRevision}, &memoryAccess, req.ProjectBead)
+	to, err := s.historyBody(ctx, by, req.Ref, AsOf{Revision: req.ToRevision}, &memoryAccess, req.LinkAccess)
 	if err != nil {
 		return HistoryDiff{}, err
 	}
@@ -616,7 +678,7 @@ func compareNatural(a, b model.Natural) int {
 	return value
 }
 
-func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref model.Ref, asOf AsOf, access *historyMemoryAccess, projectBead HistoryBeadProjection) (map[string]any, error) {
+func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref model.Ref, asOf AsOf, access *historyMemoryAccess, accessLink HistoryLinkAccess) (map[string]any, error) {
 	r, err := s.reader(ctx, by, &asOf)
 	if err != nil {
 		return nil, historyGone(err)
@@ -641,8 +703,8 @@ func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref mo
 	if err != nil {
 		return nil, failure("internal_error", "persisted history body is invalid")
 	}
-	if projectBead != nil && record.Kind == "bead" {
-		if err := projectBead(body); err != nil {
+	if accessLink != nil && record.Kind == "bead" {
+		if err := accessLink.projectHistoryRelations(body); err != nil {
 			return nil, err
 		}
 	}

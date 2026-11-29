@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
@@ -62,6 +63,35 @@ func (s *Service) OpenNodeReferenceLookup(ctx context.Context, by model.Principa
 		}
 		return s.lookupNode(ctx, by, current, content, ref.Value(), kind, at != nil)
 	}}, nil
+}
+
+// Directly bound RPC services use the marked request's current node policy
+// for linked records as well as the addressed record. Open one fresh lookup
+// only when a local endpoint actually needs a decision.
+func (s *Service) nodeRelationAccess(ctx context.Context, by model.PrincipalRef) (HistoryLinkAccess, func()) {
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); !marked || s.nodeReadAccess == nil {
+		return nil, func() {}
+	}
+	var lookup NodeReferenceLookup
+	return func(_ string, ref model.Ref) (bool, error) {
+			if lookup.Resolve == nil {
+				var err error
+				lookup, err = s.OpenNodeReferenceLookup(ctx, by, nil)
+				if err != nil {
+					return false, err
+				}
+			}
+			_, err := lookup.Resolve(model.NodeRefByID(ref.ID))
+			var refused *model.Error
+			if errors.As(err, &refused) && refused.Data.Code == "not_found" {
+				return false, nil
+			}
+			return err == nil, err
+		}, func() {
+			if lookup.Close != nil {
+				lookup.Close()
+			}
+		}
 }
 
 type nodeHistoricalPin struct{ requested, resolved AsOf }

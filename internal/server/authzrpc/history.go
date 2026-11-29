@@ -15,7 +15,7 @@ var _ service.HistoryReader = (*GuardedService)(nil)
 
 // guardedHistory uses current authority for the owner and every local link
 // in the historical image. The domain service owns memory lifetime checks.
-func guardedHistory[T any](ctx context.Context, s *GuardedService, by model.PrincipalRef, ref model.Ref, read func(service.HistoryReader, service.HistoryBeadProjection) (T, error)) (T, error) {
+func guardedHistory[T any](ctx context.Context, s *GuardedService, by model.PrincipalRef, ref model.Ref, read func(service.HistoryReader, service.HistoryLinkAccess) (T, error)) (T, error) {
 	var zero T
 	if err := ref.Validate(); err != nil {
 		return zero, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "invalid history reference"}}
@@ -53,8 +53,8 @@ func guardedHistory[T any](ctx context.Context, s *GuardedService, by model.Prin
 	if err != nil {
 		return zero, err
 	}
-	result, err := read(reader, func(body map[string]any) error {
-		return s.projectHistoryRelations(ctx, caller, authority, body)
+	result, err := read(reader, func(project string, ref model.Ref) (bool, error) {
+		return s.canReadRelationEndpoint(ctx, caller, authority, ref, project)
 	})
 	if err != nil {
 		return zero, err
@@ -65,68 +65,16 @@ func guardedHistory[T any](ctx context.Context, s *GuardedService, by model.Prin
 	return result, nil
 }
 
-// projectHistoryRelations edits only the parent and links on this response.
-// Opaque external endpoints are outside the local node namespace.
-func (s *GuardedService) projectHistoryRelations(ctx context.Context, caller authz.Caller, authority *slice, body map[string]any) error {
-	project, _ := body["project"].(string)
-	canRead := func(value any) (bool, error) {
-		// Stored-image validation has checked that this is a branch-zero ID.
-		ref, _ := value.(map[string]any)
-		id, _ := ref["id"].(string)
-		if id == "" {
-			return false, hierarchyUnavailable()
-		}
-		return s.canReadRelationEndpoint(ctx, caller, authority, model.RefByID(id, model.Natural64(0)), project)
-	}
-	if parent := body["parent"]; parent != nil {
-		allowed, err := canRead(parent)
-		if err != nil {
-			return err
-		}
-		if !allowed {
-			body["parent"] = map[string]any{"exists": true}
-			delete(body, "parentMetadata")
-		}
-	}
-	links, _ := body["links"].([]any)
-	visible := links[:0]
-	for _, item := range links {
-		link, _ := item.(map[string]any)
-		if link["targetKind"] != string(model.LinkTargetExternal) {
-			allowed, err := canRead(link["to"])
-			if err != nil {
-				return err
-			}
-			if !allowed {
-				if link["kind"] == "parent-child" {
-					body["parent"] = map[string]any{"exists": true}
-					delete(body, "parentMetadata")
-				}
-				continue
-			}
-		}
-		visible = append(visible, item)
-	}
-	if len(visible) != len(links) {
-		if len(visible) == 0 {
-			delete(body, "links")
-		} else {
-			body["links"] = visible
-		}
-	}
-	return nil
-}
-
 func (s *GuardedService) HistoryGet(ctx context.Context, by model.PrincipalRef, req service.HistoryVersionRequest) (service.HistoryVersion, error) {
-	return guardedHistory(ctx, s, by, req.Ref, func(reader service.HistoryReader, project service.HistoryBeadProjection) (service.HistoryVersion, error) {
-		req.ProjectBead = project
+	return guardedHistory(ctx, s, by, req.Ref, func(reader service.HistoryReader, canRead service.HistoryLinkAccess) (service.HistoryVersion, error) {
+		req.LinkAccess = canRead
 		return reader.HistoryGet(ctx, by, req)
 	})
 }
 
 func (s *GuardedService) HistoryDiff(ctx context.Context, by model.PrincipalRef, req service.HistoryDiffRequest) (service.HistoryDiff, error) {
-	return guardedHistory(ctx, s, by, req.Ref, func(reader service.HistoryReader, project service.HistoryBeadProjection) (service.HistoryDiff, error) {
-		req.ProjectBead = project
+	return guardedHistory(ctx, s, by, req.Ref, func(reader service.HistoryReader, canRead service.HistoryLinkAccess) (service.HistoryDiff, error) {
+		req.LinkAccess = canRead
 		return reader.HistoryDiff(ctx, by, req)
 	})
 }

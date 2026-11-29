@@ -216,14 +216,14 @@ type HealthReader interface {
 	Health(context.Context, model.PrincipalRef) (driver.StoreHealth, error)
 }
 
-// HistoryBeadProjection filters a validated, detached bead body using the
-// caller's current authority. Both sides of a history diff use the same filter.
-type HistoryBeadProjection func(map[string]any) error
+// HistoryLinkAccess authorizes a historical local endpoint under current
+// policy. Both sides of a history diff use the same authority.
+type HistoryLinkAccess func(project string, ref model.Ref) (bool, error)
 
 type HistoryVersionRequest struct {
-	ProjectBead HistoryBeadProjection `json:"-"`
-	Ref         model.Ref
-	AsOf        AsOf
+	LinkAccess HistoryLinkAccess `json:"-"`
+	Ref        model.Ref
+	AsOf       AsOf
 }
 
 type HistoryVersion struct {
@@ -238,7 +238,7 @@ type HistoryVersion struct {
 }
 
 type HistoryDiffRequest struct {
-	ProjectBead  HistoryBeadProjection `json:"-"`
+	LinkAccess   HistoryLinkAccess `json:"-"`
 	Ref          model.Ref
 	FromRevision model.Revision
 	ToRevision   model.Revision
