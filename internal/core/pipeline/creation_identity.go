@@ -83,6 +83,9 @@ func (w *Writer) decidePrefix(ctx context.Context, c CreateContext, parent *mode
 	if parent != nil {
 		return model.PrefixDecision{ResolverID: "parent-counter", Source: "parent-counter", PolicyDigest: c.OntologyDigest, Parent: parent.ID}, nil
 	}
+	if c.ExpectedResolverID == "global-default" {
+		return d, nil
+	}
 	if w.cfg.prefixResolver != nil {
 		detached, err := clone(c)
 		if err != nil {
@@ -101,7 +104,7 @@ func (w *Writer) decidePrefix(ctx context.Context, c CreateContext, parent *mode
 			d = decision
 		}
 	}
-	if expected := c.ExpectedResolverID; expected != "" && expected != "global-default" && expected != d.ResolverID {
+	if expected := c.ExpectedResolverID; expected != "" && expected != d.ResolverID {
 		return d, failure(model.CodeUnsupported, "required creation prefix resolver unavailable")
 	}
 	return d, nil

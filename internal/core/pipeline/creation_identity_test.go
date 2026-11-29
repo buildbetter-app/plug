@@ -206,3 +206,28 @@ func TestUnmarkedCreatePreservesOldAllocatorAndReceipt(t *testing.T) {
 		t.Fatalf("legacy history %+v %v", rows, err)
 	}
 }
+
+func TestExplicitGlobalDefaultBypassesHostPrefixHook(t *testing.T) {
+	h := setup(t)
+	source := func(ctx context.Context, r port.SnapshotReader, by model.PrincipalRef, op model.CreateOp) (*CreateContext, error) {
+		c, err := markedIdentity(ctx, r, by, op)
+		c.ExpectedResolverID = "global-default"
+		c.GlobalPrefix = "BASE-"
+		return c, err
+	}
+	var called atomic.Int32
+	hook := identityResolver(func(context.Context, CreateContext) (model.PrefixDecision, error) {
+		called.Add(1)
+		return model.PrefixDecision{}, errors.New("unexpected prefix callback")
+	})
+	w := h.writer(WithCreationIdentity(source, hook))
+	req := model.ChangeSet{Ops: []model.Op{namedOp("first")}}
+	result, err := w.Apply(t.Context(), by, req, meta(859))
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := result.Results[0]
+	if called.Load() != 0 || created.Ref.ID != "BASE-0000000001" || created.PrefixDecision == nil || created.PrefixDecision.Source != "global-default" {
+		t.Fatalf("explicit global decision %+v, hook calls %d", created, called.Load())
+	}
+}
