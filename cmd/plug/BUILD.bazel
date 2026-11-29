@@ -68,6 +68,7 @@ go_test(
     deps = _PLUG_TEST_DEPS + [
         "//internal/cli",
         "//internal/core/restore",
+        "//internal/integration/converterroundtrip",
         "//internal/server/composition",
         "//internal/storage/postgres",
         "//internal/testclock",

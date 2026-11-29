@@ -126,11 +126,12 @@ func (v s4Verifier) Verify(ctx context.Context, method, digest string, p restore
 	challenge, _ := p["challenge"].(string)
 	bundle, _ := p["proof"].(string)
 	signatures := map[string]string{}
-	if challenge != digest || digest == "" || json.Unmarshal([]byte(bundle), &signatures) != nil {
+	if p["mode"] != "presence_check" || challenge == "" || digest == "" || json.Unmarshal([]byte(bundle), &signatures) != nil {
 		return fmt.Errorf("scratch proof has wrong digest or encoding")
 	}
-	sig, err := base64.StdEncoding.DecodeString(signatures[method])
-	if err != nil || !ed25519.Verify(ed25519.PublicKey(v), []byte(method+"\x00"+digest), sig) {
+	domain := method + "\x00" + digest
+	sig, err := base64.StdEncoding.DecodeString(signatures[domain])
+	if err != nil || !ed25519.Verify(ed25519.PublicKey(v), []byte(challenge+"\x00"+domain), sig) {
 		return fmt.Errorf("invalid scratch signature for %s", method)
 	}
 	return nil
@@ -138,11 +139,23 @@ func (v s4Verifier) Verify(ctx context.Context, method, digest string, p restore
 
 func s4Proof(t *testing.T, key ed25519.PrivateKey, digest string, methods ...string) map[string]any {
 	t.Helper()
-	sigs := map[string]string{}
-	for _, m := range methods {
-		sigs[m] = base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(m+"\x00"+digest)))
+	grants := make([]s4Grant, len(methods))
+	for i, m := range methods {
+		grants[i] = s4Grant{m, digest}
 	}
-	return map[string]any{"mode": "presence_check", "challenge": digest, "proof": string(s4JSON(t, sigs))}
+	return s4Grants(t, key, digest, grants...)
+}
+
+type s4Grant struct{ method, digest string }
+
+func s4Grants(t *testing.T, key ed25519.PrivateKey, challenge string, grants ...s4Grant) map[string]any {
+	t.Helper()
+	signatures := map[string]string{}
+	for _, g := range grants {
+		domain := g.method + "\x00" + g.digest
+		signatures[domain] = base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(challenge+"\x00"+domain)))
+	}
+	return map[string]any{"mode": "presence_check", "challenge": challenge, "proof": string(s4JSON(t, signatures))}
 }
 
 type s4Host struct {
@@ -382,6 +395,16 @@ func TestUnmarkedScratchPresenceBindsMethodAndDigest(t *testing.T) {
 	if check.Verify(ctx, "admin.dump", digest, p) != nil || check.Verify(ctx, "admin.restore.finish", digest, p) == nil || check.Verify(ctx, "admin.dump", s4SHA([]byte("other archive")), p) == nil {
 		t.Fatal("scratch D32 proof did not bind the exact RPC method and archive")
 	}
+	admission := s4SHA([]byte("one admitted converter operation"))
+	bundle := s4Grants(t, key, digest, s4Grant{"admin.restore.finish", digest}, s4Grant{"admin.restore.begin", admission})
+	if check.Verify(ctx, "admin.restore.finish", digest, bundle) != nil || check.Verify(ctx, "admin.restore.begin", admission, bundle) != nil || check.Verify(ctx, "admin.restore.finish", admission, bundle) == nil || check.Verify(ctx, "admin.restore.begin", digest, bundle) == nil {
+		t.Fatal("converter authorization crossed its granted method and digest")
+	}
+	bundle["challenge"] = admission
+	if check.Verify(ctx, "admin.restore.begin", admission, bundle) == nil {
+		t.Fatal("converted grant accepted under a different challenge")
+	}
+
 }
 
 func s4CheckpointState(t *testing.T, s driver.Store) map[string]string {

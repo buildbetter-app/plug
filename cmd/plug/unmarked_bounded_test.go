@@ -23,6 +23,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
+	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -307,6 +308,64 @@ func s4RejectUnmarkedSlug(t *testing.T, h *s4Host) {
 	}
 }
 
+// A converter import has a second, operation-specific D32 admission at
+// finish. The host checks it twice, independently of the canonical manifest.
+// Use a known begin key so the signer can bind the exact converter operation
+// before transmitting any write. Native head/full transfers use the stock CLI
+// and its ordinary manifest-only admission.
+func s4ImportRepresentative(t *testing.T, h *s4Host, key ed25519.PrivateKey) {
+	t.Helper()
+	path := s4Representative(t)
+	body := s4Read(t, path)
+	m := s4Manifest(t, path)
+	inspected, err := converterroundtrip.InspectImport(t.Context(), bytes.NewReader(body))
+	if err != nil || inspected.ArchiveSHA256 != s4ReferenceHash || string(inspected.SourceStoreID) != m.StoreID || len(inspected.DerivedSHA256) != 64 {
+		t.Fatalf("converter fixture inspection: %v", err)
+	}
+	beginKey := s4SHA([]byte("bounded native fixture/import"))
+	binding := struct {
+		Version        string                    `json:"version"`
+		Mode           string                    `json:"mode"`
+		Actor          model.PrincipalRef        `json:"actor"`
+		Scope          string                    `json:"scope"`
+		Authority      string                    `json:"authority"`
+		HistoryMode    driver.RestoreHistoryMode `json:"historyMode"`
+		Operation      string                    `json:"operation"`
+		SourceStoreID  string                    `json:"sourceStoreId"`
+		ArchiveDigest  string                    `json:"archiveDigest"`
+		DerivedDigest  string                    `json:"derivedDigest"`
+		IdempotencyKey string                    `json:"idempotencyKey"`
+	}{"restore-import/admission/v1", "anonymous-local", model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}, "restore-acceptance", "trusted-human-presence", driver.RestoreHistoryModeSnapshot, "admin.restore.begin", m.StoreID, inspected.ArchiveSHA256, inspected.DerivedSHA256, beginKey}
+	admission := s4SHA(append([]byte("plug.restore.import.admission/v1\x00"), s4JSON(t, binding)...))
+	digest := s4SHA(s4JSON(t, m))
+	proof := s4Grants(t, key, digest, s4Grant{"admin.restore.begin", digest}, s4Grant{"admin.restore.chunk", digest}, s4Grant{"admin.restore.finish", digest}, s4Grant{"admin.restore.begin", admission})
+	call := func(method string, params map[string]any, key string) string {
+		t.Helper()
+		params["humanPresence"] = proof
+		var response struct{ RestoreID, State string }
+		raw := s4Call(t, h, method, params, key)
+		if err := json.Unmarshal(raw, &response); err != nil || response.RestoreID == "" {
+			t.Fatalf("%s invalid restore response: %v", method, err)
+		}
+		if method == "admin.restore.finish" && response.State != "complete" || method != "admin.restore.finish" && response.State != "receiving" {
+			t.Fatalf("%s state %q", method, response.State)
+		}
+		return response.RestoreID
+	}
+	before := h.attempts.Load()
+	id := call("admin.restore.begin", map[string]any{"manifest": m, "history": "head"}, beginKey)
+	if got := call("admin.restore.chunk", map[string]any{"restoreId": id, "page": 0, "data": body, "sha256": s4SHA(body)}, ""); got != id {
+		t.Fatal("converter chunk changed restore session")
+	}
+	if got := call("admin.restore.finish", map[string]any{"restoreId": id, "manifestSha256": digest}, ""); got != id {
+		t.Fatal("converter finish changed restore session")
+	}
+	if h.attempts.Load()-before != 5 {
+		t.Fatal("expected signed begin, chunk, finish and two converter operation admissions")
+	}
+	t.Logf("converter import: three manifest admissions %s and two complete operation admissions %s", digest, admission)
+}
+
 func TestUnmarkedScratchBoundedFixture(t *testing.T) {
 	dir := s4FixtureDir(t)
 	files, err := os.ReadDir(dir)
@@ -316,9 +375,7 @@ func TestUnmarkedScratchBoundedFixture(t *testing.T) {
 	pub, key := s4Keys(t)
 	original := filepath.Join(t.TempDir(), "fixture.db")
 	h := s4Native(t, "sqlite", original, pub)
-	if err := s4Restore(t, h, key, s4Representative(t), "head"); err != nil {
-		t.Fatal(err)
-	}
+	s4ImportRepresentative(t, h, key)
 	s4ImportedRows(t, h)
 	s4RejectUnmarkedSlug(t, h)
 	f := s4Fixture{Project: "pl", Parent: s4FixtureParent, TestHead: os.Getenv("GITHUB_SHA")}
