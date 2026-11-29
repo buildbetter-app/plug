@@ -10,17 +10,19 @@ go_binary(
 
 go_test(
     name = "plug_test",
-    srcs = ["i8_heartbeads_fixture_test.go", "integration_test.go", "precutover_equivalence_test.go", "remote_fixture_test.go", "remote_test.go", "server_integration_test.go"],
+    srcs = ["i8_heartbeads_fixture_test.go", "integration_test.go", "marker_publication_test.go", "precutover_equivalence_test.go", "remote_fixture_test.go", "remote_test.go", "server_integration_test.go"],
     args = ["-test.v"],
     data = [
         ":plug",
         "testdata/i8/plug-adapter.mjs",
         "//internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz",
         "//tools/native-receive",
+        "//tools/rehearsal/cmd/scope-rehearsal",
     ],
     env = {
         "I8_ADAPTER": "$(rootpath testdata/i8/plug-adapter.mjs)",
         "PLUG_BINARY": "$(rootpath :plug)",
+        "SCOPE_REHEARSAL_BINARY": "$(rootpath //tools/rehearsal/cmd/scope-rehearsal)",
         "PRE_CUTOVER_RECEIVER": "$(rootpath //tools/native-receive)",
         "PRE_CUTOVER_FIXTURE": "$(rootpath //internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz)",
     },

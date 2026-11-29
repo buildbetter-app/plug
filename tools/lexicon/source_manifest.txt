@@ -22,6 +22,7 @@ cmd/plug/BUILD.bazel
 cmd/plug/i8_heartbeads_fixture_test.go
 cmd/plug/integration_test.go
 cmd/plug/main.go
+cmd/plug/marker_publication_test.go
 cmd/plug/precutover_equivalence_test.go
 cmd/plug/remote_fixture_test.go
 cmd/plug/remote_test.go
