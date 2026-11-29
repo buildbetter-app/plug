@@ -399,6 +399,9 @@ same node lookup, revision and authorization rules. Serving this URL requires
 an authenticated host integration with a directly verified HTTPS connection.
 The stock CLI retains its existing loopback transport. Public browser service
 through the hostname-routing proxy requires a separate deployment decision.
+In that deployment TLS terminates at the proxy, which forwards to the
+loopback listener. A forwarded header cannot establish a caller's identity
+or prove that a request used HTTPS.
 
 ```text
 plug://plug.example.com/0000000001
@@ -951,14 +954,21 @@ live server working until the migration boundary.
    writer that validates and commits its membership in the same transaction.
    Until that writer is available, creation refuses before calling the hook
    or consuming an ID. The default plugin's home-based prefixes depend on
-   that writer and the typed overlay selection in slice 5.
+   the atomic membership writer and typed overlay selection in slice 5.
 5. **Ontology overlays and authorization.** Generalize effective ontology,
    scope registry, authorization facts and target checks to typed nodes and
    relation bindings. Existing team permissions bind to the migrated node IDs.
+   In one changeset, create a scopeable node, publish its declared membership
+   edge and bind the creation-time prefix decision to the same verified
+   scope. Check the membership and grant again at publication and on replay.
 6. **Core reads and writes.** Convert ready, list, history, claim, blocked,
    cycles, gates, brief, compact, and workflow joins to generic scope
    selection. Add cursor commitments, scope budgets and claim rechecks.
    Qualify the generation-pinned ordinary-close path and publication fence.
+   Keep certificates current across ordinary and provider writes. A stock
+   cold start at the resulting head must pass `CompileStoredOntology` with
+   the same point authorization checks. Exercise a receipt-only checkpoint
+   write followed by a member edit and cold restart without a manual refresh.
    Measure membership-first queries through the public API at 100,000 items
    on SQLite and PostgreSQL. On each engine, measure ordered pages and
    grouped counts for every combination of cold and warm service, direct and
@@ -973,7 +983,10 @@ live server working until the migration boundary.
    provenance and typed routing on cold recovery, and separate the forward
    provenance verifier from reverse execution before slice 10.
 9. **Measured cutover.** Publishing `R` requires certified property and
-   closure indexes. Every cell of the slice 6 public query benchmark must
+   closure indexes, the slice 5 atomic membership writer, and a passing
+   slice 6 stock cold start after the marker following ordinary and provider
+   writes. Run `CompileStoredOntology` at the reopened head and verify
+   allowed and denied point reads there. Every cell of the slice 6 public query benchmark must
    pass on both engines before cutover. On the rehearsal copy, record each
    declared property index and required nested-scope closure, its ontology
    generation and its coverage interval. Verify that every interval covers
