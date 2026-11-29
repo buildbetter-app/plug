@@ -1,6 +1,7 @@
 package dumpformat
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
