@@ -391,6 +391,11 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		ctx = model.WithScope(ctx, *meta.Scope)
 	}
+	if !dynamic {
+		var cancel context.CancelFunc
+		ctx, cancel = withRequestDeadline(ctx, meta)
+		defer cancel()
+	}
 	var privateAddress bool
 	if marked {
 		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
@@ -400,11 +405,6 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			}
 			return s.errorResponse(id, s.nodeError(err, privateAddress))
 		}
-	}
-	if !dynamic {
-		var cancel context.CancelFunc
-		ctx, cancel = withRequestDeadline(ctx, meta)
-		defer cancel()
 	}
 	if err = ctx.Err(); err != nil {
 		return respond("busy", "request deadline or cancellation reached", nil)
