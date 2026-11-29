@@ -2258,6 +2258,7 @@ internal/server/composition/config.go
 internal/server/composition/configfile.go
 internal/server/composition/configfile_test.go
 internal/server/composition/configured_artifact_test.go
+internal/server/composition/dispatch_release_control_test.go
 internal/server/composition/epic_progress_test.go
 internal/server/composition/head_dump_probe_test.go
 internal/server/composition/i8_actual_adapter_boundary_test.go
