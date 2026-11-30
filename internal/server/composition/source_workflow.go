@@ -58,7 +58,7 @@ func (r *Runtime) newSourceProvider(ctx context.Context, binding driver.SourcePl
 	var verify func([]byte) error
 	if originDigest != "" {
 		verify = func(logical []byte) error {
-			digest, err := sourceprovenance.VerifySourceOrigin(ctx, logical, originDigest)
+			_, err := sourceprovenance.VerifySourceOrigin(ctx, logical, originDigest)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

@@ -506,9 +506,6 @@ internal/core/scopeprojection/BUILD.bazel
 internal/core/scopeprojection/node.go
 internal/core/scopeprojection/projection.go
 internal/core/scopeprojection/projection_test.go
-internal/core/sourceprovenance/BUILD.bazel
-internal/core/sourceprovenance/provenance.go
-internal/core/sourceprovenance/provenance_test.go
 internal/core/service/BUILD.bazel
 internal/core/service/audit.go
 internal/core/service/audit_test.go
@@ -574,6 +571,9 @@ internal/core/service/workflow_metadata.go
 internal/core/service/workflow_moves.go
 internal/core/service/workflow_permanent_test.go
 internal/core/service/workflow_refs.go
+internal/core/sourceprovenance/BUILD.bazel
+internal/core/sourceprovenance/provenance.go
+internal/core/sourceprovenance/provenance_test.go
 internal/core/viewops/BUILD.bazel
 internal/core/viewops/after_expiry_test.go
 internal/core/viewops/epic_progress.go
