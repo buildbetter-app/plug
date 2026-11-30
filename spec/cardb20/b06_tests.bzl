@@ -7,6 +7,7 @@ B06_MIXED = ["b06_mixed_support_test.go", "b06_mixed_faults_test.go", "b06_mixed
 B06_BLOCKING = B06_SUPPORT + B06_MIXED + ["b06_blocking_support_test.go"]
 B06_SRCS = B06_SUPPORT + ["b06_plug_test.go"]
 B06_DEPS = DEPS + [
+    "//internal/core/dumpformat",
     "//internal/core/restore",
     "//internal/server/transport/httpjson",
     "//internal/storage/conformance",

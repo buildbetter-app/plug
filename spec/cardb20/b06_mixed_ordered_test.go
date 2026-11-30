@@ -42,7 +42,7 @@ func b06MixedCheckedLink(f *b06PlugFixture, edge b06Edge) {
 		return
 	}
 	before := b06MixedGet(f, endpoint)
-	core := f.image(fmt.Sprintf("direct-core-before-%d", f.requests))
+	core := f.coreImage(fmt.Sprintf("direct-core-before-%d", f.requests))
 	cp, err := f.store.(driver.CheckpointStore).LoadCheckpoint(context.Background(), b06WorkflowNamespace)
 	if err != nil {
 		f.t.Fatal(err)
@@ -84,7 +84,7 @@ func b06MixedCheckedLink(f *b06PlugFixture, edge b06Edge) {
 	if err != nil || stored.Generation != cp.Generation+1 || bytes.Equal(cp.Payload, stored.Payload) {
 		f.t.Fatalf("direct active checkpoint readback %+v err%v", stored, err)
 	}
-	if !bytes.Equal(core, f.image(fmt.Sprintf("direct-core-after-%d", f.requests))) {
+	if !bytes.Equal(core, f.coreImage(fmt.Sprintf("direct-core-after-%d", f.requests))) {
 		f.t.Fatal("direct active relation created core history/version/receipt")
 	}
 	b06Retain(f.t, fmt.Sprintf("direct-active-commit-%d.json", f.requests), map[string]any{"edge": edge, "commit": commit, "before": before, "after": after, "checkpoint": stored})

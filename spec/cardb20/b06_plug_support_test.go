@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
+	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
@@ -202,6 +203,18 @@ func (f *b06PlugFixture) link(edge b06Edge) b06Envelope {
 
 func (f *b06PlugFixture) image(label string) []byte {
 	f.t.Helper()
+	return f.captureImage(label, false)
+}
+
+// coreImage is for operations that must change the workflow checkpoint but not
+// the core. The caller verifies the checkpoint separately.
+func (f *b06PlugFixture) coreImage(label string) []byte {
+	f.t.Helper()
+	return f.captureImage(label, true)
+}
+
+func (f *b06PlugFixture) captureImage(label string, coreOnly bool) []byte {
+	f.t.Helper()
 	archive, _, err := restore.Dump(context.Background(), f.store, "full")
 	if err != nil {
 		f.t.Fatal(err)
@@ -261,6 +274,27 @@ func (f *b06PlugFixture) image(label string) []byte {
 	}
 	state := map[string]any{"archive": archive, "attempted_receipts": receipts}
 	b06Retain(f.t, label+"-full-image.json", state)
+	if coreOnly {
+		native, err := dumpformat.Read(bytes.NewReader(archive))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		defer native.ReleaseNativeDecoded()
+		manifest := native.Manifest()
+		// NativeDigest covers all members, including the checkpoint. Keep the
+		// rest of the manifest and compare every other member byte for byte.
+		manifest.NativeDigest = ""
+		delete(manifest.Files, dumpformat.NativeWorkflowCheckpointMember)
+		members := make(map[string][]byte, len(manifest.Files))
+		for path := range manifest.Files {
+			member, ok := native.NativeMember(path)
+			if !ok {
+				f.t.Fatalf("native archive missing member %q", path)
+			}
+			members[path] = member
+		}
+		state = map[string]any{"manifest": manifest, "members": members, "attempted_receipts": receipts}
+	}
 	data, err := json.Marshal(state)
 	if err != nil {
 		f.t.Fatal(err)

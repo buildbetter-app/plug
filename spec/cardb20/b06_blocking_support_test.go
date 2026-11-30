@@ -29,7 +29,7 @@ func b06BlockingCheckpoint(f *b06PlugFixture, label string, change func(map[stri
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	core := f.image(label + "-core-before")
+	core := f.coreImage(label + "-core-before")
 	var namespace struct {
 		Values map[string]struct {
 			Revision uint64                     `json:"revision"`
@@ -61,8 +61,11 @@ func b06BlockingCheckpoint(f *b06PlugFixture, label string, change func(map[stri
 		f.t.Fatal("diagnostic checkpoint commit differs from exact proposed image", err)
 	}
 	readback, err := store.LoadCheckpoint(context.Background(), b06WorkflowNamespace)
-	if err != nil || !reflect.DeepEqual(after, readback) || !bytes.Equal(core, f.image(label+"-core-after")) {
-		f.t.Fatal("diagnostic checkpoint readback/core conservation changed", err)
+	if err != nil || !reflect.DeepEqual(after, readback) {
+		f.t.Fatal("diagnostic checkpoint readback differs from exact committed image", err)
+	}
+	if !bytes.Equal(core, f.coreImage(label+"-core-after")) {
+		f.t.Fatal("diagnostic checkpoint changed core history/version/receipt")
 	}
 	b06Retain(f.t, label+"-checkpoint.json", map[string]any{"before": before, "committed": after, "readback": readback, "ordinary_admission": false})
 }
