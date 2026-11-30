@@ -22,15 +22,16 @@ import (
 // It never accepts authorization facts from a request; the chain and source
 // are fixed at composition time and all source reads use the supplied snapshot.
 type Checker struct {
-	chain     authz.Chain
-	source    FactsSource
-	caller    CallerSource
-	store     driver.Store
-	lease     driver.ActiveLease
-	hierarchy bool
-	now       func() time.Time
-	lifecycle bool
-	ontology  *service.Ontology
+	chain         authz.Chain
+	source        FactsSource
+	caller        CallerSource
+	store         driver.Store
+	lease         driver.ActiveLease
+	hierarchy     bool
+	unmarkedLease bool
+	now           func() time.Time
+	lifecycle     bool
+	ontology      *service.Ontology
 }
 
 var _ port.Authorizer = (*Checker)(nil)
@@ -72,18 +73,13 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 		snapshot: snapshot, facts: facts, expected: expected,
 		authorizationRevision: state.Revision, authorizationBound: true,
 	}
-	needsPolicy := model.ScopeFromContext(ctx) != nil || !c.hierarchy || c.lifecycle
-	if c.store != nil && c.hierarchy && !needsPolicy {
-		// Probe the marker through the tracked snapshot. Unmarked hierarchy
-		// authorization preserves its legacy dependency set, while a marked
-		// ledger needs policy even without an explicit scope selector.
-		marker, err := snapshot.Get(ctx, []model.Ref{{ID: scopemigration.MarkerID}})
-		if err != nil {
-			return nil, err
+	if c.unmarkedLease {
+		select {
+		case <-c.lease.Lost():
+			return nil, fmt.Errorf("authorization lease was lost")
+		default:
 		}
-		needsPolicy = len(marker) != 0
-	}
-	if c.store != nil && needsPolicy {
+	} else if c.store != nil {
 		r, ok := snapshot.(scopemigration.PolicySnapshot)
 		if !ok {
 			return nil, driver.ErrUnsupported
