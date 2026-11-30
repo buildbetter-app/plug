@@ -621,37 +621,8 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 	if projection == nil || projection.Source.ID != edge.Source.ID || len(projection.Links) != 1 {
 		t.Fatal("missing physical membership projection")
 	}
-	tx, err := store.Write(ctx, lease)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Close()
-	key := driver.LockKey{Kind: driver.LockRecord, Ref: &physical.Ref}
-	states, err := tx.Lock(ctx, driver.LockSet{{Key: key, Mode: driver.LockUpdate}, {Key: driver.GraphBlockingSentinelLock, Mode: driver.LockUpdate}})
-	if err != nil || len(states) != 2 || states[0].Present {
-		t.Fatalf("lock fresh edge: %v, %v", states, err)
-	}
-	at, err := tx.Head(ctx)
-	if err != nil || at != meta.Head {
-		t.Fatalf("unbound setup head: %v, %v", at, err)
-	}
-	if err := tx.Put(ctx, physical); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.(driver.EdgePropertyIndexWriter).StageEdgePropertySource(ctx, *projection); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking}); err != nil {
-		t.Fatal(err)
-	}
-	entry, err := tx.Commit(ctx, driver.ChangesetHeader{
-		Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "system", ID: "scope-fixture"}, Time: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC),
-		LockKeys: []driver.LockKey{key, driver.GraphBlockingSentinelLock}, Changes: []model.ChangeRecord{{Ref: physical.Ref, Op: model.OpCreate, FromRevision: states[0].Revision}},
-	})
-	if err != nil || entry.Revision != physical.Revision {
-		t.Fatalf("commit indexed edge: revision %v, %v", entry.Revision, err)
-	}
-	r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &entry.Revision})
+	revision := writeIndexedFixtureEdges(t, ctx, store, lease, meta, []indexedFixtureEdge{{record: physical, projection: *projection}})
+	r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &revision})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,7 +631,7 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 	// edge is stored but excluded, and coverage advances to this revision.
 	index := r.(driver.EdgePropertyIndexReader)
 	cert, err := index.EdgePropertyCoverage(ctx, snapshot.Digest())
-	if err != nil || cert.Revision != entry.Revision {
+	if err != nil || cert.Revision != revision {
 		t.Fatalf("index coverage %+v, %v", cert, err)
 	}
 	ref := model.Ref{ID: edge.Source.ID}
@@ -668,6 +639,69 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 	if err != nil || more || len(matches) != 1 || matches[0].Target.ID != "scope-now" {
 		t.Fatalf("index after alternate scope: %+v, more=%t, %v", matches, more, err)
 	}
+}
+
+// Each physical post-image and its complete index projection are committed
+// together, using the head and previous revision observed by the fixture.
+type indexedFixtureEdge struct {
+	record     driver.Record
+	from       model.Revision
+	projection driver.EdgePropertySource
+}
+
+func writeIndexedFixtureEdges(t *testing.T, ctx context.Context, store driver.Store, lease driver.ActiveLease, meta driver.Meta, edges []indexedFixtureEdge) model.Revision {
+	t.Helper()
+	slices.SortFunc(edges, func(a, b indexedFixtureEdge) int { return strings.Compare(a.record.Ref.ID, b.record.Ref.ID) })
+	var locks driver.LockSet
+	var keys []driver.LockKey
+	for _, e := range edges {
+		key := driver.LockKey{Kind: driver.LockRecord, Ref: &e.record.Ref}
+		keys = append(keys, key)
+		locks = append(locks, driver.LockRequest{Key: key, Mode: driver.LockUpdate})
+	}
+	keys = append(keys, driver.GraphBlockingSentinelLock)
+	locks = append(locks, driver.LockRequest{Key: driver.GraphBlockingSentinelLock, Mode: driver.LockUpdate})
+	tx, err := store.Write(ctx, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	states, err := tx.Lock(ctx, locks)
+	if err != nil || len(states) != len(locks) {
+		t.Fatalf("lock fixture edges: %v, %v", states, err)
+	}
+	at, err := tx.Head(ctx)
+	if err != nil || at != meta.Head {
+		t.Fatalf("unbound setup head: %v, %v", at, err)
+	}
+	var changes []model.ChangeRecord
+	for i, e := range edges {
+		if states[i].Present == e.from.IsZero() || states[i].Revision.String() != e.from.String() {
+			t.Fatalf("edge %s changed at revision %s", e.record.Ref.ID, states[i].Revision)
+		}
+		if err := tx.Put(ctx, e.record); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.(driver.EdgePropertyIndexWriter).StageEdgePropertySource(ctx, e.projection); err != nil {
+			t.Fatal(err)
+		}
+		op := model.OpPatch
+		if e.from.IsZero() {
+			op = model.OpCreate
+		}
+		changes = append(changes, model.ChangeRecord{Ref: e.record.Ref, Op: op, FromRevision: states[i].Revision})
+	}
+	if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := tx.Commit(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite,
+		Principal: model.PrincipalRef{Kind: "system", ID: "scope-fixture"}, Time: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC),
+		LockKeys: keys, Changes: changes,
+	})
+	if err != nil || entry.Revision != edges[0].record.Revision {
+		t.Fatalf("commit indexed edges: revision %v, %v", entry.Revision, err)
+	}
+	return entry.Revision
 }
 
 func identityOntology(t *testing.T, store driver.Store) *service.Ontology {

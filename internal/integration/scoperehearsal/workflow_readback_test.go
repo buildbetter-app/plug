@@ -22,6 +22,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
@@ -30,7 +31,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
-	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -829,6 +829,7 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 						t.Fatalf("active membership without provider endpoint: %v", err)
 					}
 					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{retained, fresh, last}, []model.ScopeSelector{currentScope, currentScope, formerScope}, nil)
+					stale(last, terminalKey)
 					refresh("c")
 					checkReplay(last, terminalKey, closed)
 					deny(former, last, terminalKey)
@@ -862,20 +863,72 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driver.ActiveLease, items []model.Ref, targets []model.ScopeSelector, replacement *model.ScopeSelector) {
 	t.Helper()
 	ctx := t.Context()
-	r, err := service.ReadAsOf(ctx, store, nil)
+	meta, err := store.Meta(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	head, err := r.Snapshot().At.Uint64()
+	inv, err := store.(driver.CheckpointInventoryStore).ReadCheckpointInventory(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var changes []conformance.FixtureChange
+	defer inv.Close()
+	head, err := meta.Head.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := inv.Get(ctx, []model.Ref{{ID: "ontology/test"}})
+	if err != nil || len(source) != 1 {
+		t.Fatalf("read fixture ontology: %v %v", source, err)
+	}
+	document, err := ontology.DecodeSource(source[0].Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, problems := document.Candidate(source[0].Revision)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	provider, err := workflow.ScanScopeCheckpoint(ctx, inv, driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records []driver.Record
+	var members, scopes map[string]string
+	if replacement != nil {
+		members, scopes, err = scopemigration.ReadPinnedOverlayBindings(ctx, store, inv, snapshot, provider)
+		if err != nil {
+			t.Fatal(err)
+		}
+		overlay, found := scopes[replacement.ID]
+		if !found || overlay == "" {
+			t.Fatalf("missing fixture target binding for %s", replacement.ID)
+		}
+		for _, item := range items {
+			members[item.ID] = overlay
+		}
+		// Supply the endpoint images and sealed target contexts used by
+		// the production projector to validate the new active membership.
+		if err := visitRecords(ctx, inv, func(row driver.Record) error {
+			if row.Kind == "bead" {
+				records = append(records, row)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	} else if len(provider.Items) != 0 {
+		t.Fatal("expected run retirement before archiving its memberships")
+	}
+	changes := map[string]indexedFixtureEdge{}
+	add := func(edge scopemigration.Edge, from model.Revision) {
+		row := driver.Record{Kind: "edge", Ref: model.Ref{ID: edge.StorageID()}, Revision: model.Natural64(head + 1), Body: testJSON(t, edge)}
+		records = append(records, row)
+		changes[row.Ref.ID] = indexedFixtureEdge{record: row, from: from}
+	}
 	for i, item := range items {
 		edge := scopemigration.Edge{Source: scopemigration.NodeRef{Type: "issue", ID: item.ID}, Target: scopemigration.NodeRef{Type: "team", ID: targets[i].ID}, Relation: "assigned"}
 		id := model.Ref{ID: edge.StorageID()}
-		rows, err := r.Get(ctx, []model.Ref{id})
+		rows, err := inv.Get(ctx, []model.Ref{id})
 		if err != nil || len(rows) != 1 || rows[0].Kind != "edge" {
 			t.Fatalf("missing exact fixture membership %s -> %s: %v", item.ID, targets[i].ID, err)
 		}
@@ -884,15 +937,27 @@ func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driv
 			t.Fatalf("expected active fixture membership: %+v %v", original, err)
 		}
 		original.Archived, original.Revision = true, head+1
-		changes = append(changes, conformance.FixtureChange{Kind: "edge", Op: model.OpPatch, Ref: id, Body: testJSON(t, original)})
+		add(original, rows[0].Revision)
 		if replacement != nil {
 			edge.Kind, edge.Target.ID, edge.Revision, edge.Properties = original.Kind, replacement.ID, head+1, original.Properties
-			changes = append(changes, conformance.FixtureChange{Kind: "edge", Op: model.OpCreate, Ref: model.Ref{ID: edge.StorageID()}, Body: testJSON(t, edge)})
+			add(edge, "0")
 		}
 	}
-	if _, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, changes); err != nil {
+	graph, err := scopeprojection.CollectWithBindings(snapshot, records, provider, members, scopes)
+	if err != nil {
 		t.Fatal(err)
 	}
+	var indexed []indexedFixtureEdge
+	for _, projection := range graph.Sources {
+		if e, ok := changes[projection.Anchor.ID]; ok && projection.Namespace == "" {
+			e.projection = projection
+			indexed = append(indexed, e)
+		}
+	}
+	if len(indexed) != len(changes) {
+		t.Fatalf("projected %d of %d fixture edges", len(indexed), len(changes))
+	}
+	writeIndexedFixtureEdges(t, ctx, store, lease, meta, indexed)
 }
 
 type stockWorkflowCheck struct {
