@@ -53,8 +53,17 @@ type Store struct {
 	mu                 sync.Mutex
 	closed             bool
 	children           map[io.Closer]struct{}
+	childOpenedAt      map[io.Closer]time.Time
+	childAgeTimers     map[io.Closer]*time.Timer
 	leases             map[*activeLease]struct{}
 }
+
+const (
+	sqliteWalAutocheckpoint = 1000
+	sqliteJournalSizeLimit  = 64 * 1024 * 1024
+	childAgeWarning         = time.Minute
+	closeCheckpointTimeout  = 2 * time.Second
+)
 
 // Persistent reports that SQLite checkpoint bytes survive Store.Close and a
 // subsequent open of the same file.
@@ -114,12 +123,26 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{abortStalledCommit: d.AbortStalledCommit, clock: d.Clock, path: path, lockDir: path + ".plug-locks", children: make(map[io.Closer]struct{}), leases: make(map[*activeLease]struct{})}
+	s := &Store{
+		abortStalledCommit: d.AbortStalledCommit,
+		clock:              d.Clock,
+		path:               path,
+		lockDir:            path + ".plug-locks",
+		children:           make(map[io.Closer]struct{}),
+		childOpenedAt:      make(map[io.Closer]time.Time),
+		childAgeTimers:     make(map[io.Closer]*time.Timer),
+		leases:             make(map[*activeLease]struct{}),
+	}
 	if err = os.MkdirAll(s.lockDir, 0700); err != nil {
 		return nil, err
 	}
 	u := url.URL{Scheme: "file", Path: path}
-	dsn := u.String() + "?_pragma=busy_timeout(0)&_pragma=synchronous(FULL)&_pragma=foreign_keys(1)"
+	dsn := u.String() + fmt.Sprintf(
+		"?_pragma=busy_timeout(0)&_pragma=synchronous(FULL)&_pragma=foreign_keys(1)"+
+			"&_pragma=wal_autocheckpoint(%d)&_pragma=journal_size_limit(%d)",
+		sqliteWalAutocheckpoint,
+		sqliteJournalSizeLimit,
+	)
 	s.db, err = sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -298,6 +321,12 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 			err = e
 		} else if mode != "wal" {
 			err = fmt.Errorf("sqlite requires WAL mode, got %s", mode)
+		} else {
+			if _, e = s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA wal_autocheckpoint=%d`, sqliteWalAutocheckpoint)); e != nil {
+				err = e
+			} else if _, e = s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA journal_size_limit=%d`, sqliteJournalSizeLimit)); e != nil {
+				err = e
+			}
 		}
 	}
 	if err == nil {
@@ -363,15 +392,69 @@ func (s *Store) check(ctx context.Context) error {
 	return nil
 }
 func (s *Store) track(c io.Closer) error {
+	openedAt := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return fmt.Errorf("sqlite: store closed")
 	}
+	if s.childOpenedAt == nil {
+		s.childOpenedAt = make(map[io.Closer]time.Time)
+	}
+	if s.childAgeTimers == nil {
+		s.childAgeTimers = make(map[io.Closer]*time.Timer)
+	}
 	s.children[c] = struct{}{}
+	s.childOpenedAt[c] = openedAt
+	s.childAgeTimers[c] = time.AfterFunc(childAgeWarning, func() {
+		s.warnChildAge(c, openedAt)
+	})
 	return nil
 }
-func (s *Store) untrack(c io.Closer) { s.mu.Lock(); delete(s.children, c); s.mu.Unlock() }
+func (s *Store) untrack(c io.Closer) {
+	s.mu.Lock()
+	delete(s.children, c)
+	delete(s.childOpenedAt, c)
+	if timer := s.childAgeTimers[c]; timer != nil {
+		timer.Stop()
+		delete(s.childAgeTimers, c)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Store) warnChildAge(c io.Closer, openedAt time.Time) {
+	s.mu.Lock()
+	current, ok := s.childOpenedAt[c]
+	if !ok || !current.Equal(openedAt) || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	age := time.Since(current)
+	s.mu.Unlock()
+	if age < childAgeWarning {
+		return
+	}
+	kind := "reader"
+	if _, ok := c.(*transaction); ok {
+		kind = "transaction"
+	}
+	slog.Warn("sqlite child remains open beyond age threshold", "kind", kind, "age", age, "threshold", childAgeWarning)
+}
+
+func (s *Store) oldestChildAge(now time.Time) (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var oldest time.Time
+	for _, openedAt := range s.childOpenedAt {
+		if oldest.IsZero() || openedAt.Before(oldest) {
+			oldest = openedAt
+		}
+	}
+	if oldest.IsZero() {
+		return 0, false
+	}
+	return now.Sub(oldest), true
+}
 
 func (s *Store) fileLock(ctx context.Context, name string, share bool, lost <-chan struct{}) (*os.File, error) {
 	return s.fileLockUntil(ctx, name, share, lost, nil)
@@ -807,6 +890,15 @@ func (s *Store) Close() error {
 	defer cancel()
 	for _, l := range leases {
 		errs = append(errs, l.Release(releaseCtx))
+	}
+	checkpointCtx, cancelCheckpoint := context.WithTimeout(context.Background(), closeCheckpointTimeout)
+	var busy, logPages, checkpointed int
+	checkpointErr := s.db.QueryRowContext(checkpointCtx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed)
+	cancelCheckpoint()
+	if checkpointErr != nil {
+		slog.WarnContext(context.Background(), "sqlite shutdown WAL checkpoint failed", "error", checkpointErr)
+	} else if busy != 0 {
+		slog.WarnContext(context.Background(), "sqlite shutdown WAL checkpoint was busy", "busy", busy, "log_pages", logPages, "checkpointed_pages", checkpointed)
 	}
 	errs = append(errs, s.db.Close())
 	return errors.Join(errs...)

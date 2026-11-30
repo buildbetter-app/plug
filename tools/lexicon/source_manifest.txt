@@ -2781,6 +2781,7 @@ internal/storage/sqlite/staged_reads_test.go
 internal/storage/sqlite/store.go
 internal/storage/sqlite/transaction.go
 internal/storage/sqlite/validation.go
+internal/storage/sqlite/wal_lifecycle_test.go
 internal/testclock/BUILD.bazel
 internal/testclock/clock.go
 internal/testclock/postgres.go
