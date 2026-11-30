@@ -56,7 +56,7 @@ func testMarkedNativeTransfer(t *testing.T, sourceEngine string, targetEngines .
 	if first.Results[0].Ref.ID != "0000000001" || prefixed.Results[0].Ref.ID != "TK-0000000001" {
 		t.Fatal("fixture did not mint both allocator formats")
 	}
-	_, err := markedTestWriter(source, lease, nil).Apply(ctx, markedOwner, model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{
+	_, err := markedTestWriter(t, source, lease, nil).Apply(ctx, markedOwner, model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{
 		Target: first.Results[0].Ref, Fields: map[string]any{}, Slug: json.RawMessage(`"new-slug"`),
 	}}}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: sha([]byte("rename-slug"))[:32]})
 	if err != nil {
@@ -383,7 +383,7 @@ func checkMarkedReopen(t *testing.T, store driver.Store, lease driver.ActiveLeas
 		t.Fatalf("checkpoint changed on reopen: %v %v", gotCheckpoint.Generation, err)
 	}
 	provider := markedProvider(t, store, lease)
-	nodes := service.New(store, lease, markedTestWriter(store, lease, nil), service.WithWorkflow(provider))
+	nodes := service.New(store, lease, markedTestWriter(t, store, lease, nil), service.WithWorkflow(provider))
 	ownerContext := service.WithNodeReferenceCaller(ctx, "fixture", "")
 	if ref, err := nodes.ResolveScalarNodeReference(ownerContext, markedOwner, markedActive, nil); err != nil || ref.ID != markedActive {
 		t.Fatalf("owner did not resolve active item: %v %v", ref, err)
@@ -587,8 +587,10 @@ func (markedTestPrefix) ResolvePrefix(context.Context, pipeline.CreateContext) (
 	return model.PrefixDecision{Prefix: "TK-", ResolverID: "fixture-hook", Source: "trusted", PolicyDigest: strings.Repeat("a", 64)}, nil
 }
 
-func markedTestWriter(store driver.Store, lease driver.ActiveLease, hook pipeline.PrefixResolver) *pipeline.Writer {
+func markedTestWriter(t *testing.T, store driver.Store, lease driver.ActiveLease, hook pipeline.PrefixResolver) *pipeline.Writer {
+	t.Helper()
 	verify := scopemigration.NewIdentityVerifier(store)
+	ontology := markedTestOntology(t, store)
 	return pipeline.New(store, lease, pipeline.WithIdentityEpoch(func(ctx context.Context, r port.SnapshotReader) (bool, error) {
 		epoch, err := verify.Epoch(ctx, r)
 		return epoch != nil, err
@@ -598,12 +600,42 @@ func markedTestWriter(store driver.Store, lease driver.ActiveLease, hook pipelin
 			return nil, err
 		}
 		return &pipeline.CreateContext{Type: op.Type, Name: op.Name, Fields: op.Fields, Principal: by, Workflow: "issue", OntologyDigest: strings.Repeat("b", 64)}, nil
-	}, hook))
+	}, hook), pipeline.WithOntology(ontology))
+}
+
+func markedTestOntology(t *testing.T, store driver.Store) *service.Ontology {
+	t.Helper()
+	ctx := t.Context()
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	rows, err := reader.Get(ctx, []model.Ref{model.RefByID("ontology", "0")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("marked fixture ontology row count %d", len(rows))
+	}
+	source, err := service.DecodeOntologySource(rows[0].Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, problems := source.Candidate(rows[0].Revision)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	return service.NewOntology(snapshot.Effective)
 }
 
 func createMarkedNode(t *testing.T, store driver.Store, lease driver.ActiveLease, prefix pipeline.PrefixResolver, slug json.RawMessage, key string) model.Commit {
 	t.Helper()
-	result, err := markedTestWriter(store, lease, prefix).Apply(t.Context(), markedOwner, model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: "team", Key: "item", Name: "Marked node", Fields: map[string]any{"status": "todo"}, Slug: slug}}}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: sha([]byte(key))[:32]})
+	result, err := markedTestWriter(t, store, lease, prefix).Apply(t.Context(), markedOwner, model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: "team", Key: "item", Name: "Marked node", Fields: map[string]any{"status": "todo"}, Slug: slug}}}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: sha([]byte(key))[:32]})
 	if err != nil {
 		t.Fatal(err)
 	}
