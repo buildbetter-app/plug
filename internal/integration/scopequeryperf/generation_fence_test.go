@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -109,5 +110,63 @@ func TestScopedGraphReadsFenceWorkflowGeneration(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// An existing certified member can become claimable on a checkpoint-only
+// write after the last empty queue page. Neither the stale certificate nor
+// the newly certified, now-ready item can justify a terminal null.
+func TestScopedTerminalClaimNextRechecksMigratedWorkflowMember(t *testing.T) {
+	ctx := t.Context()
+	f, member := openFixtureWithWorkflowMember(t, "sqlite", 8, false)
+	provider := f.stockWorkflow(t)
+	scope := &service.ScopeSelector{Type: "collection", ID: "original-collection", Relation: relation}
+	route, err := f.service.ScopeProject(ctx, scope.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setBlocked := func(blocked bool, key string) {
+		t.Helper()
+		_, err := provider.Update(ctx, actor, ref(member), map[string]any{"blocked": blocked},
+			model.WriteMeta{Project: route, IdempotencyKey: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	setBlocked(true, "ad000000000000000000000000000001")
+	f.publish(t, nil, lockedCheck{})
+
+	filter := &service.Filter{Resources: []string{member}}
+	ready := service.ReadyRequest{Scope: scope, Project: route, Filter: filter}
+	page, err := f.service.ClaimNextReadyPage(ctx, actor, ready)
+	if err != nil || len(page.Items) != 0 || page.ScopeCommitment == "" {
+		t.Fatalf("blocked queue: %+v, %v", page, err)
+	}
+	ready.ScopeCommitment = page.ScopeCommitment
+	req := service.ClaimNextRequest{Scope: scope, Project: route, Filter: filter}
+	meta := model.WriteMeta{ScopeCommitment: page.ScopeCommitment, IdempotencyKey: "ad000000000000000000000000000002"}
+	head := storeMeta(t, f.store).Head
+	setBlocked(false, "ad000000000000000000000000000003")
+	if storeMeta(t, f.store).Head != head {
+		t.Fatal("workflow update advanced core Head")
+	}
+
+	for _, certified := range []bool{false, true} {
+		if certified {
+			f.publish(t, nil, lockedCheck{})
+			head = storeMeta(t, f.store).Head
+		}
+		probed := false
+		_, err := f.service.CommitClaimNextEmpty(ctx, actor, req, meta, func(ctx context.Context, r driver.Reader) (bool, error) {
+			probed = true
+			items, err := f.service.ReadyCandidates(ctx, actor, ready, r)
+			if certified && (err != nil || len(items) != 1 || items[0].ID != member) {
+				t.Fatalf("certified terminal candidates: %+v, %v; want %s", items, err, member)
+			}
+			return len(items) > 0, err
+		})
+		if !probed || !errors.Is(err, port.ErrClaimNextReady) || storeMeta(t, f.store).Head != head {
+			t.Fatalf("certified=%t: probed=%t, error=%v, expected a restart without publishing the null", certified, probed, err)
+		}
 	}
 }

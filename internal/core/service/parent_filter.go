@@ -59,6 +59,22 @@ func validReadyParentRef(ref model.Ref) bool {
 	return driver.ValidateHierarchyRef(ref) == nil
 }
 
+// A source restore may bind an opaque item ID in its authenticated plan.
+// A checkpoint fact needs that binding. A caller's filter accepts the source
+// address syntax without revealing which IDs the restore actually bound.
+func (s *Service) validScopedParentFact(ref model.Ref) bool {
+	if workflowRef(ref) && model.ValidateStoredLinkIdentity("parent-child", ref) == nil {
+		if _, bound := s.SourceWorkflowProject(ref); bound {
+			return true
+		}
+	}
+	return validReadyParentRef(ref)
+}
+
+func (s *Service) acceptsSourceParentFilter(ref model.Ref) bool {
+	return workflowRef(ref) && model.ValidateStoredLinkIdentity("parent-child", ref) == nil && s.SourceRuntimeInstalled()
+}
+
 // mixedReadyParentFilter traverses the certified ordinary hierarchy index and
 // complete typed parent facts from the already captured provider image. Source
 // presence resolves identity; it never supplies ordinary parent membership.
@@ -221,7 +237,8 @@ func mixedReadyParentFilter(ctx context.Context, r driver.Reader, filter *Filter
 // resolver and fetch additional ancestors from its pinned reader. Workflow
 // ancestors can live outside membership and remain owner checked.
 func scopedReadyParentFilter(ctx context.Context, r driver.Reader, root string, snapshot workflowplugin.ReadySnapshot, resolver *workflowCoreResolver, members map[string]bool, includeEphemeral bool, limits ScopeBudget) (mixedReadyParents, error) {
-	if !validReadyParentRef(model.RefByID(root, "0")) {
+	rootRef := model.RefByID(root, "0")
+	if !validReadyParentRef(rootRef) && !resolver.service.acceptsSourceParentFilter(rootRef) {
 		return mixedReadyParents{}, failure("invalid_params", "filter.parent requires a branch-zero bead or workflow item ID")
 	}
 	limits, err := limits.normalized()
@@ -270,7 +287,7 @@ func scopedReadyParentFilter(ctx context.Context, r driver.Reader, root string, 
 				parent = ordinary
 			}
 		}
-		if parent != nil && !validReadyParentRef(*parent) {
+		if parent != nil && !resolver.service.validScopedParentFact(*parent) {
 			return parentNode{}, failure("unsupported", "invalid scoped parent fact")
 		}
 		n := parentNode{parent: parent, workflow: isWorkflow, present: active || durable}

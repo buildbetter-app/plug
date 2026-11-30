@@ -117,7 +117,7 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 				if scopeMembers != nil {
 					// Every ordinary row, including inverse-index children, has
 					// its resolved HierarchyParent from decodeDocument.
-					if !validReadyParentRef(relation.To) || row.doc.Parent != nil && !sameResolvedRef(*row.doc.Parent, relation.To) {
+					if !s.validScopedParentFact(relation.To) || row.doc.Parent != nil && !sameResolvedRef(*row.doc.Parent, relation.To) {
 						return BlockedPage{}, failure("unsupported", "invalid or conflicting scoped parent facts")
 					}
 				} else if row.doc.Parent != nil && row.doc.Parent.ID != relation.To.ID {
@@ -195,11 +195,15 @@ func (s *Service) blockedItems(ctx context.Context, r driver.Reader, req ReadyRe
 	if err != nil {
 		return nil, err
 	}
+	opaqueSourceParent := false
 	if req.Filter != nil && req.Filter.Parent != "" {
 		ref := model.RefByID(req.Filter.Parent, model.Natural64(0))
 		if scopeMembers != nil {
 			if !validReadyParentRef(ref) {
-				return nil, failure("invalid_params", "filter.parent requires a branch-zero bead or workflow item ID")
+				if !s.acceptsSourceParentFilter(ref) {
+					return nil, failure("invalid_params", "filter.parent requires a branch-zero bead or workflow item ID")
+				}
+				opaqueSourceParent = true
 			}
 		} else if err := driver.ValidateHierarchyRef(ref); err != nil {
 			return nil, failure("invalid_params", "filter.parent requires a branch-zero bead ID")
@@ -242,6 +246,12 @@ func (s *Service) blockedItems(ctx context.Context, r driver.Reader, req ReadyRe
 				return nil, err
 			}
 		}
+	}
+	// For opaque imported selectors, hidden and unbound IDs yield the same
+	// empty page. Existing ordinary and native parent filters retain their
+	// descendant selection semantics.
+	if opaqueSourceParent && !visible[req.Filter.Parent] {
+		return []BlockedBead{}, nil
 	}
 	items := []BlockedBead{}
 	for _, id := range subjects {

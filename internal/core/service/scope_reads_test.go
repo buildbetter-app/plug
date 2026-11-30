@@ -284,4 +284,20 @@ func TestScopedParentFilterFollowsOnlyVisibleProviderAncestors(t *testing.T) {
 	if err != nil || len(result.workflow) != 0 {
 		t.Fatalf("unreadable parent treated as ancestry: %v, %v", result.workflow, err)
 	}
+
+	visible = true
+	bridge = workflowplugin.ItemPrefix + "restored"
+	bridgeRef = model.RefByID(bridge, "0")
+	_, err = check(ScopeBudget{})
+	wantCode(t, err, "unsupported")
+	f.svc.source.Store(&sourceWorkflow{active: map[string]string{bridge: "original-project"}})
+	for _, invalid := range []model.Ref{model.RefByID(bridge, "1"), model.RefByKey(bridge), model.RefByID(bridge+"\xff", "0")} {
+		if f.svc.acceptsSourceParentFilter(invalid) || f.svc.validScopedParentFact(invalid) {
+			t.Fatalf("invalid source parent accepted: %+v", invalid)
+		}
+	}
+	result, err = check(ScopeBudget{})
+	if err != nil || !result.workflow[member] {
+		t.Fatalf("restored parent did not supply the scoped ancestry: %v, %v", result.workflow, err)
+	}
 }

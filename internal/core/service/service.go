@@ -840,12 +840,8 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	var exhaustedConflict error
 	repeatedConflictThisPass := false
 	conflictRestarts := 0
-	agent := ""
-	if req.Scope != nil {
-		agent = meta.Agent
-	}
 	for {
-		page, err := s.ClaimNextReadyPage(ctx, by, ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, Agent: agent, ViewID: req.ViewID, Filter: req.Filter, Limit: 1000, Position: position, ClaimNextSeed: selectionSeed, claimNext: true})
+		page, err := s.ClaimNextReadyPage(ctx, by, ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, Agent: meta.Agent, ViewID: req.ViewID, Filter: req.Filter, Limit: 1000, Position: position, ClaimNextSeed: selectionSeed, claimNext: true})
 		if err != nil {
 			return nil, err
 		}
@@ -994,7 +990,13 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 				}
 				return false, err
 			}
-			return next(context.WithValue(ctx, scopedTerminalKey{}, scopedTerminal{image, meta.Agent}), reader)
+			ready, err := next(context.WithValue(ctx, scopedTerminalKey{}, scopedTerminal{image, meta.Agent}), reader)
+			if errors.Is(err, driver.ErrCheckpointConflict) {
+				// Reading certified membership can observe a newer checkpoint
+				// before the publication fence gets a chance to compare it.
+				return false, port.ErrClaimNextReady
+			}
+			return ready, err
 		}
 	} else if req.Scope == nil && provider != nil {
 		if meta.DryRun {

@@ -51,13 +51,9 @@ func TestScopedTerminalClaimNextFencesLateWorkflowCandidate(t *testing.T) {
 	key.Method = "bead.claimNext"
 	key.ScopeCommitment = "selected-members"
 	req := ClaimNextRequest{Project: "selected", Scope: &ScopeSelector{Type: "project", ID: "selected", Relation: "member"}}
-	// Only one of the two items joined the queue. Supplying its already
-	// selected membership isolates the post-selection race from index setup.
+	// This test isolates the Writer's checkpoint fence. The migrated queue
+	// regression exercises membership and the certificate on its own ledger.
 	members := map[string]bool{}
-	ready := ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeCommitment: key.ScopeCommitment, readyGraph: &readyGraphSelection{
-		owner: s, image: &retainedReadyGraph{asOf: AsOf{Revision: before.Head, Incarnation: before.Incarnation},
-			graph: map[string]storedBead{}, scopeMembers: members, scopeCommitment: key.ScopeCommitment},
-	}}
 	var late string
 	s.writer = interleavedTerminalWriter{writer, func() {
 		run, err := s.workflowProvider().Invoke(ctx, anonymous, rollbackWorkflowRequest(), meta(t))
@@ -71,14 +67,19 @@ func TestScopedTerminalClaimNextFencesLateWorkflowCandidate(t *testing.T) {
 		called := false
 		_, err := s.CommitClaimNextEmpty(ctx, anonymous, req, key, func(ctx context.Context, reader driver.Reader) (bool, error) {
 			called = true
-			items, err := s.ReadyCandidates(ctx, anonymous, ready, reader)
+			terminal, ok := ctx.Value(scopedTerminalKey{}).(scopedTerminal)
+			if !ok || terminal.image == nil || terminal.agent != key.Agent {
+				t.Fatal("missing pinned provider or caller agent in terminal probe")
+			}
+			image, err := terminal.image.ReadySnapshotWithResolverAndCoreForScope(ctx, anonymous, nil,
+				workflowMeta(anonymous, "bead.ready", req.Project, terminal.agent), true, nil, nil, members)
 			if err != nil {
 				return false, err
 			}
-			if len(items) != pass || pass == 1 && items[0].ID != late {
-				t.Fatalf("terminal pass %d candidates=%v, selected member=%q", pass, items, late)
+			if len(image.Items) != pass || pass == 1 && image.Items[0].ID != late {
+				t.Fatalf("terminal pass %d candidates=%v, selected member=%q", pass, image.Items, late)
 			}
-			return len(items) != 0, nil
+			return len(image.Items) != 0, nil
 		})
 		if !called || !errors.Is(err, port.ErrClaimNextReady) {
 			t.Fatalf("terminal pass %d called=%t err=%v", pass, called, err)

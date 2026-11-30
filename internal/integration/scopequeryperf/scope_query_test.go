@@ -391,24 +391,6 @@ func TestMarkedAnonymousScopeReadyHonorsNodeReadPolicy(t *testing.T) {
 	}
 }
 
-func (f *fixture) record(t *testing.T, r driver.Reader, id model.Ref) driver.Record {
-	t.Helper()
-	rows, err := r.Get(t.Context(), []model.Ref{id})
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("lookup %s: rows=%d error=%v", id.ID, len(rows), err)
-	}
-	return rows[0]
-}
-func (f *fixture) current(t *testing.T, id model.Ref) driver.Record {
-	t.Helper()
-	m := storeMeta(t, f.store)
-	r, err := f.store.Read(t.Context(), driver.View{Incarnation: m.Incarnation, At: &m.Head})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	return f.record(t, r, id)
-}
 func (f *fixture) assertMembership(t *testing.T, revision model.Revision, id string, present bool) {
 	t.Helper()
 	m := storeMeta(t, f.store)

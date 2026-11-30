@@ -11,6 +11,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync/atomic"
@@ -93,6 +95,26 @@ func storeMeta(t *testing.T, s driver.Store) driver.Meta {
 	}
 	return m
 }
+func (f *fixture) record(t *testing.T, r driver.Reader, id model.Ref) driver.Record {
+	t.Helper()
+	rows, err := r.Get(t.Context(), []model.Ref{id})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("lookup %s: rows=%d error=%v", id.ID, len(rows), err)
+	}
+	return rows[0]
+}
+
+func (f *fixture) current(t *testing.T, id model.Ref) driver.Record {
+	t.Helper()
+	m := storeMeta(t, f.store)
+	r, err := f.store.Read(t.Context(), driver.View{Incarnation: m.Incarnation, At: &m.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	return f.record(t, r, id)
+}
+
 func openFixture(t *testing.T, engine string, size int, nested bool) *fixture {
 	return openScopeStore(t, engine, size, nested, true)
 }
@@ -276,9 +298,20 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 	}
 	f.service = f.newService(t)
 	f.build = ontologyops.NewCoverageBuilder(store, f.service.ScopeSourceAdmission)
-	f.seed(t)
+	// Checkpoint only the disposable 100k SQLite setup, between committed
+	// transactions. All services and timed public requests use the stock driver.
+	var wal fixtureWAL
+	if engine == "sqlite" && size == cohortSize {
+		wal.path = dsn
+	}
+	seedStart := time.Now()
+	seedCommits := f.seed(t, &wal)
+	if size == cohortSize {
+		t.Logf("SCOPE_SEED engine=%s items=%d seed_commits=%d seed_elapsed=%s", engine, 2*size, seedCommits, time.Since(seedStart))
+	}
 	f.source = f.current(t, f.source.Ref)
 	f.publish(t, nil, lockedCheck{})
+	wal.checkpoint(t)
 	if migrated {
 		// Measure a live ordinary Head after publication, including across
 		// independently rebound cold services. No explicit recertification.
@@ -286,6 +319,7 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 		if err != nil {
 			t.Fatal(err)
 		}
+		wal.checkpoint(t)
 		f.head = storeMeta(t, store).Head
 		if f.head == f.source.Revision {
 			t.Fatal("ordinary commit did not advance Head")
@@ -295,6 +329,9 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 		}
 		f.issueCredentials(t)
 		f.public = f.newGuarded(t)
+	}
+	if wal.path != "" {
+		t.Logf("SCOPE_SEED_WAL checkpoints=%d max_pre_checkpoint_bytes=%d max_post_checkpoint_bytes=%d final_post_checkpoint_bytes=%d", wal.checkpoints, wal.maxBefore, wal.maxAfter, wal.lastAfter)
 	}
 	return f
 }
@@ -444,9 +481,60 @@ func (f *fixture) newService(t *testing.T, nodeAccess ...service.Option) *servic
 
 func idFor(cohort string, i int) string { return fmt.Sprintf("%s-item-%05d", cohort, i) }
 func edgeRef(src, dst string) model.Ref { return ref("edge/" + src + "/" + dst) }
-func (f *fixture) seed(t *testing.T) {
+
+// WAL sizes are sampled at committed setup boundaries. A lease heartbeat may
+// append fresh frames immediately after a successful truncating checkpoint.
+type fixtureWAL struct {
+	path                           string
+	checkpoints                    int
+	maxBefore, maxAfter, lastAfter int64
+}
+
+func (w *fixtureWAL) checkpoint(t *testing.T) {
 	t.Helper()
+	if w.path == "" {
+		return
+	}
+	size := func() int64 {
+		st, err := os.Stat(w.path + "-wal")
+		if os.IsNotExist(err) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Size()
+	}
+	before := size()
+	w.maxBefore = max(w.maxBefore, before)
+	dsn := url.URL{Scheme: "file", Path: w.path, RawQuery: "_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var busy, logFrames, checkpointed int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA main.wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil || busy != 0 || logFrames != 0 || checkpointed != 0 {
+		t.Fatalf("SQLite fixture checkpoint: busy=%d log=%d checkpointed=%d wal_bytes=%d error=%v", busy, logFrames, checkpointed, before, err)
+	}
+	w.checkpoints++
+	w.lastAfter = size()
+	w.maxAfter = max(w.maxAfter, w.lastAfter)
+	const maxRetainedBytes = 100_000_000
+	if w.lastAfter >= maxRetainedBytes {
+		t.Fatalf("SQLite fixture retained %d WAL bytes after checkpoint, want <%d", w.lastAfter, maxRetainedBytes)
+	}
+}
+
+func (f *fixture) seed(t *testing.T, wal *fixtureWAL) int {
+	t.Helper()
+	// SQLite dense query ranks are rebuilt on each publication. Scale the
+	// batch with the cohort so each has at most 32 such rebuilds. For 50k
+	// issues per cohort, each batch covers at most 1,563 issue/edge groups.
+	const partitions = 32
+	issuesPerBatch := max(16, (f.cohortSize+partitions-1)/partitions)
 	var batch []conformance.FixtureChange
+	var commits int
 	head, err := storeMeta(t, f.store).Head.Uint64()
 	if err != nil {
 		t.Fatal(err)
@@ -467,7 +555,10 @@ func (f *fixture) seed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			batch = nil
+			commits++
+			clear(batch)
+			batch = batch[:0]
+			wal.checkpoint(t)
 		}
 	}
 	add := func(r driver.Record) {
@@ -476,9 +567,6 @@ func (f *fixture) seed(t *testing.T) {
 			change.Graph = &conformance.FixtureGraphSource{}
 		}
 		batch = append(batch, change)
-		if len(batch) == 48 {
-			flush()
-		}
 	}
 	if !f.migrated {
 		add(f.source)
@@ -540,7 +628,11 @@ func (f *fixture) seed(t *testing.T) {
 			if status == "todo" {
 				f.groups[id] = typ
 			}
+			if (i+1)%issuesPerBatch == 0 {
+				flush()
+			}
 		}
+		flush()
 	}
 	if !f.migrated {
 		for _, visibility := range []string{"dense", "sparse"} {
@@ -548,6 +640,7 @@ func (f *fixture) seed(t *testing.T) {
 		}
 	}
 	flush()
+	return commits
 }
 
 // Populate post-cutover fixtures in bounded changesets. Each new ordinary

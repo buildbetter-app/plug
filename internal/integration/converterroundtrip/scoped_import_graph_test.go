@@ -62,9 +62,11 @@ func TestImportedWorkflowGraphUsesSelectedScope(t *testing.T) {
 		t.Fatalf("resolve restored active source address: ref=%+v found=%v err=%v", member, found, err)
 	}
 	peer := model.RefByID("empty-1", "0")
+	child := model.RefByID("demo-7", "0")
 	for i, link := range []workflow.LinkRequest{
 		{From: member, To: peer, Kind: "blocks"},
 		{From: peer, To: member, Kind: "tracks"},
+		{From: child, To: member, Kind: "parent-child"},
 	} {
 		if _, err := provider.Link(ctx, owner, link, model.WriteMeta{Method: "bead.link", Project: physical, IdempotencyKey: fmt.Sprintf("%032x", i+1)}); err != nil {
 			t.Fatal(err)
@@ -108,6 +110,37 @@ func TestImportedWorkflowGraphUsesSelectedScope(t *testing.T) {
 	}
 	if err := guard.Service.InstallSourceWorkflow(ctx, provider, profile, *report.SourcePlanes, *report.Receipt); err != nil {
 		t.Fatal(err)
+	}
+
+	// The core child and the imported parent share a physical project and a
+	// primary scope. The parent's opaque ID is bound by the restore plan.
+	primary := service.ScopeSelector{Type: "collection", ID: "scope-demo"}
+	primaryRoute, found := routes.Project(primary.ID)
+	if !found || primaryRoute != physical {
+		t.Fatalf("primary scope route %q", primaryRoute)
+	}
+	for _, tc := range []struct {
+		caller    model.PrincipalRef
+		parent    string
+		wantChild bool
+	}{
+		{owner, member.ID, true},
+		{owner, "workflow:item/not-imported", false},
+		{model.PrincipalRef{Kind: "user", ID: "user:other-owner"}, member.ID, false},
+	} {
+		page, err := guard.Service.Blocked(ctx, tc.caller, service.ReadyRequest{
+			Project: primaryRoute, Scope: &primary, Filter: &service.Filter{Parent: tc.parent},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.wantChild {
+			if len(page.Items) != 1 || page.Items[0].Bead.ID != child.ID || page.Items[0].Bead.Parent != member.ID {
+				t.Fatalf("imported parent did not select its blocked child: %+v", page)
+			}
+		} else if len(page.Items) != 0 {
+			t.Fatalf("unseen parent selected a child: %+v", page)
+		}
 	}
 
 	for _, tc := range []struct {

@@ -74,9 +74,11 @@ func TestScopedBlockedRetainedParents(t *testing.T) {
 				return page.Items
 			}
 			items := blocked(scope, nil, child, grandchild)
-			if item := items[0]; !item.Bead.ParentHidden || item.Bead.Parent != "" || len(item.Bead.Links) != 0 ||
-				item.HiddenBlockers != 1 || len(item.BlockedBy) != 0 {
-				t.Fatalf("outside parent must count as a hidden reason: %+v", item)
+			for _, item := range []service.BlockedBead{items[0], blocked(scope, &service.Filter{Parent: parent}, child)[0]} {
+				if !item.Bead.ParentHidden || item.Bead.Parent != "" || len(item.Bead.Links) != 0 ||
+					item.HiddenBlockers != 1 || len(item.BlockedBy) != 0 {
+					t.Fatalf("outside ordinary parent must count as a hidden reason: %+v", item)
+				}
 			}
 			for _, item := range []service.BlockedBead{items[1], blocked(scope, &service.Filter{Parent: child}, grandchild)[0]} {
 				if item.Bead.ParentHidden || item.Bead.Parent != child || len(item.Bead.Links) != 1 ||
