@@ -1328,7 +1328,7 @@ func TestStockMarkedWorkflowRelationsRequireCurrentScopeAndEndpointAuthority(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := composition.Open(ctx, composition.Config{
+	config := composition.Config{
 		Driver: "sqlite", DSN: path, AuthMode: "authenticated",
 		Auth: authn.Config{Provider: keys},
 		Ontology: &composition.OntologyConfig{
@@ -1343,7 +1343,51 @@ func TestStockMarkedWorkflowRelationsRequireCurrentScopeAndEndpointAuthority(t *
 			}
 			return nil
 		},
+	}
+	targets := []struct{ name, target string }{
+		{"workflow-to-workflow", issued.Items[1].ID},
+		{"workflow-to-ordinary", "task-1"},
+	}
+	t.Run("read_policy_without_write_authority", func(t *testing.T) {
+		readOnlyPolicy := config
+		readOnlyOntology := *config.Ontology
+		readOnlyOntology.Authorizer, readOnlyOntology.EventContext = nil, nil
+		readOnlyPolicy.Ontology = &readOnlyOntology
+		allowScope = true
+		rt, err := composition.Open(ctx, readOnlyPolicy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := rt.Close(context.Background()); err != nil {
+				t.Errorf("close read-only-policy composition: %v", err)
+			}
+		}()
+		selected, err := client.NewScoped(authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}, scope, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := rt.Store.(driver.CheckpointStore)
+		before, err := store.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, target := range targets {
+			for j, method := range []string{"bead.link", "bead.unlink"} {
+				params := map[string]any{"from": model.NodeRefByID(issued.Items[0].ID), "to": model.NodeRefByID(target.target), "kind": "related"}
+				got, err := selected.Call(ctx, method, params, fmt.Sprintf("%032x", i*2+j+1))
+				var refusal *wire.Error
+				if !errors.As(err, &refusal) || refusal.Data.Code != "authz_unavailable" || got.Replayed || len(got.JSON) != 0 {
+					t.Errorf("%s %s without write authority: %+v %v", target.name, method, got, err)
+				}
+				after, err := store.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+				if err != nil || after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+					t.Fatalf("refused %s changed provider checkpoint: %v", method, err)
+				}
+			}
+		}
 	})
+	rt, err := composition.Open(ctx, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1361,10 +1405,7 @@ func TestStockMarkedWorkflowRelationsRequireCurrentScopeAndEndpointAuthority(t *
 		}
 		return cp
 	}
-	for _, tc := range []struct{ name, target string }{
-		{"workflow-to-workflow", issued.Items[1].ID},
-		{"workflow-to-ordinary", "task-1"},
-	} {
+	for _, tc := range targets {
 		t.Run(tc.name, func(t *testing.T) {
 			params := map[string]any{"from": model.NodeRefByID(issued.Items[0].ID), "to": model.NodeRefByID(tc.target), "kind": "related"}
 			for _, method := range []string{"bead.link", "bead.unlink"} {

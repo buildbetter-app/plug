@@ -168,6 +168,13 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 		service.WithMemoryReadAuthorizer(service.MemoryReadAuthorizerFunc(func(_ context.Context, who model.PrincipalRef, memory service.Memory) (bool, error) {
 			return who.ID == by.ID && memory.Key != "denied-memory", nil
 		})),
+		service.WithNodeWriteReferenceAccess(func(_ context.Context, who model.PrincipalRef, current driver.Reader, target model.Ref, method string) error {
+			if who.ID == by.ID && current.Snapshot().At != nil && method == "bead.link" &&
+				(target.ID == issued.Items[0].ID || target.ID == issued.Items[1].ID) {
+				return nil
+			}
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}),
 		service.WithNodeReferenceAccess("", func(_ context.Context, who model.PrincipalRef, current driver.Reader, target model.Ref) error {
 			checks[target.ID]++
 			if who.ID != by.ID || current.Snapshot().At == nil {

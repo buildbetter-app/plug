@@ -54,9 +54,14 @@ func (c *Catalog) installScopeContract(components schemaObject) {
 	delete(result["oneOf"].([]any)[1].(schemaObject), "required")
 	item := schemas["ScopedWorkflowItem"].(schemaObject)
 	item["oneOf"].([]any)[0].(schemaObject)["required"] = []any{"plugin"}
-	schemas["ScopedWorkflowDemoteResult"] = requiredObject(schemaObject{
-		"run": component("ScopedWorkflowRun"), "item": component("ScopedWorkflowItem"),
-	})
+	// A demotion can commit even when neither its run nor its item is readable.
+	schemas["ScopedWorkflowDemoteResult"] = schemaObject{
+		"type": "object",
+		"properties": schemaObject{
+			"run": component("ScopedWorkflowRun"), "item": component("ScopedWorkflowItem"),
+		},
+		"additionalProperties": false,
+	}
 	meta := copySchema(schemas["ScopedMeta"])
 	properties(meta)["scope"] = component("ScopeSelector")
 	schemas["ScopedMeta"] = meta

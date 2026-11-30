@@ -114,10 +114,21 @@ func migratedShadowWithHistory(t *testing.T, maxMemberships int, seed func(drive
 	create := func(ref model.Ref, project string) model.Op {
 		return model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Type: "issue", Project: project, Fields: map[string]any{"title": ref.ID}}}
 	}
-	if _, err := writer.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{create(task, "Former"), create(gone, "Retired")}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("c", 32)}); err != nil {
+	created, err := writer.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{create(task, "Former"), create(gone, "Retired")}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("c", 32)})
+	if err != nil {
 		t.Fatal(err)
 	}
-	current := conformance.FixtureChange{Ref: task, Kind: "bead", Op: model.OpPatch, Graph: &conformance.FixtureGraphSource{}, Body: testJSON(t, map[string]any{"type": "issue", "id": task.ID, "project": "Current", "fields": map[string]any{"title": task.ID, "status": "todo"}})}
+	// Simulate a project move while preserving the real creation timestamp
+	// and other core fields from the Writer's original image.
+	if len(created.Results) != 2 || created.Results[0].Ref.ID != task.ID {
+		t.Fatalf("unexpected initial records: %+v", created.Results)
+	}
+	var moved map[string]json.RawMessage
+	if err := json.Unmarshal(created.Results[0].Record, &moved); err != nil {
+		t.Fatal(err)
+	}
+	moved["project"] = json.RawMessage(`"Current"`)
+	current := conformance.FixtureChange{Ref: task, Kind: "bead", Op: model.OpPatch, Graph: &conformance.FixtureGraphSource{}, Body: testJSON(t, moved)}
 	changes := []conformance.FixtureChange{current}
 	if !protectInitialEvents {
 		changes = append([]conformance.FixtureChange{ontologyChange}, changes...)

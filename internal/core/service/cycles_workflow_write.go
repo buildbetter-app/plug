@@ -135,6 +135,9 @@ func (s *Service) scopedWorkflowRelation(ctx context.Context, by model.Principal
 	if err != nil {
 		return port.WriteOutcome{}, err
 	}
+	if s.nativeWriteAuthorizer == nil && s.nodeWriteAccess == nil {
+		return port.WriteOutcome{}, failure("authz_unavailable", "current workflow relation authorization is unavailable")
+	}
 	link := &model.LinkOp{From: req.From, To: req.To, LinkKind: req.Kind, Properties: req.Properties.Clone(), Metadata: req.Metadata}
 	changes := make([]port.Change, 0, 2)
 	for _, ref := range []model.Ref{req.From, req.To} {
@@ -173,7 +176,7 @@ func (s *Service) scopedWorkflowRelation(ctx context.Context, by model.Principal
 		if s.authorizationInstalled != nil && s.authorizationInstalled() || s.nativeWritePolicyInstalled != nil && s.nativeWritePolicyInstalled() {
 			return failure("authz_unavailable", "current workflow relation authorization is unavailable")
 		}
-		return nil
+		return nil // Both endpoints passed the configured point write policy above.
 	}
 	var outcome port.WriteOutcome
 	prepared, err := s.workflow.PrepareOperations(ctx, func(staged *workflowplugin.Provider) error {

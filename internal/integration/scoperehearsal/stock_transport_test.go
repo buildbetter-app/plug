@@ -22,6 +22,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/cli"
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
@@ -791,7 +792,9 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 func TestStockMarkedScopeHandlersShareAuthority(t *testing.T) {
 	ctx := t.Context()
 	// Every replayed image must have an ontology at its own revision.
-	path, proof, _ := migratedShadowWithHistory(t, 1, nil, true)
+	path, proof, _ := migratedShadowWithHistory(t, 1, nil, true, func(source *ontology.Source) {
+		source.Base.Workflows["issue"] = ontology.DeclaredDefaultDocument().Workflows["issue"]
+	})
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 	rt, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, DefaultScope: &scope,
@@ -898,7 +901,13 @@ func TestStockMarkedScopeHandlersShareAuthority(t *testing.T) {
 	key := strings.Repeat("9", 32)
 	filter := map[string]any{"filter": map[string]any{"resources": []string{"task-1"}}}
 	claim := call("bead.claimNext", filter, key)
-	if !bytes.Contains(claim, []byte("task-1")) || !bytes.Equal(claim, call("bead.claimNext", filter, key)) {
-		t.Fatalf("scoped queue or retained receipt: %s", claim)
+	var claimed model.Commit
+	if err := json.Unmarshal(claim, &claimed); err != nil || len(claimed.Results) != 1 ||
+		claimed.Results[0].Ref.ID != "task-1" || claimed.LeaseExpiresAt == nil || claimed.LeaseTtlMs == nil {
+		t.Fatalf("scoped queue claim: %s (%v)", claim, err)
+	}
+	replay, err := selected.Call(ctx, "bead.claimNext", filter, key)
+	if err != nil || !replay.Replayed || !bytes.Equal(claim, replay.JSON) {
+		t.Fatalf("scoped queue receipt: first %s, replay %+v (%v)", claim, replay, err)
 	}
 }
