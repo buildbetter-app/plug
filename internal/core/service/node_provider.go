@@ -109,7 +109,10 @@ func (s *Service) scopedWorkflowPointAccess(ctx context.Context, by model.Princi
 		if req.readyGraph == nil || req.readyGraph.scopeCommitment == "" || !req.readyGraph.scopeMembers[ref.ID] {
 			return false, nil
 		}
-		return s.readScopedWorkflowPoint(ctx, by, r, req.Project, partition, ref, func() error {
+		// A claim probe only selects candidates. The caller's write permit decides
+		// whether it may claim one, so public read policy must not drop a member
+		// of a scope the principal may modify without reading.
+		return s.readScopedWorkflowPoint(ctx, by, r, req.Project, partition, ref, req.claimNext, func() error {
 			return active(ctx, by, ref, workflowMeta(by, "bead.get", partition, req.Agent))
 		})
 	}
@@ -117,8 +120,10 @@ func (s *Service) scopedWorkflowPointAccess(ctx context.Context, by model.Princi
 
 // readScopedWorkflowPoint applies the point policy to a certified member using
 // the selected route. A nil check means the pinned report already proved owner
-// visibility in the physical provider partition.
-func (s *Service) readScopedWorkflowPoint(ctx context.Context, by model.PrincipalRef, r driver.Reader, project, partition string, ref model.Ref, check func() error) (bool, error) {
+// visibility in the physical provider partition. A claim probe keeps every
+// membership, identity, partition and owner check, and leaves the public point
+// read of a provider-owned item to the write permit the claim itself must pass.
+func (s *Service) readScopedWorkflowPoint(ctx context.Context, by model.PrincipalRef, r driver.Reader, project, partition string, ref model.Ref, claimProbe bool, check func() error) (bool, error) {
 	if !workflowRef(ref) || !ref.Branch.IsZero() || partition == "" {
 		return false, nil
 	}
@@ -146,7 +151,7 @@ func (s *Service) readScopedWorkflowPoint(ctx context.Context, by model.Principa
 		if check != nil {
 			err = check()
 		}
-		if err == nil {
+		if err == nil && !claimProbe {
 			point := scopedWorkflowPoint{ref: ref, project: project, imported: imported}
 			err = s.authorizeNodeReference(context.WithValue(ctx, scopedWorkflowPointKey{}, point), by, r, ref)
 		}

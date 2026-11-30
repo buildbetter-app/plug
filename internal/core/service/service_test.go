@@ -2525,3 +2525,33 @@ func TestNodeMarkerCheckKeepsTheObservationErrorWhenCloseAlsoFails(t *testing.T)
 		t.Fatalf("a failed observation was cached: %+v", cached)
 	}
 }
+
+// A claimNext walk skips a candidate that lost a race. It must not skip the denial
+// of a retained receipt's scope proof, which is this request's answer: moving on
+// would claim a different item under the same idempotency key.
+func TestClaimNextWalkNeverSkipsARetainedReceiptRefusal(t *testing.T) {
+	typed := func(code, message string) error {
+		return &model.Error{Data: model.ErrorData{Code: code}, Message: message}
+	}
+	for _, code := range []string{"precondition_failed", "forbidden", "not_found"} {
+		if !claimNextRace(typed(code, "")) {
+			t.Fatalf("%s from a candidate is a lost race", code)
+		}
+		if claimNextRace(pipeline.ScopeReplayRefusal(typed(code, ""))) {
+			t.Fatalf("%s from a retained receipt's scope proof was skipped as a race", code)
+		}
+	}
+	// Only a denial of the proof is marked. A transient failure while checking it
+	// keeps its own classification, and a stale snapshot is still retried.
+	for code, marked := range map[string]bool{"precondition_failed": true, "forbidden": true, "not_found": true, "write_conflict": false, "internal_error": false, "busy": false} {
+		got := refusedScopeProof(typed(code, ""))
+		var out *model.Error
+		if !errors.As(got, &out) || out.Data.Code != code || pipeline.IsScopeReplayRefusal(got) != marked {
+			t.Fatalf("%s: marked=%v, want %v (%v)", code, pipeline.IsScopeReplayRefusal(got), marked, got)
+		}
+	}
+	plain := errors.New("storage failed")
+	if refusedScopeProof(plain) != plain || refusedScopeProof(nil) != nil {
+		t.Fatal("a non-typed error must pass through unchanged")
+	}
+}

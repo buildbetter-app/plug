@@ -694,7 +694,7 @@ func (s *Service) writeWorkflowClaimNextReceipt(ctx context.Context, by model.Pr
 		}
 		if replayed && scope != nil {
 			if err := s.recheckWorkflowClaimNextScope(ctx, by, meta.Project, scope, budget, receipt); err != nil {
-				return port.WriteOutcome{}, err
+				return port.WriteOutcome{}, refusedScopeProof(err)
 			}
 		}
 		if !receipt.Found {
@@ -1169,7 +1169,27 @@ func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.Princip
 	return out, mapped(err)
 }
 
+// refusedScopeProof marks a denial of a retained receipt's scope proof (the item is
+// no longer a member, the scope became empty, access was withdrawn) so a claimNext
+// walk returns it. A transient failure while checking the proof, such as a changed
+// snapshot, keeps its own classification and its retry.
+func refusedScopeProof(err error) error {
+	var value *model.Error
+	if errors.As(err, &value) {
+		switch value.Data.Code {
+		case "precondition_failed", "forbidden", "not_found":
+			return pipeline.ScopeReplayRefusal(err)
+		}
+	}
+	return err
+}
+
 func claimNextRace(err error) bool {
+	// The refusal of a retained receipt's scope proof is this request's answer. It
+	// is never a candidate that lost a race, whatever its code.
+	if pipeline.IsScopeReplayRefusal(err) {
+		return false
+	}
 	var value *model.Error
 	if !errors.As(err, &value) {
 		return false

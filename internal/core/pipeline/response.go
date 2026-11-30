@@ -65,6 +65,23 @@ type scopeReplayError struct{ error }
 
 func (e scopeReplayError) Unwrap() error { return e.error }
 
+// ScopeReplayRefusal marks err as the refusal of a retained receipt whose scope
+// proof no longer holds. It answers the request that replayed the receipt. It is
+// not a lost race between candidates: a claimNext walk must return it, not move on
+// to another candidate under the same idempotency key. The typed error is unchanged.
+func ScopeReplayRefusal(err error) error {
+	if err == nil || IsScopeReplayRefusal(err) {
+		return err
+	}
+	return scopeReplayError{err}
+}
+
+// IsScopeReplayRefusal reports whether err is a retained receipt's refused scope proof.
+func IsScopeReplayRefusal(err error) bool {
+	var scope scopeReplayError
+	return errors.As(err, &scope)
+}
+
 func replayOutcomeError(err error) error {
 	// Preserve current access refusals. Write guards cannot deny an already
 	// committed change when the caller is requesting its durable response.
@@ -73,19 +90,27 @@ func replayOutcomeError(err error) error {
 	if scopeChecked {
 		err = scope.error
 	}
+	// A scope refusal that is returned keeps its mark, so the caller can tell the
+	// denial of a retained receipt from a candidate that lost a race.
+	refuse := func(e error) error {
+		if scopeChecked {
+			return scopeReplayError{e}
+		}
+		return e
+	}
 	var typed *model.Error
 	if errors.As(err, &typed) {
 		switch typed.Data.Code {
 		case "precondition_failed":
 			if scopeChecked {
-				return err
+				return refuse(err)
 			}
 		case "ontology_guard_failed", "write_conflict", "ontology_plan_stale", "stale_snapshot":
 		default:
-			return err
+			return refuse(err)
 		}
 	} else if !errors.Is(err, errStale) && !errors.Is(err, driver.ErrConflict) && !errors.Is(err, driver.ErrCheckpointConflict) {
-		return err
+		return refuse(err)
 	}
 	return &model.Error{Data: model.ErrorData{
 		Code: "busy", Retryable: true, Hint: "Retry the same request and idempotency key to read its stored response.",

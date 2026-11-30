@@ -558,3 +558,38 @@ func (tx *legacyReceiptTx) Commit(ctx context.Context, h driver.ChangesetHeader)
 	h.AttemptID = ""
 	return tx.WriteTx.Commit(ctx, h)
 }
+
+// The refusal of a retained receipt's scope proof stays marked through the replay
+// outcome, so a claimNext walk can tell it from a candidate that lost a race. The
+// typed error a caller sees is unchanged.
+func TestScopeReplayRefusalKeepsItsMarkAndItsTypedError(t *testing.T) {
+	typed := func(code string) *model.Error { return &model.Error{Data: model.ErrorData{Code: code, Hint: "x"}} }
+	for _, code := range []string{"precondition_failed", "forbidden", "not_found"} {
+		got := replayOutcomeError(scopeReplayError{typed(code)})
+		var out *model.Error
+		if !errors.As(got, &out) || out.Data.Code != code || !IsScopeReplayRefusal(got) {
+			t.Fatalf("%s: a scope-checked refusal lost its mark or its type: %v", code, got)
+		}
+	}
+	// A conflict that was only a stale snapshot is retried, not refused, and is not marked.
+	for _, code := range []string{"write_conflict", "stale_snapshot", "ontology_guard_failed"} {
+		got := replayOutcomeError(scopeReplayError{typed(code)})
+		var out *model.Error
+		if !errors.As(got, &out) || out.Data.Code != "busy" || IsScopeReplayRefusal(got) {
+			t.Fatalf("%s: %v", code, got)
+		}
+	}
+	// Without a scope check nothing is marked, and a plain precondition failure is a retry.
+	if got := replayOutcomeError(typed("forbidden")); IsScopeReplayRefusal(got) {
+		t.Fatalf("an unchecked refusal was marked: %v", got)
+	}
+	var out *model.Error
+	if got := replayOutcomeError(typed("precondition_failed")); !errors.As(got, &out) || out.Data.Code != "busy" || IsScopeReplayRefusal(got) {
+		t.Fatalf("an unchecked precondition failure: %v", got)
+	}
+	// The constructor is idempotent, keeps the wrapped error, and refuses nothing for nil.
+	once := ScopeReplayRefusal(typed("forbidden"))
+	if ScopeReplayRefusal(once) != once || ScopeReplayRefusal(nil) != nil || !IsScopeReplayRefusal(once) || IsScopeReplayRefusal(typed("forbidden")) {
+		t.Fatal("ScopeReplayRefusal is not an idempotent mark")
+	}
+}

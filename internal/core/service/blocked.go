@@ -41,7 +41,7 @@ func (s *Service) Blocked(ctx context.Context, by model.PrincipalRef, req ReadyR
 		ref := model.RefByID(bead.ID, "0")
 		if req.Scope != nil && bead.Kind == "workflow.item" {
 			// ScopedBlockedGraph has already checked membership and owner visibility.
-			return s.readScopedWorkflowPoint(ctx, by, r, req.Project, bead.Project, ref, nil)
+			return s.readScopedWorkflowPoint(ctx, by, r, req.Project, bead.Project, ref, false, nil)
 		}
 		return read(bead.Project, ref)
 	})

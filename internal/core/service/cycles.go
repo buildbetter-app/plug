@@ -85,7 +85,7 @@ func (s *Service) Cycles(ctx context.Context, by model.PrincipalRef, req CyclesR
 				return read(ctx, ref)
 			}
 			// The pinned graph supplied an owner-readable member and its partition.
-			return s.readScopedWorkflowPoint(ctx, by, r, req.Project, partition, ref, nil)
+			return s.readScopedWorkflowPoint(ctx, by, r, req.Project, partition, ref, false, nil)
 		}
 	}
 	result, err := s.ReadCyclesWithRouting(ctx, by, r, req, readable)
