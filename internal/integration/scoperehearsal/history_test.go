@@ -898,9 +898,20 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 			len(sets[0].Changes) == 0 || !slices.Contains(sets[0].Changes[0].ChangedPaths, "*") {
 			t.Fatalf("expected a rehearsal migration without event descriptors: %v", err)
 		}
-		_, _, err = (events.HistoryMaterializer{Store: rt.Store}).MaterializeForRead(ctx, sets[0], 0)
-		if !errors.Is(err, driver.ErrUnsupported) || !strings.Contains(err.Error(), "committed changed path is not a JSON Pointer") {
-			t.Fatalf("unexpected migration event diagnostic: %v", err)
+		materializer := events.HistoryMaterializer{Store: rt.Store}
+		internal := 0
+		for i, change := range sets[0].Changes {
+			if change.Ref.ID != model.ScopeMigrationMarkerID && change.Ref.ID != model.ScopeMigrationMappingID {
+				continue
+			}
+			internal++
+			_, _, err := materializer.MaterializeForRead(ctx, sets[0], i)
+			if !errors.Is(err, coreevents.ErrInternalChange) {
+				t.Fatalf("unauthenticated internal migration change %s: %v", change.Ref.ID, err)
+			}
+		}
+		if internal != 2 {
+			t.Fatalf("expected two internal migration changes, got %d", internal)
 		}
 		var out bytes.Buffer
 		session := cli.Session{Client: c, Out: &out, Err: io.Discard}

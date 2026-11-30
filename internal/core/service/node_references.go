@@ -420,15 +420,15 @@ func (s *Service) requirePointWriteSelector(ctx context.Context, meta model.Writ
 		if err := meta.Scope.Validate(); err != nil {
 			return failure("invalid_params", err.Error())
 		}
-		marked, err := s.nodeIdentityEnabled(ctx)
-		if err != nil {
-			return err
-		}
-		if marked {
-			return nil
-		}
 	}
-	return failure("project_required", "supply a project")
+	marked, err := s.nodeIdentityEnabled(ctx)
+	if err != nil {
+		return err
+	}
+	if !marked {
+		return failure("project_required", "supply a project")
+	}
+	return nil
 }
 
 // ScopeWorkflowProject authorizes the target and returns its internal
@@ -439,7 +439,12 @@ func (s *Service) ScopeWorkflowProject(ctx context.Context, by model.PrincipalRe
 		return "", err
 	}
 	defer current.Close()
-	return s.ResolveScopeOverlay(ctx, by, current, scope)
+	if !s.nativeWorkflowPolicy(ctx) || driver.PublicationMethod(ctx) == "bead.get" {
+		if err := s.AuthorizeScopeAt(ctx, by, current, scope); err != nil {
+			return "", err
+		}
+	}
+	return s.WorkflowPartitionAt(ctx, current, scope)
 }
 
 // CheckPresenceScope admits the target and returns readable graph members plus

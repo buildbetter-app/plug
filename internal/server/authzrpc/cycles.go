@@ -25,6 +25,15 @@ func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req 
 		return content.Close()
 	}
 	defer closeContent()
+	if scope := model.ScopeFromContext(ctx); scope != nil && req.IncludeEphemeral {
+		req.Project, err = s.ResolveScopeOverlay(ctx, by, content, *scope)
+		if err != nil {
+			return service.CyclesResult{}, err
+		}
+		if req.Project == "" {
+			req.Project = scope.ID
+		}
+	}
 	caller, err := s.checker.callerFor(ctx, by)
 	if err != nil {
 		return service.CyclesResult{}, authzError(err)

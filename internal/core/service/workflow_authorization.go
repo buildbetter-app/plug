@@ -2,9 +2,15 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -61,6 +67,141 @@ func (s *Service) authorizeNativeWorkflow(ctx context.Context, by model.Principa
 	return bound, nil
 }
 
+type workflowScopeRoute struct {
+	partition string
+	inventory map[string]uint64
+	legacy    bool
+}
+
+// WorkflowPartitionAt resolves private routing from a pinned snapshot. Its
+// caller must separately authorize the read or mutation it is routing.
+func (s *Service) WorkflowPartitionAt(ctx context.Context, r driver.Reader, scope model.ScopeSelector) (string, error) {
+	route, err := s.workflowScopeRouteAt(ctx, r, scope)
+	return route.partition, err
+}
+
+func (s *Service) workflowScopeRouteAt(ctx context.Context, r driver.Reader, scope model.ScopeSelector) (workflowScopeRoute, error) {
+	if _, err := model.EffectiveScope(ctx, &scope); err != nil {
+		return workflowScopeRoute{}, err
+	}
+	policy, err := scopemigration.PolicyAt(ctx, s.store, r)
+	if errors.Is(err, driver.ErrCheckpointConflict) {
+		return s.rebuildWorkflowScopeRoute(ctx, r, scope)
+	}
+	if err != nil {
+		return workflowScopeRoute{}, scopedPolicyError(err)
+	}
+	if policy == nil {
+		return workflowScopeRoute{}, failure(model.CodeUnsupported, "typed scopes require a published migration")
+	}
+	node, err := policy.Target(ctx, scope)
+	if errors.Is(err, scopeclosure.ErrInvalid) || errors.Is(err, driver.ErrNotFound) {
+		return workflowScopeRoute{}, failure("not_found", "scope was not found")
+	}
+	if err != nil {
+		return workflowScopeRoute{}, scopedPolicyError(err)
+	}
+	partition := node.Overlay
+	if partition == "" {
+		partition = scope.ID
+	}
+	original, ok := policy.SourceScope(partition)
+	decl, declared := policy.Ontology.Effective(partition).ScopeType(scope.Type)
+	return workflowScopeRoute{partition, policy.Inventory(), ok && declared && original.ID == scope.ID && original.Type == decl.NodeType}, nil
+}
+
+// A provider-only write can advance its checkpoint beyond the installed
+// index. Authenticate the original installation and rebuild routing from a
+// bounded scan of the exact graph and its complete current checkpoint inventory.
+func (s *Service) rebuildWorkflowScopeRoute(ctx context.Context, r driver.Reader, scope model.ScopeSelector) (workflowScopeRoute, error) {
+	store, ok := s.store.(driver.CheckpointInventoryStore)
+	if !ok {
+		return workflowScopeRoute{}, failure("authz_unavailable", "workflow scope snapshot is unavailable")
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return workflowScopeRoute{}, mapped(err)
+	}
+	view := r.Snapshot()
+	if view.At == nil || !view.Branch.IsZero() || meta.Incarnation != view.Incarnation || meta.Head != *view.At {
+		return workflowScopeRoute{}, failure("write_conflict", "workflow scope snapshot changed")
+	}
+	joint, err := store.ReadCheckpointInventory(ctx, view)
+	if err != nil {
+		return workflowScopeRoute{}, mapped(err)
+	}
+	defer joint.Close()
+	epoch, err := s.identityVerifier.Epoch(ctx, joint)
+	if err != nil {
+		return workflowScopeRoute{}, mapped(err)
+	}
+	if epoch == nil {
+		return workflowScopeRoute{}, failure(model.CodeUnsupported, "typed scopes require a published migration")
+	}
+	ref := model.RefByID(scope.ID, "0")
+	rows, err := joint.Get(ctx, []model.Ref{ref})
+	if err != nil {
+		return workflowScopeRoute{}, mapped(err)
+	}
+	missing := failure("not_found", "scope was not found")
+	if len(rows) != 1 || !sameResolvedRef(rows[0].Ref, ref) || rows[0].Kind != "bead" {
+		return workflowScopeRoute{}, missing
+	}
+	node, err := scopeprojection.MigratedEndpoint(rows[0])
+	if err != nil {
+		return workflowScopeRoute{}, mapped(err)
+	}
+	if node.Archived {
+		return workflowScopeRoute{}, missing
+	}
+	snapshot, err := identityCatalog(ctx, joint, epoch, func(ctx context.Context, r scopecoverage.Reader, source driver.Record, compiled ontology.Snapshot) error {
+		return scopecoverage.VerifyFieldDefinitions(ctx, r, meta.StoreID, source, compiled)
+	})
+	if err != nil {
+		return workflowScopeRoute{}, err
+	}
+	admission, err := s.ScopeSourceAdmission(ctx)
+	if err != nil {
+		return workflowScopeRoute{}, mapped(err)
+	}
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+	provider, err := workflowplugin.ScanScopeCheckpoint(ctx, joint, head, admission)
+	if err != nil {
+		return workflowScopeRoute{}, mapped(err)
+	}
+	bindings, err := scopemigration.ReadPinnedOverlayCatalog(ctx, s.store, joint, snapshot, provider)
+	if err != nil {
+		if errors.Is(err, scopeclosure.ErrBudget) {
+			return workflowScopeRoute{}, failure("scope_too_large", "scope exceeds the closure bound")
+		}
+		if ctx.Err() != nil {
+			return workflowScopeRoute{}, ctx.Err()
+		}
+		return workflowScopeRoute{}, failure("authz_unavailable", "workflow scope snapshot could not be verified")
+	}
+	if !snapshot.Effective(bindings.Members[scope.ID]).ActiveScope(scope.Type, node.Type, node.Status) {
+		return workflowScopeRoute{}, missing
+	}
+	partition := bindings.Targets[scope.ID]
+	if partition == "" {
+		partition = scope.ID
+	}
+	keys, err := joint.CheckpointKeys()
+	if err != nil {
+		return workflowScopeRoute{}, mapped(err)
+	}
+	inventory := make(map[string]uint64, len(keys))
+	for _, key := range keys {
+		checkpoint, err := joint.SourcePlaneCheckpoint(key)
+		if err != nil {
+			return workflowScopeRoute{}, mapped(err)
+		}
+		inventory[key] = checkpoint.Generation
+	}
+	decl, declared := snapshot.Effective(partition).ScopeType(scope.Type)
+	return workflowScopeRoute{partition, inventory, declared && decl.NodeType == node.Type && bindings.OriginalTargets[scope.ID] == partition}, nil
+}
+
 // bindWorkflowScope rechecks the routing identity on one current authority
 // snapshot and requires publication to keep that graph and provider inventory.
 func (s *Service) bindWorkflowScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, project string) (context.Context, error) {
@@ -77,15 +218,14 @@ func (s *Service) bindWorkflowScopeAt(ctx context.Context, by model.PrincipalRef
 	if err != nil {
 		return ctx, err
 	}
-	policy, node, err := s.activeScopeAt(ctx, by, r, scope)
+	if err := s.AuthorizeScopeAt(ctx, by, r, scope); err != nil {
+		return ctx, err
+	}
+	route, err := s.workflowScopeRouteAt(ctx, r, scope)
 	if err != nil {
 		return ctx, err
 	}
-	partition := node.Overlay
-	if partition == "" {
-		partition = scope.ID
-	}
-	if project != "" && partition != project {
+	if project != "" && route.partition != project {
 		return ctx, failure("write_conflict", "scope workflow changed")
 	}
 	meta, err := s.store.Meta(ctx)
@@ -107,12 +247,11 @@ func (s *Service) bindWorkflowScopeAt(ctx context.Context, by model.PrincipalRef
 		return nil
 	}
 	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: *snapshot.At}
-	bound, err := driver.BindWorkflowScopeFence(ctx, head, policy.Inventory(), validate)
+	bound, err := driver.BindWorkflowScopeFence(ctx, head, route.inventory, validate)
 	if err != nil {
 		return bound, mapped(err)
 	}
-	sealed, ok := policy.SourceScope(project)
-	if ok && sealed.ID == scope.ID && sealed.Type == node.Type {
+	if route.legacy {
 		bound = workflowplugin.WithLegacyInvokeReplay(bound)
 	}
 	return bound, nil

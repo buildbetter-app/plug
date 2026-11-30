@@ -471,12 +471,43 @@ func TestMarkedWorkflowInvokeKeepsSuccessWhenAuthorityChangesAfterWrite(t *testi
 	server := newMarkedWorkflowWriteServer(t, f, ctx)
 	before := workflowWriteCheckpoint(t, f)
 	delegate.after = func() { f.revoke(t) }
-	reply := markedWorkflowWriteCall(t, ctx, server, "x.workflow.invoke", workflowWriteParams(t, f, "x.workflow.invoke"), 266)
+	params := workflowWriteParams(t, f, "x.workflow.invoke")
+	delete(params, "project")
+	reply := markedWorkflowWriteCall(t, ctx, server, "x.workflow.invoke", params, 266)
 	workflowWriteSuccess(t, reply)
 	after := workflowWriteCheckpoint(t, f)
 	if string(reply.Result) != `{"plane":"ephemeral","items":[]}` || after.Generation <= before.Generation || !bytes.Contains(after.Payload, []byte("private first item")) {
 		t.Fatalf("expected committed invocation and bounded response, generation %d to %d, result %s", before.Generation, after.Generation, reply.Result)
 	}
+}
+
+// These readback tests select the marked wire contract over an unmarked
+// ledger. Translate only the fixture selector at the domain boundary so the
+// real legacy project grants, provider receipt lookup and SQLite CAS still run.
+type markedWorkflowWriteRPC struct{ *GuardedService }
+
+var markedWorkflowTestScope = model.ScopeSelector{Type: "group", ID: "immutable-claimnext"}
+
+func (markedWorkflowWriteRPC) ScopeWorkflowProject(_ context.Context, _ model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	if scope != markedWorkflowTestScope {
+		return "", forbidden("unexpected workflow fixture scope")
+	}
+	return "project", nil
+}
+
+func (s markedWorkflowWriteRPC) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRef, req service.ClaimNextRequest, meta model.WriteMeta) (*port.WriteOutcome, error) {
+	req.Scope, meta.Scope = nil, nil
+	return s.GuardedService.ClaimNextWithOutcome(model.WithoutScope(ctx), by, req, meta)
+}
+
+func (s markedWorkflowWriteRPC) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req workflowplugin.InvokeRequest, meta model.WriteMeta) (workflowplugin.InvokeResult, error) {
+	meta.Scope = nil
+	return s.GuardedService.WorkflowInvoke(model.WithoutScope(ctx), by, req, meta)
+}
+
+func (s markedWorkflowWriteRPC) ProjectCommitResults(ctx context.Context, by model.PrincipalRef, results []model.OpResult, memoryWrite bool) ([]model.OpResult, bool) {
+	ctx = service.WithNodeReferenceCaller(model.WithoutScope(ctx), "project", "fixture")
+	return s.GuardedService.ProjectCommitResults(ctx, by, results, memoryWrite)
 }
 
 func newMarkedWorkflowWriteServer(t *testing.T, f *workflowClaimNextFixture, ctx context.Context) *rpc.Server {
@@ -485,10 +516,10 @@ func newMarkedWorkflowWriteServer(t *testing.T, f *workflowClaimNextFixture, ctx
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rpc.BindService(registry, f.app.Service); err != nil {
+	if err := rpc.BindService(registry, markedWorkflowWriteRPC{f.app.Service}); err != nil {
 		t.Fatal(err)
 	}
-	server, err := rpc.NewForLease(ctx, registry, rpc.Config{Incarnation: f.app.Namespace.Incarnation, DefaultProject: "project", AuthMode: "authenticated"})
+	server, err := rpc.NewForLease(ctx, registry, rpc.Config{Incarnation: f.app.Namespace.Incarnation, AuthMode: "authenticated"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +528,7 @@ func newMarkedWorkflowWriteServer(t *testing.T, f *workflowClaimNextFixture, ctx
 
 func markedWorkflowWriteCall(t *testing.T, ctx context.Context, server *rpc.Server, method string, params map[string]any, key int) workflowClaimNextReply {
 	t.Helper()
-	params["_meta"] = map[string]any{"idempotencyKey": fmt.Sprintf("%032x", key), "agent": "fixture"}
+	params["_meta"] = map[string]any{"idempotencyKey": fmt.Sprintf("%032x", key), "agent": "fixture", "scope": markedWorkflowTestScope}
 	input, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "marked-write", "method": method, "params": params})
 	if err != nil {
 		t.Fatal(err)

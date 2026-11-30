@@ -17,11 +17,20 @@ func (s *GuardedService) GateList(ctx context.Context, by model.PrincipalRef, re
 	if !ok {
 		return service.BeadPage{}, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 	}
-	_, snapshot, closeReader, err := s.current(ctx, nil)
+	reader, snapshot, closeReader, err := s.current(ctx, nil)
 	if err != nil {
 		return service.BeadPage{}, err
 	}
 	defer closeReader()
+	if scope := model.ScopeFromContext(ctx); scope != nil {
+		req.Project, err = s.ResolveScopeOverlay(ctx, by, reader, *scope)
+		if err != nil {
+			return service.BeadPage{}, err
+		}
+		if req.Project == "" {
+			req.Project = scope.ID
+		}
+	}
 	caller, err := s.checker.callerFor(ctx, by)
 	if err != nil {
 		return service.BeadPage{}, authzError(err)

@@ -15,6 +15,7 @@ import (
 
 type CyclesRequest struct {
 	Project          string
+	membership       ReadyRequest
 	Agent            string
 	IncludeTracks    bool
 	IncludeEphemeral bool
@@ -58,8 +59,10 @@ func (s *Service) Cycles(ctx context.Context, by model.PrincipalRef, req CyclesR
 	if s.authorizationInstalled != nil && s.authorizationInstalled() {
 		return CyclesResult{}, failure("authz_unavailable", "cycle read authorization is unavailable")
 	}
-	if _, err := cycleLimit(req); err != nil {
-		return CyclesResult{}, err
+	if model.ScopeFromContext(ctx) == nil {
+		if _, err := cycleLimit(req); err != nil {
+			return CyclesResult{}, err
+		}
 	}
 	r, err := s.reader(ctx, by, nil)
 	if err != nil {
@@ -110,7 +113,7 @@ func ephemeralCycleCapabilityFailure() error {
 }
 
 func cycleLimit(req CyclesRequest) (int, error) {
-	if strings.TrimSpace(req.Project) == "" {
+	if req.membership.scope == nil && strings.TrimSpace(req.Project) == "" {
 		return 0, failure("project_required", "supply a project")
 	}
 	limit := req.Limit
@@ -258,7 +261,16 @@ func readCycleGraph(ctx context.Context, rows map[string]cycleRow, req CyclesReq
 			}
 			if visible[id] {
 				item.Path = append(item.Path, CycleMember{Ref: &ref})
-				anchored = anchored || rows[id].project == req.Project
+				if !anchored {
+					if req.membership.scope == nil {
+						anchored = rows[id].project == req.Project
+					} else {
+						anchored, err = req.membership.containsScopeMember(ctx, id)
+						if err != nil {
+							return CyclesResult{}, err
+						}
+					}
+				}
 			} else {
 				item.Path = append(item.Path, CycleMember{Unreadable: true})
 				hidden++

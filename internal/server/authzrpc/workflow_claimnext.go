@@ -13,6 +13,16 @@ import (
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
+func (s *GuardedService) workflowPartitionAt(ctx context.Context, r driver.Reader, scope model.ScopeSelector) (string, error) {
+	resolver, ok := s.delegate.(interface {
+		WorkflowPartitionAt(context.Context, driver.Reader, model.ScopeSelector) (string, error)
+	})
+	if !ok {
+		return "", hierarchyUnavailable()
+	}
+	return resolver.WorkflowPartitionAt(ctx, r, scope)
+}
+
 // bindWorkflowScopeAuthority checks the selected scope's modify permit and
 // carries its graph snapshot to the concrete workflow publication boundary.
 func (s *GuardedService) bindWorkflowScopeAuthority(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, project string) (context.Context, error) {
@@ -21,7 +31,7 @@ func (s *GuardedService) bindWorkflowScopeAuthority(ctx context.Context, by mode
 		return ctx, err
 	}
 	defer closeReader()
-	selected, err := s.ResolveScopeOverlay(ctx, by, r, scope)
+	selected, err := s.workflowPartitionAt(ctx, r, scope)
 	if err != nil {
 		return ctx, err
 	}

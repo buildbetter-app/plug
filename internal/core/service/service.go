@@ -275,7 +275,7 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 		return port.WriteOutcome{}, err
 	}
 	if strings.TrimSpace(meta.Project) == "" {
-		if meta.Project != "" || (method != "bead.create" && method != "tx.apply" && meta.Scope == nil) {
+		if meta.Project != "" {
 			return port.WriteOutcome{}, failure("project_required", "supply a project")
 		}
 		marked, err := s.nodeIdentityEnabled(ctx)
@@ -684,18 +684,11 @@ func (s *Service) legacyQueueIdentity(ctx context.Context, by model.PrincipalRef
 		return "", err
 	}
 	defer r.Close()
-	policy, node, err := s.activeScopeAt(ctx, by, r, *req.Scope)
+	route, err := s.workflowScopeRouteAt(ctx, r, *req.Scope)
 	if err != nil {
 		return "", err
 	}
-	target, found := policy.SourceScope(req.Project)
-	if !found || target.ID != req.Scope.ID || target.Type != node.Type {
-		return "", nil
-	}
-	// Only the original declaration may adopt a receipt from the removed
-	// selector. A different alias of the same node has its own identity.
-	original := policy.Ontology.Effective(req.Project).Document().ScopeTypes[req.Scope.Type]
-	if original.NodeType != target.Type || original.Archived {
+	if !route.legacy || route.partition != req.Project {
 		return "", nil
 	}
 	req.Scope = nil

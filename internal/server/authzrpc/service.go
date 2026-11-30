@@ -553,11 +553,20 @@ func (s *GuardedService) ScopeWorkflowProject(ctx context.Context, by model.Prin
 		return "", err
 	}
 	defer closeReader()
-	return s.ResolveScopeOverlay(ctx, by, r, scope)
+	method := driver.PublicationMethod(ctx)
+	if method == "" || method == "bead.get" || method == "bead.ready" {
+		return s.ResolveScopeOverlay(ctx, by, r, scope)
+	}
+	return s.workflowPartitionAt(ctx, r, scope)
 }
 
 func (s *GuardedService) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) error {
-	_, err := s.ScopeWorkflowProject(ctx, by, scope)
+	r, _, closeReader, err := s.current(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer closeReader()
+	_, err = s.ResolveScopeOverlay(ctx, by, r, scope)
 	return err
 }
 

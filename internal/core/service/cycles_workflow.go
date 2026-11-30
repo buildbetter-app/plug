@@ -13,6 +13,10 @@ import (
 // authority fences while using the real service's compiled-in workflow port.
 // The durable-only entry point remains usable by hosts without that port.
 func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, reader driver.Reader, req CyclesRequest, readable func(context.Context, model.Ref) (bool, error)) (CyclesResult, error) {
+	req.membership.Project = req.Project
+	if err := s.bindReadyScope(ctx, by, reader, &req.membership); err != nil {
+		return CyclesResult{}, err
+	}
 	if !req.IncludeEphemeral {
 		return s.ontology.readCycles(ctx, reader, req, readable, s.identityVerifier)
 	}

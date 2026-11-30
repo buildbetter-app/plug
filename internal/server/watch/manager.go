@@ -496,12 +496,21 @@ func (current *watch) lifetimeEnded() bool {
 	return current.ctx.Err() != nil || current.lifetime.Err() != nil
 }
 
+func (current *watch) bindDeliveryAuthority(ctx context.Context) (func() error, error) {
+	if current.request.Method == MethodPresenceWatch && current.request.Scope != (model.ScopeSelector{}) {
+		// Typed presence checks current collaboration authority separately
+		// for the snapshot, gaps, and every queued frame.
+		return nil, nil
+	}
+	return serverevents.BindDeliveryAuthority(ctx, current.auth.base)
+}
+
 func (current *watch) open() error {
 	if current.lifetimeEnded() {
 		return ErrSubscriptionClosed
 	}
 	// The opening cursor itself can encode a viewer-filtered snapshot.
-	validate, err := serverevents.BindDeliveryAuthority(current.ctx, current.auth.base)
+	validate, err := current.bindDeliveryAuthority(current.ctx)
 	if err != nil {
 		return err
 	}
@@ -1026,7 +1035,7 @@ func (current *watch) nextQueued(ctx context.Context) (Frame, error) {
 	// A frame can contain several point decisions, plus the saved view or
 	// presence snapshot that selects them. Bind the actual event authority
 	// around this delivery, after dequeue and before the first decision.
-	validate, err := serverevents.BindDeliveryAuthority(checkCtx, current.auth.base)
+	validate, err := current.bindDeliveryAuthority(checkCtx)
 	if err != nil {
 		return Frame{}, current.fail(err)
 	}

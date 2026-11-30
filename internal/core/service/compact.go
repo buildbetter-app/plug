@@ -187,6 +187,14 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 	if err := s.admit(ctx, by); err != nil {
 		return port.WriteOutcome{}, err
 	}
+	scope, err := model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	if scope != nil {
+		meta.Scope = scope
+		ctx = model.WithScope(ctx, *scope)
+	}
 	if req.BeforeRevision != nil && req.BeforeRevision.Validate() != nil {
 		return port.WriteOutcome{}, failure("invalid_params", "invalid compaction revision boundary")
 	}
@@ -279,7 +287,7 @@ func compactionBefore(aAt time.Time, aID string, bAt time.Time, bID string) bool
 }
 
 func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req CompactionRequest, project string) (compactionCandidate, error) {
-	if project == "" {
+	if project == "" && model.ScopeFromContext(ctx) == nil {
 		return compactionCandidate{}, failure("project_required", "supply a project")
 	}
 	thresholds := map[int]time.Duration{1: 30 * 24 * time.Hour, 2: 90 * 24 * time.Hour}
@@ -294,6 +302,17 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		return compactionCandidate{}, err
 	}
 	defer r.Close()
+	scope := ReadyRequest{Project: project}
+	if err := s.bindReadyScope(ctx, by, r, &scope); err != nil {
+		return compactionCandidate{}, err
+	}
+	effective := s.ontology.effective(scope.readyOverlay())
+	isMember := func(row storedBead) (bool, error) {
+		if scope.scope == nil {
+			return row.doc.Project == project, nil
+		}
+		return scope.containsScopeMember(ctx, row.record.Ref.ID)
+	}
 	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
 	if err != nil {
 		return compactionCandidate{}, err
@@ -305,10 +324,17 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 	now := s.now().UTC()
 	for _, id := range sortedIDs(graph) {
 		row := graph[id]
-		if row.doc.Project != project || req.BeforeRevision != nil && compareNatural(row.record.Revision, *req.BeforeRevision) >= 0 {
+		if req.BeforeRevision != nil && compareNatural(row.record.Revision, *req.BeforeRevision) >= 0 {
 			continue
 		}
-		category, ok := s.ontology.effective(project).Category(state(row.doc).Status)
+		member, err := isMember(row)
+		if err != nil {
+			return compactionCandidate{}, err
+		}
+		if !member {
+			continue
+		}
+		category, ok := effective.Category(state(row.doc).Status)
 		if !ok || !category.Completed() {
 			continue
 		}
@@ -343,8 +369,15 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		// resolved from the same snapshot whether or not it is still eligible.
 		cursor, ok := graph[*req.AfterID]
 		cursorAt := time.Time{}
-		if ok && cursor.doc.Project == project && canRead(cursor) {
-			category, known := s.ontology.effective(project).Category(state(cursor.doc).Status)
+		member := false
+		if ok {
+			member, err = isMember(cursor)
+			if err != nil {
+				return compactionCandidate{}, err
+			}
+		}
+		if member && canRead(cursor) {
+			category, known := effective.Category(state(cursor.doc).Status)
 			if known && category.Completed() {
 				if cursorAt, err = s.compactionClosedAt(ctx, by, r, cursor); err != nil {
 					return compactionCandidate{}, err

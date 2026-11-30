@@ -44,7 +44,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	if s == nil || s.store == nil {
 		return BeadPage{}, failure("unsupported", "gate listing requires a query source")
 	}
-	if strings.TrimSpace(req.Project) == "" {
+	if model.ScopeFromContext(ctx) == nil && strings.TrimSpace(req.Project) == "" {
 		return BeadPage{}, failure("project_required", "supply a project")
 	}
 	if req.Limit < 0 {
@@ -55,6 +55,10 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		return BeadPage{}, err
 	}
 	defer r.Close()
+	scope := ReadyRequest{Project: req.Project}
+	if err := s.bindReadyScope(ctx, by, r, &scope); err != nil {
+		return BeadPage{}, err
+	}
 	view := r.Snapshot()
 	if view.At == nil {
 		return BeadPage{}, failure("internal_error", "gate reader has no snapshot revision")
@@ -65,11 +69,15 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		rank     int
 		declared ontology.ReadyTuple
 	}
-	effective := s.ontology.effective(req.Project)
+	effective := s.ontology.effective(scope.readyOverlay())
 	candidates := map[string]candidate{}
 	accept := func(bead Bead) error {
-		if bead.Project != req.Project || bead.Type != ontology.GateType {
+		if bead.Type != ontology.GateType || scope.scope == nil && bead.Project != req.Project {
 			return nil
+		}
+		member, err := scope.containsScopeMember(ctx, bead.ID)
+		if err != nil || !member {
+			return err
 		}
 		closed, _ := effective.SlotStatus(bead.Type, ontology.Close)
 		isClosed := closed != "" && bead.Status == closed
@@ -146,7 +154,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		cursor = rows.NextCursor
 	}
 	if provider := s.workflowProvider(); provider != nil {
-		items, err := provider.ListItems(ctx, by, req.Project, workflowMeta(by, "gate.list", req.Project, req.Agent))
+		items, err := provider.ListItems(ctx, by, scope.Project, workflowMeta(by, "gate.list", scope.Project, req.Agent))
 		if err != nil {
 			return BeadPage{}, err
 		}
@@ -196,6 +204,9 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 			bead.WorkflowRunID, err = visibleRun(bead.WorkflowRunID)
 			if err != nil {
 				return BeadPage{}, err
+			}
+			if scope.scope != nil {
+				bead.Project = ""
 			}
 			page.Items = append(page.Items, bead)
 		}

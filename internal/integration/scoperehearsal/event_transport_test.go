@@ -294,7 +294,8 @@ func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 		return decodeReply(post(runtime.HTTPHandler, req).Body.Bytes(), method)
 	}
 	var session struct{ SessionID string }
-	if err := json.Unmarshal(result(httpCall("session.open", map[string]any{}, "")), &session); err != nil || session.SessionID == "" {
+	scope := model.ScopeSelector{Type: "group", ID: "scope-old"}
+	if err := json.Unmarshal(result(httpCall("session.open", map[string]any{"_meta": map[string]any{"scope": scope}}, "")), &session); err != nil || session.SessionID == "" {
 		t.Fatalf("collaboration session: %+v, %v", session, err)
 	}
 	identity, err := runtime.Authenticator.Admit(ctx, key.Token)

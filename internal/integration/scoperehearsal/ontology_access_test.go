@@ -75,7 +75,7 @@ func TestComposedMarkedOntologyUsesCurrentPointPermission(t *testing.T) {
 	}
 	history := map[string]any{"after": 0, "limit": 1}
 	diff := map[string]any{"fromRevision": 2, "toRevision": head}
-	plan := map[string]any{"project": "", "document": base}
+	plan := map[string]any{"_meta": map[string]any{"scope": target}, "document": base}
 
 	read("ontology.history", history, source.ID)
 	read("ontology.diff", diff, "replace")
@@ -87,7 +87,7 @@ func TestComposedMarkedOntologyUsesCurrentPointPermission(t *testing.T) {
 	refuse("ontology.history", history)
 	refuse("ontology.plan", plan)
 	read("ontology.diff", diff, "replace")
-	read("ontology.schema", map[string]any{"type": "issue"}, "properties")
+	read("ontology.schema", map[string]any{"type": "issue", "_meta": map[string]any{"scope": target}}, "properties")
 	pointDenied = scope.ID
 	refuse("ontology.plan", plan)
 	refuse("ontology.describe", map[string]any{"type": "issue"})
@@ -99,7 +99,7 @@ func TestComposedMarkedOntologyUsesCurrentPointPermission(t *testing.T) {
 	// permission even when the point callback would allow an arbitrary ID.
 	pointDenied = ""
 	marker := model.RefByID(model.ScopeMigrationMarkerID, "0")
-	markerPlan := map[string]any{"project": "", "document": base, "expect": []model.Precondition{model.PreconditionByRevision(marker, head)}}
+	markerPlan := map[string]any{"_meta": map[string]any{"scope": target}, "document": base, "expect": []model.Precondition{model.PreconditionByRevision(marker, head)}}
 	refuse("ontology.plan", markerPlan)
 	if checks[marker.ID] != 0 {
 		t.Fatalf("internal record reached the node policy: %v", checks)
@@ -164,6 +164,7 @@ func TestMarkedViewsAndOntologyHistoryRequireAvailablePointAuthority(t *testing.
 	path, _, base := migratedShadow(t, 1)
 	source := model.RefByID("ontology/test", "0")
 	caller := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "user", ID: "reader"})
+	meta := map[string]any{"scope": model.ScopeSelector{Type: "group", ID: "scope-now"}}
 	queries := []struct {
 		name, method, expected, refusalCode string
 		params                              map[string]any
@@ -176,8 +177,8 @@ func TestMarkedViewsAndOntologyHistoryRequireAvailablePointAuthority(t *testing.
 				"filter": map[string]any{"query": "project=Current", "types": []string{"issue"}}, "fields": []string{}, "groupBy": []string{"type"},
 			},
 		}},
-		{"protected source", "ontology.history", source.ID, "authz_unavailable", map[string]any{"after": 0, "limit": 1}},
-		{"ontology plan", "ontology.plan", "task-1", "unsupported", map[string]any{"project": "", "document": base}},
+		{"protected source", "ontology.history", source.ID, "authz_unavailable", map[string]any{"after": 0, "limit": 1, "_meta": meta}},
+		{"ontology plan", "ontology.plan", "task-1", "unsupported", map[string]any{"_meta": meta, "document": base}},
 	}
 	for _, mode := range []string{"unrestricted", "ontology policy only"} {
 		t.Run(mode, func(t *testing.T) {

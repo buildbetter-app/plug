@@ -76,6 +76,11 @@ func migratedShadow(t *testing.T, maxMemberships int, configure ...func(*ontolog
 // its additional live memberships and commits for the exact receipt checks.
 func migratedShadowWithSeed(t *testing.T, maxMemberships int, seed func(driver.Store, driver.ActiveLease) (int, uint64), configure ...func(*ontology.Source)) (string, report, ontology.Document) {
 	t.Helper()
+	return migratedShadowWithHistory(t, maxMemberships, seed, false, configure...)
+}
+
+func migratedShadowWithHistory(t *testing.T, maxMemberships int, seed func(driver.Store, driver.ActiveLease) (int, uint64), protectInitialEvents bool, configure ...func(*ontology.Source)) (string, report, ontology.Document) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	input := filepath.Join(dir, "input.sqlite")
@@ -88,6 +93,12 @@ func migratedShadowWithSeed(t *testing.T, maxMemberships int, seed func(driver.S
 	src := model.RefByID("ontology/test", "0")
 	task := model.RefByID("task-1", "0")
 	gone := model.RefByID("gone-1", "0")
+	ontologyChange := conformance.FixtureChange{Ref: src, Kind: "ontology", Op: model.OpCreate, Body: testJSON(t, ontology.Source{Base: base})}
+	if protectInitialEvents {
+		if _, err := conformance.Seed(ctx, source, l, driver.ChangesetHeader{}, []conformance.FixtureChange{ontologyChange}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Create and delete through the Writer so the legacy store contains the
 	// ancestor closure and source indexes that a later reparent must verify.
 	ids := []string{task.ID, gone.ID}
@@ -107,9 +118,11 @@ func migratedShadowWithSeed(t *testing.T, maxMemberships int, seed func(driver.S
 		t.Fatal(err)
 	}
 	current := conformance.FixtureChange{Ref: task, Kind: "bead", Op: model.OpPatch, Graph: &conformance.FixtureGraphSource{}, Body: testJSON(t, map[string]any{"type": "issue", "id": task.ID, "project": "Current", "fields": map[string]any{"title": task.ID, "status": "todo"}})}
-	if _, err := conformance.Seed(ctx, source, l, driver.ChangesetHeader{}, []conformance.FixtureChange{
-		{Ref: src, Kind: "ontology", Op: model.OpCreate, Body: testJSON(t, ontology.Source{Base: base})}, current,
-	}); err != nil {
+	changes := []conformance.FixtureChange{current}
+	if !protectInitialEvents {
+		changes = append([]conformance.FixtureChange{ontologyChange}, changes...)
+	}
+	if _, err := conformance.Seed(ctx, source, l, driver.ChangesetHeader{}, changes); err != nil {
 		t.Fatal(err)
 	}
 	labels := map[string]any{"labels": []string{"urgent", "stable"}}
@@ -142,6 +155,9 @@ func migratedShadowWithSeed(t *testing.T, maxMemberships int, seed func(driver.S
 		t.Fatalf("pipeline label mirrors missing: %s, %v", legacy, err)
 	}
 	wantMembers, wantRevision := 1, uint64(4)
+	if protectInitialEvents {
+		wantRevision++
+	}
 	if seed != nil {
 		members, revisions := seed(source, l)
 		wantMembers += members
@@ -2224,7 +2240,9 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 		t.Fatal(err)
 	}
 	transport := authenticatedFixtureRPC{handler: handler, token: key.Token}
-	core, err := client.NewScoped(transport, model.ScopeSelector{Type: "group", ID: "scope-now"}, "cli-test")
+	// The workshop has no membership. Its immutable point grants apply
+	// without constraining the writes to a different scope.
+	core, err := client.New(transport, "", "cli-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2265,7 +2283,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	heartbeatKey := strings.Repeat("7", 32)
 	heartbeatParams := map[string]any{"id": map[string]string{"slug": "workshop-north"}}
 	loss := &lostHeartbeatReply{Transport: transport}
-	lossClient, err := client.NewScoped(loss, model.ScopeSelector{Type: "group", ID: "scope-now"}, "cli-test")
+	lossClient, err := client.New(loss, "", "cli-test")
 	if err != nil {
 		t.Fatal(err)
 	}

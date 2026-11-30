@@ -14,10 +14,10 @@ type workflowReadbackService interface {
 	WithWorkflowReadback(context.Context, model.PrincipalRef, string, string, func(func(model.Ref) bool)) bool
 }
 
-// scopedWorkflowInvocation keeps routing and the lossless typed result private
-// until the landed current-policy projection has finished.
-type scopedWorkflowInvocation struct {
-	result  workflowplugin.InvokeResult
+// scopedWorkflowResult keeps the private provider partition available to the
+// current-policy projection after dispatch.
+type scopedWorkflowResult struct {
+	result  any
 	project string
 }
 
@@ -58,7 +58,7 @@ func (s *Server) workflowReadback(ctx context.Context, by model.PrincipalRef, de
 		project = input.Project
 		fallback = workflowInvokeReadback{Plane: input.Mode, Items: []workflowReadbackItem{}}
 	}
-	scoped, typed := result.(scopedWorkflowInvocation)
+	scoped, typed := result.(scopedWorkflowResult)
 	if typed {
 		project, result = scoped.project, scoped.result
 	}
@@ -75,7 +75,7 @@ func (s *Server) workflowReadback(ctx context.Context, by model.PrincipalRef, de
 		return encoded
 	}
 	projected, err := json.Marshal(output)
-	if typed {
+	if typed && desc.Name == "x.workflow.invoke" {
 		projected, err = redactScopedWorkflowResult(output)
 	}
 	if err == nil && s.registry.catalog.ValidateResult(desc, projected) == nil {

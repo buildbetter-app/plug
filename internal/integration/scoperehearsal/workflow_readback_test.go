@@ -1181,8 +1181,14 @@ func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t 
 		var stages []port.AuthorizationStage
 		for _, check := range policy.takeChecks() {
 			p := check.proposal
-			if p.Meta.Method != cmd.method || p.Meta.Project != project || !reflect.DeepEqual(p.Principal, owner) {
-				t.Fatalf("%s: unexpected policy proposal method=%q project=%q principal=%+v", cmd.method, p.Meta.Method, p.Meta.Project, p.Principal)
+			wantProject := project
+			if cmd.method == "bead.claimNext" && cmd.digit == "6" {
+				// A fresh typed terminal decision goes through the core Writer.
+				wantProject = ""
+			}
+			wantScope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+			if p.Meta.Method != cmd.method || p.Meta.Project != wantProject || p.Meta.Scope == nil || *p.Meta.Scope != wantScope || !reflect.DeepEqual(p.Principal, owner) {
+				t.Fatalf("%s: unexpected policy proposal method=%q project=%q scope=%+v principal=%+v", cmd.method, p.Meta.Method, p.Meta.Project, p.Meta.Scope, p.Principal)
 			}
 			if cmd.method == "bead.claimNext" {
 				if len(p.Changes) != 0 {

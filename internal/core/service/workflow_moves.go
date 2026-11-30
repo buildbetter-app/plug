@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"sort"
 	"strings"
@@ -57,8 +58,29 @@ func (s *Service) workflowMoveCommit(ctx context.Context, by model.PrincipalRef,
 	if err != nil {
 		return mapped(err)
 	}
+	if meta.Scope != nil {
+		meta.Project = "" // The internal partition belongs only to the provider.
+	}
 	_, err = writer.ApplyWorkflowMove(ctx, by, cs, meta, checkpoint, comments)
+	var refusal *model.Error
+	if meta.Scope != nil && errors.As(err, &refusal) && refusal.Data.Code == "forbidden" {
+		return failure("forbidden", "workflow project is not authorized")
+	}
 	return mapped(err)
+}
+
+func (s *Service) workflowMoveMember(ctx context.Context, r driver.Reader, row storedBead, meta model.WriteMeta) (bool, error) {
+	if meta.Scope == nil {
+		return row.doc.Project == meta.Project, nil
+	}
+	policy, err := s.ScopePolicyAt(ctx, r)
+	if err != nil {
+		return false, err
+	}
+	if policy == nil {
+		return false, failure(model.CodeUnsupported, "typed workflow moves require a published migration")
+	}
+	return policy.Contains(ctx, *meta.Scope, row.record.Ref.ID)
 }
 
 // Promotion combines two existing graphs. A same-endpoint link may be
@@ -122,7 +144,11 @@ func (s *Service) WorkflowPromote(ctx context.Context, by model.PrincipalRef, re
 		if !ok {
 			return failure("not_found", "promotion target was not found")
 		}
-		if target.doc.Project != item.Project || meta.Project != item.Project || target.doc.Type != item.Type {
+		member, err := s.workflowMoveMember(ctx, reader, target, meta)
+		if err != nil {
+			return err
+		}
+		if !member || meta.Project != item.Project || target.doc.Type != item.Type {
 			return failure("invalid_params", "promotion target must have the source project and type")
 		}
 		effective := s.ontology.effective(item.Project)
@@ -238,7 +264,11 @@ func (s *Service) WorkflowDemote(ctx context.Context, by model.PrincipalRef, req
 		if !ok {
 			return workflowplugin.DemoteRequest{}, failure("not_found", "demotion source was not found")
 		}
-		if row.doc.Project != meta.Project {
+		member, err := s.workflowMoveMember(ctx, reader, row, meta)
+		if err != nil {
+			return workflowplugin.DemoteRequest{}, err
+		}
+		if !member {
 			return workflowplugin.DemoteRequest{}, failure("forbidden", "demotion source is outside the project")
 		}
 		if row.doc.Lease != nil {
@@ -250,12 +280,12 @@ func (s *Service) WorkflowDemote(ctx context.Context, by model.PrincipalRef, req
 		if len(row.doc.Attachments) != 0 {
 			return workflowplugin.DemoteRequest{}, failure("unsupported", "workflow items do not support attachment migration")
 		}
-		image := workflowplugin.DemoteRequest{Source: req.Source, Template: req.Template, Label: req.Label, Project: row.doc.Project, Type: row.doc.Type, Fields: cloneMap(row.doc.Fields), Parent: row.doc.Parent, Labels: append([]string(nil), row.doc.Labels...), Metadata: map[string]any{}}
+		image := workflowplugin.DemoteRequest{Source: req.Source, Template: req.Template, Label: req.Label, Project: meta.Project, Type: row.doc.Type, Fields: cloneMap(row.doc.Fields), Parent: row.doc.Parent, Labels: append([]string(nil), row.doc.Labels...), Metadata: map[string]any{}}
 		image.Title, _ = row.doc.Fields["title"].(string)
 		if image.Label == "" {
 			image.Label = req.Source.ID
 		}
-		category, known := s.ontology.effective(row.doc.Project).Category(state(row.doc).Status)
+		category, known := s.ontology.effective(meta.Project).Category(state(row.doc).Status)
 		if !known {
 			return image, failure("invalid_params", "demotion source has no canonical status category")
 		}

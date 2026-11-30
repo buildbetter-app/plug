@@ -433,7 +433,7 @@ func (s *Service) Brief(ctx context.Context, by model.PrincipalRef, req BriefReq
 		}
 		result.Claims = claims
 	}
-	if req.Project != "" {
+	if req.Project != "" || model.ScopeFromContext(ctx) != nil {
 		ready, err := s.Ready(ctx, by, ReadyRequest{Project: req.Project, Limit: 20})
 		if err != nil {
 			return BriefResult{}, err
@@ -449,6 +449,10 @@ func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project st
 		return nil, err
 	}
 	defer r.Close()
+	scope := ReadyRequest{Project: project}
+	if err := s.bindReadyScope(ctx, by, r, &scope); err != nil {
+		return nil, err
+	}
 	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
 	if err != nil {
 		return nil, err
@@ -464,11 +468,18 @@ func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project st
 	items := make([]Bead, 0)
 	for _, id := range ids {
 		row := graph[id]
-		if row.doc.Lease == nil || project != "" && row.doc.Project != project {
+		if row.doc.Lease == nil || scope.scope == nil && project != "" && row.doc.Project != project {
 			continue
 		}
 		leased, err := driver.PrincipalKey(row.doc.Lease.Principal)
 		if err != nil || leased != holder {
+			continue
+		}
+		member, err := scope.containsScopeMember(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !member {
 			continue
 		}
 		if canRead != nil {

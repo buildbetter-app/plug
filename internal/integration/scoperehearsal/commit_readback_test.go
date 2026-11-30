@@ -15,6 +15,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
@@ -27,9 +28,21 @@ import (
 // Select the marked RPC contract over a disposable legacy compaction partition.
 // The migration removes persisted project fields, so this fixture exercises
 // readback independently of how compaction resolves migrated projects.
-type markedCompactionService struct{ *service.Service }
+type markedCompactionService struct {
+	*service.Service
+	scope   model.ScopeSelector
+	project string
+}
 
 func (markedCompactionService) NodeReferencesEnabled(context.Context) (bool, error) { return true, nil }
+
+func (s markedCompactionService) CompactWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CompactionRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
+	if meta.Scope == nil || *meta.Scope != s.scope {
+		return port.WriteOutcome{}, &model.Error{Data: model.ErrorData{Code: model.CodeScopeSelectorRequired}}
+	}
+	meta.Project, meta.Scope = s.project, nil
+	return s.Service.CompactWithOutcome(model.WithoutScope(ctx), by, req, meta)
+}
 
 func TestMarkedCompactionReadback(t *testing.T) {
 	ctx := t.Context()
@@ -109,10 +122,11 @@ func TestMarkedCompactionReadback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rpc.BindService(registry, markedCompactionService{svc}); err != nil {
+	scope := model.ScopeSelector{Type: "group", ID: "compact-fixture"}
+	if err := rpc.BindService(registry, markedCompactionService{Service: svc, scope: scope, project: project}); err != nil {
 		t.Fatal(err)
 	}
-	s, err := rpc.NewForLease(ctx, registry, rpc.Config{Incarnation: current().Incarnation, DefaultProject: project})
+	s, err := rpc.NewForLease(ctx, registry, rpc.Config{Incarnation: current().Incarnation, DefaultScope: &scope})
 	if err != nil {
 		t.Fatal(err)
 	}

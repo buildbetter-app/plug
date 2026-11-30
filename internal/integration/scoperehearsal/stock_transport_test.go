@@ -790,7 +790,8 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 
 func TestStockMarkedScopeHandlersShareAuthority(t *testing.T) {
 	ctx := t.Context()
-	path, proof, _ := migratedShadow(t, 1)
+	// Every replayed image must have an ontology at its own revision.
+	path, proof, _ := migratedShadowWithHistory(t, 1, nil, true)
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 	rt, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, DefaultScope: &scope,
@@ -840,9 +841,18 @@ func TestStockMarkedScopeHandlersShareAuthority(t *testing.T) {
 	if !bytes.Contains(view, []byte("task-1")) || bytes.Contains(view, []byte("gone-1")) {
 		t.Fatalf("view scope: %s", view)
 	}
-	events := call("event.list", map[string]any{"filter": map[string]any{"events": []string{"bead.updated"}}, "limit": 100}, "")
-	if !bytes.Contains(events, []byte("Scoped task edit")) || bytes.Contains(events, []byte("gone-1")) {
-		t.Fatalf("event scope: %s", events)
+	var replayedEvents bytes.Buffer
+	_, err = selected.WalkEvents(ctx, map[string]any{"events": []string{"bead.updated"}}, "", 100, func(page client.EventPage) error {
+		for _, event := range page.Events {
+			replayedEvents.Write(event)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("event.list: %+v", err)
+	}
+	if !bytes.Contains(replayedEvents.Bytes(), []byte("Scoped task edit")) || bytes.Contains(replayedEvents.Bytes(), []byte("gone-1")) {
+		t.Fatalf("event scope: %s", replayedEvents.Bytes())
 	}
 	var live struct {
 		SessionID string

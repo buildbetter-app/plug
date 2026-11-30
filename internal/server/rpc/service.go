@@ -277,22 +277,28 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 	meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, Scope: c.Meta.Scope, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
 	// Provider-owned point operations still need the private owner partition.
 	// Ordinary point writes go straight to target authorization in the Writer.
+	providerItem := func(ref model.Ref) bool { return ref.IsID() && strings.HasPrefix(ref.ID, workflowplugin.ItemPrefix) }
+	providerPoint := false
 	switch c.Method {
 	case "bead.get", "bead.update", "bead.claim", "bead.comment", "bead.close":
-		if meta.Scope != nil {
-			id, _ := p.refID()
-			if strings.HasPrefix(id.ID, workflowplugin.ItemPrefix) {
-				project, err := workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
-				if err != nil {
-					return nil, err
-				}
-				c.Meta.Project, meta.Project = project, project
-			}
+		id, _ := p.refID()
+		providerPoint = providerItem(id)
+	case "bead.link", "bead.unlink":
+		providerPoint = providerItem(p.From) || p.TargetKind != model.LinkTargetExternal && providerItem(p.To)
+	}
+	if providerPoint && meta.Scope != nil {
+		project, err := workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
+		if err != nil {
+			return nil, err
 		}
+		c.Meta.Project, meta.Project = project, project
 	}
 	memory, memoryCapable := svc.(MemoryService)
 	switch c.Method {
 	case "x.workflow.invoke":
+		if meta.Scope != nil && meta.DryRun && p.Mode == "ephemeral" {
+			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ephemeral workflow invocation does not support dryRun"}}
+		}
 		workflow, ok := svc.(WorkflowService)
 		if !ok {
 			return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
@@ -309,7 +315,7 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		if err != nil || meta.Scope == nil {
 			return v, err
 		}
-		return scopedWorkflowInvocation{result: v, project: project}, nil
+		return scopedWorkflowResult{result: v, project: project}, nil
 	case "x.workflow.run.promote":
 		if meta.Scope != nil {
 			project, err := workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
@@ -323,7 +329,10 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 			return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 		}
 		v, err := lifecycle.WorkflowPromote(ctx, c.Principal, workflowplugin.PromoteRequest{Item: p.Item, Target: p.Target}, meta)
-		return v, err
+		if err != nil || meta.Scope == nil {
+			return v, err
+		}
+		return scopedWorkflowResult{result: v, project: meta.Project}, nil
 	case "x.workflow.run.demote":
 		if meta.Scope != nil {
 			project, err := workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
@@ -337,7 +346,10 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 			return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 		}
 		v, err := lifecycle.WorkflowDemote(ctx, c.Principal, workflowplugin.DemoteRequest{Source: p.Source, Template: p.Template, Project: p.Project, Label: p.Label, Title: p.Title, Type: p.Type, Labels: p.Labels, Metadata: p.Metadata, Parent: p.Parent, Links: p.Links}, meta)
-		return v, err
+		if err != nil || meta.Scope == nil {
+			return v, err
+		}
+		return scopedWorkflowResult{result: v, project: meta.Project}, nil
 	case "bead.get":
 		id, err := p.refID()
 		if err != nil {

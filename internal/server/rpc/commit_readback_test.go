@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
@@ -17,6 +18,10 @@ import (
 )
 
 type commitReadbackProbe struct{ nodeProbe }
+
+func (*commitReadbackProbe) ScopeWorkflowProject(_ context.Context, _ model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	return scope.ID, nil
+}
 
 func (*commitReadbackProbe) ClaimNextWithOutcome(context.Context, model.PrincipalRef, service.ClaimNextRequest, model.WriteMeta) (*port.WriteOutcome, error) {
 	return &port.WriteOutcome{Commit: model.Commit{
@@ -142,6 +147,9 @@ func TestMarkedCommitReadbackAcrossBindings(t *testing.T) {
 			}
 			probe.enabled = true
 			t.Cleanup(func() { probe.enabled = false })
+			if tc.method == "bead.claimNext" {
+				params = strings.Replace(params, `"_meta":{`, `"_meta":{"scope":{"type":"group","id":"fixture"},`, 1)
+			}
 			raw := s.Dispatch(ctx, request(tc.method, params))
 			var marked struct {
 				Result json.RawMessage
