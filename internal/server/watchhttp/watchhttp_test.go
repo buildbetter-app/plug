@@ -372,6 +372,14 @@ func TestWatchSubscribeUsesAdmittedScopeWithoutRawSelector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conflicting, err := f.adapter.subscribe(ctx, rpc.Call{
+		Principal: f.principal,
+		Params:    json.RawMessage(`{"filter":{},"_meta":{"scope":{"type":"workspace","id":"conflicting"}}}`),
+	})
+	var invalid *model.Error
+	if conflicting != nil || !errors.As(err, &invalid) || invalid.Data.Code != "invalid_params" {
+		t.Fatalf("conflicting watch scope produced %+v, %v", conflicting, err)
+	}
 	if result, ok := response.(map[string]any); !ok || result["cursor"] == "" || result["subscriptionId"] == "" {
 		t.Fatalf("scoped subscription = %+v", response)
 	}

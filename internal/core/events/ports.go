@@ -164,15 +164,20 @@ func WithAdmittedScope(ctx context.Context, scope ScopeSelector) context.Context
 	return context.WithValue(ctx, admittedScopeKey{}, scope)
 }
 
-func EffectiveScope(ctx context.Context, explicit *ScopeSelector) *ScopeSelector {
+// EffectiveScope uses the admitted selector when the original request omitted
+// it, and verifies that a supplied selector agrees with RPC admission.
+func EffectiveScope(ctx context.Context, explicit *ScopeSelector) (*ScopeSelector, error) {
 	if scope, ok := ctx.Value(admittedScopeKey{}).(ScopeSelector); ok {
-		return &scope
+		if explicit != nil && *explicit != (ScopeSelector{}) && *explicit != scope {
+			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "explicit scope conflicts with the admitted scope"}}
+		}
+		return &scope, nil
 	}
 	if explicit == nil {
-		return nil
+		return nil, nil
 	}
 	scope := *explicit
-	return &scope
+	return &scope, nil
 }
 
 // ScopeCommitment identifies the relation, closure, visible membership and

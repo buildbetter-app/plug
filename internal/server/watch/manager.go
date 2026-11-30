@@ -50,6 +50,7 @@ type watch struct {
 	openingCursor string
 	emittedCursor string
 	position      coreevents.Position
+	delivered     coreevents.Position
 	binding       Binding
 	closed        bool
 	closeErr      error
@@ -476,9 +477,23 @@ func (current *watch) open() error {
 	if err != nil {
 		return err
 	}
+	delivered := coreevents.Position{Incarnation: binding.Incarnation}
+	if binding.scope != nil && current.request.From != "" && polled.position.Incarnation == binding.Incarnation {
+		cursorBinding, err := current.cursorBinding(binding)
+		if err != nil {
+			return err
+		}
+		from, err := current.manager.config.Events.Cursors.Decode(current.request.From, cursorBinding)
+		if err != nil {
+			return err
+		}
+		if from.Incarnation == binding.Incarnation {
+			delivered = from
+		}
+	}
 	current.mu.Lock()
 	current.binding, current.cursor, current.position = binding, polled.page.Cursor, polled.position
-	current.openingCursor = polled.page.Cursor
+	current.openingCursor, current.delivered = polled.page.Cursor, delivered
 	current.mu.Unlock()
 	kind := FrameSnapshot
 	if polled.page.Reset && polled.page.ScopeTrigger == nil {
@@ -534,7 +549,7 @@ func (current *watch) step() error {
 		current.mu.Unlock()
 		return nil
 	}
-	oldCursor, oldPosition, oldBinding := current.cursor, current.position, cloneBinding(current.binding)
+	oldCursor, oldBinding := current.cursor, cloneBinding(current.binding)
 	current.mu.Unlock()
 	binding, err := current.manager.binding(current.ctx, current.request)
 	if err != nil {
@@ -560,23 +575,9 @@ func (current *watch) step() error {
 		}
 		return current.replaceWithReset(reason, binding)
 	}
-	scopeChanged := oldBinding.scope.Digest() != binding.scope.Digest()
-	if scopeChanged {
-		cursorBinding, err := current.cursorBinding(binding)
-		if err != nil {
-			return err
-		}
-		oldCursor, err = current.manager.config.Events.Cursors.Encode(oldPosition, cursorBinding)
-		if err != nil {
-			return err
-		}
-	}
 	polled, err := current.poll(current.ctx, oldCursor, binding)
 	if err != nil {
 		return err
-	}
-	if !polled.changed && scopeChanged {
-		return current.replaceWithReset("view_changed", binding)
 	}
 	if !polled.changed {
 		current.mu.Lock()
@@ -604,11 +605,23 @@ func bindingChange(a, b Binding) string {
 		return "incarnation_changed"
 	case a.Ontology.String() != b.Ontology.String():
 		return "ontology_changed"
-	case a.PolicyVersion != b.PolicyVersion || a.scope.AuthorizationDigest() != b.scope.AuthorizationDigest():
+	case a.PolicyVersion != b.PolicyVersion:
 		return "policy_changed"
 	default:
+		return scopeCommitmentChange(a.scope, b.scope)
+	}
+}
+
+func scopeCommitmentChange(a, b *coreevents.PreparedScope) string {
+	if a.Digest() == b.Digest() {
 		return ""
 	}
+	before, after := a.Commitment(), b.Commitment()
+	if before.RelationDigest != after.RelationDigest || before.ClosureDigest != after.ClosureDigest ||
+		before.MembershipDigest != after.MembershipDigest {
+		return "view_changed"
+	}
+	return "policy_changed"
 }
 
 func watchBindingChange(method Method, reason string) string {
@@ -840,24 +853,38 @@ func (current *watch) enqueue(frame Frame) error {
 // queueMu and mu are held. Replacements discard every undelivered payload,
 // halt polling and retain just one reset until explicit reopen/cancellation.
 func (current *watch) replaceLocked(reason string, binding Binding) error {
-	codecBinding, err := current.cursorBinding(binding)
+	position := current.position
+	scopeReset := binding.scope != nil && (reason == "policy_changed" || reason == "view_changed")
+	if scopeReset {
+		position = current.delivered
+	}
+	reset, err := current.bindingReset(reason, position, binding)
 	if err != nil {
 		return err
 	}
-	cursor, err := current.manager.config.Events.Cursors.Encode(current.position, codecBinding)
-	if err != nil {
-		return err
-	}
-	reset := Frame{SubscriptionID: current.id, Kind: FrameReset, Cursor: cursor, Reason: reason, position: current.position, binding: cloneBinding(binding), Projection: cloneProjectionStatus(binding.Projection), created: current.manager.config.Clock()}
+	reset.scopeBindingReset = scopeReset
 	if err := reset.validate(); err != nil {
 		return err
 	}
-	current.halted, current.replacement, current.cursor = true, &reset, cursor
+	current.halted, current.replacement, current.cursor = true, &reset, reset.Cursor
 	for len(current.queue) > 0 {
 		<-current.queue
 	}
 	current.queue <- reset
 	return nil
+}
+
+func (current *watch) bindingReset(reason string, position coreevents.Position, binding Binding) (Frame, error) {
+	codecBinding, err := current.cursorBinding(binding)
+	if err != nil {
+		return Frame{}, err
+	}
+	cursor, err := current.manager.config.Events.Cursors.Encode(position, codecBinding)
+	if err != nil {
+		return Frame{}, err
+	}
+	return Frame{SubscriptionID: current.id, Kind: FrameReset, Cursor: cursor, Reason: reason, position: position,
+		binding: cloneBinding(binding), Projection: cloneProjectionStatus(binding.Projection), created: current.manager.config.Clock()}, nil
 }
 
 func (current *watch) replaceWithReset(reason string, binding Binding) error {
@@ -944,9 +971,6 @@ func (current *watch) nextQueued(ctx context.Context) (Frame, error) {
 		}
 		if err == nil {
 			reason := watchBindingChange(current.request.Method, bindingChange(frame.binding, binding))
-			if frame.binding.scope != nil && frame.binding.scope.Digest() != binding.scope.Digest() {
-				return Frame{}, current.fail(ErrBindingChanged)
-			}
 			if reason == "" && current.manager.config.Clock().Sub(frame.created) > current.manager.config.MaxLag {
 				reason = "lag"
 			}
@@ -968,8 +992,6 @@ func (current *watch) nextQueued(ctx context.Context) (Frame, error) {
 					} else {
 						return Frame{}, current.fail(latestErr)
 					}
-				} else if binding.scope != nil && binding.scope.Digest() != latest.scope.Digest() {
-					return Frame{}, current.fail(ErrBindingChanged)
 				} else if reason := watchBindingChange(current.request.Method, bindingChange(binding, latest)); reason != "" {
 					if err := current.replaceWithReset(reason, latest); err != nil {
 						return Frame{}, current.fail(err)
@@ -1008,6 +1030,22 @@ func (current *watch) nextQueued(ctx context.Context) (Frame, error) {
 		current.emittedCursor = frame.Cursor
 	}
 	current.mu.Unlock()
+	if frame.scopeBindingReset {
+		// A queued binding reset still depends on current scope authority.
+		latest, err := current.manager.binding(checkCtx, current.request)
+		if err != nil {
+			return Frame{}, current.fail(err)
+		}
+		if latest.Incarnation != frame.position.Incarnation {
+			return Frame{}, current.fail(ErrBindingChanged)
+		}
+		if reason := watchBindingChange(current.request.Method, bindingChange(frame.binding, latest)); reason != "" {
+			frame, err = current.bindingReset(reason, frame.position, latest)
+			if err != nil {
+				return Frame{}, current.fail(err)
+			}
+		}
+	}
 	if frame.Kind == FrameReset {
 		// Keep the terminal-frame invariant at the delivery boundary too. This
 		// protects the authorization boundary if another internal producer ever
@@ -1036,6 +1074,11 @@ func (current *watch) nextQueued(ctx context.Context) (Frame, error) {
 	// The original lifetime, not its asynchronous callback, gates the handoff.
 	if current.lifetimeEnded() {
 		return Frame{}, current.closedError()
+	}
+	if frame.Kind != FrameReset {
+		current.mu.Lock()
+		current.delivered = frame.position
+		current.mu.Unlock()
 	}
 	if frame.Terminal() {
 		current.fail(ErrResetRequired)

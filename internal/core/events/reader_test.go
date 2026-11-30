@@ -342,3 +342,56 @@ func TestAuthorizationPrincipalArgumentsDoNotAliasRequestOrOtherChecks(t *testin
 		t.Fatalf("retained policy arguments changed later authorization: %v", err)
 	}
 }
+
+func TestPreparedScopeAcceptsIntegerCaveat(t *testing.T) {
+	ctx := context.Background()
+	set := readerPlan()
+	set.Events = nil
+	log := planLog{set}
+	r := Reader{Log: log, Materializer: planMaterializer{}, Authorization: AllowAll{}}
+	r.Scopes = func(context.Context, model.PrincipalRef, ScopeSelector, Head) (ScopeRead, error) {
+		return ScopeRead{
+			Match: func(context.Context, model.DurableEvent) (ScopeMatch, error) {
+				return ScopeMatch{Member: true}, nil
+			},
+			Commitment: ScopeCommitment{RelationDigest: "relation", ClosureDigest: "closure", MembershipDigest: "members", AuthorizationDigest: "policy"},
+		}, nil
+	}
+	by := model.PrincipalRef{Kind: "user", ID: "reader", Caveats: map[string]any{"number": int64(9007199254740993)}}
+	selector := ScopeSelector{Type: "workspace", ID: "one"}
+	head, err := log.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := r.PrepareScope(ctx, by, selector, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ReadRequest{Principal: by, Filter: Filter{Scope: &selector}, Scope: scope, Limit: 10}
+	page, err := r.Read(ctx, req)
+	if err != nil || len(page.Events()) == 0 {
+		t.Fatalf("read with integer caveat: %v, %v", page, err)
+	}
+	req.Principal.Caveats = map[string]any{"number": int64(9007199254740992)}
+	if _, err := r.Read(ctx, req); !errors.Is(err, ErrCursorInvalid) {
+		t.Fatalf("read with different integer caveat: %v", err)
+	}
+}
+
+func TestEffectiveScopeChecksExplicitSelector(t *testing.T) {
+	admitted := ScopeSelector{Type: "workspace", ID: "admitted"}
+	ctx := WithAdmittedScope(context.Background(), admitted)
+	for _, explicit := range []*ScopeSelector{nil, {}, &admitted} {
+		scope, err := EffectiveScope(ctx, explicit)
+		if err != nil || scope == nil || *scope != admitted {
+			t.Fatalf("scope = %+v, %v for %+v", scope, err, explicit)
+		}
+	}
+	for _, explicit := range []ScopeSelector{{Type: "workspace", ID: "different"}, {Type: "project", ID: admitted.ID}, {ID: admitted.ID}} {
+		scope, err := EffectiveScope(ctx, &explicit)
+		var invalid *model.Error
+		if scope != nil || !errors.As(err, &invalid) || invalid.Data.Code != "invalid_params" {
+			t.Fatalf("conflicting selector %+v produced %+v, %v", explicit, scope, err)
+		}
+	}
+}

@@ -40,7 +40,11 @@ func (s Service) Poll(ctx context.Context, req Request) (Page, error) {
 }
 func (s Service) read(ctx context.Context, method string, req Request) (Page, error) {
 	var result Page
-	req.Filter.Scope = core.EffectiveScope(ctx, req.Filter.Scope)
+	scope, err := core.EffectiveScope(ctx, req.Filter.Scope)
+	if err != nil {
+		return result, err
+	}
+	req.Filter.Scope = scope
 	if req.Filter.Scope != nil && req.Scope == nil {
 		head, err := s.Reader.Log.Head(ctx)
 		if err != nil {

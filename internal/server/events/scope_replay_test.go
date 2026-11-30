@@ -405,3 +405,95 @@ func TestReplayAuthenticatesPublicationInventoryAndPinnedHead(t *testing.T) {
 		}
 	})
 }
+
+type publicationScanStore struct {
+	ReadStore
+	edgeQueries int
+}
+
+func (s *publicationScanStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+	reader, err := s.ReadStore.Read(ctx, view)
+	if err != nil {
+		return nil, err
+	}
+	return publicationScanReader{Reader: reader, store: s}, nil
+}
+
+type publicationScanReader struct {
+	driver.Reader
+	store *publicationScanStore
+}
+
+func (r publicationScanReader) Query(ctx context.Context, q driver.Query) (driver.Page[driver.Record], error) {
+	if q.Filter["kind"] == "edge" {
+		r.store.edgeQueries++
+	}
+	return r.Reader.Query(ctx, q)
+}
+
+func TestScopeHistoryCachesPublicationAndRejectsLaterMarkerTombstone(t *testing.T) {
+	f := newFixture(t)
+	scope, _ := seedScopeHistory(t, f)
+	store := &publicationScanStore{ReadStore: f.store}
+	var authorizations int
+	h := NewScopeHistory(store,
+		func(context.Context, model.PrincipalRef, driver.Reader, core.ScopeSelector) (ScopeDependencies, error) {
+			authorizations++
+			return ScopeDependencies{Commitment: replayCommitment()}, nil
+		},
+		func(context.Context, driver.Reader, core.ScopeSelector, string) (bool, error) { return false, nil },
+	)
+	resolve := func() error {
+		head, err := f.reader.Log.Head(f.ctx)
+		if err != nil {
+			return err
+		}
+		_, err = h.Resolve(f.ctx, request().Principal, scope, head)
+		return err
+	}
+	if err := resolve(); err != nil {
+		t.Fatal(err)
+	}
+	coldQueries := store.edgeQueries
+	if coldQueries == 0 {
+		t.Fatal("cold publication did not scan edges")
+	}
+	if err := resolve(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: model.RefByID("ordinary", "0"), Kind: "bead", Op: model.OpCreate,
+		Body: []byte(`{"id":"ordinary","type":"issue","fields":{"title":"Ordinary"}}`),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolve(); err != nil {
+		t.Fatal(err)
+	}
+	if store.edgeQueries != coldQueries || authorizations != 3 {
+		t.Fatalf("edge queries = %d (cold %d), authorizations = %d", store.edgeQueries, coldQueries, authorizations)
+	}
+	if _, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: model.RefByID(scopemigration.MarkerID, "0"), Kind: "migration", Op: model.OpDelete,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolve(); err == nil {
+		t.Fatal("cached publication admitted a tombstoned marker")
+	}
+	if store.edgeQueries != coldQueries || authorizations != 3 {
+		t.Fatalf("marker removal did not stop at the pinned head check")
+	}
+}
+
+func TestEventListRejectsConflictingAdmittedScope(t *testing.T) {
+	f := newFixture(t)
+	req := request()
+	req.Filter.Scope = &core.ScopeSelector{Type: "workspace", ID: "explicit"}
+	ctx := core.WithAdmittedScope(f.ctx, core.ScopeSelector{Type: "workspace", ID: "admitted"})
+	page, err := f.service.List(ctx, req)
+	var invalid *model.Error
+	if page.Cursor != "" || !errors.As(err, &invalid) || invalid.Data.Code != "invalid_params" {
+		t.Fatalf("conflicting event scope produced %+v, %v", page, err)
+	}
+}

@@ -238,7 +238,11 @@ func (a *Adapter) presenceWatch(ctx context.Context, call rpc.Call) (any, error)
 func (a *Adapter) open(ctx context.Context, principal model.PrincipalRef, request watch.Request) (any, error) {
 	request.Principal = principal
 	if request.Method != watch.MethodPresenceWatch {
-		request.Filter.Scope = coreevents.EffectiveScope(ctx, request.Filter.Scope)
+		scope, err := coreevents.EffectiveScope(ctx, request.Filter.Scope)
+		if err != nil {
+			return nil, err
+		}
+		request.Filter.Scope = scope
 	}
 	request.Ontology, request.PolicyVersion = a.ontology, a.policyVersion
 	request.SessionID = SessionID(ctx)

@@ -31,13 +31,14 @@ type ScopeDependencies struct {
 type ScopeMembershipAt func(context.Context, driver.Reader, core.ScopeSelector, string) (bool, error)
 
 type ScopeHistory struct {
-	store  ReadStore
-	access ScopeAccess
-	member ScopeMembershipAt
+	store       ReadStore
+	publication *scopemigration.PublicationVerifier
+	access      ScopeAccess
+	member      ScopeMembershipAt
 }
 
 func NewScopeHistory(store ReadStore, access ScopeAccess, member ScopeMembershipAt) *ScopeHistory {
-	return &ScopeHistory{store: store, access: access, member: member}
+	return &ScopeHistory{store: store, publication: scopemigration.NewPublicationVerifier(store), access: access, member: member}
 }
 
 func (h *ScopeHistory) Resolve(ctx context.Context, by model.PrincipalRef, scope core.ScopeSelector, head core.Head) (core.ScopeRead, error) {
@@ -49,7 +50,7 @@ func (h *ScopeHistory) Resolve(ctx context.Context, by model.PrincipalRef, scope
 		return core.ScopeRead{}, err
 	}
 	defer reader.Close()
-	epoch, err := scopemigration.OpenPublication(ctx, h.store, reader)
+	epoch, err := h.publication.Open(ctx, reader)
 	if err != nil {
 		return core.ScopeRead{}, boundaryError(ctx, h.store, head.Incarnation, err)
 	}

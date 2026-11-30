@@ -34,11 +34,11 @@ func (s *PreparedScope) Digest() string {
 	return s.digest
 }
 
-func (s *PreparedScope) AuthorizationDigest() string {
+func (s *PreparedScope) Commitment() ScopeCommitment {
 	if s == nil {
-		return ""
+		return ScopeCommitment{}
 	}
-	return s.read.Commitment.AuthorizationDigest
+	return s.read.Commitment
 }
 
 func (s *PreparedScope) Match(ctx context.Context, event model.DurableEvent) (ScopeMatch, error) {
@@ -129,7 +129,11 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 	var err error
 	scope := req.Scope
 	if scope != nil {
-		if req.Filter.Scope == nil || scope.selector != *req.Filter.Scope || !reflect.DeepEqual(scope.by, req.Principal) {
+		principal, err := clonePrincipal(req.Principal)
+		if err != nil {
+			return page, err
+		}
+		if req.Filter.Scope == nil || scope.selector != *req.Filter.Scope || !reflect.DeepEqual(scope.by, principal) {
 			return page, ErrCursorInvalid
 		}
 		head = scope.head

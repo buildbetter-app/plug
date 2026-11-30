@@ -3,6 +3,7 @@ package viewrpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -352,6 +353,15 @@ func TestViewDispatchUsesAdmittedScopeWithoutRawSelector(t *testing.T) {
 		_, err := dispatch(ctx, domain, nil, rpc.Call{Method: method, Params: json.RawMessage(`{}`)})
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+	for _, method := range []string{"view.run", "view.explain"} {
+		out, err := dispatch(ctx, domain, nil, rpc.Call{
+			Method: method, Params: json.RawMessage(`{"_meta":{"scope":{"type":"workspace","id":"conflicting"}}}`),
+		})
+		var invalid *model.Error
+		if out != nil || !errors.As(err, &invalid) || invalid.Data.Code != "invalid_params" {
+			t.Fatalf("conflicting %s scope produced %+v, %v", method, out, err)
 		}
 	}
 	if domain.run == nil || *domain.run != scope || domain.explain == nil || *domain.explain != scope {

@@ -124,7 +124,11 @@ func dispatch(ctx context.Context, service Service, codec *CursorCodec, call rpc
 	if err := wire.DecodeInto(call.Params, &p); err != nil {
 		return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 	}
-	p.Meta.Scope = coreevents.EffectiveScope(ctx, p.Meta.Scope)
+	scope, err := coreevents.EffectiveScope(ctx, p.Meta.Scope)
+	if err != nil {
+		return nil, err
+	}
+	p.Meta.Scope = scope
 	switch call.Method {
 	case "view.run":
 		if p.CountOnly && p.Cursor != nil {

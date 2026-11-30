@@ -182,10 +182,11 @@ type Frame struct {
 	// position is the decoded cursor tuple used to form the canonical control
 	// envelope. It is intentionally private; callers use Cursor as the opaque
 	// acknowledgement token.
-	position     coreevents.Position
-	created      time.Time
-	binding      Binding
-	scopeTrigger *model.DurableEvent
+	position          coreevents.Position
+	created           time.Time
+	binding           Binding
+	scopeTrigger      *model.DurableEvent
+	scopeBindingReset bool
 }
 
 // WireEvents converts a frame into the closed model.Event union. Snapshot
