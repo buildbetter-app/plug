@@ -33,10 +33,10 @@ type Checker struct {
 	ontology  *service.Ontology
 }
 
-type policyLoadContextKey struct{}
+type markerProbeContextKey struct{}
 
-func withPolicyLoad(ctx context.Context) context.Context {
-	return context.WithValue(ctx, policyLoadContextKey{}, true)
+func withMarkerProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, markerProbeContextKey{}, true)
 }
 
 var _ port.Authorizer = (*Checker)(nil)
@@ -79,8 +79,19 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 		authorizationRevision: state.Revision, authorizationBound: true,
 	}
 	needsPolicy := model.ScopeFromContext(ctx) != nil || !c.hierarchy || c.lifecycle
-	if _, ok := ctx.Value(policyLoadContextKey{}).(bool); ok {
-		needsPolicy = true
+	probeMarker := false
+	if _, ok := ctx.Value(markerProbeContextKey{}).(bool); ok {
+		probeMarker = true
+	}
+	if c.store != nil && c.hierarchy && !needsPolicy && probeMarker {
+		// Probe the marker through the tracked snapshot. Unmarked hierarchy
+		// authorization preserves its legacy dependency set, while a marked
+		// ledger needs policy even without an explicit scope selector.
+		marker, err := snapshot.Get(ctx, []model.Ref{{ID: scopemigration.MarkerID}})
+		if err != nil {
+			return nil, err
+		}
+		needsPolicy = len(marker) != 0
 	}
 	if c.store != nil && needsPolicy {
 		r, ok := snapshot.(scopemigration.PolicySnapshot)
