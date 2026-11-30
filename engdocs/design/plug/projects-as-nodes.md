@@ -543,6 +543,22 @@ equal-scope rule must make overlay selection explicit. No read path may use a
 project string as its final authority. Historical reads select membership at their pinned revision. Use the legacy
 field before `R` and the pinned relation and edge history from `R` onward.
 
+### Point authorization and receipt replay
+
+A reader who can read a child receives its full canonical ID. Legacy
+parent-counter IDs such as `FOO.1` reveal the creation parent's ID spelling,
+including after reparenting. This disclosure is accepted. New ordinary
+hexadecimal IDs and project-abbreviation prefixes do not embed a parent ID.
+The actual parent, links and `PrefixDecision.Parent` each require the
+corresponding endpoint's current read grant.
+
+A committed write returns success even if a subsequent read check fails.
+Project graph data in the reply with the caller's current read permissions.
+For a same-caller replay with unchanged permissions, the returned result
+bytes are identical. If permissions change, project the replay under the
+current grants and leave the stored receipt intact. Apply the same disclosure
+rules to dry-run results and validation diagnostics.
+
 ## Cursor and scope commitments
 
 Every opaque list, view, history, event, and watch cursor carries a signed
@@ -981,6 +997,10 @@ live server working until the migration boundary.
    adapters, historical records of every kind, cycles, briefs, views, events,
    watches and exports. Exercise each projection with current grants and
    again after revocation.
+   At the checkpoint compare-and-swap, carry certified coverage across
+   receipt-only or audit-only writes when the observed physical generation
+   matches and all scope inputs are identical. A change to a member, field
+   or edge invalidates the proof, including when it races a receipt write.
 6. **Core reads and writes.** Convert ready, list, history, claim, blocked,
    cycles, gates, brief, compact, and workflow joins to generic scope
    selection. Add cursor commitments, scope budgets and claim rechecks.
@@ -1037,13 +1057,6 @@ live server working until the migration boundary.
    Point-authorization completeness: every read surface that emits record IDs,
    endpoints or edge properties honors point read access, with a per-surface
    denial regression; gated before slice 9 publishes R. Slice 5 owns this gate.
-
-   Legacy parent-counter IDs such as \`FOO.1\` reveal the creation parent's ID
-   spelling to anyone who can read the child. This is accepted. New ordinary
-   IDs under a null global prefix use short lowercase hexadecimal text, and the
-   default plugin's project-abbreviation prefix does not embed a parent ID.
-   Current point projection still redacts the actual parent field, links and
-   \`PrefixDecision.Parent\`.
 
    Full event export from origin across R must succeed for an authorized caller
    on CLI and RPC, with correct per-record redaction for a restricted caller.
