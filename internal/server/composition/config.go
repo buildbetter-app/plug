@@ -1066,7 +1066,10 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Authorization: eventAuthorization,
 	}
 	if marked {
-		eventReader.Authorization = servertsevents.NodeAuthorization{Policy: eventAuthorization, Store: r.Store, ReadNode: nodeAccess, Restricted: r.Service.ReadPolicyInstalled}
+		eventReader.Authorization = servertsevents.NodeAuthorization{
+			Policy: eventAuthorization, Store: r.Store, ReadNode: nodeAccess, Restricted: r.Service.ReadPolicyInstalled,
+			ReadPolicyGeneration: config.eventPolicyGeneration(pointReports),
+		}
 	}
 	eventService := &servertsevents.Service{Reader: eventReader, Cursors: cursors}
 	eventProvider.events = eventService

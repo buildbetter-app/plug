@@ -3455,8 +3455,10 @@ func TestAtomicScopedCreationChecksTargetPolicyAndReplaysOneRevision(t *testing.
 			t.Fatal(err)
 		}
 		denied := ""
+		var generation uint64
 		auth := events.NodeAuthorization{
 			Store: store, Policy: coreevents.AllowAll{},
+			ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
 			ReadNode: func(_ context.Context, caller model.PrincipalRef, r driver.Reader, ref model.Ref) error {
 				if caller.ID != by.ID || r.Snapshot().At == nil || *r.Snapshot().At != first.Commit.Revision {
 					t.Fatalf("wrong authorization snapshot: %s %+v", caller.ID, r.Snapshot())
@@ -3488,6 +3490,7 @@ func TestAtomicScopedCreationChecksTargetPolicyAndReplaysOneRevision(t *testing.
 				var fullCursor string
 				for _, deny := range []string{"", minted.Ref.ID, selector.ID} {
 					denied = deny
+					generation++
 					page, err := method.read(ctx, req)
 					if err != nil {
 						t.Fatal(err)

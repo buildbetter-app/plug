@@ -157,15 +157,24 @@ func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var revoked atomic.Pointer[string]
+	type pointGrants struct {
+		denied     string
+		generation uint64
+	}
+	var grants atomic.Pointer[pointGrants]
+	grants.Store(&pointGrants{})
+	setDenied := func(id string) {
+		grants.Store(&pointGrants{denied: id, generation: grants.Load().generation + 1})
+	}
 	signingKey := bytes.Repeat([]byte{0x53}, 32)
 	// The public read host uses the default image validator. The producing
 	// host above is the configured writer for the installed scope ontology.
 	runtime, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, Project: "Former", CursorKey: signingKey,
 		AuthMode: "authenticated", Auth: authn.Config{Provider: keys},
-		EventAuthorization: coreevents.AllowAll{},
-		ViewReader:         eventTransportView{member: member},
+		EventAuthorization:   coreevents.AllowAll{},
+		ViewReader:           eventTransportView{member: member},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return grants.Load().generation, nil },
 		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
 			snapshot := current.Snapshot()
 			if !reflect.DeepEqual(caller, reader) || snapshot.Incarnation != proof.Commitment.Pins.Incarnation ||
@@ -173,7 +182,7 @@ func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 				return fmt.Errorf("point policy received the wrong principal or current snapshot")
 			}
 			// The collaboration session has a separate, stable scope grant.
-			if denied := revoked.Load(); (denied == nil || ref.ID != *denied) &&
+			if ref.ID != grants.Load().denied &&
 				(ref.ID == control || ref.ID == member || ref.ID == target.ID || ref.ID == "scope-old" || ref.ID == eventTransportViewID) {
 				return nil
 			}
@@ -479,7 +488,7 @@ func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 		{"owner_revoked", member, false, false},
 	} {
 		t.Logf("Checking %s", phase.name)
-		revoked.Store(&phase.revoke)
+		setDenied(phase.revoke)
 		switch phase.revoke {
 		case target.ID:
 			// The snapshot was queued while the target was still readable.
@@ -539,7 +548,7 @@ func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 		}
 	}
 	viewID := eventTransportViewID
-	revoked.Store(&viewID)
+	setDenied(viewID)
 	refused = httpCall("view.watch", viewParams, session.SessionID)
 	if refused.Error == nil || refused.Error.Data.Code != "not_found" || refused.Error.Data.Retryable || len(refused.Result) != 0 ||
 		len(refused.Error.Data.Details) != 0 || strings.Contains(refused.Error.Data.Hint, viewID) ||

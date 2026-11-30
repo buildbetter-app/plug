@@ -19,15 +19,17 @@ type NodeAuthorization struct {
 		core.Authorization
 		core.ResourceAuthorization
 	}
-	Restricted func() bool
-	Store      driver.Store
-	ReadNode   func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error
+	ReadPolicyGeneration core.ReadPolicyGeneration
+	Restricted           func() bool
+	Store                driver.Store
+	ReadNode             func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error
 }
 
 type pageAuthority struct {
-	incarnation string
-	head        model.Revision
-	leaseEpoch  uint64
+	incarnation      string
+	head             model.Revision
+	leaseEpoch       uint64
+	policyGeneration uint64
 }
 
 func (a NodeAuthorization) pageAuthority(ctx context.Context) (pageAuthority, error) {
@@ -44,7 +46,14 @@ func (a NodeAuthorization) pageAuthority(ctx context.Context) (pageAuthority, er
 	if health.Role != "active" || health.Incarnation == "" || health.Head.Validate() != nil {
 		return pageAuthority{}, pageAuthorityChanged()
 	}
-	return pageAuthority{incarnation: health.Incarnation, head: health.Head, leaseEpoch: health.LeaseEpoch}, nil
+	generation, err := a.ReadPolicyGeneration.Current(ctx)
+	if err != nil {
+		return pageAuthority{}, err
+	}
+	return pageAuthority{
+		incarnation: health.Incarnation, head: health.Head,
+		leaseEpoch: health.LeaseEpoch, policyGeneration: generation,
+	}, nil
 }
 
 func pageAuthorityChanged() error {

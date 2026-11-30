@@ -162,12 +162,16 @@ func TestMarkedConditionNoticeRequiresCurrentPointAccessToProtectedPins(t *testi
 			}
 			var pin string
 			var refusal error
-			f.reader.Authorization = NodeAuthorization{Store: f.store, Policy: policy, ReadNode: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
-				if ref.ID == pin {
-					return refusal
-				}
-				return nil
-			}}
+			var generation eventTestGeneration
+			f.reader.Authorization = NodeAuthorization{
+				Store: f.store, Policy: policy, ReadPolicyGeneration: generation.current,
+				ReadNode: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+					if ref.ID == pin {
+						return refusal
+					}
+					return nil
+				},
+			}
 			granted, err := page(f.ctx, req)
 			if err != nil || !reflect.DeepEqual(granted, legacy) {
 				t.Fatalf("full point grants changed the page: %+v %v", granted, err)
@@ -176,6 +180,7 @@ func TestMarkedConditionNoticeRequiresCurrentPointAccessToProtectedPins(t *testi
 				pin = pinID
 				for _, code := range []model.ErrorCode{"forbidden", "not_found"} {
 					refusal = &model.Error{Data: model.ErrorData{Code: code}}
+					generation++
 					masked, err := page(f.ctx, req)
 					ordinary := []model.Event{legacy.Events[0], legacy.Events[3]}
 					if err != nil || masked.Cursor != legacy.Cursor || !reflect.DeepEqual(masked.Events, ordinary) {
@@ -183,6 +188,7 @@ func TestMarkedConditionNoticeRequiresCurrentPointAccessToProtectedPins(t *testi
 					}
 				}
 				refusal = &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
+				generation++
 				failed, err := page(f.ctx, req)
 				if !errors.Is(err, refusal) || len(failed.Events) != 0 || failed.Cursor != "" {
 					t.Fatalf("unavailable %s authority published a partial page: %+v %v", pin, failed, err)
@@ -434,18 +440,22 @@ func TestPointPolicyMasksBothEventImagesAndRetainsIndependentDenials(t *testing.
 	f.commit(t, time.Time{}, change{id: "owner", kind: "bead", op: model.OpLink, fields: body("after"), paths: []string{hidden, public, "/parentMetadata"}})
 	deny := "concealed"
 	unavailable := errors.New("point policy unavailable")
-	point := NodeAuthorization{Store: f.store, Policy: core.AllowAll{}, ReadNode: func(_ context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
-		if by.ID != "reader" || current.Snapshot().At == nil || current.Snapshot().At.String() != "2" || ref.ID == "opaque-external" {
-			t.Fatalf("unexpected current point check: %s %+v %+v", by.ID, current.Snapshot(), ref)
-		}
-		if deny == "unavailable" {
-			return unavailable
-		}
-		if ref.ID == deny {
-			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
-		}
-		return nil
-	}}
+	var generation eventTestGeneration
+	point := NodeAuthorization{
+		Store: f.store, Policy: core.AllowAll{}, ReadPolicyGeneration: generation.current,
+		ReadNode: func(_ context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			if by.ID != "reader" || current.Snapshot().At == nil || current.Snapshot().At.String() != "2" || ref.ID == "opaque-external" {
+				t.Fatalf("unexpected current point check: %s %+v %+v", by.ID, current.Snapshot(), ref)
+			}
+			if deny == "unavailable" {
+				return unavailable
+			}
+			if ref.ID == deny {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	}
 	f.reader.Authorization = point
 	req := request()
 	req.Filter = core.Filter{Types: []string{string(model.EventBeadLinked)}}
@@ -467,21 +477,25 @@ func TestPointPolicyMasksBothEventImagesAndRetainsIndependentDenials(t *testing.
 		t.Fatalf("projection lost visible provenance or disclosed a hidden endpoint: %s %v", raw, err)
 	}
 	deny = "owner"
+	generation++
 	if page, err := f.service.List(f.ctx, req); err != nil || len(page.Events) != 0 {
 		t.Fatalf("denied owner returned: %+v %v", page, err)
 	}
 	deny = "unavailable"
+	generation++
 	if page, err := f.service.List(f.ctx, req); !errors.Is(err, unavailable) || page.Cursor != "" || len(page.Events) != 0 {
 		t.Fatalf("unavailable point policy published a page: %+v %v", page, err)
 	}
 	// Even an unavailable point policy must never override an independent denial.
 	point.Policy = denyOrdinaryEvent{}
+	generation++
 	f.reader.Authorization = point
 	if page, err := f.service.List(f.ctx, req); err != nil || len(page.Events) != 0 {
 		t.Fatalf("independent denial did not suppress the event: %+v %v", page, err)
 	}
 	deny = "owner"
 	point.Policy = denyOrdinaryEvent{previouslyVisible: true}
+	generation++
 	f.reader.Authorization = point
 	req.Filter = core.Filter{}
 	if page, err := f.service.List(f.ctx, req); err != nil || len(page.Events) != 0 {

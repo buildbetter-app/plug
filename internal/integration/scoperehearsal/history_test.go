@@ -829,7 +829,7 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 	path, proof, _ := migratedShadow(t, 1)
 	by := model.PrincipalRef{Kind: "user", ID: "event-reader"}
 	denied := ""
-	rt, err := composition.Open(ctx, composition.Config{
+	config := composition.Config{
 		Driver: "sqlite", DSN: path, Project: "Current",
 		Ontology: &composition.OntologyConfig{
 			Source:        service.StaticOntologySource(model.RefByID("ontology/test", "0")),
@@ -845,7 +845,27 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 			}
 			return nil
 		},
+	}
+	t.Run("unversioned_host_policy", func(t *testing.T) {
+		rt, err := composition.Open(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close(context.Background())
+		c, err := client.New(inprocess.New(rt.RPC), "Current", "fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := c.Call(rpc.WithPrincipal(ctx, by), "event.list", map[string]any{"filter": map[string]any{}, "limit": 1}, "")
+		var refusal *wire.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != "authz_unavailable" || !refusal.Data.Retryable ||
+			len(refusal.Data.Details) != 0 || len(reply.JSON) != 0 {
+			t.Fatalf("marked event.list without a host generation: %s %v", reply.JSON, err)
+		}
 	})
+	var generation uint64
+	config.ReadPolicyGeneration = func(context.Context) (uint64, error) { return generation, nil }
+	rt, err := composition.Open(ctx, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -858,6 +878,7 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 	// before migration, but its retained event still follows current policy.
 	for _, tc := range []struct{ deny, want string }{{"task-1", "gone-1"}, {"gone-1", "task-1"}} {
 		denied = tc.deny
+		generation++
 		reply, err := c.Call(rpc.WithPrincipal(ctx, by), "event.list", map[string]any{"filter": map[string]any{"events": []string{"bead.created"}}, "limit": 1}, "")
 		if err != nil {
 			t.Fatal(err)
@@ -870,6 +891,7 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 	}
 	t.Run("from_origin_stops_at_rehearsal_migration", func(t *testing.T) {
 		denied = "gone-1"
+		generation++
 		position := coreevents.Position{Incarnation: proof.Commitment.Pins.Incarnation, Revision: model.Natural64(proof.Commitment.Revision)}
 		sets, err := (events.Log{Store: rt.Store}).Scan(ctx, position, 1)
 		if err != nil || len(sets) != 1 || sets[0].Kind != model.ChangesetMigration || sets[0].Events != nil ||
@@ -899,10 +921,12 @@ func TestMarkedCLIEventExportChecksBothMembershipEndpoints(t *testing.T) {
 	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
 	key := bytes.Repeat([]byte{42}, 32)
 	var hidden string
+	var generation uint64
 	rt, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, Project: "Current", CursorKey: key,
-		Ontology:           &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0")), AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil }},
-		EventAuthorization: coreevents.AllowAll{},
+		Ontology:             &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0")), AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil }},
+		EventAuthorization:   coreevents.AllowAll{},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
 		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
 			if caller.ID != by.ID || current.Snapshot().At == nil {
 				t.Fatal("missing current point check")
@@ -956,6 +980,7 @@ func TestMarkedCLIEventExportChecksBothMembershipEndpoints(t *testing.T) {
 	}
 	for _, denied := range []string{item, "", target.ID} {
 		hidden = denied
+		generation++
 		var out bytes.Buffer
 		session := cli.Session{Client: c, Out: &out, Err: io.Discard}
 		if err := session.Run(rpc.WithPrincipal(ctx, by), []string{"events", "export", "--after", cursor, "--event", string(model.EventEdgeCreated), "--page-size", "1"}); err != nil {
