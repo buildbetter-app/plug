@@ -1576,7 +1576,8 @@ func TestClosedWorkflowDemotionReservesItsTerminalIDWithTheOrdinaryDelete(t *tes
 	svc := service.New(store, lease, writer, service.WithOntology(runtime))
 	owner := model.PrincipalRef{Kind: "user", ID: "fixture"}
 	meta := model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("b", 32)}
-	ordinary, err := svc.Create(ctx, owner, service.CreateRequest{Type: "team", Name: "Finished", Fields: map[string]any{}}, meta)
+	const sourceType = "team"
+	ordinary, err := svc.Create(ctx, owner, service.CreateRequest{Type: sourceType, Name: "Finished", Fields: map[string]any{}}, meta)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1605,6 +1606,8 @@ func TestClosedWorkflowDemotionReservesItsTerminalIDWithTheOrdinaryDelete(t *tes
 	demote := func() (workflow.DemoteResult, error) {
 		return provider.DemoteAtomic(ctx, owner, req, meta, func() (workflow.DemoteRequest, error) {
 			image := req
+			// Match the service hydrator, which copies the ordinary source type.
+			image.Type = sourceType
 			image.Title = "Finished"
 			image.Status = "closed"
 			return image, nil
