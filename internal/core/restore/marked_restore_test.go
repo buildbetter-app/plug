@@ -664,10 +664,11 @@ func publishMarkedWorkflow(t *testing.T, store driver.Store, lease driver.Active
 	ctx := t.Context()
 	owner := map[string]any{"principal": "user:" + markedOwner.ID, "project": "fixture"}
 	runs, items, receipts := map[string]any{}, map[string]any{}, map[string]any{}
+	const activeRun = "workflow:run/active"
 	const completedRun = "workflow:run/completed"
-	for id, run := range map[string]string{markedActive: "workflow:run/active", markedCompleted: completedRun} {
-		runs[run] = map[string]any{"id": run, "project": "fixture", "owner": owner, "template": "fixture", "itemIds": []string{id}, "state": "active", "createdAt": time.Now().UTC()}
-		items[id] = map[string]any{"id": id, "runId": run, "label": "step", "title": "Workflow step", "type": "issue", "project": "fixture", "owner": owner, "status": "open", "generation": 1}
+	runs[activeRun] = map[string]any{"id": activeRun, "project": "fixture", "owner": owner, "template": "fixture", "itemIds": []string{markedActive, markedCompleted}, "state": "active", "createdAt": time.Now().UTC()}
+	for _, id := range []string{markedActive, markedCompleted} {
+		items[id] = map[string]any{"id": id, "runId": activeRun, "label": "step", "title": "Workflow step", "type": "issue", "project": "fixture", "owner": owner, "status": "open", "generation": 1}
 	}
 	payload := func(revision uint64) []byte {
 		raw, err := json.Marshal(map[string]any{"values": map[string]any{"workflow/state": map[string]any{"revision": revision, "value": map[string]any{"runs": runs, "items": items, "receipts": receipts}}}})
@@ -699,7 +700,7 @@ func publishMarkedWorkflow(t *testing.T, store driver.Store, lease driver.Active
 	if err != nil {
 		t.Fatal(err)
 	}
-	delete(runs, completedRun)
+	runs[activeRun].(map[string]any)["itemIds"] = []string{markedActive}
 	delete(items, markedCompleted)
 	receipts["completed"] = map[string]any{"itemId": markedCompleted, "runId": completedRun, "method": "bead.close", "terminal": true, "expiresAt": time.Now().Add(-time.Hour).UTC(), "result": map[string]any{}}
 	checkpoints := store.(driver.CheckpointStore)
