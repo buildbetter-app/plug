@@ -480,7 +480,7 @@ func (s *source) stream(ctx context.Context, p plane, emit func(row) error) erro
 	if p.srcSQLStreamed != "" && s.schema == streamSchemaVersion {
 		query = p.srcSQLStreamed
 	}
-	var observe func(row) error
+	var observe func(raw []any, r row) error
 	var finish func() error
 	if p.audit != nil {
 		var err error
@@ -512,12 +512,13 @@ func (s *source) stream(ctx context.Context, p plane, emit func(row) error) erro
 		if err = rows.Scan(dest...); err != nil {
 			return fmt.Errorf("pgtransfer: plane %s scan: %w", p.name, err)
 		}
-		converted, err := p.convert(append([]any(nil), raw...))
+		values := append([]any(nil), raw...)
+		converted, err := p.convert(values)
 		if err != nil {
 			return fmt.Errorf("pgtransfer: plane %s: %w", p.name, err)
 		}
 		if observe != nil {
-			if err = observe(converted); err != nil {
+			if err = observe(values, converted); err != nil {
 				return fmt.Errorf("pgtransfer: plane %s: %w", p.name, err)
 			}
 		}

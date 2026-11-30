@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -76,15 +77,21 @@ func validBlobHash(h string) bool {
 	return true
 }
 
-// chunkAudit proves, one row at a time and in constant memory, that the chunk
-// rows of every chunked blob are exactly that blob: ordinals contiguous from 0,
-// every chunk full-size but the last, the sizes summing to the blob's stream_size
-// and the bytes hashing to its identity. It applies the check the stock restore
-// applies when it writes the chunks, so a source that fails it could not have
-// been written by the stock driver and would not read back through it.
+// chunkAudit proves, one row at a time, that the chunk rows of every chunked blob
+// are exactly that blob: ordinals contiguous from 0, every chunk full-size but the
+// last, the sizes summing to the blob's stream_size and the bytes hashing to its
+// identity. It applies the check the stock restore applies when it writes the
+// chunks, so a source that fails it could not have been written by the stock
+// driver and would not read back through it.
+//
+// Its state is the one blob being read: the chunks arrive ordered by blob and then
+// ordinal, so no map of the ledger's blobs is kept however many there are. That
+// every blob appears once, in strictly increasing order, is itself checked, which
+// is what makes "the chunks of one blob are together" a fact rather than an
+// assumption. The blobs that have no chunk rows, and the chunk rows of no chunked
+// blob, are found by the three queries in auditBlobChunks.
 type chunkAudit struct {
-	sizes  map[string]uint64
-	seen   map[string]bool
+	last   string
 	hash   string
 	size   uint64
 	next   uint64
@@ -93,25 +100,20 @@ type chunkAudit struct {
 	active bool
 }
 
-// newChunkAudit takes the stream_size of every chunked blob, by identity.
-func newChunkAudit(sizes map[string]uint64) *chunkAudit {
-	return &chunkAudit{sizes: sizes, seen: make(map[string]bool, len(sizes))}
-}
+func newChunkAudit() *chunkAudit { return &chunkAudit{} }
 
-// observe checks one chunk. Chunks must arrive ordered by blob, then ordinal.
-func (a *chunkAudit) observe(blob string, ordinal uint64, data []byte) error {
+// observe checks one chunk of the blob with the given stream_size.
+func (a *chunkAudit) observe(blob string, size, ordinal uint64, data []byte) error {
 	if !a.active || blob != a.hash {
 		if err := a.close(); err != nil {
 			return err
 		}
-		size, chunked := a.sizes[blob]
-		switch {
-		case !chunked:
-			return inconsistent("blob_chunks holds chunks of %q, which is not a chunked blob", blob)
-		case a.seen[blob]:
-			return inconsistent("the chunks of blob %q are not contiguous", blob)
+		if a.last != "" && blob <= a.last {
+			return inconsistent("the chunks of blob %q are not in blob order or not together (after %q)", blob, a.last)
 		}
 		a.hash, a.size, a.next, a.total, a.digest, a.active = blob, size, 0, 0, sha256.New(), true
+	} else if size != a.size {
+		return inconsistent("blob %q has two stream_size values, %d and %d", blob, a.size, size)
 	}
 	if ordinal != a.next {
 		return inconsistent("blob %q has chunk %d where chunk %d belongs", blob, ordinal, a.next)
@@ -134,7 +136,7 @@ func (a *chunkAudit) close() error {
 		return nil
 	}
 	a.active = false
-	a.seen[a.hash] = true
+	a.last = a.hash
 	if a.total != a.size {
 		return inconsistent("blob %q has %d bytes in its chunks, stream_size is %d", a.hash, a.total, a.size)
 	}
@@ -144,58 +146,73 @@ func (a *chunkAudit) close() error {
 	return nil
 }
 
-// finish ends the last blob and checks that every chunked blob had its chunks. A
-// zero-length chunked blob legitimately has none.
-func (a *chunkAudit) finish() error {
-	if err := a.close(); err != nil {
-		return err
+// finish ends the last blob.
+func (a *chunkAudit) finish() error { return a.close() }
+
+// blobChunksSQL reads every chunk in blob and ordinal order, which is the primary
+// key's own order, so SQLite streams it without a sort that could hold the chunk
+// bytes. The blob's stream_size rides on each row, from a keyed lookup, so the audit
+// needs no inventory of the ledger's chunked blobs. A chunk of no chunked blob has
+// a NULL size here, and is refused by the audit.
+const blobChunksSQL = `SELECT c.hash, c.ordinal, c.data,
+ (SELECT b.stream_size FROM blobs AS b WHERE b.hash = c.hash AND b.stream_size IS NOT NULL)
+ FROM blob_chunks AS c ORDER BY c.hash, c.ordinal`
+
+// convertBlobChunk maps a chunk row, read as hash, ordinal, data and the blob's
+// stream_size. The size is for the audit alone and is not part of the canonical row.
+func convertBlobChunk(raw []any) (row, error) {
+	if len(raw) != len(blobChunkCols)+1 {
+		return nil, fmt.Errorf("scanned %d columns, want %d", len(raw), len(blobChunkCols)+1)
 	}
-	for blob, size := range a.sizes {
-		if a.seen[blob] {
-			continue
-		}
-		if size != 0 || blob != emptyBlobHash {
-			return inconsistent("chunked blob %q has no chunk rows, but stream_size is %d", blob, size)
-		}
-	}
-	return nil
+	return genericConvert(blobChunkCols)(raw[:len(blobChunkCols)])
 }
 
-// auditBlobChunks is the plane hook for blob_chunks: it reads the chunked blobs'
-// sizes first, so the chunk query is the only statement open while it streams.
-func auditBlobChunks(ctx context.Context, s *source) (func(row) error, func() error, error) {
-	rows, err := s.tx.QueryContext(ctx, `SELECT hash, stream_size FROM blobs WHERE stream_size IS NOT NULL`)
-	if err != nil {
-		return nil, nil, fmt.Errorf("pgtransfer: cannot read the chunked blobs: %w", err)
-	}
-	sizes := map[string]uint64{}
-	for rows.Next() {
+// The audit's whole-ledger questions, each answered by one query that returns at
+// most one row and retains nothing: a chunk of no chunked blob, a blob of positive
+// size with no chunk, and an empty chunked blob that does not have the empty
+// identity. A zero-length chunked blob has no chunks, so these three are what the
+// ordered chunk scan cannot see.
+var chunkAuditQueries = []struct {
+	query, what string
+	args        []any
+}{
+	{query: `SELECT c.hash FROM blob_chunks AS c WHERE NOT EXISTS (
+ SELECT 1 FROM blobs AS b WHERE b.hash = c.hash AND b.stream_size IS NOT NULL) LIMIT 1`,
+		what: "blob_chunks holds chunks of %q, which is not a chunked blob"},
+	{query: `SELECT b.hash FROM blobs AS b WHERE b.stream_size > 0 AND NOT EXISTS (
+ SELECT 1 FROM blob_chunks AS c WHERE c.hash = b.hash) LIMIT 1`,
+		what: "chunked blob %q has no chunk rows, but its stream_size is positive"},
+	{query: `SELECT b.hash FROM blobs AS b WHERE b.stream_size = 0 AND b.hash <> ? LIMIT 1`, args: []any{emptyBlobHash},
+		what: "zero-length chunked blob %q does not have the empty identity"},
+}
+
+// auditBlobChunks is the plane hook for blob_chunks. It first answers the three
+// whole-ledger questions, each to completion before the chunk query opens, so that
+// query is the only statement open while it streams; then it audits the chunks as
+// they stream, in memory that does not depend on how many blobs there are.
+func auditBlobChunks(ctx context.Context, s *source) (func([]any, row) error, func() error, error) {
+	for _, check := range chunkAuditQueries {
 		var blob string
-		var size int64
-		if err = rows.Scan(&blob, &size); err != nil {
-			_ = rows.Close()
-			return nil, nil, err
+		err := s.tx.QueryRowContext(ctx, check.query, check.args...).Scan(&blob)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			continue
+		case err != nil:
+			return nil, nil, fmt.Errorf("pgtransfer: cannot audit the chunked blobs: %w", err)
 		}
-		if size < 0 {
-			_ = rows.Close()
-			return nil, nil, inconsistent("chunked blob %q has a negative stream_size", blob)
+		return nil, nil, inconsistent(check.what, blob)
+	}
+	audit := newChunkAudit()
+	observe := func(raw []any, r row) error {
+		size, err := rawUint(raw[len(blobChunkCols)])
+		if err != nil {
+			return inconsistent("the chunked blob of chunk %q has no valid stream_size: %v", r[0].b, err)
 		}
-		sizes[blob] = uint64(size)
-	}
-	if err = rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, nil, err
-	}
-	if err = rows.Close(); err != nil {
-		return nil, nil, err
-	}
-	audit := newChunkAudit(sizes)
-	observe := func(r row) error {
 		ordinal, err := parseUnsigned(r[1].b)
 		if err != nil {
 			return inconsistent("chunk ordinal %q: %v", r[1].b, err)
 		}
-		return audit.observe(string(r[0].b), ordinal, r[2].b)
+		return audit.observe(string(r[0].b), size, ordinal, r[2].b)
 	}
 	return observe, audit.finish, nil
 }
@@ -254,30 +271,18 @@ func (c *apiCheck) streamedBlob(ctx context.Context, blob string, size int64) er
 	return nil
 }
 
-// streamedBlobSizes lists the chunked blobs of a schema 4 source for the stock
-// readback, which must not run its own queries while the blobs scan is open.
-func (c *apiCheck) streamedBlobSizes(ctx context.Context) ([]struct {
-	hash string
-	size int64
-}, error) {
-	rows, err := c.src.tx.QueryContext(ctx, `SELECT hash, stream_size FROM blobs WHERE stream_size IS NOT NULL ORDER BY hash`)
+// nextStreamedBlob returns the first chunked blob of a schema 4 source after the
+// given identity, in identity order, and false when there is none. The readback
+// walks the chunked blobs one keyed step at a time, each query complete before the
+// blob's own chunk query opens, so what it holds is one blob's identity and size
+// however many chunked blobs the source has.
+func (c *apiCheck) nextStreamedBlob(ctx context.Context, after string) (blob string, size int64, found bool, err error) {
+	err = c.src.tx.QueryRowContext(ctx, `SELECT hash, stream_size FROM blobs WHERE stream_size IS NOT NULL AND hash > ? ORDER BY hash LIMIT 1`, after).Scan(&blob, &size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
 	if err != nil {
-		return nil, err
+		return "", 0, false, err
 	}
-	defer rows.Close()
-	var out []struct {
-		hash string
-		size int64
-	}
-	for rows.Next() {
-		var item struct {
-			hash string
-			size int64
-		}
-		if err = rows.Scan(&item.hash, &item.size); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
+	return blob, size, true, nil
 }

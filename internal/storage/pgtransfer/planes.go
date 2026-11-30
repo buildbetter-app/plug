@@ -39,8 +39,9 @@ type plane struct {
 	// blobs table has a stream_size column that schema 3 lacks.
 	srcSQLStreamed string
 	// audit, when set, is called before the plane is read and returns the check
-	// applied to every converted row and the check applied after the last row.
-	audit   func(ctx context.Context, s *source) (observe func(row) error, finish func() error, err error)
+	// applied to every row, given its scanned values and its converted form, and the
+	// check applied after the last row.
+	audit   func(ctx context.Context, s *source) (observe func(raw []any, r row) error, finish func() error, err error)
 	convert func([]any) (row, error)
 }
 
@@ -207,8 +208,7 @@ func planes() []plane {
 			srcSQL:  `SELECT hash, rev, stream_size, typeof(data), length(data) FROM blobs WHERE stream_size IS NOT NULL`,
 			convert: convertStreamBlob},
 		{name: "blob_chunks", dst: "blob_chunks", cols: blobChunkCols, srcTables: []string{"blob_chunks"}, streamedOnly: true,
-			srcSQL: `SELECT hash, ordinal, data FROM blob_chunks ORDER BY hash, ordinal`, audit: auditBlobChunks,
-			convert: genericConvert(blobChunkCols)},
+			srcSQL: blobChunksSQL, audit: auditBlobChunks, convert: convertBlobChunk},
 		{name: "changesets", dst: "changesets", cols: changesetCols, srcTables: []string{"changesets"},
 			srcSQL: `SELECT rev, data FROM changesets`, convert: genericConvert(changesetCols)},
 		{name: "receipts", dst: "receipts", cols: receiptCols, srcTables: []string{"replays"},

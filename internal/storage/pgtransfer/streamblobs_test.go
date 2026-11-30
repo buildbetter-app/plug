@@ -8,7 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -97,79 +100,206 @@ func planeRows(t *testing.T, ctx context.Context, src *source, name string) (uin
 
 // ---- The chunk audit (no PostgreSQL needed) --------------------------------
 
+// The audit keeps one blob's state and nothing else, so it needs the chunks to
+// arrive ordered by blob and ordinal, which blobChunksSQL guarantees. The blobs that
+// have no chunk rows, and the chunk rows of no chunked blob, are the SQL-level
+// refusals in TestSchemaFourRefusesAnyStoreThatIsNotExactlyWhatARestoreWrites.
 func TestChunkAuditAcceptsAWholeBlobAndRefusesEveryBreak(t *testing.T) {
-	whole := newTestBlob(1, chunkBytes+10, 1)
-	other := newTestBlob(1, 100, 2)
-	empty := newTestBlob(1, 0, 3)
-	third := newTestBlob(1, 50, 4)
-	if empty.hash != emptyBlobHash {
-		t.Fatalf("the empty blob's identity is %s, not the constant %s", empty.hash, emptyBlobHash)
+	big := newTestBlob(1, chunkBytes+10, 1)
+	small := newTestBlob(1, 50, 4)
+	lo, hi := big, small
+	if lo.hash > hi.hash {
+		lo, hi = hi, lo
 	}
 	chunk := func(b testBlob, n int) []byte {
 		start := n * chunkBytes
 		return b.data[start:min(start+chunkBytes, len(b.data))]
 	}
-	sizes := map[string]uint64{whole.hash: uint64(len(whole.data)), third.hash: uint64(len(third.data)), empty.hash: 0}
+	size := func(b testBlob) uint64 { return uint64(len(b.data)) }
+	// feedAll presents every chunk of a blob, in order.
+	feedAll := func(a *chunkAudit, b testBlob) error {
+		var err error
+		for n := 0; n*chunkBytes < len(b.data); n++ {
+			err = errors.Join(err, a.observe(b.hash, size(b), uint64(n), chunk(b, n)))
+		}
+		return err
+	}
 	for name, tc := range map[string]struct {
 		feed func(a *chunkAudit) error
 		ok   bool
 	}{
-		"two whole blobs, one of them multi-chunk, and an empty one": {ok: true, feed: func(a *chunkAudit) error {
-			return errors.Join(a.observe(whole.hash, 0, chunk(whole, 0)), a.observe(whole.hash, 1, chunk(whole, 1)), a.observe(third.hash, 0, third.data))
+		"two whole blobs in blob order, one of them multi-chunk": {ok: true, feed: func(a *chunkAudit) error {
+			return errors.Join(feedAll(a, lo), feedAll(a, hi))
 		}},
+		"no chunk at all": {ok: true, feed: func(a *chunkAudit) error { return nil }},
 		"a missing chunk": {feed: func(a *chunkAudit) error {
-			return errors.Join(a.observe(whole.hash, 0, chunk(whole, 0)), a.observe(whole.hash, 2, chunk(whole, 1)))
+			return errors.Join(a.observe(big.hash, size(big), 0, chunk(big, 0)), a.observe(big.hash, size(big), 2, chunk(big, 1)))
 		}},
-		"a chunk that does not start at ordinal 0": {feed: func(a *chunkAudit) error {
-			return a.observe(whole.hash, 1, chunk(whole, 1))
+		"a blob that does not start at ordinal 0": {feed: func(a *chunkAudit) error {
+			return a.observe(big.hash, size(big), 1, chunk(big, 1))
 		}},
 		"a short first chunk": {feed: func(a *chunkAudit) error {
-			return errors.Join(a.observe(whole.hash, 0, chunk(whole, 0)[:chunkBytes-1]), a.observe(whole.hash, 1, chunk(whole, 1)))
+			return errors.Join(a.observe(big.hash, size(big), 0, chunk(big, 0)[:chunkBytes-1]), a.observe(big.hash, size(big), 1, chunk(big, 1)))
 		}},
 		"a chunk past the blob's size": {feed: func(a *chunkAudit) error {
-			return errors.Join(a.observe(whole.hash, 0, chunk(whole, 0)), a.observe(whole.hash, 1, chunk(whole, 1)), a.observe(whole.hash, 2, []byte{1}))
+			return errors.Join(feedAll(a, big), a.observe(big.hash, size(big), 2, []byte{1}))
 		}},
 		"chunks that stop short of the size": {feed: func(a *chunkAudit) error {
-			return a.observe(whole.hash, 0, chunk(whole, 0))
+			return a.observe(big.hash, size(big), 0, chunk(big, 0))
 		}},
 		"a changed byte": {feed: func(a *chunkAudit) error {
-			return errors.Join(a.observe(whole.hash, 0, flipped(chunk(whole, 0))), a.observe(whole.hash, 1, chunk(whole, 1)))
-		}},
-		"a chunk of a blob that is not chunked": {feed: func(a *chunkAudit) error {
-			return a.observe(other.hash, 0, other.data)
-		}},
-		"chunks of a blob that return after another blob's": {feed: func(a *chunkAudit) error {
-			return errors.Join(a.observe(whole.hash, 0, chunk(whole, 0)), a.observe(whole.hash, 1, chunk(whole, 1)), a.observe(third.hash, 0, third.data), a.observe(whole.hash, 0, chunk(whole, 0)))
+			return errors.Join(a.observe(big.hash, size(big), 0, flipped(chunk(big, 0))), a.observe(big.hash, size(big), 1, chunk(big, 1)))
 		}},
 		"a changed byte in a second blob": {feed: func(a *chunkAudit) error {
-			return errors.Join(a.observe(whole.hash, 0, chunk(whole, 0)), a.observe(whole.hash, 1, chunk(whole, 1)), a.observe(third.hash, 0, flipped(third.data)))
+			return errors.Join(feedAll(a, lo), a.observe(hi.hash, size(hi), 0, flipped(chunk(hi, 0))))
 		}},
-		"a chunked blob with no chunk rows": {feed: func(a *chunkAudit) error { return nil }},
+		"chunks of a blob that return after another blob's": {feed: func(a *chunkAudit) error {
+			return errors.Join(feedAll(a, lo), feedAll(a, hi), a.observe(lo.hash, size(lo), 0, chunk(lo, 0)))
+		}},
+		"blobs that are not in blob order": {feed: func(a *chunkAudit) error {
+			return errors.Join(feedAll(a, hi), feedAll(a, lo))
+		}},
+		"the same blob with two sizes": {feed: func(a *chunkAudit) error {
+			return errors.Join(a.observe(big.hash, size(big), 0, chunk(big, 0)), a.observe(big.hash, size(big)+1, 1, chunk(big, 1)))
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			a := newChunkAudit(sizes)
+			a := newChunkAudit()
 			err := tc.feed(a)
 			if err == nil {
 				err = a.finish()
 			}
 			if tc.ok {
-				// The empty blob needs no chunk; the others were fed in full.
 				if err != nil {
-					t.Fatalf("a valid blob was refused: %v", err)
+					t.Fatalf("a valid sequence was refused: %v", err)
 				}
 				return
 			}
 			if !errors.Is(err, ErrSourceInconsistent) {
-				t.Fatalf("a broken blob was accepted or refused with the wrong kind: %v", err)
+				t.Fatalf("a broken sequence was accepted or refused with the wrong kind: %v", err)
 			}
 		})
 	}
-	t.Run("a zero-length chunked blob under a foreign identity", func(t *testing.T) {
-		a := newChunkAudit(map[string]uint64{other.hash: 0})
-		if err := a.finish(); !errors.Is(err, ErrSourceInconsistent) {
-			t.Fatalf("a zero-length blob that does not hash to the empty identity: %v", err)
+}
+
+// The audit's state must not grow with the number of blobs: it holds no map, slice
+// or other collection, and thousands of blobs pass through a single instance.
+func TestChunkAuditStateIsOneBlobWhateverTheLedgerSize(t *testing.T) {
+	typ := reflect.TypeOf(chunkAudit{})
+	for i := 0; i < typ.NumField(); i++ {
+		switch typ.Field(i).Type.Kind() {
+		case reflect.Map, reflect.Slice, reflect.Array, reflect.Chan, reflect.Func:
+			t.Fatalf("chunkAudit.%s is a collection: the audit must keep one blob's state only", typ.Field(i).Name)
 		}
-	})
+	}
+	blobs := make([]testBlob, 0, 5000)
+	for i := 0; i < cap(blobs); i++ {
+		blobs = append(blobs, newTestBlob(1, 20+i%50, byte(i)))
+		blobs[i].data = append(blobs[i].data, byte(i>>8), byte(i))
+		sum := sha256.Sum256(blobs[i].data)
+		blobs[i].hash = hex.EncodeToString(sum[:])
+	}
+	sort.Slice(blobs, func(i, j int) bool { return blobs[i].hash < blobs[j].hash })
+	a := newChunkAudit()
+	for _, b := range blobs {
+		if err := a.observe(b.hash, uint64(len(b.data)), 0, b.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.finish(); err != nil {
+		t.Fatalf("%d valid blobs through one audit: %v", len(blobs), err)
+	}
+}
+
+// A publication gate proves visibility at a revision from a blob's metadata and a
+// bounded probe, never by loading the blob: the stock reader's whole-blob read
+// allocates the blob's full size, which would defeat a live-size bound on a large
+// chunked blob. These readers refuse the whole-blob read outright.
+type gateReader struct {
+	driver.Reader
+	t    *testing.T
+	open func(driver.Hash) (io.ReadCloser, int64, error)
+}
+
+func (g gateReader) Blob(context.Context, driver.Hash) ([]byte, error) {
+	g.t.Fatal("a publication gate loaded a whole blob")
+	return nil, nil
+}
+
+func (g gateReader) OpenBlob(_ context.Context, h driver.Hash) (io.ReadCloser, int64, error) {
+	return g.open(h)
+}
+
+// zeroStream is a stream of a declared (possibly enormous) length that counts what is
+// read from it and what is closed.
+type zeroStream struct {
+	read   int64
+	closed bool
+	err    error
+}
+
+func (s *zeroStream) Read(p []byte) (int, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	clear(p)
+	s.read += int64(len(p))
+	return len(p), nil
+}
+
+func (s *zeroStream) Close() error { s.closed = true; return nil }
+
+func TestBlobGatesProbeWithoutLoadingTheBlob(t *testing.T) {
+	ctx := context.Background()
+	const hash = "00000000000000000000000000000000000000000000000000000000000000aa"
+	opening := func(stream *zeroStream, size int64, err error) gateReader {
+		return gateReader{t: t, open: func(driver.Hash) (io.ReadCloser, int64, error) {
+			if err != nil {
+				return nil, 0, err
+			}
+			return stream, size, nil
+		}}
+	}
+	// Readable at its revision: a terabyte-long blob costs at most the probe, and
+	// the stream is closed.
+	for _, size := range []int64{0, 1, gateProbeBytes - 1, gateProbeBytes, gateProbeBytes + 1, 1 << 40} {
+		stream := &zeroStream{}
+		if err := gateReadableAt(ctx, opening(stream, size, nil), hash, 7, size); err != nil {
+			t.Fatalf("size %d: %v", size, err)
+		}
+		if stream.read > gateProbeBytes || stream.read != min(size, gateProbeBytes) || !stream.closed {
+			t.Fatalf("size %d: read %d bytes (probe bound %d), closed=%v", size, stream.read, gateProbeBytes, stream.closed)
+		}
+	}
+	for name, reader := range map[string]gateReader{
+		"not found at its revision":       opening(nil, 0, driver.ErrNotFound),
+		"a size the source does not hold": opening(&zeroStream{}, 11, nil),
+		"a stream that fails":             opening(&zeroStream{err: io.ErrUnexpectedEOF}, 10, nil),
+	} {
+		if err := gateReadableAt(ctx, reader, hash, 7, 10); !errors.Is(err, ErrParityMismatch) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	// Absent before its revision: not found passes, and anything else, a visible blob
+	// included, is a mismatch; a visible blob is closed unread.
+	if err := gateAbsentBefore(ctx, opening(nil, 0, driver.ErrNotFound), hash, 7); err != nil {
+		t.Fatalf("an absent blob: %v", err)
+	}
+	visible := &zeroStream{}
+	if err := gateAbsentBefore(ctx, opening(visible, 1<<40, nil), hash, 7); !errors.Is(err, ErrParityMismatch) || !visible.closed || visible.read != 0 {
+		t.Fatalf("a blob visible before its revision: err=%v closed=%v read=%d", err, visible.closed, visible.read)
+	}
+	if err := gateAbsentBefore(ctx, opening(nil, 0, errors.New("storage fault")), hash, 7); !errors.Is(err, ErrParityMismatch) {
+		t.Fatalf("a failed lookup is not proof of absence: %v", err)
+	}
+	// A reader that cannot open a blob without loading it cannot be gated.
+	plain := struct{ driver.Reader }{}
+	if err := gateReadableAt(ctx, plain, hash, 7, 1); !errors.Is(err, ErrParityMismatch) {
+		t.Fatalf("a reader without OpenBlob: %v", err)
+	}
+	if err := gateAbsentBefore(ctx, plain, hash, 7); !errors.Is(err, ErrParityMismatch) {
+		t.Fatalf("a reader without OpenBlob: %v", err)
+	}
 }
 
 // The stream_blobs plane reads hash, revision, stream_size, typeof(data) and
@@ -292,6 +422,16 @@ func TestSchemaFourRefusesAnyStoreThatIsNotExactlyWhatARestoreWrites(t *testing.
 		},
 		"a chunk of an inline blob": func(t *testing.T, path string) {
 			execSQLite(t, path, `INSERT INTO blob_chunks(hash,ordinal,data) VALUES(?,0,X'aa')`, inline.hash)
+		},
+		"a chunk of no blob at all": func(t *testing.T, path string) {
+			execSQLite(t, path, `INSERT INTO blob_chunks(hash,ordinal,data) VALUES(?,0,X'aa')`, newTestBlob(0, 77, 9).hash)
+		},
+		"a zero-length chunked blob under a foreign identity": func(t *testing.T, path string) {
+			execSQLite(t, path, `INSERT INTO blobs(hash,rev,data,stream_size) VALUES(?,?,X'',0)`, newTestBlob(0, 77, 9).hash, fmt.Sprintf("%020d", 0))
+		},
+		"a chunk row of a zero-length chunked blob": func(t *testing.T, path string) {
+			execSQLite(t, path, `INSERT INTO blobs(hash,rev,data,stream_size) VALUES(?,?,X'',0)`, emptyBlobHash, fmt.Sprintf("%020d", 0))
+			execSQLite(t, path, `INSERT INTO blob_chunks(hash,ordinal,data) VALUES(?,0,X'aa')`, emptyBlobHash)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -448,7 +588,9 @@ func TestTransferChunkedAndOversizedInlineBlobs(t *testing.T) {
 			t.Fatalf("plane %s=%+v, want %d rows with equal digests", name, got, rows)
 		}
 	}
-	if api := receipt.API; api == nil || api.Blobs != existing+len(inline)+len(chunked) || api.StreamedBlobs != len(chunked) {
+	// Every blob, chunked ones included, passes its publication gate: absent just
+	// before its revision, present, of the source's size and readable at it.
+	if api := receipt.API; api == nil || api.Blobs != existing+len(inline)+len(chunked) || api.StreamedBlobs != len(chunked) || api.BlobRevisionGates != api.Blobs {
 		t.Fatalf("stock readbacks=%+v", receipt.API)
 	}
 
@@ -612,5 +754,39 @@ func TestTransferAndVerifyRefuseAChunkedBlobCarryingInlineData(t *testing.T) {
 	receipt, err := Verify(ctx, options)
 	if !errors.Is(err, ErrSourceInconsistent) || errors.Is(err, ErrParityMismatch) || (receipt != nil && receipt.Verified) {
 		t.Fatalf("verify of a chunked blob with inline data: receipt=%+v err=%v", receipt, err)
+	}
+}
+
+// Many chunked blobs, more than the publication-gate bound, are audited, copied,
+// read back and gated one at a time: every chunk row is audited in blob order, the
+// stock readback walks them by key, and the gates take their bounded sample.
+func TestManyChunkedBlobsAreAuditedAndReadBackOneAtATime(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	fx := buildMultiRevisionStore(t, ctx)
+	const count = 3 * apiBlobGates
+	chunked := make([]testBlob, 0, count)
+	for i := 0; i < count; i++ {
+		// Each blob is distinct, one chunk long, and published at a retained revision.
+		blob := newTestBlob(uint64(3+i%4), 300+i, byte(i))
+		blob.data = append(blob.data, byte(i), byte(i>>8), 'z')
+		sum := sha256.Sum256(blob.data)
+		blob.hash = hex.EncodeToString(sum[:])
+		chunked = append(chunked, blob)
+	}
+	existing := int(sqliteCount(t, fx.path, `SELECT COUNT(*) FROM blobs`))
+	upgradeToStreamed(t, fx.path, nil, chunked)
+	receipt, err := TransferAndVerify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, BatchRows: 7, BatchBytes: 4096})
+	if err != nil {
+		t.Fatalf("transfer and verify: %v", err)
+	}
+	for name, rows := range map[string]uint64{"stream_blobs": count, "blob_chunks": count} {
+		got := planeByName(t, receipt, name)
+		if got.SourceRows != rows || got.TargetRows == nil || *got.TargetRows != rows || got.SourceDigest != got.TargetDigest {
+			t.Fatalf("plane %s=%+v, want %d rows with equal digests", name, got, rows)
+		}
+	}
+	if api := receipt.API; api == nil || api.StreamedBlobs != count || api.Blobs != existing+count || api.BlobRevisionGates != apiBlobGates {
+		t.Fatalf("stock readbacks=%+v, want %d chunked blobs read back and %d gates", receipt.API, count, apiBlobGates)
 	}
 }

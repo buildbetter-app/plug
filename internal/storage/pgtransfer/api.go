@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"reflect"
@@ -484,22 +485,77 @@ func (c *apiCheck) blobs(ctx context.Context) error {
 	if c.src.schema != streamSchemaVersion {
 		return nil
 	}
-	chunked, err := c.streamedBlobSizes(ctx)
-	if err != nil {
-		return err
-	}
-	for _, blob := range chunked {
-		if err = c.streamedBlob(ctx, blob.hash, blob.size); err != nil {
+	// The chunked blobs are walked one keyed step at a time, in identity order, so
+	// the readback holds one blob's identity and size however many there are.
+	for after := ""; ; {
+		blob, size, found, err := c.nextStreamedBlob(ctx, after)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		if err = c.streamedBlob(ctx, blob, size); err != nil {
 			return err
 		}
 		c.out.Blobs++
+		after = blob
+	}
+}
+
+// gateProbeBytes bounds what a publication gate reads of a blob: the gate proves
+// visibility at a revision, not content, which the head readback has compared in
+// full.
+const gateProbeBytes = 4096
+
+// gateAbsentBefore proves a blob is not visible through a reader just before its
+// publication revision. It asks only for the blob's metadata (OpenBlob), so
+// nothing of the blob is read, and a blob that is visible is closed unread.
+func gateAbsentBefore(ctx context.Context, r driver.Reader, hash string, rev uint64) error {
+	opener, ok := r.(driver.BlobStreamReader)
+	if !ok {
+		return mismatch("the stock reader cannot open blob %s without loading it", hash)
+	}
+	stream, _, err := opener.OpenBlob(ctx, driver.Hash(hash))
+	if err == nil {
+		_ = stream.Close()
+	}
+	if !errors.Is(err, driver.ErrNotFound) {
+		return mismatch("blob %s is visible before its publication revision %d", hash, rev)
+	}
+	return nil
+}
+
+// gateReadableAt proves a blob is visible at its publication revision with the
+// size the source holds, and readable: it opens the blob and reads at most
+// gateProbeBytes of it, never the whole blob, so a gate on a very large blob costs
+// no more memory than one on an empty one. The size is what the source records for
+// the blob, whether it is inline or chunked.
+func gateReadableAt(ctx context.Context, r driver.Reader, hash string, rev uint64, size int64) error {
+	opener, ok := r.(driver.BlobStreamReader)
+	if !ok {
+		return mismatch("the stock reader cannot open blob %s without loading it", hash)
+	}
+	stream, got, err := opener.OpenBlob(ctx, driver.Hash(hash))
+	if err != nil {
+		return mismatch("blob %s is not readable at its publication revision %d", hash, rev)
+	}
+	defer stream.Close()
+	if got != size {
+		return mismatch("blob %s is %d bytes at its publication revision %d, %d in the source", hash, got, rev, size)
+	}
+	probe := make([]byte, min(size, gateProbeBytes))
+	if _, err = io.ReadFull(stream, probe); err != nil {
+		return mismatch("blob %s is not readable at its publication revision %d", hash, rev)
 	}
 	return nil
 }
 
 // blobGates proves a blob keeps its original publication revision: absent in a
 // snapshot just before it, present at it. Only blobs whose previous revision is
-// still retained are candidates, and the bound applies after that filter.
+// still retained are candidates, and the bound applies after that filter. Inline
+// and chunked blobs alike are gated by metadata and a bounded probe, so a sampled
+// blob never costs memory in proportion to its size.
 func (c *apiCheck) blobGates(ctx context.Context) error {
 	floor, err := c.meta.HistoryFloor.Uint64()
 	if err != nil {
@@ -508,17 +564,22 @@ func (c *apiCheck) blobGates(ctx context.Context) error {
 	if floor == math.MaxUint64 {
 		return nil
 	}
-	rows, err := c.src.tx.QueryContext(ctx, `SELECT hash, rev FROM blobs WHERE rev > ? ORDER BY rev, hash LIMIT `+strconv.Itoa(apiBlobGates), paddedRevision(floor))
+	sizeOf := `length(data)`
+	if c.src.schema == streamSchemaVersion {
+		sizeOf = `COALESCE(stream_size, length(data))`
+	}
+	rows, err := c.src.tx.QueryContext(ctx, `SELECT hash, rev, `+sizeOf+` FROM blobs WHERE rev > ? ORDER BY rev, hash LIMIT `+strconv.Itoa(apiBlobGates), paddedRevision(floor))
 	if err != nil {
 		return err
 	}
 	type gate struct {
 		hash string
 		rev  uint64
+		size int64
 	}
 	var gates []gate
 	for rows.Next() {
-		raw, err := scanAny(rows, 2)
+		raw, err := scanAny(rows, 3)
 		if err != nil {
 			_ = rows.Close()
 			return err
@@ -533,7 +594,12 @@ func (c *apiCheck) blobGates(ctx context.Context) error {
 			_ = rows.Close()
 			return err
 		}
-		gates = append(gates, gate{string(hash), rev})
+		size, err := rawUint(raw[2])
+		if err != nil || size > math.MaxInt64 {
+			_ = rows.Close()
+			return inconsistent("blob %q has no valid size", hash)
+		}
+		gates = append(gates, gate{string(hash), rev, int64(size)})
 	}
 	if err = rows.Err(); err != nil {
 		_ = rows.Close()
@@ -547,19 +613,19 @@ func (c *apiCheck) blobGates(ctx context.Context) error {
 		if err != nil {
 			return safeErr("open a reader before the blob revision", err)
 		}
-		_, blobErr := before.Blob(ctx, driver.Hash(g.hash))
+		beforeErr := gateAbsentBefore(ctx, before, g.hash, g.rev)
 		_ = before.Close()
-		if !errors.Is(blobErr, driver.ErrNotFound) {
-			return mismatch("blob %s is visible before its publication revision %d", g.hash, g.rev)
+		if beforeErr != nil {
+			return beforeErr
 		}
 		at, err := c.readerAt(ctx, g.rev)
 		if err != nil {
 			return safeErr("open a reader at the blob revision", err)
 		}
-		_, blobErr = at.Blob(ctx, driver.Hash(g.hash))
+		atErr := gateReadableAt(ctx, at, g.hash, g.rev, g.size)
 		_ = at.Close()
-		if blobErr != nil {
-			return mismatch("blob %s is not readable at its publication revision %d", g.hash, g.rev)
+		if atErr != nil {
+			return atErr
 		}
 		c.out.BlobRevisionGates++
 	}

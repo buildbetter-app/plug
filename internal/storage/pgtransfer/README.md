@@ -93,12 +93,18 @@ its `data` column must be exactly an empty BLOB (`typeof(data) = 'blob'` and
 `length(data) = 0`), as a native restore writes it. Any other value, an empty TEXT
 included, is refused (`ErrSourceInconsistent`, in `transfer` and in `verify`),
 because the chunked row is copied without `data` and inline bytes would be dropped
-silently. As it reads the chunk rows, the tool proves, one chunk at a time and in
-constant memory, that the chunks of every such blob are contiguous, are the right
-sizes, add up to `stream_size`, and hash to the blob's SHA-256 identity, the
-blobs that have no chunk rows included. A chunk that does not match its blob
-refuses the transfer (`ErrSourceInconsistent`) before the import transaction can
-commit, so the target is left holding no Plug data.
+silently. The tool proves, as it reads the chunk rows, that the chunks of every
+such blob are contiguous, are the right sizes, add up to `stream_size`, and hash to
+the blob's SHA-256 identity. It does so in memory that does not depend on how many
+blobs there are: the chunks are read in blob and ordinal order (the primary key's
+own order, with the blob's `stream_size` looked up by key beside each chunk), and
+the audit keeps only the one blob it is reading, checking that blobs arrive in
+strictly increasing order. Three queries, each returning at most one row, find what
+an ordered scan of chunks cannot see: a chunk of no chunked blob, a blob of positive
+size with no chunk, and a zero-length chunked blob that is not the empty blob. A
+chunk that does not match its blob refuses the transfer (`ErrSourceInconsistent`)
+before the import transaction can commit, so the target is left holding no Plug
+data.
 
 The database file and its `-wal` are hashed in full, with their device, inode,
 size and modification time, before SQLite opens, and again after the last read of
@@ -251,8 +257,13 @@ Intentional exclusions, listed in every receipt: `objects.query_order` and
    snapshot); every live record; deleted records absent; the whole changelog from
    the history floor; every blob at head (an inline blob whole; a chunked blob
    streamed through the stock reader, chunk by chunk, equal to its source chunks,
-   ending exactly there, of the recorded size and hashing to its identity), and the
-   first retained blobs just before and at their publication revision; every
+   ending exactly there, of the recorded size and hashing to its identity; the
+   chunked blobs are walked one keyed step at a time, so the readback holds one
+   blob's identity and size however many there are), and the first retained blobs
+   just before and at their publication revision (absent just before it; at it, of
+   the source's size and readable through a probe of at most 4 KiB, opened through
+   the stock reader's stream, never loaded whole, so a sampled blob never costs
+   memory in proportion to its size); every
    checkpoint; every receipt state
    (initially final, pending, finalized with its post outcome, no-op, expired),
    including the full commit payload and attempt identity and, through the stock
@@ -320,15 +331,21 @@ and never echoes an unknown command or argument.
 
 `streamblobs_test.go` covers chunked and very large blobs. Without a server: the
 chunk audit (a missing, short, extra, reordered or changed chunk, a size that does
-not match, a blob whose chunks are not together, a chunk of an inline blob), a
-schema 4 store opened and split into its inline, chunked and chunk planes, the
+not match, blobs out of order or whose chunks are not together; that it keeps no
+collection and passes thousands of blobs through one instance), the whole-ledger
+queries (a chunk of an inline blob or of no blob, a blob with no chunk, a
+zero-length chunked blob with a foreign identity or with a chunk), the publication
+gates against readers that refuse a whole-blob read (a terabyte-long blob costs at
+most the probe), a schema 4 store opened and split into its inline, chunked and
+chunk planes, the
 refusals of a schema 4 store that is not exactly what a restore writes (including
 a chunked blob whose `data` column holds any bytes), and an oversized single row
 sent alone in a batch. Against PostgreSQL: a freshly
 provisioned schema (with `stream_blobs` and `blob_chunks`) is admitted and a row in
 either makes the target occupied; inline blobs, one larger than `--batch-bytes`,
 and chunked blobs, one of several chunks and one empty, transfer byte for byte and
-read back through the stock reader; verification fails on the exact plane for a
+read back through the stock reader and gated at their revisions; more chunked blobs
+than the gate bound are audited, read back by key and sampled; verification fails on the exact plane for a
 changed, missing or extra chunk or a wrong size; and a corrupt source chunk, or a
 chunked blob carrying inline bytes, is refused with the target left empty (and by
 `verify`).
