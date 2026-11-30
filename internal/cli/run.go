@@ -34,12 +34,10 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 		fmt.Fprintln(errOut, err)
 		return 2
 	}
-	probe := o.projectSet || hasOntologyProjectFlag(command)
-	if !probe {
-		if err := validateCommand(command, o.scopeSet); err != nil {
-			return commandDiagnostic(out, errOut, err)
-		}
+	if err := validateCommand(command, o.scopeSet); err != nil {
+		return commandDiagnostic(out, errOut, err)
 	}
+	probe := o.projectSet || hasOntologyProjectFlag(command)
 	server, source := o.Server, "--server"
 	if !o.serverSet {
 		server, source = os.Getenv("PLUG_SERVER"), "PLUG_SERVER"
@@ -58,11 +56,6 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 			return 2
 		}
 		return runRemote(ctx, file.server, ".plug/config.yaml", o, command, probe, in, out, errOut)
-	}
-	if probe {
-		if err := validateCommand(command, o.scopeSet); err != nil {
-			return commandDiagnostic(out, errOut, err)
-		}
 	}
 	if o.scopeSet {
 		fmt.Fprintln(errOut, "invalid_params: --scope requires a migrated server")
@@ -124,9 +117,6 @@ func runRemote(ctx context.Context, server, source string, o Options, command []
 		if o.scopeSet {
 			fmt.Fprintf(errOut, "%s: invalid_params: --scope requires a migrated server\n", source)
 			return 1
-		}
-		if err := validateCommand(command, o.scopeSet); err != nil {
-			return commandDiagnostic(out, errOut, err)
 		}
 	}
 	if strings.TrimSpace(o.Project) == "" {

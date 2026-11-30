@@ -400,8 +400,8 @@ func (s *Service) resolveScope(ctx context.Context, by model.PrincipalRef, curre
 }
 
 // CheckPresenceScope admits the target and returns readable graph members plus
-// a publication check. The check reauthorizes the target against the observed
-// graph head and rejects changed graph or provider state without rebuilding it.
+// a publication check. The check reauthorizes the target and admitted members
+// and rejects changed graph or provider state without rebuilding the closure.
 func (s *Service) CheckPresenceScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, refs []model.Ref) (map[string]bool, func(context.Context) error, error) {
 	requested := make(map[string]model.Ref, len(refs))
 	for _, ref := range refs {
@@ -423,6 +423,7 @@ func (s *Service) CheckPresenceScope(ctx context.Context, by model.PrincipalRef,
 	if requested[scope.ID].ID != "" {
 		allowed[scope.ID] = true
 	}
+	members := make([]model.Ref, 0, len(allowed))
 	for id := range allowed {
 		if id == scope.ID {
 			continue
@@ -435,13 +436,14 @@ func (s *Service) CheckPresenceScope(ctx context.Context, by model.PrincipalRef,
 			}
 			return nil, nil, err
 		}
+		members = append(members, requested[id])
 	}
 	return allowed, func(ctx context.Context) error {
-		return s.checkPresenceSnapshot(ctx, by, scope, head, generation)
+		return s.checkPresenceSnapshot(ctx, by, scope, members, head, generation)
 	}, nil
 }
 
-func (s *Service) checkPresenceSnapshot(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, head driver.CoreSnapshotExpectation, generation uint64) error {
+func (s *Service) checkPresenceSnapshot(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, members []model.Ref, head driver.CoreSnapshotExpectation, generation uint64) error {
 	current, err := s.reader(ctx, by, nil)
 	if err != nil {
 		return err
@@ -454,6 +456,15 @@ func (s *Service) checkPresenceSnapshot(ctx context.Context, by model.PrincipalR
 	}
 	if err := s.authorizeNodeReference(ctx, by, current, model.RefByID(scope.ID, "0")); err != nil {
 		return err
+	}
+	for _, ref := range members {
+		if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+			var refused *model.Error
+			if errors.As(err, &refused) && refused.Data.Code == "not_found" {
+				return failure("busy", "member authorization changed during presence read")
+			}
+			return err
+		}
 	}
 	store, ok := s.store.(driver.CheckpointStore)
 	if !ok {

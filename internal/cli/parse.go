@@ -491,8 +491,7 @@ func parseCommand(args []string, allowScopeDefault bool) (Command, error) {
 	return c, nil
 }
 
-// hasOntologyProjectFlag recognizes the removed option even when validation
-// would stop at another flag or a missing positional argument.
+// hasOntologyProjectFlag detects an explicit ontology project selector.
 func hasOntologyProjectFlag(args []string) bool {
 	if len(args) == 0 || args[0] != "ontology" {
 		return false

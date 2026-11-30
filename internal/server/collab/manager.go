@@ -361,10 +361,18 @@ func (m *Manager) SessionContext(ctx context.Context, caller Caller, id string) 
 }
 
 func (m *Manager) Set(ctx context.Context, caller Caller, req SetRequest) (Presence, error) {
+	admitted := model.ScopeFromContext(ctx)
 	if req.Scope != nil {
+		if admitted != nil && *req.Scope != *admitted {
+			return Presence{}, failure("invalid_params", "scope selector differs from the admitted scope")
+		}
+		if err := req.Scope.Validate(); err != nil {
+			return Presence{}, failure("invalid_params", err.Error())
+		}
 		ctx = model.WithScope(ctx, *req.Scope)
-		req.Scope = model.ScopeFromContext(ctx)
+		admitted = model.ScopeFromContext(ctx)
 	}
+	req.Scope = admitted
 	ctx, cancel, caller, err := m.prepare(ctx, caller, req.Project)
 	if err != nil {
 		return Presence{}, err
@@ -425,12 +433,19 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 	sort.Strings(working)
 	working = slices.Compact(working)
 	var visibleMembers map[string]bool
+	var checkSnapshot func(context.Context) error
 	if scope != nil {
+		if err := m.admitPolicy(ctx, caller.Principal, project); err != nil {
+			if isAbsent(err) {
+				return Presence{}, failure("not_found", "live session was not found")
+			}
+			return Presence{}, err
+		}
 		refs, err := presenceRefs(nil, focus, working)
 		if err != nil {
 			return Presence{}, err
 		}
-		visibleMembers, _, err = m.checkScope(ctx, caller.Principal, *scope, refs)
+		visibleMembers, checkSnapshot, err = m.checkScope(ctx, caller.Principal, *scope, refs)
 		if err != nil {
 			return Presence{}, err
 		}
@@ -459,11 +474,20 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 			project = v.Bead.Project
 		}
 	}
-	if err := m.admit(ctx, caller.Principal, project); err != nil {
-		if isAbsent(err) {
+	var admissionErr error
+	if scope == nil {
+		admissionErr = m.admit(ctx, caller.Principal, project)
+	} else {
+		admissionErr = m.admitPolicy(ctx, caller.Principal, project)
+		if admissionErr == nil {
+			admissionErr = m.checkScopedPublication(ctx, caller.Principal, visibleMembers, checkSnapshot)
+		}
+	}
+	if admissionErr != nil {
+		if isAbsent(admissionErr) {
 			return Presence{}, failure("not_found", "live session was not found")
 		}
-		return Presence{}, err
+		return Presence{}, admissionErr
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

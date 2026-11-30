@@ -98,7 +98,7 @@ func RequiresExplicitScope(method string) bool {
 }
 
 func RequiresScope(method string) bool {
-	return RequiresExplicitScope(method) || method == "presence.list"
+	return RequiresExplicitScope(method) || method == "presence.list" || method == "presence.watch"
 }
 
 // RemovedScopeSelector inspects request selector positions, leaving application

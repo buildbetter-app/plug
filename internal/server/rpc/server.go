@@ -271,10 +271,16 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		removed = wire.RemovedScopeSelector(method, args)
 	}
 	if dynamic {
-		_, base := s.registry.bindings[method]
-		_, node := s.marked.registry.bindings[method]
+		baseBinding, base := s.registry.bindings[method]
+		nodeBinding, node := s.marked.registry.bindings[method]
 		if !base && !node {
 			return respond("method_not_found", "method has no bound handler", nil)
+		}
+		if method == "rpc.describe" && base && node && removed == "" {
+			baseErr := s.registry.catalog.ValidateParams(baseBinding.desc, params)
+			if baseErr != nil && s.marked.registry.catalog.ValidateParams(nodeBinding.desc, params) != nil {
+				return respond("invalid_params", baseErr.Error(), nil)
+			}
 		}
 		// Embedded registries may select their catalog per request. Bound even
 		// this selection by the request deadline before consulting storage.
@@ -317,20 +323,29 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 	}
 	if s.nodeAddresses {
-		if meta.Scope == nil && !wire.RequiresExplicitScope(method) && s.config.DefaultScope != nil {
-			meta.Scope = s.config.DefaultScope
-			params, err = wire.WithDefaultScope(params, *meta.Scope)
-			if err != nil {
-				return respond("internal_error", "", nil)
-			}
+		scope := meta.Scope
+		if scope == nil && !wire.RequiresExplicitScope(method) {
+			scope = s.config.DefaultScope
 		}
-		if meta.Scope != nil {
-			if err := meta.Scope.Validate(); err != nil {
+		if admitted := model.ScopeFromContext(ctx); admitted != nil {
+			if scope != nil && *scope != *admitted {
+				return respond("invalid_params", "scope selector differs from the admitted scope", nil)
+			}
+			scope = admitted
+		}
+		if scope != nil {
+			if err := scope.Validate(); err != nil {
 				return respond("invalid_params", err.Error(), nil)
 			}
-			scope := *meta.Scope
-			meta.Scope = &scope
-			ctx = model.WithScope(ctx, scope)
+			if meta.Scope == nil {
+				params, err = wire.WithDefaultScope(params, *scope)
+				if err != nil {
+					return respond("internal_error", "", nil)
+				}
+			}
+			effective := *scope
+			meta.Scope = &effective
+			ctx = model.WithScope(ctx, effective)
 		}
 	} else if meta.Project == "" {
 		meta.Project = s.config.DefaultProject

@@ -66,8 +66,9 @@ func (m Method) valid() bool {
 
 // PresenceSource is the narrow port from the watch manager to the live
 // collaboration manager. Snapshot must return canonical, viewer-filtered bytes
-// for the supplied session and project. The watch manager hashes those bytes
-// into its signed cursor; it never reconstructs presence or grants access.
+// for the supplied session and project or typed scope in context. The watch
+// manager hashes those bytes into its signed cursor. Authorization belongs to
+// the source.
 type PresenceSource interface {
 	Snapshot(context.Context, model.PrincipalRef, string, string, string) ([]byte, error)
 }
@@ -83,6 +84,7 @@ type Request struct {
 	Principal      model.PrincipalRef
 	Agent          string
 	Project        string
+	Scope          model.ScopeSelector
 	Filter         coreevents.Filter
 	Resource       string
 	ViewID         string

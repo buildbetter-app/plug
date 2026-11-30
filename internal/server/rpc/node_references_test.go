@@ -112,7 +112,7 @@ func TestLeaseCatalogSkipsSlowEpochReadAndRebindsMarkedAddresses(t *testing.T) {
 	}
 }
 
-func TestDynamicEpochPrecedesMethodValidation(t *testing.T) {
+func TestDynamicEpochPrecedesCatalogSpecificValidation(t *testing.T) {
 	ctx := t.Context()
 	reads := 0
 	p := &leaseProbe{readEpoch: func(context.Context) (bool, error) {
@@ -124,12 +124,13 @@ func TestDynamicEpochPrecedesMethodValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := server(t, r, rpc.Config{})
-	requireCode(t, call(t, s, ctx, "rpc.describe", `{"method":123}`), "busy")
+	requireCode(t, call(t, s, ctx, "rpc.describe", `{"method":123}`), "invalid_params")
+	requireCode(t, call(t, s, ctx, "rpc.describe", `{"_meta":{"scope":{"type":"group","id":"current"}}}`), "busy")
 	p.readEpoch = func(context.Context) (bool, error) {
 		reads++
 		return true, nil
 	}
-	requireCode(t, call(t, s, ctx, "rpc.describe", `{"method":123}`), "invalid_params")
+	requireCode(t, call(t, s, ctx, "rpc.describe", `{"method":123,"_meta":{"project":"old"}}`), "scope_selector_removed")
 	requireCode(t, call(t, s, ctx, "method.absent", `{}`), "method_not_found")
 	if reads != 2 {
 		t.Fatalf("epoch observed %d times", reads)
@@ -271,6 +272,12 @@ func TestScopeContractIsSelectedAtLeaseBind(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.Register("presence.watch", func(context.Context, rpc.Call) (any, error) {
+		t.Fatal("watch without a scope reached the handler")
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	legacy, err := rpc.NewForLease(ctx, r, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -307,6 +314,14 @@ func TestScopeContractIsSelectedAtLeaseBind(t *testing.T) {
 	if got := result(t, call(t, marked, ctx, "presence.list", explicit)); got["scope"].(map[string]any)["id"] != "elsewhere" {
 		t.Fatal(got)
 	}
+	admitted := model.WithScope(ctx, scope)
+	before := calls
+	requireCode(t, call(t, marked, admitted, "presence.list", explicit), "invalid_params")
+	requireCode(t, call(t, marked, model.WithScope(ctx, model.ScopeSelector{Type: "group", ID: "elsewhere"}), "presence.list", `{}`), "invalid_params")
+	if calls != before {
+		t.Fatal("conflicting scope reached the handler")
+	}
+	result(t, call(t, marked, admitted, "presence.list", `{"_meta":{"scope":{"type":"group","id":"current"}}}`))
 	for _, params := range []string{`{}`, `{"_meta":{ "agent":"probe" }}`} {
 		if got := result(t, call(t, marked, ctx, "presence.list", params)); got["scope"].(map[string]any)["id"] != scope.ID {
 			t.Fatal(got)
@@ -321,6 +336,10 @@ func TestScopeContractIsSelectedAtLeaseBind(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireCode(t, call(t, noDefault, ctx, "presence.list", `{}`), "scope_selector_required")
+	requireCode(t, call(t, noDefault, ctx, "presence.watch", `{"sessionId":"live"}`), "scope_selector_required")
+	if got := result(t, call(t, noDefault, admitted, "presence.list", `{}`)); got["scope"].(map[string]any)["id"] != scope.ID {
+		t.Fatal(got)
+	}
 	visible = false
 	if got := result(t, call(t, marked, ctx, "node.capabilities", `{}`)); got["typedScopeSelectors"] != true || got["defaultScope"] != nil {
 		t.Fatal(got)
@@ -348,11 +367,18 @@ func (p *workflowScopeProbe) WorkflowInvoke(_ context.Context, _ model.Principal
 	if err := workflowplugin.ValidateInvokeRequest(req); err != nil {
 		return workflowplugin.InvokeResult{}, err
 	}
-	return workflowplugin.InvokeResult{
-		Plane: "ephemeral",
-		Run:   &workflowplugin.RunView{ID: "workflow:run/probe", Project: "Current", Mode: "ephemeral", State: "active"},
-		Items: []workflowplugin.ItemView{{ID: "workflow:item/probe", RunID: "workflow:run/probe", Label: "one", Title: "Scoped task", Type: "issue", Project: "Current", Status: "open", Plane: "ephemeral", Kind: "workflow.item", Plugin: "workflow", Revision: model.Natural64(1)}},
-	}, nil
+	item := workflowplugin.ItemView{
+		ID: "permanent-probe", Label: "one", Title: "Scoped task", Type: "issue",
+		Project: "Current", Status: "open", Plane: req.Mode, Kind: "bead",
+		Revision: model.Natural64(9007199254740993),
+		Fields:   map[string]any{"large": json.Number("9007199254740993")},
+	}
+	if req.Mode == "permanent" {
+		return workflowplugin.InvokeResult{Plane: req.Mode, Items: []workflowplugin.ItemView{item}}, nil
+	}
+	run := &workflowplugin.RunView{ID: "workflow:run/probe", Project: "Current", Mode: req.Mode, State: "active"}
+	item.ID, item.RunID, item.Kind, item.Plugin = "workflow:item/probe", run.ID, "workflow.item", "workflow"
+	return workflowplugin.InvokeResult{Plane: req.Mode, Run: run, Items: []workflowplugin.ItemView{item}}, nil
 }
 
 func TestMarkedWorkflowInvokeResolvesProviderPartition(t *testing.T) {
@@ -369,16 +395,26 @@ func TestMarkedWorkflowInvokeResolvesProviderPartition(t *testing.T) {
 		t.Fatal("workflow ran before scope authorization")
 	}
 	probe.denied = false
-	response := call(t, s, ctx, "x.workflow.invoke", request)
-	result(t, response)
-	encoded, err := json.Marshal(response)
-	if err != nil {
-		t.Fatal(err)
+	for _, mode := range []string{"permanent", "ephemeral"} {
+		params := strings.Replace(request, `"mode":"permanent"`, `"mode":"`+mode+`"`, 1)
+		response := result(t, call(t, s, ctx, "x.workflow.invoke", params))
+		items := response["items"].([]any)
+		item := items[0].(map[string]any)
+		const large = json.Number("9007199254740993")
+		if response["plane"] != mode || item["revision"] != large || item["fields"].(map[string]any)["large"] != large {
+			t.Fatalf("workflow result changed: %v", response)
+		}
+		if _, present := item["project"]; present {
+			t.Fatalf("private provider partition leaked in item: %v", item)
+		}
+		if mode == "ephemeral" {
+			run := response["run"].(map[string]any)
+			if _, present := run["project"]; present {
+				t.Fatalf("private provider partition leaked in run: %v", run)
+			}
+		}
 	}
-	if strings.Contains(string(encoded), `"project"`) {
-		t.Fatalf("private provider partition leaked in response: %s", response)
-	}
-	if probe.invokes != 1 || probe.request.Project != "Current" || probe.write.Project != "Current" ||
+	if probe.invokes != 2 || probe.request.Project != "Current" || probe.write.Project != "Current" ||
 		probe.write.Scope == nil || *probe.write.Scope != (model.ScopeSelector{Type: "group", ID: "scope-now"}) {
 		t.Fatalf("request=%+v meta=%+v invokes=%d", probe.request, probe.write, probe.invokes)
 	}

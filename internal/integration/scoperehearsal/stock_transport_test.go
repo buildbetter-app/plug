@@ -392,6 +392,8 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 	path, proof, _ := migratedShadow(t, 1)
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 	var hideTask atomic.Bool
+	var revokeDuringList atomic.Bool
+	var taskChecks atomic.Int32
 	installed := func() bool { return true }
 	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: installed})
 	sponsor := model.PrincipalRef{Kind: "user", ID: "user:presence-sponsor"}
@@ -411,7 +413,7 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 		},
 		NodeReadAccess: func(_ context.Context, by model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
 			if by.Kind != agent.Kind || by.ID != agent.ID || by.Sponsor == nil || by.Sponsor.ID != sponsor.ID ||
-				ref.ID == "task-1" && hideTask.Load() {
+				ref.ID == "task-1" && (hideTask.Load() || revokeDuringList.Load() && taskChecks.Add(1) > 2) {
 				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 			}
 			return nil
@@ -474,7 +476,71 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 		}
 	}
 	read("bead/task-1")
+	revokeDuringList.Store(true)
+	_, err = selected.Call(ctx, "presence.list", nil, "")
+	var refusal *wire.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != "busy" || taskChecks.Load() < 3 {
+		t.Fatalf("in-flight member revocation: checks=%d err=%v", taskChecks.Load(), err)
+	}
+	revokeDuringList.Store(false)
+
+	openWatch := func(meta map[string]any, from, wantCode string) string {
+		t.Helper()
+		params := map[string]any{"sessionId": session.SessionID, "from": from, "_meta": meta}
+		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "watch", "method": "presence.watch", "params": params})
+		request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/rpc/v1", bytes.NewReader(raw))
+		request.Header.Set("Authorization", "Bearer "+token.Token)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Plug-RPC", "1")
+		request.Header.Set("Plug-Session", session.SessionID)
+		recorder := httptest.NewRecorder()
+		rt.HTTPHandler.ServeHTTP(recorder, request)
+		var reply struct {
+			Result struct{ SubscriptionID string }
+			Error  *wire.Error
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &reply); err != nil {
+			t.Fatalf("presence.watch: %s (%v)", recorder.Body.Bytes(), err)
+		}
+		if wantCode != "" {
+			if reply.Error == nil || reply.Error.Data.Code != wantCode || reply.Result.SubscriptionID != "" {
+				t.Fatalf("presence.watch wanted %s: %s", wantCode, recorder.Body.Bytes())
+			}
+			return ""
+		}
+		if reply.Error != nil || reply.Result.SubscriptionID == "" {
+			t.Fatalf("presence.watch: %s", recorder.Body.Bytes())
+		}
+		return reply.Result.SubscriptionID
+	}
+
+	watchCtx, cancelWatch := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelWatch()
+	defaultWatch, err := rt.Watches.AttachSession(watchCtx, openWatch(map[string]any{"agent": "typed-presence"}, "", ""), session.SessionID, session.Principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer defaultWatch.Close()
+	initial, err := defaultWatch.Next(watchCtx)
+	if err != nil || initial.Cursor == "" {
+		t.Fatalf("default scope snapshot: %+v, %v", initial, err)
+	}
+	otherType := model.ScopeSelector{Type: "other", ID: scope.ID}
+	openWatch(map[string]any{"agent": "typed-presence", "scope": otherType}, initial.Cursor, "cursor_invalid")
+	explicitWatch, err := rt.Watches.AttachSession(watchCtx, openWatch(map[string]any{"agent": "typed-presence", "scope": scope}, initial.Cursor, ""), session.SessionID, session.Principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer explicitWatch.Close()
+	snapshot, err := explicitWatch.Next(watchCtx)
+	if err != nil || snapshot.Cursor != initial.Cursor {
+		t.Fatalf("explicit scope resumed snapshot: %+v, %v", snapshot, err)
+	}
 	hideTask.Store(true)
+	delta, err := explicitWatch.Next(watchCtx)
+	if err != nil || delta.Kind != "delta" || delta.Cursor == initial.Cursor {
+		t.Fatalf("explicit scope poll: %+v, %v", delta, err)
+	}
 	read("")
 	if v, err := rt.Store.Meta(ctx); err != nil || v.Head <= model.Natural64(proof.Commitment.Revision) {
 		t.Fatalf("post-cutover head not advanced: %+v, %v", v, err)

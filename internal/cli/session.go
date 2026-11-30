@@ -37,15 +37,6 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 	if s.Client == nil || s.Out == nil || s.Err == nil {
 		return fmt.Errorf("session is not configured")
 	}
-	if s.probeScopeContract != nil && hasOntologyProjectFlag(args) {
-		typed, err := s.probeScopeContract(ctx)
-		if err != nil {
-			return err
-		}
-		if typed {
-			return removedCLIProject()
-		}
-	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "dump":
@@ -72,6 +63,15 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 	cmd, err := parseCommand(args, s.typedSelector)
 	if err != nil {
 		return err
+	}
+	if s.probeScopeContract != nil && hasOntologyProjectFlag(args) {
+		typed, err := s.probeScopeContract(ctx)
+		if err != nil {
+			return err
+		}
+		if typed {
+			return removedCLIProject()
+		}
 	}
 	if err := s.resolveNodeArguments(ctx, cmd); err != nil {
 		return err

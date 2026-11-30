@@ -93,7 +93,7 @@ func TestMalformedConfigFailsClosedBeforeMemorySelection(t *testing.T) {
 }
 
 func TestRemoteScopeSelectorCutover(t *testing.T) {
-	var attempts atomic.Int32
+	var attempts, probes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			ID, Method string
@@ -107,6 +107,7 @@ func TestRemoteScopeSelectorCutover(t *testing.T) {
 		response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
 		switch request.Method {
 		case "node.capabilities":
+			probes.Add(1)
 			response["result"] = map[string]bool{"scalarWriteReferences": true, "typedScopeSelectors": true}
 		case "presence.list":
 			if scope, ok := meta["scope"].(map[string]any); ok {
@@ -137,18 +138,30 @@ func TestRemoteScopeSelectorCutover(t *testing.T) {
 		{"--project", "old", "restore", missingArchive},
 		{"--project", "old", "--scope", "group/id", "create", "--title", "never committed"},
 		{"--project", "old", "create", "--title", "never committed"},
-		{"--project", "old", "--scope", "group/id", "create"},
-		{"--project", "old", "--scope", "group/id", "create", "--unknown-option"},
-		{"--project", "old", "--scope", "group/id"},
-		{"--project", "old", "create"},
-		{"ontology", "schema", "--project", "old"},
-		{"ontology", "plan", "--unknown-option", "--project=old"},
-		{"ontology", "diff", "--project"},
-		{"--scope", "group/id", "ontology", "apply", "--project=old"},
+		{"ontology", "schema", "--project", "old", "--type", "issue"},
+		{"--scope", "group/id", "ontology", "get", "--project=old"},
 	} {
 		if code := run(args...); code != 1 || out.Len() != 0 || !strings.Contains(diagnostic.String(), "scope_selector_removed") || !strings.Contains(diagnostic.String(), "--scope <type>/<id>") {
 			t.Fatalf("legacy selector: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
 		}
+	}
+	before := probes.Load()
+	for _, args := range [][]string{
+		{"--project", "old", "create"},
+		{"--project", "old", "--scope", "group/id", "create", "--unknown-option"},
+		{"ontology", "schema", "--project", "old"},
+		{"ontology", "plan", "--unknown-option", "--project=old"},
+		{"ontology", "diff", "--project"},
+	} {
+		if code := run(args...); code != 2 || out.Len() != 0 || diagnostic.Len() == 0 || strings.Contains(diagnostic.String(), "scope_selector_removed") {
+			t.Fatalf("local usage error: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
+		}
+	}
+	if code := run("--project", "old", "--scope", "group/id"); code != 0 || out.Len() == 0 || diagnostic.Len() != 0 {
+		t.Fatalf("local usage: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
+	}
+	if probes.Load() != before {
+		t.Fatal("invalid commands contacted the peer")
 	}
 	if attempts.Load() != 0 {
 		t.Fatalf("legacy command dispatches=%d", attempts.Load())

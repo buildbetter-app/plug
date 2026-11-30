@@ -105,10 +105,13 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		return nil, err
 	}
 	if scope != nil {
-		if checkSnapshot == nil {
-			return nil, failure("authz_unavailable", "current presence membership fence is unavailable")
+		published := make(map[string]bool, len(cache))
+		for _, read := range cache {
+			if read.visible {
+				published[read.value.Bead.ID] = true
+			}
 		}
-		if err := checkSnapshot(ctx); err != nil {
+		if err := m.checkScopedPublication(ctx, caller.Principal, published, checkSnapshot); err != nil {
 			return nil, err
 		}
 	}
@@ -182,8 +185,8 @@ func presenceRefs(refs []model.Ref, focus string, working []string) ([]model.Ref
 
 // Snapshot is the watch manager's narrow transport port. It reuses List, so
 // every poll applies the same current resource masking and authorization as a
-// direct presence.list call. The trusted session must own the requested
-// project; a caller cannot use a live session to watch another scope.
+// direct presence.list call. The trusted session must own the selected scope
+// or legacy project throughout the poll.
 func (m *Manager) Snapshot(ctx context.Context, principal model.PrincipalRef, agent, sessionID, project string) ([]byte, error) {
 	scope := model.ScopeFromContext(ctx)
 	if project == "" && scope == nil {
@@ -216,6 +219,15 @@ func (m *Manager) Snapshot(ctx context.Context, principal model.PrincipalRef, ag
 	}
 	if err != nil {
 		return nil, err
+	}
+	if scope != nil {
+		m.mu.Lock()
+		current, ownedErr := m.ownedLocked(caller, sessionID)
+		owned := ownedErr == nil && current.belongsTo(project, scope)
+		m.mu.Unlock()
+		if !owned {
+			return nil, failure("not_found", "live session was not found")
+		}
 	}
 	data, err := json.Marshal(rows)
 	if err != nil {

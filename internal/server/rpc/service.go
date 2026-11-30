@@ -617,10 +617,11 @@ func redactScopedWorkflowResult(v workflowplugin.InvokeResult) (json.RawMessage,
 	if err != nil {
 		return nil, err
 	}
-	var result map[string]any
-	if err := json.Unmarshal(raw, &result); err != nil {
+	value, err := wire.DecodeJSON(raw)
+	if err != nil {
 		return nil, err
 	}
+	result := value.(map[string]any)
 	if run, ok := result["run"].(map[string]any); ok {
 		delete(run, "project")
 	}

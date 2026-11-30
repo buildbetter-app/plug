@@ -35,6 +35,29 @@ func (m *Manager) checkScope(ctx context.Context, by model.PrincipalRef, scope m
 	return m.config.CheckScope(ctx, by, scope, refs)
 }
 
+// checkScopedPublication rechecks host resource policy before using the pinned
+// membership fence. No graph walk is needed for either check.
+func (m *Manager) checkScopedPublication(ctx context.Context, by model.PrincipalRef, visible map[string]bool, checkSnapshot func(context.Context) error) error {
+	if checkSnapshot == nil {
+		return failure("authz_unavailable", "current presence membership fence is unavailable")
+	}
+	if m.config.Policy != nil && m.config.AuthorizationInstalled() {
+		for id, allowed := range visible {
+			if !allowed {
+				continue
+			}
+			_, readable, err := m.read(ctx, by, "bead/"+id, visible)
+			if err != nil {
+				return err
+			}
+			if !readable {
+				return failure("busy", "member authorization changed during presence read")
+			}
+		}
+	}
+	return checkSnapshot(ctx)
+}
+
 func resourceID(resource string) (string, error) {
 	id, found := strings.CutPrefix(resource, "bead/")
 	if !found || id == "" || len(resource) > MaxResourceBytes {

@@ -7567,8 +7567,7 @@
       "audience": "client",
       "warningCapable": false
     }
-  ]
-,
+  ],
   "x-scope-cutover": {
     "activation": "Verified durable migration marker at serving startup.",
     "components": {
