@@ -442,9 +442,16 @@ func (c *apiCheck) changesets(ctx context.Context) error {
 	return nil
 }
 
-// blobs compares every blob's bytes through the stock driver at head.
+// blobs compares every blob's bytes through the stock driver at head. An inline
+// blob is read whole. A chunked blob (schema 4: a non-NULL stream_size and its
+// bytes in blob_chunks) is streamed and compared chunk by chunk without being
+// held whole, and must also have the recorded size and hash to its identity.
 func (c *apiCheck) blobs(ctx context.Context) error {
-	rows, err := c.src.tx.QueryContext(ctx, `SELECT hash, data FROM blobs ORDER BY hash`)
+	query := `SELECT hash, data FROM blobs ORDER BY hash`
+	if c.src.schema == streamSchemaVersion {
+		query = `SELECT hash, data FROM blobs WHERE stream_size IS NULL ORDER BY hash`
+	}
+	rows, err := c.src.tx.QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
@@ -471,7 +478,23 @@ func (c *apiCheck) blobs(ctx context.Context) error {
 		}
 		c.out.Blobs++
 	}
-	return rows.Err()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if c.src.schema != streamSchemaVersion {
+		return nil
+	}
+	chunked, err := c.streamedBlobSizes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, blob := range chunked {
+		if err = c.streamedBlob(ctx, blob.hash, blob.size); err != nil {
+			return err
+		}
+		c.out.Blobs++
+	}
+	return nil
 }
 
 // blobGates proves a blob keeps its original publication revision: absent in a

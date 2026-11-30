@@ -2,6 +2,7 @@ package pgtransfer
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -29,7 +30,17 @@ type plane struct {
 	// absent optional table is an empty plane.
 	optional bool
 	// scalar planes are a single row applied by UPDATE rather than INSERT.
-	scalar  bool
+	scalar bool
+	// streamedOnly marks a plane that exists only in SQLite schema 4, which a
+	// native restore creates when it writes a blob in chunks. In schema 3 it is
+	// empty and reads nothing.
+	streamedOnly bool
+	// srcSQLStreamed, when set, replaces srcSQL on a schema 4 source, whose
+	// blobs table has a stream_size column that schema 3 lacks.
+	srcSQLStreamed string
+	// audit, when set, is called before the plane is read and returns the check
+	// applied to every converted row and the check applied after the last row.
+	audit   func(ctx context.Context, s *source) (observe func(row) error, finish func() error, err error)
 	convert func([]any) (row, error)
 }
 
@@ -59,6 +70,16 @@ var sqliteTables = map[string][]string{
 	"edge_property_epochs":      {"incarnation", "generation", "through_revision", "relation_through", "ontology_digest", "definitions_digest", "publication_digest", "catalog", "providers"},
 	"edge_property_endpoints":   {"incarnation", "generation", "anchor_key", "admission"},
 	"edge_property_facts":       {"incarnation", "generation", "namespace", "anchor_key", "start_revision", "end_revision", "bucket_hash", "bucket", "source_id", "target_id"},
+}
+
+// streamedColumns replaces and extends sqliteTables on a schema 4 store. A
+// native restore that writes a blob in chunks adds blobs.stream_size and the
+// blob_chunks table and sets the schema version; the stock driver opens both
+// schemas. A blob with a non-NULL stream_size keeps an empty data column and its
+// bytes in blob_chunks, in order, one 1 MiB chunk each but the last.
+var streamedColumns = map[string][]string{
+	"blobs":       {"hash", "rev", "data", "stream_size"},
+	"blob_chunks": {"hash", "ordinal", "data"},
 }
 
 // requiredTables exist in every store the current driver has opened. Every
@@ -175,8 +196,16 @@ func planes() []plane {
 			srcSQL: `SELECT key, rev, base, data FROM versions`, convert: convertVersion},
 		{name: "states", dst: "states", cols: stateCols, srcTables: []string{"key_history"},
 			srcSQL: `SELECT key, rev, data FROM key_history`, convert: genericConvert(stateCols)},
+		// A blob is either inline (blobs) or chunked (stream_blobs and its chunks),
+		// never both, exactly as the stock PostgreSQL driver publishes them.
 		{name: "blobs", dst: "blobs", cols: blobCols, srcTables: []string{"blobs"},
-			srcSQL: `SELECT hash, rev, data FROM blobs`, convert: genericConvert(blobCols)},
+			srcSQL: `SELECT hash, rev, data FROM blobs`, srcSQLStreamed: `SELECT hash, rev, data FROM blobs WHERE stream_size IS NULL`,
+			convert: genericConvert(blobCols)},
+		{name: "stream_blobs", dst: "stream_blobs", cols: streamBlobCols, srcTables: []string{"blobs"}, streamedOnly: true,
+			srcSQL: `SELECT hash, rev, stream_size FROM blobs WHERE stream_size IS NOT NULL`, convert: convertStreamBlob},
+		{name: "blob_chunks", dst: "blob_chunks", cols: blobChunkCols, srcTables: []string{"blob_chunks"}, streamedOnly: true,
+			srcSQL: `SELECT hash, ordinal, data FROM blob_chunks ORDER BY hash, ordinal`, audit: auditBlobChunks,
+			convert: genericConvert(blobChunkCols)},
 		{name: "changesets", dst: "changesets", cols: changesetCols, srcTables: []string{"changesets"},
 			srcSQL: `SELECT rev, data FROM changesets`, convert: genericConvert(changesetCols)},
 		{name: "receipts", dst: "receipts", cols: receiptCols, srcTables: []string{"replays"},

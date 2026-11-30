@@ -21,9 +21,10 @@ import (
 	_ "github.com/buildbetter-app/plugs/internal/storage/sqlite"
 )
 
-// supportedSchemaVersion is the only SQLite schema this tool reads. Older
-// stores must be opened once by the stock driver to migrate; a streamed scratch
-// restore (schema 4) is not a production store.
+// Two SQLite schemas are read. Schema 3 is the ordinary store. Schema 4 is the
+// same store after a native restore wrote a blob in chunks (see streamedColumns);
+// the stock driver opens both. Older stores must be opened once by the stock
+// driver to migrate.
 const supportedSchemaVersion = 3
 
 // fileState is one observation of a file: its identity, size, modification
@@ -103,6 +104,8 @@ type source struct {
 	wal     fileState
 	// tables maps every present SQLite table to its column names.
 	tables map[string][]string
+	// schema is meta.schema_version: 3, or 4 when blobs may be chunked.
+	schema int64
 	head   uint64
 	floor  uint64
 	// leaseEpoch is the source lease epoch carried so the target's never regresses.
@@ -280,9 +283,12 @@ func (s *source) inspect(ctx context.Context, allowLive bool, now time.Time) err
 		}
 		s.tables[name] = cols
 	}
+	if s.schema, err = s.schemaVersion(ctx); err != nil {
+		return err
+	}
 	var ignored []string
 	for _, name := range tableNames {
-		want, mapped := sqliteTables[name]
+		want, mapped := expectedColumns(name, s.schema)
 		if mapped {
 			if !sameSet(s.tables[name], want) {
 				return wrapKind(ErrUnsupportedSource, "table %q has columns %v, want %v", name, s.tables[name], want)
@@ -303,6 +309,11 @@ func (s *source) inspect(ctx context.Context, allowLive bool, now time.Time) err
 			return wrapKind(ErrUnsupportedSource, "required table %q is missing", name)
 		}
 	}
+	if s.schema == streamSchemaVersion {
+		if _, ok := s.tables["blob_chunks"]; !ok {
+			return wrapKind(ErrUnsupportedSource, "a schema %d store has no blob_chunks table", s.schema)
+		}
+	}
 	s.receipt = SourceReceipt{Path: s.path, Bytes: s.main.size, SHA256: s.main.sha, FileID: s.main.id(), IgnoredEmptyTables: ignored}
 	if s.wal.present {
 		s.receipt.WALPresent = true
@@ -317,6 +328,36 @@ func (s *source) inspect(ctx context.Context, allowLive bool, now time.Time) err
 	return s.checkIntegrity(ctx)
 }
 
+// schemaVersion reads meta.schema_version before the tables' columns are judged,
+// because schema 4 changes the expected columns of blobs. A store with no readable
+// meta row is judged against schema 3 and refused by the checks that follow.
+func (s *source) schemaVersion(ctx context.Context) (int64, error) {
+	if _, ok := s.tables["meta"]; !ok {
+		return supportedSchemaVersion, nil
+	}
+	var version int64
+	err := s.tx.QueryRowContext(ctx, `SELECT schema_version FROM meta WHERE singleton=1`).Scan(&version)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return supportedSchemaVersion, nil
+	case err != nil:
+		return 0, wrapKind(ErrUnsupportedSource, "the store's schema version cannot be read")
+	}
+	return version, nil
+}
+
+// expectedColumns is the column set this tool maps for a SQLite table at a
+// schema version, and false if the tool maps no such table at that version.
+func expectedColumns(name string, version int64) ([]string, bool) {
+	if version == streamSchemaVersion {
+		if cols, ok := streamedColumns[name]; ok {
+			return cols, true
+		}
+	}
+	cols, ok := sqliteTables[name]
+	return cols, ok
+}
+
 func (s *source) readMeta(ctx context.Context) error {
 	var storeID, incarnation, head, floor string
 	var version int64
@@ -327,8 +368,8 @@ func (s *source) readMeta(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("pgtransfer: cannot read the SQLite store identity: %w", err)
 	}
-	if version != supportedSchemaVersion {
-		return wrapKind(ErrUnsupportedSource, "SQLite schema version %d; open it once with the stock driver to migrate, schema %d is required", version, supportedSchemaVersion)
+	if version != supportedSchemaVersion && version != streamSchemaVersion {
+		return wrapKind(ErrUnsupportedSource, "SQLite schema version %d; open it once with the stock driver to migrate, schema %d or %d is required", version, supportedSchemaVersion, streamSchemaVersion)
 	}
 	if s.head, err = strconv.ParseUint(head, 10, 64); err != nil {
 		return inconsistent("head %q: %v", head, err)
@@ -416,13 +457,28 @@ func (s *source) present(p plane) bool {
 // plane has none. emit must not retain the row slice's backing arrays beyond the
 // call only when it copies; rows own their bytes, so retention is safe.
 func (s *source) stream(ctx context.Context, p plane, emit func(row) error) error {
+	if p.streamedOnly && s.schema != streamSchemaVersion {
+		return nil
+	}
 	if !s.present(p) {
 		if p.optional {
 			return nil
 		}
 		return wrapKind(ErrUnsupportedSource, "required table for plane %q is missing", p.name)
 	}
-	rows, err := s.tx.QueryContext(ctx, p.srcSQL)
+	query := p.srcSQL
+	if p.srcSQLStreamed != "" && s.schema == streamSchemaVersion {
+		query = p.srcSQLStreamed
+	}
+	var observe func(row) error
+	var finish func() error
+	if p.audit != nil {
+		var err error
+		if observe, finish, err = p.audit(ctx, s); err != nil {
+			return err
+		}
+	}
+	rows, err := s.tx.QueryContext(ctx, query)
 	if err != nil {
 		return fmt.Errorf("pgtransfer: cannot read plane %s from SQLite: %w", p.name, err)
 	}
@@ -450,9 +506,22 @@ func (s *source) stream(ctx context.Context, p plane, emit func(row) error) erro
 		if err != nil {
 			return fmt.Errorf("pgtransfer: plane %s: %w", p.name, err)
 		}
+		if observe != nil {
+			if err = observe(converted); err != nil {
+				return fmt.Errorf("pgtransfer: plane %s: %w", p.name, err)
+			}
+		}
 		if err = emit(converted); err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if finish != nil {
+		if err = finish(); err != nil {
+			return fmt.Errorf("pgtransfer: plane %s: %w", p.name, err)
+		}
+	}
+	return nil
 }

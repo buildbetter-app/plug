@@ -2681,6 +2681,8 @@ internal/storage/pgtransfer/pgtransfer_test.go
 internal/storage/pgtransfer/planes.go
 internal/storage/pgtransfer/receipt.go
 internal/storage/pgtransfer/source.go
+internal/storage/pgtransfer/streamblobs.go
+internal/storage/pgtransfer/streamblobs_test.go
 internal/storage/pgtransfer/target.go
 internal/storage/pgtransfer/transfer.go
 internal/storage/pgtransfer/verify.go

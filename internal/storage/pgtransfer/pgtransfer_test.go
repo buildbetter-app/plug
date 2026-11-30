@@ -634,6 +634,13 @@ func TestEveryMappedTableHasAPlaneOrAnExclusion(t *testing.T) {
 			t.Fatalf("SQLite table %q is mapped for validation but no plane reads it", table)
 		}
 	}
+	// A schema 4 store maps the same tables plus blob_chunks, and a plane reads every
+	// one of them too: no chunked-blob row can be validated yet never copied.
+	for table := range streamedColumns {
+		if !read[table] && !excluded[table] {
+			t.Fatalf("SQLite schema 4 table %q is mapped for validation but no plane reads it", table)
+		}
+	}
 	names := map[string]bool{}
 	for _, p := range planes() {
 		if names[p.name] {
@@ -676,15 +683,24 @@ func TestSourceIgnoresUnmappedEmptyTable(t *testing.T) {
 }
 
 func TestSourceRefusesChangedColumnsAndOtherSchemas(t *testing.T) {
+	// A schema 3 store has exactly the three blob columns; a fourth is a column this
+	// tool would drop, so it is refused (a schema 4 store has it by right).
 	path := emptyFixture(t)
 	rawSQLite(t, path, `ALTER TABLE blobs ADD COLUMN stream_size INTEGER`)
 	if _, err := openSource(testContext(t), path, false, time.Now()); !errors.Is(err, ErrUnsupportedSource) {
 		t.Fatalf("extra column: %v", err)
 	}
+	// A schema 4 label alone is not a schema 4 store: it needs the structure a
+	// native restore writes.
 	other := emptyFixture(t)
 	rawSQLite(t, other, `UPDATE meta SET schema_version=4 WHERE singleton=1`)
 	if _, err := openSource(testContext(t), other, false, time.Now()); !errors.Is(err, ErrUnsupportedSource) {
-		t.Fatalf("schema version 4: %v", err)
+		t.Fatalf("schema version 4 without its tables: %v", err)
+	}
+	future := emptyFixture(t)
+	rawSQLite(t, future, `UPDATE meta SET schema_version=5 WHERE singleton=1`)
+	if _, err := openSource(testContext(t), future, false, time.Now()); !errors.Is(err, ErrUnsupportedSource) {
+		t.Fatalf("schema version 5: %v", err)
 	}
 	view := emptyFixture(t)
 	rawSQLite(t, view, `CREATE VIEW sneaky AS SELECT key FROM records`)

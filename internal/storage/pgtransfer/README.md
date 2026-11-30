@@ -78,9 +78,23 @@ because SQLite does the same and takes the `-wal` and `-shm` names from the
 resolved file. The hash, the open, the log hash, the stability proof and the
 receipt guard all bind that one canonical name, and the receipt records it. The
 SQLite file is opened with `mode=ro` and `query_only`, and every read shares
-one read transaction. Only schema version 3 is read; an older store must be
-opened once by the stock driver to migrate, and a streamed scratch restore
-(schema 4) is not a production store.
+one read transaction. Schema versions 3 and 4 are read; an older store must be
+opened once by the stock driver to migrate, and a newer one is refused. Schema 4
+is what a native restore leaves when it keeps a blob in chunks: a nullable
+`blobs.stream_size` column and a `blob_chunks` table. Its structure must be
+exactly that, or the source is refused, and a `blob_chunks` table in a schema 3
+store must be empty.
+
+A blob with `stream_size IS NULL` is inline, whatever its size: it is one row and
+one value, even at tens of megabytes, and a batch holds it alone if it alone
+exceeds `--batch-bytes`. A blob with a `stream_size` has an empty `data` column and
+its bytes in `blob_chunks`, in chunks of exactly 1 MiB but the last, numbered
+from zero. As it reads the chunk rows, the tool proves, one chunk at a time and in
+constant memory, that the chunks of every such blob are contiguous, are the right
+sizes, add up to `stream_size`, and hash to the blob's SHA-256 identity, the
+blobs that have no chunk rows included. A chunk that does not match its blob
+refuses the transfer (`ErrSourceInconsistent`) before the import transaction can
+commit, so the target is left holding no Plug data.
 
 The database file and its `-wal` are hashed in full, with their device, inode,
 size and modification time, before SQLite opens, and again after the last read of
@@ -197,7 +211,9 @@ the schema its earlier step created. Anything failing after COMMIT returns
 | `objects` + `records` + `versions` | `records` | one row per object. A live row comes from the record image; a deleted object keeps a tombstone from its newest version. `version_count` is the version count |
 | `versions` | `versions` | `data` is copied byte for byte; `base` is `is_base`; `query_fields` is recomputed in PostgreSQL's base64 `jsonb` form |
 | `key_history` | `states` | `data` is copied byte for byte |
-| `blobs` | `blobs` | the original publication revision is kept |
+| `blobs` (`stream_size IS NULL`) | `blobs` | the original publication revision is kept |
+| `blobs` (`stream_size IS NOT NULL`, schema 4) | `stream_blobs` | hash, original publication revision and byte size; the blob has no `blobs` row, as the stock driver writes it |
+| `blob_chunks` (schema 4) | `blob_chunks` | hash, ordinal and bytes copied exactly; every chunked blob is audited as above |
 | `changesets` | `changesets` | copied byte for byte |
 | `replays` | `receipts` | rebuilt into the PostgreSQL receipt value. Expiry is `created` plus the idempotency window, refused if that overflows. A pending response stays unfinalized |
 | `checkpoints` | `checkpoints` | generations and payloads are exact. A NULL payload becomes empty, as the PostgreSQL driver stores it |
@@ -229,8 +245,11 @@ Intentional exclusions, listed in every receipt: `objects.query_order` and
    layer reopens the target cold through the stock driver and compares, against
    rows decoded straight from SQLite: identity (which must equal the pinned
    snapshot); every live record; deleted records absent; the whole changelog from
-   the history floor; every blob at head, and the first retained blobs just before
-   and at their publication revision; every checkpoint; every receipt state
+   the history floor; every blob at head (an inline blob whole; a chunked blob
+   streamed through the stock reader, chunk by chunk, equal to its source chunks,
+   ending exactly there, of the recorded size and hashing to its identity), and the
+   first retained blobs just before and at their publication revision; every
+   checkpoint; every receipt state
    (initially final, pending, finalized with its post outcome, no-op, expired),
    including the full commit payload and attempt identity and, through the stock
    idempotent `FinalizeResponse`, the stored outcome; core sessions through
@@ -294,6 +313,19 @@ upper-case letters; anything else the peer sends in that field is dropped. The C
 and never echoes an unknown command or argument.
 
 ## Tests
+
+`streamblobs_test.go` covers chunked and very large blobs. Without a server: the
+chunk audit (a missing, short, extra, reordered or changed chunk, a size that does
+not match, a blob whose chunks are not together, a chunk of an inline blob), a
+schema 4 store opened and split into its inline, chunked and chunk planes, the
+refusals of a schema 4 store that is not exactly what a restore writes, and an
+oversized single row sent alone in a batch. Against PostgreSQL: a freshly
+provisioned schema (with `stream_blobs` and `blob_chunks`) is admitted and a row in
+either makes the target occupied; inline blobs, one larger than `--batch-bytes`,
+and chunked blobs, one of several chunks and one empty, transfer byte for byte and
+read back through the stock reader; verification fails on the exact plane for a
+changed, missing or extra chunk or a wrong size; and a corrupt source chunk is
+refused with the target left empty.
 
 `pgtransfer_test.go` and `hardening_test.go` have unit tests that need no server
 (canonical cells, digests, redaction, query-field encoding, unknown-table refusal,

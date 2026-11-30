@@ -62,6 +62,9 @@ var targetDataTables = []string{
 	"allocator_states", "hierarchy_index_coverage", "hierarchy_source_current", "hierarchy_source_history",
 	"graph_link_index_coverage", "graph_link_source_current", "graph_link_current", "graph_link_source_history",
 	"graph_link_history", "edge_property_epochs", "edge_property_endpoints", "edge_property_facts",
+	// Native restore keeps large values in chunks. The ordinary blobs plane never
+	// writes them, so a populated target is as occupied as one with blobs.
+	"stream_blobs", "blob_chunks",
 }
 
 // ownedRelations are the only relations the stock driver's schema statements
@@ -758,6 +761,7 @@ func insertArg(c colSpec, v cell) (any, error) {
 // already pending, so a batch exceeds the bound only by one whole oversized row.
 type inserter struct {
 	tx       *sql.Tx
+	exec     func(ctx context.Context, query string, args ...any) (sql.Result, error)
 	p        plane
 	rowsMax  int
 	bytesMax int
@@ -777,7 +781,11 @@ func newInserter(tx *sql.Tx, p plane, rows, bytes int, after func(uint64)) *inse
 	if per := maxParams / len(p.cols); rows > per {
 		rows = per
 	}
-	return &inserter{tx: tx, p: p, rowsMax: rows, bytesMax: bytes, after: after}
+	in := &inserter{tx: tx, p: p, rowsMax: rows, bytesMax: bytes, after: after}
+	if tx != nil {
+		in.exec = tx.ExecContext
+	}
+	return in
 }
 
 func (in *inserter) add(ctx context.Context, r row) error {
@@ -832,7 +840,7 @@ func (in *inserter) flush(ctx context.Context) error {
 		}
 		sb.WriteByte(')')
 	}
-	if _, err := in.tx.ExecContext(ctx, sb.String(), args...); err != nil {
+	if _, err := in.exec(ctx, sb.String(), args...); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

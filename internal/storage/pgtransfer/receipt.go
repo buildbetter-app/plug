@@ -103,9 +103,12 @@ type APIReceipt struct {
 	Changesets        int    `json:"changesets"`
 	Blobs             int    `json:"blobs"`
 	BlobRevisionGates int    `json:"blobRevisionGates"`
-	Checkpoints       int    `json:"checkpoints"`
-	KeyStates         int    `json:"keyStates"`
-	HistoricalProbes  int    `json:"historicalProbes"`
+	// StreamedBlobs counts the chunked blobs (a subset of Blobs) streamed through the
+	// stock reader, each equal to its source chunks, its size and its hash.
+	StreamedBlobs    int `json:"streamedBlobs"`
+	Checkpoints      int `json:"checkpoints"`
+	KeyStates        int `json:"keyStates"`
+	HistoricalProbes int `json:"historicalProbes"`
 	// ProbesCapped is true when the historical sample hit its byte bound.
 	ProbesCapped bool `json:"probesCapped,omitempty"`
 	// PANMarkerRevision is the authenticated migration revision, 0 when the
