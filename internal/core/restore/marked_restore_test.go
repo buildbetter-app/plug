@@ -22,13 +22,13 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
-	b07public "github.com/buildbetter-app/plugs/internal/integration/b07positive/public"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
+	"github.com/buildbetter-app/plugs/internal/testclock"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
@@ -131,7 +131,7 @@ func openMarkedTestStore(t *testing.T, engine string) (driver.Store, func() driv
 	case "sqlite":
 		d, dsn = sqlite.Driver{}, filepath.Join(t.TempDir(), "marked.db")
 	case "postgres":
-		d, dsn = postgres.Driver{}, b07public.Postgres(t)
+		d, dsn = postgres.Driver{}, testclock.PostgresDSN(t)
 	default:
 		t.Fatalf("unknown fixture engine %q", engine)
 	}
@@ -467,7 +467,10 @@ func publishMarkedCutover(t *testing.T, store driver.Store, lease driver.ActiveL
 	if _, err := conformance.Seed(ctx, store, lease, h, []conformance.FixtureChange{{Ref: model.RefByID("fixture-config", "0"), Kind: "config", Op: model.OpCreate, Body: []byte(`{}`)}}); err != nil {
 		t.Fatal(err)
 	}
-	base.Types["team"] = ontology.Type{Name: "Team", Workflow: "issue"}
+	base.Types["team"] = ontology.Type{Name: "Team", Workflow: "issue", Fields: map[string]ontology.Field{
+		"priority": {Type: "integer"},
+		"template": {Type: "boolean", Default: false},
+	}}
 	base.EdgeKinds = map[string]ontology.EdgeKind{"assignment": {Name: "assignment", Properties: map[string]ontology.Field{"primary": {Type: "boolean", Required: true}}}}
 	base.ScopeTypes = map[string]ontology.ScopeType{"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
 	one := 1
@@ -656,11 +659,11 @@ func publishMarkedWorkflow(t *testing.T, store driver.Store, lease driver.Active
 	if err := tx.(driver.CheckpointWriteTx).StageCheckpoint(ctx, cp.Key, 0, cp.Payload); err != nil {
 		t.Fatal(err)
 	}
-	witness, err := driver.StageProviderIdentities(ctx, tx, cp, head)
+	allocationProof, err := driver.StageProviderIdentities(ctx, tx, cp, head)
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, err := tx.Commit(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: markedOwner, LockKeys: keys, ProviderAllocation: witness, Method: "workflow.invoke", IdempotencyKey: "workflow-fixture", RequestHash: sha(cp.Payload)})
+	entry, err := tx.Commit(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: markedOwner, LockKeys: keys, ProviderAllocation: allocationProof, Method: "workflow.invoke", IdempotencyKey: "workflow-fixture", RequestHash: sha(cp.Payload)})
 	if err != nil {
 		t.Fatal(err)
 	}

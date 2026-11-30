@@ -41,6 +41,7 @@ go_test(
         "//internal/storage/memory",
         "//internal/storage/postgres",
         "//internal/storage/sqlite",
+        "//internal/testclock",
         "//plugins/workflow",
     ],
     tags = ["exclusive"],
