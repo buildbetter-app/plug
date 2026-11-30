@@ -314,6 +314,9 @@ func (s *source) inspect(ctx context.Context, allowLive bool, now time.Time) err
 			return wrapKind(ErrUnsupportedSource, "a schema %d store has no blob_chunks table", s.schema)
 		}
 	}
+	if err = s.checkReadyFamily(); err != nil {
+		return err
+	}
 	s.receipt = SourceReceipt{Path: s.path, Bytes: s.main.size, SHA256: s.main.sha, FileID: s.main.id(), IgnoredEmptyTables: ignored}
 	if s.wal.present {
 		s.receipt.WALPresent = true
@@ -326,6 +329,30 @@ func (s *source) inspect(ctx context.Context, allowLive bool, now time.Time) err
 		return err
 	}
 	return s.checkIntegrity(ctx)
+}
+
+// readyFamily is the scope-ready projection: three tables that the stock driver
+// creates together and writes together.
+var readyFamily = []string{"scope_ready_epochs", "scope_ready_scopes", "scope_ready_live_order"}
+
+// checkReadyFamily admits the projection whole or not at all. A store from before
+// the projection has none of the tables, and the planes of a store that has them
+// are copied. A store with only some of them is neither: the planes of the absent
+// tables are read as empty, so a transfer would drop whatever the missing tables
+// held, and the stock driver would never have left a store that way.
+func (s *source) checkReadyFamily() error {
+	var present, missing []string
+	for _, name := range readyFamily {
+		if _, ok := s.tables[name]; ok {
+			present = append(present, name)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	if len(present) == 0 || len(missing) == 0 {
+		return nil
+	}
+	return wrapKind(ErrUnsupportedSource, "the scope-ready projection has %v but not %v; its tables are all present or all absent", present, missing)
 }
 
 // unsupportedSchema is the refusal of a SQLite schema version this tool does not read.

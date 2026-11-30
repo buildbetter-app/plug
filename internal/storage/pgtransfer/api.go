@@ -961,8 +961,17 @@ func (c *apiCheck) coverage(ctx context.Context) error {
 	// with ErrCheckpointConflict when the provider inventory they observe is not the
 	// one the epoch recorded; both are answers about the data, not failures.
 	refusal := func(err error) bool { return refusalReason(err) != "" }
+	// A source from before the scope-ready projection has none of its tables, and
+	// the stock driver would create them empty when it opened the store. This pass
+	// is read-only, so it reads the missing ready epoch as absent, which is the
+	// answer that opened store gives. A family with only some of its tables is
+	// refused when the source is inspected, so none present means all absent.
+	sourceCtx := ctx
+	if !c.hasTable("scope_ready_epochs") {
+		sourceCtx = sourceindex.WithoutReadyProjection(ctx)
+	}
 	read := func(name string, requireRelations bool, fetch func(context.Context, string) (driver.EdgePropertyCertificate, error), counter *int) error {
-		wanted, wantErr := sourceindex.SQLite.PropertyCoverage(ctx, c.src.tx, c.meta, head, ontology, requireRelations)
+		wanted, wantErr := sourceindex.SQLite.PropertyCoverage(sourceCtx, c.src.tx, c.meta, head, ontology, requireRelations)
 		if wantErr != nil && !refusal(wantErr) {
 			return fmt.Errorf("pgtransfer: the stock source %s read failed: %w", name, wantErr)
 		}

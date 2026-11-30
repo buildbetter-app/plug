@@ -2,8 +2,10 @@ package sourceindex
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -232,5 +234,28 @@ func TestScopeReadyMemberRestrictions(t *testing.T) {
 				t.Fatalf("member restrictions gave %#v, want %#v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A SQLite store from before the scope-ready projection has no ready epoch table.
+// A read-only caller reads its missing ready row as absent instead of creating the
+// table, and only a SQLite read is changed by it.
+func TestReadyEpochsReadsAnAbsentProjectionAsEmpty(t *testing.T) {
+	ctx := context.Background()
+	if got := SQLite.readyEpochs(ctx); got != "scope_ready_epochs" {
+		t.Fatalf("SQLite relation = %q", got)
+	}
+	absent := WithoutReadyProjection(ctx)
+	got := SQLite.readyEpochs(absent)
+	if !strings.HasPrefix(got, "(SELECT NULL AS incarnation,") || !strings.HasSuffix(got, "WHERE 0)") {
+		t.Fatalf("absent SQLite relation = %q", got)
+	}
+	for _, column := range []string{"incarnation", "generation", "source_id", "closure_through", "rank_through"} {
+		if !strings.Contains(got, "NULL AS "+column) {
+			t.Fatalf("absent relation lacks column %s: %q", column, got)
+		}
+	}
+	if got := Postgres.readyEpochs(absent); got != "plug_postgres.scope_ready_epochs" {
+		t.Fatalf("PostgreSQL relation changed: %q", got)
 	}
 }

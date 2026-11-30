@@ -41,7 +41,7 @@ func (d Dialect) propertyEpoch(ctx context.Context, sqlTx SQL, inc string, at ui
 	query := "SELECT CAST(e.generation AS TEXT),CAST(e.through_revision AS TEXT),CAST(e.relation_through AS TEXT)," +
 		"e.ontology_digest,e.definitions_digest,e.publication_digest,e.catalog,e.providers," +
 		"CAST(COALESCE(s.closure_through,e.generation) AS TEXT),COALESCE(CAST(s.rank_through AS TEXT),'0'),COALESCE(s.source_id,'') " +
-		"FROM " + d.table("edge_property_epochs") + " e LEFT JOIN " + d.table("scope_ready_epochs") + " s " +
+		"FROM " + d.table("edge_property_epochs") + " e LEFT JOIN " + d.readyEpochs(ctx) + " s " +
 		"ON s.incarnation=e.incarnation AND s.generation=e.generation WHERE e.incarnation=" + b.add(inc) +
 		" AND e.generation<=" + b.add(d.revision(at)) + " ORDER BY e.generation DESC LIMIT 1"
 	err := sqlTx.QueryRowContext(ctx, query, b.args...).Scan(&gen, &end, &relEnd, &e.Ontology, &e.Definitions, &e.Publication, &catalog, &providers, &closureEnd, &rankEnd, &e.ReadySourceID)

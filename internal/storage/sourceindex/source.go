@@ -39,6 +39,28 @@ func (d Dialect) table(name string) string {
 	}
 	return name
 }
+
+type withoutReadyProjection struct{}
+
+// WithoutReadyProjection marks reads of a SQLite store from before the scope-ready
+// projection, which has none of its tables. The stock driver would create them
+// empty on open, which is a write; a caller that must leave the store untouched
+// gets the answer that opened store would give by reading the epoch's missing
+// ready row as absent. It has no effect on PostgreSQL, whose schema always holds
+// the tables, and none on a store that has them.
+func WithoutReadyProjection(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutReadyProjection{}, true)
+}
+
+// readyEpochs is the relation holding the ready epoch of a generation. Without the
+// projection it is an empty relation of the same columns.
+func (d Dialect) readyEpochs(ctx context.Context) string {
+	if absent, _ := ctx.Value(withoutReadyProjection{}).(bool); absent && d == SQLite {
+		return "(SELECT NULL AS incarnation, NULL AS generation, NULL AS source_id, NULL AS closure_through, NULL AS rank_through WHERE 0)"
+	}
+	return d.table("scope_ready_epochs")
+}
+
 func (d Dialect) key(key string) any {
 	if d == Postgres {
 		return []byte(key)

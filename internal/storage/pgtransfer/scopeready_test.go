@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -242,6 +243,55 @@ func TestSourceRefusesAnOrphanedOrMisshapenReadyProjection(t *testing.T) {
 				t.Fatalf("want %v, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+// The projection is all present or all absent. A store with only some of its
+// tables is refused whether they are empty or populated, because the planes of the
+// missing tables read as empty and the transfer would drop what they held. The
+// historical stores with none of the tables, and the complete family, are admitted
+// by the tests above.
+func TestSourceRefusesAPartialReadyFamily(t *testing.T) {
+	ctx := testContext(t)
+	for _, populated := range []bool{false, true} {
+		// Every non-empty, proper subset of the three tables is kept in turn.
+		for kept := 1; kept < 1<<len(readyTables)-1; kept++ {
+			var keep, drop []string
+			for i, name := range readyTables {
+				if kept&(1<<i) != 0 {
+					keep = append(keep, name)
+				} else {
+					drop = append(drop, name)
+				}
+			}
+			name := strings.Join(keep, "+")
+			if populated {
+				name += " populated"
+			} else {
+				name += " empty"
+			}
+			t.Run(name, func(t *testing.T) {
+				path, incarnation, generation := seedEdgeProperties(t, ctx)
+				if populated {
+					seedScopeReady(t, path, incarnation, generation)
+				}
+				for _, table := range drop {
+					execSQLite(t, path, `DROP TABLE `+table)
+				}
+				src, err := openSource(ctx, path, false, time.Now())
+				if err == nil {
+					src.close()
+				}
+				if !errors.Is(err, ErrUnsupportedSource) {
+					t.Fatalf("a family of %v without %v: want %v, got %v", keep, drop, ErrUnsupportedSource, err)
+				}
+				for _, table := range drop {
+					if !strings.Contains(err.Error(), table) {
+						t.Fatalf("the refusal does not name the missing table %s: %v", table, err)
+					}
+				}
+			})
+		}
 	}
 }
 
