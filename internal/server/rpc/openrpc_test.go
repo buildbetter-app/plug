@@ -34,7 +34,7 @@ func TestGeneratedOpenRPCDeterminism(t *testing.T) {
 		t.Fatal("generator is nondeterministic")
 	}
 	hash := sha256.Sum256(first)
-	if hex.EncodeToString(hash[:]) != "9e841ebc1b3e2d3842fcb025343743abbb853456603e049e8af84e385eb0932f" {
+	if hex.EncodeToString(hash[:]) != "879aea9729fb462bca70070df32a73da37ad1e662ff6a0b9efeff215474e2cd8" {
 		t.Fatalf("unmarked bootstrap differs from the deployed catalog: %x", hash)
 	}
 	published, err := wire.DefaultCatalog()
@@ -63,7 +63,13 @@ func TestGeneratedOpenRPCDeterminism(t *testing.T) {
 }
 
 // These digests pin the full pre-cutover descriptor inventory and the
-// document for every callable binding, including the legacy Ready result.
+// document for every callable binding, including the legacy Ready result. They
+// are the contract of the landed main that the migration was integrated onto,
+// whose bootstrap document is byte for byte the one it shipped as
+// internal/server/rpc/openrpc.json: the archive_too_large error and the
+// descriptors that list it are part of it. Adding the typed scope contract must
+// not move any of them, so a change here is a change to what an unmigrated ledger
+// tells its clients.
 func TestUnmarkedCatalogInventory(t *testing.T) {
 	catalog := registry(t).Catalog()
 	all := catalog.Descriptors()
@@ -72,7 +78,7 @@ func TestUnmarkedCatalogInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	descriptors := sha256.Sum256(encoded)
-	if hex.EncodeToString(descriptors[:]) != "94f3e3206a935f72af2d14a9ac6ef809f2a1f8f0b5d898805e8dcec07cdbc426" {
+	if hex.EncodeToString(descriptors[:]) != "2ab867d078ea1db41bc0f3e604dd34c4342d632ba2e6548b695a58e07e2a35d4" {
 		t.Fatalf("unmarked descriptors changed: %x", descriptors)
 	}
 	var callable []wire.MethodDesc
@@ -86,7 +92,7 @@ func TestUnmarkedCatalogInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256(document)
-	if hex.EncodeToString(hash[:]) != "7d7b6068b911e418a05831fa77f04ddf5067b94063cb5ab38c5f548673d2fe78" {
+	if hex.EncodeToString(hash[:]) != "348e47b7b8ab437c38d5d3c14463f8b4deaa5091d50a244583b205588194f28a" {
 		t.Fatalf("unmarked callable OpenRPC changed: %x", hash)
 	}
 }

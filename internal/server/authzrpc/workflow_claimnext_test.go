@@ -14,6 +14,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
@@ -295,5 +296,28 @@ func TestWorkflowClaimNextResourcesDoNotFallBackToExcludedItem(t *testing.T) {
 		if view.Claim != nil {
 			t.Fatalf("legacy terminal fallback claimed excluded item %s", item.ID)
 		}
+	}
+}
+
+// The guarded walk classifies a failed candidate exactly as the core service does:
+// a candidate that lost a race is skipped, and the refusal of a retained receipt's
+// scope proof, whatever its code, is this request's answer and ends the walk.
+func TestClaimNextRaceNeverSkipsARetainedReceiptRefusal(t *testing.T) {
+	typed := func(code model.ErrorCode) error { return &model.Error{Data: model.ErrorData{Code: code}} }
+	for _, code := range []model.ErrorCode{"precondition_failed", "forbidden", "not_found", "ontology_guard_failed"} {
+		if !claimNextRace(typed(code)) {
+			t.Fatalf("%s from a candidate is a lost race", code)
+		}
+		refused := pipeline.ScopeReplayRefusal(typed(code))
+		if claimNextRace(refused) {
+			t.Fatalf("%s from a retained receipt's scope proof was skipped as a race", code)
+		}
+		var value *model.Error
+		if !errors.As(refused, &value) || value.Data.Code != code {
+			t.Fatalf("%s: the typed refusal is not reachable: %v", code, refused)
+		}
+	}
+	if claimNextRace(errors.New("storage failed")) || claimNextRace(nil) {
+		t.Fatal("an untyped failure was classified as a race")
 	}
 }

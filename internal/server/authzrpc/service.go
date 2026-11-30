@@ -12,6 +12,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -906,6 +907,12 @@ func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.
 }
 
 func claimNextRace(err error) bool {
+	// The refusal of a retained receipt's scope proof is this request's answer. It
+	// is never a candidate that lost a race, whatever its code. The core service
+	// classifies the same way; keep the two together.
+	if pipeline.IsScopeReplayRefusal(err) {
+		return false
+	}
 	var value *model.Error
 	if !errors.As(err, &value) {
 		return false
