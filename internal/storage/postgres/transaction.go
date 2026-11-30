@@ -25,27 +25,28 @@ type transaction struct {
 	// writer's SQL transaction begins. Staging reuses that observation while
 	// local context, lease-loss and transaction-closed checks remain live;
 	// publication performs a fresh row-locking fence.
-	leasePrepared     bool
-	locked, hasHead   bool
-	restore           *driver.Meta
-	nativeRecordSpool *driver.NativeRestoreRecordSpool
-	nativeRestore     *driver.NativeRestoreProfile
-	nativeAllocators  bool
-	importRestore     *driver.RestoreImportProfile
-	sourcePlaneImport *driver.SourcePlaneImportPublication
-	offlineHistory    *driver.PreparedOfflineHistory
-	stream            *historyStreamStage
-	acquired          driver.LockSet
-	records           map[string]*driver.Record
-	identities        map[string]driver.Record
-	derived           map[string]driver.LockState
-	blobs             map[driver.Hash][]byte
-	allocators        map[string]driver.OfflineAllocator
-	parentCounters    map[string]driver.ParentCounter
-	bumps             map[string]driver.LockKey
-	allocated         map[string]bool
-	done              chan struct{}
-	commitEntered     *bool
+	leasePrepared      bool
+	locked, hasHead    bool
+	restore            *driver.Meta
+	nativeRecordSpool  *driver.NativeRestoreRecordSpool
+	nativeRestore      *driver.NativeRestoreProfile
+	nativeAllocators   bool
+	importRestore      *driver.RestoreImportProfile
+	sourcePlaneImport  *driver.SourcePlaneImportPublication
+	offlineHistory     *driver.PreparedOfflineHistory
+	stream             *historyStreamStage
+	acquired           driver.LockSet
+	records            map[string]*driver.Record
+	identities         map[string]driver.Record
+	derived            map[string]driver.LockState
+	blobs              map[driver.Hash][]byte
+	nativeRestoreBlobs driver.NativeRestoreBlobSource
+	allocators         map[string]driver.OfflineAllocator
+	parentCounters     map[string]driver.ParentCounter
+	bumps              map[string]driver.LockKey
+	allocated          map[string]bool
+	done               chan struct{}
+	commitEntered      *bool
 
 	checkpointGuards          map[string]uint64
 	checkpointInventory       map[string]uint64

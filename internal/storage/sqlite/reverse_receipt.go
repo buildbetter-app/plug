@@ -16,6 +16,52 @@ import (
 	"modernc.org/libc"
 )
 
+// NativeImportReceiptTime reads attribution without decoding any response
+// bodies or retaining the changeset's per-record lists.
+func (r *reader) NativeImportReceiptTime(ctx context.Context, principal, agent, key, requestHash string) (time.Time, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return time.Time{}, err
+	}
+	scope := scopeKey(principal, agent, "offline.restore.import", key)
+	var row, created int64
+	var storedHash, revision string
+	var size sql.NullInt64
+	var pending int
+	err := r.tx.QueryRowContext(ctx, `SELECT rowid, created, request_hash, rev, pending, length(changeset)
+		FROM replays WHERE scope=? AND rev<=?`, scope, revKey(r.at)).Scan(&row, &created, &storedHash, &revision, &pending, &size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if storedHash != requestHash || pending != 0 || size.Int64 <= 0 {
+		return time.Time{}, driver.ErrConflict
+	}
+	// The incremental handle uses another connection. Check that its row
+	// still identifies the same receipt observed by the pinned reader.
+	check := fmt.Sprintf(`SELECT scope, created, rev, request_hash, pending FROM replays WHERE rowid=%d`, row)
+	var change model.Changeset
+	err = r.readReverseReplayBlob(ctx, "changeset", row, size.Int64, check, []string{scope, strconv.FormatInt(created, 10), revision, storedHash, "0"}, func(source io.Reader) error {
+		return readSourceChangeset(source, &change, false)
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	at, err := parseRev(revision)
+	if err != nil {
+		return time.Time{}, err
+	}
+	actor, err := driver.PrincipalKey(change.Principal)
+	if err != nil || actor != principal || change.Kind != model.ChangesetRestore || change.IdempotencyKey != key ||
+		change.Incarnation != r.meta.Incarnation || change.Time.IsZero() || change.Revision.IsZero() || change.Revision != at {
+		return time.Time{}, driver.ErrConflict
+	}
+	return change.Time, nil
+}
+
 // ReadNativeReverseReceipt keeps the request and changeset checks of ordinary
 // replay, while visiting the persisted result array one entry at a time.
 func (r *reader) ReadNativeReverseReceipt(ctx context.Context, principal, agent, method, key string, keep func(driver.Ref) bool) (*driver.IdempotencyRecord, error) {
@@ -210,13 +256,20 @@ func receiptPrefixDepth(prefix *json.Decoder, enclosingDepth int) int {
 // A restore can publish a change per projected record. Recover the complete
 // ordered census for header validation without loading its encoded container.
 func readSourceRecoveryChangeset(source io.Reader, changeset *model.Changeset) error {
+	return readSourceChangeset(source, changeset, true)
+}
+
+func readSourceChangeset(source io.Reader, changeset *model.Changeset, retainArrays bool) error {
 	decoder := newReverseReceiptJSON(source, "receipt/changeset.json")
 	if err := decoder.delimiter('{', "$", 0); err != nil {
 		return err
 	}
 	fields := make(map[string]json.RawMessage)
 	var arrays model.Changeset
-	var retained uint64
+	var budget *uint64
+	if retainArrays {
+		budget = new(uint64)
+	}
 	for decoder.More() {
 		token, err := decoder.token("$.<id>", 0)
 		if err != nil {
@@ -229,13 +282,13 @@ func readSourceRecoveryChangeset(source io.Reader, changeset *model.Changeset) e
 		var field json.RawMessage
 		switch key {
 		case "changes":
-			field, err = readRecoveryReceiptArray(decoder, "$.changes", &retained, &arrays.Changes)
+			field, err = readRecoveryReceiptArray(decoder, "$.changes", budget, &arrays.Changes)
 		case "events":
-			field, err = readRecoveryReceiptArray(decoder, "$.events", &retained, &arrays.Events)
+			field, err = readRecoveryReceiptArray(decoder, "$.events", budget, &arrays.Events)
 		case "chain":
-			field, err = readRecoveryReceiptArray(decoder, "$.chain", &retained, &arrays.Chain)
+			field, err = readRecoveryReceiptArray(decoder, "$.chain", budget, &arrays.Chain)
 		case "mutators":
-			field, err = readRecoveryReceiptArray(decoder, "$.mutators", &retained, &arrays.Mutators)
+			field, err = readRecoveryReceiptArray(decoder, "$.mutators", budget, &arrays.Mutators)
 		case "revision", "branch", "incarnation", "kind", "time", "principal", "idempotencyKey":
 			path := "$." + key
 			err = decoder.value(&field, reverseReceiptMetadataBytes, 1, path, 0)
@@ -270,9 +323,11 @@ func readSourceRecoveryChangeset(source io.Reader, changeset *model.Changeset) e
 	if err := json.Unmarshal(metadata, &decoded); err != nil {
 		return err
 	}
-	decoded.Changes, decoded.Events, decoded.Chain, decoded.Mutators = arrays.Changes, arrays.Events, arrays.Chain, arrays.Mutators
-	if err := decoded.ValidateEvents(); err != nil {
-		return err
+	if retainArrays {
+		decoded.Changes, decoded.Events, decoded.Chain, decoded.Mutators = arrays.Changes, arrays.Events, arrays.Chain, arrays.Mutators
+		if err := decoded.ValidateEvents(); err != nil {
+			return err
+		}
 	}
 	*changeset = decoded
 	return nil
@@ -301,6 +356,9 @@ func readRecoveryReceiptArray[T string | model.ChangeRecord | model.EventDescrip
 		footprint, err := driver.ReverseJSONElementFootprint(raw, 2)
 		if err != nil {
 			return nil, driver.LocateReverseJSONLimit(err, decoder.member, path, index)
+		}
+		if retained == nil {
+			continue
 		}
 		*retained += footprint + 96
 		if *retained > retainedLimit {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -519,6 +520,21 @@ func TestB27RichNativePublicImportCensusCatalogAndHeadRoundtrip(t *testing.T) {
 				t.Fatal("SQL reopen changed public native bodies")
 			}
 			source.assertCatalog(reference)
+			var advanced driver.Checkpoint
+			if engine == "sqlite" {
+				capability, err := driver.RequireWorkflowCheckpointStore(source.runtime.Store, source.runtime.Lease)
+				if err != nil {
+					t.Fatal(err)
+				}
+				initial, err := capability.LoadCheckpoint(t.Context(), driver.SourcePlaneWorkflowNamespaceV1)
+				if err != nil || initial.Generation == 0 {
+					t.Fatalf("initial provider checkpoint: %v", err)
+				}
+				advanced, err = capability.SaveCheckpoint(t.Context(), source.runtime.Lease, driver.SourcePlaneWorkflowNamespaceV1, initial.Generation, initial.Payload)
+				if err != nil || advanced.Generation != initial.Generation+1 {
+					t.Fatalf("advance provider checkpoint: %v", err)
+				}
+			}
 			data, archive := source.dump()
 			before, err := source.runtime.Store.Meta(context.Background())
 			if err != nil {
@@ -601,6 +617,91 @@ func TestB27RichNativePublicImportCensusCatalogAndHeadRoundtrip(t *testing.T) {
 			_, _, found, err = converterroundtrip.RecoverBoundSourceImport(context.Background(), target.runtime.Store)
 			if err != nil || !found {
 				t.Fatalf("second target reopen lost historical marker classification: found=%t err=%v", found, err)
+			}
+			if engine == "sqlite" {
+				restored := afterRecovery.Checkpoint
+				oldOrigin, oldRevision, originalImage, err := driver.ReadSourcePlaneCheckpointEnvelope(advanced)
+				if err != nil {
+					t.Fatal(err)
+				}
+				origin, revision, restoredImage, err := driver.ReadSourcePlaneCheckpointEnvelope(restored)
+				if err != nil || restored.Generation != advanced.Generation || restored.Generation <= 1 ||
+					revision != oldRevision || !bytes.Equal(restoredImage, originalImage) || origin.Incarnation == oldOrigin.Incarnation {
+					t.Fatalf("cold native restore changed the committed workflow image or generation: %v", err)
+				}
+				oldOrigin.Incarnation = afterRecovery.Meta.Incarnation
+				if origin != oldOrigin {
+					t.Fatal("cold native restore changed workflow origin beyond the target incarnation")
+				}
+				assertColdProviderDeclaration(t, target)
+			}
+		})
+	}
+}
+
+// Edit only the protected row on the closed disposable target. The original
+// canonical import plan and advanced provider checkpoint remain available for
+// each cold composition check.
+func assertColdProviderDeclaration(t *testing.T, target *b27NativePublicHost) {
+	t.Helper()
+	ctx := t.Context()
+	if err := target.runtime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	target.runtime = nil
+	// Startup validation reaches the protected binding before any import
+	// planner is needed. Remove the fixture planner, which is tied to the
+	// previously open runtime, before exercising cold refusal.
+	target.config.RestoreSourcePlanner = nil
+	db, err := sql.Open("sqlite", target.config.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ref := model.RefByID(driver.SourcePlaneCommitRecordID, model.Natural64(0))
+	key, err := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw []byte
+	if err := db.QueryRowContext(ctx, "SELECT data FROM records WHERE key=?", key).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"codec", "alias", "initial image size"} {
+		t.Run(field, func(t *testing.T) {
+			var row driver.Record
+			var binding driver.SourcePlaneCommitBindingV1
+			if json.Unmarshal(raw, &row) != nil || json.Unmarshal(row.Body, &binding) != nil || len(binding.Providers) != 1 {
+				t.Fatal("missing original source provider binding")
+			}
+			provider := &binding.Providers[0].Provider
+			switch field {
+			case "codec":
+				provider.Codec = "workflow/unknown"
+			case "alias":
+				provider.Alias = "unknown"
+			case "initial image size":
+				provider.LogicalImageSize++
+			}
+			var err error
+			row.Body, err = json.Marshal(binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE records SET data=? WHERE key=?", data, key); err != nil {
+				t.Fatal(err)
+			}
+			runtime, err := composition.Open(ctx, target.config)
+			if runtime != nil {
+				_ = runtime.Close(ctx)
+			}
+			var refusal driver.ErrRestoreBindingMismatch
+			if !errors.As(err, &refusal) || refusal.Field != "source.commitBinding" {
+				t.Fatalf("cold composition accepted a changed %s or failed elsewhere: %v", field, err)
 			}
 		})
 	}

@@ -3,8 +3,10 @@ package converterroundtrip_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
@@ -341,6 +344,175 @@ func TestJointSourceCompositionImportInstallAndStartupRecovery(t *testing.T) {
 			// Memory retained this one process-local store; only persistent stores were
 			// closed and reopened. No restart persistence is claimed for memory.
 		})
+	}
+}
+
+func restoreSnapshotToColdSQLite(t *testing.T, source driver.Store, restoreActor model.PrincipalRef, keys *authnapikey.Provider, originalTime time.Time) *composition.Runtime {
+	t.Helper()
+	ctx := context.Background()
+	var archive bytes.Buffer
+	manifest, err := restore.WriteNativeHead(ctx, source, &archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestRaw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestDigest := fmt.Sprintf("%x", sha256.Sum256(manifestRaw))
+	archiveDigest := fmt.Sprintf("%x", sha256.Sum256(archive.Bytes()))
+	path := filepath.Join(t.TempDir(), "native-snapshot.db")
+	if !t.Run("restore", func(t *testing.T) {
+		store, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := store.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		lease, err := store.Lease(ctx, "native-snapshot", driver.LeaseTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := lease.Release(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+		presence := restore.Presence{"mode": "presence_check", "challenge": "native-snapshot", "proof": "native-snapshot"}
+		var methods []string
+		manager := restore.NewManager(store, lease, restore.PresenceVerifierFunc(func(_ context.Context, method, digest string, p restore.Presence) error {
+			if digest != manifestDigest || !reflect.DeepEqual(presence, p) {
+				return errors.New("invalid native snapshot presence")
+			}
+			methods = append(methods, method)
+			return nil
+		}))
+		defer manager.Close()
+		publication, err := manager.RestoreReverseHead(ctx, bytes.NewReader(archive.Bytes()), int64(archive.Len()), manifestDigest, archiveDigest, restoreActor, model.WriteMeta{}, presence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(publication.Principal, restoreActor) || publication.Time.Equal(originalTime) {
+			t.Fatal("native restore did not establish independent publication attribution")
+		}
+		if !reflect.DeepEqual(methods, []string{"admin.restore.begin", "admin.restore.finish"}) {
+			t.Fatalf("native snapshot presence verified for %v", methods)
+		}
+	}) {
+		t.FailNow()
+	}
+	config := composition.Config{Driver: "sqlite", DSN: path, Project: "demo", AuthMode: "authenticated"}
+	config.Auth.Provider = keys
+	cold, err := composition.Open(ctx, config)
+	if err != nil {
+		t.Fatalf("cold open of native snapshot: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := cold.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	if !cold.Service.SourceRuntimeInstalled() {
+		t.Fatal("cold composition did not install the snapshot source provider")
+	}
+	return cold
+}
+
+func TestColdNativeHeadFromSnapshotSourceImport(t *testing.T) {
+	ctx := context.Background()
+	source, profile, original := converterroundtrip.JointSnapshotForNativeRestoreTest(t)
+	const namespace = driver.SourcePlaneWorkflowNamespaceV1
+	before, err := source.(driver.CheckpointStore).LoadCheckpoint(ctx, namespace)
+	if err != nil || before.Generation <= 1 || profile.HistoryMode != driver.RestoreHistoryModeSnapshot || original.Receipt == nil {
+		t.Fatalf("expected an advanced snapshot-mode import, generation=%d mode=%s err=%v", before.Generation, profile.HistoryMode, err)
+	}
+	oldOrigin, oldRevision, oldImage, err := driver.ReadSourcePlaneCheckpointEnvelope(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := authnapikey.New(authnapikey.Config{})
+	restoreActor := model.PrincipalRef{Kind: "user", ID: "user:native-restore-owner"}
+	cold := restoreSnapshotToColdSQLite(t, source, restoreActor, keys, original.Receipt.Changeset.Time)
+	meta, err := cold.Store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := cold.Store.(driver.CheckpointStore).LoadCheckpoint(ctx, namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, revision, image, err := driver.ReadSourcePlaneCheckpointEnvelope(after)
+	if err != nil || after.Generation != before.Generation || revision != oldRevision || !bytes.Equal(image, oldImage) || meta.Incarnation == oldOrigin.Incarnation {
+		t.Fatalf("cold snapshot changed the logical image, generation, or revision: generation=%d revision=%d err=%v", after.Generation, revision, err)
+	}
+	oldOrigin.Incarnation = meta.Incarnation
+	if origin != oldOrigin {
+		t.Fatal("cold checkpoint did not rebind its source origin to the restored incarnation")
+	}
+
+	ref := func(id string) model.Ref { return model.RefByID(id, model.Natural64(0)) }
+	owner := profile.Admission.Actor
+	active := ref("workflow:item/restored")
+	checkOwner := func(runtime *composition.Runtime) {
+		t.Helper()
+		got := converterroundtrip.JointAuthenticatedGetForTest(t, runtime.HTTPHandler, keys, owner, active, "")
+		if !bytes.Contains(got, []byte("current snapshot item")) {
+			t.Fatalf("cold owner read lost the mutated title: %s", got)
+		}
+		converterroundtrip.JointAssertSourceCommentForTest(t, got, profile, original)
+		converterroundtrip.JointAuthenticatedGetForTest(t, runtime.HTTPHandler, keys, restoreActor, active, "forbidden")
+	}
+	checkOwner(cold)
+	terminal := ref("workflow:item/terminal")
+	for _, id := range []model.Ref{terminal, ref("demo-8.1")} {
+		converterroundtrip.JointAuthenticatedGetForTest(t, cold.HTTPHandler, keys, owner, id, "not_found")
+	}
+	reader, err := cold.Store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	principal, err := driver.PrincipalKey(owner)
+	if err != nil {
+		reader.Close()
+		t.Fatal(err)
+	}
+	parent := ref("demo-8")
+	rows, readErr := reader.Get(ctx, []model.Ref{active, terminal, ref("demo-8.1")})
+	allocator, allocatorErr := reader.(driver.AllocatorReader).LoadAllocator(ctx, "demo")
+	maxChild, childErr := reader.(driver.NumericChildReader).MaxChildNumber(ctx, parent.ID, nil)
+	replay, replayErr := reader.IdempotencyByKey(ctx, principal, profile.AgentLabel(), profile.Method, profile.IdempotencyKey)
+	if err := errors.Join(readErr, allocatorErr, childErr, replayErr, reader.Close()); err != nil || len(rows) != 0 || replay != nil {
+		t.Fatalf("native restore duplicated a provider item or original import receipt: rows=%d receipt=%v err=%v", len(rows), replay != nil, err)
+	}
+	if first, err := allocator.NextChildID(parent.ID); err != nil || first != "demo-8.1" || maxChild != 0 {
+		t.Fatalf("expected the completed alias as the first unoccupied child candidate: first=%s maxChild=%d err=%v", first, maxChild, err)
+	}
+	if _, err := cold.Service.Reopen(ctx, owner, service.ReopenRequest{ID: parent}, model.WriteMeta{Project: "demo", IdempotencyKey: strings.Repeat("1", 32)}); err != nil {
+		t.Fatal(err)
+	}
+	child, err := cold.Service.Create(ctx, owner, service.CreateRequest{Parent: &parent, Type: "issue", Fields: map[string]any{"title": "after completed source alias"}}, model.WriteMeta{Project: "demo", IdempotencyKey: strings.Repeat("2", 32)})
+	if err != nil || len(child.Results) != 1 || child.Results[0].Ref.ID != "demo-8.2" {
+		t.Fatalf("allocator did not skip the completed source alias demo-8.1: %+v %v", child, err)
+	}
+	// A second backup must obtain the original import time from its protected
+	// marker after unrelated publications, with no actor-scoped receipt to replay.
+	second := restoreSnapshotToColdSQLite(t, cold.Store, restoreActor, keys, original.Receipt.Changeset.Time)
+	checkOwner(second)
+	converterroundtrip.JointAuthenticatedGetForTest(t, second.HTTPHandler, keys, owner, ref("demo-8.2"), "")
+	secondMeta, err := second.Store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := second.Store.Read(ctx, driver.View{Incarnation: secondMeta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, replayErr = reopened.IdempotencyByKey(ctx, principal, profile.AgentLabel(), profile.Method, profile.IdempotencyKey)
+	if err := errors.Join(replayErr, reopened.Close()); err != nil || replay != nil {
+		t.Fatalf("original actor-scoped import receipt after second native restore: replay=%v err=%v", replay != nil, err)
 	}
 }
 

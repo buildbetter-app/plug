@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/tar"
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -165,6 +164,7 @@ func s4WorkflowCheckpoint(t *testing.T, s driver.Store, f s4Fixture) driver.Chec
 		Values map[string]struct {
 			Value struct {
 				Runs, Items map[string]json.RawMessage
+				Audit       []struct{ Event, RunID, ItemID string }
 				Receipts    map[string]struct {
 					RunID    string
 					Terminal bool
@@ -193,9 +193,15 @@ func s4WorkflowCheckpoint(t *testing.T, s driver.Store, f s4Fixture) driver.Chec
 		}
 	}
 	if !active || !ended || !close {
-		t.Fatal("source workflow receipts are missing a run or the completed item")
+		t.Fatal("workflow receipts are missing a run or the completed item")
 	}
-	return cp
+	for _, event := range doc.Audit {
+		if event.Event == "workflow.run.completed" && event.RunID == f.EndedRun && event.ItemID == f.EndedID {
+			return cp
+		}
+	}
+	t.Fatal("workflow completion audit is missing the retired item identity")
+	return driver.Checkpoint{}
 }
 
 func s4OwnerReady(t *testing.T, h *s4Host) []string {
@@ -421,8 +427,7 @@ func TestUnmarkedScratchBoundedFixture(t *testing.T) {
 	f.Retired = child.ID
 	s4WriteOp(t, h, model.Op{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: child}})
 	s4Absent(t, h, f.Retired)
-	// Distinct priorities make the restored ordinary order observable after
-	// removing the one provider item omitted by this archive format.
+	// Distinct priorities make the ordinary ordering observable for both producers.
 	readyProbe := func(priority int) string {
 		return s4WriteOp(t, h, model.Op{Kind: model.OpCreate, Create: &model.CreateOp{
 			Type: "issue", Project: f.Project,
@@ -544,7 +549,7 @@ func s4Evidence(t *testing.T, s driver.Store, path string) {
 // Native restore resets graph history at revision one. Compute the complete
 // expected target from the actual exported records, changing only the identity
 // fields which the storage contract explicitly rebinds at publication.
-func s4CheckPublishedRows(t *testing.T, s driver.Store, path string) {
+func s4CheckPublishedRows(t *testing.T, s driver.Store, path, envelopeDigest string, workflowIDs ...string) {
 	t.Helper()
 	meta := s4Meta(t, s)
 	f, err := os.Open(path)
@@ -596,6 +601,9 @@ func s4CheckPublishedRows(t *testing.T, s driver.Store, path string) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if slices.Contains(workflowIDs, row.Ref.ID) {
+			t.Fatalf("provider item %s also has an ordinary row", row.Ref.ID)
+		}
 		v, err := wire.DecodeJSON(row.Body)
 		if err != nil {
 			t.Fatal(err)
@@ -623,6 +631,9 @@ func s4CheckPublishedRows(t *testing.T, s driver.Store, path string) {
 					t.Fatal("invalid archived provider origin")
 				}
 				origin["incarnation"] = meta.Incarnation
+				if envelopeDigest != "" && origin["namespace"] == driver.SourcePlaneWorkflowNamespaceV1 {
+					binding["envelopeSHA256"] = envelopeDigest
+				}
 			}
 		}
 		k := s4RowKey(t, row.Kind, row.Ref)
@@ -636,67 +647,23 @@ func s4CheckPublishedRows(t *testing.T, s driver.Store, path string) {
 	}
 }
 
-// Native head archives carry the mutable workflow provider image alongside
-// graph rows so active ownership and permanent completed-ID reservations
-// survive restore.
-func s4CheckWorkflowCheckpoint(t *testing.T, path string, cp driver.Checkpoint, f s4Fixture, target *s4Host) {
+// The fixture starts an ordinary workflow after the converter import. Its
+// checkpoint has no source origin to rebind, so every byte must survive.
+func s4CheckWorkflowCheckpoint(t *testing.T, cp driver.Checkpoint, f s4Fixture, target *s4Host) {
 	t.Helper()
-	if cp.Generation != f.CheckpointGeneration || s4SHA(cp.Payload) != f.CheckpointSHA || cp.Generation == 0 {
-		t.Fatal("wrong source checkpoint for inclusion check")
+	got := s4WorkflowCheckpoint(t, target.runtime.Store, f)
+	if got.Generation != cp.Generation || !bytes.Equal(got.Payload, cp.Payload) {
+		t.Fatalf("restored workflow generation=%d/%d payload_sha256=%s/%s", got.Generation, cp.Generation, s4SHA(got.Payload), f.CheckpointSHA)
 	}
-	archiveFile, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
+	var result struct{ Bead struct{ ID string } }
+	if err := json.Unmarshal(s4Call(t, target, "bead.get", s4Ref(f.ActiveID), ""), &result); err != nil || result.Bead.ID != f.ActiveID {
+		t.Fatalf("owner could not read restored active item %s: %v", f.ActiveID, err)
 	}
-	defer archiveFile.Close()
-	tr := tar.NewReader(archiveFile)
-	formatMembers := map[string]bool{"manifest.json": true, "config/sources.json": true, "records/native.ndjson": true, "versions.ndjson": true, "changesets.ndjson": true, dumpformat.NativeAllocatorMember: true, dumpformat.NativeWorkflowCheckpointMember: true}
-	var checkpointMember []byte
-	for {
-		header, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !formatMembers[header.Name] && !strings.HasPrefix(header.Name, "blobs/") {
-			t.Fatalf("new native archive member %q: recheck the checkpoint contract", header.Name)
-		}
-		data, err := io.ReadAll(tr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if header.Name == dumpformat.NativeWorkflowCheckpointMember {
-			checkpointMember = data
-		}
+	_, err := s4ClientAs(t, target.server.URL, target.project, "other-agent").Call(t.Context(), "bead.get", s4Ref(f.ActiveID), "")
+	var denied *wire.Error
+	if !errors.As(err, &denied) || denied.Data.Code != "forbidden" {
+		t.Fatalf("another agent got an unexpected result reading the active item: %v", err)
 	}
-	if len(checkpointMember) == 0 {
-		t.Fatal("native archive omitted the workflow checkpoint member")
-	}
-	encoded, err := dumpformat.DecodeNativeWorkflowCheckpoint(checkpointMember)
-	if err != nil || encoded.Generation != cp.Generation || !bytes.Equal(encoded.Payload, cp.Payload) {
-		t.Fatalf("native workflow checkpoint changed in transit: generation=%d/%d err=%v", encoded.Generation, cp.Generation, err)
-	}
-	got, err := target.runtime.Store.(driver.CheckpointStore).LoadCheckpoint(t.Context(), driver.SourcePlaneWorkflowNamespaceV1)
-	if err != nil || got.Generation != cp.Generation {
-		t.Fatalf("native head did not restore operational workflow generation: generation=%d/%d bytes=%d/%d %v", got.Generation, cp.Generation, len(got.Payload), len(cp.Payload), err)
-	}
-	var sourcePayload, restoredPayload map[string]any
-	if json.Unmarshal(cp.Payload, &sourcePayload) != nil || json.Unmarshal(got.Payload, &restoredPayload) != nil {
-		t.Fatal("workflow checkpoint payload is not JSON")
-	}
-	if origin, ok := sourcePayload["sourceOrigin"].(map[string]any); ok {
-		origin["incarnation"] = s4Meta(t, target.runtime.Store).Incarnation
-	}
-	if !reflect.DeepEqual(sourcePayload, restoredPayload) {
-		t.Fatalf("native head changed workflow state beyond target incarnation rebinding")
-	}
-	s4Absent(t, target, f.EndedID)
-	if !bytes.Contains(s4Call(t, target, "bead.get", s4Ref(f.ActiveID), ""), s4JSON(t, f.ActiveID)) {
-		t.Fatal("restored active workflow item is not available to its owner")
-	}
-	t.Logf("source/restored workflow generation=%d payload_sha256=%s; active item present and completed item reserved", cp.Generation, f.CheckpointSHA)
 }
 
 type s4ReleaseReceipt struct {
@@ -731,7 +698,7 @@ func TestUnmarkedScratchBoundedHeadRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := release.Artifacts["head"]
-	if release.Release != "e8bb8123228e2836f4d37d5aa4eb3f5bf90c0681" || len(release.TestHead) != 40 || len(release.TestBinary) != 64 || release.FixtureSHA != s4FileDigest(t, fixturePath) || release.SourceSHA != f.SeedSHA || release.Meta != f.Meta || head.Outcome != "archive" || head.Pages < 1 || head.NativeDigest != f.NativeDigest || release.Artifacts["full"].Outcome != "history_truncated" {
+	if release.Release != "e8bb8123228e2836f4d37d5aa4eb3f5bf90c0681" || len(release.TestHead) != 40 || len(release.TestBinary) != 64 || release.FixtureSHA != s4FileDigest(t, fixturePath) || release.SourceSHA != f.SeedSHA || release.Meta != f.Meta || head.Outcome != "archive" || head.Pages < 1 || release.Artifacts["full"].Outcome != "history_truncated" {
 		t.Fatal("deployed-source archive receipt does not bind the same fixture, history or source")
 	}
 	pub, key := s4Keys(t)
@@ -739,6 +706,26 @@ func TestUnmarkedScratchBoundedHeadRestore(t *testing.T) {
 	source := s4Native(t, "sqlite", seed, pub)
 	src := source.runtime.Store
 	cp := s4WorkflowCheckpoint(t, src, f)
+	if cp.Generation <= 1 || cp.Generation != f.CheckpointGeneration || s4SHA(cp.Payload) != f.CheckpointSHA {
+		t.Fatal("reopened source checkpoint differs from the sealed fixture")
+	}
+	checkpointMember, err := dumpformat.EncodeNativeWorkflowCheckpoint(cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := s4Manifest(t, s4ScratchFile(t, filepath.Join(dir, "head.tar")))
+	deployed := s4Manifest(t, s4ScratchFile(t, filepath.Join(filepath.Dir(releasePath), "head.tar")))
+	member := dumpformat.File{SHA256: s4SHA(checkpointMember), Size: int64(len(checkpointMember))}
+	if candidate.Files[dumpformat.NativeWorkflowCheckpointMember] != member {
+		t.Fatal("candidate archive does not bind the original workflow checkpoint and generation")
+	}
+	legacy := candidate
+	legacy.Files = maps.Clone(candidate.Files)
+	delete(legacy.Files, dumpformat.NativeWorkflowCheckpointMember)
+	legacy.NativeDigest = deployed.NativeDigest
+	if candidate.NativeDigest == deployed.NativeDigest || !reflect.DeepEqual(legacy, deployed) {
+		t.Fatal("deployed and candidate archive manifests differ outside the workflow checkpoint")
+	}
 	rows := s4Rows(t, src)
 	alloc := s4ReadAllocators(t, src)
 	if s4Meta(t, src) != f.Meta || s4SHA(s4JSON(t, rows)) != f.RowsSHA || s4SHA(s4JSON(t, alloc)) != f.AllocatorSHA || !slices.Equal(s4OwnerReady(t, source), f.Ready) {
@@ -748,15 +735,23 @@ func TestUnmarkedScratchBoundedHeadRestore(t *testing.T) {
 	if len(ordinary)+1 != len(f.Ready) || len(ordinary) < 3 {
 		t.Fatal("source did not expose exactly one active workflow item and ordinary ready work")
 	}
-	for _, producer := range []struct{ name, dir, sha, manifest string }{
-		{"candidate_to_candidate", dir, f.HeadSHA, f.ManifestSHA},
-		{"deployed_to_candidate", filepath.Dir(releasePath), head.SHA, head.ManifestSHA},
+	for _, producer := range []struct {
+		name, dir, sha, manifest, nativeDigest string
+		image                                  dumpformat.Manifest
+		hasCheckpoint                          bool
+		wantReady                              []string
+	}{
+		{"candidate_to_candidate", dir, f.HeadSHA, f.ManifestSHA, f.NativeDigest, candidate, true, f.Ready},
+		{"deployed_to_candidate", filepath.Dir(releasePath), head.SHA, head.ManifestSHA, head.NativeDigest, deployed, false, ordinary},
 	} {
 		t.Run(producer.name, func(t *testing.T) {
 			path := s4ScratchFile(t, filepath.Join(producer.dir, "head.tar"))
-			mf := s4Manifest(t, path)
-			if s4FileDigest(t, path) != producer.sha || producer.sha != f.HeadSHA || producer.manifest != f.ManifestSHA || s4SHA(s4JSON(t, mf)) != producer.manifest || s4FileDigest(t, filepath.Join(producer.dir, "head.manifest.json")) != producer.manifest || mf.NativeDigest != f.NativeDigest || mf.Scope != "plug-native-store" || mf.History != "head" || mf.NativeHead != f.Meta.Head.String() || mf.NativeStoreID != string(f.Meta.StoreID) || mf.NativeIncarnation != f.Meta.Incarnation {
-				t.Fatal("source-bound native head tar/manifest differ between producers")
+			mf := producer.image
+			if s4FileDigest(t, path) != producer.sha || s4SHA(s4JSON(t, mf)) != producer.manifest || s4FileDigest(t, filepath.Join(producer.dir, "head.manifest.json")) != producer.manifest || mf.NativeDigest != producer.nativeDigest {
+				t.Fatal("archive or manifest differs from its producer receipt")
+			}
+			if mf.Scope != "plug-native-store" || mf.History != "head" || mf.NativeHead != f.Meta.Head.String() || mf.NativeStoreID != string(f.Meta.StoreID) || mf.NativeIncarnation != f.Meta.Incarnation {
+				t.Fatal("archive differs from the sealed source head")
 			}
 			s4Evidence(t, src, path)
 			for _, kind := range []string{"sqlite", "postgres"} {
@@ -770,24 +765,34 @@ func TestUnmarkedScratchBoundedHeadRestore(t *testing.T) {
 					if err := s4Restore(t, target, key, path, "head"); err != nil {
 						t.Fatalf("restore untouched %s archive: %v", producer.name, err)
 					}
+					s4CheckRestorePresence(t, target, producer.manifest)
 					published := s4Meta(t, target.runtime.Store)
 					if published.StoreID != f.Meta.StoreID || published.HistoryFloor.String() != "1" || published.Head.String() != "1" || published.Incarnation == previous.Incarnation || published.Incarnation == f.Meta.Incarnation {
 						t.Fatal("wrong published revision or incarnation")
 					}
 					target.close(t)
 					reopened := s4Native(t, kind, dsn, pub)
-					s4CheckPublishedRows(t, reopened.runtime.Store, path)
+					s4CheckPublishedRows(t, reopened.runtime.Store, path, "", f.ActiveID, f.EndedID)
 					if s4Meta(t, reopened.runtime.Store) != published || !reflect.DeepEqual(alloc, s4ReadAllocators(t, reopened.runtime.Store)) {
 						t.Fatal("normalized graph, statuses, property values or allocator changed after reopen")
 					}
 					s4Evidence(t, reopened.runtime.Store, path)
 					s4CheckBlockingProperties(t, reopened)
-					t.Run("ArchiveIncludesOperationalWorkflowCheckpoint", func(t *testing.T) { s4CheckWorkflowCheckpoint(t, path, cp, f, reopened) })
-					got := s4OwnerReady(t, reopened)
-					if !slices.Equal(ordinary, got) {
-						t.Fatalf("restored ready ordering differs outside the single omitted operational item: %v vs %v", got, ordinary)
+					if producer.hasCheckpoint {
+						s4CheckWorkflowCheckpoint(t, cp, f, reopened)
+					} else {
+						got, err := reopened.runtime.Store.(driver.CheckpointStore).LoadCheckpoint(t.Context(), driver.SourcePlaneWorkflowNamespaceV1)
+						if err != nil || got.Generation != 0 || len(got.Payload) != 0 {
+							t.Fatalf("deployed archive restored an unexpected workflow checkpoint: generation=%d err=%v", got.Generation, err)
+						}
+						s4Absent(t, reopened, f.ActiveID)
 					}
-					t.Logf("ready source=%d/%s expected_ordinary=%d/%s target=%d/%s", len(f.Ready), s4OrderHash(t, f.Ready), len(ordinary), s4OrderHash(t, ordinary), len(got), s4OrderHash(t, got))
+					s4Absent(t, reopened, f.EndedID)
+					got := s4OwnerReady(t, reopened)
+					if !slices.Equal(producer.wantReady, got) {
+						t.Fatalf("restored ready ordering differs: got %v, want %v", got, producer.wantReady)
+					}
+					t.Logf("restored ready count=%d digest=%s", len(got), s4OrderHash(t, got))
 					s4Absent(t, reopened, f.Retired)
 					t.Run("RejectRetiredChildReuse", func(t *testing.T) { s4RejectRetiredChild(t, reopened, f) })
 					child := s4WriteOp(t, reopened, s4Child(f.Parent))

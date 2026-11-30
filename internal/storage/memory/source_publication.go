@@ -95,6 +95,16 @@ func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record,
 	// Validate and detach all arguments before replacing any staged component.
 	declaration.links = make([]sourceLink, len(links))
 	for i, link := range links {
+		// A streamed native restore keeps the complete record body in its
+		// disk-backed spool. The body is the source of truth for link
+		// properties, and retaining a second deep copy in the in-memory
+		// source overlay would make restore heap usage proportional to the
+		// archive size. Endpoint facts remain available for the publication
+		// topology while property indexes stay disabled for this image.
+		if t.nativeRecordSpool != nil {
+			link.Properties = nil
+			link.Indexes = nil
+		}
 		declaration.links[i] = ownedSourceLink(link)
 	}
 	return t.stageSourceRecord(key, record, &declaration)

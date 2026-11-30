@@ -137,11 +137,25 @@ func PropertyIndexKey(kind string, index ontology.EdgePropertyIndex, link driver
 }
 
 func Declare(record driver.Record, parent *model.Ref, links []driver.SourceLink, graph bool) (Declaration, error) {
+	return declare(record, parent, links, graph, false)
+}
+
+// DeclareRestoreTopology keeps the endpoint facts used by a spooled restore.
+// The complete properties stay in the spooled record body. A prepared empty
+// restore cannot publish or extend a property index.
+func DeclareRestoreTopology(record driver.Record, parent *model.Ref, links []driver.SourceLink, graph bool) (Declaration, error) {
+	return declare(record, parent, links, graph, true)
+}
+
+func declare(record driver.Record, parent *model.Ref, links []driver.SourceLink, graph, topologyOnly bool) (Declaration, error) {
 	if err := driver.ValidateGraphSourceRecord(record, parent, links); err != nil {
 		return Declaration{}, err
 	}
 	cloned := make([]driver.SourceLink, len(links))
 	for i, link := range links {
+		if topologyOnly {
+			link.Properties, link.Indexes = nil, nil
+		}
 		cloned[i] = link.Clone()
 	}
 	declaration := Declaration{Graph: graph, Links: cloned}

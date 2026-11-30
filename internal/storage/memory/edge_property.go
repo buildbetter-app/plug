@@ -49,6 +49,9 @@ func (t *transaction) StageEdgePropertySource(ctx context.Context, source driver
 	if err := t.check(ctx); err != nil {
 		return err
 	}
+	if t.nativeRecordSpool != nil {
+		return driver.ErrUnsupported
+	}
 	return t.propertyStage.StageSource(source)
 }
 

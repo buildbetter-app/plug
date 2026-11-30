@@ -457,6 +457,9 @@ internal/core/restore/BUILD.bazel
 internal/core/restore/allocation_history.go
 internal/core/restore/allocation_history_test.go
 internal/core/restore/archive.go
+internal/core/restore/archive_spool_other.go
+internal/core/restore/archive_spool_test.go
+internal/core/restore/archive_spool_windows.go
 internal/core/restore/b17_connected_query_test.go
 internal/core/restore/b17_data_test.go
 internal/core/restore/external_target_test.go

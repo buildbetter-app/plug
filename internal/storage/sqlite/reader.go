@@ -919,6 +919,45 @@ func (r *reader) VisitRetainedVersionRefs(ctx context.Context, visit func(model.
 	return rows.Err()
 }
 
+func (r *reader) VisitNativeVersions(ctx context.Context, ref driver.Ref, latest bool, maxBytes int, visit func(driver.Version) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	id, err := recordKey(ref)
+	if err != nil {
+		return err
+	}
+	query := `SELECT length(data), CASE WHEN length(data)<=? THEN data END FROM versions WHERE key=? AND rev<=? ORDER BY rev`
+	if latest {
+		query += " DESC LIMIT 1"
+	}
+	rows, err := r.tx.QueryContext(ctx, query, maxBytes, id, revKey(r.at))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for index := uint64(0); rows.Next(); index++ {
+		var size uint64
+		var raw []byte
+		var version driver.Version
+		if err := rows.Scan(&size, &raw); err != nil {
+			return err
+		}
+		if size > uint64(maxBytes) {
+			return reverseMetadataLimit("storage_row_bytes", size, uint64(maxBytes), "versions.ndjson", "$", index)
+		}
+		if err := json.Unmarshal(raw, &version); err != nil {
+			return err
+		}
+		if err := visit(version); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 func (r *reader) Versions(ctx context.Context, ref driver.Ref, req driver.PageReq) (driver.Page[driver.Version], error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1021,6 +1060,7 @@ func (r *reader) Changesets(ctx context.Context, after *driver.Cursor, limit int
 func scopeKey(principal, agent, method, key string) string {
 	return string(driver.ReceiptScopeKey(principal, agent, method, key))
 }
+
 func (r *reader) IdempotencyByKey(ctx context.Context, principal, agent, method, key string) (*driver.IdempotencyRecord, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

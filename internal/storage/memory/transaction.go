@@ -41,6 +41,7 @@ type transaction struct {
 	derived                             map[string]driver.LockState
 	selectionAnnotated                  bool
 	blobs                               map[driver.Hash][]byte
+	nativeRestoreBlobs                  driver.NativeRestoreBlobSource
 	bumps                               map[string]driver.LockKey
 	allocators                          map[string]driver.OfflineAllocator
 	parentCounters                      map[string]driver.ParentCounter
@@ -144,6 +145,7 @@ func (t *transaction) finish() {
 	t.nativeRecordSpool = nil
 	t.derived = nil
 	t.blobs = nil
+	t.nativeRestoreBlobs = nil
 	t.bumps = nil
 	t.allocators = nil
 	t.parentCounters = nil
@@ -672,6 +674,9 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 		if _, exists := next.blobs[hash]; !exists {
 			next.blobs[hash] = blob{bytes: bytes.Clone(value), revision: head + 1}
 		}
+	}
+	if err := t.publishNativeRestoreBlobs(ctx, next, head+1); err != nil {
+		return model.Changeset{}, err
 	}
 	next.meta.Head = revision
 	if t.restore != nil {

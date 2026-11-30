@@ -68,7 +68,11 @@ func (t *transaction) putTypedSource(ctx context.Context, record driver.Record, 
 	if err := t.check(ctx); err != nil {
 		return err
 	}
-	declaration, err := sourceindex.Declare(record, parent, links, graph)
+	declare := sourceindex.Declare
+	if t.nativeRecordSpool != nil {
+		declare = sourceindex.DeclareRestoreTopology
+	}
+	declaration, err := declare(record, parent, links, graph)
 	if err != nil {
 		return err
 	}
@@ -215,6 +219,9 @@ func (t *transaction) StageEdgePropertySource(ctx context.Context, source driver
 	defer t.mu.Unlock()
 	if err := t.check(ctx); err != nil {
 		return err
+	}
+	if t.nativeRecordSpool != nil {
+		return driver.ErrUnsupported
 	}
 	return t.propertyStage.StageSource(source)
 }

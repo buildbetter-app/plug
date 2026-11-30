@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"reflect"
 	"sort"
 	"strings"
@@ -191,6 +193,21 @@ func (r *reader) Blob(ctx context.Context, hash driver.Hash) ([]byte, error) {
 	}
 	return bytes.Clone(b.bytes), nil
 }
+
+func (r *reader) OpenBlob(ctx context.Context, hash driver.Hash) (io.ReadCloser, int64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if err := r.check(ctx); err != nil {
+		return nil, 0, err
+	}
+	b, ok := r.state.blobs[hash]
+	if !ok || b.revision > r.at {
+		return nil, 0, driver.ErrNotFound
+	}
+	return io.NopCloser(bytes.NewReader(b.bytes)), int64(len(b.bytes)), nil
+}
+
+var _ driver.BlobStreamReader = (*reader)(nil)
 
 func copyLock(value driver.LockState) driver.LockState {
 	if value.Key.Ref != nil {
@@ -383,6 +400,87 @@ func matches(record driver.Record, filter map[string]any) (bool, error) {
 	return true, nil
 }
 
+func (r *reader) VisitNativeHeadRecords(ctx context.Context, maxBytes int, visit func(driver.Record) error) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(r.state.kinds))
+	for key := range r.state.kinds {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var index uint64
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		record, exists, err := r.recordAt(key)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if len(record.Body) > maxBytes {
+			err := &driver.ReverseJSONLimitError{Resource: "storage_row_bytes", Measured: uint64(len(record.Body)), Limit: uint64(maxBytes)}
+			return driver.LocateReverseJSONLimit(err, "records/native.ndjson", "$", index)
+		}
+		if err := visit(copyRecord(record)); err != nil {
+			return err
+		}
+		index++
+	}
+	return nil
+}
+
+func (r *reader) VisitNativeVersions(ctx context.Context, ref driver.Ref, latest bool, maxBytes int, visit func(driver.Version) error) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	key, err := recordKey(ref)
+	if err != nil {
+		return err
+	}
+	versions := r.state.versions[key]
+	end := sort.Search(len(versions), func(i int) bool { at, _ := versions[i].Revision.Uint64(); return at > r.at })
+	start := 0
+	if latest && end != 0 {
+		start = end - 1
+	}
+	for index, version := range versions[start:end] {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Account for the base64 fields without allocating their encodings.
+		// Preserve nil versus empty because those marshal as null and "".
+		header := version
+		header.Body, header.Patch = header.Body[:0], header.Patch[:0]
+		raw, err := json.Marshal(header)
+		if err != nil {
+			return err
+		}
+		size := len(raw) + base64.StdEncoding.EncodedLen(len(version.Body)) + base64.StdEncoding.EncodedLen(len(version.Patch))
+		if size > maxBytes {
+			err := &driver.ReverseJSONLimitError{Resource: "storage_row_bytes", Measured: uint64(size), Limit: uint64(maxBytes)}
+			return driver.LocateReverseJSONLimit(err, "versions.ndjson", "$", uint64(index))
+		}
+		version.Body = bytes.Clone(version.Body)
+		version.Patch = bytes.Clone(version.Patch)
+		version.Principal, err = cloneJSON(version.Principal)
+		if err != nil {
+			return err
+		}
+		if err := visit(version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *reader) Versions(ctx context.Context, ref driver.Ref, req driver.PageReq) (driver.Page[driver.Version], error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -473,11 +571,12 @@ func (r *reader) Changesets(ctx context.Context, after *driver.Cursor, limit int
 		return nil, fmt.Errorf("memory: changeset cursor is beyond snapshot")
 	}
 	result := make([]model.Changeset, 0)
-	for _, entry := range r.state.log {
+	start := sort.Search(len(r.state.log), func(i int) bool {
+		value, _ := r.state.log[i].Revision.Uint64()
+		return value > revision
+	})
+	for _, entry := range r.state.log[start:] {
 		value, _ := entry.Revision.Uint64()
-		if value <= revision {
-			continue
-		}
 		if value > r.at {
 			break
 		}
@@ -506,6 +605,32 @@ func (r *reader) IdempotencyByKey(ctx context.Context, principal, agent, method,
 
 func (r *reader) ReadSourceRecoveryReceipt(ctx context.Context, principal, agent, method, key string) (*driver.IdempotencyRecord, error) {
 	return r.readReceipt(ctx, principal, agent, method, key, driver.RetainSourceImportReceipt(ctx, method))
+}
+
+func (r *reader) NativeImportReceiptTime(ctx context.Context, principal, agent, key, requestHash string) (time.Time, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if err := r.check(ctx); err != nil {
+		return time.Time{}, err
+	}
+	entry, ok := r.state.replays[normalizedScope(principal, agent, "offline.restore.import", key)]
+	if !ok {
+		return time.Time{}, nil
+	}
+	receipt := entry.value
+	revision, err := receipt.Commit.Revision.Uint64()
+	if err != nil || revision == 0 {
+		return time.Time{}, driver.ErrConflict
+	}
+	if revision > r.at {
+		return time.Time{}, nil
+	}
+	change := receipt.Changeset
+	if receipt.RequestHash != requestHash || receipt.ResponsePending || change.Kind != model.ChangesetRestore ||
+		change.IdempotencyKey != key || change.Incarnation != r.incarnation || change.Revision != receipt.Commit.Revision || change.Time.IsZero() {
+		return time.Time{}, driver.ErrConflict
+	}
+	return change.Time, nil
 }
 
 func (r *reader) readReceipt(ctx context.Context, principal, agent, method, key string, retainExpired bool) (*driver.IdempotencyRecord, error) {

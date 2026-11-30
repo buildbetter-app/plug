@@ -2,9 +2,7 @@ package sqlite
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"io"
 
@@ -98,10 +96,20 @@ var _ driver.RestoreImportTx = (*transaction)(nil)
 func (t *transaction) StageNativeRestoreBlobs(ctx context.Context, source driver.NativeRestoreBlobSource) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.stageRestoreBlobs(ctx, source, t.nativeRestore != nil || t.stream != nil)
+}
+
+func (t *transaction) StageOfflineHistoryBlobs(ctx context.Context, source driver.NativeRestoreBlobSource) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stageRestoreBlobs(ctx, source, t.stream != nil)
+}
+
+func (t *transaction) stageRestoreBlobs(ctx context.Context, source driver.NativeRestoreBlobSource, prepared bool) error {
 	if err := t.check(ctx); err != nil {
 		return err
 	}
-	if (t.nativeRestore == nil && t.stream == nil) || t.nativeRestoreBlobs != nil || source == nil {
+	if !prepared || t.nativeRestoreBlobs != nil || source == nil {
 		return fmt.Errorf("sqlite: native restore blob source is not admissible")
 	}
 	t.nativeRestoreBlobs = source
@@ -132,26 +140,12 @@ func publishNativeRestoreBlobs(ctx context.Context, c *sql.Conn, revision string
 		if _, err := c.ExecContext(ctx, `INSERT INTO blobs(hash,rev,data,stream_size) VALUES(?,?,X'',?)`, string(hash), revision, size); err != nil {
 			return err
 		}
-		digest := sha256.New()
-		for remaining, ordinal := size, 0; remaining > 0; ordinal++ {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			chunk := buffer[:min(int64(len(buffer)), remaining)]
-			if _, err := io.ReadFull(r, chunk); err != nil {
-				return err
-			}
-			_, _ = digest.Write(chunk)
-			if _, err := c.ExecContext(ctx, `INSERT INTO blob_chunks(hash,ordinal,data) VALUES(?,?,?)`, string(hash), ordinal, chunk); err != nil {
-				return err
-			}
-			remaining -= int64(len(chunk))
-		}
-		if n, err := r.Read(buffer[:1]); n != 0 || err != io.EOF || hex.EncodeToString(digest.Sum(nil)) != string(hash) {
-			return fmt.Errorf("native restore blob does not match validated input")
-		}
-		return nil
+		return driver.CopyNativeRestoreBlob(ctx, hash, size, r, buffer, func(offset int64, part []byte) error {
+			_, err := c.ExecContext(ctx, `INSERT INTO blob_chunks(hash,ordinal,data) VALUES(?,?,?)`, string(hash), offset/blobChunkBytes, part)
+			return err
+		})
 	})
 }
 
 var _ driver.NativeRestoreBlobTx = (*transaction)(nil)
+var _ driver.OfflineHistoryBlobTx = (*transaction)(nil)

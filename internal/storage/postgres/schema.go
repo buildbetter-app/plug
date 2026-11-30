@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS plug_postgres.states (
 CREATE TABLE IF NOT EXISTS plug_postgres.blobs (
  hash text PRIMARY KEY, revision numeric(20,0) NOT NULL, value bytea NOT NULL
 );
+-- Keep large native restore values in independently readable chunks. A
+-- streamed value has no legacy row; older readers therefore fail closed.
+CREATE TABLE IF NOT EXISTS plug_postgres.stream_blobs (
+ hash text PRIMARY KEY, revision numeric(20,0) NOT NULL, size bigint NOT NULL CHECK (size >= 0)
+);
+CREATE TABLE IF NOT EXISTS plug_postgres.blob_chunks (
+ hash text NOT NULL REFERENCES plug_postgres.stream_blobs(hash) ON DELETE CASCADE,
+ ordinal integer NOT NULL CHECK (ordinal >= 0), value bytea NOT NULL,
+ PRIMARY KEY (hash, ordinal)
+);
 CREATE TABLE IF NOT EXISTS plug_postgres.changesets (
  revision numeric(20,0) PRIMARY KEY, value bytea NOT NULL
 );

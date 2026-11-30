@@ -28,6 +28,11 @@ func TestSourceCoverageNativeOntologyFirst(t *testing.T) {
 	sourceactivation.NativeOntologyFirst(t, s, testLease(t, s))
 }
 
+func TestNativeEvidenceBlobs(t *testing.T) {
+	s := openTest(t, freshDSN(t))
+	sourceactivation.NativeEvidenceBlobs(t, s, testLease(t, s))
+}
+
 func TestSourceCoverageIndependentStartupUpgrade(t *testing.T) {
 	s := openTest(t, freshDSN(t))
 	lease := testLease(t, s)

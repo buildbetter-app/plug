@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
@@ -31,10 +32,13 @@ import (
 )
 
 const (
-	defaultPageSize = 1 << 20
-	maxPageSize     = 64 << 20
-	maxDumpBytes    = dumpformat.MaxArchiveBytes
-	maxRestorePages = 4096
+	defaultPageSize      = 1 << 20
+	maxPageSize          = 64 << 20
+	maxDumpBytes         = dumpformat.MaxArchiveBytes
+	maxRestorePages      = 4096
+	archiveSessionLimit  = 8
+	archiveSessionTTL    = 15 * time.Minute
+	archiveSweepInterval = time.Minute
 )
 
 // Presence is deliberately transport-neutral. Authentication and the full
@@ -197,36 +201,34 @@ func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSo
 	}
 
 	var records []nativeRecord
-	var cursor *driver.Cursor
-	for {
-		page, e := reader.Query(ctx, driver.Query{Limit: 1, Cursor: cursor})
-		if e != nil {
-			return nil, dumpformat.Manifest{}, e
+	err := visitNativeHead(ctx, reader, maxDumpBytes*4/3+(1<<20), func(record driver.Record) error {
+		if !json.Valid(record.Body) {
+			return fmt.Errorf("record %v has invalid JSON body", record.Ref)
 		}
-		for _, record := range page.Items {
-			if !json.Valid(record.Body) {
-				return nil, dumpformat.Manifest{}, fmt.Errorf("record %v has invalid JSON body", record.Ref)
-			}
-			// Omitted and explicit zero branches name the same ID. Emit one
-			// spelling whether the driver serves current or replayed content.
-			ref := record.Ref
-			if ref.IsID() && ref.Branch.IsZero() {
-				ref.Branch = model.Natural64(0)
-			}
-			if err := admit(int64(len(record.Body))); err != nil {
-				return nil, dumpformat.Manifest{}, err
-			}
-			records = append(records, nativeRecord{Ref: ref, Kind: record.Kind, Revision: record.Revision, Body: record.Body})
+		ref := record.Ref
+		if ref.IsID() && ref.Branch.IsZero() {
+			ref.Branch = model.Natural64(0)
 		}
-		if page.NextCursor == nil {
-			break
+		if err := admit(int64(len(record.Body))); err != nil {
+			return err
 		}
-		cursor = page.NextCursor
+		records = append(records, nativeRecord{Ref: ref, Kind: record.Kind, Revision: record.Revision, Body: record.Body})
+		return nil
+	})
+	if err != nil {
+		var limit *driver.ReverseJSONLimitError
+		if errors.As(err, &limit) && limit.Resource == "storage_row_bytes" {
+			err = &ArchiveTooLargeError{ArchiveBytes: int64(limit.Measured), LimitBytes: maxDumpBytes}
+		}
+		return nil, dumpformat.Manifest{}, err
 	}
 	sort.Slice(records, func(i, j int) bool { return nativeRecordKey(records[i]) < nativeRecordKey(records[j]) })
-	historyBinding := nativeReverseHistoryBinding(ctx, reader, records)
+	historyBinding, importTime, err := nativeDumpImportEvidence(ctx, reader, records, source.workflowCheckpoint != nil)
+	if err != nil {
+		return nil, dumpformat.Manifest{}, err
+	}
 	for i := range records {
-		bindNativeDumpRecord(&records[i], meta, historyBinding)
+		bindNativeDumpRecord(&records[i], meta, historyBinding, importTime)
 	}
 
 	// A converter restore retains its source envelope and referenced members as
@@ -235,7 +237,7 @@ func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSo
 	// Missing blobs are deliberately omitted for compatibility with older
 	// native-only backups. Their restore remains valid, and reverse retains its
 	// typed invalid_source_evidence refusal instead of inventing provenance.
-	reverseBlobs, err := nativeReverseEvidenceBlobs(ctx, reader, records, admit)
+	reverseBlobs, err := nativeReverseEvidenceBlobs(ctx, reader, records, importTime != "", admit)
 	if err != nil {
 		return nil, dumpformat.Manifest{}, err
 	}
@@ -345,7 +347,7 @@ func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSo
 	return data, manifest, nil
 }
 
-func bindNativeDumpRecord(record *nativeRecord, meta driver.Meta, historyBinding *dumpformat.HistoryBindingEvidence) {
+func bindNativeDumpRecord(record *nativeRecord, meta driver.Meta, historyBinding *dumpformat.HistoryBindingEvidence, importTime string) {
 	if historyBinding != nil && record.Ref.ID == "restore/archive" {
 		var evidence nativeReverseEvidence
 		if json.Unmarshal(record.Body, &evidence) == nil && hasConverterReverseEvidence(evidence) {
@@ -366,6 +368,9 @@ func bindNativeDumpRecord(record *nativeRecord, meta driver.Meta, historyBinding
 		return
 	}
 	binding.Incarnation = string(meta.Incarnation)
+	if importTime != "" {
+		binding.NativeImportTime = importTime
+	}
 	for i := range binding.Providers {
 		binding.Providers[i].Origin.Incarnation = string(meta.Incarnation)
 	}
@@ -481,6 +486,8 @@ func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Me
 		changesCursor = &driver.Cursor{Incarnation: meta.Incarnation, Revision: meta.HistoryFloor, Method: "changesets"}
 	}
 	for {
+		// The cursor seeks directly by revision. Admit one changeset before
+		// fetching the next, since each entry may describe a large batch.
 		entries, e := reader.Changesets(ctx, changesCursor, 1)
 		if e != nil {
 			return nil, nil, e
@@ -519,6 +526,23 @@ func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Me
 	}
 	sort.Strings(refKeys)
 	for _, key := range refKeys {
+		appendVersion := func(version driver.Version) error {
+			if err := admit(int64(len(version.Body) + len(version.Patch))); err != nil {
+				return err
+			}
+			versions = append(versions, version)
+			return nil
+		}
+		if scanner, ok := reader.(driver.NativeVersionScanner); ok {
+			if err := scanner.VisitNativeVersions(ctx, refs[key], latestOnly, maxDumpBytes, appendVersion); err != nil {
+				var limit *driver.ReverseJSONLimitError
+				if errors.As(err, &limit) && limit.Resource == "storage_row_bytes" {
+					return nil, nil, &ArchiveTooLargeError{ArchiveBytes: int64(limit.Measured), LimitBytes: maxDumpBytes}
+				}
+				return nil, nil, err
+			}
+			continue
+		}
 		var versionCursor *driver.Cursor
 		var latest *driver.Version
 		for {
@@ -531,10 +555,9 @@ func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Me
 					latest = &version
 					continue
 				}
-				if err := admit(int64(len(version.Body) + len(version.Patch))); err != nil {
+				if err := appendVersion(version); err != nil {
 					return nil, nil, err
 				}
-				versions = append(versions, version)
 			}
 			if page.NextCursor == nil {
 				break
@@ -542,10 +565,9 @@ func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Me
 			versionCursor = page.NextCursor
 		}
 		if latest != nil {
-			if err := admit(int64(len(latest.Body) + len(latest.Patch))); err != nil {
+			if err := appendVersion(*latest); err != nil {
 				return nil, nil, err
 			}
-			versions = append(versions, *latest)
 		}
 	}
 	return versions, changesets, nil
@@ -568,8 +590,11 @@ func latestNativeVersions(versions []driver.Version) ([]driver.Version, error) {
 	return versions, nil
 }
 
-func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, records []nativeRecord, admit func(int64) error) (map[string][]byte, error) {
-	digests, joined := nativeReverseEvidenceDigests(records)
+func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, records []nativeRecord, sourceSnapshot bool, admit func(int64) error) (map[string][]byte, error) {
+	digests, joined := nativeReverseEvidenceDigests(records, sourceSnapshot)
+	if sourceSnapshot && len(digests) == 0 {
+		return nil, fmt.Errorf("native source snapshot lacks its original archive evidence")
+	}
 	paths := make([]string, 0, len(digests))
 	for digest := range digests {
 		paths = append(paths, digest)
@@ -583,7 +608,7 @@ func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, recor
 		for _, digest := range paths {
 			r, size, err := streams.OpenBlob(ctx, driver.Hash(digest))
 			if err != nil {
-				if joined {
+				if sourceSnapshot || joined {
 					return nil, err
 				}
 				continue
@@ -604,8 +629,8 @@ func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, recor
 	for _, digest := range paths {
 		data, err := reader.Blob(ctx, driver.Hash(digest))
 		if err != nil || memberDigest(data) != digest {
-			if joined {
-				return nil, fmt.Errorf("joined reverse evidence blob %s is unavailable or changed", digest)
+			if sourceSnapshot || joined {
+				return nil, fmt.Errorf("source evidence blob %s is unavailable or changed", digest)
 			}
 			continue
 		}
@@ -619,7 +644,7 @@ func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, recor
 	return result, nil
 }
 
-func nativeReverseEvidenceDigests(records []nativeRecord) (map[string]bool, bool) {
+func nativeReverseEvidenceDigests(records []nativeRecord, sourceSnapshot bool) (map[string]bool, bool) {
 	digests := map[string]bool{}
 	joined := false
 	for _, record := range records {
@@ -630,7 +655,7 @@ func nativeReverseEvidenceDigests(records []nativeRecord) (map[string]bool, bool
 		if json.Unmarshal(record.Body, &evidence) != nil {
 			continue
 		}
-		if !hasConverterReverseEvidence(evidence) {
+		if !sourceSnapshot && !hasConverterReverseEvidence(evidence) {
 			continue
 		}
 		if len(evidence.NativeCaptureFiles) != 0 && strings.HasPrefix(evidence.SourceStore, "merge-") {
@@ -673,32 +698,72 @@ func hasConverterReverseEvidence(evidence nativeReverseEvidence) bool {
 	return false
 }
 
-func nativeReverseHistoryBinding(ctx context.Context, reader driver.Reader, records []nativeRecord) *dumpformat.HistoryBindingEvidence {
+func nativeDumpImportEvidence(ctx context.Context, reader driver.Reader, records []nativeRecord, checkpointPresent bool) (*dumpformat.HistoryBindingEvidence, string, error) {
+	var importBody, commitBody []byte
+	for _, row := range records {
+		switch row.Ref.ID {
+		case reverseImportBindingID:
+			importBody = row.Body
+		case driver.SourcePlaneCommitRecordID:
+			commitBody = row.Body
+		}
+	}
 	var binding struct {
 		Profile     driver.RestoreImportProfile `json:"profile"`
 		RequestHash string                      `json:"request_hash"`
 	}
-	for _, record := range records {
-		if record.Ref.ID == "instance_config/restore-import/binding" {
-			if json.Unmarshal(record.Body, &binding) != nil || binding.Profile.HistoryDigest == "" {
-				return nil
-			}
-			request, err := binding.Profile.RequestHash()
-			if err != nil || request != binding.RequestHash {
-				return nil
-			}
-			principal, err := driver.PrincipalKey(binding.Profile.Admission.Actor)
-			if err != nil {
-				return nil
-			}
-			receipt, err := driver.ReadNativeReverseReceipt(ctx, reader, principal, binding.Profile.AgentLabel(), binding.Profile.Method, binding.Profile.IdempotencyKey, nil)
-			if err != nil || receipt == nil || receipt.RequestHash != request || receipt.ResponsePending || receipt.Changeset.Kind != model.ChangesetRestore || receipt.Changeset.Revision != receipt.Commit.Revision {
-				return nil
-			}
-			return &dumpformat.HistoryBindingEvidence{RequestHash: request, Revision: string(receipt.Commit.Revision), Incarnation: receipt.Changeset.Incarnation}
-		}
+	if importBody == nil || json.Unmarshal(importBody, &binding) != nil {
+		return nil, "", nil
 	}
-	return nil
+	p := binding.Profile
+	snapshot := checkpointPresent && p.SourcePlanes != nil && p.HistoryMode == driver.RestoreHistoryModeSnapshot
+	if p.HistoryDigest == "" && !snapshot {
+		return nil, "", nil
+	}
+	request, err := p.RequestHash()
+	if err != nil || request != binding.RequestHash {
+		if snapshot {
+			return nil, "", fmt.Errorf("invalid snapshot import request binding")
+		}
+		return nil, "", nil
+	}
+	principal, err := driver.PrincipalKey(p.Admission.Actor)
+	if err != nil {
+		return nil, "", err
+	}
+	if snapshot {
+		importTime, err := snapshotImportTime(ctx, reader, p, principal, request, commitBody)
+		return nil, importTime, err
+	}
+	receipt, err := driver.ReadNativeReverseReceipt(ctx, reader, principal, p.AgentLabel(), p.Method, p.IdempotencyKey, nil)
+	if err != nil || receipt == nil || receipt.RequestHash != request || receipt.ResponsePending || receipt.Changeset.Kind != model.ChangesetRestore || receipt.Changeset.Revision != receipt.Commit.Revision {
+		return nil, "", nil
+	}
+	return &dumpformat.HistoryBindingEvidence{RequestHash: request, Revision: string(receipt.Commit.Revision), Incarnation: receipt.Changeset.Incarnation}, "", nil
+}
+
+func snapshotImportTime(ctx context.Context, reader driver.Reader, profile driver.RestoreImportProfile, principal, request string, commitBody []byte) (string, error) {
+	var commit driver.SourcePlaneCommitBindingV1
+	if json.Unmarshal(commitBody, &commit) != nil || commit.RequestHash != request || commit.StoreID != profile.SourceStoreID || commit.Incarnation != reader.Snapshot().Incarnation {
+		return "", fmt.Errorf("source snapshot import binding differs from the pinned store")
+	}
+	source, ok := reader.(driver.NativeImportReceiptReader)
+	if !ok {
+		return "", fmt.Errorf("%w: source import receipt metadata", driver.ErrUnsupported)
+	}
+	when, err := source.NativeImportReceiptTime(ctx, principal, profile.AgentLabel(), profile.IdempotencyKey, request)
+	if err != nil {
+		return "", err
+	}
+	if !when.IsZero() {
+		return when.UTC().Format(time.RFC3339Nano), nil
+	}
+	// A native-restored store keeps this provenance in its protected marker
+	// after the original actor-scoped import replay is gone.
+	if _, err := commit.NativeSnapshotImportTime(); err != nil {
+		return "", err
+	}
+	return commit.NativeImportTime, nil
 }
 
 func isDigest(value string) bool {
@@ -768,6 +833,7 @@ type restoreSession struct {
 	warnings          []model.Warning
 	incarnation       string
 	interruptedCommit error
+	expires           time.Time
 }
 
 // Manager is safe for concurrent RPC calls. A restore session is in-memory
@@ -781,6 +847,13 @@ type Manager struct {
 	dumps      map[string]dumpSnapshot
 	restores   map[string]*restoreSession
 	importHook ImportHook
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	requests   sync.WaitGroup
+	sweepMu    sync.Mutex
+	sweepTimer *time.Timer
 }
 
 type dumpSnapshot struct {
@@ -790,6 +863,7 @@ type dumpSnapshot struct {
 	history  string
 	pageSize int
 	digest   string
+	expires  time.Time
 }
 
 func NewManager(store driver.Store, lease driver.ActiveLease, verifier ...PresenceVerifier) *Manager {
@@ -797,7 +871,136 @@ func NewManager(store driver.Store, lease driver.ActiveLease, verifier ...Presen
 	if len(verifier) != 0 {
 		presenceVerifier = verifier[0]
 	}
-	return &Manager{store: store, lease: lease, verifier: presenceVerifier, dumps: map[string]dumpSnapshot{}, restores: map[string]*restoreSession{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{store: store, lease: lease, verifier: presenceVerifier, dumps: map[string]dumpSnapshot{}, restores: map[string]*restoreSession{}, ctx: ctx, cancel: cancel}
+}
+
+// Close cancels active archive work and releases all pinned spool files.
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.closeOnce.Do(func() {
+		m.mu.Lock()
+		m.closed.Store(true)
+		m.mu.Unlock()
+		m.cancel()
+		// Stop admission before waiting. Requests that already hold a reader,
+		// verifier or publication transaction release it before the store closes.
+		m.requests.Wait()
+		m.dumpMu.Lock()
+		defer m.dumpMu.Unlock()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, snapshot := range m.dumps {
+			closeArchiveFile(snapshot.file)
+		}
+		for _, session := range m.restores {
+			closeNativeRestoreSpool(session)
+		}
+		clear(m.dumps)
+		clear(m.restores)
+		m.sweepMu.Lock()
+		if m.sweepTimer != nil {
+			m.sweepTimer.Stop()
+			m.sweepTimer = nil
+		}
+		m.sweepMu.Unlock()
+	})
+}
+
+func openArchiveSpool(pattern string) (*os.File, error) {
+	return createArchiveSpool(os.TempDir(), pattern)
+}
+
+func closeArchiveFile(file *os.File) {
+	if file != nil {
+		_ = file.Close()
+	}
+}
+
+func (m *Manager) requestContext(ctx context.Context) (context.Context, func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed.Load() {
+		return nil, nil, driver.ErrTxClosed
+	}
+	m.requests.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(m.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		m.requests.Done()
+	}, nil
+}
+
+func (m *Manager) scheduleArchiveSweep() {
+	m.sweepMu.Lock()
+	defer m.sweepMu.Unlock()
+	if m.sweepTimer == nil && !m.closed.Load() {
+		m.sweepTimer = time.AfterFunc(archiveSweepInterval, m.sweepArchives)
+	}
+}
+
+func (m *Manager) sweepArchives() {
+	m.dumpMu.Lock()
+	defer m.dumpMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	m.expireDumps(now)
+	m.expireRestores(now)
+	m.sweepMu.Lock()
+	m.sweepTimer = nil
+	m.sweepMu.Unlock()
+	if len(m.dumps)+len(m.restores) != 0 {
+		m.scheduleArchiveSweep()
+	}
+}
+
+func (m *Manager) expireDumps(now time.Time) {
+	for id, snapshot := range m.dumps {
+		if !now.Before(snapshot.expires) {
+			closeArchiveFile(snapshot.file)
+			delete(m.dumps, id)
+		}
+	}
+}
+
+func (m *Manager) expireRestores(now time.Time) {
+	for id, session := range m.restores {
+		if session.state != "validating" && session.state != "applying" && !now.Before(session.expires) {
+			closeNativeRestoreSpool(session)
+			delete(m.restores, id)
+		}
+	}
+}
+
+// Under pressure, discard the oldest settled receipt. Active uploads and
+// indeterminate results keep their slots until they finish or expire.
+func (m *Manager) admitRestore() error {
+	if len(m.restores) < archiveSessionLimit {
+		return nil
+	}
+	var oldest *restoreSession
+	for _, session := range m.restores {
+		if (session.state != "complete" && session.state != "failed") || session.interruptedCommit != nil {
+			continue
+		}
+		if oldest == nil || session.expires.Before(oldest.expires) {
+			oldest = session
+		}
+	}
+	if oldest == nil {
+		return archiveSessionsBusy()
+	}
+	delete(m.restores, oldest.id)
+	return nil
+}
+
+func archiveSessionsBusy() error {
+	return &model.Error{Data: model.ErrorData{Code: "busy", Retryable: true, Hint: "archive session limit reached"}}
 }
 
 // SetImportHook installs the trusted composition bridge for converter
@@ -872,17 +1075,29 @@ func (m *Manager) DumpPage(ctx context.Context, history, cursor string, pageSize
 	if err := ctx.Err(); err != nil {
 		return DumpPage{}, err
 	}
+	ctx, release, err := m.requestContext(ctx)
+	if err != nil {
+		return DumpPage{}, err
+	}
+	defer release()
 	if err := m.requireLease(); err != nil {
 		return DumpPage{}, err
 	}
 	m.dumpMu.Lock()
 	defer m.dumpMu.Unlock()
+	if m.closed.Load() {
+		return DumpPage{}, driver.ErrTxClosed
+	}
+	m.expireDumps(time.Now())
 	dumpID, page, err := parseDumpCursor(cursor)
 	if err != nil {
 		return DumpPage{}, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 	}
 	snapshot, found := m.dumps[dumpID]
 	if dumpID == "" {
+		if len(m.dumps) >= archiveSessionLimit {
+			return DumpPage{}, archiveSessionsBusy()
+		}
 		snapshot, err = m.captureDumpSnapshot(ctx, history, pageSize)
 		if err != nil {
 			var oversized *ArchiveTooLargeError
@@ -892,14 +1107,10 @@ func (m *Manager) DumpPage(ctx context.Context, history, cursor string, pageSize
 			return DumpPage{}, err
 		}
 		if err := m.verifyPresence(ctx, "admin.dump", snapshot.digest, presence); err != nil {
-			if snapshot.file != nil {
-				_ = snapshot.file.Close()
-				_ = os.Remove(snapshot.file.Name())
-			}
+			closeArchiveFile(snapshot.file)
 			return DumpPage{}, err
 		}
 		dumpID = newID("dump")
-		m.dumps[dumpID] = snapshot
 		page = 0
 	} else if !found {
 		return DumpPage{}, &model.Error{Data: model.ErrorData{Code: "not_found", Hint: "dump snapshot not found"}}
@@ -925,7 +1136,12 @@ func (m *Manager) DumpPage(ctx context.Context, history, cursor string, pageSize
 	chunk := make([]byte, int(end-start))
 	if snapshot.file == nil {
 		copy(chunk, snapshot.data[start:end])
-	} else if _, err := snapshot.file.ReadAt(chunk, int64(start)); err != nil && !(errors.Is(err, io.EOF) && int64(start)+int64(len(chunk)) == size) {
+	} else if n, err := snapshot.file.ReadAt(chunk, int64(start)); n != len(chunk) || err != nil {
+		closeArchiveFile(snapshot.file)
+		delete(m.dumps, dumpID)
+		if n != len(chunk) && (err == nil || errors.Is(err, io.EOF)) {
+			err = io.ErrUnexpectedEOF
+		}
 		return DumpPage{}, err
 	}
 	done := end == uint64(size)
@@ -933,6 +1149,12 @@ func (m *Manager) DumpPage(ctx context.Context, history, cursor string, pageSize
 	if !done {
 		next := page + 1
 		result.NextPage = &next
+		snapshot.expires = time.Now().Add(archiveSessionTTL)
+		m.dumps[dumpID] = snapshot
+		m.scheduleArchiveSweep()
+	} else {
+		closeArchiveFile(snapshot.file)
+		delete(m.dumps, dumpID)
 	}
 	return result, nil
 }
@@ -959,15 +1181,14 @@ func (m *Manager) captureDumpSnapshot(ctx context.Context, history string, pageS
 }
 
 func (m *Manager) streamHeadDump(ctx context.Context, source nativeDumpSource, pageSize int) (dumpSnapshot, error) {
-	file, err := os.CreateTemp("", "plug-native-head-dump-*")
+	file, err := openArchiveSpool("plug-native-head-dump-*")
 	if err != nil {
 		return dumpSnapshot{}, err
 	}
 	keep := false
 	defer func() {
 		if !keep {
-			_ = file.Close()
-			_ = os.Remove(file.Name())
+			closeArchiveFile(file)
 		}
 	}()
 	hash := sha256.New()
@@ -1002,7 +1223,7 @@ func parseDumpCursor(cursor string) (string, uint64, error) {
 }
 
 func (m *Manager) requireLease() error {
-	if m.lease == nil {
+	if m.closed.Load() || m.lease == nil {
 		return &model.Error{Data: model.ErrorData{Code: "lease_not_held", Hint: "admin dump/restore requires an active storage lease"}}
 	}
 	select {
@@ -1081,6 +1302,11 @@ func (m *Manager) BeginAsWithMetaAndHistory(ctx context.Context, principal model
 	if err := ctx.Err(); err != nil {
 		return RestoreStatus{}, err
 	}
+	ctx, release, err := m.requestContext(ctx)
+	if err != nil {
+		return RestoreStatus{}, err
+	}
+	defer release()
 	if err := m.requireLease(); err != nil {
 		return RestoreStatus{}, err
 	}
@@ -1130,8 +1356,19 @@ func (m *Manager) BeginAsWithMetaAndHistory(ctx context.Context, principal model
 		m.mu.Unlock()
 		return RestoreStatus{}, err
 	}
+	if m.closed.Load() {
+		m.mu.Unlock()
+		return RestoreStatus{}, driver.ErrTxClosed
+	}
+	now := time.Now()
+	m.expireRestores(now)
+	if err := m.admitRestore(); err != nil {
+		m.mu.Unlock()
+		return RestoreStatus{}, err
+	}
 	nativeHead := parsed.Scope == "plug-native-store" && parsed.History == "head"
-	m.restores[id] = &restoreSession{id: id, historyMode: historyMode, historyDigest: historyDigest, historyTime: historyTime, hash: hash, principal: principal, agentLabel: meta.AgentLabel, idempotency: meta.IdempotencyKey, nativeHead: nativeHead, pages: map[uint64][]byte{}, state: "receiving"}
+	m.restores[id] = &restoreSession{id: id, historyMode: historyMode, historyDigest: historyDigest, historyTime: historyTime, hash: hash, principal: principal, agentLabel: meta.AgentLabel, idempotency: meta.IdempotencyKey, nativeHead: nativeHead, pages: map[uint64][]byte{}, state: "receiving", expires: now.Add(archiveSessionTTL)}
+	m.scheduleArchiveSweep()
 	m.mu.Unlock()
 	return RestoreStatus{RestoreID: id, State: "receiving", ReceivedPages: 0, Warnings: []model.Warning{}}, nil
 }
@@ -1150,6 +1387,11 @@ func (m *Manager) ChunkAs(ctx context.Context, principal model.PrincipalRef, id 
 	if err := ctx.Err(); err != nil {
 		return RestoreStatus{}, err
 	}
+	ctx, release, err := m.requestContext(ctx)
+	if err != nil {
+		return RestoreStatus{}, err
+	}
+	defer release()
 	if err := m.requireLease(); err != nil {
 		return RestoreStatus{}, err
 	}
@@ -1160,6 +1402,7 @@ func (m *Manager) ChunkAs(ctx context.Context, principal model.PrincipalRef, id 
 		return RestoreStatus{}, &model.Error{Data: model.ErrorData{Code: "restore_checksum_failed", Hint: "restore page checksum mismatch"}}
 	}
 	m.mu.Lock()
+	m.expireRestores(time.Now())
 	session := m.restores[id]
 	receiving := session != nil && session.state == "receiving"
 	m.mu.Unlock()
@@ -1181,6 +1424,9 @@ func (m *Manager) ChunkAs(ctx context.Context, principal model.PrincipalRef, id 
 	if err := ctx.Err(); err != nil {
 		return RestoreStatus{}, err
 	}
+	if m.closed.Load() || m.restores[id] != session {
+		return RestoreStatus{}, &model.Error{Data: model.ErrorData{Code: "not_found", Hint: "restore session not found"}}
+	}
 	if session.state != "receiving" {
 		return RestoreStatus{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: "restore session is no longer receiving"}}
 	}
@@ -1199,13 +1445,19 @@ func (m *Manager) ChunkAs(ctx context.Context, principal model.PrincipalRef, id 
 	}
 	if session.nativeHead {
 		if session.spool == nil {
-			file, err := os.CreateTemp("", "plug-native-head-restore-*")
+			file, err := openArchiveSpool("plug-native-head-restore-*")
 			if err != nil {
 				return RestoreStatus{}, err
 			}
 			session.spool = file
 		}
-		if _, err := session.spool.Write(chunk); err != nil {
+		n, err := session.spool.WriteAt(chunk, session.bytesReceived)
+		if err != nil || n != len(chunk) {
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			// A retry starts from bytesReceived even if this write advanced
+			// the physical end of the file. Finish reads only accepted bytes.
 			return RestoreStatus{}, err
 		}
 	} else {
@@ -1213,6 +1465,7 @@ func (m *Manager) ChunkAs(ctx context.Context, principal model.PrincipalRef, id 
 	}
 	session.receivedPages++
 	session.bytesReceived += int64(len(chunk))
+	session.expires = time.Now().Add(archiveSessionTTL)
 	return restoreStatus(session), nil
 }
 
@@ -1223,8 +1476,14 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 	if err := ctx.Err(); err != nil {
 		return RestoreStatus{}, err
 	}
+	ctx, release, err := m.requestContext(ctx)
+	if err != nil {
+		return RestoreStatus{}, err
+	}
+	defer release()
 	leaseErr := m.requireLease()
 	m.mu.Lock()
+	m.expireRestores(time.Now())
 	session := m.restores[id]
 	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
@@ -1264,6 +1523,10 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 		m.mu.Unlock()
 		return RestoreStatus{}, err
 	}
+	if m.closed.Load() || m.restores[id] != session {
+		m.mu.Unlock()
+		return RestoreStatus{}, &model.Error{Data: model.ErrorData{Code: "not_found", Hint: "restore session not found"}}
+	}
 	if session.state != "receiving" {
 		status, err := restoreStatus(session), session.interruptedCommit
 		m.mu.Unlock()
@@ -1292,23 +1555,16 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 	var archiveBytes []byte
 	var streamed *dumpformat.NativeHeadStream
 	var archive *dumpformat.Archive
-	var err error
 	if session.nativeHead && session.spool != nil && session.bytesReceived > int64(maxDumpBytes) {
-		info, statErr := session.spool.Stat()
-		if statErr != nil {
-			return m.fail(id, statErr)
-		}
-		streamed, err = dumpformat.ReadNativeHeadStream(ctx, session.spool, info.Size())
+		streamed, err = dumpformat.ReadNativeHeadStream(ctx, io.NewSectionReader(session.spool, 0, session.bytesReceived), session.bytesReceived)
 		if streamed != nil {
 			archive = streamed.Archive
 		}
 	} else {
 		archiveBytes = make([]byte, 0, int(session.bytesReceived))
 		if session.nativeHead && session.spool != nil {
-			if _, err := session.spool.Seek(0, io.SeekStart); err != nil {
-				return m.fail(id, err)
-			}
-			archiveBytes, err = io.ReadAll(io.NewSectionReader(session.spool, 0, session.bytesReceived))
+			archiveBytes = archiveBytes[:int(session.bytesReceived)]
+			_, err = io.ReadFull(io.NewSectionReader(session.spool, 0, session.bytesReceived), archiveBytes)
 		} else {
 			for i := uint64(0); i < session.receivedPages; i++ {
 				if err := ctx.Err(); err != nil {
@@ -1381,6 +1637,8 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 		m.mu.Lock()
 		if current := m.restores[id]; current != nil {
 			current.state = "complete"
+			current.expires = time.Now().Add(archiveSessionTTL)
+			current.pages = nil
 			current.incarnation = status.Incarnation
 		}
 		status = restoreStatus(m.restores[id])
@@ -1412,7 +1670,7 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 	// observation so caller cancellation cannot turn a successful restore
 	// into a misleading failed status. The acknowledged changeset identifies
 	// this operation even if a later operation changes current metadata.
-	_, observationErr := m.store.Meta(context.Background())
+	_, observationErr := m.store.Meta(m.ctx)
 	if observationErr != nil {
 		// Observation failure does not undo an acknowledged durable commit.
 		slog.WarnContext(context.Background(), "restore committed; current store metadata observation unavailable", "restoreId", id)
@@ -1420,6 +1678,8 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 	m.mu.Lock()
 	if current := m.restores[id]; current != nil {
 		current.state = "complete"
+		current.expires = time.Now().Add(archiveSessionTTL)
+		current.pages = nil
 		current.incarnation = committed.Incarnation
 	}
 	status := restoreStatus(m.restores[id])
@@ -1452,6 +1712,7 @@ func (m *Manager) fail(id string, err error) (RestoreStatus, error) {
 	defer m.mu.Unlock()
 	if session := m.restores[id]; session != nil {
 		session.state = "failed"
+		session.expires = time.Now().Add(archiveSessionTTL)
 		var uncertain driver.ErrIndeterminate
 		if errors.As(err, &uncertain) && uncertain.RestoreInterrupted {
 			// Keep the pages closed to further writes. Repeat Finish can only
@@ -1459,8 +1720,10 @@ func (m *Manager) fail(id string, err error) (RestoreStatus, error) {
 			session.interruptedCommit = err
 		} else if restoreInterrupted(err) {
 			session.state = "receiving"
-		} else {
+		}
+		if session.state == "failed" {
 			closeNativeRestoreSpool(session)
+			session.pages = nil
 		}
 		return restoreStatus(session), err
 	}
@@ -1471,9 +1734,7 @@ func closeNativeRestoreSpool(session *restoreSession) {
 	if session == nil || session.spool == nil {
 		return
 	}
-	name := session.spool.Name()
-	_ = session.spool.Close()
-	_ = os.Remove(name)
+	closeArchiveFile(session.spool)
 	session.spool = nil
 }
 
@@ -1514,9 +1775,12 @@ func restoreStatus(s *restoreSession) RestoreStatus {
 	return RestoreStatus{RestoreID: s.id, State: s.state, ReceivedPages: s.receivedPages, Warnings: append([]model.Warning(nil), s.warnings...), Incarnation: s.incarnation}
 }
 
+var archiveIDSequence atomic.Uint64
+var archiveIDBase = uint64(time.Now().UnixNano())
+
 func newID(prefix string) string {
-	value := time.Now().UTC().UnixNano()
-	return prefix + "-" + strconv.FormatInt(value, 10)
+	// Concurrent opens within one clock tick must own distinct spools.
+	return prefix + "-" + strconv.FormatUint(archiveIDBase+archiveIDSequence.Add(1), 10)
 }
 
 func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, principal model.PrincipalRef, meta model.WriteMeta, streamed *dumpformat.NativeHeadStream) (model.Changeset, error) {
@@ -1553,7 +1817,7 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		}
 	}
 	manifest := archive.Manifest()
-	checkpoint, checkpointBound, expansion, err := prepareNativeRestoreAttachments(ctx, archive, records, streamed)
+	checkpoint, checkpointBound, expansion, err := m.prepareNativeRestoreAttachments(ctx, archive, records, streamed)
 	if err != nil {
 		if restoreInterrupted(err) {
 			return model.Changeset{}, err
@@ -1581,12 +1845,11 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 	}
 	var recordSpool *os.File
 	if streamed != nil {
-		recordSpool, err = os.CreateTemp("", "plug-native-restore-records-*")
+		recordSpool, err = openArchiveSpool("plug-native-restore-records-*")
 		if err != nil {
 			return model.Changeset{}, err
 		}
-		defer os.Remove(recordSpool.Name())
-		defer recordSpool.Close()
+		defer closeArchiveFile(recordSpool)
 	}
 	tx, err := m.store.Write(ctx, m.lease)
 	if err != nil {
@@ -1888,7 +2151,7 @@ func checkHeadRestoreMigration(records []driver.Record) error {
 	return nil
 }
 
-func prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Archive, records []driver.Record, stream *dumpformat.NativeHeadStream) (dumpformat.NativeWorkflowCheckpoint, bool, *reverseProjectionExpansion, error) {
+func (m *Manager) prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Archive, records []driver.Record, stream *dumpformat.NativeHeadStream) (dumpformat.NativeWorkflowCheckpoint, bool, *reverseProjectionExpansion, error) {
 	manifest := archive.Manifest()
 	var checkpoint dumpformat.NativeWorkflowCheckpoint
 	var origin *driver.SourcePlaneOriginBindingV1
@@ -1904,20 +2167,12 @@ func prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Ar
 		}
 	}
 	projection := manifest.NativeReverseProjection
-	if projection == nil && origin == nil {
-		if checkpoint.Generation == 0 {
-			return checkpoint, false, nil, nil
-		}
-		bound := false
-		for _, record := range records {
-			bound = bound || record.Ref.ID == driver.SourcePlaneCommitRecordID
-		}
-		if !bound {
-			return checkpoint, false, nil, nil
-		}
+	if projection == nil && checkpoint.Generation == 0 {
+		return checkpoint, false, nil, nil
 	}
 	var attachments []driver.Record
 	var binding *driver.SourcePlaneCommitBindingV1
+	var importRecord, evidenceRecord *driver.Record
 	collect := func(record driver.Record) error {
 		switch record.Ref.ID {
 		case driver.SourcePlaneCommitRecordID:
@@ -1929,7 +2184,20 @@ func prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Ar
 				return fmt.Errorf("invalid archived source-plane commitment")
 			}
 			binding = &value
-		case reverseImportBindingID, "restore/archive":
+		case reverseImportBindingID:
+			if origin != nil {
+				if importRecord != nil || record.Kind != "instance_config" || !record.Ref.Branch.IsZero() {
+					return fmt.Errorf("invalid archived source-plane import profile")
+				}
+				importRecord = &record
+			}
+			if projection != nil {
+				attachments = append(attachments, record)
+			}
+		case "restore/archive":
+			if origin != nil {
+				evidenceRecord = &record
+			}
 			if projection != nil {
 				attachments = append(attachments, record)
 			}
@@ -1953,7 +2221,7 @@ func prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Ar
 		return checkpoint, false, nil, fmt.Errorf("workflow checkpoint lacks its archived source-plane origin")
 	}
 	if origin != nil {
-		if err := validateArchivedWorkflowOrigin(manifest, checkpoint, *origin, binding); err != nil {
+		if err := m.validateArchivedWorkflowOrigin(manifest, checkpoint, *origin, binding, importRecord, evidenceRecord); err != nil {
 			return checkpoint, false, nil, err
 		}
 	}
@@ -1968,7 +2236,7 @@ func prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Ar
 	return checkpoint, origin != nil, expansion, nil
 }
 
-func validateArchivedWorkflowOrigin(manifest dumpformat.Manifest, checkpoint dumpformat.NativeWorkflowCheckpoint, origin driver.SourcePlaneOriginBindingV1, binding *driver.SourcePlaneCommitBindingV1) error {
+func (m *Manager) validateArchivedWorkflowOrigin(manifest dumpformat.Manifest, checkpoint dumpformat.NativeWorkflowCheckpoint, origin driver.SourcePlaneOriginBindingV1, binding *driver.SourcePlaneCommitBindingV1, importRecord, evidenceRecord *driver.Record) error {
 	if origin.StoreID != driver.StoreID(manifest.NativeStoreID) || origin.Incarnation != manifest.NativeIncarnation ||
 		binding == nil || binding.Version != driver.SourcePlaneCommitVersionV1 || binding.StoreID != origin.StoreID ||
 		binding.Incarnation != origin.Incarnation || binding.RequestHash != origin.RequestHash ||
@@ -1978,9 +2246,78 @@ func validateArchivedWorkflowOrigin(manifest dumpformat.Manifest, checkpoint dum
 	provider := binding.Providers[0]
 	if provider.Origin != origin || provider.Provider.Namespace != checkpoint.Key ||
 		provider.Provider.LogicalImageSHA256 != origin.LogicalImageSHA256 || provider.Provider.Lifetime != origin.Lifetime ||
-		!isDigest(provider.EnvelopeSHA256) ||
-		checkpoint.Generation == origin.InitialGeneration && provider.EnvelopeSHA256 != memberDigest(checkpoint.Payload) {
+		provider.Provider.LogicalImageSize == 0 || !isDigest(provider.EnvelopeSHA256) || driver.ValidateSourceWorkflowProvider(provider.Provider) != nil {
 		return fmt.Errorf("workflow checkpoint origin differs from archived provider commitment")
+	}
+	var original struct {
+		Profile     driver.RestoreImportProfile `json:"profile"`
+		RequestHash string                      `json:"request_hash"`
+	}
+	if importRecord == nil || json.Unmarshal(importRecord.Body, &original) != nil || original.Profile.SourcePlanes == nil ||
+		original.Profile.SourceStoreID != origin.StoreID || original.RequestHash != origin.RequestHash {
+		return fmt.Errorf("workflow checkpoint lacks its original provider declaration")
+	}
+	request, err := original.Profile.RequestHash()
+	if err != nil || request != origin.RequestHash {
+		return fmt.Errorf("workflow checkpoint original import request differs from its commitment")
+	}
+	plan, err := original.Profile.SourcePlanes.Plan()
+	if err != nil || original.Profile.SourcePlanes.JointPlanDigest != origin.JointPlanDigest ||
+		len(plan.Providers) != 1 || plan.Providers[0] != provider.Provider {
+		return fmt.Errorf("workflow checkpoint provider differs from original declaration")
+	}
+	if original.Profile.HistoryMode == driver.RestoreHistoryModeSnapshot {
+		initial := driver.Meta{StoreID: origin.StoreID, Incarnation: origin.Incarnation, Head: model.Natural64(1), HistoryFloor: model.Natural64(1)}
+		if err := binding.Validate(original.Profile, initial); err != nil {
+			return err
+		}
+		target, err := driver.RequireWorkflowCheckpointStore(m.store, m.lease)
+		if err != nil {
+			return err
+		}
+		if target.WorkflowCheckpointLifetime() != origin.Lifetime {
+			return fmt.Errorf("target workflow checkpoint lifetime differs from archived provider")
+		}
+		if _, err := binding.NativeSnapshotImportTime(); err != nil {
+			return err
+		}
+		if err := validateSnapshotEvidence(manifest, original.Profile, evidenceRecord); err != nil {
+			return err
+		}
+	} else if binding.NativeImportTime != "" {
+		return fmt.Errorf("historical source commitment has a snapshot import time")
+	}
+	if checkpoint.Generation == origin.InitialGeneration {
+		if err := driver.ValidateSourcePlaneInitialCheckpoint(driver.Checkpoint{
+			Generation: checkpoint.Generation, Payload: checkpoint.Payload,
+		}, provider); err != nil {
+			return fmt.Errorf("workflow checkpoint origin differs from archived provider commitment: %w", err)
+		}
+	}
+	return nil
+}
+
+func validateSnapshotEvidence(manifest dumpformat.Manifest, profile driver.RestoreImportProfile, record *driver.Record) error {
+	var evidence nativeReverseEvidence
+	if record == nil || !record.Ref.Branch.IsZero() || record.Kind != "restore-archive" ||
+		json.Unmarshal(record.Body, &evidence) != nil || evidence.SourceStore != string(profile.SourceStoreID) ||
+		evidence.ArchiveSHA256 != profile.ArchiveDigest || evidence.DerivedSHA256 != profile.DerivedDigest {
+		return fmt.Errorf("source workflow snapshot lacks its original archive evidence")
+	}
+	file, ok := manifest.Files["blobs/"+profile.ArchiveDigest]
+	if !ok || file.Size <= 0 || file.SHA256 != profile.ArchiveDigest {
+		return fmt.Errorf("source workflow snapshot lacks its original archive blob")
+	}
+	if member, ok := evidence.Members["manifest.json"]; !ok || member.Size <= 0 {
+		return fmt.Errorf("source workflow snapshot lacks its original archive manifest")
+	}
+	for _, files := range []map[string]dumpformat.File{evidence.Members, evidence.NativeCaptureFiles} {
+		for _, member := range files {
+			blob, found := manifest.Files["blobs/"+member.SHA256]
+			if !found || !isDigest(member.SHA256) || blob != member {
+				return fmt.Errorf("source workflow snapshot evidence blob %s differs or is missing", member.SHA256)
+			}
+		}
 	}
 	return nil
 }

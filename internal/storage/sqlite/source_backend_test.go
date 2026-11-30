@@ -3,6 +3,7 @@ package sqlite
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -373,7 +374,9 @@ func TestNativeRestoreSpoolsRecordBodiesAndRollsBackLateFailure(t *testing.T) {
 		StoreID: "spooled-source", Method: "admin.restore.finish", IdempotencyKey: "spooled-native-restore",
 		Principal: model.PrincipalRef{Kind: "user", ID: "operator"}, RequestHash: strings.Repeat("a", 64),
 	}
-	body := `{"payload":"` + strings.Repeat("x", 1<<20) + `"}`
+	payload := json.RawMessage(`"` + strings.Repeat("x", model.LinkPropertyValueMaxBytes-2) + `"`)
+	link := driver.SourceLink{To: testRef("pl-target"), Kind: "blocks", Properties: model.LinkProperties{"payload": payload}}
+	body := `{"padding":"` + strings.Repeat("x", 1<<20) + `","links":[{"kind":"blocks","to":{"id":"pl-target"},"properties":{"payload":` + string(payload) + `}}]}`
 	failure := errors.New("late native blob restore failure")
 	for _, fail := range []bool{true, false} {
 		func() {
@@ -390,12 +393,16 @@ func TestNativeRestoreSpoolsRecordBodiesAndRollsBackLateFailure(t *testing.T) {
 			if err := tx.UseNativeRestoreRecordSpool(ctx, spool); err != nil {
 				t.Fatal(err)
 			}
-			if err := tx.PutGraphRecord(ctx, sourceRecord(ref.ID, body), nil, nil); err != nil {
+			if err := tx.PutGraphRecord(ctx, sourceRecord(ref.ID, body), nil, []driver.SourceLink{link}); err != nil {
 				t.Fatal(err)
 			}
 			id, err := recordKey(ref)
 			if err != nil {
 				t.Fatal(err)
+			}
+			links := tx.sourceOverlay.Declarations[id].Links
+			if len(links) != 1 || links[0].To.ID != link.To.ID || links[0].Properties != nil || len(tx.sourceOverlay.PropertyIncoming) != 0 {
+				t.Fatal("native source overlay should retain only the link endpoint")
 			}
 			info, err := spool.Stat()
 			if err != nil || tx.records[id] == nil || tx.records[id].Body != nil || info.Size() != int64(len(body)) {

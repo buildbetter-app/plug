@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -279,39 +278,36 @@ func (s *Session) restore(ctx context.Context, args []string) error {
 	}
 	path := cmd.Params["path"].(string)
 	history := cmd.Params["history"].(string)
-	var data []byte
-	var file *os.File
-	var size int64
-	var archive *dumpformat.Archive
-	info, err := os.Stat(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	if info.Size() > dumpformat.MaxArchiveBytes {
-		file, err = os.Open(path)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	var input io.Reader = io.NewSectionReader(file, 0, size)
+	var archive *dumpformat.Archive
+	if size > dumpformat.MaxArchiveBytes {
+		stream, err := dumpformat.ReadNativeHeadStream(ctx, file, size)
 		if err != nil {
-			return err
-		}
-		defer file.Close()
-		size = info.Size()
-		stream, streamErr := dumpformat.ReadNativeHeadStream(ctx, file, size)
-		if streamErr != nil {
-			return fmt.Errorf("restore archive validation failed: %w", streamErr)
+			return fmt.Errorf("restore archive validation failed: %w", err)
 		}
 		archive = stream.Archive
 	} else {
-		data, err = os.ReadFile(path)
-		if err != nil {
+		data := make([]byte, size)
+		if _, err := io.ReadFull(file, data); err != nil {
 			return err
 		}
 		archive, err = dumpformat.Read(bytes.NewReader(data))
 		if err != nil {
 			return fmt.Errorf("restore archive validation failed: %w", err)
 		}
+		input = bytes.NewReader(data)
 	}
-	if archive != nil {
-		defer archive.ReleaseNativeDecoded()
-	}
+	defer archive.ReleaseNativeDecoded()
 	manifestBytes, ok := archive.Member("manifest.json")
 	if !ok {
 		return fmt.Errorf("restore archive has no manifest")
@@ -344,23 +340,11 @@ func (s *Session) restore(ctx context.Context, args []string) error {
 	if restoreID == "" {
 		return fmt.Errorf("restore begin omitted restoreId")
 	}
-	pageSize := 1 << 20
-	for page, offset := uint64(0), int64(0); offset < size || file == nil && offset < int64(len(data)); page++ {
-		end := offset + int64(pageSize)
-		limit := int64(len(data))
-		if file != nil {
-			limit = size
-		}
-		if end > limit {
-			end = limit
-		}
-		chunk := make([]byte, int(end-offset))
-		if file != nil {
-			if _, err := file.ReadAt(chunk, offset); err != nil && !(errors.Is(err, io.EOF) && end == limit) {
-				return err
-			}
-		} else {
-			copy(chunk, data[offset:end])
+	buffer := make([]byte, 1<<20)
+	for page, remaining := uint64(0), size; remaining > 0; page++ {
+		chunk := buffer[:min(int64(len(buffer)), remaining)]
+		if _, err := io.ReadFull(input, chunk); err != nil {
+			return fmt.Errorf("read restore page %d: %w", page, err)
 		}
 		sum := sha256.Sum256(chunk)
 		chunkParams := map[string]any{
@@ -373,7 +357,7 @@ func (s *Session) restore(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		offset = end
+		remaining -= int64(len(chunk))
 	}
 	canonical, err := json.Marshal(archive.Manifest())
 	if err != nil {
