@@ -97,7 +97,7 @@ func migratedImportScope(t *testing.T, store driver.Store, lease driver.ActiveLe
 	after := encode(catalog)
 	req := pipeline.ProtectedApplyRequest{
 		BaseRevision: changed.Revision, PlanDigest: model.CanonicalDigest(after),
-		Source: pipeline.ProtectedRecordChange{Ref: source, Kind: "ontology", FromRevision: before.Revision, Before: before.Body, After: after, ChangedPaths: []string{"/coverageRevision"}},
+		Source: pipeline.ProtectedRecordChange{Ref: source, Kind: "ontology", FromRevision: before.Revision, Before: before.Body, After: after, ChangedPaths: []string{"/coverageRevision"}, Operation: model.OpPatch},
 	}
 	build := ontologyops.NewCoverageBuilder(store, func(context.Context) (*workflow.ScopeSourceAdmission, error) {
 		return &workflow.ScopeSourceAdmission{Binding: report.SourcePlanes.Providers[0], Plan: *profile.SourcePlanes, OriginSHA256: report.SourceOriginSHA256()}, nil
