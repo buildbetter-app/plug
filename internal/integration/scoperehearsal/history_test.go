@@ -346,6 +346,47 @@ func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 	if err != nil || version.Ref.ID != mapping.ID || len(version.Body) == 0 {
 		t.Fatalf("trusted mapping history unavailable: %+v %v", version, err)
 	}
+	t.Run("EmbeddedBindingRequiresNodeAccess", func(t *testing.T) {
+		domain := service.New(rt.Store, rt.Lease, pipeline.New(rt.Store, rt.Lease))
+		registry, err := rpc.NewRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		config := rpc.Config{Incarnation: proof.Commitment.Pins.Incarnation}
+		constructors := map[string]func() (*rpc.Server, error){
+			"New":         func() (*rpc.Server, error) { return rpc.New(registry, config) },
+			"NewForLease": func() (*rpc.Server, error) { return rpc.NewForLease(ctx, registry, config) },
+		}
+		var before []*rpc.Server
+		for _, newServer := range constructors {
+			server, err := newServer()
+			if err != nil {
+				t.Fatal(err)
+			}
+			before = append(before, server)
+		}
+		if err := rpc.BindService(registry, domain); err != nil {
+			t.Fatal(err)
+		}
+		for _, server := range before {
+			reply := server.Dispatch(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"history.get","params":{}}`))
+			var response struct{ Error *wire.Error }
+			if err := json.Unmarshal(reply, &response); err != nil || response.Error == nil || response.Error.Data.Code != "method_not_found" {
+				t.Fatalf("late service binding changed the existing server: %s %v", reply, err)
+			}
+		}
+		for ctor, newServer := range constructors {
+			server, err := newServer()
+			var unavailable *model.Error
+			if server != nil || !errors.As(err, &unavailable) || unavailable.Data.Code != "authz_unavailable" {
+				t.Fatalf("%s bound a marked catalog without node access: server=%p err=%v", ctor, server, err)
+			}
+		}
+		trusted, err := domain.HistoryGet(ctx, by, service.HistoryVersionRequest{Ref: mapping, AsOf: service.AsOf{Revision: head}})
+		if err != nil || trusted.Ref.ID != mapping.ID || len(trusted.Body) == 0 {
+			t.Fatalf("direct history after refused RPC binding: %+v %v", trusted, err)
+		}
+	})
 	c, err := client.New(inprocess.New(rt.RPC), "Current", "history-fixture")
 	if err != nil {
 		t.Fatal(err)

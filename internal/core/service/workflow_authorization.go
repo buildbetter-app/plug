@@ -25,7 +25,10 @@ func (s *Service) nativeWorkflowPolicy(ctx context.Context) bool {
 	if MarkedNodeRequest(ctx) {
 		return true
 	}
-	marked, err := s.NodeReferencesEnabled(ctx)
+	if !s.nodeReferencesConfigured {
+		return false
+	}
+	marked, err := s.nodeIdentityEnabled(ctx)
 	return marked || err != nil
 }
 

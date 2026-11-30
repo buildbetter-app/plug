@@ -68,6 +68,17 @@ func principal(ctx context.Context) (model.PrincipalRef, bool) {
 }
 
 func New(registry *Registry, config Config) (*Server, error) {
+	return newServer(context.Background(), registry, config, false)
+}
+
+// NewForLease selects the catalog from the authenticated migration marker
+// before admission. The stock APIs cannot publish or remove that marker.
+// An offline migration or lease replacement binds a fresh server.
+func NewForLease(ctx context.Context, registry *Registry, config Config) (*Server, error) {
+	return newServer(ctx, registry, config, true)
+}
+
+func newServer(ctx context.Context, registry *Registry, config Config, bindForLease bool) (*Server, error) {
 	if registry == nil {
 		return nil, fmt.Errorf("nil RPC registry")
 	}
@@ -141,16 +152,12 @@ func New(registry *Registry, config Config) (*Server, error) {
 	if err := s.registerDiscovery(); err != nil {
 		return nil, err
 	}
-	return s, nil
-}
-
-// NewForLease selects the catalog from the authenticated migration marker
-// before admission. The stock APIs cannot publish or remove that marker.
-// An offline migration or lease replacement binds a fresh server.
-func NewForLease(ctx context.Context, registry *Registry, config Config) (*Server, error) {
-	s, err := New(registry, config)
-	if err != nil {
-		return nil, err
+	// An embedded service without a node policy can serve only an unmarked
+	// lease. Verify that once at bind so legacy calls retain their ordinary
+	// validation, authentication and discovery paths without a storage read.
+	access, ok := s.registry.nodeReferences.(interface{ NodeReferenceAccessConfigured() bool })
+	if !bindForLease && (!ok || access.NodeReferenceAccessConfigured()) {
+		return s, nil
 	}
 	selected, err := s.requestServer(ctx)
 	if err != nil {

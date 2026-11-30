@@ -79,14 +79,29 @@ type nodeReferenceEpoch struct {
 	enabled     bool
 }
 
+// NodeReferenceAccessConfigured reports whether the host supplied a policy for
+// marked RPCs, including an explicit choice of the stock fallback.
+func (s *Service) NodeReferenceAccessConfigured() bool {
+	return s != nil && s.nodeReferencesConfigured
+}
+
 // Stock binds the unmarked catalog for the duration of its exclusive lease.
 // Other observations are shared only at the same incarnation, head and floor.
 // Writer admission independently fences the marker on each commit.
 func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
-	if !s.nodeReferencesConfigured {
+	// A storage-free service can supply legacy descriptors but has no ledger
+	// from which to serve history. A real store must authenticate its marker.
+	if s != nil && s.store == nil && !s.nodeReferencesConfigured {
 		return false, nil
 	}
-	return s.nodeIdentityEnabled(ctx)
+	if s == nil || s.store == nil || s.lease == nil {
+		return false, failure("internal_error", "service requires a store and active lease")
+	}
+	marked, err := s.nodeIdentityEnabled(ctx)
+	if err == nil && marked && !s.nodeReferencesConfigured {
+		return false, failure("authz_unavailable", "marked RPCs require node reference access")
+	}
+	return marked, err
 }
 
 func (s *Service) nodeIdentityEnabled(ctx context.Context) (bool, error) {
@@ -102,6 +117,11 @@ func (s *Service) nodeIdentityEnabled(ctx context.Context) (bool, error) {
 	meta, err := s.store.Meta(ctx)
 	if err != nil {
 		return false, mapped(err)
+	}
+	// A migration is a committed changeset. An empty ledger cannot contain
+	// a marker or a retained history of its removal.
+	if !s.nodeReferencesConfigured && meta.Head.IsZero() && meta.HistoryFloor.IsZero() {
+		return false, nil
 	}
 	if cached := s.nodeReferenceEpoch.Load(); cached != nil && cached.incarnation == meta.Incarnation && cached.head == meta.Head && cached.floor == meta.HistoryFloor {
 		return cached.enabled, nil
