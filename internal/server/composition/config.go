@@ -1130,24 +1130,29 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if pointReports || config.NodeReadAccess != nil && viewRead == nil && viewBatch == nil {
 		viewRead, viewBatch = viewPointAuthorization(r.Store, nodeAccess, viewRead, viewBatch)
 	}
+	// A policy-less marked host may use the immutable generation fallback for
+	// ordinary view reads. A host-supplied saved-view reader still needs an
+	// explicit generation before a watch can expose a resumable cursor.
+	requireWatchReadPolicyGeneration := marked && config.ViewReader != nil && config.ReadPolicyGeneration == nil
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
-		Views:                viewReader,
-		Readiness:            config.Readiness,
-		AuthorizeCaller:      reportCaller,
-		BindReadAuthority:    marked && (pointReports || viewReader != nil || config.ParentProjection != nil || config.EpicProgress != nil),
-		ReadPolicyGeneration: pointGeneration,
-		AuthorizeRead:        viewRead,
-		AuthorizeReadBatch:   viewBatch,
-		EpicProgress:         config.EpicProgress,
-		ParentProjection:     config.ParentProjection,
-		DirectBlockers:       directBlockers,
-		OntologySource:       ontologyLocator,
-		BootstrapOntology:    bootstrapOntology,
-		StaleOntologySource:  staleOntologySource,
-		StaleDefaultOntology: ontology,
-		ProjectionStatus:     r.ProjectionStatus,
-		ProjectionBinding:    viewBinding,
-		OntologyRevision:     model.Natural64(1),
+		Views:                            viewReader,
+		Readiness:                        config.Readiness,
+		AuthorizeCaller:                  reportCaller,
+		BindReadAuthority:                marked && (pointReports || viewReader != nil || config.ParentProjection != nil || config.EpicProgress != nil),
+		ReadPolicyGeneration:             pointGeneration,
+		RequireWatchReadPolicyGeneration: requireWatchReadPolicyGeneration,
+		AuthorizeRead:                    viewRead,
+		AuthorizeReadBatch:               viewBatch,
+		EpicProgress:                     config.EpicProgress,
+		ParentProjection:                 config.ParentProjection,
+		DirectBlockers:                   directBlockers,
+		OntologySource:                   ontologyLocator,
+		BootstrapOntology:                bootstrapOntology,
+		StaleOntologySource:              staleOntologySource,
+		StaleDefaultOntology:             ontology,
+		ProjectionStatus:                 r.ProjectionStatus,
+		ProjectionBinding:                viewBinding,
+		OntologyRevision:                 model.Natural64(1),
 	})
 	if err != nil {
 		return fmt.Errorf("composition: create view service: %w", err)

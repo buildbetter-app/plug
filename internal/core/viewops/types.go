@@ -132,9 +132,15 @@ type Config struct {
 	// remain valid through rendering against one ledger and host generation.
 	BindReadAuthority    bool
 	ReadPolicyGeneration coreevents.ReadPolicyGeneration
-	Views                ViewReader
-	Readiness            ReadinessReader
-	DirectBlockers       DirectBlockerSource
+	// RequireWatchReadPolicyGeneration keeps marked watches fail-closed when
+	// their saved-view reader is supplied by a host without an explicit,
+	// verifiable policy-generation source. Ordinary view reads may use the
+	// immutable static generation fallback, but a watch cannot safely resume
+	// against host grants it cannot revalidate.
+	RequireWatchReadPolicyGeneration bool
+	Views                            ViewReader
+	Readiness                        ReadinessReader
+	DirectBlockers                   DirectBlockerSource
 	// OntologySource selects the authoritative bead schema on the content reader.
 	OntologySource service.OntologySourceLocator
 	// BootstrapOntology supplies the built-in schema while native import awaits

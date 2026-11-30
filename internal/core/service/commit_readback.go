@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
@@ -29,7 +30,7 @@ func (s *Service) ProjectCommitResults(ctx context.Context, by model.PrincipalRe
 // Sample only after publication. Replays and fresh writes use the same current
 // authority, independent of the authority that admitted the original write.
 func (s *Service) withReadbackAuthority(ctx context.Context, by model.PrincipalRef, project func(driver.Reader)) bool {
-	start, err := s.readPolicyGeneration.Current(ctx)
+	start, err := s.readbackPolicyGeneration(ctx)
 	if err != nil {
 		return false
 	}
@@ -49,8 +50,25 @@ func (s *Service) withReadbackAuthority(ctx context.Context, by model.PrincipalR
 	if err != nil || snapshot.At == nil || meta.Incarnation != snapshot.Incarnation || meta.Head != *snapshot.At {
 		return false
 	}
-	end, err := s.readPolicyGeneration.Current(ctx)
+	end, err := s.readbackPolicyGeneration(ctx)
 	return err == nil && start == end && ctx.Err() == nil && s.checkActiveLease() == nil
+}
+
+// Direct services may be embedded without the composition root. Preserve the
+// legacy immutable authority on an unmarked ledger, while refusing to release
+// a marked response until its host supplies a generation source.
+func (s *Service) readbackPolicyGeneration(ctx context.Context) (uint64, error) {
+	if s.readPolicyGeneration != nil {
+		return s.readPolicyGeneration.Current(ctx)
+	}
+	marked, err := s.nodeIdentityEnabled(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if marked {
+		return 0, failure("authz_unavailable", "read policy generation is unavailable")
+	}
+	return coreevents.StaticReadPolicyGeneration(ctx)
 }
 
 func (s *Service) projectCommitResults(ctx context.Context, by model.PrincipalRef, current driver.Reader, results []model.OpResult, memoryWrite bool) ([]model.OpResult, bool) {

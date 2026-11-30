@@ -208,6 +208,34 @@ func TestMarkedCompactionReadback(t *testing.T) {
 	}
 }
 
+func TestUnmarkedDirectServiceReadbackKeepsCommittedResultsWithoutGeneration(t *testing.T) {
+	ctx := t.Context()
+	store := openSQLite(t, filepath.Join(t.TempDir(), "unmarked-readback.sqlite"))
+	defer store.Close()
+	lease, err := store.Lease(ctx, "unmarked-readback", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	ontology := service.NewOntology(nil)
+	writer := pipeline.New(store, lease, pipeline.WithOntology(ontology), pipeline.WithIDGenerator(func() (string, error) {
+		return "unmarked-readback-item", nil
+	}))
+	svc := service.New(store, lease, writer, service.WithOntology(ontology), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+		return nil
+	}))
+	commit, err := svc.Create(ctx, model.PrincipalRef{Kind: "user", ID: "unmarked-reader"}, service.CreateRequest{
+		Type: "issue", Fields: map[string]any{"title": "kept"},
+	}, model.WriteMeta{Method: "bead.create", Project: "Current", IdempotencyKey: strings.Repeat("r", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, complete := svc.ProjectCommitResults(ctx, model.PrincipalRef{Kind: "user", ID: "unmarked-reader"}, commit.Results, false)
+	if !complete || len(results) != len(commit.Results) || results[0].Ref != commit.Results[0].Ref {
+		t.Fatalf("direct unmarked readback lost committed result: complete=%v results=%+v commit=%+v", complete, results, commit)
+	}
+}
+
 func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	ctx := t.Context()
 	by := model.PrincipalRef{Kind: "user", ID: "readback-fixture"}

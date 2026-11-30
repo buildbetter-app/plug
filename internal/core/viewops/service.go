@@ -463,6 +463,9 @@ func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id st
 	if err != nil {
 		return coreevents.ViewBinding{}, err
 	}
+	if s.cfg.RequireWatchReadPolicyGeneration {
+		return coreevents.ViewBinding{}, failure("authz_unavailable", "read policy generation is unavailable")
+	}
 	if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) {
 		return coreevents.ViewBinding{}, failure("invalid_params", "viewId is required")
 	}
