@@ -436,10 +436,33 @@ func (s *state) withWorkflowReceipt(before, after driver.Checkpoint) *state {
 	}
 	cert := s.propertyRoots[len(s.propertyRoots)-1].cert
 	progress := sourceindex.AdvanceReceipt(cert, s.receiptProgress, before, after)
-	if progress == nil || cert.Incarnation != s.meta.Incarnation {
+	if cert.Incarnation != s.meta.Incarnation {
+		return s
+	}
+	if progress == nil && driver.WorkflowReceiptOnly(before, after) {
 		return s
 	}
 	next := *s
-	next.receiptProgress = progress
+	next.propertyRoots = append([]*propertyRoot(nil), s.propertyRoots...)
+	root := *next.propertyRoots[len(next.propertyRoots)-1]
+	if progress != nil {
+		next.receiptProgress = progress
+	} else {
+		base, ok := cert.ProviderGenerations[driver.SourcePlaneWorkflowNamespaceV1]
+		if !ok {
+			return s
+		}
+		expected := base
+		if s.receiptProgress.Covers(cert) {
+			expected = s.receiptProgress.Through
+		}
+		if after.Generation != expected+1 {
+			return s
+		}
+		root.cert.ProviderGenerations = maps.Clone(cert.ProviderGenerations)
+		root.cert.ProviderGenerations[driver.SourcePlaneWorkflowNamespaceV1] = after.Generation
+		next.receiptProgress = nil
+	}
+	next.propertyRoots[len(next.propertyRoots)-1] = &root
 	return &next
 }

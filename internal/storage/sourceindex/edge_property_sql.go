@@ -536,8 +536,12 @@ func (d Dialect) VerifyReceiptPublication(ctx context.Context, tx SQL, meta driv
 		}
 	}
 	progress := AdvanceReceipt(cert, e.receiptProgress, *before, next)
-	if progress == nil {
+	if progress == nil && driver.WorkflowReceiptOnly(*before, next) {
 		return nil
+	}
+	if progress == nil {
+		e.Sources.Contributors = maps.Clone(e.Sources.Contributors)
+		e.Sources.Contributors[key] = next.Generation
 	}
 	providers, err := json.Marshal([]propertyProviderState{{CheckpointSources: e.Sources, ReceiptProgress: progress}})
 	if err != nil {

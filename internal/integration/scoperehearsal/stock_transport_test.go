@@ -23,6 +23,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
@@ -122,6 +123,22 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		if err != nil || after.Generation != before.Generation+1 {
 			t.Fatalf("workflow generation %d -> %d: %v", before.Generation, after.Generation, err)
 		}
+		itemRef := model.RefByID(issued.Items[0].ID, model.Natural64(0))
+		updateMeta := model.WriteMeta{Method: "bead.update", Project: meta.Project, IdempotencyKey: strings.Repeat("e", 32)}
+		if _, err := provider.Update(ctx, principal, itemRef, map[string]any{"title": "Workflow task edited"}, updateMeta); err != nil {
+			t.Fatalf("workflow update: %v", err)
+		}
+		linkMeta := model.WriteMeta{Method: "bead.link", Project: meta.Project, IdempotencyKey: strings.Repeat("f", 32)}
+		link := workflow.LinkRequest{From: itemRef, To: member, Kind: "attachment", Properties: model.LinkProperties{"primary": []byte("true")}}
+		if _, err := provider.Link(ctx, principal, link, linkMeta); err != nil {
+			t.Fatalf("workflow link: %v", err)
+		}
+		unlinkMeta := model.WriteMeta{Method: "bead.unlink", Project: meta.Project, IdempotencyKey: strings.Repeat("g", 32)}
+		unlink := link
+		unlink.Properties = nil
+		if _, err := provider.Unlink(ctx, principal, unlink, unlinkMeta); err != nil {
+			t.Fatalf("workflow unlink: %v", err)
+		}
 		// Exercise the receipt-only CAS before a member edit through the same
 		// service writer that owns ordinary publication.
 		emptyMeta := model.WriteMeta{Method: "bead.claimNext", Project: meta.Project, IdempotencyKey: strings.Repeat("c", 32)}
@@ -158,9 +175,14 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		reader.Close()
 		t.Fatal(err)
 	}
-	if _, problems := service.CompileStoredOntology(ctx, reader, rows[0], source); len(problems) != 0 {
+	compiled, problems := service.CompileStoredOntology(ctx, reader, rows[0], source)
+	if len(problems) != 0 {
 		reader.Close()
 		t.Fatalf("cold CompileStoredOntology problems: %+v", problems)
+	}
+	if image, err := scopecoverage.ReadClosure(ctx, reader, rows[0], compiled, ""); err != nil || len(image.Rows) != 0 || len(image.Overlays) != 0 {
+		reader.Close()
+		t.Fatalf("cold direct-scope closure: rows=%d overlays=%d err=%v", len(image.Rows), len(image.Overlays), err)
 	}
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)

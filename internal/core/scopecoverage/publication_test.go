@@ -54,3 +54,13 @@ func TestProviderGenerationsMatchRequiresReceiptOnlyProof(t *testing.T) {
 		t.Fatal("receipt proof with a different publication was accepted")
 	}
 }
+
+func TestForwardWorkflowGenerationRequiresAnEmptyClosure(t *testing.T) {
+	const namespace = driver.SourcePlaneWorkflowNamespaceV1
+	if !forwardWorkflowGeneration(map[string]uint64{namespace: 2}, map[string]uint64{namespace: 1}, namespace) {
+		t.Fatal("forward workflow generation was not recognized")
+	}
+	if forwardWorkflowGeneration(map[string]uint64{namespace: 2, "other": 1}, map[string]uint64{namespace: 1}, namespace) {
+		t.Fatal("unadmitted contributor was accepted")
+	}
+}

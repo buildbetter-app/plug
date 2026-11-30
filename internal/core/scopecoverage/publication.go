@@ -310,7 +310,7 @@ func verifiedCertificate(ctx context.Context, r Reader, source driver.Record, co
 	if err != nil {
 		return Certificate{}, err
 	}
-	if !matchesEpoch(evidence, cert, hash, *view.At) {
+	if !matchesEpoch(evidence, cert, hash, *view.At) && !forwardEmptyClosure(ctx, r, source, compiled, evidence, cert, hash, *view.At) {
 		return Certificate{}, scopeclosure.ErrCoverage
 	}
 	cert.PublicationDigest = hash
@@ -356,6 +356,36 @@ func providerGenerationsMatch(evidence driver.EdgePropertyCertificate, cert Cert
 	return true
 }
 
+func forwardEmptyClosure(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot, evidence driver.EdgePropertyCertificate, cert Certificate, hash string, at model.Revision) bool {
+	if evidence.PublicationDigest != hash || evidence.StoreID != cert.StoreID || evidence.Incarnation != cert.Incarnation || evidence.Revision != at || evidence.Generation != cert.Revision || evidence.DefinitionsDigest != cert.DefinitionsDigest || evidence.OntologyDigest != cert.OntologyDigest || !evidence.Metadata.Equal(cert.Metadata) || !forwardWorkflowGeneration(evidence.ProviderGenerations, cert.ProviderGenerations, cert.WorkflowNamespace) {
+		return false
+	}
+	for _, overlay := range slices.Sorted(maps.Keys(cert.ClosureDigests)) {
+		image, err := verifyImage(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), true)
+		if err != nil || len(image.Rows) != 0 || len(image.Overlays) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func forwardWorkflowGeneration(evidence, installed map[string]uint64, workflowNamespace string) bool {
+	if workflowNamespace == "" || len(evidence) != len(installed) {
+		return false
+	}
+	current, currentOK := evidence[workflowNamespace]
+	previous, previousOK := installed[workflowNamespace]
+	if !currentOK || !previousOK || current <= previous {
+		return false
+	}
+	for namespace, generation := range installed {
+		if namespace != workflowNamespace && evidence[namespace] != generation {
+			return false
+		}
+	}
+	return true
+}
+
 // ClosureCovers reports the materialized graph interval after installation
 // has been authenticated. Slice 3 publishes an exact graph revision. A
 // property index may remain readable beyond this closure's interval.
@@ -369,10 +399,14 @@ func ReadClosure(ctx context.Context, r Reader, source driver.Record, compiled o
 	if err != nil {
 		return image, err
 	}
-	if !ClosureCovers(r.Snapshot(), cert.Revision) {
-		return image, scopeclosure.ErrCoverage
+	image, err = verifyImage(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), true)
+	if err != nil {
+		return scopeclosure.Image{}, err
 	}
-	return verifyImage(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), true)
+	if !ClosureCovers(r.Snapshot(), cert.Revision) && (len(image.Rows) != 0 || len(image.Overlays) != 0) {
+		return scopeclosure.Image{}, scopeclosure.ErrCoverage
+	}
+	return image, nil
 }
 
 // VerifyInstallation checks every persisted image against the independently
