@@ -35,18 +35,8 @@ func (s *GuardedService) workflowModifyAuthority(ctx context.Context, by model.P
 	if !found {
 		return "", forbidden("workflow project is not authorized")
 	}
-	decisions, err := s.checker.chain.Check(ctx, authority, []authz.CheckRequest{{
-		Caller: caller, Action: authz.Modify,
-		Resource: authz.Resource{Kind: authz.Project, Ref: ref},
-	}})
-	if err != nil {
-		return "", authzError(err)
-	}
-	if len(decisions) != 1 {
-		return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
-	}
-	if decisions[0].Effect != authz.Allow {
-		return "", forbidden("workflow project is not authorized")
+	if err := s.checker.checkWorkflowProject(ctx, authority, caller, ref); err != nil {
+		return "", err
 	}
 	binding, err := s.checker.readAuthorityBinding(ctx, caller, authority, snapshot)
 	if err != nil {
@@ -56,6 +46,23 @@ func (s *GuardedService) workflowModifyAuthority(ctx context.Context, by model.P
 		return "", err
 	}
 	return binding, nil
+}
+
+func (c *Checker) checkWorkflowProject(ctx context.Context, authority *slice, caller authz.Caller, ref model.Ref) error {
+	decisions, err := c.chain.Check(ctx, authority, []authz.CheckRequest{{
+		Caller: caller, Action: authz.Modify,
+		Resource: authz.Resource{Kind: authz.Project, Ref: ref},
+	}})
+	if err != nil {
+		return authzError(err)
+	}
+	if len(decisions) != 1 {
+		return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
+	}
+	if decisions[0].Effect != authz.Allow {
+		return forbidden("workflow project is not authorized")
+	}
+	return nil
 }
 
 // workflowWrite gates provider writes and receipt lookups on current project
@@ -82,4 +89,77 @@ func (s *GuardedService) workflowWrite(ctx context.Context, by model.PrincipalRe
 		return port.WriteOutcome{}, err
 	}
 	return out, nil
+}
+
+// workflowItemWrite checks the requested item before letting the provider look
+// up a receipt or validate the mutation. Its detached publication checks the
+// same permit again on the snapshot guarded by the checkpoint CAS.
+func (s *GuardedService) workflowItemWrite(ctx context.Context, by model.PrincipalRef, item model.Ref, meta model.WriteMeta, write func(context.Context) (port.WriteOutcome, error)) (port.WriteOutcome, error) {
+	if !s.markedNativeWorkflow {
+		return s.workflowWrite(ctx, by, meta.Project, write)
+	}
+	_, snapshot, closeReader, err := s.current(ctx, nil)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	err = s.checker.checkMarkedWorkflowItem(ctx, snapshot, by, item, meta, nil)
+	closeReader()
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	return write(ctx)
+}
+
+// Only the embedded native adapter uses the existing project permit for
+// provider-owned comments and closes. Ordinary Writer policy keeps the
+// original method and resource checks.
+type nativeItemAuthorizer struct{ *Checker }
+
+func (a nativeItemAuthorizer) Authorize(ctx context.Context, stage port.AuthorizationStage, p port.ProposedChange, r port.SnapshotReader) error {
+	if p.Meta.Method != "bead.comment" && p.Meta.Method != "bead.close" {
+		return a.Checker.Authorize(ctx, stage, p, r)
+	}
+	if len(p.Changes) != 1 || p.Changes[0].Resource.Kind != "workflow_item" {
+		return forbidden("workflow item is not authorized")
+	}
+	var change *port.Change
+	if stage != port.AuthorizeReplay {
+		change = &p.Changes[0]
+	}
+	return a.checkMarkedWorkflowItem(ctx, r, p.Principal, p.Changes[0].Resource.Ref, p.Meta, change)
+}
+
+func (c *Checker) checkMarkedWorkflowItem(ctx context.Context, r Snapshot, by model.PrincipalRef, item model.Ref, meta model.WriteMeta, change *port.Change) error {
+	if meta.Scope != nil {
+		ctx = model.WithScope(ctx, *meta.Scope)
+	}
+	caller, err := c.callerFor(ctx, by)
+	if err != nil {
+		return authzError(err)
+	}
+	authority, err := c.load(ctx, r, caller)
+	if err != nil || authority.scopes == nil {
+		return hierarchyUnavailable()
+	}
+	partition, found, err := authority.providerPartition(ctx, item)
+	if err != nil {
+		return hierarchyUnavailable()
+	}
+	if !found || partition != meta.Project {
+		return forbidden("workflow item is not authorized")
+	}
+	target, member, err := authority.targetBinding(ctx, authz.Resource{Kind: authz.Bead, Ref: item})
+	if err != nil {
+		return hierarchyUnavailable()
+	}
+	if !member {
+		return forbidden("workflow item is not authorized")
+	}
+	if change != nil {
+		if err := checkProviderImages(*change, meta.Method, partition); err != nil {
+			return err
+		}
+	}
+	authority.selected = &target
+	return c.checkWorkflowProject(ctx, authority, caller, model.Ref{ID: target.ID})
 }

@@ -28,9 +28,10 @@ func NodeIdentityOptions(store driver.Store, hook pipeline.PrefixResolver) []pip
 // NodeIdentityBinding shares the authenticated catalog observation between
 // the checker, Writer and service that use the same exclusive lease.
 type NodeIdentityBinding struct {
-	store    driver.Store
-	verifier *scopemigration.IdentityVerifier
-	unmarked bool
+	store            driver.Store
+	verifier         *scopemigration.IdentityVerifier
+	unmarked         bool
+	workflowOntology OntologySourceLocator
 }
 
 // BindNodeIdentity authenticates the catalog at the head owned by a newly
@@ -47,11 +48,20 @@ func BindNodeIdentity(ctx context.Context, store driver.Store, incarnation strin
 	if err != nil {
 		return NodeIdentityBinding{}, err
 	}
-	return NodeIdentityBinding{store: store, verifier: verifier, unmarked: epoch == nil}, nil
+	binding := NodeIdentityBinding{store: store, verifier: verifier, unmarked: epoch == nil}
+	if epoch != nil {
+		binding.workflowOntology = StaticOntologySource(model.RefByID(epoch.Pins.SourceOntologyID, model.Natural64(0)))
+	}
+	return binding, nil
 }
 
 // Unmarked reports whether the lease was bound to a verified absent marker.
 func (b NodeIdentityBinding) Unmarked() bool { return b.unmarked }
+
+// WorkflowOntologySource locates the durable declaration authenticated at migration.
+func (b NodeIdentityBinding) WorkflowOntologySource() OntologySourceLocator {
+	return b.workflowOntology
+}
 
 // Options wires the Writer and service to the verifier used at startup.
 func (b NodeIdentityBinding) Options(hook pipeline.PrefixResolver) ([]pipeline.Option, Option) {

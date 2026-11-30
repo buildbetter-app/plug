@@ -181,15 +181,21 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	}
 	if config.Workflow != nil {
 		serviceOptions = append(serviceOptions, service.WithWorkflow(config.Workflow))
+		if source := checker.boundIdentity.WorkflowOntologySource(); source != nil {
+			serviceOptions = append(serviceOptions,
+				service.WithWorkflowOntologySource(source, true),
+				service.WithNativeWorkflowAuthorizer(nativeItemAuthorizer{checker}, nil))
+		}
 	}
 	domain := service.New(config.Store, config.Lease, writer, serviceOptions...)
 	guarded := &GuardedService{
-		delegate:        domain,
-		checker:         checker,
-		lease:           config.Lease,
-		commitEmpty:     domain.CommitClaimNextEmpty,
-		claimNextPage:   domain.ClaimNextReadyPage,
-		readyCandidates: domain.ReadyCandidates,
+		delegate:             domain,
+		markedNativeWorkflow: config.Workflow != nil && !checker.boundIdentity.Unmarked(),
+		checker:              checker,
+		lease:                config.Lease,
+		commitEmpty:          domain.CommitClaimNextEmpty,
+		claimNextPage:        domain.ClaimNextReadyPage,
+		readyCandidates:      domain.ReadyCandidates,
 	}
 	registry, err := rpc.NewRegistry()
 	if err != nil {

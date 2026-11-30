@@ -72,6 +72,21 @@ func providerImageMatches(raw json.RawMessage, id, partition string) bool {
 	return err == nil && seenID && seenPartition
 }
 
+func checkProviderImages(change port.Change, method, partition string) error {
+	if !providerImageMatches(change.Before, change.Resource.Ref.ID, partition) {
+		return forbidden("source workflow pre-image changed")
+	}
+	after := bytes.TrimSpace(change.After)
+	if len(after) == 0 || bytes.Equal(after, []byte("null")) {
+		if change.Op.Kind != model.OpClose && method != "bead.close" {
+			return forbidden("source workflow post-image required")
+		}
+	} else if !providerImageMatches(after, change.Resource.Ref.ID, partition) {
+		return forbidden("source workflow post-image changed")
+	}
+	return nil
+}
+
 func sourceAuthorizationSlice(ctx context.Context, base *slice, stage port.AuthorizationStage, proposal port.ProposedChange) (authz.Slice, error) {
 	projects := map[string]authz.ProjectBinding{}
 	for _, change := range proposal.Changes {
@@ -97,16 +112,8 @@ func sourceAuthorizationSlice(ctx context.Context, base *slice, stage port.Autho
 				return nil, forbidden("source workflow membership is unavailable")
 			}
 			if stage != port.AuthorizeReplay {
-				if !providerImageMatches(change.Before, change.Resource.Ref.ID, partition) {
-					return nil, forbidden("source workflow pre-image changed")
-				}
-				after := bytes.TrimSpace(change.After)
-				if len(after) == 0 || bytes.Equal(after, []byte("null")) {
-					if change.Op.Kind != model.OpClose && proposal.Meta.Method != "bead.close" {
-						return nil, forbidden("source workflow post-image required")
-					}
-				} else if !providerImageMatches(after, change.Resource.Ref.ID, partition) {
-					return nil, forbidden("source workflow post-image changed")
+				if err := checkProviderImages(change, proposal.Meta.Method, partition); err != nil {
+					return nil, err
 				}
 			}
 			continue

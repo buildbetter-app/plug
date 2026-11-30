@@ -23,12 +23,13 @@ import (
 // authorization boundary that the generic service intentionally does not own.
 // Writes remain authorized by the same Checker installed in pipeline.Writer.
 type GuardedService struct {
-	delegate        rpc.Service
-	checker         *Checker
-	lease           driver.ActiveLease
-	commitEmpty     func(context.Context, model.PrincipalRef, service.ClaimNextRequest, model.WriteMeta, port.ClaimNextReadyProbe) (port.WriteOutcome, error)
-	claimNextPage   func(context.Context, model.PrincipalRef, service.ReadyRequest) (service.BeadPage, error)
-	readyCandidates func(context.Context, model.PrincipalRef, service.ReadyRequest, driver.Reader) ([]service.Bead, error)
+	delegate             rpc.Service
+	markedNativeWorkflow bool
+	checker              *Checker
+	lease                driver.ActiveLease
+	commitEmpty          func(context.Context, model.PrincipalRef, service.ClaimNextRequest, model.WriteMeta, port.ClaimNextReadyProbe) (port.WriteOutcome, error)
+	claimNextPage        func(context.Context, model.PrincipalRef, service.ReadyRequest) (service.BeadPage, error)
+	readyCandidates      func(context.Context, model.PrincipalRef, service.ReadyRequest, driver.Reader) ([]service.Bead, error)
 }
 
 var _ rpc.Service = (*GuardedService)(nil)
@@ -884,7 +885,7 @@ func claimNextCandidateConflict(err error) bool {
 }
 func (s *GuardedService) CommentWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CommentRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
+		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context) (port.WriteOutcome, error) {
 			return s.delegate.CommentWithOutcome(ctx, by, req, meta)
 		})
 	}
@@ -892,7 +893,7 @@ func (s *GuardedService) CommentWithOutcome(ctx context.Context, by model.Princi
 }
 func (s *GuardedService) CloseWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CloseRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
+		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context) (port.WriteOutcome, error) {
 			return s.delegate.CloseWithOutcome(ctx, by, req, meta)
 		})
 	}
