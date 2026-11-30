@@ -404,7 +404,7 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Kind != "edge" {
 		t.Fatalf("expected migrated membership edge: %v, %v", rows, err)
 	}
-	witness := model.Commit{Revision: commit.Revision, Results: []model.OpResult{
+	retained := model.Commit{Revision: commit.Revision, Results: []model.OpResult{
 		{Ref: rows[0].Ref, Revision: rows[0].Revision, Record: rows[0].Body},
 		{Ref: ref(parent + ".1"), Revision: commit.Revision, Record: testJSON(t, map[string]any{
 			"id": parent + ".1", "name": "Readable child", "createdBy": actor, "lease": map[string]any{"principal": actor},
@@ -422,7 +422,7 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	if err := rpc.BindService(reg, rt.Service); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Register("ontology.apply", func(context.Context, rpc.Call) (any, error) { return witness, nil }); err != nil {
+	if err := reg.Register("ontology.apply", func(context.Context, rpc.Call) (any, error) { return retained, nil }); err != nil {
 		t.Fatal(err)
 	}
 	s, err := rpc.NewForLease(ctx, reg, rpc.Config{Incarnation: after.Incarnation})
@@ -445,10 +445,10 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 		bytes.Contains(childBody, []byte("parent payload")) || bytes.Count(childBody, []byte(`"projects":[]`)) != 2 {
 		t.Fatalf("child record lost readable fields or disclosed its parent: %s", childBody)
 	}
-	if !bytes.Contains(witness.Results[1].Record, []byte("parent payload")) || !bytes.Contains(witness.Results[1].Record, testJSON(t, ref(parent))) {
+	if !bytes.Contains(retained.Results[1].Record, []byte("parent payload")) || !bytes.Contains(retained.Results[1].Record, testJSON(t, ref(parent))) {
 		t.Fatal("actor or parent projection changed the original child record")
 	}
-	if witness.Results[1].PrefixDecision.Parent != parent || len(witness.Results[0].Record) == 0 || len(witness.Warnings[0].Details) == 0 {
+	if retained.Results[1].PrefixDecision.Parent != parent || len(retained.Results[0].Record) == 0 || len(retained.Warnings[0].Details) == 0 {
 		t.Fatal("projection mutated the handler's retained value")
 	}
 }
