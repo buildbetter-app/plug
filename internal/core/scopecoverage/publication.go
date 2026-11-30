@@ -322,35 +322,34 @@ func verifiedCertificate(ctx context.Context, r Reader, source driver.Record, co
 func matchesEpoch(evidence driver.EdgePropertyCertificate, cert Certificate, hash string, at model.Revision) bool {
 	return evidence.PublicationDigest == hash && validHash(hash) && evidence.StoreID == cert.StoreID && evidence.Incarnation == cert.Incarnation && evidence.Revision == at &&
 		evidence.Generation == cert.Revision && evidence.DefinitionsDigest == cert.DefinitionsDigest && evidence.OntologyDigest == cert.OntologyDigest &&
-		providerGenerationsMatch(evidence.ProviderGenerations, cert.ProviderGenerations, cert.WorkflowNamespace) && evidence.Metadata.Equal(cert.Metadata)
+		providerGenerationsMatch(evidence, cert, hash) && evidence.Metadata.Equal(cert.Metadata)
 }
 
-// providerGenerationsMatch accepts an atomically refreshed workflow
-// contributor while retaining the installed closure certificate as the
-// binding for its materialized images. A workflow item publication advances
-// the provider generation in the edge-property epoch in the same transaction
-// as its checkpoint mutation. Other contributors remain exact pins, and a
-// workflow generation can only move forward from the installed value.
-func providerGenerationsMatch(evidence, installed map[string]uint64, workflowNamespace string) bool {
-	if maps.Equal(evidence, installed) {
+// providerGenerationsMatch keeps the exact contributor fence for graph
+// publications. A forward workflow generation is accepted only when the
+// storage driver supplies a receipt-only proof whose immutable item and
+// relation sections remain unchanged.
+func providerGenerationsMatch(evidence driver.EdgePropertyCertificate, cert Certificate, hash string) bool {
+	if maps.Equal(evidence.ProviderGenerations, cert.ProviderGenerations) {
 		return true
 	}
-	if workflowNamespace == "" {
+	progress := evidence.ReceiptProgress
+	if progress == nil || cert.WorkflowNamespace == "" || progress.Namespace != cert.WorkflowNamespace || progress.PublicationDigest != hash || progress.StoreID != cert.StoreID || progress.Incarnation != cert.Incarnation || progress.Installation != cert.Revision || progress.Through <= progress.Base {
 		return false
 	}
-	workflowGeneration, ok := evidence[workflowNamespace]
-	installedWorkflowGeneration, installedOK := installed[workflowNamespace]
-	if !ok || !installedOK || workflowGeneration <= installedWorkflowGeneration {
+	installedWorkflowGeneration, installed := cert.ProviderGenerations[progress.Namespace]
+	evidenceWorkflowGeneration, observed := evidence.ProviderGenerations[progress.Namespace]
+	if !installed || !observed || installedWorkflowGeneration != progress.Base || evidenceWorkflowGeneration != progress.Through || evidence.ObservedInventory[progress.Namespace] != progress.Through {
 		return false
 	}
-	if len(evidence) != len(installed) {
+	if len(evidence.ProviderGenerations) != len(cert.ProviderGenerations) {
 		return false
 	}
-	for namespace, generation := range installed {
-		if namespace == workflowNamespace {
+	for namespace, generation := range cert.ProviderGenerations {
+		if namespace == progress.Namespace {
 			continue
 		}
-		if evidence[namespace] != generation {
+		if evidence.ProviderGenerations[namespace] != generation {
 			return false
 		}
 	}

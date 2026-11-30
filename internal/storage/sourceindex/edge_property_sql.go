@@ -145,11 +145,29 @@ func (d Dialect) PropertyCoverage(ctx context.Context, tx SQL, meta driver.Meta,
 	if requireRelations && at > e.RelationThrough {
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
+	if requireRelations {
+		return e.coverageCertificate(meta, at), nil
+	}
 	return e.certificate(meta, at), nil
 }
 
 func (e propertyEpoch) certificate(meta driver.Meta, at uint64) driver.EdgePropertyCertificate {
 	return driver.EdgePropertyCertificate{ObservedInventory: e.observed, PublicationDigest: e.Publication, StoreID: meta.StoreID, Incarnation: meta.Incarnation, Revision: model.Natural64(at), Generation: model.Natural64(e.Generation), OntologyDigest: e.Ontology, DefinitionsDigest: e.Definitions, ProviderGenerations: e.Sources.Contributors, Metadata: e.Sources.Metadata}
+}
+
+func (e propertyEpoch) coverageCertificate(meta driver.Meta, at uint64) driver.EdgePropertyCertificate {
+	c := e.certificate(meta, at)
+	if e.receiptProgress == nil || !e.receiptProgress.Covers(c) {
+		return c
+	}
+	c.ProviderGenerations = maps.Clone(c.ProviderGenerations)
+	c.ProviderGenerations[e.receiptProgress.Namespace] = e.receiptProgress.Through
+	c.ReceiptProgress = &driver.EdgePropertyReceiptProgress{
+		StoreID: e.receiptProgress.StoreID, Incarnation: e.receiptProgress.Incarnation,
+		PublicationDigest: e.receiptProgress.Publication, Installation: model.Natural64(e.receiptProgress.Installation),
+		Namespace: e.receiptProgress.Namespace, Base: e.receiptProgress.Base, Through: e.receiptProgress.Through,
+	}
+	return c
 }
 
 // PropertyInstallation reads the exact persisted epoch, even when its current
@@ -255,7 +273,7 @@ func (d Dialect) verifyPropertyBuild(ctx context.Context, tx SQL, build *driver.
 // PublishProperties runs once per graph publication under the Head fence.
 // A generation's through_revision advances only after all affected rows have
 // been replaced, so an older binary cannot inadvertently extend coverage.
-func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta, at uint64, stage *PropertyStage, records map[string]*driver.Record, identities map[string]driver.Record, decls map[string]Declaration, writes map[string]driver.Checkpoint) error {
+func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta, at uint64, stage *PropertyStage, records map[string]*driver.Record, identities map[string]driver.Record, decls map[string]Declaration, writes map[string]driver.Checkpoint, receiptOnly bool) error {
 	head, err := meta.Head.Uint64()
 	if err != nil {
 		return err
@@ -347,7 +365,7 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 		// Keep every provider contributor at the generation staged by this
 		// transaction so a cold CompileStoredOntology sees the same inventory.
 		contributorsChanged := false
-		if len(writes) != 0 && len(e.Sources.Contributors) != 0 {
+		if !receiptOnly && len(writes) != 0 && len(e.Sources.Contributors) != 0 {
 			e.Sources.Contributors = maps.Clone(e.Sources.Contributors)
 			for namespace, write := range writes {
 				if _, admitted := e.Sources.Contributors[namespace]; !admitted {
@@ -402,7 +420,9 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			var wire any = e.Sources.Contributors
 			if e.Sources.Metadata != nil {
 				progress := e.receiptProgress
-				if progress != nil && !progress.Covers(e.certificate(meta, at)) {
+				if _, workflowChanged := writes[driver.SourcePlaneWorkflowNamespaceV1]; workflowChanged {
+					progress = nil
+				} else if progress != nil && !progress.Covers(e.certificate(meta, at)) {
 					progress = nil
 				}
 				wire = []propertyProviderState{{CheckpointSources: e.Sources, ReceiptProgress: progress}}

@@ -90,6 +90,19 @@ type EdgePropertyBuild struct {
 	Metadata            *checkpointmeta.Contract `json:"metadata,omitempty"`
 }
 
+// EdgePropertyReceiptProgress authenticates a workflow checkpoint advance
+// whose item and relation sections were proven unchanged by the receipt-only
+// envelope check. It is live reader evidence and never part of the immutable
+// edge-property installation digest.
+type EdgePropertyReceiptProgress struct {
+	StoreID           StoreID
+	Incarnation       string
+	PublicationDigest string
+	Installation      model.Revision
+	Namespace         string
+	Base, Through     uint64
+}
+
 type EdgePropertyCertificate struct {
 	// ObservedInventory is the complete current snapshot to fence a dependent
 	// write. It is separate from the immutable installation and its digest.
@@ -102,7 +115,8 @@ type EdgePropertyCertificate struct {
 	OntologyDigest      string
 	DefinitionsDigest   string
 	ProviderGenerations map[string]uint64
-	Metadata            *checkpointmeta.Contract `json:"metadata,omitempty"`
+	Metadata            *checkpointmeta.Contract     `json:"metadata,omitempty"`
+	ReceiptProgress     *EdgePropertyReceiptProgress `json:"-"`
 }
 
 // Lookup chooses the declaration in Project's effective catalog and matches

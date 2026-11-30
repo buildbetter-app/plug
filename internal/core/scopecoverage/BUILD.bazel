@@ -1,4 +1,4 @@
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "scopecoverage",
@@ -12,6 +12,13 @@ go_library(
         "//internal/core/scopeclosure",
         "//internal/storage/driver",
     ],
+)
+
+go_test(
+    name = "scopecoverage_test",
+    srcs = ["publication_test.go"],
+    embed = [":scopecoverage"],
+    deps = ["//internal/core/model", "//internal/storage/driver"],
 )
 
 filegroup(

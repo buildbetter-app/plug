@@ -136,7 +136,7 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 		root = *prior[len(prior)-1]
 		root.at = at
 		contributorsChanged := false
-		if len(t.checkpointWrites) != 0 && len(root.cert.ProviderGenerations) != 0 {
+		if !t.checkWorkflowReceipts && len(t.checkpointWrites) != 0 && len(root.cert.ProviderGenerations) != 0 {
 			root.cert.ProviderGenerations = maps.Clone(root.cert.ProviderGenerations)
 			for namespace, write := range t.checkpointWrites {
 				if _, admitted := root.cert.ProviderGenerations[namespace]; !admitted {
@@ -320,6 +320,17 @@ func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRel
 	for key := range c.ProviderGenerations {
 		if _, present := c.ObservedInventory[key]; !present {
 			c.ObservedInventory[key] = 0
+		}
+	}
+	if requireRelations {
+		if progress := r.state.receiptProgress; progress != nil && progress.Covers(root.cert) {
+			c.ProviderGenerations = maps.Clone(c.ProviderGenerations)
+			c.ProviderGenerations[progress.Namespace] = progress.Through
+			c.ReceiptProgress = &driver.EdgePropertyReceiptProgress{
+				StoreID: progress.StoreID, Incarnation: progress.Incarnation,
+				PublicationDigest: progress.Publication, Installation: model.Natural64(progress.Installation),
+				Namespace: progress.Namespace, Base: progress.Base, Through: progress.Through,
+			}
 		}
 	}
 	c.Revision = model.Natural64(r.at)

@@ -628,7 +628,7 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		if err = sourcePlan.Publish(ctx, c); err != nil {
 			return err
 		}
-		if err = sourceindex.SQLite.PublishProperties(ctx, c, meta, head+1, &t.propertyStage, t.records, t.sourceIdentities, t.sourceOverlay.Declarations, t.checkpointWrites); err != nil {
+		if err = sourceindex.SQLite.PublishProperties(ctx, c, meta, head+1, &t.propertyStage, t.records, t.sourceIdentities, t.sourceOverlay.Declarations, t.checkpointWrites, t.checkWorkflowReceipts); err != nil {
 			return err
 		}
 		for _, v := range t.derived {
