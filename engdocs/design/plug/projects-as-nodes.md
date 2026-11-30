@@ -396,12 +396,11 @@ a reverse proxy that routes by hostname. The empty authority form
 `plug:///<id-or-slug>` addresses the caller's configured default ledger.
 Browsers use `https://<authority>/<id-or-slug>[?rev=<natural>]` with the
 same node lookup, revision and authorization rules. Serving the HTTPS mirror
-publicly is a separate deployment decision pending Nikhil. The current
-authenticated host integration in `node_http.go` requires `request.TLS`.
-Terminating TLS at the hostname-routing proxy and forwarding plain HTTP to
-the listener leaves that field empty. The remote-access decision must
-resolve this with either trusted-proxy configuration or TLS on the listener.
-The stock CLI uses its existing loopback transport.
+publicly is a separate deployment decision pending Nikhil. The listener may
+terminate TLS itself or receive HTTPS through a trusted proxy. The effective
+scheme and authority used by node HTTP checks are defined in
+[HTTPS transport modes](https-transport-modes.md). The stock CLI uses its
+existing loopback transport.
 
 ```text
 plug://plug.example.com/0000000001

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/server/transport/mcp"
 )
@@ -51,7 +52,7 @@ func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return false
 	}
-	if r.Host != h.authority || r.TLS == nil {
+	if authn.EffectiveHost(r) != h.authority || authn.EffectiveScheme(r) != "https" {
 		// The existing UI route redirects its directory name to /ui/. A
 		// request outside the HTTPS node authority still uses that route.
 		if path == "/ui" {
@@ -60,7 +61,7 @@ func (h nodeHTTP) serve(w http.ResponseWriter, r *http.Request) bool {
 		http.NotFound(w, r)
 		return true
 	}
-	u, err := model.ParseNodeURI("https://" + r.Host + r.URL.RequestURI())
+	u, err := model.ParseNodeURI("https://" + authn.EffectiveHost(r) + r.URL.RequestURI())
 	var refusal *model.Error
 	if err != nil && (!errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported) {
 		http.NotFound(w, r)

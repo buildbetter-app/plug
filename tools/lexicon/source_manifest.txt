@@ -45,6 +45,7 @@ engdocs/design/plug/contracts/openrpc.json
 engdocs/design/plug/current-and-desired-state.md
 engdocs/design/plug/decisions-needed.md
 engdocs/design/plug/design.md
+engdocs/design/plug/https-transport-modes.md
 engdocs/design/plug/projects-as-nodes.md
 engdocs/design/plug/p6-proxy-cleanup-census.md
 engdocs/design/plug/review-2026-10-27.md
@@ -2210,6 +2211,8 @@ internal/server/authn/http.go
 internal/server/authn/http_test.go
 internal/server/authn/session.go
 internal/server/authn/session_test.go
+internal/server/authn/transport.go
+internal/server/authn/transport_test.go
 internal/server/authzrpc/BUILD.bazel
 internal/server/authzrpc/README.md
 internal/server/authzrpc/atomic_close_test.go

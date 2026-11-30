@@ -1,8 +1,17 @@
 package composition
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseConfigSupportsFlatAndNestedAliases(t *testing.T) {
@@ -127,5 +136,61 @@ func TestParseConfigSelectsOnlyProtectedInstalledOntologyIdentity(t *testing.T) 
 		if _, err := ParseConfig([]byte(data)); err == nil {
 			t.Fatalf("accepted invalid installed source configuration %q", data)
 		}
+	}
+}
+
+func TestParseConfigValidatesTransportModesAndAuthGuardrail(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+		want string
+	}{
+		{"missing mode", "transport:\n  trusted_proxies: [192.0.2.0/24]\n", "transport mode"},
+		{"trusted empty", "auth.mode: authenticated\ntransport:\n  mode: trusted-proxy\n  trusted_proxies: []\n", "malformed config value"},
+		{"trusted invalid CIDR", "auth.mode: authenticated\ntransport:\n  mode: trusted-proxy\n  trusted_proxies: [not-a-cidr]\n", "valid CIDRs"},
+		{"native missing cert", "auth.mode: authenticated\ntransport:\n  mode: native-tls\n", "cert_file"},
+		{"anonymous guardrail", "transport:\n  mode: trusted-proxy\n  trusted_proxies: [192.0.2.0/24]\n", "requires auth.mode authenticated"},
+		{"unknown mode", "auth.mode: authenticated\ntransport:\n  mode: plain\n  trusted_proxies: [192.0.2.0/24]\n", "native-tls or trusted-proxy"},
+		{"explicit empty mode", "auth.mode: authenticated\ntransport:\n  mode: \"\"\n", "transport mode must be native-tls or trusted-proxy"},
+		{"empty transport section", "auth.mode: authenticated\ntransport:\n", "transport mode must be native-tls or trusted-proxy"},
+		{"empty transport map", "auth.mode: authenticated\ntransport: {}\n", "transport mode must be native-tls or trusted-proxy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseConfig([]byte(tc.data))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error=%v want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeTransportLoadsGeneratedCertificateAndEnforcesTLS12(t *testing.T) {
+	dir := t.TempDir()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	certDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		DNSNames: []string{"ledger.example"}, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), DNSNames: []string{"ledger.example"}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := normalizeTransport(&TransportConfig{Mode: "native-tls", CertFile: certPath, KeyFile: keyPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.TLS == nil || config.TLS.MinVersion != tls.VersionTLS12 || len(config.TLS.Certificates) != 1 {
+		t.Fatalf("loaded TLS config=%+v", config.TLS)
 	}
 }

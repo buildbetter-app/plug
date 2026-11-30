@@ -60,6 +60,9 @@ type Admitter interface {
 
 type Config struct {
 	Provider Provider
+	// Transport is the listener's explicit native TLS or trusted-proxy mode.
+	// An empty mode retains the historical direct HTTP/TLS behavior.
+	Transport TransportConfig
 	// CoreSessions is an explicitly trusted host authority for opaque Plug
 	// sessions issued after a verified interactive login. Ordinary Provider
 	// claims, including User identities, never supply this authority.
@@ -74,10 +77,11 @@ type Config struct {
 }
 
 type Authenticator struct {
-	provider Provider
-	sessions CoreSessionSource
-	authz    func() bool
-	cross    CrossOriginAuthorizer
+	provider  Provider
+	sessions  CoreSessionSource
+	authz     func() bool
+	cross     CrossOriginAuthorizer
+	transport TransportConfig
 }
 
 func New(config Config) (*Authenticator, error) {
@@ -93,7 +97,7 @@ func New(config Config) (*Authenticator, error) {
 			}
 		}
 	}
-	a := &Authenticator{provider: config.Provider, sessions: config.CoreSessions, authz: config.AuthorizationInstalled, cross: config.CrossOriginAuthorizer}
+	a := &Authenticator{provider: config.Provider, sessions: config.CoreSessions, authz: config.AuthorizationInstalled, cross: config.CrossOriginAuthorizer, transport: config.Transport}
 	if !a.configured() && a.hasAuthorization() {
 		return nil, ErrAuthzRequiresAuthn
 	}
