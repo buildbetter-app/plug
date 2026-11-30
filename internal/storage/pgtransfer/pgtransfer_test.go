@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,12 +23,14 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
 	sqlitestore "github.com/buildbetter-app/plugs/internal/storage/sqlite"
+	"github.com/buildbetter-app/plugs/internal/testclock"
 )
 
-// testDSNEnv names an administrative PostgreSQL URL. The real-engine tests
-// create one disposable database per test on that server and drop it after.
-// Without it they skip; the unit tests never need PostgreSQL. The URL is never
-// logged.
+// testDSNEnv optionally names an administrative PostgreSQL URL. With it, the
+// real-engine tests create one disposable database per test on that server and
+// drop it after. Without it, each such test starts its own owned loopback
+// PostgreSQL through testclock.PostgresDSN, so no real-engine test is ever
+// skipped. The URL is never logged.
 const testDSNEnv = "PLUG_PGTRANSFER_TEST_DSN"
 
 func testContext(t *testing.T) context.Context {
@@ -37,17 +40,21 @@ func testContext(t *testing.T) context.Context {
 	return ctx
 }
 
-// freshTarget creates an empty, disposable PostgreSQL database and returns its
-// connection string, or skips when no test server is configured.
+// freshTarget returns the connection string of an empty, disposable PostgreSQL
+// database. With PLUG_PGTRANSFER_TEST_DSN set it creates a database on that
+// server; otherwise it starts an owned, loopback-only PostgreSQL container whose
+// only database is new and is removed with the container when the test ends.
 func freshTarget(t *testing.T) string {
 	t.Helper()
 	admin := os.Getenv(testDSNEnv)
 	if admin == "" {
-		t.Skipf("%s is not set; the real-PostgreSQL transfer tests need a disposable server", testDSNEnv)
+		return testclock.PostgresDSN(t)
 	}
 	u, err := url.Parse(admin)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		t.Skipf("%s must be a postgres:// URL", testDSNEnv)
+		// A configured value that is unusable is a failure, never a skip, and it is
+		// not echoed: it may carry a credential.
+		t.Fatalf("%s must be a postgres:// URL", testDSNEnv)
 	}
 	// Administrative failures are reduced like production ones: the raw error can
 	// carry the administrative user, host or password.
@@ -220,16 +227,56 @@ func openFixtureStore(t *testing.T, ctx context.Context) (string, driver.Store, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := store.Lease(ctx, "fixture", time.Minute)
+	// The SQLite driver accepts a lease lifetime in (0, driver.LeaseTTL] only, and
+	// its local timer ends the lease at that deadline unless something renews it.
+	lease, err := store.Lease(ctx, "fixture", driver.LeaseTTL)
 	if err != nil {
 		_ = store.Close()
 		t.Fatal(err)
 	}
+	stop := keepLeaseAlive(lease)
+	fixtureRenewals.Store(lease, stop)
+	t.Cleanup(stop)
 	return path, store, lease
+}
+
+// fixtureRenewals maps a fixture lease to the function that stops its heartbeat.
+var fixtureRenewals sync.Map
+
+// keepLeaseAlive renews lease in the background until the returned function is
+// called, so a slow fixture cannot outlive the driver's ten-second lease. The
+// function is idempotent and waits for the heartbeat to end. A failed renewal is
+// not reported here: the fixture's own next write fails and says why.
+func keepLeaseAlive(lease driver.ActiveLease) func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(driver.LeaseTTL / 5)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), driver.LeaseTTL)
+				_ = lease.Renew(ctx)
+				cancel()
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(stop) })
+		<-done
+	}
 }
 
 func closeFixtureStore(t *testing.T, ctx context.Context, store driver.Store, lease driver.ActiveLease) {
 	t.Helper()
+	// End the heartbeat first, so no renewal is in flight when the lease is released.
+	if stop, ok := fixtureRenewals.LoadAndDelete(lease); ok {
+		stop.(func())()
+	}
 	if err := lease.Release(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +572,10 @@ func TestRedactDSNDropsEveryCredential(t *testing.T) {
 
 func TestQueryFieldsEncodeLikeTheStockDriver(t *testing.T) {
 	enc := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
-	base := driver.Version{Ref: ref("pl-q"), Revision: model.Natural64(3), Base: true, Body: []byte(`{"type":"task","project":null,"status":"open"}`)}
+	// A version carries the principal that wrote it, and the stock encoding refuses
+	// an empty kind; give every projection fixture a valid one.
+	author := model.PrincipalRef{Kind: "system", ID: "fixture"}
+	base := driver.Version{Ref: ref("pl-q"), Revision: model.Natural64(3), Principal: author, Base: true, Body: []byte(`{"type":"task","project":null,"status":"open"}`)}
 	raw, err := json.Marshal(base)
 	if err != nil {
 		t.Fatal(err)
@@ -542,7 +592,7 @@ func TestQueryFieldsEncodeLikeTheStockDriver(t *testing.T) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("base projection %v, want %v", got, want)
 	}
-	patch := driver.Version{Ref: ref("pl-q"), Revision: model.Natural64(4), Patch: []byte(`[{"op":"replace","path":"","value":{"type":"epic"}}]`)}
+	patch := driver.Version{Ref: ref("pl-q"), Revision: model.Natural64(4), Principal: author, Patch: []byte(`[{"op":"replace","path":"","value":{"type":"epic"}}]`)}
 	raw, err = json.Marshal(patch)
 	if err != nil {
 		t.Fatal(err)
@@ -550,7 +600,7 @@ func TestQueryFieldsEncodeLikeTheStockDriver(t *testing.T) {
 	if fields, err = queryFields(raw); err != nil || !bytes.Contains(fields, []byte(enc("epic"))) {
 		t.Fatalf("patch projection %s (%v)", fields, err)
 	}
-	broken := driver.Version{Ref: ref("pl-q"), Revision: model.Natural64(5), Base: true, Body: []byte(`not json`)}
+	broken := driver.Version{Ref: ref("pl-q"), Revision: model.Natural64(5), Principal: author, Base: true, Body: []byte(`not json`)}
 	raw, err = json.Marshal(broken)
 	if err != nil {
 		t.Fatal(err)
@@ -558,7 +608,7 @@ func TestQueryFieldsEncodeLikeTheStockDriver(t *testing.T) {
 	if fields, err = queryFields(raw); err != nil || !bytes.Contains(fields, []byte(`"body_error":true`)) {
 		t.Fatalf("undecodable body projection %s (%v)", fields, err)
 	}
-	gone := driver.Version{Ref: ref("pl-q"), Revision: model.Natural64(6), Deleted: true}
+	gone := driver.Version{Ref: ref("pl-q"), Revision: model.Natural64(6), Principal: author, Deleted: true}
 	raw, err = json.Marshal(gone)
 	if err != nil {
 		t.Fatal(err)

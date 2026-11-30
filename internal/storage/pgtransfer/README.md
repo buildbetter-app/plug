@@ -307,10 +307,21 @@ standalone verify), a provisioned target meeting zero
 stock `Open` calls, a partly initialized schema refused untouched, a leased target
 refused before the stock `Open`, a foreign table lock, competing
 imports, lease epoch and renewal, unexpected objects, receipt states, an allocator
-published by ordinary writes, definition-only edge-property coverage). The real-PostgreSQL tests skip unless `PLUG_PGTRANSFER_TEST_DSN` holds an
-administrative `postgres://` URL; each test creates and drops its own database.
+published by ordinary writes, definition-only edge-property coverage). No
+real-PostgreSQL test is ever skipped. Without configuration each one starts its own
+owned, loopback-only PostgreSQL container through `//internal/testclock`, whose
+only database is new and goes with the container when the test ends. To use an
+existing server instead, set `PLUG_PGTRANSFER_TEST_DSN` to an administrative
+`postgres://` URL; each test then creates and drops its own database there, and a
+value that is not a `postgres://` URL fails the test rather than skipping it.
+SQLite fixtures take their lease for `driver.LeaseTTL`, the most the SQLite driver
+allows, and a background heartbeat keeps it alive until the fixture is closed.
 
 ```sh
+bazel --ignore_all_rc_files test //internal/storage/pgtransfer:pgtransfer_test \
+  --test_output=all --test_arg=-test.v
+
+# or against an existing disposable server:
 PLUG_PGTRANSFER_TEST_DSN=postgres://... bazel --ignore_all_rc_files test \
   //internal/storage/pgtransfer:pgtransfer_test --test_env=PLUG_PGTRANSFER_TEST_DSN \
   --test_output=all --test_arg=-test.v

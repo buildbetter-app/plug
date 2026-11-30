@@ -18,9 +18,11 @@ go_library(
     ],
 )
 
-# The real-PostgreSQL cases need a disposable server: pass an administrative
-# postgres:// URL in PLUG_PGTRANSFER_TEST_DSN (bazel --test_env). Without it
-# they skip and only the pure unit cases run.
+# The real-PostgreSQL cases run against a disposable server. Without
+# PLUG_PGTRANSFER_TEST_DSN each starts its own owned loopback PostgreSQL through
+# //internal/testclock, so none is skipped. To use an existing server instead,
+# pass an administrative postgres:// URL in PLUG_PGTRANSFER_TEST_DSN
+# (bazel --test_env).
 go_test(
     name = "pgtransfer_test",
     srcs = glob(["*_test.go"]),
@@ -36,6 +38,7 @@ go_test(
         "//internal/storage/driver",
         "//internal/storage/postgres",
         "//internal/storage/sqlite",
+        "//internal/testclock",
         "@com_github_jackc_pgx_v5//:pgx",
         "@com_github_jackc_pgx_v5//pgconn:pgconn",
     ],
