@@ -85,7 +85,7 @@ func sqliteSparseScopePlan(p driver.ScopeReadyPlan) bool {
 		case strings.HasPrefix(detail, "search "):
 			if !grants || memberProbe || !strings.HasPrefix(detail, "search scope_ready_live_order ") ||
 				!strings.Contains(detail, "covering index scope_ready_live_member ") ||
-				!strings.Contains(detail, "(incarnation=? and generation=? and scope_key=? and member_id=?)") {
+				!sqliteMemberProbe.MatchString(detail) {
 				return false
 			}
 			memberProbe = true
@@ -145,6 +145,7 @@ func postgresScopePlan(p driver.ScopeReadyPlan, sparse bool) bool {
 }
 
 var (
+	sqliteMemberProbe     = regexp.MustCompile(`\(incarnation=\? and generation=\? and scope_key=\? and member_id=\?(?: and order_key>\?)?\)`)
 	postgresGrantEquality = regexp.MustCompile(`(?i)\bmember_id\s*=\s*(?:grants\.)?id\b`)
 	postgresKeyset        = regexp.MustCompile(`(?i)\(\s*(?:\w+\.)?order_key\s*,\s*(?:\w+\.)?member_id\s*\)\s*>\s*(?:row\s*)?\(`)
 )
@@ -198,6 +199,7 @@ func postgresSparseScopePlan(root postgresPlanNode, p driver.ScopeReadyPlan) boo
 func TestSQLiteSparsePlanRequiresGrantDrivenLookup(t *testing.T) {
 	const grants = "SCAN grants VIRTUAL TABLE INDEX 1:"
 	const point = "SEARCH scope_ready_live_order USING COVERING INDEX scope_ready_live_member (incarnation=? AND generation=? AND scope_key=? AND member_id=?)"
+	const pointRange = "SEARCH scope_ready_live_order USING COVERING INDEX scope_ready_live_member (incarnation=? AND generation=? AND scope_key=? AND member_id=? AND order_key>?)"
 	const rank = "SEARCH scope_ready_live_order USING INDEX scope_ready_live_page (incarnation=? AND generation=? AND scope_key=? AND order_key>?)"
 	const order = "USE TEMP B-TREE FOR ORDER BY"
 	const group = "USE TEMP B-TREE FOR GROUP BY"
@@ -207,6 +209,7 @@ func TestSQLiteSparsePlanRequiresGrantDrivenLookup(t *testing.T) {
 		steps          []string
 	}{
 		{"ordered points", false, true, []string{grants, point, order}},
+		{"ordered points with partial-index range", false, true, []string{grants, pointRange, order}},
 		{"grouped points", true, true, []string{grants, point, group}},
 		{"rank scan", false, false, []string{grants, rank, order}},
 		{"rank scan beside point", false, false, []string{grants, point, "SCAN scope_ready_live_order", order}},

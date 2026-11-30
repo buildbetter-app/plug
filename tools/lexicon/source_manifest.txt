@@ -2708,6 +2708,7 @@ internal/storage/postgres/reader_versions_batch_test.go
 internal/storage/postgres/receipt_identity_test.go
 internal/storage/postgres/rollback_window_test.go
 internal/storage/postgres/schema.go
+internal/storage/postgres/scope_ready_index_test.go
 internal/storage/postgres/selection.go
 internal/storage/postgres/selection_test.go
 internal/storage/postgres/source_activation_test.go
@@ -2781,6 +2782,7 @@ internal/storage/sqlite/receipt_identity_test.go
 internal/storage/sqlite/recordref_test.go
 internal/storage/sqlite/reverse_receipt.go
 internal/storage/sqlite/schema.go
+internal/storage/sqlite/scope_ready_index_test.go
 internal/storage/sqlite/selection.go
 internal/storage/sqlite/selection_test.go
 internal/storage/sqlite/source_activation_test.go

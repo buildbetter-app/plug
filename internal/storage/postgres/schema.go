@@ -209,13 +209,11 @@ CREATE TABLE IF NOT EXISTS plug_postgres.scope_ready_live_order (
 CREATE INDEX IF NOT EXISTS scope_ready_live_page
  ON plug_postgres.scope_ready_live_order(incarnation,generation,scope_key,order_key,member_id,member_type,default_excluded)
  WHERE order_key IS NOT NULL;
-DROP INDEX IF EXISTS plug_postgres.scope_ready_live_group;
 CREATE INDEX IF NOT EXISTS scope_ready_live_group
  ON plug_postgres.scope_ready_live_order(incarnation,generation,scope_key,default_excluded,member_type)
  WHERE order_key IS NOT NULL;
 -- Sparse grant probes bind a fixed scope and member set. Keep the probe
 -- lookup scope-local and covering so PostgreSQL can use an index-only scan.
-DROP INDEX IF EXISTS plug_postgres.scope_ready_live_member;
 CREATE INDEX IF NOT EXISTS scope_ready_live_member
  ON plug_postgres.scope_ready_live_order(incarnation,generation,scope_key,member_id)
  INCLUDE (order_key,member_type,default_excluded)

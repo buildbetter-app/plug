@@ -74,6 +74,63 @@ func randomID() string {
 	return hex.EncodeToString(b[:])
 }
 
+// ensureScopeReadyIndexes upgrades the two performance-sensitive indexes only
+// when an existing store still has their pre-membership-first definitions.
+// The schema DDL keeps CREATE INDEX IF NOT EXISTS for fresh stores, while this
+// metadata check avoids rebuilding large projections on every subsequent Open.
+func ensureScopeReadyIndexes(ctx context.Context, c *sql.Conn) error {
+	for name, columns := range map[string][]string{
+		"scope_ready_live_group":  {"incarnation", "generation", "scope_key", "default_excluded", "member_type", "order_key"},
+		"scope_ready_live_member": {"incarnation", "generation", "scope_key", "member_id", "order_key", "member_type", "default_excluded"},
+	} {
+		var definition sql.NullString
+		err := c.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&definition)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		matches := definition.Valid && strings.Contains(strings.ToLower(strings.Join(strings.Fields(definition.String), " ")), "where order_key is not null")
+		if matches {
+			query := `SELECT name FROM pragma_index_info('` + name + `') ORDER BY seqno`
+			rows, queryErr := c.QueryContext(ctx, query)
+			if queryErr != nil {
+				return queryErr
+			}
+			got := make([]string, 0, len(columns))
+			for rows.Next() {
+				var column sql.NullString
+				if scanErr := rows.Scan(&column); scanErr != nil {
+					_ = rows.Close()
+					return scanErr
+				}
+				got = append(got, column.String)
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				_ = rows.Close()
+				return rowsErr
+			}
+			if closeErr := rows.Close(); closeErr != nil {
+				return closeErr
+			}
+			matches = len(got) == len(columns)
+			for i := range columns {
+				if !matches || got[i] != columns[i] {
+					matches = false
+					break
+				}
+			}
+		}
+		if !matches {
+			if _, err := c.ExecContext(ctx, `DROP INDEX IF EXISTS `+name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -249,6 +306,9 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 			if _, e := c.ExecContext(ctx, statement); e != nil {
 				return e
 			}
+		}
+		if e := ensureScopeReadyIndexes(ctx, c); e != nil {
+			return e
 		}
 		_, e := c.ExecContext(ctx, schema)
 		if e != nil {

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,6 +99,9 @@ func (s *Store) initialize(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(58193481276901)"); err != nil {
 		return err
 	}
+	if err = upgradeScopeReadyIndexes(ctx, tx); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, schemaDDL); err != nil {
 		return err
 	}
@@ -122,6 +126,46 @@ func (s *Store) initialize(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+type scopeReadyIndexSpec struct {
+	name  string
+	shape string
+}
+
+var scopeReadyIndexSpecs = []scopeReadyIndexSpec{
+	{
+		name:  "scope_ready_live_group",
+		shape: "on plug_postgres.scope_ready_live_order using btree (incarnation, generation, scope_key, default_excluded, member_type) where (order_key is not null)",
+	},
+	{
+		name:  "scope_ready_live_member",
+		shape: "on plug_postgres.scope_ready_live_order using btree (incarnation, generation, scope_key, member_id) include (order_key, member_type, default_excluded) where (order_key is not null)",
+	},
+}
+
+func upgradeScopeReadyIndexes(ctx context.Context, tx *sql.Tx) error {
+	for _, spec := range scopeReadyIndexSpecs {
+		var definition string
+		err := tx.QueryRowContext(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname='plug_postgres' AND indexname=$1`, spec.name).Scan(&definition)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if strings.Contains(normalizeIndexDefinition(definition), spec.shape) {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS plug_postgres.`+spec.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeIndexDefinition(definition string) string {
+	return strings.Join(strings.Fields(strings.ToLower(definition)), " ")
 }
 
 type querier interface {
