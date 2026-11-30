@@ -27,7 +27,7 @@ func (c *Catalog) installScopeContract(components schemaObject) {
 	cutover := c.root["x-scope-cutover"].(schemaObject)["components"].(schemaObject)
 	schemas := components["schemas"].(schemaObject)
 	for name, schema := range cutover["schemas"].(schemaObject) {
-		schemas[name] = schema
+		schemas[name] = copyServedScopeSchema(schema)
 	}
 	meta := copySchema(schemas["ScopedMeta"])
 	properties(meta)["scope"] = component("ScopeSelector")
@@ -46,6 +46,15 @@ func (c *Catalog) installScopeContract(components schemaObject) {
 		c.errorOrder = append(c.errorOrder, code)
 		codes["enum"] = append(codes["enum"].([]any), code)
 	}
+}
+
+func copyServedScopeSchema(schema any) schemaObject {
+	raw := bytes.ReplaceAll(schemaBytes(schema), []byte("#/x-scope-cutover/components/schemas/"), []byte("#/components/schemas/"))
+	value, err := DecodeJSON(raw)
+	if err != nil {
+		panic(err)
+	}
+	return value.(schemaObject)
 }
 
 func applyScopeContract(d MethodDesc) MethodDesc {

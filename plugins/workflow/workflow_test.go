@@ -189,6 +189,46 @@ func TestRetiredNodeReplaysOnlyTheRetainedWorkflowRequest(t *testing.T) {
 	}
 }
 
+func TestUnscopedReceiptReplayKeepsLegacyKeyFormat(t *testing.T) {
+	ctx := context.Background()
+	state := new(testDurableState)
+	p, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.WithIdentity(Alias, "default", "legacy-key-test")
+	by := model.PrincipalRef{Kind: "user", ID: "owner"}
+	req := InvokeRequest{Project: "legacy", Mode: "ephemeral", Template: "sample", Checklist: []ChecklistItem{{Label: "task", Title: "task"}}}
+	meta := model.WriteMeta{Method: "x.workflow.invoke", Project: req.Project, IdempotencyKey: strings.Repeat("6", 32)}
+	first, err := p.Invoke(ctx, by, req, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved persisted
+	if err := json.Unmarshal(state.value, &saved); err != nil {
+		t.Fatal(err)
+	}
+	principal, principalHash, agent, project, currentKey, err := p.receiptScope(by, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, ok := saved.Receipts[currentKey]
+	if !ok {
+		t.Fatalf("receipt key %q was not persisted", currentKey)
+	}
+	legacyKey := principal + "\x00" + principalHash + "\x00" + agent + "\x00" + project + "\x00" + p.plugin + "\x00" + p.instance + "\x00" + p.incarnation + "\x00" + meta.Method + "\x00" + meta.IdempotencyKey
+	delete(saved.Receipts, currentKey)
+	saved.Receipts[legacyKey] = receipt
+	state.value, err = json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := p.Invoke(ctx, by, req, meta)
+	if err != nil || replayed.Run == nil || first.Run == nil || replayed.Run.ID != first.Run.ID {
+		t.Fatalf("legacy receipt did not replay: first=%+v replayed=%+v err=%v", first, replayed, err)
+	}
+}
+
 func TestUserContentGuardRunsAtNativeCreationBoundary(t *testing.T) {
 	ctx := context.Background()
 	state := &testDurableState{}

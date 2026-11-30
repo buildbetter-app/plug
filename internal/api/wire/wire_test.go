@@ -3,6 +3,7 @@ package wire
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -107,6 +108,67 @@ func TestBoundedCatalogParity(t *testing.T) {
 	}
 	if _, err = c.GenerateOpenRPC([]MethodDesc{{Name: "incomplete"}}); err == nil {
 		t.Fatal("generator accepted incomplete descriptor")
+	}
+}
+
+func TestMarkedOpenRPCReferencesResolveInServedDocument(t *testing.T) {
+	c, err := NodeCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := c.GenerateOpenRPC(c.Descriptors())
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := DecodeJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := document.(schemaObject)
+	resolve := func(ref string) error {
+		if !strings.HasPrefix(ref, "#/") {
+			return nil
+		}
+		var current any = root
+		for _, token := range strings.Split(strings.TrimPrefix(ref, "#/"), "/") {
+			token = strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")
+			object, ok := current.(schemaObject)
+			if !ok {
+				return fmt.Errorf("reference %q traverses a non-object", ref)
+			}
+			var found bool
+			current, found = object[token]
+			if !found {
+				return fmt.Errorf("reference %q is dangling", ref)
+			}
+		}
+		return nil
+	}
+	var walk func(any) error
+	walk = func(value any) error {
+		switch value := value.(type) {
+		case schemaObject:
+			if ref, ok := value["$ref"].(string); ok {
+				if err := resolve(ref); err != nil {
+					return err
+				}
+			}
+			for _, child := range value {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, child := range value {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(root); err != nil {
+		t.Fatal(err)
 	}
 }
 

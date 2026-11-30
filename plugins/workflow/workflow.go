@@ -1197,7 +1197,11 @@ func (p *Provider) receiptScope(by model.PrincipalRef, meta model.WriteMeta) (pr
 	if meta.Scope != nil && meta.Method == "x.workflow.invoke" {
 		scopeKey = meta.Scope.Type + "/" + meta.Scope.ID
 	}
-	key = principal + "\x00" + principalHash + "\x00" + agent + "\x00" + project + "\x00" + scopeKey + "\x00" + p.plugin + "\x00" + p.instance + "\x00" + p.incarnation + "\x00" + meta.Method + "\x00" + meta.IdempotencyKey
+	key = principal + "\x00" + principalHash + "\x00" + agent + "\x00" + project
+	if scopeKey != "" {
+		key += "\x00" + scopeKey
+	}
+	key += "\x00" + p.plugin + "\x00" + p.instance + "\x00" + p.incarnation + "\x00" + meta.Method + "\x00" + meta.IdempotencyKey
 	return principal, principalHash, agent, project, key, nil
 }
 
