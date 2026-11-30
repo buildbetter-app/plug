@@ -197,11 +197,21 @@ func b03AdmittedPublicDump(t *testing.T, f *b03Public) b03PublicDump {
 		t.Fatal(err)
 	}
 	m := result.Manifest
-	if len(members) != 6 || len(m.Files) != 5 || m.Scope != "plug-native-store" || m.Format != dumpformat.Format || m.History != "full" || m.NativeHead != before.Head.String() || m.NativeIncarnation != before.Incarnation || m.NativeStoreID != string(before.StoreID) {
+	// The admitted source has an installed workflow checkpoint. List every
+	// non-manifest member in the canonical order used by NativeDigest.
+	wantFiles := []string{
+		"allocator/snapshot.json",
+		"changesets.ndjson",
+		"checkpoints/workflow.json",
+		"config/sources.json",
+		"records/native.ndjson",
+		"versions.ndjson",
+	}
+	if len(members) != len(wantFiles)+1 || len(m.Files) != len(wantFiles) || m.Scope != "plug-native-store" || m.Format != dumpformat.Format || m.History != "full" || m.NativeHead != before.Head.String() || m.NativeIncarnation != before.Incarnation || m.NativeStoreID != string(before.StoreID) {
 		t.Fatal("public native dump source/snapshot/member inventory differs")
 	}
 	var digestInput bytes.Buffer
-	for _, name := range []string{"allocator/snapshot.json", "changesets.ndjson", "config/sources.json", "records/native.ndjson", "versions.ndjson"} {
+	for _, name := range wantFiles {
 		payload, present := members[name]
 		file, declared := m.Files[name]
 		if !present || !declared || file.Size != int64(len(payload)) || file.SHA256 != b03Digest(payload) {
