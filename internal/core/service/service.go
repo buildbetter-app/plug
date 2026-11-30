@@ -579,6 +579,21 @@ func (s *Service) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, r
 		return s.claimWithMethod(ctx, by, req, meta, true, meta.Method)
 	}
 	if workflowRef(req.ID) {
+		if req.Scope != nil {
+			if meta.Method == "bead.claimNext" && req.ScopeCommitment == "" {
+				return port.WriteOutcome{}, failure("cursor_invalid", "scoped claimNext candidate is missing its membership commitment")
+			}
+			reader, err := s.reader(ctx, by, nil)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+			err = s.scopeContainsMember(ctx, reader, meta.Project, *req.Scope, req.ID.ID, req.ScopeBudget)
+			_ = reader.Close()
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+			meta.ScopeCommitment = req.ScopeCommitment
+		}
 		if err := validateWorkflowWrite(req.ID, req.Expect, meta); err != nil {
 			return port.WriteOutcome{}, err
 		}
@@ -786,10 +801,11 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 			candidateMeta.Method = "bead.claimNext"
 			var out port.WriteOutcome
 			var claimErr error
+			claimRequest := ClaimRequest{ID: model.RefByID(bead.ID, model.Natural64(0)), Scope: req.Scope, ScopeBudget: req.ScopeBudget, ScopeCommitment: page.ScopeCommitment}
 			if workflowRef(model.RefByID(bead.ID, model.Natural64(0))) {
-				out, claimErr = s.ClaimWithOutcome(ctx, by, ClaimRequest{ID: model.RefByID(bead.ID, model.Natural64(0))}, candidateMeta)
+				out, claimErr = s.ClaimWithOutcome(ctx, by, claimRequest, candidateMeta)
 			} else {
-				out, claimErr = s.claimWithMethod(ctx, by, ClaimRequest{ID: model.RefByID(bead.ID, model.Natural64(0))}, candidateMeta, true, "bead.claimNext")
+				out, claimErr = s.claimWithMethod(ctx, by, claimRequest, candidateMeta, true, "bead.claimNext")
 			}
 			if claimErr == nil {
 				return &out, nil
@@ -973,6 +989,24 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID, Fields: map[string]any{}}}}, Expect: req.Expect}
 	if method == "" {
 		method = "bead.claim"
+	}
+	if req.Scope != nil && method == "bead.claimNext" && req.ScopeCommitment == "" {
+		return port.WriteOutcome{}, failure("cursor_invalid", "scoped claimNext candidate is missing its membership commitment")
+	}
+	if req.Scope != nil {
+		meta.ScopeCommitment = req.ScopeCommitment
+		ref := model.RefByID(req.Scope.ID, model.Natural64(0))
+		ctx = pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
+			Commitment: req.ScopeCommitment,
+			Locks:      []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &ref}},
+			Recheck: func(checkCtx context.Context, snapshot port.SnapshotReader) error {
+				bound, ok := snapshot.(interface{ DriverReader() driver.Reader })
+				if !ok {
+					return failure("internal_error", "scoped claim snapshot cannot recheck membership")
+				}
+				return s.scopeContainsMember(checkCtx, bound.DriverReader(), meta.Project, *req.Scope, req.ID.ID, req.ScopeBudget)
+			},
+		})
 	}
 	return s.apply(ctx, by, method, cs, meta, outcomeRequired)
 }

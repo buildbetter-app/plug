@@ -43,6 +43,12 @@ func TrackedCreationRevision(reader port.SnapshotReader) (model.Revision, bool, 
 }
 
 func (r *snapshotReader) Snapshot() driver.View { return r.reader.Snapshot() }
+
+// DriverReader exposes the locked transaction to trusted claim rechecks. The
+// port-facing snapshot remains the callback boundary, while the service can
+// use certified storage capabilities against the same transaction.
+func (r *snapshotReader) DriverReader() driver.Reader { return r.reader }
+
 func (r *snapshotReader) child() *snapshotReader {
 	return &snapshotReader{reader: r.reader, reads: r.reads, bounded: true}
 }

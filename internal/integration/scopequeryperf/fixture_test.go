@@ -1,21 +1,29 @@
 package scopequeryperf_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
+	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
@@ -33,7 +41,7 @@ const (
 	index               = "members-by-target"
 )
 
-var actor = model.PrincipalRef{Kind: "system", ID: "scope-query-benchmark"}
+var actor = model.PrincipalRef{Kind: "user", ID: "scope-query-benchmark"}
 
 func ref(s string) model.Ref { return model.RefByID(s, model.Natural64(0)) }
 func asJSON(t *testing.T, value any) []byte {
@@ -51,14 +59,18 @@ type visibilityGrant struct {
 }
 
 type fixture struct {
-	store    driver.Store
-	lease    driver.ActiveLease
-	service  *service.Service
-	build    pipeline.ProtectedCoverageBuilder
-	source   driver.Record
-	snap     ontology.Snapshot
-	grantIDs map[string][]string
-	groups   map[string]string
+	store      driver.Store
+	lease      driver.ActiveLease
+	service    *service.Service
+	guarded    *authzrpc.GuardedService
+	public     *authzrpc.Composition
+	keys       *authnapikey.Provider
+	rpcCursors map[string]string
+	build      pipeline.ProtectedCoverageBuilder
+	source     driver.Record
+	snap       ontology.Snapshot
+	grantIDs   map[string][]string
+	groups     map[string]string
 }
 
 func storeMeta(t *testing.T, s driver.Store) driver.Meta {
@@ -136,7 +148,7 @@ func openFixture(t *testing.T, engine string) *fixture {
 	doc.ScopeRelations = map[string]ontology.ScopeRelation{relation: {
 		Directed: true, EdgeKind: kind, SourceTypes: []string{"issue", "defect", "collection"}, TargetScopeTypes: []string{"collection"},
 		Indexes:    []ontology.EdgePropertyIndex{{Name: index, Key: []string{"target_ref"}, Include: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.enrolled": true}}},
-		Membership: ontology.ScopeMembership{AllowNestedScopes: true, Overlay: ontology.ScopeOverlay{Mode: ontology.ScopeOverlaySelected}},
+		Membership: ontology.ScopeMembership{AllowNestedScopes: true, Predicates: []ontology.ScopePredicate{{Property: "enrolled", Equals: true, Min: 1}}, Overlay: ontology.ScopeOverlay{Mode: ontology.ScopeOverlaySelected}},
 	}}
 	marker := model.Natural64(1)
 	source := ontology.Source{Base: doc, MigrationRevision: &marker}
@@ -151,7 +163,107 @@ func openFixture(t *testing.T, engine string) *fixture {
 	f.seed(t)
 	f.source = f.current(t, f.source.Ref)
 	f.publish(t, nil, lockedCheck{})
+	f.public = f.newGuarded(t)
+	f.guarded = f.public.Service
+	f.rpcCursors = map[string]string{}
 	return f
+}
+
+func (f *fixture) newGuarded(t *testing.T) *authzrpc.Composition {
+	t.Helper()
+	meta := storeMeta(t, f.store)
+	ns := authz.Namespace{StoreID: string(meta.StoreID), Incarnation: meta.Incarnation, InstallationID: "scope-query-benchmark", Authority: ref("scope-query-authority")}
+	projectRef := ref("scope-query-project")
+	facts := authzfixed.Facts{Namespace: ns, Projects: []authzfixed.Project{{Ref: projectRef, Name: project, InstallationID: ns.InstallationID, Active: true}}, Grants: []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: actor.ID}, Scope: authz.Scope{Kind: authz.ProjectScope, Ref: projectRef}, Role: "involved"}}}
+	provider := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+	f.keys = provider
+	composition, err := authzrpc.New(t.Context(), authzrpc.Config{Store: f.store, Lease: f.lease, Provider: provider, Facts: authzrpc.StaticFacts{Facts: facts}, Namespace: ns, DefaultProject: project, Ontology: service.NewOntology(f.snap.Effective), HistoricalOntology: service.StaticOntologySource(f.source.Ref), HTTP: httpjson.Config{MaxBodyBytes: 16 << 20}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return composition
+}
+
+func (f *fixture) ready(ctx context.Context, by model.PrincipalRef, req service.ReadyRequest) (service.BeadPage, error) {
+	if f.guarded != nil {
+		return f.guarded.Ready(ctx, by, req)
+	}
+	return f.service.Ready(ctx, by, req)
+}
+
+type publicReadyResult struct {
+	Items []struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+	} `json:"items"`
+	AsOf struct {
+		Revision    model.Revision `json:"revision"`
+		Incarnation string         `json:"incarnation"`
+	} `json:"asOf"`
+	NextCursor string `json:"nextCursor"`
+}
+
+func (f *fixture) publicReadyPage(t *testing.T, cohort string, nested bool, visibility string, limit int, position *service.PagePosition) (service.BeadPage, int, int) {
+	t.Helper()
+	target := cohort + "-leaf"
+	if nested {
+		target = cohort + "-root"
+	}
+	key := fmt.Sprintf("%s/%t/%s/%d/%d", cohort, nested, visibility, limit, 0)
+	offset := 0
+	if position != nil {
+		offset = position.Offset
+		key = fmt.Sprintf("%s/%t/%s/%d/%d", cohort, nested, visibility, limit, offset)
+	}
+	params := map[string]any{"limit": limit, "_meta": map[string]any{"project": project, "scope": map[string]any{"type": "collection", "id": target, "relation": relation, "nested": nested}}}
+	if position != nil {
+		cursor := f.rpcCursors[key]
+		if cursor == "" {
+			t.Fatalf("missing public cursor for offset %d", offset)
+		}
+		params["cursor"] = cursor
+	}
+	params["filter"] = map[string]any{"resources": append([]string(nil), f.grantIDs[visibility]...)}
+	issued, err := f.keys.Issue(actor, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "bead.ready", "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://scope-query"+httpjson.Path, bytes.NewReader(body))
+	req.Header.Set("Plug-RPC", "1")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+issued.Token)
+	response := httptest.NewRecorder()
+	f.public.Handler.ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("public ready HTTP status %d", response.Code)
+	}
+	var envelope struct {
+		Result publicReadyResult `json:"result"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Error != nil {
+		t.Fatalf("public ready error %s", envelope.Error.Message)
+	}
+	page := service.BeadPage{AsOf: service.AsOf{Revision: envelope.Result.AsOf.Revision, Incarnation: envelope.Result.AsOf.Incarnation}}
+	for _, item := range envelope.Result.Items {
+		page.Items = append(page.Items, service.Bead{ID: item.ID, Type: item.Type})
+	}
+	if envelope.Result.NextCursor != "" {
+		nextOffset := offset + len(page.Items)
+		nextKey := fmt.Sprintf("%s/%t/%s/%d/%d", cohort, nested, visibility, limit, nextOffset)
+		f.rpcCursors[nextKey] = envelope.Result.NextCursor
+		page.Next = &service.PagePosition{Offset: nextOffset, AsOf: page.AsOf}
+	}
+	return page, len(f.grantIDs[visibility]), len(page.Items)
 }
 
 func (f *fixture) newService() *service.Service {

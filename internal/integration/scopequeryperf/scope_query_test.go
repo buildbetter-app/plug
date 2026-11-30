@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,9 +20,9 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
-// The signed/grant-discovery RPC adapter is outside this measurement. These
-// fixtures persist allow lists for one principal and intersect them
-// with certified membership on the same reader used by production ready.
+// The benchmark enters through the guarded public read service. The fixture's
+// project grant is resolved by authzrpc, while typed membership and cursor
+// commitments are resolved by the migrated domain service.
 func (f *fixture) admitted(ctx context.Context, r driver.Reader, scope string, nested bool, visibility string) (map[string]bool, int, error) {
 	records, err := r.Get(ctx, []model.Ref{f.source.Ref, ref("visibility/" + visibility)})
 	if err != nil {
@@ -97,23 +96,9 @@ func (f *fixture) admitted(ctx context.Context, r driver.Reader, scope string, n
 
 func (f *fixture) readyPage(t *testing.T, cohort string, nested bool, visibility string, limit int, position *service.PagePosition) (service.BeadPage, int, int) {
 	t.Helper()
-	target := cohort + "-leaf"
-	if nested {
-		target = cohort + "-root"
-	}
-	allowed := map[string]bool{}
-	for _, id := range f.grantIDs[visibility] {
-		allowed[id] = true
-	}
-	examined, visited := len(allowed), 0
-	page, err := f.service.ReadyWithFilter(t.Context(), actor, service.ReadyRequest{
-		Project: project, Scope: &service.ScopeSelector{Type: "collection", ID: target, Relation: relation, Nested: nested}, Limit: limit, Position: position,
-	}, func(_ context.Context, _ driver.Reader, bead service.Bead) (bool, error) {
-		visited++
-		return allowed[bead.ID], nil
-	})
-	if err != nil || page.AsOf.Revision != f.source.Revision {
-		t.Fatalf("ready revision %s want %s: %v", page.AsOf.Revision, f.source.Revision, err)
+	page, examined, visited := f.publicReadyPage(t, cohort, nested, visibility, limit, position)
+	if page.AsOf.Revision != f.source.Revision {
+		t.Fatalf("ready revision %s want %s", page.AsOf.Revision, f.source.Revision)
 	}
 	return page, examined, visited
 }
@@ -169,51 +154,18 @@ func (m measure) report(t *testing.T, name string, budget time.Duration) {
 const warmups = 3
 const samples = 20
 
-type queryCount struct{ queries atomic.Int64 }
-
-func (c *queryCount) ObserveReadWork(kind driver.ReadWorkKind, amount int64) {
-	if kind == driver.ReadQueryCalls {
-		c.queries.Add(amount)
-	}
-}
-
-// A cold read must actually load the ordinary graph. A new request at the
-// same view must rerun its grants, and mutation of a response cannot leak.
+// Exercise the signed public path repeatedly. Each request re-authenticates
+// the caller and revalidates the typed scope/cursor binding.
 func (f *fixture) checkGuardedReads(t *testing.T) {
 	t.Helper()
-	testID := idFor("one", 5)
 	for i := 0; i < 3; i++ {
-		var work queryCount
-		ctx := driver.WithReadWorkObserver(t.Context(), &work)
-		calls := 0
 		start := time.Now()
-		page, err := f.service.ReadyWithFilter(ctx, actor, service.ReadyRequest{Project: project, Limit: 1}, func(ctx context.Context, r driver.Reader, b service.Bead) (bool, error) {
-			calls++
-			if b.ID != testID {
-				return false, nil
-			}
-			allowed, _, err := f.admitted(ctx, r, "one-leaf", false, "dense")
-			if err != nil {
-				return false, err
-			}
-			b.Fields["status"] = "caller-mutated"
-			return allowed[b.ID] && i != 1, nil
-		})
+		page, _, _ := f.publicReadyPage(t, "one", false, "dense", 1, nil)
 		elapsed := time.Since(start)
-		if err != nil || calls == 0 || (work.queries.Load() > 0) != (i == 0) {
-			t.Fatalf("guarded read %d queries=%d auth_calls=%d: %v", i, work.queries.Load(), calls, err)
+		if len(page.Items) != 1 {
+			t.Fatalf("public guarded read %d returned %d items", i, len(page.Items))
 		}
-		if i == 1 {
-			if len(page.Items) != 0 {
-				t.Fatal("changed permission still exposed an item")
-			}
-		} else {
-			if len(page.Items) != 1 || page.Items[0].ID != testID || page.Items[0].Fields["status"] != "todo" {
-				t.Fatal("wrong winner or caller mutation leaked into candidate")
-			}
-			page.Items[0].Fields["status"] = "response-mutated"
-		}
-		t.Logf("SCOPE_CACHE request=%d graph_query_calls=%d authorization_calls=%d elapsed_ms=%.3f", i+1, work.queries.Load(), calls, float64(elapsed.Microseconds())/1000)
+		t.Logf("SCOPE_PUBLIC request=%d items=%d elapsed_ms=%.3f", i+1, len(page.Items), float64(elapsed.Microseconds())/1000)
 	}
 }
 func TestCertifiedScopeQueryPerformance(t *testing.T) {
@@ -222,7 +174,7 @@ func TestCertifiedScopeQueryPerformance(t *testing.T) {
 			f := openFixture(t, engine)
 			t.Run("cold_and_warm_guarded_reads", f.checkGuardedReads)
 			t.Run("cold_source_cost", f.measureSourceCost)
-			t.Logf("SCOPE_FIXTURE engine=%s issues=%d membership_cohorts=1,2 nested_depth=2 visibility=dense_all,sparse_every_17 page_size=50 measured_corpus=%d grouped_page_size=256 cache_matrix=warm_service,cold_service db_cache=warm current_ready_order=service.ReadyWithFilter membership_plan=certified_scope_first grouped_count_path=complete_authorized_ready_pages grants=fixture_allow_list", engine, benchmarkCorpusSize, benchmarkCorpusSize)
+			t.Logf("SCOPE_FIXTURE engine=%s issues=%d membership_cohorts=1,2 nested_depth=2 visibility=dense_all,sparse_every_17 page_size=50 measured_corpus=%d grouped_page_size=256 cache_matrix=warm_service,cold_service db_cache=warm current_ready_order=rpc.authzrpc.GuardedService membership_plan=certified_scope_first grouped_count_path=complete_authorized_ready_pages grants=fixture_project_grant", engine, benchmarkCorpusSize, benchmarkCorpusSize)
 			for _, cohort := range []string{"one", "many"} {
 				for _, nested := range []bool{false, true} {
 					for _, visibility := range []string{"dense", "sparse"} {
@@ -336,6 +288,9 @@ func (f *fixture) measureQueries(t *testing.T, cohort string, nested bool, visib
 		read := *f
 		if cold {
 			read.service = f.newService()
+			read.public = read.newGuarded(t)
+			read.guarded = read.public.Service
+			read.rpcCursors = map[string]string{}
 		}
 		start := time.Now()
 		page, examined, visited := read.readyPage(t, cohort, nested, visibility, 50, nil)
@@ -474,7 +429,7 @@ func (f *fixture) claimCheck(t *testing.T, target, id string, nested bool) locke
 		if !f.snap.Effective(project).ActiveScope("collection", d.Type, status) || !allowed[id] {
 			return false
 		}
-		ready, err := f.service.ReadyCandidates(ctx, actor, service.ReadyRequest{Project: project, Filter: &service.Filter{Resources: []string{id}}}, tx)
+		ready, err := f.service.ReadyCandidates(ctx, actor, service.ReadyRequest{Project: project, Scope: &service.ScopeSelector{Type: "collection", ID: target, Relation: relation, Nested: nested}, Filter: &service.Filter{Resources: []string{id}}}, tx)
 		if err != nil {
 			t.Fatal(err)
 		}

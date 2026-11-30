@@ -6,13 +6,27 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
+
+// ValidateEdgePropertyRef is the shared validation for property-index keyset
+// cursors. Every storage engine must reject malformed continuations before
+// using the ID in a SQL predicate or an in-memory search.
+func ValidateEdgePropertyRef(ref model.Ref) error {
+	if err := ref.Validate(); err != nil || !ref.IsID() || !ref.Branch.IsZero() || ref.ID == "" || strings.TrimSpace(ref.ID) != ref.ID || strings.ContainsRune(ref.ID, '\x00') || !utf8.ValidString(ref.ID) {
+		return fmt.Errorf("%w: invalid canonical edge index reference", ErrUnsupported)
+	}
+	_, err := EncodeLockKey(LockKey{Kind: LockRecord, Ref: &ref})
+	return err
+}
 
 // Each overlay is a complete effective relation catalog. An explicit empty
 // overlay disables inherited indexes. The empty project selects the base.

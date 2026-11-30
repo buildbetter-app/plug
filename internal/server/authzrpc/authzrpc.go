@@ -101,6 +101,10 @@ type Config struct {
 	// Ontology selects a trusted installed catalog for both the Writer and
 	// guarded reads. Nil uses the built-in catalog.
 	Ontology *service.Ontology
+	// HistoricalOntology binds the protected ontology source used by typed
+	// scope reads. Public marked-ledger callers must use the same source
+	// locator as the domain service, including through the guarded RPC path.
+	HistoricalOntology service.OntologySourceLocator
 	// Audit is optional because the protected ontology source is a separate
 	// host seam. When supplied, the trusted event context is installed with it.
 	Audit port.OntologyAudit
@@ -185,6 +189,9 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 		service.WithAuthorizationInstalled(func() bool { return true }),
 		service.WithNodeReferenceAccess(config.Authority, checker.authorizeNodeReference),
 		service.WithNodeWriteReferenceAccess(checker.authorizeWriteNodeReference),
+	}
+	if config.HistoricalOntology != nil {
+		serviceOptions = append(serviceOptions, service.WithHistoricalOntology(config.HistoricalOntology))
 	}
 	if config.Workflow != nil {
 		serviceOptions = append(serviceOptions, service.WithWorkflow(config.Workflow))

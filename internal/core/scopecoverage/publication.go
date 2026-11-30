@@ -344,6 +344,20 @@ func ReadClosure(ctx context.Context, r Reader, source driver.Record, compiled o
 	return verifyImage(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), true)
 }
 
+// ReadClosureBounded applies the request's scope budget while authenticating
+// the stored closure image, before its rows are materialized for traversal.
+func ReadClosureBounded(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot, overlay string, limits scopeclosure.Limits) (scopeclosure.Image, error) {
+	var image scopeclosure.Image
+	cert, err := Read(ctx, r, source, compiled)
+	if err != nil {
+		return image, err
+	}
+	if !ClosureCovers(r.Snapshot(), cert.Revision) {
+		return image, scopeclosure.ErrCoverage
+	}
+	return verifyImageBounded(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), limits)
+}
+
 // VerifyInstallation checks every persisted image against the independently
 // published certificate. The source may remain current across subsequent graph
 // revisions; callers selecting membership always use ReadClosure's exact view.
@@ -422,4 +436,18 @@ func verifyImage(ctx context.Context, r Reader, source driver.Record, cert Certi
 	}
 	binding := scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: cert.Revision, OntologyRevision: cert.Revision, Overlay: overlay, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
 	return scopeclosure.ReadStored(raw, binding, cert.OntologyDigest, expected, materialize)
+}
+
+func verifyImageBounded(ctx context.Context, r Reader, source driver.Record, cert Certificate, overlay string, limits scopeclosure.Limits) (scopeclosure.Image, error) {
+	var image scopeclosure.Image
+	expected := cert.ClosureDigests[overlay]
+	if !validHash(expected) {
+		return image, scopeclosure.ErrCoverage
+	}
+	raw, err := readRow(ctx, r, rowKey(source.Ref, source.Revision, "closure", overlay), source.Revision)
+	if err != nil {
+		return image, err
+	}
+	binding := scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: cert.Revision, OntologyRevision: cert.Revision, Overlay: overlay, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
+	return scopeclosure.ReadStoredBounded(raw, binding, cert.OntologyDigest, expected, limits)
 }

@@ -18,7 +18,7 @@ func dispatchBlocked(ctx context.Context, svc BlockedService, c Call, p serviceP
 	if err != nil {
 		return nil, err
 	}
-	value, err := svc.Blocked(ctx, c.Principal, service.ReadyRequest{Project: c.Meta.Project, Agent: c.Meta.Agent, Filter: p.Filter.domain(), Limit: limit, Position: position})
+	value, err := svc.Blocked(ctx, c.Principal, service.ReadyRequest{Project: c.Meta.Project, Scope: typedScope(c.Meta.Scope), Agent: c.Meta.Agent, Filter: p.Filter.domain(), Limit: limit, Position: position})
 	if err != nil {
 		return nil, err
 	}

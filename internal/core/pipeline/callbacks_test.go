@@ -62,6 +62,62 @@ type postMetadataFault struct {
 	calls   atomic.Int32
 }
 
+type claimScopeInterleaveStore struct {
+	*memory.Store
+	hook func()
+}
+
+func (s *claimScopeInterleaveStore) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	if s.hook != nil {
+		hook := s.hook
+		s.hook = nil
+		hook()
+	}
+	return s.Store.Write(ctx, lease)
+}
+
+func TestClaimScopeRecheckSeesMembershipMoveBeforeLockedClaim(t *testing.T) {
+	h := setup(t)
+	created := apply(t, h.writer(), model.ChangeSet{Ops: []model.Op{create("scoped")}}, meta(7001))
+	if len(created.Results) != 1 {
+		t.Fatal("scoped fixture did not create a bead")
+	}
+	target := created.Results[0].Ref
+	store := &claimScopeInterleaveStore{Store: h.store}
+	competitor := h.writer()
+	store.hook = func() {
+		_, err := competitor.Apply(context.Background(), by, model.ChangeSet{Ops: []model.Op{patch(target, map[string]any{"membership": "moved"})}}, meta(7002))
+		if err != nil {
+			t.Fatalf("membership move failed: %v", err)
+		}
+	}
+	w := New(store, h.lease, WithClock(func() time.Time { return h.now }), WithIDGenerator(func() (string, error) { return "claim-scope", nil }), WithOntology(testOntology{}))
+	ctx := WithClaimScope(context.Background(), ClaimScope{
+		Locks: []driver.LockKey{driver.GraphBlockingSentinelLock},
+		Recheck: func(ctx context.Context, snapshot port.SnapshotReader) error {
+			rows, err := snapshot.Get(ctx, []model.Ref{target})
+			if err != nil {
+				return err
+			}
+			if len(rows) != 1 {
+				return errors.New("membership target disappeared")
+			}
+			doc, err := DecodeDocument(rows[0].Body)
+			if err != nil {
+				return err
+			}
+			if doc.Fields["membership"] == "moved" {
+				return failure("precondition_failed", "membership changed before claim")
+			}
+			return nil
+		},
+	})
+	_, err := w.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{patch(target, map[string]any{})}}, model.WriteMeta{Method: "bead.claim", Project: "test", IdempotencyKey: "abababababababababababababababababababababababababababababababab"})
+	if err == nil || !strings.Contains(err.Error(), "membership changed before claim") {
+		t.Fatalf("stale scoped claim was not rejected: %v", err)
+	}
+}
+
 type panicTimedPost struct{ calls *atomic.Int32 }
 
 func (p *panicTimedPost) After(context.Context, port.CommittedChange, port.SnapshotReader) error {

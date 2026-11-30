@@ -328,8 +328,11 @@ type UpdateRequest struct {
 }
 
 type ClaimRequest struct {
-	ID     model.Ref
-	Expect []model.Precondition
+	ID              model.Ref
+	Expect          []model.Precondition
+	Scope           *ScopeSelector
+	ScopeBudget     ScopeBudget
+	ScopeCommitment string
 }
 
 // HeartbeatRequest identifies the claimed bead whose replica-local lease is

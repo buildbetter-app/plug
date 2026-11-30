@@ -133,6 +133,35 @@ func ReadStored(raw []byte, binding Binding, ontologyDigest, trustedDigest strin
 	return image, nil
 }
 
+// ReadStoredBounded authenticates a closure image while enforcing the caller's
+// row, work, and depth budget before materializing the complete row slice.
+// The authenticated bytes remain the source of truth, and the ordinary
+// ReadStored path performs the final digest and image binding checks.
+func ReadStoredBounded(raw []byte, binding Binding, ontologyDigest, trustedDigest string, limits Limits) (Image, error) {
+	if limits.MaxRows < 1 || limits.MaxWork < 1 || limits.MaxDepth < 1 {
+		return Image{}, ErrBudget
+	}
+	var envelope struct {
+		Rows []json.RawMessage `json:"rows"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return Image{}, fmt.Errorf("%w: %v", ErrCoverage, err)
+	}
+	if len(envelope.Rows) > limits.MaxRows || len(envelope.Rows) > limits.MaxWork {
+		return Image{}, ErrBudget
+	}
+	for _, encoded := range envelope.Rows {
+		var row Row
+		if err := json.Unmarshal(encoded, &row); err != nil {
+			return Image{}, fmt.Errorf("%w: %v", ErrCoverage, err)
+		}
+		if row.Depth < 0 || row.Depth > limits.MaxDepth {
+			return Image{}, ErrBudget
+		}
+	}
+	return ReadStored(raw, binding, ontologyDigest, trustedDigest, true)
+}
+
 // Verify requires the expected commitment from the trusted transaction or its
 // authenticated historical record, separately from the image being verified.
 // No range is inferred from a current image or an unchanged ontology digest.

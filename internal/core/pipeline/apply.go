@@ -376,10 +376,11 @@ func requestHash(cs model.ChangeSet, meta model.WriteMeta) (string, error) {
 			ChangeSet               model.ChangeSet
 			Method, Project, Return string
 			ClaimNextIdentity       string `json:",omitempty"`
+			ScopeCommitment         string `json:",omitempty"`
 			CompactionAfterID       string `json:",omitempty"`
 			DryRun                  bool
 			TargetStatus            *string `json:",omitempty"`
-		}{cs, meta.Method, meta.Project, meta.Return, meta.ClaimNextIdentity, meta.CompactionAfterID, meta.DryRun, meta.TargetStatus})
+		}{cs, meta.Method, meta.Project, meta.Return, meta.ClaimNextIdentity, meta.ScopeCommitment, meta.CompactionAfterID, meta.DryRun, meta.TargetStatus})
 	} else {
 		data, err = json.Marshal(struct {
 			ChangeSet                                      model.ChangeSet
@@ -656,6 +657,9 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		}
 	}
 	allocatorKeys = append(allocatorKeys, driver.ProviderIdentityLocks(move.ProviderIDs)...)
+	if claimScope, ok := claimScopeFromContext(ctx); ok {
+		allocatorKeys = append(allocatorKeys, claimScope.Locks...)
+	}
 	locks, err := p.snapshot.locks(writes, sentinels, allocatorKeys...)
 	if err != nil {
 		return model.Commit{}, err
@@ -675,6 +679,15 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	}
 	if err := p.snapshot.check(states); err != nil {
 		return model.Commit{}, err
+	}
+	if claimScope, ok := claimScopeFromContext(ctx); ok && claimScope.Recheck != nil {
+		// Recheck through the locked transaction reader. The preparation
+		// snapshot predates lock acquisition and can otherwise miss a
+		// membership edge committed between candidate selection and claim.
+		locked := &snapshotReader{creationRevision: p.snapshot.creationRevision, reader: tx, reads: p.snapshot.reads}
+		if err := claimScope.Recheck(ctx, locked); err != nil {
+			return model.Commit{}, err
+		}
 	}
 	if meta.Method == "memory.save" {
 		// Observe effective existence on the locked transaction before staging

@@ -13,13 +13,22 @@ import (
 // Meta contains client assertions only; effective identity comes from the
 // transport context. Replayed is a server response member and is not accepted.
 type Meta struct {
-	Project        string        `json:"project,omitempty"`
-	IdempotencyKey string        `json:"idempotencyKey,omitempty"`
-	DeadlineMS     model.Natural `json:"deadlineMs,omitempty"`
-	Traceparent    string        `json:"traceparent,omitempty"`
-	DryRun         bool          `json:"dryRun,omitempty"`
-	Return         string        `json:"return,omitempty"`
-	Agent          string        `json:"agent,omitempty"`
+	Project        string         `json:"project,omitempty"`
+	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
+	DeadlineMS     model.Natural  `json:"deadlineMs,omitempty"`
+	Traceparent    string         `json:"traceparent,omitempty"`
+	DryRun         bool           `json:"dryRun,omitempty"`
+	Return         string         `json:"return,omitempty"`
+	Agent          string         `json:"agent,omitempty"`
+	Scope          *ScopeSelector `json:"scope,omitempty"`
+}
+
+// ScopeSelector is the staged typed scope form used by marked ledgers.
+type ScopeSelector struct {
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	Relation string `json:"relation"`
+	Nested   bool   `json:"nested,omitempty"`
 }
 
 var uuid4 = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)

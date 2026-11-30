@@ -295,6 +295,12 @@ func (s *GuardedService) collectReady(ctx context.Context, by model.PrincipalRef
 	filteredDelegate, supportsFiltered := s.delegate.(interface {
 		ReadyWithFilter(context.Context, model.PrincipalRef, service.ReadyRequest, service.ReadyAuthorizer) (service.BeadPage, error)
 	})
+	if req.Scope != nil && compiled && supportsFiltered {
+		// Typed scope selection already supplies a certified membership
+		// commitment and bounded continuation. Keep the guarded predicate in the
+		// domain page walk instead of draining the entire cohort here.
+		return filteredDelegate.ReadyWithFilter(ctx, by, req, readyFilter)
+	}
 	readPage := func() (service.BeadPage, error) {
 		if supportsFiltered {
 			// The trusted capability also supplies complete source-order metadata

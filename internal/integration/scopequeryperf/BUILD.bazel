@@ -8,6 +8,7 @@ go_test(
     timeout = "eternal",
     args = ["-test.timeout=120m"],
     deps = [
+        "//internal/core/authz",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/pipeline",
@@ -15,6 +16,10 @@ go_test(
         "//internal/core/ontologyops",
         "//internal/core/scopecoverage",
         "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authzrpc",
+        "//internal/server/transport/httpjson",
         "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/postgres",

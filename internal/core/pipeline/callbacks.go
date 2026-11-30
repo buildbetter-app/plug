@@ -119,6 +119,29 @@ func WithClaimOntology(ctx context.Context, bind func(context.Context, port.Snap
 	return context.WithValue(ctx, claimOntologyKey{}, claimOntologyBinder(bind))
 }
 
+type claimScopeKey struct{}
+
+// ClaimScope carries the graph locks and final membership proof for a scoped
+// claim. The writer acquires these locks before invoking Recheck, so a
+// concurrent membership move cannot leave a stale ready candidate claimable.
+type ClaimScope struct {
+	// Commitment is the signed membership image selected by claimNext. It is
+	// carried alongside the lock/recheck callback so the transaction cannot
+	// silently downgrade a scoped request to an unbound claim.
+	Commitment string
+	Locks      []driver.LockKey
+	Recheck    func(context.Context, port.SnapshotReader) error
+}
+
+func WithClaimScope(ctx context.Context, scope ClaimScope) context.Context {
+	return context.WithValue(ctx, claimScopeKey{}, scope)
+}
+
+func claimScopeFromContext(ctx context.Context) (ClaimScope, bool) {
+	scope, ok := ctx.Value(claimScopeKey{}).(ClaimScope)
+	return scope, ok && (len(scope.Locks) != 0 || scope.Recheck != nil)
+}
+
 func (w *Writer) pre(ctx context.Context, p *prepared) error {
 	if w.cfg.creationRevision != nil {
 		p.snapshot.creationRevision = sync.OnceValues(func() (model.Revision, error) {

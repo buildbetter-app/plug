@@ -72,14 +72,7 @@ func digestOK(s string) bool {
 // Physical anchors and provider node references can contain slashes. The
 // hierarchy sentinel component grammar applies only to its own index.
 func propertyRef(r model.Ref) error {
-	if err := r.Validate(); err != nil {
-		return err
-	}
-	if !r.IsID() || !r.Branch.IsZero() || r.ID == "" || strings.TrimSpace(r.ID) != r.ID || strings.ContainsRune(r.ID, '\x00') || !utf8.ValidString(r.ID) {
-		return fmt.Errorf("%w: invalid canonical edge index reference", driver.ErrUnsupported)
-	}
-	_, err := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &r})
-	return err
+	return driver.ValidateEdgePropertyRef(r)
 }
 func validateSource(s driver.EdgePropertySource) error {
 	if err := propertyRef(s.Anchor); err != nil {

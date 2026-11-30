@@ -32,7 +32,7 @@ func dispatchGateList(ctx context.Context, svc GateListingService, call Call) (a
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "gate limit must be a nonnegative int64"}}
 		}
 	}
-	page, err := svc.GateList(ctx, call.Principal, service.GateListRequest{Project: call.Meta.Project, Agent: call.Meta.Agent, All: params.All, ExcludeTemplates: params.ExcludeTemplates, Limit: limit, AwaitType: params.AwaitType})
+	page, err := svc.GateList(ctx, call.Principal, service.GateListRequest{Project: call.Meta.Project, Scope: typedScope(call.Meta.Scope), Agent: call.Meta.Agent, All: params.All, ExcludeTemplates: params.ExcludeTemplates, Limit: limit, AwaitType: params.AwaitType})
 	if err != nil {
 		return nil, err
 	}

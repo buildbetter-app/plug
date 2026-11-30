@@ -2522,6 +2522,7 @@ internal/storage/driver/descendant_filter.go
 internal/storage/driver/descendant_filter_test.go
 internal/storage/driver/driver.go
 internal/storage/driver/edge_property.go
+internal/storage/driver/edge_property_test.go
 internal/storage/driver/errors.go
 internal/storage/driver/errors_test.go
 internal/storage/driver/hierarchy.go

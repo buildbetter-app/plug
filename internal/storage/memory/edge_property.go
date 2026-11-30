@@ -323,6 +323,11 @@ func (r *reader) LookupEdgeProperty(ctx context.Context, q driver.EdgePropertyQu
 	b := root.buckets[k]
 	pairs := b.bySource
 	var lower int
+	if q.SourceAfter != nil {
+		if err := driver.ValidateEdgePropertyRef(*q.SourceAfter); err != nil {
+			return nil, false, err
+		}
+	}
 	if q.Source != nil {
 		lower = sort.Search(len(pairs), func(i int) bool {
 			return pairs[i].source > q.Source.ID || pairs[i].source == q.Source.ID && (q.Target == nil || pairs[i].target >= q.Target.ID)
