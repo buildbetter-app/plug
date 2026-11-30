@@ -14,6 +14,10 @@ import (
 
 var readyTables = []string{"scope_ready_epochs", "scope_ready_scopes", "scope_ready_live_order"}
 
+// readyTablesChildFirst is the order the tables can be dropped in, children before
+// their parents, to rebuild the shape of a store from before the projection.
+var readyTablesChildFirst = []string{"scope_ready_live_order", "scope_ready_scopes", "scope_ready_epochs"}
+
 // readyPlaneRows returns each ready plane's source row count, or the error that
 // reading it raised.
 func readyPlaneRows(t *testing.T, ctx context.Context, src *source) (map[string]uint64, error) {
@@ -159,7 +163,7 @@ func TestSourceWithoutOrWithEmptyReadyTablesHasEmptyPlanes(t *testing.T) {
 	ctx := testContext(t)
 	empty := emptyFixture(t)
 	absent := emptyFixture(t)
-	for _, name := range []string{"scope_ready_live_order", "scope_ready_scopes", "scope_ready_epochs"} {
+	for _, name := range readyTablesChildFirst {
 		execSQLite(t, absent, `DROP TABLE `+name)
 	}
 	for name, path := range map[string]string{"empty tables": empty, "absent tables": absent} {
@@ -173,14 +177,26 @@ func TestSourceWithoutOrWithEmptyReadyTablesHasEmptyPlanes(t *testing.T) {
 			t.Fatalf("%s: rows=%v err=%v", name, counts, err)
 		}
 	}
-	// A streamed (schema 4) store is judged the same way.
-	chunked := emptyFixture(t)
-	upgradeToStreamed(t, chunked, nil, []testBlob{newTestBlob(0, chunkBytes+1, 4)})
-	src, err := openSource(ctx, chunked, false, time.Now())
-	if err != nil {
-		t.Fatalf("schema 4 with empty ready tables: %v", err)
+	// A streamed (schema 4) store is judged the same way, with the tables empty or
+	// absent. The live unmarked ledger is one of the latter.
+	for name, drop := range map[string]bool{"schema 4 with empty ready tables": false, "schema 4 without the ready tables": true} {
+		chunked := emptyFixture(t)
+		upgradeToStreamed(t, chunked, nil, []testBlob{newTestBlob(0, chunkBytes+1, 4)})
+		if drop {
+			for _, table := range readyTablesChildFirst {
+				execSQLite(t, chunked, `DROP TABLE `+table)
+			}
+		}
+		src, err := openSource(ctx, chunked, false, time.Now())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		counts, err := readyPlaneRows(t, ctx, src)
+		src.close()
+		if err != nil || counts["scope_ready_epochs"]+counts["scope_ready_scopes"]+counts["scope_ready_live_order"] != 0 {
+			t.Fatalf("%s: rows=%v err=%v", name, counts, err)
+		}
 	}
-	src.close()
 }
 
 func TestSourceRefusesAnOrphanedOrMisshapenReadyProjection(t *testing.T) {
@@ -370,7 +386,17 @@ func TestTransferFromAStoreWithoutTheReadyTables(t *testing.T) {
 	for name, prepare := range map[string]func(t *testing.T) string{
 		"schema 3 without the tables": func(t *testing.T) string {
 			path, _, _ := seedEdgeProperties(t, ctx)
-			for _, table := range []string{"scope_ready_live_order", "scope_ready_scopes", "scope_ready_epochs"} {
+			for _, table := range readyTablesChildFirst {
+				execSQLite(t, path, `DROP TABLE `+table)
+			}
+			return path
+		},
+		// The shape of the live unmarked ledger: a chunked store that has never had
+		// the projection. It must transfer and verify with three empty planes.
+		"schema 4 without the tables": func(t *testing.T) string {
+			path, _, _ := seedEdgeProperties(t, ctx)
+			upgradeToStreamed(t, path, nil, []testBlob{newTestBlob(0, chunkBytes+7, 3)})
+			for _, table := range readyTablesChildFirst {
 				execSQLite(t, path, `DROP TABLE `+table)
 			}
 			return path
