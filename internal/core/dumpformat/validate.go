@@ -35,7 +35,7 @@ var knownKinds = map[string]bool{
 var knownNativeKinds = map[string]bool{
 	"bead": true, "edge": true, "comment": true, "memory": true,
 	"config": true, "beads-archive": true, "ontology": true,
-	"instance_config": true, "restore-archive": true,
+	"instance_config": true, "restore-archive": true, "migration": true,
 }
 
 var externalFamilies = []string{
@@ -576,6 +576,9 @@ func validateNativeLine(line []byte, label string, migration *nativeMigrationRec
 		kind, ok := object["kind"].(string)
 		if kind == "migration" && migration != nil {
 			return migration.record(line)
+		}
+		if kind == "migration" {
+			return fmt.Errorf("unknown native record kind %q", kind)
 		}
 		if !ok || !knownNativeKinds[kind] {
 			return fmt.Errorf("unknown native record kind %q", kind)

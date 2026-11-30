@@ -349,7 +349,8 @@ func TestNativeIdentityMemberRequiresBothMigrationRecords(t *testing.T) {
 		{"unknown identity row", [][]byte{marker, bound}, []byte(`[{"key":"unknown","value":"AA=="}]`), "unknown identity row"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			members := map[string][]byte{"records/native.ndjson": bytes.Join(test.records, nil), "changesets.ndjson": nil, "versions.ndjson": nil, "config/sources.json": []byte("{}\n")}
+			allocator := []byte(`{"version":"plug-native-allocator/1","store_id":"source","incarnation":"source-inc","at":0,"coverage_floor":0,"projects":[],"parents":[]}`)
+			members := map[string][]byte{"records/native.ndjson": bytes.Join(test.records, nil), "changesets.ndjson": nil, "versions.ndjson": nil, "config/sources.json": []byte("{}\n"), NativeAllocatorMember: allocator}
 			if test.registry != nil {
 				members[NativeIdentityMember] = test.registry
 			}
@@ -357,6 +358,7 @@ func TestNativeIdentityMemberRequiresBothMigrationRecords(t *testing.T) {
 				Format: Format, Schema: 1, Scope: "plug-native-store", StoreID: "source", NativeStoreID: "source",
 				NativeHead: "2", NativeIncarnation: "source-inc", History: "head", RecordCount: len(test.records),
 				Projects: []Project{}, Kinds: []Kind{}, Sources: []Disposition{}, Warnings: []string{}, Verification: map[string]string{}, Files: map[string]File{},
+				NativeAllocatorProfile: NativeAllocatorVersion, NativeAllocatorDigest: digest(allocator),
 			}
 			raw := committedNativeTestArchive(t, mf, members)
 			a, err := Read(bytes.NewReader(raw))
@@ -367,13 +369,23 @@ func TestNativeIdentityMemberRequiresBothMigrationRecords(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), test.want) {
 					t.Fatalf("want %q: %v", test.want, err)
 				}
+				if test.name == "registry omitted" {
+					if _, streamErr := ReadNativeHeadStream(t.Context(), bytes.NewReader(raw), int64(len(raw))); streamErr == nil || !strings.Contains(streamErr.Error(), "marked native head requires") {
+						t.Fatalf("streamed marked image without identity registry was admitted: %v", streamErr)
+					}
+				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := ReadNativeHeadStream(t.Context(), bytes.NewReader(raw), int64(len(raw))); err == nil || !strings.Contains(err.Error(), "streamed reverse head cannot preserve") {
-				t.Fatalf("streamed reverse accepted the marked image or lost its profile reason: %v", err)
+			stream, err := ReadNativeHeadStream(t.Context(), bytes.NewReader(raw), int64(len(raw)))
+			if err != nil {
+				t.Fatalf("streamed marked image was not authenticated: %v", err)
+			}
+			registry, ok := stream.Archive.NativeMember(NativeIdentityMember)
+			if !ok || !bytes.Equal(registry, test.registry) {
+				t.Fatal("streamed marked image lost its identity registry member")
 			}
 			members[NativeIdentityMember] = []byte("[ ]")
 			if _, err := Read(bytes.NewReader(fixtureTar(t, members))); err == nil || !strings.Contains(err.Error(), "checksum/size mismatch") {

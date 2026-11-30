@@ -16,6 +16,13 @@ const (
 	// MaxNativeHeadArchiveBytes is the typed ceiling for streamed live native
 	// head archives. Ordinary bounded archive readers keep MaxArchiveBytes.
 	MaxNativeHeadArchiveBytes = 2 << 30
+	// MaxNativeHeadIdentityBytes bounds the retained identity registry while a
+	// streamed head is authenticated. Marked restores still retain their
+	// existing migration-boundary refusal.
+	MaxNativeHeadIdentityBytes = 64 << 20
+	// MaxNativeWorkflowCheckpointMemberBytes bounds one encoded checkpoint
+	// member independently of the complete streamed archive ceiling.
+	MaxNativeWorkflowCheckpointMemberBytes = 256 << 20
 	// NativeAllocatorMember is the engine-neutral member carrying the complete
 	// allocator image captured at the archive's pinned incarnation/head.  It is
 	// intentionally separate from the legacy manifest Projects field: the

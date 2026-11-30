@@ -2,6 +2,7 @@ package dumpformat
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -106,13 +108,20 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 				return nil, fmt.Errorf("invalid native evidence path %q", path)
 			}
 		} else if path != "records/native.ndjson" {
-			material += header.Size
-			materialLimit := int64(MaxArchiveBytes)
-			if path == NativeWorkflowCheckpointMember {
-				materialLimit = int64(MaxNativeHeadArchiveBytes)
-			}
-			if material > materialLimit {
-				return nil, fmt.Errorf("native material image exceeds buffer bound")
+			switch path {
+			case NativeWorkflowCheckpointMember:
+				if header.Size > int64(MaxNativeWorkflowCheckpointMemberBytes) {
+					return nil, fmt.Errorf("native workflow checkpoint member exceeds buffer bound")
+				}
+			case NativeIdentityMember:
+				if header.Size > int64(MaxNativeHeadIdentityBytes) {
+					return nil, fmt.Errorf("native identity member exceeds buffer bound")
+				}
+			default:
+				material += header.Size
+				if material > int64(MaxArchiveBytes) {
+					return nil, fmt.Errorf("native material image exceeds buffer bound")
+				}
 			}
 		}
 		switch {
@@ -126,10 +135,12 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			if err != nil || n != header.Size {
 				return nil, fmt.Errorf("incomplete native member %q", path)
 			}
-		case path == NativeAllocatorMember || path == NativeWorkflowCheckpointMember || path == "config/sources.json" || path == "versions.ndjson" || path == "changesets.ndjson":
+		case path == NativeAllocatorMember || path == NativeWorkflowCheckpointMember || path == NativeIdentityMember || path == "config/sources.json" || path == "versions.ndjson" || path == "changesets.ndjson":
 			metadataLimit := int64(MaxNativeHeadManifestBytes)
 			if path == NativeWorkflowCheckpointMember {
-				metadataLimit = int64(MaxNativeHeadArchiveBytes)
+				metadataLimit = int64(MaxNativeWorkflowCheckpointMemberBytes)
+			} else if path == NativeIdentityMember {
+				metadataLimit = int64(MaxNativeHeadIdentityBytes)
 			}
 			if header.Size > metadataLimit {
 				return nil, fmt.Errorf("native metadata %q exceeds buffer bound", path)
@@ -176,6 +187,28 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			return nil, err
 		}
 	}
+	head, err := strconv.ParseUint(manifest.NativeHead, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	records, ok := out.Member("records/native.ndjson")
+	if !ok {
+		return nil, fmt.Errorf("native archive lacks records/native.ndjson")
+	}
+	migration, err := validateNativeIdentityRecordStream(records, manifest.RecordCount, head)
+	if err != nil {
+		return nil, err
+	}
+	if identity, ok := members[NativeIdentityMember]; ok {
+		if _, err := DecodeNativeIdentityMember(identity, model.Natural64(head)); err != nil {
+			return nil, err
+		}
+		if migration.seal == 0 || migration.seal != migration.mapping || migration.claimedDigest != migration.mappingDigest {
+			return nil, fmt.Errorf("native identity registry requires its migration seal and bound mapping")
+		}
+	} else if migration.seal != 0 || migration.mapping != 0 {
+		return nil, fmt.Errorf("marked native head requires allocator/node-identities.json")
+	}
 	if len(members["versions.ndjson"])+len(members["changesets.ndjson"]) != 0 {
 		return nil, fmt.Errorf("reverse archive cannot declare version history")
 	}
@@ -183,10 +216,40 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 	return out, nil
 }
 
-func validateNativeHeadManifest(m Manifest) error {
-	if _, marked := m.Files[NativeIdentityMember]; marked {
-		return fmt.Errorf("streamed reverse head cannot preserve the node identity registry")
+func validateNativeIdentityRecordStream(raw *io.SectionReader, want int, head uint64) (*nativeMigrationRecords, error) {
+	migration := &nativeMigrationRecords{head: head}
+	if want == 0 {
+		if raw.Size() != 0 {
+			return nil, fmt.Errorf("native record count mismatch")
+		}
+		return migration, nil
 	}
+	if raw.Size() == 0 {
+		return nil, fmt.Errorf("native record member is unterminated")
+	}
+	var last [1]byte
+	if _, err := raw.ReadAt(last[:], raw.Size()-1); err != nil || last[0] != '\n' {
+		return nil, fmt.Errorf("native record member is unterminated")
+	}
+	scan := bufio.NewScanner(raw)
+	scan.Buffer(make([]byte, 32<<10), driver.NativeHeadRecordBytes+1)
+	count := 0
+	for scan.Scan() {
+		if err := validateNativeLine(scan.Bytes(), "record", migration); err != nil {
+			return nil, err
+		}
+		count++
+	}
+	if err := scan.Err(); err != nil {
+		return nil, err
+	}
+	if count != want {
+		return nil, fmt.Errorf("native record count mismatch")
+	}
+	return migration, nil
+}
+
+func validateNativeHeadManifest(m Manifest) error {
 	if m.Format != Format || m.Schema != 1 || m.Scope != "plug-native-store" || m.History != "head" ||
 		m.NativeStoreID == "" || m.NativeHead == "" || m.NativeIncarnation == "" || m.NativeDigest == "" ||
 		m.RecordCount < 0 || m.VersionCount != 0 || m.ChangesetCount != 0 ||

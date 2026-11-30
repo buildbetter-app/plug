@@ -3,12 +3,42 @@ package restore
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
+
+func TestRebindNativeSourcePlaneRecordMutatesPublishedBody(t *testing.T) {
+	binding := driver.SourcePlaneCommitBindingV1{
+		Version:         driver.SourcePlaneCommitVersionV1,
+		JointPlanDigest: strings.Repeat("a", 64),
+		RequestHash:     strings.Repeat("b", 64),
+		StoreID:         "store-1",
+		Incarnation:     "source-incarnation",
+		Revision:        7,
+		Providers: []driver.SourcePlaneProviderCommitV1{{Origin: driver.SourcePlaneOriginBindingV1{
+			Incarnation: "source-incarnation",
+		}}},
+	}
+	body, err := json.Marshal(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []driver.Record{{Ref: model.RefByID(driver.SourcePlaneCommitRecordID, 0), Kind: "instance_config", Body: body}}
+	if err := rebindNativeReverseEvidence(records, "target-incarnation"); err != nil {
+		t.Fatal(err)
+	}
+	var got driver.SourcePlaneCommitBindingV1
+	if err := json.Unmarshal(records[0].Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Incarnation != "target-incarnation" || got.Revision != 1 || len(got.Providers) != 1 || got.Providers[0].Origin.Incarnation != "target-incarnation" {
+		t.Fatalf("source-plane record was not rebound: %+v", got)
+	}
+}
 
 func TestNativeIdentityArchivePreservesRetirementsAndRefusesHeadRestore(t *testing.T) {
 	rows := []driver.DerivedRow{{Key: "identity/v1/counter/", Value: []byte{0, 0, 0, 0, 0, 0, 0, 8}}}

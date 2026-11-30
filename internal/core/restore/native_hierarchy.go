@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -45,6 +46,10 @@ func buildNativeAncestorPlan(ctx context.Context, records []driver.Record, maxCl
 			parents[doc.ID] = doc.Parent.ID
 		}
 	}
+	return buildNativeAncestorPlanFromDocuments(ctx, documents, parents, maxClosureBytes)
+}
+
+func buildNativeAncestorPlanFromDocuments(ctx context.Context, documents map[string]pipeline.Document, parents map[string]string, maxClosureBytes int64) (*nativeAncestorPlan, error) {
 	// Typed Parent/Links coverage proves membership only. Certify the complete
 	// semantic graph, including unrelated components and opaque link targets,
 	// before any restore publication can carry the global-validity read fact.
@@ -119,4 +124,36 @@ func nativeAncestorPlanForArchive(ctx context.Context, records []driver.Record, 
 		maxClosureBytes = 16 << 20
 	}
 	return buildNativeAncestorPlan(ctx, records, maxClosureBytes)
+}
+
+func nativeAncestorPlanForStream(ctx context.Context, stream *dumpformat.NativeHeadStream) (*nativeAncestorPlan, error) {
+	documents := make(map[string]pipeline.Document)
+	parents := make(map[string]string)
+	err := visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+		if record.Kind != "bead" {
+			return nil
+		}
+		if !record.Ref.IsID() || !record.Ref.Branch.IsZero() {
+			return fmt.Errorf("native bead reference must be a branch-zero ID")
+		}
+		doc, err := pipeline.DecodeDocument(record.Body)
+		if err != nil {
+			return fmt.Errorf("invalid native bead document %s: %w", record.Ref.ID, err)
+		}
+		if doc.ID != record.Ref.ID {
+			return fmt.Errorf("native bead body ID differs from record reference")
+		}
+		if _, exists := documents[doc.ID]; exists {
+			return fmt.Errorf("duplicate native bead document %s", doc.ID)
+		}
+		documents[doc.ID] = pipeline.Document{ID: doc.ID, Parent: doc.Parent, Links: doc.Links}
+		if doc.Parent != nil {
+			parents[doc.ID] = doc.Parent.ID
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return buildNativeAncestorPlanFromDocuments(ctx, documents, parents, 16<<20)
 }
