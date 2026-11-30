@@ -10,7 +10,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
-	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 )
@@ -47,14 +46,36 @@ func TestMarkedNativeRestoreRejectsMalformedEdgeHistory(t *testing.T) {
 		}
 		return raw
 	}
-	for range 2 {
+	publishReplacement := func() {
+		t.Helper()
 		edge.Revision++
-		entry, err := conformance.Seed(ctx, source, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
-			{Ref: row.Ref, Kind: row.Kind, Op: model.OpPatch, Body: marshal(t, edge)},
+		next := row
+		next.Revision, next.Body = model.Natural64(edge.Revision), marshal(t, edge)
+		base := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: row.Revision}
+		coverage, err := scopemigration.PrepareCoverageRefresh(ctx, source, base, []driver.Record{next}, nil, nil)
+		if err != nil || coverage == nil {
+			t.Fatalf("prepare replacement coverage at %s: %v", next.Revision, err)
+		}
+		keys := append(coverage.Locks(), driver.LockKey{Kind: driver.LockRecord, Ref: &row.Ref})
+		tx, locks := markedWrite(t, source, lease, keys)
+		defer tx.Close()
+		if err := tx.Put(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		if err := coverage.Stage(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		entry, err := tx.Commit(ctx, driver.ChangesetHeader{
+			Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: markedOwner, LockKeys: locks,
+			Changes: []model.ChangeRecord{{Ref: row.Ref, Op: model.OpPatch, FromRevision: row.Revision}},
 		})
-		if err != nil || entry.Revision != model.Natural64(edge.Revision) {
+		if err != nil || entry.Revision != next.Revision {
 			t.Fatalf("publish edge replacement: %s, %v", entry.Revision, err)
 		}
+		row = next
+	}
+	for range 2 {
+		publishReplacement()
 	}
 
 	for _, mode := range []string{"head", "full"} {
