@@ -371,7 +371,11 @@ func TestMarkedWorkflowInvokeResolvesProviderPartition(t *testing.T) {
 	probe.denied = false
 	response := call(t, s, ctx, "x.workflow.invoke", request)
 	result(t, response)
-	if strings.Contains(string(response), `"project"`) {
+	encoded, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), `"project"`) {
 		t.Fatalf("private provider partition leaked in response: %s", response)
 	}
 	if probe.invokes != 1 || probe.request.Project != "Current" || probe.write.Project != "Current" ||
