@@ -13,7 +13,8 @@ type Options struct {
 	// SQLitePath is the frozen SQLite snapshot. It is opened read-only.
 	SQLitePath string
 	// PostgresDSN selects the target database. It is never written to a receipt,
-	// a log line or an error message.
+	// a log line or an error message. Supply it through the environment, not the
+	// command line, so it does not appear in a process listing.
 	PostgresDSN string
 	// AllowLiveSourceLease permits a source whose lease row still looks held.
 	// Use it only for a snapshot taken while a server ran.
@@ -22,6 +23,9 @@ type Options struct {
 	// and 8 MiB. A single larger row is still published whole.
 	BatchRows  int
 	BatchBytes int
+	// FenceTimeout bounds how long the import retries to fence a target that
+	// another session briefly holds. Zero selects 15 seconds.
+	FenceTimeout time.Duration
 	// OnBatch, if set, is called after each batch is sent to the transaction,
 	// with the plane and the rows sent so far. It must not block.
 	OnBatch func(plane string, rows uint64)
@@ -50,11 +54,14 @@ func planeReceipt(p plane, acc *accumulator) PlaneReceipt {
 }
 
 // Transfer copies every logical plane of the frozen SQLite store into the empty
-// PostgreSQL target inside one transaction. The transaction first fences every
-// concurrent checkpoint, head and lease writer, then proves the target empty,
-// then publishes. Any failure, refusal or cancellation rolls back and leaves the
-// target exactly as it was. The returned receipt holds source-side digests; call
-// Verify for the independent target-side proof.
+// PostgreSQL target inside one transaction. The target is first inspected
+// read-only: an occupied database, or one with objects the Plug schema does not
+// create, is refused before any schema statement runs. The transaction then
+// fences the Head row, the checkpoint gate and the lease row with NOWAIT locks
+// held through COMMIT, proves the target empty, and publishes. Any failure,
+// refusal or cancellation before COMMIT rolls back and leaves the target as it
+// was. The returned receipt has Status "transferred" and holds source-side
+// digests; call Verify, or TransferAndVerify, for the independent proof.
 func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 	started := opts.now()
 	src, err := openSource(ctx, opts.SQLitePath, opts.AllowLiveSourceLease, started)
@@ -62,7 +69,7 @@ func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 		return nil, err
 	}
 	defer src.close()
-	if err = ensureSchema(ctx, opts.PostgresDSN); err != nil {
+	if err = provisionTarget(ctx, opts.PostgresDSN); err != nil {
 		return nil, err
 	}
 	db, err := openTargetDB(opts.PostgresDSN)
@@ -70,9 +77,10 @@ func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 		return nil, err
 	}
 	defer db.Close()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	var entered bool
+	tx, targetEpoch, err := beginFenced(ctx, db, opts.FenceTimeout, &entered)
 	if err != nil {
-		return nil, fmt.Errorf("pgtransfer: cannot begin the target transaction: %w", err)
+		return nil, err
 	}
 	committed := false
 	defer func() {
@@ -80,12 +88,7 @@ func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 			_ = tx.Rollback()
 		}
 	}()
-	targetEpoch, err := fenceTarget(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	receipt := &Receipt{Format: ReceiptFormat, Operation: "transfer", StartedAt: started.UTC(), Source: src.receipt, Exclusions: exclusions}
-	receipt.Target = TargetReceipt{Endpoint: RedactDSN(opts.PostgresDSN)}
+	var planesOut []PlaneReceipt
 	var metaRow row
 	for _, p := range planes() {
 		acc := newAccumulator(p.name)
@@ -112,73 +115,132 @@ func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 		if err != nil {
 			return nil, err
 		}
-		receipt.Planes = append(receipt.Planes, planeReceipt(p, acc))
+		planesOut = append(planesOut, planeReceipt(p, acc))
 	}
 	if err = applyIdentity(ctx, tx, metaRow, src.leaseEpoch, targetEpoch); err != nil {
 		return nil, err
 	}
-	// A frozen snapshot never changes. Refuse to publish one that did.
-	if err = src.unchanged(); err != nil {
+	// A frozen snapshot never changes: re-hash it after the last read and refuse
+	// to publish if a single byte, its identity or its log moved.
+	if err = src.verifyStable(ctx); err != nil {
 		return nil, err
 	}
 	if err = ctx.Err(); err != nil {
-		return nil, err
+		return nil, safeErr("publish the transfer", err)
 	}
 	if err = tx.Commit(); err != nil {
-		if sqlState(err) != "" {
-			return nil, fmt.Errorf("pgtransfer: the target refused the transfer and is unchanged: %w", err)
+		if classifyCommit(err, entered) {
+			return nil, fmt.Errorf("pgtransfer: the target refused the transfer and is unchanged: %w", safeErr("commit the transfer", err))
 		}
-		return nil, wrapKind(ErrCommitIndeterminate, "run verify against %s", RedactDSN(opts.PostgresDSN))
+		return nil, wrapKind(ErrCommitIndeterminate, "run verify against %s before any retry", RedactDSN(opts.PostgresDSN))
 	}
 	committed = true
-	receipt.FinishedAt = opts.now().UTC()
-	receipt.Target.StoreID, receipt.Target.Incarnation = src.receipt.StoreID, src.receipt.Incarnation
-	receipt.Target.Head, receipt.Target.HistoryFloor = src.receipt.Head, src.receipt.HistoryFloor
+	finished := opts.now().UTC()
+	receipt := &Receipt{
+		Format: ReceiptFormat, Operation: "transfer", Status: StatusTransferred, Committed: true,
+		StartedAt: started.UTC(), FinishedAt: finished, Source: src.receipt, Planes: planesOut, Exclusions: exclusions,
+		Target: TargetReceipt{
+			Endpoint: RedactDSN(opts.PostgresDSN), StoreID: src.receipt.StoreID, Incarnation: src.receipt.Incarnation,
+			Head: src.receipt.Head, HistoryFloor: src.receipt.HistoryFloor,
+		},
+	}
 	return receipt, nil
 }
 
 // applyIdentity gives the target the source's store identity, head and history
-// floor, and advances the lease epoch so it never regresses. The lease is left
+// floor, and sets the lease epoch to the larger of the source's and the target's
+// own, read from the lease row this transaction holds locked, so no acquire or
+// release can intervene and the epoch never regresses. The lease is left
 // released, so a cold stock server acquires epoch+1 immediately.
-func applyIdentity(ctx context.Context, tx *sql.Tx, meta row, sourceEpoch, targetEpoch uint64) error {
+func applyIdentity(ctx context.Context, tx *sql.Tx, meta row, sourceEpoch, lockedTargetEpoch uint64) error {
 	if len(meta) != 4 {
 		return inconsistent("the source has no store identity row")
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE plug_postgres.meta SET store_id=$1, incarnation=$2, head=$3, history_floor=$4 WHERE singleton`,
 		string(meta[0].b), string(meta[1].b), string(meta[2].b), string(meta[3].b))
 	if err != nil {
-		return fmt.Errorf("pgtransfer: cannot publish the store identity: %w", err)
+		return safeErr("publish the store identity", err)
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return fmt.Errorf("pgtransfer: store identity update affected %d rows (%v)", n, err)
 	}
 	epoch := sourceEpoch
-	if targetEpoch > epoch {
-		epoch = targetEpoch
+	if lockedTargetEpoch > epoch {
+		epoch = lockedTargetEpoch
 	}
-	result, err = tx.ExecContext(ctx, `UPDATE plug_postgres.lease SET epoch=$1, owner='', holder='', expires='epoch' WHERE singleton AND (owner='' OR expires<=clock_timestamp())`,
-		strconv.FormatUint(epoch, 10))
+	result, err = tx.ExecContext(ctx, `UPDATE plug_postgres.lease SET epoch=$1, owner='', holder='', expires='epoch' WHERE singleton`, strconv.FormatUint(epoch, 10))
 	if err != nil {
-		return fmt.Errorf("pgtransfer: cannot clear the target lease: %w", err)
+		return safeErr("clear the target lease", err)
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return wrapKind(ErrTargetNotEmpty, "a server took the lease during the transfer")
+		return fmt.Errorf("pgtransfer: lease update affected %d rows (%v)", n, err)
+	}
+	return nil
+}
+
+// walContent normalizes the log for comparison across passes: a missing log and
+// an empty one are the same, since SQLite may create an empty log on open.
+func walContent(s SourceReceipt) (bytes int64, sha, id string) {
+	if !s.WALPresent || s.WALBytes == 0 {
+		return 0, "", ""
+	}
+	return s.WALBytes, s.WALSHA256, s.WALFileID
+}
+
+// bindPasses proves the verification pass read the same frozen source the
+// transfer pass did: the same files by identity and SHA-256, the same store
+// identity, and the same source-side row counts and digests for every plane.
+func bindPasses(transfer, verify *Receipt) error {
+	a, b := transfer.Source, verify.Source
+	aw, as, ai := walContent(a)
+	bw, bs, bi := walContent(b)
+	if a.SHA256 != b.SHA256 || a.Bytes != b.Bytes || a.FileID != b.FileID || aw != bw || as != bs || ai != bi ||
+		a.StoreID != b.StoreID || a.Incarnation != b.Incarnation || a.Head != b.Head || a.HistoryFloor != b.HistoryFloor {
+		return wrapKind(ErrSourceChanged, "the verification pass read a different source than the transfer pass")
+	}
+	if len(transfer.Planes) != len(verify.Planes) {
+		return wrapKind(ErrSourceChanged, "the two passes read %d and %d planes", len(transfer.Planes), len(verify.Planes))
+	}
+	for i, p := range transfer.Planes {
+		q := verify.Planes[i]
+		if p.Plane != q.Plane || p.SourceRows != q.SourceRows || p.SourceDigest != q.SourceDigest {
+			return wrapKind(ErrSourceChanged, "plane %s differs between the transfer and verification passes", p.Plane)
+		}
 	}
 	return nil
 }
 
 // TransferAndVerify runs Transfer, then the independent Verify, and returns one
-// receipt covering both.
+// receipt covering both passes. If Transfer fails before COMMIT it returns no
+// receipt. If anything fails after COMMIT, the error satisfies
+// errors.Is(err, ErrCommittedUnverified), and the receipt, with Committed true
+// and Status "committed-unverified", records what was done: the target holds the
+// transferred data and needs Verify. The two passes are bound together: they
+// must have read the same source files and produced the same source-side plane
+// counts and digests.
 func TransferAndVerify(ctx context.Context, opts Options) (*Receipt, error) {
 	transferred, err := Transfer(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	verified, err := Verify(ctx, opts)
-	if err != nil {
-		return verified, err
+	phase := &TransferPhase{StartedAt: transferred.StartedAt, FinishedAt: transferred.FinishedAt, Source: transferred.Source, Planes: transferred.Planes}
+	combined, err := Verify(ctx, opts)
+	if combined == nil {
+		copied := *transferred
+		combined = &copied
 	}
-	verified.Operation = "transfer+verify"
-	verified.StartedAt = transferred.StartedAt
-	return verified, nil
+	if err == nil {
+		err = bindPasses(transferred, combined)
+	}
+	combined.Operation = "transfer+verify"
+	combined.StartedAt = transferred.StartedAt
+	combined.Committed = true
+	combined.Transfer = phase
+	if err != nil {
+		combined.Verified = false
+		combined.Status = StatusCommittedUnverified
+		return combined, &committedError{cause: err}
+	}
+	combined.Status = StatusVerified
+	return combined, nil
 }

@@ -7,51 +7,91 @@ PostgreSQL driver's tables with SQL, so the stock server opens the result cold.
 
 The operator command is `tools/pg-transfer`.
 
-## Procedure
+## Runbook
 
-1. Stop the SQLite server and take a copy of `plug.db` (and `plug.db-wal` if
-   present). The tool refuses a source whose lease row still looks held unless
-   `--allow-live-source-lease` is given.
-2. Point `PLUG_POSTGRES_DSN` at an empty database. The tool runs the stock
-   driver's `Open` once to create the schema, exactly as a cold server start
-   would, then closes it.
-3. `pg-transfer transfer --sqlite plug.db --receipt receipt.json`. This copies,
-   then runs the independent verifier. `--skip-verify` copies only.
-4. `pg-transfer verify --sqlite plug.db --receipt receipt.json` re-proves any
-   target later. Run it with no server attached: reopening through the stock
-   driver runs its idempotent schema statements, and a lease acquire advances the
-   target lease epoch by one, as any cold start does. No Plug data is written.
+1. **Freeze the source.** Stop the SQLite server. Take a copy of `plug.db`, and
+   of `plug.db-wal` if present, into a directory the tool may write to (SQLite
+   creates a `-shm` index there). The copy must be taken with the server stopped
+   or from a clean checkpoint; a log copied apart from its database, or while the
+   server writes, is not a valid snapshot. The tool refuses a source whose lease
+   row still looks held unless `--allow-live-source-lease` is given.
+2. **Isolate the target.** Create a dedicated, empty PostgreSQL database. From
+   this step through verification no other session may write to it: no Plug
+   server, standby, migration or administrative job. The tool fences the target
+   with `NOWAIT` locks and fails fast with `ErrTargetBusy` (exit 8) if anything
+   else holds it; it does not wait behind or race a live server.
+3. **Supply the connection string through the environment.** Set
+   `PLUG_POSTGRES_DSN`. This is required for a cutover: a string in argv is
+   visible in process listings and shell history. `--postgres-dsn` exists for
+   rehearsal and prints a warning.
+4. **Choose a new receipt path.** `--receipt` must not exist; it is created
+   exclusively and refused, before any database work, if it names the database,
+   its `-wal`, `-shm` or `-journal` file, or a link to one.
+5. `pg-transfer transfer --sqlite plug.db --receipt receipt.json` copies, then
+   runs the independent verifier. `--skip-verify` copies only.
+6. `pg-transfer verify --sqlite plug.db --receipt receipt2.json` re-proves a
+   target later. Reopening through the stock driver runs its idempotent schema
+   statements and a lease acquire advances the target lease epoch by exactly one
+   and releases it, as any cold start does. No Plug data is written.
 
-## Source safety
+Read the status line the tool prints, not only the exit code:
+
+| status | meaning |
+| --- | --- |
+| `committed=false` | the transfer failed or was refused before COMMIT; the target is unchanged |
+| `committed=unknown` | COMMIT's outcome is unknown (exit 6); run `verify`, the target is empty or complete |
+| `committed=true verified=false` | the target holds the transferred data and verification failed or could not finish (exit 7); run `verify` |
+| `verified=true` | every plane and every stock readback matched |
+
+## Source safety and byte stability
 
 The SQLite file is opened with `mode=ro` and `query_only`, and every read shares
-one read transaction. Reading a write-ahead-log database may create the
-`-shm` index file beside it, so the snapshot's directory must be writable; the
-database file and the log are never modified. The file and any write-ahead log are hashed before the
-first read; the transfer refuses to publish if their size or modification time
-changed while it ran. Only schema version 3 is read. An older store must be
-opened once by the stock driver to migrate; a streamed scratch restore (schema
-4) is not a production store.
+one read transaction. Only schema version 3 is read; an older store must be
+opened once by the stock driver to migrate, and a streamed scratch restore
+(schema 4) is not a production store.
+
+The database file and its `-wal` are hashed in full, with their device, inode,
+size and modification time, before SQLite opens, and again after the last read of
+each pass. Any difference refuses the run (`ErrSourceChanged`). A missing log and
+an empty one are distinct in the receipt; SQLite may create an empty `-wal` when
+it opens a log-mode database, which is recorded as `walCreatedEmpty` and accepted
+only if the database file and any non-empty log are byte-identical. The `-shm`
+index is volatile and is not part of the snapshot. `TransferAndVerify` opens the
+source twice and requires both passes to see the same files by identity and
+SHA-256 and the same source-side row counts and digests for every plane. The
+combined receipt keeps the transfer pass's evidence under `transfer`.
 
 A SQLite table the tool does not map is ignored only when empty. A non-empty
 unmapped table, an unexpected column on a mapped table, a view or a trigger
 fails the transfer before any target write. Additive tables that older stores
 may lack are treated as empty when absent.
 
-## Target fence
+## Target provisioning and fence
 
-One PostgreSQL transaction does everything. It follows the driver's canonical
-lock order: the Head row first, then `LOCK TABLE checkpoints, core_sessions,
-receipts IN SHARE MODE`, then every other table. Only after that does it read
-emptiness, so no checkpoint writer can add a first key between the check and the
-commit. It refuses with `ErrTargetNotEmpty`, before writing anything, when any
-data table holds a row (including a lone checkpoint), the head or history floor
-is nonzero, or a server holds the lease. A failure, refusal or cancellation
-rolls back and leaves the target exactly as empty as it was. If COMMIT fails
-without a server error its outcome is unknown (`ErrCommitIndeterminate`): run
-`verify`; the target is either empty or complete, never partial. A lock-order
-conflict with a live server surfaces as a PostgreSQL deadlock error and also
-rolls back.
+Before it runs any schema statement, the tool inspects the target read-only. It
+refuses (`ErrTargetNotEmpty`, `ErrTargetUnexpected`) a database that holds Plug
+data, a table the Plug driver does not own, or a relation, trigger or rule in
+`plug_postgres` that the driver's schema never creates. Only on a database proven
+to hold no Plug data does it run the stock driver's `Open`, as a cold start does,
+to create the schema. A refused run therefore never runs the stock migrations or
+backfill against an occupied database. Views and sequences outside `plug_postgres`
+are ignored; use a dedicated database.
+
+One PostgreSQL transaction then does the import. Every lock is `NOWAIT`, in the
+driver's canonical order: the Head row, then the checkpoint gate (`LOCK TABLE
+checkpoints, core_sessions, receipts IN SHARE MODE`), then the lease row, held
+`FOR UPDATE` through COMMIT. A session that holds anything out of order makes the
+attempt fail at once, and the tool rolls back and retries from scratch for up to
+15 seconds (`Options.FenceTimeout`) before returning `ErrTargetBusy`; nothing can
+deadlock. Emptiness, the head and floor, and the lease are read under those
+locks. The lease epoch carried is `max(source, locked target)`, read from the
+locked row, so an acquire or release elsewhere can never regress it.
+
+COMMIT's outcome is classified as the stock driver classifies its own: SQLSTATE
+`40003` and `08007`, and any failure after COMMIT reached the driver without a
+SQLSTATE, are unknown (`ErrCommitIndeterminate`). A cancellation before COMMIT
+was sent, `pgx.ErrTxCommitRollback`, and every other SQLSTATE are certain
+refusals. Anything failing after COMMIT returns `ErrCommittedUnverified`.
 
 ## Mapping
 
@@ -63,13 +103,13 @@ rolls back.
 | `key_history` | `states` | `data` is copied byte for byte |
 | `blobs` | `blobs` | the original publication revision is kept |
 | `changesets` | `changesets` | copied byte for byte |
-| `replays` | `receipts` | rebuilt into the PostgreSQL receipt value. Expiry is `created` plus the idempotency window. A pending response stays unfinalized |
+| `replays` | `receipts` | rebuilt into the PostgreSQL receipt value. Expiry is `created` plus the idempotency window, refused if that overflows. A pending response stays unfinalized |
 | `checkpoints` | `checkpoints` | generations and payloads are exact. A NULL payload becomes empty, as the PostgreSQL driver stores it |
-| `core_sessions` | `core_sessions` | nanosecond expiry becomes a microsecond `timestamptz` |
+| `core_sessions` | `core_sessions` | the digest must be 32 bytes; nanosecond expiry becomes a microsecond `timestamptz` |
 | `allocator_states` | `allocator_states` | copied; allocator journals and parent counters are rows of this table |
 | `hierarchy_*`, `graph_link_*` | same names | typed source images, coverage and link rows; revisions become `numeric(20,0)`, keys become `bytea` |
 | `edge_property_epochs`, `_endpoints`, `_facts` | same names | copied; facts have no key, so they are a multiset |
-| `active_lease` | `lease` | only the epoch is carried, so the target epoch never regresses. The lease is left released |
+| `active_lease` | `lease` | only the epoch is carried. The lease is left released |
 
 Intentional exclusions, listed in every receipt: `objects.query_order` and
 `objects.query_kind_order` (SQLite ranks PostgreSQL derives by design),
@@ -78,38 +118,69 @@ Intentional exclusions, listed in every receipt: `objects.query_order` and
 
 ## Verification
 
-`Verify` streams every plane from both engines in canonical form and compares
-row counts and digests. A canonical row is length-prefixed cells in which
-SQLite's padded revision text and PostgreSQL's `numeric` are the same decimal,
-BLOB and `bytea` are the same bytes, and NULL differs from empty. A plane digest
-is the SHA-256 of the plane name, its row count and the 256-bit modular sum of
-its row hashes, so it does not depend on row order, which differs between
-engines. It is a multiset digest.
+`Verify` has three layers.
 
-Digests compare what was written with what the converter produced, so a
-converter fault could agree with itself. The second pass is independent: it
-reopens the target through the stock driver and compares, with rows decoded
-straight from SQLite: identity, every live record, deleted records absent,
-the whole changelog from the history floor, every blob at head and the first
-blobs just before and at their publication revision, every checkpoint, every
-unexpired receipt, a sample of key states (including derived rows) through
-`Observe`, and a deterministic sample of historical versions read at their own
-revisions. It also acquires a fresh lease.
+1. **Plane digests.** It streams every plane from both engines in canonical form
+   and compares row counts and digests in a read-only REPEATABLE READ snapshot of
+   the target, and pins the target identity. A canonical row is length-prefixed
+   cells in which SQLite's padded revision text and PostgreSQL's `numeric` are the
+   same decimal, BLOB and `bytea` are the same bytes, and NULL differs from empty.
+   A plane digest is the SHA-256 of the plane name, its row count and the 256-bit
+   modular sum of its row hashes, so it does not depend on row order, which differs
+   between engines. It is a multiset digest.
+2. **Independent stock readback.** Digests compare what was written with what the
+   converter produced, so a converter fault could agree with itself. The second
+   layer reopens the target cold through the stock driver and compares, against
+   rows decoded straight from SQLite: identity (which must equal the pinned
+   snapshot); every live record; deleted records absent; the whole changelog from
+   the history floor; every blob at head, and the first retained blobs just before
+   and at their publication revision; every checkpoint; every receipt state
+   (initially final, pending, finalized with its post outcome, no-op, expired),
+   including the full commit payload and attempt identity and, through the stock
+   idempotent `FinalizeResponse`, the stored outcome; core sessions through
+   `LookupCoreSession`; the allocator snapshot and inventory; the newest
+   edge-property coverage certificate when the source kept it current; sampled key
+   states including derived rows; and sampled historical versions at their own
+   revisions. A PAN migration marker is authenticated by the stock
+   `scopemigration.IdentityEpoch` against its independent migration changeset
+   receipt and the sealed name reservations; the source and the verifier must
+   agree on whether a marker exists.
+3. **Lease and bytes.** The verification lease must take exactly the epoch the
+   snapshot saw plus one, and after `Release` (whose error is never ignored) the
+   lease row must be unheld at that epoch. Last, the source is re-hashed.
 
-## Receipt
+Bounds are explicit in the receipt. Deleted records are checked up to 1000,
+publication gates for 16 retained blobs, key states for two groups of 500, receipts
+up to 20,000 (a fixed stride beyond that, recorded as `receiptStride`) and
+sessions up to 5,000. Historical probes default to 512 and are chosen from
+versions at or above the history floor, before the bound applies, and stop at 32
+MiB of decoded versions (`probesCapped`). Record batches stop at 16 MiB. Insert
+batches flush before a row would push them past 8 MiB.
 
-The receipt records the source file and log SHA-256, store id, incarnation, head,
-floor, per-plane row counts and digests, the exclusions, and the readbacks that
-passed. The target is only host, port and database. No DSN, user name or password
-is ever written to a receipt, an error or a log line.
+Not covered: no stock historical `Query` filter comparison; hierarchy coverage is
+compared by digest only; and the PAN marker path is exercised end to end only by
+the stock verifier on a real marked store, which no test fixture here provides.
+
+## Receipt and credentials
+
+The receipt (`plug.pg-transfer.receipt/v2`) records the source file and log
+SHA-256 and identity, store id, incarnation, head, floor, per-plane row counts and
+digests, the exclusions, `committed`, `verified`, `status` and the readbacks that
+passed. The target is only host, port and database. Connection and SQL failures
+are reduced to a phase, a SQLSTATE and a fixed message (`SafeError`); the original
+error, which can carry a user name, host or configuration, is not kept or
+unwrappable. The CLI also replaces the flag parser's diagnostics with fixed text
+and never echoes an unknown command or argument.
 
 ## Tests
 
-`pgtransfer_test.go` has unit tests that need no server (canonical cells,
-digests, redaction, query-field encoding, unknown-table refusal, read-only
-source) and real-PostgreSQL tests. The real-PostgreSQL tests skip unless
-`PLUG_PGTRANSFER_TEST_DSN` holds an administrative `postgres://` URL; each test
-creates and drops its own database.
+`pgtransfer_test.go` and `hardening_test.go` have unit tests that need no server
+(canonical cells, digests, redaction, query-field encoding, unknown-table refusal,
+read-only source, byte stability including a log-only row, receipt-path safety,
+COMMIT classification, credential-safe diagnostics) and real-PostgreSQL tests
+(fence, busy target, competing imports, lease epoch, unexpected objects, receipt
+states). The real-PostgreSQL tests skip unless `PLUG_PGTRANSFER_TEST_DSN` holds an
+administrative `postgres://` URL; each test creates and drops its own database.
 
 ```sh
 PLUG_PGTRANSFER_TEST_DSN=postgres://... bazel --ignore_all_rc_files test \

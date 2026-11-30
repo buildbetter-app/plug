@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -522,7 +523,11 @@ func convertReceipt(raw []any) (row, error) {
 		}
 		post = bytesCell(bytes.Clone(b))
 	}
-	expiresMicros := (created + int64(driver.IdempotencyWindow)) / 1000
+	window := int64(driver.IdempotencyWindow)
+	if created < 0 || created > math.MaxInt64-window {
+		return nil, inconsistent("receipt %q creation time %d overflows its expiry window", scope, created)
+	}
+	expiresMicros := (created + window) / 1000
 	return row{bytesCell(bytes.Clone(scope)), numCell(rev), timeMicroCell(expiresMicros), bytesCell(valueJSON), boolCell(!pending), post}, nil
 }
 
@@ -559,6 +564,9 @@ func convertSession(raw []any) (row, error) {
 	nanos, ok := raw[4].(int64)
 	if !ok {
 		return nil, fmt.Errorf("core_sessions expires_at is %T, want an integer", raw[4])
+	}
+	if digest, err := rawBytes(raw[1]); err != nil || len(digest) != 32 {
+		return nil, inconsistent("core session %v has a token digest that is not 32 bytes", raw[0])
 	}
 	raw[4] = nanos / 1000
 	return genericConvert(sessionCols)(raw)

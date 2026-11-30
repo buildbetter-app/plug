@@ -219,7 +219,7 @@ func buildMultiRevisionStore(t *testing.T, ctx context.Context) fixture {
 	}
 	closeFixtureStore(t, ctx, store, lease)
 	rawSQLite(t, path,
-		`INSERT INTO allocator_states(prefix, data) VALUES ('fixture/allocator', X'0102030405')`,
+		`INSERT INTO allocator_states(prefix, data) VALUES ('fixture', CAST('{"prefix":"fixture","id_mode":"sequential","last_id":3}' AS BLOB))`,
 		`INSERT INTO core_sessions(id, token_digest, principal_kind, principal_id, expires_at, revoked)
 		 VALUES ('0123456789abcdef0123456789abcdef', zeroblob(32), 'user', 'u1', 4102444800123456789, 0)`)
 	return fixture{path: path, blob: blob}
@@ -522,7 +522,7 @@ func TestSourceRefusesALiveLeaseUnlessAllowed(t *testing.T) {
 func TestSourceIsReadOnlyAndUnchanged(t *testing.T) {
 	ctx := testContext(t)
 	fx := buildMultiRevisionStore(t, ctx)
-	before, _, err := statFile(fx.path, true)
+	before, err := captureFile(ctx, fx.path, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,15 +541,15 @@ func TestSourceIsReadOnlyAndUnchanged(t *testing.T) {
 			t.Fatalf("plane %s: %v", p.name, err)
 		}
 	}
-	if err = src.unchanged(); err != nil {
+	if err = src.verifyStable(ctx); err != nil {
 		t.Fatal(err)
 	}
 	src.close()
-	after, _, err := statFile(fx.path, true)
+	after, err := captureFile(ctx, fx.path, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.sha != after.sha || before.size != after.size {
+	if !sameFile(before, after) {
 		t.Fatal("reading the source changed the database file")
 	}
 }
@@ -566,8 +566,14 @@ func TestTransferUnmarkedMultiRevisionStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("transfer and verify: %v", err)
 	}
-	if !receipt.Verified || receipt.API == nil {
-		t.Fatalf("receipt is not verified: %+v", receipt)
+	if !receipt.Verified || receipt.API == nil || receipt.Status != StatusVerified || !receipt.Committed || receipt.Transfer == nil {
+		t.Fatalf("receipt is not a verified, committed transfer: %+v", receipt)
+	}
+	if receipt.Transfer.Source.SHA256 != receipt.Source.SHA256 || !receipt.Source.StableAfterRead || receipt.Source.WALBytes != 0 || receipt.Source.FileID == "" {
+		t.Fatalf("source evidence=%+v transfer-phase=%+v", receipt.Source, receipt.Transfer.Source)
+	}
+	if api := receipt.API; !api.LeaseReleased || api.LeaseEpoch != api.LeaseEpochBefore+1 || api.CoreSessions != 1 || !api.AllocatorSnapshot || api.PANMarkerRevision != 0 || api.PANAuthenticated {
+		t.Fatalf("cold verification lease or session evidence=%+v", api)
 	}
 	requireNoCredentials(t, receipt, dsn)
 	for _, plane := range []struct {

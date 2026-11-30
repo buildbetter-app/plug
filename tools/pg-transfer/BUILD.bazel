@@ -18,5 +18,8 @@ go_binary(
 go_test(
     name = "pg-transfer_test",
     srcs = PG_TRANSFER_SRCS + ["main_test.go"],
-    deps = PG_TRANSFER_DEPS,
+    deps = PG_TRANSFER_DEPS + [
+        "//internal/storage/driver",
+        "//internal/storage/sqlite",
+    ],
 )

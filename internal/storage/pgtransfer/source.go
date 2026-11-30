@@ -26,40 +26,74 @@ import (
 // restore (schema 4) is not a production store.
 const supportedSchemaVersion = 3
 
+// fileState is one observation of a file: its identity, size, modification
+// time and full SHA-256. An absent file is a distinct state from an empty one.
 type fileState struct {
-	size int64
-	mod  time.Time
-	sha  string
+	present bool
+	size    int64
+	mod     time.Time
+	dev     uint64
+	ino     uint64
+	sha     string
 }
 
-// statFile returns the state of path, with its SHA-256 when hash is set.
-func statFile(path string, hash bool) (fileState, bool, error) {
+func (f fileState) id() string {
+	if !f.present {
+		return ""
+	}
+	return fmt.Sprintf("%x:%x", f.dev, f.ino)
+}
+
+func sameFile(a, b fileState) bool {
+	return a.present == b.present && a.size == b.size && a.dev == b.dev && a.ino == b.ino && a.mod.Equal(b.mod) && a.sha == b.sha
+}
+
+// captureFile observes path once: identity from the open descriptor and, when
+// hash is set, the whole file's SHA-256, checking ctx between chunks. A missing
+// file is reported as absent, not as an error.
+func captureFile(ctx context.Context, path string, hash bool) (fileState, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return fileState{}, false, nil
+		return fileState{}, nil
 	}
 	if err != nil {
-		return fileState{}, false, err
+		return fileState{}, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return fileState{}, false, err
+		return fileState{}, err
 	}
-	state := fileState{size: info.Size(), mod: info.ModTime()}
-	if hash {
-		h := sha256.New()
-		if _, err = io.CopyBuffer(h, f, make([]byte, 1<<20)); err != nil {
-			return fileState{}, false, err
+	state := fileState{present: true, size: info.Size(), mod: info.ModTime()}
+	state.dev, state.ino = fileIdentity(info)
+	if !hash {
+		return state, nil
+	}
+	h := sha256.New()
+	buf := make([]byte, 1<<20)
+	for {
+		if err = ctx.Err(); err != nil {
+			return fileState{}, err
 		}
-		state.sha = hex.EncodeToString(h.Sum(nil))
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return fileState{}, readErr
+		}
 	}
-	return state, true, nil
+	state.sha = hex.EncodeToString(h.Sum(nil))
+	return state, nil
 }
 
-// source is a frozen SQLite store opened read-only. All reads share one SQLite
-// read transaction, so they see one consistent snapshot even if a writer
-// appends to the write-ahead log while the transfer runs.
+// source is a frozen SQLite store opened read-only. All reads share one read
+// transaction, so they see one consistent snapshot even if a writer appends to
+// the write-ahead log while the transfer runs. The database file and its log
+// are hashed in full before the connection opens and again after the last read.
 type source struct {
 	path    string
 	db      *sql.DB
@@ -67,7 +101,6 @@ type source struct {
 	receipt SourceReceipt
 	main    fileState
 	wal     fileState
-	hasWAL  bool
 	// tables maps every present SQLite table to its column names.
 	tables map[string][]string
 	head   uint64
@@ -89,10 +122,13 @@ func openSource(ctx context.Context, path string, allowLive bool, now time.Time)
 		return nil, wrapKind(ErrUnsupportedSource, "%s is not a regular file", filepath.Base(abs))
 	}
 	s := &source{path: abs}
-	if s.main, _, err = statFile(abs, true); err != nil {
+	if s.main, err = captureFile(ctx, abs, true); err != nil {
 		return nil, fmt.Errorf("pgtransfer: cannot hash the SQLite source: %w", err)
 	}
-	if s.wal, s.hasWAL, err = statFile(abs+"-wal", true); err != nil {
+	if !s.main.present {
+		return nil, wrapKind(ErrUnsupportedSource, "%s disappeared", filepath.Base(abs))
+	}
+	if s.wal, err = captureFile(ctx, abs+"-wal", true); err != nil {
 		return nil, fmt.Errorf("pgtransfer: cannot hash the SQLite write-ahead log: %w", err)
 	}
 	// mode=ro opens the engine read-only and query_only refuses any write.
@@ -123,26 +159,33 @@ func (s *source) close() {
 	}
 }
 
-// unchanged reports whether the source files still have their opening size and
-// modification time. A frozen snapshot never changes; a changing one is refused.
-func (s *source) unchanged() error {
-	main, _, err := statFile(s.path, false)
+// verifyStable proves the source is the same bytes it was before the read: the
+// database file and the log, with identical identity, size, modification time
+// and full SHA-256. A log that was absent may appear empty, because SQLite
+// creates a zero-length log when it opens a log-mode database read-only; that
+// is recorded in the receipt. Any other change is refused. Call it after the
+// last read of a pass.
+func (s *source) verifyStable(ctx context.Context) error {
+	main, err := captureFile(ctx, s.path, true)
 	if err != nil {
-		return err
+		return fmt.Errorf("pgtransfer: cannot re-hash the SQLite source: %w", err)
 	}
-	if main.size != s.main.size || !main.mod.Equal(s.main.mod) {
-		return wrapKind(ErrSourceChanged, "database file")
+	if !sameFile(main, s.main) {
+		return wrapKind(ErrSourceChanged, "the database file differs after the read (identity, size, modification time or SHA-256)")
 	}
-	wal, ok, err := statFile(s.path+"-wal", false)
+	wal, err := captureFile(ctx, s.path+"-wal", true)
 	if err != nil {
-		return err
+		return fmt.Errorf("pgtransfer: cannot re-hash the SQLite write-ahead log: %w", err)
 	}
 	switch {
-	case s.hasWAL && (!ok || wal.size != s.wal.size || !wal.mod.Equal(s.wal.mod)):
-		return wrapKind(ErrSourceChanged, "write-ahead log")
-	case !s.hasWAL && ok && wal.size != 0:
-		return wrapKind(ErrSourceChanged, "write-ahead log appeared")
+	case s.wal.present && !sameFile(wal, s.wal):
+		return wrapKind(ErrSourceChanged, "the write-ahead log differs after the read (identity, size, modification time or SHA-256)")
+	case !s.wal.present && wal.present && wal.size != 0:
+		return wrapKind(ErrSourceChanged, "a write-ahead log with content appeared during the read")
+	case !s.wal.present && wal.present:
+		s.receipt.WALCreatedEmpty = true
 	}
+	s.receipt.StableAfterRead = true
 	return nil
 }
 
@@ -245,9 +288,10 @@ func (s *source) inspect(ctx context.Context, allowLive bool, now time.Time) err
 			return wrapKind(ErrUnsupportedSource, "required table %q is missing", name)
 		}
 	}
-	s.receipt = SourceReceipt{Path: s.path, Bytes: s.main.size, SHA256: s.main.sha, IgnoredEmptyTables: ignored}
-	if s.hasWAL {
-		s.receipt.WALBytes, s.receipt.WALSHA256 = s.wal.size, s.wal.sha
+	s.receipt = SourceReceipt{Path: s.path, Bytes: s.main.size, SHA256: s.main.sha, FileID: s.main.id(), IgnoredEmptyTables: ignored}
+	if s.wal.present {
+		s.receipt.WALPresent = true
+		s.receipt.WALBytes, s.receipt.WALSHA256, s.receipt.WALFileID = s.wal.size, s.wal.sha, s.wal.id()
 	}
 	if err = s.readMeta(ctx); err != nil {
 		return err

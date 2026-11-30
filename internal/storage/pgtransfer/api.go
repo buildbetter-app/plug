@@ -7,30 +7,38 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
 )
 
 const (
 	apiBatch      = 200
+	apiBatchBytes = 16 << 20
 	apiPageSize   = 100
 	apiStateLimit = 500
 	apiTombstones = 1000
 	apiBlobGates  = 16
+	// apiProbeBytes bounds the decoded historical versions held at once.
+	apiProbeBytes   = 32 << 20
+	apiReceiptLimit = 20000
+	apiSessionLimit = 5000
 )
 
-// apiCheck reads the target back through the stock PostgreSQL driver and
-// compares the result with rows decoded straight from SQLite. These decodes do
-// not share the plane converters, so a conversion error cannot make both sides
-// agree.
+// apiCheck reads the target back through the stock PostgreSQL driver and the
+// stock migration verifier and compares the result with rows decoded straight
+// from SQLite. These decodes do not share the plane converters, so a conversion
+// error cannot make both sides agree.
 type apiCheck struct {
 	src    *source
 	store  *postgres.Store
+	lease  driver.ActiveLease
 	reader driver.Reader
 	meta   driver.Meta
 	now    time.Time
@@ -59,60 +67,130 @@ func (c *apiCheck) cursor(revision model.Revision) *driver.Cursor {
 	return &driver.Cursor{Incarnation: c.meta.Incarnation, Revision: revision, Index: model.Natural64(0), OntologyRevision: model.Natural64(0)}
 }
 
+func (c *apiCheck) hasTable(name string) bool {
+	_, ok := c.src.tables[name]
+	return ok
+}
+
+// paddedRevision is SQLite's fixed-width revision text, for range filters.
+func paddedRevision(n uint64) string { return fmt.Sprintf("%020d", n) }
+
+// releaseLease releases the verification lease once and proves the result: the
+// stock Release must not fail, and the lease row, read on a fresh connection,
+// must be unheld (no owner, no holder, expiry reset) at exactly the epoch the
+// raw snapshot saw plus one. Stock Release forgets the lease even when its SQL
+// fails, so an unreported failure would leave the lease held until it expired.
+func (c *apiCheck) releaseLease(dsn string, pin targetPin, released *bool) error {
+	if *released {
+		return nil
+	}
+	*released = true
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := c.lease.Release(ctx); err != nil {
+		return safeErr("release the verification lease", err)
+	}
+	db, err := openTargetDB(dsn)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var epoch, owner, holder string
+	var reset bool
+	if err = db.QueryRowContext(ctx, `SELECT epoch::text, owner, holder, expires = 'epoch'::timestamptz FROM plug_postgres.lease WHERE singleton`).Scan(&epoch, &owner, &holder, &reset); err != nil {
+		return safeErr("read the released lease", err)
+	}
+	want := strconv.FormatUint(pin.leaseEpoch+1, 10)
+	if epoch != want || owner != "" || holder != "" || !reset {
+		return mismatch("after release the lease row is epoch %s with owner set=%t holder set=%t expiry reset=%t, want unheld epoch %s", epoch, owner != "", holder != "", reset, want)
+	}
+	c.out.LeaseReleased = true
+	return nil
+}
+
 // verifyAPI reopens the target cold with the stock driver and reads it back.
-func verifyAPI(ctx context.Context, src *source, opts Options) (*APIReceipt, error) {
+func verifyAPI(ctx context.Context, src *source, opts Options, pin targetPin) (out *APIReceipt, err error) {
 	store, err := postgres.Open(ctx, driver.Config{DSN: opts.PostgresDSN})
 	if err != nil {
-		return nil, fmt.Errorf("pgtransfer: the stock driver cannot reopen the target %s: %w", RedactDSN(opts.PostgresDSN), err)
+		return &APIReceipt{}, safeErr("reopen the target with the stock driver", err)
 	}
 	defer store.Close()
 	c := &apiCheck{src: src, store: store, now: opts.now(), limit: opts.probeLimit()}
+	out = &c.out
+	c.out.LeaseEpochBefore = pin.leaseEpoch
 	if c.meta, err = store.Meta(ctx); err != nil {
-		return &c.out, err
+		return out, safeErr("read the stock driver identity", err)
 	}
 	if string(c.meta.StoreID) != src.receipt.StoreID || c.meta.Incarnation != src.receipt.Incarnation ||
 		c.meta.Head.String() != src.receipt.Head || c.meta.HistoryFloor.String() != src.receipt.HistoryFloor {
-		return &c.out, mismatch("stock driver identity %s/%s head %s floor %s differs from the source", c.meta.StoreID, c.meta.Incarnation, c.meta.Head, c.meta.HistoryFloor)
+		return out, mismatch("stock driver identity %s/%s head %s floor %s differs from the source", c.meta.StoreID, c.meta.Incarnation, c.meta.Head, c.meta.HistoryFloor)
 	}
-	lease, err := store.Lease(ctx, "pg-transfer-verify", 30*time.Second)
-	if err != nil {
-		return &c.out, fmt.Errorf("pgtransfer: a cold stock driver cannot acquire a lease: %w", err)
+	if string(c.meta.StoreID) != pin.storeID || c.meta.Incarnation != pin.incarnation || c.meta.Head.String() != pin.head || c.meta.HistoryFloor.String() != pin.floor {
+		return out, mismatch("the target changed between the raw snapshot and the cold reopen")
 	}
+	if c.lease, err = store.Lease(ctx, "pg-transfer-verify", 30*time.Second); err != nil {
+		return out, fmt.Errorf("pgtransfer: a cold stock driver cannot acquire a lease: %w", safeErr("acquire a lease", err))
+	}
+	released := false
 	defer func() {
-		release, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = lease.Release(release)
+		// Error paths still release, and a failed release is never swallowed.
+		if releaseErr := c.releaseLease(opts.PostgresDSN, pin, &released); releaseErr != nil && err == nil {
+			err = releaseErr
+		}
 	}()
-	c.out.LeaseEpoch = lease.Epoch()
-	if c.out.LeaseEpoch <= src.leaseEpoch {
-		return &c.out, mismatch("lease epoch %d did not advance past the source epoch %d", c.out.LeaseEpoch, src.leaseEpoch)
+	c.out.LeaseEpoch = c.lease.Epoch()
+	if c.out.LeaseEpoch != pin.leaseEpoch+1 {
+		return out, mismatch("the verification lease took epoch %d, want exactly %d", c.out.LeaseEpoch, pin.leaseEpoch+1)
 	}
 	if c.reader, err = store.Read(ctx, driver.View{Incarnation: c.meta.Incarnation}); err != nil {
-		return &c.out, err
+		return out, safeErr("open a stock reader", err)
 	}
 	defer c.reader.Close()
 	for _, step := range []func(context.Context) error{
-		c.records, c.tombstones, c.changesets, c.blobs, c.blobGates, c.checkpoints, c.receipts, c.states, c.probes,
+		c.identity, c.records, c.tombstones, c.changesets, c.blobs, c.blobGates, c.checkpoints, c.receipts,
+		c.sessions, c.allocators, c.coverage, c.states, c.probes,
 	} {
 		if err = step(ctx); err != nil {
-			return &c.out, err
+			return out, err
 		}
 	}
-	for _, p := range planes() {
-		if p.name == "allocator_states" {
-			acc := newAccumulator(p.name)
-			if err = src.stream(ctx, p, func(r row) error { acc.add(r); return nil }); err != nil {
-				return &c.out, err
-			}
-			c.out.AllocatorStateRows = acc.count
-		}
+	if err = c.releaseLease(opts.PostgresDSN, pin, &released); err != nil {
+		return out, err
 	}
-	return &c.out, nil
+	return out, nil
 }
 
 func sameBody(a, b []byte) bool { return bytes.Equal(a, b) }
 
-// records compares every live record with the stock driver's current read.
+// identity authenticates a PAN migration marker, when the store carries one,
+// with the stock identity verifier: the marker against its independent migration
+// changeset receipt, retained history, and the sealed ID and slug reservations.
+// The source and the target must agree on whether a marker exists.
+func (c *apiCheck) identity(ctx context.Context) error {
+	markerRef := model.RefByID(scopemigration.MarkerID, model.Natural64(0))
+	markerKey, err := recordIdentity(markerRef)
+	if err != nil {
+		return err
+	}
+	var present bool
+	if err = c.src.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM records WHERE key=?)`, markerKey).Scan(&present); err != nil {
+		return err
+	}
+	commitment, err := scopemigration.IdentityEpoch(ctx, c.store, c.reader)
+	if err != nil {
+		return mismatch("the stock migration verifier rejects the target: %v", err)
+	}
+	switch {
+	case present && commitment == nil, !present && commitment != nil:
+		return mismatch("the source and the stock verifier disagree on the migration marker")
+	case commitment != nil:
+		c.out.PANMarkerRevision, c.out.PANAuthenticated = commitment.Revision, true
+	}
+	return nil
+}
+
+// records compares every live record with the stock driver's current read. A
+// batch is bounded by record count and by body bytes.
 func (c *apiCheck) records(ctx context.Context) error {
 	rows, err := c.src.tx.QueryContext(ctx, `SELECT key, data FROM records ORDER BY key`)
 	if err != nil {
@@ -121,13 +199,14 @@ func (c *apiCheck) records(ctx context.Context) error {
 	defer rows.Close()
 	want := map[string]driver.Record{}
 	var refs []driver.Ref
+	batchBytes := 0
 	flush := func() error {
 		if len(refs) == 0 {
 			return nil
 		}
 		got, err := c.reader.Get(ctx, refs)
 		if err != nil {
-			return fmt.Errorf("pgtransfer: stock driver Get: %w", err)
+			return safeErr("stock driver Get", err)
 		}
 		if len(got) != len(refs) {
 			return mismatch("stock driver returned %d of %d live records", len(got), len(refs))
@@ -143,7 +222,7 @@ func (c *apiCheck) records(ctx context.Context) error {
 			}
 			c.out.Records++
 		}
-		want, refs = map[string]driver.Record{}, refs[:0]
+		want, refs, batchBytes = map[string]driver.Record{}, refs[:0], 0
 		return nil
 	}
 	for rows.Next() {
@@ -167,8 +246,14 @@ func (c *apiCheck) records(ctx context.Context) error {
 		if err != nil || id != string(key) {
 			return inconsistent("record %q does not match its reference identity", key)
 		}
+		if len(refs) > 0 && batchBytes+len(data) > apiBatchBytes {
+			if err = flush(); err != nil {
+				return err
+			}
+		}
 		want[id] = record
 		refs = append(refs, record.Ref)
+		batchBytes += len(data)
 		if len(refs) == apiBatch {
 			if err = flush(); err != nil {
 				return err
@@ -181,7 +266,8 @@ func (c *apiCheck) records(ctx context.Context) error {
 	return flush()
 }
 
-// tombstones proves deleted records stay absent from the current read.
+// tombstones proves deleted records stay absent from the current read. It
+// checks up to apiTombstones of them.
 func (c *apiCheck) tombstones(ctx context.Context) error {
 	rows, err := c.src.tx.QueryContext(ctx, `SELECT (SELECT v.data FROM versions AS v WHERE v.key=o.key ORDER BY v.rev DESC LIMIT 1)
  FROM objects AS o WHERE NOT EXISTS (SELECT 1 FROM records AS r WHERE r.key=o.key) ORDER BY o.key LIMIT `+strconv.Itoa(apiTombstones))
@@ -218,7 +304,7 @@ func (c *apiCheck) tombstones(ctx context.Context) error {
 		end := min(start+apiBatch, len(refs))
 		got, err := c.reader.Get(ctx, refs[start:end])
 		if err != nil {
-			return fmt.Errorf("pgtransfer: stock driver Get: %w", err)
+			return safeErr("stock driver Get", err)
 		}
 		if len(got) != 0 {
 			return mismatch("a deleted record is readable through the stock driver")
@@ -235,7 +321,7 @@ func (c *apiCheck) changesets(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rows, err := c.src.tx.QueryContext(ctx, `SELECT rev, data FROM changesets WHERE rev > ? ORDER BY rev`, fmt.Sprintf("%020d", floor))
+	rows, err := c.src.tx.QueryContext(ctx, `SELECT rev, data FROM changesets WHERE rev > ? ORDER BY rev`, paddedRevision(floor))
 	if err != nil {
 		return err
 	}
@@ -253,7 +339,7 @@ func (c *apiCheck) changesets(ctx context.Context) error {
 			}
 			var err error
 			if page, err = c.reader.Changesets(ctx, cursor, apiPageSize); err != nil {
-				return nil, fmt.Errorf("pgtransfer: stock driver Changesets: %w", err)
+				return nil, safeErr("stock driver Changesets", err)
 			}
 			pos = 0
 			if len(page) == 0 {
@@ -334,7 +420,7 @@ func (c *apiCheck) blobs(ctx context.Context) error {
 		}
 		got, err := c.reader.Blob(ctx, driver.Hash(hash))
 		if err != nil {
-			return fmt.Errorf("pgtransfer: stock driver Blob %s: %w", hash, err)
+			return safeErr("stock driver Blob", err)
 		}
 		if !bytes.Equal(got, data) {
 			return mismatch("blob %s differs through the stock driver", hash)
@@ -345,13 +431,17 @@ func (c *apiCheck) blobs(ctx context.Context) error {
 }
 
 // blobGates proves a blob keeps its original publication revision: absent in a
-// snapshot just before it, present at it.
+// snapshot just before it, present at it. Only blobs whose previous revision is
+// still retained are candidates, and the bound applies after that filter.
 func (c *apiCheck) blobGates(ctx context.Context) error {
 	floor, err := c.meta.HistoryFloor.Uint64()
 	if err != nil {
 		return err
 	}
-	rows, err := c.src.tx.QueryContext(ctx, `SELECT hash, rev FROM blobs ORDER BY rev, hash LIMIT `+strconv.Itoa(apiBlobGates))
+	if floor == math.MaxUint64 {
+		return nil
+	}
+	rows, err := c.src.tx.QueryContext(ctx, `SELECT hash, rev FROM blobs WHERE rev > ? ORDER BY rev, hash LIMIT `+strconv.Itoa(apiBlobGates), paddedRevision(floor))
 	if err != nil {
 		return err
 	}
@@ -386,26 +476,23 @@ func (c *apiCheck) blobGates(ctx context.Context) error {
 		return err
 	}
 	for _, g := range gates {
-		if g.rev < 1 || g.rev-1 < floor {
-			continue
-		}
 		before, err := c.readerAt(ctx, g.rev-1)
 		if err != nil {
-			return err
+			return safeErr("open a reader before the blob revision", err)
 		}
 		_, blobErr := before.Blob(ctx, driver.Hash(g.hash))
 		_ = before.Close()
 		if !errors.Is(blobErr, driver.ErrNotFound) {
-			return mismatch("blob %s is visible before its publication revision %d (%v)", g.hash, g.rev, blobErr)
+			return mismatch("blob %s is visible before its publication revision %d", g.hash, g.rev)
 		}
 		at, err := c.readerAt(ctx, g.rev)
 		if err != nil {
-			return err
+			return safeErr("open a reader at the blob revision", err)
 		}
 		_, blobErr = at.Blob(ctx, driver.Hash(g.hash))
 		_ = at.Close()
 		if blobErr != nil {
-			return mismatch("blob %s is not readable at its publication revision %d: %v", g.hash, g.rev, blobErr)
+			return mismatch("blob %s is not readable at its publication revision %d", g.hash, g.rev)
 		}
 		c.out.BlobRevisionGates++
 	}
@@ -439,7 +526,7 @@ func (c *apiCheck) checkpoints(ctx context.Context) error {
 		}
 		got, err := c.store.LoadCheckpoint(ctx, string(key))
 		if err != nil {
-			return fmt.Errorf("pgtransfer: stock driver LoadCheckpoint: %w", err)
+			return safeErr("stock driver LoadCheckpoint", err)
 		}
 		if got.Generation != generation || !bytes.Equal(got.Payload, payload) {
 			return mismatch("checkpoint %q differs through the stock driver", key)
@@ -449,17 +536,35 @@ func (c *apiCheck) checkpoints(ctx context.Context) error {
 	return rows.Err()
 }
 
-// receipts compares every receipt still inside its idempotency window. Rows in
-// the last minute of the window are skipped, since the two clocks differ.
+// receipts reads every receipt state back through the stock driver: initially
+// final, pending, finalized later with its post outcome, no-op and expired. It
+// compares the full commit payload, the private attempt identity, the request
+// hash and the changeset. A finalized or initially final receipt is also run
+// through the stock idempotent FinalizeResponse, which proves its stored post
+// outcome without changing anything; a pending one is never finalized. Rows in
+// the last minute of the window are skipped, since the two clocks differ. When
+// there are more than apiReceiptLimit rows, a fixed stride samples them and the
+// receipt records the stride.
 func (c *apiCheck) receipts(ctx context.Context) error {
-	cutoff := c.now.Add(-driver.IdempotencyWindow + time.Minute).UnixNano()
-	rows, err := c.src.tx.QueryContext(ctx, `SELECT scope, rev, request_hash, changeset, pending FROM replays WHERE created > ? ORDER BY scope`, cutoff)
+	total, err := c.src.count(ctx, `SELECT COUNT(*) FROM replays`)
+	if err != nil {
+		return err
+	}
+	stride := (total + apiReceiptLimit - 1) / apiReceiptLimit
+	if stride < 1 {
+		stride = 1
+	}
+	c.out.ReceiptStride = stride
+	rows, err := c.src.tx.QueryContext(ctx, `SELECT scope, created, rev, request_hash, response, changeset, finalized, post, pending FROM replays WHERE rowid % ? = 0 ORDER BY rowid`, stride)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	window := int64(driver.IdempotencyWindow)
+	now := c.now.UnixNano()
+	margin := int64(time.Minute)
 	for rows.Next() {
-		raw, err := scanAny(rows, 5)
+		raw, err := scanAny(rows, 9)
 		if err != nil {
 			return err
 		}
@@ -467,15 +572,27 @@ func (c *apiCheck) receipts(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		rev, err := rawUint(raw[1])
+		created, ok := raw[1].(int64)
+		if !ok {
+			return inconsistent("receipt creation time is %T", raw[1])
+		}
+		rev, err := rawUint(raw[2])
 		if err != nil {
 			return err
 		}
-		hash, err := rawBytes(raw[2])
+		hash, err := rawBytes(raw[3])
 		if err != nil {
 			return err
 		}
-		pending, err := rawBool(raw[4])
+		response, err := rawBytes(raw[4])
+		if err != nil {
+			return err
+		}
+		finalized, err := rawBool(raw[6])
+		if err != nil {
+			return err
+		}
+		pending, err := rawBool(raw[8])
 		if err != nil {
 			return err
 		}
@@ -483,34 +600,243 @@ func (c *apiCheck) receipts(ctx context.Context) error {
 		if err = json.Unmarshal(scope, &parts); err != nil {
 			return inconsistent("receipt scope does not decode: %v", err)
 		}
+		// A creation time near the top of int64 would overflow the window sum.
+		unexpiring := created > math.MaxInt64-window
+		var expires int64
+		if !unexpiring {
+			expires = created + window
+			if expires > now-margin && expires < now+margin {
+				continue
+			}
+		}
 		got, err := c.reader.IdempotencyByKey(ctx, parts[0], parts[1], parts[2], parts[3])
 		if err != nil {
-			return fmt.Errorf("pgtransfer: stock driver IdempotencyByKey: %w", err)
+			return safeErr("stock driver IdempotencyByKey", err)
+		}
+		if !unexpiring && expires <= now {
+			if got != nil {
+				return mismatch("an expired receipt is still served through the stock driver")
+			}
+			c.out.ReceiptsExpired++
+			continue
 		}
 		if got == nil {
 			return mismatch("receipt %q is missing through the stock driver", scope)
 		}
-		if n, err := got.Commit.Revision.Uint64(); err != nil || n != rev || got.RequestHash != string(hash) || got.ResponsePending != pending {
+		var decoded receiptResponse
+		if err = json.Unmarshal(response, &decoded); err != nil {
+			return inconsistent("receipt response does not decode: %v", err)
+		}
+		wantCommit, err := json.Marshal(decoded.Commit)
+		if err != nil {
+			return err
+		}
+		gotCommit, err := json.Marshal(got.Commit)
+		if err != nil {
+			return err
+		}
+		if n, err := got.Commit.Revision.Uint64(); err != nil || n != rev || got.RequestHash != string(hash) || got.ResponsePending != pending ||
+			got.AttemptID != decoded.AttemptID || !bytes.Equal(wantCommit, gotCommit) {
 			return mismatch("receipt %q differs through the stock driver", scope)
 		}
-		if raw[3] != nil {
-			entry, err := rawBytes(raw[3])
-			if err != nil {
+		var entry []byte
+		if raw[5] != nil {
+			if entry, err = rawBytes(raw[5]); err != nil {
 				return err
 			}
-			if len(entry) > 0 {
-				var want model.Changeset
-				if err = json.Unmarshal(entry, &want); err != nil {
-					return inconsistent("receipt changeset does not decode: %v", err)
+		}
+		noop := true
+		if len(entry) > 0 {
+			var want model.Changeset
+			if err = json.Unmarshal(entry, &want); err != nil {
+				return inconsistent("receipt changeset does not decode: %v", err)
+			}
+			if want.Kind != "" {
+				noop = false
+				wantJSON, err := json.Marshal(want)
+				if err != nil {
+					return err
 				}
-				if want.Kind != "" && got.Changeset.Revision.String() != want.Revision.String() {
+				gotJSON, err := json.Marshal(got.Changeset)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(wantJSON, gotJSON) {
 					return mismatch("receipt %q changeset differs through the stock driver", scope)
 				}
 			}
 		}
+		if noop && got.Changeset.Kind != "" {
+			return mismatch("no-op receipt %q carries a changeset through the stock driver", scope)
+		}
+		if pending {
+			c.out.ReceiptsPending++
+		} else {
+			var warnings []model.Warning
+			if finalized && raw[7] != nil {
+				post, err := rawBytes(raw[7])
+				if err != nil {
+					return err
+				}
+				if err = json.Unmarshal(post, &warnings); err != nil {
+					return inconsistent("receipt post outcome does not decode: %v", err)
+				}
+				c.out.ReceiptsFinalized++
+			}
+			// Idempotent: it succeeds only if the stored post outcome is exactly
+			// these warnings, and it writes nothing.
+			if err = c.store.FinalizeResponse(ctx, c.lease, parts[0], parts[1], parts[2], parts[3], got.Commit.Revision, warnings); err != nil {
+				return mismatch("stock FinalizeResponse refuses a stored receipt outcome: %v", safeErr("finalize check", err))
+			}
+		}
+		if noop {
+			c.out.ReceiptsNoop++
+		}
 		c.out.Receipts++
 	}
 	return rows.Err()
+}
+
+// sessions looks every session up through the stock driver: the 32-byte digest,
+// principal, microsecond expiry and revocation. It checks up to apiSessionLimit.
+func (c *apiCheck) sessions(ctx context.Context) error {
+	if !c.hasTable("core_sessions") {
+		return nil
+	}
+	rows, err := c.src.tx.QueryContext(ctx, `SELECT id, token_digest, principal_kind, principal_id, expires_at, revoked FROM core_sessions ORDER BY id LIMIT `+strconv.Itoa(apiSessionLimit))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		raw, err := scanAny(rows, 6)
+		if err != nil {
+			return err
+		}
+		id, err := rawBytes(raw[0])
+		if err != nil {
+			return err
+		}
+		digest, err := rawBytes(raw[1])
+		if err != nil {
+			return err
+		}
+		kind, err := rawBytes(raw[2])
+		if err != nil {
+			return err
+		}
+		principal, err := rawBytes(raw[3])
+		if err != nil {
+			return err
+		}
+		nanos, ok := raw[4].(int64)
+		if !ok {
+			return inconsistent("session expiry is %T", raw[4])
+		}
+		revoked, err := rawBool(raw[5])
+		if err != nil {
+			return err
+		}
+		got, err := c.store.LookupCoreSession(ctx, string(id))
+		if err != nil {
+			return safeErr("stock driver LookupCoreSession", err)
+		}
+		if len(got.TokenDigest) != 32 || !bytes.Equal(got.TokenDigest, digest) || got.Principal.Kind != string(kind) || got.Principal.ID != string(principal) ||
+			got.ExpiresAt.UnixMicro() != nanos/1000 || got.Revoked != revoked {
+			return mismatch("session %q differs through the stock driver", id)
+		}
+		c.out.CoreSessions++
+	}
+	return rows.Err()
+}
+
+// allocators proves the allocator state is usable: the stock reader must build
+// its allocator snapshot (which validates every live row and the journal chain
+// at head), and the stock inventory must hold exactly the live rows the source
+// holds.
+func (c *apiCheck) allocators(ctx context.Context) error {
+	snapshotter, ok := c.reader.(driver.AllocatorSnapshotReader)
+	if !ok {
+		return mismatch("the stock reader does not expose an allocator snapshot")
+	}
+	if _, err := snapshotter.AllocatorSnapshot(ctx); err != nil {
+		return mismatch("the stock allocator snapshot is not usable: %v", safeErr("allocator snapshot", err))
+	}
+	c.out.AllocatorSnapshot = true
+	var live int64
+	if c.hasTable("allocator_states") {
+		var err error
+		if live, err = c.src.count(ctx, `SELECT COUNT(*) FROM allocator_states WHERE prefix NOT LIKE 'allocator-snapshot/%'`); err != nil {
+			return err
+		}
+	}
+	if inventory, ok := c.reader.(driver.AllocatorInventoryReader); ok {
+		held, err := inventory.AllocatorInventory(ctx)
+		if err != nil {
+			return mismatch("the stock allocator inventory is not usable: %v", safeErr("allocator inventory", err))
+		}
+		if int64(len(held.Projects)+len(held.Parents)) != live {
+			return mismatch("the stock allocator inventory holds %d rows, the source %d", len(held.Projects)+len(held.Parents), live)
+		}
+	}
+	for _, p := range planes() {
+		if p.name == "allocator_states" {
+			acc := newAccumulator(p.name)
+			if err := c.src.stream(ctx, p, func(r row) error { acc.add(r); return nil }); err != nil {
+				return err
+			}
+			c.out.AllocatorStateRows = acc.count
+		}
+	}
+	return nil
+}
+
+// coverage reads the newest edge-property epoch back through the stock port when
+// the source certified it through head: the stock coverage read verifies the
+// installed definitions, the provider checkpoint inventory and the property
+// sources. An epoch the source itself had not kept current is skipped and
+// counted.
+func (c *apiCheck) coverage(ctx context.Context) error {
+	if !c.hasTable("edge_property_epochs") {
+		return nil
+	}
+	var generation, through, digest string
+	err := c.src.tx.QueryRowContext(ctx, `SELECT generation, through_revision, ontology_digest FROM edge_property_epochs ORDER BY generation DESC LIMIT 1`).Scan(&generation, &through, &digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	head, err := c.meta.Head.Uint64()
+	if err != nil {
+		return err
+	}
+	throughN, err := strconv.ParseUint(through, 10, 64)
+	if err != nil {
+		return inconsistent("epoch through_revision %q: %v", through, err)
+	}
+	if throughN != head {
+		c.out.PropertyCoverageSkipped++
+		return nil
+	}
+	reader, ok := c.reader.(driver.EdgePropertyIndexReader)
+	if !ok {
+		return mismatch("the stock reader does not expose edge-property coverage")
+	}
+	certificate, err := reader.EdgePropertyCoverage(ctx, digest)
+	if err != nil {
+		return mismatch("the stock edge-property coverage rejects the newest epoch: %v", safeErr("edge-property coverage", err))
+	}
+	want, err := strconv.ParseUint(generation, 10, 64)
+	if err != nil {
+		return inconsistent("epoch generation %q: %v", generation, err)
+	}
+	if certificate.Generation.String() != strconv.FormatUint(want, 10) {
+		return mismatch("the stock certificate is for generation %s, the source newest is %d", certificate.Generation, want)
+	}
+	c.out.PropertyCoverage++
+	return nil
 }
 
 // stateSample decodes the newest key states a query selects.
@@ -574,7 +900,7 @@ func (c *apiCheck) states(ctx context.Context) error {
 	}
 	got, err := c.reader.Observe(ctx, keys)
 	if err != nil {
-		return fmt.Errorf("pgtransfer: stock driver Observe: %w", err)
+		return safeErr("stock driver Observe", err)
 	}
 	if len(got) != len(ids) {
 		return mismatch("stock driver observed %d of %d key states", len(got), len(ids))
@@ -594,13 +920,15 @@ func (c *apiCheck) states(ctx context.Context) error {
 
 // probes reads back a deterministic sample of historical versions: each probe
 // reads its record at the version's own revision and expects that version's
-// body, or absence for a tombstone.
+// body, or absence for a tombstone. Only versions at or above the history floor
+// are candidates, selected before the sample bound applies, and the decoded
+// versions held at once stay under apiProbeBytes.
 func (c *apiCheck) probes(ctx context.Context) error {
 	floor, err := c.meta.HistoryFloor.Uint64()
 	if err != nil {
 		return err
 	}
-	total, err := c.src.count(ctx, `SELECT COUNT(*) FROM versions`)
+	total, err := c.src.count(ctx, `SELECT COUNT(*) FROM versions WHERE rev >= '`+paddedRevision(floor)+`'`)
 	if err != nil {
 		return err
 	}
@@ -609,7 +937,7 @@ func (c *apiCheck) probes(ctx context.Context) error {
 	if stride < 1 {
 		stride = 1
 	}
-	rows, err := c.src.tx.QueryContext(ctx, `SELECT rev, data FROM versions WHERE rowid % ? = 0 ORDER BY rev LIMIT ?`, stride, limit)
+	rows, err := c.src.tx.QueryContext(ctx, `SELECT rev, data FROM versions WHERE rev >= ? AND rowid % ? = 0 ORDER BY rev LIMIT ?`, paddedRevision(floor), stride, limit)
 	if err != nil {
 		return err
 	}
@@ -618,6 +946,7 @@ func (c *apiCheck) probes(ctx context.Context) error {
 		version driver.Version
 	}
 	var probes []probe
+	held := 0
 	for rows.Next() {
 		raw, err := scanAny(rows, 2)
 		if err != nil {
@@ -634,14 +963,17 @@ func (c *apiCheck) probes(ctx context.Context) error {
 			_ = rows.Close()
 			return err
 		}
+		if held+len(data) > apiProbeBytes && len(probes) > 0 {
+			c.out.ProbesCapped = true
+			break
+		}
 		var version driver.Version
 		if err = json.Unmarshal(data, &version); err != nil {
 			_ = rows.Close()
 			return inconsistent("version does not decode: %v", err)
 		}
-		if rev >= floor {
-			probes = append(probes, probe{rev, version})
-		}
+		held += len(data)
+		probes = append(probes, probe{rev, version})
 	}
 	if err = rows.Err(); err != nil {
 		_ = rows.Close()
@@ -664,13 +996,13 @@ func (c *apiCheck) probes(ctx context.Context) error {
 				reader = nil
 			}
 			if reader, err = c.readerAt(ctx, p.rev); err != nil {
-				return fmt.Errorf("pgtransfer: stock driver cannot read at revision %d: %w", p.rev, err)
+				return safeErr(fmt.Sprintf("open a stock reader at revision %d", p.rev), err)
 			}
 			readerRev = p.rev
 		}
 		got, err := reader.Get(ctx, []driver.Ref{p.version.Ref})
 		if err != nil {
-			return fmt.Errorf("pgtransfer: stock driver historical Get: %w", err)
+			return safeErr("stock driver historical Get", err)
 		}
 		if p.version.Deleted {
 			if len(got) != 0 {

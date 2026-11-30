@@ -2,16 +2,25 @@
 // store as one atomic, lossless logical transfer, and verifies the result plane
 // by plane and through a cold reopen with the stock PostgreSQL driver.
 //
-//	pg-transfer transfer --sqlite plug.db --receipt receipt.json
-//	pg-transfer verify   --sqlite plug.db --receipt receipt.json
+//	PLUG_POSTGRES_DSN=... pg-transfer transfer --sqlite plug.db --receipt receipt.json
+//	PLUG_POSTGRES_DSN=... pg-transfer verify   --sqlite plug.db --receipt receipt.json
 //
-// The PostgreSQL connection string comes from --postgres-dsn or, preferably,
-// the PLUG_POSTGRES_DSN environment variable, so a password never appears in a
-// process listing. It is never written to a receipt, a log line or an error.
+// The PostgreSQL connection string must come from the PLUG_POSTGRES_DSN
+// environment variable for a cutover, so a password never appears in a process
+// listing or shell history. The --postgres-dsn flag exists for local rehearsal
+// only and prints a warning. The connection string is never written to a
+// receipt, a log line or an error message, and flag-parser diagnostics are
+// replaced by fixed text so a malformed argument is never echoed.
 //
-// Exit codes: 0 success; 1 failure; 2 usage; 3 target not empty; 4 target does
-// not match the source; 5 source refused; 6 commit outcome unknown (run verify);
-// 130 interrupted.
+// The receipt path must not exist; it is created exclusively, and it is refused
+// before any database work if it names the SQLite database, its -wal, -shm or
+// -journal file, or a link to one.
+//
+// Exit codes: 0 success; 1 failure; 2 usage or unsafe receipt path; 3 target
+// not empty or holds unexpected objects; 4 target does not match the source;
+// 5 source refused; 6 commit outcome unknown (run verify); 7 the target is
+// committed but not verified (run verify); 8 target busy (stop its writers,
+// retry); 130 interrupted.
 package main
 
 import (
@@ -38,6 +47,8 @@ const (
 	exitMismatch      = 4
 	exitSource        = 5
 	exitIndeterminate = 6
+	exitCommitted     = 7
+	exitBusy          = 8
 	exitInterrupted   = 130
 	dsnEnv            = "PLUG_POSTGRES_DSN"
 )
@@ -67,15 +78,18 @@ commands:
   transfer   copy a frozen SQLite store into an empty PostgreSQL store, then verify it
   verify     prove a PostgreSQL store equals a frozen SQLite store
 
+the PostgreSQL connection string is read from the `+dsnEnv+` environment variable.
+
 flags:
   --sqlite PATH              frozen SQLite snapshot, opened read-only (required)
-  --postgres-dsn DSN         PostgreSQL connection string; prefer the `+dsnEnv+` variable
-  --receipt PATH             write the JSON receipt here (default: standard output)
+  --receipt PATH             create the JSON receipt here; it must not exist
+                             (default: standard output)
   --allow-live-source-lease  accept a snapshot whose lease row still looks held
   --batch-rows N             rows per INSERT statement (default 1000)
   --batch-bytes N            bytes per INSERT statement (default 8388608)
   --probes N                 historical readbacks for verify (default 512)
   --skip-verify              transfer only: skip the verification pass
+  --postgres-dsn DSN         rehearsal only: the string is visible in process listings
 `)
 }
 
@@ -91,13 +105,17 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return exitOK
 	case "transfer", "verify":
 	default:
-		fmt.Fprintf(stderr, "pg-transfer: unknown command %q\n", command)
+		// The token is never echoed: it may be a connection string.
+		fmt.Fprintln(stderr, "pg-transfer: unknown command")
 		usage(stderr)
 		return exitUsage
 	}
 	var s settings
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	// The parser's own diagnostics echo the offending token, which may be a
+	// connection string. Discard them and report fixed text instead.
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	fs.StringVar(&s.sqlite, "sqlite", "", "")
 	fs.StringVar(&s.dsn, "postgres-dsn", "", "")
 	fs.StringVar(&s.receipt, "receipt", "", "")
@@ -107,14 +125,30 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	fs.IntVar(&s.probes, "probes", 0, "")
 	fs.BoolVar(&s.skipVerify, "skip-verify", false, "")
 	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			usage(stdout)
+			return exitOK
+		}
+		fmt.Fprintln(stderr, "pg-transfer: invalid command line")
+		usage(stderr)
 		return exitUsage
 	}
+	flagDSN := s.dsn != ""
 	if s.dsn == "" {
 		s.dsn = getenv(dsnEnv)
 	}
 	if s.sqlite == "" || s.dsn == "" || fs.NArg() != 0 || s.batchRows < 0 || s.batchBytes < 0 || s.probes < 0 || (s.skipVerify && command != "transfer") {
-		fmt.Fprintln(stderr, "pg-transfer: --sqlite and a PostgreSQL connection string (--postgres-dsn or "+dsnEnv+") are required")
+		fmt.Fprintln(stderr, "pg-transfer: --sqlite and a PostgreSQL connection string in "+dsnEnv+" are required")
 		usage(stderr)
+		return exitUsage
+	}
+	if flagDSN {
+		fmt.Fprintln(stderr, "pg-transfer: warning: --postgres-dsn is visible in process listings; use "+dsnEnv+" for a cutover")
+	}
+	secrets := secretsOf(s.dsn)
+	// Refuse an unsafe receipt destination before any database work.
+	if err := pgtransfer.CheckReceiptPath(s.receipt, s.sqlite); err != nil {
+		fmt.Fprintf(stderr, "pg-transfer: %s\n", scrub(err.Error(), secrets))
 		return exitUsage
 	}
 	opts := pgtransfer.Options{
@@ -131,21 +165,36 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	default:
 		receipt, err = pgtransfer.TransferAndVerify(ctx, opts)
 	}
-	secrets := secretsOf(s.dsn)
+	code := exitCode(err)
 	if receipt != nil {
 		if werr := writeReceipt(s.receipt, receipt, stdout); werr != nil {
 			fmt.Fprintf(stderr, "pg-transfer: %s\n", scrub(werr.Error(), secrets))
-			if err == nil {
-				return exitFailure
+			if code == exitOK {
+				code = exitFailure
 			}
 		}
 	}
+	fmt.Fprintln(stderr, "pg-transfer: "+status(command, receipt, err))
 	if err != nil {
 		fmt.Fprintf(stderr, "pg-transfer: %s failed: %s\n", command, scrub(err.Error(), secrets))
-		return exitCode(err)
 	}
-	fmt.Fprintf(stderr, "pg-transfer: %s finished; verified=%t planes=%d\n", command, receipt.Verified, len(receipt.Planes))
-	return exitOK
+	return code
+}
+
+// status says exactly what is known about the target, so no failure code is
+// mistaken for "the target is untouched".
+func status(command string, receipt *pgtransfer.Receipt, err error) string {
+	switch {
+	case errors.Is(err, pgtransfer.ErrCommitIndeterminate):
+		return "committed=unknown verified=false; run verify before any retry"
+	case receipt != nil && receipt.Committed && !receipt.Verified:
+		return "committed=true verified=false; the target holds the transferred data, run verify"
+	case receipt != nil:
+		return fmt.Sprintf("committed=%t verified=%t status=%s", receipt.Committed, receipt.Verified, receipt.Status)
+	case command == "transfer" && err != nil:
+		return "committed=false; the target was not changed"
+	}
+	return "verified=false"
 }
 
 func writeReceipt(path string, receipt *pgtransfer.Receipt, stdout io.Writer) error {
@@ -160,10 +209,16 @@ func exitCode(err error) int {
 	switch {
 	case err == nil:
 		return exitOK
+	case errors.Is(err, pgtransfer.ErrCommittedUnverified):
+		return exitCommitted
 	case errors.Is(err, context.Canceled):
 		return exitInterrupted
-	case errors.Is(err, pgtransfer.ErrTargetNotEmpty):
+	case errors.Is(err, pgtransfer.ErrReceiptPath):
+		return exitUsage
+	case errors.Is(err, pgtransfer.ErrTargetNotEmpty), errors.Is(err, pgtransfer.ErrTargetUnexpected):
 		return exitNotEmpty
+	case errors.Is(err, pgtransfer.ErrTargetBusy):
+		return exitBusy
 	case errors.Is(err, pgtransfer.ErrParityMismatch):
 		return exitMismatch
 	case errors.Is(err, pgtransfer.ErrUnsupportedSource), errors.Is(err, pgtransfer.ErrUnmappedTable),
