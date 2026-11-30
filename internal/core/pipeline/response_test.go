@@ -563,8 +563,10 @@ func (tx *legacyReceiptTx) Commit(ctx context.Context, h driver.ChangesetHeader)
 // outcome, so a claimNext walk can tell it from a candidate that lost a race. The
 // typed error a caller sees is unchanged.
 func TestScopeReplayRefusalKeepsItsMarkAndItsTypedError(t *testing.T) {
-	typed := func(code string) *model.Error { return &model.Error{Data: model.ErrorData{Code: code, Hint: "x"}} }
-	for _, code := range []string{"precondition_failed", "forbidden", "not_found"} {
+	typed := func(code model.ErrorCode) *model.Error {
+		return &model.Error{Data: model.ErrorData{Code: code, Hint: "x"}}
+	}
+	for _, code := range []model.ErrorCode{"precondition_failed", "forbidden", "not_found"} {
 		got := replayOutcomeError(scopeReplayError{typed(code)})
 		var out *model.Error
 		if !errors.As(got, &out) || out.Data.Code != code || !IsScopeReplayRefusal(got) {
@@ -572,7 +574,7 @@ func TestScopeReplayRefusalKeepsItsMarkAndItsTypedError(t *testing.T) {
 		}
 	}
 	// A conflict that was only a stale snapshot is retried, not refused, and is not marked.
-	for _, code := range []string{"write_conflict", "stale_snapshot", "ontology_guard_failed"} {
+	for _, code := range []model.ErrorCode{"write_conflict", "stale_snapshot", "ontology_guard_failed"} {
 		got := replayOutcomeError(scopeReplayError{typed(code)})
 		var out *model.Error
 		if !errors.As(got, &out) || out.Data.Code != "busy" || IsScopeReplayRefusal(got) {

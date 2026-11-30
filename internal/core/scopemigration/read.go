@@ -378,7 +378,7 @@ func openStore(ctx context.Context, store IdentityStore, reader driver.Reader) (
 	return openReplay(ctx, store, reader, seal, marker.Body)
 }
 
-func openReplay(ctx context.Context, store driver.Store, reader driver.Reader, seal Commitment, marker []byte) (*Replay, error) {
+func openReplay(ctx context.Context, store IdentityStore, reader driver.Reader, seal Commitment, marker []byte) (*Replay, error) {
 	v := reader.Snapshot()
 	r := model.Natural64(seal.Revision)
 	origin := reader

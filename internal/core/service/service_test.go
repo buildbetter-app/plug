@@ -2530,10 +2530,10 @@ func TestNodeMarkerCheckKeepsTheObservationErrorWhenCloseAlsoFails(t *testing.T)
 // of a retained receipt's scope proof, which is this request's answer: moving on
 // would claim a different item under the same idempotency key.
 func TestClaimNextWalkNeverSkipsARetainedReceiptRefusal(t *testing.T) {
-	typed := func(code, message string) error {
+	typed := func(code model.ErrorCode, message string) error {
 		return &model.Error{Data: model.ErrorData{Code: code}, Message: message}
 	}
-	for _, code := range []string{"precondition_failed", "forbidden", "not_found"} {
+	for _, code := range []model.ErrorCode{"precondition_failed", "forbidden", "not_found"} {
 		if !claimNextRace(typed(code, "")) {
 			t.Fatalf("%s from a candidate is a lost race", code)
 		}
@@ -2543,7 +2543,7 @@ func TestClaimNextWalkNeverSkipsARetainedReceiptRefusal(t *testing.T) {
 	}
 	// Only a denial of the proof is marked. A transient failure while checking it
 	// keeps its own classification, and a stale snapshot is still retried.
-	for code, marked := range map[string]bool{"precondition_failed": true, "forbidden": true, "not_found": true, "write_conflict": false, "internal_error": false, "busy": false} {
+	for code, marked := range map[model.ErrorCode]bool{"precondition_failed": true, "forbidden": true, "not_found": true, "write_conflict": false, "internal_error": false, "busy": false} {
 		got := refusedScopeProof(typed(code, ""))
 		var out *model.Error
 		if !errors.As(got, &out) || out.Data.Code != code || pipeline.IsScopeReplayRefusal(got) != marked {
