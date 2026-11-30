@@ -304,16 +304,22 @@ func EndpointKey(s driver.EdgePropertySource) string {
 	return string(raw)
 }
 
-// A marked record no longer stores a project. When membership edges have
-// stayed fixed, preserve the certified overlay of an unchanged endpoint.
-func PreserveEndpointOverlay(previous string, s *driver.EdgePropertySource) {
-	if s.Project != "" || s.Endpoint == nil || previous == "" {
-		return
+// Preserve the certified overlay for an unchanged endpoint whose migrated
+// record no longer stores a project. The stored status remains a representative
+// of its class for the lifetime of this epoch.
+func EndpointUnchanged(previous string, s *driver.EdgePropertySource, policy *driver.ScopeEndpointStatusPolicy, preserveOverlay bool) bool {
+	if previous == "" || s.Endpoint == nil {
+		return false
 	}
 	var admitted endpointAdmission
-	if json.Unmarshal([]byte(previous), &admitted) == nil && admitted.State == *s.Endpoint {
+	if json.Unmarshal([]byte(previous), &admitted) != nil || admitted.State.Type != s.Endpoint.Type ||
+		admitted.State.Archived != s.Endpoint.Archived || !policy.Equivalent(s.Endpoint.Type, admitted.State.Status, s.Endpoint.Status) {
+		return false
+	}
+	if preserveOverlay && s.Project == "" {
 		s.Project = admitted.Project
 	}
+	return admitted.Project == s.Project
 }
 func HasRelationIndexes(c driver.EdgePropertyCatalog) bool {
 	if len(c.Relations) > 0 {

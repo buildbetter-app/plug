@@ -745,6 +745,9 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if refresh != nil && head != refreshBase {
 		return model.Commit{}, errStale
 	}
+	if p.workflowHeadFence && head != p.proposal.BaseRevision {
+		return model.Commit{}, errStale
+	}
 	providerAllocation, err := driver.StageProviderIdentities(ctx, tx, move, head)
 	if err != nil {
 		return model.Commit{}, err

@@ -803,6 +803,14 @@ receipts and physical records needed for recovery. [Provider state](../../../plu
 | Source routes, raw records and origins | Keep the admitted physical keys (source project, plane and source ID), active and durable target IDs, origin digest and raw bytes. The sealed import or migration plan binds the source partition to its admitted typed scope. Route correspondence is provider data. A historical or terminal route alone creates no live node or membership edge. |
 | Operational routing and close guards | A rebuildable, immutable in-memory projection contains only the route candidates and guard inputs needed by a verified provider binding. Current graph membership, ontology and authorization are evaluated on each request. |
 
+When a terminal close removes the active items of a run, the workflow
+publication must retire their live membership edges in the same transaction
+as the checkpoint CAS. The workflow writer supplies the authorized edge
+changes and locks before coverage is rebuilt. A terminal receipt alone
+cannot authorize an edge retirement. The coverage builder refuses a graph
+that still contains an active membership with a removed endpoint, leaving
+the checkpoint and graph unchanged.
+
 The migration receipt pins the graph head, provider binding, namespace
 generation and checkpoint identity used to build the mapping. At publication,
 recheck those pins and publish the mapping, edges and migration marker

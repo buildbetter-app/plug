@@ -168,10 +168,7 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			if err != nil {
 				return err
 			}
-			if overlayReady && r.Kind == "bead" {
-				sourceindex.PreserveEndpointOverlay(root.endpoints[id], &s)
-			}
-			if root.endpoints != nil && r.Kind == "bead" && (root.endpoints[id] == "" || root.endpoints[id] != sourceindex.EndpointKey(s)) {
+			if root.endpoints != nil && r.Kind == "bead" && !sourceindex.EndpointUnchanged(root.endpoints[id], &s, root.catalog.EndpointStatus, overlayReady) {
 				root.relationStale = true
 				closureReady = false
 			}
@@ -332,6 +329,7 @@ func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRel
 	if requireRelations {
 		if root.closureThrough != 0 && root.closureThrough >= r.at {
 			c.ClosureThrough = model.Natural64(r.at)
+			c.EndpointStatus = root.catalog.EndpointStatus.Clone()
 		}
 		if progress := r.state.receiptProgress; progress != nil && progress.Covers(root.cert) {
 			c.ProviderGenerations = maps.Clone(c.ProviderGenerations)

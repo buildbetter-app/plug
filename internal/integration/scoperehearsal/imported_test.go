@@ -7,14 +7,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/integration/graphcertfixture"
+	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -112,6 +118,15 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 	doc.Workflows["collection"] = work
 	listReady := false
 	doc.Types["collection"] = ontology.Type{Name: "Collection", Workflow: "collection", ReadyEligible: &listReady}
+	const closeType, openStatus, closedStatus = "close-canary", "canary-open", "canary-closed"
+	doc.Statuses[openStatus] = ontology.Status{Name: "Canary open", Category: ontology.Unstarted}
+	doc.Statuses[closedStatus] = ontology.Status{Name: "Canary closed", Category: ontology.Completed, Outcome: ontology.Success}
+	doc.Workflows[closeType] = ontology.Workflow{
+		Statuses: []string{openStatus, closedStatus}, Initial: openStatus,
+		Slots:       map[ontology.Slot]string{ontology.Close: closedStatus, ontology.Reopen: openStatus},
+		Transitions: []ontology.Rule{{From: []string{openStatus}, To: closedStatus, Guards: []ontology.Guard{{Kind: ontology.NoOpenChildren}, {Kind: ontology.NoOpenBlockers}}}},
+	}
+	doc.Types[closeType] = ontology.Type{Name: "Close canary", Workflow: closeType, ReadyEligible: &listReady}
 	doc.ScopeTypes = map[string]ontology.ScopeType{
 		"collection": {
 			NodeType: "collection",
@@ -157,5 +172,75 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 	if len(pins) != 1 || pins[0].Generation == 0 || pins[0].OriginDigest == "" || pins[0].InventoryDigest == "" || receipt.Memberships != len(profile.Entities) {
 		t.Fatalf("reopened migration lost provider or memberships: %+v", receipt)
 	}
-	t.Logf("admitted source scopes=%d memberships=%d provider generation=%d retained history=%s", receipt.Scopes, receipt.Memberships, pins[0].Generation, receipt.RetainedHistorySHA256)
+	t.Run("warm ordinary close", func(t *testing.T) {
+		ctx := t.Context()
+		sourceRef := rows[0].Ref
+		runtime, err := composition.Open(ctx, composition.Config{
+			Driver: "sqlite", DSN: filepath.Join(dir, "trial", "shadow.sqlite"), Project: project, AuthMode: "anonymous",
+			Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(sourceRef)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer runtime.Close(context.Background())
+		if !runtime.Service.SourceRuntimeInstalled() {
+			t.Fatal("restored workflow runtime was not installed")
+		}
+		principal := model.PrincipalRef{Kind: "user", ID: "close-fixture"}
+		canary := func(name, key string) model.Ref {
+			t.Helper()
+			commit, err := runtime.Service.Create(ctx, principal, service.CreateRequest{Type: closeType, Name: name}, model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat(key, 32)})
+			if err != nil || len(commit.Results) != 1 {
+				t.Fatalf("create restored close canary: %+v, %v", commit, err)
+			}
+			return commit.Results[0].Ref
+		}
+		cold, warm := canary("Cold ordinary close", "1"), canary("Warm ordinary close", "2")
+		probe := &checkpointPayloadReads{}
+		measured := driver.WithReadWorkObserver(ctx, probe)
+		closeCanary := func(ref model.Ref, key string) model.Revision {
+			t.Helper()
+			commit, err := runtime.Service.Close(measured, principal, service.CloseRequest{ID: ref}, model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat(key, 32)})
+			if err != nil || len(commit.Results) != 1 {
+				t.Fatalf("close restored canary: %+v, %v", commit, err)
+			}
+			return commit.Revision
+		}
+		coldRevision := closeCanary(cold, "3")
+		if probe.Load() == 0 {
+			t.Fatal("cold source close did not observe its populated workflow checkpoint")
+		}
+		probe.Store(0)
+		warmRevision := closeCanary(warm, "4")
+		if probe.Load() != 0 || warmRevision == coldRevision {
+			t.Fatalf("warm source close: head=%s cold=%s payload reads=%d", warmRevision, coldRevision, probe.Load())
+		}
+		reader, err := runtime.Store.Read(ctx, driver.View{Incarnation: receipt.Commitment.Pins.Incarnation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		if *reader.Snapshot().At != warmRevision {
+			t.Fatalf("warm source close head=%s want %s", *reader.Snapshot().At, warmRevision)
+		}
+		checkClosedStatus(t, ctx, reader, warm, closedStatus)
+		stored, err := reader.Get(ctx, []model.Ref{sourceRef})
+		if err != nil || len(stored) != 1 {
+			t.Fatalf("reopened source ontology: %v, %v", stored, err)
+		}
+		authored, err := ontology.DecodeSource(stored[0].Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiled, problems := service.CompileStoredOntology(ctx, reader, stored[0], authored)
+		if len(problems) != 0 {
+			t.Fatalf("CompileStoredOntology after warm source close: %+v", problems)
+		}
+		image, err := scopecoverage.ReadClosure(ctx, reader, stored[0], compiled, project)
+		if err != nil || image.Binding.WorkflowGeneration != pins[0].Generation || !slices.ContainsFunc(image.Rows, func(row scopeclosure.Row) bool {
+			return row.Relation == "ownership" && row.Ancestor == "scope-a" && row.Member == profile.Entities[0].TargetID
+		}) {
+			t.Fatalf("warm source close closure: %+v, %v", image, err)
+		}
+	})
 }

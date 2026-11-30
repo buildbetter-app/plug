@@ -8,6 +8,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
@@ -135,11 +136,15 @@ func PrepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	if !states[0].Present && states[0].Revision.IsZero() {
 		return nil, nil
 	}
-	replay, err := openStore(ctx, store, r)
+	marker, err := getRecord(ctx, r, MarkerID, "migration")
 	if err != nil {
 		return nil, err
 	}
-	source, err := getRecord(ctx, r, replay.seal.Pins.SourceOntologyID, "ontology")
+	seal, err := verifyEpoch(ctx, store, r.Snapshot(), marker)
+	if err != nil {
+		return nil, err
+	}
+	source, err := getRecord(ctx, r, seal.Pins.SourceOntologyID, "ontology")
 	if err != nil {
 		return nil, err
 	}
@@ -148,10 +153,17 @@ func PrepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 		return nil, err
 	}
 	snapshot, problems := authored.Candidate(source.Revision)
-	if len(problems) != 0 || snapshot.MigrationRevision() != model.Natural64(replay.seal.Revision) {
+	if len(problems) != 0 || snapshot.MigrationRevision() != model.Natural64(seal.Revision) {
 		return nil, driver.ErrUnsupported
 	}
 	if err := scopecoverage.VerifyFieldDefinitions(ctx, r, base.StoreID, source, snapshot); err != nil {
+		return nil, err
+	}
+	if mutation == nil && preservesEndpointAdmission(ctx, r, source, snapshot, changes) {
+		return nil, nil
+	}
+	replay, err := openReplay(ctx, store, r, seal, marker.Body)
+	if err != nil {
 		return nil, err
 	}
 	if err := r.Close(); err != nil {
@@ -225,6 +237,43 @@ func PrepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 		Base: base, Source: source, Snapshot: snapshot, Nodes: graph.Nodes, Edges: graph.Edges, Sources: graph.Sources,
 		ProviderGenerations: sources.Contributors, Metadata: sources.Metadata, WorkflowNamespace: namespace, ProviderDigest: provider.InventorySHA256,
 	}, expected)
+}
+
+// Compare against the authenticated live epoch before opening a checkpoint
+// inventory. Storage repeats the comparison while advancing the interval.
+func preservesEndpointAdmission(ctx context.Context, r driver.Reader, source driver.Record, snapshot ontology.Snapshot, changes []driver.Record) bool {
+	if len(changes) == 0 {
+		return false
+	}
+	for _, change := range changes {
+		if change.Kind != "bead" || len(change.Body) == 0 {
+			return false
+		}
+	}
+	cert, err := scopecoverage.Read(ctx, r, source, snapshot)
+	if err != nil || cert.ClosureThrough != *r.Snapshot().At || cert.EndpointStatus == nil {
+		return false
+	}
+	for _, change := range changes {
+		before, err := getRecord(ctx, r, change.Ref.ID, "bead")
+		if err != nil {
+			return false
+		}
+		old, err := pipeline.DecodeDocument(before.Body)
+		if err != nil {
+			return false
+		}
+		next, err := pipeline.DecodeDocument(change.Body)
+		if err != nil || old.Type != next.Type || old.Project != next.Project || old.Archived != next.Archived {
+			return false
+		}
+		oldStatus, _ := old.Fields["status"].(string)
+		nextStatus, _ := next.Fields["status"].(string)
+		if !cert.EndpointStatus.Equivalent(old.Type, oldStatus, nextStatus) {
+			return false
+		}
+	}
+	return true
 }
 
 // coverageView substitutes the final record and workflow images for projection

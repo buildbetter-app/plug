@@ -79,6 +79,9 @@ func TestStockServerRefusesTransportConfigurationBeforeOpeningLedger(t *testing.
 func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) {
 	ctx := t.Context()
 	path, proof, _ := migratedShadow(t, 1, func(source *ontology.Source) {
+		wf := source.Base.Workflows["issue"]
+		wf.Transitions = []ontology.Rule{{From: []string{"todo"}, To: "done", Guards: []ontology.Guard{{Kind: ontology.NoOpenChildren}, {Kind: ontology.NoOpenBlockers}, {Kind: ontology.Permission}}}}
+		source.Base.Workflows["issue"] = wf
 		relation := source.Base.ScopeRelations["assigned"]
 		relation.SourceTypes = append(relation.SourceTypes, "team")
 		relation.Membership.Active.Min = 0
@@ -90,7 +93,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		kind.Indexes = []ontology.EdgePropertyIndex{{Name: "primary", Property: "primary"}}
 		source.Base.EdgeKinds["attachment"] = kind
 	})
-	member := model.Ref{}
+	member := model.RefByID("task-1", model.Natural64(0))
 	var committed model.Revision
 	hasNestedMember := func(row scopeclosure.Row) bool {
 		return row.Relation == "assigned" && row.Ancestor == "scope-old" && row.Member == "task-1" && row.Depth == 2
@@ -103,7 +106,6 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 			t.Fatal(err)
 		}
 		defer lease.Release(ctx)
-		publishNestedRestartScope(t, store, lease)
 		installed := identityOntology(t, store)
 		var svc *service.Service
 		admission := func(ctx context.Context) (*workflow.ScopeSourceAdmission, error) {
@@ -131,16 +133,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		svc = service.New(store, lease, writer, service.WithOntology(installed), service.WithWorkflow(provider))
 		principal := model.PrincipalRef{Kind: "user", ID: "fixture"}
 		meta := model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("a", 32)}
-		created, err := svc.Create(ctx, principal, service.CreateRequest{Type: "team", Name: "Restart fixture"}, meta)
-		if err != nil || len(created.Results) != 1 {
-			t.Fatalf("ordinary write: %+v, %v", created, err)
-		}
-		member = model.RefByID("task-1", model.Natural64(0))
-		before, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkClosure := func(r driver.Reader, generation uint64) {
+		checkClosure := func(r driver.Reader, published model.Revision, generation uint64, membership func(scopeclosure.Row) bool) {
 			t.Helper()
 			at := *r.Snapshot().At
 			source, err := r.Get(ctx, []model.Ref{model.RefByID("ontology/test", model.Natural64(0))})
@@ -156,10 +149,49 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 				t.Fatalf("CompileStoredOntology at %s: %+v", at, problems)
 			}
 			image, err := scopecoverage.ReadClosure(ctx, r, source[0], compiled, "")
-			if err != nil || image.Binding.WorkflowGeneration != generation || image.Binding.Revision != at ||
-				!slices.ContainsFunc(image.Rows, hasNestedMember) {
-				t.Fatalf("current nested closure at %s: %+v, %v", at, image, err)
+			if err != nil || image.Binding.WorkflowGeneration != generation || image.Binding.Revision != published ||
+				!slices.ContainsFunc(image.Rows, membership) {
+				t.Fatalf("current closure at %s from publication %s: %+v, %v", at, published, image, err)
 			}
+		}
+		// Exercise the original cutover before publishing the nested fixture.
+		cutover := model.Natural64(proof.Commitment.Revision)
+		initial, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstReceipt := model.WriteMeta{Method: "bead.claimNext", Project: meta.Project, IdempotencyKey: strings.Repeat("2", 32)}
+		if _, found, replayed, err := provider.ClaimNext(ctx, principal, meta.Project, []string{"issue"}, firstReceipt); err != nil || found || replayed {
+			t.Fatalf("receipt-only write at cutover: found=%v replayed=%v err=%v", found, replayed, err)
+		}
+		withReceipt, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil || !driver.WorkflowReceiptOnly(initial, withReceipt) {
+			t.Fatalf("initial workflow advance was not receipt-only: %v", err)
+		}
+		firstEdit := model.WriteMeta{Method: "bead.update", Project: meta.Project, IdempotencyKey: strings.Repeat("3", 32)}
+		titleEdit, err := svc.Update(ctx, principal, service.UpdateRequest{ID: member, Fields: map[string]any{"title": "First edit after cutover"}}, firstEdit)
+		if err != nil || titleEdit.Revision != model.Natural64(proof.Commitment.Revision+1) {
+			t.Fatalf("first edit after cutover: %+v, %v", titleEdit, err)
+		}
+		func() {
+			r, err := store.Read(ctx, driver.View{Incarnation: proof.Commitment.Pins.Incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			checkClosure(r, cutover, initial.Generation, func(row scopeclosure.Row) bool {
+				return row.Relation == "assigned" && row.Ancestor == "scope-now" && row.Member == member.ID && row.Depth == 1
+			})
+		}()
+
+		publishNestedRestartScope(t, store, lease)
+		created, err := svc.Create(ctx, principal, service.CreateRequest{Type: "team", Name: "Restart fixture"}, meta)
+		if err != nil || len(created.Results) != 1 {
+			t.Fatalf("ordinary write: %+v, %v", created, err)
+		}
+		before, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
 		}
 		func() {
 			r, err := store.Read(ctx, driver.View{Incarnation: proof.Commitment.Pins.Incarnation})
@@ -170,7 +202,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 			if *r.Snapshot().At != created.Revision {
 				t.Fatalf("ordinary endpoint create head: %s, want %s", *r.Snapshot().At, created.Revision)
 			}
-			checkClosure(r, before.Generation)
+			checkClosure(r, created.Revision, before.Generation, hasNestedMember)
 		}()
 		closeHead := driver.CoreSnapshotExpectation{
 			StoreID: driver.StoreID(proof.Commitment.Pins.StoreID), Incarnation: proof.Commitment.Pins.Incarnation, Head: created.Revision,
@@ -209,7 +241,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 					t.Fatalf("workflow link needs fresh index facts: %+v, more=%v, %v", matches, more, err)
 				}
 			}
-			checkClosure(r, after.Generation)
+			checkClosure(r, cert.Generation, after.Generation, hasNestedMember)
 			return after
 		}
 		meta.Method, meta.IdempotencyKey = "x.workflow.invoke", strings.Repeat("b", 32)
@@ -264,7 +296,29 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		if err != nil || info.Head != edit.Revision || info.Head == receiptHead.Head {
 			t.Fatalf("missing graph publication after member edit: %v, %v", info.Head, err)
 		}
-		committed = info.Head
+		probe := &checkpointPayloadReads{}
+		measured := driver.WithReadWorkObserver(ctx, probe)
+		closeHead.Head = info.Head
+		if _, _, _, err := provider.OrdinaryCloseSnapshotAt(measured, principal, []string{member.ID}, meta, closeHead); err != nil || probe.Load() == 0 {
+			t.Fatalf("prime close cache from generation %d: reads=%d err=%v", afterReceipt.Generation, probe.Load(), err)
+		}
+		probe.Store(0)
+		closeMeta := model.WriteMeta{Project: meta.Project, IdempotencyKey: strings.Repeat("4", 32)}
+		closed, err := svc.Close(measured, principal, service.CloseRequest{ID: member}, closeMeta)
+		if err != nil || closed.Revision == info.Head || probe.Load() != 0 {
+			t.Fatalf("warm ordinary close: revision=%s payload reads=%d err=%v", closed.Revision, probe.Load(), err)
+		}
+		committed = closed.Revision
+		r, err := store.Read(ctx, driver.View{Incarnation: info.Incarnation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if *r.Snapshot().At != committed {
+			t.Fatalf("warm close head=%s want %s", *r.Snapshot().At, committed)
+		}
+		checkClosure(r, receiptHead.Head, beforeReceipt.Generation, hasNestedMember)
+		checkClosedStatus(t, ctx, r, member, "done")
 	}()
 	reopened := openSQLite(t, path)
 	defer reopened.Close()
@@ -351,6 +405,26 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 	var denial *wire.Error
 	if !errors.As(err, &denial) || denial.Data.Code != "not_found" || len(reply.JSON) != 0 {
 		t.Fatalf("denied reopened point read: %s, %v", reply.JSON, err)
+	}
+}
+
+type checkpointPayloadReads struct{ atomic.Int64 }
+
+func (p *checkpointPayloadReads) ObserveReadWork(kind driver.ReadWorkKind, n int64) {
+	if kind == driver.ReadWorkflowCheckpointPayloads {
+		p.Add(n)
+	}
+}
+
+func checkClosedStatus(t *testing.T, ctx context.Context, r driver.Reader, member model.Ref, want string) {
+	t.Helper()
+	rows, err := r.Get(ctx, []model.Ref{member})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("closed member: %v, %v", rows, err)
+	}
+	doc, err := pipeline.DecodeDocument(rows[0].Body)
+	if err != nil || doc.Status != want {
+		t.Fatalf("closed member status: %q, %v", doc.Status, err)
 	}
 }
 

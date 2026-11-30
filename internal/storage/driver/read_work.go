@@ -8,11 +8,12 @@ import "context"
 type ReadWorkKind string
 
 const (
-	ReadQueryCalls     ReadWorkKind = "query_calls"
-	ReadQueryReturned  ReadWorkKind = "query_rows_returned"
-	ReadGetCalls       ReadWorkKind = "get_calls"
-	ReadPayloadRecords ReadWorkKind = "payload_records_materialized"
-	ReadPayloadBytes   ReadWorkKind = "payload_body_bytes_materialized"
+	ReadQueryCalls                 ReadWorkKind = "query_calls"
+	ReadQueryReturned              ReadWorkKind = "query_rows_returned"
+	ReadGetCalls                   ReadWorkKind = "get_calls"
+	ReadPayloadRecords             ReadWorkKind = "payload_records_materialized"
+	ReadPayloadBytes               ReadWorkKind = "payload_body_bytes_materialized"
+	ReadWorkflowCheckpointPayloads ReadWorkKind = "workflow_checkpoint_payloads_materialized"
 	// Numeric child identity candidates include rejected/staged identities and
 	// memory tree navigation nodes; SQL executor visits still need plan proof.
 	ReadChildIDCandidates ReadWorkKind = "numeric_child_id_candidates"
@@ -61,4 +62,10 @@ func ReportReadWork(ctx context.Context, kind ReadWorkKind, amount int64) {
 func ReportReadPayload(ctx context.Context, body []byte) {
 	ReportReadWork(ctx, ReadPayloadRecords, 1)
 	ReportReadWork(ctx, ReadPayloadBytes, int64(len(body)))
+}
+
+func ReportCheckpointPayload(ctx context.Context, key string) {
+	if key == SourcePlaneWorkflowNamespaceV1 {
+		ReportReadWork(ctx, ReadWorkflowCheckpointPayloads, 1)
+	}
 }

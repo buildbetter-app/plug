@@ -21,6 +21,38 @@ type EdgePropertyCatalog struct {
 	RelationOverlays map[string]map[string]map[string][]ontology.EdgePropertyIndex
 	Base             map[string][]ontology.EdgePropertyIndex
 	Overlays         map[string]map[string][]ontology.EdgePropertyIndex
+	EndpointStatus   *ScopeEndpointStatusPolicy `json:",omitempty"`
+}
+
+// ScopeEndpointStatusPolicy groups statuses by their admission to every
+// effective scope declaration. Types outside the map cannot be scope targets.
+// A nil policy (an older epoch) only permits exact status equality.
+type ScopeEndpointStatusPolicy struct {
+	Classes map[string]map[string]string
+}
+
+func (p *ScopeEndpointStatusPolicy) Equivalent(typ, before, after string) bool {
+	if before == after || p == nil || p.Classes == nil || before == "" || after == "" {
+		return before == after
+	}
+	classes, scoped := p.Classes[typ]
+	if !scoped {
+		return true
+	}
+	a, knownBefore := classes[before]
+	b, knownAfter := classes[after]
+	return knownBefore && knownAfter && a == b
+}
+
+func (p *ScopeEndpointStatusPolicy) Clone() *ScopeEndpointStatusPolicy {
+	if p == nil {
+		return nil
+	}
+	out := &ScopeEndpointStatusPolicy{Classes: maps.Clone(p.Classes)}
+	for typ, classes := range p.Classes {
+		out.Classes[typ] = maps.Clone(classes)
+	}
+	return out
 }
 
 func (c EdgePropertyCatalog) Effective(project string) map[string][]ontology.EdgePropertyIndex {
@@ -113,9 +145,10 @@ type EdgePropertyCertificate struct {
 	PublicationDigest   string
 	StoreID             StoreID
 	Incarnation         string
-	Revision            model.Revision // pinned reader revision
-	Generation          model.Revision // ontology publication that built this index
-	ClosureThrough      model.Revision `json:"-"` // current view when membership inputs remain covered
+	Revision            model.Revision             // pinned reader revision
+	Generation          model.Revision             // ontology publication that built this index
+	ClosureThrough      model.Revision             `json:"-"` // current view when membership inputs remain covered
+	EndpointStatus      *ScopeEndpointStatusPolicy `json:"-"`
 	OntologyDigest      string
 	DefinitionsDigest   string
 	ProviderGenerations map[string]uint64

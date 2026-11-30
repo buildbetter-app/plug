@@ -186,22 +186,12 @@ func ReceiptCoverage(t *testing.T, store driver.Store, lease driver.ActiveLease)
 		t.Fatal(err)
 	}
 	inventory := verify(store, 8, 9)
-	check := installMaintainedReceiptClosure(t, store, lease, inventory, memberRecord, created.Revision)
-	if err := save(checked, ns, 9, image(10, member)); err != nil {
-		t.Fatal(err)
-	}
-	memberRecord.Op = model.OpPatch
-	memberRecord.Body = []byte(`{"id":"member","type":"ticket","status":"todo","fields":{"status":"todo","title":"After"}}`)
-	edit, err := conformance.Seed(ctx, ordinary, lease, driver.ChangesetHeader{Principal: admin}, []conformance.FixtureChange{memberRecord})
-	if err != nil {
-		t.Fatal(err)
-	}
-	verifyReopen := func(s driver.Store) { check(s, edit.Revision) }
-	verifyReopen(store)
-	return verifyReopen
+	return maintainReceiptClosure(t, store, lease, inventory, memberRecord, created.Revision, func(generation uint64) error {
+		return save(checked, ns, generation, image(generation+1, member))
+	})
 }
 
-func installMaintainedReceiptClosure(t *testing.T, store driver.Store, lease driver.ActiveLease, inventory map[string]uint64, member conformance.FixtureChange, memberRevision model.Revision) func(driver.Store, model.Revision) {
+func maintainReceiptClosure(t *testing.T, store driver.Store, lease driver.ActiveLease, inventory map[string]uint64, member conformance.FixtureChange, memberRevision model.Revision, advance func(uint64) error) func(driver.Store) {
 	t.Helper()
 	ctx := t.Context()
 	meta, err := store.Meta(ctx)
@@ -256,7 +246,7 @@ func installMaintainedReceiptClosure(t *testing.T, store driver.Store, lease dri
 		t.Fatal(err)
 	}
 	publishReceiptClosure(t, store, lease, publication, []driver.Record{source, team, edge})
-	check := func(store driver.Store, at, published model.Revision) {
+	check := func(store driver.Store, at, published model.Revision, generation uint64) {
 		t.Helper()
 		r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
 		if err != nil {
@@ -275,20 +265,44 @@ func installMaintainedReceiptClosure(t *testing.T, store driver.Store, lease dri
 		}
 		image, err := scopecoverage.ReadClosure(ctx, r, source, compiled, "")
 		if err != nil || image.Binding.Revision != published || image.Binding.OntologyRevision != installed ||
-			image.Binding.WorkflowGeneration != inventory[namespace] || len(image.Rows) != 1 ||
+			image.Binding.WorkflowGeneration != generation || len(image.Rows) != 1 ||
 			image.Rows[0].Ancestor != team.Ref.ID || image.Rows[0].Member != member.Ref.ID {
 			t.Fatalf("closure at %s from publication %s: %+v, %v", at, published, image, err)
 		}
 	}
-	check(store, installed, installed)
-	input.Base.Head = installed
+	editAfterReceipt := func(generation uint64, title string) model.Revision {
+		t.Helper()
+		if err := advance(generation); err != nil {
+			t.Fatal(err)
+		}
+		member.Op = model.OpPatch
+		member.Body = []byte(fmt.Sprintf(`{"id":"member","type":"ticket","status":"todo","fields":{"status":"todo","title":%q}}`, title))
+		ordinary := propertyFixtureStore{Store: store}
+		commit, err := conformance.Seed(ctx, ordinary, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{member})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return commit.Revision
+	}
+	originalGeneration := inventory[namespace]
+	check(store, installed, installed, originalGeneration)
+	edited := editAfterReceipt(originalGeneration, "Edited after installation")
+	check(store, edited, installed, originalGeneration)
+
+	inventory[namespace]++
+	input.Base.Head = edited
+	input.Nodes[1].Revision = edited
+	input.Sources[0] = receiptMemberSource(member)
 	refresh, err := scopecoverage.BuildRefresh(ctx, input, inventory)
 	if err != nil {
 		t.Fatal(err)
 	}
 	refreshed := publishReceiptClosure(t, store, lease, refresh, nil)
-	check(store, refreshed, refreshed)
-	return func(s driver.Store, at model.Revision) { check(s, at, refreshed) }
+	generation := inventory[namespace]
+	check(store, refreshed, refreshed, generation)
+	edited = editAfterReceipt(generation, "Edited after refresh")
+	check(store, edited, refreshed, generation)
+	return func(s driver.Store) { check(s, edited, refreshed, generation) }
 }
 
 func receiptMemberSource(member conformance.FixtureChange) driver.EdgePropertySource {

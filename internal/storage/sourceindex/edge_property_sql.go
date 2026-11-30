@@ -56,7 +56,7 @@ func (d Dialect) propertyEpoch(ctx context.Context, sqlTx SQL, inc string, at ui
 	// Those epochs retain exact-generation reads until explicitly rebuilt.
 	if len(providers) > 0 && providers[0] == '[' {
 		var source []propertyProviderState
-		if err := json.Unmarshal(providers, &source); err != nil || len(source) != 1 || source[0].Metadata == nil {
+		if err := json.Unmarshal(providers, &source); err != nil || len(source) != 1 || source[0].Metadata == nil && source[0].ClosureThrough == 0 {
 			return e, false, driver.ErrUnsupported
 		}
 		e.Sources, e.receiptProgress = source[0].CheckpointSources, source[0].ReceiptProgress
@@ -162,6 +162,7 @@ func (e propertyEpoch) coverageCertificate(meta driver.Meta, at uint64) driver.E
 	c := e.certificate(meta, at)
 	if e.closureThrough >= at && e.closureThrough != 0 {
 		c.ClosureThrough = c.Revision
+		c.EndpointStatus = e.Catalog.EndpointStatus
 	}
 	if e.receiptProgress == nil || !e.receiptProgress.Covers(c) {
 		return c
@@ -398,10 +399,7 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
-				if overlayReady && err == nil {
-					PreserveEndpointOverlay(token, &s)
-				}
-				if err != nil || token != EndpointKey(s) {
+				if err != nil || !EndpointUnchanged(token, &s, e.Catalog.EndpointStatus, overlayReady) {
 					relationReady = false
 					closureReady = false
 				}
@@ -471,6 +469,9 @@ func (d Dialect) checkPropertySources(ctx context.Context, tx SQL, s driver.Chec
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, driver.ErrCheckpointConflict
 		}
+		if err == nil {
+			driver.ReportCheckpointPayload(ctx, key)
+		}
 		return raw, err
 	})
 }
@@ -484,7 +485,7 @@ type propertyProviderState struct {
 }
 
 func (e propertyEpoch) encodeProviders() ([]byte, error) {
-	if e.Sources.Metadata == nil {
+	if e.Sources.Metadata == nil && e.closureThrough == 0 {
 		return json.Marshal(e.Sources.Contributors)
 	}
 	return json.Marshal([]propertyProviderState{{CheckpointSources: e.Sources, ReceiptProgress: e.receiptProgress, ClosureThrough: e.closureThrough}})
@@ -521,6 +522,9 @@ func (d Dialect) VerifyReceiptPublication(ctx context.Context, tx SQL, meta driv
 			b := bindings{d: d}
 			where := " WHERE key=" + b.add(d.key(key)) + " AND generation=" + b.add(d.revision(expected))
 			err := tx.QueryRowContext(ctx, "SELECT payload FROM "+d.table("checkpoints")+where, b.args...).Scan(&before.Payload)
+			if err == nil {
+				driver.ReportCheckpointPayload(ctx, key)
+			}
 			if errors.Is(err, sql.ErrNoRows) {
 				return driver.ErrCheckpointConflict
 			}

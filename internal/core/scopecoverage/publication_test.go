@@ -5,8 +5,31 @@ import (
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
+
+func TestEndpointStatusPolicyIncludesEveryScopeOverlay(t *testing.T) {
+	base := ontology.DefaultDocument()
+	base.Types["team"] = ontology.Type{Name: "Team", Workflow: "issue"}
+	base.ScopeTypes = map[string]ontology.ScopeType{
+		"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}},
+	}
+	overlay := ontology.Document{ScopeTypes: map[string]ontology.ScopeType{
+		"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Started}}},
+	}}
+	snapshot, problems := ontology.Compile(base, map[string]ontology.Document{"other": overlay}, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	policy := endpointStatusPolicy(snapshot, []string{"", "other"})
+	if !policy.Equivalent("issue", "todo", "done") || !policy.Equivalent("team", "done", "failed") {
+		t.Fatal("scope-neutral status changes require a closure refresh")
+	}
+	if policy.Equivalent("team", "todo", "done") || policy.Equivalent("team", "done", "in_progress") {
+		t.Fatal("status changes affecting base or overlay admission preserved coverage")
+	}
+}
 
 func TestProviderGenerationsMatchRequiresReceiptOnlyProof(t *testing.T) {
 	const namespace = driver.SourcePlaneWorkflowNamespaceV1

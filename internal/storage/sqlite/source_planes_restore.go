@@ -216,6 +216,7 @@ func (r *reader) sourceCheckpoint(ctx context.Context, key string, limit, index 
 	if size > limit {
 		return driver.Checkpoint{}, driver.SourcePlaneCheckpointSizeError(size, limit, index)
 	}
+	driver.ReportCheckpointPayload(ctx, key)
 	cp.Generation, err = strconv.ParseUint(generation, 10, 64)
 	return cp, err
 }

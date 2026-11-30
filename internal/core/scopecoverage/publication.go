@@ -33,11 +33,12 @@ type Input struct {
 }
 
 type Certificate struct {
-	PublicationDigest                                                 string                   `json:"-"` // set only after independent epoch verification
-	ClosureThrough                                                    model.Revision           `json:"-"`
-	SourceRevision                                                    model.Revision           `json:"sourceRevision,omitempty"`
-	Metadata                                                          *checkpointmeta.Contract `json:"metadata,omitempty"`
-	MigrationRevision                                                 model.Revision           `json:"migrationRevision,omitempty"`
+	PublicationDigest                                                 string                            `json:"-"` // set only after independent epoch verification
+	ClosureThrough                                                    model.Revision                    `json:"-"`
+	EndpointStatus                                                    *driver.ScopeEndpointStatusPolicy `json:"-"`
+	SourceRevision                                                    model.Revision                    `json:"sourceRevision,omitempty"`
+	Metadata                                                          *checkpointmeta.Contract          `json:"metadata,omitempty"`
+	MigrationRevision                                                 model.Revision                    `json:"migrationRevision,omitempty"`
 	Version                                                           string
 	Source                                                            model.Ref
 	Revision                                                          model.Revision
@@ -97,6 +98,48 @@ func indexes(doc ontology.Document) (map[string][]ontology.EdgePropertyIndex, ma
 	return kinds, relations
 }
 
+func endpointStatusPolicy(snapshot ontology.Snapshot, projects []string) *driver.ScopeEndpointStatusPolicy {
+	var effective []ontology.Effective
+	var docs []ontology.Document
+	scopes := map[string][]ontology.ScopeType{}
+	for _, project := range projects {
+		e := snapshot.Effective(project)
+		doc := e.Document()
+		effective = append(effective, e)
+		docs = append(docs, doc)
+		for _, name := range slices.Sorted(maps.Keys(doc.ScopeTypes)) {
+			scope := doc.ScopeTypes[name]
+			if !scope.Archived {
+				scopes[scope.NodeType] = append(scopes[scope.NodeType], scope)
+			}
+		}
+	}
+	policy := &driver.ScopeEndpointStatusPolicy{Classes: make(map[string]map[string]string, len(scopes))}
+	for typ, definitions := range scopes {
+		classes := map[string]string{}
+		for _, doc := range docs {
+			for _, status := range doc.Workflows[doc.Types[typ].Workflow].Statuses {
+				if _, known := classes[status]; known {
+					continue
+				}
+				var class strings.Builder
+				for _, e := range effective {
+					for _, def := range definitions {
+						if e.AdmitsScopeNode(def, typ, status) {
+							class.WriteByte('1')
+						} else {
+							class.WriteByte('0')
+						}
+					}
+				}
+				classes[status] = class.String()
+			}
+		}
+		policy.Classes[typ] = classes
+	}
+	return policy
+}
+
 func Build(in Input) (*Publication, error) { return BuildContext(context.Background(), in) }
 func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 	return buildContext(ctx, in, nil)
@@ -146,6 +189,7 @@ func buildContext(ctx context.Context, in Input, inventory map[string]uint64) (*
 		RelationOverlays: map[string]map[string]map[string][]ontology.EdgePropertyIndex{},
 	}
 	projects := append([]string{""}, slices.Sorted(maps.Keys(source.Overlays))...)
+	catalog.EndpointStatus = endpointStatusPolicy(snapshot, projects)
 	nodes := slices.Clone(in.Nodes)
 	partitions := map[string]string{}
 	for i := range nodes {
@@ -194,7 +238,7 @@ func buildContext(ctx context.Context, in Input, inventory map[string]uint64) (*
 		p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, revision, "closure", project), Value: raw})
 	}
 	build := driver.EdgePropertyBuild{Base: in.Base, OntologyDigest: snapshot.Digest(), Catalog: catalog, Sources: in.Sources, ProviderGenerations: in.ProviderGenerations, Metadata: in.Metadata}
-	build.MaintainClosure = inventory != nil
+	build.MaintainClosure = true
 	p.properties, err = build.Clone()
 	if err != nil {
 		return nil, err
@@ -361,6 +405,7 @@ func verifiedCertificate(ctx context.Context, r Reader, source driver.Record, co
 	}
 	cert.PublicationDigest = hash
 	cert.ClosureThrough = evidence.ClosureThrough
+	cert.EndpointStatus = evidence.EndpointStatus
 	return cert, nil
 }
 
@@ -403,9 +448,8 @@ func providerGenerationsMatch(evidence driver.EdgePropertyCertificate, cert Cert
 	return true
 }
 
-// ClosureCovers reports the materialized graph interval after installation
-// has been authenticated. Slice 3 publishes an exact graph revision. A
-// property index may remain readable beyond this closure's interval.
+// ClosureCovers checks the original materialized graph revision. A driver can
+// attest that later revisions preserved its closure inputs.
 func ClosureCovers(view driver.View, revision model.Revision) bool {
 	return view.At != nil && *view.At == revision
 }
@@ -417,7 +461,7 @@ func ReadClosure(ctx context.Context, r Reader, source driver.Record, compiled o
 		return image, err
 	}
 	at := *r.Snapshot().At
-	if !ClosureCovers(r.Snapshot(), cert.Revision) && (cert.SourceRevision == "" || cert.ClosureThrough != at) {
+	if !ClosureCovers(r.Snapshot(), cert.Revision) && cert.ClosureThrough != at {
 		return image, scopeclosure.ErrCoverage
 	}
 	return verifyImage(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), true)

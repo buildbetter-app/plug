@@ -291,12 +291,14 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 	}
 	if source != nil {
 		ctx = pipeline.WithAllocatorReservations(ctx, source.allocatorIDs)
-		ctx = pipeline.WithSourceOperations(ctx, s.sourcePreparation(source, by, cs, meta), func(ref model.Ref) string {
-			if source.active[ref.ID] == meta.Project && ref.IsID() && ref.Branch.IsZero() {
-				return "workflow_item"
-			}
-			return ""
-		})
+		if !source.namedOrdinaryClose(cs, meta) {
+			ctx = pipeline.WithSourceOperations(ctx, s.sourcePreparation(source, by, cs, meta), func(ref model.Ref) string {
+				if source.active[ref.ID] == meta.Project && ref.IsID() && ref.Branch.IsZero() {
+					return "workflow_item"
+				}
+				return ""
+			})
+		}
 	}
 	jointDelete := method == "tx.apply" && s.workflowProvider() != nil && len(deletes) != 0 && !sourceDeleteBatchHasSourceEdits(source, cs, meta.Project)
 	if s.workflowProvider() != nil && (method == "bead.claim" || method == "bead.claimNext" || method == "bead.close" || method == "tx.apply") {

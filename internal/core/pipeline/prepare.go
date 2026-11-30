@@ -119,6 +119,7 @@ type prepared struct {
 	graphValidated    bool
 	graphPreserved    bool
 	checkpointReads   map[string]uint64
+	workflowHeadFence bool
 	readySort         readySortPlan
 	claimOntology     port.Ontology
 	source            *SourcePublication
