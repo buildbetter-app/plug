@@ -496,6 +496,7 @@ internal/core/scopecoverage/BUILD.bazel
 internal/core/scopecoverage/publication.go
 internal/core/scopecoverage/publication_test.go
 internal/core/scopemigration/BUILD.bazel
+internal/core/scopemigration/coverage_refresh.go
 internal/core/scopemigration/images.go
 internal/core/scopemigration/migration_test.go
 internal/core/scopemigration/plan.go

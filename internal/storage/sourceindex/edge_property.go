@@ -289,17 +289,31 @@ func CheckGenerations(want, got map[string]uint64) error {
 	return nil
 }
 
+type endpointAdmission struct {
+	Project string
+	State   driver.EdgePropertyEndpoint
+}
+
 // EndpointKey uses only the declared admission inputs, independently of other
 // node fields, edge properties or transient store revisions.
 func EndpointKey(s driver.EdgePropertySource) string {
 	if s.Endpoint == nil || s.Endpoint.Type == "" || s.Endpoint.Status == "" {
 		return ""
 	}
-	raw, _ := json.Marshal(struct {
-		Project string
-		State   driver.EdgePropertyEndpoint
-	}{s.Project, *s.Endpoint})
+	raw, _ := json.Marshal(endpointAdmission{s.Project, *s.Endpoint})
 	return string(raw)
+}
+
+// A marked record no longer stores a project. When membership edges have
+// stayed fixed, preserve the certified overlay of an unchanged endpoint.
+func PreserveEndpointOverlay(previous string, s *driver.EdgePropertySource) {
+	if s.Project != "" || s.Endpoint == nil || previous == "" {
+		return
+	}
+	var admitted endpointAdmission
+	if json.Unmarshal([]byte(previous), &admitted) == nil && admitted.State == *s.Endpoint {
+		s.Project = admitted.Project
+	}
 }
 func HasRelationIndexes(c driver.EdgePropertyCatalog) bool {
 	if len(c.Relations) > 0 {

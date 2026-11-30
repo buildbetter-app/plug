@@ -11,6 +11,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // durableStateAccess is the plugin-facing facade. It can be retained by a
@@ -135,13 +136,14 @@ func (d *durableStateAccess) List(ctx context.Context, prefix string, limit int)
 // checkpoint CAS, so concurrent runtimes either publish a complete namespace
 // or receive a typed conflict.
 type durableAccess struct {
-	identities *scopemigration.IdentityVerifier
-	store      driver.CheckpointStore
-	lease      driver.ActiveLease
-	key        string
-	persistent bool
-	workflow   driver.WorkflowCheckpointStore
-	source     *driver.SourcePlaneProviderCommitV1
+	identities     *scopemigration.IdentityVerifier
+	store          driver.CheckpointStore
+	lease          driver.ActiveLease
+	key            string
+	persistent     bool
+	workflow       driver.WorkflowCheckpointStore
+	source         *driver.SourcePlaneProviderCommitV1
+	scopeAdmission func(context.Context) (*workflow.ScopeSourceAdmission, error)
 }
 
 type durableNamespace struct {
@@ -391,6 +393,27 @@ func (d *durableAccess) replaceAtHead(ctx context.Context, key string, data []by
 	payload, err := json.Marshal(namespace)
 	if err != nil {
 		return "", err
+	}
+	if graph, ok := d.store.(driver.Store); ok && d.key == sourceNamespace && key == sourceStateKey {
+		if checkpoint.Generation == ^uint64(0) {
+			return "", driver.ErrUnsupported
+		}
+		next := driver.Checkpoint{Generation: checkpoint.Generation + 1, Payload: payload}
+		if !driver.WorkflowReceiptOnly(checkpoint, next) {
+			if head == nil {
+				meta, err := graph.Meta(ctx)
+				if err != nil {
+					return "", err
+				}
+				head = &driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+			}
+			mutation := driver.CheckpointMutation{StoreID: head.StoreID, Incarnation: head.Incarnation, Key: d.key, Expected: checkpoint.Generation, Payload: payload}
+			if err := scopemigration.PublishWorkflowCheckpoint(ctx, graph, d.lease, *head, mutation, d.scopeAdmission); err != nil {
+				return "", err
+			}
+			return pluginapi.Natural64(current.Revision), nil
+		}
+		ctx = driver.WithWorkflowReceiptCheck(ctx)
 	}
 	if head == nil {
 		_, err = d.store.SaveCheckpoint(ctx, d.lease, d.key, checkpoint.Generation, payload)

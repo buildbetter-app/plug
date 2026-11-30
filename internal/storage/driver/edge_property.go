@@ -81,6 +81,9 @@ type EdgePropertySource struct {
 }
 
 type EdgePropertyBuild struct {
+	// MaintainClosure allows later commits to carry the closure forward when
+	// they preserve its typed endpoints and membership edges.
+	MaintainClosure     bool
 	PublicationDigest   string
 	Base                CoreSnapshotExpectation
 	OntologyDigest      string
@@ -112,6 +115,7 @@ type EdgePropertyCertificate struct {
 	Incarnation         string
 	Revision            model.Revision // pinned reader revision
 	Generation          model.Revision // ontology publication that built this index
+	ClosureThrough      model.Revision `json:"-"` // current view when membership inputs remain covered
 	OntologyDigest      string
 	DefinitionsDigest   string
 	ProviderGenerations map[string]uint64

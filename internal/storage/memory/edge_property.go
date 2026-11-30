@@ -20,13 +20,14 @@ type propertyPosting struct {
 	bySource, byTarget []propertyPair
 }
 type propertyRoot struct {
-	relationStale bool
-	endpoints     map[string]string
-	at            uint64
-	cert          driver.EdgePropertyCertificate
-	catalog       driver.EdgePropertyCatalog
-	anchors       map[propertyAnchor]map[sourceindex.PropertyFact]bool
-	buckets       map[string]propertyPosting
+	relationStale  bool
+	endpoints      map[string]string
+	at             uint64
+	closureThrough uint64
+	cert           driver.EdgePropertyCertificate
+	catalog        driver.EdgePropertyCatalog
+	anchors        map[propertyAnchor]map[sourceindex.PropertyFact]bool
+	buckets        map[string]propertyPosting
 }
 
 func (t *transaction) StageEdgePropertyIndex(ctx context.Context, build driver.EdgePropertyBuild) error {
@@ -113,11 +114,14 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			return err
 		}
 		root.cert = driver.EdgePropertyCertificate{PublicationDigest: build.PublicationDigest, StoreID: next.meta.StoreID, Incarnation: next.meta.Incarnation, Generation: next.meta.Head, OntologyDigest: build.OntologyDigest, DefinitionsDigest: digest, ProviderGenerations: build.ProviderGenerations, Metadata: build.Metadata}
+		if build.MaintainClosure {
+			root.closureThrough = at
+		}
 		root.catalog = build.Catalog
 		root.anchors = map[propertyAnchor]map[sourceindex.PropertyFact]bool{}
 		root.buckets = map[string]propertyPosting{}
 		newSources = build.Sources
-		if sourceindex.HasRelationIndexes(root.catalog) {
+		if sourceindex.HasRelationIndexes(root.catalog) || root.closureThrough != 0 {
 			root.endpoints = map[string]string{}
 			for _, s := range newSources {
 				if token := sourceindex.EndpointKey(s); s.Namespace == "" && token != "" {
@@ -135,24 +139,17 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 		}
 		root = *prior[len(prior)-1]
 		root.at = at
-		contributorsChanged := false
-		if !t.checkWorkflowReceipts && len(t.checkpointWrites) != 0 && len(root.cert.ProviderGenerations) != 0 {
-			root.cert.ProviderGenerations = maps.Clone(root.cert.ProviderGenerations)
-			for namespace, write := range t.checkpointWrites {
-				if _, admitted := root.cert.ProviderGenerations[namespace]; !admitted {
-					continue
-				}
-				if root.cert.ProviderGenerations[namespace] != write.Generation {
-					root.cert.ProviderGenerations[namespace] = write.Generation
-					contributorsChanged = true
-				}
-			}
-			if _, workflowChanged := t.checkpointWrites[driver.SourcePlaneWorkflowNamespaceV1]; workflowChanged && contributorsChanged {
-				next.receiptProgress = nil
+		closureReady := root.closureThrough != 0 && root.closureThrough == at-1
+		for id, r := range t.records {
+			kind := t.store.state.kinds[id]
+			if kind == "edge" || r != nil && r.Kind == "edge" || r == nil && kind == "bead" {
+				closureReady = false
 			}
 		}
+		overlayReady := closureReady
 		for id, r := range t.records {
-			if r == nil && t.store.state.kinds[id] == "bead" && root.endpoints != nil {
+			kind := t.store.state.kinds[id]
+			if r == nil && kind == "bead" && root.endpoints != nil {
 				root.relationStale = true
 			}
 			anchor := propertyAnchor{"", id}
@@ -171,12 +168,22 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			if err != nil {
 				return err
 			}
+			if overlayReady && r.Kind == "bead" {
+				sourceindex.PreserveEndpointOverlay(root.endpoints[id], &s)
+			}
 			if root.endpoints != nil && r.Kind == "bead" && (root.endpoints[id] == "" || root.endpoints[id] != sourceindex.EndpointKey(s)) {
 				root.relationStale = true
+				closureReady = false
 			}
 			newSources = append(newSources, s)
 		}
-		if len(removals) == 0 && len(newSources) == 0 && !contributorsChanged && root.relationStale == prior[len(prior)-1].relationStale {
+		if closureReady {
+			root.closureThrough = at
+		}
+		if len(removals) == 0 && len(newSources) == 0 && root.relationStale == prior[len(prior)-1].relationStale {
+			if closureReady {
+				next.propertyRoots = append(prior[:len(prior):len(prior)], &root)
+			}
 			return nil
 		}
 		root.anchors = maps.Clone(root.anchors)
@@ -323,12 +330,15 @@ func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRel
 		}
 	}
 	if requireRelations {
+		if root.closureThrough != 0 && root.closureThrough >= r.at {
+			c.ClosureThrough = model.Natural64(r.at)
+		}
 		if progress := r.state.receiptProgress; progress != nil && progress.Covers(root.cert) {
 			c.ProviderGenerations = maps.Clone(c.ProviderGenerations)
 			c.ProviderGenerations[progress.Namespace] = progress.Through
 			c.ReceiptProgress = &driver.EdgePropertyReceiptProgress{
 				StoreID: progress.StoreID, Incarnation: progress.Incarnation,
-				PublicationDigest: progress.Publication, Installation: model.Natural64(progress.Installation),
+				PublicationDigest: progress.Publication, Installation: progress.Installation,
 				Namespace: progress.Namespace, Base: progress.Base, Through: progress.Through,
 			}
 		}
@@ -436,33 +446,10 @@ func (s *state) withWorkflowReceipt(before, after driver.Checkpoint) *state {
 	}
 	cert := s.propertyRoots[len(s.propertyRoots)-1].cert
 	progress := sourceindex.AdvanceReceipt(cert, s.receiptProgress, before, after)
-	if cert.Incarnation != s.meta.Incarnation {
-		return s
-	}
-	if progress == nil && driver.WorkflowReceiptOnly(before, after) {
+	if progress == nil || cert.Incarnation != s.meta.Incarnation {
 		return s
 	}
 	next := *s
-	next.propertyRoots = append([]*propertyRoot(nil), s.propertyRoots...)
-	root := *next.propertyRoots[len(next.propertyRoots)-1]
-	if progress != nil {
-		next.receiptProgress = progress
-	} else {
-		base, ok := cert.ProviderGenerations[driver.SourcePlaneWorkflowNamespaceV1]
-		if !ok {
-			return s
-		}
-		expected := base
-		if s.receiptProgress.Covers(cert) {
-			expected = s.receiptProgress.Through
-		}
-		if after.Generation != expected+1 {
-			return s
-		}
-		root.cert.ProviderGenerations = maps.Clone(cert.ProviderGenerations)
-		root.cert.ProviderGenerations[driver.SourcePlaneWorkflowNamespaceV1] = after.Generation
-		next.receiptProgress = nil
-	}
-	next.propertyRoots[len(next.propertyRoots)-1] = &root
+	next.receiptProgress = progress
 	return &next
 }

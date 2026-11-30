@@ -338,75 +338,13 @@ func (d *durableAccess) PutWorkflowItems(ctx context.Context, key string, value 
 	if len(m.ProviderIDs) == 0 {
 		err = d.publishLegacyWorkflow(ctx, m, head)
 	} else {
-		err = d.publishWorkflowItems(ctx, m)
+		err = scopemigration.PublishWorkflowCheckpoint(ctx, d.store.(driver.Store), d.lease, head, m, d.scopeAdmission)
 	}
 	if err != nil {
 		return "", err
 	}
 	n, _ := expect.Uint64()
 	return pluginapi.Natural64(n + 1), nil
-}
-
-func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.CheckpointMutation) error {
-	graph := d.store.(driver.Store)
-	tx, err := graph.Write(ctx, d.lease)
-	if err != nil {
-		return err
-	}
-	defer tx.Close()
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	if m.AllocationMarker == nil || m.AllocationOntology == nil {
-		return driver.ErrCheckpointConflict
-	}
-	marker, source := m.AllocationMarker, m.AllocationOntology
-	keys := driver.ProviderIdentityLocks(m.ProviderIDs, marker.LockKey(), source.LockKey())
-	locks := make(driver.LockSet, len(keys))
-	expected := map[string]*driver.RecordRevisionExpectation{marker.ID: marker, source.ID: source}
-	for i, key := range keys {
-		mode := driver.LockUpdate
-		if key.Kind == driver.LockRecord && key.Ref != nil && expected[key.Ref.ID] != nil {
-			mode = driver.LockShare
-		}
-		locks[i] = driver.LockRequest{Key: key, Mode: mode}
-	}
-	states, err := tx.Lock(ctx, locks)
-	if err != nil {
-		return err
-	}
-	if len(states) != len(locks) {
-		return driver.ErrCheckpointConflict
-	}
-	for i, lock := range locks {
-		if lock.Mode == driver.LockShare {
-			if err := expected[lock.Key.Ref.ID].Check(states[i]); err != nil {
-				return err
-			}
-		}
-	}
-	head, err := tx.Head(ctx)
-	if err != nil {
-		return err
-	}
-	if tx.Snapshot().Incarnation != m.Incarnation {
-		return driver.ErrCheckpointConflict
-	}
-	stage, ok := tx.(driver.CheckpointWriteTx)
-	if !ok {
-		return driver.ErrUnsupported
-	}
-	if err := m.Stage(ctx, stage); err != nil {
-		return err
-	}
-	header := driver.ChangesetHeader{Incarnation: m.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"}, LockKeys: keys}
-	a, err := driver.StageProviderIdentities(ctx, tx, m, head)
-	if err != nil {
-		return err
-	}
-	// The user-scoped receipt lives in the checkpoint. Retain only the issuing
-	// provider in graph history, including when its private receipt expires.
-	header.ProviderAllocation = a
-	_, err = tx.Commit(ctx, header)
-	return err
 }
 
 // A checkpoint-only adapter can establish absence at a joint namespace and

@@ -3,9 +3,11 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"errors"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // ProtectedCoverageBuilder obtains complete source evidence from the host's
@@ -15,6 +17,69 @@ type ProtectedCoverageBuilder func(context.Context, ProtectedApplyRequest) (*sco
 
 func WithProtectedCoverage(build ProtectedCoverageBuilder) Option {
 	return func(c *config) { c.coverage = build }
+}
+
+// CoverageRefreshBuilder projects the final ordinary and provider images for
+// a joined publication. A nil publication leaves the installed epoch in place.
+type CoverageRefreshBuilder func(context.Context, driver.CoreSnapshotExpectation, []driver.Record, *driver.CheckpointMutation) (*scopecoverage.Publication, error)
+
+func WithCoverageRefresh(build CoverageRefreshBuilder) Option {
+	return func(c *config) { c.coverageRefresh = build }
+}
+
+func (w *Writer) prepareCoverageRefresh(ctx context.Context, p *prepared, writes map[string]*pending, mutation *driver.CheckpointMutation) (*scopecoverage.Publication, model.Revision, error) {
+	if w.cfg.coverageRefresh == nil {
+		return nil, "", nil
+	}
+	if mutation.Key != driver.SourcePlaneWorkflowNamespaceV1 {
+		mutation = nil
+	}
+	needed := mutation != nil
+	for _, row := range writes {
+		needed = needed || row.kind == "edge"
+	}
+	if !needed {
+		return nil, "", nil
+	}
+	view := p.snapshot.Snapshot()
+	if view.At == nil {
+		return nil, "", driver.ErrUnsupported
+	}
+	n, err := view.At.Uint64()
+	if err != nil || n == ^uint64(0) {
+		return nil, "", driver.ErrUnsupported
+	}
+	meta, err := w.store.Meta(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	base := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: view.Incarnation, Head: *view.At}
+	if err := base.Check(meta); err != nil {
+		return nil, "", errStale
+	}
+	var changes []driver.Record
+	stamp := w.cfg.now().UTC()
+	for _, row := range writes {
+		if row.kind != "bead" && row.kind != "edge" {
+			continue
+		}
+		change := driver.Record{Kind: row.kind, Ref: row.ref}
+		if !row.deleted {
+			if row.doc.Name != "" {
+				row.doc.Revision, row.doc.UpdatedAt = model.Natural64(n+1), &stamp
+			}
+			change.Body, err = row.body()
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		changes = append(changes, change)
+	}
+	refresh, err := w.cfg.coverageRefresh(ctx, base, changes, mutation)
+	if errors.Is(err, driver.ErrCheckpointConflict) {
+		err = errStale
+	}
+	return refresh, base.Head, err
 }
 
 func (w *Writer) protectedCoverage(ctx context.Context, req ProtectedApplyRequest) (*scopecoverage.Publication, error) {

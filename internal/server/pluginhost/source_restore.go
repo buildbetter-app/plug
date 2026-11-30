@@ -13,6 +13,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 const (
@@ -29,7 +30,7 @@ func NewSourceRuntimeState(ctx context.Context, store driver.WorkflowCheckpointS
 
 // NewSourceRuntimeStateWithVerification also verifies the logical bytes from
 // the same checkpoint observation used to bind the provider.
-func NewSourceRuntimeStateWithVerification(ctx context.Context, store driver.WorkflowCheckpointStore, lease driver.ActiveLease, binding driver.SourcePlaneProviderCommitV1, verify func([]byte) error) (pluginapi.DurableState, error) {
+func NewSourceRuntimeStateWithVerification(ctx context.Context, store driver.WorkflowCheckpointStore, lease driver.ActiveLease, binding driver.SourcePlaneProviderCommitV1, verify func([]byte) error, admission ...func(context.Context) (*workflow.ScopeSourceAdmission, error)) (pluginapi.DurableState, error) {
 	if store == nil || lease == nil {
 		return nil, driver.ErrUnsupported
 	}
@@ -44,6 +45,9 @@ func NewSourceRuntimeStateWithVerification(ctx context.Context, store driver.Wor
 	}
 	d := newDurableAccess(store, lease, "workflow", "default")
 	d.source = &binding
+	if len(admission) != 0 {
+		d.scopeAdmission = admission[0]
+	}
 	_, namespace, _, err := d.loadSource(ctx)
 	if err != nil {
 		return nil, err

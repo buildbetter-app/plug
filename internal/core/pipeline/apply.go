@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -641,6 +642,20 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		}
 	}
 	move, _ := ctx.Value(checkpointMutationKey{}).(driver.CheckpointMutation)
+	mutation := &move
+	if p.source != nil && p.source.Mutation != nil {
+		mutation = p.source.Mutation
+	}
+	refresh, refreshBase, err := w.prepareCoverageRefresh(ctx, p, writes, mutation)
+	if err != nil {
+		return model.Commit{}, err
+	}
+	if refresh != nil {
+		allocatorKeys = append(allocatorKeys, refresh.Locks()...)
+		sentinels = append(sentinels, driver.SentinelOntology, driver.SentinelGraphBlocking)
+		slices.Sort(sentinels)
+		sentinels = slices.Compact(sentinels)
+	}
 	for _, marker := range []*driver.RecordRevisionExpectation{move.AllocationMarker, move.AllocationOntology} {
 		if marker == nil {
 			continue
@@ -726,6 +741,9 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	head, err := tx.Head(ctx)
 	if err != nil {
 		return model.Commit{}, err
+	}
+	if refresh != nil && head != refreshBase {
+		return model.Commit{}, errStale
 	}
 	providerAllocation, err := driver.StageProviderIdentities(ctx, tx, move, head)
 	if err != nil {
@@ -841,7 +859,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	// semantics. claimNext's terminal null is different: the contract gives
 	// it a durable H+1 receipt, with no graph changes, so it continues through
 	// the ordinary changeset commit path below.
-	if len(writes) == 0 && len(p.allocations) == 0 && providerAllocation == nil && meta.Method != "bead.claimNext" {
+	if len(writes) == 0 && len(p.allocations) == 0 && providerAllocation == nil && refresh == nil && meta.Method != "bead.claimNext" {
 		noop, ok := tx.(driver.NoopCommitter)
 		if !ok {
 			return model.Commit{}, driver.ErrUnsupported
@@ -865,7 +883,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	}
 	revision := model.Natural64(n + 1)
 	for _, pending := range writes {
-		if !pending.deleted && pending.doc.Name != "" {
+		if refresh == nil && !pending.deleted && pending.doc.Name != "" {
 			stamp := w.cfg.now().UTC()
 			pending.doc.Revision, pending.doc.UpdatedAt = revision, &stamp
 		}
@@ -900,6 +918,11 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	}
 	if p.hierarchyDelta != nil && (len(p.hierarchyDelta.remove) != 0 || len(p.hierarchyDelta.add) != 0) {
 		if err := tx.PutDerived(ctx, driver.DerivedAncestorClosure, p.hierarchyDelta.remove, p.hierarchyDelta.add); err != nil {
+			return model.Commit{}, err
+		}
+	}
+	if refresh != nil {
+		if err := refresh.Stage(ctx, tx); err != nil {
 			return model.Commit{}, err
 		}
 	}

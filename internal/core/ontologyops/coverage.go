@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 
-	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
@@ -209,45 +207,8 @@ func projectedRecords(ctx context.Context, r driver.Reader, changes []pipeline.P
 	return records, nil
 }
 
-// CheckpointSources exhaustively classifies the pinned inventory. The exact
-// generations of every key fence the graph commit. Only graph contributors
-// pin subsequent reads; metadata advances require a recognized owner codec.
 func CheckpointSources(ctx context.Context, inventory driver.CheckpointInventory, provider driver.CheckpointExpectation) (driver.CheckpointSources, error) {
-	var zero driver.CheckpointSources
-	if inventory == nil || provider.Key != driver.SourcePlaneWorkflowNamespaceV1 || provider.StoreID == "" || provider.Incarnation != inventory.Snapshot().Incarnation {
-		return zero, driver.ErrUnsupported
-	}
-	keys, err := inventory.CheckpointKeys()
-	if err != nil {
-		return zero, err
-	}
-	metadata := checkpointmeta.CoreOwners()
-	s := driver.CheckpointSources{Contributors: map[string]uint64{provider.Key: 0}, Metadata: &metadata}
-	for _, key := range keys {
-		if err := ctx.Err(); err != nil {
-			return zero, err
-		}
-		cp, err := inventory.SourcePlaneCheckpoint(key)
-		if err != nil {
-			return zero, err
-		}
-		if cp.Generation == 0 {
-			return zero, driver.ErrCheckpointConflict
-		}
-		if key == provider.Key {
-			s.Contributors[key] = cp.Generation
-			continue
-		}
-		owner, ok := metadata.Owner(key)
-		if !ok || owner.Validate(key, cp.Payload) != nil {
-			return zero, fmt.Errorf("%w: unauthenticated checkpoint namespace or payload", driver.ErrUnsupported)
-		}
-		metadata.Observed[key] = cp.Generation
-	}
-	if s.Contributors[provider.Key] != provider.Expected {
-		return zero, driver.ErrCheckpointConflict
-	}
-	return s, nil
+	return scopecoverage.CheckpointSources(ctx, inventory, provider)
 }
 func CheckpointGenerations(ctx context.Context, inventory driver.CheckpointInventory, provider driver.CheckpointExpectation) (map[string]uint64, error) {
 	s, err := CheckpointSources(ctx, inventory, provider)

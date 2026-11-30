@@ -6,13 +6,13 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
-// Direct active links retain their checkpoint-only history semantics. The
-// existing detached preparation and head-guarded save fence validation against
-// both planes without introducing an ordinary changeset or receipt.
+// Direct active links preserve the pinned validation and join any required
+// scope refresh to the checkpoint publication.
 func (s *Service) linkWorkflowChecked(ctx context.Context, by model.PrincipalRef, req LinkRequest, request workflowplugin.LinkRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if err := s.admit(ctx, by); err != nil {
 		return port.WriteOutcome{}, err
@@ -70,11 +70,7 @@ func (s *Service) linkWorkflowChecked(ctx context.Context, by model.PrincipalRef
 		if err != nil {
 			return port.WriteOutcome{}, mapped(err)
 		}
-		store, ok := s.store.(driver.HeadGuardedCheckpointStore)
-		if !ok {
-			return port.WriteOutcome{}, mapped(driver.ErrUnsupported)
-		}
-		if _, err := store.SaveCheckpointAtHead(ctx, s.lease, mutation.Key, mutation.Expected, mutation.Payload, head); err != nil {
+		if err := scopemigration.PublishWorkflowCheckpoint(ctx, s.store, s.lease, head, mutation, s.ScopeSourceAdmission); err != nil {
 			return port.WriteOutcome{}, mapped(err)
 		}
 	}

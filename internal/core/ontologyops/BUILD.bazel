@@ -9,7 +9,6 @@ go_library(
         "//spec/s1-b09-b12/compaction:__pkg__",
     ],
     deps = [
-        "//internal/core/checkpointmeta",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/ontologymigration",

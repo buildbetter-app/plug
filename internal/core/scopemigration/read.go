@@ -372,6 +372,10 @@ func ReadPinnedOverlayCatalog(ctx context.Context, store driver.Store, reader dr
 	if err != nil {
 		return OverlayCatalog{}, err
 	}
+	return readPinnedOverlayCatalog(ctx, reader, snapshot, provider, replay)
+}
+
+func readPinnedOverlayCatalog(ctx context.Context, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory, replay *Replay) (OverlayCatalog, error) {
 	v := reader.Snapshot()
 	head := driver.CoreSnapshotExpectation{StoreID: driver.StoreID(replay.seal.Pins.StoreID), Incarnation: v.Incarnation, Head: *v.At}
 	if err := provider.VerifySnapshot(reader, head); err != nil {

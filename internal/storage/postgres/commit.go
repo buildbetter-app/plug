@@ -410,7 +410,7 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		_ = t.finish()
 		return zero, err
 	}
-	if err = sourceindex.Postgres.PublishProperties(ctx, t.sql, t.meta, mustRevision(revision), &t.propertyStage, t.records, t.identities, t.sourceOverlay.Declarations, t.checkpointWrites, t.checkWorkflowReceipts); err != nil {
+	if err = sourceindex.Postgres.PublishProperties(ctx, t.sql, t.meta, mustRevision(revision), &t.propertyStage, t.records, t.identities, t.sourceOverlay.Declarations, t.checkpointWrites); err != nil {
 		_ = t.finish()
 		return zero, err
 	}
