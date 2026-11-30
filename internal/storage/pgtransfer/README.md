@@ -231,6 +231,7 @@ the schema its earlier step created. Anything failing after COMMIT returns
 | `allocator_states` | `allocator_states` | copied; allocator journals and parent counters are rows of this table |
 | `hierarchy_*`, `graph_link_*` | same names | typed source images, coverage and link rows; revisions become `numeric(20,0)`, keys become `bytea` |
 | `edge_property_epochs`, `_endpoints`, `_facts` | same names | copied; facts have no key, so they are a multiset |
+| `scope_ready_epochs`, `scope_ready_scopes`, `scope_ready_live_order` | same names | the ordered Ready projection of certified scopes, one set per edge-property epoch, copied exactly (revisions become `numeric(20,0)`, keys and order keys `bytea`, the lease deadline stays text). The stock writer builds and advances these rows incrementally, so they cannot be rebuilt here. They follow the epochs and, within them, the epoch row, then the scope header, then the order rows. An older store, one never opened by a build that has them, lacks the tables; that is an empty plane, not a refusal. A row whose epoch or scope is missing is refused as inconsistent before any target write |
 | `active_lease` | `lease` | only the epoch is carried. The lease is left released |
 
 Intentional exclusions, listed in every receipt: `objects.query_order` and
@@ -328,6 +329,17 @@ upper-case letters; anything else the peer sends in that field is dropped. The C
 and never echoes an unknown command or argument.
 
 ## Tests
+
+`scopeready_test.go` covers the ready projection. Without a server: that every table the
+stock SQLite schema creates is mapped, that the three ready tables are owned target
+tables whose planes follow their parents, that a store with the projection is read
+exactly, that a store without the tables or with them empty has empty planes (schema 3
+and schema 4 alike), and that an orphaned row, an extra column or a lost column is refused
+before any target write. Against PostgreSQL: that every table the stock schema provisions
+is owned and has a plane, so a table added later cannot be refused as unexpected or left
+behind; that the projection transfers byte for byte, with its foreign keys holding, and
+that drift in any of its planes is a parity mismatch on that plane; and that an older store
+transfers cleanly to a target that holds none of its rows.
 
 `streamblobs_test.go` covers chunked and very large blobs. Without a server: the
 chunk audit (a missing, short, extra, reordered or changed chunk, a size that does

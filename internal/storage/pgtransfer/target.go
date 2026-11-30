@@ -62,6 +62,7 @@ var targetDataTables = []string{
 	"allocator_states", "hierarchy_index_coverage", "hierarchy_source_current", "hierarchy_source_history",
 	"graph_link_index_coverage", "graph_link_source_current", "graph_link_current", "graph_link_source_history",
 	"graph_link_history", "edge_property_epochs", "edge_property_endpoints", "edge_property_facts",
+	"scope_ready_epochs", "scope_ready_scopes", "scope_ready_live_order",
 	// Native restore keeps large values in chunks. The ordinary blobs plane never
 	// writes them, so a populated target is as occupied as one with blobs.
 	"stream_blobs", "blob_chunks",

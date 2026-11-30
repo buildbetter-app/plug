@@ -71,6 +71,12 @@ var sqliteTables = map[string][]string{
 	"edge_property_epochs":      {"incarnation", "generation", "through_revision", "relation_through", "ontology_digest", "definitions_digest", "publication_digest", "catalog", "providers"},
 	"edge_property_endpoints":   {"incarnation", "generation", "anchor_key", "admission"},
 	"edge_property_facts":       {"incarnation", "generation", "namespace", "anchor_key", "start_revision", "end_revision", "bucket_hash", "bucket", "source_id", "target_id"},
+	// The ordered Ready projection of certified scopes. Each table belongs to one
+	// edge-property epoch and is written and advanced by the stock writer, so it
+	// cannot be rebuilt here and is copied exactly. An older store lacks them.
+	"scope_ready_epochs":     {"incarnation", "generation", "source_id", "closure_through", "rank_through"},
+	"scope_ready_scopes":     {"incarnation", "generation", "scope_key", "member_count", "max_depth"},
+	"scope_ready_live_order": {"incarnation", "generation", "scope_key", "order_key", "member_id", "member_type", "default_excluded", "dynamic", "lease_until"},
 }
 
 // streamedColumns replaces and extends sqliteTables on a schema 4 store. A
@@ -183,6 +189,19 @@ func planes() []plane {
 		{"start_revision", kNum, false}, {"end_revision", kNum, true}, {"bucket_hash", kBytes, false}, {"bucket", kBytes, false},
 		{"source_id", kBytes, false}, {"target_id", kBytes, false},
 	}
+	readyEpochCols := []colSpec{
+		{"incarnation", kText, false}, {"generation", kNum, false}, {"source_id", kText, false},
+		{"closure_through", kNum, false}, {"rank_through", kNum, false},
+	}
+	readyScopeCols := []colSpec{
+		{"incarnation", kText, false}, {"generation", kNum, false}, {"scope_key", kBytes, false},
+		{"member_count", kNum, false}, {"max_depth", kNum, false},
+	}
+	readyOrderCols := []colSpec{
+		{"incarnation", kText, false}, {"generation", kNum, false}, {"scope_key", kBytes, false},
+		{"order_key", kBytes, true}, {"member_id", kBytes, false}, {"member_type", kBytes, false},
+		{"default_excluded", kNum, false}, {"dynamic", kNum, false}, {"lease_until", kText, true},
+	}
 	return []plane{
 		{name: "meta", dst: "meta", scalar: true, cols: metaCols, srcTables: []string{"meta"},
 			srcSQL:  `SELECT store_id, incarnation, head, history_floor FROM meta WHERE singleton=1`,
@@ -231,6 +250,11 @@ func planes() []plane {
 		typedPlane("edge_property_epochs", epochCols),
 		typedPlane("edge_property_endpoints", endpointCols),
 		typedPlane("edge_property_facts", factCols),
+		// Parents first: an epoch, then its ready header, then the live order rows
+		// that reference the scope.
+		typedPlane("scope_ready_epochs", readyEpochCols),
+		typedPlane("scope_ready_scopes", readyScopeCols),
+		typedPlane("scope_ready_live_order", readyOrderCols),
 	}
 }
 

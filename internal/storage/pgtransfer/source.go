@@ -438,6 +438,30 @@ func (s *source) checkIntegrity(ctx context.Context) error {
 			return inconsistent("%d rows hold %s", n, c.what)
 		}
 	}
+	// The ready projection hangs off its edge-property epoch and its scope: the
+	// target enforces that with foreign keys, and SQLite does not unless a driver
+	// turns them on. Refuse an orphan here, before any target write, as a source
+	// fault rather than a constraint failure in the middle of the import.
+	for _, c := range []struct{ child, parent, what, on string }{
+		{"scope_ready_epochs", "edge_property_epochs", "a ready epoch without its edge-property epoch", "p.incarnation=c.incarnation AND p.generation=c.generation"},
+		{"scope_ready_scopes", "edge_property_epochs", "a ready scope without its edge-property epoch", "p.incarnation=c.incarnation AND p.generation=c.generation"},
+		{"scope_ready_live_order", "scope_ready_scopes", "a ready order row without its scope", "p.incarnation=c.incarnation AND p.generation=c.generation AND p.scope_key=c.scope_key"},
+	} {
+		if _, ok := s.tables[c.child]; !ok {
+			continue
+		}
+		query := `SELECT COUNT(*) FROM ` + qi(c.child) + ` AS c`
+		if _, ok := s.tables[c.parent]; ok {
+			query += ` WHERE NOT EXISTS (SELECT 1 FROM ` + qi(c.parent) + ` AS p WHERE ` + c.on + `)`
+		}
+		n, err := s.count(ctx, query)
+		if err != nil {
+			return fmt.Errorf("pgtransfer: integrity check failed: %w", err)
+		}
+		if n != 0 {
+			return inconsistent("%d rows hold %s", n, c.what)
+		}
+	}
 	for _, table := range []string{"versions", "key_history", "blobs", "changesets", "replays"} {
 		var newest sql.NullString
 		if err := s.tx.QueryRowContext(ctx, `SELECT MAX(rev) FROM `+qi(table)).Scan(&newest); err != nil {

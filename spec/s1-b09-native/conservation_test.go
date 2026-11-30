@@ -874,6 +874,8 @@ var b09SQLPrimary = map[string][]string{
 	"hierarchy_index_coverage": {"incarnation", "branch"}, "hierarchy_source_current": {"incarnation", "branch", "child_key"}, "hierarchy_source_history": {"incarnation", "branch", "child_key", "start_revision"}, "graph_link_index_coverage": {"incarnation", "branch"}, "graph_link_source_current": {"incarnation", "branch", "source_key"}, "graph_link_current": {"incarnation", "branch", "source_key", "link_kind", "target_key"}, "graph_link_source_history": {"incarnation", "branch", "source_key", "start_revision"}, "graph_link_history": {"incarnation", "branch", "source_key", "start_revision", "link_kind", "target_key"},
 	"edge_property_epochs": {"incarnation", "generation"}, "edge_property_endpoints": {"incarnation", "generation", "anchor_key"},
 	"edge_property_facts": nil,
+	"scope_ready_epochs":  {"incarnation", "generation"}, "scope_ready_scopes": {"incarnation", "generation", "scope_key"},
+	"scope_ready_live_order": {"incarnation", "generation", "scope_key", "member_id"},
 }
 
 func b09SQLRows(t *testing.T, engine, name string, table b09SQLTable) map[string]string {

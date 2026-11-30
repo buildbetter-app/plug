@@ -2698,6 +2698,7 @@ internal/storage/pgtransfer/leasekeeper.go
 internal/storage/pgtransfer/pgtransfer_test.go
 internal/storage/pgtransfer/planes.go
 internal/storage/pgtransfer/receipt.go
+internal/storage/pgtransfer/scopeready_test.go
 internal/storage/pgtransfer/source.go
 internal/storage/pgtransfer/streamblobs.go
 internal/storage/pgtransfer/streamblobs_test.go
