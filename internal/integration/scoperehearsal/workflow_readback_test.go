@@ -544,6 +544,187 @@ func TestMarkedWorkflowMovesRequireSeparateWriterAuthority(t *testing.T) {
 	}
 }
 
+func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing.T) {
+	for _, method := range []string{"bead.comment", "bead.close"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := t.Context()
+			const current, former = "Current", "Former"
+			const message = "Native provider scope test"
+			owner := model.PrincipalRef{Kind: "agent", ID: "agent:item-owner", Sponsor: &model.PrincipalRef{Kind: "user", ID: "user:item-sponsor"}}
+			ref := func(id string) model.Ref { return model.RefByID(id, "0") }
+			receiptKey, freshKey := strings.Repeat("2", 32), strings.Repeat("3", 32)
+			var retained, fresh model.Ref
+			path, proof, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+				p := openWorkflowProvider(t, store, lease)
+				run, err := p.Invoke(ctx, owner, workflow.InvokeRequest{
+					Project: current, Mode: "ephemeral", Template: "native-scope",
+					Checklist: []workflow.ChecklistItem{
+						{Label: "receipt", Title: "Retained operation", Type: "issue"},
+						{Label: "fresh", Title: "Fresh operation", Type: "issue"},
+						{Label: "open", Title: "Keep the run active", Type: "issue"},
+					},
+				}, model.WriteMeta{Method: invokeMethod, Project: current, IdempotencyKey: strings.Repeat("1", 32)})
+				if err != nil || len(run.Items) != 3 {
+					t.Fatalf("seed native run: %+v %v", run, err)
+				}
+				retained, fresh = ref(run.Items[0].ID), ref(run.Items[1].ID)
+				// Seal the receipt and its item in the same migration as the
+				// membership. Replay will then exercise the certified generation.
+				meta := model.WriteMeta{Method: method, Project: current, IdempotencyKey: receiptKey}
+				if method == "bead.comment" {
+					_, err = p.Comment(ctx, owner, retained, message, meta)
+				} else {
+					_, err = p.Close(ctx, owner, retained, message, meta)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(run.Items), 0
+			}, func(source *ontology.Source) {
+				w := source.Base.Workflows["issue"]
+				w.Transitions = []ontology.Rule{{From: []string{w.Initial}, To: w.Slots[ontology.Close]}}
+				source.Base.Workflows["issue"] = w
+			})
+
+			store := openSQLite(t, path)
+			defer store.Close()
+			lease, err := store.Lease(ctx, "native-item-authority", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			checkpoints, err := driver.RequireWorkflowCheckpointStore(store, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider, err := workflow.New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pins := proof.Commitment.Pins
+			provider.WithIdentity(workflow.Alias, "default", pins.Incarnation)
+			ns := authz.Namespace{StoreID: pins.StoreID, Incarnation: pins.Incarnation, InstallationID: "fixed", Authority: ref("authority")}
+			currentProject := authzfixed.Project{Ref: ref("legacy-current-registry"), Name: current, InstallationID: ns.InstallationID, Active: true}
+			formerProject := authzfixed.Project{Ref: ref("legacy-former-registry"), Name: former, InstallationID: ns.InstallationID, Active: true}
+			grant := func(p authzfixed.Project) authz.Grant {
+				return authz.Grant{Subject: authz.SubjectRef{Kind: "user", ID: owner.Sponsor.ID}, Scope: authz.Scope{Kind: authz.ProjectScope, Ref: p.Ref}, Role: "involved"}
+			}
+			facts := authzfixed.Facts{Namespace: ns, Projects: []authzfixed.Project{currentProject, formerProject}, Grants: []authz.Grant{grant(currentProject), grant(formerProject)}}
+			authority, err := authzrpc.NewMutableFacts(facts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+			app, err := authzrpc.New(ctx, authzrpc.Config{
+				Store: store, Lease: lease, Provider: keys, Facts: authority, Namespace: ns,
+				DefaultProject: current, Ontology: identityOntology(t, store), Workflow: provider,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, err := keys.Issue(owner, time.Now().Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := func(project string, target model.Ref, token string) (client.Result, error) {
+				t.Helper()
+				c, err := client.New(authenticatedFixtureRPC{handler: app.Handler, token: key.Token}, project, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				params := map[string]any{"id": model.NodeRefByID(target.ID)}
+				if method == "bead.comment" {
+					params["body"] = message
+				} else {
+					params["reason"] = message
+				}
+				return c.Call(ctx, method, params, token)
+			}
+			snapshot := func() (driver.Checkpoint, model.Revision) {
+				t.Helper()
+				cp, err := checkpoints.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				meta, err := store.Meta(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return cp, meta.Head
+			}
+			unchanged := func(cp driver.Checkpoint, head model.Revision) {
+				t.Helper()
+				after, revision := snapshot()
+				if after.Generation != cp.Generation || !bytes.Equal(after.Payload, cp.Payload) || revision != head {
+					t.Fatalf("write changed checkpoint %d to %d or graph head %s to %s", cp.Generation, after.Generation, head, revision)
+				}
+			}
+			deny := func(project string, target model.Ref, token string) {
+				t.Helper()
+				cp, head := snapshot()
+				reply, err := call(project, target, token)
+				var refusal *wire.Error
+				if !errors.As(err, &refusal) || (refusal.Data.Code != "forbidden" && refusal.Data.Code != "not_found") || len(reply.JSON) != 0 || reply.Replayed {
+					t.Fatalf("expected authorization refusal for %s: %+v %v", project, reply, err)
+				}
+				unchanged(cp, head)
+			}
+			// The agent has Modify in both projects, but only Current owns this
+			// provider item. A grant for Former cannot authorize the same item.
+			deny(former, fresh, freshKey)
+			facts.Grants = []authz.Grant{grant(formerProject)}
+			if err := authority.Replace(facts); err != nil {
+				t.Fatal(err)
+			}
+			deny(current, fresh, freshKey)
+			deny(current, retained, receiptKey)
+			facts.Grants = []authz.Grant{grant(currentProject)}
+			if err := authority.Replace(facts); err != nil {
+				t.Fatal(err)
+			}
+			before, head := snapshot()
+			replayed, err := call(current, retained, receiptKey)
+			if err != nil || !replayed.Replayed || len(replayed.JSON) == 0 || bytes.Contains(replayed.JSON, []byte(retained.ID)) {
+				t.Fatalf("Modify-only retained receipt: %+v %v", replayed, err)
+			}
+			unchanged(before, head)
+			reply, err := call(current, fresh, freshKey)
+			if err != nil || reply.Replayed || len(reply.JSON) == 0 || bytes.Contains(reply.JSON, []byte(fresh.ID)) {
+				t.Fatalf("Modify-only fresh operation: %+v %v", reply, err)
+			}
+			after, _ := snapshot()
+			if after.Generation != before.Generation+1 {
+				t.Fatalf("expected one checkpoint publication, generation %d -> %d", before.Generation, after.Generation)
+			}
+			var image struct {
+				Values map[string]struct {
+					Value struct {
+						Items map[string]struct {
+							ID, Project, Status string
+							Comments            []workflow.CommentView
+						}
+					}
+				}
+			}
+			if err := json.Unmarshal(after.Payload, &image); err != nil {
+				t.Fatal(err)
+			}
+			saved := image.Values["workflow/state"].Value.Items[fresh.ID]
+			if saved.ID != fresh.ID || saved.Project != current {
+				t.Fatalf("wrong published item: %+v", saved)
+			}
+			if method == "bead.comment" && (len(saved.Comments) != 1 || saved.Comments[0].Body != message || !reflect.DeepEqual(saved.Comments[0].Principal, owner)) ||
+				method == "bead.close" && saved.Status != "closed" {
+				t.Fatalf("missing native mutation: %+v", saved)
+			}
+		})
+	}
+}
+
 type stockWorkflowCheck struct {
 	stage    port.AuthorizationStage
 	proposal port.ProposedChange
