@@ -135,6 +135,22 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 		}
 		root = *prior[len(prior)-1]
 		root.at = at
+		contributorsChanged := false
+		if len(t.checkpointWrites) != 0 && len(root.cert.ProviderGenerations) != 0 {
+			root.cert.ProviderGenerations = maps.Clone(root.cert.ProviderGenerations)
+			for namespace, write := range t.checkpointWrites {
+				if _, admitted := root.cert.ProviderGenerations[namespace]; !admitted {
+					continue
+				}
+				if root.cert.ProviderGenerations[namespace] != write.Generation {
+					root.cert.ProviderGenerations[namespace] = write.Generation
+					contributorsChanged = true
+				}
+			}
+			if _, workflowChanged := t.checkpointWrites[driver.SourcePlaneWorkflowNamespaceV1]; workflowChanged && contributorsChanged {
+				next.receiptProgress = nil
+			}
+		}
 		for id, r := range t.records {
 			if r == nil && t.store.state.kinds[id] == "bead" && root.endpoints != nil {
 				root.relationStale = true
@@ -160,7 +176,7 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			}
 			newSources = append(newSources, s)
 		}
-		if len(removals) == 0 && len(newSources) == 0 && root.relationStale == prior[len(prior)-1].relationStale {
+		if len(removals) == 0 && len(newSources) == 0 && !contributorsChanged && root.relationStale == prior[len(prior)-1].relationStale {
 			return nil
 		}
 		root.anchors = maps.Clone(root.anchors)

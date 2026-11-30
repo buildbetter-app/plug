@@ -346,6 +346,19 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 		// even when the ontology and indexed graph declarations are unchanged.
 		// Keep every provider contributor at the generation staged by this
 		// transaction so a cold CompileStoredOntology sees the same inventory.
+		contributorsChanged := false
+		if len(writes) != 0 && len(e.Sources.Contributors) != 0 {
+			e.Sources.Contributors = maps.Clone(e.Sources.Contributors)
+			for namespace, write := range writes {
+				if _, admitted := e.Sources.Contributors[namespace]; !admitted {
+					continue
+				}
+				if e.Sources.Contributors[namespace] != write.Generation {
+					e.Sources.Contributors[namespace] = write.Generation
+					contributorsChanged = true
+				}
+			}
+		}
 		relationReady := e.RelationThrough == head
 		for id, r := range records {
 			if r == nil && identities[id].Kind == "bead" && HasRelationIndexes(e.Catalog) {
@@ -384,8 +397,28 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			e.RelationThrough = at
 		}
 		relEnd := b.add(d.revision(e.RelationThrough))
+		providerArg := ""
+		if contributorsChanged {
+			var wire any = e.Sources.Contributors
+			if e.Sources.Metadata != nil {
+				progress := e.receiptProgress
+				if progress != nil && !progress.Covers(e.certificate(meta, at)) {
+					progress = nil
+				}
+				wire = []propertyProviderState{{CheckpointSources: e.Sources, ReceiptProgress: progress}}
+			}
+			providers, marshalErr := json.Marshal(wire)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			providerArg = b.add(providers)
+		}
 		where := "incarnation=" + b.add(meta.Incarnation) + " AND generation=" + b.add(d.revision(e.Generation))
-		if _, err = tx.ExecContext(ctx, "UPDATE "+d.table("edge_property_epochs")+" SET through_revision="+end+",relation_through="+relEnd+" WHERE "+where, b.args...); err != nil {
+		query := "UPDATE " + d.table("edge_property_epochs") + " SET through_revision=" + end + ",relation_through=" + relEnd
+		if contributorsChanged {
+			query += ",providers=" + providerArg
+		}
+		if _, err = tx.ExecContext(ctx, query+" WHERE "+where, b.args...); err != nil {
 			return err
 		}
 	} else {
