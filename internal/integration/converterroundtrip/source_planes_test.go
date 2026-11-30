@@ -117,6 +117,19 @@ func jointSourceArchive(t *testing.T, includeDependencies bool) []byte {
 			delete(rows, "edge")
 			counts[dumpformat.DurableDependencyTable] = 0
 			counts[dumpformat.EphemeralDependencyTable] = 0
+			// An archive with no dependency rows must omit the edge kind
+			// entirely. A zero-count kind registry entry is rejected by the
+			// wire validator, and leaving its member checksum behind would
+			// make the archive claim a file that is not present.
+			delete(members, "records/edge.ndjson")
+			delete(m.Files, "records/edge.ndjson")
+			kinds := m.Kinds[:0]
+			for _, kind := range m.Kinds {
+				if kind.Name != "edge" {
+					kinds = append(kinds, kind)
+				}
+			}
+			m.Kinds = kinds
 		}
 		for i, kind := range m.Kinds {
 			sort.Slice(rows[kind.Name], func(i, j int) bool {
