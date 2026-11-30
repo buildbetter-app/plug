@@ -60,6 +60,13 @@ func failure(code model.ErrorCode, hint string) error {
 	return &model.Error{Data: model.ErrorData{Code: code, Hint: hint, Retryable: code == "busy"}}
 }
 
+// authzUnavailable is the refusal of a host that cannot currently prove read
+// authority. It is retryable: the caller may try again once the host can. It
+// carries the hint and no details, so it discloses nothing about any resource.
+func authzUnavailable(hint string) error {
+	return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: hint, Retryable: true}}
+}
+
 func mapped(err error) error {
 	if err == nil {
 		return nil
@@ -464,7 +471,7 @@ func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id st
 		return coreevents.ViewBinding{}, err
 	}
 	if s.cfg.RequireWatchReadPolicyGeneration {
-		return coreevents.ViewBinding{}, failure("authz_unavailable", "read policy generation is unavailable")
+		return coreevents.ViewBinding{}, authzUnavailable("read policy generation is unavailable")
 	}
 	if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) {
 		return coreevents.ViewBinding{}, failure("invalid_params", "viewId is required")
