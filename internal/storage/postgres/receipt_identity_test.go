@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -72,6 +73,38 @@ func TestReadReceiptHeadKeepsOnlyAttributionAndSurvivesNUL(t *testing.T) {
 	} {
 		if _, err = readReceiptHead(strings.NewReader(bad)); err == nil {
 			t.Fatalf("%s was accepted", name)
+		}
+	}
+
+	// The receipt is one JSON value: only whitespace may follow its root object, as
+	// with the json cast this reader replaced. Anything else, a second value, a
+	// scalar, stray text or a stray closing brace, is an error, and nothing else
+	// about the read changes. The check holds however the bytes are chunked.
+	whole := `{"RequestHash":"h","ResponsePending":false,"Changeset":{"kind":"restore"},"Commit":{"revision":"8"}}`
+	for _, ok := range []string{whole, whole + "\n", whole + " \t\r\n ", "\n " + whole + "\n"} {
+		for _, source := range []io.Reader{strings.NewReader(ok), iotest.OneByteReader(strings.NewReader(ok))} {
+			head, err := readReceiptHead(source)
+			if err != nil || head.requestHash != "h" || head.commitRevision != "8" || head.kind != "restore" {
+				t.Fatalf("a receipt followed only by whitespace was refused: %q: head=%+v err=%v", ok, head, err)
+			}
+		}
+	}
+	for name, trailing := range map[string]string{
+		"stray text":           ` trailing`,
+		"a second object":      ` {}`,
+		"a second root object": `{"RequestHash":"other"}`,
+		"a number":             ` 123`,
+		"a string":             ` "x"`,
+		"a stray brace":        `}`,
+		"an array":             ` []`,
+		"a literal":            ` null`,
+		"a comma":              `,`,
+		"NUL":                  "\x00",
+	} {
+		for _, source := range []io.Reader{strings.NewReader(whole + trailing), iotest.OneByteReader(strings.NewReader(whole + "  " + trailing))} {
+			if head, err := readReceiptHead(source); err == nil {
+				t.Fatalf("a receipt followed by %s was accepted: head=%+v", name, head)
+			}
 		}
 	}
 }

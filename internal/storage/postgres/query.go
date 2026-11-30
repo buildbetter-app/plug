@@ -658,7 +658,16 @@ func readReceiptHead(source io.Reader) (receiptHead, error) {
 		}
 		return skipJSONValue(dec)
 	})
-	return head, err
+	if err != nil {
+		return head, err
+	}
+	// The receipt is one JSON value and nothing else. PostgreSQL's json cast refused
+	// any non-whitespace after the root object, and so must this reader: only
+	// whitespace may follow, which the decoder skips on its way to the end of input.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return head, errors.New("postgres: a stored receipt has data after its root object")
+	}
+	return head, nil
 }
 
 // readJSONObject calls field for each member of the object that starts at the
