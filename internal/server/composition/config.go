@@ -626,49 +626,50 @@ func eventAuthorizationRequired(config Config, authConfig authn.Config) bool {
 // writer or registry is admitted. It intentionally reads at the store head;
 // a source from an older snapshot would let startup construct a resolver that
 // disagrees with the durable rows and audit pins it is meant to guard.
-func loadConfiguredOntology(ctx context.Context, store driver.Store, meta driver.Meta, project string, config *OntologyConfig) (service.OntologySourceLocator, ontology.Snapshot, error) {
+// It returns the verified reference alongside the compiled snapshot.
+func loadConfiguredOntology(ctx context.Context, store driver.Store, meta driver.Meta, project string, config *OntologyConfig) (service.OntologySourceLocator, model.Ref, ontology.Snapshot, error) {
 	if config == nil || config.Source == nil {
-		return nil, ontology.Snapshot{}, errors.New("composition: configured ontology requires a protected source locator")
+		return nil, model.Ref{}, ontology.Snapshot{}, errors.New("composition: configured ontology requires a protected source locator")
 	}
 	ref, err := config.Source(project)
 	if err != nil {
-		return nil, ontology.Snapshot{}, fmt.Errorf("composition: select installed ontology source: %w", err)
+		return nil, model.Ref{}, ontology.Snapshot{}, fmt.Errorf("composition: select installed ontology source: %w", err)
 	}
 	if err := validateOntologySourceRef(ref); err != nil {
-		return nil, ontology.Snapshot{}, err
+		return nil, model.Ref{}, ontology.Snapshot{}, err
 	}
 	at := meta.Head
 	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &at})
 	if err != nil {
-		return nil, ontology.Snapshot{}, fmt.Errorf("composition: read installed ontology source at store head: %w", err)
+		return nil, model.Ref{}, ontology.Snapshot{}, fmt.Errorf("composition: read installed ontology source at store head: %w", err)
 	}
 	rows, readErr := reader.Get(ctx, []model.Ref{ref})
 	defer reader.Close()
 	if readErr != nil {
-		return nil, ontology.Snapshot{}, fmt.Errorf("composition: read installed ontology source: %w", readErr)
+		return nil, model.Ref{}, ontology.Snapshot{}, fmt.Errorf("composition: read installed ontology source: %w", readErr)
 	}
 	if len(rows) != 1 || rows[0].Ref.ID != ref.ID || rows[0].Ref.Branch.String() != ref.Branch.String() || rows[0].Kind != "ontology" || rows[0].Revision.Validate() != nil {
-		return nil, ontology.Snapshot{}, errors.New("composition: installed ontology source is absent, malformed or has the wrong kind")
+		return nil, model.Ref{}, ontology.Snapshot{}, errors.New("composition: installed ontology source is absent, malformed or has the wrong kind")
 	}
 	source, err := service.DecodeOntologySource(rows[0].Body)
 	if err != nil {
-		return nil, ontology.Snapshot{}, fmt.Errorf("composition: decode installed ontology source: %w", err)
+		return nil, model.Ref{}, ontology.Snapshot{}, fmt.Errorf("composition: decode installed ontology source: %w", err)
 	}
 	compiled, problems := service.CompileStoredOntology(ctx, reader, rows[0], source)
 	if len(problems) != 0 {
 		if problem := problems[0]; problem.Code == model.CodeUnsupported {
-			return nil, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %s: %s", problem.Path, problem.Message)
+			return nil, model.Ref{}, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %s: %s", problem.Path, problem.Message)
 		}
-		return nil, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %d problem(s)", len(problems))
+		return nil, model.Ref{}, ontology.Snapshot{}, fmt.Errorf("composition: compile installed ontology source: %d problem(s)", len(problems))
 	}
 	// Force the selected effective overlay through the same detached snapshot
 	// before publishing it to the Writer and Service. Document() is a deep
 	// detached value and therefore cannot expose a partially compiled map.
 	_ = compiled.Effective(project).Document()
 	if err := reader.Close(); err != nil {
-		return nil, ontology.Snapshot{}, fmt.Errorf("composition: close installed ontology snapshot: %w", err)
+		return nil, model.Ref{}, ontology.Snapshot{}, fmt.Errorf("composition: close installed ontology snapshot: %w", err)
 	}
-	return config.Source, compiled, nil
+	return config.Source, ref, compiled, nil
 }
 
 // Configuration selects a protected identity, never an ontology document or
@@ -859,6 +860,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		return fmt.Errorf("composition: anonymous epic progress requires an explicit anonymous host without authentication or authorization plugins")
 	}
 	var ontologyLocator service.OntologySourceLocator
+	var ontologySourceRef model.Ref
 	var ontologySnapshot ontology.Snapshot
 	var ontologyReadAuthorize ontologyops.AuthorizeRead
 	var ontologyReadBatch service.ReadBatchAuthorizer
@@ -912,21 +914,19 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		if config.NativeImportOntology && meta.Head.IsZero() {
 			ontologyLocator = config.Ontology.Source
 		} else {
-			ontologyLocator, ontologySnapshot, err = loadConfiguredOntology(r.ctx, r.Store, meta, config.Project, config.Ontology)
+			ontologyLocator, ontologySourceRef, ontologySnapshot, err = loadConfiguredOntology(r.ctx, r.Store, meta, config.Project, config.Ontology)
 			if err != nil {
 				return err
 			}
 		}
 	}
-	// The source identity alone is insufficient. The pre-R live server used
-	// ontology/beads-import without migrationRevision, so it remains an
+	// The verified source identity alone is insufficient. The pre-R live server
+	// used ontology/beads-import without migrationRevision, so it remains an
 	// unmarked destination until the projects-as-nodes source is installed.
 	r.beadsImportMarked = config.Ontology == nil || config.NativeImportOntology
-	if config.Ontology != nil && !config.NativeImportOntology && !meta.Head.IsZero() {
-		ref, refErr := config.Ontology.Source(config.Project)
-		if refErr == nil && ref.ID == converterroundtrip.ImportedOntologySourceID && !ontologySnapshot.MigrationRevision().IsZero() {
-			r.beadsImportMarked = true
-		}
+	if config.Ontology != nil && !config.NativeImportOntology && !meta.Head.IsZero() &&
+		ontologySourceRef.ID == converterroundtrip.ImportedOntologySourceID && !ontologySnapshot.MigrationRevision().IsZero() {
+		r.beadsImportMarked = true
 	}
 	ontologyRuntime := service.NewOntology(nil)
 	if config.Ontology != nil && !(config.NativeImportOntology && meta.Head.IsZero()) {

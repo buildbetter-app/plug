@@ -45,7 +45,7 @@ func (r *Runtime) installSourceWorkflow(ctx context.Context, profile driver.Rest
 		if err != nil {
 			return err
 		}
-		_, snapshot, err := loadConfiguredOntology(ctx, r.Store, meta, "", &OntologyConfig{Source: service.StaticOntologySource(model.RefByID(converterroundtrip.ImportedOntologySourceID, model.Natural64(0)))})
+		_, _, snapshot, err := loadConfiguredOntology(ctx, r.Store, meta, "", &OntologyConfig{Source: service.StaticOntologySource(model.RefByID(converterroundtrip.ImportedOntologySourceID, model.Natural64(0)))})
 		if err != nil {
 			return err
 		}

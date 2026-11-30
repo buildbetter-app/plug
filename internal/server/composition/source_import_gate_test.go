@@ -16,7 +16,9 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
@@ -208,5 +210,44 @@ func TestMarkedSourceImportDoesNotUseDestinationGate(t *testing.T) {
 	_, err := a.importValidatedArchive(context.Background(), model.PrincipalRef{}, data, RestoreImportRequest{}, archive)
 	if !errors.Is(err, converterroundtrip.ErrRestoreUnavailable) {
 		t.Fatalf("marked destination did not reach source-plane validation: %v", err)
+	}
+}
+
+func TestBindUsesLoadedOntologyForBeadsImportGate(t *testing.T) {
+	ctx := context.Background()
+	migrationRevision := model.Natural64(1)
+	body, err := service.MarshalOntologySource(service.OntologySource{
+		Base: ontology.DeclaredDefaultDocument(), MigrationRevision: &migrationRevision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := seedConfiguredStore(t, "ontology", body)
+	calls := 0
+	runtime, err := Open(ctx, Config{
+		StoreFactory: func(context.Context, string, driver.Config) (driver.Store, error) { return store, nil },
+		Ontology: &OntologyConfig{Source: func(string) (model.Ref, error) {
+			calls++
+			if calls == 1 {
+				return configuredOntologyRef, nil
+			}
+			// The canonical import source is absent. It cannot borrow the
+			// migration revision from the record selected on the first call.
+			return model.RefByID(converterroundtrip.ImportedOntologySourceID, model.Natural64(0)), nil
+		}},
+	})
+	if err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close(ctx) })
+	if calls != 1 {
+		t.Errorf("ontology source called %d times during bind, want 1", calls)
+	}
+	if runtime.ontologyRuntime.EdgeOntology(DefaultProject).LegacyContract() {
+		t.Error("bind did not install the migrated ontology selected by the first locator call")
+	}
+	if runtime.restoreImport.beadsImportMarked {
+		t.Error("restore destination was marked without loading the canonical import source")
 	}
 }
