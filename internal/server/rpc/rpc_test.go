@@ -632,6 +632,8 @@ type serviceProbe struct {
 	failure error
 }
 
+func (*serviceProbe) NodeReferencesEnabled(context.Context) (bool, error) { return false, nil }
+
 func (p *serviceProbe) record(method string, by model.PrincipalRef, request any, meta model.WriteMeta) {
 	p.method = method
 	p.by = by

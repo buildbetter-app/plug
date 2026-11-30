@@ -12,11 +12,18 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/service"
 )
 
+// NodeCatalogSource authenticates the ledger epoch under its active lease.
+// Forwarding a Service must preserve this check even if it omits the resolver.
+type NodeCatalogSource interface {
+	NodeReferencesEnabled(context.Context) (bool, error)
+}
+
 // NodeReferenceService is installed by the same service that authorizes the
 // eventual resource operation. Public lookups and tombstone details require
 // read authority. Write-only targets are lowered privately inside that write.
 type NodeReferenceService interface {
-	NodeReferencesEnabled(context.Context) (bool, error)
+	NodeCatalogSource
+	NodeReferenceAccessConfigured() bool
 	ResolveNodeReference(context.Context, model.PrincipalRef, model.NodeRef, *service.AsOf) (model.Ref, error)
 	ResolveScalarNodeReference(context.Context, model.PrincipalRef, string, *service.AsOf) (model.Ref, error)
 }

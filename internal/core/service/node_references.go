@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
@@ -77,6 +78,17 @@ type nodeReferenceEpoch struct {
 	incarnation string
 	head, floor model.Revision
 	enabled     bool
+}
+
+// NodeReferenceLedger identifies the store and fencing lease covered by a
+// domain policy. Archive managers may share that policy only for this ledger.
+type NodeReferenceLedger interface {
+	OwnsNodeReferenceLedger(driver.Store, driver.ActiveLease) bool
+}
+
+func (s *Service) OwnsNodeReferenceLedger(store driver.Store, lease driver.ActiveLease) bool {
+	return s != nil && s.store != nil && reflect.ValueOf(s.store).Comparable() && s.store == store &&
+		s.lease != nil && lease != nil && s.lease.Lost() != nil && s.lease.Lost() == lease.Lost()
 }
 
 // NodeReferenceAccessConfigured reports whether the host supplied a policy for

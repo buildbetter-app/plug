@@ -145,10 +145,17 @@ func (c *Checker) authorizeWriteNodeReference(ctx context.Context, by model.Prin
 }
 
 func (s *GuardedService) NodeReferencesEnabled(ctx context.Context) (bool, error) {
-	if delegate, ok := s.delegate.(rpc.NodeReferenceService); ok {
-		return delegate.NodeReferencesEnabled(ctx)
-	}
-	return false, nil
+	return s.delegate.NodeReferencesEnabled(ctx)
+}
+
+func (s *GuardedService) OwnsNodeReferenceLedger(store driver.Store, lease driver.ActiveLease) bool {
+	delegate, ok := s.delegate.(service.NodeReferenceLedger)
+	return ok && delegate.OwnsNodeReferenceLedger(store, lease)
+}
+
+func (s *GuardedService) NodeReferenceAccessConfigured() bool {
+	delegate, ok := s.delegate.(rpc.NodeReferenceService)
+	return ok && delegate.NodeReferenceAccessConfigured()
 }
 func (s *GuardedService) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
 	if delegate, ok := s.delegate.(interface {

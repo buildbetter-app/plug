@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -42,6 +43,8 @@ type binding struct {
 type Registry struct {
 	mu             sync.RWMutex
 	catalog        *wire.Catalog
+	nodeEpoch      NodeCatalogSource
+	independent    []NodeCatalogSource
 	nodeReferences NodeReferenceService
 	bindings       map[string]binding
 }
@@ -58,7 +61,7 @@ func NewRegistry() (*Registry, error) {
 // inventory method is unsupported and never appears in runtime discovery.
 // Register all handlers before New; New snapshots the registry.
 func (r *Registry) Register(name string, handler Handler) error {
-	return r.register(name, handler, false, false)
+	return r.register(name, binding{handler: handler}, nil)
 }
 
 // RegisterOrdinaryWriter binds a named handler whose only publication route
@@ -67,16 +70,16 @@ func (r *Registry) RegisterOrdinaryWriter(name string, handler Handler) error {
 	if !ordinaryNodeWrite(name) {
 		return fmt.Errorf("method has no ordinary node Writer: %s", name)
 	}
-	return r.register(name, handler, true, false)
+	return r.register(name, binding{handler: handler, ordinaryNodeWriter: true}, nil)
 }
 
 // RegisterHeartbeatWriter binds the checkpoint owner that enforces
 // replay-only admission for a retired heartbeat address.
 func (r *Registry) RegisterHeartbeatWriter(handler Handler) error {
-	return r.register("bead.heartbeat", handler, false, true)
+	return r.register("bead.heartbeat", binding{handler: handler, heartbeatNodeWriter: true}, nil)
 }
 
-func (r *Registry) register(name string, handler Handler, ordinaryWriter, heartbeatWriter bool) error {
+func (r *Registry) register(name string, b binding, host NodeCatalogSource) error {
 	d, ok := r.catalog.Descriptor(name)
 	if !ok {
 		return fmt.Errorf("method outside bounded inventory: %s", name)
@@ -84,7 +87,7 @@ func (r *Registry) register(name string, handler Handler, ordinaryWriter, heartb
 	if d.Effect == "event" {
 		return fmt.Errorf("server notification is not callable: %s", name)
 	}
-	if handler == nil {
+	if b.handler == nil {
 		return fmt.Errorf("nil handler for %s", name)
 	}
 	if err := d.Validate(); err != nil {
@@ -95,7 +98,11 @@ func (r *Registry) register(name string, handler Handler, ordinaryWriter, heartb
 	if _, exists := r.bindings[name]; exists {
 		return fmt.Errorf("duplicate handler: %s", name)
 	}
-	r.bindings[name] = binding{desc: d, handler: handler, ordinaryNodeWriter: ordinaryWriter, heartbeatNodeWriter: heartbeatWriter}
+	if host != nil {
+		r.independent = append(r.independent, host)
+	}
+	b.desc = d
+	r.bindings[name] = b
 	return nil
 }
 
@@ -116,7 +123,11 @@ func (r *Registry) Catalog() *wire.Catalog { return r.catalog }
 func (r *Registry) snapshot() *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	copy := &Registry{catalog: r.catalog, nodeReferences: r.nodeReferences, bindings: map[string]binding{}}
+	copy := &Registry{
+		catalog: r.catalog, bindings: map[string]binding{},
+		nodeEpoch: r.nodeEpoch, nodeReferences: r.nodeReferences,
+		independent: slices.Clone(r.independent),
+	}
 	for n, b := range r.bindings {
 		copy.bindings[n] = b
 	}

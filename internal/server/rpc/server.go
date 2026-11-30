@@ -16,6 +16,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -119,7 +120,7 @@ func newServer(ctx context.Context, registry *Registry, config Config, bindForLe
 		s.graphWrite = make(chan struct{}, 1)
 		s.graphSlots = make(chan struct{}, config.GraphWriteCapacity)
 	}
-	if s.registry.nodeReferences != nil {
+	if nodes := s.registry.nodeReferences; nodes != nil && nodes.NodeReferenceAccessConfigured() {
 		catalog, err := wire.NodeCatalog()
 		if err != nil {
 			return nil, err
@@ -152,16 +153,29 @@ func newServer(ctx context.Context, registry *Registry, config Config, bindForLe
 	if err := s.registerDiscovery(); err != nil {
 		return nil, err
 	}
-	// An embedded service without a node policy can serve only an unmarked
-	// lease. Verify that once at bind so legacy calls retain their ordinary
-	// validation, authentication and discovery paths without a storage read.
-	access, ok := s.registry.nodeReferences.(interface{ NodeReferenceAccessConfigured() bool })
-	if !bindForLease && (!ok || access.NodeReferenceAccessConfigured()) {
+	// A standalone transaction or archive binding may use its own store.
+	// Authenticate each such source once alongside the domain lease.
+	if !bindForLease && len(s.registry.independent) == 0 && s.marked != nil {
 		return s, nil
 	}
-	selected, err := s.requestServer(ctx)
+	selected, err := s.selectCatalog(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("bind RPC catalog: %w", err)
+	}
+	owner, _ := s.registry.nodeEpoch.(service.NodeReferenceLedger)
+	for _, host := range s.registry.independent {
+		if archive, ok := host.(interface {
+			SharesNodeReferenceLedger(service.NodeReferenceLedger) bool
+		}); ok && archive.SharesNodeReferenceLedger(owner) {
+			continue
+		}
+		marked, err := host.NodeReferencesEnabled(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("bind independent RPC catalog: %w", err)
+		}
+		if marked || selected.nodeAddresses {
+			return nil, fmt.Errorf("bind independent RPC catalog: %w", missingNodeAccess())
+		}
 	}
 	selected.marked = nil
 	return selected, nil
@@ -177,16 +191,31 @@ func (s *Server) registerDiscovery() error {
 }
 
 func (s *Server) requestServer(ctx context.Context) (*Server, error) {
-	if s.marked != nil {
-		enabled, err := s.registry.nodeReferences.NodeReferencesEnabled(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if enabled {
-			return s.marked, nil
-		}
+	if s.marked == nil {
+		return s, nil
 	}
-	return s, nil
+	return s.selectCatalog(ctx)
+}
+
+func (s *Server) selectCatalog(ctx context.Context) (*Server, error) {
+	if s.registry.nodeEpoch == nil {
+		return s, nil
+	}
+	marked, err := s.registry.nodeEpoch.NodeReferencesEnabled(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !marked {
+		return s, nil
+	}
+	if s.marked == nil || !s.registry.nodeReferences.NodeReferenceAccessConfigured() {
+		return nil, missingNodeAccess()
+	}
+	return s.marked, nil
+}
+
+func missingNodeAccess() error {
+	return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "a marked RPC ledger requires matching node resolution and read policy"}}
 }
 
 // Dispatch processes a complete message. nil means that the message contained
@@ -302,7 +331,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	dynamic := s.marked != nil
 	var removedSelector string
 	marked := s.nodeAddresses
-	if dynamic && wire.ScopedMethod(method) {
+	if (dynamic || marked) && wire.ScopedMethod(method) {
 		args, _ := object["params"].(map[string]any)
 		removedSelector = removedScopeSelector(method, args)
 	}
@@ -340,18 +369,14 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		marked = selected != s || selected.nodeAddresses
 		s = selected
-		typedScope := marked && wire.ScopedMethod(method)
-		if typedScope && removedSelector != "" {
-			return respond(string(model.CodeScopeSelectorRemoved), "use _meta.scope with type and id", map[string]any{"input": removedSelector, "replacement": "_meta.scope"})
-		}
 	}
 	typedScope := marked && wire.ScopedMethod(method)
-	if typedScope && removedSelector != "" {
-		return respond(string(model.CodeScopeSelectorRemoved), "use _meta.scope with type and id", map[string]any{"input": removedSelector, "replacement": "_meta.scope"})
-	}
 	bound, exists := s.registry.bindings[method]
 	if !exists {
 		return respond("method_not_found", "method has no bound handler", nil)
+	}
+	if typedScope && removedSelector != "" {
+		return respond(string(model.CodeScopeSelectorRemoved), "use _meta.scope with type and id", map[string]any{"input": removedSelector, "replacement": "_meta.scope"})
 	}
 	if !idPresent && bound.desc.Idempotency == "required" {
 		if s.config.DroppedNotification != nil {

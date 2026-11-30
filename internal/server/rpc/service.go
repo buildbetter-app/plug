@@ -18,6 +18,7 @@ import (
 // imports RPC or wire DTOs. Named writes and tx.apply all lower to the one
 // Writer pipeline.
 type Service interface {
+	NodeCatalogSource
 	Get(context.Context, model.PrincipalRef, service.GetRequest) (service.GetResult, error)
 	Ready(context.Context, model.PrincipalRef, service.ReadyRequest) (service.BeadPage, error)
 	CreateWithOutcome(context.Context, model.PrincipalRef, service.CreateRequest, model.WriteMeta) (port.WriteOutcome, error)
@@ -240,6 +241,7 @@ func BindService(registry *Registry, svc Service) error {
 			return fmt.Errorf("missing service descriptor: %s", name)
 		}
 	}
+	registry.nodeEpoch = svc
 	registry.nodeReferences, _ = svc.(NodeReferenceService)
 	for _, name := range names {
 		d, _ := registry.catalog.Descriptor(name)

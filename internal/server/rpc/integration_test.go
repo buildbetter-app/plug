@@ -46,8 +46,14 @@ func (s *catalogReadStore) Read(ctx context.Context, view driver.View) (driver.R
 }
 
 func TestUnconfiguredEmbeddedCatalogAuthenticatesUnmarkedLeaseOnce(t *testing.T) {
-	for _, ctor := range []string{"New", "NewForLease"} {
-		t.Run(ctor, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		forLease, forwarded bool
+	}{
+		{name: "New"}, {name: "NewForLease", forLease: true},
+		{name: "ForwardedNew", forwarded: true}, {name: "ForwardedNewForLease", forLease: true, forwarded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			store := &catalogReadStore{Store: memory.New()}
 			defer store.Close()
@@ -68,12 +74,19 @@ func TestUnconfiguredEmbeddedCatalogAuthenticatesUnmarkedLeaseOnce(t *testing.T)
 			}
 			domain := service.New(store, lease, pipeline.New(store, lease))
 			reg := registry(t)
-			if err := rpc.BindService(reg, domain); err != nil {
+			var bound rpc.Service = domain
+			if tc.forwarded {
+				bound = struct {
+					rpc.Service
+					service.HistoryReader
+				}{domain, domain}
+			}
+			if err := rpc.BindService(reg, bound); err != nil {
 				t.Fatal(err)
 			}
 			config := rpc.Config{Incarnation: meta.Incarnation, AuthMode: "authenticated"}
 			var server *rpc.Server
-			if ctor == "NewForLease" {
+			if tc.forLease {
 				server, err = rpc.NewForLease(ctx, reg, config)
 			} else {
 				server, err = rpc.New(reg, config)

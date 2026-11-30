@@ -16,6 +16,7 @@ import (
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/core/viewops"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
@@ -532,6 +533,78 @@ func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 		trusted, err := domain.HistoryGet(ctx, by, service.HistoryVersionRequest{Ref: mapping, AsOf: service.AsOf{Revision: head}})
 		if err != nil || trusted.Ref.ID != mapping.ID || len(trusted.Body) == 0 {
 			t.Fatalf("direct history after refused RPC binding: %+v %v", trusted, err)
+		}
+	})
+	t.Run("ForwardedServiceAndIndependentStores", func(t *testing.T) {
+		type forwarded struct{ rpc.Service }
+		type resolveOnly interface {
+			ResolveNodeReference(context.Context, model.PrincipalRef, model.NodeRef, *service.AsOf) (model.Ref, error)
+			ResolveScalarNodeReference(context.Context, model.PrincipalRef, string, *service.AsOf) (model.Ref, error)
+		}
+		type withoutPolicy struct {
+			rpc.Service
+			resolveOnly
+		}
+		manager := restore.NewManager(rt.Store, rt.Lease)
+		// The second manager has a different store handle. It cannot borrow
+		// this service's policy even when both stores report a marked epoch.
+		other := restore.NewManager(struct{ driver.Store }{rt.Store}, rt.Lease)
+		cases := []struct {
+			name     string
+			domain   rpc.Service
+			admin    *restore.Manager
+			txOnly   bool
+			admitted bool
+		}{
+			{name: "resolver-erased", domain: forwarded{rt.Service}},
+			{name: "policy-erased", domain: withoutPolicy{rt.Service, rt.Service}},
+			{name: "resolver-erased-with-admin", domain: forwarded{rt.Service}, admin: manager},
+			{name: "admin-only", admin: manager},
+			{name: "tx-only", domain: forwarded{rt.Service}, txOnly: true},
+			{name: "unrelated-marked-admin", domain: rt.Service, admin: other},
+			{name: "bound-policy-and-admin", domain: rt.Service, admin: manager, admitted: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				registry, err := rpc.NewRegistry()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.admin != nil {
+					if err := rpc.BindAdmin(registry, tc.admin); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.txOnly {
+					err = rpc.BindTxApply(registry, tc.domain)
+				} else if tc.domain != nil {
+					err = rpc.BindService(registry, tc.domain)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				config := rpc.Config{Incarnation: proof.Commitment.Pins.Incarnation}
+				for _, newServer := range []func() (*rpc.Server, error){
+					func() (*rpc.Server, error) { return rpc.New(registry, config) },
+					func() (*rpc.Server, error) { return rpc.NewForLease(ctx, registry, config) },
+				} {
+					server, err := newServer()
+					if tc.admitted {
+						if err != nil {
+							t.Fatal(err)
+						}
+						doc, err := server.OpenRPC(ctx, by)
+						if err != nil || !bytes.Contains(doc, []byte(`"node.resolve"`)) {
+							t.Fatalf("marked catalog: %v", err)
+						}
+						continue
+					}
+					var refused *model.Error
+					if server != nil || !errors.As(err, &refused) || refused.Data.Code != "authz_unavailable" {
+						t.Fatalf("marked binding: server=%p err=%v", server, err)
+					}
+				}
+			})
 		}
 	})
 	c, err := client.New(inprocess.New(rt.RPC), "Current", "history-fixture")

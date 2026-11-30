@@ -21,6 +21,8 @@ type nodeProbe struct {
 	at      *service.AsOf
 }
 
+func (*nodeProbe) NodeReferenceAccessConfigured() bool { return true }
+
 func (p *nodeProbe) NodeReferencesEnabled(context.Context) (bool, error) { return p.enabled, nil }
 func (p *nodeProbe) ResolveNodeReference(_ context.Context, actor model.PrincipalRef, ref model.NodeRef, at *service.AsOf) (model.Ref, error) {
 	p.lookups++
@@ -220,6 +222,39 @@ func TestNodeReferenceLoweringLeavesOpaqueFieldsAndTransactionKeysAlone(t *testi
 	requireCode(t, call(t, s, ctx, "bead.link", external), "invalid_params")
 	if probe.lookups != 1 {
 		t.Fatal("resolved a slug in an external endpoint")
+	}
+}
+
+func TestLeaseBoundMarkedCatalogReportsRemovedProjectSelectors(t *testing.T) {
+	p := &nodeProbe{enabled: true}
+	reg := registry(t)
+	if err := rpc.BindService(reg, p); err != nil {
+		t.Fatal(err)
+	}
+	s, err := rpc.NewForLease(t.Context(), reg, rpc.Config{Incarnation: "marked"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = `"idempotencyKey":"305fc179-e43f-43df-b556-87bb73436719"`
+	const scope = `"scope":{"type":"group","id":"team-1"}`
+	for _, tc := range []struct{ method, params, input string }{
+		{"bead.create", `{"type":"task","name":"Create","_meta":{` + key + `,"project":"old"}}`, "_meta.project"},
+		{"bead.create", `{"type":"task","name":"Create","_meta":{` + key + `,` + scope + `,"project":""}}`, "_meta.project"},
+		{"ontology.get", `{"project":"old","_meta":{` + scope + `}}`, "project"},
+		{"tx.apply", `{"changeSet":{"ops":[{"kind":"create","type":"task","name":"Create","project":"old"}]},"_meta":{` + key + `,` + scope + `}}`, "changeSet.ops[0].project"},
+	} {
+		reply := call(t, s, t.Context(), tc.method, tc.params)
+		if tc.method == "ontology.get" {
+			// This service does not install an ontology handler.
+			requireCode(t, reply, "method_not_found")
+			continue
+		}
+		requireCode(t, reply, "scope_selector_removed")
+		data := reply["error"].(map[string]any)["data"].(map[string]any)
+		details := data["details"].(map[string]any)
+		if details["input"] != tc.input || details["replacement"] != "_meta.scope" || p.request != nil {
+			t.Fatalf("%s selector refusal: %v", tc.method, reply)
+		}
 	}
 }
 
