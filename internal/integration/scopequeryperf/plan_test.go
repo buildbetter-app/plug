@@ -84,8 +84,8 @@ func sqliteSparseScopePlan(p driver.ScopeReadyPlan) bool {
 			grants = true
 		case strings.HasPrefix(detail, "search "):
 			if !grants || memberProbe || !strings.HasPrefix(detail, "search scope_ready_live_order ") ||
-				!strings.Contains(detail, "index scope_ready_live_member ") ||
-				!strings.Contains(detail, "(incarnation=? and generation=? and member_id=? and scope_key=?)") {
+				!strings.Contains(detail, "covering index scope_ready_live_member ") ||
+				!strings.Contains(detail, "(incarnation=? and generation=? and scope_key=? and member_id=?)") {
 				return false
 			}
 			memberProbe = true
@@ -132,7 +132,11 @@ func postgresScopePlan(p driver.ScopeReadyPlan, sparse bool) bool {
 		if !slices.Contains([]string{"Index Scan", "Index Only Scan"}, n.Type) || !strings.Contains(n.Condition, "scope_key") {
 			return false
 		}
-		covered = covered || n.Type == "Index Only Scan" && n.Index == "scope_ready_live_group"
+		// Both covering rank indexes provide the grouped projection without heap
+		// fetches. PostgreSQL may choose the page index when its narrower
+		// visibility predicate has a lower estimated cost than the grouped index.
+		covered = covered || n.Type == "Index Only Scan" &&
+			(n.Index == "scope_ready_live_group" || n.Index == "scope_ready_live_page")
 		if n.Index == "scope_ready_live_page" && (!p.Continuation || strings.Contains(n.Condition, "ROW(order_key, member_id) > ROW(")) {
 			ordered = true
 		}
@@ -193,7 +197,7 @@ func postgresSparseScopePlan(root postgresPlanNode, p driver.ScopeReadyPlan) boo
 
 func TestSQLiteSparsePlanRequiresGrantDrivenLookup(t *testing.T) {
 	const grants = "SCAN grants VIRTUAL TABLE INDEX 1:"
-	const point = "SEARCH scope_ready_live_order USING INDEX scope_ready_live_member (incarnation=? AND generation=? AND member_id=? AND scope_key=?)"
+	const point = "SEARCH scope_ready_live_order USING COVERING INDEX scope_ready_live_member (incarnation=? AND generation=? AND scope_key=? AND member_id=?)"
 	const rank = "SEARCH scope_ready_live_order USING INDEX scope_ready_live_page (incarnation=? AND generation=? AND scope_key=? AND order_key>?)"
 	const order = "USE TEMP B-TREE FOR ORDER BY"
 	const group = "USE TEMP B-TREE FOR GROUP BY"

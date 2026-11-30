@@ -668,7 +668,7 @@ func (d Dialect) scopeReadyStatement(incarnation string, generation uint64, q dr
 		// group index can turn a point probe into a scope range scan.
 		from = "unnest(" + grantParam + ") AS grants(id) CROSS JOIN LATERAL (" +
 			"SELECT order_key,member_id,member_type,default_excluded FROM " + live +
-			" WHERE " + identity + " AND member_id=grants.id LIMIT 1) AS candidate"
+			" WHERE " + identity + " AND member_id=grants.id AND order_key IS NOT NULL LIMIT 1) AS candidate"
 	case point:
 		// CROSS JOIN fixes the JSON input as the outer loop.
 		from = "json_each(" + grantParam + ") AS grants CROSS JOIN " + live + " INDEXED BY scope_ready_live_member"
