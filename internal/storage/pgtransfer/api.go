@@ -871,9 +871,7 @@ func (c *apiCheck) coverage(ctx context.Context) error {
 	// The stock readers refuse with ErrUnsupported when no epoch certifies head and
 	// with ErrCheckpointConflict when the provider inventory they observe is not the
 	// one the epoch recorded; both are answers about the data, not failures.
-	refusal := func(err error) bool {
-		return errors.Is(err, driver.ErrUnsupported) || errors.Is(err, driver.ErrCheckpointConflict)
-	}
+	refusal := func(err error) bool { return refusalReason(err) != "" }
 	read := func(name string, requireRelations bool, fetch func(context.Context, string) (driver.EdgePropertyCertificate, error), counter *int) error {
 		wanted, wantErr := sourceindex.SQLite.PropertyCoverage(ctx, c.src.tx, c.meta, head, ontology, requireRelations)
 		if wantErr != nil && !refusal(wantErr) {
@@ -885,6 +883,12 @@ func (c *apiCheck) coverage(ctx context.Context) error {
 		}
 		switch {
 		case wantErr != nil && gotErr != nil:
+			// Both refuse. They must refuse for the same reason: an epoch that is
+			// stale on one side and a provider inventory that moved on the other are
+			// different facts that happen to give the same answer.
+			if a, b := refusalReason(wantErr), refusalReason(gotErr); a != b {
+				return mismatch("the stock %s read refuses the newest epoch (generation %s) for different reasons: the source because %s, the target because %s", name, generation, a, b)
+			}
 			c.out.PropertyRefused++
 			return nil
 		case wantErr != nil:
@@ -909,6 +913,20 @@ func (c *apiCheck) coverage(ctx context.Context) error {
 		return err
 	}
 	return read("relation coverage", true, coverage.EdgePropertyCoverage, &c.out.PropertyCoverage)
+}
+
+// refusalReason names why a stock edge-property read refused, or "" if the error
+// is not a refusal: ErrUnsupported when no epoch certifies the revision, and
+// ErrCheckpointConflict when the provider inventory observed is not the one the
+// epoch recorded.
+func refusalReason(err error) string {
+	switch {
+	case errors.Is(err, driver.ErrUnsupported):
+		return "no epoch certifies head"
+	case errors.Is(err, driver.ErrCheckpointConflict):
+		return "the provider inventory moved"
+	}
+	return ""
 }
 
 // sameCertificate compares two coverage certificates field by field, including

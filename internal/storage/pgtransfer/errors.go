@@ -22,6 +22,12 @@ var (
 	// driver does not own: an unrelated table, or a relation or trigger inside
 	// its schema that its schema statements never create.
 	ErrTargetUnexpected = errors.New("pgtransfer: target PostgreSQL database holds unexpected objects")
+	// ErrTargetNotProvisioned reports a target whose Plug schema is not exactly
+	// complete, so the import cannot go straight to its fence: a schema that is
+	// only partly initialized (refused untouched, no schema statement runs against
+	// it), or, when Options.RequireProvisioned is set, a database with no Plug
+	// schema at all.
+	ErrTargetNotProvisioned = errors.New("pgtransfer: target PostgreSQL schema is not provisioned")
 	// ErrTargetBusy reports that another session holds the Head row, the
 	// checkpoint gate or the lease row, so the import could not fence the target
 	// within its bound. Stop every writer on the target and retry.

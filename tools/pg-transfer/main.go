@@ -2,6 +2,7 @@
 // store as one atomic, lossless logical transfer, and verifies the result plane
 // by plane and through a cold reopen with the stock PostgreSQL driver.
 //
+//	PLUG_POSTGRES_DSN=... pg-transfer provision
 //	PLUG_POSTGRES_DSN=... pg-transfer transfer --sqlite plug.db --receipt receipt.json
 //	PLUG_POSTGRES_DSN=... pg-transfer verify   --sqlite plug.db --receipt receipt.json
 //
@@ -17,13 +18,19 @@
 // -journal file (under the name supplied and under the fully resolved name SQLite
 // opens, if --sqlite is itself a link), or a link to one.
 //
-// The target must be a dedicated, isolated PostgreSQL database. A fresh target's
-// schema is initialized by its own transaction before the import, so a run that
-// is refused or rolled back commits no Plug data but can leave that schema and
-// its identity rows behind; the import itself is one transaction.
+// The target must be a dedicated, isolated PostgreSQL database. Its schema is
+// created by the stock driver in a transaction of its own, before the import, so
+// a run that is refused or rolled back commits no Plug data but can leave that
+// schema and its identity rows behind; the import itself is one transaction.
+// "provision" creates the schema, in an isolated step ahead of the window, and
+// proves the target holds no Plug data and no live lease; "transfer
+// --require-provisioned" then imports into it with no schema statement at all,
+// and refuses a database that has no Plug schema. A schema that is complete is
+// never opened by the stock driver, and one that is only partly there is refused
+// untouched.
 //
 // Exit codes: 0 success; 1 failure; 2 usage or unsafe receipt path; 3 target
-// not empty or holds unexpected objects; 4 target does not match the source;
+// not empty, holds unexpected objects or is not provisioned as required; 4 target does not match the source;
 // 5 source refused; 6 commit outcome unknown (run verify); 7 the target is
 // committed but not verified (run verify); 8 target busy (stop its writers,
 // retry); 130 interrupted.
@@ -75,12 +82,16 @@ type settings struct {
 	batchBytes int
 	probes     int
 	skipVerify bool
+	// requireProvisioned forbids transfer to create the Plug schema.
+	requireProvisioned bool
 }
 
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage: pg-transfer <command> [flags]
 
 commands:
+  provision  create the Plug schema in an empty PostgreSQL database and prove it
+             holds no Plug data; needs no --sqlite and takes no other flag
   transfer   copy a frozen SQLite store into an empty PostgreSQL store, then verify it
   verify     prove a PostgreSQL store equals a frozen SQLite store
 
@@ -95,6 +106,8 @@ flags:
   --batch-bytes N            bytes per INSERT statement (default 8388608)
   --probes N                 historical readbacks for verify (default 512)
   --skip-verify              transfer only: skip the verification pass
+  --require-provisioned      transfer only: refuse a database with no Plug schema, so
+                             the transfer runs no schema statement (see provision)
   --postgres-dsn DSN         rehearsal only: the string is visible in process listings
 `)
 }
@@ -109,7 +122,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	case "help", "-h", "--help":
 		usage(stdout)
 		return exitOK
-	case "transfer", "verify":
+	case "transfer", "verify", "provision":
 	default:
 		// The token is never echoed: it may be a connection string.
 		fmt.Fprintln(stderr, "pg-transfer: unknown command")
@@ -130,6 +143,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	fs.IntVar(&s.batchBytes, "batch-bytes", 0, "")
 	fs.IntVar(&s.probes, "probes", 0, "")
 	fs.BoolVar(&s.skipVerify, "skip-verify", false, "")
+	fs.BoolVar(&s.requireProvisioned, "require-provisioned", false, "")
 	if err := fs.Parse(rest); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			usage(stdout)
@@ -143,8 +157,18 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	if s.dsn == "" {
 		s.dsn = getenv(dsnEnv)
 	}
-	if s.sqlite == "" || s.dsn == "" || fs.NArg() != 0 || s.batchRows < 0 || s.batchBytes < 0 || s.probes < 0 || (s.skipVerify && command != "transfer") {
-		fmt.Fprintln(stderr, "pg-transfer: --sqlite and a PostgreSQL connection string in "+dsnEnv+" are required")
+	invalid := s.dsn == "" || fs.NArg() != 0 || s.batchRows < 0 || s.batchBytes < 0 || s.probes < 0
+	switch command {
+	case "provision":
+		// Provisioning reads no SQLite store and writes no receipt.
+		invalid = invalid || s.sqlite != "" || s.receipt != "" || s.allowLive || s.batchRows != 0 || s.batchBytes != 0 || s.probes != 0 || s.skipVerify || s.requireProvisioned
+	case "verify":
+		invalid = invalid || s.sqlite == "" || s.skipVerify || s.requireProvisioned
+	default:
+		invalid = invalid || s.sqlite == ""
+	}
+	if invalid {
+		fmt.Fprintln(stderr, "pg-transfer: a PostgreSQL connection string in "+dsnEnv+" is required, and --sqlite for transfer and verify")
 		usage(stderr)
 		return exitUsage
 	}
@@ -152,6 +176,16 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		fmt.Fprintln(stderr, "pg-transfer: warning: --postgres-dsn is visible in process listings; use "+dsnEnv+" for a cutover")
 	}
 	secrets := secretsOf(s.dsn)
+	if command == "provision" {
+		err := pgtransfer.AssertTargetEmpty(ctx, s.dsn)
+		if err != nil {
+			fmt.Fprintln(stderr, "pg-transfer: provisioned=false; no Plug data was written (a database with no Plug schema may now have one)")
+			fmt.Fprintf(stderr, "pg-transfer: provision failed: %s\n", scrub(err.Error(), secrets))
+			return exitCode(err)
+		}
+		fmt.Fprintln(stderr, "pg-transfer: provisioned=true; the target schema is complete and holds no Plug data and no live lease")
+		return exitOK
+	}
 	// Refuse an unsafe receipt destination before any database work.
 	if err := pgtransfer.CheckReceiptPath(s.receipt, s.sqlite); err != nil {
 		fmt.Fprintf(stderr, "pg-transfer: %s\n", scrub(err.Error(), secrets))
@@ -159,7 +193,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 	opts := pgtransfer.Options{
 		SQLitePath: s.sqlite, PostgresDSN: s.dsn, AllowLiveSourceLease: s.allowLive,
-		BatchRows: s.batchRows, BatchBytes: s.batchBytes, ProbeLimit: s.probes,
+		BatchRows: s.batchRows, BatchBytes: s.batchBytes, ProbeLimit: s.probes, RequireProvisioned: s.requireProvisioned,
 	}
 	var receipt *pgtransfer.Receipt
 	var err error
@@ -221,7 +255,7 @@ func exitCode(err error) int {
 		return exitInterrupted
 	case errors.Is(err, pgtransfer.ErrReceiptPath):
 		return exitUsage
-	case errors.Is(err, pgtransfer.ErrTargetNotEmpty), errors.Is(err, pgtransfer.ErrTargetUnexpected):
+	case errors.Is(err, pgtransfer.ErrTargetNotEmpty), errors.Is(err, pgtransfer.ErrTargetUnexpected), errors.Is(err, pgtransfer.ErrTargetNotProvisioned):
 		return exitNotEmpty
 	case errors.Is(err, pgtransfer.ErrTargetBusy):
 		return exitBusy

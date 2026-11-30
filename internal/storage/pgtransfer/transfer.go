@@ -30,6 +30,14 @@ type Options struct {
 	// the stock driver's schema initialization (two minutes) or the publication
 	// itself (each lock wait at most 30 seconds).
 	FenceTimeout time.Duration
+	// RequireProvisioned forbids Transfer to create the Plug schema. A target that
+	// is already complete is imported into with no schema statement at all; a
+	// database with no Plug schema is refused (ErrTargetNotProvisioned) untouched.
+	// Provision the target first with AssertTargetEmpty, in an isolated step, and
+	// the cutover is then free of DDL. Without it, a database that holds no Plug
+	// relation at all is initialized by the stock driver; a partly initialized one
+	// is always refused untouched, and a complete one never meets the stock driver.
+	RequireProvisioned bool
 	// OnBatch, if set, is called after each batch is sent to the transaction,
 	// with the plane and the rows sent so far. It must not block.
 	OnBatch func(plane string, rows uint64)
@@ -81,7 +89,14 @@ func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 		return nil, err
 	}
 	defer src.close()
-	if err = provisionTarget(ctx, opts.PostgresDSN, opts.FenceTimeout); err != nil {
+	// From before the first inspection to the end of the run, no other run of this
+	// tool may inspect, provision or import into the same target.
+	guard, err := acquireTransferGuard(ctx, opts.PostgresDSN, opts.FenceTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer guard.release()
+	if err = provisionTarget(ctx, opts.PostgresDSN, opts.FenceTimeout, opts.RequireProvisioned); err != nil {
 		return nil, err
 	}
 	db, err := openTargetDB(opts.PostgresDSN)

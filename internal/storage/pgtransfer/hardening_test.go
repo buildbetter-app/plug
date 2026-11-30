@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -562,12 +563,21 @@ type fakeLease struct {
 	failWith error
 	released error
 	lost     chan struct{}
+	// hidden makes Lost report no channel, as a driver that has not signalled yet
+	// would; lostCalls counts the reads, so a test can tell the keeper has looked.
+	hidden    bool
+	lostCalls int
+	// onRenew, if set, replaces Renew. It runs without the lock held.
+	onRenew func(context.Context) error
 }
 
 func newFakeLease() *fakeLease { return &fakeLease{lost: make(chan struct{})} }
 
 func (f *fakeLease) Epoch() uint64 { return 7 }
-func (f *fakeLease) Renew(context.Context) error {
+func (f *fakeLease) Renew(ctx context.Context) error {
+	if f.onRenew != nil {
+		return f.onRenew(ctx)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.renewals++
@@ -576,12 +586,42 @@ func (f *fakeLease) Renew(context.Context) error {
 	}
 	return nil
 }
-func (f *fakeLease) Lost() <-chan struct{}         { return f.lost }
+func (f *fakeLease) Lost() <-chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lostCalls++
+	if f.hidden {
+		return nil
+	}
+	return f.lost
+}
 func (f *fakeLease) Release(context.Context) error { return f.released }
 func (f *fakeLease) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.renewals
+}
+func (f *fakeLease) setHidden(hidden bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hidden = hidden
+}
+func (f *fakeLease) lostReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lostCalls
+}
+
+// waitFor polls until cond holds, failing the test after ten seconds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestLeaseKeeperRenewsUntilStoppedThenStopsCleanly(t *testing.T) {
@@ -646,6 +686,92 @@ func TestLeaseKeeperSurfacesALostLeaseAndCancelsThePass(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A loss the driver signalled is never missed, whichever way the goroutine's
+// select went: stop looks at the signal itself after the goroutine has ended.
+func TestLeaseKeeperStopSeesALossTheGoroutineMissed(t *testing.T) {
+	t.Run("signalled before stop, after the keeper last looked", func(t *testing.T) {
+		lease := newFakeLease()
+		lease.setHidden(true)
+		close(lease.lost)
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		// The ticker never fires, so the goroutine only waits in its select.
+		keeper := startLeaseKeeper(ctx, lease, time.Hour, cancel)
+		waitFor(t, "the keeper to read the loss signal while it was hidden", func() bool { return lease.lostReads() >= 1 })
+		select {
+		case <-ctx.Done():
+			t.Fatal("the keeper saw a signal the driver had not yet made visible")
+		default:
+		}
+		lease.setHidden(false)
+		if _, err := keeper.stop(); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("stop missed a loss the driver signalled before it: %v", err)
+		}
+		if cause := context.Cause(ctx); !errors.Is(cause, ErrLeaseLost) {
+			t.Fatalf("the pass was not cancelled with the loss as its cause: %v", cause)
+		}
+	})
+	t.Run("signalled while a renewal is cancelled by stop", func(t *testing.T) {
+		lease := newFakeLease()
+		entered := make(chan struct{}, 1)
+		lease.onRenew = func(ctx context.Context) error {
+			entered <- struct{}{}
+			<-ctx.Done()
+			// The driver fences the lease as the renewal is cut short.
+			close(lease.lost)
+			return ctx.Err()
+		}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		keeper := startLeaseKeeper(ctx, lease, time.Millisecond, cancel)
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the keeper never started a renewal")
+		}
+		if _, err := keeper.stop(); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("stop reported no loss although the driver signalled one during the cancelled renewal: %v", err)
+		}
+	})
+	t.Run("a cancelled renewal that reports the lease fenced", func(t *testing.T) {
+		lease := newFakeLease()
+		lease.setHidden(true)
+		entered := make(chan struct{}, 1)
+		lease.onRenew = func(ctx context.Context) error {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return driver.ErrFenced{ExpectedEpoch: 7, ObservedEpoch: 8}
+		}
+		keeper := startLeaseKeeper(context.Background(), lease, time.Millisecond, nil)
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the keeper never started a renewal")
+		}
+		if _, err := keeper.stop(); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("a fenced renewal cancelled by stop was not reported: %v", err)
+		}
+	})
+	t.Run("a cancelled renewal and no loss is not a loss", func(t *testing.T) {
+		lease := newFakeLease()
+		entered := make(chan struct{}, 1)
+		lease.onRenew = func(ctx context.Context) error {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		keeper := startLeaseKeeper(context.Background(), lease, time.Millisecond, nil)
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the keeper never started a renewal")
+		}
+		if _, err := keeper.stop(); err != nil {
+			t.Fatalf("stopping the keeper in the middle of a renewal is not a lost lease: %v", err)
+		}
+	})
 }
 
 // A failed release is not swallowed: the receipt names it and it is joined with
@@ -1002,6 +1128,163 @@ func TestSecondImportBacksOffWhileTheFirstHoldsTheFence(t *testing.T) {
 	}
 }
 
+// ---- Provisioning: a provisioned target meets no DDL ------------------------
+
+func TestClassifySchemaSeparatesFreshCompleteAndPartial(t *testing.T) {
+	complete := map[string]bool{}
+	for name := range ownedRelations {
+		complete[name] = true
+	}
+	if state, err := classifySchema(complete); err != nil || state != schemaComplete {
+		t.Fatalf("a complete schema: state=%v err=%v", state, err)
+	}
+	if state, err := classifySchema(map[string]bool{}); err != nil || state != schemaFresh {
+		t.Fatalf("a database with no Plug relation: state=%v err=%v", state, err)
+	}
+	partial := map[string]bool{"lease": true, "meta": true}
+	if _, err := classifySchema(partial); !errors.Is(err, ErrTargetNotProvisioned) {
+		t.Fatalf("a partly initialized schema: %v", err)
+	}
+	missingOne := map[string]bool{}
+	for name := range ownedRelations {
+		missingOne[name] = name != "edge_property_facts"
+	}
+	if _, err := classifySchema(missingOne); !errors.Is(err, ErrTargetNotProvisioned) || !strings.Contains(err.Error(), "edge_property_facts") {
+		t.Fatalf("a schema missing one table: %v", err)
+	}
+}
+
+// countStockOpens counts calls to the stock driver's Open until the test ends.
+func countStockOpens(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var opens atomic.Int32
+	original := stockOpen
+	stockOpen = func(ctx context.Context, cfg driver.Config) (*postgres.Store, error) {
+		opens.Add(1)
+		return original(ctx, cfg)
+	}
+	t.Cleanup(func() { stockOpen = original })
+	return &opens
+}
+
+func relationExists(t *testing.T, ctx context.Context, db *sql.DB, name string) bool {
+	t.Helper()
+	var regclass sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass($1)::text`, name).Scan(&regclass); err != nil {
+		t.Fatal(safeErr("look up a relation", err))
+	}
+	return regclass.Valid
+}
+
+// An already-provisioned empty target goes straight to the fence: the stock
+// driver is never opened, so no schema statement of any kind runs against it.
+func TestProvisionedTargetMeetsNoStockOpenDuringTransfer(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	provisioned(t, ctx, dsn)
+	fx := buildMultiRevisionStore(t, ctx)
+	opens := countStockOpens(t)
+	if err := AssertTargetEmpty(ctx, dsn); err != nil {
+		t.Fatalf("assert empty: %v", err)
+	}
+	if got := opens.Load(); got != 0 {
+		t.Fatalf("the stock driver was opened %d times to assert a complete schema empty", got)
+	}
+	if _, err := Transfer(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, RequireProvisioned: true}); err != nil {
+		t.Fatalf("transfer into a provisioned target: %v", err)
+	}
+	if got := opens.Load(); got != 0 {
+		t.Fatalf("the stock driver was opened %d times during the import of a provisioned target", got)
+	}
+}
+
+// A database with no Plug schema is provisioned by the stock Open only when
+// allowed, exactly once, and a later import into it meets no Open.
+func TestFreshTargetIsProvisionedOnlyWhenAllowed(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	fx := buildMultiRevisionStore(t, ctx)
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(safeErr("open the target", err))
+	}
+	defer db.Close()
+	opens := countStockOpens(t)
+	if _, err = Transfer(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, RequireProvisioned: true}); !errors.Is(err, ErrTargetNotProvisioned) {
+		t.Fatalf("an unprovisioned target under RequireProvisioned: %v", err)
+	}
+	if opens.Load() != 0 || relationExists(t, ctx, db, "plug_postgres.meta") {
+		t.Fatalf("the refusal still ran the stock driver (%d opens) or created the schema", opens.Load())
+	}
+	if err = AssertTargetEmpty(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
+	if opens.Load() != 1 || !relationExists(t, ctx, db, "plug_postgres.meta") {
+		t.Fatalf("provisioning ran the stock driver %d times", opens.Load())
+	}
+	if _, err = TransferAndVerify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, RequireProvisioned: true}); err != nil {
+		t.Fatalf("transfer into the provisioned target: %v", err)
+	}
+	// The cold verification reopens the target once; the import and the earlier
+	// inspections did not.
+	if got := opens.Load(); got != 2 {
+		t.Fatalf("stock opens=%d, want 1 to provision and 1 for the cold verification", got)
+	}
+}
+
+// A schema that is only partly there is not a database this tool created, and the
+// stock Open would run schema statements against it. It is refused untouched.
+func TestPartlyInitializedSchemaIsRefusedUntouched(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	db := provisioned(t, ctx, dsn)
+	fx := buildMultiRevisionStore(t, ctx)
+	if _, err := db.ExecContext(ctx, `DROP TABLE plug_postgres.edge_property_facts`); err != nil {
+		t.Fatal(err)
+	}
+	opens := countStockOpens(t)
+	if _, err := Transfer(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn}); !errors.Is(err, ErrTargetNotProvisioned) {
+		t.Fatalf("transfer into a partly initialized schema: %v", err)
+	}
+	if err := AssertTargetEmpty(ctx, dsn); !errors.Is(err, ErrTargetNotProvisioned) {
+		t.Fatalf("assert empty on a partly initialized schema: %v", err)
+	}
+	if opens.Load() != 0 || relationExists(t, ctx, db, "plug_postgres.edge_property_facts") {
+		t.Fatalf("the refusal ran the stock driver (%d opens) or recreated the dropped table", opens.Load())
+	}
+}
+
+// A second run of the tool cannot finish an inspection while the first holds the
+// target, so it cannot act on a decision that went stale before its stock Open.
+func TestTransferGuardKeepsASecondRunOutUntilTheFirstEnds(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	fx := buildMultiRevisionStore(t, ctx)
+	guard, err := acquireTransferGuard(ctx, dsn, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.release()
+	if _, err = acquireTransferGuard(ctx, dsn, 200*time.Millisecond); !errors.Is(err, ErrTargetBusy) {
+		t.Fatalf("a second guard on one target: %v", err)
+	}
+	opens := countStockOpens(t)
+	started := time.Now()
+	if _, err = Transfer(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, FenceTimeout: 300 * time.Millisecond}); !errors.Is(err, ErrTargetBusy) {
+		t.Fatalf("a run while another run holds the target: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 20*time.Second {
+		t.Fatalf("the second run waited %s", elapsed)
+	}
+	if opens.Load() != 0 {
+		t.Fatalf("a run that was kept out still opened the stock driver %d times", opens.Load())
+	}
+	guard.release()
+	if _, err = TransferAndVerify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn}); err != nil {
+		t.Fatalf("transfer after the first run ended: %v", err)
+	}
+}
+
 // Table locks the fence does not take with NOWAIT are bounded by lock_timeout, so
 // a foreign DDL lock on a data table makes the attempt fail busy instead of wait.
 func TestFenceReportsBusyWhenAForeignLockBlocksATable(t *testing.T) {
@@ -1078,15 +1361,12 @@ func TestTransferKeepsDefinitionOnlyEdgePropertyCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a definition-only epoch must transfer and verify: %v", err)
 	}
+	// The fixture ends with provider checkpoints and an epoch that agree, so the
+	// definition read succeeds at head on both stores; the relation interval ends
+	// at revision 0, so the relation read is refused by both for the same reason.
 	api := receipt.API
-	if api.PropertyCoverage != 0 {
-		t.Fatalf("relation coverage was accepted although the epoch's relation interval ends at revision 0: %+v", api)
-	}
-	if api.PropertyDefinitions+api.PropertyCoverage+api.PropertyRefused != 2 {
-		t.Fatalf("both stock reads must be compared and counted: %+v", api)
-	}
-	if api.PropertyDefinitions == 0 {
-		t.Logf("the definition read was refused on both stores (the fixture's provider inventory moved after its epoch): %+v", api)
+	if api.PropertyDefinitions != 1 || api.PropertyCoverage != 0 || api.PropertyRefused != 1 {
+		t.Fatalf("want exactly one successful definition comparison and one matching relation refusal: %+v", api)
 	}
 }
 

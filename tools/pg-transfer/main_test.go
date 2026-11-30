@@ -33,14 +33,19 @@ func emptySQLite(t *testing.T) string {
 
 func TestUsageErrorsExitTwoWithoutTouchingAnything(t *testing.T) {
 	for name, args := range map[string][]string{
-		"no command":      {},
-		"unknown command": {"migrate"},
-		"missing sqlite":  {"transfer", "--postgres-dsn", "postgres://h/d"},
-		"missing dsn":     {"transfer", "--sqlite", "plug.db"},
-		"negative batch":  {"transfer", "--sqlite", "plug.db", "--postgres-dsn", "postgres://h/d", "--batch-rows", "-1"},
-		"skip on verify":  {"verify", "--sqlite", "plug.db", "--postgres-dsn", "postgres://h/d", "--skip-verify"},
-		"stray argument":  {"verify", "--sqlite", "plug.db", "--postgres-dsn", "postgres://h/d", "extra"},
-		"unknown flag":    {"verify", "--sqlite", "plug.db", "--no-such-flag"},
+		"no command":                     {},
+		"unknown command":                {"migrate"},
+		"missing sqlite":                 {"transfer", "--postgres-dsn", "postgres://h/d"},
+		"missing dsn":                    {"transfer", "--sqlite", "plug.db"},
+		"negative batch":                 {"transfer", "--sqlite", "plug.db", "--postgres-dsn", "postgres://h/d", "--batch-rows", "-1"},
+		"skip on verify":                 {"verify", "--sqlite", "plug.db", "--postgres-dsn", "postgres://h/d", "--skip-verify"},
+		"stray argument":                 {"verify", "--sqlite", "plug.db", "--postgres-dsn", "postgres://h/d", "extra"},
+		"unknown flag":                   {"verify", "--sqlite", "plug.db", "--no-such-flag"},
+		"provision with a source":        {"provision", "--sqlite", "plug.db", "--postgres-dsn", "postgres://h/d"},
+		"provision with a receipt":       {"provision", "--receipt", "r.json", "--postgres-dsn", "postgres://h/d"},
+		"provision with a transfer flag": {"provision", "--require-provisioned", "--postgres-dsn", "postgres://h/d"},
+		"provision without a dsn":        {"provision"},
+		"verify requiring provisioning":  {"verify", "--sqlite", "plug.db", "--postgres-dsn", "postgres://h/d", "--require-provisioned"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -169,6 +174,33 @@ func TestFailedConnectionOutputNeverCarriesTheCredential(t *testing.T) {
 	}
 }
 
+// provision never reads a SQLite store, and its failures carry no credential.
+func TestProvisionFailureNeverCarriesTheCredential(t *testing.T) {
+	password := strings.Repeat("p", 16) + "-synthetic"
+	user := "plug_user_synthetic"
+	dsn := "postgres://" + user + ":" + password + "@127.0.0.1:1/plugdb?sslmode=disable&connect_timeout=2"
+	env := func(key string) string {
+		if key == dsnEnv {
+			return dsn
+		}
+		return ""
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"provision"}, env, &stdout, &stderr); code != exitFailure {
+		t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+	}
+	for _, out := range []string{stdout.String(), stderr.String()} {
+		for _, secret := range []string{password, user, dsn} {
+			if strings.Contains(out, secret) {
+				t.Fatalf("output carries %q: %s", secret, out)
+			}
+		}
+	}
+	if !strings.Contains(stderr.String(), "provisioned=false") {
+		t.Fatalf("a failed provision does not say so: %q", stderr.String())
+	}
+}
+
 func TestFlagDSNIsAcceptedWithAWarning(t *testing.T) {
 	path := emptySQLite(t)
 	var stdout, stderr bytes.Buffer
@@ -197,6 +229,7 @@ func TestExitCodesFollowTheTypedFailure(t *testing.T) {
 		{context.Canceled, exitInterrupted},
 		{fmt.Errorf("wrapped: %w", pgtransfer.ErrTargetNotEmpty), exitNotEmpty},
 		{fmt.Errorf("wrapped: %w", pgtransfer.ErrTargetUnexpected), exitNotEmpty},
+		{fmt.Errorf("wrapped: %w", pgtransfer.ErrTargetNotProvisioned), exitNotEmpty},
 		{fmt.Errorf("wrapped: %w", pgtransfer.ErrTargetBusy), exitBusy},
 		{fmt.Errorf("wrapped: %w", pgtransfer.ErrParityMismatch), exitMismatch},
 		{fmt.Errorf("wrapped: %w", pgtransfer.ErrUnsupportedSource), exitSource},

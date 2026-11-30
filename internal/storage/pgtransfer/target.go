@@ -6,6 +6,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,9 @@ const (
 	// (postgres/store.go, Store.initialize). Every stock Open takes it before it
 	// runs a schema statement, so holding it excludes stock DDL and backfill.
 	migrationLock = "58193481276901"
+	// transferLock is this tool's own session-level advisory lock key, distinct
+	// from the stock driver's. Only runs of this tool take it.
+	transferLock = "58193481276902"
 )
 
 // targetDataTables are every PostgreSQL table that holds Plug data. The target
@@ -258,6 +262,10 @@ func checkEmpty(ctx context.Context, q queryer, existing map[string]bool) error 
 	return nil
 }
 
+// stockOpen is the stock driver's Open. It is a variable only so a test can count
+// the calls: a target that is already provisioned must meet none.
+var stockOpen = postgres.Open
+
 // openStock opens the target with the stock driver, as a cold start does, bounded
 // so a migration lock another session holds is reported busy instead of waited on
 // without end. The context only bounds the initialization; the returned store does
@@ -265,7 +273,7 @@ func checkEmpty(ctx context.Context, q queryer, existing map[string]bool) error 
 func openStock(ctx context.Context, dsn, phase string) (*postgres.Store, error) {
 	openCtx, cancel := context.WithTimeout(ctx, defaultProvisionTimeout)
 	defer cancel()
-	store, err := postgres.Open(openCtx, driver.Config{DSN: dsn})
+	store, err := stockOpen(openCtx, driver.Config{DSN: dsn})
 	if err != nil {
 		// Only this function's own bound means "busy": a connect timeout the DSN
 		// asked for also wraps a deadline error, and is a connection failure.
@@ -277,23 +285,122 @@ func openStock(ctx context.Context, dsn, phase string) (*postgres.Store, error) 
 	return store, nil
 }
 
-// provisionTarget makes sure the target has the Plug schema, without running any
-// stock DDL or backfill against an occupied, leased or unexpected database.
+// transferGuard serializes this tool's own runs against one target. It holds a
+// session-level advisory lock on a dedicated connection from before the first
+// inspection until the run ends, so a second run cannot finish its inspection
+// while the first is provisioning or importing, and then act on a decision that
+// went stale. The stock migration lock cannot do this: the stock Open takes it
+// only for its own transaction, after the inspection has released it. Closing the
+// guard's pool closes the connection, which releases the lock.
+//
+// It coordinates this tool with itself only. The import's own fence, and the
+// isolation the runbook requires, are what exclude every other session.
+type transferGuard struct {
+	conn *sql.Conn
+	db   *sql.DB
+}
+
+func acquireTransferGuard(ctx context.Context, dsn string, fence time.Duration) (*transferGuard, error) {
+	if fence <= 0 {
+		fence = defaultFenceTimeout
+	}
+	db, err := openTargetDB(dsn)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, safeErr("take the transfer lock", err)
+	}
+	deadline := time.Now().Add(fence)
+	for {
+		var got bool
+		if err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(`+transferLock+`)`).Scan(&got); err != nil {
+			_ = conn.Close()
+			_ = db.Close()
+			return nil, safeErr("take the transfer lock", err)
+		}
+		if got {
+			return &transferGuard{conn: conn, db: db}, nil
+		}
+		if ctx.Err() == nil && time.Now().After(deadline) {
+			_ = conn.Close()
+			_ = db.Close()
+			return nil, wrapKind(ErrTargetBusy, "another pg-transfer run on this target held the transfer lock for more than %s", fence)
+		}
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+			_ = db.Close()
+			return nil, safeErr("take the transfer lock", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// release ends the guard. Closing the pool closes the connection that holds the
+// session lock, so the lock cannot outlive the run even if the explicit unlock
+// were to fail.
+func (g *transferGuard) release() {
+	_ = g.conn.Close()
+	_ = g.db.Close()
+}
+
+// schemaState is what the pre-Open inspection found of the Plug schema.
+type schemaState int
+
+const (
+	// schemaFresh: the database holds no Plug relation at all.
+	schemaFresh schemaState = iota
+	// schemaComplete: every relation the stock schema creates exists.
+	schemaComplete
+)
+
+// classifySchema decides from the owned relations that exist whether the schema
+// is absent, complete, or in between. Only the first two are acceptable: a schema
+// in between is refused untouched, because the stock Open would run schema
+// statements against a database this tool cannot prove it created.
+func classifySchema(existing map[string]bool) (schemaState, error) {
+	var missing []string
+	for name := range ownedRelations {
+		if !existing[name] {
+			missing = append(missing, name)
+		}
+	}
+	switch {
+	case len(missing) == 0:
+		return schemaComplete, nil
+	case len(existing) == 0:
+		return schemaFresh, nil
+	}
+	sort.Strings(missing)
+	return schemaFresh, wrapKind(ErrTargetNotProvisioned, "the Plug schema is partly initialized (missing %s); it is refused untouched and no schema statement ran against it", strings.Join(missing, ", "))
+}
+
+// provisionTarget makes sure the target has the Plug schema, and runs a stock
+// schema statement only against a database that has none.
 //
 // It first inspects the catalog, every existing owned table and the lease,
-// read-only, while holding the stock migration lock so that no stock Open runs
-// schema statements beside it, and only then lets the stock driver initialize the
-// schema, exactly as a cold server start does, on a database proven to hold no
-// Plug data and no live lease. The inspection, the stock Open and the import are
-// separate transactions: the migration lock serializes this tool's own
-// invocations and every stock Open with one another, and the import re-proves
-// emptiness under its own locks, but nothing here can stop an unrelated session
-// from writing between the steps or from running DDL that does not take the
-// migration lock. The target must be a dedicated, isolated database from before
-// this step, or one an earlier isolated run already provisioned (a rollback or a
-// cancellation leaves the schema in place), so the import meets no schema
-// statement.
-func provisionTarget(ctx context.Context, dsn string, fence time.Duration) error {
+// read-only, while holding the stock migration lock so no stock Open runs schema
+// statements beside it. Then:
+//
+//   - a schema that is already complete is left alone. The stock driver is never
+//     opened and no schema statement of any kind runs against it, so a target
+//     that was provisioned ahead of the window meets no DDL at cutover;
+//   - a database with no Plug relation at all is initialized by the stock Open, as
+//     a cold start does, unless requireProvisioned forbids it;
+//   - anything in between is refused untouched (ErrTargetNotProvisioned).
+//
+// The inspection, the stock Open and the import are separate transactions. The
+// caller holds a transferGuard, which keeps a second run of this tool from
+// finishing its own inspection in between and acting on a decision that went
+// stale; the migration lock serializes every stock Open; and the import re-proves
+// emptiness and the lease under its own locks. Nothing here can stop an unrelated
+// session from writing between the steps, or from running DDL that does not take
+// the migration lock, so the target must be a dedicated, isolated database from
+// before this step.
+func provisionTarget(ctx context.Context, dsn string, fence time.Duration, requireProvisioned bool) error {
 	if fence <= 0 {
 		fence = defaultFenceTimeout
 	}
@@ -301,10 +408,16 @@ func provisionTarget(ctx context.Context, dsn string, fence time.Duration) error
 	if err != nil {
 		return err
 	}
-	err = inspectProvisioning(ctx, db, fence)
+	state, err := inspectProvisioning(ctx, db, fence)
 	_ = db.Close()
 	if err != nil {
 		return err
+	}
+	if state == schemaComplete {
+		return nil
+	}
+	if requireProvisioned {
+		return wrapKind(ErrTargetNotProvisioned, "the target holds no Plug schema and creating one is forbidden here; provision it first, in an isolated step (pg-transfer provision)")
 	}
 	store, err := openStock(ctx, dsn, "initialize target schema")
 	if err != nil {
@@ -318,35 +431,35 @@ func provisionTarget(ctx context.Context, dsn string, fence time.Duration) error
 
 // inspectProvisioning retries the pre-Open inspection while the migration lock or
 // a table is busy, up to fence, then reports the target busy.
-func inspectProvisioning(ctx context.Context, db *sql.DB, fence time.Duration) error {
+func inspectProvisioning(ctx context.Context, db *sql.DB, fence time.Duration) (schemaState, error) {
 	deadline := time.Now().Add(fence)
 	for {
-		err := inspectOnce(ctx, db, lockWait(deadline))
+		state, err := inspectOnce(ctx, db, lockWait(deadline))
 		if !errors.Is(err, errBusy) {
-			return err
+			return state, err
 		}
 		if ctx.Err() != nil {
-			return safeErr("inspect the target", ctx.Err())
+			return schemaFresh, safeErr("inspect the target", ctx.Err())
 		}
 		if time.Now().After(deadline) {
-			return wrapKind(ErrTargetBusy, "another session held the migration lock or a target table for more than %s; stop every other session on the target and retry", fence)
+			return schemaFresh, wrapKind(ErrTargetBusy, "another session held the migration lock or a target table for more than %s; stop every other session on the target and retry", fence)
 		}
 		select {
 		case <-ctx.Done():
-			return safeErr("inspect the target", ctx.Err())
+			return schemaFresh, safeErr("inspect the target", ctx.Err())
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }
 
-func inspectOnce(ctx context.Context, db *sql.DB, wait time.Duration) error {
+func inspectOnce(ctx context.Context, db *sql.DB, wait time.Duration) (schemaState, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
 	if err != nil {
-		return safeErr("begin the target inspection", err)
+		return schemaFresh, safeErr("begin the target inspection", err)
 	}
 	defer tx.Rollback()
 	if err = takeMigrationLock(ctx, tx, wait); err != nil {
-		return err
+		return schemaFresh, err
 	}
 	existing, err := inspectCatalog(ctx, tx)
 	if err == nil {
@@ -356,9 +469,12 @@ func inspectOnce(ctx context.Context, db *sql.DB, wait time.Duration) error {
 		err = checkLeaseIdle(ctx, tx)
 	}
 	if lockBusy(err) {
-		return errBusy
+		return schemaFresh, errBusy
 	}
-	return err
+	if err != nil {
+		return schemaFresh, err
+	}
+	return classifySchema(existing)
 }
 
 // checkLeaseIdle refuses a target whose lease row is held and unexpired. It
@@ -567,12 +683,20 @@ func beginFenced(ctx context.Context, db *sql.DB, timeout time.Duration, entered
 	}
 }
 
-// AssertTargetEmpty initializes the target schema if needed, then proves it
-// holds no Plug data and no live lease, without writing any. It returns an error
-// satisfying errors.Is(err, ErrTargetNotEmpty) when it does. An occupied, leased
-// or unexpected database is refused before any schema statement runs.
+// AssertTargetEmpty initializes the target schema if the database has none, then
+// proves the target holds no Plug data and no live lease, without writing any. It
+// returns an error satisfying errors.Is(err, ErrTargetNotEmpty) when it does. An
+// occupied, leased, unexpected or partly initialized database is refused before
+// any schema statement runs, and a complete schema meets none. It is the
+// provisioning step of a cutover: run it once, in isolation, ahead of the window,
+// and Options.RequireProvisioned then guarantees the transfer runs no DDL.
 func AssertTargetEmpty(ctx context.Context, dsn string) error {
-	if err := provisionTarget(ctx, dsn, 0); err != nil {
+	guard, err := acquireTransferGuard(ctx, dsn, 0)
+	if err != nil {
+		return err
+	}
+	defer guard.release()
+	if err = provisionTarget(ctx, dsn, 0, false); err != nil {
 		return err
 	}
 	db, err := openTargetDB(dsn)

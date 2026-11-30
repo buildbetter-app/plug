@@ -27,7 +27,11 @@ const (
 // A renewal that fails, or a lease the driver reports lost, cancels the pass's
 // context with ErrLeaseLost as its cause and is returned by stop. stop ends the
 // goroutine and waits for it, so the lease can be released with no heartbeat
-// left in flight.
+// left in flight, and then looks at the driver's loss signal once more, itself:
+// the goroutine may have been stopped, or have had its renewal cancelled, at the
+// moment the driver signalled, and a loss it did not see must still fail the pass.
+// The check is the lease's validity point: nothing that happens after it, not
+// even a release that clears an expired epoch, can make the pass pass.
 type leaseKeeper struct {
 	lease    driver.ActiveLease
 	cancel   context.CancelCauseFunc
@@ -68,7 +72,9 @@ func (k *leaseKeeper) run(every time.Duration) {
 			err := k.lease.Renew(renewCtx)
 			cancel()
 			if err != nil {
-				if k.runCtx.Err() != nil {
+				// A renewal cancelled because the keeper is stopping is no loss, unless
+				// the driver signalled one, or fenced the lease, while it was in flight.
+				if k.runCtx.Err() != nil && !k.lossSignalled(err) {
 					return
 				}
 				k.fail(leaseLossError(err))
@@ -92,13 +98,34 @@ func (k *leaseKeeper) fail(err error) {
 	}
 }
 
+// lossSignalled reports whether the driver has already signalled the lease lost,
+// or the failed renewal says it was fenced. It never blocks.
+func (k *leaseKeeper) lossSignalled(renewErr error) bool {
+	var fenced driver.ErrFenced
+	if renewErr != nil && errors.As(renewErr, &fenced) {
+		return true
+	}
+	select {
+	case <-k.lease.Lost():
+		return true
+	default:
+		return false
+	}
+}
+
 // stop ends renewal, waits for the goroutine, and reports how many renewals
-// succeeded and the loss, if one occurred. It is safe to call more than once.
+// succeeded and the loss, if one occurred. After the goroutine has ended it checks
+// the driver's loss signal itself, so a loss signalled before or during stop is
+// always reported, whichever way the goroutine's select went. It is safe to call
+// more than once.
 func (k *leaseKeeper) stop() (renewals uint64, err error) {
 	k.once.Do(func() {
 		close(k.stopCh)
 		k.runStop()
 		<-k.done
+		if k.lossSignalled(nil) {
+			k.fail(leaseLossError(nil))
+		}
 	})
 	k.mu.Lock()
 	defer k.mu.Unlock()
