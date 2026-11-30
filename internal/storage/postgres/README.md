@@ -26,13 +26,22 @@ data lock set; successful publication alone advances it. One SQL transaction
 publishes records, tombstones, versions, blobs, derived rows, predicate bumps,
 the complete changeset and any replay receipt.
 
-Checkpoint state follows one lock order: the lease fence and Head, then the
-per-key advisory locks in key order, then the checkpoints table gate (SHARE for
-a complete-inventory fence or property build, ROW EXCLUSIVE for a writer), then
-record rows. A record-guarded save takes the gate before its record FOR SHARE,
-and a graph commit takes the gate before writing records, so the two cannot
-deadlock. The gate is the table lock checkpoint DML already needs, so the
+Runtime DML transactions that touch checkpoint state follow one lock order: the
+lease fence and Head, then the per-key advisory locks in key order, then the
+checkpoints table gate (SHARE for a complete-inventory fence, a property build
+or a restore's target-empty proof; ROW EXCLUSIVE for a writer), then record
+rows. A record-guarded save takes the gate before its record FOR SHARE, and
+graph commits, offline history publication and streaming history publication
+take it before writing records, so they cannot deadlock. A restore takes SHARE
+before it reads target emptiness, so a plain checkpoint save cannot slip into
+the empty target. The gate is the table lock checkpoint DML already needs, so the
 complete-inventory and first-insert absence proofs are unchanged.
+
+This order does not cover concurrent multi-relation DDL. `Open`'s additive
+schema DDL and backfill, and any out-of-band `ALTER TABLE` or `CREATE INDEX`,
+take ACCESS EXCLUSIVE locks on several relations in an unrelated order. `Open`'s
+advisory lock serializes initializers with each other, not with live writers.
+Run initialization and maintenance with every writer quiesced.
 
 Every publication holds the lease ownership key FOR KEY SHARE until SQL COMMIT.
 The unique ownership index makes acquisition and release conflict with this
@@ -101,5 +110,7 @@ Additional tests cover reopen persistence, independent SQL sessions, a late
 engine error rolling back every data family, 24 concurrent snapshots, numeric
 boundaries, expiry, pending receipt recovery after an SQL finalizer error, and
 takeover during graph/no-op/checkpoint/finalizer writes. Two-session tests park
-a graph commit with an inventory fence and a record-guarded checkpoint save at
-the record/gate boundary, then require no SQLSTATE 40P01 and exact outcomes.
+a graph commit with an inventory fence, or a property build with no explicit
+inventory guard, and a record-guarded checkpoint save at the record/gate
+boundary, then require no SQLSTATE 40P01 and exact outcomes. Each scenario runs
+under one bounded context with a lease that outlives it.

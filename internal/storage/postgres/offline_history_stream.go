@@ -112,7 +112,7 @@ func (s *historyStreamStage) Publish(ctx context.Context, proof driver.OfflineHi
 	if t.meta != s.binding.Current {
 		return zero, driver.ErrRestoreCommitConflict{Cause: driver.ErrConflict}
 	}
-	if err := t.restoreEmpty(ctx); err != nil {
+	if err := t.restoreEmptyFenced(ctx); err != nil {
 		return zero, err
 	}
 	if err := t.validatePredicates(ctx); err != nil {

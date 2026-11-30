@@ -4,18 +4,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // These tests synchronize two real sessions at the record-lock / checkpoint
-// inventory boundary. A BEFORE row trigger parks one statement behind a session
-// advisory lock owned by the test. The trigger fires before the row is locked or
-// stored, so the parked statement holds only the locks it took earlier.
+// gate boundary. Each scenario owns one bounded context. The fixture lease
+// outlives that budget because the driver does not renew a lease by itself.
+// freshDSN is the shared fixture helper and keeps its own database round trips.
 const (
+	lockOrderBudget         = 30 * time.Second
+	lockOrderCleanup        = 5 * time.Second
+	lockOrderLeaseTTL       = 2 * time.Minute
 	lockOrderRecordGate     = 440021
 	lockOrderCheckpointGate = 440022
 	lockOrderMethod         = "checkpoint.lock_order"
@@ -24,9 +29,156 @@ const (
 	lockOrderDeadlock       = "40P01"
 )
 
-func lockOrderGate(t *testing.T, ctx context.Context, s *Store, table, events string, id int) func() {
+// lockOrderContext bounds one scenario. Its cancellation is registered first,
+// so it runs last: every fixture, transaction and gate is torn down while the
+// context is still live, and never races database/sql's cancellation rollback.
+func lockOrderContext(t *testing.T) context.Context {
 	t.Helper()
-	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`CREATE FUNCTION plug_postgres.lock_order_gate_%[1]d() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_advisory_xact_lock(%[1]d); RETURN NEW; END$$; CREATE TRIGGER lock_order_gate_%[1]d BEFORE %[2]s ON plug_postgres.%[3]s FOR EACH ROW EXECUTE FUNCTION plug_postgres.lock_order_gate_%[1]d()`, id, events, table)); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), lockOrderBudget)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+type lockOrderFixture struct {
+	t *testing.T
+	s *Store
+	l driver.ActiveLease
+}
+
+func newLockOrderFixture(t *testing.T, ctx context.Context) *lockOrderFixture {
+	t.Helper()
+	s, err := Open(ctx, driver.Config{DSN: freshDSN(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	l, err := s.Lease(ctx, "lock-order", lockOrderLeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup, done := context.WithTimeout(context.Background(), lockOrderCleanup)
+		defer done()
+		if err := l.Release(cleanup); err != nil {
+			t.Error(err)
+		}
+	})
+	return &lockOrderFixture{t: t, s: s, l: l}
+}
+
+func (fx *lockOrderFixture) meta(ctx context.Context) driver.Meta {
+	fx.t.Helper()
+	meta, err := fx.s.Meta(ctx)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	return meta
+}
+
+func (fx *lockOrderFixture) seed(ctx context.Context, id, body string) model.Changeset {
+	fx.t.Helper()
+	entry, err := conformance.Seed(ctx, fx.s, fx.l, driver.ChangesetHeader{}, []conformance.FixtureChange{{Ref: testRef(id), Kind: "test", Op: model.OpPatch, Body: []byte(body)}})
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	return entry
+}
+
+// begin locks ref and takes Head, like beginTest, with every call bound to ctx.
+func (fx *lockOrderFixture) begin(ctx context.Context, ref driver.Ref) (driver.WriteTx, driver.ChangesetHeader) {
+	fx.t.Helper()
+	key := testLock(ref)
+	tx, err := fx.s.Write(ctx, fx.l)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	fx.t.Cleanup(func() {
+		if err := tx.Close(); err != nil {
+			fx.t.Error(err)
+		}
+	})
+	if _, err = tx.Lock(ctx, []driver.LockRequest{{Key: key, Mode: driver.LockUpdate}}); err != nil {
+		fx.t.Fatal(err)
+	}
+	if _, err = tx.Head(ctx); err != nil {
+		fx.t.Fatal(err)
+	}
+	return tx, driver.ChangesetHeader{Incarnation: fx.meta(ctx).Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "system", ID: "postgres-test"}, LockKeys: []driver.LockKey{key}}
+}
+
+// stageCommit stages an update of ref. A non-nil inventory also proves the
+// complete checkpoint inventory equals it. Head is held on return.
+func (fx *lockOrderFixture) stageCommit(ctx context.Context, ref driver.Ref, from model.Revision, body, idempotencyKey string, inventory map[string]uint64) (driver.WriteTx, driver.ChangesetHeader) {
+	fx.t.Helper()
+	tx, h := fx.begin(ctx, ref)
+	if err := tx.Put(ctx, driver.Record{Ref: ref, Kind: "test", Body: []byte(body)}); err != nil {
+		fx.t.Fatal(err)
+	}
+	if inventory != nil {
+		if err := tx.(driver.CheckpointInventoryGuardTx).ExpectCheckpointInventory(ctx, inventory); err != nil {
+			fx.t.Fatal(err)
+		}
+	}
+	h.Changes = []model.ChangeRecord{{Ref: ref, Op: model.OpPatch, FromRevision: from}}
+	if idempotencyKey != "" {
+		h.IdempotencyKey, h.Method, h.RequestHash = idempotencyKey, lockOrderMethod, lockOrderRequestHash
+	}
+	return tx, h
+}
+
+// stageBuild stages a property build with no explicit inventory guard. It is
+// complete and empty: no sources, providers or declarations.
+func (fx *lockOrderFixture) stageBuild(ctx context.Context, ref driver.Ref, from model.Revision, body string) (driver.WriteTx, driver.ChangesetHeader) {
+	fx.t.Helper()
+	tx, h := fx.stageCommit(ctx, ref, from, body, "", nil)
+	meta := fx.meta(ctx)
+	build := driver.EdgePropertyBuild{
+		PublicationDigest: strings.Repeat("c", 64),
+		Base:              driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head},
+		OntologyDigest:    strings.Repeat("a", 64),
+	}
+	if err := tx.(driver.EdgePropertyIndexWriter).StageEdgePropertyIndex(ctx, build); err != nil {
+		fx.t.Fatal(err)
+	}
+	return tx, h
+}
+
+func (fx *lockOrderFixture) reader(ctx context.Context) driver.Reader {
+	fx.t.Helper()
+	r, err := fx.s.Read(ctx, driver.View{Incarnation: fx.meta(ctx).Incarnation})
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	fx.t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			fx.t.Error(err)
+		}
+	})
+	return r
+}
+
+func (fx *lockOrderFixture) record(ctx context.Context, ref driver.Ref) driver.Record {
+	fx.t.Helper()
+	records, err := fx.reader(ctx).Get(ctx, []driver.Ref{ref})
+	if err != nil || len(records) != 1 {
+		fx.t.Fatalf("record %s readback=%v err=%v", ref.ID, records, err)
+	}
+	return records[0]
+}
+
+// lockOrderGate parks the first matching row insert behind a session advisory
+// lock the test owns. The trigger is BEFORE INSERT only. For INSERT ... ON
+// CONFLICT DO UPDATE, PostgreSQL runs BEFORE INSERT row triggers before it
+// checks for a conflict and before it locks the existing row, so a parked
+// upsert holds only its table locks. A BEFORE UPDATE trigger would run later,
+// after that row lock, and would park the statement at the wrong boundary.
+func lockOrderGate(t *testing.T, ctx context.Context, s *Store, table string, id int) func(context.Context) {
+	t.Helper()
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`CREATE FUNCTION plug_postgres.lock_order_gate_%[1]d() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_advisory_xact_lock(%[1]d); RETURN NEW; END$$; CREATE TRIGGER lock_order_gate_%[1]d BEFORE INSERT ON plug_postgres.%[2]s FOR EACH ROW EXECUTE FUNCTION plug_postgres.lock_order_gate_%[1]d()`, id, table)); err != nil {
 		t.Fatal(err)
 	}
 	gate, err := s.db.Conn(ctx)
@@ -38,19 +190,64 @@ func lockOrderGate(t *testing.T, ctx context.Context, s *Store, table, events st
 		t.Fatal(err)
 	}
 	released := false
-	release := func() {
+	release := func(ctx context.Context) {
 		if released {
 			return
 		}
 		released = true
-		cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
-		defer done()
-		if _, err := gate.ExecContext(cleanup, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, id)); err != nil {
+		var unlocked bool
+		if err := gate.QueryRowContext(ctx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, id)).Scan(&unlocked); err != nil {
 			t.Error(err)
+		} else if !unlocked {
+			t.Errorf("gate %d was not held by the test session", id)
 		}
 		_ = gate.Close()
 	}
-	t.Cleanup(release)
+	t.Cleanup(func() {
+		cleanup, done := context.WithTimeout(context.Background(), lockOrderCleanup)
+		defer done()
+		release(cleanup)
+	})
+	return release
+}
+
+// holdLockOrderRecord pins ref's record row FOR UPDATE in a session the test
+// owns, so a writer or a record guard queues behind it deterministically.
+func holdLockOrderRecord(t *testing.T, ctx context.Context, s *Store, ref driver.Ref) func(context.Context) {
+	t.Helper()
+	id, err := recordKey(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pin.ExecContext(ctx, `BEGIN`); err != nil {
+		_ = pin.Close()
+		t.Fatal(err)
+	}
+	var found int
+	if err = pin.QueryRowContext(ctx, `SELECT 1 FROM plug_postgres.records WHERE key=$1 FOR UPDATE`, []byte(id)).Scan(&found); err != nil {
+		_ = pin.Close()
+		t.Fatal(err)
+	}
+	released := false
+	release := func(ctx context.Context) {
+		if released {
+			return
+		}
+		released = true
+		if _, err := pin.ExecContext(ctx, `ROLLBACK`); err != nil {
+			t.Error(err)
+		}
+		_ = pin.Close()
+	}
+	t.Cleanup(func() {
+		cleanup, done := context.WithTimeout(context.Background(), lockOrderCleanup)
+		defer done()
+		release(cleanup)
+	})
 	return release
 }
 
@@ -67,9 +264,22 @@ func lockOrderTableWaiting(mode string) string {
 	return fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='relation' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='plug_postgres.checkpoints'::regclass AND mode='%s' AND NOT granted)`, mode)
 }
 
-func waitLockOrder(t *testing.T, ctx context.Context, s *Store, what, query string) {
+// A writer that queues behind a pinned row waits on that row's transaction id.
+const lockOrderRowWaiting = `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='transactionid' AND NOT granted)`
+
+// waitLockOrder polls until query is true. Every pending session must still be
+// running; one that finishes early fails at once with its real outcome instead
+// of leaving the poll to time out.
+func waitLockOrder(t *testing.T, ctx context.Context, s *Store, what, query string, pending ...<-chan lockOrderResult) {
 	t.Helper()
 	for {
+		for _, done := range pending {
+			select {
+			case r := <-done:
+				t.Fatalf("a session finished before %s: sqlstate=%q err=%v", what, r.state(), r.err)
+			default:
+			}
+		}
 		var ok bool
 		if err := s.db.QueryRowContext(ctx, query).Scan(&ok); err != nil {
 			t.Fatal(err)
@@ -111,7 +321,6 @@ func saveLockOrder(ctx context.Context, s *Store, l driver.ActiveLease, key stri
 	return done
 }
 
-// A session that has not finished is a failure only if the test needs it done.
 func awaitLockOrder(t *testing.T, ctx context.Context, name string, done <-chan lockOrderResult) lockOrderResult {
 	t.Helper()
 	select {
@@ -140,24 +349,6 @@ func requireNotFinished(t *testing.T, name string, done <-chan lockOrderResult) 
 	}
 }
 
-// stageLockOrderCommit locks and stages a graph update that proves the complete
-// checkpoint inventory equals inventory. Head is held on return.
-func stageLockOrderCommit(t *testing.T, ctx context.Context, s *Store, l driver.ActiveLease, ref driver.Ref, from model.Revision, body, idempotencyKey string, inventory map[string]uint64) (driver.WriteTx, driver.ChangesetHeader) {
-	t.Helper()
-	tx, h := beginTest(t, s, l, testLock(ref))
-	if err := tx.Put(ctx, driver.Record{Ref: ref, Kind: "test", Body: []byte(body)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.(driver.CheckpointInventoryGuardTx).ExpectCheckpointInventory(ctx, inventory); err != nil {
-		t.Fatal(err)
-	}
-	h.Changes = []model.ChangeRecord{{Ref: ref, Op: model.OpPatch, FromRevision: from}}
-	if idempotencyKey != "" {
-		h.IdempotencyKey, h.Method, h.RequestHash = idempotencyKey, lockOrderMethod, lockOrderRequestHash
-	}
-	return tx, h
-}
-
 func lockOrderNextRevision(t *testing.T, head model.Revision) model.Revision {
 	t.Helper()
 	n, err := head.Uint64()
@@ -179,40 +370,35 @@ func TestRecordGuardedCheckpointSaveDoesNotDeadlockInventoryCommit(t *testing.T)
 		{name: "different_record"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			s := openTest(t, freshDSN(t))
-			l := testLease(t, s)
+			ctx := lockOrderContext(t)
+			fx := newLockOrderFixture(t, ctx)
 			graphRef := testRef("pl-lock-order-graph")
-			graphSeed := seedTest(t, s, l, graphRef.ID, `{"value":1}`)
+			graphSeed := fx.seed(ctx, graphRef.ID, `{"value":1}`)
 			guardRef, guardRevision := graphRef, graphSeed.Revision
 			if !tc.sameRecord {
 				guardRef = testRef("pl-lock-order-guard")
-				guardRevision = seedTest(t, s, l, guardRef.ID, `{"value":1}`).Revision
+				guardRevision = fx.seed(ctx, guardRef.ID, `{"value":1}`).Revision
 			}
-			meta, err := s.Meta(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
+			meta := fx.meta(ctx)
 			want := lockOrderNextRevision(t, meta.Head)
 			const key = "lock-order-guarded"
 			payload := []byte("guarded payload")
 
 			// Session G: complete-inventory graph commit, parked at its record write
 			// after taking the inventory gate and before locking the record row.
-			releaseRecords := lockOrderGate(t, ctx, s, "records", "INSERT OR UPDATE", lockOrderRecordGate)
-			tx, h := stageLockOrderCommit(t, ctx, s, l, graphRef, graphSeed.Revision, `{"value":2}`, "lock-order-graph", map[string]uint64{})
+			releaseRecords := lockOrderGate(t, ctx, fx.s, "records", lockOrderRecordGate)
+			tx, h := fx.stageCommit(ctx, graphRef, graphSeed.Revision, `{"value":2}`, "lock-order-graph", map[string]uint64{})
 			graph := commitLockOrder(ctx, tx, h)
-			waitLockOrder(t, ctx, s, "graph commit parked at its record write", lockOrderGateWaiting(lockOrderRecordGate))
+			waitLockOrder(t, ctx, fx.s, "graph commit parked at its record write", lockOrderGateWaiting(lockOrderRecordGate), graph)
 
 			// Session C: record-guarded save of another key. It must wait for the
 			// checkpoints gate; before the fix it had already locked its record.
-			save := saveLockOrder(ctx, s, l, key, payload, guardRef, guardRevision, meta.Incarnation)
-			waitLockOrder(t, ctx, s, "record-guarded save waiting for the checkpoints gate", lockOrderTableWaiting("RowExclusiveLock"))
+			save := saveLockOrder(ctx, fx.s, fx.l, key, payload, guardRef, guardRevision, meta.Incarnation)
+			waitLockOrder(t, ctx, fx.s, "record-guarded save waiting for the checkpoints gate", lockOrderTableWaiting("RowExclusiveLock"), graph, save)
 			requireNotFinished(t, "graph commit", graph)
 			requireNotFinished(t, "record-guarded save", save)
 
-			releaseRecords()
+			releaseRecords(ctx)
 			graphResult := awaitLockOrder(t, ctx, "graph commit", graph)
 			saveResult := awaitLockOrder(t, ctx, "record-guarded save", save)
 			requireNoLockOrderDeadlock(t, graphResult, saveResult)
@@ -220,7 +406,7 @@ func TestRecordGuardedCheckpointSaveDoesNotDeadlockInventoryCommit(t *testing.T)
 			if graphResult.err != nil || graphResult.entry.Revision.String() != want.String() {
 				t.Fatalf("graph commit=%+v err=%v want revision %s", graphResult.entry, graphResult.err, want)
 			}
-			loaded, err := s.LoadCheckpoint(ctx, key)
+			loaded, err := fx.s.LoadCheckpoint(ctx, key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -233,29 +419,76 @@ func TestRecordGuardedCheckpointSaveDoesNotDeadlockInventoryCommit(t *testing.T)
 			} else if saveResult.err != nil || saveResult.checkpoint.Generation != 1 || string(saveResult.checkpoint.Payload) != string(payload) || loaded.Generation != 1 || string(loaded.Payload) != string(payload) {
 				t.Fatalf("record-guarded save on an unrelated record: result=%+v loaded=%+v", saveResult, loaded)
 			}
-			records, err := testRead(t, s, nil).Get(ctx, []driver.Ref{graphRef})
-			if err != nil || len(records) != 1 || string(records[0].Body) != `{"value":2}` || records[0].Revision.String() != want.String() {
-				t.Fatalf("graph record readback=%+v err=%v", records, err)
+			if got := fx.record(ctx, graphRef); string(got.Body) != `{"value":2}` || got.Revision.String() != want.String() {
+				t.Fatalf("graph record readback=%+v", got)
 			}
 
 			// An exact retry returns the stored result without fencing the inventory
 			// again, although the checkpoint inventory may have changed since.
-			replayTx, replayHeader := stageLockOrderCommit(t, ctx, s, l, graphRef, graphSeed.Revision, `{"value":2}`, "lock-order-graph", map[string]uint64{})
+			replayTx, replayHeader := fx.stageCommit(ctx, graphRef, graphSeed.Revision, `{"value":2}`, "lock-order-graph", map[string]uint64{})
 			replayed, err := replayTx.Commit(ctx, replayHeader)
 			if err != nil || replayed.Revision.String() != want.String() || replayed.IdempotencyKey != "lock-order-graph" {
 				t.Fatalf("replay=%+v err=%v", replayed, err)
 			}
-			receipt, err := testRead(t, s, nil).IdempotencyByKey(ctx, lockOrderPrincipal, "", lockOrderMethod, "lock-order-graph")
+			receipt, err := fx.reader(ctx).IdempotencyByKey(ctx, lockOrderPrincipal, "", lockOrderMethod, "lock-order-graph")
 			if err != nil || receipt == nil || receipt.RequestHash != lockOrderRequestHash || receipt.Changeset.Revision.String() != want.String() {
 				t.Fatalf("receipt readback=%+v err=%v", receipt, err)
 			}
-			after, err := s.Meta(ctx)
-			if err != nil || after.Head.String() != want.String() {
-				t.Fatalf("head after replay=%v err=%v want %s", after.Head, err, want)
+			if after := fx.meta(ctx); after.Head.String() != want.String() {
+				t.Fatalf("head after replay=%v want %s", after.Head, want)
 			}
 			t.Logf("LOCK_ORDER deadlocks=0 graph_sqlstate=%q save_sqlstate=%q save_outcome=%v", graphResult.state(), saveResult.state(), saveResult.err)
 		})
 	}
+}
+
+// A property build proves the complete provider inventory in PublishProperties,
+// after the record write. Its SHARE gate must already be held before that
+// write, or it would wait for the gate while holding a record row that a
+// record-guarded save needs, with no explicit inventory guard to hide it.
+func TestPropertyBuildCommitDoesNotDeadlockRecordGuardedCheckpointSave(t *testing.T) {
+	ctx := lockOrderContext(t)
+	fx := newLockOrderFixture(t, ctx)
+	ref := testRef("pl-lock-order-build")
+	seeded := fx.seed(ctx, ref.ID, `{"value":1}`)
+	meta := fx.meta(ctx)
+	want := lockOrderNextRevision(t, meta.Head)
+	const key = "lock-order-build-guarded"
+
+	// The pinned row parks the build commit at its record write. The commit has
+	// already passed its checkpoint gate; the save queues behind it second.
+	releaseRow := holdLockOrderRecord(t, ctx, fx.s, ref)
+	tx, h := fx.stageBuild(ctx, ref, seeded.Revision, `{"value":2}`)
+	graph := commitLockOrder(ctx, tx, h)
+	waitLockOrder(t, ctx, fx.s, "build commit waiting on the pinned record row", lockOrderRowWaiting, graph)
+	save := saveLockOrder(ctx, fx.s, fx.l, key, []byte("guarded payload"), ref, seeded.Revision, meta.Incarnation)
+	waitLockOrder(t, ctx, fx.s, "record-guarded save waiting for the checkpoints gate", lockOrderTableWaiting("RowExclusiveLock"), graph, save)
+	requireNotFinished(t, "build commit", graph)
+	requireNotFinished(t, "record-guarded save", save)
+
+	releaseRow(ctx)
+	graphResult := awaitLockOrder(t, ctx, "build commit", graph)
+	saveResult := awaitLockOrder(t, ctx, "record-guarded save", save)
+	requireNoLockOrderDeadlock(t, graphResult, saveResult)
+
+	if graphResult.err != nil || graphResult.entry.Revision.String() != want.String() {
+		t.Fatalf("build commit=%+v err=%v want revision %s", graphResult.entry, graphResult.err, want)
+	}
+	loaded, err := fx.s.LoadCheckpoint(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(saveResult.err, driver.ErrConflict) || loaded.Generation != 0 {
+		t.Fatalf("record-guarded save on the rebuilt record: result=%+v loaded=%+v", saveResult, loaded)
+	}
+	var epochs int
+	if err := fx.s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plug_postgres.edge_property_epochs`).Scan(&epochs); err != nil || epochs != 1 {
+		t.Fatalf("published property epochs=%d err=%v", epochs, err)
+	}
+	if got := fx.record(ctx, ref); string(got.Body) != `{"value":2}` || got.Revision.String() != want.String() {
+		t.Fatalf("build record readback=%+v", got)
+	}
+	t.Logf("LOCK_ORDER property_build=true deadlocks=0 build_sqlstate=%q save_sqlstate=%q save_outcome=%v", graphResult.state(), saveResult.state(), saveResult.err)
 }
 
 // A writer that is already inside its first insert of an unlisted namespace
@@ -270,29 +503,24 @@ func TestInventoryFenceSeesRecordGuardedFirstInsert(t *testing.T) {
 		{name: "inventory_and_key_guard", keyGuard: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			s := openTest(t, freshDSN(t))
-			l := testLease(t, s)
+			ctx := lockOrderContext(t)
+			fx := newLockOrderFixture(t, ctx)
 			graphRef, guardRef := testRef("pl-lock-order-inventory"), testRef("pl-lock-order-first")
-			graphSeed := seedTest(t, s, l, graphRef.ID, `{"value":1}`)
-			guardSeed := seedTest(t, s, l, guardRef.ID, `{"value":1}`)
-			meta, err := s.Meta(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
+			graphSeed := fx.seed(ctx, graphRef.ID, `{"value":1}`)
+			guardSeed := fx.seed(ctx, guardRef.ID, `{"value":1}`)
+			meta := fx.meta(ctx)
 			const key = "lock-order-first-insert"
 			payload := []byte("first insert")
 
 			// Session C: first insert of an absent key, parked inside its INSERT
 			// holding the key lock, the checkpoints gate and its record guard.
-			releaseInsert := lockOrderGate(t, ctx, s, "checkpoints", "INSERT", lockOrderCheckpointGate)
-			save := saveLockOrder(ctx, s, l, key, payload, guardRef, guardSeed.Revision, meta.Incarnation)
-			waitLockOrder(t, ctx, s, "first insert parked inside its INSERT", lockOrderGateWaiting(lockOrderCheckpointGate))
+			releaseInsert := lockOrderGate(t, ctx, fx.s, "checkpoints", lockOrderCheckpointGate)
+			save := saveLockOrder(ctx, fx.s, fx.l, key, payload, guardRef, guardSeed.Revision, meta.Incarnation)
+			waitLockOrder(t, ctx, fx.s, "first insert parked inside its INSERT", lockOrderGateWaiting(lockOrderCheckpointGate), save)
 
 			// Session G: its complete inventory proves the key absent. It cannot
 			// complete that proof while the unseen insert is in flight.
-			tx, h := stageLockOrderCommit(t, ctx, s, l, graphRef, graphSeed.Revision, `{"value":2}`, "", map[string]uint64{})
+			tx, h := fx.stageCommit(ctx, graphRef, graphSeed.Revision, `{"value":2}`, "", map[string]uint64{})
 			wait := lockOrderTableWaiting("ShareLock")
 			if tc.keyGuard {
 				if err := tx.(driver.CheckpointGuardTx).ExpectCheckpoint(ctx, key, 0); err != nil {
@@ -301,11 +529,11 @@ func TestInventoryFenceSeesRecordGuardedFirstInsert(t *testing.T) {
 				wait = lockOrderKeyWaiting(lockOrderCheckpointGate)
 			}
 			graph := commitLockOrder(ctx, tx, h)
-			waitLockOrder(t, ctx, s, "inventory fence waiting for the in-flight first insert", wait)
+			waitLockOrder(t, ctx, fx.s, "inventory fence waiting for the in-flight first insert", wait, graph, save)
 			requireNotFinished(t, "inventory commit", graph)
 			requireNotFinished(t, "first insert", save)
 
-			releaseInsert()
+			releaseInsert(ctx)
 			saveResult := awaitLockOrder(t, ctx, "first insert", save)
 			graphResult := awaitLockOrder(t, ctx, "inventory commit", graph)
 			requireNoLockOrderDeadlock(t, graphResult, saveResult)
@@ -318,22 +546,20 @@ func TestInventoryFenceSeesRecordGuardedFirstInsert(t *testing.T) {
 			if err := tx.Close(); err != nil {
 				t.Fatal(err)
 			}
-			after, err := s.Meta(ctx)
-			if err != nil || after.Head.String() != meta.Head.String() {
-				t.Fatalf("refused commit moved head: %v err=%v want %s", after.Head, err, meta.Head)
+			if after := fx.meta(ctx); after.Head.String() != meta.Head.String() {
+				t.Fatalf("refused commit moved head: %v want %s", after.Head, meta.Head)
 			}
-			loaded, err := s.LoadCheckpoint(ctx, key)
+			loaded, err := fx.s.LoadCheckpoint(ctx, key)
 			if err != nil || loaded.Generation != 1 || string(loaded.Payload) != string(payload) {
 				t.Fatalf("checkpoint readback=%+v err=%v", loaded, err)
 			}
-			records, err := testRead(t, s, nil).Get(ctx, []driver.Ref{graphRef})
-			if err != nil || len(records) != 1 || string(records[0].Body) != `{"value":1}` {
-				t.Fatalf("refused commit changed the record: %+v err=%v", records, err)
+			if got := fx.record(ctx, graphRef); string(got.Body) != `{"value":1}` {
+				t.Fatalf("refused commit changed the record: %+v", got)
 			}
 
 			// The corrected inventory now commits, so the fence refused for exactly
 			// the unseen key and nothing else.
-			retryTx, retryHeader := stageLockOrderCommit(t, ctx, s, l, graphRef, graphSeed.Revision, `{"value":3}`, "", map[string]uint64{key: 1})
+			retryTx, retryHeader := fx.stageCommit(ctx, graphRef, graphSeed.Revision, `{"value":3}`, "", map[string]uint64{key: 1})
 			retried, err := retryTx.Commit(ctx, retryHeader)
 			want := lockOrderNextRevision(t, meta.Head)
 			if err != nil || retried.Revision.String() != want.String() {

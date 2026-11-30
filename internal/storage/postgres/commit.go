@@ -303,7 +303,7 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		return zero, err
 	}
 	if t.restore != nil {
-		if err := t.restoreEmpty(ctx); err != nil {
+		if err := t.restoreEmptyFenced(ctx); err != nil {
 			return zero, err
 		}
 	}

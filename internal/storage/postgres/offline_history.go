@@ -37,7 +37,7 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	if !t.hasHead || t.offlineHistory == nil {
 		return zero, fmt.Errorf("history commit requires prepared offline capability and Head")
 	}
-	if err := t.restoreEmpty(ctx); err != nil {
+	if err := t.restoreEmptyFenced(ctx); err != nil {
 		return zero, err
 	}
 	if err := t.validateChanges(ctx, h.Changes); err != nil {
