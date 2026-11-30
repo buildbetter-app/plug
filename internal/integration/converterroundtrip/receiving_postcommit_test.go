@@ -2,6 +2,7 @@ package converterroundtrip
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -109,7 +110,9 @@ func TestNativeReceivingPostCommitFailureRetainsReceiptAndNonConflictWireCode(t 
 // The public small capture exercises the actual commit and evidence verification,
 // rather than pretending a generic budget.Release is a receiving handoff.
 func TestNativeReceivingPostCommitReservationHandoff(t *testing.T) {
-	var measuredPeak, counterfactualPeak uint64
+	const digestBytes = 2 * sha256.Size
+	const pressurePhase = "test_caller_verification_work"
+	var measuredPeak uint64
 	for _, bounded := range []bool{false, true} {
 		limit := uint64(0)
 		if bounded {
@@ -117,79 +120,110 @@ func TestNativeReceivingPostCommitReservationHandoff(t *testing.T) {
 		}
 		budget := dumpformat.NewNativeDeltaBudget(limit)
 		archive := publicNativeDeltaArchive(t, budget)
+		defer archive.ReleaseNativeDecoded()
+		sourceUsage := budget.Usage()
 		store, lease, _ := openIdentityTarget(t, "memory")
 		profile := nativeStreamingProfile(t, archive, store, lease)
+		plan, err := profile.SourcePlanes.Plan()
+		if err != nil || len(plan.Providers) != 1 {
+			t.Fatal("measure admitted logical input", err)
+		}
+		logicalBytes := plan.Providers[0].LogicalImageSize
 		baseline := budget.Usage()
-		armed, inspecting, checkedPeak := false, false, false
-		var released, inspectorPeak, handoff, logicalBytes uint64
-		var firstUsage dumpformat.NativeDeltaDecodedUsage
+		callerWork := budget.Scope()
+		defer callerWork.Release()
+		var retainedAtAdmission, released, headroom uint64
+		var observations [2]dumpformat.NativeDeltaDecodedUsage
+		verified := 0
 		budget.Observe(func(event dumpformat.NativeDeltaAllocationEvent) {
-			if event.Action == "reserve" && event.Phase == "receiving_retained_result" {
-				armed = true
-			}
-			if armed && !inspecting && event.Action == "release" {
+			if event.Action == "release" && retainedAtAdmission != 0 && verified == 0 {
 				released += event.Bytes
 			}
-			if event.Action != "reserve" || !strings.HasPrefix(event.Phase, "workflow_reverse_") {
+			if event.Action != "reserve" {
 				return
 			}
-			if !inspecting {
-				inspecting = true
-				handoff, logicalBytes = event.Held-event.Bytes, event.Bytes
-				firstUsage = budget.Usage()
+			if strings.HasPrefix(event.Phase, "workflow_reverse_") {
+				t.Fatal("forward verification ran reverse execution", event)
 			}
-			if event.Phase == "workflow_reverse_canonical" && !checkedPeak {
-				checkedPeak = true
-				if event.Held != handoff+4*logicalBytes {
-					t.Fatal("inspection peak differs from measured payloads plus retained bytes", event, handoff, logicalBytes)
+			switch event.Phase {
+			case "receiving_retained_result":
+				if retainedAtAdmission != 0 {
+					t.Fatal("repeated known-commit result admission", event)
 				}
-			}
-			if event.Held > inspectorPeak {
-				inspectorPeak = event.Held
+				retainedAtAdmission = event.Held
+			case "source_provenance_digest":
+				if retainedAtAdmission == 0 || verified == len(observations) || event.Bytes != digestBytes {
+					t.Fatal("unexpected verification reservation", event, verified)
+				}
+				observations[verified] = budget.Usage()
+				verified++
+				// Borrowed provenance verification no longer makes four image
+				// copies. Fill any spare headroom with independent caller work
+				// before admitting the second real digest in the bounded run.
+				if bounded && verified == 1 {
+					if limit-event.Held < digestBytes {
+						t.Fatal("no room for the second digest after handoff", limit, event)
+					}
+					headroom = limit - event.Held - digestBytes
+					if headroom != 0 {
+						if err := callerWork.ChargeBytes(pressurePhase, headroom); err != nil {
+							t.Fatal("caller work admission", err)
+						}
+					}
+				}
 			}
 		})
 		report, err := restoreArchiveWithProfile(archive.WithNativeDeltaAccounting(context.Background()), archive, store, lease, &profile, nil)
 		budget.Observe(nil)
-		if err != nil || report.Receipt == nil || !inspecting {
-			t.Fatal("actual known-commit handoff", err, inspecting)
+		if err != nil || report.Receipt == nil || report.Receipt.RequestHash == "" || report.Receipt.Commit.Revision != report.Restored.Head || verified != len(observations) {
+			t.Fatal("actual known-commit handoff", err, verified)
 		}
 		retained := report
 		retained.Archive = nil
-		retainedBytes, e := dumpformat.NativeDeltaJSONSize(retained)
-		if e != nil {
-			t.Fatal(e)
+		retainedBytes, err := dumpformat.NativeDeltaJSONSize(retained)
+		if err != nil {
+			t.Fatal(err)
 		}
-		// Compare complete maps, including baseline keys absent from the actual
-		// map. Expected sizes come from the returned report and measured input,
-		// never from the observed category being checked.
-		baseline.CurrentAccountedDecodedBytes += 2*logicalBytes + retainedBytes
-		baseline.CurrentCategories["workflow_logical_image_clone"] += logicalBytes
-		baseline.CurrentCharges["workflow_logical_image_clone"]++
-		baseline.CurrentCategories["receiving_retained_result"] += retainedBytes
-		baseline.CurrentCharges["receiving_retained_result"]++
-		baseline.CurrentCategories["workflow_reverse_input"] += logicalBytes
-		baseline.CurrentCharges["workflow_reverse_input"]++
-		assertReceivingCurrentUsage(t, baseline, firstUsage)
-		if released == 0 || handoff != firstUsage.CurrentAccountedDecodedBytes-logicalBytes {
-			t.Fatal("inexact consumed handoff", released, handoff, firstUsage)
+		// Compare complete maps. Sizes come from the returned report, the
+		// bound logical image and the digest representation, not the trace.
+		add := func(want *dumpformat.NativeDeltaDecodedUsage, phase string, size uint64) {
+			want.CurrentAccountedDecodedBytes += size
+			want.CurrentCategories[phase] += size
+			want.CurrentCharges[phase]++
 		}
+		callerWork.Release()
+		usage := budget.Usage()
+		// Returning also clears the source's preparation cache. Only the
+		// original source, its detached profile and the result remain live.
+		wantReturned := receivingUsageWithProfile(t, sourceUsage, profile)
+		add(&wantReturned, "receiving_retained_result", retainedBytes)
+		assertReceivingCurrentUsage(t, wantReturned, usage)
+		add(&baseline, "receiving_retained_result", retainedBytes)
+		add(&baseline, "workflow_logical_image_clone", logicalBytes)
+		add(&baseline, "source_provenance_digest", digestBytes)
+		assertReceivingCurrentUsage(t, baseline, observations[0])
+		if released == 0 || retainedAtAdmission != observations[0].CurrentAccountedDecodedBytes-digestBytes+released {
+			t.Fatal("inexact consumed handoff", released, retainedAtAdmission, observations[0])
+		}
+		if bounded && headroom != 0 {
+			add(&baseline, pressurePhase, headroom)
+		}
+		add(&baseline, "source_provenance_digest", digestBytes)
+		assertReceivingCurrentUsage(t, baseline, observations[1])
+		verificationPeak := observations[1].CurrentAccountedDecodedBytes
 		if !bounded {
-			measuredPeak = budget.Usage().PeakAccountedDecodedBytes
-			counterfactualPeak = inspectorPeak + released
-			if measuredPeak >= dumpformat.NativeDeltaDefaultDecodedLimit || counterfactualPeak <= measuredPeak {
-				t.Fatal("small capture did not distinguish old simultaneous ownership", measuredPeak, counterfactualPeak, released)
+			measuredPeak = usage.PeakAccountedDecodedBytes
+			if measuredPeak >= dumpformat.NativeDeltaDefaultDecodedLimit {
+				t.Fatal("fixture did not establish a small explicit budget", measuredPeak)
 			}
-		} else if budget.Usage().PeakAccountedDecodedBytes > limit || inspectorPeak+released <= limit {
-			t.Fatal("changed measured peak or budget", budget.Usage(), counterfactualPeak)
-		}
-		if budget.Usage().CurrentCategories["receiving_retained_result"] == 0 {
-			t.Fatal("result lost its reservation")
+		} else if usage.PeakAccountedDecodedBytes != limit || verificationPeak != limit || verificationPeak+released <= limit {
+			t.Fatal("same budget would not distinguish overlapping owners", usage, verificationPeak, released)
 		}
 		archive.ReleaseNativeDecoded()
 		if budget.Usage().CurrentAccountedDecodedBytes != 0 {
 			t.Fatal("result owner cleanup", budget.Usage())
 		}
-		t.Logf("bounded=%v limit=%d inspection_peak=%d dead_before_inspection=%d former_peak=%d", bounded, budget.Usage().LimitBytes, inspectorPeak, released, counterfactualPeak)
+		t.Logf("bounded=%v limit=%d verification_peak=%d dead_before_verification=%d overlapping_peak=%d", bounded, usage.LimitBytes, verificationPeak, released, verificationPeak+released)
 	}
 }
 

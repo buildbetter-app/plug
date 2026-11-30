@@ -3,6 +3,7 @@ package converterroundtrip
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -250,9 +251,9 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 	// Reuse the archive's authenticated prepared view for readback rather than
 	// reopening that closed reader.
 	// The report retains the source archive, while prepared logical bytes and
-	// reverse inspection candidates end at this comparison boundary. The retained
-	// archive keeps its authenticated preparation until the caller invokes
-	// ReleaseNativeDecoded: its source reader closes when recovery returns.
+	// comparison scratch end here. The retained archive keeps its authenticated
+	// preparation until the caller invokes ReleaseNativeDecoded: its source
+	// reader closes when recovery returns.
 	work, release := archive.NativeDeltaAccountingScope()
 	defer release()
 	// For supplied receiving evidence, readback mode belongs only to this
@@ -267,11 +268,22 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 		}
 		logical = image.LogicalImage()
 	}
-	initialDigest, err := sourceprovenance.SourceOriginDigest(ctx, logical)
+	// The verifier borrows each image. Admit the hex commitments that are
+	// live together for the comparison, not reverse decoding/index scratch.
+	digest := func(logical []byte) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := work.ChargeNativeDeltaBytes("source_provenance_digest", sha256.Size*2); err != nil {
+			return "", err
+		}
+		return sourceprovenance.SourceOriginDigest(ctx, logical)
+	}
+	initialDigest, err := digest(logical)
 	if err != nil {
 		return Report{}, nil, sourceInspectionFailure(err, driver.ErrRestoreBindingMismatch{Field: "source.reverseImage"})
 	}
-	currentDigest, err := sourceprovenance.SourceOriginDigest(ctx, current)
+	currentDigest, err := digest(current)
 	if err != nil {
 		return Report{}, nil, sourceInspectionFailure(err, driver.ErrRestoreBindingMismatch{Field: "source.reverseImage"})
 	}

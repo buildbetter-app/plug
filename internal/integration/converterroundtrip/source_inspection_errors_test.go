@@ -38,14 +38,22 @@ func TestSourceInspectionResourceIdentityThroughRecoveryAndReverse(t *testing.T)
 	for _, route := range []string{"recovery", "reverse"} {
 		for _, fault := range []string{"cancel", "budget"} {
 			t.Run(route+"/"+fault, func(t *testing.T) {
+				admission, refusalPhase := "workflow_reverse_indexes", "workflow_commitment_digest"
+				if route == "recovery" {
+					// Forward recovery compares two borrowed provenance images. Fault
+					// after admitting the first digest, before it can admit the next.
+					admission, refusalPhase = "source_provenance_digest", "source_provenance_digest"
+				}
 				budget := dumpformat.NewNativeDeltaBudget(0)
+				baseline := budget.Usage()
 				owner := budget.Scope()
+				defer owner.Release()
 				retained := owner.Scope()
 				ctx, cancel := context.WithCancel(dumpformat.WithNativeDeltaBudget(context.Background(), owner))
 				defer cancel()
 				armed := false
 				budget.Observe(func(event dumpformat.NativeDeltaAllocationEvent) {
-					if event.Action != "reserve" || event.Phase != "workflow_reverse_indexes" || armed {
+					if event.Action != "reserve" || event.Phase != admission || armed {
 						return
 					}
 					armed = true
@@ -68,21 +76,29 @@ func TestSourceInspectionResourceIdentityThroughRecoveryAndReverse(t *testing.T)
 				} else {
 					_, callErr = ReverseRestored(ctx, store)
 				}
+				budget.Observe(nil)
 				if !armed {
-					t.Fatal("call never reached admitted inspection", callErr)
+					t.Fatal("call never reached admitted inspection", admission, callErr)
 				}
 				var refusal *dumpformat.NativeDeltaDecodedLimitError
 				var reverseRefusal ReverseRefusal
-				if fault == "cancel" && !errors.Is(callErr, context.Canceled) || fault == "budget" && (!errors.As(callErr, &refusal) || refusal.Phase != "workflow_commitment_digest") {
-					t.Fatal("resource identity lost through public boundary", callErr)
+				if fault == "cancel" && !errors.Is(callErr, context.Canceled) {
+					t.Fatal("cancellation identity lost through public boundary", callErr)
+				}
+				if fault == "budget" && (!errors.As(callErr, &refusal) || refusal.Phase != refusalPhase || refusal.RejectedChargeBytes != sha256.Size*2 || refusal.MeasuredBytes != refusal.LimitBytes+1) {
+					t.Fatal("decoded limit identity lost through public boundary", refusalPhase, callErr)
 				}
 				if errors.Is(callErr, driver.ErrConflict) || errors.Is(callErr, driver.ErrUnsupported) || errors.As(callErr, &reverseRefusal) {
 					t.Fatal("resource refusal misreported as source corruption", callErr)
 				}
 				retained.Release()
-				for phase, n := range budget.Usage().CurrentCategories {
-					if strings.HasPrefix(phase, "workflow_reverse_") && n != 0 {
-						t.Fatal("failed inspection owner survived caller", phase, n)
+				usage := budget.Usage()
+				assertReceivingCurrentUsage(t, baseline, usage)
+				if route == "recovery" {
+					for phase := range usage.CumulativeCharges {
+						if strings.HasPrefix(phase, "workflow_reverse_") {
+							t.Fatal("forward recovery ran reverse execution", phase)
+						}
 					}
 				}
 				owner.Release()
@@ -139,14 +155,34 @@ func TestSourceReverseSuccessfulInspectionReleasesScratch(t *testing.T) {
 	}
 	baseline := budget.Usage()
 	ctx := dumpformat.WithNativeDeltaBudget(context.Background(), caller)
+	// The four-image reservation belongs to reverse execution, not forward
+	// recovery. Check its exact peak at both real reverse inspectors.
+	var beforeInspection, inputBytes uint64
+	var reversePeaks uint64
+	budget.Observe(func(event dumpformat.NativeDeltaAllocationEvent) {
+		if event.Action != "reserve" {
+			return
+		}
+		switch event.Phase {
+		case "workflow_reverse_input":
+			beforeInspection, inputBytes = event.Held-event.Bytes, event.Bytes
+		case "workflow_reverse_canonical":
+			if inputBytes == 0 || event.Bytes != inputBytes || event.Held != beforeInspection+4*inputBytes {
+				t.Fatal("reverse inspection peak differs from four measured image candidates", event, beforeInspection, inputBytes)
+			}
+			inputBytes = 0
+			reversePeaks++
+		}
+	})
 	for attempt := 0; attempt < 2; attempt++ {
 		reversed, err := ReverseRestored(ctx, store)
 		if err != nil || len(reversed.Result.JSONL) == 0 {
 			t.Fatal("reverse committed source", err)
 		}
 		usage := budget.Usage()
-		if usage.CumulativeCharges["workflow_reverse_indexes"] == 0 {
-			t.Fatal("inspection did not run", usage)
+		want := uint64(2 * (attempt + 1))
+		if usage.CumulativeCharges["source_provenance_digest"] != want || usage.CumulativeCharges["workflow_reverse_indexes"] != want || reversePeaks != want {
+			t.Fatal("did not verify both provenance images and inspect both reverse inputs", usage, reversePeaks)
 		}
 		// The full independently established caller baseline must survive exactly,
 		// with the returned conversion still live. No parent release hides residue.
@@ -157,19 +193,26 @@ func TestSourceReverseSuccessfulInspectionReleasesScratch(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	defer cancel()
-	inspections := 0
+	verified, inspections := 0, 0
 	budget.Observe(func(event dumpformat.NativeDeltaAllocationEvent) {
-		if event.Action == "reserve" && event.Phase == "workflow_reverse_indexes" {
+		if event.Action != "reserve" {
+			return
+		}
+		switch event.Phase {
+		case "source_provenance_digest":
+			verified++
+		case "workflow_reverse_indexes":
 			inspections++
-			if inspections == 3 {
-				cancel()
-			} // two recovery inspectors, then reverse
+			if verified != 2 {
+				t.Fatal("reverse execution began before both recovery checks", verified)
+			}
+			cancel()
 		}
 	})
 	_, err = ReverseRestored(canceled, store)
 	budget.Observe(nil)
-	if inspections != 3 || !errors.Is(err, context.Canceled) {
-		t.Fatal("did not reach post-recovery error", inspections, err)
+	if verified != 2 || inspections != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatal("did not reach post-recovery error", verified, inspections, err)
 	}
 	assertReceivingCurrentUsage(t, baseline, budget.Usage())
 	caller.Release()
