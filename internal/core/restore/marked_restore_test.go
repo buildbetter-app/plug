@@ -34,8 +34,8 @@ import (
 
 var markedOwner = model.PrincipalRef{Kind: "user", ID: "marked-owner"}
 
-const markedActive = workflow.ItemPrefix + "active"
-const markedCompleted = workflow.ItemPrefix + "completed"
+const markedActive = workflow.ItemPrefix + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const markedCompleted = workflow.ItemPrefix + "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 func TestMarkedNativeRestoreAcrossDrivers(t *testing.T) {
 	testMarkedNativeTransfer(t, "memory", "memory", "sqlite", "postgres")
