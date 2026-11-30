@@ -232,7 +232,9 @@ func (d *durableAccess) ReadSourceRuntimeCheckpointMetadata(ctx context.Context)
 	if err := d.available(ctx); err != nil {
 		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
 	}
-	store, ok := d.workflow.(driver.SourcePlaneMetadataSnapshotStore)
+	// Source runtimes bind their checkpoint capability in d.store, the
+	// same store used by loadSource. d.workflow is for ordinary runtimes.
+	store, ok := d.store.(driver.SourcePlaneMetadataSnapshotStore)
 	metadata, metaOK := d.store.(interface {
 		Meta(context.Context) (driver.Meta, error)
 	})

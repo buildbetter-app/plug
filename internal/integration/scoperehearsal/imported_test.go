@@ -207,8 +207,8 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 			return commit.Revision
 		}
 		coldRevision := closeCanary(cold, "3")
-		if probe.Load() == 0 {
-			t.Fatal("cold source close did not observe its populated workflow checkpoint")
+		if got := probe.Load(); got != 1 {
+			t.Fatalf("cold source close payload reads=%d, want one validated cache fill", got)
 		}
 		probe.Store(0)
 		warmRevision := closeCanary(warm, "4")
