@@ -1,0 +1,15 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "sourceprovenance",
+    srcs = ["provenance.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/sourceprovenance",
+    visibility = ["//:__subpackages__"],
+    deps = ["//internal/storage/driver"],
+)
+
+go_test(
+    name = "sourceprovenance_test",
+    srcs = ["provenance_test.go"],
+    embed = [":sourceprovenance"],
+)

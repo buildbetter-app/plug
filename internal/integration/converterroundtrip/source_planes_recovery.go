@@ -8,9 +8,9 @@ import (
 	"fmt"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/sourceprovenance"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
-	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // RecoverBoundSourceImport discovers only the protected binding, then verifies
@@ -253,18 +253,18 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 		}
 		logical = image.LogicalImage()
 	}
-	initialImage, err := workflowplugin.InspectSourceReverseImageContext(ctx, logical)
+	initialDigest, err := sourceprovenance.SourceOriginDigest(ctx, logical)
 	if err != nil {
 		return Report{}, nil, sourceInspectionFailure(err, driver.ErrRestoreBindingMismatch{Field: "source.reverseImage"})
 	}
-	currentImage, err := workflowplugin.InspectSourceReverseImageContext(ctx, current)
+	currentDigest, err := sourceprovenance.SourceOriginDigest(ctx, current)
 	if err != nil {
 		return Report{}, nil, sourceInspectionFailure(err, driver.ErrRestoreBindingMismatch{Field: "source.reverseImage"})
 	}
-	if initialImage.OriginSHA256 == "" || initialImage.OriginSHA256 != currentImage.OriginSHA256 {
+	if initialDigest == "" || initialDigest != currentDigest {
 		return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.originDigest"}
 	}
-	report.sourceOriginSHA256 = currentImage.OriginSHA256
+	report.sourceOriginSHA256 = currentDigest
 	report.Archive, report.SourcePlanes, report.collection = archive, &binding, source.collection
 	keepArchive = true
 	return report, current, nil

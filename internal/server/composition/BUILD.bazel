@@ -23,6 +23,7 @@ go_library(
         "//internal/core/restore",
         "//internal/core/reverseconverter",
         "//internal/core/service",
+        "//internal/core/sourceprovenance",
         "//internal/core/viewops",
         "//internal/integration/converterroundtrip",
         "//internal/plugins/authnoidc",

@@ -60,14 +60,15 @@ func (a *restoreImportAdapter) Import(ctx context.Context, restoreID string, pri
 }
 
 type restoreImportAdapter struct {
-	store          driver.Store
-	lease          driver.ActiveLease
-	authMode       string
-	presence       restore.PresenceVerifier
-	planner        RestoreImportPlanner
-	sourcePlanner  RestoreSourcePlanner
-	installSource  func(context.Context, driver.RestoreImportProfile, converterroundtrip.Report) error
-	nativeOntology bool
+	store             driver.Store
+	lease             driver.ActiveLease
+	authMode          string
+	presence          restore.PresenceVerifier
+	planner           RestoreImportPlanner
+	sourcePlanner     RestoreSourcePlanner
+	installSource     func(context.Context, driver.RestoreImportProfile, converterroundtrip.Report) error
+	nativeOntology    bool
+	beadsImportMarked bool
 }
 
 func newRestoreImportAdapter(store driver.Store, lease driver.ActiveLease, authMode string, presence restore.PresenceVerifier, planner RestoreImportPlanner) *restoreImportAdapter {
@@ -136,6 +137,9 @@ func (a *restoreImportAdapter) validateRequest(ctx context.Context, request *Res
 }
 
 func (a *restoreImportAdapter) importValidatedArchive(ctx context.Context, principal model.PrincipalRef, data []byte, request RestoreImportRequest, archive *dumpformat.Archive) (converterroundtrip.Report, error) {
+	if archive == nil || archive.Manifest().Scope != dumpformat.Scope {
+		return converterroundtrip.Report{}, driver.ErrUnsupported
+	}
 	if request.HistoryDigest != "" {
 		if err := converterroundtrip.ValidateBoundHistoryTime(ctx, archive, driver.RestoreImportProfile{HistoryMode: request.HistoryMode, HistoryDigest: request.HistoryDigest, HistoryTime: request.HistoryTime}); err != nil {
 			return converterroundtrip.Report{}, err
@@ -143,6 +147,9 @@ func (a *restoreImportAdapter) importValidatedArchive(ctx context.Context, princ
 	}
 	archiveDigest := archive.SHA256()
 	if archive.Manifest().SourcePlaneAddressContract != "" {
+		if !a.beadsImportMarked {
+			return converterroundtrip.Report{}, driver.ErrRestoreBindingMismatch{Field: "destination.beadsImport"}
+		}
 		return a.importSourceArchive(ctx, principal, data, request, archive)
 	}
 	if _, _, _, _, err := a.binding(ctx, principal, request.AgentLabel); err != nil {
