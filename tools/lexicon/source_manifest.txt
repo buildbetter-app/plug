@@ -2641,6 +2641,7 @@ internal/storage/pgtransfer/errors.go
 internal/storage/pgtransfer/fileid_other.go
 internal/storage/pgtransfer/fileid_unix.go
 internal/storage/pgtransfer/hardening_test.go
+internal/storage/pgtransfer/leasekeeper.go
 internal/storage/pgtransfer/pgtransfer_test.go
 internal/storage/pgtransfer/planes.go
 internal/storage/pgtransfer/receipt.go

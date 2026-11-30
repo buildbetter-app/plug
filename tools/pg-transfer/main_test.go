@@ -164,7 +164,7 @@ func TestFailedConnectionOutputNeverCarriesTheCredential(t *testing.T) {
 			}
 		}
 		if command == "transfer" && !strings.Contains(stderr.String(), "committed=false") {
-			t.Fatalf("a failed transfer does not say the target was not changed: %q", stderr.String())
+			t.Fatalf("a failed transfer does not say it committed nothing: %q", stderr.String())
 		}
 	}
 }
@@ -207,6 +207,7 @@ func TestExitCodesFollowTheTypedFailure(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", pgtransfer.ErrReceiptPath), exitUsage},
 		{fmt.Errorf("wrapped: %w", pgtransfer.ErrCommitIndeterminate), exitIndeterminate},
 		{fmt.Errorf("wrapped: %w", pgtransfer.ErrCommittedUnverified), exitCommitted},
+		{fmt.Errorf("wrapped: %w", pgtransfer.ErrLeaseLost), exitFailure},
 		{errors.Join(pgtransfer.ErrCommittedUnverified, pgtransfer.ErrParityMismatch), exitCommitted},
 	} {
 		if got := exitCode(tc.err); got != tc.code {
@@ -223,7 +224,8 @@ func TestStatusNamesWhatIsKnownAboutTheTarget(t *testing.T) {
 	if got := status("transfer", committed, pgtransfer.ErrParityMismatch); !strings.Contains(got, "committed=true verified=false") {
 		t.Fatalf("committed-unverified status=%q", got)
 	}
-	if got := status("transfer", nil, pgtransfer.ErrTargetNotEmpty); !strings.Contains(got, "committed=false") {
+	if got := status("transfer", nil, pgtransfer.ErrTargetNotEmpty); !strings.Contains(got, "committed=false") || !strings.Contains(got, "committed no Plug data") ||
+		!strings.Contains(got, "schema may already have been initialized") || strings.Contains(got, "was not changed") || strings.Contains(got, "unchanged") {
 		t.Fatalf("refusal status=%q", got)
 	}
 }

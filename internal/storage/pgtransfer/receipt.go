@@ -89,9 +89,15 @@ type TargetReceipt struct {
 // verifier read back after a cold reopen. Counts are of items compared equal to
 // the SQLite source; the capped fields say where a bound limited the proof.
 type APIReceipt struct {
-	LeaseEpochBefore  uint64 `json:"leaseEpochBefore"`
-	LeaseEpoch        uint64 `json:"leaseEpoch"`
+	LeaseEpochBefore uint64 `json:"leaseEpochBefore"`
+	LeaseEpoch       uint64 `json:"leaseEpoch"`
+	// LeaseRenewals counts the heartbeats that kept the verification lease alive
+	// while the pass ran. LeaseReleased is true only when the stock release
+	// succeeded and the lease row was then read back unheld; LeaseReleaseError
+	// names the failure otherwise.
+	LeaseRenewals     uint64 `json:"leaseRenewals"`
 	LeaseReleased     bool   `json:"leaseReleased"`
+	LeaseReleaseError string `json:"leaseReleaseError,omitempty"`
 	Records           int    `json:"records"`
 	AbsentRecords     int    `json:"absentRecords"`
 	Changesets        int    `json:"changesets"`
@@ -108,12 +114,19 @@ type APIReceipt struct {
 	// the sealed name reservations.
 	PANMarkerRevision uint64 `json:"panMarkerRevision"`
 	PANAuthenticated  bool   `json:"panAuthenticated"`
-	// PropertyCoverage counts epochs whose stock coverage certificate verified.
-	PropertyCoverage        int    `json:"propertyCoverage"`
-	PropertyCoverageSkipped int    `json:"propertyCoverageSkipped"`
-	CoreSessions            int    `json:"coreSessions"`
-	AllocatorSnapshot       bool   `json:"allocatorSnapshot"`
-	AllocatorStateRows      uint64 `json:"allocatorStateRows"`
+	// The newest edge-property epoch at head is read through two stock reads and
+	// each outcome is compared with what the source's own epoch says. Definition
+	// coverage needs the epoch to run through head; relation coverage also needs
+	// its relation interval to reach head, which stock SQLite does not always keep
+	// current. PropertyDefinitions and PropertyCoverage count reads that succeeded
+	// as the source says they must; PropertyRefused counts reads that both the
+	// source's epoch and the stock target refused.
+	PropertyDefinitions int    `json:"propertyDefinitions"`
+	PropertyCoverage    int    `json:"propertyCoverage"`
+	PropertyRefused     int    `json:"propertyRefused"`
+	CoreSessions        int    `json:"coreSessions"`
+	AllocatorSnapshot   bool   `json:"allocatorSnapshot"`
+	AllocatorStateRows  uint64 `json:"allocatorStateRows"`
 	// Receipt breakdown, by the state the source row was in.
 	Receipts          int   `json:"receipts"`
 	ReceiptStride     int64 `json:"receiptStride"`
@@ -210,14 +223,23 @@ func CheckReceiptPath(receipt, sqlitePath string) error {
 	if err != nil {
 		return wrapKind(ErrReceiptPath, "the SQLite source directory is not usable: %v", err)
 	}
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		protected := base + suffix
-		if dest == protected {
-			return wrapKind(ErrReceiptPath, "the receipt path is the SQLite source%s", suffix)
-		}
-		if protectedInfo, perr := os.Stat(protected); perr == nil {
-			if destInfo, derr := os.Stat(dest); derr == nil && os.SameFile(destInfo, protectedInfo) {
-				return wrapKind(ErrReceiptPath, "the receipt path aliases the SQLite source%s", suffix)
+	// The database is opened under its fully resolved name, and SQLite derives its
+	// -wal, -shm and -journal names from that name, not from a symbolic link that
+	// points at it. Protect both spellings: the one supplied and the canonical one.
+	bases := []string{base}
+	if canonical, cerr := canonicalSource(sqlitePath); cerr == nil && canonical != base {
+		bases = append(bases, canonical)
+	}
+	for _, name := range bases {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			protected := name + suffix
+			if dest == protected {
+				return wrapKind(ErrReceiptPath, "the receipt path is the SQLite source%s", suffix)
+			}
+			if protectedInfo, perr := os.Stat(protected); perr == nil {
+				if destInfo, derr := os.Stat(dest); derr == nil && os.SameFile(destInfo, protectedInfo) {
+					return wrapKind(ErrReceiptPath, "the receipt path aliases the SQLite source%s", suffix)
+				}
 			}
 		}
 	}

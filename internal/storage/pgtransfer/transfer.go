@@ -23,8 +23,12 @@ type Options struct {
 	// and 8 MiB. A single larger row is still published whole.
 	BatchRows  int
 	BatchBytes int
-	// FenceTimeout bounds how long the import retries to fence a target that
-	// another session briefly holds. Zero selects 15 seconds.
+	// FenceTimeout bounds how long the tool retries, from scratch, to inspect and
+	// fence a target that another session briefly holds: the migration lock, the
+	// Head row, the checkpoint gate, the lease row and any table lock the reads
+	// that prove emptiness wait on. Zero selects 15 seconds. It does not bound
+	// the stock driver's schema initialization (two minutes) or the publication
+	// itself (each lock wait at most 30 seconds).
 	FenceTimeout time.Duration
 	// OnBatch, if set, is called after each batch is sent to the transaction,
 	// with the plane and the rows sent so far. It must not block.
@@ -55,13 +59,21 @@ func planeReceipt(p plane, acc *accumulator) PlaneReceipt {
 
 // Transfer copies every logical plane of the frozen SQLite store into the empty
 // PostgreSQL target inside one transaction. The target is first inspected
-// read-only: an occupied database, or one with objects the Plug schema does not
-// create, is refused before any schema statement runs. The transaction then
-// fences the Head row, the checkpoint gate and the lease row with NOWAIT locks
-// held through COMMIT, proves the target empty, and publishes. Any failure,
-// refusal or cancellation before COMMIT rolls back and leaves the target as it
-// was. The returned receipt has Status "transferred" and holds source-side
+// read-only, under the stock migration lock: an occupied or leased database, or
+// one with objects the Plug schema does not create, is refused before any schema
+// statement runs. The stock driver then initializes the schema if it must, as a
+// cold start does. That initialization commits on its own, before the import, so
+// a fresh target keeps its schema and identity rows however the import ends. The
+// import transaction then takes the migration lock, fences the Head row, the
+// checkpoint gate and the lease row with NOWAIT locks held through COMMIT, bounds
+// every other lock wait, proves the target empty, and publishes. Any failure,
+// refusal or cancellation before COMMIT rolls back the import: no Plug data is
+// committed. The returned receipt has Status "transferred" and holds source-side
 // digests; call Verify, or TransferAndVerify, for the independent proof.
+//
+// The target must be a dedicated, isolated database: no other session may write
+// to it, or run schema statements that do not take the stock migration lock, from
+// before Transfer starts until verification finishes.
 func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 	started := opts.now()
 	src, err := openSource(ctx, opts.SQLitePath, opts.AllowLiveSourceLease, started)
@@ -69,7 +81,7 @@ func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 		return nil, err
 	}
 	defer src.close()
-	if err = provisionTarget(ctx, opts.PostgresDSN); err != nil {
+	if err = provisionTarget(ctx, opts.PostgresDSN, opts.FenceTimeout); err != nil {
 		return nil, err
 	}
 	db, err := openTargetDB(opts.PostgresDSN)
@@ -130,7 +142,7 @@ func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
 	}
 	if err = tx.Commit(); err != nil {
 		if classifyCommit(err, entered) {
-			return nil, fmt.Errorf("pgtransfer: the target refused the transfer and is unchanged: %w", safeErr("commit the transfer", err))
+			return nil, fmt.Errorf("pgtransfer: COMMIT was refused and the import transaction rolled back; no Plug data was committed (a fresh target's schema initialization is a separate, earlier step): %w", safeErr("commit the transfer", err))
 		}
 		return nil, wrapKind(ErrCommitIndeterminate, "run verify against %s before any retry", RedactDSN(opts.PostgresDSN))
 	}
@@ -159,7 +171,7 @@ func applyIdentity(ctx context.Context, tx *sql.Tx, meta row, sourceEpoch, locke
 	result, err := tx.ExecContext(ctx, `UPDATE plug_postgres.meta SET store_id=$1, incarnation=$2, head=$3, history_floor=$4 WHERE singleton`,
 		string(meta[0].b), string(meta[1].b), string(meta[2].b), string(meta[3].b))
 	if err != nil {
-		return safeErr("publish the store identity", err)
+		return publishErr("publish the store identity", err)
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return fmt.Errorf("pgtransfer: store identity update affected %d rows (%v)", n, err)
@@ -170,7 +182,7 @@ func applyIdentity(ctx context.Context, tx *sql.Tx, meta row, sourceEpoch, locke
 	}
 	result, err = tx.ExecContext(ctx, `UPDATE plug_postgres.lease SET epoch=$1, owner='', holder='', expires='epoch' WHERE singleton`, strconv.FormatUint(epoch, 10))
 	if err != nil {
-		return safeErr("clear the target lease", err)
+		return publishErr("clear the target lease", err)
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return fmt.Errorf("pgtransfer: lease update affected %d rows (%v)", n, err)

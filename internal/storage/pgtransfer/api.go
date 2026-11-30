@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 const (
@@ -44,6 +47,10 @@ type apiCheck struct {
 	now    time.Time
 	limit  int
 	out    APIReceipt
+	// epoch runs the stock migration identity verifier. It is a field only so a
+	// test can inject the failures the stock reader and store return; production
+	// leaves it nil and the verifier runs against store and reader.
+	epoch func(context.Context) (*scopemigration.Commitment, error)
 }
 
 func scanAny(rows *sql.Rows, n int) ([]any, error) {
@@ -87,6 +94,15 @@ func (c *apiCheck) releaseLease(dsn string, pin targetPin, released *bool) error
 	*released = true
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	err := c.releaseAndProve(ctx, dsn, pin)
+	if err != nil {
+		// The receipt names the failure, so an unreleased lease is explicit.
+		c.out.LeaseReleaseError = err.Error()
+	}
+	return err
+}
+
+func (c *apiCheck) releaseAndProve(ctx context.Context, dsn string, pin targetPin) error {
 	if err := c.lease.Release(ctx); err != nil {
 		return safeErr("release the verification lease", err)
 	}
@@ -108,11 +124,14 @@ func (c *apiCheck) releaseLease(dsn string, pin targetPin, released *bool) error
 	return nil
 }
 
-// verifyAPI reopens the target cold with the stock driver and reads it back.
+// verifyAPI reopens the target cold with the stock driver and reads it back. The
+// verification lease is renewed in the background for the whole pass, because a
+// pass over a large ledger can outlast the lease lifetime; a lease that cannot be
+// kept cancels the pass and fails it with ErrLeaseLost.
 func verifyAPI(ctx context.Context, src *source, opts Options, pin targetPin) (out *APIReceipt, err error) {
-	store, err := postgres.Open(ctx, driver.Config{DSN: opts.PostgresDSN})
+	store, err := openStock(ctx, opts.PostgresDSN, "reopen the target with the stock driver")
 	if err != nil {
-		return &APIReceipt{}, safeErr("reopen the target with the stock driver", err)
+		return &APIReceipt{}, err
 	}
 	defer store.Close()
 	c := &apiCheck{src: src, store: store, now: opts.now(), limit: opts.probeLimit()}
@@ -128,21 +147,35 @@ func verifyAPI(ctx context.Context, src *source, opts Options, pin targetPin) (o
 	if string(c.meta.StoreID) != pin.storeID || c.meta.Incarnation != pin.incarnation || c.meta.Head.String() != pin.head || c.meta.HistoryFloor.String() != pin.floor {
 		return out, mismatch("the target changed between the raw snapshot and the cold reopen")
 	}
-	if c.lease, err = store.Lease(ctx, "pg-transfer-verify", 30*time.Second); err != nil {
+	if c.lease, err = store.Lease(ctx, "pg-transfer-verify", verifyLeaseTTL); err != nil {
 		return out, fmt.Errorf("pgtransfer: a cold stock driver cannot acquire a lease: %w", safeErr("acquire a lease", err))
 	}
+	// steps is cancelled, with ErrLeaseLost as its cause, if the lease is lost.
+	steps, cancelSteps := context.WithCancelCause(ctx)
+	keeper := startLeaseKeeper(steps, c.lease, verifyLeaseRenewEvery, cancelSteps)
 	released := false
+	// settle stops the heartbeat and reports a lost lease. It is idempotent, and
+	// it always runs before Release so no renewal is in flight when the lease ends.
+	settle := func() error {
+		renewals, lost := keeper.stop()
+		c.out.LeaseRenewals = renewals
+		return lost
+	}
 	defer func() {
-		// Error paths still release, and a failed release is never swallowed.
-		if releaseErr := c.releaseLease(opts.PostgresDSN, pin, &released); releaseErr != nil && err == nil {
-			err = releaseErr
+		// Error paths still release, and a failed release is never swallowed: it is
+		// joined with whatever failed first.
+		lost := settle()
+		cancelSteps(nil)
+		if lost != nil && !errors.Is(err, ErrLeaseLost) {
+			err = joinErrors(err, lost)
 		}
+		err = joinErrors(err, c.releaseLease(opts.PostgresDSN, pin, &released))
 	}()
 	c.out.LeaseEpoch = c.lease.Epoch()
 	if c.out.LeaseEpoch != pin.leaseEpoch+1 {
 		return out, mismatch("the verification lease took epoch %d, want exactly %d", c.out.LeaseEpoch, pin.leaseEpoch+1)
 	}
-	if c.reader, err = store.Read(ctx, driver.View{Incarnation: c.meta.Incarnation}); err != nil {
+	if c.reader, err = store.Read(steps, driver.View{Incarnation: c.meta.Incarnation}); err != nil {
 		return out, safeErr("open a stock reader", err)
 	}
 	defer c.reader.Close()
@@ -150,9 +183,12 @@ func verifyAPI(ctx context.Context, src *source, opts Options, pin targetPin) (o
 		c.identity, c.records, c.tombstones, c.changesets, c.blobs, c.blobGates, c.checkpoints, c.receipts,
 		c.sessions, c.allocators, c.coverage, c.states, c.probes,
 	} {
-		if err = step(ctx); err != nil {
+		if err = step(steps); err != nil {
 			return out, err
 		}
+	}
+	if err = settle(); err != nil {
+		return out, err
 	}
 	if err = c.releaseLease(opts.PostgresDSN, pin, &released); err != nil {
 		return out, err
@@ -176,9 +212,17 @@ func (c *apiCheck) identity(ctx context.Context) error {
 	if err = c.src.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM records WHERE key=?)`, markerKey).Scan(&present); err != nil {
 		return err
 	}
-	commitment, err := scopemigration.IdentityEpoch(ctx, c.store, c.reader)
+	epoch := c.epoch
+	if epoch == nil {
+		epoch = func(ctx context.Context) (*scopemigration.Commitment, error) {
+			return scopemigration.IdentityEpoch(ctx, c.store, c.reader)
+		}
+	}
+	commitment, err := epoch(ctx)
 	if err != nil {
-		return mismatch("the stock migration verifier rejects the target: %v", err)
+		// The stock verifier returns raw errors from its reader and store, which can
+		// carry a connection's user, host or configuration. Keep none of their text.
+		return mismatch("the stock migration verifier rejects the target: %v", safeErr("stock migration verifier", err))
 	}
 	switch {
 	case present && commitment == nil, !present && commitment != nil:
@@ -791,52 +835,88 @@ func (c *apiCheck) allocators(ctx context.Context) error {
 	return nil
 }
 
-// coverage reads the newest edge-property epoch back through the stock port when
-// the source certified it through head: the stock coverage read verifies the
-// installed definitions, the provider checkpoint inventory and the property
-// sources. An epoch the source itself had not kept current is skipped and
-// counted.
+// coverage compares the stock edge-property coverage reads of the target with the
+// same stock reads of the source.
+//
+// The epoch is the newest one of this incarnation at or below head, the choice
+// the stock reader makes. Stock SQLite records two intervals on it: through_revision,
+// how far its installed definitions are current, and relation_through, how far its
+// relation membership is. A commit advances the first even when a deleted bead, a
+// changed endpoint admission or an already stale relation interval leaves the
+// second behind, so "definitions current at head" and "relations current at head"
+// are different, both valid, states, and a provider inventory that moved since the
+// epoch was built makes either read refuse. The stock reader decides which of these
+// holds, so both stock reads run on both stores: the source through the stock
+// source-index code on its read-only snapshot (the code its own reader calls, with
+// no write path), the target through the stock PostgreSQL reader. The two outcomes
+// must be the same: both succeed with the same certificate, or both refuse.
+// A read only one side refuses is a mismatch; a read both refuse is counted.
 func (c *apiCheck) coverage(ctx context.Context) error {
 	if !c.hasTable("edge_property_epochs") {
 		return nil
 	}
-	var generation, through, digest string
-	err := c.src.tx.QueryRowContext(ctx, `SELECT generation, through_revision, ontology_digest FROM edge_property_epochs ORDER BY generation DESC LIMIT 1`).Scan(&generation, &through, &digest)
+	head, err := c.meta.Head.Uint64()
+	if err != nil {
+		return err
+	}
+	var generation, ontology string
+	err = c.src.tx.QueryRowContext(ctx, `SELECT generation, ontology_digest FROM edge_property_epochs WHERE incarnation=? AND generation<=? ORDER BY generation DESC LIMIT 1`,
+		c.meta.Incarnation, paddedRevision(head)).Scan(&generation, &ontology)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	head, err := c.meta.Head.Uint64()
-	if err != nil {
-		return err
+	// The stock readers refuse with ErrUnsupported when no epoch certifies head and
+	// with ErrCheckpointConflict when the provider inventory they observe is not the
+	// one the epoch recorded; both are answers about the data, not failures.
+	refusal := func(err error) bool {
+		return errors.Is(err, driver.ErrUnsupported) || errors.Is(err, driver.ErrCheckpointConflict)
 	}
-	throughN, err := strconv.ParseUint(through, 10, 64)
-	if err != nil {
-		return inconsistent("epoch through_revision %q: %v", through, err)
-	}
-	if throughN != head {
-		c.out.PropertyCoverageSkipped++
+	read := func(name string, requireRelations bool, fetch func(context.Context, string) (driver.EdgePropertyCertificate, error), counter *int) error {
+		wanted, wantErr := sourceindex.SQLite.PropertyCoverage(ctx, c.src.tx, c.meta, head, ontology, requireRelations)
+		if wantErr != nil && !refusal(wantErr) {
+			return fmt.Errorf("pgtransfer: the stock source %s read failed: %w", name, wantErr)
+		}
+		got, gotErr := fetch(ctx, ontology)
+		if gotErr != nil && !refusal(gotErr) {
+			return safeErr("edge-property "+name, gotErr)
+		}
+		switch {
+		case wantErr != nil && gotErr != nil:
+			c.out.PropertyRefused++
+			return nil
+		case wantErr != nil:
+			return mismatch("the stock %s read accepts the newest epoch (generation %s) on the target, which the source refuses at head %d", name, generation, head)
+		case gotErr != nil:
+			return mismatch("the stock %s read refuses the newest epoch (generation %s) on the target, which the source accepts at head %d", name, generation, head)
+		case !sameCertificate(wanted, got):
+			return mismatch("the stock %s certificate of the target differs from the source's (generation %s)", name, got.Generation)
+		}
+		*counter++
 		return nil
 	}
-	reader, ok := c.reader.(driver.EdgePropertyIndexReader)
+	definitions, ok := c.reader.(driver.EdgePropertyDefinitionReader)
+	if !ok {
+		return mismatch("the stock reader does not expose edge-property definition coverage")
+	}
+	coverage, ok := c.reader.(driver.EdgePropertyIndexReader)
 	if !ok {
 		return mismatch("the stock reader does not expose edge-property coverage")
 	}
-	certificate, err := reader.EdgePropertyCoverage(ctx, digest)
-	if err != nil {
-		return mismatch("the stock edge-property coverage rejects the newest epoch: %v", safeErr("edge-property coverage", err))
+	if err = read("definition", false, definitions.EdgePropertyDefinitions, &c.out.PropertyDefinitions); err != nil {
+		return err
 	}
-	want, err := strconv.ParseUint(generation, 10, 64)
-	if err != nil {
-		return inconsistent("epoch generation %q: %v", generation, err)
-	}
-	if certificate.Generation.String() != strconv.FormatUint(want, 10) {
-		return mismatch("the stock certificate is for generation %s, the source newest is %d", certificate.Generation, want)
-	}
-	c.out.PropertyCoverage++
-	return nil
+	return read("relation coverage", true, coverage.EdgePropertyCoverage, &c.out.PropertyCoverage)
+}
+
+// sameCertificate compares two coverage certificates field by field, including
+// the provider generations and the observed inventory.
+func sameCertificate(a, b driver.EdgePropertyCertificate) bool {
+	return a.StoreID == b.StoreID && a.Incarnation == b.Incarnation && a.Revision.String() == b.Revision.String() && a.Generation.String() == b.Generation.String() &&
+		a.OntologyDigest == b.OntologyDigest && a.DefinitionsDigest == b.DefinitionsDigest && a.PublicationDigest == b.PublicationDigest &&
+		maps.Equal(a.ProviderGenerations, b.ProviderGenerations) && maps.Equal(a.ObservedInventory, b.ObservedInventory) && reflect.DeepEqual(a.Metadata, b.Metadata)
 }
 
 // stateSample decodes the newest key states a query selects.

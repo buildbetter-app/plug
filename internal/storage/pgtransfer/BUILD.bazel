@@ -10,6 +10,7 @@ go_library(
         "//internal/core/scopemigration",
         "//internal/storage/driver",
         "//internal/storage/postgres",
+        "//internal/storage/sourceindex",
         "//internal/storage/sqlite",
         "@com_github_jackc_pgx_v5//:pgx",
         "@com_github_jackc_pgx_v5//pgconn:pgconn",
@@ -29,6 +30,7 @@ go_test(
     tags = ["exclusive", "local", "requires-network"],
     deps = [
         "//internal/core/model",
+        "//internal/core/scopemigration",
         "//internal/storage/conformance",
         "//internal/storage/conformance/sourceactivation",
         "//internal/storage/driver",

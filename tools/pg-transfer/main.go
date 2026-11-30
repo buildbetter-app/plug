@@ -14,7 +14,13 @@
 //
 // The receipt path must not exist; it is created exclusively, and it is refused
 // before any database work if it names the SQLite database, its -wal, -shm or
-// -journal file, or a link to one.
+// -journal file (under the name supplied and under the fully resolved name SQLite
+// opens, if --sqlite is itself a link), or a link to one.
+//
+// The target must be a dedicated, isolated PostgreSQL database. A fresh target's
+// schema is initialized by its own transaction before the import, so a run that
+// is refused or rolled back commits no Plug data but can leave that schema and
+// its identity rows behind; the import itself is one transaction.
 //
 // Exit codes: 0 success; 1 failure; 2 usage or unsafe receipt path; 3 target
 // not empty or holds unexpected objects; 4 target does not match the source;
@@ -192,7 +198,7 @@ func status(command string, receipt *pgtransfer.Receipt, err error) string {
 	case receipt != nil:
 		return fmt.Sprintf("committed=%t verified=%t status=%s", receipt.Committed, receipt.Verified, receipt.Status)
 	case command == "transfer" && err != nil:
-		return "committed=false; the target was not changed"
+		return "committed=false; this run committed no Plug data (a fresh target's schema may already have been initialized by a separate, earlier step)"
 	}
 	return "verified=false"
 }

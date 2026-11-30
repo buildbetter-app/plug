@@ -109,10 +109,25 @@ type source struct {
 	leaseEpoch uint64
 }
 
-func openSource(ctx context.Context, path string, allowLive bool, now time.Time) (*source, error) {
+// canonicalSource makes path absolute and resolves every symbolic link in it,
+// including the final name. SQLite's VFS does the same to the whole database
+// pathname and derives its -wal, -shm and -journal names from the result, so this
+// is the one physical file the engine reads and the one whose log must be hashed.
+func canonicalSource(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, err
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+func openSource(ctx context.Context, path string, allowLive bool, now time.Time) (*source, error) {
+	// Resolve the whole path first. Hashing, the SQLite open, the log hash and the
+	// post-read stability proof all bind this one canonical name, so a source that
+	// is a symbolic link cannot show the engine one log and the hash another.
+	abs, err := canonicalSource(path)
+	if err != nil {
+		return nil, fmt.Errorf("pgtransfer: cannot resolve the SQLite source path: %w", err)
 	}
 	info, err := os.Stat(abs)
 	if err != nil {

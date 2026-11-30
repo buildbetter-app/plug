@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -51,6 +50,10 @@ var (
 	ErrCommittedUnverified = errors.New("pgtransfer: the target is committed but not verified")
 	// ErrReceiptPath reports a receipt destination that is unsafe to write.
 	ErrReceiptPath = errors.New("pgtransfer: unsafe receipt destination")
+	// ErrLeaseLost reports that the verification lease could not be renewed or
+	// was taken from the verifier, so exclusive ownership of the target for the
+	// whole pass is no longer proven.
+	ErrLeaseLost = errors.New("pgtransfer: the verification lease was lost")
 )
 
 type detailError struct {
@@ -106,6 +109,31 @@ var sqlStateClass = map[string]string{
 	"57": "operator intervention", "58": "system error", "XX": "internal error",
 }
 
+// validSQLState reports whether s has the shape of a SQLSTATE: five characters,
+// each a digit or an upper-case ASCII letter. A peer-supplied code that does not
+// is free text in disguise and is never preserved.
+func validSQLState(s string) bool {
+	if len(s) != 5 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// safeState returns the SQLSTATE a SafeError preserved, or "".
+func safeState(err error) string {
+	var safe *SafeError
+	if errors.As(err, &safe) {
+		return safe.SQLState
+	}
+	return ""
+}
+
 // safeErr reduces any error from the PostgreSQL side to a SafeError.
 func safeErr(phase string, err error) error {
 	if err == nil {
@@ -118,16 +146,21 @@ func safeErr(phase string, err error) error {
 	case errors.Is(err, context.DeadlineExceeded):
 		cause = context.DeadlineExceeded
 	}
-	state := sqlState(err)
+	// Only a well-formed SQLSTATE is kept; anything else the peer sent is dropped.
+	reported := sqlState(err)
+	state := ""
+	if validSQLState(reported) {
+		state = reported
+	}
 	message := "request failed"
 	switch {
 	case state != "":
 		message = "database error"
-		if len(state) >= 2 {
-			if class, ok := sqlStateClass[strings.ToUpper(state[:2])]; ok {
-				message = class
-			}
+		if class, ok := sqlStateClass[state[:2]]; ok {
+			message = class
 		}
+	case reported != "":
+		message = "database error"
 	case cause != nil:
 		message = "cancelled"
 	default:

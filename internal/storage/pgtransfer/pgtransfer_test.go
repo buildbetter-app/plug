@@ -49,20 +49,24 @@ func freshTarget(t *testing.T) string {
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		t.Skipf("%s must be a postgres:// URL", testDSNEnv)
 	}
+	// Administrative failures are reduced like production ones: the raw error can
+	// carry the administrative user, host or password.
 	db, err := sql.Open("pgx", admin)
 	if err != nil {
-		t.Fatalf("cannot open the administrative connection: %v", err)
+		t.Fatalf("%v", safeErr("open the administrative connection", err))
 	}
 	name := fmt.Sprintf("plug_pgtransfer_%d_%d", os.Getpid(), time.Now().UnixNano())
-	if _, err = db.ExecContext(context.Background(), `CREATE DATABASE "`+name+`"`); err != nil {
+	createCtx, cancelCreate := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelCreate()
+	if _, err = db.ExecContext(createCtx, `CREATE DATABASE "`+name+`"`); err != nil {
 		_ = db.Close()
-		t.Fatalf("cannot create the test database: %v", err)
+		t.Fatalf("%v", safeErr("create the test database", err))
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if _, err := db.ExecContext(ctx, `DROP DATABASE "`+name+`" WITH (FORCE)`); err != nil {
-			t.Errorf("cannot drop the test database: %v", err)
+			t.Errorf("%v", safeErr("drop the test database", err))
 		}
 		_ = db.Close()
 	})
@@ -138,6 +142,62 @@ func commitAuxiliary(t *testing.T, ctx context.Context, store driver.Store, leas
 	return blob
 }
 
+// commitAllocation publishes one record together with an allocator change in a
+// single revision through the ordinary write path. The allocator journal, the
+// sealed head snapshot and the live allocator rows are then written by the stock
+// driver and agree exactly, as they do after a real allocation; raw SQL after the
+// fact would leave the sealed head snapshot and the live census disagreeing. The
+// change is staged before the record is put, as a real allocation does, because
+// a child allocation reserves the record it names.
+func commitAllocation(t *testing.T, ctx context.Context, store driver.Store, lease driver.ActiveLease, r driver.Ref, body, prefix string, stage func(driver.AllocatorContinuation) error) {
+	t.Helper()
+	allocatorKey, err := driver.AllocatorLock(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := driver.LockKey{Kind: driver.LockRecord, Ref: &r}
+	requests := sortedLocks(record, allocatorKey)
+	tx, err := store.Write(ctx, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	states, err := tx.Lock(ctx, requests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Head(ctx); err != nil {
+		t.Fatal(err)
+	}
+	continuation, ok := tx.(driver.AllocatorContinuation)
+	if !ok {
+		t.Fatal("the SQLite writer does not expose allocator continuation")
+	}
+	if err = stage(continuation); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Put(ctx, driver.Record{Ref: r, Kind: "test", Body: []byte(body)}); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]driver.LockKey, len(requests))
+	var from model.Revision
+	for i, request := range requests {
+		keys[i] = request.Key
+		if states[i].Key.Kind == driver.LockRecord {
+			from = states[i].Revision
+		}
+	}
+	h := driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "system", ID: "fixture"}, LockKeys: keys,
+		Changes: []model.ChangeRecord{{Ref: r, Op: model.OpCreate, FromRevision: from}}}
+	if _, err = tx.Commit(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func seedOne(t *testing.T, ctx context.Context, store driver.Store, lease driver.ActiveLease, h driver.ChangesetHeader, id string, op model.OpKind, body string) model.Changeset {
 	t.Helper()
 	entry, err := conformance.Seed(ctx, store, lease, h, []conformance.FixtureChange{{Ref: ref(id), Kind: "test", Op: op, Body: []byte(body)}})
@@ -194,9 +254,85 @@ func rawSQLite(t *testing.T, path string, statements ...string) {
 	}
 }
 
+// sameJSON compares two values by their JSON encodings, which are canonical for
+// maps and treat an empty and an absent map alike under omitempty.
+func sameJSON(t *testing.T, a, b any) bool {
+	t.Helper()
+	left, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bytes.Equal(left, right)
+}
+
+// sameInventory compares two allocator inventories element by element, so a nil
+// and an empty list are the same.
+func sameInventory(t *testing.T, a, b driver.AllocatorInventory) bool {
+	t.Helper()
+	if len(a.Projects) != len(b.Projects) || len(a.Parents) != len(b.Parents) {
+		return false
+	}
+	for i := range a.Projects {
+		if !sameJSON(t, a.Projects[i], b.Projects[i]) {
+			return false
+		}
+	}
+	for i := range a.Parents {
+		if !sameJSON(t, a.Parents[i], b.Parents[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// stockAllocatorView reads one project profile and the whole allocator inventory
+// at head through a stock driver's public reader.
+func stockAllocatorView(t *testing.T, ctx context.Context, store driver.Store, prefix string) (driver.OfflineAllocator, driver.AllocatorInventory) {
+	t.Helper()
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	profile, err := r.(driver.AllocatorReader).LoadAllocator(ctx, prefix)
+	if err != nil {
+		t.Fatalf("allocator %q: %v", prefix, err)
+	}
+	inventory, err := r.(driver.AllocatorInventoryReader).AllocatorInventory(ctx)
+	if err != nil {
+		t.Fatalf("allocator inventory: %v", err)
+	}
+	return profile, inventory
+}
+
+// sqliteCount runs one scalar COUNT query against a closed fixture file.
+func sqliteCount(t *testing.T, path, query string) int64 {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int64
+	if err = db.QueryRow(query).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return n
+}
+
 // buildMultiRevisionStore writes an unmarked store with creates, an update, a
 // delete, a blob published at an early revision, checkpoints, an idempotency
-// receipt, derived and read-fact states, allocator rows and a core session.
+// receipt, derived and read-fact states, an allocator profile with a top-level
+// and a child advance (published through ordinary writes, so its journal agrees
+// with the live rows) and a core session.
 func buildMultiRevisionStore(t *testing.T, ctx context.Context) fixture {
 	t.Helper()
 	path, store, lease := openFixtureStore(t, ctx)
@@ -206,7 +342,12 @@ func buildMultiRevisionStore(t *testing.T, ctx context.Context) fixture {
 		Principal: model.PrincipalRef{Kind: "anonymous"}, AgentLabel: "agent-a", Method: "test.update", IdempotencyKey: "update-alpha", RequestHash: "hash-1",
 	}, "pl-alpha", model.OpPatch, `{"type":"task","status":"closed","v":2}`)
 	seedOne(t, ctx, store, lease, driver.ChangesetHeader{}, "pl-beta", model.OpDelete, ``)
-	seedOne(t, ctx, store, lease, driver.ChangesetHeader{}, "pl-gamma", model.OpCreate, `{"type":"epic","project":"p\u0000q"}`)
+	// The allocator profile is published by an ordinary write, so the journal the
+	// stock driver seals at head and the live rows agree. The profile is restored,
+	// advanced at top level, then advanced for a parent's first child.
+	commitAllocation(t, ctx, store, lease, ref("pl-gamma"), `{"type":"epic","project":"p\u0000q"}`, "fixture", func(c driver.AllocatorContinuation) error {
+		return c.RestoreAllocators(ctx, []driver.OfflineAllocator{{Prefix: "fixture", Mode: driver.AllocatorSequential, LastID: 3}})
+	})
 	checkpoints := store.(driver.CheckpointStore)
 	if _, err := checkpoints.SaveCheckpoint(ctx, lease, "delivery", 0, []byte("cursor1")); err != nil {
 		t.Fatal(err)
@@ -217,10 +358,15 @@ func buildMultiRevisionStore(t *testing.T, ctx context.Context) fixture {
 	if _, err := checkpoints.SaveCheckpoint(ctx, lease, "provider/x", 0, []byte{}); err != nil {
 		t.Fatal(err)
 	}
+	commitAllocation(t, ctx, store, lease, ref("pl-delta"), `{"type":"task"}`, "fixture", func(c driver.AllocatorContinuation) error {
+		return c.AllocateTopLevel(ctx, "fixture", "fixture-4")
+	})
+	commitAllocation(t, ctx, store, lease, ref("fixture-4.1"), `{"type":"task"}`, "fixture", func(c driver.AllocatorContinuation) error {
+		return c.AllocateChild(ctx, "fixture-4", "fixture-4.1")
+	})
 	closeFixtureStore(t, ctx, store, lease)
-	rawSQLite(t, path,
-		`INSERT INTO allocator_states(prefix, data) VALUES ('fixture', CAST('{"prefix":"fixture","id_mode":"sequential","last_id":3}' AS BLOB))`,
-		`INSERT INTO core_sessions(id, token_digest, principal_kind, principal_id, expires_at, revoked)
+	// No public write path creates a core session; add one to the closed copy.
+	rawSQLite(t, path, `INSERT INTO core_sessions(id, token_digest, principal_kind, principal_id, expires_at, revoked)
 		 VALUES ('0123456789abcdef0123456789abcdef', zeroblob(32), 'user', 'u1', 4102444800123456789, 0)`)
 	return fixture{path: path, blob: blob}
 }
@@ -579,14 +725,26 @@ func TestTransferUnmarkedMultiRevisionStore(t *testing.T) {
 	for _, plane := range []struct {
 		name string
 		rows uint64
-	}{{"records", 3}, {"blobs", 1}, {"checkpoints", 2}, {"receipts", 1}, {"core_sessions", 1}, {"allocator_states", 1}} {
+	}{{"records", 5}, {"blobs", 1}, {"checkpoints", 2}, {"receipts", 1}, {"core_sessions", 1}} {
 		got := planeByName(t, receipt, plane.name)
 		if got.SourceRows != plane.rows || got.TargetRows == nil || *got.TargetRows != plane.rows || got.SourceDigest != got.TargetDigest {
 			t.Fatalf("plane %s=%+v, want %d rows with equal digests", plane.name, got, plane.rows)
 		}
 	}
-	if planeByName(t, receipt, "versions").SourceRows < 5 || planeByName(t, receipt, "changesets").SourceRows != 5 {
+	if planeByName(t, receipt, "versions").SourceRows < 5 || planeByName(t, receipt, "changesets").SourceRows != 7 {
 		t.Fatalf("history planes=%+v", receipt.Planes)
+	}
+	// The allocator plane holds the sealed journal and the live rows the stock
+	// driver wrote for the profile and its parent counter, one for one.
+	journal := sqliteCount(t, fx.path, `SELECT COUNT(*) FROM allocator_states WHERE prefix LIKE 'allocator-snapshot/%'`)
+	all := sqliteCount(t, fx.path, `SELECT COUNT(*) FROM allocator_states`)
+	if journal == 0 || all-journal == 0 {
+		t.Fatalf("the fixture has %d journal rows and %d live rows; both must exist", journal, all-journal)
+	}
+	allocators := planeByName(t, receipt, "allocator_states")
+	if allocators.SourceRows != uint64(all) || allocators.TargetRows == nil || *allocators.TargetRows != uint64(all) || allocators.SourceDigest != allocators.TargetDigest ||
+		receipt.API.AllocatorStateRows != uint64(all) {
+		t.Fatalf("allocator plane=%+v (api rows %d), want %d rows with equal digests", allocators, receipt.API.AllocatorStateRows, all)
 	}
 	if receipt.API.Blobs != 1 || receipt.API.BlobRevisionGates != 1 || receipt.API.Checkpoints != 2 || receipt.API.Receipts != 1 || receipt.API.AbsentRecords != 1 {
 		t.Fatalf("stock driver readbacks=%+v", receipt.API)
@@ -602,7 +760,7 @@ func TestTransferUnmarkedMultiRevisionStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(meta.StoreID) != receipt.Source.StoreID || meta.Incarnation != receipt.Source.Incarnation || meta.Head.String() != "5" || !meta.HistoryFloor.IsZero() {
+	if string(meta.StoreID) != receipt.Source.StoreID || meta.Incarnation != receipt.Source.Incarnation || meta.Head.String() != "7" || !meta.HistoryFloor.IsZero() {
 		t.Fatalf("target meta=%+v source=%+v", meta, receipt.Source)
 	}
 	at := func(n uint64) driver.Reader {
@@ -630,6 +788,30 @@ func TestTransferUnmarkedMultiRevisionStore(t *testing.T) {
 	}
 	if data, err := at(2).Blob(ctx, fx.blob); err != nil || string(data) != "blob published at an early revision" {
 		t.Fatalf("blob at its publication revision=%q %v", data, err)
+	}
+	// The allocator continuation and the parent counter read the same through the
+	// stock API of both engines: the PostgreSQL target, and a stock SQLite open of
+	// a scratch copy of the source (the source itself is never opened for write).
+	scratch := filepath.Join(t.TempDir(), "plug.db")
+	copyFile(t, fx.path, scratch)
+	if _, err := os.Stat(fx.path + "-wal"); err == nil {
+		copyFile(t, fx.path+"-wal", scratch+"-wal")
+	}
+	sqliteStore, err := sqlitestore.Driver{}.Open(ctx, driver.Config{DSN: scratch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqliteStore.Close()
+	wantProfile, wantInventory := stockAllocatorView(t, ctx, sqliteStore, "fixture")
+	gotProfile, gotInventory := stockAllocatorView(t, ctx, store, "fixture")
+	if wantProfile.LastID != 4 || len(wantInventory.Projects) != 1 || (wantProfile.Children["fixture-4"] != 1 && len(wantInventory.Parents) != 1) {
+		t.Fatalf("the fixture's allocator is not the profile, top-level advance and parent counter it should hold: %+v %+v", wantProfile, wantInventory)
+	}
+	if !sameJSON(t, wantProfile, gotProfile) || !sameInventory(t, wantInventory, gotInventory) {
+		t.Fatalf("allocator state differs through the stock API:\nsource %+v %+v\ntarget %+v %+v", wantProfile, wantInventory, gotProfile, gotInventory)
+	}
+	if snapshot, err := at(7).(driver.AllocatorSnapshotReader).AllocatorSnapshot(ctx); err != nil {
+		t.Fatalf("the stock allocator snapshot of the transferred store: %v (%+v)", err, snapshot)
 	}
 	if cp, err := store.LoadCheckpoint(ctx, "delivery"); err != nil || cp.Generation != 2 || string(cp.Payload) != "cursor2" {
 		t.Fatalf("checkpoint=%+v %v", cp, err)
