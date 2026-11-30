@@ -229,10 +229,11 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 	}
 	p := &prepared{population: &w.population, snapshot: snapshot, writes: map[string]*pending{}, release: release, proposal: port.ProposedChange{RequestID: meta.IdempotencyKey, Principal: by, BaseRevision: *reader.Snapshot().At, DryRun: meta.DryRun, Meta: meta, Changes: []port.Change{}}, warnings: []model.Warning{}, allocatorCursors: map[string]uint64{}, allocatorSeen: map[string]bool{}, allocatorCounts: map[string]uint64{}, maxHierarchyDepth: w.cfg.hierarchyMaxDepth}
 	aliases := map[string]model.Ref{}
+	namedTypedClose := meta.Method == "bead.close" && len(cs.Ops) == 1 && cs.Ops[0].Kind == model.OpClose
 	for _, op := range cs.Ops {
 		if op.Kind == model.OpClose {
-			if meta.Method != "tx.apply" && !(meta.Method == "bead.close" && ctx.Value(sourceHandlerKey{}) != nil) {
-				return nil, failure("invalid_params", "close operation requires tx.apply")
+			if meta.Method != "tx.apply" && !namedTypedClose {
+				return nil, failure("invalid_params", "close operation requires tx.apply or a single named close")
 			}
 			p.closes = map[string]bool{}
 			break
@@ -243,7 +244,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 		if meta.Method != "bead.claimNext" {
 			return nil, failure("invalid_params", "empty change set is only valid for claimNext")
 		}
-	} else if isSlot(meta.Method) && !(meta.Method == "bead.close" && len(cs.Ops) == 1 && cs.Ops[0].Kind == model.OpClose && ctx.Value(sourceHandlerKey{}) != nil) {
+	} else if isSlot(meta.Method) && !namedTypedClose {
 		// A method is host-supplied lowering context, not a batch-wide bypass.
 		if len(cs.Ops) < 1 || cs.Ops[0].Kind != model.OpPatch {
 			return nil, failure("invalid_params", "slot method requires a patch first")

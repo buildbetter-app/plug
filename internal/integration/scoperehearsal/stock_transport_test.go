@@ -94,6 +94,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		source.Base.EdgeKinds["attachment"] = kind
 	})
 	member := model.RefByID("task-1", model.Natural64(0))
+	allowed := model.PrincipalRef{Kind: "user", ID: "user:fixture"}
 	var committed model.Revision
 	hasNestedMember := func(row scopeclosure.Row) bool {
 		return row.Relation == "assigned" && row.Ancestor == "scope-old" && row.Member == "task-1" && row.Depth == 2
@@ -131,7 +132,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		}
 		provider.WithIdentity(workflow.Alias, "default", proof.Commitment.Pins.Incarnation)
 		svc = service.New(store, lease, writer, service.WithOntology(installed), service.WithWorkflow(provider))
-		principal := model.PrincipalRef{Kind: "user", ID: "fixture"}
+		principal := allowed
 		meta := model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("a", 32)}
 		checkClosure := func(r driver.Reader, published model.Revision, generation uint64, membership func(scopeclosure.Row) bool) {
 			t.Helper()
@@ -355,21 +356,27 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 	}
 
 	keys := authnapikey.New(authnapikey.Config{})
-	allowed := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	denied := model.PrincipalRef{Kind: "user", ID: "user:denied"}
 	allowedKey, err := keys.Issue(allowed, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	deniedKey, err := keys.Issue(model.PrincipalRef{Kind: "user", ID: "denied"}, time.Now().Add(time.Hour))
+	deniedKey, err := keys.Issue(denied, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
+	var deniedAtHead atomic.Bool
 	runtime, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, Project: "Current", Authority: "plug.example.test", AuthMode: "authenticated",
 		Auth: authn.Config{Provider: keys}, Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", model.Natural64(0)))},
-		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
-			if caller.Kind == allowed.Kind && caller.ID == allowed.ID && ref.ID == member.ID {
-				return nil
+		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			if at := current.Snapshot().At; at != nil && *at == committed && ref.ID == member.ID {
+				if caller.Kind == allowed.Kind && caller.ID == allowed.ID {
+					return nil
+				}
+				if caller.Kind == denied.Kind && caller.ID == denied.ID {
+					deniedAtHead.Store(true)
+				}
 			}
 			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 		},
@@ -403,8 +410,8 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 	}
 	reply, err := deniedClient.Call(ctx, "bead.get", map[string]any{"id": model.NodeRefByID(member.ID)}, "")
 	var denial *wire.Error
-	if !errors.As(err, &denial) || denial.Data.Code != "not_found" || len(reply.JSON) != 0 {
-		t.Fatalf("denied reopened point read: %s, %v", reply.JSON, err)
+	if !errors.As(err, &denial) || denial.Data.Code != "not_found" || len(reply.JSON) != 0 || !deniedAtHead.Load() {
+		t.Fatalf("denied reopened point read: checked at head=%v reply=%s err=%v", deniedAtHead.Load(), reply.JSON, err)
 	}
 }
 

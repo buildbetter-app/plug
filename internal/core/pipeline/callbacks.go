@@ -228,7 +228,9 @@ func (w *Writer) pre(ctx context.Context, p *prepared) error {
 	if p.release != nil {
 		proposal.Meta.Method = "bead.reopen"
 	}
-	if p.closes != nil {
+	// A standalone typed close has one final image and uses the indexed
+	// lifecycle guards. Ordered source writes pass a tx.apply ontology view.
+	if p.closes != nil && proposal.Meta.Method == "tx.apply" {
 		ordered, ok := rules.(orderedCloseOntology)
 		if !ok {
 			return failure("invalid_params", "ontology does not support ordered close validation")

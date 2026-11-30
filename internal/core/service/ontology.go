@@ -580,8 +580,8 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 		effectiveMethod := method
 		closeSettlement := settlement
 		if change.Op.Kind == model.OpClose {
-			if proposal.Meta.Method != "tx.apply" {
-				return failure("invalid_params", "close operation requires tx.apply")
+			if proposal.Meta.Method != "tx.apply" && !(proposal.Meta.Method == "bead.close" && len(proposal.Changes) == 1) {
+				return failure("invalid_params", "close operation requires tx.apply or a single named close")
 			}
 			effectiveMethod = "bead.close"
 			single := proposal
@@ -685,11 +685,11 @@ func (o *Ontology) observeTransitionGuards(ctx context.Context, proposal port.Pr
 	return nil
 }
 
-// Recognize only the named empty slot patch and optional same-target reason.
+// Recognize a typed close or the named empty slot patch and same-target reason.
 // Before comes from the pipeline's guarded read; mutators cannot supply it.
 // The core still owns lease admission, CAS and final change/no-op detection.
 func (o *Ontology) closeSettlement(p port.ProposedChange) bool {
-	if p.Meta.Method == "tx.apply" && len(p.Changes) == 1 && p.Changes[0].Op.Kind == model.OpClose && p.Changes[0].Op.Close != nil {
+	if (p.Meta.Method == "tx.apply" || p.Meta.Method == "bead.close") && len(p.Changes) == 1 && p.Changes[0].Op.Kind == model.OpClose && p.Changes[0].Op.Close != nil {
 		c := p.Changes[0]
 		if c.Resource.Kind != "bead" || !hasDocument(c.Before) {
 			return false

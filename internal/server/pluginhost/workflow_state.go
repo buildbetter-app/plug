@@ -254,6 +254,9 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 	}
 	effective := catalog.Effective("")
 	for _, typ := range types {
+		if _, ok := effective.InitialStatus(typ); !ok {
+			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "workflow item type requires a declared initial status"}}
+		}
 		if err := effective.CheckUnscopedCreation(typ); err != nil {
 			return nil, err
 		}
