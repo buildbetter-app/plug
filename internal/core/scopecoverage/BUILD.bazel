@@ -17,7 +17,7 @@ go_library(
 
 go_test(
     name = "scopecoverage_test",
-    srcs = ["direct_test.go"],
+    srcs = ["direct_test.go", "publication_test.go"],
     embed = [":scopecoverage"],
     deps = [
         "//internal/core/model",
@@ -26,13 +26,6 @@ go_test(
         "//internal/core/scopeclosure",
         "//internal/storage/driver",
     ],
-)
-
-go_test(
-    name = "scopecoverage_test",
-    srcs = ["publication_test.go"],
-    embed = [":scopecoverage"],
-    deps = ["//internal/core/model", "//internal/core/ontology", "//internal/storage/driver"],
 )
 
 filegroup(
