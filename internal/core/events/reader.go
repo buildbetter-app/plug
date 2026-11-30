@@ -126,7 +126,7 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 	if req.Changesets < 1 || req.Changesets > 1000 {
 		return page, fmt.Errorf("changeset limit must be 1..1000")
 	}
-	selector, err := model.EffectiveScope(ctx, req.Filter.Scope)
+	selector, err := EffectiveScope(ctx, req.Filter.Scope)
 	if err != nil {
 		return page, err
 	}

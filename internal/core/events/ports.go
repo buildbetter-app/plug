@@ -173,7 +173,12 @@ func WithAdmittedScope(ctx context.Context, scope ScopeSelector) context.Context
 	return model.WithScope(ctx, scope)
 }
 
+// EffectiveScope preserves the event filter convention that a zero selector
+// defers to the scope already admitted in context.
 func EffectiveScope(ctx context.Context, explicit *ScopeSelector) (*ScopeSelector, error) {
+	if explicit != nil && *explicit == (ScopeSelector{}) && model.ScopeFromContext(ctx) != nil {
+		explicit = nil
+	}
 	return model.EffectiveScope(ctx, explicit)
 }
 

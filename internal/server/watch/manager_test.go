@@ -104,6 +104,10 @@ func (p *scopedPresenceProbe) CheckPresenceWatch(ctx context.Context, _ model.Pr
 	return nil
 }
 
+func (*scopedPresenceProbe) PresenceDeliveryRecheck(context.Context) (bool, error) {
+	return true, nil
+}
+
 func (p *scopedPresenceProbe) Snapshot(ctx context.Context, _ model.PrincipalRef, _, sessionID, _ string) ([]byte, error) {
 	if scope := model.ScopeFromContext(ctx); scope == nil || *scope != p.scope || sessionID != "session-1" {
 		return nil, ErrInvalidRequest
