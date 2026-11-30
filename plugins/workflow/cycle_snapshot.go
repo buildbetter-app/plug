@@ -56,6 +56,34 @@ type pinnedWorkflowImage struct {
 	revision  pluginapi.Revision
 }
 
+// ReadScopedCycleSnapshot observes only certified provider members and retains
+// edges within that same membership, including mixed edges on their target.
+func (p *Provider) ReadScopedCycleSnapshot(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta, members map[string]bool) (CycleSnapshot, error) {
+	image, err := p.PinScopeReady(ctx)
+	if err != nil {
+		return CycleSnapshot{}, err
+	}
+	subset := persisted{Items: map[string]itemState{}}
+	for id := range members {
+		if err := ctx.Err(); err != nil {
+			return CycleSnapshot{}, err
+		}
+		if item, exists := image.state.Items[id]; exists {
+			subset.Items[id] = item
+		}
+	}
+	meta.Project = ""
+	graph, err := p.cycleGraph(ctx, subset, by, meta)
+	if err != nil {
+		return CycleSnapshot{}, err
+	}
+	graph.Edges = slices.DeleteFunc(graph.Edges, func(e driver.CycleTopologyEdge) bool {
+		return !members[e.From.ID] || !members[e.To.ID]
+	})
+	graph.Head, graph.Namespace, graph.Revision = image.Head, image.Namespace, image.revision
+	return graph, nil
+}
+
 // readPinnedImage reads the host's joint core/checkpoint snapshot under p.mu.
 // The source adapter verifies the installed import binding and origin.
 func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, error) {
@@ -134,7 +162,15 @@ func (p *Provider) ReadActiveItemLookupAt(ctx context.Context, expected driver.C
 	}
 	// The request only retains the member maps. It does not need the potentially
 	// large import provenance, operation receipts or cycle topology.
-	items, runs := image.state.Items, image.state.Runs
+	return p.activeItemLookup(image.state.Items, image.state.Runs), nil
+}
+
+// ActiveItemLookup checks point reads against the same detached image as scoped Ready.
+func (p *PinnedScopeReady) ActiveItemLookup() ActiveItemLookup {
+	return p.provider.activeItemLookup(p.state.Items, p.state.Runs)
+}
+
+func (p *Provider) activeItemLookup(items map[string]itemState, runs map[string]runState) ActiveItemLookup {
 	return func(ctx context.Context, by model.PrincipalRef, ref model.Ref, meta model.WriteMeta) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -150,7 +186,7 @@ func (p *Provider) ReadActiveItemLookupAt(ctx context.Context, expected driver.C
 			return fail("internal_error", "inconsistent workflow item membership")
 		}
 		return nil
-	}, nil
+	}
 }
 
 // StagedCycleGraph reads only the caller's detached ordered-operation image.

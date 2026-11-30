@@ -24,6 +24,7 @@ func DurableSQLTables(t testing.TB, engine string) []string {
 		"graph_link_index_coverage", "graph_link_source_current", "graph_link_current",
 		"graph_link_source_history", "graph_link_history",
 		"edge_property_epochs", "edge_property_endpoints", "edge_property_facts",
+		"scope_ready_scopes", "scope_ready_epochs", "scope_ready_live_order",
 	}
 	switch engine {
 	case "sqlite":

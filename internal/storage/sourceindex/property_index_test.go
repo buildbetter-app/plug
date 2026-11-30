@@ -3,6 +3,7 @@ package sourceindex
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -144,5 +145,92 @@ func TestIndexEqualityPreservesNumbersAcrossCodecAndGoTypes(t *testing.T) {
 	}
 	if !bytes.HasSuffix(want, []byte(number)) {
 		t.Fatalf("index rounded the integer: %q", want)
+	}
+}
+
+func TestReconcileEndpointUsesProtectedOverlay(t *testing.T) {
+	doc := ontology.DeclaredDefaultDocument()
+	doc.Types["collection"] = doc.Types["issue"]
+	doc.ScopeTypes = map[string]ontology.ScopeType{"collection": {
+		NodeType: "collection", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}},
+	}}
+	migration := model.Natural64(2)
+	snapshot, problems := (ontology.Source{Base: doc, MigrationRevision: &migration}).Candidate(migration)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	compiled := func() (ontology.Snapshot, error) { return snapshot, nil }
+	rev := model.Natural64(5)
+	ref := model.RefByID("member", "0")
+	for _, tc := range []struct {
+		name, typ, status, declared, bodyProject string
+		bodyRevision                             model.Revision
+		dropLinks, legacy, want                  bool
+	}{
+		{name: "neutral", typ: "issue", status: "todo", bodyRevision: rev, want: true},
+		{name: "ordinary status", typ: "issue", status: "in_progress", bodyRevision: rev, want: true},
+		{name: "target status", typ: "collection", status: "done", bodyRevision: rev},
+		{name: "unknown status", typ: "issue", status: "absent", bodyRevision: rev},
+		{name: "stale body", typ: "issue", status: "todo", bodyRevision: migration},
+		{name: "conflicting declaration", typ: "issue", status: "todo", declared: "other", bodyRevision: rev},
+		{name: "legacy project member", typ: "issue", status: "todo", bodyProject: "sealed", bodyRevision: rev},
+		{name: "missing prior relations", typ: "issue", status: "todo", dropLinks: true, bodyRevision: rev},
+		{name: "prior epoch", typ: "issue", status: "in_progress", legacy: true, bodyRevision: rev},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := driver.EdgePropertySource{Anchor: ref, Source: ref, Project: "sealed", Endpoint: &driver.EdgePropertyEndpoint{Type: tc.typ, Status: "todo"}}
+			if tc.dropLinks {
+				before.Links = []driver.SourceLink{{Relation: "placement"}}
+			}
+			after := driver.EdgePropertySource{Anchor: ref, Source: ref, Project: tc.declared, Endpoint: &driver.EdgePropertyEndpoint{Type: tc.typ, Status: tc.status}}
+			body := map[string]any{"id": ref.ID, "type": tc.typ, "name": "Member", "status": tc.status, "fields": map[string]any{}, "revision": tc.bodyRevision}
+			if tc.bodyProject != "" {
+				body["project"] = tc.bodyProject
+			}
+			data, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lookup := compiled
+			if tc.legacy {
+				lookup = nil
+			}
+			got, ok := ReconcileEndpoint(EndpointKey(before), after, driver.Record{Kind: "bead", Ref: ref, Body: data}, rev, lookup)
+			if ok != tc.want || ok && got.Project != "sealed" {
+				t.Fatalf("admission %t project %q, wanted admission %t", ok, got.Project, tc.want)
+			}
+		})
+	}
+}
+
+func TestScopeReadyMemberRestrictions(t *testing.T) {
+	const invalid = "task-\xff"
+	const replacement = "task-\ufffd"
+	for _, tc := range []struct {
+		name                     string
+		resources, allowed, want []string
+	}{
+		{"unrestricted", nil, nil, nil},
+		{"empty resources", []string{}, nil, nil},
+		{"empty grant", nil, []string{}, []string{}},
+		{"empty grant with resources", []string{"a"}, []string{}, []string{}},
+		{"resources only", []string{"a", "a", "b"}, nil, []string{"a", "b"}},
+		{"grants only", nil, []string{"a", "a", "b"}, []string{"a", "b"}},
+		{"grants and empty resources", []string{}, []string{"b"}, []string{"b"}},
+		{"smaller resource set", []string{"a", "b"}, []string{"b", "c", "b"}, []string{"b"}},
+		{"smaller grant set", []string{"a", "b", "b"}, []string{"b", "c"}, []string{"b"}},
+		{"disjoint", []string{"a"}, []string{"b"}, []string{}},
+		{"invalid resources only", []string{invalid, "a\x00b"}, nil, []string{}},
+		{"invalid grants only", nil, []string{invalid, "a\x00b"}, []string{}},
+		{"invalid resource is distinct", []string{invalid}, []string{replacement}, []string{}},
+		{"invalid grant is distinct", []string{replacement}, []string{invalid}, []string{}},
+		{"valid replacement character", []string{invalid, replacement}, []string{replacement, replacement}, []string{replacement}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := scopeReadyMembers(tc.resources, tc.allowed)
+			if (got == nil) != (tc.want == nil) || !slices.Equal(got, tc.want) {
+				t.Fatalf("member restrictions gave %#v, want %#v", got, tc.want)
+			}
+		})
 	}
 }

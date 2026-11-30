@@ -185,3 +185,24 @@ func (s *slice) ProjectForBead(ctx context.Context, ref model.Ref) (authz.Projec
 	// authorization never invents a project reference from the name.
 	return authz.ProjectBinding{Name: doc.Project, Found: false}, nil
 }
+
+// A scoped claim supplies one exact member from a certified queue or Writer
+// recheck. Only its assignment comes from the selected scope. All other
+// resource, context and grant observations stay on the tracked authority.
+type selectedClaimSlice struct {
+	authz.Slice
+	target  model.Ref
+	project authz.ProjectBinding
+}
+
+func claimMemberFacts(base authz.Slice, registry *slice, target model.Ref, project string) authz.Slice {
+	ref, found := registry.projectByName(project)
+	return &selectedClaimSlice{Slice: base, target: target, project: authz.ProjectBinding{Name: project, Ref: ref, Found: found}}
+}
+
+func (s *selectedClaimSlice) ProjectForBead(ctx context.Context, ref model.Ref) (authz.ProjectBinding, error) {
+	if ref.ID == s.target.ID && ref.Branch.IsZero() && s.target.Branch.IsZero() && ref.IsID() {
+		return s.project, ctx.Err()
+	}
+	return s.Slice.ProjectForBead(ctx, ref)
+}

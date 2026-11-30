@@ -11,6 +11,7 @@ import (
 // GateList uses the existing bead read boundary before the selected gate
 // limit. Inaccessible gates never consume slots, and read failures propagate.
 func (s *GuardedService) GateList(ctx context.Context, by model.PrincipalRef, req service.GateListRequest) (service.BeadPage, error) {
+	ctx = withScopeAuthority(ctx, req.Scope)
 	delegate, ok := s.delegate.(interface {
 		GateListWithFilter(context.Context, model.PrincipalRef, service.GateListRequest, service.GateVisibility) (service.BeadPage, error)
 	})

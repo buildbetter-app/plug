@@ -41,6 +41,26 @@ type ReadWorkObserver interface {
 
 type readWorkKey struct{}
 
+// A ScopeReadyPlan is the database optimizer's plan for the actual certified
+// page or count statement, captured in its read transaction with its bindings.
+type ScopeReadyPlan struct {
+	Engine       string
+	Grouped      bool
+	Continuation bool
+	Steps        []string
+}
+
+type scopeReadyPlanKey struct{}
+
+func WithScopeReadyPlanObserver(ctx context.Context, observe func(ScopeReadyPlan)) context.Context {
+	return context.WithValue(ctx, scopeReadyPlanKey{}, observe)
+}
+
+func ScopeReadyPlanObserver(ctx context.Context) func(ScopeReadyPlan) {
+	observe, _ := ctx.Value(scopeReadyPlanKey{}).(func(ScopeReadyPlan))
+	return observe
+}
+
 func WithReadWorkObserver(ctx context.Context, observer ReadWorkObserver) context.Context {
 	if observer == nil {
 		return ctx

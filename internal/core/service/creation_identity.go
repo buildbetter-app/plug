@@ -30,6 +30,7 @@ func NodeIdentityOptions(store driver.Store, hook pipeline.PrefixResolver) []pip
 type NodeIdentityBinding struct {
 	store            driver.Store
 	verifier         *scopemigration.IdentityVerifier
+	scopeProjects    *scopemigration.ScopeProjects
 	unmarked         bool
 	workflowOntology OntologySourceLocator
 }
@@ -51,6 +52,10 @@ func BindNodeIdentity(ctx context.Context, store driver.Store, incarnation strin
 	binding := NodeIdentityBinding{store: store, verifier: verifier, unmarked: epoch == nil}
 	if epoch != nil {
 		binding.workflowOntology = StaticOntologySource(model.RefByID(epoch.Pins.SourceOntologyID, model.Natural64(0)))
+		binding.scopeProjects, err = scopemigration.ReadScopeProjects(ctx, reader, epoch)
+		if err != nil {
+			return NodeIdentityBinding{}, err
+		}
 	}
 	return binding, nil
 }
@@ -63,7 +68,7 @@ func (b NodeIdentityBinding) WorkflowOntologySource() OntologySourceLocator {
 	return b.workflowOntology
 }
 
-// Options wires the Writer and service to the verifier used at startup.
+// Options wires the Writer and service to the verifier and routing bound at startup.
 func (b NodeIdentityBinding) Options(hook pipeline.PrefixResolver) ([]pipeline.Option, Option) {
 	options := nodeIdentityOptions(b.store, b.verifier, hook)
 	if b.unmarked {
@@ -71,8 +76,26 @@ func (b NodeIdentityBinding) Options(hook pipeline.PrefixResolver) ([]pipeline.O
 	}
 	return options, func(s *Service) {
 		s.identityVerifier = b.verifier
+		s.scopeProjects = b.scopeProjects
 		s.unmarkedNodeLease = b.unmarked
 	}
+}
+
+// ScopeProject bridges a marked public node selector to the adapters' internal
+// routing key. The target and its declaration are checked by the pinned query.
+func (s *Service) ScopeProject(ctx context.Context, id string) (string, error) {
+	enabled, err := s.nodeIdentityEnabled(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !enabled {
+		return "", failure(model.CodeUnsupported, "typed scopes require a verified migration")
+	}
+	project, ok := s.scopeProjects.Project(id)
+	if !ok {
+		return "", failure(model.CodeUnsupported, "scope has no unambiguous routing context")
+	}
+	return project, nil
 }
 
 func nodeIdentityOptions(store driver.Store, verifier *scopemigration.IdentityVerifier, hook pipeline.PrefixResolver) []pipeline.Option {

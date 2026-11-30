@@ -13,6 +13,16 @@ import (
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
+// workflowProjectRef supplies the resource for the adopted project permit.
+// Marked requests check the selected node and its activity through the chain;
+// the compatibility route is never a substitute for that resource.
+func (s *slice) workflowProjectRef(project string) (model.Ref, bool) {
+	if s.scopes != nil && s.selected != nil {
+		return model.RefByID(s.selected.ID, model.Natural64(0)), true
+	}
+	return s.projectByName(project)
+}
+
 // workflowModifyAuthority resolves the current immutable project resource for
 // provider-backed workflow writes. Empty Method uses the adopted Modify/Project
 // permit, like the core claimNext terminal receipt; provider ownership is additional
@@ -35,7 +45,7 @@ func (s *GuardedService) workflowModifyAuthority(ctx context.Context, by model.P
 	if err != nil {
 		return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
-	ref, found := authority.projectByName(project)
+	ref, found := authority.workflowProjectRef(project)
 	if !found {
 		return "", forbidden("workflow project is not authorized")
 	}
@@ -121,7 +131,7 @@ type nativeItemAuthorizer struct{ *Checker }
 
 func (a nativeItemAuthorizer) Authorize(ctx context.Context, stage port.AuthorizationStage, p port.ProposedChange, r port.SnapshotReader) error {
 	if p.Meta.Method != "bead.comment" && p.Meta.Method != "bead.close" {
-		return a.Checker.Authorize(ctx, stage, p, r)
+		return a.Checker.authorize(ctx, stage, p, r, true)
 	}
 	if len(p.Changes) != 1 || p.Changes[0].Resource.Kind != "workflow_item" {
 		return forbidden("workflow item is not authorized")

@@ -238,3 +238,17 @@ func (r *reader) NameReservation(ctx context.Context, name string) (driver.NameR
 
 var _ driver.NameRegistryReader = (*reader)(nil)
 var _ driver.NameRegistryReader = (*transaction)(nil)
+
+func (r *reader) SelectScopeReady(ctx context.Context, query driver.ScopeReadyQuery) (driver.ScopeReadyPage, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return driver.ScopeReadyPage{}, err
+	}
+	if r.writer != nil {
+		return driver.ScopeReadyPage{}, driver.ErrUnsupported
+	}
+	return sourceindex.Postgres.SelectScopeReady(ctx, r.sql, r.meta, r.at, query)
+}
+
+var _ driver.ScopeReadyReader = (*reader)(nil)

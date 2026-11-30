@@ -126,6 +126,91 @@ func (s *testDurableState) Delete(_ context.Context, key string, expect pluginap
 	return nil
 }
 
+type pinnedScopeTestState struct {
+	*testDurableState
+	head      driver.CoreSnapshotExpectation
+	namespace driver.CheckpointExpectation
+}
+
+func (s *pinnedScopeTestState) ReadWorkflowRuntimeCheckpoint(context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error) {
+	ns := s.namespace
+	ns.Expected = s.rev
+	return append(json.RawMessage(nil), s.value...), pluginapi.Natural64(s.rev), s.head, ns, nil
+}
+
+func TestPinnedScopeReadyMergesRetainedProviderPartitionsAndOwnerBoundary(t *testing.T) {
+	ctx := context.Background()
+	state := &pinnedScopeTestState{testDurableState: &testDurableState{}}
+	state.head = driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc-1", Head: model.Natural64(1)}
+	state.namespace = driver.CheckpointExpectation{StoreID: state.head.StoreID, Incarnation: state.head.Incarnation, Key: "plugin/workflow/default/durable"}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(Alias, "default", "inc-1")
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	invoke := func(project, key string) string {
+		t.Helper()
+		result, err := provider.Invoke(ctx, by, InvokeRequest{Template: project, Project: project, Mode: "ephemeral", Checklist: []ChecklistItem{{Label: project, Title: project, Type: "task"}}}, model.WriteMeta{Method: "x.workflow.invoke", Project: project, Agent: "agent", AgentLabel: "agent", IdempotencyKey: strings.Repeat(key, 64)})
+		if err != nil || len(result.Items) != 1 {
+			t.Fatalf("invoke %s: %+v %v", project, result, err)
+		}
+		return result.Items[0].ID
+	}
+	west, east := invoke("west", "1"), invoke("east", "2")
+	pinned, err := provider.PinScopeReady(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := pinned.ReadySnapshotWithResolverAndCoreForScope(ctx, by, []string{"task"}, model.WriteMeta{Agent: "agent", AgentLabel: "agent"}, true, nil, nil, map[string]bool{west: true, east: true})
+	if err != nil || len(items.Items) != 2 {
+		t.Fatalf("partitioned scope ready=%+v err=%v", items, err)
+	}
+	lookup := pinned.ActiveItemLookup()
+	meta := model.WriteMeta{Project: "west", Agent: "agent", AgentLabel: "agent"}
+	if err := lookup(ctx, by, model.RefByID(west, "0"), meta); err != nil {
+		t.Fatalf("point check for retained physical partition: %v", err)
+	}
+	if err := lookup(ctx, by, model.RefByID(east, "0"), meta); err == nil {
+		t.Fatal("point check accepted the wrong partition")
+	}
+	meta.Agent, meta.AgentLabel = "visitor", "visitor"
+	if err := lookup(ctx, by, model.RefByID(west, "0"), meta); err == nil {
+		t.Fatal("point check accepted the wrong owner")
+	}
+	seen := map[string]bool{}
+	for _, item := range items.Items {
+		seen[item.ID] = true
+	}
+	if !seen[west] || !seen[east] {
+		t.Fatalf("partitioned scope omitted members: %+v", items.Items)
+	}
+	denied, err := pinned.ReadySnapshotWithResolverAndCoreForScope(ctx, model.PrincipalRef{Kind: "user", ID: "visitor"}, []string{"task"}, model.WriteMeta{Agent: "agent", AgentLabel: "agent"}, true, nil, nil, map[string]bool{west: true, east: true})
+	if err != nil || len(denied.Items) != 0 {
+		t.Fatalf("foreign principal saw scoped provider items=%+v err=%v", denied.Items, err)
+	}
+	item := pinned.state.Items[west]
+	item.Links = append(item.Links,
+		relationState{From: west, To: model.RefByID("spawner", "0"), Kind: "waits-for"},
+		relationState{From: west, To: model.RefByID(east, "0"), Kind: "waits-for"})
+	pinned.state.Items[west] = item
+	spawner := pinned.state.Items[east]
+	spawner.Inbound = append(spawner.Inbound, relationState{From: "mixed-child", To: model.RefByID(east, "0"), Kind: "parent-child"})
+	pinned.state.Items[east] = spawner
+	lookups := map[string]bool{}
+	ordinary := func(id string, children bool) ([]RelationView, []string, error) {
+		lookups[id] = children
+		if children && id == "spawner" {
+			return nil, []string{"child"}, nil
+		}
+		return nil, nil, nil
+	}
+	blocked, err := pinned.ScopedBlockedGraph(ctx, by, model.WriteMeta{Project: "east", Agent: "agent", AgentLabel: "agent"}, map[string]bool{west: true}, 8, 32, ordinary)
+	if err != nil || len(blocked.Items) != 1 || blocked.Items[0].ID != west || len(blocked.Hidden) != 1 || blocked.Hidden[0].ID != east || !reflect.DeepEqual(lookups, map[string]bool{"spawner": true, "child": false, "mixed-child": false}) {
+		t.Fatalf("scoped mixed dependencies=%+v ordinary=%v err=%v", blocked, lookups, err)
+	}
+}
+
 func (s *testDurableState) Revision(_ context.Context, key string) (pluginapi.Revision, error) {
 	if key != stateKey {
 		return "", errors.New("unexpected key")
@@ -576,7 +661,7 @@ func TestCompletionErasesLegacyBareClaimNextReceipt(t *testing.T) {
 			continue
 		}
 		checked++
-		var result claimNextResult
+		var result ClaimNextReceipt
 		if err := json.Unmarshal(receipt.Result, &result); err != nil {
 			t.Fatal(err)
 		}
@@ -1794,5 +1879,151 @@ func TestWorkflowStoredRelationAndItemContainers(t *testing.T) {
 				t.Fatalf("changed opaque metadata: %+v", item.Metadata)
 			}
 		})
+	}
+}
+
+func TestClaimNextEmptyReceiptRetainsScopeCommitment(t *testing.T) {
+	ctx := context.Background()
+	state := &testDurableState{}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(Alias, "default", "inc-1")
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	commitment := "scope:v1:" + strings.Repeat("c", 64)
+	meta := model.WriteMeta{
+		Method:            "bead.claimNext",
+		Project:           "project",
+		Agent:             "owner",
+		AgentLabel:        "owner",
+		IdempotencyKey:    strings.Repeat("4", 64),
+		ClaimNextIdentity: "typed-scope-empty",
+		ScopeCommitment:   commitment,
+	}
+	item, found, replayed, err := provider.ClaimNext(ctx, by, "project", nil, meta)
+	if err != nil || found || replayed || item.ID != "" {
+		t.Fatalf("unexpected empty claim result: item=%+v found=%v replayed=%v err=%v", item, found, replayed, err)
+	}
+	var saved persisted
+	if err := json.Unmarshal(state.value, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Receipts) != 1 {
+		t.Fatalf("receipt count=%d, want 1", len(saved.Receipts))
+	}
+	var retained ClaimNextReceipt
+	for _, receipt := range saved.Receipts {
+		if receipt.Method != "bead.claimNext" {
+			continue
+		}
+		if err := json.Unmarshal(receipt.Result, &retained); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if retained.Found || retained.ScopeCommitment != commitment {
+		t.Fatalf("empty receipt lost scope commitment: %+v", retained)
+	}
+	result, replayed, err := provider.ReplayClaimNextReceipt(ctx, by, "project", nil, meta)
+	if err != nil || !replayed || result.ScopeCommitment != commitment || result.Found {
+		t.Fatalf("empty receipt replay lost commitment: %+v replayed=%v err=%v", result, replayed, err)
+	}
+}
+
+type scopedClaimTestResolver struct {
+	BlockerResolverFunc
+	target model.Ref
+	head   driver.CoreSnapshotExpectation
+}
+
+func (r scopedClaimTestResolver) CheckpointHead() (driver.CoreSnapshotExpectation, bool) {
+	return r.head, true
+}
+func (r scopedClaimTestResolver) ScopedClaimTarget(ref model.Ref) bool {
+	return sameRef(&ref, &r.target)
+}
+
+type scopedClaimTestState struct {
+	testDurableState
+	head driver.CoreSnapshotExpectation
+}
+
+func (state *scopedClaimTestState) PutAtHead(ctx context.Context, key string, value any, revision pluginapi.Revision, head driver.CoreSnapshotExpectation) (pluginapi.Revision, error) {
+	if head != state.head {
+		return "", driver.ErrCheckpointConflict
+	}
+	return state.Put(ctx, key, value, revision)
+}
+
+func TestScopedSelectedClaimChecksExactTargetAndOwnerAcrossPartitions(t *testing.T) {
+	ctx := t.Context()
+	head := driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: "7"}
+	state := &scopedClaimTestState{head: head}
+	p, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.WithIdentity(Alias, "default", "inc")
+	by := model.PrincipalRef{Kind: "user", ID: "owner"}
+	meta := model.WriteMeta{Method: "x.workflow.invoke", Project: "physical", IdempotencyKey: strings.Repeat("1", 64)}
+	run, err := p.Invoke(ctx, by, InvokeRequest{Template: "template", Mode: "ephemeral", Project: "physical", Checklist: []ChecklistItem{{Label: "one", Title: "item"}}}, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := model.RefByID(run.Items[0].ID, "0")
+	meta.Method, meta.Project, meta.IdempotencyKey = "bead.claimNext", "selected", strings.Repeat("2", 64)
+	meta.ScopeCommitment = "scope:v1:" + strings.Repeat("0", 64)
+	wrong := scopedClaimTestResolver{target: model.RefByID("different", "0"), head: head}
+	right := scopedClaimTestResolver{target: ref, head: head}
+	for _, attempt := range []struct {
+		by       model.PrincipalRef
+		resolver scopedClaimTestResolver
+	}{
+		{by, wrong},
+		{model.PrincipalRef{Kind: "user", ID: "other"}, right},
+	} {
+		if _, _, err := p.ClaimNextSelectedReceipt(ctx, attempt.by, ref, "selected", nil, meta, attempt.resolver); err == nil {
+			t.Fatal("foreign target or owner was claimed")
+		}
+	}
+	state.head.Head = "8"
+	if _, _, err := p.ClaimNextSelectedReceipt(ctx, by, ref, "selected", nil, meta, right); err == nil {
+		t.Fatal("accepted a stale core membership proof")
+	}
+	right.head = state.head
+	receipt, replayed, err := p.ClaimNextSelectedReceipt(ctx, by, ref, "selected", nil, meta, right)
+	if err != nil || !receipt.Found || receipt.Item.ID != ref.ID || replayed || receipt.ScopeCommitment != meta.ScopeCommitment {
+		t.Fatalf("selected claim %+v replayed=%v err=%v", receipt, replayed, err)
+	}
+}
+
+func TestConcurrentSelectedClaimNextReceiptReturnsPersistedTarget(t *testing.T) {
+	ctx := t.Context()
+	state := &testDurableState{}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(Alias, "default", "inc-1")
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	invokeMeta := model.WriteMeta{Method: "x.workflow.invoke", Project: "project", Agent: "owner", AgentLabel: "owner", IdempotencyKey: strings.Repeat("1", 64)}
+	run, err := provider.Invoke(ctx, by, InvokeRequest{Template: "template", Project: "project", Mode: "ephemeral", Checklist: []ChecklistItem{{Label: "one", Title: "one"}, {Label: "two", Title: "two"}}}, invokeMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := model.RefByID(run.Items[0].ID, "0")
+	second := model.RefByID(run.Items[1].ID, "0")
+	claimMeta := model.WriteMeta{Method: "bead.claimNext", Project: "project", Agent: "owner", AgentLabel: "owner", IdempotencyKey: strings.Repeat("2", 64), ClaimNextIdentity: "same-selector", ScopeCommitment: "scope:v1:" + strings.Repeat("d", 64)}
+	claimed, replayed, err := provider.ClaimNextSelectedReceipt(ctx, by, first, "project", nil, claimMeta, nil)
+	if err != nil || replayed || !claimed.Found || claimed.Item.ID != first.ID {
+		t.Fatalf("initial selected claim: %+v replayed=%v err=%v", claimed, replayed, err)
+	}
+	retry, replayed, err := provider.ClaimNextSelectedReceipt(ctx, by, second, "project", nil, claimMeta, nil)
+	if err != nil || !replayed || !retry.Found || retry.Item.ID != first.ID {
+		t.Fatalf("selected replay changed target: %+v replayed=%v err=%v", retry, replayed, err)
+	}
+	ready, err := provider.Ready(ctx, by, "project", nil, claimMeta)
+	if err != nil || len(ready) != 1 || ready[0].ID != second.ID {
+		t.Fatalf("replay claimed a later target: ready=%+v err=%v", ready, err)
 	}
 }

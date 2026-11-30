@@ -8,10 +8,27 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
+
+// ScopeReadyTime supplies the same lease clock as the combined Ready snapshot.
+func (p *Provider) ScopeReadyTime() time.Time { return p.now().UTC() }
+
+// CheckScopeNamespace binds an installed provider to the physical namespace
+// authenticated by a scope publication. The reader checks its generation in
+// the same SQL transaction as the projected membership and ordered rows.
+func (p *Provider) CheckScopeNamespace(ctx context.Context, leaseLost <-chan struct{}, storeID driver.StoreID, incarnation, namespace string) error {
+	host, ok := p.state.(interface {
+		CheckWorkflowNamespace(context.Context, <-chan struct{}, driver.StoreID, string, string) error
+	})
+	if !ok || leaseLost == nil || p.incarnation != incarnation || namespace != "plugin/"+p.plugin+"/"+p.instance+"/durable" {
+		return driver.ErrUnsupported
+	}
+	return host.CheckWorkflowNamespace(ctx, leaseLost, storeID, incarnation, namespace)
+}
 
 // ScopeSourceAdmission comes from the verified import receipt and retained
 // archive. A digest obtained from the checkpoint being scanned is not proof.

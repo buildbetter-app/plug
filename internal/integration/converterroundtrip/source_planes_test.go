@@ -26,6 +26,12 @@ import (
 // physical active row collides with a durable ID; cross-plane edges share an
 // ID containing NUL, so neither a naked key nor delimiter framing can work.
 func jointSourceFixture(t *testing.T) []byte {
+	return jointSourceArchive(t, true)
+}
+
+// The graph-read fixture authors its dependencies in the restored workflow.
+// Both variants retain the same admitted source entities and immutable routes.
+func jointSourceArchive(t *testing.T, includeDependencies bool) []byte {
 	t.Helper()
 	base := admittedFixtureBytes(t)
 	return rewriteData(t, func(members map[string][]byte) {
@@ -107,6 +113,24 @@ func jointSourceFixture(t *testing.T) []byte {
 			rows["edge"] = append(rows["edge"], dumpformat.Record{Kind: "edge", ID: "equal\x00edge", Project: "demo", Source: dumpformat.Provenance{Table: table, Fields: fields}, Body: dumpformat.Row{"from": "demo-7", "to": target, "target_kind": arm, "type": "related", "metadata": fields["metadata"], "thread_id": fields["thread_id"]}})
 		}
 		counts := map[string]int{}
+		if !includeDependencies {
+			delete(rows, "edge")
+			counts[dumpformat.DurableDependencyTable] = 0
+			counts[dumpformat.EphemeralDependencyTable] = 0
+			// An archive with no dependency rows must omit the edge kind
+			// entirely. A zero-count kind registry entry is rejected by the
+			// wire validator, and leaving its member checksum behind would
+			// make the archive claim a file that is not present.
+			delete(members, "records/edge.ndjson")
+			delete(m.Files, "records/edge.ndjson")
+			kinds := m.Kinds[:0]
+			for _, kind := range m.Kinds {
+				if kind.Name != "edge" {
+					kinds = append(kinds, kind)
+				}
+			}
+			m.Kinds = kinds
+		}
 		for i, kind := range m.Kinds {
 			sort.Slice(rows[kind.Name], func(i, j int) bool {
 				a, b := rows[kind.Name][i], rows[kind.Name][j]

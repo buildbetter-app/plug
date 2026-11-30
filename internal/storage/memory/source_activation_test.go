@@ -108,3 +108,38 @@ func TestNodeNamesUniqueAcrossHistoryAndReopen(t *testing.T) {
 	defer s.Close()
 	sourceactivation.NodeNames(t, s, sourceLease(t, s))
 }
+
+func TestPropertyClosureIntervalStopsAtTopologyChange(t *testing.T) {
+	store := New()
+	defer store.Close()
+	ctx := t.Context()
+	edge, err := recordKey(sourceRef("membership-edge"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.state.meta.Head = "1"
+	store.state.kinds[edge] = "edge"
+	store.state.propertyRoots = []*propertyRoot{{at: 1, closureSource: sourceRef("protected-source"), cert: driver.EdgePropertyCertificate{Generation: "1", ClosureThrough: "1"}}}
+	for _, step := range []struct {
+		head, through model.Revision
+		records       map[string]*driver.Record
+	}{
+		{"2", "2", nil}, // scoped terminal receipt
+		{"3", "2", map[string]*driver.Record{edge: nil}},
+		{"4", "2", nil}, // a subsequent receipt must not bridge the removed edge
+	} {
+		next := store.state.fork()
+		next.meta.Head = step.head
+		tx := &transaction{store: store, records: step.records}
+		if err := tx.publishProperties(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		if got := next.propertyRoots[len(next.propertyRoots)-1].cert.ClosureThrough; got != step.through {
+			t.Fatalf("Head %s certified closure through %s, want %s", step.head, got, step.through)
+		}
+		store.state = next
+	}
+	if store.state.propertyRoots[0].cert.ClosureThrough != "1" {
+		t.Fatal("a later Head mutated historical closure evidence")
+	}
+}

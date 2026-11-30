@@ -1024,10 +1024,15 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	pointPolicyConfigured := authConfig.AuthorizationInstalled != nil || eventAuthorization.required() || config.EventAuthorization != nil
 	pointGeneration := config.pointPolicyGeneration(pointPolicyConfigured)
+	nodeReadOption := service.WithNodeReferenceAccess(config.Authority, nodeAccess)
+	if config.NodeReadAccess == nil && config.AuthMode == "anonymous" && authConfig.Provider == nil && authConfig.CoreSessions == nil &&
+		authConfig.AuthorizationInstalled == nil && config.EventAuthorization == nil && !eventAuthorizationRequired(config, authConfig) {
+		nodeReadOption = service.WithPublicNodeReferenceAccess(config.Authority)
+	}
 	serviceOptions := []service.Option{
 		service.WithReadPolicyGeneration(pointGeneration),
 		bindIdentity,
-		service.WithNodeReferenceAccess(config.Authority, nodeAccess),
+		nodeReadOption,
 		service.WithNodeReadRestrictions(func() bool {
 			return eventAuthorizationRequired(config, authConfig) || config.EventAuthorization != nil
 		}),
@@ -1051,17 +1056,14 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if config.EventAuthorization != nil || !eventAuthorization.required() {
 		serviceOptions = append(serviceOptions, service.WithEventProvider(eventProvider))
 	}
-	if checkpoints, checkpointErr := driver.RequireWorkflowCheckpointStore(r.Store, r.Lease); checkpointErr == nil {
-		state, stateErr := pluginhost.NewWorkflowRuntimeState(checkpoints, r.Lease)
-		if stateErr != nil {
-			return fmt.Errorf("composition: initialize workflow checkpoint state: %w", stateErr)
-		}
-		workflow, workflowErr := workflowplugin.New(state)
-		if workflowErr != nil {
-			return fmt.Errorf("composition: initialize workflow plugin: %w", workflowErr)
-		}
-		serviceOptions = append(serviceOptions, service.WithWorkflow(workflow.WithIdentity(workflowplugin.Alias, "default", meta.Incarnation)))
+	workflow, err := pluginhost.NewStockWorkflow(r.Store, r.Lease, meta.Incarnation)
+	if err != nil {
+		return fmt.Errorf("composition: %w", err)
 	}
+	if workflow != nil {
+		serviceOptions = append(serviceOptions, service.WithWorkflow(workflow))
+	}
+
 	if config.Compaction != nil {
 		serviceOptions = append(serviceOptions, service.WithCompaction(*config.Compaction))
 	}
@@ -1286,6 +1288,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Incarnation: meta.Incarnation, DefaultProject: config.Project, DefaultScope: config.DefaultScope, ScopeVisible: r.Service.CheckScopeAccess,
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,
+		ScopeProject:       r.Service.ScopeProject,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {
 			current, err := r.Store.Meta(ctx)
 			return current.Incarnation, err

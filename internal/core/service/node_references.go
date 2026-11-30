@@ -52,6 +52,7 @@ func WithNodeReferenceAccess(authority string, access NodeReadAccess) Option {
 	return func(s *Service) {
 		s.nodeAuthority = authority
 		s.nodeReadAccess = access
+		s.publicNodeReads = false
 	}
 }
 
@@ -70,7 +71,27 @@ func (s *Service) ReadPolicyInstalled() bool {
 	if s.nodeReadRestrictions != nil {
 		return s.nodeReadRestrictions()
 	}
-	return s.nodeReadAccess != nil
+	return s.nodeReadAccess != nil && !s.publicNodeReads
+}
+
+// WithPublicNodeReferenceAccess installs the stock point policy for a host
+// without an authorization provider. An ordinary anonymous Ready projection
+// has the same read decision for every durable member in this configuration.
+func WithPublicNodeReferenceAccess(authority string) Option {
+	return func(s *Service) {
+		WithNodeReferenceAccess(authority, s.publicNodeReadAccess)(s)
+		s.publicNodeReads = true
+	}
+}
+
+func (s *Service) mayReadIndexedScope(ctx context.Context, by model.PrincipalRef) bool {
+	if !MarkedNodeRequest(ctx) {
+		// Internal callers supply their authorization through the guarded
+		// selection seam, or use the existing in-process domain contract.
+		return true
+	}
+	return s.publicNodeReads && s.authorizationInstalled == nil && !s.ReadPolicyInstalled() &&
+		by.Kind == "anonymous" && by.ID == "anonymous" && by.Sponsor == nil && len(by.Caveats) == 0
 }
 
 type nodeReferenceEpoch struct {
@@ -338,6 +359,10 @@ func (s *Service) authorizeNodeReference(ctx context.Context, by model.Principal
 		}
 		return err
 	}
+	return s.publicNodeReadAccess(ctx, by, current, ref)
+}
+
+func (s *Service) publicNodeReadAccess(_ context.Context, by model.PrincipalRef, _ driver.Reader, _ model.Ref) error {
 	if s.authorizationInstalled != nil && s.authorizationInstalled() {
 		return failure("authz_unavailable", "current node read authorization is unavailable")
 	}

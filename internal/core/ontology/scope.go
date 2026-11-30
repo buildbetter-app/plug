@@ -286,6 +286,24 @@ func (e Effective) ScopeType(name string) (ScopeType, bool) {
 	scope.Active.StatusCategories = slices.Clone(scope.Active.StatusCategories)
 	return scope, ok && !scope.Archived
 }
+
+// UniqueScopeRelation resolves the relation named implicitly by a public scope
+// address. A declaration per source/target type pair does not guarantee a
+// unique relation for queries that span several source types.
+func (e Effective) UniqueScopeRelation(targetType string) (string, bool) {
+	var name string
+	for key, relation := range e.document.ScopeRelations {
+		if relation.Archived || !slices.Contains(relation.TargetScopeTypes, targetType) {
+			continue
+		}
+		if name != "" {
+			return "", false
+		}
+		name = key
+	}
+	return name, name != ""
+}
+
 func (e Effective) ScopeRelation(name string) (ScopeRelation, bool) {
 	relation, ok := e.document.ScopeRelations[name]
 	if !ok || relation.Archived {
@@ -426,4 +444,48 @@ func (p UnversionedFieldPolicy) CheckChange(change UnversionedFieldChange) error
 		return fmt.Errorf("unversioned provider cannot assign or remove an owner-controlled node field")
 	}
 	return nil
+}
+
+// ScopeMembershipIndex selects the declared target lookup for complete active membership.
+func ScopeMembershipIndex(relation ScopeRelation) (EdgePropertyIndex, bool) {
+	expected := map[string]any{"active": true}
+	for _, predicate := range relation.Membership.Predicates {
+		if predicate.Min > 0 {
+			expected["properties."+predicate.Property] = predicate.Equals
+		}
+	}
+	for _, index := range relation.Indexes {
+		// Membership is selected by target_ref and returns source_ref. A
+		// source-keyed index cannot provide the required target lookup plan,
+		// even when its predicate happens to be identical.
+		if len(index.Key) != 1 || index.Key[0] != "target_ref" || len(index.Include) != 1 || index.Include[0] != "source_ref" || !membershipIndexMatches(index, expected) {
+			continue
+		}
+		return index, true
+	}
+	return EdgePropertyIndex{}, false
+}
+
+func membershipIndexMatches(index EdgePropertyIndex, expected map[string]any) bool {
+	if index.Name == "" || len(index.Key) != 1 || len(index.Include) != 1 {
+		return false
+	}
+	if !((index.Key[0] == "source_ref" && index.Include[0] == "target_ref") || (index.Key[0] == "target_ref" && index.Include[0] == "source_ref")) {
+		return false
+	}
+	if len(index.Predicate) != len(expected) {
+		return false
+	}
+	for path, want := range expected {
+		got, ok := index.Predicate[path]
+		if !ok {
+			return false
+		}
+		left, _ := json.Marshal(got)
+		right, _ := json.Marshal(want)
+		if string(left) != string(right) {
+			return false
+		}
+	}
+	return true
 }

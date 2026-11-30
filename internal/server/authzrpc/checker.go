@@ -12,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
@@ -241,6 +242,10 @@ func (c *Checker) decisions(ctx context.Context, snapshot Snapshot, principal mo
 // cannot be smuggled through a permitted update. Replay rechecks the current
 // chain only and never trusts a receipt as a grant.
 func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, reader port.SnapshotReader) error {
+	return c.authorize(ctx, stage, proposal, reader, false)
+}
+
+func (c *Checker) authorize(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, reader port.SnapshotReader, nativeClaim bool) error {
 	if proposal.Meta.Scope != nil {
 		ctx = model.WithScope(ctx, *proposal.Meta.Scope)
 	}
@@ -283,7 +288,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 	if err != nil {
 		return &model.Error{Message: "authorization facts unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
-	sourceSlice, err := sourceAuthorizationSlice(ctx, s, stage, proposal)
+	sourceSlice, err := sourceAuthorizationSlice(ctx, s, stage, proposal, nativeClaim)
 	if err != nil {
 		return err
 	}
@@ -317,13 +322,13 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 		if proposal.Meta.Method != "bead.claimNext" {
 			return forbidden("authorization requires a concrete resource")
 		}
-		project, ok := s.projectByName(proposal.Meta.Project)
+		project, ok := s.workflowProjectRef(proposal.Meta.Project)
 		if !ok {
 			return forbidden("claimNext project is not authorized")
 		}
 		// An empty claimNext is a durable null receipt, not a graph write. It
-		// still needs the requested project permit so an unauthorized caller
-		// cannot mint a replayable receipt for a different queue.
+		// still needs Modify on the selected immutable scope, or the legacy
+		// registry project for an unmarked request.
 		requests = append(requests, authz.CheckRequest{Caller: caller, Action: authz.Modify, Resource: authz.Resource{Kind: authz.Project, Ref: project}, Method: ""})
 	}
 	chain := c.chain
@@ -370,6 +375,24 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 		}
 	}
 	var checkSlice authz.Slice = sourceSlice
+	selectedProject := ""
+	if (proposal.Meta.Method == "bead.claim" || proposal.Meta.Method == "bead.claimNext") && changeCount == 1 &&
+		proposal.Changes[0].Resource.Kind == "bead" && (proposal.Meta.ScopeCommitment != "" || proposal.Meta.Scope != nil) {
+		target := proposal.Changes[0].Resource.Ref
+		verified, err := pipeline.VerifyClaimMember(ctx, reader, target, proposal.Meta)
+		if err != nil {
+			return err
+		}
+		if !verified {
+			return forbidden("scoped claim requires a verified member")
+		}
+		// The proof binds the Writer to the selected cohort. On marked stores
+		// the graph-backed slice still supplies all admission and policy facts.
+		if s.scopes == nil {
+			selectedProject = proposal.Meta.Project
+			checkSlice = claimMemberFacts(checkSlice, s, target, selectedProject)
+		}
+	}
 	if claimMaintenance {
 		chain = c.claimMaintenanceChain()
 		checkSlice = &claimMaintenanceSlice{slice: s, recorded: make(map[authz.Dependency]struct{})}
@@ -386,7 +409,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 			return forbidden(strings.Join(decision.Reasons, ","))
 		}
 		if stage == port.AuthorizeAfter && i < changeCount && !heartbeat && proposal.Changes[i].Resource.Kind == "bead" {
-			if err := c.validateExistingWriteInScope(ctx, s, proposal, proposal.Changes[i], caller); err != nil {
+			if err := c.validateExistingWriteInScope(ctx, s, proposal, proposal.Changes[i], caller, selectedProject); err != nil {
 				return err
 			}
 		}
@@ -404,7 +427,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 				return forbidden("heartbeat requires an existing authorized bead")
 			}
 			change.Before, change.After = rows[0].Body, rows[0].Body
-			if err := c.validateExistingWriteInScope(ctx, s, proposal, change, caller); err != nil {
+			if err := c.validateExistingWriteInScope(ctx, s, proposal, change, caller, ""); err != nil {
 				return err
 			}
 			if err := c.validateHeartbeatClaim(ctx, proposal.Principal, change.Resource.Ref, rows[0]); err != nil {
@@ -415,7 +438,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 	return nil
 }
 
-func (c *Checker) validateExistingWriteInScope(ctx context.Context, s *slice, proposal port.ProposedChange, change port.Change, caller authz.Caller) error {
+func (c *Checker) validateExistingWriteInScope(ctx context.Context, s *slice, proposal port.ProposedChange, change port.Change, caller authz.Caller, selectedProject string) error {
 	if change.Before == nil || change.After == nil {
 		return forbidden("fixed authorization supports existing bead writes only")
 	}
@@ -466,6 +489,14 @@ func (c *Checker) validateExistingWriteInScope(ctx context.Context, s *slice, pr
 	validate := authz.ValidateBeadWrite
 	if s.scopes != nil {
 		validate = authz.ValidateScopedBeadWrite
+	} else if selectedProject != "" && before.Body != nil && after.Body != nil {
+		// Only the legacy validator needs a project assignment. Adapt local
+		// decoded copies after proof, without masking a changed assignment.
+		_, hadProject := before.Body["project"]
+		_, hasProject := after.Body["project"]
+		if !hadProject && !hasProject {
+			before.Body["project"], after.Body["project"] = selectedProject, selectedProject
+		}
 	}
 	if err := validate(method, before, after, proposal.Principal, caller, []authz.Action{authz.Modify}); err != nil {
 		return forbidden(err.Error())

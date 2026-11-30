@@ -59,6 +59,7 @@ go_test(
         "keys_test.go",
         "receipt_contract_test.go",
         "restore_test.go",
+        "edge_property_test.go",
         "offline_restore_hash_test.go",
         "source_links_contract_test.go",
         "source_planes_test.go",

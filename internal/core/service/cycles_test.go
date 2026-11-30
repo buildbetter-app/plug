@@ -10,6 +10,27 @@ import (
 	"testing"
 )
 
+func TestScopedCycleGraphUsesMemberVisibilityAcrossPartitions(t *testing.T) {
+	link := func(id string) pipeline.Link { return pipeline.Link{Kind: "blocks", To: model.RefByID(id, "0")} }
+	rows := map[string]cycleRow{
+		"member": {links: []pipeline.Link{link("peer"), link("outside")}},
+		"peer":   {project: "physical", workflow: true, links: []pipeline.Link{link("member")}},
+	}
+	req := CyclesRequest{Project: "selected", Scope: &ScopeSelector{Type: "collection", ID: "group"}}
+	seen := map[string]string{}
+	result, err := readCycleGraph(t.Context(), rows, req, 3, AsOf{}, func(_ context.Context, ref model.Ref, partition string) (bool, error) {
+		seen[ref.ID] = partition
+		return ref.ID == "member", nil
+	})
+	if err != nil || !reflect.DeepEqual(seen, map[string]string{"member": "", "peer": "physical"}) || result.CycleCount != "1" || len(result.Items) != 1 {
+		t.Fatalf("scoped cycles=%+v observed=%v err=%v", result, seen, err)
+	}
+	cycle := result.Items[0]
+	if !cycle.Partial || cycle.UnreadableCount != "1" || cycle.Path[0].Ref == nil || cycle.Path[0].Ref.ID != "member" || cycle.Path[1].Ref != nil {
+		t.Fatalf("cycle disclosed hidden member: %+v", cycle)
+	}
+}
+
 func TestCyclePathsUsesThePinnedSelectionSet(t *testing.T) {
 	type edge struct {
 		from, to string
@@ -125,9 +146,9 @@ func TestB06TopologyPresenceDoesNotGrantDisclosure(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name, project string
-		readable      func(context.Context, model.Ref) (bool, error)
+		readable      CycleAuthorizer
 	}{
-		{"denied anchor", "p", func(context.Context, model.Ref) (bool, error) { return false, nil }},
+		{"denied anchor", "p", func(context.Context, model.Ref, string) (bool, error) { return false, nil }},
 		{"foreign project", "other", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {

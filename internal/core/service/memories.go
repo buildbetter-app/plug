@@ -427,14 +427,14 @@ func (s *Service) Brief(ctx context.Context, by model.PrincipalRef, req BriefReq
 		Memories:        memoryPage.Items,
 	}
 	if by.Kind != "anonymous" {
-		claims, err := s.claimed(ctx, by, req.Project)
+		claims, err := s.claimed(ctx, by, req.Project, req.Scope, req.ScopeBudget)
 		if err != nil {
 			return BriefResult{}, err
 		}
 		result.Claims = claims
 	}
 	if req.Project != "" {
-		ready, err := s.Ready(ctx, by, ReadyRequest{Project: req.Project, Limit: 20})
+		ready, err := s.Ready(ctx, by, ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, Limit: 20})
 		if err != nil {
 			return BriefResult{}, err
 		}
@@ -443,13 +443,22 @@ func (s *Service) Brief(ctx context.Context, by model.PrincipalRef, req BriefReq
 	return result, nil
 }
 
-func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project string) ([]Bead, error) {
+func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project string, selector *ScopeSelector, budget ScopeBudget) ([]Bead, error) {
 	r, err := s.reader(ctx, by, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
+	var graph map[string]storedBead
+	if selector != nil {
+		selected, selectErr := s.selectScope(ctx, r, project, selector, budget, false)
+		if selectErr != nil {
+			return nil, selectErr
+		}
+		graph = selected.Rows
+	} else {
+		graph, err = s.ontology.scanBeads(ctx, r, s.identityVerifier)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +473,7 @@ func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project st
 	items := make([]Bead, 0)
 	for _, id := range ids {
 		row := graph[id]
-		if row.doc.Lease == nil || project != "" && row.doc.Project != project {
+		if row.doc.Lease == nil || selector == nil && project != "" && row.doc.Project != project {
 			continue
 		}
 		leased, err := driver.PrincipalKey(row.doc.Lease.Principal)

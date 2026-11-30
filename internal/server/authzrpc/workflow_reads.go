@@ -47,9 +47,9 @@ func (s *GuardedService) WithWorkflowReadback(ctx context.Context, by model.Prin
 }
 
 // Workflow ownership is enforced by the provider. It does not replace the
-// current project policy, whose resource is the immutable registry Ref.
+// current project policy on the selected node or the legacy registry Ref.
 func (c *Checker) workflowRead(ctx context.Context, caller authz.Caller, authority *slice, method, project string) (bool, error) {
-	ref, found := authority.projectByName(project)
+	ref, found := authority.workflowProjectRef(project)
 	if !found {
 		return false, nil
 	}

@@ -78,6 +78,8 @@ type WhoAmIResult struct {
 
 type BriefRequest struct {
 	Project      string
+	Scope        *ScopeSelector
+	ScopeBudget  ScopeBudget
 	BudgetTokens int
 }
 
@@ -114,6 +116,12 @@ type PagePosition struct {
 	AsOf                  AsOf
 	AuthorizationRevision model.Revision
 	AuthorizationBound    bool
+	// ScopeCommitment binds a continuation to the certified typed membership
+	// image used to select the page. It is empty for legacy project reads.
+	ScopeCommitment string
+	// ScopeOrderToken carries the exclusive sort key and member ID observed
+	// on the preceding indexed Ready page.
+	ScopeOrderToken string
 	// Workflow marks the second phase of bead.ready pagination. Core beads are
 	// emitted first; the signed transport cursor then continues through the
 	// stable plugin-owned workflow ordering without resetting the core offset.
@@ -267,14 +275,22 @@ type GetRequest struct {
 
 type ReadyRequest struct {
 	Project string
+	// Scope selects a typed project node for membership-first reads. A nil
+	// selector preserves the pre-migration project-string behavior.
+	Scope       *ScopeSelector
+	ScopeBudget ScopeBudget
+	// ScopeCommitment is the last queue image supplied to a transactional
+	// terminal probe. A changed image restarts the live selection.
+	ScopeCommitment string
 	// Agent carries the transport's anonymous-agent label to plugin-owned
 	// standard ready listings and cursor continuations.
-	Agent    string
-	ViewID   string
-	Filter   *Filter
-	Limit    int
-	Cursor   string
-	Position *PagePosition
+	Agent       string
+	ViewID      string
+	Filter      *Filter
+	Limit       int
+	Cursor      string
+	Position    *PagePosition
+	GroupByType bool
 	// ClaimNextSeed is an internal queue-ordering seed. It is never accepted
 	// from the wire; claimNext derives it from the selector and request key so
 	// equal-priority candidates can spread without changing bead.ready order.
@@ -282,7 +298,8 @@ type ReadyRequest struct {
 	// claimNext marks the internal queue selector. The bead.ready type
 	// exclusions are scoped to the public ready read and are not applied to
 	// claimNext's existing bounded vocabulary.
-	claimNext bool
+	claimNext     bool
+	scopeWorkflow *workflowplugin.PinnedScopeReady
 	// authorizationFilter is a composition-root capability used by the guarded
 	// RPC adapter. The core service applies it to each complete ready candidate
 	// before cutting a page; it is never populated from wire input.
@@ -318,8 +335,12 @@ type UpdateRequest struct {
 }
 
 type ClaimRequest struct {
-	ID     model.Ref
-	Expect []model.Precondition
+	ID              model.Ref
+	Expect          []model.Precondition
+	Scope           *ScopeSelector
+	ScopeBudget     ScopeBudget
+	ScopeCommitment string
+	replayOnly      bool
 }
 
 // HeartbeatRequest identifies the claimed bead whose replica-local lease is
@@ -337,9 +358,11 @@ type HeartbeatResult struct {
 // claim. The RPC layer supplies the project and filter after schema/cursor
 // validation; the service keeps the same bounded ready vocabulary as Ready.
 type ClaimNextRequest struct {
-	Project string
-	ViewID  string
-	Filter  *Filter
+	Project     string
+	Scope       *ScopeSelector
+	ScopeBudget ScopeBudget
+	ViewID      string
+	Filter      *Filter
 }
 
 // ClaimNextRequestIdentity returns a canonical, selector-only identity for a
@@ -385,10 +408,17 @@ func ClaimNextRequestIdentity(req ClaimNextRequest) (string, error) {
 			ViewID: req.Filter.ViewID, IncludeEphemeral: includeEphemeral,
 		}
 	}
+	var budget *ScopeBudget
+	if req.ScopeBudget != (ScopeBudget{}) {
+		copy := req.ScopeBudget
+		budget = &copy
+	}
 	data, err := json.Marshal(struct {
 		ViewID string           `json:"viewId"`
 		Filter normalizedFilter `json:"filter"`
-	}{ViewID: req.ViewID, Filter: value})
+		Scope  *ScopeSelector   `json:"scope,omitempty"`
+		Budget *ScopeBudget     `json:"scopeBudget,omitempty"`
+	}{ViewID: req.ViewID, Filter: value, Scope: req.Scope, Budget: budget})
 	return string(data), err
 }
 
@@ -446,12 +476,14 @@ type FailRequest struct {
 }
 
 type HistoryRequest struct {
-	Project  string
-	AsOf     AsOf
-	Filter   *Filter
-	Limit    int
-	Cursor   string
-	Position *PagePosition
+	Project     string
+	Scope       *ScopeSelector
+	ScopeBudget ScopeBudget
+	AsOf        AsOf
+	Filter      *Filter
+	Limit       int
+	Cursor      string
+	Position    *PagePosition
 }
 
 type Bead struct {
@@ -574,6 +606,7 @@ type BeadPage struct {
 	// continuation after current-policy filtering.
 	WorkflowSnapshot *WorkflowPageSnapshot
 	ReadyMembership  string
+	ScopeCommitment  string `json:"-"`
 }
 
 type ClaimResult struct {

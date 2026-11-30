@@ -7,13 +7,18 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
-// ReadCyclesFrom lets the installed-policy adapter keep its content reader and
-// authority fences while using the real service's compiled-in workflow port.
-// The durable-only entry point remains usable by hosts without that port.
+// ReadCyclesFrom accepts an ID-only visibility check on a pinned content reader.
 func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, reader driver.Reader, req CyclesRequest, readable func(context.Context, model.Ref) (bool, error)) (CyclesResult, error) {
-	if !req.IncludeEphemeral {
+	return s.ReadCyclesWithRouting(ctx, by, reader, req, cycleRefAuthorizer(readable))
+}
+
+// ReadCyclesWithRouting keeps the provider address, membership and owner
+// visibility on the same observation used to construct each cycle.
+func (s *Service) ReadCyclesWithRouting(ctx context.Context, by model.PrincipalRef, reader driver.Reader, req CyclesRequest, readable CycleAuthorizer) (CyclesResult, error) {
+	if !req.IncludeEphemeral && req.Scope == nil {
 		return s.ontology.readCycles(ctx, reader, req, readable, s.identityVerifier)
 	}
 	limit, err := cycleLimit(req)
@@ -24,14 +29,38 @@ func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, rea
 		return CyclesResult{}, failure("invalid_params", "cycle reporting requires a pinned snapshot")
 	}
 	provider := s.workflowProvider()
-	if provider == nil {
+	if req.IncludeEphemeral && provider == nil {
 		return CyclesResult{}, ephemeralCycleCapabilityFailure()
 	}
-	graph, err := s.ontology.readCycleRows(ctx, reader, s.identityVerifier)
-	if err != nil {
-		return CyclesResult{}, err
+	view := reader.Snapshot()
+	asOf := AsOf{Revision: *view.At, Incarnation: view.Incarnation}
+	var graph map[string]cycleRow
+	var members map[string]bool
+	if req.Scope != nil {
+		selected, err := s.selectScope(ctx, reader, req.Project, req.Scope, req.ScopeBudget, false)
+		if err != nil {
+			return CyclesResult{}, err
+		}
+		members = selected.MemberIDs
+		graph = make(map[string]cycleRow, len(selected.Rows))
+		for id, row := range selected.Rows {
+			graph[id] = cycleRow{project: row.doc.Project, links: row.doc.Links}
+		}
+		if !req.IncludeEphemeral {
+			return readCycleGraph(ctx, graph, req, limit, asOf, readable)
+		}
+	} else {
+		graph, err = s.ontology.readCycleRows(ctx, reader, s.identityVerifier)
+		if err != nil {
+			return CyclesResult{}, err
+		}
 	}
-	snapshot, err := provider.ReadCycleSnapshot(ctx, by, workflowMeta(by, "bead.cycles", req.Project, req.Agent))
+	var snapshot workflowplugin.CycleSnapshot
+	if members == nil {
+		snapshot, err = provider.ReadCycleSnapshot(ctx, by, workflowMeta(by, "bead.cycles", req.Project, req.Agent))
+	} else {
+		snapshot, err = provider.ReadScopedCycleSnapshot(ctx, by, workflowMeta(by, "bead.cycles", "", req.Agent), members)
+	}
 	if err != nil {
 		if errors.Is(err, driver.ErrUnsupported) {
 			return CyclesResult{}, ephemeralCycleCapabilityFailure()
@@ -41,7 +70,15 @@ func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, rea
 		}
 		return CyclesResult{}, mapped(err)
 	}
-	view := reader.Snapshot()
+	if members != nil {
+		covered, err := s.scopeCoversWorkflow(ctx, reader, req.Project, snapshot.Head, snapshot.Namespace)
+		if err != nil {
+			return CyclesResult{}, err
+		}
+		if !covered {
+			return CyclesResult{}, failure("write_conflict", "workflow cycle snapshot binding changed")
+		}
+	}
 	meta, err := s.store.Meta(ctx)
 	if err != nil {
 		return CyclesResult{}, mapped(err)
@@ -53,7 +90,7 @@ func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, rea
 		if _, exists := graph[node.ID]; exists {
 			return CyclesResult{}, failure("internal_error", "cycle graph has conflicting plane identities")
 		}
-		graph[node.ID] = cycleRow{project: node.Project, missing: !node.Readable}
+		graph[node.ID] = cycleRow{project: node.Project, workflow: true, missing: !node.Readable}
 	}
 	for _, edge := range snapshot.Edges {
 		row, exists := graph[edge.From.ID]
@@ -63,5 +100,5 @@ func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, rea
 		row.links = append(row.links, pipeline.Link{To: edge.To, Kind: edge.Kind})
 		graph[edge.From.ID] = row
 	}
-	return readCycleGraph(ctx, graph, req, limit, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, readable)
+	return readCycleGraph(ctx, graph, req, limit, asOf, readable)
 }

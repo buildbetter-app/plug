@@ -11,6 +11,8 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -22,6 +24,74 @@ import (
 type changedWorkflowHead struct {
 	*workflowCoreResolver
 	advance func()
+}
+
+// Interleave a checkpoint-only write between capturing the service's
+// detached provider image and acquiring the actual SQLite Writer transaction.
+type interleavedTerminalWriter struct {
+	*pipeline.Writer
+	between func()
+}
+
+func (w interleavedTerminalWriter) ApplyClaimNextEmpty(ctx context.Context, by model.PrincipalRef, cs model.ChangeSet, meta model.WriteMeta, probe port.ClaimNextReadyProbe) (port.WriteOutcome, error) {
+	w.between()
+	return w.Writer.ApplyClaimNextEmpty(ctx, by, cs, meta, probe)
+}
+
+func TestScopedTerminalClaimNextFencesLateWorkflowCandidate(t *testing.T) {
+	ctx := t.Context()
+	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	s := rt.service
+	before, err := rt.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := s.writer.(*pipeline.Writer)
+	key := meta(t)
+	key.Method = "bead.claimNext"
+	key.ScopeCommitment = "selected-members"
+	req := ClaimNextRequest{Project: "selected", Scope: &ScopeSelector{Type: "project", ID: "selected", Relation: "member"}}
+	// This test isolates the Writer's checkpoint fence. The migrated queue
+	// regression exercises membership and the certificate on its own ledger.
+	members := map[string]bool{}
+	var late string
+	s.writer = interleavedTerminalWriter{writer, func() {
+		run, err := s.workflowProvider().Invoke(ctx, anonymous, rollbackWorkflowRequest(), meta(t))
+		if err != nil || len(run.Items) != 2 {
+			t.Fatalf("late workflow invocation: %v, %v", run, err)
+		}
+		late = run.Items[0].ID
+		members[late] = true
+	}}
+	for pass := 0; pass < 2; pass++ {
+		called := false
+		_, err := s.CommitClaimNextEmpty(ctx, anonymous, req, key, func(ctx context.Context, reader driver.Reader) (bool, error) {
+			called = true
+			terminal, ok := ctx.Value(scopedTerminalKey{}).(scopedTerminal)
+			if !ok || terminal.image == nil || terminal.agent != key.Agent {
+				t.Fatal("missing pinned provider or caller agent in terminal probe")
+			}
+			image, err := terminal.image.ReadySnapshotWithResolverAndCoreForScope(ctx, anonymous, nil,
+				workflowMeta(anonymous, "bead.ready", req.Project, terminal.agent), true, nil, nil, members)
+			if err != nil {
+				return false, err
+			}
+			if len(image.Items) != pass || pass == 1 && image.Items[0].ID != late {
+				t.Fatalf("terminal pass %d candidates=%v, selected member=%q", pass, image.Items, late)
+			}
+			return len(image.Items) != 0, nil
+		})
+		if !called || !errors.Is(err, port.ErrClaimNextReady) {
+			t.Fatalf("terminal pass %d called=%t err=%v", pass, called, err)
+		}
+		// First the checkpoint fence rejects the empty pinned image. With
+		// a fresh image, the transactional probe now sees the eligible item.
+		s.writer = writer
+	}
+	after, err := rt.store.Meta(ctx)
+	if err != nil || after.Head != before.Head {
+		t.Fatalf("terminal null published over a ready member: head=%v err=%v", after.Head, err)
+	}
 }
 
 func (r changedWorkflowHead) CheckWorkflowLifecycle(ctx context.Context, project, method string, item *workflowplugin.ItemView) error {
@@ -395,6 +465,48 @@ func TestReadyAndClaimUsePublishedRulesBeforeRefresh(t *testing.T) {
 		}
 		checkItems(t, items, old.ID)
 	})
+}
+
+func TestIndexedScopeReadyUsesTheInstalledCheckpointNamespace(t *testing.T) {
+	ctx := t.Context()
+	runtime := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(runtime.store, runtime.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, runtime.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := runtime.store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(workflowplugin.Alias, "default", meta.Incarnation)
+	ns := driver.SourcePlaneWorkflowNamespaceV1
+	leaseLost := runtime.lease.Lost()
+	if err := provider.CheckScopeNamespace(ctx, leaseLost, meta.StoreID, meta.Incarnation, ns); err != nil {
+		t.Fatalf("stock workflow namespace refused: %v", err)
+	}
+	for _, tc := range []struct {
+		storeID     driver.StoreID
+		incarnation string
+		namespace   string
+		leaseLost   <-chan struct{}
+	}{
+		{"other-store", meta.Incarnation, ns, leaseLost},
+		{meta.StoreID, "other-incarnation", ns, leaseLost},
+		{meta.StoreID, meta.Incarnation, "plugin/workflow/other/durable", leaseLost},
+		{meta.StoreID, meta.Incarnation, ns, make(chan struct{})},
+	} {
+		if err := provider.CheckScopeNamespace(ctx, tc.leaseLost, tc.storeID, tc.incarnation, tc.namespace); !errors.Is(err, driver.ErrUnsupported) {
+			t.Fatalf("unbound workflow projection accepted for %+v: %v", tc, err)
+		}
+	}
 }
 
 // The registry entry survives run completion. Resolution must independently

@@ -12,6 +12,7 @@ import (
 // Cycles authorizes each member against the same current authority used for
 // this report. Only placeholders/counts cross the boundary for hidden members.
 func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req service.CyclesRequest) (service.CyclesResult, error) {
+	ctx = withScopeAuthority(ctx, req.Scope)
 	content, snapshot, _, err := s.current(ctx, nil)
 	if err != nil {
 		return service.CyclesResult{}, err
@@ -33,12 +34,14 @@ func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req 
 	if err != nil {
 		return service.CyclesResult{}, hierarchyUnavailable()
 	}
-	readable := func(ctx context.Context, ref model.Ref) (bool, error) {
+	readable := func(ctx context.Context, ref model.Ref, partition string) (bool, error) {
 		if workflowItemRef(ref) {
-			if s.sourceRuntimeInstalled() {
-				return s.sourceRead(ctx, caller, authority, ref, req.Project, "bead.cycles")
+			if req.Scope == nil {
+				partition = req.Project
+			} else if partition == "" {
+				return false, nil
 			}
-			return s.checker.workflowRead(ctx, caller, authority, "bead.cycles", req.Project)
+			return s.workflowMemberRead(ctx, caller, authority, ref, partition, req.Project, "bead.cycles")
 		}
 		decisions, err := s.checker.chain.Check(ctx, authority, []authz.CheckRequest{{
 			Caller: caller, Action: authz.Read, Resource: authz.Resource{Kind: authz.Bead, Ref: ref}, Method: "bead.cycles",
@@ -53,11 +56,21 @@ func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req 
 	}
 	var result service.CyclesResult
 	if producer, ok := s.delegate.(interface {
-		ReadCyclesFrom(context.Context, model.PrincipalRef, driver.Reader, service.CyclesRequest, func(context.Context, model.Ref) (bool, error)) (service.CyclesResult, error)
+		ReadCyclesWithRouting(context.Context, model.PrincipalRef, driver.Reader, service.CyclesRequest, service.CycleAuthorizer) (service.CyclesResult, error)
 	}); ok {
-		result, err = producer.ReadCyclesFrom(ctx, by, content, req, readable)
+		result, err = producer.ReadCyclesWithRouting(ctx, by, content, req, readable)
 	} else {
-		result, err = service.ReadCycles(ctx, content, req, readable)
+		if req.Scope != nil && req.IncludeEphemeral {
+			return service.CyclesResult{}, &model.Error{Message: "typed workflow cycle reports require provider routing", Data: model.ErrorData{Code: "unsupported"}}
+		}
+		byRef := func(ctx context.Context, ref model.Ref) (bool, error) { return readable(ctx, ref, "") }
+		if producer, ok := s.delegate.(interface {
+			ReadCyclesFrom(context.Context, model.PrincipalRef, driver.Reader, service.CyclesRequest, func(context.Context, model.Ref) (bool, error)) (service.CyclesResult, error)
+		}); ok {
+			result, err = producer.ReadCyclesFrom(ctx, by, content, req, byRef)
+		} else {
+			result, err = service.ReadCycles(ctx, content, req, byRef)
+		}
 	}
 	if err != nil {
 		return service.CyclesResult{}, err

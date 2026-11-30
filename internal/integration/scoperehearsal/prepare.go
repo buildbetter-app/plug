@@ -145,7 +145,7 @@ func makePlan(ctx context.Context, store driver.Store, spec specification, timin
 	}
 	source := driver.Record{Kind: "ontology", Ref: ref, Revision: r, Body: targetBytes}
 	pub, err := scopecoverage.BuildContext(ctx, scopecoverage.Input{
-		Base: base, Source: source, Snapshot: snap, Nodes: graph.Nodes, Edges: graph.Edges, Sources: graph.Sources, ProviderGenerations: generations.Contributors, Metadata: generations.Metadata,
+		Base: base, Source: source, Snapshot: snap, Nodes: graph.Nodes, Edges: graph.Edges, Sources: graph.Sources, ReadyNodes: graph.ReadyNodes, ProviderGenerations: generations.Contributors, Metadata: generations.Metadata,
 		WorkflowNamespace: provider.Namespace.Key, ProviderDigest: provider.InventorySHA256,
 	})
 	if err != nil {

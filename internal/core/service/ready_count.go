@@ -2,23 +2,44 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // ReadyCount is the complete result of the existing ready predicate. It has no
 // item projection or cursor, and a zero Count is still a successful answer.
 type ReadyCount struct {
-	AsOf  AsOf
-	Count int
+	AsOf   AsOf
+	Count  int
+	Groups map[string]int
 }
 
 // ReadyCount reuses the same source-bound ready path as listing. A supplied
 // limit is validated, then applies only to listing, never to the total.
 func (s *Service) ReadyCount(ctx context.Context, by model.PrincipalRef, req ReadyRequest) (ReadyCount, error) {
+	if req.Scope != nil && req.Cursor == "" && req.Position == nil && s.mayReadIndexedScope(ctx, by) {
+		page, groups, err := s.SelectIndexedScopeReady(ctx, by, req, true, nil)
+		if !errors.Is(err, driver.ErrUnsupported) {
+			return ReadyGroupedResult(page.AsOf, groups, req.GroupByType), mapped(err)
+		}
+	}
 	return CountReadyPages(ctx, by, req, func(ctx context.Context, by model.PrincipalRef, req ReadyRequest) (BeadPage, error) {
 		return s.ReadyWithFilter(ctx, by, req, nil)
 	})
+}
+
+// ReadyGroupedResult projects an exact grouped total into the count result.
+func ReadyGroupedResult(asOf AsOf, groups map[string]int, groupByType bool) ReadyCount {
+	out := ReadyCount{AsOf: asOf}
+	for _, count := range groups {
+		out.Count += count
+	}
+	if groupByType {
+		out.Groups = groups
+	}
+	return out
 }
 
 // CountReadyPages lets an authorization adapter count its existing authorized
@@ -35,6 +56,10 @@ func CountReadyPages(ctx context.Context, by model.PrincipalRef, req ReadyReques
 	req.Limit = 1000
 	var first *BeadPage
 	total := 0
+	var groups map[string]int
+	if req.GroupByType {
+		groups = make(map[string]int)
+	}
 	type positionKey struct {
 		offset   int
 		workflow bool
@@ -52,7 +77,7 @@ func CountReadyPages(ctx context.Context, by model.PrincipalRef, req ReadyReques
 		if first == nil {
 			binding := page
 			first = &binding
-		} else if page.AsOf.Incarnation != first.AsOf.Incarnation || page.AsOf.Revision.String() != first.AsOf.Revision.String() || page.ReadyMembership != first.ReadyMembership || !page.WorkflowSnapshot.Equal(first.WorkflowSnapshot) {
+		} else if page.AsOf.Incarnation != first.AsOf.Incarnation || page.AsOf.Revision.String() != first.AsOf.Revision.String() || page.ReadyMembership != first.ReadyMembership || page.ScopeCommitment != first.ScopeCommitment || !page.WorkflowSnapshot.Equal(first.WorkflowSnapshot) {
 			return ReadyCount{}, failure("cursor_invalid", "ready membership changed while counting; restart")
 		}
 		for _, item := range page.Items {
@@ -61,9 +86,12 @@ func CountReadyPages(ctx context.Context, by model.PrincipalRef, req ReadyReques
 			}
 			seen[item.ID] = true
 			total++
+			if req.GroupByType {
+				groups[item.Type]++
+			}
 		}
 		if page.Next == nil {
-			return ReadyCount{AsOf: first.AsOf, Count: total}, nil
+			return ReadyCount{AsOf: first.AsOf, Count: total, Groups: groups}, nil
 		}
 		if len(page.Items) == 0 {
 			return ReadyCount{}, failure("cursor_invalid", "ready sequence did not advance while counting; restart")

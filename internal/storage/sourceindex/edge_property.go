@@ -72,14 +72,7 @@ func digestOK(s string) bool {
 // Physical anchors and provider node references can contain slashes. The
 // hierarchy sentinel component grammar applies only to its own index.
 func propertyRef(r model.Ref) error {
-	if err := r.Validate(); err != nil {
-		return err
-	}
-	if !r.IsID() || !r.Branch.IsZero() || r.ID == "" || strings.TrimSpace(r.ID) != r.ID || strings.ContainsRune(r.ID, '\x00') || !utf8.ValidString(r.ID) {
-		return fmt.Errorf("%w: invalid canonical edge index reference", driver.ErrUnsupported)
-	}
-	_, err := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &r})
-	return err
+	return driver.ValidateEdgePropertyRef(r)
 }
 func validateSource(s driver.EdgePropertySource) error {
 	if err := propertyRef(s.Anchor); err != nil {
@@ -310,16 +303,34 @@ func CheckGenerations(want, got map[string]uint64) error {
 	return nil
 }
 
-// EndpointKey uses only the declared admission inputs, independently of other
-// node fields, edge properties or transient store revisions.
+type endpointAdmission struct {
+	Project string
+	State   driver.EdgePropertyEndpoint
+	// Removing the last embedded membership still changes the closure, even
+	// when the replacement has no links and could otherwise look neutral.
+	Relations bool `json:",omitempty"`
+}
+
+// HasScopeRelations reports whether this source can change scope topology.
+func HasScopeRelations(s driver.EdgePropertySource) bool {
+	if s.Relation != "" {
+		return true
+	}
+	for _, link := range s.Links {
+		if link.Relation != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// EndpointKey retains admission inputs and whether this anchor supplied
+// membership relations. Ordinary rows keep their existing token encoding.
 func EndpointKey(s driver.EdgePropertySource) string {
 	if s.Endpoint == nil || s.Endpoint.Type == "" || s.Endpoint.Status == "" {
 		return ""
 	}
-	raw, _ := json.Marshal(struct {
-		Project string
-		State   driver.EdgePropertyEndpoint
-	}{s.Project, *s.Endpoint})
+	raw, _ := json.Marshal(endpointAdmission{Project: s.Project, State: *s.Endpoint, Relations: HasScopeRelations(s)})
 	return string(raw)
 }
 func HasRelationIndexes(c driver.EdgePropertyCatalog) bool {

@@ -34,7 +34,7 @@ func dispatchCompaction(ctx context.Context, svc CompactionService, c Call) (any
 		if err := wire.DecodeInto(c.Params, &p); err != nil {
 			return nil, invalidCompactionParams(err)
 		}
-		out, err := svc.CompactWithOutcome(ctx, c.Principal, service.CompactionRequest{BeforeRevision: p.BeforeRevision, AfterID: p.AfterID, DryRun: p.DryRun}, writeMeta(c))
+		out, err := svc.CompactWithOutcome(ctx, c.Principal, service.CompactionRequest{BeforeRevision: p.BeforeRevision, AfterID: p.AfterID, Scope: typedScope(c.Meta.Scope), DryRun: p.DryRun}, writeMeta(c))
 		return writeOutcome(out), err
 	case "history.revert":
 		var p struct {

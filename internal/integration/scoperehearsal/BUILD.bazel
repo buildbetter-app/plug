@@ -4,7 +4,7 @@ go_library(
     name = "scoperehearsal",
     srcs = ["command.go", "history.go", "identity.go", "prepare.go", "publish.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/integration/scoperehearsal",
-    visibility = ["//tools/rehearsal/cmd/scope-rehearsal:__pkg__"],
+    visibility = ["//internal/integration/converterroundtrip:__pkg__", "//internal/integration/scopequeryperf:__pkg__", "//tools/rehearsal/cmd/scope-rehearsal:__pkg__"],
     deps = [
         "//internal/core/model",
         "//internal/core/ontology",

@@ -129,6 +129,7 @@ func TestNoopZeroHeadIsolationAndSharedOrdinaryScope(t *testing.T) {
 	if _, err := tx.Head(ctx); err != nil {
 		t.Fatal(err)
 	}
+	h.ScopeCommitment = "fixture-scope-commitment"
 	h.Response.Warnings = []model.Warning{{Code: "subscriber_skipped", Details: map[string]any{"binding": "original"}}}
 	response, err := tx.(driver.NoopCommitter).CommitNoop(ctx, h)
 	if err != nil || !response.Revision.IsZero() || response.Results == nil {
@@ -141,6 +142,9 @@ func TestNoopZeroHeadIsolationAndSharedOrdinaryScope(t *testing.T) {
 	cached, err := r.IdempotencyByKey(ctx, "system:test", "", h.Method, h.IdempotencyKey)
 	if err != nil || cached == nil || cached.Commit.Warnings[0].Details["binding"] != "original" {
 		t.Fatalf("receipt alias=%+v %v", cached, err)
+	}
+	if cached.ScopeCommitment != h.ScopeCommitment {
+		t.Fatalf("receipt scope commitment=%q, want %q", cached.ScopeCommitment, h.ScopeCommitment)
 	}
 	cached.Commit.Warnings[0].Details["binding"] = "lookup alias"
 	cached, _ = r.IdempotencyByKey(ctx, "system:test", "", h.Method, h.IdempotencyKey)

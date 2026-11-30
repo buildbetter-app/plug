@@ -85,3 +85,75 @@ func (s *Service) resolveProviderNode(ctx context.Context, by model.PrincipalRef
 	}
 	return s.admit(ctx, by)
 }
+
+type scopedWorkflowPointKey struct{}
+type scopedWorkflowPoint struct {
+	ref      model.Ref
+	project  string
+	imported bool
+}
+
+// ScopedWorkflowPoint supplies the selected scope route only for the item whose
+// membership, active provider identity and physical partition the service checked.
+func ScopedWorkflowPoint(ctx context.Context, ref model.Ref) (project string, imported, ok bool) {
+	point, ok := ctx.Value(scopedWorkflowPointKey{}).(scopedWorkflowPoint)
+	if !ok || !sameResolvedRef(point.ref, ref) {
+		return "", false, false
+	}
+	return point.project, point.imported, true
+}
+
+func (s *Service) scopedWorkflowPointAccess(ctx context.Context, by model.PrincipalRef, r driver.Reader, req ReadyRequest) HistoryLinkAccess {
+	active := req.scopeWorkflow.ActiveItemLookup()
+	return func(partition string, ref model.Ref) (bool, error) {
+		if req.readyGraph == nil || req.readyGraph.scopeCommitment == "" || !req.readyGraph.scopeMembers[ref.ID] {
+			return false, nil
+		}
+		return s.readScopedWorkflowPoint(ctx, by, r, req.Project, partition, ref, func() error {
+			return active(ctx, by, ref, workflowMeta(by, "bead.get", partition, req.Agent))
+		})
+	}
+}
+
+// readScopedWorkflowPoint applies the point policy to a certified member using
+// the selected route. A nil check means the pinned report already proved owner
+// visibility in the physical provider partition.
+func (s *Service) readScopedWorkflowPoint(ctx context.Context, by model.PrincipalRef, r driver.Reader, project, partition string, ref model.Ref, check func() error) (bool, error) {
+	if !workflowRef(ref) || !ref.Branch.IsZero() || partition == "" {
+		return false, nil
+	}
+	names, ok := r.(driver.NameRegistryReader)
+	if !ok {
+		return false, failure(model.CodeUnsupported, "node registry is unavailable")
+	}
+	claim, err := names.NameReservation(ctx, ref.ID)
+	if err != nil {
+		return false, mapped(err)
+	}
+	if claim.Kind != driver.NameID || claim.ID != ref.ID || !claim.Retired.IsZero() {
+		return false, nil
+	}
+	if claim.Native {
+		// A durable ID retains its ordinary point-read policy on collision.
+		_, err = s.lookupNode(ctx, by, r, r, ref.ID, driver.NameID, false)
+	} else {
+		imported := s.SourceRuntimeInstalled()
+		if imported {
+			if bound, found := s.SourceWorkflowProject(ref); !found || bound != partition {
+				return false, nil
+			}
+		}
+		if check != nil {
+			err = check()
+		}
+		if err == nil {
+			point := scopedWorkflowPoint{ref: ref, project: project, imported: imported}
+			err = s.authorizeNodeReference(context.WithValue(ctx, scopedWorkflowPointKey{}, point), by, r, ref)
+		}
+	}
+	var denied *model.Error
+	if errors.As(err, &denied) && (denied.Data.Code == "not_found" || denied.Data.Code == "forbidden") {
+		return false, nil
+	}
+	return err == nil, err
+}

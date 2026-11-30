@@ -15,7 +15,29 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
+
+// NewStockWorkflow binds the default provider to the selected store and
+// lease. Stores without workflow checkpoints have no stock provider.
+func NewStockWorkflow(store driver.Store, lease driver.ActiveLease, incarnation string) (*workflow.Provider, error) {
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(store, lease)
+	if errors.Is(err, driver.ErrUnsupported) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	state, err := NewWorkflowRuntimeState(checkpoints, lease)
+	if err != nil {
+		return nil, fmt.Errorf("initialize workflow checkpoint state: %w", err)
+	}
+	provider, err := workflow.New(state)
+	if err != nil {
+		return nil, fmt.Errorf("initialize workflow plugin: %w", err)
+	}
+	return provider.WithIdentity(workflow.Alias, "default", incarnation), nil
+}
 
 // NewWorkflowRuntimeState uses the selected driver's actual checkpoint lifetime.
 // Process checkpoints support ordinary memory workflows without advertising
@@ -34,6 +56,33 @@ func (d *durableAccess) WorkflowCheckpointLifetime() driver.CheckpointLifetime {
 		return ""
 	}
 	return d.workflow.WorkflowCheckpointLifetime()
+}
+
+// CheckWorkflowNamespace authenticates the routing of the installed plugin.
+// Scope readers already observe the namespace generation on their pinned
+// graph transaction, so this check needs only the lease and store identity.
+func (d *durableAccess) CheckWorkflowNamespace(ctx context.Context, leaseLost <-chan struct{}, storeID driver.StoreID, incarnation, namespace string) error {
+	if d == nil || (d.workflow == nil && d.source == nil) || leaseLost == nil ||
+		d.lease == nil || d.lease.Lost() != leaseLost || namespace != d.key {
+		return driver.ErrUnsupported
+	}
+	if err := d.available(ctx); err != nil {
+		return err
+	}
+	metadata, ok := d.store.(interface {
+		Meta(context.Context) (driver.Meta, error)
+	})
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	meta, err := metadata.Meta(ctx)
+	if err != nil {
+		return err
+	}
+	if meta.StoreID != storeID || meta.Incarnation != incarnation {
+		return driver.ErrUnsupported
+	}
+	return nil
 }
 
 // ReadWorkflowRuntimeCheckpoint detaches active state and both publication

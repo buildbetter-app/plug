@@ -260,7 +260,7 @@ func TestMarkedWorkflowAuthorizationProvesProviderPartitionAtEveryStage(t *testi
 	propose := func(ch port.Change, stage port.AuthorizationStage, physical string, want bool) {
 		t.Helper()
 		p := port.ProposedChange{Changes: []port.Change{ch}, Meta: model.WriteMeta{Method: "bead.update", Project: physical}}
-		facts, err := sourceAuthorizationSlice(ctx, base, stage, p)
+		facts, err := sourceAuthorizationSlice(ctx, base, stage, p, false)
 		if want {
 			if err != nil || facts != base {
 				t.Fatalf("lost scoped authority: %v", err)

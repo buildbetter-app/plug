@@ -48,7 +48,8 @@ func (t *transaction) replay(ctx context.Context, c *sql.Conn, h driver.Changese
 // invocation metadata outside the public Commit type.
 type receiptResponse struct {
 	model.Commit
-	AttemptID string `json:"attemptID,omitempty"`
+	AttemptID       string `json:"attemptID,omitempty"`
+	ScopeCommitment string `json:"scopeCommitment,omitempty"`
 }
 
 func (r receiptResponse) MarshalJSON() ([]byte, error) {
@@ -59,8 +60,9 @@ func (r receiptResponse) MarshalJSON() ([]byte, error) {
 	type commitFields model.Commit
 	return json.Marshal(struct {
 		commitFields
-		AttemptID string `json:"attemptID,omitempty"`
-	}{commitFields: commitFields(r.Commit), AttemptID: r.AttemptID})
+		AttemptID       string `json:"attemptID,omitempty"`
+		ScopeCommitment string `json:"scopeCommitment,omitempty"`
+	}{commitFields: commitFields(r.Commit), AttemptID: r.AttemptID, ScopeCommitment: r.ScopeCommitment})
 }
 
 func (r *receiptResponse) UnmarshalJSON(data []byte) error {
@@ -68,12 +70,14 @@ func (r *receiptResponse) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	var attemptID string
-	if raw, ok := fields["attemptID"]; ok {
-		if err := json.Unmarshal(raw, &attemptID); err != nil {
-			return err
+	var attemptID, scopeCommitment string
+	for key, dst := range map[string]*string{"attemptID": &attemptID, "scopeCommitment": &scopeCommitment} {
+		if raw, ok := fields[key]; ok {
+			if err := json.Unmarshal(raw, dst); err != nil {
+				return err
+			}
+			delete(fields, key)
 		}
-		delete(fields, "attemptID")
 	}
 	public, err := json.Marshal(fields)
 	if err != nil {
@@ -83,7 +87,7 @@ func (r *receiptResponse) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(public, &commit); err != nil {
 		return err
 	}
-	*r = receiptResponse{Commit: commit, AttemptID: attemptID}
+	*r = receiptResponse{Commit: commit, AttemptID: attemptID, ScopeCommitment: scopeCommitment}
 	return nil
 }
 
@@ -96,7 +100,7 @@ func responseBytes(h driver.ChangesetHeader, revision model.Revision) ([]byte, e
 	if response.Warnings == nil {
 		response.Warnings = []model.Warning{}
 	}
-	return json.Marshal(receiptResponse{Commit: response, AttemptID: h.AttemptID})
+	return json.Marshal(receiptResponse{Commit: response, AttemptID: h.AttemptID, ScopeCommitment: h.ScopeCommitment})
 }
 func (s *Store) saveReplay(ctx context.Context, c *sql.Conn, h driver.ChangesetHeader, revision model.Revision, entry []byte) error {
 	// Validate the response even without a replay key; invalid nested values must
@@ -346,7 +350,7 @@ func (s *Store) FinalizeResponse(ctx context.Context, value driver.ActiveLease, 
 			return nil
 		}
 		previous.Commit.Warnings = append(previous.Commit.Warnings, warnings...)
-		data, err := json.Marshal(receiptResponse{Commit: previous.Commit, AttemptID: previous.AttemptID})
+		data, err := json.Marshal(receiptResponse{Commit: previous.Commit, AttemptID: previous.AttemptID, ScopeCommitment: previous.ScopeCommitment})
 		if err != nil {
 			return err
 		}

@@ -584,6 +584,8 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		if err = t.publishAllocatorJournal(ctx, c, target, t.restore != nil); err != nil {
 			return err
 		}
+		// The indexed order depends only on the live keys and their immutable kinds.
+		queryOrderDirty := t.restore != nil
 		for id, staged := range t.records {
 			record, err := t.nativeRecordSpool.Record(id, staged)
 			if err != nil {
@@ -597,18 +599,23 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 			}
 			// A tombstone is also a complete base when its cadence is due.
 			v.Base = count%driver.VersionBaseEvery == 0
-			if record != nil {
+			if record == nil {
+				deletion, err := c.ExecContext(ctx, `DELETE FROM records WHERE key=?`, id)
+				if err != nil {
+					return err
+				}
+				deleted, err := deletion.RowsAffected()
+				if err != nil {
+					return err
+				}
+				queryOrderDirty = queryOrderDirty || deleted > 0
+			} else {
 				var wasLive bool
 				if err = c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM records WHERE key=?)`, id).Scan(&wasLive); err != nil {
 					return err
 				}
+				queryOrderDirty = queryOrderDirty || !wasLive
 				v.Base = v.Base || !wasLive
-			}
-			if record == nil {
-				if _, err = c.ExecContext(ctx, `DELETE FROM records WHERE key=?`, id); err != nil {
-					return err
-				}
-			} else {
 				value := copyRecord(*record)
 				value.Revision = revision
 				recordData, err := json.Marshal(value)
@@ -689,7 +696,7 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 				return err
 			}
 		}
-		if len(t.records) != 0 || t.restore != nil {
+		if queryOrderDirty {
 			if err = rebuildQueryOrder(ctx, c); err != nil {
 				return err
 			}

@@ -9,8 +9,9 @@ go_library(
         "//internal/integration/scoperehearsal:__pkg__",
         "//internal/server/events:__pkg__",
         "//internal/integration/scopequeryperf:__pkg__",
+        "//internal/storage/sourceindex:__pkg__",
     ],
-    deps = ["//internal/core/model", "//internal/storage/driver"],
+    deps = ["//internal/core/model", "//internal/core/ontology", "//internal/storage/driver"],
 )
 
 filegroup(

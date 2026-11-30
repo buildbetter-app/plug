@@ -23,6 +23,9 @@ type Meta struct {
 	Agent          string               `json:"agent,omitempty"`
 }
 
+// ScopeSelector is the public selector for a declared scope type and immutable node ID.
+type ScopeSelector = model.ScopeSelector
+
 var uuid4 = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 var uuidLike = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var ulid = regexp.MustCompile(`(?i)^[0-7][0-9A-HJKMNP-TV-Z]{25}$`)

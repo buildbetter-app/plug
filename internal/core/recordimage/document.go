@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -322,6 +323,73 @@ func (d Document) CreationTime() (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return d.CreatedAt.UTC(), true
+}
+
+// ReadyInputs retains only the row-local facts used to evaluate an ordinary
+// member under the requesting scope's effective Ready policy.
+type ReadyInputs struct {
+	ID, Type        string
+	fields          map[string]any
+	status          string
+	created         time.Time
+	revision        model.Revision
+	invalidRevision bool
+	leaseUntil      *string
+	dynamic         bool
+}
+
+func (d Document) ReadyInputs(revision model.Revision) ReadyInputs {
+	status, _ := d.Fields["status"].(string)
+	fields := maps.Clone(d.Fields)
+	delete(fields, "status")
+	created, known := d.CreationTime()
+	var leaseUntil *string
+	if d.Lease != nil {
+		until := driver.ScopeReadyTimeKey(d.Lease.ExpiresAt)
+		leaseUntil = &until
+	}
+	return ReadyInputs{
+		ID: d.ID, Type: d.Type, fields: fields, status: status, created: created,
+		revision: revision, invalidRevision: d.CheckNodeRevision(revision) != nil,
+		leaseUntil: leaseUntil,
+		dynamic:    !known || strings.Contains(d.ID, "/") || d.Parent != nil || len(d.Links) != 0 || len(d.Metadata) != 0,
+	}
+}
+
+// ScopeReadyEntry evaluates a member under the selected ordering. False
+// signals that the scope requires a domain read for this member.
+func (r ReadyInputs) ScopeReadyEntry(e ontology.Effective) (driver.ScopeReadyEntry, bool) {
+	entry := driver.ScopeReadyEntry{ID: r.ID, Type: r.Type, DefaultExcluded: ontology.DefaultReadyTypeExcluded(r.Type)}
+	if e.LegacyContract() || r.invalidRevision || len(e.CheckStoredFields(r.Type, r.fields, r.revision)) != 0 {
+		return entry, false
+	}
+	state := ontology.BeadState{ID: r.ID, Type: r.Type, Status: r.status, Fields: r.fields}
+	if !e.ReadyEligible(r.Type, r.status) || !e.ReadyFieldsPass(state) || r.fields["blocked"] == true {
+		return entry, true
+	}
+	if r.leaseUntil != nil {
+		// A matching heartbeat can only extend the durable deadline. Suppress
+		// this row until that instant, then consult the effective lease.
+		if *r.leaseUntil == "" {
+			return entry, false
+		}
+		entry.LeaseUntil = r.leaseUntil
+		return entry, true
+	}
+	if r.dynamic {
+		return entry, false
+	}
+	order, problems := e.ReadyTuple(r.Type, r.ID, r.fields, r.created)
+	if len(problems) != 0 {
+		return entry, false
+	}
+	key := order.StorageKey()
+	position := driver.ScopeReadyPosition{OrderKey: key, MemberID: r.ID}
+	if !position.Valid() {
+		return entry, false
+	}
+	entry.OrderKey = key
+	return entry, true
 }
 
 func (d Document) ValidateLifecycleTimes() error {

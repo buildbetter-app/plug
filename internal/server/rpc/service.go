@@ -76,6 +76,7 @@ type serviceParams struct {
 	Membership   *model.CreateMembership        `json:"membership,omitempty"`
 	Name         string                         `json:"name"`
 	Slug         json.RawMessage                `json:"slug"`
+	GroupByType  bool                           `json:"groupByType"`
 	CountOnly    bool                           `json:"countOnly"`
 	TargetKind   model.LinkTargetKind           `json:"targetKind"`
 	ID           json.RawMessage                `json:"id"`
@@ -121,6 +122,14 @@ type serviceParams struct {
 	Links        []workflowplugin.RelationSpec  `json:"links"`
 	Meta         wire.Meta                      `json:"_meta"`
 }
+
+func typedScope(value *wire.ScopeSelector) *service.ScopeSelector {
+	if value == nil {
+		return nil
+	}
+	return &service.ScopeSelector{Type: value.Type, ID: value.ID}
+}
+
 type asOf struct {
 	Revision    model.Revision `json:"revision"`
 	Incarnation string         `json:"incarnation,omitempty"`
@@ -312,6 +321,9 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		}
 		return dispatchBlocked(ctx, blocked, c, p, int(limit))
 	case "bead.ready":
+		if p.GroupByType && (!p.CountOnly || c.Meta.Scope == nil) {
+			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "groupByType requires countOnly and a typed scope"}}
+		}
 		if p.CountOnly {
 			var supplied map[string]json.RawMessage
 			if err := json.Unmarshal(c.Params, &supplied); err != nil {
@@ -324,17 +336,21 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 			if !ok {
 				return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ready count is unavailable"}}
 			}
-			result, err := counter.ReadyCount(ctx, c.Principal, service.ReadyRequest{Project: c.Meta.Project, Agent: c.Meta.Agent, ViewID: p.ViewID, Filter: p.Filter.domain(), Limit: int(limit)})
+			result, err := counter.ReadyCount(ctx, c.Principal, service.ReadyRequest{GroupByType: p.GroupByType, Project: c.Meta.Project, Scope: typedScope(c.Meta.Scope), Agent: c.Meta.Agent, ViewID: p.ViewID, Filter: p.Filter.domain(), Limit: int(limit)})
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"items": []any{}, "asOf": asOf{result.AsOf.Revision, result.AsOf.Incarnation}, "count": result.Count}, nil
+			out := map[string]any{"items": []any{}, "asOf": asOf{result.AsOf.Revision, result.AsOf.Incarnation}, "count": result.Count}
+			if p.GroupByType {
+				out["groups"] = result.Groups
+			}
+			return out, nil
 		}
 		position, err := c.paging.decode(c, p)
 		if err != nil {
 			return nil, err
 		}
-		v, err := svc.Ready(ctx, c.Principal, service.ReadyRequest{Project: c.Meta.Project, Agent: c.Meta.Agent, ViewID: p.ViewID, Filter: p.Filter.domain(), Limit: int(limit), Position: position})
+		v, err := svc.Ready(ctx, c.Principal, service.ReadyRequest{Project: c.Meta.Project, Scope: typedScope(c.Meta.Scope), Agent: c.Meta.Agent, ViewID: p.ViewID, Filter: p.Filter.domain(), Limit: int(limit), Position: position})
 		if err != nil {
 			return nil, err
 		}
@@ -347,7 +363,7 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		v, err := svc.History(ctx, c.Principal, service.HistoryRequest{Project: c.Meta.Project, AsOf: *p.AsOf.domain(), Filter: p.Filter.domain(), Limit: int(limit), Position: position})
+		v, err := svc.History(ctx, c.Principal, service.HistoryRequest{Project: c.Meta.Project, Scope: typedScope(c.Meta.Scope), AsOf: *p.AsOf.domain(), Filter: p.Filter.domain(), Limit: int(limit), Position: position})
 		if err != nil {
 			return nil, err
 		}
@@ -410,7 +426,7 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		if budget > uint64(^uint(0)>>1) {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "budgetTokens is outside the supported range"}}
 		}
-		v, err := memory.Brief(ctx, c.Principal, service.BriefRequest{Project: project, BudgetTokens: int(budget)})
+		v, err := memory.Brief(ctx, c.Principal, service.BriefRequest{Project: project, Scope: typedScope(c.Meta.Scope), BudgetTokens: int(budget)})
 		if err != nil {
 			return nil, err
 		}
@@ -514,7 +530,7 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		if err != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 		}
-		v, err := svc.ClaimWithOutcome(ctx, c.Principal, service.ClaimRequest{ID: id, Expect: p.Expect}, meta)
+		v, err := svc.ClaimWithOutcome(ctx, c.Principal, service.ClaimRequest{ID: id, Expect: p.Expect, Scope: typedScope(c.Meta.Scope)}, meta)
 		return writeOutcome(v), err
 	case "bead.link":
 		var metadata *model.LinkMetadata
@@ -537,7 +553,7 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		v, err := svc.ApplyWithOutcome(ctx, c.Principal, p.ChangeSet, meta)
 		return writeOutcome(v), err
 	case "bead.claimNext":
-		v, err := svc.ClaimNextWithOutcome(ctx, c.Principal, service.ClaimNextRequest{Project: c.Meta.Project, ViewID: p.ViewID, Filter: p.Filter.domain()}, meta)
+		v, err := svc.ClaimNextWithOutcome(ctx, c.Principal, service.ClaimNextRequest{Project: c.Meta.Project, Scope: typedScope(c.Meta.Scope), ViewID: p.ViewID, Filter: p.Filter.domain()}, meta)
 		if err != nil {
 			return nil, err
 		}

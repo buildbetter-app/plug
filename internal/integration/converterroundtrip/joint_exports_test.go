@@ -14,9 +14,10 @@ import (
 
 // Test exports let the external composition controls use the same strictly
 // admitted archive and explicit plan without adding product fixture APIs.
-func JointFixtureForTest(t *testing.T) []byte              { return jointSourceFixture(t) }
-func NativeHistoryFixtureForTest(t *testing.T) []byte      { return mergedNativeHistory(t) }
-func NativeTableHistoryFixtureForTest(t *testing.T) []byte { return mergedNativeTableFixture(t) }
+func JointFixtureForTest(t *testing.T) []byte                    { return jointSourceFixture(t) }
+func JointFixtureWithoutDependenciesForTest(t *testing.T) []byte { return jointSourceArchive(t, false) }
+func NativeHistoryFixtureForTest(t *testing.T) []byte            { return mergedNativeHistory(t) }
+func NativeTableHistoryFixtureForTest(t *testing.T) []byte       { return mergedNativeTableFixture(t) }
 func NativeHistoryPlanForTest(t *testing.T, data []byte, store driver.Store, lease driver.ActiveLease) driver.SourcePlanePlanV1 {
 	return nativeHistoryPlan(t, data, store, lease)
 }

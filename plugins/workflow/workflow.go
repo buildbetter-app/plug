@@ -189,6 +189,23 @@ type ReadySnapshot struct {
 	// WorkflowParents includes every caller-visible item, including non-ready
 	// intermediate parents. Selection must not infer ancestry from Items alone.
 	WorkflowParents map[string]*model.Ref `json:"-"`
+	// ScopeParent reads an ancestor from the same scoped checkpoint. The bool
+	// distinguishes a visible workflow node from its absence. For an ordinary
+	// ID, only the checkpoint-owned parent edge is returned.
+	ScopeParent func(string) (*model.Ref, bool, error) `json:"-"`
+}
+
+// PinnedScopeReady is a detached workflow checkpoint image used while a
+// typed-scope read or terminal claim is fenced by the core Writer. It keeps
+// the provider generation and the core head observed together. The image is
+// immutable, so callers can evaluate it without reacquiring the provider
+// mutex or observing a later checkpoint.
+type PinnedScopeReady struct {
+	provider  *Provider
+	state     persisted
+	revision  pluginapi.Revision
+	Head      driver.CoreSnapshotExpectation
+	Namespace driver.CheckpointExpectation
 }
 
 type ClaimView struct {
@@ -1266,7 +1283,7 @@ func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.Pr
 		}
 	case *ItemView:
 		hydrateCreatedAt(result)
-	case *claimNextResult:
+	case *ClaimNextReceipt:
 		hydrateCreatedAt(&result.Item)
 	case *DemoteResult:
 		hydrateCreatedAt(&result.Item)
@@ -1670,6 +1687,55 @@ func (p *Provider) ReadySnapshot(ctx context.Context, by model.PrincipalRef, pro
 	return snapshot, nil
 }
 
+// PinScopeReady captures one complete provider image for a typed-scope
+// operation. The returned image is detached from the provider's live state
+// and carries the checkpoint expectation needed by a core publication fence.
+func (p *Provider) PinScopeReady(ctx context.Context) (*PinnedScopeReady, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	image, err := p.readPinnedImage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &PinnedScopeReady{provider: p, state: image.state, revision: image.revision, Head: image.head, Namespace: image.namespace}, nil
+}
+
+// ReplayClaimNext checks a retained provider claimNext receipt against this
+// detached image. It never consumes a new candidate and therefore remains
+// safe while the enclosing core transaction checks the same checkpoint
+// generation.
+func (p *PinnedScopeReady) ReplayClaimNext(ctx context.Context, by model.PrincipalRef, project string, meta model.WriteMeta) (ClaimNextReceipt, bool, error) {
+	if p == nil || p.provider == nil {
+		return ClaimNextReceipt{}, false, driver.ErrUnsupported
+	}
+	meta.Project = project
+	meta.Method = "bead.claimNext"
+	request := claimNextRequest(project, nil, nil, meta)
+	var replay ClaimNextReceipt
+	ok, err := p.provider.checkReplay(ctx, p.state, by, meta, request, &replay)
+	return replay, ok, err
+}
+
+// ReadySnapshotWithResolverAndCoreForScope evaluates only provider members in
+// the certified scope map. It uses the detached image captured by
+// PinScopeReady, allowing the core reader and provider checkpoint to be
+// joined without a second provider read.
+func (p *PinnedScopeReady) ReadySnapshotWithResolverAndCoreForScope(ctx context.Context, by model.PrincipalRef, types []string, meta model.WriteMeta, includeEphemeral bool, ordinaryIDs []string, resolver BlockerResolver, scopeMembers map[string]bool) (ReadySnapshot, error) {
+	if p == nil || p.provider == nil {
+		return ReadySnapshot{}, driver.ErrUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return ReadySnapshot{}, err
+	}
+	// Scope membership supplies the selected target set. The physical project
+	// partition remains an item property and is used by ontology evaluation.
+	// Clear the legacy project filter so equivalent retained partitions are
+	// evaluated together.
+	scopeMeta := meta
+	scopeMeta.Project = ""
+	return p.provider.readySnapshotWithResolverAndCoreValue(ctx, by, "", types, scopeMeta, includeEphemeral, ordinaryIDs, resolver, p.state, p.revision, p.provider.now().UTC(), scopeMembers)
+}
+
 // ReadySnapshotWithResolver is the service-facing ready seam. Durable
 // blockers are resolved through the core ontology while workflow-owned
 // blockers remain evaluated against this checkpoint image.
@@ -1699,13 +1765,31 @@ func (p *Provider) readySnapshotWithResolverAndCoreAt(ctx context.Context, by mo
 	if err != nil {
 		return ReadySnapshot{}, err
 	}
-	snapshot, err := p.readySnapshot(ctx, value, revision, by, project, types, meta, now.UTC(), includeEphemeral, resolver)
+	return p.readySnapshotWithResolverAndCoreValue(ctx, by, project, types, meta, includeEphemeral, ordinaryIDs, resolver, value, revision, now, nil)
+}
+
+func (p *Provider) readySnapshotWithResolverAndCoreValue(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta, includeEphemeral bool, ordinaryIDs []string, resolver BlockerResolver, value persisted, revision pluginapi.Revision, now time.Time, scopeMembers map[string]bool) (ReadySnapshot, error) {
+	var snapshot ReadySnapshot
+	var err error
+	if scopeMembers == nil {
+		snapshot, err = p.readySnapshot(ctx, value, revision, by, project, types, meta, now.UTC(), includeEphemeral, resolver)
+	} else {
+		snapshot, err = p.readySnapshotForScope(ctx, value, revision, by, types, meta, now.UTC(), includeEphemeral, resolver, scopeMembers)
+	}
 	if err != nil {
 		return ReadySnapshot{}, err
 	}
 	snapshot.OrderAt = now.UTC()
-	snapshot.BlockedOrdinary = ordinaryBlocked(value, ordinaryIDs, meta)
-	snapshot.ActiveIDs = activeIDs(value, by, meta)
+	blockedMeta := meta
+	if scopeMembers != nil {
+		blockedMeta.Project = ""
+	}
+	snapshot.BlockedOrdinary = ordinaryBlocked(value, ordinaryIDs, blockedMeta)
+	if scopeMembers == nil {
+		snapshot.ActiveIDs = activeIDs(value, by, meta)
+	} else {
+		snapshot.ActiveIDs = activeIDsForScope(value, by, meta, scopeMembers)
+	}
 	snapshot.WorkflowParents = make(map[string]*model.Ref, len(snapshot.ActiveIDs))
 	for id := range snapshot.ActiveIDs {
 		parent, err := itemParent(value.Items[id])
@@ -1717,7 +1801,11 @@ func (p *Provider) readySnapshotWithResolverAndCoreAt(ctx context.Context, by mo
 	// Use the accepted typed-parent evaluator on the same checkpoint as Items.
 	// Calling OrdinaryParentSnapshot here would reload state under this mutex.
 	snapshot.OrdinaryParents = make(map[string]OrdinaryParentFact, len(ordinaryIDs))
-	parents := parentReadiness{ctx: ctx, value: value, by: by, meta: meta, resolver: resolver, visiting: map[string]bool{}, done: map[string]bool{}}
+	parentsMeta := meta
+	if scopeMembers != nil {
+		parentsMeta.Project = ""
+	}
+	parents := parentReadiness{ctx: ctx, value: value, by: by, meta: parentsMeta, resolver: resolver, visiting: map[string]bool{}, done: map[string]bool{}}
 	for _, id := range ordinaryIDs {
 		fact, err := parents.ordinary(id)
 		if err != nil {
@@ -1725,7 +1813,91 @@ func (p *Provider) readySnapshotWithResolverAndCoreAt(ctx context.Context, by mo
 		}
 		snapshot.OrdinaryParents[id] = fact
 	}
+	if scopeMembers != nil {
+		known := snapshot.OrdinaryParents
+		snapshot.ScopeParent = func(id string) (*model.Ref, bool, error) {
+			if strings.HasPrefix(id, ItemPrefix) {
+				item, exists := value.Items[id]
+				if !exists || p.authorized(item, by, parentsMeta) != nil {
+					return nil, false, nil
+				}
+				parent, err := itemParent(item)
+				return parent, true, err
+			}
+			if fact, ok := known[id]; ok {
+				return fact.Parent, false, nil
+			}
+			fact, err := parents.ordinary(id)
+			return fact.Parent, false, err
+		}
+	}
 	return snapshot, nil
+}
+
+func (p *Provider) readySnapshotForScope(ctx context.Context, value persisted, revision pluginapi.Revision, by model.PrincipalRef, types []string, meta model.WriteMeta, now time.Time, includeEphemeral bool, resolver BlockerResolver, members map[string]bool) (ReadySnapshot, error) {
+	principal, _, err := principalScope(by, effectiveAgent(by, meta))
+	if err != nil {
+		return ReadySnapshot{}, fail("invalid_params", "invalid principal")
+	}
+	snapshot := ReadySnapshot{Items: make([]ItemView, 0), Revision: revision}
+	if !includeEphemeral {
+		return snapshot, nil
+	}
+	agent := effectiveAgent(by, meta)
+	for id, member := range members {
+		item, exists := value.Items[id]
+		if !member || !exists || !matchesType(item.Type, types) || item.Owner.Principal != principal || item.Owner.Agent != agent {
+			continue
+		}
+		ready, err := itemReadyWithResolver(ctx, value, item, now, by, meta, resolver)
+		if err != nil {
+			return ReadySnapshot{}, err
+		}
+		if !ready {
+			if (item.Status == "open" || item.Status == "claimed") && item.Claim != nil && now.Before(item.Claim.ExpiresAt) {
+				if snapshot.ValidUntil == nil || item.Claim.ExpiresAt.Before(*snapshot.ValidUntil) {
+					expiresAt := item.Claim.ExpiresAt
+					snapshot.ValidUntil = &expiresAt
+				}
+			}
+			continue
+		}
+		view := itemViewAt(item, now)
+		if run, ok := value.Runs[item.RunID]; ok {
+			view.CreatedAt = run.CreatedAt.UTC()
+		}
+		view.Blocked, err = itemBlockedWithResolver(ctx, value, item, by, meta, resolver)
+		if err != nil {
+			return ReadySnapshot{}, err
+		}
+		if policy, ok := resolver.(LifecycleResolver); ok {
+			allowed, err := policy.WorkflowItemReady(ctx, view)
+			if err != nil {
+				return ReadySnapshot{}, err
+			}
+			if !allowed {
+				continue
+			}
+		}
+		snapshot.Items = append(snapshot.Items, view)
+	}
+	sortItems(snapshot.Items)
+	return snapshot, nil
+}
+
+func activeIDsForScope(value persisted, by model.PrincipalRef, meta model.WriteMeta, members map[string]bool) map[string]struct{} {
+	ids := map[string]struct{}{}
+	principal, _, err := principalScope(by, effectiveAgent(by, meta))
+	if err != nil {
+		return ids
+	}
+	agent := effectiveAgent(by, meta)
+	for id, member := range members {
+		if item, exists := value.Items[id]; member && exists && item.Owner.Principal == principal && item.Owner.Agent == agent {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids
 }
 
 // OrdinaryBlocked reports ordinary dependents whose active workflow blocker
@@ -2677,9 +2849,16 @@ func sortItems(items []ItemView) {
 	}
 }
 
-type claimNextResult struct {
-	Found bool     `json:"found"`
-	Item  ItemView `json:"item"`
+// ClaimNextReceipt retains the membership proof selected for a typed queue
+// alongside its result. The scope binding is private to the stored receipt.
+type ClaimNextReceipt struct {
+	Found           bool     `json:"found"`
+	Item            ItemView `json:"item"`
+	ScopeCommitment string   `json:"scopeCommitment,omitempty"`
+}
+
+func claimNextValues(receipt ClaimNextReceipt, replayed bool, err error) (ItemView, bool, bool, error) {
+	return receipt.Item, receipt.Found, replayed, err
 }
 
 func claimNextRequest(project string, types, resources []string, meta model.WriteMeta) any {
@@ -2701,68 +2880,76 @@ func claimNextRequest(project string, types, resources []string, meta model.Writ
 // ClaimNext returns (item, found, replayed). A replayed empty result is a
 // durable terminal null for this selector and must not probe a later item.
 func (p *Provider) ClaimNext(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta) (ItemView, bool, bool, error) {
-	return p.claimNext(ctx, by, project, types, nil, meta, nil, nil)
+	return claimNextValues(p.claimNext(ctx, by, project, types, nil, meta, nil, nil))
 }
 
 // ClaimNextWithResources intersects the selector's optional resource IDs before
 // atomically choosing a candidate. The service supplies its full selector in
 // ClaimNextIdentity; direct calls without it bind resources in their digest.
 func (p *Provider) ClaimNextWithResources(ctx context.Context, by model.PrincipalRef, project string, types, resources []string, meta model.WriteMeta) (ItemView, bool, bool, error) {
-	return p.claimNext(ctx, by, project, types, resources, meta, nil, nil)
+	return claimNextValues(p.claimNext(ctx, by, project, types, resources, meta, nil, nil))
 }
 
 // ClaimNextWithResourcesWithResolver is the service-facing queue seam. It
 // evaluates durable blockers through the core ontology before claiming.
 func (p *Provider) ClaimNextWithResourcesWithResolver(ctx context.Context, by model.PrincipalRef, project string, types, resources []string, meta model.WriteMeta, resolver BlockerResolver) (ItemView, bool, bool, error) {
-	return p.claimNext(ctx, by, project, types, resources, meta, nil, resolver)
+	return claimNextValues(p.claimNext(ctx, by, project, types, resources, meta, nil, resolver))
 }
 
 // ClaimNextSelected commits the candidate chosen and authorized by the ordinary
 // service queue walk. Its receipt retains the full selector and wrapped result
 // shared by ClaimNext and ReplayClaimNext, never a bare bead.claim response.
 func (p *Provider) ClaimNextSelected(ctx context.Context, by model.PrincipalRef, ref model.Ref, project string, types []string, meta model.WriteMeta) (ItemView, bool, bool, error) {
-	if ref.Validate() != nil || !ref.IsID() || !strings.HasPrefix(ref.ID, ItemPrefix) || ref.Branch.String() != "0" {
-		return ItemView{}, false, false, fail("invalid_params", "workflow claimNext requires a branch-zero item reference")
-	}
-	return p.claimNext(ctx, by, project, types, nil, meta, &ref, nil)
+	return p.ClaimNextSelectedWithResolver(ctx, by, ref, project, types, meta, nil)
 }
 
 func (p *Provider) ClaimNextSelectedWithResolver(ctx context.Context, by model.PrincipalRef, ref model.Ref, project string, types []string, meta model.WriteMeta, resolver BlockerResolver) (ItemView, bool, bool, error) {
+	return claimNextValues(p.ClaimNextSelectedReceipt(ctx, by, ref, project, types, meta, resolver))
+}
+
+// ClaimNextSelectedReceipt returns the committed selection even when a
+// concurrent request published its receipt for a different candidate.
+func (p *Provider) ClaimNextSelectedReceipt(ctx context.Context, by model.PrincipalRef, ref model.Ref, project string, types []string, meta model.WriteMeta, resolver BlockerResolver) (ClaimNextReceipt, bool, error) {
 	if ref.Validate() != nil || !ref.IsID() || !strings.HasPrefix(ref.ID, ItemPrefix) || ref.Branch.String() != "0" {
-		return ItemView{}, false, false, fail("invalid_params", "workflow claimNext requires a branch-zero item reference")
+		return ClaimNextReceipt{}, false, fail("invalid_params", "workflow claimNext requires a branch-zero item reference")
 	}
 	return p.claimNext(ctx, by, project, types, nil, meta, &ref, resolver)
 }
 
-func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project string, types, resources []string, meta model.WriteMeta, selectedRef *model.Ref, resolver BlockerResolver) (ItemView, bool, bool, error) {
+func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project string, types, resources []string, meta model.WriteMeta, selectedRef *model.Ref, resolver BlockerResolver) (ClaimNextReceipt, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	meta.Project = project
 	meta.Method = "bead.claimNext"
 	value, revision, err := p.load(ctx)
 	if err != nil {
-		return ItemView{}, false, false, err
+		return ClaimNextReceipt{}, false, err
 	}
 	if meta.IdempotencyKey == "" {
-		return ItemView{}, false, false, fail("invalid_params", "idempotency key is required")
+		return ClaimNextReceipt{}, false, fail("invalid_params", "idempotency key is required")
 	}
 	request := claimNextRequest(project, types, resources, meta)
-	var replay claimNextResult
+	var replay ClaimNextReceipt
 	if ok, err := p.checkReplay(ctx, value, by, meta, request, &replay); err != nil {
-		return ItemView{}, false, false, err
+		return ClaimNextReceipt{}, false, err
 	} else if ok {
-		return replay.Item, replay.Found, true, nil
+		return replay, true, nil
 	}
 	if selectedRef == nil {
 		if err := checkLifecycle(ctx, resolver, project, "bead.claimNext", nil); err != nil {
-			return ItemView{}, false, false, err
+			return ClaimNextReceipt{}, false, err
 		}
 	}
 	principal, _, err := principalScope(by, effectiveAgent(by, meta))
 	if err != nil {
-		return ItemView{}, false, false, fail("invalid_params", "invalid principal")
+		return ClaimNextReceipt{}, false, fail("invalid_params", "invalid principal")
 	}
 	var selected *itemState
+	readMeta := meta
+	scoped := selectedRef != nil && scopedClaimTarget(resolver, *selectedRef)
+	if scoped {
+		readMeta.Project = ""
+	}
 	for id := range value.Items {
 		item := value.Items[id]
 		if selectedRef != nil && selectedRef.ID != item.ID {
@@ -2771,11 +2958,15 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 		if len(resources) != 0 && !slices.Contains(resources, item.ID) {
 			continue
 		}
-		ready, err := itemReadyWithResolver(ctx, value, item, p.now(), by, meta, resolver)
+		ready, err := itemReadyWithResolver(ctx, value, item, p.now(), by, readMeta, resolver)
 		if err != nil {
-			return ItemView{}, false, false, err
+			return ClaimNextReceipt{}, false, err
 		}
-		if item.Project == project && ready && matchesType(item.Type, types) && item.Owner.Principal == principal && item.Owner.Agent == effectiveAgent(by, meta) {
+		// A selected typed member may live in another retained provider
+		// partition. The service proved that exact ID on the head supplied
+		// to this checkpoint CAS. Ownership and agent visibility still apply.
+		inScope := item.Project == project || scoped
+		if inScope && ready && matchesType(item.Type, types) && item.Owner.Principal == principal && item.Owner.Agent == effectiveAgent(by, meta) {
 			if selected == nil || item.ID < selected.ID {
 				copy := item
 				selected = &copy
@@ -2784,22 +2975,23 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 	}
 	if selected == nil {
 		if selectedRef != nil {
-			return ItemView{}, false, false, fail("not_found", "workflow candidate is no longer ready")
+			return ClaimNextReceipt{}, false, fail("not_found", "workflow candidate is no longer ready")
 		}
+		replay.ScopeCommitment = meta.ScopeCommitment
 		receipt, err := p.storeReceipt(value, by, meta, request, replay, "", "")
 		if err != nil {
-			return ItemView{}, false, false, err
+			return ClaimNextReceipt{}, false, err
 		}
 		p.appendAudit(&value, "workflow.claim_next.empty", receipt)
 		if err := p.mapSaveError(p.saveWithResolver(driver.WithWorkflowReceiptCheck(ctx), value, revision, resolver)); err != nil {
-			return ItemView{}, false, false, err
+			return ClaimNextReceipt{}, false, err
 		}
-		return ItemView{}, false, false, nil
+		return replay, false, nil
 	}
 	if selectedRef != nil {
 		view := itemViewAt(*selected, p.now())
 		if err := checkLifecycle(ctx, resolver, project, "bead.claimNext", &view); err != nil {
-			return ItemView{}, false, false, err
+			return ClaimNextReceipt{}, false, err
 		}
 	}
 	selected.Status = "claimed"
@@ -2808,43 +3000,59 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 	value.Items[selected.ID] = *selected
 	item := p.itemViewIn(value, *selected)
 	if resolver != nil {
-		item.Blocked, err = itemBlockedWithResolver(ctx, value, *selected, by, meta, resolver)
+		item.Blocked, err = itemBlockedWithResolver(ctx, value, *selected, by, readMeta, resolver)
 		if err != nil {
-			return ItemView{}, false, false, err
+			return ClaimNextReceipt{}, false, err
 		}
 	}
-	replay = claimNextResult{Found: true, Item: item}
+	replay = ClaimNextReceipt{Found: true, Item: item, ScopeCommitment: meta.ScopeCommitment}
 	receipt, err := p.storeReceipt(value, by, meta, request, replay, selected.RunID, selected.ID)
 	if err != nil {
-		return ItemView{}, false, false, err
+		return ClaimNextReceipt{}, false, err
 	}
 	p.appendAudit(&value, "workflow.claim_next", receipt)
 	if err := p.mapSaveError(p.saveWithResolver(ctx, value, revision, resolver)); err != nil {
-		return ItemView{}, false, false, err
+		return ClaimNextReceipt{}, false, err
 	}
-	return item, true, false, nil
+	return replay, false, nil
 }
 
 // ReplayClaimNext checks only the durable receipt. It never consumes a newly
 // ready item, which lets the shared service preserve core-before-plugin queue
 // ordering on an idempotent retry.
 func (p *Provider) ReplayClaimNext(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta) (ItemView, bool, bool, error) {
+	return claimNextValues(p.ReplayClaimNextReceipt(ctx, by, project, types, meta))
+}
+
+func (p *Provider) ReplayClaimNextReceipt(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta) (ClaimNextReceipt, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	meta.Project = project
 	meta.Method = "bead.claimNext"
 	value, _, err := p.load(ctx)
 	if err != nil {
-		return ItemView{}, false, false, err
+		return ClaimNextReceipt{}, false, err
 	}
 	request := claimNextRequest(project, types, nil, meta)
-	var replay claimNextResult
+	var replay ClaimNextReceipt
 	ok, err := p.checkReplay(ctx, value, by, meta, request, &replay)
-	return replay.Item, replay.Found, ok, err
+	return replay, ok, err
 }
 
 func (p *Provider) Claim(ctx context.Context, by model.PrincipalRef, req model.Ref, meta model.WriteMeta) (ItemView, error) {
 	return p.claimWithResolver(ctx, by, req, meta, nil)
+}
+
+func scopedClaimTarget(resolver BlockerResolver, ref model.Ref) bool {
+	proof, ok := resolver.(interface {
+		BlockerPublicationFence
+		ScopedClaimTarget(model.Ref) bool
+	})
+	if !ok || !proof.ScopedClaimTarget(ref) {
+		return false
+	}
+	head, bound := proof.CheckpointHead()
+	return bound && head.StoreID != "" && head.Incarnation != "" && head.Head.Validate() == nil
 }
 
 // ClaimWithResolver applies the same durable blocker bridge as ready and
@@ -2873,10 +3081,14 @@ func (p *Provider) claimWithResolver(ctx context.Context, by model.PrincipalRef,
 	if !ok {
 		return ItemView{}, fail("not_found", "workflow item was not found")
 	}
-	if err := p.authorized(item, by, meta); err != nil {
+	ownerMeta := meta
+	if scopedClaimTarget(resolver, req) {
+		ownerMeta.Project = ""
+	}
+	if err := p.authorized(item, by, ownerMeta); err != nil {
 		return ItemView{}, err
 	}
-	ready, err := itemReadyWithResolver(ctx, value, item, p.now(), by, meta, resolver)
+	ready, err := itemReadyWithResolver(ctx, value, item, p.now(), by, ownerMeta, resolver)
 	if err != nil {
 		return ItemView{}, err
 	}
@@ -3125,7 +3337,7 @@ func (p *Provider) sanitizeTerminalReceipts(value persisted, runID string) {
 			terminalInvoke := InvokeResult{Plane: "ephemeral", Run: &RunView{ID: runID, Mode: "ephemeral", State: "completed"}, Items: []ItemView{}}
 			receipt.Result, _ = json.Marshal(terminalInvoke)
 		} else if receipt.Method == "bead.claimNext" {
-			var result claimNextResult
+			var result ClaimNextReceipt
 			_ = json.Unmarshal(receipt.Result, &result)
 			if !result.Found && receipt.ItemID != "" {
 				// Erase legacy bare-item receipts too. Their digest cannot replay

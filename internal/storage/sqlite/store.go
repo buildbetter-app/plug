@@ -83,6 +83,63 @@ func randomID() string {
 	return hex.EncodeToString(b[:])
 }
 
+// ensureScopeReadyIndexes upgrades the two performance-sensitive indexes only
+// when an existing store still has their pre-membership-first definitions.
+// The schema DDL keeps CREATE INDEX IF NOT EXISTS for fresh stores, while this
+// metadata check avoids rebuilding large projections on every subsequent Open.
+func ensureScopeReadyIndexes(ctx context.Context, c *sql.Conn) error {
+	for name, columns := range map[string][]string{
+		"scope_ready_live_group":  {"incarnation", "generation", "scope_key", "default_excluded", "member_type", "order_key"},
+		"scope_ready_live_member": {"incarnation", "generation", "scope_key", "member_id", "order_key", "member_type", "default_excluded"},
+	} {
+		var definition sql.NullString
+		err := c.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&definition)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		matches := definition.Valid && strings.Contains(strings.ToLower(strings.Join(strings.Fields(definition.String), " ")), "where order_key is not null")
+		if matches {
+			query := `SELECT name FROM pragma_index_info('` + name + `') ORDER BY seqno`
+			rows, queryErr := c.QueryContext(ctx, query)
+			if queryErr != nil {
+				return queryErr
+			}
+			got := make([]string, 0, len(columns))
+			for rows.Next() {
+				var column sql.NullString
+				if scanErr := rows.Scan(&column); scanErr != nil {
+					_ = rows.Close()
+					return scanErr
+				}
+				got = append(got, column.String)
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				_ = rows.Close()
+				return rowsErr
+			}
+			if closeErr := rows.Close(); closeErr != nil {
+				return closeErr
+			}
+			matches = len(got) == len(columns)
+			for i := range columns {
+				if !matches || got[i] != columns[i] {
+					matches = false
+					break
+				}
+			}
+		}
+		if !matches {
+			if _, err := c.ExecContext(ctx, `DROP INDEX IF EXISTS `+name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -273,6 +330,9 @@ func (d Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, erro
 				return e
 			}
 		}
+		if e := ensureScopeReadyIndexes(ctx, c); e != nil {
+			return e
+		}
 		_, e := c.ExecContext(ctx, schema)
 		if e != nil {
 			return e
@@ -348,20 +408,25 @@ func parseRev(text string) (model.Revision, error) {
 // rebuildQueryOrder assigns dense lexical ranks to live records. The rank is
 // an indexed sort value carried by stateless query cursors; tombstones retain
 // their object identity but receive rank zero and never enter a current page.
-// Writes perform this once per publication, while reads only use the indexes.
+// Each running count includes only live keys. Comparing with the stored ranks
+// before the update avoids rewriting objects and indexes that are already current.
 func rebuildQueryOrder(ctx context.Context, q interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }) error {
 	_, err := q.ExecContext(ctx, `
 WITH ranked AS (
- SELECT o.key AS key,
-        ROW_NUMBER() OVER (ORDER BY o.key) AS query_order,
-        ROW_NUMBER() OVER (PARTITION BY o.kind ORDER BY o.key) AS query_kind_order
- FROM objects AS o JOIN records AS r ON r.key=o.key
+ SELECT o.key, o.query_order, o.query_kind_order,
+        CASE WHEN r.key IS NULL THEN 0 ELSE
+          COUNT(r.key) OVER (ORDER BY o.key ROWS UNBOUNDED PRECEDING) END AS live_order,
+        CASE WHEN r.key IS NULL THEN 0 ELSE
+          COUNT(r.key) OVER (PARTITION BY o.kind ORDER BY o.key ROWS UNBOUNDED PRECEDING) END AS live_kind_order
+ FROM objects AS o LEFT JOIN records AS r ON r.key=o.key
 )
 UPDATE objects
-SET query_order=COALESCE((SELECT ranked.query_order FROM ranked WHERE ranked.key=objects.key), 0),
-    query_kind_order=COALESCE((SELECT ranked.query_kind_order FROM ranked WHERE ranked.key=objects.key), 0)`)
+SET query_order=ranked.live_order, query_kind_order=ranked.live_kind_order
+FROM ranked
+WHERE objects.key=ranked.key
+  AND (ranked.query_order<>ranked.live_order OR ranked.query_kind_order<>ranked.live_kind_order)`)
 	return err
 }
 func branchZero(b model.Branch) error {

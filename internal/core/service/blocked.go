@@ -10,6 +10,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 type BlockedBead struct {
@@ -25,6 +26,7 @@ type BlockedPage struct {
 	Next             *PagePosition
 	WorkflowSnapshot *WorkflowPageSnapshot
 	Membership       string
+	ScopeCommitment  string `json:"-"`
 }
 
 // Blocked derives a listing from the current graph. Explicit stored blocked
@@ -35,8 +37,13 @@ func (s *Service) Blocked(ctx context.Context, by model.PrincipalRef, req ReadyR
 	if read == nil {
 		return s.BlockedWithFilter(ctx, by, req, nil)
 	}
-	return s.BlockedWithFilter(ctx, by, req, func(_ context.Context, _ driver.Reader, bead Bead) (bool, error) {
-		return read(bead.Project, model.RefByID(bead.ID, "0"))
+	return s.BlockedWithFilter(ctx, by, req, func(ctx context.Context, r driver.Reader, bead Bead) (bool, error) {
+		ref := model.RefByID(bead.ID, "0")
+		if req.Scope != nil && bead.Kind == "workflow.item" {
+			// ScopedBlockedGraph has already checked membership and owner visibility.
+			return s.readScopedWorkflowPoint(ctx, by, r, req.Project, bead.Project, ref, nil)
+		}
+		return read(bead.Project, ref)
 	})
 }
 
@@ -55,15 +62,38 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		return BlockedPage{}, err
 	}
 	defer r.Close()
-	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
+	var graph map[string]storedBead
+	scopeCommitment := ""
+	var scopeMembers map[string]bool
+	if req.Scope != nil {
+		selected, selectErr := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, false)
+		if selectErr != nil {
+			return BlockedPage{}, selectErr
+		}
+		graph = selected.Rows
+		if s.workflowProvider() == nil {
+			graph, err = s.expandScopeDependencies(ctx, r, graph, req.ScopeBudget, false)
+		}
+		scopeMembers = selected.MemberIDs
+		scopeCommitment = selected.Commitment
+	} else {
+		graph, err = s.ontology.scanBeads(ctx, r, s.identityVerifier)
+	}
 	if err != nil {
 		return BlockedPage{}, err
 	}
 	workflow := map[string]Bead{}
 	hiddenWorkflow := map[string]bool{}
 	var binding *WorkflowPageSnapshot
+	var scopedNamespace driver.CheckpointExpectation
 	if provider := s.workflowProvider(); provider != nil {
-		observed, err := provider.BlockedGraph(ctx, by, workflowMeta(by, "bead.blocked", req.Project, req.Agent))
+		meta := workflowMeta(by, "bead.blocked", req.Project, req.Agent)
+		var observed workflowplugin.BlockedGraph
+		if scopeMembers == nil {
+			observed, err = provider.BlockedGraph(ctx, by, meta)
+		} else {
+			observed, scopedNamespace, err = s.scopedBlockedGraph(ctx, by, req, r, graph, scopeMembers)
+		}
 		if err != nil {
 			return BlockedPage{}, err
 		}
@@ -76,17 +106,12 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		for _, item := range observed.Items {
 			bead := workflowBead(item)
 			workflow[item.ID] = bead
-			var parent *model.Ref
-			if bead.Parent != "" {
-				ref := model.RefByID(bead.Parent, model.Natural64(0))
-				parent = &ref
-			}
 			fields := cloneMap(bead.Fields)
 			if fields == nil {
 				fields = map[string]any{}
 			}
 			fields["status"], fields["title"] = item.Status, item.Title
-			graph[item.ID] = storedBead{doc: pipeline.Document{ID: item.ID, Type: item.Type, Project: item.Project, Parent: parent, Fields: fields}}
+			graph[item.ID] = storedBead{doc: pipeline.Document{ID: item.ID, Type: item.Type, Project: item.Project, Parent: item.Parent, Fields: fields}}
 		}
 		for _, relation := range observed.Relations {
 			row, exists := graph[relation.From]
@@ -94,7 +119,13 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 				continue
 			}
 			if relation.Kind == "parent-child" {
-				if row.doc.Parent != nil && row.doc.Parent.ID != relation.To.ID {
+				if scopeMembers != nil {
+					// Every ordinary row, including inverse-index children, has
+					// its resolved HierarchyParent from decodeDocument.
+					if !s.validScopedParentFact(relation.To) || row.doc.Parent != nil && !sameResolvedRef(*row.doc.Parent, relation.To) {
+						return BlockedPage{}, failure("unsupported", "invalid or conflicting scoped parent facts")
+					}
+				} else if row.doc.Parent != nil && row.doc.Parent.ID != relation.To.ID {
 					return BlockedPage{}, failure("internal_error", "conflicting mixed graph parents")
 				}
 				ref := relation.To
@@ -105,24 +136,108 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 			graph[relation.From] = row
 		}
 	}
-	reasons, err := s.blockedReasons(ctx, graph, workflow)
+	items, err := s.blockedItems(ctx, by, r, req, allowed, graph, scopeMembers, workflow, hiddenWorkflow)
 	if err != nil {
 		return BlockedPage{}, err
 	}
+	view := r.Snapshot()
+	current, err := s.store.Meta(ctx)
+	if err != nil {
+		return BlockedPage{}, mapped(err)
+	}
+	if current.Incarnation != view.Incarnation || current.Head != *view.At {
+		return BlockedPage{}, failure("cursor_invalid", "blocked graph changed during collection; restart paging")
+	}
+	if provider := s.workflowProvider(); provider != nil {
+		if scopeMembers != nil {
+			image, err := provider.PinScopeReady(ctx)
+			if err != nil {
+				return BlockedPage{}, mapped(err)
+			}
+			if image.Head.Check(current) != nil || image.Namespace != scopedNamespace {
+				return BlockedPage{}, failure("cursor_invalid", "workflow blocked graph changed during collection; restart paging")
+			}
+		} else {
+			check, err := provider.BlockedGraph(ctx, by, workflowMeta(by, "bead.blocked", req.Project, req.Agent))
+			if err != nil {
+				return BlockedPage{}, err
+			}
+			if binding.Revision != model.Revision(check.Revision) {
+				return BlockedPage{}, failure("cursor_invalid", "workflow blocked graph changed during collection; restart paging")
+			}
+		}
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		return BlockedPage{}, err
+	}
+	sum := sha256.Sum256(data)
+	membership := hex.EncodeToString(sum[:])
+	asOf := AsOf{Revision: *view.At, Incarnation: view.Incarnation}
+	offset := 0
+	if req.Position != nil {
+		position := req.Position
+		if position.AsOf != asOf || position.Offset > len(items) || position.ReadyMembership != membership || position.ScopeCommitment != scopeCommitment || !sameBlockedWorkflow(position.WorkflowSnapshot, binding) {
+			return BlockedPage{}, failure("cursor_invalid", "blocked cursor does not match the graph and visibility snapshot")
+		}
+		offset = position.Offset
+	}
+	end := min(offset+limit, len(items))
+	page := BlockedPage{Items: items[offset:end], AsOf: asOf, WorkflowSnapshot: binding, Membership: membership, ScopeCommitment: scopeCommitment}
+	if end < len(items) {
+		page.Next = &PagePosition{Offset: end, AsOf: asOf, WorkflowSnapshot: binding, ReadyMembership: membership, ScopeCommitment: scopeCommitment}
+	}
+	if err := s.admit(ctx, by); err != nil {
+		return BlockedPage{}, err
+	}
+	return page, nil
+}
+
+// Dependencies outside the address can determine blocked status. Only certified
+// members may be disclosed as subjects, blockers, or embedded graph links.
+func (s *Service) blockedItems(ctx context.Context, by model.PrincipalRef, r driver.Reader, req ReadyRequest, allowed ReadyAuthorizer, graph map[string]storedBead, scopeMembers map[string]bool, workflow map[string]Bead, hiddenWorkflow map[string]bool) ([]BlockedBead, error) {
+	reasons, err := s.blockedReasons(ctx, graph, workflow)
+	if err != nil {
+		return nil, err
+	}
+	opaqueSourceParent := false
 	if req.Filter != nil && req.Filter.Parent != "" {
-		if err := driver.ValidateHierarchyRef(model.RefByID(req.Filter.Parent, model.Natural64(0))); err != nil {
-			return BlockedPage{}, failure("invalid_params", "filter.parent requires a branch-zero bead ID")
+		ref := model.RefByID(req.Filter.Parent, model.Natural64(0))
+		if scopeMembers != nil {
+			if !validReadyParentRef(ref) {
+				if !s.acceptsSourceParentFilter(ref) {
+					return nil, failure("invalid_params", "filter.parent requires a branch-zero bead or workflow item ID")
+				}
+				opaqueSourceParent = true
+			}
+		} else if err := driver.ValidateHierarchyRef(ref); err != nil {
+			return nil, failure("invalid_params", "filter.parent requires a branch-zero bead ID")
 		}
 	}
 	visible := map[string]bool{}
 	beads := map[string]Bead{}
-	for _, id := range sortedIDs(graph) {
+	var subjects []string
+	if scopeMembers == nil {
+		subjects = sortedIDs(graph)
+	} else {
+		subjects = make([]string, 0, len(scopeMembers))
+		for id := range scopeMembers {
+			if _, exists := graph[id]; exists {
+				subjects = append(subjects, id)
+			}
+		}
+		sort.Strings(subjects)
+	}
+	for _, id := range subjects {
 		bead, isWorkflow := workflow[id]
 		if !isWorkflow {
 			bead, err = beadValue(graph[id])
 			if err != nil {
-				return BlockedPage{}, err
+				return nil, err
 			}
+		}
+		if scopeMembers != nil && isWorkflow {
+			bead.Parent = refID(graph[id].doc.Parent)
 		}
 		beads[id] = bead
 		if hiddenWorkflow[id] {
@@ -133,16 +248,22 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		if allowed != nil {
 			visible[id], err = allowed(ctx, r, bead)
 			if err != nil {
-				return BlockedPage{}, err
+				return nil, err
 			}
 		}
 	}
+	// For opaque imported selectors, hidden and unbound IDs yield the same
+	// empty page. Existing ordinary and native parent filters retain their
+	// descendant selection semantics.
+	if opaqueSourceParent && !visible[req.Filter.Parent] {
+		return []BlockedBead{}, nil
+	}
 	items := []BlockedBead{}
 	visibleRun := workflowRunProjection(ctx, s.nodeReportAccess(ctx, by, r))
-	for _, id := range sortedIDs(graph) {
+	for _, id := range subjects {
 		row := graph[id]
 		_, isWorkflow := workflow[id]
-		if !visible[id] || len(reasons[id]) == 0 || !matchesFilter(row, req.Project, req.Filter) || req.Filter != nil && req.Filter.Parent != "" && (row.doc.Parent == nil || row.doc.Parent.ID != req.Filter.Parent) || isWorkflow && req.Filter != nil && req.Filter.IncludeEphemeral != nil && !*req.Filter.IncludeEphemeral {
+		if !visible[id] || len(reasons[id]) == 0 || !matchesFilterSurface(row, req.Project, req.Scope, req.Filter, false) || req.Filter != nil && req.Filter.Parent != "" && (row.doc.Parent == nil || row.doc.Parent.ID != req.Filter.Parent) || isWorkflow && req.Filter != nil && req.Filter.IncludeEphemeral != nil && !*req.Filter.IncludeEphemeral {
 			continue
 		}
 		bead := beads[id]
@@ -165,7 +286,7 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		}
 		bead.WorkflowRunID, err = visibleRun(bead.WorkflowRunID)
 		if err != nil {
-			return BlockedPage{}, err
+			return nil, err
 		}
 		item := BlockedBead{Bead: bead, BlockedBy: []model.Ref{}, BlockedByCount: len(reasons[id])}
 		for _, reason := range reasons[id] {
@@ -177,47 +298,75 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		}
 		items = append(items, item)
 	}
-	view := r.Snapshot()
-	current, err := s.store.Meta(ctx)
+	return items, nil
+}
+
+// Traverse the two pinned graph planes from certified members. Ordinary
+// blockers and spawner children are hydrated on demand on the core reader.
+func (s *Service) scopedBlockedGraph(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, graph map[string]storedBead, members map[string]bool) (workflowplugin.BlockedGraph, driver.CheckpointExpectation, error) {
+	var out workflowplugin.BlockedGraph
+	var namespace driver.CheckpointExpectation
+	budget, err := req.ScopeBudget.normalized()
 	if err != nil {
-		return BlockedPage{}, mapped(err)
+		return out, namespace, err
 	}
-	if current.Incarnation != view.Incarnation || current.Head != *view.At {
-		return BlockedPage{}, failure("cursor_invalid", "blocked graph changed during collection; restart paging")
-	}
-	if provider := s.workflowProvider(); provider != nil {
-		check, err := provider.BlockedGraph(ctx, by, workflowMeta(by, "bead.blocked", req.Project, req.Agent))
-		if err != nil {
-			return BlockedPage{}, err
-		}
-		if binding.Revision != model.Revision(check.Revision) {
-			return BlockedPage{}, failure("cursor_invalid", "workflow blocked graph changed during collection; restart paging")
-		}
-	}
-	data, err := json.Marshal(items)
+	image, err := s.workflowProvider().PinScopeReady(ctx)
 	if err != nil {
-		return BlockedPage{}, err
+		return out, namespace, mapped(err)
 	}
-	sum := sha256.Sum256(data)
-	membership := hex.EncodeToString(sum[:])
-	asOf := AsOf{Revision: *view.At, Incarnation: view.Incarnation}
-	offset := 0
-	if req.Position != nil {
-		position := req.Position
-		if position.AsOf != asOf || position.Offset > len(items) || position.ReadyMembership != membership || !sameBlockedWorkflow(position.WorkflowSnapshot, binding) {
-			return BlockedPage{}, failure("cursor_invalid", "blocked cursor does not match the graph and visibility snapshot")
+	covered, err := s.scopeCoversWorkflow(ctx, r, req.Project, image.Head, image.Namespace)
+	if err != nil {
+		return out, namespace, err
+	}
+	if !covered {
+		return out, namespace, failure("cursor_invalid", "workflow blocked graph does not match the core snapshot")
+	}
+	decoder := s.beadReadDecoder(ctx, r, false)
+	ordinary := func(id string, children bool) ([]workflowplugin.RelationView, []string, error) {
+		ref := model.RefByID(id, "0")
+		row, found := graph[id]
+		if !found {
+			records, err := r.Get(ctx, []model.Ref{ref})
+			if err != nil {
+				return nil, nil, mapped(err)
+			}
+			if len(records) > 0 {
+				if len(records) != 1 || records[0].Kind != "bead" || !sameResolvedRef(records[0].Ref, ref) {
+					return nil, nil, failure("internal_error", "scope dependency returned an invalid bead")
+				}
+				doc, err := decoder(records[0])
+				if err != nil {
+					return nil, nil, err
+				}
+				row = storedBead{record: records[0], doc: doc}
+				graph[id] = row
+			}
 		}
-		offset = position.Offset
+		// decodeDocument resolves the ordinary parent from both retained
+		// representations. Emit it once, even when both were persisted.
+		var links []workflowplugin.RelationView
+		for _, link := range row.doc.Links {
+			if link.Kind != "parent-child" && link.TargetKind != model.LinkTargetExternal && link.To.IsID() && link.To.Branch.IsZero() {
+				links = append(links, workflowplugin.RelationView{From: id, To: link.To, Kind: link.Kind})
+			}
+		}
+		if row.doc.Parent != nil {
+			links = append(links, workflowplugin.RelationView{From: id, To: *row.doc.Parent, Kind: "parent-child"})
+		}
+		if !children {
+			return links, nil, nil
+		}
+		spawned := map[string]storedBead{}
+		if err := s.addScopeWaitChildren(ctx, r, spawned, ref, budget, false); err != nil {
+			return nil, nil, err
+		}
+		for child, fact := range spawned {
+			graph[child] = fact
+		}
+		return links, sortedIDs(spawned), nil
 	}
-	end := min(offset+limit, len(items))
-	page := BlockedPage{Items: items[offset:end], AsOf: asOf, WorkflowSnapshot: binding, Membership: membership}
-	if end < len(items) {
-		page.Next = &PagePosition{Offset: end, AsOf: asOf, WorkflowSnapshot: binding, ReadyMembership: membership}
-	}
-	if err := s.admit(ctx, by); err != nil {
-		return BlockedPage{}, err
-	}
-	return page, nil
+	out, err = image.ScopedBlockedGraph(ctx, by, workflowMeta(by, "bead.blocked", "", req.Agent), members, budget.MaxDepth, budget.MaxWork, ordinary)
+	return out, image.Namespace, err
 }
 
 func sameBlockedWorkflow(a, b *WorkflowPageSnapshot) bool {

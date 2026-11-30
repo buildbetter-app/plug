@@ -10,6 +10,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -26,7 +27,7 @@ func (s *GuardedService) readyProjectFilter(ctx context.Context, by model.Princi
 	if err != nil {
 		return caller, nil, authz.FilterTemplate{}, &model.Error{Message: "authorization facts unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
-	if _, found := authority.projectByName(project); !found {
+	if _, found := authority.workflowProjectRef(project); !found {
 		return caller, authority, authz.FilterTemplate{}, driver.ErrUnsupported
 	}
 	template, err := s.checker.chain.Compile(authz.ListRequest{Caller: caller, Action: action, ResourceKind: authz.Bead, Method: method})
@@ -131,4 +132,122 @@ func readyMembershipV2(items []service.Bead) (string, error) {
 		writeReadyFrame(membership, image)
 	}
 	return "v2:" + hex.EncodeToString(membership.Sum(nil)), nil
+}
+
+// indexedScopedReady applies the fixed, project-wide read policy before the
+// SQL page or aggregate. Finite reference caveats become SQL predicates.
+// Other policies use the per-resource guard. No authorization decision survives a call.
+func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.PrincipalRef, req service.ReadyRequest, grouped bool) (service.BeadPage, map[string]int, error) {
+	indexed, ok := s.delegate.(interface {
+		SelectIndexedScopeReady(context.Context, model.PrincipalRef, service.ReadyRequest, bool, service.ScopeReadyAuthority) (service.BeadPage, map[string]int, error)
+	})
+	if s.checker == nil {
+		return service.BeadPage{}, nil, hierarchyUnavailable()
+	}
+	chain := s.checker.chain
+	if !ok || len(chain.Rules) != 1 || len(chain.Links) != 0 || by.Sponsor != nil {
+		return service.BeadPage{}, nil, driver.ErrUnsupported
+	}
+	if _, ok := chain.Rules[0].(*authzfixed.RuleSet); !ok {
+		return service.BeadPage{}, nil, driver.ErrUnsupported
+	}
+	var refs []string
+	if len(by.Caveats) != 0 {
+		// The finite refs caveat is the only supported per-resource
+		// restriction here. Intersect it in SQL before ordering or grouping.
+		if len(by.Caveats) != 1 || by.Caveats["refs"] == nil {
+			return service.BeadPage{}, nil, driver.ErrUnsupported
+		}
+		raw, err := json.Marshal(by.Caveats["refs"])
+		var allowed []model.Ref
+		if err != nil || json.Unmarshal(raw, &allowed) != nil || allowed == nil {
+			return service.BeadPage{}, nil, driver.ErrUnsupported
+		}
+		refs = make([]string, 0, len(allowed))
+		for _, ref := range allowed {
+			if authz.CanonicalRef(ref) != nil {
+				return service.BeadPage{}, nil, driver.ErrUnsupported
+			}
+			refs = append(refs, ref.ID)
+		}
+	}
+	caller, err := s.checker.callerFor(ctx, by)
+	if err != nil {
+		return service.BeadPage{}, nil, authzError(err)
+	}
+	template, err := chain.Compile(authz.ListRequest{Caller: caller, Action: authz.Read, ResourceKind: authz.Bead, Method: "bead.ready"})
+	if err != nil {
+		return service.BeadPage{}, nil, authzError(err)
+	}
+	var binding string
+	var revision model.Revision
+	page, groups, err := indexed.SelectIndexedScopeReady(ctx, by, req, grouped, func(ctx context.Context, r driver.Reader) (bool, []string, error) {
+		authority, err := s.checker.load(ctx, r, caller)
+		if err != nil {
+			return false, nil, hierarchyUnavailable()
+		}
+		revision = authority.authorizationRevision
+		if pos := req.Position; pos != nil && (!pos.AuthorizationBound || pos.AuthorizationRevision != revision) {
+			return false, nil, &model.Error{Data: model.ErrorData{Code: "cursor_invalid", Hint: "authorization facts changed since cursor issuance"}}
+		}
+		facts, err := readySnapshotFacts(ctx, authority)
+		if err != nil {
+			return false, nil, err
+		}
+		permit := true
+		var allowedRefs []string
+		if refs != nil {
+			candidates := make([]model.Ref, len(refs))
+			for i, id := range refs {
+				candidates[i] = model.RefByID(id, model.Natural64(0))
+			}
+			rows, err := r.Get(ctx, candidates)
+			if err != nil {
+				return false, nil, err
+			}
+			present := make(map[string]bool, len(rows))
+			for _, row := range rows {
+				if row.Kind == "bead" && authz.CanonicalRef(row.Ref) == nil {
+					present[row.Ref.ID] = true
+				}
+			}
+			allowedRefs = make([]string, 0, len(refs))
+			for _, id := range refs {
+				if !present[id] {
+					continue
+				}
+				candidatePermit, err := template.Match(ctx, facts, authz.Resource{Kind: authz.Bead, Ref: model.RefByID(id, model.Natural64(0))})
+				if err != nil {
+					return false, nil, authzError(err)
+				}
+				if candidatePermit {
+					allowedRefs = append(allowedRefs, id)
+				}
+			}
+		} else {
+			// The scope certificate proves every returned candidate is a member.
+			// Check the selected immutable target itself, rather than inventing a
+			// synthetic resource that scope admission can never authorize.
+			wasDirectTarget := authority.directTarget
+			authority.directTarget = true
+			permit, err = template.Match(ctx, facts, authz.Resource{Kind: authz.Bead, Ref: model.RefByID(req.Scope.ID, model.Natural64(0))})
+			authority.directTarget = wasDirectTarget
+			if err != nil {
+				return false, nil, authzError(err)
+			}
+		}
+		binding, err = s.checker.readAuthorityBinding(ctx, caller, authority, r)
+		return permit, allowedRefs, err
+	})
+	if err != nil {
+		return service.BeadPage{}, nil, err
+	}
+	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
+		return service.BeadPage{}, nil, err
+	}
+	if page.Next != nil {
+		page.Next.AuthorizationRevision = revision
+		page.Next.AuthorizationBound = true
+	}
+	return page, groups, nil
 }

@@ -189,4 +189,43 @@ CREATE INDEX IF NOT EXISTS edge_property_anchor ON edge_property_facts(incarnati
 CREATE INDEX IF NOT EXISTS edge_property_source ON edge_property_facts(incarnation,generation,bucket_hash,source_id,target_id,start_revision);
 CREATE INDEX IF NOT EXISTS edge_property_target ON edge_property_facts(incarnation,generation,bucket_hash,target_id,source_id,start_revision);
 
+CREATE TABLE IF NOT EXISTS scope_ready_scopes (
+ incarnation TEXT NOT NULL, generation TEXT COLLATE BINARY NOT NULL, scope_key BLOB NOT NULL,
+ member_count INTEGER NOT NULL, max_depth INTEGER NOT NULL,
+ PRIMARY KEY (incarnation,generation,scope_key),
+ FOREIGN KEY (incarnation,generation) REFERENCES edge_property_epochs(incarnation,generation) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS scope_ready_epochs (
+ incarnation TEXT NOT NULL, generation TEXT COLLATE BINARY NOT NULL, source_id TEXT NOT NULL,
+ closure_through TEXT COLLATE BINARY NOT NULL, rank_through TEXT COLLATE BINARY NOT NULL,
+ PRIMARY KEY (incarnation,generation),
+ FOREIGN KEY (incarnation,generation) REFERENCES edge_property_epochs(incarnation,generation) ON DELETE CASCADE,
+ CHECK(closure_through>=generation AND rank_through>=generation)
+);
+CREATE TABLE IF NOT EXISTS scope_ready_live_order (
+ incarnation TEXT NOT NULL, generation TEXT COLLATE BINARY NOT NULL, scope_key BLOB NOT NULL,
+ order_key BLOB, member_id BLOB NOT NULL, member_type BLOB NOT NULL,
+ default_excluded INTEGER NOT NULL, dynamic INTEGER NOT NULL DEFAULT 0, lease_until TEXT,
+ PRIMARY KEY (incarnation,generation,scope_key,member_id),
+ FOREIGN KEY (incarnation,generation,scope_key) REFERENCES scope_ready_scopes(incarnation,generation,scope_key) ON DELETE CASCADE,
+ CHECK(dynamic IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS scope_ready_live_page
+ ON scope_ready_live_order(incarnation,generation,scope_key,order_key,member_id,member_type,default_excluded)
+ WHERE order_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS scope_ready_live_group
+ ON scope_ready_live_order(incarnation,generation,scope_key,default_excluded,member_type,order_key)
+ WHERE order_key IS NOT NULL;
+-- Sparse grant probes bind a fixed scope and member set. Keep the probe
+-- lookup scope-local and covering so it never visits the heap for rank data.
+CREATE INDEX IF NOT EXISTS scope_ready_live_member
+ ON scope_ready_live_order(incarnation,generation,scope_key,member_id,order_key,member_type,default_excluded)
+ WHERE order_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS scope_ready_live_dynamic
+ ON scope_ready_live_order(incarnation,generation,scope_key)
+ WHERE dynamic<>0;
+CREATE INDEX IF NOT EXISTS scope_ready_live_lease
+ ON scope_ready_live_order(incarnation,generation,scope_key,lease_until)
+ WHERE lease_until IS NOT NULL;
+
 `

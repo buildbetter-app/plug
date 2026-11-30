@@ -4,15 +4,32 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
+
+// ValidateEdgePropertyRef is the shared validation for property-index keyset
+// cursors. Every storage engine must reject malformed continuations before
+// using the ID in a SQL predicate or an in-memory search.
+func ValidateEdgePropertyRef(ref model.Ref) error {
+	if err := ref.Validate(); err != nil || !ref.IsID() || !ref.Branch.IsZero() || ref.ID == "" || strings.TrimSpace(ref.ID) != ref.ID || strings.ContainsRune(ref.ID, '\x00') || !utf8.ValidString(ref.ID) {
+		return fmt.Errorf("%w: invalid canonical edge index reference", ErrUnsupported)
+	}
+	_, err := EncodeLockKey(LockKey{Kind: LockRecord, Ref: &ref})
+	return err
+}
 
 // Each overlay is a complete effective relation catalog. An explicit empty
 // overlay disables inherited indexes. The empty project selects the base.
@@ -93,6 +110,7 @@ type EdgePropertySource struct {
 }
 
 type EdgePropertyBuild struct {
+	ReadySource         model.Ref // protected ontology record used to maintain ordered rows
 	PublicationDigest   string
 	Base                CoreSnapshotExpectation
 	OntologyDigest      string
@@ -100,6 +118,104 @@ type EdgePropertyBuild struct {
 	Sources             []EdgePropertySource
 	ProviderGenerations map[string]uint64
 	Metadata            *checkpointmeta.Contract `json:"metadata,omitempty"`
+	ScopeReady          []ScopeReadyProjection
+}
+
+// ScopeReadyProjection is an exact-publication order for a scope whose
+// ordinary readiness depends only on compiled row-local facts.
+type ScopeReadyProjection struct {
+	ScopeReadyKey
+	Members, Depth int
+	Entries        []ScopeReadyEntry
+}
+
+type ScopeReadyKey struct {
+	Overlay, Relation, Target, Index string
+	Nested                           bool
+}
+
+type ScopeReadyEntry struct {
+	ID, Type        string
+	OrderKey        []byte // nil for a certified member currently ineligible for Ready
+	DefaultExcluded bool
+	LeaseUntil      *string `json:",omitempty"` // lower bound on effective lease expiry for an otherwise eligible member
+}
+
+// ScopeReadyTimeKey encodes legal Ready clocks for chronological comparison
+// in both engines. A fixed-width fraction preserves sub-second ordering.
+func ScopeReadyTimeKey(at time.Time) string {
+	at = at.UTC()
+	if at.IsZero() || at.Year() < 0 || at.Year() > 9999 {
+		return ""
+	}
+	return at.Format("2006-01-02T15:04:05.000000000Z")
+}
+
+type ScopeReadyQuery struct {
+	Key                               ScopeReadyKey
+	Now                               time.Time
+	OntologyDigest, PublicationDigest string
+	MaxCandidates, MaxWork, MaxDepth  int
+	Types, Resources, Allowed         []string
+	After                             *ScopeReadyPosition
+	Limit                             int
+	Grouped                           bool
+}
+
+type ScopeReadyPage struct {
+	IDs    []string
+	Last   *ScopeReadyPosition
+	More   bool
+	Groups map[string]int
+}
+
+// ScopeReadyPosition retains the exact tuple observed on the preceding page.
+// The next page can seek past it even when that item moves or leaves Ready.
+type ScopeReadyPosition struct {
+	OrderKey []byte
+	MemberID string
+}
+
+const MaxScopeReadyPositionBytes = 1024
+
+func (p *ScopeReadyPosition) Valid() bool {
+	return p != nil && len(p.OrderKey) != 0 && len(p.OrderKey) <= MaxScopeReadyPositionBytes-len(p.MemberID) &&
+		ValidateEdgePropertyRef(model.RefByID(p.MemberID, "0")) == nil
+}
+
+func (p *ScopeReadyPosition) Token() (string, error) {
+	if !p.Valid() {
+		return "", ErrUnsupported
+	}
+	raw := binary.BigEndian.AppendUint16(nil, uint16(len(p.OrderKey)))
+	raw = append(raw, p.OrderKey...)
+	raw = append(raw, p.MemberID...)
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func ParseScopeReadyPosition(token string) (*ScopeReadyPosition, error) {
+	if len(token) > base64.RawURLEncoding.EncodedLen(2+MaxScopeReadyPositionBytes) {
+		return nil, ErrUnsupported
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || len(raw) < 4 || base64.RawURLEncoding.EncodeToString(raw) != token {
+		return nil, ErrUnsupported
+	}
+	end := 2 + int(binary.BigEndian.Uint16(raw))
+	if end >= len(raw) {
+		return nil, ErrUnsupported
+	}
+	p := &ScopeReadyPosition{OrderKey: raw[2:end], MemberID: string(raw[end:])}
+	if !p.Valid() {
+		return nil, ErrUnsupported
+	}
+	return p, nil
+}
+
+// ScopeReadyReader returns only a single indexed page or complete grouped
+// counts. It refuses when the exact certified publication is unavailable.
+type ScopeReadyReader interface {
+	SelectScopeReady(context.Context, ScopeReadyQuery) (ScopeReadyPage, error)
 }
 
 type EdgePropertyCertificate struct {
@@ -111,6 +227,7 @@ type EdgePropertyCertificate struct {
 	Incarnation         string
 	Revision            model.Revision // pinned reader revision
 	Generation          model.Revision // ontology publication that built this index
+	ClosureThrough      model.Revision `json:"-"` // inclusive certified topology interval; zero means installation revision only
 	OntologyDigest      string
 	DefinitionsDigest   string
 	ProviderGenerations map[string]uint64
@@ -133,7 +250,10 @@ type EdgePropertyQuery struct {
 	OntologyDigest, Project, Relation, Kind, Index string
 	Properties                                     model.LinkProperties
 	Source, Target                                 *model.Ref
-	Limit                                          int
+	// SourceAfter is an exclusive source-ID keyset continuation. It lets
+	// broad target lookups page without materializing the full source set.
+	SourceAfter *model.Ref
+	Limit       int
 }
 type EdgePropertyMatch struct{ Source, Target model.Ref }
 
@@ -179,6 +299,18 @@ func (b EdgePropertyBuild) Clone() (EdgePropertyBuild, error) {
 	b.Catalog = catalog
 	b.ProviderGenerations = maps.Clone(b.ProviderGenerations)
 	b.Metadata = b.Metadata.Clone()
+	b.ScopeReady = slices.Clone(b.ScopeReady)
+	for i := range b.ScopeReady {
+		b.ScopeReady[i].Entries = slices.Clone(b.ScopeReady[i].Entries)
+		for j := range b.ScopeReady[i].Entries {
+			entry := &b.ScopeReady[i].Entries[j]
+			entry.OrderKey = bytes.Clone(entry.OrderKey)
+			if entry.LeaseUntil != nil {
+				until := *entry.LeaseUntil
+				entry.LeaseUntil = &until
+			}
+		}
+	}
 	b.Sources = slices.Clone(b.Sources)
 	for i, s := range b.Sources {
 		b.Sources[i].ProviderNode = bytes.Clone(s.ProviderNode)

@@ -18,9 +18,10 @@ import (
 )
 
 type Graph struct {
-	Nodes   []scopeclosure.Node
-	Edges   []scopeclosure.Edge
-	Sources []driver.EdgePropertySource
+	Nodes      []scopeclosure.Node
+	Edges      []scopeclosure.Edge
+	Sources    []driver.EdgePropertySource
+	ReadyNodes []recordimage.ReadyInputs
 }
 
 type projection struct {
@@ -75,6 +76,7 @@ func CollectWithBindings(snapshot ontology.Snapshot, records []driver.Record, pr
 		if err := p.addNode(n, project); err != nil {
 			return Graph{}, err
 		}
+		p.graph.ReadyNodes = append(p.graph.ReadyNodes, value.document.ReadyInputs(row.Revision))
 		// Only outgoing graph facts are needed by the second pass.
 		beads[id] = recordimage.Document{Parent: value.document.Parent, Links: value.document.Links}
 	}
@@ -278,6 +280,7 @@ func (p *projection) standalone(src *driver.EdgePropertySource, e recordimage.Ed
 }
 
 func (p *projection) sort() {
+	slices.SortFunc(p.graph.ReadyNodes, func(a, b recordimage.ReadyInputs) int { return cmp.Compare(a.ID, b.ID) })
 	slices.SortFunc(p.graph.Nodes, func(a, b scopeclosure.Node) int { return cmp.Compare(a.ID, b.ID) })
 	slices.SortFunc(p.graph.Edges, func(a, b scopeclosure.Edge) int {
 		if c := cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(a.Relation, b.Relation), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Target, b.Target), cmp.Compare(a.Revision, b.Revision)); c != 0 {

@@ -1,6 +1,7 @@
 package ontology
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"reflect"
@@ -372,6 +373,47 @@ func TestDeclaredReadyOrderComparesScalarsWithoutRounding(t *testing.T) {
 	}
 	if key("1", "ab").Compare(key("1", "a")) >= 0 || key("1", "é").Compare(key("1", "z")) >= 0 {
 		t.Fatal("descending string order must compare the original UTF-8 strings")
+	}
+}
+
+func TestReadyStorageKeyMatchesTupleComparison(t *testing.T) {
+	distantExponent := strings.Repeat("9", 90)
+	var scalars []sortValue
+	for _, number := range []string{"-1e" + distantExponent, "-1.201", "-1.2", "-1e-" + distantExponent, "-0", "0e20", "1e-" + distantExponent, "1.2", "1.200", "1.201", "9007199254740993", "1e" + distantExponent} {
+		scalars = append(scalars, sortValue{kind: "number", number: decimalOf(number)})
+	}
+	for _, str := range []string{"", "\x00", "\x00\x00", "\x00a", "a", "a\x00", "aa", "é"} {
+		scalars = append(scalars, sortValue{kind: "text", text: str})
+	}
+	scalars = append(scalars,
+		sortValue{kind: "boolean"}, sortValue{kind: "boolean", text: "true"},
+		sortValue{kind: "time", instant: time.Time{}},
+		sortValue{kind: "time", instant: time.Unix(-1, 999999999)},
+		sortValue{kind: "time", instant: time.Unix(0, 0)},
+		sortValue{kind: "time", instant: time.Unix(0, 1)},
+		sortValue{kind: "time", instant: time.Unix(0, 1).In(time.FixedZone("local", -7*3600))},
+		sortValue{kind: "time", instant: time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)},
+		sortValue{kind: "number", missing: true}, sortValue{kind: "text", missing: true},
+	)
+	tuples := []ReadyTuple{nil}
+	for _, scalar := range scalars {
+		for _, descending := range []bool{false, true} {
+			scalar.desc = descending
+			// A following field can reverse a tie but cannot break prefix
+			// ordering inside the previous field's value.
+			tuples = append(tuples, ReadyTuple{scalar}, ReadyTuple{scalar, {kind: "text", text: "a"}}, ReadyTuple{scalar, {kind: "text", text: "z"}})
+		}
+	}
+	keys := make([][]byte, len(tuples))
+	for i := range tuples {
+		keys[i] = tuples[i].StorageKey()
+	}
+	for i, a := range tuples {
+		for j, b := range tuples {
+			if got, want := bytes.Compare(keys[i], keys[j]), a.Compare(b); got != want {
+				t.Fatalf("byte order for %v and %v = %d, tuple order = %d", a, b, got, want)
+			}
+		}
 	}
 }
 

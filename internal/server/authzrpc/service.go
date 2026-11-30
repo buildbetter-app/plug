@@ -270,6 +270,16 @@ func (s *GuardedService) Ready(ctx context.Context, by model.PrincipalRef, req s
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return service.BeadPage{}, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
+	ctx = withScopeAuthority(ctx, req.Scope)
+	if req.Scope != nil && (req.Position == nil || req.Position.ScopeOrderToken != "") {
+		page, _, err := s.indexedScopedReady(ctx, by, req, false)
+		if !errors.Is(err, driver.ErrUnsupported) {
+			return page, err
+		}
+		if req.Position != nil && req.Position.ScopeOrderToken != "" {
+			return service.BeadPage{}, &model.Error{Data: model.ErrorData{Code: "cursor_invalid", Hint: "certified scope ready order is unavailable; restart paging"}}
+		}
+	}
 	if page, err := s.compiledReady(ctx, by, req); !errors.Is(err, driver.ErrUnsupported) {
 		return page, err
 	}
@@ -320,6 +330,7 @@ func (s *GuardedService) collectReady(ctx context.Context, by model.PrincipalRef
 	workflowSnapshot := page.WorkflowSnapshot
 	durableSnapshot := page.AsOf
 	coreMembership := page.ReadyMembership
+	scopeCommitment := page.ScopeCommitment
 	for page.Next != nil {
 		if !compiled && len(items) >= listPostfilterCap {
 			return service.BeadPage{}, postfilterCap()
@@ -333,7 +344,7 @@ func (s *GuardedService) collectReady(ctx context.Context, by model.PrincipalRef
 		// Plain-core Ready offsets intentionally remain live. A guarded
 		// aggregate cannot sign a sequence spliced across durable snapshots or
 		// a same-revision no-write change to the complete core ready order.
-		if page.AsOf.Incarnation != durableSnapshot.Incarnation || page.AsOf.Revision.String() != durableSnapshot.Revision.String() || page.ReadyMembership != coreMembership {
+		if page.AsOf.Incarnation != durableSnapshot.Incarnation || page.AsOf.Revision.String() != durableSnapshot.Revision.String() || page.ReadyMembership != coreMembership || page.ScopeCommitment != scopeCommitment {
 			return service.BeadPage{}, &model.Error{Message: "durable ready source changed while collecting candidates; restart paging", Data: model.ErrorData{Code: "cursor_invalid"}}
 		}
 		if workflowSnapshot != nil && !workflowSnapshot.Equal(page.WorkflowSnapshot) {
@@ -348,7 +359,7 @@ func (s *GuardedService) collectReady(ctx context.Context, by model.PrincipalRef
 	page.Items = items
 	page.Next = nil
 	page.WorkflowSnapshot = workflowSnapshot
-	return s.filterPage(ctx, by, "bead.ready", req.Project, req.Limit, req.Position, page, false)
+	return s.filterPage(ctx, by, "bead.ready", req.Project, req.Limit, req.Position, page, req.Scope)
 }
 
 func (s *GuardedService) compiledReadyFilter(ctx context.Context, by model.PrincipalRef, project string) (service.ReadyAuthorizer, bool, error) {
@@ -415,6 +426,7 @@ func (s *GuardedService) History(ctx context.Context, by model.PrincipalRef, req
 	if err := service.ValidateAsOf(req.AsOf); err != nil {
 		return service.BeadPage{}, err
 	}
+	ctx = withScopeAuthority(ctx, req.Scope)
 	full := req
 	// RPC validates the original selector against the signed cursor scope.
 	// Position is trusted domain state; retain its concrete snapshot before
@@ -447,7 +459,7 @@ func (s *GuardedService) History(ctx context.Context, by model.PrincipalRef, req
 	}
 	page.Items = items
 	page.Next = nil
-	return s.filterPage(ctx, by, "history.query", req.Project, req.Limit, req.Position, page, true)
+	return s.filterPage(ctx, by, "history.query", req.Project, req.Limit, req.Position, page, req.Scope)
 }
 
 func (s *GuardedService) CreateWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CreateRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
@@ -531,6 +543,7 @@ func (s *GuardedService) UnlinkWithOutcome(ctx context.Context, by model.Princip
 	return s.delegate.UnlinkWithOutcome(ctx, by, req, meta)
 }
 func (s *GuardedService) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, req service.ClaimRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
+	ctx = withScopeAuthority(ctx, req.Scope)
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
 		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
 			return s.delegate.ClaimWithOutcome(ctx, by, req, meta)
@@ -569,6 +582,13 @@ func workflowItemRef(ref model.Ref) bool {
 	return ref.IsID() && strings.HasPrefix(ref.ID, workflowplugin.ItemPrefix)
 }
 
+func withScopeAuthority(ctx context.Context, scope *service.ScopeSelector) context.Context {
+	if scope == nil {
+		return ctx
+	}
+	return model.WithScope(ctx, model.ScopeSelector{Type: scope.Type, ID: scope.ID})
+}
+
 // ClaimNextWithOutcome keeps queue candidates visible to an Agent by applying
 // the modify permit to each ready bead. Guarded Ready intentionally uses read
 // authorization and therefore cannot be reused for this write operation.
@@ -576,6 +596,7 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return nil, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
+	ctx = withScopeAuthority(ctx, req.Scope)
 	if _, _, restricted := port.NodeWriteReplay(ctx); restricted {
 		// An ordinary receipt was already observed. The domain Writer must
 		// reauthorize and compare it; no workflow or live queue fallback.
@@ -662,12 +683,19 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 	repeatedConflictThisPass := false
 	conflictRestarts := 0
 	for {
-		page, err := s.claimPage(ctx, by, service.ReadyRequest{Project: req.Project, ViewID: req.ViewID, Filter: req.Filter, Limit: 1000, Position: position, ClaimNextSeed: selectionSeed})
+		agent := ""
+		if req.Scope != nil {
+			agent = meta.Agent
+		}
+		page, err := s.claimPage(ctx, by, service.ReadyRequest{Agent: agent, Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ViewID: req.ViewID, Filter: req.Filter, Limit: 1000, Position: position, ClaimNextSeed: selectionSeed})
 		if err != nil {
 			return nil, err
 		}
+		if req.Scope != nil && page.ScopeCommitment == "" {
+			return nil, &model.Error{Message: "typed claim page has no membership commitment", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
+		}
 		for offset := 0; offset < len(page.Items); {
-			candidate, err := s.nextClaimNextCandidate(ctx, by, page, offset)
+			candidate, err := s.nextClaimNextCandidate(ctx, by, req, page, offset)
 			if err != nil {
 				return nil, err
 			}
@@ -680,7 +708,7 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			if workflowItemRef(ref) {
 				candidateMeta := meta
 				candidateMeta.Method = "bead.claimNext"
-				out, claimErr := s.ClaimWithOutcome(ctx, by, service.ClaimRequest{ID: ref}, candidateMeta)
+				out, claimErr := s.ClaimWithOutcome(ctx, by, service.ClaimRequest{ID: ref, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ScopeCommitment: page.ScopeCommitment}, candidateMeta)
 				if claimErr == nil {
 					return &out, nil
 				}
@@ -691,7 +719,7 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			}
 			candidateMeta := meta
 			candidateMeta.Method = "bead.claimNext"
-			out, claimErr := s.delegate.ClaimWithOutcome(ctx, by, service.ClaimRequest{ID: ref}, candidateMeta)
+			out, claimErr := s.delegate.ClaimWithOutcome(ctx, by, service.ClaimRequest{ID: ref, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ScopeCommitment: page.ScopeCommitment}, candidateMeta)
 			if claimErr == nil {
 				return &out, nil
 			}
@@ -725,7 +753,8 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			if err != nil {
 				return nil, err
 			}
-			out, err := s.commitEmpty(ctx, by, req, meta, s.claimNextReadyProbe(by, req))
+			meta.ScopeCommitment = page.ScopeCommitment
+			out, err := s.commitEmpty(ctx, by, req, meta, s.claimNextReadyProbe(by, req, page.ScopeCommitment))
 			if err != nil {
 				if errors.Is(err, port.ErrClaimNextReady) {
 					if repeatedConflictThisPass {
@@ -761,55 +790,78 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 // nextClaimNextCandidate reuses one authenticated facts binding while walking
 // a ready page. The selected candidate is still reauthorized by Writer after
 // this snapshot is closed, so the batch is a performance optimization only.
-func (s *GuardedService) nextClaimNextCandidate(ctx context.Context, by model.PrincipalRef, page service.BeadPage, start int) (int, error) {
+func (s *GuardedService) nextClaimNextCandidate(ctx context.Context, by model.PrincipalRef, req service.ClaimNextRequest, page service.BeadPage, start int) (int, error) {
+	ctx = withScopeAuthority(ctx, req.Scope)
 	var binding *BoundAuthorization
-	var closeReader func()
-	defer func() {
-		if closeReader != nil {
-			closeReader()
-		}
-	}()
-	refs := make([]model.Ref, 0, len(page.Items)-start)
-	indices := make([]int, 0, len(page.Items)-start)
 	for i := start; i < len(page.Items); i++ {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		ref := model.RefByID(page.Items[i].ID, model.Natural64(0))
-		if workflowItemRef(ref) {
-			if len(refs) == 0 {
-				return i, nil
-			}
-			break
+		item := page.Items[i]
+		if req.Scope == nil && workflowItemRef(model.RefByID(item.ID, "0")) {
+			// Keep the existing unscoped routing. The provider and guarded write
+			// apply their own authorization before publication or replay.
+			return i, nil
 		}
-		refs = append(refs, ref)
-		indices = append(indices, i)
-	}
-	if len(refs) == 0 {
-		return len(page.Items), nil
-	}
-	_, snapshot, closeSnapshot, err := s.current(ctx, &service.AsOf{Revision: page.AsOf.Revision, Incarnation: page.AsOf.Incarnation})
-	if err != nil {
-		return 0, err
-	}
-	closeReader = closeSnapshot
-	binding, err = s.checker.BindAuthorization(ctx, snapshot, by, authz.Modify, authz.Bead, "bead.claimNext")
-	if err != nil {
-		return 0, err
-	}
-	for i, ref := range refs {
-		allowed, err := binding.Check(ctx, []model.Ref{ref})
+		if binding == nil {
+			_, snapshot, closeSnapshot, err := s.current(ctx, &page.AsOf)
+			if err != nil {
+				return 0, err
+			}
+			defer closeSnapshot()
+			binding, err = s.checker.BindAuthorization(ctx, snapshot, by, authz.Modify, authz.Bead, "bead.claimNext")
+			if err != nil {
+				return 0, err
+			}
+		}
+		allowed, err := s.claimMemberAllowed(ctx, binding, req, item)
 		if err != nil {
 			return 0, err
 		}
-		if allowed[0] {
-			return indices[i], nil
+		if allowed {
+			return i, nil
 		}
 	}
-	if next := start + len(refs); next < len(page.Items) && workflowItemRef(model.RefByID(page.Items[next].ID, model.Natural64(0))) {
-		return next, nil
-	}
 	return len(page.Items), nil
+}
+
+// Live and terminal queue selection evaluate the same method and concrete
+// resource. The caller has already selected the item through certified
+// membership on the immutable snapshot that supplies these policy facts.
+func (s *GuardedService) claimMemberAllowed(ctx context.Context, binding *BoundAuthorization, req service.ClaimNextRequest, item service.Bead) (bool, error) {
+	ref := model.RefByID(item.ID, "0")
+	if req.Scope != nil && workflowItemRef(ref) {
+		if s.sourceRuntimeInstalled() {
+			return s.sourceAccessInScope(ctx, binding.request.Request().Caller, binding.slice, ref, item.Project, req.Project, authz.Modify, "bead.claimNext")
+		}
+		if binding.slice.scopes == nil {
+			// Before migration the native provider still uses its legacy project permit.
+			return true, nil
+		}
+		if binding.slice.selected == nil || item.Project == "" {
+			return false, nil
+		}
+		if member, err := binding.slice.providerMember(ctx, ref, item.Project); err != nil || !member {
+			return false, err
+		}
+	}
+	if req.Scope == nil || binding.slice.scopes != nil {
+		allowed, err := binding.Check(ctx, []model.Ref{ref})
+		if err != nil {
+			return false, err
+		}
+		return allowed[0], nil
+	}
+	facts := claimMemberFacts(binding.slice, binding.slice, ref, req.Project)
+	checks := binding.request.Checks([]authz.Resource{{Kind: authz.Bead, Ref: ref}})
+	decisions, err := s.checker.chain.CheckPrepared(ctx, facts, checks)
+	if err != nil {
+		return false, authzError(err)
+	}
+	if len(decisions) != 1 {
+		return false, &model.Error{Message: "authorization returned an invalid decision set", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
+	}
+	return decisions[0].Effect == authz.Allow, nil
 }
 
 func (s *GuardedService) claimPage(ctx context.Context, by model.PrincipalRef, req service.ReadyRequest) (service.BeadPage, error) {
@@ -823,12 +875,13 @@ func (s *GuardedService) claimPage(ctx context.Context, by model.PrincipalRef, r
 // walk, but reads through the transaction that already owns the head. An
 // unauthorized ready bead therefore does not keep an otherwise empty queue
 // from publishing its terminal null receipt.
-func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.ClaimNextRequest) port.ClaimNextReadyProbe {
+func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.ClaimNextRequest, commitment string) port.ClaimNextReadyProbe {
 	return func(ctx context.Context, reader driver.Reader) (bool, error) {
+		ctx = withScopeAuthority(ctx, req.Scope)
 		if s.readyCandidates == nil {
 			return false, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 		}
-		items, err := s.readyCandidates(ctx, by, service.ReadyRequest{Project: req.Project, ViewID: req.ViewID, Filter: req.Filter}, reader)
+		items, err := s.readyCandidates(ctx, by, service.ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ScopeCommitment: commitment, ViewID: req.ViewID, Filter: req.Filter}, reader)
 		if err != nil {
 			return false, err
 		}
@@ -840,12 +893,11 @@ func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.
 			return false, decisionErr
 		}
 		for _, bead := range items {
-			ref := model.RefByID(bead.ID, model.Natural64(0))
-			allowed, err := binding.Check(ctx, []model.Ref{ref})
+			allowed, err := s.claimMemberAllowed(ctx, binding, req, bead)
 			if err != nil {
 				return false, err
 			}
-			if allowed[0] {
+			if allowed {
 				return true, nil
 			}
 		}
@@ -954,7 +1006,13 @@ func (s *GuardedService) current(ctx context.Context, asOf *service.AsOf) (drive
 	return reader, reader, func() { _ = reader.Close() }, nil
 }
 
-func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, method, project string, limit int, position *service.PagePosition, page service.BeadPage, pinned bool) (service.BeadPage, error) {
+func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, method, project string, limit int, position *service.PagePosition, page service.BeadPage, scope *service.ScopeSelector) (service.BeadPage, error) {
+	if scope != nil && page.ScopeCommitment == "" {
+		return service.BeadPage{}, &model.Error{Message: "typed page is missing its membership commitment", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
+	}
+	if position != nil && position.ScopeCommitment != page.ScopeCommitment {
+		return service.BeadPage{}, &model.Error{Data: model.ErrorData{Code: "cursor_invalid", Hint: "typed scope membership changed; restart paging"}}
+	}
 	if method == "bead.ready" && (!page.WorkflowSnapshot.Valid() || (position != nil && (position.Workflow || !position.WorkflowSnapshot.Equal(page.WorkflowSnapshot)))) {
 		return service.BeadPage{}, &model.Error{Message: "workflow ready snapshot changed since cursor issuance; restart paging", Data: model.ErrorData{Code: "cursor_invalid"}}
 	}
@@ -999,15 +1057,14 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 	workflowChecked, workflowAllowed := false, false
 	for _, bead := range page.Items {
 		if bead.Kind == "workflow.item" {
-			if method != "bead.ready" || bead.Project != project {
+			if method != "bead.ready" || scope == nil && bead.Project != project {
 				continue
 			}
 			allowed := false
-			if s.sourceRuntimeInstalled() {
-				// Imported items use their verified per-item source binding and the
-				// original Bead method policy, as on the source Get path. Native
-				// workflow project authority cannot authorize this separate plane.
-				allowed, err = s.sourceRead(ctx, caller, authorization, model.RefByID(bead.ID, model.Natural64(0)), project, method)
+			if scope != nil || s.sourceRuntimeInstalled() {
+				// Scoped reads prove the physical endpoint and its current membership;
+				// imported items also require a per-item grant, not a native project permit.
+				allowed, err = s.workflowMemberRead(ctx, caller, authorization, model.RefByID(bead.ID, model.Natural64(0)), bead.Project, project, method)
 			} else {
 				if !workflowChecked {
 					workflowAllowed, err = s.checker.workflowRead(ctx, caller, authorization, method, project)
@@ -1074,7 +1131,7 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 		if position.Offset < 0 || position.Offset > len(filtered) || position.AsOf.Incarnation != page.AsOf.Incarnation {
 			return service.BeadPage{}, &model.Error{Message: "page position does not match authorized snapshot", Data: model.ErrorData{Code: "cursor_invalid"}}
 		}
-		if pinned && position.AsOf.Revision.String() != page.AsOf.Revision.String() {
+		if method == "history.query" && position.AsOf.Revision.String() != page.AsOf.Revision.String() {
 			return service.BeadPage{}, &model.Error{Message: "history page does not match requested asOf", Data: model.ErrorData{Code: "cursor_invalid"}}
 		}
 		offset = position.Offset
@@ -1083,7 +1140,7 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 	if end > len(filtered) {
 		end = len(filtered)
 	}
-	out := service.BeadPage{Items: append([]service.Bead(nil), filtered[offset:end]...), AsOf: page.AsOf}
+	out := service.BeadPage{Items: append([]service.Bead(nil), filtered[offset:end]...), AsOf: page.AsOf, ScopeCommitment: page.ScopeCommitment}
 	if method == "bead.ready" {
 		out.WorkflowSnapshot = page.WorkflowSnapshot
 		out.ReadyMembership = membership
@@ -1093,32 +1150,15 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 		return service.BeadPage{}, err
 	}
 	defer closeContent()
-	refs := make([]model.Ref, 0, len(out.Items))
-	for _, bead := range out.Items {
-		if bead.Kind != "workflow.item" {
-			refs = append(refs, model.RefByID(bead.ID, model.Natural64(0)))
-		}
-	}
-	parents := map[string]ParentDisclosure{}
-	if len(refs) != 0 {
-		parents, err = s.checker.parentProjections(ctx, caller, authorization, content, refs)
-		if err != nil {
-			return service.BeadPage{}, err
-		}
-	}
-	for i := range out.Items {
-		if out.Items[i].Kind != "workflow.item" {
-			projectBeadParent(&out.Items[i], parents[out.Items[i].ID])
-		}
-		if err := s.projectRelations(ctx, caller, authorization, &out.Items[i]); err != nil {
-			return service.BeadPage{}, err
-		}
+	if err := s.projectPageItems(ctx, caller, authorization, content, out.Items); err != nil {
+		return service.BeadPage{}, err
 	}
 	if end < len(filtered) {
 		out.Next = &service.PagePosition{
 			Offset: end, AsOf: page.AsOf,
 			AuthorizationRevision: authorization.authorizationRevision,
 			AuthorizationBound:    authorization.authorizationBound,
+			ScopeCommitment:       page.ScopeCommitment,
 		}
 		if method == "bead.ready" {
 			out.Next.WorkflowSnapshot = page.WorkflowSnapshot
@@ -1133,6 +1173,30 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 		return service.BeadPage{}, err
 	}
 	return out, nil
+}
+
+// projectPageItems uses the ordinary point policy for parent and relation
+// disclosure, independent of how the page's member set was selected.
+func (s *GuardedService) projectPageItems(ctx context.Context, caller authz.Caller, authority *slice, content driver.Reader, items []service.Bead) error {
+	refs := make([]model.Ref, 0, len(items))
+	for _, bead := range items {
+		if bead.Kind != "workflow.item" {
+			refs = append(refs, model.RefByID(bead.ID, model.Natural64(0)))
+		}
+	}
+	parents, err := s.checker.parentProjections(ctx, caller, authority, content, refs)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if items[i].Kind != "workflow.item" {
+			projectBeadParent(&items[i], parents[items[i].ID])
+		}
+		if err := s.projectRelations(ctx, caller, authority, &items[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readyMembershipDigest is the signed binding for a guarded aggregate page.

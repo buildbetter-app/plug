@@ -47,6 +47,9 @@ type Config struct {
 	// CursorKey is an optional >=32-byte signing secret. Supplying a stable key
 	// preserves cursors across server restarts; nil generates a per-server key.
 	CursorKey []byte
+	// ScopeProject resolves the authenticated migration's routing context for
+	// an admitted typed scope. Only the marked lease may invoke it.
+	ScopeProject func(context.Context, string) (string, error)
 }
 
 type Server struct {
@@ -181,6 +184,21 @@ func newServer(ctx context.Context, registry *Registry, config Config, bindForLe
 	return selected, nil
 }
 
+// BootstrapOpenRPC generates the client artifact for the supplied contract
+// using the four handlers bound by a bare server. Runtime discovery selects
+// the contract authenticated for its own ledger.
+func BootstrapOpenRPC(catalog *wire.Catalog) ([]byte, error) {
+	if catalog == nil {
+		return nil, fmt.Errorf("nil bootstrap catalog")
+	}
+	registry := &Registry{catalog: catalog, bindings: map[string]binding{}}
+	s, err := New(registry, Config{Incarnation: "openrpc-generator"})
+	if err != nil {
+		return nil, err
+	}
+	return s.OpenRPC(context.Background(), model.PrincipalRef{Kind: "anonymous", ID: "anonymous"})
+}
+
 func (s *Server) registerDiscovery() error {
 	for name, handler := range map[string]Handler{"server.hello": s.hello, "rpc.methods": s.methods, "rpc.describe": s.describe, "rpc.discover": s.discover} {
 		if err := s.registry.Register(name, handler); err != nil {
@@ -282,6 +300,17 @@ func removedScopeSelector(method string, params map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// routedScopeMethod identifies methods that need a storage routing key in
+// addition to the public scope selector. The replacement-scope handlers use
+// the selector directly and must not depend on this migration mapping.
+func routedScopeMethod(method string) bool {
+	switch method {
+	case "bead.ready", "bead.claim", "bead.claimNext", "bead.blocked", "bead.cycles", "history.query", "gate.list", "agent.brief", "admin.compact":
+		return true
+	}
+	return false
 }
 
 func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
@@ -386,6 +415,20 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return nil
 	}
+	rawParams, _ := object["params"].(map[string]any)
+	rawMeta, _ := rawParams["_meta"].(map[string]any)
+	routedScope := marked && routedScopeMethod(method)
+	if _, scoped := rawMeta["scope"]; scoped && marked && !typedScope {
+		if !routedScope {
+			return respond("invalid_params", "this method does not accept typed scope selectors", nil)
+		}
+		if _, supplied := rawMeta["project"]; supplied {
+			return respond("invalid_params", "use _meta.scope without _meta.project", nil)
+		}
+		if _, supplied := rawParams["project"]; supplied {
+			return respond("invalid_params", "use _meta.scope without a method-level project", nil)
+		}
+	}
 	if validated != s.registry.catalog {
 		if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
 			return respond("invalid_params", err.Error(), nil)
@@ -401,7 +444,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			scope := *s.config.DefaultScope
 			meta.Scope = &scope
 		}
-	} else if meta.Project == "" {
+	} else if meta.Project == "" && meta.Scope == nil {
 		meta.Project = s.config.DefaultProject
 	}
 	by, authenticated := principal(ctx)
@@ -417,7 +460,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if _, err = json.Marshal(by); err != nil {
 		return respond("unauthenticated", "invalid authenticated principal", nil)
 	}
-	if typedScope && meta.Scope != nil {
+	if (typedScope || routedScope) && meta.Scope != nil {
 		if err := meta.Scope.Validate(); err != nil {
 			return respond("invalid_params", err.Error(), nil)
 		}
@@ -427,6 +470,21 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		var cancel context.CancelFunc
 		ctx, cancel = withRequestDeadline(ctx, meta)
 		defer cancel()
+	}
+	if routedScope && meta.Scope != nil {
+		if ctx.Err() != nil {
+			return respond("busy", "request deadline or cancellation reached", nil)
+		}
+		if s.config.ScopeProject == nil {
+			return respond("unsupported", "the migrated scope routing context is unavailable", nil)
+		}
+		meta.Project, err = s.config.ScopeProject(ctx, meta.Scope.ID)
+		if err != nil {
+			if !idPresent {
+				return nil
+			}
+			return s.errorResponse(id, s.registry.catalog.MapError(err))
+		}
 	}
 	var privateAddress bool
 	if marked {

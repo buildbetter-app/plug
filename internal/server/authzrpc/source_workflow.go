@@ -11,6 +11,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -37,7 +38,7 @@ func (s *sourceWriteSlice) ProjectForBead(ctx context.Context, ref model.Ref) (a
 }
 
 func (s *slice) providerPartition(ctx context.Context, ref model.Ref) (string, bool, error) {
-	if authz.CanonicalRef(ref) != nil || !workflowItemRef(ref) {
+	if s.scopes == nil || authz.CanonicalRef(ref) != nil || !workflowItemRef(ref) {
 		return "", false, nil
 	}
 	partition, found, err := s.scopes.policy.ProviderPartition(ctx, ref.ID)
@@ -87,7 +88,7 @@ func checkProviderImages(change port.Change, method, partition string) error {
 	return nil
 }
 
-func sourceAuthorizationSlice(ctx context.Context, base *slice, stage port.AuthorizationStage, proposal port.ProposedChange) (authz.Slice, error) {
+func sourceAuthorizationSlice(ctx context.Context, base *slice, stage port.AuthorizationStage, proposal port.ProposedChange, nativeClaim bool) (authz.Slice, error) {
 	projects := map[string]authz.ProjectBinding{}
 	for _, change := range proposal.Changes {
 		if change.Resource.Kind != "workflow_item" {
@@ -96,12 +97,17 @@ func sourceAuthorizationSlice(ctx context.Context, base *slice, stage port.Autho
 		if !workflowItemRef(change.Resource.Ref) || authz.CanonicalRef(change.Resource.Ref) != nil {
 			return nil, forbidden("unsupported writer resource")
 		}
+		physical := service.SourceClaimPartition(ctx, change.Resource.Ref, proposal.Meta.Project)
 		if base.scopes != nil {
 			partition, found, err := base.providerPartition(ctx, change.Resource.Ref)
 			if err != nil {
 				return nil, hierarchyUnavailable()
 			}
-			if !found || proposal.Meta.Project != "" && proposal.Meta.Project != partition {
+			// Imported claims carry an exact physical route. The native scoped
+			// claim adapter instead supplies the actual provider changes from
+			// its detached, checkpoint-fenced snapshot. In that path Project is
+			// the queue route, not the partition; check the images below.
+			if !found || physical != "" && physical != partition && !(nativeClaim && base.selected != nil) {
 				return nil, forbidden("source workflow partition is unavailable")
 			}
 			_, member, err := base.targetBinding(ctx, authz.Resource{Kind: authz.Bead, Ref: change.Resource.Ref})
@@ -131,7 +137,7 @@ func sourceAuthorizationSlice(ctx context.Context, base *slice, stage port.Autho
 					ID      string `json:"id"`
 					Project string `json:"project"`
 				}
-				if json.Unmarshal(raw, &image) != nil || image.ID != change.Resource.Ref.ID || image.Project != proposal.Meta.Project {
+				if json.Unmarshal(raw, &image) != nil || image.ID != change.Resource.Ref.ID || image.Project != physical {
 					return nil, forbidden("source workflow project assignment changed")
 				}
 			}
@@ -162,6 +168,33 @@ func (s *GuardedService) InstallSourceWorkflow(ctx context.Context, provider *wo
 }
 
 func (s *GuardedService) sourceRead(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, project, method string) (bool, error) {
+	return s.sourceReadInScope(ctx, caller, authority, ref, project, project, method)
+}
+
+// workflowMemberRead verifies the provider route and checks disclosure in the
+// report's selected scope. Native items retain the report's project permit.
+func (s *GuardedService) workflowMemberRead(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, partition, selectedProject, method string) (bool, error) {
+	if s.sourceRuntimeInstalled() {
+		return s.sourceReadInScope(ctx, caller, authority, ref, partition, selectedProject, method)
+	}
+	if authority.scopes != nil && authority.selected != nil {
+		if partition == "" {
+			return false, nil
+		}
+		if member, err := authority.providerMember(ctx, ref, partition); err != nil || !member {
+			return false, err
+		}
+	}
+	return s.checker.workflowRead(ctx, caller, authority, method, selectedProject)
+}
+
+func (s *GuardedService) sourceReadInScope(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, partition, scopeProject, method string) (bool, error) {
+	return s.sourceAccessInScope(ctx, caller, authority, ref, partition, scopeProject, authz.Read, method)
+}
+
+// A provider item can retain its imported partition after membership moves.
+// Verify that physical route and evaluate the per-item grant in the selected scope.
+func (s *GuardedService) sourceAccessInScope(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, partition, scopeProject string, action authz.Action, method string) (bool, error) {
 	host, ok := s.delegate.(interface {
 		SourceWorkflowProject(model.Ref) (string, bool)
 	})
@@ -169,10 +202,10 @@ func (s *GuardedService) sourceRead(ctx context.Context, caller authz.Caller, au
 		return false, nil
 	}
 	bound, found := host.SourceWorkflowProject(ref)
-	if !found || bound != project {
+	if !found || partition == "" || bound != partition {
 		return false, nil
 	}
-	return s.sourceReadBound(ctx, caller, authority, ref, bound, method)
+	return s.checker.sourceAccessBound(ctx, caller, authority, ref, partition, scopeProject, action, method)
 }
 
 // sourceReadAddress authorizes a source-facing alias against its immutable
@@ -195,31 +228,35 @@ func (s *GuardedService) sourceReadAddress(ctx context.Context, caller authz.Cal
 	if !found || bound != project {
 		return false, nil
 	}
-	return s.sourceReadBound(ctx, caller, authority, ref, bound, method)
+	return s.checker.sourceAccessBound(ctx, caller, authority, ref, bound, bound, authz.Read, method)
 }
 
-func (s *GuardedService) sourceReadBound(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, bound, method string) (bool, error) {
+// Reports supply the expected physical partition. A scoped point call already
+// verified its exact provider route in the core and supplies no expectation.
+func (s *slice) providerMember(ctx context.Context, ref model.Ref, partition string) (bool, error) {
+	physical, found, err := s.providerPartition(ctx, ref)
+	if err != nil {
+		return false, hierarchyUnavailable()
+	}
+	if !found || physical == "" || partition != "" && physical != partition {
+		return false, nil
+	}
+	_, member, err := s.targetBinding(ctx, authz.Resource{Kind: authz.Bead, Ref: ref})
+	return member, err
+}
+
+func (c *Checker) sourceAccessBound(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, partition, project string, action authz.Action, method string) (bool, error) {
 	var facts authz.Slice = authority
 	if authority.scopes == nil {
-		registry, found := authority.projectByName(bound)
+		registry, found := authority.projectByName(project)
 		if !found {
 			return false, nil
 		}
-		facts = &sourceWriteSlice{Slice: authority, projects: map[string]authz.ProjectBinding{ref.ID: {Name: bound, Ref: registry, Found: true}}}
-	} else {
-		partition, found, err := authority.providerPartition(ctx, ref)
-		if err != nil {
-			return false, hierarchyUnavailable()
-		}
-		if !found || partition != bound {
-			return false, nil
-		}
-		_, member, err := authority.targetBinding(ctx, authz.Resource{Kind: authz.Bead, Ref: ref})
-		if err != nil || !member {
-			return false, err
-		}
+		facts = &sourceWriteSlice{Slice: authority, projects: map[string]authz.ProjectBinding{ref.ID: {Name: project, Ref: registry, Found: true}}}
+	} else if member, err := authority.providerMember(ctx, ref, partition); err != nil || !member {
+		return false, err
 	}
-	decisions, err := s.checker.chain.Check(ctx, facts, []authz.CheckRequest{{Caller: caller, Action: authz.Read, Resource: authz.Resource{Kind: authz.Bead, Ref: ref}, Method: method}})
+	decisions, err := c.chain.Check(ctx, facts, []authz.CheckRequest{{Caller: caller, Action: action, Resource: authz.Resource{Kind: authz.Bead, Ref: ref}, Method: method}})
 	if err != nil {
 		return false, authzError(err)
 	}

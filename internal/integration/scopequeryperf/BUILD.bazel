@@ -1,27 +1,57 @@
 load("@rules_go//go:def.bzl", "go_test")
 
+_GRAPH_TEST_SRCS = [
+    "blocked_cycle_route_test.go",
+    "blocked_parent_test.go",
+    "fixture_test.go",
+    "generation_fence_test.go",
+]
+
+_GRAPH_TEST_DEPS = [
+    "//internal/core/authz",
+    "//internal/core/model",
+    "//internal/core/ontology",
+    "//internal/core/ontologyops",
+    "//internal/core/pipeline",
+    "//internal/core/port",
+    "//internal/core/recordimage",
+    "//internal/core/scopemigration",
+    "//internal/core/service",
+    "//internal/integration/scoperehearsal",
+    "//internal/plugins/authnapikey",
+    "//internal/plugins/authzfixed",
+    "//internal/server/authzrpc",
+    "//internal/server/pluginhost",
+    "//internal/server/transport/httpjson",
+    "//internal/storage/conformance",
+    "//internal/storage/driver",
+    "//internal/storage/memory",
+    "//internal/storage/postgres",
+    "//internal/storage/sqlite",
+    "//internal/testclock",
+    "//plugins/workflow",
+]
+
+go_test(
+    name = "scoped_graph_test",
+    size = "medium",
+    srcs = _GRAPH_TEST_SRCS,
+    # The full target also runs the PostgreSQL subtests using Docker.
+    args = ["-test.skip=/^postgres$$"],
+    deps = _GRAPH_TEST_DEPS,
+)
+
 go_test(
     name = "scopequeryperf_test",
-    srcs = ["fixture_test.go", "scope_query_test.go"],
+    srcs = _GRAPH_TEST_SRCS + [
+        "plan_test.go",
+        "scope_query_test.go",
+    ],
     size = "enormous",
     tags = ["manual"],
     timeout = "eternal",
     args = ["-test.timeout=120m"],
-    deps = [
-        "//internal/core/model",
-        "//internal/core/ontology",
-        "//internal/core/pipeline",
-        "//internal/core/recordimage",
-        "//internal/core/ontologyops",
-        "//internal/core/scopecoverage",
-        "//internal/core/service",
-        "//internal/storage/conformance",
-        "//internal/storage/driver",
-        "//internal/storage/postgres",
-        "//internal/storage/sqlite",
-        "//internal/testclock",
-        "//plugins/workflow",
-    ],
+    deps = _GRAPH_TEST_DEPS + ["//internal/core/scopecoverage"],
 )
 
 filegroup(

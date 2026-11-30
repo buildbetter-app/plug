@@ -13,6 +13,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 const maxCursorBytes = 16384
@@ -36,6 +37,8 @@ type cursorPayload struct {
 	Workflow              bool                          `json:"workflow,omitempty"`
 	WorkflowSnapshot      *service.WorkflowPageSnapshot `json:"workflowSnapshot,omitempty"`
 	ReadyMembership       string                        `json:"readyMembership,omitempty"`
+	ScopeCommitment       string                        `json:"scopeCommitment,omitempty"`
+	ScopeOrderToken       string                        `json:"scopeOrderToken,omitempty"`
 }
 
 func newPageCodec(config Config) (*pageCodec, error) {
@@ -94,12 +97,13 @@ func (c *pageCodec) binding(call Call, p serviceParams) (string, string, error) 
 		at = &copy
 	}
 	scope, err := hashJSON(struct {
-		Project string        `json:"project"`
-		ViewID  string        `json:"viewId,omitempty"`
-		Filter  *filter       `json:"filter"`
-		Query   string        `json:"query,omitempty"`
-		AsOf    *asOfSelector `json:"asOf,omitempty"`
-	}{call.Meta.Project, p.ViewID, queryFilter, p.Query, at})
+		Project string              `json:"project"`
+		Typed   *wire.ScopeSelector `json:"scope,omitempty"`
+		ViewID  string              `json:"viewId,omitempty"`
+		Filter  *filter             `json:"filter"`
+		Query   string              `json:"query,omitempty"`
+		AsOf    *asOfSelector       `json:"asOf,omitempty"`
+	}{call.Meta.Project, call.Meta.Scope, p.ViewID, queryFilter, p.Query, at})
 	return principal, scope, err
 }
 
@@ -125,6 +129,29 @@ func validReadyMembership(value string) bool {
 	}
 	_, err := hex.DecodeString(value)
 	return err == nil
+}
+
+func validScopeCommitment(value string) bool {
+	if value == "" {
+		return true
+	}
+	if !strings.HasPrefix(value, "scope:v1:") {
+		return false
+	}
+	value = strings.TrimPrefix(value, "scope:v1:")
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func validScopeOrder(call Call, commitment, token string) bool {
+	if token == "" {
+		return true
+	}
+	_, err := driver.ParseScopeReadyPosition(token)
+	return call.Method == "bead.ready" && call.Meta.Scope != nil && commitment != "" && err == nil
 }
 
 func (c *pageCodec) decode(call Call, p serviceParams) (*service.PagePosition, error) {
@@ -181,7 +208,7 @@ func (c *pageCodec) decode(call Call, p serviceParams) (*service.PagePosition, e
 		(call.Method != "bead.ready" && call.Method != "bead.blocked" && (payload.Workflow || payload.WorkflowSnapshot != nil)) {
 		return nil, cursorInvalid()
 	}
-	if !validReadyMembership(payload.ReadyMembership) || (call.Method != "bead.ready" && call.Method != "bead.blocked" && payload.ReadyMembership != "") {
+	if !validReadyMembership(payload.ReadyMembership) || !validScopeCommitment(payload.ScopeCommitment) || !validScopeOrder(call, payload.ScopeCommitment, payload.ScopeOrderToken) || (call.Method != "bead.ready" && call.Method != "bead.blocked" && payload.ReadyMembership != "") {
 		return nil, cursorInvalid()
 	}
 	if payload.Incarnation != c.incarnation {
@@ -196,6 +223,8 @@ func (c *pageCodec) decode(call Call, p serviceParams) (*service.PagePosition, e
 		Workflow:              payload.Workflow,
 		WorkflowSnapshot:      payload.WorkflowSnapshot,
 		ReadyMembership:       payload.ReadyMembership,
+		ScopeCommitment:       payload.ScopeCommitment,
+		ScopeOrderToken:       payload.ScopeOrderToken,
 	}, nil
 }
 
@@ -224,7 +253,7 @@ func (c *pageCodec) encode(call Call, p serviceParams, position service.PagePosi
 		(call.Method != "bead.ready" && call.Method != "bead.blocked" && (position.Workflow || position.WorkflowSnapshot != nil)) {
 		return "", fmt.Errorf("service returned invalid workflow cursor state")
 	}
-	if !validReadyMembership(position.ReadyMembership) || (call.Method != "bead.ready" && call.Method != "bead.blocked" && position.ReadyMembership != "") {
+	if !validReadyMembership(position.ReadyMembership) || !validScopeCommitment(position.ScopeCommitment) || !validScopeOrder(call, position.ScopeCommitment, position.ScopeOrderToken) || (call.Method != "bead.ready" && call.Method != "bead.blocked" && position.ReadyMembership != "") {
 		return "", fmt.Errorf("service returned invalid ready membership binding")
 	}
 	principal, scope, err := c.binding(call, p)
@@ -240,6 +269,8 @@ func (c *pageCodec) encode(call Call, p serviceParams, position service.PagePosi
 		Workflow:              position.Workflow,
 		WorkflowSnapshot:      position.WorkflowSnapshot,
 		ReadyMembership:       position.ReadyMembership,
+		ScopeCommitment:       position.ScopeCommitment,
+		ScopeOrderToken:       position.ScopeOrderToken,
 	}
 	if strings.HasPrefix(position.ReadyMembership, "v2:") {
 		payload.Version = 2
@@ -283,6 +314,9 @@ func (c *pageCodec) page(call Call, p serviceParams, previous *service.PagePosit
 	}
 	if position.ReadyMembership != value.ReadyMembership {
 		return nil, fmt.Errorf("service next position does not match ready membership")
+	}
+	if position.ScopeCommitment != value.ScopeCommitment {
+		return nil, fmt.Errorf("service next position does not match typed scope membership")
 	}
 	if position.AsOf.Incarnation == "" {
 		position.AsOf.Incarnation = c.incarnation

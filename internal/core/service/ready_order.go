@@ -186,7 +186,18 @@ func liveReadyOrderKey(createdAt, at time.Time, priority int, revision model.Rev
 // or outdated projections are repaired in the answer from real creation time;
 // this read never publishes a derived changeset or invents a creation instant.
 func readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]storedBead, now time.Time, effective ontology.Effective) (map[string]readyOrderKey, error) {
+	stored, err := loadReadySortKeys(ctx, r, effective)
+	if err != nil {
+		return nil, err
+	}
+	return readyOrderKeysFromStored(graph, now, effective, stored)
+}
+
+func loadReadySortKeys(ctx context.Context, r driver.Reader, effective ontology.Effective) (map[string]pipeline.ReadySortKey, error) {
 	stored := map[string]pipeline.ReadySortKey{}
+	if !effective.LegacyContract() {
+		return stored, nil
+	}
 	rows, err := r.DerivedRows(ctx, driver.DerivedSortKey, readyOrderPrefix)
 	if err != nil {
 		return nil, mapped(err)
@@ -201,6 +212,10 @@ func readyOrderKeys(ctx context.Context, r driver.Reader, graph map[string]store
 		}
 		stored[id] = key
 	}
+	return stored, nil
+}
+
+func readyOrderKeysFromStored(graph map[string]storedBead, now time.Time, effective ontology.Effective, stored map[string]pipeline.ReadySortKey) (map[string]readyOrderKey, error) {
 	keys := make(map[string]readyOrderKey, len(graph))
 	for id, row := range graph {
 		createdAt, known := row.doc.CreationTime()

@@ -159,6 +159,13 @@ func EdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) 
 	one := query
 	one.Limit = 1
 	check(pinned, one, "item/team", true)
+	continued := query
+	continued.SourceAfter = &source
+	check(pinned, continued, "native/team,workflow:item/fixture/operations", false)
+	continued.Target = &target
+	check(pinned, continued, "native/team", false)
+	continued.Source = &source
+	check(pinned, continued, "", false)
 	disabled := query
 	disabled.Project = "disabled"
 	refuse(pinned, disabled)

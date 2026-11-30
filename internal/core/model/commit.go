@@ -86,6 +86,10 @@ type WriteMeta struct {
 	// only by the claimNext domain seam and participates in the request hash so
 	// a reused key cannot silently change view or filter parameters.
 	ClaimNextIdentity string
+	// ScopeCommitment binds a direct claim or compaction to its selector, or
+	// a claimNext candidate to its membership image. ClaimNext receipts bind the selector separately
+	// so a replay can recheck membership on the current snapshot.
+	ScopeCommitment string
 	// CompactionAfterID is admin.compact's exclusive selection cursor. It
 	// participates in the request hash only, so a reused key cannot silently
 	// change the cursor, and it is never stored in the compacted record.

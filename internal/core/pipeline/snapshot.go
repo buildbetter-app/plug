@@ -43,6 +43,7 @@ func TrackedCreationRevision(reader port.SnapshotReader) (model.Revision, bool, 
 }
 
 func (r *snapshotReader) Snapshot() driver.View { return r.reader.Snapshot() }
+
 func (r *snapshotReader) child() *snapshotReader {
 	return &snapshotReader{reader: r.reader, reads: r.reads, bounded: true}
 }
@@ -180,7 +181,7 @@ func sortedKeys(keys map[string]driver.LockKey) []driver.LockKey {
 	return result
 }
 
-func (r *snapshotReader) locks(writes map[string]*pending, sentinels []driver.Sentinel, extra ...driver.LockKey) (driver.LockSet, error) {
+func (r *snapshotReader) locks(writes map[string]*pending, sentinels []driver.Sentinel, guards, updates []driver.LockKey) (driver.LockSet, error) {
 	r.reads.mu.Lock()
 	defer r.reads.mu.Unlock()
 	byKey := map[string]driver.LockRequest{}
@@ -205,6 +206,13 @@ func (r *snapshotReader) locks(writes map[string]*pending, sentinels []driver.Se
 		}
 		byKey[encoded] = driver.LockRequest{Key: state.Key, Mode: driver.LockShare}
 	}
+	// Membership proofs only read these keys. A real mutation below
+	// promotes a shared guard to an update lock on the same key.
+	for _, key := range guards {
+		if err := add(key, driver.LockShare); err != nil {
+			return nil, err
+		}
+	}
 	for _, p := range writes {
 		ref := p.ref
 		if err := add(driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, driver.LockUpdate); err != nil {
@@ -216,7 +224,7 @@ func (r *snapshotReader) locks(writes map[string]*pending, sentinels []driver.Se
 			return nil, err
 		}
 	}
-	for _, key := range extra {
+	for _, key := range updates {
 		if err := add(key, driver.LockUpdate); err != nil {
 			return nil, err
 		}

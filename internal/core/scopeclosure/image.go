@@ -3,6 +3,7 @@
 package scopeclosure
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -134,6 +135,59 @@ func ReadStored(raw []byte, binding Binding, ontologyDigest, trustedDigest strin
 	return image, nil
 }
 
+// ReadStoredBounded authenticates the image and decodes only the selected
+// ancestor's members. The work budget also counts rows passed while seeking
+// the group, which is sorted by relation, ancestor and member.
+func ReadStoredBounded(raw []byte, binding Binding, ontologyDigest, trustedDigest, relation, ancestor string, limits Limits) (Image, error) {
+	if limits.MaxRows < 1 || limits.MaxWork < 1 || limits.MaxDepth < 1 {
+		return Image{}, ErrBudget
+	}
+	image, err := ReadStored(raw, binding, ontologyDigest, trustedDigest, false)
+	if err != nil {
+		return Image{}, err
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return Image{}, ErrCoverage
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return Image{}, ErrCoverage
+		}
+		if key != "rows" {
+			var skip json.RawMessage
+			if err := d.Decode(&skip); err != nil {
+				return Image{}, ErrCoverage
+			}
+			continue
+		}
+		if token, err := d.Token(); err != nil || token != json.Delim('[') {
+			return Image{}, ErrCoverage
+		}
+		for work := 0; d.More(); work++ {
+			if work == limits.MaxWork {
+				return Image{}, ErrBudget
+			}
+			var row Row
+			if err := d.Decode(&row); err != nil {
+				return Image{}, ErrCoverage
+			}
+			if row.Relation > relation || row.Relation == relation && row.Ancestor > ancestor {
+				break
+			}
+			if row.Relation == relation && row.Ancestor == ancestor {
+				if len(image.Rows) == limits.MaxRows || row.Depth > limits.MaxDepth {
+					return Image{}, ErrBudget
+				}
+				image.Rows = append(image.Rows, row)
+			}
+		}
+		return image, nil
+	}
+	return Image{}, ErrCoverage
+}
+
 // Verify requires the expected commitment from the trusted transaction or its
 // authenticated historical record, separately from the image being verified.
 // No range is inferred from a current image or an unchanged ontology digest.
@@ -177,4 +231,10 @@ func (b *budget) emit() error {
 	}
 	b.rows++
 	return nil
+}
+
+// PublicationLimits bound a complete ledger image across every target and
+// overlay. An individual scope query applies its own smaller budget.
+func PublicationLimits() Limits {
+	return Limits{MaxDepth: 64, MaxRows: 500000, MaxWork: 5000000}
 }

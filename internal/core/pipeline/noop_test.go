@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -112,6 +113,92 @@ func TestNoopStillRequiresAdmission(t *testing.T) {
 	if err != nil || len(log) != 1 {
 		t.Fatalf("no-op admission mutated log=%+v err=%v", log, err)
 	}
+}
+
+func TestClaimScopeGuardLockModes(t *testing.T) {
+	target := model.RefByID("scope", model.Natural64(0))
+	record := driver.LockKey{Kind: driver.LockRecord, Ref: &target}
+	graph := driver.GraphBlockingSentinelLock
+	guards := []driver.LockKey{graph, record}
+	snapshot := &snapshotReader{reads: &readSet{}}
+	for _, tc := range []struct {
+		name      string
+		writes    map[string]*pending
+		sentinels []driver.Sentinel
+		mode      driver.LockMode
+	}{
+		{name: "receipt only", mode: driver.LockShare},
+		{name: "scope node mutation", writes: map[string]*pending{target.ID: {ref: target}}, sentinels: []driver.Sentinel{graph.Sentinel}, mode: driver.LockUpdate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			locks, err := snapshot.locks(tc.writes, tc.sentinels, guards, nil)
+			want := driver.LockSet{{Key: record, Mode: tc.mode}, {Key: graph, Mode: tc.mode}}
+			if err != nil || !reflect.DeepEqual(locks, want) {
+				t.Fatalf("scope lock set = %+v, %v; want %+v", locks, err, want)
+			}
+		})
+	}
+}
+
+func TestScopedClaimNextEmptyReplayRechecksRetainedCommitment(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	m := meta(31)
+	m.Method = "bead.claimNext"
+	m.ScopeCommitment = "scope:v1:" + strings.Repeat("b", 64)
+	var replayChecks atomic.Int32
+	var retained string
+	scope := ClaimScope{
+		Commitment: m.ScopeCommitment,
+		Locks:      []driver.LockKey{driver.GraphBlockingSentinelLock},
+		RecheckEmptyReplay: func(_ context.Context, _ driver.Reader, got string) error {
+			replayChecks.Add(1)
+			if got != retained {
+				return failure("precondition_failed", "retained scope commitment changed")
+			}
+			return nil
+		},
+	}
+	first, err := h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by,
+		model.ChangeSet{Ops: []model.Op{}}, m, func(context.Context, driver.Reader) (bool, error) {
+			return false, nil
+		})
+	if err != nil || first.Replayed || len(first.Commit.Results) != 0 || first.Commit.Revision.String() != "1" {
+		t.Fatalf("fresh scoped null: %+v %v", first, err)
+	}
+	principal, err := driver.PrincipalKey(by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := h.read(t).IdempotencyByKey(ctx, principal, "", m.Method, m.IdempotencyKey)
+	if err != nil || receipt == nil || receipt.ScopeCommitment != m.ScopeCommitment {
+		t.Fatalf("scoped null receipt: %+v %v", receipt, err)
+	}
+	states, err := h.read(t).Observe(ctx, []driver.LockKey{driver.GraphBlockingSentinelLock})
+	if err != nil || len(states) != 1 || !states[0].Revision.IsZero() {
+		t.Fatalf("empty receipt changed the graph sentinel: %+v, %v", states, err)
+	}
+	retained = receipt.ScopeCommitment
+	scope.ReplayOnly = true
+	replay, err := h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by,
+		model.ChangeSet{Ops: []model.Op{}}, m, func(context.Context, driver.Reader) (bool, error) {
+			t.Fatal("retained null replay probed the current ready set")
+			return true, nil
+		})
+	if err != nil || !replay.Replayed || replay.Commit.Revision != first.Commit.Revision || replayChecks.Load() != 1 {
+		t.Fatalf("scoped null replay: %+v checks=%d err=%v", replay, replayChecks.Load(), err)
+	}
+	retained = "scope:v1:" + strings.Repeat("c", 64)
+	_, err = h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by,
+		model.ChangeSet{Ops: []model.Op{}}, m, nil)
+	code(t, err, "precondition_failed")
+	if replayChecks.Load() != 2 {
+		t.Fatalf("changed commitment bypassed replay check: %d", replayChecks.Load())
+	}
+	// A conflicted checkpoint provides no membership decision yet.
+	scope.RecheckEmptyReplay = func(context.Context, driver.Reader, string) error { return driver.ErrCheckpointConflict }
+	_, err = h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by, model.ChangeSet{Ops: []model.Op{}}, m, nil)
+	code(t, err, "busy")
 }
 
 func TestClaimNextEmptyProbeRunsAfterHeadAndBlocksStaleNull(t *testing.T) {

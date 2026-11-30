@@ -50,7 +50,7 @@ type Registry struct {
 }
 
 func NewRegistry() (*Registry, error) {
-	c, err := wire.DefaultCatalog()
+	c, err := wire.UnmarkedCatalog()
 	if err != nil {
 		return nil, err
 	}
