@@ -465,14 +465,17 @@ func TestMarkedPresenceUsesCurrentResourceAndScopeGrantsThroughDelivery(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	var revokeNode, revokeScope atomic.Bool
+	// Generation 1 revokes the node. Generation 2 also revokes its scope.
+	var grantGeneration atomic.Uint64
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 	runtime, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, Project: "Current", DefaultScope: &scope, Authority: "plug.example.test",
 		AuthMode: "authenticated", Auth: authn.Config{Provider: keys},
-		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		Ontology:             &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return grantGeneration.Load(), nil },
 		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
-			if caller.Kind != by.Kind || caller.ID != by.ID || ref.ID == "task-1" && revokeNode.Load() || ref.ID == scope.ID && revokeScope.Load() {
+			generation := grantGeneration.Load()
+			if caller.Kind != by.Kind || caller.ID != by.ID || ref.ID == "task-1" && generation >= 1 || ref.ID == scope.ID && generation >= 2 {
 				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 			}
 			return nil
@@ -574,7 +577,7 @@ func TestMarkedPresenceUsesCurrentResourceAndScopeGrantsThroughDelivery(t *testi
 	}
 	defer sub.Close()
 	before := sub.Cursor()
-	revokeNode.Store(true)
+	grantGeneration.Store(1)
 	frame, err := sub.Next(ctx)
 	if err != nil || frame.Kind != watch.FrameReset || frame.Reason != "visibility_changed" || frame.Cursor == before || frame.FromCursor != "" || len(frame.Events) != 0 {
 		t.Fatalf("queued readable presence after revocation: %+v, %v", frame, err)
@@ -590,7 +593,7 @@ func TestMarkedPresenceUsesCurrentResourceAndScopeGrantsThroughDelivery(t *testi
 	rows(call("presence.list", query), false)
 	wantDenied(core, "presence.set", set, "not_found")
 	wantDenied(core, "presence.set", map[string]any{"sessionId": session.SessionID, "focus": "", "workingOn": []string{resource}}, "forbidden")
-	revokeScope.Store(true)
+	grantGeneration.Store(2)
 	discover(false)
 	wantDenied(core, "presence.list", query, "not_found")
 	if frame, err := after.Next(ctx); err == nil || frame.Cursor != "" {

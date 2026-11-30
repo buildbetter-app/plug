@@ -468,6 +468,11 @@ func (current *watch) open() error {
 	if current.lifetimeEnded() {
 		return ErrSubscriptionClosed
 	}
+	// The opening cursor itself can encode a viewer-filtered snapshot.
+	validate, err := serverevents.BindDeliveryAuthority(current.ctx, current.auth.base)
+	if err != nil {
+		return err
+	}
 	binding, err := current.manager.binding(current.ctx, current.request)
 	if err != nil {
 		return err
@@ -475,6 +480,11 @@ func (current *watch) open() error {
 	polled, err := current.poll(current.ctx, current.request.From, binding)
 	if err != nil {
 		return err
+	}
+	if validate != nil {
+		if err := validate(); err != nil {
+			return err
+		}
 	}
 	current.mu.Lock()
 	current.binding, current.cursor, current.position = binding, polled.page.Cursor, polled.position
@@ -906,6 +916,13 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	checkCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(current.ctx, cancel)
 	defer func() { stop(); cancel() }()
+	// A frame can contain several point decisions, plus the saved view or
+	// presence snapshot that selects them. Bind the actual event authority
+	// around this delivery, after dequeue and before the first decision.
+	validate, err := serverevents.BindDeliveryAuthority(checkCtx, current.auth.base)
+	if err != nil {
+		return Frame{}, current.fail(err)
+	}
 	if frame.Kind != FrameReset {
 		binding, err := current.manager.binding(checkCtx, current.request)
 		if err != nil {
@@ -981,6 +998,11 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	}
 	if err := frame.validate(); err != nil {
 		return Frame{}, current.fail(err)
+	}
+	if validate != nil {
+		if err := validate(); err != nil {
+			return Frame{}, current.fail(err)
+		}
 	}
 	// Only this handoff updates visibility. Polling and revalidation never do.
 	if !current.recordVisible(frame) {

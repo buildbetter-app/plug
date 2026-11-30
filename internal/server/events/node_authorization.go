@@ -56,6 +56,32 @@ func (a NodeAuthorization) pageAuthority(ctx context.Context) (pageAuthority, er
 	}, nil
 }
 
+// BindDeliveryAuthority captures a marked reader's ledger and host policy
+// generations. Validate after the last disclosure decision and before handing
+// data or a cursor to the caller. Unmarked readers return a nil validator.
+func BindDeliveryAuthority(ctx context.Context, policy core.Authorization) (func() error, error) {
+	authority, marked := policy.(interface {
+		pageAuthority(context.Context) (pageAuthority, error)
+	})
+	if !marked {
+		return nil, nil
+	}
+	start, err := authority.pageAuthority(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		end, err := authority.pageAuthority(ctx)
+		if err != nil {
+			return err
+		}
+		if end != start {
+			return pageAuthorityChanged()
+		}
+		return nil
+	}, nil
+}
+
 func pageAuthorityChanged() error {
 	return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Retryable: true, Hint: "retry the request with current event page authority"}}
 }

@@ -459,13 +459,14 @@ func (s *Service) resolve(ctx context.Context, by model.PrincipalRef, id string,
 // watch manager. Shapes that cannot be represented without changing event
 // membership are refused explicitly instead of being approximated.
 func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id string) (coreevents.ViewBinding, error) {
-	if err := s.admit(ctx, by); err != nil {
+	request, err := s.bindReadAuthority(ctx, by)
+	if err != nil {
 		return coreevents.ViewBinding{}, err
 	}
 	if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) {
 		return coreevents.ViewBinding{}, failure("invalid_params", "viewId is required")
 	}
-	definition, err := s.resolve(ctx, by, id, nil)
+	definition, err := request.resolve(ctx, by, id, nil)
 	if err != nil {
 		return coreevents.ViewBinding{}, err
 	}
@@ -531,6 +532,9 @@ func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id st
 	}
 	projection, err := s.projectionStatus(ctx)
 	if err != nil {
+		return coreevents.ViewBinding{}, err
+	}
+	if err := request.validateReadAuthority(ctx, by); err != nil {
 		return coreevents.ViewBinding{}, err
 	}
 	return coreevents.ViewBinding{Filter: coreevents.Filter{Resources: eventResources, BeadTypes: beadTypes}, Ontology: s.cfg.OntologyRevision, PolicyVersion: s.cfg.PolicyVersion, Incarnation: meta.Incarnation, Projection: projection}, nil

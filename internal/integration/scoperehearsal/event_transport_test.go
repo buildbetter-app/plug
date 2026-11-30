@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/transport/mcp"
 	"github.com/buildbetter-app/plugs/internal/server/transport/stdio"
 	"github.com/buildbetter-app/plugs/internal/server/transport/websocket"
+	"github.com/buildbetter-app/plugs/internal/server/watch"
 	"github.com/buildbetter-app/plugs/internal/server/watchhttp"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	wsclient "golang.org/x/net/websocket"
@@ -113,6 +115,29 @@ func startEventTransportStream(t *testing.T, handler http.Handler, req *http.Req
 	return w.ResponseRecorder, stop
 }
 
+func TestMarkedViewWatchRequiresGenerationForHostViewReader(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1)
+	host, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current", ViewReader: eventTransportView{member: "task-1"},
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close(context.Background())
+	req := watch.Request{
+		Method: watch.MethodViewWatch, ViewID: eventTransportViewID, SessionID: "test-session",
+		Principal: model.PrincipalRef{Kind: "user", ID: "viewer"}, Ontology: "1",
+	}
+	sub, err := host.Watches.Open(ctx, req)
+	var denial *model.Error
+	if sub != nil || !errors.As(err, &denial) || denial.Data.Code != "authz_unavailable" || !denial.Data.Retryable ||
+		denial.Data.Hint != "read policy generation is unavailable" || len(denial.Data.Details) != 0 || host.Watches.WatchCount(req.SessionID) != 0 {
+		t.Fatalf("saved-view watch with unverifiable host grants: sub=%v, err=%v", sub, err)
+	}
+}
+
 func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -157,6 +182,7 @@ func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	type deliveryProbeKey struct{}
 	type pointGrants struct {
 		denied     string
 		generation uint64
@@ -175,11 +201,14 @@ func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 		EventAuthorization:   coreevents.AllowAll{},
 		ViewReader:           eventTransportView{member: member},
 		ReadPolicyGeneration: func(context.Context) (uint64, error) { return grants.Load().generation, nil },
-		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+		NodeReadAccess: func(ctx context.Context, caller model.PrincipalRef, current driver.Reader, ref model.Ref) error {
 			snapshot := current.Snapshot()
 			if !reflect.DeepEqual(caller, reader) || snapshot.Incarnation != proof.Commitment.Pins.Incarnation ||
 				snapshot.At == nil || *snapshot.At != hidden.Revision {
 				return fmt.Errorf("point policy received the wrong principal or current snapshot")
+			}
+			if probe, ok := ctx.Value(deliveryProbeKey{}).(func(model.Ref)); ok {
+				probe(ref)
 			}
 			// The collaboration session has a separate, stable scope grant.
 			if ref.ID != grants.Load().denied &&
@@ -547,6 +576,31 @@ func TestMarkedEventAndWatchTransportsRecheckPointGrants(t *testing.T) {
 			queued = openWatch("event.subscribe", watchParams)
 		}
 	}
+	t.Run("revoked_between_membership_endpoints_at_delivery", func(t *testing.T) {
+		setDenied("")
+		filter := coreevents.Filter{Resources: []string{"bead/" + member}, Types: []string{string(model.EventEdgeCreated)}}
+		params := map[string]any{"filter": map[string]any{"resources": filter.Resources, "events": filter.Types}, "from": from("event.subscribe", filter, "1")}
+		id := openWatch("event.subscribe", params)
+		sourceSeen, revoked := false, false
+		probe := func(ref model.Ref) {
+			if ref.ID == member {
+				sourceSeen = true
+			}
+			if ref.ID == target.ID && sourceSeen && !revoked {
+				setDenied(member)
+				revoked = true
+			}
+		}
+		// Only this HTTP handoff receives the probe. Opening and background
+		// polling use the collaboration lifetime and cannot trigger it.
+		stream := context.WithValue(ctx, deliveryProbeKey{}, probe)
+		stream = watchhttp.WithSession(watchhttp.WithPrincipal(stream, identity.Principal()), session.SessionID, lifetime)
+		req := eventTransportRequest(stream, http.MethodPost, watchhttp.DefaultPath, key.Token, testJSON(t, map[string]any{"subscriptionId": id}))
+		w := post(runtime.WatchHTTP, req)
+		if !revoked || w.Header().Get("Content-Type") != "application/x-ndjson" || w.Body.Len() != 0 {
+			t.Fatalf("revoked membership released event bytes or a cursor: source=%t revoked=%t body=%s", sourceSeen, revoked, w.Body.Bytes())
+		}
+	})
 	viewID := eventTransportViewID
 	setDenied(viewID)
 	refused = httpCall("view.watch", viewParams, session.SessionID)

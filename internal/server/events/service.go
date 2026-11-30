@@ -32,15 +32,12 @@ type Page struct {
 }
 
 func (s Service) List(ctx context.Context, req Request) (Page, error) {
-	authority, marked := s.Reader.Authorization.(interface {
-		pageAuthority(context.Context) (pageAuthority, error)
-	})
-	if !marked {
-		return s.read(ctx, "event.list", req)
-	}
-	start, err := authority.pageAuthority(ctx)
+	validate, err := BindDeliveryAuthority(ctx, s.Reader.Authorization)
 	if err != nil {
 		return Page{}, err
+	}
+	if validate == nil {
+		return s.read(ctx, "event.list", req)
 	}
 	page, err := s.read(ctx, "event.list", req)
 	if err != nil {
@@ -56,12 +53,8 @@ func (s Service) List(ctx context.Context, req Request) (Page, error) {
 	}
 	// A graph or host policy change during either scan invalidates the page,
 	// even when both scans produced the same events and cursor.
-	end, err := authority.pageAuthority(ctx)
-	if err != nil {
+	if err := validate(); err != nil {
 		return Page{}, err
-	}
-	if end != start {
-		return Page{}, pageAuthorityChanged()
 	}
 	return current, nil
 }
