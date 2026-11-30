@@ -33,6 +33,12 @@ type Checker struct {
 	ontology  *service.Ontology
 }
 
+type policyLoadContextKey struct{}
+
+func withPolicyLoad(ctx context.Context) context.Context {
+	return context.WithValue(ctx, policyLoadContextKey{}, true)
+}
+
 var _ port.Authorizer = (*Checker)(nil)
 var _ port.EventContextSource = (*Checker)(nil)
 
@@ -73,16 +79,8 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 		authorizationRevision: state.Revision, authorizationBound: true,
 	}
 	needsPolicy := model.ScopeFromContext(ctx) != nil || !c.hierarchy || c.lifecycle
-	if c.store != nil && c.hierarchy && !needsPolicy {
-		// Hierarchy authorization has a legacy unmarked mode whose dependency
-		// set is part of the public contract. Probe the marker through the
-		// tracked snapshot without observing a new lock. Marked ledgers need
-		// the scope policy even when the request has no explicit selector.
-		marker, err := snapshot.Get(ctx, []model.Ref{{ID: scopemigration.MarkerID}})
-		if err != nil {
-			return nil, err
-		}
-		needsPolicy = len(marker) != 0
+	if _, ok := ctx.Value(policyLoadContextKey{}).(bool); ok {
+		needsPolicy = true
 	}
 	if c.store != nil && needsPolicy {
 		r, ok := snapshot.(scopemigration.PolicySnapshot)
