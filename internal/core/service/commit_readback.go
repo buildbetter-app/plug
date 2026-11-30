@@ -15,16 +15,46 @@ import (
 // ProjectCommitResults uses a fresh authority snapshot to release parts of a
 // response or retained receipt. A failed proof affects disclosure only.
 func (s *Service) ProjectCommitResults(ctx context.Context, by model.PrincipalRef, results []model.OpResult, memoryWrite bool) ([]model.OpResult, bool) {
-	visible := make([]model.OpResult, 0, len(results))
-	if len(results) == 0 {
-		return visible, true
+	var visible []model.OpResult
+	var complete bool
+	valid := s.withReadbackAuthority(ctx, by, func(current driver.Reader) {
+		visible, complete = s.projectCommitResults(ctx, by, current, results, memoryWrite)
+	})
+	if !valid {
+		return nil, false
+	}
+	return visible, complete
+}
+
+// Sample only after publication. Replays and fresh writes use the same current
+// authority, independent of the authority that admitted the original write.
+func (s *Service) withReadbackAuthority(ctx context.Context, by model.PrincipalRef, project func(driver.Reader)) bool {
+	start, err := s.readPolicyGeneration.Current(ctx)
+	if err != nil {
+		return false
 	}
 	current, err := s.reader(ctx, by, nil)
 	if err != nil {
-		return visible, false
+		return false
 	}
-	defer current.Close()
 	snapshot := current.Snapshot()
+	func() {
+		defer func() { err = current.Close() }()
+		project(current)
+	}()
+	if err != nil {
+		return false
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil || snapshot.At == nil || meta.Incarnation != snapshot.Incarnation || meta.Head != *snapshot.At {
+		return false
+	}
+	end, err := s.readPolicyGeneration.Current(ctx)
+	return err == nil && start == end && ctx.Err() == nil && s.checkActiveLease() == nil
+}
+
+func (s *Service) projectCommitResults(ctx context.Context, by model.PrincipalRef, current driver.Reader, results []model.OpResult, memoryWrite bool) ([]model.OpResult, bool) {
+	visible := make([]model.OpResult, 0, len(results))
 	nodes := map[string]bool{}
 	canReadNode := func(ref model.Ref) bool {
 		if !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
@@ -47,10 +77,6 @@ func (s *Service) ProjectCommitResults(ctx context.Context, by model.PrincipalRe
 			visible = append(visible, projected)
 		}
 		complete = complete && keep && unchanged
-	}
-	meta, err := s.store.Meta(ctx)
-	if err != nil || ctx.Err() != nil || s.checkActiveLease() != nil || meta.Incarnation != snapshot.Incarnation || meta.Head != *snapshot.At {
-		return visible[:0], false
 	}
 	return visible, complete
 }

@@ -8,6 +8,7 @@ go_library(
     deps = [
         "//internal/api/wire",
         "//internal/core/authz",
+        "//internal/core/events",
         "//internal/core/model",
         "//internal/core/pipeline",
         "//internal/core/port",

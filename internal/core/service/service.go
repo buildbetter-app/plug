@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
@@ -26,6 +27,7 @@ type Service struct {
 	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
 	nodeAuthority                string
 	nodeReadRestrictions         func() bool
+	readPolicyGeneration         coreevents.ReadPolicyGeneration
 	nodeReadAccess               NodeReadAccess
 	nodeWriteAccess              NodeWriteAccess
 	store                        driver.Store
@@ -63,6 +65,12 @@ type Option func(*Service)
 // WithOntology shares the same project ontology resolver used by the pipeline.
 func WithOntology(o *Ontology) Option       { return func(s *Service) { s.ontology = o } }
 func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = now } }
+
+// WithReadPolicyGeneration binds a marked read to its host-owned authority.
+// The host must advance the generation for every effective off-ledger change.
+func WithReadPolicyGeneration(source coreevents.ReadPolicyGeneration) Option {
+	return func(s *Service) { s.readPolicyGeneration = source }
+}
 
 // WithHistoricalOntology selects the protected source for as-of reads. Static
 // hosts use the resolver supplied to WithOntology when no locator is installed.

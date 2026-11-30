@@ -17,20 +17,23 @@ func (s *GuardedService) WithWorkflowReadback(ctx context.Context, by model.Prin
 	if !ok {
 		return false
 	}
-	_, snapshot, closeReader, err := s.current(ctx, nil)
-	if err != nil {
-		return false
-	}
-	defer closeReader()
-	decision, err := s.checker.BindAuthorization(ctx, snapshot, by, authz.Read, authz.Bead, "bead.get")
-	if err != nil {
-		return false
-	}
-	binding, err := s.checker.readAuthorityBinding(ctx, decision.request.Request().Caller, decision.slice, snapshot)
-	if err != nil {
-		return false
-	}
+	// Run the binding checks inside the delegate's generation fence. A custom
+	// facts or caller source may change another grant during its final check.
+	var bound bool
 	projected := delegate.WithWorkflowReadback(ctx, by, project, agent, func(read func(model.Ref) bool) {
+		_, snapshot, closeReader, err := s.current(ctx, nil)
+		if err != nil {
+			return
+		}
+		defer closeReader()
+		decision, err := s.checker.BindAuthorization(ctx, snapshot, by, authz.Read, authz.Bead, "bead.get")
+		if err != nil {
+			return
+		}
+		binding, err := s.checker.readAuthorityBinding(ctx, decision.request.Request().Caller, decision.slice, snapshot)
+		if err != nil {
+			return
+		}
 		projectResult(func(ref model.Ref) bool {
 			if !read(ref) {
 				return false
@@ -38,8 +41,9 @@ func (s *GuardedService) WithWorkflowReadback(ctx context.Context, by model.Prin
 			allowed, err := decision.Check(ctx, []model.Ref{ref})
 			return err == nil && allowed[0]
 		})
+		bound = s.checker.ValidateReadAuthorityBinding(ctx, by, binding) == nil
 	})
-	return projected && s.checker.ValidateReadAuthorityBinding(ctx, by, binding) == nil
+	return projected && bound
 }
 
 // Workflow ownership is enforced by the provider. It does not replace the

@@ -23,28 +23,21 @@ type NodeReferenceLookup struct {
 // request addresses, since the write may have replaced it.
 func (s *Service) WithWorkflowReadback(ctx context.Context, by model.PrincipalRef, project, agent string, projectResult func(func(model.Ref) bool)) bool {
 	ctx = WithNodeReferenceCaller(ctx, project, agent)
-	current, err := s.reader(ctx, by, nil)
-	if err != nil {
-		return false
-	}
-	defer current.Close()
-	projectResult(func(ref model.Ref) bool {
-		if ctx.Err() != nil || ref.Validate() != nil || !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
-			return false
-		}
-		const runPrefix = "workflow:run/"
-		if strings.HasPrefix(ref.ID, runPrefix) {
-			// A run has no registry entry. The projector checks that a visible
-			// current item belongs to it before requesting its point decision.
-			return len(ref.ID) > len(runPrefix) && s.authorizeNodeReference(ctx, by, current, ref) == nil
-		}
-		resolved, err := s.lookupNode(ctx, by, current, current, ref.ID, driver.NameID, false)
-		return err == nil && resolved.ID == ref.ID
+	return s.withReadbackAuthority(ctx, by, func(current driver.Reader) {
+		projectResult(func(ref model.Ref) bool {
+			if ctx.Err() != nil || ref.Validate() != nil || !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
+				return false
+			}
+			const runPrefix = "workflow:run/"
+			if strings.HasPrefix(ref.ID, runPrefix) {
+				// A run has no registry entry. The projector checks that a visible
+				// current item belongs to it before requesting its point decision.
+				return len(ref.ID) > len(runPrefix) && s.authorizeNodeReference(ctx, by, current, ref) == nil
+			}
+			resolved, err := s.lookupNode(ctx, by, current, current, ref.ID, driver.NameID, false)
+			return err == nil && resolved.ID == ref.ID
+		})
 	})
-	meta, err := s.store.Meta(ctx)
-	view := current.Snapshot()
-	return err == nil && ctx.Err() == nil && s.checkActiveLease() == nil &&
-		view.At != nil && *view.At == meta.Head && view.Incarnation == meta.Incarnation
 }
 
 // OpenNodeReferenceLookup pins the current authority and selected content once

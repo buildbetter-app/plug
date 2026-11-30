@@ -117,7 +117,7 @@ type Config struct {
 	NodeReadAccess  service.NodeReadAccess
 	NodeWriteAccess service.NodeWriteAccess
 	// ReadPolicyGeneration covers every off-ledger input consulted by the
-	// marked view and event read policies. It comes from the policy owner.
+	// marked read policies, including post-publication readback.
 	ReadPolicyGeneration coreevents.ReadPolicyGeneration
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
 	Authority    string
@@ -588,9 +588,9 @@ func ontologyPointAuthorization(store driver.Store, point service.NodeReadAccess
 	}
 }
 
-// An unrestricted host has no off-ledger event authority that can change.
-func (c Config) eventPolicyGeneration(pointReports bool) coreevents.ReadPolicyGeneration {
-	if c.ReadPolicyGeneration == nil && !pointReports {
+// An unrestricted host has no off-ledger point policy that can change.
+func (c Config) pointPolicyGeneration(policyConfigured bool) coreevents.ReadPolicyGeneration {
+	if c.ReadPolicyGeneration == nil && !policyConfigured {
 		return coreevents.StaticReadPolicyGeneration
 	}
 	return c.ReadPolicyGeneration
@@ -925,7 +925,10 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			return admitUnrestricted(by)
 		}
 	}
+	pointPolicyConfigured := authConfig.AuthorizationInstalled != nil || eventAuthorization.required() || config.EventAuthorization != nil
+	pointGeneration := config.pointPolicyGeneration(pointPolicyConfigured)
 	serviceOptions := []service.Option{
+		service.WithReadPolicyGeneration(pointGeneration),
 		bindIdentity,
 		service.WithNodeReferenceAccess(config.Authority, nodeAccess),
 		service.WithNodeReadRestrictions(func() bool {
@@ -982,7 +985,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	// Without a node policy the fallback decision is independent of the row.
 	// Keep the anonymous view engine and unrestricted ontology plan semantics
 	// on a host that has no read authority to install or change.
-	pointReports := marked && (eventAuthorizationRequired(config, authConfig) || config.EventAuthorization != nil || authConfig.AuthorizationInstalled != nil)
+	pointReports := marked && pointPolicyConfigured
 	var reportCaller func(model.PrincipalRef) error
 	if marked && !pointReports {
 		reportCaller = admitUnrestricted
@@ -1068,7 +1071,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if marked {
 		eventReader.Authorization = servertsevents.NodeAuthorization{
 			Policy: eventAuthorization, Store: r.Store, ReadNode: nodeAccess, Restricted: r.Service.ReadPolicyInstalled,
-			ReadPolicyGeneration: config.eventPolicyGeneration(pointReports),
+			ReadPolicyGeneration: pointGeneration,
 		}
 	}
 	eventService := &servertsevents.Service{Reader: eventReader, Cursors: cursors}

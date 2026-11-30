@@ -287,10 +287,12 @@ func TestMarkedWorkflowCommitsKeepSuccessAndReplayUnderCurrentAndRevokedReadback
 				}
 				f.provider.WithIdentity(workflowplugin.Alias, "default", f.app.Namespace.Incarnation).WithClock(func() time.Time { return f.now })
 				revoked := false
+				var generation uint64
 				var reads []model.Ref
 				// Keep the synthetic catalog marker used by the guarded tests.
 				// The provider, its joint readback, and its SQLite saves are real.
 				f.domain = service.New(f.store, f.lease, pipeline.New(f.store, f.lease), service.WithWorkflow(f.provider),
+					service.WithReadPolicyGeneration(func(context.Context) (uint64, error) { return generation, nil }),
 					service.WithNodeReferenceAccess("", func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
 						reads = append(reads, ref)
 						if revoked {
@@ -342,6 +344,7 @@ func TestMarkedWorkflowCommitsKeepSuccessAndReplayUnderCurrentAndRevokedReadback
 					boundaries++
 					reads = nil // Count only checks after the provider returned.
 					if authority == "revoked" {
+						generation++
 						revoked = true
 						f.revoke(t)
 					}
@@ -349,6 +352,7 @@ func TestMarkedWorkflowCommitsKeepSuccessAndReplayUnderCurrentAndRevokedReadback
 				before := workflowWriteCheckpoint(t, f)
 				var firstResult json.RawMessage
 				for _, replay := range []bool{false, true} {
+					generation++
 					reads, revoked = nil, false
 					f.facts.Grants = grants
 					if err := f.source.Replace(f.facts); err != nil {

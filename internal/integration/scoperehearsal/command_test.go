@@ -1329,8 +1329,9 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 		t.Fatal(err)
 	}
 	provider.WithIdentity(workflow.Alias, "default", meta.Incarnation)
+	var generation uint64
 	allowed := true
-	domain := service.New(store, lease, pipeline.New(store, lease), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+	domain := service.New(store, lease, pipeline.New(store, lease), service.WithWorkflow(provider), service.WithReadPolicyGeneration(func(context.Context) (uint64, error) { return generation, nil }), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
 		if !allowed {
 			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 		}
@@ -1489,9 +1490,11 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	if _, err = domain.ResolveNodeReference(ctx, owner, model.NodeRefBySlug(id), nil); err == nil {
 		t.Fatal("provider ID accepted as a slug")
 	}
+	generation++
 	allowed = false
 	_, err = client.Call(ownerCtx, "node.resolve", scalar, "")
 	requireWireCode(err, "not_found")
+	generation++
 	allowed = true
 	closeParams := map[string]any{"id": id, "reason": "done"}
 	closeKey := strings.Repeat("b", 32)

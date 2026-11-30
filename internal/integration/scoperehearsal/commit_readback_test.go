@@ -77,16 +77,18 @@ func TestMarkedCompactionReadback(t *testing.T) {
 		return meta
 	}
 	denied := map[string]bool{hidden: true}
+	var generation uint64
 	var revokeAfterRead, revokeOnSummary bool
 	var summarized []string
 	writer := pipeline.New(&scopedReceiptStore{Store: store}, lease, pipeline.WithOntology(ontology),
 		pipeline.WithPostFailureStore(store.(driver.CheckpointStore)), pipeline.WithPostSubscribers(pipeline.PostBinding{ID: "compact-pending", Subscriber: scopedReceiptPost{}}))
-	svc := service.New(store, lease, writer, service.WithOntology(ontology), service.WithNodeReferenceAccess("", func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, target model.Ref) error {
+	svc := service.New(store, lease, writer, service.WithOntology(ontology), service.WithReadPolicyGeneration(func(context.Context) (uint64, error) { return generation, nil }), service.WithNodeReferenceAccess("", func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, target model.Ref) error {
 		if denied[target.ID] {
 			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 		}
 		if target.ID == first && revokeAfterRead {
 			revokeAfterRead = false
+			generation++
 			denied[first] = true
 		}
 		return nil
@@ -95,6 +97,7 @@ func TestMarkedCompactionReadback(t *testing.T) {
 			summarized = append(summarized, in.Ref.ID)
 			if in.Ref.ID == first {
 				if revokeOnSummary {
+					generation++
 					denied[first] = true
 				}
 				return in.Text["description"], nil
@@ -156,6 +159,7 @@ func TestMarkedCompactionReadback(t *testing.T) {
 	if revoked := dispatch(76, "", "", true); !reflect.DeepEqual(revoked, empty) || current().Head != head {
 		t.Fatalf("revoked preview differs from an empty selection or wrote: %+v", revoked)
 	}
+	generation++
 	delete(denied, first)
 	refusal := dispatch(73, "", "", false)
 	if refusal.Error == nil || refusal.Error.Data.Code != "compaction_unavailable" || refusal.Error.Data.Retryable || !reflect.DeepEqual(refusal.Error.Data.Details, map[string]any{"id": first, "tier": float64(1)}) {
@@ -165,6 +169,7 @@ func TestMarkedCompactionReadback(t *testing.T) {
 	if revoked := dispatch(74, "", "", false); !reflect.DeepEqual(revoked, empty) || current().Head != head {
 		t.Fatalf("revoked refusal differs from an empty selection or wrote: %+v", revoked.Error)
 	}
+	generation++
 	delete(denied, first)
 	cursor := refusal.Error.Data.Details["id"].(string)
 	const key = 75
@@ -181,10 +186,12 @@ func TestMarkedCompactionReadback(t *testing.T) {
 	if replay := dispatch(key, cursor, "", false); !reflect.DeepEqual(pending, replay) {
 		t.Fatalf("pending replay lost recovery metadata: %+v", replay.Error)
 	}
+	generation++
 	denied[next] = true
 	if revoked := dispatch(key, cursor, "", false); !reflect.DeepEqual(revoked, empty) {
 		t.Fatalf("revoked pending replay differs from an empty selection: %+v", revoked.Error)
 	}
+	generation++
 	delete(denied, next)
 	principal, err := driver.PrincipalKey(by)
 	if err != nil {
@@ -244,10 +251,12 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 		return 4, 3
 	})
 	denied := map[string]bool{hidden: true, parent: true}
+	var generation uint64
 	var uncertain bool
 	rt, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, Project: "Current",
-		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(ref("ontology/test"))},
+		Ontology:             &composition.OntologyConfig{Source: service.StaticOntologySource(ref("ontology/test"))},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
 		NodeReadAccess: func(_ context.Context, actor model.PrincipalRef, current driver.Reader, ref model.Ref) error {
 			if actor.ID != by.ID || current.Snapshot().At == nil {
 				t.Fatalf("unexpected readback authority %v at %v", actor, current.Snapshot())
@@ -364,17 +373,20 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	if replay, _ := decode(dispatch("tx.apply", key, params, false), true); !bytes.Equal(first, replay) {
 		t.Fatalf("unchanged grants changed the projected receipt: %s vs %s", first, replay)
 	}
+	generation++
 	denied[allowed] = true
 	revoked, commit := decode(dispatch("tx.apply", key, params, false), true)
 	assertHidden(revoked)
 	if bytes.Contains(revoked, []byte(allowed)) || len(commit.Results) != 2 {
 		t.Fatalf("endpoint revocation changed visible targets or retained an edge: %s", revoked)
 	}
+	generation++
 	denied[child] = true
 	revoked, commit = decode(dispatch("tx.apply", key, params, false), true)
 	if len(commit.Results) != 0 || bytes.Contains(revoked, []byte(child)) {
 		t.Fatalf("primary revocation leaked receipt: %s", revoked)
 	}
+	generation++
 	denied = nil
 	uncertain = true
 	if lost, _ := decode(dispatch("tx.apply", key, params, false), true); !bytes.Equal(revoked, lost) {
@@ -384,6 +396,7 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	if err != nil || after.Head != commit.Revision || !bytes.Equal(stored, readReceipt()) {
 		t.Fatalf("preview or replays modified durable state: %v %v", after, err)
 	}
+	generation++
 	uncertain = false
 	memKey := strings.Repeat("b", 32)
 	mem, commit := decode(dispatch("memory.save", memKey, map[string]any{"key": "isolated", "content": "memory payload"}, false), false)
@@ -434,6 +447,7 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	if len(got.Results) != 3 || got.Results[1].PrefixDecision == nil || len(got.Warnings) != 1 || got.Warnings[0].Details != nil || len(got.Violations) != 0 || bytes.Contains(positive, []byte("private payload")) {
 		t.Fatalf("expected visible endpoint results with safe diagnostics: %s", positive)
 	}
+	generation++
 	denied = map[string]bool{parent: true, "scope-now": true}
 	masked, got := decode(s.Dispatch(caller, req), false)
 	if len(got.Results) != 2 || got.Results[0].Ref.ID != parent+".1" || got.Results[1].Ref.ID != parent+".1" ||
@@ -450,6 +464,159 @@ func TestMarkedCommitReadbackProjectsActualReceipt(t *testing.T) {
 	}
 	if retained.Results[1].PrefixDecision.Parent != parent || len(retained.Results[0].Record) == 0 || len(retained.Warnings[0].Details) == 0 {
 		t.Fatal("projection mutated the handler's retained value")
+	}
+}
+
+// The second point decision revokes the first without a ledger commit. Both
+// decisions return allow in that pass, so only the host generation fences it.
+func TestMarkedCommitReadbackFencesHostPolicyGeneration(t *testing.T) {
+	ctx := t.Context()
+	by := model.PrincipalRef{Kind: "user", ID: "readback-fixture"}
+	const first, second = "task-1", "second-readback"
+	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithIDGenerator(func() (string, error) { return second, nil }))
+		create := model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Type: "issue", Project: "Current", Fields: map[string]any{"title": second}}}
+		_, err := writer.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{create}}, model.WriteMeta{Method: "tx.apply", Project: "Current", IdempotencyKey: strings.Repeat("f", 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return 1, 1
+	})
+	var generation uint64
+	var samples, failSample int
+	var denyFirst, revoke, sawFirst bool
+	cfg := composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current",
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) {
+			samples++
+			if samples == failSample {
+				return 0, fmt.Errorf("private authority failure")
+			}
+			return generation, nil
+		},
+		NodeReadAccess: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if ref.ID == first {
+				if denyFirst {
+					return ontologyFixtureDenied(first)
+				}
+				sawFirst = samples == 1
+			}
+			if revoke && samples == 1 && sawFirst && ref.ID == second {
+				denyFirst, revoke = true, false
+				generation++
+			}
+			return nil
+		},
+	}
+	host, err := composition.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if host != nil {
+			_ = host.Close(ctx)
+		}
+	}()
+	const key = "111222333444555666777888999000aa"
+	var ops []model.Op
+	for _, id := range []string{first, second} {
+		ops = append(ops, model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: model.RefByID(id, "0"), Name: "written " + id, Fields: map[string]any{}}})
+	}
+	request := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tx.apply", "params": map[string]any{
+		"_meta": map[string]any{"idempotencyKey": key, "return": "full"}, "changeSet": model.ChangeSet{Ops: ops},
+	}})
+	call := func(replay bool, ids ...string) json.RawMessage {
+		t.Helper()
+		samples, sawFirst = 0, false
+		raw := host.RPC.Dispatch(rpc.WithPrincipal(ctx, by), request)
+		var out struct {
+			Result json.RawMessage
+			Error  *wire.Error
+			Meta   struct{ Replayed bool } `json:"_meta"`
+		}
+		var commit model.Commit
+		if json.Unmarshal(raw, &out) != nil || out.Error != nil || out.Meta.Replayed != replay || json.Unmarshal(out.Result, &commit) != nil ||
+			commit.Revision.IsZero() || len(commit.Results) != len(ids) || bytes.Contains(raw, []byte("private authority failure")) {
+			t.Fatalf("write readback replay=%t want=%v: %s", replay, ids, raw)
+		}
+		if len(ids) == 0 && (bytes.Contains(out.Result, []byte(first)) || bytes.Contains(out.Result, []byte(second)) || len(commit.Warnings) != 0 || len(commit.Violations) != 0) {
+			t.Fatalf("protected readback survived the failed fence: %s", raw)
+		}
+		for i, id := range ids {
+			if commit.Results[i].Ref.ID != id || !bytes.Contains(commit.Results[i].Record, []byte("written "+id)) {
+				t.Fatalf("lost authorized row %q: %s", id, raw)
+			}
+		}
+		return out.Result
+	}
+	revoke = true
+	redacted := call(false)
+	if !denyFirst || samples != 2 {
+		t.Fatal("fresh publication did not cross both point decisions and generation samples")
+	}
+	afterWrite, err := host.Store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	principal, err := driver.PrincipalKey(by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readReceipt := func() []byte {
+		t.Helper()
+		var receipt []byte
+		scope := driver.ReceiptScopeKey(principal, "", "tx.apply", key)
+		if err := db.QueryRowContext(ctx, "SELECT response FROM replays WHERE scope = ?", string(scope)).Scan(&receipt); err != nil {
+			t.Fatal(err)
+		}
+		return receipt
+	}
+	receipt := readReceipt()
+	var stored struct {
+		Revision model.Revision
+		Results  []model.OpResult
+	}
+	if json.Unmarshal(receipt, &stored) != nil || stored.Revision != afterWrite.Head || len(stored.Results) != 2 ||
+		stored.Results[0].Ref.ID != first || stored.Results[1].Ref.ID != second {
+		t.Fatalf("incomplete published receipt: %s", receipt)
+	}
+	call(true, second)
+	generation++
+	denyFirst = false
+	full := call(true, first, second)
+	if stable := call(true, first, second); !bytes.Equal(stable, full) {
+		t.Fatalf("unchanged policy changed the replay: %s vs %s", full, stable)
+	}
+	revoke = true
+	if masked := call(true); !denyFirst || samples != 2 || !bytes.Equal(masked, redacted) {
+		t.Fatalf("mid-replay revocation returned %s", masked)
+	}
+	for _, sample := range []int{1, 2} {
+		failSample = sample
+		if masked := call(true); !bytes.Equal(masked, redacted) || samples != failSample {
+			t.Fatalf("sample %d failure changed redacted success: %s", failSample, masked)
+		}
+	}
+	if err := host.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ReadPolicyGeneration = nil
+	host, err = composition.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if masked := call(true); samples != 0 || !bytes.Equal(masked, redacted) {
+		t.Fatalf("missing generation changed redacted success: %s", masked)
+	}
+	afterReplay, err := host.Store.Meta(ctx)
+	if err != nil || afterReplay.Head != afterWrite.Head || afterReplay.Incarnation != afterWrite.Incarnation || !bytes.Equal(receipt, readReceipt()) {
+		t.Fatalf("replay changed the published graph or receipt: %+v %v", afterReplay, err)
 	}
 }
 
@@ -492,10 +659,12 @@ func TestMarkedTxApplyProjectsWorkflowClaimAndRunOnReplay(t *testing.T) {
 		}
 		return 1, 0
 	})
+	var generation uint64
 	denied := map[string]bool{run: true, private: true, sponsorPrivate: true}
 	rt, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, Project: project,
-		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(ref("ontology/test"))},
+		Ontology:             &composition.OntologyConfig{Source: service.StaticOntologySource(ref("ontology/test"))},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
 		NodeReadAccess: func(_ context.Context, by model.PrincipalRef, current driver.Reader, target model.Ref) error {
 			if !reflect.DeepEqual(by, owner) || current.Snapshot().At == nil {
 				t.Fatal("workflow receipt projection used an unbound reader or principal")
@@ -587,8 +756,10 @@ func TestMarkedTxApplyProjectsWorkflowClaimAndRunOnReplay(t *testing.T) {
 		t.Fatalf("malformed retained commit: %s, %v", original, err)
 	}
 	check(stored.Results[0].Record, run, []model.Ref{item, ref(public), ref(private)}, []model.Ref{ref(sponsorPrivate), ref(visibleScope)})
+	generation++
 	denied = map[string]bool{public: true, visibleScope: true}
 	check(call(true), run, []model.Ref{item, ref(private)}, []model.Ref{ref(sponsorPrivate)})
+	generation++
 	clear(denied)
 	full := call(true)
 	if !bytes.Equal(full, stored.Results[0].Record) || !bytes.Equal(original, readReceipt()) {

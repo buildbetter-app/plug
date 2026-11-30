@@ -16,6 +16,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/authz"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
@@ -151,6 +152,8 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			var target model.Ref
 			var denyMovedTarget, sawMovedTarget, denyItems bool
 			var reads int
+			var generation uint64
+			var duringRead func(model.Ref)
 			checked := map[string]int{}
 			denied, unavailable := map[string]bool{}, map[string]bool{}
 			provider := openWorkflowProvider(t, store, lease)
@@ -170,9 +173,13 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 				provider.WithIdentity(workflow.Alias, "default", head.Incarnation)
 			}
 			domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider),
+				service.WithReadPolicyGeneration(func(context.Context) (uint64, error) { return generation, nil }),
 				service.WithNodeReferenceAccess("", func(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
 					reads++
 					checked[ref.ID]++
+					if duringRead != nil {
+						duringRead(ref)
+					}
 					if by.ID != owner.ID || current.Snapshot().At == nil {
 						return errors.New("readback policy received an unbound principal or snapshot")
 					}
@@ -310,6 +317,7 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 					Metadata: map[string]any{"exact": json.Number("9007199254740993")}},
 				{Label: "remaining", Title: "Remaining item", Type: workType},
 			}}
+			generation++
 			denied[parent.ID], unavailable[neighbor.ID] = true, true
 			first := success(invokeMethod, "4", invoke)
 			var invoked workflow.InvokeResult
@@ -322,14 +330,46 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			contains(invokeCheckpoint.Payload, true, parent.ID, neighbor.ID, edgeNote)
 			contains(first, true, "9007199254740993", invoked.Items[0].ID, invoked.Run.ID)
 			if marked {
+				t.Run("host_revocation_during_replay", func(t *testing.T) {
+					firstID, secondID := invoked.Items[0].ID, invoked.Items[1].ID
+					var sawFirst, revoked bool
+					duringRead = func(ref model.Ref) {
+						if ref.ID == firstID {
+							sawFirst = true
+						}
+						if ref.ID == secondID && sawFirst && !revoked {
+							denied[firstID] = true
+							generation++
+							revoked = true
+						}
+					}
+					defer func() {
+						duringRead = nil
+						delete(denied, firstID)
+						generation++
+					}()
+					stable(invokeCheckpoint, json.RawMessage(`{"plane":"ephemeral","items":[]}`), success(invokeMethod, "4", invoke))
+					if !revoked {
+						t.Fatal("later workflow item never changed the earlier grant")
+					}
+					duringRead = nil
+					replay := success(invokeMethod, "4", invoke)
+					contains(replay, false, firstID)
+					contains(replay, true, secondID)
+					stable(invokeCheckpoint, replay, success(invokeMethod, "4", invoke))
+				})
+				generation++
 				denied[invoked.Run.ID] = true
 				projected := success(invokeMethod, "4", invoke)
 				contains(projected, false, invoked.Run.ID, `"runId"`)
 				contains(projected, true, invoked.Items[0].ID)
+				generation++
 				denyItems = true
 				stable(invokeCheckpoint, json.RawMessage(`{"plane":"ephemeral","items":[]}`), success(invokeMethod, "4", invoke))
+				generation++
 				denyItems = false
 			}
+			generation++
 			clear(denied)
 			clear(unavailable)
 			granted := success(invokeMethod, "4", invoke)
@@ -338,6 +378,7 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 
 			source := model.RefByID(invoked.Items[0].ID, "0")
 			promote := map[string]any{"item": map[string]string{"id": source.ID}, "target": map[string]string{"id": target.ID}}
+			generation++
 			denyMovedTarget = true
 			first = success(promoteMethod, "5", promote)
 			promoteCheckpoint := checkpoint()
@@ -349,6 +390,7 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			} else {
 				contains(first, true, source.ID, target.ID, edgeNote)
 			}
+			generation++
 			denyMovedTarget = false
 			granted = success(promoteMethod, "5", promote)
 			contains(granted, true, target.ID)
@@ -365,9 +407,11 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			demoteCheckpoint := checkpoint()
 			contains(first, true, parent.ID, neighbor.ID, edgeNote, moveTitle)
 			stable(demoteCheckpoint, first, success(demoteMethod, "6", demote))
+			generation++
 			unavailable[demoted.Item.ID] = true
 			if marked {
 				stable(demoteCheckpoint, json.RawMessage(`{}`), success(demoteMethod, "6", demote))
+				generation++
 				delete(unavailable, demoted.Item.ID)
 				denied[neighbor.ID], denied[parent.ID] = true, true
 				redacted := success(demoteMethod, "6", demote)
@@ -1055,7 +1099,8 @@ func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t 
 			AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil },
 			Authorizer:    policy, EventContext: policy,
 		},
-		NodeReadAccess: func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil },
+		ReadPolicyGeneration: coreevents.StaticReadPolicyGeneration,
+		NodeReadAccess:       func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil },
 	})
 	if err != nil {
 		t.Fatal(err)
