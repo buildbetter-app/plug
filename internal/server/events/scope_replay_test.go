@@ -46,7 +46,7 @@ func seedScopeHistory(t *testing.T, f *fixture, mutate ...func(*scopemigration.C
 		Source: scopemigration.NodeRef{Type: "issue", ID: "item"}, Target: scopemigration.NodeRef{Type: "team", ID: scope.ID},
 		Revision: 2, SourceName: "Legacy", Properties: model.LinkProperties{"role": json.RawMessage(`"primary"`)}}
 	rev := model.Natural64(2)
-	source := ontology.Source{Base: ontology.DefaultDocument(), MigrationRevision: &rev}
+	source := ontology.Source{Base: ontology.DeclaredDefaultDocument(), MigrationRevision: &rev}
 	snapshot, problems := source.Candidate(rev)
 	if len(problems) != 0 {
 		t.Fatal(problems)
