@@ -282,6 +282,97 @@ CREATE TABLE records(key TEXT PRIMARY KEY, data BLOB NOT NULL);`)
 	}
 }
 
+func TestQueryOrderOnCommittedRecordChanges(t *testing.T) {
+	ctx := testContext(t)
+	path := filepath.Join(t.TempDir(), "query-order.db")
+	s := openStore(t, ctx, path)
+
+	// SQLite fires an UPDATE trigger even when the assigned values are identical.
+	// Check that topology changes rewrite only rows whose ranks actually change.
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER reject_redundant_rank_write
+BEFORE UPDATE OF query_order, query_kind_order ON objects
+WHEN OLD.query_order = NEW.query_order AND OLD.query_kind_order = NEW.query_kind_order
+BEGIN SELECT RAISE(ABORT, 'unchanged query ranks'); END`); err != nil {
+		t.Fatal(err)
+	}
+	// The trigger checks writes. Observe statements too so a live-only update
+	// cannot spend its deadline ranking every object and updating zero rows.
+	var rankStatements atomic.Int64
+	probe := &queryProbe{observeExec: func(query string) {
+		if strings.Contains(strings.ToLower(query), "query_order") {
+			rankStatements.Add(1)
+		}
+	}}
+	u := url.URL{Scheme: "file", Path: path}
+	connector := queryProbeConnector{base: s.db.Driver(), dsn: u.String() + "?_pragma=busy_timeout(0)&_pragma=synchronous(FULL)&_pragma=foreign_keys(1)", probe: probe}
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.db = sql.OpenDB(connector)
+	lease := getLease(t, ctx, s, driver.LeaseTTL)
+
+	type rank struct {
+		id           string
+		global, kind int
+	}
+	check := func(want ...rank) {
+		t.Helper()
+		rows, err := s.db.QueryContext(ctx, `SELECT key,query_order,query_kind_order FROM objects ORDER BY key`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for _, r := range want {
+			var key string
+			var global, kind int
+			if !rows.Next() {
+				t.Fatalf("missing query ranks for %s: %v", r.id, rows.Err())
+			}
+			if err := rows.Scan(&key, &global, &kind); err != nil {
+				t.Fatal(err)
+			}
+			if key != keyID(testKey(r.id)) || global != r.global || kind != r.kind {
+				t.Fatalf("object %q ranks (%d,%d), want %+v", key, global, kind, r)
+			}
+		}
+		if rows.Next() || rows.Err() != nil {
+			t.Fatalf("unexpected end of query ranks: %v", rows.Err())
+		}
+	}
+	commit := func(changes ...conformance.FixtureChange) {
+		t.Helper()
+		if _, err := conformance.Seed(ctx, s, lease, driver.ChangesetHeader{}, changes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := func(id, kind string) conformance.FixtureChange {
+		return conformance.FixtureChange{Ref: testRef(id), Kind: kind, Op: model.OpCreate, Body: []byte(`{}`)}
+	}
+	a := rank{"a", 1, 1}
+	commit(create("e", "first"), create("a", "first"), create("c", "second"))
+	check(a, rank{"c", 2, 1}, rank{"e", 3, 2})
+	if rankStatements.Swap(0) == 0 {
+		t.Fatal("initial rank assignment was not observed")
+	}
+	commit(conformance.FixtureChange{Ref: testRef("c"), Kind: "second", Op: model.OpPatch, Body: []byte(`{"n":2}`)})
+	check(a, rank{"c", 2, 1}, rank{"e", 3, 2})
+	if calls := rankStatements.Load(); calls != 0 {
+		t.Fatalf("live-only patch issued %d query rank statements", calls)
+	}
+
+	b := create("b", "second")
+	commit(b)
+	check(a, rank{"b", 2, 1}, rank{"c", 3, 2}, rank{"e", 4, 2})
+	commit(conformance.FixtureChange{Ref: b.Ref, Kind: b.Kind, Op: model.OpDelete})
+	check(a, rank{"b", 0, 0}, rank{"c", 2, 1}, rank{"e", 3, 2})
+	commit(b)
+	check(a, rank{"b", 2, 1}, rank{"c", 3, 2}, rank{"e", 4, 2})
+
+	// The replacement leaves e in fourth place globally and first within its kind.
+	commit(conformance.FixtureChange{Ref: testRef("a"), Kind: "first", Op: model.OpDelete}, create("d", "second"))
+	check(rank{"a", 0, 0}, rank{"b", 1, 1}, rank{"c", 2, 2}, rank{"d", 3, 3}, rank{"e", 4, 1})
+}
+
 func TestCurrentQueryReadWorkIncludesFilteredCandidates(t *testing.T) {
 	ctx := testContext(t)
 	s := openStore(t, ctx, filepath.Join(t.TempDir(), "query-accounting.db"))
@@ -346,6 +437,7 @@ func TestCurrentQueryReadWorkIncludesFilteredCandidates(t *testing.T) {
 // counts driver-level query calls and rows returned, including queries issued
 // through a transaction, and retains the exact SQL text for the bounded proof.
 type queryProbe struct {
+	observeExec func(string)
 	calls, rows atomic.Int64
 	mu          sync.Mutex
 	statements  []string
@@ -409,6 +501,13 @@ func (c *queryProbeConn) BeginTx(ctx context.Context, opts sqldriver.TxOptions) 
 	return &queryProbeTx{Tx: tx, probe: c.probe}, nil
 }
 
+func (c *queryProbeConn) ExecContext(ctx context.Context, query string, args []sqldriver.NamedValue) (sqldriver.Result, error) {
+	if c.probe.observeExec != nil {
+		c.probe.observeExec(query)
+	}
+	return c.Conn.(sqldriver.ExecerContext).ExecContext(ctx, query, args)
+}
+
 func (c *queryProbeConn) QueryContext(ctx context.Context, query string, args []sqldriver.NamedValue) (sqldriver.Rows, error) {
 	c.probe.observeStatement(query)
 	rows, err := c.Conn.(sqldriver.QueryerContext).QueryContext(ctx, query, args)
@@ -421,6 +520,17 @@ func (c *queryProbeConn) QueryContext(ctx context.Context, query string, args []
 type queryProbeTx struct {
 	sqldriver.Tx
 	probe *queryProbe
+}
+
+func (t *queryProbeTx) ExecContext(ctx context.Context, query string, args []sqldriver.NamedValue) (sqldriver.Result, error) {
+	if t.probe.observeExec != nil {
+		t.probe.observeExec(query)
+	}
+	execer, ok := t.Tx.(sqldriver.ExecerContext)
+	if !ok {
+		return nil, sqldriver.ErrSkip
+	}
+	return execer.ExecContext(ctx, query, args)
 }
 
 func (t *queryProbeTx) QueryContext(ctx context.Context, query string, args []sqldriver.NamedValue) (sqldriver.Rows, error) {
