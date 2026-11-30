@@ -116,6 +116,9 @@ type Config struct {
 	// NodeReadAccess evaluates the ID in the current authorization snapshot.
 	NodeReadAccess  service.NodeReadAccess
 	NodeWriteAccess service.NodeWriteAccess
+	// ReadPolicyGeneration covers every off-ledger input consulted by the
+	// marked view and event read policies. It comes from the policy owner.
+	ReadPolicyGeneration coreevents.ReadPolicyGeneration
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
 	Authority    string
 	Driver       string
@@ -583,6 +586,14 @@ func ontologyPointAuthorization(store driver.Store, point service.NodeReadAccess
 		}
 		return nil
 	}
+}
+
+// An unrestricted host has no off-ledger event authority that can change.
+func (c Config) eventPolicyGeneration(pointReports bool) coreevents.ReadPolicyGeneration {
+	if c.ReadPolicyGeneration == nil && !pointReports {
+		return coreevents.StaticReadPolicyGeneration
+	}
+	return c.ReadPolicyGeneration
 }
 
 func eventAuthorizationRequired(config Config, authConfig authn.Config) bool {
@@ -1117,7 +1128,8 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Views:                viewReader,
 		Readiness:            config.Readiness,
 		AuthorizeCaller:      reportCaller,
-		BindReadAuthority:    marked && (pointReports || viewReader != nil),
+		BindReadAuthority:    marked && (pointReports || viewReader != nil || config.ParentProjection != nil || config.EpicProgress != nil),
+		ReadPolicyGeneration: config.ReadPolicyGeneration,
 		AuthorizeRead:        viewRead,
 		AuthorizeReadBatch:   viewBatch,
 		EpicProgress:         config.EpicProgress,

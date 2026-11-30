@@ -80,6 +80,29 @@ type ReadMaterializer interface {
 	MaterializeForRead(context.Context, model.Changeset, int) (model.DurableEvent, ImageValidation, error)
 }
 
+// ReadPolicyGeneration samples the host's off-ledger read authority. The host
+// must publish every change to grants, policy installation, saved-view access,
+// and effective expirations atomically with a fresh, never-reused generation.
+// A provider unable to establish a coherent generation returns an error.
+type ReadPolicyGeneration func(context.Context) (uint64, error)
+
+// Current withholds host diagnostics that could identify a protected resource.
+func (source ReadPolicyGeneration) Current(ctx context.Context) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if source != nil {
+		if generation, err := source(ctx); err == nil {
+			return generation, nil
+		}
+	}
+	return 0, &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "read policy generation is unavailable", Retryable: true}}
+}
+
+// StaticReadPolicyGeneration is for hosts with immutable off-ledger authority.
+// The caller separately fences all ledger-backed changes with the graph head.
+func StaticReadPolicyGeneration(context.Context) (uint64, error) { return 0, nil }
+
 type Visibility struct {
 	// A non-nil ActorRefs permits only these IDs in the committed actor's
 	// node-valued caveats. Policies can narrow this set at delivery.

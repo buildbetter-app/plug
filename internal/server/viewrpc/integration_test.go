@@ -177,9 +177,11 @@ func (v revokeAfterViewRun) Run(ctx context.Context, by model.PrincipalRef, req 
 func TestByteRPCRechecksCompletedViewBeforeRelease(t *testing.T) {
 	f := newFixture(t)
 	id := createBead(t, f, "visible while rendering")
+	var generation uint64
 	var revoked bool
 	core, err := viewops.New(f.store, f.lease, viewops.Config{
 		OntologyRevision: model.Natural64(1), BindReadAuthority: true,
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
 		AuthorizeRead: func(_ context.Context, _ model.PrincipalRef, resource model.ResourceRef, _ string) error {
 			if revoked && resource.Ref.ID == id {
 				return &model.Error{Data: model.ErrorData{Code: "forbidden", Hint: id}}
@@ -194,7 +196,10 @@ func TestByteRPCRechecksCompletedViewBeforeRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Bind(registry, revokeAfterViewRun{Service: core, revoke: func() { revoked = true }}); err != nil {
+	if err := Bind(registry, revokeAfterViewRun{Service: core, revoke: func() {
+		generation++
+		revoked = true
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	meta, err := f.store.Meta(t.Context())

@@ -311,11 +311,11 @@ func isDenied(err error) bool {
 	return typed.Data.Code == "forbidden" || typed.Data.Code == "not_found"
 }
 
-// Binding the initial and final ledger head also catches a grant changing
-// while the release pass is checking a later row. Re-running the decisions
-// covers host-owned read policies that can change without a ledger commit.
+// The graph head and host policy generation bind every decision in a report
+// to the same authority, including decisions repeated during release.
 type viewReadAuthority struct {
 	start        driver.Meta
+	policy       uint64
 	rows         []viewReadDecision
 	candidates   []model.ResourceRef
 	batchVisible []bool
@@ -336,12 +336,16 @@ func (s *Service) bindReadAuthority(ctx context.Context, by model.PrincipalRef) 
 	if !s.cfg.BindReadAuthority {
 		return s, nil
 	}
+	generation, err := s.cfg.ReadPolicyGeneration.Current(ctx)
+	if err != nil {
+		return nil, mapped(err)
+	}
 	meta, err := s.store.Meta(ctx)
 	if err != nil {
 		return nil, mapped(err)
 	}
 	request := *s
-	request.readAuthority = &viewReadAuthority{start: meta}
+	request.readAuthority = &viewReadAuthority{start: meta, policy: generation}
 	return &request, nil
 }
 
@@ -388,7 +392,19 @@ func (s *Service) validateReadAuthority(ctx context.Context, by model.PrincipalR
 	if meta.Incarnation != binding.start.Incarnation || meta.Head != binding.start.Head {
 		return changed
 	}
-	return s.admit(ctx, by)
+	if err := s.admit(ctx, by); err != nil {
+		return err
+	}
+	// A later row (or batch member) can revoke an earlier row or the saved
+	// definition without a graph commit. Sample after all policy callbacks.
+	generation, err := s.cfg.ReadPolicyGeneration.Current(ctx)
+	if err != nil {
+		return mapped(err)
+	}
+	if generation != binding.policy {
+		return changed
+	}
+	return nil
 }
 
 func (s *Service) authorize(ctx context.Context, by model.PrincipalRef, row stored) (bool, error) {

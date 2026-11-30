@@ -129,11 +129,12 @@ type Config struct {
 	AuthorizeRead      AuthorizeRead
 	AuthorizeReadBatch AuthorizeReadBatch
 	// BindReadAuthority requires saved definitions and all row decisions to
-	// remain valid through rendering against one current ledger generation.
-	BindReadAuthority bool
-	Views             ViewReader
-	Readiness         ReadinessReader
-	DirectBlockers    DirectBlockerSource
+	// remain valid through rendering against one ledger and host generation.
+	BindReadAuthority    bool
+	ReadPolicyGeneration coreevents.ReadPolicyGeneration
+	Views                ViewReader
+	Readiness            ReadinessReader
+	DirectBlockers       DirectBlockerSource
 	// OntologySource selects the authoritative bead schema on the content reader.
 	OntologySource service.OntologySourceLocator
 	// BootstrapOntology supplies the built-in schema while native import awaits
