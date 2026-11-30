@@ -137,6 +137,90 @@ func TestPullCommittedHistoryAndPartialChangesetResume(t *testing.T) {
 	}
 }
 
+// Revoke the first owner's grant from the second owner's point check. The
+// callback commits on the serving lease, without depending on timing.
+func TestMarkedEventListFencesRevocationAcrossPage(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		inMemory     bool
+		empty        bool
+		revokeOnPass int
+	}{
+		{name: "same_lease_commit", revokeOnPass: 1},
+		{name: "same_lease_commit_during_release", revokeOnPass: 2},
+		{name: "same_lease_commit_filtered_page", empty: true, revokeOnPass: 2},
+		{name: "host_grant_without_graph_write", inMemory: true, revokeOnPass: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t)
+			const grant = "read-grant"
+			f.commit(t, time.Time{}, bead(grant, "allow"))
+			req := request()
+			req.Filter.Resources = []string{"bead/first", "bead/second"}
+			if test.empty {
+				req.Filter.Resources = []string{"bead/unmatched"}
+			}
+			start, err := f.service.List(f.ctx, req)
+			if err != nil || len(start.Events) != 0 || start.Cursor == "" {
+				t.Fatalf("setup cursor: %+v, %v", start, err)
+			}
+			req.After = start.Cursor
+			f.commit(t, time.Time{}, bead("first", "retained secret"), bead("second", "visible"))
+			allowedBefore, revoked, secondChecks := false, false, 0
+			f.reader.Authorization = NodeAuthorization{Store: f.store, Policy: core.AllowAll{}, ReadNode: func(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+				switch ref.ID {
+				case "first":
+					allowed := !revoked
+					if !test.inMemory {
+						rows, err := current.Get(ctx, []model.Ref{model.RefByID(grant, "0")})
+						if err != nil || len(rows) != 1 {
+							t.Fatalf("read grant: %+v, %v", rows, err)
+						}
+						var body struct{ Title string }
+						if err := json.Unmarshal(rows[0].Body, &body); err != nil {
+							t.Fatal(err)
+						}
+						allowed = body.Title == "allow"
+					}
+					if !allowed {
+						return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+					}
+					allowedBefore = true
+				case "second":
+					secondChecks++
+					if secondChecks == test.revokeOnPass {
+						if !allowedBefore {
+							t.Fatal("second event arrived before the retained image was authorized")
+						}
+						revoked = true
+						if !test.inMemory {
+							f.commit(t, time.Time{}, change{id: grant, kind: "bead", op: model.OpPatch, fields: map[string]any{"title": "deny"}, paths: []string{"/title"}})
+						}
+					}
+				}
+				return nil
+			}}
+			page, err := f.service.List(f.ctx, req)
+			var refused *model.Error
+			if !revoked || !errors.As(err, &refused) || refused.Data.Code != "authz_unavailable" || !refused.Data.Retryable ||
+				len(page.Events) != 0 || page.Cursor != "" || page.Reset {
+				t.Fatalf("revocation released a page or continuation: %+v, %v", page, err)
+			}
+			retry, err := f.service.List(f.ctx, req)
+			if err != nil || retry.Cursor == "" || retry.Cursor == start.Cursor || retry.Reset {
+				t.Fatalf("resume from the original cursor: %+v, %v", retry, err)
+			}
+			if test.empty {
+				if len(retry.Events) != 0 {
+					t.Fatalf("filtered retry released events: %+v", retry.Events)
+				}
+			} else if len(retry.Events) != 1 || retry.Events[0].Durable == nil || retry.Events[0].Durable.Resource != "bead/second" {
+				t.Fatalf("retry released the wrong owners: %+v", retry.Events)
+			}
+		})
+	}
+}
+
 func TestPullAcrossChangesetScanPageBoundaries(t *testing.T) {
 	f := newFixture(t)
 	for i := 0; i < 65; i++ {

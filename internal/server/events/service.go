@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	core "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -31,7 +32,40 @@ type Page struct {
 }
 
 func (s Service) List(ctx context.Context, req Request) (Page, error) {
-	return s.read(ctx, "event.list", req)
+	authority, marked := s.Reader.Authorization.(interface {
+		pageAuthority(context.Context) (pageAuthority, error)
+	})
+	if !marked {
+		return s.read(ctx, "event.list", req)
+	}
+	start, err := authority.pageAuthority(ctx)
+	if err != nil {
+		return Page{}, err
+	}
+	page, err := s.read(ctx, "event.list", req)
+	if err != nil {
+		return Page{}, err
+	}
+	// A host callback may change an in-memory grant without advancing the
+	// ledger. Reproject the complete bounded request before release, including
+	// filtered events whose visibility determines the continuation position.
+	current, err := s.read(ctx, "event.list", req)
+	if err != nil {
+		return Page{}, err
+	}
+	if !reflect.DeepEqual(current, page) {
+		return Page{}, pageAuthorityChanged()
+	}
+	// A committed grant change anywhere in either scan invalidates the page,
+	// even if both happened to produce the same empty result or cursor.
+	end, err := authority.pageAuthority(ctx)
+	if err != nil {
+		return Page{}, err
+	}
+	if end != start {
+		return Page{}, pageAuthorityChanged()
+	}
+	return current, nil
 }
 func (s Service) Poll(ctx context.Context, req Request) (Page, error) {
 	return s.read(ctx, "event.subscribe", req)

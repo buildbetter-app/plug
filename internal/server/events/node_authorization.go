@@ -12,8 +12,8 @@ import (
 )
 
 // NodeAuthorization intersects a marked ledger's event policy with the point
-// policy. Each event gets one current snapshot, including when an already
-// queued event is checked again immediately before delivery.
+// policy. Each event uses a current snapshot. A pull page also validates
+// that these snapshots still belong to the same generation at release.
 type NodeAuthorization struct {
 	Policy interface {
 		core.Authorization
@@ -22,6 +22,33 @@ type NodeAuthorization struct {
 	Restricted func() bool
 	Store      driver.Store
 	ReadNode   func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error
+}
+
+type pageAuthority struct {
+	incarnation string
+	head        model.Revision
+	leaseEpoch  uint64
+}
+
+func (a NodeAuthorization) pageAuthority(ctx context.Context) (pageAuthority, error) {
+	if a.Store == nil {
+		return pageAuthority{}, core.ErrResourceAuthorization
+	}
+	health, err := a.Store.Health(ctx)
+	if err != nil {
+		return pageAuthority{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return pageAuthority{}, err
+	}
+	if health.Role != "active" || health.Incarnation == "" || health.Head.Validate() != nil {
+		return pageAuthority{}, pageAuthorityChanged()
+	}
+	return pageAuthority{incarnation: health.Incarnation, head: health.Head, leaseEpoch: health.LeaseEpoch}, nil
+}
+
+func pageAuthorityChanged() error {
+	return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Retryable: true, Hint: "retry the request with current event page authority"}}
 }
 
 func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, event model.DurableEvent) (core.Visibility, error) {
