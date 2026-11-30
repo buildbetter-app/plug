@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	core "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -31,7 +32,31 @@ type Page struct {
 }
 
 func (s Service) List(ctx context.Context, req Request) (Page, error) {
-	return s.read(ctx, "event.list", req)
+	validate, err := BindDeliveryAuthority(ctx, s.Reader.Authorization)
+	if err != nil {
+		return Page{}, err
+	}
+	if validate == nil {
+		return s.read(ctx, "event.list", req)
+	}
+	page, err := s.read(ctx, "event.list", req)
+	if err != nil {
+		return Page{}, err
+	}
+	// Recheck the full projection, including the continuation for filtered events.
+	current, err := s.read(ctx, "event.list", req)
+	if err != nil {
+		return Page{}, err
+	}
+	if !reflect.DeepEqual(current, page) {
+		return Page{}, pageAuthorityChanged()
+	}
+	// A graph or host policy change during either scan invalidates the page,
+	// even when both scans produced the same events and cursor.
+	if err := validate(); err != nil {
+		return Page{}, err
+	}
+	return current, nil
 }
 func (s Service) Poll(ctx context.Context, req Request) (Page, error) {
 	return s.read(ctx, "event.subscribe", req)

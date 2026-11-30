@@ -2433,3 +2433,95 @@ func TestGuardedReadyBeadDetachesNestedFieldsAndLinkMetadata(t *testing.T) {
 		t.Fatalf("independent guarded reader saw a changed value: %+v %v", again, err)
 	}
 }
+
+// markerCloseStore fails the snapshot a marker check reads on. closeErr is
+// returned by that snapshot's Close after it really closes, and observeErr, when
+// set, fails the marker observation itself.
+type markerCloseStore struct {
+	driver.Store
+	closeErr, observeErr error
+	reads, closes        int
+}
+
+func (s *markerCloseStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+	reader, err := s.Store.Read(ctx, view)
+	if err != nil {
+		return nil, err
+	}
+	s.reads++
+	return &markerCloseReader{Reader: reader, owner: s}, nil
+}
+
+type markerCloseReader struct {
+	driver.Reader
+	owner *markerCloseStore
+}
+
+func (r *markerCloseReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	if r.owner.observeErr != nil {
+		return nil, r.owner.observeErr
+	}
+	return r.Reader.Observe(ctx, keys)
+}
+
+func (r *markerCloseReader) Close() error {
+	r.owner.closes++
+	return errors.Join(r.Reader.Close(), r.owner.closeErr)
+}
+
+// The marker check reads one snapshot and must release it cleanly before its
+// answer is reported or remembered. A close that fails is a failed check, not a
+// cached "unmarked".
+func TestNodeMarkerCheckFailsClosedWhenItsSnapshotWillNotClose(t *testing.T) {
+	f := setup(t)
+	create(t, f, "seeded") // a nonzero head, so the empty-ledger shortcut cannot answer
+	ctx := context.Background()
+	closeFault := errors.New("snapshot close fault")
+	store := &markerCloseStore{Store: f.store, closeErr: closeFault}
+	svc := New(store, f.lease, f.writer, WithOntology(NewOntology(nil)))
+
+	marked, err := svc.NodeReferencesEnabled(ctx)
+	if marked || !errors.Is(err, closeFault) || store.reads != 1 || store.closes != 1 {
+		t.Fatalf("a marker check over a snapshot that will not close: marked=%v err=%v reads=%d closes=%d", marked, err, store.reads, store.closes)
+	}
+	if cached := svc.nodeReferenceEpoch.Load(); cached != nil {
+		t.Fatalf("a failed close cached the marker answer: %+v", cached)
+	}
+	// Nothing was remembered, so the next check reads again and fails the same way.
+	if marked, err = svc.NodeReferencesEnabled(ctx); marked || !errors.Is(err, closeFault) || store.reads != 2 || store.closes != 2 {
+		t.Fatalf("a repeated check was answered from a failed observation: marked=%v err=%v reads=%d closes=%d", marked, err, store.reads, store.closes)
+	}
+	// Every caller of the check sees the failure, not a default answer.
+	if _, err = svc.PresenceDeliveryRecheck(ctx); !errors.Is(err, closeFault) {
+		t.Fatalf("presence recheck lost the marker check failure: %v", err)
+	}
+	// Once the snapshot closes cleanly the answer is reported and then cached.
+	store.closeErr = nil
+	reads := store.reads
+	if marked, err = svc.NodeReferencesEnabled(ctx); err != nil || marked || store.reads != reads+1 {
+		t.Fatalf("a clean close did not answer: marked=%v err=%v reads=%d", marked, err, store.reads)
+	}
+	if cached := svc.nodeReferenceEpoch.Load(); cached == nil || cached.enabled {
+		t.Fatalf("a clean close did not cache the unmarked answer: %+v", cached)
+	}
+	if marked, err = svc.NodeReferencesEnabled(ctx); err != nil || marked || store.reads != reads+1 {
+		t.Fatalf("a cached answer read the ledger again: marked=%v err=%v reads=%d", marked, err, store.reads)
+	}
+}
+
+// A failure of the observation itself is the cause to report; the failed close
+// that follows it must not replace it, and still must not be cached.
+func TestNodeMarkerCheckKeepsTheObservationErrorWhenCloseAlsoFails(t *testing.T) {
+	f := setup(t)
+	create(t, f, "seeded")
+	observeFault, closeFault := errors.New("marker observation fault"), errors.New("snapshot close fault")
+	store := &markerCloseStore{Store: f.store, observeErr: observeFault, closeErr: closeFault}
+	svc := New(store, f.lease, f.writer, WithOntology(NewOntology(nil)))
+	marked, err := svc.NodeReferencesEnabled(context.Background())
+	if marked || !errors.Is(err, observeFault) || errors.Is(err, closeFault) || store.closes != 1 {
+		t.Fatalf("the close error replaced the observation error: marked=%v err=%v closes=%d", marked, err, store.closes)
+	}
+	if cached := svc.nodeReferenceEpoch.Load(); cached != nil {
+		t.Fatalf("a failed observation was cached: %+v", cached)
+	}
+}

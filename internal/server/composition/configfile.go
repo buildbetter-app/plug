@@ -52,6 +52,7 @@ func ParseConfig(data []byte) (Config, error) {
 	// The local administrator may select an existing protected source identity.
 	// The file supplies no executable binding, source body or authorization;
 	// Open validates the durable source before admitting requests.
+	var defaultScope model.ScopeSelector
 	for key, raw := range values {
 		switch key {
 		case "driver":
@@ -64,6 +65,10 @@ func ParseConfig(data []byte) (Config, error) {
 			config.Address, err = configString(raw, key)
 		case "project":
 			config.Project, err = configString(raw, key)
+		case "defaultScope.type":
+			defaultScope.Type, err = configString(raw, key)
+		case "defaultScope.id":
+			defaultScope.ID, err = configString(raw, key)
 		case "ui":
 			config.UI, err = configBool(raw, key)
 		case "rollback_window":
@@ -88,6 +93,14 @@ func ParseConfig(data []byte) (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
+	}
+	_, typeSet := values["defaultScope.type"]
+	_, idSet := values["defaultScope.id"]
+	if typeSet || idSet {
+		if err := defaultScope.Validate(); err != nil {
+			return Config{}, fmt.Errorf("composition: invalid defaultScope: %w", err)
+		}
+		config.DefaultScope = &defaultScope
 	}
 	if strings.TrimSpace(config.Project) == "" {
 		return Config{}, errors.New("composition: project must not be empty")
@@ -206,7 +219,7 @@ func parseConfigMap(data []byte) (map[string]configValue, error) {
 }
 
 func validSection(key string) bool {
-	return key == "storage" || key == "server" || key == "auth" || key == "ontology"
+	return key == "storage" || key == "server" || key == "auth" || key == "ontology" || key == "defaultScope"
 }
 
 func canonicalConfigKey(key string) (string, bool) {
@@ -225,10 +238,8 @@ func canonicalConfigKey(key string) (string, bool) {
 		return "ui", true
 	case "rollback_window", "server.rollback_window":
 		return "rollback_window", true
-	case "auth.mode":
-		return "auth.mode", true
-	case "ontology.source":
-		return "ontology.source", true
+	case "auth.mode", "ontology.source", "defaultScope.type", "defaultScope.id":
+		return key, true
 	default:
 		return "", false
 	}

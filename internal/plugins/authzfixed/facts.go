@@ -12,6 +12,14 @@ type Team struct {
 	InstallationID string
 	Active         bool
 }
+
+// NodeScope is registered by immutable graph ID and actual node type. The
+// current ontology determines whether that type and status admit a scope.
+type NodeScope struct {
+	Ref                  model.Ref
+	InstallationID, Type string
+}
+
 type Project struct {
 	Ref                  model.Ref
 	InstallationID, Name string
@@ -21,10 +29,11 @@ type Project struct {
 // Facts is a validation input for a complete installation snapshot, not a
 // management API or a permission cache. A host records/maintains source facts.
 type Facts struct {
-	Namespace authz.Namespace
-	Teams     []Team
-	Projects  []Project
-	Grants    []authz.Grant
+	Namespace  authz.Namespace
+	Teams      []Team
+	Projects   []Project
+	Grants     []authz.Grant
+	NodeScopes []NodeScope `json:",omitempty"`
 }
 
 func (f Facts) Validate() error {
@@ -46,14 +55,26 @@ func (f Facts) Validate() error {
 		kinds[p.Ref.ID] = authz.ProjectScope
 		names[p.Name] = true
 	}
+	nodes := map[string]bool{}
+	for _, node := range f.NodeScopes {
+		if authz.CanonicalRef(node.Ref) != nil || !authz.ValidID(node.Type) || node.InstallationID != f.Namespace.InstallationID || nodes[node.Ref.ID] {
+			return fmt.Errorf("invalid node scope registration")
+		}
+		nodes[node.Ref.ID] = true
+	}
 	tuples := map[string]bool{}
 	for _, g := range f.Grants {
-		if g.Subject.Validate() != nil || g.Scope.Validate() != nil || kinds[g.Scope.Ref.ID] != g.Scope.Kind {
+		known := kinds[g.Scope.Ref.ID] == g.Scope.Kind
+		if g.Scope.Kind == authz.NodeScope {
+			known = nodes[g.Scope.Ref.ID]
+		}
+		if g.Subject.Validate() != nil || g.Scope.Validate() != nil || !known {
 			return fmt.Errorf("invalid or unknown grant scope/subject")
 		}
-		valid := g.Subject.Kind == "user" && ((g.Scope.Kind == authz.AuthorityScope && g.Role == "admin") || (g.Scope.Kind == authz.ProjectScope && g.Role == "involved") || (g.Scope.Kind == authz.TeamScope && g.Role == "member"))
+		involvement := g.Scope.Kind == authz.ProjectScope || g.Scope.Kind == authz.NodeScope
+		valid := g.Subject.Kind == "user" && ((g.Scope.Kind == authz.AuthorityScope && g.Role == "admin") || (involvement && g.Role == "involved") || (g.Scope.Kind == authz.TeamScope && g.Role == "member"))
 		if g.Subject.Kind == "team" {
-			valid = kinds[g.Subject.ID] == authz.TeamScope && g.Scope.Kind == authz.ProjectScope && g.Role == "involved"
+			valid = kinds[g.Subject.ID] == authz.TeamScope && involvement && g.Role == "involved"
 		}
 		if !valid {
 			return fmt.Errorf("unsupported grant form")
@@ -81,6 +102,15 @@ func ValidateRegistryUpdate(before, after Facts) error {
 	}
 	if before.Namespace.StoreID != after.Namespace.StoreID || before.Namespace.Incarnation != after.Namespace.Incarnation || before.Namespace.InstallationID != after.Namespace.InstallationID || before.Namespace.Authority.ID != after.Namespace.Authority.ID {
 		return fmt.Errorf("authority/installation changes are unsupported")
+	}
+	registered := map[string]string{}
+	for _, v := range after.NodeScopes {
+		registered[v.Ref.ID] = v.Type
+	}
+	for _, v := range before.NodeScopes {
+		if registered[v.Ref.ID] != v.Type {
+			return fmt.Errorf("node grant identity cannot be removed or rebound")
+		}
 	}
 	byName := map[string]string{}
 	for _, p := range after.Projects {

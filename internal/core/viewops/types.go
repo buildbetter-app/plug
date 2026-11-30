@@ -123,11 +123,24 @@ func PinnedDirectBlockers(locate service.OntologySourceLocator, store ReadStore)
 const DirectBlockerExplainLimit = 100
 
 type Config struct {
+	// AuthorizeCaller checks principal eligibility on a marked host with no
+	// resource policy. Such a host can admit an unrestricted caller directly.
+	AuthorizeCaller    func(model.PrincipalRef) error
 	AuthorizeRead      AuthorizeRead
 	AuthorizeReadBatch AuthorizeReadBatch
-	Views              ViewReader
-	Readiness          ReadinessReader
-	DirectBlockers     DirectBlockerSource
+	// BindReadAuthority requires saved definitions and all row decisions to
+	// remain valid through rendering against one ledger and host generation.
+	BindReadAuthority    bool
+	ReadPolicyGeneration coreevents.ReadPolicyGeneration
+	// RequireWatchReadPolicyGeneration keeps marked watches fail-closed when
+	// their saved-view reader is supplied by a host without an explicit,
+	// verifiable policy-generation source. Ordinary view reads may use the
+	// immutable static generation fallback, but a watch cannot safely resume
+	// against host grants it cannot revalidate.
+	RequireWatchReadPolicyGeneration bool
+	Views                            ViewReader
+	Readiness                        ReadinessReader
+	DirectBlockers                   DirectBlockerSource
 	// OntologySource selects the authoritative bead schema on the content reader.
 	OntologySource service.OntologySourceLocator
 	// BootstrapOntology supplies the built-in schema while native import awaits
@@ -192,6 +205,7 @@ type EpicProgressAuthority struct {
 type WatchBinding = coreevents.ViewBinding
 
 type Service struct {
+	readAuthority    *viewReadAuthority // populated only on a request-local copy
 	identityVerifier *scopemigration.IdentityVerifier
 	store            ReadStore
 	lease            driver.ActiveLease
@@ -298,6 +312,7 @@ type Group struct {
 }
 
 type Result struct {
+	validateRelease func(context.Context) error
 	// Count is present, including zero, only for an explicit CountOnly run.
 	Count      *int                         `json:"count,omitempty"`
 	Items      []Bead                       `json:"items"`
@@ -305,6 +320,15 @@ type Result struct {
 	AsOf       AsOf                         `json:"asOf"`
 	Groups     []Group                      `json:"groups,omitempty"`
 	Projection *coreevents.ProjectionStatus `json:"projection,omitempty"`
+}
+
+// ValidateRelease repeats a marked report's read checks after a transport has
+// finished preparing its response, including grouped continuation parameters.
+func (r Result) ValidateRelease(ctx context.Context) error {
+	if r.validateRelease == nil {
+		return nil
+	}
+	return r.validateRelease(ctx)
 }
 
 type ExplainRequest struct {

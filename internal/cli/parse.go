@@ -21,6 +21,7 @@ Shared server:
   server --local         Start a disposable loopback server with embedded UI
 
 Commands:
+  hello                    Show server information and its visible default scope
   brief [--budget-tokens N]
   claim-next [--type TYPE]
   memory list [--query TEXT] [--limit N] [--cursor TOKEN]
@@ -157,7 +158,7 @@ func ParseCommand(args []string) (Command, error) {
 	} else if name == "history-diff" {
 		name = "history.diff"
 	}
-	allowed := map[string]bool{"ready": true, "get": true, "create": true, "claim": true, "update": true, "comment": true, "close": true, "reopen": true, "defer": true, "cancel": true, "fail": true, "link": true, "unlink": true, "batch": true, "history": true, "history.get": true, "history.diff": true, "health": true, "dump": true, "restore": true}
+	allowed := map[string]bool{"ready": true, "get": true, "create": true, "claim": true, "update": true, "comment": true, "close": true, "reopen": true, "defer": true, "cancel": true, "fail": true, "link": true, "unlink": true, "batch": true, "history": true, "history.get": true, "history.diff": true, "hello": true, "health": true, "dump": true, "restore": true}
 	if !allowed[name] {
 		return Command{}, fmt.Errorf("unsupported command %q", name)
 	}
@@ -223,7 +224,7 @@ func ParseCommand(args []string) (Command, error) {
 		add(&to, "to")
 		fs.StringVar(&from, "from-revision", "", "from revision")
 		fs.StringVar(&to, "to-revision", "", "to revision")
-	case "health":
+	case "health", "hello":
 	}
 	write := name == "create" || name == "update" || name == "claim" || name == "comment" || name == "close" || name == "reopen" || name == "defer" || name == "cancel" || name == "fail" || name == "link" || name == "unlink" || name == "batch"
 	if write {
@@ -423,6 +424,9 @@ func ParseCommand(args []string) (Command, error) {
 			return c, fmt.Errorf("--to: %w", err)
 		}
 		p["fromRevision"], p["toRevision"] = fromValue, toValue
+	}
+	if name == "hello" {
+		c.Method = "server.hello"
 	}
 	if name == "health" {
 		c.Method = "admin.health"

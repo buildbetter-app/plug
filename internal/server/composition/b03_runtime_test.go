@@ -647,6 +647,9 @@ func TestConfiguredEventReaderHonorsOrdinaryAndConditionResourceDenial(t *testin
 	policy := &configuredEventPolicy{}
 	runtime := openConfiguredRuntime(t, func(config *Config) {
 		config.EventAuthorization = policy
+		config.NodeReadAccess = func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+			return errors.New("unmarked events must use the independent event policy")
+		}
 		config.Ontology.AuthorizeRead = func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil }
 	})
 	transport := inprocess.New(runtime.RPC)

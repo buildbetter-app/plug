@@ -150,9 +150,26 @@ func contains(values []string, want string) bool {
 }
 
 func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest) (Result, error) {
-	if err := s.admit(ctx, by); err != nil {
+	request, err := s.bindReadAuthority(ctx, by)
+	if err != nil {
 		return Result{}, err
 	}
+	result, err := request.run(ctx, by, req)
+	if err != nil {
+		return Result{}, err
+	}
+	if request.readAuthority != nil {
+		result.validateRelease = func(ctx context.Context) error {
+			return request.validateReadAuthority(ctx, by)
+		}
+		if err := result.ValidateRelease(ctx); err != nil {
+			return Result{}, err
+		}
+	}
+	return result, nil
+}
+
+func (s *Service) run(ctx context.Context, by model.PrincipalRef, req RunRequest) (Result, error) {
 	definition, err := s.resolve(ctx, by, req.ViewID, req.Definition)
 	if err != nil {
 		return Result{}, err
@@ -251,7 +268,7 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 		for _, row := range queryOrder {
 			refs = append(refs, model.ResourceRef{Kind: "bead", Ref: row.record.Ref})
 		}
-		ctx, _ = coreservice.WithReadBatchSession(ctx, refs)
+		ctx = s.withReadBatch(ctx, refs)
 		if (req.CountOnly || typeSummary) && s.cfg.AuthorizeReadBatch != nil {
 			decisions, err := s.cfg.AuthorizeReadBatch(ctx, by, refs)
 			if err != nil {
@@ -259,6 +276,9 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 			}
 			if len(decisions) != len(refs) {
 				return Result{}, failure("authz_unavailable", "batch read authorization returned incomplete decisions")
+			}
+			if binding := s.readAuthority; binding != nil {
+				binding.batchVisible = append([]bool(nil), decisions...)
 			}
 			for i, ref := range refs {
 				authorized[ref.Ref.ID] = decisions[i]
@@ -743,9 +763,21 @@ func cloneMetadata(input map[string]json.RawMessage) map[string]any {
 }
 
 func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req ExplainRequest) (ExplainResult, error) {
-	if err := s.admit(ctx, by); err != nil {
+	request, err := s.bindReadAuthority(ctx, by)
+	if err != nil {
 		return ExplainResult{}, err
 	}
+	result, err := request.explain(ctx, by, req)
+	if err != nil {
+		return ExplainResult{}, err
+	}
+	if err := request.validateReadAuthority(ctx, by); err != nil {
+		return ExplainResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) explain(ctx context.Context, by model.PrincipalRef, req ExplainRequest) (ExplainResult, error) {
 	if strings.TrimSpace(req.ViewID) == "" || strings.TrimSpace(req.ItemID) == "" || req.ViewID != strings.TrimSpace(req.ViewID) || req.ItemID != strings.TrimSpace(req.ItemID) {
 		return ExplainResult{}, failure("invalid_params", "viewId and itemId are required")
 	}

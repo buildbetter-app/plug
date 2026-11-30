@@ -543,6 +543,22 @@ equal-scope rule must make overlay selection explicit. No read path may use a
 project string as its final authority. Historical reads select membership at their pinned revision. Use the legacy
 field before `R` and the pinned relation and edge history from `R` onward.
 
+### Point authorization and receipt replay
+
+A reader who can read a child receives its full canonical ID. Legacy
+parent-counter IDs such as `FOO.1` reveal the creation parent's ID spelling,
+including after reparenting. This disclosure is accepted. New ordinary
+hexadecimal IDs and project-abbreviation prefixes do not embed a parent ID.
+The actual parent, links and `PrefixDecision.Parent` each require the
+corresponding endpoint's current read grant.
+
+A committed write returns success even if a subsequent read check fails.
+Project graph data in the reply with the caller's current read permissions.
+For a same-caller replay with unchanged permissions, the returned result
+bytes are identical. If permissions change, project the replay under the
+current grants and leave the stored receipt intact. Apply the same disclosure
+rules to dry-run results and validation diagnostics.
+
 ## Cursor and scope commitments
 
 Every opaque list, view, history, event, and watch cursor carries a signed
@@ -961,6 +977,30 @@ live server working until the migration boundary.
    In one changeset, create a scopeable node, publish its declared membership
    edge and bind the creation-time prefix decision to the same verified
    scope. Check the membership and grant again at publication and on replay.
+   The migrated catalog accepts `_meta.scope` on server discovery, ontology
+   reads and supported graph writes as each handler acquires a pinned scope
+   reader. For a named create, `membership` supplies `relation` and
+   `properties` and `_meta.scope` supplies the target. Within a transaction,
+   a create can supply its own typed `membership.target`. Each committed
+   membership binds the immutable target ID to its creation decision. Before
+   cutover the deployed ledger continues to use its legacy catalog. Slice 9
+   requires the complete public method and consumer inventory to switch.
+   A YAML `defaultScope` map has exactly `type` and `id`. Discovery only
+   returns that default after checking access to the active scope node.
+   Scoped creation publishes the node, allocation, slug and validated membership
+   in one revision. Deleting either endpoint of an active membership or moving
+   its target to an ineligible status requires retiring or reassigning that edge.
+   Slice 5 refuses these requests while the edge is active and allows a proven
+   zero-edge retirement. Implement atomic reassignment and edge archival in
+   slice 6, and rehearse both before the slice 9 cutover.
+   Inventory the public and embedded read paths, including CLI and HTTPS
+   adapters, historical records of every kind, cycles, briefs, views, events,
+   watches and exports. Exercise each projection with current grants and
+   again after revocation.
+   At the checkpoint compare-and-swap, carry certified coverage across
+   receipt-only or audit-only writes when the observed physical generation
+   matches and all scope inputs are identical. A change to a member, field
+   or edge invalidates the proof, including when it races a receipt write.
 6. **Core reads and writes.** Convert ready, list, history, claim, blocked,
    cycles, gates, brief, compact, and workflow joins to generic scope
    selection. Add cursor commitments, scope budgets and claim rechecks.
@@ -978,7 +1018,9 @@ live server working until the migration boundary.
 7. **Views, events, transports, and UI.** Update view and watch dependencies,
    event projections, HTTP/WebSocket/stdio/MCP adapters, CLI selectors, and
    typed scope results. Stage all client changes for activation in slice 9.
-   Exercise them together against the rehearsal server.
+   Exercise them together against the rehearsal server. Qualify event list,
+   watch and CLI export across the migration revision using the audit
+   representation produced by slice 9.
 8. **Beads import restriction.** Gate forward import on `beads-import`, verify
    provenance and typed routing on cold recovery, and separate the forward
    provenance verifier from reverse execution before slice 10.
@@ -1011,6 +1053,23 @@ live server working until the migration boundary.
    and both removed-form errors before reopening traffic. Compare ready, list,
    claim, view, event and installed-workflow readbacks against the rehearsed
    expectations, including a cold restart and a warm ordinary close.
+
+   Point-authorization completeness: every read surface that emits record IDs,
+   endpoints or edge properties honors point read access, with a per-surface
+   denial regression; gated before slice 9 publishes R. Slice 5 owns this gate.
+
+   Full event export from origin across R must succeed for an authorized caller
+   on CLI and RPC, with correct per-record redaction for a restricted caller.
+   Slice 9 owns the publisher representation and slice 7 owns transport
+   consumption. Gate this before publishing R.
+
+   Before publishing R, the slice 9 publisher must emit an audit representation
+   that the slice 7 transports can replay. On a rehearsal copy, read events
+   from their origin and resume from a pre-R cursor across the migration.
+   Check that authorized events arrive in order and that revoking an endpoint
+   hides its ID and the edge properties. The current rehearsal publisher records
+   a wildcard changed path without event descriptors. CLI export from the
+   beginning currently stops at that revision.
 
    Slice 9 must qualify a Plug-native head backup and restore at live size on
    a copy of the live ledger before publishing `R`. At revision 3080 the head

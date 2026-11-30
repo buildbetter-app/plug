@@ -72,7 +72,12 @@ func newCheckerWithClock(ctx context.Context, store driver.Store, lease driver.A
 		}
 		chain.Rules = append(chain.Rules, &lifecycleRuleSet{namespace: ns, ref: config.LifecyclePolicy.Ref})
 	}
+	identity, err := service.BindNodeIdentity(ctx, store, meta.Incarnation)
+	if err != nil {
+		return nil, fmt.Errorf("authzrpc: bind migration epoch: %w", err)
+	}
 	checker := &Checker{chain: chain, source: config.Facts, caller: caller, store: store, lease: lease, hierarchy: config.Hierarchy, now: now, ontology: ontology}
+	checker.boundIdentity = identity
 	checker.lifecycle = config.LifecyclePolicy != nil
 	if mutable, ok := config.Facts.(*MutableFacts); ok {
 		if err := mutable.bind(ctx, store, lease, ns); err != nil {

@@ -1,6 +1,7 @@
 package events
 
 import (
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -9,6 +10,35 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
+
+// IsStandaloneEdge identifies events whose images describe the relation itself.
+// Its source node is the public event resource. A denial of its target must
+// suppress the whole event even when a watch has already seen that source.
+func IsStandaloneEdge(event model.DurableEvent) bool {
+	return event.Type == model.EventEdgeCreated || strings.HasPrefix(event.Resource, "edge/")
+}
+
+// ProjectEvent applies the image and provenance decision at list, enqueue and
+// delivery. The caller retains its original for later authorization decisions.
+func ProjectEvent(original model.DurableEvent, visibility Visibility) (model.DurableEvent, error) {
+	event := original
+	event.Before, event.After = visibility.Before, visibility.After
+	if visibility.ActorRefs != nil {
+		actor, _, err := event.Principal.ProjectNodeRefs(func(ref model.Ref) (bool, error) { return visibility.ActorRefs[ref.ID], nil })
+		if err != nil {
+			return model.DurableEvent{}, err
+		}
+		event.Principal = actor
+	}
+	event, err := cloneDurable(event)
+	if err != nil {
+		return model.DurableEvent{}, fmt.Errorf("invalid authorized event: %w", err)
+	}
+	if err := maskRelationPaths(original, &event, visibility.Redacted); err != nil {
+		return model.DurableEvent{}, err
+	}
+	return event, nil
+}
 
 // Ordinary event provenance carries endpoint IDs and property names independently
 // of its images. Apply the same visibility decision to each spelling that leaves
@@ -37,7 +67,7 @@ func maskRelationPaths(original model.DurableEvent, visible *model.DurableEvent,
 	recordRelationVisibility(allowed, source.After, visible.After)
 	hidden := func(path string) bool {
 		// Legacy provenance strips the leading slash from the changed pointer.
-		if strings.HasPrefix(path, "links/") {
+		if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "link:") {
 			path = "/" + path
 		}
 		return structuredRelationPath(path) && !allowed[path]
@@ -60,7 +90,9 @@ func hasStructuredRelationPath(event *model.DurableEvent) bool {
 }
 
 func structuredRelationPath(path string) bool {
-	return strings.HasPrefix(path, "/links/") || strings.HasPrefix(path, "links/") || strings.HasPrefix(path, "link:")
+	key := strings.TrimPrefix(path, "/")
+	return strings.HasPrefix(key, "links/") || strings.HasPrefix(key, "link:") ||
+		key == "parent" || strings.HasPrefix(key, "parent/") || key == "parentMetadata" || strings.HasPrefix(key, "parentMetadata/")
 }
 
 // Iterate normalized event images. A partially masked endpoint cannot attest
@@ -96,6 +128,12 @@ func recordRelationVisibility(allowed map[string]bool, original, visible map[str
 	record := func(path string, readable bool) {
 		if previous, exists := allowed[path]; !exists || previous {
 			allowed[path] = readable
+		}
+	}
+	if parent := original["parent"]; parent != nil {
+		record("/parent", reflect.DeepEqual(parent, visible["parent"]))
+		if metadata := original["parentMetadata"]; metadata != nil {
+			record("/parentMetadata", reflect.DeepEqual(parent, visible["parent"]) && reflect.DeepEqual(metadata, visible["parentMetadata"]))
 		}
 	}
 	for endpoint, properties := range imageRelations(original) {

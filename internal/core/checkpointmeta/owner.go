@@ -209,3 +209,44 @@ func (owner Owner) Validate(key string, payload []byte) error {
 	}
 	return nil
 }
+
+// WorkflowReceipt is the workflow checkpoint owner's persisted replay record.
+type WorkflowReceipt struct {
+	Principal     string          `json:"principal"`
+	PrincipalHash string          `json:"principalHash"`
+	Agent         string          `json:"agent,omitempty"`
+	Project       string          `json:"project"`
+	Plugin        string          `json:"plugin"`
+	Instance      string          `json:"instance"`
+	Incarnation   string          `json:"incarnation"`
+	Method        string          `json:"method"`
+	Key           string          `json:"key"`
+	Digest        string          `json:"digest"`
+	RunID         string          `json:"runId,omitempty"`
+	ItemID        string          `json:"itemId,omitempty"`
+	Terminal      bool            `json:"terminal,omitempty"`
+	ExpiresAt     time.Time       `json:"expiresAt"`
+	Result        json.RawMessage `json:"result"`
+	// CloseScope is the authorized membership of the item that completed the run.
+	CloseScope *model.ScopeSelector `json:"closeScope,omitempty"`
+}
+
+// WorkflowAudit is the durable, identity-only lifecycle ledger. It carries no
+// title, field, comment, claim, or run body, so ephemeral deletion remains
+// outside permanent bead history while P45 deletion/GC provenance survives.
+type WorkflowAudit struct {
+	Event         string    `json:"event"`
+	At            time.Time `json:"at"`
+	Principal     string    `json:"principal"`
+	PrincipalHash string    `json:"principalHash"`
+	Agent         string    `json:"agent,omitempty"`
+	Project       string    `json:"project"`
+	Plugin        string    `json:"plugin"`
+	Instance      string    `json:"instance"`
+	Incarnation   string    `json:"incarnation"`
+	Method        string    `json:"method"`
+	Key           string    `json:"key"`
+	Digest        string    `json:"digest"`
+	RunID         string    `json:"runId,omitempty"`
+	ItemID        string    `json:"itemId,omitempty"`
+}

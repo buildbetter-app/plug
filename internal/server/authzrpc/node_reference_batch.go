@@ -26,3 +26,12 @@ func (s *GuardedService) WorkflowNodeReplayAvailable() bool {
 	delegate, ok := s.delegate.(interface{ WorkflowNodeReplayAvailable() bool })
 	return ok && delegate.WorkflowNodeReplayAvailable()
 }
+
+func (s *GuardedService) ProjectCommitResults(ctx context.Context, by model.PrincipalRef, results []model.OpResult, memoryWrite bool) ([]model.OpResult, bool) {
+	if delegate, ok := s.delegate.(interface {
+		ProjectCommitResults(context.Context, model.PrincipalRef, []model.OpResult, bool) ([]model.OpResult, bool)
+	}); ok {
+		return delegate.ProjectCommitResults(ctx, by, results, memoryWrite)
+	}
+	return nil, false
+}

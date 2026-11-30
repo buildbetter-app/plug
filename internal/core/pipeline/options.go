@@ -35,6 +35,7 @@ type PostBinding struct {
 }
 
 type config struct {
+	memberPolicy        func(context.Context, port.SnapshotReader) (MemberPolicy, error)
 	nameEdits           func(context.Context, port.SnapshotReader, []NameEdit) error
 	identityEpoch       func(context.Context, port.SnapshotReader) (bool, error)
 	creationContext     CreationContextSource
@@ -74,8 +75,8 @@ func WithIdentityEpoch(check func(context.Context, port.SnapshotReader) (bool, e
 // NameEdit records the writer of a marked name and whether its final value
 // differs from the committed value. Ordered operations can touch it twice.
 type NameEdit struct {
-	Type, Setter string
-	Changed      bool
+	Type, Setter, Overlay string
+	Changed               bool
 }
 
 // WithNameEditPolicy validates edits to existing core names against the
@@ -85,6 +86,18 @@ func WithNameEditPolicy(check func(context.Context, port.SnapshotReader, []NameE
 }
 
 func WithOntology(o port.Ontology) Option { return func(c *config) { c.ontology = o } }
+
+// MemberPolicy is pinned to one prepared transaction. It returns the
+// governing workflow and every consulted endpoint, and checks final activity
+// before an existing endpoint can be retired.
+type MemberPolicy interface {
+	ResolveOverlay(context.Context, string, *model.ScopeSelector) (string, []string, error)
+	CheckRetirement(ctx context.Context, id, typ, overlay, oldStatus, newStatus string, deleted bool) error
+}
+
+func WithMemberPolicy(open func(context.Context, port.SnapshotReader) (MemberPolicy, error)) Option {
+	return func(c *config) { c.memberPolicy = open }
+}
 
 // WithOntologyAudit opts into complete ordered event plans and conditional
 // notices. The source must resolve actual pinned ontology through tracked reads.

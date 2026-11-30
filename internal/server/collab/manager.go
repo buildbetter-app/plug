@@ -182,6 +182,16 @@ func (m *Manager) admit(ctx context.Context, by model.PrincipalRef, project stri
 			return failure("forbidden", "presence access is denied")
 		}
 	}
+	if project != "" {
+		marked, err := m.PresenceDeliveryRecheck(ctx)
+		if err != nil {
+			return err
+		}
+		if marked {
+			_, err = m.config.Service.CheckPresenceProject(ctx, by, project, model.Ref{})
+			return err
+		}
+	}
 	return nil
 }
 
@@ -383,7 +393,7 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 		focus = *req.Focus
 	}
 	if focus != "" {
-		v, visible, err := m.read(ctx, caller.Principal, focus)
+		v, visible, err := m.read(ctx, caller, project, focus)
 		if err != nil {
 			return Presence{}, err
 		}
@@ -400,7 +410,7 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 	sort.Strings(working)
 	working = slices.Compact(working)
 	for _, resource := range working {
-		v, visible, err := m.read(ctx, caller.Principal, resource)
+		v, visible, err := m.read(ctx, caller, project, resource)
 		if err != nil {
 			return Presence{}, err
 		}

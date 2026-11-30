@@ -145,11 +145,36 @@ func (c *Checker) authorizeWriteNodeReference(ctx context.Context, by model.Prin
 }
 
 func (s *GuardedService) NodeReferencesEnabled(ctx context.Context) (bool, error) {
-	if delegate, ok := s.delegate.(rpc.NodeReferenceService); ok {
-		return delegate.NodeReferencesEnabled(ctx)
-	}
-	return false, nil
+	return s.delegate.NodeReferencesEnabled(ctx)
 }
+
+func (s *GuardedService) OwnsNodeReferenceLedger(store driver.Store, lease driver.ActiveLease) bool {
+	delegate, ok := s.delegate.(service.NodeReferenceLedger)
+	return ok && delegate.OwnsNodeReferenceLedger(store, lease)
+}
+
+func (s *GuardedService) NodeReferenceAccessConfigured() bool {
+	delegate, ok := s.delegate.(rpc.NodeReferenceService)
+	return ok && delegate.NodeReferenceAccessConfigured()
+}
+func (s *GuardedService) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
+	if delegate, ok := s.delegate.(interface {
+		PresenceDeliveryRecheck(context.Context) (bool, error)
+	}); ok {
+		return delegate.PresenceDeliveryRecheck(ctx)
+	}
+	return false, &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
+}
+
+func (s *GuardedService) CheckPresenceProject(ctx context.Context, by model.PrincipalRef, project string, ref model.Ref) (string, error) {
+	if delegate, ok := s.delegate.(interface {
+		CheckPresenceProject(context.Context, model.PrincipalRef, string, model.Ref) (string, error)
+	}); ok {
+		return delegate.CheckPresenceProject(ctx, by, project, ref)
+	}
+	return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
+}
+
 func (s *GuardedService) ResolveNodeReference(ctx context.Context, by model.PrincipalRef, ref model.NodeRef, at *service.AsOf) (model.Ref, error) {
 	if delegate, ok := s.delegate.(rpc.NodeReferenceService); ok {
 		return delegate.ResolveNodeReference(ctx, by, ref, at)

@@ -540,7 +540,7 @@ func validateField(field Field, path string, plugins PluginCatalog, markDegraded
 }
 
 func checkKey(key, path string, add func(string, string)) {
-	if key == "" || strings.ContainsAny(key, ". /\\\t\r\n*") {
+	if !model.ValidOntologyKey(key) {
 		add(path, "invalid element key")
 	}
 }

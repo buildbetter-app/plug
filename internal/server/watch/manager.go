@@ -468,6 +468,11 @@ func (current *watch) open() error {
 	if current.lifetimeEnded() {
 		return ErrSubscriptionClosed
 	}
+	// The opening cursor itself can encode a viewer-filtered snapshot.
+	validate, err := serverevents.BindDeliveryAuthority(current.ctx, current.auth.base)
+	if err != nil {
+		return err
+	}
 	binding, err := current.manager.binding(current.ctx, current.request)
 	if err != nil {
 		return err
@@ -475,6 +480,11 @@ func (current *watch) open() error {
 	polled, err := current.poll(current.ctx, current.request.From, binding)
 	if err != nil {
 		return err
+	}
+	if validate != nil {
+		if err := validate(); err != nil {
+			return err
+		}
 	}
 	current.mu.Lock()
 	current.binding, current.cursor, current.position = binding, polled.page.Cursor, polled.position
@@ -906,6 +916,13 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	checkCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(current.ctx, cancel)
 	defer func() { stop(); cancel() }()
+	// A frame can contain several point decisions, plus the saved view or
+	// presence snapshot that selects them. Bind the actual event authority
+	// around this delivery, after dequeue and before the first decision.
+	validate, err := serverevents.BindDeliveryAuthority(checkCtx, current.auth.base)
+	if err != nil {
+		return Frame{}, current.fail(err)
+	}
 	if frame.Kind != FrameReset {
 		binding, err := current.manager.binding(checkCtx, current.request)
 		if err != nil {
@@ -972,8 +989,20 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	if current.lifetimeEnded() {
 		return Frame{}, current.closedError()
 	}
+	if current.request.Method == MethodPresenceWatch {
+		var err error
+		frame, err = current.revalidatePresence(checkCtx, frame)
+		if err != nil {
+			return Frame{}, current.fail(err)
+		}
+	}
 	if err := frame.validate(); err != nil {
 		return Frame{}, current.fail(err)
+	}
+	if validate != nil {
+		if err := validate(); err != nil {
+			return Frame{}, current.fail(err)
+		}
 	}
 	// Only this handoff updates visibility. Polling and revalidation never do.
 	if !current.recordVisible(frame) {
@@ -1020,6 +1049,47 @@ func (current *watch) closedError() error {
 	return ErrSubscriptionClosed
 }
 
+// The presence cursor contains a fingerprint of visible focus and claim rows.
+// A queued snapshot, delta or overflow reset can outlive a node grant without
+// changing the watch's policy version. Re-read the current rows at handoff.
+func (current *watch) revalidatePresence(ctx context.Context, frame Frame) (Frame, error) {
+	check, err := current.manager.config.Presence.PresenceDeliveryRecheck(ctx)
+	if err != nil || !check {
+		return frame, err
+	}
+	binding, err := current.manager.binding(ctx, current.request)
+	if err != nil {
+		return Frame{}, err
+	}
+	fresh, err := current.presencePoll(ctx, "", binding)
+	if err != nil {
+		return Frame{}, err
+	}
+	// Gap cursors are durable log positions. Preserve their mandatory control
+	// after validating that the viewer still has a live, readable session.
+	for _, event := range frame.Events {
+		if event.Control != nil && event.Control.Type == model.EventGap {
+			return frame, nil
+		}
+	}
+	if frame.position.Incarnation != binding.Incarnation {
+		gap, err := current.presenceGapPoll(ctx, frame.Cursor, frame.binding)
+		if err != nil {
+			return Frame{}, err
+		}
+		return current.frame(FrameReset, "", gap.page, gap.position, frame.binding), nil
+	}
+	if frame.Cursor != fresh.page.Cursor {
+		reason := frame.Reason
+		if reason == "" {
+			reason = "visibility_changed"
+		}
+		frame = current.frame(FrameReset, "", fresh.page, fresh.position, binding)
+		frame.Reason = reason
+	}
+	return frame, nil
+}
+
 func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error) {
 	checked := make([]model.Event, 0, len(frame.Events))
 	for _, event := range frame.Events {
@@ -1059,16 +1129,20 @@ func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error
 		if err != nil {
 			return Frame{}, err
 		}
-		if notice && (visibility.Redacted || !reflect.DeepEqual(visibility.Before, value.Before) || !reflect.DeepEqual(visibility.After, value.After)) {
+		joint := notice || coreevents.IsStandaloneEdge(value)
+		if joint && (visibility.Redacted || !reflect.DeepEqual(visibility.Before, value.Before) || !reflect.DeepEqual(visibility.After, value.After)) {
 			continue
 		}
 		if visibility.Readable {
-			value.Before, value.After = visibility.Before, visibility.After
+			value, err = coreevents.ProjectEvent(value, visibility)
+			if err != nil {
+				return Frame{}, err
+			}
 			checked = append(checked, model.Event{Category: model.EventDurable, Durable: &value})
 			continue
 		}
-		// A notice denial cannot reveal even that the notice existed.
-		if notice {
+		// A joint event can reveal a denied endpoint even through a reset.
+		if joint {
 			continue
 		}
 		if visibility.PreviouslyVisible {

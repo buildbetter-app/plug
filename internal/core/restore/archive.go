@@ -683,6 +683,37 @@ func NewManager(store driver.Store, lease driver.ActiveLease, verifier ...Presen
 	return &Manager{store: store, lease: lease, verifier: presenceVerifier, dumps: map[string]dumpSnapshot{}, restores: map[string]*restoreSession{}}
 }
 
+// SharesNodeReferenceLedger lets the catalog reuse an authenticated decision
+// made for this same archive store and active lease.
+func (m *Manager) SharesNodeReferenceLedger(owner service.NodeReferenceLedger) bool {
+	return owner != nil && owner.OwnsNodeReferenceLedger(m.store, m.lease)
+}
+
+// NodeReferencesEnabled checks the dump/restore ledger independently of any
+// domain service bound to the same RPC registry.
+func (m *Manager) NodeReferencesEnabled(ctx context.Context) (bool, error) {
+	if m.store == nil {
+		return false, fmt.Errorf("archive RPC catalog requires a store")
+	}
+	if err := m.requireLease(); err != nil {
+		return false, err
+	}
+	meta, err := m.store.Meta(ctx)
+	if err != nil {
+		return false, err
+	}
+	if meta.Head.IsZero() && meta.HistoryFloor.IsZero() {
+		return false, nil
+	}
+	reader, err := m.store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		return false, err
+	}
+	defer reader.Close()
+	epoch, err := scopemigration.IdentityEpoch(ctx, m.store, reader)
+	return epoch != nil, err
+}
+
 // SetImportHook installs the trusted composition bridge for converter
 // archives. It is configured before the registry is exposed and is optional
 // so the CLI and native-only callers retain their existing behavior.

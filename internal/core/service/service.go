@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
@@ -22,10 +23,11 @@ import (
 
 type Service struct {
 	identityVerifier             *scopemigration.IdentityVerifier
-	nodeReferencesConfigured     bool
 	unmarkedNodeLease            bool
 	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
 	nodeAuthority                string
+	nodeReadRestrictions         func() bool
+	readPolicyGeneration         coreevents.ReadPolicyGeneration
 	nodeReadAccess               NodeReadAccess
 	nodeWriteAccess              NodeWriteAccess
 	store                        driver.Store
@@ -41,6 +43,8 @@ type Service struct {
 	workflow                     *workflowplugin.Provider
 	workflowOntologySource       OntologySourceLocator
 	workflowPermissionConfigured bool
+	nativeWriteAuthorizer        port.Authorizer
+	nativeWritePolicyInstalled   func() bool
 	ontologySourceCache          atomic.Pointer[compiledOntologySnapshot]
 	guardedReadyCache            atomic.Pointer[retainedReadyGraph]
 	rollbackWindow               bool
@@ -61,6 +65,12 @@ type Option func(*Service)
 // WithOntology shares the same project ontology resolver used by the pipeline.
 func WithOntology(o *Ontology) Option       { return func(s *Service) { s.ontology = o } }
 func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = now } }
+
+// WithReadPolicyGeneration binds a marked read to its host-owned authority.
+// The host must advance the generation for every effective off-ledger change.
+func WithReadPolicyGeneration(source coreevents.ReadPolicyGeneration) Option {
+	return func(s *Service) { s.readPolicyGeneration = source }
+}
 
 // WithHistoricalOntology selects the protected source for as-of reads. Static
 // hosts use the resolver supplied to WithOntology when no locator is installed.
@@ -110,14 +120,7 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 	return func(s *Service) {
 		s.workflow = provider
 		if provider != nil {
-			provider.WithLegacyItemAdmission(func(ctx context.Context) error {
-				enabled, err := s.nodeIdentityEnabled(ctx)
-				if err == nil && enabled {
-					return failure(model.CodeUnsupported, "workflow issuance requires a membership-aware checkpoint adapter")
-				}
-				return err
-			})
-			provider.WithEdgeValidatorSource(s.workflowEdgeValidator)
+			s.configureWorkflowPolicy(provider)
 			// The provider owns the native checkpoint mutation. Install the same
 			// classifier used by the common Writer at that boundary so every
 			// provider-created user-content kind is checked immediately before
@@ -136,6 +139,16 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 			})
 		}
 	}
+}
+
+func (s *Service) configureWorkflowPolicy(provider *workflowplugin.Provider) *workflowplugin.Provider {
+	return provider.WithEdgeValidatorSource(s.workflowEdgeValidator).WithLegacyItemAdmission(func(ctx context.Context) error {
+		enabled, err := s.nodeIdentityEnabled(ctx)
+		if err == nil && enabled {
+			return failure(model.CodeUnsupported, "workflow item writes require a policy-aware checkpoint adapter after migration")
+		}
+		return err
+	})
 }
 
 // Resolve once per checkpoint read so every endpoint uses the same immutable
@@ -262,17 +275,14 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 		return port.WriteOutcome{}, err
 	}
 	if strings.TrimSpace(meta.Project) == "" {
-		// After migration a new node can have an empty set of memberships.
-		// The writer validates the declared cardinality before allocating its ID.
-		unscopedCreate := false
-		if method == "bead.create" && meta.Project == "" {
-			var err error
-			unscopedCreate, err = s.nodeIdentityEnabled(ctx)
-			if err != nil {
-				return port.WriteOutcome{}, err
-			}
+		if meta.Project != "" || (method != "bead.create" && method != "tx.apply" && meta.Scope == nil) {
+			return port.WriteOutcome{}, failure("project_required", "supply a project")
 		}
-		if !unscopedCreate {
+		marked, err := s.nodeIdentityEnabled(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		if !marked {
 			return port.WriteOutcome{}, failure("project_required", "supply a project")
 		}
 	}
@@ -512,7 +522,7 @@ func (s *Service) create(ctx context.Context, by model.PrincipalRef, req CreateR
 			return port.WriteOutcome{}, err
 		}
 	}
-	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: req.Type, Name: req.Name, Slug: req.Slug, Fields: req.Fields, Parent: req.Parent, Project: meta.Project, TargetStatus: req.TargetStatus}}}}
+	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: req.Type, Membership: req.Membership, Name: req.Name, Slug: req.Slug, Fields: req.Fields, Parent: req.Parent, Project: meta.Project, TargetStatus: req.TargetStatus}}}}
 	return s.apply(ctx, by, "bead.create", cs, meta, outcomeRequired)
 }
 
@@ -553,8 +563,11 @@ func (s *Service) update(ctx context.Context, by model.PrincipalRef, req UpdateR
 		if err := s.validateWorkflowEndpoints(ctx, by, meta.Project, refs...); err != nil {
 			return port.WriteOutcome{}, err
 		}
-		commit, err := s.workflowProvider().Update(ctx, by, req.ID, req.Fields, meta)
-		return port.WriteOutcome{Commit: commit}, err
+		op := model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID, Fields: req.Fields}}
+		return s.nativeWorkflowItemWrite(ctx, by, req.ID, "bead.update", meta, op, func(ctx context.Context, provider *workflowplugin.Provider) (port.WriteOutcome, error) {
+			commit, err := provider.Update(ctx, by, req.ID, req.Fields, meta)
+			return port.WriteOutcome{Commit: commit}, err
+		})
 	}
 	if err := namedRef(req.ID); err != nil {
 		return port.WriteOutcome{}, err
@@ -585,24 +598,27 @@ func (s *Service) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, r
 		if s.workflowProvider() == nil {
 			return port.WriteOutcome{}, failure("not_found", "workflow item was not found")
 		}
-		if meta.Method == "bead.claimNext" {
-			// claimNext candidates are selected and authorized by the queue walk.
-			// Preserve that selector when committing the provider receipt; the
-			// provider intentionally refuses the legacy bare bead.claim shape.
-			item, found, replayed, err := s.workflowProvider().ClaimNextSelectedWithResolver(ctx, by, req.ID, meta.Project, nil, meta, s.workflowBlockerResolver(ctx, by, meta))
+		op := model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID}}
+		return s.nativeWorkflowItemWrite(ctx, by, req.ID, "bead.claim", meta, op, func(ctx context.Context, provider *workflowplugin.Provider) (port.WriteOutcome, error) {
+			if meta.Method == "bead.claimNext" {
+				// claimNext candidates are selected and authorized by the queue walk.
+				// Preserve that selector when committing the provider receipt; the
+				// provider intentionally refuses the legacy bare bead.claim shape.
+				item, found, replayed, err := provider.ClaimNextSelectedWithResolver(ctx, by, req.ID, meta.Project, nil, meta, s.workflowBlockerResolver(ctx, by, meta))
+				if err != nil {
+					return port.WriteOutcome{}, err
+				}
+				if !found {
+					return port.WriteOutcome{Replayed: replayed, NullResult: true}, nil
+				}
+				return port.WriteOutcome{Commit: workflowClaimCommit(item), Replayed: replayed}, nil
+			}
+			item, err := provider.ClaimWithResolver(ctx, by, req.ID, meta, s.workflowBlockerResolver(ctx, by, meta))
 			if err != nil {
 				return port.WriteOutcome{}, err
 			}
-			if !found {
-				return port.WriteOutcome{Replayed: replayed, NullResult: true}, nil
-			}
-			return port.WriteOutcome{Commit: workflowClaimCommit(item), Replayed: replayed}, nil
-		}
-		item, err := s.workflowProvider().ClaimWithResolver(ctx, by, req.ID, meta, s.workflowBlockerResolver(ctx, by, meta))
-		if err != nil {
-			return port.WriteOutcome{}, err
-		}
-		return port.WriteOutcome{Commit: workflowClaimCommit(item)}, nil
+			return port.WriteOutcome{Commit: workflowClaimCommit(item)}, nil
+		})
 	}
 	method := ""
 	if meta.Method == "bead.claimNext" {
@@ -631,6 +647,8 @@ func (s *Service) checkClaimFilter(ctx context.Context, by model.PrincipalRef, p
 	_, err = s.readyRules(ctx, r, s.ontology).selectProject(project, filter)
 	return err
 }
+
+var errNoWorkflowClaimNextReceipt = errors.New("workflow claimNext receipt missing")
 
 // ReplayWorkflowClaimNext checks only the provider-owned durable receipt for
 // this exact selector. It is an optional adapter seam used by the guarded RPC
@@ -667,17 +685,28 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	} else if meta.AgentLabel == "" {
 		meta.AgentLabel = meta.Agent
 	}
-	item, found, replayed, err := s.workflowProvider().ReplayClaimNext(ctx, by, req.Project, nil, meta)
+	out, err := s.nativeWorkflowItemWrite(ctx, by, model.Ref{}, meta.Method, meta, model.Op{Kind: model.OpPatch}, func(ctx context.Context, provider *workflowplugin.Provider) (port.WriteOutcome, error) {
+		item, found, replayed, err := provider.ReplayClaimNext(ctx, by, req.Project, nil, meta)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		if !replayed {
+			// Discard any staged cleanup on a miss. An ordinary candidate
+			// may still win, or a subsequent check may refuse the request.
+			return port.WriteOutcome{}, errNoWorkflowClaimNextReceipt
+		}
+		if !found {
+			return port.WriteOutcome{Replayed: true, NullResult: true}, nil
+		}
+		return port.WriteOutcome{Commit: workflowClaimCommit(item), Replayed: true}, nil
+	})
+	if errors.Is(err, errNoWorkflowClaimNextReceipt) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
 	}
-	if !replayed {
-		return nil, false, nil
-	}
-	if !found {
-		return &port.WriteOutcome{Replayed: true, NullResult: true}, true, nil
-	}
-	return &port.WriteOutcome{Commit: workflowClaimCommit(item), Replayed: true}, true, nil
+	return &out, true, nil
 }
 
 func (s *Service) claim(ctx context.Context, by model.PrincipalRef, req ClaimRequest, meta model.WriteMeta, outcomeRequired bool) (port.WriteOutcome, error) {
@@ -770,6 +799,12 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	if providerReplay != nil {
 		return nil, providerReplay
 	}
+	stockPolicy := s.nativeWorkflowPolicy(ctx)
+	if stockPolicy {
+		// The live walk can still end in a refusal. It only observes the
+		// provider, including when an ordinary candidate wins the queue.
+		ctx = workflowplugin.WithoutReceiptCleanup(ctx)
+	}
 	position := (*PagePosition)(nil)
 	fresh := false
 	exhausted := map[string]error{}
@@ -787,7 +822,18 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 			var out port.WriteOutcome
 			var claimErr error
 			if workflowRef(model.RefByID(bead.ID, model.Natural64(0))) {
-				out, claimErr = s.ClaimWithOutcome(ctx, by, ClaimRequest{ID: model.RefByID(bead.ID, model.Natural64(0))}, candidateMeta)
+				candidateCtx := ctx
+				if stockPolicy {
+					candidateCtx, claimErr = s.authorizeNativeWorkflow(ctx, by, candidateMeta, port.AuthorizeBefore)
+					if claimErr != nil {
+						var refusal *model.Error
+						if errors.As(claimErr, &refusal) && refusal.Data.Code == "forbidden" {
+							continue // Ordinary candidates have their own write permit.
+						}
+						return nil, claimErr
+					}
+				}
+				out, claimErr = s.ClaimWithOutcome(candidateCtx, by, ClaimRequest{ID: model.RefByID(bead.ID, model.Natural64(0))}, candidateMeta)
 			} else {
 				out, claimErr = s.claimWithMethod(ctx, by, ClaimRequest{ID: model.RefByID(bead.ID, model.Natural64(0))}, candidateMeta, true, "bead.claimNext")
 			}
@@ -896,7 +942,20 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 		if !includeEphemeral {
 			return s.commitCoreClaimNextEmpty(ctx, by, meta, probe)
 		}
-		item, found, replayed, err := s.workflowProvider().ClaimNextWithResourcesWithResolver(ctx, by, req.Project, types, resources, meta, s.workflowBlockerResolver(ctx, by, meta))
+		if s.nativeWorkflowPolicy(ctx) {
+			// The final provider lookup can publish its own terminal receipt.
+			// Its project permit must still hold after the live queue walk.
+			ctx, err = s.authorizeNativeWorkflow(ctx, by, meta, port.AuthorizeBefore)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+			ctx, err = s.authorizeNativeWorkflow(ctx, by, meta, port.AuthorizeAfter)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+			ctx = workflowplugin.WithoutReceiptCleanup(ctx)
+		}
+		item, found, replayed, err := s.nativeWorkflowClaimNext(ctx, by, req.Project, types, resources, meta)
 		if err != nil {
 			return port.WriteOutcome{}, err
 		}
@@ -1012,8 +1071,11 @@ func (s *Service) CommentWithOutcome(ctx context.Context, by model.PrincipalRef,
 		if s.workflowProvider() == nil {
 			return port.WriteOutcome{}, failure("not_found", "workflow item was not found")
 		}
-		commit, err := s.workflowProvider().Comment(ctx, by, req.ID, req.Body, meta)
-		return port.WriteOutcome{Commit: commit}, err
+		op := model.Op{Kind: model.OpComment, Comment: &model.CommentOp{Target: req.ID, Body: req.Body}}
+		return s.nativeWorkflowItemWrite(ctx, by, req.ID, "bead.comment", meta, op, func(ctx context.Context, provider *workflowplugin.Provider) (port.WriteOutcome, error) {
+			commit, err := provider.Comment(ctx, by, req.ID, req.Body, meta)
+			return port.WriteOutcome{Commit: commit}, err
+		})
 	}
 	return s.comment(ctx, by, req, meta, true)
 }
@@ -1048,8 +1110,11 @@ func (s *Service) CloseWithOutcome(ctx context.Context, by model.PrincipalRef, r
 		if s.workflowProvider() == nil {
 			return port.WriteOutcome{}, failure("not_found", "workflow item was not found")
 		}
-		commit, err := s.workflowProvider().CloseWithResolver(ctx, by, req.ID, req.Reason, meta, s.workflowBlockerResolver(ctx, by, meta))
-		return port.WriteOutcome{Commit: commit}, err
+		op := model.Op{Kind: model.OpClose, Close: &model.CloseOp{Target: req.ID, Reason: req.Reason}}
+		return s.nativeWorkflowItemWrite(ctx, by, req.ID, "bead.close", meta, op, func(ctx context.Context, provider *workflowplugin.Provider) (port.WriteOutcome, error) {
+			commit, err := provider.CloseWithResolver(ctx, by, req.ID, req.Reason, meta, s.workflowBlockerResolver(ctx, by, meta))
+			return port.WriteOutcome{Commit: commit}, err
+		})
 	}
 	return s.close(ctx, by, req, meta, true)
 }

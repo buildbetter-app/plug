@@ -14,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	serverevents "github.com/buildbetter-app/plugs/internal/server/events"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -111,6 +112,16 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	l := &Local{cancel: cancel, done: make(chan struct{}), lease: lease, closeStore: closeStore}
 	go l.renew(localCtx)
 	fail := func(err error) (*Local, error) { _ = l.Close(); return nil, err }
+	meta, err := store.Meta(localCtx)
+	if err != nil {
+		return fail(err)
+	}
+	// Only the serving process has the ledger's configured authorization policy.
+	// Check the authenticated epoch under the local lease before exposing any
+	// method, including event and archive reads.
+	if err := checkLocalEpoch(localCtx, store, meta); err != nil {
+		return fail(err)
+	}
 	configuredOntology := cfg.Ontology != nil
 	if !configuredOntology {
 		cfg.Ontology = service.NewOntology(nil)
@@ -146,10 +157,6 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	if err := rpc.BindAdmin(registry, restore.NewManager(store, lease, cfg.PresenceVerifier)); err != nil {
 		return fail(err)
 	}
-	meta, err := store.Meta(localCtx)
-	if err != nil {
-		return fail(err)
-	}
 	server, err := rpc.New(registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: cfg.Project,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {
@@ -166,6 +173,23 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 		return fail(err)
 	}
 	return l, nil
+}
+
+func checkLocalEpoch(ctx context.Context, store driver.Store, meta driver.Meta) error {
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	epoch, err := scopemigration.IdentityEpoch(ctx, store, reader)
+	if err != nil {
+		return err
+	}
+	if epoch != nil {
+		const hint = "use --server to access this migrated ledger with its configured authorization policy"
+		return &model.Error{Message: hint, Data: model.ErrorData{Code: model.CodeUnsupported, Hint: hint}}
+	}
+	return nil
 }
 
 func (l *Local) renew(ctx context.Context) {

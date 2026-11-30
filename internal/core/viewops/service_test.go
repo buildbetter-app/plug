@@ -412,6 +412,35 @@ func TestWatchBindingCompilesBeadTypeMembershipSeparatelyFromEventTypes(t *testi
 	}
 }
 
+// A marked host whose saved-view reader has no verifiable read-policy generation
+// cannot open a resumable watch. The refusal is retryable, carries the exact
+// hint and no details, and does not change how any other refusal is flagged.
+func TestWatchBindingRefusalForMissingReadPolicyGenerationIsRetryable(t *testing.T) {
+	store := &syntheticStore{meta: driver.Meta{StoreID: "store", Incarnation: "inc"}}
+	svc, err := New(store, &testLease{lost: make(chan struct{})}, Config{
+		Views:                            savedViewMap{"one": {Filter: &Filter{Resources: []string{"bead-one"}}}},
+		OntologyRevision:                 model.Natural64(1),
+		RequireWatchReadPolicyGeneration: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := svc.WatchBinding(context.Background(), model.PrincipalRef{Kind: "user", ID: "reader"}, "one")
+	var denial *model.Error
+	if !errors.As(err, &denial) || denial.Data.Code != "authz_unavailable" || !denial.Data.Retryable ||
+		denial.Data.Hint != "read policy generation is unavailable" || len(denial.Data.Details) != 0 || binding.Incarnation != "" || len(binding.Filter.Resources) != 0 {
+		t.Fatalf("watch binding without a read policy generation: binding=%+v err=%v", binding, err)
+	}
+	// An ordinary invalid_params refusal stays non-retryable.
+	plain, err := New(store, &testLease{lost: make(chan struct{})}, Config{Views: savedViewMap{}, OntologyRevision: model.Natural64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = plain.WatchBinding(context.Background(), model.PrincipalRef{Kind: "user", ID: "reader"}, " "); !errors.As(err, &denial) || denial.Data.Code != "invalid_params" || denial.Data.Retryable {
+		t.Fatalf("an ordinary refusal changed its retryable flag: %v", err)
+	}
+}
+
 func TestWatchBindingRefusesUnrepresentableMembershipShapes(t *testing.T) {
 	store := &syntheticStore{meta: driver.Meta{StoreID: "store", Incarnation: "inc"}}
 	views := savedViewMap{

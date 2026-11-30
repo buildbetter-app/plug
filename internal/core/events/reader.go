@@ -192,7 +192,8 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 				return page, err
 			}
 			var event model.Event
-			if notice && (visibility.Redacted || !reflect.DeepEqual(visibility.Before, durable.Before) || !reflect.DeepEqual(visibility.After, durable.After)) {
+			joint := notice || IsStandaloneEdge(durable)
+			if joint && (visibility.Redacted || !reflect.DeepEqual(visibility.Before, durable.Before) || !reflect.DeepEqual(visibility.After, durable.After)) {
 				visibility.Readable = false
 			}
 			if visibility.Readable {
@@ -201,17 +202,12 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 						return page, err
 					}
 				}
-				authorized := durable
-				authorized.Before, authorized.After = visibility.Before, visibility.After
-				authorized, err = cloneDurable(authorized)
+				authorized, err := ProjectEvent(durable, visibility)
 				if err != nil {
-					return page, fmt.Errorf("invalid authorized event: %w", err)
-				}
-				if err := maskRelationPaths(durable, &authorized, visibility.Redacted); err != nil {
 					return page, err
 				}
 				event = model.Event{Category: model.EventDurable, Durable: &authorized}
-			} else if !notice && visibility.PreviouslyVisible {
+			} else if !joint && visibility.PreviouslyVisible {
 				event = model.Event{Category: model.EventControl, Control: &model.ControlEvent{EventPosition: eventPosition(position), Type: model.EventVisibilityLost, Resource: durable.Resource, Details: model.VisibilityLostDetails{Reason: "authorization_changed"}}}
 			}
 			if event.Durable != nil || event.Control != nil {

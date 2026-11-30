@@ -128,6 +128,11 @@ func (s *Service) authorizeMemory(ctx context.Context, by model.PrincipalRef, me
 		return false, err
 	}
 	if !installed {
+		// A bead point grant cannot authorize a memory. Without a current
+		// memory policy, hide it consistently in points, lists and history.
+		if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked && s.ReadPolicyInstalled() {
+			return false, nil
+		}
 		return true, nil
 	}
 	principal, err := clonePrincipalValue(by)
@@ -452,6 +457,9 @@ func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project st
 	if err != nil {
 		return nil, failure("invalid_params", "invalid principal")
 	}
+	canRead := s.nodeReportAccess(ctx, by, r)
+	readRelations, closeRelations := s.nodeRelationAccess(ctx, by)
+	defer closeRelations()
 	ids := sortedIDs(graph)
 	items := make([]Bead, 0)
 	for _, id := range ids {
@@ -463,8 +471,20 @@ func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project st
 		if err != nil || leased != holder {
 			continue
 		}
+		if canRead != nil {
+			allowed, err := canRead(ctx, row.record.Ref)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				continue
+			}
+		}
 		bead, err := beadValue(row)
 		if err != nil {
+			return nil, err
+		}
+		if err := bead.projectNodeRelations(readRelations); err != nil {
 			return nil, err
 		}
 		items = append(items, bead)

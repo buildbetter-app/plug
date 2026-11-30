@@ -59,7 +59,7 @@ func prepareCaveat(key string, value any) preparedCaveat {
 		for _, action := range actions {
 			out.values[action] = struct{}{}
 		}
-	case "projects", "refs":
+	case "projects", "scopes", "refs":
 		var refs []model.Ref
 		if json.Unmarshal(data, &refs) != nil {
 			return out
@@ -316,6 +316,9 @@ func (p *PreparedRequest) prepare(ctx context.Context, s Slice, n Namespace, res
 	if CanonicalRef(resource.Ref) != nil || (resource.Kind == Bead && !validBeadReference(s, resource.Ref)) {
 		return false, nil
 	}
+	if allowed, err := admitResource(ctx, s, resource); err != nil || !allowed {
+		return false, err
+	}
 	if state != nil {
 		state.mu.Lock()
 		defer state.mu.Unlock()
@@ -358,8 +361,8 @@ func (p *PreparedRequest) caveatsAllow(ctx context.Context, s Slice, resource Re
 			target := string(p.request.Action)
 			if key != "actions" {
 				target = resource.Ref.ID
-				if key == "projects" {
-					project, found, err := targetProject(ctx, s, resource)
+				if key == "projects" || key == "scopes" {
+					project, found, err := caveatScope(ctx, s, resource, key)
 					if err != nil {
 						return false, unavailable(err)
 					}

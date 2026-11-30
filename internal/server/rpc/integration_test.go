@@ -30,6 +30,92 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 )
 
+type catalogReadStore struct {
+	driver.Store
+	metaReads, snapshotReads int
+}
+
+func (s *catalogReadStore) Meta(ctx context.Context) (driver.Meta, error) {
+	s.metaReads++
+	return s.Store.Meta(ctx)
+}
+
+func (s *catalogReadStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+	s.snapshotReads++
+	return s.Store.Read(ctx, view)
+}
+
+func TestUnconfiguredEmbeddedCatalogAuthenticatesUnmarkedLeaseOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		forLease, forwarded bool
+	}{
+		{name: "New"}, {name: "NewForLease", forLease: true},
+		{name: "ForwardedNew", forwarded: true}, {name: "ForwardedNewForLease", forLease: true, forwarded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := &catalogReadStore{Store: memory.New()}
+			defer store.Close()
+			lease, err := store.Lease(ctx, "embedded-catalog", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			commit, err := conformance.Seed(ctx, store.Store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+				Op: model.OpCreate, Kind: "ontology", Ref: model.RefByID("example", "0"), Body: []byte(`{"example":"retained"}`),
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, err := store.Store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			domain := service.New(store, lease, pipeline.New(store, lease))
+			reg := registry(t)
+			var bound rpc.Service = domain
+			if tc.forwarded {
+				bound = struct {
+					rpc.Service
+					service.HistoryReader
+				}{domain, domain}
+			}
+			if err := rpc.BindService(reg, bound); err != nil {
+				t.Fatal(err)
+			}
+			config := rpc.Config{Incarnation: meta.Incarnation, AuthMode: "authenticated"}
+			var server *rpc.Server
+			if tc.forLease {
+				server, err = rpc.NewForLease(ctx, reg, config)
+			} else {
+				server, err = rpc.New(reg, config)
+			}
+			if err != nil || store.snapshotReads == 0 {
+				t.Fatalf("catalog bind read %d snapshots: %v", store.snapshotReads, err)
+			}
+			metaReads, snapshotReads := store.metaReads, store.snapshotReads
+			by := model.PrincipalRef{Kind: "user", ID: "reader"}
+			document, err := server.OpenRPC(ctx, by)
+			if err != nil || bytes.Contains(document, []byte(`"node.resolve"`)) {
+				t.Fatalf("unmarked discovery: %v", err)
+			}
+			result(t, call(t, server, rpc.WithPrincipal(ctx, by), "rpc.methods", `{}`))
+			requireCode(t, call(t, server, ctx, "node.resolve", `{"value":"example"}`), "method_not_found")
+			requireCode(t, call(t, server, ctx, "bead.get", `{"id":{"slug":"example"}}`), "invalid_params")
+			requireCode(t, call(t, server, ctx, "bead.get", `{"id":{"id":"example"}}`), "unauthenticated")
+			if store.metaReads != metaReads || store.snapshotReads != snapshotReads {
+				t.Fatal("unmarked discovery or admission read the store after binding")
+			}
+			params := paramsJSON(t, map[string]any{"ref": model.RefByID("example", "0"), "asOf": map[string]any{"revision": commit.Revision}})
+			version := result(t, call(t, server, rpc.WithPrincipal(ctx, by), "history.get", params))
+			if version["body"].(map[string]any)["example"] != "retained" {
+				t.Fatalf("unmarked history: %v", version)
+			}
+		})
+	}
+}
+
 type failingPost struct{ calls int }
 
 func (p *failingPost) After(context.Context, port.CommittedChange, port.SnapshotReader) error {

@@ -5,7 +5,7 @@ go_library(
     srcs = glob(["*.go"], exclude = ["*_test.go"]),
     importpath = "github.com/buildbetter-app/plugs/internal/client",
     visibility = ["//:__subpackages__"],
-    deps = ["//internal/api/wire"],
+    deps = ["//internal/api/wire", "//internal/core/model"],
 )
 
 go_test(

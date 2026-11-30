@@ -185,6 +185,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		}
 		return a.bead.ID < b.bead.ID
 	})
+	visibleRun := workflowRunProjection(ctx, s.nodeReportAccess(ctx, by, r))
 	for i, item := range ordered {
 		if req.Limit > 0 && int64(i) >= req.Limit {
 			break
@@ -192,6 +193,10 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		bead := item.bead
 		awaitType, _ := bead.Fields["await_type"].(string)
 		if req.AwaitType == "" || req.AwaitType == "all" || req.AwaitType == awaitType || req.AwaitType == "gh" && strings.HasPrefix(awaitType, "gh:") {
+			bead.WorkflowRunID, err = visibleRun(bead.WorkflowRunID)
+			if err != nil {
+				return BeadPage{}, err
+			}
 			page.Items = append(page.Items, bead)
 		}
 	}

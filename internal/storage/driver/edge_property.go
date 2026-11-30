@@ -17,6 +17,9 @@ import (
 // Each overlay is a complete effective relation catalog. An explicit empty
 // overlay disables inherited indexes. The empty project selects the base.
 type EdgePropertyCatalog struct {
+	// ScopePoints certifies complete physical relation anchors and provider node
+	// endpoints. Older catalogs retain their exact digest and cannot answer these queries.
+	ScopePoints      bool `json:"scopePoints,omitempty"`
 	Relations        map[string]map[string][]ontology.EdgePropertyIndex
 	RelationOverlays map[string]map[string]map[string][]ontology.EdgePropertyIndex
 	Base             map[string][]ontology.EdgePropertyIndex
@@ -69,15 +72,24 @@ type EdgePropertyEndpoint struct {
 	Archived     bool
 }
 
+// ScopeProviderNode is certified at its provider generation. Fields preserve
+// the original JSON numbers; these bytes never enter an SQL index key.
+type ScopeProviderNode struct {
+	// Partition is the provider-owned physical partition, independent of graph membership.
+	ID, Type, Status, Name, Partition string
+	Fields                            json.RawMessage
+}
+
 type EdgePropertySource struct {
-	Endpoint   *EdgePropertyEndpoint
-	Relation   string
-	Anchor     model.Ref
-	BodyDigest string
-	Source     model.Ref
-	Project    string
-	Links      []SourceLink
-	Namespace  string
+	ProviderNode json.RawMessage `json:"providerNode,omitempty"`
+	Endpoint     *EdgePropertyEndpoint
+	Relation     string
+	Anchor       model.Ref
+	BodyDigest   string
+	Source       model.Ref
+	Project      string
+	Links        []SourceLink
+	Namespace    string
 }
 
 type EdgePropertyBuild struct {
@@ -108,7 +120,16 @@ type EdgePropertyCertificate struct {
 // Lookup chooses the declaration in Project's effective catalog and matches
 // equivalent declarations across source overlays. Properties supplies actual
 // values for a shorthand index; fixed predicates are implicit.
+type ScopePointKind string
+
+const (
+	ScopeEdgeAnchors      ScopePointKind = "edge_anchors"
+	ScopeIncomingAnchors  ScopePointKind = "incoming_edge_anchors"
+	ScopeProviderEndpoint ScopePointKind = "provider_endpoint"
+)
+
 type EdgePropertyQuery struct {
+	ScopePoint                                     ScopePointKind
 	OntologyDigest, Project, Relation, Kind, Index string
 	Properties                                     model.LinkProperties
 	Source, Target                                 *model.Ref
@@ -160,6 +181,7 @@ func (b EdgePropertyBuild) Clone() (EdgePropertyBuild, error) {
 	b.Metadata = b.Metadata.Clone()
 	b.Sources = slices.Clone(b.Sources)
 	for i, s := range b.Sources {
+		b.Sources[i].ProviderNode = bytes.Clone(s.ProviderNode)
 		if s.Endpoint != nil {
 			e := *s.Endpoint
 			b.Sources[i].Endpoint = &e

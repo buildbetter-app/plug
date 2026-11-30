@@ -35,6 +35,18 @@ func TestParseConfigSupportsFlatAndNestedAliases(t *testing.T) {
 	}
 }
 
+func TestTypedDefaultScopeRequiresBothTypeAndID(t *testing.T) {
+	c, err := ParseConfig([]byte("defaultScope:\n  type: group\n  id: scope-one\n"))
+	if err != nil || c.DefaultScope == nil || c.DefaultScope.Type != "group" || c.DefaultScope.ID != "scope-one" {
+		t.Fatalf("typed default: %+v, %v", c.DefaultScope, err)
+	}
+	for _, invalid := range []string{"defaultScope: team", "defaultScope:\n  type: group", "defaultScope:\n  id: scope-one"} {
+		if _, err := ParseConfig([]byte(invalid)); err == nil {
+			t.Fatalf("accepted incomplete default scope: %q", invalid)
+		}
+	}
+}
+
 func TestParseConfigRejectsUnknownDuplicateAndMalformedValues(t *testing.T) {
 	tests := []struct {
 		name string

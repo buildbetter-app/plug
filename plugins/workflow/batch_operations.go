@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
 )
@@ -83,4 +85,126 @@ func (p *Provider) PrepareOperations(ctx context.Context, apply func(*Provider) 
 		return PreparedState{head: &copy}, nil
 	}
 	return state.prepared(), nil
+}
+
+type closeReplayObserverKey struct{}
+
+// ApplyAuthorizedItem runs an existing named mutation against a detached
+// checkpoint. Policy sees the provider's actual images or the stored replay
+// target. Eligible receipt cleanup and the mutation publish in one guarded CAS.
+func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op model.Op,
+	apply func(context.Context, *Provider) (port.WriteOutcome, error),
+	authorize func(context.Context, port.AuthorizationStage, ...port.Change) (context.Context, error),
+) (port.WriteOutcome, error) {
+	guarded, ok := p.state.(interface {
+		PutAtWorkflowSnapshot(context.Context, string, any, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation) (pluginapi.Revision, error)
+	})
+	if !ok || authorize == nil || apply == nil {
+		return port.WriteOutcome{}, fail("unsupported", "workflow item write requires a guarded checkpoint adapter")
+	}
+	var outcome port.WriteOutcome
+	var authorized context.Context
+	var namespace driver.CheckpointExpectation
+	prepared, err := p.PrepareOperations(ctx, func(staged *Provider) error {
+		state := staged.state.(*stagedState)
+		namespace = *state.namespace
+		bound, err := driver.BindWorkflowAuthorizationHead(ctx, *state.head)
+		if err != nil {
+			return err
+		}
+		original, _, err := staged.observeState(bound)
+		if err != nil {
+			return err
+		}
+		var replay bool
+		opCtx := port.WithWorkflowReplayObserver(bound, func() { replay = true })
+		var receipt receiptState
+		if op.Kind == model.OpClose {
+			opCtx = context.WithValue(opCtx, closeReplayObserverKey{}, func(r receiptState) { receipt = r })
+		}
+		outcome, err = apply(opCtx, staged)
+		if err != nil {
+			return err
+		}
+		outcome.Replayed = replay
+		var changes []port.Change
+		if !outcome.NullResult {
+			if len(outcome.Commit.Results) != 1 {
+				return fail("internal_error", "workflow item operation omitted its target")
+			}
+			actual := outcome.Commit.Results[0].Ref
+			var terminal *port.TerminalWorkflowClose
+			if op.Kind == model.OpClose && replay {
+				if receipt.ItemID != target.ID || actual.ID != target.ID || receipt.Method != "bead.close" {
+					return fail("forbidden", "workflow item is not authorized")
+				}
+				if original.Items[target.ID].ID == "" && receipt.Terminal && receipt.RunID != "" &&
+					original.Runs[receipt.RunID].ID == "" && receipt.CloseScope != nil {
+					terminal = &port.TerminalWorkflowClose{Scope: *receipt.CloseScope, Checkpoint: namespace}
+				}
+			}
+			// A queue fallback can select an item after the last ready page.
+			// A retry can also return another item under the same selector.
+			if op.Kind == model.OpPatch && (target.ID == "" || actual.ID != target.ID) {
+				var patch model.PatchOp
+				if op.Patch != nil {
+					patch = *op.Patch
+				}
+				patch.Target = actual
+				op.Patch = &patch
+			}
+			change := port.Change{Resource: model.ResourceRef{Kind: "workflow_item", Ref: actual}, Op: op, TerminalClose: terminal}
+			if !replay {
+				current, _, err := staged.observeState(bound)
+				if err != nil {
+					return err
+				}
+				change.Before, err = staged.authorizationImage(original, actual)
+				if err != nil {
+					return err
+				}
+				change.After, err = staged.authorizationImage(current, actual)
+				if err != nil {
+					return err
+				}
+			}
+			changes = append(changes, change)
+		}
+		if replay {
+			authorized, err = authorize(bound, port.AuthorizeReplay, changes...)
+			return err
+		}
+		authorized, err = authorize(bound, port.AuthorizeBefore, changes...)
+		if err == nil {
+			authorized, err = authorize(authorized, port.AuthorizeAfter, changes...)
+		}
+		return err
+	})
+	if err != nil {
+		return port.WriteOutcome{}, p.mapSaveError(err)
+	}
+	if !prepared.Empty() {
+		head, ok := prepared.CoreSnapshot()
+		if !ok || len(prepared.issued) != 0 {
+			return port.WriteOutcome{}, fail("unsupported", "workflow item publication requires its original graph snapshot")
+		}
+		if prepared.checkWorkflowReceipts {
+			authorized = driver.WithWorkflowReceiptCheck(authorized)
+		}
+		image := preparedFieldImage{prepared.value, prepared.fieldChanges}
+		if _, err := guarded.PutAtWorkflowSnapshot(authorized, prepared.key, image, prepared.expect, head, namespace); err != nil {
+			return port.WriteOutcome{}, p.mapSaveError(err)
+		}
+	}
+	if outcome.Replayed {
+		port.ObserveWorkflowReplay(ctx)
+	}
+	return outcome, nil
+}
+
+func (p *Provider) authorizationImage(value persisted, target model.Ref) (json.RawMessage, error) {
+	if item, ok := value.Items[target.ID]; ok {
+		return json.Marshal(p.itemViewIn(value, item))
+	}
+	return nil, nil
 }

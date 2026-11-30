@@ -36,12 +36,24 @@ type OntologyRefresher interface {
 }
 
 type Config struct {
+	// AuthorizeCaller checks principal eligibility on a marked host with no
+	// resource policy. Such a host can admit an unrestricted caller directly.
+	AuthorizeCaller func(model.PrincipalRef) error
 	// ScopeAdmission authenticates the installed import when resolving migrated member contexts.
 	ScopeAdmission SourceAdmission
+	ResolveScope   func(context.Context, model.PrincipalRef, driver.Reader, model.ScopeSelector) (string, error)
 	Coverage       pipeline.ProtectedCoverageBuilder
 	Source         service.OntologySourceLocator
 	AuthorizeRead  AuthorizeRead
-	ValidatingPre  ontologymigration.ValidatingPre
+	// AuthorizeReadBatch verifies all returned member findings together under
+	// the same current policy as AuthorizeRead. The adapter must fence its
+	// authority snapshot before returning one decision per reference.
+	AuthorizeReadBatch service.ReadBatchAuthorizer
+	// AuthorizeDisclosure checks addressed records under the current point
+	// policy on a marked host. An empty kind denotes a CAS reference whose
+	// current record kind must be verified by the adapter.
+	AuthorizeDisclosure func(context.Context, model.PrincipalRef, []model.ResourceRef) error
+	ValidatingPre       ontologymigration.ValidatingPre
 	// ProtectedApplier is optional so read-only composition roots do not
 	// advertise ontology.apply. It must be the canonical pipeline Writer.
 	ProtectedApplier pipeline.ProtectedApplier

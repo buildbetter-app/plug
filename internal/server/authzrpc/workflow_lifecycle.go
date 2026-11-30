@@ -2,7 +2,9 @@ package authzrpc
 
 import (
 	"context"
+
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -19,6 +21,9 @@ func (s *GuardedService) WorkflowPromote(ctx context.Context, by model.Principal
 	out, err := lifecycle.WorkflowPromote(ctx, by, req, meta)
 	if err != nil {
 		return workflowplugin.PromoteResult{}, err
+	}
+	if service.MarkedNodeRequest(ctx) {
+		return out, nil // RPC rechecks disclosure against a fresh post-write binding.
 	}
 	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return workflowplugin.PromoteResult{}, err
@@ -37,6 +42,9 @@ func (s *GuardedService) WorkflowDemote(ctx context.Context, by model.PrincipalR
 	out, err := lifecycle.WorkflowDemote(ctx, by, req, meta)
 	if err != nil {
 		return workflowplugin.DemoteResult{}, err
+	}
+	if service.MarkedNodeRequest(ctx) {
+		return out, nil
 	}
 	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return workflowplugin.DemoteResult{}, err

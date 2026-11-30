@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/cli"
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
@@ -36,6 +38,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/claimrpc"
+	"github.com/buildbetter-app/plugs/internal/server/events"
+	"github.com/buildbetter-app/plugs/internal/server/ontologyrpc"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
@@ -167,7 +171,7 @@ func migratedShadowWithSeed(t *testing.T, maxMemberships int, seed func(driver.S
 	for _, configureSource := range configure {
 		configureSource(&candidate)
 	}
-	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, candidate), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: []string{"issue"}, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
+	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, candidate), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: candidate.Base.ScopeRelations["assigned"].SourceTypes, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
 	specPath := filepath.Join(dir, "spec.json")
 	if err := os.WriteFile(specPath, testJSON(t, spec), 0600); err != nil {
 		t.Fatal(err)
@@ -617,37 +621,8 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 	if projection == nil || projection.Source.ID != edge.Source.ID || len(projection.Links) != 1 {
 		t.Fatal("missing physical membership projection")
 	}
-	tx, err := store.Write(ctx, lease)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Close()
-	key := driver.LockKey{Kind: driver.LockRecord, Ref: &physical.Ref}
-	states, err := tx.Lock(ctx, driver.LockSet{{Key: key, Mode: driver.LockUpdate}, {Key: driver.GraphBlockingSentinelLock, Mode: driver.LockUpdate}})
-	if err != nil || len(states) != 2 || states[0].Present {
-		t.Fatalf("lock fresh edge: %v, %v", states, err)
-	}
-	at, err := tx.Head(ctx)
-	if err != nil || at != meta.Head {
-		t.Fatalf("unbound setup head: %v, %v", at, err)
-	}
-	if err := tx.Put(ctx, physical); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.(driver.EdgePropertyIndexWriter).StageEdgePropertySource(ctx, *projection); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking}); err != nil {
-		t.Fatal(err)
-	}
-	entry, err := tx.Commit(ctx, driver.ChangesetHeader{
-		Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "system", ID: "scope-fixture"}, Time: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC),
-		LockKeys: []driver.LockKey{key, driver.GraphBlockingSentinelLock}, Changes: []model.ChangeRecord{{Ref: physical.Ref, Op: model.OpCreate, FromRevision: states[0].Revision}},
-	})
-	if err != nil || entry.Revision != physical.Revision {
-		t.Fatalf("commit indexed edge: revision %v, %v", entry.Revision, err)
-	}
-	r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &entry.Revision})
+	revision := writeIndexedFixtureEdges(t, ctx, store, lease, meta, []indexedFixtureEdge{{record: physical, projection: *projection}})
+	r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &revision})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +631,7 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 	// edge is stored but excluded, and coverage advances to this revision.
 	index := r.(driver.EdgePropertyIndexReader)
 	cert, err := index.EdgePropertyCoverage(ctx, snapshot.Digest())
-	if err != nil || cert.Revision != entry.Revision {
+	if err != nil || cert.Revision != revision {
 		t.Fatalf("index coverage %+v, %v", cert, err)
 	}
 	ref := model.Ref{ID: edge.Source.ID}
@@ -664,6 +639,69 @@ func seedCertifiedEdge(t *testing.T, ctx context.Context, store driver.Store, le
 	if err != nil || more || len(matches) != 1 || matches[0].Target.ID != "scope-now" {
 		t.Fatalf("index after alternate scope: %+v, more=%t, %v", matches, more, err)
 	}
+}
+
+// Each physical post-image and its complete index projection are committed
+// together, using the head and previous revision observed by the fixture.
+type indexedFixtureEdge struct {
+	record     driver.Record
+	from       model.Revision
+	projection driver.EdgePropertySource
+}
+
+func writeIndexedFixtureEdges(t *testing.T, ctx context.Context, store driver.Store, lease driver.ActiveLease, meta driver.Meta, edges []indexedFixtureEdge) model.Revision {
+	t.Helper()
+	slices.SortFunc(edges, func(a, b indexedFixtureEdge) int { return strings.Compare(a.record.Ref.ID, b.record.Ref.ID) })
+	var locks driver.LockSet
+	var keys []driver.LockKey
+	for _, e := range edges {
+		key := driver.LockKey{Kind: driver.LockRecord, Ref: &e.record.Ref}
+		keys = append(keys, key)
+		locks = append(locks, driver.LockRequest{Key: key, Mode: driver.LockUpdate})
+	}
+	keys = append(keys, driver.GraphBlockingSentinelLock)
+	locks = append(locks, driver.LockRequest{Key: driver.GraphBlockingSentinelLock, Mode: driver.LockUpdate})
+	tx, err := store.Write(ctx, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	states, err := tx.Lock(ctx, locks)
+	if err != nil || len(states) != len(locks) {
+		t.Fatalf("lock fixture edges: %v, %v", states, err)
+	}
+	at, err := tx.Head(ctx)
+	if err != nil || at != meta.Head {
+		t.Fatalf("unbound setup head: %v, %v", at, err)
+	}
+	var changes []model.ChangeRecord
+	for i, e := range edges {
+		if states[i].Present == e.from.IsZero() || states[i].Revision.String() != e.from.String() {
+			t.Fatalf("edge %s changed at revision %s", e.record.Ref.ID, states[i].Revision)
+		}
+		if err := tx.Put(ctx, e.record); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.(driver.EdgePropertyIndexWriter).StageEdgePropertySource(ctx, e.projection); err != nil {
+			t.Fatal(err)
+		}
+		op := model.OpPatch
+		if e.from.IsZero() {
+			op = model.OpCreate
+		}
+		changes = append(changes, model.ChangeRecord{Ref: e.record.Ref, Op: op, FromRevision: states[i].Revision})
+	}
+	if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := tx.Commit(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite,
+		Principal: model.PrincipalRef{Kind: "system", ID: "scope-fixture"}, Time: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC),
+		LockKeys: keys, Changes: changes,
+	})
+	if err != nil || entry.Revision != edges[0].record.Revision {
+		t.Fatalf("commit indexed edges: revision %v, %v", entry.Revision, err)
+	}
+	return entry.Revision
 }
 
 func identityOntology(t *testing.T, store driver.Store) *service.Ontology {
@@ -828,7 +866,7 @@ func TestMarkedTitleCASUsesCommittedAndOrderedCoreName(t *testing.T) {
 
 }
 
-func TestMarkedMemberTitleEditsRefuseAmbiguousOverlayOwnership(t *testing.T) {
+func TestMarkedMemberEditsEnforceVerifiedOverlayAndBaseTitleOwnership(t *testing.T) {
 	ctx := t.Context()
 	path, report, _ := migratedShadow(t, 1, func(source *ontology.Source) {
 		issue := source.Base.Types["issue"]
@@ -898,7 +936,7 @@ func TestMarkedMemberTitleEditsRefuseAmbiguousOverlayOwnership(t *testing.T) {
 				_, err = tc.svc.Apply(ctx, by, model.ChangeSet{Ops: tc.ops}, key(i+1))
 			}
 			var refusal *model.Error
-			if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "title owner") {
+			if !errors.As(err, &refusal) || refusal.Data.Code != "field_owned" {
 				t.Fatalf("overlay-owned rename: %v", err)
 			}
 			reader, err := service.ReadAsOf(ctx, store, nil)
@@ -915,6 +953,35 @@ func TestMarkedMemberTitleEditsRefuseAmbiguousOverlayOwnership(t *testing.T) {
 	if _, err := normal.Update(ctx, by, service.UpdateRequest{ID: task, Fields: map[string]any{"description": "Allowed"}}, key(6)); err != nil {
 		t.Fatalf("unrelated field edit: %v", err)
 	}
+	owner := pipeline.WithMutators(pipeline.MutatorBinding{ID: "editor", Owns: []string{"fields.title"}, Mutator: titleEditor{}})
+	editor := service.New(store, lease, pipeline.New(store, lease, append(opts, owner)...), service.WithOntology(runtime))
+	allowed, err := editor.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{closeOp}}, key(7))
+	if err != nil || len(allowed.Results) != 1 {
+		t.Fatalf("declared overlay owner during ordered close: %+v, %v", allowed, err)
+	}
+	record, err := pipeline.DecodeDocument(allowed.Results[0].Record)
+	if err != nil || record.Name != "Editor rename" || record.Project != "" {
+		t.Fatalf("wrong owned name: %+v, %v", record, err)
+	}
+	// The same issue type belongs to an uncustomized workflow in Former.
+	m := key(8)
+	m.Project = ""
+	m.Scope = &model.ScopeSelector{Type: "group", ID: "scope-old"}
+	baseMember, err := normal.Create(ctx, by, service.CreateRequest{Type: "issue", Name: "Base", Membership: &model.CreateMembership{Relation: "assigned", Properties: model.LinkProperties{"primary": json.RawMessage("true")}}}, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := service.UpdateRequest{ID: baseMember.Results[0].Ref, Name: "Base edited"}
+	m.IdempotencyKey = key(9).IdempotencyKey
+	updated, err := normal.Update(ctx, by, req, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := normal.Update(ctx, by, req, m)
+	if err != nil || again.Revision != updated.Revision {
+		t.Fatalf("base edit replay: %+v, %v", again, err)
+	}
+
 }
 
 // SQLite writes the node and its slug history under an ordinary allocated ID.
@@ -1232,9 +1299,7 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 			}
 		}
 	})
-	t.Run("retired workflow selector", func(t *testing.T) {
-		checkRetiredWorkflowSelector(t, store, lease, runtime, model.RefByID("scope-now", model.Natural64(0)))
-	})
+	t.Run("retired workflow selector", checkRetiredWorkflowSelector)
 }
 
 func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) {
@@ -1264,8 +1329,9 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 		t.Fatal(err)
 	}
 	provider.WithIdentity(workflow.Alias, "default", meta.Incarnation)
+	var generation uint64
 	allowed := true
-	domain := service.New(store, lease, pipeline.New(store, lease), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+	domain := service.New(store, lease, pipeline.New(store, lease), service.WithWorkflow(provider), service.WithReadPolicyGeneration(func(context.Context) (uint64, error) { return generation, nil }), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
 		if !allowed {
 			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 		}
@@ -1424,9 +1490,11 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	if _, err = domain.ResolveNodeReference(ctx, owner, model.NodeRefBySlug(id), nil); err == nil {
 		t.Fatal("provider ID accepted as a slug")
 	}
+	generation++
 	allowed = false
 	_, err = client.Call(ownerCtx, "node.resolve", scalar, "")
 	requireWireCode(err, "not_found")
+	generation++
 	allowed = true
 	closeParams := map[string]any{"id": id, "reason": "done"}
 	closeKey := strings.Repeat("b", 32)
@@ -1727,32 +1795,159 @@ func TestClosedWorkflowDemotionReservesItsTerminalIDWithTheOrdinaryDelete(t *tes
 	})
 }
 
-// Seed the provider's terminal null through its real SQLite checkpoint owner.
-// Its public queue walk has separate cutover readiness gates; recovery of a
-// retained result must never enter that walk.
-func checkRetiredWorkflowSelector(t *testing.T, store driver.Store, lease driver.ActiveLease, runtime *service.Ontology, ref model.Ref) {
+func openWorkflowProvider(t *testing.T, store driver.Store, lease driver.ActiveLease) *workflow.Provider {
+	t.Helper()
+	meta, err := store.Meta(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := workflow.New(pluginhost.NewDurableState(store.(driver.CheckpointStore), lease, workflow.Alias, "default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.WithIdentity(workflow.Alias, "default", meta.Incarnation)
+}
+
+func TestHistoricalWorkflowNamespaceAllowsNullClaimThenMemberRename(t *testing.T) {
+	const sibling = `{"revision":1,"value":{"label":"keep"}}`
+	const ns = driver.SourcePlaneWorkflowNamespaceV1
+	for _, tc := range []struct {
+		name, state  string
+		wantRevision uint64
+	}{
+		{"folded items", `,"workflow/state":{"revision":1,"value":{"runs":{},"Items":{},"receipts":{}}}`, 2},
+		{"absent state", "", 1},
+		{"deleted state", `,"workflow/state":{"revision":1}`, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			raw := []byte(`{"values":{"other":` + sibling + tc.state + `}}`)
+			path, cutover, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+				if _, err := store.(driver.CheckpointStore).SaveCheckpoint(ctx, lease, ns, 0, raw); err != nil {
+					t.Fatal(err)
+				}
+				return 0, 0
+			})
+			pins := cutover.Commitment.Pins
+			if len(pins.Providers) != 1 || pins.Providers[0].Namespace != ns || pins.Providers[0].Generation != 1 || pins.Providers[0].CheckpointDigest != hashBytes(raw) {
+				t.Fatalf("migration did not certify the seeded namespace: %+v", pins.Providers)
+			}
+			store := openSQLite(t, path)
+			defer store.Close()
+			lease, err := store.Lease(ctx, "workflow-receipt", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			p := openWorkflowProvider(t, store, lease)
+			by := model.PrincipalRef{Kind: "user", ID: "queue-reader"}
+			const project = "Current"
+			claim := model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("6", 32)}
+			_, found, replayed, err := p.ClaimNext(ctx, by, project, nil, claim)
+			if err != nil || found || replayed {
+				t.Fatalf("new terminal null: found=%v replayed=%v err=%v", found, replayed, err)
+			}
+			cp, err := store.(driver.CheckpointStore).LoadCheckpoint(ctx, ns)
+			if err != nil || cp.Generation != 2 {
+				t.Fatalf("physical generation = %d, want 2: %v", cp.Generation, err)
+			}
+			var namespace struct{ Values map[string]json.RawMessage }
+			if err := json.Unmarshal(cp.Payload, &namespace); err != nil || string(namespace.Values["other"]) != sibling || len(namespace.Values) != 2 {
+				t.Fatalf("terminal null changed the namespace siblings: %s, %v", cp.Payload, err)
+			}
+			var state struct{ Revision uint64 }
+			if err := json.Unmarshal(namespace.Values["workflow/state"], &state); err != nil || state.Revision != tc.wantRevision {
+				t.Fatalf("workflow revision = %d, want %d: %v", state.Revision, tc.wantRevision, err)
+			}
+			r, err := store.Read(ctx, driver.View{Incarnation: pins.Incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cert, err := r.(driver.EdgePropertyDefinitionReader).EdgePropertyDefinitions(ctx, pins.OntologyDigest)
+			r.Close()
+			if err != nil || cert.ObservedInventory[ns] != cp.Generation || cert.ProviderGenerations[ns] != pins.Providers[0].Generation {
+				t.Fatalf("receipt did not extend the installed certificate: %+v, %v", cert, err)
+			}
+
+			runtime := identityOntology(t, store)
+			writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
+			domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(p), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil }))
+			target := model.RefByID("task-1", model.Natural64(0))
+			commit, err := domain.Update(ctx, by, service.UpdateRequest{ID: target, Slug: json.RawMessage(`"queue-renamed"`)}, model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("4", 32)})
+			if err != nil {
+				t.Fatalf("member rename after null claim: %v", err)
+			}
+			read, err := service.ReadAsOf(ctx, store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer read.Close()
+			rows, err := read.Get(ctx, []model.Ref{target})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("read renamed member: %v", err)
+			}
+			doc, err := pipeline.DecodeDocument(rows[0].Body)
+			if err != nil || doc.Slug == nil || *doc.Slug != "queue-renamed" || rows[0].Revision != commit.Revision {
+				t.Fatalf("stored rename: %s, %v", rows[0].Body, err)
+			}
+		})
+	}
+}
+
+// A provider-owned terminal result retains the original ID selector even
+// when the public request later uses a slug that has since been retired.
+func checkRetiredWorkflowSelector(t *testing.T) {
 	ctx := t.Context()
-	meta, err := store.Meta(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider, err := workflow.New(pluginhost.NewDurableState(store.(driver.CheckpointStore), lease, workflow.Alias, "default"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider.WithIdentity(workflow.Alias, "default", meta.Incarnation)
-	writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
-	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", nil))
+	const project = "Current"
+	ref := model.RefByID("task-1", model.Natural64(0))
 	by := model.PrincipalRef{Kind: "user", ID: "queue-reader"}
-	write := model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("6", 32)}
-	req := service.ClaimNextRequest{Project: write.Project, Filter: &service.Filter{Resources: []string{ref.ID}}}
-	write.ClaimNextIdentity, err = service.ClaimNextRequestIdentity(req)
+	req := service.ClaimNextRequest{Project: project, Filter: &service.Filter{Resources: []string{ref.ID}}}
+	identity, err := service.ClaimNextRequestIdentity(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, found, replayed, err := provider.ClaimNextWithResources(ctx, by, write.Project, nil, req.Filter.Resources, write)
-	if err != nil || found || replayed {
-		t.Fatalf("seed provider null: found=%v replay=%v err=%v", found, replayed, err)
+	checkpoint := func(store driver.Store) driver.Checkpoint {
+		t.Helper()
+		cp, err := store.(driver.CheckpointStore).LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	seedNull := func(p *workflow.Provider, key string) {
+		t.Helper()
+		meta := model.WriteMeta{Project: project, IdempotencyKey: key, ClaimNextIdentity: identity}
+		_, found, replayed, err := p.ClaimNextWithResources(ctx, by, project, nil, req.Filter.Resources, meta)
+		if err != nil || found || replayed {
+			t.Fatalf("seed provider null: found=%v replay=%v err=%v", found, replayed, err)
+		}
+	}
+	legacyKey, newKey := strings.Repeat("5", 32), strings.Repeat("6", 32)
+	var original driver.Checkpoint
+	path, cutover, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		seedNull(openWorkflowProvider(t, store, lease), legacyKey)
+		original = checkpoint(store)
+		return 0, 0
+	})
+	pins := cutover.Commitment.Pins.Providers
+	if len(pins) != 1 || pins[0].Namespace != driver.SourcePlaneWorkflowNamespaceV1 || original.Generation == 0 ||
+		pins[0].Generation != original.Generation || pins[0].CheckpointDigest != hashBytes(original.Payload) {
+		t.Fatalf("cutover omitted original provider receipt generation %d: %+v", original.Generation, pins)
+	}
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "retired-selector", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	runtime := identityOntology(t, store)
+	provider := openWorkflowProvider(t, store, lease)
+	writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
+	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil }))
+	_, err = domain.Update(ctx, by, service.UpdateRequest{ID: ref, Slug: json.RawMessage(`"queue-item"`)}, model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("1", 32)})
+	if err != nil {
+		t.Fatal(err)
 	}
 	reg, err := rpc.NewRegistry()
 	if err != nil {
@@ -1761,13 +1956,13 @@ func checkRetiredWorkflowSelector(t *testing.T, store driver.Store, lease driver
 	if err := rpc.BindService(reg, domain); err != nil {
 		t.Fatal(err)
 	}
-	server, err := rpc.New(reg, rpc.Config{Incarnation: meta.Incarnation, DefaultProject: write.Project, AuthMode: "authenticated"})
+	server, err := rpc.New(reg, rpc.Config{Incarnation: cutover.Commitment.Pins.Incarnation, DefaultProject: project, AuthMode: "authenticated"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	call := func(key string) map[string]any {
 		t.Helper()
-		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "retry", "method": "bead.claimNext", "params": map[string]any{"filter": map[string]any{"resources": []any{map[string]any{"slug": "current-team"}}}, "_meta": map[string]any{"project": write.Project, "idempotencyKey": key}}})
+		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "retry", "method": "bead.claimNext", "params": map[string]any{"filter": map[string]any{"resources": []any{map[string]any{"slug": "queue-item"}}}, "_meta": map[string]any{"project": project, "idempotencyKey": key}}})
 		var reply map[string]any
 		if err := json.Unmarshal(server.Dispatch(rpc.WithPrincipal(ctx, by), raw), &reply); err != nil {
 			t.Fatal(err)
@@ -1782,19 +1977,88 @@ func checkRetiredWorkflowSelector(t *testing.T, store driver.Store, lease driver
 			t.Fatalf("retained provider null: %+v", reply)
 		}
 	}
-	requireNull(write.IdempotencyKey)
-	rename := model.WriteMeta{Project: write.Project, IdempotencyKey: strings.Repeat("4", 32)}
-	_, err = domain.Update(ctx, by, service.UpdateRequest{ID: ref, Slug: json.RawMessage(`"queue-renamed"`)}, rename)
+	requireNull(legacyKey)
+	seedNull(provider, newKey)
+	current := checkpoint(store)
+	if current.Generation != original.Generation+1 {
+		t.Fatalf("new terminal receipt generation %d, want %d", current.Generation, original.Generation+1)
+	}
+	requireNull(newKey)
+	rename := model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("4", 32)}
+	update := service.UpdateRequest{ID: ref, Slug: json.RawMessage(`"queue-renamed"`)}
+	// A new connection must see the physical receipt generation and the
+	// original authenticated publication, even before another graph write.
+	reopened := openSQLite(t, path)
+	r, err := reopened.Read(ctx, driver.View{Incarnation: cutover.Commitment.Pins.Incarnation})
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireNull(write.IdempotencyKey)
+	cert, err := r.(driver.EdgePropertyDefinitionReader).EdgePropertyDefinitions(ctx, cutover.Commitment.Pins.OntologyDigest)
+	r.Close()
+	reopened.Close()
+	ns := driver.SourcePlaneWorkflowNamespaceV1
+	if err != nil || cert.ObservedInventory[ns] != current.Generation || cert.ProviderGenerations[ns] != original.Generation {
+		t.Fatalf("reopened receipt coverage: %+v, %v", cert, err)
+	}
+	if _, err = domain.Update(ctx, by, update, rename); err != nil {
+		t.Fatalf("member rename immediately after a terminal receipt: %v", err)
+	}
+	requireNull(legacyKey)
+	requireNull(newKey)
 	fresh := call(strings.Repeat("3", 32))
 	errorValue, _ := fresh["error"].(map[string]any)
 	data, _ := errorValue["data"].(map[string]any)
 	if data["code"] != "slug_retired" {
 		t.Fatalf("fresh retired selector: %+v", fresh)
 	}
+	if final := checkpoint(store); final.Generation != current.Generation || !bytes.Equal(final.Payload, current.Payload) {
+		t.Fatal("rename or selector replay changed the workflow checkpoint")
+	}
+
+	t.Run("head restore refuses migrated receipt coverage", func(t *testing.T) {
+		data, manifest, err := restore.Dump(ctx, store, "head")
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonical := testJSON(t, manifest)
+		var admitted map[string]any
+		if err := json.Unmarshal(canonical, &admitted); err != nil {
+			t.Fatal(err)
+		}
+		target := openSQLite(t, filepath.Join(t.TempDir(), "target.sqlite"))
+		defer target.Close()
+		l, err := target.Lease(ctx, "target", driver.LeaseTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Release(ctx)
+		before, err := target.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifier := restore.PresenceVerifierFunc(func(context.Context, string, string, restore.Presence) error { return nil })
+		manager := restore.NewManager(target, l, verifier)
+		presence := restore.Presence{"mode": "presence_check", "challenge": "fixture", "proof": "fixture"}
+		session, err := manager.BeginAs(ctx, by, admitted, "head", presence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for offset, page := 0, uint64(0); offset < len(data); offset, page = offset+4096, page+1 {
+			chunk := data[offset:min(offset+4096, len(data))]
+			if _, err := manager.ChunkAs(ctx, by, session.RestoreID, page, chunk, hashBytes(chunk), presence); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err = manager.Finish(ctx, session.RestoreID, hashBytes(canonical), by, model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: strings.Repeat("b", 32)}, presence)
+		var refusal *model.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != "restore_violation" || !strings.Contains(refusal.Data.Hint, "node identity registry") {
+			t.Fatalf("unexpected migrated head restore result: refusal=%#v err=%v", refusal, err)
+		}
+		after, err := target.Meta(ctx)
+		if err != nil || after.Head != before.Head || after.Incarnation != before.Incarnation || checkpoint(target).Generation != 0 {
+			t.Fatalf("refused restore published target state: %+v, %v", after, err)
+		}
+	})
 }
 
 // The address check and all Writer stages share one sponsored agent's
@@ -1848,6 +2112,26 @@ func (modifyOnlyNodeService) Get(context.Context, model.PrincipalRef, service.Ge
 type lostHeartbeatReply struct {
 	client.Transport
 	response []byte
+}
+
+type authenticatedFixtureRPC struct {
+	handler http.Handler
+	token   string
+}
+
+func (transport authenticatedFixtureRPC) RoundTrip(ctx context.Context, raw []byte) ([]byte, error) {
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1"+httpjson.Path, bytes.NewReader(raw))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Plug-RPC", "1")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+transport.token)
+	reply := httptest.NewRecorder()
+	transport.handler.ServeHTTP(reply, req)
+	if reply.Code != http.StatusOK {
+		return nil, fmt.Errorf("unexpected test transport status %d: %s", reply.Code, reply.Body.Bytes())
+	}
+	return reply.Body.Bytes(), nil
 }
 
 func (t *lostHeartbeatReply) RoundTrip(ctx context.Context, req []byte) ([]byte, error) {
@@ -1911,13 +2195,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := httptest.NewServer(handler)
-	defer host.Close()
-	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL, Token: key.Token})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer transport.Close()
+	transport := authenticatedFixtureRPC{handler: handler, token: key.Token}
 	core, err := client.New(transport, "Current", "cli-test")
 	if err != nil {
 		t.Fatal(err)
@@ -1951,8 +2229,10 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	stale := []string{"update", "workshop-north", "--name", "Unexpected stale update", "--expect", "1"}
 	wantRefusal(session.Run(ctx, stale), "precondition_failed")
 	grant.maintenance.Store(true)
-	if _, err := core.Call(ctx, "bead.claim", map[string]any{"id": target.ID}, ""); err != nil {
-		t.Fatal(err)
+	claimed, err := core.Call(ctx, "bead.claim", map[string]any{"id": target.ID}, "")
+	var claim model.Commit
+	if err != nil || json.Unmarshal(claimed.JSON, &claim) != nil || len(claim.Results) != 0 || claim.LeaseExpiresAt != nil || claim.LeaseTtlMs != nil || claim.Revision != storeMeta().Head {
+		t.Fatalf("modify-only claim did not succeed with a masked receipt: %s %v", claimed.JSON, err)
 	}
 	heartbeatKey := strings.Repeat("7", 32)
 	heartbeatParams := map[string]any{"id": map[string]string{"slug": "workshop-north"}}
@@ -1973,7 +2253,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	}
 	rename := []string{"update", "workshop-north", "--slug", "workshop-west", "--expect", storeMeta().Head.String(), "--idempotency-key", strings.Repeat("c", 32)}
 	output.Reset()
-	if err := session.Run(ctx, rename); err != nil || session.LastID != target.ID {
+	if err := session.Run(ctx, rename); err != nil || session.LastID != "" || strings.Contains(output.String(), target.ID) {
 		t.Fatalf("modify-only rename: %s %v", output.String(), err)
 	}
 	receipt := output.String()
@@ -2785,5 +3065,920 @@ func TestWorkflowReceiptCleanupOnConflictingIssuanceReplay(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestScopedOntologyPinsOverlayAndRechecksAuthorizationBeforeDisclosure(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1, func(source *ontology.Source) {
+		issue := source.Base.Types["issue"]
+		issue.Name = "Current issue"
+		source.Overlays = map[string]ontology.Document{"Current": {Types: map[string]ontology.Type{"issue": issue}}}
+	})
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "scoped-ontology-test", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Revocation here takes effect between selecting the ontology and returning
+	// the response. The caller must receive neither that document nor its problems.
+	readable := true
+	revokeDuringScan := false
+	domain := service.New(store, lease, pipeline.New(store, lease), service.WithNodeReferenceAccess("", func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+		if !readable || ref.ID != "scope-now" {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		return nil
+	}))
+	operations, err := ontologyops.New(store, lease, ontologyops.Config{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0")), ResolveScope: domain.ResolveScopeOverlay,
+		AuthorizeRead: func(_ context.Context, _ model.PrincipalRef, resource model.ResourceRef, overlay string) error {
+			if overlay != "Current" {
+				t.Fatalf("disclosed unrelated overlay %q, resource %+v", overlay, resource)
+			}
+			if revokeDuringScan && resource.Kind == "bead" && resource.Ref.ID == "task-1" {
+				readable = false
+			}
+			return nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := rpc.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = rpc.BindService(registry, domain); err != nil {
+		t.Fatal(err)
+	}
+	if err = ontologyrpc.Bind(registry, operations); err != nil {
+		t.Fatal(err)
+	}
+	server, err := rpc.New(registry, rpc.Config{Incarnation: meta.Incarnation, AuthMode: "authenticated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "user", ID: "fixture"})
+	lookup := func(target model.ScopeSelector, method string) (client.Result, error) {
+		c, err := client.NewScoped(inprocess.New(server), target, "fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := map[string]any{}
+		if method == "ontology.describe" {
+			params["type"] = "issue"
+		}
+		return c.Call(caller, method, params, "")
+	}
+	target := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	for _, method := range []string{"ontology.describe", "ontology.get"} {
+		out, err := lookup(target, method)
+		if err != nil {
+			t.Fatalf("%s on selected scope: %#v", method, err)
+		}
+		var result ontologyops.Result
+		if err := json.Unmarshal(out.JSON, &result); err != nil || result.Document == nil || result.Document.Types["issue"].Name != "Current issue" ||
+			result.Drifted || result.Problems == nil || len(result.Problems) != 0 {
+			t.Fatalf("%s on selected scope: %s, %v", method, out.JSON, err)
+		}
+	}
+	refuse := func(target model.ScopeSelector) {
+		t.Helper()
+		out, err := lookup(target, "ontology.describe")
+		var failure *wire.Error
+		if !errors.As(err, &failure) || failure.Data.Code != "not_found" || len(out.JSON) != 0 || len(failure.Data.Details) != 0 {
+			t.Fatalf("disclosing scope refusal: %s, %#v", out.JSON, err)
+		}
+	}
+	refuse(model.ScopeSelector{Type: "group", ID: "scope-old"})
+	refuse(model.ScopeSelector{Type: "team", ID: "scope-now"})
+	revokeDuringScan = true
+	refuse(target)
+	if readable {
+		t.Fatal("member was not verified on the pinned selected scope")
+	}
+}
+
+func TestScopedOntologyFencesEveryMemberNamedInDriftFindings(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "scoped-ontology-findings", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	runtime := identityOntology(t, store)
+	opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))
+	domain := service.New(store, lease, pipeline.New(store, lease, opts...), service.WithOntology(runtime))
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	target := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	scoped := model.WithScope(ctx, target)
+	second, err := domain.Create(ctx, by, service.CreateRequest{
+		Type: "issue", Name: "Second member", Membership: &model.CreateMembership{
+			Relation: "assigned", Properties: model.LinkProperties{"primary": json.RawMessage("true")},
+		},
+	}, model.WriteMeta{Scope: &target, IdempotencyKey: strings.Repeat("b7", 16)})
+	if err != nil || len(second.Results) != 1 {
+		t.Fatalf("create second member: %+v, %v", second, err)
+	}
+	firstID, secondID := "task-1", second.Results[0].Ref.ID
+	operations := func(t *testing.T, authorize ontologyops.AuthorizeRead, batch service.ReadBatchAuthorizer) *ontologyops.Service {
+		t.Helper()
+		s, err := ontologyops.New(store, lease, ontologyops.Config{
+			Source: service.StaticOntologySource(model.RefByID("ontology/test", "0")), ResolveScope: domain.ResolveScopeOverlay,
+			AuthorizeRead: authorize, AuthorizeReadBatch: batch,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	allow := func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil }
+	refused := func(t *testing.T, result ontologyops.Result, err error, code model.ErrorCode) {
+		t.Helper()
+		var got *model.Error
+		if !errors.As(err, &got) || got.Data.Code != code || result.Document != nil || len(result.Problems) != 0 ||
+			len(got.Data.Details) != 0 || strings.Contains(got.Data.Hint, firstID) || strings.Contains(got.Data.Hint, secondID) {
+			t.Fatalf("expected %s without member findings, got %+v, %v", code, result, err)
+		}
+	}
+	addDrift := func(id string) {
+		t.Helper()
+		// Alter only the two type fields in this disposable current record.
+		// Membership, schema, provider generation and the graph head stay pinned.
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		ref := model.RefByID(id, "0")
+		key, err := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data []byte
+		if err := db.QueryRowContext(ctx, "SELECT data FROM records WHERE key=?", key).Scan(&data); err != nil {
+			t.Fatal(err)
+		}
+		var row driver.Record
+		if err := json.Unmarshal(data, &row); err != nil {
+			t.Fatal(err)
+		}
+		var node map[string]json.RawMessage
+		if err := json.Unmarshal(row.Body, &node); err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(node["fields"], &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["unregistered_a"], fields["unregistered_b"] = json.RawMessage("true"), json.RawMessage("true")
+		node["fields"] = testJSON(t, fields)
+		row.Body = testJSON(t, node)
+		if _, err := db.ExecContext(ctx, "UPDATE records SET data=? WHERE key=?", testJSON(t, row), key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("healthy_scalar", func(t *testing.T) {
+		out, err := operations(t, allow, nil).Get(scoped, by, "")
+		if err != nil || out.Document == nil || out.Drifted {
+			t.Fatalf("healthy report: %+v, %v", out, err)
+		}
+	})
+	addDrift(firstID)
+	t.Run("one_member_scalar", func(t *testing.T) {
+		out, err := operations(t, allow, nil).Get(scoped, by, "")
+		if err != nil || !out.Drifted || len(out.Problems) != 2 {
+			t.Fatalf("readable member report: %+v, %v", out, err)
+		}
+		sourceChecks, memberChecks := 0, 0
+		authorize := func(_ context.Context, _ model.PrincipalRef, resource model.ResourceRef, overlay string) error {
+			if overlay != "Current" {
+				t.Fatalf("unexpected overlay %q", overlay)
+			}
+			if resource.Kind == "ontology" {
+				sourceChecks++
+			}
+			if resource.Ref.ID == firstID {
+				memberChecks++
+				if sourceChecks == 2 {
+					// The target and protected source are still readable.
+					return &model.Error{Data: model.ErrorData{Code: "forbidden", Hint: firstID, Details: map[string]any{"member": firstID}}}
+				}
+			}
+			return nil
+		}
+		out, err = operations(t, authorize, nil).Describe(scoped, by, "", "issue")
+		refused(t, out, err, "not_found")
+		if memberChecks != 2 || sourceChecks != 2 {
+			t.Fatalf("member checks %d, source checks %d", memberChecks, sourceChecks)
+		}
+	})
+	addDrift(secondID)
+	t.Run("multiple_members_scalar", func(t *testing.T) {
+		out, err := operations(t, allow, nil).Get(scoped, by, "")
+		refused(t, out, err, "authz_unavailable")
+	})
+	for _, tc := range []struct {
+		name      string
+		decisions []bool
+		code      model.ErrorCode
+	}{
+		{"allow", []bool{true, true}, ""},
+		{"revoked", []bool{true, false}, "not_found"},
+		{"incomplete", []bool{true}, "authz_unavailable"},
+	} {
+		t.Run("batch_"+tc.name, func(t *testing.T) {
+			calls := 0
+			batch := func(_ context.Context, principal model.PrincipalRef, refs []model.ResourceRef) ([]bool, error) {
+				calls++
+				ids := make([]string, 0, len(refs))
+				for _, r := range refs {
+					if r.Kind != "bead" || !r.Ref.IsID() || !r.Ref.Branch.IsZero() {
+						t.Fatalf("unexpected batch reference %+v", r)
+					}
+					ids = append(ids, r.Ref.ID)
+				}
+				if principal.ID != by.ID || len(ids) != 2 || !slices.Contains(ids, firstID) || !slices.Contains(ids, secondID) {
+					t.Fatalf("wrong batch: %v, %+v", principal, refs)
+				}
+				return tc.decisions, nil
+			}
+			out, err := operations(t, allow, batch).Describe(scoped, by, "", "issue")
+			if calls != 1 {
+				t.Fatalf("batch authorizer called %d times", calls)
+			}
+			if tc.code != "" {
+				refused(t, out, err, tc.code)
+			} else if err != nil || !out.Drifted || len(out.Problems) != 4 {
+				t.Fatalf("expected both members' findings: %+v, %v", out, err)
+			}
+		})
+	}
+}
+
+type scopedPrefixProbe struct {
+	calls atomic.Int32
+}
+
+func (p *scopedPrefixProbe) ResolvePrefix(_ context.Context, c pipeline.CreateContext) (model.PrefixDecision, error) {
+	p.calls.Add(1)
+	if len(c.Scopes) != 1 || c.Principal.ID != "fixture" || c.Fields["lane"] != "current" || c.Membership != nil {
+		return model.PrefixDecision{}, fmt.Errorf("incorrect scoped creation context")
+	}
+	s := c.Scopes[0]
+	if s.ID != "scope-now" || s.Type != "team" || s.Name != "Current" || s.Relation != "assigned" || s.Fields["abbreviation"] != "CUR" || s.Properties["primary"] != true {
+		return model.PrefixDecision{}, fmt.Errorf("incorrect target or membership supplied to prefix hook")
+	}
+	return model.PrefixDecision{Prefix: "CUR-", Source: "test", ResolverID: "scope-test", PolicyDigest: c.OntologyDigest}, nil
+}
+
+type scopedCreateAccess struct{ denied atomic.Bool }
+
+func (*scopedCreateAccess) Authorize(context.Context, port.AuthorizationStage, port.ProposedChange, port.SnapshotReader) error {
+	return nil
+}
+func (a *scopedCreateAccess) AuthorizeScopeCreate(_ context.Context, by model.PrincipalRef, target model.ScopeSelector, _ port.SnapshotReader) error {
+	if a.denied.Load() || by.ID != "fixture" || target.ID != "scope-now" {
+		return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+	}
+	return nil
+}
+
+func TestAtomicScopedCreationChecksTargetPolicyAndReplaysOneRevision(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1, func(s *ontology.Source) {
+		team := s.Base.Types["team"]
+		team.Fields = map[string]ontology.Field{"abbreviation": {Type: "string", Default: "CUR"}}
+		s.Base.Types["team"] = team
+		issue := s.Base.Types["issue"]
+		issue.Fields = maps.Clone(issue.Fields)
+		issue.Fields["lane"] = ontology.Field{Type: "string", Default: "current"}
+		s.Overlays = map[string]ontology.Document{"Current": {Types: map[string]ontology.Type{"issue": issue}}}
+		s.Base.Allocator = &ontology.Allocator{IDShape: "hex-counter", IDMinLength: 10, PrefixResolver: "scope-test"}
+	})
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "scoped-create", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	runtime := identityOntology(t, store)
+	hook, access := &scopedPrefixProbe{}, &scopedCreateAccess{}
+	opts := append(service.NodeIdentityOptions(store, hook), pipeline.WithOntology(runtime), pipeline.WithAuthorizer(access))
+	svc := service.New(store, lease, pipeline.New(store, lease, opts...), service.WithOntology(runtime))
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	selector := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	m := model.WriteMeta{Scope: &selector, IdempotencyKey: strings.Repeat("1c", 16)}
+	request := service.CreateRequest{Type: "issue", Name: "Scoped ticket", Slug: json.RawMessage(`"scoped-ticket"`), Membership: &model.CreateMembership{Relation: "assigned", Properties: model.LinkProperties{"primary": json.RawMessage("true")}}}
+	head := func() model.Revision {
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta.Head
+	}
+	start := head()
+	refuse := func(reason string, request service.CreateRequest, meta model.WriteMeta) {
+		t.Helper()
+		if _, err := svc.Create(ctx, by, request, meta); err == nil || head() != start || hook.calls.Load() != 0 {
+			t.Fatalf("%s: err=%v head=%v calls=%d", reason, err, head(), hook.calls.Load())
+		}
+	}
+	access.denied.Store(true)
+	refuse("authorization before prefix hook", request, m)
+	access.denied.Store(false)
+	other := request
+	other.Membership = &model.CreateMembership{Target: &model.ScopeSelector{Type: "group", ID: "scope-old"}, Relation: "assigned", Properties: request.Membership.Properties}
+	refuse("mismatched selection", other, m)
+	wrong := m
+	wrong.Scope = &model.ScopeSelector{Type: "team", ID: selector.ID}
+	refuse("selector uses undeclared type", request, wrong)
+	for _, v := range []string{"false", `"true"`} {
+		other.Membership = &model.CreateMembership{Relation: "assigned", Properties: model.LinkProperties{"primary": json.RawMessage(v)}}
+		refuse("property or cardinality", other, m)
+	}
+	dry := m
+	dry.DryRun = true
+	preview, err := svc.Create(ctx, by, request, dry)
+	if err != nil || !preview.WouldCommit || head() != start || len(preview.Results) != 1 {
+		t.Fatalf("scoped dry run: %+v, %v", preview, err)
+	}
+	expectedCalls := hook.calls.Load() + 1
+	first, err := svc.CreateWithOutcome(ctx, by, request, m)
+	if err != nil || first.Replayed || len(first.Commit.Results) != 1 || head() != first.Commit.Revision || hook.calls.Load() != expectedCalls {
+		t.Fatalf("scoped create: %+v, %v", first, err)
+	}
+	minted := first.Commit.Results[0]
+	if minted.Ref.ID != "CUR-0000000001" || minted.PrefixDecision == nil || minted.PrefixDecision.ValidateID(minted.Ref.ID) != nil {
+		t.Fatalf("allocation: %+v", minted)
+	}
+	read, err := service.ReadAsOf(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	edge := scopemigration.Edge{Source: scopemigration.NodeRef{ID: minted.Ref.ID, Type: "issue"}, Target: scopemigration.NodeRef{ID: selector.ID, Type: "team"}, Relation: "assigned"}
+	edgeRef := model.RefByID(edge.StorageID(), "0")
+	rows, err := read.Get(ctx, []model.Ref{minted.Ref, edgeRef})
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("atomic records: %+v,%v", rows, err)
+	}
+	for _, row := range rows {
+		if row.Revision != first.Commit.Revision {
+			t.Fatalf("wrong record revision: %+v", row)
+		}
+		switch row.Kind {
+		case "bead":
+			doc, err := pipeline.DecodeDocument(row.Body)
+			if err != nil || doc.Project != "" || doc.Fields["lane"] != "current" || doc.Slug == nil || *doc.Slug != "scoped-ticket" {
+				t.Fatalf("wrong overlay or identity: %s,%v", row.Body, err)
+			}
+		case "edge":
+			var e scopemigration.Edge
+			if err := json.Unmarshal(row.Body, &e); err != nil || e.Kind != "attachment" || e.Source != edge.Source || e.Target != edge.Target || e.Relation != edge.Relation || string(e.Properties["primary"]) != "true" || model.Natural64(e.Revision) != row.Revision {
+				t.Fatalf("wrong edge: %s,%v", row.Body, err)
+			}
+		default:
+			t.Fatalf("unexpected record: %+v", row)
+		}
+	}
+	for _, name := range []string{"scoped-ticket", minted.Ref.ID} {
+		res, err := read.(driver.NameRegistryReader).NameReservation(ctx, name)
+		if err != nil || res.ID != minted.Ref.ID || res.From != first.Commit.Revision {
+			t.Fatalf("identity claim %s: %+v,%v", name, res, err)
+		}
+	}
+	cursor := driver.Cursor{Incarnation: read.Snapshot().Incarnation, Revision: start}
+	sets, err := read.Changesets(ctx, &cursor, 2)
+	if err != nil || len(sets) != 1 || len(sets[0].Changes) != 2 || len(sets[0].Events) != 2 || model.ValidateAllocationReceipt(sets[0].Allocations, first.Commit.Results) != nil {
+		t.Fatalf("combined changeset: %+v, %v", sets, err)
+	}
+	edgeEvent := slices.IndexFunc(sets[0].Events, func(d model.EventDescriptor) bool { return d.Type == model.EventEdgeCreated })
+	if edgeEvent < 0 {
+		t.Fatal("missing membership event")
+	}
+	evt, err := (events.HistoryMaterializer{Store: store}).Materialize(ctx, sets[0], edgeEvent)
+	if err != nil || evt.Resource != "bead/"+minted.Ref.ID || !slices.Contains(evt.Changed, "/links/assigned/scope-now/properties/primary") {
+		t.Fatalf("membership event: %+v, %v", evt, err)
+	}
+	if props, ok := evt.After["properties"].(map[string]any); !ok || props["primary"] != true {
+		t.Fatalf("wrong event property image: %+v", evt.After)
+	}
+	t.Run("source_anchored_event_replay_checks_both_nodes", func(t *testing.T) {
+		if edgeEvent < 1 {
+			t.Fatal("expected membership event after its allocated source")
+		}
+		catalog, err := wire.NodeCatalog()
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, ok := catalog.Descriptor("event.list")
+		if !ok {
+			t.Fatal("event.list is missing from the marked catalog")
+		}
+		codec, err := events.NewCursorCodec([]byte(strings.Repeat("s", 32)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		denied := ""
+		var generation uint64
+		auth := events.NodeAuthorization{
+			Store: store, Policy: coreevents.AllowAll{},
+			ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
+			ReadNode: func(_ context.Context, caller model.PrincipalRef, r driver.Reader, ref model.Ref) error {
+				if caller.ID != by.ID || r.Snapshot().At == nil || *r.Snapshot().At != first.Commit.Revision {
+					t.Fatalf("wrong authorization snapshot: %s %+v", caller.ID, r.Snapshot())
+				}
+				if ref.ID == denied {
+					return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+				}
+				return nil
+			},
+		}
+		reader := events.Service{Cursors: codec, Reader: &coreevents.Reader{
+			Log: events.Log{Store: store}, Materializer: events.HistoryMaterializer{Store: store}, Authorization: auth,
+		}}
+		req := events.Request{Principal: by, Limit: 1, Ontology: "1", PolicyVersion: "current"}
+		position := coreevents.Position{Incarnation: cursor.Incarnation, Revision: first.Commit.Revision, Index: model.Natural64(uint64(edgeEvent - 1))}
+		for _, method := range []struct {
+			name string
+			read func(context.Context, events.Request) (events.Page, error)
+		}{{"event.list", reader.List}, {"event.subscribe", reader.Poll}} {
+			t.Run(method.name, func(t *testing.T) {
+				binding, err := events.BindingFor(method.name, req.Filter, by, req.Ontology, req.PolicyVersion)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.After, err = codec.Encode(position, binding)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fullCursor string
+				for _, deny := range []string{"", minted.Ref.ID, selector.ID} {
+					denied = deny
+					generation++
+					page, err := method.read(ctx, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if deny == "" {
+						if len(page.Events) != 1 || page.Events[0].Durable == nil {
+							t.Fatalf("missing produced edge: %+v", page)
+						}
+						e := page.Events[0].Durable
+						if e.Type != model.EventEdgeCreated || e.Resource != "bead/"+minted.Ref.ID ||
+							!slices.Contains(e.Changed, "/links/assigned/scope-now/properties/primary") ||
+							e.After["target"].(map[string]any)["id"] != selector.ID || e.After["properties"].(map[string]any)["primary"] != true {
+							t.Fatalf("incomplete produced edge: %+v", e)
+						}
+						if err := catalog.ValidateResult(list, testJSON(t, page)); err != nil {
+							t.Fatalf("marked catalog rejected produced event: %v", err)
+						}
+						fullCursor = page.Cursor
+					} else if len(page.Events) != 0 || page.Cursor != fullCursor || page.Reset {
+						t.Fatalf("denial of %s disclosed membership or stalled replay: %+v", deny, page)
+					}
+				}
+			})
+		}
+	})
+	if _, _, err := restore.Dump(ctx, store, "full"); err != nil {
+		t.Fatalf("scoped creation full archive: %v", err)
+	}
+	if proof.Commitment.Pins.OntologyDigest != minted.PrefixDecision.PolicyDigest {
+		t.Fatalf("prefix decision is not bound to selected ontology")
+	}
+	replay, err := svc.CreateWithOutcome(ctx, by, request, m)
+	if err != nil || !replay.Replayed || replay.Commit.Revision != first.Commit.Revision || hook.calls.Load() != expectedCalls {
+		t.Fatalf("scoped replay: %+v,%v", replay, err)
+	}
+	access.denied.Store(true)
+	if _, err := svc.Create(ctx, by, request, m); err == nil || head() != first.Commit.Revision || hook.calls.Load() != expectedCalls {
+		t.Fatalf("revoked replay: %v", err)
+	}
+}
+
+func TestScopedBatchAndEndpointRetirementUseActualMemberships(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1, func(s *ontology.Source) {
+		flow := s.Base.Workflows["issue"]
+		flow.Transitions = []ontology.Rule{{From: []string{flow.Initial}, To: flow.Slots[ontology.Close]}}
+		s.Base.Workflows["issue"] = flow
+	})
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "membership-retirement", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	runtime := identityOntology(t, store)
+	opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))
+	svc := service.New(store, lease, pipeline.New(store, lease, opts...), service.WithOntology(runtime))
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	current := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	former := model.ScopeSelector{Type: "group", ID: "scope-old"}
+	meta := func(key int, scope *model.ScopeSelector) model.WriteMeta {
+		return model.WriteMeta{Scope: scope, IdempotencyKey: fmt.Sprintf("%032x", key)}
+	}
+	// The second operation binds to the generated member through its local key.
+	create := model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Key: "new", Type: "issue", Name: "Scoped", Fields: map[string]any{}, Membership: &model.CreateMembership{Target: &current, Relation: "assigned", Properties: model.LinkProperties{"primary": json.RawMessage("true")}}}}
+	patch := model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: model.Ref{Key: "new"}, Fields: map[string]any{"description": "same revision"}}}
+	req := model.ChangeSet{Ops: []model.Op{create, patch}}
+	first, err := svc.Apply(ctx, by, req, meta(71, &current))
+	if err != nil || len(first.Results) != 2 || first.Results[1].Ref.ID != first.Results[0].Ref.ID {
+		t.Fatalf("scoped batch: %+v,%v", first, err)
+	}
+	member := first.Results[0].Ref
+	head := first.Revision
+	assertRefusal := func(label string, cs model.ChangeSet, m model.WriteMeta, code string) {
+		t.Helper()
+		_, err := svc.Apply(ctx, by, cs, m)
+		var reason *model.Error
+		if !errors.As(err, &reason) || string(reason.Data.Code) != code {
+			t.Fatalf("%s: want %s, got %v", label, code, err)
+		}
+		current, err := store.Meta(ctx)
+		if err != nil || current.Head != head {
+			t.Fatalf("%s mutated store: %+v,%v", label, current, err)
+		}
+	}
+	patch.Patch.Target = member
+	assertRefusal("out of scope", model.ChangeSet{Ops: []model.Op{patch}}, meta(72, &former), "not_found")
+	assertRefusal("explicit create target mismatch", model.ChangeSet{Ops: []model.Op{create}}, meta(73, &former), "invalid_params")
+	assertRefusal("outgoing active membership", model.ChangeSet{Ops: []model.Op{{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: member}}}}, meta(74, nil), "ontology_guard_failed")
+	target := model.RefByID(current.ID, "0")
+	assertRefusal("incoming active membership", model.ChangeSet{Ops: []model.Op{{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: target}}}}, meta(75, nil), "ontology_guard_failed")
+	assertRefusal("deactivating target", model.ChangeSet{Ops: []model.Op{{Kind: model.OpClose, Close: &model.CloseOp{Target: target}}}}, meta(76, nil), "ontology_guard_failed")
+	assertRefusal("concurrent target edit within batch", model.ChangeSet{Ops: []model.Op{create, {Kind: model.OpPatch, Patch: &model.PatchOp{Target: target, Name: "Renamed", Fields: map[string]any{}}}}}, meta(77, nil), "write_conflict")
+	unoccupied, err := svc.Create(ctx, by, service.CreateRequest{Type: "team", Name: "Empty"}, meta(78, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: unoccupied.Results[0].Ref}}}}, meta(79, nil)); err != nil {
+		t.Fatalf("zero-edge scope retirement: %v", err)
+	}
+}
+
+type replayPrefixCounter struct{ calls atomic.Int32 }
+
+func (p *replayPrefixCounter) ResolvePrefix(_ context.Context, input pipeline.CreateContext) (model.PrefixDecision, error) {
+	p.calls.Add(1)
+	return model.PrefixDecision{Prefix: "T-", Source: "test", ResolverID: "replay-test", PolicyDigest: input.OntologyDigest}, nil
+}
+
+// This graph permits an issue to lose its last membership and remain active.
+// The durable receipt and target scope still exist after the edge retires.
+func optionalScopeReceiptFixture(s *ontology.Source) {
+	r := s.Base.ScopeRelations["assigned"]
+	r.Membership.Active.Min = 0
+	r.Membership.Predicates = nil
+	r.Membership.Overlay = ontology.ScopeOverlay{Mode: ontology.ScopeOverlayAllAgree}
+	s.Base.ScopeRelations["assigned"] = r
+	s.Base.Allocator = &ontology.Allocator{IDShape: "hex-counter", IDMinLength: 10, PrefixResolver: "replay-test"}
+}
+
+func receiptCreate(name string, target *model.ScopeSelector) model.Op {
+	return model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Type: "issue", Name: name, Fields: map[string]any{},
+		Membership: &model.CreateMembership{Target: target, Relation: "assigned", Properties: model.LinkProperties{"primary": json.RawMessage("true")}}}}
+}
+
+func retireReceiptMembership(ctx context.Context, store driver.Store, lease driver.ActiveLease, member string, target model.ScopeSelector) (model.Revision, error) {
+	edge := scopemigration.Edge{Source: scopemigration.NodeRef{Type: "issue", ID: member}, Target: scopemigration.NodeRef{Type: "team", ID: target.ID}, Relation: "assigned"}
+	change := conformance.FixtureChange{Kind: "edge", Op: model.OpDelete, Ref: model.RefByID(edge.StorageID(), "0")}
+	entry, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{change})
+	return entry.Revision, err
+}
+
+func TestTxApplyReplayProvesEachCreatedMemberInItsRequestedScope(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1, optionalScopeReceiptFixture)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "scoped-create-replay", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	runtime, hook := identityOntology(t, store), &replayPrefixCounter{}
+	writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, hook), pipeline.WithOntology(runtime))...)
+	svc := service.New(store, lease, writer, service.WithOntology(runtime))
+	current, former := model.ScopeSelector{Type: "group", ID: "scope-now"}, model.ScopeSelector{Type: "group", ID: "scope-old"}
+	by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	meta := model.WriteMeta{IdempotencyKey: strings.Repeat("ad", 16)}
+	// An unrelated unscoped patch separates creates with two different scopes.
+	req := model.ChangeSet{Ops: []model.Op{receiptCreate("first", &former),
+		{Kind: model.OpPatch, Patch: &model.PatchOp{Target: model.RefByID("task-1", "0"), Fields: map[string]any{"description": "independent update"}}},
+		receiptCreate("second", &current)}}
+	first, err := svc.ApplyWithOutcome(ctx, by, req, meta)
+	if err != nil || first.Replayed || len(first.Commit.Results) != 3 || hook.calls.Load() != 2 {
+		t.Fatalf("first batch: %+v, %v", first, err)
+	}
+	replay, err := svc.ApplyWithOutcome(ctx, by, req, meta)
+	if err != nil || !replay.Replayed || !bytes.Equal(testJSON(t, replay.Commit), testJSON(t, first.Commit)) {
+		t.Fatalf("valid replay: %+v, %v", replay, err)
+	}
+	head, err := retireReceiptMembership(ctx, store, lease, first.Commit.Results[2].Ref.ID, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := func(code model.ErrorCode) {
+		t.Helper()
+		got, err := svc.ApplyWithOutcome(ctx, by, req, meta)
+		var refusal *model.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != code || got.Replayed || !got.Commit.Revision.IsZero() || len(got.Commit.Results) != 0 {
+			t.Fatalf("want %s, got %+v, %v", code, got, err)
+		}
+		now, err := store.Meta(ctx)
+		if err != nil || now.Head != head || hook.calls.Load() != 2 {
+			t.Fatalf("replay changed head/hook: %s, %d, %v", now.Head, hook.calls.Load(), err)
+		}
+	}
+	refused("not_found")
+	// Change only the optional fixture's independent installation certificate.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	result, err := db.ExecContext(ctx, "UPDATE edge_property_epochs SET publication_digest=? WHERE publication_digest<>?", strings.Repeat("f", 64), strings.Repeat("f", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("changed certificates %d, %v", n, err)
+	}
+	refused(model.CodeUnsupported)
+}
+
+type scopedReceiptPost struct{}
+
+func (scopedReceiptPost) After(context.Context, port.CommittedChange, port.SnapshotReader) error {
+	return nil
+}
+
+// Leave a real committed G4 response pending by withholding its finalization.
+// During a retry, advance fixture state just before opening the second pinned
+// reader. This separates initial receipt admission from its next reload.
+type scopedReceiptStore struct {
+	driver.Store
+	reads        int
+	beforeReload func(context.Context) error
+}
+
+func (s *scopedReceiptStore) FinalizeResponse(context.Context, driver.ActiveLease, string, string, string, string, model.Revision, []model.Warning) error {
+	return errors.New("fixture holds finalization")
+}
+func (s *scopedReceiptStore) Read(ctx context.Context, v driver.View) (driver.Reader, error) {
+	if s.beforeReload != nil {
+		s.reads++
+		if s.reads == 2 {
+			if err := s.beforeReload(ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return s.Store.Read(ctx, v)
+}
+
+func TestTxApplyPendingScopedCreateRechecksMembershipAndGrantOnReload(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		auth, final bool
+		code        model.ErrorCode
+	}{
+		{"pending_grant_revoked", true, false, "forbidden"},
+		{"pending_membership_retired", false, false, "not_found"},
+		{"final_membership_retired", true, true, "not_found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			path, _, _ := migratedShadow(t, 1, optionalScopeReceiptFixture)
+			store := openSQLite(t, path)
+			defer store.Close()
+			lease, err := store.Lease(ctx, "scoped-pending", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			gated := &scopedReceiptStore{Store: store}
+			runtime, hook, access := identityOntology(t, store), &replayPrefixCounter{}, &scopedCreateAccess{}
+			opts := append(service.NodeIdentityOptions(store, hook), pipeline.WithOntology(runtime),
+				pipeline.WithPostFailureStore(store.(driver.CheckpointStore)), pipeline.WithPostSubscribers(pipeline.PostBinding{ID: "receipt-test", Subscriber: scopedReceiptPost{}}))
+			if tc.auth {
+				opts = append(opts, pipeline.WithAuthorizer(access))
+			}
+			svc := service.New(store, lease, pipeline.New(gated, lease, opts...), service.WithOntology(runtime))
+			by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+			scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+			meta := model.WriteMeta{IdempotencyKey: strings.Repeat("ef", 16)}
+			op := receiptCreate("pending", &scope)
+			if tc.name == "pending_grant_revoked" {
+				meta.Scope = &scope
+				op.Create.Membership.Target = nil
+			}
+			req := model.ChangeSet{Ops: []model.Op{op}}
+			_, err = svc.ApplyWithOutcome(ctx, by, req, meta)
+			var refusal *model.Error
+			if !errors.As(err, &refusal) || refusal.Data.Code != "busy" || hook.calls.Load() != 1 {
+				t.Fatalf("expected committed pending write: %v", err)
+			}
+			reader, err := service.ReadAsOf(ctx, store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			principal, err := driver.PrincipalKey(by)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry, err := reader.IdempotencyByKey(ctx, principal, "", "tx.apply", meta.IdempotencyKey)
+			reader.Close()
+			if err != nil || entry == nil || !entry.ResponsePending || len(entry.Commit.Results) != 1 {
+				t.Fatalf("pending receipt: %+v, %v", entry, err)
+			}
+			head := entry.Commit.Revision
+			gated.beforeReload = func(ctx context.Context) error {
+				if tc.code == "forbidden" {
+					access.denied.Store(true)
+				} else {
+					var err error
+					head, err = retireReceiptMembership(ctx, store, lease, entry.Commit.Results[0].Ref.ID, scope)
+					if err != nil {
+						return err
+					}
+				}
+				if tc.final {
+					return store.(driver.ResponseFinalizer).FinalizeResponse(ctx, lease, principal, "", "tx.apply", meta.IdempotencyKey, entry.Commit.Revision, nil)
+				}
+				return nil
+			}
+			got, err := svc.ApplyWithOutcome(ctx, by, req, meta)
+			if !errors.As(err, &refusal) || refusal.Data.Code != tc.code || got.Replayed || len(got.Commit.Results) != 0 || !got.Commit.Revision.IsZero() || gated.reads != 2 {
+				t.Fatalf("expected %s at second read; got %+v, %v, reads %d", tc.code, got, err, gated.reads)
+			}
+			now, err := store.Meta(ctx)
+			if err != nil || now.Head != head || hook.calls.Load() != 1 {
+				t.Fatalf("replay changed head/hook: %s, %d, %v", now.Head, hook.calls.Load(), err)
+			}
+		})
+	}
+}
+
+// Interleave a real protected publication immediately before the provider's
+// transaction or checkpoint CAS. All storage operations still use SQLite.
+type workflowPublicationBarrier struct {
+	driver.Store
+	driver.WorkflowCheckpointStore
+	publish func()
+}
+
+func (b *workflowPublicationBarrier) interleave() {
+	if publish := b.publish; publish != nil {
+		b.publish = nil
+		publish()
+	}
+}
+func (b *workflowPublicationBarrier) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	b.interleave()
+	return b.Store.Write(ctx, lease)
+}
+func (b *workflowPublicationBarrier) SaveCheckpointAtHead(ctx context.Context, lease driver.ActiveLease, key string, expected uint64, data []byte, head driver.CoreSnapshotExpectation) (driver.Checkpoint, error) {
+	b.interleave()
+	return b.WorkflowCheckpointStore.SaveCheckpointAtHead(ctx, lease, key, expected, data, head)
+}
+
+func TestProviderFieldOwnershipFollowsCommittedOntologyAcrossPublication(t *testing.T) {
+	for _, path := range []string{"invoke", "replacement"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			db, _, _ := migratedShadow(t, 1, func(s *ontology.Source) {
+				s.Base.Types["device"] = ontology.Type{Name: "Device", Workflow: "issue", Fields: map[string]ontology.Field{"code": {Type: "string"}}}
+				s.Plugins = ontology.PluginCatalog{"inventory": true}
+			})
+			store := openSQLite(t, db)
+			defer store.Close()
+			lease, err := store.Lease(ctx, "provider-contract", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			cp, err := driver.RequireWorkflowCheckpointStore(store, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			barrier := &workflowPublicationBarrier{Store: store, WorkflowCheckpointStore: cp}
+			state, err := pluginhost.NewWorkflowRuntimeState(barrier, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider, err := workflow.New(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, err := store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider.WithIdentity(workflow.Alias, "default", meta.Incarnation)
+			// Keep the service's original ontology after a successful protected apply.
+			svc := service.New(store, lease, pipeline.New(store, lease), service.WithOntology(identityOntology(t, store)), service.WithWorkflow(provider))
+			by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+			write := func(key int) model.WriteMeta {
+				return model.WriteMeta{Project: "Current", IdempotencyKey: fmt.Sprintf("%032x", key)}
+			}
+			invoke := func(typ string, fields map[string]any, key int) (workflow.InvokeResult, error) {
+				return svc.WorkflowInvoke(ctx, by, workflow.InvokeRequest{Template: "workflow-fields", Mode: "ephemeral", Project: "Current",
+					Checklist: []workflow.ChecklistItem{{Label: "part", Title: "Part", Type: typ, Fields: fields}}}, write(key))
+			}
+			initial, err := invoke("device", map[string]any{"code": "EXISTING"}, 1)
+			if err != nil || len(initial.Items) != 1 {
+				t.Fatalf("initial item: %+v, %v", initial, err)
+			}
+			ref := model.Ref{ID: initial.Items[0].ID}
+			update := func(fields map[string]any, key int) error {
+				_, err := svc.Update(ctx, by, service.UpdateRequest{ID: ref, Fields: fields}, write(key))
+				return err
+			}
+			admission := func(context.Context) (*workflow.ScopeSourceAdmission, error) { return nil, nil }
+			build := ontologyops.NewCoverageBuilder(store, admission)
+			editor, err := ontologyops.New(store, lease, ontologyops.Config{Source: service.StaticOntologySource(model.Ref{ID: "ontology/test"}),
+				ScopeAdmission: admission, ValidatingPre: ontologyops.NoValidatingPre(), Coverage: build,
+				ProtectedApplier: pipeline.New(store, lease, pipeline.WithProtectedCoverage(build)),
+				AuthorizeRead:    func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc := ontology.Document{Types: map[string]ontology.Type{"device": {Name: "Device", Workflow: "issue", Fields: map[string]ontology.Field{
+				"code": {Type: "string", Owner: "inventory"},
+			}}}}
+			plan, err := editor.Plan(ctx, by, ontologyops.PlanRequest{Project: "Current", Document: testJSON(t, doc)})
+			if err != nil || !plan.Changes.Ready {
+				t.Fatalf("plan: %+v %v", plan, err)
+			}
+			barrier.publish = func() {
+				if _, err := editor.Apply(ctx, by, ontologyops.ApplyRequest{PlanDigest: plan.PlanDigest}, write(10)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			attempt := func() error {
+				switch path {
+				case "invoke":
+					_, err := invoke("device", map[string]any{"code": "NEW"}, 2)
+					return err
+				default:
+					return update(map[string]any{"fields": map[string]any{"code": "NEW"}}, 2)
+				}
+			}
+			expect := func(err error, want model.ErrorCode) {
+				t.Helper()
+				var typed *model.Error
+				if !errors.As(err, &typed) || typed.Data.Code != want {
+					t.Fatalf("expected %s, got %v", want, err)
+				}
+			}
+			expect(attempt(), "write_conflict")
+			if barrier.publish != nil {
+				t.Fatal("provider did not reach the publication boundary")
+			}
+			expect(attempt(), model.CodeUnsupported)
+			expect(update(map[string]any{"fields": map[string]any{}}, 3), model.CodeUnsupported)
+			expect(update(map[string]any{"fields": nil}, 4), model.CodeUnsupported)
+			expect(update(map[string]any{"type": "other"}, 5), model.CodeUnsupported)
+			// tx.apply stages the provider patch before handing its checkpoint
+			// to the graph writer. Its private field checks must survive staging.
+			batch := model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref, Fields: map[string]any{"fields": map[string]any{"code": "STAGED"}}}}}}
+			_, err = svc.Apply(ctx, by, batch, write(9))
+			expect(err, model.CodeUnsupported)
+			if err := update(map[string]any{"fields": map[string]any{"code": "EXISTING", "description": "retained"}}, 7); err != nil {
+				t.Fatal(err)
+			}
+			if err := update(map[string]any{"title": "Renamed"}, 8); err != nil {
+				t.Fatal(err)
+			}
+			got, err := svc.Get(ctx, by, service.GetRequest{ID: ref, Project: "Current"})
+			if err != nil || got.Bead.Type != "device" || got.Bead.Fields["code"] != "EXISTING" || got.Bead.Fields["description"] != "retained" || got.Bead.Fields["title"] != "Renamed" {
+				t.Fatalf("retained provider fields: %+v %v", got, err)
+			}
+			if path == "invoke" {
+				_, err = invoke("device", map[string]any{"description": "allowed"}, 2)
+			} else {
+				err = update(map[string]any{"title": "Valid retry"}, 2)
+			}
+			if err != nil {
+				t.Fatal("refusal spent the idempotency key", err)
+			}
+		})
 	}
 }

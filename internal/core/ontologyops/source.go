@@ -12,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -19,6 +20,9 @@ import (
 func New(store ReadStore, lease driver.ActiveLease, cfg Config) (*Service, error) {
 	if store == nil || lease == nil || cfg.Source == nil {
 		return nil, fmt.Errorf("ontology operations require a store, active lease and protected source locator")
+	}
+	if cfg.AuthorizeReadBatch != nil && cfg.AuthorizeRead == nil {
+		return nil, fmt.Errorf("ontology batch read authorization requires its current read authorizer")
 	}
 	if cfg.MaxPlans == 0 {
 		cfg.MaxPlans = 64
@@ -62,15 +66,29 @@ func (s *Service) admit(ctx context.Context, by model.PrincipalRef) error {
 	case <-s.lease.Lost():
 		return failure("busy", "active storage lease was lost")
 	default:
+		if s.cfg.AuthorizeCaller != nil {
+			return s.cfg.AuthorizeCaller(by)
+		}
 		return nil
 	}
 }
 
 func (s *Service) authorize(ctx context.Context, by model.PrincipalRef, ref model.Ref, kind, project string) error {
 	if s.cfg.AuthorizeRead != nil {
-		return s.cfg.AuthorizeRead(ctx, by, model.ResourceRef{Kind: kind, Ref: ref}, project)
+		err := s.cfg.AuthorizeRead(ctx, by, model.ResourceRef{Kind: kind, Ref: ref}, project)
+		if s.cfg.AuthorizeDisclosure != nil {
+			return memberReadError(err)
+		}
+		return err
 	}
 	return nil
+}
+
+func (s *Service) authorizeDisclosure(ctx context.Context, by model.PrincipalRef, refs []model.ResourceRef) error {
+	if s.cfg.AuthorizeDisclosure == nil || len(refs) == 0 {
+		return nil
+	}
+	return memberReadError(s.cfg.AuthorizeDisclosure(ctx, by, refs))
 }
 
 // Reports containing the entire source or its changed paths require current
@@ -104,6 +122,7 @@ func (s *Service) reader(ctx context.Context, by model.PrincipalRef, at *model.R
 }
 
 type source struct {
+	policy   *scopemigration.PolicyView
 	rebuild  bool
 	document service.OntologySource
 	compiled ontology.Snapshot

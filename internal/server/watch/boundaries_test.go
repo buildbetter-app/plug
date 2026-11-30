@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -432,5 +433,199 @@ func TestAuthorizationPortRechecksEveryNoticeResourceBeforeDelivery(t *testing.T
 				}
 			})
 		}
+	}
+}
+
+func TestQueuedRelationRevocationMasksImagesAndProvenanceAtDelivery(t *testing.T) {
+	f := newWatchFixture(t, 8, 5*time.Millisecond, time.Second)
+	var grantGeneration atomic.Uint64
+	f.manager.config.Events.Reader.Authorization = serverevents.NodeAuthorization{
+		Policy: coreevents.AllowAll{}, Store: f.store,
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return grantGeneration.Load(), nil },
+		ReadNode: func(_ context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			if by.ID != "reader" || current.Snapshot().At == nil {
+				return fmt.Errorf("unexpected point-read binding")
+			}
+			if ref.ID == "concealed" && grantGeneration.Load() != 0 {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	}
+	sub := f.open(t, f.request("queued-link"))
+	_ = nextFrame(t, sub, time.Second)
+	const body = `{"parent":{"id":"concealed"},"parentMetadata":{"nativeExtensions":{"beads.thread_id":"99"}},"links":[{"kind":"blocks","to":{"id":"concealed"},"properties":{"confidential":"secret-value"}},{"kind":"blocks","to":{"id":"shared"},"properties":{"public":"seen"}}]}`
+	_, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: model.RefByID("owner", "0"), Kind: "bead", Op: model.OpCreate, Body: []byte(body),
+		ChangedPaths: []string{"/links/blocks/concealed/properties/confidential", "/links/blocks/shared/properties/public", "/parentMetadata"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitQueued(t, sub)
+	sub.watch.queueMu.Lock()
+	queued := <-sub.watch.queue
+	sub.watch.queue <- queued
+	sub.watch.queueMu.Unlock()
+	if len(queued.Events) != 1 || queued.Events[0].Durable == nil || queued.Events[0].Durable.SetBy["links/blocks/concealed/properties/confidential"] != "request" {
+		t.Fatalf("expected complete relation provenance in the queue: %+v", queued)
+	}
+	grantGeneration.Add(1)
+	frame := nextFrame(t, sub, time.Second)
+	if len(frame.Events) != 1 || frame.Events[0].Durable == nil || frame.Cursor != queued.Cursor || frame.Terminal() {
+		t.Fatalf("lost readable owner or its queued cursor: %+v", frame)
+	}
+	e := frame.Events[0].Durable
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hidden := range []string{"concealed", "confidential", "secret-value", "parentMetadata", "thread_id"} {
+		if strings.Contains(string(raw), hidden) {
+			t.Fatalf("queued event disclosed %q: %s", hidden, raw)
+		}
+	}
+	if len(e.Changed) != 1 || e.Changed[0] != "/links/blocks/shared/properties/public" ||
+		len(e.SetBy) != 1 || e.SetBy["links/blocks/shared/properties/public"] != "request" || !strings.Contains(string(raw), "seen") {
+		t.Fatalf("lost readable link, value or provenance: %s", raw)
+	}
+}
+
+func TestMarkedWatchFencesFinalFrameAuthority(t *testing.T) {
+	for _, name := range []string{"host_revocation", "ledger_revocation", "unavailable_at_release"} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchFixture(t, 8, CoalesceWindow, time.Minute)
+			f.commit(t, "first", "retained secret", model.OpCreate)
+			f.commit(t, "second", "visible", model.OpCreate)
+			f.commit(t, "read-grant", "granted", model.OpCreate)
+			type deliveryKey struct{}
+			var generation atomic.Uint64
+			firstChecked, secondChecked, samples := false, false, 0
+			const diagnostic = "host-private policy diagnostic"
+			f.manager.config.Events.Reader.Authorization = serverevents.NodeAuthorization{
+				Store: f.store, Policy: coreevents.AllowAll{},
+				ReadPolicyGeneration: func(ctx context.Context) (uint64, error) {
+					if ctx.Value(deliveryKey{}) != nil {
+						samples++
+						if name == "unavailable_at_release" && samples == 2 {
+							return 0, errors.New(diagnostic)
+						}
+					}
+					return generation.Load(), nil
+				},
+				ReadNode: func(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+					delivery := ctx.Value(deliveryKey{}) != nil
+					switch ref.ID {
+					case "first":
+						allowed := generation.Load() == 0
+						if name == "ledger_revocation" {
+							rows, err := current.Get(ctx, []model.Ref{model.RefByID("read-grant", "0")})
+							if err != nil || len(rows) != 1 {
+								return fmt.Errorf("grant record: %v", err)
+							}
+							doc, err := pipeline.DecodeDocument(rows[0].Body)
+							if err != nil {
+								return err
+							}
+							allowed = doc.Fields["title"] == "granted"
+						}
+						if !allowed {
+							return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+						}
+						if delivery {
+							firstChecked = true
+						}
+					case "second":
+						if delivery && firstChecked {
+							secondChecked = true
+							switch name {
+							case "host_revocation":
+								generation.Add(1)
+							case "ledger_revocation":
+								f.commit(t, "read-grant", "revoked", model.OpPatch)
+							}
+						}
+					}
+					return nil
+				},
+			}
+			req := f.request("release")
+			req.Filter.Resources = []string{"bead/first", "bead/second"}
+			sub := f.open(t, req)
+			before, err := f.store.Health(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame, err := sub.Next(context.WithValue(f.ctx, deliveryKey{}, true))
+			var denial *model.Error
+			if !firstChecked || !secondChecked || samples != 2 || !errors.As(err, &denial) || denial.Data.Code != "authz_unavailable" ||
+				!denial.Data.Retryable || strings.Contains(denial.Data.Hint, diagnostic) || len(denial.Data.Details) != 0 ||
+				len(frame.Events) != 0 || frame.Cursor != "" || frame.FromCursor != "" || frame.Projection != nil {
+				t.Fatalf("incoherent frame: %+v %v; checks %t/%t, samples %d", frame, err, firstChecked, secondChecked, samples)
+			}
+			after, err := f.store.Health(f.ctx)
+			if err != nil || before.Incarnation != after.Incarnation || before.LeaseEpoch != after.LeaseEpoch ||
+				(before.Head != after.Head) != (name == "ledger_revocation") {
+				t.Fatalf("ledger authority before=%+v after=%+v err=%v", before, after, err)
+			}
+			req.SubscriptionID = "retry"
+			retry := f.open(t, req)
+			got := nextFrame(t, retry, time.Second)
+			if got.Cursor == "" || len(got.Events) == 0 {
+				t.Fatalf("missing retry: %+v", got)
+			}
+			want := []string{"bead/second"}
+			if name == "unavailable_at_release" {
+				want = []string{"bead/first", "bead/second"}
+			}
+			if len(got.Events) != len(want) {
+				t.Fatalf("got %d events, want %d", len(got.Events), len(want))
+			}
+			for i, e := range got.Events {
+				if e.Durable == nil || e.Durable.Resource != want[i] {
+					t.Fatalf("retry event %d: %+v, want %q", i, e, want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestMarkedWatchOpeningCursorRequiresStableAuthority(t *testing.T) {
+	for _, name := range []string{"missing_generation", "revoked_during_open"} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchFixture(t, 8, CoalesceWindow, time.Minute)
+			f.commit(t, "first", "opening secret", model.OpCreate)
+			f.commit(t, "second", "visible", model.OpCreate)
+			var generation uint64
+			firstGranted := false
+			point := serverevents.NodeAuthorization{
+				Store: f.store, Policy: coreevents.AllowAll{},
+				ReadNode: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+					switch ref.ID {
+					case "first":
+						if generation != 0 {
+							return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+						}
+						firstGranted = true
+					case "second":
+						if firstGranted {
+							generation++
+						}
+					}
+					return nil
+				},
+			}
+			if name == "revoked_during_open" {
+				point.ReadPolicyGeneration = func(context.Context) (uint64, error) { return generation, nil }
+			}
+			f.manager.config.Events.Reader.Authorization = point
+			req := f.request("opening")
+			sub, err := f.manager.Open(f.ctx, req)
+			var denial *model.Error
+			if sub != nil || !errors.As(err, &denial) || denial.Data.Code != "authz_unavailable" || !denial.Data.Retryable ||
+				f.manager.WatchCount(req.SessionID) != 0 || (generation == 1) != (name == "revoked_during_open") {
+				t.Fatalf("opening returned an unverifiable cursor or retained a session watch: sub=%v err=%v generation=%d", sub, err, generation)
+			}
+		})
 	}
 }

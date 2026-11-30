@@ -137,6 +137,159 @@ func TestPullCommittedHistoryAndPartialChangesetResume(t *testing.T) {
 	}
 }
 
+type eventTestGeneration uint64
+
+func (g *eventTestGeneration) current(context.Context) (uint64, error) { return uint64(*g), nil }
+
+// Revoke the first owner's grant from the second owner's point check. A
+// graph-backed policy commits on the serving lease. A host-only policy
+// publishes its new grant and generation together in the synchronous callback.
+func TestMarkedEventListFencesRevocationAcrossPage(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		inMemory     bool
+		empty        bool
+		revokeOnPass int
+	}{
+		{name: "same_lease_commit", revokeOnPass: 1},
+		{name: "same_lease_commit_during_release", revokeOnPass: 2},
+		{name: "same_lease_commit_filtered_page", empty: true, revokeOnPass: 2},
+		{name: "host_grant_without_graph_write", inMemory: true, revokeOnPass: 1},
+		{name: "host_grant_during_release", inMemory: true, revokeOnPass: 2},
+		{name: "host_grant_during_filtered_release", inMemory: true, empty: true, revokeOnPass: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t)
+			const grant = "read-grant"
+			f.commit(t, time.Time{}, bead(grant, "allow"))
+			req := request()
+			req.Filter.Resources = []string{"bead/first", "bead/second"}
+			if test.empty {
+				req.Filter.Resources = []string{"bead/unmatched"}
+			}
+			start, err := f.service.List(f.ctx, req)
+			if err != nil || len(start.Events) != 0 || start.Cursor == "" {
+				t.Fatalf("setup cursor: %+v, %v", start, err)
+			}
+			req.After = start.Cursor
+			f.commit(t, time.Time{}, bead("first", "retained secret"), bead("second", "visible"))
+			before, err := f.store.Health(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var generation eventTestGeneration
+			revoked, firstGrants, secondChecks := false, 0, 0
+			f.reader.Authorization = NodeAuthorization{
+				Store: f.store, Policy: core.AllowAll{}, ReadPolicyGeneration: generation.current,
+				ReadNode: func(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+					switch ref.ID {
+					case "first":
+						allowed := !revoked
+						if !test.inMemory {
+							rows, err := current.Get(ctx, []model.Ref{model.RefByID(grant, "0")})
+							if err != nil || len(rows) != 1 {
+								t.Fatalf("read grant: %+v, %v", rows, err)
+							}
+							var body struct{ Title string }
+							if err := json.Unmarshal(rows[0].Body, &body); err != nil {
+								t.Fatal(err)
+							}
+							allowed = body.Title == "allow"
+						}
+						if !allowed {
+							return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+						}
+						firstGrants++
+					case "second":
+						secondChecks++
+						if secondChecks == test.revokeOnPass {
+							if firstGrants != test.revokeOnPass {
+								t.Fatalf("first event granted %d times before revocation on pass %d", firstGrants, test.revokeOnPass)
+							}
+							revoked = true
+							if test.inMemory {
+								generation++
+							} else {
+								f.commit(t, time.Time{}, change{id: grant, kind: "bead", op: model.OpPatch, fields: map[string]any{"title": "deny"}, paths: []string{"/title"}})
+							}
+						}
+					}
+					return nil
+				},
+			}
+			page, err := f.service.List(f.ctx, req)
+			var refused *model.Error
+			if !revoked || !errors.As(err, &refused) || refused.Data.Code != "authz_unavailable" || !refused.Data.Retryable ||
+				len(page.Events) != 0 || page.Cursor != "" || page.Reset {
+				t.Fatalf("revocation released a page or continuation: %+v, %v", page, err)
+			}
+			if test.inMemory {
+				after, err := f.store.Health(f.ctx)
+				if err != nil || after.Incarnation != before.Incarnation || after.Head != before.Head || after.LeaseEpoch != before.LeaseEpoch {
+					t.Fatalf("host-only revocation changed the serving ledger: before=%+v after=%+v err=%v", before, after, err)
+				}
+			}
+			retry, err := f.service.List(f.ctx, req)
+			if err != nil || retry.Cursor == "" || retry.Cursor == start.Cursor || retry.Reset {
+				t.Fatalf("resume from the original cursor: %+v, %v", retry, err)
+			}
+			if test.empty {
+				if len(retry.Events) != 0 {
+					t.Fatalf("filtered retry released events: %+v", retry.Events)
+				}
+			} else if len(retry.Events) != 1 || retry.Events[0].Durable == nil || retry.Events[0].Durable.Resource != "bead/second" {
+				t.Fatalf("retry released the wrong owners: %+v", retry.Events)
+			}
+		})
+	}
+}
+
+func TestMarkedEventListRequiresVerifiableHostGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		failOnSample    int
+		wantPointChecks int
+	}{
+		{"missing", 0, 0},
+		{"unavailable_at_entry", 1, 0},
+		{"unavailable_at_release", 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.commit(t, time.Time{}, bead("owner", "retained secret"))
+			samples, pointChecks := 0, 0
+			const private = "host-private diagnostic"
+			point := NodeAuthorization{
+				Store: f.store, Policy: core.AllowAll{},
+				ReadNode: func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+					pointChecks++
+					return nil
+				},
+			}
+			if tc.failOnSample != 0 {
+				point.ReadPolicyGeneration = func(context.Context) (uint64, error) {
+					samples++
+					if samples == tc.failOnSample {
+						return 0, errors.New(private)
+					}
+					return 1, nil
+				}
+			}
+			f.reader.Authorization = point
+			page, err := f.service.List(f.ctx, request())
+			var refusal *model.Error
+			if !errors.As(err, &refusal) || refusal.Data.Code != "authz_unavailable" || !refusal.Data.Retryable ||
+				len(refusal.Data.Details) != 0 || strings.Contains(refusal.Data.Hint, private) || strings.Contains(err.Error(), private) ||
+				len(page.Events) != 0 || page.Cursor != "" || page.Reset {
+				t.Fatalf("unverifiable generation released a page, cursor or private diagnostic: %+v %v", page, err)
+			}
+			if samples != tc.failOnSample || pointChecks != tc.wantPointChecks {
+				t.Fatalf("got %d generation samples and %d point checks, want %d and %d", samples, pointChecks, tc.failOnSample, tc.wantPointChecks)
+			}
+		})
+	}
+}
+
 func TestPullAcrossChangesetScanPageBoundaries(t *testing.T) {
 	f := newFixture(t)
 	for i := 0; i < 65; i++ {
@@ -529,5 +682,96 @@ func TestStorageReadersCloseOnSuccessAndFailure(t *testing.T) {
 				t.Fatalf("readers opened=%d closed=%d", store.opened, store.closed)
 			}
 		})
+	}
+}
+
+type narrowEventActor struct{ core.AllowAll }
+
+func (p narrowEventActor) Read(ctx context.Context, by model.PrincipalRef, event model.DurableEvent) (core.Visibility, error) {
+	visible, err := p.AllowAll.Read(ctx, by, event)
+	visible.ActorRefs = map[string]bool{"revoked": true, "injected": true}
+	event.Principal.Caveats["refs"] = []model.Ref{auditRef("injected")}
+	return visible, err
+}
+
+func TestMarkedEventActorRefsAtListAndDelivery(t *testing.T) {
+	f := newFixture(t)
+	actor := model.PrincipalRef{Kind: "agent", ID: "writer", Caveats: map[string]any{
+		"refs": []model.Ref{auditRef("visible"), auditRef("revoked")},
+	}, Sponsor: &model.PrincipalRef{Kind: "user", ID: "sponsor", Caveats: map[string]any{
+		"scopes": []model.Ref{auditRef("revoked")}, "actions": []string{"read"},
+	}}}
+	body, err := json.Marshal(map[string]any{
+		"createdBy": actor, "lease": map[string]any{"principal": actor},
+		"comments": []any{map[string]any{"body": "comment", "principal": actor}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []model.OpKind{model.OpCreate, model.OpPatch} {
+		_, err := conformance.Seed(f.ctx, f.store, f.lease, driver.ChangesetHeader{Principal: actor, Chain: []string{}}, []conformance.FixtureChange{
+			{Ref: auditRef("owner"), Kind: "bead", Op: op, Body: body, ChangedPaths: []string{"/comments"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	denied := ""
+	var generation eventTestGeneration
+	point := NodeAuthorization{
+		Store: f.store, Policy: core.AllowAll{}, ReadPolicyGeneration: generation.current,
+		ReadNode: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if ref.ID == denied {
+				return &model.Error{Data: model.ErrorData{Code: "not_found"}}
+			}
+			return nil
+		},
+	}
+	req := request()
+	req.Filter = core.Filter{Types: []string{string(model.EventBeadUpdated)}}
+	list := func() model.DurableEvent {
+		t.Helper()
+		page, err := f.service.List(f.ctx, req)
+		if err != nil || len(page.Events) != 1 || page.Events[0].Durable == nil {
+			t.Fatalf("read actor event: %+v %v", page, err)
+		}
+		return *page.Events[0].Durable
+	}
+	f.reader.Authorization = point
+	queued := list()
+	denied = "revoked"
+	generation++
+	listed := list()
+	decision, err := point.Read(f.ctx, req.Principal, queued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered, err := core.ProjectEvent(queued, decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []model.DurableEvent{listed, delivered} {
+		raw, err := json.Marshal(event)
+		// The top-level actor and three actors on each side have the same
+		// two caveats, including the independently filtered sponsor.
+		if err != nil || strings.Contains(string(raw), "revoked") || strings.Count(string(raw), `"id":"visible"`) != 7 ||
+			strings.Count(string(raw), `"scopes":[]`) != 7 || strings.Count(string(raw), `"actions":["read"]`) != 7 {
+			t.Fatalf("unexpected actor projection: %s %v", raw, err)
+		}
+	}
+	point.Policy = narrowEventActor{}
+	generation++
+	f.reader.Authorization = point
+	narrow := list()
+	actorBytes, err := json.Marshal(narrow.Principal)
+	if err != nil || strings.Contains(string(actorBytes), "revoked") || strings.Contains(string(actorBytes), "visible") || strings.Contains(string(actorBytes), "injected") {
+		t.Fatalf("independent actor restriction changed the committed identity or restored a denied reference: %s %v", actorBytes, err)
+	}
+	f.reader.Authorization = core.AllowAll{}
+	full := list()
+	queuedBytes, err := json.Marshal(queued)
+	fullBytes, fullErr := json.Marshal(full)
+	if err != nil || fullErr != nil || string(queuedBytes) != string(fullBytes) || !strings.Contains(string(fullBytes), "revoked") {
+		t.Fatal("delivery projection modified the queued or committed event")
 	}
 }

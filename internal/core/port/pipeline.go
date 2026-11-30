@@ -79,12 +79,23 @@ type SelectionSnapshotReader interface {
 	driver.SelectionReader
 }
 
+// TerminalWorkflowClose is derived from an exact, retained native provider
+// receipt after its run and item have both retired.
+type TerminalWorkflowClose struct {
+	Scope      model.ScopeSelector
+	Checkpoint driver.CheckpointExpectation
+}
+
 type Change struct {
-	Resource model.ResourceRef
-	Op       model.Op
-	Before   json.RawMessage
-	After    json.RawMessage
-	SetBy    map[string]string
+	TerminalClose *TerminalWorkflowClose `json:"-"`
+	// OntologyOverlay is trusted writer context for a named node. Its persisted
+	// body has no project field.
+	OntologyOverlay string `json:",omitempty"`
+	Resource        model.ResourceRef
+	Op              model.Op
+	Before          json.RawMessage
+	After           json.RawMessage
+	SetBy           map[string]string
 }
 
 type ProposedChange struct {

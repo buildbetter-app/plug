@@ -89,6 +89,10 @@ func (t *transaction) CommitNoop(ctx context.Context, header driver.ChangesetHea
 		next.replays[id] = replay{value: driver.IdempotencyRecord{AttemptID: header.AttemptID, RequestHash: header.RequestHash, Commit: durable}, at: s.now()}
 	}
 	checkpoints := t.prepareCheckpointPublication()
+	if t.checkWorkflowReceipts {
+		key := driver.SourcePlaneWorkflowNamespaceV1
+		next = next.withWorkflowReceipt(s.checkpoints[key], checkpoints[key])
+	}
 	if err := t.check(ctx); err != nil {
 		return model.Commit{}, err
 	}

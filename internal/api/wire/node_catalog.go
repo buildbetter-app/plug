@@ -108,9 +108,20 @@ func newNodeCatalog() (*Catalog, error) {
 	properties(schemas["InputViewDefinition"])["filter"] = component("InputFilter")
 	properties(schemas["Bead"])["name"], properties(schemas["Bead"])["slug"] = text, nullableSlug
 	addAllocationSchemas(schemas)
+	addScopeSchemas(schemas, text)
+	claim := schemas["ClaimResult"].(schemaObject)
+	// A successful claim can have no readable target or lease. This arm is
+	// disjoint from both a lease-bearing claim and a workflow item receipt.
+	claim["oneOf"] = append(claim["oneOf"].([]any), requiredObject(schemaObject{
+		"revision": properties(claim)["revision"],
+		"results":  schemaObject{"type": "array", "maxItems": json.Number("0")},
+		"warnings": schemaObject{"type": "array", "maxItems": json.Number("0")},
+	}, "revision", "results", "warnings"))
+	workflowResults := addWorkflowReadbackSchemas(schemas)
 
 	const errRef = "#/components/errors/SlugRetired"
 	c.addRetiredSlugError(components, schemas, text)
+	c.addScopeErrors(components, schemas, text)
 	c.nodeInputs = map[string]*nodeInputPath{}
 	for name, method := range c.methods {
 		path := new(nodeInputPath)
@@ -170,6 +181,12 @@ func newNodeCatalog() (*Catalog, error) {
 			c.nodeInputs[name] = path
 			method.Errors = append(method.Errors, errRef)
 		}
+		if ScopedMethod(name) {
+			method = applyScopeContract(method)
+		}
+		if result := workflowResults[name]; result != "" {
+			method.Result = schemaBytes(component(result))
+		}
 		c.methods[name] = method
 	}
 	resolve := MethodDesc{Name: "node.resolve", Effect: "read", Idempotency: "none", Permission: "read", Stability: "v1", Params: []Param{
@@ -193,6 +210,32 @@ func newNodeCatalog() (*Catalog, error) {
 		}
 	}
 	return c, nil
+}
+
+func addWorkflowReadbackSchemas(schemas schemaObject) map[string]string {
+	item := copySchema(schemas["WorkflowItem"])
+	ephemeral := item["oneOf"].([]any)[0].(schemaObject)
+	ephemeral["required"] = []any{"plugin"}
+	schemas["NodeWorkflowItem"] = item
+
+	invocation := copySchema(schemas["WorkflowInvokeResult"])
+	properties(invocation)["items"].(schemaObject)["items"] = component("NodeWorkflowItem")
+	delete(invocation["oneOf"].([]any)[1].(schemaObject), "required")
+	invocation["description"] = "A successful invocation. The run and individual items may be omitted under current read policy."
+	schemas["NodeWorkflowInvokeResult"] = invocation
+
+	promote := requiredObject(schemaObject{"target": component("Ref")})
+	promote["description"] = "A successful promotion. The surviving target is included when currently readable."
+	schemas["NodeWorkflowPromoteResult"] = promote
+
+	demote := requiredObject(schemaObject{"run": component("WorkflowRun"), "item": component("NodeWorkflowItem")})
+	demote["description"] = "A successful demotion. The run and item may be omitted under current read policy."
+	schemas["NodeWorkflowDemoteResult"] = demote
+	return map[string]string{
+		"x.workflow.invoke":      "NodeWorkflowInvokeResult",
+		"x.workflow.run.promote": "NodeWorkflowPromoteResult",
+		"x.workflow.run.demote":  "NodeWorkflowDemoteResult",
+	}
 }
 
 // HasNodeWriteAddress identifies methods that authorize a mutation of the

@@ -198,6 +198,20 @@ func bucket(relation, kind string, index ontology.EdgePropertyIndex, link driver
 
 func SourceFacts(c driver.EdgePropertyCatalog, s driver.EdgePropertySource) (map[PropertyFact]bool, error) {
 	facts := map[PropertyFact]bool{}
+	if c.ScopePoints {
+		// Include retired anchors too; the core decoder determines membership
+		// from the authoritative version at the requested revision.
+		if s.Namespace == "" && s.Relation != "" {
+			facts[PropertyFact{string(driver.ScopeEdgeAnchors), s.Source.ID, s.Anchor.ID}] = true
+			for _, link := range s.Links {
+				facts[PropertyFact{string(driver.ScopeIncomingAnchors), link.To.ID, s.Anchor.ID}] = true
+			}
+		}
+		if s.Namespace != "" && len(s.ProviderNode) > 0 {
+			hash := sha256.Sum256(s.ProviderNode)
+			facts[PropertyFact{string(driver.ScopeProviderEndpoint), s.Source.ID, hex.EncodeToString(hash[:])}] = true
+		}
+	}
 	for _, link := range s.Links {
 		relation := link.Relation
 		if relation == "" {
@@ -232,6 +246,13 @@ func QueryBucket(c driver.EdgePropertyCatalog, q driver.EdgePropertyQuery) (stri
 				return "", err
 			}
 		}
+	}
+	if q.ScopePoint != "" {
+		if !c.ScopePoints || q.Source == nil || q.Target != nil || q.Project != "" || q.Relation != "" || q.Kind != "" || q.Index != "" || len(q.Properties) != 0 ||
+			(q.ScopePoint != driver.ScopeEdgeAnchors && q.ScopePoint != driver.ScopeIncomingAnchors && q.ScopePoint != driver.ScopeProviderEndpoint) {
+			return "", driver.ErrUnsupported
+		}
+		return string(q.ScopePoint), nil
 	}
 	if err := model.ValidateLinkProperties(q.Properties); err != nil {
 		return "", err
@@ -352,4 +373,41 @@ func CheckCheckpointSources(s driver.CheckpointSources, got map[string]uint64, a
 		}
 	}
 	return nil
+}
+
+// ReceiptProgress is the storage-local result of verifying every receipt-only
+// checkpoint CAS after one installation. It cannot be moved to another root.
+type ReceiptProgress struct {
+	StoreID      driver.StoreID `json:"storeId"`
+	Incarnation  string         `json:"incarnation"`
+	Publication  string         `json:"publication"`
+	Installation model.Revision `json:"installation"`
+	Namespace    string         `json:"namespace"`
+	Base         uint64         `json:"base"`
+	Through      uint64         `json:"through"`
+}
+
+func (p *ReceiptProgress) Covers(cert driver.EdgePropertyCertificate) bool {
+	if p == nil {
+		return false
+	}
+	base, ok := cert.ProviderGenerations[p.Namespace]
+	return ok && p.Namespace == driver.SourcePlaneWorkflowNamespaceV1 && p.Through > base && p.Base == base &&
+		cert.PublicationDigest != "" && p.Publication == cert.PublicationDigest && p.StoreID == cert.StoreID &&
+		p.Incarnation == cert.Incarnation && p.Installation == cert.Generation
+}
+func AdvanceReceipt(cert driver.EdgePropertyCertificate, progress *ReceiptProgress, before, after driver.Checkpoint) *ReceiptProgress {
+	key := driver.SourcePlaneWorkflowNamespaceV1
+	base, ok := cert.ProviderGenerations[key]
+	if !ok || cert.Metadata == nil || cert.PublicationDigest == "" {
+		return nil
+	}
+	expected := base
+	if progress.Covers(cert) {
+		expected = progress.Through
+	}
+	if expected != before.Generation || !driver.WorkflowReceiptOnly(before, after) {
+		return nil
+	}
+	return &ReceiptProgress{StoreID: cert.StoreID, Incarnation: cert.Incarnation, Publication: cert.PublicationDigest, Installation: cert.Generation, Namespace: key, Base: base, Through: after.Generation}
 }

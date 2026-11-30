@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -56,6 +58,13 @@ func New(store ReadStore, lease driver.ActiveLease, cfg Config) (*Service, error
 
 func failure(code model.ErrorCode, hint string) error {
 	return &model.Error{Data: model.ErrorData{Code: code, Hint: hint, Retryable: code == "busy"}}
+}
+
+// authzUnavailable is the refusal of a host that cannot currently prove read
+// authority. It is retryable: the caller may try again once the host can. It
+// carries the hint and no details, so it discloses nothing about any resource.
+func authzUnavailable(hint string) error {
+	return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: hint, Retryable: true}}
 }
 
 func mapped(err error) error {
@@ -117,6 +126,9 @@ func (s *Service) admit(ctx context.Context, by model.PrincipalRef) error {
 	case <-s.lease.Lost():
 		return failure("busy", "active storage lease was lost")
 	default:
+		if s.cfg.AuthorizeCaller != nil {
+			return s.cfg.AuthorizeCaller(by)
+		}
 		return nil
 	}
 }
@@ -306,6 +318,102 @@ func isDenied(err error) bool {
 	return typed.Data.Code == "forbidden" || typed.Data.Code == "not_found"
 }
 
+// The graph head and host policy generation bind every decision in a report
+// to the same authority, including decisions repeated during release.
+type viewReadAuthority struct {
+	start        driver.Meta
+	policy       uint64
+	rows         []viewReadDecision
+	candidates   []model.ResourceRef
+	batchVisible []bool
+	viewID       string
+	definition   Definition
+}
+
+type viewReadDecision struct {
+	ref     model.Ref
+	project string
+	visible bool
+}
+
+func (s *Service) bindReadAuthority(ctx context.Context, by model.PrincipalRef) (*Service, error) {
+	if err := s.admit(ctx, by); err != nil {
+		return nil, err
+	}
+	if !s.cfg.BindReadAuthority {
+		return s, nil
+	}
+	generation, err := s.cfg.ReadPolicyGeneration.Current(ctx)
+	if err != nil {
+		return nil, mapped(err)
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return nil, mapped(err)
+	}
+	request := *s
+	request.readAuthority = &viewReadAuthority{start: meta, policy: generation}
+	return &request, nil
+}
+
+func (s *Service) withReadBatch(ctx context.Context, refs []model.ResourceRef) context.Context {
+	if binding := s.readAuthority; binding != nil {
+		binding.candidates = refs
+	}
+	ctx, _ = service.WithReadBatchSession(ctx, refs)
+	return ctx
+}
+
+func (s *Service) validateReadAuthority(ctx context.Context, by model.PrincipalRef) error {
+	binding := s.readAuthority
+	if binding == nil {
+		return nil
+	}
+	changed := failure("authz_unavailable", "view read authority changed before release")
+	if binding.viewID != "" {
+		current, err := s.cfg.Views.GetView(ctx, by, binding.viewID)
+		if err != nil || !reflect.DeepEqual(binding.definition, cloneDefinition(current)) {
+			return changed
+		}
+	}
+	// Reuse the original candidate set with fresh decisions. A parent or
+	// blocker outside that set must still pass the ordinary point policy.
+	ctx, _ = service.WithReadBatchSession(ctx, binding.candidates)
+	if len(binding.batchVisible) != 0 {
+		visible, err := s.cfg.AuthorizeReadBatch(ctx, by, binding.candidates)
+		if err != nil || !slices.Equal(visible, binding.batchVisible) {
+			return changed
+		}
+	}
+	for _, row := range binding.rows {
+		resource := model.ResourceRef{Kind: "bead", Ref: row.ref}
+		err := s.cfg.AuthorizeRead(ctx, by, resource, row.project)
+		if (err != nil && !isDenied(err)) || (err == nil) != row.visible {
+			return changed
+		}
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return mapped(err)
+	}
+	if meta.Incarnation != binding.start.Incarnation || meta.Head != binding.start.Head {
+		return changed
+	}
+	if err := s.admit(ctx, by); err != nil {
+		return err
+	}
+	// A later row (or batch member) can revoke an earlier row or the saved
+	// definition without a graph commit. Sample after all policy callbacks.
+	generation, err := s.cfg.ReadPolicyGeneration.Current(ctx)
+	if err != nil {
+		return mapped(err)
+	}
+	if generation != binding.policy {
+		return changed
+	}
+	return nil
+}
+
 func (s *Service) authorize(ctx context.Context, by model.PrincipalRef, row stored) (bool, error) {
 	return s.authorizeRef(ctx, by, row.record.Ref, row.doc.Project)
 }
@@ -315,13 +423,14 @@ func (s *Service) authorizeRef(ctx context.Context, by model.PrincipalRef, ref m
 		return true, nil
 	}
 	err := s.cfg.AuthorizeRead(ctx, by, model.ResourceRef{Kind: "bead", Ref: ref}, project)
-	if err == nil {
-		return true, nil
+	if err != nil && !isDenied(err) {
+		return false, err
 	}
-	if isDenied(err) {
-		return false, nil
+	visible := err == nil
+	if binding := s.readAuthority; binding != nil {
+		binding.rows = append(binding.rows, viewReadDecision{ref: ref, project: project, visible: visible})
 	}
-	return false, err
+	return visible, nil
 }
 
 func (s *Service) resolve(ctx context.Context, by model.PrincipalRef, id string, definition *Definition) (Definition, error) {
@@ -345,6 +454,9 @@ func (s *Service) resolve(ctx context.Context, by model.PrincipalRef, id string,
 	if err := validateDefinition(copy); err != nil {
 		return Definition{}, err
 	}
+	if binding := s.readAuthority; binding != nil && id != "" {
+		binding.viewID, binding.definition = id, copy
+	}
 	return copy, nil
 }
 
@@ -354,13 +466,17 @@ func (s *Service) resolve(ctx context.Context, by model.PrincipalRef, id string,
 // watch manager. Shapes that cannot be represented without changing event
 // membership are refused explicitly instead of being approximated.
 func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id string) (coreevents.ViewBinding, error) {
-	if err := s.admit(ctx, by); err != nil {
+	request, err := s.bindReadAuthority(ctx, by)
+	if err != nil {
 		return coreevents.ViewBinding{}, err
+	}
+	if s.cfg.RequireWatchReadPolicyGeneration {
+		return coreevents.ViewBinding{}, authzUnavailable("read policy generation is unavailable")
 	}
 	if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) {
 		return coreevents.ViewBinding{}, failure("invalid_params", "viewId is required")
 	}
-	definition, err := s.resolve(ctx, by, id, nil)
+	definition, err := request.resolve(ctx, by, id, nil)
 	if err != nil {
 		return coreevents.ViewBinding{}, err
 	}
@@ -426,6 +542,9 @@ func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id st
 	}
 	projection, err := s.projectionStatus(ctx)
 	if err != nil {
+		return coreevents.ViewBinding{}, err
+	}
+	if err := request.validateReadAuthority(ctx, by); err != nil {
 		return coreevents.ViewBinding{}, err
 	}
 	return coreevents.ViewBinding{Filter: coreevents.Filter{Resources: eventResources, BeadTypes: beadTypes}, Ontology: s.cfg.OntologyRevision, PolicyVersion: s.cfg.PolicyVersion, Incarnation: meta.Incarnation, Projection: projection}, nil

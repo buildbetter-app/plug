@@ -74,7 +74,7 @@ func (s *Service) Cycles(ctx context.Context, by model.PrincipalRef, req CyclesR
 		return r.Close()
 	}
 	defer closeContent()
-	result, err := s.ReadCyclesFrom(ctx, by, r, req, nil)
+	result, err := s.ReadCyclesFrom(ctx, by, r, req, s.nodeReportAccess(ctx, by, r))
 	if err != nil {
 		return CyclesResult{}, err
 	}

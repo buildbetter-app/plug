@@ -27,7 +27,7 @@ var _ pipeline.HeartbeatReplayAuthorizer = (*Checker)(nil)
 // one Check on one pinned slice. Reads, policies and per-change checks still run;
 // the first registration always reaches the real snapshot's commit guard.
 type claimMaintenanceSlice struct {
-	authz.Slice
+	*slice
 	mu       sync.Mutex
 	recorded map[authz.Dependency]struct{}
 }
@@ -41,7 +41,7 @@ func (s *claimMaintenanceSlice) Record(ctx context.Context, dependency authz.Dep
 	if _, ok := s.recorded[dependency]; ok {
 		return nil
 	}
-	if err := s.Slice.Record(ctx, dependency); err != nil {
+	if err := s.slice.Record(ctx, dependency); err != nil {
 		return err
 	}
 	s.recorded[dependency] = struct{}{}

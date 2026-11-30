@@ -296,3 +296,25 @@ func (r *readSet) inventory() map[string]uint64 {
 	defer r.mu.Unlock()
 	return maps.Clone(r.checkpointInventory)
 }
+
+// Membership insertions (including an empty group becoming nonempty) join the
+// same graph fence as a tracked Query. Exact rows returned are read with Get.
+func (r *snapshotReader) LookupEdgeProperty(ctx context.Context, q driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error) {
+	index, ok := r.reader.(driver.EdgePropertyIndexReader)
+	if !ok || q.ScopePoint == "" {
+		return nil, false, driver.ErrUnsupported
+	}
+	// A certified provider endpoint is a unique-key lookup, and the caller
+	// asks for at most one row. Edge groups retain the callback query charge.
+	points, queries := 0, 1
+	if q.ScopePoint == driver.ScopeProviderEndpoint && q.Source != nil && q.Limit == 1 {
+		points, queries = 1, 0
+	}
+	if err := r.budget(points, queries); err != nil {
+		return nil, false, err
+	}
+	if _, err := r.observe(ctx, []driver.LockKey{driver.GraphBlockingSentinelLock}); err != nil {
+		return nil, false, err
+	}
+	return index.LookupEdgeProperty(ctx, q)
+}

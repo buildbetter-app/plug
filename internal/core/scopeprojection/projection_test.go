@@ -81,6 +81,12 @@ func TestProjectionCompleteAnchorsParentsAndMixedWorkflowEdges(t *testing.T) {
 	for _, src := range g.Sources {
 		switch {
 		case src.Namespace != "":
+			if src.Source.ID == itemID {
+				var n driver.ScopeProviderNode
+				if err := json.Unmarshal(src.ProviderNode, &n); err != nil || n.ID != itemID || n.Partition != "old-partition" {
+					t.Fatalf("lost physical provider binding: %+v / %v", n, err)
+				}
+			}
 			if src.Namespace != provider.Namespace.Key || src.Anchor.ID != src.Source.ID || src.Project != "west" || len(src.Links) != 1 || src.Relation != "" {
 				t.Fatalf("workflow source %+v", src)
 			}

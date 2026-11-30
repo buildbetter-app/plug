@@ -925,3 +925,96 @@ func TestStoredBeadRelationMembersKeepUserDataOpaque(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkedHistoryRechecksBeadOwnerAfterReadingContent(t *testing.T) {
+	f := setup(t)
+	ref, first := create(t, f, "original")
+	second, err := f.svc.Update(t.Context(), anonymous, UpdateRequest{ID: ref, Fields: map[string]any{"title": "updated"}}, meta(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range memoryHistoryReads(ref, first.Revision, second.Revision) {
+		t.Run(read.name, func(t *testing.T) {
+			var revoked bool
+			calls := 0
+			store := &historyHookStore{Store: f.store, afterRead: func() { revoked = true }}
+			svc := New(store, f.lease, f.writer, WithNodeReferenceAccess("", func(_ context.Context, _ model.PrincipalRef, r driver.Reader, owner model.Ref) error {
+				calls++
+				if current := r.Snapshot().At; current == nil || *current != second.Revision || !historyRefEqual(ref, owner) {
+					t.Fatalf("wrong current bead authority: %v %v", current, owner)
+				}
+				if revoked {
+					return failure("forbidden", "read grant revoked")
+				}
+				return nil
+			}))
+			value, err := read.run(WithNodeReferenceCaller(t.Context(), "local", "test"), svc, anonymous)
+			var denied *model.Error
+			if !errors.As(err, &denied) || denied.Data.Code != "not_found" || denied.Data.Hint != "node was not found" ||
+				len(denied.Data.Details) != 0 || !reflect.ValueOf(value).IsZero() {
+				t.Fatalf("revoked bead returned a result or a disclosing diagnostic: %#v, %v", value, err)
+			}
+			if !revoked || calls != 2 {
+				t.Fatalf("expected read authority checks before and after revocation, got %d", calls)
+			}
+		})
+	}
+}
+
+func TestUnmarkedHistoryRetainsAdministrativeRecordVersions(t *testing.T) {
+	f := setup(t)
+	ref := model.RefByID("native-history/source", "0")
+	var revisions []model.Revision
+	for i, content := range []string{"original", "changed"} {
+		op := model.OpCreate
+		if i != 0 {
+			op = model.OpPatch
+		}
+		entry, err := conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+			Ref: ref, Kind: "beads-archive", Op: op, Body: mustJSON(t, map[string]string{"content": content}),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		revisions = append(revisions, entry.Revision)
+	}
+	first, err := f.svc.HistoryGet(t.Context(), anonymous, HistoryVersionRequest{Ref: ref, AsOf: AsOf{Revision: revisions[0]}})
+	if err != nil || first.Body["content"] != "original" || first.Revision != revisions[0] {
+		t.Fatalf("legacy source version: %+v %v", first, err)
+	}
+	change, err := f.svc.HistoryDiff(t.Context(), anonymous, HistoryDiffRequest{Ref: ref, FromRevision: revisions[0], ToRevision: revisions[1]})
+	if err != nil || len(change.Patch) != 1 || change.Patch[0].Path != "/content" || change.Patch[0].Value != "changed" {
+		t.Fatalf("legacy source diff: %+v %v", change, err)
+	}
+}
+
+func TestMarkedHistoryUsesCurrentMemoryGrantAfterRevocation(t *testing.T) {
+	f := setup(t)
+	initial := saveHistoryMemory(t, f, "first")
+	latest := saveHistoryMemory(t, f, "last")
+	ref := initial.Results[0].Ref
+	var revoked bool
+	svc := New(f.store, f.lease, f.writer, WithAuthorizationInstalled(func() bool { return true }),
+		WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error {
+			t.Fatal("memory history reached the bead policy")
+			return nil
+		}),
+		WithMemoryReadAuthorizer(MemoryReadAuthorizerFunc(func(_ context.Context, _ model.PrincipalRef, memory Memory) (bool, error) {
+			if memory.ID != ref.ID || memory.Revision != latest.Revision || memory.Content != "last" {
+				t.Fatalf("memory authority evaluated historical policy inputs: %+v", memory)
+			}
+			return !revoked, nil
+		})))
+	ctx := WithNodeReferenceCaller(t.Context(), "local", "test")
+	for _, denial := range []bool{false, true} {
+		revoked = denial
+		for _, read := range memoryHistoryReads(ref, initial.Revision, latest.Revision) {
+			value, err := read.run(ctx, svc, anonymous)
+			if revoked {
+				assertHistoryRefusal(t, value, err, "not_found")
+			} else if err != nil {
+				t.Fatalf("authorized %s: %v", read.name, err)
+			}
+		}
+	}
+}

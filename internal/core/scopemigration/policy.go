@@ -1,0 +1,396 @@
+// Point policy reads authenticate the cutover mapping against the migration
+// receipt and bind live graph facts to this exact graph and provider snapshot.
+package scopemigration
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"reflect"
+	"sync"
+	"sync/atomic"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+type PolicySnapshot interface {
+	scopecoverage.Reader
+	Get(context.Context, []model.Ref) ([]driver.Record, error)
+}
+
+type PolicyView struct {
+	*scopeclosure.Policy
+	Ontology ontology.Snapshot
+	reader   *scopePointReader
+}
+
+// SourceScope returns the immutable typed endpoint of a sealed source name.
+// This type is the node type. Selector keys may use a different declared name.
+func (v *PolicyView) SourceScope(name string) (NodeRef, bool) {
+	ref, ok := v.reader.mapping.byName[name]
+	return ref, ok
+}
+
+func (v *PolicyView) Source() (model.Ref, model.Revision) {
+	return v.reader.source.Ref, v.reader.source.Revision
+}
+func (v *PolicyView) MigrationRevision() model.Revision { return v.Ontology.MigrationRevision() }
+func (v *PolicyView) Inventory() map[string]uint64      { return maps.Clone(v.reader.inventory) }
+func (v *PolicyView) NodeType(ctx context.Context, id string) (string, error) {
+	n, err := v.reader.ScopeNode(ctx, id)
+	return n.Type, err
+}
+
+type mappingNames struct {
+	byName map[string]NodeRef
+	byID   map[string]string
+}
+
+// One entry, content addressed. Only the immutable name mapping is reusable.
+// Every read still verifies the current marker, mapping bytes and receipt.
+var namesCache struct {
+	sync.Mutex
+	digest string
+	names  mappingNames
+}
+
+func sealedNames(raw []byte, digest string) (mappingNames, error) {
+	if bytesHash(raw) != digest {
+		return mappingNames{}, scopeclosure.ErrCoverage
+	}
+	namesCache.Lock()
+	defer namesCache.Unlock()
+	if namesCache.digest == digest {
+		return namesCache.names, nil
+	}
+	var mapping MappingImage
+	if err := strict(raw, &mapping); err != nil {
+		return mappingNames{}, err
+	}
+	names := mappingNames{byName: map[string]NodeRef{}, byID: map[string]string{}}
+	for _, b := range mapping.Bindings {
+		if !named(b.SourceName) || !named(b.Target.Type) || !named(b.Target.ID) || names.byName[b.SourceName].ID != "" || names.byID[b.Target.ID] != "" {
+			return mappingNames{}, scopeclosure.ErrCoverage
+		}
+		names.byName[b.SourceName] = b.Target
+		names.byID[b.Target.ID] = b.SourceName
+	}
+	namesCache.digest, namesCache.names = digest, names
+	return names, nil
+}
+
+type scopePointReader struct {
+	PolicySnapshot
+	index interface {
+		driver.EdgePropertyDefinitionReader
+		LookupEdgeProperty(context.Context, driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error)
+	}
+	binding   scopeclosure.Binding
+	digest    string
+	source    driver.Record
+	mapping   mappingNames
+	inventory map[string]uint64
+	provider  sync.Map
+	nodes     sync.Map
+}
+
+func (r *scopePointReader) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
+	cert, err := r.index.EdgePropertyDefinitions(ctx, digest)
+	if err == nil {
+		if cert.ObservedInventory == nil {
+			return cert, scopeclosure.ErrCoverage
+		}
+		r.inventory = maps.Clone(cert.ObservedInventory)
+	}
+	return cert, err
+}
+func (r *scopePointReader) ScopeBinding() (scopeclosure.Binding, string) { return r.binding, r.digest }
+
+// A Plug process serves one ledger. Retain only the most recently used store's
+// immutable cutover verifier. A reopened store must authenticate the original
+// receipt and spelling inventory anew, even if its configured ledger ID is unchanged.
+type policyLedger struct {
+	store driver.Store
+	epoch *IdentityVerifier
+}
+
+var lastPolicyLedger atomic.Pointer[policyLedger]
+
+func verifierFor(store driver.Store) *IdentityVerifier {
+	if store == nil || reflect.TypeOf(store).Kind() != reflect.Pointer {
+		return NewIdentityVerifier(store)
+	}
+	if cached := lastPolicyLedger.Load(); cached != nil && cached.store == store {
+		return cached.epoch
+	}
+	v := NewIdentityVerifier(store)
+	lastPolicyLedger.Store(&policyLedger{store, v})
+	return v
+}
+
+// PolicyAt returns nil for an unmarked snapshot. A present marker makes
+// every missing, stale or foreign fact an error. No legacy body.project
+// fallback participates. The Writer's snapshot adapter guards both the group
+// lookup and complete provider inventory even when a lookup is empty.
+func PolicyAt(ctx context.Context, store driver.Store, r PolicySnapshot) (*PolicyView, error) {
+	seal, err := verifierFor(store).Epoch(ctx, r)
+	if err != nil || seal == nil {
+		return nil, err
+	}
+	view := r.Snapshot()
+	rev := model.Natural64(seal.Revision)
+	rows, err := r.Get(ctx, []model.Ref{{ID: MappingID}, {ID: seal.Pins.SourceOntologyID}})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != 2 {
+		return nil, scopeclosure.ErrCoverage
+	}
+	var mapping, source driver.Record
+	for _, row := range rows {
+		switch {
+		case rowIs(row, MappingID, "migration"):
+			mapping = row
+		case rowIs(row, seal.Pins.SourceOntologyID, "ontology"):
+			source = row
+		}
+	}
+	if mapping.Revision != rev || source.Kind == "" {
+		return nil, scopeclosure.ErrCoverage
+	}
+	names, err := sealedNames(mapping.Body, seal.MappingDigest)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := ontology.DecodeSource(source.Body)
+	if err != nil {
+		return nil, err
+	}
+	compiled, problems := doc.Candidate(source.Revision)
+	if len(problems) != 0 || compiled.MigrationRevision() != rev {
+		return nil, scopeclosure.ErrCoverage
+	}
+	p := &scopePointReader{PolicySnapshot: r, source: source, mapping: names, digest: compiled.Digest()}
+	var ok bool
+	p.index, ok = r.(interface {
+		driver.EdgePropertyDefinitionReader
+		LookupEdgeProperty(context.Context, driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error)
+	})
+	if !ok {
+		return nil, driver.ErrUnsupported
+	}
+	cert, err := scopecoverage.Read(ctx, p, source, compiled)
+	if err != nil {
+		return nil, err
+	}
+	if string(cert.StoreID) != seal.Pins.StoreID || cert.Incarnation != view.Incarnation {
+		return nil, scopeclosure.ErrCoverage
+	}
+	p.binding = scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: *view.At, OntologyRevision: source.Revision, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
+	policy, err := scopeclosure.NewPolicy(compiled, p.binding, p, scopeclosure.DefaultLimits())
+	if err != nil {
+		return nil, err
+	}
+	return &PolicyView{Policy: policy, Ontology: compiled, reader: p}, nil
+}
+
+func rowIs(row driver.Record, id, kind string) bool {
+	return row.Kind == kind && row.Ref.ID == id && row.Ref.IsID() && row.Ref.Branch.IsZero() && row.Revision.Validate() == nil && !row.Revision.IsZero()
+}
+
+func (r *scopePointReader) points(ctx context.Context, kind driver.ScopePointKind, id string, limit int) ([]driver.EdgePropertyMatch, error) {
+	ref := model.Ref{ID: id}
+	if !named(id) || limit < 0 {
+		return nil, scopeclosure.ErrInvalid
+	}
+	rows, more, err := r.index.LookupEdgeProperty(ctx, driver.EdgePropertyQuery{ScopePoint: kind, OntologyDigest: r.digest, Source: &ref, Limit: min(limit, driver.SourceLinkMaxLimit)})
+	if err != nil {
+		return nil, err
+	}
+	if more || len(rows) > limit {
+		return nil, scopeclosure.ErrBudget
+	}
+	for _, row := range rows {
+		if row.Source.ID != id || !row.Source.IsID() || !row.Source.Branch.IsZero() || !row.Target.IsID() || !row.Target.Branch.IsZero() {
+			return nil, scopeclosure.ErrCoverage
+		}
+	}
+	return rows, nil
+}
+
+// ErrNodeAbsent means that neither a physical record nor a certified provider
+// endpoint exists. Other invalid endpoint combinations cannot establish retirement.
+var ErrNodeAbsent = fmt.Errorf("%w: node is absent", scopeclosure.ErrInvalid)
+
+func (r *scopePointReader) node(ctx context.Context, id string) (driver.Record, *driver.ScopeProviderNode, error) {
+	rows, err := r.Get(ctx, []model.Ref{{ID: id}})
+	if err != nil {
+		return driver.Record{}, nil, err
+	}
+	points, err := r.points(ctx, driver.ScopeProviderEndpoint, id, 1)
+	if err != nil {
+		return driver.Record{}, nil, err
+	}
+	if len(rows) == 0 && len(points) == 0 {
+		return driver.Record{}, nil, ErrNodeAbsent
+	}
+	if len(rows) == 1 && len(points) == 0 && rowIs(rows[0], id, "bead") {
+		return rows[0], nil, nil
+	}
+	if len(rows) != 0 || len(points) != 1 {
+		return driver.Record{}, nil, scopeclosure.ErrInvalid
+	}
+	n, err := scopecoverage.ProviderNode(ctx, r, r.source, id, points[0].Target.ID)
+	return driver.Record{}, &n, err
+}
+func (r *scopePointReader) ScopeNode(ctx context.Context, id string) (scopeclosure.Node, error) {
+	if err := ctx.Err(); err != nil {
+		return scopeclosure.Node{}, err
+	}
+	if cached, ok := r.nodes.Load(id); ok {
+		return cached.(scopeclosure.Node), nil
+	}
+	row, provider, err := r.node(ctx, id)
+	if err != nil {
+		return scopeclosure.Node{}, err
+	}
+	var n scopeclosure.Node
+	if provider == nil {
+		n, err = scopeprojection.MigratedEndpoint(row)
+	} else {
+		r.provider.Store(id, provider.Partition)
+		n = scopeclosure.Node{ID: id, Type: provider.Type, Status: provider.Status, Revision: r.binding.Revision}
+	}
+	n.Overlay = r.mapping.byID[id]
+	if err == nil {
+		r.nodes.Store(id, n)
+	}
+	return n, err
+}
+func (r *scopePointReader) ScopeStatus(n scopeclosure.Node, e ontology.Effective) (string, error) {
+	if _, ok := r.provider.Load(n.ID); !ok {
+		return n.Status, nil
+	}
+	if status, ok := scopeprojection.ProviderStatus(e, n.Type, n.Status); ok {
+		return status, nil
+	}
+	return "", scopeclosure.ErrInvalid
+}
+
+// ProviderPartition authenticates the exact provider endpoint and its physical
+// partition on the pinned generation. An ordinary node cannot supply either.
+func (v *PolicyView) ProviderPartition(ctx context.Context, id string) (string, bool, error) {
+	if _, err := v.reader.ScopeNode(ctx, id); err != nil {
+		return "", false, err
+	}
+	value, ok := v.reader.provider.Load(id)
+	if !ok {
+		return "", false, nil
+	}
+	return value.(string), true, nil
+}
+
+func (v *PolicyView) CloseStatus(overlay, typ string) (string, bool) {
+	return v.Ontology.Effective(overlay).LifecycleStatus(typ, ontology.Close, nil)
+}
+
+func (v *PolicyView) TargetFields(ctx context.Context, id string) (string, map[string]any, error) {
+	row, p, err := v.reader.node(ctx, id)
+	if err != nil {
+		return "", nil, err
+	}
+	if p == nil {
+		doc, name, _, err := scopeprojection.MigratedDocument(row)
+		return name, doc.Fields, err
+	}
+	d := json.NewDecoder(bytes.NewReader(p.Fields))
+	d.UseNumber()
+	var fields map[string]any
+	if err := d.Decode(&fields); err != nil {
+		return "", nil, err
+	}
+	return p.Name, fields, nil
+}
+
+func (v *PolicyView) IncidentEdges(ctx context.Context, id string, limit int) ([]Edge, error) {
+	out, err := v.reader.edgeGroup(ctx, driver.ScopeEdgeAnchors, id, limit)
+	if err != nil {
+		return nil, err
+	}
+	in, err := v.reader.edgeGroup(ctx, driver.ScopeIncomingAnchors, id, limit-len(out))
+	if err != nil {
+		return nil, err
+	}
+	return append(out, in...), nil
+}
+
+func (r *scopePointReader) ScopeEdges(ctx context.Context, id string, limit int) ([]scopeclosure.Edge, error) {
+	group, err := r.edgeGroup(ctx, driver.ScopeEdgeAnchors, id, limit)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]scopeclosure.Edge, 0, len(group))
+	for _, e := range group {
+		result = append(result, scopeclosure.Edge{Source: id, Target: e.Target.ID, Relation: e.Relation, Kind: e.Kind, Properties: e.Properties, Revision: model.Natural64(e.Revision)})
+	}
+	return result, nil
+}
+
+func (r *scopePointReader) edgeGroup(ctx context.Context, kind driver.ScopePointKind, id string, limit int) ([]Edge, error) {
+	group, err := r.points(ctx, kind, id, limit)
+	if err != nil || len(group) == 0 {
+		return nil, err
+	}
+	refs := make([]model.Ref, len(group))
+	want := make(map[string]bool, len(group))
+	for i, m := range group {
+		if want[m.Target.ID] {
+			return nil, scopeclosure.ErrCoverage
+		}
+		refs[i] = m.Target
+		want[m.Target.ID] = true
+	}
+	rows, err := r.Get(ctx, refs)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != len(group) {
+		return nil, scopeclosure.ErrCoverage
+	}
+	result := make([]Edge, 0, len(group))
+	for _, row := range rows {
+		if !want[row.Ref.ID] || !rowIs(row, row.Ref.ID, "edge") {
+			return nil, scopeclosure.ErrCoverage
+		}
+		delete(want, row.Ref.ID)
+		e, err := recordimage.DecodeEdge(row.Body)
+		if err != nil {
+			return nil, err
+		}
+		if (kind == driver.ScopeEdgeAnchors && e.Source.ID != id) || (kind == driver.ScopeIncomingAnchors && e.Target.ID != id) || model.Natural64(e.Revision) != row.Revision {
+			return nil, scopeclosure.ErrCoverage
+		}
+		if e.Archived {
+			continue
+		}
+		for _, endpoint := range []NodeRef{e.Source, e.Target} {
+			n, err := r.ScopeNode(ctx, endpoint.ID)
+			if err != nil {
+				return nil, err
+			}
+			if n.Type != endpoint.Type {
+				return nil, fmt.Errorf("%w: edge endpoint type changed", scopeclosure.ErrInvalid)
+			}
+		}
+		result = append(result, e)
+	}
+	return result, nil
+}

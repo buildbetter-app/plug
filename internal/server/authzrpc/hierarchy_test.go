@@ -195,6 +195,52 @@ func requireHCode(t *testing.T, err error, code model.ErrorCode) {
 	}
 }
 
+func TestCheckerBindsUnmarkedPolicyToTheActiveLease(t *testing.T) {
+	ctx := context.Background()
+	marker := hRef(model.ScopeMigrationMarkerID)
+	key := driver.LockKey{Kind: driver.LockRecord, Ref: &marker}
+	encoded, err := driver.EncodeLockKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hierarchy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hierarchy=%v", hierarchy), func(t *testing.T) {
+			f := newHFixture(t, hierarchy)
+			s := f.snapshot(t)
+			s.failGet, s.failObserve = marker.ID, encoded
+			bind := func() error {
+				_, err := f.app.Checker.BindAuthorization(ctx, s, hAgent(), authz.Read, authz.Bead, "bead.get")
+				return err
+			}
+			if err := bind(); err != nil {
+				t.Fatalf("unmarked authority needs no per-request migration read: %v", err)
+			}
+			if err := f.lease.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			requireHCode(t, bind(), "authz_unavailable")
+		})
+	}
+}
+
+func TestNewCheckerRefusesRemovedMigrationMarker(t *testing.T) {
+	ctx := context.Background()
+	f := newHFixture(t, true)
+	marker := hRef(model.ScopeMigrationMarkerID)
+	for _, change := range []conformance.FixtureChange{
+		{Ref: marker, Kind: "migration", Op: model.OpCreate, Body: []byte(`{}`)},
+		{Ref: marker, Kind: "migration", Op: model.OpDelete},
+	} {
+		if _, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{change}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checker, err := NewChecker(ctx, f.store, f.lease, f.app.Checker.ontology, AuthorityConfig{Facts: f.facts, Hierarchy: true})
+	if checker != nil || err == nil || !strings.Contains(err.Error(), "migration marker was removed") {
+		t.Fatalf("constructing hierarchy authority on a removed marker returned checker=%v err=%v", checker != nil, err)
+	}
+}
+
 func TestHierarchyMoveRequiresChildAndNewParentOnly(t *testing.T) {
 	for _, stage := range []port.AuthorizationStage{port.AuthorizeBefore, port.AuthorizeAfter, port.AuthorizeReplay} {
 		t.Run(string(stage), func(t *testing.T) {
@@ -899,7 +945,7 @@ func TestHierarchyOptInAuthenticatedWriterAndReplay(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatal("authorized create did not persist its child", err)
 	}
-	value, err := hierarchyRaw(rows[0].Ref, rows[0].Revision, rows[0].Body)
+	value, err := (hierarchyImages{}).raw(rows[0].Ref, rows[0].Revision, rows[0].Body)
 	if err != nil || value.Body["project"] != "child-project" {
 		t.Fatal("created child lost its explicit own project", err)
 	}

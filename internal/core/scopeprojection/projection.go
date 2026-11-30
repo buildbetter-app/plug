@@ -156,7 +156,13 @@ func CollectWithBindings(snapshot ontology.Snapshot, records []driver.Record, pr
 		return src
 	}
 	for _, item := range provider.Items {
-		providerSource(item.ID)
+		// Keep provider-native status: its semantic status is interpreted under
+		// the member's resolved workflow at point-read time.
+		raw, err := json.Marshal(driver.ScopeProviderNode{ID: item.ID, Type: item.Type, Status: item.Status, Name: item.Name, Partition: item.Project, Fields: provider.FieldImage(item.ID)})
+		if err != nil {
+			return Graph{}, err
+		}
+		providerSource(item.ID).ProviderNode = raw
 	}
 	mixed := map[[3]string]bool{}
 	for _, src := range p.graph.Sources {

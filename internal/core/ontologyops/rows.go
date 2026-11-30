@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologymigration"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -21,6 +23,8 @@ import (
 // migrated wire format. Ontology field-contract markers can predate that cutover.
 type rowCatalog struct {
 	identity  bool
+	policy    *scopemigration.PolicyView
+	selector  *model.ScopeSelector
 	members   map[string]string
 	documents map[string]ontology.Document
 	snapshot  ontology.Snapshot
@@ -127,6 +131,16 @@ func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, 
 			return nil, failure("invalid_params", "bead enumeration changed storage snapshot")
 		}
 		for _, record := range page.Items {
+			if catalog.policy != nil {
+				member, err := catalog.policy.Member(ctx, record.Ref.ID, catalog.selector)
+				if errors.Is(err, scopeclosure.ErrNotMember) {
+					continue
+				}
+				if err != nil {
+					return nil, mapped(err)
+				}
+				catalog.members[record.Ref.ID] = member.Overlay
+			}
 			doc, err := catalog.decode(record)
 			if err != nil || record.Kind != "bead" || !record.Ref.IsID() || !record.Ref.Branch.IsZero() || doc.ID != record.Ref.ID {
 				return nil, failure("invalid_params", "unsupported or corrupt stored bead image")
@@ -154,13 +168,14 @@ func readRows(ctx context.Context, r driver.Reader, compiled ontology.Snapshot, 
 }
 
 type rowSource struct {
-	s         *Service
-	by        model.PrincipalRef
-	r         driver.Reader
-	current   source
-	candidate ontology.Snapshot
-	graph     *storedGraph
-	catalog   rowCatalog
+	s               *Service
+	by              model.PrincipalRef
+	r               driver.Reader
+	current         source
+	candidate       ontology.Snapshot
+	graph           *storedGraph
+	catalog         rowCatalog
+	checkDisclosure bool
 }
 
 type storedGraph struct {
@@ -218,10 +233,19 @@ func (r rowSource) read(ctx context.Context) ([]ontologymigration.Row, error) {
 		if !sameRef(ref, r.current.guard.Ref) {
 			return failure("invalid_params", "planning across separate protected ontology sources is unsupported")
 		}
-		if err := r.s.authorize(ctx, r.by, model.Ref{ID: doc.ID}, "bead", doc.Project); err != nil {
+		member := model.ResourceRef{Kind: "bead", Ref: model.Ref{ID: doc.ID}}
+		if err := r.s.authorize(ctx, r.by, member.Ref, member.Kind, doc.Project); err != nil {
 			return err
 		}
-		return pipeline.ValidateDocumentEdges(doc, r.candidate.Effective(doc.Project))
+		err = pipeline.ValidateDocumentEdges(doc, r.candidate.Effective(doc.Project))
+		if err != nil && r.checkDisclosure {
+			// An edge diagnostic may disclose a stored property before the
+			// inventory reaches its complete point check.
+			if denied := r.s.authorizeDisclosure(ctx, r.by, []model.ResourceRef{member}); denied != nil {
+				return denied
+			}
+		}
+		return err
 	})
 }
 
@@ -229,6 +253,16 @@ func (r rowSource) Inventory(ctx context.Context) (ontologymigration.Inventory, 
 	rows, err := r.read(ctx)
 	if err != nil {
 		return ontologymigration.Inventory{}, err
+	}
+	if r.checkDisclosure && r.s.cfg.AuthorizeDisclosure != nil {
+		refs := make([]model.ResourceRef, 0, 1+len(rows))
+		refs = append(refs, model.ResourceRef{Kind: "ontology", Ref: r.current.guard.Ref})
+		for _, row := range rows {
+			refs = append(refs, model.ResourceRef{Kind: "bead", Ref: model.RefByID(row.State.ID, "0")})
+		}
+		if err := r.s.authorizeDisclosure(ctx, r.by, refs); err != nil {
+			return ontologymigration.Inventory{}, err
+		}
 	}
 	digest, err := ontologymigration.RowsDigest(rows)
 	if err != nil {

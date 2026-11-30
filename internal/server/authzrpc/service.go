@@ -23,12 +23,13 @@ import (
 // authorization boundary that the generic service intentionally does not own.
 // Writes remain authorized by the same Checker installed in pipeline.Writer.
 type GuardedService struct {
-	delegate        rpc.Service
-	checker         *Checker
-	lease           driver.ActiveLease
-	commitEmpty     func(context.Context, model.PrincipalRef, service.ClaimNextRequest, model.WriteMeta, port.ClaimNextReadyProbe) (port.WriteOutcome, error)
-	claimNextPage   func(context.Context, model.PrincipalRef, service.ReadyRequest) (service.BeadPage, error)
-	readyCandidates func(context.Context, model.PrincipalRef, service.ReadyRequest, driver.Reader) ([]service.Bead, error)
+	delegate             rpc.Service
+	markedNativeWorkflow bool
+	checker              *Checker
+	lease                driver.ActiveLease
+	commitEmpty          func(context.Context, model.PrincipalRef, service.ClaimNextRequest, model.WriteMeta, port.ClaimNextReadyProbe) (port.WriteOutcome, error)
+	claimNextPage        func(context.Context, model.PrincipalRef, service.ReadyRequest) (service.BeadPage, error)
+	readyCandidates      func(context.Context, model.PrincipalRef, service.ReadyRequest, driver.Reader) ([]service.Bead, error)
 }
 
 var _ rpc.Service = (*GuardedService)(nil)
@@ -454,7 +455,7 @@ func (s *GuardedService) CreateWithOutcome(ctx context.Context, by model.Princip
 }
 func (s *GuardedService) UpdateWithOutcome(ctx context.Context, by model.PrincipalRef, req service.UpdateRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowWrite(ctx, by, meta.Project, func() (port.WriteOutcome, error) {
+		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
 			return s.delegate.UpdateWithOutcome(ctx, by, req, meta)
 		})
 	}
@@ -476,7 +477,7 @@ func (s *GuardedService) LinkWithOutcome(ctx context.Context, by model.Principal
 		return s.delegate.LinkWithOutcome(ctx, by, req, meta)
 	}
 	if workflowItemRef(req.From) || workflowItemRef(req.To) {
-		return s.workflowWrite(ctx, by, meta.Project, func() (port.WriteOutcome, error) {
+		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
 			if !workflowItemRef(req.From) {
 				if allowed, err := s.checkRead(ctx, by, "bead.get", req.From); err != nil {
 					return port.WriteOutcome{}, err
@@ -509,7 +510,7 @@ func (s *GuardedService) UnlinkWithOutcome(ctx context.Context, by model.Princip
 		return s.delegate.UnlinkWithOutcome(ctx, by, req, meta)
 	}
 	if workflowItemRef(req.From) || workflowItemRef(req.To) {
-		return s.workflowWrite(ctx, by, meta.Project, func() (port.WriteOutcome, error) {
+		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
 			if !workflowItemRef(req.From) {
 				if allowed, err := s.checkRead(ctx, by, "bead.get", req.From); err != nil {
 					return port.WriteOutcome{}, err
@@ -531,7 +532,7 @@ func (s *GuardedService) UnlinkWithOutcome(ctx context.Context, by model.Princip
 }
 func (s *GuardedService) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, req service.ClaimRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowWrite(ctx, by, meta.Project, func() (port.WriteOutcome, error) {
+		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
 			return s.delegate.ClaimWithOutcome(ctx, by, req, meta)
 		})
 	}
@@ -554,6 +555,9 @@ func (s *GuardedService) WorkflowInvoke(ctx context.Context, by model.PrincipalR
 	out, err := workflow.WorkflowInvoke(ctx, by, req, meta)
 	if err != nil {
 		return workflowplugin.InvokeResult{}, err
+	}
+	if service.MarkedNodeRequest(ctx) {
+		return out, nil
 	}
 	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return workflowplugin.InvokeResult{}, err
@@ -615,11 +619,29 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 		}
 	}
 	if workflow, ok := s.delegate.(rpc.WorkflowClaimNextService); ok {
+		markedProvider := service.MarkedNodeRequest(ctx) && s.WorkflowNodeReplayAvailable()
+		var replayAuthorityErr error
+		if markedProvider {
+			// A receipt hit needs the project permit in effect at entry to
+			// the provider. A miss must leave the live core queue path open.
+			_, replayAuthorityErr = s.workflowModifyAuthority(ctx, by, req.Project)
+			if replayAuthorityErr != nil {
+				// A provider miss can still lead to an authorized ordinary
+				// claim. Keep the receipt probe and any queue reads read-only.
+				ctx = workflowplugin.WithoutReceiptCleanup(ctx)
+			}
+		}
 		out, replayed, replayErr := workflow.ReplayWorkflowClaimNext(ctx, by, req, meta)
 		if replayErr != nil {
 			return nil, replayErr
 		}
 		if replayed {
+			if markedProvider {
+				if replayAuthorityErr != nil {
+					return nil, replayAuthorityErr
+				}
+				return out, nil
+			}
 			binding, err := s.workflowModifyAuthority(ctx, by, req.Project)
 			if err != nil {
 				return nil, err
@@ -719,9 +741,10 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 				}
 				return nil, err
 			}
-			if out.Commit.Revision.IsZero() {
-				// Provider results do not advance the core head. Core null
-				// commits use the Writer's own transactional policy guard.
+			if out.Commit.Revision.IsZero() && !service.MarkedNodeRequest(ctx) {
+				// Provider results do not advance the core head. Marked
+				// provider results use RPC point readback. Core null commits
+				// use the Writer's own transactional policy guard.
 				if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 					return nil, err
 				}
@@ -862,7 +885,7 @@ func claimNextCandidateConflict(err error) bool {
 }
 func (s *GuardedService) CommentWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CommentRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowWrite(ctx, by, meta.Project, func() (port.WriteOutcome, error) {
+		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context) (port.WriteOutcome, error) {
 			return s.delegate.CommentWithOutcome(ctx, by, req, meta)
 		})
 	}
@@ -870,7 +893,7 @@ func (s *GuardedService) CommentWithOutcome(ctx context.Context, by model.Princi
 }
 func (s *GuardedService) CloseWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CloseRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowWrite(ctx, by, meta.Project, func() (port.WriteOutcome, error) {
+		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context) (port.WriteOutcome, error) {
 			return s.delegate.CloseWithOutcome(ctx, by, req, meta)
 		})
 	}

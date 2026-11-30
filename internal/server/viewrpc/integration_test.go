@@ -161,6 +161,63 @@ func createBead(t *testing.T, f *fixture, title string) string {
 	return results[0].(map[string]any)["ref"].(map[string]any)["id"].(string)
 }
 
+type revokeAfterViewRun struct {
+	*viewops.Service
+	revoke func()
+}
+
+func (v revokeAfterViewRun) Run(ctx context.Context, by model.PrincipalRef, req viewops.RunRequest) (viewops.Result, error) {
+	result, err := v.Service.Run(ctx, by, req)
+	if err == nil {
+		v.revoke()
+	}
+	return result, err
+}
+
+func TestByteRPCRechecksCompletedViewBeforeRelease(t *testing.T) {
+	f := newFixture(t)
+	id := createBead(t, f, "visible while rendering")
+	var generation uint64
+	var revoked bool
+	core, err := viewops.New(f.store, f.lease, viewops.Config{
+		OntologyRevision: model.Natural64(1), BindReadAuthority: true,
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
+		AuthorizeRead: func(_ context.Context, _ model.PrincipalRef, resource model.ResourceRef, _ string) error {
+			if revoked && resource.Ref.ID == id {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden", Hint: id}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := rpc.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Bind(registry, revokeAfterViewRun{Service: core, revoke: func() {
+		generation++
+		revoked = true
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := f.store.Meta(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := rpc.New(registry, rpc.Config{Incarnation: meta.Incarnation, DefaultProject: "p", OntologyRevision: model.Natural64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.transport = inprocess.New(server)
+	response := f.call(t, t.Context(), "view.run", map[string]any{"definition": map[string]any{"filter": map[string]any{}}, "countOnly": true})
+	requireCode(t, response, "authz_unavailable")
+	if !revoked || response["result"] != nil || strings.Contains(string(mustJSON(t, response)), id) {
+		t.Fatalf("completed view disclosed after revocation: %v", response)
+	}
+}
+
 func TestByteRPCViewRunAuthorizationGroupingAndExplain(t *testing.T) {
 	f := newFixture(t)
 	first := createBead(t, f, "first")

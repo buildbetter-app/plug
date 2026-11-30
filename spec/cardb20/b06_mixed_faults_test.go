@@ -114,8 +114,13 @@ func (r *b06SnapshotCloseReader) Close() error {
 	return errors.Join(r.SourcePlaneSnapshot.Close(), r.owner.closeErr)
 }
 
+// b06ContentCloseStore fails the Close of every reader it opens while armed, and
+// counts those closes. It is armed only around the request under test: binding
+// an RPC server over an unmarked ledger authenticates the migration marker with
+// one snapshot of its own, which is not the content boundary this store probes.
 type b06ContentCloseStore struct {
 	driver.Store
+	armed  bool
 	closes int
 }
 
@@ -136,6 +141,9 @@ func (r *b06ContentCloseReader) CycleTopology(ctx context.Context, cursor *drive
 	return r.Reader.(driver.CycleTopologyReader).CycleTopology(ctx, cursor, limit)
 }
 func (r *b06ContentCloseReader) Close() error {
+	if !r.owner.armed {
+		return r.Reader.Close()
+	}
 	r.owner.closes++
 	return errors.Join(r.Reader.Close(), errors.New("b06 content close fault"))
 }
@@ -279,7 +287,11 @@ func b06MixedReadFaults(f *b06PlugFixture) {
 	before := b06MixedImage(f, "before-content-close")
 	original := f.server
 	f.server = server
+	// Binding already read the ledger once through the unarmed store. Arm the
+	// fault for the request, whose only snapshot is the content reader.
+	wrappedStore.armed = true
 	got := f.call("bead.cycles", map[string]any{"includeEphemeral": true, "includeTracks": true}, false)
+	wrappedStore.armed = false
 	f.server = original
 	if got.Error == nil || got.Error.Data.Code != "internal_error" || len(got.Result) != 0 || wrappedStore.closes != 1 {
 		f.t.Fatalf("content close failure published report: %+v closes%d", got, wrappedStore.closes)

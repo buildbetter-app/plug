@@ -52,6 +52,18 @@ type ScopeCheckpointInventory struct {
 	// from serialization; replayed or subsequently modified projections must
 	// be authenticated by a fresh scan.
 	verifiedDigest string
+	// Owned only by the cold scanner, indexed by immutable provider ID.
+	// CheckpointSHA256 binds the complete original field images, while the
+	// exported inventory keeps its historical serialization and digest.
+	fields map[string]string
+}
+
+func (inv ScopeCheckpointInventory) FieldImage(id string) json.RawMessage {
+	raw := inv.fields[id]
+	if raw == "" {
+		return nil
+	}
+	return json.RawMessage(raw)
 }
 
 func invalidInventory(reason string) error {
@@ -401,6 +413,14 @@ func (out *ScopeCheckpointInventory) collectScopeGraph(ctx context.Context, r dr
 				return invalidInventory("itemSource")
 			}
 		}
+		fields, err := json.Marshal(item.Fields)
+		if err != nil {
+			return err
+		}
+		if out.fields == nil {
+			out.fields = map[string]string{}
+		}
+		out.fields[id] = string(fields)
 		out.Items = append(out.Items, ScopeProviderItem{ID: id, Type: item.Type, Project: item.Project, Name: item.Title, Status: item.Status, Generation: item.Generation})
 	}
 	sort.Slice(out.Items, func(i, j int) bool { return out.Items[i].ID < out.Items[j].ID })

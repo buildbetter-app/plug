@@ -13,10 +13,10 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 )
 
-// TxApplyService is intentionally separate from Service. Existing service
-// fakes and older fixture runtimes remain source-compatible until a
-// composition explicitly installs the direct ChangeSet binding.
+// TxApplyService supplies the epoch of its own store, even on a registry
+// that installs only the direct ChangeSet binding.
 type TxApplyService interface {
+	NodeCatalogSource
 	ApplyWithOutcome(context.Context, model.PrincipalRef, model.ChangeSet, model.WriteMeta) (port.WriteOutcome, error)
 }
 
@@ -25,7 +25,7 @@ func BindTxApply(registry *Registry, svc TxApplyService) error {
 	if registry == nil || svc == nil {
 		return fmt.Errorf("nil tx.apply service or registry")
 	}
-	return registry.Register("tx.apply", func(ctx context.Context, c Call) (any, error) {
+	return registry.register("tx.apply", binding{handler: func(ctx context.Context, c Call) (any, error) {
 		var params struct {
 			ChangeSet model.ChangeSet `json:"changeSet"`
 			Meta      wire.Meta       `json:"_meta"`
@@ -36,7 +36,7 @@ func BindTxApply(registry *Registry, svc TxApplyService) error {
 		meta := writeMeta(c)
 		outcome, err := svc.ApplyWithOutcome(ctx, c.Principal, params.ChangeSet, meta)
 		return writeOutcome(outcome), err
-	})
+	}}, svc)
 }
 
 // BindAdmin installs the paged dump/restore seam. It is separate from
@@ -51,7 +51,7 @@ func BindAdmin(registry *Registry, manager *restore.Manager) error {
 			return fmt.Errorf("missing admin descriptor: %s", name)
 		}
 	}
-	if err := registry.Register("admin.dump", func(ctx context.Context, c Call) (any, error) {
+	if err := registry.register("admin.dump", binding{handler: func(ctx context.Context, c Call) (any, error) {
 		if err := requireAdminCaller(ctx, c.Principal); err != nil {
 			return nil, err
 		}
@@ -75,7 +75,7 @@ func BindAdmin(registry *Registry, manager *restore.Manager) error {
 			return nil, err
 		}
 		return dumpPageJSON(page), nil
-	}); err != nil {
+	}}, manager); err != nil {
 		return err
 	}
 	if err := registry.Register("admin.restore.begin", func(ctx context.Context, c Call) (any, error) {
@@ -142,6 +142,26 @@ func BindAdmin(registry *Registry, manager *restore.Manager) error {
 		status, err := manager.Finish(ctx, params.RestoreID, params.ManifestSHA256, c.Principal, writeMeta(c), restore.Presence(params.HumanPresence))
 		return restoreStatusJSON(status), err
 	})
+}
+
+// A native archive is indivisible. The presence proof binds its bytes, while
+// a point grant covers individual rows. Recheck each page at admission and
+// delivery because making the snapshot can outlive a change in authorization.
+func markedDumpHandler(next Handler, nodes NodeReferenceService) Handler {
+	policy, known := nodes.(interface{ ReadPolicyInstalled() bool })
+	return func(ctx context.Context, call Call) (any, error) {
+		refused := func() error {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden", Hint: "a native dump requires whole-ledger read access"}}
+		}
+		if !known || policy.ReadPolicyInstalled() {
+			return nil, refused()
+		}
+		page, err := next(ctx, call)
+		if policy.ReadPolicyInstalled() {
+			return nil, refused()
+		}
+		return page, err
+	}
 }
 
 // requireAdminCaller keeps the existing anonymous-local route while ensuring

@@ -90,11 +90,12 @@ type OIDCFactory func(authnoidc.Config) (*authnoidc.Provider, error)
 // ValidatingPre is converted to ontologyops.NoValidatingPre only when the
 // actual host inventory contains no validating-pre bindings.
 type OntologyConfig struct {
-	Source        service.OntologySourceLocator
-	AuthorizeRead ontologyops.AuthorizeRead
-	ValidatingPre ontologymigration.ValidatingPre
-	Authorizer    port.Authorizer
-	EventContext  port.EventContextSource
+	Source             service.OntologySourceLocator
+	AuthorizeRead      ontologyops.AuthorizeRead
+	AuthorizeReadBatch service.ReadBatchAuthorizer
+	ValidatingPre      ontologymigration.ValidatingPre
+	Authorizer         port.Authorizer
+	EventContext       port.EventContextSource
 }
 
 // EventAuthorization is the trusted current-read capability for both ordinary
@@ -115,13 +116,17 @@ type Config struct {
 	// NodeReadAccess evaluates the ID in the current authorization snapshot.
 	NodeReadAccess  service.NodeReadAccess
 	NodeWriteAccess service.NodeWriteAccess
+	// ReadPolicyGeneration covers every off-ledger input consulted by the
+	// marked read policies, including post-publication readback.
+	ReadPolicyGeneration coreevents.ReadPolicyGeneration
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
-	Authority string
-	Driver    string
-	DSN       string
-	Project   string
-	Address   string
-	UI        bool
+	Authority    string
+	Driver       string
+	DSN          string
+	Project      string
+	DefaultScope *model.ScopeSelector
+	Address      string
+	UI           bool
 	// RollbackWindow refuses newly created user-content kinds without an
 	// actual canonical reverse Beads mapping. It defaults to false and is a
 	// prepared switch-day control; it is never enabled by a live action here.
@@ -445,10 +450,156 @@ func (a runtimeEventAuthorization) ReadResource(ctx context.Context, by model.Pr
 	return (coreevents.AllowAll{}).ReadResource(ctx, by, resource)
 }
 
+// The host resolves saved definitions under its own policy. The marked point
+// decision also covers the definition ID on execution, explanation and watch.
+type pointViewReader struct {
+	viewops.ViewReader
+	store driver.Store
+	read  service.NodeReadAccess
+}
+
+func (v pointViewReader) GetView(ctx context.Context, by model.PrincipalRef, id string) (viewops.Definition, error) {
+	check := func() error {
+		current, err := service.ReadAsOf(ctx, v.store, nil)
+		if err != nil {
+			return err
+		}
+		defer current.Close()
+		err = v.read(ctx, by, current, model.RefByID(id, "0"))
+		var denied *model.Error
+		if errors.As(err, &denied) && (denied.Data.Code == "forbidden" || denied.Data.Code == "not_found") {
+			return &model.Error{Data: model.ErrorData{Code: "not_found", Hint: "saved view was not found"}}
+		}
+		return err
+	}
+	if err := check(); err != nil {
+		return viewops.Definition{}, err
+	}
+	def, err := v.ViewReader.GetView(ctx, by, id)
+	if err != nil {
+		return viewops.Definition{}, err
+	}
+	if err := check(); err != nil {
+		return viewops.Definition{}, err
+	}
+	return def, nil
+}
+
+// Each view decision requires the current point grant as well as the view
+// policy. A historical content reader never supplies current authority.
+func viewPointAuthorization(store driver.Store, point service.NodeReadAccess, single viewops.AuthorizeRead, batch viewops.AuthorizeReadBatch) (viewops.AuthorizeRead, viewops.AuthorizeReadBatch) {
+	read := func(ctx context.Context, by model.PrincipalRef, resource model.ResourceRef, project string) error {
+		if single != nil {
+			if err := single(ctx, by, resource, project); err != nil {
+				return err
+			}
+		} else if batch != nil {
+			decisions, err := batch(ctx, by, []model.ResourceRef{resource})
+			if err != nil {
+				return err
+			}
+			if len(decisions) != 1 {
+				return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "batch view authorization returned incomplete decisions"}}
+			}
+			if !decisions[0] {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+		}
+		current, err := service.ReadAsOf(ctx, store, nil)
+		if err != nil {
+			return err
+		}
+		defer current.Close()
+		return point(ctx, by, current, resource.Ref)
+	}
+	if batch == nil {
+		return read, nil
+	}
+	return read, func(ctx context.Context, by model.PrincipalRef, refs []model.ResourceRef) ([]bool, error) {
+		decisions, err := batch(ctx, by, refs)
+		if err != nil {
+			return nil, err
+		}
+		if len(decisions) != len(refs) {
+			return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "batch view authorization returned incomplete decisions"}}
+		}
+		current, err := service.ReadAsOf(ctx, store, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer current.Close()
+		visible := make([]bool, len(refs))
+		for i, ref := range refs {
+			if !decisions[i] {
+				continue
+			}
+			err := point(ctx, by, current, ref.Ref)
+			var denied *model.Error
+			if errors.As(err, &denied) && (denied.Data.Code == "forbidden" || denied.Data.Code == "not_found") {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			visible[i] = true
+		}
+		return visible, nil
+	}
+}
+
+// Ontology reports can disclose nodes and protected ontology source records.
+// Resolve arbitrary CAS addresses against the same head used for point checks.
+func ontologyPointAuthorization(store driver.Store, point service.NodeReadAccess) func(context.Context, model.PrincipalRef, []model.ResourceRef) error {
+	return func(ctx context.Context, by model.PrincipalRef, refs []model.ResourceRef) error {
+		current, err := service.ReadAsOf(ctx, store, nil)
+		if err != nil {
+			return err
+		}
+		defer current.Close()
+		missing := &model.Error{Data: model.ErrorData{Code: "not_found"}}
+		for _, resource := range refs {
+			ref, kind := resource.Ref, resource.Kind
+			if kind != "bead" {
+				records, err := current.Get(ctx, []model.Ref{ref})
+				if err != nil {
+					return err
+				}
+				if len(records) != 1 || kind != "" && kind != records[0].Kind {
+					return missing
+				}
+				kind = records[0].Kind
+			}
+			if kind != "bead" && kind != "ontology" {
+				return missing
+			}
+			if err := point(ctx, by, current, ref); err != nil {
+				return err
+			}
+		}
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			return err
+		}
+		at := current.Snapshot()
+		if at.Incarnation != meta.Incarnation || *at.At != meta.Head {
+			return &model.Error{Data: model.ErrorData{Code: "stale_snapshot"}}
+		}
+		return nil
+	}
+}
+
+// An unrestricted host has no off-ledger point policy that can change.
+func (c Config) pointPolicyGeneration(policyConfigured bool) coreevents.ReadPolicyGeneration {
+	if c.ReadPolicyGeneration == nil && !policyConfigured {
+		return coreevents.StaticReadPolicyGeneration
+	}
+	return c.ReadPolicyGeneration
+}
+
 func eventAuthorizationRequired(config Config, authConfig authn.Config) bool {
 	return config.NodeReadAccess != nil || config.AuthorizeRead != nil || config.AuthorizeReadBatch != nil ||
 		(authConfig.AuthorizationInstalled != nil && authConfig.AuthorizationInstalled()) ||
-		(config.Ontology != nil && (config.Ontology.AuthorizeRead != nil || config.Ontology.Authorizer != nil))
+		(config.Ontology != nil && (config.Ontology.AuthorizeRead != nil || config.Ontology.AuthorizeReadBatch != nil || config.Ontology.Authorizer != nil))
 }
 
 // loadConfiguredOntology proves the configured source before any service,
@@ -623,6 +774,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	var ontologyLocator service.OntologySourceLocator
 	var ontologySnapshot ontology.Snapshot
 	var ontologyReadAuthorize ontologyops.AuthorizeRead
+	var ontologyReadBatch service.ReadBatchAuthorizer
 	var ontologyApplyEnabled bool
 	if config.NativeImportOntology {
 		installed := OntologyConfig{}
@@ -635,14 +787,20 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	if config.Ontology != nil {
 		readAuthorize := config.Ontology.AuthorizeRead
+		ontologyReadBatch = config.Ontology.AuthorizeReadBatch
+		// Inherit the generic batch only alongside its matching scalar policy.
+		// A dedicated ontology policy must supply its own batch authorizer.
 		if readAuthorize == nil && config.AuthorizeRead != nil {
 			readAuthorize = ontologyops.AuthorizeRead(config.AuthorizeRead)
+			if ontologyReadBatch == nil {
+				ontologyReadBatch = service.ReadBatchAuthorizer(config.AuthorizeReadBatch)
+			}
 		}
 		installed := func() bool {
 			return config.Ontology.Authorizer != nil ||
 				(authConfig.AuthorizationInstalled != nil && authConfig.AuthorizationInstalled())
 		}
-		if readAuthorize == nil && (installed() || config.AuthorizeReadBatch != nil || config.EventAuthorization != nil) {
+		if readAuthorize == nil && (installed() || ontologyReadBatch != nil || config.AuthorizeReadBatch != nil || config.EventAuthorization != nil) {
 			return errors.New("composition: installed ontology with configured authorization requires a current read authorizer")
 		}
 		// A nil callback is the canonical absence of an authorization chain in
@@ -692,10 +850,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		pipeline.WithRollbackWindow(config.RollbackWindow),
 		pipeline.WithReverseConverter(r.reverseConverter),
 	}
-	identityOptions, bindIdentity, err := service.BindNodeIdentity(r.ctx, r.Store, meta.Incarnation, config.PrefixResolver)
+	identity, err := service.BindNodeIdentity(r.ctx, r.Store, meta.Incarnation)
 	if err != nil {
 		return fmt.Errorf("composition: bind node identity: %w", err)
 	}
+	identityOptions, bindIdentity := identity.Options(config.PrefixResolver)
 	writerOptions = append(writerOptions, identityOptions...)
 	scopeAdmission := func(ctx context.Context) (*workflowplugin.ScopeSourceAdmission, error) {
 		if r.Service == nil {
@@ -751,8 +910,9 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 	workflowPermissionConfigured := authConfig.AuthorizationInstalled != nil || config.Ontology != nil && config.Ontology.Authorizer != nil
 	nodeAccess := config.NodeReadAccess
+	var admitUnrestricted func(model.PrincipalRef) error
 	if nodeAccess == nil {
-		nodeAccess = func(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+		admitUnrestricted = func(by model.PrincipalRef) error {
 			if eventAuthorizationRequired(config, authConfig) || config.EventAuthorization != nil {
 				return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "current node-reference authorization is unavailable"}}
 			}
@@ -761,16 +921,32 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			}
 			return nil
 		}
+		nodeAccess = func(_ context.Context, by model.PrincipalRef, _ driver.Reader, _ model.Ref) error {
+			return admitUnrestricted(by)
+		}
 	}
+	pointPolicyConfigured := authConfig.AuthorizationInstalled != nil || eventAuthorization.required() || config.EventAuthorization != nil
+	pointGeneration := config.pointPolicyGeneration(pointPolicyConfigured)
 	serviceOptions := []service.Option{
+		service.WithReadPolicyGeneration(pointGeneration),
 		bindIdentity,
 		service.WithNodeReferenceAccess(config.Authority, nodeAccess),
+		service.WithNodeReadRestrictions(func() bool {
+			return eventAuthorizationRequired(config, authConfig) || config.EventAuthorization != nil
+		}),
 		service.WithNodeWriteReferenceAccess(config.NodeWriteAccess),
 		service.WithOntology(ontology),
 		service.WithWorkflowOntologySource(ontologyLocator, workflowPermissionConfigured),
 		service.WithHistoricalOntology(ontologyLocator),
 		service.WithRollbackWindow(config.RollbackWindow),
 		service.WithReverseConverter(r.reverseConverter),
+	}
+	if workflowPermissionConfigured {
+		var authorizer port.Authorizer
+		if config.Ontology != nil {
+			authorizer = config.Ontology.Authorizer
+		}
+		serviceOptions = append(serviceOptions, service.WithNativeWorkflowAuthorizer(authorizer, authConfig.AuthorizationInstalled))
 	}
 	if config.NativeImportOntology && meta.Head.IsZero() {
 		serviceOptions = append(serviceOptions, service.WithBootstrapHistoricalOntology())
@@ -802,6 +978,18 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			return fmt.Errorf("composition: validate workflow checkpoint edges: %w", err)
 		}
 	}
+	marked, err := r.Service.NodeReferencesEnabled(r.ctx)
+	if err != nil {
+		return fmt.Errorf("composition: bind current node authorization: %w", err)
+	}
+	// Without a node policy the fallback decision is independent of the row.
+	// Keep the anonymous view engine and unrestricted ontology plan semantics
+	// on a host that has no read authority to install or change.
+	pointReports := marked && pointPolicyConfigured
+	var reportCaller func(model.PrincipalRef) error
+	if marked && !pointReports {
+		reportCaller = admitUnrestricted
+	}
 	var ontologyService *ontologyops.Service
 	if config.Ontology != nil {
 		pre := config.Ontology.ValidatingPre
@@ -815,8 +1003,14 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		if ontologyApplyEnabled {
 			protectedApplier = writer
 		}
+		var disclosure func(context.Context, model.PrincipalRef, []model.ResourceRef) error
+		if pointReports {
+			disclosure = ontologyPointAuthorization(r.Store, nodeAccess)
+		}
 		ontologyService, err = ontologyops.New(r.Store, r.Lease, ontologyops.Config{
-			Source: ontologyLocator, AuthorizeRead: ontologyReadAuthorize, ValidatingPre: pre,
+			Source: ontologyLocator, AuthorizeRead: ontologyReadAuthorize, AuthorizeReadBatch: ontologyReadBatch, ValidatingPre: pre,
+			AuthorizeDisclosure: disclosure, AuthorizeCaller: reportCaller,
+			ResolveScope:   r.Service.ResolveScopeOverlay,
 			ScopeAdmission: scopeAdmission, Coverage: coverage, ProtectedApplier: protectedApplier, OntologyRefresher: ontology,
 		})
 		if err != nil {
@@ -874,6 +1068,12 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Materializer:  servertsevents.HistoryMaterializer{Store: r.Store, ValidateBead: r.Service.ValidateHistoricalBead},
 		Authorization: eventAuthorization,
 	}
+	if marked {
+		eventReader.Authorization = servertsevents.NodeAuthorization{
+			Policy: eventAuthorization, Store: r.Store, ReadNode: nodeAccess, Restricted: r.Service.ReadPolicyInstalled,
+			ReadPolicyGeneration: pointGeneration,
+		}
+	}
 	eventService := &servertsevents.Service{Reader: eventReader, Cursors: cursors}
 	eventProvider.events = eventService
 	checkpoints, err := servertsevents.NewCheckpoints(r.Store, r.Lease)
@@ -922,35 +1122,37 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if config.NativeImportOntology && meta.Head.IsZero() {
 		bootstrapOntology = ontology
 	}
-	viewRead := config.AuthorizeRead
-	if viewRead == nil && config.AuthorizeReadBatch == nil && config.NodeReadAccess != nil {
-		// View content may be historical. Evaluate each point decision at the
-		// current head, as for a node lookup; viewops handles denied rows and
-		// discloses only parent existence without an explicit parent projection.
-		viewRead = func(ctx context.Context, by model.PrincipalRef, resource model.ResourceRef, _ string) error {
-			current, err := service.ReadAsOf(ctx, r.Store, nil)
-			if err != nil {
-				return err
-			}
-			defer current.Close()
-			return config.NodeReadAccess(ctx, by, current, resource.Ref)
-		}
+	viewReader := config.ViewReader
+	if marked && viewReader != nil {
+		viewReader = pointViewReader{ViewReader: viewReader, store: r.Store, read: nodeAccess}
 	}
+	viewRead, viewBatch := config.AuthorizeRead, config.AuthorizeReadBatch
+	if pointReports || config.NodeReadAccess != nil && viewRead == nil && viewBatch == nil {
+		viewRead, viewBatch = viewPointAuthorization(r.Store, nodeAccess, viewRead, viewBatch)
+	}
+	// A policy-less marked host may use the immutable generation fallback for
+	// ordinary view reads. A host-supplied saved-view reader still needs an
+	// explicit generation before a watch can expose a resumable cursor.
+	requireWatchReadPolicyGeneration := marked && config.ViewReader != nil && config.ReadPolicyGeneration == nil
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
-		Views:                config.ViewReader,
-		Readiness:            config.Readiness,
-		AuthorizeRead:        viewRead,
-		AuthorizeReadBatch:   config.AuthorizeReadBatch,
-		EpicProgress:         config.EpicProgress,
-		ParentProjection:     config.ParentProjection,
-		DirectBlockers:       directBlockers,
-		OntologySource:       ontologyLocator,
-		BootstrapOntology:    bootstrapOntology,
-		StaleOntologySource:  staleOntologySource,
-		StaleDefaultOntology: ontology,
-		ProjectionStatus:     r.ProjectionStatus,
-		ProjectionBinding:    viewBinding,
-		OntologyRevision:     model.Natural64(1),
+		Views:                            viewReader,
+		Readiness:                        config.Readiness,
+		AuthorizeCaller:                  reportCaller,
+		BindReadAuthority:                marked && (pointReports || viewReader != nil || config.ParentProjection != nil || config.EpicProgress != nil),
+		ReadPolicyGeneration:             pointGeneration,
+		RequireWatchReadPolicyGeneration: requireWatchReadPolicyGeneration,
+		AuthorizeRead:                    viewRead,
+		AuthorizeReadBatch:               viewBatch,
+		EpicProgress:                     config.EpicProgress,
+		ParentProjection:                 config.ParentProjection,
+		DirectBlockers:                   directBlockers,
+		OntologySource:                   ontologyLocator,
+		BootstrapOntology:                bootstrapOntology,
+		StaleOntologySource:              staleOntologySource,
+		StaleDefaultOntology:             ontology,
+		ProjectionStatus:                 r.ProjectionStatus,
+		ProjectionBinding:                viewBinding,
+		OntologyRevision:                 model.Natural64(1),
 	})
 	if err != nil {
 		return fmt.Errorf("composition: create view service: %w", err)
@@ -983,7 +1185,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		writeCapacity = min(writeCapacity, max(1, limit-1))
 	}
 	r.RPC, err = rpc.NewForLease(r.ctx, registry, rpc.Config{
-		Incarnation: meta.Incarnation, DefaultProject: config.Project,
+		Incarnation: meta.Incarnation, DefaultProject: config.Project, DefaultScope: config.DefaultScope, ScopeVisible: r.Service.CheckScopeAccess,
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {

@@ -16,6 +16,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -29,8 +30,11 @@ type Config struct {
 	ProtocolVersion  string
 	OntologyRevision model.Revision
 	DefaultProject   string
-	AuthMode         string
-	Incarnation      string
+	DefaultScope     *model.ScopeSelector
+	// ScopeVisible authorizes disclosure of a configured default or selected scope.
+	ScopeVisible func(context.Context, model.PrincipalRef, model.ScopeSelector) error
+	AuthMode     string
+	Incarnation  string
 	// CurrentIncarnation reads committed store metadata for each paging/hello
 	// call. An installed provider must succeed; only an absent provider uses
 	// the startup Incarnation. It must be safe for concurrent requests.
@@ -65,11 +69,29 @@ func principal(ctx context.Context) (model.PrincipalRef, bool) {
 }
 
 func New(registry *Registry, config Config) (*Server, error) {
+	return newServer(context.Background(), registry, config, false)
+}
+
+// NewForLease selects the catalog from the authenticated migration marker
+// before admission. The stock APIs cannot publish or remove that marker.
+// An offline migration or lease replacement binds a fresh server.
+func NewForLease(ctx context.Context, registry *Registry, config Config) (*Server, error) {
+	return newServer(ctx, registry, config, true)
+}
+
+func newServer(ctx context.Context, registry *Registry, config Config, bindForLease bool) (*Server, error) {
 	if registry == nil {
 		return nil, fmt.Errorf("nil RPC registry")
 	}
 	if config.Incarnation == "" {
 		return nil, fmt.Errorf("RPC requires store incarnation")
+	}
+	if config.DefaultScope != nil {
+		scope := *config.DefaultScope
+		if err := scope.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid defaultScope: %w", err)
+		}
+		config.DefaultScope = &scope
 	}
 	if config.ServerVersion == "" {
 		config.ServerVersion = "0.1.0"
@@ -98,7 +120,7 @@ func New(registry *Registry, config Config) (*Server, error) {
 		s.graphWrite = make(chan struct{}, 1)
 		s.graphSlots = make(chan struct{}, config.GraphWriteCapacity)
 	}
-	if s.registry.nodeReferences != nil {
+	if nodes := s.registry.nodeReferences; nodes != nil && nodes.NodeReferenceAccessConfigured() {
 		catalog, err := wire.NodeCatalog()
 		if err != nil {
 			return nil, err
@@ -109,6 +131,10 @@ func New(registry *Registry, config Config) (*Server, error) {
 		marked.registry.catalog = catalog
 		for name, b := range marked.registry.bindings {
 			b.desc, _ = catalog.Descriptor(name)
+			b.commit = commitResultShape(b.desc.Result)
+			if name == "admin.dump" {
+				b.handler = markedDumpHandler(b.handler, marked.registry.nodeReferences)
+			}
 			marked.registry.bindings[name] = b
 		}
 		if err := marked.registry.Register("node.resolve", marked.resolveScalar); err != nil {
@@ -127,20 +153,29 @@ func New(registry *Registry, config Config) (*Server, error) {
 	if err := s.registerDiscovery(); err != nil {
 		return nil, err
 	}
-	return s, nil
-}
-
-// NewForLease selects the catalog from the authenticated migration marker
-// before admission. The stock APIs cannot publish or remove that marker.
-// An offline migration or lease replacement binds a fresh server.
-func NewForLease(ctx context.Context, registry *Registry, config Config) (*Server, error) {
-	s, err := New(registry, config)
-	if err != nil {
-		return nil, err
+	// A standalone transaction or archive binding may use its own store.
+	// Authenticate each such source once alongside the domain lease.
+	if !bindForLease && len(s.registry.independent) == 0 && s.marked != nil {
+		return s, nil
 	}
-	selected, err := s.requestServer(ctx)
+	selected, err := s.selectCatalog(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("bind RPC catalog: %w", err)
+	}
+	owner, _ := s.registry.nodeEpoch.(service.NodeReferenceLedger)
+	for _, host := range s.registry.independent {
+		if archive, ok := host.(interface {
+			SharesNodeReferenceLedger(service.NodeReferenceLedger) bool
+		}); ok && archive.SharesNodeReferenceLedger(owner) {
+			continue
+		}
+		marked, err := host.NodeReferencesEnabled(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("bind independent RPC catalog: %w", err)
+		}
+		if marked || selected.nodeAddresses {
+			return nil, fmt.Errorf("bind independent RPC catalog: %w", missingNodeAccess())
+		}
 	}
 	selected.marked = nil
 	return selected, nil
@@ -156,16 +191,31 @@ func (s *Server) registerDiscovery() error {
 }
 
 func (s *Server) requestServer(ctx context.Context) (*Server, error) {
-	if s.marked != nil {
-		enabled, err := s.registry.nodeReferences.NodeReferencesEnabled(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if enabled {
-			return s.marked, nil
-		}
+	if s.marked == nil {
+		return s, nil
 	}
-	return s, nil
+	return s.selectCatalog(ctx)
+}
+
+func (s *Server) selectCatalog(ctx context.Context) (*Server, error) {
+	if s.registry.nodeEpoch == nil {
+		return s, nil
+	}
+	marked, err := s.registry.nodeEpoch.NodeReferencesEnabled(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !marked {
+		return s, nil
+	}
+	if s.marked == nil || !s.registry.nodeReferences.NodeReferenceAccessConfigured() {
+		return nil, missingNodeAccess()
+	}
+	return s.marked, nil
+}
+
+func missingNodeAccess() error {
+	return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "a marked RPC ledger requires matching node resolution and read policy"}}
 }
 
 // Dispatch processes a complete message. nil means that the message contained
@@ -206,6 +256,32 @@ func withRequestDeadline(ctx context.Context, meta wire.Meta) (context.Context, 
 		}
 	}
 	return ctx, func() {}
+}
+
+// Inspect only former selector positions. Application fields and edge
+// properties may themselves contain arbitrary keys named project.
+func removedScopeSelector(method string, params map[string]any) string {
+	if meta, ok := params["_meta"].(map[string]any); ok {
+		if _, present := meta["project"]; present {
+			return "_meta.project"
+		}
+	}
+	if _, present := params["project"]; present {
+		return "project"
+	}
+	if method == "tx.apply" {
+		cs, _ := params["changeSet"].(map[string]any)
+		ops, _ := cs["ops"].([]any)
+		for i, raw := range ops {
+			op, _ := raw.(map[string]any)
+			if op["kind"] == "create" {
+				if _, present := op["project"]; present {
+					return fmt.Sprintf("changeSet.ops[%d].project", i)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
@@ -253,6 +329,12 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	meta := envelope.Meta
 	var validated *wire.Catalog
 	dynamic := s.marked != nil
+	var removedSelector string
+	marked := s.nodeAddresses
+	if (dynamic || marked) && wire.ScopedMethod(method) {
+		args, _ := object["params"].(map[string]any)
+		removedSelector = removedScopeSelector(method, args)
+	}
 	if dynamic {
 		legacy, base := s.registry.bindings[method]
 		modern, node := s.marked.registry.bindings[method]
@@ -265,7 +347,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			validated = s.registry.catalog
 			if invalid := validated.ValidateParams(legacy.desc, params); invalid != nil {
 				validated = s.marked.registry.catalog
-				if validated.ValidateParams(modern.desc, params) != nil {
+				if removedSelector == "" && validated.ValidateParams(modern.desc, params) != nil {
 					return respond("invalid_params", invalid.Error(), nil)
 				}
 			}
@@ -285,11 +367,16 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			}
 			return s.errorResponse(id, s.registry.catalog.MapError(err))
 		}
+		marked = selected != s || selected.nodeAddresses
 		s = selected
 	}
+	typedScope := marked && wire.ScopedMethod(method)
 	bound, exists := s.registry.bindings[method]
 	if !exists {
 		return respond("method_not_found", "method has no bound handler", nil)
+	}
+	if typedScope && removedSelector != "" {
+		return respond(string(model.CodeScopeSelectorRemoved), "use _meta.scope with type and id", map[string]any{"input": removedSelector, "replacement": "_meta.scope"})
 	}
 	if !idPresent && bound.desc.Idempotency == "required" {
 		if s.config.DroppedNotification != nil {
@@ -309,7 +396,12 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			return respond("invalid_params", err.Error(), nil)
 		}
 	}
-	if meta.Project == "" {
+	if typedScope {
+		if meta.Scope == nil && s.config.DefaultScope != nil {
+			scope := *s.config.DefaultScope
+			meta.Scope = &scope
+		}
+	} else if meta.Project == "" {
 		meta.Project = s.config.DefaultProject
 	}
 	by, authenticated := principal(ctx)
@@ -319,13 +411,32 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		by = model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
 	}
+	if typedScope && strings.HasPrefix(method, "ontology.") && meta.Scope == nil {
+		return respond(string(model.CodeScopeSelectorRequired), "supply _meta.scope with type and id", nil)
+	}
 	if _, err = json.Marshal(by); err != nil {
 		return respond("unauthenticated", "invalid authenticated principal", nil)
+	}
+	if typedScope && meta.Scope != nil {
+		if err := meta.Scope.Validate(); err != nil {
+			return respond("invalid_params", err.Error(), nil)
+		}
+		ctx = model.WithScope(ctx, *meta.Scope)
 	}
 	if !dynamic {
 		var cancel context.CancelFunc
 		ctx, cancel = withRequestDeadline(ctx, meta)
 		defer cancel()
+	}
+	var privateAddress bool
+	if marked {
+		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
+		if err != nil {
+			if !idPresent {
+				return nil
+			}
+			return s.errorResponse(id, s.nodeError(err, privateAddress))
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return respond("busy", "request deadline or cancellation reached", nil)
@@ -373,8 +484,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if write {
 		ctx = driver.WithPublicationTiming(ctx, queueWait)
 	}
-	var privateAddress bool
-	if s.nodeAddresses {
+	if s.nodeAddresses && !marked {
 		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
 		if err != nil {
 			if !idPresent {
@@ -383,12 +493,20 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			return s.errorResponse(id, s.nodeError(err, privateAddress))
 		}
 	}
-	result, callErr := invoke(driver.WithPublicationMethod(ctx, method), bound.handler, Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging})
+	call := Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging}
+	result, callErr := invoke(driver.WithPublicationMethod(ctx, method), bound.handler, call)
 	if !idPresent {
 		return nil
 	}
 	if callErr != nil {
 		if uncertain, ok := driver.Indeterminate(callErr); ok {
+			if bound.commit != 0 && method == "admin.compact" && s.pointLimitedCommitRead(by) {
+				// An unknown publication outcome can also reveal that a row was selected.
+				mapped := s.projectCompactionError(ctx, call, callErr, s.registry.catalog.NewError("busy", "", nil))
+				if mapped.Data.Code == "compaction_unavailable" {
+					return s.errorResponse(id, mapped)
+				}
+			}
 			details := map[string]any{"outcome": "unknown"}
 			if uncertain.IdempotencyKey != "" {
 				details["idempotencyKey"] = uncertain.IdempotencyKey
@@ -405,6 +523,15 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			}
 		}
 		mapped := s.nodeError(callErr, privateAddress)
+		if bound.commit != 0 && s.pointLimitedCommitRead(by) {
+			// Handler diagnostics can name inaccessible rows independently of
+			// whether the request used a privately lowered spelling.
+			if method == "admin.compact" {
+				mapped = s.projectCompactionError(ctx, call, callErr, mapped)
+			} else {
+				withholdCommitDiagnostics(mapped, privateAddress)
+			}
+		}
 		if strings.HasPrefix(method, "admin.restore.") && mapped.Data.Code == "internal_error" {
 			if mapped.Data.TraceID == "" {
 				mapped.Data.TraceID = newTraceID()
@@ -422,9 +549,18 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if _, retired := port.WorkflowNodeReplay(ctx); retired != nil {
 		replayed = true
 	}
+	if s.nodeAddresses && isWorkflowReadback(method) {
+		return response(id, "result", s.workflowReadback(ctx, by, bound.desc, meta, params, result), replayed)
+	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return s.failure(id, "internal_error", "", nil)
+	}
+	if bound.commit != 0 && s.pointLimitedCommitRead(by) {
+		encoded = s.projectCommitResponse(ctx, call, bound.commit, encoded, replayed)
+		if encoded == nil {
+			return respond("compaction_unavailable", "", nil)
+		}
 	}
 	if err = s.registry.catalog.ValidateResult(bound.desc, encoded); err != nil {
 		return s.failure(id, "internal_error", "handler returned an invalid result", nil)
@@ -509,7 +645,7 @@ func (s *Server) visible(ctx context.Context, by model.PrincipalRef) ([]wire.Met
 	if _, enabled := s.registry.bindings["node.resolve"]; enabled {
 		// A principal may see the same method names across the epoch even as
 		// their parameter schemas change. Bind discovery caches to that change.
-		encoded = append([]byte("node-references-v2\x00"), encoded...)
+		encoded = append([]byte("typed-scope-v1\x00"), encoded...)
 	}
 	sum := sha256.Sum256(encoded)
 	return descriptors, names, hex.EncodeToString(sum[:]), nil
@@ -521,6 +657,20 @@ func (s *Server) hello(ctx context.Context, c Call) (any, error) {
 		return nil, err
 	}
 	result := map[string]any{"serverVersion": s.config.ServerVersion, "protocolVersion": s.config.ProtocolVersion, "methodsHash": hash, "ontologyRevision": s.config.OntologyRevision, "authMode": s.config.AuthMode, "incarnation": c.paging.incarnation}
+	if _, marked := s.registry.bindings["node.resolve"]; marked {
+		if scope := s.config.DefaultScope; scope != nil && s.config.ScopeVisible != nil {
+			err := s.config.ScopeVisible(model.WithScope(ctx, *scope), c.Principal, *scope)
+			if err == nil {
+				result["defaultScope"] = *scope
+			} else {
+				var denied *model.Error
+				if !errors.As(err, &denied) || denied.Data.Code != "forbidden" && denied.Data.Code != "not_found" {
+					return nil, err
+				}
+			}
+		}
+		return result, nil
+	}
 	if c.Meta.Project != "" {
 		result["defaultProject"] = c.Meta.Project
 	} else if s.config.DefaultProject != "" {

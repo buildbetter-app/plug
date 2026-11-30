@@ -135,7 +135,14 @@ func dispatch(ctx context.Context, service Service, codec *CursorCodec, call rpc
 		if err != nil {
 			return nil, err
 		}
-		return encodeResult(codec, call, p, result)
+		reply, err := encodeResult(codec, call, p, result)
+		if err != nil {
+			return nil, err
+		}
+		if err := result.ValidateRelease(ctx); err != nil {
+			return nil, err
+		}
+		return reply, nil
 	case "view.explain":
 		if p.Stale != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "stale is only available on view.run"}}

@@ -185,9 +185,12 @@ func (s *Service) beginHistoryMemoryAccess(ctx context.Context, by model.Princip
 		return historyMemoryAccess{}, historyMemoryNotFound()
 	}
 	access := historyMemoryAccess{kind: record.Kind, incarnation: r.Snapshot().Incarnation}
-	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked && record.Kind == "bead" {
-		// A typed ID can reach this reader without a preceding slug lookup.
-		// The retained version supplies content, never authority for its owner.
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked && record.Kind != "memory" {
+		// A typed ID can bypass spelling resolution. Only bead and memory
+		// history has a public read policy in the marked catalog.
+		if record.Kind != "bead" {
+			return historyMemoryAccess{}, historyMemoryNotFound()
+		}
 		if err := s.authorizeNodeReference(ctx, by, r, ref); err != nil {
 			return historyMemoryAccess{}, err
 		}
@@ -232,7 +235,20 @@ func (s *Service) beginHistoryMemoryAccess(ctx context.Context, by model.Princip
 
 func (s *Service) finishHistoryMemoryAccess(ctx context.Context, by model.PrincipalRef, ref model.Ref, access historyMemoryAccess) error {
 	if access.kind != "memory" {
-		return nil
+		if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); !marked {
+			return nil
+		}
+		// Authority can change while materializing the version or diff. Recheck
+		// the owner at a fresh head before publishing retained bead content.
+		current, err := s.reader(ctx, by, nil)
+		if err != nil {
+			return err
+		}
+		defer current.Close()
+		if current.Snapshot().Incarnation != access.incarnation {
+			return historyMemoryNotFound()
+		}
+		return s.authorizeNodeReference(ctx, by, current, ref)
 	}
 	installed, err := s.memoryAuthorizationState(by)
 	if err != nil {
@@ -440,6 +456,15 @@ func (access HistoryLinkAccess) projectHistoryRelations(body map[string]any) err
 	return nil
 }
 
+func (access HistoryLinkAccess) actorRead(project string) func(model.Ref) (bool, error) {
+	return func(ref model.Ref) (bool, error) {
+		if access == nil {
+			return false, failure("authz_unavailable", "current actor reference authorization is unavailable")
+		}
+		return access(project, ref)
+	}
+}
+
 func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req HistoryVersionRequest) (HistoryVersion, error) {
 	if err := req.Ref.Validate(); err != nil {
 		return HistoryVersion{}, failure("invalid_params", "invalid history reference")
@@ -521,17 +546,29 @@ func (s *Service) HistoryGet(ctx context.Context, by model.PrincipalRef, req His
 			return HistoryVersion{}, failure("internal_error", "persisted history patch does not match its version body")
 		}
 	}
+	point, close := s.nodeRelationAccess(ctx, by)
+	defer close()
 	if req.LinkAccess == nil {
-		access, close := s.nodeRelationAccess(ctx, by)
-		defer close()
-		req.LinkAccess = access
+		req.LinkAccess = point
 	}
-	if req.LinkAccess != nil && record.Kind == "bead" {
-		if result.Body != nil {
-			if err := req.LinkAccess.projectHistoryRelations(result.Body); err != nil {
-				return HistoryVersion{}, err
-			}
+	if req.LinkAccess != nil && record.Kind == "bead" && result.Body != nil {
+		if err := req.LinkAccess.projectHistoryRelations(result.Body); err != nil {
+			return HistoryVersion{}, err
 		}
+	}
+	if MarkedNodeRequest(ctx) {
+		project, _ := result.Body["project"].(string)
+		read := point.actorRead(project)
+		result.Principal, _, err = result.Principal.ProjectNodeRefs(read)
+		if err != nil {
+			return HistoryVersion{}, err
+		}
+		result.Body, _, err = model.ProjectRecordActors(result.Body, record.Kind, read)
+		if err != nil {
+			return HistoryVersion{}, err
+		}
+	}
+	if req.LinkAccess != nil && record.Kind == "bead" || MarkedNodeRequest(ctx) && record.Kind == "memory" {
 		if len(result.Patch) > 0 {
 			// Native forward versions replace the root. Bind the patch to
 			// the projected body. Tombstones and base versions have no patch.
@@ -651,16 +688,16 @@ func (s *Service) HistoryDiff(ctx context.Context, by model.PrincipalRef, req Hi
 	if err != nil {
 		return HistoryDiff{}, err
 	}
+	point, close := s.nodeRelationAccess(ctx, by)
+	defer close()
 	if req.LinkAccess == nil {
-		access, close := s.nodeRelationAccess(ctx, by)
-		defer close()
-		req.LinkAccess = access
+		req.LinkAccess = point
 	}
-	from, err := s.historyBody(ctx, by, req.Ref, AsOf{Revision: req.FromRevision}, &memoryAccess, req.LinkAccess)
+	from, err := s.historyBody(ctx, by, req.Ref, AsOf{Revision: req.FromRevision}, &memoryAccess, req.LinkAccess, point)
 	if err != nil {
 		return HistoryDiff{}, err
 	}
-	to, err := s.historyBody(ctx, by, req.Ref, AsOf{Revision: req.ToRevision}, &memoryAccess, req.LinkAccess)
+	to, err := s.historyBody(ctx, by, req.Ref, AsOf{Revision: req.ToRevision}, &memoryAccess, req.LinkAccess, point)
 	if err != nil {
 		return HistoryDiff{}, err
 	}
@@ -685,7 +722,7 @@ func compareNatural(a, b model.Natural) int {
 	return value
 }
 
-func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref model.Ref, asOf AsOf, access *historyMemoryAccess, accessLink HistoryLinkAccess) (map[string]any, error) {
+func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref model.Ref, asOf AsOf, access *historyMemoryAccess, accessLink, point HistoryLinkAccess) (map[string]any, error) {
 	r, err := s.reader(ctx, by, &asOf)
 	if err != nil {
 		return nil, historyGone(err)
@@ -715,7 +752,11 @@ func (s *Service) historyBody(ctx context.Context, by model.PrincipalRef, ref mo
 			return nil, err
 		}
 	}
-	return body, nil
+	if MarkedNodeRequest(ctx) {
+		project, _ := body["project"].(string)
+		body, _, err = model.ProjectRecordActors(body, record.Kind, point.actorRead(project))
+	}
+	return body, err
 }
 
 // ValidateHistoricalBead validates an event's original stored image after

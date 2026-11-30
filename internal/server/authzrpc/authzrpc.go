@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
@@ -118,6 +119,8 @@ type Config struct {
 	// LifecyclePolicy opts into the existing exact User-close authority. The
 	// host owns this protected policy record; public callers cannot select it.
 	LifecyclePolicy *LifecyclePolicyConfig
+	// ReadPolicyGeneration covers off-ledger changes in custom facts and caller sources.
+	ReadPolicyGeneration coreevents.ReadPolicyGeneration
 }
 
 // Composition owns the installed chain and is useful to hosts that need the
@@ -160,16 +163,25 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	if err != nil {
 		return nil, err
 	}
-	meta, err := config.Store.Meta(ctx)
-	if err != nil {
-		return nil, err
+	// The default caller has no mutable session state. Static facts are owned
+	// by this installation, and a bound MutableFacts replacement commits an
+	// ACL revision on the same ledger as the readback snapshot.
+	generation := config.ReadPolicyGeneration
+	if generation == nil && config.Caller == nil && !checker.boundIdentity.Unmarked() {
+		switch facts := config.Facts.(type) {
+		case StaticFacts:
+			checker.source = StaticFacts{Facts: copyFacts(facts.Facts)}
+			generation = coreevents.StaticReadPolicyGeneration
+		case *StaticFacts:
+			checker.source = StaticFacts{Facts: copyFacts(facts.Facts)}
+			generation = coreevents.StaticReadPolicyGeneration
+		case *MutableFacts:
+			generation = coreevents.StaticReadPolicyGeneration
+		}
 	}
 	ns, chain := checker.chain.Namespace, checker.chain
 	options := []pipeline.Option{pipeline.WithOntology(ontology), pipeline.WithAuthorizer(checker), pipeline.WithEventContext(checker), pipeline.WithClock(now)}
-	identityOptions, bindIdentity, err := service.BindNodeIdentity(ctx, config.Store, meta.Incarnation, config.PrefixResolver)
-	if err != nil {
-		return nil, fmt.Errorf("authzrpc: bind node identity: %w", err)
-	}
+	identityOptions, bindIdentity := checker.boundIdentity.Options(config.PrefixResolver)
 	options = append(options, identityOptions...)
 	if config.Audit != nil {
 		options = append(options, pipeline.WithOntologyAudit(config.Audit))
@@ -184,19 +196,26 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 		service.WithClock(now),
 		service.WithAuthorizationInstalled(func() bool { return true }),
 		service.WithNodeReferenceAccess(config.Authority, checker.authorizeNodeReference),
+		service.WithReadPolicyGeneration(generation),
 		service.WithNodeWriteReferenceAccess(checker.authorizeWriteNodeReference),
 	}
 	if config.Workflow != nil {
 		serviceOptions = append(serviceOptions, service.WithWorkflow(config.Workflow))
+		if source := checker.boundIdentity.WorkflowOntologySource(); source != nil {
+			serviceOptions = append(serviceOptions,
+				service.WithWorkflowOntologySource(source, true),
+				service.WithNativeWorkflowAuthorizer(nativeItemAuthorizer{checker}, nil))
+		}
 	}
 	domain := service.New(config.Store, config.Lease, writer, serviceOptions...)
 	guarded := &GuardedService{
-		delegate:        domain,
-		checker:         checker,
-		lease:           config.Lease,
-		commitEmpty:     domain.CommitClaimNextEmpty,
-		claimNextPage:   domain.ClaimNextReadyPage,
-		readyCandidates: domain.ReadyCandidates,
+		delegate:             domain,
+		markedNativeWorkflow: config.Workflow != nil && !checker.boundIdentity.Unmarked(),
+		checker:              checker,
+		lease:                config.Lease,
+		commitEmpty:          domain.CommitClaimNextEmpty,
+		claimNextPage:        domain.ClaimNextReadyPage,
+		readyCandidates:      domain.ReadyCandidates,
 	}
 	registry, err := rpc.NewRegistry()
 	if err != nil {
@@ -209,7 +228,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 		return nil, err
 	}
 	server, err := rpc.NewForLease(ctx, registry, rpc.Config{
-		Incarnation: meta.Incarnation, DefaultProject: config.DefaultProject,
+		Incarnation: ns.Incarnation, DefaultProject: config.DefaultProject,
 		AuthMode: "authenticated", OntologyRevision: model.Natural64(1),
 		Visible: checker.Visible,
 	})
@@ -244,11 +263,16 @@ func cloneFacts(in authzfixed.Facts) (authzfixed.Facts, error) {
 	if err := in.Validate(); err != nil {
 		return authzfixed.Facts{}, err
 	}
+	return copyFacts(in), nil
+}
+
+func copyFacts(in authzfixed.Facts) authzfixed.Facts {
 	out := in
 	out.Teams = append([]authzfixed.Team(nil), in.Teams...)
+	out.NodeScopes = append([]authzfixed.NodeScope(nil), in.NodeScopes...)
 	out.Projects = append([]authzfixed.Project(nil), in.Projects...)
 	out.Grants = append([]authz.Grant(nil), in.Grants...)
-	return out, nil
+	return out
 }
 
 // MutableFacts is a small host-owned source for an installed store. It is

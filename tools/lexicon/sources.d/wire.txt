@@ -9,6 +9,7 @@ internal/api/wire/json.go
 internal/api/wire/meta.go
 internal/api/wire/restore_contract_test.go
 internal/api/wire/schema.go
+internal/api/wire/scope_contract.go
 internal/api/wire/session_contract_test.go
 internal/api/wire/unsupported_contract_test.go
 internal/api/wire/view_contract_test.go

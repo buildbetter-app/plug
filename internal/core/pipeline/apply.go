@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,7 +35,8 @@ func linkPath(kind, target, property string) string {
 	return path
 }
 
-func parseLinkPath(path string) (kind, target, property string, ok bool) {
+// ParseLinkPath decodes endpoint-qualified provenance in a write receipt.
+func ParseLinkPath(path string) (kind, target, property string, ok bool) {
 	if !strings.HasPrefix(path, "link:") {
 		return "", "", "", false
 	}
@@ -147,6 +149,16 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 	if meta.Method == "" {
 		meta.Method = "tx.apply"
 	}
+	if meta.Scope != nil {
+		selected := *meta.Scope
+		if err := selected.Validate(); err != nil {
+			return port.WriteOutcome{}, failure("invalid_params", "invalid typed scope")
+		}
+		meta.Scope = &selected
+	}
+	if meta.Scope != nil && (meta.Project != "" || memoryMethod(meta.Method) || len(cs.Ops) == 0) {
+		return port.WriteOutcome{}, failure(model.CodeUnsupported, "typed scope requires an ordinary graph transaction without legacy project metadata")
+	}
 	if meta.Return == "" {
 		meta.Return = "full"
 	}
@@ -169,6 +181,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 	cs, err = clone(cs)
 	if err != nil {
 		return port.WriteOutcome{}, failure("invalid_params", err.Error())
+	}
+	if err := bindCreationScopes(cs, meta.Scope); err != nil {
+		return port.WriteOutcome{}, err
 	}
 	by, err = clone(by)
 	if err != nil {
@@ -264,6 +279,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 		if err == nil {
 			phaseStarted = time.Now()
 			err = p.detectChanges()
+			if err == nil {
+				err = p.checkMembershipTargets(preCtx)
+			}
 			w.observePhaseSince(preCtx, PhaseChanges, phaseStarted, err)
 		}
 		if err == nil && !memoryMethod(meta.Method) {
@@ -378,15 +396,17 @@ func requestHash(cs model.ChangeSet, meta model.WriteMeta) (string, error) {
 			ClaimNextIdentity       string `json:",omitempty"`
 			CompactionAfterID       string `json:",omitempty"`
 			DryRun                  bool
-			TargetStatus            *string `json:",omitempty"`
-		}{cs, meta.Method, meta.Project, meta.Return, meta.ClaimNextIdentity, meta.CompactionAfterID, meta.DryRun, meta.TargetStatus})
+			TargetStatus            *string              `json:",omitempty"`
+			Scope                   *model.ScopeSelector `json:",omitempty"`
+		}{cs, meta.Method, meta.Project, meta.Return, meta.ClaimNextIdentity, meta.CompactionAfterID, meta.DryRun, meta.TargetStatus, meta.Scope})
 	} else {
 		data, err = json.Marshal(struct {
 			ChangeSet                                      model.ChangeSet
 			Method, GateAction, GateState, Project, Return string
 			GateDetails                                    map[string]any
 			DryRun                                         bool
-		}{cs, meta.Method, meta.GateAction, meta.GateState, meta.Project, meta.Return, meta.GateDetails, meta.DryRun})
+			Scope                                          *model.ScopeSelector `json:",omitempty"`
+		}{cs, meta.Method, meta.GateAction, meta.GateState, meta.Project, meta.Return, meta.GateDetails, meta.DryRun, meta.Scope})
 	}
 	if err != nil {
 		return "", err
@@ -440,9 +460,24 @@ func (w *Writer) replayEntry(ctx context.Context, reader driver.Reader, entry *d
 	return w.replayReceipt(ctx, reader, entry, by, cs, meta)
 }
 
+func scopedReplay(cs model.ChangeSet, meta model.WriteMeta) bool {
+	return meta.Scope != nil || slices.ContainsFunc(cs.Ops, func(op model.Op) bool {
+		return op.Create != nil && op.Create.Membership != nil
+	})
+}
+
 func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry *driver.IdempotencyRecord, by model.PrincipalRef, cs model.ChangeSet, meta model.WriteMeta) (model.Commit, error) {
 	p := port.ProposedChange{RequestID: meta.IdempotencyKey, Principal: by, Meta: meta, BaseRevision: *reader.Snapshot().At, Changes: []port.Change{}, Expect: replayExpectations(cs, entry.Commit.Results)}
 	snapshot := &snapshotReader{reader: reader, reads: &readSet{states: map[string]driver.LockState{}}}
+	scopeReplay := prepared{snapshot: snapshot}
+	if len(entry.Commit.Results) != len(cs.Ops) && scopedReplay(cs, meta) {
+		return model.Commit{}, failure("internal_error", "stored response does not match scoped request")
+	}
+	if meta.Scope != nil {
+		if err := scopeReplay.verifySecondaryScopeRefs(ctx, w, cs, meta.Scope); err != nil {
+			return model.Commit{}, err
+		}
+	}
 	for i, result := range entry.Commit.Results {
 		if i >= len(cs.Ops) {
 			return model.Commit{}, failure("internal_error", "stored response does not match original request")
@@ -457,6 +492,15 @@ func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry 
 			}
 		}
 		op := cs.Ops[i]
+		selected := meta.Scope
+		if op.Create != nil && op.Create.Membership != nil {
+			// bindCreationScopes normalized this operation before receipt lookup.
+			// A mixed transaction can select a different target for each create.
+			selected = op.Create.Membership.Target
+			if err := w.authorizeCreationScope(ctx, by, *selected, snapshot); err != nil {
+				return model.Commit{}, err
+			}
+		}
 		if result.PrefixDecision != nil {
 			if op.Create == nil {
 				return model.Commit{}, failure("internal_error", "recorded create does not match request")
@@ -466,7 +510,18 @@ func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry 
 			create.PrefixDecision = &d
 			op.Create = &create
 		}
-		p.Changes = append(p.Changes, port.Change{Resource: model.ResourceRef{Kind: kind, Ref: result.Ref}, Op: op, After: result.Record, SetBy: result.SetBy})
+		change := port.Change{Resource: model.ResourceRef{Kind: kind, Ref: result.Ref}, Op: op, After: result.Record, SetBy: result.SetBy}
+		if selected != nil {
+			if !result.Ref.IsID() || result.Ref.ID == "" || !result.Ref.Branch.IsZero() {
+				return model.Commit{}, failure("internal_error", "invalid committed scope member reference")
+			}
+			overlay, err := scopeReplay.resolveMemberOverlay(ctx, w, result.Ref.ID, selected)
+			if err != nil {
+				return model.Commit{}, err
+			}
+			change.OntologyOverlay = overlay
+		}
+		p.Changes = append(p.Changes, change)
 		if memoryMethod(meta.Method) {
 			guards, err := memoryReplayGuards(ctx, snapshot, result.Ref, meta.Method)
 			if err != nil {
@@ -480,6 +535,9 @@ func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry 
 	}
 	if err := w.checkCreationReplay(ctx, reader, entry, cs, meta); err != nil {
 		return model.Commit{}, err
+	}
+	if entry.ResponsePending {
+		return model.Commit{}, nil
 	}
 	return clone(entry.Commit)
 }
@@ -630,6 +688,13 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if (p.graphValidated || p.graphPreserved) && len(writes) != 0 {
 		allocatorKeys = append(allocatorKeys, GraphValidityLockKey())
 	}
+	for id, m := range p.memberships {
+		if !p.changed[m.edge.Source.ID] {
+			continue
+		}
+		ref := model.RefByID(id, model.Natural64(0))
+		allocatorKeys = append(allocatorKeys, driver.LockKey{Kind: driver.LockRecord, Ref: &ref})
+	}
 	allocatorKeys = append(allocatorKeys, p.counterLocks()...)
 	allocatorKeys = append(allocatorKeys, p.readySort.locks()...)
 	var identityIDs []string
@@ -704,7 +769,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, driver.ErrUnsupported
 		}
 		mutation := p.source.Mutation
-		if err := staged.StageCheckpoint(ctx, mutation.Key, mutation.Expected, mutation.Payload); err != nil {
+		if err := mutation.Stage(ctx, staged); err != nil {
 			if errors.Is(err, driver.ErrCheckpointConflict) {
 				return model.Commit{}, errStale
 			}
@@ -719,7 +784,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		if !ok {
 			return model.Commit{}, driver.ErrUnsupported
 		}
-		if err := staged.StageCheckpoint(ctx, mutation.Key, mutation.Expected, mutation.Payload); err != nil {
+		if err := mutation.Stage(ctx, staged); err != nil {
 			return model.Commit{}, err
 		}
 	}
@@ -892,7 +957,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 				return model.Commit{}, e
 			}
 			schemas, _ := w.cfg.ontology.(EdgeOntology)
-			err = putSourceRecord(ctx, tx, driver.Record{Ref: pending.ref, Kind: pending.kind, Body: body}, schemas)
+			err = putSourceRecord(ctx, tx, driver.Record{Ref: pending.ref, Kind: pending.kind, Body: body}, schemas, pending.doc.Project)
 		}
 		if err != nil {
 			return model.Commit{}, err
@@ -901,6 +966,13 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if p.hierarchyDelta != nil && (len(p.hierarchyDelta.remove) != 0 || len(p.hierarchyDelta.add) != 0) {
 		if err := tx.PutDerived(ctx, driver.DerivedAncestorClosure, p.hierarchyDelta.remove, p.hierarchyDelta.add); err != nil {
 			return model.Commit{}, err
+		}
+	}
+	for _, m := range p.memberships {
+		if p.changed[m.edge.Source.ID] {
+			if err := m.publish(ctx, tx, n+1); err != nil {
+				return model.Commit{}, err
+			}
 		}
 	}
 	if err := p.readySort.publish(ctx, tx, revision); err != nil {
@@ -988,12 +1060,20 @@ func (p *prepared) changeRecords() []model.ChangeRecord {
 		}
 		changes = append(changes, model.ChangeRecord{Ref: pending.ref, Op: kind, FromRevision: pending.revision, ChangedPaths: paths})
 	}
+	for id, m := range p.memberships {
+		if p.changed[m.edge.Source.ID] {
+			changes = append(changes, model.ChangeRecord{Ref: model.Ref{ID: id}, Op: model.OpCreate, FromRevision: model.Natural64(0), ChangedPaths: m.edge.ChangedPaths()})
+		}
+	}
+	if len(p.memberships) > 0 {
+		sort.Slice(changes, func(i, j int) bool { return changes[i].Ref.ID < changes[j].Ref.ID })
+	}
 	return changes
 }
 
 func changedPath(path string) string {
 	escape := func(part string) string { return strings.ReplaceAll(strings.ReplaceAll(part, "~", "~0"), "/", "~1") }
-	if kind, target, property, ok := parseLinkPath(path); ok {
+	if kind, target, property, ok := ParseLinkPath(path); ok {
 		result := "/links/" + escape(kind) + "/" + escape(target)
 		if property != "" {
 			result += "/properties/" + escape(property)

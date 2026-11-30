@@ -1,8 +1,11 @@
 package recordimage
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -44,6 +47,27 @@ type Edge struct {
 	SourceName     string               `json:"sourceName,omitempty"`
 	Provider       string               `json:"provider,omitempty"`
 	Archived       bool                 `json:"archived,omitempty"`
+}
+
+// StorageID preserves the physical identity of a relationship across migration
+// and ordinary transactions. The property values and revision are mutable.
+func (e Edge) StorageID() string {
+	raw, _ := json.Marshal([]string{e.Relation, e.Source.Type, e.Source.ID, e.Target.Type, e.Target.ID})
+	digest := sha256.Sum256(raw)
+	return "migration/projects-as-nodes/v1/edge/" + hex.EncodeToString(digest[:])
+}
+
+// ChangedPaths names the relation, its target and the supplied property values
+// in the member's logical link set.
+func (e Edge) ChangedPaths() []string {
+	escape := func(s string) string { return strings.ReplaceAll(strings.ReplaceAll(s, "~", "~0"), "/", "~1") }
+	path := "/links/" + escape(e.Relation) + "/" + escape(e.Target.ID)
+	paths := []string{path}
+	for k := range e.Properties {
+		paths = append(paths, path+"/properties/"+escape(k))
+	}
+	sort.Strings(paths)
+	return paths
 }
 
 func DecodeEdge(raw []byte) (Edge, error) {

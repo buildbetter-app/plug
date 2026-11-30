@@ -47,6 +47,7 @@ type transaction struct {
 
 	checkpointInventory       map[string]uint64
 	checkpointGuards          map[string]uint64
+	checkWorkflowReceipts     bool
 	checkpointWrites          map[string]driver.Checkpoint
 	propertyStage             sourceindex.PropertyStage
 	sourceOverlay             sourceindex.Overlay

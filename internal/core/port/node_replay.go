@@ -63,3 +63,30 @@ func WorkflowNodeReplay(ctx context.Context) (string, error) {
 	v, _ := ctx.Value(workflowNodeReplayKey{}).(workflowNodeReplay)
 	return v.incarnation, v.refusal
 }
+
+type workflowCloseScopeKey struct{}
+
+// WithWorkflowCloseScope pins the host-authorized membership for a native
+// close. The detached policy rechecks it before the provider publishes it.
+func WithWorkflowCloseScope(ctx context.Context, scope model.ScopeSelector) context.Context {
+	return context.WithValue(ctx, workflowCloseScopeKey{}, scope)
+}
+
+func WorkflowCloseScope(ctx context.Context) (model.ScopeSelector, bool) {
+	scope, ok := ctx.Value(workflowCloseScopeKey{}).(model.ScopeSelector)
+	return scope, ok
+}
+
+type workflowReplayObserverKey struct{}
+
+// WithWorkflowReplayObserver carries response-only replay metadata from
+// provider methods that return a Commit without an outcome wrapper.
+func WithWorkflowReplayObserver(ctx context.Context, observe func()) context.Context {
+	return context.WithValue(ctx, workflowReplayObserverKey{}, observe)
+}
+
+func ObserveWorkflowReplay(ctx context.Context) {
+	if observe, ok := ctx.Value(workflowReplayObserverKey{}).(func()); ok {
+		observe()
+	}
+}

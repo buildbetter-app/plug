@@ -45,6 +45,7 @@ type transaction struct {
 	allocated                           map[string]bool
 	checkpointInventory                 map[string]uint64
 	checkpointGuards                    map[string]uint64
+	checkWorkflowReceipts               bool
 	checkpointWrites                    map[string]driver.Checkpoint
 	propertyStage                       sourceindex.PropertyStage
 	sourceDeclarations                  map[string]sourceDeclaration
@@ -669,6 +670,10 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 		return model.Changeset{}, err
 	}
 	checkpoints := t.prepareCheckpointPublication()
+	if t.checkWorkflowReceipts {
+		key := driver.SourcePlaneWorkflowNamespaceV1
+		next = next.withWorkflowReceipt(s.checkpoints[key], checkpoints[key])
+	}
 	if s.beforeCommitHook != nil {
 		s.beforeCommitHook()
 	}

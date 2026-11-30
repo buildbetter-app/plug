@@ -16,6 +16,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -64,7 +66,101 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 	if err := result.Bead.projectNodeRelations(read); err != nil {
 		return GetResult{}, err
 	}
+	if MarkedNodeRequest(ctx) {
+		access := read.actorRead(result.Bead.Project)
+		for i := range result.Comments {
+			result.Comments[i].Principal, _, err = result.Comments[i].Principal.ProjectNodeRefs(access)
+			if err != nil {
+				return GetResult{}, err
+			}
+		}
+		if lease := result.Lease; lease != nil {
+			lease.Principal, _, err = lease.Principal.ProjectNodeRefs(access)
+			if err != nil {
+				return GetResult{}, err
+			}
+		}
+	}
 	return result, nil
+}
+
+// PresenceDeliveryRecheck authenticates the ledger even when an embedded host
+// omitted the node-reference adapter. A marked store requires an explicit
+// point-read policy before collaboration may expose its resources.
+func (s *Service) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
+	marked, err := s.nodeIdentityEnabled(ctx)
+	if err == nil && marked && s.nodeReadAccess == nil {
+		return false, failure("authz_unavailable", "current presence node authorization is unavailable")
+	}
+	return marked, err
+}
+
+// CheckPresenceProject verifies the legacy session partition against the current
+// certified scope and, for a resource read, its current membership and grant.
+// It returns only the sealed name that the collaboration policy can consume.
+func (s *Service) CheckPresenceProject(ctx context.Context, by model.PrincipalRef, project string, ref model.Ref) (string, error) {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return "", err
+	}
+	defer current.Close()
+	absent := failure("not_found", "presence resource was not found")
+	if ref.ID != "" {
+		if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+			return "", err
+		}
+	}
+	view, err := scopemigration.PolicyAt(ctx, s.store, current)
+	if err != nil {
+		return "", mapped(err)
+	}
+	if view == nil {
+		return "", failure("authz_unavailable", "current scope policy is unavailable")
+	}
+	if project == "" {
+		// A session without a partition may acquire one only from a unique
+		// governing scope. Multiple memberships cannot guess the session's scope.
+		if ref.ID == "" {
+			return "", absent
+		}
+		member, err := view.Member(ctx, ref.ID, nil)
+		if err != nil {
+			return "", mapped(err)
+		}
+		target, ok := view.SourceScope(member.Overlay)
+		if !ok || target.ID != member.Scope.ID {
+			return "", absent
+		}
+		project = member.Overlay
+	}
+	target, ok := view.SourceScope(project)
+	if !ok {
+		return "", absent
+	}
+	if err := s.authorizeNodeReference(ctx, by, current, model.RefByID(target.ID, "0")); err != nil {
+		return "", err
+	}
+	governing, err := view.Member(ctx, target.ID, nil)
+	if err != nil {
+		return "", mapped(err)
+	}
+	for _, key := range view.Ontology.Effective(governing.Overlay).ScopeTypesForNode(target.Type) {
+		selector := model.ScopeSelector{Type: key, ID: target.ID}
+		if ref.ID == "" || ref.ID == target.ID {
+			_, err = view.Target(ctx, selector)
+		} else {
+			_, err = view.Member(ctx, ref.ID, &selector)
+		}
+		switch {
+		case err == nil:
+			return project, nil
+		case errors.Is(err, scopeclosure.ErrInvalid), errors.Is(err, scopeclosure.ErrNotMember):
+			continue
+		default:
+			return "", mapped(err)
+		}
+	}
+	return "", absent
 }
 
 func (b *Bead) projectNodeRelations(read HistoryLinkAccess) error {
@@ -90,7 +186,7 @@ func (s *Service) get(ctx context.Context, by model.PrincipalRef, req GetRequest
 				if req.AsOf != nil {
 					return GetResult{}, failure("invalid_params", "workflow items have no historical asOf view")
 				}
-				return s.workflowGetResult(item)
+				return s.workflowGetResult(ctx, by, item)
 			}
 			var typed *model.Error
 			if !errors.As(err, &typed) || typed.Data.Code != "not_found" {
@@ -679,7 +775,7 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 		}
 		durable = filtered
 	}
-	provider.Items, err = req.filterReadyWorkflowItems(provider.Items, parents.workflow)
+	provider.Items, err = req.filterReadyWorkflowItems(ctx, provider.Items, parents.workflow, s.nodeReportAccess(ctx, by, r))
 	if err != nil {
 		return readyCombinedSnapshot{}, err
 	}
@@ -699,15 +795,41 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 	return readyCombinedSnapshot{durable: durable, durableKeys: keys, workflow: provider, asOf: AsOf{Revision: *view.At, Incarnation: view.Incarnation}, now: now}, nil
 }
 
-func (req ReadyRequest) filterReadyWorkflowItems(items []workflowplugin.ItemView, parents map[string]bool) ([]workflowplugin.ItemView, error) {
+// A workflow run is a provider identity with its own point permission. The
+// provider has already supplied the item's run from its checkpoint. Check its
+// disclosure directly, since runs have no ordinary node registry reservation.
+func workflowRunProjection(ctx context.Context, read func(context.Context, model.Ref) (bool, error)) func(string) (string, error) {
+	seen := map[string]string{}
+	return func(id string) (string, error) {
+		if read == nil || id == "" {
+			return id, nil
+		}
+		if visible, ok := seen[id]; ok {
+			return visible, nil
+		}
+		allowed, err := read(ctx, model.RefByID(id, "0"))
+		if err != nil {
+			return "", err
+		}
+		visible := ""
+		if allowed {
+			visible = id
+		}
+		seen[id] = visible
+		return visible, nil
+	}
+}
+
+func (req ReadyRequest) filterReadyWorkflowItems(ctx context.Context, items []workflowplugin.ItemView, parents map[string]bool, read func(context.Context, model.Ref) (bool, error)) ([]workflowplugin.ItemView, error) {
 	filter := req.Filter
-	if filter == nil && req.nodeRead == nil {
+	if filter == nil && read == nil {
 		return items, nil
 	}
 	filtered := make([]workflowplugin.ItemView, 0, len(items))
+	visibleRun := workflowRunProjection(ctx, read)
 	for _, item := range filterSelectionWorkflowItems(items, filter) {
-		if req.nodeRead != nil {
-			allowed, err := req.nodeRead(item.Project, model.RefByID(item.ID, "0"))
+		if read != nil {
+			allowed, err := read(ctx, model.RefByID(item.ID, "0"))
 			if err != nil {
 				return nil, err
 			}
@@ -727,6 +849,11 @@ func (req ReadyRequest) filterReadyWorkflowItems(items []workflowplugin.ItemView
 				continue
 			}
 		}
+		run, err := visibleRun(item.RunID)
+		if err != nil {
+			return nil, err
+		}
+		item.RunID = run
 		filtered = append(filtered, item)
 	}
 	return filtered, nil
@@ -871,7 +998,6 @@ func (s *Service) Ready(ctx context.Context, by model.PrincipalRef, req ReadyReq
 	read, closeRead := s.nodeRelationAccess(ctx, by)
 	defer closeRead()
 	if read != nil {
-		req.nodeRead = read
 		existing := req.authorizationFilter
 		req.authorizationFilter = func(ctx context.Context, r driver.Reader, bead Bead) (bool, error) {
 			if existing != nil {
@@ -994,7 +1120,7 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 	if !binding.Valid() {
 		return BeadPage{}, failure("internal_error", "invalid workflow ready snapshot")
 	}
-	items, err := req.filterReadyWorkflowItems(snapshot.Items, nil)
+	items, err := req.filterReadyWorkflowItems(ctx, snapshot.Items, nil, s.nodeReportAccess(ctx, by, r))
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1173,7 +1299,19 @@ func refID(ref *model.Ref) string {
 	return ref.ID
 }
 
-func (s *Service) workflowGetResult(item workflowplugin.ItemView) (GetResult, error) {
+func (s *Service) workflowGetResult(ctx context.Context, by model.PrincipalRef, item workflowplugin.ItemView) (GetResult, error) {
+	if MarkedNodeRequest(ctx) && item.RunID != "" {
+		current, err := s.reader(ctx, by, nil)
+		if err != nil {
+			return GetResult{}, err
+		}
+		defer current.Close()
+		run, err := workflowRunProjection(ctx, s.nodeReportAccess(ctx, by, current))(item.RunID)
+		if err != nil {
+			return GetResult{}, err
+		}
+		item.RunID = run
+	}
 	result := GetResult{Bead: workflowBead(item), Comments: []Comment{}}
 	if item.Claim != nil {
 		result.Lease = &Lease{Principal: item.Claim.Principal, Agent: item.Claim.Agent, ExpiresAt: item.Claim.ExpiresAt, TTL: workflowplugin.ClaimTTL, Epoch: item.Claim.Generation}

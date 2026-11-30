@@ -3,8 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -47,10 +50,27 @@ func (e *RetiredWriteReference) Unwrap() error { return e.refusal }
 
 func WithNodeReferenceAccess(authority string, access NodeReadAccess) Option {
 	return func(s *Service) {
-		s.nodeReferencesConfigured = true
 		s.nodeAuthority = authority
 		s.nodeReadAccess = access
 	}
+}
+
+// WithNodeReadRestrictions distinguishes the stock no-policy fallback from
+// an installed read policy. Evaluate it again when releasing retained data.
+func WithNodeReadRestrictions(installed func() bool) Option {
+	return func(s *Service) { s.nodeReadRestrictions = installed }
+}
+
+// ReadPolicyInstalled reports whether an indivisible archive could contain
+// records subject to a read policy. No existing point grant covers an archive.
+func (s *Service) ReadPolicyInstalled() bool {
+	if s.memoryReadAuthorizer != nil || s.authorizationInstalled != nil && s.authorizationInstalled() {
+		return true
+	}
+	if s.nodeReadRestrictions != nil {
+		return s.nodeReadRestrictions()
+	}
+	return s.nodeReadAccess != nil
 }
 
 type nodeReferenceEpoch struct {
@@ -59,14 +79,40 @@ type nodeReferenceEpoch struct {
 	enabled     bool
 }
 
+// NodeReferenceLedger identifies the store and fencing lease covered by a
+// domain policy. Archive managers may share that policy only for this ledger.
+type NodeReferenceLedger interface {
+	OwnsNodeReferenceLedger(driver.Store, driver.ActiveLease) bool
+}
+
+func (s *Service) OwnsNodeReferenceLedger(store driver.Store, lease driver.ActiveLease) bool {
+	return s != nil && s.store != nil && reflect.ValueOf(s.store).Comparable() && s.store == store &&
+		s.lease != nil && lease != nil && s.lease.Lost() != nil && s.lease.Lost() == lease.Lost()
+}
+
+// NodeReferenceAccessConfigured reports whether the host supplied a policy for
+// marked RPCs, including an explicit choice of the stock fallback.
+func (s *Service) NodeReferenceAccessConfigured() bool {
+	return s != nil && s.nodeReadAccess != nil
+}
+
 // Stock binds the unmarked catalog for the duration of its exclusive lease.
 // Other observations are shared only at the same incarnation, head and floor.
 // Writer admission independently fences the marker on each commit.
 func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
-	if !s.nodeReferencesConfigured {
+	// A storage-free service can supply legacy descriptors but has no ledger
+	// from which to serve history. A real store must authenticate its marker.
+	if s != nil && s.store == nil && s.nodeReadAccess == nil {
 		return false, nil
 	}
-	return s.nodeIdentityEnabled(ctx)
+	if s == nil || s.store == nil || s.lease == nil {
+		return false, failure("internal_error", "service requires a store and active lease")
+	}
+	marked, err := s.nodeIdentityEnabled(ctx)
+	if err == nil && marked && s.nodeReadAccess == nil {
+		return false, failure("authz_unavailable", "marked RPCs require node reference access")
+	}
+	return marked, err
 }
 
 func (s *Service) nodeIdentityEnabled(ctx context.Context) (bool, error) {
@@ -83,20 +129,41 @@ func (s *Service) nodeIdentityEnabled(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, mapped(err)
 	}
+	// A migration is a committed changeset. An empty ledger cannot contain
+	// a marker or a retained history of its removal.
+	if s.nodeReadAccess == nil && meta.Head.IsZero() && meta.HistoryFloor.IsZero() {
+		return false, nil
+	}
 	if cached := s.nodeReferenceEpoch.Load(); cached != nil && cached.incarnation == meta.Incarnation && cached.head == meta.Head && cached.floor == meta.HistoryFloor {
 		return cached.enabled, nil
 	}
+	marked, err := s.nodeMarkerAt(ctx, meta)
+	if err != nil {
+		return false, err
+	}
+	s.nodeReferenceEpoch.Store(&nodeReferenceEpoch{incarnation: meta.Incarnation, head: meta.Head, floor: meta.HistoryFloor, enabled: marked})
+	return marked, nil
+}
+
+// nodeMarkerAt authenticates the migration marker on one pinned snapshot and
+// releases that snapshot. Releasing it is part of the observation: a close that
+// reports a failure (lease loss, cancellation, a failed rollback) means the
+// snapshot did not end cleanly, so the answer is not trusted, reported or cached.
+// A failure of the observation itself is returned unchanged; the close error does
+// not replace it.
+func (s *Service) nodeMarkerAt(ctx context.Context, meta driver.Meta) (marked bool, err error) {
 	reader, err := s.store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
 	if err != nil {
 		return false, mapped(err)
 	}
-	defer reader.Close()
+	// The deferred close also runs if the verifier panics.
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil && err == nil {
+			marked, err = false, mapped(closeErr)
+		}
+	}()
 	epoch, err := s.identityVerifier.Epoch(ctx, reader)
-	if err != nil {
-		return false, err
-	}
-	s.nodeReferenceEpoch.Store(&nodeReferenceEpoch{incarnation: meta.Incarnation, head: meta.Head, floor: meta.HistoryFloor, enabled: epoch != nil})
-	return epoch != nil, nil
+	return epoch != nil, err
 }
 
 func (s *Service) ResolveNodeReference(ctx context.Context, by model.PrincipalRef, ref model.NodeRef, asOf *AsOf) (model.Ref, error) {
@@ -246,6 +313,22 @@ func (s *Service) retiredSlug(ctx context.Context, by model.PrincipalRef, curren
 	return &model.Error{Data: data}
 }
 
+// Hydrated report members have already passed the graph or provider's
+// existence checks. Marked RPCs must also check each ID under current policy.
+func (s *Service) nodeReportAccess(ctx context.Context, by model.PrincipalRef, current driver.Reader) func(context.Context, model.Ref) (bool, error) {
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); !marked {
+		return nil
+	}
+	return func(ctx context.Context, ref model.Ref) (bool, error) {
+		err := s.authorizeNodeReference(ctx, by, current, ref)
+		var denied *model.Error
+		if errors.As(err, &denied) && denied.Data.Code == "not_found" {
+			return false, nil
+		}
+		return err == nil, err
+	}
+}
+
 func (s *Service) authorizeNodeReference(ctx context.Context, by model.PrincipalRef, current driver.Reader, ref model.Ref) error {
 	if s.nodeReadAccess != nil {
 		err := s.nodeReadAccess(ctx, by, current, ref)
@@ -262,4 +345,40 @@ func (s *Service) authorizeNodeReference(ctx context.Context, by model.Principal
 		return failure("authz_not_installed", "scoped principals require an authorization plugin")
 	}
 	return nil
+}
+
+// ResolveScopeOverlay verifies both scope activity and current access before a
+// caller can use the workflow this node supplies to its members.
+func (s *Service) ResolveScopeOverlay(ctx context.Context, by model.PrincipalRef, r driver.Reader, target model.ScopeSelector) (string, error) {
+	if err := target.Validate(); err != nil {
+		return "", failure("invalid_params", err.Error())
+	}
+	if err := s.authorizeNodeReference(ctx, by, r, model.RefByID(target.ID, "0")); err != nil {
+		return "", err
+	}
+	view, err := scopemigration.PolicyAt(ctx, s.store, r)
+	if err != nil {
+		return "", mapped(err)
+	}
+	if view == nil {
+		return "", failure(model.CodeUnsupported, "the typed scope contract requires a published migration")
+	}
+	node, err := view.Target(ctx, target)
+	if errors.Is(err, scopeclosure.ErrInvalid) || errors.Is(err, driver.ErrNotFound) {
+		return "", failure("not_found", "scope was not found")
+	}
+	if err != nil {
+		return "", mapped(err)
+	}
+	return node.Overlay, nil
+}
+
+func (s *Service) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, target model.ScopeSelector) error {
+	r, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	_, err = s.ResolveScopeOverlay(ctx, by, r, target)
+	return err
 }

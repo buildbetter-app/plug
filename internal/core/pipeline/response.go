@@ -111,13 +111,19 @@ func responsePause(ctx context.Context) error {
 func (w *Writer) waitResponse(ctx context.Context, principal string, by model.PrincipalRef, cs model.ChangeSet, meta model.WriteMeta, hash string, revision model.Revision) (model.Commit, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	scoped := scopedReplay(cs, meta)
+	unavailable := responseUnavailable(meta, revision, true)
+	if scoped {
+		// Without a fresh access proof, a failed poll cannot disclose receipt metadata.
+		unavailable = &model.Error{Data: model.ErrorData{Code: "busy", Retryable: true, Hint: "Retry the same request and idempotency key."}}
+	}
 	for {
 		if err := responsePause(ctx); err != nil {
-			return model.Commit{}, responseUnavailable(meta, revision, true)
+			return model.Commit{}, unavailable
 		}
 		reader, err := w.reader(ctx)
 		if err != nil {
-			return model.Commit{}, responseUnavailable(meta, revision, true)
+			return model.Commit{}, unavailable
 		}
 		entry, err := reader.IdempotencyByKey(ctx, principal, meta.AgentLabel, meta.Method, meta.IdempotencyKey)
 		if err == nil {
@@ -128,19 +134,23 @@ func (w *Writer) waitResponse(ctx context.Context, principal string, by model.Pr
 		}
 		if err != nil || entry == nil || entry.Commit.Revision.String() != revision.String() {
 			_ = reader.Close()
-			return model.Commit{}, responseUnavailable(meta, revision, true)
+			return model.Commit{}, unavailable
 		}
 		if entry.RequestHash != hash {
 			_ = reader.Close()
 			return model.Commit{}, failure("idempotency_key_reused", "idempotency key was used with different parameters")
 		}
-		if entry.ResponsePending {
+		if entry.ResponsePending && !scoped {
 			_ = reader.Close()
 			continue
 		}
+		// A grant or membership can change while post subscribers still own
+		// finalization. Recheck the scoped receipt on every fresh observation.
 		result, err := w.replayReceipt(ctx, reader, entry, by, cs, meta)
 		_ = reader.Close()
-		return result, err
+		if err != nil || !entry.ResponsePending {
+			return result, err
+		}
 	}
 }
 

@@ -26,6 +26,12 @@ func WithNodeReferenceCaller(ctx context.Context, project, agent string) context
 	return context.WithValue(ctx, nodeReferenceCallerKey{}, &nodeReferenceCaller{project: project, agent: agent})
 }
 
+// MarkedNodeRequest reports whether RPC selected the migrated catalog.
+func MarkedNodeRequest(ctx context.Context) bool {
+	_, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller)
+	return marked
+}
+
 func (c *nodeReferenceCaller) providerLookup(ctx context.Context, p *workflowplugin.Provider, head driver.CoreSnapshotExpectation) (workflowplugin.ActiveItemLookup, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

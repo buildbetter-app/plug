@@ -52,17 +52,42 @@ const (
 	OpSetMeta  OpKind = "setMeta"
 )
 
+// CreateMembership binds a new node to a typed scope in the creation changeset.
+// A named request may supply the target through its write metadata instead.
+type CreateMembership struct {
+	Target     *ScopeSelector `json:"target,omitempty"`
+	Relation   string         `json:"relation"`
+	Properties LinkProperties `json:"properties,omitempty"`
+}
+
+func (m *CreateMembership) UnmarshalJSON(data []byte) error {
+	var value CreateMembership
+	members := map[string]any{"target": &value.Target, "relation": &value.Relation, "properties": &value.Properties}
+	if err := DecodeLinkMembers(data, members); err != nil {
+		return err
+	}
+	if !ValidOntologyKey(value.Relation) {
+		return fmt.Errorf("membership requires an ontology relation key")
+	}
+	if _, missing := members["target"]; !missing && value.Target == nil {
+		return fmt.Errorf("membership target must be a typed scope")
+	}
+	*m = value
+	return nil
+}
+
 type CreateOp struct {
-	Name           string          `json:"name,omitempty"`
-	Slug           json.RawMessage `json:"slug,omitempty"`
-	Kind           OpKind          `json:"kind"`
-	Key            string          `json:"key,omitempty"`
-	Type           string          `json:"type"`
-	Fields         map[string]any  `json:"fields"`
-	Parent         *Ref            `json:"parent,omitempty"`
-	Project        string          `json:"project,omitempty"`
-	TargetStatus   *string         `json:"targetStatus,omitempty"`
-	PrefixDecision *PrefixDecision `json:"-"` // attached only to the trusted, detached create proposal
+	Membership     *CreateMembership `json:"membership,omitempty"`
+	Name           string            `json:"name,omitempty"`
+	Slug           json.RawMessage   `json:"slug,omitempty"`
+	Kind           OpKind            `json:"kind"`
+	Key            string            `json:"key,omitempty"`
+	Type           string            `json:"type"`
+	Fields         map[string]any    `json:"fields"`
+	Parent         *Ref              `json:"parent,omitempty"`
+	Project        string            `json:"project,omitempty"`
+	TargetStatus   *string           `json:"targetStatus,omitempty"`
+	PrefixDecision *PrefixDecision   `json:"-"` // attached only to the trusted, detached create proposal
 }
 type PatchOp struct {
 	Name   string          `json:"name,omitempty"`
@@ -895,6 +920,9 @@ func (o *Op) UnmarshalJSON(data []byte) error {
 	decoded := Op{Kind: kind}
 	switch kind {
 	case OpCreate:
+		if raw, present := fields["membership"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return fmt.Errorf("create membership must be an object")
+		}
 		var value CreateOp
 		if err := decodeStrict(data, &value, "kind", "type"); err != nil {
 			return err

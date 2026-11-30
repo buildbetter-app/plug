@@ -15,10 +15,11 @@ import (
 )
 
 var (
-	ErrCoverage = errors.New("scope closure coverage does not match the requested view")
-	ErrBudget   = errors.New("scope closure budget exceeded")
-	ErrInvalid  = errors.New("invalid scope membership")
-	ErrCycle    = errors.New("cyclic scope membership")
+	ErrCoverage  = errors.New("scope closure coverage does not match the requested view")
+	ErrBudget    = errors.New("scope closure budget exceeded")
+	ErrInvalid   = errors.New("invalid scope membership")
+	ErrNotMember = errors.New("node is outside the selected scope")
+	ErrCycle     = errors.New("cyclic scope membership")
 )
 
 // Binding addresses one branch-zero view. A provider checkpoint can change

@@ -70,11 +70,12 @@ type WorkflowItemAdmission interface{ Migrated() bool }
 // CheckpointMutation is prepared by a trusted host namespace adapter. It is
 // data only: plugins never receive the transaction that publishes it.
 type CheckpointMutation struct {
+	CheckWorkflowReceipts bool `json:"-"`
 	// AllocationMarker fences the authenticated migration revision or its absence.
 	// A concurrent write to any other record can advance the graph independently.
 	AllocationMarker *RecordRevisionExpectation
-	// AllocationOntology fences the protected source used to admit the exact
-	// checklist types. It is set only for marked issuance.
+	// AllocationOntology fences the protected source whose declarations admit
+	// marked workflow issuance and field changes.
 	AllocationOntology *RecordRevisionExpectation
 	ProviderIDs        []string
 	StoreID            StoreID
@@ -96,4 +97,37 @@ type CheckpointWriteTx interface {
 // A zero generation denotes an explicitly observed absence.
 type CheckpointInventoryGuardTx interface {
 	ExpectCheckpointInventory(context.Context, map[string]uint64) error
+}
+
+type workflowAuthorizationHeadKey struct{}
+
+// BindWorkflowAuthorizationHead joins checkpoint publication and successive
+// authorization decisions to the same graph observation.
+func BindWorkflowAuthorizationHead(ctx context.Context, head CoreSnapshotExpectation) (context.Context, error) {
+	if previous, ok := ctx.Value(workflowAuthorizationHeadKey{}).(CoreSnapshotExpectation); ok {
+		if previous != head {
+			return ctx, ErrCheckpointConflict
+		}
+		return ctx, nil
+	}
+	return context.WithValue(ctx, workflowAuthorizationHeadKey{}, head), nil
+}
+
+type workflowReceiptCheckKey struct{}
+
+// WithWorkflowReceiptCheck requests comparison of the complete checkpoint
+// transition at its physical CAS. The request alone never extends coverage.
+func WithWorkflowReceiptCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, workflowReceiptCheckKey{}, true)
+}
+func WorkflowReceiptCheckRequested(ctx context.Context, namespace string) bool {
+	return namespace == SourcePlaneWorkflowNamespaceV1 && ctx.Value(workflowReceiptCheckKey{}) == true
+}
+
+// Stage carries the owner request into the same checkpoint and graph publication.
+func (m CheckpointMutation) Stage(ctx context.Context, tx CheckpointWriteTx) error {
+	if m.CheckWorkflowReceipts {
+		ctx = WithWorkflowReceiptCheck(ctx)
+	}
+	return tx.StageCheckpoint(ctx, m.Key, m.Expected, m.Payload)
 }
