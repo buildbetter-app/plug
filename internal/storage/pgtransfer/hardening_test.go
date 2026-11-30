@@ -3,11 +3,14 @@ package pgtransfer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1282,6 +1285,156 @@ func TestTransferGuardKeepsASecondRunOutUntilTheFirstEnds(t *testing.T) {
 	guard.release()
 	if _, err = TransferAndVerify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn}); err != nil {
 		t.Fatalf("transfer after the first run ended: %v", err)
+	}
+}
+
+// The run guard's key is derived from its label, documented, and distinct from
+// every advisory key the stock driver and its tests use.
+func TestRunGuardKeyIsDerivedAndDistinctFromTheStockKeys(t *testing.T) {
+	digest := sha256.Sum256([]byte(transferLockLabel))
+	derived := int64(binary.BigEndian.Uint64(digest[:8]) &^ (1 << 63))
+	if derived != transferLockKey {
+		t.Fatalf("transferLockKey=%d, but the documented derivation of %q gives %d", transferLockKey, transferLockLabel, derived)
+	}
+	migration, err := strconv.ParseInt(migrationLock, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stock := map[string]int64{
+		"the stock migration lock":              migration,
+		"stock core-session issuance":           58193481276902,
+		"a stock test gate":                     330077,
+		"a stock test gate (checkpoints)":       330078,
+		"a stock test gate (lease renewal)":     330079,
+		"a stock test gate (publication block)": 246802468,
+	}
+	for name, key := range stock {
+		if transferLockKey == key {
+			t.Fatalf("the run guard shares %s's advisory key %d", name, key)
+		}
+	}
+}
+
+// Another session holding the stock core-session issuance key neither blocks a
+// whole transfer and its verification nor is blocked by the run guard: the two
+// share no advisory lock.
+func TestRunGuardIsIndependentOfStockCoreSessionIssuance(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	db := provisioned(t, ctx, dsn)
+	fx := buildMultiRevisionStore(t, ctx)
+	const issuance = `58193481276902`
+	holder, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if _, err = holder.ExecContext(ctx, `SELECT pg_advisory_lock(`+issuance+`)`); err != nil {
+		t.Fatal(err)
+	}
+	// The key is held; a whole transfer and verification still run.
+	if _, err = TransferAndVerify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, RequireProvisioned: true}); err != nil {
+		t.Fatalf("a transfer while another session holds the stock core-session key: %v", err)
+	}
+	if _, err = holder.ExecContext(ctx, `SELECT pg_advisory_unlock(`+issuance+`)`); err != nil {
+		t.Fatal(err)
+	}
+	// And the other way: while the guard is held, the stock key is free.
+	guard, err := acquireTransferGuard(ctx, dsn, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.release()
+	var free bool
+	if err = holder.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(`+issuance+`)`).Scan(&free); err != nil || !free {
+		t.Fatalf("the run guard holds the stock core-session key: free=%v err=%v", free, err)
+	}
+	if _, err = holder.ExecContext(ctx, `SELECT pg_advisory_unlock(`+issuance+`)`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// guardProbe asks, at each stock Open, whether the run guard is held: a second
+// guard on the same target must be refused as busy at that moment.
+type guardProbe struct {
+	mu      sync.Mutex
+	results []error
+}
+
+func probeGuardAtStockOpen(t *testing.T, dsn string) *guardProbe {
+	t.Helper()
+	probe := &guardProbe{}
+	original := stockOpen
+	stockOpen = func(ctx context.Context, cfg driver.Config) (*postgres.Store, error) {
+		guard, err := acquireTransferGuard(ctx, dsn, 200*time.Millisecond)
+		if err == nil {
+			guard.release()
+		}
+		probe.mu.Lock()
+		probe.results = append(probe.results, err)
+		probe.mu.Unlock()
+		return original(ctx, cfg)
+	}
+	t.Cleanup(func() { stockOpen = original })
+	return probe
+}
+
+func (p *guardProbe) requireHeld(t *testing.T, what string) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.results) != 1 || !errors.Is(p.results[0], ErrTargetBusy) {
+		t.Fatalf("%s: the run guard was not held at the stock Open: %v", what, p.results)
+	}
+}
+
+// The guard is taken once for a whole transfer and verification, not released
+// between the import and the cold verification.
+func TestRunGuardSpansTransferAndVerification(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	provisioned(t, ctx, dsn)
+	fx := buildMultiRevisionStore(t, ctx)
+	probe := probeGuardAtStockOpen(t, dsn)
+	if _, err := TransferAndVerify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, RequireProvisioned: true}); err != nil {
+		t.Fatalf("transfer and verify: %v", err)
+	}
+	probe.requireHeld(t, "the verification inside transfer and verify")
+}
+
+// A standalone verification takes the guard too, so two cannot overlap.
+func TestStandaloneVerifyHoldsTheRunGuard(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	provisioned(t, ctx, dsn)
+	fx := buildMultiRevisionStore(t, ctx)
+	if _, err := Transfer(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, RequireProvisioned: true}); err != nil {
+		t.Fatal(err)
+	}
+	probe := probeGuardAtStockOpen(t, dsn)
+	if _, err := Verify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn}); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	probe.requireHeld(t, "a standalone verification")
+	// While another command holds the target, a verification is kept out.
+	guard, err := acquireTransferGuard(ctx, dsn, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.release()
+	started := time.Now()
+	if _, err = Verify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, FenceTimeout: 300 * time.Millisecond}); !errors.Is(err, ErrTargetBusy) {
+		t.Fatalf("a verification while another command holds the target: %v", err)
+	}
+	if _, err = TransferAndVerify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn, FenceTimeout: 300 * time.Millisecond}); !errors.Is(err, ErrTargetBusy) {
+		t.Fatalf("a transfer and verification while another command holds the target: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Fatalf("the refused commands waited %s", elapsed)
+	}
+	guard.release()
+	if _, err = Verify(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn}); err != nil {
+		t.Fatalf("verify after the guard was released: %v", err)
 	}
 }
 

@@ -34,17 +34,33 @@ type targetPin struct {
 // Last it re-hashes the source files: their identity and SHA-256 must equal what
 // was observed before the first read.
 //
-// Run Verify with every other writer to the target stopped. Reopening through
-// the stock driver runs its idempotent schema statements, and the verification
-// lease advances the target lease epoch by one, as any cold start does; no Plug
-// data is written.
+// Verify holds the tool's run guard for the whole pass, so it cannot overlap
+// another command of this tool on the same target. Run it with every other writer
+// to the target stopped. Reopening through the stock driver runs its idempotent
+// schema statements under the migration lock, so this step needs the privileges
+// and the isolation a cold server start needs, and the verification lease advances
+// the target lease epoch by one, as any cold start does; no Plug data is written.
 func Verify(ctx context.Context, opts Options) (*Receipt, error) {
+	return verify(ctx, opts, false)
+}
+
+// verify is Verify. guarded says the caller already holds the run guard for the
+// whole command.
+func verify(ctx context.Context, opts Options, guarded bool) (*Receipt, error) {
 	started := opts.now()
 	src, err := openSource(ctx, opts.SQLitePath, true, started)
 	if err != nil {
 		return nil, err
 	}
 	defer src.close()
+	// Two overlapping verifications would race on the exact lease epoch each pins,
+	// and one could fail with a parity mismatch although every row matches. The run
+	// guard keeps them, and an import, apart.
+	release, err := holdTarget(ctx, opts, guarded)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	receipt := &Receipt{Format: ReceiptFormat, Operation: "verify", Status: StatusVerifyFailed, StartedAt: started.UTC(), Source: src.receipt, Exclusions: exclusions}
 	receipt.Target = TargetReceipt{Endpoint: RedactDSN(opts.PostgresDSN)}
 	mismatched, pin, err := verifyPlanes(ctx, src, opts, receipt)

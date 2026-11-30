@@ -16,25 +16,28 @@ The operator command is `tools/pg-transfer`.
    server writes, is not a valid snapshot. The tool refuses a source whose lease
    row still looks held unless `--allow-live-source-lease` is given.
 2. **Isolate and provision the target.** Create a dedicated, empty PostgreSQL
-   database. From this step through verification no other session may write to it
-   or change its schema: no Plug server, standby, migration or administrative job.
-   This is a requirement of the procedure, not something the tool can enforce: it
-   coordinates only through the stock driver's migration lock, its own run lock
-   and its fence (see "Target provisioning and fence"), and it fails fast with
-   `ErrTargetBusy` (exit 8) if anything holds them; it does not wait behind or
-   race a live server. Then run `pg-transfer provision` once, ahead of the
-   window. It is the only step that runs schema statements: it creates the schema
+   database, reached directly: the guards below are session-level advisory locks,
+   which a transaction-pooling proxy cannot provide. From this step through
+   verification no other session may write to it or change its schema: no Plug
+   server, standby, migration or administrative job. This is a requirement of the
+   procedure, not something the tool can enforce: it coordinates only through the
+   stock driver's migration lock, its own run guard and its fence (see "Target
+   provisioning and fence"), and it fails fast with `ErrTargetBusy` (exit 8) if
+   anything holds them; it does not wait behind or race a live server. Then run
+   `pg-transfer provision` once, ahead of the window. It creates the Plug schema
    in a database that has none and proves the target holds no Plug data and no
    live lease. Cut over with `transfer --require-provisioned`, which refuses a
-   database with no Plug schema, so the import runs no DDL. Without
+   database with no Plug schema, so the **import** runs no DDL. (Verification
+   still does; see "Where schema statements run".) Without
    `--require-provisioned`, `transfer` provisions a database that has no Plug
    relation at all, exactly as `provision` does, in a transaction of its own
    before the import; the isolation window then starts before `transfer` does.
    Either way a schema that is already complete is never opened by the stock
-   driver, and a schema that is only partly there is refused untouched
-   (`ErrTargetNotProvisioned`, exit 3). "Complete" means every table the stock
-   schema creates exists; a target made by an older Plug build must be opened once
-   by the current stock driver, outside this tool, before it can be used.
+   driver by the import, and a schema that is only partly there is refused
+   untouched (`ErrTargetNotProvisioned`, exit 3). "Complete" means every table the
+   stock schema creates exists; a target made by an older Plug build must be
+   opened once by the current stock driver, outside this tool, before it can be
+   used.
 3. **Supply the connection string through the environment.** Set
    `PLUG_POSTGRES_DSN`. This is required for a cutover: a string in argv is
    visible in process listings and shell history. `--postgres-dsn` exists for
@@ -47,13 +50,17 @@ The operator command is `tools/pg-transfer`.
    fully resolved one.
 5. `pg-transfer transfer --sqlite plug.db --receipt receipt.json
    --require-provisioned` copies, then runs the independent verifier.
-   `--skip-verify` copies only. The import runs no schema statement; the
+   `--skip-verify` copies only. The import runs no schema statement. The
    verification pass reopens the target through the stock driver, as a cold server
-   start does, and that reopening runs the driver's idempotent schema statements.
+   start does, and that reopening runs the driver's idempotent schema statements
+   (`Store.initialize`, under the migration lock), so verification needs the
+   privileges and isolation a server start needs. With `--skip-verify` the whole
+   command runs no schema statement against a provisioned target.
 6. `pg-transfer verify --sqlite plug.db --receipt receipt2.json` re-proves a
    target later. Reopening through the stock driver runs its idempotent schema
-   statements and a lease acquire advances the target lease epoch by exactly one
-   and releases it, as any cold start does. No Plug data is written.
+   statements (under the migration lock), and a lease acquire advances the target
+   lease epoch by exactly one and releases it, as any cold start does. No Plug data
+   is written.
 
 Read the status line the tool prints, not only the exit code:
 
@@ -93,12 +100,19 @@ may lack are treated as empty when absent.
 
 ## Target provisioning and fence
 
-Every run of the tool first takes a session-level advisory lock of its own (key
-58193481276902) on a dedicated connection, and keeps it until the run ends. A
-second run against the same target cannot finish its inspection while the first
+Every command of the tool (`provision`, `transfer` with its verification, and
+`verify`) first takes a session-level advisory lock of its own on a dedicated
+connection, and keeps it until the whole command ends. The key is 7820558681975490137
+(0x6c8834afa83f0659): the first eight bytes of SHA-256 of
+`plug.pg-transfer.run-guard/v1`, big-endian, top bit cleared. It is derived so that
+it cannot collide with the stock driver's keys: the migration lock 58193481276901,
+the core-session issuance lock 58193481276902, and the hashed checkpoint keys. A
+second command against the same target cannot finish its inspection while the first
 provisions or imports, so it cannot act on a decision that went stale between its
-inspection and its stock `Open`. It reports `ErrTargetBusy` instead. The lock
-coordinates this tool with itself only.
+inspection and its stock `Open`; and two verifications cannot race on the lease
+epoch each pins. It reports `ErrTargetBusy` instead. The guard is unlocked
+explicitly and its connection closed when the command ends. It coordinates this
+tool with itself only, and it needs a session-pinned connection.
 
 Before it runs any schema statement, the tool inspects the target read-only,
 inside a transaction that first takes the stock driver's database-local migration
@@ -130,8 +144,19 @@ serializes every stock `Open`, and the import proves emptiness and the lease aga
 under its own locks, but nothing can stop an unrelated session from writing
 between the steps, or from running DDL that does not take the migration lock. That
 is why the target must be dedicated and isolated from before the first step, and
-why provisioning it ahead of the window with `provision`, and cutting over with
-`--require-provisioned`, is the path with no DDL in the window.
+why provisioning it ahead of the window with `provision`, and importing with
+`--require-provisioned`, is the path on which the import runs no DDL.
+
+### Where schema statements run
+
+| step | schema statements |
+| --- | --- |
+| `provision` | the stock `Open` creates the schema, only in a database with no Plug relation |
+| the import (`transfer`, with or without `--skip-verify`) | none against a complete schema; with `--require-provisioned` a database with none is refused |
+| cold verification (`transfer` without `--skip-verify`, and `verify`) | the stock `Open` runs its idempotent statements under the migration lock, as any server start does |
+
+The zero-DDL property is the import's. Verification needs DDL privileges and the
+same isolation a cold start needs.
 
 One PostgreSQL transaction then does the import. Its first statement takes the
 migration lock without waiting, so a stock `Open` queues at that lock before it
@@ -276,7 +301,9 @@ read-only source, byte stability including a log-only row and a symbolic-link
 source, receipt-path safety, COMMIT classification, SQLSTATE validation,
 credential-safe diagnostics including the stock verifier's, lease renewal and
 release, a lost lease the heartbeat missed) and real-PostgreSQL tests (fence,
-busy target, the migration lock, the run lock, a provisioned target meeting zero
+busy target, the migration lock, the run guard (its derived key, its independence
+from stock core-session issuance, and its lifetime across transfer, verification and
+standalone verify), a provisioned target meeting zero
 stock `Open` calls, a partly initialized schema refused untouched, a leased target
 refused before the stock `Open`, a foreign table lock, competing
 imports, lease epoch and renewal, unexpected objects, receipt states, an allocator

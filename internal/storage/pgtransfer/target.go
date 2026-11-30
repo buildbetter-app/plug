@@ -39,9 +39,19 @@ const (
 	// (postgres/store.go, Store.initialize). Every stock Open takes it before it
 	// runs a schema statement, so holding it excludes stock DDL and backfill.
 	migrationLock = "58193481276901"
-	// transferLock is this tool's own session-level advisory lock key, distinct
-	// from the stock driver's. Only runs of this tool take it.
-	transferLock = "58193481276902"
+)
+
+// transferLockLabel names this tool's run guard, and transferLockKey is its
+// session-level advisory lock key: the first eight bytes of SHA-256 of the label,
+// big-endian, with the top bit cleared (7820558681975490137, 0x6c8834afa83f0659).
+// Only runs of this tool take it. The key is derived, not chosen from the small
+// integers the stock driver and its tests use, so it cannot collide with them:
+// the stock migration lock is 58193481276901, stock core-session issuance takes
+// 58193481276902, stock checkpoint keys are SHA-256 of "plug/checkpoint/" plus the
+// key, and the stock tests use 330077-330079 and 246802468. A test recomputes it.
+const (
+	transferLockLabel       = "plug.pg-transfer.run-guard/v1"
+	transferLockKey   int64 = 7820558681975490137
 )
 
 // targetDataTables are every PostgreSQL table that holds Plug data. The target
@@ -285,11 +295,12 @@ func openStock(ctx context.Context, dsn, phase string) (*postgres.Store, error) 
 	return store, nil
 }
 
-// transferGuard serializes this tool's own runs against one target. It holds a
+// transferGuard serializes this tool's own commands against one target. It holds a
 // session-level advisory lock on a dedicated connection from before the first
-// inspection until the run ends, so a second run cannot finish its inspection
-// while the first is provisioning or importing, and then act on a decision that
-// went stale. The stock migration lock cannot do this: the stock Open takes it
+// inspection until the whole command ends (provision, transfer with its
+// verification, or verify), so a second command cannot finish its inspection
+// while the first is provisioning or importing and then act on a decision that
+// went stale, and two verifications cannot race on the pinned lease epoch. The stock migration lock cannot do this: the stock Open takes it
 // only for its own transaction, after the inspection has released it. Closing the
 // guard's pool closes the connection, which releases the lock.
 //
@@ -316,7 +327,7 @@ func acquireTransferGuard(ctx context.Context, dsn string, fence time.Duration) 
 	deadline := time.Now().Add(fence)
 	for {
 		var got bool
-		if err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(`+transferLock+`)`).Scan(&got); err != nil {
+		if err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, transferLockKey).Scan(&got); err != nil {
 			_ = conn.Close()
 			_ = db.Close()
 			return nil, safeErr("take the transfer lock", err)
@@ -339,10 +350,16 @@ func acquireTransferGuard(ctx context.Context, dsn string, fence time.Duration) 
 	}
 }
 
-// release ends the guard. Closing the pool closes the connection that holds the
-// session lock, so the lock cannot outlive the run even if the explicit unlock
-// were to fail.
+// release ends the guard: it unlocks explicitly, then closes the connection and
+// its private pool. Closing ends the PostgreSQL session, which releases the lock
+// whether or not the unlock succeeded, so the lock cannot outlive the run. Both
+// depend on the connection being one backend session; a transaction-pooling proxy
+// cannot provide that, nor the session the stock driver assumes, so connect to the
+// server directly.
 func (g *transferGuard) release() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = g.conn.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, transferLockKey)
 	_ = g.conn.Close()
 	_ = g.db.Close()
 }

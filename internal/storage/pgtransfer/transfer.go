@@ -83,19 +83,38 @@ func planeReceipt(p plane, acc *accumulator) PlaneReceipt {
 // to it, or run schema statements that do not take the stock migration lock, from
 // before Transfer starts until verification finishes.
 func Transfer(ctx context.Context, opts Options) (*Receipt, error) {
+	return transfer(ctx, opts, false)
+}
+
+// holdTarget takes the run guard unless the caller already holds it for a whole
+// command, and returns what releases it.
+func holdTarget(ctx context.Context, opts Options, guarded bool) (func(), error) {
+	if guarded {
+		return func() {}, nil
+	}
+	guard, err := acquireTransferGuard(ctx, opts.PostgresDSN, opts.FenceTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return guard.release, nil
+}
+
+// transfer is Transfer. guarded says the caller already holds the run guard for
+// the whole command.
+func transfer(ctx context.Context, opts Options, guarded bool) (*Receipt, error) {
 	started := opts.now()
 	src, err := openSource(ctx, opts.SQLitePath, opts.AllowLiveSourceLease, started)
 	if err != nil {
 		return nil, err
 	}
 	defer src.close()
-	// From before the first inspection to the end of the run, no other run of this
-	// tool may inspect, provision or import into the same target.
-	guard, err := acquireTransferGuard(ctx, opts.PostgresDSN, opts.FenceTimeout)
+	// From before the first inspection to the end of the command, no other command
+	// of this tool may inspect, provision, import into or verify the same target.
+	release, err := holdTarget(ctx, opts, guarded)
 	if err != nil {
 		return nil, err
 	}
-	defer guard.release()
+	defer release()
 	if err = provisionTarget(ctx, opts.PostgresDSN, opts.FenceTimeout, opts.RequireProvisioned); err != nil {
 		return nil, err
 	}
@@ -244,14 +263,21 @@ func bindPasses(transfer, verify *Receipt) error {
 // and Status "committed-unverified", records what was done: the target holds the
 // transferred data and needs Verify. The two passes are bound together: they
 // must have read the same source files and produced the same source-side plane
-// counts and digests.
+// counts and digests. The run guard is taken once, before the first inspection of
+// the target, and held until the verification ends, so no other command of this
+// tool can provision, import into or verify the target in between.
 func TransferAndVerify(ctx context.Context, opts Options) (*Receipt, error) {
-	transferred, err := Transfer(ctx, opts)
+	release, err := holdTarget(ctx, opts, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	transferred, err := transfer(ctx, opts, true)
 	if err != nil {
 		return nil, err
 	}
 	phase := &TransferPhase{StartedAt: transferred.StartedAt, FinishedAt: transferred.FinishedAt, Source: transferred.Source, Planes: transferred.Planes}
-	combined, err := Verify(ctx, opts)
+	combined, err := verify(ctx, opts, true)
 	if combined == nil {
 		copied := *transferred
 		combined = &copied
