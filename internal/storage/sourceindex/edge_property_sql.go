@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -320,6 +321,9 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 		if err = d.insertRows(ctx, tx, "edge_property_epochs", []string{"incarnation", "generation", "through_revision", "relation_through", "ontology_digest", "definitions_digest", "publication_digest", "catalog", "providers"}, [][]any{{meta.Incarnation, d.revision(at), d.revision(at), d.revision(at), e.Ontology, defs, e.Publication, catalog, providers}}); err != nil {
 			return err
 		}
+		if err := d.publishScopeReady(ctx, tx, meta.Incarnation, at, build.ScopeReady); err != nil {
+			return err
+		}
 		sources = build.Sources
 		if HasRelationIndexes(e.Catalog) {
 			var states [][]any
@@ -424,4 +428,132 @@ func (d Dialect) checkPropertySources(ctx context.Context, tx SQL, s driver.Chec
 		}
 		return raw, err
 	})
+}
+
+func scopeReadyKey(key driver.ScopeReadyKey) []byte {
+	raw, _ := json.Marshal(key)
+	return raw
+}
+
+func (d Dialect) publishScopeReady(ctx context.Context, tx SQL, incarnation string, at uint64, scopes []driver.ScopeReadyProjection) error {
+	const chunk = 100
+	columns := []string{"incarnation", "generation", "scope_key", "rank", "member_id", "member_type", "default_excluded"}
+	for _, scope := range scopes {
+		key := scopeReadyKey(scope.ScopeReadyKey)
+		if err := d.insertRows(ctx, tx, "scope_ready_scopes", []string{"incarnation", "generation", "scope_key", "member_count", "max_depth"}, [][]any{{incarnation, d.revision(at), key, scope.Members, scope.Depth}}); err != nil {
+			return err
+		}
+		rows := make([][]any, 0, chunk)
+		for i, entry := range scope.Entries {
+			excluded := 0
+			if entry.DefaultExcluded {
+				excluded = 1
+			}
+			rows = append(rows, []any{incarnation, d.revision(at), key, i + 1, []byte(entry.ID), []byte(entry.Type), excluded})
+			if len(rows) == chunk {
+				if err := d.insertRows(ctx, tx, "scope_ready_order", columns, rows); err != nil {
+					return err
+				}
+				rows = rows[:0]
+			}
+		}
+		if err := d.insertRows(ctx, tx, "scope_ready_order", columns, rows); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The rank range uses the scope's primary key. SQL counts operate on the
+// same certified rows without returning the selected issue IDs or bodies.
+func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta, at uint64, q driver.ScopeReadyQuery) (driver.ScopeReadyPage, error) {
+	var out driver.ScopeReadyPage
+	if !digestOK(q.PublicationDigest) || q.After < 0 || q.Limit < 1 || q.Limit > 1000 {
+		return out, driver.ErrUnsupported
+	}
+	e, err := d.readPropertyEpoch(ctx, tx, meta, at, q.OntologyDigest)
+	if err != nil {
+		return out, err
+	}
+	if e.Generation != at || e.Publication != q.PublicationDigest || e.RelationThrough < at {
+		return out, driver.ErrUnsupported
+	}
+	b := bindings{d: d}
+	prefix := "incarnation=" + b.add(meta.Incarnation) + " AND generation=" + b.add(d.revision(at)) + " AND scope_key=" + b.add(scopeReadyKey(q.Key))
+	var members, depth int
+	err = tx.QueryRowContext(ctx, "SELECT member_count,max_depth FROM "+d.table("scope_ready_scopes")+" WHERE "+prefix, b.args...).Scan(&members, &depth)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, driver.ErrUnsupported
+	}
+	if err != nil {
+		return out, err
+	}
+	if members > q.MaxCandidates || members > q.MaxWork || depth > q.MaxDepth {
+		return out, driver.ErrDescendantFilterLimit{Limit: min(q.MaxCandidates, q.MaxWork)}
+	}
+	where := prefix
+	if len(q.Types) == 0 {
+		where += " AND default_excluded=0"
+	} else {
+		where += " AND member_type IN (" + d.scopeReadyFilter(&b, q.Types) + ")"
+	}
+	for _, refs := range [][]string{q.Resources, q.Allowed} {
+		if len(refs) != 0 {
+			where += " AND member_id IN (" + d.scopeReadyFilter(&b, refs) + ")"
+		}
+	}
+	order := d.table("scope_ready_order")
+	if q.Grouped {
+		rows, err := tx.QueryContext(ctx, "SELECT member_type,COUNT(*) FROM "+order+" WHERE "+where+" GROUP BY member_type", b.args...)
+		if err != nil {
+			return out, err
+		}
+		defer rows.Close()
+		out.Groups = map[string]int{}
+		for rows.Next() {
+			var typ string
+			var count int
+			if err := rows.Scan(&typ, &count); err != nil {
+				return driver.ScopeReadyPage{}, err
+			}
+			out.Groups[typ] = count
+		}
+		return out, rows.Err()
+	}
+	where += " AND rank>" + b.add(q.After)
+	rows, err := tx.QueryContext(ctx, "SELECT rank,member_id FROM "+order+" WHERE "+where+" ORDER BY rank LIMIT "+b.add(q.Limit+1), b.args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rank int64
+		var id string
+		if err := rows.Scan(&rank, &id); err != nil {
+			return driver.ScopeReadyPage{}, err
+		}
+		if len(out.IDs) == q.Limit {
+			out.More = true
+			break
+		}
+		out.LastRank = rank
+		out.IDs = append(out.IDs, id)
+	}
+	return out, rows.Err()
+}
+
+func (d Dialect) scopeReadyFilter(b *bindings, values []string) string {
+	if len(values) <= 32 {
+		params := make([]string, 0, len(values))
+		for _, value := range values {
+			params = append(params, b.add([]byte(value)))
+		}
+		return strings.Join(params, ",")
+	}
+	raw, _ := json.Marshal(values)
+	arg := b.add(string(raw))
+	if d == Postgres {
+		return "SELECT convert_to(value, 'UTF8') FROM jsonb_array_elements_text(CAST(" + arg + " AS jsonb))"
+	}
+	return "SELECT CAST(value AS BLOB) FROM json_each(" + arg + ")"
 }

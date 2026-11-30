@@ -223,9 +223,39 @@ func TestPrecutoverReadyRefusesTypedScopeBeforeDispatch(t *testing.T) {
 	ctx := rpc.WithPrincipal(context.Background(), model.PrincipalRef{Kind: "user", ID: "reader"})
 	for _, params := range []string{
 		`{"_meta":{"scope":{"type":"team","id":"team-a"}}}`,
+		`{"_meta":{"scope":{"type":"team","id":"team-a","relation":"member"}}}`,
 		`{"scope":{"type":"team","id":"team-a"}}`,
 	} {
 		requireCode(t, call(t, s, ctx, "bead.ready", params), "invalid_params")
+	}
+}
+
+func TestTypedScopeAdmissionFollowsMigratedRuntime(t *testing.T) {
+	r := registry(t)
+	dispatched := 0
+	if err := r.Register("bead.ready", func(_ context.Context, call rpc.Call) (any, error) {
+		dispatched++
+		if scope := call.Meta.Scope; scope == nil || scope.Type != "team" || scope.ID != "team-a" || scope.Relation != "member" || !scope.Nested {
+			t.Fatalf("invalid dispatched scope %+v", scope)
+		}
+		return nil, &model.Error{Data: model.ErrorData{Code: "busy"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	migrated := false
+	s := server(t, r, rpc.Config{DefaultProject: "default", TypedScopes: func(_ context.Context, project string) (bool, error) {
+		if project != "default" {
+			t.Fatalf("migration source resolved in %q", project)
+		}
+		return migrated, nil
+	}})
+	ctx := rpc.WithPrincipal(context.Background(), model.PrincipalRef{Kind: "user", ID: "reader"})
+	const params = `{"_meta":{"scope":{"type":"team","id":"team-a","relation":"member","nested":true}}}`
+	requireCode(t, call(t, s, ctx, "bead.ready", params), "invalid_params")
+	migrated = true
+	requireCode(t, call(t, s, ctx, "bead.ready", params), "busy")
+	if dispatched != 1 {
+		t.Fatalf("scope dispatched %d times", dispatched)
 	}
 }
 

@@ -154,7 +154,7 @@ func NewCoverageBuilder(store driver.Store, admission SourceAdmission) pipeline.
 		}
 		return scopecoverage.BuildContext(ctx, scopecoverage.Input{
 			Base: head, Source: driver.Record{Kind: "ontology", Ref: req.Source.Ref, Revision: revision, Body: req.Source.After}, Snapshot: snap,
-			Nodes: graph.Nodes, Edges: graph.Edges, Sources: graph.Sources, ProviderGenerations: sourcesByOwner.Contributors, Metadata: sourcesByOwner.Metadata,
+			Nodes: graph.Nodes, Edges: graph.Edges, Sources: graph.Sources, ReadyNodes: graph.ReadyNodes, ProviderGenerations: sourcesByOwner.Contributors, Metadata: sourcesByOwner.Metadata,
 			WorkflowNamespace: provider.Namespace.Key, ProviderDigest: provider.InventorySHA256,
 		})
 	}

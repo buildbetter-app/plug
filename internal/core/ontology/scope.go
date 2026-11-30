@@ -329,3 +329,47 @@ func (e Effective) ScopeSource(relation, kind, nodeType string) bool {
 	r, ok := e.document.ScopeRelations[relation]
 	return ok && !r.Archived && r.EdgeKind == kind && slices.Contains(r.SourceTypes, nodeType)
 }
+
+// ScopeMembershipIndex selects the declared target lookup for complete active membership.
+func ScopeMembershipIndex(relation ScopeRelation) (EdgePropertyIndex, bool) {
+	expected := map[string]any{"active": true}
+	for _, predicate := range relation.Membership.Predicates {
+		if predicate.Min > 0 {
+			expected["properties."+predicate.Property] = predicate.Equals
+		}
+	}
+	for _, index := range relation.Indexes {
+		// Membership is selected by target_ref and returns source_ref. A
+		// source-keyed index cannot provide the required target lookup plan,
+		// even when its predicate happens to be identical.
+		if len(index.Key) != 1 || index.Key[0] != "target_ref" || len(index.Include) != 1 || index.Include[0] != "source_ref" || !membershipIndexMatches(index, expected) {
+			continue
+		}
+		return index, true
+	}
+	return EdgePropertyIndex{}, false
+}
+
+func membershipIndexMatches(index EdgePropertyIndex, expected map[string]any) bool {
+	if index.Name == "" || len(index.Key) != 1 || len(index.Include) != 1 {
+		return false
+	}
+	if !((index.Key[0] == "source_ref" && index.Include[0] == "target_ref") || (index.Key[0] == "target_ref" && index.Include[0] == "source_ref")) {
+		return false
+	}
+	if len(index.Predicate) != len(expected) {
+		return false
+	}
+	for path, want := range expected {
+		got, ok := index.Predicate[path]
+		if !ok {
+			return false
+		}
+		left, _ := json.Marshal(got)
+		right, _ := json.Marshal(want)
+		if string(left) != string(right) {
+			return false
+		}
+	}
+	return true
+}

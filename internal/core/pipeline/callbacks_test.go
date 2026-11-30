@@ -94,7 +94,7 @@ func TestClaimScopeRecheckSeesMembershipMoveBeforeLockedClaim(t *testing.T) {
 	w := New(store, h.lease, WithClock(func() time.Time { return h.now }), WithIDGenerator(func() (string, error) { return "claim-scope", nil }), WithOntology(testOntology{}))
 	ctx := WithClaimScope(context.Background(), ClaimScope{
 		Locks: []driver.LockKey{driver.GraphBlockingSentinelLock},
-		Recheck: func(ctx context.Context, snapshot port.SnapshotReader) error {
+		Recheck: func(ctx context.Context, snapshot driver.Reader) error {
 			rows, err := snapshot.Get(ctx, []model.Ref{target})
 			if err != nil {
 				return err
@@ -600,4 +600,50 @@ func TestMetadataExpectationReadOnlyDependencyRestartsOnFreshSnapshot(t *testing
 			}
 		})
 	}
+}
+
+func TestScopedClaimNextReceiptRechecksCurrentMembership(t *testing.T) {
+	h := setup(t)
+	w := h.writer()
+	ctx := context.Background()
+	target := apply(t, w, model.ChangeSet{Ops: []model.Op{create("scoped")}}, meta(7003)).Results[0].Ref
+	cs := model.ChangeSet{Ops: []model.Op{patch(target, map[string]any{})}}
+	m := meta(7004)
+	m.Method = "bead.claimNext"
+	m.ClaimNextIdentity = "selected-scope"
+	m.ScopeCommitment = "scope:v1:" + strings.Repeat("a", 64)
+	active := true
+	scope := ClaimScope{
+		Commitment: m.ScopeCommitment,
+		Locks:      []driver.LockKey{driver.GraphBlockingSentinelLock},
+		Recheck: func(context.Context, driver.Reader) error {
+			if !active {
+				return failure("precondition_failed", "membership moved")
+			}
+			return nil
+		},
+	}
+	first, err := w.ApplyWithOutcome(WithClaimScope(ctx, scope), by, cs, m)
+	if err != nil || first.Replayed {
+		t.Fatalf("fresh scoped claim: %+v %v", first, err)
+	}
+	principal, err := driver.PrincipalKey(by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := h.read(t).IdempotencyByKey(ctx, principal, "", m.Method, m.IdempotencyKey)
+	if err != nil || receipt == nil || receipt.ScopeCommitment != m.ScopeCommitment || len(receipt.RequestHash) != 64 {
+		t.Fatalf("missing scope binding on stored receipt: %+v %v", receipt, err)
+	}
+	scope.ReplayOnly = true
+	replay, err := w.ApplyWithOutcome(WithClaimScope(ctx, scope), by, cs, m)
+	if err != nil || !replay.Replayed || replay.Commit.Revision != first.Commit.Revision {
+		t.Fatalf("scoped receipt replay: %+v %v", replay, err)
+	}
+	active = false
+	_, err = w.ApplyWithOutcome(WithClaimScope(ctx, scope), by, cs, m)
+	code(t, err, "precondition_failed")
+	m.ClaimNextIdentity = "another-scope"
+	_, err = w.ApplyWithOutcome(WithClaimScope(ctx, scope), by, cs, m)
+	code(t, err, "idempotency_key_reused")
 }

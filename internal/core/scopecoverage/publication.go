@@ -4,6 +4,7 @@
 package scopecoverage
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,12 +20,21 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
+// ReadyNode carries detached order and eligibility inputs from the same
+// ordinary record inventory used to build the property index.
+type ReadyNode struct {
+	ID, Type string
+	Order    ontology.ReadyTuple
+	Dynamic  bool
+}
+
 type Input struct {
 	Metadata                          *checkpointmeta.Contract
 	Base                              driver.CoreSnapshotExpectation
 	Source                            driver.Record
 	Snapshot                          ontology.Snapshot
 	Nodes                             []scopeclosure.Node
+	ReadyNodes                        []ReadyNode
 	Edges                             []scopeclosure.Edge
 	Sources                           []driver.EdgePropertySource
 	ProviderGenerations               map[string]uint64
@@ -44,6 +54,7 @@ type Certificate struct {
 	WorkflowNamespace, ProviderDigest                                 string
 	ProviderGenerations                                               map[string]uint64
 	ClosureDigests                                                    map[string]string
+	ReadyProjectionDigest                                             string `json:"readyProjectionDigest,omitempty"`
 }
 
 type Publication struct {
@@ -142,6 +153,7 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		Revision: in.Source.Revision, SourceDigest: driver.EdgePropertyBodyDigest(in.Source.Body), OntologyDigest: snapshot.Digest(), WorkflowNamespace: in.WorkflowNamespace,
 		ProviderDigest: in.ProviderDigest, ProviderGenerations: maps.Clone(in.ProviderGenerations), Metadata: in.Metadata.Clone(), ClosureDigests: map[string]string{}}
 	p := new(Publication)
+	var ready []driver.ScopeReadyProjection
 	for _, project := range projects {
 		kinds, rels := indexes(snapshot.Effective(project).Document())
 		if project == "" {
@@ -150,9 +162,12 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 			catalog.Overlays[project], catalog.RelationOverlays[project] = kinds, rels
 		}
 		binding := scopeclosure.Binding{StoreID: string(in.Base.StoreID), Incarnation: in.Base.Incarnation, Revision: in.Source.Revision, OntologyRevision: in.Source.Revision, Overlay: project, WorkflowGeneration: generation}
-		image, err := scopeclosure.BuildContext(ctx, snapshot, binding, nodes, byOverlay[project], scopeclosure.DefaultLimits())
+		image, err := scopeclosure.BuildContext(ctx, snapshot, binding, nodes, byOverlay[project], scopeclosure.PublicationLimits())
 		if err != nil {
 			return nil, err
+		}
+		if len(in.ReadyNodes) != 0 {
+			ready = append(ready, projectReadyScopes(snapshot.Effective(project), image, byOverlay[project], in.ReadyNodes)...)
 		}
 		cert.ClosureDigests[project], err = image.Digest()
 		if err != nil {
@@ -164,7 +179,7 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		}
 		p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, in.Source.Revision, "closure", project), Value: raw})
 	}
-	build := driver.EdgePropertyBuild{Base: in.Base, OntologyDigest: snapshot.Digest(), Catalog: catalog, Sources: in.Sources, ProviderGenerations: in.ProviderGenerations, Metadata: in.Metadata}
+	build := driver.EdgePropertyBuild{Base: in.Base, OntologyDigest: snapshot.Digest(), Catalog: catalog, Sources: in.Sources, ScopeReady: ready, ProviderGenerations: in.ProviderGenerations, Metadata: in.Metadata}
 	p.properties, err = build.Clone()
 	if err != nil {
 		return nil, err
@@ -176,6 +191,12 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 	cert.ProjectionDigest, err = digest(p.properties.Sources)
 	if err != nil {
 		return nil, err
+	}
+	if len(ready) != 0 {
+		cert.ReadyProjectionDigest, err = digest(ready)
+		if err != nil {
+			return nil, err
+		}
 	}
 	p.cert = cert
 	raw, err := json.Marshal(cert)
@@ -346,7 +367,7 @@ func ReadClosure(ctx context.Context, r Reader, source driver.Record, compiled o
 
 // ReadClosureBounded applies the request's scope budget while authenticating
 // the stored closure image, before its rows are materialized for traversal.
-func ReadClosureBounded(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot, overlay string, limits scopeclosure.Limits) (scopeclosure.Image, error) {
+func ReadClosureBounded(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot, overlay, relation, ancestor string, limits scopeclosure.Limits) (scopeclosure.Image, error) {
 	var image scopeclosure.Image
 	cert, err := Read(ctx, r, source, compiled)
 	if err != nil {
@@ -355,7 +376,7 @@ func ReadClosureBounded(ctx context.Context, r Reader, source driver.Record, com
 	if !ClosureCovers(r.Snapshot(), cert.Revision) {
 		return image, scopeclosure.ErrCoverage
 	}
-	return verifyImageBounded(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), limits)
+	return verifyImageBounded(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), relation, ancestor, limits)
 }
 
 // VerifyInstallation checks every persisted image against the independently
@@ -438,7 +459,7 @@ func verifyImage(ctx context.Context, r Reader, source driver.Record, cert Certi
 	return scopeclosure.ReadStored(raw, binding, cert.OntologyDigest, expected, materialize)
 }
 
-func verifyImageBounded(ctx context.Context, r Reader, source driver.Record, cert Certificate, overlay string, limits scopeclosure.Limits) (scopeclosure.Image, error) {
+func verifyImageBounded(ctx context.Context, r Reader, source driver.Record, cert Certificate, overlay, relation, ancestor string, limits scopeclosure.Limits) (scopeclosure.Image, error) {
 	var image scopeclosure.Image
 	expected := cert.ClosureDigests[overlay]
 	if !validHash(expected) {
@@ -449,5 +470,86 @@ func verifyImageBounded(ctx context.Context, r Reader, source driver.Record, cer
 		return image, err
 	}
 	binding := scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: cert.Revision, OntologyRevision: cert.Revision, Overlay: overlay, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
-	return scopeclosure.ReadStoredBounded(raw, binding, cert.OntologyDigest, expected, limits)
+	return scopeclosure.ReadStoredBounded(raw, binding, cert.OntologyDigest, expected, relation, ancestor, limits)
+}
+
+// projectReadyScopes copies the certified closure and direct index membership
+// into ordered rows. The order compares the actual compiled tuple, including
+// its typed numeric precision, per-type rules and final ID tiebreak.
+func projectReadyScopes(e ontology.Effective, image scopeclosure.Image, edges []scopeclosure.Edge, ready []ReadyNode) []driver.ScopeReadyProjection {
+	nodes := make(map[string]ReadyNode, len(ready))
+	for _, n := range ready {
+		nodes[n.ID] = n
+	}
+	type scope struct {
+		relation, target, index string
+		nested                  bool
+	}
+	type member struct {
+		id    string
+		depth int
+	}
+	memberships := map[scope][]member{}
+	indexes := map[string]ontology.EdgePropertyIndex{}
+	for _, row := range image.Rows {
+		k := scope{relation: row.Relation, target: row.Ancestor, nested: true}
+		memberships[k] = append(memberships[k], member{row.Member, row.Depth})
+	}
+	for _, edge := range edges {
+		if edge.Archived {
+			continue
+		}
+		index, checked := indexes[edge.Relation]
+		if !checked {
+			relation, _ := e.ScopeRelation(edge.Relation)
+			index, _ = ontology.ScopeMembershipIndex(relation)
+			indexes[edge.Relation] = index
+		}
+		if index.Name == "" {
+			continue
+		}
+		matches := true
+		for path, value := range index.Predicate {
+			if property, ok := strings.CutPrefix(path, "properties."); ok {
+				predicate := ontology.ScopePredicate{Property: property, Equals: value}
+				matches = matches && predicate.Matches(edge.Properties)
+			}
+		}
+		if matches {
+			k := scope{relation: edge.Relation, target: edge.Target, index: index.Name}
+			memberships[k] = append(memberships[k], member{edge.Source, 1})
+		}
+	}
+	var result []driver.ScopeReadyProjection
+	for k, members := range memberships {
+		p := driver.ScopeReadyProjection{
+			ScopeReadyKey: driver.ScopeReadyKey{Overlay: image.Binding.Overlay, Relation: k.relation, Target: k.target, Index: k.index, Nested: k.nested},
+			Members:       len(members),
+		}
+		var candidates []ReadyNode
+		dynamic := false
+		for _, m := range members {
+			p.Depth = max(p.Depth, m.depth)
+			if n, ok := nodes[m.id]; ok {
+				dynamic = dynamic || n.Dynamic
+				if n.Order != nil {
+					candidates = append(candidates, n)
+				}
+			}
+		}
+		if dynamic {
+			continue
+		}
+		slices.SortFunc(candidates, func(a, b ReadyNode) int {
+			return cmp.Or(a.Order.Compare(b.Order), cmp.Compare(a.ID, b.ID))
+		})
+		for _, n := range candidates {
+			p.Entries = append(p.Entries, driver.ScopeReadyEntry{ID: n.ID, Type: n.Type, DefaultExcluded: ontology.DefaultReadyTypeExcluded(n.Type)})
+		}
+		result = append(result, p)
+	}
+	slices.SortFunc(result, func(a, b driver.ScopeReadyProjection) int {
+		return cmp.Or(cmp.Compare(a.Relation, b.Relation), cmp.Compare(a.Target, b.Target), cmp.Compare(a.Index, b.Index))
+	})
+	return result
 }

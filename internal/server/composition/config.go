@@ -986,6 +986,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Incarnation: meta.Incarnation, DefaultProject: config.Project,
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,
+		TypedScopes:        r.Service.TypedScopesEnabled,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {
 			current, err := r.Store.Meta(ctx)
 			return current.Incarnation, err

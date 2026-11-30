@@ -422,6 +422,8 @@ type ChangesetHeader struct {
 	Method      string
 	AgentLabel  string
 	RequestHash string
+	// ScopeCommitment retains the selected image for scoped claimNext replay.
+	ScopeCommitment string
 	// Response is stored with the write for exact idempotent replay. The
 	// driver fills its top-level revision from the committed changeset, or
 	// the existing head for CommitNoop; per-result revisions are preserved.
@@ -554,6 +556,7 @@ type DumpOptions struct {
 // False means Commit is final and immutable, including all post warnings.
 type IdempotencyRecord struct {
 	AttemptID       string `json:"-"`
+	ScopeCommitment string `json:"-"`
 	RequestHash     string
 	Commit          model.Commit
 	Changeset       model.Changeset

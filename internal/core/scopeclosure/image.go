@@ -3,6 +3,7 @@
 package scopeclosure
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -133,33 +134,57 @@ func ReadStored(raw []byte, binding Binding, ontologyDigest, trustedDigest strin
 	return image, nil
 }
 
-// ReadStoredBounded authenticates a closure image while enforcing the caller's
-// row, work, and depth budget before materializing the complete row slice.
-// The authenticated bytes remain the source of truth, and the ordinary
-// ReadStored path performs the final digest and image binding checks.
-func ReadStoredBounded(raw []byte, binding Binding, ontologyDigest, trustedDigest string, limits Limits) (Image, error) {
+// ReadStoredBounded authenticates the image and decodes only the selected
+// ancestor's members. The work budget also counts rows passed while seeking
+// the group, which is sorted by relation, ancestor and member.
+func ReadStoredBounded(raw []byte, binding Binding, ontologyDigest, trustedDigest, relation, ancestor string, limits Limits) (Image, error) {
 	if limits.MaxRows < 1 || limits.MaxWork < 1 || limits.MaxDepth < 1 {
 		return Image{}, ErrBudget
 	}
-	var envelope struct {
-		Rows []json.RawMessage `json:"rows"`
+	image, err := ReadStored(raw, binding, ontologyDigest, trustedDigest, false)
+	if err != nil {
+		return Image{}, err
 	}
-	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return Image{}, fmt.Errorf("%w: %v", ErrCoverage, err)
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return Image{}, ErrCoverage
 	}
-	if len(envelope.Rows) > limits.MaxRows || len(envelope.Rows) > limits.MaxWork {
-		return Image{}, ErrBudget
-	}
-	for _, encoded := range envelope.Rows {
-		var row Row
-		if err := json.Unmarshal(encoded, &row); err != nil {
-			return Image{}, fmt.Errorf("%w: %v", ErrCoverage, err)
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return Image{}, ErrCoverage
 		}
-		if row.Depth < 0 || row.Depth > limits.MaxDepth {
-			return Image{}, ErrBudget
+		if key != "rows" {
+			var skip json.RawMessage
+			if err := d.Decode(&skip); err != nil {
+				return Image{}, ErrCoverage
+			}
+			continue
 		}
+		if token, err := d.Token(); err != nil || token != json.Delim('[') {
+			return Image{}, ErrCoverage
+		}
+		for work := 0; d.More(); work++ {
+			if work == limits.MaxWork {
+				return Image{}, ErrBudget
+			}
+			var row Row
+			if err := d.Decode(&row); err != nil {
+				return Image{}, ErrCoverage
+			}
+			if row.Relation > relation || row.Relation == relation && row.Ancestor > ancestor {
+				break
+			}
+			if row.Relation == relation && row.Ancestor == ancestor {
+				if len(image.Rows) == limits.MaxRows || row.Depth > limits.MaxDepth {
+					return Image{}, ErrBudget
+				}
+				image.Rows = append(image.Rows, row)
+			}
+		}
+		return image, nil
 	}
-	return ReadStored(raw, binding, ontologyDigest, trustedDigest, true)
+	return Image{}, ErrCoverage
 }
 
 // Verify requires the expected commitment from the trusted transaction or its
@@ -205,4 +230,10 @@ func (b *budget) emit() error {
 	}
 	b.rows++
 	return nil
+}
+
+// PublicationLimits bound a complete ledger image across every target and
+// overlay. An individual scope query applies its own smaller budget.
+func PublicationLimits() Limits {
+	return Limits{MaxDepth: 64, MaxRows: 500000, MaxWork: 5000000}
 }

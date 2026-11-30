@@ -1071,7 +1071,7 @@ func (s *Store) readReplay(ctx context.Context, q queryer, scope string) (*store
 	if err = json.Unmarshal(data, &response); err != nil {
 		return nil, err
 	}
-	value.Commit, value.AttemptID = response.Commit, response.AttemptID
+	value.Commit, value.AttemptID, value.ScopeCommitment = response.Commit, response.AttemptID, response.ScopeCommitment
 	if len(entry) > 0 {
 		if err = json.Unmarshal(entry, &value.Changeset); err != nil {
 			return nil, err
@@ -1109,7 +1109,7 @@ func (r *reader) VisitRetainedAllocationReceipts(ctx context.Context, after mode
 		if err != nil || revKey(n) != revision {
 			return fmt.Errorf("invalid stored receipt revision")
 		}
-		entry := driver.IdempotencyRecord{Commit: body.Commit, RequestHash: requestHash, AttemptID: body.AttemptID}
+		entry := driver.IdempotencyRecord{Commit: body.Commit, RequestHash: requestHash, AttemptID: body.AttemptID, ScopeCommitment: body.ScopeCommitment}
 		if len(changeset) > 0 {
 			if err := json.Unmarshal(changeset, &entry.Changeset); err != nil {
 				return err

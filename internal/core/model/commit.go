@@ -86,8 +86,8 @@ type WriteMeta struct {
 	// a reused key cannot silently change view or filter parameters.
 	ClaimNextIdentity string
 	// ScopeCommitment binds a scoped claim to the membership image selected by
-	// its queue read. It participates in the request identity without becoming
-	// a response member.
+	// its queue read. ClaimNext receipts bind the stable selector separately
+	// so a replay can recheck membership on the current snapshot.
 	ScopeCommitment string
 	// CompactionAfterID is admin.compact's exclusive selection cursor. It
 	// participates in the request hash only, so a reused key cannot silently

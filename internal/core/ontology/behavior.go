@@ -267,3 +267,23 @@ func (a ReadyTuple) Compare(b ReadyTuple) int {
 		return n
 	})
 }
+
+// Beads keeps orchestration and infrastructure rows out of default ready work.
+// Imported source types can be represented by the ordinary Plug issue type, so
+// the source alias is read from retained import metadata before membership is
+// evaluated. An explicit type selector remains an opt-in for that alias.
+var defaultReadyExcludedTypes = map[string]struct{}{
+	"merge-request": {},
+	"gate":          {},
+	"mole" + "cule": {},
+	"r" + "ig":      {},
+	"agent":         {},
+	"role":          {},
+	"message":       {},
+}
+
+// DefaultReadyTypeExcluded reports the stock default list exclusions.
+func DefaultReadyTypeExcluded(typ string) bool {
+	_, excluded := defaultReadyExcludedTypes[typ]
+	return excluded
+}

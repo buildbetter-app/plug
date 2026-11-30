@@ -6,10 +6,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -131,4 +133,94 @@ func readyMembershipV2(items []service.Bead) (string, error) {
 		writeReadyFrame(membership, image)
 	}
 	return "v2:" + hex.EncodeToString(membership.Sum(nil)), nil
+}
+
+// indexedScopedReady applies the fixed, project-wide read policy before the
+// SQL page or aggregate. Finite reference caveats become SQL predicates.
+// Other policies use the per-resource guard. No authorization decision survives a call.
+func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.PrincipalRef, req service.ReadyRequest, grouped bool) (service.BeadPage, map[string]int, error) {
+	indexed, ok := s.delegate.(interface {
+		SelectIndexedScopeReady(context.Context, model.PrincipalRef, service.ReadyRequest, bool, service.ScopeReadyAuthority) (service.BeadPage, map[string]int, error)
+	})
+	if s.checker == nil {
+		return service.BeadPage{}, nil, hierarchyUnavailable()
+	}
+	chain := s.checker.chain
+	if !ok || len(chain.Rules) != 1 || len(chain.Links) != 0 || by.Sponsor != nil {
+		return service.BeadPage{}, nil, driver.ErrUnsupported
+	}
+	if _, ok := chain.Rules[0].(*authzfixed.RuleSet); !ok {
+		return service.BeadPage{}, nil, driver.ErrUnsupported
+	}
+	var refs []string
+	if len(by.Caveats) != 0 {
+		// The finite refs caveat is the only supported per-resource
+		// restriction here. Intersect it in SQL before ordering or grouping.
+		if len(by.Caveats) != 1 || by.Caveats["refs"] == nil {
+			return service.BeadPage{}, nil, driver.ErrUnsupported
+		}
+		raw, err := json.Marshal(by.Caveats["refs"])
+		var allowed []model.Ref
+		if err != nil || json.Unmarshal(raw, &allowed) != nil || allowed == nil {
+			return service.BeadPage{}, nil, driver.ErrUnsupported
+		}
+		refs = make([]string, 0, len(allowed))
+		for _, ref := range allowed {
+			if authz.CanonicalRef(ref) != nil {
+				return service.BeadPage{}, nil, driver.ErrUnsupported
+			}
+			refs = append(refs, ref.ID)
+		}
+	}
+	caller, err := s.checker.callerFor(ctx, by)
+	if err != nil {
+		return service.BeadPage{}, nil, authzError(err)
+	}
+	template, err := chain.Compile(authz.ListRequest{Caller: caller, Action: authz.Read, ResourceKind: authz.Bead, Method: "bead.ready"})
+	if err != nil {
+		return service.BeadPage{}, nil, authzError(err)
+	}
+	var binding string
+	var revision model.Revision
+	page, groups, err := indexed.SelectIndexedScopeReady(ctx, by, req, grouped, func(ctx context.Context, r driver.Reader) (bool, []string, error) {
+		authority, err := s.checker.load(ctx, r, caller)
+		if err != nil {
+			return false, nil, hierarchyUnavailable()
+		}
+		revision = authority.authorizationRevision
+		if pos := req.Position; pos != nil && (!pos.AuthorizationBound || pos.AuthorizationRevision != revision) {
+			return false, nil, &model.Error{Data: model.ErrorData{Code: "cursor_invalid", Hint: "authorization facts changed since cursor issuance"}}
+		}
+		facts, err := readySnapshotFacts(ctx, authority)
+		if err != nil {
+			return false, nil, err
+		}
+		// All projected IDs are ordinary canonical IDs. Evaluating at one
+		// reference in the caveat proves the uniform stock rule. The SQL
+		// predicate then restricts the result to those allowed IDs.
+		probe := "scope-ready"
+		for _, id := range refs {
+			if !strings.Contains(id, "/") {
+				probe = id
+				break
+			}
+		}
+		permit, err := template.Match(ctx, facts, authz.Resource{Kind: authz.Bead, Ref: model.RefByID(probe, "0")})
+		if err != nil {
+			return false, nil, authzError(err)
+		}
+		binding, err = s.checker.readAuthorityBinding(ctx, caller, authority, r)
+		return permit, refs, err
+	})
+	if err != nil {
+		return service.BeadPage{}, nil, err
+	}
+	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
+		return service.BeadPage{}, nil, err
+	}
+	if page.Next != nil {
+		page.Next.AuthorizationRevision = revision
+		page.Next.AuthorizationBound = true
+	}
+	return page, groups, nil
 }

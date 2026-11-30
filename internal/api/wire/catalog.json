@@ -389,6 +389,13 @@
           "description": "With countOnly=true, return the complete blocker-aware ready count under current read authority as {items:[],asOf,count}, including zero and without nextCursor. A supplied cursor refuses invalid_params. Valid limit is still validated but cannot truncate the total. Absent/false preserves existing ready paging."
         },
         {
+          "name": "groupByType",
+          "schema": {
+            "type": "boolean"
+          },
+          "description": "Return complete counts by type. Requires countOnly and a migrated typed scope."
+        },
+        {
           "name": "viewId",
           "schema": {
             "type": "string"
@@ -451,6 +458,13 @@
                 "count": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "groups": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
                 }
               },
               "additionalProperties": false
@@ -7163,12 +7177,27 @@
       "ScopeSelector": {
         "type": "object",
         "properties": {
-          "type": { "type": "string", "minLength": 1 },
-          "id": { "type": "string", "minLength": 1 },
-          "relation": { "type": "string", "minLength": 1 },
-          "nested": { "type": "boolean" }
+          "type": {
+            "type": "string",
+            "minLength": 1
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "relation": {
+            "type": "string",
+            "minLength": 1
+          },
+          "nested": {
+            "type": "boolean"
+          }
         },
-        "required": ["type", "id", "relation"],
+        "required": [
+          "type",
+          "id",
+          "relation"
+        ],
         "additionalProperties": false
       },
       "Ref": {
@@ -14497,7 +14526,7 @@
     "methodCount": 87,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
     "nameSha256": "50abe444c30fbc487fbcb43271eceebfc686c4c2b8b563d45d0b7e859f52d6e6",
-    "descriptorSha256": "d1d264729fdb412dfb901f68bb337b84ae751e8e025c8f6526d41b8e177cd44c",
+    "descriptorSha256": "adee77dced66840b02b42052c4e78a2cebfae98d52b1655300437717d695096c",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -15941,6 +15970,13 @@
             "description": "With countOnly=true, return the complete blocker-aware ready count under current read authority as {items:[],asOf,count}, including zero and without nextCursor. A supplied cursor refuses invalid_params. Valid limit is still validated but cannot truncate the total. Absent/false preserves existing ready paging."
           },
           {
+            "name": "groupByType",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Return complete counts by type. Requires countOnly and a migrated typed scope."
+          },
+          {
             "name": "viewId",
             "schema": {
               "type": "string"
@@ -16000,6 +16036,13 @@
                 "count": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "groups": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
                 }
               },
               "additionalProperties": false

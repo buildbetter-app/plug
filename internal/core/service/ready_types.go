@@ -4,22 +4,9 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 )
-
-// Beads keeps orchestration and infrastructure rows out of default ready work.
-// Imported source types can be represented by the ordinary Plug issue type, so
-// the source alias is read from retained import metadata before membership is
-// evaluated. An explicit type selector remains an opt-in for that alias.
-var defaultReadyExcludedTypes = map[string]struct{}{
-	"merge-request": {},
-	"gate":          {},
-	"mole" + "cule": {},
-	"r" + "ig":      {},
-	"agent":         {},
-	"role":          {},
-	"message":       {},
-}
 
 func readySourceType(doc pipeline.Document) string {
 	for _, key := range []string{"_plug_native_type", "beads.source.source_type"} {
@@ -45,7 +32,7 @@ func readyFilterForRow(row storedBead, filter *Filter, applyDefaultExclusions bo
 	sourceType := readySourceType(row.doc)
 	if filter == nil || len(filter.Types) == 0 {
 		if applyDefaultExclusions {
-			if _, excluded := defaultReadyExcludedTypes[sourceType]; excluded {
+			if ontology.DefaultReadyTypeExcluded(sourceType) {
 				return nil, false
 			}
 		}

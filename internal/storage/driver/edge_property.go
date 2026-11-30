@@ -102,6 +102,48 @@ type EdgePropertyBuild struct {
 	Sources             []EdgePropertySource
 	ProviderGenerations map[string]uint64
 	Metadata            *checkpointmeta.Contract `json:"metadata,omitempty"`
+	ScopeReady          []ScopeReadyProjection
+}
+
+// ScopeReadyProjection is an exact-publication order for a scope whose
+// ordinary readiness depends only on compiled row-local facts.
+type ScopeReadyProjection struct {
+	ScopeReadyKey
+	Members, Depth int
+	Entries        []ScopeReadyEntry
+}
+
+type ScopeReadyKey struct {
+	Overlay, Relation, Target, Index string
+	Nested                           bool
+}
+
+type ScopeReadyEntry struct {
+	ID, Type        string
+	DefaultExcluded bool
+}
+
+type ScopeReadyQuery struct {
+	Key                               ScopeReadyKey
+	OntologyDigest, PublicationDigest string
+	MaxCandidates, MaxWork, MaxDepth  int
+	Types, Resources, Allowed         []string
+	After                             int64
+	Limit                             int
+	Grouped                           bool
+}
+
+type ScopeReadyPage struct {
+	IDs      []string
+	LastRank int64
+	More     bool
+	Groups   map[string]int
+}
+
+// ScopeReadyReader returns only a single indexed page or complete grouped
+// counts. It refuses when the exact certified publication is unavailable.
+type ScopeReadyReader interface {
+	SelectScopeReady(context.Context, ScopeReadyQuery) (ScopeReadyPage, error)
 }
 
 type EdgePropertyCertificate struct {
@@ -176,6 +218,10 @@ func (b EdgePropertyBuild) Clone() (EdgePropertyBuild, error) {
 	b.Catalog = catalog
 	b.ProviderGenerations = maps.Clone(b.ProviderGenerations)
 	b.Metadata = b.Metadata.Clone()
+	b.ScopeReady = slices.Clone(b.ScopeReady)
+	for i := range b.ScopeReady {
+		b.ScopeReady[i].Entries = slices.Clone(b.ScopeReady[i].Entries)
+	}
 	b.Sources = slices.Clone(b.Sources)
 	for i, s := range b.Sources {
 		if s.Endpoint != nil {

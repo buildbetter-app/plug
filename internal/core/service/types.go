@@ -119,6 +119,9 @@ type PagePosition struct {
 	// ScopeCommitment binds a continuation to the certified typed membership
 	// image used to select the page. It is empty for legacy project reads.
 	ScopeCommitment string
+	// ScopeOrderToken is the exclusive rank of a certified ordered scope row.
+	// It prevents an offset from being applied to a rebuilt or reordered scope.
+	ScopeOrderToken string
 	// Workflow marks the second phase of bead.ready pagination. Core beads are
 	// emitted first; the signed transport cursor then continues through the
 	// stable plugin-owned workflow ordering without resetting the core offset.
@@ -276,14 +279,18 @@ type ReadyRequest struct {
 	// selector preserves the pre-migration project-string behavior.
 	Scope       *ScopeSelector
 	ScopeBudget ScopeBudget
+	// ScopeCommitment is the last queue image supplied to a transactional
+	// terminal probe. A changed image restarts the live selection.
+	ScopeCommitment string
 	// Agent carries the transport's anonymous-agent label to plugin-owned
 	// standard ready listings and cursor continuations.
-	Agent    string
-	ViewID   string
-	Filter   *Filter
-	Limit    int
-	Cursor   string
-	Position *PagePosition
+	Agent       string
+	ViewID      string
+	Filter      *Filter
+	Limit       int
+	Cursor      string
+	Position    *PagePosition
+	GroupByType bool
 	// ClaimNextSeed is an internal queue-ordering seed. It is never accepted
 	// from the wire; claimNext derives it from the selector and request key so
 	// equal-priority candidates can spread without changing bead.ready order.
@@ -333,6 +340,7 @@ type ClaimRequest struct {
 	Scope           *ScopeSelector
 	ScopeBudget     ScopeBudget
 	ScopeCommitment string
+	replayOnly      bool
 }
 
 // HeartbeatRequest identifies the claimed bead whose replica-local lease is

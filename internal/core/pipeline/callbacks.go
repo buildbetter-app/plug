@@ -129,8 +129,10 @@ type ClaimScope struct {
 	// carried alongside the lock/recheck callback so the transaction cannot
 	// silently downgrade a scoped request to an unbound claim.
 	Commitment string
+	// ReplayOnly refuses to start a write if the receipt disappeared.
+	ReplayOnly bool
 	Locks      []driver.LockKey
-	Recheck    func(context.Context, port.SnapshotReader) error
+	Recheck    func(context.Context, driver.Reader) error
 }
 
 func WithClaimScope(ctx context.Context, scope ClaimScope) context.Context {

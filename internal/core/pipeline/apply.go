@@ -200,6 +200,9 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 			return port.WriteOutcome{Commit: commit, Replayed: found && replayErr == nil}, replayErr
 		}
 		w.observePhaseSince(preCtx, PhaseReplay, phaseStarted, nil)
+		if scope, ok := claimScopeFromContext(ctx); ok && scope.ReplayOnly {
+			return port.WriteOutcome{}, failure("precondition_failed", "scoped claimNext receipt is no longer available")
+		}
 
 		// Preparation may resolve aliases in an operation union arm. Give each
 		// retry its own detached request image so a prior attempt cannot rewrite
@@ -275,6 +278,11 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 			w.observePhaseSince(preCtx, PhaseAudit, phaseStarted, err)
 		}
 		if err == nil && meta.DryRun {
+			if scope, ok := claimScopeFromContext(ctx); ok && scope.Recheck != nil {
+				if err := scope.Recheck(preCtx, reader); err != nil {
+					return port.WriteOutcome{}, err
+				}
+			}
 			if err := p.previewIdentityClaims(preCtx); err != nil {
 				return port.WriteOutcome{}, err
 			}
@@ -363,11 +371,23 @@ func (w *Writer) reader(ctx context.Context) (driver.Reader, error) {
 	return reader, nil
 }
 
+func selectedClaimNextScope(meta model.WriteMeta) string {
+	if meta.Method == "bead.claimNext" {
+		return meta.ScopeCommitment
+	}
+	return ""
+}
+
 func requestHash(cs model.ChangeSet, meta model.WriteMeta) (string, error) {
 	var (
 		data []byte
 		err  error
 	)
+	if meta.Method == "bead.claimNext" {
+		// The selector identity already binds scope and budget. A live
+		// membership image can change between the claim and its replay.
+		meta.ScopeCommitment = ""
+	}
 	if meta.GateAction == "" {
 		// Keep the pre-gate request identity byte-for-byte compatible so a
 		// rolling restart can still replay receipts created by an older host.
@@ -481,6 +501,14 @@ func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry 
 	}
 	if err := w.checkCreationReplay(ctx, reader, entry, cs, meta); err != nil {
 		return model.Commit{}, err
+	}
+	if scope, ok := claimScopeFromContext(ctx); ok && scope.Recheck != nil {
+		if meta.Method == "bead.claimNext" && (entry.ScopeCommitment == "" || scope.ReplayOnly && entry.ScopeCommitment != scope.Commitment) {
+			return model.Commit{}, failure("internal_error", "scoped claim receipt lacks its selected membership commitment")
+		}
+		if err := scope.Recheck(ctx, reader); err != nil {
+			return model.Commit{}, err
+		}
 	}
 	return clone(entry.Commit)
 }
@@ -658,6 +686,9 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	}
 	allocatorKeys = append(allocatorKeys, driver.ProviderIdentityLocks(move.ProviderIDs)...)
 	if claimScope, ok := claimScopeFromContext(ctx); ok {
+		if meta.Method == "bead.claimNext" && (claimScope.Commitment == "" || claimScope.Commitment != meta.ScopeCommitment) {
+			return model.Commit{}, failure("internal_error", "scoped claim lacks its selected membership commitment")
+		}
 		allocatorKeys = append(allocatorKeys, claimScope.Locks...)
 	}
 	locks, err := p.snapshot.locks(writes, sentinels, allocatorKeys...)
@@ -684,8 +715,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		// Recheck through the locked transaction reader. The preparation
 		// snapshot predates lock acquisition and can otherwise miss a
 		// membership edge committed between candidate selection and claim.
-		locked := &snapshotReader{creationRevision: p.snapshot.creationRevision, reader: tx, reads: p.snapshot.reads}
-		if err := claimScope.Recheck(ctx, locked); err != nil {
+		if err := claimScope.Recheck(ctx, tx); err != nil {
 			return model.Commit{}, err
 		}
 	}
@@ -933,7 +963,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, err
 		}
 	}
-	entry, err := tx.Commit(ctx, driver.ChangesetHeader{AttemptID: attemptID, Incarnation: p.snapshot.Snapshot().Incarnation, Kind: kind, Time: w.cfg.now().UTC(), Principal: by, Chain: chain, IdempotencyKey: meta.IdempotencyKey, Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: hash, Response: commit, ResponsePending: len(p.changed) != 0 && len(w.cfg.posts) > 0, ProviderAllocation: providerAllocation, Allocations: p.allocations, Mutators: p.mutators, Changes: changes, Events: events, LockKeys: keys})
+	entry, err := tx.Commit(ctx, driver.ChangesetHeader{AttemptID: attemptID, Incarnation: p.snapshot.Snapshot().Incarnation, Kind: kind, Time: w.cfg.now().UTC(), Principal: by, Chain: chain, IdempotencyKey: meta.IdempotencyKey, Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: hash, ScopeCommitment: selectedClaimNextScope(meta), Response: commit, ResponsePending: len(p.changed) != 0 && len(w.cfg.posts) > 0, ProviderAllocation: providerAllocation, Allocations: p.allocations, Mutators: p.mutators, Changes: changes, Events: events, LockKeys: keys})
 	if err != nil {
 		if unknown, ok := driver.Indeterminate(err); ok {
 			return model.Commit{}, unknown

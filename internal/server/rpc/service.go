@@ -74,6 +74,7 @@ type ReadyCounter interface {
 type serviceParams struct {
 	Name         string                         `json:"name"`
 	Slug         json.RawMessage                `json:"slug"`
+	GroupByType  bool                           `json:"groupByType"`
 	CountOnly    bool                           `json:"countOnly"`
 	TargetKind   model.LinkTargetKind           `json:"targetKind"`
 	ID           json.RawMessage                `json:"id"`
@@ -317,6 +318,9 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		}
 		return dispatchBlocked(ctx, blocked, c, p, int(limit))
 	case "bead.ready":
+		if p.GroupByType && (!p.CountOnly || c.Meta.Scope == nil) {
+			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "groupByType requires countOnly and a typed scope"}}
+		}
 		if p.CountOnly {
 			var supplied map[string]json.RawMessage
 			if err := json.Unmarshal(c.Params, &supplied); err != nil {
@@ -329,11 +333,15 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 			if !ok {
 				return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ready count is unavailable"}}
 			}
-			result, err := counter.ReadyCount(ctx, c.Principal, service.ReadyRequest{Project: c.Meta.Project, Scope: typedScope(c.Meta.Scope), Agent: c.Meta.Agent, ViewID: p.ViewID, Filter: p.Filter.domain(), Limit: int(limit)})
+			result, err := counter.ReadyCount(ctx, c.Principal, service.ReadyRequest{GroupByType: p.GroupByType, Project: c.Meta.Project, Scope: typedScope(c.Meta.Scope), Agent: c.Meta.Agent, ViewID: p.ViewID, Filter: p.Filter.domain(), Limit: int(limit)})
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"items": []any{}, "asOf": asOf{result.AsOf.Revision, result.AsOf.Incarnation}, "count": result.Count}, nil
+			out := map[string]any{"items": []any{}, "asOf": asOf{result.AsOf.Revision, result.AsOf.Incarnation}, "count": result.Count}
+			if p.GroupByType {
+				out["groups"] = result.Groups
+			}
+			return out, nil
 		}
 		position, err := c.paging.decode(c, p)
 		if err != nil {

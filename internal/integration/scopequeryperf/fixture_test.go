@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,7 +42,7 @@ const (
 	index               = "members-by-target"
 )
 
-var actor = model.PrincipalRef{Kind: "user", ID: "scope-query-benchmark"}
+var actor = model.PrincipalRef{Kind: "user", ID: "user:scope-query-benchmark"}
 
 func ref(s string) model.Ref { return model.RefByID(s, model.Natural64(0)) }
 func asJSON(t *testing.T, value any) []byte {
@@ -62,15 +63,14 @@ type fixture struct {
 	store      driver.Store
 	lease      driver.ActiveLease
 	service    *service.Service
-	guarded    *authzrpc.GuardedService
 	public     *authzrpc.Composition
-	keys       *authnapikey.Provider
-	rpcCursors map[string]string
+	tokens     map[string]string
 	build      pipeline.ProtectedCoverageBuilder
 	source     driver.Record
 	snap       ontology.Snapshot
 	grantIDs   map[string][]string
 	groups     map[string]string
+	cohortSize int
 }
 
 func storeMeta(t *testing.T, s driver.Store) driver.Meta {
@@ -81,7 +81,7 @@ func storeMeta(t *testing.T, s driver.Store) driver.Meta {
 	}
 	return m
 }
-func openFixture(t *testing.T, engine string) *fixture {
+func openFixture(t *testing.T, engine string, size int) *fixture {
 	t.Helper()
 	ctx := t.Context()
 	var store driver.Store
@@ -136,7 +136,7 @@ func openFixture(t *testing.T, engine string) *fixture {
 			t.Error(err)
 		}
 	})
-	f := &fixture{store: store, lease: lease, grantIDs: map[string][]string{}, groups: map[string]string{}}
+	f := &fixture{store: store, lease: lease, grantIDs: map[string][]string{}, groups: map[string]string{}, cohortSize: size}
 	doc := ontology.DeclaredDefaultDocument()
 	doc.Types["defect"] = doc.Types["issue"]
 	collection := doc.Types["issue"]
@@ -147,8 +147,8 @@ func openFixture(t *testing.T, engine string) *fixture {
 	doc.EdgeKinds = map[string]ontology.EdgeKind{kind: {Properties: map[string]ontology.Field{"enrolled": {Type: "boolean", Required: true}}}}
 	doc.ScopeRelations = map[string]ontology.ScopeRelation{relation: {
 		Directed: true, EdgeKind: kind, SourceTypes: []string{"issue", "defect", "collection"}, TargetScopeTypes: []string{"collection"},
-		Indexes:    []ontology.EdgePropertyIndex{{Name: index, Key: []string{"target_ref"}, Include: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.enrolled": true}}},
-		Membership: ontology.ScopeMembership{AllowNestedScopes: true, Predicates: []ontology.ScopePredicate{{Property: "enrolled", Equals: true, Min: 1}}, Overlay: ontology.ScopeOverlay{Mode: ontology.ScopeOverlaySelected}},
+		Indexes:    []ontology.EdgePropertyIndex{{Name: index, Key: []string{"target_ref"}, Include: []string{"source_ref"}, Predicate: map[string]any{"active": true}}},
+		Membership: ontology.ScopeMembership{AllowNestedScopes: true, Overlay: ontology.ScopeOverlay{Mode: ontology.ScopeOverlaySelected}},
 	}}
 	marker := model.Natural64(1)
 	source := ontology.Source{Base: doc, MigrationRevision: &marker}
@@ -164,8 +164,6 @@ func openFixture(t *testing.T, engine string) *fixture {
 	f.source = f.current(t, f.source.Ref)
 	f.publish(t, nil, lockedCheck{})
 	f.public = f.newGuarded(t)
-	f.guarded = f.public.Service
-	f.rpcCursors = map[string]string{}
 	return f
 }
 
@@ -176,19 +174,27 @@ func (f *fixture) newGuarded(t *testing.T) *authzrpc.Composition {
 	projectRef := ref("scope-query-project")
 	facts := authzfixed.Facts{Namespace: ns, Projects: []authzfixed.Project{{Ref: projectRef, Name: project, InstallationID: ns.InstallationID, Active: true}}, Grants: []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: actor.ID}, Scope: authz.Scope{Kind: authz.ProjectScope, Ref: projectRef}, Role: "involved"}}}
 	provider := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
-	f.keys = provider
-	composition, err := authzrpc.New(t.Context(), authzrpc.Config{Store: f.store, Lease: f.lease, Provider: provider, Facts: authzrpc.StaticFacts{Facts: facts}, Namespace: ns, DefaultProject: project, Ontology: service.NewOntology(f.snap.Effective), HistoricalOntology: service.StaticOntologySource(f.source.Ref), HTTP: httpjson.Config{MaxBodyBytes: 16 << 20}})
+	f.tokens = make(map[string]string, 2)
+	for _, visibility := range []string{"dense", "sparse"} {
+		by := actor
+		if visibility == "sparse" {
+			refs := make([]model.Ref, 0, len(f.grantIDs[visibility]))
+			for _, id := range f.grantIDs[visibility] {
+				refs = append(refs, ref(id))
+			}
+			by.Caveats = map[string]any{"refs": refs}
+		}
+		issued, err := provider.Issue(by, time.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.tokens[visibility] = issued.Token
+	}
+	composition, err := authzrpc.New(t.Context(), authzrpc.Config{Store: f.store, Lease: f.lease, Provider: provider, Facts: authzrpc.StaticFacts{Facts: facts}, Namespace: ns, DefaultProject: project, Ontology: service.NewOntology(f.snap.Effective), HistoricalOntology: service.StaticOntologySource(f.source.Ref)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return composition
-}
-
-func (f *fixture) ready(ctx context.Context, by model.PrincipalRef, req service.ReadyRequest) (service.BeadPage, error) {
-	if f.guarded != nil {
-		return f.guarded.Ready(ctx, by, req)
-	}
-	return f.service.Ready(ctx, by, req)
 }
 
 type publicReadyResult struct {
@@ -200,42 +206,40 @@ type publicReadyResult struct {
 		Revision    model.Revision `json:"revision"`
 		Incarnation string         `json:"incarnation"`
 	} `json:"asOf"`
-	NextCursor string `json:"nextCursor"`
+	NextCursor string         `json:"nextCursor"`
+	Groups     map[string]int `json:"groups"`
+	Count      int            `json:"count"`
 }
 
-func (f *fixture) publicReadyPage(t *testing.T, cohort string, nested bool, visibility string, limit int, position *service.PagePosition) (service.BeadPage, int, int) {
+type readWork struct{ payloads atomic.Int64 }
+
+func (w *readWork) ObserveReadWork(kind driver.ReadWorkKind, amount int64) {
+	if kind == driver.ReadPayloadRecords {
+		w.payloads.Add(amount)
+	}
+}
+
+func (f *fixture) publicReady(t *testing.T, cohort string, nested bool, visibility string, limit int, cursor string, grouped bool) (publicReadyResult, int, model.ErrorCode) {
 	t.Helper()
 	target := cohort + "-leaf"
 	if nested {
 		target = cohort + "-root"
 	}
-	key := fmt.Sprintf("%s/%t/%s/%d/%d", cohort, nested, visibility, limit, 0)
-	offset := 0
-	if position != nil {
-		offset = position.Offset
-		key = fmt.Sprintf("%s/%t/%s/%d/%d", cohort, nested, visibility, limit, offset)
-	}
 	params := map[string]any{"limit": limit, "_meta": map[string]any{"project": project, "scope": map[string]any{"type": "collection", "id": target, "relation": relation, "nested": nested}}}
-	if position != nil {
-		cursor := f.rpcCursors[key]
-		if cursor == "" {
-			t.Fatalf("missing public cursor for offset %d", offset)
-		}
+	if cursor != "" {
 		params["cursor"] = cursor
 	}
-	params["filter"] = map[string]any{"resources": append([]string(nil), f.grantIDs[visibility]...)}
-	issued, err := f.keys.Issue(actor, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
+	if grouped {
+		params["countOnly"], params["groupByType"] = true, true
 	}
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "bead.ready", "params": params})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "http://scope-query"+httpjson.Path, bytes.NewReader(body))
+	body := asJSON(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "bead.ready", "params": params})
+	var work readWork
+	ctx := driver.WithReadWorkObserver(t.Context(), &work)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1"+httpjson.Path, bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Plug-RPC", "1")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+issued.Token)
+	req.Header.Set("Authorization", "Bearer "+f.tokens[visibility])
 	response := httptest.NewRecorder()
 	f.public.Handler.ServeHTTP(response, req)
 	if response.Code != http.StatusOK {
@@ -244,26 +248,16 @@ func (f *fixture) publicReadyPage(t *testing.T, cohort string, nested bool, visi
 	var envelope struct {
 		Result publicReadyResult `json:"result"`
 		Error  *struct {
-			Message string `json:"message"`
+			Data model.ErrorData `json:"data"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
 	}
 	if envelope.Error != nil {
-		t.Fatalf("public ready error %s", envelope.Error.Message)
+		return publicReadyResult{}, int(work.payloads.Load()), envelope.Error.Data.Code
 	}
-	page := service.BeadPage{AsOf: service.AsOf{Revision: envelope.Result.AsOf.Revision, Incarnation: envelope.Result.AsOf.Incarnation}}
-	for _, item := range envelope.Result.Items {
-		page.Items = append(page.Items, service.Bead{ID: item.ID, Type: item.Type})
-	}
-	if envelope.Result.NextCursor != "" {
-		nextOffset := offset + len(page.Items)
-		nextKey := fmt.Sprintf("%s/%t/%s/%d/%d", cohort, nested, visibility, limit, nextOffset)
-		f.rpcCursors[nextKey] = envelope.Result.NextCursor
-		page.Next = &service.PagePosition{Offset: nextOffset, AsOf: page.AsOf}
-	}
-	return page, len(f.grantIDs[visibility]), len(page.Items)
+	return envelope.Result, int(work.payloads.Load()), ""
 }
 
 func (f *fixture) newService() *service.Service {
@@ -271,7 +265,7 @@ func (f *fixture) newService() *service.Service {
 	return service.New(f.store, f.lease, pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime)), service.WithOntology(runtime), service.WithHistoricalOntology(service.StaticOntologySource(f.source.Ref)))
 }
 
-func idFor(cohort string, i int) string { return fmt.Sprintf("%s-item-%04d", cohort, i) }
+func idFor(cohort string, i int) string { return fmt.Sprintf("%s-item-%05d", cohort, i) }
 func edgeRef(src, dst string) model.Ref { return ref("edge/" + src + "/" + dst) }
 func (f *fixture) seed(t *testing.T) {
 	t.Helper()
@@ -319,7 +313,7 @@ func (f *fixture) seed(t *testing.T) {
 			node("second-leaf", "collection", "todo", 0)
 			edge("second-leaf", "collection", root)
 		}
-		for i := 0; i < cohortSize; i++ {
+		for i := 0; i < f.cohortSize; i++ {
 			id := idFor(cohort, i)
 			typ := "issue"
 			if i%2 != 0 {
@@ -335,7 +329,7 @@ func (f *fixture) seed(t *testing.T) {
 				edge(id, typ, "second-leaf")
 			}
 			f.grantIDs["dense"] = append(f.grantIDs["dense"], id)
-			if i%17 == 0 {
+			if i%17 == 0 && i/17 < 160 {
 				f.grantIDs["sparse"] = append(f.grantIDs["sparse"], id)
 			}
 			if status == "todo" {

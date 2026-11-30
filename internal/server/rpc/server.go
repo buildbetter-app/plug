@@ -43,6 +43,10 @@ type Config struct {
 	// CursorKey is an optional >=32-byte signing secret. Supplying a stable key
 	// preserves cursors across server restarts; nil generates a per-server key.
 	CursorKey []byte
+	// TypedScopes marks a migrated runtime whose public handlers understand
+	// canonical typed scope selectors. Legacy servers refuse them before
+	// dispatch to preserve the pre-R contract.
+	TypedScopes func(context.Context, string) (bool, error)
 }
 
 type Server struct {
@@ -299,6 +303,14 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return nil
 	}
+	if !s.nodeAddresses && s.config.TypedScopes == nil {
+		var rawMeta struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		}
+		if json.Unmarshal(params, &rawMeta) == nil && rawMeta.Meta["scope"] != nil {
+			return respond("invalid_params", `params._meta: unknown member "scope"`, nil)
+		}
+	}
 	if validated != s.registry.catalog {
 		if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
 			return respond("invalid_params", err.Error(), nil)
@@ -329,6 +341,28 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	}
 	if err = ctx.Err(); err != nil {
 		return respond("busy", "request deadline or cancellation reached", nil)
+	}
+	if meta.Scope != nil {
+		if !s.nodeAddresses {
+			if s.config.TypedScopes == nil {
+				return respond("invalid_params", `params._meta: unknown member "scope"`, nil)
+			}
+			enabled, err := s.config.TypedScopes(ctx, meta.Project)
+			if err != nil {
+				if !idPresent {
+					return nil
+				}
+				return s.errorResponse(id, s.registry.catalog.MapError(err))
+			}
+			if !enabled {
+				return respond("invalid_params", `params._meta: unknown member "scope"`, nil)
+			}
+		}
+		switch method {
+		case "bead.ready", "bead.claim", "bead.claimNext", "bead.blocked", "bead.cycles", "history.query", "gate.list", "agent.brief", "admin.compact":
+		default:
+			return respond("invalid_params", "this method does not accept typed scope selectors", nil)
+		}
 	}
 	paging := s.paging
 	if s.config.CurrentIncarnation != nil && (method == "bead.blocked" || method == "bead.ready" || method == "bead.get" && selectsCommentPage(params) || method == "history.query" || method == "server.hello" || method == "memory.list") {

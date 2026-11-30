@@ -269,6 +269,15 @@ func (s *GuardedService) Ready(ctx context.Context, by model.PrincipalRef, req s
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return service.BeadPage{}, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
+	if req.Scope != nil {
+		page, _, err := s.indexedScopedReady(ctx, by, req, false)
+		if !errors.Is(err, driver.ErrUnsupported) {
+			return page, err
+		}
+		if req.Position != nil && req.Position.ScopeOrderToken != "" {
+			return service.BeadPage{}, &model.Error{Data: model.ErrorData{Code: "cursor_invalid", Hint: "certified scope ready order is unavailable; restart paging"}}
+		}
+	}
 	if page, err := s.compiledReady(ctx, by, req); !errors.Is(err, driver.ErrUnsupported) {
 		return page, err
 	}
@@ -295,12 +304,6 @@ func (s *GuardedService) collectReady(ctx context.Context, by model.PrincipalRef
 	filteredDelegate, supportsFiltered := s.delegate.(interface {
 		ReadyWithFilter(context.Context, model.PrincipalRef, service.ReadyRequest, service.ReadyAuthorizer) (service.BeadPage, error)
 	})
-	if req.Scope != nil && compiled && supportsFiltered {
-		// Typed scope selection already supplies a certified membership
-		// commitment and bounded continuation. Keep the guarded predicate in the
-		// domain page walk instead of draining the entire cohort here.
-		return filteredDelegate.ReadyWithFilter(ctx, by, req, readyFilter)
-	}
 	readPage := func() (service.BeadPage, error) {
 		if supportsFiltered {
 			// The trusted capability also supplies complete source-order metadata
@@ -325,6 +328,7 @@ func (s *GuardedService) collectReady(ctx context.Context, by model.PrincipalRef
 	workflowSnapshot := page.WorkflowSnapshot
 	durableSnapshot := page.AsOf
 	coreMembership := page.ReadyMembership
+	scopeCommitment := page.ScopeCommitment
 	for page.Next != nil {
 		if !compiled && len(items) >= listPostfilterCap {
 			return service.BeadPage{}, postfilterCap()
@@ -338,7 +342,7 @@ func (s *GuardedService) collectReady(ctx context.Context, by model.PrincipalRef
 		// Plain-core Ready offsets intentionally remain live. A guarded
 		// aggregate cannot sign a sequence spliced across durable snapshots or
 		// a same-revision no-write change to the complete core ready order.
-		if page.AsOf.Incarnation != durableSnapshot.Incarnation || page.AsOf.Revision.String() != durableSnapshot.Revision.String() || page.ReadyMembership != coreMembership {
+		if page.AsOf.Incarnation != durableSnapshot.Incarnation || page.AsOf.Revision.String() != durableSnapshot.Revision.String() || page.ReadyMembership != coreMembership || page.ScopeCommitment != scopeCommitment {
 			return service.BeadPage{}, &model.Error{Message: "durable ready source changed while collecting candidates; restart paging", Data: model.ErrorData{Code: "cursor_invalid"}}
 		}
 		if workflowSnapshot != nil && !workflowSnapshot.Equal(page.WorkflowSnapshot) {
@@ -646,7 +650,7 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 	repeatedConflictThisPass := false
 	conflictRestarts := 0
 	for {
-		page, err := s.claimPage(ctx, by, service.ReadyRequest{Project: req.Project, ViewID: req.ViewID, Filter: req.Filter, Limit: 1000, Position: position, ClaimNextSeed: selectionSeed})
+		page, err := s.claimPage(ctx, by, service.ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ViewID: req.ViewID, Filter: req.Filter, Limit: 1000, Position: position, ClaimNextSeed: selectionSeed})
 		if err != nil {
 			return nil, err
 		}
@@ -664,7 +668,7 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			if workflowItemRef(ref) {
 				candidateMeta := meta
 				candidateMeta.Method = "bead.claimNext"
-				out, claimErr := s.ClaimWithOutcome(ctx, by, service.ClaimRequest{ID: ref}, candidateMeta)
+				out, claimErr := s.ClaimWithOutcome(ctx, by, service.ClaimRequest{ID: ref, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ScopeCommitment: page.ScopeCommitment}, candidateMeta)
 				if claimErr == nil {
 					return &out, nil
 				}
@@ -675,7 +679,7 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			}
 			candidateMeta := meta
 			candidateMeta.Method = "bead.claimNext"
-			out, claimErr := s.delegate.ClaimWithOutcome(ctx, by, service.ClaimRequest{ID: ref}, candidateMeta)
+			out, claimErr := s.delegate.ClaimWithOutcome(ctx, by, service.ClaimRequest{ID: ref, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ScopeCommitment: page.ScopeCommitment}, candidateMeta)
 			if claimErr == nil {
 				return &out, nil
 			}
@@ -709,7 +713,7 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 			if err != nil {
 				return nil, err
 			}
-			out, err := s.commitEmpty(ctx, by, req, meta, s.claimNextReadyProbe(by, req))
+			out, err := s.commitEmpty(ctx, by, req, meta, s.claimNextReadyProbe(by, req, page.ScopeCommitment))
 			if err != nil {
 				if errors.Is(err, port.ErrClaimNextReady) {
 					if repeatedConflictThisPass {
@@ -806,12 +810,12 @@ func (s *GuardedService) claimPage(ctx context.Context, by model.PrincipalRef, r
 // walk, but reads through the transaction that already owns the head. An
 // unauthorized ready bead therefore does not keep an otherwise empty queue
 // from publishing its terminal null receipt.
-func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.ClaimNextRequest) port.ClaimNextReadyProbe {
+func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.ClaimNextRequest, commitment string) port.ClaimNextReadyProbe {
 	return func(ctx context.Context, reader driver.Reader) (bool, error) {
 		if s.readyCandidates == nil {
 			return false, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 		}
-		items, err := s.readyCandidates(ctx, by, service.ReadyRequest{Project: req.Project, ViewID: req.ViewID, Filter: req.Filter}, reader)
+		items, err := s.readyCandidates(ctx, by, service.ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ScopeCommitment: commitment, ViewID: req.ViewID, Filter: req.Filter}, reader)
 		if err != nil {
 			return false, err
 		}
@@ -938,6 +942,9 @@ func (s *GuardedService) current(ctx context.Context, asOf *service.AsOf) (drive
 }
 
 func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, method, project string, limit int, position *service.PagePosition, page service.BeadPage, pinned bool) (service.BeadPage, error) {
+	if position != nil && position.ScopeCommitment != page.ScopeCommitment {
+		return service.BeadPage{}, &model.Error{Data: model.ErrorData{Code: "cursor_invalid", Hint: "typed scope membership changed; restart paging"}}
+	}
 	if method == "bead.ready" && (!page.WorkflowSnapshot.Valid() || (position != nil && (position.Workflow || !position.WorkflowSnapshot.Equal(page.WorkflowSnapshot)))) {
 		return service.BeadPage{}, &model.Error{Message: "workflow ready snapshot changed since cursor issuance; restart paging", Data: model.ErrorData{Code: "cursor_invalid"}}
 	}
@@ -1066,7 +1073,7 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 	if end > len(filtered) {
 		end = len(filtered)
 	}
-	out := service.BeadPage{Items: append([]service.Bead(nil), filtered[offset:end]...), AsOf: page.AsOf}
+	out := service.BeadPage{Items: append([]service.Bead(nil), filtered[offset:end]...), AsOf: page.AsOf, ScopeCommitment: page.ScopeCommitment}
 	if method == "bead.ready" {
 		out.WorkflowSnapshot = page.WorkflowSnapshot
 		out.ReadyMembership = membership
@@ -1102,6 +1109,7 @@ func (s *GuardedService) filterPage(ctx context.Context, by model.PrincipalRef, 
 			Offset: end, AsOf: page.AsOf,
 			AuthorizationRevision: authorization.authorizationRevision,
 			AuthorizationBound:    authorization.authorizationBound,
+			ScopeCommitment:       page.ScopeCommitment,
 		}
 		if method == "bead.ready" {
 			out.Next.WorkflowSnapshot = page.WorkflowSnapshot

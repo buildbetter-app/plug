@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -291,5 +292,28 @@ func TestStoredClosureBytesBindRowsAndHeader(t *testing.T) {
 		if _, err := ReadStored(append(slices.Clone(raw), ' '), binding, s.Digest(), digest, full); !errors.Is(err, ErrCoverage) {
 			t.Fatal("accepted altered bytes")
 		}
+	}
+}
+
+func TestStoredClosureBoundsSelectedAncestor(t *testing.T) {
+	image := Image{Binding: fixtureBinding(), OntologyDigest: strings.Repeat("a", 64), Rows: []Row{
+		{Relation: "member", Ancestor: "first", Member: "outside", Depth: 2},
+		{Relation: "member", Ancestor: "selected", Member: "included", Depth: 1},
+		{Relation: "member", Ancestor: "tail", Member: "outside", Depth: 2},
+	}}
+	raw, err := json.Marshal(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := image.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := ReadStoredBounded(raw, image.Binding, image.OntologyDigest, digest, "member", "selected", Limits{MaxRows: 1, MaxDepth: 1, MaxWork: 3})
+	if err != nil || len(selected.Rows) != 1 || selected.Rows[0].Member != "included" {
+		t.Fatalf("selected closure rows: %+v %v", selected.Rows, err)
+	}
+	if _, err := ReadStoredBounded(raw, image.Binding, image.OntologyDigest, digest, "member", "selected", Limits{MaxRows: 1, MaxDepth: 1, MaxWork: 1}); !errors.Is(err, ErrBudget) {
+		t.Fatalf("closure seek ignored the work budget: %v", err)
 	}
 }

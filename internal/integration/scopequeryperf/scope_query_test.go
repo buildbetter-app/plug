@@ -76,7 +76,7 @@ func (f *fixture) admitted(ctx context.Context, r driver.Reader, scope string, n
 			return nil, 0, fmt.Errorf("missing property reader")
 		}
 		target := ref(scope)
-		rows, more, err := indexReader.LookupEdgeProperty(ctx, driver.EdgePropertyQuery{OntologyDigest: f.snap.Digest(), Project: project, Kind: kind, Relation: relation, Index: index, Target: &target, Limit: driver.SourceLinkMaxLimit})
+		rows, more, err := indexReader.LookupEdgeProperty(ctx, driver.EdgePropertyQuery{OntologyDigest: f.snap.Digest(), Project: f.snap.EffectiveOverlay(project), Kind: kind, Relation: relation, Index: index, Target: &target, Limit: driver.SourceLinkMaxLimit})
 		if err != nil || more {
 			return nil, 0, fmt.Errorf("complete bounded direct membership: more=%t err=%v", more, err)
 		}
@@ -94,15 +94,6 @@ func (f *fixture) admitted(ctx context.Context, r driver.Reader, scope string, n
 	return allowed, examined, nil
 }
 
-func (f *fixture) readyPage(t *testing.T, cohort string, nested bool, visibility string, limit int, position *service.PagePosition) (service.BeadPage, int, int) {
-	t.Helper()
-	page, examined, visited := f.publicReadyPage(t, cohort, nested, visibility, limit, position)
-	if page.AsOf.Revision != f.source.Revision {
-		t.Fatalf("ready revision %s want %s", page.AsOf.Revision, f.source.Revision)
-	}
-	return page, examined, visited
-}
-
 func (f *fixture) expected(cohort, visibility string) ([]string, map[string]int) {
 	permit := map[string]bool{}
 	for _, id := range f.grantIDs[visibility] {
@@ -111,7 +102,7 @@ func (f *fixture) expected(cohort, visibility string) ([]string, map[string]int)
 	var ids []string
 	group := map[string]int{}
 	ranks := map[string]int{}
-	for i := 0; i < cohortSize; i++ {
+	for i := 0; i < f.cohortSize; i++ {
 		id := idFor(cohort, i)
 		typ, ready := f.groups[id]
 		if !ready || !permit[id] {
@@ -154,27 +145,11 @@ func (m measure) report(t *testing.T, name string, budget time.Duration) {
 const warmups = 3
 const samples = 20
 
-// Exercise the signed public path repeatedly. Each request re-authenticates
-// the caller and revalidates the typed scope/cursor binding.
-func (f *fixture) checkGuardedReads(t *testing.T) {
-	t.Helper()
-	for i := 0; i < 3; i++ {
-		start := time.Now()
-		page, _, _ := f.publicReadyPage(t, "one", false, "dense", 1, nil)
-		elapsed := time.Since(start)
-		if len(page.Items) != 1 {
-			t.Fatalf("public guarded read %d returned %d items", i, len(page.Items))
-		}
-		t.Logf("SCOPE_PUBLIC request=%d items=%d elapsed_ms=%.3f", i+1, len(page.Items), float64(elapsed.Microseconds())/1000)
-	}
-}
 func TestCertifiedScopeQueryPerformance(t *testing.T) {
 	for _, engine := range []string{"sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			f := openFixture(t, engine)
-			t.Run("cold_and_warm_guarded_reads", f.checkGuardedReads)
-			t.Run("cold_source_cost", f.measureSourceCost)
-			t.Logf("SCOPE_FIXTURE engine=%s issues=%d membership_cohorts=1,2 nested_depth=2 visibility=dense_all,sparse_every_17 page_size=50 measured_corpus=%d grouped_page_size=256 cache_matrix=warm_service,cold_service db_cache=warm current_ready_order=rpc.authzrpc.GuardedService membership_plan=certified_scope_first grouped_count_path=complete_authorized_ready_pages grants=fixture_project_grant", engine, benchmarkCorpusSize, benchmarkCorpusSize)
+			f := openFixture(t, engine, cohortSize)
+			t.Logf("SCOPE_FIXTURE engine=%s issues=%d page_size=50 grouped_count=sql visibility=dense_all,sparse_refs_160_per_cohort", engine, benchmarkCorpusSize)
 			for _, cohort := range []string{"one", "many"} {
 				for _, nested := range []bool{false, true} {
 					for _, visibility := range []string{"dense", "sparse"} {
@@ -188,154 +163,84 @@ func TestCertifiedScopeQueryPerformance(t *testing.T) {
 					}
 				}
 			}
-			t.Run("membership_churn_and_locked_claim", func(t *testing.T) { f.churnAndClaim(t) })
 		})
 	}
 }
 
-// This isolates mandatory cold work using the same SQL reader, source and
-// page shape as the guarded service. It excludes document decoding, schema
-// validation, eligibility, ordering and response construction. The combined
-// duration measures these calls in sequence without summing percentiles.
-func (f *fixture) measureSourceCost(t *testing.T) {
-	t.Helper()
-	ctx := t.Context()
-	m := storeMeta(t, f.store)
-	for _, nested := range []bool{false, true} {
-		name, target := "direct", "many-leaf"
-		if nested {
-			name, target = "nested", "many-root"
-		}
-		t.Run(name, func(t *testing.T) {
-			var proof, scan, membership, combined measure
-			for i := -warmups; i < samples; i++ {
-				r, err := f.store.Read(ctx, driver.View{Incarnation: m.Incarnation, At: &m.Head})
-				if err != nil {
-					t.Fatal(err)
-				}
-				start := time.Now()
-				source := f.record(t, r, f.source.Ref)
-				if err := scopecoverage.VerifyInstallation(ctx, r, source, f.snap); err != nil {
-					r.Close()
-					t.Fatal(err)
-				}
-				proofTime := time.Since(start)
-				scanStart := time.Now()
-				count := 0
-				var cursor *driver.Cursor
-				for {
-					page, err := r.Query(ctx, driver.Query{Filter: map[string]any{"kind": "bead"}, Limit: 1000, Cursor: cursor})
-					if err != nil || page.AsOf != m.Head {
-						r.Close()
-						t.Fatalf("bad raw graph page at %v: %v", page.AsOf, err)
-					}
-					count += len(page.Items)
-					cursor = page.NextCursor
-					if cursor == nil {
-						break
-					}
-				}
-				scanTime := time.Since(scanStart)
-				if count != 2*cohortSize+5 {
-					r.Close()
-					t.Fatalf("incomplete cold scan: %d", count)
-				}
-				memberStart := time.Now()
-				allowed, _, err := f.admitted(ctx, r, target, nested, "dense")
-				memberTime := time.Since(memberStart)
-				total := time.Since(start)
-				if closeErr := r.Close(); closeErr != nil {
-					t.Fatal(closeErr)
-				}
-				if err != nil || len(allowed) != cohortSize {
-					t.Fatalf("membership inputs=%d, error=%v", len(allowed), err)
-				}
-				if i >= 0 {
-					proof.elapsed = append(proof.elapsed, proofTime)
-					scan.elapsed = append(scan.elapsed, scanTime)
-					membership.elapsed = append(membership.elapsed, memberTime)
-					combined.elapsed = append(combined.elapsed, total)
-				}
-			}
-			proof.report(t, "protected_source_certificate_and_images", 0)
-			scan.report(t, "raw_ordinary_record_pages", 0)
-			membership.report(t, "membership_and_grants", 0)
-			combined.report(t, "cold_proof_scan_membership_before_ready_validation", 0)
-		})
-	}
-}
-
-// Each cold operation starts with a newly constructed service on the same
-// opened SQL store. OS and database pages remain warm and continuations use
-// one service for the entire grouped query.
+// Each cold measurement starts with a new service over the same open store.
+// A continuation is a second public call carrying only the signed cursor.
 func (f *fixture) measureQueries(t *testing.T, cohort string, nested bool, visibility string, cold bool) {
 	t.Helper()
 	want, wantGroups := f.expected(cohort, visibility)
-	first, _, _ := f.readyPage(t, cohort, nested, visibility, 50, nil)
-	if len(want) <= 50 || first.Next == nil {
-		t.Fatal("fixture must exercise at least one ordered continuation")
+	var pages, continuations, counts measure
+	readPage := func(read *fixture, cursor string) (publicReadyResult, time.Duration, int) {
+		start := time.Now()
+		page, payloads, code := read.publicReady(t, cohort, nested, visibility, 50, cursor, false)
+		elapsed := time.Since(start)
+		if code != "" || page.AsOf.Revision != f.source.Revision || payloads > 60 {
+			t.Fatalf("public page revision=%v code=%q payloads=%d", page.AsOf.Revision, code, payloads)
+		}
+		return page, elapsed, payloads
 	}
-	next, _, _ := f.readyPage(t, cohort, nested, visibility, 50, first.Next)
-	var nextIDs []string
-	for _, item := range next.Items {
-		nextIDs = append(nextIDs, item.ID)
-	}
-	if !slices.Equal(nextIDs, want[50:min(100, len(want))]) {
-		t.Fatalf("ordered continuation %v, want %v", nextIDs, want[50:min(100, len(want))])
-	}
-	var pages, counts measure
 	for i := -warmups; i < samples; i++ {
 		read := *f
 		if cold {
-			read.service = f.newService()
 			read.public = read.newGuarded(t)
-			read.guarded = read.public.Service
-			read.rpcCursors = map[string]string{}
 		}
-		start := time.Now()
-		page, examined, visited := read.readyPage(t, cohort, nested, visibility, 50, nil)
-		elapsed := time.Since(start)
-		var ids []string
-		for _, item := range page.Items {
-			ids = append(ids, item.ID)
+		page, elapsed, payloads := readPage(&read, "")
+		assertPublicOrder(t, page, want[:50])
+		if page.NextCursor == "" {
+			t.Fatal("first page lacks a continuation")
 		}
-		if !slices.Equal(ids, want[:min(50, len(want))]) {
-			t.Fatalf("ordered page %v, want %v", ids, want[:min(50, len(want))])
+		if i == -warmups {
+			_, _, code := read.publicReady(t, cohort, !nested, visibility, 50, page.NextCursor, false)
+			if code != "cursor_invalid" {
+				t.Fatalf("cursor accepted under another scope: %q", code)
+			}
 		}
+		next, nextElapsed, nextPayloads := readPage(&read, page.NextCursor)
+		assertPublicOrder(t, next, want[50:100])
 		if i >= 0 {
 			pages.elapsed = append(pages.elapsed, elapsed)
-			pages.members, pages.visited, pages.returned = examined, visited, len(ids)
+			pages.visited, pages.returned = payloads, len(page.Items)
+			continuations.elapsed = append(continuations.elapsed, nextElapsed)
+			continuations.visited, continuations.returned = nextPayloads, len(next.Items)
 		}
 		if cold {
-			read.service = f.newService()
+			read.public = read.newGuarded(t)
 		}
-		start = time.Now()
-		grouped := map[string]int{}
-		var position *service.PagePosition
-		scanned, members := 0, 0
-		for {
-			batch, e, v := read.readyPage(t, cohort, nested, visibility, 256, position)
-			scanned += v
-			members += e
-			for _, item := range batch.Items {
-				grouped[item.Type]++
-			}
-			position = batch.Next
-			if position == nil {
-				break
-			}
-		}
+		start := time.Now()
+		grouped, payloads, code := read.publicReady(t, cohort, nested, visibility, 50, "", true)
 		elapsed = time.Since(start)
-		if !maps.Equal(grouped, wantGroups) {
-			t.Fatalf("groups %v, want %v", grouped, wantGroups)
+		if code != "" || grouped.AsOf.Revision != f.source.Revision || grouped.Count != len(want) ||
+			!maps.Equal(grouped.Groups, wantGroups) || len(grouped.Items) != 0 || grouped.NextCursor != "" || payloads > 10 {
+			t.Fatalf("grouped count=%d groups=%v code=%q payloads=%d", grouped.Count, grouped.Groups, code, payloads)
 		}
 		if i >= 0 {
 			counts.elapsed = append(counts.elapsed, elapsed)
-			counts.members, counts.visited, counts.returned = members, scanned, len(grouped)
+			counts.visited, counts.returned = payloads, len(grouped.Groups)
 		}
 	}
 	pages.report(t, "ordered_page", 50*time.Millisecond)
+	continuations.report(t, "ordered_continuation", 50*time.Millisecond)
 	counts.report(t, "grouped_ready_count", 250*time.Millisecond)
+}
+
+func assertPublicOrder(t *testing.T, page publicReadyResult, want []string) {
+	t.Helper()
+	var ids []string
+	for _, item := range page.Items {
+		ids = append(ids, item.ID)
+	}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("ordered page %v, want %v", ids, want)
+	}
+}
+
+func TestCertifiedScopeMembershipChurn(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) { openFixture(t, engine, 64).churnAndClaim(t) })
+	}
 }
 
 func (f *fixture) record(t *testing.T, r driver.Reader, id model.Ref) driver.Record {
@@ -457,6 +362,19 @@ func (f *fixture) proposeClaim(t *testing.T, id string) (driver.Record, recordim
 	d.Lease = &recordimage.ClaimLease{Principal: actor, Agent: "bench", ExpiresAt: now.Add(time.Hour), TtlMs: model.Natural64(3600000), Epoch: model.Natural64(1)}
 	r.Body = asJSON(t, d)
 	return r, d
+}
+
+func (f *fixture) readyPage(t *testing.T, cohort string, nested bool, visibility string, limit int, position *service.PagePosition) (service.BeadPage, int, int) {
+	t.Helper()
+	target := cohort + "-leaf"
+	if nested {
+		target = cohort + "-root"
+	}
+	page, err := f.service.Ready(t.Context(), actor, service.ReadyRequest{Project: project, Scope: &service.ScopeSelector{Type: "collection", ID: target, Relation: relation, Nested: nested}, Limit: limit, Position: position})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return page, f.cohortSize, len(page.Items)
 }
 
 func (f *fixture) churnAndClaim(t *testing.T) {

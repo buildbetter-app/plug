@@ -35,11 +35,40 @@
             "type": "string",
             "description": "Unverified client label used only to scope anonymous leases and idempotency."
           },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeSelector"
+          },
           "replayed": {
             "type": "boolean",
             "readOnly": true
           }
         },
+        "additionalProperties": false
+      },
+      "ScopeSelector": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "minLength": 1
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "relation": {
+            "type": "string",
+            "minLength": 1
+          },
+          "nested": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "type",
+          "id",
+          "relation"
+        ],
         "additionalProperties": false
       },
       "Ref": {

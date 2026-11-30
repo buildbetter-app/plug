@@ -185,6 +185,23 @@ CREATE INDEX IF NOT EXISTS edge_property_anchor ON plug_postgres.edge_property_f
 CREATE INDEX IF NOT EXISTS edge_property_source ON plug_postgres.edge_property_facts(incarnation,generation,bucket_hash,source_id,target_id,start_revision);
 CREATE INDEX IF NOT EXISTS edge_property_target ON plug_postgres.edge_property_facts(incarnation,generation,bucket_hash,target_id,source_id,start_revision);
 
+CREATE TABLE IF NOT EXISTS plug_postgres.scope_ready_scopes (
+ incarnation TEXT NOT NULL, generation numeric(20,0) NOT NULL, scope_key bytea NOT NULL,
+ member_count INTEGER NOT NULL, max_depth INTEGER NOT NULL,
+ PRIMARY KEY (incarnation,generation,scope_key),
+ FOREIGN KEY (incarnation,generation) REFERENCES plug_postgres.edge_property_epochs(incarnation,generation) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS plug_postgres.scope_ready_order (
+ incarnation TEXT NOT NULL, generation numeric(20,0) NOT NULL, scope_key bytea NOT NULL,
+ rank BIGINT NOT NULL, member_id bytea NOT NULL, member_type bytea NOT NULL, default_excluded INTEGER NOT NULL,
+ PRIMARY KEY (incarnation,generation,scope_key,rank),
+ FOREIGN KEY (incarnation,generation,scope_key) REFERENCES plug_postgres.scope_ready_scopes(incarnation,generation,scope_key) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS scope_ready_order_member
+ ON plug_postgres.scope_ready_order(incarnation,generation,scope_key,member_id);
+CREATE INDEX IF NOT EXISTS scope_ready_order_type
+ ON plug_postgres.scope_ready_order(incarnation,generation,scope_key,default_excluded,member_type);
+
 `
 
 // allocator_states is intentionally additive to schema version 1. initialize

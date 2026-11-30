@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
@@ -37,6 +38,7 @@ type cursorPayload struct {
 	WorkflowSnapshot      *service.WorkflowPageSnapshot `json:"workflowSnapshot,omitempty"`
 	ReadyMembership       string                        `json:"readyMembership,omitempty"`
 	ScopeCommitment       string                        `json:"scopeCommitment,omitempty"`
+	ScopeOrderToken       string                        `json:"scopeOrderToken,omitempty"`
 }
 
 func newPageCodec(config Config) (*pageCodec, error) {
@@ -144,6 +146,15 @@ func validScopeCommitment(value string) bool {
 	return err == nil
 }
 
+func validScopeOrder(call Call, commitment, token string) bool {
+	if token == "" {
+		return true
+	}
+	rank, err := strconv.ParseInt(token, 10, 64)
+	return call.Method == "bead.ready" && call.Meta.Scope != nil && commitment != "" &&
+		err == nil && rank > 0 && token == strconv.FormatInt(rank, 10)
+}
+
 func (c *pageCodec) decode(call Call, p serviceParams) (*service.PagePosition, error) {
 	if p.Cursor == "" {
 		c.defaultHistoryIncarnation(call, p)
@@ -198,7 +209,7 @@ func (c *pageCodec) decode(call Call, p serviceParams) (*service.PagePosition, e
 		(call.Method != "bead.ready" && call.Method != "bead.blocked" && (payload.Workflow || payload.WorkflowSnapshot != nil)) {
 		return nil, cursorInvalid()
 	}
-	if !validReadyMembership(payload.ReadyMembership) || !validScopeCommitment(payload.ScopeCommitment) || (call.Method != "bead.ready" && call.Method != "bead.blocked" && payload.ReadyMembership != "") {
+	if !validReadyMembership(payload.ReadyMembership) || !validScopeCommitment(payload.ScopeCommitment) || !validScopeOrder(call, payload.ScopeCommitment, payload.ScopeOrderToken) || (call.Method != "bead.ready" && call.Method != "bead.blocked" && payload.ReadyMembership != "") {
 		return nil, cursorInvalid()
 	}
 	if payload.Incarnation != c.incarnation {
@@ -214,6 +225,7 @@ func (c *pageCodec) decode(call Call, p serviceParams) (*service.PagePosition, e
 		WorkflowSnapshot:      payload.WorkflowSnapshot,
 		ReadyMembership:       payload.ReadyMembership,
 		ScopeCommitment:       payload.ScopeCommitment,
+		ScopeOrderToken:       payload.ScopeOrderToken,
 	}, nil
 }
 
@@ -242,7 +254,7 @@ func (c *pageCodec) encode(call Call, p serviceParams, position service.PagePosi
 		(call.Method != "bead.ready" && call.Method != "bead.blocked" && (position.Workflow || position.WorkflowSnapshot != nil)) {
 		return "", fmt.Errorf("service returned invalid workflow cursor state")
 	}
-	if !validReadyMembership(position.ReadyMembership) || !validScopeCommitment(position.ScopeCommitment) || (call.Method != "bead.ready" && call.Method != "bead.blocked" && position.ReadyMembership != "") {
+	if !validReadyMembership(position.ReadyMembership) || !validScopeCommitment(position.ScopeCommitment) || !validScopeOrder(call, position.ScopeCommitment, position.ScopeOrderToken) || (call.Method != "bead.ready" && call.Method != "bead.blocked" && position.ReadyMembership != "") {
 		return "", fmt.Errorf("service returned invalid ready membership binding")
 	}
 	principal, scope, err := c.binding(call, p)
@@ -259,6 +271,7 @@ func (c *pageCodec) encode(call Call, p serviceParams, position service.PagePosi
 		WorkflowSnapshot:      position.WorkflowSnapshot,
 		ReadyMembership:       position.ReadyMembership,
 		ScopeCommitment:       position.ScopeCommitment,
+		ScopeOrderToken:       position.ScopeOrderToken,
 	}
 	if strings.HasPrefix(position.ReadyMembership, "v2:") {
 		payload.Version = 2

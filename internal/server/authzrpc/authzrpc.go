@@ -218,7 +218,8 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	server, err := rpc.NewForLease(ctx, registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: config.DefaultProject,
 		AuthMode: "authenticated", OntologyRevision: model.Natural64(1),
-		Visible: checker.Visible,
+		TypedScopes: domain.TypedScopesEnabled,
+		Visible:     checker.Visible,
 	})
 	if err != nil {
 		return nil, err
