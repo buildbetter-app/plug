@@ -338,7 +338,7 @@ func (d *durableAccess) PutWorkflowItems(ctx context.Context, key string, value 
 	if len(m.ProviderIDs) == 0 {
 		err = d.publishLegacyWorkflow(ctx, m, head)
 	} else {
-		err = scopemigration.PublishWorkflowCheckpoint(ctx, d.store.(driver.Store), d.lease, head, m, d.scopeAdmission)
+		err = scopemigration.PublishWorkflowCheckpoint(ctx, d.store.(driver.Store), d.lease, head, m, d.scopeAdmission, &head)
 	}
 	if err != nil {
 		return "", err

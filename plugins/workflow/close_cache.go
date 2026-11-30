@@ -34,6 +34,7 @@ type closeProjection struct {
 type closeCache struct {
 	mu      sync.Mutex
 	entries map[closeCacheKey]closeProjection
+	order   []closeCacheKey // insertion order, oldest first
 }
 
 type workflowCheckpointMetadata interface {
@@ -50,6 +51,7 @@ func (p *Provider) clearCloseCache() {
 	}
 	p.closeCache.mu.Lock()
 	p.closeCache.entries = nil
+	p.closeCache.order = nil
 	p.closeCache.mu.Unlock()
 }
 
@@ -197,11 +199,13 @@ func (p *Provider) rememberCloseProjection(key closeCacheKey, projection closePr
 	if p.closeCache.entries == nil {
 		p.closeCache.entries = make(map[closeCacheKey]closeProjection)
 	}
-	if len(p.closeCache.entries) >= closeCacheEntries {
-		for old := range p.closeCache.entries {
-			delete(p.closeCache.entries, old)
-			break
+	if _, exists := p.closeCache.entries[key]; !exists {
+		if len(p.closeCache.order) == closeCacheEntries {
+			delete(p.closeCache.entries, p.closeCache.order[0])
+			copy(p.closeCache.order, p.closeCache.order[1:])
+			p.closeCache.order = p.closeCache.order[:closeCacheEntries-1]
 		}
+		p.closeCache.order = append(p.closeCache.order, key)
 	}
 	p.closeCache.entries[key] = projection
 }
@@ -209,7 +213,13 @@ func (p *Provider) rememberCloseProjection(key closeCacheKey, projection closePr
 func (p *Provider) closeObservation(ctx context.Context, expectedHead *driver.CoreSnapshotExpectation) (persisted, driver.CheckpointExpectation, error) {
 	head, namespace, err := p.closeMetadata(ctx)
 	if err == nil {
-		if namespace.StoreID == "" || namespace.Incarnation == "" || namespace.Key != stateKey || driver.ValidateCheckpointKey(namespace.Key) != nil || head.StoreID != namespace.StoreID || head.Incarnation != namespace.Incarnation {
+		// State reads address workflow/state inside the checkpoint. The cache
+		// and publication fence are both bound to the host's physical namespace.
+		physicalKey := "plugin/" + p.plugin + "/" + p.instance + "/durable"
+		if p.source != nil {
+			physicalKey = p.source.Provider.Namespace
+		}
+		if namespace.StoreID == "" || namespace.Incarnation == "" || namespace.Key != physicalKey || driver.ValidateCheckpointKey(namespace.Key) != nil || head.StoreID != namespace.StoreID || head.Incarnation != namespace.Incarnation {
 			return persisted{}, driver.CheckpointExpectation{}, driver.ErrCheckpointConflict
 		}
 		if expectedHead != nil && head != *expectedHead {

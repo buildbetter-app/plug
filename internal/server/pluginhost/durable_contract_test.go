@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	storagefixture "github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
@@ -16,6 +18,50 @@ import (
 	sdk "github.com/buildbetter-app/plugs/sdk/go"
 	"github.com/buildbetter-app/plugs/sdk/go/conformance"
 )
+
+type workflowCheckpointRaceStore struct {
+	*memory.Store
+	beforeSave func()
+}
+
+func (s workflowCheckpointRaceStore) SaveCheckpoint(ctx context.Context, lease driver.ActiveLease, key string, generation uint64, raw []byte) (driver.Checkpoint, error) {
+	s.beforeSave()
+	return s.Store.SaveCheckpoint(ctx, lease, key, generation, raw)
+}
+
+func (s workflowCheckpointRaceStore) SaveCheckpointAtHead(ctx context.Context, lease driver.ActiveLease, key string, generation uint64, raw []byte, head driver.CoreSnapshotExpectation) (driver.Checkpoint, error) {
+	s.beforeSave()
+	return s.Store.SaveCheckpointAtHead(ctx, lease, key, generation, raw, head)
+}
+
+func TestUnmarkedWorkflowPutIgnoresUnrelatedHeadAdvance(t *testing.T) {
+	ctx := t.Context()
+	store := memory.New()
+	defer store.Close()
+	lease, err := store.Lease(ctx, "unmarked-workflow", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	interleaved := false
+	wrapped := workflowCheckpointRaceStore{Store: store, beforeSave: func() {
+		interleaved = true
+		if _, err := storagefixture.Seed(ctx, store, lease, driver.ChangesetHeader{}, []storagefixture.FixtureChange{
+			{Ref: model.RefByID("unrelated-record", "0"), Kind: "instance_config", Op: model.OpCreate, Body: []byte(`{}`)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	state, err := NewWorkflowRuntimeState(wrapped, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := json.RawMessage(`{"runs":{},"items":{"new":{}},"receipts":{}}`)
+	revision, err := state.Put(ctx, sourceStateKey, image, pluginapi.Natural64(0))
+	if err != nil || !interleaved || revision != pluginapi.Natural64(1) {
+		t.Fatalf("unmarked workflow CAS after core commit: revision=%v interleaved=%v err=%v", revision, interleaved, err)
+	}
+}
 
 func TestDurableManifestRefusesMemoryCheckpoint(t *testing.T) {
 	ctx := context.Background()

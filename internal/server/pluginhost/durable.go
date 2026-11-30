@@ -400,15 +400,18 @@ func (d *durableAccess) replaceAtHead(ctx context.Context, key string, data []by
 		}
 		next := driver.Checkpoint{Generation: checkpoint.Generation + 1, Payload: payload}
 		if !driver.WorkflowReceiptOnly(checkpoint, next) {
+			var base driver.CoreSnapshotExpectation
 			if head == nil {
 				meta, err := graph.Meta(ctx)
 				if err != nil {
 					return "", err
 				}
-				head = &driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+				base = driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+			} else {
+				base = *head
 			}
-			mutation := driver.CheckpointMutation{StoreID: head.StoreID, Incarnation: head.Incarnation, Key: d.key, Expected: checkpoint.Generation, Payload: payload}
-			if err := scopemigration.PublishWorkflowCheckpoint(ctx, graph, d.lease, *head, mutation, d.scopeAdmission); err != nil {
+			mutation := driver.CheckpointMutation{StoreID: base.StoreID, Incarnation: base.Incarnation, Key: d.key, Expected: checkpoint.Generation, Payload: payload}
+			if err := scopemigration.PublishWorkflowCheckpoint(ctx, graph, d.lease, base, mutation, d.scopeAdmission, head); err != nil {
 				return "", err
 			}
 			return pluginapi.Natural64(current.Revision), nil

@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -17,9 +18,18 @@ type closeCacheState struct {
 	generation uint64
 	reads      int
 	head       driver.CoreSnapshotExpectation
+	namespace  string
 }
 
 func (s *closeCacheState) Persistent() bool { return true }
+
+func (s *closeCacheState) physicalExpectation() driver.CheckpointExpectation {
+	key := s.namespace
+	if key == "" {
+		key = driver.SourcePlaneWorkflowNamespaceV1
+	}
+	return driver.CheckpointExpectation{StoreID: s.head.StoreID, Incarnation: s.head.Incarnation, Key: key, Expected: s.generation}
+}
 
 func (s *closeCacheState) ReadWorkflowRuntimeCheckpoint(ctx context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error) {
 	s.reads++
@@ -30,11 +40,11 @@ func (s *closeCacheState) ReadWorkflowRuntimeCheckpoint(ctx context.Context) (js
 	if s.raw != nil {
 		payload = append([]byte(nil), s.raw...)
 	}
-	return payload, pluginapi.Natural64(s.generation), s.head, driver.CheckpointExpectation{StoreID: s.head.StoreID, Incarnation: s.head.Incarnation, Key: stateKey, Expected: s.generation}, err
+	return payload, pluginapi.Natural64(s.generation), s.head, s.physicalExpectation(), err
 }
 
 func (s *closeCacheState) ReadWorkflowRuntimeCheckpointMetadata(context.Context) (driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error) {
-	return s.head, driver.CheckpointExpectation{StoreID: s.head.StoreID, Incarnation: s.head.Incarnation, Key: stateKey, Expected: s.generation}, nil
+	return s.head, s.physicalExpectation(), nil
 }
 
 func (s *closeCacheState) Read(context.Context, string, any) (bool, pluginapi.Revision, error) {
@@ -69,7 +79,7 @@ func TestOrdinaryCloseSnapshotWarmHitReadsMetadataOnly(t *testing.T) {
 	meta := model.WriteMeta{Project: "test"}
 	head := state.head
 	_, children, expectation, err := provider.OrdinaryCloseSnapshotAt(ctx, model.PrincipalRef{}, []string{parent.ID}, meta, head)
-	if err != nil || !children[parent.ID] || expectation.Expected != state.generation {
+	if err != nil || !children[parent.ID] || expectation.Expected != state.generation || expectation.Key != driver.SourcePlaneWorkflowNamespaceV1 {
 		t.Fatalf("cold close snapshot children=%v expectation=%+v error=%v", children, expectation, err)
 	}
 	if state.reads != 1 {
@@ -170,7 +180,19 @@ func TestOrdinaryCloseSnapshotGenerationFenceRefusesBeforeDecode(t *testing.T) {
 	}
 }
 
-func TestOrdinaryCloseSnapshotEvictsOldGenerations(t *testing.T) {
+func TestOrdinaryCloseSnapshotRefusesLogicalKeyAsNamespace(t *testing.T) {
+	state := &closeCacheState{namespace: stateKey, generation: 1, head: driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)}}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = provider.OrdinaryCloseSnapshotAt(t.Context(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head)
+	if !errors.Is(err, driver.ErrCheckpointConflict) || state.reads != 0 {
+		t.Fatalf("logical key admitted as physical checkpoint: reads=%d err=%v", state.reads, err)
+	}
+}
+
+func TestOrdinaryCloseSnapshotEvictsOldestInsertedGeneration(t *testing.T) {
 	state := &closeCacheState{generation: 1, head: driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(1)}, value: persisted{Items: map[string]itemState{}}}
 	provider, err := New(state)
 	if err != nil {
@@ -181,6 +203,10 @@ func TestOrdinaryCloseSnapshotEvictsOldGenerations(t *testing.T) {
 		if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil {
 			t.Fatal(err)
 		}
+	}
+	state.generation = 2
+	if _, _, _, err := provider.OrdinaryCloseSnapshotAt(t.Context(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil || state.reads != closeCacheEntries+1 {
+		t.Fatalf("second generation was not retained: reads=%d err=%v", state.reads, err)
 	}
 	state.generation = 1
 	if _, _, _, err := provider.OrdinaryCloseSnapshotAt(context.Background(), model.PrincipalRef{}, nil, model.WriteMeta{}, state.head); err != nil {

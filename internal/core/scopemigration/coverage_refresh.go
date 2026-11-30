@@ -16,9 +16,9 @@ import (
 )
 
 // PublishWorkflowCheckpoint joins the provider CAS and its complete derived
-// refresh under the same head. A receipt-only or unmarked write uses the
-// existing checkpoint CAS.
-func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease driver.ActiveLease, base driver.CoreSnapshotExpectation, mutation driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error)) error {
+// refresh under base. When no refresh applies, fallbackHead preserves an
+// explicit caller fence on the checkpoint CAS.
+func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease driver.ActiveLease, base driver.CoreSnapshotExpectation, mutation driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error), fallbackHead *driver.CoreSnapshotExpectation) error {
 	refresh, err := PrepareCoverageRefresh(ctx, store, base, nil, &mutation, admission)
 	if err != nil {
 		return err
@@ -27,14 +27,22 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 		if len(mutation.ProviderIDs) != 0 {
 			return driver.ErrUnsupported
 		}
+		if mutation.CheckWorkflowReceipts {
+			ctx = driver.WithWorkflowReceiptCheck(ctx)
+		}
+		if fallbackHead == nil {
+			checkpoints, ok := store.(driver.CheckpointStore)
+			if !ok {
+				return driver.ErrUnsupported
+			}
+			_, err := checkpoints.SaveCheckpoint(ctx, lease, mutation.Key, mutation.Expected, mutation.Payload)
+			return err
+		}
 		guarded, ok := store.(driver.HeadGuardedCheckpointStore)
 		if !ok {
 			return driver.ErrUnsupported
 		}
-		if mutation.CheckWorkflowReceipts {
-			ctx = driver.WithWorkflowReceiptCheck(ctx)
-		}
-		_, err := guarded.SaveCheckpointAtHead(ctx, lease, mutation.Key, mutation.Expected, mutation.Payload, base)
+		_, err := guarded.SaveCheckpointAtHead(ctx, lease, mutation.Key, mutation.Expected, mutation.Payload, *fallbackHead)
 		return err
 	}
 	keys := refresh.Locks()

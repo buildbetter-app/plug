@@ -495,7 +495,7 @@ func verifyImage(ctx context.Context, r Reader, source driver.Record, cert Certi
 	if !validHash(expected) {
 		return image, scopeclosure.ErrCoverage
 	}
-	raw, err := readRow(ctx, r, rowKey(source.Ref, source.Revision, "closure", overlay), source.Revision)
+	raw, err := readRow(ctx, r, rowKey(source.Ref, cert.Revision, "closure", overlay), cert.Revision)
 	if err != nil {
 		return image, err
 	}

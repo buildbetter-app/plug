@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
@@ -31,12 +32,30 @@ func (w *Writer) prepareCoverageRefresh(ctx context.Context, p *prepared, writes
 	if w.cfg.coverageRefresh == nil {
 		return nil, "", nil
 	}
-	if mutation.Key != driver.SourcePlaneWorkflowNamespaceV1 {
+	if mutation != nil && mutation.Key != driver.SourcePlaneWorkflowNamespaceV1 {
 		mutation = nil
 	}
 	needed := mutation != nil
 	for _, row := range writes {
-		needed = needed || row.kind == "edge"
+		if needed || row.kind == "edge" {
+			needed = true
+			break
+		}
+		if row.kind != "bead" {
+			continue
+		}
+		if row.deleted || len(row.before) == 0 {
+			needed = true
+			break
+		}
+		before, err := DecodeDocument(row.before)
+		if err != nil {
+			return nil, "", err
+		}
+		if coverageEndpoint(before) != coverageEndpoint(row.doc) || before.Project != row.doc.Project {
+			needed = true
+			break
+		}
 	}
 	if !needed {
 		return nil, "", nil
@@ -54,7 +73,7 @@ func (w *Writer) prepareCoverageRefresh(ctx context.Context, p *prepared, writes
 		return nil, "", err
 	}
 	base := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: view.Incarnation, Head: *view.At}
-	if err := base.Check(meta); err != nil {
+	if view.Incarnation != meta.Incarnation {
 		return nil, "", errStale
 	}
 	var changes []driver.Record
@@ -80,6 +99,11 @@ func (w *Writer) prepareCoverageRefresh(ctx context.Context, p *prepared, writes
 		err = errStale
 	}
 	return refresh, base.Head, err
+}
+
+func coverageEndpoint(doc Document) driver.EdgePropertyEndpoint {
+	status, _ := doc.Fields["status"].(string)
+	return driver.EdgePropertyEndpoint{Type: doc.Type, Status: status, Archived: doc.Archived}
 }
 
 func (w *Writer) protectedCoverage(ctx context.Context, req ProtectedApplyRequest) (*scopecoverage.Publication, error) {

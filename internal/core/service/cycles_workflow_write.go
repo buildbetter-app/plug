@@ -70,7 +70,7 @@ func (s *Service) linkWorkflowChecked(ctx context.Context, by model.PrincipalRef
 		if err != nil {
 			return port.WriteOutcome{}, mapped(err)
 		}
-		if err := scopemigration.PublishWorkflowCheckpoint(ctx, s.store, s.lease, head, mutation, s.ScopeSourceAdmission); err != nil {
+		if err := scopemigration.PublishWorkflowCheckpoint(ctx, s.store, s.lease, head, mutation, s.ScopeSourceAdmission, &head); err != nil {
 			return port.WriteOutcome{}, mapped(err)
 		}
 	}

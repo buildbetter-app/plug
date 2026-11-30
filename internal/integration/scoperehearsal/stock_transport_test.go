@@ -92,6 +92,9 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 	})
 	member := model.Ref{}
 	var committed model.Revision
+	hasNestedMember := func(row scopeclosure.Row) bool {
+		return row.Relation == "assigned" && row.Ancestor == "scope-old" && row.Member == "task-1" && row.Depth == 2
+	}
 	func() {
 		store := openSQLite(t, path)
 		defer store.Close()
@@ -102,7 +105,15 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		defer lease.Release(ctx)
 		publishNestedRestartScope(t, store, lease)
 		installed := identityOntology(t, store)
-		opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(installed))
+		var svc *service.Service
+		admission := func(ctx context.Context) (*workflow.ScopeSourceAdmission, error) {
+			return svc.ScopeSourceAdmission(ctx)
+		}
+		opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(installed),
+			pipeline.WithCoverageRefresh(func(ctx context.Context, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation) (*scopecoverage.Publication, error) {
+				return scopemigration.PrepareCoverageRefresh(ctx, store, base, changes, mutation, admission)
+			}),
+		)
 		writer := pipeline.New(store, lease, opts...)
 		cp, err := driver.RequireWorkflowCheckpointStore(store, lease)
 		if err != nil {
@@ -117,7 +128,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 			t.Fatal(err)
 		}
 		provider.WithIdentity(workflow.Alias, "default", proof.Commitment.Pins.Incarnation)
-		svc := service.New(store, lease, writer, service.WithOntology(installed), service.WithWorkflow(provider))
+		svc = service.New(store, lease, writer, service.WithOntology(installed), service.WithWorkflow(provider))
 		principal := model.PrincipalRef{Kind: "user", ID: "fixture"}
 		meta := model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("a", 32)}
 		created, err := svc.Create(ctx, principal, service.CreateRequest{Type: "team", Name: "Restart fixture"}, meta)
@@ -128,6 +139,45 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		before, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
 		if err != nil {
 			t.Fatal(err)
+		}
+		checkClosure := func(r driver.Reader, generation uint64) {
+			t.Helper()
+			at := *r.Snapshot().At
+			source, err := r.Get(ctx, []model.Ref{model.RefByID("ontology/test", model.Natural64(0))})
+			if err != nil || len(source) != 1 {
+				t.Fatalf("ontology source at %s: %v", at, err)
+			}
+			authored, err := service.DecodeOntologySource(source[0].Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiled, problems := service.CompileStoredOntology(ctx, r, source[0], authored)
+			if len(problems) != 0 {
+				t.Fatalf("CompileStoredOntology at %s: %+v", at, problems)
+			}
+			image, err := scopecoverage.ReadClosure(ctx, r, source[0], compiled, "")
+			if err != nil || image.Binding.WorkflowGeneration != generation || image.Binding.Revision != at ||
+				!slices.ContainsFunc(image.Rows, hasNestedMember) {
+				t.Fatalf("current nested closure at %s: %+v, %v", at, image, err)
+			}
+		}
+		func() {
+			r, err := store.Read(ctx, driver.View{Incarnation: proof.Commitment.Pins.Incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if *r.Snapshot().At != created.Revision {
+				t.Fatalf("ordinary endpoint create head: %s, want %s", *r.Snapshot().At, created.Revision)
+			}
+			checkClosure(r, before.Generation)
+		}()
+		closeHead := driver.CoreSnapshotExpectation{
+			StoreID: driver.StoreID(proof.Commitment.Pins.StoreID), Incarnation: proof.Commitment.Pins.Incarnation, Head: created.Revision,
+		}
+		_, _, observed, err := provider.OrdinaryCloseSnapshotAt(ctx, principal, []string{member.ID}, meta, closeHead)
+		if err != nil || observed.Key != driver.SourcePlaneWorkflowNamespaceV1 || observed.Expected != before.Generation {
+			t.Fatalf("host-backed ordinary close observation: %+v, %v", observed, err)
 		}
 		checkWorkflowPublication := func(before driver.Checkpoint, from *model.Ref, linked bool) driver.Checkpoint {
 			t.Helper()
@@ -159,22 +209,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 					t.Fatalf("workflow link needs fresh index facts: %+v, more=%v, %v", matches, more, err)
 				}
 			}
-			source, err := r.Get(ctx, []model.Ref{model.RefByID("ontology/test", model.Natural64(0))})
-			if err != nil || len(source) != 1 {
-				t.Fatalf("workflow publication missing ontology source: %v", err)
-			}
-			authored, err := service.DecodeOntologySource(source[0].Body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			compiled, problems := service.CompileStoredOntology(ctx, r, source[0], authored)
-			if len(problems) != 0 {
-				t.Fatalf("workflow publication missing current scope certificate: %+v", problems)
-			}
-			image, err := scopecoverage.ReadClosure(ctx, r, source[0], compiled, "")
-			if err != nil || image.Binding.WorkflowGeneration != after.Generation || image.Binding.Revision != cert.Generation {
-				t.Fatalf("workflow publication missing current closure: %+v, %v", image.Binding, err)
-			}
+			checkClosure(r, after.Generation)
 			return after
 		}
 		meta.Method, meta.IdempotencyKey = "x.workflow.invoke", strings.Repeat("b", 32)
@@ -257,9 +292,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		t.Fatalf("cold CompileStoredOntology problems: %+v", problems)
 	}
 	image, err := scopecoverage.ReadClosure(ctx, reader, rows[0], compiled, "")
-	if err != nil || !slices.ContainsFunc(image.Rows, func(row scopeclosure.Row) bool {
-		return row.Relation == "assigned" && row.Ancestor == "scope-old" && row.Member == "task-1" && row.Depth == 2
-	}) {
+	if err != nil || !slices.ContainsFunc(image.Rows, hasNestedMember) {
 		reader.Close()
 		t.Fatalf("missing nested scope after cold start: %+v, %v", image, err)
 	}
@@ -314,8 +347,10 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := deniedClient.Call(ctx, "bead.get", map[string]any{"id": model.NodeRefByID(member.ID)}, ""); err == nil {
-		t.Fatal("denied reopened point read succeeded")
+	reply, err := deniedClient.Call(ctx, "bead.get", map[string]any{"id": model.NodeRefByID(member.ID)}, "")
+	var denial *wire.Error
+	if !errors.As(err, &denial) || denial.Data.Code != "not_found" || len(reply.JSON) != 0 {
+		t.Fatalf("denied reopened point read: %s, %v", reply.JSON, err)
 	}
 }
 
