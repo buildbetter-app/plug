@@ -48,7 +48,8 @@ func heartbeatRequestHash(id, principal, agent string, meta model.WriteMeta) str
 	data, _ := json.Marshal(struct {
 		ID, Principal, Agent, Method, Project, Return string
 		DryRun                                        bool
-	}{id, principal, agent, "bead.heartbeat", meta.Project, meta.Return, meta.DryRun})
+		Scope                                         *model.ScopeSelector `json:",omitempty"`
+	}{id, principal, agent, "bead.heartbeat", meta.Project, meta.Return, meta.DryRun, meta.Scope})
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
 }

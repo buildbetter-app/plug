@@ -369,6 +369,11 @@ func requestHash(cs model.ChangeSet, meta model.WriteMeta) (string, error) {
 		err  error
 	)
 	if meta.GateAction == "" {
+		// Point writes without a codec partition bind their typed selector.
+		var scope *model.ScopeSelector
+		if meta.Project == "" {
+			scope = meta.Scope
+		}
 		// Keep the pre-gate request identity byte-for-byte compatible so a
 		// rolling restart can still replay receipts created by an older host.
 		// Omitted empty members keep older request hashes unchanged.
@@ -378,8 +383,9 @@ func requestHash(cs model.ChangeSet, meta model.WriteMeta) (string, error) {
 			ClaimNextIdentity       string `json:",omitempty"`
 			CompactionAfterID       string `json:",omitempty"`
 			DryRun                  bool
-			TargetStatus            *string `json:",omitempty"`
-		}{cs, meta.Method, meta.Project, meta.Return, meta.ClaimNextIdentity, meta.CompactionAfterID, meta.DryRun, meta.TargetStatus})
+			TargetStatus            *string              `json:",omitempty"`
+			Scope                   *model.ScopeSelector `json:",omitempty"`
+		}{cs, meta.Method, meta.Project, meta.Return, meta.ClaimNextIdentity, meta.CompactionAfterID, meta.DryRun, meta.TargetStatus, scope})
 	} else {
 		data, err = json.Marshal(struct {
 			ChangeSet                                      model.ChangeSet

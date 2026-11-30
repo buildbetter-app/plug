@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
@@ -271,6 +272,21 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "limit outside 1..1000"}}
 	}
 	meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, Scope: c.Meta.Scope, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
+	// Provider-owned point operations still need the private owner partition.
+	// Ordinary point writes go straight to target authorization in the Writer.
+	switch c.Method {
+	case "bead.get", "bead.update", "bead.claim", "bead.comment", "bead.close":
+		if meta.Scope != nil {
+			id, _ := p.refID()
+			if strings.HasPrefix(id.ID, workflowplugin.ItemPrefix) {
+				project, err := workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
+				if err != nil {
+					return nil, err
+				}
+				c.Meta.Project, meta.Project = project, project
+			}
+		}
+	}
 	memory, memoryCapable := svc.(MemoryService)
 	switch c.Method {
 	case "x.workflow.invoke":
@@ -280,17 +296,9 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		}
 		project := p.Project
 		if meta.Scope != nil {
-			resolver, ok := svc.(WorkflowScopeResolver)
-			if !ok {
-				return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "typed workflow scope resolution is unavailable"}}
-			}
-			var err error
-			project, err = resolver.ScopeWorkflowProject(ctx, c.Principal, *meta.Scope)
+			project, err = workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
 			if err != nil {
 				return nil, err
-			}
-			if project == "" {
-				project = meta.Scope.ID
 			}
 			meta.Project = project
 		}
@@ -610,6 +618,18 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 	default:
 		return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 	}
+}
+
+func workflowProjectForScope(ctx context.Context, svc Service, principal model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	resolver, ok := svc.(WorkflowScopeResolver)
+	if !ok {
+		return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "typed workflow scope resolution is unavailable"}}
+	}
+	project, err := resolver.ScopeWorkflowProject(ctx, principal, scope)
+	if err == nil && project == "" {
+		project = scope.ID
+	}
+	return project, err
 }
 
 func redactScopedWorkflowResult(v workflowplugin.InvokeResult) (json.RawMessage, error) {

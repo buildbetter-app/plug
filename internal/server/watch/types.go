@@ -73,6 +73,13 @@ type PresenceSource interface {
 	Snapshot(context.Context, model.PrincipalRef, string, string, string) ([]byte, error)
 }
 
+// ScopedPresenceSource checks whether the live session still owns the typed
+// scope carried in context before the watch publishes a cursor or frame.
+type ScopedPresenceSource interface {
+	PresenceSource
+	CheckPresenceWatch(context.Context, model.PrincipalRef, string, string) error
+}
+
 // Request is the trusted, domain-level input to Manager.Open. Principal is
 // stamped by the authentication boundary; it is never read from transport
 // metadata. Filter and Resource use the same canonical event vocabulary as
@@ -142,7 +149,7 @@ type Config struct {
 	Events      *serverevents.Service
 	Bindings    BindingSource
 	Views       ViewResolver
-	Presence    PresenceSource
+	Presence    PresenceSource // Typed presence watches require ScopedPresenceSource.
 	QueueSize   int
 	MaxLag      time.Duration
 	Coalesce    time.Duration

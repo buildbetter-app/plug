@@ -158,8 +158,13 @@ func (m *Manager) Open(ctx context.Context, request Request) (*Subscription, err
 			if request.Project == "" {
 				return nil, ErrInvalidRequest
 			}
-		} else if request.Project != "" || request.Scope.Validate() != nil {
-			return nil, ErrInvalidRequest
+		} else {
+			if request.Project != "" || request.Scope.Validate() != nil {
+				return nil, ErrInvalidRequest
+			}
+			if _, ok := m.config.Presence.(ScopedPresenceSource); !ok {
+				return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
+			}
 		}
 	}
 	if request.Principal.Kind == "" || request.Principal.ID == "" {
@@ -749,6 +754,9 @@ func (current *watch) presenceGapPoll(ctx context.Context, after string, binding
 	if err != nil {
 		return pollResult{}, err
 	}
+	if err := current.checkPresenceWatch(ctx, binding.Principal); err != nil {
+		return pollResult{}, err
+	}
 	encoded, err := service.Cursors.Encode(position, inner)
 	if err != nil {
 		return pollResult{}, err
@@ -782,6 +790,15 @@ func (current *watch) presenceGapPoll(ctx context.Context, after string, binding
 		}
 	}
 	return pollResult{page: page, position: position, changed: true}, nil
+}
+
+func (current *watch) checkPresenceWatch(ctx context.Context, principal model.PrincipalRef) error {
+	if current.request.Method != MethodPresenceWatch || current.request.Scope == (model.ScopeSelector{}) {
+		return nil
+	}
+	source := current.manager.config.Presence.(ScopedPresenceSource)
+	ctx = model.WithScope(ctx, current.request.Scope)
+	return source.CheckPresenceWatch(ctx, principal, current.request.Agent, current.request.SessionID)
 }
 
 func (current *watch) cursorBinding(binding Binding) (serverevents.CursorBinding, error) {
@@ -1004,6 +1021,9 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 		current.mu.Lock()
 		frame = *current.replacement
 		current.mu.Unlock()
+	}
+	if err := current.checkPresenceWatch(checkCtx, frame.binding.Principal); err != nil {
+		return Frame{}, current.fail(err)
 	}
 	// Validation and visibility bookkeeping can overlap session close too.
 	// The original lifetime, not its asynchronous callback, gates the handoff.

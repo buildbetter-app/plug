@@ -387,13 +387,28 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 	}
 }
 
+// presenceRevocationPolicy revokes point access after the configured resource
+// has passed its first read. It leaves the store head and session unchanged.
+type presenceRevocationPolicy struct {
+	armed, hidden *atomic.Bool
+}
+
+func (p presenceRevocationPolicy) AdmitPresence(context.Context, model.PrincipalRef, string) (bool, error) {
+	return true, nil
+}
+
+func (p presenceRevocationPolicy) CanRead(_ context.Context, _ model.PrincipalRef, bead service.Bead) (bool, error) {
+	if bead.ID == "task-1" && p.armed.Swap(false) {
+		p.hidden.Store(true)
+	}
+	return true, nil
+}
+
 func TestStockMarkedTypedPresence(t *testing.T) {
 	ctx := t.Context()
 	path, proof, _ := migratedShadow(t, 1)
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
-	var hideTask atomic.Bool
-	var revokeDuringList atomic.Bool
-	var taskChecks atomic.Int32
+	var hideTask, revokeDuringList atomic.Bool
 	installed := func() bool { return true }
 	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: installed})
 	sponsor := model.PrincipalRef{Kind: "user", ID: "user:presence-sponsor"}
@@ -411,9 +426,10 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 				return nil
 			},
 		},
+		PresencePolicy: presenceRevocationPolicy{armed: &revokeDuringList, hidden: &hideTask},
 		NodeReadAccess: func(_ context.Context, by model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
 			if by.Kind != agent.Kind || by.ID != agent.ID || by.Sponsor == nil || by.Sponsor.ID != sponsor.ID ||
-				ref.ID == "task-1" && (hideTask.Load() || revokeDuringList.Load() && taskChecks.Add(1) > 2) {
+				ref.ID == "task-1" && hideTask.Load() {
 				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 			}
 			return nil
@@ -479,37 +495,50 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 	revokeDuringList.Store(true)
 	_, err = selected.Call(ctx, "presence.list", nil, "")
 	var refusal *wire.Error
-	if !errors.As(err, &refusal) || refusal.Data.Code != "busy" || taskChecks.Load() < 3 {
-		t.Fatalf("in-flight member revocation: checks=%d err=%v", taskChecks.Load(), err)
+	if !errors.As(err, &refusal) || refusal.Data.Code != "busy" || !hideTask.Load() || revokeDuringList.Load() {
+		t.Fatalf("in-flight member revocation: %v", err)
 	}
-	revokeDuringList.Store(false)
+	hideTask.Store(false)
 
 	openWatch := func(meta map[string]any, from, wantCode string) string {
 		t.Helper()
 		params := map[string]any{"sessionId": session.SessionID, "from": from, "_meta": meta}
 		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "watch", "method": "presence.watch", "params": params})
-		request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/rpc/v1", bytes.NewReader(raw))
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, host.URL+"/rpc/v1", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
 		request.Header.Set("Authorization", "Bearer "+token.Token)
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("Plug-RPC", "1")
 		request.Header.Set("Plug-Session", session.SessionID)
-		recorder := httptest.NewRecorder()
-		rt.HTTPHandler.ServeHTTP(recorder, request)
+		response, err := host.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("presence.watch HTTP %d: %s", response.StatusCode, body)
+		}
 		var reply struct {
 			Result struct{ SubscriptionID string }
 			Error  *wire.Error
 		}
-		if err := json.Unmarshal(recorder.Body.Bytes(), &reply); err != nil {
-			t.Fatalf("presence.watch: %s (%v)", recorder.Body.Bytes(), err)
+		if err := json.Unmarshal(body, &reply); err != nil {
+			t.Fatalf("presence.watch: %s (%v)", body, err)
 		}
 		if wantCode != "" {
 			if reply.Error == nil || reply.Error.Data.Code != wantCode || reply.Result.SubscriptionID != "" {
-				t.Fatalf("presence.watch wanted %s: %s", wantCode, recorder.Body.Bytes())
+				t.Fatalf("presence.watch wanted %s: %s", wantCode, body)
 			}
 			return ""
 		}
 		if reply.Error != nil || reply.Result.SubscriptionID == "" {
-			t.Fatalf("presence.watch: %s", recorder.Body.Bytes())
+			t.Fatalf("presence.watch: %s", body)
 		}
 		return reply.Result.SubscriptionID
 	}

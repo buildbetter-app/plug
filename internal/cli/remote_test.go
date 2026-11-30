@@ -160,6 +160,11 @@ func TestRemoteScopeSelectorCutover(t *testing.T) {
 	if code := run("--project", "old", "--scope", "group/id"); code != 0 || out.Len() == 0 || diagnostic.Len() != 0 {
 		t.Fatalf("local usage: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
 	}
+	for _, project := range []string{"", " 	 "} {
+		if code := run("--project", project, "presence", "list"); code != 2 || !strings.Contains(diagnostic.String(), "--project must not be empty") {
+			t.Fatalf("blank project: status=%d stderr=%s", code, &diagnostic)
+		}
+	}
 	if probes.Load() != before {
 		t.Fatal("invalid commands contacted the peer")
 	}

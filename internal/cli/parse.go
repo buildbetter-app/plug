@@ -101,10 +101,6 @@ type Command struct {
 
 // Parse separates the connection/session configuration from one named command.
 func Parse(args []string) (Options, []string, error) {
-	return parseOptions(args, false)
-}
-
-func parseOptions(args []string, deferProjectCheck bool) (Options, []string, error) {
 	var o Options
 	fs := flag.NewFlagSet("plug", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -130,13 +126,13 @@ func parseOptions(args []string, deferProjectCheck bool) (Options, []string, err
 			o.scopeSet = true
 		}
 	})
-	if len(fs.Args()) == 0 && (!deferProjectCheck || !o.projectSet) {
+	if len(fs.Args()) == 0 {
 		return o, nil, ErrHelp
 	}
 	if o.serverSet && strings.TrimSpace(o.Server) == "" {
 		return o, nil, fmt.Errorf("--server must not be empty")
 	}
-	if !deferProjectCheck && !o.scopeSet && strings.TrimSpace(o.Project) == "" {
+	if o.projectSet && strings.TrimSpace(o.Project) == "" {
 		return o, nil, fmt.Errorf("--project must not be empty")
 	}
 	return o, fs.Args(), nil

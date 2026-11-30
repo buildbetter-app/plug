@@ -193,7 +193,7 @@ func (m *Manager) Snapshot(ctx context.Context, principal model.PrincipalRef, ag
 		return nil, failure("project_required", "supply a project for presence")
 	}
 	caller := Caller{Principal: principal, Agent: agent}
-	lifetime, err := m.SessionContext(ctx, caller, sessionID)
+	lifetime, err := m.sessionContext(ctx, caller, sessionID, scope)
 	if err != nil {
 		return nil, err
 	}

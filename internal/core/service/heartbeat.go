@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
@@ -27,8 +26,8 @@ func (s *Service) HeartbeatWithOutcome(ctx context.Context, by model.PrincipalRe
 	if err := s.admit(ctx, by); err != nil {
 		return port.HeartbeatOutcome{}, err
 	}
-	if strings.TrimSpace(meta.Project) == "" {
-		return port.HeartbeatOutcome{}, failure("project_required", "supply a project")
+	if err := s.requirePointWriteSelector(ctx, meta); err != nil {
+		return port.HeartbeatOutcome{}, err
 	}
 	if meta.IdempotencyKey == "" {
 		return port.HeartbeatOutcome{}, failure("invalid_params", "heartbeat requires an idempotency key")

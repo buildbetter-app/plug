@@ -324,6 +324,21 @@ func (m *Manager) CloseSession(ctx context.Context, caller Caller, id string) er
 // SessionContext is for a future watch owner. It proves ownership, renews
 // nothing, and cancels on close, expiry, manager shutdown or active lease loss.
 func (m *Manager) SessionContext(ctx context.Context, caller Caller, id string) (context.Context, error) {
+	return m.sessionContext(ctx, caller, id, nil)
+}
+
+// CheckPresenceWatch revalidates the watch's exact scope against its live
+// session, including current scope authorization, without collecting rows.
+func (m *Manager) CheckPresenceWatch(ctx context.Context, principal model.PrincipalRef, agent, id string) error {
+	scope := model.ScopeFromContext(ctx)
+	if scope == nil {
+		return failure(model.CodeScopeSelectorRequired, "supply a scope for presence")
+	}
+	_, err := m.sessionContext(ctx, Caller{Principal: principal, Agent: agent}, id, scope)
+	return err
+}
+
+func (m *Manager) sessionContext(ctx context.Context, caller Caller, id string, scope *model.ScopeSelector) (context.Context, error) {
 	ctx, cancel, caller, err := m.prepare(ctx, caller, "")
 	if err != nil {
 		return nil, err
@@ -338,6 +353,9 @@ func (m *Manager) SessionContext(ctx context.Context, caller Caller, id string) 
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if scope != nil && !e.belongsTo("", scope) {
+		return nil, failure("not_found", "live session was not found")
 	}
 	if err := m.admit(sessionScopeContext(ctx, e.scope), caller.Principal, e.project); err != nil {
 		if isAbsent(err) {

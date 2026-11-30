@@ -273,7 +273,14 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 			}
 		}
 		if !unscopedCreate {
-			return port.WriteOutcome{}, failure("project_required", "supply a project")
+			switch method {
+			case "bead.update", "bead.claim", "bead.comment", "bead.close", "bead.reopen", "bead.defer", "bead.cancel", "bead.fail":
+				if err := s.requirePointWriteSelector(ctx, meta); err != nil {
+					return port.WriteOutcome{}, err
+				}
+			default:
+				return port.WriteOutcome{}, failure("project_required", "supply a project")
+			}
 		}
 	}
 	meta.Method = method

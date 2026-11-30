@@ -25,7 +25,7 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 	if isServerCommand(args) {
 		return executeServer(ctx, args, out, errOut)
 	}
-	o, command, err := parseOptions(args, true)
+	o, command, err := Parse(args)
 	if errors.Is(err, ErrHelp) {
 		fmt.Fprint(out, Usage)
 		return 0
@@ -59,10 +59,6 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 	}
 	if o.scopeSet {
 		fmt.Fprintln(errOut, "invalid_params: --scope requires a migrated server")
-		return 2
-	}
-	if strings.TrimSpace(o.Project) == "" {
-		fmt.Fprintln(errOut, "--project must not be empty")
 		return 2
 	}
 	storage := file.storage
@@ -118,10 +114,6 @@ func runRemote(ctx context.Context, server, source string, o Options, command []
 			fmt.Fprintf(errOut, "%s: invalid_params: --scope requires a migrated server\n", source)
 			return 1
 		}
-	}
-	if strings.TrimSpace(o.Project) == "" {
-		fmt.Fprintln(errOut, "--project must not be empty")
-		return 2
 	}
 	remote, err := remoteClient(transport, o)
 	if err == nil {

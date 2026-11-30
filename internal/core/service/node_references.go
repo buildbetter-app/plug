@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
@@ -269,6 +270,28 @@ func (s *Service) authorizeNodeReference(ctx context.Context, by model.Principal
 		return failure("authz_not_installed", "scoped principals require an authorization plugin")
 	}
 	return nil
+}
+
+// requirePointWriteSelector admits the selector shape for an ordinary point
+// write. The Writer authorizes the immutable target with this scope in its
+// proposal, including for principals that cannot read the target or scope.
+func (s *Service) requirePointWriteSelector(ctx context.Context, meta model.WriteMeta) error {
+	if strings.TrimSpace(meta.Project) != "" {
+		return nil
+	}
+	if meta.Scope != nil {
+		if err := meta.Scope.Validate(); err != nil {
+			return failure("invalid_params", err.Error())
+		}
+		marked, err := s.nodeIdentityEnabled(ctx)
+		if err != nil {
+			return err
+		}
+		if marked {
+			return nil
+		}
+	}
+	return failure("project_required", "supply a project")
 }
 
 // ScopeWorkflowProject authorizes the target and returns its internal

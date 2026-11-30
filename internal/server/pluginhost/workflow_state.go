@@ -211,6 +211,9 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 	}
 	effective := catalog.Effective("")
 	for _, typ := range types {
+		if _, ok := effective.InitialStatus(typ); !ok {
+			return nil, &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow item type requires an active ontology declaration"}}
+		}
 		if err := effective.CheckUnscopedCreation(typ); err != nil {
 			return nil, err
 		}

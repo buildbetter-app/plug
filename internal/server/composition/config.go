@@ -105,6 +105,8 @@ type EventAuthorization interface {
 	coreevents.ResourceAuthorization
 }
 
+var _ watch.ScopedPresenceSource = (*collab.Manager)(nil)
+
 // Config describes one server composition. Driver and DSN are intentionally
 // separate so an invalid combination can be refused before any listener is
 // opened. UI is enabled for shared servers and disabled by in-process callers.
