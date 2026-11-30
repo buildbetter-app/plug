@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 )
@@ -62,10 +65,25 @@ func TestNodeNavigationRequiresLedgerDNSAndPublishedEpoch(t *testing.T) {
 }
 
 func TestNodeHTTPSResolutionUsesTrustedProxyEffectiveAuthority(t *testing.T) {
+	keys := authnapikey.New(authnapikey.Config{})
+	key, err := keys.Issue(model.PrincipalRef{Kind: "user", ID: "user:node-reader"}, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := authn.New(authn.Config{Provider: keys, Transport: authn.TransportConfig{
+		Mode: authn.TransportTrustedProxy, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("192.0.2.0/24")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := nodeHTTP{
 		authority: "ledger.example",
 		enabled:   func(context.Context) (bool, error) { return true, nil },
 		rpc: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Exercise the same admission as the real RPC handler on the node route's clone.
+			if _, err := a.AdmitHTTP(r); err != nil {
+				t.Fatalf("node RPC admission: %v", err)
+			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Fatal(err)
@@ -83,33 +101,36 @@ func TestNodeHTTPSResolutionUsesTrustedProxyEffectiveAuthority(t *testing.T) {
 			_, _ = w.Write([]byte(`{"result":{"id":"node-1","name":"Ledger node"}}`))
 		}),
 	}
-	a, err := authn.New(authn.Config{Transport: authn.TransportConfig{
-		Mode: authn.TransportTrustedProxy, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := httptest.NewRequest(http.MethodGet, "http://backend.invalid/active", nil)
-	r.RemoteAddr = "192.0.2.10:4000"
-	r.Header.Set("Plug-RPC", "1")
-	r.Header.Set("Accept", nodeMedia)
-	r.Header.Set("Forwarded", "for=198.51.100.7;proto=https;host=ledger.example")
-	a.PrepareRequest(r)
-	w := httptest.NewRecorder()
-	served := h.serve(w, r)
-	if !served || w.Code != http.StatusOK {
-		t.Fatalf("trusted node request served=%t status=%d body=%q", served, w.Code, w.Body.String())
-	}
-
-	untrusted := httptest.NewRequest(http.MethodGet, "http://backend.invalid/active", nil)
-	untrusted.RemoteAddr = "198.51.100.2:4000"
-	untrusted.Header = r.Header.Clone()
-	untrusted.Host = "backend.invalid"
-	a.PrepareRequest(untrusted)
-	denied := httptest.NewRecorder()
-	served = h.serve(denied, untrusted)
-	if !served || denied.Code != http.StatusNotFound {
-		t.Fatalf("untrusted forwarded node request served=%t status=%d", served, denied.Code)
+	// A real loopback listener attaches its local address to each request; a routed
+	// backend listener, and a request built outside a listener, have none.
+	loopbackListener := context.WithValue(t.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7788})
+	for _, tc := range []struct {
+		name, peer, scheme string
+		loopback           bool
+		want               int
+	}{
+		{"trusted HTTPS on a loopback listener", "127.0.0.1:4000", "https", true, http.StatusOK},
+		{"untrusted HTTPS on a loopback listener", "127.0.0.2:4000", "https", true, http.StatusNotFound},
+		{"trusted HTTP on a loopback listener", "127.0.0.1:4000", "http", true, http.StatusNotFound},
+		{"trusted HTTPS, no loopback listener", "192.0.2.10:4000", "https", false, http.StatusOK},
+		{"untrusted HTTPS, no loopback listener", "198.51.100.2:4000", "https", false, http.StatusNotFound},
+	} {
+		ctx := t.Context()
+		if tc.loopback {
+			ctx = loopbackListener
+		}
+		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://backend.invalid/active", nil)
+		r.RemoteAddr = tc.peer
+		r.Header.Set("Plug-RPC", "1")
+		r.Header.Set("Accept", nodeMedia)
+		r.Header.Set("Authorization", "Bearer "+key.Token)
+		r.Header.Set("Origin", "https://ledger.example")
+		r.Header.Set("Forwarded", "for=198.51.100.7;proto="+tc.scheme+";host=ledger.example")
+		a.PrepareRequest(r)
+		w := httptest.NewRecorder()
+		if served := h.serve(w, r); !served || w.Code != tc.want {
+			t.Fatalf("%s node request served=%t status=%d body=%q", tc.name, served, w.Code, w.Body.String())
+		}
 	}
 }
 

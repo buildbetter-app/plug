@@ -177,11 +177,12 @@ func (a *Authenticator) admitRequest(r *http.Request) (Identity, error) {
 
 func (a *Authenticator) checkHTTPPosture(r *http.Request) error {
 	r = a.PrepareRequest(r)
-	host, _, err := authority(EffectiveHost(r))
+	effective := EffectiveRequestFor(r)
+	host, _, err := authority(effective.Host)
 	if err != nil {
 		return ErrForbidden
 	}
-	peer := EffectiveClientIP(r)
+	peer := effective.ClientIP
 	if !peer.IsValid() {
 		return ErrForbidden
 	}
@@ -191,12 +192,21 @@ func (a *Authenticator) checkHTTPPosture(r *http.Request) error {
 		if err != nil || (!a.configured() && !localIP.IsLoopback()) {
 			return ErrForbidden
 		}
-		loopback = loopback || localIP.IsLoopback()
+		if localIP.IsLoopback() {
+			// A loopback bind can be just the proxy's backend hop. Exempt only
+			// that bind: on the plaintext backend, HTTPS can only come from
+			// validated forwarding. Match the socket peer against this
+			// authenticator's allowlist even if the request was already prepared.
+			proxiedHTTPS := a.transport.Mode == TransportTrustedProxy && r.TLS == nil &&
+				effective.TrustedProxy && effective.Scheme == "https" &&
+				trustedPeer(effective.SocketPeer, a.transport.TrustedProxies)
+			loopback = loopback || !proxiedHTTPS
+		}
 	}
 	if loopback && (!isLoopbackHost(host) || !peer.IsLoopback()) {
 		return ErrForbidden
 	}
-	if !loopback && EffectiveScheme(r) != "https" {
+	if !loopback && effective.Scheme != "https" {
 		return ErrForbidden
 	}
 	return nil

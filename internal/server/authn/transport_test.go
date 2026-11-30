@@ -2,6 +2,7 @@ package authn
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -83,6 +84,57 @@ func TestLegacyRequestsIgnoreForwardedHeaders(t *testing.T) {
 	got := EffectiveRequestFor(r)
 	if got.Scheme != "http" || got.Host != "localhost" || got.ClientIP.String() != "127.0.0.1" || got.TrustedProxy {
 		t.Fatalf("legacy effective request=%+v", got)
+	}
+}
+
+func TestLoopbackListenerTrustedProxyAdmission(t *testing.T) {
+	const (
+		backend        = "http://backend.invalid/rpc/v1"
+		tlsBackend     = "https://backend.invalid/rpc/v1"
+		proxyPeer      = "127.0.0.1:4444"
+		forwarded      = "for=198.51.100.7;host=plug.example.com"
+		forwardedHTTPS = forwarded + ";proto=https"
+	)
+	provider := providerFunc(func(context.Context, string) (model.PrincipalRef, error) {
+		return model.PrincipalRef{Kind: "user", ID: "user:test"}, nil
+	})
+	proxy := newAuthenticator(t, Config{Provider: provider, Transport: TransportConfig{
+		Mode: TransportTrustedProxy, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+	}})
+	legacy := newAuthenticator(t, Config{Provider: provider})
+	native := newAuthenticator(t, Config{Provider: provider, Transport: TransportConfig{Mode: TransportNativeTLS}})
+	local := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7788}
+	for _, tc := range []struct {
+		name                    string
+		auth                    *Authenticator
+		target, peer, forwarded string
+		want                    error
+	}{
+		{"trusted HTTPS", proxy, backend, proxyPeer, forwardedHTTPS, nil},
+		{"unlisted loopback peer", proxy, backend, "127.0.0.2:4444", forwardedHTTPS, ErrForbidden},
+		{"forwarded HTTP", proxy, backend, proxyPeer, forwarded + ";proto=http", ErrForbidden},
+		{"missing forwarded scheme", proxy, backend, proxyPeer, forwarded, ErrForbidden},
+		{"invalid forwarded scheme", proxy, backend, proxyPeer, forwarded + ";proto=ftp", ErrForbidden},
+		{"direct TLS is not forwarded HTTPS", proxy, tlsBackend, proxyPeer, forwarded, ErrForbidden},
+		{"loopback host still requires a loopback client", proxy, backend, proxyPeer, "for=198.51.100.7;host=localhost;proto=https", ErrForbidden},
+		{"legacy rejects an external host", legacy, tlsBackend, proxyPeer, forwardedHTTPS, ErrForbidden},
+		{"native TLS rejects an external host", native, tlsBackend, proxyPeer, forwardedHTTPS, ErrForbidden},
+		{"legacy admits local plain HTTP", legacy, "http://localhost/rpc/v1", proxyPeer, forwardedHTTPS, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.WithValue(t.Context(), http.LocalAddrContextKey, local)
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, tc.target, nil)
+			r.RemoteAddr = tc.peer
+			r.Header.Set("Plug-RPC", "1")
+			r.Header.Set("Authorization", "Bearer token")
+			r.Header.Set("Forwarded", tc.forwarded)
+			identity, err := tc.auth.AdmitHTTP(r)
+			if tc.want != nil {
+				assertDenied(t, identity, err, tc.want)
+			} else if err != nil || identity.Principal().ID != "user:test" {
+				t.Fatalf("admission identity=%+v err=%v", identity.Principal(), err)
+			}
+		})
 	}
 }
 

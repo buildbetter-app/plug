@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -251,6 +252,50 @@ func TestListenerPostureAndConfiguration(t *testing.T) {
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTrustedProxyLoopbackListenerUsesActualAdmissionAndDispatcher(t *testing.T) {
+	f := newFixture(t, true, false, httpjson.Config{})
+	data := message(t, "bead.ready", map[string]any{}, json.RawMessage(`1`))
+	for _, tc := range []struct {
+		name, prefix, scheme string
+		want                 int
+	}{
+		{"trusted HTTPS", "127.0.0.1/32", "https", http.StatusOK},
+		{"untrusted HTTPS", "127.0.0.2/32", "https", http.StatusForbidden},
+		{"trusted HTTP", "127.0.0.1/32", "http", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := authn.New(authn.Config{Provider: f.provider, Transport: authn.TransportConfig{
+				Mode: authn.TransportTrustedProxy, TrustedProxies: []netip.Prefix{netip.MustParsePrefix(tc.prefix)},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := httpjson.New(f.rpc, a, httpjson.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Use a real loopback connection so net/http sets LocalAddrContextKey.
+			server := httptest.NewServer(h)
+			defer server.Close()
+			r := f.request(t, data)
+			r.URL.Host = server.Listener.Addr().String()
+			r.Host = "backend.invalid"
+			r.Header.Set("X-Forwarded-Host", "plug.example.com")
+			r.Header.Set("X-Forwarded-For", "198.51.100.7")
+			r.Header.Set("X-Forwarded-Proto", tc.scheme)
+			if tc.want == http.StatusOK {
+				r.Header.Set("Origin", "https://plug.example.com")
+				result(t, f.send(t, r))
+			} else {
+				requireCode(t, f.send(t, r), tc.want, "forbidden")
+			}
+		})
+	}
+	if f.store.reads.Load() != 1 {
+		t.Fatal("only the trusted HTTPS request should reach the store")
 	}
 }
 
