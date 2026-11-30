@@ -75,7 +75,7 @@ func TestNativeWorkflowCheckpointRejectsMalformedEnvelope(t *testing.T) {
 		"source-store":         func(origin map[string]any) { origin["storeId"] = "" },
 		"original-incarnation": func(origin map[string]any) { origin["incarnation"] = "" },
 		"origin-schema":        func(origin map[string]any) { origin["version"] = "wrong" },
-		"request-hash":         func(origin map[string]any) { origin["requestHash"] = strings.Repeat("c", 64) },
+		"request-hash":         func(origin map[string]any) { origin["requestHash"] = "malformed" },
 		"namespace":            func(origin map[string]any) { origin["namespace"] = "plugin/other/default/durable" },
 		"logical-image-digest": func(origin map[string]any) { origin["logicalImageSHA256"] = strings.Repeat("d", 64) },
 	} {

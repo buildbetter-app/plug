@@ -140,7 +140,8 @@ func memberDigest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ArchiveTooLargeError reports the encoded native tar size and its limit.
+// ArchiveTooLargeError reports an encoded size or the measured staged bytes
+// that already exceeded the archive limit.
 type ArchiveTooLargeError struct {
 	ArchiveBytes int64
 	LimitBytes   int64
@@ -180,13 +181,25 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 	if err != nil {
 		return nil, dumpformat.Manifest{}, err
 	}
+	defer source.reader.Close()
+	return dumpFromSource(ctx, store, source, history, includeVersions)
+}
+
+func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSource, history string, includeVersions bool) ([]byte, dumpformat.Manifest, error) {
 	meta, reader, allocatorData := source.meta, source.reader, source.allocatorData
-	defer reader.Close()
+	materialBytes := int64(len(allocatorData))
+	admit := func(n int64) error {
+		materialBytes += n
+		if materialBytes > maxDumpBytes {
+			return &ArchiveTooLargeError{ArchiveBytes: materialBytes, LimitBytes: maxDumpBytes}
+		}
+		return nil
+	}
 
 	var records []nativeRecord
 	var cursor *driver.Cursor
 	for {
-		page, e := reader.Query(ctx, driver.Query{Limit: 10000, Cursor: cursor})
+		page, e := reader.Query(ctx, driver.Query{Limit: 1, Cursor: cursor})
 		if e != nil {
 			return nil, dumpformat.Manifest{}, e
 		}
@@ -200,7 +213,10 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 			if ref.IsID() && ref.Branch.IsZero() {
 				ref.Branch = model.Natural64(0)
 			}
-			records = append(records, nativeRecord{Ref: ref, Kind: record.Kind, Revision: record.Revision, Body: append(json.RawMessage(nil), record.Body...)})
+			if err := admit(int64(len(record.Body))); err != nil {
+				return nil, dumpformat.Manifest{}, err
+			}
+			records = append(records, nativeRecord{Ref: ref, Kind: record.Kind, Revision: record.Revision, Body: record.Body})
 		}
 		if page.NextCursor == nil {
 			break
@@ -219,7 +235,7 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 	// Missing blobs are deliberately omitted for compatibility with older
 	// native-only backups. Their restore remains valid, and reverse retains its
 	// typed invalid_source_evidence refusal instead of inventing provenance.
-	reverseBlobs, err := nativeReverseEvidenceBlobs(ctx, reader, records)
+	reverseBlobs, err := nativeReverseEvidenceBlobs(ctx, reader, records, admit)
 	if err != nil {
 		return nil, dumpformat.Manifest{}, err
 	}
@@ -231,7 +247,7 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 		return nil, dumpformat.Manifest{}, err
 	}
 	if includeVersions || epoch != nil {
-		versions, changesets, err = nativeDumpHistory(ctx, reader, meta, history, records)
+		versions, changesets, err = nativeDumpHistory(ctx, reader, meta, history, records, history == "head" && epoch == nil, admit)
 		if err != nil {
 			return nil, dumpformat.Manifest{}, err
 		}
@@ -252,19 +268,40 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 	}
 	sort.Slice(versions, func(i, j int) bool { return nativeVersionKey(versions[i]) < nativeVersionKey(versions[j]) })
 
+	// Recheck the encoded member sizes. In particular, retained versions encode
+	// byte slices as base64, and rebinding can expand a current record.
+	encodedBytes := int64(len(allocatorData))
+	for _, blob := range reverseBlobs {
+		encodedBytes += int64(len(blob))
+	}
+	for _, member := range members {
+		encodedBytes += int64(len(member))
+	}
+	encodeBounded := func(w io.Writer, value any) error {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		encodedBytes += int64(len(raw) + 1)
+		if encodedBytes > maxDumpBytes {
+			return &ArchiveTooLargeError{ArchiveBytes: encodedBytes, LimitBytes: maxDumpBytes}
+		}
+		_, err = w.Write(append(raw, '\n'))
+		return err
+	}
 	var recordData, versionData, changesetData bytes.Buffer
 	for _, record := range records {
-		if err := encodeLine(&recordData, record); err != nil {
+		if err := encodeBounded(&recordData, record); err != nil {
 			return nil, dumpformat.Manifest{}, err
 		}
 	}
 	for _, version := range versions {
-		if err := encodeLine(&versionData, version); err != nil {
+		if err := encodeBounded(&versionData, version); err != nil {
 			return nil, dumpformat.Manifest{}, err
 		}
 	}
 	for _, changeset := range changesets {
-		if err := encodeLine(&changesetData, changeset); err != nil {
+		if err := encodeBounded(&changesetData, changeset); err != nil {
 			return nil, dumpformat.Manifest{}, err
 		}
 	}
@@ -423,7 +460,7 @@ func openNativeDumpSource(ctx context.Context, store driver.Store) (result nativ
 	return nativeDumpSource{meta: meta, reader: reader, allocatorProfile: allocatorSnapshot.Version, allocatorData: allocatorData, workflowCheckpoint: workflowCheckpoint}, nil
 }
 
-func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Meta, history string, records []nativeRecord) ([]driver.Version, []model.Changeset, error) {
+func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Meta, history string, records []nativeRecord, latestOnly bool, admit func(int64) error) ([]driver.Version, []model.Changeset, error) {
 	refs := make(map[string]model.Ref, len(records))
 	for _, record := range records {
 		key, e := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &record.Ref})
@@ -444,14 +481,25 @@ func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Me
 		changesCursor = &driver.Cursor{Incarnation: meta.Incarnation, Revision: meta.HistoryFloor, Method: "changesets"}
 	}
 	for {
-		entries, e := reader.Changesets(ctx, changesCursor, 10000)
+		entries, e := reader.Changesets(ctx, changesCursor, 1)
 		if e != nil {
 			return nil, nil, e
 		}
 		if len(entries) == 0 {
 			break
 		}
-		changesets = append(changesets, entries...)
+		if !latestOnly {
+			for _, entry := range entries {
+				raw, err := json.Marshal(entry)
+				if err != nil {
+					return nil, nil, err
+				}
+				if err := admit(int64(len(raw) + 1)); err != nil {
+					return nil, nil, err
+				}
+			}
+			changesets = append(changesets, entries...)
+		}
 		for _, entry := range entries {
 			for _, change := range entry.Changes {
 				key, ce := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &change.Ref})
@@ -462,9 +510,6 @@ func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Me
 		}
 		last := entries[len(entries)-1].Revision
 		changesCursor = &driver.Cursor{Incarnation: meta.Incarnation, Revision: last, Method: "changesets"}
-		if len(entries) < 10000 {
-			break
-		}
 	}
 
 	var versions []driver.Version
@@ -475,16 +520,32 @@ func nativeDumpHistory(ctx context.Context, reader driver.Reader, meta driver.Me
 	sort.Strings(refKeys)
 	for _, key := range refKeys {
 		var versionCursor *driver.Cursor
+		var latest *driver.Version
 		for {
-			page, e := reader.Versions(ctx, refs[key], driver.PageReq{Limit: 10000, Cursor: versionCursor})
+			page, e := reader.Versions(ctx, refs[key], driver.PageReq{Limit: 1, Cursor: versionCursor})
 			if e != nil {
 				return nil, nil, e
 			}
-			versions = append(versions, page.Items...)
+			for _, version := range page.Items {
+				if latestOnly {
+					latest = &version
+					continue
+				}
+				if err := admit(int64(len(version.Body) + len(version.Patch))); err != nil {
+					return nil, nil, err
+				}
+				versions = append(versions, version)
+			}
 			if page.NextCursor == nil {
 				break
 			}
 			versionCursor = page.NextCursor
+		}
+		if latest != nil {
+			if err := admit(int64(len(latest.Body) + len(latest.Patch))); err != nil {
+				return nil, nil, err
+			}
+			versions = append(versions, *latest)
 		}
 	}
 	return versions, changesets, nil
@@ -507,7 +568,7 @@ func latestNativeVersions(versions []driver.Version) ([]driver.Version, error) {
 	return versions, nil
 }
 
-func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, records []nativeRecord) (map[string][]byte, error) {
+func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, records []nativeRecord, admit func(int64) error) (map[string][]byte, error) {
 	digests, joined := nativeReverseEvidenceDigests(records)
 	paths := make([]string, 0, len(digests))
 	for digest := range digests {
@@ -515,6 +576,31 @@ func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, recor
 	}
 	sort.Strings(paths)
 	result := make(map[string][]byte, len(paths))
+	streams, streaming := reader.(driver.BlobStreamReader)
+	if streaming {
+		available := paths[:0]
+		// Admit the aggregate on the pinned snapshot before reading any evidence body.
+		for _, digest := range paths {
+			r, size, err := streams.OpenBlob(ctx, driver.Hash(digest))
+			if err != nil {
+				if joined {
+					return nil, err
+				}
+				continue
+			}
+			if err := r.Close(); err != nil {
+				return nil, err
+			}
+			if size < 0 {
+				return nil, fmt.Errorf("native evidence blob has negative size")
+			}
+			if err := admit(size); err != nil {
+				return nil, err
+			}
+			available = append(available, digest)
+		}
+		paths = available
+	}
 	for _, digest := range paths {
 		data, err := reader.Blob(ctx, driver.Hash(digest))
 		if err != nil || memberDigest(data) != digest {
@@ -522,6 +608,11 @@ func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, recor
 				return nil, fmt.Errorf("joined reverse evidence blob %s is unavailable or changed", digest)
 			}
 			continue
+		}
+		if !streaming {
+			if err := admit(int64(len(data))); err != nil {
+				return nil, err
+			}
 		}
 		result[digest] = data
 	}
@@ -623,15 +714,6 @@ func nativeRecordKey(record nativeRecord) string {
 func nativeVersionKey(version driver.Version) string {
 	key := nativeRecordKey(nativeRecord{Ref: version.Ref})
 	return key + "\x00" + version.Revision.String()
-}
-
-func encodeLine(w io.Writer, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(append(data, '\n'))
-	return err
 }
 
 func writeTar(paths []string, members map[string][]byte) ([]byte, error) {
@@ -800,51 +882,14 @@ func (m *Manager) DumpPage(ctx context.Context, history, cursor string, pageSize
 		return DumpPage{}, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 	}
 	snapshot, found := m.dumps[dumpID]
-	data := snapshot.data
 	if dumpID == "" {
-		if history == "head" {
-			estimated, estimateErr := estimateNativeHeadArchive(ctx, m.store)
-			if estimateErr != nil {
-				return DumpPage{}, estimateErr
-			}
-			if estimated.normalBytes > maxDumpBytes || estimated.streamBytes > maxDumpBytes {
-				snapshot, err = m.streamHeadDump(ctx, pageSize)
-				if err == nil {
-					data = nil
-				} else {
-					var streamedTooLarge *ArchiveTooLargeError
-					if errors.As(err, &streamedTooLarge) {
-						return DumpPage{}, archiveTooLargeError(streamedTooLarge)
-					}
-					return DumpPage{}, err
-				}
-			} else {
-				data, _, err = Dump(ctx, m.store, history)
-			}
-		} else {
-			data, _, err = Dump(ctx, m.store, history)
-		}
+		snapshot, err = m.captureDumpSnapshot(ctx, history, pageSize)
 		if err != nil {
 			var oversized *ArchiveTooLargeError
-			if !errors.As(err, &oversized) {
-				return DumpPage{}, err
-			}
-			if history == "head" {
-				snapshot, err = m.streamHeadDump(ctx, pageSize)
-				if err == nil {
-					data = nil
-				} else {
-					var streamedTooLarge *ArchiveTooLargeError
-					if errors.As(err, &streamedTooLarge) {
-						return DumpPage{}, archiveTooLargeError(streamedTooLarge)
-					}
-					return DumpPage{}, err
-				}
-			} else {
+			if errors.As(err, &oversized) {
 				return DumpPage{}, archiveTooLargeError(oversized)
 			}
-		} else {
-			snapshot = dumpSnapshot{data: data, size: int64(len(data)), history: history, pageSize: pageSize, digest: memberDigest(data)}
+			return DumpPage{}, err
 		}
 		if err := m.verifyPresence(ctx, "admin.dump", snapshot.digest, presence); err != nil {
 			if snapshot.file != nil {
@@ -866,7 +911,7 @@ func (m *Manager) DumpPage(ctx context.Context, history, cursor string, pageSize
 	}
 	size := snapshot.size
 	if snapshot.file == nil {
-		size = int64(len(data))
+		size = int64(len(snapshot.data))
 	}
 	pageCount := (uint64(size) + uint64(pageSize) - 1) / uint64(pageSize)
 	if page >= pageCount || page > math.MaxUint64/uint64(pageSize) {
@@ -879,7 +924,7 @@ func (m *Manager) DumpPage(ctx context.Context, history, cursor string, pageSize
 	}
 	chunk := make([]byte, int(end-start))
 	if snapshot.file == nil {
-		copy(chunk, data[start:end])
+		copy(chunk, snapshot.data[start:end])
 	} else if _, err := snapshot.file.ReadAt(chunk, int64(start)); err != nil && !(errors.Is(err, io.EOF) && int64(start)+int64(len(chunk)) == size) {
 		return DumpPage{}, err
 	}
@@ -896,231 +941,24 @@ func archiveTooLargeError(err *ArchiveTooLargeError) error {
 	return &model.Error{Data: model.ErrorData{Code: model.ErrorCode(err.Code()), Hint: err.Error(), Details: map[string]any{"archiveBytes": err.ArchiveBytes, "limitBytes": err.LimitBytes}}}
 }
 
-type nativeHeadArchiveEstimate struct {
-	streamBytes int64
-	normalBytes int64
-}
-
-func estimateNativeHeadArchive(ctx context.Context, store driver.Store) (nativeHeadArchiveEstimate, error) {
-	source, err := openNativeDumpSource(ctx, store)
+func (m *Manager) captureDumpSnapshot(ctx context.Context, history string, pageSize int) (dumpSnapshot, error) {
+	source, err := openNativeDumpSource(ctx, m.store)
 	if err != nil {
-		return nativeHeadArchiveEstimate{}, err
+		return dumpSnapshot{}, err
 	}
 	defer source.reader.Close()
-	memberSizes := map[string]int64{
-		"config/sources.json":            int64(len([]byte("{\"source\":\"plug\",\"history\":\"head\"}\n"))),
-		"records/native.ndjson":          0,
-		"versions.ndjson":                0,
-		"changesets.ndjson":              0,
-		dumpformat.NativeAllocatorMember: int64(len(source.allocatorData)),
+	data, _, err := dumpFromSource(ctx, m.store, source, history, true)
+	if err == nil {
+		return dumpSnapshot{data: data, size: int64(len(data)), history: history, pageSize: pageSize, digest: memberDigest(data)}, nil
 	}
-	var recordBytes int64
-	var recordCount int
-	refs := map[string]model.Ref{}
-	evidenceDigests := map[string]bool{}
-	joinedEvidence := false
-	var cursor *driver.Cursor
-	for {
-		page, queryErr := source.reader.Query(ctx, driver.Query{Limit: 1, Cursor: cursor})
-		if queryErr != nil {
-			return nativeHeadArchiveEstimate{}, queryErr
-		}
-		for _, row := range page.Items {
-			ref := row.Ref
-			if ref.IsID() && ref.Branch.IsZero() {
-				ref.Branch = model.Natural64(0)
-			}
-			recordCount++
-			key, keyErr := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &ref})
-			if keyErr != nil {
-				return nativeHeadArchiveEstimate{}, keyErr
-			}
-			refs[key] = ref
-			data, marshalErr := json.Marshal(nativeRecord{Ref: ref, Kind: row.Kind, Revision: row.Revision, Body: row.Body})
-			if marshalErr != nil {
-				return nativeHeadArchiveEstimate{}, marshalErr
-			}
-			recordBytes += int64(len(data) + 1)
-			if row.Ref.ID == "restore/archive" {
-				digests, joined := nativeReverseEvidenceDigests([]nativeRecord{{Ref: row.Ref, Kind: row.Kind, Body: row.Body}})
-				for digest := range digests {
-					evidenceDigests[digest] = true
-				}
-				joinedEvidence = joinedEvidence || joined
-			}
-		}
-		if page.NextCursor == nil {
-			break
-		}
-		cursor = page.NextCursor
+	var oversized *ArchiveTooLargeError
+	if history != "head" || !errors.As(err, &oversized) {
+		return dumpSnapshot{}, err
 	}
-	// records/native.ndjson is one tar member. Account for its complete
-	// newline-delimited body once, rather than adding a header and padding for
-	// every row. The prior per-row estimate could route ordinary bounded heads
-	// through the streamed writer even when their encoded archive was small.
-	memberSizes["records/native.ndjson"] = recordBytes
-	// The live-size stream is a head image. Its history members are always
-	// empty, so this member set describes the exact streamed output. The
-	// ordinary bounded Dump path can retain latest versions, including deleted
-	// records found only through changesets. Include those references in a
-	// separate normal-path estimate to route oversized exports before Dump
-	// materializes its bytes.Buffer.
-	var changesCursor *driver.Cursor
-	if !source.meta.HistoryFloor.IsZero() {
-		changesCursor = &driver.Cursor{Incarnation: source.meta.Incarnation, Revision: source.meta.HistoryFloor, Method: "changesets"}
-	}
-	for {
-		entries, changesErr := source.reader.Changesets(ctx, changesCursor, 10000)
-		if changesErr != nil {
-			return nativeHeadArchiveEstimate{}, changesErr
-		}
-		if len(entries) == 0 {
-			break
-		}
-		for _, entry := range entries {
-			for _, change := range entry.Changes {
-				key, keyErr := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &change.Ref})
-				if keyErr == nil {
-					refs[key] = change.Ref
-				}
-			}
-		}
-		last := entries[len(entries)-1].Revision
-		changesCursor = &driver.Cursor{Incarnation: source.meta.Incarnation, Revision: last, Method: "changesets"}
-		if len(entries) < 10000 {
-			break
-		}
-	}
-	type versionEstimate struct {
-		revision uint64
-		bytes    int64
-	}
-	latestVersions := map[string]versionEstimate{}
-	refKeys := make([]string, 0, len(refs))
-	for key := range refs {
-		refKeys = append(refKeys, key)
-	}
-	sort.Strings(refKeys)
-	for _, key := range refKeys {
-		var versionCursor *driver.Cursor
-		for {
-			page, versionsErr := source.reader.Versions(ctx, refs[key], driver.PageReq{Limit: 10000, Cursor: versionCursor})
-			if versionsErr != nil {
-				return nativeHeadArchiveEstimate{}, versionsErr
-			}
-			for _, version := range page.Items {
-				data, marshalErr := json.Marshal(version)
-				if marshalErr != nil {
-					return nativeHeadArchiveEstimate{}, marshalErr
-				}
-				revision, revisionErr := version.Revision.Uint64()
-				if revisionErr != nil {
-					return nativeHeadArchiveEstimate{}, revisionErr
-				}
-				if prior, exists := latestVersions[key]; !exists || revision >= prior.revision {
-					latestVersions[key] = versionEstimate{revision: revision, bytes: int64(len(data) + 1)}
-				}
-			}
-			if page.NextCursor == nil {
-				break
-			}
-			versionCursor = page.NextCursor
-		}
-	}
-	var normalVersionBytes int64
-	for _, version := range latestVersions {
-		normalVersionBytes += version.bytes
-	}
-	if source.workflowCheckpoint != nil {
-		checkpoint, encodeErr := dumpformat.EncodeNativeWorkflowCheckpoint(*source.workflowCheckpoint)
-		if encodeErr != nil {
-			return nativeHeadArchiveEstimate{}, encodeErr
-		}
-		if len(checkpoint) > dumpformat.MaxNativeWorkflowCheckpointMemberBytes {
-			return nativeHeadArchiveEstimate{}, fmt.Errorf("native workflow checkpoint member exceeds buffer bound")
-		}
-		memberSizes[dumpformat.NativeWorkflowCheckpointMember] = int64(len(checkpoint))
-	}
-	epoch, epochErr := scopemigration.IdentityEpoch(ctx, store, source.reader)
-	if epochErr != nil {
-		return nativeHeadArchiveEstimate{}, epochErr
-	}
-	if epoch != nil {
-		rows, rowsErr := source.reader.DerivedRows(ctx, driver.DerivedReferenceIndex, "identity/v1/")
-		if rowsErr != nil {
-			return nativeHeadArchiveEstimate{}, rowsErr
-		}
-		identityData, identityErr := dumpformat.EncodeNativeIdentityMember(rows, source.meta.Head)
-		if identityErr != nil {
-			return nativeHeadArchiveEstimate{}, identityErr
-		}
-		if len(identityData) > dumpformat.MaxNativeHeadIdentityBytes {
-			return nativeHeadArchiveEstimate{}, fmt.Errorf("native identity member exceeds buffer bound")
-		}
-		memberSizes[dumpformat.NativeIdentityMember] = int64(len(identityData))
-	}
-	if streams, ok := source.reader.(driver.BlobStreamReader); ok {
-		for digest := range evidenceDigests {
-			r, blobSize, blobErr := streams.OpenBlob(ctx, driver.Hash(digest))
-			if errors.Is(blobErr, driver.ErrNotFound) && !joinedEvidence {
-				continue
-			}
-			if blobErr != nil {
-				return nativeHeadArchiveEstimate{}, blobErr
-			}
-			if closeErr := r.Close(); closeErr != nil {
-				return nativeHeadArchiveEstimate{}, closeErr
-			}
-			if blobSize < 0 || blobSize > MaxReverseArchiveBytes {
-				return nativeHeadArchiveEstimate{}, fmt.Errorf("native evidence blob exceeds streamed archive ceiling")
-			}
-			memberSizes["blobs/"+digest] = blobSize
-		}
-	} else if len(evidenceDigests) != 0 {
-		return nativeHeadArchiveEstimate{}, fmt.Errorf("native evidence size estimate requires blob streams")
-	}
-	archiveSize := func(members map[string]int64, versionCount int) (int64, error) {
-		files := make(map[string]dumpformat.File, len(members))
-		placeholder := memberDigest(nil)
-		for path, memberSize := range members {
-			digest := placeholder
-			if strings.HasPrefix(path, "blobs/") {
-				digest = strings.TrimPrefix(path, "blobs/")
-			}
-			files[path] = dumpformat.File{SHA256: digest, Size: memberSize}
-		}
-		manifest := nativeDumpManifest(source, "head", placeholder, files, recordCount, versionCount, 0)
-		manifestData, marshalErr := json.Marshal(manifest)
-		if marshalErr != nil {
-			return 0, marshalErr
-		}
-		size := int64(1024) + tarMemberSize(int64(len(manifestData)+1))
-		for _, memberSize := range members {
-			size += tarMemberSize(memberSize)
-		}
-		return size, nil
-	}
-	streamSize, err := archiveSize(memberSizes, 0)
-	if err != nil {
-		return nativeHeadArchiveEstimate{}, err
-	}
-	normalMembers := make(map[string]int64, len(memberSizes))
-	for path, memberSize := range memberSizes {
-		normalMembers[path] = memberSize
-	}
-	normalMembers["versions.ndjson"] = normalVersionBytes
-	normalSize, err := archiveSize(normalMembers, len(latestVersions))
-	if err != nil {
-		return nativeHeadArchiveEstimate{}, err
-	}
-	return nativeHeadArchiveEstimate{streamBytes: streamSize, normalBytes: normalSize}, nil
+	return m.streamHeadDump(driver.WithNativeReverseRead(ctx), source, pageSize)
 }
 
-func tarMemberSize(size int64) int64 {
-	return 512 + (size+511)/512*512
-}
-
-func (m *Manager) streamHeadDump(ctx context.Context, pageSize int) (dumpSnapshot, error) {
+func (m *Manager) streamHeadDump(ctx context.Context, source nativeDumpSource, pageSize int) (dumpSnapshot, error) {
 	file, err := os.CreateTemp("", "plug-native-head-dump-*")
 	if err != nil {
 		return dumpSnapshot{}, err
@@ -1132,10 +970,9 @@ func (m *Manager) streamHeadDump(ctx context.Context, pageSize int) (dumpSnapsho
 			_ = os.Remove(file.Name())
 		}
 	}()
-	if _, err := WriteNativeHead(ctx, m.store, file); err != nil {
-		return dumpSnapshot{}, err
-	}
-	if err := file.Sync(); err != nil {
+	hash := sha256.New()
+	out := io.MultiWriter(file, hash)
+	if _, err := writeNativeHeadFromSource(ctx, m.store, source, out, MaxReverseArchiveBytes, MaxReverseArchiveBytes, MaxReverseArchiveBytes, true); err != nil {
 		return dumpSnapshot{}, err
 	}
 	info, err := file.Stat()
@@ -1144,16 +981,6 @@ func (m *Manager) streamHeadDump(ctx context.Context, pageSize int) (dumpSnapsho
 	}
 	if info.Size() > MaxReverseArchiveBytes {
 		return dumpSnapshot{}, &ArchiveTooLargeError{ArchiveBytes: info.Size(), LimitBytes: MaxReverseArchiveBytes}
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return dumpSnapshot{}, err
-	}
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return dumpSnapshot{}, err
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return dumpSnapshot{}, err
 	}
 	keep = true
 	return dumpSnapshot{file: file, size: info.Size(), history: "head", pageSize: pageSize, digest: hex.EncodeToString(hash.Sum(nil))}, nil
@@ -1725,13 +1552,13 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 		}
 	}
-	if projection := archive.Manifest().NativeReverseProjection; projection != nil {
-		if streamed != nil {
-			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: "streamed native reverse projection is unsupported"}}
+	manifest := archive.Manifest()
+	checkpoint, checkpointBound, expansion, err := prepareNativeRestoreAttachments(ctx, archive, records, streamed)
+	if err != nil {
+		if restoreInterrupted(err) {
+			return model.Changeset{}, err
 		}
-		if err := expandReverseProjection(records, projection); err != nil {
-			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
-		}
+		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 	}
 	allocatorSnapshot, err := decodeAllocatorSnapshot(archive)
 	if err != nil {
@@ -1751,6 +1578,15 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 	}
 	if m.lease == nil {
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "lease_not_held", Hint: "restore requires an active storage lease"}}
+	}
+	var recordSpool *os.File
+	if streamed != nil {
+		recordSpool, err = os.CreateTemp("", "plug-native-restore-records-*")
+		if err != nil {
+			return model.Changeset{}, err
+		}
+		defer os.Remove(recordSpool.Name())
+		defer recordSpool.Close()
 	}
 	tx, err := m.store.Write(ctx, m.lease)
 	if err != nil {
@@ -1823,45 +1659,58 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 	if err := allocatorRestore.RestoreNativeAllocators(ctx, allocatorSnapshot); err != nil {
 		return model.Changeset{}, restoreAdmissionError(err)
 	}
-	if checkpointData, present := archive.NativeMember(dumpformat.NativeWorkflowCheckpointMember); present {
-		checkpoint, decodeErr := dumpformat.DecodeNativeWorkflowCheckpoint(checkpointData)
-		if decodeErr != nil {
-			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: decodeErr.Error()}}
-		}
+	var reboundEnvelopeDigest string
+	if checkpoint.Generation != 0 {
 		checkpointRestore, supported := tx.(driver.NativeRestoreCheckpointTx)
 		if !supported {
 			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: "native workflow checkpoint restore capability is unsupported"}}
 		}
-		checkpoint.Payload, err = rebindWorkflowCheckpointPayload(checkpoint.Generation, checkpoint.Payload, prepared.Incarnation, archive.Manifest().NativeStoreID, archive.Manifest().NativeIncarnation)
-		if err != nil {
-			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		if checkpointBound {
+			checkpoint.Payload, err = rebindWorkflowCheckpointPayload(checkpoint.Generation, checkpoint.Payload, prepared.Incarnation, manifest.NativeStoreID, manifest.NativeIncarnation)
+			if err != nil {
+				return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+			}
+			if checkpoint.Generation == 1 {
+				reboundEnvelopeDigest = memberDigest(checkpoint.Payload)
+			}
 		}
 		if err := checkpointRestore.StageNativeRestoreCheckpoint(ctx, checkpoint.Key, checkpoint.Generation, checkpoint.Payload); err != nil {
 			return model.Changeset{}, restoreAdmissionError(err)
 		}
 	}
-	if archive.Native() && streamed == nil {
-		if err := rebindNativeReverseEvidence(records, prepared.Incarnation); err != nil {
-			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+	publish := func(record driver.Record) error {
+		if err := expansion.expand(&record); err != nil {
+			return &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 		}
+		if archive.Native() {
+			if err := rebindNativeReverseEvidence(&record, prepared.Incarnation, reboundEnvelopeDigest); err != nil {
+				return &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+			}
+		}
+		return pipeline.PutSourceRecord(ctx, tx, record)
 	}
 	if streamed != nil {
-		err = visitNativeStreamRecords(ctx, streamed, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
-			rebound := []driver.Record{record}
-			if err := rebindNativeReverseEvidence(rebound, prepared.Incarnation); err != nil {
-				return err
-			}
-			return pipeline.PutSourceRecord(ctx, tx, rebound[0])
-		})
-		if err != nil {
+		recordTx, ok := tx.(driver.NativeRestoreRecordTx)
+		if !ok {
+			return model.Changeset{}, fmt.Errorf("%w: streamed native restore records", driver.ErrUnsupported)
+		}
+		if err := recordTx.UseNativeRestoreRecordSpool(ctx, recordSpool); err != nil {
+			return model.Changeset{}, err
+		}
+		if err := visitNativeStreamRecords(ctx, streamed, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+			return publish(record)
+		}); err != nil {
 			return model.Changeset{}, err
 		}
 	} else {
-		for i := range records {
-			if err := pipeline.PutSourceRecord(ctx, tx, records[i]); err != nil {
+		for _, record := range records {
+			if err := publish(record); err != nil {
 				return model.Changeset{}, err
 			}
 		}
+	}
+	if err := expansion.complete(); err != nil {
+		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 	}
 	if streamed != nil {
 		stream, ok := tx.(driver.NativeRestoreBlobTx)
@@ -1944,6 +1793,9 @@ func streamNativeRecordInventory(ctx context.Context, stream *dumpformat.NativeH
 	var ontology []driver.Record
 	if err := visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
 		if record.Kind == "ontology" {
+			if len(ontology) != 0 {
+				return fmt.Errorf("multiple protected ontology sources without a selected source identity")
+			}
 			ontology = append(ontology, record)
 		}
 		return nil
@@ -2036,43 +1888,139 @@ func checkHeadRestoreMigration(records []driver.Record) error {
 	return nil
 }
 
-func rebindNativeReverseEvidence(records []driver.Record, incarnation string) error {
-	for i := range records {
-		if records[i].Ref.ID == driver.SourcePlaneCommitRecordID && records[i].Kind == "instance_config" {
-			var binding driver.SourcePlaneCommitBindingV1
-			if err := json.Unmarshal(records[i].Body, &binding); err != nil {
-				return err
-			}
-			binding.Incarnation = incarnation
-			binding.Revision = model.Natural64(1)
-			for j := range binding.Providers {
-				binding.Providers[j].Origin.Incarnation = incarnation
-			}
-			body, err := json.Marshal(binding)
-			if err != nil {
-				return err
-			}
-			records[i].Body = body
+func prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Archive, records []driver.Record, stream *dumpformat.NativeHeadStream) (dumpformat.NativeWorkflowCheckpoint, bool, *reverseProjectionExpansion, error) {
+	manifest := archive.Manifest()
+	var checkpoint dumpformat.NativeWorkflowCheckpoint
+	var origin *driver.SourcePlaneOriginBindingV1
+	if data, present := archive.NativeMember(dumpformat.NativeWorkflowCheckpointMember); present {
+		var err error
+		checkpoint, err = dumpformat.DecodeNativeWorkflowCheckpoint(data)
+		if err != nil {
+			return checkpoint, false, nil, err
 		}
-		if records[i].Ref.ID != "restore/archive" || records[i].Kind != "restore-archive" {
-			continue
+		origin, err = dumpformat.NativeWorkflowCheckpointOrigin(checkpoint.Generation, checkpoint.Payload)
+		if err != nil {
+			return checkpoint, false, nil, err
 		}
-		var evidence nativeReverseEvidence
-		if err := json.Unmarshal(records[i].Body, &evidence); err != nil {
+	}
+	projection := manifest.NativeReverseProjection
+	if projection == nil && origin == nil {
+		if checkpoint.Generation == 0 {
+			return checkpoint, false, nil, nil
+		}
+		bound := false
+		for _, record := range records {
+			bound = bound || record.Ref.ID == driver.SourcePlaneCommitRecordID
+		}
+		if !bound {
+			return checkpoint, false, nil, nil
+		}
+	}
+	var attachments []driver.Record
+	var binding *driver.SourcePlaneCommitBindingV1
+	collect := func(record driver.Record) error {
+		switch record.Ref.ID {
+		case driver.SourcePlaneCommitRecordID:
+			if checkpoint.Generation == 0 {
+				break
+			}
+			var value driver.SourcePlaneCommitBindingV1
+			if binding != nil || record.Kind != "instance_config" || !record.Ref.Branch.IsZero() || json.Unmarshal(record.Body, &value) != nil {
+				return fmt.Errorf("invalid archived source-plane commitment")
+			}
+			binding = &value
+		case reverseImportBindingID, "restore/archive":
+			if projection != nil {
+				attachments = append(attachments, record)
+			}
+		}
+		return nil
+	}
+	if stream != nil {
+		if err := visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+			return collect(record)
+		}); err != nil {
+			return checkpoint, false, nil, err
+		}
+	} else {
+		for _, record := range records {
+			if err := collect(record); err != nil {
+				return checkpoint, false, nil, err
+			}
+		}
+	}
+	if binding != nil && origin == nil {
+		return checkpoint, false, nil, fmt.Errorf("workflow checkpoint lacks its archived source-plane origin")
+	}
+	if origin != nil {
+		if err := validateArchivedWorkflowOrigin(manifest, checkpoint, *origin, binding); err != nil {
+			return checkpoint, false, nil, err
+		}
+	}
+	var expansion *reverseProjectionExpansion
+	if projection != nil {
+		var err error
+		expansion, err = prepareReverseProjection(attachments, projection)
+		if err != nil {
+			return checkpoint, false, nil, err
+		}
+	}
+	return checkpoint, origin != nil, expansion, nil
+}
+
+func validateArchivedWorkflowOrigin(manifest dumpformat.Manifest, checkpoint dumpformat.NativeWorkflowCheckpoint, origin driver.SourcePlaneOriginBindingV1, binding *driver.SourcePlaneCommitBindingV1) error {
+	if origin.StoreID != driver.StoreID(manifest.NativeStoreID) || origin.Incarnation != manifest.NativeIncarnation ||
+		binding == nil || binding.Version != driver.SourcePlaneCommitVersionV1 || binding.StoreID != origin.StoreID ||
+		binding.Incarnation != origin.Incarnation || binding.RequestHash != origin.RequestHash ||
+		binding.JointPlanDigest != origin.JointPlanDigest || len(binding.Providers) != 1 {
+		return fmt.Errorf("workflow checkpoint origin differs from archived source-plane commitment")
+	}
+	provider := binding.Providers[0]
+	if provider.Origin != origin || provider.Provider.Namespace != checkpoint.Key ||
+		provider.Provider.LogicalImageSHA256 != origin.LogicalImageSHA256 || provider.Provider.Lifetime != origin.Lifetime ||
+		!isDigest(provider.EnvelopeSHA256) ||
+		checkpoint.Generation == origin.InitialGeneration && provider.EnvelopeSHA256 != memberDigest(checkpoint.Payload) {
+		return fmt.Errorf("workflow checkpoint origin differs from archived provider commitment")
+	}
+	return nil
+}
+
+func rebindNativeReverseEvidence(record *driver.Record, incarnation, checkpointDigest string) error {
+	if record.Ref.ID == driver.SourcePlaneCommitRecordID && record.Kind == "instance_config" {
+		var binding driver.SourcePlaneCommitBindingV1
+		if err := json.Unmarshal(record.Body, &binding); err != nil {
 			return err
 		}
-		if evidence.NativeIncarnation == "" {
-			continue
+		binding.Incarnation = incarnation
+		binding.Revision = model.Natural64(1)
+		for j := range binding.Providers {
+			binding.Providers[j].Origin.Incarnation = incarnation
+			if checkpointDigest != "" && binding.Providers[j].Provider.Namespace == driver.SourcePlaneWorkflowNamespaceV1 {
+				binding.Providers[j].EnvelopeSHA256 = checkpointDigest
+			}
 		}
-		evidence.NativeIncarnation = incarnation
-		if evidence.HistoryBinding != nil {
-			evidence.HistoryBinding.Incarnation = incarnation
-		}
-		body, err := json.Marshal(evidence)
+		body, err := json.Marshal(binding)
 		if err != nil {
 			return err
 		}
-		records[i].Body = body
+		record.Body = body
+	}
+	if record.Ref.ID == "restore/archive" && record.Kind == "restore-archive" {
+		var evidence nativeReverseEvidence
+		if err := json.Unmarshal(record.Body, &evidence); err != nil {
+			return err
+		}
+		if evidence.NativeIncarnation != "" {
+			evidence.NativeIncarnation = incarnation
+			if evidence.HistoryBinding != nil {
+				evidence.HistoryBinding.Incarnation = incarnation
+			}
+			body, err := json.Marshal(evidence)
+			if err != nil {
+				return err
+			}
+			record.Body = body
+		}
 	}
 	return nil
 }

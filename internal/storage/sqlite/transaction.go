@@ -27,6 +27,7 @@ type transaction struct {
 	restore           *driver.Meta
 	offlineHistory    *driver.PreparedOfflineHistory
 	stream            *historyStreamStage
+	nativeRecordSpool *driver.NativeRestoreRecordSpool
 	nativeRestore     *driver.NativeRestoreProfile
 	nativeAllocators  bool
 	importRestore     *driver.RestoreImportProfile
@@ -56,6 +57,21 @@ type transaction struct {
 	sourceCoverageIncarnation string
 	sourceCoverageValid       bool
 }
+
+func (t *transaction) UseNativeRestoreRecordSpool(ctx context.Context, file *os.File) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if file == nil || t.nativeRestore == nil || !t.nativeAllocators || t.nativeRecordSpool != nil || len(t.records) != 0 {
+		return fmt.Errorf("sqlite: native restore record spool is not admissible")
+	}
+	t.nativeRecordSpool = driver.NewNativeRestoreRecordSpool(file)
+	return nil
+}
+
+var _ driver.NativeRestoreRecordTx = (*transaction)(nil)
 
 func (s *Store) Write(ctx context.Context, l driver.ActiveLease) (driver.WriteTx, error) {
 	lease, err := s.leaseFor(ctx, l)
@@ -108,6 +124,7 @@ func (t *transaction) finish() {
 	t.derived = nil
 	t.blobs = nil
 	t.nativeRestoreBlobs = nil
+	t.nativeRecordSpool = nil
 	t.bumps = nil
 	t.allocators = nil
 	t.parentCounters = nil
@@ -565,7 +582,11 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 		if err = t.publishAllocatorJournal(ctx, c, target, t.restore != nil); err != nil {
 			return err
 		}
-		for id, record := range t.records {
+		for id, staged := range t.records {
+			record, err := t.nativeRecordSpool.Record(id, staged)
+			if err != nil {
+				return err
+			}
 			ref := t.recordRef(id)
 			v := driver.Version{Ref: ref, Revision: revision, CreatedAt: when, Principal: h.Principal, Deleted: record == nil}
 			var count uint64

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -53,9 +54,11 @@ type reverseStreamStore struct {
 	driver.Store
 	blobs map[driver.Hash]generatedBlob
 	peak  int
+	reads int
 }
 
 func (s *reverseStreamStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+	s.reads++
 	r, err := s.Store.Read(ctx, view)
 	if err != nil {
 		return nil, err
@@ -110,11 +113,12 @@ func (r *measuredArchiveReader) ReadAt(dst []byte, off int64) (int, error) {
 func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
 	ctx := context.Background()
 	store := memory.New()
+	defer store.Close()
 	source, err := cli.OpenLocal(ctx, cli.LocalConfig{
 		Project: "fixture", Agent: "source", Storage: cli.StorageConfig{Driver: "provided"},
 		PresenceVerifier: trustedPresenceVerifier(),
 		Factory: func(context.Context, cli.StorageConfig) (driver.Store, func() error, error) {
-			return store, store.Close, nil
+			return store, func() error { return nil }, nil
 		},
 	})
 	if err != nil {
@@ -207,6 +211,44 @@ func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
 	}
 	t.Logf("archive bytes=%d export copy bound=%d restore read bound=%d", info.Size(), input.peak, archive.peak)
 
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sourceLease, err := store.Lease(ctx, "paged-native-dump", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sourceLease.Release(ctx)
+	expectedDigest := hex.EncodeToString(h.Sum(nil))
+	paged := restore.NewManager(input, sourceLease, restore.PresenceVerifierFunc(func(_ context.Context, method, digest string, _ restore.Presence) error {
+		if method != "admin.dump" || digest != expectedDigest {
+			return fmt.Errorf("dump presence differs from the archived bytes")
+		}
+		return nil
+	}))
+	readsBefore := input.reads
+	pageHash := sha256.New()
+	var cursor string
+	var size int64
+	for pageNumber := uint64(0); ; pageNumber++ {
+		page, err := paged.DumpPage(ctx, "head", cursor, 1<<20, restore.Presence(presence))
+		if err != nil || page.Page != pageNumber || page.SHA256 != sha(page.Data) {
+			t.Fatalf("streamed dump page %d: %v", pageNumber, err)
+		}
+		size += int64(len(page.Data))
+		_, _ = pageHash.Write(page.Data)
+		if page.Done {
+			break
+		}
+		if page.NextPage == nil {
+			t.Fatal("streamed dump lost its continuation")
+		}
+		cursor = fmt.Sprintf("%s:%d", page.DumpID, *page.NextPage)
+	}
+	if input.reads != readsBefore+1 || size != info.Size() || hex.EncodeToString(pageHash.Sum(nil)) != expectedDigest {
+		t.Fatal("paged dump did not preserve its pinned snapshot, size, or digest")
+	}
+
 	input.blobs = map[driver.Hash]generatedBlob{}
 	for i := range 17 {
 		input.blobs[driver.Hash(sha([]byte{byte(i)}))] = generatedBlob{size: dumpformat.MaxArchiveBytes}
@@ -219,6 +261,13 @@ func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
 		t.Fatalf("typed export limit differs: error=%v reads=%d output=%d", err, input.peak, output.Len())
 	}
 	t.Logf("export refusal code=%s archive bytes=%d limit bytes=%d", overflow.Code(), overflow.ArchiveBytes, overflow.LimitBytes)
+	input.blobs = map[driver.Hash]generatedBlob{driver.Hash(sha([]byte("oversized"))): {size: restore.MaxReverseArchiveBytes + 1}}
+	_, err = paged.DumpPage(ctx, "head", "", 1<<20, restore.Presence(presence))
+	var typed *model.Error
+	if !errors.As(err, &typed) || typed.Data.Code != "archive_too_large" || input.peak != 0 {
+		t.Fatalf("oversized evidence member was read or lost its RPC refusal: %v", err)
+	}
+
 }
 
 func TestStreamedNativeRestorePreservesJSONLimit(t *testing.T) {
@@ -257,7 +306,98 @@ func TestStreamedNativeRestorePreservesJSONLimit(t *testing.T) {
 	}
 }
 
-func rewriteStreamedTestRecord(t *testing.T, image *dumpformat.Archive, record []byte) ([]byte, string) {
+func TestStreamedNativeRestoreChecksAndRebindsProviderOrigin(t *testing.T) {
+	_, image := nativeProfileArchive(t)
+	ctx := t.Context()
+	manifest := image.Manifest()
+	logical := json.RawMessage(`{"items":{}}`)
+	origin := driver.SourcePlaneOriginBindingV1{
+		Version: driver.SourcePlaneOriginVersionV1, StoreID: driver.StoreID(manifest.NativeStoreID),
+		Incarnation: manifest.NativeIncarnation, Namespace: driver.SourcePlaneWorkflowNamespaceV1,
+		RequestHash: strings.Repeat("a", 64), JointPlanDigest: strings.Repeat("b", 64),
+		InitialGeneration: 1, LogicalImageSHA256: sha(logical), Lifetime: driver.CheckpointLifetimeRestart,
+	}
+	for _, mismatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mismatch=%t", mismatch), func(t *testing.T) {
+			checkpointOrigin := origin
+			if mismatch {
+				checkpointOrigin.RequestHash = strings.Repeat("c", 64)
+			}
+			payload, err := json.Marshal(map[string]any{
+				"values":       map[string]any{"workflow/state": map[string]any{"revision": 1, "value": logical}},
+				"sourceOrigin": checkpointOrigin,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpointMember, err := dumpformat.EncodeNativeWorkflowCheckpoint(driver.Checkpoint{Generation: 1, Payload: payload})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := model.RefByID(driver.SourcePlaneCommitRecordID, model.Natural64(0))
+			binding := driver.SourcePlaneCommitBindingV1{
+				Version: driver.SourcePlaneCommitVersionV1, StoreID: origin.StoreID, Incarnation: origin.Incarnation,
+				RequestHash: origin.RequestHash, JointPlanDigest: origin.JointPlanDigest, Revision: model.Natural64(1),
+				Providers: []driver.SourcePlaneProviderCommitV1{{
+					Origin: origin, EnvelopeSHA256: sha(payload),
+					Provider: driver.SourcePlaneProviderV1{Namespace: origin.Namespace, LogicalImageSHA256: origin.LogicalImageSHA256, Lifetime: origin.Lifetime},
+				}},
+			}
+			record, err := json.Marshal(map[string]any{"ref": ref, "kind": "instance_config", "revision": 1, "body": binding})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, manifestDigest := rewriteStreamedTestRecord(t, image, append(record, '\n'), checkpointMember)
+			target, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: filepath.Join(t.TempDir(), "target.sqlite")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Close()
+			lease, err := target.Lease(ctx, "source-origin", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			manager := restore.NewManager(target, lease, trustedPresenceVerifier())
+			_, err = manager.RestoreReverseHead(ctx, bytes.NewReader(data), int64(len(data)), manifestDigest, sha(data),
+				model.PrincipalRef{Kind: "user", ID: "restore-owner"}, model.WriteMeta{}, restore.Presence(presence))
+			saved, checkpointErr := target.(driver.CheckpointStore).LoadCheckpoint(ctx, origin.Namespace)
+			if mismatch {
+				var refusal *model.Error
+				if !errors.As(err, &refusal) || refusal.Data.Code != "restore_violation" || !strings.Contains(refusal.Data.Hint, "checkpoint origin differs") || checkpointErr != nil || saved.Generation != 0 {
+					t.Fatalf("mismatched workflow origin reached publication: %v, checkpoint error=%v", err, checkpointErr)
+				}
+				assertEmptyRestoreTarget(t, ctx, target)
+				return
+			}
+			if err != nil || checkpointErr != nil || saved.Generation != 1 {
+				t.Fatalf("streamed restore: %v, checkpoint error=%v", err, checkpointErr)
+			}
+			meta, err := target.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := target.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			rows, err := r.Get(ctx, []model.Ref{ref})
+			var restored driver.SourcePlaneCommitBindingV1
+			if err != nil || len(rows) != 1 || json.Unmarshal(rows[0].Body, &restored) != nil || len(restored.Providers) != 1 {
+				t.Fatalf("missing persisted source-plane record: %v", err)
+			}
+			savedOrigin, _, _, err := driver.ReadSourcePlaneCheckpointEnvelope(saved)
+			if err != nil || meta.Incarnation == origin.Incarnation || restored.Incarnation != meta.Incarnation ||
+				restored.Revision != model.Natural64(1) || restored.Providers[0].Origin != savedOrigin ||
+				savedOrigin.Incarnation != meta.Incarnation || restored.Providers[0].EnvelopeSHA256 != sha(saved.Payload) {
+				t.Fatal("persisted source-plane record and workflow checkpoint did not rebind together")
+			}
+		})
+	}
+}
+
+func rewriteStreamedTestRecord(t *testing.T, image *dumpformat.Archive, record []byte, checkpoint ...[]byte) ([]byte, string) {
 	t.Helper()
 	manifest := image.Manifest()
 	manifest.VersionCount, manifest.ChangesetCount = 0, 0
@@ -266,11 +406,17 @@ func rewriteStreamedTestRecord(t *testing.T, image *dumpformat.Archive, record [
 	for path := range manifest.Files {
 		paths = append(paths, path)
 	}
+	if len(checkpoint) != 0 {
+		paths = append(paths, dumpformat.NativeWorkflowCheckpointMember)
+	}
 	sort.Strings(paths)
 	members := make(map[string][]byte, len(paths))
 	imageHash := sha256.New()
 	for _, path := range paths {
 		raw, ok := image.NativeMember(path)
+		if path == dumpformat.NativeWorkflowCheckpointMember && len(checkpoint) != 0 {
+			raw, ok = checkpoint[0], true
+		}
 		if !ok {
 			t.Fatalf("fixture lacks %s", path)
 		}

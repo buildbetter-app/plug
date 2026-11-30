@@ -76,49 +76,56 @@ func DecodeNativeWorkflowCheckpoint(raw []byte) (NativeWorkflowCheckpoint, error
 // envelope, including its immutable source-origin binding and logical-image
 // digest, before a restore transaction can stage it.
 func ValidateNativeWorkflowCheckpointPayload(generation uint64, payload []byte) error {
+	_, err := NativeWorkflowCheckpointOrigin(generation, payload)
+	return err
+}
+
+// NativeWorkflowCheckpointOrigin validates the envelope and returns its
+// optional immutable provider origin.
+func NativeWorkflowCheckpointOrigin(generation uint64, payload []byte) (*driver.SourcePlaneOriginBindingV1, error) {
 	if generation == 0 || len(payload) == 0 || !json.Valid(payload) {
-		return fmt.Errorf("invalid workflow checkpoint payload")
+		return nil, fmt.Errorf("invalid workflow checkpoint payload")
 	}
 	check := json.NewDecoder(bytes.NewReader(payload))
 	check.UseNumber()
 	if err := checkValue(check, 0); err != nil {
-		return fmt.Errorf("invalid workflow checkpoint payload: %w", err)
+		return nil, fmt.Errorf("invalid workflow checkpoint payload: %w", err)
 	}
 	if _, err := check.Token(); err != io.EOF {
-		return fmt.Errorf("invalid workflow checkpoint payload: trailing JSON data")
+		return nil, fmt.Errorf("invalid workflow checkpoint payload: trailing JSON data")
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &fields); err != nil || fields == nil {
-		return fmt.Errorf("invalid workflow checkpoint envelope")
+		return nil, fmt.Errorf("invalid workflow checkpoint envelope")
 	}
 	if originRaw, present := fields["sourceOrigin"]; !present {
-		return validateOrdinaryWorkflowCheckpoint(fields)
+		return nil, validateOrdinaryWorkflowCheckpoint(fields)
 	} else if bytes.Equal(bytes.TrimSpace(originRaw), []byte("null")) {
-		return fmt.Errorf("invalid workflow checkpoint source origin")
+		return nil, fmt.Errorf("invalid workflow checkpoint source origin")
 	}
 	origin, revision, logical, err := driver.ReadSourcePlaneCheckpointEnvelope(driver.Checkpoint{Generation: generation, Payload: payload})
 	if err != nil {
-		return fmt.Errorf("invalid workflow checkpoint envelope: %w", err)
+		return nil, fmt.Errorf("invalid workflow checkpoint envelope: %w", err)
 	}
 	if origin.Version != driver.SourcePlaneOriginVersionV1 || origin.Namespace != driver.SourcePlaneWorkflowNamespaceV1 || origin.InitialGeneration != 1 || origin.InitialGeneration > generation || origin.Lifetime.Validate() != nil || driver.ValidateCheckpointKey(string(origin.StoreID)) != nil || driver.ValidateCheckpointKey(origin.Incarnation) != nil {
-		return fmt.Errorf("invalid workflow checkpoint source origin")
+		return nil, fmt.Errorf("invalid workflow checkpoint source origin")
 	}
 	for _, digest := range []string{origin.JointPlanDigest, origin.RequestHash, origin.LogicalImageSHA256} {
 		decoded, decodeErr := hex.DecodeString(digest)
 		if decodeErr != nil || len(decoded) != sha256.Size || hex.EncodeToString(decoded) != digest {
-			return fmt.Errorf("invalid workflow checkpoint source digest")
+			return nil, fmt.Errorf("invalid workflow checkpoint source digest")
 		}
 	}
 	if revision == 0 || len(logical) == 0 {
-		return fmt.Errorf("invalid workflow checkpoint logical image")
+		return nil, fmt.Errorf("invalid workflow checkpoint logical image")
 	}
 	if generation == origin.InitialGeneration {
 		sum := sha256.Sum256(logical)
 		if revision != 1 || hex.EncodeToString(sum[:]) != origin.LogicalImageSHA256 {
-			return fmt.Errorf("workflow checkpoint initial logical image differs")
+			return nil, fmt.Errorf("workflow checkpoint initial logical image differs")
 		}
 	}
-	return nil
+	return &origin, nil
 }
 
 func validateOrdinaryWorkflowCheckpoint(fields map[string]json.RawMessage) error {
@@ -141,7 +148,9 @@ func validateOrdinaryWorkflowCheckpoint(fields map[string]json.RawMessage) error
 			Revision uint64          `json:"revision"`
 			Payload  json.RawMessage `json:"value"`
 		}
-		if err := json.Unmarshal(rawValue, &value); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(rawValue))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&value); err != nil {
 			return fmt.Errorf("invalid ordinary workflow checkpoint value %q", key)
 		}
 		if value.Revision == 0 && len(value.Payload) != 0 {

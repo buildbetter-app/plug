@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -80,6 +81,70 @@ type NativeRestoreProfile struct {
 // staging. Initialized identity-preserving augmentation is unsupported.
 type NativeRestoreTx interface {
 	PrepareNativeRestore(context.Context, NativeRestoreProfile) (Meta, error)
+}
+
+// NativeRestoreRecordTx enables disk staging for a prepared native restore.
+// The caller owns the empty spool file and keeps it open through Commit or
+// Close. Native restore uses write-only staging after enabling this mode.
+type NativeRestoreRecordTx interface {
+	UseNativeRestoreRecordSpool(context.Context, *os.File) error
+}
+
+// NativeRestoreRecordSpool holds the bodies of checked staged rows on disk.
+// The transaction retains only record identities, derived data and file spans.
+type NativeRestoreRecordSpool struct {
+	file  *os.File
+	at    int64
+	spans map[string]nativeRestoreRecordSpan
+}
+
+type nativeRestoreRecordSpan struct {
+	offset int64
+	size   int
+}
+
+func NewNativeRestoreRecordSpool(file *os.File) *NativeRestoreRecordSpool {
+	return &NativeRestoreRecordSpool{file: file, spans: make(map[string]nativeRestoreRecordSpan)}
+}
+
+// Stage replaces the caller's record with its metadata after copying the body
+// to the transaction's spool. Ordinary writes still receive a detached body.
+func (s *NativeRestoreRecordSpool) Stage(key string, record *Record) error {
+	if s == nil {
+		record.Body = bytes.Clone(record.Body)
+		return nil
+	}
+	if len(record.Body) > NativeHeadRecordBytes {
+		return fmt.Errorf("native restore record body exceeds its staging bound")
+	}
+	if _, exists := s.spans[key]; exists {
+		return fmt.Errorf("duplicate native restore record")
+	}
+	if _, err := s.file.WriteAt(record.Body, s.at); err != nil {
+		return err
+	}
+	s.spans[key] = nativeRestoreRecordSpan{offset: s.at, size: len(record.Body)}
+	s.at += int64(len(record.Body))
+	record.Body = nil
+	return nil
+}
+
+// Record hydrates one staged image. The caller owns the returned body when a
+// spool is active and releases it after writing the row.
+func (s *NativeRestoreRecordSpool) Record(key string, record *Record) (*Record, error) {
+	if s == nil || record == nil {
+		return record, nil
+	}
+	span, ok := s.spans[key]
+	if !ok {
+		return nil, fmt.Errorf("missing native restore record body")
+	}
+	value := *record
+	value.Body = make([]byte, span.size)
+	if _, err := s.file.ReadAt(value.Body, span.offset); err != nil {
+		return nil, err
+	}
+	return &value, nil
 }
 
 // NativeRestoreCheckpointTx publishes an exact checkpoint image as part of

@@ -686,7 +686,7 @@ func s4CheckWorkflowCheckpoint(t *testing.T, path string, cp driver.Checkpoint, 
 	if json.Unmarshal(cp.Payload, &sourcePayload) != nil || json.Unmarshal(got.Payload, &restoredPayload) != nil {
 		t.Fatal("workflow checkpoint payload is not JSON")
 	}
-	if origin, ok := restoredPayload["sourceOrigin"].(map[string]any); ok {
+	if origin, ok := sourcePayload["sourceOrigin"].(map[string]any); ok {
 		origin["incarnation"] = s4Meta(t, target.runtime.Store).Incarnation
 	}
 	if !reflect.DeepEqual(sourcePayload, restoredPayload) {

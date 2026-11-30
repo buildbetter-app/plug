@@ -119,6 +119,7 @@ func (r *reader) finish() error {
 		}
 		r.writer.clearSourceOverlay()
 		r.writer.records = nil
+		r.writer.nativeRecordSpool = nil
 		r.writer.identities = nil
 		r.writer.derived = nil
 		r.writer.blobs = nil

@@ -342,10 +342,11 @@ type Plan struct {
 	ParentActive, LinksActive bool
 	Records                   map[string]*driver.Record
 	Declarations              map[string]Declaration
+	recordSpool               *driver.NativeRestoreRecordSpool
 	backfill                  bool // preserve source revisions; publish markers only after every page
 }
 
-func (d Dialect) Prepare(ctx context.Context, q SQL, current, next driver.Meta, durableEmpty bool, records map[string]*driver.Record, identities map[string]driver.Record, overlay *Overlay, graphWritable func() error, graphBumped bool) (Plan, error) {
+func (d Dialect) Prepare(ctx context.Context, q SQL, current, next driver.Meta, durableEmpty bool, records map[string]*driver.Record, identities map[string]driver.Record, overlay *Overlay, graphWritable func() error, graphBumped bool, spool *driver.NativeRestoreRecordSpool) (Plan, error) {
 	coverage, err := d.ReadCoverage(ctx, q, current.Incarnation)
 	if err != nil {
 		return Plan{}, err
@@ -382,6 +383,10 @@ func (d Dialect) Prepare(ctx context.Context, q SQL, current, next driver.Meta, 
 		if !typed {
 			parentComplete, linksComplete = false, false
 			continue
+		}
+		record, err = spool.Record(id, record)
+		if err != nil {
+			return Plan{}, err
 		}
 		if key(record.Ref) != id || declaration.ParentKey == id || driver.ValidateGraphSourceRecord(*record, nil, declaration.Links) != nil {
 			return Plan{}, fmt.Errorf("%w: source key/image/declaration mismatch", driver.ErrUnsupported)
@@ -433,7 +438,7 @@ func (d Dialect) Prepare(ctx context.Context, q SQL, current, next driver.Meta, 
 		linksActive = empty && linksComplete && linksDeclared
 	}
 	parent.Through, links.Through = at, at
-	return Plan{Dialect: d, Incarnation: next.Incarnation, At: at, Parent: parent, Links: links, ParentActive: parentActive, LinksActive: linksActive, Records: records, Declarations: overlay.Declarations}, nil
+	return Plan{Dialect: d, Incarnation: next.Incarnation, At: at, Parent: parent, Links: links, ParentActive: parentActive, LinksActive: linksActive, Records: records, Declarations: overlay.Declarations, recordSpool: spool}, nil
 }
 
 func sortedRecordKeys(records map[string]*driver.Record) []string {

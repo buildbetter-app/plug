@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -359,6 +361,82 @@ func TestGraphSourceOpaqueKeysAndBoundedIndexedImages(t *testing.T) {
 		t.Fatal("closed probe admitted")
 	}
 	t.Logf("opaque source keys distinct; selected images=%d headers=%d; actual plan=%v", work.Images, work.Headers, plan)
+}
+
+func TestNativeRestoreSpoolsRecordBodiesAndRollsBackLateFailure(t *testing.T) {
+	ctx := t.Context()
+	store := openStore(t, ctx, filepath.Join(t.TempDir(), "restore-spool.db"))
+	lease := getLease(t, ctx, store, driver.LeaseTTL)
+	before := getMeta(t, ctx, store)
+	ref := testRef("pl-restored")
+	profile := driver.NativeRestoreProfile{
+		StoreID: "spooled-source", Method: "admin.restore.finish", IdempotencyKey: "spooled-native-restore",
+		Principal: model.PrincipalRef{Kind: "user", ID: "operator"}, RequestHash: strings.Repeat("a", 64),
+	}
+	body := `{"payload":"` + strings.Repeat("x", 1<<20) + `"}`
+	failure := errors.New("late native blob restore failure")
+	for _, fail := range []bool{true, false} {
+		func() {
+			tx, h, meta, err := beginNativeSourceTest(t, store, lease, profile, ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spool, err := os.CreateTemp(t.TempDir(), "records-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer spool.Close()
+			defer tx.Close()
+			if err := tx.UseNativeRestoreRecordSpool(ctx, spool); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.PutGraphRecord(ctx, sourceRecord(ref.ID, body), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			id, err := recordKey(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := spool.Stat()
+			if err != nil || tx.records[id] == nil || tx.records[id].Body != nil || info.Size() != int64(len(body)) {
+				t.Fatalf("staged body did not stay on disk: %v", err)
+			}
+			bead, err := driver.NewBeadSentinel(ref.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking, bead}); err != nil {
+				t.Fatal(err)
+			}
+			h.Incarnation, h.Kind, h.Method, h.Principal, h.IdempotencyKey, h.RequestHash = meta.Incarnation, model.ChangesetRestore, profile.Method, profile.Principal, profile.IdempotencyKey, profile.RequestHash
+			if fail {
+				if err := tx.StageNativeRestoreBlobs(ctx, func(func(driver.Hash, int64, io.Reader) error) error { return failure }); err != nil {
+					t.Fatal(err)
+				}
+				h.Changes = []model.ChangeRecord{{Ref: ref, Op: model.OpCreate, FromRevision: model.Natural64(0)}}
+				if _, err := tx.Commit(ctx, h); !errors.Is(err, failure) {
+					t.Fatalf("late write failure: %v", err)
+				}
+				if err := tx.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if after := getMeta(t, ctx, store); after != before {
+					t.Fatalf("late failure changed store metadata: %+v", after)
+				}
+				return
+			}
+			commitSourceTest(t, tx, h)
+			reader := sourceReader(t, store, nil)
+			rows, err := reader.Get(ctx, []model.Ref{ref})
+			if err != nil || len(rows) != 1 || string(rows[0].Body) != body {
+				t.Fatalf("restore lost record body: %v", err)
+			}
+			coverage, err := sourceindex.SQLite.ReadCoverage(ctx, store.db, meta.Incarnation)
+			if err != nil || !coverage.Parent.Ready || !coverage.Links.Ready {
+				t.Fatalf("restore lost typed source coverage: %+v, err=%v", coverage, err)
+			}
+		}()
+	}
 }
 
 func TestGraphSourceNativeRestoreFloorAndDescendingTwentyThousand(t *testing.T) {

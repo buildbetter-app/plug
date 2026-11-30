@@ -129,6 +129,7 @@ func nativeAncestorPlanForArchive(ctx context.Context, records []driver.Record, 
 func nativeAncestorPlanForStream(ctx context.Context, stream *dumpformat.NativeHeadStream) (*nativeAncestorPlan, error) {
 	documents := make(map[string]pipeline.Document)
 	parents := make(map[string]string)
+	var graphBytes int64
 	err := visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
 		if record.Kind != "bead" {
 			return nil
@@ -145,6 +146,15 @@ func nativeAncestorPlanForStream(ctx context.Context, stream *dumpformat.NativeH
 		}
 		if _, exists := documents[doc.ID]; exists {
 			return fmt.Errorf("duplicate native bead document %s", doc.ID)
+		}
+		graphBytes += int64(256 + len(doc.ID))
+		for i := range doc.Links {
+			link := &doc.Links[i]
+			graphBytes += int64(128 + len(link.Kind) + len(link.To.ID) + len(link.To.Key))
+			link.Properties, link.Metadata = nil, nil
+		}
+		if graphBytes > driver.NativeHeadMaterialBytes {
+			return fmt.Errorf("native graph inventory exceeds its memory bound")
 		}
 		documents[doc.ID] = pipeline.Document{ID: doc.ID, Parent: doc.Parent, Links: doc.Links}
 		if doc.Parent != nil {

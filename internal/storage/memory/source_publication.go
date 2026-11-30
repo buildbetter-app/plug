@@ -97,15 +97,17 @@ func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record,
 	for i, link := range links {
 		declaration.links[i] = ownedSourceLink(link)
 	}
-	t.stageSourceRecord(key, record, &declaration)
-	return nil
+	return t.stageSourceRecord(key, record, &declaration)
 }
 
-func (t *transaction) stageSourceRecord(key string, record driver.Record, declaration *sourceDeclaration) {
-	record = copyRecord(record)
+func (t *transaction) stageSourceRecord(key string, record driver.Record, declaration *sourceDeclaration) error {
+	if err := t.nativeRecordSpool.Stage(key, &record); err != nil {
+		return err
+	}
 	record.Ref.Branch = model.Natural64(0)
 	t.replaceSourceDeclaration(key, declaration)
 	t.records[key] = &record
+	return nil
 }
 
 func removeSourceKey(keys []string, key string) []string {
@@ -244,7 +246,7 @@ func (t *transaction) publishSourceIndexes(next *state) error {
 		if err != nil {
 			return err
 		}
-		root, err = applyHierarchyPublication(root, at, puts, deletes)
+		root, err = applyHierarchyPublication(root, at, puts, deletes, t.nativeRecordSpool != nil)
 		if err != nil {
 			return err
 		}
@@ -267,7 +269,7 @@ func (t *transaction) publishSourceIndexes(next *state) error {
 		if err != nil {
 			return err
 		}
-		root, err = applyLinkPublication(root, at, linkPuts, deletes)
+		root, err = applyLinkPublication(root, at, linkPuts, deletes, t.nativeRecordSpool != nil)
 		if err != nil {
 			return err
 		}
@@ -285,7 +287,7 @@ var _ driver.GraphSourceWriter = (*transaction)(nil)
 
 // Group a publication's changes before replacing buckets. A large restore
 // sorts once per affected bucket instead of shifting it once per source.
-func applyHierarchyPublication(root *hierarchyRoot, at uint64, puts []hierarchySource, deletes []string) (*hierarchyRoot, error) {
+func applyHierarchyPublication(root *hierarchyRoot, at uint64, puts []hierarchySource, deletes []string, immutableRecords bool) (*hierarchyRoot, error) {
 	next := &hierarchyRoot{revision: at, sources: maps.Clone(root.sources), children: maps.Clone(root.children)}
 	changed := make(map[string]bool, len(puts)+len(deletes))
 	affected := make(map[string][]string)
@@ -308,7 +310,9 @@ func applyHierarchyPublication(root *hierarchyRoot, at uint64, puts []hierarchyS
 			return nil, fmt.Errorf("%w: invalid hierarchy publication image", driver.ErrUnsupported)
 		}
 		remove(key)
-		source.record = copyRecord(source.record)
+		if !immutableRecords {
+			source.record = copyRecord(source.record)
+		}
 		next.sources[key] = source
 		if source.parentKey != "" {
 			affected[source.parentKey] = append(affected[source.parentKey], key)
@@ -340,7 +344,7 @@ func applyHierarchyPublication(root *hierarchyRoot, at uint64, puts []hierarchyS
 	return next, nil
 }
 
-func applyLinkPublication(root *sourceLinkRoot, at uint64, puts []sourceLinkSource, deletes []string) (*sourceLinkRoot, error) {
+func applyLinkPublication(root *sourceLinkRoot, at uint64, puts []sourceLinkSource, deletes []string, immutableRecords bool) (*sourceLinkRoot, error) {
 	next := &sourceLinkRoot{revision: at, sources: maps.Clone(root.sources), incoming: maps.Clone(root.incoming)}
 	changed := make(map[string]bool, len(puts)+len(deletes))
 	affected := make(map[sourceLinkBucket][]string)
@@ -374,7 +378,9 @@ func applyLinkPublication(root *sourceLinkRoot, at uint64, puts []sourceLinkSour
 			buckets[bucket] = true
 		}
 		remove(key)
-		source.record = copyRecord(source.record)
+		if !immutableRecords {
+			source.record = copyRecord(source.record)
+		}
 		source.links = slices.Clone(source.links)
 		next.sources[key] = source
 		for bucket := range buckets {

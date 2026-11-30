@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"time"
 
@@ -27,6 +28,7 @@ type transaction struct {
 	leasePrepared     bool
 	locked, hasHead   bool
 	restore           *driver.Meta
+	nativeRecordSpool *driver.NativeRestoreRecordSpool
 	nativeRestore     *driver.NativeRestoreProfile
 	nativeAllocators  bool
 	importRestore     *driver.RestoreImportProfile
@@ -55,6 +57,21 @@ type transaction struct {
 	sourceCoverageIncarnation string
 	sourceCoverageValid       bool
 }
+
+func (t *transaction) UseNativeRestoreRecordSpool(ctx context.Context, file *os.File) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if file == nil || t.nativeRestore == nil || !t.nativeAllocators || t.nativeRecordSpool != nil || len(t.records) != 0 {
+		return fmt.Errorf("postgres: native restore record spool is not admissible")
+	}
+	t.nativeRecordSpool = driver.NewNativeRestoreRecordSpool(file)
+	return nil
+}
+
+var _ driver.NativeRestoreRecordTx = (*transaction)(nil)
 
 func (s *Store) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
 	if err := s.check(ctx); err != nil {
@@ -415,7 +432,9 @@ func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record,
 	if record.Ref.IsID() {
 		record.Ref.Branch = model.Natural64(0)
 	}
-	record.Body = bytes.Clone(record.Body)
+	if err := t.nativeRecordSpool.Stage(key, &record); err != nil {
+		return err
+	}
 	t.sourceOverlay.Replace(key, declaration)
 	t.records[key] = &record
 	t.identities[key] = driver.Record{Ref: record.Ref, Kind: record.Kind}

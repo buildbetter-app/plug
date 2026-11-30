@@ -79,13 +79,18 @@ func writeReverseHeadWithBounds(ctx context.Context, store driver.Store, out io.
 		return fail(err)
 	}
 	defer source.reader.Close()
+	return writeNativeHeadFromSource(ctx, store, source, out, limit, materialLimit, archiveLimit, includeIdentity)
+}
+
+func writeNativeHeadFromSource(ctx context.Context, store driver.Store, source nativeDumpSource, out io.Writer, limit, materialLimit, archiveLimit int64, includeIdentity bool) (dumpformat.Manifest, error) {
+	fail := func(err error) (dumpformat.Manifest, error) { return dumpformat.Manifest{}, err }
 	records, err := os.CreateTemp("", "plug-reverse-records-*")
 	if err != nil {
 		return fail(err)
 	}
 	defer os.Remove(records.Name())
 	defer records.Close()
-	recordMember, count, evidence, projection, err := stageReverseRecords(ctx, source, records, materialLimit, archiveLimit)
+	recordMember, count, evidence, projection, err := stageReverseRecords(ctx, source, records, materialLimit, archiveLimit, !includeIdentity)
 	if err != nil {
 		return fail(err)
 	}
@@ -119,7 +124,7 @@ func writeReverseHeadWithBounds(ctx context.Context, store driver.Store, out io.
 			if rowsErr != nil {
 				return fail(rowsErr)
 			}
-			identityData, identityErr := dumpformat.EncodeNativeIdentityMember(rows, source.meta.Head)
+			identityData, _, identityErr := dumpformat.EncodeNativeIdentityMember(rows, source.meta.Head)
 			if identityErr != nil {
 				return fail(identityErr)
 			}
@@ -258,7 +263,7 @@ type reverseRecordSpan struct {
 
 // Snapshot scans one record at a time. Keep only the canonical sort index in
 // memory, so retained bodies never accumulate while preparing the tar.
-func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.File, materialLimit, archiveLimit int64) (reverseMember, int, []nativeRecord, *dumpformat.NativeReverseProjection, error) {
+func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.File, materialLimit, archiveLimit int64, projectOrigins bool) (reverseMember, int, []nativeRecord, *dumpformat.NativeReverseProjection, error) {
 	fail := func(err error) (reverseMember, int, []nativeRecord, *dumpformat.NativeReverseProjection, error) {
 		return reverseMember{}, 0, nil, nil, err
 	}
@@ -276,7 +281,7 @@ func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.Fi
 	history := nativeReverseHistoryBinding(ctx, s.reader, bound)
 	_, joined := nativeReverseEvidenceDigests(bound)
 	var profile json.RawMessage
-	if joined && history != nil {
+	if projectOrigins && joined && history != nil {
 		for _, row := range bound {
 			if row.Ref.ID == reverseImportBindingID && row.Kind == "instance_config" {
 				profile = reverseBoundProfile(row.Body)
@@ -327,7 +332,7 @@ func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.Fi
 		bindNativeDumpRecord(&record, s.meta, history)
 		materialBytes += int64(len(record.Body))
 		if materialBytes > materialLimit {
-			return fmt.Errorf("reverse archive material image exceeds buffer bound")
+			return &ArchiveTooLargeError{ArchiveBytes: materialBytes, LimitBytes: materialLimit}
 		}
 		if profile != nil && isReverseProjectRecord(record.Ref, record.Kind) {
 			compacted, ok := replaceReverseProfile(record.Body, profile, []byte("null"))
@@ -344,8 +349,11 @@ func stageReverseRecords(ctx context.Context, s nativeDumpSource, records *os.Fi
 			return driver.LocateReverseJSONLimit(err, reverseRecordsMember, "$", elementIndex)
 		}
 		indexBytes += int64(len(key) + 64)
-		if indexBytes > reverseIndexBytes || offset+size > archiveLimit {
-			return fmt.Errorf("reverse archive material image exceeds buffer bound")
+		if indexBytes > reverseIndexBytes {
+			return fmt.Errorf("reverse archive record inventory exceeds its bound")
+		}
+		if offset+size > archiveLimit {
+			return &ArchiveTooLargeError{ArchiveBytes: offset + size, LimitBytes: archiveLimit}
 		}
 		index = append(index, reverseRecordSpan{key, offset, size})
 		offset += size
@@ -464,8 +472,11 @@ func collectReverseMembers(ctx context.Context, reader driver.Reader, evidence [
 		if err := r.Close(); err != nil {
 			return err
 		}
-		if size < 0 || size > memberLimit {
-			return fmt.Errorf("reverse archive evidence member exceeds per-member bound")
+		if size < 0 {
+			return fmt.Errorf("native evidence blob has negative size")
+		}
+		if size > memberLimit {
+			return &ArchiveTooLargeError{ArchiveBytes: size, LimitBytes: memberLimit}
 		}
 		members["blobs/"+digest] = reverseMember{size, func() (io.ReadCloser, error) {
 			r, actual, err := streams.OpenBlob(ctx, hash)
@@ -499,6 +510,10 @@ func (m *Manager) RestoreReverseHead(ctx context.Context, raw io.ReaderAt, size 
 	}
 	stream, err := dumpformat.ReadNativeHeadStream(ctx, raw, size)
 	if err != nil {
+		var limit *driver.ReverseJSONLimitError
+		if restoreInterrupted(err) || errors.As(err, &limit) {
+			return model.Changeset{}, err
+		}
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_checksum_failed", Hint: err.Error()}}
 	}
 	archive := stream.Archive
@@ -666,7 +681,15 @@ func replaceReverseProfile(body, from, to []byte) ([]byte, bool) {
 	return result, true
 }
 
-func expandReverseProjection(records []driver.Record, projection *dumpformat.NativeReverseProjection) error {
+type reverseProjectionExpansion struct {
+	projection    dumpformat.NativeReverseProjection
+	profile       json.RawMessage
+	evidence      json.RawMessage
+	materialBytes int64
+	copies        int
+}
+
+func prepareReverseProjection(records []driver.Record, projection *dumpformat.NativeReverseProjection) (*reverseProjectionExpansion, error) {
 	var profile json.RawMessage
 	var archive *driver.Record
 	for i := range records {
@@ -679,60 +702,67 @@ func expandReverseProjection(records []driver.Record, projection *dumpformat.Nat
 		}
 	}
 	if profile == nil || archive == nil {
-		return fmt.Errorf("reverse projection lacks joint import evidence")
+		return nil, fmt.Errorf("reverse projection lacks joint import evidence")
 	}
 	var evidence nativeReverseEvidence
 	if json.Unmarshal(archive.Body, &evidence) != nil || len(evidence.NativeCaptureFiles) == 0 || !strings.HasPrefix(evidence.SourceStore, "merge-") {
-		return fmt.Errorf("reverse projection lacks joined capture evidence")
+		return nil, fmt.Errorf("reverse projection lacks joined capture evidence")
 	}
-	var total int64
-	for _, record := range records {
-		total += int64(len(record.Body))
-	}
-	var copies int
-	for i := range records {
-		record := &records[i]
-		if projection.DiscardedOrigins != nil && driver.IsReverseDiscardedOrigin(record.Ref, record.Kind) {
-			return fmt.Errorf("reverse projection repeats discarded archive origins")
-		}
-		if !isReverseProjectRecord(record.Ref, record.Kind) {
-			continue
-		}
-		if hasReverseProfile(record.Body, []byte("null")) {
-			total += int64(len(profile) - len("null"))
-			if total > reverseMaterialBytes || len(record.Body)+len(profile)-len("null") >= reverseRecordBytes {
-				return fmt.Errorf("expanded native material image exceeds buffer bound")
-			}
-			full, ok := replaceReverseProfile(record.Body, []byte("null"), profile)
-			if !ok {
-				return fmt.Errorf("invalid compact reverse project profile")
-			}
-			record.Body = full
-			copies++
-		}
-	}
-	if copies != projection.ProfileCopies {
-		return fmt.Errorf("reverse projection profile copy count differs")
-	}
+	expansion := &reverseProjectionExpansion{projection: *projection, profile: profile}
 	if projection.DiscardedOrigins == nil {
-		return nil
+		return expansion, nil
 	}
 	loss := *projection.DiscardedOrigins
 	if old := evidence.ReverseOriginLoss; old != nil {
 		if old.Records <= 0 || old.Fields < old.Records || loss.Records > math.MaxInt-old.Records || loss.Fields > math.MaxInt-old.Fields {
-			return fmt.Errorf("reverse projection loss counts overflow or differ")
+			return nil, fmt.Errorf("reverse projection loss counts overflow or differ")
 		}
 		loss.Records += old.Records
 		loss.Fields += old.Fields
 	}
-	evidence.ReverseOriginLoss = &loss
 	if evidence.NativeIncarnation == "" {
-		return fmt.Errorf("reverse projection lacks an incarnation binding")
+		return nil, fmt.Errorf("reverse projection lacks an incarnation binding")
 	}
+	evidence.ReverseOriginLoss = &loss
 	updated, err := json.Marshal(evidence)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	archive.Body = updated
+	expansion.evidence = updated
+	return expansion, nil
+}
+
+func (p *reverseProjectionExpansion) expand(record *driver.Record) error {
+	if p == nil {
+		return nil
+	}
+	if p.projection.DiscardedOrigins != nil && driver.IsReverseDiscardedOrigin(record.Ref, record.Kind) {
+		return fmt.Errorf("reverse projection repeats discarded archive origins")
+	}
+	if isReverseProjectRecord(record.Ref, record.Kind) && hasReverseProfile(record.Body, []byte("null")) {
+		if len(record.Body)+len(p.profile)-len("null") >= reverseRecordBytes {
+			return fmt.Errorf("expanded native record exceeds its bound")
+		}
+		full, ok := replaceReverseProfile(record.Body, []byte("null"), p.profile)
+		if !ok {
+			return fmt.Errorf("invalid compact reverse project profile")
+		}
+		record.Body = full
+		p.copies++
+	}
+	if p.evidence != nil && record.Ref.ID == "restore/archive" && record.Kind == "restore-archive" {
+		record.Body = p.evidence
+	}
+	p.materialBytes += int64(len(record.Body))
+	if p.materialBytes > MaxReverseArchiveBytes {
+		return fmt.Errorf("expanded native material image exceeds its bound")
+	}
+	return nil
+}
+
+func (p *reverseProjectionExpansion) complete() error {
+	if p != nil && p.copies != p.projection.ProfileCopies {
+		return fmt.Errorf("reverse projection profile copy count differs")
+	}
 	return nil
 }

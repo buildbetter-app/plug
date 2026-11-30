@@ -103,7 +103,7 @@ func (t *transaction) prepareSourcePublication(ctx context.Context, revision mod
 	}
 	graphKey, _ := keyID(driver.GraphBlockingSentinelLock)
 	_, bumped := t.bumps[graphKey]
-	return sourceindex.Postgres.Prepare(ctx, t.sql, t.meta, next, empty, t.records, t.identities, &t.sourceOverlay, func() error { return t.writable(driver.GraphBlockingSentinelLock) }, bumped)
+	return sourceindex.Postgres.Prepare(ctx, t.sql, t.meta, next, empty, t.records, t.identities, &t.sourceOverlay, func() error { return t.writable(driver.GraphBlockingSentinelLock) }, bumped, t.nativeRecordSpool)
 }
 
 func (t *transaction) prepareImportedSources(ctx context.Context, meta driver.Meta) (sourceindex.Plan, error) {

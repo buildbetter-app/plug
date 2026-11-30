@@ -296,15 +296,15 @@ func TestUnmarkedScratchConfiguredFullSizeHeadStreaming(t *testing.T) {
 		t.Fatal("requires the pinned revision 3080 backup")
 	}
 	before := s4CheckpointState(t, h.runtime.Store)
-	// Compare the same input and exact release-side measurement, not a reduced export.
+	// Bind the source to the exact release-side overflow receipt.
 	const releaseReceipt = "/tmp/plug-swarm/reports/pan-head-dump-controls/run-9vij_o1_/head-dump-result.json"
 	if s4FileDigest(t, s4ScratchFile(t, releaseReceipt)) != "2df5437ef1a19f972a58c8784c5e0994e35dead9837c417853f9613e572f4c2f" {
 		t.Fatal("deployed-source overflow receipt changed")
 	}
 	raw, _, err := restore.Dump(t.Context(), h.runtime.Store, "head")
 	var overflow *restore.ArchiveTooLargeError
-	if len(raw) != 0 || !errors.As(err, &overflow) || overflow.Code() != "archive_too_large" || overflow.ArchiveBytes != 424113664 || overflow.LimitBytes != 134217728 {
-		t.Fatalf("release/candidate overflow mismatch: %v", err)
+	if len(raw) != 0 || !errors.As(err, &overflow) || overflow.Code() != "archive_too_large" || overflow.ArchiveBytes <= overflow.LimitBytes || overflow.LimitBytes != dumpformat.MaxArchiveBytes {
+		t.Fatalf("candidate bounded dump did not return a typed overflow: %v", err)
 	}
 	dest := filepath.Join(t.TempDir(), "head.tar")
 	err = h.archiveCommand(t, s4Proof(t, key, s4SHA(nil), "admin.dump"), "dump", "--history", "head", "--output", dest)

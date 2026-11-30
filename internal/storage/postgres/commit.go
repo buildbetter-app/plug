@@ -555,7 +555,11 @@ func (t *transaction) writeRecords(ctx context.Context, entry model.Changeset) e
 		queryFields = queryFields[:0]
 		return nil
 	}
-	for id, record := range t.records {
+	for id, staged := range t.records {
+		record, err := t.nativeRecordSpool.Record(id, staged)
+		if err != nil {
+			return err
+		}
 		previous, exists, err := t.recordAt(ctx, id)
 		if err != nil {
 			return err
@@ -604,7 +608,7 @@ func (t *transaction) writeRecords(ctx context.Context, entry model.Changeset) e
 		}
 		queryFields = append(queryFields, fields)
 		versions = append(versions, raw)
-		if len(keys) == publicationBatchRows {
+		if t.nativeRecordSpool != nil || len(keys) == publicationBatchRows {
 			if err := flush(); err != nil {
 				return err
 			}
