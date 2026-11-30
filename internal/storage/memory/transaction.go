@@ -459,6 +459,9 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 	if t.offlineHistory != nil || t.nativeHistory != nil || t.stream != nil {
 		return model.Changeset{}, fmt.Errorf("prepared history requires CommitOfflineHistory")
 	}
+	if err := driver.ValidateWorkflowRetirementPublication(ctx, header, t.checkpointWrites[driver.SourcePlaneWorkflowNamespaceV1], t.propertyStage.Build); err != nil {
+		return model.Changeset{}, err
+	}
 	if !t.hasHead || s.head != t {
 		return model.Changeset{}, fmt.Errorf("memory: commit requires Head")
 	}

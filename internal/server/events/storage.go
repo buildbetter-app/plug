@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	core "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -189,6 +191,89 @@ type HistoryMaterializer struct {
 
 type eventImages struct {
 	before, after *driver.Record
+}
+
+// VerifyInternalChanges checks the host's retirement seal against the
+// committed change records and both retained edge images. A plugin
+// principal or an unlink operation alone cannot suppress delivery.
+func (m HistoryMaterializer) VerifyInternalChanges(ctx context.Context, set model.Changeset) (bool, error) {
+	if !model.HasWorkflowMembershipRetirementSeal(set.Chain) {
+		return false, nil
+	}
+	invalid := fmt.Errorf("invalid committed workflow membership retirement: %w", driver.ErrUnsupported)
+	if set.Kind != model.ChangesetWrite || !set.Branch.IsZero() || set.Principal.Kind != "plugin" || set.Principal.ID != "workflow" ||
+		set.Principal.Sponsor != nil || len(set.Principal.Caveats) != 0 || len(set.Chain) != 1 || set.Events != nil ||
+		set.IdempotencyKey != "" || len(set.Mutators) != 0 || set.ProviderAllocation != nil || len(set.Allocations) != 0 || len(set.Changes) == 0 {
+		return false, invalid
+	}
+	revision, err := set.Revision.Uint64()
+	if err != nil || revision == 0 {
+		return false, invalid
+	}
+	refs := make([]model.Ref, 0, len(set.Changes))
+	var lastID string
+	for _, change := range set.Changes {
+		from, err := change.FromRevision.Uint64()
+		if err != nil || from == 0 || from >= revision || change.Op != model.OpUnlink ||
+			!change.Ref.IsID() || !change.Ref.Branch.IsZero() || change.Ref.ID <= lastID {
+			return false, invalid
+		}
+		lastID = change.Ref.ID
+		refs = append(refs, change.Ref)
+	}
+	load := func(at model.Revision) ([]driver.Record, error) {
+		reader, err := m.Store.Read(ctx, driver.View{Incarnation: set.Incarnation, At: &at})
+		if err != nil {
+			return nil, boundaryError(ctx, m.Store, set.Incarnation, err)
+		}
+		defer reader.Close()
+		rows, err := reader.Get(ctx, refs)
+		if err != nil {
+			return nil, boundaryError(ctx, m.Store, set.Incarnation, err)
+		}
+		if len(rows) != len(refs) {
+			return nil, invalid
+		}
+		for i, row := range rows {
+			if row.Kind != "edge" || !row.Ref.IsID() || !row.Ref.Branch.IsZero() || row.Ref.ID != refs[i].ID {
+				return nil, invalid
+			}
+		}
+		return rows, nil
+	}
+	// The preceding graph image can still retain edges written before the
+	// replay floor. Require each exact stored revision from the change plan.
+	before, err := load(model.Natural64(revision - 1))
+	if err != nil {
+		return false, err
+	}
+	after, err := load(set.Revision)
+	if err != nil {
+		return false, err
+	}
+	archives := make([]string, len(set.Changes))
+	for i, change := range set.Changes {
+		if before[i].Revision != change.FromRevision || after[i].Revision != set.Revision {
+			return false, invalid
+		}
+		edge, err := recordimage.DecodeEdge(before[i].Body)
+		if err != nil || edge.Archived || model.Natural64(edge.Revision) != change.FromRevision ||
+			(!strings.HasPrefix(edge.Source.ID, "workflow:item/") && !strings.HasPrefix(edge.Target.ID, "workflow:item/")) ||
+			!slices.Equal(change.ChangedPaths, edge.ChangedPaths()) {
+			return false, invalid
+		}
+		edge.Archived, edge.Revision = true, revision
+		archived, err := json.Marshal(edge)
+		if err != nil || !bytes.Equal(after[i].Body, archived) {
+			return false, invalid
+		}
+		archives[i] = model.CanonicalDigest(archived)
+	}
+	seal, err := model.WorkflowMembershipRetirementSeal(set.Changes, archives)
+	if err != nil || seal != set.Chain[0] {
+		return false, invalid
+	}
+	return true, nil
 }
 
 func (m HistoryMaterializer) Materialize(ctx context.Context, set model.Changeset, index int) (model.DurableEvent, error) {

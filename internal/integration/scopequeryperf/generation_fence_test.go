@@ -3,14 +3,17 @@ package scopequeryperf_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // Only the provider receives this wrapper. The service reads membership
@@ -126,16 +129,12 @@ func TestScopedTerminalClaimNextRechecksMigratedWorkflowMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setBlocked := func(blocked bool, key string) {
-		t.Helper()
-		_, err := provider.Update(ctx, actor, ref(member), map[string]any{"blocked": blocked},
-			model.WriteMeta{Project: route, IdempotencyKey: key})
-		if err != nil {
-			t.Fatal(err)
-		}
+	before := storeMeta(t, f.store).Head
+	_, err = provider.Update(ctx, actor, ref(member), map[string]any{"blocked": true},
+		model.WriteMeta{Project: route, IdempotencyKey: "ad000000000000000000000000000001"})
+	if err != nil || storeMeta(t, f.store).Head == before {
+		t.Fatalf("expected a joint publication for the blocked member: %v", err)
 	}
-	setBlocked(true, "ad000000000000000000000000000001")
-	f.publish(t, nil, lockedCheck{})
 
 	filter := &service.Filter{Resources: []string{member}}
 	ready := service.ReadyRequest{Scope: scope, Project: route, Filter: filter}
@@ -147,10 +146,13 @@ func TestScopedTerminalClaimNextRechecksMigratedWorkflowMember(t *testing.T) {
 	req := service.ClaimNextRequest{Scope: scope, Project: route, Filter: filter}
 	meta := model.WriteMeta{ScopeCommitment: page.ScopeCommitment, IdempotencyKey: "ad000000000000000000000000000002"}
 	head := storeMeta(t, f.store).Head
-	setBlocked(false, "ad000000000000000000000000000003")
-	if storeMeta(t, f.store).Head != head {
-		t.Fatal("workflow update advanced core Head")
-	}
+	// Deliberately bypass the joint publisher for the detached image. This
+	// isolates the provider generation fence while the graph Head is fixed.
+	publishUncertifiedWorkflow(t, f, provider, func(staged *workflow.Provider) error {
+		_, err := staged.Update(ctx, actor, ref(member), map[string]any{"blocked": false},
+			model.WriteMeta{Project: route, IdempotencyKey: "ad000000000000000000000000000003"})
+		return err
+	})
 
 	for _, certified := range []bool{false, true} {
 		if certified {
@@ -170,6 +172,47 @@ func TestScopedTerminalClaimNextRechecksMigratedWorkflowMember(t *testing.T) {
 			t.Fatalf("certified=%t: probed=%t, error=%v, expected a restart without publishing the null", certified, probed, err)
 		}
 	}
+}
+
+func TestCoverageRefreshRefusesMissingWorkflowMembershipEndpoint(t *testing.T) {
+	ctx := t.Context()
+	f, member := openFixtureWithWorkflowMember(t, "sqlite", 8, false)
+	provider := f.stockWorkflow(t)
+	route, err := f.service.ScopeProject(ctx, "original-collection")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := publishUncertifiedWorkflow(t, f, provider, func(staged *workflow.Provider) error {
+		_, err := staged.Close(ctx, actor, ref(member), "remove the provider endpoint",
+			model.WriteMeta{Method: "bead.close", Project: route, IdempotencyKey: "ad000000000000000000000000000004"})
+		return err
+	})
+	publication, err := scopemigration.PrepareCoverageRefresh(ctx, f.store, head, nil, nil, nil)
+	if publication != nil || err == nil || !strings.Contains(err.Error(), "missing or conflicting typed edge endpoint") {
+		t.Fatalf("coverage refresh with an orphaned active membership: %v, %v", publication, err)
+	}
+}
+
+func publishUncertifiedWorkflow(t *testing.T, f *fixture, provider *workflow.Provider, apply func(*workflow.Provider) error) driver.CoreSnapshotExpectation {
+	t.Helper()
+	ctx := t.Context()
+	prepared, err := provider.PrepareOperations(ctx, apply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, ok := prepared.CoreSnapshot()
+	if !ok || prepared.Empty() {
+		t.Fatal("missing detached checkpoint update")
+	}
+	mutation, err := prepared.Checkpoint(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := f.store.(driver.HeadGuardedCheckpointStore).SaveCheckpointAtHead(ctx, f.lease, mutation.Key, mutation.Expected, mutation.Payload, head)
+	if err != nil || cp.Generation != mutation.Expected+1 || head.Check(storeMeta(t, f.store)) != nil {
+		t.Fatalf("checkpoint-only publication: generation %d, %v", cp.Generation, err)
+	}
+	return head
 }
 
 // Both receipt owners recheck the same current typed scope, including after a

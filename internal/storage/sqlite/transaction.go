@@ -497,6 +497,9 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (mod
 	if t.offlineHistory != nil || t.nativeHistory != nil || t.stream != nil {
 		return model.Changeset{}, fmt.Errorf("prepared history requires CommitOfflineHistory")
 	}
+	if err := driver.ValidateWorkflowRetirementPublication(ctx, h, t.checkpointWrites[driver.SourcePlaneWorkflowNamespaceV1], t.propertyStage.Build); err != nil {
+		return model.Changeset{}, err
+	}
 	if t.nativeRestore != nil && !t.nativeAllocators {
 		return model.Changeset{}, driver.NewNativeAllocatorSnapshotError(driver.NativeAllocatorBindingRequired, nil)
 	}

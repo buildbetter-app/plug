@@ -80,6 +80,12 @@ type ReadMaterializer interface {
 	MaterializeForRead(context.Context, model.Changeset, int) (model.DurableEvent, ImageValidation, error)
 }
 
+// InternalChangeVerifier recognizes and authenticates a whole host-owned
+// changeset that advances the scan without emitting public events.
+type InternalChangeVerifier interface {
+	VerifyInternalChanges(context.Context, model.Changeset) (bool, error)
+}
+
 // ReadPolicyGeneration samples the host's off-ledger read authority. The host
 // must publish every change to grants, policy installation, saved-view access,
 // and effective expirations atomically with a fresh, never-reused generation.

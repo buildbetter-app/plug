@@ -32,6 +32,27 @@ func CanonicalDigest(raw []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
+const WorkflowMembershipRetirementPrefix = "plug/workflow/membership-retirement/1/"
+
+func HasWorkflowMembershipRetirementSeal(chain []string) bool {
+	return slices.ContainsFunc(chain, func(value string) bool {
+		return strings.HasPrefix(value, WorkflowMembershipRetirementPrefix)
+	})
+}
+
+// WorkflowMembershipRetirementSeal binds the host's internal change plan to
+// the ordered archive images. Native history retains the seal in Chain.
+func WorkflowMembershipRetirementSeal(changes []ChangeRecord, archives []string) (string, error) {
+	raw, err := json.Marshal(struct {
+		Changes  []ChangeRecord
+		Archives []string
+	}{changes, archives})
+	if err != nil {
+		return "", err
+	}
+	return WorkflowMembershipRetirementPrefix + CanonicalDigest(raw), nil
+}
+
 func lowercaseHex(s string, width int) bool {
 	return len(s) == width && strings.Trim(s, "0123456789abcdef") == ""
 }

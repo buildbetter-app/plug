@@ -131,3 +131,35 @@ func (m CheckpointMutation) Stage(ctx context.Context, tx CheckpointWriteTx) err
 	}
 	return tx.StageCheckpoint(ctx, m.Key, m.Expected, m.Payload)
 }
+
+type workflowRetirementPublicationKey struct{}
+
+type workflowRetirementPublication struct {
+	seal, payloadDigest string
+	expected            uint64
+}
+
+// WithWorkflowRetirementPublication reserves an internal event-scan seal for
+// the trusted host publisher after it has authorized the complete retirement.
+func WithWorkflowRetirementPublication(ctx context.Context, seal string, mutation CheckpointMutation) context.Context {
+	return context.WithValue(ctx, workflowRetirementPublicationKey{}, workflowRetirementPublication{
+		seal: seal, expected: mutation.Expected, payloadDigest: model.CanonicalDigest(mutation.Payload),
+	})
+}
+
+// ValidateWorkflowRetirementPublication prevents a caller from suppressing
+// events by copying a seal into an ordinary changeset header.
+func ValidateWorkflowRetirementPublication(ctx context.Context, header ChangesetHeader, stage Checkpoint, coverage *EdgePropertyBuild) error {
+	if !model.HasWorkflowMembershipRetirementSeal(header.Chain) {
+		return nil
+	}
+	proof, ok := ctx.Value(workflowRetirementPublicationKey{}).(workflowRetirementPublication)
+	if !ok || len(header.Chain) != 1 || header.Chain[0] != proof.seal ||
+		header.Kind != model.ChangesetWrite || header.Principal.Kind != "plugin" || header.Principal.ID != "workflow" ||
+		len(header.Changes) == 0 || header.Events != nil || stage.Generation == 0 || stage.Generation-1 != proof.expected ||
+		coverage == nil || !coverage.MaintainClosure || coverage.ProviderGenerations[SourcePlaneWorkflowNamespaceV1] != stage.Generation ||
+		model.CanonicalDigest(stage.Payload) != proof.payloadDigest {
+		return ErrUnsupported
+	}
+	return nil
+}

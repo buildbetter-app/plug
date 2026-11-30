@@ -128,9 +128,22 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 	if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelOntology, driver.SentinelGraphBlocking}); err != nil {
 		return err
 	}
+	var chain []string
+	if len(changes) != 0 {
+		archives := make([]string, len(retirement.edges))
+		for i, edge := range retirement.edges {
+			archives[i] = model.CanonicalDigest(edge.row.Body)
+		}
+		seal, err := model.WorkflowMembershipRetirementSeal(changes, archives)
+		if err != nil {
+			return err
+		}
+		chain = []string{seal}
+		ctx = driver.WithWorkflowRetirementPublication(ctx, seal, mutation)
+	}
 	_, err = tx.Commit(ctx, driver.ChangesetHeader{
 		Incarnation: base.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"},
-		LockKeys: keys, ProviderAllocation: allocation, Changes: changes,
+		LockKeys: keys, ProviderAllocation: allocation, Changes: changes, Chain: chain,
 	})
 	return err
 }

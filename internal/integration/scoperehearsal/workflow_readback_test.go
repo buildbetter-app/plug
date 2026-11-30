@@ -31,8 +31,10 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
+	servertsevents "github.com/buildbetter-app/plugs/internal/server/events"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -910,6 +912,7 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					}
 					checkCoverage(t, head, after.Generation, membership(retained, currentScope), membership(fresh, currentScope), membership(last, formerScope))
 					checkReplay(last, terminalKey, closed)
+					checkEventReadAcrossWorkflowRetirement(t, store, lease, owner, pins.Incarnation, beforeHead, head)
 					deny(former, last, terminalKey)
 					deny(current, last, strings.Repeat("5", 32))
 					deny(current, fresh, freshKey) // earlier close has no completing membership proof
@@ -942,6 +945,63 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 			stale(staleTarget, staleKey)
 		})
 	}
+}
+
+func checkEventReadAcrossWorkflowRetirement(t *testing.T, store driver.Store, lease driver.ActiveLease, by model.PrincipalRef, incarnation string, before, retired model.Revision) {
+	t.Helper()
+	ctx := t.Context()
+	log := servertsevents.Log{Store: store}
+	materializer := servertsevents.HistoryMaterializer{Store: store}
+	reader := coreevents.Reader{Log: log, Materializer: materializer, Authorization: coreevents.AllowAll{}}
+	position := coreevents.Position{Incarnation: incarnation, Revision: before}
+	sets, err := log.Scan(ctx, position, 2)
+	if err != nil || len(sets) != 2 || sets[1].Revision != retired || len(sets[1].Changes) != 3 {
+		t.Fatalf("read changesets around workflow retirement: %+v, %v", sets, err)
+	}
+	count := len(sets[0].Changes)
+	if sets[0].Events != nil {
+		count = len(sets[0].Events)
+	}
+	position.Index = model.Natural64(uint64(max(0, count-1)))
+
+	visible := model.RefByID("event-after-workflow-retirement", "0")
+	following, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+		{Ref: visible, Kind: "view", Op: model.OpCreate, Body: []byte(`{"name":"Visible after close"}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminalPage, err := reader.Read(ctx, coreevents.ReadRequest{After: position, Principal: by, Limit: 10, OneChangeset: true})
+	if err != nil || terminalPage.Position.Revision != retired || terminalPage.Position.Index != model.Natural64(2) || len(terminalPage.Events()) != 0 {
+		t.Fatalf("terminal close must advance the cursor without an event: %+v, %v", terminalPage, err)
+	}
+	page, err := reader.Read(ctx, coreevents.ReadRequest{After: position, Principal: by, Limit: 10})
+	if err != nil || page.Position.Revision != following.Revision {
+		t.Fatalf("event page did not advance past terminal close: %+v, %v", page, err)
+	}
+	got := page.Events()
+	if len(got) != 1 || got[0].Durable == nil || got[0].Durable.Resource != "view/"+visible.ID {
+		t.Fatalf("event page must contain only the subsequent public event: %+v", got)
+	}
+
+	t.Run("forged retirement", func(t *testing.T) {
+		set := sets[1]
+		// Even a genuine seal cannot be reused by an unrelated commit.
+		_, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{Principal: set.Principal, Chain: set.Chain}, []conformance.FixtureChange{
+			{Ref: visible, Kind: "view", Op: model.OpPatch, Body: []byte(`{"name":"Forged retirement"}`)},
+		})
+		if !errors.Is(err, driver.ErrUnsupported) {
+			t.Fatalf("commit accepted copied workflow retirement seal: %v", err)
+		}
+		set.Chain = []string{model.WorkflowMembershipRetirementPrefix + strings.Repeat("0", 64)}
+		if internal, err := materializer.VerifyInternalChanges(ctx, set); internal || !errors.Is(err, driver.ErrUnsupported) {
+			t.Fatalf("forged retirement must fail closed: internal=%v, err=%v", internal, err)
+		}
+		set.Chain = nil
+		if _, err := materializer.Materialize(ctx, set, 0); !errors.Is(err, driver.ErrUnsupported) {
+			t.Fatalf("unsealed plugin changes must fail closed: %v", err)
+		}
+	})
 }
 
 // Model an independently committed membership move.

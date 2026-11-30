@@ -139,6 +139,17 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 			group.End = Position{Incarnation: set.Incarnation, Revision: set.Revision}
 			page.Position = group.End
 		}
+		if verifier, ok := r.Materializer.(InternalChangeVerifier); ok && start < count {
+			internal, err := verifier.VerifyInternalChanges(ctx, set)
+			if err != nil {
+				return page, err
+			}
+			if internal {
+				group.End = Position{Incarnation: set.Incarnation, Revision: set.Revision, Index: model.Natural64(uint64(count - 1))}
+				page.Position = group.End
+				start = count
+			}
+		}
 		boundary := ""
 		for i := start; i < count; i++ {
 			position := Position{Incarnation: set.Incarnation, Revision: set.Revision, Index: model.Natural64(uint64(i))}

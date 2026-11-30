@@ -327,6 +327,9 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (_ m
 	if t.offlineHistory != nil || t.nativeHistory != nil || t.stream != nil {
 		return zero, fmt.Errorf("prepared history requires CommitOfflineHistory")
 	}
+	if err := driver.ValidateWorkflowRetirementPublication(ctx, h, t.checkpointWrites[driver.SourcePlaneWorkflowNamespaceV1], t.propertyStage.Build); err != nil {
+		return zero, err
+	}
 	scope, err := t.header(h)
 	if err != nil {
 		return zero, err
