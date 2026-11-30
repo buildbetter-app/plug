@@ -155,6 +155,9 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 	}
 	if a.Migrated() {
 		for _, typ := range types {
+			if _, ok := a.effective.InitialStatus(typ); !ok {
+				return nil, &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow item type requires an active ontology declaration"}}
+			}
 			if err := a.effective.CheckUnscopedCreation(typ); err != nil {
 				return nil, err
 			}

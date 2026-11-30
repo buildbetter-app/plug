@@ -1,12 +1,23 @@
 # Plug CLI connections
 
 The named commands in `plug --help` use the same byte client and result
-validation in local and remote modes. For a running server:
+validation in local and remote modes. For a server before the scope migration:
 
 ```sh
 PLUG_TOKEN=<bearer> plug --server https://plug.example --project PROJECT --json ready
 PLUG_SERVER=http://127.0.0.1:8080 plug --json session
 ```
+
+After the durable scope migration, select an immutable scope with
+`--scope <type>/<id>`. The server reports its visible configured default in
+`plug hello`. If the command can use that default, the selector can be omitted.
+
+```sh
+PLUG_TOKEN=<bearer> plug --server https://plug.example --scope project/0000000001 --json presence list
+```
+
+The migrated contract rejects `--project` with `scope_selector_removed`.
+Use the configured server to access a migrated ledger.
 
 Global `--server` wins over `PLUG_SERVER`, including when `--memory` is also
 present. `PLUG_TOKEN` supplies the standard bearer header for either server
@@ -20,8 +31,9 @@ Each call posts to `/rpc/v1` with `Plug-RPC: 1` and JSON media headers. The
 transport allows 40 seconds per request, 32 KiB of response headers and 8 MiB
 of response body, including chunked bodies. It honors context cancellation,
 closes response bodies and releases idle connections after the invocation.
-It follows no redirects, accepts no cookies/compression and never retries a
-write automatically. Transport errors contain neither URL/header values nor
+It follows no redirects and accepts no cookies or compression. When a
+migrated peer refuses an implicit CLI project before dispatch, the CLI
+resubmits the request without that project using the original key. Transport errors contain neither URL/header values nor
 peer response bodies. Canonical admission errors retain their catalog code,
 retryability, details and trace ID, including the endpoint's null-ID framing.
 
@@ -37,7 +49,9 @@ Ontology commands use the same client and registry. `ontology plan` accepts a
 JSON document with `--document` and optional CAS JSON with `--expect`; `ontology
 apply PLAN_DIGEST` requires `--expect` and an explicit `--proof DIGEST` (or
 `--session-id ID` for an interactive session). `ontology schema` requires an
-explicit `--project` and `--type`; history and diff use integer revisions.
+explicit `--project` and `--type` before migration. After migration, pass
+`--scope` before the command and `--type` to the schema subcommand. History
+and diff use integer revisions.
 
 Without a selected server, the CLI opens persistent SQLite at
 `.plug/plug.db`, creating `.plug/` with private permissions when needed. A

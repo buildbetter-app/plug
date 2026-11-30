@@ -111,3 +111,8 @@ func ScopeFromContext(ctx context.Context) *ScopeSelector {
 	}
 	return &scope
 }
+
+// WithoutScope drops the request selector for a subsequent unscoped check.
+func WithoutScope(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scopeContextKey{}, struct{}{})
+}

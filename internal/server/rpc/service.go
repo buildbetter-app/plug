@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
@@ -42,6 +43,11 @@ type Service interface {
 // A composed provider binds x.workflow.invoke and the standard bead adapters.
 type WorkflowService interface {
 	WorkflowInvoke(context.Context, model.PrincipalRef, workflowplugin.InvokeRequest, model.WriteMeta) (workflowplugin.InvokeResult, error)
+}
+
+// WorkflowScopeResolver authorizes the typed target and resolves the provider partition.
+type WorkflowScopeResolver interface {
+	ScopeWorkflowProject(context.Context, model.PrincipalRef, model.ScopeSelector) (string, error)
 }
 
 type WorkflowLifecycleService interface {
@@ -269,6 +275,21 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "limit outside 1..1000"}}
 	}
 	meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, Scope: c.Meta.Scope, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
+	// Provider-owned point operations still need the private owner partition.
+	// Ordinary point writes go straight to target authorization in the Writer.
+	switch c.Method {
+	case "bead.get", "bead.update", "bead.claim", "bead.comment", "bead.close":
+		if meta.Scope != nil {
+			id, _ := p.refID()
+			if strings.HasPrefix(id.ID, workflowplugin.ItemPrefix) {
+				project, err := workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
+				if err != nil {
+					return nil, err
+				}
+				c.Meta.Project, meta.Project = project, project
+			}
+		}
+	}
 	memory, memoryCapable := svc.(MemoryService)
 	switch c.Method {
 	case "x.workflow.invoke":
@@ -276,8 +297,19 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		if !ok {
 			return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 		}
-		v, err := workflow.WorkflowInvoke(ctx, c.Principal, workflowplugin.InvokeRequest{Template: p.Template, Project: p.Project, Mode: p.Mode, Checklist: p.Checklist}, meta)
-		return v, err
+		project := p.Project
+		if meta.Scope != nil {
+			project, err = workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
+			if err != nil {
+				return nil, err
+			}
+			meta.Project = project
+		}
+		v, err := workflow.WorkflowInvoke(ctx, c.Principal, workflowplugin.InvokeRequest{Template: p.Template, Project: project, Mode: p.Mode, Checklist: p.Checklist}, meta)
+		if err != nil || meta.Scope == nil {
+			return v, err
+		}
+		return redactScopedWorkflowResult(v)
 	case "x.workflow.run.promote":
 		lifecycle, ok := svc.(WorkflowLifecycleService)
 		if !ok {
@@ -537,7 +569,20 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		v, err := svc.ApplyWithOutcome(ctx, c.Principal, p.ChangeSet, meta)
 		return writeOutcome(v), err
 	case "bead.claimNext":
-		v, err := svc.ClaimNextWithOutcome(ctx, c.Principal, service.ClaimNextRequest{Project: c.Meta.Project, ViewID: p.ViewID, Filter: p.Filter.domain()}, meta)
+		project := c.Meta.Project
+		var err error
+		if meta.Scope != nil {
+			resolver, ok := svc.(WorkflowScopeResolver)
+			if !ok {
+				return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "typed workflow scope resolution is unavailable"}}
+			}
+			project, err = resolver.ScopeWorkflowProject(ctx, c.Principal, *meta.Scope)
+			if err != nil {
+				return nil, err
+			}
+			meta.Project = project
+		}
+		v, err := svc.ClaimNextWithOutcome(ctx, c.Principal, service.ClaimNextRequest{Project: project, ViewID: p.ViewID, Filter: p.Filter.domain()}, meta)
 		if err != nil {
 			return nil, err
 		}
@@ -576,6 +621,41 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 	default:
 		return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 	}
+}
+
+func workflowProjectForScope(ctx context.Context, svc Service, principal model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	resolver, ok := svc.(WorkflowScopeResolver)
+	if !ok {
+		return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "typed workflow scope resolution is unavailable"}}
+	}
+	project, err := resolver.ScopeWorkflowProject(ctx, principal, scope)
+	if err == nil && project == "" {
+		project = scope.ID
+	}
+	return project, err
+}
+
+func redactScopedWorkflowResult(v workflowplugin.InvokeResult) (json.RawMessage, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	value, err := wire.DecodeJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	result := value.(map[string]any)
+	if run, ok := result["run"].(map[string]any); ok {
+		delete(run, "project")
+	}
+	if items, ok := result["items"].([]any); ok {
+		for _, item := range items {
+			if obj, ok := item.(map[string]any); ok {
+				delete(obj, "project")
+			}
+		}
+	}
+	return json.Marshal(result)
 }
 
 func gateJSON(v port.GateResult) map[string]any {

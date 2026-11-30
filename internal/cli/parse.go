@@ -81,12 +81,15 @@ Writes accept --idempotency-key KEY to retry a write whose response was lost.
 var ErrHelp = errors.New("help requested")
 
 type Options struct {
-	Memory    bool
-	Server    string
-	Project   string
-	Agent     string
-	JSON      bool
-	serverSet bool
+	Memory     bool
+	Server     string
+	Project    string
+	Scope      string
+	projectSet bool
+	scopeSet   bool
+	Agent      string
+	JSON       bool
+	serverSet  bool
 }
 
 type Command struct {
@@ -105,6 +108,7 @@ func Parse(args []string) (Options, []string, error) {
 	fs.BoolVar(&o.Memory, "memory", false, "disposable memory storage")
 	fs.StringVar(&o.Server, "server", "", "server origin or /rpc/v1 URL")
 	fs.StringVar(&o.Project, "project", "local", "project")
+	fs.StringVar(&o.Scope, "scope", "", "typed scope selector")
 	fs.StringVar(&o.Agent, "agent", "plug-cli", "unverified anonymous agent label")
 	fs.BoolVar(&o.JSON, "json", false, "JSON output")
 	if err := fs.Parse(args); err != nil {
@@ -113,18 +117,23 @@ func Parse(args []string) (Options, []string, error) {
 		}
 		return o, nil, err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "server":
+			o.serverSet = true
+		case "project":
+			o.projectSet = true
+		case "scope":
+			o.scopeSet = true
+		}
+	})
 	if len(fs.Args()) == 0 {
 		return o, nil, ErrHelp
 	}
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "server" {
-			o.serverSet = true
-		}
-	})
 	if o.serverSet && strings.TrimSpace(o.Server) == "" {
 		return o, nil, fmt.Errorf("--server must not be empty")
 	}
-	if strings.TrimSpace(o.Project) == "" {
+	if o.projectSet && strings.TrimSpace(o.Project) == "" {
 		return o, nil, fmt.Errorf("--project must not be empty")
 	}
 	return o, fs.Args(), nil
@@ -133,10 +142,20 @@ func Parse(args []string) (Options, []string, error) {
 // ParseCommand builds canonical named parameters; validation at the registry
 // remains authoritative. Both transports expose the same named command slice.
 func ParseCommand(args []string) (Command, error) {
+	return parseCommand(args, false)
+}
+
+func parseCommand(args []string, allowScopeDefault bool) (Command, error) {
 	if len(args) == 0 {
 		return Command{}, fmt.Errorf("command is required")
 	}
 	name := args[0]
+	if name == "presence" {
+		if len(args) == 2 && args[1] == "list" {
+			return Command{Method: "presence.list"}, nil
+		}
+		return Command{}, fmt.Errorf("use presence list")
+	}
 	if name == "events" {
 		return parseEventsCommand(args[1:])
 	}
@@ -147,7 +166,7 @@ func ParseCommand(args []string) (Command, error) {
 		return parseGateCommand(args[1:])
 	}
 	if name == "ontology" {
-		return parseOntologyCommand(args[1:])
+		return parseOntologyCommand(args[1:], allowScopeDefault)
 	}
 	commandArgs := args[1:]
 	if name == "history" && len(commandArgs) > 0 && (commandArgs[0] == "get" || commandArgs[0] == "diff") {
@@ -469,7 +488,30 @@ func ParseCommand(args []string) (Command, error) {
 	return c, nil
 }
 
-func parseOntologyCommand(args []string) (Command, error) {
+// hasOntologyProjectFlag detects an explicit ontology project selector.
+func hasOntologyProjectFlag(args []string) bool {
+	if len(args) == 0 || args[0] != "ontology" {
+		return false
+	}
+	for i := 1; i < len(args) && args[i] != "--"; i++ {
+		token := args[i]
+		if !strings.HasPrefix(token, "-") {
+			continue
+		}
+		name, _, inline := strings.Cut(strings.TrimLeft(token, "-"), "=")
+		switch name {
+		case "project":
+			return true
+		case "type", "status", "document", "expect", "after", "from", "to", "proof", "session-id", "limit", "idempotency-key":
+			if !inline {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+func parseOntologyCommand(args []string, allowScopeDefault bool) (Command, error) {
 	if len(args) == 0 {
 		return Command{}, fmt.Errorf("ontology subcommand is required")
 	}
@@ -516,10 +558,10 @@ func parseOntologyCommand(args []string) (Command, error) {
 			cmd.Params["type"] = typ
 		}
 	case "schema":
-		if project == "" || typ == "" {
+		if typ == "" || project == "" && !allowScopeDefault {
 			return cmd, fmt.Errorf("ontology schema requires --project and --type")
 		}
-		cmd.Params["project"], cmd.Params["type"] = project, typ
+		cmd.Params["type"] = typ
 		if status != "" {
 			cmd.Params["status"] = status
 		}

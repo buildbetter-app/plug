@@ -75,7 +75,7 @@ func TestNodeCatalogErrorNumbersAreUnique(t *testing.T) {
 		}
 		owners[d.JSONRPC] = d.Code
 	}
-	for number, want := range map[int]string{-32058: "slug_retired", -32061: "archive_too_large"} {
+	for number, want := range map[int]string{-32058: "slug_retired", -32059: "scope_selector_removed", -32060: "scope_selector_required", -32061: "archive_too_large"} {
 		if got := owners[number]; got != want {
 			t.Errorf("JSON-RPC error %d = %q, want %q", number, got, want)
 		}

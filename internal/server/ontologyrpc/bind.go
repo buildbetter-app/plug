@@ -113,7 +113,7 @@ func dispatch(ctx context.Context, service Service, call rpc.Call) (any, error) 
 		if err := admitHumanApply(ctx, call.Principal, p.PlanDigest, p.HumanPresence); err != nil {
 			return nil, err
 		}
-		meta := model.WriteMeta{Method: call.Method, AgentLabel: call.Meta.Agent, Project: project, IdempotencyKey: call.Meta.IdempotencyKey, DryRun: call.Meta.DryRun, Return: call.Meta.Return, Traceparent: call.Meta.Traceparent, Agent: call.Meta.Agent}
+		meta := model.WriteMeta{Method: call.Method, AgentLabel: call.Meta.Agent, Project: project, Scope: call.Meta.Scope, IdempotencyKey: call.Meta.IdempotencyKey, DryRun: call.Meta.DryRun, Return: call.Meta.Return, Traceparent: call.Meta.Traceparent, Agent: call.Meta.Agent}
 		applyService, ok := service.(ApplyService)
 		if !ok {
 			return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}

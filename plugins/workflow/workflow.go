@@ -1194,7 +1194,15 @@ func (p *Provider) receiptScope(by model.PrincipalRef, meta model.WriteMeta) (pr
 		return "", "", "", "", "", err
 	}
 	project = meta.Project
-	key = principal + "\x00" + principalHash + "\x00" + agent + "\x00" + project + "\x00" + p.plugin + "\x00" + p.instance + "\x00" + p.incarnation + "\x00" + meta.Method + "\x00" + meta.IdempotencyKey
+	scopeKey := ""
+	if meta.Scope != nil && meta.Method == "x.workflow.invoke" {
+		scopeKey = meta.Scope.Type + "/" + meta.Scope.ID
+	}
+	key = principal + "\x00" + principalHash + "\x00" + agent + "\x00" + project
+	if scopeKey != "" {
+		key += "\x00" + scopeKey
+	}
+	key += "\x00" + p.plugin + "\x00" + p.instance + "\x00" + p.incarnation + "\x00" + meta.Method + "\x00" + meta.IdempotencyKey
 	return principal, principalHash, agent, project, key, nil
 }
 
@@ -1214,7 +1222,14 @@ func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.Pr
 	if err != nil {
 		return false, fail("invalid_params", "invalid principal")
 	}
-	d, err := digest(request)
+	digestRequest := request
+	if meta.Scope != nil && meta.Method == "x.workflow.invoke" {
+		digestRequest = struct {
+			Request any                 `json:"request"`
+			Scope   model.ScopeSelector `json:"scope"`
+		}{Request: request, Scope: *meta.Scope}
+	}
+	d, err := digest(digestRequest)
 	if err != nil {
 		return false, err
 	}
@@ -1289,7 +1304,14 @@ func (p *Provider) storeReceipt(value persisted, by model.PrincipalRef, meta mod
 	if err != nil {
 		return receiptState{}, err
 	}
-	d, err := digest(request)
+	digestRequest := request
+	if meta.Scope != nil && meta.Method == "x.workflow.invoke" {
+		digestRequest = struct {
+			Request any                 `json:"request"`
+			Scope   model.ScopeSelector `json:"scope"`
+		}{Request: request, Scope: *meta.Scope}
+	}
+	d, err := digest(digestRequest)
 	if err != nil {
 		return receiptState{}, err
 	}

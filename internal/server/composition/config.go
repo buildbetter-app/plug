@@ -118,6 +118,8 @@ type EventAuthorization interface {
 	coreevents.ResourceAuthorization
 }
 
+var _ watch.ScopedPresenceSource = (*collab.Manager)(nil)
+
 // Config describes one server composition. Driver and DSN are intentionally
 // separate so an invalid combination can be refused before any listener is
 // opened. UI is enabled for shared servers and disabled by in-process callers.
@@ -165,6 +167,8 @@ type Config struct {
 	// RestorePresence is the trusted D32 verifier for existing admin.restore.*
 	// and the host-private converter import. Nil deliberately fails closed.
 	RestorePresence restore.PresenceVerifier
+	// PresencePolicy adds collaboration-specific admission and resource checks.
+	PresencePolicy collab.ReadPolicy
 	// RestoreImportPlanner is converter-owned inspection of the exact archive;
 	// composition never derives or accepts a caller-supplied derived digest.
 	RestoreImportPlanner RestoreImportPlanner
@@ -1146,9 +1150,20 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 
 	// Collaboration and watches share the same lease and lifetime as the core.
-	r.Sessions, err = collab.New(r.ctx, collab.Config{
-		Service: r.Service, Lease: r.Lease, AuthorizationInstalled: func() bool { return false },
-	})
+	typedPresence, err := r.Service.NodeReferencesEnabled(r.ctx)
+	if err != nil {
+		return fmt.Errorf("composition: select presence policy: %w", err)
+	}
+	presence := collab.Config{
+		Service: r.Service, Lease: r.Lease, Policy: config.PresencePolicy,
+		AuthorizationInstalled: func() bool {
+			return config.PresencePolicy != nil || typedPresence && config.NodeReadAccess != nil
+		},
+	}
+	if typedPresence {
+		presence.CheckScope = r.Service.CheckPresenceScope
+	}
+	r.Sessions, err = collab.New(r.ctx, presence)
 	if err != nil {
 		return fmt.Errorf("composition: create collaboration manager: %w", err)
 	}

@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // NodeReadAccess authorizes disclosure of an immutable ID under current policy,
@@ -381,4 +387,226 @@ func (s *Service) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, t
 	defer r.Close()
 	_, err = s.ResolveScopeOverlay(ctx, by, r, target)
 	return err
+}
+
+// requirePointWriteSelector admits the selector shape for an ordinary point
+// write. The Writer authorizes the immutable target with this scope in its
+// proposal, including for principals that cannot read the target or scope.
+func (s *Service) requirePointWriteSelector(ctx context.Context, meta model.WriteMeta) error {
+	if strings.TrimSpace(meta.Project) != "" {
+		return nil
+	}
+	if meta.Scope != nil {
+		if err := meta.Scope.Validate(); err != nil {
+			return failure("invalid_params", err.Error())
+		}
+		marked, err := s.nodeIdentityEnabled(ctx)
+		if err != nil {
+			return err
+		}
+		if marked {
+			return nil
+		}
+	}
+	return failure("project_required", "supply a project")
+}
+
+// ScopeWorkflowProject authorizes the target and returns its internal
+// workflow partition. The partition is never accepted from the public request.
+func (s *Service) ScopeWorkflowProject(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return "", err
+	}
+	defer current.Close()
+	return s.ResolveScopeOverlay(ctx, by, current, scope)
+}
+
+func (s *Service) scopeReader(ctx context.Context, by model.PrincipalRef) (driver.CheckpointInventory, driver.CoreSnapshotExpectation, error) {
+	var head driver.CoreSnapshotExpectation
+	if err := s.admit(ctx, by); err != nil {
+		return nil, head, err
+	}
+	store, ok := s.store.(driver.CheckpointInventoryStore)
+	if !ok {
+		return nil, head, failure("authz_unavailable", "current scope snapshot is unavailable")
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return nil, head, mapped(err)
+	}
+	current, err := store.ReadCheckpointInventory(ctx, driver.View{Incarnation: meta.Incarnation})
+	if err != nil {
+		return nil, head, mapped(err)
+	}
+	if err := s.admit(ctx, by); err != nil {
+		_ = current.Close()
+		return nil, head, err
+	}
+	head = driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: *current.Snapshot().At}
+	return current, head, nil
+}
+
+func (s *Service) resolveScope(ctx context.Context, by model.PrincipalRef, current driver.CheckpointInventory, head driver.CoreSnapshotExpectation, scope model.ScopeSelector, requested map[string]model.Ref, allowed map[string]bool) (string, uint64, error) {
+	if err := scope.Validate(); err != nil {
+		return "", 0, failure("invalid_params", err.Error())
+	}
+	epoch, err := s.identityVerifier.Epoch(ctx, current)
+	if err != nil {
+		return "", 0, mapped(err)
+	}
+	if epoch == nil {
+		return "", 0, failure(model.CodeUnsupported, "typed scopes require a published migration")
+	}
+	ref := model.RefByID(scope.ID, "0")
+	if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+		return "", 0, err
+	}
+	rows, err := current.Get(ctx, []model.Ref{ref})
+	if err != nil {
+		return "", 0, mapped(err)
+	}
+	absent := failure("not_found", "active scope was not found")
+	if len(rows) != 1 || !sameResolvedRef(rows[0].Ref, ref) || rows[0].Kind != "bead" {
+		return "", 0, absent
+	}
+	node, err := scopeprojection.MigratedEndpoint(rows[0])
+	if err != nil {
+		return "", 0, mapped(err)
+	}
+	if node.Archived {
+		return "", 0, absent
+	}
+	// Authenticate the installed declarations independently of the old
+	// materialized closure. The rebuild below validates today's joint graph.
+	snapshot, err := identityCatalog(ctx, current, epoch, func(ctx context.Context, r scopecoverage.Reader, source driver.Record, snapshot ontology.Snapshot) error {
+		return scopecoverage.VerifyFieldDefinitions(ctx, r, head.StoreID, source, snapshot)
+	})
+	if err != nil {
+		return "", 0, err
+	}
+	admission, err := s.ScopeSourceAdmission(ctx)
+	if err != nil {
+		return "", 0, mapped(err)
+	}
+	provider, err := workflowplugin.ScanScopeCheckpoint(ctx, current, head, admission)
+	if err != nil {
+		return "", 0, mapped(err)
+	}
+	var visit func(scopeclosure.Image)
+	if len(requested) != 0 {
+		visit = func(image scopeclosure.Image) {
+			effective := snapshot.Effective(image.Binding.Overlay)
+			for _, member := range image.Rows {
+				if member.Ancestor != scope.ID || requested[member.Member].ID == "" {
+					continue
+				}
+				relation, ok := effective.ScopeRelation(member.Relation)
+				if ok && !relation.Archived && relation.EdgeKind == member.Kind && slices.Contains(relation.TargetScopeTypes, scope.Type) {
+					allowed[member.Member] = true
+				}
+			}
+		}
+	}
+	bindings, err := scopemigration.ReadPinnedOverlayImages(ctx, s.store, current, snapshot, provider, visit)
+	if err != nil {
+		if errors.Is(err, scopeclosure.ErrBudget) {
+			return "", 0, failure("scope_too_large", "current scope exceeds the closure bound")
+		}
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
+		return "", 0, failure("authz_unavailable", "current scope membership is unavailable")
+	}
+	// The target can itself be a member of a different overlay. Its member
+	// binding governs activity while its independent target binding routes writes.
+	if !snapshot.Effective(bindings.Members[scope.ID]).ActiveScope(scope.Type, node.Type, node.Status) {
+		return "", 0, absent
+	}
+	return bindings.Targets[scope.ID], provider.Namespace.Expected, nil
+}
+
+// CheckPresenceScope admits the target and returns readable graph members plus
+// a publication check. The check reauthorizes the target and admitted members
+// and rejects changed graph or provider state without rebuilding the closure.
+func (s *Service) CheckPresenceScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, refs []model.Ref) (map[string]bool, func(context.Context) error, error) {
+	requested := make(map[string]model.Ref, len(refs))
+	for _, ref := range refs {
+		if !ref.IsID() || !ref.Branch.IsZero() || ref.ID == "" {
+			return nil, nil, failure("invalid_params", "presence membership requires an immutable branch-zero resource")
+		}
+		requested[ref.ID] = ref
+	}
+	current, head, err := s.scopeReader(ctx, by)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer current.Close()
+	allowed := make(map[string]bool, len(requested))
+	_, generation, err := s.resolveScope(ctx, by, current, head, scope, requested, allowed)
+	if err != nil {
+		return nil, nil, err
+	}
+	if requested[scope.ID].ID != "" {
+		allowed[scope.ID] = true
+	}
+	members := make([]model.Ref, 0, len(allowed))
+	for id := range allowed {
+		if id == scope.ID {
+			continue
+		}
+		if err := s.authorizeNodeReference(ctx, by, current, requested[id]); err != nil {
+			var refused *model.Error
+			if errors.As(err, &refused) && refused.Data.Code == "not_found" {
+				delete(allowed, id)
+				continue
+			}
+			return nil, nil, err
+		}
+		members = append(members, requested[id])
+	}
+	return allowed, func(ctx context.Context) error {
+		return s.checkPresenceSnapshot(ctx, by, scope, members, head, generation)
+	}, nil
+}
+
+func (s *Service) checkPresenceSnapshot(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, members []model.Ref, head driver.CoreSnapshotExpectation, generation uint64) error {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return err
+	}
+	defer current.Close()
+	view := current.Snapshot()
+	changed := failure("busy", "scope membership changed during presence read")
+	if view.At == nil || *view.At != head.Head || view.Incarnation != head.Incarnation {
+		return changed
+	}
+	if err := s.authorizeNodeReference(ctx, by, current, model.RefByID(scope.ID, "0")); err != nil {
+		return err
+	}
+	for _, ref := range members {
+		if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+			var refused *model.Error
+			if errors.As(err, &refused) && refused.Data.Code == "not_found" {
+				return failure("busy", "member authorization changed during presence read")
+			}
+			return err
+		}
+	}
+	store, ok := s.store.(driver.CheckpointStore)
+	if !ok {
+		return failure("authz_unavailable", "current scope checkpoint is unavailable")
+	}
+	checkpoint, err := store.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+	if err != nil {
+		return mapped(err)
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return mapped(err)
+	}
+	if checkpoint.Generation != generation || meta.Head != head.Head || meta.Incarnation != head.Incarnation || meta.StoreID != head.StoreID {
+		return changed
+	}
+	return s.admit(ctx, by)
 }

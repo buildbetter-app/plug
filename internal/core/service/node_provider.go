@@ -54,6 +54,21 @@ func (s *Service) resolveProviderNode(ctx context.Context, by model.PrincipalRef
 	if provider == nil {
 		return failure("not_found", "node was not found")
 	}
+	caller, _ := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller)
+	if caller == nil {
+		caller = new(nodeReferenceCaller)
+	}
+	project := caller.project
+	if scope := model.ScopeFromContext(ctx); project == "" && scope != nil {
+		var err error
+		project, err = s.ScopeWorkflowProject(ctx, by, *scope)
+		if err != nil {
+			return err
+		}
+		if project == "" {
+			project = scope.ID
+		}
+	}
 	view := current.Snapshot()
 	meta, err := s.store.Meta(ctx)
 	if err != nil {
@@ -63,10 +78,6 @@ func (s *Service) resolveProviderNode(ctx context.Context, by model.PrincipalRef
 		return failure("write_conflict", "workflow node snapshot binding changed")
 	}
 	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: view.Incarnation, Head: *view.At}
-	caller, _ := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller)
-	if caller == nil {
-		caller = new(nodeReferenceCaller)
-	}
 	lookup, err := caller.providerLookup(ctx, provider, head)
 	if errors.Is(err, driver.ErrUnsupported) {
 		return failure(model.CodeUnsupported, "the workflow provider has no joint snapshot reader")
@@ -77,7 +88,7 @@ func (s *Service) resolveProviderNode(ctx context.Context, by model.PrincipalRef
 	if err != nil {
 		return mapped(err)
 	}
-	if err := lookup(ctx, by, ref, workflowMeta(by, "bead.get", caller.project, caller.agent)); err != nil {
+	if err := lookup(ctx, by, ref, workflowMeta(by, "bead.get", project, caller.agent)); err != nil {
 		return mapped(err)
 	}
 	if historical {

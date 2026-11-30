@@ -539,6 +539,24 @@ func (s *GuardedService) ClaimWithOutcome(ctx context.Context, by model.Principa
 	return s.delegate.ClaimWithOutcome(ctx, by, req, meta)
 }
 
+func (s *GuardedService) ScopeWorkflowProject(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	if policy, ok := any(s).(interface {
+		ResolveScopeOverlay(context.Context, model.PrincipalRef, driver.Reader, model.ScopeSelector) (string, error)
+	}); ok {
+		r, _, closeReader, err := s.current(ctx, nil)
+		if err != nil {
+			return "", err
+		}
+		defer closeReader()
+		return policy.ResolveScopeOverlay(ctx, by, r, scope)
+	}
+	resolver, ok := s.delegate.(rpc.WorkflowScopeResolver)
+	if !ok {
+		return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
+	}
+	return resolver.ScopeWorkflowProject(ctx, by, scope)
+}
+
 func (s *GuardedService) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req workflowplugin.InvokeRequest, meta model.WriteMeta) (workflowplugin.InvokeResult, error) {
 	workflow, ok := s.delegate.(rpc.WorkflowService)
 	if !ok {

@@ -89,6 +89,66 @@ func (f *watchFixture) open(t *testing.T, request Request) *Subscription {
 	return subscription
 }
 
+type scopedPresenceProbe struct {
+	allowed atomic.Bool
+	scope   model.ScopeSelector
+}
+
+func (p *scopedPresenceProbe) CheckPresenceWatch(ctx context.Context, _ model.PrincipalRef, _, sessionID string) error {
+	if scope := model.ScopeFromContext(ctx); scope == nil || *scope != p.scope || sessionID != "session-1" {
+		return ErrInvalidRequest
+	}
+	if !p.allowed.Load() {
+		return &model.Error{Data: model.ErrorData{Code: "not_found"}}
+	}
+	return nil
+}
+
+func (p *scopedPresenceProbe) Snapshot(ctx context.Context, _ model.PrincipalRef, _, sessionID, _ string) ([]byte, error) {
+	if scope := model.ScopeFromContext(ctx); scope == nil || *scope != p.scope || sessionID != "session-1" {
+		return nil, ErrInvalidRequest
+	}
+	return []byte("[]"), nil
+}
+
+func TestTypedPresenceWatchReauthorizesQueuedFramesAndOldIncarnationCursors(t *testing.T) {
+	f := newWatchFixture(t, 4, CoalesceWindow, time.Minute)
+	probe := &scopedPresenceProbe{scope: model.ScopeSelector{Type: "group", ID: "scope-1"}}
+	f.manager.config.Presence = probe
+	request := f.request("presence-1")
+	request.Method, request.Scope = MethodPresenceWatch, probe.scope
+	probe.allowed.Store(true)
+	subscription := f.open(t, request)
+	if len(subscription.watch.queue) != 1 || subscription.Cursor() == "" {
+		t.Fatal("opening snapshot was not queued")
+	}
+
+	// Keep polling on a constant snapshot so only the delivery boundary can
+	// observe this revocation of a still-live session.
+	probe.allowed.Store(false)
+	frame, err := subscription.Next(f.ctx)
+	if !isNotFound(err) || frame.Cursor != "" || f.ctx.Err() != nil {
+		t.Fatalf("revoked session delivered a frame: %+v, %v", frame, err)
+	}
+
+	request.SubscriptionID = "presence-2"
+	binding, err := f.manager.binding(f.ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer, err := (&watch{request: request}).cursorBinding(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.From, err = f.manager.config.Events.Cursors.Encode(coreevents.Position{Incarnation: "older-incarnation", Revision: "1"}, outer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := f.manager.Open(f.ctx, request); opened != nil || !isNotFound(err) {
+		t.Fatalf("revoked session opened an incarnation gap: %v, %v", opened, err)
+	}
+}
+
 // All graph events in these tests come through the actual domain service and
 // write pipeline. AllowAll is the explicitly selected no-plugin installation.
 func (f *watchFixture) commit(t *testing.T, id, title string, op model.OpKind) model.Commit {

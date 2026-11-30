@@ -3,6 +3,7 @@ package wire
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -24,7 +25,7 @@ func TestBoundedCatalogParity(t *testing.T) {
 	if got := len(c.ErrorCatalog()); got != 64 {
 		t.Fatalf("error inventory = %d", got)
 	}
-	if digest(catalogJSON) != "58de0ffd6486fbe9c94f367721a029ee23c3f33d58a3357b3ddf70246df5807c" {
+	if digest(catalogJSON) != "8409fe77587bed55640e7f298c3456832b1e2940c6fa9cbae892b21d7af940f1" {
 		t.Fatal("bounded source snapshot changed; reconcile approved contract")
 	}
 	// These changes affect one of two independent descriptor representations.
@@ -107,6 +108,67 @@ func TestBoundedCatalogParity(t *testing.T) {
 	}
 	if _, err = c.GenerateOpenRPC([]MethodDesc{{Name: "incomplete"}}); err == nil {
 		t.Fatal("generator accepted incomplete descriptor")
+	}
+}
+
+func TestMarkedOpenRPCReferencesResolveInServedDocument(t *testing.T) {
+	c, err := NodeCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := c.GenerateOpenRPC(c.Descriptors())
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := DecodeJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := document.(schemaObject)
+	resolve := func(ref string) error {
+		if !strings.HasPrefix(ref, "#/") {
+			return nil
+		}
+		var current any = root
+		for _, token := range strings.Split(strings.TrimPrefix(ref, "#/"), "/") {
+			token = strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")
+			object, ok := current.(schemaObject)
+			if !ok {
+				return fmt.Errorf("reference %q traverses a non-object", ref)
+			}
+			var found bool
+			current, found = object[token]
+			if !found {
+				return fmt.Errorf("reference %q is dangling", ref)
+			}
+		}
+		return nil
+	}
+	var walk func(any) error
+	walk = func(value any) error {
+		switch value := value.(type) {
+		case schemaObject:
+			if ref, ok := value["$ref"].(string); ok {
+				if err := resolve(ref); err != nil {
+					return err
+				}
+			}
+			for _, child := range value {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, child := range value {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(root); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -249,5 +311,14 @@ func TestMarkedInputPreservesOpaqueJSONBytes(t *testing.T) {
 	want := bytes.Replace(raw, []byte(`{"slug" : "public"}`), []byte(`{"id":"node-1"}`), 1)
 	if err != nil || !bytes.Equal(want, got) {
 		t.Fatalf("got %s, want %s, error %v", got, want, err)
+	}
+}
+
+func TestWithDefaultScopePreservesOpaqueValues(t *testing.T) {
+	raw := []byte(`{ "document": { "n":1.0e+6, "escaped":"\u0061" }, "_meta": { "agent":"cli" } }`)
+	got, err := WithDefaultScope(raw, model.ScopeSelector{Type: "group", ID: "scope-now"})
+	want := `{ "document": { "n":1.0e+6, "escaped":"\u0061" }, "_meta": { "agent":"cli","scope":{"type":"group","id":"scope-now"}} }`
+	if err != nil || string(got) != want {
+		t.Fatalf("defaulted params = %s (%v)", got, err)
 	}
 }

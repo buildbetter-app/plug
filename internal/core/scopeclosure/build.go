@@ -303,11 +303,17 @@ func ResolveOverlays(ctx context.Context, snapshot ontology.Snapshot, binding Bi
 // ResolveOverlaysWithStatus resolves provider lifecycle states through the
 // member's selected workflow before validating active membership endpoints.
 func ResolveOverlaysWithStatus(ctx context.Context, snapshot ontology.Snapshot, binding Binding, nodes []Node, edges []Edge, limits Limits, status func(Node, ontology.Effective) (string, error)) (map[string]string, map[string]string, error) {
-	b := budget{Limits: limits, ctx: ctx}
-	return resolveOverlays(ctx, snapshot, binding, nodes, edges, &b, status, nil)
+	return ResolveOverlayImages(ctx, snapshot, binding, nodes, edges, limits, status, nil)
 }
 
-func resolveOverlays(ctx context.Context, snapshot ontology.Snapshot, binding Binding, nodes []Node, edges []Edge, b *budget, status func(Node, ontology.Effective) (string, error), point *policyPoint) (map[string]string, map[string]string, error) {
+// ResolveOverlayImages visits each validated partition within the same
+// traversal and budget used to resolve the member and target overlays.
+func ResolveOverlayImages(ctx context.Context, snapshot ontology.Snapshot, binding Binding, nodes []Node, edges []Edge, limits Limits, status func(Node, ontology.Effective) (string, error), visit func(Image)) (map[string]string, map[string]string, error) {
+	b := budget{Limits: limits, ctx: ctx}
+	return resolveOverlays(ctx, snapshot, binding, nodes, edges, &b, status, nil, visit)
+}
+
+func resolveOverlays(ctx context.Context, snapshot ontology.Snapshot, binding Binding, nodes []Node, edges []Edge, b *budget, status func(Node, ontology.Effective) (string, error), point *policyPoint, visit func(Image)) (map[string]string, map[string]string, error) {
 	if !binding.valid() || binding.Overlay != "" || snapshot.Digest() == "" {
 		return nil, nil, ErrCoverage
 	}
@@ -427,8 +433,12 @@ func resolveOverlays(ctx context.Context, snapshot ontology.Snapshot, binding Bi
 	}
 	for overlay, local := range partitionNodes {
 		binding.Overlay = overlay
-		if _, err := buildPartition(ctx, snapshot, binding, local, partitionEdges[overlay], b, point == nil); err != nil {
+		image, err := buildPartition(ctx, snapshot, binding, local, partitionEdges[overlay], b, point == nil)
+		if err != nil {
 			return nil, nil, err
+		}
+		if visit != nil {
+			visit(image)
 		}
 	}
 	if point != nil {

@@ -232,7 +232,11 @@ func (a *Adapter) presenceWatch(ctx context.Context, call rpc.Call) (any, error)
 	if params.SessionID == "" || params.SessionID != SessionID(ctx) {
 		return nil, invalidParams(errors.New("sessionId is required"))
 	}
-	return a.open(ctx, call.Principal, watch.Request{Method: watch.MethodPresenceWatch, Project: call.Meta.Project, Agent: call.Meta.Agent, From: params.From})
+	request := watch.Request{Method: watch.MethodPresenceWatch, Project: call.Meta.Project, Agent: call.Meta.Agent, From: params.From}
+	if call.Meta.Scope != nil {
+		request.Scope = *call.Meta.Scope
+	}
+	return a.open(ctx, call.Principal, request)
 }
 
 func (a *Adapter) open(ctx context.Context, principal model.PrincipalRef, request watch.Request) (any, error) {

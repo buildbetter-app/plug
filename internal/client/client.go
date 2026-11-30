@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -18,13 +19,15 @@ type Transport interface {
 }
 
 type Client struct {
-	transport   Transport
-	catalog     *wire.Catalog
-	nodeCatalog *wire.Catalog
-	scope       *model.ScopeSelector
-	project     string
-	agent       string
-	sequence    atomic.Uint64
+	transport       Transport
+	catalog         *wire.Catalog
+	nodeCatalog     *wire.Catalog
+	project         string
+	scope           *model.ScopeSelector
+	projectExplicit bool
+	typed           atomic.Bool
+	agent           string
+	sequence        atomic.Uint64
 }
 
 func New(transport Transport, project, agent string) (*Client, error) {
@@ -39,10 +42,10 @@ func New(transport Transport, project, agent string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{transport: transport, catalog: catalog, nodeCatalog: nodes, project: project, agent: agent}, nil
+	return &Client{transport: transport, catalog: catalog, nodeCatalog: nodes, project: project, agent: agent, projectExplicit: true}, nil
 }
 
-// NewScoped addresses one declared scope on a migrated ledger.
+// NewScoped uses the typed selector, even if the peer still serves the legacy contract.
 func NewScoped(transport Transport, scope model.ScopeSelector, agent string) (*Client, error) {
 	if err := scope.Validate(); err != nil {
 		return nil, err
@@ -52,17 +55,25 @@ func NewScoped(transport Transport, scope model.ScopeSelector, agent string) (*C
 		return nil, err
 	}
 	c.scope = &scope
+	c.typed.Store(true)
 	return c, nil
 }
 
-// Project returns the client's default project for commands whose wire
-// descriptor requires an explicit project parameter.
-func (c *Client) Project() string { return c.project }
+// NewSelecting preserves an explicit legacy selector and negotiates an omitted
+// selector only upon a server refusal that guarantees the call did not run.
+func NewSelecting(transport Transport, project, agent string, explicit bool) (*Client, error) {
+	c, err := New(transport, project, agent)
+	if err == nil {
+		c.projectExplicit = explicit
+	}
+	return c, err
+}
 
-// Result retains the complete result, including every warning. IdempotencyKey
-// is supplied even after a lost response so a caller can explicitly retry the
-// same operation. Replayed is response metadata, separate from the stored result.
-// Call never retries a write using a new key.
+// ServerHello discovers the peer's configured default.
+func (c *Client) ServerHello(ctx context.Context) (Result, error) {
+	return c.Call(ctx, "server.hello", nil, "")
+}
+
 type Result struct {
 	JSON           json.RawMessage
 	IdempotencyKey string
@@ -70,26 +81,30 @@ type Result struct {
 }
 
 func (c *Client) Call(ctx context.Context, method string, params map[string]any, key string) (Result, error) {
-	return c.call(ctx, method, params, key, true)
+	typed := c.typed.Load()
+	result, err := c.call(ctx, method, params, key, typed)
+	var refusal *wire.Error
+	if !typed && !c.projectExplicit && errors.As(err, &refusal) &&
+		refusal.Data.Code == "scope_selector_removed" && refusal.Data.Details["input"] == "_meta.project" {
+		if _, legacy := params["project"]; !legacy {
+			c.typed.Store(true)
+			return c.call(ctx, method, params, result.IdempotencyKey, true)
+		}
+	}
+	return result, err
 }
 
-// ServerHello discovers the server's configured default without supplying a
-// client-local project. This request works with both public catalog versions.
-func (c *Client) ServerHello(ctx context.Context) (Result, error) {
-	return c.call(ctx, "server.hello", nil, "", false)
-}
-
-func (c *Client) call(ctx context.Context, method string, params map[string]any, key string, includeMeta bool) (Result, error) {
+func (c *Client) call(ctx context.Context, method string, params map[string]any, key string, typed bool) (Result, error) {
 	var result Result
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
 	catalog := c.catalog
-	if c.scope != nil {
-		if !wire.ScopedMethod(method) {
-			return result, c.nodeCatalog.NewError("unsupported", "this method does not yet support a typed scope", nil)
-		}
+	if typed {
 		catalog = c.nodeCatalog
+		if input := wire.RemovedScopeSelector(method, params); input != "" {
+			return result, catalog.NewError("scope_selector_removed", "use _meta.scope with type and id", map[string]any{"input": input, "replacement": "_meta.scope"})
+		}
 	}
 	desc, ok := catalog.Descriptor(method)
 	if !ok {
@@ -121,8 +136,17 @@ func (c *Client) call(ctx context.Context, method string, params map[string]any,
 	for k, v := range params {
 		copy[k] = v
 	}
-	if includeMeta {
-		copy["_meta"] = wire.Meta{Project: c.project, Scope: c.scope, Agent: c.agent, IdempotencyKey: key}
+	if method != "server.hello" || typed && c.scope != nil {
+		meta := wire.Meta{Project: c.project, Agent: c.agent, IdempotencyKey: key}
+		if typed {
+			meta.Project, meta.Scope = "", c.scope
+		}
+		copy["_meta"] = meta
+	}
+	if method == "ontology.schema" && !typed {
+		if _, present := copy["project"]; !present {
+			copy["project"] = c.project
+		}
 	}
 	paramsJSON, err := json.Marshal(copy)
 	if err != nil {
@@ -130,10 +154,16 @@ func (c *Client) call(ctx context.Context, method string, params map[string]any,
 	}
 	if err := catalog.ValidateParams(desc, paramsJSON); err != nil {
 		nodeDesc, ok := c.nodeCatalog.Descriptor(method)
-		if !ok || catalog == c.nodeCatalog || c.nodeCatalog.ValidateParams(nodeDesc, paramsJSON) != nil {
+		if !typed && ok {
+			nodeDesc = wire.LegacyNodeMetadata(nodeDesc)
+			if c.nodeCatalog.ValidateParams(nodeDesc, paramsJSON) == nil {
+				catalog, desc = c.nodeCatalog, nodeDesc
+			} else {
+				return result, err
+			}
+		} else {
 			return result, err
 		}
-		catalog, desc = c.nodeCatalog, nodeDesc
 	}
 	id := fmt.Sprintf("plug-%d", c.sequence.Add(1))
 	request, err := json.Marshal(struct {
@@ -191,6 +221,12 @@ func (c *Client) call(ctx context.Context, method string, params map[string]any,
 	}
 	if err := catalog.ValidateResult(desc, result.JSON); err != nil {
 		nodeDesc, ok := c.nodeCatalog.Descriptor(method)
+		if method == "node.capabilities" {
+			legacy := map[string]bool{"scalarWriteReferences": true}
+			if expected, _ := json.Marshal(legacy); string(result.JSON) == string(expected) {
+				return result, nil
+			}
+		}
 		if !ok || catalog == c.nodeCatalog || c.nodeCatalog.ValidateResult(nodeDesc, result.JSON) != nil {
 			return result, fmt.Errorf("RPC result violates contract: %w", err)
 		}

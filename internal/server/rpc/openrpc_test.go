@@ -18,7 +18,8 @@ import (
 var generatedOpenRPC []byte
 
 func TestGeneratedOpenRPCDeterminism(t *testing.T) {
-	s := server(t, registry(t), rpc.Config{})
+	r := registry(t)
+	s := server(t, r, rpc.Config{})
 	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
 	first, err := s.OpenRPC(context.Background(), by)
 	if err != nil {
@@ -31,7 +32,11 @@ func TestGeneratedOpenRPCDeterminism(t *testing.T) {
 	if !bytes.Equal(first, second) {
 		t.Fatal("generator is nondeterministic")
 	}
-	if !bytes.Equal(first, generatedOpenRPC) {
+	staged, err := r.Catalog().AppendScopeCutover(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(staged, generatedOpenRPC) {
 		t.Fatal("OpenRPC artifact stale; run bazel run //internal/server/rpc/cmd/openrpcgen -- -out <checkout>/internal/server/rpc/openrpc.json")
 	}
 	var doc struct {

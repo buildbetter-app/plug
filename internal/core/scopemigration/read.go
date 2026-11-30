@@ -489,7 +489,7 @@ func ReadOverlayBindings(ctx context.Context, store driver.Store, reader driver.
 	if *reader.Snapshot().At != model.Natural64(replay.seal.Revision) {
 		return nil, nil, fmt.Errorf("%w: pinned provider inventory required after cutover", scopeclosure.ErrCoverage)
 	}
-	return readBindings(ctx, reader, snapshot, replay, nil)
+	return readBindings(ctx, reader, snapshot, replay, nil, nil)
 }
 
 // ReadPinnedOverlayBindings uses the inventory produced by a trusted workflow
@@ -519,6 +519,12 @@ type OverlayCatalog struct {
 // ReadPinnedOverlayCatalog returns the scope bindings and format certified by
 // the same receipt. A scope-only publication does not activate identity rules.
 func ReadPinnedOverlayCatalog(ctx context.Context, store driver.Store, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory) (OverlayCatalog, error) {
+	return ReadPinnedOverlayImages(ctx, store, reader, snapshot, provider, nil)
+}
+
+// ReadPinnedOverlayImages optionally visits each validated current partition
+// while resolving its bindings. The caller must discard projections on error.
+func ReadPinnedOverlayImages(ctx context.Context, store driver.Store, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory, visit func(scopeclosure.Image)) (OverlayCatalog, error) {
 	replay, err := openStore(ctx, store, reader)
 	if err != nil {
 		return OverlayCatalog{}, err
@@ -538,14 +544,14 @@ func ReadPinnedOverlayCatalog(ctx context.Context, store driver.Store, reader dr
 			return OverlayCatalog{}, fmt.Errorf("provider inventory lineage differs from cutover")
 		}
 	}
-	members, targets, err := readBindings(ctx, reader, snapshot, replay, &provider)
+	members, targets, err := readBindings(ctx, reader, snapshot, replay, &provider, visit)
 	if err != nil {
 		return OverlayCatalog{}, err
 	}
 	return OverlayCatalog{Members: members, Targets: targets, OriginalTargets: replay.targetWorkflows(), Identity: replay.seal.Pins.IndexRoots["identity"] != ""}, nil
 }
 
-func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.Snapshot, replay *Replay, provider *workflow.ScopeCheckpointInventory) (map[string]string, map[string]string, error) {
+func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.Snapshot, replay *Replay, provider *workflow.ScopeCheckpointInventory, visit func(scopeclosure.Image)) (map[string]string, map[string]string, error) {
 	v := reader.Snapshot()
 	source, err := getRecord(ctx, reader, replay.seal.Pins.SourceOntologyID, "ontology")
 	if err != nil {
@@ -560,9 +566,13 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 		return nil, nil, fmt.Errorf("installed scope declarations differ from reader ontology")
 	}
 	overlayByScope := replay.targetWorkflows()
+	limits := scopeclosure.DefaultLimits()
 	nodes := []scopeclosure.Node{}
 	nodeTypes := map[string]string{}
 	err = eachRecord(ctx, reader, "bead", func(row driver.Record) error {
+		if len(nodes) >= limits.MaxWork {
+			return scopeclosure.ErrBudget
+		}
 		n, err := scopeprojection.MigratedEndpoint(row)
 		if err != nil {
 			return err
@@ -580,6 +590,9 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 	}
 	providerStatuses := map[string]string{}
 	addProviderNode := func(id, typ, status string, revision model.Revision) error {
+		if len(nodes) >= limits.MaxWork {
+			return scopeclosure.ErrBudget
+		}
 		if nodeTypes[id] != "" {
 			return fmt.Errorf("provider-owned node shadows ordinary or provider ID %q", id)
 		}
@@ -623,6 +636,9 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 	}
 	edges := []scopeclosure.Edge{}
 	err = eachRecord(ctx, reader, "edge", func(row driver.Record) error {
+		if len(nodes)+len(edges) >= limits.MaxWork {
+			return scopeclosure.ErrBudget
+		}
 		e, err := recordimage.DecodeEdge(row.Body)
 		if err != nil {
 			return err
@@ -651,7 +667,7 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 		}
 		return status, nil
 	}
-	return scopeclosure.ResolveOverlaysWithStatus(ctx, snapshot, binding, nodes, edges, scopeclosure.DefaultLimits(), resolveStatus)
+	return scopeclosure.ResolveOverlayImages(ctx, snapshot, binding, nodes, edges, limits, resolveStatus, visit)
 }
 
 func (r *Replay) targetWorkflows() map[string]string {

@@ -88,6 +88,10 @@ func newNodeCatalog(data []byte) (*Catalog, error) {
 		op := schemas["Input"+name].(schemaObject)
 		props := properties(op)
 		props["name"], props["slug"] = text, nullableSlug
+		if name == "CreateOp" {
+			delete(props, "project")
+			op["required"] = slices.DeleteFunc(op["required"].([]any), func(v any) bool { return v == "project" })
+		}
 		op["required"] = slices.DeleteFunc(op["required"].([]any), func(v any) bool { return v == "fields" })
 	}
 	ops := properties(schemas["InputChangeSet"])["ops"].(schemaObject)["items"].(schemaObject)["oneOf"].([]any)
@@ -109,6 +113,7 @@ func newNodeCatalog(data []byte) (*Catalog, error) {
 	properties(schemas["InputViewDefinition"])["filter"] = component("InputFilter")
 	properties(schemas["Bead"])["name"], properties(schemas["Bead"])["slug"] = text, nullableSlug
 	addAllocationSchemas(schemas)
+	c.installScopeContract(components)
 	addScopeSchemas(schemas, text)
 	claim := schemas["ClaimResult"].(schemaObject)
 	// A successful claim can have no readable target or lease. This arm is
@@ -122,7 +127,6 @@ func newNodeCatalog(data []byte) (*Catalog, error) {
 
 	const errRef = "#/components/errors/SlugRetired"
 	c.addRetiredSlugError(components, schemas, text)
-	c.addScopeErrors(components, schemas, text)
 	c.nodeInputs = map[string]*nodeInputPath{}
 	for name, method := range c.methods {
 		path := new(nodeInputPath)
@@ -182,13 +186,10 @@ func newNodeCatalog(data []byte) (*Catalog, error) {
 			c.nodeInputs[name] = path
 			method.Errors = append(method.Errors, errRef)
 		}
-		if ScopedMethod(name) {
-			method = applyScopeContract(method)
-		}
 		if result := workflowResults[name]; result != "" {
 			method.Result = schemaBytes(component(result))
 		}
-		c.methods[name] = method
+		c.methods[name] = applyScopeContract(method)
 	}
 	resolve := MethodDesc{Name: "node.resolve", Effect: "read", Idempotency: "none", Permission: "read", Stability: "v1", Params: []Param{
 		{Name: "value", Required: true, Schema: schemaBytes(text)}, {Name: "asOf", Schema: schemaBytes(component("AsOfSelector"))},
@@ -199,8 +200,13 @@ func newNodeCatalog(data []byte) (*Catalog, error) {
 		Result: schemaBytes(requiredObject(schemaObject{"scalarWriteReferences": schemaObject{"const": true}}, "scalarWriteReferences")),
 		Errors: []string{"#/components/errors/Unauthenticated", "#/components/errors/InvalidParams"},
 	}
-	c.methods[capabilities.Name] = capabilities
-	c.methods[resolve.Name] = resolve
+	capabilityResult := copySchema(capabilities.Result)
+	properties(capabilityResult)["typedScopeSelectors"] = schemaObject{"const": true}
+	properties(capabilityResult)["defaultScope"] = component("ScopeSelector")
+	capabilityResult["required"] = append(capabilityResult["required"].([]any), "typedScopeSelectors")
+	capabilities.Result = schemaBytes(capabilityResult)
+	c.methods[capabilities.Name] = applyScopeContract(capabilities)
+	c.methods[resolve.Name] = applyScopeContract(resolve)
 	owners := make(map[int]string, len(c.errors))
 	for _, desc := range c.ErrorCatalog() {
 		if previous, exists := owners[desc.JSONRPC]; exists {
@@ -209,12 +215,17 @@ func newNodeCatalog(data []byte) (*Catalog, error) {
 		owners[desc.JSONRPC] = desc.Code
 	}
 	c.components = schemaBytes(components)
-	if err := c.checkReferences(components); err != nil {
+	if err := c.checkReferences(c.root); err != nil {
 		return nil, err
 	}
 	for _, d := range c.methods {
 		if err := d.Validate(); err != nil {
 			return nil, err
+		}
+		for _, ref := range d.Errors {
+			if _, err := c.resolve(ref); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return c, nil
