@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -597,26 +598,185 @@ func (r *reader) NativeImportReceiptTime(ctx context.Context, principal, agent, 
 	if err != nil {
 		return time.Time{}, err
 	}
-	var stamp sql.NullString
-	err = r.sql.QueryRowContext(ctx, `WITH selected AS MATERIALIZED (
-		SELECT revision, convert_from(value,'UTF8')::json AS receipt FROM plug_postgres.receipts
-		WHERE scope=$1 AND revision<=$2)
-		SELECT CASE WHEN revision>0 AND receipt->>'RequestHash'=$3 AND (receipt->'ResponsePending')::text='false' AND
-		receipt#>>'{Changeset,kind}'='restore' AND receipt#>>'{Changeset,incarnation}'=$4 AND
-		receipt#>>'{Changeset,idempotencyKey}'=$5 AND receipt#>>'{Changeset,revision}'=revision::text AND
-		receipt#>>'{Commit,revision}'=revision::text THEN receipt#>>'{Changeset,time}' END FROM selected`,
-		scope, decimal(r.at), requestHash, r.meta.Incarnation, key).Scan(&stamp)
+	// The receipt is read as bytes, one bounded piece at a time, and only its
+	// attribution fields are kept. PostgreSQL's json operators de-escape every
+	// string they lex, so a receipt carrying \u0000 anywhere (a changed record's
+	// text can) failed the whole query with SQLSTATE 22P05 whatever field was asked
+	// for; jsonb cannot hold that escape at all. The stored value is an exact byte
+	// string, and Go reads it faithfully.
+	var revision string
+	var size int64
+	err = r.sql.QueryRowContext(ctx, `SELECT revision::text, octet_length(value)::bigint FROM plug_postgres.receipts
+		WHERE scope=$1 AND revision<=$2`, scope, decimal(r.at)).Scan(&revision, &size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, nil
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	when, err := time.Parse(time.RFC3339Nano, stamp.String)
+	head, err := readReceiptHead(&receiptValueStream{ctx: ctx, q: r.sql, scope: scope, size: size})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if revision == "0" || head.requestHash != requestHash || !head.pendingSeen || head.pending || head.kind != string(model.ChangesetRestore) ||
+		head.incarnation != r.meta.Incarnation || head.key != key || head.changesetRevision != revision || head.commitRevision != revision {
+		return time.Time{}, driver.ErrConflict
+	}
+	when, err := time.Parse(time.RFC3339Nano, head.stamp)
 	if err != nil || when.IsZero() {
 		return time.Time{}, driver.ErrConflict
 	}
 	return when, nil
+}
+
+// receiptHead is the part of a stored receipt that attributes a native import:
+// nothing else of the response or the changeset is retained.
+type receiptHead struct {
+	requestHash, kind, incarnation, key, changesetRevision, commitRevision, stamp string
+	pending, pendingSeen                                                          bool
+}
+
+// readReceiptHead walks a receipt's JSON as tokens and keeps only the fields of
+// receiptHead, skipping every other value without decoding it, so memory does not
+// grow with the response or the changeset's per-record lists.
+func readReceiptHead(source io.Reader) (receiptHead, error) {
+	var head receiptHead
+	dec := json.NewDecoder(source)
+	dec.UseNumber()
+	err := readJSONObject(dec, func(name string) error {
+		switch name {
+		case "RequestHash":
+			return readJSONScalar(dec, &head.requestHash)
+		case "ResponsePending":
+			head.pendingSeen = true
+			return dec.Decode(&head.pending)
+		case "Changeset":
+			return readJSONFields(dec, map[string]*string{"kind": &head.kind, "incarnation": &head.incarnation,
+				"idempotencyKey": &head.key, "revision": &head.changesetRevision, "time": &head.stamp})
+		case "Commit":
+			return readJSONFields(dec, map[string]*string{"revision": &head.commitRevision})
+		}
+		return skipJSONValue(dec)
+	})
+	return head, err
+}
+
+// readJSONObject calls field for each member of the object that starts at the
+// decoder's next token, after the member's name has been read; field must consume
+// exactly the member's value.
+func readJSONObject(dec *json.Decoder, field func(name string) error) error {
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return jsonShapeError(err, "an object")
+	}
+	for dec.More() {
+		name, err := dec.Token()
+		text, ok := name.(string)
+		if err != nil || !ok {
+			return jsonShapeError(err, "a member name")
+		}
+		if err = field(text); err != nil {
+			return err
+		}
+	}
+	if closing, err := dec.Token(); err != nil || closing != json.Delim('}') {
+		return jsonShapeError(err, "the end of an object")
+	}
+	return nil
+}
+
+// readJSONFields keeps the named scalar members of the object at the decoder.
+func readJSONFields(dec *json.Decoder, want map[string]*string) error {
+	return readJSONObject(dec, func(name string) error {
+		if into, ok := want[name]; ok {
+			return readJSONScalar(dec, into)
+		}
+		return skipJSONValue(dec)
+	})
+}
+
+// readJSONScalar reads a string or a number as its text.
+func readJSONScalar(dec *json.Decoder, into *string) error {
+	token, err := dec.Token()
+	switch value := token.(type) {
+	case string:
+		*into = value
+	case json.Number:
+		*into = value.String()
+	default:
+		return jsonShapeError(err, "a string or a number")
+	}
+	return err
+}
+
+// skipJSONValue consumes one value of any depth without keeping it.
+func skipJSONValue(dec *json.Decoder) error {
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := token.(json.Delim); ok && (delim == '{' || delim == '[') {
+		for depth := 1; depth > 0; {
+			if token, err = dec.Token(); err != nil {
+				return err
+			}
+			if delim, ok = token.(json.Delim); ok {
+				switch delim {
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func jsonShapeError(err error, want string) error {
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("postgres: a stored receipt does not have %s where one is required", want)
+}
+
+// receiptValueStream reads a stored receipt's bytes in pieces of at most
+// blobChunkBytes, so no query returns, and no reader holds, the whole value.
+type receiptValueStream struct {
+	ctx     context.Context
+	q       querier
+	scope   []byte
+	size    int64
+	offset  int64
+	pending []byte
+}
+
+func (s *receiptValueStream) Read(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if len(s.pending) == 0 {
+		if s.offset >= s.size {
+			return 0, io.EOF
+		}
+		want := min(s.size-s.offset, blobChunkBytes)
+		var piece []byte
+		err := s.q.QueryRowContext(s.ctx, `SELECT substring(value FROM $2 FOR $3) FROM plug_postgres.receipts WHERE scope=$1`,
+			s.scope, s.offset+1, want).Scan(&piece)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		if int64(len(piece)) != want {
+			return 0, io.ErrUnexpectedEOF
+		}
+		s.pending = piece
+	}
+	n := copy(dst, s.pending)
+	s.offset += int64(n)
+	s.pending = s.pending[n:]
+	return n, nil
 }
 
 func (r *reader) readReceipt(ctx context.Context, principal, agent, method, key string, retainExpired bool) (*driver.IdempotencyRecord, error) {
