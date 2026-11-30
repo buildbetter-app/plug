@@ -328,9 +328,16 @@ func (s *source) inspect(ctx context.Context, allowLive bool, now time.Time) err
 	return s.checkIntegrity(ctx)
 }
 
-// schemaVersion reads meta.schema_version before the tables' columns are judged,
-// because schema 4 changes the expected columns of blobs. A store with no readable
-// meta row is judged against schema 3 and refused by the checks that follow.
+// unsupportedSchema is the refusal of a SQLite schema version this tool does not read.
+func unsupportedSchema(version int64) error {
+	return wrapKind(ErrUnsupportedSource, "SQLite schema version %d; open it once with the stock driver to migrate, schema %d or %d is required", version, supportedSchemaVersion, streamSchemaVersion)
+}
+
+// schemaVersion reads meta.schema_version before the tables are judged, because
+// schema 4 changes the expected columns of blobs, and refuses a version this tool
+// does not read before any table is looked at, so a store of another schema is
+// never reported as holding an unmapped table. A store with no readable meta row
+// is judged against schema 3 and refused by the checks that follow.
 func (s *source) schemaVersion(ctx context.Context) (int64, error) {
 	if _, ok := s.tables["meta"]; !ok {
 		return supportedSchemaVersion, nil
@@ -342,6 +349,9 @@ func (s *source) schemaVersion(ctx context.Context) (int64, error) {
 		return supportedSchemaVersion, nil
 	case err != nil:
 		return 0, wrapKind(ErrUnsupportedSource, "the store's schema version cannot be read")
+	}
+	if version != supportedSchemaVersion && version != streamSchemaVersion {
+		return 0, unsupportedSchema(version)
 	}
 	return version, nil
 }
@@ -369,7 +379,7 @@ func (s *source) readMeta(ctx context.Context) error {
 		return fmt.Errorf("pgtransfer: cannot read the SQLite store identity: %w", err)
 	}
 	if version != supportedSchemaVersion && version != streamSchemaVersion {
-		return wrapKind(ErrUnsupportedSource, "SQLite schema version %d; open it once with the stock driver to migrate, schema %d or %d is required", version, supportedSchemaVersion, streamSchemaVersion)
+		return unsupportedSchema(version)
 	}
 	if s.head, err = strconv.ParseUint(head, 10, 64); err != nil {
 		return inconsistent("head %q: %v", head, err)

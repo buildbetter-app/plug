@@ -302,13 +302,20 @@ func TestSchemaFourRefusesAnyStoreThatIsNotExactlyWhatARestoreWrites(t *testing.
 			t.Fatalf("missing chunk table: %v", err)
 		}
 	})
-	t.Run("a schema this tool does not read", func(t *testing.T) {
-		path := build(t)
-		execSQLite(t, path, `UPDATE meta SET schema_version=5 WHERE singleton=1`)
-		if _, err := openSource(ctx, path, false, time.Now()); !errors.Is(err, ErrUnsupportedSource) {
-			t.Fatalf("schema 5: %v", err)
-		}
-	})
+	// The version is judged before any table, so a store of a schema this tool does
+	// not read is refused as such even when it holds rows in tables only another
+	// schema maps (blob_chunks here) or in a table no schema maps at all.
+	for _, version := range []int{2, 5, 99} {
+		t.Run(fmt.Sprintf("schema %d with chunk rows and an occupied unmapped table", version), func(t *testing.T) {
+			path := build(t)
+			execSQLite(t, path, fmt.Sprintf(`UPDATE meta SET schema_version=%d WHERE singleton=1`, version))
+			execSQLite(t, path, `CREATE TABLE surprise (x TEXT)`)
+			execSQLite(t, path, `INSERT INTO surprise(x) VALUES ('data')`)
+			if _, err := openSource(ctx, path, false, time.Now()); !errors.Is(err, ErrUnsupportedSource) || errors.Is(err, ErrUnmappedTable) {
+				t.Fatalf("schema %d: %v", version, err)
+			}
+		})
+	}
 	t.Run("a schema 3 store holding chunk rows", func(t *testing.T) {
 		path := emptyFixture(t)
 		execSQLite(t, path, blobChunkTable)
