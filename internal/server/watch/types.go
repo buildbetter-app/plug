@@ -106,6 +106,7 @@ type Binding struct {
 	// bindings: a stalled or repaired projection must not invalidate a client
 	// resume token or force a view reset.
 	Projection *coreevents.ProjectionStatus
+	scope      *coreevents.PreparedScope
 }
 
 // BindingSource supplies authoritative current binding state. A nil source
@@ -181,9 +182,10 @@ type Frame struct {
 	// position is the decoded cursor tuple used to form the canonical control
 	// envelope. It is intentionally private; callers use Cursor as the opaque
 	// acknowledgement token.
-	position coreevents.Position
-	created  time.Time
-	binding  Binding
+	position     coreevents.Position
+	created      time.Time
+	binding      Binding
+	scopeTrigger *model.DurableEvent
 }
 
 // WireEvents converts a frame into the closed model.Event union. Snapshot
@@ -293,9 +295,7 @@ func copyEvents(events []model.Event) ([]model.Event, error) {
 }
 
 func cloneBinding(binding Binding) Binding {
-	binding.Filter.Types = append([]string(nil), binding.Filter.Types...)
-	binding.Filter.Resources = append([]string(nil), binding.Filter.Resources...)
-	binding.Filter.BeadTypes = append([]string(nil), binding.Filter.BeadTypes...)
+	binding.Filter = cloneFilter(binding.Filter)
 	binding.Projection = cloneProjectionStatus(binding.Projection)
 	if binding.Principal.Sponsor != nil || binding.Principal.Caveats != nil {
 		raw, err := json.Marshal(binding.Principal)

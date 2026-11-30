@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 )
 
 // MaxChangesetEvents bounds the complete atomic event plan, ordinary events
@@ -320,9 +321,19 @@ func (c Changeset) ValidateEvents() error {
 			}
 			change++
 			ordinary, lastDependent = event, ""
-			if !sameAuditRef(event.Resource.Ref, c.Changes[change].Ref) {
-				return fmt.Errorf("ordinary event/changed resource mismatch")
+			switch event.Type {
+			case EventEdgeCreated, EventEdgeUpdated, EventEdgeArchived, EventEdgeDeleted:
+				ref := c.Changes[change].Ref
+				key, ok := strings.CutPrefix(ref.ID, ScopeMigrationMarkerID+"/edge/")
+				if !ref.IsID() || !ref.Branch.IsZero() || !ok || !lowercaseHex(key, 64) || ref.ID == event.Resource.Ref.ID {
+					return fmt.Errorf("edge event requires its own anchored record")
+				}
+			default:
+				if !sameAuditRef(event.Resource.Ref, c.Changes[change].Ref) {
+					return fmt.Errorf("ordinary event/changed resource mismatch")
+				}
 			}
+
 			if err := validateOrdinaryOp(event.Type, c.Changes[change].Op); err != nil {
 				return err
 			}
@@ -360,6 +371,30 @@ func validateOrdinaryOp(event DurableEventType, op OpKind) error {
 	if err := op.Validate(); err != nil {
 		return err
 	}
+	switch event {
+	case EventEdgeCreated:
+		if op == OpCreate || op == OpLink {
+			return nil
+		}
+	case EventEdgeUpdated:
+		if op == OpPatch || op == OpLink || op == OpUnlink {
+			return nil
+		}
+	case EventEdgeArchived:
+		if op == OpPatch || op == OpUnlink {
+			return nil
+		}
+	case EventEdgeDeleted:
+		if op == OpDelete || op == OpUnlink {
+			return nil
+		}
+	default:
+		return validateOrdinaryResourceOp(event, op)
+	}
+	return fmt.Errorf("edge event does not match change operation")
+}
+
+func validateOrdinaryResourceOp(event DurableEventType, op OpKind) error {
 	if op == OpClose {
 		if event == EventBeadClosed || event == EventBeadCommented {
 			return nil

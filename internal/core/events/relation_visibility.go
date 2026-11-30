@@ -1,6 +1,8 @@
 package events
 
 import (
+	"context"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -9,6 +11,54 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
+
+// IsScopeEdgeEvent identifies source-anchored events with standalone edge images.
+func IsScopeEdgeEvent(event model.DurableEvent) bool {
+	switch event.Type {
+	case model.EventEdgeCreated, model.EventEdgeUpdated, model.EventEdgeArchived, model.EventEdgeDeleted:
+		return true
+	default:
+		return false
+	}
+}
+
+// ScopeEdgeReadable verifies both current endpoints before releasing a
+// standalone edge. Its source and target are one disclosure.
+func ScopeEdgeReadable(ctx context.Context, authorization Authorization, principal model.PrincipalRef, event model.DurableEvent) (bool, error) {
+	policy, ok := authorization.(ResourceAuthorization)
+	if !ok {
+		return false, ErrResourceAuthorization
+	}
+	seen := make(map[string]bool, 2)
+	if event.Before == nil && event.After == nil {
+		return false, fmt.Errorf("scope edge event is missing both images")
+	}
+	for _, image := range []map[string]any{event.Before, event.After} {
+		if image == nil {
+			continue
+		}
+		for _, endpoint := range []string{"source", "target"} {
+			ref, _ := image[endpoint].(map[string]any)
+			id, _ := ref["id"].(string)
+			if id == "" || endpoint == "source" && event.Resource != "bead/"+id {
+				return false, fmt.Errorf("invalid scope event endpoint")
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			by, err := clonePrincipal(principal)
+			if err != nil {
+				return false, err
+			}
+			access, err := policy.ReadResource(ctx, by, model.AuditResource{Kind: "bead", Ref: model.RefByID(id, model.Natural64(0))})
+			if err != nil || !access.Readable || access.Redacted {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
 
 // Ordinary event provenance carries endpoint IDs and property names independently
 // of its images. Apply the same visibility decision to each spelling that leaves

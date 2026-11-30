@@ -328,3 +328,33 @@ func TestB23CountWirePreservesProjectionMetadata(t *testing.T) {
 		t.Fatalf("count-only wire metadata=%v", got)
 	}
 }
+
+type effectiveScopeRecordingService struct {
+	run     *coreevents.ScopeSelector
+	explain *coreevents.ScopeSelector
+}
+
+func (s *effectiveScopeRecordingService) Run(_ context.Context, _ model.PrincipalRef, req viewops.RunRequest) (viewops.Result, error) {
+	s.run = req.Scope
+	return viewops.Result{}, nil
+}
+
+func (s *effectiveScopeRecordingService) Explain(_ context.Context, _ model.PrincipalRef, req viewops.ExplainRequest) (viewops.ExplainResult, error) {
+	s.explain = req.Scope
+	return viewops.ExplainResult{}, nil
+}
+
+func TestViewDispatchUsesAdmittedScopeWithoutRawSelector(t *testing.T) {
+	scope := coreevents.ScopeSelector{Type: "workspace", ID: "default"}
+	ctx := coreevents.WithAdmittedScope(context.Background(), scope)
+	domain := &effectiveScopeRecordingService{}
+	for _, method := range []string{"view.run", "view.explain"} {
+		_, err := dispatch(ctx, domain, nil, rpc.Call{Method: method, Params: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if domain.run == nil || *domain.run != scope || domain.explain == nil || *domain.explain != scope {
+		t.Fatalf("effective scope dropped: run=%+v explain=%+v", domain.run, domain.explain)
+	}
+}

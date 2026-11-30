@@ -42,10 +42,13 @@ func labelQueryNode(predicate *labelPredicate) parsedLabelQuery {
 	}
 }
 
-type labelQueryParser struct{ rest string }
+type labelQueryParser struct {
+	rest       string
+	typedScope bool
+}
 
-func parseLabelQuery(query string) ([]queryTerm, error) {
-	p := labelQueryParser{rest: strings.TrimSpace(query)}
+func parseLabelQuery(query string, typedScope bool) ([]queryTerm, error) {
+	p := labelQueryParser{rest: strings.TrimSpace(query), typedScope: typedScope}
 	if p.rest == "" {
 		return nil, nil
 	}
@@ -157,7 +160,7 @@ func (p *labelQueryParser) unary(labelsOnly bool) (parsedLabelQuery, error) {
 	// Consume a legacy scalar as one opaque strings.Fields token. In
 	// particular, title=OR, title=(foo), id=a=b and quote bytes are untouched.
 	word := p.word()
-	terms, err := parseScalarQuery(word)
+	terms, err := parseScalarQuery(word, p.typedScope)
 	if err != nil {
 		return parsedLabelQuery{}, err
 	}

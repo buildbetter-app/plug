@@ -23,11 +23,13 @@ type Request struct {
 	Ontology       model.Revision
 	PolicyVersion  string
 	SubscriptionID string
+	Scope          *core.PreparedScope
 }
 type Page struct {
-	Events []model.Event `json:"events"`
-	Cursor string        `json:"cursor"`
-	Reset  bool          `json:"-"`
+	Events       []model.Event       `json:"events"`
+	Cursor       string              `json:"cursor"`
+	Reset        bool                `json:"-"`
+	ScopeTrigger *model.DurableEvent `json:"-"`
 }
 
 func (s Service) List(ctx context.Context, req Request) (Page, error) {
@@ -38,7 +40,18 @@ func (s Service) Poll(ctx context.Context, req Request) (Page, error) {
 }
 func (s Service) read(ctx context.Context, method string, req Request) (Page, error) {
 	var result Page
-	binding, err := BindingFor(method, req.Filter, req.Principal, req.Ontology, req.PolicyVersion)
+	req.Filter.Scope = core.EffectiveScope(ctx, req.Filter.Scope)
+	if req.Filter.Scope != nil && req.Scope == nil {
+		head, err := s.Reader.Log.Head(ctx)
+		if err != nil {
+			return result, err
+		}
+		req.Scope, err = s.Reader.PrepareScope(ctx, req.Principal, *req.Filter.Scope, head)
+		if err != nil {
+			return result, err
+		}
+	}
+	binding, err := BindingFor(method, req.Filter, req.Principal, req.Ontology, req.PolicyVersion, req.Scope.Digest())
 	if err != nil {
 		return result, err
 	}
@@ -49,7 +62,7 @@ func (s Service) read(ctx context.Context, method string, req Request) (Page, er
 			return result, err
 		}
 	}
-	page, err := s.Reader.Read(ctx, core.ReadRequest{After: after, Principal: req.Principal, Filter: req.Filter, Limit: req.Limit})
+	page, err := s.Reader.Read(ctx, core.ReadRequest{After: after, Principal: req.Principal, Filter: req.Filter, Limit: req.Limit, WatchDependencies: method == "event.subscribe", Scope: req.Scope})
 	if err != nil {
 		var boundary *core.BoundaryError
 		if method != "event.subscribe" || !errors.As(err, &boundary) {
@@ -107,7 +120,7 @@ func (s Service) read(ctx context.Context, method string, req Request) (Page, er
 		if requestsType(req.Filter, "watch.reset") {
 			result.Events = append(result.Events, model.Event{Category: model.EventControl, Control: &reset})
 		}
-		result.Reset = true
+		result.Reset, result.ScopeTrigger = true, page.ScopeTrigger
 	}
 	return result, nil
 }

@@ -458,3 +458,137 @@ func (g *scanGate) Scan(ctx context.Context, after coreevents.Position, limit in
 }
 
 var _ coreevents.Log = (*scanGate)(nil)
+
+func watchScopeCommitment() coreevents.ScopeCommitment {
+	return coreevents.ScopeCommitment{RelationDigest: "relation", ClosureDigest: "closure", MembershipDigest: "members", AuthorizationDigest: "authority"}
+}
+
+func TestScopeDependencyWatchDeliversChangeBeforeReset(t *testing.T) {
+	f := newWatchFixture(t, 1, 5*time.Millisecond, time.Second)
+	scope := coreevents.ScopeSelector{Type: "workspace", ID: "workspace-1"}
+	f.manager.config.Events.Reader.Scopes = func(_ context.Context, _ model.PrincipalRef, selected coreevents.ScopeSelector, head coreevents.Head) (coreevents.ScopeRead, error) {
+		if selected != scope || head.Incarnation != f.incarnation {
+			return coreevents.ScopeRead{}, fmt.Errorf("unexpected watch scope binding: %+v", selected)
+		}
+		return coreevents.ScopeRead{Commitment: watchScopeCommitment(), Match: func(_ context.Context, event model.DurableEvent) (coreevents.ScopeMatch, error) {
+			changed := event.Resource == "bead/bead-scope-member"
+			return coreevents.ScopeMatch{Member: changed, Reset: changed}, nil
+		}}, nil
+	}
+	request := f.request("scope-dependency")
+	selected := scope
+	request.Filter.Scope = &selected
+	subscription := f.open(t, request)
+	selected.ID = "different-scope"
+	snapshot := nextFrame(t, subscription, time.Second)
+	commit := f.commit(t, "bead-scope-member", "Scoped member", model.OpCreate)
+	frame := nextFrame(t, subscription, time.Second)
+	wire := frame.WireEvents()
+	if frame.Kind != FrameDelta || frame.FromCursor != snapshot.Cursor || !frame.Terminal() || len(wire) != 2 ||
+		wire[0].Control == nil || wire[0].Control.Type != model.EventWatchDelta ||
+		wire[1].Control == nil || wire[1].Control.Type != model.EventWatchReset {
+		t.Fatalf("scope dependency delivery = %+v", frame)
+	}
+	delta := wire[0].Control.Details.(model.WatchDeltaDetails)
+	if len(delta.Events) != 1 || delta.Events[0].Durable == nil || delta.Events[0].Durable.Revision != commit.Revision ||
+		wire[1].Control.Cursor != delta.ToCursor || wire[1].Control.Details.(model.WatchResetDetails).Reason != "view_changed" {
+		t.Fatalf("scope delta and reset = %+v", wire)
+	}
+}
+
+func TestQueuedScopeWatchRechecksScopeAuthority(t *testing.T) {
+	f := newWatchFixture(t, 8, 5*time.Millisecond, time.Second)
+	var revoked atomic.Bool
+	f.manager.config.Events.Reader.Scopes = func(context.Context, model.PrincipalRef, coreevents.ScopeSelector, coreevents.Head) (coreevents.ScopeRead, error) {
+		if revoked.Load() {
+			return coreevents.ScopeRead{}, &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		return coreevents.ScopeRead{Commitment: watchScopeCommitment(), Match: func(context.Context, model.DurableEvent) (coreevents.ScopeMatch, error) {
+			return coreevents.ScopeMatch{Member: true}, nil
+		}}, nil
+	}
+	req := f.request("scope-revoked")
+	req.Filter.Scope = &coreevents.ScopeSelector{Type: "workspace", ID: "scope-target"}
+	sub := f.open(t, req)
+	nextFrame(t, sub, time.Second)
+	f.commit(t, "bead-scope-member", "Still readable", model.OpCreate)
+	waitQueued(t, sub)
+	revoked.Store(true)
+	ctx, cancel := context.WithTimeout(f.ctx, time.Second)
+	defer cancel()
+	frame, err := sub.Next(ctx)
+	var denial *model.Error
+	if len(frame.Events) != 0 || !errors.As(err, &denial) || denial.Data.Code != "forbidden" {
+		t.Fatalf("scope revocation delivered a frame: %+v, %v", frame, err)
+	}
+}
+
+type scopeEndpointRevocation struct {
+	coreevents.AllowAll
+	revoked atomic.Bool
+}
+
+func (p *scopeEndpointRevocation) ReadResource(_ context.Context, _ model.PrincipalRef, resource model.AuditResource) (coreevents.ResourceVisibility, error) {
+	return coreevents.ResourceVisibility{Readable: resource.Ref.ID != "scope-target" || !p.revoked.Load()}, nil
+}
+
+func TestQueuedScopeWatchSuppressesRevokedEndpointReset(t *testing.T) {
+	for _, filtered := range []bool{false, true} {
+		t.Run(fmt.Sprint("filtered=", filtered), func(t *testing.T) {
+			f := newWatchFixture(t, 8, CoalesceWindow, time.Second)
+			policy := &scopeEndpointRevocation{}
+			f.manager.config.Events.Reader.Authorization = policy
+			f.manager.config.Events.Reader.Scopes = func(context.Context, model.PrincipalRef, coreevents.ScopeSelector, coreevents.Head) (coreevents.ScopeRead, error) {
+				return coreevents.ScopeRead{Commitment: watchScopeCommitment(), Match: func(_ context.Context, event model.DurableEvent) (coreevents.ScopeMatch, error) {
+					edge := coreevents.IsScopeEdgeEvent(event)
+					return coreevents.ScopeMatch{Member: edge, Reset: edge}, nil
+				}}, nil
+			}
+			req := f.request("endpoint-revoked")
+			req.Filter.Scope = &coreevents.ScopeSelector{Type: "workspace", ID: "scope-target"}
+			sub := f.open(t, req)
+			opening := nextFrame(t, sub, time.Second)
+			commit := f.commit(t, "bead-scope-member", "Still readable", model.OpCreate)
+			current := sub.watch
+			current.mu.Lock()
+			binding := current.binding
+			current.mu.Unlock()
+			pos := coreevents.Position{Incarnation: f.incarnation, Revision: commit.Revision}
+			bound, err := current.cursorBinding(binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cursor, err := f.manager.config.Events.Cursors.Encode(pos, bound)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trigger := model.DurableEvent{
+				EventPosition: model.EventPosition{Incarnation: pos.Incarnation, Revision: pos.Revision, Cursor: cursor},
+				Type:          model.EventEdgeCreated, Resource: "bead/bead-scope-member", Changed: []string{"/links/assignment/scope-target"},
+				After:     map[string]any{"source": map[string]any{"id": "bead-scope-member"}, "target": map[string]any{"id": "scope-target"}},
+				Principal: req.Principal, Chain: []string{}, SetBy: map[string]string{}, Cause: model.EventCause{Chain: []string{}},
+			}
+			frame := Frame{SubscriptionID: sub.ID(), Kind: FrameDelta, FromCursor: opening.Cursor, Cursor: cursor,
+				Reason: "view_changed", position: pos, binding: binding, scopeTrigger: &trigger, created: time.Now()}
+			if !filtered {
+				frame.Events = []model.Event{{Category: model.EventDurable, Durable: &trigger}}
+			}
+			if err := current.enqueue(frame); err != nil {
+				t.Fatal(err)
+			}
+			policy.revoked.Store(true)
+			ctx, cancel := context.WithTimeout(f.ctx, 30*time.Millisecond)
+			defer cancel()
+			got, err := sub.Next(ctx)
+			if !errors.Is(err, context.DeadlineExceeded) || len(got.Events) != 0 || got.Reason != "" {
+				t.Fatalf("endpoint revocation disclosed a change: %+v, %v", got, err)
+			}
+			current.mu.Lock()
+			halted, emitted := current.halted, current.emittedCursor
+			current.mu.Unlock()
+			if halted || emitted != opening.Cursor {
+				t.Fatalf("suppressed reset changed delivered state: halted=%v cursor=%q", halted, emitted)
+			}
+		})
+	}
+}

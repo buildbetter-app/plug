@@ -48,6 +48,28 @@ func (m HistoryMaterializer) materializeDescriptor(ctx context.Context, set mode
 		}
 		return event, nil
 	}
+	if core.IsScopeEdgeEvent(event) {
+		if err := m.requireScopeEpoch(ctx, set); err != nil {
+			return event, err
+		}
+		before, err := m.image(ctx, set.Incarnation, change.Ref, change.FromRevision)
+		if err != nil {
+			return event, err
+		}
+		after, err := m.image(ctx, set.Incarnation, change.Ref, set.Revision)
+		if err != nil {
+			return event, err
+		}
+		projected, err := projectScopeEdge(event, set.Revision, change, before, after)
+		if err != nil {
+			return event, err
+		}
+		if projected.Type != event.Type || projected.Resource != event.Resource {
+			return event, fmt.Errorf("scope edge differs from committed event descriptor")
+		}
+		images.before, images.after = before, after
+		return projected, nil
+	}
 	if change.Ref.ID != d.Resource.Ref.ID || !change.Ref.IsID() || !change.Ref.Branch.IsZero() {
 		return event, fmt.Errorf("descriptor changed-resource mismatch")
 	}

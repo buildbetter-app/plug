@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
@@ -23,6 +26,9 @@ var (
 	// ErrNoticeUnavailable suppresses a notice whose pinned source is absent.
 	// History/fencing errors must remain errors, never this suppression signal.
 	ErrNoticeUnavailable = errors.New("event notice source unavailable")
+	// ErrInternalChange advances the existing scan index without publishing a
+	// durable event for protected cutover bookkeeping.
+	ErrInternalChange = errors.New("internal committed change")
 )
 
 type Position struct {
@@ -70,6 +76,12 @@ type Log interface {
 // The reader validates the complete plan before calling this port.
 type Materializer interface {
 	Materialize(context.Context, model.Changeset, int) (model.DurableEvent, error)
+}
+
+// HeadMaterializer binds historical decoding to the same current head used by
+// the read. Implementations can keep request-local publication proofs.
+type HeadMaterializer interface {
+	AtHead(Head) Materializer
 }
 
 // ImageValidation checks the original bytes of each side that authorization
@@ -120,6 +132,77 @@ func (AllowAll) ReadResource(context.Context, model.PrincipalRef, model.AuditRes
 	return ResourceVisibility{Readable: true}, nil
 }
 
+// ScopeSelector names a declared scope type and an immutable node ID.
+type ScopeSelector struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+func (s ScopeSelector) Validate() error {
+	valid := func(v string) bool {
+		return v != "" && strings.TrimSpace(v) == v && utf8.ValidString(v) && !strings.ContainsFunc(v, unicode.IsControl)
+	}
+	if !valid(s.Type) || strings.ContainsAny(s.Type, ". /\\*") || !valid(s.ID) {
+		return &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "scope requires a type and immutable node ID"}}
+	}
+	return nil
+}
+
+// ScopeMatch reports whether an authorized event belongs to the scope and
+// whether its dependency change requires a fresh view snapshot.
+type ScopeMatch struct {
+	Member bool
+	Reset  bool
+}
+
+type ScopeMatcher func(context.Context, model.DurableEvent) (ScopeMatch, error)
+
+type admittedScopeKey struct{}
+
+// WithAdmittedScope carries the effective selector installed by the RPC mapper.
+func WithAdmittedScope(ctx context.Context, scope ScopeSelector) context.Context {
+	return context.WithValue(ctx, admittedScopeKey{}, scope)
+}
+
+func EffectiveScope(ctx context.Context, explicit *ScopeSelector) *ScopeSelector {
+	if scope, ok := ctx.Value(admittedScopeKey{}).(ScopeSelector); ok {
+		return &scope
+	}
+	if explicit == nil {
+		return nil
+	}
+	scope := *explicit
+	return &scope
+}
+
+// ScopeCommitment identifies the relation, closure, visible membership and
+// principal-specific authority observations used together by a scope read.
+type ScopeCommitment struct {
+	RelationDigest      string
+	ClosureDigest       string
+	MembershipDigest    string
+	AuthorizationDigest string
+}
+
+func (c ScopeCommitment) Digest() (string, error) {
+	for _, value := range []string{c.RelationDigest, c.ClosureDigest, c.MembershipDigest, c.AuthorizationDigest} {
+		if strings.TrimSpace(value) == "" {
+			return "", fmt.Errorf("incomplete scope commitment: %w", ErrResourceAuthorization)
+		}
+	}
+	raw, _ := json.Marshal(c)
+	return model.CanonicalDigest(raw), nil
+}
+
+type ScopeRead struct {
+	Match      ScopeMatcher
+	Commitment ScopeCommitment
+}
+
+// ScopeResolver binds a matcher and commitment to the selected ledger head and
+// the caller's current scope authorization. The matcher receives projected images.
+type ScopeResolver func(context.Context, model.PrincipalRef, ScopeSelector, Head) (ScopeRead, error)
+
 type Filter struct {
 	Types     []string `json:"types,omitempty"`
 	Resources []string `json:"resources,omitempty"`
@@ -127,7 +210,8 @@ type Filter struct {
 	// event-type filter used by event.subscribe; keeping the vocabularies
 	// separate prevents a view's "issue" type from being mistaken for an
 	// event named "issue".
-	BeadTypes []string `json:"beadTypes,omitempty"`
+	BeadTypes []string       `json:"beadTypes,omitempty"`
+	Scope     *ScopeSelector `json:"scope,omitempty"`
 }
 
 // ViewBinding is the checkpoint compiled by the real view service for a
@@ -145,6 +229,11 @@ type ViewBinding struct {
 // ViewResolver is the narrow seam between the view service and the watch
 // manager. A resolver must authorize the saved view and return an exact
 // event-reader membership filter or an explicit refusal.
+// ScopedViewResolver preserves the original interface for unscoped callers.
+type ScopedViewResolver interface {
+	WatchBindingForScope(context.Context, model.PrincipalRef, string, *ScopeSelector) (ViewBinding, error)
+}
+
 type ViewResolver interface {
 	WatchBinding(context.Context, model.PrincipalRef, string) (ViewBinding, error)
 }
@@ -173,6 +262,10 @@ func (f Filter) accepts(e model.Event) bool {
 			image = e.Durable.Before
 		}
 		typ, _ := image["type"].(string)
+		if IsScopeEdgeEvent(*e.Durable) {
+			source, _ := image["source"].(map[string]any)
+			typ, _ = source["type"].(string)
+		}
 		if !contains(f.BeadTypes, typ) {
 			return false
 		}

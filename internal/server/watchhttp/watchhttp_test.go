@@ -29,6 +29,7 @@ type transportFixture struct {
 	lease       driver.ActiveLease
 	incarnation string
 	manager     *watch.Manager
+	eventReader *coreevents.Reader
 	adapter     *Adapter
 	server      *rpc.Server
 	principal   model.PrincipalRef
@@ -114,7 +115,7 @@ func newTransportFixture(t *testing.T) *transportFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &transportFixture{svc: domain, ctx: ctx, store: store, lease: lease, incarnation: meta.Incarnation, manager: manager, adapter: adapter, server: server, principal: model.PrincipalRef{Kind: "user", ID: "http-reader"}, views: views}
+	return &transportFixture{svc: domain, ctx: ctx, store: store, lease: lease, incarnation: meta.Incarnation, manager: manager, eventReader: reader, adapter: adapter, server: server, principal: model.PrincipalRef{Kind: "user", ID: "http-reader"}, views: views}
 }
 
 func (f *transportFixture) subscribe(t *testing.T) (string, string) {
@@ -349,4 +350,29 @@ func (w *gateWriter) String() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buffer.String()
+}
+
+func TestWatchSubscribeUsesAdmittedScopeWithoutRawSelector(t *testing.T) {
+	f := newTransportFixture(t)
+	scope := coreevents.ScopeSelector{Type: "workspace", ID: "default"}
+	f.eventReader.Scopes = func(_ context.Context, _ model.PrincipalRef, selected coreevents.ScopeSelector, _ coreevents.Head) (coreevents.ScopeRead, error) {
+		if selected != scope {
+			return coreevents.ScopeRead{}, fmt.Errorf("wrong effective scope: %+v", selected)
+		}
+		return coreevents.ScopeRead{
+			Match: func(context.Context, model.DurableEvent) (coreevents.ScopeMatch, error) {
+				return coreevents.ScopeMatch{}, nil
+			},
+			Commitment: coreevents.ScopeCommitment{RelationDigest: "relation", ClosureDigest: "closure", MembershipDigest: "membership", AuthorizationDigest: "authority"},
+		}, nil
+	}
+	ctx := WithSession(f.ctx, "default-scope-session", f.ctx)
+	ctx = coreevents.WithAdmittedScope(ctx, scope)
+	response, err := f.adapter.subscribe(ctx, rpc.Call{Principal: f.principal, Params: json.RawMessage(`{"filter":{}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, ok := response.(map[string]any); !ok || result["cursor"] == "" || result["subscriptionId"] == "" {
+		t.Fatalf("scoped subscription = %+v", response)
+	}
 }

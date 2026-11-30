@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	coreservice "github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -37,11 +38,11 @@ func queryMatches(row stored, term queryTerm) bool {
 }
 
 func parseQuery(query string) ([]queryTerm, error) {
-	return parseLabelQuery(query)
+	return parseLabelQuery(query, false)
 }
 
 // Scalar token validation retains the existing equality-only grammar.
-func parseScalarQuery(query string) ([]queryTerm, error) {
+func parseScalarQuery(query string, typedScope bool) ([]queryTerm, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
@@ -70,7 +71,9 @@ func parseScalarQuery(query string) ([]queryTerm, error) {
 		switch key {
 		case "id", "type", "project", "status", "title":
 		default:
-			return nil, &model.Error{Data: model.ErrorData{Code: "unknown_field", Hint: "view query field is not supported: " + key}}
+			if key != "scope" || !typedScope {
+				return nil, &model.Error{Data: model.ErrorData{Code: "unknown_field", Hint: "view query field is not supported: " + key}}
+			}
 		}
 		terms = append(terms, queryTerm{key: key, value: value})
 		wantTerm = false
@@ -167,13 +170,16 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 		return Result{}, failure("invalid_params", "countOnly does not accept a cursor or grouping")
 	}
 	if isEpicProgress(definition) {
+		if req.Scope != nil {
+			return Result{}, failure("invalid_params", "epic progress requires a complete direct-child set")
+		}
 		if req.Stale != nil {
 			return Result{}, failure("invalid_params", "stale selection is unavailable for epic progress")
 		}
 		return s.runEpicProgress(ctx, by, req, definition)
 	}
 	filter := *definition.Filter
-	terms, err := parseQuery(filter.Query)
+	terms, err := s.parseScopeQuery(ctx, by, cursorAsOf(req.Cursor, req.AsOf), filter.Query)
 	if err != nil {
 		return Result{}, err
 	}
@@ -186,7 +192,11 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 			project = term.value
 		}
 	}
-	definitionDigest, err := s.effectiveDigest(definition, project, req.ViewID, req.Stale)
+	scope, terms, err := viewScope(req.Scope, project, terms)
+	if err != nil {
+		return Result{}, err
+	}
+	definitionDigest, err := s.effectiveDigest(definition, project, req.ViewID, req.Stale, scope)
 	if err != nil {
 		return Result{}, err
 	}
@@ -210,9 +220,12 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 	if err != nil {
 		return Result{}, err
 	}
-	rows, err := scan(ctx, reader)
+	rows, scopeDigest, err := s.scopeRows(ctx, by, reader, scope)
 	if err != nil {
 		return Result{}, err
+	}
+	if req.Cursor != nil && req.Cursor.ScopeDigest != scopeDigest {
+		return Result{}, failure("cursor_invalid", "view scope commitment changed")
 	}
 	// A stale cursor uses the full query order, including rows that may no
 	// longer be readable. Only authorized rows enter schema and age checks.
@@ -413,7 +426,7 @@ func (s *Service) Run(ctx context.Context, by model.PrincipalRef, req RunRequest
 			index = 0
 			resume = staleResumeDigest
 		}
-		result.NextCursor = s.nextCursor(by, req.Agent, req.ViewID, definitionDigest, asOf, index, cutoff, resume)
+		result.NextCursor = s.nextCursor(by, req.Agent, req.ViewID, definitionDigest, scopeDigest, asOf, index, cutoff, resume)
 	}
 	if len(definition.GroupBy) != 0 {
 		result.Groups, err = s.grouped(ctx, candidates, pageRows, remainingRows, definition.Fields, rows, authorized, pending)
@@ -546,9 +559,9 @@ func stalePage(queryOrder, candidates []stored, authorized map[string]bool, star
 	return page, position, len(remaining) != 0, resume, remaining
 }
 
-func (s *Service) nextCursor(by model.PrincipalRef, agent, viewID, definitionDigest string, asOf AsOf, index uint64, cutoff *time.Time, staleResumeDigest string) *Cursor {
+func (s *Service) nextCursor(by model.PrincipalRef, agent, viewID, definitionDigest, scopeDigest string, asOf AsOf, index uint64, cutoff *time.Time, staleResumeDigest string) *Cursor {
 	principal, _ := principalDigest(by, agent)
-	return &Cursor{Version: 1, Method: "view.run", PrincipalDigest: principal, DefinitionDigest: definitionDigest, ViewID: viewID, OntologyRevision: s.cfg.OntologyRevision, Incarnation: asOf.Incarnation, Revision: asOf.Revision, Index: index, StaleResumeDigest: staleResumeDigest, StaleCutoff: cutoff}
+	return &Cursor{Version: 1, Method: "view.run", PrincipalDigest: principal, DefinitionDigest: definitionDigest, ScopeDigest: scopeDigest, ViewID: viewID, OntologyRevision: s.cfg.OntologyRevision, Incarnation: asOf.Incarnation, Revision: asOf.Revision, Index: index, StaleResumeDigest: staleResumeDigest, StaleCutoff: cutoff}
 }
 
 func (s *Service) typeSummaryResult(ctx context.Context, candidates, rows []stored, authorized map[string]bool, pending map[string]ReadinessState, definition Definition, asOf AsOf) (Result, error) {
@@ -753,7 +766,7 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 	if err != nil {
 		return ExplainResult{}, err
 	}
-	terms, err := parseQuery(definition.Filter.Query)
+	terms, err := s.parseScopeQuery(ctx, by, nil, definition.Filter.Query)
 	if err != nil {
 		return ExplainResult{}, err
 	}
@@ -765,6 +778,10 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 			}
 			project = term.value
 		}
+	}
+	scope, terms, err := viewScope(req.Scope, project, terms)
+	if err != nil {
+		return ExplainResult{}, err
 	}
 	_, reader, err := s.reader(ctx, by, nil)
 	if err != nil {
@@ -790,11 +807,19 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 	if !allowed {
 		return ExplainResult{}, failure("not_found", "bead is not readable")
 	}
+	inScope := true
+	if scope != nil {
+		selected, _, err := s.scopeRows(ctx, by, reader, scope)
+		if err != nil {
+			return ExplainResult{}, err
+		}
+		_, inScope = findStored(selected, req.ItemID)
+	}
 	projection, err := s.projectionStatus(ctx)
 	if err != nil {
 		return ExplainResult{}, err
 	}
-	result := ExplainResult{ViewID: req.ViewID, ItemID: req.ItemID, Included: matches(row, *definition.Filter, project, terms), Reasons: []string{}, Projection: projection}
+	result := ExplainResult{ViewID: req.ViewID, ItemID: req.ItemID, Included: inScope && matches(row, *definition.Filter, project, terms), Reasons: []string{}, Projection: projection}
 	if result.Included {
 		result.Reasons = append(result.Reasons, "included")
 		if s.cfg.DirectBlockers != nil {
@@ -831,6 +856,9 @@ func (s *Service) Explain(ctx context.Context, by model.PrincipalRef, req Explai
 		}
 		result.ReadinessPending = pending[req.ItemID].Pending
 	} else {
+		if !inScope {
+			result.Reasons = append(result.Reasons, "scope")
+		}
 		result.Reasons = append(result.Reasons, filterReason(row, *definition.Filter, project, terms)...)
 	}
 	if len(result.Reasons) == 0 {

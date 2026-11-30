@@ -354,6 +354,10 @@ func (s *Service) resolve(ctx context.Context, by model.PrincipalRef, id string,
 // watch manager. Shapes that cannot be represented without changing event
 // membership are refused explicitly instead of being approximated.
 func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id string) (coreevents.ViewBinding, error) {
+	return s.WatchBindingForScope(ctx, by, id, nil)
+}
+
+func (s *Service) WatchBindingForScope(ctx context.Context, by model.PrincipalRef, id string, requested *coreevents.ScopeSelector) (coreevents.ViewBinding, error) {
 	if err := s.admit(ctx, by); err != nil {
 		return coreevents.ViewBinding{}, err
 	}
@@ -376,7 +380,11 @@ func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id st
 	}
 	resources := append([]string(nil), filter.Resources...)
 	beadTypes := append([]string(nil), filter.Types...)
-	terms, err := parseQuery(filter.Query)
+	terms, err := s.parseScopeQuery(ctx, by, nil, filter.Query)
+	if err != nil {
+		return coreevents.ViewBinding{}, err
+	}
+	scope, terms, err := viewScope(requested, "", terms)
 	if err != nil {
 		return coreevents.ViewBinding{}, err
 	}
@@ -424,11 +432,22 @@ func (s *Service) WatchBinding(ctx context.Context, by model.PrincipalRef, id st
 	if meta.Incarnation == "" {
 		return coreevents.ViewBinding{}, failure("internal_error", "view checkpoint has no store incarnation")
 	}
+	if scope != nil {
+		_, reader, err := s.reader(ctx, by, &AsOf{Revision: meta.Head, Incarnation: meta.Incarnation})
+		if err != nil {
+			return coreevents.ViewBinding{}, err
+		}
+		err = s.requireScope(ctx, reader)
+		_ = reader.Close()
+		if err != nil {
+			return coreevents.ViewBinding{}, err
+		}
+	}
 	projection, err := s.projectionStatus(ctx)
 	if err != nil {
 		return coreevents.ViewBinding{}, err
 	}
-	return coreevents.ViewBinding{Filter: coreevents.Filter{Resources: eventResources, BeadTypes: beadTypes}, Ontology: s.cfg.OntologyRevision, PolicyVersion: s.cfg.PolicyVersion, Incarnation: meta.Incarnation, Projection: projection}, nil
+	return coreevents.ViewBinding{Filter: coreevents.Filter{Resources: eventResources, BeadTypes: beadTypes, Scope: scope}, Ontology: s.cfg.OntologyRevision, PolicyVersion: s.cfg.PolicyVersion, Incarnation: meta.Incarnation, Projection: projection}, nil
 }
 
 func (s *Service) projectionStatus(ctx context.Context) (*coreevents.ProjectionStatus, error) {
@@ -588,7 +607,7 @@ func supportedField(field string) bool {
 	return false
 }
 
-func (s *Service) effectiveDigest(def Definition, project, viewID string, stale *StaleFilter) (string, error) {
+func (s *Service) effectiveDigest(def Definition, project, viewID string, stale *StaleFilter, scope *coreevents.ScopeSelector) (string, error) {
 	var fields *[]string
 	if def.Fields != nil {
 		copy := append([]string{}, def.Fields...)
@@ -599,16 +618,17 @@ func (s *Service) effectiveDigest(def Definition, project, viewID string, stale 
 		filter = *def.Filter
 	}
 	return digest(struct {
-		Name         string         `json:"name,omitempty"`
-		Filter       Filter         `json:"filter"`
-		Fields       *[]string      `json:"fields,omitempty"`
-		GroupBy      []string       `json:"groupBy,omitempty"`
-		Sort         []string       `json:"sort,omitempty"`
-		BudgetTokens *model.Natural `json:"budgetTokens,omitempty"`
-		Project      string         `json:"project,omitempty"`
-		ViewID       string         `json:"viewId,omitempty"`
-		Stale        *StaleFilter   `json:"stale,omitempty"`
-	}{def.Name, filter, fields, def.GroupBy, def.Sort, def.BudgetTokens, project, viewID, stale})
+		Name         string                    `json:"name,omitempty"`
+		Filter       Filter                    `json:"filter"`
+		Fields       *[]string                 `json:"fields,omitempty"`
+		GroupBy      []string                  `json:"groupBy,omitempty"`
+		Sort         []string                  `json:"sort,omitempty"`
+		BudgetTokens *model.Natural            `json:"budgetTokens,omitempty"`
+		Project      string                    `json:"project,omitempty"`
+		ViewID       string                    `json:"viewId,omitempty"`
+		Stale        *StaleFilter              `json:"stale,omitempty"`
+		Scope        *coreevents.ScopeSelector `json:"scope,omitempty"`
+	}{def.Name, filter, fields, def.GroupBy, def.Sort, def.BudgetTokens, project, viewID, stale, scope})
 }
 
 func principalDigest(by model.PrincipalRef, agent string) (string, error) {

@@ -5,14 +5,14 @@ go_library(
     srcs = glob(["*.go"], exclude = ["*_test.go"]),
     importpath = "github.com/buildbetter-app/plugs/internal/server/events",
     visibility = ["//:__subpackages__"],
-    deps = ["//internal/core/events", "//internal/core/model", "//internal/core/pipeline", "//internal/storage/driver"],
+    deps = ["//internal/core/events", "//internal/core/model", "//internal/core/pipeline", "//internal/core/scopemigration", "//internal/storage/driver"],
 )
 
 go_test(
     name = "events_test",
     srcs = glob(["*_test.go"]),
     embed = [":events"],
-    deps = ["//internal/core/events", "//internal/core/model", "//internal/core/pipeline", "//internal/core/port", "//internal/core/service", "//internal/storage/conformance", "//internal/storage/driver", "//internal/storage/memory", "//internal/storage/sqlite"],
+    deps = ["//internal/core/events", "//internal/core/model", "//internal/core/ontology", "//internal/core/scopemigration", "//internal/core/pipeline", "//internal/core/port", "//internal/core/service", "//internal/storage/conformance", "//internal/storage/driver", "//internal/storage/memory", "//internal/storage/sqlite"],
 )
 
 filegroup(

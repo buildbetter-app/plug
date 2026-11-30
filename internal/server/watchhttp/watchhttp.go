@@ -154,21 +154,26 @@ type filterParams struct {
 	ViewID    string   `json:"viewId,omitempty"`
 }
 
+type watchMeta struct {
+	wire.Meta
+	Scope *coreevents.ScopeSelector `json:"scope,omitempty"`
+}
+
 type subscribeParams struct {
-	Meta   wire.Meta    `json:"_meta"`
+	Meta   watchMeta    `json:"_meta"`
 	Filter filterParams `json:"filter"`
 	From   string       `json:"from,omitempty"`
 	ViewID string       `json:"viewId,omitempty"`
 }
 
 type viewWatchParams struct {
-	Meta   wire.Meta `json:"_meta"`
+	Meta   watchMeta `json:"_meta"`
 	ViewID string    `json:"viewId"`
 	From   string    `json:"from,omitempty"`
 }
 
 type beadWatchParams struct {
-	Meta wire.Meta `json:"_meta"`
+	Meta watchMeta `json:"_meta"`
 	ID   model.Ref `json:"id"`
 	From string    `json:"from,omitempty"`
 }
@@ -193,6 +198,7 @@ func (a *Adapter) subscribe(ctx context.Context, call rpc.Call) (any, error) {
 	if err != nil {
 		return nil, invalidParams(err)
 	}
+	filter.Scope = params.Meta.Scope
 	return a.open(ctx, call.Principal, watch.Request{Method: watch.MethodEventSubscribe, Filter: filter, ViewID: viewID, From: params.From})
 }
 
@@ -204,7 +210,7 @@ func (a *Adapter) viewWatch(ctx context.Context, call rpc.Call) (any, error) {
 	if params.ViewID == "" {
 		return nil, invalidParams(errors.New("viewId is required"))
 	}
-	return a.open(ctx, call.Principal, watch.Request{Method: watch.MethodViewWatch, ViewID: params.ViewID, From: params.From})
+	return a.open(ctx, call.Principal, watch.Request{Method: watch.MethodViewWatch, Filter: coreevents.Filter{Scope: params.Meta.Scope}, ViewID: params.ViewID, From: params.From})
 }
 
 func (a *Adapter) beadWatch(ctx context.Context, call rpc.Call) (any, error) {
@@ -215,7 +221,7 @@ func (a *Adapter) beadWatch(ctx context.Context, call rpc.Call) (any, error) {
 	if err := params.ID.Validate(); err != nil || !params.ID.IsID() || params.ID.ID == "" || !params.ID.Branch.IsZero() {
 		return nil, invalidParams(errors.New("bead.watch requires an ID reference without a branch"))
 	}
-	return a.open(ctx, call.Principal, watch.Request{Method: watch.MethodBeadWatch, Resource: "bead/" + params.ID.ID, From: params.From})
+	return a.open(ctx, call.Principal, watch.Request{Method: watch.MethodBeadWatch, Filter: coreevents.Filter{Scope: params.Meta.Scope}, Resource: "bead/" + params.ID.ID, From: params.From})
 }
 
 func (a *Adapter) presenceWatch(ctx context.Context, call rpc.Call) (any, error) {
@@ -231,6 +237,9 @@ func (a *Adapter) presenceWatch(ctx context.Context, call rpc.Call) (any, error)
 
 func (a *Adapter) open(ctx context.Context, principal model.PrincipalRef, request watch.Request) (any, error) {
 	request.Principal = principal
+	if request.Method != watch.MethodPresenceWatch {
+		request.Filter.Scope = coreevents.EffectiveScope(ctx, request.Filter.Scope)
+	}
 	request.Ontology, request.PolicyVersion = a.ontology, a.policyVersion
 	request.SessionID = SessionID(ctx)
 	if err := ctx.Err(); err != nil {
