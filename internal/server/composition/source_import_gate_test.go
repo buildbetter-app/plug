@@ -45,6 +45,21 @@ func sourcePlaneArchiveForTest(t *testing.T) ([]byte, *dumpformat.Archive) {
 		t.Fatal(err)
 	}
 	manifest["source_plane_address_contract"] = dumpformat.SourcePlaneAddressContract
+	archiveFamilies := map[string]bool{
+		dumpformat.EphemeralEntityTable:       true,
+		dumpformat.EphemeralLabelTable:        true,
+		dumpformat.EphemeralCommentTable:      true,
+		dumpformat.EphemeralEventTable:        true,
+		dumpformat.EphemeralChildCounterTable: true,
+		"custom_statuses":                     true,
+		"custom_types":                        true,
+	}
+	for _, entry := range manifest["sources"].([]any) {
+		source := entry.(map[string]any)
+		if archiveFamilies[source["family"].(string)] {
+			source["action"] = "archive"
+		}
+	}
 	for _, entry := range manifest["kind_registry"].([]any) {
 		kind := entry.(map[string]any)
 		if kind["name"] == "edge" {
