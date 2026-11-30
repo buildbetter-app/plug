@@ -2026,7 +2026,11 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 		t.Fatal("rename or selector replay changed the workflow checkpoint")
 	}
 
-	t.Run("head restore refuses migrated receipt coverage", func(t *testing.T) {
+	// A marked head archive carries the retained cutover publication, so a head
+	// restore of a migrated ledger completes and keeps the provider's receipts.
+	// Before the native marked restore existed this was refused for want of the
+	// node identity registry's history.
+	t.Run("head restore carries migrated receipt coverage", func(t *testing.T) {
 		data, manifest, err := restore.Dump(ctx, store, "head")
 		if err != nil {
 			t.Fatal(err)
@@ -2036,17 +2040,14 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 		if err := json.Unmarshal(canonical, &admitted); err != nil {
 			t.Fatal(err)
 		}
-		target := openSQLite(t, filepath.Join(t.TempDir(), "target.sqlite"))
+		targetPath := filepath.Join(t.TempDir(), "target.sqlite")
+		target := openSQLite(t, targetPath)
 		defer target.Close()
 		l, err := target.Lease(ctx, "target", driver.LeaseTTL)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer l.Release(ctx)
-		before, err := target.Meta(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
 		verifier := restore.PresenceVerifierFunc(func(context.Context, string, string, restore.Presence) error { return nil })
 		manager := restore.NewManager(target, l, verifier)
 		presence := restore.Presence{"mode": "presence_check", "challenge": "fixture", "proof": "fixture"}
@@ -2060,14 +2061,25 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		_, err = manager.Finish(ctx, session.RestoreID, hashBytes(canonical), by, model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: strings.Repeat("b", 32)}, presence)
-		var refusal *model.Error
-		if !errors.As(err, &refusal) || refusal.Data.Code != "restore_violation" || !strings.Contains(refusal.Data.Hint, "node identity registry") {
-			t.Fatalf("unexpected migrated head restore result: refusal=%#v err=%v", refusal, err)
+		status, err := manager.Finish(ctx, session.RestoreID, hashBytes(canonical), by, model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: strings.Repeat("b", 32)}, presence)
+		if err != nil || status.State != "complete" || status.Incarnation == manifest.NativeIncarnation {
+			t.Fatalf("migrated head restore: %+v, %v", status, err)
 		}
-		after, err := target.Meta(ctx)
-		if err != nil || after.Head != before.Head || after.Incarnation != before.Incarnation || checkpoint(target).Generation != 0 {
-			t.Fatalf("refused restore published target state: %+v, %v", after, err)
+		// Check the published image through a fresh connection.
+		if err := l.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened := openSQLite(t, targetPath)
+		defer reopened.Close()
+		meta, err := reopened.Meta(ctx)
+		if err != nil || meta.StoreID != driver.StoreID(manifest.NativeStoreID) || meta.Incarnation != status.Incarnation {
+			t.Fatalf("restored lifetime: %+v, %v", meta, err)
+		}
+		if restored := checkpoint(reopened); restored.Generation != current.Generation || !bytes.Equal(restored.Payload, current.Payload) {
+			t.Fatalf("restore changed the workflow checkpoint: generation %d, want %d", restored.Generation, current.Generation)
 		}
 	})
 }
@@ -3911,6 +3923,26 @@ func (b *workflowPublicationBarrier) Write(ctx context.Context, lease driver.Act
 func (b *workflowPublicationBarrier) SaveCheckpointAtHead(ctx context.Context, lease driver.ActiveLease, key string, expected uint64, data []byte, head driver.CoreSnapshotExpectation) (driver.Checkpoint, error) {
 	b.interleave()
 	return b.WorkflowCheckpointStore.SaveCheckpointAtHead(ctx, lease, key, expected, data, head)
+}
+
+// A joined provider publication reads the complete checkpoint inventory of its
+// base snapshot, and the ordinary close reads the namespace generation alone.
+// Embedding the two store interfaces does not promote these optional
+// capabilities, so the barrier forwards them to the real SQLite store.
+func (b *workflowPublicationBarrier) ReadCheckpointInventory(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
+	inventory, ok := b.Store.(driver.CheckpointInventoryStore)
+	if !ok {
+		return nil, driver.ErrUnsupported
+	}
+	return inventory.ReadCheckpointInventory(ctx, view)
+}
+
+func (b *workflowPublicationBarrier) ReadSourcePlaneSnapshotMetadata(ctx context.Context, view driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
+	metadata, ok := b.Store.(driver.SourcePlaneMetadataSnapshotStore)
+	if !ok {
+		return nil, driver.ErrUnsupported
+	}
+	return metadata.ReadSourcePlaneSnapshotMetadata(ctx, view, keys)
 }
 
 func TestProviderFieldOwnershipFollowsCommittedOntologyAcrossPublication(t *testing.T) {
