@@ -69,11 +69,12 @@ func TestStockServerRefusesTransportConfigurationBeforeOpeningLedger(t *testing.
 	}
 }
 
-// Slice 6 replaces this refusal with a successful stock start when ordinary
-// and workflow writes keep the current scope coverage available.
-func TestStockColdStartAfterMarkedWritesRequiresCurrentScopeCoverage(t *testing.T) {
+// Slice 6 keeps the installed certificate usable across ordinary, workflow,
+// and receipt-only writes, including a cold SQLite reopen.
+func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) {
 	ctx := t.Context()
 	path, proof, _ := migratedShadow(t, 1)
+	member := model.Ref{}
 	var committed model.Revision
 	func() {
 		store := openSQLite(t, path)
@@ -106,6 +107,7 @@ func TestStockColdStartAfterMarkedWritesRequiresCurrentScopeCoverage(t *testing.
 		if err != nil || len(created.Results) != 1 {
 			t.Fatalf("ordinary write: %+v, %v", created, err)
 		}
+		member = created.Results[0].Ref
 		before, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
 		if err != nil {
 			t.Fatal(err)
@@ -120,36 +122,99 @@ func TestStockColdStartAfterMarkedWritesRequiresCurrentScopeCoverage(t *testing.
 		if err != nil || after.Generation != before.Generation+1 {
 			t.Fatalf("workflow generation %d -> %d: %v", before.Generation, after.Generation, err)
 		}
+		// Exercise the receipt-only CAS before a member edit through the same
+		// service writer that owns ordinary publication.
+		emptyMeta := model.WriteMeta{Method: "bead.claimNext", Project: meta.Project, IdempotencyKey: strings.Repeat("c", 32)}
+		if _, found, _, err := provider.ClaimNext(ctx, principal, meta.Project, nil, emptyMeta); err != nil || found {
+			t.Fatalf("receipt-only workflow write: found=%v err=%v", found, err)
+		}
+		editMeta := model.WriteMeta{Method: "bead.update", Project: meta.Project, IdempotencyKey: strings.Repeat("d", 32)}
+		if _, err := svc.Update(ctx, principal, service.UpdateRequest{ID: member, Fields: map[string]any{"title": "Restart fixture edited"}}, editMeta); err != nil {
+			t.Fatalf("member edit after receipt-only write: %v", err)
+		}
 		info, err := store.Meta(ctx)
-		if err != nil || info.Head == created.Revision {
-			t.Fatalf("missing graph publication after ordinary write: %v, %v", info.Head, err)
+		if err != nil || info.Head <= created.Revision {
+			t.Fatalf("missing graph publication after member edit: %v, %v", info.Head, err)
 		}
 		committed = info.Head
 	}()
-
-	cwd := t.TempDir()
-	if err := os.Mkdir(filepath.Join(cwd, ".plug"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	config := fmt.Sprintf("driver: sqlite\ndsn: %s\nlisten: 127.0.0.1:0\nproject: Current\nontology.source: ontology/test\n", path)
-	if err := os.WriteFile(filepath.Join(cwd, ".plug", "config.yaml"), []byte(config), 0600); err != nil {
-		t.Fatal(err)
-	}
-	binary := filepath.Join(os.Getenv("TEST_SRCDIR"), os.Getenv("TEST_WORKSPACE"), os.Getenv("PLUG_BINARY"))
-	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(startup, binary, "server")
-	cmd.Dir = cwd
-	output, err := cmd.CombinedOutput()
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(output), "compile installed ontology source: base: durable scope coverage is unavailable") {
-		t.Fatalf("stock start at head %s: %s (%v)", committed, output, err)
-	}
 	reopened := openSQLite(t, path)
 	defer reopened.Close()
 	meta, err := reopened.Meta(ctx)
 	if err != nil || meta.Head != committed || meta.Incarnation != proof.Commitment.Pins.Incarnation {
-		t.Fatalf("refused start changed ledger: %+v, %v", meta, err)
+		t.Fatalf("cold reopen changed ledger: %+v, %v", meta, err)
+	}
+	reader, err := reopened.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := reader.Get(ctx, []model.Ref{model.RefByID("ontology/test", model.Natural64(0))})
+	if err != nil || len(rows) != 1 {
+		reader.Close()
+		t.Fatalf("reopened ontology source: %+v, %v", rows, err)
+	}
+	source, err := service.DecodeOntologySource(rows[0].Body)
+	if err != nil {
+		reader.Close()
+		t.Fatal(err)
+	}
+	if _, problems := service.CompileStoredOntology(ctx, reader, rows[0], source); len(problems) != 0 {
+		reader.Close()
+		t.Fatalf("cold CompileStoredOntology problems: %+v", problems)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	keys := authnapikey.New(authnapikey.Config{})
+	allowed := model.PrincipalRef{Kind: "user", ID: "fixture"}
+	allowedKey, err := keys.Issue(allowed, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedKey, err := keys.Issue(model.PrincipalRef{Kind: "user", ID: "denied"}, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current", Authority: "plug.example.test", AuthMode: "authenticated",
+		Auth: authn.Config{Provider: keys}, Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", model.Natural64(0)))},
+		NodeReadAccess: func(_ context.Context, caller model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if caller.Kind == allowed.Kind && caller.ID == allowed.ID && ref.ID == member.ID {
+				return nil
+			}
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close(context.Background())
+	rpcServer := httptest.NewServer(runtime.HTTPHandler)
+	defer rpcServer.Close()
+	allowedTransport, err := client.NewHTTP(client.HTTPConfig{Server: rpcServer.URL, Token: allowedKey.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer allowedTransport.Close()
+	allowedClient, err := client.New(allowedTransport, "Current", "cold-allowed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := allowedClient.Call(ctx, "bead.get", map[string]any{"id": model.NodeRefByID(member.ID)}, ""); err != nil || !bytes.Contains(reply.JSON, []byte("Restart fixture edited")) {
+		t.Fatalf("allowed reopened point read: %s %v", reply.JSON, err)
+	}
+	deniedTransport, err := client.NewHTTP(client.HTTPConfig{Server: rpcServer.URL, Token: deniedKey.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deniedTransport.Close()
+	deniedClient, err := client.New(deniedTransport, "Current", "cold-denied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deniedClient.Call(ctx, "bead.get", map[string]any{"id": model.NodeRefByID(member.ID)}, ""); err == nil {
+		t.Fatal("denied reopened point read succeeded")
 	}
 }
 
