@@ -113,9 +113,10 @@ func (s *historyStreamStage) Publish(ctx context.Context, proof driver.OfflineHi
 	if t.meta != s.binding.Current {
 		return zero, driver.ErrRestoreCommitConflict{Cause: driver.ErrConflict}
 	}
-	if err := t.restoreEmptyFenced(ctx); err != nil {
-		return zero, err
-	}
+	// The staged-transaction and header checks run before any checkpoint fence is
+	// taken, so a refusal for them takes no checkpoint lock and leaves the
+	// transaction usable. Once restoreEmptyFenced begins, any error is terminal
+	// (see terminalWhenFenced).
 	if err := t.validatePredicates(ctx); err != nil {
 		return zero, err
 	}
@@ -134,6 +135,11 @@ func (s *historyStreamStage) Publish(ctx context.Context, proof driver.OfflineHi
 		return zero, err
 	}
 	if err := s.private.Finalize(ctx, h, t.records, t.acquired, bumps); err != nil {
+		return zero, err
+	}
+	// Fenced from here: the lease, the guarded checkpoint keys, the checkpoints
+	// gate, then the authoritative target-empty proof.
+	if err := t.restoreEmptyFenced(ctx); err != nil {
 		return zero, err
 	}
 	fail := func(err error) (model.Changeset, error) { _ = t.finish(); return zero, err }

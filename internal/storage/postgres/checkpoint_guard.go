@@ -46,7 +46,11 @@ import (
 //
 // A publication attempt that has begun checkpoint fencing is terminal: any
 // error closes the SQL transaction (see terminalWhenFenced), so a refused
-// attempt never keeps the gate while another key is staged.
+// attempt never keeps the gate while another key is staged. An attempt refused
+// before it takes its first checkpoint lock is not terminal: it holds nothing
+// to leak, so the checks that need only the staged transaction and the header
+// (shape of the declared changes, predicate bumps, the prepared history's header,
+// actor and final image) run before the fence and leave the transaction usable.
 //
 // Scope: this order covers runtime DML only. Concurrent multi-relation DDL is
 // outside it. Open's additive schema DDL and backfill, and out-of-band DDL such
@@ -123,7 +127,9 @@ func (t *transaction) lockCheckpointTable(ctx context.Context) error {
 }
 
 // terminalWhenFenced closes the SQL transaction when a publication attempt that
-// began acquiring checkpoint locks returns an error. The error is not altered.
+// began acquiring checkpoint locks returns an error. An error returned before
+// the attempt entered a fence (checkpointFenced still false) does nothing. The
+// error is not altered.
 // Locks acquired by a failed attempt (key advisory locks, the table gate, Head)
 // are released at once, and the closed transaction rejects every later call
 // with ErrTxClosed. Without this, a refused attempt would keep the gate while

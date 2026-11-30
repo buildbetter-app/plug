@@ -40,7 +40,12 @@ record-guarded save holds it from before its record guard instead of from its
 INSERT, which lengthens the time an inventory SHARE waiter queues behind it.
 A publication attempt that has begun checkpoint fencing is terminal: any error
 closes its transaction and releases every lock, and the original typed error is
-returned. Later calls on it return the closed-transaction error.
+returned. Later calls on it return the closed-transaction error. An attempt that
+is refused before it takes its first checkpoint lock is not: a malformed header,
+a mismatched actor, a staged record the changes do not describe or an unstaged
+final image is checked first, takes no checkpoint lock, returns its typed error
+and leaves the transaction usable. An offline-history publication checks all of
+these before its fence.
 
 This order does not cover concurrent multi-relation DDL. `Open`'s additive
 schema DDL and backfill, and any out-of-band `ALTER TABLE` or `CREATE INDEX`,

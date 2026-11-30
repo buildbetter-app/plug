@@ -119,23 +119,51 @@ func (t *transaction) header(h driver.ChangesetHeader) ([]byte, error) {
 	return scopeKey(principal, h.AgentLabel, h.Method, h.IdempotencyKey)
 }
 
+// checkChange validates one declared change against the staged records alone and
+// returns its record key: a valid operation, a staged record not already seen,
+// and a deletion exactly when the operation is a delete. It reads no database.
+func (t *transaction) checkChange(change model.ChangeRecord, seen map[string]bool) (string, error) {
+	if err := change.Op.Validate(); err != nil {
+		return "", err
+	}
+	id, err := recordKey(change.Ref)
+	if err != nil {
+		return "", err
+	}
+	value, ok := t.records[id]
+	if !ok || seen[id] {
+		return "", fmt.Errorf("postgres: changes must describe every staged record exactly once")
+	}
+	seen[id] = true
+	if (value == nil) != (change.Op == model.OpDelete) {
+		return "", fmt.Errorf("postgres: deletion and operation disagree")
+	}
+	return id, nil
+}
+
+// checkChangeShape is validateChanges without its revision check: the part that
+// reads only the staged transaction and the header. It takes no lock and reads no
+// row, so a publication can run it before any fence and refuse without becoming
+// terminal.
+func (t *transaction) checkChangeShape(changes []model.ChangeRecord) error {
+	seen := make(map[string]bool, len(changes))
+	for _, change := range changes {
+		if _, err := t.checkChange(change, seen); err != nil {
+			return err
+		}
+	}
+	if len(seen) != len(t.records) {
+		return fmt.Errorf("postgres: undeclared record write")
+	}
+	return nil
+}
+
 func (t *transaction) validateChanges(ctx context.Context, changes []model.ChangeRecord) error {
 	seen := make(map[string]bool, len(changes))
 	for _, change := range changes {
-		if err := change.Op.Validate(); err != nil {
-			return err
-		}
-		id, err := recordKey(change.Ref)
+		id, err := t.checkChange(change, seen)
 		if err != nil {
 			return err
-		}
-		value, ok := t.records[id]
-		if !ok || seen[id] {
-			return fmt.Errorf("postgres: changes must describe every staged record exactly once")
-		}
-		seen[id] = true
-		if (value == nil) != (change.Op == model.OpDelete) {
-			return fmt.Errorf("postgres: deletion and operation disagree")
 		}
 		previous, ok, err := t.recordAt(ctx, id)
 		if err != nil {

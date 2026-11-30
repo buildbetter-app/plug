@@ -6,6 +6,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -686,4 +687,218 @@ func TestInventoryFenceSeesRecordGuardedFirstInsert(t *testing.T) {
 			t.Logf("LOCK_ORDER inventory_fence_conflict=true deadlocks=0 graph_sqlstate=%q save_sqlstate=%q", graphResult.state(), saveResult.state())
 		})
 	}
+}
+
+// ---- Offline-history publication: where a refusal becomes terminal ----------
+
+var lockOrderHistoryActor = model.PrincipalRef{Kind: "user", ID: "restore-admin"}
+
+func lockOrderHistoryRecord(title string) driver.Record {
+	return driver.Record{Ref: model.RefByID("pl-a", model.Natural64(0)), Kind: "bead", Body: []byte(`{"title":"` + title + `"}`)}
+}
+
+func lockOrderHistoryPayload() driver.OfflineHistory {
+	a, b := lockOrderHistoryRecord("before"), lockOrderHistoryRecord("after")
+	return driver.OfflineHistory{Source: "fixture-event-feed", Verified: true, Complete: true, First: 1, Head: 2, Batches: []driver.SourceHistoryBatch{
+		{Sequence: 1, EventIDs: []string{"event:1"}, CommitIDs: []string{"dolt-fixture"}, Changes: []driver.SourceHistoryChange{{After: &a}}},
+		{Sequence: 2, EventIDs: []string{"event:2"}, Changes: []driver.SourceHistoryChange{{Before: &a, After: &b}}},
+	}}
+}
+
+func lockOrderHistoryProfile() driver.RestoreImportProfile {
+	return driver.RestoreImportProfile{
+		Admission:     driver.RestoreImportAdmission{Mode: "authenticated", Actor: lockOrderHistoryActor, Authority: "restore-admin", AdmissionDigest: strings.Repeat("a", 64)},
+		SourceStoreID: "lock-order-history", Method: "offline.restore.import", IdempotencyKey: "lock-order-history",
+		ArchiveDigest: strings.Repeat("b", 64), DerivedDigest: strings.Repeat("c", 64), HistoryMode: driver.RestoreHistoryModeFull,
+	}
+}
+
+// lockOrderHistoryLocks is the sorted lock set a history publication holds: the
+// final record, the evidence marker and the record's bead sentinel.
+func lockOrderHistoryLocks() driver.LockSet {
+	ref := lockOrderHistoryRecord("after").Ref
+	marker := model.RefByID(driver.OfflineHistoryEvidenceID, model.Natural64(0))
+	sentinel, _ := driver.NewBeadSentinel(ref.ID)
+	locks := driver.LockSet{
+		{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, Mode: driver.LockUpdate},
+		{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &marker}, Mode: driver.LockUpdate},
+		{Key: driver.LockKey{Kind: driver.LockSentinel, Sentinel: sentinel}, Mode: driver.LockUpdate},
+	}
+	sort.Slice(locks, func(i, j int) bool {
+		a, _ := driver.EncodeLockKey(locks[i].Key)
+		b, _ := driver.EncodeLockKey(locks[j].Key)
+		return a < b
+	})
+	return locks
+}
+
+func lockOrderHistoryHeader(p driver.RestoreImportProfile, m driver.Meta, when time.Time) driver.ChangesetHeader {
+	hash, _ := p.RequestHash()
+	keys := []driver.LockKey{}
+	for _, r := range lockOrderHistoryLocks() {
+		keys = append(keys, r.Key)
+	}
+	return driver.ChangesetHeader{
+		Incarnation: m.Incarnation, Kind: model.ChangesetRestore, Time: when, Principal: lockOrderHistoryActor, Chain: []string{},
+		Method: p.Method, IdempotencyKey: p.IdempotencyKey, RequestHash: hash, LockKeys: keys,
+		Changes:  []model.ChangeRecord{{Ref: lockOrderHistoryRecord("after").Ref, Op: model.OpCreate, FromRevision: model.Natural64(0), ChangedPaths: []string{""}}},
+		Response: model.Commit{Results: []model.OpResult{}, Warnings: []model.Warning{}},
+	}
+}
+
+// lockOrderStageHistoryImage stages the final current image the history commit
+// checks, and the exact bead sentinel bump it requires.
+func lockOrderStageHistoryImage(ctx context.Context, t *testing.T, tx driver.WriteTx) {
+	t.Helper()
+	if err := tx.Put(ctx, lockOrderHistoryRecord("after")); err != nil {
+		t.Fatalf("staging the final image: %v", err)
+	}
+	sentinel, _ := driver.NewBeadSentinel("pl-a")
+	if err := tx.BumpSentinels(ctx, []driver.Sentinel{sentinel}); err != nil {
+		t.Fatalf("staging the bead sentinel bump: %v", err)
+	}
+}
+
+// lockOrderPrepareHistory opens a write transaction that holds the history lock
+// set and Head, and prepares the offline history against the empty store.
+func lockOrderPrepareHistory(ctx context.Context, fx *lockOrderFixture) (driver.WriteTx, driver.OfflineHistoryTx, driver.ChangesetHeader) {
+	fx.t.Helper()
+	tx, err := fx.s.Write(ctx, fx.l)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	fx.t.Cleanup(func() {
+		if err := tx.Close(); err != nil {
+			fx.t.Error(err)
+		}
+	})
+	if _, err = tx.Lock(ctx, lockOrderHistoryLocks()); err != nil {
+		fx.t.Fatal(err)
+	}
+	if _, err = tx.Head(ctx); err != nil {
+		fx.t.Fatal(err)
+	}
+	port, ok := tx.(driver.OfflineHistoryTx)
+	if !ok {
+		fx.t.Fatal("the transaction lacks the offline history capability")
+	}
+	p, h, when := lockOrderHistoryProfile(), lockOrderHistoryPayload(), time.Now().UTC()
+	if p.HistoryDigest, err = driver.OfflineHistoryDigest(h); err != nil {
+		fx.t.Fatal(err)
+	}
+	prepared, err := port.PrepareOfflineHistory(ctx, p, h, when)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	return tx, port, lockOrderHistoryHeader(p, prepared, when)
+}
+
+// lockOrderRequireGateFree fails if any session holds the checkpoints table in a
+// mode that conflicts with a checkpoint writer. The probe does not wait and
+// writes nothing.
+func lockOrderRequireGateFree(ctx context.Context, t *testing.T, s *Store, when string) {
+	t.Helper()
+	probeCtx, cancel := context.WithTimeout(ctx, lockOrderCleanup)
+	defer cancel()
+	probe, err := s.db.BeginTx(probeCtx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Rollback()
+	if _, err = probe.ExecContext(probeCtx, `LOCK TABLE plug_postgres.checkpoints IN ROW EXCLUSIVE MODE NOWAIT`); err != nil {
+		t.Fatalf("%s: the checkpoints gate is still held: %v", when, err)
+	}
+}
+
+// A history commit refused for its own staging, header or actor has taken no
+// checkpoint lock. It returns the exact error and leaves the transaction usable,
+// so the caller can stage what was missing and commit again.
+func TestOfflineHistoryRefusalBeforeTheFenceLeavesTheTransactionUsable(t *testing.T) {
+	ctx := lockOrderContext(t)
+	fx := newLockOrderFixture(t, ctx)
+	before := fx.meta(ctx)
+	tx, port, h := lockOrderPrepareHistory(ctx, fx)
+
+	// No final image is staged yet.
+	if _, err := port.CommitOfflineHistory(ctx, h); err == nil {
+		t.Fatal("an unstaged final image was admitted")
+	} else if errors.Is(err, driver.ErrTxClosed) {
+		t.Fatalf("a refusal before the fence closed the transaction: %v", err)
+	}
+	lockOrderRequireGateFree(ctx, t, fx.s, "after the unstaged-image refusal")
+
+	// The transaction is still usable: the missing image stages without error.
+	lockOrderStageHistoryImage(ctx, t, tx)
+
+	// The source's author is not the admitted actor.
+	forged := h
+	forged.Principal.ID = "source-author"
+	if _, err := port.CommitOfflineHistory(ctx, forged); err == nil {
+		t.Fatal("a substituted actor was admitted")
+	} else if errors.Is(err, driver.ErrTxClosed) {
+		t.Fatalf("a refusal before the fence closed the transaction: %v", err)
+	}
+	lockOrderRequireGateFree(ctx, t, fx.s, "after the substituted-actor refusal")
+	if got := fx.meta(ctx); got != before {
+		t.Fatalf("a refusal published metadata: before=%+v after=%+v", before, got)
+	}
+
+	// Both refusals left the same transaction able to publish.
+	entry, err := port.CommitOfflineHistory(ctx, h)
+	if err != nil {
+		t.Fatalf("the corrected commit on the same transaction: %v", err)
+	}
+	if got := fx.meta(ctx); got.Head.String() != "3" || entry.Revision.String() != "3" {
+		t.Fatalf("published head=%v entry revision=%v, want 3", got.Head, entry.Revision)
+	}
+	t.Logf("LOCK_ORDER offline_history_prefence_refusal_reusable=true")
+}
+
+// Once the publication has entered its fence, a refusal is still terminal: it
+// returns the typed error, releases the gate and Head, and closes the
+// transaction.
+func TestOfflineHistoryRefusalAfterTheFenceIsTerminal(t *testing.T) {
+	ctx := lockOrderContext(t)
+	fx := newLockOrderFixture(t, ctx)
+	tx, port, h := lockOrderPrepareHistory(ctx, fx)
+	lockOrderStageHistoryImage(ctx, t, tx)
+
+	// A plain save commits after prepare and before publication, so the target
+	// is no longer empty when the fenced proof reads it.
+	if _, err := fx.s.SaveCheckpoint(ctx, fx.l, "lock-order-history-populated", 0, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := port.CommitOfflineHistory(ctx, h); !errors.Is(err, driver.ErrRestoreTargetNotEmpty) {
+		t.Fatalf("history over a populated target=%v", err)
+	}
+
+	// The gate and Head are gone, and the transaction is closed.
+	lockOrderRequireGateFree(ctx, t, fx.s, "after the fenced refusal")
+	probeCtx, stop := context.WithTimeout(ctx, lockOrderCleanup)
+	t.Cleanup(stop)
+	probe, err := fx.s.Write(probeCtx, fx.l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := probe.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err = probe.Lock(probeCtx, []driver.LockRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = probe.Head(probeCtx); err != nil {
+		t.Fatalf("Head after the refused history commit: %v", err)
+	}
+	if err := tx.Put(ctx, lockOrderHistoryRecord("late")); !errors.Is(err, driver.ErrTxClosed) {
+		t.Fatalf("Put on the refused history commit=%v", err)
+	}
+	if _, err := port.CommitOfflineHistory(ctx, h); !errors.Is(err, driver.ErrTxClosed) {
+		t.Fatalf("a second commit on the refused history transaction=%v", err)
+	}
+	if got := fx.meta(ctx); !got.Head.IsZero() {
+		t.Fatalf("a refused history commit moved head to %v", got.Head)
+	}
+	t.Logf("LOCK_ORDER offline_history_postfence_refusal_terminal=true")
 }
