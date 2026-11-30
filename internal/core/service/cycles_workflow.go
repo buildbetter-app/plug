@@ -13,9 +13,17 @@ import (
 // authority fences while using the real service's compiled-in workflow port.
 // The durable-only entry point remains usable by hosts without that port.
 func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, reader driver.Reader, req CyclesRequest, readable func(context.Context, model.Ref) (bool, error)) (CyclesResult, error) {
-	req.membership.Project = req.Project
-	if err := s.bindReadyScope(ctx, by, reader, &req.membership); err != nil {
-		return CyclesResult{}, err
+	project := req.Project
+	var inventory map[string]uint64
+	if scope := model.ScopeFromContext(ctx); scope != nil {
+		if err := s.AuthorizeScopeAt(ctx, by, reader, *scope); err != nil {
+			return CyclesResult{}, err
+		}
+		route, err := s.workflowScopeRouteAt(ctx, reader, *scope)
+		if err != nil {
+			return CyclesResult{}, err
+		}
+		req.contains, project, inventory = route.contains, route.partition, route.inventory
 	}
 	if !req.IncludeEphemeral {
 		return s.ontology.readCycles(ctx, reader, req, readable, s.identityVerifier)
@@ -35,7 +43,7 @@ func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, rea
 	if err != nil {
 		return CyclesResult{}, err
 	}
-	snapshot, err := provider.ReadCycleSnapshot(ctx, by, workflowMeta(by, "bead.cycles", req.Project, req.Agent))
+	snapshot, err := provider.ReadCycleSnapshot(ctx, by, workflowMeta(by, "bead.cycles", project, req.Agent))
 	if err != nil {
 		if errors.Is(err, driver.ErrUnsupported) {
 			return CyclesResult{}, ephemeralCycleCapabilityFailure()
@@ -51,6 +59,9 @@ func (s *Service) ReadCyclesFrom(ctx context.Context, by model.PrincipalRef, rea
 		return CyclesResult{}, mapped(err)
 	}
 	if snapshot.Head.StoreID != meta.StoreID || snapshot.Head.Incarnation != view.Incarnation || snapshot.Head.Head.String() != view.At.String() || snapshot.Head.Check(meta) != nil {
+		return CyclesResult{}, failure("write_conflict", "workflow cycle snapshot binding changed")
+	}
+	if inventory != nil && inventory[snapshot.Namespace.Key] != snapshot.Namespace.Expected {
 		return CyclesResult{}, failure("write_conflict", "workflow cycle snapshot binding changed")
 	}
 	for _, node := range snapshot.Nodes {

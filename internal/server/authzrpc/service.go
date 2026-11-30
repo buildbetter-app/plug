@@ -936,7 +936,7 @@ func claimNextCandidateConflict(err error) bool {
 }
 func (s *GuardedService) CommentWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CommentRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context) (port.WriteOutcome, error) {
+		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context, meta model.WriteMeta) (port.WriteOutcome, error) {
 			return s.delegate.CommentWithOutcome(ctx, by, req, meta)
 		})
 	}
@@ -944,7 +944,7 @@ func (s *GuardedService) CommentWithOutcome(ctx context.Context, by model.Princi
 }
 func (s *GuardedService) CloseWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CloseRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context) (port.WriteOutcome, error) {
+		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context, meta model.WriteMeta) (port.WriteOutcome, error) {
 			return s.delegate.CloseWithOutcome(ctx, by, req, meta)
 		})
 	}

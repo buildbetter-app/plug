@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -415,6 +416,9 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			}
 			demoteCheckpoint := checkpoint()
 			contains(first, true, parent.ID, neighbor.ID, edgeNote, moveTitle)
+			if marked && (demoted.Run.Project != "" || demoted.Item.Project != "" || bytes.Contains(first, []byte(`"project"`))) {
+				t.Fatalf("typed demotion exposed the provider partition: %s", first)
+			}
 			stable(demoteCheckpoint, first, success(demoteMethod, "6", demote))
 			generation++
 			unavailable[demoted.Item.ID] = true
@@ -820,10 +824,10 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 				}
 			}
 			refresh("a")
-			checkReplay := func(target model.Ref, key string, first client.Result) {
+			checkReplay := func(project string, target model.Ref, key string, first client.Result) {
 				t.Helper()
 				cp, head := snapshot()
-				again, err := call(current, target, key)
+				again, err := call(project, target, key)
 				var body struct{ Results json.RawMessage }
 				if err != nil || !again.Replayed || !bytes.Equal(again.JSON, first.JSON) ||
 					json.Unmarshal(again.JSON, &body) != nil || string(body.Results) != "[]" || bytes.Contains(again.JSON, []byte(target.ID)) {
@@ -831,7 +835,7 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 				}
 				unchanged(cp, head)
 			}
-			checkReplay(fresh, freshKey, reply)
+			checkReplay(current, fresh, freshKey, reply)
 			if method == "bead.close" {
 				t.Run("terminal_replay_after_membership_retirement", func(t *testing.T) {
 					currentScope := model.ScopeSelector{Type: "group", ID: "scope-now"}
@@ -840,13 +844,13 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{last}, []model.ScopeSelector{currentScope}, &formerScope)
 					refresh("b")
 					terminalKey := strings.Repeat("4", 32)
-					deny(current, last, terminalKey)
+					deny(former, last, terminalKey)
 					facts.Grants = []authz.Grant{grant(formerProject)}
 					if err := authority.Replace(facts); err != nil {
 						t.Fatal(err)
 					}
 					before, _ := snapshot()
-					closed, err := call(current, last, terminalKey)
+					closed, err := call(former, last, terminalKey)
 					if err != nil || closed.Replayed || len(closed.JSON) == 0 {
 						t.Fatalf("completing marked close: %+v %v", closed, err)
 					}
@@ -888,12 +892,12 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{retained, fresh, last}, []model.ScopeSelector{currentScope, currentScope, formerScope}, nil)
 					stale(last, terminalKey)
 					refresh("c")
-					checkReplay(last, terminalKey, closed)
-					deny(former, last, terminalKey)
+					checkReplay(former, last, terminalKey, closed)
+					deny(current, last, terminalKey)
 					deny(current, last, strings.Repeat("5", 32))
 					deny(current, fresh, freshKey) // earlier close has no completing membership proof
 					cp, head := snapshot()
-					changed, err := callWithText(current, last, terminalKey, "different reason")
+					changed, err := callWithText(former, last, terminalKey, "different reason")
 					var refusal *wire.Error
 					if !errors.As(err, &refusal) || refusal.Data.Code != "forbidden" || len(changed.JSON) != 0 || changed.Replayed {
 						t.Fatalf("changed terminal request: %+v %v", changed, err)
@@ -903,12 +907,12 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					if err := authority.Replace(facts); err != nil {
 						t.Fatal(err)
 					}
-					deny(current, last, terminalKey)
+					deny(former, last, terminalKey)
 					facts.Grants = []authz.Grant{grant(formerProject)}
 					if err := authority.Replace(facts); err != nil {
 						t.Fatal(err)
 					}
-					checkReplay(last, terminalKey, closed)
+					checkReplay(former, last, terminalKey, closed)
 				})
 			}
 		})
@@ -1182,8 +1186,8 @@ func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t 
 		for _, check := range policy.takeChecks() {
 			p := check.proposal
 			wantProject := project
-			if cmd.method == "bead.claimNext" && cmd.digit == "6" {
-				// A fresh typed terminal decision goes through the core Writer.
+			if cmd.method == "bead.claimNext" && (cmd.digit == "3" || cmd.digit == "6") {
+				// Expired and unknown keys reach the typed core terminal decision.
 				wantProject = ""
 			}
 			wantScope := model.ScopeSelector{Type: "group", ID: "scope-now"}
@@ -1269,4 +1273,145 @@ func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t 
 	}
 	policy.setGrants(false, false)
 	refuse(claim("2"), after, port.AuthorizeReplay)
+}
+
+type stockRelationPolicy struct {
+	stockWorkflowPolicy
+	deniedEndpoint string
+	advance        func()
+}
+
+func (p *stockRelationPolicy) Authorize(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, _ port.SnapshotReader) error {
+	if scope := model.ScopeFromContext(ctx); scope == nil || proposal.Meta.Scope == nil || *scope != *proposal.Meta.Scope ||
+		scope.ID != "scope-now" || len(proposal.Changes) != 2 {
+		return &model.Error{Data: model.ErrorData{Code: "internal_error", Hint: "missing relation authorization binding"}}
+	}
+	for _, change := range proposal.Changes {
+		if change.Resource.Ref.ID == p.deniedEndpoint {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		if change.Op.Link == nil || len(change.Before) == 0 || stage != port.AuthorizeReplay && len(change.After) == 0 {
+			return &model.Error{Data: model.ErrorData{Code: "internal_error", Hint: "missing relation endpoint images"}}
+		}
+	}
+	if stage == port.AuthorizeAfter && p.advance != nil {
+		p.advance()
+	}
+	return nil
+}
+
+func TestStockMarkedWorkflowRelationsRequireCurrentScopeAndEndpointAuthority(t *testing.T) {
+	ctx := t.Context()
+	owner := model.PrincipalRef{Kind: "user", ID: "user:relation-owner"}
+	const partition = "Current"
+	var issued workflow.InvokeResult
+	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		var err error
+		issued, err = openWorkflowProvider(t, store, lease).Invoke(ctx, owner, workflow.InvokeRequest{
+			Project: partition, Mode: "ephemeral", Template: "relation-authority",
+			Checklist: []workflow.ChecklistItem{
+				{Label: "source", Title: "Workflow source", Type: "issue"},
+				{Label: "target", Title: "Workflow target", Type: "issue"},
+			},
+		}, model.WriteMeta{Project: partition, IdempotencyKey: strings.Repeat("a", 32)})
+		if err != nil || len(issued.Items) != 2 {
+			t.Fatalf("seed workflow: %+v %v", issued, err)
+		}
+		return len(issued.Items), 0
+	})
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	allowScope := false
+	var generation uint64
+	policy := new(stockRelationPolicy)
+	keys := authnapikey.New(authnapikey.Config{})
+	token, err := keys.Issue(owner, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, AuthMode: "authenticated",
+		Auth: authn.Config{Provider: keys},
+		Ontology: &composition.OntologyConfig{
+			Source:        service.StaticOntologySource(model.RefByID("ontology/test", "0")),
+			AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil },
+			Authorizer:    policy, EventContext: policy,
+		},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
+		NodeReadAccess: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if ref.ID == scope.ID && !allowScope {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	transport := authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}
+	selected, err := client.NewScoped(transport, scope, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := func() driver.Checkpoint {
+		t.Helper()
+		cp, err := rt.Store.(driver.CheckpointStore).LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	for _, tc := range []struct{ name, target string }{
+		{"workflow-to-workflow", issued.Items[1].ID},
+		{"workflow-to-ordinary", "task-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"from": model.NodeRefByID(issued.Items[0].ID), "to": model.NodeRefByID(tc.target), "kind": "related"}
+			for _, method := range []string{"bead.link", "bead.unlink"} {
+				t.Run(method, func(t *testing.T) {
+					before := checkpoint()
+					key := fmt.Sprintf("%032x", before.Generation+100)
+					refuse := func(code string) {
+						t.Helper()
+						got, err := selected.Call(ctx, method, params, key)
+						var refusal *wire.Error
+						if !errors.As(err, &refusal) || refusal.Data.Code != code || got.Replayed || len(got.JSON) != 0 {
+							t.Fatalf("%s want %s: %+v %v", method, code, got, err)
+						}
+						after := checkpoint()
+						if after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+							t.Fatalf("refused %s changed provider checkpoint", method)
+						}
+					}
+					allowScope = false
+					generation++
+					refuse("not_found")
+					allowScope = true
+					generation++
+					for _, id := range []string{issued.Items[0].ID, tc.target} {
+						policy.deniedEndpoint = id
+						refuse("forbidden")
+					}
+					policy.deniedEndpoint = ""
+					policy.advance = func() { generation++ }
+					refuse("write_conflict")
+					policy.advance = nil
+					got, err := selected.Call(ctx, method, params, key)
+					if err != nil || got.Replayed || checkpoint().Generation != before.Generation+1 {
+						t.Fatalf("authorized %s failed: %+v %v", method, got, err)
+					}
+					before = checkpoint()
+					replay, err := selected.Call(ctx, method, params, key)
+					after := checkpoint()
+					if err != nil || !replay.Replayed || !bytes.Equal(replay.JSON, got.JSON) ||
+						after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+						t.Fatalf("authorized %s replay: %+v %v", method, replay, err)
+					}
+					allowScope = false
+					generation++
+					refuse("not_found")
+				})
+			}
+		})
+	}
 }

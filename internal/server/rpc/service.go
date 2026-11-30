@@ -45,7 +45,8 @@ type WorkflowService interface {
 	WorkflowInvoke(context.Context, model.PrincipalRef, workflowplugin.InvokeRequest, model.WriteMeta) (workflowplugin.InvokeResult, error)
 }
 
-// WorkflowScopeResolver authorizes the typed target and resolves the provider partition.
+// WorkflowScopeResolver resolves the private provider partition for a typed
+// selector. The bound operation owns mutation authorization and publication.
 type WorkflowScopeResolver interface {
 	ScopeWorkflowProject(context.Context, model.PrincipalRef, model.ScopeSelector) (string, error)
 }
@@ -655,29 +656,6 @@ func workflowProjectForScope(ctx context.Context, svc Service, principal model.P
 		project = scope.ID
 	}
 	return project, err
-}
-
-func redactScopedWorkflowResult(v any) (json.RawMessage, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	value, err := wire.DecodeJSON(raw)
-	if err != nil {
-		return nil, err
-	}
-	result := value.(map[string]any)
-	if run, ok := result["run"].(map[string]any); ok {
-		delete(run, "project")
-	}
-	if items, ok := result["items"].([]any); ok {
-		for _, item := range items {
-			if obj, ok := item.(map[string]any); ok {
-				delete(obj, "project")
-			}
-		}
-	}
-	return json.Marshal(result)
 }
 
 func gateJSON(v port.GateResult) map[string]any {

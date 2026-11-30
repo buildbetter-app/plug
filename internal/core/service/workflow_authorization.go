@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
@@ -24,18 +25,11 @@ func WithNativeWorkflowAuthorizer(authorizer port.Authorizer, installed func() b
 	}
 }
 
-func (s *Service) nativeWorkflowPolicy(ctx context.Context) bool {
+func (s *Service) nativeWorkflowPolicy(ctx context.Context) (bool, error) {
 	if s.SourceRuntimeInstalled() || s.nativeWriteAuthorizer == nil && (s.nativeWritePolicyInstalled == nil || !s.nativeWritePolicyInstalled()) {
-		return false
+		return false, nil
 	}
-	if MarkedNodeRequest(ctx) {
-		return true
-	}
-	if s.nodeReadAccess == nil {
-		return false
-	}
-	marked, err := s.nodeIdentityEnabled(ctx)
-	return marked || err != nil
+	return s.nodeIdentityEnabled(ctx)
 }
 
 func (s *Service) authorizeNativeWorkflow(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta, stage port.AuthorizationStage, changes ...port.Change) (context.Context, error) {
@@ -71,6 +65,7 @@ type workflowScopeRoute struct {
 	partition string
 	inventory map[string]uint64
 	legacy    bool
+	contains  func(context.Context, string) (bool, error)
 }
 
 // WorkflowPartitionAt resolves private routing from a pinned snapshot. Its
@@ -107,7 +102,11 @@ func (s *Service) workflowScopeRouteAt(ctx context.Context, r driver.Reader, sco
 	}
 	original, ok := policy.SourceScope(partition)
 	decl, declared := policy.Ontology.Effective(partition).ScopeType(scope.Type)
-	return workflowScopeRoute{partition, policy.Inventory(), ok && declared && original.ID == scope.ID && original.Type == decl.NodeType}, nil
+	return workflowScopeRoute{
+		partition: partition, inventory: policy.Inventory(),
+		legacy:   ok && declared && original.ID == scope.ID && original.Type == decl.NodeType,
+		contains: func(ctx context.Context, id string) (bool, error) { return policy.Contains(ctx, scope, id) },
+	}, nil
 }
 
 // A provider-only write can advance its checkpoint beyond the installed
@@ -126,11 +125,14 @@ func (s *Service) rebuildWorkflowScopeRoute(ctx context.Context, r driver.Reader
 	if view.At == nil || !view.Branch.IsZero() || meta.Incarnation != view.Incarnation || meta.Head != *view.At {
 		return workflowScopeRoute{}, failure("write_conflict", "workflow scope snapshot changed")
 	}
-	joint, err := store.ReadCheckpointInventory(ctx, view)
-	if err != nil {
-		return workflowScopeRoute{}, mapped(err)
+	joint, ok := r.(driver.CheckpointInventory)
+	if !ok {
+		joint, err = store.ReadCheckpointInventory(ctx, view)
+		if err != nil {
+			return workflowScopeRoute{}, mapped(err)
+		}
+		defer joint.Close()
 	}
-	defer joint.Close()
 	epoch, err := s.identityVerifier.Epoch(ctx, joint)
 	if err != nil {
 		return workflowScopeRoute{}, mapped(err)
@@ -169,7 +171,19 @@ func (s *Service) rebuildWorkflowScopeRoute(ctx context.Context, r driver.Reader
 	if err != nil {
 		return workflowScopeRoute{}, mapped(err)
 	}
-	bindings, err := scopemigration.ReadPinnedOverlayCatalog(ctx, s.store, joint, snapshot, provider)
+	members := make(map[string]bool)
+	bindings, err := scopemigration.ReadPinnedOverlayImages(ctx, s.store, joint, snapshot, provider, func(image scopeclosure.Image) {
+		effective := snapshot.Effective(image.Binding.Overlay)
+		for _, member := range image.Rows {
+			if member.Ancestor != scope.ID {
+				continue
+			}
+			relation, ok := effective.ScopeRelation(member.Relation)
+			if ok && relation.EdgeKind == member.Kind && slices.Contains(relation.TargetScopeTypes, scope.Type) {
+				members[member.Member] = true
+			}
+		}
+	})
 	if err != nil {
 		if errors.Is(err, scopeclosure.ErrBudget) {
 			return workflowScopeRoute{}, failure("scope_too_large", "scope exceeds the closure bound")
@@ -186,20 +200,32 @@ func (s *Service) rebuildWorkflowScopeRoute(ctx context.Context, r driver.Reader
 	if partition == "" {
 		partition = scope.ID
 	}
-	keys, err := joint.CheckpointKeys()
+	inventory, err := workflowCheckpointInventory(joint)
 	if err != nil {
 		return workflowScopeRoute{}, mapped(err)
 	}
+	decl, declared := snapshot.Effective(partition).ScopeType(scope.Type)
+	return workflowScopeRoute{
+		partition: partition, inventory: inventory,
+		legacy:   declared && decl.NodeType == node.Type && bindings.OriginalTargets[scope.ID] == partition,
+		contains: func(ctx context.Context, id string) (bool, error) { return members[id], ctx.Err() },
+	}, nil
+}
+
+func workflowCheckpointInventory(reader driver.CheckpointInventory) (map[string]uint64, error) {
+	keys, err := reader.CheckpointKeys()
+	if err != nil {
+		return nil, err
+	}
 	inventory := make(map[string]uint64, len(keys))
 	for _, key := range keys {
-		checkpoint, err := joint.SourcePlaneCheckpoint(key)
+		checkpoint, err := reader.SourcePlaneCheckpoint(key)
 		if err != nil {
-			return workflowScopeRoute{}, mapped(err)
+			return nil, err
 		}
 		inventory[key] = checkpoint.Generation
 	}
-	decl, declared := snapshot.Effective(partition).ScopeType(scope.Type)
-	return workflowScopeRoute{partition, inventory, declared && decl.NodeType == node.Type && bindings.OriginalTargets[scope.ID] == partition}, nil
+	return inventory, nil
 }
 
 // bindWorkflowScope rechecks the routing identity on one current authority
@@ -228,6 +254,17 @@ func (s *Service) bindWorkflowScopeAt(ctx context.Context, by model.PrincipalRef
 	if project != "" && route.partition != project {
 		return ctx, failure("write_conflict", "scope workflow changed")
 	}
+	bound, err := s.bindWorkflowRouteFence(ctx, r, route, generation)
+	if err != nil {
+		return bound, err
+	}
+	if route.legacy {
+		bound = workflowplugin.WithLegacyInvokeReplay(bound)
+	}
+	return bound, nil
+}
+
+func (s *Service) bindWorkflowRouteFence(ctx context.Context, r driver.Reader, route workflowScopeRoute, generation uint64) (context.Context, error) {
 	meta, err := s.store.Meta(ctx)
 	if err != nil {
 		return ctx, mapped(err)
@@ -236,7 +273,13 @@ func (s *Service) bindWorkflowScopeAt(ctx context.Context, by model.PrincipalRef
 	if snapshot.At == nil || meta.Head != *snapshot.At || meta.Incarnation != snapshot.Incarnation {
 		return ctx, failure("write_conflict", "scope authority snapshot changed")
 	}
-	validate := func(ctx context.Context) error {
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: *snapshot.At}
+	bound, err := driver.BindWorkflowScopeFence(ctx, head, route.inventory, s.workflowScopeGenerationCheck(generation))
+	return bound, mapped(err)
+}
+
+func (s *Service) workflowScopeGenerationCheck(generation uint64) func(context.Context) error {
+	return func(ctx context.Context) error {
 		latest, err := s.readbackPolicyGeneration(ctx)
 		if err != nil {
 			return err
@@ -246,22 +289,27 @@ func (s *Service) bindWorkflowScopeAt(ctx context.Context, by model.PrincipalRef
 		}
 		return nil
 	}
-	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: *snapshot.At}
-	bound, err := driver.BindWorkflowScopeFence(ctx, head, route.inventory, validate)
-	if err != nil {
-		return bound, mapped(err)
+}
+
+// TerminalWorkflowClosePartition routes only a retained terminal receipt
+// certified by the marked authorization adapter's provider inventory.
+func (s *Service) TerminalWorkflowClosePartition(ctx context.Context, by model.PrincipalRef, target model.Ref, meta model.WriteMeta, expected driver.CheckpointExpectation) (string, error) {
+	provider := s.workflowProvider()
+	if provider == nil {
+		return "", failure(model.CodeUnsupported, "workflow close receipt provider is unavailable")
 	}
-	if route.legacy {
-		bound = workflowplugin.WithLegacyInvokeReplay(bound)
-	}
-	return bound, nil
+	return provider.TerminalClosePartition(ctx, by, target, meta, expected)
 }
 
 // Keep the provider's existing request, receipt identity and response on both
 // paths. The marked path checks the actual detached item change first.
 func (s *Service) nativeWorkflowItemWrite(ctx context.Context, by model.PrincipalRef, target model.Ref, method string, meta model.WriteMeta, op model.Op, apply func(context.Context, *workflowplugin.Provider) (port.WriteOutcome, error)) (port.WriteOutcome, error) {
 	provider := s.workflowProvider()
-	if !s.nativeWorkflowPolicy(ctx) {
+	enforce, err := s.nativeWorkflowPolicy(ctx)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	if !enforce {
 		return apply(ctx, provider)
 	}
 	if meta.Method == "" {

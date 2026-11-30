@@ -119,7 +119,14 @@ type workflowScopeFenceKey struct{}
 type workflowScopeFence struct {
 	head      CoreSnapshotExpectation
 	inventory map[string]uint64
-	validate  func(context.Context) error
+}
+
+type workflowScopeAuthorityKey struct{}
+
+// WithWorkflowScopeAuthority fences off-ledger authority independently of
+// a Writer attempt's tracked graph and checkpoint reads.
+func WithWorkflowScopeAuthority(ctx context.Context, validate func(context.Context) error) context.Context {
+	return context.WithValue(ctx, workflowScopeAuthorityKey{}, validate)
 }
 
 // BindWorkflowScopeFence carries the host's scope observation into either
@@ -132,7 +139,21 @@ func BindWorkflowScopeFence(ctx context.Context, head CoreSnapshotExpectation, i
 	if prior, ok := ctx.Value(workflowScopeFenceKey{}).(workflowScopeFence); ok && !maps.Equal(prior.inventory, inventory) {
 		return ctx, ErrCheckpointConflict
 	}
-	return context.WithValue(ctx, workflowScopeFenceKey{}, workflowScopeFence{head, maps.Clone(inventory), validate}), nil
+	ctx = context.WithValue(ctx, workflowScopeFenceKey{}, workflowScopeFence{head, maps.Clone(inventory)})
+	return WithWorkflowScopeAuthority(ctx, validate), nil
+}
+
+// WorkflowScopeInventory checks the expected head and supplies a detached
+// inventory for a head-guarded checkpoint CAS that does not use a WriteTx.
+func WorkflowScopeInventory(ctx context.Context, head CoreSnapshotExpectation) (map[string]uint64, error) {
+	fence, ok := ctx.Value(workflowScopeFenceKey{}).(workflowScopeFence)
+	if !ok {
+		return nil, nil
+	}
+	if head != fence.head {
+		return nil, ErrCheckpointConflict
+	}
+	return maps.Clone(fence.inventory), nil
 }
 
 // CheckWorkflowScopeFence is called while the transaction holds the graph head.
@@ -157,11 +178,11 @@ func CheckWorkflowScopeFence(ctx context.Context, tx WriteTx, head model.Revisio
 // ValidateWorkflowScopeAuthority rechecks host generation immediately before
 // the publication call, with graph head and inventory already fenced.
 func ValidateWorkflowScopeAuthority(ctx context.Context) error {
-	fence, ok := ctx.Value(workflowScopeFenceKey{}).(workflowScopeFence)
-	if !ok {
+	validate, _ := ctx.Value(workflowScopeAuthorityKey{}).(func(context.Context) error)
+	if validate == nil {
 		return nil
 	}
-	return fence.validate(ctx)
+	return validate(ctx)
 }
 
 type workflowReceiptCheckKey struct{}

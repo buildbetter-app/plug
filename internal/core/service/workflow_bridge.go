@@ -383,7 +383,16 @@ func (s *Service) workflowWriteGuard(ctx context.Context, proposal port.Proposed
 			return driver.CheckpointExpectation{}, err
 		}
 		resolver := &workflowCoreResolver{service: s, principal: proposal.Principal, graph: graph, reader: reader, readyRules: rules}
-		facts, expectation, err := s.workflowProvider().OrdinaryParentSnapshot(ctx, proposal.Principal, sortedIDs(graph), proposal.Meta, resolver)
+		providerMeta := proposal.Meta
+		if scope := proposal.Meta.Scope; scope != nil {
+			// The Writer uses only Scope, but the provider's owner comparisons
+			// still require its private partition at this same base revision.
+			providerMeta.Project, err = s.WorkflowPartitionAt(ctx, reader, *scope)
+			if err != nil {
+				return driver.CheckpointExpectation{}, err
+			}
+		}
+		facts, expectation, err := s.workflowProvider().OrdinaryParentSnapshot(ctx, proposal.Principal, sortedIDs(graph), providerMeta, resolver)
 		if err != nil {
 			return driver.CheckpointExpectation{}, err
 		}

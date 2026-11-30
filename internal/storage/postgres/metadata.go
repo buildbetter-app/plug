@@ -124,6 +124,21 @@ func (s *Store) saveCheckpoint(ctx context.Context, lease driver.ActiveLease, ke
 	if err = lockCheckpoint(ctx, tx, key); err != nil {
 		return zero, err
 	}
+	if head != nil {
+		inventory, err := driver.WorkflowScopeInventory(ctx, *head)
+		if err != nil {
+			return zero, err
+		}
+		if inventory != nil {
+			// Take a write-capable inventory gate before checking generations.
+			if _, err := tx.ExecContext(ctx, `LOCK TABLE plug_postgres.checkpoints IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+				return zero, err
+			}
+			if err := sourceindex.Postgres.FencePropertyInventory(ctx, tx, inventory); err != nil {
+				return zero, err
+			}
+		}
+	}
 	if guard != nil {
 		// A guard locks record rows. Take the checkpoints table gate first, in
 		// the canonical order documented in checkpoint_guard.go, so a graph
@@ -158,6 +173,9 @@ func (s *Store) saveCheckpoint(ctx context.Context, lease driver.ActiveLease, ke
 		return zero, err
 	}
 	if _, err = s.checkLease(ctx, tx, lease, true); err != nil {
+		return zero, err
+	}
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
 		return zero, err
 	}
 	if err = tx.Commit(); err != nil {

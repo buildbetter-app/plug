@@ -15,7 +15,7 @@ import (
 
 type CyclesRequest struct {
 	Project          string
-	membership       ReadyRequest
+	contains         func(context.Context, string) (bool, error)
 	Agent            string
 	IncludeTracks    bool
 	IncludeEphemeral bool
@@ -113,7 +113,7 @@ func ephemeralCycleCapabilityFailure() error {
 }
 
 func cycleLimit(req CyclesRequest) (int, error) {
-	if req.membership.scope == nil && strings.TrimSpace(req.Project) == "" {
+	if req.contains == nil && strings.TrimSpace(req.Project) == "" {
 		return 0, failure("project_required", "supply a project")
 	}
 	limit := req.Limit
@@ -262,10 +262,10 @@ func readCycleGraph(ctx context.Context, rows map[string]cycleRow, req CyclesReq
 			if visible[id] {
 				item.Path = append(item.Path, CycleMember{Ref: &ref})
 				if !anchored {
-					if req.membership.scope == nil {
+					if req.contains == nil {
 						anchored = rows[id].project == req.Project
 					} else {
-						anchored, err = req.membership.containsScopeMember(ctx, id)
+						anchored, err = req.contains(ctx, id)
 						if err != nil {
 							return CyclesResult{}, err
 						}

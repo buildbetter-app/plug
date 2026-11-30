@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"maps"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
@@ -82,6 +85,207 @@ func (s *Service) linkWorkflowChecked(ctx context.Context, by model.PrincipalRef
 		return port.WriteOutcome{}, err
 	}
 	return port.WriteOutcome{Commit: commit}, nil
+}
+
+// A typed provider relation is a checkpoint-only write. Capture authorization
+// and membership from one graph/provider observation, prepare both endpoint
+// images, and publish only while the original head and inventory still match.
+func (s *Service) scopedWorkflowRelation(ctx context.Context, by model.PrincipalRef, req LinkRequest, request workflowplugin.LinkRequest, meta model.WriteMeta, kind model.OpKind) (port.WriteOutcome, error) {
+	if err := s.admit(ctx, by); err != nil {
+		return port.WriteOutcome{}, err
+	}
+	scope, err := model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	if scope == nil {
+		return port.WriteOutcome{}, failure(model.CodeScopeSelectorRequired, "workflow relations require a typed scope")
+	}
+	store, ok := s.store.(driver.CheckpointInventoryStore)
+	saver, guarded := s.store.(driver.HeadGuardedCheckpointStore)
+	if !ok || !guarded || !s.workflow.CanPrepareOrdinaryOperations() {
+		return port.WriteOutcome{}, failure(model.CodeUnsupported, "workflow relation writes require a guarded checkpoint")
+	}
+	meta.Method, meta.Scope = "bead."+string(kind), scope
+	ctx = model.WithScope(ctx, *scope)
+	generation, err := s.readbackPolicyGeneration(ctx)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	current, err := s.store.Meta(ctx)
+	if err != nil {
+		return port.WriteOutcome{}, mapped(err)
+	}
+	r, err := store.ReadCheckpointInventory(ctx, driver.View{Incarnation: current.Incarnation})
+	if err != nil {
+		return port.WriteOutcome{}, mapped(err)
+	}
+	defer r.Close()
+	if err := s.AuthorizeScopeAt(ctx, by, r, *scope); err != nil {
+		return port.WriteOutcome{}, err
+	}
+	route, err := s.workflowScopeRouteAt(ctx, r, *scope)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	if route.partition != meta.Project {
+		return port.WriteOutcome{}, failure("forbidden", "workflow scope changed")
+	}
+	ctx, err = s.bindWorkflowRouteFence(ctx, r, route, generation)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	link := &model.LinkOp{From: req.From, To: req.To, LinkKind: req.Kind, Properties: req.Properties.Clone(), Metadata: req.Metadata}
+	changes := make([]port.Change, 0, 2)
+	for _, ref := range []model.Ref{req.From, req.To} {
+		member, err := route.contains(ctx, ref.ID)
+		if err != nil {
+			return port.WriteOutcome{}, scopedPolicyError(err)
+		}
+		if !member {
+			return port.WriteOutcome{}, failure("forbidden", "workflow relation endpoint is outside the scope")
+		}
+		if s.nodeWriteAccess != nil {
+			if err := s.nodeWriteAccess(ctx, by, r, ref, meta.Method); err != nil {
+				return port.WriteOutcome{}, err
+			}
+		}
+		change := port.Change{Resource: model.ResourceRef{Kind: "bead", Ref: ref}, Op: model.Op{Kind: kind, Link: link}}
+		if workflowRef(ref) {
+			change.Resource.Kind = "workflow_item"
+		} else {
+			rows, err := r.Get(ctx, []model.Ref{ref})
+			if err != nil {
+				return port.WriteOutcome{}, mapped(err)
+			}
+			if len(rows) != 1 || rows[0].Kind != "bead" || !sameResolvedRef(rows[0].Ref, ref) {
+				return port.WriteOutcome{}, failure("not_found", "workflow relation endpoint was not found")
+			}
+			change.Before, change.After = rows[0].Body, rows[0].Body
+		}
+		changes = append(changes, change)
+	}
+	authorize := func(stage port.AuthorizationStage) error {
+		if s.nativeWriteAuthorizer != nil {
+			proposal := port.ProposedChange{RequestID: meta.IdempotencyKey, Principal: by, Meta: meta, BaseRevision: *r.Snapshot().At, Changes: changes}
+			return s.nativeWriteAuthorizer.Authorize(ctx, stage, proposal, r)
+		}
+		if s.authorizationInstalled != nil && s.authorizationInstalled() || s.nativeWritePolicyInstalled != nil && s.nativeWritePolicyInstalled() {
+			return failure("authz_unavailable", "current workflow relation authorization is unavailable")
+		}
+		return nil
+	}
+	var outcome port.WriteOutcome
+	prepared, err := s.workflow.PrepareOperations(ctx, func(staged *workflowplugin.Provider) error {
+		before, err := staged.StagedCycleGraph(ctx, by, meta)
+		if err != nil {
+			return err
+		}
+		if _, err := driver.WorkflowScopeInventory(ctx, before.Head); err != nil || route.inventory[before.Namespace.Key] != before.Namespace.Expected {
+			return driver.ErrCheckpointConflict
+		}
+		opCtx := port.WithWorkflowReplayObserver(workflowplugin.WithoutReceiptCleanup(ctx), func() { outcome.Replayed = true })
+		if err := workflowRelationImages(opCtx, staged, by, meta, changes, false); err != nil {
+			return err
+		}
+		if kind == model.OpLink {
+			outcome.Commit, err = staged.Link(opCtx, by, request, meta)
+		} else {
+			outcome.Commit, err = staged.Unlink(opCtx, by, request, meta)
+		}
+		if err != nil {
+			return err
+		}
+		if outcome.Replayed {
+			return authorize(port.AuthorizeReplay)
+		}
+		if err := workflowRelationImages(opCtx, staged, by, meta, changes, true); err != nil {
+			return err
+		}
+		if err := authorize(port.AuthorizeBefore); err != nil {
+			return err
+		}
+		if kind == model.OpLink {
+			graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
+			if err != nil {
+				return err
+			}
+			if err := validateWorkflowCycleLink(ctx, staged, by, meta, graph, *link); err != nil {
+				return err
+			}
+		}
+		return authorize(port.AuthorizeAfter)
+	})
+	if err == nil && !prepared.Empty() {
+		head, ok := prepared.CoreSnapshot()
+		if !ok {
+			return port.WriteOutcome{}, failure(model.CodeUnsupported, "workflow relation checkpoint lacks a graph snapshot")
+		}
+		var mutation driver.CheckpointMutation
+		mutation, err = prepared.Checkpoint(ctx)
+		if err == nil {
+			_, err = saver.SaveCheckpointAtHead(ctx, s.lease, mutation.Key, mutation.Expected, mutation.Payload, head)
+		}
+	}
+	if err != nil {
+		if errors.Is(err, driver.ErrCheckpointConflict) {
+			err = failure("write_conflict", "workflow relation authorization snapshot changed")
+		}
+		return port.WriteOutcome{}, mapped(err)
+	}
+	if outcome.Replayed {
+		view := r.Snapshot()
+		current, err := s.store.Meta(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, mapped(err)
+		}
+		if view.At == nil || current.Incarnation != view.Incarnation || current.Head != *view.At {
+			return port.WriteOutcome{}, failure("write_conflict", "workflow relation authorization snapshot changed")
+		}
+		latest, err := store.ReadCheckpointInventory(ctx, view)
+		if err != nil {
+			return port.WriteOutcome{}, mapped(err)
+		}
+		inventory, err := workflowCheckpointInventory(latest)
+		if err = errors.Join(err, latest.Close()); err != nil {
+			return port.WriteOutcome{}, mapped(err)
+		}
+		expected := maps.Clone(route.inventory)
+		maps.DeleteFunc(expected, func(_ string, generation uint64) bool { return generation == 0 })
+		if !maps.Equal(expected, inventory) {
+			return port.WriteOutcome{}, failure("write_conflict", "workflow relation authorization snapshot changed")
+		}
+		if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+			return port.WriteOutcome{}, err
+		}
+		if err := s.admit(ctx, by); err != nil {
+			return port.WriteOutcome{}, err
+		}
+	}
+	return outcome, nil
+}
+
+func workflowRelationImages(ctx context.Context, staged *workflowplugin.Provider, by model.PrincipalRef, meta model.WriteMeta, changes []port.Change, after bool) error {
+	for i := range changes {
+		change := &changes[i]
+		if change.Resource.Kind != "workflow_item" {
+			continue
+		}
+		item, err := staged.Get(ctx, by, change.Resource.Ref, meta)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(item)
+		if err != nil {
+			return err
+		}
+		if after {
+			change.After = raw
+		} else {
+			change.Before = raw
+		}
+	}
+	return nil
 }
 
 func cycleLinkChanges(cs model.ChangeSet) bool {

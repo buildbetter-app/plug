@@ -159,20 +159,64 @@ func (s *GuardedService) workflowWrite(ctx context.Context, by model.PrincipalRe
 // workflowItemWrite checks the requested item before letting the provider look
 // up a receipt or validate the mutation. Its detached publication checks the
 // same permit again on the snapshot guarded by the checkpoint CAS.
-func (s *GuardedService) workflowItemWrite(ctx context.Context, by model.PrincipalRef, item model.Ref, meta model.WriteMeta, write func(context.Context) (port.WriteOutcome, error)) (port.WriteOutcome, error) {
+func (s *GuardedService) workflowItemWrite(ctx context.Context, by model.PrincipalRef, item model.Ref, meta model.WriteMeta, write func(context.Context, model.WriteMeta) (port.WriteOutcome, error)) (port.WriteOutcome, error) {
 	if !s.markedNativeWorkflow {
-		return s.workflowWrite(ctx, by, meta.Project, write)
+		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
+			return write(ctx, meta)
+		})
 	}
 	_, snapshot, closeReader, err := s.current(ctx, nil)
 	if err != nil {
 		return port.WriteOutcome{}, err
+	}
+	if meta.Scope != nil {
+		meta.Project, err = s.markedWorkflowItemPartition(ctx, snapshot, by, item, meta)
+		if err != nil {
+			closeReader()
+			return port.WriteOutcome{}, err
+		}
 	}
 	ctx, err = s.checker.checkMarkedWorkflowItem(ctx, snapshot, by, item, meta, "", nil)
 	closeReader()
 	if err != nil {
 		return port.WriteOutcome{}, err
 	}
-	return write(ctx)
+	return write(ctx, meta)
+}
+
+func (s *GuardedService) markedWorkflowItemPartition(ctx context.Context, snapshot Snapshot, by model.PrincipalRef, item model.Ref, meta model.WriteMeta) (string, error) {
+	caller, err := s.checker.callerFor(ctx, by)
+	if err != nil {
+		return "", authzError(err)
+	}
+	authority, err := s.checker.load(ctx, snapshot, caller)
+	if err != nil || authority.scopes == nil {
+		return "", hierarchyUnavailable()
+	}
+	partition, found, err := authority.scopes.policy.ProviderPartition(ctx, item.ID)
+	if found && err == nil {
+		return partition, nil
+	}
+	if errors.Is(err, scopemigration.ErrNodeAbsent) && meta.Method == "bead.close" {
+		resolver, ok := s.delegate.(interface {
+			TerminalWorkflowClosePartition(context.Context, model.PrincipalRef, model.Ref, model.WriteMeta, driver.CheckpointExpectation) (string, error)
+		})
+		if !ok {
+			return "", hierarchyUnavailable()
+		}
+		key := driver.SourcePlaneWorkflowNamespaceV1
+		expected := driver.CheckpointExpectation{Key: key, StoreID: driver.StoreID(s.checker.chain.Namespace.StoreID), Incarnation: s.checker.chain.Namespace.Incarnation, Expected: authority.scopes.policy.Inventory()[key]}
+		partition, err = resolver.TerminalWorkflowClosePartition(ctx, by, item, meta, expected)
+		if err != nil {
+			return "", hierarchyUnavailable()
+		}
+		if partition != "" {
+			return partition, nil
+		}
+	} else if err != nil && !errors.Is(err, scopemigration.ErrNodeAbsent) {
+		return "", hierarchyUnavailable()
+	}
+	return "", forbidden("workflow item is not authorized")
 }
 
 // Only the embedded native adapter uses the existing project permit for

@@ -54,6 +54,9 @@ func (c *Catalog) installScopeContract(components schemaObject) {
 	delete(result["oneOf"].([]any)[1].(schemaObject), "required")
 	item := schemas["ScopedWorkflowItem"].(schemaObject)
 	item["oneOf"].([]any)[0].(schemaObject)["required"] = []any{"plugin"}
+	schemas["ScopedWorkflowDemoteResult"] = requiredObject(schemaObject{
+		"run": component("ScopedWorkflowRun"), "item": component("ScopedWorkflowItem"),
+	})
 	meta := copySchema(schemas["ScopedMeta"])
 	properties(meta)["scope"] = component("ScopeSelector")
 	schemas["ScopedMeta"] = meta
@@ -99,10 +102,16 @@ func applyScopeContract(d MethodDesc) MethodDesc {
 		d.Errors = append(d.Errors, scopeRequiredRef)
 	}
 	switch d.Name {
+	case "bead.link", "bead.unlink":
+		// Only provider-owned relations require a scope. Ordinary point
+		// relations can still be addressed and authorized by immutable ID.
+		d.Errors = append(d.Errors, scopeRequiredRef)
 	case "bead.create":
 		d.Params = append(d.Params, Param{Name: "membership", Schema: schemaBytes(component("CreateMembership"))})
 	case "x.workflow.invoke":
 		d.Result = schemaBytes(component("ScopedWorkflowInvokeResult"))
+	case "x.workflow.run.demote":
+		d.Result = schemaBytes(component("ScopedWorkflowDemoteResult"))
 	case "server.hello":
 		result := copySchema(d.Result)
 		delete(properties(result), "defaultProject")

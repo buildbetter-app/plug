@@ -863,7 +863,10 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	if providerReplay != nil {
 		return nil, providerReplay
 	}
-	stockPolicy := s.nativeWorkflowPolicy(ctx)
+	stockPolicy, err := s.nativeWorkflowPolicy(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if stockPolicy {
 		// The live walk can still end in a refusal. It only observes the
 		// provider, including when an ordinary candidate wins the queue.
@@ -1006,7 +1009,11 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 		if !includeEphemeral {
 			return s.commitCoreClaimNextEmpty(ctx, by, meta, probe)
 		}
-		if s.nativeWorkflowPolicy(ctx) {
+		enforce, err := s.nativeWorkflowPolicy(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		if enforce {
 			// The final provider lookup can publish its own terminal receipt.
 			// Its project permit must still hold after the live queue walk.
 			ctx, err = s.authorizeNativeWorkflow(ctx, by, meta, port.AuthorizeBefore)
@@ -1108,11 +1115,17 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 		method = "bead.claim"
 	}
 	if method == "bead.claimNext" && meta.Scope != nil {
-		var err error
-		ctx, err = s.bindWorkflowScope(ctx, by, *meta.Scope, meta.Project)
+		// The ordinary Writer tracks the target, scope membership, ontology,
+		// and checkpoint reads on its own attempt snapshot. Use that fence
+		// instead of imposing a second head from the earlier queue walk.
+		generation, err := s.readbackPolicyGeneration(ctx)
 		if err != nil {
 			return port.WriteOutcome{}, err
 		}
+		if err := s.CheckScopeAccess(ctx, by, *meta.Scope); err != nil {
+			return port.WriteOutcome{}, err
+		}
+		ctx = driver.WithWorkflowScopeAuthority(ctx, s.workflowScopeGenerationCheck(generation))
 		meta.Project = ""
 	}
 	return s.apply(ctx, by, method, cs, meta, outcomeRequired)
@@ -1377,6 +1390,11 @@ func (s *Service) LinkWithOutcome(ctx context.Context, by model.PrincipalRef, re
 		if err := validateWorkflowWrite(req.To, req.Expect, meta); err != nil && workflowRef(req.To) {
 			return port.WriteOutcome{}, err
 		}
+		if marked, err := s.nodeIdentityEnabled(ctx); err != nil {
+			return port.WriteOutcome{}, err
+		} else if marked {
+			return s.scopedWorkflowRelation(ctx, by, req, workflowReq, meta, model.OpLink)
+		}
 		if s.workflow.CanPrepareOrdinaryOperations() {
 			return s.linkWorkflowChecked(ctx, by, req, workflowReq, meta)
 		}
@@ -1427,6 +1445,11 @@ func (s *Service) UnlinkWithOutcome(ctx context.Context, by model.PrincipalRef, 
 		}
 		if err := validateWorkflowWrite(req.To, req.Expect, meta); err != nil && workflowRef(req.To) {
 			return port.WriteOutcome{}, err
+		}
+		if marked, err := s.nodeIdentityEnabled(ctx); err != nil {
+			return port.WriteOutcome{}, err
+		} else if marked {
+			return s.scopedWorkflowRelation(ctx, by, req, workflowReq, meta, model.OpUnlink)
 		}
 		if err := s.validateWorkflowEndpoints(ctx, by, meta.Project, req.From, req.To); err != nil {
 			return port.WriteOutcome{}, err

@@ -12,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -271,6 +272,30 @@ func (s *Service) WorkflowDemote(ctx context.Context, by model.PrincipalRef, req
 		if !member {
 			return workflowplugin.DemoteRequest{}, failure("forbidden", "demotion source is outside the project")
 		}
+		if meta.Scope != nil {
+			// Check the actual ordinary delete before disclosing hydration or
+			// lifecycle diagnostics. The Writer checks the complete move again.
+			enforce, err := s.nativeWorkflowPolicy(ctx)
+			if err != nil {
+				return workflowplugin.DemoteRequest{}, err
+			}
+			if enforce {
+				writerMeta := meta
+				writerMeta.Project = ""
+				_, err = s.authorizeNativeWorkflow(ctx, by, writerMeta, port.AuthorizeBefore, port.Change{
+					Resource: model.ResourceRef{Kind: "bead", Ref: row.record.Ref},
+					Op:       model.Op{Kind: model.OpDelete, Delete: &model.DeleteOp{Target: req.Source}},
+					Before:   row.record.Body,
+				})
+				if err != nil {
+					var refusal *model.Error
+					if errors.As(err, &refusal) && refusal.Data.Code == "forbidden" {
+						err = failure("forbidden", "workflow project is not authorized")
+					}
+					return workflowplugin.DemoteRequest{}, err
+				}
+			}
+		}
 		if row.doc.Lease != nil {
 			return workflowplugin.DemoteRequest{}, failure("busy", "release the ordinary claim before demotion")
 		}
@@ -281,7 +306,10 @@ func (s *Service) WorkflowDemote(ctx context.Context, by model.PrincipalRef, req
 			return workflowplugin.DemoteRequest{}, failure("unsupported", "workflow items do not support attachment migration")
 		}
 		image := workflowplugin.DemoteRequest{Source: req.Source, Template: req.Template, Label: req.Label, Project: meta.Project, Type: row.doc.Type, Fields: cloneMap(row.doc.Fields), Parent: row.doc.Parent, Labels: append([]string(nil), row.doc.Labels...), Metadata: map[string]any{}}
-		image.Title, _ = row.doc.Fields["title"].(string)
+		image.Title = row.doc.Name
+		if image.Title == "" {
+			image.Title, _ = row.doc.Fields["title"].(string)
+		}
 		if image.Label == "" {
 			image.Label = req.Source.ID
 		}

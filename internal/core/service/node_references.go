@@ -431,15 +431,20 @@ func (s *Service) requirePointWriteSelector(ctx context.Context, meta model.Writ
 	return nil
 }
 
-// ScopeWorkflowProject authorizes the target and returns its internal
-// workflow partition. The partition is never accepted from the public request.
+// ScopeWorkflowProject routes an admitted selector to its private provider
+// partition. Reads check scope access here. Native writes authorize the
+// actual proposed changes independently before publishing.
 func (s *Service) ScopeWorkflowProject(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) (string, error) {
 	current, err := s.reader(ctx, by, nil)
 	if err != nil {
 		return "", err
 	}
 	defer current.Close()
-	if !s.nativeWorkflowPolicy(ctx) || driver.PublicationMethod(ctx) == "bead.get" {
+	enforce, err := s.nativeWorkflowPolicy(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !enforce || driver.PublicationMethod(ctx) == "" || driver.PublicationMethod(ctx) == "bead.get" {
 		if err := s.AuthorizeScopeAt(ctx, by, current, scope); err != nil {
 			return "", err
 		}
