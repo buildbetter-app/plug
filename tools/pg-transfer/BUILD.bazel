@@ -1,0 +1,22 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_test")
+
+PG_TRANSFER_SRCS = ["main.go"]
+
+PG_TRANSFER_DEPS = [
+    "//internal/storage/pgtransfer",
+    "@com_github_jackc_pgx_v5//pgconn:pgconn",
+]
+
+go_binary(
+    name = "pg-transfer",
+    srcs = PG_TRANSFER_SRCS,
+    importpath = "github.com/buildbetter-app/plugs/tools/pg-transfer",
+    visibility = ["//visibility:public"],
+    deps = PG_TRANSFER_DEPS,
+)
+
+go_test(
+    name = "pg-transfer_test",
+    srcs = PG_TRANSFER_SRCS + ["main_test.go"],
+    deps = PG_TRANSFER_DEPS,
+)
