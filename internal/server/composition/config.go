@@ -839,10 +839,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		pipeline.WithRollbackWindow(config.RollbackWindow),
 		pipeline.WithReverseConverter(r.reverseConverter),
 	}
-	identityOptions, bindIdentity, err := service.BindNodeIdentity(r.ctx, r.Store, meta.Incarnation, config.PrefixResolver)
+	identity, err := service.BindNodeIdentity(r.ctx, r.Store, meta.Incarnation)
 	if err != nil {
 		return fmt.Errorf("composition: bind node identity: %w", err)
 	}
+	identityOptions, bindIdentity := identity.Options(config.PrefixResolver)
 	writerOptions = append(writerOptions, identityOptions...)
 	scopeAdmission := func(ctx context.Context) (*workflowplugin.ScopeSourceAdmission, error) {
 		if r.Service == nil {

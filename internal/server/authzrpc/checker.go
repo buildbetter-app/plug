@@ -28,7 +28,7 @@ type Checker struct {
 	store         driver.Store
 	lease         driver.ActiveLease
 	hierarchy     bool
-	unmarkedLease bool
+	boundIdentity service.NodeIdentityBinding
 	now           func() time.Time
 	lifecycle     bool
 	ontology      *service.Ontology
@@ -73,7 +73,7 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 		snapshot: snapshot, facts: facts, expected: expected,
 		authorizationRevision: state.Revision, authorizationBound: true,
 	}
-	if c.unmarkedLease {
+	if c.boundIdentity.Unmarked() {
 		select {
 		case <-c.lease.Lost():
 			return nil, fmt.Errorf("authorization lease was lost")

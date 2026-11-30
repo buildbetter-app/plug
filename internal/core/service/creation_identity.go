@@ -25,29 +25,44 @@ func NodeIdentityOptions(store driver.Store, hook pipeline.PrefixResolver) []pip
 	return nodeIdentityOptions(store, scopemigration.NewIdentityVerifier(store), hook)
 }
 
+// NodeIdentityBinding shares the authenticated catalog observation between
+// the checker, Writer and service that use the same exclusive lease.
+type NodeIdentityBinding struct {
+	store    driver.Store
+	verifier *scopemigration.IdentityVerifier
+	unmarked bool
+}
+
 // BindNodeIdentity authenticates the catalog at the head owned by a newly
-// acquired stock lease. Only the offline migration can publish the marker.
+// acquired lease. Only the offline migration can publish the marker.
 // A replacement runtime must bind again, even if it reuses the open store.
-func BindNodeIdentity(ctx context.Context, store driver.Store, incarnation string, hook pipeline.PrefixResolver) ([]pipeline.Option, Option, error) {
+func BindNodeIdentity(ctx context.Context, store driver.Store, incarnation string) (NodeIdentityBinding, error) {
 	reader, err := store.Read(ctx, driver.View{Incarnation: incarnation})
 	if err != nil {
-		return nil, nil, err
+		return NodeIdentityBinding{}, err
 	}
 	defer reader.Close()
 	verifier := scopemigration.NewIdentityVerifier(store)
 	epoch, err := verifier.Epoch(ctx, reader)
 	if err != nil {
-		return nil, nil, err
+		return NodeIdentityBinding{}, err
 	}
-	unmarked := epoch == nil
-	options := nodeIdentityOptions(store, verifier, hook)
-	if unmarked {
+	return NodeIdentityBinding{store: store, verifier: verifier, unmarked: epoch == nil}, nil
+}
+
+// Unmarked reports whether the lease was bound to a verified absent marker.
+func (b NodeIdentityBinding) Unmarked() bool { return b.unmarked }
+
+// Options wires the Writer and service to the verifier used at startup.
+func (b NodeIdentityBinding) Options(hook pipeline.PrefixResolver) ([]pipeline.Option, Option) {
+	options := nodeIdentityOptions(b.store, b.verifier, hook)
+	if b.unmarked {
 		options = append(options, pipeline.WithUnmarkedCreationReplay())
 	}
 	return options, func(s *Service) {
-		s.identityVerifier = verifier
-		s.unmarkedNodeLease = unmarked
-	}, nil
+		s.identityVerifier = b.verifier
+		s.unmarkedNodeLease = b.unmarked
+	}
 }
 
 func nodeIdentityOptions(store driver.Store, verifier *scopemigration.IdentityVerifier, hook pipeline.PrefixResolver) []pipeline.Option {

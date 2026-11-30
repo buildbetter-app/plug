@@ -7,7 +7,6 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -73,20 +72,12 @@ func newCheckerWithClock(ctx context.Context, store driver.Store, lease driver.A
 		}
 		chain.Rules = append(chain.Rules, &lifecycleRuleSet{namespace: ns, ref: config.LifecyclePolicy.Ref})
 	}
-	// Only the offline publisher can install the marker, after this lease is
-	// released. Bind absence here so unmarked requests retain their original
-	// snapshot dependencies. Epoch distinguishes absence from a removed marker.
-	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
-	if err != nil {
-		return nil, err
-	}
-	epoch, err := scopemigration.IdentityEpoch(ctx, store, reader)
-	reader.Close()
+	identity, err := service.BindNodeIdentity(ctx, store, meta.Incarnation)
 	if err != nil {
 		return nil, fmt.Errorf("authzrpc: bind migration epoch: %w", err)
 	}
 	checker := &Checker{chain: chain, source: config.Facts, caller: caller, store: store, lease: lease, hierarchy: config.Hierarchy, now: now, ontology: ontology}
-	checker.unmarkedLease = epoch == nil
+	checker.boundIdentity = identity
 	checker.lifecycle = config.LifecyclePolicy != nil
 	if mutable, ok := config.Facts.(*MutableFacts); ok {
 		if err := mutable.bind(ctx, store, lease, ns); err != nil {
