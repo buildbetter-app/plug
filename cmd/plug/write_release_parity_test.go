@@ -129,16 +129,26 @@ func writeParityRecord(t *testing.T, op model.OpResult, title string) {
 // TestExecutableUnmarkedWriteReleaseParity uses the staged e8bb81232 control
 // via PLUG_CONTROL_BINARY and the source-built candidate via PLUG_BINARY.
 func TestExecutableUnmarkedWriteReleaseParity(t *testing.T) {
-	source := os.Getenv("PLUG_CONTROL_BINARY")
+	checkWriteReleaseParity(t, "PLUG_CONTROL_BINARY", deployedPlugSHA256)
+}
+
+func TestExecutableUnmarkedWriteSlice4Parity(t *testing.T) {
+	const slice4SHA256 = "1470beda1d237257180f905d7074ac1b4b11940f54e9404d3a8f4684ba1ade3c"
+	checkWriteReleaseParity(t, "PLUG_SLICE4_CONTROL_BINARY", slice4SHA256)
+}
+
+func checkWriteReleaseParity(t *testing.T, variable, digest string) {
+	t.Helper()
+	source := os.Getenv(variable)
 	if source == "" {
-		t.Skip("set PLUG_CONTROL_BINARY to the staged e8bb81232 scratch control")
+		t.Skipf("set %s to the staged stock executable", variable)
 	}
 	control := filepath.Join(t.TempDir(), "plug")
-	if err := stageParityControl(source, control, deployedPlugSHA256); err != nil {
+	if err := stageParityControl(source, control, digest); err != nil {
 		t.Fatal(err)
 	}
 	candidate := plugBinary(t)
-	t.Logf("deployed stock SHA-256=%s candidate stock SHA-256=%x", deployedPlugSHA256, sha256.Sum256(readParityFile(t, candidate)))
+	t.Logf("deployed stock SHA-256=%s candidate stock SHA-256=%x", digest, sha256.Sum256(readParityFile(t, candidate)))
 
 	seedDir := t.TempDir()
 	seedDB := filepath.Join(seedDir, "ledger.db")
