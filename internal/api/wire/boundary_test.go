@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,6 +60,38 @@ func TestStringSchemaPatternsFailClosed(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestNodeCatalogErrorNumbersAreUnique(t *testing.T) {
+	c, err := NodeCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := map[int]string{}
+	for _, d := range c.ErrorCatalog() {
+		if owner, exists := owners[d.JSONRPC]; exists {
+			t.Fatalf("JSON-RPC error %d appears for both %s and %s", d.JSONRPC, owner, d.Code)
+		}
+		owners[d.JSONRPC] = d.Code
+	}
+	for number, want := range map[int]string{-32058: "slug_retired", -32061: "archive_too_large"} {
+		if got := owners[number]; got != want {
+			t.Errorf("JSON-RPC error %d = %q, want %q", number, got, want)
+		}
+	}
+}
+
+func TestNodeCatalogRejectsOverlayErrorCollision(t *testing.T) {
+	// The base catalog is valid by itself. Adding slug_retired to this
+	// allocation must prevent the combined catalog from being published.
+	data := bytes.ReplaceAll(catalogJSON, []byte("-32061"), []byte("-32058"))
+	if _, err := ParseCatalog(data); err != nil {
+		t.Fatal(err)
+	}
+	c, err := newNodeCatalog(data)
+	if c != nil || err == nil || !strings.Contains(err.Error(), "archive_too_large") || !strings.Contains(err.Error(), "slug_retired") {
+		t.Fatalf("overlapping base and overlay error allocations returned catalog=%t, err=%v", c != nil, err)
 	}
 }
 

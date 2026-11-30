@@ -13671,7 +13671,7 @@
         }
       },
       "ArchiveTooLarge": {
-        "code": -32058,
+        "code": -32061,
         "message": "archive is too large",
         "data": {
           "type": "object",
@@ -14441,7 +14441,7 @@
     },
     {
       "code": "archive_too_large",
-      "jsonRpc": -32058,
+      "jsonRpc": -32061,
       "retryable": false,
       "audience": "operator",
       "warningCapable": false
@@ -14512,7 +14512,7 @@
     "methodCount": 87,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
     "nameSha256": "50abe444c30fbc487fbcb43271eceebfc686c4c2b8b563d45d0b7e859f52d6e6",
-    "descriptorSha256": "d1d264729fdb412dfb901f68bb337b84ae751e8e025c8f6526d41b8e177cd44c",
+    "descriptorSha256": "3fe6e0ed833e9fe1905764ea32b0618260f14898fef2bf6ae31a62f3e736485e",
     "requiredDescriptorFields": [
       "name",
       "effect",

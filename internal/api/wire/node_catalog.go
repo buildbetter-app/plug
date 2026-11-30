@@ -2,6 +2,7 @@ package wire
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"sync"
 
@@ -13,7 +14,7 @@ import (
 // bindings and result schemas continues to describe immutable references.
 func NodeCatalog() (*Catalog, error) { return cachedNodeCatalog() }
 
-var cachedNodeCatalog = sync.OnceValues(newNodeCatalog)
+var cachedNodeCatalog = sync.OnceValues(func() (*Catalog, error) { return newNodeCatalog(catalogJSON) })
 
 type schemaObject = map[string]any
 
@@ -49,8 +50,8 @@ func requiredObject(props schemaObject, required ...string) schemaObject {
 	return schemaObject{"type": "object", "properties": props, "required": names, "additionalProperties": false}
 }
 
-func newNodeCatalog() (*Catalog, error) {
-	c, err := DefaultCatalog()
+func newNodeCatalog(data []byte) (*Catalog, error) {
+	c, err := ParseCatalog(data)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +184,13 @@ func newNodeCatalog() (*Catalog, error) {
 	}
 	c.methods[capabilities.Name] = capabilities
 	c.methods[resolve.Name] = resolve
+	owners := make(map[int]string, len(c.errors))
+	for _, desc := range c.ErrorCatalog() {
+		if previous, exists := owners[desc.JSONRPC]; exists {
+			return nil, fmt.Errorf("JSON-RPC error %d allocated to both %q and %q", desc.JSONRPC, previous, desc.Code)
+		}
+		owners[desc.JSONRPC] = desc.Code
+	}
 	c.components = schemaBytes(components)
 	if err := c.checkReferences(components); err != nil {
 		return nil, err

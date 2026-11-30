@@ -6569,7 +6569,7 @@
         }
       },
       "ArchiveTooLarge": {
-        "code": -32058,
+        "code": -32061,
         "message": "archive is too large",
         "data": {
           "type": "object",
@@ -7555,7 +7555,7 @@
     },
     {
       "code": "archive_too_large",
-      "jsonRpc": -32058,
+      "jsonRpc": -32061,
       "retryable": false,
       "audience": "operator",
       "warningCapable": false
