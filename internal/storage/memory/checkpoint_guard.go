@@ -93,6 +93,33 @@ func (t *transaction) StageCheckpoint(ctx context.Context, key string, expected 
 	return nil
 }
 
+func (t *transaction) StageNativeRestoreCheckpoint(ctx context.Context, key string, generation uint64, payload []byte) error {
+	s := t.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if generation == 0 || driver.ValidateCheckpointKey(key) != nil || t.nativeRestore == nil || t.restore == nil {
+		return driver.ErrCheckpointConflict
+	}
+	if prior, ok := t.checkpointWrites[key]; ok && (prior.Generation != generation || !bytes.Equal(prior.Payload, payload)) {
+		return driver.ErrCheckpointConflict
+	}
+	if t.checkpointWrites == nil {
+		t.checkpointWrites = make(map[string]driver.Checkpoint)
+	}
+	if t.checkpointGuards == nil {
+		t.checkpointGuards = make(map[string]uint64)
+	}
+	if prior, ok := t.checkpointGuards[key]; ok && prior != 0 {
+		return driver.ErrCheckpointConflict
+	}
+	t.checkpointGuards[key] = 0
+	t.checkpointWrites[key] = driver.Checkpoint{Generation: generation, Payload: bytes.Clone(payload)}
+	return nil
+}
+
 // The caller owns the store mutex through final publication. Staged byte
 // arrays are already detached; clone again so a completed transaction never
 // retains writable aliases into committed checkpoint state.
@@ -109,6 +136,7 @@ func (t *transaction) prepareCheckpointPublication() map[string]driver.Checkpoin
 }
 
 var _ driver.CheckpointWriteTx = (*transaction)(nil)
+var _ driver.NativeRestoreCheckpointTx = (*transaction)(nil)
 
 func (t *transaction) ExpectCheckpointInventory(ctx context.Context, generations map[string]uint64) error {
 	t.store.mu.Lock()

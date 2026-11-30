@@ -13,7 +13,7 @@ func (d Dialect) PrepareImport(ctx context.Context, q SQL, current, next driver.
 	if len(overlay.Declarations) == 0 {
 		return Plan{}, nil // legacy untyped import remains unbuilt
 	}
-	p, err := d.Prepare(ctx, q, current, next, true, records, identities, overlay, writable, bumped)
+	p, err := d.Prepare(ctx, q, current, next, true, records, identities, overlay, writable, bumped, nil)
 	if err != nil {
 		return Plan{}, err
 	}

@@ -418,7 +418,7 @@ const nativeCollectionBufferedBlobBytes = 32 << 20
 // history commit. Memory and PostgreSQL retain their existing representations
 // and refuse large config blobs before opening the spool or allocating bytes.
 func stageCollectionConfig(ctx context.Context, archive *dumpformat.Archive, tx driver.WriteTx, config dumpformat.File) error {
-	stage, streamed := tx.(driver.NativeRestoreBlobTx)
+	stage, streamed := tx.(driver.OfflineHistoryBlobTx)
 	if !streamed && config.Size > nativeCollectionBufferedBlobBytes {
 		limit := dumpformat.NewNativeDeltaBudget(nativeCollectionBufferedBlobBytes)
 		return limit.ChargeBytes("receiving_collection_config_blob", uint64(config.Size))
@@ -432,7 +432,7 @@ func stageCollectionConfig(ctx context.Context, archive *dumpformat.Archive, tx 
 		if err := archive.ChargeNativeDeltaBytes("receiving_collection_config_stream", 1<<20); err != nil {
 			return err
 		}
-		return stage.StageNativeRestoreBlobs(ctx, func(visit func(driver.Hash, int64, io.Reader) error) error {
+		return stage.StageOfflineHistoryBlobs(ctx, func(visit func(driver.Hash, int64, io.Reader) error) error {
 			reader, actual, ok := archive.OpenCollectionConfig()
 			if !ok || actual != file {
 				return fmt.Errorf("receiving configuration spool unavailable")

@@ -367,7 +367,7 @@ func Validate(reader io.Reader) (Manifest, error) {
 
 func allowedNativeMember(name string) bool {
 	switch name {
-	case "manifest.json", "config/sources.json", "records/native.ndjson", "versions.ndjson", "changesets.ndjson", NativeAllocatorMember, NativeIdentityMember:
+	case "manifest.json", "config/sources.json", "records/native.ndjson", "versions.ndjson", "changesets.ndjson", NativeAllocatorMember, NativeIdentityMember, NativeWorkflowCheckpointMember:
 		return true
 	}
 	suffix, blob := strings.CutPrefix(name, "blobs/")
@@ -449,6 +449,14 @@ func validateNativeArchive(manifest Manifest, members map[string][]byte, paths [
 		}
 		if file, ok := manifest.Files[NativeAllocatorMember]; !ok || file.Size != int64(len(allocator)) || file.SHA256 != digest(allocator) {
 			return fmt.Errorf("native allocator snapshot checksum/size mismatch")
+		}
+	}
+	if checkpoint, ok := members[NativeWorkflowCheckpointMember]; ok {
+		if _, err := DecodeNativeWorkflowCheckpoint(checkpoint); err != nil {
+			return err
+		}
+		if file, ok := manifest.Files[NativeWorkflowCheckpointMember]; !ok || file.Size != int64(len(checkpoint)) || file.SHA256 != digest(checkpoint) {
+			return fmt.Errorf("native workflow checkpoint checksum/size mismatch")
 		}
 	}
 	for path := range members {

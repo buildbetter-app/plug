@@ -787,8 +787,20 @@ type Reader interface {
 // implementing this transport seam checks the encoded row size before
 // retrieving its body. The callback must not reenter the reader.
 type NativeHeadRecordReader interface {
-	VisitNativeHeadRecords(context.Context, int, func(Record) error) error
+	NativeHeadRecordScanner
 	GetNativeHeadRecords(context.Context, []Ref) ([]Record, error)
+}
+
+type NativeHeadRecordScanner interface {
+	VisitNativeHeadRecords(context.Context, int, func(Record) error) error
+}
+
+// NativeVersionScanner visits the pinned version range in ascending order,
+// or only its last version (including a tombstone). The byte limit applies to
+// one encoded version. Oversized rows produce a storage_row_bytes error before
+// their bodies are copied. The callback must not call back into the reader.
+type NativeVersionScanner interface {
+	VisitNativeVersions(context.Context, Ref, bool, int, func(Version) error) error
 }
 
 func GetNativeHeadRecords(ctx context.Context, reader Reader, refs []Ref) ([]Record, error) {
@@ -910,6 +922,14 @@ type NativeReverseReceiptReader interface {
 	ReadNativeReverseReceipt(context.Context, string, string, string, string, func(Ref) bool) (*IdempotencyRecord, error)
 }
 
+// NativeImportReceiptReader reads only the original offline.restore.import
+// changeset time for a native backup. A scoped receipt is retained as source
+// provenance after the replay window. A missing receipt at this snapshot
+// yields a zero time; a present receipt with inconsistent metadata fails.
+type NativeImportReceiptReader interface {
+	NativeImportReceiptTime(ctx context.Context, principal, agent, key, requestHash string) (time.Time, error)
+}
+
 type nativeReverseReadKey struct{}
 
 // WithNativeReverseRead selects the bounded receipt and retained capture
@@ -973,6 +993,12 @@ type BlobStreamReader interface {
 // must be replayable if the transaction retries publication.
 type NativeRestoreBlobTx interface {
 	StageNativeRestoreBlobs(context.Context, NativeRestoreBlobSource) error
+}
+
+// OfflineHistoryBlobTx publishes a streamed evidence member under the
+// offline history verifier's auxiliary proof in the history transaction.
+type OfflineHistoryBlobTx interface {
+	StageOfflineHistoryBlobs(context.Context, NativeRestoreBlobSource) error
 }
 
 type NativeRestoreBlobSource func(func(Hash, int64, io.Reader) error) error

@@ -35,6 +35,12 @@ func TestSourceCoverageNativeOntologyFirst(t *testing.T) {
 	sourceactivation.NativeOntologyFirst(t, s, getLease(t, ctx, s, driver.LeaseTTL))
 }
 
+func TestNativeEvidenceBlobs(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t, ctx, filepath.Join(t.TempDir(), "native-evidence.db"))
+	sourceactivation.NativeEvidenceBlobs(t, s, getLease(t, ctx, s, driver.LeaseTTL))
+}
+
 func TestSourceCoverageIndependentStartupUpgrade(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t, ctx, filepath.Join(t.TempDir(), "independent.db"))

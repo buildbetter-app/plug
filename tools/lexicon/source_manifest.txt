@@ -46,8 +46,8 @@ engdocs/design/plug/current-and-desired-state.md
 engdocs/design/plug/decisions-needed.md
 engdocs/design/plug/design.md
 engdocs/design/plug/https-transport-modes.md
-engdocs/design/plug/projects-as-nodes.md
 engdocs/design/plug/p6-proxy-cleanup-census.md
+engdocs/design/plug/projects-as-nodes.md
 engdocs/design/plug/review-2026-10-27.md
 engdocs/design/plug/spec/behaviors.md
 engdocs/design/plug/spec/behaviors/content.md
@@ -189,6 +189,8 @@ internal/core/dumpformat/migration.go
 internal/core/dumpformat/migration_hashes.go
 internal/core/dumpformat/migration_sources.go
 internal/core/dumpformat/migration_test.go
+internal/core/dumpformat/native_checkpoint.go
+internal/core/dumpformat/native_checkpoint_test.go
 internal/core/dumpformat/native_collection.go
 internal/core/dumpformat/native_collection_test.go
 internal/core/dumpformat/native_commit_initial_test.go
@@ -458,6 +460,9 @@ internal/core/restore/BUILD.bazel
 internal/core/restore/allocation_history.go
 internal/core/restore/allocation_history_test.go
 internal/core/restore/archive.go
+internal/core/restore/archive_spool_other.go
+internal/core/restore/archive_spool_test.go
+internal/core/restore/archive_spool_windows.go
 internal/core/restore/b17_connected_query_test.go
 internal/core/restore/b17_data_test.go
 internal/core/restore/external_target_test.go
@@ -2407,8 +2412,8 @@ internal/server/rpc/node_references.go
 internal/server/rpc/node_references_test.go
 internal/server/rpc/openrpc.json
 internal/server/rpc/openrpc_test.go
-internal/server/rpc/restore_logging_test.go
 internal/server/rpc/registry.go
+internal/server/rpc/restore_logging_test.go
 internal/server/rpc/rpc_test.go
 internal/server/rpc/server.go
 internal/server/rpc/service.go
@@ -2769,9 +2774,9 @@ internal/storage/sqlite/README.md
 internal/storage/sqlite/allocator.go
 internal/storage/sqlite/allocator_cache_test.go
 internal/storage/sqlite/allocator_snapshot.go
+internal/storage/sqlite/b05_persisted_clock_test.go
 internal/storage/sqlite/blob_stream.go
 internal/storage/sqlite/blob_stream_test.go
-internal/storage/sqlite/b05_persisted_clock_test.go
 internal/storage/sqlite/boundaries_test.go
 internal/storage/sqlite/checkpoint_guard.go
 internal/storage/sqlite/checkpoint_mutation.go
@@ -2811,9 +2816,9 @@ internal/storage/sqlite/publication_lease_race_test.go
 internal/storage/sqlite/publication_lease_test.go
 internal/storage/sqlite/query_cursor_test.go
 internal/storage/sqlite/reader.go
-internal/storage/sqlite/reverse_receipt.go
 internal/storage/sqlite/receipt_identity_test.go
 internal/storage/sqlite/recordref_test.go
+internal/storage/sqlite/reverse_receipt.go
 internal/storage/sqlite/schema.go
 internal/storage/sqlite/selection.go
 internal/storage/sqlite/selection_test.go

@@ -68,7 +68,11 @@ func (t *transaction) putTypedSource(ctx context.Context, record driver.Record, 
 	if err := t.check(ctx); err != nil {
 		return err
 	}
-	declaration, err := sourceindex.Declare(record, parent, links, graph)
+	declare := sourceindex.Declare
+	if t.nativeRecordSpool != nil {
+		declare = sourceindex.DeclareRestoreTopology
+	}
+	declaration, err := declare(record, parent, links, graph)
 	if err != nil {
 		return err
 	}
@@ -119,7 +123,9 @@ func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record,
 			}
 		}
 	}
-	record = copyRecord(record)
+	if err := t.nativeRecordSpool.Stage(id, &record); err != nil {
+		return err
+	}
 	record.Ref.Branch = model.Natural64(0)
 	record.Revision = state.Revision
 	if t.sourceIdentities == nil {
@@ -147,7 +153,7 @@ func (t *transaction) prepareSourcePublication(ctx context.Context, c *sql.Conn,
 		}
 	}
 	_, bumped := t.bumps[keyID(driver.GraphBlockingSentinelLock)]
-	return sourceindex.SQLite.Prepare(ctx, c, current, next, empty, t.records, t.sourceIdentities, &t.sourceOverlay, func() error { return t.writable(driver.GraphBlockingSentinelLock) }, bumped)
+	return sourceindex.SQLite.Prepare(ctx, c, current, next, empty, t.records, t.sourceIdentities, &t.sourceOverlay, func() error { return t.writable(driver.GraphBlockingSentinelLock) }, bumped, t.nativeRecordSpool)
 }
 
 func (t *transaction) prepareImportedSources(ctx context.Context, c *sql.Conn, meta driver.Meta) (sourceindex.Plan, error) {
@@ -213,6 +219,9 @@ func (t *transaction) StageEdgePropertySource(ctx context.Context, source driver
 	defer t.mu.Unlock()
 	if err := t.check(ctx); err != nil {
 		return err
+	}
+	if t.nativeRecordSpool != nil {
+		return driver.ErrUnsupported
 	}
 	return t.propertyStage.StageSource(source)
 }

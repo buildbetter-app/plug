@@ -67,6 +67,21 @@ func (p Plan) marker(ctx context.Context, q SQL, name string, coverage Coverage)
 
 func (p Plan) Publish(ctx context.Context, q SQL) error {
 	keys := sortedRecordKeys(p.Records)
+	if p.recordSpool != nil {
+		for _, id := range keys {
+			if _, typed := p.Declarations[id]; !typed {
+				continue
+			}
+			if err := p.publishRows(ctx, q, []string{id}, false); err != nil {
+				return err
+			}
+		}
+		keys = nil
+	}
+	return p.publishRows(ctx, q, keys, !p.backfill)
+}
+
+func (p Plan) publishRows(ctx context.Context, q SQL, keys []string, markers bool) error {
 	d := p.Dialect
 	branch, at := d.revision(0), d.revision(p.At)
 	if p.ParentActive {
@@ -75,7 +90,10 @@ func (p Plan) Publish(ctx context.Context, q SQL) error {
 		}
 		current, history := make([][]any, 0), make([][]any, 0)
 		for _, id := range keys {
-			r := p.Records[id]
+			r, err := p.recordSpool.Record(id, p.Records[id])
+			if err != nil {
+				return err
+			}
 			declaration, typed := p.Declarations[id]
 			if r == nil || !typed {
 				continue
@@ -103,7 +121,7 @@ func (p Plan) Publish(ctx context.Context, q SQL) error {
 		if err := d.insertRows(ctx, q, "hierarchy_source_history", []string{"incarnation", "branch", "child_key", "parent_key", "start_revision", "end_revision", "ref", "kind", "revision", "body"}, history); err != nil {
 			return err
 		}
-		if !p.backfill {
+		if markers {
 			if err := p.marker(ctx, q, "hierarchy_index_coverage", p.Parent); err != nil {
 				return err
 			}
@@ -115,7 +133,10 @@ func (p Plan) Publish(ctx context.Context, q SQL) error {
 		}
 		current, history, facts, historyFacts := make([][]any, 0), make([][]any, 0), make([][]any, 0), make([][]any, 0)
 		for _, id := range keys {
-			r := p.Records[id]
+			r, err := p.recordSpool.Record(id, p.Records[id])
+			if err != nil {
+				return err
+			}
 			declaration, typed := p.Declarations[id]
 			if r == nil || !typed || !declaration.Graph {
 				continue
@@ -153,7 +174,7 @@ func (p Plan) Publish(ctx context.Context, q SQL) error {
 		if err := d.insertRows(ctx, q, "graph_link_history", []string{"incarnation", "branch", "source_key", "start_revision", "link_kind", "target_key"}, historyFacts); err != nil {
 			return err
 		}
-		if !p.backfill {
+		if markers {
 			if err := p.marker(ctx, q, "graph_link_index_coverage", p.Links); err != nil {
 				return err
 			}

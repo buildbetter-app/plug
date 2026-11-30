@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"time"
 
@@ -24,26 +25,28 @@ type transaction struct {
 	// writer's SQL transaction begins. Staging reuses that observation while
 	// local context, lease-loss and transaction-closed checks remain live;
 	// publication performs a fresh row-locking fence.
-	leasePrepared     bool
-	locked, hasHead   bool
-	restore           *driver.Meta
-	nativeRestore     *driver.NativeRestoreProfile
-	nativeAllocators  bool
-	importRestore     *driver.RestoreImportProfile
-	sourcePlaneImport *driver.SourcePlaneImportPublication
-	offlineHistory    *driver.PreparedOfflineHistory
-	stream            *historyStreamStage
-	acquired          driver.LockSet
-	records           map[string]*driver.Record
-	identities        map[string]driver.Record
-	derived           map[string]driver.LockState
-	blobs             map[driver.Hash][]byte
-	allocators        map[string]driver.OfflineAllocator
-	parentCounters    map[string]driver.ParentCounter
-	bumps             map[string]driver.LockKey
-	allocated         map[string]bool
-	done              chan struct{}
-	commitEntered     *bool
+	leasePrepared      bool
+	locked, hasHead    bool
+	restore            *driver.Meta
+	nativeRecordSpool  *driver.NativeRestoreRecordSpool
+	nativeRestore      *driver.NativeRestoreProfile
+	nativeAllocators   bool
+	importRestore      *driver.RestoreImportProfile
+	sourcePlaneImport  *driver.SourcePlaneImportPublication
+	offlineHistory     *driver.PreparedOfflineHistory
+	stream             *historyStreamStage
+	acquired           driver.LockSet
+	records            map[string]*driver.Record
+	identities         map[string]driver.Record
+	derived            map[string]driver.LockState
+	blobs              map[driver.Hash][]byte
+	nativeRestoreBlobs driver.NativeRestoreBlobSource
+	allocators         map[string]driver.OfflineAllocator
+	parentCounters     map[string]driver.ParentCounter
+	bumps              map[string]driver.LockKey
+	allocated          map[string]bool
+	done               chan struct{}
+	commitEntered      *bool
 
 	// checkpointFenced marks the first checkpoint lock acquisition of a
 	// publication attempt. After it, any publication error closes the SQL
@@ -60,6 +63,21 @@ type transaction struct {
 	sourceCoverageIncarnation string
 	sourceCoverageValid       bool
 }
+
+func (t *transaction) UseNativeRestoreRecordSpool(ctx context.Context, file *os.File) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if file == nil || t.nativeRestore == nil || !t.nativeAllocators || t.nativeRecordSpool != nil || len(t.records) != 0 {
+		return fmt.Errorf("postgres: native restore record spool is not admissible")
+	}
+	t.nativeRecordSpool = driver.NewNativeRestoreRecordSpool(file)
+	return nil
+}
+
+var _ driver.NativeRestoreRecordTx = (*transaction)(nil)
 
 func (s *Store) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
 	if err := s.check(ctx); err != nil {
@@ -420,7 +438,9 @@ func (t *transaction) putSourceRecord(ctx context.Context, record driver.Record,
 	if record.Ref.IsID() {
 		record.Ref.Branch = model.Natural64(0)
 	}
-	record.Body = bytes.Clone(record.Body)
+	if err := t.nativeRecordSpool.Stage(key, &record); err != nil {
+		return err
+	}
 	t.sourceOverlay.Replace(key, declaration)
 	t.records[key] = &record
 	t.identities[key] = driver.Record{Ref: record.Ref, Kind: record.Kind}

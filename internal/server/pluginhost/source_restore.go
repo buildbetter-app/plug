@@ -133,10 +133,10 @@ func sourceHash(data []byte) string {
 }
 
 func validateSourceProvider(p driver.SourcePlaneProviderV1) error {
-	if p.Alias != "workflow" || p.Instance != "default" || p.Namespace != sourceNamespace || p.Schema != "workflow/source-state/1" || p.Codec != "workflow/json/1" || p.OriginAdapter != "beads-workflow-origins/1" || p.RuntimeContract != driver.SourcePlaneRuntimeContractV1 || p.ExpectedGeneration != 0 || !sourceDigest(p.LogicalImageSHA256) {
+	if err := driver.ValidateSourceWorkflowProvider(p); err != nil {
 		return driver.ErrUnsupported
 	}
-	return p.Lifetime.Validate()
+	return nil
 }
 
 func validateSourceOrigin(origin driver.SourcePlaneOriginBindingV1) error {

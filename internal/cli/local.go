@@ -65,14 +65,15 @@ type LocalConfig struct {
 }
 
 type Local struct {
-	Client     *client.Client
-	server     *rpc.Server
-	cancel     context.CancelFunc
-	done       chan struct{}
-	lease      driver.ActiveLease
-	closeStore func() error
-	once       sync.Once
-	err        error
+	Client         *client.Client
+	server         *rpc.Server
+	cancel         context.CancelFunc
+	done           chan struct{}
+	lease          driver.ActiveLease
+	closeStore     func() error
+	archiveManager *restore.Manager
+	once           sync.Once
+	err            error
 }
 
 // OpenLocal composes one memory/SQLite-compatible store with the shared core,
@@ -154,7 +155,8 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	if err := rpc.BindService(registry, svc); err != nil {
 		return fail(err)
 	}
-	if err := rpc.BindAdmin(registry, restore.NewManager(store, lease, cfg.PresenceVerifier)); err != nil {
+	l.archiveManager = restore.NewManager(store, lease, cfg.PresenceVerifier)
+	if err := rpc.BindAdmin(registry, l.archiveManager); err != nil {
 		return fail(err)
 	}
 	server, err := rpc.New(registry, rpc.Config{
@@ -216,6 +218,9 @@ func (l *Local) renew(ctx context.Context) {
 func (l *Local) Close() error {
 	l.once.Do(func() {
 		l.cancel()
+		if l.archiveManager != nil {
+			l.archiveManager.Close()
+		}
 		<-l.done
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

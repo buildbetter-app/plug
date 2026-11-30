@@ -21,10 +21,10 @@ func TestBoundedCatalogParity(t *testing.T) {
 	if _, ok := c.Descriptor("bead.comments"); ok {
 		t.Fatal("comment listing must use the selected bead.get projection")
 	}
-	if got := len(c.ErrorCatalog()); got != 63 {
+	if got := len(c.ErrorCatalog()); got != 64 {
 		t.Fatalf("error inventory = %d", got)
 	}
-	if digest(catalogJSON) != "377cbbb98ae717781f7b64441e3a05006bdaa640185b9ae360baf535e58d23b0" {
+	if digest(catalogJSON) != "58de0ffd6486fbe9c94f367721a029ee23c3f33d58a3357b3ddf70246df5807c" {
 		t.Fatal("bounded source snapshot changed; reconcile approved contract")
 	}
 	// These changes affect one of two independent descriptor representations.

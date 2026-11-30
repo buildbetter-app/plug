@@ -195,6 +195,9 @@ type SourcePlaneCommitBindingV1 struct {
 	Incarnation     string                        `json:"incarnation"`
 	Revision        model.Revision                `json:"revision"`
 	Providers       []SourcePlaneProviderCommitV1 `json:"providers"`
+	// NativeImportTime preserves the original attribution time for a source
+	// snapshot after native restore has discarded the actor-scoped import receipt.
+	NativeImportTime string `json:"nativeImportTime,omitempty"`
 }
 
 // PreparedSourcePlaneCheckpoint is data-only. The host verifies its origin,

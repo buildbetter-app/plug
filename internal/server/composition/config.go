@@ -247,6 +247,7 @@ type Runtime struct {
 	Dispatcher           *coreevents.Dispatcher
 	ProjectionStatus     coreevents.ProjectionStatusReader
 	reverseConverter     *reverseconverter.Converter
+	archiveManager       *restore.Manager
 	restoreImport        *restoreImportAdapter
 	restoredWASI         *restoredWASI
 	ontologyRuntime      *service.Ontology
@@ -255,8 +256,9 @@ type Runtime struct {
 	// configured ontology must be the marked Beads-import source before a
 	// source-plane archive can open a write path. Hosts without a configured
 	// ontology retain the pre-R compatibility route.
-	beadsImportMarked bool
-	sourceMarker      sourceWorkflowMarker
+	beadsImportMarked  bool
+	sourceMarker       sourceWorkflowMarker
+	historicalWorkflow bool
 
 	config    Config
 	ctx       context.Context
@@ -1068,7 +1070,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		return fmt.Errorf("composition: recover source workflow: %w", err)
 	}
 	// Recovery already validates source providers before installing them.
-	if !r.Service.SourceRuntimeInstalled() {
+	if !r.Service.SourceRuntimeInstalled() && !r.historicalWorkflow {
 		if err := r.Service.ValidateWorkflowCheckpoint(r.ctx); err != nil {
 			return fmt.Errorf("composition: validate workflow checkpoint edges: %w", err)
 		}
@@ -1137,9 +1139,9 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	r.restoreImport.installSource = r.installSourceWorkflow
 	r.restoreImport.nativeOntology = config.NativeImportOntology
 	r.restoreImport.beadsImportMarked = r.beadsImportMarked
-	manager := restore.NewManager(r.Store, r.Lease, config.RestorePresence)
-	manager.SetImportHook(r.restoreImport.Import)
-	if err := rpc.BindAdmin(registry, manager); err != nil {
+	r.archiveManager = restore.NewManager(r.Store, r.Lease, config.RestorePresence)
+	r.archiveManager.SetImportHook(r.restoreImport.Import)
+	if err := rpc.BindAdmin(registry, r.archiveManager); err != nil {
 		return fmt.Errorf("composition: bind admin: %w", err)
 	}
 
@@ -1626,6 +1628,10 @@ func (r *Runtime) shutdown(ctx context.Context, closeStore bool) error {
 		httpServer := r.http
 		r.http = nil
 		r.httpMu.Unlock()
+		// Cancel in-flight archive requests before transport shutdown waits for them.
+		if r.archiveManager != nil {
+			r.archiveManager.Close()
+		}
 		r.closeErr = errors.Join(r.closeErr, closeMCPHandler(r.mcp))
 		if r.websocket != nil {
 			r.closeErr = errors.Join(r.closeErr, r.websocket.Close())

@@ -2,6 +2,7 @@ package dumpformat
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,7 +34,7 @@ const MaxNativeHeadManifestBytes = 1 << 20
 // small metadata members are retained. Record and blob bodies remain in the
 // caller's seekable input until publication.
 func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*NativeHeadStream, error) {
-	if raw == nil || size < 1024 || size%512 != 0 {
+	if raw == nil || size < 1024 || size > MaxNativeHeadArchiveBytes || size%512 != 0 {
 		return nil, fmt.Errorf("invalid native tar size")
 	}
 	section := io.NewSectionReader(raw, 0, size)
@@ -58,7 +60,7 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			return nil, err
 		}
 		path := header.Name
-		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > MaxArchiveBytes ||
+		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > MaxNativeHeadArchiveBytes ||
 			header.Mode != 0o600 || header.Uid != 0 || header.Gid != 0 || header.Linkname != "" || header.Uname != "" || header.Gname != "" || header.Devmajor != 0 || header.Devminor != 0 ||
 			len(header.PAXRecords) != 0 || header.Format != tar.FormatUSTAR || !header.ModTime.Equal(time.Unix(0, 0)) || !allowedMember(path) {
 			return nil, fmt.Errorf("noncanonical native member %q", path)
@@ -81,6 +83,7 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			if err := json.Unmarshal(manifestRaw, &fields); err != nil {
 				return nil, err
 			}
+			members[path] = append([]byte(nil), manifestRaw...)
 			for _, name := range []string{"source_fields_contract", "source_plane_address_contract", "status_category_contract", "native_history_contract", "source_family_contract", "source_identity_contract"} {
 				if _, ok := fields[name]; ok {
 					return nil, fmt.Errorf("offline source marker %q is unsupported in a native head", name)
@@ -104,10 +107,21 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			if err != nil || len(decoded) != sha256.Size || name != file.SHA256 {
 				return nil, fmt.Errorf("invalid native evidence path %q", path)
 			}
-		} else {
-			material += header.Size
-			if material > MaxArchiveBytes {
-				return nil, fmt.Errorf("native material image exceeds buffer bound")
+		} else if path != "records/native.ndjson" {
+			switch path {
+			case NativeWorkflowCheckpointMember:
+				if header.Size > int64(MaxNativeWorkflowCheckpointMemberBytes) {
+					return nil, fmt.Errorf("native workflow checkpoint member exceeds buffer bound")
+				}
+			case NativeIdentityMember:
+				if header.Size > int64(MaxNativeHeadIdentityBytes) {
+					return nil, fmt.Errorf("native identity member exceeds buffer bound")
+				}
+			default:
+				material += header.Size
+				if material > int64(MaxArchiveBytes) {
+					return nil, fmt.Errorf("native material image exceeds buffer bound")
+				}
 			}
 		}
 		switch {
@@ -121,8 +135,14 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			if err != nil || n != header.Size {
 				return nil, fmt.Errorf("incomplete native member %q", path)
 			}
-		case path == NativeAllocatorMember || path == "config/sources.json" || path == "versions.ndjson" || path == "changesets.ndjson":
-			if header.Size > MaxNativeHeadManifestBytes {
+		case path == NativeAllocatorMember || path == NativeWorkflowCheckpointMember || path == NativeIdentityMember || path == "config/sources.json" || path == "versions.ndjson" || path == "changesets.ndjson":
+			metadataLimit := int64(MaxNativeHeadManifestBytes)
+			if path == NativeWorkflowCheckpointMember {
+				metadataLimit = int64(MaxNativeWorkflowCheckpointMemberBytes)
+			} else if path == NativeIdentityMember {
+				metadataLimit = int64(MaxNativeHeadIdentityBytes)
+			}
+			if header.Size > metadataLimit {
 				return nil, fmt.Errorf("native metadata %q exceeds buffer bound", path)
 			}
 			data := make([]byte, header.Size)
@@ -151,9 +171,6 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 	if observed != len(manifest.Files)+1 || hex.EncodeToString(nativeHash.Sum(nil)) != manifest.NativeDigest {
 		return nil, fmt.Errorf("native archive inventory or digest differs")
 	}
-	if _, ok := out.ranges["records/native.ndjson"]; !ok {
-		return nil, fmt.Errorf("native archive lacks records/native.ndjson")
-	}
 	for _, path := range []string{NativeAllocatorMember, "config/sources.json", "versions.ndjson", "changesets.ndjson"} {
 		if _, ok := members[path]; !ok {
 			return nil, fmt.Errorf("native archive lacks %q", path)
@@ -162,17 +179,98 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 	if err := validateNativeAllocatorMember(members[NativeAllocatorMember]); err != nil {
 		return nil, err
 	}
+	if checkpoint, ok := members[NativeWorkflowCheckpointMember]; ok {
+		if _, err := DecodeNativeWorkflowCheckpoint(checkpoint); err != nil {
+			return nil, err
+		}
+	}
+	out.Archive = &Archive{manifest: manifest, sha256: hex.EncodeToString(archiveHash.Sum(nil)), native: true, members: members}
+	head, err := strconv.ParseUint(manifest.NativeHead, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	records, ok := out.Member("records/native.ndjson")
+	if !ok {
+		return nil, fmt.Errorf("native archive lacks records/native.ndjson")
+	}
+	_, marked := members[NativeIdentityMember]
+	migration, err := validateNativeIdentityRecordStream(ctx, records, manifest.RecordCount, head, marked)
+	if err != nil {
+		return nil, err
+	}
+	if identity, ok := members[NativeIdentityMember]; ok {
+		if _, err := DecodeNativeIdentityMember(identity, model.Natural64(head)); err != nil {
+			return nil, err
+		}
+		if migration.seal == 0 || migration.seal != migration.mapping || migration.claimedDigest != migration.mappingDigest {
+			return nil, fmt.Errorf("native identity registry requires its migration seal and bound mapping")
+		}
+	}
 	if len(members["versions.ndjson"])+len(members["changesets.ndjson"]) != 0 {
 		return nil, fmt.Errorf("reverse archive cannot declare version history")
 	}
-	out.Archive = &Archive{manifest: manifest, sha256: hex.EncodeToString(archiveHash.Sum(nil)), native: true, members: members}
 	return out, nil
 }
 
-func validateNativeHeadManifest(m Manifest) error {
-	if _, marked := m.Files[NativeIdentityMember]; marked {
-		return fmt.Errorf("streamed reverse head cannot preserve the node identity registry")
+func validateNativeIdentityRecordStream(ctx context.Context, raw *io.SectionReader, want int, head uint64, marked bool) (*nativeMigrationRecords, error) {
+	migration := &nativeMigrationRecords{head: head}
+	if want == 0 {
+		if raw.Size() != 0 {
+			return nil, fmt.Errorf("native record count mismatch")
+		}
+		return migration, nil
 	}
+	if raw.Size() == 0 {
+		return nil, fmt.Errorf("native record member is unterminated")
+	}
+	var last [1]byte
+	if _, err := raw.ReadAt(last[:], raw.Size()-1); err != nil || last[0] != '\n' {
+		return nil, fmt.Errorf("native record member is unterminated")
+	}
+	scan := bufio.NewScanner(raw)
+	scan.Buffer(make([]byte, 32<<10), driver.NativeHeadRecordBytes+1)
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if len(data) > driver.NativeHeadRecordBytes && bytes.IndexByte(data[:driver.NativeHeadRecordBytes+1], '\n') < 0 {
+			return 0, nil, &driver.ReverseJSONLimitError{Resource: "value_bytes", Measured: driver.NativeHeadRecordBytes + 1, Limit: driver.NativeHeadRecordBytes}
+		}
+		return bufio.ScanLines(data, atEOF)
+	})
+	count := 0
+	for scan.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		line := scan.Bytes()
+		if marked {
+			if err := validateNativeLine(line, "record", migration); err != nil {
+				return nil, err
+			}
+		} else {
+			// Detect migration identities even when the registry is omitted.
+			// The restore record visitor validates ordinary bodies separately.
+			var header struct {
+				Kind string    `json:"kind"`
+				Ref  model.Ref `json:"ref"`
+			}
+			if err := json.Unmarshal(line, &header); err != nil {
+				return nil, fmt.Errorf("invalid streamed native record envelope: %w", err)
+			}
+			if header.Kind == "migration" || header.Ref.ID == model.ScopeMigrationMarkerID || header.Ref.ID == model.ScopeMigrationMappingID {
+				return nil, fmt.Errorf("marked native head requires %s", NativeIdentityMember)
+			}
+		}
+		count++
+	}
+	if err := scan.Err(); err != nil {
+		return nil, driver.LocateReverseJSONLimit(err, "records/native.ndjson", "$", uint64(count))
+	}
+	if count != want {
+		return nil, fmt.Errorf("native record count mismatch")
+	}
+	return migration, nil
+}
+
+func validateNativeHeadManifest(m Manifest) error {
 	if m.Format != Format || m.Schema != 1 || m.Scope != "plug-native-store" || m.History != "head" ||
 		m.NativeStoreID == "" || m.NativeHead == "" || m.NativeIncarnation == "" || m.NativeDigest == "" ||
 		m.RecordCount < 0 || m.VersionCount != 0 || m.ChangesetCount != 0 ||
@@ -190,6 +288,9 @@ func validateNativeHeadManifest(m Manifest) error {
 }
 
 func (s *NativeHeadStream) Member(path string) (*io.SectionReader, bool) {
+	if s == nil || s.Archive == nil {
+		return nil, false
+	}
 	offset, ok := s.ranges[path]
 	if !ok {
 		return nil, false

@@ -168,28 +168,55 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 		floor = model.Natural64(0)
 	}
 	initial := driver.Meta{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: report.Receipt.Commit.Revision, HistoryFloor: floor}
-	if report.Receipt.RequestHash != "" {
-		if err := binding.Validate(bound, initial); err != nil {
-			return Report{}, nil, fmt.Errorf("%w: %v", driver.ErrRestoreBindingMismatch{Field: "source.commitBinding"}, err)
+	nativeReceipt := report.Receipt.RequestHash == ""
+	if len(plan.Providers) != 1 {
+		return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.providers"}
+	}
+	cp, err := r.SourcePlaneCheckpoint(plan.Providers[0].Namespace)
+	if err != nil && !(nativeReceipt && errors.Is(err, driver.ErrUnsupported)) {
+		return Report{}, nil, fmt.Errorf("source checkpoint: %w", err)
+	}
+	if nativeReceipt {
+		// A native restore retains the protected declaration and commit row,
+		// but has no original import receipt to compare them through.
+		if len(binding.Providers) != 1 || binding.Providers[0].Provider != plan.Providers[0] {
+			return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.commitBinding"}
+		}
+		if bound.HistoryMode == driver.RestoreHistoryModeSnapshot && (cp.Generation != 0 || binding.NativeImportTime != "") {
+			// The protected row records the native publication at revision one.
+			// Subsequent writes only advance the snapshot used to read it.
+			initial.Head = model.Natural64(1)
+			if _, err := binding.NativeSnapshotImportTime(); err != nil {
+				return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.importTime"}
+			}
+		} else {
+			// Preserve historical reverse for archives containing provenance
+			// alone and for the full-history source replay contract.
+			if cp.Generation != 0 {
+				if _, err := recoverWorkflowCheckpoint(cp, binding.Providers[0]); err != nil {
+					return Report{}, nil, err
+				}
+			}
+			if source.archive == nil {
+				return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.archive"}
+			}
+			logical := source.logical
+			if logical == nil {
+				work, release := source.archive.NativeDeltaAccountingScope()
+				defer release()
+				image, prepErr := prepareSourceArchive(ctx, work, bound, true)
+				if prepErr != nil {
+					return Report{}, nil, prepErr
+				}
+				logical = image.LogicalImage()
+			}
+			report.Archive, report.SourcePlanes, report.collection = source.archive, &binding, source.collection
+			keepArchive = true
+			return report, logical, nil
 		}
 	}
-	if report.Receipt.RequestHash == "" {
-		if source.archive == nil {
-			return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.archive"}
-		}
-		logical := source.logical
-		if logical == nil {
-			work, release := source.archive.NativeDeltaAccountingScope()
-			defer release()
-			image, prepErr := prepareSourceArchive(ctx, work, bound, true)
-			if prepErr != nil {
-				return Report{}, nil, prepErr
-			}
-			logical = image.LogicalImage()
-		}
-		report.Archive, report.SourcePlanes, report.collection = source.archive, &binding, source.collection
-		keepArchive = true
-		return report, logical, nil
+	if err := binding.Validate(bound, initial); err != nil {
+		return Report{}, nil, fmt.Errorf("%w: %v", driver.ErrRestoreBindingMismatch{Field: "source.commitBinding"}, err)
 	}
 	rows, err := driver.GetNativeHeadRecords(ctx, r, []model.Ref{model.RefByID(driver.SourcePlaneCommitRecordID, model.Natural64(0))})
 	if err != nil {
@@ -198,22 +225,9 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 	if len(rows) != 1 || rows[0].Kind != "instance_config" || !bytes.Equal(rows[0].Body, receiptBytes) {
 		return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.commitRecord"}
 	}
-	cp, err := r.SourcePlaneCheckpoint(plan.Providers[0].Namespace)
-	if err != nil {
-		return Report{}, nil, fmt.Errorf("source checkpoint: %w", err)
-	}
-	// Origin is immutable; generation and the live logical image may advance.
-	origin, current, err := pluginhost.InspectBorrowedSourcePlaneOrigin(cp)
+	current, err := recoverWorkflowCheckpoint(cp, binding.Providers[0])
 	if err != nil {
 		return Report{}, nil, err
-	}
-	if origin != binding.Providers[0].Origin || cp.Generation < origin.InitialGeneration {
-		return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.origin"}
-	}
-	if cp.Generation == origin.InitialGeneration {
-		if err := driver.ValidateSourcePlaneInitialCheckpoint(cp, binding.Providers[0]); err != nil {
-			return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.checkpoint"}
-		}
 	}
 	if source.beforeInspection != nil {
 		ctx, err = source.beforeInspection(ctx, &report)
@@ -268,6 +282,21 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 	report.Archive, report.SourcePlanes, report.collection = archive, &binding, source.collection
 	keepArchive = true
 	return report, current, nil
+}
+
+// The origin is immutable, while generation and live logical image can advance.
+func recoverWorkflowCheckpoint(cp driver.Checkpoint, provider driver.SourcePlaneProviderCommitV1) (json.RawMessage, error) {
+	origin, current, err := pluginhost.InspectBorrowedSourcePlaneOrigin(cp)
+	if err != nil {
+		return nil, err
+	}
+	if origin != provider.Origin || cp.Generation < origin.InitialGeneration {
+		return nil, driver.ErrRestoreBindingMismatch{Field: "source.origin"}
+	}
+	if cp.Generation == origin.InitialGeneration && driver.ValidateSourcePlaneInitialCheckpoint(cp, provider) != nil {
+		return nil, driver.ErrRestoreBindingMismatch{Field: "source.checkpoint"}
+	}
+	return current, nil
 }
 
 // Resource admission and cancellation are not evidence of corrupt source data.

@@ -2472,6 +2472,7 @@
           "restore_requires_empty",
           "restore_checksum_failed",
           "restore_violation",
+          "archive_too_large",
           "human_presence_required",
           "authz_verify_failed",
           "invalid_cursor",
@@ -6567,6 +6568,40 @@
           "additionalProperties": false
         }
       },
+      "ArchiveTooLarge": {
+        "code": -32061,
+        "message": "archive is too large",
+        "data": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "const": "archive_too_large"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "retryAfterMs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hint": {
+              "type": "string"
+            },
+            "traceId": {
+              "type": "string"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "required": [
+            "code",
+            "retryable"
+          ],
+          "additionalProperties": false
+        }
+      },
       "RestoreChecksumFailed": {
         "code": -32049,
         "message": "restore checksum failed",
@@ -7514,6 +7549,13 @@
     {
       "code": "restore_violation",
       "jsonRpc": -32050,
+      "retryable": false,
+      "audience": "operator",
+      "warningCapable": false
+    },
+    {
+      "code": "archive_too_large",
+      "jsonRpc": -32061,
       "retryable": false,
       "audience": "operator",
       "warningCapable": false

@@ -43,6 +43,20 @@ func (s *Service) InstallSourceWorkflow(ctx context.Context, provider *workflowp
 // by the host against the admitted archive. An empty digest requires full
 // recovery before reusing the binding under another lease.
 func (s *Service) InstallVerifiedSourceWorkflow(ctx context.Context, provider *workflowplugin.Provider, profile driver.RestoreImportProfile, commit driver.SourcePlaneCommitBindingV1, receipt driver.IdempotencyRecord, originDigest string) error {
+	return s.installSourceWorkflow(ctx, provider, profile, commit, &receipt, originDigest)
+}
+
+// InstallNativeSnapshotWorkflow installs a recovered source checkpoint whose
+// immutable origin the host verified against the original source archive.
+// Attribution comes from the protected native snapshot of the original import.
+func (s *Service) InstallNativeSnapshotWorkflow(ctx context.Context, provider *workflowplugin.Provider, profile driver.RestoreImportProfile, commit driver.SourcePlaneCommitBindingV1, originDigest string) error {
+	if profile.HistoryMode != driver.RestoreHistoryModeSnapshot || len(originDigest) != sha256.Size*2 {
+		return driver.ErrConflict
+	}
+	return s.installSourceWorkflow(ctx, provider, profile, commit, nil, originDigest)
+}
+
+func (s *Service) installSourceWorkflow(ctx context.Context, provider *workflowplugin.Provider, profile driver.RestoreImportProfile, commit driver.SourcePlaneCommitBindingV1, receipt *driver.IdempotencyRecord, originDigest string) error {
 	bound, err := profile.Detached()
 	if err != nil || bound.SourcePlanes == nil {
 		return driver.ErrConflict
@@ -61,31 +75,51 @@ func (s *Service) InstallVerifiedSourceWorkflow(ctx context.Context, provider *w
 		bound.HistoryMode == driver.RestoreHistoryModePartial && bound.NativeDeltaHistory != nil && bound.NativeDeltaHistory.FirstSequence == 1 {
 		floor = model.Natural64(0)
 	}
-	initial := driver.Meta{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: receipt.Commit.Revision, HistoryFloor: floor}
+	initial := driver.Meta{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: commit.Revision, HistoryFloor: floor}
 	if provider == nil || meta.Head.IsZero() || commit.Validate(bound, initial) != nil || len(commit.Providers) != 1 || len(plan.Providers) != 1 {
-		return driver.ErrConflict
-	}
-	change := receipt.Changeset
-	header := driver.ChangesetHeader{Branch: change.Branch, Incarnation: change.Incarnation, Kind: change.Kind, Time: change.Time, Principal: change.Principal, IdempotencyKey: change.IdempotencyKey, Method: bound.Method, AgentLabel: bound.AgentLabel(), RequestHash: receipt.RequestHash, ResponsePending: receipt.ResponsePending, Changes: change.Changes}
-	if bound.ValidateHeader(header) != nil || !change.Branch.IsZero() || change.Incarnation != commit.Incarnation || change.Revision != commit.Revision || receipt.Commit.Revision != commit.Revision || receipt.RequestHash != commit.RequestHash {
 		return driver.ErrConflict
 	}
 	evidence, err := json.Marshal(commit)
 	if err != nil {
 		return err
 	}
-	matched := 0
-	for _, result := range receipt.Commit.Results {
-		if result.Ref.ID != driver.SourcePlaneCommitRecordID {
-			continue
+	var importTime time.Time
+	if receipt == nil {
+		importTime, err = commit.NativeSnapshotImportTime()
+		if err != nil {
+			return err
 		}
-		if !result.Ref.Branch.IsZero() || result.Revision != commit.Revision || !bytes.Equal(result.Record, evidence) {
+		reader, err := s.store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+		if err != nil {
+			return err
+		}
+		rows, readErr := driver.GetNativeHeadRecords(driver.WithRetainedSourceRead(ctx), reader, []model.Ref{model.RefByID(driver.SourcePlaneCommitRecordID, model.Natural64(0))})
+		if err := errors.Join(readErr, reader.Close()); err != nil {
+			return err
+		}
+		if len(rows) != 1 || rows[0].Kind != "instance_config" || rows[0].Revision != commit.Revision || !bytes.Equal(rows[0].Body, evidence) {
 			return driver.ErrConflict
 		}
-		matched++
-	}
-	if matched != 1 {
-		return driver.ErrConflict
+	} else {
+		change := receipt.Changeset
+		header := driver.ChangesetHeader{Branch: change.Branch, Incarnation: change.Incarnation, Kind: change.Kind, Time: change.Time, Principal: change.Principal, IdempotencyKey: change.IdempotencyKey, Method: bound.Method, AgentLabel: bound.AgentLabel(), RequestHash: receipt.RequestHash, ResponsePending: receipt.ResponsePending, Changes: change.Changes}
+		if bound.ValidateHeader(header) != nil || !change.Branch.IsZero() || change.Incarnation != commit.Incarnation || change.Revision != commit.Revision || receipt.Commit.Revision != commit.Revision || receipt.RequestHash != commit.RequestHash {
+			return driver.ErrConflict
+		}
+		matched := 0
+		for _, result := range receipt.Commit.Results {
+			if result.Ref.ID != driver.SourcePlaneCommitRecordID {
+				continue
+			}
+			if !result.Ref.Branch.IsZero() || result.Revision != commit.Revision || !bytes.Equal(result.Record, evidence) {
+				return driver.ErrConflict
+			}
+			matched++
+		}
+		if matched != 1 {
+			return driver.ErrConflict
+		}
+		importTime = change.Time
 	}
 	s.configureWorkflowPolicy(provider)
 	if err := provider.ValidateCheckpointEdges(ctx); err != nil {
@@ -93,7 +127,7 @@ func (s *Service) InstallVerifiedSourceWorkflow(ctx context.Context, provider *w
 	}
 	installed := &sourceWorkflow{
 		provider: provider, binding: commit.Providers[0], commitRecord: evidence, originDigest: originDigest,
-		digest: commit.RequestHash, profile: bound, restoreTime: change.Time,
+		digest: commit.RequestHash, profile: bound, restoreTime: importTime,
 		active: map[string]string{}, addresses: map[sourceAddress]bool{},
 	}
 	for _, entity := range plan.Entities {

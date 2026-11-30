@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -17,6 +20,37 @@ import (
 )
 
 var ErrRestoreTargetNotEmpty = errors.New("restore target is not empty")
+
+// NativeRestorePayloadBytes bounds the native head transport and the raw
+// material retained by an in-memory target.
+const NativeRestorePayloadBytes = 2 << 30
+
+// CopyNativeRestoreBlob authenticates an exact-length source a chunk at a
+// time. The sink consumes each borrowed chunk before the next read.
+func CopyNativeRestoreBlob(ctx context.Context, hash Hash, size int64, input io.Reader, buffer []byte, sink func(int64, []byte) error) error {
+	if size < 0 || len(buffer) == 0 {
+		return fmt.Errorf("invalid native restore blob size")
+	}
+	digest := sha256.New()
+	for offset := int64(0); offset < size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := buffer[:min(int64(len(buffer)), size-offset)]
+		if _, err := io.ReadFull(input, chunk); err != nil {
+			return err
+		}
+		_, _ = digest.Write(chunk)
+		if err := sink(offset, chunk); err != nil {
+			return err
+		}
+		offset += int64(len(chunk))
+	}
+	if n, err := input.Read(buffer[:1]); n != 0 || err != io.EOF || hex.EncodeToString(digest.Sum(nil)) != string(hash) {
+		return fmt.Errorf("native restore blob does not match validated input")
+	}
+	return ctx.Err()
+}
 
 // OfflineRestoreTx is an optional, trusted offline capability, never an RPC
 // authorization bypass. Call only after complete source validation, Lock and
@@ -80,6 +114,88 @@ type NativeRestoreProfile struct {
 // staging. Initialized identity-preserving augmentation is unsupported.
 type NativeRestoreTx interface {
 	PrepareNativeRestore(context.Context, NativeRestoreProfile) (Meta, error)
+}
+
+// NativeRestoreRecordTx enables disk staging for a prepared native restore.
+// The caller owns the empty spool file and keeps it open through Commit or
+// Close. Native restore uses write-only staging after enabling this mode.
+type NativeRestoreRecordTx interface {
+	UseNativeRestoreRecordSpool(context.Context, *os.File) error
+}
+
+// NativeRestoreRecordSpool holds the bodies of checked staged rows on disk.
+// The transaction retains only record identities, derived data and file spans.
+type NativeRestoreRecordSpool struct {
+	file  *os.File
+	at    int64
+	spans map[string]nativeRestoreRecordSpan
+}
+
+type nativeRestoreRecordSpan struct {
+	offset int64
+	size   int
+}
+
+func NewNativeRestoreRecordSpool(file *os.File) *NativeRestoreRecordSpool {
+	return &NativeRestoreRecordSpool{file: file, spans: make(map[string]nativeRestoreRecordSpan)}
+}
+
+// Stage replaces the caller's record with its metadata after copying the body
+// to the transaction's spool. Ordinary writes still receive a detached body.
+func (s *NativeRestoreRecordSpool) Stage(key string, record *Record) error {
+	if s == nil {
+		record.Body = bytes.Clone(record.Body)
+		return nil
+	}
+	if len(record.Body) > NativeHeadRecordBytes {
+		return fmt.Errorf("native restore record body exceeds its staging bound")
+	}
+	if int64(len(record.Body)) > NativeRestorePayloadBytes-s.at {
+		return fmt.Errorf("native restore record spool exceeds its staging bound")
+	}
+	if _, exists := s.spans[key]; exists {
+		return fmt.Errorf("duplicate native restore record")
+	}
+	n, err := s.file.WriteAt(record.Body, s.at)
+	if err != nil {
+		return err
+	}
+	if n != len(record.Body) {
+		return io.ErrShortWrite
+	}
+	s.spans[key] = nativeRestoreRecordSpan{offset: s.at, size: len(record.Body)}
+	s.at += int64(len(record.Body))
+	record.Body = nil
+	return nil
+}
+
+// Record hydrates one staged image. The caller owns the returned body when a
+// spool is active and releases it after writing the row.
+func (s *NativeRestoreRecordSpool) Record(key string, record *Record) (*Record, error) {
+	if s == nil || record == nil {
+		return record, nil
+	}
+	span, ok := s.spans[key]
+	if !ok {
+		return nil, fmt.Errorf("missing native restore record body")
+	}
+	value := *record
+	value.Body = make([]byte, span.size)
+	n, err := s.file.ReadAt(value.Body, span.offset)
+	if err != nil {
+		return nil, err
+	}
+	if n != len(value.Body) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return &value, nil
+}
+
+// NativeRestoreCheckpointTx publishes an exact checkpoint image as part of
+// the same empty-store restore commit. Unlike ordinary checkpoint CAS writes,
+// restore must retain the source generation instead of renumbering it from 1.
+type NativeRestoreCheckpointTx interface {
+	StageNativeRestoreCheckpoint(context.Context, string, uint64, []byte) error
 }
 
 // Detached validates and copies mutable attribution before preparation binds

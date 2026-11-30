@@ -3,6 +3,7 @@ package conformance
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -75,6 +76,27 @@ func history(t *testing.T, factory Factory) {
 		t.Fatalf("tombstone=%v %v", states, err)
 	}
 	put(t, ctx, s, lease, meta, "pl-history", `{"value":72}`)
+	if scanner, ok := afterDelete.(driver.NativeVersionScanner); ok {
+		// The pinned image ends at the deletion even after the record is recreated.
+		want, err := afterDelete.Versions(ctx, ref("pl-history"), driver.PageReq{Limit: 100})
+		if err != nil || len(want.Items) != 71 || !want.Items[70].Deleted {
+			t.Fatalf("pre-recreation version history = %v, err = %v", want, err)
+		}
+		for _, latest := range []bool{false, true} {
+			expected := want.Items
+			if latest {
+				expected = expected[70:]
+			}
+			var got []driver.Version
+			err := scanner.VisitNativeVersions(ctx, ref("pl-history"), latest, driver.NativeHeadRecordBytes, func(version driver.Version) error {
+				got = append(got, version)
+				return nil
+			})
+			if err != nil || !reflect.DeepEqual(got, expected) {
+				t.Fatalf("native version scan latest=%t returned %d entries, want %d, err=%v", latest, len(got), len(expected), err)
+			}
+		}
+	}
 	recreated := read(t, ctx, s, meta, nil)
 	records, err = recreated.Get(ctx, []driver.Ref{ref("pl-history")})
 	if err != nil || len(records) != 1 || string(records[0].Body) != `{"value":72}` {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -17,10 +18,106 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 )
+
+func TestNativeHistoryForFrequentlyEditedDeletedRecord(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			var store driver.Store
+			var err error
+			if backend == "sqlite" {
+				store, err = (sqlite.Driver{}).Open(ctx, driver.Config{DSN: filepath.Join(t.TempDir(), "history.sqlite")})
+			} else {
+				store = memory.New()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			lease, err := store.Lease(ctx, "history-fixture", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+
+			const edits = 130
+			ref := model.RefByID("history-fixture", model.Natural64(0))
+			for i := 1; i <= edits; i++ {
+				change := conformance.FixtureChange{Kind: "config", Ref: ref, Op: model.OpPatch, Body: []byte(fmt.Sprintf(`{"value":%d}`, i))}
+				switch i {
+				case 1:
+					change.Op = model.OpCreate
+				case edits:
+					change.Op, change.Body = model.OpDelete, nil
+				}
+				if _, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{change}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			meta, err := store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view := driver.View{Incarnation: meta.Incarnation, At: &meta.Head}
+			reader, err := store.(driver.SourcePlaneSnapshotStore).ReadSourcePlaneSnapshot(ctx, view, []string{driver.SourcePlaneWorkflowNamespaceV1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			page, err := reader.Versions(ctx, ref, driver.PageReq{Limit: edits})
+			if err != nil || len(page.Items) != edits || !page.Items[edits-1].Deleted {
+				t.Fatalf("retained versions = %d, err = %v", len(page.Items), err)
+			}
+			latest := page.Items[edits-1:]
+			// The archive preserves its pre-existing lexical revision order.
+			full := append([]driver.Version(nil), page.Items...)
+			sort.Slice(full, func(i, j int) bool { return full[i].Revision.String() < full[j].Revision.String() })
+			for _, history := range []string{"head", "full"} {
+				data, manifest, err := restore.Dump(ctx, store, history)
+				if err != nil {
+					t.Fatal(err)
+				}
+				archive, err := dumpformat.Read(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				versions, wantChanges := full, edits
+				if history == "head" {
+					versions, wantChanges = latest, 0
+				}
+				var expected bytes.Buffer
+				encoder := json.NewEncoder(&expected)
+				for _, version := range versions {
+					if err := encoder.Encode(version); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got, ok := archive.Member("versions.ndjson")
+				if !ok || !bytes.Equal(got, expected.Bytes()) || manifest.VersionCount != len(versions) || manifest.RecordCount != 0 || manifest.ChangesetCount != wantChanges {
+					t.Fatalf("%s dump differs from retained history: versions=%d changesets=%d records=%d", history, manifest.VersionCount, manifest.ChangesetCount, manifest.RecordCount)
+				}
+			}
+			scanner := reader.(driver.NativeVersionScanner)
+			tombstone, err := json.Marshal(latest[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = scanner.VisitNativeVersions(ctx, ref, true, len(tombstone)-1, func(driver.Version) error {
+				t.Fatal("scanner delivered an oversized version")
+				return nil
+			})
+			var limit *driver.ReverseJSONLimitError
+			if !errors.As(err, &limit) || limit.Resource != "storage_row_bytes" || limit.Measured != uint64(len(tombstone)) {
+				t.Fatalf("oversized latest version = %v", err)
+			}
+		})
+	}
+}
 
 func nativeProfileArchive(t *testing.T) ([]byte, *dumpformat.Archive) {
 	t.Helper()

@@ -78,7 +78,11 @@ func (t *transaction) putTypedSource(ctx context.Context, record driver.Record, 
 	if err := t.check(ctx); err != nil {
 		return err
 	}
-	declaration, err := sourceindex.Declare(record, parent, links, graph)
+	declare := sourceindex.Declare
+	if t.nativeRecordSpool != nil {
+		declare = sourceindex.DeclareRestoreTopology
+	}
+	declaration, err := declare(record, parent, links, graph)
 	if err != nil {
 		return err
 	}
@@ -103,7 +107,7 @@ func (t *transaction) prepareSourcePublication(ctx context.Context, revision mod
 	}
 	graphKey, _ := keyID(driver.GraphBlockingSentinelLock)
 	_, bumped := t.bumps[graphKey]
-	return sourceindex.Postgres.Prepare(ctx, t.sql, t.meta, next, empty, t.records, t.identities, &t.sourceOverlay, func() error { return t.writable(driver.GraphBlockingSentinelLock) }, bumped)
+	return sourceindex.Postgres.Prepare(ctx, t.sql, t.meta, next, empty, t.records, t.identities, &t.sourceOverlay, func() error { return t.writable(driver.GraphBlockingSentinelLock) }, bumped, t.nativeRecordSpool)
 }
 
 func (t *transaction) prepareImportedSources(ctx context.Context, meta driver.Meta) (sourceindex.Plan, error) {
@@ -169,6 +173,9 @@ func (t *transaction) StageEdgePropertySource(ctx context.Context, source driver
 	defer t.mu.Unlock()
 	if err := t.check(ctx); err != nil {
 		return err
+	}
+	if t.nativeRecordSpool != nil {
+		return driver.ErrUnsupported
 	}
 	return t.propertyStage.StageSource(source)
 }

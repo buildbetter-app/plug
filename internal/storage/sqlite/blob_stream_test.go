@@ -284,6 +284,11 @@ func TestRetainedSourceStartupPreservesChangesetWireChecks(t *testing.T) {
 	if err := readSourceRecoveryChangeset(bytes.NewReader(wire), &got); err != nil || !reflect.DeepEqual(got, fixture) {
 		t.Fatalf("streamed changeset differs: %+v, %v", got, err)
 	}
+	var header model.Changeset
+	if err := readSourceChangeset(bytes.NewReader(wire), &header, false); err != nil || !header.Time.Equal(fixture.Time) ||
+		header.Principal.ID != fixture.Principal.ID || header.Revision != fixture.Revision || len(header.Changes)+len(header.Events)+len(header.Chain) != 0 {
+		t.Fatalf("import attribution read retained per-record lists or changed its header: %+v, %v", header, err)
+	}
 	for _, tc := range []struct{ name, from, to string }{
 		{"missing field", `"revision":1,`, ""},
 		{"duplicate field", `"revision":1,`, `"revision":1,"revision":1,`},

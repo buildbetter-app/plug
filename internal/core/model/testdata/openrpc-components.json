@@ -2,7 +2,7 @@
   "source": "contracts/openrpc.json",
   "sourceSHA256": "a1526ff907601720282714ddefef0f2550f9ff79ae6b8360ea6dec48d7e9c457",
   "schemaSourceSHA256": {
-    "ErrorCode": "5322921149cd542890ae721448fc185f33cb543f0891f64d2b95a3b67bc7d8ba",
+    "ErrorCode": "2e41399020f9ecb31932eba40d83b58366b6edec590116b788dde6427a6ae047",
     "LinkOp": "25ff44f615ab21d4b3fbead1dc84571be1e615cb6ef2784314888ac2f90e9731",
     "LinkTargetKind": "d96d7dd03cd091f18d0436e45cf77a4783e0a9d29fa0cbd12611ef13e23ef1dc",
     "LinkMetadata": "25ff44f615ab21d4b3fbead1dc84571be1e615cb6ef2784314888ac2f90e9731",
@@ -604,6 +604,7 @@
         "restore_requires_empty",
         "restore_checksum_failed",
         "restore_violation",
+        "archive_too_large",
         "human_presence_required",
         "authz_verify_failed",
         "invalid_cursor",

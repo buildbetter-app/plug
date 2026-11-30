@@ -105,6 +105,9 @@ func (p *SourcePlaneImportPublication) Bind(binding SourcePlaneCommitBindingV1) 
 	if p == nil {
 		return sourcePlaneError("joint import was not prepared")
 	}
+	if binding.NativeImportTime != "" {
+		return sourcePlaneError("original import cannot supply a native snapshot attribution time")
+	}
 	if err := binding.Validate(p.profile, p.meta); err != nil {
 		return err
 	}
@@ -146,6 +149,16 @@ func (b SourcePlaneCommitBindingV1) Validate(profile RestoreImportProfile, meta 
 		}
 	}
 	return nil
+}
+
+// NativeSnapshotImportTime returns the original converter import timestamp
+// carried by a native snapshot for attribution of imported comments.
+func (b SourcePlaneCommitBindingV1) NativeSnapshotImportTime() (time.Time, error) {
+	when, err := time.Parse(time.RFC3339Nano, b.NativeImportTime)
+	if err != nil || when.IsZero() || when.UTC().Format(time.RFC3339Nano) != b.NativeImportTime {
+		return time.Time{}, sourcePlaneError("invalid native snapshot import time")
+	}
+	return when, nil
 }
 
 // Validate joins namespace stages to both the staged immutable record and the
@@ -267,8 +280,19 @@ func validateSourcePlaneRestoreProviders(plan SourcePlanePlanV1) error {
 		return sourcePlaneError("unsupported joint participant census")
 	}
 	want := plan.Providers[0]
-	if want.Alias != "workflow" || want.Instance != "default" || want.Namespace != "plugin/workflow/default/durable" || want.Schema != "workflow/source-state/1" || want.Codec != "workflow/json/1" || want.OriginAdapter != "beads-workflow-origins/1" || want.ExpectedGeneration != 0 || want.Lifetime != plan.Target.Lifetime {
+	if want.Lifetime != plan.Target.Lifetime {
 		return sourcePlaneError("unsupported joint provider adapter")
 	}
-	return nil
+	return ValidateSourceWorkflowProvider(want)
+}
+
+// ValidateSourceWorkflowProvider checks the descriptor understood by the
+// workflow host. Restore must also compare it with the original plan.
+func ValidateSourceWorkflowProvider(p SourcePlaneProviderV1) error {
+	if p.Alias != "workflow" || p.Instance != "default" || p.Namespace != SourcePlaneWorkflowNamespaceV1 ||
+		p.Schema != "workflow/source-state/1" || p.Codec != "workflow/json/1" || p.OriginAdapter != "beads-workflow-origins/1" ||
+		p.RuntimeContract != SourcePlaneRuntimeContractV1 || p.ExpectedGeneration != 0 || !importDigest(p.LogicalImageSHA256) {
+		return sourcePlaneError("unsupported joint provider adapter")
+	}
+	return p.Lifetime.Validate()
 }

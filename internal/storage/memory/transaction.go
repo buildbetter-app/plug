@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strings"
 
@@ -29,6 +30,7 @@ type transaction struct {
 	restore                             *driver.Meta
 	offlineHistory                      *driver.PreparedOfflineHistory
 	stream                              *historyStreamStage
+	nativeRecordSpool                   *driver.NativeRestoreRecordSpool
 	nativeRestore                       *driver.NativeRestoreProfile
 	nativeAllocators                    bool
 	importRestore                       *driver.RestoreImportProfile
@@ -39,6 +41,7 @@ type transaction struct {
 	derived                             map[string]driver.LockState
 	selectionAnnotated                  bool
 	blobs                               map[driver.Hash][]byte
+	nativeRestoreBlobs                  driver.NativeRestoreBlobSource
 	bumps                               map[string]driver.LockKey
 	allocators                          map[string]driver.OfflineAllocator
 	parentCounters                      map[string]driver.ParentCounter
@@ -52,6 +55,21 @@ type transaction struct {
 	stagedParents                       map[string][]string
 	stagedIncoming                      map[sourceLinkBucket][]string
 }
+
+func (t *transaction) UseNativeRestoreRecordSpool(ctx context.Context, file *os.File) error {
+	t.store.mu.Lock()
+	defer t.store.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if file == nil || t.nativeRestore == nil || !t.nativeAllocators || t.nativeRecordSpool != nil || len(t.records) != 0 {
+		return fmt.Errorf("memory: native restore record spool is not admissible")
+	}
+	t.nativeRecordSpool = driver.NewNativeRestoreRecordSpool(file)
+	return nil
+}
+
+var _ driver.NativeRestoreRecordTx = (*transaction)(nil)
 
 func (t *transaction) check(ctx context.Context) error {
 	if err := t.store.check(ctx); err != nil {
@@ -125,8 +143,10 @@ func (t *transaction) finish() {
 	t.base = nil
 	t.acquired = nil
 	t.records = nil
+	t.nativeRecordSpool = nil
 	t.derived = nil
 	t.blobs = nil
+	t.nativeRestoreBlobs = nil
 	t.bumps = nil
 	t.allocators = nil
 	t.parentCounters = nil
@@ -285,8 +305,7 @@ func (t *transaction) Put(ctx context.Context, record driver.Record) error {
 	if record.Kind == "bead" && (hierarchyReady(t.base.hierarchy) || sourceLinksReady(t.base.sourceLinks)) {
 		return fmt.Errorf("%w: certified bead publication requires typed source metadata", driver.ErrUnsupported)
 	}
-	t.stageSourceRecord(key, record, nil)
-	return nil
+	return t.stageSourceRecord(key, record, nil)
 }
 
 func (t *transaction) Delete(ctx context.Context, ref driver.Ref) error {
@@ -598,13 +617,20 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 	for key, counter := range t.parentCounters {
 		next.parentCounters[key] = counter
 	}
-	for id, record := range t.records {
+	for id, staged := range t.records {
+		record, err := t.nativeRecordSpool.Record(id, staged)
+		if err != nil {
+			return model.Changeset{}, err
+		}
 		ref := t.recordRef(id)
 		version := driver.Version{Ref: ref, Revision: revision, CreatedAt: when, Principal: entry.Principal, Deleted: record == nil}
 		if record == nil {
 			delete(next.records, id)
 		} else {
-			copy := copyRecord(*record)
+			copy := *record
+			if t.nativeRecordSpool == nil {
+				copy = copyRecord(copy)
+			}
 			copy.Revision = revision
 			next.records[id] = copy
 			next.kinds[id] = copy.Kind
@@ -613,7 +639,11 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 			// lifetime with a full image so replay never crosses that gap.
 			version.Base = len(previous)%driver.VersionBaseEvery == 0 || len(previous) > 0 && previous[len(previous)-1].Deleted
 			if version.Base {
-				version.Body = bytes.Clone(copy.Body)
+				// These committed slices are immutable and detached on reads.
+				version.Body = copy.Body
+				if t.nativeRecordSpool == nil {
+					version.Body = bytes.Clone(copy.Body)
+				}
 			} else {
 				version.Patch, err = json.Marshal([]map[string]any{{"op": "replace", "path": "", "value": json.RawMessage(copy.Body)}})
 				if err != nil {
@@ -645,6 +675,9 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 		if _, exists := next.blobs[hash]; !exists {
 			next.blobs[hash] = blob{bytes: bytes.Clone(value), revision: head + 1}
 		}
+	}
+	if err := t.publishNativeRestoreBlobs(ctx, next, head+1); err != nil {
+		return model.Changeset{}, err
 	}
 	next.meta.Head = revision
 	if t.restore != nil {

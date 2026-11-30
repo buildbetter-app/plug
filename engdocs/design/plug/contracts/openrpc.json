@@ -4865,6 +4865,9 @@
           "$ref": "#/components/errors/HumanPresenceRequired"
         },
         {
+          "$ref": "#/components/errors/ArchiveTooLarge"
+        },
+        {
           "$ref": "#/components/errors/Busy"
         },
         {
@@ -9571,6 +9574,7 @@
           "restore_requires_empty",
           "restore_checksum_failed",
           "restore_violation",
+          "archive_too_large",
           "human_presence_required",
           "authz_verify_failed",
           "invalid_cursor",
@@ -13666,6 +13670,40 @@
           "additionalProperties": false
         }
       },
+      "ArchiveTooLarge": {
+        "code": -32061,
+        "message": "archive is too large",
+        "data": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "const": "archive_too_large"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "retryAfterMs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hint": {
+              "type": "string"
+            },
+            "traceId": {
+              "type": "string"
+            },
+            "details": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "required": [
+            "code",
+            "retryable"
+          ],
+          "additionalProperties": false
+        }
+      },
       "RestoreChecksumFailed": {
         "code": -32049,
         "message": "restore checksum failed",
@@ -14402,6 +14440,13 @@
       "warningCapable": false
     },
     {
+      "code": "archive_too_large",
+      "jsonRpc": -32061,
+      "retryable": false,
+      "audience": "operator",
+      "warningCapable": false
+    },
+    {
       "code": "human_presence_required",
       "jsonRpc": -32051,
       "retryable": false,
@@ -14467,7 +14512,7 @@
     "methodCount": 87,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
     "nameSha256": "50abe444c30fbc487fbcb43271eceebfc686c4c2b8b563d45d0b7e859f52d6e6",
-    "descriptorSha256": "d1d264729fdb412dfb901f68bb337b84ae751e8e025c8f6526d41b8e177cd44c",
+    "descriptorSha256": "3fe6e0ed833e9fe1905764ea32b0618260f14898fef2bf6ae31a62f3e736485e",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -14670,6 +14715,7 @@
         "errors": [
           "#/components/errors/Forbidden",
           "#/components/errors/HumanPresenceRequired",
+          "#/components/errors/ArchiveTooLarge",
           "#/components/errors/Busy",
           "#/components/errors/RateLimited",
           "#/components/errors/CursorExpired",

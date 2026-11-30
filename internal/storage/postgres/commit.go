@@ -466,8 +466,14 @@ func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (_ m
 		_ = t.finish()
 		return zero, err
 	}
+	if err = t.publishNativeRestoreBlobs(ctx, revision.String()); err != nil {
+		_ = t.finish()
+		return zero, err
+	}
 	for hash, data := range t.blobs {
-		if _, err = t.sql.ExecContext(ctx, `INSERT INTO plug_postgres.blobs VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, string(hash), revision.String(), data); err != nil {
+		if _, err = t.sql.ExecContext(ctx, `INSERT INTO plug_postgres.blobs(hash,revision,value)
+			SELECT $1::text,$2::numeric,$3::bytea WHERE NOT EXISTS (SELECT 1 FROM plug_postgres.stream_blobs WHERE hash=$1)
+			ON CONFLICT DO NOTHING`, string(hash), revision.String(), data); err != nil {
 			_ = t.finish()
 			return zero, err
 		}
@@ -584,7 +590,11 @@ func (t *transaction) writeRecords(ctx context.Context, entry model.Changeset) e
 		queryFields = queryFields[:0]
 		return nil
 	}
-	for id, record := range t.records {
+	for id, staged := range t.records {
+		record, err := t.nativeRecordSpool.Record(id, staged)
+		if err != nil {
+			return err
+		}
 		previous, exists, err := t.recordAt(ctx, id)
 		if err != nil {
 			return err
@@ -633,7 +643,7 @@ func (t *transaction) writeRecords(ctx context.Context, entry model.Changeset) e
 		}
 		queryFields = append(queryFields, fields)
 		versions = append(versions, raw)
-		if len(keys) == publicationBatchRows {
+		if t.nativeRecordSpool != nil || len(keys) == publicationBatchRows {
 			if err := flush(); err != nil {
 				return err
 			}

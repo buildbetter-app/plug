@@ -29,7 +29,11 @@ func (r *Runtime) installSourceWorkflow(ctx context.Context, profile driver.Rest
 	if profile.SourcePlanes == nil || report.SourcePlanes == nil || report.Receipt == nil || len(report.SourcePlanes.Providers) != 1 {
 		return driver.ErrConflict
 	}
-	provider, err := r.newSourceProvider(ctx, report.SourcePlanes.Providers[0], "")
+	var nativeOrigin string
+	if report.Receipt.RequestHash == "" {
+		nativeOrigin = report.SourceOriginSHA256()
+	}
+	provider, err := r.newSourceProvider(ctx, report.SourcePlanes.Providers[0], nativeOrigin)
 	if err != nil {
 		return err
 	}
@@ -46,6 +50,9 @@ func (r *Runtime) installSourceWorkflow(ctx context.Context, profile driver.Rest
 			return err
 		}
 		r.ontologyRuntime.Refresh(snapshot)
+	}
+	if report.Receipt.RequestHash == "" {
+		return r.Service.InstallNativeSnapshotWorkflow(ctx, provider, profile, *report.SourcePlanes, nativeOrigin)
 	}
 	return r.Service.InstallVerifiedSourceWorkflow(ctx, provider, profile, *report.SourcePlanes, *report.Receipt, report.SourceOriginSHA256())
 }
@@ -110,6 +117,7 @@ func (r *Runtime) bindSourceWorkflow(ctx context.Context, meta driver.Meta, prev
 		r.sourceMarker.digest = sha256.Sum256(rows[0].Body)
 	}
 	if previous != nil && !previous.Service.SourceRuntimeInstalled() && r.sourceMarker == previous.sourceMarker {
+		r.historicalWorkflow = previous.historicalWorkflow
 		return nil
 	}
 	return r.recoverSourceWorkflow(ctx)
@@ -129,6 +137,11 @@ func (r *Runtime) recoverSourceWorkflow(ctx context.Context) (err error) {
 		}
 	}()
 	if report.SourcePlanes != nil && len(report.SourcePlanes.Providers) == 1 {
+		if report.Receipt != nil && report.Receipt.RequestHash == "" && profile.HistoryMode == driver.RestoreHistoryModeSnapshot && report.SourceOriginSHA256() == "" {
+			// Legacy native snapshots contain only the protected import rows.
+			// They carry no source namespace to install.
+			return nil
+		}
 		capability, err := driver.RequireWorkflowCheckpointStore(r.Store, r.Lease)
 		if err != nil {
 			return err
@@ -138,6 +151,7 @@ func (r *Runtime) recoverSourceWorkflow(ctx context.Context) (err error) {
 			return err
 		}
 		if historical {
+			r.historicalWorkflow = true
 			if report.SourceOriginSHA256() != "" {
 				// The marker alone cannot cache a verified checkpoint image.
 				r.sourceMarker = sourceWorkflowMarker{}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -119,9 +120,11 @@ func (r *reader) finish() error {
 		}
 		r.writer.clearSourceOverlay()
 		r.writer.records = nil
+		r.writer.nativeRecordSpool = nil
 		r.writer.identities = nil
 		r.writer.derived = nil
 		r.writer.blobs = nil
+		r.writer.nativeRestoreBlobs = nil
 		r.writer.allocators = nil
 		r.writer.parentCounters = nil
 		r.writer.bumps = nil
@@ -630,23 +633,108 @@ func (r *reader) Get(ctx context.Context, refs []driver.Ref) ([]driver.Record, e
 }
 
 func (r *reader) Blob(ctx context.Context, hash driver.Hash) ([]byte, error) {
+	input, size, err := r.OpenBlob(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	if size > int64(^uint(0)>>1) {
+		return nil, fmt.Errorf("postgres: blob exceeds addressable memory")
+	}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(input, data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (r *reader) OpenBlob(ctx context.Context, hash driver.Hash) (io.ReadCloser, int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.check(ctx); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if r.writer != nil {
 		if data, ok := r.writer.blobs[hash]; ok {
-			return append([]byte{}, data...), nil
+			return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 		}
 	}
-	var data []byte
-	err := r.sql.QueryRowContext(ctx, `SELECT value FROM plug_postgres.blobs WHERE hash=$1 AND revision<=$2`, string(hash), decimal(r.at)).Scan(&data)
+	var size int64
+	var chunked bool
+	err := r.sql.QueryRowContext(ctx, `
+		SELECT size,true FROM plug_postgres.stream_blobs WHERE hash=$1 AND revision<=$2
+		UNION ALL
+		SELECT octet_length(value)::bigint,false FROM plug_postgres.blobs
+		WHERE hash=$1 AND revision<=$2 AND NOT EXISTS (SELECT 1 FROM plug_postgres.stream_blobs WHERE hash=$1 AND revision<=$2)
+	`, string(hash), decimal(r.at)).Scan(&size, &chunked)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, driver.ErrNotFound
+		err = driver.ErrNotFound
 	}
-	return data, err
+	if err != nil {
+		return nil, 0, err
+	}
+	return &blobStream{reader: r, ctx: ctx, hash: hash, size: size, chunked: chunked}, size, nil
 }
+
+type blobStream struct {
+	reader          *reader
+	ctx             context.Context
+	hash            driver.Hash
+	size, offset    int64
+	chunked, closed bool
+	pending         []byte
+}
+
+func (b *blobStream) Read(dst []byte) (int, error) {
+	r := b.reader
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if b.closed {
+		return 0, driver.ErrTxClosed
+	}
+	if err := r.check(b.ctx); err != nil {
+		return 0, err
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if b.offset == b.size {
+		return 0, io.EOF
+	}
+	if len(b.pending) == 0 {
+		want := min(b.size-b.offset, blobChunkBytes)
+		var chunk []byte
+		var err error
+		if b.chunked {
+			err = r.sql.QueryRowContext(b.ctx, `SELECT value FROM plug_postgres.blob_chunks
+				WHERE hash=$1 AND ordinal=$2::integer AND octet_length(value)=$3`,
+				string(b.hash), b.offset/blobChunkBytes, want).Scan(&chunk)
+		} else {
+			err = r.sql.QueryRowContext(b.ctx, `SELECT substring(value FROM $2 FOR $3)
+				FROM plug_postgres.blobs WHERE hash=$1`, string(b.hash), b.offset+1, want).Scan(&chunk)
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if int64(len(chunk)) != want {
+			return 0, io.ErrUnexpectedEOF
+		}
+		b.pending = chunk
+	}
+	n := copy(dst, b.pending)
+	b.offset += int64(n)
+	b.pending = b.pending[n:]
+	return n, nil
+}
+
+func (b *blobStream) Close() error {
+	b.reader.mu.Lock()
+	defer b.reader.mu.Unlock()
+	b.closed, b.pending = true, nil
+	return nil
+}
+
+var _ driver.BlobStreamReader = (*reader)(nil)
 
 func (r *reader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
 	r.mu.Lock()

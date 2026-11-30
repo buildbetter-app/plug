@@ -13,13 +13,27 @@ const (
 	BeadsReference  = "9d6fff760b7a314b476539198504d77ce0959656"
 	Scope           = "offline-head-and-source-archives"
 	MaxArchiveBytes = 128 << 20
+	// MaxNativeHeadArchiveBytes is the typed ceiling for streamed live native
+	// head archives. Ordinary bounded archive readers keep MaxArchiveBytes.
+	MaxNativeHeadArchiveBytes = 2 << 30
+	// MaxNativeHeadIdentityBytes bounds the retained identity registry while a
+	// streamed head is authenticated. Marked restores still retain their
+	// existing migration-boundary refusal.
+	MaxNativeHeadIdentityBytes = 64 << 20
+	// MaxNativeWorkflowCheckpointMemberBytes bounds one encoded checkpoint
+	// member independently of the complete streamed archive ceiling.
+	MaxNativeWorkflowCheckpointMemberBytes = 256 << 20
 	// NativeAllocatorMember is the engine-neutral member carrying the complete
 	// allocator image captured at the archive's pinned incarnation/head.  It is
 	// intentionally separate from the legacy manifest Projects field: the
 	// latter belongs to the offline Beads converter and cannot prove native
 	// continuation state.
-	NativeAllocatorMember  = "allocator/snapshot.json"
-	NativeAllocatorVersion = "plug-native-allocator/1"
+	NativeAllocatorMember = "allocator/snapshot.json"
+	// NativeWorkflowCheckpointMember carries the mutable workflow provider's
+	// exact checkpoint generation and payload. It is separate from graph rows
+	// because the provider state is unversioned metadata.
+	NativeWorkflowCheckpointMember = "checkpoints/workflow.json"
+	NativeAllocatorVersion         = "plug-native-allocator/1"
 	// EdgeVersionTypedDependencies is the explicit successor producer contract.
 	// Format/schema/reference alone never enable local waits or conditional edges.
 	EdgeVersionTypedDependencies = 2

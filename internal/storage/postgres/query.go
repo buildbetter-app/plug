@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -375,6 +376,90 @@ func (r *reader) queryHead(ctx context.Context, kind any, hasKind bool, filter, 
 	return page, nil
 }
 
+func (r *reader) VisitNativeHeadRecords(ctx context.Context, maxBytes int, visit func(driver.Record) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	if r.writer != nil || r.at != mustRevision(r.meta.Head) {
+		return driver.ErrUnsupported
+	}
+	rows, err := r.sql.QueryContext(ctx, `SELECT ref,kind,revision::text,octet_length(body),
+		CASE WHEN octet_length(body)<=$1 THEN body END
+		FROM plug_postgres.records WHERE NOT deleted ORDER BY key`, maxBytes)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for index := uint64(0); rows.Next(); index++ {
+		var rawRef []byte
+		var revision string
+		var length uint64
+		var record driver.Record
+		if err := rows.Scan(&rawRef, &record.Kind, &revision, &length, &record.Body); err != nil {
+			return err
+		}
+		if length > uint64(maxBytes) {
+			err := &driver.ReverseJSONLimitError{Resource: "storage_row_bytes", Measured: length, Limit: uint64(maxBytes)}
+			return driver.LocateReverseJSONLimit(err, "records/native.ndjson", "$", index)
+		}
+		if err := decode(rawRef, &record.Ref); err != nil {
+			return err
+		}
+		n, err := parseCounter(revision)
+		if err != nil {
+			return err
+		}
+		record.Revision = model.Natural64(n)
+		if err := visit(record); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func (r *reader) VisitNativeVersions(ctx context.Context, ref driver.Ref, latest bool, maxBytes int, visit func(driver.Version) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	key, err := recordKey(ref)
+	if err != nil {
+		return err
+	}
+	query := `SELECT octet_length(value), CASE WHEN octet_length(value)<=$3 THEN value END
+		FROM plug_postgres.versions WHERE key=$1 AND revision<=$2 ORDER BY revision`
+	if latest {
+		query += " DESC LIMIT 1"
+	}
+	rows, err := r.sql.QueryContext(ctx, query, []byte(key), decimal(r.at), maxBytes)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for index := uint64(0); rows.Next(); index++ {
+		var size uint64
+		var raw []byte
+		var version driver.Version
+		if err := rows.Scan(&size, &raw); err != nil {
+			return err
+		}
+		if size > uint64(maxBytes) {
+			err := &driver.ReverseJSONLimitError{Resource: "storage_row_bytes", Measured: size, Limit: uint64(maxBytes)}
+			return driver.LocateReverseJSONLimit(err, "versions.ndjson", "$", index)
+		}
+		if err := decode(raw, &version); err != nil {
+			return err
+		}
+		if err := visit(version); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 func (r *reader) Versions(ctx context.Context, ref driver.Ref, p driver.PageReq) (driver.Page[driver.Version], error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -500,6 +585,38 @@ func (r *reader) IdempotencyByKey(ctx context.Context, principal, agent, method,
 
 func (r *reader) ReadSourceRecoveryReceipt(ctx context.Context, principal, agent, method, key string) (*driver.IdempotencyRecord, error) {
 	return r.readReceipt(ctx, principal, agent, method, key, driver.RetainSourceImportReceipt(ctx, method))
+}
+
+func (r *reader) NativeImportReceiptTime(ctx context.Context, principal, agent, key, requestHash string) (time.Time, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return time.Time{}, err
+	}
+	scope, err := scopeKey(principal, agent, "offline.restore.import", key)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var stamp sql.NullString
+	err = r.sql.QueryRowContext(ctx, `WITH selected AS MATERIALIZED (
+		SELECT revision, convert_from(value,'UTF8')::json AS receipt FROM plug_postgres.receipts
+		WHERE scope=$1 AND revision<=$2)
+		SELECT CASE WHEN revision>0 AND receipt->>'RequestHash'=$3 AND (receipt->'ResponsePending')::text='false' AND
+		receipt#>>'{Changeset,kind}'='restore' AND receipt#>>'{Changeset,incarnation}'=$4 AND
+		receipt#>>'{Changeset,idempotencyKey}'=$5 AND receipt#>>'{Changeset,revision}'=revision::text AND
+		receipt#>>'{Commit,revision}'=revision::text THEN receipt#>>'{Changeset,time}' END FROM selected`,
+		scope, decimal(r.at), requestHash, r.meta.Incarnation, key).Scan(&stamp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	when, err := time.Parse(time.RFC3339Nano, stamp.String)
+	if err != nil || when.IsZero() {
+		return time.Time{}, driver.ErrConflict
+	}
+	return when, nil
 }
 
 func (r *reader) readReceipt(ctx context.Context, principal, agent, method, key string, retainExpired bool) (*driver.IdempotencyRecord, error) {

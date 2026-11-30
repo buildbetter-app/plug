@@ -3,11 +3,12 @@ package restore
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 func TestNativeIdentityArchivePreservesRetirementsAndRefusesHeadRestore(t *testing.T) {
