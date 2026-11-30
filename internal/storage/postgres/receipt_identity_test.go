@@ -107,6 +107,47 @@ func TestReadReceiptHeadKeepsOnlyAttributionAndSurvivesNUL(t *testing.T) {
 			}
 		}
 	}
+
+	// Each member is the type the driver writes. Go's JSON decoder turns null into a
+	// zero value without error, so a null that read as false or "" would pass for a
+	// real value where the json cast and its operators required one: a pending flag
+	// must be the literal false (or true), a text member a string, a revision a
+	// number or a string, and none of them may be null, a boolean, an object or an
+	// array, whole or one byte at a time.
+	receipt := func(pending, requestHash, kind, revision string) string {
+		return `{"RequestHash":` + requestHash + `,"ResponsePending":` + pending +
+			`,"Changeset":{"kind":` + kind + `,"revision":` + revision + `},"Commit":{"revision":` + revision + `}}`
+	}
+	if head, err := readReceiptHead(strings.NewReader(receipt("false", `"h"`, `"restore"`, `8`))); err != nil || head.pending || !head.pendingSeen || head.requestHash != "h" || head.changesetRevision != "8" {
+		t.Fatalf("a well-typed receipt was refused: head=%+v err=%v", head, err)
+	}
+	if head, err := readReceiptHead(strings.NewReader(receipt("true", `"h"`, `"restore"`, `"8"`))); err != nil || !head.pending || !head.pendingSeen || head.commitRevision != "8" {
+		t.Fatalf("a pending receipt with a string revision was refused: head=%+v err=%v", head, err)
+	}
+	for name, bad := range map[string]string{
+		"ResponsePending null":         receipt("null", `"h"`, `"restore"`, `8`),
+		"ResponsePending as a string":  receipt(`"false"`, `"h"`, `"restore"`, `8`),
+		"ResponsePending as a number":  receipt("0", `"h"`, `"restore"`, `8`),
+		"ResponsePending as an array":  receipt("[]", `"h"`, `"restore"`, `8`),
+		"ResponsePending as an object": receipt("{}", `"h"`, `"restore"`, `8`),
+		"RequestHash null":             receipt("false", "null", `"restore"`, `8`),
+		"RequestHash as a number":      receipt("false", "1", `"restore"`, `8`),
+		"RequestHash as a boolean":     receipt("false", "false", `"restore"`, `8`),
+		"kind null":                    receipt("false", `"h"`, "null", `8`),
+		"kind as a number":             receipt("false", `"h"`, "7", `8`),
+		"revision null":                receipt("false", `"h"`, `"restore"`, "null"),
+		"revision as a boolean":        receipt("false", `"h"`, `"restore"`, "true"),
+		"revision as an array":         receipt("false", `"h"`, `"restore"`, "[]"),
+		"Changeset null":               `{"RequestHash":"h","ResponsePending":false,"Changeset":null,"Commit":{"revision":8}}`,
+		"Commit null":                  `{"RequestHash":"h","ResponsePending":false,"Changeset":{"kind":"restore"},"Commit":null}`,
+		"a repeated pending null":      `{"ResponsePending":false,"ResponsePending":null}`,
+	} {
+		for _, source := range []io.Reader{strings.NewReader(bad), iotest.OneByteReader(strings.NewReader(bad))} {
+			if head, err := readReceiptHead(source); err == nil {
+				t.Fatalf("%s was accepted: head=%+v", name, head)
+			}
+		}
+	}
 }
 
 func TestReceiptInvocationIdentityEncoding(t *testing.T) {

@@ -646,15 +646,14 @@ func readReceiptHead(source io.Reader) (receiptHead, error) {
 	err := readJSONObject(dec, func(name string) error {
 		switch name {
 		case "RequestHash":
-			return readJSONScalar(dec, &head.requestHash)
+			return readJSONScalar(dec, &head.requestHash, false)
 		case "ResponsePending":
-			head.pendingSeen = true
-			return dec.Decode(&head.pending)
+			return readJSONBool(dec, &head.pending, &head.pendingSeen)
 		case "Changeset":
-			return readJSONFields(dec, map[string]*string{"kind": &head.kind, "incarnation": &head.incarnation,
-				"idempotencyKey": &head.key, "revision": &head.changesetRevision, "time": &head.stamp})
+			return readJSONFields(dec, map[string]jsonField{"kind": {&head.kind, false}, "incarnation": {&head.incarnation, false},
+				"idempotencyKey": {&head.key, false}, "revision": {&head.changesetRevision, true}, "time": {&head.stamp, false}})
 		case "Commit":
-			return readJSONFields(dec, map[string]*string{"revision": &head.commitRevision})
+			return readJSONFields(dec, map[string]jsonField{"revision": {&head.commitRevision, true}})
 		}
 		return skipJSONValue(dec)
 	})
@@ -693,27 +692,53 @@ func readJSONObject(dec *json.Decoder, field func(name string) error) error {
 	return nil
 }
 
+// jsonField is a member kept as text. A revision is a JSON number or a decimal
+// string; every other member the driver writes is a string, and is read as one.
+type jsonField struct {
+	into   *string
+	number bool
+}
+
 // readJSONFields keeps the named scalar members of the object at the decoder.
-func readJSONFields(dec *json.Decoder, want map[string]*string) error {
+func readJSONFields(dec *json.Decoder, want map[string]jsonField) error {
 	return readJSONObject(dec, func(name string) error {
-		if into, ok := want[name]; ok {
-			return readJSONScalar(dec, into)
+		if field, ok := want[name]; ok {
+			return readJSONScalar(dec, field.into, field.number)
 		}
 		return skipJSONValue(dec)
 	})
 }
 
-// readJSONScalar reads a string or a number as its text.
-func readJSONScalar(dec *json.Decoder, into *string) error {
+// readJSONScalar reads a string, or a number too when allowed, as its text. Null,
+// a boolean, an object and an array are errors: none of them is a value to keep.
+func readJSONScalar(dec *json.Decoder, into *string, number bool) error {
 	token, err := dec.Token()
 	switch value := token.(type) {
 	case string:
 		*into = value
 	case json.Number:
+		if !number {
+			return jsonShapeError(err, "a string")
+		}
 		*into = value.String()
 	default:
-		return jsonShapeError(err, "a string or a number")
+		if number {
+			return jsonShapeError(err, "a string or a number")
+		}
+		return jsonShapeError(err, "a string")
 	}
+	return err
+}
+
+// readJSONBool reads a literal true or false. Null decodes into a Go bool without
+// error and would pass as false, so the token is checked, not decoded.
+func readJSONBool(dec *json.Decoder, into, seen *bool) error {
+	token, err := dec.Token()
+	value, ok := token.(bool)
+	if !ok {
+		return jsonShapeError(err, "a boolean")
+	}
+	*into, *seen = value, true
 	return err
 }
 
