@@ -1,0 +1,45 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "pgtransfer",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/buildbetter-app/plugs/internal/storage/pgtransfer",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/scopemigration",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sourceindex",
+        "//internal/storage/sqlite",
+        "@com_github_jackc_pgx_v5//:pgx",
+        "@com_github_jackc_pgx_v5//pgconn:pgconn",
+        "@com_github_jackc_pgx_v5//stdlib:stdlib",
+    ],
+)
+
+# The real-PostgreSQL cases run against a disposable server. Without
+# PLUG_PGTRANSFER_TEST_DSN each starts its own owned loopback PostgreSQL through
+# //internal/testclock, so none is skipped. To use an existing server instead,
+# pass an administrative postgres:// URL in PLUG_PGTRANSFER_TEST_DSN
+# (bazel --test_env).
+go_test(
+    name = "pgtransfer_test",
+    srcs = glob(["*_test.go"]),
+    embed = [":pgtransfer"],
+    env_inherit = ["PLUG_PGTRANSFER_TEST_DSN"],
+    size = "large",
+    tags = ["exclusive", "local", "requires-network"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/scopemigration",
+        "//internal/storage/conformance",
+        "//internal/storage/conformance/sourceactivation",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+        "//internal/testclock",
+        "@com_github_jackc_pgx_v5//:pgx",
+        "@com_github_jackc_pgx_v5//pgconn:pgconn",
+    ],
+)
