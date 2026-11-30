@@ -172,19 +172,31 @@ func TestChunkAuditAcceptsAWholeBlobAndRefusesEveryBreak(t *testing.T) {
 	})
 }
 
-func TestStreamBlobMetadataMustCarryASHA256Identity(t *testing.T) {
-	good := []any{newTestBlob(1, 5, 1).hash, int64(3), int64(5)}
+// The stream_blobs plane reads hash, revision, stream_size, typeof(data) and
+// length(data) of a chunked blob.
+func TestStreamBlobMetadataMustCarryASHA256IdentityAndNoInlineData(t *testing.T) {
+	hash := newTestBlob(1, 5, 1).hash
+	good := []any{hash, int64(3), int64(5), "blob", int64(0)}
 	if _, err := convertStreamBlob(good); err != nil {
 		t.Fatal(err)
 	}
 	for name, raw := range map[string][]any{
-		"a short identity":     {"abc", int64(3), int64(5)},
-		"an upper-case digest": {"ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789", int64(3), int64(5)},
-		"a non-hex digest":     {"zz" + newTestBlob(1, 5, 1).hash[2:], int64(3), int64(5)},
+		"a short identity":                 {"abc", int64(3), int64(5), "blob", int64(0)},
+		"an upper-case digest":             {"ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789", int64(3), int64(5), "blob", int64(0)},
+		"a non-hex digest":                 {"zz" + hash[2:], int64(3), int64(5), "blob", int64(0)},
+		"one byte of inline data":          {hash, int64(3), int64(5), "blob", int64(1)},
+		"an empty TEXT value, not a BLOB":  {hash, int64(3), int64(5), "text", int64(0)},
+		"a NULL data value":                {hash, int64(3), int64(5), "null", nil},
+		"an integer value in data":         {hash, int64(3), int64(5), "integer", int64(1)},
+		"a data length that is not a size": {hash, int64(3), int64(5), "blob", "x"},
 	} {
 		if _, err := convertStreamBlob(raw); !errors.Is(err, ErrSourceInconsistent) {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+	// A row from a query that did not select the data check is not a row at all.
+	if _, err := convertStreamBlob(good[:3]); err == nil || errors.Is(err, ErrSourceInconsistent) {
+		t.Fatalf("a short row must be a conversion fault, got %v", err)
 	}
 }
 
@@ -331,6 +343,42 @@ func TestSchemaFourRefusesAnyStoreThatIsNotExactlyWhatARestoreWrites(t *testing.
 			t.Fatalf("chunk rows that no schema 3 plane carries: %v", err)
 		}
 	})
+}
+
+// A chunked blob keeps its bytes only in blob_chunks, and its data column is the
+// empty BLOB a native restore writes. The chunked row is projected without data,
+// so inline bytes beside chunks would be dropped without a trace; the source is
+// refused instead, however valid its chunks are.
+func TestSchemaFourRefusesAChunkedBlobCarryingInlineData(t *testing.T) {
+	ctx := testContext(t)
+	chunked := newTestBlob(0, chunkBytes+1234, 4)
+	for name, statement := range map[string]string{
+		"extra inline bytes":                      `UPDATE blobs SET data=X'aa' WHERE hash=?`,
+		"the chunked blob's own bytes inline too": `UPDATE blobs SET data=zeroblob(8) WHERE hash=?`,
+		"an empty TEXT value instead of a BLOB":   `UPDATE blobs SET data='' WHERE hash=?`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := emptyFixture(t)
+			upgradeToStreamed(t, path, nil, []testBlob{chunked})
+			src, err := openSource(ctx, path, false, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = planeRows(t, ctx, src, "stream_blobs"); err != nil {
+				t.Fatalf("an untouched chunked blob was refused: %v", err)
+			}
+			src.close()
+			execSQLite(t, path, statement, chunked.hash)
+			src, err = openSource(ctx, path, false, time.Now())
+			if err != nil {
+				t.Fatalf("the structure is valid, the source must open: %v", err)
+			}
+			defer src.close()
+			if _, err = planeRows(t, ctx, src, "stream_blobs"); !errors.Is(err, ErrSourceInconsistent) {
+				t.Fatalf("a chunked blob with inline data was read: %v", err)
+			}
+		})
+	}
 }
 
 func TestEveryChunkedBlobTableIsMappedAndOwned(t *testing.T) {
@@ -532,5 +580,37 @@ func TestTransferRefusesACorruptSourceChunkAndLeavesTheTargetEmpty(t *testing.T)
 	}
 	if err := AssertTargetEmpty(ctx, dsn); err != nil {
 		t.Fatalf("the refused transfer left data behind: %v", err)
+	}
+}
+
+// A chunked blob whose data column holds bytes, though every chunk is valid, would
+// have those bytes dropped without a trace. The transfer refuses it and commits
+// nothing, and a verification of a target made from the clean source refuses the
+// same source once it carries the bytes, instead of reporting parity.
+func TestTransferAndVerifyRefuseAChunkedBlobCarryingInlineData(t *testing.T) {
+	ctx := testContext(t)
+	dsn := freshTarget(t)
+	fx := buildMultiRevisionStore(t, ctx)
+	chunked := newTestBlob(5, chunkBytes+1234, 8)
+	upgradeToStreamed(t, fx.path, nil, []testBlob{chunked})
+	// Refused before anything is published.
+	execSQLite(t, fx.path, `UPDATE blobs SET data=X'aa' WHERE hash=?`, chunked.hash)
+	if _, err := Transfer(ctx, Options{SQLitePath: fx.path, PostgresDSN: dsn}); !errors.Is(err, ErrSourceInconsistent) {
+		t.Fatalf("a chunked blob with inline data was transferred: %v", err)
+	}
+	if err := AssertTargetEmpty(ctx, dsn); err != nil {
+		t.Fatalf("the refused transfer left data behind: %v", err)
+	}
+	// The clean source transfers and verifies; the same source with the bytes added
+	// back is then refused by Verify as inconsistent, not as a parity mismatch.
+	execSQLite(t, fx.path, `UPDATE blobs SET data=X'' WHERE hash=?`, chunked.hash)
+	options := Options{SQLitePath: fx.path, PostgresDSN: dsn}
+	if _, err := TransferAndVerify(ctx, options); err != nil {
+		t.Fatalf("the clean chunked source: %v", err)
+	}
+	execSQLite(t, fx.path, `UPDATE blobs SET data=X'aa' WHERE hash=?`, chunked.hash)
+	receipt, err := Verify(ctx, options)
+	if !errors.Is(err, ErrSourceInconsistent) || errors.Is(err, ErrParityMismatch) || (receipt != nil && receipt.Verified) {
+		t.Fatalf("verify of a chunked blob with inline data: receipt=%+v err=%v", receipt, err)
 	}
 }

@@ -202,7 +202,10 @@ func planes() []plane {
 			srcSQL: `SELECT hash, rev, data FROM blobs`, srcSQLStreamed: `SELECT hash, rev, data FROM blobs WHERE stream_size IS NULL`,
 			convert: genericConvert(blobCols)},
 		{name: "stream_blobs", dst: "stream_blobs", cols: streamBlobCols, srcTables: []string{"blobs"}, streamedOnly: true,
-			srcSQL: `SELECT hash, rev, stream_size FROM blobs WHERE stream_size IS NOT NULL`, convert: convertStreamBlob},
+			// typeof and length ride along so the converter can refuse a chunked blob whose
+			// data column is not exactly an empty BLOB: its inline bytes would be dropped.
+			srcSQL:  `SELECT hash, rev, stream_size, typeof(data), length(data) FROM blobs WHERE stream_size IS NOT NULL`,
+			convert: convertStreamBlob},
 		{name: "blob_chunks", dst: "blob_chunks", cols: blobChunkCols, srcTables: []string{"blob_chunks"}, streamedOnly: true,
 			srcSQL: `SELECT hash, ordinal, data FROM blob_chunks ORDER BY hash, ordinal`, audit: auditBlobChunks,
 			convert: genericConvert(blobChunkCols)},

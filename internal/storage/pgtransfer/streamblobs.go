@@ -32,13 +32,28 @@ var (
 // emptyBlobHash is the identity of a zero-length blob, which has no chunks.
 var emptyBlobHash = hex.EncodeToString(func() []byte { sum := sha256.Sum256(nil); return sum[:] }())
 
-// convertStreamBlob maps a chunked blob's metadata row. The identity of a blob is
-// the lowercase hexadecimal SHA-256 of its bytes, and the audit of its chunks
-// compares against it, so anything else is refused here.
+// convertStreamBlob maps a chunked blob's metadata row, read as hash, revision,
+// stream_size, typeof(data) and length(data). A chunked blob keeps its bytes only
+// in blob_chunks and its data column is exactly an empty BLOB, as a native restore
+// writes it; the row is projected without data, so any other value would drop
+// inline bytes silently and is refused here. The identity of a blob is the
+// lowercase hexadecimal SHA-256 of its bytes, and the audit of its chunks compares
+// against it, so anything else is refused too.
 func convertStreamBlob(raw []any) (row, error) {
-	r, err := genericConvert(streamBlobCols)(raw)
+	if len(raw) != len(streamBlobCols)+2 {
+		return nil, fmt.Errorf("scanned %d columns, want %d", len(raw), len(streamBlobCols)+2)
+	}
+	r, err := genericConvert(streamBlobCols)(raw[:len(streamBlobCols)])
 	if err != nil {
 		return nil, err
+	}
+	kind, err := rawBytes(raw[len(streamBlobCols)])
+	if err != nil {
+		return nil, fmt.Errorf("column data: %w", err)
+	}
+	size, err := rawUint(raw[len(streamBlobCols)+1])
+	if string(kind) != "blob" || err != nil || size != 0 {
+		return nil, inconsistent("streamed blob %q has inline data (a %s of %v bytes); a chunked blob's data must be an empty BLOB", r[0].b, kind, raw[len(streamBlobCols)+1])
 	}
 	if !validBlobHash(string(r[0].b)) {
 		return nil, inconsistent("streamed blob %q does not carry a SHA-256 identity", r[0].b)

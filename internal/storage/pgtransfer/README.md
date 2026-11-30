@@ -87,9 +87,13 @@ store must be empty.
 
 A blob with `stream_size IS NULL` is inline, whatever its size: it is one row and
 one value, even at tens of megabytes, and a batch holds it alone if it alone
-exceeds `--batch-bytes`. A blob with a `stream_size` has an empty `data` column and
-its bytes in `blob_chunks`, in chunks of exactly 1 MiB but the last, numbered
-from zero. As it reads the chunk rows, the tool proves, one chunk at a time and in
+exceeds `--batch-bytes`. A blob with a `stream_size` has its bytes in
+`blob_chunks`, in chunks of exactly 1 MiB but the last, numbered from zero, and
+its `data` column must be exactly an empty BLOB (`typeof(data) = 'blob'` and
+`length(data) = 0`), as a native restore writes it. Any other value, an empty TEXT
+included, is refused (`ErrSourceInconsistent`, in `transfer` and in `verify`),
+because the chunked row is copied without `data` and inline bytes would be dropped
+silently. As it reads the chunk rows, the tool proves, one chunk at a time and in
 constant memory, that the chunks of every such blob are contiguous, are the right
 sizes, add up to `stream_size`, and hash to the blob's SHA-256 identity, the
 blobs that have no chunk rows included. A chunk that does not match its blob
@@ -318,14 +322,16 @@ and never echoes an unknown command or argument.
 chunk audit (a missing, short, extra, reordered or changed chunk, a size that does
 not match, a blob whose chunks are not together, a chunk of an inline blob), a
 schema 4 store opened and split into its inline, chunked and chunk planes, the
-refusals of a schema 4 store that is not exactly what a restore writes, and an
-oversized single row sent alone in a batch. Against PostgreSQL: a freshly
+refusals of a schema 4 store that is not exactly what a restore writes (including
+a chunked blob whose `data` column holds any bytes), and an oversized single row
+sent alone in a batch. Against PostgreSQL: a freshly
 provisioned schema (with `stream_blobs` and `blob_chunks`) is admitted and a row in
 either makes the target occupied; inline blobs, one larger than `--batch-bytes`,
 and chunked blobs, one of several chunks and one empty, transfer byte for byte and
 read back through the stock reader; verification fails on the exact plane for a
-changed, missing or extra chunk or a wrong size; and a corrupt source chunk is
-refused with the target left empty.
+changed, missing or extra chunk or a wrong size; and a corrupt source chunk, or a
+chunked blob carrying inline bytes, is refused with the target left empty (and by
+`verify`).
 
 `pgtransfer_test.go` and `hardening_test.go` have unit tests that need no server
 (canonical cells, digests, redaction, query-field encoding, unknown-table refusal,
