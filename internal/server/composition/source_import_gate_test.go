@@ -55,7 +55,7 @@ func sourcePlaneArchiveForTest(t *testing.T) ([]byte, *dumpformat.Archive) {
 	if err := json.Unmarshal(bytes.TrimSpace(members["records/edge.ndjson"]), &edge); err != nil {
 		t.Fatal(err)
 	}
-	edge["source"].(map[string]any)["fields"].(map[string]any)["depends_on_wisp_id"] = nil
+	edge["source"].(map[string]any)["fields"].(map[string]any)[dumpformat.EphemeralDependencyTargetField] = nil
 	edgeBytes, err := json.Marshal(edge)
 	if err != nil {
 		t.Fatal(err)
@@ -72,11 +72,14 @@ func sourcePlaneArchiveForTest(t *testing.T) ([]byte, *dumpformat.Archive) {
 	members["manifest.json"] = append(manifestBytes, '\n')
 	var output bytes.Buffer
 	writer := tar.NewWriter(&output)
-	names := make([]string, 0, len(members))
+	names := make([]string, 0, len(members)-1)
 	for name := range members {
-		names = append(names, name)
+		if name != "manifest.json" {
+			names = append(names, name)
+		}
 	}
 	sort.Strings(names)
+	names = append([]string{"manifest.json"}, names...)
 	for _, name := range names {
 		member := members[name]
 		if err := writer.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(member)), Typeflag: tar.TypeReg, Format: tar.FormatUSTAR}); err != nil {
