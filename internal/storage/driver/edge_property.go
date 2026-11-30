@@ -41,6 +41,38 @@ type EdgePropertyCatalog struct {
 	RelationOverlays map[string]map[string]map[string][]ontology.EdgePropertyIndex
 	Base             map[string][]ontology.EdgePropertyIndex
 	Overlays         map[string]map[string][]ontology.EdgePropertyIndex
+	EndpointStatus   *ScopeEndpointStatusPolicy `json:",omitempty"`
+}
+
+// ScopeEndpointStatusPolicy groups statuses by their admission to every
+// effective scope declaration. Types outside the map cannot be scope targets.
+// A nil policy (an older epoch) only permits exact status equality.
+type ScopeEndpointStatusPolicy struct {
+	Classes map[string]map[string]string
+}
+
+func (p *ScopeEndpointStatusPolicy) Equivalent(typ, before, after string) bool {
+	if before == after || p == nil || p.Classes == nil || before == "" || after == "" {
+		return before == after
+	}
+	classes, scoped := p.Classes[typ]
+	if !scoped {
+		return true
+	}
+	a, knownBefore := classes[before]
+	b, knownAfter := classes[after]
+	return knownBefore && knownAfter && a == b
+}
+
+func (p *ScopeEndpointStatusPolicy) Clone() *ScopeEndpointStatusPolicy {
+	if p == nil {
+		return nil
+	}
+	out := &ScopeEndpointStatusPolicy{Classes: maps.Clone(p.Classes)}
+	for typ, classes := range p.Classes {
+		out.Classes[typ] = maps.Clone(classes)
+	}
+	return out
 }
 
 func (c EdgePropertyCatalog) Effective(project string) map[string][]ontology.EdgePropertyIndex {
@@ -110,7 +142,10 @@ type EdgePropertySource struct {
 }
 
 type EdgePropertyBuild struct {
-	ReadySource         model.Ref // protected ontology record used to maintain ordered rows
+	ReadySource model.Ref // protected ontology record used to maintain ordered rows
+	// MaintainClosure allows later commits to carry the closure forward when
+	// they preserve its typed endpoints and membership edges.
+	MaintainClosure     bool
 	PublicationDigest   string
 	Base                CoreSnapshotExpectation
 	OntologyDigest      string
@@ -218,20 +253,38 @@ type ScopeReadyReader interface {
 	SelectScopeReady(context.Context, ScopeReadyQuery) (ScopeReadyPage, error)
 }
 
+// EdgePropertyReceiptProgress authenticates a workflow checkpoint advance
+// whose item and relation sections were proven unchanged by the receipt-only
+// envelope check. It is live reader evidence and never part of the immutable
+// edge-property installation digest.
+type EdgePropertyReceiptProgress struct {
+	StoreID           StoreID
+	Incarnation       string
+	PublicationDigest string
+	Installation      model.Revision
+	Namespace         string
+	Base, Through     uint64
+}
+
 type EdgePropertyCertificate struct {
 	// ObservedInventory is the complete current snapshot to fence a dependent
 	// write. It is separate from the immutable installation and its digest.
-	ObservedInventory   map[string]uint64 `json:"-"`
-	PublicationDigest   string
-	StoreID             StoreID
-	Incarnation         string
-	Revision            model.Revision // pinned reader revision
-	Generation          model.Revision // ontology publication that built this index
-	ClosureThrough      model.Revision `json:"-"` // inclusive certified topology interval; zero means installation revision only
+	ObservedInventory map[string]uint64 `json:"-"`
+	PublicationDigest string
+	StoreID           StoreID
+	Incarnation       string
+	Revision          model.Revision // pinned reader revision
+	Generation        model.Revision // ontology publication that built this index
+	// ClosureThrough is the inclusive certified topology interval; zero means the
+	// installation revision only. A current view extends it while the membership
+	// inputs remain covered.
+	ClosureThrough      model.Revision             `json:"-"`
+	EndpointStatus      *ScopeEndpointStatusPolicy `json:"-"`
 	OntologyDigest      string
 	DefinitionsDigest   string
 	ProviderGenerations map[string]uint64
-	Metadata            *checkpointmeta.Contract `json:"metadata,omitempty"`
+	Metadata            *checkpointmeta.Contract     `json:"metadata,omitempty"`
+	ReceiptProgress     *EdgePropertyReceiptProgress `json:"-"`
 }
 
 // Lookup chooses the declaration in Project's effective catalog and matches

@@ -51,6 +51,7 @@ func (w *Writer) checkWorkflowGuard(ctx context.Context, p *prepared) error {
 		return errStale
 	}
 	p.checkpointReads[expectation.Key] = expectation.Expected
+	p.workflowHeadFence = p.proposal.Meta.Method == "bead.close"
 	return nil
 }
 

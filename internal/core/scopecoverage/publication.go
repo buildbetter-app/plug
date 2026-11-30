@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -40,10 +41,12 @@ type Input struct {
 const CurrentReadyProjection = "plug/scope-ready/2"
 
 type Certificate struct {
-	ClosureThrough                                                    model.Revision           `json:"-"` // observed from the storage epoch, never asserted by the source
-	PublicationDigest                                                 string                   `json:"-"` // set only after independent epoch verification
-	Metadata                                                          *checkpointmeta.Contract `json:"metadata,omitempty"`
-	MigrationRevision                                                 model.Revision           `json:"migrationRevision,omitempty"`
+	ClosureThrough                                                    model.Revision                    `json:"-"` // observed from the storage epoch, never asserted by the source
+	PublicationDigest                                                 string                            `json:"-"` // set only after independent epoch verification
+	EndpointStatus                                                    *driver.ScopeEndpointStatusPolicy `json:"-"`
+	SourceRevision                                                    model.Revision                    `json:"sourceRevision,omitempty"`
+	Metadata                                                          *checkpointmeta.Contract          `json:"metadata,omitempty"`
+	MigrationRevision                                                 model.Revision                    `json:"migrationRevision,omitempty"`
 	Version                                                           string
 	Source                                                            model.Ref
 	Revision                                                          model.Revision
@@ -61,6 +64,7 @@ type Publication struct {
 	cert       Certificate
 	properties driver.EdgePropertyBuild
 	rows       []driver.DerivedRow
+	inventory  map[string]uint64
 }
 
 func (c Certificate) CoversReady() bool {
@@ -116,11 +120,78 @@ func indexes(doc ontology.Document) (map[string][]ontology.EdgePropertyIndex, ma
 	return kinds, relations
 }
 
+func endpointStatusPolicy(snapshot ontology.Snapshot, projects []string) *driver.ScopeEndpointStatusPolicy {
+	var effective []ontology.Effective
+	var docs []ontology.Document
+	scopes := map[string][]ontology.ScopeType{}
+	for _, project := range projects {
+		e := snapshot.Effective(project)
+		doc := e.Document()
+		effective = append(effective, e)
+		docs = append(docs, doc)
+		for _, name := range slices.Sorted(maps.Keys(doc.ScopeTypes)) {
+			scope := doc.ScopeTypes[name]
+			if !scope.Archived {
+				scopes[scope.NodeType] = append(scopes[scope.NodeType], scope)
+			}
+		}
+	}
+	policy := &driver.ScopeEndpointStatusPolicy{Classes: make(map[string]map[string]string, len(scopes))}
+	for typ, definitions := range scopes {
+		classes := map[string]string{}
+		for _, doc := range docs {
+			for _, status := range doc.Workflows[doc.Types[typ].Workflow].Statuses {
+				if _, known := classes[status]; known {
+					continue
+				}
+				var class strings.Builder
+				for _, e := range effective {
+					for _, def := range definitions {
+						if e.AdmitsScopeNode(def, typ, status) {
+							class.WriteByte('1')
+						} else {
+							class.WriteByte('0')
+						}
+					}
+				}
+				classes[status] = class.String()
+			}
+		}
+		policy.Classes[typ] = classes
+	}
+	return policy
+}
+
 func Build(in Input) (*Publication, error) { return BuildContext(context.Background(), in) }
 func BuildContext(ctx context.Context, in Input) (*Publication, error) {
+	return buildContext(ctx, in, nil)
+}
+
+// BuildRefresh publishes derived coverage for an existing protected source.
+// The inventory fence describes the pre-image and the inputs describe the
+// complete post-image. Both are checked by the encompassing graph transaction.
+func BuildRefresh(ctx context.Context, in Input, inventory map[string]uint64) (*Publication, error) {
+	if inventory == nil {
+		return nil, driver.ErrUnsupported
+	}
+	return buildContext(ctx, in, inventory)
+}
+
+func buildContext(ctx context.Context, in Input, inventory map[string]uint64) (*Publication, error) {
 	n, err := in.Base.Head.Uint64()
-	if err != nil || n == ^uint64(0) || model.Natural64(n+1) != in.Source.Revision || in.Base.StoreID == "" || in.Base.Incarnation == "" ||
+	if err != nil || n == ^uint64(0) || in.Base.StoreID == "" || in.Base.Incarnation == "" ||
 		in.Source.Kind != "ontology" || !protectedRef(in.Source.Ref) || !validHash(in.ProviderDigest) || in.ProviderGenerations == nil {
+		return nil, driver.ErrUnsupported
+	}
+	revision := model.Natural64(n + 1)
+	var sourceRevision model.Revision
+	if inventory != nil {
+		source, err := in.Source.Revision.Uint64()
+		if err != nil || source == 0 || source > n {
+			return nil, driver.ErrUnsupported
+		}
+		sourceRevision = in.Source.Revision
+	} else if revision != in.Source.Revision {
 		return nil, driver.ErrUnsupported
 	}
 	generation, ok := in.ProviderGenerations[in.WorkflowNamespace]
@@ -140,6 +211,7 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		RelationOverlays: map[string]map[string]map[string][]ontology.EdgePropertyIndex{},
 	}
 	projects := append([]string{""}, slices.Sorted(maps.Keys(source.Overlays))...)
+	catalog.EndpointStatus = endpointStatusPolicy(snapshot, projects)
 	nodes := slices.Clone(in.Nodes)
 	partitions := map[string]string{}
 	for i := range nodes {
@@ -162,9 +234,9 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		byOverlay[overlay] = append(byOverlay[overlay], edge)
 	}
 	cert := Certificate{MigrationRevision: snapshot.MigrationRevision(), Version: "plug/scope-coverage/1", StoreID: in.Base.StoreID, Incarnation: in.Base.Incarnation, Source: in.Source.Ref,
-		Revision: in.Source.Revision, SourceDigest: driver.EdgePropertyBodyDigest(in.Source.Body), OntologyDigest: snapshot.Digest(), WorkflowNamespace: in.WorkflowNamespace,
+		Revision: revision, SourceRevision: sourceRevision, SourceDigest: driver.EdgePropertyBodyDigest(in.Source.Body), OntologyDigest: snapshot.Digest(), WorkflowNamespace: in.WorkflowNamespace,
 		ProviderDigest: in.ProviderDigest, ProviderGenerations: maps.Clone(in.ProviderGenerations), Metadata: in.Metadata.Clone(), ClosureDigests: map[string]string{}}
-	p := new(Publication)
+	p := &Publication{inventory: maps.Clone(inventory)}
 	for _, project := range projects {
 		document := snapshot.Effective(project).Document()
 		if len(document.ScopeTypes) != 0 || len(document.ScopeRelations) != 0 {
@@ -180,7 +252,7 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 	readyNodes := ordinaryReadyNodes(in.ReadyNodes, in.Sources)
 	var ready []driver.ScopeReadyProjection
 	for _, project := range projects {
-		binding := scopeclosure.Binding{StoreID: string(in.Base.StoreID), Incarnation: in.Base.Incarnation, Revision: in.Source.Revision, OntologyRevision: in.Source.Revision, Overlay: project, WorkflowGeneration: generation}
+		binding := scopeclosure.Binding{StoreID: string(in.Base.StoreID), Incarnation: in.Base.Incarnation, Revision: revision, OntologyRevision: in.Source.Revision, Overlay: project, WorkflowGeneration: generation}
 		image, err := scopeclosure.BuildContext(ctx, snapshot, binding, nodes, byOverlay[project], scopeclosure.PublicationLimits())
 		if err != nil {
 			return nil, err
@@ -200,7 +272,7 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		if err != nil {
 			return nil, err
 		}
-		p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, in.Source.Revision, "closure", project), Value: raw})
+		p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, revision, "closure", project), Value: raw})
 	}
 	if catalog.ScopePoints {
 		for _, src := range in.Sources {
@@ -210,10 +282,11 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 			if src.Namespace != in.WorkflowNamespace || src.Source.ID != src.Anchor.ID || generation == 0 {
 				return nil, scopeclosure.ErrCoverage
 			}
-			p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, in.Source.Revision, "provider-node", src.Source.ID), Value: slices.Clone(src.ProviderNode)})
+			p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, revision, "provider-node", src.Source.ID), Value: slices.Clone(src.ProviderNode)})
 		}
 	}
 	build := driver.EdgePropertyBuild{Base: in.Base, OntologyDigest: snapshot.Digest(), Catalog: catalog, Sources: in.Sources, ScopeReady: ready, ReadySource: in.Source.Ref, ProviderGenerations: in.ProviderGenerations, Metadata: in.Metadata}
+	build.MaintainClosure = true
 	p.properties, err = build.Clone()
 	if err != nil {
 		return nil, err
@@ -239,7 +312,7 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		return nil, err
 	}
 	p.properties.PublicationDigest = certificateHash(raw)
-	p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, in.Source.Revision, "certificate", ""), Value: raw})
+	p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, revision, "certificate", ""), Value: raw})
 	return p, nil
 }
 
@@ -267,6 +340,9 @@ func (p *Publication) Fence(ctx context.Context, tx driver.WriteTx) error {
 	if !ok {
 		return driver.ErrUnsupported
 	}
+	if p.inventory != nil {
+		return fence.ExpectCheckpointInventory(ctx, p.inventory)
+	}
 	sources := driver.CheckpointSources{Contributors: p.cert.ProviderGenerations, Metadata: p.cert.Metadata}
 	return fence.ExpectCheckpointInventory(ctx, sources.Complete())
 }
@@ -286,6 +362,9 @@ func (p *Publication) Stage(ctx context.Context, tx driver.WriteTx) error {
 		return err
 	}
 	if len(rows) != 1 || rows[0].Kind != "ontology" || !protectedRef(rows[0].Ref) || rows[0].Ref.ID != p.cert.Source.ID || driver.EdgePropertyBodyDigest(rows[0].Body) != p.cert.SourceDigest {
+		return scopeclosure.ErrCoverage
+	}
+	if p.cert.SourceRevision != "" && rows[0].Revision != p.cert.SourceRevision {
 		return scopeclosure.ErrCoverage
 	}
 	if err := writer.StageEdgePropertyIndex(ctx, p.properties); err != nil {
@@ -311,18 +390,25 @@ func readRow(ctx context.Context, r Reader, key string, rev model.Revision) ([]b
 	return states[0].Derived.Value, nil
 }
 
-func readCertificate(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot) (Certificate, string, error) {
+func readCertificate(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot, publication model.Revision) (Certificate, string, error) {
 	var cert Certificate
 	view := r.Snapshot()
 	if view.At == nil || source.Kind != "ontology" || !protectedRef(source.Ref) {
 		return cert, "", scopeclosure.ErrCoverage
 	}
-	data, err := readRow(ctx, r, rowKey(source.Ref, source.Revision, "certificate", ""), source.Revision)
+	if order, err := publication.Compare(source.Revision); err != nil || order < 0 {
+		return cert, "", scopeclosure.ErrCoverage
+	}
+	data, err := readRow(ctx, r, rowKey(source.Ref, publication, "certificate", ""), publication)
 	if err != nil {
 		return cert, "", err
 	}
 	err = json.Unmarshal(data, &cert)
-	if err != nil || cert.Version != "plug/scope-coverage/1" || (!cert.Source.IsID() || cert.Source.ID != source.Ref.ID || cert.Source.Branch.String() != source.Ref.Branch.String()) || cert.SourceDigest != driver.EdgePropertyBodyDigest(source.Body) || cert.Revision != source.Revision ||
+	sourceRevision := cert.SourceRevision
+	if sourceRevision == "" {
+		sourceRevision = cert.Revision
+	}
+	if err != nil || cert.Version != "plug/scope-coverage/1" || (!cert.Source.IsID() || cert.Source.ID != source.Ref.ID || cert.Source.Branch.String() != source.Ref.Branch.String()) || cert.SourceDigest != driver.EdgePropertyBodyDigest(source.Body) || cert.Revision != publication || sourceRevision != source.Revision ||
 		cert.MigrationRevision != compiled.MigrationRevision() || cert.OntologyDigest != compiled.Digest() || cert.StoreID == "" || cert.Incarnation != view.Incarnation || !validHash(cert.ProviderDigest) || !validHash(cert.ProjectionDigest) {
 		return Certificate{}, "", scopeclosure.ErrCoverage
 	}
@@ -372,12 +458,15 @@ func VerifyDefinitions(ctx context.Context, r Reader, source driver.Record, snap
 }
 
 func verifiedCertificate(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot, evidenceAt func(context.Context, string) (driver.EdgePropertyCertificate, error)) (Certificate, error) {
-	cert, hash, err := readCertificate(ctx, r, source, compiled)
+	view := r.Snapshot()
+	if view.At == nil {
+		return Certificate{}, scopeclosure.ErrCoverage
+	}
+	evidence, err := evidenceAt(ctx, compiled.Digest())
 	if err != nil {
 		return Certificate{}, err
 	}
-	view := r.Snapshot()
-	evidence, err := evidenceAt(ctx, compiled.Digest())
+	cert, hash, err := readCertificate(ctx, r, source, compiled, evidence.Generation)
 	if err != nil {
 		return Certificate{}, err
 	}
@@ -386,6 +475,8 @@ func verifiedCertificate(ctx context.Context, r Reader, source driver.Record, co
 	}
 	cert.ClosureThrough = evidence.ClosureThrough
 	cert.PublicationDigest = hash
+	cert.ClosureThrough = evidence.ClosureThrough
+	cert.EndpointStatus = evidence.EndpointStatus
 	return cert, nil
 }
 
@@ -394,7 +485,38 @@ func verifiedCertificate(ctx context.Context, r Reader, source driver.Record, co
 func matchesEpoch(evidence driver.EdgePropertyCertificate, cert Certificate, hash string, at model.Revision) bool {
 	return evidence.PublicationDigest == hash && validHash(hash) && evidence.StoreID == cert.StoreID && evidence.Incarnation == cert.Incarnation && evidence.Revision == at &&
 		evidence.Generation == cert.Revision && evidence.DefinitionsDigest == cert.DefinitionsDigest && evidence.OntologyDigest == cert.OntologyDigest &&
-		maps.Equal(evidence.ProviderGenerations, cert.ProviderGenerations) && evidence.Metadata.Equal(cert.Metadata)
+		providerGenerationsMatch(evidence, cert, hash) && evidence.Metadata.Equal(cert.Metadata)
+}
+
+// providerGenerationsMatch keeps the exact contributor fence for graph
+// publications. A forward workflow generation is accepted only when the
+// storage driver supplies a receipt-only proof whose immutable item and
+// relation sections remain unchanged.
+func providerGenerationsMatch(evidence driver.EdgePropertyCertificate, cert Certificate, hash string) bool {
+	if maps.Equal(evidence.ProviderGenerations, cert.ProviderGenerations) {
+		return true
+	}
+	progress := evidence.ReceiptProgress
+	if progress == nil || cert.WorkflowNamespace == "" || progress.Namespace != cert.WorkflowNamespace || progress.PublicationDigest != hash || progress.StoreID != cert.StoreID || progress.Incarnation != cert.Incarnation || progress.Installation != cert.Revision || progress.Through <= progress.Base {
+		return false
+	}
+	installedWorkflowGeneration, installed := cert.ProviderGenerations[progress.Namespace]
+	evidenceWorkflowGeneration, observed := evidence.ProviderGenerations[progress.Namespace]
+	if !installed || !observed || installedWorkflowGeneration != progress.Base || evidenceWorkflowGeneration != progress.Through || evidence.ObservedInventory[progress.Namespace] != progress.Through {
+		return false
+	}
+	if len(evidence.ProviderGenerations) != len(cert.ProviderGenerations) {
+		return false
+	}
+	for namespace, generation := range cert.ProviderGenerations {
+		if namespace == progress.Namespace {
+			continue
+		}
+		if current, ok := evidence.ProviderGenerations[namespace]; !ok || current != generation {
+			return false
+		}
+	}
+	return true
 }
 
 // ClosureCovers checks the installation revision without assuming that
@@ -476,7 +598,7 @@ func VerifyFieldDefinitions(ctx context.Context, r Reader, storeID driver.StoreI
 }
 
 func installedCertificate(ctx context.Context, r Reader, storeID driver.StoreID, source driver.Record, snapshot ontology.Snapshot) (Certificate, error) {
-	cert, hash, err := readCertificate(ctx, r, source, snapshot)
+	cert, hash, err := readCertificate(ctx, r, source, snapshot, source.Revision)
 	if err != nil {
 		return Certificate{}, err
 	}
@@ -518,11 +640,11 @@ func verifyImage(ctx context.Context, r Reader, source driver.Record, cert Certi
 	if !validHash(expected) {
 		return image, scopeclosure.ErrCoverage
 	}
-	raw, err := readRow(ctx, r, rowKey(source.Ref, source.Revision, "closure", overlay), source.Revision)
+	raw, err := readRow(ctx, r, rowKey(source.Ref, cert.Revision, "closure", overlay), cert.Revision)
 	if err != nil {
 		return image, err
 	}
-	binding := scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: cert.Revision, OntologyRevision: cert.Revision, Overlay: overlay, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
+	binding := scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: cert.Revision, OntologyRevision: source.Revision, Overlay: overlay, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
 	return scopeclosure.ReadStored(raw, binding, cert.OntologyDigest, expected, materialize)
 }
 
@@ -614,4 +736,45 @@ func projectReadyScopes(e ontology.Effective, image scopeclosure.Image, direct m
 		return cmp.Or(cmp.Compare(a.Relation, b.Relation), cmp.Compare(a.Target, b.Target), cmp.Compare(a.Index, b.Index))
 	})
 	return projections
+}
+
+// CheckpointSources exhaustively classifies the pinned inventory. The exact
+// generations of every key fence the graph commit. Only graph contributors
+// pin subsequent reads; metadata advances require a recognized owner codec.
+func CheckpointSources(ctx context.Context, inventory driver.CheckpointInventory, provider driver.CheckpointExpectation) (driver.CheckpointSources, error) {
+	var zero driver.CheckpointSources
+	if inventory == nil || provider.Key != driver.SourcePlaneWorkflowNamespaceV1 || provider.StoreID == "" || provider.Incarnation != inventory.Snapshot().Incarnation {
+		return zero, driver.ErrUnsupported
+	}
+	keys, err := inventory.CheckpointKeys()
+	if err != nil {
+		return zero, err
+	}
+	metadata := checkpointmeta.CoreOwners()
+	s := driver.CheckpointSources{Contributors: map[string]uint64{provider.Key: 0}, Metadata: &metadata}
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		cp, err := inventory.SourcePlaneCheckpoint(key)
+		if err != nil {
+			return zero, err
+		}
+		if cp.Generation == 0 {
+			return zero, driver.ErrCheckpointConflict
+		}
+		if key == provider.Key {
+			s.Contributors[key] = cp.Generation
+			continue
+		}
+		owner, ok := metadata.Owner(key)
+		if !ok || owner.Validate(key, cp.Payload) != nil {
+			return zero, fmt.Errorf("%w: unauthenticated checkpoint namespace or payload", driver.ErrUnsupported)
+		}
+		metadata.Observed[key] = cp.Generation
+	}
+	if s.Contributors[provider.Key] != provider.Expected {
+		return zero, driver.ErrCheckpointConflict
+	}
+	return s, nil
 }

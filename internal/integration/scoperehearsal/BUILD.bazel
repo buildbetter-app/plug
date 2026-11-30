@@ -50,6 +50,8 @@ go_test(
         "//internal/core/pipeline",
         "//internal/core/recordimage",
         "//internal/core/restore",
+        "//internal/core/scopeclosure",
+        "//internal/core/scopecoverage",
         "//internal/core/scopemigration",
         "//internal/core/scopeprojection",
         "//internal/core/service",

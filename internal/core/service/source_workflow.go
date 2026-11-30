@@ -349,6 +349,31 @@ func sourceDeleteBatchHasSourceEdits(source *sourceWorkflow, cs model.ChangeSet,
 	return false
 }
 
+// A named ordinary close has no provider operation to stage. Imported aliases
+// and active workflow IDs still use the ordered source participant.
+func (source *sourceWorkflow) namedOrdinaryClose(cs model.ChangeSet, meta model.WriteMeta) bool {
+	if meta.Method != "bead.close" || len(cs.Ops) != 1 || cs.Ops[0].Kind != model.OpClose || cs.Ops[0].Close == nil {
+		return false
+	}
+	ordinary := func(ref model.Ref) bool {
+		return ref.IsID() && ref.Branch.IsZero() && !workflowRef(ref) && !source.addresses[sourceAddress{meta.Project, ref.ID}]
+	}
+	if !ordinary(cs.Ops[0].Close.Target) {
+		return false
+	}
+	for _, expect := range cs.Expect {
+		if !ordinary(expect.Ref) {
+			return false
+		}
+	}
+	for _, expect := range cs.Ops[0].Close.Expect {
+		if !ordinary(expect.Ref) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) sourcePreparation(source *sourceWorkflow, by model.PrincipalRef, cs model.ChangeSet, meta model.WriteMeta) pipeline.SourcePreparation {
 	cs.Expect = append([]model.Precondition(nil), cs.Expect...)
 	return func(ctx context.Context, reader driver.Reader, prepare func(pipeline.SourceOperationHandler) error) (pipeline.SourcePublication, error) {

@@ -22,6 +22,7 @@ import (
 type propertyEpoch struct {
 	observed                             map[string]uint64
 	receiptProgress                      *ReceiptProgress
+	closureThrough                       uint64
 	Generation, Through, RelationThrough uint64
 	ClosureThrough, RankThrough          uint64
 	ReadySourceID                        string
@@ -77,15 +78,17 @@ func (d Dialect) propertyEpoch(ctx context.Context, sqlTx SQL, inc string, at ui
 	// Those epochs retain exact-generation reads until explicitly rebuilt.
 	if len(providers) > 0 && providers[0] == '[' {
 		var source []propertyProviderState
-		if err := json.Unmarshal(providers, &source); err != nil || len(source) != 1 || source[0].Metadata == nil {
+		if err := json.Unmarshal(providers, &source); err != nil || len(source) != 1 || source[0].Metadata == nil && source[0].ClosureThrough == 0 {
 			return e, false, driver.ErrUnsupported
 		}
 		e.Sources, e.receiptProgress = source[0].CheckpointSources, source[0].ReceiptProgress
+		e.closureThrough = source[0].ClosureThrough
 	} else if err := json.Unmarshal(providers, &e.Sources.Contributors); err != nil {
 		return e, false, err
 	}
 	digest, err := e.Catalog.Digest()
-	if err != nil || digest != e.Definitions || !digestOK(e.Ontology) || e.Publication != "" && !digestOK(e.Publication) {
+	if err != nil || digest != e.Definitions || !digestOK(e.Ontology) || e.Publication != "" && !digestOK(e.Publication) ||
+		e.closureThrough != 0 && (e.closureThrough < e.Generation || e.closureThrough > e.Through) {
 		return e, false, fmt.Errorf("%w: invalid persisted edge index definition", driver.ErrUnsupported)
 	}
 	return e, true, nil
@@ -180,11 +183,33 @@ func (d Dialect) PropertyCoverage(ctx context.Context, tx SQL, meta driver.Meta,
 	if requireRelations && at > e.RelationThrough {
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
+	if requireRelations {
+		return e.coverageCertificate(meta, at), nil
+	}
 	return e.certificate(meta, at), nil
 }
 
 func (e propertyEpoch) certificate(meta driver.Meta, at uint64) driver.EdgePropertyCertificate {
 	return driver.EdgePropertyCertificate{ClosureThrough: model.Natural64(e.ClosureThrough), ObservedInventory: e.observed, PublicationDigest: e.Publication, StoreID: meta.StoreID, Incarnation: meta.Incarnation, Revision: model.Natural64(at), Generation: model.Natural64(e.Generation), OntologyDigest: e.Ontology, DefinitionsDigest: e.Definitions, ProviderGenerations: e.Sources.Contributors, Metadata: e.Sources.Metadata}
+}
+
+func (e propertyEpoch) coverageCertificate(meta driver.Meta, at uint64) driver.EdgePropertyCertificate {
+	c := e.certificate(meta, at)
+	if e.closureThrough >= at && e.closureThrough != 0 {
+		c.ClosureThrough = c.Revision
+		c.EndpointStatus = e.Catalog.EndpointStatus
+	}
+	if e.receiptProgress == nil || !e.receiptProgress.Covers(c) {
+		return c
+	}
+	c.ProviderGenerations = maps.Clone(c.ProviderGenerations)
+	c.ProviderGenerations[e.receiptProgress.Namespace] = e.receiptProgress.Through
+	c.ReceiptProgress = &driver.EdgePropertyReceiptProgress{
+		StoreID: e.receiptProgress.StoreID, Incarnation: e.receiptProgress.Incarnation,
+		PublicationDigest: e.receiptProgress.Publication, Installation: e.receiptProgress.Installation,
+		Namespace: e.receiptProgress.Namespace, Base: e.receiptProgress.Base, Through: e.receiptProgress.Through,
+	}
+	return c
 }
 
 // PropertyInstallation reads the exact persisted epoch, even when its current
@@ -352,15 +377,14 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			return err
 		}
 		e = propertyEpoch{Generation: at, Through: at, RelationThrough: at, Ontology: build.OntologyDigest, Definitions: defs, Publication: build.PublicationDigest, Catalog: build.Catalog, Sources: sourcesByOwner}
+		if build.MaintainClosure {
+			e.closureThrough = at
+		}
 		catalog, err := json.Marshal(e.Catalog)
 		if err != nil {
 			return err
 		}
-		var wire any = e.Sources.Contributors
-		if e.Sources.Metadata != nil {
-			wire = []driver.CheckpointSources{e.Sources}
-		}
-		providers, err := json.Marshal(wire)
+		providers, err := e.encodeProviders()
 		if err != nil {
 			return err
 		}
@@ -371,7 +395,7 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			return err
 		}
 		sources = build.Sources
-		if HasRelationIndexes(e.Catalog) || build.ReadySource.ID != "" {
+		if HasRelationIndexes(e.Catalog) || build.ReadySource.ID != "" || e.closureThrough != 0 {
 			var states [][]any
 			for _, s := range sources {
 				if token := EndpointKey(s); s.Namespace == "" && token != "" {
@@ -394,6 +418,13 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			admissionSnapshot = sync.OnceValues(func() (ontology.Snapshot, error) { return d.readyOntology(ctx, tx, e) })
 		}
 		relationReady := e.RelationThrough == head
+		closureReady := e.closureThrough != 0 && e.closureThrough == head
+		for id, r := range records {
+			if identities[id].Kind == "edge" || r != nil && r.Kind == "edge" || r == nil && identities[id].Kind == "bead" {
+				closureReady = false
+			}
+		}
+		overlayReady := closureReady
 		for id, r := range records {
 			if r == nil && identities[id].Kind == "bead" && (HasRelationIndexes(e.Catalog) || e.ReadySourceID != "") {
 				relationReady = false
@@ -411,7 +442,7 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			if err != nil {
 				return err
 			}
-			if r.Kind == "bead" && (HasRelationIndexes(e.Catalog) || e.ReadySourceID != "") {
+			if r.Kind == "bead" && (HasRelationIndexes(e.Catalog) || e.ReadySourceID != "" || closureReady) {
 				check := bindings{d: d}
 				where := "incarnation=" + check.add(meta.Incarnation) + " AND generation=" + check.add(d.revision(e.Generation)) + " AND anchor_key=" + check.add([]byte(id))
 				var token string
@@ -421,10 +452,19 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 				}
 				if err != nil {
 					relationReady = false
+					closureReady = false
 				} else {
-					var compatible bool
-					s, compatible = ReconcileEndpoint(token, s, *r, model.Natural64(at), admissionSnapshot)
-					relationReady = relationReady && compatible
+					// Either mechanism's own check may accept the change: the pure
+					// status-class policy of a maintained closure, or the reconcile
+					// against the protected ontology of a ready source.
+					compatible := EndpointUnchanged(token, &s, e.Catalog.EndpointStatus, overlayReady)
+					if !compatible {
+						s, compatible = ReconcileEndpoint(token, s, *r, model.Natural64(at), admissionSnapshot)
+					}
+					if !compatible {
+						relationReady = false
+						closureReady = false
+					}
 				}
 			}
 			sources = append(sources, s)
@@ -440,8 +480,17 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			}
 		}
 		relEnd := b.add(d.revision(e.RelationThrough))
+		query := "UPDATE " + d.table("edge_property_epochs") + " SET through_revision=" + end + ",relation_through=" + relEnd
+		if closureReady {
+			e.closureThrough = at
+			providers, marshalErr := e.encodeProviders()
+			if marshalErr != nil {
+				return marshalErr
+			}
+			query += ",providers=" + b.add(providers)
+		}
 		where := "incarnation=" + b.add(meta.Incarnation) + " AND generation=" + b.add(d.revision(e.Generation))
-		if _, err = tx.ExecContext(ctx, "UPDATE "+d.table("edge_property_epochs")+" SET through_revision="+end+",relation_through="+relEnd+" WHERE "+where, b.args...); err != nil {
+		if _, err = tx.ExecContext(ctx, query+" WHERE "+where, b.args...); err != nil {
 			return err
 		}
 	} else {
@@ -488,6 +537,9 @@ func (d Dialect) checkPropertySources(ctx context.Context, tx SQL, s driver.Chec
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, driver.ErrCheckpointConflict
 		}
+		if err == nil {
+			driver.ReportCheckpointPayload(ctx, key)
+		}
 		return raw, err
 	})
 }
@@ -497,6 +549,14 @@ func (d Dialect) checkPropertySources(ctx context.Context, tx SQL, s driver.Chec
 type propertyProviderState struct {
 	driver.CheckpointSources
 	ReceiptProgress *ReceiptProgress `json:"receiptProgress,omitempty"`
+	ClosureThrough  uint64           `json:"closureThrough,omitempty"`
+}
+
+func (e propertyEpoch) encodeProviders() ([]byte, error) {
+	if e.Sources.Metadata == nil && e.closureThrough == 0 {
+		return json.Marshal(e.Sources.Contributors)
+	}
+	return json.Marshal([]propertyProviderState{{CheckpointSources: e.Sources, ReceiptProgress: e.receiptProgress, ClosureThrough: e.closureThrough}})
 }
 
 // VerifyReceiptPublication runs inside the checkpoint CAS under the same Head
@@ -530,6 +590,9 @@ func (d Dialect) VerifyReceiptPublication(ctx context.Context, tx SQL, meta driv
 			b := bindings{d: d}
 			where := " WHERE key=" + b.add(d.key(key)) + " AND generation=" + b.add(d.revision(expected))
 			err := tx.QueryRowContext(ctx, "SELECT payload FROM "+d.table("checkpoints")+where, b.args...).Scan(&before.Payload)
+			if err == nil {
+				driver.ReportCheckpointPayload(ctx, key)
+			}
 			if errors.Is(err, sql.ErrNoRows) {
 				return driver.ErrCheckpointConflict
 			}
@@ -542,7 +605,8 @@ func (d Dialect) VerifyReceiptPublication(ctx context.Context, tx SQL, meta driv
 	if progress == nil {
 		return nil
 	}
-	providers, err := json.Marshal([]propertyProviderState{{CheckpointSources: e.Sources, ReceiptProgress: progress}})
+	e.receiptProgress = progress
+	providers, err := e.encodeProviders()
 	if err != nil {
 		return err
 	}

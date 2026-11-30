@@ -28,6 +28,13 @@ go_test(
     ],
 )
 
+go_test(
+    name = "scopecoverage_test",
+    srcs = ["publication_test.go"],
+    embed = [":scopecoverage"],
+    deps = ["//internal/core/model", "//internal/core/ontology", "//internal/storage/driver"],
+)
+
 filegroup(
     name = "lexicon_files",
     srcs = glob(["**"]),

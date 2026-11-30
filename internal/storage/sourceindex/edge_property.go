@@ -333,6 +333,27 @@ func EndpointKey(s driver.EdgePropertySource) string {
 	raw, _ := json.Marshal(endpointAdmission{Project: s.Project, State: *s.Endpoint, Relations: HasScopeRelations(s)})
 	return string(raw)
 }
+
+// Preserve the certified overlay for an unchanged endpoint whose migrated
+// record no longer stores a project. The stored status remains a representative
+// of its class for the lifetime of this epoch.
+func EndpointUnchanged(previous string, s *driver.EdgePropertySource, policy *driver.ScopeEndpointStatusPolicy, preserveOverlay bool) bool {
+	if previous == "" || s.Endpoint == nil {
+		return false
+	}
+	var admitted endpointAdmission
+	// Gaining or losing embedded membership relations changes the closure, even when
+	// the status class is the same.
+	if json.Unmarshal([]byte(previous), &admitted) != nil || admitted.State.Type != s.Endpoint.Type ||
+		admitted.State.Archived != s.Endpoint.Archived || admitted.Relations != HasScopeRelations(*s) ||
+		!policy.Equivalent(s.Endpoint.Type, admitted.State.Status, s.Endpoint.Status) {
+		return false
+	}
+	if preserveOverlay && s.Project == "" {
+		s.Project = admitted.Project
+	}
+	return admitted.Project == s.Project
+}
 func HasRelationIndexes(c driver.EdgePropertyCatalog) bool {
 	if len(c.Relations) > 0 {
 		return true

@@ -75,7 +75,7 @@ func (r *Runtime) newSourceProvider(ctx context.Context, binding driver.SourcePl
 			return nil
 		}
 	}
-	state, err := pluginhost.NewSourceRuntimeStateWithVerification(ctx, capability, r.Lease, binding, verify)
+	state, err := pluginhost.NewSourceRuntimeStateWithVerification(ctx, capability, r.Lease, binding, verify, r.Service.ScopeSourceAdmission)
 	if err != nil {
 		return nil, err
 	}

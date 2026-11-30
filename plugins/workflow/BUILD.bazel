@@ -6,6 +6,7 @@ go_library(
         "atomic.go",
         "batch_operations.go",
         "blocked_graph.go",
+        "close_cache.go",
         "cycle_snapshot.go",
         "listing.go",
         "native.go",
@@ -26,7 +27,7 @@ go_library(
 
 go_test(
     name = "workflow_test",
-    srcs = ["scope_inventory_test.go", "source_accounting_test.go", "source_reverse_size_test.go", "workflow_test.go"],
+    srcs = ["close_cache_test.go", "scope_inventory_test.go", "source_accounting_test.go", "source_reverse_size_test.go", "workflow_test.go"],
     embed = [":workflow"],
     deps = ["//internal/core/dumpformat", "//internal/core/model", "//internal/core/port", "//internal/storage/driver", "//pluginapi"],
 )

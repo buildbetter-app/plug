@@ -243,6 +243,7 @@ type Provider struct {
 	userContentGuard    func([]string) error
 	legacyItemAdmission func(context.Context) error
 	edgeValidatorSource func() EdgeValidator
+	closeCache          closeCache
 	mu                  sync.Mutex
 }
 
@@ -935,6 +936,7 @@ func (p *Provider) guardUserContent(kinds ...string) error {
 // A new incarnation cannot replay an old response, even when the checkpoint
 // namespace is restored into a fresh store.
 func (p *Provider) WithIdentity(plugin, instance, incarnation string) *Provider {
+	previousPlugin, previousInstance, previousIncarnation := p.plugin, p.instance, p.incarnation
 	if plugin != "" {
 		p.plugin = plugin
 	}
@@ -942,6 +944,9 @@ func (p *Provider) WithIdentity(plugin, instance, incarnation string) *Provider 
 		p.instance = instance
 	}
 	p.incarnation = incarnation
+	if previousPlugin != p.plugin || previousInstance != p.instance || previousIncarnation != incarnation {
+		p.clearCloseCache()
+	}
 	return p
 }
 
@@ -1061,6 +1066,7 @@ func (p *Provider) load(ctx context.Context) (persisted, pluginapi.Revision, err
 		if err != nil {
 			return persisted{}, "", p.mapSaveError(err)
 		}
+		p.clearCloseCache()
 	}
 	return value, revision, nil
 }
@@ -1086,10 +1092,11 @@ func (p *Provider) loadForIssuance(ctx context.Context) (persisted, pluginapi.Re
 			return persisted{}, "", false, err
 		}
 	}
-	next, err := p.state.Put(ctx, stateKey, issuanceReceiptCleanup{value}, revision)
+	next, err := p.state.Put(driver.WithWorkflowReceiptCheck(ctx), stateKey, issuanceReceiptCleanup{value}, revision)
 	if err != nil {
 		return persisted{}, "", false, p.mapSaveError(err)
 	}
+	p.clearCloseCache()
 	return value, next, next == revision, nil
 }
 
@@ -1129,7 +1136,10 @@ func (p *Provider) appendAudit(value *persisted, event string, receipt receiptSt
 }
 
 func (p *Provider) save(ctx context.Context, value persisted, revision pluginapi.Revision) error {
-	_, err := p.state.Put(ctx, stateKey, value, revision)
+	_, err := p.state.Put(driver.WithWorkflowReceiptCheck(ctx), stateKey, value, revision)
+	if err == nil {
+		p.clearCloseCache()
+	}
 	return err
 }
 
@@ -1139,6 +1149,9 @@ func (p *Provider) saveIssued(ctx context.Context, value persisted, revision plu
 		PutWorkflowItems(context.Context, string, any, pluginapi.Revision, []string, driver.WorkflowItemAdmission) (pluginapi.Revision, error)
 	}); ok {
 		_, err := store.PutWorkflowItems(ctx, stateKey, value, revision, ids, admission)
+		if err == nil {
+			p.clearCloseCache()
+		}
 		return err
 	}
 	value.issuedIDs = ids
@@ -1166,6 +1179,9 @@ func (p *Provider) saveWithResolver(ctx context.Context, value persisted, revisi
 		return fail("unsupported", "durable state cannot atomically fence core blocker observations")
 	}
 	_, err := guarded.PutAtHead(ctx, stateKey, value, revision, head)
+	if err == nil {
+		p.clearCloseCache()
+	}
 	return err
 }
 
@@ -1924,6 +1940,17 @@ func (p *Provider) OrdinaryBlockerSnapshot(ctx context.Context, by model.Princip
 // the same read-only checkpoint. The service combines child facts only for
 // actual close operations, leaving claim/readiness projections unchanged.
 func (p *Provider) OrdinaryCloseSnapshot(ctx context.Context, by model.PrincipalRef, ids []string, meta model.WriteMeta) (map[string]bool, map[string]bool, driver.CheckpointExpectation, error) {
+	return p.ordinaryCloseSnapshotAt(ctx, by, ids, meta, nil)
+}
+
+// OrdinaryCloseSnapshotAt pins the provider observation to the caller's core
+// writer head. A warm cache hit reads only namespace metadata and lets the
+// immediate writer transaction fence that generation without decoding bytes.
+func (p *Provider) OrdinaryCloseSnapshotAt(ctx context.Context, by model.PrincipalRef, ids []string, meta model.WriteMeta, head driver.CoreSnapshotExpectation) (map[string]bool, map[string]bool, driver.CheckpointExpectation, error) {
+	return p.ordinaryCloseSnapshotAt(ctx, by, ids, meta, &head)
+}
+
+func (p *Provider) ordinaryCloseSnapshotAt(ctx context.Context, by model.PrincipalRef, ids []string, meta model.WriteMeta, expectedHead *driver.CoreSnapshotExpectation) (map[string]bool, map[string]bool, driver.CheckpointExpectation, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// Without a declared workflow checkpoint capability or admitted binding,
@@ -1933,19 +1960,27 @@ func (p *Provider) OrdinaryCloseSnapshot(ctx context.Context, by model.Principal
 	}
 	// An ordinary pre-publication guard must never garbage collect or publish
 	// metadata on its own, including when the core write is later refused.
-	value, revision, err := p.observeState(ctx)
+	value, expectation, err := p.closeObservation(ctx, expectedHead)
 	if err != nil {
 		return nil, nil, driver.CheckpointExpectation{}, err
 	}
-	host, ok := p.state.(interface {
-		PrepareCheckpointExpectation(context.Context, string, pluginapi.Revision) (driver.CheckpointExpectation, error)
-	})
-	if !ok {
-		return nil, nil, driver.CheckpointExpectation{}, driver.ErrUnsupported
-	}
-	expectation, err := host.PrepareCheckpointExpectation(ctx, stateKey, revision)
-	if err != nil {
-		return nil, nil, driver.CheckpointExpectation{}, err
+	if expectation.Key == "" {
+		// Legacy adapters retain their existing full-image path. The metadata
+		// path above always returns a complete namespace expectation.
+		revision, revisionErr := p.state.Revision(ctx, stateKey)
+		if revisionErr != nil {
+			return nil, nil, driver.CheckpointExpectation{}, revisionErr
+		}
+		host, ok := p.state.(interface {
+			PrepareCheckpointExpectation(context.Context, string, pluginapi.Revision) (driver.CheckpointExpectation, error)
+		})
+		if !ok {
+			return nil, nil, driver.CheckpointExpectation{}, driver.ErrUnsupported
+		}
+		expectation, err = host.PrepareCheckpointExpectation(ctx, stateKey, revision)
+		if err != nil {
+			return nil, nil, driver.CheckpointExpectation{}, err
+		}
 	}
 	wanted := make(map[string]bool, len(ids))
 	for _, id := range ids {

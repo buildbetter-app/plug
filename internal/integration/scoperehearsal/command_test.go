@@ -1304,7 +1304,10 @@ func TestReopenedCutoverAllocatesAndResolvesNodeNames(t *testing.T) {
 
 func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) {
 	ctx := t.Context()
-	path, _, _ := migratedShadow(t, 1)
+	path, _, _ := migratedShadow(t, 1, func(source *ontology.Source) {
+		// An ephemeral checklist without an explicit type creates a task.
+		source.Base.Types["task"] = ontology.Type{Name: "Task", Workflow: "issue"}
+	})
 	store := openSQLite(t, path)
 	defer store.Close()
 	lease, err := store.Lease(ctx, "provider-after-r", driver.LeaseTTL)
@@ -1357,7 +1360,8 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	ownerCtx := rpc.WithPrincipal(ctx, owner)
 	foreignCtx := rpc.WithPrincipal(ctx, model.PrincipalRef{Kind: "user", ID: "user:visitor"})
 	const invokeKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	t.Run("ephemeral checklist requires atomic membership", func(t *testing.T) {
+	checkRefusal := func(t *testing.T, checklist []workflow.ChecklistItem, code, hint string) {
+		t.Helper()
 		// The portable identity member binds every spelling, retirement and
 		// node allocation counter. The workflow checkpoint owns the run,
 		// checklist, idempotency receipt and provider audit.
@@ -1389,27 +1393,32 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 			}
 		}
 		before := observe()
-		// The configured 'assigned' relation requires exactly one active
-		// membership for issue. Even the preceding unrestricted item must
-		// remain unissued if the second checklist item cannot be published.
-		checklist := []workflow.ChecklistItem{
-			{Label: "first", Title: "Allowed", Type: "team"},
-			{Label: "second", Title: "Needs a membership", Type: "issue"},
-		}
 		_, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": checklist}, invokeKey)
 		var refusal *wire.Error
-		if !errors.As(err, &refusal) || refusal.Data.Code != string(model.CodeUnsupported) || !strings.Contains(refusal.Data.Hint, "membership") {
-			t.Errorf("expected membership refusal, got %+v (%v)", refusal, err)
+		if !errors.As(err, &refusal) || refusal.Data.Code != code || !strings.Contains(refusal.Data.Hint, hint) {
+			t.Errorf("expected %s (%s), got %+v (%v)", code, hint, refusal, err)
 		}
 		if after := observe(); before != after {
 			t.Fatalf("refused checklist changed durable state: before=%+v after=%+v", before, after)
 		}
+	}
+	t.Run("ephemeral checklist requires atomic membership", func(t *testing.T) {
+		checkRefusal(t, []workflow.ChecklistItem{
+			{Label: "first", Title: "Allowed", Type: "team"},
+			{Label: "second", Title: "Needs a membership", Type: "issue"},
+		}, string(model.CodeUnsupported), "membership")
+	})
+	t.Run("ephemeral checklist requires a declared type", func(t *testing.T) {
+		checkRefusal(t, []workflow.ChecklistItem{
+			{Label: "first", Title: "Allowed", Type: "team"},
+			{Label: "second", Title: "Undeclared", Type: "missing"},
+		}, "invalid_params", "declared initial status")
 	})
 	// A permitted invocation under the same principal and key must still
 	// create its item and return the original result on retry.
 	result, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, invokeKey)
 	var created workflow.InvokeResult
-	if err != nil || json.Unmarshal(result.JSON, &created) != nil || len(created.Items) != 1 {
+	if err != nil || json.Unmarshal(result.JSON, &created) != nil || len(created.Items) != 1 || created.Items[0].Type != "task" {
 		t.Fatalf("invoke: %s %v", result.JSON, err)
 	}
 	id := created.Items[0].ID
@@ -1619,7 +1628,8 @@ func TestClosedWorkflowDemotionReservesItsTerminalIDWithTheOrdinaryDelete(t *tes
 	svc := service.New(store, lease, writer, service.WithOntology(runtime))
 	owner := model.PrincipalRef{Kind: "user", ID: "fixture"}
 	meta := model.WriteMeta{Project: "Current", IdempotencyKey: strings.Repeat("b", 32)}
-	ordinary, err := svc.Create(ctx, owner, service.CreateRequest{Type: "team", Name: "Finished", Fields: map[string]any{}}, meta)
+	const sourceType = "team"
+	ordinary, err := svc.Create(ctx, owner, service.CreateRequest{Type: sourceType, Name: "Finished", Fields: map[string]any{}}, meta)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1649,6 +1659,7 @@ func TestClosedWorkflowDemotionReservesItsTerminalIDWithTheOrdinaryDelete(t *tes
 		return provider.DemoteAtomic(ctx, owner, req, meta, func() (workflow.DemoteRequest, error) {
 			image := req
 			image.Title = "Finished"
+			image.Type = sourceType
 			image.Status = "closed"
 			return image, nil
 		}, func(_ workflow.DemoteResult, prepared workflow.PreparedState) error {

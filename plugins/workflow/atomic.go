@@ -193,9 +193,12 @@ func (s *stagedState) Put(ctx context.Context, key string, value any, expect plu
 	if !s.written {
 		s.expect = expect
 	}
-	// A staged cleanup can precede an item change. The storage adapter
-	// verifies the complete old-to-final transition at the single CAS.
-	s.checkWorkflowReceipts = s.checkWorkflowReceipts || driver.WorkflowReceiptCheckRequested(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+	// A staged cleanup can precede an item change. Every workflow namespace CAS is
+	// eligible for receipt-only coverage progress: graph-changing images fail the
+	// structural proof closed, while receipt-only images advance the verified
+	// progress marker atomically. The storage adapter verifies the complete
+	// old-to-final transition at the single CAS.
+	s.checkWorkflowReceipts = s.checkWorkflowReceipts || key == stateKey || driver.WorkflowReceiptCheckRequested(ctx, driver.SourcePlaneWorkflowNamespaceV1)
 	if image, ok := value.(persisted); ok {
 		s.fieldChanges = append(s.fieldChanges, image.fieldChanges...)
 	}

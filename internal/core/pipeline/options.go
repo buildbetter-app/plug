@@ -43,6 +43,7 @@ type config struct {
 	unmarkedReplay      bool
 	prefixResolver      PrefixResolver
 	coverage            ProtectedCoverageBuilder
+	coverageRefresh     CoverageRefreshBuilder
 	ontology            port.Ontology
 	audit               port.OntologyAudit
 	auditSet            bool

@@ -491,7 +491,12 @@ func (s *Service) workflowWriteGuard(ctx context.Context, proposal port.Proposed
 		}
 		return expectation, nil
 	}
-	blocked, children, expectation, err := s.workflowProvider().OrdinaryCloseSnapshot(ctx, proposal.Principal, ids, proposal.Meta)
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return driver.CheckpointExpectation{}, err
+	}
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: proposal.BaseRevision}
+	blocked, children, expectation, err := s.workflowProvider().OrdinaryCloseSnapshotAt(ctx, proposal.Principal, ids, proposal.Meta, head)
 	if err != nil {
 		return driver.CheckpointExpectation{}, err
 	}

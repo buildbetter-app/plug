@@ -510,7 +510,9 @@ internal/core/scopecoverage/BUILD.bazel
 internal/core/scopecoverage/direct.go
 internal/core/scopecoverage/direct_test.go
 internal/core/scopecoverage/publication.go
+internal/core/scopecoverage/publication_test.go
 internal/core/scopemigration/BUILD.bazel
+internal/core/scopemigration/coverage_refresh.go
 internal/core/scopemigration/images.go
 internal/core/scopemigration/migration_test.go
 internal/core/scopemigration/plan.go
@@ -2979,6 +2981,8 @@ plugins/workflow/BUILD.bazel
 plugins/workflow/atomic.go
 plugins/workflow/batch_operations.go
 plugins/workflow/blocked_graph.go
+plugins/workflow/close_cache.go
+plugins/workflow/close_cache_test.go
 plugins/workflow/cycle_snapshot.go
 plugins/workflow/listing.go
 plugins/workflow/manifest.json

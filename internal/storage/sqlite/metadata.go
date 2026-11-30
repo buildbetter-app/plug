@@ -200,6 +200,7 @@ func loadCheckpoint(ctx context.Context, q queryer, key string) (driver.Checkpoi
 		return driver.Checkpoint{}, nil
 	}
 	if err == nil {
+		driver.ReportCheckpointPayload(ctx, key)
 		value.Generation, err = strconv.ParseUint(generation, 10, 64)
 	}
 	return value, err

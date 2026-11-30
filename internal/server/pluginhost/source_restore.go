@@ -13,6 +13,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/pluginapi"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 const (
@@ -29,7 +30,7 @@ func NewSourceRuntimeState(ctx context.Context, store driver.WorkflowCheckpointS
 
 // NewSourceRuntimeStateWithVerification also verifies the logical bytes from
 // the same checkpoint observation used to bind the provider.
-func NewSourceRuntimeStateWithVerification(ctx context.Context, store driver.WorkflowCheckpointStore, lease driver.ActiveLease, binding driver.SourcePlaneProviderCommitV1, verify func([]byte) error) (pluginapi.DurableState, error) {
+func NewSourceRuntimeStateWithVerification(ctx context.Context, store driver.WorkflowCheckpointStore, lease driver.ActiveLease, binding driver.SourcePlaneProviderCommitV1, verify func([]byte) error, admission ...func(context.Context) (*workflow.ScopeSourceAdmission, error)) (pluginapi.DurableState, error) {
 	if store == nil || lease == nil {
 		return nil, driver.ErrUnsupported
 	}
@@ -44,6 +45,9 @@ func NewSourceRuntimeStateWithVerification(ctx context.Context, store driver.Wor
 	}
 	d := newDurableAccess(store, lease, "workflow", "default")
 	d.source = &binding
+	if len(admission) != 0 {
+		d.scopeAdmission = admission[0]
+	}
 	_, namespace, _, err := d.loadSource(ctx)
 	if err != nil {
 		return nil, err
@@ -216,6 +220,58 @@ func (d *durableAccess) ReadSourceRuntimeCheckpoint(ctx context.Context) (json.R
 	value := namespace.Values[sourceStateKey]
 	expectation := driver.CheckpointExpectation{StoreID: head.StoreID, Incarnation: head.Incarnation, Key: d.key, Expected: checkpoint.Generation}
 	return append(json.RawMessage(nil), value.Value...), pluginapi.Natural64(value.Revision), head, expectation, nil
+}
+
+// ReadSourceRuntimeCheckpointMetadata retains the authenticated origin and
+// reads only the generation. New source runtimes verify the initial image in
+// NewSourceRuntimeStateWithVerification before exposing this facade.
+func (d *durableAccess) ReadSourceRuntimeCheckpointMetadata(ctx context.Context) (driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error) {
+	if d.source == nil {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, driver.ErrUnsupported
+	}
+	if err := d.available(ctx); err != nil {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
+	}
+	// Source runtimes bind their checkpoint capability in d.store, the
+	// same store used by loadSource. d.workflow is for ordinary runtimes.
+	store, ok := d.store.(driver.SourcePlaneMetadataSnapshotStore)
+	metadata, metaOK := d.store.(interface {
+		Meta(context.Context) (driver.Meta, error)
+	})
+	if !ok || !metaOK {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, driver.ErrUnsupported
+	}
+	origin := d.source.Origin
+	meta, err := metadata.Meta(ctx)
+	if err != nil {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
+	}
+	if meta.StoreID != origin.StoreID || meta.Incarnation != origin.Incarnation {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, driver.ErrIncarnationChanged{From: origin.Incarnation, To: meta.Incarnation}
+	}
+	snapshot, err := store.ReadSourcePlaneSnapshotMetadata(ctx, driver.View{Branch: model.Natural64(0), Incarnation: origin.Incarnation}, []string{d.key})
+	if err != nil {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
+	}
+	defer snapshot.Close()
+	view := snapshot.Snapshot()
+	if view.At == nil || view.Incarnation != origin.Incarnation || !view.Branch.IsZero() {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, driver.ErrCheckpointConflict
+	}
+	generationReader, ok := snapshot.(driver.SourcePlaneCheckpointGeneration)
+	if !ok {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, driver.ErrUnsupported
+	}
+	generation, err := generationReader.SourcePlaneCheckpointGeneration(d.key)
+	if err != nil {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
+	}
+	if generation < origin.InitialGeneration {
+		return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, driver.ErrCheckpointConflict
+	}
+	head := driver.CoreSnapshotExpectation{StoreID: origin.StoreID, Incarnation: origin.Incarnation, Head: *view.At}
+	expectation := driver.CheckpointExpectation{StoreID: head.StoreID, Incarnation: head.Incarnation, Key: d.key, Expected: generation}
+	return head, expectation, nil
 }
 
 func (d *durableStateAccess) ReadSourceRuntime(ctx context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, error) {

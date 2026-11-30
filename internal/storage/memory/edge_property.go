@@ -22,14 +22,15 @@ type propertyPosting struct {
 	bySource, byTarget []propertyPair
 }
 type propertyRoot struct {
-	closureSource model.Ref
-	relationStale bool
-	endpoints     map[string]string
-	at            uint64
-	cert          driver.EdgePropertyCertificate
-	catalog       driver.EdgePropertyCatalog
-	anchors       map[propertyAnchor]map[sourceindex.PropertyFact]bool
-	buckets       map[string]propertyPosting
+	closureSource  model.Ref
+	relationStale  bool
+	endpoints      map[string]string
+	at             uint64
+	closureThrough uint64
+	cert           driver.EdgePropertyCertificate
+	catalog        driver.EdgePropertyCatalog
+	anchors        map[propertyAnchor]map[sourceindex.PropertyFact]bool
+	buckets        map[string]propertyPosting
 }
 
 func (t *transaction) StageEdgePropertyIndex(ctx context.Context, build driver.EdgePropertyBuild) error {
@@ -120,12 +121,15 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			return err
 		}
 		root.cert = driver.EdgePropertyCertificate{PublicationDigest: build.PublicationDigest, StoreID: next.meta.StoreID, Incarnation: next.meta.Incarnation, Generation: next.meta.Head, ClosureThrough: next.meta.Head, OntologyDigest: build.OntologyDigest, DefinitionsDigest: digest, ProviderGenerations: build.ProviderGenerations, Metadata: build.Metadata}
+		if build.MaintainClosure {
+			root.closureThrough = at
+		}
 		root.catalog = build.Catalog
 		root.closureSource = build.ReadySource
 		root.anchors = map[propertyAnchor]map[sourceindex.PropertyFact]bool{}
 		root.buckets = map[string]propertyPosting{}
 		newSources = build.Sources
-		if sourceindex.HasRelationIndexes(root.catalog) || root.closureSource.ID != "" {
+		if sourceindex.HasRelationIndexes(root.catalog) || root.closureSource.ID != "" || root.closureThrough != 0 {
 			root.endpoints = map[string]string{}
 			for _, s := range newSources {
 				if token := sourceindex.EndpointKey(s); s.Namespace == "" && token != "" {
@@ -143,8 +147,12 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 		}
 		root = *prior[len(prior)-1]
 		root.at = at
-		// A closure image may extend only from the immediately preceding
-		// certified Head. A later neutral commit cannot bridge a topology edit.
+		// Two mechanisms keep a certified closure across later commits, and a root
+		// is maintained by whichever its publication enabled. The ready-source
+		// mechanism may extend only from the immediately preceding certified Head
+		// and reconciles status changes against the protected ontology; the
+		// maintained-closure mechanism tracks its own interval and compares status
+		// classes. A later neutral commit cannot bridge a topology edit in either.
 		extendClosure = root.closureSource.ID != "" && root.cert.ClosureThrough == t.store.state.meta.Head
 		var admissionSnapshot func() (ontology.Snapshot, error)
 		if extendClosure {
@@ -167,8 +175,17 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 				})
 			}
 		}
+		closureReady := root.closureThrough != 0 && root.closureThrough == at-1
 		for id, r := range t.records {
-			if r == nil && t.store.state.kinds[id] == "bead" && root.endpoints != nil {
+			kind := t.store.state.kinds[id]
+			if kind == "edge" || r != nil && r.Kind == "edge" || r == nil && kind == "bead" {
+				closureReady = false
+			}
+		}
+		overlayReady := closureReady
+		for id, r := range t.records {
+			kind := t.store.state.kinds[id]
+			if r == nil && kind == "bead" && root.endpoints != nil {
 				root.relationStale = true
 			}
 			anchor := propertyAnchor{"", id}
@@ -188,16 +205,23 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 				return err
 			}
 			if root.endpoints != nil && r.Kind == "bead" {
-				var compatible bool
-				s, compatible = sourceindex.ReconcileEndpoint(root.endpoints[id], s, *r, next.meta.Head, admissionSnapshot)
+				compatible := sourceindex.EndpointUnchanged(root.endpoints[id], &s, root.catalog.EndpointStatus, overlayReady)
+				if !compatible {
+					s, compatible = sourceindex.ReconcileEndpoint(root.endpoints[id], s, *r, next.meta.Head, admissionSnapshot)
+				}
 				if !compatible {
 					root.relationStale = true
+					closureReady = false
 				}
 			}
 			if sourceindex.HasScopeRelations(s) {
 				extendClosure = false
+				closureReady = false
 			}
 			newSources = append(newSources, s)
+		}
+		if closureReady {
+			root.closureThrough = at
 		}
 		if len(removals) == 0 && len(newSources) == 0 && root.relationStale == prior[len(prior)-1].relationStale {
 			// A commit can advance Head without changing any indexed source
@@ -207,7 +231,9 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			if extendClosure && !root.relationStale {
 				root.cert.ClosureThrough = next.meta.Head
 			}
-			next.propertyRoots = append(prior[:len(prior):len(prior)], &root)
+			if root.closureSource.ID != "" || closureReady {
+				next.propertyRoots = append(prior[:len(prior):len(prior)], &root)
+			}
 			return nil
 		}
 		root.anchors = maps.Clone(root.anchors)
@@ -354,6 +380,21 @@ func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRel
 	for key := range c.ProviderGenerations {
 		if _, present := c.ObservedInventory[key]; !present {
 			c.ObservedInventory[key] = 0
+		}
+	}
+	if requireRelations {
+		if root.closureThrough != 0 && root.closureThrough >= r.at {
+			c.ClosureThrough = model.Natural64(r.at)
+			c.EndpointStatus = root.catalog.EndpointStatus.Clone()
+		}
+		if progress := r.state.receiptProgress; progress != nil && progress.Covers(root.cert) {
+			c.ProviderGenerations = maps.Clone(c.ProviderGenerations)
+			c.ProviderGenerations[progress.Namespace] = progress.Through
+			c.ReceiptProgress = &driver.EdgePropertyReceiptProgress{
+				StoreID: progress.StoreID, Incarnation: progress.Incarnation,
+				PublicationDigest: progress.Publication, Installation: progress.Installation,
+				Namespace: progress.Namespace, Base: progress.Base, Through: progress.Through,
+			}
 		}
 	}
 	c.Revision = model.Natural64(r.at)

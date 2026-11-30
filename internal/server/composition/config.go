@@ -33,6 +33,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/core/viewops"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
@@ -959,6 +961,9 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		}
 		return r.Service.ScopeSourceAdmission(ctx)
 	}
+	writerOptions = append(writerOptions, pipeline.WithCoverageRefresh(func(ctx context.Context, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation) (*scopecoverage.Publication, error) {
+		return scopemigration.PrepareCoverageRefresh(ctx, r.Store, base, changes, mutation, scopeAdmission)
+	}))
 	var coverage pipeline.ProtectedCoverageBuilder
 	// Additional plugin runtimes need their own authenticated relation inventory.
 	// The built-in workflow is the sole provider in this composition.

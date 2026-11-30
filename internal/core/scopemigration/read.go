@@ -375,13 +375,19 @@ func openStore(ctx context.Context, store IdentityStore, reader driver.Reader) (
 	if err != nil {
 		return nil, err
 	}
+	return openReplay(ctx, store, reader, seal, marker.Body)
+}
+
+func openReplay(ctx context.Context, store driver.Store, reader driver.Reader, seal Commitment, marker []byte) (*Replay, error) {
+	v := reader.Snapshot()
 	r := model.Natural64(seal.Revision)
 	origin := reader
 	if v.At.String() != r.String() {
-		origin, err = store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &r})
+		history, err := store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &r})
 		if err != nil {
 			return nil, err
 		}
+		origin = history
 		defer origin.Close()
 	}
 	mapping, err := getRecord(ctx, reader, MappingID, "migration")
@@ -408,7 +414,7 @@ func openStore(ctx context.Context, store IdentityStore, reader driver.Reader) (
 	if err != nil {
 		return nil, err
 	}
-	return Open(seal, marker.Body, mapping.Body, edgeBodies)
+	return Open(seal, marker, mapping.Body, edgeBodies)
 }
 
 // ReadOverlayContexts returns the member side of ReadOverlayBindings.
@@ -461,6 +467,10 @@ func ReadPinnedOverlayCatalog(ctx context.Context, store driver.Store, reader dr
 	if err != nil {
 		return OverlayCatalog{}, err
 	}
+	return readPinnedOverlayCatalog(ctx, reader, snapshot, provider, replay)
+}
+
+func readPinnedOverlayCatalog(ctx context.Context, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory, replay *Replay) (OverlayCatalog, error) {
 	v := reader.Snapshot()
 	head := driver.CoreSnapshotExpectation{StoreID: driver.StoreID(replay.seal.Pins.StoreID), Incarnation: v.Incarnation, Head: *v.At}
 	if err := provider.VerifySnapshot(reader, head); err != nil {

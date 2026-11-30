@@ -42,6 +42,19 @@ type SourcePlaneSnapshotStore interface {
 	ReadSourcePlaneSnapshot(context.Context, View, []string) (SourcePlaneSnapshot, error)
 }
 
+// SourcePlaneMetadataSnapshotStore pins the graph head and requested
+// checkpoint generations without reading checkpoint payloads. It is an
+// optional acceleration capability used by generation-pinned provider guards.
+type SourcePlaneMetadataSnapshotStore interface {
+	ReadSourcePlaneSnapshotMetadata(context.Context, View, []string) (SourcePlaneSnapshot, error)
+}
+
+// SourcePlaneCheckpointGeneration reads one generation from a pinned source
+// snapshot. Metadata snapshots intentionally do not expose payload bytes.
+type SourcePlaneCheckpointGeneration interface {
+	SourcePlaneCheckpointGeneration(string) (uint64, error)
+}
+
 type SourcePlaneSnapshot interface {
 	Reader
 	SourcePlaneCheckpoint(string) (Checkpoint, error)

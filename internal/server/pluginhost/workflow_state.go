@@ -156,6 +156,49 @@ func (d *durableAccess) ReadWorkflowRuntimeCheckpoint(ctx context.Context) (logi
 func (d *durableAccess) WorkflowFieldPublication() bool      { return true }
 func (d *durableStateAccess) WorkflowFieldPublication() bool { return true }
 
+// ReadWorkflowRuntimeCheckpointMetadata pins the current core head and
+// workflow namespace generation without reading the namespace payload. It is
+// the read side of the ordinary-close warm path.
+func (d *durableAccess) ReadWorkflowRuntimeCheckpointMetadata(ctx context.Context) (head driver.CoreSnapshotExpectation, expectation driver.CheckpointExpectation, err error) {
+	if d.source != nil {
+		return d.ReadSourceRuntimeCheckpointMetadata(ctx)
+	}
+	if err = d.available(ctx); err != nil {
+		return head, expectation, err
+	}
+	store, ok := d.workflow.(driver.SourcePlaneMetadataSnapshotStore)
+	metadata, metaOK := d.store.(interface {
+		Meta(context.Context) (driver.Meta, error)
+	})
+	if !ok || !metaOK {
+		return head, expectation, driver.ErrUnsupported
+	}
+	meta, err := metadata.Meta(ctx)
+	if err != nil {
+		return head, expectation, err
+	}
+	snapshot, err := store.ReadSourcePlaneSnapshotMetadata(ctx, driver.View{Branch: model.Natural64(0), Incarnation: meta.Incarnation}, []string{d.key})
+	if err != nil {
+		return head, expectation, err
+	}
+	defer func() { err = errors.Join(err, snapshot.Close()) }()
+	view := snapshot.Snapshot()
+	if view.At == nil || view.Incarnation != meta.Incarnation || !view.Branch.IsZero() {
+		return head, expectation, driver.ErrCheckpointConflict
+	}
+	generationReader, ok := snapshot.(driver.SourcePlaneCheckpointGeneration)
+	if !ok {
+		return head, expectation, driver.ErrUnsupported
+	}
+	generation, err := generationReader.SourcePlaneCheckpointGeneration(d.key)
+	if err != nil {
+		return head, expectation, err
+	}
+	head = driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: view.Incarnation, Head: *view.At}
+	expectation = driver.CheckpointExpectation{StoreID: head.StoreID, Incarnation: head.Incarnation, Key: d.key, Expected: generation}
+	return head, expectation, nil
+}
+
 // PrepareWorkflowItems binds the verified migration epoch (including absence)
 // to the namespace CAS. The joined graph writer locks and checks this marker
 // through publication.
@@ -204,6 +247,9 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 	}
 	if a.Migrated() {
 		for _, typ := range types {
+			if _, ok := a.effective.InitialStatus(typ); !ok {
+				return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "workflow item type requires a declared initial status"}}
+			}
 			if err := a.effective.CheckUnscopedCreation(typ); err != nil {
 				return nil, err
 			}
@@ -421,7 +467,7 @@ func (d *durableAccess) PutWorkflowItems(ctx context.Context, key string, value 
 	if len(m.ProviderIDs) == 0 {
 		err = d.publishLegacyWorkflow(ctx, m, head)
 	} else {
-		err = d.publishWorkflowItems(ctx, m)
+		err = scopemigration.PublishWorkflowCheckpoint(ctx, d.store.(driver.Store), d.lease, head, m, d.scopeAdmission, &head)
 	}
 	if err != nil {
 		return "", err

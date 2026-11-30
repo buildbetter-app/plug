@@ -2,12 +2,13 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "scopemigration",
-    srcs = ["images.go", "plan.go", "policy.go", "read.go", "replay.go", "scan.go", "types.go"],
+    srcs = ["coverage_refresh.go", "images.go", "plan.go", "policy.go", "read.go", "replay.go", "scan.go", "types.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/scopemigration",
     deps = [
         "//internal/core/model",
         "//internal/core/nativeprojection",
         "//internal/core/ontology",
+        "//internal/core/pipeline",
         "//internal/core/recordimage",
         "//internal/core/scopeclosure",
         "//internal/core/scopecoverage",
