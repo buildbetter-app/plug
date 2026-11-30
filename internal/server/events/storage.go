@@ -181,8 +181,9 @@ type Describer interface {
 }
 
 type HistoryMaterializer struct {
-	Store     ReadStore
-	Describer Describer
+	publication *publicationRead
+	Store       ReadStore
+	Describer   Describer
 	// ValidateBead binds an installed ontology to its exact content version.
 	ValidateBead func(context.Context, string, driver.Record) error
 }
@@ -273,7 +274,7 @@ func (m HistoryMaterializer) materializeChange(ctx context.Context, set model.Ch
 	}
 	change := set.Changes[index]
 	for _, path := range change.ChangedPaths {
-		if !validJSONPointer(path) {
+		if !validJSONPointer(path) && !(isCutover(set) && path == "*") {
 			return event, fmt.Errorf("committed changed path is not a JSON Pointer: %w", driver.ErrUnsupported)
 		}
 	}
@@ -301,6 +302,30 @@ func (m HistoryMaterializer) materializeChange(ctx context.Context, set model.Ch
 	if after != nil {
 		kind = after.Kind
 	}
+	images.before, images.after = before, after
+	if isCutover(set) {
+		return m.cutoverChange(ctx, set, change, before, after)
+	}
+	if kind == "edge" {
+		if err := m.requireScopeEpoch(ctx, set); err != nil {
+			return event, err
+		}
+		event = model.DurableEvent{
+			Principal: set.Principal, Chain: append([]string{}, set.Chain...),
+			SetBy: map[string]string{}, Cause: model.EventCause{Root: set.Incarnation + ":" + set.Revision.String(), Chain: []string{}},
+			Derived: set.Kind == model.ChangesetDerived,
+		}
+		if m.Describer != nil {
+			described, err := m.Describer.Describe(ctx, set, index, kind)
+			if err != nil {
+				return model.DurableEvent{}, err
+			}
+			event.SetBy, event.Cause = described.SetBy, described.Cause
+		} else if len(set.Mutators) != 0 || set.Principal.Kind == "plugin" {
+			return model.DurableEvent{}, fmt.Errorf("committed edge provenance unavailable: %w", driver.ErrUnsupported)
+		}
+		return projectScopeEdge(event, set.Revision, change, before, after)
+	}
 	var description Description
 	if m.Describer != nil {
 		description, err = m.Describer.Describe(ctx, set, index, kind)
@@ -310,7 +335,6 @@ func (m HistoryMaterializer) materializeChange(ctx context.Context, set model.Ch
 	if err != nil {
 		return event, err
 	}
-	images.before, images.after = before, after
 	beforeBody, err := body(before)
 	if err != nil {
 		return event, err

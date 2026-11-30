@@ -50,6 +50,7 @@ type watch struct {
 	openingCursor string
 	emittedCursor string
 	position      coreevents.Position
+	delivered     coreevents.Position
 	binding       Binding
 	closed        bool
 	closeErr      error
@@ -486,12 +487,26 @@ func (current *watch) open() error {
 			return err
 		}
 	}
+	delivered := coreevents.Position{Incarnation: binding.Incarnation}
+	if binding.scope != nil && current.request.From != "" && polled.position.Incarnation == binding.Incarnation {
+		cursorBinding, err := current.cursorBinding(binding)
+		if err != nil {
+			return err
+		}
+		from, err := current.manager.config.Events.Cursors.Decode(current.request.From, cursorBinding)
+		if err != nil {
+			return err
+		}
+		if from.Incarnation == binding.Incarnation {
+			delivered = from
+		}
+	}
 	current.mu.Lock()
 	current.binding, current.cursor, current.position = binding, polled.page.Cursor, polled.position
-	current.openingCursor = polled.page.Cursor
+	current.openingCursor, current.delivered = polled.page.Cursor, delivered
 	current.mu.Unlock()
 	kind := FrameSnapshot
-	if polled.page.Reset {
+	if polled.page.Reset && polled.page.ScopeTrigger == nil {
 		kind = FrameReset
 	}
 	frame := current.frame(kind, "", polled.page, polled.position, binding)
@@ -548,7 +563,7 @@ func (current *watch) step() error {
 	current.mu.Unlock()
 	binding, err := current.manager.binding(current.ctx, current.request)
 	if err != nil {
-		if current.request.Method == MethodViewWatch && isViewDeleted(err) {
+		if oldBinding.scope == nil && current.request.Method == MethodViewWatch && isViewDeleted(err) {
 			if polled, pollErr := current.poll(current.ctx, oldCursor, oldBinding); pollErr == nil {
 				if polled.page.Reset || len(polled.page.Events) != 0 {
 					return current.enqueue(current.frame(FrameReset, current.emittedCursor, polled.page, polled.position, oldBinding))
@@ -570,7 +585,7 @@ func (current *watch) step() error {
 		}
 		return current.replaceWithReset(reason, binding)
 	}
-	polled, err := current.poll(current.ctx, oldCursor, oldBinding)
+	polled, err := current.poll(current.ctx, oldCursor, binding)
 	if err != nil {
 		return err
 	}
@@ -586,7 +601,7 @@ func (current *watch) step() error {
 	from := current.emittedCursor
 	current.mu.Unlock()
 	kind := FrameDelta
-	if polled.page.Reset {
+	if polled.page.Reset && polled.page.ScopeTrigger == nil {
 		kind = FrameReset
 	}
 	return current.enqueue(current.frame(kind, from, polled.page, polled.position, binding))
@@ -603,8 +618,20 @@ func bindingChange(a, b Binding) string {
 	case a.PolicyVersion != b.PolicyVersion:
 		return "policy_changed"
 	default:
+		return scopeCommitmentChange(a.scope, b.scope)
+	}
+}
+
+func scopeCommitmentChange(a, b *coreevents.PreparedScope) string {
+	if a.Digest() == b.Digest() {
 		return ""
 	}
+	before, after := a.Commitment(), b.Commitment()
+	if before.RelationDigest != after.RelationDigest || before.ClosureDigest != after.ClosureDigest ||
+		before.MembershipDigest != after.MembershipDigest {
+		return "view_changed"
+	}
+	return "policy_changed"
 }
 
 func watchBindingChange(method Method, reason string) string {
@@ -638,7 +665,7 @@ func (current *watch) poll(ctx context.Context, after string, binding Binding) (
 	if len(filter.Types) > 0 {
 		filter.Types = append(filter.Types, "watch.reset", "visibility.lost")
 	}
-	inner, err := serverevents.BindingFor("event.subscribe", filter, binding.Principal, binding.Ontology, binding.PolicyVersion)
+	inner, err := serverevents.BindingFor("event.subscribe", filter, binding.Principal, binding.Ontology, binding.PolicyVersion, binding.scope.Digest())
 	if err != nil {
 		return pollResult{}, err
 	}
@@ -656,7 +683,7 @@ func (current *watch) poll(ctx context.Context, after string, binding Binding) (
 			return pollResult{}, err
 		}
 	}
-	page, err := service.Poll(ctx, serverevents.Request{Principal: binding.Principal, Filter: filter, After: after, Limit: current.manager.config.PageLimit, Ontology: binding.Ontology, PolicyVersion: binding.PolicyVersion, SubscriptionID: current.id})
+	page, err := service.Poll(ctx, serverevents.Request{Principal: binding.Principal, Filter: filter, After: after, Limit: current.manager.config.PageLimit, Ontology: binding.Ontology, PolicyVersion: binding.PolicyVersion, SubscriptionID: current.id, Scope: binding.scope})
 	if err != nil {
 		return pollResult{}, err
 	}
@@ -735,7 +762,7 @@ func (current *watch) incarnationPoll(ctx context.Context, after string, binding
 func (current *watch) presenceGapPoll(ctx context.Context, after string, binding Binding) (pollResult, error) {
 	service := *current.manager.config.Events
 	filter := cloneFilter(binding.Filter)
-	inner, err := serverevents.BindingFor("event.subscribe", filter, binding.Principal, binding.Ontology, binding.PolicyVersion)
+	inner, err := serverevents.BindingFor("event.subscribe", filter, binding.Principal, binding.Ontology, binding.PolicyVersion, binding.scope.Digest())
 	if err != nil {
 		return pollResult{}, err
 	}
@@ -783,11 +810,11 @@ func (current *watch) presenceGapPoll(ctx context.Context, after string, binding
 }
 
 func (current *watch) cursorBinding(binding Binding) (serverevents.CursorBinding, error) {
-	return serverevents.BindingFor(string(current.request.Method), binding.Filter, binding.Principal, binding.Ontology, binding.PolicyVersion)
+	return serverevents.BindingFor(string(current.request.Method), binding.Filter, binding.Principal, binding.Ontology, binding.PolicyVersion, binding.scope.Digest())
 }
 
 func (current *watch) frame(kind FrameKind, from string, page serverevents.Page, position coreevents.Position, binding Binding) Frame {
-	frame := Frame{SubscriptionID: current.id, Kind: kind, FromCursor: from, Cursor: page.Cursor, position: position, binding: cloneBinding(binding), Projection: cloneProjectionStatus(binding.Projection), created: current.manager.config.Clock()}
+	frame := Frame{SubscriptionID: current.id, Kind: kind, FromCursor: from, Cursor: page.Cursor, position: position, binding: cloneBinding(binding), Projection: cloneProjectionStatus(binding.Projection), created: current.manager.config.Clock(), scopeTrigger: page.ScopeTrigger}
 	if page.Reset {
 		frame.Reason = pageBoundaryReason(page)
 	}
@@ -836,24 +863,38 @@ func (current *watch) enqueue(frame Frame) error {
 // queueMu and mu are held. Replacements discard every undelivered payload,
 // halt polling and retain just one reset until explicit reopen/cancellation.
 func (current *watch) replaceLocked(reason string, binding Binding) error {
-	codecBinding, err := current.cursorBinding(binding)
+	position := current.position
+	scopeReset := binding.scope != nil && (reason == "policy_changed" || reason == "view_changed")
+	if scopeReset {
+		position = current.delivered
+	}
+	reset, err := current.bindingReset(reason, position, binding)
 	if err != nil {
 		return err
 	}
-	cursor, err := current.manager.config.Events.Cursors.Encode(current.position, codecBinding)
-	if err != nil {
-		return err
-	}
-	reset := Frame{SubscriptionID: current.id, Kind: FrameReset, Cursor: cursor, Reason: reason, position: current.position, binding: cloneBinding(binding), Projection: cloneProjectionStatus(binding.Projection), created: current.manager.config.Clock()}
+	reset.scopeBindingReset = scopeReset
 	if err := reset.validate(); err != nil {
 		return err
 	}
-	current.halted, current.replacement, current.cursor = true, &reset, cursor
+	current.halted, current.replacement, current.cursor = true, &reset, reset.Cursor
 	for len(current.queue) > 0 {
 		<-current.queue
 	}
 	current.queue <- reset
 	return nil
+}
+
+func (current *watch) bindingReset(reason string, position coreevents.Position, binding Binding) (Frame, error) {
+	codecBinding, err := current.cursorBinding(binding)
+	if err != nil {
+		return Frame{}, err
+	}
+	cursor, err := current.manager.config.Events.Cursors.Encode(position, codecBinding)
+	if err != nil {
+		return Frame{}, err
+	}
+	return Frame{SubscriptionID: current.id, Kind: FrameReset, Cursor: cursor, Reason: reason, position: position,
+		binding: cloneBinding(binding), Projection: cloneProjectionStatus(binding.Projection), created: current.manager.config.Clock()}, nil
 }
 
 func (current *watch) replaceWithReset(reason string, binding Binding) error {
@@ -885,6 +926,17 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	if !owned {
 		return Frame{}, ErrAlreadyAttached
 	}
+	for {
+		frame, err := current.nextQueued(ctx)
+		if !errors.Is(err, errHiddenScopeChange) {
+			return frame, err
+		}
+	}
+}
+
+var errHiddenScopeChange = errors.New("scope dependency hidden at delivery")
+
+func (current *watch) nextQueued(ctx context.Context) (Frame, error) {
 	if err := ctx.Err(); err != nil {
 		return Frame{}, err
 	}
@@ -926,7 +978,7 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	if frame.Kind != FrameReset {
 		binding, err := current.manager.binding(checkCtx, current.request)
 		if err != nil {
-			if current.request.Method == MethodViewWatch && isViewDeleted(err) {
+			if frame.binding.scope == nil && current.request.Method == MethodViewWatch && isViewDeleted(err) {
 				if resetErr := current.replaceWithReset("view_deleted", frame.binding); resetErr != nil {
 					return Frame{}, current.fail(resetErr)
 				}
@@ -944,13 +996,13 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 					return Frame{}, current.fail(err)
 				}
 			} else {
-				frame, err = current.revalidate(checkCtx, frame)
+				frame, err = current.revalidate(checkCtx, frame, binding.scope)
 				if err != nil {
 					return Frame{}, current.fail(err)
 				}
 				latest, latestErr := current.manager.binding(checkCtx, current.request)
 				if latestErr != nil {
-					if current.request.Method == MethodViewWatch && isViewDeleted(latestErr) {
+					if frame.binding.scope == nil && current.request.Method == MethodViewWatch && isViewDeleted(latestErr) {
 						if err := current.replaceWithReset("view_deleted", frame.binding); err != nil {
 							return Frame{}, current.fail(err)
 						}
@@ -976,7 +1028,41 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	if current.replacement != nil {
 		frame = *current.replacement
 	}
+	if frame.scopeTrigger != nil && frame.Reason == "" {
+		current.halted = false
+		if frame.Kind == FrameDelta && len(frame.Events) == 0 {
+			current.emittedCursor = frame.FromCursor
+			current.mu.Unlock()
+			return Frame{}, errHiddenScopeChange
+		}
+		if len(frame.Events) != 0 {
+			last := frame.Events[len(frame.Events)-1]
+			frame.position = coreevents.PositionOf(last)
+			if last.Durable != nil {
+				frame.Cursor = last.Durable.Cursor
+			} else {
+				frame.Cursor = last.Control.Cursor
+			}
+		}
+		current.emittedCursor = frame.Cursor
+	}
 	current.mu.Unlock()
+	if frame.scopeBindingReset {
+		// A queued binding reset still depends on current scope authority.
+		latest, err := current.manager.binding(checkCtx, current.request)
+		if err != nil {
+			return Frame{}, current.fail(err)
+		}
+		if latest.Incarnation != frame.position.Incarnation {
+			return Frame{}, current.fail(ErrBindingChanged)
+		}
+		if reason := watchBindingChange(current.request.Method, bindingChange(frame.binding, latest)); reason != "" {
+			frame, err = current.bindingReset(reason, frame.position, latest)
+			if err != nil {
+				return Frame{}, current.fail(err)
+			}
+		}
+	}
 	if frame.Kind == FrameReset {
 		// Keep the terminal-frame invariant at the delivery boundary too. This
 		// protects the authorization boundary if another internal producer ever
@@ -1017,6 +1103,11 @@ func (current *watch) next(ctx context.Context, consumer *Subscription) (Frame, 
 	// The original lifetime, not its asynchronous callback, gates the handoff.
 	if current.lifetimeEnded() {
 		return Frame{}, current.closedError()
+	}
+	if frame.Kind != FrameReset {
+		current.mu.Lock()
+		current.delivered = frame.position
+		current.mu.Unlock()
 	}
 	if frame.Terminal() {
 		current.fail(ErrResetRequired)
@@ -1090,8 +1181,17 @@ func (current *watch) revalidatePresence(ctx context.Context, frame Frame) (Fram
 	return frame, nil
 }
 
-func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error) {
+func (current *watch) revalidate(ctx context.Context, frame Frame, scope *coreevents.PreparedScope) (Frame, error) {
 	checked := make([]model.Event, 0, len(frame.Events))
+	var triggerPayload, checkedTrigger *model.DurableEvent
+	if frame.scopeTrigger != nil {
+		for _, event := range frame.Events {
+			if event.Durable != nil && coreevents.PositionOf(event) == coreevents.PositionOf(model.Event{Durable: frame.scopeTrigger}) {
+				triggerPayload = event.Durable
+				break
+			}
+		}
+	}
 	for _, event := range frame.Events {
 		if event.Durable == nil {
 			if event.Control.Type == model.EventVisibilityLost {
@@ -1129,9 +1229,16 @@ func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error
 		if err != nil {
 			return Frame{}, err
 		}
-		joint := notice || coreevents.IsStandaloneEdge(value)
+		edge := coreevents.IsScopeEdgeEvent(value)
+		joint := notice || coreevents.IsStandaloneEdge(value) || edge
 		if joint && (visibility.Redacted || !reflect.DeepEqual(visibility.Before, value.Before) || !reflect.DeepEqual(visibility.After, value.After)) {
 			continue
+		}
+		if edge && visibility.Readable {
+			visibility.Readable, err = coreevents.ScopeEdgeReadable(ctx, current.auth, frame.binding.Principal, value)
+			if err != nil {
+				return Frame{}, err
+			}
 		}
 		if visibility.Readable {
 			value, err = coreevents.ProjectEvent(value, visibility)
@@ -1139,6 +1246,9 @@ func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error
 				return Frame{}, err
 			}
 			checked = append(checked, model.Event{Category: model.EventDurable, Durable: &value})
+			if event.Durable == triggerPayload {
+				checkedTrigger = &value
+			}
 			continue
 		}
 		// A joint event can reveal a denied endpoint even through a reset.
@@ -1156,6 +1266,21 @@ func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error
 	if err != nil {
 		return Frame{}, err
 	}
+	if frame.scopeTrigger != nil && frame.Reason == "view_changed" {
+		var readable bool
+		if triggerPayload == nil {
+			readable, err = current.scopeTriggerReadable(ctx, frame, scope)
+		} else if checkedTrigger != nil {
+			match, matchErr := scope.Match(ctx, *checkedTrigger)
+			readable, err = match.Reset, matchErr
+		}
+		if err != nil {
+			return Frame{}, err
+		}
+		if !readable {
+			frame.Reason = ""
+		}
+	}
 	if frame.Terminal() {
 		// Do not leave an in-flight poll able to enqueue later payloads.
 		current.queueMu.Lock()
@@ -1168,6 +1293,34 @@ func (current *watch) revalidate(ctx context.Context, frame Frame) (Frame, error
 		current.queueMu.Unlock()
 	}
 	return frame, nil
+}
+
+func (current *watch) scopeTriggerReadable(ctx context.Context, frame Frame, scope *coreevents.PreparedScope) (bool, error) {
+	if scope == nil {
+		return false, coreevents.ErrResourceAuthorization
+	}
+	trigger := *frame.scopeTrigger
+	owned, err := copyEvents([]model.Event{{Category: model.EventDurable, Durable: &trigger}})
+	if err != nil {
+		return false, err
+	}
+	by := cloneBinding(frame.binding).Principal
+	visible, err := current.auth.Read(ctx, by, *owned[0].Durable)
+	if err != nil || !visible.Readable {
+		return false, err
+	}
+	if coreevents.IsScopeEdgeEvent(trigger) {
+		if visible.Redacted || !reflect.DeepEqual(visible.Before, trigger.Before) || !reflect.DeepEqual(visible.After, trigger.After) {
+			return false, nil
+		}
+		ok, err := coreevents.ScopeEdgeReadable(ctx, current.auth, by, trigger)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	trigger.Before, trigger.After = visible.Before, visible.After
+	match, err := scope.Match(ctx, trigger)
+	return match.Reset, err
 }
 
 // Notices protect the dependent, blocker, pinned ontology and optional
@@ -1272,7 +1425,17 @@ func (m *Manager) binding(ctx context.Context, request Request) (Binding, error)
 		if request.Method != MethodViewWatch || request.ViewID == "" || m.config.Views == nil {
 			return Binding{}, ErrViewCheckpointRequired
 		}
-		view, resolveErr := m.config.Views.WatchBinding(ctx, request.Principal, request.ViewID)
+		var view ViewBinding
+		var resolveErr error
+		if request.Filter.Scope != nil {
+			resolver, ok := m.config.Views.(coreevents.ScopedViewResolver)
+			if !ok {
+				return Binding{}, ErrViewCheckpointRequired
+			}
+			view, resolveErr = resolver.WatchBindingForScope(ctx, request.Principal, request.ViewID, request.Filter.Scope)
+		} else {
+			view, resolveErr = m.config.Views.WatchBinding(ctx, request.Principal, request.ViewID)
+		}
 		if resolveErr != nil {
 			return Binding{}, resolveErr
 		}
@@ -1289,7 +1452,7 @@ func (m *Manager) binding(ctx context.Context, request Request) (Binding, error)
 		binding.Principal = request.Principal
 	}
 	if request.Method == MethodBeadWatch {
-		binding.Filter = coreevents.Filter{Resources: []string{request.Resource}}
+		binding.Filter = coreevents.Filter{Resources: []string{request.Resource}, Scope: request.Filter.Scope}
 	} else if request.Method == MethodPresenceWatch {
 		binding.Filter = coreevents.Filter{Resources: []string{"presence/" + request.Project}}
 	}
@@ -1317,6 +1480,12 @@ func (m *Manager) binding(ctx context.Context, request Request) (Binding, error)
 		return Binding{}, ErrInvalidRequest
 	}
 	binding.Filter = normalizeFilter(binding.Filter)
+	if binding.Filter.Scope != nil {
+		binding.scope, err = m.config.Events.Reader.PrepareScope(ctx, binding.Principal, *binding.Filter.Scope, head)
+		if err != nil {
+			return Binding{}, err
+		}
+	}
 	return cloneBinding(binding), nil
 }
 
@@ -1332,6 +1501,10 @@ func cloneFilter(filter coreevents.Filter) coreevents.Filter {
 	filter.Types = append([]string(nil), filter.Types...)
 	filter.Resources = append([]string(nil), filter.Resources...)
 	filter.BeadTypes = append([]string(nil), filter.BeadTypes...)
+	if filter.Scope != nil {
+		scope := *filter.Scope
+		filter.Scope = &scope
+	}
 	return filter
 }
 

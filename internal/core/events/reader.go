@@ -15,6 +15,66 @@ type Reader struct {
 	Log           Log
 	Materializer  Materializer
 	Authorization Authorization
+	Scopes        ScopeResolver
+}
+
+// PreparedScope owns the binding used for both cursor validation and replay.
+type PreparedScope struct {
+	head     Head
+	by       model.PrincipalRef
+	selector ScopeSelector
+	read     ScopeRead
+	digest   string
+}
+
+func (s *PreparedScope) Digest() string {
+	if s == nil {
+		return ""
+	}
+	return s.digest
+}
+
+func (s *PreparedScope) Commitment() ScopeCommitment {
+	if s == nil {
+		return ScopeCommitment{}
+	}
+	return s.read.Commitment
+}
+
+func (s *PreparedScope) Match(ctx context.Context, event model.DurableEvent) (ScopeMatch, error) {
+	if s == nil || s.read.Match == nil {
+		return ScopeMatch{}, ErrResourceAuthorization
+	}
+	return s.read.Match(ctx, event)
+}
+
+func (r *Reader) PrepareScope(ctx context.Context, by model.PrincipalRef, selector ScopeSelector, head Head) (*PreparedScope, error) {
+	if err := selector.Validate(); err != nil {
+		return nil, err
+	}
+	if r.Scopes == nil {
+		return nil, ErrResourceAuthorization
+	}
+	principal, err := clonePrincipal(by)
+	if err != nil {
+		return nil, err
+	}
+	read, err := r.Scopes(ctx, principal, selector, head)
+	if err != nil {
+		return nil, err
+	}
+	digest, err := read.Commitment.Digest()
+	if err != nil {
+		return nil, err
+	}
+	if read.Match == nil {
+		return nil, ErrResourceAuthorization
+	}
+	bindingPrincipal, err := clonePrincipal(by)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedScope{head: head, by: bindingPrincipal, selector: selector, read: read, digest: digest}, nil
 }
 
 type ReadRequest struct {
@@ -23,9 +83,11 @@ type ReadRequest struct {
 	Filter    Filter
 	Limit     int
 	// WholeChangesets is for projections, which may not acknowledge a prefix.
-	WholeChangesets bool
-	Changesets      int
-	OneChangeset    bool
+	WholeChangesets   bool
+	Changesets        int
+	OneChangeset      bool
+	WatchDependencies bool
+	Scope             *PreparedScope
 }
 
 type Group struct {
@@ -35,9 +97,10 @@ type Group struct {
 	End      Position
 }
 type Page struct {
-	Groups   []Group
-	Position Position
-	Boundary string
+	Groups       []Group
+	Position     Position
+	Boundary     string
+	ScopeTrigger *model.DurableEvent `json:"-"`
 }
 
 func (p Page) Events() []model.Event {
@@ -62,9 +125,23 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 	if req.Changesets < 1 || req.Changesets > 1000 {
 		return page, fmt.Errorf("changeset limit must be 1..1000")
 	}
-	head, err := r.Log.Head(ctx)
-	if err != nil {
-		return page, err
+	var head Head
+	var err error
+	scope := req.Scope
+	if scope != nil {
+		principal, err := clonePrincipal(req.Principal)
+		if err != nil {
+			return page, err
+		}
+		if req.Filter.Scope == nil || scope.selector != *req.Filter.Scope || !reflect.DeepEqual(scope.by, principal) {
+			return page, ErrCursorInvalid
+		}
+		head = scope.head
+	} else {
+		head, err = r.Log.Head(ctx)
+		if err != nil {
+			return page, err
+		}
 	}
 	if req.After.Incarnation == "" {
 		if !req.After.Revision.IsZero() || !req.After.Index.IsZero() {
@@ -93,6 +170,16 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 	if cmp > 0 {
 		return page, &BoundaryError{Code: "cursor_invalid", From: req.After.Incarnation, Head: head, Reason: "checkpoint"}
 	}
+	if req.Filter.Scope != nil && scope == nil {
+		scope, err = r.PrepareScope(ctx, req.Principal, *req.Filter.Scope, head)
+		if err != nil {
+			return page, err
+		}
+	}
+	materializer := r.Materializer
+	if bound, ok := materializer.(HeadMaterializer); ok {
+		materializer = bound.AtHead(head)
+	}
 	scanLimit := req.Changesets
 	if !req.After.Revision.IsZero() && scanLimit == 1 {
 		// Rereading the acknowledged revision consumes a scan slot. Keep
@@ -115,6 +202,16 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 		cmp, err = CompareNatural(set.Revision, previous)
 		if err != nil || set.Incarnation != head.Incarnation || set.Revision.IsZero() || cmp < 0 || (si > 0 && cmp == 0) {
 			return page, fmt.Errorf("invalid committed changeset order")
+		}
+		cutover := set.Kind == model.ChangesetMigration && len(set.Chain) > 0 && set.Chain[0] == model.ScopeMigrationClass
+		if scope != nil || cutover {
+			order, err := CompareNatural(set.Revision, head.Revision)
+			if err != nil {
+				return page, err
+			}
+			if order > 0 {
+				break
+			}
 		}
 		previous = set.Revision
 		if err := set.ValidateEvents(); err != nil {
@@ -140,6 +237,7 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 			page.Position = group.End
 		}
 		boundary := ""
+		splitBoundaries := req.WatchDependencies && (scope != nil || cutover)
 		for i := start; i < count; i++ {
 			position := Position{Incarnation: set.Incarnation, Revision: set.Revision, Index: model.Natural64(uint64(i))}
 			notice := set.Events != nil && set.Events[i].Type == model.EventDependencyConditionUnmet
@@ -155,12 +253,12 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 			}
 			var durable model.DurableEvent
 			var validate ImageValidation
-			if m, ok := r.Materializer.(ReadMaterializer); ok {
+			if m, ok := materializer.(ReadMaterializer); ok {
 				durable, validate, err = m.MaterializeForRead(ctx, set, i)
 			} else {
-				durable, err = r.Materializer.Materialize(ctx, set, i)
+				durable, err = materializer.Materialize(ctx, set, i)
 			}
-			if notice && errors.Is(err, ErrNoticeUnavailable) {
+			if notice && errors.Is(err, ErrNoticeUnavailable) || set.Events == nil && set.Kind == model.ChangesetMigration && errors.Is(err, ErrInternalChange) {
 				group.End, page.Position = position, position
 				continue
 			}
@@ -192,9 +290,15 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 				return page, err
 			}
 			var event model.Event
-			joint := notice || IsStandaloneEdge(durable)
+			joint := notice || IsStandaloneEdge(durable) || IsScopeEdgeEvent(durable)
 			if joint && (visibility.Redacted || !reflect.DeepEqual(visibility.Before, durable.Before) || !reflect.DeepEqual(visibility.After, durable.After)) {
 				visibility.Readable = false
+			}
+			if visibility.Readable && IsScopeEdgeEvent(durable) {
+				visibility.Readable, err = ScopeEdgeReadable(ctx, r.Authorization, req.Principal, durable)
+				if err != nil {
+					return page, err
+				}
 			}
 			if visibility.Readable {
 				if validate != nil {
@@ -210,23 +314,38 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 			} else if !joint && visibility.PreviouslyVisible {
 				event = model.Event{Category: model.EventControl, Control: &model.ControlEvent{EventPosition: eventPosition(position), Type: model.EventVisibilityLost, Resource: durable.Resource, Details: model.VisibilityLostDetails{Reason: "authorization_changed"}}}
 			}
-			if event.Durable != nil || event.Control != nil {
-				if req.Filter.accepts(event) {
-					group.Events = append(group.Events, event)
-					visible++
+			member := scope == nil || event.Control != nil && visibility.PreviouslyVisible
+			trigger := false
+			if scope != nil && event.Durable != nil {
+				match, err := scope.Match(ctx, *event.Durable)
+				if err != nil {
+					return page, err
 				}
+				member, trigger = match.Member, match.Reset && req.WatchDependencies
 			}
-			group.End = position
-			page.Position = position
-			switch durable.Type {
-			case model.EventOntologyApplied:
-				boundary = "ontology_changed"
-			case model.EventPluginApplied:
-				boundary = "policy_changed"
-			case model.EventViewSaved:
-				boundary = "view_changed"
-			case model.EventViewDeleted:
-				boundary = "view_deleted"
+			accepted := member && (event.Durable != nil || event.Control != nil) && req.Filter.accepts(event)
+			nextBoundary := eventBoundary(durable.Type)
+			if visible > 0 && (splitBoundaries && nextBoundary != "" || trigger && !accepted) {
+				page.Groups = append(page.Groups, group)
+				return page, nil
+			}
+			if accepted {
+				group.Events = append(group.Events, event)
+				visible++
+			}
+			group.End, page.Position = position, position
+			if trigger {
+				page.Groups = append(page.Groups, group)
+				page.Boundary, page.ScopeTrigger = "view_changed", event.Durable
+				return page, nil
+			}
+			if nextBoundary != "" {
+				boundary = nextBoundary
+				if splitBoundaries {
+					page.Groups = append(page.Groups, group)
+					page.Boundary = boundary
+					return page, nil
+				}
 			}
 			if visible >= req.Limit && !req.WholeChangesets {
 				page.Groups = append(page.Groups, group)
@@ -248,6 +367,21 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 		}
 	}
 	return page, nil
+}
+
+func eventBoundary(kind model.DurableEventType) string {
+	switch kind {
+	case model.EventOntologyApplied:
+		return "ontology_changed"
+	case model.EventPluginApplied:
+		return "policy_changed"
+	case model.EventViewSaved:
+		return "view_changed"
+	case model.EventViewDeleted:
+		return "view_deleted"
+	default:
+		return ""
+	}
 }
 
 func (r *Reader) noticeReadable(ctx context.Context, principal model.PrincipalRef, descriptor model.EventDescriptor) (bool, error) {

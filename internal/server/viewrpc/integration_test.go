@@ -3,6 +3,7 @@ package viewrpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -383,5 +384,44 @@ func TestB23CountWirePreservesProjectionMetadata(t *testing.T) {
 	projection, ok := got["projection"].(map[string]any)
 	if !ok || projection["binding"] != "core" || got["count"] != float64(1) || len(got["items"].([]any)) != 0 || got["groups"] != nil || got["nextCursor"] != nil {
 		t.Fatalf("count-only wire metadata=%v", got)
+	}
+}
+
+type effectiveScopeRecordingService struct {
+	run     *coreevents.ScopeSelector
+	explain *coreevents.ScopeSelector
+}
+
+func (s *effectiveScopeRecordingService) Run(_ context.Context, _ model.PrincipalRef, req viewops.RunRequest) (viewops.Result, error) {
+	s.run = req.Scope
+	return viewops.Result{}, nil
+}
+
+func (s *effectiveScopeRecordingService) Explain(_ context.Context, _ model.PrincipalRef, req viewops.ExplainRequest) (viewops.ExplainResult, error) {
+	s.explain = req.Scope
+	return viewops.ExplainResult{}, nil
+}
+
+func TestViewDispatchUsesAdmittedScopeWithoutRawSelector(t *testing.T) {
+	scope := coreevents.ScopeSelector{Type: "workspace", ID: "default"}
+	ctx := coreevents.WithAdmittedScope(context.Background(), scope)
+	domain := &effectiveScopeRecordingService{}
+	for _, method := range []string{"view.run", "view.explain"} {
+		_, err := dispatch(ctx, domain, nil, rpc.Call{Method: method, Params: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, method := range []string{"view.run", "view.explain"} {
+		out, err := dispatch(ctx, domain, nil, rpc.Call{
+			Method: method, Params: json.RawMessage(`{"_meta":{"scope":{"type":"workspace","id":"conflicting"}}}`),
+		})
+		var invalid *model.Error
+		if out != nil || !errors.As(err, &invalid) || invalid.Data.Code != "invalid_params" {
+			t.Fatalf("conflicting %s scope produced %+v, %v", method, out, err)
+		}
+	}
+	if domain.run == nil || *domain.run != scope || domain.explain == nil || *domain.explain != scope {
+		t.Fatalf("effective scope dropped: run=%+v explain=%+v", domain.run, domain.explain)
 	}
 }

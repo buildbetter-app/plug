@@ -20,6 +20,7 @@ type CursorBinding struct {
 	FilterDigest     string         `json:"filterDigest"`
 	PrincipalDigest  string         `json:"principalDigest"`
 	OntologyRevision model.Revision `json:"ontologyRevision"`
+	ScopeDigest      string         `json:"scopeDigest,omitempty"`
 }
 type cursorPayload struct {
 	Version  int           `json:"version"`
@@ -84,7 +85,7 @@ func (c *CursorCodec) Decode(token string, binding CursorBinding) (core.Position
 	if err = decoder.Decode(new(any)); err != io.EOF {
 		return empty, core.ErrCursorInvalid
 	}
-	if decoded.Version != 1 || decoded.Position.Validate() != nil || decoded.Binding.Method != binding.Method || decoded.Binding.FilterDigest != binding.FilterDigest || decoded.Binding.PrincipalDigest != binding.PrincipalDigest {
+	if decoded.Version != 1 || decoded.Position.Validate() != nil || decoded.Binding.Method != binding.Method || decoded.Binding.FilterDigest != binding.FilterDigest || decoded.Binding.PrincipalDigest != binding.PrincipalDigest || decoded.Binding.ScopeDigest != binding.ScopeDigest {
 		return empty, core.ErrCursorInvalid
 	}
 	cmp, err := core.CompareNatural(decoded.Binding.OntologyRevision, binding.OntologyRevision)
@@ -97,7 +98,14 @@ func (c *CursorCodec) Decode(token string, binding CursorBinding) (core.Position
 // BindingFor binds a cursor to the effective caller (including sponsor and
 // caveats), filter, method, ontology and current authorization generation.
 // The host supplies policyVersion from its authoritative policy state.
-func BindingFor(method string, filter core.Filter, principal model.PrincipalRef, ontology model.Revision, policyVersion string) (CursorBinding, error) {
+func BindingFor(method string, filter core.Filter, principal model.PrincipalRef, ontology model.Revision, policyVersion string, scopeDigest ...string) (CursorBinding, error) {
+	var scope string
+	if len(scopeDigest) == 1 {
+		scope = scopeDigest[0]
+	}
+	if len(scopeDigest) > 1 || (filter.Scope == nil) != (scope == "") {
+		return CursorBinding{}, core.ErrCursorInvalid
+	}
 	digest := func(value any) (string, error) {
 		data, err := json.Marshal(value)
 		if err != nil {
@@ -117,5 +125,5 @@ func BindingFor(method string, filter core.Filter, principal model.PrincipalRef,
 	if err != nil {
 		return CursorBinding{}, err
 	}
-	return CursorBinding{Method: method, FilterDigest: filterDigest, PrincipalDigest: principalDigest, OntologyRevision: ontology}, nil
+	return CursorBinding{Method: method, FilterDigest: filterDigest, PrincipalDigest: principalDigest, OntologyRevision: ontology, ScopeDigest: scope}, nil
 }

@@ -458,3 +458,258 @@ func (g *scanGate) Scan(ctx context.Context, after coreevents.Position, limit in
 }
 
 var _ coreevents.Log = (*scanGate)(nil)
+
+func watchScopeCommitment() coreevents.ScopeCommitment {
+	return coreevents.ScopeCommitment{RelationDigest: "relation", ClosureDigest: "closure", MembershipDigest: "members", AuthorizationDigest: "authority"}
+}
+
+func TestScopeDependencyWatchDeliversChangeBeforeReset(t *testing.T) {
+	f := newWatchFixture(t, 1, 5*time.Millisecond, time.Second)
+	scope := coreevents.ScopeSelector{Type: "workspace", ID: "workspace-1"}
+	f.manager.config.Events.Reader.Scopes = func(_ context.Context, _ model.PrincipalRef, selected coreevents.ScopeSelector, head coreevents.Head) (coreevents.ScopeRead, error) {
+		if selected != scope || head.Incarnation != f.incarnation {
+			return coreevents.ScopeRead{}, fmt.Errorf("unexpected watch scope binding: %+v", selected)
+		}
+		return coreevents.ScopeRead{Commitment: watchScopeCommitment(), Match: func(_ context.Context, event model.DurableEvent) (coreevents.ScopeMatch, error) {
+			changed := event.Resource == "bead/bead-scope-member"
+			return coreevents.ScopeMatch{Member: changed, Reset: changed}, nil
+		}}, nil
+	}
+	request := f.request("scope-dependency")
+	selected := scope
+	request.Filter.Scope = &selected
+	subscription := f.open(t, request)
+	selected.ID = "different-scope"
+	snapshot := nextFrame(t, subscription, time.Second)
+	commit := f.commit(t, "bead-scope-member", "Scoped member", model.OpCreate)
+	frame := nextFrame(t, subscription, time.Second)
+	wire := frame.WireEvents()
+	if frame.Kind != FrameDelta || frame.FromCursor != snapshot.Cursor || !frame.Terminal() || len(wire) != 2 ||
+		wire[0].Control == nil || wire[0].Control.Type != model.EventWatchDelta ||
+		wire[1].Control == nil || wire[1].Control.Type != model.EventWatchReset {
+		t.Fatalf("scope dependency delivery = %+v", frame)
+	}
+	delta := wire[0].Control.Details.(model.WatchDeltaDetails)
+	if len(delta.Events) != 1 || delta.Events[0].Durable == nil || delta.Events[0].Durable.Revision != commit.Revision ||
+		wire[1].Control.Cursor != delta.ToCursor || wire[1].Control.Details.(model.WatchResetDetails).Reason != "view_changed" {
+		t.Fatalf("scope delta and reset = %+v", wire)
+	}
+}
+
+func TestQueuedScopeWatchRechecksScopeAuthority(t *testing.T) {
+	f := newWatchFixture(t, 8, 5*time.Millisecond, time.Second)
+	var revoked atomic.Bool
+	f.manager.config.Events.Reader.Scopes = func(context.Context, model.PrincipalRef, coreevents.ScopeSelector, coreevents.Head) (coreevents.ScopeRead, error) {
+		if revoked.Load() {
+			return coreevents.ScopeRead{}, &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		return coreevents.ScopeRead{Commitment: watchScopeCommitment(), Match: func(context.Context, model.DurableEvent) (coreevents.ScopeMatch, error) {
+			return coreevents.ScopeMatch{Member: true}, nil
+		}}, nil
+	}
+	req := f.request("scope-revoked")
+	req.Filter.Scope = &coreevents.ScopeSelector{Type: "workspace", ID: "scope-target"}
+	sub := f.open(t, req)
+	nextFrame(t, sub, time.Second)
+	f.commit(t, "bead-scope-member", "Still readable", model.OpCreate)
+	waitQueued(t, sub)
+	revoked.Store(true)
+	ctx, cancel := context.WithTimeout(f.ctx, time.Second)
+	defer cancel()
+	frame, err := sub.Next(ctx)
+	var denial *model.Error
+	if len(frame.Events) != 0 || !errors.As(err, &denial) || denial.Data.Code != "forbidden" {
+		t.Fatalf("scope revocation delivered a frame: %+v, %v", frame, err)
+	}
+}
+
+type scopeEndpointRevocation struct {
+	coreevents.AllowAll
+	revoked atomic.Bool
+}
+
+func (p *scopeEndpointRevocation) ReadResource(_ context.Context, _ model.PrincipalRef, resource model.AuditResource) (coreevents.ResourceVisibility, error) {
+	return coreevents.ResourceVisibility{Readable: resource.Ref.ID != "scope-target" || !p.revoked.Load()}, nil
+}
+
+func TestQueuedScopeWatchSuppressesRevokedEndpointReset(t *testing.T) {
+	for _, filtered := range []bool{false, true} {
+		t.Run(fmt.Sprint("filtered=", filtered), func(t *testing.T) {
+			f := newWatchFixture(t, 8, CoalesceWindow, time.Second)
+			policy := &scopeEndpointRevocation{}
+			f.manager.config.Events.Reader.Authorization = policy
+			f.manager.config.Events.Reader.Scopes = func(context.Context, model.PrincipalRef, coreevents.ScopeSelector, coreevents.Head) (coreevents.ScopeRead, error) {
+				return coreevents.ScopeRead{Commitment: watchScopeCommitment(), Match: func(_ context.Context, event model.DurableEvent) (coreevents.ScopeMatch, error) {
+					edge := coreevents.IsScopeEdgeEvent(event)
+					return coreevents.ScopeMatch{Member: edge, Reset: edge}, nil
+				}}, nil
+			}
+			req := f.request("endpoint-revoked")
+			req.Filter.Scope = &coreevents.ScopeSelector{Type: "workspace", ID: "scope-target"}
+			sub := f.open(t, req)
+			opening := nextFrame(t, sub, time.Second)
+			commit := f.commit(t, "bead-scope-member", "Still readable", model.OpCreate)
+			current := sub.watch
+			current.mu.Lock()
+			binding := current.binding
+			current.mu.Unlock()
+			pos := coreevents.Position{Incarnation: f.incarnation, Revision: commit.Revision}
+			bound, err := current.cursorBinding(binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cursor, err := f.manager.config.Events.Cursors.Encode(pos, bound)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trigger := model.DurableEvent{
+				EventPosition: model.EventPosition{Incarnation: pos.Incarnation, Revision: pos.Revision, Cursor: cursor},
+				Type:          model.EventEdgeCreated, Resource: "bead/bead-scope-member", Changed: []string{"/links/assignment/scope-target"},
+				After:     map[string]any{"source": map[string]any{"id": "bead-scope-member"}, "target": map[string]any{"id": "scope-target"}},
+				Principal: req.Principal, Chain: []string{}, SetBy: map[string]string{}, Cause: model.EventCause{Chain: []string{}},
+			}
+			frame := Frame{SubscriptionID: sub.ID(), Kind: FrameDelta, FromCursor: opening.Cursor, Cursor: cursor,
+				Reason: "view_changed", position: pos, binding: binding, scopeTrigger: &trigger, created: time.Now()}
+			if !filtered {
+				frame.Events = []model.Event{{Category: model.EventDurable, Durable: &trigger}}
+			}
+			if err := current.enqueue(frame); err != nil {
+				t.Fatal(err)
+			}
+			policy.revoked.Store(true)
+			ctx, cancel := context.WithTimeout(f.ctx, 30*time.Millisecond)
+			defer cancel()
+			got, err := sub.Next(ctx)
+			if !errors.Is(err, context.DeadlineExceeded) || len(got.Events) != 0 || got.Reason != "" {
+				t.Fatalf("endpoint revocation disclosed a change: %+v, %v", got, err)
+			}
+			current.mu.Lock()
+			halted, emitted := current.halted, current.emittedCursor
+			current.mu.Unlock()
+			if halted || emitted != opening.Cursor {
+				t.Fatalf("suppressed reset changed delivered state: halted=%v cursor=%q", halted, emitted)
+			}
+		})
+	}
+}
+
+func requireScopeCommitmentReset(t *testing.T, f *watchFixture, sub *Subscription, last Frame, reason string, changed coreevents.ScopeCommitment, frame Frame) {
+	t.Helper()
+	wire := frame.WireEvents()
+	if frame.Kind != FrameReset || !frame.Terminal() || frame.Reason != reason || len(frame.Events) != 0 ||
+		len(wire) != 1 || wire[0].Control == nil || wire[0].Control.Type != model.EventWatchReset ||
+		wire[0].Control.Cursor != frame.Cursor || frame.position != last.position || frame.Cursor == last.Cursor {
+		t.Fatalf("changed commitment produced %+v after %+v, want terminal %s at the delivered position", frame, last, reason)
+	}
+	digest, err := changed.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := sub.watch.cursorBinding(frame.binding)
+	if err != nil || binding.ScopeDigest != digest {
+		t.Fatalf("reset scope binding = %+v, %v", binding, err)
+	}
+	position, err := f.manager.config.Events.Cursors.Decode(frame.Cursor, binding)
+	if err != nil || !samePositionForTest(position, last.position) {
+		t.Fatalf("reset cursor = %+v, %v, want %+v", position, err, last.position)
+	}
+}
+
+func samePositionForTest(a, b coreevents.Position) bool {
+	return a.Incarnation == b.Incarnation && a.Revision.String() == b.Revision.String() && a.Index.String() == b.Index.String()
+}
+
+func TestLiveScopeCommitmentChangeResetsBeforeOrdinaryEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		change       func(*coreevents.ScopeCommitment)
+	}{
+		{"relation", "view_changed", func(c *coreevents.ScopeCommitment) { c.RelationDigest = "new-relation" }},
+		{"closure", "view_changed", func(c *coreevents.ScopeCommitment) { c.ClosureDigest = "new-closure" }},
+		{"membership", "view_changed", func(c *coreevents.ScopeCommitment) { c.MembershipDigest = "new-members" }},
+		{"authority", "policy_changed", func(c *coreevents.ScopeCommitment) { c.AuthorizationDigest = "new-authority" }},
+		{"membership and authority", "view_changed", func(c *coreevents.ScopeCommitment) {
+			c.MembershipDigest, c.AuthorizationDigest = "new-members", "new-authority"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchFixture(t, 8, 5*time.Millisecond, time.Second)
+			changed := watchScopeCommitment()
+			tc.change(&changed)
+			f.manager.config.Events.Reader.Scopes = func(_ context.Context, _ model.PrincipalRef, _ coreevents.ScopeSelector, head coreevents.Head) (coreevents.ScopeRead, error) {
+				commitment := watchScopeCommitment()
+				if !head.Revision.IsZero() {
+					commitment = changed
+				}
+				return coreevents.ScopeRead{Commitment: commitment, Match: ordinaryScopeMember}, nil
+			}
+			req := f.request("scope-commitment")
+			req.Filter.Scope = &coreevents.ScopeSelector{Type: "workspace", ID: "scope"}
+			sub := f.open(t, req)
+			last := nextFrame(t, sub, time.Second)
+			f.commit(t, "bead-after-scope-change", "Ordinary authorized event", model.OpCreate)
+			requireScopeCommitmentReset(t, f, sub, last, tc.reason, changed, nextFrame(t, sub, time.Second))
+		})
+	}
+}
+
+func ordinaryScopeMember(context.Context, model.DurableEvent) (coreevents.ScopeMatch, error) {
+	return coreevents.ScopeMatch{Member: true}, nil
+}
+
+func TestQueuedScopeWatchResetsOnAuthorizedCommitmentChange(t *testing.T) {
+	type deliveryKey struct{}
+	for _, tc := range []struct {
+		name, reason string
+		changeAfter  int
+		revoked      bool
+	}{
+		{"membership during first check", "view_changed", 1, false},
+		{"authority during final check", "policy_changed", 2, false},
+		{"revoked during final check", "", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchFixture(t, 8, 5*time.Millisecond, time.Second)
+			changed := watchScopeCommitment()
+			if tc.reason == "view_changed" {
+				changed.MembershipDigest = "new-members"
+			} else {
+				changed.AuthorizationDigest = "new-authority"
+			}
+			var checks int
+			f.manager.config.Events.Reader.Scopes = func(ctx context.Context, _ model.PrincipalRef, _ coreevents.ScopeSelector, _ coreevents.Head) (coreevents.ScopeRead, error) {
+				commitment := watchScopeCommitment()
+				if ctx.Value(deliveryKey{}) != nil {
+					checks++
+					if checks >= tc.changeAfter {
+						if tc.revoked {
+							return coreevents.ScopeRead{}, &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+						}
+						commitment = changed
+					}
+				}
+				return coreevents.ScopeRead{Commitment: commitment, Match: ordinaryScopeMember}, nil
+			}
+			req := f.request("scope-delivery")
+			req.Filter.Scope = &coreevents.ScopeSelector{Type: "workspace", ID: "scope"}
+			sub := f.open(t, req)
+			last := nextFrame(t, sub, time.Second)
+			f.commit(t, "bead-queued-scope-change", "Ordinary authorized event", model.OpCreate)
+			waitQueued(t, sub)
+			ctx, cancel := context.WithTimeout(context.WithValue(f.ctx, deliveryKey{}, true), time.Second)
+			defer cancel()
+			frame, err := sub.Next(ctx)
+			if tc.revoked {
+				var denial *model.Error
+				if frame.Kind != "" || !errors.As(err, &denial) || denial.Data.Code != "forbidden" {
+					t.Fatalf("revoked scope yielded %+v, %v", frame, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireScopeCommitmentReset(t, f, sub, last, tc.reason, changed, frame)
+		})
+	}
+}

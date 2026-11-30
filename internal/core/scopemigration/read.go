@@ -187,6 +187,54 @@ func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityRead
 	return known.detached(), nil
 }
 
+// EdgeID returns the immutable standalone edge record identity.
+func EdgeID(edge Edge) string { return edgeID(edge) }
+
+func verifyPublicationReceipt(set model.Changeset, marker driver.Record, seal Commitment) error {
+	if marker.Kind != "migration" || marker.Ref.ID != MarkerID || !marker.Ref.Branch.IsZero() ||
+		set.Kind != model.ChangesetMigration || !set.Branch.IsZero() || marker.Revision != set.Revision ||
+		seal.Class != Class || seal.Revision == 0 || seal.Revision != seal.Pins.Head+1 ||
+		model.Natural64(seal.Revision) != set.Revision || seal.Pins.Incarnation != set.Incarnation ||
+		!slices.Equal(set.Chain, receiptChain(marker.Body)) ||
+		!slices.ContainsFunc(set.Changes, func(c model.ChangeRecord) bool {
+			return c.Op == model.OpCreate && c.Ref.Branch.IsZero() && c.Ref.ID == MarkerID && c.FromRevision.IsZero()
+		}) {
+		return fmt.Errorf("cutover marker differs from independent migration changeset receipt")
+	}
+	return nil
+}
+
+func observePublicationMarker(ctx context.Context, reader IdentityReader) (*driver.Record, error) {
+	view := reader.Snapshot()
+	if view.At == nil || !view.Branch.IsZero() {
+		return nil, fmt.Errorf("pinned branch-zero view required")
+	}
+	ref := model.RefByID(MarkerID, model.Natural64(0))
+	key := driver.LockKey{Kind: driver.LockRecord, Ref: &ref}
+	states, err := reader.Observe(ctx, []driver.LockKey{key})
+	if err != nil {
+		return nil, err
+	}
+	if len(states) != 1 || states[0].Key.Kind != key.Kind || states[0].Key.Ref == nil ||
+		states[0].Key.Ref.ID != MarkerID || !states[0].Key.Ref.Branch.IsZero() {
+		return nil, fmt.Errorf("missing migration marker observation")
+	}
+	if !states[0].Present {
+		if !states[0].Revision.IsZero() {
+			return nil, fmt.Errorf("migration marker was removed")
+		}
+		return nil, nil
+	}
+	marker, err := getRecord(ctx, reader, MarkerID, "migration")
+	if err != nil {
+		return nil, err
+	}
+	if marker.Revision != states[0].Revision {
+		return nil, fmt.Errorf("migration marker observation changed")
+	}
+	return &marker, nil
+}
+
 // verifyEpoch checks the immutable changeset before trusting any marker
 // values. Verifying epoch admission does not require scanning membership rows.
 func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker driver.Record) (Commitment, error) {
@@ -238,12 +286,11 @@ func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker
 	if err != nil {
 		return Commitment{}, err
 	}
-	if len(rows) != 1 || rows[0].Kind != model.ChangesetMigration || rows[0].Incarnation != v.Incarnation ||
-		rows[0].Revision != r || !rows[0].Branch.IsZero() || !slices.Equal(rows[0].Chain, receiptChain(marker.Body)) ||
-		!slices.ContainsFunc(rows[0].Changes, func(c model.ChangeRecord) bool {
-			return c.Op == model.OpCreate && c.Ref.Branch.IsZero() && c.Ref.ID == MarkerID && c.FromRevision.IsZero()
-		}) {
+	if len(rows) != 1 {
 		return Commitment{}, fmt.Errorf("cutover marker differs from independent migration changeset receipt")
+	}
+	if err := verifyPublicationReceipt(rows[0], marker, seal); err != nil {
+		return Commitment{}, err
 	}
 	target, err := getRecord(ctx, origin, seal.Pins.SourceOntologyID, "ontology")
 	if err != nil {
@@ -270,6 +317,104 @@ func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker
 	return seal, nil
 }
 
+// PublicationVerifier caches the immutable archive authenticated at one
+// cutover. Each use still observes the marker at the requested head and
+// checks the current store identity and retained history.
+type PublicationVerifier struct {
+	store IdentityStore
+	proof atomic.Pointer[publicationProof]
+}
+
+type publicationKey struct {
+	storeID      driver.StoreID
+	incarnation  string
+	revision     string
+	markerDigest string
+}
+
+type publicationProof struct {
+	key    publicationKey
+	replay *Replay
+}
+
+func NewPublicationVerifier(store IdentityStore) *PublicationVerifier {
+	return &PublicationVerifier{store: store}
+}
+
+func (v *PublicationVerifier) Open(ctx context.Context, reader driver.Reader) (*Replay, error) {
+	marker, err := observePublicationMarker(ctx, reader)
+	if err != nil || marker == nil {
+		return nil, err
+	}
+	meta, err := v.store.Meta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view := reader.Snapshot()
+	if meta.Incarnation != view.Incarnation {
+		return nil, driver.ErrIncarnationChanged{From: view.Incarnation, To: meta.Incarnation}
+	}
+	at, err := view.At.Compare(marker.Revision)
+	if err != nil || at < 0 {
+		return nil, fmt.Errorf("migration marker is newer than the pinned snapshot")
+	}
+	retained, err := meta.HistoryFloor.Compare(marker.Revision)
+	if err != nil {
+		return nil, err
+	}
+	if retained >= 0 {
+		return nil, driver.ErrTruncated{Floor: meta.HistoryFloor}
+	}
+	key := publicationKey{meta.StoreID, view.Incarnation, marker.Revision.String(), bytesHash(marker.Body)}
+	if known := v.proof.Load(); known != nil && known.key == key {
+		return known.replay, nil
+	}
+	replay, err := authenticatePublication(ctx, v.store, reader, *marker)
+	if err != nil {
+		return nil, err
+	}
+	if replay.seal.Pins.StoreID != string(key.storeID) {
+		return nil, fmt.Errorf("migration marker belongs to another store")
+	}
+	v.proof.Store(&publicationProof{key: key, replay: replay})
+	return replay, nil
+}
+
+// OpenPublication authenticates the retained publication from a pinned head,
+// including the original ontology, mapping and complete edge image at R.
+func OpenPublication(ctx context.Context, store IdentityStore, reader driver.Reader) (*Replay, error) {
+	marker, err := observePublicationMarker(ctx, reader)
+	if err != nil || marker == nil {
+		return nil, err
+	}
+	return authenticatePublication(ctx, store, reader, *marker)
+}
+
+func authenticatePublication(ctx context.Context, store IdentityStore, reader driver.Reader, marker driver.Record) (*Replay, error) {
+	seal, err := verifyEpoch(ctx, store, reader.Snapshot(), marker)
+	if err != nil {
+		return nil, err
+	}
+	at := model.Natural64(seal.Pins.Head)
+	previous, err := store.Read(ctx, driver.View{Incarnation: seal.Pins.Incarnation, At: &at})
+	if err != nil {
+		return nil, err
+	}
+	defer previous.Close()
+	view := previous.Snapshot()
+	if view.At == nil || view.At.String() != at.String() || view.Incarnation != seal.Pins.Incarnation || !view.Branch.IsZero() {
+		return nil, fmt.Errorf("invalid pre-cutover ontology snapshot")
+	}
+	source, err := getRecord(ctx, previous, seal.Pins.SourceOntologyID, "ontology")
+	if err != nil {
+		return nil, err
+	}
+	if source.Revision.String() != model.Natural64(seal.Pins.OntologyRevision).String() || bytesHash(source.Body) != seal.Pins.SourceOntologyDigest {
+		return nil, fmt.Errorf("pre-cutover ontology differs from its publication pin")
+	}
+	return openVerifiedPublication(ctx, store, reader, marker, seal)
+}
+
 func openStore(ctx context.Context, store driver.Store, reader driver.Reader) (*Replay, error) {
 	v := reader.Snapshot()
 	if v.At == nil || !v.Branch.IsZero() {
@@ -283,8 +428,14 @@ func openStore(ctx context.Context, store driver.Store, reader driver.Reader) (*
 	if err != nil {
 		return nil, err
 	}
+	return openVerifiedPublication(ctx, store, reader, marker, seal)
+}
+
+func openVerifiedPublication(ctx context.Context, store IdentityStore, reader driver.Reader, marker driver.Record, seal Commitment) (*Replay, error) {
+	v := reader.Snapshot()
 	r := model.Natural64(seal.Revision)
 	origin := reader
+	var err error
 	if v.At.String() != r.String() {
 		origin, err = store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &r})
 		if err != nil {
