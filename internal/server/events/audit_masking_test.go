@@ -123,6 +123,25 @@ func (p failingEventPolicy) Read(context.Context, model.PrincipalRef, model.Dura
 	return core.Visibility{}, p.err
 }
 
+// sanitizedUnavailable reports whether err is the generic retryable
+// authz_unavailable that a marked host's event policy failures are reduced to: no
+// hint, trace identifier or details, and none of the private strings in its text.
+// The reduction builds a new error, so the injected failure's identity is gone by
+// design and is never what a test should compare.
+func sanitizedUnavailable(err error, private ...string) bool {
+	var refused *model.Error
+	if !errors.As(err, &refused) || refused.Data.Code != "authz_unavailable" || !refused.Data.Retryable ||
+		refused.Data.Hint != "" || refused.Data.TraceID != "" || len(refused.Data.Details) != 0 {
+		return false
+	}
+	for _, text := range private {
+		if strings.Contains(err.Error(), text) {
+			return false
+		}
+	}
+	return true
+}
+
 func TestMarkedEventPolicyErrorsOmitPrivateResourceDiagnostics(t *testing.T) {
 	for _, source := range []string{"point", "event", "notice"} {
 		t.Run(source, func(t *testing.T) {
@@ -227,11 +246,13 @@ func TestMarkedConditionNoticeRequiresCurrentPointAccessToProtectedPins(t *testi
 						t.Fatalf("%s %s left notice details or changed ordinary events: %+v %v", pin, code, masked, err)
 					}
 				}
-				refusal = &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
+				// The point policy's own diagnostics can name the protected pin. The
+				// marked event path reduces them to a generic retryable refusal.
+				refusal = &model.Error{Message: pin, Data: model.ErrorData{Code: "authz_unavailable", Hint: pin, TraceID: pin, Details: map[string]any{"id": pin}}}
 				generation++
 				failed, err := page(f.ctx, req)
-				if !errors.Is(err, refusal) || len(failed.Events) != 0 || failed.Cursor != "" {
-					t.Fatalf("unavailable %s authority published a partial page: %+v %v", pin, failed, err)
+				if !sanitizedUnavailable(err, pin) || len(failed.Events) != 0 || failed.Cursor != "" {
+					t.Fatalf("unavailable %s authority published a partial page or leaked its diagnostics: %+v %v", pin, failed, err)
 				}
 			}
 		})
@@ -523,8 +544,8 @@ func TestPointPolicyMasksBothEventImagesAndRetainsIndependentDenials(t *testing.
 	}
 	deny = "unavailable"
 	generation++
-	if page, err := f.service.List(f.ctx, req); !errors.Is(err, unavailable) || page.Cursor != "" || len(page.Events) != 0 {
-		t.Fatalf("unavailable point policy published a page: %+v %v", page, err)
+	if page, err := f.service.List(f.ctx, req); !sanitizedUnavailable(err, unavailable.Error()) || page.Cursor != "" || len(page.Events) != 0 {
+		t.Fatalf("unavailable point policy published a page or leaked its diagnostics: %+v %v", page, err)
 	}
 	// Even an unavailable point policy must never override an independent denial.
 	point.Policy = denyOrdinaryEvent{}
