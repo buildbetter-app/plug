@@ -74,6 +74,19 @@ func scopeGraphFixture() (persisted, map[string]driver.Record) {
 	}, Receipts: map[string]receiptState{}}, map[string]driver.Record{"durable": {Ref: model.Ref{ID: "durable"}, Kind: "bead"}}
 }
 
+func TestOrdinaryRestoreCheckpointAcceptsParallelMixedPlaneLinks(t *testing.T) {
+	state, _ := scopeGraphFixture()
+	item := state.Items[ItemPrefix+"a"]
+	edge := relationState{From: item.ID, To: model.Ref{ID: "absent-ordinary"}, Kind: "needs"}
+	item.Links = append(item.Links, edge, edge)
+	state.Items[item.ID] = item
+	cp := scopeEnvelope(t, 4, scopeJSON(t, state), nil)
+	items, err := ValidateOrdinaryRestoreCheckpoint(t.Context(), cp, nil)
+	if err != nil || len(items) != len(state.Items) {
+		t.Fatalf("valid ordinary links: items=%v err=%v", items, err)
+	}
+}
+
 func TestScopeCheckpointColdScanBindsPresenceRelationsAndGeneration(t *testing.T) {
 	ctx := context.Background()
 	head := driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(4)}

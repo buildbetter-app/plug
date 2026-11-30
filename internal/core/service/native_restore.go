@@ -10,6 +10,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // ValidateNativeRestoreRecords applies ordinary final-image field rules to
@@ -25,7 +26,20 @@ import (
 // the offending record so the restore boundary can expose a typed,
 // state-preserving refusal.
 func ValidateNativeRestoreRecords(records []driver.Record) error {
+	_, err := validateNativeRestoreRecords(records, false)
+	return err
+}
+
+// ValidateMarkedNativeRestoreRecords checks the record image after the
+// restore layer has verified its cutover. This checks the authored ontology
+// and returns its compiled edge rules for admitting the workflow checkpoint.
+func ValidateMarkedNativeRestoreRecords(records []driver.Record) (workflow.EdgeValidator, error) {
+	return validateNativeRestoreRecords(records, true)
+}
+
+func validateNativeRestoreRecords(records []driver.Record, marked bool) (workflow.EdgeValidator, error) {
 	base := ontology.Default()
+	hasEdgeKinds := base.HasEdgeKinds()
 	resolve := func(string) ontology.Effective { return base }
 	var sourceID string
 	for _, record := range records {
@@ -33,21 +47,26 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			continue
 		}
 		if !protectedOntologyRef(record.Ref) {
-			return nativeRestoreRecordError(record, fmt.Errorf("invalid protected branch-zero ontology identity"))
+			return nil, nativeRestoreRecordError(record, fmt.Errorf("invalid protected branch-zero ontology identity"))
 		}
 		if sourceID != "" {
-			return nativeRestoreRecordError(record, fmt.Errorf("multiple protected ontology sources (%s and %s) without a selected source identity", sourceID, record.Ref.ID))
+			return nil, nativeRestoreRecordError(record, fmt.Errorf("multiple protected ontology sources (%s and %s) without a selected source identity", sourceID, record.Ref.ID))
 		}
 		sourceID = record.Ref.ID
 		source, err := DecodeOntologySource(record.Body)
 		if err != nil {
-			return nativeRestoreRecordError(record, fmt.Errorf("invalid ontology source: %w", err))
+			return nil, nativeRestoreRecordError(record, fmt.Errorf("invalid ontology source: %w", err))
 		}
-		snapshot, problems := source.Compile(record.Revision)
+		compile := source.Compile
+		if marked {
+			compile = source.Candidate
+		}
+		snapshot, problems := compile(record.Revision)
 		if len(problems) != 0 {
-			return nativeRestoreRecordError(record, fmt.Errorf("ontology source does not compile: %s", problems[0].Message))
+			return nil, nativeRestoreRecordError(record, fmt.Errorf("ontology source does not compile: %s", problems[0].Message))
 		}
 		resolve = snapshot.Effective
+		hasEdgeKinds = snapshot.HasEdgeKinds()
 	}
 
 	for _, record := range records {
@@ -110,10 +129,10 @@ func ValidateNativeRestoreRecords(records []driver.Record) error {
 			}
 		}
 		if err != nil {
-			return nativeRestoreRecordError(record, err)
+			return nil, nativeRestoreRecordError(record, err)
 		}
 	}
-	return nil
+	return workflowEdgeValidatorFor(resolve, hasEdgeKinds), nil
 }
 
 func nativeRestoreRecordError(record driver.Record, err error) error {

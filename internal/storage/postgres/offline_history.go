@@ -27,6 +27,29 @@ func (t *transaction) PrepareOfflineHistory(ctx context.Context, p driver.Restor
 	t.offlineHistory = b
 	return m, nil
 }
+func (t *transaction) StageNativeHistory(ctx context.Context, plan driver.OfflineHistoryPlan) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if !t.hasHead || t.nativeRestore == nil || !t.nativeAllocators || t.nativeHistory != nil {
+		return fmt.Errorf("native history requires a prepared native restore and allocator image")
+	}
+	bound, err := driver.BindNativeHistory(plan, *t.restore, *t.nativeRestore, t.writable)
+	if err != nil {
+		return err
+	}
+	checkpoints, err := driver.NativeHistoryCheckpoint(bound, t.checkpointWrites)
+	if err != nil {
+		return err
+	}
+	t.nativeHistory, t.checkpointWrites = bound, checkpoints
+	return nil
+}
+
+var _ driver.NativeHistoryTx = (*transaction)(nil)
+
 func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.ChangesetHeader) (_ model.Changeset, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -35,7 +58,7 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	if err := t.check(ctx); err != nil {
 		return zero, t.abortFenced(err)
 	}
-	if !t.hasHead || t.offlineHistory == nil {
+	if !t.hasHead || (t.offlineHistory == nil && t.nativeHistory == nil) {
 		return zero, fmt.Errorf("history commit requires prepared offline capability and Head")
 	}
 	// Everything that depends only on the staged transaction and the header runs
@@ -67,10 +90,15 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 		if err := t.sourcePlaneImport.Validate(h, t.checkpointWrites, t.records); err != nil {
 			return zero, err
 		}
-	} else if len(t.checkpointWrites)+len(t.checkpointGuards) != 0 {
+	} else if t.nativeHistory == nil && len(t.checkpointWrites)+len(t.checkpointGuards) != 0 {
 		return zero, driver.ErrUnsupported
 	}
-	plan, err := t.offlineHistory.Finalize(h, tail, t.acquired, bumps)
+	var plan driver.OfflineHistoryPlan
+	if t.nativeHistory != nil {
+		plan, err = driver.FinalizeNativeHistory(*t.nativeHistory, *t.nativeRestore, h, t.acquired, t.records)
+	} else {
+		plan, err = t.offlineHistory.Finalize(h, tail, t.acquired, bumps)
+	}
 	if err != nil {
 		return zero, err
 	}
@@ -79,6 +107,12 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	// check of validateChanges reads the target, so it follows that proof.
 	if err := t.restoreEmptyFenced(ctx); err != nil {
 		return zero, err
+	}
+	if t.nativeHistory != nil {
+		// The keys and the gate are held; compare every guarded generation.
+		if err := t.checkCheckpointGuards(ctx); err != nil {
+			return zero, err
+		}
 	}
 	if err := t.validateChanges(ctx, h.Changes); err != nil {
 		return zero, err
@@ -91,9 +125,6 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	}
 	sources, err := t.prepareImportedSources(ctx, plan.Meta)
 	if err != nil {
-		return fail(err)
-	}
-	if err := t.checkCheckpointGuards(ctx); err != nil {
 		return fail(err)
 	}
 	if err := t.publishAllocatorJournal(ctx, t.sql, plan.Meta, true); err != nil {
@@ -131,6 +162,15 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 		}
 	}
 	if err = sources.PublishImport(ctx, t.sql); err != nil {
+		return fail(err)
+	}
+	for _, state := range plan.Identity {
+		id, _ := keyID(state.Key)
+		if err = t.writeState(ctx, id, state); err != nil {
+			return fail(err)
+		}
+	}
+	if err = t.publishParentCounters(ctx, t.sql); err != nil {
 		return fail(err)
 	}
 	for id, v := range t.derived {

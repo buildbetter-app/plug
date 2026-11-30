@@ -12,6 +12,7 @@ import (
 )
 
 const NativeIdentityMember = "allocator/node-identities.json"
+const NativeMarkedHistoryMember = "history/cutover.json"
 
 type nativeIdentityRow struct {
 	Key   string `json:"key"`
@@ -85,9 +86,18 @@ func EncodeNativeIdentityMember(rows []driver.DerivedRow, head model.Revision) (
 // DecodeNativeIdentityMember checks that the dump contains the exact canonical
 // registry encoding and all ID, slug and counter references are valid at head.
 func DecodeNativeIdentityMember(raw []byte, head model.Revision) (*NativeIdentityInventory, error) {
+	_, inventory, err := DecodeNativeIdentityRows(raw, head)
+	return inventory, err
+}
+
+// DecodeNativeIdentityRows returns the exact derived rows represented by the
+// authenticated identity member together with its decoded inventory. Restore
+// callers use the rows to republish the permanent spelling registry in the
+// new incarnation without reconstructing or normalizing any key.
+func DecodeNativeIdentityRows(raw []byte, head model.Revision) ([]driver.DerivedRow, *NativeIdentityInventory, error) {
 	var rows []nativeIdentityRow
 	if err := json.Unmarshal(raw, &rows); err != nil {
-		return nil, fmt.Errorf("invalid native identity archive: %w", err)
+		return nil, nil, fmt.Errorf("invalid native identity archive: %w", err)
 	}
 	derived := make([]driver.DerivedRow, len(rows))
 	for i, row := range rows {
@@ -95,12 +105,12 @@ func DecodeNativeIdentityMember(raw []byte, head model.Revision) (*NativeIdentit
 	}
 	encoded, inventory, err := EncodeNativeIdentityMember(derived, head)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !bytes.Equal(encoded, raw) {
-		return nil, fmt.Errorf("noncanonical native identity archive")
+		return nil, nil, fmt.Errorf("noncanonical native identity archive")
 	}
-	return inventory, nil
+	return derived, inventory, nil
 }
 
 // Only these two revision-bound record identities extend the marked archive's

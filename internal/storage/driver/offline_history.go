@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -129,12 +130,98 @@ type OfflineHistoryRow struct {
 }
 
 type OfflineHistoryPlan struct {
-	Meta     Meta
-	Records  []Record
-	Rows     []OfflineHistoryRow
-	Versions []Version
-	Entries  []model.Changeset
-	Evidence HistoryImportEvidence
+	Meta               Meta
+	Records            []Record
+	Rows               []OfflineHistoryRow
+	Versions           []Version
+	Entries            []model.Changeset
+	Evidence           HistoryImportEvidence
+	Identity           []LockState
+	WorkflowCheckpoint *Checkpoint
+}
+
+// NativeHistoryTx stages the validated, revision-preserving image of a Plug
+// ledger. The ordinary native preparation, allocator staging and publication
+// fence still apply. CommitOfflineHistory publishes the source history and a
+// new restore receipt in one transaction.
+type NativeHistoryTx interface {
+	StageNativeHistory(context.Context, OfflineHistoryPlan) error
+	CommitOfflineHistory(context.Context, ChangesetHeader) (model.Changeset, error)
+}
+
+func BindNativeHistory(plan OfflineHistoryPlan, prepared Meta, profile NativeRestoreProfile, updateLock func(LockKey) error) (*OfflineHistoryPlan, error) {
+	if plan.Meta.StoreID != prepared.StoreID || plan.Meta.Incarnation != prepared.Incarnation || plan.Meta.SchemaVersion != prepared.SchemaVersion || plan.Meta.State != prepared.State || len(plan.Rows) != len(plan.Versions) || len(plan.Entries) == 0 {
+		return nil, fmt.Errorf("native history differs from prepared restore")
+	}
+	last, err := profile.AllocatorBinding.At.Uint64()
+	if err != nil || last == math.MaxUint64 || plan.Meta.Head != model.Natural64(last+1) || plan.Entries[len(plan.Entries)-1].Revision != profile.AllocatorBinding.At {
+		return nil, fmt.Errorf("native history differs from bound source head")
+	}
+	floor, err := plan.Meta.HistoryFloor.Uint64()
+	if err != nil || floor >= last || plan.Entries[0].Revision != model.Natural64(floor+1) {
+		return nil, fmt.Errorf("native history differs from its bound floor")
+	}
+	for _, row := range plan.Rows {
+		if err := updateLock(LockKey{Kind: LockRecord, Ref: &row.Record.Ref}); err != nil {
+			return nil, err
+		}
+	}
+	for _, state := range plan.Identity {
+		if err := updateLock(state.Key); err != nil {
+			return nil, err
+		}
+	}
+	// The validated plan is transferred to the transaction at staging. Core
+	// retains no mutable reference to its rows after this call.
+	return &plan, nil
+}
+
+func FinalizeNativeHistory(plan OfflineHistoryPlan, profile NativeRestoreProfile, h ChangesetHeader, locks LockSet, records map[string]*Record) (OfflineHistoryPlan, error) {
+	if err := profile.ValidateHeader(h); err != nil {
+		return OfflineHistoryPlan{}, err
+	}
+	if err := ValidateHeaderLocks(h.LockKeys, locks); err != nil {
+		return OfflineHistoryPlan{}, err
+	}
+	if h.Incarnation != plan.Meta.Incarnation || !h.Branch.IsZero() || h.Time.IsZero() || len(records) != len(plan.Records) {
+		return OfflineHistoryPlan{}, fmt.Errorf("native history differs from prepared lifetime or staged image")
+	}
+	for _, row := range plan.Records {
+		key, err := historyRecordKey(row)
+		staged := records[key]
+		if err != nil || staged == nil || !sameHistoryRecord(row, *staged) {
+			return OfflineHistoryPlan{}, fmt.Errorf("native history differs from staged head record")
+		}
+	}
+	plan.Entries = append(slices.Clone(plan.Entries), model.Changeset{
+		Revision: plan.Meta.Head, Branch: model.Natural64(0), Incarnation: plan.Meta.Incarnation,
+		Kind: model.ChangesetRestore, Time: h.Time, Principal: h.Principal,
+		IdempotencyKey: h.IdempotencyKey, Changes: []model.ChangeRecord{},
+	})
+	return plan, nil
+}
+
+// NativeHistoryCheckpoint places the validated provider image in the same
+// publication map used by ordinary checkpoint writes. Restore has already
+// fenced a physically empty target and retains the source generation.
+func NativeHistoryCheckpoint(plan *OfflineHistoryPlan, staged map[string]Checkpoint) (map[string]Checkpoint, error) {
+	if plan.WorkflowCheckpoint == nil {
+		return staged, nil
+	}
+	cp := *plan.WorkflowCheckpoint
+	if cp.Generation == 0 || !json.Valid(cp.Payload) {
+		return nil, fmt.Errorf("invalid native workflow checkpoint")
+	}
+	key := SourcePlaneWorkflowNamespaceV1
+	if prior, exists := staged[key]; exists && (prior.Generation != cp.Generation || !bytes.Equal(prior.Payload, cp.Payload)) {
+		return nil, ErrCheckpointConflict
+	}
+	cp.Payload = bytes.Clone(cp.Payload)
+	if staged == nil {
+		staged = map[string]Checkpoint{}
+	}
+	staged[key] = cp
+	return staged, nil
 }
 
 func validNativeHistoryBoundaries(h OfflineHistory) bool {

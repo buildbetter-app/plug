@@ -243,6 +243,33 @@ func verifyScopeAdmission(ctx context.Context, r driver.Reader, head driver.Core
 	return &plan, nil
 }
 
+// ValidateOrdinaryRestoreCheckpoint admits a present ordinary checkpoint
+// using the runtime's typed decoder and compiled edge rules. Return the
+// membership checked against the restored spelling registry.
+func ValidateOrdinaryRestoreCheckpoint(ctx context.Context, cp driver.Checkpoint, validate EdgeValidator) ([]ScopeProviderItem, error) {
+	revision, logical, err := ordinaryScopeEnvelope(cp)
+	if err != nil {
+		return nil, err
+	}
+	if revision == 0 || len(logical) == 0 {
+		return nil, invalidInventory("missingWorkflowState")
+	}
+	value, err := decodePinnedWorkflowState(logical)
+	if err != nil {
+		return nil, err
+	}
+	if value.Source != nil {
+		return nil, invalidInventory("unboundSource")
+	}
+	if err := validateCheckpointEdges(ctx, value.Items, validate); err != nil {
+		return nil, err
+	}
+	if _, err := checkpointRelations(ctx, value.Items, nil); err != nil {
+		return nil, err
+	}
+	return checkpointActiveItems(ctx, value, nil)
+}
+
 // An ordinary namespace has no source-origin member. Traverse the physical
 // envelope before decoding, so duplicate namespace keys cannot hide state.
 func ordinaryScopeEnvelope(cp driver.Checkpoint) (uint64, json.RawMessage, error) {
@@ -363,27 +390,11 @@ func scopeLogicalState(ctx context.Context, logical []byte) (persisted, string, 
 }
 
 func (out *ScopeCheckpointInventory) collectScopeGraph(ctx context.Context, r driver.Reader, value persisted, plan *driver.SourcePlanePlanV1) error {
-	// Members remain present even when closed until their run retires.
-	members := map[string]string{}
-	for id, run := range value.Runs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if id != run.ID || !strings.HasPrefix(id, "workflow:run/") || run.State != "active" || len(run.ItemIDs) == 0 || run.Project == "" || run.Owner.Project != run.Project || run.Owner.Principal == "" {
-			return invalidInventory("run")
-		}
-		for _, itemID := range run.ItemIDs {
-			item, ok := value.Items[itemID]
-			if !ok || members[itemID] != "" || item.RunID != id || item.Project != run.Project || item.Owner != run.Owner {
-				return invalidInventory("runMembers")
-			}
-			members[itemID] = id
-		}
-	}
-	byID := map[string]driver.SourcePlaneEntityV1{}
+	var byID map[string]driver.SourcePlaneEntityV1
 	durable := map[string]bool{}
 	partitions := map[string]bool{}
 	if plan != nil {
+		byID = map[string]driver.SourcePlaneEntityV1{}
 		if err := verifyAdmittedRuns(ctx, value, *plan); err != nil {
 			return err
 		}
@@ -400,31 +411,24 @@ func (out *ScopeCheckpointInventory) collectScopeGraph(ctx context.Context, r dr
 			}
 		}
 	}
-	for id, item := range value.Items {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if id != item.ID || !workflowTarget(model.Ref{ID: id}) || members[id] == "" || strings.TrimSpace(item.Type) == "" || strings.TrimSpace(item.Title) == "" || (item.Status != "open" && item.Status != "closed" && (item.Status != "claimed" || item.Claim == nil)) {
-			return invalidInventory("item")
-		}
-		if plan != nil {
-			e, ok := byID[id]
-			if !ok || e.TargetKind != "workflow:item" || item.Project != e.Source.Project || item.Label != e.Source.ID {
-				return invalidInventory("itemSource")
-			}
-		}
-		fields, err := json.Marshal(item.Fields)
+	items, err := checkpointActiveItems(ctx, value, byID)
+	if err != nil {
+		return err
+	}
+	// CheckpointSHA256 binds the complete original field image of every admitted
+	// item, so the cold scan keeps each one beside the exported inventory.
+	for _, item := range items {
+		fields, err := json.Marshal(value.Items[item.ID].Fields)
 		if err != nil {
 			return err
 		}
 		if out.fields == nil {
 			out.fields = map[string]string{}
 		}
-		out.fields[id] = string(fields)
-		out.Items = append(out.Items, ScopeProviderItem{ID: id, Type: item.Type, Project: item.Project, Name: item.Title, Status: item.Status, Generation: item.Generation})
+		out.fields[item.ID] = string(fields)
 	}
-	sort.Slice(out.Items, func(i, j int) bool { return out.Items[i].ID < out.Items[j].ID })
-	relations, err := scopeRelations(ctx, value.Items, durable)
+	out.Items = items
+	relations, err := checkpointRelations(ctx, value.Items, durable)
 	if err != nil {
 		return err
 	}
@@ -454,6 +458,44 @@ func (out *ScopeCheckpointInventory) collectScopeGraph(ctx context.Context, r dr
 	}
 	sort.Strings(out.Partitions)
 	return nil
+}
+
+func checkpointActiveItems(ctx context.Context, value persisted, byID map[string]driver.SourcePlaneEntityV1) ([]ScopeProviderItem, error) {
+	// Members remain present even when closed until their run retires.
+	members := map[string]string{}
+	for id, run := range value.Runs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if id != run.ID || !strings.HasPrefix(id, "workflow:run/") || run.State != "active" || len(run.ItemIDs) == 0 || run.Project == "" || run.Owner.Project != run.Project || run.Owner.Principal == "" {
+			return nil, invalidInventory("run")
+		}
+		for _, itemID := range run.ItemIDs {
+			item, ok := value.Items[itemID]
+			if !ok || members[itemID] != "" || item.RunID != id || item.Project != run.Project || item.Owner != run.Owner {
+				return nil, invalidInventory("runMembers")
+			}
+			members[itemID] = id
+		}
+	}
+	var items []ScopeProviderItem
+	for id, item := range value.Items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if id != item.ID || !workflowTarget(model.Ref{ID: id}) || members[id] == "" || strings.TrimSpace(item.Type) == "" || strings.TrimSpace(item.Title) == "" || (item.Status != "open" && item.Status != "closed" && (item.Status != "claimed" || item.Claim == nil)) {
+			return nil, invalidInventory("item")
+		}
+		if byID != nil {
+			e, ok := byID[id]
+			if !ok || e.TargetKind != "workflow:item" || item.Project != e.Source.Project || item.Label != e.Source.ID {
+				return nil, invalidInventory("itemSource")
+			}
+		}
+		items = append(items, ScopeProviderItem{ID: id, Type: item.Type, Project: item.Project, Name: item.Title, Status: item.Status, Generation: item.Generation})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+	return items, nil
 }
 
 // Source run ownership and the physical member-to-run mapping came from the
@@ -498,7 +540,10 @@ func verifyAdmittedRuns(ctx context.Context, state persisted, plan driver.Source
 	return nil
 }
 
-func scopeRelations(ctx context.Context, items map[string]itemState, durable map[string]bool) ([]RelationView, error) {
+// A scope migration inventories durable endpoints and requires a unique index
+// entry for each relation. Ordinary runtime checkpoints can retain parallel
+// property-free links and references to absent ordinary nodes.
+func checkpointRelations(ctx context.Context, items map[string]itemState, durable map[string]bool) ([]RelationView, error) {
 	type occurrence struct {
 		edge    relationState
 		out, in bool
@@ -521,7 +566,7 @@ func scopeRelations(ctx context.Context, items map[string]itemState, durable map
 				k := relationKey(link)
 				fact := edges[k]
 				if side == 0 {
-					if fact.out {
+					if fact.out && (durable != nil || len(link.Properties) != 0) {
 						return nil, invalidInventory("duplicateOutgoing")
 					}
 					fact.out = true
@@ -529,7 +574,7 @@ func scopeRelations(ctx context.Context, items map[string]itemState, durable map
 						parentRepresented = true
 					}
 				} else {
-					if fact.in {
+					if fact.in && (durable != nil || len(link.Properties) != 0) {
 						return nil, invalidInventory("duplicateIncoming")
 					}
 					fact.in = true
@@ -565,11 +610,14 @@ func scopeRelations(ctx context.Context, items map[string]itemState, durable map
 				if _, ok := items[id]; !ok {
 					return nil, invalidInventory("missingWorkflowEndpoint")
 				}
-			} else {
+			} else if durable != nil {
 				durable[id] = false
 			}
 		}
 		keys = append(keys, k)
+	}
+	if durable == nil {
+		return nil, nil
 	}
 	sort.Strings(keys)
 	var relations []RelationView

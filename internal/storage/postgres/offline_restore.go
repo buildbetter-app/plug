@@ -8,8 +8,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
-// Head serializes preparation and publication against all other writers. Lock
-// placeholders and the active lease are not user data; receipts/checkpoints are.
+// Head serializes graph commits. A final emptiness check must also fence
+// checkpoint-only saves, which can create a namespace without acquiring Head.
 func (t *transaction) restoreEmpty(ctx context.Context) error {
 	m, err := readMeta(ctx, t.sql, "")
 	if err != nil {

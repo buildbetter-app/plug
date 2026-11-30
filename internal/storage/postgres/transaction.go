@@ -34,6 +34,7 @@ type transaction struct {
 	importRestore      *driver.RestoreImportProfile
 	sourcePlaneImport  *driver.SourcePlaneImportPublication
 	offlineHistory     *driver.PreparedOfflineHistory
+	nativeHistory      *driver.OfflineHistoryPlan
 	stream             *historyStreamStage
 	acquired           driver.LockSet
 	records            map[string]*driver.Record

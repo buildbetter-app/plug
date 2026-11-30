@@ -14,6 +14,101 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
+func TestNativeHistoryRefusesConcurrentCheckpoint(t *testing.T) {
+	s := openTest(t, freshDSN(t))
+	lease := testLease(t, s)
+	ctx, cancel := context.WithTimeout(context.Background(), driver.LeaseTTL)
+	defer cancel()
+	profile := driver.NativeRestoreProfile{
+		StoreID: "native-history-source", Principal: model.PrincipalRef{Kind: "user", ID: "operator"},
+		Method: "admin.restore.finish", IdempotencyKey: "restore-history", RequestHash: strings.Repeat("a", 64),
+	}
+	tx, h, meta, err := beginNativeSourceTest(t, s, lease, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := tx.meta
+	if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking}); err != nil {
+		t.Fatal(err)
+	}
+	meta.Head, meta.HistoryFloor = model.Natural64(2), model.Natural64(0)
+	if err := tx.StageNativeHistory(ctx, driver.OfflineHistoryPlan{
+		Meta: meta, Entries: []model.Changeset{{Revision: model.Natural64(1), Incarnation: meta.Incarnation}},
+		WorkflowCheckpoint: &driver.Checkpoint{Generation: 1, Payload: []byte(`{"values":{"workflow/state":{"revision":1,"value":{"runs":{},"items":{},"receipts":{}}}}}`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.Incarnation, h.Time, h.Kind = meta.Incarnation, time.Now().UTC(), model.ChangesetRestore
+	h.Principal, h.Method, h.IdempotencyKey, h.RequestHash = profile.Principal, profile.Method, profile.IdempotencyKey, profile.RequestHash
+	var restorePID int
+	if err := tx.sql.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&restorePID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold a checkpoint insert uncommitted across restore's emptiness check.
+	// Its row is invisible under READ COMMITTED, and it belongs to a namespace
+	// outside the archive, so no per-key guard can protect the restore.
+	const key = "unrelated/delivery"
+	save, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer save.Rollback()
+	if _, err := s.checkLease(ctx, save, lease, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := lockCheckpoint(ctx, save, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := save.ExecContext(ctx, `INSERT INTO plug_postgres.checkpoints(key,generation,payload) VALUES($1,1,$2)`, []byte(key), []byte("cursor")); err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan error, 1)
+	go func() {
+		_, err := tx.CommitOfflineHistory(ctx, h)
+		finished <- err
+	}()
+	for {
+		var waiting bool
+		if err := save.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=$1 AND relation='plug_postgres.checkpoints'::regclass AND NOT granted)`, restorePID).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-finished:
+			t.Fatalf("restore returned before checkpoint publication: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err := save.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-finished:
+		if !errors.Is(err, driver.ErrRestoreTargetNotEmpty) {
+			t.Fatalf("restore with concurrent checkpoint returned %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	current, err := s.Meta(ctx)
+	if err != nil || current != original {
+		t.Fatalf("restore published metadata: %+v, %v", current, err)
+	}
+	cp, err := s.LoadCheckpoint(ctx, key)
+	if err != nil || cp.Generation != 1 || string(cp.Payload) != "cursor" {
+		t.Fatalf("checkpoint after refused restore: %+v, %v", cp, err)
+	}
+	cp, err = s.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+	if err != nil || cp.Generation != 0 {
+		t.Fatalf("restore published the archived checkpoint: %+v, %v", cp, err)
+	}
+}
+
 type waitingLeaseContextKey struct{}
 type waitingLeaseQueryKey struct{}
 

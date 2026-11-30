@@ -84,20 +84,9 @@ func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, er
 	if p.source == nil && namespace.Key != "plugin/"+p.plugin+"/"+p.instance+"/durable" {
 		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
-	var value persisted
-	if len(logical) != 0 {
-		decoder := json.NewDecoder(bytes.NewReader(logical))
-		decoder.UseNumber()
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(value.decodeTarget()); err != nil {
-			return pinnedWorkflowImage{}, err
-		}
-		if err := decoder.Decode(new(any)); err != io.EOF {
-			return pinnedWorkflowImage{}, fail("internal_error", "workflow image has trailing data")
-		}
-		if value.Items == nil || value.Runs == nil || value.Receipts == nil {
-			return pinnedWorkflowImage{}, fail("internal_error", "workflow image is incomplete")
-		}
+	value, err := decodePinnedWorkflowState(logical)
+	if err != nil {
+		return pinnedWorkflowImage{}, err
 	}
 	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema || namespace.Key != p.source.Provider.Namespace) {
 		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
@@ -106,6 +95,27 @@ func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, er
 		return pinnedWorkflowImage{}, err
 	}
 	return pinnedWorkflowImage{state: value, head: head, namespace: namespace, revision: revision}, nil
+}
+
+// decodePinnedWorkflowState admits the provider image used by pinned runtime
+// reads and by native restore before publishing an ordinary checkpoint.
+func decodePinnedWorkflowState(logical json.RawMessage) (persisted, error) {
+	var value persisted
+	if len(logical) != 0 {
+		decoder := json.NewDecoder(bytes.NewReader(logical))
+		decoder.UseNumber()
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(value.decodeTarget()); err != nil {
+			return persisted{}, err
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			return persisted{}, fail("internal_error", "workflow image has trailing data")
+		}
+		if value.Items == nil || value.Runs == nil || value.Receipts == nil {
+			return persisted{}, fail("internal_error", "workflow image is incomplete")
+		}
+	}
+	return value, nil
 }
 
 // ActiveItemLookup performs read-only membership and owner checks on the same

@@ -26,6 +26,7 @@ type transaction struct {
 	locked, hasHead   bool
 	restore           *driver.Meta
 	offlineHistory    *driver.PreparedOfflineHistory
+	nativeHistory     *driver.OfflineHistoryPlan
 	stream            *historyStreamStage
 	nativeRecordSpool *driver.NativeRestoreRecordSpool
 	nativeRestore     *driver.NativeRestoreProfile
@@ -493,7 +494,7 @@ func (t *transaction) recordRef(id string) driver.Ref {
 func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (model.Changeset, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.offlineHistory != nil || t.stream != nil {
+	if t.offlineHistory != nil || t.nativeHistory != nil || t.stream != nil {
 		return model.Changeset{}, fmt.Errorf("prepared history requires CommitOfflineHistory")
 	}
 	if t.nativeRestore != nil && !t.nativeAllocators {

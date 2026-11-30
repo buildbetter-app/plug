@@ -95,6 +95,11 @@ func appendNodeIdentity(ctx context.Context, store driver.Store, r driver.Reader
 
 // A later incarnation cannot reinterpret or release any spelling admitted at R.
 func (a *allocationHistory) checkSeed(seed *allocationHistory) error {
+	// The cutover seals only spelling reservations. Prefix counters begin with
+	// the first post-cutover allocation changeset for each prefix.
+	if len(seed.counters) != 0 {
+		return fmt.Errorf("cutover spelling registry contains an unsealed allocation counter")
+	}
 	for name, before := range seed.names {
 		after, ok := a.names[name]
 		if !ok || after.Kind != before.Kind || after.ID != before.ID || after.From != before.From || after.ProviderSeal != before.ProviderSeal || before.Retired != "" && after.Retired != before.Retired {
@@ -112,12 +117,6 @@ func (a *allocationHistory) checkSeed(seed *allocationHistory) error {
 		if from <= a.marker && seed.names[name].Kind == driver.NameFree {
 			return fmt.Errorf("unsealed historical spelling")
 		}
-	}
-	for prefix, count := range seed.counters {
-		if a.counters[prefix] < count {
-			return fmt.Errorf("allocation counter precedes cutover")
-		}
-		a.high["root/"+prefix] = count
 	}
 	return nil
 }

@@ -2,7 +2,6 @@ package restore
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 
@@ -158,30 +157,9 @@ func (a *allocationHistory) checkSlugHistory(ctx context.Context, origin driver.
 // Drivers persist a full base, a tombstone, or one root replacement. Read
 // the physical image without projecting through today's name registry.
 func versionSlug(v driver.Version) (string, error) {
-	if v.Deleted {
-		if len(v.Patch) != 0 || len(v.Body) != 0 {
-			return "", fmt.Errorf("node tombstone carries content")
-		}
-		return "", nil
-	}
-	body := v.Body
-	if v.Base {
-		if len(v.Patch) != 0 {
-			return "", fmt.Errorf("base version carries a patch")
-		}
-	} else {
-		var ops []json.RawMessage
-		if len(v.Body) != 0 || json.Unmarshal(v.Patch, &ops) != nil || len(ops) != 1 {
-			return "", fmt.Errorf("invalid node replacement patch")
-		}
-		var op string
-		var path *string
-		var value json.RawMessage
-		members := map[string]any{"op": &op, "path": &path, "value": &value}
-		if err := model.DecodeLinkMembers(ops[0], members); err != nil || len(members) != 0 || op != "replace" || path == nil || *path != "" {
-			return "", fmt.Errorf("invalid node root replacement")
-		}
-		body = value
+	body, err := nativeVersionBody(v)
+	if err != nil || v.Deleted {
+		return "", err
 	}
 	doc, err := pipeline.DecodeDocument(body)
 	if err != nil {
