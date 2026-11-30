@@ -96,6 +96,7 @@ type scopePointReader struct {
 	binding   scopeclosure.Binding
 	digest    string
 	source    driver.Record
+	coverage  scopecoverage.Certificate
 	mapping   mappingNames
 	inventory map[string]uint64
 	provider  sync.Map
@@ -194,6 +195,7 @@ func PolicyAt(ctx context.Context, store driver.Store, r PolicySnapshot) (*Polic
 	if string(cert.StoreID) != seal.Pins.StoreID || cert.Incarnation != view.Incarnation {
 		return nil, scopeclosure.ErrCoverage
 	}
+	p.coverage = cert
 	p.binding = scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: *view.At, OntologyRevision: source.Revision, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
 	policy, err := scopeclosure.NewPolicy(compiled, p.binding, p, scopeclosure.DefaultLimits())
 	if err != nil {
@@ -248,7 +250,7 @@ func (r *scopePointReader) node(ctx context.Context, id string) (driver.Record, 
 	if len(rows) != 0 || len(points) != 1 {
 		return driver.Record{}, nil, scopeclosure.ErrInvalid
 	}
-	n, err := scopecoverage.ProviderNode(ctx, r, r.source, id, points[0].Target.ID)
+	n, err := scopecoverage.ProviderNode(ctx, r, r.coverage, id, points[0].Target.ID)
 	return driver.Record{}, &n, err
 }
 func (r *scopePointReader) ScopeNode(ctx context.Context, id string) (scopeclosure.Node, error) {

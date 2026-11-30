@@ -353,6 +353,11 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		reader.Close()
 		t.Fatalf("missing nested scope after cold start: %+v, %v", image, err)
 	}
+	bounded, err := scopecoverage.ReadClosureBounded(ctx, reader, rows[0], compiled, "", "assigned", "scope-old", scopeclosure.DefaultLimits())
+	if err != nil || bounded.Binding != image.Binding || !slices.ContainsFunc(bounded.Rows, hasNestedMember) {
+		reader.Close()
+		t.Fatalf("missing bounded nested scope after cold start: %+v, %v", bounded, err)
+	}
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}

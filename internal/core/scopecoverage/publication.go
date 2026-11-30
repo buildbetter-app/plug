@@ -420,9 +420,9 @@ func readCertificate(ctx context.Context, r Reader, source driver.Record, compil
 
 // ProviderNode reads one provider-owned node after the independently
 // certified point index has returned its expected image digest.
-func ProviderNode(ctx context.Context, r Reader, source driver.Record, id, hash string) (driver.ScopeProviderNode, error) {
+func ProviderNode(ctx context.Context, r Reader, cert Certificate, id, hash string) (driver.ScopeProviderNode, error) {
 	var n driver.ScopeProviderNode
-	raw, err := readRow(ctx, r, rowKey(source.Ref, source.Revision, "provider-node", id), source.Revision)
+	raw, err := readRow(ctx, r, rowKey(cert.Source, cert.Revision, "provider-node", id), cert.Revision)
 	if err != nil {
 		return n, err
 	}
@@ -654,11 +654,11 @@ func verifyImageBounded(ctx context.Context, r Reader, source driver.Record, cer
 	if !validHash(expected) {
 		return image, scopeclosure.ErrCoverage
 	}
-	raw, err := readRow(ctx, r, rowKey(source.Ref, source.Revision, "closure", overlay), source.Revision)
+	raw, err := readRow(ctx, r, rowKey(source.Ref, cert.Revision, "closure", overlay), cert.Revision)
 	if err != nil {
 		return image, err
 	}
-	binding := scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: cert.Revision, OntologyRevision: cert.Revision, Overlay: overlay, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
+	binding := scopeclosure.Binding{StoreID: string(cert.StoreID), Incarnation: cert.Incarnation, Revision: cert.Revision, OntologyRevision: source.Revision, Overlay: overlay, WorkflowGeneration: cert.ProviderGenerations[cert.WorkflowNamespace]}
 	return scopeclosure.ReadStoredBounded(raw, binding, cert.OntologyDigest, expected, relation, ancestor, limits)
 }
 

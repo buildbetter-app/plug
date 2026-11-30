@@ -3,6 +3,7 @@ package scopemigration
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -20,12 +21,17 @@ import (
 // refresh under base. When no refresh applies, fallbackHead preserves an
 // explicit caller fence on the checkpoint CAS.
 func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease driver.ActiveLease, base driver.CoreSnapshotExpectation, mutation driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error), fallbackHead *driver.CoreSnapshotExpectation) error {
-	refresh, err := PrepareCoverageRefresh(ctx, store, base, nil, &mutation, admission)
+	expected := driver.CheckpointExpectation{StoreID: mutation.StoreID, Incarnation: mutation.Incarnation, Key: mutation.Key, Expected: mutation.Expected}
+	var retirement *workflowRetirement
+	if ids := workflow.AuthorizedCloseRetirements(ctx, base, expected); len(ids) != 0 {
+		retirement = &workflowRetirement{ids: ids}
+	}
+	refresh, err := prepareCoverageRefresh(ctx, store, base, nil, &mutation, admission, retirement)
 	if err != nil {
 		return err
 	}
 	if refresh == nil {
-		if len(mutation.ProviderIDs) != 0 {
+		if len(mutation.ProviderIDs) != 0 || retirement != nil {
 			return driver.ErrUnsupported
 		}
 		if mutation.CheckWorkflowReceipts {
@@ -47,6 +53,14 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 		return err
 	}
 	keys := refresh.Locks()
+	var changes []model.ChangeRecord
+	if retirement != nil {
+		for i := range retirement.edges {
+			edge := &retirement.edges[i]
+			keys = append(keys, driver.LockKey{Kind: driver.LockRecord, Ref: &edge.row.Ref})
+			changes = append(changes, edge.change)
+		}
+	}
 	expects := map[string]*driver.RecordRevisionExpectation{}
 	for _, expect := range []*driver.RecordRevisionExpectation{mutation.AllocationMarker, mutation.AllocationOntology} {
 		if expect != nil {
@@ -101,6 +115,13 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 	if err != nil {
 		return err
 	}
+	if retirement != nil {
+		for _, edge := range retirement.edges {
+			if err := tx.Put(ctx, edge.row); err != nil {
+				return err
+			}
+		}
+	}
 	if err := refresh.Stage(ctx, tx); err != nil {
 		return err
 	}
@@ -109,7 +130,7 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 	}
 	_, err = tx.Commit(ctx, driver.ChangesetHeader{
 		Incarnation: base.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"},
-		LockKeys: keys, ProviderAllocation: allocation,
+		LockKeys: keys, ProviderAllocation: allocation, Changes: changes,
 	})
 	return err
 }
@@ -119,6 +140,10 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 // their property index together under the base Head and inventory fences.
 // A change with a nil Body deletes the record.
 func PrepareCoverageRefresh(ctx context.Context, store driver.Store, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error)) (*scopecoverage.Publication, error) {
+	return prepareCoverageRefresh(ctx, store, base, changes, mutation, admission, nil)
+}
+
+func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error), retirement *workflowRetirement) (*scopecoverage.Publication, error) {
 	pinned := driver.View{Incarnation: base.Incarnation, At: &base.Head}
 	r, err := store.Read(ctx, pinned)
 	if err != nil {
@@ -215,6 +240,14 @@ func PrepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 			return nil, err
 		}
 	}
+	if retirement != nil {
+		if err := retirement.prepare(ctx, inventory, base, bound); err != nil {
+			return nil, err
+		}
+		for _, edge := range retirement.edges {
+			changes = append(changes, edge.row)
+		}
+	}
 	view, records, err := newCoverageView(ctx, inventory, base, changes, after, physical)
 	if err != nil {
 		return nil, err
@@ -222,6 +255,11 @@ func PrepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	provider, err := workflow.ScanScopeCheckpoint(ctx, view, view.head, bound)
 	if err != nil {
 		return nil, err
+	}
+	if retirement != nil {
+		if err := retirement.verify(provider.Items); err != nil {
+			return nil, err
+		}
 	}
 	// Check the provider's retained lineage and compute overlays from the
 	// same final records used by both index builders.
@@ -234,9 +272,93 @@ func PrepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 		return nil, err
 	}
 	return scopecoverage.BuildRefresh(ctx, scopecoverage.Input{
-		Base: base, Source: source, Snapshot: snapshot, Nodes: graph.Nodes, Edges: graph.Edges, Sources: graph.Sources,
+		Base: base, Source: source, Snapshot: snapshot, Nodes: graph.Nodes, ReadyNodes: graph.ReadyNodes, Edges: graph.Edges, Sources: graph.Sources,
 		ProviderGenerations: sources.Contributors, Metadata: sources.Metadata, WorkflowNamespace: namespace, ProviderDigest: provider.InventorySHA256,
 	}, expected)
+}
+
+type workflowRetirement struct {
+	ids    []string
+	types  map[string]string
+	before []workflow.ScopeProviderItem
+	edges  []workflowRetiredEdge
+}
+
+type workflowRetiredEdge struct {
+	row    driver.Record
+	change model.ChangeRecord
+}
+
+func (r *workflowRetirement) prepare(ctx context.Context, inv driver.CheckpointInventory, base driver.CoreSnapshotExpectation, admission *workflow.ScopeSourceAdmission) error {
+	before, err := workflow.ScanScopeCheckpoint(ctx, inv, base, admission)
+	if err != nil {
+		return err
+	}
+	r.before = before.Items
+	r.types = make(map[string]string, len(r.ids))
+	for _, id := range r.ids {
+		r.types[id] = ""
+	}
+	found := 0
+	for _, item := range before.Items {
+		if _, retired := r.types[item.ID]; retired {
+			r.types[item.ID] = item.Type
+			found++
+		}
+	}
+	if found != len(r.ids) {
+		return driver.ErrCheckpointConflict
+	}
+	head, err := base.Head.Uint64()
+	if err != nil || head == ^uint64(0) {
+		return driver.ErrUnsupported
+	}
+	err = eachRecord(ctx, inv, "edge", func(row driver.Record) error {
+		edge, err := DecodeStoredEdge(row)
+		if err != nil || edge.Archived {
+			return err
+		}
+		src, dst := r.types[edge.Source.ID], r.types[edge.Target.ID]
+		if src == "" && dst == "" {
+			return nil
+		}
+		if (src != "" && src != edge.Source.Type) || (dst != "" && dst != edge.Target.Type) {
+			return driver.ErrCheckpointConflict
+		}
+		if len(r.edges) >= scopeclosure.DefaultLimits().MaxWork {
+			return scopeclosure.ErrBudget
+		}
+		change := model.ChangeRecord{Ref: row.Ref, Op: model.OpUnlink, FromRevision: row.Revision, ChangedPaths: edge.ChangedPaths()}
+		edge.Archived, edge.Revision = true, head+1
+		row.Revision = model.Natural64(head + 1)
+		row.Body, err = json.Marshal(edge)
+		if err == nil {
+			r.edges = append(r.edges, workflowRetiredEdge{row: row, change: change})
+		}
+		return err
+	})
+	slices.SortFunc(r.edges, func(a, b workflowRetiredEdge) int { return cmp.Compare(a.row.Ref.ID, b.row.Ref.ID) })
+	return err
+}
+
+func (r *workflowRetirement) verify(after []workflow.ScopeProviderItem) error {
+	if len(after) != len(r.before)-len(r.types) {
+		return driver.ErrCheckpointConflict
+	}
+	present := make(map[string]string, len(after))
+	for _, item := range after {
+		present[item.ID] = item.Type
+	}
+	for _, item := range r.before {
+		if r.types[item.ID] != "" {
+			if present[item.ID] != "" {
+				return driver.ErrCheckpointConflict
+			}
+		} else if present[item.ID] != item.Type {
+			return driver.ErrCheckpointConflict
+		}
+	}
+	return nil
 }
 
 // Compare against the authenticated live epoch before opening a checkpoint

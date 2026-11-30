@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
@@ -89,6 +90,24 @@ func (p *Provider) PrepareOperations(ctx context.Context, apply func(*Provider) 
 
 type closeReplayObserverKey struct{}
 
+type closeRetirementKey struct{}
+
+type closeRetirement struct {
+	namespace driver.CheckpointExpectation
+	head      driver.CoreSnapshotExpectation
+	items     []string
+}
+
+// AuthorizedCloseRetirements supplies the exact run removed by a freshly
+// authorized close. The host still checks the checkpoint and graph images.
+func AuthorizedCloseRetirements(ctx context.Context, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) []string {
+	intent, ok := ctx.Value(closeRetirementKey{}).(closeRetirement)
+	if !ok || intent.head != head || intent.namespace != namespace {
+		return nil
+	}
+	return slices.Clone(intent.items)
+}
+
 // ApplyAuthorizedItem runs an existing named mutation against a detached
 // checkpoint. Policy sees the provider's actual images or the stored replay
 // target. Eligible receipt cleanup and the mutation publish in one guarded CAS.
@@ -105,6 +124,7 @@ func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op
 	var outcome port.WriteOutcome
 	var authorized context.Context
 	var namespace driver.CheckpointExpectation
+	var retired []string
 	prepared, err := p.PrepareOperations(ctx, func(staged *Provider) error {
 		state := staged.state.(*stagedState)
 		namespace = *state.namespace
@@ -167,6 +187,14 @@ func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op
 				if err != nil {
 					return err
 				}
+				if op.Kind == model.OpClose && actual.ID == target.ID && len(change.After) == 0 {
+					if _, ok := port.WorkflowCloseScope(bound); ok {
+						run := original.Runs[original.Items[actual.ID].RunID]
+						if run.ID != "" && current.Runs[run.ID].ID == "" {
+							retired = slices.Clone(run.ItemIDs)
+						}
+					}
+				}
 			}
 			changes = append(changes, change)
 		}
@@ -190,6 +218,9 @@ func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op
 		}
 		if prepared.checkWorkflowReceipts {
 			authorized = driver.WithWorkflowReceiptCheck(authorized)
+		}
+		if len(retired) != 0 {
+			authorized = context.WithValue(authorized, closeRetirementKey{}, closeRetirement{namespace: namespace, head: head, items: retired})
 		}
 		image := preparedFieldImage{prepared.value, prepared.fieldChanges}
 		if _, err := guarded.PutAtWorkflowSnapshot(authorized, prepared.key, image, prepared.expect, head, namespace); err != nil {

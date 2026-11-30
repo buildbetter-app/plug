@@ -204,11 +204,15 @@ func (p *prepared) checkMembershipTargets(ctx context.Context) error {
 	return nil
 }
 
-func (m pendingMembership) publish(ctx context.Context, tx driver.WriteTx, revision uint64) error {
+func (m pendingMembership) record(revision uint64) (driver.Record, error) {
 	edge := m.edge
 	edge.Revision = revision
-	ref := model.RefByID(edge.StorageID(), model.Natural64(0))
 	raw, err := json.Marshal(edge)
+	return driver.Record{Ref: model.RefByID(edge.StorageID(), model.Natural64(0)), Kind: "edge", Body: raw}, err
+}
+
+func (m pendingMembership) publish(ctx context.Context, tx driver.WriteTx, revision uint64) error {
+	row, err := m.record(revision)
 	if err != nil {
 		return err
 	}
@@ -216,10 +220,11 @@ func (m pendingMembership) publish(ctx context.Context, tx driver.WriteTx, revis
 	if !ok {
 		return driver.ErrUnsupported
 	}
-	if err := tx.Put(ctx, driver.Record{Ref: ref, Kind: "edge", Body: raw}); err != nil {
+	if err := tx.Put(ctx, row); err != nil {
 		return err
 	}
-	return index.StageEdgePropertySource(ctx, driver.EdgePropertySource{Anchor: ref, Source: model.Ref{ID: edge.Source.ID}, Relation: edge.Relation, Project: m.overlay, BodyDigest: driver.EdgePropertyBodyDigest(raw), Links: []driver.SourceLink{{Kind: edge.Kind, Relation: edge.Relation, Active: true, To: model.Ref{ID: edge.Target.ID}, Properties: edge.Properties.Clone(), Indexes: m.indexes}}})
+	edge := m.edge
+	return index.StageEdgePropertySource(ctx, driver.EdgePropertySource{Anchor: row.Ref, Source: model.Ref{ID: edge.Source.ID}, Relation: edge.Relation, Project: m.overlay, BodyDigest: driver.EdgePropertyBodyDigest(row.Body), Links: []driver.SourceLink{{Kind: edge.Kind, Relation: edge.Relation, Active: true, To: model.Ref{ID: edge.Target.ID}, Properties: edge.Properties.Clone(), Indexes: m.indexes}}})
 }
 
 type CreateContext struct {

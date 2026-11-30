@@ -22,6 +22,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/core/service"
@@ -746,7 +747,7 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 			if err != nil || reply.Replayed || len(reply.JSON) == 0 || bytes.Contains(reply.JSON, []byte(fresh.ID)) {
 				t.Fatalf("Modify-only fresh operation: %+v %v", reply, err)
 			}
-			after, _ := snapshot()
+			after, publishedHead := snapshot()
 			if after.Generation != before.Generation+1 {
 				t.Fatalf("expected one checkpoint publication, generation %d -> %d", before.Generation, after.Generation)
 			}
@@ -781,7 +782,40 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 				}
 				unchanged(cp, head)
 			}
-			stale(fresh, freshKey)
+			checkCoverage := func(t *testing.T, head model.Revision, generation uint64, archived ...scopemigration.Edge) {
+				t.Helper()
+				r, err := store.Read(ctx, driver.View{Incarnation: pins.Incarnation, At: &head})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				rows, err := r.Get(ctx, []model.Ref{ref("ontology/test")})
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("read installed ontology: %+v %v", rows, err)
+				}
+				authored, err := service.DecodeOntologySource(rows[0].Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				compiled, problems := service.CompileStoredOntology(ctx, r, rows[0], authored)
+				if len(problems) != 0 {
+					t.Fatalf("compile published ontology: %+v", problems)
+				}
+				image, err := scopecoverage.ReadClosure(ctx, r, rows[0], compiled, "")
+				if err != nil || image.Binding.Revision != head || image.Binding.WorkflowGeneration != generation {
+					t.Fatalf("read closure for revision %s and generation %d: %+v %v", head, generation, image.Binding, err)
+				}
+				for _, edge := range archived {
+					rows, err := r.Get(ctx, []model.Ref{ref(edge.StorageID())})
+					if err != nil || len(rows) != 1 {
+						t.Fatalf("retired edge %s: %+v %v", edge.StorageID(), rows, err)
+					}
+					retired, err := scopemigration.DecodeStoredEdge(rows[0])
+					if err != nil || !retired.Archived || rows[0].Revision != head {
+						t.Fatalf("edge not archived in terminal revision %s: %+v %v", head, retired, err)
+					}
+				}
+			}
 			admission := func(context.Context) (*workflow.ScopeSourceAdmission, error) { return nil, nil }
 			builder := ontologyops.NewCoverageBuilder(store, admission)
 			editor, err := ontologyops.New(store, lease, ontologyops.Config{
@@ -806,7 +840,6 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					t.Fatalf("explicit coverage publication: %v", err)
 				}
 			}
-			refresh("a")
 			checkReplay := func(target model.Ref, key string, first client.Result) {
 				t.Helper()
 				cp, head := snapshot()
@@ -818,13 +851,15 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 				}
 				unchanged(cp, head)
 			}
+			checkCoverage(t, publishedHead, after.Generation)
 			checkReplay(fresh, freshKey, reply)
+			staleTarget, staleKey := fresh, freshKey
 			if method == "bead.close" {
 				t.Run("terminal_replay_after_membership_retirement", func(t *testing.T) {
 					currentScope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 					formerScope := model.ScopeSelector{Type: "group", ID: "scope-old"}
 					// Move the last live item to Former; its provider partition remains Current.
-					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{last}, []model.ScopeSelector{currentScope}, &formerScope)
+					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{last}, []model.ScopeSelector{currentScope}, formerScope)
 					refresh("b")
 					terminalKey := strings.Repeat("4", 32)
 					deny(current, last, terminalKey)
@@ -832,12 +867,12 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					if err := authority.Replace(facts); err != nil {
 						t.Fatal(err)
 					}
-					before, _ := snapshot()
+					before, beforeHead := snapshot()
 					closed, err := call(current, last, terminalKey)
 					if err != nil || closed.Replayed || len(closed.JSON) == 0 {
 						t.Fatalf("completing marked close: %+v %v", closed, err)
 					}
-					after, _ := snapshot()
+					after, head := snapshot()
 					var retired struct {
 						Values map[string]struct {
 							Value struct {
@@ -866,15 +901,14 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					if !found {
 						t.Fatal("completing receipt lost its authorized scope")
 					}
-					stale(last, terminalKey)
-					// Slice 6B owns joint edge retirement. The existing active edges
-					// prevent the protected builder from certifying the deleted endpoints.
-					if _, err := plan(); err == nil || !strings.Contains(err.Error(), "missing or conflicting typed edge endpoint") {
-						t.Fatalf("active membership without provider endpoint: %v", err)
+					previous, err := beforeHead.Uint64()
+					if err != nil || head != model.Natural64(previous+1) {
+						t.Fatalf("terminal graph publication: %s -> %s (%v)", beforeHead, head, err)
 					}
-					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{retained, fresh, last}, []model.ScopeSelector{currentScope, currentScope, formerScope}, nil)
-					stale(last, terminalKey)
-					refresh("c")
+					membership := func(item model.Ref, scope model.ScopeSelector) scopemigration.Edge {
+						return scopemigration.Edge{Source: scopemigration.NodeRef{Type: "issue", ID: item.ID}, Target: scopemigration.NodeRef{Type: "team", ID: scope.ID}, Relation: "assigned"}
+					}
+					checkCoverage(t, head, after.Generation, membership(retained, currentScope), membership(fresh, currentScope), membership(last, formerScope))
 					checkReplay(last, terminalKey, closed)
 					deny(former, last, terminalKey)
 					deny(current, last, strings.Repeat("5", 32))
@@ -896,15 +930,22 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 						t.Fatal(err)
 					}
 					checkReplay(last, terminalKey, closed)
+					staleTarget, staleKey = last, terminalKey
 				})
 			}
+			// Advance the physical checkpoint outside the trusted publisher.
+			// Even identical bytes have no proof for this new generation.
+			cp, _ := snapshot()
+			if _, err := checkpoints.SaveCheckpoint(ctx, lease, driver.SourcePlaneWorkflowNamespaceV1, cp.Generation, cp.Payload); err != nil {
+				t.Fatal(err)
+			}
+			stale(staleTarget, staleKey)
 		})
 	}
 }
 
-// Explicitly retire the exact active edge(s) left by the provider. A
-// replacement target models an independently committed membership move.
-func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driver.ActiveLease, items []model.Ref, targets []model.ScopeSelector, replacement *model.ScopeSelector) {
+// Model an independently committed membership move.
+func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driver.ActiveLease, items []model.Ref, targets []model.ScopeSelector, replacement model.ScopeSelector) {
 	t.Helper()
 	ctx := t.Context()
 	meta, err := store.Meta(ctx)
@@ -937,31 +978,26 @@ func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driv
 		t.Fatal(err)
 	}
 	var records []driver.Record
-	var members, scopes map[string]string
-	if replacement != nil {
-		members, scopes, err = scopemigration.ReadPinnedOverlayBindings(ctx, store, inv, snapshot, provider)
-		if err != nil {
-			t.Fatal(err)
+	members, scopes, err := scopemigration.ReadPinnedOverlayBindings(ctx, store, inv, snapshot, provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlay, found := scopes[replacement.ID]
+	if !found || overlay == "" {
+		t.Fatalf("missing fixture target binding for %s", replacement.ID)
+	}
+	for _, item := range items {
+		members[item.ID] = overlay
+	}
+	// Supply the endpoint images and sealed target contexts used by
+	// the production projector to validate the new active membership.
+	if err := visitRecords(ctx, inv, func(row driver.Record) error {
+		if row.Kind == "bead" {
+			records = append(records, row)
 		}
-		overlay, found := scopes[replacement.ID]
-		if !found || overlay == "" {
-			t.Fatalf("missing fixture target binding for %s", replacement.ID)
-		}
-		for _, item := range items {
-			members[item.ID] = overlay
-		}
-		// Supply the endpoint images and sealed target contexts used by
-		// the production projector to validate the new active membership.
-		if err := visitRecords(ctx, inv, func(row driver.Record) error {
-			if row.Kind == "bead" {
-				records = append(records, row)
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	} else if len(provider.Items) != 0 {
-		t.Fatal("expected run retirement before archiving its memberships")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	changes := map[string]indexedFixtureEdge{}
 	add := func(edge scopemigration.Edge, from model.Revision) {
@@ -982,10 +1018,8 @@ func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driv
 		}
 		original.Archived, original.Revision = true, head+1
 		add(original, rows[0].Revision)
-		if replacement != nil {
-			edge.Kind, edge.Target.ID, edge.Revision, edge.Properties = original.Kind, replacement.ID, head+1, original.Properties
-			add(edge, "0")
-		}
+		edge.Kind, edge.Target.ID, edge.Revision, edge.Properties = original.Kind, replacement.ID, head+1, original.Properties
+		add(edge, "0")
 	}
 	graph, err := scopeprojection.CollectWithBindings(snapshot, records, provider, members, scopes)
 	if err != nil {

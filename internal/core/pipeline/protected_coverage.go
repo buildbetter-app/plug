@@ -94,6 +94,15 @@ func (w *Writer) prepareCoverageRefresh(ctx context.Context, p *prepared, writes
 		}
 		changes = append(changes, change)
 	}
+	for _, membership := range p.memberships {
+		if p.changed[membership.edge.Source.ID] {
+			row, err := membership.record(n + 1)
+			if err != nil {
+				return nil, "", err
+			}
+			changes = append(changes, row)
+		}
+	}
 	refresh, err := w.cfg.coverageRefresh(ctx, base, changes, mutation)
 	if errors.Is(err, driver.ErrCheckpointConflict) {
 		err = errStale

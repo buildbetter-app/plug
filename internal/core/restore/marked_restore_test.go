@@ -20,7 +20,9 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
@@ -51,12 +53,15 @@ func testMarkedNativeTransfer(t *testing.T, sourceEngine string, targetEngines .
 	defer func() { _ = source.Close() }()
 	lease := markedTestLease(t, source)
 	legacy, cutover := publishMarkedCutover(t, source, lease)
-	first := createMarkedNode(t, source, lease, nil, json.RawMessage(`"old-slug"`), "initial-default")
-	prefixed := createMarkedNode(t, source, lease, markedTestPrefix{}, nil, "initial-prefix")
+	refresh := pipeline.WithCoverageRefresh(func(ctx context.Context, head driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation) (*scopecoverage.Publication, error) {
+		return scopemigration.PrepareCoverageRefresh(ctx, source, head, changes, mutation, nil)
+	})
+	first := createMarkedNode(t, source, lease, nil, json.RawMessage(`"old-slug"`), "initial-default", refresh)
+	prefixed := createMarkedNode(t, source, lease, markedTestPrefix{}, nil, "initial-prefix", refresh)
 	if first.Results[0].Ref.ID != "0000000001" || prefixed.Results[0].Ref.ID != "TK-0000000001" {
 		t.Fatal("fixture did not mint both allocator formats")
 	}
-	_, err := markedTestWriter(t, source, lease, nil).Apply(ctx, markedOwner, model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{
+	_, err := markedTestWriter(t, source, lease, nil, refresh).Apply(ctx, markedOwner, model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{
 		Target: first.Results[0].Ref, Fields: map[string]any{}, Slug: json.RawMessage(`"new-slug"`),
 	}}}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: sha([]byte("rename-slug"))[:32]})
 	if err != nil {
@@ -504,11 +509,20 @@ func publishMarkedCutover(t *testing.T, store driver.Store, lease driver.ActiveL
 	if err != nil {
 		t.Fatal(err)
 	}
+	coverage := markedCutoverCoverage(t, store, meta, driver.Record{Ref: oldRef, Kind: "ontology", Revision: cutover, Body: targetBody}, snapshot, plan)
+	in.Pins.IndexRoots["coverage"], err = coverage.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err = scopemigration.Build(in, cfg, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
 	publication, err := scopemigration.Stage(plan, in, cfg, snapshot, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys := []driver.LockKey{driver.GraphBlockingSentinelLock}
+	keys := coverage.Locks()
 	h = driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetMigration, Chain: publication.ReceiptChain, Time: cfg.Time, Principal: markedOwner}
 	for _, edit := range publication.Changes {
 		ref := model.RefByID(edit.ID, "0")
@@ -540,10 +554,57 @@ func publishMarkedCutover(t *testing.T, store driver.Store, lease driver.ActiveL
 	if err := driver.StageNameFacts(ctx, tx, facts); err != nil {
 		t.Fatal(err)
 	}
+	if err := coverage.Stage(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
 	if entry, err := tx.Commit(ctx, h); err != nil || entry.Revision != cutover {
 		t.Fatalf("migration publication: %+v %v", entry, err)
 	}
 	return legacy, cutover
+}
+
+func markedCutoverCoverage(t *testing.T, store driver.Store, meta driver.Meta, source driver.Record, snapshot ontology.Snapshot, plan scopemigration.Plan) *scopecoverage.Publication {
+	t.Helper()
+	ctx := t.Context()
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+	inventory, err := store.(driver.CheckpointInventoryStore).ReadCheckpointInventory(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inventory.Close()
+	provider, err := workflow.ScanScopeCheckpoint(ctx, inventory, head, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources, err := scopecoverage.CheckpointSources(ctx, inventory, provider.Namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records []driver.Record
+	for _, change := range plan.Changes {
+		if change.Kind == "bead" || change.Kind == "edge" {
+			records = append(records, driver.Record{Ref: model.RefByID(change.ID, "0"), Kind: change.Kind, Revision: source.Revision, Body: change.After})
+		}
+	}
+	members, targets := map[string]string{}, map[string]string{}
+	for _, edge := range plan.Edges {
+		members[edge.Source.ID] = edge.SourceName
+	}
+	for _, binding := range plan.Mapping {
+		targets[binding.Target.ID] = binding.SourceName
+	}
+	graph, err := scopeprojection.CollectWithBindings(snapshot, records, provider, members, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverage, err := scopecoverage.BuildContext(ctx, scopecoverage.Input{
+		Base: head, Source: source, Snapshot: snapshot, Nodes: graph.Nodes, ReadyNodes: graph.ReadyNodes, Edges: graph.Edges, Sources: graph.Sources,
+		ProviderGenerations: sources.Contributors, Metadata: sources.Metadata, WorkflowNamespace: provider.Namespace.Key, ProviderDigest: provider.InventorySHA256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return coverage
 }
 
 func markedWrite(t *testing.T, store driver.Store, lease driver.ActiveLease, keys []driver.LockKey) (driver.WriteTx, []driver.LockKey) {
@@ -587,11 +648,11 @@ func (markedTestPrefix) ResolvePrefix(context.Context, pipeline.CreateContext) (
 	return model.PrefixDecision{Prefix: "TK-", ResolverID: "fixture-hook", Source: "trusted", PolicyDigest: strings.Repeat("a", 64)}, nil
 }
 
-func markedTestWriter(t *testing.T, store driver.Store, lease driver.ActiveLease, hook pipeline.PrefixResolver) *pipeline.Writer {
+func markedTestWriter(t *testing.T, store driver.Store, lease driver.ActiveLease, hook pipeline.PrefixResolver, options ...pipeline.Option) *pipeline.Writer {
 	t.Helper()
 	verify := scopemigration.NewIdentityVerifier(store)
 	ontology := markedTestOntology(t, store)
-	return pipeline.New(store, lease, pipeline.WithIdentityEpoch(func(ctx context.Context, r port.SnapshotReader) (bool, error) {
+	options = append(options, pipeline.WithIdentityEpoch(func(ctx context.Context, r port.SnapshotReader) (bool, error) {
 		epoch, err := verify.Epoch(ctx, r)
 		return epoch != nil, err
 	}), pipeline.WithCreationIdentity(func(ctx context.Context, r port.SnapshotReader, by model.PrincipalRef, op model.CreateOp) (*pipeline.CreateContext, error) {
@@ -601,6 +662,7 @@ func markedTestWriter(t *testing.T, store driver.Store, lease driver.ActiveLease
 		}
 		return &pipeline.CreateContext{Type: op.Type, Name: op.Name, Fields: op.Fields, Principal: by, Workflow: "issue", OntologyDigest: strings.Repeat("b", 64)}, nil
 	}, hook), pipeline.WithOntology(ontology))
+	return pipeline.New(store, lease, options...)
 }
 
 func markedTestOntology(t *testing.T, store driver.Store) *service.Ontology {
@@ -633,9 +695,9 @@ func markedTestOntology(t *testing.T, store driver.Store) *service.Ontology {
 	return service.NewOntology(snapshot.Effective)
 }
 
-func createMarkedNode(t *testing.T, store driver.Store, lease driver.ActiveLease, prefix pipeline.PrefixResolver, slug json.RawMessage, key string) model.Commit {
+func createMarkedNode(t *testing.T, store driver.Store, lease driver.ActiveLease, prefix pipeline.PrefixResolver, slug json.RawMessage, key string, options ...pipeline.Option) model.Commit {
 	t.Helper()
-	result, err := markedTestWriter(t, store, lease, prefix).Apply(t.Context(), markedOwner, model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: "team", Key: "item", Name: "Marked node", Fields: map[string]any{"status": "todo"}, Slug: slug}}}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: sha([]byte(key))[:32]})
+	result, err := markedTestWriter(t, store, lease, prefix, options...).Apply(t.Context(), markedOwner, model.ChangeSet{Ops: []model.Op{{Kind: model.OpCreate, Create: &model.CreateOp{Type: "team", Key: "item", Name: "Marked node", Fields: map[string]any{"status": "todo"}, Slug: slug}}}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: sha([]byte(key))[:32]})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -668,7 +730,7 @@ func publishMarkedWorkflow(t *testing.T, store driver.Store, lease driver.Active
 	const completedRun = "workflow:run/completed"
 	runs[activeRun] = map[string]any{"id": activeRun, "project": "fixture", "owner": owner, "template": "fixture", "itemIds": []string{markedActive, markedCompleted}, "state": "active", "createdAt": time.Now().UTC()}
 	for _, id := range []string{markedActive, markedCompleted} {
-		items[id] = map[string]any{"id": id, "runId": activeRun, "label": "step", "title": "Workflow step", "type": "issue", "project": "fixture", "owner": owner, "status": "open", "generation": 1}
+		items[id] = map[string]any{"id": id, "runId": activeRun, "label": "step", "title": "Workflow step", "type": "team", "project": "fixture", "owner": owner, "status": "open", "generation": 1}
 	}
 	payload := func(revision uint64) []byte {
 		raw, err := json.Marshal(map[string]any{"values": map[string]any{"workflow/state": map[string]any{"revision": revision, "value": map[string]any{"runs": runs, "items": items, "receipts": receipts}}}})
@@ -682,29 +744,28 @@ func publishMarkedWorkflow(t *testing.T, store driver.Store, lease driver.Active
 		t.Fatal(err)
 	}
 	ids := []string{markedActive, markedCompleted}
-	tx, keys := markedWrite(t, store, lease, driver.ProviderIdentityLocks(ids))
-	defer tx.Close()
-	cp := driver.CheckpointMutation{Key: driver.SourcePlaneWorkflowNamespaceV1, Payload: payload(1), ProviderIDs: ids}
-	head, err := tx.Head(ctx)
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+	cp := driver.CheckpointMutation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Key: driver.SourcePlaneWorkflowNamespaceV1, Payload: payload(1), ProviderIDs: ids}
+	if err := scopemigration.PublishWorkflowCheckpoint(ctx, store, lease, head, cp, nil, &head); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.(driver.CheckpointWriteTx).StageCheckpoint(ctx, cp.Key, 0, cp.Payload); err != nil {
-		t.Fatal(err)
+	entries, err := reader.Changesets(ctx, &driver.Cursor{Incarnation: meta.Incarnation, Revision: head.Head}, 1)
+	_ = reader.Close()
+	if err != nil || len(entries) != 1 || entries[0].ProviderAllocation == nil {
+		t.Fatalf("missing fixture workflow allocation: %+v %v", entries, err)
 	}
-	allocationProof, err := driver.StageProviderIdentities(ctx, tx, cp, head)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry, err := tx.Commit(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: markedOwner, LockKeys: keys, ProviderAllocation: allocationProof, Method: "workflow.invoke", IdempotencyKey: "workflow-fixture", RequestHash: sha(cp.Payload)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	entry := entries[0]
 	runs[activeRun].(map[string]any)["itemIds"] = []string{markedActive}
 	delete(items, markedCompleted)
 	receipts["completed"] = map[string]any{"itemId": markedCompleted, "runId": completedRun, "method": "bead.close", "terminal": true, "expiresAt": time.Now().Add(-time.Hour).UTC(), "result": map[string]any{}}
 	checkpoints := store.(driver.CheckpointStore)
-	if _, err := checkpoints.SaveCheckpoint(ctx, lease, cp.Key, 1, payload(2)); err != nil {
+	head.Head = entry.Revision
+	cp.Expected, cp.Payload, cp.ProviderIDs = 1, payload(2), nil
+	if err := scopemigration.PublishWorkflowCheckpoint(ctx, store, lease, head, cp, nil, &head); err != nil {
 		t.Fatal(err)
 	}
 	if err := markedProvider(t, store, lease).GC(ctx); err != nil {
