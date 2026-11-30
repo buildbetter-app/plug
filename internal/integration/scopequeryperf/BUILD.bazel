@@ -2,7 +2,14 @@ load("@rules_go//go:def.bzl", "go_test")
 
 go_test(
     name = "scopequeryperf_test",
-    srcs = ["fixture_test.go", "plan_test.go", "scope_query_test.go"],
+    srcs = [
+        "blocked_cycle_route_test.go",
+        "blocked_parent_test.go",
+        "fixture_test.go",
+        "generation_fence_test.go",
+        "plan_test.go",
+        "scope_query_test.go",
+    ],
     size = "enormous",
     tags = ["manual"],
     timeout = "eternal",
@@ -25,6 +32,7 @@ go_test(
         "//internal/server/transport/httpjson",
         "//internal/storage/conformance",
         "//internal/storage/driver",
+        "//internal/storage/memory",
         "//internal/storage/postgres",
         "//internal/storage/sqlite",
         "//internal/testclock",

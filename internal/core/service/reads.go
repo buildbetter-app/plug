@@ -676,14 +676,11 @@ func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalR
 		return readyCombinedSnapshot{}, failure("internal_error", "ready reader has no snapshot revision")
 	}
 	if image := req.scopeWorkflow; image != nil {
-		_, _, cert, err := s.indexedScopeSource(ctx, r, req.Project)
+		covered, err := s.scopeCoversWorkflow(ctx, r, req.Project, image.Head, image.Namespace)
 		if err != nil {
 			return readyCombinedSnapshot{}, err
 		}
-		// A provider write can advance the checkpoint without changing the
-		// core Head. Check both even when a continuation retained its graph.
-		if image.Head.StoreID != cert.StoreID || image.Head.Incarnation != view.Incarnation ||
-			image.Head.Head != *view.At || !cert.CoversWorkflow(image.Namespace) {
+		if !covered {
 			if _, fenced := ctx.Value(scopedTerminalKey{}).(scopedTerminal); fenced {
 				return readyCombinedSnapshot{}, port.ErrClaimNextReady
 			}

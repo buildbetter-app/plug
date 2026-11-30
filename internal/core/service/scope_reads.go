@@ -726,6 +726,18 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 	return page, nil, s.admit(ctx, by)
 }
 
+// A checkpoint-only write can advance the provider generation at the same
+// core Head. Compare both against the reader that supplied the scope members.
+func (s *Service) scopeCoversWorkflow(ctx context.Context, r driver.Reader, project string, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) (bool, error) {
+	_, _, cert, err := s.indexedScopeSource(ctx, r, project)
+	if err != nil {
+		return false, err
+	}
+	view := r.Snapshot()
+	return view.At != nil && head.StoreID == cert.StoreID && head.Incarnation == view.Incarnation &&
+		head.Head == *view.At && cert.CoversWorkflow(namespace), nil
+}
+
 // Indexed reads authenticate the protected source against the publication
 // certificate. They do not need to load unrelated serialized closure images.
 func (s *Service) indexedScopeSource(ctx context.Context, r driver.Reader, project string) (driver.Record, ontology.Snapshot, scopecoverage.Certificate, error) {

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -32,6 +33,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/memory"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 	"github.com/buildbetter-app/plugs/internal/testclock"
@@ -95,19 +97,61 @@ func openFixture(t *testing.T, engine string, size int, nested bool) *fixture {
 	return openScopeStore(t, engine, size, nested, true)
 }
 
+// Issue the item on the unmarked ledger so the cutover creates its primary
+// membership and preserves the checkpoint's physical partition.
+func openFixtureWithWorkflowMember(t *testing.T, engine string, size int, nested bool) (*fixture, string) {
+	t.Helper()
+	var member string
+	f := openScopeStoreWithLegacy(t, engine, size, nested, true, func(f *fixture) {
+		result, err := f.stockWorkflow(t).Invoke(t.Context(), actor, workflow.InvokeRequest{
+			Project: project, Mode: "ephemeral", Template: "legacy-checklist",
+			Checklist: []workflow.ChecklistItem{{Label: "task", Title: "Existing task", Type: "issue"}},
+		}, model.WriteMeta{Method: "x.workflow.invoke", Project: project, IdempotencyKey: "bef00000000000000000000000000001"})
+		if err != nil || len(result.Items) != 1 || result.Items[0].Project != project {
+			t.Fatalf("create workflow item before cutover: %+v, %v", result, err)
+		}
+		member = result.Items[0].ID
+	})
+	return f, member
+}
+
+func logEngineVersion(t *testing.T, engine, sqlDriver, dsn, query string) {
+	t.Helper()
+	db, err := sql.Open(sqlDriver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version string
+	if err := db.QueryRowContext(t.Context(), query).Scan(&version); err != nil {
+		t.Fatalf("%s engine version: %v", engine, err)
+	}
+	t.Logf("SCOPE_ENGINE engine=%s version=%q", engine, version)
+}
+
 func openScopeStore(t *testing.T, engine string, size int, nested, migrated bool) *fixture {
 	t.Helper()
+	return openScopeStoreWithLegacy(t, engine, size, nested, migrated, nil)
+}
+
+func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, migrated bool, seedLegacy func(*fixture)) *fixture {
+	t.Helper()
 	ctx := t.Context()
-	var store driver.Store
-	var err error
+	var backend driver.Driver
+	var dsn, sqlDriver, versionQuery string
 	switch engine {
+	case "memory":
+		backend = memory.Driver{}
 	case "sqlite":
-		store, err = (sqlite.Driver{}).Open(ctx, driver.Config{DSN: filepath.Join(t.TempDir(), "scope.db")})
+		backend = sqlite.Driver{}
+		dsn, sqlDriver, versionQuery = filepath.Join(t.TempDir(), "scope.db"), "sqlite", "SELECT sqlite_version()"
 	case "postgres":
-		store, err = (postgres.Driver{}).Open(ctx, driver.Config{DSN: testclock.PostgresDSN(t)})
+		backend = postgres.Driver{}
+		dsn, sqlDriver, versionQuery = testclock.PostgresDSN(t), "pgx", "SELECT version()"
 	default:
 		t.Fatalf("unknown engine %q", engine)
 	}
+	store, err := backend.Open(ctx, driver.Config{DSN: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +160,9 @@ func openScopeStore(t *testing.T, engine string, size int, nested, migrated bool
 			t.Error(err)
 		}
 	})
+	if sqlDriver != "" {
+		logEngineVersion(t, engine, sqlDriver, dsn, versionQuery)
+	}
 	lease, err := store.Lease(ctx, "scope-query-perf", driver.LeaseTTL)
 	if err != nil {
 		t.Fatal(err)
@@ -196,6 +243,9 @@ func openScopeStore(t *testing.T, engine string, size int, nested, migrated bool
 			{Ref: ref("legacy-example"), Kind: "bead", Op: model.OpCreate, Body: asJSON(t, recordimage.Document{ID: "legacy-example", Type: "issue", Project: project, Fields: map[string]any{"title": "Migrated example", "status": "todo"}}), Graph: &conformance.FixtureGraphSource{}},
 		}); err != nil {
 			t.Fatal(err)
+		}
+		if seedLegacy != nil {
+			seedLegacy(f)
 		}
 		seal, err := scoperehearsal.MigrateFixture(ctx, store, lease, f.source.Ref.ID, asJSON(t, ontology.Source{Base: doc}), scopemigration.Config{
 			Time: time.Now().UTC(), Principal: actor, Relation: relation, EdgeKind: kind, TargetType: "collection", SourceTypes: membership.SourceTypes,
@@ -718,8 +768,24 @@ func (f *fixture) publish(t *testing.T, edited *driver.Record, check lockedCheck
 			if err := json.Unmarshal(edited.Body, &d); err != nil {
 				t.Fatal(err)
 			}
+			if err := d.ReadNodeCore(edited.Body); err != nil {
+				t.Fatal(err)
+			}
+			// Retained images can have a legacy parent-child link and no
+			// canonical parent index entry. Preserve each source independently.
+			var links []driver.SourceLink
+			for _, link := range d.Links {
+				if link.TargetKind == model.LinkTargetExternal {
+					continue
+				}
+				indexes, err := f.snap.Effective(d.Project).CheckEdge(link.Kind, link.Properties)
+				if err != nil {
+					t.Fatal(err)
+				}
+				links = append(links, driver.SourceLink{Kind: link.Kind, To: link.To, Properties: link.Properties, Indexes: indexes})
+			}
 			status, _ := d.Fields["status"].(string)
-			err = writer.PutProjectGraphRecord(ctx, *edited, nil, nil, project, driver.EdgePropertyEndpoint{Type: d.Type, Status: status})
+			err = writer.PutProjectGraphRecord(ctx, *edited, d.Parent, links, d.Project, driver.EdgePropertyEndpoint{Type: d.Type, Status: status, Archived: d.Archived})
 		} else {
 			err = tx.Put(ctx, *edited)
 		}

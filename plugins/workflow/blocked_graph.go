@@ -111,7 +111,9 @@ func (p *PinnedScopeReady) ScopedBlockedGraph(ctx context.Context, by model.Prin
 				outgoing = append(outgoing, relationView(link))
 			}
 			result.Relations = append(result.Relations, outgoing...)
-			if !provider || visit.children {
+			// A workflow parent and its inbound parent-child relations live
+			// in this checkpoint. Only ordinary spawners have core child indexes.
+			if !provider {
 				links, descendants, err := ordinary(visit.id, visit.children)
 				if err != nil {
 					return BlockedGraph{}, err

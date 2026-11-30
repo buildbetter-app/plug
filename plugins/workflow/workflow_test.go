@@ -190,8 +190,13 @@ func TestPinnedScopeReadyMergesRetainedProviderPartitionsAndOwnerBoundary(t *tes
 		t.Fatalf("foreign principal saw scoped provider items=%+v err=%v", denied.Items, err)
 	}
 	item := pinned.state.Items[west]
-	item.Links = append(item.Links, relationState{From: west, To: model.RefByID("spawner", "0"), Kind: "waits-for"})
+	item.Links = append(item.Links,
+		relationState{From: west, To: model.RefByID("spawner", "0"), Kind: "waits-for"},
+		relationState{From: west, To: model.RefByID(east, "0"), Kind: "waits-for"})
 	pinned.state.Items[west] = item
+	spawner := pinned.state.Items[east]
+	spawner.Inbound = append(spawner.Inbound, relationState{From: "mixed-child", To: model.RefByID(east, "0"), Kind: "parent-child"})
+	pinned.state.Items[east] = spawner
 	lookups := map[string]bool{}
 	ordinary := func(id string, children bool) ([]RelationView, []string, error) {
 		lookups[id] = children
@@ -201,7 +206,7 @@ func TestPinnedScopeReadyMergesRetainedProviderPartitionsAndOwnerBoundary(t *tes
 		return nil, nil, nil
 	}
 	blocked, err := pinned.ScopedBlockedGraph(ctx, by, model.WriteMeta{Project: "east", Agent: "agent", AgentLabel: "agent"}, map[string]bool{west: true}, 8, 32, ordinary)
-	if err != nil || len(blocked.Items) != 1 || blocked.Items[0].ID != west || len(blocked.Hidden) != 0 || !reflect.DeepEqual(lookups, map[string]bool{"spawner": true, "child": false}) {
+	if err != nil || len(blocked.Items) != 1 || blocked.Items[0].ID != west || len(blocked.Hidden) != 1 || blocked.Hidden[0].ID != east || !reflect.DeepEqual(lookups, map[string]bool{"spawner": true, "child": false, "mixed-child": false}) {
 		t.Fatalf("scoped mixed dependencies=%+v ordinary=%v err=%v", blocked, lookups, err)
 	}
 }

@@ -44,10 +44,11 @@ func (s *GuardedService) Blocked(ctx context.Context, by model.PrincipalRef, req
 			}
 		}
 		if bead.Kind == "workflow.item" {
-			if s.sourceRuntimeInstalled() {
-				return s.sourceRead(ctx, caller, authority, model.RefByID(bead.ID, model.Natural64(0)), bead.Project, "bead.get")
+			project := bead.Project
+			if req.Scope != nil {
+				project = req.Project
 			}
-			return s.checker.workflowRead(ctx, caller, authority, "bead.get", bead.Project)
+			return s.workflowMemberRead(ctx, caller, authority, model.RefByID(bead.ID, model.Natural64(0)), bead.Project, project, "bead.get")
 		}
 		return s.checker.hierarchyRead(ctx, caller, authority, model.RefByID(bead.ID, model.Natural64(0)))
 	})

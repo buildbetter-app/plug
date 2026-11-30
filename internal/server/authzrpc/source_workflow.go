@@ -90,6 +90,15 @@ func (s *GuardedService) sourceRead(ctx context.Context, caller authz.Caller, au
 	return s.sourceReadInScope(ctx, caller, authority, ref, project, project, method)
 }
 
+// workflowMemberRead verifies an imported item's physical partition and checks
+// disclosure in the report's selected project for imported and native items.
+func (s *GuardedService) workflowMemberRead(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, partition, selectedProject, method string) (bool, error) {
+	if s.sourceRuntimeInstalled() {
+		return s.sourceReadInScope(ctx, caller, authority, ref, partition, selectedProject, method)
+	}
+	return s.checker.workflowRead(ctx, caller, authority, method, selectedProject)
+}
+
 func (s *GuardedService) sourceReadInScope(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, partition, scopeProject, method string) (bool, error) {
 	return s.sourceAccessInScope(ctx, caller, authority, ref, partition, scopeProject, authz.Read, method)
 }

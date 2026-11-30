@@ -101,17 +101,12 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		for _, item := range observed.Items {
 			bead := workflowBead(item)
 			workflow[item.ID] = bead
-			var parent *model.Ref
-			if bead.Parent != "" {
-				ref := model.RefByID(bead.Parent, model.Natural64(0))
-				parent = &ref
-			}
 			fields := cloneMap(bead.Fields)
 			if fields == nil {
 				fields = map[string]any{}
 			}
 			fields["status"], fields["title"] = item.Status, item.Title
-			graph[item.ID] = storedBead{doc: pipeline.Document{ID: item.ID, Type: item.Type, Project: item.Project, Parent: parent, Fields: fields}}
+			graph[item.ID] = storedBead{doc: pipeline.Document{ID: item.ID, Type: item.Type, Project: item.Project, Parent: item.Parent, Fields: fields}}
 		}
 		for _, relation := range observed.Relations {
 			row, exists := graph[relation.From]
@@ -119,7 +114,13 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 				continue
 			}
 			if relation.Kind == "parent-child" {
-				if row.doc.Parent != nil && row.doc.Parent.ID != relation.To.ID {
+				if scopeMembers != nil {
+					// Every ordinary row, including inverse-index children, has
+					// its resolved HierarchyParent from decodeDocument.
+					if !validReadyParentRef(relation.To) || row.doc.Parent != nil && !sameResolvedRef(*row.doc.Parent, relation.To) {
+						return BlockedPage{}, failure("unsupported", "invalid or conflicting scoped parent facts")
+					}
+				} else if row.doc.Parent != nil && row.doc.Parent.ID != relation.To.ID {
 					return BlockedPage{}, failure("internal_error", "conflicting mixed graph parents")
 				}
 				ref := relation.To
@@ -195,7 +196,12 @@ func (s *Service) blockedItems(ctx context.Context, r driver.Reader, req ReadyRe
 		return nil, err
 	}
 	if req.Filter != nil && req.Filter.Parent != "" {
-		if err := driver.ValidateHierarchyRef(model.RefByID(req.Filter.Parent, model.Natural64(0))); err != nil {
+		ref := model.RefByID(req.Filter.Parent, model.Natural64(0))
+		if scopeMembers != nil {
+			if !validReadyParentRef(ref) {
+				return nil, failure("invalid_params", "filter.parent requires a branch-zero bead or workflow item ID")
+			}
+		} else if err := driver.ValidateHierarchyRef(ref); err != nil {
 			return nil, failure("invalid_params", "filter.parent requires a branch-zero bead ID")
 		}
 	}
@@ -220,6 +226,9 @@ func (s *Service) blockedItems(ctx context.Context, r driver.Reader, req ReadyRe
 			if err != nil {
 				return nil, err
 			}
+		}
+		if scopeMembers != nil && isWorkflow {
+			bead.Parent = refID(graph[id].doc.Parent)
 		}
 		beads[id] = bead
 		if hiddenWorkflow[id] {
@@ -285,8 +294,11 @@ func (s *Service) scopedBlockedGraph(ctx context.Context, by model.PrincipalRef,
 	if err != nil {
 		return out, namespace, mapped(err)
 	}
-	view := r.Snapshot()
-	if view.At == nil || image.Head.Incarnation != view.Incarnation || image.Head.Head != *view.At {
+	covered, err := s.scopeCoversWorkflow(ctx, r, req.Project, image.Head, image.Namespace)
+	if err != nil {
+		return out, namespace, err
+	}
+	if !covered {
 		return out, namespace, failure("cursor_invalid", "workflow blocked graph does not match the core snapshot")
 	}
 	decoder := s.beadReadDecoder(ctx, r, false)
@@ -310,9 +322,11 @@ func (s *Service) scopedBlockedGraph(ctx context.Context, by model.PrincipalRef,
 				graph[id] = row
 			}
 		}
+		// decodeDocument resolves the ordinary parent from both retained
+		// representations. Emit it once, even when both were persisted.
 		var links []workflowplugin.RelationView
 		for _, link := range row.doc.Links {
-			if link.TargetKind != model.LinkTargetExternal && link.To.IsID() && link.To.Branch.IsZero() {
+			if link.Kind != "parent-child" && link.TargetKind != model.LinkTargetExternal && link.To.IsID() && link.To.Branch.IsZero() {
 				links = append(links, workflowplugin.RelationView{From: id, To: link.To, Kind: link.Kind})
 			}
 		}

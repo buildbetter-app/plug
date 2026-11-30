@@ -46,9 +46,10 @@ type CyclesResult struct {
 // cycleRow separates report topology from durable hydration. A topology-only
 // source is absent, not readable, even though its outgoing facts are retained.
 type cycleRow struct {
-	project string
-	links   []pipeline.Link
-	missing bool
+	project  string
+	workflow bool
+	links    []pipeline.Link
+	missing  bool
 }
 
 func (s *Service) Cycles(ctx context.Context, by model.PrincipalRef, req CyclesRequest) (CyclesResult, error) {
@@ -140,10 +141,21 @@ func ReadCycles(ctx context.Context, reader driver.Reader, req CyclesRequest, re
 	if req.Scope != nil {
 		return CyclesResult{}, failure("unsupported", "typed cycle reports require a configured scope reader")
 	}
-	return NewOntology(nil).readCycles(ctx, reader, req, readable, nil)
+	return NewOntology(nil).readCycles(ctx, reader, req, cycleRefAuthorizer(readable), nil)
 }
 
-func (o *Ontology) readCycles(ctx context.Context, reader driver.Reader, req CyclesRequest, readable func(context.Context, model.Ref) (bool, error), verifier *scopemigration.IdentityVerifier) (CyclesResult, error) {
+// CycleAuthorizer receives the physical partition of an owner-readable workflow
+// node from the pinned provider graph. Ordinary nodes have an empty partition.
+type CycleAuthorizer func(ctx context.Context, ref model.Ref, providerPartition string) (bool, error)
+
+func cycleRefAuthorizer(check func(context.Context, model.Ref) (bool, error)) CycleAuthorizer {
+	if check == nil {
+		return nil
+	}
+	return func(ctx context.Context, ref model.Ref, _ string) (bool, error) { return check(ctx, ref) }
+}
+
+func (o *Ontology) readCycles(ctx context.Context, reader driver.Reader, req CyclesRequest, readable CycleAuthorizer, verifier *scopemigration.IdentityVerifier) (CyclesResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CyclesResult{}, err
 	}
@@ -218,7 +230,7 @@ func (o *Ontology) readCycleRows(ctx context.Context, reader driver.Reader, veri
 	return graph, nil
 }
 
-func readCycleGraph(ctx context.Context, rows map[string]cycleRow, req CyclesRequest, limit int, asOf AsOf, readable func(context.Context, model.Ref) (bool, error)) (CyclesResult, error) {
+func readCycleGraph(ctx context.Context, rows map[string]cycleRow, req CyclesRequest, limit int, asOf AsOf, readable CycleAuthorizer) (CyclesResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CyclesResult{}, err
 	}
@@ -280,7 +292,11 @@ func readCycleGraph(ctx context.Context, rows map[string]cycleRow, req CyclesReq
 				row, exists := rows[id]
 				visible[id] = exists && !row.missing
 				if visible[id] && readable != nil {
-					visible[id], err = readable(ctx, ref)
+					var partition string
+					if row.workflow {
+						partition = row.project
+					}
+					visible[id], err = readable(ctx, ref, partition)
 					if err != nil {
 						return CyclesResult{}, err
 					}

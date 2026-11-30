@@ -829,6 +829,8 @@ internal/integration/converterroundtrip/reverse_physical_test.go
 internal/integration/converterroundtrip/reverse_test.go
 internal/integration/converterroundtrip/rollback_rehearsal_fixture_test.go
 internal/integration/converterroundtrip/roundtrip_test.go
+internal/integration/converterroundtrip/scoped_import_graph_test.go
+internal/integration/converterroundtrip/scoped_import_migration_test.go
 internal/integration/converterroundtrip/source_allocator_test.go
 internal/integration/converterroundtrip/source_authz_test.go
 internal/integration/converterroundtrip/source_checkpoint_test.go
@@ -2116,7 +2118,10 @@ internal/integration/s1relations/preservation_test.go
 internal/integration/s1relations/reference_test.go
 internal/integration/s1relations/subscriber_test.go
 internal/integration/scopequeryperf/BUILD.bazel
+internal/integration/scopequeryperf/blocked_cycle_route_test.go
+internal/integration/scopequeryperf/blocked_parent_test.go
 internal/integration/scopequeryperf/fixture_test.go
+internal/integration/scopequeryperf/generation_fence_test.go
 internal/integration/scopequeryperf/plan_test.go
 internal/integration/scopequeryperf/scope_query_test.go
 internal/integration/scoperehearsal/BUILD.bazel

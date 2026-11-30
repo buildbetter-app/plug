@@ -1,0 +1,113 @@
+package scopequeryperf_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+// Only the provider receives this wrapper. The service reads membership
+// and its certificate from the original store's immutable core reader.
+type checkpointReadStore struct {
+	driver.Store
+	driver.WorkflowCheckpointStore
+	beforePin func()
+}
+
+func (s *checkpointReadStore) Persistent() bool {
+	persistent, ok := s.Store.(driver.PersistentCheckpointStore)
+	return ok && persistent.Persistent()
+}
+
+func (s *checkpointReadStore) ReadSourcePlaneSnapshot(ctx context.Context, view driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
+	if advance := s.beforePin; advance != nil {
+		s.beforePin = nil
+		advance()
+	}
+	return s.WorkflowCheckpointStore.ReadSourcePlaneSnapshot(ctx, view, keys)
+}
+
+func TestScopedGraphReadsFenceWorkflowGeneration(t *testing.T) {
+	scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf", Relation: relation}
+	reads := []struct {
+		name string
+		want model.ErrorCode
+		read func(context.Context, *service.Service) (service.AsOf, error)
+	}{
+		{"blocked", "cursor_invalid", func(ctx context.Context, s *service.Service) (service.AsOf, error) {
+			page, err := s.Blocked(ctx, actor, service.ReadyRequest{Project: scope.ID, Scope: scope})
+			return page.AsOf, err
+		}},
+		{"cycles", "write_conflict", func(ctx context.Context, s *service.Service) (service.AsOf, error) {
+			result, err := s.Cycles(ctx, actor, service.CyclesRequest{Project: scope.ID, Scope: scope, IncludeEphemeral: true})
+			return result.AsOf, err
+		}},
+	}
+
+	for _, engine := range []string{"memory", "sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			// Memory supports certified scope publication and process checkpoints.
+			// The offline migration additionally requires SQL's retained inventory.
+			f := openScopeStore(t, engine, 4, false, engine != "memory")
+			cp, err := driver.RequireWorkflowCheckpointStore(f.store, f.lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := &checkpointReadStore{Store: f.store, WorkflowCheckpointStore: cp}
+			provider, err := pluginhost.NewStockWorkflow(host, f.lease, storeMeta(t, f.store).Incarnation)
+			if err != nil || provider == nil {
+				t.Fatalf("bind stock provider: %v", err)
+			}
+			s := f.newService(t, service.WithWorkflow(provider))
+
+			for i, tc := range reads {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := t.Context()
+					if i > 0 {
+						// Certify the checkpoint left by the previous case.
+						f.publish(t, nil, lockedCheck{})
+					}
+					meta := storeMeta(t, f.store)
+					asOf := service.AsOf{Incarnation: meta.Incarnation, Revision: meta.Head}
+					if got, err := tc.read(ctx, s); err != nil || got != asOf {
+						t.Fatalf("same-generation control: got %+v, %v; want %+v", got, err, asOf)
+					}
+					const key = driver.SourcePlaneWorkflowNamespaceV1
+					before, err := cp.LoadCheckpoint(ctx, key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+					host.beforePin = func() {
+						// Change only the physical generation. The logical workflow
+						// state and its revision, namespace, and core Head stay equal.
+						payload := before.Payload
+						if before.Generation == 0 {
+							payload = []byte(`{"values":{}}`)
+						}
+						after, err := cp.SaveCheckpointAtHead(ctx, f.lease, key, before.Generation, payload, head)
+						if err != nil || after.Generation != before.Generation+1 {
+							t.Fatalf("checkpoint-only publication: generation %d, %v", after.Generation, err)
+						}
+					}
+					got, err := tc.read(ctx, s)
+					if host.beforePin != nil {
+						t.Fatal("service never requested the provider snapshot")
+					}
+					var refused *model.Error
+					if !errors.As(err, &refused) || refused.Data.Code != tc.want || got != (service.AsOf{}) {
+						t.Fatalf("mixed-generation result: got %+v, %v; want an empty result with %s", got, err, tc.want)
+					}
+					if current := storeMeta(t, f.store); head.Check(current) != nil {
+						t.Fatalf("checkpoint publication changed core binding: %+v", current)
+					}
+				})
+			}
+		})
+	}
+}
