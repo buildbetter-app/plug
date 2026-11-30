@@ -1248,6 +1248,9 @@ func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.Pr
 	if err := json.Unmarshal(receipt.Result, dst); err != nil {
 		return false, err
 	}
+	if observer, ok := ctx.Value(closeReplayObserverKey{}).(func(receiptState)); ok {
+		observer(receipt)
+	}
 	// Creation provenance is internal to the provider view and deliberately
 	// absent from receipt JSON. Recover it from this same checkpoint so a
 	// replay keeps the ordering metadata without changing any stored response.
@@ -3089,6 +3092,14 @@ func (p *Provider) closeWithResolver(ctx context.Context, by model.PrincipalRef,
 	}{req, reason}, commit, run.ID, item.ID)
 	if err != nil {
 		return model.Commit{}, err
+	}
+	if scope, ok := port.WorkflowCloseScope(ctx); complete && ok {
+		receipt.CloseScope = &scope
+		_, _, _, _, key, err := p.receiptScope(by, meta)
+		if err != nil {
+			return model.Commit{}, err
+		}
+		value.Receipts[key] = receipt
 	}
 	if complete {
 		p.sanitizeTerminalReceipts(value, run.ID)

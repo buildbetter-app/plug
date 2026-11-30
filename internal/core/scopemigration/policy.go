@@ -226,6 +226,10 @@ func (r *scopePointReader) points(ctx context.Context, kind driver.ScopePointKin
 	return rows, nil
 }
 
+// ErrNodeAbsent means that neither a physical record nor a certified provider
+// endpoint exists. Other invalid endpoint combinations cannot establish retirement.
+var ErrNodeAbsent = fmt.Errorf("%w: node is absent", scopeclosure.ErrInvalid)
+
 func (r *scopePointReader) node(ctx context.Context, id string) (driver.Record, *driver.ScopeProviderNode, error) {
 	rows, err := r.Get(ctx, []model.Ref{{ID: id}})
 	if err != nil {
@@ -234,6 +238,9 @@ func (r *scopePointReader) node(ctx context.Context, id string) (driver.Record, 
 	points, err := r.points(ctx, driver.ScopeProviderEndpoint, id, 1)
 	if err != nil {
 		return driver.Record{}, nil, err
+	}
+	if len(rows) == 0 && len(points) == 0 {
+		return driver.Record{}, nil, ErrNodeAbsent
 	}
 	if len(rows) == 1 && len(points) == 0 && rowIs(rows[0], id, "bead") {
 		return rows[0], nil, nil

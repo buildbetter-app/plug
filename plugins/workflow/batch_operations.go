@@ -87,6 +87,8 @@ func (p *Provider) PrepareOperations(ctx context.Context, apply func(*Provider) 
 	return state.prepared(), nil
 }
 
+type closeReplayObserverKey struct{}
+
 // ApplyAuthorizedItem runs an existing named mutation against a detached
 // checkpoint. Policy sees the provider's actual images or the stored replay
 // target. Eligible receipt cleanup and the mutation publish in one guarded CAS.
@@ -115,7 +117,12 @@ func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op
 			return err
 		}
 		var replay bool
-		outcome, err = apply(port.WithWorkflowReplayObserver(bound, func() { replay = true }), staged)
+		opCtx := port.WithWorkflowReplayObserver(bound, func() { replay = true })
+		var receipt receiptState
+		if op.Kind == model.OpClose {
+			opCtx = context.WithValue(opCtx, closeReplayObserverKey{}, func(r receiptState) { receipt = r })
+		}
+		outcome, err = apply(opCtx, staged)
 		if err != nil {
 			return err
 		}
@@ -126,6 +133,16 @@ func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op
 				return fail("internal_error", "workflow item operation omitted its target")
 			}
 			actual := outcome.Commit.Results[0].Ref
+			var terminal *port.TerminalWorkflowClose
+			if op.Kind == model.OpClose && replay {
+				if receipt.ItemID != target.ID || actual.ID != target.ID || receipt.Method != "bead.close" {
+					return fail("forbidden", "workflow item is not authorized")
+				}
+				if original.Items[target.ID].ID == "" && receipt.Terminal && receipt.RunID != "" &&
+					original.Runs[receipt.RunID].ID == "" && receipt.CloseScope != nil {
+					terminal = &port.TerminalWorkflowClose{Scope: *receipt.CloseScope, Checkpoint: namespace}
+				}
+			}
 			// A queue fallback can select an item after the last ready page.
 			// A retry can also return another item under the same selector.
 			if op.Kind == model.OpPatch && (target.ID == "" || actual.ID != target.ID) {
@@ -136,7 +153,7 @@ func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op
 				patch.Target = actual
 				op.Patch = &patch
 			}
-			change := port.Change{Resource: model.ResourceRef{Kind: "workflow_item", Ref: actual}, Op: op}
+			change := port.Change{Resource: model.ResourceRef{Kind: "workflow_item", Ref: actual}, Op: op, TerminalClose: terminal}
 			if !replay {
 				current, _, err := staged.observeState(bound)
 				if err != nil {

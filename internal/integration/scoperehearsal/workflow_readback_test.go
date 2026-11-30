@@ -18,6 +18,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
@@ -29,6 +30,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -553,8 +555,8 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 			owner := model.PrincipalRef{Kind: "agent", ID: "agent:item-owner", Sponsor: &model.PrincipalRef{Kind: "user", ID: "user:item-sponsor"}}
 			ref := func(id string) model.Ref { return model.RefByID(id, "0") }
 			receiptKey, freshKey := strings.Repeat("2", 32), strings.Repeat("3", 32)
-			var retained, fresh model.Ref
-			path, proof, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+			var retained, fresh, last model.Ref
+			path, proof, base := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
 				p := openWorkflowProvider(t, store, lease)
 				run, err := p.Invoke(ctx, owner, workflow.InvokeRequest{
 					Project: current, Mode: "ephemeral", Template: "native-scope",
@@ -567,7 +569,8 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 				if err != nil || len(run.Items) != 3 {
 					t.Fatalf("seed native run: %+v %v", run, err)
 				}
-				retained, fresh = ref(run.Items[0].ID), ref(run.Items[1].ID)
+				// The public ID arm omits branch; receipt identity hashes its exact encoding.
+				retained, fresh, last = model.Ref{ID: run.Items[0].ID}, model.Ref{ID: run.Items[1].ID}, model.Ref{ID: run.Items[2].ID}
 				// Seal the receipt and its item in the same migration as the
 				// membership. Replay will then exercise the certified generation.
 				meta := model.WriteMeta{Method: method, Project: current, IdempotencyKey: receiptKey}
@@ -630,7 +633,7 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			call := func(project string, target model.Ref, token string) (client.Result, error) {
+			callWithText := func(project string, target model.Ref, token, text string) (client.Result, error) {
 				t.Helper()
 				c, err := client.New(authenticatedFixtureRPC{handler: app.Handler, token: key.Token}, project, "")
 				if err != nil {
@@ -638,11 +641,14 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 				}
 				params := map[string]any{"id": model.NodeRefByID(target.ID)}
 				if method == "bead.comment" {
-					params["body"] = message
+					params["body"] = text
 				} else {
-					params["reason"] = message
+					params["reason"] = text
 				}
 				return c.Call(ctx, method, params, token)
+			}
+			call := func(project string, target model.Ref, token string) (client.Result, error) {
+				return callWithText(project, target, token, message)
 			}
 			snapshot := func() (driver.Checkpoint, model.Revision) {
 				t.Helper()
@@ -721,7 +727,171 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 				method == "bead.close" && saved.Status != "closed" {
 				t.Fatalf("missing native mutation: %+v", saved)
 			}
+			stale := func(target model.Ref, token string) {
+				t.Helper()
+				cp, head := snapshot()
+				result, err := call(current, target, token)
+				var refusal *wire.Error
+				if !errors.As(err, &refusal) || refusal.Data.Code != "authz_unavailable" || result.Replayed || len(result.JSON) != 0 {
+					t.Fatalf("stale provider certificate: %+v %v", result, err)
+				}
+				unchanged(cp, head)
+			}
+			stale(fresh, freshKey)
+			admission := func(context.Context) (*workflow.ScopeSourceAdmission, error) { return nil, nil }
+			builder := ontologyops.NewCoverageBuilder(store, admission)
+			editor, err := ontologyops.New(store, lease, ontologyops.Config{
+				Source: service.StaticOntologySource(ref("ontology/test")), ScopeAdmission: admission,
+				ValidatingPre: ontologyops.NoValidatingPre(), Coverage: builder,
+				ProtectedApplier: pipeline.New(store, lease, pipeline.WithProtectedCoverage(builder)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			maintenance := model.PrincipalRef{Kind: "user", ID: "fixture-maintenance"}
+			plan := func() (ontologyops.PlanResult, error) {
+				return editor.Plan(ctx, maintenance, ontologyops.PlanRequest{Document: testJSON(t, base)})
+			}
+			refresh := func(key string) {
+				t.Helper()
+				p, err := plan()
+				if err != nil || !p.Changes.Ready || p.Changes.CoverageDigest == "" {
+					t.Fatalf("explicit coverage plan: %+v %v", p, err)
+				}
+				if _, err := editor.Apply(ctx, maintenance, ontologyops.ApplyRequest{PlanDigest: p.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat(key, 32)}); err != nil {
+					t.Fatalf("explicit coverage publication: %v", err)
+				}
+			}
+			refresh("a")
+			checkReplay := func(target model.Ref, key string, first client.Result) {
+				t.Helper()
+				cp, head := snapshot()
+				again, err := call(current, target, key)
+				var body struct{ Results json.RawMessage }
+				if err != nil || !again.Replayed || !bytes.Equal(again.JSON, first.JSON) ||
+					json.Unmarshal(again.JSON, &body) != nil || string(body.Results) != "[]" || bytes.Contains(again.JSON, []byte(target.ID)) {
+					t.Fatalf("Modify-only replay: fresh=%s replay=%+v err=%v", first.JSON, again, err)
+				}
+				unchanged(cp, head)
+			}
+			checkReplay(fresh, freshKey, reply)
+			if method == "bead.close" {
+				t.Run("terminal_replay_after_membership_retirement", func(t *testing.T) {
+					currentScope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+					formerScope := model.ScopeSelector{Type: "group", ID: "scope-old"}
+					// Move the last live item to Former; its provider partition remains Current.
+					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{last}, []model.ScopeSelector{currentScope}, &formerScope)
+					refresh("b")
+					terminalKey := strings.Repeat("4", 32)
+					deny(current, last, terminalKey)
+					facts.Grants = []authz.Grant{grant(formerProject)}
+					if err := authority.Replace(facts); err != nil {
+						t.Fatal(err)
+					}
+					before, _ := snapshot()
+					closed, err := call(current, last, terminalKey)
+					if err != nil || closed.Replayed || len(closed.JSON) == 0 {
+						t.Fatalf("completing marked close: %+v %v", closed, err)
+					}
+					after, _ := snapshot()
+					var retired struct {
+						Values map[string]struct {
+							Value struct {
+								Items, Runs map[string]json.RawMessage
+								Receipts    map[string]struct {
+									ItemID, Project, Method, Key string
+									Terminal                     bool
+									CloseScope                   *model.ScopeSelector
+								}
+							}
+						}
+					}
+					if err := json.Unmarshal(after.Payload, &retired); err != nil {
+						t.Fatal(err)
+					}
+					state := retired.Values["workflow/state"].Value
+					if len(state.Items) != 0 || len(state.Runs) != 0 || after.Generation != before.Generation+1 {
+						t.Fatalf("terminal close retained run or items, or changed generation %d -> %d", before.Generation, after.Generation)
+					}
+					found := false
+					for _, receipt := range state.Receipts {
+						if receipt.Method == method && receipt.Key == terminalKey {
+							found = receipt.Terminal && receipt.ItemID == last.ID && receipt.Project == current && receipt.CloseScope != nil && *receipt.CloseScope == formerScope
+						}
+					}
+					if !found {
+						t.Fatal("completing receipt lost its authorized scope")
+					}
+					stale(last, terminalKey)
+					// Slice 6B owns joint edge retirement. The existing active edges
+					// prevent the protected builder from certifying the deleted endpoints.
+					if _, err := plan(); err == nil || !strings.Contains(err.Error(), "missing or conflicting typed edge endpoint") {
+						t.Fatalf("active membership without provider endpoint: %v", err)
+					}
+					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{retained, fresh, last}, []model.ScopeSelector{currentScope, currentScope, formerScope}, nil)
+					refresh("c")
+					checkReplay(last, terminalKey, closed)
+					deny(former, last, terminalKey)
+					deny(current, last, strings.Repeat("5", 32))
+					deny(current, fresh, freshKey) // earlier close has no completing membership proof
+					cp, head := snapshot()
+					changed, err := callWithText(current, last, terminalKey, "different reason")
+					var refusal *wire.Error
+					if !errors.As(err, &refusal) || refusal.Data.Code != "forbidden" || len(changed.JSON) != 0 || changed.Replayed {
+						t.Fatalf("changed terminal request: %+v %v", changed, err)
+					}
+					unchanged(cp, head)
+					facts.Grants = []authz.Grant{grant(currentProject)}
+					if err := authority.Replace(facts); err != nil {
+						t.Fatal(err)
+					}
+					deny(current, last, terminalKey)
+					facts.Grants = []authz.Grant{grant(formerProject)}
+					if err := authority.Replace(facts); err != nil {
+						t.Fatal(err)
+					}
+					checkReplay(last, terminalKey, closed)
+				})
+			}
 		})
+	}
+}
+
+// Explicitly retire the exact active edge(s) left by the provider. A
+// replacement target models an independently committed membership move.
+func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driver.ActiveLease, items []model.Ref, targets []model.ScopeSelector, replacement *model.ScopeSelector) {
+	t.Helper()
+	ctx := t.Context()
+	r, err := service.ReadAsOf(ctx, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	head, err := r.Snapshot().At.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changes []conformance.FixtureChange
+	for i, item := range items {
+		edge := scopemigration.Edge{Source: scopemigration.NodeRef{Type: "issue", ID: item.ID}, Target: scopemigration.NodeRef{Type: "team", ID: targets[i].ID}, Relation: "assigned"}
+		id := model.Ref{ID: edge.StorageID()}
+		rows, err := r.Get(ctx, []model.Ref{id})
+		if err != nil || len(rows) != 1 || rows[0].Kind != "edge" {
+			t.Fatalf("missing exact fixture membership %s -> %s: %v", item.ID, targets[i].ID, err)
+		}
+		var original scopemigration.Edge
+		if err := json.Unmarshal(rows[0].Body, &original); err != nil || original.Archived || original.StorageID() != id.ID {
+			t.Fatalf("expected active fixture membership: %+v %v", original, err)
+		}
+		original.Archived, original.Revision = true, head+1
+		changes = append(changes, conformance.FixtureChange{Kind: "edge", Op: model.OpPatch, Ref: id, Body: testJSON(t, original)})
+		if replacement != nil {
+			edge.Kind, edge.Target.ID, edge.Revision, edge.Properties = original.Kind, replacement.ID, head+1, original.Properties
+			changes = append(changes, conformance.FixtureChange{Kind: "edge", Op: model.OpCreate, Ref: model.Ref{ID: edge.StorageID()}, Body: testJSON(t, edge)})
+		}
+	}
+	if _, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, changes); err != nil {
+		t.Fatal(err)
 	}
 }
 

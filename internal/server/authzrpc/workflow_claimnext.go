@@ -2,11 +2,15 @@ package authzrpc
 
 import (
 	"context"
+	"errors"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // workflowModifyAuthority resolves the current immutable project resource for
@@ -102,7 +106,7 @@ func (s *GuardedService) workflowItemWrite(ctx context.Context, by model.Princip
 	if err != nil {
 		return port.WriteOutcome{}, err
 	}
-	err = s.checker.checkMarkedWorkflowItem(ctx, snapshot, by, item, meta, nil)
+	ctx, err = s.checker.checkMarkedWorkflowItem(ctx, snapshot, by, item, meta, "", nil)
 	closeReader()
 	if err != nil {
 		return port.WriteOutcome{}, err
@@ -122,44 +126,84 @@ func (a nativeItemAuthorizer) Authorize(ctx context.Context, stage port.Authoriz
 	if len(p.Changes) != 1 || p.Changes[0].Resource.Kind != "workflow_item" {
 		return forbidden("workflow item is not authorized")
 	}
-	var change *port.Change
-	if stage != port.AuthorizeReplay {
-		change = &p.Changes[0]
-	}
-	return a.checkMarkedWorkflowItem(ctx, r, p.Principal, p.Changes[0].Resource.Ref, p.Meta, change)
+	change := &p.Changes[0]
+	_, err := a.checkMarkedWorkflowItem(ctx, r, p.Principal, change.Resource.Ref, p.Meta, stage, change)
+	return err
 }
 
-func (c *Checker) checkMarkedWorkflowItem(ctx context.Context, r Snapshot, by model.PrincipalRef, item model.Ref, meta model.WriteMeta, change *port.Change) error {
+func (c *Checker) checkMarkedWorkflowItem(ctx context.Context, r Snapshot, by model.PrincipalRef, item model.Ref, meta model.WriteMeta, stage port.AuthorizationStage, change *port.Change) (context.Context, error) {
 	if meta.Scope != nil {
 		ctx = model.WithScope(ctx, *meta.Scope)
 	}
 	caller, err := c.callerFor(ctx, by)
 	if err != nil {
-		return authzError(err)
+		return ctx, authzError(err)
 	}
 	authority, err := c.load(ctx, r, caller)
 	if err != nil || authority.scopes == nil {
-		return hierarchyUnavailable()
+		return ctx, hierarchyUnavailable()
 	}
-	partition, found, err := authority.providerPartition(ctx, item)
+	denied := forbidden("workflow item is not authorized")
+	if !workflowItemRef(item) || authz.CanonicalRef(item) != nil {
+		return ctx, denied
+	}
+	partition, found, err := authority.scopes.policy.ProviderPartition(ctx, item.ID)
+	if errors.Is(err, scopemigration.ErrNodeAbsent) && meta.Method == "bead.close" {
+		// An absent item can only select an exact retained close. Defer its
+		// grant check until the provider supplies the authenticated scope.
+		if change == nil {
+			if _, refusal := port.WorkflowNodeReplay(ctx); refusal == nil {
+				ctx = port.WithWorkflowNodeReplay(ctx, c.chain.Namespace.Incarnation, denied)
+			}
+			return workflow.WithoutReceiptCleanup(ctx), nil
+		}
+		receipt := change.TerminalClose
+		if stage != port.AuthorizeReplay || receipt == nil || receipt.Scope.Validate() != nil ||
+			change.Op.Close == nil || change.Op.Close.Target.ID != item.ID ||
+			authority.selected != nil && *authority.selected != receipt.Scope {
+			return ctx, denied
+		}
+		checkpoint := receipt.Checkpoint
+		if checkpoint.Key != driver.SourcePlaneWorkflowNamespaceV1 || checkpoint.Expected == 0 ||
+			string(checkpoint.StoreID) != c.chain.Namespace.StoreID || checkpoint.Incarnation != c.chain.Namespace.Incarnation ||
+			authority.scopes.policy.Inventory()[checkpoint.Key] != checkpoint.Expected {
+			return ctx, hierarchyUnavailable()
+		}
+		authority.selected = &receipt.Scope
+		err := c.checkWorkflowProject(ctx, authority, caller, model.Ref{ID: receipt.Scope.ID})
+		var refusal *model.Error
+		if errors.As(err, &refusal) && refusal.Data.Code == "forbidden" {
+			return ctx, denied
+		}
+		return ctx, err
+	}
 	if err != nil {
-		return hierarchyUnavailable()
+		return ctx, hierarchyUnavailable()
 	}
 	if !found || partition != meta.Project {
-		return forbidden("workflow item is not authorized")
+		return ctx, denied
 	}
 	target, member, err := authority.targetBinding(ctx, authz.Resource{Kind: authz.Bead, Ref: item})
 	if err != nil {
-		return hierarchyUnavailable()
+		return ctx, hierarchyUnavailable()
 	}
-	if !member {
-		return forbidden("workflow item is not authorized")
+	if !member || change != nil && change.TerminalClose != nil {
+		return ctx, denied
 	}
-	if change != nil {
+	if change != nil && stage != port.AuthorizeReplay {
 		if err := checkProviderImages(*change, meta.Method, partition); err != nil {
-			return err
+			return ctx, err
+		}
+		if pinned, ok := port.WorkflowCloseScope(ctx); ok && pinned != target {
+			return ctx, denied
 		}
 	}
 	authority.selected = &target
-	return c.checkWorkflowProject(ctx, authority, caller, model.Ref{ID: target.ID})
+	if err := c.checkWorkflowProject(ctx, authority, caller, model.Ref{ID: target.ID}); err != nil {
+		return ctx, err
+	}
+	if change == nil && meta.Method == "bead.close" {
+		ctx = port.WithWorkflowCloseScope(ctx, target)
+	}
+	return ctx, nil
 }

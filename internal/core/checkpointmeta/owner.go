@@ -227,6 +227,8 @@ type WorkflowReceipt struct {
 	Terminal      bool            `json:"terminal,omitempty"`
 	ExpiresAt     time.Time       `json:"expiresAt"`
 	Result        json.RawMessage `json:"result"`
+	// CloseScope is the authorized membership of the item that completed the run.
+	CloseScope *model.ScopeSelector `json:"closeScope,omitempty"`
 }
 
 // WorkflowAudit is the durable, identity-only lifecycle ledger. It carries no
