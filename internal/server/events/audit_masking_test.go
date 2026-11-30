@@ -114,6 +114,46 @@ func TestPersistedNoticesRequireAllCurrentSourcesWithoutDisclosure(t *testing.T)
 	}
 }
 
+type failingEventPolicy struct {
+	core.AllowAll
+	err error
+}
+
+func (p failingEventPolicy) Read(context.Context, model.PrincipalRef, model.DurableEvent) (core.Visibility, error) {
+	return core.Visibility{}, p.err
+}
+
+func TestMarkedEventPolicyErrorsOmitPrivateResourceDiagnostics(t *testing.T) {
+	for _, source := range []string{"point", "event", "notice"} {
+		t.Run(source, func(t *testing.T) {
+			f, _ := auditImages(t)
+			const hidden = "private-endpoint"
+			injected := &model.Error{Message: hidden, Data: model.ErrorData{
+				Code: "authz_unavailable", Hint: hidden, TraceID: hidden, Details: map[string]any{"id": hidden},
+			}}
+			a := NodeAuthorization{Store: f.store, Policy: core.AllowAll{}, ReadPolicyGeneration: core.StaticReadPolicyGeneration,
+				ReadNode: func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil },
+			}
+			switch source {
+			case "point":
+				a.ReadNode = func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return injected }
+			case "event":
+				a.Policy = failingEventPolicy{err: injected}
+			case "notice":
+				a.Policy = &auditAuthorization{store: f.store, fail: injected}
+			}
+			f.reader.Authorization = a
+			page, err := f.service.List(f.ctx, auditRequest(t, f, "event.list"))
+			var refused *model.Error
+			if !errors.As(err, &refused) || refused.Data.Code != "authz_unavailable" || !refused.Data.Retryable ||
+				refused.Data.Hint != "" || refused.Data.TraceID != "" || len(refused.Data.Details) != 0 || strings.Contains(err.Error(), hidden) ||
+				len(page.Events) != 0 || page.Cursor != "" {
+				t.Fatalf("private policy failure escaped: page=%+v error=%+v", page, err)
+			}
+		})
+	}
+}
+
 func TestPersistedNoticeAuthorizationUnavailableRefusesPageAndCheckpoint(t *testing.T) {
 	for _, failure := range []string{"missing capability", "policy unavailable"} {
 		t.Run(failure, func(t *testing.T) {

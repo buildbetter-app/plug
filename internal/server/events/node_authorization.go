@@ -75,8 +75,11 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 		}
 	}
 	visible, err := a.Policy.Read(ctx, by, event)
-	if err != nil || !visible.Readable && !visible.PreviouslyVisible {
-		return visible, err
+	if err != nil {
+		return core.Visibility{}, eventPolicyFailure(ctx, err)
+	}
+	if !visible.Readable && !visible.PreviouslyVisible {
+		return visible, nil
 	}
 	owner, bead := strings.CutPrefix(event.Resource, "bead/")
 	edge := core.IsStandaloneEdge(event)
@@ -182,8 +185,11 @@ func (a NodeAuthorization) Read(ctx context.Context, by model.PrincipalRef, even
 
 func (a NodeAuthorization) ReadResource(ctx context.Context, by model.PrincipalRef, resource model.AuditResource) (core.ResourceVisibility, error) {
 	visible, err := a.Policy.ReadResource(ctx, by, resource)
-	if err != nil || !visible.Readable || visible.Redacted {
-		return visible, err
+	if err != nil {
+		return core.ResourceVisibility{}, eventPolicyFailure(ctx, err)
+	}
+	if !visible.Readable || visible.Redacted {
+		return visible, nil
 	}
 	current, err := a.openCurrent(ctx)
 	if err != nil {
@@ -211,7 +217,25 @@ func (a NodeAuthorization) canRead(ctx context.Context, by model.PrincipalRef, c
 	if errors.As(err, &denied) && (denied.Data.Code == "forbidden" || denied.Data.Code == "not_found") {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, eventPolicyFailure(ctx, err)
+	}
+	return true, nil
+}
+
+// The event scan selects the resources. Policy errors can contain IDs or
+// private facts about them, even when the page itself is withheld.
+func eventPolicyFailure(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, core.ErrResourceAuthorization) {
+		return core.ErrResourceAuthorization
+	}
+	if errors.Is(err, core.ErrNoticeUnavailable) {
+		return core.ErrNoticeUnavailable
+	}
+	return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 }
 
 func endpointID(value any) string {
