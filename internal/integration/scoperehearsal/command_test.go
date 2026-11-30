@@ -2313,6 +2313,13 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 
 // These reader decorators corrupt only the exported enumeration or the
 // retained duplicate response. The origin point reads still see the database.
+//
+// The dump enumerates the changeset log one entry per page, so a page's cursor
+// no longer tells the export apart from the identity verifier's own read of the
+// migration changeset at the cutover revision. The export reader is the one the
+// dump asks for its allocator snapshot, before it reads any history; only that
+// reader's changeset pages are corrupted, whatever their cursor. The verifier's
+// origin readers are opened separately and never are asked for one.
 type identityDumpFault struct {
 	driver.Store
 	fault string
@@ -2323,6 +2330,8 @@ type identityDumpReader struct {
 	driver.NameRegistryReader
 	driver.NativeAllocationReceiptReader
 	fault string
+	// export is set once the dump has bound this reader as its export source.
+	export *bool
 }
 
 func (s identityDumpFault) Read(ctx context.Context, v driver.View) (driver.Reader, error) {
@@ -2330,7 +2339,11 @@ func (s identityDumpFault) Read(ctx context.Context, v driver.View) (driver.Read
 	if err != nil {
 		return nil, err
 	}
-	return identityDumpReader{r, r.(driver.AllocatorSnapshotReader), r.(driver.NameRegistryReader), r.(driver.NativeAllocationReceiptReader), s.fault}, nil
+	return identityDumpReader{r, r.(driver.AllocatorSnapshotReader), r.(driver.NameRegistryReader), r.(driver.NativeAllocationReceiptReader), s.fault, new(bool)}, nil
+}
+func (r identityDumpReader) AllocatorSnapshot(ctx context.Context) (driver.AllocatorSnapshot, error) {
+	*r.export = true
+	return r.AllocatorSnapshotReader.AllocatorSnapshot(ctx)
 }
 func (r identityDumpReader) Query(ctx context.Context, q driver.Query) (driver.Page[driver.Record], error) {
 	p, err := r.Reader.Query(ctx, q)
@@ -2398,7 +2411,7 @@ func (r identityDumpReader) Changesets(ctx context.Context, c *driver.Cursor, li
 	if err != nil {
 		return nil, err
 	}
-	if c == nil {
+	if *r.export {
 		for i, cs := range log {
 			if r.fault == "cutover receipt" && cs.Kind == model.ChangesetMigration {
 				log[i].Chain = []string{"incorrect"}
