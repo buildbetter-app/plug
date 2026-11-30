@@ -115,6 +115,31 @@ func TestNoopStillRequiresAdmission(t *testing.T) {
 	}
 }
 
+func TestClaimScopeGuardLockModes(t *testing.T) {
+	target := model.RefByID("scope", model.Natural64(0))
+	record := driver.LockKey{Kind: driver.LockRecord, Ref: &target}
+	graph := driver.GraphBlockingSentinelLock
+	guards := []driver.LockKey{graph, record}
+	snapshot := &snapshotReader{reads: &readSet{}}
+	for _, tc := range []struct {
+		name      string
+		writes    map[string]*pending
+		sentinels []driver.Sentinel
+		mode      driver.LockMode
+	}{
+		{name: "receipt only", mode: driver.LockShare},
+		{name: "scope node mutation", writes: map[string]*pending{target.ID: {ref: target}}, sentinels: []driver.Sentinel{graph.Sentinel}, mode: driver.LockUpdate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			locks, err := snapshot.locks(tc.writes, tc.sentinels, guards, nil)
+			want := driver.LockSet{{Key: record, Mode: tc.mode}, {Key: graph, Mode: tc.mode}}
+			if err != nil || !reflect.DeepEqual(locks, want) {
+				t.Fatalf("scope lock set = %+v, %v; want %+v", locks, err, want)
+			}
+		})
+	}
+}
+
 func TestScopedClaimNextEmptyReplayRechecksRetainedCommitment(t *testing.T) {
 	h := setup(t)
 	ctx := context.Background()
@@ -149,6 +174,10 @@ func TestScopedClaimNextEmptyReplayRechecksRetainedCommitment(t *testing.T) {
 	if err != nil || receipt == nil || receipt.ScopeCommitment != m.ScopeCommitment {
 		t.Fatalf("scoped null receipt: %+v %v", receipt, err)
 	}
+	states, err := h.read(t).Observe(ctx, []driver.LockKey{driver.GraphBlockingSentinelLock})
+	if err != nil || len(states) != 1 || !states[0].Revision.IsZero() {
+		t.Fatalf("empty receipt changed the graph sentinel: %+v, %v", states, err)
+	}
 	retained = receipt.ScopeCommitment
 	scope.ReplayOnly = true
 	replay, err := h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by,
@@ -166,6 +195,10 @@ func TestScopedClaimNextEmptyReplayRechecksRetainedCommitment(t *testing.T) {
 	if replayChecks.Load() != 2 {
 		t.Fatalf("changed commitment bypassed replay check: %d", replayChecks.Load())
 	}
+	// A conflicted checkpoint provides no membership decision yet.
+	scope.RecheckEmptyReplay = func(context.Context, driver.Reader, string) error { return driver.ErrCheckpointConflict }
+	_, err = h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by, model.ChangeSet{Ops: []model.Op{}}, m, nil)
+	code(t, err, "busy")
 }
 
 func TestClaimNextEmptyProbeRunsAfterHeadAndBlocksStaleNull(t *testing.T) {

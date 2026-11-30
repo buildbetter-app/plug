@@ -164,7 +164,9 @@ func TestCertifiedScopeQueryPerformance(t *testing.T) {
 					for _, cohort := range []string{"one", "many"} {
 						for _, visibility := range []string{"dense", "sparse"} {
 							for _, temperature := range []string{"warm_service", "cold_service"} {
-								t.Run(cohort+"/"+visibility+"/"+temperature, func(t *testing.T) { f.measureQueries(t, cohort, nested, visibility, temperature == "cold_service") })
+								t.Run(cohort+"/"+visibility+"/"+temperature, func(t *testing.T) {
+									f.measureQueries(t, engine, cohort, nested, visibility, temperature == "cold_service")
+								})
 							}
 						}
 					}
@@ -178,7 +180,7 @@ func TestCertifiedScopeQueryPerformance(t *testing.T) {
 // over an open store. Binding is server startup. Request encoding, auth,
 // dispatch, SQL reads and response decoding are all inside the timer, including
 // when a new service receives a signed continuation from the preceding service.
-func (f *fixture) measureQueries(t *testing.T, cohort string, nested bool, visibility string, cold bool) {
+func (f *fixture) measureQueries(t *testing.T, engine, cohort string, nested bool, visibility string, cold bool) {
 	t.Helper()
 	want, wantGroups := f.expected(cohort, visibility)
 	var pages, continuations, counts measure
@@ -238,7 +240,7 @@ func (f *fixture) measureQueries(t *testing.T, cohort string, nested bool, visib
 			countMaxPayloads = max(countMaxPayloads, payloads)
 		}
 		if i == -warmups {
-			checkScopeReadyPlans(t, plans)
+			checkScopeReadyPlans(t, engine, visibility, plans)
 		}
 	}
 	t.Logf("SCOPE_QUERY_WORK case=%s fixture_cohort_items=%d expected_visible_ready_items=%d verified_page_size=%d verified_grouped_result_rows=%d first_page_max_payload_records_materialized=%d continuation_max_payload_records_materialized=%d grouped_count_max_payload_records_materialized=%d", t.Name(), f.cohortSize, len(want), queryPageSize, len(wantGroups), firstPageMaxPayloads, continuationMaxPayloads, countMaxPayloads)
@@ -567,60 +569,6 @@ func (f *fixture) churnAndClaim(t *testing.T) {
 	}
 }
 
-// Both receipt owners recheck the same current typed scope, including after a
-// checkpoint-only provider write or an ordinary Head advance.
-func TestScopedTerminalReceiptsRecheckTheMigratedScope(t *testing.T) {
-	ctx := t.Context()
-	f := openFixture(t, "sqlite", 8, false)
-	scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf", Relation: relation}
-	filter := &service.Filter{Resources: []string{"missing-queue-member"}}
-	req := service.ClaimNextRequest{Project: scope.ID, Scope: scope, Filter: filter}
-	coreMeta := model.WriteMeta{IdempotencyKey: "33334444555566667777888899990000"}
-	first, err := f.service.ClaimNextWithOutcome(ctx, actor, req, coreMeta)
-	if err != nil || first == nil || !first.NullResult || first.Replayed {
-		t.Fatalf("core terminal publication: %v, %v", first, err)
-	}
-	page, err := f.service.ClaimNextReadyPage(ctx, actor, service.ReadyRequest{Project: req.Project, Scope: scope, Filter: filter})
-	if err != nil || len(page.Items) != 0 || page.ScopeCommitment == "" {
-		t.Fatalf("empty queue membership: %v, %v", page, err)
-	}
-	providerMeta := model.WriteMeta{Project: req.Project, Method: "bead.claimNext", IdempotencyKey: "aaaa4444555566667777888899990000", ScopeCommitment: page.ScopeCommitment}
-	providerMeta.ClaimNextIdentity, err = service.ClaimNextRequestIdentity(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider := f.stockWorkflow(t)
-	if _, found, replay, err := provider.ClaimNextWithResources(ctx, actor, req.Project, nil, filter.Resources, providerMeta); err != nil || found || replay {
-		t.Fatalf("provider terminal publication: found=%t replay=%t err=%v", found, replay, err)
-	}
-	// The receipt advances the active provider checkpoint generation. Rebind
-	// its protected property inventory before comparing membership across it.
-	f.publish(t, nil, lockedCheck{})
-	current, err := f.service.ClaimNextReadyPage(ctx, actor, service.ReadyRequest{Project: req.Project, Scope: scope, Filter: filter})
-	if err != nil || current.ScopeCommitment != page.ScopeCommitment {
-		t.Fatalf("metadata-only provider generation changed scope: %q -> %q, %v", page.ScopeCommitment, current.ScopeCommitment, err)
-	}
-	for _, m := range []model.WriteMeta{coreMeta, providerMeta} {
-		got, err := f.service.ClaimNextWithOutcome(ctx, actor, req, m)
-		if err != nil || got == nil || !got.NullResult || !got.Replayed {
-			t.Fatalf("unchanged scope replay: %v, %v", got, err)
-		}
-	}
-
-	// Changing the target revises the scope commitment while preserving its
-	// membership edges and the caller's ownership of both receipt keys.
-	if _, err := f.service.Update(ctx, actor, service.UpdateRequest{ID: ref(scope.ID), Fields: map[string]any{"description": "scope changed since the empty claim"}}, model.WriteMeta{Project: req.Project, IdempotencyKey: "bbbb4444555566667777888899990000"}); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range []model.WriteMeta{coreMeta, providerMeta} {
-		got, err := f.service.ClaimNextWithOutcome(ctx, actor, req, m)
-		var typed *model.Error
-		if got != nil || !errors.As(err, &typed) || typed.Data.Code != "precondition_failed" {
-			t.Fatalf("changed scope replay: %v, %v", got, err)
-		}
-	}
-}
-
 func TestScopedWorkflowReceiptChecksTheReturnedItem(t *testing.T) {
 	ctx := t.Context()
 	f := openFixture(t, "sqlite", 8, false)
@@ -699,13 +647,15 @@ func TestGuardedClaimNextAuthorizesMigratedMemberAtWriteAndReplay(t *testing.T) 
 
 func TestScopedCompactionRechecksSelectedMember(t *testing.T) {
 	ctx := t.Context()
-	f := openFixture(t, "sqlite", 64, false)
-	scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf"}
-	first, second, outside := idFor("one", 0), idFor("one", 11), idFor("many", 0)
+	f := openFixture(t, "sqlite", 64, true)
+	// Both candidates have a secondary membership in the selected folder.
+	// Their primary membership in many-leaf supplies their declared overlay.
+	scope := &service.ScopeSelector{Type: "folder", ID: "second-leaf"}
+	first, second, outside := idFor("many", 0), idFor("many", 11), idFor("one", 0)
 	for i, row := range []struct{ id, route, closed string }{
-		{outside, "many-leaf", "2000-01-01T00:00:00Z"},
-		{first, scope.ID, "2000-01-02T00:00:00Z"},
-		{second, scope.ID, "2000-01-03T00:00:00Z"},
+		{outside, "one-leaf", "2000-01-01T00:00:00Z"},
+		{first, "many-leaf", "2000-01-02T00:00:00Z"},
+		{second, "many-leaf", "2000-01-03T00:00:00Z"},
 	} {
 		_, err := f.service.Update(ctx, actor, service.UpdateRequest{
 			ID: ref(row.id), Fields: map[string]any{"description": "full original description", "closed_at": row.closed},
@@ -727,11 +677,14 @@ func TestScopedCompactionRechecksSelectedMember(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if string(edge.Properties["enrolled"]) != "false" || edge.Target.ID != scope.ID {
+				t.Fatalf("expected secondary membership in %q, got %+v", scope.ID, edge)
+			}
 			head, err := storeMeta(t, f.store).Head.Uint64()
 			if err != nil {
 				t.Fatal(err)
 			}
-			edge.Target.ID, edge.Revision = "many-leaf", head+1
+			edge.Target.ID, edge.Revision = "one-leaf", head+1
 			member.Body = asJSON(t, edge)
 			if !f.publish(t, &member, lockedCheck{}).committed {
 				t.Fatal("membership move did not commit")
@@ -757,10 +710,23 @@ func TestScopedCompactionRechecksSelectedMember(t *testing.T) {
 	req.AfterID, req.DryRun = &first, false
 	before := f.current(t, ref(second))
 	_, err = svc.CompactWithOutcome(ctx, actor, req, meta)
-	if calls != 1 || !errors.As(err, &typed) || typed.Data.Code != "precondition_failed" {
+	if calls != 1 || !errors.As(err, &typed) || typed.Data.Code != "precondition_failed" ||
+		typed.Data.Hint != "selected item is no longer in the typed scope" || typed.Data.Details["id"] != second {
 		t.Fatalf("compaction after membership move: summaries=%d, err=%v", calls, err)
 	}
 	if after := f.current(t, ref(second)); after.Revision != before.Revision {
 		t.Fatalf("moved member was compacted at %s (before %s)", after.Revision, before.Revision)
+	}
+	req.AfterID, req.DryRun = &second, true
+	if _, err := svc.CompactWithOutcome(ctx, actor, req, meta); !errors.As(err, &typed) || typed.Data.Code != "invalid_params" {
+		t.Fatalf("moved member still accepted as a cursor in %s: %v", scope.ID, err)
+	}
+	// Direct lookup through the enrolled=true index still selects the
+	// same record under its primary membership after the secondary move.
+	req.Scope = &service.ScopeSelector{Type: "folder", ID: "many-leaf", Relation: relation}
+	req.AfterID, meta.Project = &first, req.Scope.ID
+	preview, err := svc.CompactWithOutcome(ctx, actor, req, meta)
+	if err != nil || !preview.Commit.WouldCommit || len(preview.Commit.Results) != 1 || preview.Commit.Results[0].Ref.ID != second {
+		t.Fatalf("primary membership preview after move: %+v, %v", preview, err)
 	}
 }

@@ -504,14 +504,14 @@ func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry 
 	}
 	if scope, ok := claimScopeFromContext(ctx); ok && scope.RecheckEmptyReplay != nil && len(entry.Commit.Results) == 0 {
 		if err := scope.RecheckEmptyReplay(ctx, reader, entry.ScopeCommitment); err != nil {
-			return model.Commit{}, err
+			return model.Commit{}, scopeReplayError{err}
 		}
 	} else if ok && scope.Recheck != nil {
 		if meta.Method == "bead.claimNext" && (entry.ScopeCommitment == "" || scope.ReplayOnly && entry.ScopeCommitment != scope.Commitment) {
 			return model.Commit{}, failure("internal_error", "scoped claim receipt lacks its selected membership commitment")
 		}
 		if err := scope.Recheck(ctx, reader); err != nil {
-			return model.Commit{}, err
+			return model.Commit{}, scopeReplayError{err}
 		}
 	}
 	return clone(entry.Commit)
@@ -689,13 +689,14 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		}
 	}
 	allocatorKeys = append(allocatorKeys, driver.ProviderIdentityLocks(move.ProviderIDs)...)
+	var scopeLocks []driver.LockKey
 	if claimScope, ok := claimScopeFromContext(ctx); ok {
 		if meta.Method == "bead.claimNext" && (claimScope.Commitment == "" || claimScope.Commitment != meta.ScopeCommitment) {
 			return model.Commit{}, failure("internal_error", "scoped claim lacks its selected membership commitment")
 		}
-		allocatorKeys = append(allocatorKeys, claimScope.Locks...)
+		scopeLocks = claimScope.Locks
 	}
-	locks, err := p.snapshot.locks(writes, sentinels, allocatorKeys...)
+	locks, err := p.snapshot.locks(writes, sentinels, scopeLocks, allocatorKeys)
 	if err != nil {
 		return model.Commit{}, err
 	}

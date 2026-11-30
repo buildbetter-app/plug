@@ -3,6 +3,7 @@ package sourceindex
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -197,6 +198,38 @@ func TestReconcileEndpointUsesProtectedOverlay(t *testing.T) {
 			got, ok := ReconcileEndpoint(EndpointKey(before), after, driver.Record{Kind: "bead", Ref: ref, Body: data}, rev, lookup)
 			if ok != tc.want || ok && got.Project != "sealed" {
 				t.Fatalf("admission %t project %q, wanted admission %t", ok, got.Project, tc.want)
+			}
+		})
+	}
+}
+
+func TestScopeReadyMemberRestrictions(t *testing.T) {
+	const invalid = "task-\xff"
+	const replacement = "task-\ufffd"
+	for _, tc := range []struct {
+		name                     string
+		resources, allowed, want []string
+	}{
+		{"unrestricted", nil, nil, nil},
+		{"empty resources", []string{}, nil, nil},
+		{"empty grant", nil, []string{}, []string{}},
+		{"empty grant with resources", []string{"a"}, []string{}, []string{}},
+		{"resources only", []string{"a", "a", "b"}, nil, []string{"a", "b"}},
+		{"grants only", nil, []string{"a", "a", "b"}, []string{"a", "b"}},
+		{"grants and empty resources", []string{}, []string{"b"}, []string{"b"}},
+		{"smaller resource set", []string{"a", "b"}, []string{"b", "c", "b"}, []string{"b"}},
+		{"smaller grant set", []string{"a", "b", "b"}, []string{"b", "c"}, []string{"b"}},
+		{"disjoint", []string{"a"}, []string{"b"}, []string{}},
+		{"invalid resources only", []string{invalid, "a\x00b"}, nil, []string{}},
+		{"invalid grants only", nil, []string{invalid, "a\x00b"}, []string{}},
+		{"invalid resource is distinct", []string{invalid}, []string{replacement}, []string{}},
+		{"invalid grant is distinct", []string{replacement}, []string{invalid}, []string{}},
+		{"valid replacement character", []string{invalid, replacement}, []string{replacement, replacement}, []string{replacement}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := scopeReadyMembers(tc.resources, tc.allowed)
+			if (got == nil) != (tc.want == nil) || !slices.Equal(got, tc.want) {
+				t.Fatalf("member restrictions gave %#v, want %#v", got, tc.want)
 			}
 		})
 	}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -168,5 +169,109 @@ func TestScopedTerminalClaimNextRechecksMigratedWorkflowMember(t *testing.T) {
 		if !probed || !errors.Is(err, port.ErrClaimNextReady) || storeMeta(t, f.store).Head != head {
 			t.Fatalf("certified=%t: probed=%t, error=%v, expected a restart without publishing the null", certified, probed, err)
 		}
+	}
+}
+
+// Both receipt owners recheck the same current typed scope, including after a
+// checkpoint-only provider write or an ordinary Head advance.
+func TestScopedTerminalReceiptsRecheckTheMigratedScope(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Run("direct", func(t *testing.T) { testScopedTerminalReceipts(t, engine, false) })
+			t.Run("nested", func(t *testing.T) { testScopedTerminalReceipts(t, engine, true) })
+		})
+	}
+}
+
+func testScopedTerminalReceipts(t *testing.T, engine string, nested bool) {
+	t.Helper()
+	ctx := t.Context()
+	f := openFixture(t, engine, 8, nested)
+	scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf"}
+	if nested {
+		scope = &service.ScopeSelector{Type: "folder", ID: "second-leaf"}
+	}
+	filter := &service.Filter{Resources: []string{"missing-queue-member"}}
+	req := service.ClaimNextRequest{Project: scope.ID, Scope: scope, Filter: filter}
+	coreMeta := model.WriteMeta{IdempotencyKey: "33334444555566667777888899990000"}
+	before, err := storeMeta(t, f.store).Head.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := f.service.ClaimNextWithOutcome(ctx, actor, req, coreMeta)
+	if err != nil || first == nil || !first.NullResult || first.Replayed || first.Commit.Revision != model.Natural64(before+1) {
+		t.Fatalf("core terminal publication: %v, %v", first, err)
+	}
+	page, err := f.service.ClaimNextReadyPage(ctx, actor, service.ReadyRequest{Project: req.Project, Scope: scope, Filter: filter})
+	if err != nil || len(page.Items) != 0 || page.ScopeCommitment == "" {
+		t.Fatalf("empty queue membership: %v, %v", page, err)
+	}
+	providerMeta := model.WriteMeta{Project: req.Project, Method: "bead.claimNext", IdempotencyKey: "aaaa4444555566667777888899990000", ScopeCommitment: page.ScopeCommitment}
+	providerMeta.ClaimNextIdentity, err = service.ClaimNextRequestIdentity(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := f.stockWorkflow(t)
+	if _, found, replay, err := provider.ClaimNextWithResources(ctx, actor, req.Project, nil, filter.Resources, providerMeta); err != nil || found || replay {
+		t.Fatalf("provider terminal publication: found=%t replay=%t err=%v", found, replay, err)
+	}
+	// The receipt advances the active provider checkpoint generation. Rebind
+	// its protected property inventory before comparing membership across it.
+	f.publish(t, nil, lockedCheck{})
+	current, err := f.service.ClaimNextReadyPage(ctx, actor, service.ReadyRequest{Project: req.Project, Scope: scope, Filter: filter})
+	if err != nil || current.ScopeCommitment != page.ScopeCommitment {
+		t.Fatalf("metadata-only provider generation changed scope: %q -> %q, %v", page.ScopeCommitment, current.ScopeCommitment, err)
+	}
+	checkReplay := func(unchanged bool) {
+		t.Helper()
+		head := storeMeta(t, f.store).Head
+		for _, m := range []model.WriteMeta{coreMeta, providerMeta} {
+			got, err := f.service.ClaimNextWithOutcome(ctx, actor, req, m)
+			if unchanged {
+				if err != nil || got == nil || !got.NullResult || !got.Replayed {
+					t.Fatalf("unchanged scope replay: %v, %v", got, err)
+				}
+			} else {
+				var typed *model.Error
+				if got != nil || !errors.As(err, &typed) || typed.Data.Code != "precondition_failed" {
+					t.Fatalf("changed scope replay: %v, %v", got, err)
+				}
+			}
+			if storeMeta(t, f.store).Head != head {
+				t.Fatal("terminal replay advanced Head")
+			}
+		}
+	}
+	checkReplay(true)
+
+	if !nested {
+		// A change to the target alone invalidates its original revision.
+		if _, err := f.service.Update(ctx, actor, service.UpdateRequest{ID: ref(scope.ID), Fields: map[string]any{"description": "scope changed since the empty claim"}}, model.WriteMeta{Project: req.Project, IdempotencyKey: "bbbb4444555566667777888899990000"}); err != nil {
+			t.Fatal(err)
+		}
+		checkReplay(false)
+		return
+	}
+
+	// The member's primary edge stays in many-leaf. Move its secondary
+	// edge away and back, preserving the overlay and target node revision.
+	memberEdge := edgeRef(idFor("many", 1), scope.ID)
+	for _, target := range []string{"one-leaf", scope.ID} {
+		row := f.current(t, memberEdge)
+		edge, err := recordimage.DecodeEdge(row.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(edge.Properties["enrolled"]) != "false" {
+			t.Fatalf("expected a secondary membership: %+v", edge)
+		}
+		head, err := storeMeta(t, f.store).Head.Uint64()
+		if err != nil {
+			t.Fatal(err)
+		}
+		edge.Target.ID, edge.Revision = target, head+1
+		row.Body = asJSON(t, edge)
+		f.publish(t, &row, lockedCheck{})
+		checkReplay(target == scope.ID)
 	}
 }

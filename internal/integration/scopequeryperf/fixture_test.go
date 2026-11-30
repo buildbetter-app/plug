@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -189,6 +190,10 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 	if err != nil {
 		t.Fatal(err)
 	}
+	wal := fixtureWAL{lease: lease}
+	if engine == "sqlite" && size == cohortSize {
+		wal.path = dsn
+	}
 	renewCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -200,7 +205,7 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 				done <- nil
 				return
 			case <-ticker.C:
-				if err := lease.Renew(renewCtx); err != nil {
+				if err := wal.renew(renewCtx); err != nil {
 					if renewCtx.Err() != nil {
 						err = nil
 					}
@@ -300,17 +305,16 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 	f.build = ontologyops.NewCoverageBuilder(store, f.service.ScopeSourceAdmission)
 	// Checkpoint only the disposable 100k SQLite setup, between committed
 	// transactions. All services and timed public requests use the stock driver.
-	var wal fixtureWAL
-	if engine == "sqlite" && size == cohortSize {
-		wal.path = dsn
-	}
 	seedStart := time.Now()
-	seedCommits := f.seed(t, &wal)
+	seedCommits, maxCommit := f.seed(t, &wal)
 	if size == cohortSize {
-		t.Logf("SCOPE_SEED engine=%s items=%d seed_commits=%d seed_elapsed=%s", engine, 2*size, seedCommits, time.Since(seedStart))
+		t.Logf("SCOPE_SEED engine=%s items=%d seed_commits=%d seed_elapsed=%s max_seed_transaction_elapsed=%s", engine, 2*size, seedCommits, time.Since(seedStart), maxCommit)
 	}
 	f.source = f.current(t, f.source.Ref)
-	f.publish(t, nil, lockedCheck{})
+	published := f.publish(t, nil, lockedCheck{})
+	if size == cohortSize {
+		t.Logf("SCOPE_INDEX_SETUP engine=%s build_elapsed=%s lock_recheck_elapsed=%s publication_elapsed=%s", engine, published.rebuilt, published.lockedRecheck, published.publication)
+	}
 	wal.checkpoint(t)
 	if migrated {
 		// Measure a live ordinary Head after publication, including across
@@ -482,12 +486,23 @@ func (f *fixture) newService(t *testing.T, nodeAccess ...service.Option) *servic
 func idFor(cohort string, i int) string { return fmt.Sprintf("%s-item-%05d", cohort, i) }
 func edgeRef(src, dst string) model.Ref { return ref("edge/" + src + "/" + dst) }
 
-// WAL sizes are sampled at committed setup boundaries. A lease heartbeat may
-// append fresh frames immediately after a successful truncating checkpoint.
+// WAL sizes are sampled at committed setup boundaries, before and after
+// the checked truncate. Only the benchmark's SQLite fixture opens a side connection.
 type fixtureWAL struct {
+	lease                          driver.ActiveLease
+	renewMu                        sync.Mutex
 	path                           string
 	checkpoints                    int
 	maxBefore, maxAfter, lastAfter int64
+}
+
+// A standalone lease renewal needs BEGIN IMMEDIATE. During a driver
+// publication the same method can renew through the writer's heartbeat journal.
+// Serialize renewals with the raw connection only while it owns the writer lock.
+func (w *fixtureWAL) renew(ctx context.Context) error {
+	w.renewMu.Lock()
+	defer w.renewMu.Unlock()
+	return w.lease.Renew(ctx)
 }
 
 func (w *fixtureWAL) checkpoint(t *testing.T) {
@@ -514,7 +529,24 @@ func (w *fixtureWAL) checkpoint(t *testing.T) {
 	}
 	defer db.Close()
 	var busy, logFrames, checkpointed int
-	if err := db.QueryRowContext(t.Context(), "PRAGMA main.wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil || busy != 0 || logFrames != 0 || checkpointed != 0 {
+	// PASSIVE copies the bulk of the WAL without taking the SQLite writer
+	// lock. The ticker can keep renewing throughout even after the much
+	// larger protected index publication. A concurrent autocheckpoint may
+	// already own the checkpointer lock; TRUNCATE below verifies completion.
+	if err := db.QueryRowContext(t.Context(), "PRAGMA main.wal_checkpoint(PASSIVE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		t.Fatalf("SQLite fixture passive checkpoint: %v", err)
+	}
+	w.renewMu.Lock()
+	defer w.renewMu.Unlock()
+	// The setup writer has returned. Refresh the lease before taking the
+	// native writer lock and leave a renewal interval for the waiting ticker.
+	started := time.Now()
+	if err := w.lease.Renew(t.Context()); err != nil {
+		t.Fatalf("renew SQLite fixture lease before truncating WAL: %v", err)
+	}
+	checkCtx, cancel := context.WithDeadline(t.Context(), started.Add(driver.LeaseTTL-driver.LeaseRenewEvery))
+	defer cancel()
+	if err := db.QueryRowContext(checkCtx, "PRAGMA main.wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil || busy != 0 || logFrames != 0 || checkpointed != 0 {
 		t.Fatalf("SQLite fixture checkpoint: busy=%d log=%d checkpointed=%d wal_bytes=%d error=%v", busy, logFrames, checkpointed, before, err)
 	}
 	w.checkpoints++
@@ -526,15 +558,20 @@ func (w *fixtureWAL) checkpoint(t *testing.T) {
 	}
 }
 
-func (f *fixture) seed(t *testing.T, wal *fixtureWAL) int {
+func (f *fixture) seed(t *testing.T, wal *fixtureWAL) (int, time.Duration) {
 	t.Helper()
-	// SQLite dense query ranks are rebuilt on each publication. Scale the
-	// batch with the cohort so each has at most 32 such rebuilds. For 50k
-	// issues per cohort, each batch covers at most 1,563 issue/edge groups.
+	// PostgreSQL's batched publication covers the 100k corpus in 64 commits.
+	// SQLite writes and ranks the corpus under a single native writer, so
+	// keep its per-commit payload to 512 or 768 issue/edge records plus the
+	// initial scope rows. All membership edges stay in their issue's commit.
 	const partitions = 32
 	issuesPerBatch := max(16, (f.cohortSize+partitions-1)/partitions)
+	if wal.path != "" {
+		issuesPerBatch = min(issuesPerBatch, 256)
+	}
 	var batch []conformance.FixtureChange
 	var commits int
+	var maxCommit time.Duration
 	head, err := storeMeta(t, f.store).Head.Uint64()
 	if err != nil {
 		t.Fatal(err)
@@ -543,14 +580,17 @@ func (f *fixture) seed(t *testing.T, wal *fixtureWAL) int {
 		if len(batch) > 0 {
 			var c model.Changeset
 			var err error
+			start := time.Now()
 			if f.migrated {
 				c, err = f.seedMigratedBatch(t, batch, model.Natural64(head+1))
 			} else {
 				c, err = conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, batch)
 			}
+			elapsed := time.Since(start)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("seed commit %d (%d records, %s): %v", commits+1, len(batch), elapsed, err)
 			}
+			maxCommit = max(maxCommit, elapsed)
 			head, err = c.Revision.Uint64()
 			if err != nil {
 				t.Fatal(err)
@@ -640,7 +680,7 @@ func (f *fixture) seed(t *testing.T, wal *fixtureWAL) int {
 		}
 	}
 	flush()
-	return commits
+	return commits, maxCommit
 }
 
 // Populate post-cutover fixtures in bounded changesets. Each new ordinary

@@ -59,13 +59,28 @@ func (w *Writer) resolvePublication(ctx context.Context, principal string, by mo
 	return port.WriteOutcome{Commit: commit, Replayed: true}, false, nil
 }
 
+// A changed membership denies access to the retained receipt even when the
+// original write committed. Preserve that decision across replay disclosure.
+type scopeReplayError struct{ error }
+
+func (e scopeReplayError) Unwrap() error { return e.error }
+
 func replayOutcomeError(err error) error {
 	// Preserve current access refusals. Write guards cannot deny an already
 	// committed change when the caller is requesting its durable response.
+	var scope scopeReplayError
+	scopeChecked := errors.As(err, &scope)
+	if scopeChecked {
+		err = scope.error
+	}
 	var typed *model.Error
 	if errors.As(err, &typed) {
 		switch typed.Data.Code {
-		case "ontology_guard_failed", "write_conflict", "precondition_failed", "ontology_plan_stale", "stale_snapshot":
+		case "precondition_failed":
+			if scopeChecked {
+				return err
+			}
+		case "ontology_guard_failed", "write_conflict", "ontology_plan_stale", "stale_snapshot":
 		default:
 			return err
 		}

@@ -5,13 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
@@ -543,6 +543,13 @@ func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta,
 	if members > q.MaxCandidates || members > q.MaxWork || depth > q.MaxDepth {
 		return out, driver.ErrDescendantFilterLimit{Limit: min(q.MaxCandidates, q.MaxWork)}
 	}
+	ids := scopeReadyMembers(q.Resources, q.Allowed)
+	if ids != nil && len(ids) == 0 {
+		if q.Grouped {
+			out.Groups = map[string]int{}
+		}
+		return out, nil
+	}
 	live := d.table("scope_ready_live_order")
 	dynamic := "SELECT 1 FROM " + live + " WHERE " + prefix + " AND dynamic<>0 LIMIT 1"
 	var marker int
@@ -561,50 +568,13 @@ func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta,
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return out, err
 	}
-	where := prefix + " AND order_key IS NOT NULL"
-	if len(q.Types) == 0 {
-		where += " AND default_excluded=0"
-	} else {
-		where += " AND member_type IN (" + d.scopeReadyFilter(&b, q.Types) + ")"
+	statement, args := d.scopeReadyStatement(meta.Incarnation, e.Generation, q, ids)
+	rows, err := d.queryScopeReady(ctx, tx, q, statement, args...)
+	if err != nil {
+		return out, err
 	}
-	for _, refs := range [][]string{q.Resources, q.Allowed} {
-		if len(refs) == 0 {
-			continue
-		}
-		if d == Postgres {
-			// Probe the bounded grant set as a JSONB object while streaming the
-			// ordered index. Joining an expanded array drives a member lookup
-			// and sort for every finite grant.
-			ids := make(map[string]bool, len(refs))
-			for _, id := range refs {
-				ids[hex.EncodeToString([]byte(id))] = true
-			}
-			raw, err := json.Marshal(ids)
-			if err != nil {
-				return out, err
-			}
-			where += " AND CAST(" + b.add(string(raw)) + " AS jsonb) ? encode(member_id,'hex')"
-		} else {
-			// SQLite's unary plus keeps the BLOB comparison and disqualifies
-			// this term from index selection. Otherwise, after ANALYZE it can
-			// skip-scan by member ID and sort the result even on the page index.
-			where += " AND +member_id IN (" + d.scopeReadyFilter(&b, refs) + ")"
-		}
-	}
-	index := ""
-	if d == SQLite {
-		if q.Grouped {
-			index = " INDEXED BY scope_ready_live_group"
-		} else {
-			index = " INDEXED BY scope_ready_live_page"
-		}
-	}
+	defer rows.Close()
 	if q.Grouped {
-		rows, err := d.queryScopeReady(ctx, tx, q, "SELECT member_type,COUNT(*) FROM "+live+index+" WHERE "+where+" GROUP BY member_type", b.args...)
-		if err != nil {
-			return out, err
-		}
-		defer rows.Close()
 		out.Groups = map[string]int{}
 		for rows.Next() {
 			var typ string
@@ -616,14 +586,6 @@ func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta,
 		}
 		return out, rows.Err()
 	}
-	if q.After != nil {
-		where += " AND (order_key,member_id)>(" + b.add(q.After.OrderKey) + "," + b.add([]byte(q.After.MemberID)) + ")"
-	}
-	rows, err := d.queryScopeReady(ctx, tx, q, "SELECT order_key,member_id FROM "+live+index+" WHERE "+where+" ORDER BY order_key,member_id LIMIT "+b.add(q.Limit+1), b.args...)
-	if err != nil {
-		return out, err
-	}
-	defer rows.Close()
 	for rows.Next() {
 		var orderKey []byte
 		var id string
@@ -638,6 +600,112 @@ func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta,
 		out.Last = &driver.ScopeReadyPosition{OrderKey: append([]byte(nil), orderKey...), MemberID: id}
 	}
 	return out, rows.Err()
+}
+
+// Empty resource filters are unrestricted. An absent authority filter means
+// project-wide access, while an explicitly empty one grants no member.
+func scopeReadyMembers(resources, allowed []string) []string {
+	finite, other := allowed, resources
+	if len(resources) > 0 && (allowed == nil || len(resources) < len(allowed)) {
+		finite, other = resources, allowed
+	}
+	if finite == nil {
+		return nil
+	}
+	// Index the smaller restriction and keep malformed bytes out of SQLite's
+	// JSON input. Replacing them with U+FFFD could grant a different member.
+	matches := make(map[string]bool, len(finite))
+	for _, id := range finite {
+		if utf8.ValidString(id) && strings.IndexByte(id, 0) < 0 {
+			matches[id] = len(other) == 0
+		}
+	}
+	for _, id := range other {
+		if _, ok := matches[id]; ok {
+			matches[id] = true
+		}
+	}
+	ids := make([]string, 0, len(matches))
+	for _, id := range finite {
+		if matches[id] {
+			ids = append(ids, id)
+			delete(matches, id)
+		}
+	}
+	return ids
+}
+
+// Each small, finite visibility set bounds the number of point probes and the
+// size of the SQL sort or aggregate. Large sets keep the scope-ordered path.
+const maxScopeReadyPointProbes = 2048
+
+func (d Dialect) scopeReadyStatement(incarnation string, generation uint64, q driver.ScopeReadyQuery, ids []string) (string, []any) {
+	b := bindings{d: d}
+	live := d.table("scope_ready_live_order")
+	from := live
+	point := len(ids) > 0 && len(ids) <= maxScopeReadyPointProbes
+	var grantParam string
+	if len(ids) != 0 {
+		if d == Postgres {
+			// pgx's bytea[] encoder treats each []byte as one scalar ID.
+			members := make([][]byte, len(ids))
+			for i, id := range ids {
+				members[i] = []byte(id)
+			}
+			grantParam = b.add(members) + "::bytea[]"
+		} else {
+			raw, _ := json.Marshal(ids)
+			grantParam = b.add(string(raw))
+		}
+	}
+	identity := "incarnation=" + b.add(incarnation) + " AND generation=" + b.add(d.revision(generation)) + " AND scope_key=" + b.add(scopeReadyKey(q.Key))
+	var conditions []string
+	switch {
+	case point && d == Postgres:
+		// LIMIT 1 preserves the unique parameterized lookup even for generic
+		// plans. Test rank and eligibility outside it so neither the page nor
+		// group index can turn a point probe into a scope range scan.
+		from = "unnest(" + grantParam + ") AS grants(id) CROSS JOIN LATERAL (" +
+			"SELECT order_key,member_id,member_type,default_excluded FROM " + live +
+			" WHERE " + identity + " AND member_id=grants.id LIMIT 1) AS candidate"
+	case point:
+		// CROSS JOIN fixes the JSON input as the outer loop.
+		from = "json_each(" + grantParam + ") AS grants CROSS JOIN " + live + " INDEXED BY scope_ready_live_member"
+		conditions = append(conditions, identity, "member_id=CAST(grants.value AS BLOB)")
+	default:
+		if d == SQLite {
+			if q.Grouped {
+				from += " INDEXED BY scope_ready_live_group"
+			} else {
+				from += " INDEXED BY scope_ready_live_page"
+			}
+		}
+		if len(ids) != 0 {
+			// The grant binding precedes the scope bindings in both the
+			// SQLite parameter list and the statement.
+			if d == SQLite {
+				conditions = append(conditions, "+member_id IN (SELECT CAST(value AS BLOB) FROM json_each("+grantParam+"))")
+			} else {
+				conditions = append(conditions, "member_id=ANY("+grantParam+")")
+			}
+		}
+		conditions = append(conditions, identity)
+	}
+	conditions = append(conditions, "order_key IS NOT NULL")
+	if len(q.Types) == 0 {
+		conditions = append(conditions, "default_excluded=0")
+	} else {
+		conditions = append(conditions, "member_type IN ("+d.scopeReadyFilter(&b, q.Types)+")")
+	}
+	if !q.Grouped && q.After != nil {
+		conditions = append(conditions, "(order_key,member_id)>("+b.add(q.After.OrderKey)+","+b.add([]byte(q.After.MemberID))+")")
+	}
+	source := from + " WHERE " + strings.Join(conditions, " AND ")
+	if q.Grouped {
+		return "SELECT member_type,COUNT(*) FROM " + source + " GROUP BY member_type", b.args
+	}
+	statement := "SELECT order_key,member_id FROM " + source + " ORDER BY order_key,member_id LIMIT " + b.add(q.Limit+1)
+	return statement, b.args
 }
 
 func (d Dialect) scopeReadyFilter(b *bindings, values []string) string {
