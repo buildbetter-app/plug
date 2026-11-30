@@ -485,3 +485,62 @@ func TestSessionAdmissionConcurrentSetPreservesLifecycleAndAdmission(t *testing.
 		}
 	}
 }
+
+func TestTypedPresenceAdmitsPolicyAndBatchesResourceVisibility(t *testing.T) {
+	scope := model.ScopeSelector{Type: "group", ID: "immutable"}
+	agent := model.PrincipalRef{Kind: "agent", ID: "agent:presence", Sponsor: &alice}
+	var denied bool
+	var batches int
+	f := newFixture(t, func(c *collab.Config) {
+		c.AuthorizationInstalled = func() bool { return true }
+		c.Policy = controlledPolicy{
+			admit: func(ctx context.Context, _ model.PrincipalRef, id string) (bool, error) {
+				actual := model.ScopeFromContext(ctx)
+				if actual == nil || *actual != scope || id != scope.ID {
+					t.Fatalf("policy received scope=%+v and ID=%s", actual, id)
+				}
+				return !denied, nil
+			},
+			read: func(context.Context, model.PrincipalRef, service.Bead) (bool, error) { return true, nil },
+		}
+		c.CheckScope = func(_ context.Context, _ model.PrincipalRef, got model.ScopeSelector, refs []model.Ref) (map[string]bool, error) {
+			if got != scope {
+				t.Fatalf("wrong batch scope: %+v", got)
+			}
+			if len(refs) == 0 {
+				return nil, nil
+			}
+			batches++
+			visible := make(map[string]bool, len(refs))
+			for _, ref := range refs {
+				visible[ref.ID] = true
+			}
+			return visible, nil
+		}
+	})
+	ctx := model.WithScope(t.Context(), scope)
+	for _, principal := range []model.PrincipalRef{alice, agent} {
+		id := f.create(t, "project-a")
+		caller := collab.Caller{Principal: principal}
+		session, err := f.manager.Open(ctx, caller, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		focus := "bead/" + id
+		if _, err := f.manager.Set(ctx, caller, collab.SetRequest{SessionID: session.SessionID, Focus: &focus}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batches = 0
+	viewer := collab.Caller{Principal: agent}
+	rows, err := f.manager.List(ctx, viewer, "")
+	if err != nil || len(rows) != 2 || rows[0].Focus == "" || rows[1].Focus == "" || batches != 1 {
+		t.Fatalf("rows=%+v batches=%d err=%v", rows, batches, err)
+	}
+	denied = true
+	rows, err = f.manager.List(ctx, viewer, "")
+	domainCode(t, err, "forbidden")
+	if rows != nil || batches != 1 {
+		t.Fatalf("denied list: rows=%+v batches=%d", rows, batches)
+	}
+}

@@ -43,8 +43,9 @@ type Limits struct {
 
 type Config struct {
 	Service BeadReader
-	// CheckScope uses the current typed target and optional resource membership.
-	CheckScope func(context.Context, model.PrincipalRef, model.ScopeSelector, model.Ref) error
+	// CheckScope admits the current typed target and returns readable requested
+	// resources in its membership. A nil list checks the target alone.
+	CheckScope func(context.Context, model.PrincipalRef, model.ScopeSelector, []model.Ref) (map[string]bool, error)
 	Lease      ActiveLease
 	// Required: read current host installation state, never a caller assertion.
 	AuthorizationInstalled func() bool

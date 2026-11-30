@@ -162,8 +162,10 @@ func (m *Manager) prepare(ctx context.Context, caller Caller, project string) (c
 	m.mu.Lock()
 	err = m.checkLocked(ctx)
 	m.mu.Unlock()
-	if err == nil {
-		err = m.capability(caller.Principal)
+	// With typed scopes, session close and refresh may need to read the
+	// stored scope before checking its installed capability.
+	if err == nil && (scope != nil || m.config.CheckScope == nil) {
+		err = m.capability(ctx, caller.Principal)
 	}
 	if err != nil {
 		cleanup()
@@ -173,17 +175,28 @@ func (m *Manager) prepare(ctx context.Context, caller Caller, project string) (c
 }
 
 func (m *Manager) admit(ctx context.Context, by model.PrincipalRef, project string) error {
-	if err := m.capability(by); err != nil {
+	if err := m.admitPolicy(ctx, by, project); err != nil {
 		return err
 	}
 	if scope := model.ScopeFromContext(ctx); scope != nil {
-		return m.checkScope(ctx, by, *scope, model.Ref{})
+		_, err := m.checkScope(ctx, by, *scope, nil)
+		return err
 	}
-	if m.config.AuthorizationInstalled() {
-		if m.config.Policy == nil {
-			return failure("authz_unavailable", "current presence authorization is unavailable")
-		}
+	return nil
+}
+
+func (m *Manager) admitPolicy(ctx context.Context, by model.PrincipalRef, project string) error {
+	installed := m.config.AuthorizationInstalled()
+	if err := m.checkCapability(ctx, by, installed); err != nil {
+		return err
+	}
+	if installed && m.config.Policy != nil {
 		by, _ = clonePrincipal(by)
+		if scope := model.ScopeFromContext(ctx); scope != nil {
+			// The policy can read the complete selector from the context.
+			// Supply the immutable ID to its string-based admission port.
+			project = scope.ID
+		}
 		allowed, err := m.config.Policy.AdmitPresence(ctx, by, project)
 		if ctx.Err() != nil {
 			return failure("busy", "request was canceled")
@@ -225,7 +238,7 @@ func (m *Manager) open(ctx context.Context, caller Caller, project string, onBeh
 	if err := m.checkLocked(ctx); err != nil {
 		return Session{}, err
 	}
-	if err := m.capability(caller.Principal); err != nil {
+	if err := m.capability(ctx, caller.Principal); err != nil {
 		return Session{}, err
 	}
 	principal, sponsor := 0, 0
@@ -348,6 +361,10 @@ func (m *Manager) SessionContext(ctx context.Context, caller Caller, id string) 
 }
 
 func (m *Manager) Set(ctx context.Context, caller Caller, req SetRequest) (Presence, error) {
+	if req.Scope != nil {
+		ctx = model.WithScope(ctx, *req.Scope)
+		req.Scope = model.ScopeFromContext(ctx)
+	}
 	ctx, cancel, caller, err := m.prepare(ctx, caller, req.Project)
 	if err != nil {
 		return Presence{}, err
@@ -400,8 +417,26 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 	if req.Focus != nil {
 		focus = *req.Focus
 	}
+	working := before.working
+	if req.WorkingOn != nil {
+		working = slices.Clone(req.WorkingOn)
+	}
+	working = slices.Clone(working)
+	sort.Strings(working)
+	working = slices.Compact(working)
+	var visibleMembers map[string]bool
+	if scope != nil {
+		refs, err := presenceRefs(nil, focus, working)
+		if err != nil {
+			return Presence{}, err
+		}
+		visibleMembers, err = m.checkScope(ctx, caller.Principal, *scope, refs)
+		if err != nil {
+			return Presence{}, err
+		}
+	}
 	if focus != "" {
-		v, visible, err := m.read(ctx, caller.Principal, focus)
+		v, visible, err := m.read(ctx, caller.Principal, focus, visibleMembers)
 		if err != nil {
 			return Presence{}, err
 		}
@@ -412,15 +447,8 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 			project = v.Bead.Project
 		}
 	}
-	working := before.working
-	if req.WorkingOn != nil {
-		working = slices.Clone(req.WorkingOn)
-	}
-	working = slices.Clone(working)
-	sort.Strings(working)
-	working = slices.Compact(working)
 	for _, resource := range working {
-		v, visible, err := m.read(ctx, caller.Principal, resource)
+		v, visible, err := m.read(ctx, caller.Principal, resource, visibleMembers)
 		if err != nil {
 			return Presence{}, err
 		}
@@ -442,7 +470,7 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 	if err := m.checkLocked(ctx); err != nil {
 		return Presence{}, err
 	}
-	if err := m.capability(caller.Principal); err != nil {
+	if err := m.capability(ctx, caller.Principal); err != nil {
 		return Presence{}, err
 	}
 	current, err := m.ownedLocked(caller, req.SessionID)

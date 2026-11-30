@@ -13,6 +13,9 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
+// Call carries validated parameters. Meta.Scope and model.ScopeFromContext
+// hold the same effective typed selector, including a configured default.
+// Params mirrors the effective scope for handlers decoding the envelope.
 type Call struct {
 	Method      string
 	Params      json.RawMessage

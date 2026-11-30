@@ -128,7 +128,7 @@ func newTransportFixture(t *testing.T, authenticated bool, now func() time.Time,
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.rpc, err = rpc.NewForLease(ctx, registry, rpc.Config{Incarnation: meta.Incarnation, DefaultProject: "i3", DefaultScope: scope, AuthMode: mode, OntologyRevision: model.Natural64(1)})
+	f.rpc, err = rpc.New(registry, rpc.Config{Incarnation: meta.Incarnation, DefaultProject: "i3", DefaultScope: scope, AuthMode: mode, OntologyRevision: model.Natural64(1)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -20,20 +20,30 @@ import (
 )
 
 type Session struct {
-	Client        *client.Client
-	Authority     string
-	Out           io.Writer
-	Err           io.Writer
-	JSON          bool
-	HumanPresence map[string]any
-	LastID        string
-	LastRevision  string
-	typedSelector bool
+	Client             *client.Client
+	Authority          string
+	Out                io.Writer
+	Err                io.Writer
+	JSON               bool
+	HumanPresence      map[string]any
+	LastID             string
+	LastRevision       string
+	typedSelector      bool
+	probeScopeContract func(context.Context) (bool, error)
 }
 
 func (s *Session) Run(ctx context.Context, args []string) error {
 	if s.Client == nil || s.Out == nil || s.Err == nil {
 		return fmt.Errorf("session is not configured")
+	}
+	if s.probeScopeContract != nil && hasOntologyProjectFlag(args) {
+		typed, err := s.probeScopeContract(ctx)
+		if err != nil {
+			return err
+		}
+		if typed {
+			return removedCLIProject()
+		}
 	}
 	if len(args) > 0 {
 		switch args[0] {

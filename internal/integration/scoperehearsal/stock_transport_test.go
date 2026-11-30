@@ -224,7 +224,7 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer transport.Close()
-	core, err := client.New(transport, "Current", "cli-test")
+	core, err := client.NewScoped(transport, model.ScopeSelector{Type: "group", ID: "scope-now"}, "cli-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,11 +392,26 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 	path, proof, _ := migratedShadow(t, 1)
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 	var hideTask atomic.Bool
+	installed := func() bool { return true }
+	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: installed})
+	sponsor := model.PrincipalRef{Kind: "user", ID: "presence-sponsor"}
+	agent := model.PrincipalRef{Kind: "agent", ID: "presence-agent", Sponsor: &sponsor}
+	token, err := keys.Issue(agent, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
 	rt, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, DefaultScope: &scope, Project: "Current",
-		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
-		NodeReadAccess: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
-			if ref.ID == "task-1" && hideTask.Load() {
+		AuthMode: "authenticated", Auth: authn.Config{Provider: keys, AuthorizationInstalled: installed},
+		Ontology: &composition.OntologyConfig{
+			Source: service.StaticOntologySource(model.RefByID("ontology/test", "0")),
+			AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error {
+				return nil
+			},
+		},
+		NodeReadAccess: func(_ context.Context, by model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if by.Kind != agent.Kind || by.ID != agent.ID || by.Sponsor == nil || by.Sponsor.ID != sponsor.ID ||
+				ref.ID == "task-1" && hideTask.Load() {
 				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
 			}
 			return nil
@@ -408,7 +423,7 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 	defer rt.Close(context.Background())
 	host := httptest.NewServer(rt.HTTPHandler)
 	defer host.Close()
-	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL})
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL, Token: token.Token})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,8 +448,13 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 	if err := json.Unmarshal(call("server.hello", nil, implicit), &hello); err != nil || hello.DefaultScope != scope {
 		t.Fatalf("typed default: %+v, %v", hello, err)
 	}
-	var session struct{ SessionID string }
-	if err := json.Unmarshal(call("session.open", nil, implicit), &session); err != nil || session.SessionID == "" {
+	var session struct {
+		SessionID string
+		Principal model.PrincipalRef
+	}
+	if err := json.Unmarshal(call("session.open", nil, implicit), &session); err != nil ||
+		session.SessionID == "" || session.Principal.ID != agent.ID || session.Principal.Sponsor == nil ||
+		session.Principal.Sponsor.ID != sponsor.ID {
 		t.Fatalf("open scoped session: %+v, %v", session, err)
 	}
 	call("presence.set", map[string]any{"sessionId": session.SessionID, "focus": "bead/task-1"}, selected)

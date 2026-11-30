@@ -3,9 +3,12 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -266,98 +269,156 @@ func (s *Service) authorizeNodeReference(ctx context.Context, by model.Principal
 	return nil
 }
 
-// CheckScopeAccess validates an active scope node against the current serving
-// ledger and the caller point-read policy.
-func (s *Service) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) error {
-	return s.CheckPresenceScope(ctx, by, scope, model.Ref{})
-}
-
-// CheckPresenceScope proves current target access and, when a resource is
-// supplied, point access and membership in the certified relation closure.
-func (s *Service) CheckPresenceScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, resource model.Ref) error {
-	if err := scope.Validate(); err != nil {
-		return failure("invalid_params", err.Error())
-	}
+// ScopeWorkflowProject authorizes the target and returns its internal
+// workflow partition. The partition is never accepted from the public request.
+func (s *Service) ScopeWorkflowProject(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) (string, error) {
 	current, err := s.reader(ctx, by, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer current.Close()
+	return s.scopeWorkflowProjectAt(ctx, by, current, scope)
+}
+
+func (s *Service) scopeWorkflowProjectAt(ctx context.Context, by model.PrincipalRef, current driver.Reader, scope model.ScopeSelector) (string, error) {
+	// When the graph scope policy is composed, use the same pinned target
+	// resolver as the other typed APIs, including provider-owned scope nodes.
+	if policy, ok := any(s).(interface {
+		ResolveScopeOverlay(context.Context, model.PrincipalRef, driver.Reader, model.ScopeSelector) (string, error)
+	}); ok {
+		return policy.ResolveScopeOverlay(ctx, by, current, scope)
+	}
+	if err := scope.Validate(); err != nil {
+		return "", failure("invalid_params", err.Error())
+	}
 	epoch, err := s.identityVerifier.Epoch(ctx, current)
 	if err != nil {
-		return mapped(err)
+		return "", mapped(err)
 	}
 	if epoch == nil {
-		return failure(model.CodeUnsupported, "typed scopes require a published migration")
+		return "", failure(model.CodeUnsupported, "typed scopes require a published migration")
 	}
 	ref := model.RefByID(scope.ID, "0")
 	if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
-		return err
+		return "", err
 	}
 	rows, err := current.Get(ctx, []model.Ref{ref})
 	if err != nil {
-		return mapped(err)
+		return "", mapped(err)
 	}
 	absent := failure("not_found", "active scope was not found")
 	if len(rows) != 1 || !sameResolvedRef(rows[0].Ref, ref) || rows[0].Kind != "bead" {
-		return absent
+		return "", absent
 	}
 	node, err := scopeprojection.MigratedEndpoint(rows[0])
 	if err != nil {
-		return mapped(err)
+		return "", mapped(err)
+	}
+	if node.Archived {
+		return "", absent
 	}
 	snapshot, err := certifiedIdentityCatalog(ctx, current, epoch)
 	if err != nil {
-		return err
+		return "", err
 	}
-	// A target can retain a sealed source workflow independently of the
-	// overlays governing memberships. Resolve that workflow before testing
-	// its status against the declared scope activity predicate.
-	overlay, err := scopemigration.ScopeTargetWorkflow(ctx, current, *epoch, scope.ID)
+	// At the Slice 4 boundary resolve the two bindings from the pinned
+	// graph. The member binding decides activity. The target binding routes
+	// invocations for that scope to their workflow partition.
+	members, targets, err := scopemigration.ReadOverlayBindings(ctx, s.store, current, snapshot)
 	if err != nil {
-		return mapped(err)
+		return "", mapped(err)
 	}
-	if node.Archived || !snapshot.Effective(overlay).ActiveScope(scope.Type, node.Type, node.Status) {
-		return absent
+	if !snapshot.Effective(members[scope.ID]).ActiveScope(scope.Type, node.Type, node.Status) {
+		return "", absent
 	}
-	if resource.ID == "" || resource.ID == scope.ID {
-		return nil
+	return targets[scope.ID], nil
+}
+
+// CheckPresenceScope authorizes the target and returns the readable subset
+// of the requested branch-zero resources. Each closure partition is read
+// once on the same snapshot, regardless of the number of resources.
+func (s *Service) CheckPresenceScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, refs []model.Ref) (map[string]bool, error) {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return nil, err
 	}
-	if err := s.authorizeNodeReference(ctx, by, current, resource); err != nil {
-		return err
+	defer current.Close()
+	if _, err := s.scopeWorkflowProjectAt(ctx, by, current, scope); err != nil {
+		return nil, err
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	epoch, err := s.identityVerifier.Epoch(ctx, current)
+	if err != nil {
+		return nil, mapped(err)
+	}
+	if epoch == nil {
+		return nil, failure(model.CodeUnsupported, "typed scopes require a published migration")
+	}
+	snapshot, err := certifiedIdentityCatalog(ctx, current, epoch)
+	if err != nil {
+		return nil, err
 	}
 	sourceRows, err := current.Get(ctx, []model.Ref{model.RefByID(epoch.Pins.SourceOntologyID, "0")})
 	if err != nil {
-		return mapped(err)
+		return nil, mapped(err)
 	}
 	if len(sourceRows) != 1 {
-		return failure("authz_unavailable", "current ontology source is unavailable")
+		return nil, failure("authz_unavailable", "current ontology source is unavailable")
 	}
 	source := sourceRows[0]
 	cert, err := scopecoverage.Read(ctx, current, source, snapshot)
 	if err != nil {
-		return failure("authz_unavailable", "current scope membership is unavailable")
+		return nil, failure("authz_unavailable", "current scope membership is unavailable")
 	}
+	requested := make(map[string]model.Ref, len(refs))
+	for _, ref := range refs {
+		if !ref.IsID() || !ref.Branch.IsZero() || ref.ID == "" {
+			return nil, failure("invalid_params", "presence membership requires an immutable branch-zero resource")
+		}
+		requested[ref.ID] = ref
+	}
+	allowed := make(map[string]bool, len(requested))
+	if _, included := requested[scope.ID]; included {
+		allowed[scope.ID] = true
+	}
+	remaining := scopeclosure.DefaultLimits().MaxRows
 	for partition := range cert.ClosureDigests {
 		image, err := scopecoverage.ReadClosure(ctx, current, source, snapshot, partition)
 		if err != nil {
-			return failure("authz_unavailable", "current scope membership is unavailable")
+			return nil, failure("authz_unavailable", "current scope membership is unavailable")
+		}
+		remaining -= len(image.Rows)
+		if remaining < 0 {
+			return nil, failure("scope_too_large", "presence membership exceeds the closure row bound")
 		}
 		effective := snapshot.Effective(partition)
 		for _, member := range image.Rows {
-			if member.Ancestor != scope.ID || member.Member != resource.ID {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if member.Ancestor != scope.ID || requested[member.Member].ID == "" {
 				continue
 			}
 			relation, ok := effective.ScopeRelation(member.Relation)
-			if !ok || relation.Archived || relation.EdgeKind != member.Kind {
-				continue
-			}
-			for _, typ := range relation.TargetScopeTypes {
-				if typ == scope.Type {
-					return nil
-				}
+			if ok && !relation.Archived && relation.EdgeKind == member.Kind && slices.Contains(relation.TargetScopeTypes, scope.Type) {
+				allowed[member.Member] = true
 			}
 		}
 	}
-	return failure("not_found", "presence resource was not found in the scope")
+	for id := range allowed {
+		if id == scope.ID {
+			continue
+		}
+		if err := s.authorizeNodeReference(ctx, by, current, requested[id]); err != nil {
+			var refused *model.Error
+			if errors.As(err, &refused) && refused.Data.Code == "not_found" {
+				delete(allowed, id)
+				continue
+			}
+			return nil, err
+		}
+	}
+	return allowed, nil
 }

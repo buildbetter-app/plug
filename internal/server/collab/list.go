@@ -20,7 +20,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		return nil, err
 	}
 	defer cancel()
-	if err := m.admit(ctx, caller.Principal, project); err != nil {
+	if err := m.admitPolicy(ctx, caller.Principal, project); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
@@ -41,6 +41,20 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		}
 		return entries[i].session.SessionID < entries[j].session.SessionID
 	})
+	var visibleMembers map[string]bool
+	if scope != nil {
+		var refs []model.Ref
+		for _, e := range entries {
+			refs, err = presenceRefs(refs, e.focus, e.working)
+			if err != nil {
+				return nil, err
+			}
+		}
+		visibleMembers, err = m.checkScope(ctx, caller.Principal, *scope, refs)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Reads are current on EVERY list, including focus set before a revocation,
 	// moved/deleted resources, expired/reclaimed claims, and grouped members.
 	type resourceRead struct {
@@ -52,7 +66,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		if result, found := cache[resource]; found {
 			return result, nil
 		}
-		v, visible, err := m.read(ctx, caller.Principal, resource)
+		v, visible, err := m.read(ctx, caller.Principal, resource, visibleMembers)
 		// Retain only collaboration facts after policy has examined the real
 		// bead. Large text/attachment bodies do not accumulate in this cache.
 		v.Bead = service.Bead{ID: v.Bead.ID, Project: v.Bead.Project}
@@ -94,7 +108,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 	if err := m.checkLocked(ctx); err != nil {
 		return nil, err
 	}
-	if err := m.capability(caller.Principal); err != nil {
+	if err := m.capability(ctx, caller.Principal); err != nil {
 		return nil, err
 	}
 	out := []Presence{}
@@ -134,6 +148,27 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		}
 	}
 	return out, nil
+}
+
+func presenceRefs(refs []model.Ref, focus string, working []string) ([]model.Ref, error) {
+	add := func(resource string) error {
+		id, err := resourceID(resource)
+		if err == nil {
+			refs = append(refs, model.RefByID(id, "0"))
+		}
+		return err
+	}
+	if focus != "" {
+		if err := add(focus); err != nil {
+			return nil, err
+		}
+	}
+	for _, resource := range working {
+		if err := add(resource); err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
 }
 
 // Snapshot is the watch manager's narrow transport port. It reuses List, so

@@ -225,3 +225,12 @@ func TestMarkedInputPreservesOpaqueJSONBytes(t *testing.T) {
 		t.Fatalf("got %s, want %s, error %v", got, want, err)
 	}
 }
+
+func TestWithDefaultScopePreservesOpaqueValues(t *testing.T) {
+	raw := []byte(`{ "document": { "n":1.0e+6, "escaped":"\u0061" }, "_meta": { "agent":"cli" } }`)
+	got, err := WithDefaultScope(raw, model.ScopeSelector{Type: "group", ID: "scope-now"})
+	want := `{ "document": { "n":1.0e+6, "escaped":"\u0061" }, "_meta": { "agent":"cli","scope":{"type":"group","id":"scope-now"}} }`
+	if err != nil || string(got) != want {
+		t.Fatalf("defaulted params = %s (%v)", got, err)
+	}
+}

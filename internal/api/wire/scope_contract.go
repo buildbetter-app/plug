@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 const (
@@ -147,4 +149,48 @@ func (c *Catalog) AppendScopeCutover(document []byte) ([]byte, error) {
 	out = append(out, ',', '\n')
 	out = append(out, staged[2:]...)
 	return append(out, '\n'), nil
+}
+
+// WithDefaultScope inserts the admitted selector into already validated
+// parameters without reserializing caller-owned values.
+func WithDefaultScope(params json.RawMessage, scope model.ScopeSelector) (json.RawMessage, error) {
+	rawScope, err := json.Marshal(scope)
+	if err != nil {
+		return nil, err
+	}
+	member := append([]byte(`"scope":`), rawScope...)
+	decoder := json.NewDecoder(bytes.NewReader(params))
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return nil, err
+		}
+		if key == "_meta" {
+			end := int(decoder.InputOffset())
+			start := end - len(raw)
+			out := append([]byte(nil), params[:start]...)
+			out = appendObjectMember(out, raw, member)
+			return append(out, params[end:]...), nil
+		}
+	}
+	meta := append([]byte(`"_meta":{`), member...)
+	meta = append(meta, '}')
+	return appendObjectMember(nil, bytes.TrimSpace(params), meta), nil
+}
+
+func appendObjectMember(out, object, member []byte) []byte {
+	prefix := bytes.TrimSpace(object[:len(object)-1])
+	out = append(out, prefix...)
+	if len(prefix) > 1 {
+		out = append(out, ',')
+	}
+	out = append(out, member...)
+	return append(out, '}')
 }

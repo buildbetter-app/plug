@@ -143,6 +143,14 @@ func TestRemoteScopeSelectorCutover(t *testing.T) {
 	for _, args := range [][]string{
 		{"--project", "old", "--scope", "group/id", "create", "--title", "never committed"},
 		{"--project", "old", "create", "--title", "never committed"},
+		{"--project", "old", "--scope", "group/id", "create"},
+		{"--project", "old", "--scope", "group/id", "create", "--unknown-option"},
+		{"--project", "old", "--scope", "group/id"},
+		{"--project", "old", "create"},
+		{"ontology", "schema", "--project", "old"},
+		{"ontology", "plan", "--unknown-option", "--project=old"},
+		{"ontology", "diff", "--project"},
+		{"--scope", "group/id", "ontology", "apply", "--project=old"},
 	} {
 		if code := run(args...); code != 1 || out.Len() != 0 || !strings.Contains(diagnostic.String(), "scope_selector_removed") || !strings.Contains(diagnostic.String(), "--scope <type>/<id>") {
 			t.Fatalf("legacy selector: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)

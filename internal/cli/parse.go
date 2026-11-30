@@ -120,9 +120,6 @@ func parseOptions(args []string, deferProjectCheck bool) (Options, []string, err
 		}
 		return o, nil, err
 	}
-	if len(fs.Args()) == 0 {
-		return o, nil, ErrHelp
-	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "server":
@@ -133,6 +130,9 @@ func parseOptions(args []string, deferProjectCheck bool) (Options, []string, err
 			o.scopeSet = true
 		}
 	})
+	if len(fs.Args()) == 0 && (!deferProjectCheck || !o.projectSet) {
+		return o, nil, ErrHelp
+	}
 	if o.serverSet && strings.TrimSpace(o.Server) == "" {
 		return o, nil, fmt.Errorf("--server must not be empty")
 	}
@@ -489,6 +489,30 @@ func parseCommand(args []string, allowScopeDefault bool) (Command, error) {
 		}
 	}
 	return c, nil
+}
+
+// hasOntologyProjectFlag recognizes the removed option even when validation
+// would stop at another flag or a missing positional argument.
+func hasOntologyProjectFlag(args []string) bool {
+	if len(args) == 0 || args[0] != "ontology" {
+		return false
+	}
+	for i := 1; i < len(args) && args[i] != "--"; i++ {
+		token := args[i]
+		if !strings.HasPrefix(token, "-") {
+			continue
+		}
+		name, _, inline := strings.Cut(strings.TrimLeft(token, "-"), "=")
+		switch name {
+		case "project":
+			return true
+		case "type", "status", "document", "expect", "after", "from", "to", "proof", "session-id", "limit", "idempotency-key":
+			if !inline {
+				i++
+			}
+		}
+	}
+	return false
 }
 
 func parseOntologyCommand(args []string, allowScopeDefault bool) (Command, error) {

@@ -148,6 +148,8 @@ type Config struct {
 	// RestorePresence is the trusted D32 verifier for existing admin.restore.*
 	// and the host-private converter import. Nil deliberately fails closed.
 	RestorePresence restore.PresenceVerifier
+	// PresencePolicy adds collaboration-specific admission and resource checks.
+	PresencePolicy collab.ReadPolicy
 	// RestoreImportPlanner is converter-owned inspection of the exact archive;
 	// composition never derives or accepts a caller-supplied derived digest.
 	RestoreImportPlanner RestoreImportPlanner
@@ -855,9 +857,20 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 
 	// Collaboration and watches share the same lease and lifetime as the core.
-	r.Sessions, err = collab.New(r.ctx, collab.Config{
-		Service: r.Service, Lease: r.Lease, CheckScope: r.Service.CheckPresenceScope, AuthorizationInstalled: func() bool { return false },
-	})
+	typedPresence, err := r.Service.NodeReferencesEnabled(r.ctx)
+	if err != nil {
+		return fmt.Errorf("composition: select presence policy: %w", err)
+	}
+	presence := collab.Config{
+		Service: r.Service, Lease: r.Lease, Policy: config.PresencePolicy,
+		AuthorizationInstalled: func() bool {
+			return config.PresencePolicy != nil || typedPresence && (eventAuthorization.required() || config.EventAuthorization != nil)
+		},
+	}
+	if typedPresence {
+		presence.CheckScope = r.Service.CheckPresenceScope
+	}
+	r.Sessions, err = collab.New(r.ctx, presence)
 	if err != nil {
 		return fmt.Errorf("composition: create collaboration manager: %w", err)
 	}
@@ -983,8 +996,13 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	if limit := config.HTTP.MaxConcurrentRequests; limit > 0 {
 		writeCapacity = min(writeCapacity, max(1, limit-1))
 	}
+	scopeProject := r.Service.ScopeWorkflowProject
 	r.RPC, err = rpc.NewForLease(r.ctx, registry, rpc.Config{
-		Incarnation: meta.Incarnation, DefaultProject: config.Project, DefaultScope: config.DefaultScope, ScopeVisible: r.Service.CheckScopeAccess,
+		Incarnation: meta.Incarnation, DefaultProject: config.Project, DefaultScope: config.DefaultScope,
+		ScopeVisible: func(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) error {
+			_, err := scopeProject(ctx, by, scope)
+			return err
+		},
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {

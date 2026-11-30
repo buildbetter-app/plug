@@ -11,6 +11,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 type nodeProbe struct {
@@ -110,18 +111,28 @@ func TestLeaseCatalogSkipsSlowEpochReadAndRebindsMarkedAddresses(t *testing.T) {
 	}
 }
 
-func TestInvalidDiscoveryPrecedesDynamicEpochFailure(t *testing.T) {
+func TestDynamicEpochPrecedesMethodValidation(t *testing.T) {
+	ctx := t.Context()
+	reads := 0
 	p := &leaseProbe{readEpoch: func(context.Context) (bool, error) {
-		t.Fatal("invalid discovery consulted the epoch")
-		return false, context.DeadlineExceeded
+		reads++
+		return false, &model.Error{Data: model.ErrorData{Code: "busy"}}
 	}}
 	r := registry(t)
 	if err := rpc.BindService(r, p); err != nil {
 		t.Fatal(err)
 	}
 	s := server(t, r, rpc.Config{})
-	requireCode(t, call(t, s, context.Background(), "rpc.describe", `{"method":123}`), "invalid_params")
-	requireCode(t, call(t, s, context.Background(), "method.absent", `{}`), "method_not_found")
+	requireCode(t, call(t, s, ctx, "rpc.describe", `{"method":123}`), "busy")
+	p.readEpoch = func(context.Context) (bool, error) {
+		reads++
+		return true, nil
+	}
+	requireCode(t, call(t, s, ctx, "rpc.describe", `{"method":123}`), "invalid_params")
+	requireCode(t, call(t, s, ctx, "method.absent", `{}`), "method_not_found")
+	if reads != 2 {
+		t.Fatalf("epoch observed %d times", reads)
+	}
 }
 
 func TestNodeReferenceDispatchTracksDurableEpochAndAuthentication(t *testing.T) {
@@ -247,8 +258,13 @@ func TestScopeContractIsSelectedAtLeaseBind(t *testing.T) {
 	calls := 0
 	if err := r.Register("presence.list", func(ctx context.Context, call rpc.Call) (any, error) {
 		calls++
-		if got := model.ScopeFromContext(ctx); got == nil || call.Meta.Scope == nil || *got != *call.Meta.Scope {
-			t.Fatalf("scope was lost before dispatch: %+v", call.Meta)
+		var parsed struct {
+			Meta struct{ Scope *model.ScopeSelector } `json:"_meta"`
+		}
+		err := json.Unmarshal(call.Params, &parsed)
+		if got := model.ScopeFromContext(ctx); err != nil || got == nil || call.Meta.Scope == nil ||
+			parsed.Meta.Scope == nil || *got != *call.Meta.Scope || *got != *parsed.Meta.Scope {
+			t.Fatalf("scope was lost before dispatch: params=%s scope=%+v err=%v", call.Params, call.Meta.Scope, err)
 		}
 		return map[string]any{"scope": call.Meta.Scope, "presence": []any{}}, nil
 	}); err != nil {
@@ -290,8 +306,10 @@ func TestScopeContractIsSelectedAtLeaseBind(t *testing.T) {
 	if got := result(t, call(t, marked, ctx, "presence.list", explicit)); got["scope"].(map[string]any)["id"] != "elsewhere" {
 		t.Fatal(got)
 	}
-	if got := result(t, call(t, marked, ctx, "presence.list", `{}`)); got["scope"].(map[string]any)["id"] != scope.ID {
-		t.Fatal(got)
+	for _, params := range []string{`{}`, `{"_meta":{ "agent":"probe" }}`} {
+		if got := result(t, call(t, marked, ctx, "presence.list", params)); got["scope"].(map[string]any)["id"] != scope.ID {
+			t.Fatal(got)
+		}
 	}
 	if got := result(t, call(t, marked, ctx, "server.hello", explicit)); got["defaultScope"].(map[string]any)["id"] != scope.ID || got["defaultProject"] != nil {
 		t.Fatal(got)
@@ -305,5 +323,50 @@ func TestScopeContractIsSelectedAtLeaseBind(t *testing.T) {
 	visible = false
 	if got := result(t, call(t, marked, ctx, "node.capabilities", `{}`)); got["typedScopeSelectors"] != true || got["defaultScope"] != nil {
 		t.Fatal(got)
+	}
+}
+
+type workflowScopeProbe struct {
+	nodeProbe
+	denied  bool
+	invokes int
+	request workflowplugin.InvokeRequest
+	write   model.WriteMeta
+}
+
+func (p *workflowScopeProbe) ScopeWorkflowProject(_ context.Context, _ model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	if p.denied || scope.Type != "group" || scope.ID != "scope-now" {
+		return "", &model.Error{Data: model.ErrorData{Code: "not_found"}}
+	}
+	return "Current", nil
+}
+
+func (p *workflowScopeProbe) WorkflowInvoke(_ context.Context, _ model.PrincipalRef, req workflowplugin.InvokeRequest, meta model.WriteMeta) (workflowplugin.InvokeResult, error) {
+	p.invokes++
+	p.request, p.write = req, meta
+	if err := workflowplugin.ValidateInvokeRequest(req); err != nil {
+		return workflowplugin.InvokeResult{}, err
+	}
+	return workflowplugin.InvokeResult{Plane: "permanent", Items: []workflowplugin.ItemView{}}, nil
+}
+
+func TestMarkedWorkflowInvokeResolvesProviderPartition(t *testing.T) {
+	probe := &workflowScopeProbe{nodeProbe: nodeProbe{enabled: true}, denied: true}
+	r := registry(t)
+	if err := rpc.BindService(r, probe); err != nil {
+		t.Fatal(err)
+	}
+	s := server(t, r, rpc.Config{})
+	ctx := t.Context()
+	const request = `{"template":"plan","mode":"permanent","checklist":[{"label":"one","title":"Scoped task"}],"_meta":{"idempotencyKey":"550e8400-e29b-41d4-a716-446655440000","scope":{"type":"group","id":"scope-now"}}}`
+	requireCode(t, call(t, s, ctx, "x.workflow.invoke", request), "not_found")
+	if probe.invokes != 0 {
+		t.Fatal("workflow ran before scope authorization")
+	}
+	probe.denied = false
+	result(t, call(t, s, ctx, "x.workflow.invoke", request))
+	if probe.invokes != 1 || probe.request.Project != "Current" || probe.write.Project != "Current" ||
+		probe.write.Scope == nil || *probe.write.Scope != (model.ScopeSelector{Type: "group", ID: "scope-now"}) {
+		t.Fatalf("request=%+v meta=%+v invokes=%d", probe.request, probe.write, probe.invokes)
 	}
 }

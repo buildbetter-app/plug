@@ -34,21 +34,21 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 		fmt.Fprintln(errOut, err)
 		return 2
 	}
-	if command[0] == "session" {
-		if len(command) != 1 {
-			fmt.Fprintln(errOut, "session takes no arguments")
-			return 2
+	probe := hasOntologyProjectFlag(command) || o.projectSet && (o.scopeSet || len(command) == 0 ||
+		command[0] == "hello" || command[0] == "session" || strings.TrimSpace(o.Project) == "")
+	if !probe {
+		err = validateCommand(command, o.scopeSet)
+		if err != nil && !o.projectSet {
+			return commandDiagnostic(out, errOut, err)
 		}
-	} else if _, err := parseCommand(command, o.scopeSet); err != nil {
-		fmt.Fprintln(errOut, err)
-		return 2
+		probe = err != nil
 	}
 	server, source := o.Server, "--server"
 	if !o.serverSet {
 		server, source = os.Getenv("PLUG_SERVER"), "PLUG_SERVER"
 	}
 	if server != "" {
-		return runRemote(ctx, server, source, o, command, in, out, errOut)
+		return runRemote(ctx, server, source, o, command, probe, in, out, errOut)
 	}
 	file, err := resolveFileConfig()
 	if err != nil {
@@ -60,7 +60,12 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 			fmt.Fprintln(errOut, "--memory conflicts with server selected by .plug/config.yaml")
 			return 2
 		}
-		return runRemote(ctx, file.server, ".plug/config.yaml", o, command, in, out, errOut)
+		return runRemote(ctx, file.server, ".plug/config.yaml", o, command, probe, in, out, errOut)
+	}
+	if probe {
+		if err := validateCommand(command, o.scopeSet); err != nil {
+			return commandDiagnostic(out, errOut, err)
+		}
 	}
 	if o.scopeSet {
 		fmt.Fprintln(errOut, "invalid_params: --scope requires a migrated server")
@@ -96,24 +101,49 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 	return 0
 }
 
-func runRemote(ctx context.Context, server, source string, o Options, command []string, in io.Reader, out, errOut io.Writer) int {
+func runRemote(ctx context.Context, server, source string, o Options, command []string, probe bool, in io.Reader, out, errOut io.Writer) int {
 	transport, err := client.NewHTTP(client.HTTPConfig{Server: server, Token: os.Getenv("PLUG_TOKEN")})
 	if err != nil {
 		fmt.Fprintf(errOut, "%s: %v\n", source, err)
 		return 2
 	}
 	defer transport.Close()
-	remote, err := remoteClient(ctx, transport, o, command)
+	probeContract := func(ctx context.Context) (bool, error) {
+		return remoteHasTypedScopes(ctx, transport, o.Agent)
+	}
+	if probe {
+		typed, err := probeContract(ctx)
+		if err != nil {
+			fmt.Fprintf(errOut, "%s: %v\n", source, err)
+			return 1
+		}
+		if typed {
+			fmt.Fprintf(errOut, "%s: %v\n", source, removedCLIProject())
+			return 1
+		}
+		if o.scopeSet {
+			fmt.Fprintf(errOut, "%s: invalid_params: --scope requires a migrated server\n", source)
+			return 1
+		}
+		if err := validateCommand(command, o.scopeSet); err != nil {
+			return commandDiagnostic(out, errOut, err)
+		}
+	}
+	if strings.TrimSpace(o.Project) == "" {
+		fmt.Fprintln(errOut, "--project must not be empty")
+		return 2
+	}
+	remote, err := remoteClient(transport, o)
 	if err == nil {
-		err = runSession(ctx, &Session{Client: remote, Authority: transport.NodeAuthority(), Out: out, Err: errOut, JSON: o.JSON, typedSelector: o.scopeSet}, command, in)
+		session := &Session{Client: remote, Authority: transport.NodeAuthority(), Out: out, Err: errOut, JSON: o.JSON, typedSelector: o.scopeSet}
+		if command[0] == "session" {
+			session.probeScopeContract = probeContract
+		}
+		err = runSession(ctx, session, command, in)
 	}
 	var removed *wire.Error
 	if o.projectSet && errors.As(err, &removed) && removed.Data.Code == "scope_selector_removed" {
 		err = removedCLIProject()
-	}
-	if errors.Is(err, errEmptyProject) {
-		fmt.Fprintln(errOut, err)
-		return 2
 	}
 	if err != nil {
 		fmt.Fprintf(errOut, "%s: %v\n", source, err)
@@ -122,29 +152,30 @@ func runRemote(ctx context.Context, server, source string, o Options, command []
 	return 0
 }
 
-var errEmptyProject = errors.New("--project must not be empty")
-
-func remoteClient(ctx context.Context, transport client.Transport, o Options, command []string) (*client.Client, error) {
-	parsed, _ := parseCommand(command, o.scopeSet)
-	_, methodProject := parsed.Params["project"]
-	// A mixed invocation cannot send an application call to a legacy server.
-	// Probe a read-only method before deciding which refusal applies.
-	probeProject := o.projectSet && (o.scopeSet || parsed.Method == "server.hello" || strings.TrimSpace(o.Project) == "")
-	if probeProject || o.scopeSet && methodProject {
-		typed, err := remoteHasTypedScopes(ctx, transport, o.Agent)
-		if err != nil {
-			return nil, err
-		}
-		if typed {
-			return nil, removedCLIProject()
-		}
-		if o.scopeSet {
-			return nil, fmt.Errorf("invalid_params: --scope requires a migrated server")
-		}
-		if strings.TrimSpace(o.Project) == "" {
-			return nil, errEmptyProject
-		}
+func validateCommand(command []string, allowScope bool) error {
+	if len(command) == 0 {
+		return ErrHelp
 	}
+	if command[0] == "session" {
+		if len(command) != 1 {
+			return fmt.Errorf("session takes no arguments")
+		}
+		return nil
+	}
+	_, err := parseCommand(command, allowScope)
+	return err
+}
+
+func commandDiagnostic(out, errOut io.Writer, err error) int {
+	if errors.Is(err, ErrHelp) {
+		fmt.Fprint(out, Usage)
+		return 0
+	}
+	fmt.Fprintln(errOut, err)
+	return 2
+}
+
+func remoteClient(transport client.Transport, o Options) (*client.Client, error) {
 	if o.scopeSet {
 		typ, id, _ := strings.Cut(o.Scope, "/")
 		return client.NewScoped(transport, model.ScopeSelector{Type: typ, ID: id}, o.Agent)

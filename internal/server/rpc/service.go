@@ -43,6 +43,11 @@ type WorkflowService interface {
 	WorkflowInvoke(context.Context, model.PrincipalRef, workflowplugin.InvokeRequest, model.WriteMeta) (workflowplugin.InvokeResult, error)
 }
 
+// WorkflowScopeResolver authorizes the typed target and resolves the provider partition.
+type WorkflowScopeResolver interface {
+	ScopeWorkflowProject(context.Context, model.PrincipalRef, model.ScopeSelector) (string, error)
+}
+
 type WorkflowLifecycleService interface {
 	WorkflowPromote(context.Context, model.PrincipalRef, workflowplugin.PromoteRequest, model.WriteMeta) (workflowplugin.PromoteResult, error)
 	WorkflowDemote(context.Context, model.PrincipalRef, workflowplugin.DemoteRequest, model.WriteMeta) (workflowplugin.DemoteResult, error)
@@ -273,7 +278,23 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		if !ok {
 			return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 		}
-		v, err := workflow.WorkflowInvoke(ctx, c.Principal, workflowplugin.InvokeRequest{Template: p.Template, Project: p.Project, Mode: p.Mode, Checklist: p.Checklist}, meta)
+		project := p.Project
+		if meta.Scope != nil {
+			resolver, ok := svc.(WorkflowScopeResolver)
+			if !ok {
+				return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "typed workflow scope resolution is unavailable"}}
+			}
+			var err error
+			project, err = resolver.ScopeWorkflowProject(ctx, c.Principal, *meta.Scope)
+			if err != nil {
+				return nil, err
+			}
+			if project == "" {
+				project = meta.Scope.ID
+			}
+			meta.Project = project
+		}
+		v, err := workflow.WorkflowInvoke(ctx, c.Principal, workflowplugin.InvokeRequest{Template: p.Template, Project: project, Mode: p.Mode, Checklist: p.Checklist}, meta)
 		return v, err
 	case "x.workflow.run.promote":
 		lifecycle, ok := svc.(WorkflowLifecycleService)

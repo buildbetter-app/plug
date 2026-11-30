@@ -264,7 +264,6 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	}
 	_ = json.Unmarshal(params, &envelope)
 	meta := envelope.Meta
-	var validated *wire.Catalog
 	dynamic := s.marked != nil
 	removed := ""
 	if s.nodeAddresses || dynamic {
@@ -272,21 +271,10 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		removed = wire.RemovedScopeSelector(method, args)
 	}
 	if dynamic {
-		legacy, base := s.registry.bindings[method]
-		modern, node := s.marked.registry.bindings[method]
+		_, base := s.registry.bindings[method]
+		_, node := s.marked.registry.bindings[method]
 		if !base && !node {
 			return respond("method_not_found", "method has no bound handler", nil)
-		}
-		if base && node && (idPresent || legacy.desc.Idempotency != "required") {
-			// Both contracts refuse this request without a storage dependency.
-			// Preserve the deployed diagnostic even if the epoch source fails.
-			validated = s.registry.catalog
-			if invalid := validated.ValidateParams(legacy.desc, params); invalid != nil {
-				validated = s.marked.registry.catalog
-				if removed == "" && validated.ValidateParams(modern.desc, params) != nil {
-					return respond("invalid_params", invalid.Error(), nil)
-				}
-			}
 		}
 		// Embedded registries may select their catalog per request. Bound even
 		// this selection by the request deadline before consulting storage.
@@ -320,10 +308,8 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if s.nodeAddresses && removed != "" {
 		return respond("scope_selector_removed", "use _meta.scope with type and id", map[string]any{"input": removed, "replacement": "_meta.scope"})
 	}
-	if validated != s.registry.catalog {
-		if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
-			return respond("invalid_params", err.Error(), nil)
-		}
+	if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
+		return respond("invalid_params", err.Error(), nil)
 	}
 	if bound.desc.Idempotency == "required" {
 		if err = wire.ValidateIdempotencyKey(meta.IdempotencyKey); err != nil {
@@ -331,8 +317,12 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 	}
 	if s.nodeAddresses {
-		if meta.Scope == nil && !wire.RequiresExplicitScope(method) {
+		if meta.Scope == nil && !wire.RequiresExplicitScope(method) && s.config.DefaultScope != nil {
 			meta.Scope = s.config.DefaultScope
+			params, err = wire.WithDefaultScope(params, *meta.Scope)
+			if err != nil {
+				return respond("internal_error", "", nil)
+			}
 		}
 		if meta.Scope != nil {
 			if err := meta.Scope.Validate(); err != nil {
