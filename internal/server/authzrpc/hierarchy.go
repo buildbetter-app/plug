@@ -31,7 +31,6 @@ func hierarchyMethod(method string) bool {
 // adapter remains unchanged. Ontology, child guards, cycles, alias allocation,
 // closure bounds and atomic publication remain the hierarchy Writer's work.
 func (c *Checker) AuthorizeHierarchy(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, reader port.SnapshotReader) error {
-	ctx = withMarkerProbe(ctx)
 	if reader == nil {
 		return hierarchyUnavailable()
 	}
@@ -704,7 +703,6 @@ func hierarchyRouteFor(proposal port.ProposedChange) hierarchyRoute {
 // chain's tx.apply/bead.close permits; hierarchy membership is never a close
 // permit. All reads remain on the Writer's tracked snapshot and callback budget.
 func (c *Checker) AuthorizeHierarchyLifecycle(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, reader port.SnapshotReader) error {
-	ctx = withMarkerProbe(ctx)
 	if reader == nil {
 		return hierarchyUnavailable()
 	}

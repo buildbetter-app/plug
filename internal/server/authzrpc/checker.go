@@ -33,12 +33,6 @@ type Checker struct {
 	ontology  *service.Ontology
 }
 
-type markerProbeContextKey struct{}
-
-func withMarkerProbe(ctx context.Context) context.Context {
-	return context.WithValue(ctx, markerProbeContextKey{}, true)
-}
-
 var _ port.Authorizer = (*Checker)(nil)
 var _ port.EventContextSource = (*Checker)(nil)
 
@@ -79,11 +73,7 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 		authorizationRevision: state.Revision, authorizationBound: true,
 	}
 	needsPolicy := model.ScopeFromContext(ctx) != nil || !c.hierarchy || c.lifecycle
-	probeMarker := false
-	if _, ok := ctx.Value(markerProbeContextKey{}).(bool); ok {
-		probeMarker = true
-	}
-	if c.store != nil && c.hierarchy && !needsPolicy && probeMarker {
+	if c.store != nil && c.hierarchy && !needsPolicy {
 		// Probe the marker through the tracked snapshot. Unmarked hierarchy
 		// authorization preserves its legacy dependency set, while a marked
 		// ledger needs policy even without an explicit scope selector.
