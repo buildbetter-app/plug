@@ -109,6 +109,8 @@ func (p *Provider) closeFull(ctx context.Context) (persisted, pluginapi.Revision
 }
 
 func (p *Provider) decodeValidatedCheckpoint(ctx context.Context, logical []byte) (persisted, error) {
+	// Keep cache admission on the same decoder and edge validator as ordinary
+	// provider reads. A projection must never become an alternate trust path.
 	var value persisted
 	if len(logical) == 0 {
 		return persisted{Items: map[string]itemState{}}, nil
