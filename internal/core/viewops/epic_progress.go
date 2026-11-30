@@ -8,7 +8,6 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
-	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -133,7 +132,7 @@ func (s *Service) runEpicProgress(ctx context.Context, by model.PrincipalRef, re
 		for _, ref := range visible {
 			resources = append(resources, model.ResourceRef{Kind: "bead", Ref: direct[ref.ID].record.Ref})
 		}
-		ctx, _ := service.WithReadBatchSession(ctx, resources)
+		ctx := s.withReadBatch(ctx, resources)
 		readable := make([]model.Ref, 0, len(visible))
 		for _, ref := range visible {
 			allowed, err := s.authorize(ctx, by, direct[ref.ID])

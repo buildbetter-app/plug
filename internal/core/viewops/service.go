@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -309,6 +311,86 @@ func isDenied(err error) bool {
 	return typed.Data.Code == "forbidden" || typed.Data.Code == "not_found"
 }
 
+// Binding the initial and final ledger head also catches a grant changing
+// while the release pass is checking a later row. Re-running the decisions
+// covers host-owned read policies that can change without a ledger commit.
+type viewReadAuthority struct {
+	start        driver.Meta
+	rows         []viewReadDecision
+	candidates   []model.ResourceRef
+	batchVisible []bool
+	viewID       string
+	definition   Definition
+}
+
+type viewReadDecision struct {
+	ref     model.Ref
+	project string
+	visible bool
+}
+
+func (s *Service) bindReadAuthority(ctx context.Context, by model.PrincipalRef) (*Service, error) {
+	if err := s.admit(ctx, by); err != nil {
+		return nil, err
+	}
+	if !s.cfg.BindReadAuthority {
+		return s, nil
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return nil, mapped(err)
+	}
+	request := *s
+	request.readAuthority = &viewReadAuthority{start: meta}
+	return &request, nil
+}
+
+func (s *Service) withReadBatch(ctx context.Context, refs []model.ResourceRef) context.Context {
+	if binding := s.readAuthority; binding != nil {
+		binding.candidates = refs
+	}
+	ctx, _ = service.WithReadBatchSession(ctx, refs)
+	return ctx
+}
+
+func (s *Service) validateReadAuthority(ctx context.Context, by model.PrincipalRef) error {
+	binding := s.readAuthority
+	if binding == nil {
+		return nil
+	}
+	changed := failure("authz_unavailable", "view read authority changed before release")
+	if binding.viewID != "" {
+		current, err := s.cfg.Views.GetView(ctx, by, binding.viewID)
+		if err != nil || !reflect.DeepEqual(binding.definition, cloneDefinition(current)) {
+			return changed
+		}
+	}
+	// Reuse the original candidate set with fresh decisions. A parent or
+	// blocker outside that set must still pass the ordinary point policy.
+	ctx, _ = service.WithReadBatchSession(ctx, binding.candidates)
+	if len(binding.batchVisible) != 0 {
+		visible, err := s.cfg.AuthorizeReadBatch(ctx, by, binding.candidates)
+		if err != nil || !slices.Equal(visible, binding.batchVisible) {
+			return changed
+		}
+	}
+	for _, row := range binding.rows {
+		resource := model.ResourceRef{Kind: "bead", Ref: row.ref}
+		err := s.cfg.AuthorizeRead(ctx, by, resource, row.project)
+		if (err != nil && !isDenied(err)) || (err == nil) != row.visible {
+			return changed
+		}
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return mapped(err)
+	}
+	if meta.Incarnation != binding.start.Incarnation || meta.Head != binding.start.Head {
+		return changed
+	}
+	return s.admit(ctx, by)
+}
+
 func (s *Service) authorize(ctx context.Context, by model.PrincipalRef, row stored) (bool, error) {
 	return s.authorizeRef(ctx, by, row.record.Ref, row.doc.Project)
 }
@@ -318,13 +400,14 @@ func (s *Service) authorizeRef(ctx context.Context, by model.PrincipalRef, ref m
 		return true, nil
 	}
 	err := s.cfg.AuthorizeRead(ctx, by, model.ResourceRef{Kind: "bead", Ref: ref}, project)
-	if err == nil {
-		return true, nil
+	if err != nil && !isDenied(err) {
+		return false, err
 	}
-	if isDenied(err) {
-		return false, nil
+	visible := err == nil
+	if binding := s.readAuthority; binding != nil {
+		binding.rows = append(binding.rows, viewReadDecision{ref: ref, project: project, visible: visible})
 	}
-	return false, err
+	return visible, nil
 }
 
 func (s *Service) resolve(ctx context.Context, by model.PrincipalRef, id string, definition *Definition) (Definition, error) {
@@ -347,6 +430,9 @@ func (s *Service) resolve(ctx context.Context, by model.PrincipalRef, id string,
 	copy := cloneDefinition(*definition)
 	if err := validateDefinition(copy); err != nil {
 		return Definition{}, err
+	}
+	if binding := s.readAuthority; binding != nil && id != "" {
+		binding.viewID, binding.definition = id, copy
 	}
 	return copy, nil
 }

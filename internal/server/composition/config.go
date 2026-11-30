@@ -1116,6 +1116,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Views:                viewReader,
 		Readiness:            config.Readiness,
 		AuthorizeCaller:      reportCaller,
+		BindReadAuthority:    marked && (pointReports || viewReader != nil),
 		AuthorizeRead:        viewRead,
 		AuthorizeReadBatch:   viewBatch,
 		EpicProgress:         config.EpicProgress,

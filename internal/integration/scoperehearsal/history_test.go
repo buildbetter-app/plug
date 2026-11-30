@@ -287,6 +287,153 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 	}
 }
 
+type viewReleaseReadiness func()
+
+func (r viewReleaseReadiness) Pending(context.Context, driver.Reader, []model.Ref) (map[string]viewops.ReadinessState, error) {
+	r()
+	return nil, nil
+}
+
+func TestMarkedViewReleaseRechecksRowsSavedDefinitionsAndCounts(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1)
+	by := model.PrincipalRef{Kind: "user", ID: "view-reader"}
+	read := rpc.WithPrincipal(ctx, by)
+	grant := model.RefByID("view-read-grant", "0")
+	var host *composition.Runtime
+	setGrant := func(op model.OpKind, enabled bool) {
+		t.Helper()
+		_, err := conformance.Seed(ctx, host.Store, host.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+			Ref: grant, Kind: "grant", Op: op, Body: testJSON(t, enabled),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var governed string
+	var duringRender, afterPoint, duringAuthorize func()
+	var dedicatedDenied bool
+	once := func(hook *func()) {
+		if run := *hook; run != nil {
+			*hook = nil
+			run()
+		}
+	}
+	cfg := composition.Config{
+		Driver: "sqlite", DSN: path, Project: "Current", ViewReader: disclosureView{},
+		Ontology:  &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		Readiness: viewReleaseReadiness(func() { once(&duringRender) }),
+		NodeReadAccess: func(ctx context.Context, principal model.PrincipalRef, current driver.Reader, ref model.Ref) error {
+			if principal.ID != by.ID {
+				t.Fatalf("unexpected principal: %+v", principal)
+			}
+			if ref.ID != governed {
+				return nil
+			}
+			rows, err := current.Get(ctx, []model.Ref{grant})
+			if err != nil {
+				return err
+			}
+			if len(rows) != 1 || string(rows[0].Body) != "true" {
+				return ontologyFixtureDenied(ref.ID)
+			}
+			once(&afterPoint)
+			return nil
+		},
+		AuthorizeRead: func(_ context.Context, _ model.PrincipalRef, r model.ResourceRef, _ string) error {
+			once(&duringAuthorize)
+			if dedicatedDenied {
+				return ontologyFixtureDenied(r.Ref.ID)
+			}
+			return nil
+		},
+		AuthorizeReadBatch: func(_ context.Context, _ model.PrincipalRef, refs []model.ResourceRef) ([]bool, error) {
+			visible := make([]bool, len(refs))
+			for i := range visible {
+				visible[i] = !dedicatedDenied
+			}
+			return visible, nil
+		},
+	}
+	var err error
+	host, err = composition.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close(context.Background())
+	setGrant(model.OpCreate, true)
+	for _, tc := range []struct {
+		name, method, governed, revokeAt, want string
+		saved, count, grouped, summary         bool
+	}{
+		{name: "inline row", governed: "task-1", revokeAt: "readiness", want: "task-1"},
+		{name: "saved row", saved: true, governed: "task-1", revokeAt: "readiness", want: "task-1"},
+		{name: "saved definition", saved: true, governed: "issues", revokeAt: "readiness", want: "task-1"},
+		{name: "explanation", method: "view.explain", saved: true, governed: "issues", revokeAt: "after saved definition", want: "task-1"},
+		{name: "exact count", count: true, governed: "task-1", revokeAt: "point", want: `"count":1`},
+		{name: "groups with rows", grouped: true, governed: "task-1", revokeAt: "readiness", want: "task-1"},
+		{name: "type counts", grouped: true, summary: true, governed: "task-1", revokeAt: "readiness", want: `"count":1`},
+		{name: "host row policy", governed: "task-1", revokeAt: "host policy", want: "task-1"},
+		{name: "host batch policy", grouped: true, summary: true, governed: "task-1", revokeAt: "host policy", want: `"count":1`},
+		{name: "commit during final decision", governed: "task-1", revokeAt: "release", want: "task-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			governed, dedicatedDenied = tc.governed, false
+			setGrant(model.OpPatch, true)
+			method := tc.method
+			params := map[string]any{}
+			if method == "view.explain" {
+				params["itemId"] = "task-1"
+			} else {
+				method = "view.run"
+				params["asOf"] = map[string]any{"revision": 2}
+				if tc.count {
+					params["countOnly"] = true
+				}
+			}
+			if tc.saved {
+				params["viewId"] = "issues"
+			} else {
+				def := map[string]any{"filter": map[string]any{"query": "id=task-1"}, "fields": []string{"fields.title"}}
+				if tc.grouped {
+					def["groupBy"] = []string{"type"}
+				}
+				if tc.summary {
+					def["fields"] = []string{}
+				}
+				params["definition"] = def
+			}
+			result, refusal := dispatchOntologyRead(t, host, read, method, params)
+			if refusal != nil || !bytes.Contains(result, []byte(tc.want)) {
+				t.Fatalf("stable authority: result=%s error=%+v", result, refusal)
+			}
+			revoked := false
+			revoke := func() {
+				setGrant(model.OpPatch, false)
+				revoked = true
+			}
+			switch tc.revokeAt {
+			case "readiness":
+				duringRender = revoke
+			case "point":
+				afterPoint = revoke
+			case "after saved definition":
+				duringAuthorize = revoke
+			case "release":
+				// Revoke after the release pass samples an allowed decision.
+				duringRender = func() { afterPoint = revoke }
+			case "host policy":
+				// Host-owned policy can change without advancing the ledger.
+				duringRender = func() { dedicatedDenied, revoked = true, true }
+			}
+			result, refusal = dispatchOntologyRead(t, host, read, method, params)
+			if !revoked || len(result) != 0 || refusal == nil || refusal.Data.Code != "authz_unavailable" || len(refusal.Data.Details) != 0 {
+				t.Fatalf("revoked=%v result=%s error=%+v", revoked, result, refusal)
+			}
+		})
+	}
+}
+
 func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 	ctx := t.Context()
 	by := model.PrincipalRef{Kind: "user", ID: "user:history-reader"}
