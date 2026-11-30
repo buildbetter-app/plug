@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
@@ -144,6 +145,10 @@ func (s *Service) workflowEdgeValidator() workflowplugin.EdgeValidator {
 	s.ontology.mu.RLock()
 	resolve, enabled := s.ontology.resolve, s.ontology.hasEdgeKinds
 	s.ontology.mu.RUnlock()
+	return workflowEdgeValidatorFor(resolve, enabled)
+}
+
+func workflowEdgeValidatorFor(resolve func(string) ontology.Effective, enabled bool) workflowplugin.EdgeValidator {
 	if !enabled {
 		return nil
 	}

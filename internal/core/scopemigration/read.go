@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -32,6 +33,26 @@ func getRecord(ctx context.Context, r pointReader, id, kind string) (driver.Reco
 		return driver.Record{}, fmt.Errorf("missing %s record %q", kind, id)
 	}
 	return rows[0], nil
+}
+
+// DecodeStoredEdge binds a standalone edge body to its physical record. Edges
+// created by the migration also encode their relation and typed endpoints in
+// the record ID. Ordinary standalone edges may have opaque physical IDs.
+func DecodeStoredEdge(row driver.Record) (Edge, error) {
+	if row.Kind != "edge" || row.Ref.Validate() != nil || !row.Ref.IsID() || !row.Ref.Branch.IsZero() || !named(row.Ref.ID) {
+		return Edge{}, fmt.Errorf("invalid physical edge identity")
+	}
+	edge, err := recordimage.DecodeEdge(row.Body)
+	if err != nil {
+		return Edge{}, fmt.Errorf("edge %q: %w", row.Ref.ID, err)
+	}
+	if model.Natural64(edge.Revision) != row.Revision {
+		return Edge{}, fmt.Errorf("edge %q revision differs from storage", row.Ref.ID)
+	}
+	if strings.HasPrefix(row.Ref.ID, MarkerID+"/edge/") && row.Ref.ID != edgeID(edge) {
+		return Edge{}, fmt.Errorf("edge %q differs from its migration record key", row.Ref.ID)
+	}
+	return edge, nil
 }
 
 func eachRecord(ctx context.Context, r driver.Reader, kind string, visit func(driver.Record) error) error {
@@ -270,7 +291,24 @@ func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker
 	return seal, nil
 }
 
-func openStore(ctx context.Context, store driver.Store, reader driver.Reader) (*Replay, error) {
+// VerifyRestorePublication checks the original marker, receipt, ontology,
+// mapping and edges on the retained cutover image before restore publication.
+func VerifyRestorePublication(ctx context.Context, store IdentityStore, reader driver.Reader) (*Replay, error) {
+	return openStore(ctx, store, reader)
+}
+
+// RebindRestorePublication binds an already verified publication to the new
+// incarnation. The original plan and input commitments stay as provenance.
+func RebindRestorePublication(seal Commitment, incarnation string) ([]byte, []string, error) {
+	seal.Pins.Incarnation = incarnation
+	raw, err := json.Marshal(seal)
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, receiptChain(raw), nil
+}
+
+func openStore(ctx context.Context, store IdentityStore, reader driver.Reader) (*Replay, error) {
 	v := reader.Snapshot()
 	if v.At == nil || !v.Branch.IsZero() {
 		return nil, fmt.Errorf("pinned branch-zero view required")
@@ -301,12 +339,9 @@ func openStore(ctx context.Context, store driver.Store, reader driver.Reader) (*
 	}
 	var edgeBodies [][]byte
 	err = eachRecord(ctx, origin, "edge", func(row driver.Record) error {
-		e, err := recordimage.DecodeEdge(row.Body)
+		e, err := DecodeStoredEdge(row)
 		if err != nil {
 			return err
-		}
-		if row.Revision.String() != model.Natural64(e.Revision).String() {
-			return fmt.Errorf("edge revision differs from storage")
 		}
 		if row.Revision.String() == r.String() {
 			if row.Ref.ID != edgeID(e) {
@@ -472,12 +507,9 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 	}
 	edges := []scopeclosure.Edge{}
 	err = eachRecord(ctx, reader, "edge", func(row driver.Record) error {
-		e, err := recordimage.DecodeEdge(row.Body)
+		e, err := DecodeStoredEdge(row)
 		if err != nil {
 			return err
-		}
-		if model.Natural64(e.Revision).String() != row.Revision.String() {
-			return fmt.Errorf("edge revision differs from current storage")
 		}
 		if !e.Archived && (nodeTypes[e.Source.ID] != e.Source.Type || nodeTypes[e.Target.ID] != e.Target.Type) {
 			return fmt.Errorf("missing or conflicting typed edge endpoint")

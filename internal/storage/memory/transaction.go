@@ -28,6 +28,7 @@ type transaction struct {
 	incarnation                         string
 	restore                             *driver.Meta
 	offlineHistory                      *driver.PreparedOfflineHistory
+	nativeHistory                       *driver.OfflineHistoryPlan
 	stream                              *historyStreamStage
 	nativeRestore                       *driver.NativeRestoreProfile
 	nativeAllocators                    bool
@@ -435,7 +436,7 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 	if err := t.check(ctx); err != nil {
 		return model.Changeset{}, err
 	}
-	if t.offlineHistory != nil || t.stream != nil {
+	if t.offlineHistory != nil || t.nativeHistory != nil || t.stream != nil {
 		return model.Changeset{}, fmt.Errorf("prepared history requires CommitOfflineHistory")
 	}
 	if !t.hasHead || s.head != t {

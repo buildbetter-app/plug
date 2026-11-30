@@ -207,9 +207,15 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 		cursor = page.NextCursor
 	}
 	sort.Slice(records, func(i, j int) bool { return nativeRecordKey(records[i]) < nativeRecordKey(records[j]) })
-	historyBinding := nativeReverseHistoryBinding(ctx, reader, records)
-	for i := range records {
-		bindNativeDumpRecord(&records[i], meta, historyBinding)
+	epoch, err := scopemigration.IdentityEpoch(ctx, store, reader)
+	if err != nil {
+		return nil, dumpformat.Manifest{}, err
+	}
+	if epoch == nil {
+		historyBinding := nativeReverseHistoryBinding(ctx, reader, records)
+		for i := range records {
+			bindNativeDumpRecord(&records[i], meta, historyBinding)
+		}
 	}
 
 	// A converter restore retains its source envelope and referenced members as
@@ -225,10 +231,6 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 
 	var versions []driver.Version
 	var changesets []model.Changeset
-	epoch, err := scopemigration.IdentityEpoch(ctx, store, reader)
-	if err != nil {
-		return nil, dumpformat.Manifest{}, err
-	}
 	if includeVersions || epoch != nil {
 		versions, changesets, err = nativeDumpHistory(ctx, reader, meta, history, records)
 		if err != nil {
@@ -240,7 +242,14 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 	if err := appendNodeIdentity(ctx, store, reader, epoch, records, members, history == "full", versions, changesets); err != nil {
 		return nil, dumpformat.Manifest{}, err
 	}
-	if !includeVersions {
+	if epoch != nil && includeVersions {
+		var retained []byte
+		versions, changesets, retained, err = dumpMarkedHistory(ctx, store, meta, history, epoch.Revision, records, versions, changesets)
+		if err != nil {
+			return nil, dumpformat.Manifest{}, err
+		}
+		members[dumpformat.NativeMarkedHistoryMember] = retained
+	} else if !includeVersions {
 		versions, changesets = nil, nil
 	} else if history == "head" {
 		versions, err = latestNativeVersions(versions)
@@ -916,6 +925,9 @@ func (m *Manager) BeginAsWithMetaAndHistory(ctx context.Context, principal model
 	if err := json.Unmarshal(manifestData, &parsed); err != nil || parsed.Format != dumpformat.Format || parsed.Schema != 1 || (parsed.Scope != dumpformat.Scope && parsed.Scope != "plug-native-store") {
 		return RestoreStatus{}, &model.Error{Data: model.ErrorData{Code: "restore_checksum_failed", Hint: "unsupported dump manifest"}}
 	}
+	if _, marked := parsed.Files[dumpformat.NativeMarkedHistoryMember]; marked && parsed.History == "full" && historyMode != driver.RestoreHistoryModeFull {
+		return RestoreStatus{}, restoreHistoryModelError(fmt.Errorf("marked full archives require full restore mode"))
+	}
 	if err := driver.ValidateRestoreHistoryPolicy(historyMode, parsed.History); err != nil {
 		// Converter archives carrying source-native histories declare their
 		// portable history as available-unverified. Full-mode composition binds
@@ -924,7 +936,7 @@ func (m *Manager) BeginAsWithMetaAndHistory(ctx context.Context, principal model
 		// unchanged for native archives, partial restores, and every other
 		// history declaration.
 		admitBoundConverterHistory := parsed.Scope == dumpformat.Scope && historyMode == driver.RestoreHistoryModeFull && parsed.History == driver.RestoreHistoryAvailableUnverified && historyDigest != "" && historyTime != ""
-		if !admitBoundConverterHistory {
+		if !admitBoundConverterHistory && !admitMarkedNativeFull(parsed, historyMode) {
 			return RestoreStatus{}, restoreHistoryModelError(err)
 		}
 	}
@@ -1298,12 +1310,22 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		}
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 	}
-	if archive.Native() && archive.Manifest().History == "head" {
+	var replay *markedReplay
+	if _, marked := archive.Manifest().Files[dumpformat.NativeMarkedHistoryMember]; marked {
+		if streamed != nil {
+			return model.Changeset{}, restoreHistoryModelError(fmt.Errorf("marked restore requires the bounded native archive path"))
+		}
+		replay, err = readMarkedReplay(ctx, archive, records)
+		if err != nil {
+			return model.Changeset{}, markedRestoreError(err)
+		}
+		records = replay.plan.Records
+	} else if archive.Native() && archive.Manifest().History == "head" {
 		if err := checkIdentityRestore(records); err != nil {
-			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+			return model.Changeset{}, restoreHistoryModelError(err)
 		}
 		if err := checkHeadRestoreMigration(records); err != nil {
-			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+			return model.Changeset{}, restoreHistoryModelError(err)
 		}
 	}
 	if projection := archive.Manifest().NativeReverseProjection; projection != nil {
@@ -1338,7 +1360,7 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 	if !ok {
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: "native allocator restore capability is unsupported"}}
 	}
-	locks, sentinels, err := restoreLocks(records, ancestorPlan, allocatorSnapshot)
+	locks, sentinels, err := restoreLocks(records, ancestorPlan, allocatorSnapshot, replay)
 	if err != nil {
 		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 	}
@@ -1396,7 +1418,20 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 	if err := allocatorRestore.RestoreNativeAllocators(ctx, allocatorSnapshot); err != nil {
 		return model.Changeset{}, restoreAdmissionError(err)
 	}
-	if archive.Native() {
+	var historyTx driver.NativeHistoryTx
+	if replay != nil {
+		var supported bool
+		historyTx, supported = tx.(driver.NativeHistoryTx)
+		if !supported {
+			return model.Changeset{}, restoreHistoryModelError(fmt.Errorf("native history publication is unsupported"))
+		}
+		if err := replay.rebind(prepared); err != nil {
+			return model.Changeset{}, restoreHistoryModelError(err)
+		}
+		if err := historyTx.StageNativeHistory(ctx, replay.plan); err != nil {
+			return model.Changeset{}, restoreAdmissionError(err)
+		}
+	} else if archive.Native() {
 		if err := rebindNativeReverseEvidence(records, prepared.Incarnation); err != nil {
 			return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 		}
@@ -1474,13 +1509,21 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 	nextRevision++
 	for _, record := range records {
 		changes = append(changes, model.ChangeRecord{Ref: record.Ref, Op: model.OpCreate, FromRevision: model.Natural64(0)})
-		results = append(results, model.OpResult{Ref: record.Ref, Revision: model.Natural64(nextRevision)})
+		revision := model.Natural64(nextRevision)
+		if replay != nil {
+			revision = record.Revision
+		}
+		results = append(results, model.OpResult{Ref: record.Ref, Revision: revision})
 	}
 	header := driver.ChangesetHeader{
 		Branch: model.Natural64(0), Incarnation: prepared.Incarnation, Kind: model.ChangesetRestore,
 		Time: time.Now().UTC(), Principal: principal, IdempotencyKey: meta.IdempotencyKey,
 		Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: requestHash,
 		Response: model.Commit{Results: results, Warnings: []model.Warning{}}, Changes: changes, LockKeys: lockKeysOnly(locks),
+	}
+	if historyTx != nil {
+		committed, err := historyTx.CommitOfflineHistory(ctx, header)
+		return committed, restoreAdmissionError(err)
 	}
 	committed, err := tx.Commit(ctx, header)
 	return committed, restoreAdmissionError(err)
@@ -1567,11 +1610,20 @@ func restoreAdmissionError(err error) error {
 	return err
 }
 
-// validateSupportedArchive is deliberately stricter than dumpformat.Read.
-// The driver contract can publish one current image atomically, but it cannot
-// inject source versions, changesets, or converter disclosures. Allocator
-// continuation is admitted only through the complete bound native payload. Accepting those archives here would silently flatten them.
-// Refuse before the publication transaction instead.
+func markedRestoreError(err error) error {
+	if restoreInterrupted(err) {
+		return err
+	}
+	return restoreHistoryModelError(err)
+}
+
+func admitMarkedNativeFull(manifest dumpformat.Manifest, mode driver.RestoreHistoryMode) bool {
+	_, history := manifest.Files[dumpformat.NativeMarkedHistoryMember]
+	_, identity := manifest.Files[dumpformat.NativeIdentityMember]
+	return manifest.Scope == "plug-native-store" && manifest.History == "full" && mode == driver.RestoreHistoryModeFull && history && identity
+}
+
+// Validate the supported profile independently of archive transport checksums.
 func validateSupportedArchive(archive *dumpformat.Archive) error {
 	if archive == nil {
 		return fmt.Errorf("restore archive is nil")
@@ -1583,7 +1635,7 @@ func validateSupportedArchive(archive *dumpformat.Archive) error {
 	if manifest.NativeStoreID == "" || strings.TrimSpace(manifest.NativeStoreID) != manifest.NativeStoreID || strings.ContainsRune(manifest.NativeStoreID, '\x00') || manifest.StoreID != manifest.NativeStoreID {
 		return fmt.Errorf("native archive requires canonical matching StoreID and NativeStoreID")
 	}
-	if manifest.History != "head" {
+	if manifest.History != "head" && !admitMarkedNativeFull(manifest, driver.RestoreHistoryModeFull) {
 		return fmt.Errorf("native full-history restore is unavailable; source versions and changesets cannot be replayed by this driver")
 	}
 	if len(manifest.Projects) != 0 {
@@ -1599,10 +1651,10 @@ func validateSupportedArchive(archive *dumpformat.Archive) error {
 	if snapshot.StoreID != driver.StoreID(manifest.NativeStoreID) || snapshot.Incarnation != manifest.NativeIncarnation || snapshot.At.String() != manifest.NativeHead {
 		return driver.NewNativeAllocatorSnapshotError(driver.NativeAllocatorSourceMismatch, fmt.Errorf("allocator snapshot does not match native manifest"))
 	}
-	// This reader has validated every member and bound the canonical manifest.
-	// Current-image publication at revision one cannot preserve registry history.
 	if _, marked := manifest.Files[dumpformat.NativeIdentityMember]; marked {
-		return fmt.Errorf("head restore cannot preserve the node identity registry and migration history")
+		if _, replay := manifest.Files[dumpformat.NativeMarkedHistoryMember]; !replay {
+			return fmt.Errorf("head restore cannot preserve the node identity registry and migration history without its retained publication")
+		}
 	}
 	return nil
 }
@@ -1638,11 +1690,13 @@ func restoreRecords(archive *dumpformat.Archive) ([]driver.Record, error) {
 		if !ok {
 			return nil, fmt.Errorf("native archive has no records")
 		}
-		records, err := decodeNativeRecords(data)
+		manifest := archive.Manifest()
+		_, marked := manifest.Files[dumpformat.NativeMarkedHistoryMember]
+		records, err := decodeNativeRecords(data, marked)
 		if err != nil {
 			return nil, err
 		}
-		head, _ := strconv.ParseUint(archive.Manifest().NativeHead, 10, 64)
+		head, _ := strconv.ParseUint(manifest.NativeHead, 10, 64)
 		for _, record := range records {
 			revision, err := record.Revision.Uint64()
 			if err != nil || record.Revision.IsZero() || revision > head {
@@ -1653,8 +1707,10 @@ func restoreRecords(archive *dumpformat.Archive) ([]driver.Record, error) {
 		// document/ontology field rules before apply can open a transaction or
 		// mutate allocator state. The validator names the offending record and
 		// the caller maps it to the typed restore_violation envelope.
-		if err := service.ValidateNativeRestoreRecords(records); err != nil {
-			return nil, err
+		if !marked {
+			if err := service.ValidateNativeRestoreRecords(records); err != nil {
+				return nil, err
+			}
 		}
 		return records, nil
 	}
@@ -1779,7 +1835,8 @@ func validateNativeHistory(archive *dumpformat.Archive) error {
 			return err
 		}
 	}
-	if manifest.History == "head" && len(seenChangesets) != 0 {
+	_, retainCutover := manifest.Files[dumpformat.NativeMarkedHistoryMember]
+	if manifest.History == "head" && len(seenChangesets) != 0 && !retainCutover {
 		return fmt.Errorf("head-only native archive contains changesets")
 	}
 	return nil
@@ -1809,14 +1866,14 @@ func decodeNativeLine(line []byte, target any) error {
 	return nil
 }
 
-func decodeNativeRecords(data []byte) ([]driver.Record, error) {
+func decodeNativeRecords(data []byte, marked bool) ([]driver.Record, error) {
 	var result []driver.Record
 	seen := map[string]bool{}
 	for _, line := range nativeLines(data) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		record, err := decodeNativeRecord(line)
+		record, err := decodeNativeRecordImage(line, false, marked)
 		if err != nil {
 			return nil, err
 		}
@@ -1832,11 +1889,11 @@ func decodeNativeRecords(data []byte) ([]driver.Record, error) {
 	return result, nil
 }
 
-func decodeNativeRecord(line []byte) (driver.Record, error) {
-	return decodeNativeRecordForArchive(line, false)
+func decodeNativeRecordForArchive(line []byte, streamed bool) (driver.Record, error) {
+	return decodeNativeRecordImage(line, streamed, false)
 }
 
-func decodeNativeRecordForArchive(line []byte, streamed bool) (driver.Record, error) {
+func decodeNativeRecordImage(line []byte, streamed, marked bool) (driver.Record, error) {
 	var value nativeRecord
 	if err := decodeNativeLine(line, &value); err != nil || value.Kind == "" || !json.Valid(value.Body) {
 		return driver.Record{}, fmt.Errorf("invalid native record")
@@ -1862,7 +1919,11 @@ func decodeNativeRecordForArchive(line []byte, streamed bool) (driver.Record, er
 		if err != nil {
 			return driver.Record{}, fmt.Errorf("invalid native ontology source: %w", err)
 		}
-		if _, problems := source.Compile(value.Revision); len(problems) != 0 {
+		compile := source.Compile
+		if marked {
+			compile = source.Candidate
+		}
+		if _, problems := compile(value.Revision); len(problems) != 0 {
 			if problem := problems[0]; problem.Code == model.CodeUnsupported {
 				return driver.Record{}, fmt.Errorf("native ontology source does not compile: %s: %s", problem.Path, problem.Message)
 			}
@@ -1925,7 +1986,7 @@ func documentMap(doc pipeline.Document) (map[string]any, error) {
 	return value, nil
 }
 
-func restoreLocks(records []driver.Record, ancestorPlan *nativeAncestorPlan, allocatorSnapshot driver.AllocatorSnapshot) ([]driver.LockRequest, []driver.Sentinel, error) {
+func restoreLocks(records []driver.Record, ancestorPlan *nativeAncestorPlan, allocatorSnapshot driver.AllocatorSnapshot, replay *markedReplay) ([]driver.LockRequest, []driver.Sentinel, error) {
 	byKey := map[string]driver.LockRequest{}
 	sentinelSet := map[driver.Sentinel]bool{}
 	add := func(key driver.LockKey, mode driver.LockMode) error {
@@ -1947,6 +2008,19 @@ func restoreLocks(records []driver.Record, ancestorPlan *nativeAncestorPlan, all
 				return nil, nil, err
 			}
 			sentinelSet[sentinel] = true
+		}
+	}
+	if replay != nil {
+		for _, row := range replay.plan.Rows {
+			ref := row.Record.Ref
+			if err := add(driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, driver.LockUpdate); err != nil {
+				return nil, nil, err
+			}
+		}
+		for _, row := range replay.plan.Identity {
+			if err := add(row.Key, driver.LockUpdate); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	nativeLock, err := driver.NativeAllocatorRestoreLock()

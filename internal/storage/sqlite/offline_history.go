@@ -30,6 +30,29 @@ func (t *transaction) PrepareOfflineHistory(ctx context.Context, p driver.Restor
 	t.offlineHistory = binding
 	return m, nil
 }
+func (t *transaction) StageNativeHistory(ctx context.Context, plan driver.OfflineHistoryPlan) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if !t.hasHead || t.nativeRestore == nil || !t.nativeAllocators || t.nativeHistory != nil {
+		return fmt.Errorf("native history requires a prepared native restore and allocator image")
+	}
+	bound, err := driver.BindNativeHistory(plan, *t.restore, *t.nativeRestore, t.writable)
+	if err != nil {
+		return err
+	}
+	checkpoints, err := driver.NativeHistoryCheckpoint(bound, t.checkpointWrites)
+	if err != nil {
+		return err
+	}
+	t.nativeHistory, t.checkpointWrites = bound, checkpoints
+	return nil
+}
+
+var _ driver.NativeHistoryTx = (*transaction)(nil)
+
 func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.ChangesetHeader) (model.Changeset, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -37,7 +60,7 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	if err := t.check(ctx); err != nil {
 		return zero, err
 	}
-	if !t.hasHead || t.offlineHistory == nil {
+	if !t.hasHead || (t.offlineHistory == nil && t.nativeHistory == nil) {
 		return zero, fmt.Errorf("history commit requires prepared offline capability and Head")
 	}
 	if err := t.validateChanges(ctx, h.Changes); err != nil {
@@ -62,10 +85,16 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 		if err := t.sourcePlaneImport.Validate(h, t.checkpointWrites, t.records); err != nil {
 			return zero, err
 		}
-	} else if len(t.checkpointWrites)+len(t.checkpointGuards) != 0 {
+	} else if t.nativeHistory == nil && len(t.checkpointWrites)+len(t.checkpointGuards) != 0 {
 		return zero, driver.ErrUnsupported
 	}
-	plan, err := t.offlineHistory.Finalize(h, tail, t.acquired, bumps)
+	var plan driver.OfflineHistoryPlan
+	var err error
+	if t.nativeHistory != nil {
+		plan, err = driver.FinalizeNativeHistory(*t.nativeHistory, *t.nativeRestore, h, t.acquired, t.records)
+	} else {
+		plan, err = t.offlineHistory.Finalize(h, tail, t.acquired, bumps)
+	}
 	if err != nil {
 		return zero, err
 	}
@@ -127,6 +156,14 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 		}
 		if err := rebuildQueryOrder(ctx, c); err != nil {
 			return err
+		}
+		for _, state := range plan.Identity {
+			if e := publishKey(ctx, c, state); e != nil {
+				return e
+			}
+		}
+		if e := t.publishParentCounters(ctx, c); e != nil {
+			return e
 		}
 		for _, state := range t.derived {
 			state.Revision = plan.Meta.Head

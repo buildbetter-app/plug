@@ -459,6 +459,10 @@ internal/core/restore/b17_connected_query_test.go
 internal/core/restore/b17_data_test.go
 internal/core/restore/external_target_test.go
 internal/core/restore/fixture_test.go
+internal/core/restore/marked_edge_test.go
+internal/core/restore/marked_history.go
+internal/core/restore/marked_restore_test.go
+internal/core/restore/marked_workflow_test.go
 internal/core/restore/native_ancestor_restore_test.go
 internal/core/restore/native_hierarchy.go
 internal/core/restore/native_ontology_test.go

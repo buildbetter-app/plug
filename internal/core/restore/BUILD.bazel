@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "restore",
-    srcs = ["allocation_history.go", "archive.go", "native_hierarchy.go", "node_identity.go", "reverse_archive.go", "slug_history.go"],
+    srcs = ["allocation_history.go", "archive.go", "marked_history.go", "native_hierarchy.go", "node_identity.go", "reverse_archive.go", "slug_history.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/restore",
     visibility = ["//:__subpackages__"],
     deps = [
@@ -12,6 +12,7 @@ go_library(
         "//internal/core/scopemigration",
         "//internal/core/service",
         "//internal/storage/driver",
+        "//plugins/workflow",
     ],
 )
 
@@ -28,13 +29,19 @@ go_test(
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/pipeline",
+        "//internal/core/port",
         "//internal/core/reverseconverter",
+        "//internal/core/scopemigration",
         "//internal/core/service",
+        "//internal/integration/b07positive/public",
         "//internal/integration/converterroundtrip",
+        "//internal/server/pluginhost",
         "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/memory",
+        "//internal/storage/postgres",
         "//internal/storage/sqlite",
+        "//plugins/workflow",
     ],
     tags = ["exclusive"],
 )

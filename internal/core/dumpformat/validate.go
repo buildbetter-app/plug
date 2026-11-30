@@ -318,7 +318,9 @@ func readArchiveMembers(input io.Reader, data []byte, sha string, nativeDeltaAtt
 		}
 		return &Archive{sha256: sha, manifest: manifest, members: members, native: true, nativeBudget: budget}, nil
 	}
-	if _, present := members[NativeIdentityMember]; present {
+	_, identity := members[NativeIdentityMember]
+	_, cutover := members[NativeMarkedHistoryMember]
+	if identity || cutover {
 		return nil, fmt.Errorf("node identity registry requires plug-native-store scope")
 	}
 	if _, present := members[NativeAllocatorMember]; present || manifest.NativeAllocatorProfile != "" || manifest.NativeAllocatorDigest != "" || manifest.NativeReverseProjection != nil {
@@ -367,7 +369,7 @@ func Validate(reader io.Reader) (Manifest, error) {
 
 func allowedNativeMember(name string) bool {
 	switch name {
-	case "manifest.json", "config/sources.json", "records/native.ndjson", "versions.ndjson", "changesets.ndjson", NativeAllocatorMember, NativeIdentityMember:
+	case "manifest.json", "config/sources.json", "records/native.ndjson", "versions.ndjson", "changesets.ndjson", NativeAllocatorMember, NativeIdentityMember, NativeMarkedHistoryMember:
 		return true
 	}
 	suffix, blob := strings.CutPrefix(name, "blobs/")
@@ -470,6 +472,9 @@ func validateNativeArchive(manifest Manifest, members map[string][]byte, paths [
 	}
 	if migration != nil && (migration.seal == 0 || migration.seal != migration.mapping || migration.claimedDigest != migration.mappingDigest) {
 		return fmt.Errorf("native identity registry requires its migration seal and bound mapping")
+	}
+	if _, replay := members[NativeMarkedHistoryMember]; replay && migration == nil {
+		return fmt.Errorf("native cutover history requires its permanent identity registry")
 	}
 	if err := validateNativeLines(members["versions.ndjson"], manifest.VersionCount, "version", nil); err != nil {
 		return err

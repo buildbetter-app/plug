@@ -29,6 +29,29 @@ func (t *transaction) PrepareOfflineHistory(ctx context.Context, p driver.Restor
 	t.offlineHistory = binding
 	return meta, nil
 }
+func (t *transaction) StageNativeHistory(ctx context.Context, plan driver.OfflineHistoryPlan) error {
+	t.store.mu.Lock()
+	defer t.store.mu.Unlock()
+	if err := t.check(ctx); err != nil {
+		return err
+	}
+	if !t.hasHead || t.nativeRestore == nil || !t.nativeAllocators || t.nativeHistory != nil {
+		return fmt.Errorf("native history requires a prepared native restore and allocator image")
+	}
+	bound, err := driver.BindNativeHistory(plan, *t.restore, *t.nativeRestore, t.writable)
+	if err != nil {
+		return err
+	}
+	checkpoints, err := driver.NativeHistoryCheckpoint(bound, t.checkpointWrites)
+	if err != nil {
+		return err
+	}
+	t.nativeHistory, t.checkpointWrites = bound, checkpoints
+	return nil
+}
+
+var _ driver.NativeHistoryTx = (*transaction)(nil)
+
 func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.ChangesetHeader) (model.Changeset, error) {
 	s := t.store
 	s.mu.Lock()
@@ -37,7 +60,7 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	if err := t.check(ctx); err != nil {
 		return zero, err
 	}
-	if !t.hasHead || s.head != t || t.offlineHistory == nil {
+	if !t.hasHead || s.head != t || (t.offlineHistory == nil && t.nativeHistory == nil) {
 		return zero, fmt.Errorf("history commit requires prepared offline capability and Head")
 	}
 	if err := s.restoreEmpty(); err != nil {
@@ -65,7 +88,7 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 		if err := t.sourcePlaneImport.Validate(h, t.checkpointWrites, t.records); err != nil {
 			return zero, err
 		}
-	} else if len(t.checkpointWrites)+len(t.checkpointGuards) != 0 {
+	} else if t.nativeHistory == nil && len(t.checkpointWrites)+len(t.checkpointGuards) != 0 {
 		return zero, driver.ErrUnsupported
 	}
 	// Finalize is the expensive, detached history build. Keep the transaction's
@@ -73,6 +96,7 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	// for the final state construction and lease-fenced publication.
 	base := s.state
 	offline := t.offlineHistory
+	native, profile, records := t.nativeHistory, t.nativeRestore, t.records
 	locks := append(driver.LockSet(nil), t.acquired...)
 	hook := s.beforeCommitHook
 	t.committing = true
@@ -85,7 +109,13 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	if hook != nil {
 		hook()
 	}
-	plan, err := offline.Finalize(h, tail, locks, bumps)
+	var plan driver.OfflineHistoryPlan
+	var err error
+	if native != nil {
+		plan, err = driver.FinalizeNativeHistory(*native, *profile, h, locks, records)
+	} else {
+		plan, err = offline.Finalize(h, tail, locks, bumps)
+	}
 	s.mu.Lock()
 	if err != nil {
 		// A refused plan leaves the prepared transaction available for corrected
@@ -98,6 +128,11 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	}
 	if s.state != base || s.head != t {
 		return zero, driver.ErrRestoreCommitConflict{Cause: driver.ErrConflict}
+	}
+	if native != nil {
+		if err := s.restoreEmpty(); err != nil {
+			return zero, err
+		}
 	}
 	if err := t.checkCheckpointGuards(); err != nil {
 		return zero, err
@@ -116,6 +151,19 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 		}
 		next.versions[id] = append(next.versions[id], plan.Versions[i])
 		next.publishKey(id, state)
+	}
+	identityChanges := make(map[string]driver.LockState, len(plan.Identity))
+	for _, value := range plan.Identity {
+		id := keyID(value.Key)
+		next.publishKey(id, value)
+		identityChanges[id] = value
+	}
+	next.publishDerivedKeys(identityChanges)
+	for key, counter := range t.parentCounters {
+		if next.parentCounters == nil {
+			next.parentCounters = make(map[string]driver.ParentCounter)
+		}
+		next.parentCounters[key] = counter
 	}
 	for id, value := range t.derived {
 		value.Revision = plan.Meta.Head

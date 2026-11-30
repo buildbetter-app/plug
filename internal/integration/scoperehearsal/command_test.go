@@ -2296,41 +2296,34 @@ func TestMigratedNativeDumpReadAndRestore(t *testing.T) {
 				}
 			}
 		})
-		t.Run(mode+" restore admission", func(t *testing.T) {
-			checkMigratedRestoreRefusal(t, raw, mf, by)
+		t.Run(mode+" restore", func(t *testing.T) {
+			checkMigratedRestore(t, raw, mf, by, store, proof.Commitment.Revision)
 		})
 	}
 }
 
-func checkMigratedRestoreRefusal(t *testing.T, raw []byte, mf dumpformat.Manifest, by model.PrincipalRef) {
+func checkMigratedRestore(t *testing.T, raw []byte, mf dumpformat.Manifest, by model.PrincipalRef, source driver.Store, cutover uint64) {
 	t.Helper()
 	ctx := t.Context()
-	target := openSQLite(t, filepath.Join(t.TempDir(), "target.sqlite"))
-	defer target.Close()
-	lease, err := target.Lease(ctx, "restore", driver.LeaseTTL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release(ctx)
-	before, err := target.Meta(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var admitted map[string]any
-	canonical := testJSON(t, mf)
-	if err := json.Unmarshal(canonical, &admitted); err != nil {
-		t.Fatal(err)
-	}
-	verifier := restore.PresenceVerifierFunc(func(context.Context, string, string, restore.Presence) error { return nil })
-	manager := restore.NewManager(target, lease, verifier)
-	presence := restore.Presence{"mode": "presence_check", "challenge": "fixture", "proof": "fixture"}
-	s, err := manager.BeginAs(ctx, by, admitted, mf.History, presence)
-	var refusal *model.Error
-	if mf.History == "full" {
-		if !errors.As(err, &refusal) || refusal.Data.Code != "restore_violation" || refusal.Data.Details["reason"] != string(driver.RestoreHistoryReasonNotYetSupported) || refusal.Data.Details["mode"] != "full" {
-			t.Fatalf("full restore admission: %#v, %v", refusal, err)
+	path := filepath.Join(t.TempDir(), "target.sqlite")
+	// Close the restore connection and lease before checking the published image.
+	incarnation := func() string {
+		target := openSQLite(t, path)
+		defer target.Close()
+		lease, err := target.Lease(ctx, "restore", driver.LeaseTTL)
+		if err != nil {
+			t.Fatal(err)
 		}
-	} else {
+		defer lease.Release(ctx)
+		var admitted map[string]any
+		canonical := testJSON(t, mf)
+		if err := json.Unmarshal(canonical, &admitted); err != nil {
+			t.Fatal(err)
+		}
+		verifier := restore.PresenceVerifierFunc(func(context.Context, string, string, restore.Presence) error { return nil })
+		manager := restore.NewManager(target, lease, verifier)
+		presence := restore.Presence{"mode": "presence_check", "challenge": "fixture", "proof": "fixture"}
+		s, err := manager.BeginAs(ctx, by, admitted, mf.History, presence)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2338,26 +2331,64 @@ func checkMigratedRestoreRefusal(t *testing.T, raw []byte, mf dumpformat.Manifes
 			t.Fatal(err)
 		}
 		status, err := manager.Finish(ctx, s.RestoreID, hashBytes(canonical), by, model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: strings.Repeat("bc", 16)}, presence)
-		if !errors.As(err, &refusal) || refusal.Data.Code != "restore_violation" || !strings.Contains(refusal.Data.Hint, "node identity registry") || status.State != "failed" {
-			t.Fatalf("marked head restore: state=%s, refusal=%#v, err=%v", status.State, refusal, err)
+		if err != nil || status.State != "complete" || status.Incarnation == mf.NativeIncarnation {
+			t.Fatalf("marked restore: %+v, %v", status, err)
 		}
-	}
-	after, err := target.Meta(ctx)
-	if err != nil || before != after {
-		t.Fatalf("restore refusal changed target metadata: before=%+v after=%+v err=%v", before, after, err)
-	}
-	view, err := target.Read(ctx, driver.View{Incarnation: after.Incarnation})
+		return status.Incarnation
+	}()
+	reopened := openSQLite(t, path)
+	defer reopened.Close()
+	meta, err := reopened.Meta(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer view.Close()
-	rows, err := view.DerivedRows(ctx, driver.DerivedReferenceIndex, "identity/v1/")
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("restore refusal wrote registry: %+v, %v", rows, err)
+	head, err := model.Natural(mf.NativeHead).Uint64()
+	if err != nil {
+		t.Fatal(err)
 	}
-	page, err := view.Query(ctx, driver.Query{Limit: 1})
-	if err != nil || len(page.Items) != 0 {
-		t.Fatalf("restore refusal wrote records: %+v, %v", page.Items, err)
+	floor := model.Natural64(0)
+	if mf.History == "head" {
+		floor = model.Natural64(cutover - 1)
+	}
+	if meta.StoreID != driver.StoreID(mf.NativeStoreID) || meta.Incarnation != incarnation || meta.Head != model.Natural64(head+1) || meta.HistoryFloor != floor {
+		t.Fatalf("restored lifetime: %+v, source head %d, expected floor %s", meta, head, floor)
+	}
+	for _, rev := range []uint64{cutover - 1, cutover, head} {
+		at := model.Natural64(rev)
+		t.Run("revision "+at.String(), func(t *testing.T) {
+			expected, err := source.Read(ctx, driver.View{At: &at, Incarnation: mf.NativeIncarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer expected.Close()
+			restored, err := reopened.Read(ctx, driver.View{At: &at, Incarnation: incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			task := []model.Ref{model.RefByID("task-1", "0")}
+			want, err := expected.Get(ctx, task)
+			if err != nil || len(want) != 1 {
+				t.Fatalf("source task: %+v, %v", want, err)
+			}
+			got, err := restored.Get(ctx, task)
+			if err != nil || len(got) != 1 || got[0].Revision != want[0].Revision || !bytes.Equal(got[0].Body, want[0].Body) {
+				t.Fatalf("restored task differs at %s: %+v, %v", at, got, err)
+			}
+			names, err := expected.DerivedRows(ctx, driver.DerivedReferenceIndex, "identity/v1/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := restored.DerivedRows(ctx, driver.DerivedReferenceIndex, "identity/v1/")
+			if err != nil || !slices.EqualFunc(rows, names, func(a, b driver.DerivedRow) bool { return a.Key == b.Key && bytes.Equal(a.Value, b.Value) }) {
+				t.Fatalf("restored reservation inventory differs at %s: %v", at, err)
+			}
+			if rev == cutover {
+				if _, err := scopemigration.VerifyRestorePublication(ctx, reopened, restored); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
