@@ -195,7 +195,7 @@ func (s *Service) run(ctx context.Context, by model.PrincipalRef, req RunRequest
 		return s.runEpicProgress(ctx, by, req, definition)
 	}
 	filter := *definition.Filter
-	terms, err := s.parseScopeQuery(ctx, by, cursorAsOf(req.Cursor, req.AsOf), filter.Query)
+	terms, err := s.parseScopeQuery(ctx, by, filter.Query)
 	if err != nil {
 		return Result{}, err
 	}
@@ -211,6 +211,13 @@ func (s *Service) run(ctx context.Context, by model.PrincipalRef, req RunRequest
 	scope, terms, err := viewScope(req.Scope, project, terms)
 	if err != nil {
 		return Result{}, err
+	}
+	scope, err = model.EffectiveScope(ctx, scope)
+	if err != nil {
+		return Result{}, err
+	}
+	if scope != nil {
+		ctx = model.WithScope(ctx, *scope)
 	}
 	definitionDigest, err := s.effectiveDigest(definition, project, req.ViewID, req.Stale, scope)
 	if err != nil {
@@ -797,7 +804,7 @@ func (s *Service) explain(ctx context.Context, by model.PrincipalRef, req Explai
 	if err != nil {
 		return ExplainResult{}, err
 	}
-	terms, err := s.parseScopeQuery(ctx, by, nil, definition.Filter.Query)
+	terms, err := s.parseScopeQuery(ctx, by, definition.Filter.Query)
 	if err != nil {
 		return ExplainResult{}, err
 	}

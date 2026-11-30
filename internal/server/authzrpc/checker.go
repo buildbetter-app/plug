@@ -13,6 +13,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -318,6 +319,16 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 			return forbidden("authorization requires a concrete resource")
 		}
 		project, ok := s.projectByName(proposal.Meta.Project)
+		if target := proposal.Meta.Scope; target != nil && s.scopes != nil {
+			n, err := s.scopes.activeTarget(ctx, *target)
+			if err != nil {
+				if errors.Is(err, scopeclosure.ErrInvalid) || errors.Is(err, driver.ErrNotFound) {
+					return forbidden("claimNext scope is not authorized")
+				}
+				return hierarchyUnavailable()
+			}
+			project, ok = model.RefByID(n.ID, "0"), true
+		}
 		if !ok {
 			return forbidden("claimNext project is not authorized")
 		}

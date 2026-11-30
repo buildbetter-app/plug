@@ -427,6 +427,9 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	if tx.Snapshot().Incarnation != m.Incarnation {
 		return driver.ErrCheckpointConflict
 	}
+	if err := driver.CheckWorkflowScopeFence(ctx, tx, head); err != nil {
+		return err
+	}
 	stage, ok := tx.(driver.CheckpointWriteTx)
 	if !ok {
 		return driver.ErrUnsupported
@@ -442,6 +445,9 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	// The user-scoped receipt lives in the checkpoint. Retain only the issuing
 	// provider in graph history, including when its private receipt expires.
 	header.ProviderAllocation = a
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		return err
+	}
 	_, err = tx.Commit(ctx, header)
 	return err
 }

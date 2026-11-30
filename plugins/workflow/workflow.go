@@ -1206,6 +1206,14 @@ func (p *Provider) receiptScope(by model.PrincipalRef, meta model.WriteMeta) (pr
 	return principal, principalHash, agent, project, key, nil
 }
 
+type legacyInvokeReplayKey struct{}
+
+// WithLegacyInvokeReplay is installed by the host only for the authenticated
+// typed successor of the receipt's original provider partition.
+func WithLegacyInvokeReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyInvokeReplayKey{}, true)
+}
+
 func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.PrincipalRef, meta model.WriteMeta, request any, dst any) (bool, error) {
 	if _, refusal, ordinary := port.NodeWriteReplay(ctx); ordinary {
 		return false, refusal
@@ -1234,6 +1242,21 @@ func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.Pr
 		return false, err
 	}
 	receipt, ok := value.Receipts[key]
+	if !ok && meta.Scope != nil && meta.Method == "x.workflow.invoke" && ctx.Value(legacyInvokeReplayKey{}) == true {
+		legacy := meta
+		legacy.Scope = nil
+		_, _, _, _, legacyKey, err := p.receiptScope(by, legacy)
+		if err != nil {
+			return false, err
+		}
+		if retained, found := value.Receipts[legacyKey]; found && p.receiptRetained(value, retained) {
+			receipt, ok = retained, true
+			d, err = digest(request)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
 	if !ok {
 		if retired != nil {
 			return false, retired
@@ -1260,7 +1283,13 @@ func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.Pr
 		}
 		return false, fail("idempotency_key_reused", "idempotency key was used for another request")
 	}
-	if err := json.Unmarshal(receipt.Result, dst); err != nil {
+	if meta.Scope != nil && meta.Method == "x.workflow.invoke" {
+		decoder := json.NewDecoder(bytes.NewReader(receipt.Result))
+		decoder.UseNumber()
+		if err := decoder.Decode(dst); err != nil {
+			return false, err
+		}
+	} else if err := json.Unmarshal(receipt.Result, dst); err != nil {
 		return false, err
 	}
 	if observer, ok := ctx.Value(closeReplayObserverKey{}).(func(receiptState)); ok {
@@ -2850,7 +2879,7 @@ func (p *Provider) claimNext(ctx context.Context, by model.PrincipalRef, project
 // ReplayClaimNext checks only the durable receipt. It never consumes a newly
 // ready item, which lets the shared service preserve core-before-plugin queue
 // ordering on an idempotent retry.
-func (p *Provider) ReplayClaimNext(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta) (ItemView, bool, bool, error) {
+func (p *Provider) ReplayClaimNext(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta, legacyIdentity ...string) (ItemView, bool, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	meta.Project = project
@@ -2862,6 +2891,13 @@ func (p *Provider) ReplayClaimNext(ctx context.Context, by model.PrincipalRef, p
 	request := claimNextRequest(project, types, nil, meta)
 	var replay claimNextResult
 	ok, err := p.checkReplay(ctx, value, by, meta, request, &replay)
+	if !ok && len(legacyIdentity) == 1 && legacyIdentity[0] != "" {
+		legacy := meta
+		legacy.ClaimNextIdentity = legacyIdentity[0]
+		if hit, retryErr := p.checkReplay(ctx, value, by, legacy, claimNextRequest(project, types, nil, legacy), &replay); hit && retryErr == nil {
+			return replay.Item, replay.Found, true, nil
+		}
+	}
 	return replay.Item, replay.Found, ok, err
 }
 

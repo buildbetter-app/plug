@@ -325,16 +325,49 @@ func pageOptions(project, viewID, cursor string, filter *Filter, limit int) (int
 	return limit, nil
 }
 
-func matchesFilter(row storedBead, project string, filter *Filter) bool {
-	return matchesFilterSurface(row, project, filter, false)
+// bindReadyScope selects the provider partition and pins graph membership to
+// the exact reader used for candidates, including a claimNext terminal probe.
+func (s *Service) bindReadyScope(ctx context.Context, by model.PrincipalRef, reader driver.Reader, req *ReadyRequest) error {
+	scope := model.ScopeFromContext(ctx)
+	if scope == nil {
+		return nil
+	}
+	view, node, err := s.activeScopeAt(ctx, by, reader, *scope)
+	if err != nil {
+		return err
+	}
+	req.scope, req.scopePolicy, req.scopeOverlay = scope, view, node.Overlay
+	req.Project = node.Overlay
+	if req.Project == "" {
+		req.Project = scope.ID
+	}
+	return nil
 }
 
-func matchesReadyFilter(row storedBead, project string, filter *Filter) bool {
-	return matchesFilterSurface(row, project, filter, true)
+func pageProject(ctx context.Context, project string) string {
+	if scope := model.ScopeFromContext(ctx); scope != nil {
+		return scope.ID
+	}
+	return project
 }
 
-func matchesFilterSurface(row storedBead, project string, filter *Filter, ready bool) bool {
-	if row.doc.Project != project {
+func (req ReadyRequest) containsScopeMember(ctx context.Context, id string) (bool, error) {
+	if req.scope == nil {
+		return true, nil
+	}
+	allowed, err := req.scopePolicy.Contains(ctx, *req.scope, id)
+	return allowed, mapped(err)
+}
+
+func (req ReadyRequest) readyOverlay() string {
+	if req.scope != nil {
+		return req.scopeOverlay
+	}
+	return req.Project
+}
+
+func matchesFilterSurface(row storedBead, project string, filter *Filter, ready, scoped bool) bool {
+	if !scoped && row.doc.Project != project {
 		return false
 	}
 	if filter == nil {
@@ -546,12 +579,19 @@ func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef
 	// Membership is always evaluated against the complete current graph. P74
 	// applies only to the order of this exact set, before any page is cut.
 	eligible := map[string]storedBead{}
-	effective := rules.ontology.effective(req.Project)
+	effective := rules.ontology.effective(req.readyOverlay())
 	for _, id := range graphIDs {
 		row := graph[id]
 		st := state(row.doc)
 		readyFilter, included := readyFilterForRow(row, req.Filter, !req.claimNext)
-		if (parents != nil && !parents[id]) || !included || !matchesReadyFilter(row, req.Project, readyFilter) || !effective.ReadyFieldsPass(st) || !effective.ReadyEligible(st.Type, st.Status) {
+		if (parents != nil && !parents[id]) || !included || !matchesFilterSurface(row, req.Project, readyFilter, true, req.scope != nil) || !effective.ReadyFieldsPass(st) || !effective.ReadyEligible(st.Type, st.Status) {
+			continue
+		}
+		member, err := req.containsScopeMember(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !member {
 			continue
 		}
 		if workflowBlocked[row.doc.ID] || row.doc.Fields["blocked"] == true {
@@ -651,7 +691,7 @@ func (s *Service) readyPage(ctx context.Context, by model.PrincipalRef, req Read
 	}
 	view := r.Snapshot()
 	membership := ""
-	if req.readySourceBinding {
+	if req.readySourceBinding || req.scope != nil {
 		// Internal guarded collection binds the entire core order before any
 		// slice, including a cutoff change without a durable revision. The
 		// guard replaces this internal value with its authorized public digest.
@@ -667,6 +707,14 @@ func (s *Service) readyPage(ctx context.Context, by model.PrincipalRef, req Read
 	page, err := pageResult(items, limit, req.Position, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, false, restartOnRevision)
 	if err == nil {
 		page.ReadyMembership = membership
+		if req.scope != nil {
+			if req.Position != nil && req.Position.ReadyMembership != membership && !restartOnRevision {
+				return BeadPage{}, failure("cursor_invalid", "scoped ready membership changed; restart paging")
+			}
+			if page.Next != nil {
+				page.Next.ReadyMembership = membership
+			}
+		}
 	}
 	return page, err
 }
@@ -688,7 +736,7 @@ var errReadyHeadChanged = failure("cursor_invalid", "ready source changed while 
 func (s *Service) readyCombinedSnapshot(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, rules *readyRules) (readyCombinedSnapshot, error) {
 	var graph map[string]storedBead
 	var err error
-	if req.readySourceBinding && rules.canRetain(req.Project) {
+	if req.scope == nil && req.readySourceBinding && rules.canRetain(req.Project) {
 		graph, err = s.readReadyGraph(ctx, req, r, rules)
 	} else {
 		graph, err = rules.ontology.scanBeads(ctx, r, s.identityVerifier)
@@ -822,12 +870,19 @@ func workflowRunProjection(ctx context.Context, read func(context.Context, model
 
 func (req ReadyRequest) filterReadyWorkflowItems(ctx context.Context, items []workflowplugin.ItemView, parents map[string]bool, read func(context.Context, model.Ref) (bool, error)) ([]workflowplugin.ItemView, error) {
 	filter := req.Filter
-	if filter == nil && read == nil {
+	if filter == nil && read == nil && req.scope == nil {
 		return items, nil
 	}
 	filtered := make([]workflowplugin.ItemView, 0, len(items))
 	visibleRun := workflowRunProjection(ctx, read)
 	for _, item := range filterSelectionWorkflowItems(items, filter) {
+		member, err := req.containsScopeMember(ctx, item.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !member {
+			continue
+		}
 		if read != nil {
 			allowed, err := read(ctx, model.RefByID(item.ID, "0"))
 			if err != nil {
@@ -1047,7 +1102,7 @@ func (s *Service) ReadyWithFilter(ctx context.Context, by model.PrincipalRef, re
 }
 
 func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool) (BeadPage, error) {
-	limit, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
+	limit, err := pageOptions(pageProject(ctx, req.Project), req.ViewID, req.Cursor, req.Filter, req.Limit)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1059,8 +1114,11 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 		return BeadPage{}, err
 	}
 	defer r.Close()
+	if err := s.bindReadyScope(ctx, by, r, &req); err != nil {
+		return BeadPage{}, err
+	}
 	rules := s.readyRules(ctx, r, s.ontology)
-	effective, err := rules.selectProject(req.Project, req.Filter)
+	effective, err := rules.selectProject(req.readyOverlay(), req.Filter)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1210,7 +1268,7 @@ func (s *Service) readyCombinedPage(ctx context.Context, by model.PrincipalRef, 
 		}
 		workflowItems = filtered
 	}
-	items, keys, err := combinedReadyItems(rules.ontology.effective(req.Project), durable, durableKeys, workflowItems, combined.now)
+	items, keys, err := combinedReadyItems(rules.ontology.effective(req.readyOverlay()), durable, durableKeys, workflowItems, combined.now)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1345,14 +1403,17 @@ func (s *Service) ClaimNextReadyPage(ctx context.Context, by model.PrincipalRef,
 // ClaimNext's terminal transaction probe uses this to inspect the same fresh
 // write snapshot after head acquisition without opening a second reader.
 func (s *Service) ReadyCandidates(ctx context.Context, by model.PrincipalRef, req ReadyRequest, reader driver.Reader) ([]Bead, error) {
-	if _, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, 1000); err != nil {
+	if _, err := pageOptions(pageProject(ctx, req.Project), req.ViewID, req.Cursor, req.Filter, 1000); err != nil {
 		return nil, err
 	}
 	if reader == nil {
 		return nil, failure("internal_error", "ready probe reader is unavailable")
 	}
+	if err := s.bindReadyScope(ctx, by, reader, &req); err != nil {
+		return nil, err
+	}
 	rules := s.readyRules(ctx, reader, s.ontology)
-	if _, err := rules.selectProject(req.Project, req.Filter); err != nil {
+	if _, err := rules.selectProject(req.readyOverlay(), req.Filter); err != nil {
 		return nil, err
 	}
 	req.claimNext = true
@@ -1364,7 +1425,10 @@ func (s *Service) ReadyCandidates(ctx context.Context, by model.PrincipalRef, re
 }
 
 func (s *Service) History(ctx context.Context, by model.PrincipalRef, req HistoryRequest) (BeadPage, error) {
-	limit, err := s.pageOptions(req.Project, "", req.Cursor, req.Filter, req.Limit)
+	limit, err := pageOptions(pageProject(ctx, req.Project), "", req.Cursor, req.Filter, req.Limit)
+	if model.ScopeFromContext(ctx) == nil && err == nil {
+		err = s.validateLegacyFilter(req.Project, req.Filter)
+	}
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1396,20 +1460,51 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		return BeadPage{}, err
 	}
 	var current driver.Reader
-	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked {
+	scope := model.ScopeFromContext(ctx)
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked || scope != nil {
 		current, err = s.reader(ctx, by, nil)
 		if err != nil {
 			return BeadPage{}, err
 		}
 		defer current.Close()
 	}
+	var contentPolicy, currentPolicy *scopemigration.PolicyView
+	if scope != nil {
+		var target scopeclosure.Node
+		currentPolicy, target, err = s.activeScopeAt(ctx, by, current, *scope)
+		if err != nil {
+			return BeadPage{}, err
+		}
+		contentPolicy, err = s.ScopePolicyAt(ctx, r)
+		if err != nil {
+			return BeadPage{}, err
+		}
+		if err := checkLegacyFilter(currentPolicy.Ontology.Effective(target.Overlay), req.Filter); err != nil {
+			return BeadPage{}, err
+		}
+	}
 	read, closeRead := s.nodeRelationAccess(ctx, by)
 	defer closeRead()
 	items := []Bead{}
 	for _, id := range sortedIDs(graph) {
 		row := graph[id]
-		if (parents != nil && !parents[id]) || !matchesFilter(row, req.Project, req.Filter) {
+		if (parents != nil && !parents[id]) || !matchesFilterSurface(row, req.Project, req.Filter, false, scope != nil) {
 			continue
+		}
+		if scope != nil {
+			var member bool
+			if contentPolicy == nil {
+				target, found := currentPolicy.SourceScope(row.doc.Project)
+				member = found && target.ID == scope.ID
+			} else {
+				member, err = contentPolicy.Contains(ctx, *scope, id)
+				if err != nil {
+					return BeadPage{}, mapped(err)
+				}
+			}
+			if !member {
+				continue
+			}
 		}
 		bead, err := beadValue(row)
 		if err != nil {

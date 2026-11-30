@@ -94,12 +94,13 @@ func (c *pageCodec) binding(call Call, p serviceParams) (string, string, error) 
 		at = &copy
 	}
 	scope, err := hashJSON(struct {
-		Project string        `json:"project"`
-		ViewID  string        `json:"viewId,omitempty"`
-		Filter  *filter       `json:"filter"`
-		Query   string        `json:"query,omitempty"`
-		AsOf    *asOfSelector `json:"asOf,omitempty"`
-	}{call.Meta.Project, p.ViewID, queryFilter, p.Query, at})
+		Project  string               `json:"project"`
+		ViewID   string               `json:"viewId,omitempty"`
+		Filter   *filter              `json:"filter"`
+		Query    string               `json:"query,omitempty"`
+		AsOf     *asOfSelector        `json:"asOf,omitempty"`
+		Selector *model.ScopeSelector `json:"selector,omitempty"`
+	}{call.Meta.Project, p.ViewID, queryFilter, p.Query, at, call.Meta.Scope})
 	return principal, scope, err
 }
 

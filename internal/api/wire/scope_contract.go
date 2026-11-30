@@ -121,12 +121,12 @@ func applyScopeContract(d MethodDesc) MethodDesc {
 // RequiresExplicitScope identifies methods whose legacy contract required a
 // caller-supplied method-level selector.
 func RequiresExplicitScope(method string) bool {
-	return method == "x.workflow.invoke"
+	return method == "x.workflow.invoke" || method == "ontology.schema"
 }
 
 func RequiresScope(method string) bool {
 	switch method {
-	case "ontology.get", "ontology.describe", "ontology.schema", "presence.list", "presence.watch":
+	case "ontology.get", "ontology.describe", "ontology.schema", "ontology.check", "ontology.history", "ontology.diff", "bead.ready", "bead.blocked", "bead.claimNext", "history.query", "presence.list", "presence.watch":
 		return true
 	}
 	return RequiresExplicitScope(method)

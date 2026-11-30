@@ -22,14 +22,14 @@ import (
 // attempt's tracked snapshot. A nil context preserves historical allocation.
 type CreationContextSource func(context.Context, port.SnapshotReader, model.PrincipalRef, model.CreateOp) (*CreateContext, error)
 
-func bindCreationScopes(cs model.ChangeSet, selected *model.ScopeSelector) error {
+func bindCreationScopes(cs model.ChangeSet, selected *model.ScopeSelector, method string) error {
 	for _, op := range cs.Ops {
 		if op.Create == nil {
 			continue
 		}
 		m := op.Create.Membership
 		if m == nil {
-			if selected != nil {
+			if selected != nil && method != "x.workflow.invoke" {
 				return failure("invalid_params", "scoped create requires a membership relation")
 			}
 			continue

@@ -70,6 +70,9 @@ func (s Service) read(ctx context.Context, method string, req Request) (Page, er
 		return result, err
 	}
 	req.Filter.Scope = scope
+	if scope != nil {
+		ctx = model.WithScope(ctx, *scope)
+	}
 	if req.Filter.Scope != nil && req.Scope == nil {
 		head, err := s.Reader.Log.Head(ctx)
 		if err != nil {

@@ -199,6 +199,9 @@ func (s *slice) SourceBeadReference(ref model.Ref) bool {
 // supplied current authority reader. The caller has a separate response fence
 // when a historical or longer-running operation uses the resulting partition.
 func (s *GuardedService) ResolveScopeOverlay(ctx context.Context, by model.PrincipalRef, r driver.Reader, scope model.ScopeSelector) (string, error) {
+	if _, err := model.EffectiveScope(ctx, &scope); err != nil {
+		return "", err
+	}
 	ctx = model.WithScope(ctx, scope)
 	caller, err := s.checker.callerFor(ctx, by)
 	if err != nil {

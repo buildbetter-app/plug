@@ -14,6 +14,13 @@ type workflowReadbackService interface {
 	WithWorkflowReadback(context.Context, model.PrincipalRef, string, string, func(func(model.Ref) bool)) bool
 }
 
+// scopedWorkflowInvocation keeps routing and the lossless typed result private
+// until the landed current-policy projection has finished.
+type scopedWorkflowInvocation struct {
+	result  workflowplugin.InvokeResult
+	project string
+}
+
 type workflowReadbackItem struct {
 	workflowplugin.ItemView
 	RunID *string `json:"runId,omitempty"`
@@ -51,6 +58,10 @@ func (s *Server) workflowReadback(ctx context.Context, by model.PrincipalRef, de
 		project = input.Project
 		fallback = workflowInvokeReadback{Plane: input.Mode, Items: []workflowReadbackItem{}}
 	}
+	scoped, typed := result.(scopedWorkflowInvocation)
+	if typed {
+		project, result = scoped.project, scoped.result
+	}
 	encoded, _ = json.Marshal(fallback)
 	defer func() { _ = recover() }() // A read adapter panic cannot undo publication.
 	policy, ok := s.registry.nodeReferences.(workflowReadbackService)
@@ -64,6 +75,9 @@ func (s *Server) workflowReadback(ctx context.Context, by model.PrincipalRef, de
 		return encoded
 	}
 	projected, err := json.Marshal(output)
+	if typed {
+		projected, err = redactScopedWorkflowResult(output)
+	}
 	if err == nil && s.registry.catalog.ValidateResult(desc, projected) == nil {
 		encoded = projected
 	}

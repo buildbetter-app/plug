@@ -457,6 +457,11 @@ type workflowScopeProbe struct {
 	write   model.WriteMeta
 }
 
+func (p *workflowScopeProbe) WithWorkflowReadback(_ context.Context, _ model.PrincipalRef, _ string, _ string, project func(func(model.Ref) bool)) bool {
+	project(func(model.Ref) bool { return true })
+	return true
+}
+
 func (p *workflowScopeProbe) ScopeWorkflowProject(_ context.Context, _ model.PrincipalRef, scope model.ScopeSelector) (string, error) {
 	if p.denied || scope.Type != "group" || scope.ID != "scope-now" {
 		return "", &model.Error{Data: model.ErrorData{Code: "not_found"}}

@@ -61,6 +61,63 @@ func (s *Service) authorizeNativeWorkflow(ctx context.Context, by model.Principa
 	return bound, nil
 }
 
+// bindWorkflowScope rechecks the routing identity on one current authority
+// snapshot and requires publication to keep that graph and provider inventory.
+func (s *Service) bindWorkflowScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, project string) (context.Context, error) {
+	r, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return ctx, err
+	}
+	defer r.Close()
+	return s.bindWorkflowScopeAt(ctx, by, r, scope, project)
+}
+
+func (s *Service) bindWorkflowScopeAt(ctx context.Context, by model.PrincipalRef, r driver.Reader, scope model.ScopeSelector, project string) (context.Context, error) {
+	generation, err := s.readbackPolicyGeneration(ctx)
+	if err != nil {
+		return ctx, err
+	}
+	policy, node, err := s.activeScopeAt(ctx, by, r, scope)
+	if err != nil {
+		return ctx, err
+	}
+	partition := node.Overlay
+	if partition == "" {
+		partition = scope.ID
+	}
+	if project != "" && partition != project {
+		return ctx, failure("write_conflict", "scope workflow changed")
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return ctx, mapped(err)
+	}
+	snapshot := r.Snapshot()
+	if snapshot.At == nil || meta.Head != *snapshot.At || meta.Incarnation != snapshot.Incarnation {
+		return ctx, failure("write_conflict", "scope authority snapshot changed")
+	}
+	validate := func(ctx context.Context) error {
+		latest, err := s.readbackPolicyGeneration(ctx)
+		if err != nil {
+			return err
+		}
+		if latest != generation {
+			return failure("write_conflict", "scope authorization changed")
+		}
+		return nil
+	}
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: *snapshot.At}
+	bound, err := driver.BindWorkflowScopeFence(ctx, head, policy.Inventory(), validate)
+	if err != nil {
+		return bound, mapped(err)
+	}
+	sealed, ok := policy.SourceScope(project)
+	if ok && sealed.ID == scope.ID && sealed.Type == node.Type {
+		bound = workflowplugin.WithLegacyInvokeReplay(bound)
+	}
+	return bound, nil
+}
+
 // Keep the provider's existing request, receipt identity and response on both
 // paths. The marked path checks the actual detached item change first.
 func (s *Service) nativeWorkflowItemWrite(ctx context.Context, by model.PrincipalRef, target model.Ref, method string, meta model.WriteMeta, op model.Op, apply func(context.Context, *workflowplugin.Provider) (port.WriteOutcome, error)) (port.WriteOutcome, error) {

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -42,8 +43,64 @@ func (v *PolicyView) SourceScope(name string) (NodeRef, bool) {
 func (v *PolicyView) Source() (model.Ref, model.Revision) {
 	return v.reader.source.Ref, v.reader.source.Revision
 }
+
+// SourceDocument returns the authenticated original source, including overlays
+// that full-history reports must authorize individually.
+func (v *PolicyView) SourceDocument() (ontology.Source, error) {
+	return ontology.DecodeSource(v.reader.source.Body)
+}
 func (v *PolicyView) MigrationRevision() model.Revision { return v.Ontology.MigrationRevision() }
 func (v *PolicyView) Inventory() map[string]uint64      { return maps.Clone(v.reader.inventory) }
+
+// Contains proves direct or declared nested membership at the pinned revision.
+func (v *PolicyView) Contains(ctx context.Context, scope model.ScopeSelector, id string) (bool, error) {
+	_, err := v.Member(ctx, id, &scope)
+	if errors.Is(err, scopeclosure.ErrNotMember) || errors.Is(err, ErrNodeAbsent) || errors.Is(err, driver.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Members discovers candidates from the certified incoming edge index. Each
+// candidate is admitted by the same direct/nested point policy as writes.
+func (v *PolicyView) Members(ctx context.Context, scope model.ScopeSelector) (map[string]scopeclosure.MemberPolicy, error) {
+	if _, err := v.Target(ctx, scope); err != nil {
+		return nil, err
+	}
+	limits := scopeclosure.DefaultLimits()
+	targets := []string{scope.ID}
+	seen := map[string]bool{scope.ID: true}
+	members := make(map[string]scopeclosure.MemberPolicy)
+	work := limits.MaxWork
+	for i := 0; i < len(targets); i++ {
+		incoming, err := v.reader.edgeGroup(ctx, driver.ScopeIncomingAnchors, targets[i], work)
+		if err != nil {
+			return nil, err
+		}
+		work -= len(incoming)
+		for _, edge := range incoming {
+			id := edge.Source.ID
+			if edge.Relation == "" || seen[id] {
+				continue
+			}
+			if len(targets) >= limits.MaxRows {
+				return nil, scopeclosure.ErrBudget
+			}
+			seen[id] = true
+			targets = append(targets, id)
+			member, err := v.Member(ctx, id, &scope)
+			if errors.Is(err, scopeclosure.ErrNotMember) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			members[id] = member
+		}
+	}
+	return members, ctx.Err()
+}
+
 func (v *PolicyView) NodeType(ctx context.Context, id string) (string, error) {
 	n, err := v.reader.ScopeNode(ctx, id)
 	return n.Type, err

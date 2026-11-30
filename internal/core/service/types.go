@@ -10,6 +10,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -290,6 +291,9 @@ type ReadyRequest struct {
 	// Only the trusted guarded capability requests complete internal order metadata.
 	readySourceBinding bool
 	readyGraph         *readyGraphSelection
+	scope              *model.ScopeSelector
+	scopePolicy        *scopemigration.PolicyView
+	scopeOverlay       string
 }
 
 // ReadyAuthorizer is the narrow host-to-core read seam for a compiled finite
@@ -337,6 +341,7 @@ type HeartbeatResult struct {
 // claim. The RPC layer supplies the project and filter after schema/cursor
 // validation; the service keeps the same bounded ready vocabulary as Ready.
 type ClaimNextRequest struct {
+	Scope   *model.ScopeSelector
 	Project string
 	ViewID  string
 	Filter  *Filter
@@ -386,9 +391,10 @@ func ClaimNextRequestIdentity(req ClaimNextRequest) (string, error) {
 		}
 	}
 	data, err := json.Marshal(struct {
-		ViewID string           `json:"viewId"`
-		Filter normalizedFilter `json:"filter"`
-	}{ViewID: req.ViewID, Filter: value})
+		ViewID string               `json:"viewId"`
+		Filter normalizedFilter     `json:"filter"`
+		Scope  *model.ScopeSelector `json:"scope,omitempty"`
+	}{ViewID: req.ViewID, Filter: value, Scope: req.Scope})
 	return string(data), err
 }
 

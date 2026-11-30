@@ -105,7 +105,10 @@ func (f workflowReadbackFixture) publish(ctx context.Context, by model.Principal
 	if err != nil {
 		return err
 	}
-	_, err = f.writer.ApplyWorkflowMove(ctx, by, model.ChangeSet{Ops: ops}, meta, checkpoint, nil)
+	// The synthetic publisher intentionally exercises the unscoped move
+	// primitive after the transport has selected its provider partition.
+	meta.Scope = nil
+	_, err = f.writer.ApplyWorkflowMove(model.WithoutScope(ctx), by, model.ChangeSet{Ops: ops}, meta, checkpoint, nil)
 	if err != nil {
 		f.t.Logf("fixture publication: %v", err)
 	}
@@ -237,7 +240,13 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			}
 			call := func(method, key string, params, meta map[string]any) (json.RawMessage, *wire.Error) {
 				t.Helper()
-				meta["project"], meta["idempotencyKey"] = project, strings.Repeat(key, 32)
+				meta["idempotencyKey"] = strings.Repeat(key, 32)
+				if marked {
+					meta["scope"] = model.ScopeSelector{Type: "group", ID: "scope-now"}
+					delete(params, "project")
+				} else {
+					meta["project"] = project
+				}
 				params["_meta"] = meta
 				request := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "synthetic", "method": method, "params": params})
 				var out struct {
@@ -304,9 +313,9 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			}
 			if marked {
 				params := map[string]any{"template": "preview", "project": project, "mode": "permanent", "checklist": []workflow.ChecklistItem{{Label: "preview", Title: "Preview work", Type: workType}}}
-				before, calls := checkpoint(), reads
+				before, calls, scopeCalls := checkpoint(), reads, checked["scope-now"]
 				preview, refusal := call(invokeMethod, "9", params, map[string]any{"dryRun": true})
-				if refusal != nil || reads != calls {
+				if refusal != nil || reads-calls != checked["scope-now"]-scopeCalls {
 					t.Fatalf("permanent dry run: %s %+v, reads %d to %d", preview, refusal, calls, reads)
 				}
 				stable(before, json.RawMessage(`{"plane":"permanent","items":[]}`), preview)
@@ -555,7 +564,7 @@ func TestMarkedWorkflowMovesRequireSeparateWriterAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rpcClient, err := client.New(authenticatedFixtureRPC{handler: app.Handler, token: issued.Token}, project, "fixture")
+	rpcClient, err := client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: issued.Token}, model.ScopeSelector{Type: "group", ID: "scope-now"}, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -679,7 +688,11 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 			}
 			callWithText := func(project string, target model.Ref, token, text string) (client.Result, error) {
 				t.Helper()
-				c, err := client.New(authenticatedFixtureRPC{handler: app.Handler, token: key.Token}, project, "")
+				scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+				if project != "Current" {
+					scope.ID = "scope-old"
+				}
+				c, err := client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: key.Token}, scope, "")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1106,7 +1119,7 @@ func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t 
 		t.Fatal(err)
 	}
 	defer rt.Close(context.Background())
-	c, err := client.New(authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}, project, "")
+	c, err := client.NewScoped(authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}, model.ScopeSelector{Type: "group", ID: "scope-now"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

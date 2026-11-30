@@ -49,9 +49,10 @@ func (s *PreparedScope) Match(ctx context.Context, event model.DurableEvent) (Sc
 }
 
 func (r *Reader) PrepareScope(ctx context.Context, by model.PrincipalRef, selector ScopeSelector, head Head) (*PreparedScope, error) {
-	if err := selector.Validate(); err != nil {
+	if _, err := model.EffectiveScope(ctx, &selector); err != nil {
 		return nil, err
 	}
+	ctx = model.WithScope(ctx, selector)
 	if r.Scopes == nil {
 		return nil, ErrResourceAuthorization
 	}
@@ -125,8 +126,15 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (Page, error) {
 	if req.Changesets < 1 || req.Changesets > 1000 {
 		return page, fmt.Errorf("changeset limit must be 1..1000")
 	}
+	selector, err := model.EffectiveScope(ctx, req.Filter.Scope)
+	if err != nil {
+		return page, err
+	}
+	req.Filter.Scope = selector
+	if selector != nil {
+		ctx = model.WithScope(ctx, *selector)
+	}
 	var head Head
-	var err error
 	scope := req.Scope
 	if scope != nil {
 		principal, err := clonePrincipal(req.Principal)

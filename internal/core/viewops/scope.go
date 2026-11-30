@@ -47,14 +47,14 @@ func viewScope(requested *coreevents.ScopeSelector, project string, terms []quer
 }
 
 // Parse with the legacy grammar first so a scope token only changes the
-// result of parsing once the requested snapshot has authenticated cutover.
-func (s *Service) parseScopeQuery(ctx context.Context, by model.PrincipalRef, at *AsOf, query string) ([]queryTerm, error) {
+// result of parsing once the current ledger has authenticated cutover.
+func (s *Service) parseScopeQuery(ctx context.Context, by model.PrincipalRef, query string) ([]queryTerm, error) {
 	terms, legacyErr := parseQuery(query)
 	var typed *model.Error
 	if !errors.As(legacyErr, &typed) || typed.Data.Code != "unknown_field" || typed.Data.Hint != "view query field is not supported: scope" {
 		return terms, legacyErr
 	}
-	_, reader, err := s.reader(ctx, by, at)
+	_, reader, err := s.reader(ctx, by, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -85,8 +85,9 @@ func (s *Service) scopeRows(ctx context.Context, by model.PrincipalRef, reader d
 		rows, err := scan(ctx, reader)
 		return rows, "", err
 	}
-	if err := s.requireScope(ctx, reader); err != nil {
-		return nil, "", err
+	epoch, err := s.identityVerifier.Epoch(ctx, reader)
+	if err != nil {
+		return nil, "", mapped(err)
 	}
 	if s.cfg.ScopeView == nil {
 		return nil, "", failure("unsupported", "typed view scope membership is unavailable")
@@ -125,7 +126,7 @@ func (s *Service) scopeRows(ctx context.Context, by model.PrincipalRef, reader d
 			return nil, "", failure("internal_error", "invalid scoped view member record")
 		}
 		doc, err := decodeDocument(record.Body)
-		if err != nil || doc.ID != record.Ref.ID || doc.Name == "" {
+		if err != nil || doc.ID != record.Ref.ID || epoch != nil && doc.Name == "" {
 			return nil, "", failure("internal_error", "invalid scoped view member image")
 		}
 		seen[record.Ref.ID] = true

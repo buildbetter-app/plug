@@ -152,6 +152,17 @@ func (m *Manager) Open(ctx context.Context, request Request) (*Subscription, err
 		return nil, ErrUnsupportedMethod
 	}
 	if request.Method == MethodPresenceWatch {
+		var selected *model.ScopeSelector
+		if request.Scope != (model.ScopeSelector{}) {
+			selected = &request.Scope
+		}
+		scope, err := model.EffectiveScope(ctx, selected)
+		if err != nil {
+			return nil, err
+		}
+		if scope != nil {
+			request.Scope = *scope
+		}
 		if isNilInterface(m.config.Presence) {
 			return nil, ErrInvalidRequest
 		}
@@ -167,6 +178,12 @@ func (m *Manager) Open(ctx context.Context, request Request) (*Subscription, err
 				return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
 			}
 		}
+	} else {
+		scope, err := model.EffectiveScope(ctx, request.Filter.Scope)
+		if err != nil {
+			return nil, err
+		}
+		request.Filter.Scope = scope
 	}
 	if request.Principal.Kind == "" || request.Principal.ID == "" {
 		return nil, ErrInvalidRequest
@@ -798,7 +815,7 @@ func (current *watch) presenceGapPoll(ctx context.Context, after string, binding
 	if err != nil {
 		return pollResult{}, err
 	}
-	page, err := service.Poll(ctx, serverevents.Request{
+	page, err := service.Poll(model.WithoutScope(ctx), serverevents.Request{
 		Principal: binding.Principal, Filter: filter, After: encoded,
 		Limit: current.manager.config.PageLimit, Ontology: binding.Ontology,
 		PolicyVersion: binding.PolicyVersion, SubscriptionID: current.id,
@@ -1460,6 +1477,13 @@ func (m *Manager) detach(current *watch) {
 }
 
 func (m *Manager) binding(ctx context.Context, request Request) (Binding, error) {
+	if request.Filter.Scope != nil {
+		scope, err := model.EffectiveScope(ctx, request.Filter.Scope)
+		if err != nil {
+			return Binding{}, err
+		}
+		ctx = model.WithScope(ctx, *scope)
+	}
 	var binding Binding
 	var err error
 	if request.Method == MethodViewWatch || request.ViewID != "" {
@@ -1525,6 +1549,7 @@ func (m *Manager) binding(ctx context.Context, request Request) (Binding, error)
 	}
 	binding.Filter = normalizeFilter(binding.Filter)
 	if binding.Filter.Scope != nil {
+		ctx = model.WithScope(ctx, *binding.Filter.Scope)
 		binding.scope, err = m.config.Events.Reader.PrepareScope(ctx, binding.Principal, *binding.Filter.Scope, head)
 		if err != nil {
 			return Binding{}, err

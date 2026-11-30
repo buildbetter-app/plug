@@ -29,7 +29,7 @@ func CountReadyPages(ctx context.Context, by model.PrincipalRef, req ReadyReques
 	if req.Cursor != "" || req.Position != nil {
 		return ReadyCount{}, failure("invalid_params", "countOnly cannot be combined with a cursor")
 	}
-	if _, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit); err != nil {
+	if _, err := pageOptions(pageProject(ctx, req.Project), req.ViewID, req.Cursor, req.Filter, req.Limit); err != nil {
 		return ReadyCount{}, err
 	}
 	req.Limit = 1000

@@ -309,8 +309,15 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		if err != nil || meta.Scope == nil {
 			return v, err
 		}
-		return redactScopedWorkflowResult(v)
+		return scopedWorkflowInvocation{result: v, project: project}, nil
 	case "x.workflow.run.promote":
+		if meta.Scope != nil {
+			project, err := workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
+			if err != nil {
+				return nil, err
+			}
+			meta.Project = project
+		}
 		lifecycle, ok := svc.(WorkflowLifecycleService)
 		if !ok {
 			return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
@@ -318,6 +325,13 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		v, err := lifecycle.WorkflowPromote(ctx, c.Principal, workflowplugin.PromoteRequest{Item: p.Item, Target: p.Target}, meta)
 		return v, err
 	case "x.workflow.run.demote":
+		if meta.Scope != nil {
+			project, err := workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
+			if err != nil {
+				return nil, err
+			}
+			p.Project, meta.Project = project, project
+		}
 		lifecycle, ok := svc.(WorkflowLifecycleService)
 		if !ok {
 			return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
@@ -572,17 +586,13 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		project := c.Meta.Project
 		var err error
 		if meta.Scope != nil {
-			resolver, ok := svc.(WorkflowScopeResolver)
-			if !ok {
-				return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "typed workflow scope resolution is unavailable"}}
-			}
-			project, err = resolver.ScopeWorkflowProject(ctx, c.Principal, *meta.Scope)
+			project, err = workflowProjectForScope(ctx, svc, c.Principal, *meta.Scope)
 			if err != nil {
 				return nil, err
 			}
 			meta.Project = project
 		}
-		v, err := svc.ClaimNextWithOutcome(ctx, c.Principal, service.ClaimNextRequest{Project: project, ViewID: p.ViewID, Filter: p.Filter.domain()}, meta)
+		v, err := svc.ClaimNextWithOutcome(ctx, c.Principal, service.ClaimNextRequest{Project: project, Scope: meta.Scope, ViewID: p.ViewID, Filter: p.Filter.domain()}, meta)
 		if err != nil {
 			return nil, err
 		}
@@ -635,7 +645,7 @@ func workflowProjectForScope(ctx context.Context, svc Service, principal model.P
 	return project, err
 }
 
-func redactScopedWorkflowResult(v workflowplugin.InvokeResult) (json.RawMessage, error) {
+func redactScopedWorkflowResult(v any) (json.RawMessage, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err

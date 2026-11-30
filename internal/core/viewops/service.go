@@ -496,7 +496,7 @@ func (s *Service) WatchBindingForScope(ctx context.Context, by model.PrincipalRe
 	}
 	resources := append([]string(nil), filter.Resources...)
 	beadTypes := append([]string(nil), filter.Types...)
-	terms, err := s.parseScopeQuery(ctx, by, nil, filter.Query)
+	terms, err := s.parseScopeQuery(ctx, by, filter.Query)
 	if err != nil {
 		return coreevents.ViewBinding{}, err
 	}

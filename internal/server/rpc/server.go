@@ -339,7 +339,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			}
 			return s.errorResponse(id, s.registry.catalog.MapError(err))
 		}
-		marked = selected != s || selected.nodeAddresses
+		marked = selected.nodeAddresses
 		s = selected
 	}
 	bound, exists := s.registry.bindings[method]
@@ -370,16 +370,11 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		if scope == nil && !wire.RequiresExplicitScope(method) {
 			scope = s.config.DefaultScope
 		}
-		if admitted := model.ScopeFromContext(ctx); admitted != nil {
-			if scope != nil && *scope != *admitted {
-				return respond("invalid_params", "scope selector differs from the admitted scope", nil)
-			}
-			scope = admitted
+		scope, err = model.EffectiveScope(ctx, scope)
+		if err != nil {
+			return respond("invalid_params", s.registry.catalog.MapError(err).Data.Hint, nil)
 		}
 		if scope != nil {
-			if err := scope.Validate(); err != nil {
-				return respond("invalid_params", err.Error(), nil)
-			}
 			if meta.Scope == nil {
 				params, err = wire.WithDefaultScope(params, *scope)
 				if err != nil {
@@ -466,15 +461,6 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	}
 	if write {
 		ctx = driver.WithPublicationTiming(ctx, queueWait)
-	}
-	if s.nodeAddresses && !marked {
-		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
-		if err != nil {
-			if !idPresent {
-				return nil
-			}
-			return s.errorResponse(id, s.nodeError(err, privateAddress))
-		}
 	}
 	call := Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging, typedScopes: s.nodeAddresses}
 	result, callErr := invoke(driver.WithPublicationMethod(ctx, method), bound.handler, call)

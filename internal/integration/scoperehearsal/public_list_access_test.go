@@ -197,7 +197,7 @@ func TestMarkedPublicListsHonorPointAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close(ctx)
-	scoped, err := client.New(inprocess.New(rt.RPC), project, "public-lists")
+	scoped, err := client.NewScoped(inprocess.New(rt.RPC), model.ScopeSelector{Type: "group", ID: "scope-now"}, "public-lists")
 	if err != nil {
 		t.Fatal(err)
 	}

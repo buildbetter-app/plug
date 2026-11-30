@@ -11,8 +11,6 @@ import (
 	"io"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
@@ -158,21 +156,8 @@ func (AllowAll) ReadResource(context.Context, model.PrincipalRef, model.AuditRes
 	return ResourceVisibility{Readable: true}, nil
 }
 
-// ScopeSelector names a declared scope type and an immutable node ID.
-type ScopeSelector struct {
-	Type string `json:"type"`
-	ID   string `json:"id"`
-}
-
-func (s ScopeSelector) Validate() error {
-	valid := func(v string) bool {
-		return v != "" && strings.TrimSpace(v) == v && utf8.ValidString(v) && !strings.ContainsFunc(v, unicode.IsControl)
-	}
-	if !valid(s.Type) || strings.ContainsAny(s.Type, ". /\\*") || !valid(s.ID) {
-		return &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "scope requires a type and immutable node ID"}}
-	}
-	return nil
-}
+// ScopeSelector is the shared model selector used by event filters.
+type ScopeSelector = model.ScopeSelector
 
 // ScopeMatch reports whether an authorized event belongs to the scope and
 // whether its dependency change requires a fresh view snapshot.
@@ -183,27 +168,13 @@ type ScopeMatch struct {
 
 type ScopeMatcher func(context.Context, model.DurableEvent) (ScopeMatch, error)
 
-type admittedScopeKey struct{}
-
-// WithAdmittedScope carries the effective selector installed by the RPC mapper.
+// WithAdmittedScope publishes the selector on the shared request context.
 func WithAdmittedScope(ctx context.Context, scope ScopeSelector) context.Context {
-	return context.WithValue(ctx, admittedScopeKey{}, scope)
+	return model.WithScope(ctx, scope)
 }
 
-// EffectiveScope uses the admitted selector when the original request omitted
-// it, and verifies that a supplied selector agrees with RPC admission.
 func EffectiveScope(ctx context.Context, explicit *ScopeSelector) (*ScopeSelector, error) {
-	if scope, ok := ctx.Value(admittedScopeKey{}).(ScopeSelector); ok {
-		if explicit != nil && *explicit != (ScopeSelector{}) && *explicit != scope {
-			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "explicit scope conflicts with the admitted scope"}}
-		}
-		return &scope, nil
-	}
-	if explicit == nil {
-		return nil, nil
-	}
-	scope := *explicit
-	return &scope, nil
+	return model.EffectiveScope(ctx, explicit)
 }
 
 // ScopeCommitment identifies the relation, closure, visible membership and

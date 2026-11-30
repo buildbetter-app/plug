@@ -1990,7 +1990,7 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 	}
 	call := func(key string) map[string]any {
 		t.Helper()
-		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "retry", "method": "bead.claimNext", "params": map[string]any{"filter": map[string]any{"resources": []any{map[string]any{"slug": "current-team"}}}, "_meta": map[string]any{"scope": map[string]any{"type": "group", "id": "scope-now"}, "idempotencyKey": key}}})
+		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "retry", "method": "bead.claimNext", "params": map[string]any{"filter": map[string]any{"resources": []any{map[string]any{"slug": "queue-item"}}}, "_meta": map[string]any{"scope": map[string]any{"type": "group", "id": "scope-now"}, "idempotencyKey": key}}})
 		var reply map[string]any
 		if err := json.Unmarshal(server.Dispatch(rpc.WithPrincipal(ctx, by), raw), &reply); err != nil {
 			t.Fatal(err)

@@ -270,6 +270,14 @@ func (s *GuardedService) Ready(ctx context.Context, by model.PrincipalRef, req s
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return service.BeadPage{}, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
+	if scope := model.ScopeFromContext(ctx); scope != nil {
+		project, err := s.ScopeWorkflowProject(ctx, by, *scope)
+		if err != nil {
+			return service.BeadPage{}, err
+		}
+		req.Project = project
+		return s.collectReady(ctx, by, req, nil, false)
+	}
 	if page, err := s.compiledReady(ctx, by, req); !errors.Is(err, driver.ErrUnsupported) {
 		return page, err
 	}
@@ -540,27 +548,35 @@ func (s *GuardedService) ClaimWithOutcome(ctx context.Context, by model.Principa
 }
 
 func (s *GuardedService) ScopeWorkflowProject(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) (string, error) {
-	if policy, ok := any(s).(interface {
-		ResolveScopeOverlay(context.Context, model.PrincipalRef, driver.Reader, model.ScopeSelector) (string, error)
-	}); ok {
-		r, _, closeReader, err := s.current(ctx, nil)
-		if err != nil {
-			return "", err
-		}
-		defer closeReader()
-		return policy.ResolveScopeOverlay(ctx, by, r, scope)
+	r, _, closeReader, err := s.current(ctx, nil)
+	if err != nil {
+		return "", err
 	}
-	resolver, ok := s.delegate.(rpc.WorkflowScopeResolver)
-	if !ok {
-		return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable"}}
-	}
-	return resolver.ScopeWorkflowProject(ctx, by, scope)
+	defer closeReader()
+	return s.ResolveScopeOverlay(ctx, by, r, scope)
+}
+
+func (s *GuardedService) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) error {
+	_, err := s.ScopeWorkflowProject(ctx, by, scope)
+	return err
 }
 
 func (s *GuardedService) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req workflowplugin.InvokeRequest, meta model.WriteMeta) (workflowplugin.InvokeResult, error) {
 	workflow, ok := s.delegate.(rpc.WorkflowService)
 	if !ok {
 		return workflowplugin.InvokeResult{}, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
+	}
+	scope, err := model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return workflowplugin.InvokeResult{}, err
+	}
+	if scope != nil {
+		meta.Scope = scope
+		ctx, err = s.bindWorkflowScopeAuthority(model.WithScope(ctx, *scope), by, *scope, req.Project)
+		if err != nil {
+			return workflowplugin.InvokeResult{}, err
+		}
+		return workflow.WorkflowInvoke(ctx, by, req, meta)
 	}
 	if req.Mode != "ephemeral" {
 		// Permanent invocations use the ordinary Writer's transactional policy.
@@ -598,6 +614,14 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 		// An ordinary receipt was already observed. The domain Writer must
 		// reauthorize and compare it; no workflow or live queue fallback.
 		return s.delegate.ClaimNextWithOutcome(ctx, by, req, meta)
+	}
+	scope, err := model.EffectiveScope(ctx, req.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if scope != nil {
+		req.Scope, meta.Scope = scope, scope
+		ctx = model.WithScope(ctx, *scope)
 	}
 	identity, err := service.ClaimNextRequestIdentity(req)
 	if err != nil {

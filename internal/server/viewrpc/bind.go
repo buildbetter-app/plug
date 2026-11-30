@@ -68,12 +68,7 @@ type params struct {
 	Cursor     *string              `json:"cursor,omitempty"`
 	AsOf       *asOfWire            `json:"asOf,omitempty"`
 	ItemID     string               `json:"itemId,omitempty"`
-	Meta       viewMeta             `json:"_meta,omitempty"`
-}
-
-type viewMeta struct {
-	wire.Meta
-	Scope *coreevents.ScopeSelector `json:"scope,omitempty"`
+	Meta       wire.Meta            `json:"_meta,omitempty"`
 }
 
 type asOfWire struct {

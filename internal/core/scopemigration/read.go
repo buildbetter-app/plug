@@ -416,19 +416,11 @@ func authenticatePublication(ctx context.Context, store IdentityStore, reader dr
 }
 
 func openStore(ctx context.Context, store driver.Store, reader driver.Reader) (*Replay, error) {
-	v := reader.Snapshot()
-	if v.At == nil || !v.Branch.IsZero() {
-		return nil, fmt.Errorf("pinned branch-zero view required")
+	replay, err := OpenPublication(ctx, store, reader)
+	if err == nil && replay == nil {
+		return nil, driver.ErrNotFound
 	}
-	marker, err := getRecord(ctx, reader, MarkerID, "migration")
-	if err != nil {
-		return nil, err
-	}
-	seal, err := verifyEpoch(ctx, store, v, marker)
-	if err != nil {
-		return nil, err
-	}
-	return openVerifiedPublication(ctx, store, reader, marker, seal)
+	return replay, err
 }
 
 func openVerifiedPublication(ctx context.Context, store IdentityStore, reader driver.Reader, marker driver.Record, seal Commitment) (*Replay, error) {

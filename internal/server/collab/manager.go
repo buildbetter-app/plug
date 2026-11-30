@@ -389,18 +389,12 @@ func (m *Manager) sessionContext(ctx context.Context, caller Caller, id string, 
 }
 
 func (m *Manager) Set(ctx context.Context, caller Caller, req SetRequest) (Presence, error) {
-	admitted := model.ScopeFromContext(ctx)
-	if req.Scope != nil {
-		if admitted != nil && *req.Scope != *admitted {
-			return Presence{}, failure("invalid_params", "scope selector differs from the admitted scope")
-		}
-		if err := req.Scope.Validate(); err != nil {
-			return Presence{}, failure("invalid_params", err.Error())
-		}
-		ctx = model.WithScope(ctx, *req.Scope)
-		admitted = model.ScopeFromContext(ctx)
+	scope, err := model.EffectiveScope(ctx, req.Scope)
+	if err != nil {
+		return Presence{}, err
 	}
-	req.Scope = admitted
+	ctx = sessionScopeContext(ctx, scope)
+	req.Scope = scope
 	ctx, cancel, caller, err := m.prepare(ctx, caller, req.Project)
 	if err != nil {
 		return Presence{}, err

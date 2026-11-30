@@ -414,6 +414,18 @@ func workflowTypes(filter *Filter) []string {
 // Permanent invocations lower through the ordinary bead writer; ephemeral
 // invocations remain entirely in the workflow provider.
 func (s *Service) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req workflowplugin.InvokeRequest, meta model.WriteMeta) (workflowplugin.InvokeResult, error) {
+	scope, err := model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return workflowplugin.InvokeResult{}, err
+	}
+	if scope != nil {
+		meta.Scope = scope
+		ctx = model.WithScope(ctx, *scope)
+		ctx, err = s.bindWorkflowScope(ctx, by, *scope, req.Project)
+		if err != nil {
+			return workflowplugin.InvokeResult{}, err
+		}
+	}
 	if req.Mode == "ephemeral" {
 		if err := workflowplugin.ValidateInvokeRequest(req); err != nil {
 			return workflowplugin.InvokeResult{}, err
@@ -462,7 +474,15 @@ func (s *Service) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req
 			// still decides whether that type is active for this project.
 			types[index] = "issue"
 		}
-		ops[index] = model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Key: fmt.Sprintf("workflow-%x-%d", digest, index), Type: types[index], Project: req.Project, Fields: permanentWorkflowFields(item), Parent: item.Parent}}
+		create := &model.CreateOp{Key: fmt.Sprintf("workflow-%x-%d", digest, index), Type: types[index], Project: req.Project, Fields: permanentWorkflowFields(item), Parent: item.Parent}
+		if scope != nil {
+			create.Project = ""
+			// Workflows have no public membership-property payload.
+			// The Writer applies its declared unscoped-create policy and
+			// the invocation still carries its typed routing fence.
+
+		}
+		ops[index] = model.Op{Kind: model.OpCreate, Create: create}
 	}
 	for index, item := range req.Checklist {
 		target := model.RefByKey(fmt.Sprintf("workflow-%x-%d", digest, index))
@@ -486,6 +506,9 @@ func (s *Service) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req
 		}
 	}
 	meta.Project = req.Project
+	if scope != nil {
+		meta.Project = ""
+	}
 	out, err := s.apply(ctx, by, "x.workflow.invoke", model.ChangeSet{Ops: ops}, meta, false)
 	if err != nil {
 		return workflowplugin.InvokeResult{}, err
@@ -650,6 +673,35 @@ func (s *Service) checkClaimFilter(ctx context.Context, by model.PrincipalRef, p
 
 var errNoWorkflowClaimNextReceipt = errors.New("workflow claimNext receipt missing")
 
+// legacyQueueIdentity is only available when the admitted typed scope is
+// the sealed successor of this provider's original project.
+func (s *Service) legacyQueueIdentity(ctx context.Context, by model.PrincipalRef, req ClaimNextRequest) (string, error) {
+	if req.Scope == nil {
+		return "", nil
+	}
+	r, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	policy, node, err := s.activeScopeAt(ctx, by, r, *req.Scope)
+	if err != nil {
+		return "", err
+	}
+	target, found := policy.SourceScope(req.Project)
+	if !found || target.ID != req.Scope.ID || target.Type != node.Type {
+		return "", nil
+	}
+	// Only the original declaration may adopt a receipt from the removed
+	// selector. A different alias of the same node has its own identity.
+	original := policy.Ontology.Effective(req.Project).Document().ScopeTypes[req.Scope.Type]
+	if original.NodeType != target.Type || original.Archived {
+		return "", nil
+	}
+	req.Scope = nil
+	return ClaimNextRequestIdentity(req)
+}
+
 // ReplayWorkflowClaimNext checks only the provider-owned durable receipt for
 // this exact selector. It is an optional adapter seam used by the guarded RPC
 // service before it walks the live ready set; a miss must never consume a new
@@ -677,6 +729,10 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	if err != nil {
 		return nil, false, failure("invalid_params", "invalid claimNext selector")
 	}
+	legacyIdentity, err := s.legacyQueueIdentity(ctx, by, req)
+	if err != nil {
+		return nil, false, err
+	}
 	meta.ClaimNextIdentity = identity
 	meta.Method = "bead.claimNext"
 	meta.Project = req.Project
@@ -686,7 +742,7 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 		meta.AgentLabel = meta.Agent
 	}
 	out, err := s.nativeWorkflowItemWrite(ctx, by, model.Ref{}, meta.Method, meta, model.Op{Kind: model.OpPatch}, func(ctx context.Context, provider *workflowplugin.Provider) (port.WriteOutcome, error) {
-		item, found, replayed, err := provider.ReplayClaimNext(ctx, by, req.Project, nil, meta)
+		item, found, replayed, err := provider.ReplayClaimNext(ctx, by, req.Project, nil, meta, legacyIdentity)
 		if err != nil {
 			return port.WriteOutcome{}, err
 		}
@@ -722,6 +778,21 @@ func (s *Service) claim(ctx context.Context, by model.PrincipalRef, req ClaimReq
 // advance to the next candidate. NullResult retains the cataloged JSON-null
 // outcome and its replay metadata when the ready set is empty at commit.
 func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRef, req ClaimNextRequest, meta model.WriteMeta) (*port.WriteOutcome, error) {
+	scope, err := model.EffectiveScope(ctx, req.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if scope != nil {
+		ctx = model.WithScope(ctx, *scope)
+	}
+	scope, err = model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if scope != nil {
+		req.Scope, meta.Scope = scope, scope
+		ctx = model.WithScope(ctx, *scope)
+	}
 	if err := s.admit(ctx, by); err != nil {
 		return nil, err
 	}
@@ -927,7 +998,7 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 	if req.Filter != nil && req.Filter.IncludeEphemeral != nil {
 		includeEphemeral = *req.Filter.IncludeEphemeral
 	}
-	if s.workflowProvider() != nil {
+	if s.workflowProvider() != nil && meta.Scope == nil {
 		if meta.DryRun {
 			return port.WriteOutcome{}, failure("invalid_params", "workflow claimNext does not support dryRun")
 		}
@@ -976,6 +1047,16 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 // retained core null must replay through its original Writer and authorization
 // boundary even when a workflow provider was installed or gained items later.
 func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta, probe port.ClaimNextReadyProbe) (port.WriteOutcome, error) {
+	if meta.Scope != nil {
+		if probe != nil {
+			var err error
+			ctx, err = s.bindWorkflowScope(ctx, by, *meta.Scope, meta.Project)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+		}
+		meta.Project = ""
+	}
 	if by.Kind != "anonymous" {
 		meta.AgentLabel = ""
 	} else if meta.AgentLabel == "" {
@@ -1032,6 +1113,14 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID, Fields: map[string]any{}}}}, Expect: req.Expect}
 	if method == "" {
 		method = "bead.claim"
+	}
+	if method == "bead.claimNext" && meta.Scope != nil {
+		var err error
+		ctx, err = s.bindWorkflowScope(ctx, by, *meta.Scope, meta.Project)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		meta.Project = ""
 	}
 	return s.apply(ctx, by, method, cs, meta, outcomeRequired)
 }

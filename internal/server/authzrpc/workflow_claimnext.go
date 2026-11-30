@@ -13,6 +13,43 @@ import (
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
+// bindWorkflowScopeAuthority checks the selected scope's modify permit and
+// carries its graph snapshot to the concrete workflow publication boundary.
+func (s *GuardedService) bindWorkflowScopeAuthority(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, project string) (context.Context, error) {
+	r, snapshot, closeReader, err := s.current(ctx, nil)
+	if err != nil {
+		return ctx, err
+	}
+	defer closeReader()
+	selected, err := s.ResolveScopeOverlay(ctx, by, r, scope)
+	if err != nil {
+		return ctx, err
+	}
+	if selected != project {
+		return ctx, forbidden("workflow scope changed")
+	}
+	caller, err := s.checker.callerFor(ctx, by)
+	if err != nil {
+		return ctx, authzError(err)
+	}
+	facts, err := s.checker.load(ctx, snapshot, caller)
+	if err != nil {
+		return ctx, hierarchyUnavailable()
+	}
+	if err := s.checker.checkWorkflowProject(ctx, facts, caller, model.RefByID(scope.ID, "0")); err != nil {
+		return ctx, err
+	}
+	meta, err := s.checker.store.Meta(ctx)
+	if err != nil {
+		return ctx, err
+	}
+	view := r.Snapshot()
+	if view.At == nil || meta.Incarnation != view.Incarnation || meta.Head != *view.At {
+		return ctx, hierarchyUnavailable()
+	}
+	return driver.BindWorkflowAuthorizationHead(ctx, driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: *view.At})
+}
+
 // workflowModifyAuthority resolves the current immutable project resource for
 // provider-backed workflow writes. Empty Method uses the adopted Modify/Project
 // permit, like the core claimNext terminal receipt; provider ownership is additional
@@ -36,6 +73,20 @@ func (s *GuardedService) workflowModifyAuthority(ctx context.Context, by model.P
 		return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
 	ref, found := authority.projectByName(project)
+	if scope := model.ScopeFromContext(ctx); scope != nil && authority.scopes != nil {
+		n, err := authority.scopes.activeTarget(ctx, *scope)
+		if err != nil {
+			return "", hierarchyUnavailable()
+		}
+		overlay := n.Overlay
+		if overlay == "" {
+			overlay = scope.ID
+		}
+		if overlay != project {
+			return "", forbidden("workflow scope changed")
+		}
+		ref, found = model.RefByID(n.ID, "0"), true
+	}
 	if !found {
 		return "", forbidden("workflow project is not authorized")
 	}

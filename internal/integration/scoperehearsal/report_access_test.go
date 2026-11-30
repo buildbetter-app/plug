@@ -36,7 +36,16 @@ func reportClient(t *testing.T, svc *service.Service, incarnation, project strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := client.New(inprocess.New(server), project, "fixture")
+	var c *client.Client
+	marked, err := server.ScopeSelectorsEnabled(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if marked && project != "" {
+		c, err = client.NewScoped(inprocess.New(server), model.ScopeSelector{Type: "group", ID: "scope-now"}, "fixture")
+	} else {
+		c, err = client.New(inprocess.New(server), project, "fixture")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -43,7 +43,10 @@ func (s *Service) Blocked(ctx context.Context, by model.PrincipalRef, req ReadyR
 // BlockedWithFilter applies current subject and reason visibility before the
 // page boundary. A hidden or unresolved reason contributes only to counts.
 func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, req ReadyRequest, allowed ReadyAuthorizer) (BlockedPage, error) {
-	limit, err := s.pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
+	limit, err := pageOptions(pageProject(ctx, req.Project), req.ViewID, req.Cursor, req.Filter, req.Limit)
+	if model.ScopeFromContext(ctx) == nil && err == nil {
+		err = s.validateLegacyFilter(req.Project, req.Filter)
+	}
 	if err != nil {
 		return BlockedPage{}, err
 	}
@@ -55,6 +58,14 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 		return BlockedPage{}, err
 	}
 	defer r.Close()
+	if err := s.bindReadyScope(ctx, by, r, &req); err != nil {
+		return BlockedPage{}, err
+	}
+	if req.scope != nil {
+		if err := checkLegacyFilter(req.scopePolicy.Ontology.Effective(req.readyOverlay()), req.Filter); err != nil {
+			return BlockedPage{}, err
+		}
+	}
 	graph, err := s.ontology.scanBeads(ctx, r, s.identityVerifier)
 	if err != nil {
 		return BlockedPage{}, err
@@ -142,7 +153,14 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 	for _, id := range sortedIDs(graph) {
 		row := graph[id]
 		_, isWorkflow := workflow[id]
-		if !visible[id] || len(reasons[id]) == 0 || !matchesFilter(row, req.Project, req.Filter) || req.Filter != nil && req.Filter.Parent != "" && (row.doc.Parent == nil || row.doc.Parent.ID != req.Filter.Parent) || isWorkflow && req.Filter != nil && req.Filter.IncludeEphemeral != nil && !*req.Filter.IncludeEphemeral {
+		if !visible[id] || len(reasons[id]) == 0 || !matchesFilterSurface(row, req.Project, req.Filter, false, req.scope != nil) || req.Filter != nil && req.Filter.Parent != "" && (row.doc.Parent == nil || row.doc.Parent.ID != req.Filter.Parent) || isWorkflow && req.Filter != nil && req.Filter.IncludeEphemeral != nil && !*req.Filter.IncludeEphemeral {
+			continue
+		}
+		member, err := req.containsScopeMember(ctx, id)
+		if err != nil {
+			return BlockedPage{}, err
+		}
+		if !member {
 			continue
 		}
 		bead := beads[id]

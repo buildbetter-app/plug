@@ -154,26 +154,21 @@ type filterParams struct {
 	ViewID    string   `json:"viewId,omitempty"`
 }
 
-type watchMeta struct {
-	wire.Meta
-	Scope *coreevents.ScopeSelector `json:"scope,omitempty"`
-}
-
 type subscribeParams struct {
-	Meta   watchMeta    `json:"_meta"`
+	Meta   wire.Meta    `json:"_meta"`
 	Filter filterParams `json:"filter"`
 	From   string       `json:"from,omitempty"`
 	ViewID string       `json:"viewId,omitempty"`
 }
 
 type viewWatchParams struct {
-	Meta   watchMeta `json:"_meta"`
+	Meta   wire.Meta `json:"_meta"`
 	ViewID string    `json:"viewId"`
 	From   string    `json:"from,omitempty"`
 }
 
 type beadWatchParams struct {
-	Meta watchMeta `json:"_meta"`
+	Meta wire.Meta `json:"_meta"`
 	ID   model.Ref `json:"id"`
 	From string    `json:"from,omitempty"`
 }
@@ -241,11 +236,19 @@ func (a *Adapter) presenceWatch(ctx context.Context, call rpc.Call) (any, error)
 
 func (a *Adapter) open(ctx context.Context, principal model.PrincipalRef, request watch.Request) (any, error) {
 	request.Principal = principal
-	if request.Method != watch.MethodPresenceWatch {
-		scope, err := coreevents.EffectiveScope(ctx, request.Filter.Scope)
-		if err != nil {
-			return nil, err
+	selected := request.Filter.Scope
+	if request.Method == watch.MethodPresenceWatch && request.Scope != (model.ScopeSelector{}) {
+		selected = &request.Scope
+	}
+	scope, err := model.EffectiveScope(ctx, selected)
+	if err != nil {
+		return nil, err
+	}
+	if request.Method == watch.MethodPresenceWatch {
+		if scope != nil {
+			request.Scope = *scope
 		}
+	} else {
 		request.Filter.Scope = scope
 	}
 	request.Ontology, request.PolicyVersion = a.ontology, a.policyVersion
