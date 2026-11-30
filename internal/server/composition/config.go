@@ -1135,7 +1135,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Readiness:            config.Readiness,
 		AuthorizeCaller:      reportCaller,
 		BindReadAuthority:    marked && (pointReports || viewReader != nil || config.ParentProjection != nil || config.EpicProgress != nil),
-		ReadPolicyGeneration: config.ReadPolicyGeneration,
+		ReadPolicyGeneration: pointGeneration,
 		AuthorizeRead:        viewRead,
 		AuthorizeReadBatch:   viewBatch,
 		EpicProgress:         config.EpicProgress,
