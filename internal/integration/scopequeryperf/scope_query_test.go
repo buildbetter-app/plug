@@ -266,6 +266,95 @@ func TestCertifiedScopeMembershipChurn(t *testing.T) {
 	}
 }
 
+func TestScopeReadyEmptyIntersectionChecksWholeScope(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			f := openFixture(t, engine, 8, false)
+			const scope = "one-leaf"
+			check := func(t *testing.T, now time.Time, wantErr error) {
+				t.Helper()
+				ctx := t.Context()
+				meta := storeMeta(t, f.store)
+				r, err := f.store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				cert, err := r.(driver.EdgePropertyIndexReader).EdgePropertyCoverage(ctx, f.snap.Digest())
+				if err != nil {
+					t.Fatal(err)
+				}
+				member := idFor("one", 1)
+				q := driver.ScopeReadyQuery{
+					Key:            driver.ScopeReadyKey{Overlay: f.snap.EffectiveOverlay(scope), Relation: relation, Target: scope, Index: index},
+					OntologyDigest: f.snap.Digest(), PublicationDigest: cert.PublicationDigest, Now: now,
+					MaxCandidates: 8, MaxWork: 8, MaxDepth: 1, Limit: 1, Resources: []string{member},
+				}
+				for _, grouped := range []bool{false, true} {
+					q.Grouped = grouped
+					for _, allowed := range [][]string{{member}, {idFor("one", 2)}, {}} {
+						q.Allowed = allowed
+						plans := 0
+						observed := driver.WithScopeReadyPlanObserver(ctx, func(driver.ScopeReadyPlan) { plans++ })
+						page, err := r.(driver.ScopeReadyReader).SelectScopeReady(observed, q)
+						if !errors.Is(err, wantErr) {
+							t.Fatalf("grouped=%t allowed=%v: got %v, want %v", grouped, allowed, err, wantErr)
+						}
+						matches := len(allowed) == 1 && allowed[0] == member
+						if wantErr != nil || !matches {
+							if plans != 0 || page.More || page.Last != nil || len(page.IDs) != 0 || len(page.Groups) != 0 ||
+								(wantErr == nil && grouped && page.Groups == nil) {
+								t.Fatalf("grouped=%t allowed=%v: unexpected page %+v, member SQL plans=%d", grouped, allowed, page, plans)
+							}
+						} else if plans != 1 || page.More || grouped && !maps.Equal(page.Groups, map[string]int{f.groups[member]: 1}) ||
+							!grouped && !slices.Equal(page.IDs, []string{member}) {
+							t.Fatalf("matching grant control: grouped=%t page=%+v member SQL plans=%d", grouped, page, plans)
+						}
+					}
+				}
+			}
+			expiry := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+			beforeExpiry := expiry.Add(-time.Nanosecond)
+			t.Run("covered", func(t *testing.T) { check(t, expiry, nil) })
+
+			// Ordinary claim changes the member to in_progress, which is already
+			// excluded by status. Publish a retained lease on a ready-eligible member.
+			record := f.current(t, ref(idFor("one", 3)))
+			var doc recordimage.Document
+			if err := json.Unmarshal(record.Body, &doc); err != nil {
+				t.Fatal(err)
+			}
+			head, err := storeMeta(t, f.store).Head.Uint64()
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc.Revision = model.Natural64(head + 1)
+			doc.Lease = &recordimage.ClaimLease{Principal: actor, ExpiresAt: expiry, TtlMs: model.Natural64(60000), Epoch: model.Natural64(f.lease.Epoch())}
+			record.Body, err = doc.Body()
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.publish(t, &record, lockedCheck{})
+			t.Run("before_expiry", func(t *testing.T) { check(t, beforeExpiry, nil) })
+			t.Run("expired_lease", func(t *testing.T) { check(t, expiry, driver.ErrUnsupported) })
+			// A different member now requires domain evaluation even before lease expiry.
+			setNote := func(value, key string) {
+				t.Helper()
+				cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpSetMeta, SetMeta: &model.SetMetaOp{
+					Target: ref(idFor("one", 4)), Key: "note", Value: json.RawMessage(value),
+				}}}}
+				if _, err := f.service.Apply(t.Context(), actor, cs, model.WriteMeta{Project: scope, IdempotencyKey: key}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setNote("true", "45556666777788889999000011112222")
+			t.Run("dynamic_member", func(t *testing.T) { check(t, beforeExpiry, driver.ErrUnsupported) })
+			setNote("null", "56667777888899990000111122223333")
+			t.Run("static_again", func(t *testing.T) { check(t, beforeExpiry, nil) })
+		})
+	}
+}
+
 // A continuation issued before a priority edit and an ordinary claim seeks
 // past its original tuple even when its anchor has left Ready at the new Head.
 func TestScopeReadyIndexSurvivesOrdinaryHeadAdvance(t *testing.T) {

@@ -543,13 +543,6 @@ func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta,
 	if members > q.MaxCandidates || members > q.MaxWork || depth > q.MaxDepth {
 		return out, driver.ErrDescendantFilterLimit{Limit: min(q.MaxCandidates, q.MaxWork)}
 	}
-	ids := scopeReadyMembers(q.Resources, q.Allowed)
-	if ids != nil && len(ids) == 0 {
-		if q.Grouped {
-			out.Groups = map[string]int{}
-		}
-		return out, nil
-	}
 	live := d.table("scope_ready_live_order")
 	dynamic := "SELECT 1 FROM " + live + " WHERE " + prefix + " AND dynamic<>0 LIMIT 1"
 	var marker int
@@ -567,6 +560,14 @@ func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta,
 		return out, driver.ErrUnsupported
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return out, err
+	}
+	// An empty intersection is conclusive only after the scope-wide readiness checks.
+	ids := scopeReadyMembers(q.Resources, q.Allowed)
+	if ids != nil && len(ids) == 0 {
+		if q.Grouped {
+			out.Groups = map[string]int{}
+		}
+		return out, nil
 	}
 	statement, args := d.scopeReadyStatement(meta.Incarnation, e.Generation, q, ids)
 	rows, err := d.queryScopeReady(ctx, tx, q, statement, args...)
