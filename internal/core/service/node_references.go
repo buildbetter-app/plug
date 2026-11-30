@@ -50,7 +50,6 @@ func (e *RetiredWriteReference) Unwrap() error { return e.refusal }
 
 func WithNodeReferenceAccess(authority string, access NodeReadAccess) Option {
 	return func(s *Service) {
-		s.nodeReferencesConfigured = true
 		s.nodeAuthority = authority
 		s.nodeReadAccess = access
 	}
@@ -94,7 +93,7 @@ func (s *Service) OwnsNodeReferenceLedger(store driver.Store, lease driver.Activ
 // NodeReferenceAccessConfigured reports whether the host supplied a policy for
 // marked RPCs, including an explicit choice of the stock fallback.
 func (s *Service) NodeReferenceAccessConfigured() bool {
-	return s != nil && s.nodeReferencesConfigured
+	return s != nil && s.nodeReadAccess != nil
 }
 
 // Stock binds the unmarked catalog for the duration of its exclusive lease.
@@ -103,14 +102,14 @@ func (s *Service) NodeReferenceAccessConfigured() bool {
 func (s *Service) NodeReferencesEnabled(ctx context.Context) (bool, error) {
 	// A storage-free service can supply legacy descriptors but has no ledger
 	// from which to serve history. A real store must authenticate its marker.
-	if s != nil && s.store == nil && !s.nodeReferencesConfigured {
+	if s != nil && s.store == nil && s.nodeReadAccess == nil {
 		return false, nil
 	}
 	if s == nil || s.store == nil || s.lease == nil {
 		return false, failure("internal_error", "service requires a store and active lease")
 	}
 	marked, err := s.nodeIdentityEnabled(ctx)
-	if err == nil && marked && !s.nodeReferencesConfigured {
+	if err == nil && marked && s.nodeReadAccess == nil {
 		return false, failure("authz_unavailable", "marked RPCs require node reference access")
 	}
 	return marked, err
@@ -132,7 +131,7 @@ func (s *Service) nodeIdentityEnabled(ctx context.Context) (bool, error) {
 	}
 	// A migration is a committed changeset. An empty ledger cannot contain
 	// a marker or a retained history of its removal.
-	if !s.nodeReferencesConfigured && meta.Head.IsZero() && meta.HistoryFloor.IsZero() {
+	if s.nodeReadAccess == nil && meta.Head.IsZero() && meta.HistoryFloor.IsZero() {
 		return false, nil
 	}
 	if cached := s.nodeReferenceEpoch.Load(); cached != nil && cached.incarnation == meta.Incarnation && cached.head == meta.Head && cached.floor == meta.HistoryFloor {

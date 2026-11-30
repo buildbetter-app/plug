@@ -545,6 +545,10 @@ func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 			rpc.Service
 			resolveOnly
 		}
+		policyHost := func(point service.NodeReadAccess, options ...service.Option) rpc.Service {
+			options = append(options, service.WithNodeReferenceAccess("", point))
+			return service.New(rt.Store, rt.Lease, pipeline.New(rt.Store, rt.Lease), options...)
+		}
 		manager := restore.NewManager(rt.Store, rt.Lease)
 		// The second manager has a different store handle. It cannot borrow
 		// this service's policy even when both stores report a marked epoch.
@@ -556,6 +560,10 @@ func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 			txOnly   bool
 			admitted bool
 		}{
+			{name: "nil-point-policy", domain: policyHost(nil)},
+			{name: "nil-point-policy-authenticated", domain: policyHost(nil, service.WithAuthorizationInstalled(func() bool { return true }))},
+			{name: "nil-point-policy-with-admin", domain: policyHost(nil), admin: manager},
+			{name: "explicit-unrestricted-policy", domain: policyHost(func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil }), admitted: true},
 			{name: "resolver-erased", domain: forwarded{rt.Service}},
 			{name: "policy-erased", domain: withoutPolicy{rt.Service, rt.Service}},
 			{name: "resolver-erased-with-admin", domain: forwarded{rt.Service}, admin: manager},

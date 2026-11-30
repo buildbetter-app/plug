@@ -25,7 +25,7 @@ func (s *Service) nativeWorkflowPolicy(ctx context.Context) bool {
 	if MarkedNodeRequest(ctx) {
 		return true
 	}
-	if !s.nodeReferencesConfigured {
+	if s.nodeReadAccess == nil {
 		return false
 	}
 	marked, err := s.nodeIdentityEnabled(ctx)

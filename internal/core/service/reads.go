@@ -89,7 +89,7 @@ func (s *Service) Get(ctx context.Context, by model.PrincipalRef, req GetRequest
 // point-read policy before collaboration may expose its resources.
 func (s *Service) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
 	marked, err := s.nodeIdentityEnabled(ctx)
-	if err == nil && marked && (!s.nodeReferencesConfigured || s.nodeReadAccess == nil) {
+	if err == nil && marked && s.nodeReadAccess == nil {
 		return false, failure("authz_unavailable", "current presence node authorization is unavailable")
 	}
 	return marked, err

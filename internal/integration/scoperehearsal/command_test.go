@@ -1834,7 +1834,7 @@ func TestHistoricalWorkflowNamespaceAllowsNullClaimThenMemberRename(t *testing.T
 
 			runtime := identityOntology(t, store)
 			writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
-			domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(p), service.WithNodeReferenceAccess("", nil))
+			domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(p), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil }))
 			target := model.RefByID("task-1", model.Natural64(0))
 			commit, err := domain.Update(ctx, by, service.UpdateRequest{ID: target, Slug: json.RawMessage(`"queue-renamed"`)}, model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("4", 32)})
 			if err != nil {
@@ -1907,7 +1907,7 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 	runtime := identityOntology(t, store)
 	provider := openWorkflowProvider(t, store, lease)
 	writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
-	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", nil))
+	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil }))
 	_, err = domain.Update(ctx, by, service.UpdateRequest{ID: ref, Slug: json.RawMessage(`"queue-item"`)}, model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("1", 32)})
 	if err != nil {
 		t.Fatal(err)

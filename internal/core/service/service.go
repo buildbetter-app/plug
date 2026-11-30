@@ -22,7 +22,6 @@ import (
 
 type Service struct {
 	identityVerifier             *scopemigration.IdentityVerifier
-	nodeReferencesConfigured     bool
 	unmarkedNodeLease            bool
 	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
 	nodeAuthority                string
