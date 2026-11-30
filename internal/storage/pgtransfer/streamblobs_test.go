@@ -75,21 +75,6 @@ func upgradeToStreamed(t *testing.T, path string, inline, chunked []testBlob) {
 	}
 }
 
-// sqliteCount runs a COUNT query against a closed SQLite store.
-func sqliteCount(t *testing.T, path, query string) int {
-	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var n int
-	if err = db.QueryRow(query).Scan(&n); err != nil {
-		t.Fatalf("%s: %v", query, err)
-	}
-	return n
-}
-
 // flipped returns a copy of data with its first byte changed.
 func flipped(data []byte) []byte {
 	out := bytes.Clone(data)
@@ -391,7 +376,7 @@ func TestTransferChunkedAndOversizedInlineBlobs(t *testing.T) {
 	inline := []testBlob{newTestBlob(3, 40, 6), newTestBlob(4, 20000, 7)}
 	chunked := []testBlob{newTestBlob(5, chunkBytes+1234, 8), newTestBlob(6, 0, 9)}
 	// The fixture already publishes some inline blobs of its own.
-	existing := sqliteCount(t, fx.path, `SELECT COUNT(*) FROM blobs`)
+	existing := int(sqliteCount(t, fx.path, `SELECT COUNT(*) FROM blobs`))
 	upgradeToStreamed(t, fx.path, inline, chunked)
 	// BatchBytes is far below the 20000-byte inline blob and the 1 MiB chunk, so each
 	// is an oversized single-row batch; BatchRows splits the rest.
