@@ -288,9 +288,10 @@ func (t *transaction) commitSQL(ctx context.Context, key string) error {
 	return err
 }
 
-func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (model.Changeset, error) {
+func (t *transaction) Commit(ctx context.Context, h driver.ChangesetHeader) (_ model.Changeset, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer t.terminalWhenFenced(&err)
 	zero := model.Changeset{}
 	if err := t.check(ctx); err != nil {
 		return zero, t.abortFenced(err)
@@ -613,9 +614,10 @@ func (t *transaction) writeRecords(ctx context.Context, entry model.Changeset) e
 	return flush()
 }
 
-func (t *transaction) CommitNoop(ctx context.Context, h driver.ChangesetHeader) (model.Commit, error) {
+func (t *transaction) CommitNoop(ctx context.Context, h driver.ChangesetHeader) (_ model.Commit, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer t.terminalWhenFenced(&err)
 	zero := model.Commit{}
 	if err := t.check(ctx); err != nil {
 		return zero, t.abortFenced(err)

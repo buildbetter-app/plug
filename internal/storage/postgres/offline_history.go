@@ -27,9 +27,10 @@ func (t *transaction) PrepareOfflineHistory(ctx context.Context, p driver.Restor
 	t.offlineHistory = b
 	return m, nil
 }
-func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.ChangesetHeader) (model.Changeset, error) {
+func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.ChangesetHeader) (_ model.Changeset, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer t.terminalWhenFenced(&err)
 	zero := model.Changeset{}
 	if err := t.check(ctx); err != nil {
 		return zero, t.abortFenced(err)

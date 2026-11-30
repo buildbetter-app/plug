@@ -34,14 +34,22 @@ rows. A record-guarded save takes the gate before its record FOR SHARE, and
 graph commits, offline history publication and streaming history publication
 take it before writing records, so they cannot deadlock. A restore takes SHARE
 before it reads target emptiness, so a plain checkpoint save cannot slip into
-the empty target. The gate is the table lock checkpoint DML already needs, so the
-complete-inventory and first-insert absence proofs are unchanged.
+the empty target. The gate is the table lock mode checkpoint DML already needs,
+so the complete-inventory and first-insert absence proofs are unchanged. A
+record-guarded save holds it from before its record guard instead of from its
+INSERT, which lengthens the time an inventory SHARE waiter queues behind it.
+A publication attempt that has begun checkpoint fencing is terminal: any error
+closes its transaction and releases every lock, and the original typed error is
+returned. Later calls on it return the closed-transaction error.
 
 This order does not cover concurrent multi-relation DDL. `Open`'s additive
 schema DDL and backfill, and any out-of-band `ALTER TABLE` or `CREATE INDEX`,
-take ACCESS EXCLUSIVE locks on several relations in an unrelated order. `Open`'s
-advisory lock serializes initializers with each other, not with live writers.
-Run initialization and maintenance with every writer quiesced.
+take conflicting relation lock modes on several relations in an unrelated
+order. The mode depends on the statement: `ALTER TABLE` forms can take ACCESS
+EXCLUSIVE, `CREATE INDEX` takes SHARE and `CREATE INDEX CONCURRENTLY` takes
+SHARE UPDATE EXCLUSIVE. `Open`'s advisory lock serializes initializers with
+each other, not with live writers. Run initialization and maintenance with
+every writer quiesced.
 
 Every publication holds the lease ownership key FOR KEY SHARE until SQL COMMIT.
 The unique ownership index makes acquisition and release conflict with this
@@ -112,5 +120,6 @@ boundaries, expiry, pending receipt recovery after an SQL finalizer error, and
 takeover during graph/no-op/checkpoint/finalizer writes. Two-session tests park
 a graph commit with an inventory fence, or a property build with no explicit
 inventory guard, and a record-guarded checkpoint save at the record/gate
-boundary, then require no SQLSTATE 40P01 and exact outcomes. Each scenario runs
-under one bounded context with a lease that outlives it.
+boundary, then require no SQLSTATE 40P01 and exact outcomes. A refused restore
+over a populated target must release its gate and Head and reject re-entry. Each
+scenario runs under one bounded context with a lease that outlives it.

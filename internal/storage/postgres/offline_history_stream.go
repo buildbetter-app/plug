@@ -89,7 +89,7 @@ func (s *historyStreamStage) Stage(ctx context.Context, r model.Revision, f driv
 	return s.private.Stage(ctx, r, f)
 }
 
-func (s *historyStreamStage) Publish(ctx context.Context, proof driver.OfflineHistoryStreamPublication, h driver.ChangesetHeader) (model.Changeset, error) {
+func (s *historyStreamStage) Publish(ctx context.Context, proof driver.OfflineHistoryStreamPublication, h driver.ChangesetHeader) (_ model.Changeset, err error) {
 	zero := model.Changeset{}
 	if _, err := proof.Claim(s.binding); err != nil {
 		return zero, err
@@ -97,6 +97,7 @@ func (s *historyStreamStage) Publish(ctx context.Context, proof driver.OfflineHi
 	t := s.tx
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer t.terminalWhenFenced(&err)
 	if err := t.check(ctx); err != nil {
 		return zero, t.abortFenced(err)
 	}

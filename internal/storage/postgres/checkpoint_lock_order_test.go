@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
@@ -29,9 +31,11 @@ const (
 	lockOrderDeadlock       = "40P01"
 )
 
-// lockOrderContext bounds one scenario. Its cancellation is registered first,
-// so it runs last: every fixture, transaction and gate is torn down while the
-// context is still live, and never races database/sql's cancellation rollback.
+// lockOrderContext bounds one scenario. Its manual cancellation is registered
+// first, so it runs after every fixture cleanup and a passing scenario tears
+// down against a live context. The deadline still fires independently, so a
+// scenario that runs out of budget can see its own cleanup fail; gate and pin
+// release therefore use their own fresh bounded context.
 func lockOrderContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), lockOrderBudget)
@@ -176,7 +180,7 @@ func (fx *lockOrderFixture) record(ctx context.Context, ref driver.Ref) driver.R
 // checks for a conflict and before it locks the existing row, so a parked
 // upsert holds only its table locks. A BEFORE UPDATE trigger would run later,
 // after that row lock, and would park the statement at the wrong boundary.
-func lockOrderGate(t *testing.T, ctx context.Context, s *Store, table string, id int) func(context.Context) {
+func lockOrderGate(t *testing.T, ctx context.Context, s *Store, table string, id int) func() {
 	t.Helper()
 	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`CREATE FUNCTION plug_postgres.lock_order_gate_%[1]d() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_advisory_xact_lock(%[1]d); RETURN NEW; END$$; CREATE TRIGGER lock_order_gate_%[1]d BEFORE INSERT ON plug_postgres.%[2]s FOR EACH ROW EXECUTE FUNCTION plug_postgres.lock_order_gate_%[1]d()`, id, table)); err != nil {
 		t.Fatal(err)
@@ -189,31 +193,42 @@ func lockOrderGate(t *testing.T, ctx context.Context, s *Store, table string, id
 		_ = gate.Close()
 		t.Fatal(err)
 	}
+	// Release runs under its own bounded context, so it is not tied to a
+	// scenario deadline. It is resolved only once the lock state is known: a
+	// successful unlock, or a session discarded after a failed one.
 	released := false
-	release := func(ctx context.Context) {
+	release := func() {
 		if released {
 			return
 		}
-		released = true
-		var unlocked bool
-		if err := gate.QueryRowContext(ctx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, id)).Scan(&unlocked); err != nil {
-			t.Error(err)
-		} else if !unlocked {
-			t.Errorf("gate %d was not held by the test session", id)
-		}
-		_ = gate.Close()
-	}
-	t.Cleanup(func() {
 		cleanup, done := context.WithTimeout(context.Background(), lockOrderCleanup)
 		defer done()
-		release(cleanup)
-	})
+		var unlocked bool
+		if err := gate.QueryRowContext(cleanup, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, id)).Scan(&unlocked); err != nil {
+			t.Error(err)
+			discardLockOrderConn(gate)
+		} else {
+			if !unlocked {
+				t.Errorf("gate %d was not held by the test session", id)
+			}
+			_ = gate.Close()
+		}
+		released = true
+	}
+	t.Cleanup(release)
 	return release
+}
+
+// discardLockOrderConn ends a session whose lock state is uncertain, instead of
+// returning it to the pool. Ending the backend releases its session locks.
+func discardLockOrderConn(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return sqldriver.ErrBadConn })
+	_ = conn.Close()
 }
 
 // holdLockOrderRecord pins ref's record row FOR UPDATE in a session the test
 // owns, so a writer or a record guard queues behind it deterministically.
-func holdLockOrderRecord(t *testing.T, ctx context.Context, s *Store, ref driver.Ref) func(context.Context) {
+func holdLockOrderRecord(t *testing.T, ctx context.Context, s *Store, ref driver.Ref) func() {
 	t.Helper()
 	id, err := recordKey(ref)
 	if err != nil {
@@ -223,32 +238,35 @@ func holdLockOrderRecord(t *testing.T, ctx context.Context, s *Store, ref driver
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Rollback under a fresh bounded context. It is resolved only once the
+	// outcome is known: a successful rollback, or a session discarded after a
+	// failed one, because its transaction state is then uncertain.
+	released := false
+	rollback := func() {
+		if released {
+			return
+		}
+		cleanup, done := context.WithTimeout(context.Background(), lockOrderCleanup)
+		defer done()
+		if _, err := pin.ExecContext(cleanup, `ROLLBACK`); err != nil {
+			t.Error(err)
+			discardLockOrderConn(pin)
+		} else {
+			_ = pin.Close()
+		}
+		released = true
+	}
+	t.Cleanup(rollback)
 	if _, err = pin.ExecContext(ctx, `BEGIN`); err != nil {
-		_ = pin.Close()
+		rollback()
 		t.Fatal(err)
 	}
 	var found int
 	if err = pin.QueryRowContext(ctx, `SELECT 1 FROM plug_postgres.records WHERE key=$1 FOR UPDATE`, []byte(id)).Scan(&found); err != nil {
-		_ = pin.Close()
+		rollback()
 		t.Fatal(err)
 	}
-	released := false
-	release := func(ctx context.Context) {
-		if released {
-			return
-		}
-		released = true
-		if _, err := pin.ExecContext(ctx, `ROLLBACK`); err != nil {
-			t.Error(err)
-		}
-		_ = pin.Close()
-	}
-	t.Cleanup(func() {
-		cleanup, done := context.WithTimeout(context.Background(), lockOrderCleanup)
-		defer done()
-		release(cleanup)
-	})
-	return release
+	return rollback
 }
 
 func lockOrderGateWaiting(id int) string {
@@ -398,7 +416,7 @@ func TestRecordGuardedCheckpointSaveDoesNotDeadlockInventoryCommit(t *testing.T)
 			requireNotFinished(t, "graph commit", graph)
 			requireNotFinished(t, "record-guarded save", save)
 
-			releaseRecords(ctx)
+			releaseRecords()
 			graphResult := awaitLockOrder(t, ctx, "graph commit", graph)
 			saveResult := awaitLockOrder(t, ctx, "record-guarded save", save)
 			requireNoLockOrderDeadlock(t, graphResult, saveResult)
@@ -466,7 +484,7 @@ func TestPropertyBuildCommitDoesNotDeadlockRecordGuardedCheckpointSave(t *testin
 	requireNotFinished(t, "build commit", graph)
 	requireNotFinished(t, "record-guarded save", save)
 
-	releaseRow(ctx)
+	releaseRow()
 	graphResult := awaitLockOrder(t, ctx, "build commit", graph)
 	saveResult := awaitLockOrder(t, ctx, "record-guarded save", save)
 	requireNoLockOrderDeadlock(t, graphResult, saveResult)
@@ -489,6 +507,106 @@ func TestPropertyBuildCommitDoesNotDeadlockRecordGuardedCheckpointSave(t *testin
 		t.Fatalf("build record readback=%+v", got)
 	}
 	t.Logf("LOCK_ORDER property_build=true deadlocks=0 build_sqlstate=%q save_sqlstate=%q save_outcome=%v", graphResult.state(), saveResult.state(), saveResult.err)
+}
+
+// A restore publication that finds the target populated has already taken its
+// checkpoint fences. The refusal must be terminal: it returns the exact typed
+// error and releases the checkpoints gate and Head at once. Otherwise the open
+// transaction could stage another key and wait for that key's advisory lock
+// while still holding the gate, against a saver holding the key and waiting for
+// the gate.
+func TestRefusedRestorePublicationIsTerminalAndReleasesCheckpointGate(t *testing.T) {
+	ctx := lockOrderContext(t)
+	fx := newLockOrderFixture(t, ctx)
+	const (
+		first  = "lock-order-populated"
+		second = "lock-order-staged-after-refusal"
+	)
+
+	// Restore transaction R prepares against the empty store and holds Head.
+	restore, err := fx.s.Write(ctx, fx.l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := restore.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err = restore.Lock(ctx, []driver.LockRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = restore.Head(ctx); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := restore.(driver.OfflineRestoreTx).PrepareOfflineRestore(ctx, "lock-order-restore")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A plain save of another namespace takes no Head, so it commits before R
+	// publishes and makes the target populated.
+	if _, err = fx.s.SaveCheckpoint(ctx, fx.l, first, 0, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	h := driver.ChangesetHeader{
+		Incarnation:    prepared.Incarnation,
+		Kind:           model.ChangesetRestore,
+		Method:         "offline.restore",
+		Principal:      model.PrincipalRef{Kind: "system", ID: "plug-converter"},
+		IdempotencyKey: "lock-order-restore",
+		RequestHash:    strings.Repeat("ab", 32),
+	}
+	if _, err = restore.Commit(ctx, h); !errors.Is(err, driver.ErrRestoreTargetNotEmpty) {
+		t.Fatalf("restore over a populated target=%v", err)
+	}
+
+	// R's gate and Head are gone. A different-key save and a new Head holder
+	// proceed at once; a retained SHARE or Head lock would hold them to the
+	// deadline. The probe context is cancelled after the probe transaction closes.
+	probeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	t.Cleanup(stop)
+	if cp, err := fx.s.SaveCheckpoint(probeCtx, fx.l, second, 0, []byte("second")); err != nil || cp.Generation != 1 {
+		t.Fatalf("save while the refused restore is open=%+v err=%v", cp, err)
+	}
+	probe, err := fx.s.Write(probeCtx, fx.l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := probe.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err = probe.Lock(probeCtx, []driver.LockRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = probe.Head(probeCtx); err != nil {
+		t.Fatalf("Head after the refused restore: %v", err)
+	}
+
+	// The refused transaction is closed: it cannot stage another key or publish.
+	if err := restore.(driver.CheckpointGuardTx).ExpectCheckpoint(ctx, second, 0); !errors.Is(err, driver.ErrTxClosed) {
+		t.Fatalf("ExpectCheckpoint on the refused restore=%v", err)
+	}
+	if err := restore.(driver.CheckpointWriteTx).StageCheckpoint(ctx, second, 0, []byte("late")); !errors.Is(err, driver.ErrTxClosed) {
+		t.Fatalf("StageCheckpoint on the refused restore=%v", err)
+	}
+	if _, err := restore.Commit(ctx, h); !errors.Is(err, driver.ErrTxClosed) {
+		t.Fatalf("Commit on the refused restore=%v", err)
+	}
+
+	// Nothing was published by R, and both saves are durable.
+	if got := fx.meta(ctx); !got.Head.IsZero() {
+		t.Fatalf("refused restore moved head to %v", got.Head)
+	}
+	for key, want := range map[string]string{first: "first", second: "second"} {
+		cp, err := fx.s.LoadCheckpoint(ctx, key)
+		if err != nil || cp.Generation != 1 || string(cp.Payload) != want {
+			t.Fatalf("checkpoint %s readback=%+v err=%v", key, cp, err)
+		}
+	}
+	t.Logf("LOCK_ORDER refused_restore_terminal=true")
 }
 
 // A writer that is already inside its first insert of an unlisted namespace
@@ -533,7 +651,7 @@ func TestInventoryFenceSeesRecordGuardedFirstInsert(t *testing.T) {
 			requireNotFinished(t, "inventory commit", graph)
 			requireNotFinished(t, "first insert", save)
 
-			releaseInsert(ctx)
+			releaseInsert()
 			saveResult := awaitLockOrder(t, ctx, "first insert", save)
 			graphResult := awaitLockOrder(t, ctx, "inventory commit", graph)
 			requireNoLockOrderDeadlock(t, graphResult, saveResult)

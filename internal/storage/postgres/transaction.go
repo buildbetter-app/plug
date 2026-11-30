@@ -45,6 +45,10 @@ type transaction struct {
 	done              chan struct{}
 	commitEntered     *bool
 
+	// checkpointFenced marks the first checkpoint lock acquisition of a
+	// publication attempt. After it, any publication error closes the SQL
+	// transaction: see terminalWhenFenced.
+	checkpointFenced          bool
 	checkpointGuards          map[string]uint64
 	checkpointInventory       map[string]uint64
 	checkpointWrites          map[string]driver.Checkpoint
