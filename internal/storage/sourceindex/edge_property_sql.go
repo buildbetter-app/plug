@@ -88,13 +88,26 @@ func (d Dialect) propertyProviders(ctx context.Context, q SQL) (map[string]uint6
 	return out, rows.Err()
 }
 
+// LockPropertyInventory takes the PostgreSQL checkpoint inventory gate in
+// SHARE mode through transaction end. Every checkpoint writer takes at least
+// ROW EXCLUSIVE on the same table, so SHARE excludes any concurrent insertion
+// of an unlisted namespace and any generation change. A caller must acquire
+// the gate before it locks any record row: the driver's canonical order is
+// checkpoint key advisory locks, then this table gate, then record rows. The
+// other SQL backend already serializes writers with BEGIN IMMEDIATE.
+func (d Dialect) LockPropertyInventory(ctx context.Context, tx SQL) error {
+	if d != Postgres {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "LOCK TABLE plug_postgres.checkpoints IN SHARE MODE")
+	return err
+}
+
 // FencePropertyInventory also authenticates absence: the table lock excludes
 // a checkpoint writer introducing an unlisted namespace before publication.
 func (d Dialect) FencePropertyInventory(ctx context.Context, tx SQL, expected map[string]uint64) error {
-	if d == Postgres {
-		if _, err := tx.ExecContext(ctx, "LOCK TABLE plug_postgres.checkpoints IN SHARE MODE"); err != nil {
-			return err
-		}
+	if err := d.LockPropertyInventory(ctx, tx); err != nil {
+		return err
 	}
 	gens, err := d.propertyProviders(ctx, tx)
 	if err != nil {
@@ -274,11 +287,11 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 		}
 		// PostgreSQL Head serializes graph commits, while checkpoint-only
 		// saves can insert an entirely new namespace. Fence that inventory
-		// through commit; the other SQL backend already holds BEGIN IMMEDIATE.
-		if d == Postgres {
-			if _, err := tx.ExecContext(ctx, "LOCK TABLE plug_postgres.checkpoints IN SHARE MODE"); err != nil {
-				return err
-			}
+		// through commit. The PostgreSQL writer already took this gate before
+		// staging record rows, so this acquisition is a same-transaction no-op
+		// that keeps direct callers fenced.
+		if err := d.LockPropertyInventory(ctx, tx); err != nil {
+			return err
 		}
 		gens, err := d.propertyProviders(ctx, tx)
 		if err != nil {

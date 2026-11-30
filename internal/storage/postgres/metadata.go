@@ -119,6 +119,12 @@ func (s *Store) saveCheckpoint(ctx context.Context, lease driver.ActiveLease, ke
 		return zero, err
 	}
 	if guard != nil {
+		// A guard locks record rows. Take the checkpoints table gate first, in
+		// the canonical order documented in checkpoint_guard.go, so a graph
+		// commit holding the inventory gate cannot deadlock with this save.
+		if err = lockCheckpointWrites(ctx, tx); err != nil {
+			return zero, err
+		}
 		if err = guard(tx); err != nil {
 			return zero, err
 		}

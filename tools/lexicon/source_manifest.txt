@@ -2661,6 +2661,7 @@ internal/storage/postgres/b05_expired_renew_test.go
 internal/storage/postgres/b05_persisted_clock_test.go
 internal/storage/postgres/boundaries_test.go
 internal/storage/postgres/checkpoint_guard.go
+internal/storage/postgres/checkpoint_lock_order_test.go
 internal/storage/postgres/checkpoint_mutation.go
 internal/storage/postgres/child_ids.go
 internal/storage/postgres/child_ids_test.go

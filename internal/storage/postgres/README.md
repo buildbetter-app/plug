@@ -26,6 +26,14 @@ data lock set; successful publication alone advances it. One SQL transaction
 publishes records, tombstones, versions, blobs, derived rows, predicate bumps,
 the complete changeset and any replay receipt.
 
+Checkpoint state follows one lock order: the lease fence and Head, then the
+per-key advisory locks in key order, then the checkpoints table gate (SHARE for
+a complete-inventory fence or property build, ROW EXCLUSIVE for a writer), then
+record rows. A record-guarded save takes the gate before its record FOR SHARE,
+and a graph commit takes the gate before writing records, so the two cannot
+deadlock. The gate is the table lock checkpoint DML already needs, so the
+complete-inventory and first-insert absence proofs are unchanged.
+
 Every publication holds the lease ownership key FOR KEY SHARE until SQL COMMIT.
 The unique ownership index makes acquisition and release conflict with this
 fence, while expiry-only renewal uses its reserved connection independently.
@@ -92,4 +100,6 @@ memory store. The image is
 Additional tests cover reopen persistence, independent SQL sessions, a late
 engine error rolling back every data family, 24 concurrent snapshots, numeric
 boundaries, expiry, pending receipt recovery after an SQL finalizer error, and
-takeover during graph/no-op/checkpoint/finalizer writes.
+takeover during graph/no-op/checkpoint/finalizer writes. Two-session tests park
+a graph commit with an inventory fence and a record-guarded checkpoint save at
+the record/gate boundary, then require no SQLSTATE 40P01 and exact outcomes.
