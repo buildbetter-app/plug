@@ -12,7 +12,10 @@ import (
 // DurableSQLTables lists the permanent application tables expected in an ordinary
 // SQLite or PostgreSQL fixture. Check this inventory independently of the driver
 // DDL. SQLite's active_lease and PostgreSQL's lease and locks are coordination
-// state. SQLite's optional streamed-restore format has an additional blob table.
+// state. SQLite's optional streamed-restore format has an additional blob_chunks
+// table, created only by a restore that writes a chunked blob, so an ordinary
+// SQLite fixture lacks it. The PostgreSQL schema always creates its two chunk
+// tables, stream_blobs and blob_chunks, whatever the store holds.
 func DurableSQLTables(t testing.TB, engine string) []string {
 	t.Helper()
 	tables := []string{
@@ -26,7 +29,7 @@ func DurableSQLTables(t testing.TB, engine string) []string {
 	case "sqlite":
 		return append(tables, "objects", "key_history", "replays")
 	case "postgres":
-		return append(tables, "states", "receipts")
+		return append(tables, "states", "receipts", "stream_blobs", "blob_chunks")
 	default:
 		t.Fatalf("unsupported SQL fixture engine %q", engine)
 		return nil
