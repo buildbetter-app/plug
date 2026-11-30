@@ -27,9 +27,10 @@ func (t *transaction) PrepareOfflineHistory(ctx context.Context, p driver.Restor
 	t.offlineHistory = b
 	return m, nil
 }
-func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.ChangesetHeader) (model.Changeset, error) {
+func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.ChangesetHeader) (_ model.Changeset, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer t.terminalWhenFenced(&err)
 	zero := model.Changeset{}
 	if err := t.check(ctx); err != nil {
 		return zero, t.abortFenced(err)
@@ -37,10 +38,14 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	if !t.hasHead || t.offlineHistory == nil {
 		return zero, fmt.Errorf("history commit requires prepared offline capability and Head")
 	}
-	if err := t.restoreEmpty(ctx); err != nil {
-		return zero, err
-	}
-	if err := t.validateChanges(ctx, h.Changes); err != nil {
+	// Everything that depends only on the staged transaction and the header runs
+	// before any checkpoint fence is taken: the shape of the declared changes, the
+	// predicate bumps, the source-plane import, and the prepared history's own
+	// header, actor and final-image checks. A refusal here has taken no checkpoint
+	// lock, so it returns its exact error and leaves the transaction usable, as it
+	// did before checkpoint fencing existed. Once restoreEmptyFenced begins, any
+	// error is terminal (see terminalWhenFenced).
+	if err := t.checkChangeShape(h.Changes); err != nil {
 		return zero, err
 	}
 	if err := t.validatePredicates(ctx); err != nil {
@@ -67,6 +72,15 @@ func (t *transaction) CommitOfflineHistory(ctx context.Context, h driver.Changes
 	}
 	plan, err := t.offlineHistory.Finalize(h, tail, t.acquired, bumps)
 	if err != nil {
+		return zero, err
+	}
+	// From here the publication is fenced: the lease, the guarded checkpoint keys,
+	// the checkpoints gate, then the authoritative target-empty proof. The revision
+	// check of validateChanges reads the target, so it follows that proof.
+	if err := t.restoreEmptyFenced(ctx); err != nil {
+		return zero, err
+	}
+	if err := t.validateChanges(ctx, h.Changes); err != nil {
 		return zero, err
 	}
 	// All validation precedes engine writes. A failure below closes and rolls back
