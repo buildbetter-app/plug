@@ -12,6 +12,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 type workflowClaimNextFacts struct {
@@ -296,4 +298,62 @@ func TestWorkflowClaimCurrentProjectDenialPrecedesMutation(t *testing.T) {
 	if err != nil || item.Claim != nil || item.Status != "open" {
 		t.Fatalf("denied direct workflow claim mutated provider state: %+v err=%v", item, err)
 	}
+}
+
+func TestScopedClaimCandidatesUseSelectedModifyGrant(t *testing.T) {
+	ctx := t.Context()
+	f := newWorkflowClaimNextFixture(t)
+	member := model.RefByID("member", "0")
+	_, err := conformance.Seed(ctx, f.store, f.lease, driver.ChangesetHeader{Time: f.now}, []conformance.FixtureChange{{
+		Ref: member, Kind: "bead", Op: model.OpCreate,
+		Body: []byte(`{"id":"member","name":"Member","type":"issue","fields":{"status":"todo"}}`),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := service.ClaimNextRequest{Project: "project", Scope: &service.ScopeSelector{Type: "project", ID: "migrated-project"}}
+	const commitment = "selected-members"
+	item := service.Bead{ID: member.ID, Kind: "bead"}
+	g := f.app.Service
+	g.readyCandidates = func(_ context.Context, _ model.PrincipalRef, r service.ReadyRequest, _ driver.Reader) ([]service.Bead, error) {
+		if r.Scope != req.Scope || r.ScopeCommitment != commitment {
+			t.Fatalf("terminal probe did not bind the selected scope: %+v", r)
+		}
+		return []service.Bead{item}, nil
+	}
+	check := func(by model.PrincipalRef, want bool) {
+		t.Helper()
+		reader, _, closeReader, err := g.current(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeReader()
+		view := reader.Snapshot()
+		page := service.BeadPage{Items: []service.Bead{item}, AsOf: service.AsOf{Revision: *view.At, Incarnation: view.Incarnation}, ScopeCommitment: commitment}
+		i, err := g.nextClaimNextCandidate(ctx, by, req, page, 0)
+		if err != nil || (i == 0) != want {
+			t.Fatalf("live member permit = %d, want allowed=%t: %v", i, want, err)
+		}
+		ready, err := g.claimNextReadyProbe(by, req, commitment)(ctx, reader)
+		if err != nil || ready != want {
+			t.Fatalf("terminal member permit = %t, want %t: %v", ready, want, err)
+		}
+	}
+	check(f.by, true)
+	restricted := f.by
+	restricted.Caveats = map[string]any{"refs": []model.Ref{model.RefByID("other-member", "0")}}
+	check(restricted, false)
+	// Imported targets require their authenticated physical route before the
+	// same per-member modify grant can authorize them in the selected scope.
+	item = service.Bead{ID: "workflow:item/imported", Kind: "workflow.item", Project: "legacy-partition"}
+	imported := &importedReadDelegate{workflowReadDelegate: &workflowReadDelegate{item: item}, partition: item.Project}
+	g.delegate = imported
+	check(f.by, true)
+	imported.partition = "foreign-partition"
+	check(f.by, false)
+	imported.partition = item.Project
+	f.revoke(t)
+	check(f.by, false)
+	item = service.Bead{ID: member.ID, Kind: "bead"}
+	check(f.by, false)
 }

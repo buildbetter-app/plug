@@ -34,6 +34,60 @@ func getRecord(ctx context.Context, r pointReader, id, kind string) (driver.Reco
 	return rows[0], nil
 }
 
+// ScopeProjects is the immutable correspondence between cutover target IDs
+// and the legacy routing keys needed by the installed authorization and
+// workflow adapters. Newly created targets route by their immutable ID.
+type ScopeProjects struct {
+	projects map[string]string
+	names    map[string]bool
+}
+
+// ReadScopeProjects binds only the selector routing dictionary at lease
+// acquisition. The mapping also contains historical rows, so reading or
+// decoding it on a page or claim would make that operation corpus-sized.
+func ReadScopeProjects(ctx context.Context, reader driver.Reader, epoch *Commitment) (*ScopeProjects, error) {
+	if epoch == nil || reader.Snapshot().Incarnation != epoch.Pins.Incarnation {
+		return nil, fmt.Errorf("scope routing requires the authenticated migration")
+	}
+	row, err := getRecord(ctx, reader, MappingID, "migration")
+	if err != nil {
+		return nil, err
+	}
+	if row.Revision != model.Natural64(epoch.Revision) || bytesHash(row.Body) != epoch.MappingDigest {
+		return nil, fmt.Errorf("scope routing differs from the sealed migration mapping")
+	}
+	var image struct {
+		Bindings []Binding `json:"bindings"`
+	}
+	if err := json.Unmarshal(row.Body, &image); err != nil {
+		return nil, err
+	}
+	routes := &ScopeProjects{projects: make(map[string]string, len(image.Bindings)), names: make(map[string]bool, len(image.Bindings))}
+	for _, binding := range image.Bindings {
+		id, name := binding.Target.ID, binding.SourceName
+		if !named(id) || !named(name) || routes.projects[id] != "" || routes.names[name] {
+			return nil, fmt.Errorf("ambiguous archived scope routing")
+		}
+		routes.projects[id] = name
+		routes.names[name] = true
+	}
+	return routes, nil
+}
+
+func (r *ScopeProjects) Project(id string) (string, bool) {
+	if r == nil || !named(id) {
+		return "", false
+	}
+	if name, ok := r.projects[id]; ok {
+		return name, true
+	}
+	// Do not interpret a newly created ID as another target's legacy name.
+	if r.names[id] {
+		return "", false
+	}
+	return id, true
+}
+
 func eachRecord(ctx context.Context, r driver.Reader, kind string, visit func(driver.Record) error) error {
 	var cursor *driver.Cursor
 	for {
@@ -500,7 +554,7 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 		}
 		return status, nil
 	}
-	return scopeclosure.ResolveOverlaysWithStatus(ctx, snapshot, binding, nodes, edges, scopeclosure.DefaultLimits(), resolveStatus)
+	return scopeclosure.ResolveOverlaysWithStatus(ctx, snapshot, binding, nodes, edges, scopeclosure.PublicationLimits(), resolveStatus)
 }
 
 func (r *Replay) targetWorkflows() map[string]string {

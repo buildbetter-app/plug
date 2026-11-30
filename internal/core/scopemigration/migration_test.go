@@ -610,6 +610,28 @@ func TestReopenedReaderUsesPublishedMembershipAfterMove(t *testing.T) {
 			t.Fatal("accepted a marker without the matching changeset")
 		}
 	})
+	t.Run("sealed scope routing", func(t *testing.T) {
+		routes, err := ReadScopeProjects(ctx, atR, &plan.Commitment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range plan.Mapping {
+			if project, ok := routes.Project(entry.Target.ID); !ok || project != entry.SourceName {
+				t.Fatalf("scope %q routes to %q, want %q", entry.Target.ID, project, entry.SourceName)
+			}
+			if _, ok := routes.Project(entry.SourceName); ok {
+				t.Fatalf("legacy name %q accepted as a new target's routing key", entry.SourceName)
+			}
+		}
+		if project, ok := routes.Project("new-scope-id"); !ok || project != "new-scope-id" {
+			t.Fatalf("new scope route = %q, %t", project, ok)
+		}
+		tampered := plan.Commitment
+		tampered.MappingDigest = bytesHash([]byte("different mapping"))
+		if _, err := ReadScopeProjects(ctx, atR, &tampered); err == nil {
+			t.Fatal("unbound migration mapping supplied routing context")
+		}
+	})
 	for _, floor := range []model.Revision{r8, r9} {
 		short := raisedFloor{Store: store, floor: floor}
 		_, _, err := ReadOverlayBindings(ctx, short, atR, snap)

@@ -88,6 +88,8 @@ func DefaultCallerSource(epoch model.Revision) CallerSource {
 // remain owned by the caller. Provider is an existing authentication provider;
 // this package never provisions credentials or accepts an actor field.
 type Config struct {
+	// CursorKey is the host signing key shared by restarted public RPC services.
+	CursorKey      []byte
 	Store          driver.Store
 	Lease          driver.ActiveLease
 	Provider       authn.Provider
@@ -216,10 +218,10 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 		return nil, err
 	}
 	server, err := rpc.NewForLease(ctx, registry, rpc.Config{
-		Incarnation: meta.Incarnation, DefaultProject: config.DefaultProject,
+		Incarnation: meta.Incarnation, DefaultProject: config.DefaultProject, CursorKey: config.CursorKey,
 		AuthMode: "authenticated", OntologyRevision: model.Natural64(1),
-		TypedScopes: domain.TypedScopesEnabled,
-		Visible:     checker.Visible,
+		ScopeProject: domain.ScopeProject,
+		Visible:      checker.Visible,
 	})
 	if err != nil {
 		return nil, err

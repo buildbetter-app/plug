@@ -8,12 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 const maxCursorBytes = 16384
@@ -150,9 +150,8 @@ func validScopeOrder(call Call, commitment, token string) bool {
 	if token == "" {
 		return true
 	}
-	rank, err := strconv.ParseInt(token, 10, 64)
-	return call.Method == "bead.ready" && call.Meta.Scope != nil && commitment != "" &&
-		err == nil && rank > 0 && token == strconv.FormatInt(rank, 10)
+	_, err := driver.ParseScopeReadyPosition(token)
+	return call.Method == "bead.ready" && call.Meta.Scope != nil && commitment != "" && err == nil
 }
 
 func (c *pageCodec) decode(call Call, p serviceParams) (*service.PagePosition, error) {

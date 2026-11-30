@@ -80,7 +80,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	effective := s.ontology.effective(req.Project)
 	candidates := map[string]candidate{}
 	accept := func(bead Bead) error {
-		if bead.Project != req.Project || bead.Type != ontology.GateType {
+		if bead.Type != ontology.GateType || req.Scope == nil && bead.Project != req.Project {
 			return nil
 		}
 		closed, _ := effective.SlotStatus(bead.Type, ontology.Close)
@@ -130,11 +130,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	for {
 		if scoped != nil {
 			for _, row := range scoped {
-				doc, err := decode(row.record)
-				if err != nil {
-					return BeadPage{}, err
-				}
-				bead, err := beadValue(storedBead{row.record, doc})
+				bead, err := beadValue(row)
 				if err != nil {
 					return BeadPage{}, err
 				}

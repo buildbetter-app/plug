@@ -282,16 +282,34 @@ func CheckGenerations(want, got map[string]uint64) error {
 	return nil
 }
 
-// EndpointKey uses only the declared admission inputs, independently of other
-// node fields, edge properties or transient store revisions.
+type endpointAdmission struct {
+	Project string
+	State   driver.EdgePropertyEndpoint
+	// Removing the last embedded membership still changes the closure, even
+	// when the replacement has no links and could otherwise look neutral.
+	Relations bool `json:",omitempty"`
+}
+
+// HasScopeRelations reports whether this source can change scope topology.
+func HasScopeRelations(s driver.EdgePropertySource) bool {
+	if s.Relation != "" {
+		return true
+	}
+	for _, link := range s.Links {
+		if link.Relation != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// EndpointKey retains admission inputs and whether this anchor supplied
+// membership relations. Ordinary rows keep their existing token encoding.
 func EndpointKey(s driver.EdgePropertySource) string {
 	if s.Endpoint == nil || s.Endpoint.Type == "" || s.Endpoint.Status == "" {
 		return ""
 	}
-	raw, _ := json.Marshal(struct {
-		Project string
-		State   driver.EdgePropertyEndpoint
-	}{s.Project, *s.Endpoint})
+	raw, _ := json.Marshal(endpointAdmission{Project: s.Project, State: *s.Endpoint, Relations: HasScopeRelations(s)})
 	return string(raw)
 }
 func HasRelationIndexes(c driver.EdgePropertyCatalog) bool {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -762,4 +763,104 @@ func TestHistoricalQueryLongValuesPublishBackfillAndReopen(t *testing.T) {
 	}
 	backfilled := openTest(t, dsn)
 	t.Run("backfilled", func(t *testing.T) { check(t, backfilled) })
+}
+
+func TestRetainedMigrationInventory(t *testing.T) {
+	ctx := t.Context()
+	store := openTest(t, freshDSN(t))
+	lease := testLease(t, store)
+	gone := model.RefByKey("removed\x00record")
+	live := testRef("live")
+	first, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+		{Ref: gone, Kind: "old-kind", Op: model.OpCreate, Body: []byte(`{"name":"first"}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+		{Ref: gone, Kind: "old-kind", Op: model.OpDelete},
+		{Ref: live, Kind: "new-kind", Op: model.OpCreate, Body: []byte(`{"name":"second"}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type physicalInventory interface {
+		RetainedImageDigest(context.Context) (string, error)
+		VisitRetainedVersionRefs(context.Context, func(model.Ref, string) error) error
+	}
+	before := testRead(t, store, &first.Revision).(physicalInventory)
+	// The migration planner asks the checkpoint inventory, not a plain reader.
+	checkpoint, err := store.ReadCheckpointInventory(ctx, driver.View{At: &last.Revision, Incarnation: last.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer checkpoint.Close()
+	after := checkpoint.(physicalInventory)
+	checkRefs := func(view physicalInventory, want map[string]string) {
+		t.Helper()
+		found := make(map[string]string)
+		err := view.VisitRetainedVersionRefs(ctx, func(ref model.Ref, kind string) error {
+			key, err := recordKey(ref)
+			if err != nil {
+				return err
+			}
+			if _, duplicate := found[key]; duplicate {
+				t.Fatalf("duplicate retained identity %q", key)
+			}
+			found[key] = kind
+			return nil
+		})
+		if err != nil || !reflect.DeepEqual(found, want) {
+			t.Fatalf("retained identities %v, want %v: %v", found, want, err)
+		}
+	}
+	goneKey, _ := recordKey(gone)
+	liveKey, _ := recordKey(live)
+	checkRefs(before, map[string]string{goneKey: "old-kind"})
+	checkRefs(after, map[string]string{goneKey: "old-kind", liveKey: "new-kind"})
+
+	// Independent one-commit oracle: frame the exact stored bytes with the
+	// same byte boundaries as an archived SQLite source.
+	raw := func(query string, args ...any) []byte {
+		t.Helper()
+		var value []byte
+		if err := store.db.QueryRowContext(ctx, query, args...).Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	change := raw("SELECT value FROM plug_postgres.changesets WHERE revision=$1", first.Revision.String())
+	version := raw("SELECT value FROM plug_postgres.versions WHERE key=$1 AND revision=$2", []byte(goneKey), first.Revision.String())
+	revision, err := first.Revision.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	digits := []byte(fmt.Sprintf("%020d", revision))
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte("changesets"), nil, digits, change, []byte("versions"), []byte(goneKey), digits, version} {
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(part))))
+		h.Write(part)
+	}
+	old, err := before.RetainedImageDigest(ctx)
+	if want := fmt.Sprintf("%x", h.Sum(nil)); err != nil || old != want {
+		t.Fatalf("pinned digest %q, want %q: %v", old, want, err)
+	}
+	current, err := after.RetainedImageDigest(ctx)
+	if err != nil || old == current {
+		t.Fatalf("distinct revision digests %q %q: %v", old, current, err)
+	}
+	// A whitespace-only edit preserves the decoded version. The physical seal
+	// must detect it while a reader already pinned to the old image stays stable.
+	if _, err := store.db.ExecContext(ctx, "UPDATE plug_postgres.versions SET value=value||$1 WHERE key=$2 AND revision=$3", []byte(" "), []byte(goneKey), first.Revision.String()); err != nil {
+		t.Fatal(err)
+	}
+	reopened := testRead(t, store, &first.Revision).(physicalInventory)
+	edited, err := reopened.RetainedImageDigest(ctx)
+	if err != nil || edited == old {
+		t.Fatalf("physical edit did not change fresh digest %q: %v", edited, err)
+	}
+	pinned, err := before.RetainedImageDigest(ctx)
+	if err != nil || pinned != old {
+		t.Fatalf("pinned digest changed to %q: %v", pinned, err)
+	}
 }

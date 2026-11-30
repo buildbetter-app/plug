@@ -56,6 +56,29 @@ func TestScopeDeclarationsCompileEffectiveOverlayAndDetach(t *testing.T) {
 	}
 }
 
+func TestScopeQueriesResolveOneDeclaredRelation(t *testing.T) {
+	doc := scopeDefinition()
+	placement := doc.ScopeRelations["placement"]
+	for _, ambiguous := range []bool{false, true} {
+		if ambiguous {
+			// Disjoint source types can legally choose different relations to
+			// the same target. A public query spanning both cannot guess one.
+			doc.Types["other"] = doc.Types["issue"]
+			other := placement
+			other.SourceTypes = []string{"other"}
+			doc.ScopeRelations["alternate"] = other
+		}
+		snapshot, problems := Compile(doc, nil, nil)
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		name, ok := snapshot.Effective("").UniqueScopeRelation("portfolio")
+		if ambiguous && (ok || name != "") || !ambiguous && (!ok || name != "placement") {
+			t.Fatalf("ambiguous=%t relation=%q ok=%t", ambiguous, name, ok)
+		}
+	}
+}
+
 func TestScopeDeclarationsRefuseAmbiguityAndUntypedRules(t *testing.T) {
 	for _, tc := range []struct {
 		name string

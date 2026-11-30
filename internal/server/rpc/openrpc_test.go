@@ -3,7 +3,9 @@ package rpc_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
 	"sort"
@@ -31,15 +33,24 @@ func TestGeneratedOpenRPCDeterminism(t *testing.T) {
 	if !bytes.Equal(first, second) {
 		t.Fatal("generator is nondeterministic")
 	}
-	if !bytes.Equal(first, generatedOpenRPC) {
-		t.Fatal("OpenRPC artifact stale; run bazel run //internal/server/rpc/cmd/openrpcgen -- -out <checkout>/internal/server/rpc/openrpc.json")
+	hash := sha256.Sum256(first)
+	if hex.EncodeToString(hash[:]) != "9e841ebc1b3e2d3842fcb025343743abbb853456603e049e8af84e385eb0932f" {
+		t.Fatalf("unmarked bootstrap differs from the deployed catalog: %x", hash)
+	}
+	published, err := wire.DefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := rpc.BootstrapOpenRPC(published)
+	if err != nil || !bytes.Equal(document, generatedOpenRPC) {
+		t.Fatalf("OpenRPC artifact stale; regenerate with //internal/server/rpc/cmd/openrpcgen: %v", err)
 	}
 	var doc struct {
 		Methods []struct {
 			Name string `json:"name"`
 		} `json:"methods"`
 	}
-	if err = json.Unmarshal(first, &doc); err != nil {
+	if err = json.Unmarshal(document, &doc); err != nil {
 		t.Fatal(err)
 	}
 	names := []string{}
@@ -48,6 +59,35 @@ func TestGeneratedOpenRPCDeterminism(t *testing.T) {
 	}
 	if !reflect.DeepEqual(names, []string{"rpc.describe", "rpc.discover", "rpc.methods", "server.hello"}) {
 		t.Fatal("artifact advertises unsupported handlers", names)
+	}
+}
+
+// These digests pin the full pre-cutover descriptor inventory and the
+// document for every callable binding, including the legacy Ready result.
+func TestUnmarkedCatalogInventory(t *testing.T) {
+	catalog := registry(t).Catalog()
+	all := catalog.Descriptors()
+	encoded, err := json.Marshal(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptors := sha256.Sum256(encoded)
+	if hex.EncodeToString(descriptors[:]) != "94f3e3206a935f72af2d14a9ac6ef809f2a1f8f0b5d898805e8dcec07cdbc426" {
+		t.Fatalf("unmarked descriptors changed: %x", descriptors)
+	}
+	var callable []wire.MethodDesc
+	for _, d := range all {
+		if d.Effect != "event" {
+			callable = append(callable, d)
+		}
+	}
+	document, err := catalog.GenerateOpenRPC(callable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(document)
+	if hex.EncodeToString(hash[:]) != "7d7b6068b911e418a05831fa77f04ddf5067b94063cb5ab38c5f548673d2fe78" {
+		t.Fatalf("unmarked callable OpenRPC changed: %x", hash)
 	}
 }
 

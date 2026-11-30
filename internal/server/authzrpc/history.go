@@ -112,7 +112,7 @@ func (c *Checker) authorizeNodeReference(ctx context.Context, by model.Principal
 	if err != nil {
 		return err
 	}
-	allowed, err := c.readDecision(ctx, r, by, "bead.get", ref)
+	allowed, err := c.nodePointDecision(ctx, by, r, ref)
 	if err != nil {
 		return err
 	}
@@ -120,6 +120,25 @@ func (c *Checker) authorizeNodeReference(ctx context.Context, by model.Principal
 		return notFound()
 	}
 	return c.ValidateReadAuthorityBinding(ctx, by, binding)
+}
+
+func (c *Checker) nodePointDecision(ctx context.Context, by model.PrincipalRef, r driver.Reader, ref model.Ref) (bool, error) {
+	project, imported, scoped := service.ScopedWorkflowPoint(ctx, ref)
+	if !scoped {
+		return c.readDecision(ctx, r, by, "bead.get", ref)
+	}
+	caller, err := c.callerFor(ctx, by)
+	if err != nil {
+		return false, authzError(err)
+	}
+	authority, err := c.load(ctx, r, caller)
+	if err != nil {
+		return false, hierarchyUnavailable()
+	}
+	if imported {
+		return c.sourceAccessBound(ctx, caller, authority, ref, project, authz.Read, "bead.get")
+	}
+	return c.workflowRead(ctx, caller, authority, "bead.get", project)
 }
 
 func (c *Checker) authorizeWriteNodeReference(ctx context.Context, by model.PrincipalRef, r driver.Reader, ref model.Ref, method string) error {

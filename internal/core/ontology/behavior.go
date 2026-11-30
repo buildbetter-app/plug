@@ -2,6 +2,7 @@ package ontology
 
 import (
 	"cmp"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -266,6 +267,82 @@ func (a ReadyTuple) Compare(b ReadyTuple) int {
 		}
 		return n
 	})
+}
+
+// StorageKey orders persisted Ready tuples by unsigned byte comparison. Each
+// scalar has a self-delimiting encoding so a following field cannot affect
+// comparison of unequal values. Only the value changes direction in DESC.
+func (a ReadyTuple) StorageKey() []byte {
+	var key []byte
+	for _, v := range a {
+		key = appendOrderText(key, v.kind)
+		var flags byte
+		if v.desc {
+			flags = 2
+		}
+		if v.missing {
+			flags++
+		}
+		key = append(key, flags)
+		start := len(key)
+		switch v.kind {
+		case "number":
+			key = v.number.appendOrderKey(key)
+		case "time":
+			// Stored instants have no process-local monotonic clock.
+			key = binary.BigEndian.AppendUint64(key, uint64(v.instant.Unix())^(1<<63))
+			key = binary.BigEndian.AppendUint32(key, uint32(v.instant.Nanosecond()))
+		default:
+			key = appendOrderText(key, v.text)
+		}
+		if v.desc {
+			invertOrderBytes(key[start:])
+		}
+	}
+	return key
+}
+
+// An embedded zero sorts above the two-byte terminator.
+func appendOrderText(dst []byte, text string) []byte {
+	for i := 0; i < len(text); i++ {
+		dst = append(dst, text[i])
+		if text[i] == 0 {
+			dst = append(dst, 0xff)
+		}
+	}
+	return append(dst, 0, 0)
+}
+
+func invertOrderBytes(data []byte) {
+	for i := range data {
+		data[i] = ^data[i]
+	}
+}
+
+func (d decimal) appendOrderKey(dst []byte) []byte {
+	dst = append(dst, byte(1+d.sign))
+	if d.sign == 0 {
+		return dst
+	}
+	start := len(dst)
+	// Compare the arbitrary-precision signed exponent by absolute byte
+	// length and then by big-endian magnitude. It can exceed int64.
+	dst = append(dst, byte(1+d.magnitude.Sign()))
+	exponent := len(dst)
+	magnitude := d.magnitude.Bytes()
+	dst = binary.BigEndian.AppendUint64(dst, uint64(len(magnitude)))
+	dst = append(dst, magnitude...)
+	if d.magnitude.Sign() < 0 {
+		invertOrderBytes(dst[exponent:])
+	}
+	// Canonical significant digits are ASCII. A zero byte sorts before an
+	// additional digit, exactly as for a string prefix in decimal.compare.
+	dst = append(dst, d.digits...)
+	dst = append(dst, 0)
+	if d.sign < 0 {
+		invertOrderBytes(dst[start:])
+	}
+	return dst
 }
 
 // Beads keeps orchestration and infrastructure rows out of default ready work.

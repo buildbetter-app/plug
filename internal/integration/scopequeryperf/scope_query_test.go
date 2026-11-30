@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -12,12 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // The benchmark enters through the guarded public read service. The fixture's
@@ -117,8 +122,7 @@ func (f *fixture) expected(cohort, visibility string) ([]string, map[string]int)
 }
 
 type measure struct {
-	elapsed                    []time.Duration
-	members, visited, returned int
+	elapsed []time.Duration
 }
 
 func (m measure) report(t *testing.T, name string, budget time.Duration) {
@@ -136,7 +140,7 @@ func (m measure) report(t *testing.T, name string, budget time.Duration) {
 			verdict = "MISS"
 		}
 	}
-	t.Logf("SCOPE_QUERY case=%s operation=%s samples=%d p50_ms=%.3f p95_ms=%.3f target_ms=%.3f target_status=%s member_candidates=%d ready_candidates=%d returned=%d", t.Name(), name, n, float64(m.elapsed[(n-1)/2].Microseconds())/1000, float64(p95.Microseconds())/1000, float64(budget.Microseconds())/1000, verdict, m.members, m.visited, m.returned)
+	t.Logf("SCOPE_QUERY case=%s operation=%s samples=%d p50_ms=%.3f p95_ms=%.3f target_ms=%.3f target_status=%s", t.Name(), name, n, float64(m.elapsed[(n-1)/2].Microseconds())/1000, float64(p95.Microseconds())/1000, float64(budget.Microseconds())/1000, verdict)
 	if verdict == "MISS" {
 		t.Errorf("%s p95 %s exceeds the strict target <%s", name, p95, budget)
 	}
@@ -144,83 +148,100 @@ func (m measure) report(t *testing.T, name string, budget time.Duration) {
 
 const warmups = 3
 const samples = 20
+const queryPageSize = 50
 
 func TestCertifiedScopeQueryPerformance(t *testing.T) {
 	for _, engine := range []string{"sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			f := openFixture(t, engine, cohortSize)
-			t.Logf("SCOPE_FIXTURE engine=%s issues=%d page_size=50 grouped_count=sql visibility=dense_all,sparse_refs_160_per_cohort", engine, benchmarkCorpusSize)
-			for _, cohort := range []string{"one", "many"} {
-				for _, nested := range []bool{false, true} {
-					for _, visibility := range []string{"dense", "sparse"} {
-						shape := "direct"
-						if nested {
-							shape = "nested"
-						}
-						for _, temperature := range []string{"warm_service", "cold_service"} {
-							t.Run(cohort+"/"+shape+"/"+visibility+"/"+temperature, func(t *testing.T) { f.measureQueries(t, cohort, nested, visibility, temperature == "cold_service") })
+			for _, nested := range []bool{false, true} {
+				shape := "direct"
+				if nested {
+					shape = "nested"
+				}
+				t.Run(shape, func(t *testing.T) {
+					f := openFixture(t, engine, cohortSize, nested)
+					t.Logf("SCOPE_FIXTURE engine=%s issues=%d head=%s migration=%s page_size=50 grouped_count=sql visibility=dense_all,sparse_refs_160_per_cohort", engine, benchmarkCorpusSize, f.head, f.snap.MigrationRevision())
+					for _, cohort := range []string{"one", "many"} {
+						for _, visibility := range []string{"dense", "sparse"} {
+							for _, temperature := range []string{"warm_service", "cold_service"} {
+								t.Run(cohort+"/"+visibility+"/"+temperature, func(t *testing.T) { f.measureQueries(t, cohort, nested, visibility, temperature == "cold_service") })
+							}
 						}
 					}
-				}
+				})
 			}
 		})
 	}
 }
 
-// Each cold measurement starts with a new service over the same open store.
-// A continuation is a second public call carrying only the signed cursor.
+// Cold latency starts with the first HTTP request to a freshly bound service
+// over an open store. Binding is server startup. Request encoding, auth,
+// dispatch, SQL reads and response decoding are all inside the timer, including
+// when a new service receives a signed continuation from the preceding service.
 func (f *fixture) measureQueries(t *testing.T, cohort string, nested bool, visibility string, cold bool) {
 	t.Helper()
 	want, wantGroups := f.expected(cohort, visibility)
 	var pages, continuations, counts measure
+	var firstPageMaxPayloads, continuationMaxPayloads, countMaxPayloads int
 	readPage := func(read *fixture, cursor string) (publicReadyResult, time.Duration, int) {
 		start := time.Now()
-		page, payloads, code := read.publicReady(t, cohort, nested, visibility, 50, cursor, false)
+		page, payloads, code := read.publicReady(t, cohort, nested, visibility, queryPageSize, cursor, false)
 		elapsed := time.Since(start)
-		if code != "" || page.AsOf.Revision != f.source.Revision || payloads > 60 {
+		if code != "" || page.AsOf.Revision != f.head || payloads > 60 {
 			t.Fatalf("public page revision=%v code=%q payloads=%d", page.AsOf.Revision, code, payloads)
 		}
 		return page, elapsed, payloads
 	}
 	for i := -warmups; i < samples; i++ {
 		read := *f
+		var plans []driver.ScopeReadyPlan
+		if i == -warmups {
+			read.observePlan = func(p driver.ScopeReadyPlan) { plans = append(plans, p) }
+		}
 		if cold {
 			read.public = read.newGuarded(t)
 		}
 		page, elapsed, payloads := readPage(&read, "")
-		assertPublicOrder(t, page, want[:50])
+		assertPublicOrder(t, page, want[:queryPageSize])
 		if page.NextCursor == "" {
 			t.Fatal("first page lacks a continuation")
 		}
 		if i == -warmups {
-			_, _, code := read.publicReady(t, cohort, !nested, visibility, 50, page.NextCursor, false)
+			_, _, code := read.publicReady(t, map[string]string{"one": "many", "many": "one"}[cohort], nested, visibility, queryPageSize, page.NextCursor, false)
 			if code != "cursor_invalid" {
 				t.Fatalf("cursor accepted under another scope: %q", code)
 			}
 		}
+		if cold {
+			read.public = read.newGuarded(t)
+		}
 		next, nextElapsed, nextPayloads := readPage(&read, page.NextCursor)
-		assertPublicOrder(t, next, want[50:100])
+		assertPublicOrder(t, next, want[queryPageSize:2*queryPageSize])
 		if i >= 0 {
 			pages.elapsed = append(pages.elapsed, elapsed)
-			pages.visited, pages.returned = payloads, len(page.Items)
+			firstPageMaxPayloads = max(firstPageMaxPayloads, payloads)
 			continuations.elapsed = append(continuations.elapsed, nextElapsed)
-			continuations.visited, continuations.returned = nextPayloads, len(next.Items)
+			continuationMaxPayloads = max(continuationMaxPayloads, nextPayloads)
 		}
 		if cold {
 			read.public = read.newGuarded(t)
 		}
 		start := time.Now()
-		grouped, payloads, code := read.publicReady(t, cohort, nested, visibility, 50, "", true)
+		grouped, payloads, code := read.publicReady(t, cohort, nested, visibility, queryPageSize, "", true)
 		elapsed = time.Since(start)
-		if code != "" || grouped.AsOf.Revision != f.source.Revision || grouped.Count != len(want) ||
+		if code != "" || grouped.AsOf.Revision != f.head || grouped.Count != len(want) ||
 			!maps.Equal(grouped.Groups, wantGroups) || len(grouped.Items) != 0 || grouped.NextCursor != "" || payloads > 10 {
 			t.Fatalf("grouped count=%d groups=%v code=%q payloads=%d", grouped.Count, grouped.Groups, code, payloads)
 		}
 		if i >= 0 {
 			counts.elapsed = append(counts.elapsed, elapsed)
-			counts.visited, counts.returned = payloads, len(grouped.Groups)
+			countMaxPayloads = max(countMaxPayloads, payloads)
+		}
+		if i == -warmups {
+			checkScopeReadyPlans(t, plans)
 		}
 	}
+	t.Logf("SCOPE_QUERY_WORK case=%s fixture_cohort_items=%d expected_visible_ready_items=%d verified_page_size=%d verified_grouped_result_rows=%d first_page_max_payload_records_materialized=%d continuation_max_payload_records_materialized=%d grouped_count_max_payload_records_materialized=%d", t.Name(), f.cohortSize, len(want), queryPageSize, len(wantGroups), firstPageMaxPayloads, continuationMaxPayloads, countMaxPayloads)
 	pages.report(t, "ordered_page", 50*time.Millisecond)
 	continuations.report(t, "ordered_continuation", 50*time.Millisecond)
 	counts.report(t, "grouped_ready_count", 250*time.Millisecond)
@@ -239,7 +260,134 @@ func assertPublicOrder(t *testing.T, page publicReadyResult, want []string) {
 
 func TestCertifiedScopeMembershipChurn(t *testing.T) {
 	for _, engine := range []string{"sqlite", "postgres"} {
-		t.Run(engine, func(t *testing.T) { openFixture(t, engine, 64).churnAndClaim(t) })
+		t.Run(engine, func(t *testing.T) { openScopeStore(t, engine, 64, true, false).churnAndClaim(t) })
+	}
+}
+
+// A continuation issued before a priority edit and an ordinary claim seeks
+// past its original tuple even when its anchor has left Ready at the new Head.
+func TestScopeReadyIndexSurvivesOrdinaryHeadAdvance(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			f := openFixture(t, engine, 64, false)
+			want, groups := f.expected("one", "dense")
+			var plans []driver.ScopeReadyPlan
+			f.observePlan = func(plan driver.ScopeReadyPlan) { plans = append(plans, plan) }
+			page, payloads, code := f.publicReady(t, "one", false, "dense", queryPageSize, "", false)
+			if code != "" || page.AsOf.Revision != f.head || page.NextCursor == "" || payloads > queryPageSize+10 {
+				t.Fatalf("initial indexed page head=%v code=%q payloads=%d", page.AsOf.Revision, code, payloads)
+			}
+			assertPublicOrder(t, page, want[:queryPageSize])
+			cursor, anchor := page.NextCursor, want[queryPageSize-1]
+
+			// ID 1 moves from priority 1 to the head of priority 0, before
+			// every previously visible row. The old anchor is then leased.
+			moved := idFor("one", 1)
+			if _, err := f.service.Update(t.Context(), actor, service.UpdateRequest{
+				ID: ref(moved), Fields: map[string]any{"priority": 0},
+			}, model.WriteMeta{Project: "one-leaf", IdempotencyKey: "22334455667788990011223344556677"}); err != nil {
+				t.Fatal(err)
+			}
+			claim, err := f.service.Claim(t.Context(), actor, service.ClaimRequest{
+				ID: ref(anchor), Scope: &service.ScopeSelector{ID: "one-leaf", Type: "collection"},
+			}, model.WriteMeta{Project: "one-leaf", IdempotencyKey: "33445566778899001122334455667788"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.head = storeMeta(t, f.store).Head
+			if claim.Commit.Revision != f.head || claim.LeaseExpiresAt.IsZero() || len(claim.Commit.Results) != 1 ||
+				claim.Commit.Results[0].Ref.ID != anchor || f.head == page.AsOf.Revision {
+				t.Fatalf("ordinary claim of %s did not commit its lease at Head %v: %+v", anchor, f.head, claim)
+			}
+			scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf"}
+			history, err := f.service.History(t.Context(), actor, service.HistoryRequest{
+				Project: scope.ID, Scope: scope, AsOf: service.AsOf{Revision: f.head},
+				Filter: &service.Filter{Resources: []string{anchor, idFor("many", 1)}},
+			})
+			if err != nil || len(history.Items) != 1 || history.Items[0].ID != anchor || history.Items[0].Project != "" {
+				t.Fatalf("scoped history dropped its projectless member or returned another cohort: %+v, %v", history.Items, err)
+			}
+			brief, err := f.service.Brief(t.Context(), actor, service.BriefRequest{Project: scope.ID, Scope: scope})
+			if err != nil || len(brief.Claims) != 1 || brief.Claims[0].ID != anchor {
+				t.Fatalf("scoped brief lost its durable claim: %+v, %v", brief.Claims, err)
+			}
+
+			current := []string{moved}
+			for _, id := range want {
+				if id != moved && id != anchor {
+					current = append(current, id)
+				}
+			}
+			groups[f.groups[anchor]]--
+			f.public = f.newGuarded(t)
+			fresh, payloads, code := f.publicReady(t, "one", false, "dense", queryPageSize, "", false)
+			if code != "" || fresh.AsOf.Revision != f.head || payloads > queryPageSize+10 {
+				t.Fatalf("updated first page head=%v code=%q payloads=%d", fresh.AsOf.Revision, code, payloads)
+			}
+			assertPublicOrder(t, fresh, current[:queryPageSize])
+			next, payloads, code := f.publicReady(t, "one", false, "dense", queryPageSize, cursor, false)
+			if code != "" || next.AsOf.Revision != f.head || next.NextCursor != "" || payloads > len(want)-queryPageSize+10 {
+				t.Fatalf("updated continuation head=%v code=%q payloads=%d", next.AsOf.Revision, code, payloads)
+			}
+			assertPublicOrder(t, next, want[queryPageSize:])
+			grouped, groupedPayloads, code := f.publicReady(t, "one", false, "dense", queryPageSize, "", true)
+			if code != "" || grouped.AsOf.Revision != f.head || grouped.Count != len(current) ||
+				!maps.Equal(grouped.Groups, groups) || len(grouped.Items) != 0 || grouped.NextCursor != "" || groupedPayloads > 10 {
+				t.Fatalf("updated grouped count=%d groups=%v code=%q payloads=%d", grouped.Count, grouped.Groups, code, groupedPayloads)
+			}
+			if len(plans) != 4 {
+				t.Fatalf("expected SQL plans for both first pages, continuation and count, got %v", plans)
+			}
+			for i, plan := range plans {
+				if plan.Engine != engine || len(plan.Steps) == 0 || plan.Continuation != (i == 2) || plan.Grouped != (i == 3) {
+					t.Fatalf("unexpected SQL plan %d: %+v", i, plan)
+				}
+			}
+		})
+	}
+}
+
+func TestMarkedAnonymousScopeReadyHonorsNodeReadPolicy(t *testing.T) {
+	f := openFixture(t, "sqlite", 8, false)
+	anonymous := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	selector := &service.ScopeSelector{Type: "collection", ID: "one-leaf"}
+	want, groups := f.expected("one", "dense")
+	public := f.newService(t, service.WithPublicNodeReferenceAccess(""))
+	route, err := public.ScopeProject(t.Context(), selector.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := service.ReadyRequest{Scope: selector, Project: route, Limit: 2, GroupByType: true}
+	var plans []bool
+	ctx := service.WithNodeReferenceCaller(t.Context(), route, "")
+	ctx = driver.WithScopeReadyPlanObserver(ctx, func(p driver.ScopeReadyPlan) { plans = append(plans, p.Grouped) })
+	page, err := public.Ready(ctx, anonymous, req)
+	if err != nil || len(page.Items) != req.Limit || page.Items[0].ID != want[0] || page.Next == nil {
+		t.Fatalf("public page %+v, error %v", page, err)
+	}
+	count, err := public.ReadyCount(ctx, anonymous, req)
+	if err != nil || count.Count != len(want) || !maps.Equal(count.Groups, groups) || !slices.Equal(plans, []bool{false, true}) {
+		t.Fatalf("public count %+v, SQL plans %v, error %v", count, plans, err)
+	}
+
+	checked := 0
+	custom := service.WithNodeReferenceAccess("", func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+		checked++
+		if ref.ID == want[0] || ref.ID == req.Scope.ID {
+			return nil
+		}
+		return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+	})
+	restricted := f.newService(t, custom)
+	ctx = service.WithNodeReferenceCaller(t.Context(), route, "")
+	ctx = driver.WithScopeReadyPlanObserver(ctx, func(driver.ScopeReadyPlan) { t.Fatal("custom read policy was bypassed by SQL") })
+	page, err = restricted.Ready(ctx, anonymous, req)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != want[0] || checked == 0 {
+		t.Fatalf("custom page %+v, point decisions %d, error %v", page, checked, err)
+	}
+	count, err = restricted.ReadyCount(ctx, anonymous, req)
+	if err != nil || count.Count != 1 {
+		t.Fatalf("custom count %+v, error %v", count, err)
 	}
 }
 
@@ -364,22 +512,22 @@ func (f *fixture) proposeClaim(t *testing.T, id string) (driver.Record, recordim
 	return r, d
 }
 
-func (f *fixture) readyPage(t *testing.T, cohort string, nested bool, visibility string, limit int, position *service.PagePosition) (service.BeadPage, int, int) {
+func (f *fixture) readyPage(t *testing.T, cohort string, nested bool) service.BeadPage {
 	t.Helper()
 	target := cohort + "-leaf"
 	if nested {
 		target = cohort + "-root"
 	}
-	page, err := f.service.Ready(t.Context(), actor, service.ReadyRequest{Project: project, Scope: &service.ScopeSelector{Type: "collection", ID: target, Relation: relation, Nested: nested}, Limit: limit, Position: position})
+	page, err := f.service.Ready(t.Context(), actor, service.ReadyRequest{Project: project, Scope: &service.ScopeSelector{Type: "collection", ID: target, Relation: relation, Nested: nested}, Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return page, f.cohortSize, len(page.Items)
+	return page
 }
 
 func (f *fixture) churnAndClaim(t *testing.T) {
 	t.Helper()
-	page, _, _ := f.readyPage(t, "one", true, "dense", 1, nil)
+	page := f.readyPage(t, "one", true)
 	if len(page.Items) != 1 {
 		t.Fatal("missing initial winner")
 	}
@@ -406,7 +554,7 @@ func (f *fixture) churnAndClaim(t *testing.T) {
 			var writes, rechecks, rebuilds, commits measure
 			for i := -warmups; i < samples; i++ {
 				start := time.Now()
-				page, examined, visits := f.readyPage(t, "many", nested, "dense", 1, nil)
+				page := f.readyPage(t, "many", nested)
 				if len(page.Items) != 1 {
 					t.Fatal("no claim candidate")
 				}
@@ -424,7 +572,6 @@ func (f *fixture) churnAndClaim(t *testing.T) {
 				}
 				if i >= 0 {
 					writes.elapsed = append(writes.elapsed, elapsed)
-					writes.members, writes.visited, writes.returned = examined, visits, 1
 					rechecks.elapsed = append(rechecks.elapsed, timing.lockedRecheck)
 					rebuilds.elapsed = append(rebuilds.elapsed, timing.rebuilt)
 					commits.elapsed = append(commits.elapsed, timing.publication)
@@ -435,5 +582,203 @@ func (f *fixture) churnAndClaim(t *testing.T) {
 			rebuilds.report(t, "claim_full_rebuild_before_lock", 0)
 			commits.report(t, "stage_and_commit_lease_and_certification", 0)
 		})
+	}
+}
+
+// Both receipt owners recheck the same current typed scope, including after a
+// checkpoint-only provider write or an ordinary Head advance.
+func TestScopedTerminalReceiptsRecheckTheMigratedScope(t *testing.T) {
+	ctx := t.Context()
+	f := openFixture(t, "sqlite", 8, false)
+	scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf", Relation: relation}
+	filter := &service.Filter{Resources: []string{"missing-queue-member"}}
+	req := service.ClaimNextRequest{Project: scope.ID, Scope: scope, Filter: filter}
+	coreMeta := model.WriteMeta{IdempotencyKey: "33334444555566667777888899990000"}
+	first, err := f.service.ClaimNextWithOutcome(ctx, actor, req, coreMeta)
+	if err != nil || first == nil || !first.NullResult || first.Replayed {
+		t.Fatalf("core terminal publication: %v, %v", first, err)
+	}
+	page, err := f.service.ClaimNextReadyPage(ctx, actor, service.ReadyRequest{Project: req.Project, Scope: scope, Filter: filter})
+	if err != nil || len(page.Items) != 0 || page.ScopeCommitment == "" {
+		t.Fatalf("empty queue membership: %v, %v", page, err)
+	}
+	providerMeta := model.WriteMeta{Project: req.Project, Method: "bead.claimNext", IdempotencyKey: "aaaa4444555566667777888899990000", ScopeCommitment: page.ScopeCommitment}
+	providerMeta.ClaimNextIdentity, err = service.ClaimNextRequestIdentity(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := f.stockWorkflow(t)
+	if _, found, replay, err := provider.ClaimNextWithResources(ctx, actor, req.Project, nil, filter.Resources, providerMeta); err != nil || found || replay {
+		t.Fatalf("provider terminal publication: found=%t replay=%t err=%v", found, replay, err)
+	}
+	// The receipt advances the active provider checkpoint generation. Rebind
+	// its protected property inventory before comparing membership across it.
+	f.publish(t, nil, lockedCheck{})
+	current, err := f.service.ClaimNextReadyPage(ctx, actor, service.ReadyRequest{Project: req.Project, Scope: scope, Filter: filter})
+	if err != nil || current.ScopeCommitment != page.ScopeCommitment {
+		t.Fatalf("metadata-only provider generation changed scope: %q -> %q, %v", page.ScopeCommitment, current.ScopeCommitment, err)
+	}
+	for _, m := range []model.WriteMeta{coreMeta, providerMeta} {
+		got, err := f.service.ClaimNextWithOutcome(ctx, actor, req, m)
+		if err != nil || got == nil || !got.NullResult || !got.Replayed {
+			t.Fatalf("unchanged scope replay: %v, %v", got, err)
+		}
+	}
+
+	// Changing the target revises the scope commitment while preserving its
+	// membership edges and the caller's ownership of both receipt keys.
+	if _, err := f.service.Update(ctx, actor, service.UpdateRequest{ID: ref(scope.ID), Fields: map[string]any{"description": "scope changed since the empty claim"}}, model.WriteMeta{Project: req.Project, IdempotencyKey: "bbbb4444555566667777888899990000"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []model.WriteMeta{coreMeta, providerMeta} {
+		got, err := f.service.ClaimNextWithOutcome(ctx, actor, req, m)
+		var typed *model.Error
+		if got != nil || !errors.As(err, &typed) || typed.Data.Code != "precondition_failed" {
+			t.Fatalf("changed scope replay: %v, %v", got, err)
+		}
+	}
+}
+
+func TestScopedWorkflowReceiptChecksTheReturnedItem(t *testing.T) {
+	ctx := t.Context()
+	f := openFixture(t, "sqlite", 8, false)
+	scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf", Relation: relation}
+	req := service.ClaimNextRequest{Project: scope.ID, Scope: scope}
+	// The retained item shares a physical partition with members but has no
+	// membership edge in this scope. A provider result cannot prove that edge.
+	invoked, err := f.service.WorkflowInvoke(ctx, actor, workflow.InvokeRequest{
+		Template: "receipt", Project: scope.ID, Mode: "ephemeral",
+		Checklist: []workflow.ChecklistItem{{Label: "outside", Title: "Outside queue", Type: "collection"}},
+	}, model.WriteMeta{IdempotencyKey: "cccc4444555566667777888899990000"})
+	if err != nil || len(invoked.Items) != 1 {
+		t.Fatalf("invoke outside item: %v, %v", invoked, err)
+	}
+	identity, err := service.ClaimNextRequestIdentity(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := model.WriteMeta{Project: req.Project, Method: "bead.claimNext", IdempotencyKey: "dddd4444555566667777888899990000", ClaimNextIdentity: identity}
+	provider := f.stockWorkflow(t)
+	item, found, replayed, err := provider.ClaimNextSelected(ctx, actor, ref(invoked.Items[0].ID), req.Project, nil, m)
+	if err != nil || !found || replayed || item.ID != invoked.Items[0].ID {
+		t.Fatalf("selected provider receipt: %v found=%t replayed=%t err=%v", item, found, replayed, err)
+	}
+	// Re-certify after the provider checkpoint mutation. Only the absent
+	// membership can reject the returned item on this current pinned image.
+	f.publish(t, nil, lockedCheck{})
+	got, retained, err := f.service.ReplayWorkflowClaimNext(ctx, actor, req, m)
+	var typed *model.Error
+	if !retained || got != nil || !errors.As(err, &typed) || typed.Data.Code != "precondition_failed" {
+		t.Fatalf("out-of-scope receipt: %v retained=%t err=%v", got, retained, err)
+	}
+}
+
+func TestGuardedClaimNextAuthorizesMigratedMemberAtWriteAndReplay(t *testing.T) {
+	ctx := t.Context()
+	f := openFixture(t, "sqlite", 8, false)
+	scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf"}
+	route, err := f.service.ScopeProject(ctx, scope.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := f.public.Namespace
+	projectRef := ref("selected-project-registry")
+	facts := authzfixed.Facts{Namespace: ns, Projects: []authzfixed.Project{{Ref: projectRef, Name: route, InstallationID: ns.InstallationID, Active: true}},
+		Grants: []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: actor.ID}, Scope: authz.Scope{Kind: authz.ProjectScope, Ref: projectRef}, Role: "involved"}}}
+	source, err := authzrpc.NewMutableFacts(facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := authzrpc.New(ctx, authzrpc.Config{Store: f.store, Lease: f.lease, Provider: f.credentials, Facts: source, Namespace: ns,
+		Workflow: f.stockWorkflow(t), DefaultProject: route, Ontology: service.NewOntology(f.snap.Effective), HistoricalOntology: service.StaticOntologySource(f.source.Ref)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := model.PrincipalRef{Kind: "agent", ID: "scope-claim-agent", Sponsor: &actor}
+	id := idFor("one", 1)
+	req := service.ClaimNextRequest{Project: route, Scope: scope, Filter: &service.Filter{Resources: []string{id}}}
+	m := model.WriteMeta{IdempotencyKey: "ba000000000000000000000000000001"}
+	for _, replay := range []bool{false, true} {
+		result, err := server.Service.ClaimNextWithOutcome(ctx, by, req, m)
+		if err != nil || result == nil || result.NullResult || result.Replayed != replay || len(result.Commit.Results) != 1 || result.Commit.Results[0].Ref.ID != id {
+			t.Fatalf("claim replay=%t: %+v, %v", replay, result, err)
+		}
+	}
+	facts.Grants = nil
+	if err := source.Replace(facts); err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.Service.ClaimNextWithOutcome(ctx, by, req, m)
+	var refused *model.Error
+	if result != nil || !errors.As(err, &refused) || refused.Data.Code != "forbidden" {
+		t.Fatalf("revoked claim replay: %+v, %v", result, err)
+	}
+}
+
+func TestScopedCompactionRechecksSelectedMember(t *testing.T) {
+	ctx := t.Context()
+	f := openFixture(t, "sqlite", 64, false)
+	scope := &service.ScopeSelector{Type: "collection", ID: "one-leaf"}
+	first, second, outside := idFor("one", 0), idFor("one", 11), idFor("many", 0)
+	for i, row := range []struct{ id, route, closed string }{
+		{outside, "many-leaf", "2000-01-01T00:00:00Z"},
+		{first, scope.ID, "2000-01-02T00:00:00Z"},
+		{second, scope.ID, "2000-01-03T00:00:00Z"},
+	} {
+		_, err := f.service.Update(ctx, actor, service.UpdateRequest{
+			ID: ref(row.id), Fields: map[string]any{"description": "full original description", "closed_at": row.closed},
+		}, model.WriteMeta{Project: row.route, IdempotencyKey: fmt.Sprintf("%032x", i+1000)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var calls int
+	svc := f.newService(t, service.WithCompaction(service.CompactionConfig{
+		Summary: service.CompactionSummaryFunc(func(_ context.Context, input service.CompactionInput) (string, error) {
+			calls++
+			if input.Ref.ID != second {
+				t.Fatalf("summarizer received %q, want %q", input.Ref.ID, second)
+			}
+			member := f.current(t, edgeRef(second, scope.ID))
+			edge, err := recordimage.DecodeEdge(member.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head, err := storeMeta(t, f.store).Head.Uint64()
+			if err != nil {
+				t.Fatal(err)
+			}
+			edge.Target.ID, edge.Revision = "many-leaf", head+1
+			member.Body = asJSON(t, edge)
+			if !f.publish(t, &member, lockedCheck{}).committed {
+				t.Fatal("membership move did not commit")
+			}
+			return "short", nil
+		}),
+	}))
+	meta := model.WriteMeta{Project: scope.ID, IdempotencyKey: "aabb2211221122112211221122112211"}
+	req := service.CompactionRequest{Scope: scope, DryRun: true}
+	for _, want := range []string{first, second} {
+		preview, err := svc.CompactWithOutcome(ctx, actor, req, meta)
+		if err != nil || !preview.Commit.WouldCommit || len(preview.Commit.Results) != 1 || preview.Commit.Results[0].Ref.ID != want {
+			t.Fatalf("scoped preview want %q, got %+v, %v", want, preview, err)
+		}
+		req.AfterID = &first
+	}
+	req.AfterID = &outside
+	_, err := svc.CompactWithOutcome(ctx, actor, req, meta)
+	var typed *model.Error
+	if !errors.As(err, &typed) || typed.Data.Code != "invalid_params" {
+		t.Fatalf("outside cursor admitted: %v", err)
+	}
+	req.AfterID, req.DryRun = &first, false
+	before := f.current(t, ref(second))
+	_, err = svc.CompactWithOutcome(ctx, actor, req, meta)
+	if calls != 1 || !errors.As(err, &typed) || typed.Data.Code != "precondition_failed" {
+		t.Fatalf("compaction after membership move: summaries=%d, err=%v", calls, err)
+	}
+	if after := f.current(t, ref(second)); after.Revision != before.Revision {
+		t.Fatalf("moved member was compacted at %s (before %s)", after.Revision, before.Revision)
 	}
 }

@@ -2,7 +2,9 @@ package scopequeryperf_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -20,10 +22,13 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/integration/scoperehearsal"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
+	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -60,17 +65,22 @@ type visibilityGrant struct {
 }
 
 type fixture struct {
-	store      driver.Store
-	lease      driver.ActiveLease
-	service    *service.Service
-	public     *authzrpc.Composition
-	tokens     map[string]string
-	build      pipeline.ProtectedCoverageBuilder
-	source     driver.Record
-	snap       ontology.Snapshot
-	grantIDs   map[string][]string
-	groups     map[string]string
-	cohortSize int
+	credentials      *authnapikey.Provider
+	cursorKey        [32]byte
+	migrated, nested bool
+	head             model.Revision
+	observePlan      func(driver.ScopeReadyPlan)
+	store            driver.Store
+	lease            driver.ActiveLease
+	service          *service.Service
+	public           *authzrpc.Composition
+	tokens           map[string]string
+	build            pipeline.ProtectedCoverageBuilder
+	source           driver.Record
+	snap             ontology.Snapshot
+	grantIDs         map[string][]string
+	groups           map[string]string
+	cohortSize       int
 }
 
 func storeMeta(t *testing.T, s driver.Store) driver.Meta {
@@ -81,7 +91,11 @@ func storeMeta(t *testing.T, s driver.Store) driver.Meta {
 	}
 	return m
 }
-func openFixture(t *testing.T, engine string, size int) *fixture {
+func openFixture(t *testing.T, engine string, size int, nested bool) *fixture {
+	return openScopeStore(t, engine, size, nested, true)
+}
+
+func openScopeStore(t *testing.T, engine string, size int, nested, migrated bool) *fixture {
 	t.Helper()
 	ctx := t.Context()
 	var store driver.Store
@@ -136,8 +150,11 @@ func openFixture(t *testing.T, engine string, size int) *fixture {
 			t.Error(err)
 		}
 	})
-	f := &fixture{store: store, lease: lease, grantIDs: map[string][]string{}, groups: map[string]string{}, cohortSize: size}
+	f := &fixture{store: store, lease: lease, nested: nested, migrated: migrated, grantIDs: map[string][]string{}, groups: map[string]string{}, cohortSize: size}
 	doc := ontology.DeclaredDefaultDocument()
+	if migrated {
+		doc.Types["issue"].Fields["closed_at"] = ontology.Field{Type: "string"}
+	}
 	doc.Types["defect"] = doc.Types["issue"]
 	collection := doc.Types["issue"]
 	no := false
@@ -150,21 +167,99 @@ func openFixture(t *testing.T, engine string, size int) *fixture {
 		Indexes:    []ontology.EdgePropertyIndex{{Name: index, Key: []string{"target_ref"}, Include: []string{"source_ref"}, Predicate: map[string]any{"active": true}}},
 		Membership: ontology.ScopeMembership{AllowNestedScopes: true, Overlay: ontology.ScopeOverlay{Mode: ontology.ScopeOverlaySelected}},
 	}}
-	marker := model.Natural64(1)
-	source := ontology.Source{Base: doc, MigrationRevision: &marker}
-	f.source = driver.Record{Ref: ref("ontology/scope-query"), Kind: "ontology", Body: asJSON(t, source)}
-	var issues []ontology.Problem
-	f.snap, issues = source.Candidate(marker)
-	if len(issues) > 0 {
-		t.Fatal(issues)
+	f.source = driver.Record{Ref: ref("ontology/scope-query"), Kind: "ontology"}
+	if migrated {
+		// The public contract derives traversal from the selected type's
+		// declaration. Use independent ledgers so the same selector shape
+		// exercises a direct property scan and an actual two-level closure.
+		membership := doc.ScopeRelations[relation]
+		membership.SourceTypes = []string{"issue", "defect"}
+		if nested {
+			doc.Types["folder"] = collection
+			folder := doc.ScopeTypes["collection"]
+			folder.NodeType = "folder"
+			doc.ScopeTypes["folder"] = folder
+			membership.SourceTypes = append(membership.SourceTypes, "folder")
+			membership.TargetScopeTypes = append(membership.TargetScopeTypes, "folder")
+		}
+		one := 1
+		membership.Membership = ontology.ScopeMembership{
+			AllowNestedScopes: nested,
+			Predicates:        []ontology.ScopePredicate{{Property: "enrolled", Equals: true, Min: 1, Max: &one}},
+			Overlay:           ontology.ScopeOverlay{Mode: ontology.ScopeOverlayFromPredicate, Property: "enrolled", Equals: true},
+		}
+		membership.Indexes[0].Predicate = map[string]any{"active": true, "properties.enrolled": true}
+		doc.ScopeRelations[relation] = membership
+		base := ontology.Source{Base: ontology.DefaultDocument()}
+		if _, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
+			{Ref: f.source.Ref, Kind: "ontology", Op: model.OpCreate, Body: asJSON(t, base)},
+			{Ref: ref("legacy-example"), Kind: "bead", Op: model.OpCreate, Body: asJSON(t, recordimage.Document{ID: "legacy-example", Type: "issue", Project: project, Fields: map[string]any{"title": "Migrated example", "status": "todo"}}), Graph: &conformance.FixtureGraphSource{}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seal, err := scoperehearsal.MigrateFixture(ctx, store, lease, f.source.Ref.ID, asJSON(t, ontology.Source{Base: doc}), scopemigration.Config{
+			Time: time.Now().UTC(), Principal: actor, Relation: relation, EdgeKind: kind, TargetType: "collection", SourceTypes: membership.SourceTypes,
+			Properties: model.LinkProperties{"enrolled": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{project: {ID: "original-collection"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := store.Read(ctx, driver.View{Incarnation: seal.Pins.Incarnation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		epoch, err := scopemigration.IdentityEpoch(ctx, store, r)
+		r.Close()
+		if err != nil || epoch == nil || epoch.PlanDigest != seal.PlanDigest {
+			t.Fatalf("retained migration receipt: %v, %v", epoch, err)
+		}
+		f.source = f.current(t, f.source.Ref)
+		f.refreshCatalog(t)
+	} else {
+		// Retain the pre-identity synthetic graph used by the separate
+		// historical membership-churn measurement.
+		revision := model.Natural64(1)
+		source := ontology.Source{Base: doc, MigrationRevision: &revision}
+		f.source.Body = asJSON(t, source)
+		f.source.Revision = revision
+		f.refreshCatalog(t)
 	}
-	f.service = f.newService()
-	f.build = ontologyops.NewCoverageBuilder(store, func(context.Context) (*workflow.ScopeSourceAdmission, error) { return nil, nil })
+	f.service = f.newService(t)
+	f.build = ontologyops.NewCoverageBuilder(store, f.service.ScopeSourceAdmission)
 	f.seed(t)
 	f.source = f.current(t, f.source.Ref)
 	f.publish(t, nil, lockedCheck{})
-	f.public = f.newGuarded(t)
+	if migrated {
+		// Measure a live ordinary Head after publication, including across
+		// independently rebound cold services. No explicit recertification.
+		_, err := f.service.Update(ctx, actor, service.UpdateRequest{ID: ref(idFor("one", 1)), Fields: map[string]any{"description": "ordinary update after index publication"}}, model.WriteMeta{Project: "one-leaf", IdempotencyKey: "11223344556677881122334455667788"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.head = storeMeta(t, store).Head
+		if f.head == f.source.Revision {
+			t.Fatal("ordinary commit did not advance Head")
+		}
+		if _, err := rand.Read(f.cursorKey[:]); err != nil {
+			t.Fatal(err)
+		}
+		f.issueCredentials(t)
+		f.public = f.newGuarded(t)
+	}
 	return f
+}
+
+func (f *fixture) refreshCatalog(t *testing.T) {
+	t.Helper()
+	source, err := ontology.DecodeSource(f.source.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issues []ontology.Problem
+	f.snap, issues = source.Candidate(f.source.Revision)
+	if len(issues) > 0 {
+		t.Fatal(issues)
+	}
 }
 
 func (f *fixture) newGuarded(t *testing.T) *authzrpc.Composition {
@@ -173,7 +268,16 @@ func (f *fixture) newGuarded(t *testing.T) *authzrpc.Composition {
 	ns := authz.Namespace{StoreID: string(meta.StoreID), Incarnation: meta.Incarnation, InstallationID: "scope-query-benchmark", Authority: ref("scope-query-authority")}
 	projectRef := ref("scope-query-project")
 	facts := authzfixed.Facts{Namespace: ns, Projects: []authzfixed.Project{{Ref: projectRef, Name: project, InstallationID: ns.InstallationID, Active: true}}, Grants: []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: actor.ID}, Scope: authz.Scope{Kind: authz.ProjectScope, Ref: projectRef}, Role: "involved"}}}
-	provider := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+	composition, err := authzrpc.New(t.Context(), authzrpc.Config{Store: f.store, Lease: f.lease, CursorKey: f.cursorKey[:], Provider: f.credentials, Workflow: f.stockWorkflow(t), Facts: authzrpc.StaticFacts{Facts: facts}, Namespace: ns, DefaultProject: project, Ontology: service.NewOntology(f.snap.Effective), HistoricalOntology: service.StaticOntologySource(f.source.Ref)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return composition
+}
+
+func (f *fixture) issueCredentials(t *testing.T) {
+	t.Helper()
+	f.credentials = authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
 	f.tokens = make(map[string]string, 2)
 	for _, visibility := range []string{"dense", "sparse"} {
 		by := actor
@@ -184,17 +288,12 @@ func (f *fixture) newGuarded(t *testing.T) *authzrpc.Composition {
 			}
 			by.Caveats = map[string]any{"refs": refs}
 		}
-		issued, err := provider.Issue(by, time.Now().Add(time.Hour))
+		issued, err := f.credentials.Issue(by, time.Now().Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
 		f.tokens[visibility] = issued.Token
 	}
-	composition, err := authzrpc.New(t.Context(), authzrpc.Config{Store: f.store, Lease: f.lease, Provider: provider, Facts: authzrpc.StaticFacts{Facts: facts}, Namespace: ns, DefaultProject: project, Ontology: service.NewOntology(f.snap.Effective), HistoricalOntology: service.StaticOntologySource(f.source.Ref)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return composition
 }
 
 type publicReadyResult struct {
@@ -225,7 +324,7 @@ func (f *fixture) publicReady(t *testing.T, cohort string, nested bool, visibili
 	if nested {
 		target = cohort + "-root"
 	}
-	params := map[string]any{"limit": limit, "_meta": map[string]any{"project": project, "scope": map[string]any{"type": "collection", "id": target, "relation": relation, "nested": nested}}}
+	params := map[string]any{"limit": limit, "_meta": map[string]any{"scope": map[string]string{"type": "collection", "id": target}}}
 	if cursor != "" {
 		params["cursor"] = cursor
 	}
@@ -235,6 +334,9 @@ func (f *fixture) publicReady(t *testing.T, cohort string, nested bool, visibili
 	body := asJSON(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "bead.ready", "params": params})
 	var work readWork
 	ctx := driver.WithReadWorkObserver(t.Context(), &work)
+	if f.observePlan != nil {
+		ctx = driver.WithScopeReadyPlanObserver(ctx, f.observePlan)
+	}
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1"+httpjson.Path, bytes.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Plug-RPC", "1")
@@ -260,9 +362,34 @@ func (f *fixture) publicReady(t *testing.T, cohort string, nested bool, visibili
 	return envelope.Result, int(work.payloads.Load()), ""
 }
 
-func (f *fixture) newService() *service.Service {
+func (f *fixture) stockWorkflow(t *testing.T) *workflow.Provider {
+	t.Helper()
+	provider, err := pluginhost.NewStockWorkflow(f.store, f.lease, storeMeta(t, f.store).Incarnation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider == nil {
+		t.Fatal("SQL benchmark requires the stock workflow checkpoint provider")
+	}
+	return provider
+}
+
+func (f *fixture) newService(t *testing.T, nodeAccess ...service.Option) *service.Service {
+	t.Helper()
 	runtime := service.NewOntology(f.snap.Effective)
-	return service.New(f.store, f.lease, pipeline.New(f.store, f.lease, pipeline.WithOntology(runtime)), service.WithOntology(runtime), service.WithHistoricalOntology(service.StaticOntologySource(f.source.Ref)))
+	locator := service.StaticOntologySource(f.source.Ref)
+	options := []service.Option{service.WithOntology(runtime), service.WithHistoricalOntology(locator)}
+	writerOptions := []pipeline.Option{pipeline.WithOntology(runtime)}
+	if f.migrated {
+		identity, bind, err := service.BindNodeIdentity(t.Context(), f.store, storeMeta(t, f.store).Incarnation, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options = append(options, bind, service.WithWorkflow(f.stockWorkflow(t)), service.WithWorkflowOntologySource(locator, false))
+		writerOptions = append(writerOptions, identity...)
+	}
+	options = append(options, nodeAccess...)
+	return service.New(f.store, f.lease, pipeline.New(f.store, f.lease, writerOptions...), options...)
 }
 
 func idFor(cohort string, i int) string { return fmt.Sprintf("%s-item-%05d", cohort, i) }
@@ -270,10 +397,19 @@ func edgeRef(src, dst string) model.Ref { return ref("edge/" + src + "/" + dst) 
 func (f *fixture) seed(t *testing.T) {
 	t.Helper()
 	var batch []conformance.FixtureChange
-	var head uint64
+	head, err := storeMeta(t, f.store).Head.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
 	flush := func() {
 		if len(batch) > 0 {
-			c, err := conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, batch)
+			var c model.Changeset
+			var err error
+			if f.migrated {
+				c, err = f.seedMigratedBatch(t, batch, model.Natural64(head+1))
+			} else {
+				c, err = conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, batch)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -294,24 +430,43 @@ func (f *fixture) seed(t *testing.T) {
 			flush()
 		}
 	}
-	add(f.source)
+	if !f.migrated {
+		add(f.source)
+	}
 	stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	node := func(id, typ, status string, rank int) {
 		d := recordimage.Document{ID: id, Project: project, Type: typ, CreatedAt: &stamp, Fields: map[string]any{"title": id, "status": status, "priority": rank, "template": false}}
-		add(driver.Record{Ref: ref(id), Kind: "bead", Body: asJSON(t, d)})
+		if f.migrated {
+			d.Name, d.Status, d.Revision, d.UpdatedAt, d.CreatedBy = id, status, model.Natural64(head+1), &stamp, &actor
+		}
+		body, err := d.Body()
+		if err != nil {
+			t.Fatal(err)
+		}
+		add(driver.Record{Ref: ref(id), Kind: "bead", Body: body})
 	}
-	edge := func(id, typ, target string) {
-		e := recordimage.Edge{Kind: kind, Relation: relation, Source: recordimage.NodeRef{ID: id, Type: typ}, Target: recordimage.NodeRef{ID: target, Type: "collection"}, Properties: model.LinkProperties{"enrolled": json.RawMessage("true")}, Revision: head + 1}
+	edge := func(id, typ, target, targetType string, primary bool) {
+		e := recordimage.Edge{Kind: kind, Relation: relation, Source: recordimage.NodeRef{ID: id, Type: typ}, Target: recordimage.NodeRef{ID: target, Type: targetType}, Properties: model.LinkProperties{"enrolled": asJSON(t, primary)}, Revision: head + 1}
 		add(driver.Record{Ref: edgeRef(id, target), Kind: "edge", Body: asJSON(t, e)})
 	}
 	for _, cohort := range []string{"one", "many"} {
 		root, leaf := cohort+"-root", cohort+"-leaf"
-		node(root, "collection", "todo", 0)
-		node(leaf, "collection", "todo", 0)
-		edge(leaf, "collection", root)
+		leafType := "collection"
+		if f.nested {
+			node(root, "collection", "todo", 0)
+			if f.migrated {
+				leafType = "folder"
+			}
+		}
+		node(leaf, leafType, "todo", 0)
+		if f.nested {
+			edge(leaf, leafType, root, "collection", true)
+		}
 		if cohort == "many" {
-			node("second-leaf", "collection", "todo", 0)
-			edge("second-leaf", "collection", root)
+			node("second-leaf", leafType, "todo", 0)
+			if f.nested {
+				edge("second-leaf", leafType, root, "collection", true)
+			}
 		}
 		for i := 0; i < f.cohortSize; i++ {
 			id := idFor(cohort, i)
@@ -324,9 +479,9 @@ func (f *fixture) seed(t *testing.T) {
 				status = "done"
 			}
 			node(id, typ, status, i%5)
-			edge(id, typ, leaf)
+			edge(id, typ, leaf, leafType, true)
 			if cohort == "many" {
-				edge(id, typ, "second-leaf")
+				edge(id, typ, "second-leaf", leafType, false)
 			}
 			f.grantIDs["dense"] = append(f.grantIDs["dense"], id)
 			if i%17 == 0 && i/17 < 160 {
@@ -337,10 +492,110 @@ func (f *fixture) seed(t *testing.T) {
 			}
 		}
 	}
-	for _, visibility := range []string{"dense", "sparse"} {
-		add(driver.Record{Ref: ref("visibility/" + visibility), Kind: "benchmark_grants", Body: asJSON(t, visibilityGrant{Principal: actor, IDs: f.grantIDs[visibility]})})
+	if !f.migrated {
+		for _, visibility := range []string{"dense", "sparse"} {
+			add(driver.Record{Ref: ref("visibility/" + visibility), Kind: "benchmark_grants", Body: asJSON(t, visibilityGrant{Principal: actor, IDs: f.grantIDs[visibility]})})
+		}
 	}
 	flush()
+}
+
+// Populate post-cutover fixtures in bounded changesets. Each new ordinary
+// node has its canonical name, immutable ID reservation, self-ancestor and
+// source index metadata at the same revision.
+func (f *fixture) seedMigratedBatch(t *testing.T, batch []conformance.FixtureChange, revision model.Revision) (model.Changeset, error) {
+	t.Helper()
+	ctx := t.Context()
+	var names []driver.NameFact
+	var roots []driver.DerivedRow
+	sentinels := []driver.Sentinel{driver.SentinelGraphBlocking}
+	keys := map[string]driver.LockKey{}
+	add := func(key driver.LockKey) {
+		id, err := driver.EncodeLockKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[id] = key
+	}
+	for _, v := range batch {
+		add(driver.LockKey{Kind: driver.LockRecord, Ref: &v.Ref})
+		add(driver.NameRegistryLock(v.Ref.ID))
+		names = append(names, driver.NameFact{Spelling: v.Ref.ID, Claim: driver.NameReservation{Kind: driver.NameID, ID: v.Ref.ID, From: revision}})
+		if v.Kind != "bead" {
+			continue
+		}
+		self, err := pipeline.AncestorRow(v.Ref.ID, v.Ref.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots = append(roots, self)
+		add(driver.LockKey{Kind: driver.LockDerived, Derived: &driver.DerivedRowKey{Table: driver.DerivedAncestorClosure, Key: self.Key}})
+		bead, err := driver.NewBeadSentinel(v.Ref.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closure, err := driver.NewClosureSentinel(v.Ref.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sentinels = append(sentinels, bead, closure)
+	}
+	for _, s := range sentinels {
+		add(driver.LockKey{Kind: driver.LockSentinel, Sentinel: s})
+	}
+	header := driver.ChangesetHeader{Kind: model.ChangesetWrite, Incarnation: storeMeta(t, f.store).Incarnation, Time: time.Now().UTC(), Principal: actor}
+	var locks driver.LockSet
+	for _, id := range slices.Sorted(maps.Keys(keys)) {
+		locks = append(locks, driver.LockRequest{Key: keys[id], Mode: driver.LockUpdate})
+		header.LockKeys = append(header.LockKeys, keys[id])
+	}
+	tx, err := f.store.Write(ctx, f.lease)
+	if err != nil {
+		return model.Changeset{}, err
+	}
+	defer tx.Close()
+	if _, err = tx.Lock(ctx, locks); err != nil {
+		return model.Changeset{}, err
+	}
+	head, err := tx.Head(ctx)
+	if err != nil {
+		return model.Changeset{}, err
+	}
+	previous, _ := head.Uint64()
+	if model.Natural64(previous+1) != revision {
+		return model.Changeset{}, fmt.Errorf("unexpected post-cutover fixture head %s", head)
+	}
+	for _, v := range batch {
+		if err := pipeline.PutSourceRecord(ctx, tx, driver.Record{Ref: v.Ref, Kind: v.Kind, Body: v.Body}); err != nil {
+			return model.Changeset{}, err
+		}
+		if v.Kind == "edge" {
+			edge, err := recordimage.DecodeEdge(v.Body)
+			if err != nil {
+				return model.Changeset{}, err
+			}
+			indexes, err := f.snap.Effective("").CheckEdge(edge.Kind, edge.Properties)
+			if err != nil {
+				return model.Changeset{}, err
+			}
+			projection := driver.EdgePropertySource{Anchor: v.Ref, Source: ref(edge.Source.ID), Relation: edge.Relation, BodyDigest: driver.EdgePropertyBodyDigest(v.Body), Links: []driver.SourceLink{{Kind: edge.Kind, Relation: edge.Relation, Active: true, To: ref(edge.Target.ID), Indexes: indexes, Properties: edge.Properties}}}
+			if err := tx.(driver.EdgePropertyIndexWriter).StageEdgePropertySource(ctx, projection); err != nil {
+				return model.Changeset{}, err
+			}
+		}
+		header.Changes = append(header.Changes, model.ChangeRecord{Ref: v.Ref, Op: model.OpCreate, FromRevision: model.Natural64(0), ChangedPaths: []string{"*"}})
+	}
+	slices.SortFunc(names, func(a, b driver.NameFact) int { return cmp.Compare(a.Spelling, b.Spelling) })
+	if err := driver.StageNameFacts(ctx, tx, names); err != nil {
+		return model.Changeset{}, err
+	}
+	if err := tx.PutDerived(ctx, driver.DerivedAncestorClosure, nil, roots); err != nil {
+		return model.Changeset{}, err
+	}
+	if err := tx.BumpSentinels(ctx, sentinels); err != nil {
+		return model.Changeset{}, err
+	}
+	return tx.Commit(ctx, header)
 }
 
 type lockedCheck struct {
@@ -366,7 +621,15 @@ func (f *fixture) publish(t *testing.T, edited *driver.Record, check lockedCheck
 	}
 	source := f.source
 	source.Revision = model.Natural64(head + 1)
-	req := pipeline.ProtectedApplyRequest{BaseRevision: m.Head, Source: pipeline.ProtectedRecordChange{Ref: source.Ref, Kind: source.Kind, FromRevision: f.source.Revision, Before: source.Body, After: source.Body}}
+	if f.migrated {
+		catalog, err := ontology.DecodeSource(source.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog.CoverageRevision = &source.Revision
+		source.Body = asJSON(t, catalog)
+	}
+	req := pipeline.ProtectedApplyRequest{BaseRevision: m.Head, Source: pipeline.ProtectedRecordChange{Ref: source.Ref, Kind: source.Kind, FromRevision: f.source.Revision, Before: f.source.Body, After: source.Body}}
 	if edited != nil {
 		before := f.current(t, edited.Ref)
 		if before.Revision != edited.Revision {
@@ -478,5 +741,6 @@ func (f *fixture) publish(t *testing.T, edited *driver.Record, check lockedCheck
 	timing.publication = time.Since(publicationStart)
 	timing.committed = true
 	f.source = source
+	f.refreshCatalog(t)
 	return timing
 }

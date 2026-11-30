@@ -7,15 +7,12 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
-	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
-	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -24,7 +21,7 @@ type Graph struct {
 	Nodes      []scopeclosure.Node
 	Edges      []scopeclosure.Edge
 	Sources    []driver.EdgePropertySource
-	ReadyNodes []scopecoverage.ReadyNode
+	ReadyNodes []recordimage.ReadyInputs
 }
 
 type projection struct {
@@ -79,9 +76,7 @@ func CollectWithBindings(snapshot ontology.Snapshot, records []driver.Record, pr
 		if err := p.addNode(n, project); err != nil {
 			return Graph{}, err
 		}
-		// A row-local order can be certified without any lease clock,
-		// workflow blocker or hierarchy fact at read time.
-		p.graph.ReadyNodes = append(p.graph.ReadyNodes, readyNode(snapshot.Effective(project), row, value.document))
+		p.graph.ReadyNodes = append(p.graph.ReadyNodes, value.document.ReadyInputs(row.Revision))
 		// Only outgoing graph facts are needed by the second pass.
 		beads[id] = recordimage.Document{Parent: value.document.Parent, Links: value.document.Links}
 	}
@@ -279,7 +274,7 @@ func (p *projection) standalone(src *driver.EdgePropertySource, e recordimage.Ed
 }
 
 func (p *projection) sort() {
-	slices.SortFunc(p.graph.ReadyNodes, func(a, b scopecoverage.ReadyNode) int { return cmp.Compare(a.ID, b.ID) })
+	slices.SortFunc(p.graph.ReadyNodes, func(a, b recordimage.ReadyInputs) int { return cmp.Compare(a.ID, b.ID) })
 	slices.SortFunc(p.graph.Nodes, func(a, b scopeclosure.Node) int { return cmp.Compare(a.ID, b.ID) })
 	slices.SortFunc(p.graph.Edges, func(a, b scopeclosure.Edge) int {
 		if c := cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(a.Relation, b.Relation), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Target, b.Target), cmp.Compare(a.Revision, b.Revision)); c != 0 {
@@ -309,31 +304,4 @@ func compareProperties(a, b model.LinkProperties) int {
 	left, _ := json.Marshal(a)
 	right, _ := json.Marshal(b)
 	return bytes.Compare(left, right)
-}
-
-func readyNode(e ontology.Effective, row driver.Record, doc recordimage.Document) scopecoverage.ReadyNode {
-	n := scopecoverage.ReadyNode{ID: doc.ID, Type: doc.Type}
-	if e.LegacyContract() || doc.CheckNodeRevision(row.Revision) != nil || len(e.CheckStoredFields(doc.Type, doc.Fields, row.Revision)) != 0 {
-		n.Dynamic = true
-		return n
-	}
-	status, _ := doc.Fields["status"].(string)
-	if !e.ReadyEligible(doc.Type, status) || !e.ReadyFieldsPass(ontology.BeadState{Type: doc.Type, Status: status, Fields: readyFields(doc.Fields)}) || doc.Fields["blocked"] == true {
-		return n
-	}
-	created, known := doc.CreationTime()
-	if !known || strings.Contains(doc.ID, "/") || doc.Lease != nil || doc.Parent != nil || len(doc.Links) != 0 || len(doc.Metadata) != 0 {
-		n.Dynamic = true
-		return n
-	}
-	order, problems := e.ReadyTuple(doc.Type, doc.ID, doc.Fields, created)
-	n.Order, n.Dynamic = order, len(problems) != 0
-	return n
-}
-
-// The status is a core Ready input, not an authored field evaluated by guards.
-func readyFields(fields map[string]any) map[string]any {
-	ready := maps.Clone(fields)
-	delete(ready, "status")
-	return ready
 }

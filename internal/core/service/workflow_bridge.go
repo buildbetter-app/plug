@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"maps"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
@@ -49,13 +50,25 @@ func (s *Service) workflowBlockerResolverForGraph(ctx context.Context, by model.
 }
 
 type workflowCoreResolver struct {
-	service       *Service
-	principal     model.PrincipalRef
-	graph         map[string]storedBead
-	head          driver.CoreSnapshotExpectation
-	reader        driver.Reader
-	guardOntology map[string]ontology.Effective
-	readyRules    *readyRules
+	service          *Service
+	principal        model.PrincipalRef
+	graph            map[string]storedBead
+	head             driver.CoreSnapshotExpectation
+	reader           driver.Reader
+	guardOntology    map[string]ontology.Effective
+	readyRules       *readyRules
+	selectedProject  string
+	claimTarget      model.Ref
+	scopeBudget      *ScopeBudget
+	scopeMissing     map[string]bool
+	scopeWaitRead    map[string]bool
+	scopeParentsRead map[string]bool
+}
+
+// ScopedClaimTarget certifies exactly the candidate checked against the
+// selected membership on CheckpointHead. The provider verifies ownership.
+func (r *workflowCoreResolver) ScopedClaimTarget(ref model.Ref) bool {
+	return r.selectedProject != "" && r.head.StoreID != "" && sameResolvedRef(r.claimTarget, ref)
 }
 
 func (r *workflowCoreResolver) CheckpointHead() (driver.CoreSnapshotExpectation, bool) {
@@ -78,7 +91,8 @@ func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project str
 	}
 	s := r.service
 	var empty ontology.Effective
-	if s.workflowOntologySource == nil {
+	locate := r.ontologySource()
+	if locate == nil {
 		return s.ontology.effective(project), nil
 	}
 	if effective, ok := r.guardOntology[project]; ok {
@@ -110,7 +124,7 @@ func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project str
 	// The native import locator is installed before the first core record.
 	// Only an empty store can stand in for an absent historical source. The
 	// pinned Head also fences a concurrent first import or migration.
-	row, err := readOntologySource(ctx, reader, s.workflowOntologySource, project)
+	row, err := readOntologySource(ctx, reader, locate, project)
 	if err != nil {
 		return empty, err
 	}
@@ -134,15 +148,28 @@ func (r *workflowCoreResolver) workflowOntology(ctx context.Context, project str
 	return effective, nil
 }
 
+func (r *workflowCoreResolver) ontologySource() OntologySourceLocator {
+	if r.service.workflowOntologySource == nil && r.selectedProject != "" {
+		// Guarded typed reads use the same protected historical locator as
+		// membership. The checkpoint Head CAS authenticates that observation.
+		return r.service.historicalOntology
+	}
+	return r.service.workflowOntologySource
+}
+
 func (r *workflowCoreResolver) WorkflowItemReady(ctx context.Context, item workflowplugin.ItemView) (bool, error) {
-	e, err := r.workflowOntology(ctx, item.Project)
+	project := item.Project
+	if r.selectedProject != "" {
+		project = r.selectedProject
+	}
+	e, err := r.workflowOntology(ctx, project)
 	if err != nil {
 		return false, err
 	}
 	if e.LegacyContract() {
 		return true, nil
 	}
-	if r.service.workflowOntologySource == nil {
+	if r.ontologySource() == nil {
 		return false, nil
 	}
 	return workflowTransition(e, item, ontology.Claim, r.permissionRequired()) == nil, nil
@@ -156,11 +183,14 @@ func (r *workflowCoreResolver) permissionRequired() bool {
 }
 
 func (r *workflowCoreResolver) CheckWorkflowLifecycle(ctx context.Context, project, method string, item *workflowplugin.ItemView) error {
+	if r.selectedProject != "" {
+		project = r.selectedProject
+	}
 	e, err := r.workflowOntology(ctx, project)
 	if err != nil || e.LegacyContract() {
 		return err
 	}
-	if r.service.workflowOntologySource == nil {
+	if r.ontologySource() == nil {
 		return failure("unsupported", "workflow publication requires a durable marked ontology source")
 	}
 	if item == nil {
@@ -202,6 +232,64 @@ func workflowTransition(e ontology.Effective, item workflowplugin.ItemView, slot
 	return violationsError(violations)
 }
 
+// Scope membership selects candidates. Provider dependencies can refer to an
+// ordinary target outside that set. Resolve the endpoint and its dependencies
+// on the same reader as membership, keeping the candidate image immutable.
+func (r *workflowCoreResolver) scopedBlockerFacts(ctx context.Context, target model.Ref, kind string) error {
+	budget, err := r.scopeBudget.normalized()
+	if err != nil {
+		return err
+	}
+	if !target.IsID() || !target.Branch.IsZero() || r.scopeMissing[target.ID] {
+		return nil
+	}
+	if r.scopeMissing == nil {
+		r.scopeMissing = make(map[string]bool)
+		r.scopeWaitRead = make(map[string]bool)
+		r.scopeParentsRead = make(map[string]bool)
+		r.graph = maps.Clone(r.graph)
+		if r.graph == nil {
+			r.graph = make(map[string]storedBead)
+		}
+	}
+	if _, exists := r.graph[target.ID]; !exists {
+		remaining := budget.MaxWork - len(r.graph) - len(r.scopeMissing)
+		if remaining < 1 {
+			return failure("scope_too_large", "workflow dependency exceeds the typed scope work budget")
+		}
+		rows, err := r.reader.Get(ctx, []model.Ref{target})
+		if err != nil {
+			return mapped(err)
+		}
+		if len(rows) == 0 {
+			r.scopeMissing[target.ID] = true
+			return nil
+		}
+		if len(rows) != 1 || rows[0].Kind != "bead" || !sameResolvedRef(rows[0].Ref, target) {
+			return failure("internal_error", "workflow dependency returned an invalid bead")
+		}
+		doc, err := r.service.beadReadDecoder(ctx, r.reader, false)(rows[0])
+		if err != nil {
+			return err
+		}
+		r.graph[target.ID] = storedBead{record: rows[0], doc: doc}
+	}
+	budget.MaxWork -= len(r.scopeMissing)
+	if kind == "parent-child" && !r.scopeParentsRead[target.ID] {
+		if _, err := r.service.expandScopeDependencyRoots(ctx, r.reader, r.graph, []string{target.ID}, budget, false); err != nil {
+			return err
+		}
+		r.scopeParentsRead[target.ID] = true
+	}
+	if kind == "waits-for" && !r.scopeWaitRead[target.ID] {
+		if err := r.service.addScopeWaitChildren(ctx, r.reader, r.graph, target, budget, false); err != nil {
+			return err
+		}
+		r.scopeWaitRead[target.ID] = true
+	}
+	return nil
+}
+
 func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.PrincipalRef, _ model.WriteMeta, target model.Ref, kind string, metadata *model.LinkMetadata) (bool, error) {
 	graphOntology := r.service.ontology
 	var sourceErr error
@@ -219,7 +307,11 @@ func (r *workflowCoreResolver) IsBlocked(ctx context.Context, principal model.Pr
 			return effective
 		}, WithOntologyClock(graphOntology.now))
 	}
-	if r.graph == nil {
+	if r.scopeBudget != nil {
+		if err := r.scopedBlockerFacts(ctx, target, kind); err != nil {
+			return true, err
+		}
+	} else if r.graph == nil {
 		if principal.Kind == "" {
 			principal = r.principal
 		}

@@ -2,11 +2,90 @@ package wire
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"sync"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
+
+// UnmarkedCatalog is the public contract of a ledger before the authenticated
+// migration. Keep its discovery bytes stable for established clients.
+func UnmarkedCatalog() (*Catalog, error) { return cachedUnmarkedCatalog() }
+
+var cachedUnmarkedCatalog = sync.OnceValues(func() (*Catalog, error) {
+	c, err := DefaultCatalog()
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range [][]string{{"schemas", "Meta", "properties", "scope"}, {"schemas", "ScopeSelector"}} {
+		c.components, err = omitCatalogMember(c.components, path...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	c.root["components"], err = DecodeJSON(c.components)
+	if err != nil {
+		return nil, err
+	}
+	ready := c.methods["bead.ready"]
+	ready.Params = slices.DeleteFunc(ready.Params, func(p Param) bool { return p.Name == "groupByType" })
+	var result struct {
+		OneOf []json.RawMessage `json:"oneOf"`
+	}
+	if err := json.Unmarshal(ready.Result, &result); err != nil || len(result.OneOf) != 2 {
+		return nil, fmt.Errorf("unexpected bead.ready result contract")
+	}
+	result.OneOf[1], err = omitCatalogMember(result.OneOf[1], "properties", "groups")
+	if err != nil {
+		return nil, err
+	}
+	ready.Result, err = json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	c.methods[ready.Name] = ready
+	return c, nil
+})
+
+// Discovery exposes the component and result objects as RawMessages. Visit
+// authored members in their original order to preserve pre-cutover encodings.
+func omitCatalogMember(raw json.RawMessage, path ...string) (json.RawMessage, error) {
+	out := make([]byte, 1, len(raw))
+	out[0] = '{'
+	found := false
+	err := model.VisitJSONObject(raw, func(key string, value []byte) error {
+		if key == path[0] {
+			found = true
+			if len(path) == 1 {
+				return nil
+			}
+			child, err := omitCatalogMember(value, path[1:]...)
+			if err != nil {
+				return err
+			}
+			value = child
+		}
+		if len(out) > 1 {
+			out = append(out, ',')
+		}
+		name, err := json.Marshal(key)
+		if err != nil {
+			return err
+		}
+		out = append(out, name...)
+		out = append(out, ':')
+		out = append(out, value...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("missing catalog member %q", path[0])
+	}
+	return append(out, '}'), nil
+}
 
 // NodeCatalog overlays only the public request and result shapes enabled by a
 // verified migration epoch. In particular, Ref in stored changesets, cursor

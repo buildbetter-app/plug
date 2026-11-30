@@ -121,10 +121,11 @@ func WithClaimOntology(ctx context.Context, bind func(context.Context, port.Snap
 
 type claimScopeKey struct{}
 
-// ClaimScope carries the graph locks and final membership proof for a scoped
-// claim. The writer acquires these locks before invoking Recheck, so a
-// concurrent membership move cannot leave a stale ready candidate claimable.
+// ClaimScope carries the graph locks and membership proof for a selected
+// claim or compaction target. The Writer rechecks the proof after locking.
 type ClaimScope struct {
+	Member  model.Ref
+	Project string
 	// Commitment is the signed membership image selected by claimNext. It is
 	// carried alongside the lock/recheck callback so the transaction cannot
 	// silently downgrade a scoped request to an unbound claim.
@@ -133,6 +134,9 @@ type ClaimScope struct {
 	ReplayOnly bool
 	Locks      []driver.LockKey
 	Recheck    func(context.Context, driver.Reader) error
+	// RecheckEmptyReplay verifies the membership committed by the retained
+	// receipt. A terminal null has no item on which to run a point check.
+	RecheckEmptyReplay func(context.Context, driver.Reader, string) error
 }
 
 func WithClaimScope(ctx context.Context, scope ClaimScope) context.Context {
@@ -142,6 +146,26 @@ func WithClaimScope(ctx context.Context, scope ClaimScope) context.Context {
 func claimScopeFromContext(ctx context.Context) (ClaimScope, bool) {
 	scope, ok := ctx.Value(claimScopeKey{}).(ClaimScope)
 	return scope, ok && (len(scope.Locks) != 0 || scope.Recheck != nil)
+}
+
+// VerifyClaimMember supplies the Writer's authorization hook with the exact
+// membership that the transaction will recheck under its scope locks. Public
+// metadata alone cannot bind a policy target to a project.
+func VerifyClaimMember(ctx context.Context, r port.SnapshotReader, target model.Ref, meta model.WriteMeta) (bool, error) {
+	scope, ok := claimScopeFromContext(ctx)
+	if !ok || scope.Member.ID == "" {
+		return false, nil
+	}
+	pinned, ok := r.(*snapshotReader)
+	if !ok || pinned.reader == nil || scope.Recheck == nil || meta.ScopeCommitment == "" ||
+		scope.Commitment != meta.ScopeCommitment || scope.Project == "" || scope.Project != meta.Project ||
+		!target.IsID() || !target.Branch.IsZero() || target.ID != scope.Member.ID || !scope.Member.Branch.IsZero() {
+		return false, failure("forbidden", "scoped claim target differs from its membership proof")
+	}
+	if err := scope.Recheck(ctx, pinned.reader); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (w *Writer) pre(ctx context.Context, p *prepared) error {

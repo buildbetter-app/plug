@@ -76,29 +76,15 @@ func (s *Service) Cycles(ctx context.Context, by model.PrincipalRef, req CyclesR
 		return r.Close()
 	}
 	defer closeContent()
-	var result CyclesResult
+	var readable func(context.Context, model.Ref) (bool, error)
 	if req.Scope != nil {
-		selected, selectErr := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, false)
-		if selectErr != nil {
-			return CyclesResult{}, selectErr
+		read, closeRead := s.nodeRelationAccess(ctx, by)
+		defer closeRead()
+		if read != nil {
+			readable = func(_ context.Context, ref model.Ref) (bool, error) { return read(req.Project, ref) }
 		}
-		graph, expandErr := s.expandScopeDependencies(ctx, r, selected.Rows, req.ScopeBudget, false)
-		if expandErr != nil {
-			return CyclesResult{}, expandErr
-		}
-		rows := make(map[string]cycleRow, len(graph))
-		for id, row := range graph {
-			rows[id] = cycleRow{project: row.doc.Project, links: row.doc.Links}
-		}
-		limit, limitErr := cycleLimit(req)
-		if limitErr != nil {
-			return CyclesResult{}, limitErr
-		}
-		view := r.Snapshot()
-		result, err = readCycleGraph(ctx, rows, req, limit, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, nil)
-	} else {
-		result, err = s.ReadCyclesFrom(ctx, by, r, req, nil)
 	}
+	result, err := s.ReadCyclesFrom(ctx, by, r, req, readable)
 	if err != nil {
 		return CyclesResult{}, err
 	}
@@ -134,7 +120,7 @@ func ephemeralCycleCapabilityFailure() error {
 }
 
 func cycleLimit(req CyclesRequest) (int, error) {
-	if strings.TrimSpace(req.Project) == "" {
+	if req.Scope == nil && strings.TrimSpace(req.Project) == "" {
 		return 0, failure("project_required", "supply a project")
 	}
 	limit := req.Limit
@@ -151,6 +137,9 @@ func cycleLimit(req CyclesRequest) (int, error) {
 // supplies a current-read decision callback and fences that authority before
 // publishing the result. No graph write, receipt or lease renewal occurs.
 func ReadCycles(ctx context.Context, reader driver.Reader, req CyclesRequest, readable func(context.Context, model.Ref) (bool, error)) (CyclesResult, error) {
+	if req.Scope != nil {
+		return CyclesResult{}, failure("unsupported", "typed cycle reports require a configured scope reader")
+	}
 	return NewOntology(nil).readCycles(ctx, reader, req, readable, nil)
 }
 
@@ -233,6 +222,19 @@ func readCycleGraph(ctx context.Context, rows map[string]cycleRow, req CyclesReq
 	if err := ctx.Err(); err != nil {
 		return CyclesResult{}, err
 	}
+	if req.Scope != nil {
+		budget, err := req.ScopeBudget.normalized()
+		if err != nil {
+			return CyclesResult{}, err
+		}
+		work := len(rows)
+		for _, row := range rows {
+			work += len(row.links)
+			if work > budget.MaxWork {
+				return CyclesResult{}, failure("scope_too_large", "typed cycle topology exceeds the read budget")
+			}
+		}
+	}
 	base, combined := map[string]map[string]bool{}, map[string]map[string]bool{}
 	add := func(graph map[string]map[string]bool, from, to string) {
 		if graph[from] == nil {
@@ -247,6 +249,11 @@ func readCycleGraph(ctx context.Context, rows map[string]cycleRow, req CyclesReq
 		for _, edge := range row.links {
 			if edge.TargetKind == model.LinkTargetExternal || !edge.To.IsID() || !edge.To.Branch.IsZero() || edge.To.ID == "" {
 				continue
+			}
+			if req.Scope != nil {
+				if _, member := rows[edge.To.ID]; !member {
+					continue
+				}
 			}
 			if edge.Kind == "blocks" || edge.Kind == "conditional-blocks" {
 				add(base, id, edge.To.ID)
@@ -282,7 +289,7 @@ func readCycleGraph(ctx context.Context, rows map[string]cycleRow, req CyclesReq
 			}
 			if visible[id] {
 				item.Path = append(item.Path, CycleMember{Ref: &ref})
-				anchored = anchored || rows[id].project == req.Project
+				anchored = anchored || req.Scope != nil || rows[id].project == req.Project
 			} else {
 				item.Path = append(item.Path, CycleMember{Unreadable: true})
 				hidden++

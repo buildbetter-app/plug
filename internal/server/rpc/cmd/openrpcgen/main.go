@@ -3,14 +3,11 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
-	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 )
 
@@ -18,45 +15,21 @@ func main() {
 	output := flag.String("out", "", "output path (default stdout)")
 	catalogPath := flag.String("catalog", "", "explicit reconciled catalog for schema generation")
 	flag.Parse()
-	registry, err := rpc.NewRegistry()
-	if err != nil {
-		fail(err)
-	}
-	server, err := rpc.New(registry, rpc.Config{Incarnation: "openrpc-generator"})
-	if err != nil {
-		fail(err)
-	}
-	document, err := server.OpenRPC(context.Background(), model.PrincipalRef{Kind: "anonymous", ID: "anonymous"})
-	if err != nil {
-		fail(err)
-	}
-	if *catalogPath != "" {
+	var catalog *wire.Catalog
+	var err error
+	if *catalogPath == "" {
+		catalog, err = wire.DefaultCatalog()
+	} else {
 		raw, readErr := os.ReadFile(*catalogPath)
 		if readErr != nil {
 			fail(readErr)
 		}
-		catalog, parseErr := wire.ParseCatalog(raw)
-		if parseErr != nil {
-			fail(parseErr)
-		}
-		var bootstrap struct {
-			Methods []struct {
-				Name string `json:"name"`
-			} `json:"methods"`
-		}
-		if decodeErr := json.Unmarshal(document, &bootstrap); decodeErr != nil {
-			fail(decodeErr)
-		}
-		descriptors := make([]wire.MethodDesc, 0, len(bootstrap.Methods))
-		for _, method := range bootstrap.Methods {
-			descriptor, ok := catalog.Descriptor(method.Name)
-			if !ok {
-				fail(fmt.Errorf("bound bootstrap method missing from supplied catalog: %s", method.Name))
-			}
-			descriptors = append(descriptors, descriptor)
-		}
-		document, err = catalog.GenerateOpenRPC(descriptors)
+		catalog, err = wire.ParseCatalog(raw)
 	}
+	if err != nil {
+		fail(err)
+	}
+	document, err := rpc.BootstrapOpenRPC(catalog)
 	if err != nil {
 		fail(err)
 	}

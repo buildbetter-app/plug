@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/historystream"
 )
 
 type reader struct {
@@ -846,40 +846,9 @@ func (r *reader) RetainedImageDigest(ctx context.Context) (string, error) {
 	if err := r.check(ctx); err != nil {
 		return "", err
 	}
-	h := sha256.New()
-	frame := func(b []byte) {
-		var n [8]byte
-		binary.BigEndian.PutUint64(n[:], uint64(len(b)))
-		h.Write(n[:])
-		h.Write(b)
-	}
-	for _, section := range []struct{ name, query string }{
-		{"changesets", "SELECT '',rev,data FROM changesets WHERE rev<=? ORDER BY rev"},
-		{"versions", "SELECT key,rev,data FROM versions WHERE rev<=? ORDER BY key,rev"},
-	} {
-		frame([]byte(section.name))
-		rows, err := r.tx.QueryContext(ctx, section.query, revKey(r.at))
-		if err != nil {
-			return "", err
-		}
-		for rows.Next() {
-			var key, rev string
-			var raw []byte
-			if err := rows.Scan(&key, &rev, &raw); err != nil {
-				rows.Close()
-				return "", err
-			}
-			frame([]byte(key))
-			frame([]byte(rev))
-			frame(raw)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return "", err
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return historystream.RetainedImageDigest(ctx, r.tx, revKey(r.at),
+		"SELECT '',rev,data FROM changesets WHERE rev<=? ORDER BY rev",
+		"SELECT key,rev,data FROM versions WHERE rev<=? ORDER BY key,rev")
 }
 
 // VisitRetainedVersionRefs enumerates the physical object lifetimes visible at

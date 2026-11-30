@@ -7,8 +7,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
@@ -20,6 +22,7 @@ type propertyPosting struct {
 	bySource, byTarget []propertyPair
 }
 type propertyRoot struct {
+	closureSource model.Ref
 	relationStale bool
 	endpoints     map[string]string
 	at            uint64
@@ -73,6 +76,7 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 	root := propertyRoot{at: at}
 	var newSources []driver.EdgePropertySource
 	var removals []propertyAnchor
+	var extendClosure bool
 	if build != nil {
 		if err := build.Base.Check(t.store.state.meta); err != nil {
 			return err
@@ -112,12 +116,13 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 		if err != nil {
 			return err
 		}
-		root.cert = driver.EdgePropertyCertificate{PublicationDigest: build.PublicationDigest, StoreID: next.meta.StoreID, Incarnation: next.meta.Incarnation, Generation: next.meta.Head, OntologyDigest: build.OntologyDigest, DefinitionsDigest: digest, ProviderGenerations: build.ProviderGenerations, Metadata: build.Metadata}
+		root.cert = driver.EdgePropertyCertificate{PublicationDigest: build.PublicationDigest, StoreID: next.meta.StoreID, Incarnation: next.meta.Incarnation, Generation: next.meta.Head, ClosureThrough: next.meta.Head, OntologyDigest: build.OntologyDigest, DefinitionsDigest: digest, ProviderGenerations: build.ProviderGenerations, Metadata: build.Metadata}
 		root.catalog = build.Catalog
+		root.closureSource = build.ReadySource
 		root.anchors = map[propertyAnchor]map[sourceindex.PropertyFact]bool{}
 		root.buckets = map[string]propertyPosting{}
 		newSources = build.Sources
-		if sourceindex.HasRelationIndexes(root.catalog) {
+		if sourceindex.HasRelationIndexes(root.catalog) || root.closureSource.ID != "" {
 			root.endpoints = map[string]string{}
 			for _, s := range newSources {
 				if token := sourceindex.EndpointKey(s); s.Namespace == "" && token != "" {
@@ -135,6 +140,30 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 		}
 		root = *prior[len(prior)-1]
 		root.at = at
+		// A closure image may extend only from the immediately preceding
+		// certified Head. A later neutral commit cannot bridge a topology edit.
+		extendClosure = root.closureSource.ID != "" && root.cert.ClosureThrough == t.store.state.meta.Head
+		var admissionSnapshot func() (ontology.Snapshot, error)
+		if extendClosure {
+			sourceKey, err := recordKey(root.closureSource)
+			if err != nil {
+				return err
+			}
+			if _, replaced := t.records[sourceKey]; replaced {
+				extendClosure = false
+			}
+			for id, r := range t.records {
+				if t.store.state.kinds[id] == "edge" || r != nil && r.Kind == "edge" {
+					extendClosure = false
+					break
+				}
+			}
+			if extendClosure {
+				admissionSnapshot = sync.OnceValues(func() (ontology.Snapshot, error) {
+					return sourceindex.CompileReadyOntology(t.store.state.records[sourceKey], root.closureSource, root.cert.Generation, root.cert.OntologyDigest)
+				})
+			}
+		}
 		for id, r := range t.records {
 			if r == nil && t.store.state.kinds[id] == "bead" && root.endpoints != nil {
 				root.relationStale = true
@@ -155,12 +184,27 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			if err != nil {
 				return err
 			}
-			if root.endpoints != nil && r.Kind == "bead" && (root.endpoints[id] == "" || root.endpoints[id] != sourceindex.EndpointKey(s)) {
-				root.relationStale = true
+			if root.endpoints != nil && r.Kind == "bead" {
+				var compatible bool
+				s, compatible = sourceindex.ReconcileEndpoint(root.endpoints[id], s, *r, next.meta.Head, admissionSnapshot)
+				if !compatible {
+					root.relationStale = true
+				}
+			}
+			if sourceindex.HasScopeRelations(s) {
+				extendClosure = false
 			}
 			newSources = append(newSources, s)
 		}
 		if len(removals) == 0 && len(newSources) == 0 && root.relationStale == prior[len(prior)-1].relationStale {
+			// A commit can advance Head without changing any indexed source
+			// (for example an ACL or receipt-only write). Retain an immutable
+			// root at that Head so its certified relation and Ready intervals
+			// remain usable at the newer snapshot.
+			if extendClosure && !root.relationStale {
+				root.cert.ClosureThrough = next.meta.Head
+			}
+			next.propertyRoots = append(prior[:len(prior):len(prior)], &root)
 			return nil
 		}
 		root.anchors = maps.Clone(root.anchors)
@@ -229,6 +273,9 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			return strings.Compare(a.source, b.source)
 		})
 		root.buckets[k] = b
+	}
+	if extendClosure && !root.relationStale {
+		root.cert.ClosureThrough = next.meta.Head
 	}
 	next.propertyRoots = append(prior[:len(prior):len(prior)], &root)
 	return nil

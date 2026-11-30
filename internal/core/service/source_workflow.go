@@ -179,6 +179,22 @@ func (s *Service) SourceWorkflowProject(ref model.Ref) (string, bool) {
 	return project, ok
 }
 
+type scopedSourceClaimKey struct{}
+type scopedSourceClaim struct {
+	ref                model.Ref
+	selected, physical string
+}
+
+// SourceClaimPartition is the stored provider partition for a canonical target
+// of a membership-checked claim. The Writer's policy and idempotency key use
+// the selected scope. A legacy request retains its original partition.
+func SourceClaimPartition(ctx context.Context, ref model.Ref, selected string) string {
+	if route, ok := ctx.Value(scopedSourceClaimKey{}).(scopedSourceClaim); ok && sameResolvedRef(route.ref, ref) && route.selected == selected {
+		return route.physical
+	}
+	return selected
+}
+
 // SourceAddressProject reports whether a source-facing address was admitted
 // for the requested project. It exposes only the immutable address binding so
 // the guarded RPC can authorize the alias before resolving its current target.
@@ -325,6 +341,11 @@ func (s *Service) sourcePreparation(source *sourceWorkflow, by model.PrincipalRe
 				if !ref.Branch.IsZero() {
 					return model.Ref{}, failure("invalid_params", "source operations require branch zero")
 				}
+				if route, ok := ctx.Value(scopedSourceClaimKey{}).(scopedSourceClaim); ok && sameResolvedRef(route.ref, ref) {
+					// The queue selected this canonical provider ID. A legacy alias
+					// with the same spelling cannot redirect a membership proof.
+					return ref, nil
+				}
 				if source != nil && source.addresses[sourceAddress{meta.Project, ref.ID}] {
 					mapped, found, err := staged.ResolveSourceRef(ctx, by, meta.Project, ref.ID, meta)
 					if err != nil {
@@ -372,6 +393,9 @@ func (s *Service) sourcePreparation(source *sourceWorkflow, by model.PrincipalRe
 					graph[id] = storedBead{doc: doc}
 				}
 				resolver := &workflowCoreResolver{service: s, principal: by, graph: graph, reader: reader, head: driver.CoreSnapshotExpectation{StoreID: namespace.StoreID, Incarnation: reader.Snapshot().Incarnation, Head: *reader.Snapshot().At}}
+				if route, ok := ctx.Value(scopedSourceClaimKey{}).(scopedSourceClaim); ok {
+					resolver.selectedProject = route.selected
+				}
 				if op.Kind == model.OpLink || op.Kind == model.OpUnlink {
 					linked, active, err := s.prepareWorkflowRelation(ctx, staged, by, op, opIndex, cs, meta, graph, resolver, resolve)
 					if err != nil || active != nil {
@@ -430,11 +454,13 @@ func (s *Service) sourcePreparation(source *sourceWorkflow, by model.PrincipalRe
 				if meta.DryRun || len(cs.Expect) != 0 || original.Kind == model.OpClose && len(original.Close.Expect) != 0 {
 					return model.Op{}, nil, failure("unsupported", "active source operations do not support dryRun or expect")
 				}
-				before, err := staged.GetWithResolver(ctx, by, target, meta, resolver)
+				partitionMeta := meta
+				partitionMeta.Project = SourceClaimPartition(ctx, target, meta.Project)
+				before, err := staged.GetWithResolver(ctx, by, target, partitionMeta, resolver)
 				if err != nil {
 					return model.Op{}, nil, err
 				}
-				operationMeta := meta
+				operationMeta := partitionMeta
 				digest := sha256.Sum256([]byte(meta.Method + "\x00" + meta.IdempotencyKey + "\x00" + strconv.Itoa(opIndex)))
 				operationMeta.IdempotencyKey = hex.EncodeToString(digest[:])
 				var commit model.Commit
@@ -497,7 +523,7 @@ func (s *Service) sourcePreparation(source *sourceWorkflow, by model.PrincipalRe
 				if err != nil {
 					return model.Op{}, nil, err
 				}
-				after, err := staged.GetWithResolver(ctx, by, target, meta, resolver)
+				after, err := staged.GetWithResolver(ctx, by, target, partitionMeta, resolver)
 				if err == nil {
 					active.Change.After, err = json.Marshal(after)
 					active.Result.Record = active.Change.After

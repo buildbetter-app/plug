@@ -119,8 +119,8 @@ type PagePosition struct {
 	// ScopeCommitment binds a continuation to the certified typed membership
 	// image used to select the page. It is empty for legacy project reads.
 	ScopeCommitment string
-	// ScopeOrderToken is the exclusive rank of a certified ordered scope row.
-	// It prevents an offset from being applied to a rebuilt or reordered scope.
+	// ScopeOrderToken carries the exclusive sort key and member ID observed
+	// on the preceding indexed Ready page.
 	ScopeOrderToken string
 	// Workflow marks the second phase of bead.ready pagination. Core beads are
 	// emitted first; the signed transport cursor then continues through the
@@ -298,7 +298,8 @@ type ReadyRequest struct {
 	// claimNext marks the internal queue selector. The bead.ready type
 	// exclusions are scoped to the public ready read and are not applied to
 	// claimNext's existing bounded vocabulary.
-	claimNext bool
+	claimNext     bool
+	scopeWorkflow *workflowplugin.PinnedScopeReady
 	// authorizationFilter is a composition-root capability used by the guarded
 	// RPC adapter. The core service applies it to each complete ready candidate
 	// before cutting a page; it is never populated from wire input.

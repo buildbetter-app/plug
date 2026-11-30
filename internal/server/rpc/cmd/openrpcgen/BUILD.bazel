@@ -5,7 +5,7 @@ go_binary(
     visibility = ["//scripts/ci:__pkg__"],
     srcs = ["main.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/server/rpc/cmd/openrpcgen",
-    deps = ["//internal/api/wire", "//internal/core/model", "//internal/server/rpc"],
+    deps = ["//internal/api/wire", "//internal/server/rpc"],
 )
 
 filegroup(

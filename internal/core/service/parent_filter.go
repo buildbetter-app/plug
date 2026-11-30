@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -51,6 +52,13 @@ type mixedReadyParents struct {
 	workflow map[string]bool
 }
 
+func validReadyParentRef(ref model.Ref) bool {
+	if workflowRef(ref) {
+		return validateWorkflowRef(ref) == nil
+	}
+	return driver.ValidateHierarchyRef(ref) == nil
+}
+
 // mixedReadyParentFilter traverses the certified ordinary hierarchy index and
 // complete typed parent facts from the already captured provider image. Source
 // presence resolves identity; it never supplies ordinary parent membership.
@@ -59,13 +67,7 @@ func mixedReadyParentFilter(ctx context.Context, r driver.Reader, filter *Filter
 		return mixedReadyParents{}, nil
 	}
 	root := model.RefByID(filter.Parent, model.Natural64(0))
-	validRef := func(ref model.Ref) bool {
-		if workflowRef(ref) {
-			return validateWorkflowRef(ref) == nil
-		}
-		return driver.ValidateHierarchyRef(ref) == nil
-	}
-	if !validRef(root) {
+	if !validReadyParentRef(root) {
 		return mixedReadyParents{}, failure("invalid_params", "filter.parent requires a branch-zero bead or workflow item ID")
 	}
 	indexed, ok := r.(driver.HierarchyChildrenReader)
@@ -114,7 +116,7 @@ func mixedReadyParentFilter(ctx context.Context, r driver.Reader, filter *Filter
 		if parent == nil {
 			continue
 		}
-		if !validRef(model.RefByID(id, model.Natural64(0))) || !validRef(*parent) {
+		if !validReadyParentRef(model.RefByID(id, model.Natural64(0))) || !validReadyParentRef(*parent) {
 			return mixedReadyParents{}, failure("internal_error", "invalid workflow parent-filter source")
 		}
 		child, childOK := sourceForID(id)
@@ -131,7 +133,7 @@ func mixedReadyParentFilter(ctx context.Context, r driver.Reader, filter *Filter
 		if fact.Parent == nil {
 			continue
 		}
-		if !validRef(model.RefByID(id, model.Natural64(0))) || !validRef(*fact.Parent) {
+		if !validReadyParentRef(model.RefByID(id, model.Natural64(0))) || !validReadyParentRef(*fact.Parent) {
 			return mixedReadyParents{}, failure("internal_error", "invalid ordinary mixed parent-filter source")
 		}
 		child, childOK := sourceForID(id)
@@ -211,6 +213,109 @@ func mixedReadyParentFilter(ctx context.Context, r driver.Reader, filter *Filter
 	}
 	if err := ctx.Err(); err != nil {
 		return mixedReadyParents{}, err
+	}
+	return selected, nil
+}
+
+// Walk upward only from certified members. Reuse ordinary rows from the ready
+// resolver and fetch additional ancestors from its pinned reader. Workflow
+// ancestors can live outside membership and remain owner checked.
+func scopedReadyParentFilter(ctx context.Context, r driver.Reader, root string, snapshot workflowplugin.ReadySnapshot, resolver *workflowCoreResolver, members map[string]bool, includeEphemeral bool, limits ScopeBudget) (mixedReadyParents, error) {
+	if !validReadyParentRef(model.RefByID(root, "0")) {
+		return mixedReadyParents{}, failure("invalid_params", "filter.parent requires a branch-zero bead or workflow item ID")
+	}
+	limits, err := limits.normalized()
+	if err != nil {
+		return mixedReadyParents{}, err
+	}
+	indexed, ok := r.(driver.HierarchyChildrenReader)
+	if !ok || snapshot.ScopeParent == nil {
+		return mixedReadyParents{}, failure("unsupported", "scoped parent filtering requires certified mixed hierarchy facts")
+	}
+	// Validate hierarchy coverage at the pinned revision. The typed source
+	// writer installed each canonical ordinary parent from this same body.
+	if _, _, err := indexed.HierarchyChildren(ctx, nil, 0); err != nil {
+		return mixedReadyParents{}, mapped(err)
+	}
+	type parentNode struct {
+		parent            *model.Ref
+		workflow, present bool
+	}
+	cache := map[string]parentNode{}
+	resolve := func(id string) (parentNode, error) {
+		if n, ok := cache[id]; ok {
+			return n, nil
+		}
+		parent, active, err := snapshot.ScopeParent(id)
+		if err != nil {
+			return parentNode{}, err
+		}
+		ref := model.RefByID(id, "0")
+		if !workflowRef(ref) {
+			if err := resolver.scopedBlockerFacts(ctx, ref, ""); err != nil {
+				return parentNode{}, err
+			}
+		}
+		row, durable := resolver.graph[id]
+		isWorkflow := active && (includeEphemeral || !durable)
+		if durable && !isWorkflow {
+			ordinary, err := pipeline.HierarchyParent(row.doc)
+			if err != nil {
+				return parentNode{}, err
+			}
+			if ordinary != nil && parent != nil && !sameResolvedRef(*ordinary, *parent) {
+				return parentNode{}, failure("unsupported", "scoped member has conflicting parent facts")
+			}
+			if ordinary != nil || active {
+				parent = ordinary
+			}
+		}
+		if parent != nil && !validReadyParentRef(*parent) {
+			return parentNode{}, failure("unsupported", "invalid scoped parent fact")
+		}
+		n := parentNode{parent: parent, workflow: isWorkflow, present: active || durable}
+		cache[id] = n
+		return n, nil
+	}
+	selected := mixedReadyParents{ordinary: map[string]bool{}, workflow: map[string]bool{}}
+	work := 0
+	for member := range members {
+		seen := map[string]bool{}
+		id, selectedWorkflow := member, false
+		for depth := 0; ; depth++ {
+			if err := ctx.Err(); err != nil {
+				return mixedReadyParents{}, err
+			}
+			work++
+			if work > limits.MaxWork || depth > limits.MaxDepth {
+				return mixedReadyParents{}, failure("scope_too_large", "scoped parent filter exceeds its traversal budget")
+			}
+			if seen[id] {
+				return mixedReadyParents{}, failure("unsupported", "cyclic scoped parent chain")
+			}
+			seen[id] = true
+			node, err := resolve(id)
+			if err != nil {
+				return mixedReadyParents{}, err
+			}
+			if !node.present || depth > 0 && workflowRef(model.RefByID(id, "0")) && !node.workflow {
+				break
+			}
+			if depth == 0 {
+				selectedWorkflow = node.workflow
+			} else if id == root {
+				if selectedWorkflow {
+					selected.workflow[member] = true
+				} else {
+					selected.ordinary[member] = true
+				}
+				break
+			}
+			if node.parent == nil {
+				break
+			}
+			id = node.parent.ID
+		}
 	}
 	return selected, nil
 }

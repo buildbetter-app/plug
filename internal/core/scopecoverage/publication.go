@@ -4,6 +4,7 @@
 package scopecoverage
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -16,17 +17,10 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
-
-// ReadyNode carries detached order and eligibility inputs from the same
-// ordinary record inventory used to build the property index.
-type ReadyNode struct {
-	ID, Type string
-	Order    ontology.ReadyTuple
-	Dynamic  bool
-}
 
 type Input struct {
 	Metadata                          *checkpointmeta.Contract
@@ -34,14 +28,19 @@ type Input struct {
 	Source                            driver.Record
 	Snapshot                          ontology.Snapshot
 	Nodes                             []scopeclosure.Node
-	ReadyNodes                        []ReadyNode
+	ReadyNodes                        []recordimage.ReadyInputs
 	Edges                             []scopeclosure.Edge
 	Sources                           []driver.EdgePropertySource
 	ProviderGenerations               map[string]uint64
 	WorkflowNamespace, ProviderDigest string
 }
 
+// CurrentReadyProjection binds the selected ordering and all mixed-plane
+// readiness inputs. Older publications did not certify those inputs.
+const CurrentReadyProjection = "plug/scope-ready/2"
+
 type Certificate struct {
+	ClosureThrough                                                    model.Revision           `json:"-"` // observed from the storage epoch, never asserted by the source
 	PublicationDigest                                                 string                   `json:"-"` // set only after independent epoch verification
 	Metadata                                                          *checkpointmeta.Contract `json:"metadata,omitempty"`
 	MigrationRevision                                                 model.Revision           `json:"migrationRevision,omitempty"`
@@ -55,12 +54,25 @@ type Certificate struct {
 	ProviderGenerations                                               map[string]uint64
 	ClosureDigests                                                    map[string]string
 	ReadyProjectionDigest                                             string `json:"readyProjectionDigest,omitempty"`
+	ReadyProjectionContract                                           string `json:"readyProjectionContract,omitempty"`
 }
 
 type Publication struct {
 	cert       Certificate
 	properties driver.EdgePropertyBuild
 	rows       []driver.DerivedRow
+}
+
+func (c Certificate) CoversReady() bool {
+	return c.ReadyProjectionContract == CurrentReadyProjection && validHash(c.ReadyProjectionDigest)
+}
+
+// CoversWorkflow binds membership and a separately pinned provider image to
+// the same physical checkpoint, including generation zero for an empty store.
+func (c Certificate) CoversWorkflow(image driver.CheckpointExpectation) bool {
+	generation, found := c.ProviderGenerations[c.WorkflowNamespace]
+	return found && c.StoreID != "" && c.WorkflowNamespace != "" && c.Incarnation != "" &&
+		image == (driver.CheckpointExpectation{StoreID: c.StoreID, Incarnation: c.Incarnation, Key: c.WorkflowNamespace, Expected: generation})
 }
 
 func digest(value any) (string, error) {
@@ -153,7 +165,6 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		Revision: in.Source.Revision, SourceDigest: driver.EdgePropertyBodyDigest(in.Source.Body), OntologyDigest: snapshot.Digest(), WorkflowNamespace: in.WorkflowNamespace,
 		ProviderDigest: in.ProviderDigest, ProviderGenerations: maps.Clone(in.ProviderGenerations), Metadata: in.Metadata.Clone(), ClosureDigests: map[string]string{}}
 	p := new(Publication)
-	var ready []driver.ScopeReadyProjection
 	for _, project := range projects {
 		kinds, rels := indexes(snapshot.Effective(project).Document())
 		if project == "" {
@@ -161,13 +172,21 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		} else {
 			catalog.Overlays[project], catalog.RelationOverlays[project] = kinds, rels
 		}
+	}
+	readyNodes := ordinaryReadyNodes(in.ReadyNodes, in.Sources)
+	var ready []driver.ScopeReadyProjection
+	for _, project := range projects {
 		binding := scopeclosure.Binding{StoreID: string(in.Base.StoreID), Incarnation: in.Base.Incarnation, Revision: in.Source.Revision, OntologyRevision: in.Source.Revision, Overlay: project, WorkflowGeneration: generation}
 		image, err := scopeclosure.BuildContext(ctx, snapshot, binding, nodes, byOverlay[project], scopeclosure.PublicationLimits())
 		if err != nil {
 			return nil, err
 		}
-		if len(in.ReadyNodes) != 0 {
-			ready = append(ready, projectReadyScopes(snapshot.Effective(project), image, byOverlay[project], in.ReadyNodes)...)
+		if len(readyNodes) != 0 {
+			direct, err := directReadyMemberships(catalog, snapshot, project, in.Sources)
+			if err != nil {
+				return nil, err
+			}
+			ready = append(ready, projectReadyScopes(snapshot.Effective(project), image, direct, readyNodes)...)
 		}
 		cert.ClosureDigests[project], err = image.Digest()
 		if err != nil {
@@ -179,7 +198,7 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		}
 		p.rows = append(p.rows, driver.DerivedRow{Key: rowKey(in.Source.Ref, in.Source.Revision, "closure", project), Value: raw})
 	}
-	build := driver.EdgePropertyBuild{Base: in.Base, OntologyDigest: snapshot.Digest(), Catalog: catalog, Sources: in.Sources, ScopeReady: ready, ProviderGenerations: in.ProviderGenerations, Metadata: in.Metadata}
+	build := driver.EdgePropertyBuild{Base: in.Base, OntologyDigest: snapshot.Digest(), Catalog: catalog, Sources: in.Sources, ScopeReady: ready, ReadySource: in.Source.Ref, ProviderGenerations: in.ProviderGenerations, Metadata: in.Metadata}
 	p.properties, err = build.Clone()
 	if err != nil {
 		return nil, err
@@ -193,6 +212,7 @@ func BuildContext(ctx context.Context, in Input) (*Publication, error) {
 		return nil, err
 	}
 	if len(ready) != 0 {
+		cert.ReadyProjectionContract = CurrentReadyProjection
 		cert.ReadyProjectionDigest, err = digest(ready)
 		if err != nil {
 			return nil, err
@@ -334,6 +354,7 @@ func verifiedCertificate(ctx context.Context, r Reader, source driver.Record, co
 	if !matchesEpoch(evidence, cert, hash, *view.At) {
 		return Certificate{}, scopeclosure.ErrCoverage
 	}
+	cert.ClosureThrough = evidence.ClosureThrough
 	cert.PublicationDigest = hash
 	return cert, nil
 }
@@ -346,11 +367,27 @@ func matchesEpoch(evidence driver.EdgePropertyCertificate, cert Certificate, has
 		maps.Equal(evidence.ProviderGenerations, cert.ProviderGenerations) && evidence.Metadata.Equal(cert.Metadata)
 }
 
-// ClosureCovers reports the materialized graph interval after installation
-// has been authenticated. Slice 3 publishes an exact graph revision. A
-// property index may remain readable beyond this closure's interval.
+// ClosureCovers checks the installation revision without assuming that
+// subsequent writes preserved topology. Protected rebuild planning uses this
+// conservative check when it has no live interval certificate.
 func ClosureCovers(view driver.View, revision model.Revision) bool {
 	return view.At != nil && *view.At == revision
+}
+
+// coversClosure uses the interval the driver maintained under the graph
+// publication fence. The serialized image and its hash remain bound to the
+// original revision throughout that interval.
+func (c Certificate) coversClosure(view driver.View) bool {
+	if view.At == nil || !view.Branch.IsZero() || c.Revision.IsZero() {
+		return false
+	}
+	through := c.ClosureThrough
+	if through.IsZero() {
+		through = c.Revision
+	}
+	lower, loErr := view.At.Compare(c.Revision)
+	upper, hiErr := view.At.Compare(through)
+	return loErr == nil && hiErr == nil && lower >= 0 && upper <= 0
 }
 
 func ReadClosure(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot, overlay string) (scopeclosure.Image, error) {
@@ -359,7 +396,7 @@ func ReadClosure(ctx context.Context, r Reader, source driver.Record, compiled o
 	if err != nil {
 		return image, err
 	}
-	if !ClosureCovers(r.Snapshot(), cert.Revision) {
+	if !cert.coversClosure(r.Snapshot()) {
 		return image, scopeclosure.ErrCoverage
 	}
 	return verifyImage(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), true)
@@ -373,7 +410,7 @@ func ReadClosureBounded(ctx context.Context, r Reader, source driver.Record, com
 	if err != nil {
 		return image, err
 	}
-	if !ClosureCovers(r.Snapshot(), cert.Revision) {
+	if !cert.coversClosure(r.Snapshot()) {
 		return image, scopeclosure.ErrCoverage
 	}
 	return verifyImageBounded(ctx, r, source, cert, compiled.EffectiveOverlay(overlay), relation, ancestor, limits)
@@ -473,83 +510,78 @@ func verifyImageBounded(ctx context.Context, r Reader, source driver.Record, cer
 	return scopeclosure.ReadStoredBounded(raw, binding, cert.OntologyDigest, expected, relation, ancestor, limits)
 }
 
-// projectReadyScopes copies the certified closure and direct index membership
-// into ordered rows. The order compares the actual compiled tuple, including
-// its typed numeric precision, per-type rules and final ID tiebreak.
-func projectReadyScopes(e ontology.Effective, image scopeclosure.Image, edges []scopeclosure.Edge, ready []ReadyNode) []driver.ScopeReadyProjection {
-	nodes := make(map[string]ReadyNode, len(ready))
-	for _, n := range ready {
-		nodes[n.ID] = n
+// Only durable members with purely ordinary readiness can be served from this
+// projection. A provider-owned relation can affect an ordinary endpoint even
+// when the provider item itself is outside the selected scope.
+func ordinaryReadyNodes(ready []recordimage.ReadyInputs, sources []driver.EdgePropertySource) map[string]recordimage.ReadyInputs {
+	nodes := make(map[string]recordimage.ReadyInputs, len(ready))
+	for _, row := range ready {
+		nodes[row.ID] = row
 	}
-	type scope struct {
-		relation, target, index string
-		nested                  bool
+	for _, src := range sources {
+		if src.Namespace != "" {
+			for _, link := range src.Links {
+				delete(nodes, src.Source.ID)
+				delete(nodes, link.To.ID)
+			}
+		}
 	}
+	return nodes
+}
+
+// Direct membership follows the compiled property bucket across equivalent
+// source overlays. Nested membership follows the selected closure image. In
+// both cases the request's effective policy determines eligibility and order.
+func projectReadyScopes(e ontology.Effective, image scopeclosure.Image, direct map[driver.ScopeReadyKey][]string, nodes map[string]recordimage.ReadyInputs) []driver.ScopeReadyProjection {
 	type member struct {
 		id    string
 		depth int
 	}
-	memberships := map[scope][]member{}
-	indexes := map[string]ontology.EdgePropertyIndex{}
+	memberships := make(map[driver.ScopeReadyKey][]member, len(direct))
+	for key, ids := range direct {
+		members := make([]member, len(ids))
+		for i, id := range ids {
+			members[i] = member{id, 1}
+		}
+		memberships[key] = members
+	}
 	for _, row := range image.Rows {
-		k := scope{relation: row.Relation, target: row.Ancestor, nested: true}
-		memberships[k] = append(memberships[k], member{row.Member, row.Depth})
+		key := driver.ScopeReadyKey{Overlay: image.Binding.Overlay, Relation: row.Relation, Target: row.Ancestor, Nested: true}
+		memberships[key] = append(memberships[key], member{row.Member, row.Depth})
 	}
-	for _, edge := range edges {
-		if edge.Archived {
-			continue
-		}
-		index, checked := indexes[edge.Relation]
-		if !checked {
-			relation, _ := e.ScopeRelation(edge.Relation)
-			index, _ = ontology.ScopeMembershipIndex(relation)
-			indexes[edge.Relation] = index
-		}
-		if index.Name == "" {
-			continue
-		}
-		matches := true
-		for path, value := range index.Predicate {
-			if property, ok := strings.CutPrefix(path, "properties."); ok {
-				predicate := ontology.ScopePredicate{Property: property, Equals: value}
-				matches = matches && predicate.Matches(edge.Properties)
-			}
-		}
-		if matches {
-			k := scope{relation: edge.Relation, target: edge.Target, index: index.Name}
-			memberships[k] = append(memberships[k], member{edge.Source, 1})
-		}
-	}
-	var result []driver.ScopeReadyProjection
-	for k, members := range memberships {
-		p := driver.ScopeReadyProjection{
-			ScopeReadyKey: driver.ScopeReadyKey{Overlay: image.Binding.Overlay, Relation: k.relation, Target: k.target, Index: k.index, Nested: k.nested},
-			Members:       len(members),
-		}
-		var candidates []ReadyNode
-		dynamic := false
-		for _, m := range members {
-			p.Depth = max(p.Depth, m.depth)
-			if n, ok := nodes[m.id]; ok {
-				dynamic = dynamic || n.Dynamic
-				if n.Order != nil {
-					candidates = append(candidates, n)
+	// The same member can occur in direct and nested scopes. Evaluate its
+	// selected ordering once, including a negative result for a dynamic row.
+	cache := make(map[string]*driver.ScopeReadyEntry)
+	var projections []driver.ScopeReadyProjection
+	for key, members := range memberships {
+		p := driver.ScopeReadyProjection{ScopeReadyKey: key, Members: len(members)}
+		for _, member := range members {
+			p.Depth = max(p.Depth, member.depth)
+			entry, seen := cache[member.id]
+			if !seen {
+				if n, ordinary := nodes[member.id]; ordinary {
+					projected, ok := n.ScopeReadyEntry(e)
+					if ok {
+						entry = &projected
+					}
 				}
+				cache[member.id] = entry
 			}
+			if entry == nil {
+				break
+			}
+			p.Entries = append(p.Entries, *entry)
 		}
-		if dynamic {
+		if len(p.Entries) != len(members) {
 			continue
 		}
-		slices.SortFunc(candidates, func(a, b ReadyNode) int {
-			return cmp.Or(a.Order.Compare(b.Order), cmp.Compare(a.ID, b.ID))
+		slices.SortFunc(p.Entries, func(a, b driver.ScopeReadyEntry) int {
+			return cmp.Or(bytes.Compare(a.OrderKey, b.OrderKey), cmp.Compare(a.ID, b.ID))
 		})
-		for _, n := range candidates {
-			p.Entries = append(p.Entries, driver.ScopeReadyEntry{ID: n.ID, Type: n.Type, DefaultExcluded: ontology.DefaultReadyTypeExcluded(n.Type)})
-		}
-		result = append(result, p)
+		projections = append(projections, p)
 	}
-	slices.SortFunc(result, func(a, b driver.ScopeReadyProjection) int {
+	slices.SortFunc(projections, func(a, b driver.ScopeReadyProjection) int {
 		return cmp.Or(cmp.Compare(a.Relation, b.Relation), cmp.Compare(a.Target, b.Target), cmp.Compare(a.Index, b.Index))
 	})
-	return result
+	return projections
 }

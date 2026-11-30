@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_test")
 
 go_test(
     name = "scopequeryperf_test",
-    srcs = ["fixture_test.go", "scope_query_test.go"],
+    srcs = ["fixture_test.go", "plan_test.go", "scope_query_test.go"],
     size = "enormous",
     tags = ["manual"],
     timeout = "eternal",
@@ -16,6 +16,9 @@ go_test(
         "//internal/core/ontologyops",
         "//internal/core/scopecoverage",
         "//internal/core/service",
+        "//internal/core/scopemigration",
+        "//internal/integration/scoperehearsal",
+        "//internal/server/pluginhost",
         "//internal/plugins/authnapikey",
         "//internal/plugins/authzfixed",
         "//internal/server/authzrpc",

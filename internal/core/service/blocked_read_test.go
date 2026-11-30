@@ -143,6 +143,42 @@ func TestBlockedReadDerivesReasonsAndIgnoresStaleFlags(t *testing.T) {
 
 func ptrBlockedRef(ref model.Ref) *model.Ref { return &ref }
 
+func TestScopedBlockedOnlyDisclosesSelectedDurableAndWorkflowMembers(t *testing.T) {
+	s := &Service{ontology: NewOntology(nil)}
+	blocker := model.RefByID("outside", "0")
+	row := func(id, project string) storedBead {
+		doc := pipeline.Document{ID: id, Project: project, Type: "issue", Fields: map[string]any{"status": "todo"}}
+		if id != blocker.ID {
+			doc.Links = []pipeline.Link{{Kind: "blocks", To: blocker}}
+		}
+		return storedBead{doc: doc}
+	}
+	graph := map[string]storedBead{
+		"member": row("member", ""), "workflow:selected": row("workflow:selected", "physical"),
+		"workflow:unselected": row("workflow:unselected", "scope-route"), blocker.ID: row(blocker.ID, "scope-route"),
+	}
+	workflow := map[string]Bead{
+		"workflow:selected":   {ID: "workflow:selected", Type: "issue", Kind: "workflow.item"},
+		"workflow:unselected": {ID: "workflow:unselected", Type: "issue", Kind: "workflow.item"},
+	}
+	members := map[string]bool{"member": true, "workflow:selected": true}
+	observed := []string{}
+	allowed := func(_ context.Context, _ driver.Reader, bead Bead) (bool, error) {
+		observed = append(observed, bead.ID)
+		return true, nil
+	}
+	req := ReadyRequest{Project: "scope-route", Scope: &ScopeSelector{Type: "collection", ID: "group"}}
+	items, err := s.blockedItems(t.Context(), nil, req, allowed, graph, members, workflow, nil)
+	if err != nil || !reflect.DeepEqual(observed, []string{"member", "workflow:selected"}) || len(items) != 2 {
+		t.Fatalf("scoped subjects=%v observed=%v err=%v", items, observed, err)
+	}
+	for i, item := range items {
+		if item.Bead.ID != observed[i] || len(item.BlockedBy) != 0 || item.BlockedByCount != 1 || item.HiddenBlockers != 1 || len(item.Bead.Links) != 0 {
+			t.Fatalf("scope leaked dependency or lost blocked count: %+v", item)
+		}
+	}
+}
+
 func TestBlockedReadDeepParentPropagationIsIterative(t *testing.T) {
 	// The graph walk itself is also exercised at a depth larger than the
 	// normal closure page, without recursive calls or storage side effects.

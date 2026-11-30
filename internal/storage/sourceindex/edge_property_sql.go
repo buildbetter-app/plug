@@ -5,19 +5,24 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 type propertyEpoch struct {
 	observed                             map[string]uint64
 	Generation, Through, RelationThrough uint64
+	ClosureThrough, RankThrough          uint64
+	ReadySourceID                        string
 	Ontology, Definitions, Publication   string
 	Catalog                              driver.EdgePropertyCatalog
 	Sources                              driver.CheckpointSources
@@ -25,11 +30,18 @@ type propertyEpoch struct {
 
 func (d Dialect) propertyEpoch(ctx context.Context, sqlTx SQL, inc string, at uint64) (propertyEpoch, bool, error) {
 	var e propertyEpoch
-	var gen, end, relEnd string
+	var gen, end, relEnd, closureEnd, rankEnd string
 	var catalog, providers []byte
 	b := bindings{d: d}
-	where := " WHERE incarnation=" + b.add(inc) + " AND generation<=" + b.add(d.revision(at))
-	err := sqlTx.QueryRowContext(ctx, "SELECT CAST(generation AS TEXT),CAST(through_revision AS TEXT),CAST(relation_through AS TEXT),ontology_digest,definitions_digest,publication_digest,catalog,providers FROM "+d.table("edge_property_epochs")+where+" ORDER BY generation DESC LIMIT 1", b.args...).Scan(&gen, &end, &relEnd, &e.Ontology, &e.Definitions, &e.Publication, &catalog, &providers)
+	// Legacy epochs certify their install revision only. Both reads and
+	// subsequent writes must see the same persisted current intervals.
+	query := "SELECT CAST(e.generation AS TEXT),CAST(e.through_revision AS TEXT),CAST(e.relation_through AS TEXT)," +
+		"e.ontology_digest,e.definitions_digest,e.publication_digest,e.catalog,e.providers," +
+		"CAST(COALESCE(s.closure_through,e.generation) AS TEXT),COALESCE(CAST(s.rank_through AS TEXT),'0'),COALESCE(s.source_id,'') " +
+		"FROM " + d.table("edge_property_epochs") + " e LEFT JOIN " + d.table("scope_ready_epochs") + " s " +
+		"ON s.incarnation=e.incarnation AND s.generation=e.generation WHERE e.incarnation=" + b.add(inc) +
+		" AND e.generation<=" + b.add(d.revision(at)) + " ORDER BY e.generation DESC LIMIT 1"
+	err := sqlTx.QueryRowContext(ctx, query, b.args...).Scan(&gen, &end, &relEnd, &e.Ontology, &e.Definitions, &e.Publication, &catalog, &providers, &closureEnd, &rankEnd, &e.ReadySourceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return e, false, nil
 	}
@@ -44,6 +56,15 @@ func (d Dialect) propertyEpoch(ctx context.Context, sqlTx SQL, inc string, at ui
 	}
 	if e.RelationThrough, err = strconv.ParseUint(relEnd, 10, 64); err != nil {
 		return e, false, err
+	}
+	if e.ClosureThrough, err = strconv.ParseUint(closureEnd, 10, 64); err != nil {
+		return e, false, err
+	}
+	if e.RankThrough, err = strconv.ParseUint(rankEnd, 10, 64); err != nil {
+		return e, false, err
+	}
+	if e.ClosureThrough < e.Generation || e.ClosureThrough > e.Through || e.RankThrough > e.ClosureThrough {
+		return e, false, fmt.Errorf("%w: invalid persisted scope index interval", driver.ErrUnsupported)
 	}
 	dec := json.NewDecoder(bytes.NewReader(catalog))
 	dec.UseNumber()
@@ -138,7 +159,7 @@ func (d Dialect) PropertyCoverage(ctx context.Context, tx SQL, meta driver.Meta,
 }
 
 func (e propertyEpoch) certificate(meta driver.Meta, at uint64) driver.EdgePropertyCertificate {
-	return driver.EdgePropertyCertificate{ObservedInventory: e.observed, PublicationDigest: e.Publication, StoreID: meta.StoreID, Incarnation: meta.Incarnation, Revision: model.Natural64(at), Generation: model.Natural64(e.Generation), OntologyDigest: e.Ontology, DefinitionsDigest: e.Definitions, ProviderGenerations: e.Sources.Contributors, Metadata: e.Sources.Metadata}
+	return driver.EdgePropertyCertificate{ClosureThrough: model.Natural64(e.ClosureThrough), ObservedInventory: e.observed, PublicationDigest: e.Publication, StoreID: meta.StoreID, Incarnation: meta.Incarnation, Revision: model.Natural64(at), Generation: model.Natural64(e.Generation), OntologyDigest: e.Ontology, DefinitionsDigest: e.Definitions, ProviderGenerations: e.Sources.Contributors, Metadata: e.Sources.Metadata}
 }
 
 // PropertyInstallation reads the exact persisted epoch, even when its current
@@ -321,11 +342,11 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 		if err = d.insertRows(ctx, tx, "edge_property_epochs", []string{"incarnation", "generation", "through_revision", "relation_through", "ontology_digest", "definitions_digest", "publication_digest", "catalog", "providers"}, [][]any{{meta.Incarnation, d.revision(at), d.revision(at), d.revision(at), e.Ontology, defs, e.Publication, catalog, providers}}); err != nil {
 			return err
 		}
-		if err := d.publishScopeReady(ctx, tx, meta.Incarnation, at, build.ScopeReady); err != nil {
+		if err := d.publishScopeReady(ctx, tx, meta.Incarnation, at, build); err != nil {
 			return err
 		}
 		sources = build.Sources
-		if HasRelationIndexes(e.Catalog) {
+		if HasRelationIndexes(e.Catalog) || build.ReadySource.ID != "" {
 			var states [][]any
 			for _, s := range sources {
 				if token := EndpointKey(s); s.Namespace == "" && token != "" {
@@ -340,9 +361,16 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 		if e.Through != head {
 			return fmt.Errorf("%w: gapped edge property coverage", driver.ErrUnsupported)
 		}
+		// Only the protected builder can establish the topology and its source
+		// overlay bindings. An ordinary write may continue an unbroken interval.
+		var admissionSnapshot func() (ontology.Snapshot, error)
+		sourceKey := key(model.RefByID(e.ReadySourceID, "0"))
+		if _, replaced := records[sourceKey]; e.ReadySourceID != "" && !replaced && e.ClosureThrough == head && !changesScopeEdges(records, identities) {
+			admissionSnapshot = sync.OnceValues(func() (ontology.Snapshot, error) { return d.readyOntology(ctx, tx, e) })
+		}
 		relationReady := e.RelationThrough == head
 		for id, r := range records {
-			if r == nil && identities[id].Kind == "bead" && HasRelationIndexes(e.Catalog) {
+			if r == nil && identities[id].Kind == "bead" && (HasRelationIndexes(e.Catalog) || e.ReadySourceID != "") {
 				relationReady = false
 			}
 			b := bindings{d: d}
@@ -358,7 +386,7 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			if err != nil {
 				return err
 			}
-			if relationReady && r.Kind == "bead" && HasRelationIndexes(e.Catalog) {
+			if r.Kind == "bead" && (HasRelationIndexes(e.Catalog) || e.ReadySourceID != "") {
 				check := bindings{d: d}
 				where := "incarnation=" + check.add(meta.Incarnation) + " AND generation=" + check.add(d.revision(e.Generation)) + " AND anchor_key=" + check.add([]byte(id))
 				var token string
@@ -366,8 +394,12 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
-				if err != nil || token != EndpointKey(s) {
+				if err != nil {
 					relationReady = false
+				} else {
+					var compatible bool
+					s, compatible = ReconcileEndpoint(token, s, *r, model.Natural64(at), admissionSnapshot)
+					relationReady = relationReady && compatible
 				}
 			}
 			sources = append(sources, s)
@@ -376,6 +408,11 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 		end := b.add(d.revision(at))
 		if relationReady {
 			e.RelationThrough = at
+			if admissionSnapshot != nil {
+				if err := d.advanceReady(ctx, tx, meta.Incarnation, head, at, e, records, sources, admissionSnapshot); err != nil {
+					return err
+				}
+			}
 		}
 		relEnd := b.add(d.revision(e.RelationThrough))
 		where := "incarnation=" + b.add(meta.Incarnation) + " AND generation=" + b.add(d.revision(e.Generation))
@@ -435,51 +472,66 @@ func scopeReadyKey(key driver.ScopeReadyKey) []byte {
 	return raw
 }
 
-func (d Dialect) publishScopeReady(ctx context.Context, tx SQL, incarnation string, at uint64, scopes []driver.ScopeReadyProjection) error {
-	const chunk = 100
-	columns := []string{"incarnation", "generation", "scope_key", "rank", "member_id", "member_type", "default_excluded"}
-	for _, scope := range scopes {
-		key := scopeReadyKey(scope.ScopeReadyKey)
-		if err := d.insertRows(ctx, tx, "scope_ready_scopes", []string{"incarnation", "generation", "scope_key", "member_count", "max_depth"}, [][]any{{incarnation, d.revision(at), key, scope.Members, scope.Depth}}); err != nil {
-			return err
-		}
-		rows := make([][]any, 0, chunk)
-		for i, entry := range scope.Entries {
-			excluded := 0
-			if entry.DefaultExcluded {
-				excluded = 1
+// EXPLAIN is opt-in request instrumentation. It uses the same connection,
+// snapshot, statement and parameters as the read it observes.
+func (d Dialect) queryScopeReady(ctx context.Context, tx SQL, q driver.ScopeReadyQuery, statement string, args ...any) (*sql.Rows, error) {
+	if observe := driver.ScopeReadyPlanObserver(ctx); observe != nil {
+		plan := driver.ScopeReadyPlan{Engine: "sqlite", Grouped: q.Grouped, Continuation: q.After != nil}
+		if d == Postgres {
+			plan.Engine = "postgres"
+			var raw string
+			if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+statement, args...).Scan(&raw); err != nil {
+				return nil, err
 			}
-			rows = append(rows, []any{incarnation, d.revision(at), key, i + 1, []byte(entry.ID), []byte(entry.Type), excluded})
-			if len(rows) == chunk {
-				if err := d.insertRows(ctx, tx, "scope_ready_order", columns, rows); err != nil {
-					return err
+			plan.Steps = []string{raw}
+		} else {
+			rows, err := tx.QueryContext(ctx, "EXPLAIN QUERY PLAN "+statement, args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					rows.Close()
+					return nil, err
 				}
-				rows = rows[:0]
+				plan.Steps = append(plan.Steps, detail)
+			}
+			if err := rows.Close(); err != nil {
+				return nil, err
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
 			}
 		}
-		if err := d.insertRows(ctx, tx, "scope_ready_order", columns, rows); err != nil {
-			return err
-		}
+		observe(plan)
 	}
-	return nil
+	return tx.QueryContext(ctx, statement, args...)
 }
 
-// The rank range uses the scope's primary key. SQL counts operate on the
-// same certified rows without returning the selected issue IDs or bodies.
+// SelectScopeReady runs directly over the live certified order projection.
+// The projection generation is allowed to lag ordinary Head revisions when
+// its rank interval was advanced atomically by the writer. Dynamic rows are
+// deliberately rejected so callers fall back to the bounded domain path.
 func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta, at uint64, q driver.ScopeReadyQuery) (driver.ScopeReadyPage, error) {
 	var out driver.ScopeReadyPage
-	if !digestOK(q.PublicationDigest) || q.After < 0 || q.Limit < 1 || q.Limit > 1000 {
+	now := driver.ScopeReadyTimeKey(q.Now)
+	if now == "" || !digestOK(q.PublicationDigest) || q.Limit < 1 || q.Limit > 1000 {
+		return out, driver.ErrUnsupported
+	}
+	if q.After != nil && !q.After.Valid() {
 		return out, driver.ErrUnsupported
 	}
 	e, err := d.readPropertyEpoch(ctx, tx, meta, at, q.OntologyDigest)
 	if err != nil {
 		return out, err
 	}
-	if e.Generation != at || e.Publication != q.PublicationDigest || e.RelationThrough < at {
+	if e.Publication != q.PublicationDigest || e.RankThrough != at || e.ClosureThrough < at || e.RelationThrough < at {
 		return out, driver.ErrUnsupported
 	}
 	b := bindings{d: d}
-	prefix := "incarnation=" + b.add(meta.Incarnation) + " AND generation=" + b.add(d.revision(at)) + " AND scope_key=" + b.add(scopeReadyKey(q.Key))
+	prefix := "incarnation=" + b.add(meta.Incarnation) + " AND generation=" + b.add(d.revision(e.Generation)) + " AND scope_key=" + b.add(scopeReadyKey(q.Key))
 	var members, depth int
 	err = tx.QueryRowContext(ctx, "SELECT member_count,max_depth FROM "+d.table("scope_ready_scopes")+" WHERE "+prefix, b.args...).Scan(&members, &depth)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -491,20 +543,64 @@ func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta,
 	if members > q.MaxCandidates || members > q.MaxWork || depth > q.MaxDepth {
 		return out, driver.ErrDescendantFilterLimit{Limit: min(q.MaxCandidates, q.MaxWork)}
 	}
-	where := prefix
+	live := d.table("scope_ready_live_order")
+	dynamic := "SELECT 1 FROM " + live + " WHERE " + prefix + " AND dynamic<>0 LIMIT 1"
+	var marker int
+	if err := tx.QueryRowContext(ctx, dynamic, b.args...).Scan(&marker); err == nil {
+		return out, driver.ErrUnsupported
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return out, err
+	}
+	// At the durable deadline a heartbeat may still hold the member. The
+	// domain reader resolves it against the current overlay. Keep the page
+	// and count parameter numbering independent of this point lookup.
+	leaseBindings := bindings{d: d, args: append([]any(nil), b.args...)}
+	expired := "SELECT 1 FROM " + live + " WHERE " + prefix + " AND lease_until<=" + leaseBindings.add(now) + " LIMIT 1"
+	if err := tx.QueryRowContext(ctx, expired, leaseBindings.args...).Scan(&marker); err == nil {
+		return out, driver.ErrUnsupported
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return out, err
+	}
+	where := prefix + " AND order_key IS NOT NULL"
 	if len(q.Types) == 0 {
 		where += " AND default_excluded=0"
 	} else {
 		where += " AND member_type IN (" + d.scopeReadyFilter(&b, q.Types) + ")"
 	}
 	for _, refs := range [][]string{q.Resources, q.Allowed} {
-		if len(refs) != 0 {
-			where += " AND member_id IN (" + d.scopeReadyFilter(&b, refs) + ")"
+		if len(refs) == 0 {
+			continue
+		}
+		if d == Postgres {
+			// Probe the bounded grant set as a JSONB object while streaming the
+			// ordered index. Joining an expanded array drives a member lookup
+			// and sort for every finite grant.
+			ids := make(map[string]bool, len(refs))
+			for _, id := range refs {
+				ids[hex.EncodeToString([]byte(id))] = true
+			}
+			raw, err := json.Marshal(ids)
+			if err != nil {
+				return out, err
+			}
+			where += " AND CAST(" + b.add(string(raw)) + " AS jsonb) ? encode(member_id,'hex')"
+		} else {
+			// SQLite's unary plus keeps the BLOB comparison and disqualifies
+			// this term from index selection. Otherwise, after ANALYZE it can
+			// skip-scan by member ID and sort the result even on the page index.
+			where += " AND +member_id IN (" + d.scopeReadyFilter(&b, refs) + ")"
 		}
 	}
-	order := d.table("scope_ready_order")
+	index := ""
+	if d == SQLite {
+		if q.Grouped {
+			index = " INDEXED BY scope_ready_live_group"
+		} else {
+			index = " INDEXED BY scope_ready_live_page"
+		}
+	}
 	if q.Grouped {
-		rows, err := tx.QueryContext(ctx, "SELECT member_type,COUNT(*) FROM "+order+" WHERE "+where+" GROUP BY member_type", b.args...)
+		rows, err := d.queryScopeReady(ctx, tx, q, "SELECT member_type,COUNT(*) FROM "+live+index+" WHERE "+where+" GROUP BY member_type", b.args...)
 		if err != nil {
 			return out, err
 		}
@@ -520,24 +616,26 @@ func (d Dialect) SelectScopeReady(ctx context.Context, tx SQL, meta driver.Meta,
 		}
 		return out, rows.Err()
 	}
-	where += " AND rank>" + b.add(q.After)
-	rows, err := tx.QueryContext(ctx, "SELECT rank,member_id FROM "+order+" WHERE "+where+" ORDER BY rank LIMIT "+b.add(q.Limit+1), b.args...)
+	if q.After != nil {
+		where += " AND (order_key,member_id)>(" + b.add(q.After.OrderKey) + "," + b.add([]byte(q.After.MemberID)) + ")"
+	}
+	rows, err := d.queryScopeReady(ctx, tx, q, "SELECT order_key,member_id FROM "+live+index+" WHERE "+where+" ORDER BY order_key,member_id LIMIT "+b.add(q.Limit+1), b.args...)
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var rank int64
+		var orderKey []byte
 		var id string
-		if err := rows.Scan(&rank, &id); err != nil {
+		if err := rows.Scan(&orderKey, &id); err != nil {
 			return driver.ScopeReadyPage{}, err
 		}
 		if len(out.IDs) == q.Limit {
 			out.More = true
 			break
 		}
-		out.LastRank = rank
 		out.IDs = append(out.IDs, id)
+		out.Last = &driver.ScopeReadyPosition{OrderKey: append([]byte(nil), orderKey...), MemberID: id}
 	}
 	return out, rows.Err()
 }

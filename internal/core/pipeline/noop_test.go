@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,6 +112,59 @@ func TestNoopStillRequiresAdmission(t *testing.T) {
 	log, err := h.read(t).Changesets(context.Background(), nil, 10)
 	if err != nil || len(log) != 1 {
 		t.Fatalf("no-op admission mutated log=%+v err=%v", log, err)
+	}
+}
+
+func TestScopedClaimNextEmptyReplayRechecksRetainedCommitment(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	m := meta(31)
+	m.Method = "bead.claimNext"
+	m.ScopeCommitment = "scope:v1:" + strings.Repeat("b", 64)
+	var replayChecks atomic.Int32
+	var retained string
+	scope := ClaimScope{
+		Commitment: m.ScopeCommitment,
+		Locks:      []driver.LockKey{driver.GraphBlockingSentinelLock},
+		RecheckEmptyReplay: func(_ context.Context, _ driver.Reader, got string) error {
+			replayChecks.Add(1)
+			if got != retained {
+				return failure("precondition_failed", "retained scope commitment changed")
+			}
+			return nil
+		},
+	}
+	first, err := h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by,
+		model.ChangeSet{Ops: []model.Op{}}, m, func(context.Context, driver.Reader) (bool, error) {
+			return false, nil
+		})
+	if err != nil || first.Replayed || len(first.Commit.Results) != 0 || first.Commit.Revision.String() != "1" {
+		t.Fatalf("fresh scoped null: %+v %v", first, err)
+	}
+	principal, err := driver.PrincipalKey(by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := h.read(t).IdempotencyByKey(ctx, principal, "", m.Method, m.IdempotencyKey)
+	if err != nil || receipt == nil || receipt.ScopeCommitment != m.ScopeCommitment {
+		t.Fatalf("scoped null receipt: %+v %v", receipt, err)
+	}
+	retained = receipt.ScopeCommitment
+	scope.ReplayOnly = true
+	replay, err := h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by,
+		model.ChangeSet{Ops: []model.Op{}}, m, func(context.Context, driver.Reader) (bool, error) {
+			t.Fatal("retained null replay probed the current ready set")
+			return true, nil
+		})
+	if err != nil || !replay.Replayed || replay.Commit.Revision != first.Commit.Revision || replayChecks.Load() != 1 {
+		t.Fatalf("scoped null replay: %+v checks=%d err=%v", replay, replayChecks.Load(), err)
+	}
+	retained = "scope:v1:" + strings.Repeat("c", 64)
+	_, err = h.writer().ApplyClaimNextEmpty(WithClaimScope(ctx, scope), by,
+		model.ChangeSet{Ops: []model.Op{}}, m, nil)
+	code(t, err, "precondition_failed")
+	if replayChecks.Load() != 2 {
+		t.Fatalf("changed commitment bypassed replay check: %d", replayChecks.Load())
 	}
 }
 

@@ -11858,19 +11858,11 @@
           "id": {
             "type": "string",
             "minLength": 1
-          },
-          "relation": {
-            "type": "string",
-            "minLength": 1
-          },
-          "nested": {
-            "type": "boolean"
           }
         },
         "required": [
           "type",
-          "id",
-          "relation"
+          "id"
         ],
         "additionalProperties": false
       }

@@ -1,14 +1,28 @@
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "scopecoverage",
-    srcs = ["publication.go"],
+    srcs = ["direct.go", "publication.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/scopecoverage",
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/checkpointmeta",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/recordimage",
+        "//internal/core/scopeclosure",
+        "//internal/storage/driver",
+    ],
+)
+
+go_test(
+    name = "scopecoverage_test",
+    srcs = ["direct_test.go"],
+    embed = [":scopecoverage"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/recordimage",
         "//internal/core/scopeclosure",
         "//internal/storage/driver",
     ],

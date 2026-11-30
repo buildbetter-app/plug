@@ -191,16 +191,35 @@ CREATE TABLE IF NOT EXISTS plug_postgres.scope_ready_scopes (
  PRIMARY KEY (incarnation,generation,scope_key),
  FOREIGN KEY (incarnation,generation) REFERENCES plug_postgres.edge_property_epochs(incarnation,generation) ON DELETE CASCADE
 );
-CREATE TABLE IF NOT EXISTS plug_postgres.scope_ready_order (
- incarnation TEXT NOT NULL, generation numeric(20,0) NOT NULL, scope_key bytea NOT NULL,
- rank BIGINT NOT NULL, member_id bytea NOT NULL, member_type bytea NOT NULL, default_excluded INTEGER NOT NULL,
- PRIMARY KEY (incarnation,generation,scope_key,rank),
- FOREIGN KEY (incarnation,generation,scope_key) REFERENCES plug_postgres.scope_ready_scopes(incarnation,generation,scope_key) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS plug_postgres.scope_ready_epochs (
+ incarnation TEXT NOT NULL, generation numeric(20,0) NOT NULL, source_id TEXT NOT NULL,
+ closure_through numeric(20,0) NOT NULL, rank_through numeric(20,0) NOT NULL,
+ PRIMARY KEY (incarnation,generation),
+ FOREIGN KEY (incarnation,generation) REFERENCES plug_postgres.edge_property_epochs(incarnation,generation) ON DELETE CASCADE,
+ CHECK(closure_through>=generation AND rank_through>=generation)
 );
-CREATE INDEX IF NOT EXISTS scope_ready_order_member
- ON plug_postgres.scope_ready_order(incarnation,generation,scope_key,member_id);
-CREATE INDEX IF NOT EXISTS scope_ready_order_type
- ON plug_postgres.scope_ready_order(incarnation,generation,scope_key,default_excluded,member_type);
+CREATE TABLE IF NOT EXISTS plug_postgres.scope_ready_live_order (
+ incarnation TEXT NOT NULL, generation numeric(20,0) NOT NULL, scope_key bytea NOT NULL,
+ order_key bytea, member_id bytea NOT NULL, member_type bytea NOT NULL,
+ default_excluded INTEGER NOT NULL, dynamic INTEGER NOT NULL DEFAULT 0, lease_until text,
+ PRIMARY KEY (incarnation,generation,scope_key,member_id),
+ FOREIGN KEY (incarnation,generation,scope_key) REFERENCES plug_postgres.scope_ready_scopes(incarnation,generation,scope_key) ON DELETE CASCADE,
+ CHECK(dynamic IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS scope_ready_live_page
+ ON plug_postgres.scope_ready_live_order(incarnation,generation,scope_key,order_key,member_id,member_type,default_excluded)
+ WHERE order_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS scope_ready_live_group
+ ON plug_postgres.scope_ready_live_order(incarnation,generation,scope_key,default_excluded,member_type,member_id,order_key)
+ WHERE order_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS scope_ready_live_member
+ ON plug_postgres.scope_ready_live_order(incarnation,generation,member_id,scope_key);
+CREATE INDEX IF NOT EXISTS scope_ready_live_dynamic
+ ON plug_postgres.scope_ready_live_order(incarnation,generation,scope_key)
+ WHERE dynamic<>0;
+CREATE INDEX IF NOT EXISTS scope_ready_live_lease
+ ON plug_postgres.scope_ready_live_order(incarnation,generation,scope_key,lease_until)
+ WHERE lease_until IS NOT NULL;
 
 `
 

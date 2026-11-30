@@ -43,10 +43,9 @@ type Config struct {
 	// CursorKey is an optional >=32-byte signing secret. Supplying a stable key
 	// preserves cursors across server restarts; nil generates a per-server key.
 	CursorKey []byte
-	// TypedScopes marks a migrated runtime whose public handlers understand
-	// canonical typed scope selectors. Legacy servers refuse them before
-	// dispatch to preserve the pre-R contract.
-	TypedScopes func(context.Context, string) (bool, error)
+	// ScopeProject resolves the authenticated migration's routing context for
+	// an admitted typed scope. Only the marked lease may invoke it.
+	ScopeProject func(context.Context, string) (string, error)
 }
 
 type Server struct {
@@ -148,6 +147,21 @@ func NewForLease(ctx context.Context, registry *Registry, config Config) (*Serve
 	}
 	selected.marked = nil
 	return selected, nil
+}
+
+// BootstrapOpenRPC generates the client artifact for the supplied contract
+// using the four handlers bound by a bare server. Runtime discovery selects
+// the contract authenticated for its own ledger.
+func BootstrapOpenRPC(catalog *wire.Catalog) ([]byte, error) {
+	if catalog == nil {
+		return nil, fmt.Errorf("nil bootstrap catalog")
+	}
+	registry := &Registry{catalog: catalog, bindings: map[string]binding{}}
+	s, err := New(registry, Config{Incarnation: "openrpc-generator"})
+	if err != nil {
+		return nil, err
+	}
+	return s.OpenRPC(context.Background(), model.PrincipalRef{Kind: "anonymous", ID: "anonymous"})
 }
 
 func (s *Server) registerDiscovery() error {
@@ -303,12 +317,14 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return nil
 	}
-	if !s.nodeAddresses && s.config.TypedScopes == nil {
-		var rawMeta struct {
-			Meta map[string]json.RawMessage `json:"_meta"`
+	rawParams, _ := object["params"].(map[string]any)
+	rawMeta, _ := rawParams["_meta"].(map[string]any)
+	if _, scoped := rawMeta["scope"]; scoped && s.nodeAddresses {
+		if _, supplied := rawMeta["project"]; supplied {
+			return respond("invalid_params", "use _meta.scope without _meta.project", nil)
 		}
-		if json.Unmarshal(params, &rawMeta) == nil && rawMeta.Meta["scope"] != nil {
-			return respond("invalid_params", `params._meta: unknown member "scope"`, nil)
+		if _, supplied := rawParams["project"]; supplied {
+			return respond("invalid_params", "use _meta.scope without a method-level project", nil)
 		}
 	}
 	if validated != s.registry.catalog {
@@ -321,7 +337,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			return respond("invalid_params", err.Error(), nil)
 		}
 	}
-	if meta.Project == "" {
+	if meta.Project == "" && meta.Scope == nil {
 		meta.Project = s.config.DefaultProject
 	}
 	by, authenticated := principal(ctx)
@@ -343,25 +359,20 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		return respond("busy", "request deadline or cancellation reached", nil)
 	}
 	if meta.Scope != nil {
-		if !s.nodeAddresses {
-			if s.config.TypedScopes == nil {
-				return respond("invalid_params", `params._meta: unknown member "scope"`, nil)
-			}
-			enabled, err := s.config.TypedScopes(ctx, meta.Project)
-			if err != nil {
-				if !idPresent {
-					return nil
-				}
-				return s.errorResponse(id, s.registry.catalog.MapError(err))
-			}
-			if !enabled {
-				return respond("invalid_params", `params._meta: unknown member "scope"`, nil)
-			}
-		}
 		switch method {
 		case "bead.ready", "bead.claim", "bead.claimNext", "bead.blocked", "bead.cycles", "history.query", "gate.list", "agent.brief", "admin.compact":
 		default:
 			return respond("invalid_params", "this method does not accept typed scope selectors", nil)
+		}
+		if s.config.ScopeProject == nil {
+			return respond("unsupported", "the migrated scope routing context is unavailable", nil)
+		}
+		meta.Project, err = s.config.ScopeProject(ctx, meta.Scope.ID)
+		if err != nil {
+			if !idPresent {
+				return nil
+			}
+			return s.errorResponse(id, s.registry.catalog.MapError(err))
 		}
 	}
 	paging := s.paging

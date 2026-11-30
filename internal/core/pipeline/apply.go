@@ -201,7 +201,7 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 		}
 		w.observePhaseSince(preCtx, PhaseReplay, phaseStarted, nil)
 		if scope, ok := claimScopeFromContext(ctx); ok && scope.ReplayOnly {
-			return port.WriteOutcome{}, failure("precondition_failed", "scoped claimNext receipt is no longer available")
+			return port.WriteOutcome{}, failure("precondition_failed", "scoped operation receipt is no longer available")
 		}
 
 		// Preparation may resolve aliases in an operation union arm. Give each
@@ -502,7 +502,11 @@ func (w *Writer) replayReceipt(ctx context.Context, reader driver.Reader, entry 
 	if err := w.checkCreationReplay(ctx, reader, entry, cs, meta); err != nil {
 		return model.Commit{}, err
 	}
-	if scope, ok := claimScopeFromContext(ctx); ok && scope.Recheck != nil {
+	if scope, ok := claimScopeFromContext(ctx); ok && scope.RecheckEmptyReplay != nil && len(entry.Commit.Results) == 0 {
+		if err := scope.RecheckEmptyReplay(ctx, reader, entry.ScopeCommitment); err != nil {
+			return model.Commit{}, err
+		}
+	} else if ok && scope.Recheck != nil {
 		if meta.Method == "bead.claimNext" && (entry.ScopeCommitment == "" || scope.ReplayOnly && entry.ScopeCommitment != scope.Commitment) {
 			return model.Commit{}, failure("internal_error", "scoped claim receipt lacks its selected membership commitment")
 		}
@@ -969,6 +973,11 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 			return model.Commit{}, unknown
 		}
 		if errors.Is(err, driver.ErrCheckpointConflict) {
+			if terminalProbe != nil && meta.ScopeCommitment != "" {
+				// A scoped terminal probe carries the provider generation from
+				// its queue walk. Only a fresh walk can replace that image.
+				return model.Commit{}, port.ErrClaimNextReady
+			}
 			return model.Commit{}, errStale
 		}
 		return model.Commit{}, err

@@ -37,14 +37,38 @@ func BindNodeIdentity(ctx context.Context, store driver.Store, incarnation strin
 		return nil, nil, err
 	}
 	unmarked := epoch == nil
+	var routes *scopemigration.ScopeProjects
 	options := nodeIdentityOptions(verifier, hook)
 	if unmarked {
 		options = append(options, pipeline.WithUnmarkedCreationReplay())
+	} else {
+		routes, err = scopemigration.ReadScopeProjects(ctx, reader, epoch)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	return options, func(s *Service) {
 		s.identityVerifier = verifier
+		s.scopeProjects = routes
 		s.unmarkedNodeLease = unmarked
 	}, nil
+}
+
+// ScopeProject bridges a marked public node selector to the adapters' internal
+// routing key. The target and its declaration are checked by the pinned query.
+func (s *Service) ScopeProject(ctx context.Context, id string) (string, error) {
+	enabled, err := s.nodeIdentityEnabled(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !enabled {
+		return "", failure(model.CodeUnsupported, "typed scopes require a verified migration")
+	}
+	project, ok := s.scopeProjects.Project(id)
+	if !ok {
+		return "", failure(model.CodeUnsupported, "scope has no unambiguous routing context")
+	}
+	return project, nil
 }
 
 func nodeIdentityOptions(verifier *scopemigration.IdentityVerifier, hook pipeline.PrefixResolver) []pipeline.Option {

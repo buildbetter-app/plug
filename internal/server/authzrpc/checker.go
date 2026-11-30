@@ -12,6 +12,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -243,7 +244,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 	if err != nil {
 		return &model.Error{Message: "authorization facts unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
-	sourceSlice, err := sourceAuthorizationSlice(s, stage, proposal)
+	sourceSlice, err := sourceAuthorizationSlice(ctx, s, stage, proposal)
 	if err != nil {
 		return err
 	}
@@ -330,6 +331,19 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 		}
 	}
 	var checkSlice authz.Slice = sourceSlice
+	selectedProject := ""
+	if (proposal.Meta.Method == "bead.claim" || proposal.Meta.Method == "bead.claimNext") && changeCount == 1 && proposal.Changes[0].Resource.Kind == "bead" && proposal.Meta.ScopeCommitment != "" {
+		target := proposal.Changes[0].Resource.Ref
+		verified, err := pipeline.VerifyClaimMember(ctx, reader, target, proposal.Meta)
+		if err != nil {
+			return err
+		}
+		if !verified {
+			return forbidden("scoped claim requires a verified member")
+		}
+		selectedProject = proposal.Meta.Project
+		checkSlice = claimMemberFacts(checkSlice, s, target, selectedProject)
+	}
 	if claimMaintenance {
 		chain = c.claimMaintenanceChain()
 		checkSlice = &claimMaintenanceSlice{Slice: s, recorded: make(map[authz.Dependency]struct{})}
@@ -346,7 +360,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 			return forbidden(strings.Join(decision.Reasons, ","))
 		}
 		if stage == port.AuthorizeAfter && i < changeCount && !heartbeat && proposal.Changes[i].Resource.Kind == "bead" {
-			if err := c.validateExistingWrite(ctx, reader, proposal, proposal.Changes[i], caller); err != nil {
+			if err := c.validateExistingWrite(ctx, reader, proposal, proposal.Changes[i], caller, selectedProject); err != nil {
 				return err
 			}
 		}
@@ -364,7 +378,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 				return forbidden("heartbeat requires an existing authorized bead")
 			}
 			change.Before, change.After = rows[0].Body, rows[0].Body
-			if err := c.validateExistingWrite(ctx, reader, proposal, change, caller); err != nil {
+			if err := c.validateExistingWrite(ctx, reader, proposal, change, caller, ""); err != nil {
 				return err
 			}
 			if err := c.validateHeartbeatClaim(ctx, proposal.Principal, change.Resource.Ref, rows[0]); err != nil {
@@ -375,7 +389,7 @@ func (c *Checker) Authorize(ctx context.Context, stage port.AuthorizationStage, 
 	return nil
 }
 
-func (c *Checker) validateExistingWrite(ctx context.Context, reader Snapshot, proposal port.ProposedChange, change port.Change, caller authz.Caller) error {
+func (c *Checker) validateExistingWrite(ctx context.Context, reader Snapshot, proposal port.ProposedChange, change port.Change, caller authz.Caller, selectedProject string) error {
 	if change.Before == nil || change.After == nil {
 		return forbidden("fixed authorization supports existing bead writes only")
 	}
@@ -415,6 +429,16 @@ func (c *Checker) validateExistingWrite(ctx context.Context, reader Snapshot, pr
 		// Policy already checked both tx.apply and bead.close. This existing
 		// image adapter only checks immutable permission-bearing assignment.
 		method = "bead.update"
+	}
+	if selectedProject != "" {
+		// These maps are decoded local copies. Preserve any attempted
+		// assignment change for ValidateBeadWrite to reject. For a pair
+		// of migrated bodies, the proved membership supplies its binding.
+		_, hadProject := before.Body["project"]
+		_, hasProject := after.Body["project"]
+		if !hadProject && !hasProject {
+			before.Body["project"], after.Body["project"] = selectedProject, selectedProject
+		}
 	}
 	if err := authz.ValidateBeadWrite(method, before, after, proposal.Principal, caller, []authz.Action{authz.Modify}); err != nil {
 		return forbidden(err.Error())

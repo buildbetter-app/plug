@@ -3,6 +3,7 @@ package scoperehearsal
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -61,7 +62,20 @@ func rehearse(ctx context.Context, open openShadow, spec specification) (report,
 	return out, job.plan, nil
 }
 
-// The only caller opens a fresh, private shadow. Use the same driver lease,
+// MigrateFixture seals a disposable integration store using the same planner
+// and commit fences as the offline rehearsal. The caller owns its active lease.
+func MigrateFixture(ctx context.Context, store driver.Store, lease driver.ActiveLease, ontologyID string, candidate json.RawMessage, membership scopemigration.Config) (scopemigration.Commitment, error) {
+	job, err := makePlan(ctx, store, specification{OntologyID: ontologyID, Candidate: candidate, Membership: membership}, make(map[string]time.Duration))
+	if err != nil {
+		return scopemigration.Commitment{}, err
+	}
+	if err := commitPrepared(ctx, store, lease, job); err != nil {
+		return scopemigration.Commitment{}, err
+	}
+	return job.plan.Commitment, nil
+}
+
+// The command opens a fresh, private shadow. Use the same driver lease,
 // head and checkpoint fences that protect ordinary publication.
 func commitShadow(ctx context.Context, store driver.Store, job prepared) error {
 	lease, err := store.Lease(ctx, "scope-rehearsal", driver.LeaseTTL)
@@ -88,6 +102,10 @@ func commitShadow(ctx context.Context, store driver.Store, job prepared) error {
 		}
 	}()
 	defer func() { cancel(); <-done }()
+	return commitPrepared(ctx, store, lease, job)
+}
+
+func commitPrepared(ctx context.Context, store driver.Store, lease driver.ActiveLease, job prepared) error {
 	tx, err := store.Write(ctx, lease)
 	if err != nil {
 		return err

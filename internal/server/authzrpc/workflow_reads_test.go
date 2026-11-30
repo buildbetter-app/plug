@@ -21,6 +21,7 @@ import (
 // ownership or a request-supplied project ID, to grant either workflow read.
 type workflowReadRules struct {
 	namespace authz.Namespace
+	imported  bool
 	failure   error
 	onEval    func() error
 	checks    []authz.CheckRequest
@@ -28,7 +29,11 @@ type workflowReadRules struct {
 
 func (r *workflowReadRules) Compile(req authz.ListRequest) (authz.FilterTemplate, error) {
 	permit := authz.FilterExpr{Op: authz.False}
-	if req.Action == authz.Read && req.ResourceKind == authz.Project && (req.Method == "bead.get" || req.Method == "bead.ready") {
+	kind := authz.Project
+	if r.imported {
+		kind = authz.Bead
+	}
+	if req.Action == authz.Read && req.ResourceKind == kind && (req.Method == "bead.get" || req.Method == "bead.ready") {
 		permit = authz.And(
 			authz.FilterExpr{Op: authz.PrincipalKind, Kind: "user"},
 			authz.FilterExpr{Op: authz.ActiveProject},
@@ -230,6 +235,74 @@ func TestWorkflowReadyProjectAuthorizationBeforePagination(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTypedWorkflowReadyUsesMemberScopeGrant(t *testing.T) {
+	f := newWorkflowReadFixture(t, "memory")
+	ctx := t.Context()
+	// The core delegate proved this beta-partitioned item is a current
+	// member of alpha. The principal has the alpha project permit only.
+	item := f.delegate.item
+	item.Project = "beta"
+	f.delegate.page.Items = []service.Bead{item}
+	f.delegate.page.ScopeCommitment = "certified-alpha"
+	req := service.ReadyRequest{Project: "alpha", Scope: &service.ScopeSelector{Type: "team", ID: "alpha"}, Limit: 1}
+	page, err := f.guarded.Ready(ctx, f.by, req)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != item.ID || page.ScopeCommitment != f.delegate.page.ScopeCommitment {
+		t.Fatalf("scope member lost its selected permit: %+v %v", page, err)
+	}
+	if len(f.rules.checks) != 1 || f.rules.checks[0].Resource.Ref.ID != "project:immutable-alpha" {
+		t.Fatalf("read used the wrong workflow authority: %+v", f.rules.checks)
+	}
+	f.facts.Grants = nil
+	if err := f.source.Replace(f.facts); err != nil {
+		t.Fatal(err)
+	}
+	page, err = f.guarded.Ready(ctx, f.by, req)
+	if err != nil || len(page.Items) != 0 {
+		t.Fatalf("revoked scope returned a workflow item: %+v %v", page, err)
+	}
+	f.delegate.page.ScopeCommitment = ""
+	_, err = f.guarded.Ready(ctx, f.by, req)
+	workflowReadError(t, err, "authz_unavailable")
+}
+
+type importedReadDelegate struct {
+	*workflowReadDelegate
+	partition string
+}
+
+func (d *importedReadDelegate) SourceRuntimeInstalled() bool { return true }
+
+func (d *importedReadDelegate) SourceWorkflowProject(ref model.Ref) (string, bool) {
+	return d.partition, ref.ID == d.item.ID
+}
+
+func TestTypedImportedReadyBindsPhysicalRouteAndSelectedGrant(t *testing.T) {
+	f := newWorkflowReadFixture(t, "memory")
+	ctx := t.Context()
+	f.rules.imported = true
+	source := &importedReadDelegate{workflowReadDelegate: f.delegate, partition: "beta"}
+	f.guarded.delegate = source
+	f.delegate.page.Items[0].Project = source.partition
+	f.delegate.page.ScopeCommitment = "certified-alpha"
+	req := service.ReadyRequest{Project: "alpha", Scope: &service.ScopeSelector{Type: "team", ID: "alpha"}}
+	check := func(want int) {
+		t.Helper()
+		page, err := f.guarded.Ready(ctx, f.by, req)
+		if err != nil || len(page.Items) != want {
+			t.Fatalf("returned %d, want %d workflow items: %v", len(page.Items), want, err)
+		}
+	}
+	check(1)
+	source.partition = "other"
+	check(0)
+	source.partition = "beta"
+	f.facts.Grants[0].Scope.Ref = f.facts.Projects[1].Ref
+	if err := f.source.Replace(f.facts); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
 }
 
 func TestWorkflowReadPolicyFailureAndRevocation(t *testing.T) {

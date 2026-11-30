@@ -23,12 +23,10 @@ type Meta struct {
 	Scope          *ScopeSelector `json:"scope,omitempty"`
 }
 
-// ScopeSelector is the staged typed scope form used by marked ledgers.
+// ScopeSelector addresses an ordinary node by its declared scope type and immutable ID.
 type ScopeSelector struct {
-	Type     string `json:"type"`
-	ID       string `json:"id"`
-	Relation string `json:"relation"`
-	Nested   bool   `json:"nested,omitempty"`
+	Type string `json:"type"`
+	ID   string `json:"id"`
 }
 
 var uuid4 = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)

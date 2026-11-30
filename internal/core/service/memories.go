@@ -465,7 +465,7 @@ func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project st
 	items := make([]Bead, 0)
 	for _, id := range ids {
 		row := graph[id]
-		if row.doc.Lease == nil || project != "" && row.doc.Project != project {
+		if row.doc.Lease == nil || selector == nil && project != "" && row.doc.Project != project {
 			continue
 		}
 		leased, err := driver.PrincipalKey(row.doc.Lease.Principal)

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -20,8 +19,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
-// ScopeSelector is the domain form of a typed scope address. Relation is
-// explicit because an edge kind alone never grants membership semantics.
+// ScopeSelector carries the public address and, for explicit internal queries,
+// its relation and traversal mode. Public queries resolve both at their pinned view.
 type ScopeSelector struct {
 	Type     string `json:"type"`
 	ID       string `json:"id"`
@@ -44,14 +43,34 @@ const (
 )
 
 func (s ScopeSelector) Validate() error {
-	if s.Type == "" || s.ID == "" || s.Relation == "" {
-		return failure("invalid_params", "typed scope requires type, id and relation")
+	if s.Type == "" || s.ID == "" || s.Nested && s.Relation == "" {
+		return failure("invalid_params", "typed scope requires type and id, and nested overrides require an explicit relation")
 	}
 	ref := model.RefByID(s.ID, model.Natural64(0))
 	if err := driver.ValidateEdgePropertyRef(ref); err != nil {
 		return failure("invalid_params", "typed scope ID must be a branch-zero node ID")
 	}
 	return nil
+}
+
+// A public address never lets the caller switch the membership relation or
+// omit closure that the author of the selected declaration requires.
+func (s ScopeSelector) resolve(effective ontology.Effective) (ScopeSelector, ontology.ScopeRelation, error) {
+	if s.Relation == "" {
+		name, ok := effective.UniqueScopeRelation(s.Type)
+		if !ok {
+			return s, ontology.ScopeRelation{}, failure("unsupported", "typed scope has no unambiguous membership relation")
+		}
+		relation, _ := effective.ScopeRelation(name)
+		s.Relation = name
+		s.Nested = relation.Membership.AllowNestedScopes
+		return s, relation, nil
+	}
+	relation, ok := effective.ScopeRelation(s.Relation)
+	if !ok || !slices.Contains(relation.TargetScopeTypes, s.Type) || s.Nested && !relation.Membership.AllowNestedScopes {
+		return s, ontology.ScopeRelation{}, failure("invalid_params", "typed scope relation or traversal is not declared")
+	}
+	return s, relation, nil
 }
 
 func (b ScopeBudget) normalized() (ScopeBudget, error) {
@@ -115,7 +134,7 @@ func scopeTarget(ctx context.Context, r driver.Reader, s ScopeSelector, effectiv
 	}
 	scopeType, ok := effective.ScopeType(s.Type)
 	status, statusOK := doc.Fields["status"].(string)
-	if !ok || !statusOK || !effective.AdmitsScopeNode(scopeType, doc.Type, status) {
+	if doc.Archived || !ok || !statusOK || !effective.AdmitsScopeNode(scopeType, doc.Type, status) {
 		return driver.Record{}, pipelineDocument{}, failure("not_found", "typed scope node is not active")
 	}
 	return rows[0], doc, nil
@@ -125,44 +144,74 @@ func scopeTarget(ctx context.Context, r driver.Reader, s ScopeSelector, effectiv
 // used by current versus historical reads.
 type pipelineDocument = pipeline.Document
 
-func (s *Service) selectScope(ctx context.Context, r driver.Reader, project string, selector *ScopeSelector, budget ScopeBudget, historical bool) (scopeSelection, error) {
+// A migrated envelope has no project spelling. Its selected scope supplies
+// the field and edge declarations used by both the published rank and Ready.
+// Historical envelopes retain the contract selected by their stored project.
+func (s *Service) scopedBeadDecoder(ctx context.Context, r driver.Reader, historical bool, selected ontology.Effective) func(driver.Record) (pipeline.Document, error) {
+	retained := s.beadReadDecoder(ctx, r, historical)
+	return scopeRecordDecoder(selected, retained, NewEnvelopeCheck(ctx, r, s.identityVerifier))
+}
+
+func scopeRecordDecoder(selected ontology.Effective, retained func(driver.Record) (pipeline.Document, error), check EnvelopeCheck) func(driver.Record) (pipeline.Document, error) {
+	resolve := func(string) (ontology.Effective, error) { return selected, nil }
+	return func(row driver.Record) (pipeline.Document, error) {
+		if selected.BeforeFieldMigration(row.Revision) {
+			return retained(row)
+		}
+		doc, err := decodeBeadWithContract(row, resolve)
+		if err != nil {
+			return doc, err
+		}
+		return doc, check(doc.Name, row.Revision)
+	}
+}
+
+type scopeMembership struct {
+	ids        []string
+	commitment string
+	decode     func(driver.Record) (pipeline.Document, error)
+}
+
+// Retained null receipts need the current target and certified membership
+// digest. Read bodies only for queries that also evaluate the selected rows.
+func (s *Service) readScopeMembership(ctx context.Context, r driver.Reader, project string, selector *ScopeSelector, budget ScopeBudget, historical bool) (scopeMembership, error) {
 	if selector == nil {
-		return scopeSelection{}, nil
+		return scopeMembership{}, nil
 	}
 	if err := selector.Validate(); err != nil {
-		return scopeSelection{}, err
+		return scopeMembership{}, err
 	}
 	budget, err := budget.normalized()
 	if err != nil {
-		return scopeSelection{}, err
+		return scopeMembership{}, err
 	}
 	source, snapshot, err := s.scopeSource(ctx, r, project)
 	if err != nil {
-		return scopeSelection{}, err
+		return scopeMembership{}, err
 	}
 	effective := snapshot.Effective(project)
-	relation, ok := effective.ScopeRelation(selector.Relation)
-	if !ok || !slices.Contains(relation.TargetScopeTypes, selector.Type) {
-		return scopeSelection{}, failure("invalid_params", "typed scope relation is not declared")
+	resolved, relation, err := selector.resolve(effective)
+	if err != nil {
+		return scopeMembership{}, err
 	}
-	decoder := s.beadReadDecoder(ctx, r, historical)
-	if _, _, err := scopeTarget(ctx, r, *selector, effective, func(record driver.Record) (pipelineDocument, error) {
-		return decoder(record)
-	}); err != nil {
-		return scopeSelection{}, err
+	selector = &resolved
+	decoder := s.scopedBeadDecoder(ctx, r, historical, effective)
+	target, _, err := scopeTarget(ctx, r, *selector, effective, decoder)
+	if err != nil {
+		return scopeMembership{}, err
 	}
 
 	ids := make([]string, 0)
 	if selector.Nested {
 		image, err := scopecoverage.ReadClosureBounded(ctx, r, source, snapshot, project, selector.Relation, selector.ID, scopeclosure.Limits{MaxDepth: budget.MaxDepth, MaxRows: budget.MaxCandidates, MaxWork: budget.MaxWork})
 		if errors.Is(err, driver.ErrUnsupported) {
-			return scopeSelection{}, failure("unsupported", "nested scope closure coverage is unavailable")
+			return scopeMembership{}, failure("unsupported", "nested scope closure coverage is unavailable")
 		}
 		if errors.Is(err, scopeclosure.ErrBudget) {
-			return scopeSelection{}, failure("scope_too_large", "nested scope exceeds the query budget")
+			return scopeMembership{}, failure("scope_too_large", "nested scope exceeds the query budget")
 		}
 		if err != nil {
-			return scopeSelection{}, err
+			return scopeMembership{}, err
 		}
 		for _, row := range image.Rows {
 			ids = append(ids, row.Member)
@@ -170,11 +219,11 @@ func (s *Service) selectScope(ctx context.Context, r driver.Reader, project stri
 	} else {
 		index, ok := ontology.ScopeMembershipIndex(relation)
 		if !ok {
-			return scopeSelection{}, failure("unsupported", "typed scope requires a certified declared property index")
+			return scopeMembership{}, failure("unsupported", "typed scope requires a certified declared property index")
 		}
 		indexed, ok := r.(driver.EdgePropertyIndexReader)
 		if !ok {
-			return scopeSelection{}, failure("unsupported", "typed scope property index reader is unavailable")
+			return scopeMembership{}, failure("unsupported", "typed scope property index reader is unavailable")
 		}
 		target := model.RefByID(selector.ID, model.Natural64(0))
 		var after *model.Ref
@@ -182,12 +231,12 @@ func (s *Service) selectScope(ctx context.Context, r driver.Reader, project stri
 		for {
 			remaining := min(budget.MaxCandidates, budget.MaxWork) - len(ids)
 			if remaining <= 0 {
-				return scopeSelection{}, failure("scope_too_large", "typed scope candidate budget exceeded")
+				return scopeMembership{}, failure("scope_too_large", "typed scope candidate budget exceeded")
 			}
 			limit := min(remaining, driver.SourceLinkMaxLimit)
 			matches, more, err := indexed.LookupEdgeProperty(ctx, driver.EdgePropertyQuery{OntologyDigest: snapshot.Digest(), Project: snapshot.EffectiveOverlay(project), Kind: relation.EdgeKind, Relation: selector.Relation, Index: index.Name, Target: &target, SourceAfter: after, Limit: limit})
 			if err != nil {
-				return scopeSelection{}, err
+				return scopeMembership{}, err
 			}
 			for _, match := range matches {
 				if match.Source.ID == "" || seen[match.Source.ID] {
@@ -202,12 +251,24 @@ func (s *Service) selectScope(ctx context.Context, r driver.Reader, project stri
 				break
 			}
 			if after == nil {
-				return scopeSelection{}, failure("internal_error", "property index page did not advance")
+				return scopeMembership{}, failure("internal_error", "property index page did not advance")
 			}
 		}
 	}
+	return scopeMembership{ids: ids, commitment: scopeCommitment(*selector, snapshot, target.Revision, ids), decode: decoder}, nil
+}
+
+func (s *Service) selectScope(ctx context.Context, r driver.Reader, project string, selector *ScopeSelector, budget ScopeBudget, historical bool) (scopeSelection, error) {
+	if selector == nil {
+		return scopeSelection{}, nil
+	}
+	selection, err := s.readScopeMembership(ctx, r, project, selector, budget, historical)
+	if err != nil {
+		return scopeSelection{}, err
+	}
+	ids := selection.ids
 	if len(ids) == 0 {
-		return scopeSelection{Rows: map[string]storedBead{}, MemberIDs: map[string]bool{}, Commitment: scopeCommitment(*selector, snapshot, nil)}, nil
+		return scopeSelection{Rows: map[string]storedBead{}, MemberIDs: map[string]bool{}, Commitment: selection.commitment}, nil
 	}
 	slices.Sort(ids)
 	refs := make([]model.Ref, len(ids))
@@ -234,7 +295,7 @@ func (s *Service) selectScope(ctx context.Context, r driver.Reader, project stri
 			}
 			return scopeSelection{}, failure("internal_error", "scope index returned a missing candidate")
 		}
-		doc, err := decoder(row)
+		doc, err := selection.decode(row)
 		if err != nil {
 			return scopeSelection{}, err
 		}
@@ -244,7 +305,32 @@ func (s *Service) selectScope(ctx context.Context, r driver.Reader, project stri
 	for _, id := range ids {
 		members[id] = true
 	}
-	return scopeSelection{Rows: graph, MemberIDs: members, Commitment: scopeCommitment(*selector, snapshot, ids)}, nil
+	return scopeSelection{Rows: graph, MemberIDs: members, Commitment: selection.commitment}, nil
+}
+
+// Direct item writes bind the stable selector and its budget in the request
+// hash. Their selected item must still belong to that scope at publication
+// and whenever the receipt is replayed.
+func memberScopeIdentity(scope ScopeSelector, budget ScopeBudget) string {
+	// These value types contain only strings, booleans and integers.
+	raw, _ := json.Marshal(struct {
+		Scope  ScopeSelector
+		Budget ScopeBudget
+	}{scope, budget})
+	return model.CanonicalDigest(raw)
+}
+
+func (s *Service) withMemberScope(ctx context.Context, meta model.WriteMeta, member model.Ref, scope ScopeSelector, budget ScopeBudget, replayOnly bool) context.Context {
+	target := model.RefByID(scope.ID, model.Natural64(0))
+	// Only an authenticated migration route can supply Writer grant context.
+	authProject, _ := s.scopeProjects.Project(scope.ID)
+	return pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
+		Member: member, Project: authProject, Commitment: meta.ScopeCommitment, ReplayOnly: replayOnly,
+		Locks: []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &target}},
+		Recheck: func(ctx context.Context, r driver.Reader) error {
+			return s.scopeContainsMember(ctx, r, meta.Project, scope, member.ID, budget)
+		},
+	})
 }
 
 // scopeContainsMember is the small final claim proof. It probes one member
@@ -263,11 +349,11 @@ func (s *Service) scopeContainsMember(ctx context.Context, r driver.Reader, proj
 		return err
 	}
 	effective := snapshot.Effective(project)
-	relation, ok := effective.ScopeRelation(selector.Relation)
-	if !ok || !slices.Contains(relation.TargetScopeTypes, selector.Type) {
-		return failure("invalid_params", "typed scope relation is not declared")
+	selector, relation, err := selector.resolve(effective)
+	if err != nil {
+		return err
 	}
-	if _, _, err := scopeTarget(ctx, r, selector, effective, s.beadReadDecoder(ctx, r, false)); err != nil {
+	if _, _, err := scopeTarget(ctx, r, selector, effective, s.scopedBeadDecoder(ctx, r, false, effective)); err != nil {
 		return err
 	}
 	if selector.Nested {
@@ -283,7 +369,7 @@ func (s *Service) scopeContainsMember(ctx context.Context, r driver.Reader, proj
 				return nil
 			}
 		}
-		return failure("precondition_failed", "claim candidate is no longer in the typed scope")
+		return failure("precondition_failed", "selected item is no longer in the typed scope")
 	}
 	index, ok := ontology.ScopeMembershipIndex(relation)
 	if !ok {
@@ -301,19 +387,20 @@ func (s *Service) scopeContainsMember(ctx context.Context, r driver.Reader, proj
 		return err
 	}
 	if more || len(rows) == 0 {
-		return failure("precondition_failed", "claim candidate is no longer in the typed scope")
+		return failure("precondition_failed", "selected item is no longer in the typed scope")
 	}
 	return nil
 }
 
-func scopeCommitment(selector ScopeSelector, snapshot ontology.Snapshot, ids []string) string {
+func scopeCommitment(selector ScopeSelector, snapshot ontology.Snapshot, targetRevision model.Revision, ids []string) string {
 	ids = append([]string(nil), ids...)
 	slices.Sort(ids)
 	value := struct {
-		Selector ScopeSelector `json:"selector"`
-		Ontology string        `json:"ontology"`
-		IDs      []string      `json:"ids,omitempty"`
-	}{selector, snapshot.Digest(), ids}
+		Selector       ScopeSelector  `json:"selector"`
+		Ontology       string         `json:"ontology"`
+		TargetRevision model.Revision `json:"targetRevision"`
+		IDs            []string       `json:"ids,omitempty"`
+	}{selector, snapshot.Digest(), targetRevision, ids}
 	raw, _ := json.Marshal(value)
 	sum := sha256.Sum256(raw)
 	return "scope:v1:" + hex.EncodeToString(sum[:])
@@ -323,73 +410,150 @@ func scopeCommitment(selector ScopeSelector, snapshot ontology.Snapshot, ids []s
 // evaluate readiness. It is deliberately bounded and never falls back to a
 // whole-graph scan after certified membership has selected the candidates.
 func (s *Service) expandScopeDependencies(ctx context.Context, r driver.Reader, graph map[string]storedBead, budget ScopeBudget, historical bool) (map[string]storedBead, error) {
+	queue := make([]string, 0, len(graph))
+	for id := range graph {
+		queue = append(queue, id)
+	}
+	return s.expandScopeDependencyRoots(ctx, r, maps.Clone(graph), queue, budget, historical)
+}
+
+// Start at the supplied roots and reuse facts already loaded for this reader.
+// Provider and core dependency expansion therefore share the same work bound.
+func (s *Service) expandScopeDependencyRoots(ctx context.Context, r driver.Reader, seen map[string]storedBead, queue []string, budget ScopeBudget, historical bool) (map[string]storedBead, error) {
 	var err error
 	if budget, err = budget.normalized(); err != nil {
 		return nil, err
 	}
-	if len(graph) == 0 {
-		return graph, nil
+	if len(seen) > budget.MaxWork {
+		return nil, failure("scope_too_large", "typed scope dependency work exceeded")
 	}
 	decoder := s.beadReadDecoder(ctx, r, historical)
-	seen := maps.Clone(graph)
-	queue := make([]string, 0, len(graph))
-	for id := range graph {
-		queue = append(queue, id)
+	waitParents := map[string]model.Ref{}
+	visited := make(map[string]bool, len(queue))
+	for _, id := range queue {
+		visited[id] = true
 	}
 	for depth := 0; len(queue) > 0; depth++ {
 		if depth >= budget.MaxDepth {
 			return nil, failure("scope_too_large", "typed scope dependency depth exceeded")
 		}
-		refs := make([]model.Ref, 0)
-		requested := map[string]bool{}
+		var refs []model.Ref
+		var next []string
+		enqueue := func(ref model.Ref) {
+			if visited[ref.ID] {
+				return
+			}
+			visited[ref.ID] = true
+			if _, loaded := seen[ref.ID]; loaded {
+				next = append(next, ref.ID)
+			} else {
+				refs = append(refs, ref)
+			}
+		}
 		for _, id := range queue {
 			row := seen[id]
 			if row.doc.Parent != nil {
-				if _, ok := seen[row.doc.Parent.ID]; !ok && !requested[row.doc.Parent.ID] {
-					refs = append(refs, *row.doc.Parent)
-					requested[row.doc.Parent.ID] = true
-				}
+				enqueue(*row.doc.Parent)
 			}
 			for _, link := range row.doc.Links {
 				switch link.Kind {
-				case "blocks", "conditional-blocks", "waits-for":
+				case "blocks", "conditional-blocks", "waits-for", "parent-child":
 					if link.TargetKind != model.LinkTargetExternal && link.To.IsID() && link.To.Branch.IsZero() {
-						if _, ok := seen[link.To.ID]; !ok && !requested[link.To.ID] {
-							refs = append(refs, link.To)
-							requested[link.To.ID] = true
+						if link.Kind == "waits-for" {
+							waitParents[link.To.ID] = link.To
 						}
+						enqueue(link.To)
 					}
 				}
 			}
 		}
-		if len(refs) == 0 {
-			break
-		}
 		if len(seen)+len(refs) > budget.MaxWork {
 			return nil, failure("scope_too_large", "typed scope dependency work exceeded")
 		}
-		rows, err := r.Get(ctx, refs)
-		if err != nil {
-			return nil, mapped(err)
-		}
-		next := make([]string, 0, len(rows))
-		for _, record := range rows {
-			if record.Kind != "bead" || !record.Ref.IsID() || !record.Ref.Branch.IsZero() {
-				return nil, failure("internal_error", "scope dependency returned an invalid bead")
-			}
-			if _, ok := seen[record.Ref.ID]; ok {
-				continue
-			}
-			doc, err := decoder(record)
+		if len(refs) != 0 {
+			rows, err := r.Get(ctx, refs)
 			if err != nil {
-				return nil, err
+				return nil, mapped(err)
 			}
-			seen[record.Ref.ID] = storedBead{record: record, doc: doc}
-			next = append(next, record.Ref.ID)
+			for _, record := range rows {
+				if record.Kind != "bead" || !record.Ref.IsID() || !record.Ref.Branch.IsZero() {
+					return nil, failure("internal_error", "scope dependency returned an invalid bead")
+				}
+				doc, err := decoder(record)
+				if err != nil {
+					return nil, err
+				}
+				seen[record.Ref.ID] = storedBead{record: record, doc: doc}
+				next = append(next, record.Ref.ID)
+			}
 		}
 		queue = next
 	}
+	for id, parent := range waitParents {
+		if _, present := seen[id]; present {
+			if err := s.addScopeWaitChildren(ctx, r, seen, parent, budget, historical); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return seen, nil
+}
+
+// A waits-for predicate consumes the statuses of every local child. Direct
+// parents and retained parent-child links have independent index coverage.
+func (s *Service) addScopeWaitChildren(ctx context.Context, r driver.Reader, graph map[string]storedBead, parent model.Ref, budget ScopeBudget, historical bool) error {
+	budget, err := budget.normalized()
+	if err != nil {
+		return err
+	}
+	parents, ok := r.(driver.HierarchyChildrenReader)
+	links, linked := r.(driver.InverseSourceLinksReader)
+	if !ok || !linked {
+		return failure("unsupported", "typed waits-for requires both child indexes")
+	}
+	remaining := budget.MaxWork - len(graph)
+	if remaining < 0 {
+		return failure("scope_too_large", "typed scope dependency work exceeded")
+	}
+	target := []model.Ref{parent}
+	canonical, more, err := parents.HierarchyChildren(ctx, target, min(remaining, driver.HierarchyMaxLimit))
+	if err != nil {
+		return mapped(err)
+	}
+	if more {
+		return failure("scope_too_large", "typed scope child lookup exceeds its bounded index page")
+	}
+	// A child can retain both representations. Avoid spending the remaining
+	// budget on a second read of a known image when the exclusion vector fits.
+	var excluded []model.Ref
+	if len(canonical) <= driver.SourceLinkMaxExcluded {
+		for _, child := range canonical {
+			excluded = append(excluded, child.Ref)
+		}
+	}
+	remaining -= len(canonical)
+	legacy, more, err := links.InverseSourceLinks(ctx, target, []driver.IncomingLinkKind{driver.IncomingLinkParentChild}, excluded, min(remaining, driver.SourceLinkMaxLimit))
+	if err != nil {
+		return mapped(err)
+	}
+	if more {
+		return failure("scope_too_large", "typed scope child lookup exceeds its bounded index page")
+	}
+	decode := s.beadReadDecoder(ctx, r, historical)
+	for _, row := range append(canonical, legacy...) {
+		if row.Kind != "bead" || driver.ValidateHierarchyRef(row.Ref) != nil {
+			return failure("internal_error", "child index returned an invalid bead")
+		}
+		if _, present := graph[row.Ref.ID]; present {
+			continue
+		}
+		doc, err := decode(row)
+		if err != nil {
+			return err
+		}
+		graph[row.Ref.ID] = storedBead{record: row, doc: doc}
+	}
+	return nil
 }
 
 func (s ScopeSelector) String() string {
@@ -402,7 +566,7 @@ func (s ScopeSelector) String() string {
 type ScopeReadyAuthority func(context.Context, driver.Reader) (allow bool, refs []string, err error)
 
 func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.PrincipalRef, req ReadyRequest, grouped bool, authorize ScopeReadyAuthority) (BeadPage, map[string]int, error) {
-	if req.Scope == nil || s.workflowProvider() != nil || req.claimNext {
+	if req.Scope == nil || req.claimNext {
 		return BeadPage{}, nil, driver.ErrUnsupported
 	}
 	limit, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
@@ -433,18 +597,26 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 	if !ok {
 		return BeadPage{}, nil, driver.ErrUnsupported
 	}
-	source, snapshot, cert, err := s.indexedScopeSource(ctx, r, req.Project)
+	_, snapshot, cert, err := s.indexedScopeSource(ctx, r, req.Project)
 	if err != nil {
 		return BeadPage{}, nil, err
 	}
-	if len(cert.ReadyProjectionDigest) != sha256.Size*2 || !scopecoverage.ClosureCovers(r.Snapshot(), source.Revision) {
+	if !cert.CoversReady() {
 		return BeadPage{}, nil, driver.ErrUnsupported
 	}
-	effective := snapshot.Effective(req.Project)
-	relation, ok := effective.ScopeRelation(req.Scope.Relation)
-	if !ok || !slices.Contains(relation.TargetScopeTypes, req.Scope.Type) {
-		return BeadPage{}, nil, failure("invalid_params", "typed scope relation is not declared")
+	now := s.now().UTC()
+	if provider := s.workflowProvider(); provider != nil {
+		now = provider.ScopeReadyTime()
+		if err := provider.CheckScopeNamespace(ctx, s.lease.Lost(), cert.StoreID, cert.Incarnation, cert.WorkflowNamespace); err != nil {
+			return BeadPage{}, nil, err
+		}
 	}
+	effective := snapshot.Effective(req.Project)
+	resolved, relation, err := req.Scope.resolve(effective)
+	if err != nil {
+		return BeadPage{}, nil, err
+	}
+	req.Scope = &resolved
 	var index string
 	if !req.Scope.Nested {
 		selected, ok := ontology.ScopeMembershipIndex(relation)
@@ -453,18 +625,11 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 		}
 		index = selected.Name
 	}
-	check := NewEnvelopeCheck(ctx, r, s.identityVerifier)
-	decode := func(row driver.Record) (pipeline.Document, error) {
-		doc, err := decodeBeadWithContract(row, func(project string) (ontology.Effective, error) { return snapshot.Effective(project), nil })
-		if err != nil {
-			return doc, err
-		}
-		return doc, check(doc.Name, row.Revision)
-	}
+	decode := s.scopedBeadDecoder(ctx, r, false, effective)
 	asOf := AsOf{Revision: *r.Snapshot().At, Incarnation: r.Snapshot().Incarnation}
-	commitment := scopeCommitment(*req.Scope, snapshot, []string{cert.PublicationDigest, cert.ReadyProjectionDigest, req.Project})
-	page := BeadPage{AsOf: asOf, ScopeCommitment: commitment, Items: []Bead{}}
+	page := BeadPage{AsOf: asOf, Items: []Bead{}}
 	query := driver.ScopeReadyQuery{
+		Now:            now,
 		Key:            driver.ScopeReadyKey{Overlay: snapshot.EffectiveOverlay(req.Project), Relation: req.Scope.Relation, Target: req.Scope.ID, Index: index, Nested: req.Scope.Nested},
 		OntologyDigest: snapshot.Digest(), PublicationDigest: cert.PublicationDigest,
 		MaxCandidates: budget.MaxCandidates, MaxWork: budget.MaxWork, MaxDepth: budget.MaxDepth,
@@ -476,9 +641,13 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 		if pos.AsOf.Incarnation != asOf.Incarnation {
 			return BeadPage{}, nil, mapped(driver.ErrIncarnationChanged{From: pos.AsOf.Incarnation, To: asOf.Incarnation})
 		}
-		query.After, err = strconv.ParseInt(pos.ScopeOrderToken, 10, 64)
-		if err != nil || query.After <= 0 || pos.AsOf.Revision != asOf.Revision || pos.ScopeCommitment != commitment {
-			return BeadPage{}, nil, failure("cursor_invalid", "certified scope ready order changed; restart paging")
+		comparison, err := pos.AsOf.Revision.Compare(asOf.Revision)
+		if err != nil || comparison > 0 || pos.AsOf.Revision.IsZero() {
+			return BeadPage{}, nil, failure("cursor_invalid", "invalid scope ready cursor revision")
+		}
+		query.After, err = driver.ParseScopeReadyPosition(pos.ScopeOrderToken)
+		if err != nil {
+			return BeadPage{}, nil, failure("cursor_invalid", "invalid scope ready keyset")
 		}
 		offset = pos.Offset
 	}
@@ -492,8 +661,20 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 		}
 		query.Allowed = refs
 	}
-	if _, _, err := scopeTarget(ctx, r, *req.Scope, effective, decode); err != nil {
+	target, _, err := scopeTarget(ctx, r, *req.Scope, effective, decode)
+	if err != nil {
+		var problem *model.Error
+		if req.Position != nil && errors.As(err, &problem) && problem.Data.Code == "not_found" {
+			return BeadPage{}, nil, failure("cursor_invalid", "typed scope is no longer active")
+		}
 		return BeadPage{}, nil, err
+	}
+	page.ScopeCommitment = scopeCommitment(*req.Scope, snapshot, target.Revision, []string{
+		"publication:" + cert.PublicationDigest, "ready:" + cert.ReadyProjectionDigest,
+		"overlay:" + req.Project,
+	})
+	if req.Position != nil && req.Position.ScopeCommitment != page.ScopeCommitment {
+		return BeadPage{}, nil, failure("cursor_invalid", "certified scope changed; restart paging")
 	}
 	if filter != nil {
 		query.Types, query.Resources = filter.Types, filter.Resources
@@ -536,7 +717,11 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 		page.Items = append(page.Items, item)
 	}
 	if selected.More {
-		page.Next = &PagePosition{Offset: offset + len(page.Items), AsOf: asOf, ScopeCommitment: commitment, ScopeOrderToken: strconv.FormatInt(selected.LastRank, 10)}
+		token, err := selected.Last.Token()
+		if err != nil {
+			return BeadPage{}, nil, failure("internal_error", "certified scope ready page has an invalid keyset")
+		}
+		page.Next = &PagePosition{Offset: offset + len(page.Items), AsOf: asOf, ScopeCommitment: page.ScopeCommitment, ScopeOrderToken: token}
 	}
 	return page, nil, s.admit(ctx, by)
 }
@@ -568,29 +753,4 @@ func (s *Service) indexedScopeSource(ctx context.Context, r driver.Reader, proje
 	}
 	cert, err := scopecoverage.Read(ctx, r, *row, snapshot)
 	return *row, snapshot, cert, err
-}
-
-// TypedScopesEnabled allows transport admission only after the protected
-// ontology has a certified migration revision in the live ledger.
-func (s *Service) TypedScopesEnabled(ctx context.Context, project string) (bool, error) {
-	if s.workflowOntologySource == nil && s.historicalOntology == nil {
-		return false, nil
-	}
-	if err := s.checkActiveLease(); err != nil {
-		return false, err
-	}
-	meta, err := s.store.Meta(ctx)
-	if err != nil {
-		return false, mapped(err)
-	}
-	r, err := s.store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
-	if err != nil {
-		return false, mapped(err)
-	}
-	defer r.Close()
-	_, _, _, err = s.indexedScopeSource(ctx, r, project)
-	if errors.Is(err, driver.ErrUnsupported) {
-		return false, nil
-	}
-	return err == nil, err
 }

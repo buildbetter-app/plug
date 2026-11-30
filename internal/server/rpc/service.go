@@ -125,7 +125,7 @@ func typedScope(value *wire.ScopeSelector) *service.ScopeSelector {
 	if value == nil {
 		return nil
 	}
-	return &service.ScopeSelector{Type: value.Type, ID: value.ID, Relation: value.Relation, Nested: value.Nested}
+	return &service.ScopeSelector{Type: value.Type, ID: value.ID}
 }
 
 type asOf struct {

@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
@@ -95,6 +98,7 @@ type EdgePropertySource struct {
 }
 
 type EdgePropertyBuild struct {
+	ReadySource         model.Ref // protected ontology record used to maintain ordered rows
 	PublicationDigest   string
 	Base                CoreSnapshotExpectation
 	OntologyDigest      string
@@ -120,24 +124,80 @@ type ScopeReadyKey struct {
 
 type ScopeReadyEntry struct {
 	ID, Type        string
+	OrderKey        []byte // nil for a certified member currently ineligible for Ready
 	DefaultExcluded bool
+	LeaseUntil      *string `json:",omitempty"` // lower bound on effective lease expiry for an otherwise eligible member
+}
+
+// ScopeReadyTimeKey encodes legal Ready clocks for chronological comparison
+// in both engines. A fixed-width fraction preserves sub-second ordering.
+func ScopeReadyTimeKey(at time.Time) string {
+	at = at.UTC()
+	if at.IsZero() || at.Year() < 0 || at.Year() > 9999 {
+		return ""
+	}
+	return at.Format("2006-01-02T15:04:05.000000000Z")
 }
 
 type ScopeReadyQuery struct {
 	Key                               ScopeReadyKey
+	Now                               time.Time
 	OntologyDigest, PublicationDigest string
 	MaxCandidates, MaxWork, MaxDepth  int
 	Types, Resources, Allowed         []string
-	After                             int64
+	After                             *ScopeReadyPosition
 	Limit                             int
 	Grouped                           bool
 }
 
 type ScopeReadyPage struct {
-	IDs      []string
-	LastRank int64
-	More     bool
-	Groups   map[string]int
+	IDs    []string
+	Last   *ScopeReadyPosition
+	More   bool
+	Groups map[string]int
+}
+
+// ScopeReadyPosition retains the exact tuple observed on the preceding page.
+// The next page can seek past it even when that item moves or leaves Ready.
+type ScopeReadyPosition struct {
+	OrderKey []byte
+	MemberID string
+}
+
+const MaxScopeReadyPositionBytes = 1024
+
+func (p *ScopeReadyPosition) Valid() bool {
+	return p != nil && len(p.OrderKey) != 0 && len(p.OrderKey) <= MaxScopeReadyPositionBytes-len(p.MemberID) &&
+		ValidateEdgePropertyRef(model.RefByID(p.MemberID, "0")) == nil
+}
+
+func (p *ScopeReadyPosition) Token() (string, error) {
+	if !p.Valid() {
+		return "", ErrUnsupported
+	}
+	raw := binary.BigEndian.AppendUint16(nil, uint16(len(p.OrderKey)))
+	raw = append(raw, p.OrderKey...)
+	raw = append(raw, p.MemberID...)
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func ParseScopeReadyPosition(token string) (*ScopeReadyPosition, error) {
+	if len(token) > base64.RawURLEncoding.EncodedLen(2+MaxScopeReadyPositionBytes) {
+		return nil, ErrUnsupported
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || len(raw) < 4 || base64.RawURLEncoding.EncodeToString(raw) != token {
+		return nil, ErrUnsupported
+	}
+	end := 2 + int(binary.BigEndian.Uint16(raw))
+	if end >= len(raw) {
+		return nil, ErrUnsupported
+	}
+	p := &ScopeReadyPosition{OrderKey: raw[2:end], MemberID: string(raw[end:])}
+	if !p.Valid() {
+		return nil, ErrUnsupported
+	}
+	return p, nil
 }
 
 // ScopeReadyReader returns only a single indexed page or complete grouped
@@ -155,6 +215,7 @@ type EdgePropertyCertificate struct {
 	Incarnation         string
 	Revision            model.Revision // pinned reader revision
 	Generation          model.Revision // ontology publication that built this index
+	ClosureThrough      model.Revision `json:"-"` // inclusive certified topology interval; zero means installation revision only
 	OntologyDigest      string
 	DefinitionsDigest   string
 	ProviderGenerations map[string]uint64
@@ -221,6 +282,14 @@ func (b EdgePropertyBuild) Clone() (EdgePropertyBuild, error) {
 	b.ScopeReady = slices.Clone(b.ScopeReady)
 	for i := range b.ScopeReady {
 		b.ScopeReady[i].Entries = slices.Clone(b.ScopeReady[i].Entries)
+		for j := range b.ScopeReady[i].Entries {
+			entry := &b.ScopeReady[i].Entries[j]
+			entry.OrderKey = bytes.Clone(entry.OrderKey)
+			if entry.LeaseUntil != nil {
+				until := *entry.LeaseUntil
+				entry.LeaseUntil = &until
+			}
+		}
 	}
 	b.Sources = slices.Clone(b.Sources)
 	for i, s := range b.Sources {

@@ -44,8 +44,8 @@ engdocs/design/plug/contracts/openrpc.json
 engdocs/design/plug/current-and-desired-state.md
 engdocs/design/plug/decisions-needed.md
 engdocs/design/plug/design.md
-engdocs/design/plug/projects-as-nodes.md
 engdocs/design/plug/p6-proxy-cleanup-census.md
+engdocs/design/plug/projects-as-nodes.md
 engdocs/design/plug/review-2026-10-27.md
 engdocs/design/plug/spec/behaviors.md
 engdocs/design/plug/spec/behaviors/content.md
@@ -493,6 +493,8 @@ internal/core/scopeclosure/build.go
 internal/core/scopeclosure/build_test.go
 internal/core/scopeclosure/image.go
 internal/core/scopecoverage/BUILD.bazel
+internal/core/scopecoverage/direct.go
+internal/core/scopecoverage/direct_test.go
 internal/core/scopecoverage/publication.go
 internal/core/scopemigration/BUILD.bazel
 internal/core/scopemigration/images.go
@@ -556,11 +558,11 @@ internal/core/service/ready_order.go
 internal/core/service/ready_types.go
 internal/core/service/rollback_window_test.go
 internal/core/service/rpc_reads.go
+internal/core/service/scope_reads.go
+internal/core/service/scope_reads_test.go
 internal/core/service/selection_filters.go
 internal/core/service/service.go
 internal/core/service/service_test.go
-internal/core/service/scope_reads.go
-internal/core/service/scope_reads_test.go
 internal/core/service/source_workflow.go
 internal/core/service/types.go
 internal/core/service/waits_for_consumer_test.go
@@ -2115,6 +2117,7 @@ internal/integration/s1relations/reference_test.go
 internal/integration/s1relations/subscriber_test.go
 internal/integration/scopequeryperf/BUILD.bazel
 internal/integration/scopequeryperf/fixture_test.go
+internal/integration/scopequeryperf/plan_test.go
 internal/integration/scopequeryperf/scope_query_test.go
 internal/integration/scoperehearsal/BUILD.bazel
 internal/integration/scoperehearsal/command.go
@@ -2383,8 +2386,8 @@ internal/server/rpc/node_references.go
 internal/server/rpc/node_references_test.go
 internal/server/rpc/openrpc.json
 internal/server/rpc/openrpc_test.go
-internal/server/rpc/restore_logging_test.go
 internal/server/rpc/registry.go
+internal/server/rpc/restore_logging_test.go
 internal/server/rpc/rpc_test.go
 internal/server/rpc/server.go
 internal/server/rpc/service.go
@@ -2570,6 +2573,7 @@ internal/storage/historystream/context.go
 internal/storage/historystream/encode.go
 internal/storage/historystream/finalize.go
 internal/storage/historystream/json.go
+internal/storage/historystream/retained.go
 internal/storage/historystream/semantic.go
 internal/storage/historystream/stage.go
 internal/storage/historyverify/BUILD.bazel
@@ -2719,15 +2723,16 @@ internal/storage/sourceindex/name_registry.go
 internal/storage/sourceindex/property_index_test.go
 internal/storage/sourceindex/publication.go
 internal/storage/sourceindex/reader.go
+internal/storage/sourceindex/scope_ready_publication.go
 internal/storage/sourceindex/source.go
 internal/storage/sqlite/BUILD.bazel
 internal/storage/sqlite/README.md
 internal/storage/sqlite/allocator.go
 internal/storage/sqlite/allocator_cache_test.go
 internal/storage/sqlite/allocator_snapshot.go
+internal/storage/sqlite/b05_persisted_clock_test.go
 internal/storage/sqlite/blob_stream.go
 internal/storage/sqlite/blob_stream_test.go
-internal/storage/sqlite/b05_persisted_clock_test.go
 internal/storage/sqlite/boundaries_test.go
 internal/storage/sqlite/checkpoint_guard.go
 internal/storage/sqlite/checkpoint_mutation.go
@@ -2767,9 +2772,9 @@ internal/storage/sqlite/publication_lease_race_test.go
 internal/storage/sqlite/publication_lease_test.go
 internal/storage/sqlite/query_cursor_test.go
 internal/storage/sqlite/reader.go
-internal/storage/sqlite/reverse_receipt.go
 internal/storage/sqlite/receipt_identity_test.go
 internal/storage/sqlite/recordref_test.go
+internal/storage/sqlite/reverse_receipt.go
 internal/storage/sqlite/schema.go
 internal/storage/sqlite/selection.go
 internal/storage/sqlite/selection_test.go

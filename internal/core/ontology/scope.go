@@ -273,6 +273,24 @@ func (e Effective) ScopeType(name string) (ScopeType, bool) {
 	scope.Active.StatusCategories = slices.Clone(scope.Active.StatusCategories)
 	return scope, ok && !scope.Archived
 }
+
+// UniqueScopeRelation resolves the relation named implicitly by a public scope
+// address. A declaration per source/target type pair does not guarantee a
+// unique relation for queries that span several source types.
+func (e Effective) UniqueScopeRelation(targetType string) (string, bool) {
+	var name string
+	for key, relation := range e.document.ScopeRelations {
+		if relation.Archived || !slices.Contains(relation.TargetScopeTypes, targetType) {
+			continue
+		}
+		if name != "" {
+			return "", false
+		}
+		name = key
+	}
+	return name, name != ""
+}
+
 func (e Effective) ScopeRelation(name string) (ScopeRelation, bool) {
 	relation, ok := e.document.ScopeRelations[name]
 	if !ok || relation.Archived {

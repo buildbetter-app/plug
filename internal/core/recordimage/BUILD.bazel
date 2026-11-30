@@ -7,8 +7,9 @@ go_library(
     visibility = [
         "//internal/core:__subpackages__",
         "//internal/integration/scopequeryperf:__pkg__",
+        "//internal/storage/sourceindex:__pkg__",
     ],
-    deps = ["//internal/core/model", "//internal/storage/driver"],
+    deps = ["//internal/core/model", "//internal/core/ontology", "//internal/storage/driver"],
 )
 
 filegroup(

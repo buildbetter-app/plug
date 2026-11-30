@@ -19,7 +19,7 @@ type ReadyCount struct {
 // ReadyCount reuses the same source-bound ready path as listing. A supplied
 // limit is validated, then applies only to listing, never to the total.
 func (s *Service) ReadyCount(ctx context.Context, by model.PrincipalRef, req ReadyRequest) (ReadyCount, error) {
-	if req.Scope != nil && req.Cursor == "" && req.Position == nil && ctx.Value(nodeReferenceCallerKey{}) == nil {
+	if req.Scope != nil && req.Cursor == "" && req.Position == nil && s.mayReadIndexedScope(ctx, by) {
 		page, groups, err := s.SelectIndexedScopeReady(ctx, by, req, true, nil)
 		if !errors.Is(err, driver.ErrUnsupported) {
 			return ReadyGroupedResult(page.AsOf, groups, req.GroupByType), mapped(err)

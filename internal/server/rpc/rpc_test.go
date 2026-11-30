@@ -225,37 +225,60 @@ func TestPrecutoverReadyRefusesTypedScopeBeforeDispatch(t *testing.T) {
 		`{"_meta":{"scope":{"type":"team","id":"team-a"}}}`,
 		`{"_meta":{"scope":{"type":"team","id":"team-a","relation":"member"}}}`,
 		`{"scope":{"type":"team","id":"team-a"}}`,
+		`{"groupByType":false}`,
+		`{"countOnly":true,"groupByType":true}`,
 	} {
 		requireCode(t, call(t, s, ctx, "bead.ready", params), "invalid_params")
 	}
 }
 
 func TestTypedScopeAdmissionFollowsMigratedRuntime(t *testing.T) {
+	probe := &nodeProbe{}
+	probe.failure = &model.Error{Data: model.ErrorData{Code: "busy"}}
 	r := registry(t)
-	dispatched := 0
-	if err := r.Register("bead.ready", func(_ context.Context, call rpc.Call) (any, error) {
-		dispatched++
-		if scope := call.Meta.Scope; scope == nil || scope.Type != "team" || scope.ID != "team-a" || scope.Relation != "member" || !scope.Nested {
-			t.Fatalf("invalid dispatched scope %+v", scope)
-		}
-		return nil, &model.Error{Data: model.ErrorData{Code: "busy"}}
-	}); err != nil {
+	if err := rpc.BindService(r, probe); err != nil {
 		t.Fatal(err)
 	}
-	migrated := false
-	s := server(t, r, rpc.Config{DefaultProject: "default", TypedScopes: func(_ context.Context, project string) (bool, error) {
-		if project != "default" {
-			t.Fatalf("migration source resolved in %q", project)
+	lookups := 0
+	s := server(t, r, rpc.Config{DefaultProject: "unrelated", ScopeProject: func(_ context.Context, id string) (string, error) {
+		lookups++
+		if id != "team-a" {
+			t.Fatalf("resolved unexpected selector %q", id)
 		}
-		return migrated, nil
+		return "sealed-team", nil
 	}})
-	ctx := rpc.WithPrincipal(context.Background(), model.PrincipalRef{Kind: "user", ID: "reader"})
-	const params = `{"_meta":{"scope":{"type":"team","id":"team-a","relation":"member","nested":true}}}`
+	ctx := rpc.WithPrincipal(t.Context(), model.PrincipalRef{Kind: "user", ID: "reader"})
+	const params = `{"_meta":{"scope":{"type":"team","id":"team-a"}}}`
+	checkDiscovery := func(marked bool) {
+		t.Helper()
+		for _, name := range []string{"rpc.discover", "rpc.describe"} {
+			args := `{}`
+			if name == "rpc.describe" {
+				args = `{"method":"bead.ready"}`
+			}
+			raw := s.Dispatch(ctx, request(name, args))
+			if bytes.Contains(raw, []byte(`"groupByType"`)) != marked ||
+				name == "rpc.describe" && bytes.Contains(raw, []byte(`"ScopeSelector"`)) != marked {
+				t.Fatalf("%s returned the wrong scope contract for marked=%t", name, marked)
+			}
+		}
+	}
+	checkDiscovery(false)
 	requireCode(t, call(t, s, ctx, "bead.ready", params), "invalid_params")
-	migrated = true
+	probe.enabled = true
+	checkDiscovery(true)
+	for _, invalid := range []string{
+		`{"_meta":{"scope":{"type":"team","id":"team-a"},"project":"unrelated"}}`,
+		`{"_meta":{"scope":{"type":"team","id":"team-a"},"project":""}}`,
+		`{"_meta":{"scope":{"type":"team","id":"team-a","relation":"member"}}}`,
+		`{"_meta":{"scope":{"type":"team","id":"team-a","nested":false}}}`,
+	} {
+		requireCode(t, call(t, s, ctx, "bead.ready", invalid), "invalid_params")
+	}
 	requireCode(t, call(t, s, ctx, "bead.ready", params), "busy")
-	if dispatched != 1 {
-		t.Fatalf("scope dispatched %d times", dispatched)
+	got, ok := probe.request.(service.ReadyRequest)
+	if lookups != 1 || !ok || got.Project != "sealed-team" || got.Scope == nil || got.Scope.Type != "team" || got.Scope.ID != "team-a" || got.Scope.Relation != "" || got.Scope.Nested {
+		t.Fatalf("typed dispatch got %+v, routing lookups %d", probe.request, lookups)
 	}
 }
 

@@ -138,7 +138,7 @@ func NewCoverageBuilder(store driver.Store, admission SourceAdmission) pipeline.
 				}
 				return s, nil
 			}
-			selected, governed, err := scopeclosure.ResolveOverlaysWithStatus(ctx, snap, binding, graph.Nodes, graph.Edges, scopeclosure.DefaultLimits(), status)
+			selected, governed, err := scopeclosure.ResolveOverlaysWithStatus(ctx, snap, binding, graph.Nodes, graph.Edges, scopeclosure.PublicationLimits(), status)
 			if errors.Is(err, scopeclosure.ErrCoverage) {
 				return nil, failure(model.CodeUnsupported, "candidate rules do not prove a unique member overlay for protected publication")
 			}

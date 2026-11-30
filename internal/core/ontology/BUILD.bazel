@@ -12,6 +12,7 @@ go_test(
     name = "ontology_test",
     srcs = ["await_members_test.go", "compile_test.go", "gate_test.go", "native_categories_test.go", "ontology_test.go", "runtime_test.go", "schema_test.go", "scope_test.go"],
     embed = [":ontology"],
+    deps = ["//internal/core/model"],
 )
 
 filegroup(

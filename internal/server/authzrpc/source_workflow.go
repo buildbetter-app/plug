@@ -7,6 +7,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -32,7 +33,7 @@ func (s *sourceWriteSlice) ProjectForBead(ctx context.Context, ref model.Ref) (a
 	return s.Slice.ProjectForBead(ctx, ref)
 }
 
-func sourceAuthorizationSlice(base *slice, stage port.AuthorizationStage, proposal port.ProposedChange) (authz.Slice, error) {
+func sourceAuthorizationSlice(ctx context.Context, base *slice, stage port.AuthorizationStage, proposal port.ProposedChange) (authz.Slice, error) {
 	projects := map[string]authz.ProjectBinding{}
 	for _, change := range proposal.Changes {
 		if change.Resource.Kind != "workflow_item" {
@@ -46,6 +47,7 @@ func sourceAuthorizationSlice(base *slice, stage port.AuthorizationStage, propos
 			return nil, forbidden("source workflow project is not authorized")
 		}
 		if stage != port.AuthorizeReplay {
+			physical := service.SourceClaimPartition(ctx, change.Resource.Ref, proposal.Meta.Project)
 			for _, raw := range []json.RawMessage{change.Before, change.After} {
 				if len(raw) == 0 || string(raw) == "null" {
 					continue
@@ -54,7 +56,7 @@ func sourceAuthorizationSlice(base *slice, stage port.AuthorizationStage, propos
 					ID      string `json:"id"`
 					Project string `json:"project"`
 				}
-				if json.Unmarshal(raw, &image) != nil || image.ID != change.Resource.Ref.ID || image.Project != proposal.Meta.Project {
+				if json.Unmarshal(raw, &image) != nil || image.ID != change.Resource.Ref.ID || image.Project != physical {
 					return nil, forbidden("source workflow project assignment changed")
 				}
 			}
@@ -85,6 +87,16 @@ func (s *GuardedService) InstallSourceWorkflow(ctx context.Context, provider *wo
 }
 
 func (s *GuardedService) sourceRead(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, project, method string) (bool, error) {
+	return s.sourceReadInScope(ctx, caller, authority, ref, project, project, method)
+}
+
+func (s *GuardedService) sourceReadInScope(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, partition, scopeProject, method string) (bool, error) {
+	return s.sourceAccessInScope(ctx, caller, authority, ref, partition, scopeProject, authz.Read, method)
+}
+
+// A provider item can retain its imported partition after membership moves.
+// Verify that physical route and evaluate the per-item grant in the selected scope.
+func (s *GuardedService) sourceAccessInScope(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, partition, scopeProject string, action authz.Action, method string) (bool, error) {
 	host, ok := s.delegate.(interface {
 		SourceWorkflowProject(model.Ref) (string, bool)
 	})
@@ -92,10 +104,10 @@ func (s *GuardedService) sourceRead(ctx context.Context, caller authz.Caller, au
 		return false, nil
 	}
 	bound, found := host.SourceWorkflowProject(ref)
-	if !found || bound != project {
+	if !found || bound != partition {
 		return false, nil
 	}
-	return s.sourceReadBound(ctx, caller, authority, ref, bound, method)
+	return s.checker.sourceAccessBound(ctx, caller, authority, ref, scopeProject, action, method)
 }
 
 // sourceReadAddress authorizes a source-facing alias against its immutable
@@ -113,16 +125,16 @@ func (s *GuardedService) sourceReadAddress(ctx context.Context, caller authz.Cal
 	if !found || bound != project {
 		return false, nil
 	}
-	return s.sourceReadBound(ctx, caller, authority, ref, bound, method)
+	return s.checker.sourceAccessBound(ctx, caller, authority, ref, bound, authz.Read, method)
 }
 
-func (s *GuardedService) sourceReadBound(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, bound, method string) (bool, error) {
+func (c *Checker) sourceAccessBound(ctx context.Context, caller authz.Caller, authority *slice, ref model.Ref, bound string, action authz.Action, method string) (bool, error) {
 	registry, found := authority.projectByName(bound)
 	if !found {
 		return false, nil
 	}
 	facts := &sourceWriteSlice{Slice: authority, projects: map[string]authz.ProjectBinding{ref.ID: {Name: bound, Ref: registry, Found: true}}}
-	decisions, err := s.checker.chain.Check(ctx, facts, []authz.CheckRequest{{Caller: caller, Action: authz.Read, Resource: authz.Resource{Kind: authz.Bead, Ref: ref}, Method: method}})
+	decisions, err := c.chain.Check(ctx, facts, []authz.CheckRequest{{Caller: caller, Action: action, Resource: authz.Resource{Kind: authz.Bead, Ref: ref}, Method: method}})
 	if err != nil {
 		return false, authzError(err)
 	}

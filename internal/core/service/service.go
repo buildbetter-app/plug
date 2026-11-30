@@ -22,11 +22,13 @@ import (
 
 type Service struct {
 	identityVerifier             *scopemigration.IdentityVerifier
+	scopeProjects                *scopemigration.ScopeProjects
 	nodeReferencesConfigured     bool
 	unmarkedNodeLease            bool
 	nodeReferenceEpoch           atomic.Pointer[nodeReferenceEpoch]
 	nodeAuthority                string
 	nodeReadAccess               NodeReadAccess
+	publicNodeReads              bool
 	nodeWriteAccess              NodeWriteAccess
 	store                        driver.Store
 	lease                        driver.ActiveLease
@@ -292,7 +294,7 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 	if source != nil {
 		ctx = pipeline.WithAllocatorReservations(ctx, source.allocatorIDs)
 		ctx = pipeline.WithSourceOperations(ctx, s.sourcePreparation(source, by, cs, meta), func(ref model.Ref) string {
-			if source.active[ref.ID] == meta.Project && ref.IsID() && ref.Branch.IsZero() {
+			if source.active[ref.ID] == SourceClaimPartition(ctx, ref, meta.Project) && ref.IsID() && ref.Branch.IsZero() {
 				return "workflow_item"
 			}
 			return ""
@@ -594,10 +596,12 @@ func (s *Service) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, r
 			}
 			// The provider publishes its checkpoint against the same core
 			// head that proved membership, even for items with no blockers.
-			resolver, err = s.workflowBlockerResolverForGraph(ctx, by, reader, nil, s.readyRules(ctx, reader, s.ontology))
+			bound, err := s.workflowBlockerResolverForGraph(ctx, by, reader, nil, s.readyRules(ctx, reader, s.ontology))
 			if err != nil {
 				return port.WriteOutcome{}, err
 			}
+			bound.selectedProject, bound.claimTarget, bound.scopeBudget = meta.Project, req.ID, &req.ScopeBudget
+			resolver = bound
 			meta.ScopeCommitment = req.ScopeCommitment
 		}
 		if err := validateWorkflowWrite(req.ID, req.Expect, meta); err != nil {
@@ -610,14 +614,11 @@ func (s *Service) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, r
 			// claimNext candidates are selected and authorized by the queue walk.
 			// Preserve that selector when committing the provider receipt; the
 			// provider intentionally refuses the legacy bare bead.claim shape.
-			item, found, replayed, err := s.workflowProvider().ClaimNextSelectedWithResolver(ctx, by, req.ID, meta.Project, nil, meta, resolver)
+			receipt, replayed, err := s.workflowProvider().ClaimNextSelectedReceipt(ctx, by, req.ID, meta.Project, nil, meta, resolver)
 			if err != nil {
 				return port.WriteOutcome{}, err
 			}
-			if !found {
-				return port.WriteOutcome{Replayed: replayed, NullResult: true}, nil
-			}
-			return port.WriteOutcome{Commit: workflowClaimCommit(item), Replayed: replayed}, nil
+			return s.workflowClaimNextResult(ctx, by, meta.Project, req.Scope, req.ScopeBudget, receipt, replayed)
 		}
 		item, err := s.workflowProvider().ClaimWithResolver(ctx, by, req.ID, meta, resolver)
 		if err != nil {
@@ -688,27 +689,56 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	} else if meta.AgentLabel == "" {
 		meta.AgentLabel = meta.Agent
 	}
-	item, found, replayed, err := s.workflowProvider().ReplayClaimNext(ctx, by, req.Project, nil, meta)
+	receipt, replayed, err := s.workflowProvider().ReplayClaimNextReceipt(ctx, by, req.Project, nil, meta)
 	if err != nil {
 		return nil, false, err
 	}
 	if !replayed {
 		return nil, false, nil
 	}
-	if !found {
-		return &port.WriteOutcome{Replayed: true, NullResult: true}, true, nil
+	out, err := s.workflowClaimNextResult(ctx, by, req.Project, req.Scope, req.ScopeBudget, receipt, true)
+	if err != nil {
+		return nil, true, err
 	}
-	if req.Scope != nil {
+	return &out, true, nil
+}
+
+// A provider receipt can win the key after the service's initial lookup but
+// before the selected write. Reauthorize the actual result on a fresh reader
+// after the provider releases its checkpoint lock.
+func (s *Service) workflowClaimNextResult(ctx context.Context, by model.PrincipalRef, project string, scope *ScopeSelector, budget ScopeBudget, receipt workflowplugin.ClaimNextReceipt, replayed bool) (port.WriteOutcome, error) {
+	if scope != nil && replayed {
 		reader, err := s.reader(ctx, by, nil)
 		if err != nil {
-			return nil, true, err
+			return port.WriteOutcome{}, err
 		}
 		defer reader.Close()
-		if err := s.scopeContainsMember(ctx, reader, req.Project, *req.Scope, item.ID, req.ScopeBudget); err != nil {
-			return nil, true, err
+		if receipt.Found {
+			if err := s.scopeContainsMember(ctx, reader, project, *scope, receipt.Item.ID, budget); err != nil {
+				return port.WriteOutcome{}, err
+			}
+		} else if err := s.recheckEmptyScope(ctx, reader, project, scope, budget, receipt.ScopeCommitment); err != nil {
+			return port.WriteOutcome{}, err
 		}
 	}
-	return &port.WriteOutcome{Commit: workflowClaimCommit(item), Replayed: true}, true, nil
+	if !receipt.Found {
+		return port.WriteOutcome{Replayed: replayed, NullResult: true}, nil
+	}
+	return port.WriteOutcome{Commit: workflowClaimCommit(receipt.Item), Replayed: replayed}, nil
+}
+
+func (s *Service) recheckEmptyScope(ctx context.Context, r driver.Reader, project string, scope *ScopeSelector, budget ScopeBudget, retained string) error {
+	if retained == "" {
+		return failure("precondition_failed", "empty claimNext receipt lacks its selected scope commitment")
+	}
+	current, err := s.readScopeMembership(ctx, r, project, scope, budget, false)
+	if err != nil {
+		return err
+	}
+	if current.commitment != retained {
+		return failure("precondition_failed", "empty claimNext scope membership changed")
+	}
+	return nil
 }
 
 func (s *Service) claim(ctx context.Context, by model.PrincipalRef, req ClaimRequest, meta model.WriteMeta, outcomeRequired bool) (port.WriteOutcome, error) {
@@ -783,7 +813,8 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 			// probe today's ready set and accidentally claim a later candidate.
 			// Re-enter only the core Writer that owns this retained receipt;
 			// the provider fallback may now contain a different live candidate.
-			out, err := s.commitCoreClaimNextEmpty(ctx, by, meta, nil)
+			meta.ScopeCommitment = entry.ScopeCommitment
+			out, err := s.commitCoreClaimNextEmpty(ctx, by, req, meta, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -809,8 +840,12 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	var exhaustedConflict error
 	repeatedConflictThisPass := false
 	conflictRestarts := 0
+	agent := ""
+	if req.Scope != nil {
+		agent = meta.Agent
+	}
 	for {
-		page, err := s.ClaimNextReadyPage(ctx, by, ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, Agent: meta.Agent, ViewID: req.ViewID, Filter: req.Filter, Limit: 1000, Position: position, ClaimNextSeed: selectionSeed, claimNext: true})
+		page, err := s.ClaimNextReadyPage(ctx, by, ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, Agent: agent, ViewID: req.ViewID, Filter: req.Filter, Limit: 1000, Position: position, ClaimNextSeed: selectionSeed, claimNext: true})
 		if err != nil {
 			return nil, err
 		}
@@ -852,6 +887,7 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 				repeatedConflictThisPass = false
 				continue
 			}
+			meta.ScopeCommitment = page.ScopeCommitment
 			out, err := s.CommitClaimNextEmpty(ctx, by, req, meta, s.claimNextReadyProbe(by, req, page.ScopeCommitment))
 			if err != nil {
 				if errors.Is(err, port.ErrClaimNextReady) {
@@ -892,7 +928,7 @@ func (s *Service) claimNextReadyProbe(by model.PrincipalRef, req ClaimNextReques
 // supplied transaction-level probe observes no ready candidate. A nil probe
 // is reserved for replay of an already durable empty receipt.
 func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRef, req ClaimNextRequest, meta model.WriteMeta, probe port.ClaimNextReadyProbe) (port.WriteOutcome, error) {
-	if s.SourceRuntimeInstalled() {
+	if s.SourceRuntimeInstalled() && req.Scope == nil {
 		return port.WriteOutcome{}, failure("unsupported", "source claimNext requires a joint terminal readiness proof")
 	}
 	if err := s.admit(ctx, by); err != nil {
@@ -915,7 +951,52 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 	if req.Filter != nil && req.Filter.IncludeEphemeral != nil {
 		includeEphemeral = *req.Filter.IncludeEphemeral
 	}
-	if req.Scope == nil && s.workflowProvider() != nil {
+	if provider := s.workflowProvider(); req.Scope != nil && provider != nil && probe != nil {
+		if meta.DryRun {
+			return port.WriteOutcome{}, failure("invalid_params", "workflow claimNext does not support dryRun")
+		}
+		// Read the provider before acquiring the core writer. A provider
+		// mutation may already hold its mutex while waiting for the core
+		// head. Its immutable image is checked atomically at publication.
+		image, err := provider.PinScopeReady(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		if includeEphemeral {
+			receipt, found, err := image.ReplayClaimNext(ctx, by, req.Project, meta)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+			if found {
+				return s.workflowClaimNextResult(ctx, by, req.Project, req.Scope, req.ScopeBudget, receipt, true)
+			}
+		}
+		metaState, err := s.store.Meta(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, mapped(err)
+		}
+		if err := image.Head.Check(metaState); err != nil {
+			return port.WriteOutcome{}, port.ErrClaimNextReady
+		}
+		next := probe
+		probe = func(ctx context.Context, reader driver.Reader) (bool, error) {
+			view := reader.Snapshot()
+			if view.At == nil || *view.At != image.Head.Head || view.Incarnation != image.Head.Incarnation {
+				return false, port.ErrClaimNextReady
+			}
+			guard, ok := reader.(driver.CheckpointGuardTx)
+			if !ok {
+				return false, driver.ErrUnsupported
+			}
+			if err := guard.ExpectCheckpoint(ctx, image.Namespace.Key, image.Namespace.Expected); err != nil {
+				if errors.Is(err, driver.ErrCheckpointConflict) {
+					return false, port.ErrClaimNextReady
+				}
+				return false, err
+			}
+			return next(context.WithValue(ctx, scopedTerminalKey{}, scopedTerminal{image, meta.Agent}), reader)
+		}
+	} else if req.Scope == nil && provider != nil {
 		if meta.DryRun {
 			return port.WriteOutcome{}, failure("invalid_params", "workflow claimNext does not support dryRun")
 		}
@@ -928,7 +1009,7 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 			resources = req.Filter.Resources
 		}
 		if !includeEphemeral {
-			return s.commitCoreClaimNextEmpty(ctx, by, meta, probe)
+			return s.commitCoreClaimNextEmpty(ctx, by, req, meta, probe)
 		}
 		item, found, replayed, err := s.workflowProvider().ClaimNextWithResourcesWithResolver(ctx, by, req.Project, types, resources, meta, s.workflowBlockerResolver(ctx, by, meta))
 		if err != nil {
@@ -944,13 +1025,37 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 			return port.WriteOutcome{Commit: workflowClaimCommit(item)}, nil
 		}
 	}
-	return s.commitCoreClaimNextEmpty(ctx, by, meta, probe)
+	return s.commitCoreClaimNextEmpty(ctx, by, req, meta, probe)
+}
+
+// scopedTerminal supplies a detached provider checkpoint to the terminal
+// probe. The enclosing Writer fences its generation until receipt publication.
+type scopedTerminalKey struct{}
+type scopedTerminal struct {
+	image *workflowplugin.PinnedScopeReady
+	agent string
 }
 
 // commitCoreClaimNextEmpty never visits the provider queue. In particular, a
 // retained core null must replay through its original Writer and authorization
 // boundary even when a workflow provider was installed or gained items later.
-func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta, probe port.ClaimNextReadyProbe) (port.WriteOutcome, error) {
+func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.PrincipalRef, req ClaimNextRequest, meta model.WriteMeta, probe port.ClaimNextReadyProbe) (port.WriteOutcome, error) {
+	if req.Scope != nil {
+		if probe != nil && meta.ScopeCommitment == "" {
+			return port.WriteOutcome{}, failure("cursor_invalid", "scoped terminal claimNext requires its selected membership commitment")
+		}
+		// The terminal probe checks candidates and the membership commitment
+		// under the head lock. A replay skips the probe, so prove the retained
+		// image against the Writer's current, authorized receipt reader.
+		ref := model.RefByID(req.Scope.ID, model.Natural64(0))
+		ctx = pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
+			Commitment: meta.ScopeCommitment, ReplayOnly: probe == nil,
+			Locks: []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &ref}},
+			RecheckEmptyReplay: func(ctx context.Context, reader driver.Reader, retained string) error {
+				return s.recheckEmptyScope(ctx, reader, req.Project, req.Scope, req.ScopeBudget, retained)
+			},
+		})
+	}
 	if by.Kind != "anonymous" {
 		meta.AgentLabel = ""
 	} else if meta.AgentLabel == "" {
@@ -1012,26 +1117,16 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 		return port.WriteOutcome{}, failure("cursor_invalid", "scoped claimNext candidate is missing its membership commitment")
 	}
 	if req.Scope != nil {
+		if workflowRef(req.ID) {
+			if physical, ok := s.SourceWorkflowProject(req.ID); ok {
+				ctx = context.WithValue(ctx, scopedSourceClaimKey{}, scopedSourceClaim{req.ID, meta.Project, physical})
+			}
+		}
 		meta.ScopeCommitment = req.ScopeCommitment
 		if method == "bead.claim" && meta.ScopeCommitment == "" {
-			raw, err := json.Marshal(struct {
-				Scope  *ScopeSelector
-				Budget ScopeBudget
-			}{req.Scope, req.ScopeBudget})
-			if err != nil {
-				return port.WriteOutcome{}, failure("invalid_params", "invalid claim scope")
-			}
-			meta.ScopeCommitment = model.CanonicalDigest(raw)
+			meta.ScopeCommitment = memberScopeIdentity(*req.Scope, req.ScopeBudget)
 		}
-		ref := model.RefByID(req.Scope.ID, model.Natural64(0))
-		ctx = pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
-			Commitment: req.ScopeCommitment,
-			ReplayOnly: req.replayOnly,
-			Locks:      []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &ref}},
-			Recheck: func(checkCtx context.Context, reader driver.Reader) error {
-				return s.scopeContainsMember(checkCtx, reader, meta.Project, *req.Scope, req.ID.ID, req.ScopeBudget)
-			},
-		})
+		ctx = s.withMemberScope(ctx, meta, req.ID, *req.Scope, req.ScopeBudget, req.replayOnly)
 	}
 	return s.apply(ctx, by, method, cs, meta, outcomeRequired)
 }

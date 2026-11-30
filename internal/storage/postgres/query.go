@@ -15,6 +15,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/historystream"
 )
 
 func applyPatch(raw []byte) ([]byte, error) {
@@ -373,6 +374,58 @@ func (r *reader) queryHead(ctx context.Context, kind any, hasKind bool, filter, 
 	}
 	driver.ReportReadWork(ctx, driver.ReadQueryReturned, int64(len(page.Items)))
 	return page, nil
+}
+
+// RetainedImageDigest seals all raw history bytes through this pinned revision.
+func (r *reader) RetainedImageDigest(ctx context.Context) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return "", err
+	}
+	return historystream.RetainedImageDigest(ctx, r.sql, decimal(r.at),
+		`SELECT ''::bytea,lpad(revision::text,20,'0'),value FROM plug_postgres.changesets WHERE revision<=$1 ORDER BY revision`,
+		`SELECT key,lpad(revision::text,20,'0'),value FROM plug_postgres.versions WHERE revision<=$1 ORDER BY key,revision`)
+}
+
+// VisitRetainedVersionRefs inventories physical record identities, including
+// those deleted before this snapshot. The first surviving version supplies
+// the reference and records retains the immutable kind even after deletion.
+func (r *reader) VisitRetainedVersionRefs(ctx context.Context, visit func(model.Ref, string) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	rows, err := r.sql.QueryContext(ctx, `SELECT v.key,r.kind,v.value
+		FROM (SELECT DISTINCT ON (key) key,value FROM plug_postgres.versions
+			WHERE revision<=$1 ORDER BY key,revision) v
+		LEFT JOIN plug_postgres.records r ON r.key=v.key ORDER BY v.key`, decimal(r.at))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, kind string
+		var raw sql.RawBytes
+		if err := rows.Scan(&key, &kind, &raw); err != nil {
+			return err
+		}
+		// PostgreSQL JSON operators can reject escaped NULs in otherwise
+		// valid Go identities. Decode only the reference in the stored envelope.
+		var version struct{ Ref model.Ref }
+		if err := json.Unmarshal(raw, &version); err != nil {
+			return err
+		}
+		encoded, err := recordKey(version.Ref)
+		if err != nil || key != encoded || kind == "" {
+			return fmt.Errorf("postgres: invalid retained version inventory key %q", key)
+		}
+		if err := visit(version.Ref, kind); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 func (r *reader) Versions(ctx context.Context, ref driver.Ref, p driver.PageReq) (driver.Page[driver.Version], error) {

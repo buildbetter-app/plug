@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -66,7 +67,7 @@ func WithCompaction(config CompactionConfig) Option {
 // CompactionRequest selects the next eligible record in (closed time, ID)
 // order. AfterID is an optional exclusive cursor: selection resumes strictly
 // after the named record's position in that order. The named record must be in
-// the caller's project, currently closed, and have a recorded close time: an
+// the selected scope (or legacy project), currently closed, and have a recorded close time: an
 // imported closed_at field when present, used as recorded (an unparseable one
 // means no recorded close time), otherwise the latest close transition in
 // permanent history, so a reopened and re-closed record without an imported
@@ -189,12 +190,26 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 	if req.AfterID != nil {
 		meta.CompactionAfterID = *req.AfterID
 	}
+	if req.Scope != nil {
+		if err := req.Scope.Validate(); err != nil {
+			return port.WriteOutcome{}, err
+		}
+		if _, err := req.ScopeBudget.normalized(); err != nil {
+			return port.WriteOutcome{}, err
+		}
+		meta.ScopeCommitment = memberScopeIdentity(*req.Scope, req.ScopeBudget)
+	}
 	if !meta.DryRun {
 		cs, found, err := s.compactionReplay(ctx, by, req, meta)
 		if err != nil {
 			return port.WriteOutcome{}, err
 		}
 		if found {
+			if req.Scope != nil {
+				// The retained changeset has exactly one patched ordinary
+				// record, also named by the compaction metadata operation.
+				ctx = s.withMemberScope(ctx, meta, cs.Ops[0].Patch.Target, *req.Scope, req.ScopeBudget, true)
+			}
 			return s.apply(ctx, by, meta.Method, cs, meta, true)
 		}
 		if s.compaction.Summary == nil {
@@ -204,6 +219,9 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 	candidate, err := s.nextCompaction(ctx, by, req, meta.Project)
 	if err != nil {
 		return port.WriteOutcome{}, err
+	}
+	if req.Scope != nil {
+		ctx = s.withMemberScope(ctx, meta, candidate.row.record.Ref, *req.Scope, req.ScopeBudget, false)
 	}
 	probe, err := s.authorizeCompaction(ctx, by, candidate.row.record.Ref, meta)
 	if err != nil {
@@ -291,7 +309,9 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 	}
 	defer r.Close()
 	var graph map[string]storedBead
+	var scopeProject string
 	if req.Scope != nil {
+		scopeProject = project
 		selected, selectErr := s.selectScope(ctx, r, project, req.Scope, req.ScopeBudget, false)
 		if selectErr != nil {
 			return compactionCandidate{}, selectErr
@@ -307,7 +327,7 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 	now := s.now().UTC()
 	for _, id := range sortedIDs(graph) {
 		row := graph[id]
-		if row.doc.Project != project || req.BeforeRevision != nil && compareNatural(row.record.Revision, *req.BeforeRevision) >= 0 {
+		if (req.Scope == nil && row.doc.Project != project) || req.BeforeRevision != nil && compareNatural(row.record.Revision, *req.BeforeRevision) >= 0 {
 			continue
 		}
 		category, ok := s.ontology.effective(project).Category(state(row.doc).Status)
@@ -321,7 +341,15 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		if level >= 2 {
 			continue
 		}
-		closedAt, err := s.compactionClosedAt(ctx, by, r, row)
+		// A member with no text cannot be compacted. Avoid opening its
+		// retained versions just to determine its position among other rows.
+		if req.Scope != nil && !slices.ContainsFunc(compactionTextFields[:], func(field string) bool {
+			value, exists := row.doc.Fields[field]
+			return exists && value != ""
+		}) {
+			continue
+		}
+		closedAt, err := s.compactionClosedAt(ctx, by, r, row, scopeProject)
 		if err != nil {
 			return compactionCandidate{}, err
 		}
@@ -342,15 +370,18 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		// resolved from the same snapshot whether or not it is still eligible.
 		cursor, ok := graph[*req.AfterID]
 		cursorAt := time.Time{}
-		if ok && cursor.doc.Project == project {
+		if ok && (req.Scope != nil || cursor.doc.Project == project) {
 			category, known := s.ontology.effective(project).Category(state(cursor.doc).Status)
 			if known && category.Completed() {
-				if cursorAt, err = s.compactionClosedAt(ctx, by, r, cursor); err != nil {
+				if cursorAt, err = s.compactionClosedAt(ctx, by, r, cursor, scopeProject); err != nil {
 					return compactionCandidate{}, err
 				}
 			}
 		}
 		if cursorAt.IsZero() {
+			if req.Scope != nil {
+				return compactionCandidate{}, failure("invalid_params", "afterId must name a closed member of the selected scope")
+			}
 			return compactionCandidate{}, failure("invalid_params", "afterId must name a closed record in this project")
 		}
 		after := candidates[:0]
@@ -419,7 +450,7 @@ func compactionLevel(doc pipeline.Document) (int, error) {
 	return 0, nil
 }
 
-func (s *Service) compactionRecordAt(ctx context.Context, by model.PrincipalRef, ref model.Ref, revision model.Revision, incarnation string) (storedBead, error) {
+func (s *Service) compactionRecordAt(ctx context.Context, by model.PrincipalRef, ref model.Ref, revision model.Revision, incarnation, scopeProject string) (storedBead, error) {
 	r, err := s.reader(ctx, by, &AsOf{Revision: revision, Incarnation: incarnation})
 	if err != nil {
 		return storedBead{}, historyGone(err)
@@ -432,14 +463,22 @@ func (s *Service) compactionRecordAt(ctx context.Context, by model.PrincipalRef,
 	if record == nil || record.Kind != "bead" {
 		return storedBead{}, failure("not_found", "compaction version was not found")
 	}
-	doc, err := s.beadReadDecoder(ctx, r, true)(*record)
+	decode := s.beadReadDecoder(ctx, r, true)
+	if scopeProject != "" {
+		_, catalog, err := s.scopeSource(ctx, r, scopeProject)
+		if err != nil {
+			return storedBead{}, err
+		}
+		decode = s.scopedBeadDecoder(ctx, r, true, catalog.Effective(scopeProject))
+	}
+	doc, err := decode(*record)
 	if err != nil || doc.ID != ref.ID {
 		return storedBead{}, failure("internal_error", "invalid compaction history record")
 	}
 	return storedBead{record: *record, doc: doc}, nil
 }
 
-func (s *Service) compactionClosedAt(ctx context.Context, by model.PrincipalRef, r driver.Reader, row storedBead) (time.Time, error) {
+func (s *Service) compactionClosedAt(ctx context.Context, by model.PrincipalRef, r driver.Reader, row storedBead, scopeProject string) (time.Time, error) {
 	// Imports may carry an explicit close timestamp. A missing/invalid imported
 	// timestamp is never fabricated from restore time or the row's last edit.
 	if raw, present := row.doc.Fields["closed_at"]; present {
@@ -467,11 +506,15 @@ func (s *Service) compactionClosedAt(ctx context.Context, by model.PrincipalRef,
 			known, wasClosed, closedAt = false, false, time.Time{}
 			continue
 		}
-		prior, err := s.compactionRecordAt(ctx, by, row.record.Ref, version.Revision, r.Snapshot().Incarnation)
+		prior, err := s.compactionRecordAt(ctx, by, row.record.Ref, version.Revision, r.Snapshot().Incarnation, scopeProject)
 		if err != nil {
 			return time.Time{}, err
 		}
-		category, ok := s.ontology.effective(prior.doc.Project).Category(state(prior.doc).Status)
+		project := prior.doc.Project
+		if scopeProject != "" && prior.doc.Name != "" {
+			project = scopeProject
+		}
+		category, ok := s.ontology.effective(project).Category(state(prior.doc).Status)
 		closed := ok && category.Completed()
 		if !closed {
 			closedAt = time.Time{}
@@ -512,7 +555,11 @@ func (s *Service) compactionReplay(ctx context.Context, by model.PrincipalRef, r
 	if len(entry.Commit.Results) != 2 || !historyRefEqual(entry.Commit.Results[0].Ref, entry.Commit.Results[1].Ref) {
 		return model.ChangeSet{}, true, failure("internal_error", "invalid compaction receipt")
 	}
-	after, err := s.compactionRecordAt(ctx, by, entry.Commit.Results[0].Ref, entry.Commit.Revision, incarnation)
+	scopeProject := ""
+	if req.Scope != nil {
+		scopeProject = meta.Project
+	}
+	after, err := s.compactionRecordAt(ctx, by, entry.Commit.Results[0].Ref, entry.Commit.Revision, incarnation, scopeProject)
 	if err != nil {
 		return model.ChangeSet{}, true, err
 	}
@@ -523,7 +570,7 @@ func (s *Service) compactionReplay(ctx context.Context, by model.PrincipalRef, r
 	if (value.BeforeRevision == nil) != (req.BeforeRevision == nil) || value.BeforeRevision != nil && value.BeforeRevision.String() != req.BeforeRevision.String() {
 		return model.ChangeSet{}, true, failure("idempotency_key_reused", "compaction revision boundary changed")
 	}
-	before, err := s.compactionRecordAt(ctx, by, after.record.Ref, value.SourceRevision, incarnation)
+	before, err := s.compactionRecordAt(ctx, by, after.record.Ref, value.SourceRevision, incarnation, scopeProject)
 	if err != nil {
 		return model.ChangeSet{}, true, err
 	}
@@ -582,7 +629,7 @@ func (s *Service) RevertCompactionWithOutcome(ctx context.Context, by model.Prin
 	if _, err := s.authorizeCompaction(ctx, by, req.Ref, meta); err != nil {
 		return port.WriteOutcome{}, err
 	}
-	base, err := s.compactionRecordAt(ctx, by, req.Ref, req.BaseRevision, storeMeta.Incarnation)
+	base, err := s.compactionRecordAt(ctx, by, req.Ref, req.BaseRevision, storeMeta.Incarnation, "")
 	if err != nil {
 		return port.WriteOutcome{}, err
 	}
@@ -590,7 +637,7 @@ func (s *Service) RevertCompactionWithOutcome(ctx context.Context, by model.Prin
 	if err != nil || !present {
 		return port.WriteOutcome{}, compactionUnavailable("selected base is not a reversible compaction version")
 	}
-	original, err := s.compactionRecordAt(ctx, by, req.Ref, value.SourceRevision, storeMeta.Incarnation)
+	original, err := s.compactionRecordAt(ctx, by, req.Ref, value.SourceRevision, storeMeta.Incarnation, "")
 	if err != nil {
 		return port.WriteOutcome{}, err
 	}

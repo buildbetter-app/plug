@@ -1,5 +1,5 @@
-// Package sourceindex maintains the private typed SQL source indexes. It never
-// interprets document JSON or supplies a general query language.
+// Package sourceindex maintains the typed SQL source indexes and the certified
+// scope order derived from stored records and their published ontology.
 package sourceindex
 
 import (

@@ -146,3 +146,58 @@ func TestIndexEqualityPreservesNumbersAcrossCodecAndGoTypes(t *testing.T) {
 		t.Fatalf("index rounded the integer: %q", want)
 	}
 }
+
+func TestReconcileEndpointUsesProtectedOverlay(t *testing.T) {
+	doc := ontology.DeclaredDefaultDocument()
+	doc.Types["collection"] = doc.Types["issue"]
+	doc.ScopeTypes = map[string]ontology.ScopeType{"collection": {
+		NodeType: "collection", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}},
+	}}
+	migration := model.Natural64(2)
+	snapshot, problems := (ontology.Source{Base: doc, MigrationRevision: &migration}).Candidate(migration)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	compiled := func() (ontology.Snapshot, error) { return snapshot, nil }
+	rev := model.Natural64(5)
+	ref := model.RefByID("member", "0")
+	for _, tc := range []struct {
+		name, typ, status, declared, bodyProject string
+		bodyRevision                             model.Revision
+		dropLinks, legacy, want                  bool
+	}{
+		{name: "neutral", typ: "issue", status: "todo", bodyRevision: rev, want: true},
+		{name: "ordinary status", typ: "issue", status: "in_progress", bodyRevision: rev, want: true},
+		{name: "target status", typ: "collection", status: "done", bodyRevision: rev},
+		{name: "unknown status", typ: "issue", status: "absent", bodyRevision: rev},
+		{name: "stale body", typ: "issue", status: "todo", bodyRevision: migration},
+		{name: "conflicting declaration", typ: "issue", status: "todo", declared: "other", bodyRevision: rev},
+		{name: "legacy project member", typ: "issue", status: "todo", bodyProject: "sealed", bodyRevision: rev},
+		{name: "missing prior relations", typ: "issue", status: "todo", dropLinks: true, bodyRevision: rev},
+		{name: "prior epoch", typ: "issue", status: "in_progress", legacy: true, bodyRevision: rev},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := driver.EdgePropertySource{Anchor: ref, Source: ref, Project: "sealed", Endpoint: &driver.EdgePropertyEndpoint{Type: tc.typ, Status: "todo"}}
+			if tc.dropLinks {
+				before.Links = []driver.SourceLink{{Relation: "placement"}}
+			}
+			after := driver.EdgePropertySource{Anchor: ref, Source: ref, Project: tc.declared, Endpoint: &driver.EdgePropertyEndpoint{Type: tc.typ, Status: tc.status}}
+			body := map[string]any{"id": ref.ID, "type": tc.typ, "name": "Member", "status": tc.status, "fields": map[string]any{}, "revision": tc.bodyRevision}
+			if tc.bodyProject != "" {
+				body["project"] = tc.bodyProject
+			}
+			data, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lookup := compiled
+			if tc.legacy {
+				lookup = nil
+			}
+			got, ok := ReconcileEndpoint(EndpointKey(before), after, driver.Record{Kind: "bead", Ref: ref, Body: data}, rev, lookup)
+			if ok != tc.want || ok && got.Project != "sealed" {
+				t.Fatalf("admission %t project %q, wanted admission %t", ok, got.Project, tc.want)
+			}
+		})
+	}
+}
