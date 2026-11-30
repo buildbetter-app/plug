@@ -52,6 +52,8 @@ func sourcePlaneArchiveForTest(t *testing.T) ([]byte, *dumpformat.Archive) {
 		dumpformat.EphemeralCommentTable:      true,
 		dumpformat.EphemeralEventTable:        true,
 		dumpformat.EphemeralChildCounterTable: true,
+		"custom_statuses":                     true,
+		"custom_types":                        true,
 	}
 	for _, entry := range manifest["sources"].([]any) {
 		source := entry.(map[string]any)
