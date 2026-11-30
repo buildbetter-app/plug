@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 )
@@ -47,6 +48,48 @@ func (s *Server) pointLimitedCommitRead(by model.PrincipalRef) (limited bool) {
 		limited = policy.ReadPolicyInstalled()
 	}
 	return limited
+}
+
+// withholdCommitDiagnostics removes what a refused write may say about rows the
+// caller cannot read: a handler's hint and details can name an inaccessible row
+// whatever spelling the request used, and its trace identifier is replaced by the
+// dispatcher's own.
+//
+// The one exception is an authorized slug_retired. Its code is minted in exactly
+// one place, Service.retiredSlug, and only after the caller was authorized to
+// read the node that owns the slug, so its details are the authorized immutable
+// ID and that node's current flat URI, which the caller may know. The wire schema
+// requires details.id for this code, so wiping the details would make the
+// refusal fail its own schema and be reported as internal_error. Only the two
+// members the schema defines survive, and only as non-empty strings; a free-form
+// member a handler added is dropped, and a refusal with no usable ID keeps no
+// details, fails the schema and is reported as internal_error rather than as a
+// refusal that could carry anything else.
+//
+// private marks a request that reached a node through a write-only address.
+// nodeError has already turned its retirement into a generic not_found, so no
+// retirement detail is ever kept for it, whatever the code says.
+func withholdCommitDiagnostics(mapped *wire.Error, private bool) {
+	var kept map[string]any
+	if !private && mapped.Data.Code == string(model.CodeSlugRetired) {
+		kept = retiredSlugDetails(mapped.Data.Details)
+	}
+	mapped.Data.Hint, mapped.Data.Details, mapped.Data.TraceID = "", kept, ""
+}
+
+// retiredSlugDetails copies the schema-defined members of a slug_retired refusal
+// into a new map, so a handler's own map is never shared or mutated. It returns
+// nil when the required immutable ID is absent.
+func retiredSlugDetails(details map[string]any) map[string]any {
+	id, _ := details["id"].(string)
+	if id == "" {
+		return nil
+	}
+	kept := map[string]any{"id": id}
+	if uri, _ := details["canonicalURI"].(string); uri != "" {
+		kept["canonicalURI"] = uri
+	}
+	return kept
 }
 
 type commitResultProjector interface {

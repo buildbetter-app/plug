@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -155,4 +156,97 @@ func TestMarkedCommitReadbackAcrossBindings(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A refused write must not tell a point-limited caller anything its handler knew
+// about rows the caller cannot read, with one exception: an authorized
+// slug_retired, whose schema requires the immutable ID and may carry the node's
+// current flat URI. Wiping those details would fail the error's own schema and
+// turn the refusal into internal_error.
+func TestMarkedCommitRefusalKeepsOnlyAuthorizedRetirementDetails(t *testing.T) {
+	ctx := t.Context()
+	probe := new(commitReadbackProbe)
+	reg := registry(t)
+	if err := rpc.BindService(reg, probe); err != nil {
+		t.Fatal(err)
+	}
+	var refusal error
+	if err := reg.Register("bead.release", func(context.Context, rpc.Call) (any, error) { return nil, refusal }); err != nil {
+		t.Fatal(err)
+	}
+	s := server(t, reg, rpc.Config{})
+	probe.enabled = true
+	const params = `{"id":{"id":"private-fixture-id"},"_meta":{"idempotencyKey":"550e8400-e29b-41d4-a716-446655440000"}}`
+	failure := func(t *testing.T, err error) map[string]any {
+		t.Helper()
+		refusal = err
+		got := call(t, s, ctx, "bead.release", params)
+		if _, failed := got["error"].(map[string]any); !failed {
+			t.Fatalf("expected a refusal, got %v", got)
+		}
+		return got["error"].(map[string]any)["data"].(map[string]any)
+	}
+	retired := func(details map[string]any) *model.Error {
+		return &model.Error{Data: model.ErrorData{Code: model.CodeSlugRetired, Hint: "slug is retired", TraceID: "handler-trace", Details: details}}
+	}
+	requireWithheld := func(t *testing.T, data map[string]any) {
+		t.Helper()
+		if data["hint"] != nil || data["traceId"] == "handler-trace" || data["traceId"] == "" || data["traceId"] == nil {
+			t.Fatalf("handler hint or trace identifier survived, or the dispatcher assigned none: %v", data)
+		}
+	}
+
+	t.Run("an authorized retirement keeps its ID and flat URI", func(t *testing.T) {
+		data := failure(t, retired(map[string]any{"id": "immutable", "canonicalURI": "plug:///immutable"}))
+		requireWithheld(t, data)
+		if data["code"] != "slug_retired" || !reflect.DeepEqual(data["details"], map[string]any{"id": "immutable", "canonicalURI": "plug:///immutable"}) {
+			t.Fatalf("authorized retirement was corrupted: %v", data)
+		}
+	})
+	t.Run("a retirement with no current flat URI keeps only its ID", func(t *testing.T) {
+		data := failure(t, retired(map[string]any{"id": "immutable"}))
+		requireWithheld(t, data)
+		if data["code"] != "slug_retired" || !reflect.DeepEqual(data["details"], map[string]any{"id": "immutable"}) {
+			t.Fatalf("retirement without a replacement spelling: %v", data)
+		}
+	})
+	t.Run("a wrapped retirement is still recognized", func(t *testing.T) {
+		data := failure(t, fmt.Errorf("claim next: %w", retired(map[string]any{"id": "immutable", "canonicalURI": "plug:///immutable"})))
+		if data["code"] != "slug_retired" || data["details"].(map[string]any)["id"] != "immutable" {
+			t.Fatalf("wrapped retirement lost its details: %v", data)
+		}
+	})
+	t.Run("free-form members a handler added are dropped", func(t *testing.T) {
+		details := map[string]any{"id": "immutable", "canonicalURI": "plug:///immutable", "note": "private-row", "others": []string{"private-row"}, "id2": "private-row"}
+		data := failure(t, retired(details))
+		if data["code"] != "slug_retired" || !reflect.DeepEqual(data["details"], map[string]any{"id": "immutable", "canonicalURI": "plug:///immutable"}) {
+			t.Fatalf("a handler's extra detail reached the caller: %v", data)
+		}
+		if len(details) != 5 {
+			t.Fatalf("the handler's own details were mutated: %v", details)
+		}
+	})
+	t.Run("a retirement with no usable ID fails closed", func(t *testing.T) {
+		for name, details := range map[string]map[string]any{
+			"absent":   nil,
+			"empty":    {},
+			"no id":    {"canonicalURI": "plug:///immutable"},
+			"non-text": {"id": 7, "canonicalURI": "plug:///immutable"},
+			"blank":    {"id": ""},
+		} {
+			data := failure(t, retired(details))
+			if data["code"] != "internal_error" || data["details"] != nil || data["hint"] != nil {
+				t.Fatalf("%s: a retirement that fails its schema was not reported as internal_error: %v", name, data)
+			}
+		}
+	})
+	t.Run("every other refusal still loses its hint, details and trace", func(t *testing.T) {
+		for _, code := range []model.ErrorCode{"precondition_failed", "forbidden", "not_found", "write_conflict"} {
+			data := failure(t, &model.Error{Data: model.ErrorData{Code: code, Hint: "private-row", TraceID: "handler-trace", Details: map[string]any{"id": "private-row", "committedRevision": 9}}})
+			requireWithheld(t, data)
+			if data["code"] != string(code) || data["details"] != nil {
+				t.Fatalf("%s: handler diagnostics reached a point-limited caller: %v", code, data)
+			}
+		}
+	})
 }

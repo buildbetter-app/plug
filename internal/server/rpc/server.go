@@ -529,7 +529,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			if method == "admin.compact" {
 				mapped = s.projectCompactionError(ctx, call, callErr, mapped)
 			} else {
-				mapped.Data.Hint, mapped.Data.Details, mapped.Data.TraceID = "", nil, ""
+				withholdCommitDiagnostics(mapped, privateAddress)
 			}
 		}
 		if strings.HasPrefix(method, "admin.restore.") && mapped.Data.Code == "internal_error" {
