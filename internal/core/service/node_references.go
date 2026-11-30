@@ -137,17 +137,33 @@ func (s *Service) nodeIdentityEnabled(ctx context.Context) (bool, error) {
 	if cached := s.nodeReferenceEpoch.Load(); cached != nil && cached.incarnation == meta.Incarnation && cached.head == meta.Head && cached.floor == meta.HistoryFloor {
 		return cached.enabled, nil
 	}
+	marked, err := s.nodeMarkerAt(ctx, meta)
+	if err != nil {
+		return false, err
+	}
+	s.nodeReferenceEpoch.Store(&nodeReferenceEpoch{incarnation: meta.Incarnation, head: meta.Head, floor: meta.HistoryFloor, enabled: marked})
+	return marked, nil
+}
+
+// nodeMarkerAt authenticates the migration marker on one pinned snapshot and
+// releases that snapshot. Releasing it is part of the observation: a close that
+// reports a failure (lease loss, cancellation, a failed rollback) means the
+// snapshot did not end cleanly, so the answer is not trusted, reported or cached.
+// A failure of the observation itself is returned unchanged; the close error does
+// not replace it.
+func (s *Service) nodeMarkerAt(ctx context.Context, meta driver.Meta) (marked bool, err error) {
 	reader, err := s.store.Read(ctx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
 	if err != nil {
 		return false, mapped(err)
 	}
-	defer reader.Close()
+	// The deferred close also runs if the verifier panics.
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil && err == nil {
+			marked, err = false, mapped(closeErr)
+		}
+	}()
 	epoch, err := s.identityVerifier.Epoch(ctx, reader)
-	if err != nil {
-		return false, err
-	}
-	s.nodeReferenceEpoch.Store(&nodeReferenceEpoch{incarnation: meta.Incarnation, head: meta.Head, floor: meta.HistoryFloor, enabled: epoch != nil})
-	return epoch != nil, nil
+	return epoch != nil, err
 }
 
 func (s *Service) ResolveNodeReference(ctx context.Context, by model.PrincipalRef, ref model.NodeRef, asOf *AsOf) (model.Ref, error) {
