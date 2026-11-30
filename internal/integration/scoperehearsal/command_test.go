@@ -1031,7 +1031,7 @@ func TestPublicRPCAndCLIRetiredSlugWithSlashIDReadFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := client.New(inprocess.New(server), "Current", "fixture")
+	c, err := client.NewScoped(inprocess.New(server), model.ScopeSelector{Type: "group", ID: "scope-now"}, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1283,7 +1283,7 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 		t.Fatal(err)
 	}
 	const project = "Current"
-	client, err := client.New(inprocess.New(server), project, "fixture")
+	client, err := client.NewScoped(inprocess.New(server), model.ScopeSelector{Type: "group", ID: "scope-now"}, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1330,7 +1330,7 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 			{Label: "first", Title: "Allowed", Type: "team"},
 			{Label: "second", Title: "Needs a membership", Type: "issue"},
 		}
-		_, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": checklist}, invokeKey)
+		_, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"mode": "ephemeral", "template": "fixture", "checklist": checklist}, invokeKey)
 		var refusal *wire.Error
 		if !errors.As(err, &refusal) || refusal.Data.Code != string(model.CodeUnsupported) || !strings.Contains(refusal.Data.Hint, "membership") {
 			t.Errorf("expected membership refusal, got %+v (%v)", refusal, err)
@@ -1341,7 +1341,7 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	})
 	// A permitted invocation under the same principal and key must still
 	// create its item and return the original result on retry.
-	result, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, invokeKey)
+	result, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, invokeKey)
 	var created workflow.InvokeResult
 	if err != nil || json.Unmarshal(result.JSON, &created) != nil || len(created.Items) != 1 {
 		t.Fatalf("invoke: %s %v", result.JSON, err)
@@ -1354,7 +1354,7 @@ func TestPostMigrationWorkflowItemResolvesWithoutOrdinaryIdentity(t *testing.T) 
 	if issued.Head == meta.Head {
 		t.Fatal("workflow creation did not publish its spelling")
 	}
-	again, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"project": project, "mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, invokeKey)
+	again, err := client.Call(ownerCtx, "x.workflow.invoke", map[string]any{"mode": "ephemeral", "template": "fixture", "checklist": []any{map[string]string{"label": "one", "title": "Scoped workflow item"}}}, invokeKey)
 	if err != nil || !bytes.Equal(again.JSON, result.JSON) {
 		t.Fatalf("invoke retry: %s %v", again.JSON, err)
 	}
@@ -1767,7 +1767,7 @@ func checkRetiredWorkflowSelector(t *testing.T, store driver.Store, lease driver
 	}
 	call := func(key string) map[string]any {
 		t.Helper()
-		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "retry", "method": "bead.claimNext", "params": map[string]any{"filter": map[string]any{"resources": []any{map[string]any{"slug": "current-team"}}}, "_meta": map[string]any{"project": write.Project, "idempotencyKey": key}}})
+		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "retry", "method": "bead.claimNext", "params": map[string]any{"filter": map[string]any{"resources": []any{map[string]any{"slug": "current-team"}}}, "_meta": map[string]any{"scope": map[string]any{"type": "group", "id": "scope-now"}, "idempotencyKey": key}}})
 		var reply map[string]any
 		if err := json.Unmarshal(server.Dispatch(rpc.WithPrincipal(ctx, by), raw), &reply); err != nil {
 			t.Fatal(err)
@@ -1918,7 +1918,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 		t.Fatal(err)
 	}
 	defer transport.Close()
-	core, err := client.New(transport, "Current", "cli-test")
+	core, err := client.NewScoped(transport, model.ScopeSelector{Type: "group", ID: "scope-now"}, "cli-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1957,7 +1957,7 @@ func checkModifyOnlyNodeWrites(t *testing.T, store driver.Store, lease driver.Ac
 	heartbeatKey := strings.Repeat("7", 32)
 	heartbeatParams := map[string]any{"id": map[string]string{"slug": "workshop-north"}}
 	loss := &lostHeartbeatReply{Transport: transport}
-	lossClient, err := client.New(loss, "Current", "cli-test")
+	lossClient, err := client.NewScoped(loss, model.ScopeSelector{Type: "group", ID: "scope-now"}, "cli-test")
 	if err != nil {
 		t.Fatal(err)
 	}

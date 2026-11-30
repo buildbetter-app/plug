@@ -34,14 +34,11 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 		fmt.Fprintln(errOut, err)
 		return 2
 	}
-	probe := hasOntologyProjectFlag(command) || o.projectSet && (o.scopeSet || len(command) == 0 ||
-		command[0] == "hello" || command[0] == "session" || strings.TrimSpace(o.Project) == "")
+	probe := o.projectSet || hasOntologyProjectFlag(command)
 	if !probe {
-		err = validateCommand(command, o.scopeSet)
-		if err != nil && !o.projectSet {
+		if err := validateCommand(command, o.scopeSet); err != nil {
 			return commandDiagnostic(out, errOut, err)
 		}
-		probe = err != nil
 	}
 	server, source := o.Server, "--server"
 	if !o.serverSet {
@@ -109,10 +106,13 @@ func runRemote(ctx context.Context, server, source string, o Options, command []
 	}
 	defer transport.Close()
 	probeContract := func(ctx context.Context) (bool, error) {
-		return remoteHasTypedScopes(ctx, transport, o.Agent)
+		typed, _, err := remoteScopeCapabilities(ctx, transport, o.Agent)
+		return typed, err
 	}
+	var scalarReferences *bool
 	if probe {
-		typed, err := probeContract(ctx)
+		typed, scalar, err := remoteScopeCapabilities(ctx, transport, o.Agent)
+		scalarReferences = &scalar
 		if err != nil {
 			fmt.Fprintf(errOut, "%s: %v\n", source, err)
 			return 1
@@ -135,7 +135,7 @@ func runRemote(ctx context.Context, server, source string, o Options, command []
 	}
 	remote, err := remoteClient(transport, o)
 	if err == nil {
-		session := &Session{Client: remote, Authority: transport.NodeAuthority(), Out: out, Err: errOut, JSON: o.JSON, typedSelector: o.scopeSet}
+		session := &Session{Client: remote, Authority: transport.NodeAuthority(), Out: out, Err: errOut, JSON: o.JSON, typedSelector: o.scopeSet, scalarReferences: scalarReferences}
 		if command[0] == "session" {
 			session.probeScopeContract = probeContract
 		}
@@ -183,29 +183,29 @@ func remoteClient(transport client.Transport, o Options) (*client.Client, error)
 	return client.NewSelecting(transport, o.Project, o.Agent, o.projectSet)
 }
 
-func remoteHasTypedScopes(ctx context.Context, transport client.Transport, agent string) (bool, error) {
-	probe, err := client.New(transport, "local", agent)
+func remoteScopeCapabilities(ctx context.Context, transport client.Transport, agent string) (typed, scalar bool, err error) {
+	probe, err := client.NewSelecting(transport, "local", agent, true)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	result, err := probe.Call(ctx, "node.capabilities", nil, "")
 	var remote *wire.Error
 	if errors.As(err, &remote) {
 		switch remote.Data.Code {
 		case "scope_selector_removed":
-			return true, nil
+			return true, false, nil
 		case "method_not_found":
-			return false, nil
+			return false, false, nil
 		}
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var fields map[string]any
 	if err := wire.DecodeInto(result.JSON, &fields); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return fields["typedScopeSelectors"] == true, nil
+	return fields["typedScopeSelectors"] == true, fields["scalarWriteReferences"] == true, nil
 }
 
 func removedCLIProject() error {

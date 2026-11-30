@@ -179,7 +179,7 @@ func (m *Manager) admit(ctx context.Context, by model.PrincipalRef, project stri
 		return err
 	}
 	if scope := model.ScopeFromContext(ctx); scope != nil {
-		_, err := m.checkScope(ctx, by, *scope, nil)
+		_, _, err := m.checkScope(ctx, by, *scope, nil)
 		return err
 	}
 	return nil
@@ -430,7 +430,7 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 		if err != nil {
 			return Presence{}, err
 		}
-		visibleMembers, err = m.checkScope(ctx, caller.Principal, *scope, refs)
+		visibleMembers, _, err = m.checkScope(ctx, caller.Principal, *scope, refs)
 		if err != nil {
 			return Presence{}, err
 		}

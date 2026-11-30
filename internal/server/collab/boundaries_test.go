@@ -490,7 +490,7 @@ func TestTypedPresenceAdmitsPolicyAndBatchesResourceVisibility(t *testing.T) {
 	scope := model.ScopeSelector{Type: "group", ID: "immutable"}
 	agent := model.PrincipalRef{Kind: "agent", ID: "agent:presence", Sponsor: &alice}
 	var denied bool
-	var batches int
+	var batches, checks int
 	f := newFixture(t, func(c *collab.Config) {
 		c.AuthorizationInstalled = func() bool { return true }
 		c.Policy = controlledPolicy{
@@ -503,19 +503,19 @@ func TestTypedPresenceAdmitsPolicyAndBatchesResourceVisibility(t *testing.T) {
 			},
 			read: func(context.Context, model.PrincipalRef, service.Bead) (bool, error) { return true, nil },
 		}
-		c.CheckScope = func(_ context.Context, _ model.PrincipalRef, got model.ScopeSelector, refs []model.Ref) (map[string]bool, error) {
+		c.CheckScope = func(_ context.Context, _ model.PrincipalRef, got model.ScopeSelector, refs []model.Ref) (map[string]bool, func(context.Context) error, error) {
 			if got != scope {
 				t.Fatalf("wrong batch scope: %+v", got)
 			}
 			if len(refs) == 0 {
-				return nil, nil
+				return nil, nil, nil
 			}
 			batches++
 			visible := make(map[string]bool, len(refs))
 			for _, ref := range refs {
 				visible[ref.ID] = true
 			}
-			return visible, nil
+			return visible, func(context.Context) error { checks++; return nil }, nil
 		}
 	})
 	ctx := model.WithScope(t.Context(), scope)
@@ -534,7 +534,7 @@ func TestTypedPresenceAdmitsPolicyAndBatchesResourceVisibility(t *testing.T) {
 	batches = 0
 	viewer := collab.Caller{Principal: agent}
 	rows, err := f.manager.List(ctx, viewer, "")
-	if err != nil || len(rows) != 2 || rows[0].Focus == "" || rows[1].Focus == "" || batches != 1 {
+	if err != nil || len(rows) != 2 || rows[0].Focus == "" || rows[1].Focus == "" || batches != 1 || checks != 1 {
 		t.Fatalf("rows=%+v batches=%d err=%v", rows, batches, err)
 	}
 	denied = true

@@ -394,8 +394,8 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 	var hideTask atomic.Bool
 	installed := func() bool { return true }
 	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: installed})
-	sponsor := model.PrincipalRef{Kind: "user", ID: "presence-sponsor"}
-	agent := model.PrincipalRef{Kind: "agent", ID: "presence-agent", Sponsor: &sponsor}
+	sponsor := model.PrincipalRef{Kind: "user", ID: "user:presence-sponsor"}
+	agent := model.PrincipalRef{Kind: "agent", ID: "agent:presence-agent", Sponsor: &sponsor}
 	token, err := keys.Issue(agent, time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -444,6 +444,9 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 		}
 		return reply.JSON
 	}
+	if _, err := selected.Call(ctx, "bead.create", map[string]any{"type": "team", "fields": map[string]any{"title": "post-cutover graph commit"}}, strings.Repeat("c", 32)); err != nil {
+		t.Fatalf("post-cutover write: %v", err)
+	}
 	var hello struct{ DefaultScope model.ScopeSelector }
 	if err := json.Unmarshal(call("server.hello", nil, implicit), &hello); err != nil || hello.DefaultScope != scope {
 		t.Fatalf("typed default: %+v, %v", hello, err)
@@ -473,7 +476,7 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 	read("bead/task-1")
 	hideTask.Store(true)
 	read("")
-	if v, err := rt.Store.Meta(ctx); err != nil || v.Head != model.Natural64(proof.Commitment.Revision) {
-		t.Fatalf("presence changed the durable head: %+v, %v", v, err)
+	if v, err := rt.Store.Meta(ctx); err != nil || v.Head <= model.Natural64(proof.Commitment.Revision) {
+		t.Fatalf("post-cutover head not advanced: %+v, %v", v, err)
 	}
 }

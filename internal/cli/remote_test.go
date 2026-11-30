@@ -93,7 +93,7 @@ func TestMalformedConfigFailsClosedBeforeMemorySelection(t *testing.T) {
 }
 
 func TestRemoteScopeSelectorCutover(t *testing.T) {
-	var attempts, writes atomic.Int32
+	var attempts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			ID, Method string
@@ -114,18 +114,9 @@ func TestRemoteScopeSelectorCutover(t *testing.T) {
 			} else {
 				t.Errorf("missing typed request: %v", request.Params)
 			}
-		case "bead.create":
+		default:
 			attempts.Add(1)
-			if _, legacy := meta["project"]; legacy {
-				response["error"] = map[string]any{
-					"code": -32059, "message": "project selector has been removed",
-					"data": map[string]any{"code": "scope_selector_removed", "retryable": false,
-						"details": map[string]any{"input": "_meta.project", "replacement": "_meta.scope"}},
-				}
-			} else {
-				writes.Add(1)
-				t.Errorf("removed flags caused a write: %v", request.Params)
-			}
+			t.Errorf("unexpected dispatch after removed selector: %s %v", request.Method, request.Params)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(response)
@@ -140,7 +131,10 @@ func TestRemoteScopeSelectorCutover(t *testing.T) {
 	if code := run("--scope", "group/path/to/id", "presence", "list"); code != 0 || !strings.Contains(out.String(), `"id":"path/to/id"`) {
 		t.Fatalf("typed CLI scope: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
 	}
+	missingArchive := filepath.Join(t.TempDir(), "missing.tar")
 	for _, args := range [][]string{
+		{"--project", "old", "get", "plug://127.0.0.1/not-a-node"},
+		{"--project", "old", "restore", missingArchive},
 		{"--project", "old", "--scope", "group/id", "create", "--title", "never committed"},
 		{"--project", "old", "create", "--title", "never committed"},
 		{"--project", "old", "--scope", "group/id", "create"},
@@ -156,7 +150,7 @@ func TestRemoteScopeSelectorCutover(t *testing.T) {
 			t.Fatalf("legacy selector: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
 		}
 	}
-	if attempts.Load() != 1 || writes.Load() != 0 {
-		t.Fatalf("legacy attempts=%d accepted writes=%d", attempts.Load(), writes.Load())
+	if attempts.Load() != 0 {
+		t.Fatalf("legacy command dispatches=%d", attempts.Load())
 	}
 }

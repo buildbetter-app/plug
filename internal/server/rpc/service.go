@@ -295,7 +295,10 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 			meta.Project = project
 		}
 		v, err := workflow.WorkflowInvoke(ctx, c.Principal, workflowplugin.InvokeRequest{Template: p.Template, Project: project, Mode: p.Mode, Checklist: p.Checklist}, meta)
-		return v, err
+		if err != nil || meta.Scope == nil {
+			return v, err
+		}
+		return redactScopedWorkflowResult(v)
 	case "x.workflow.run.promote":
 		lifecycle, ok := svc.(WorkflowLifecycleService)
 		if !ok {
@@ -555,7 +558,20 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 		v, err := svc.ApplyWithOutcome(ctx, c.Principal, p.ChangeSet, meta)
 		return writeOutcome(v), err
 	case "bead.claimNext":
-		v, err := svc.ClaimNextWithOutcome(ctx, c.Principal, service.ClaimNextRequest{Project: c.Meta.Project, ViewID: p.ViewID, Filter: p.Filter.domain()}, meta)
+		project := c.Meta.Project
+		var err error
+		if meta.Scope != nil {
+			resolver, ok := svc.(WorkflowScopeResolver)
+			if !ok {
+				return nil, &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "typed workflow scope resolution is unavailable"}}
+			}
+			project, err = resolver.ScopeWorkflowProject(ctx, c.Principal, *meta.Scope)
+			if err != nil {
+				return nil, err
+			}
+			meta.Project = project
+		}
+		v, err := svc.ClaimNextWithOutcome(ctx, c.Principal, service.ClaimNextRequest{Project: project, ViewID: p.ViewID, Filter: p.Filter.domain()}, meta)
 		if err != nil {
 			return nil, err
 		}
@@ -594,6 +610,28 @@ func dispatchService(ctx context.Context, svc Service, c Call) (any, error) {
 	default:
 		return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 	}
+}
+
+func redactScopedWorkflowResult(v workflowplugin.InvokeResult) (json.RawMessage, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, err
+	}
+	if run, ok := result["run"].(map[string]any); ok {
+		delete(run, "project")
+	}
+	if items, ok := result["items"].([]any); ok {
+		for _, item := range items {
+			if obj, ok := item.(map[string]any); ok {
+				delete(obj, "project")
+			}
+		}
+	}
+	return json.Marshal(result)
 }
 
 func gateJSON(v port.GateResult) map[string]any {

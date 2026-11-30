@@ -29,6 +29,7 @@ type Session struct {
 	LastID             string
 	LastRevision       string
 	typedSelector      bool
+	scalarReferences   *bool
 	probeScopeContract func(context.Context) (bool, error)
 }
 

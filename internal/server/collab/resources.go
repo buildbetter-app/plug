@@ -28,9 +28,9 @@ func (m *Manager) checkCapability(ctx context.Context, by model.PrincipalRef, in
 	return nil
 }
 
-func (m *Manager) checkScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, refs []model.Ref) (map[string]bool, error) {
+func (m *Manager) checkScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, refs []model.Ref) (map[string]bool, func(context.Context) error, error) {
 	if m.config.CheckScope == nil {
-		return nil, failure("authz_unavailable", "current typed presence authorization is unavailable")
+		return nil, nil, failure("authz_unavailable", "current typed presence authorization is unavailable")
 	}
 	return m.config.CheckScope(ctx, by, scope, refs)
 }

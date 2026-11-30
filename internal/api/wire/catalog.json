@@ -19539,6 +19539,265 @@
             }
           },
           "additionalProperties": false
+        },
+        "ScopedWorkflowItem": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "runId": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "plane": {
+              "type": "string",
+              "enum": [
+                "permanent",
+                "ephemeral"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "plugin": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "claim": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "comments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "labels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "metadata": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "parent": {
+              "$ref": "#/components/schemas/Ref"
+            },
+            "links": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/WorkflowRelationView"
+              }
+            },
+            "blocked": {
+              "type": "boolean"
+            },
+            "childCounter": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "required": [
+            "id",
+            "label",
+            "title",
+            "type",
+            "status",
+            "plane",
+            "kind",
+            "revision"
+          ],
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^workflow:item/."
+                },
+                "runId": {
+                  "type": "string",
+                  "pattern": "^workflow:run/."
+                },
+                "plane": {
+                  "const": "ephemeral"
+                },
+                "kind": {
+                  "const": "workflow.item"
+                },
+                "plugin": {
+                  "const": "workflow"
+                }
+              },
+              "required": [
+                "runId",
+                "plugin"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "plane": {
+                  "const": "permanent"
+                },
+                "kind": {
+                  "const": "bead"
+                },
+                "runId": {
+                  "const": ""
+                },
+                "plugin": {
+                  "const": ""
+                }
+              }
+            }
+          ],
+          "additionalProperties": false
+        },
+        "ScopedWorkflowRun": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "permanent",
+                "ephemeral"
+              ]
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "active",
+                "completed"
+              ]
+            },
+            "owner": {
+              "type": "string"
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "id",
+            "mode",
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        "ScopedWorkflowInvokeResult": {
+          "type": "object",
+          "properties": {
+            "plane": {
+              "type": "string",
+              "enum": [
+                "permanent",
+                "ephemeral"
+              ]
+            },
+            "run": {
+              "$ref": "#/x-scope-cutover/components/schemas/ScopedWorkflowRun"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/x-scope-cutover/components/schemas/ScopedWorkflowItem"
+              }
+            }
+          },
+          "required": [
+            "plane",
+            "items"
+          ],
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "plane": {
+                  "const": "permanent"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "plane": {
+                        "const": "permanent"
+                      }
+                    }
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "plane": {
+                  "const": "ephemeral"
+                },
+                "run": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^workflow:run/."
+                    },
+                    "mode": {
+                      "const": "ephemeral"
+                    }
+                  }
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "plane": {
+                        "const": "ephemeral"
+                      }
+                    }
+                  }
+                }
+              },
+              "required": [
+                "run"
+              ]
+            }
+          ],
+          "additionalProperties": false
         }
       },
       "errors": {
@@ -19654,6 +19913,9 @@
         "scope": {
           "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
         }
+      },
+      "x.workflow.invoke": {
+        "$ref": "#/x-scope-cutover/components/schemas/ScopedWorkflowInvokeResult"
       }
     }
   }

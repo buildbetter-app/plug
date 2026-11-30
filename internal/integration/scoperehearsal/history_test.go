@@ -177,7 +177,7 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 				t.Fatal(err)
 			}
 			defer rt.Close(context.Background())
-			c, err := client.New(inprocess.New(rt.RPC), "Current", "fixture")
+			c, err := client.NewScoped(inprocess.New(rt.RPC), model.ScopeSelector{Type: "group", ID: "scope-now"}, "fixture")
 			if err != nil {
 				t.Fatal(err)
 			}

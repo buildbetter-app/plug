@@ -65,6 +65,8 @@ func applyScopeContract(d MethodDesc) MethodDesc {
 		d.Errors = append(d.Errors, scopeRequiredRef)
 	}
 	switch d.Name {
+	case "x.workflow.invoke":
+		d.Result = schemaBytes(component("ScopedWorkflowInvokeResult"))
 	case "server.hello":
 		result := copySchema(d.Result)
 		delete(properties(result), "defaultProject")

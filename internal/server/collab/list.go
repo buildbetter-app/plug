@@ -42,6 +42,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		return entries[i].session.SessionID < entries[j].session.SessionID
 	})
 	var visibleMembers map[string]bool
+	var checkSnapshot func(context.Context) error
 	if scope != nil {
 		var refs []model.Ref
 		for _, e := range entries {
@@ -50,7 +51,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 				return nil, err
 			}
 		}
-		visibleMembers, err = m.checkScope(ctx, caller.Principal, *scope, refs)
+		visibleMembers, checkSnapshot, err = m.checkScope(ctx, caller.Principal, *scope, refs)
 		if err != nil {
 			return nil, err
 		}
@@ -100,8 +101,16 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		}
 		rows[i] = row
 	}
-	if err := m.admit(ctx, caller.Principal, project); err != nil {
+	if err := m.admitPolicy(ctx, caller.Principal, project); err != nil {
 		return nil, err
+	}
+	if scope != nil {
+		if checkSnapshot == nil {
+			return nil, failure("authz_unavailable", "current presence membership fence is unavailable")
+		}
+		if err := checkSnapshot(ctx); err != nil {
+			return nil, err
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

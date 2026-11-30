@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -347,7 +348,11 @@ func (p *workflowScopeProbe) WorkflowInvoke(_ context.Context, _ model.Principal
 	if err := workflowplugin.ValidateInvokeRequest(req); err != nil {
 		return workflowplugin.InvokeResult{}, err
 	}
-	return workflowplugin.InvokeResult{Plane: "permanent", Items: []workflowplugin.ItemView{}}, nil
+	return workflowplugin.InvokeResult{
+		Plane: "ephemeral",
+		Run:   &workflowplugin.RunView{ID: "workflow:run/probe", Project: "Current", Mode: "ephemeral", State: "active"},
+		Items: []workflowplugin.ItemView{{ID: "workflow:item/probe", RunID: "workflow:run/probe", Label: "one", Title: "Scoped task", Type: "issue", Project: "Current", Status: "open", Plane: "ephemeral", Kind: "workflow.item", Plugin: "workflow", Revision: model.Natural64(1)}},
+	}, nil
 }
 
 func TestMarkedWorkflowInvokeResolvesProviderPartition(t *testing.T) {
@@ -364,7 +369,11 @@ func TestMarkedWorkflowInvokeResolvesProviderPartition(t *testing.T) {
 		t.Fatal("workflow ran before scope authorization")
 	}
 	probe.denied = false
-	result(t, call(t, s, ctx, "x.workflow.invoke", request))
+	response := call(t, s, ctx, "x.workflow.invoke", request)
+	result(t, response)
+	if strings.Contains(string(response), `"project"`) {
+		t.Fatalf("private provider partition leaked in response: %s", response)
+	}
 	if probe.invokes != 1 || probe.request.Project != "Current" || probe.write.Project != "Current" ||
 		probe.write.Scope == nil || *probe.write.Scope != (model.ScopeSelector{Type: "group", ID: "scope-now"}) {
 		t.Fatalf("request=%+v meta=%+v invokes=%d", probe.request, probe.write, probe.invokes)

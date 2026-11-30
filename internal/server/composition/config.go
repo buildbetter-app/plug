@@ -864,7 +864,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	presence := collab.Config{
 		Service: r.Service, Lease: r.Lease, Policy: config.PresencePolicy,
 		AuthorizationInstalled: func() bool {
-			return config.PresencePolicy != nil || typedPresence && (eventAuthorization.required() || config.EventAuthorization != nil)
+			return config.PresencePolicy != nil || typedPresence && config.NodeReadAccess != nil
 		},
 	}
 	if typedPresence {
