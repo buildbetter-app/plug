@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -262,4 +264,100 @@ func (s *Service) authorizeNodeReference(ctx context.Context, by model.Principal
 		return failure("authz_not_installed", "scoped principals require an authorization plugin")
 	}
 	return nil
+}
+
+// CheckScopeAccess validates an active scope node against the current serving
+// ledger and the caller point-read policy.
+func (s *Service) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) error {
+	return s.CheckPresenceScope(ctx, by, scope, model.Ref{})
+}
+
+// CheckPresenceScope proves current target access and, when a resource is
+// supplied, point access and membership in the certified relation closure.
+func (s *Service) CheckPresenceScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, resource model.Ref) error {
+	if err := scope.Validate(); err != nil {
+		return failure("invalid_params", err.Error())
+	}
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return err
+	}
+	defer current.Close()
+	epoch, err := s.identityVerifier.Epoch(ctx, current)
+	if err != nil {
+		return mapped(err)
+	}
+	if epoch == nil {
+		return failure(model.CodeUnsupported, "typed scopes require a published migration")
+	}
+	ref := model.RefByID(scope.ID, "0")
+	if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+		return err
+	}
+	rows, err := current.Get(ctx, []model.Ref{ref})
+	if err != nil {
+		return mapped(err)
+	}
+	absent := failure("not_found", "active scope was not found")
+	if len(rows) != 1 || !sameResolvedRef(rows[0].Ref, ref) || rows[0].Kind != "bead" {
+		return absent
+	}
+	node, err := scopeprojection.MigratedEndpoint(rows[0])
+	if err != nil {
+		return mapped(err)
+	}
+	snapshot, err := certifiedIdentityCatalog(ctx, current, epoch)
+	if err != nil {
+		return err
+	}
+	// A target can retain a sealed source workflow independently of the
+	// overlays governing memberships. Resolve that workflow before testing
+	// its status against the declared scope activity predicate.
+	overlay, err := scopemigration.ScopeTargetWorkflow(ctx, current, *epoch, scope.ID)
+	if err != nil {
+		return mapped(err)
+	}
+	if node.Archived || !snapshot.Effective(overlay).ActiveScope(scope.Type, node.Type, node.Status) {
+		return absent
+	}
+	if resource.ID == "" || resource.ID == scope.ID {
+		return nil
+	}
+	if err := s.authorizeNodeReference(ctx, by, current, resource); err != nil {
+		return err
+	}
+	sourceRows, err := current.Get(ctx, []model.Ref{model.RefByID(epoch.Pins.SourceOntologyID, "0")})
+	if err != nil {
+		return mapped(err)
+	}
+	if len(sourceRows) != 1 {
+		return failure("authz_unavailable", "current ontology source is unavailable")
+	}
+	source := sourceRows[0]
+	cert, err := scopecoverage.Read(ctx, current, source, snapshot)
+	if err != nil {
+		return failure("authz_unavailable", "current scope membership is unavailable")
+	}
+	for partition := range cert.ClosureDigests {
+		image, err := scopecoverage.ReadClosure(ctx, current, source, snapshot, partition)
+		if err != nil {
+			return failure("authz_unavailable", "current scope membership is unavailable")
+		}
+		effective := snapshot.Effective(partition)
+		for _, member := range image.Rows {
+			if member.Ancestor != scope.ID || member.Member != resource.ID {
+				continue
+			}
+			relation, ok := effective.ScopeRelation(member.Relation)
+			if !ok || relation.Archived || relation.EdgeKind != member.Kind {
+				continue
+			}
+			for _, typ := range relation.TargetScopeTypes {
+				if typ == scope.Type {
+					return nil
+				}
+			}
+		}
+	}
+	return failure("not_found", "presence resource was not found in the scope")
 }

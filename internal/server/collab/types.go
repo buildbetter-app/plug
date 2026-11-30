@@ -43,7 +43,9 @@ type Limits struct {
 
 type Config struct {
 	Service BeadReader
-	Lease   ActiveLease
+	// CheckScope uses the current typed target and optional resource membership.
+	CheckScope func(context.Context, model.PrincipalRef, model.ScopeSelector, model.Ref) error
+	Lease      ActiveLease
 	// Required: read current host installation state, never a caller assertion.
 	AuthorizationInstalled func() bool
 	Policy                 ReadPolicy
@@ -81,6 +83,7 @@ type Caller struct {
 type SetRequest struct {
 	SessionID string
 	Project   string
+	Scope     *model.ScopeSelector
 	// Nil preserves focus; an explicit empty string clears it.
 	Focus      *string
 	WorkingOn  []string

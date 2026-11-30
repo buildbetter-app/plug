@@ -24,6 +24,13 @@ func (m *Manager) capability(by model.PrincipalRef) error {
 	return nil
 }
 
+func (m *Manager) checkScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, ref model.Ref) error {
+	if m.config.CheckScope == nil {
+		return failure("authz_unavailable", "current typed presence authorization is unavailable")
+	}
+	return m.config.CheckScope(ctx, by, scope, ref)
+}
+
 func resourceID(resource string) (string, error) {
 	id, found := strings.CutPrefix(resource, "bead/")
 	if !found || id == "" || len(resource) > MaxResourceBytes {
@@ -52,7 +59,17 @@ func (m *Manager) read(ctx context.Context, by model.PrincipalRef, resource stri
 	if err != nil {
 		return service.GetResult{}, false, err
 	}
-	v, err := m.config.Service.Get(ctx, p, service.GetRequest{ID: model.RefByID(id, model.Natural64(0))})
+	ref := model.RefByID(id, model.Natural64(0))
+	scope := model.ScopeFromContext(ctx)
+	if scope != nil {
+		if err := m.checkScope(ctx, p, *scope, ref); err != nil {
+			if isAbsent(err) {
+				return service.GetResult{}, false, nil
+			}
+			return service.GetResult{}, false, err
+		}
+	}
+	v, err := m.config.Service.Get(ctx, p, service.GetRequest{ID: ref})
 	if ctx.Err() != nil {
 		return service.GetResult{}, false, failure("busy", "request was canceled")
 	}
@@ -62,7 +79,7 @@ func (m *Manager) read(ctx context.Context, by model.PrincipalRef, resource stri
 	if err != nil {
 		return service.GetResult{}, false, err
 	}
-	if v.Bead.ID != id || v.Bead.Project == "" {
+	if v.Bead.ID != id || scope == nil && v.Bead.Project == "" {
 		return service.GetResult{}, false, failure("internal_error", "invalid service resource result")
 	}
 	if installed {

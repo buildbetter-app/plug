@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -209,4 +210,48 @@ func stableWireConflict(t *testing.T, got envelope) []byte {
 	delete(data, "traceId")
 	failure["data"] = marshal(t, data)
 	return marshal(t, failure)
+}
+
+func TestTypedScopeAndRemovedSelectorsAcrossTransports(t *testing.T) {
+	defaultScope := model.ScopeSelector{Type: "group", ID: "configured-default"}
+	f := newTransportFixture(t, true, time.Now, &defaultScope)
+	scoped := model.ScopeSelector{Type: "group", ID: "path/to/immutable"}
+	selector := map[string]any{"scope": scoped}
+	before, err := f.store.Meta(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, transport := range transports {
+		t.Run(transport, func(t *testing.T) {
+			pass := f.call(t, transport, request(t, json.RawMessage(`1`), "presence.list", map[string]any{"_meta": selector}))
+			var result struct{ Scope model.ScopeSelector }
+			if err := json.Unmarshal(success(t, pass), &result); err != nil || result.Scope != scoped {
+				t.Fatalf("typed scope result %s (%v)", pass.Result, err)
+			}
+			for _, test := range []struct {
+				method string
+				params map[string]any
+				input  string
+			}{
+				{"presence.list", map[string]any{"project": "", "_meta": selector}, "project"},
+				{"bead.create", map[string]any{"_meta": map[string]any{"scope": scoped, "project": "old", "idempotencyKey": "invalid"}}, "_meta.project"},
+			} {
+				reply := f.call(t, transport, request(t, json.RawMessage(`2`), test.method, test.params))
+				var refusal struct {
+					Data struct {
+						Code    string
+						Details map[string]string
+					}
+				}
+				if err := json.Unmarshal(reply.Error, &refusal); err != nil || refusal.Data.Code != "scope_selector_removed" ||
+					refusal.Data.Details["input"] != test.input || refusal.Data.Details["replacement"] != "_meta.scope" {
+					t.Fatalf("%s returned %s (%v)", test.method, reply.Error, err)
+				}
+			}
+		})
+	}
+	after, err := f.store.Meta(t.Context())
+	if err != nil || after.Head != before.Head || f.validators.Load() != 0 || f.posts.Load() != 0 {
+		t.Fatalf("a refused write reached storage or callbacks: before=%+v after=%+v err=%v", before, after, err)
+	}
 }

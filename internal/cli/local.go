@@ -14,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	serverevents "github.com/buildbetter-app/plugs/internal/server/events"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -149,6 +150,19 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	meta, err := store.Meta(localCtx)
 	if err != nil {
 		return fail(err)
+	}
+	reader, err := store.Read(localCtx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		return fail(err)
+	}
+	epoch, err := scopemigration.IdentityEpoch(localCtx, store, reader)
+	closeErr := reader.Close()
+	if err = errors.Join(err, closeErr); err != nil {
+		return fail(err)
+	}
+	if epoch != nil {
+		const hint = "use --server to access this migrated ledger with its configured authorization policy"
+		return fail(&model.Error{Message: hint, Data: model.ErrorData{Code: model.CodeUnsupported, Hint: hint}})
 	}
 	server, err := rpc.New(registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: cfg.Project,

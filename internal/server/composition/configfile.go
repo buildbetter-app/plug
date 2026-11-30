@@ -52,6 +52,8 @@ func ParseConfig(data []byte) (Config, error) {
 	// The local administrator may select an existing protected source identity.
 	// The file supplies no executable binding, source body or authorization;
 	// Open validates the durable source before admitting requests.
+	var defaultScope model.ScopeSelector
+	var hasDefaultScope bool
 	for key, raw := range values {
 		switch key {
 		case "driver":
@@ -64,6 +66,12 @@ func ParseConfig(data []byte) (Config, error) {
 			config.Address, err = configString(raw, key)
 		case "project":
 			config.Project, err = configString(raw, key)
+		case "defaultScope.type":
+			hasDefaultScope = true
+			defaultScope.Type, err = configString(raw, key)
+		case "defaultScope.id":
+			hasDefaultScope = true
+			defaultScope.ID, err = configString(raw, key)
 		case "ui":
 			config.UI, err = configBool(raw, key)
 		case "rollback_window":
@@ -88,6 +96,12 @@ func ParseConfig(data []byte) (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
+	}
+	if hasDefaultScope {
+		if err := defaultScope.Validate(); err != nil {
+			return Config{}, fmt.Errorf("composition: invalid defaultScope: %w", err)
+		}
+		config.DefaultScope = &defaultScope
 	}
 	if strings.TrimSpace(config.Project) == "" {
 		return Config{}, errors.New("composition: project must not be empty")
@@ -206,7 +220,7 @@ func parseConfigMap(data []byte) (map[string]configValue, error) {
 }
 
 func validSection(key string) bool {
-	return key == "storage" || key == "server" || key == "auth" || key == "ontology"
+	return key == "storage" || key == "server" || key == "auth" || key == "ontology" || key == "defaultScope"
 }
 
 func canonicalConfigKey(key string) (string, bool) {
@@ -227,6 +241,8 @@ func canonicalConfigKey(key string) (string, bool) {
 		return "rollback_window", true
 	case "auth.mode":
 		return "auth.mode", true
+	case "defaultScope.type", "defaultScope.id":
+		return key, true
 	case "ontology.source":
 		return "ontology.source", true
 	default:

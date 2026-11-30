@@ -116,12 +116,13 @@ type Config struct {
 	NodeReadAccess  service.NodeReadAccess
 	NodeWriteAccess service.NodeWriteAccess
 	// Authority is the operator-controlled DNS endpoint used in node URIs.
-	Authority string
-	Driver    string
-	DSN       string
-	Project   string
-	Address   string
-	UI        bool
+	Authority    string
+	Driver       string
+	DSN          string
+	Project      string
+	DefaultScope *model.ScopeSelector
+	Address      string
+	UI           bool
 	// RollbackWindow refuses newly created user-content kinds without an
 	// actual canonical reverse Beads mapping. It defaults to false and is a
 	// prepared switch-day control; it is never enabled by a live action here.
@@ -855,7 +856,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 
 	// Collaboration and watches share the same lease and lifetime as the core.
 	r.Sessions, err = collab.New(r.ctx, collab.Config{
-		Service: r.Service, Lease: r.Lease, AuthorizationInstalled: func() bool { return false },
+		Service: r.Service, Lease: r.Lease, CheckScope: r.Service.CheckPresenceScope, AuthorizationInstalled: func() bool { return false },
 	})
 	if err != nil {
 		return fmt.Errorf("composition: create collaboration manager: %w", err)
@@ -983,7 +984,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		writeCapacity = min(writeCapacity, max(1, limit-1))
 	}
 	r.RPC, err = rpc.NewForLease(r.ctx, registry, rpc.Config{
-		Incarnation: meta.Incarnation, DefaultProject: config.Project,
+		Incarnation: meta.Incarnation, DefaultProject: config.Project, DefaultScope: config.DefaultScope, ScopeVisible: r.Service.CheckScopeAccess,
 		AuthMode: config.AuthMode, OntologyRevision: model.Natural64(1), CursorKey: key,
 		GraphWriteCapacity: writeCapacity,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {

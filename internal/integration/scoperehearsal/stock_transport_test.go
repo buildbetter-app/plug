@@ -386,3 +386,74 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestStockMarkedTypedPresence(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1)
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	var hideTask atomic.Bool
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, DefaultScope: &scope, Project: "Current",
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		NodeReadAccess: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if ref.ID == "task-1" && hideTask.Load() {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	host := httptest.NewServer(rt.HTTPHandler)
+	defer host.Close()
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	implicit, err := client.New(transport, "", "typed-presence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := client.NewScoped(transport, scope, "typed-presence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method string, params map[string]any, target *client.Client) []byte {
+		t.Helper()
+		reply, err := target.Call(ctx, method, params, "")
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return reply.JSON
+	}
+	var hello struct{ DefaultScope model.ScopeSelector }
+	if err := json.Unmarshal(call("server.hello", nil, implicit), &hello); err != nil || hello.DefaultScope != scope {
+		t.Fatalf("typed default: %+v, %v", hello, err)
+	}
+	var session struct{ SessionID string }
+	if err := json.Unmarshal(call("session.open", nil, implicit), &session); err != nil || session.SessionID == "" {
+		t.Fatalf("open scoped session: %+v, %v", session, err)
+	}
+	call("presence.set", map[string]any{"sessionId": session.SessionID, "focus": "bead/task-1"}, selected)
+	read := func(wantFocus string) {
+		t.Helper()
+		var result struct {
+			Scope    model.ScopeSelector
+			Presence []struct{ SessionID, Focus string }
+		}
+		raw := call("presence.list", nil, selected)
+		if err := json.Unmarshal(raw, &result); err != nil || result.Scope != scope ||
+			len(result.Presence) != 1 || result.Presence[0].SessionID != session.SessionID || result.Presence[0].Focus != wantFocus {
+			t.Fatalf("scoped presence: %s (%v)", raw, err)
+		}
+	}
+	read("bead/task-1")
+	hideTask.Store(true)
+	read("")
+	if v, err := rt.Store.Meta(ctx); err != nil || v.Head != model.Natural64(proof.Commitment.Revision) {
+		t.Fatalf("presence changed the durable head: %+v, %v", v, err)
+	}
+}

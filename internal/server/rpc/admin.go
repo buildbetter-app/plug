@@ -162,7 +162,7 @@ func requireAdminCaller(ctx context.Context, principal model.PrincipalRef) error
 }
 
 func writeMeta(c Call) model.WriteMeta {
-	return model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
+	return model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, Scope: c.Meta.Scope, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
 }
 
 func boundedPageSize(value model.Natural) (int, error) {

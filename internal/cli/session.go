@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,6 +28,7 @@ type Session struct {
 	HumanPresence map[string]any
 	LastID        string
 	LastRevision  string
+	typedSelector bool
 }
 
 func (s *Session) Run(ctx context.Context, args []string) error {
@@ -56,7 +58,7 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 			args[i] = s.LastRevision
 		}
 	}
-	cmd, err := ParseCommand(args)
+	cmd, err := parseCommand(args, s.typedSelector)
 	if err != nil {
 		return err
 	}
@@ -66,13 +68,15 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 	if cmd.AllEvents {
 		return s.allEvents(ctx, cmd)
 	}
-	if cmd.Method == "ontology.schema" {
-		if _, exists := cmd.Params["project"]; !exists {
-			cmd.Params["project"] = s.Client.Project()
-		}
-	}
 	result, err := s.Client.Call(ctx, cmd.Method, cmd.Params, cmd.Key)
 	if err != nil {
+		var refusal *wire.Error
+		if errors.As(err, &refusal) && refusal.Data.Code == "scope_selector_removed" {
+			if _, legacy := cmd.Params["project"]; legacy {
+				return removedCLIProject()
+			}
+			return err
+		}
 		if result.IdempotencyKey != "" {
 			fmt.Fprintf(s.Err, "write idempotency key: %s\n", result.IdempotencyKey)
 		}

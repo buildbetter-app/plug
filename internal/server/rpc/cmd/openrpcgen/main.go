@@ -30,6 +30,7 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
+	source := registry.Catalog()
 	if *catalogPath != "" {
 		raw, readErr := os.ReadFile(*catalogPath)
 		if readErr != nil {
@@ -55,8 +56,13 @@ func main() {
 			}
 			descriptors = append(descriptors, descriptor)
 		}
+		source = catalog
 		document, err = catalog.GenerateOpenRPC(descriptors)
 	}
+	if err != nil {
+		fail(err)
+	}
+	document, err = source.AppendScopeCutover(document)
 	if err != nil {
 		fail(err)
 	}

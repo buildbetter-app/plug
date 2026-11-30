@@ -14,12 +14,16 @@ import (
 )
 
 type Call struct {
-	Method    string
-	Params    json.RawMessage
-	Meta      wire.Meta
-	Principal model.PrincipalRef
-	paging    *pageCodec
+	Method      string
+	Params      json.RawMessage
+	Meta        wire.Meta
+	Principal   model.PrincipalRef
+	paging      *pageCodec
+	typedScopes bool
 }
+
+// UsesTypedScopes reports which serving contract admitted the request.
+func (c Call) UsesTypedScopes() bool { return c.typedScopes }
 
 type Handler func(context.Context, Call) (any, error)
 

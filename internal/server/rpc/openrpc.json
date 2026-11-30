@@ -7567,5 +7567,184 @@
       "audience": "client",
       "warningCapable": false
     }
-  ]
+  ],
+  "x-scope-cutover": {
+    "activation": "Verified durable migration marker at serving startup.",
+    "components": {
+      "errors": {
+        "ScopeSelectorRemoved": {
+          "code": -32059,
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "scope_selector_removed"
+              },
+              "details": {
+                "additionalProperties": false,
+                "properties": {
+                  "input": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "replacement": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "input",
+                  "replacement"
+                ],
+                "type": "object"
+              },
+              "hint": {
+                "type": "string"
+              },
+              "retryAfterMs": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "traceId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "retryable",
+              "details"
+            ],
+            "type": "object"
+          },
+          "message": "project selector has been removed"
+        },
+        "ScopeSelectorRequired": {
+          "code": -32060,
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "scope_selector_required"
+              },
+              "details": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "hint": {
+                "type": "string"
+              },
+              "retryAfterMs": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "traceId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "retryable"
+            ],
+            "type": "object"
+          },
+          "message": "a typed scope selector is required"
+        }
+      },
+      "schemas": {
+        "ScopeSelector": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        "ScopedMeta": {
+          "additionalProperties": false,
+          "description": "Per-call transport metadata. Identity is never accepted here.",
+          "properties": {
+            "agent": {
+              "description": "Unverified client label used only to scope anonymous leases and idempotency.",
+              "type": "string"
+            },
+            "deadlineMs": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "dryRun": {
+              "type": "boolean"
+            },
+            "idempotencyKey": {
+              "description": "At least 128 bits of caller or SDK randomness for writes.",
+              "minLength": 16,
+              "type": "string"
+            },
+            "replayed": {
+              "readOnly": true,
+              "type": "boolean"
+            },
+            "return": {
+              "enum": [
+                "full",
+                "minimal"
+              ],
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
+            },
+            "traceparent": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    },
+    "request": {
+      "cli": "--scope \u003ctype\u003e/\u003cid\u003e",
+      "removed": [
+        "_meta.project",
+        "--project",
+        "presence.list project"
+      ],
+      "selector": "_meta.scope"
+    },
+    "results": {
+      "node.capabilities": {
+        "defaultScope": {
+          "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
+        },
+        "typedScopeSelectors": {
+          "const": true
+        }
+      },
+      "presence.list": {
+        "scope": {
+          "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
+        }
+      },
+      "server.hello": {
+        "defaultScope": {
+          "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
+        }
+      }
+    }
+  }
 }

@@ -222,3 +222,88 @@ func TestNodeReferenceLoweringLeavesOpaqueFieldsAndTransactionKeysAlone(t *testi
 		t.Fatal("resolved a slug in an external endpoint")
 	}
 }
+
+func TestScopeContractIsSelectedAtLeaseBind(t *testing.T) {
+	ctx := t.Context()
+	probe := new(nodeProbe)
+	r := registry(t)
+	if err := rpc.BindService(r, probe); err != nil {
+		t.Fatal(err)
+	}
+	scope := model.ScopeSelector{Type: "group", ID: "current"}
+	visible := true
+	cfg := rpc.Config{
+		Incarnation: "scope-contract", DefaultProject: "legacy", DefaultScope: &scope,
+		ScopeVisible: func(_ context.Context, _ model.PrincipalRef, queried model.ScopeSelector) error {
+			if queried != scope {
+				t.Fatalf("request changed the advertised default: %+v", queried)
+			}
+			if !visible {
+				return &model.Error{Data: model.ErrorData{Code: "not_found"}}
+			}
+			return nil
+		},
+	}
+	calls := 0
+	if err := r.Register("presence.list", func(ctx context.Context, call rpc.Call) (any, error) {
+		calls++
+		if got := model.ScopeFromContext(ctx); got == nil || call.Meta.Scope == nil || *got != *call.Meta.Scope {
+			t.Fatalf("scope was lost before dispatch: %+v", call.Meta)
+		}
+		return map[string]any{"scope": call.Meta.Scope, "presence": []any{}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := rpc.NewForLease(ctx, r, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe.enabled = true
+	marked, err := rpc.NewForLease(ctx, r, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := result(t, call(t, legacy, ctx, "server.hello", `{}`))
+	if hello["defaultProject"] != "legacy" || hello["defaultScope"] != nil {
+		t.Fatal(hello)
+	}
+	explicit := `{"_meta":{"scope":{"type":"group","id":"elsewhere"}}}`
+	requireCode(t, call(t, legacy, ctx, "presence.list", explicit), "invalid_params")
+	for _, test := range []struct{ method, params, input string }{
+		{"presence.list", `{"project":null,"_meta":{"scope":{"type":"group","id":"current"}}}`, "project"},
+		{"presence.list", `{"_meta":{"project":"","scope":false}}`, "_meta.project"},
+		{"bead.create", `{"_meta":{"project":null}}`, "_meta.project"},
+		{"bead.update", `{"id":{"slug":"public"},"_meta":{"project":"legacy"}}`, "_meta.project"},
+		{"tx.apply", `{"changeSet":{"ops":[{"kind":"create","project":"legacy"}]}}`, "changeSet.ops[0].project"},
+	} {
+		reply := call(t, marked, ctx, test.method, test.params)
+		requireCode(t, reply, "scope_selector_removed")
+		detail := reply["error"].(map[string]any)["data"].(map[string]any)["details"].(map[string]any)
+		if detail["input"] != test.input || detail["replacement"] != "_meta.scope" {
+			t.Fatal(detail)
+		}
+	}
+	if calls != 0 || probe.lookups != 0 || probe.request != nil {
+		t.Fatal("refused requests reached lookup or a handler")
+	}
+	requireCode(t, call(t, marked, ctx, "presence.list", `{"_meta":{"scope":{"type":"group","id":"x","project":"old"}}}`), "invalid_params")
+	if got := result(t, call(t, marked, ctx, "presence.list", explicit)); got["scope"].(map[string]any)["id"] != "elsewhere" {
+		t.Fatal(got)
+	}
+	if got := result(t, call(t, marked, ctx, "presence.list", `{}`)); got["scope"].(map[string]any)["id"] != scope.ID {
+		t.Fatal(got)
+	}
+	if got := result(t, call(t, marked, ctx, "server.hello", explicit)); got["defaultScope"].(map[string]any)["id"] != scope.ID || got["defaultProject"] != nil {
+		t.Fatal(got)
+	}
+	cfg.DefaultScope = nil
+	noDefault, err := rpc.NewForLease(ctx, r, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireCode(t, call(t, noDefault, ctx, "presence.list", `{}`), "scope_selector_required")
+	visible = false
+	if got := result(t, call(t, marked, ctx, "node.capabilities", `{}`)); got["typedScopeSelectors"] != true || got["defaultScope"] != nil {
+		t.Fatal(got)
+	}
+}

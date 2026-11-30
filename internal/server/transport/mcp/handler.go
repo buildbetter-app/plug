@@ -763,6 +763,9 @@ func (h *Handler) visibleMethods(ctx context.Context, principal model.PrincipalR
 	}
 	sort.Strings(names)
 	encoded, _ := json.Marshal(names)
+	if _, scoped := parsed.Components.Schemas["ScopedMeta"]; scoped {
+		encoded = append([]byte("typed-scope-v1\x00"), encoded...)
+	}
 	hash := sha256.Sum256(encoded)
 	return out, hex.EncodeToString(hash[:]), nil
 }
@@ -929,6 +932,11 @@ func (h *Handler) toolsCall(ctx context.Context, id json.RawMessage, params map[
 			return h.syntheticError(ctx, id, "invalid_params", "tool arguments must be an object")
 		}
 	}
+	// Check removed selectors before merging metadata or deriving write keys.
+	// A conflicting legacy selector must keep its typed refusal.
+	if response := h.removedToolScope(ctx, id, name, params, arguments); response != nil {
+		return response
+	}
 	if meta, present := params["_meta"]; present {
 		metaMap, ok := meta.(map[string]any)
 		if !ok {
@@ -1016,6 +1024,69 @@ func (h *Handler) toolsCall(ctx context.Context, id json.RawMessage, params map[
 	defer finish()
 	response := h.rpc.Dispatch(callCtx, request)
 	return h.toolResponse(id, response)
+}
+
+func (h *Handler) removedToolScope(ctx context.Context, id json.RawMessage, name string, params, args map[string]any) []byte {
+	method := ""
+	methodParams := args
+	switch name {
+	case "plug_call":
+		method, _ = args["method"].(string)
+		methodParams, _ = args["params"].(map[string]any)
+	case "plug_describe":
+		method = "rpc.describe"
+	}
+	selectorMethod := method
+	if name == toolName("tx.apply") {
+		selectorMethod = "tx.apply"
+	}
+	candidates := []string{
+		wire.RemovedScopeSelector("", map[string]any{"_meta": params["_meta"]}),
+		wire.RemovedScopeSelector("", map[string]any{"_meta": args["_meta"]}),
+		wire.RemovedScopeSelector(selectorMethod, methodParams),
+	}
+	input := ""
+	for _, candidate := range candidates {
+		if candidate != "" {
+			input = candidate
+			break
+		}
+	}
+	if input == "" {
+		return nil
+	}
+	marked, err := h.rpc.ScopeSelectorsEnabled(ctx)
+	if err != nil || !marked {
+		return nil
+	}
+	by, _ := rpcPrincipal(ctx)
+	methods, _, err := h.visibleMethods(ctx, by)
+	if err != nil {
+		return nil
+	}
+	if method == "" && name != "plug_call" {
+		for canonical, info := range methods {
+			if info.AgentCore && toolName(canonical) == name {
+				method = canonical
+				break
+			}
+		}
+	}
+	info, visible := methods[method]
+	if !visible || info.Schemas["ScopedMeta"] == nil {
+		return nil
+	}
+	catalog, err := wire.NodeCatalog()
+	if err != nil {
+		return nil
+	}
+	refusal := catalog.NewError("scope_selector_removed", "use _meta.scope with type and id", map[string]any{
+		"input": input, "replacement": "_meta.scope",
+	})
+	raw, _ := json.Marshal(refusal)
+	var payload map[string]any
+	_ = json.Unmarshal(raw, &payload)
+	return h.toolError(id, payload)
 }
 
 func (h *Handler) activeKey(ctx context.Context, id json.RawMessage) string {

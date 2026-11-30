@@ -11,7 +11,8 @@ import (
 )
 
 func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Presence, error) {
-	if project == "" {
+	scope := model.ScopeFromContext(ctx)
+	if project == "" && scope == nil {
 		return nil, failure("project_required", "supply a project for presence")
 	}
 	ctx, cancel, caller, err := m.prepare(ctx, caller, project)
@@ -29,7 +30,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 	}
 	entries := make([]*entry, 0, len(m.sessions))
 	for _, e := range m.sessions {
-		if e.project == project {
+		if e.belongsTo(project, scope) {
 			entries = append(entries, e)
 		}
 	}
@@ -56,7 +57,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		// bead. Large text/attachment bodies do not accumulate in this cache.
 		v.Bead = service.Bead{ID: v.Bead.ID, Project: v.Bead.Project}
 		v.Attachments = nil
-		result := resourceRead{value: v, visible: visible && v.Bead.Project == project}
+		result := resourceRead{value: v, visible: visible && (scope != nil || v.Bead.Project == project)}
 		if err == nil {
 			cache[resource] = result
 		}
@@ -140,7 +141,8 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 // direct presence.list call. The trusted session must own the requested
 // project; a caller cannot use a live session to watch another scope.
 func (m *Manager) Snapshot(ctx context.Context, principal model.PrincipalRef, agent, sessionID, project string) ([]byte, error) {
-	if project == "" {
+	scope := model.ScopeFromContext(ctx)
+	if project == "" && scope == nil {
 		return nil, failure("project_required", "supply a project for presence")
 	}
 	caller := Caller{Principal: principal, Agent: agent}
@@ -150,12 +152,9 @@ func (m *Manager) Snapshot(ctx context.Context, principal model.PrincipalRef, ag
 	}
 	m.mu.Lock()
 	e, ownedErr := m.ownedLocked(caller, sessionID)
-	ownedProject := ""
-	if ownedErr == nil {
-		ownedProject = e.project
-	}
+	owned := ownedErr == nil && e.belongsTo(project, scope)
 	m.mu.Unlock()
-	if ownedErr != nil || ownedProject != project {
+	if !owned {
 		return nil, failure("not_found", "live session was not found")
 	}
 	// A snapshot belongs to both the request and the session. Keep request

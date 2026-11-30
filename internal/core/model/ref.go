@@ -3,6 +3,9 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type Ref struct {
@@ -107,6 +110,30 @@ func (r *Ref) UnmarshalJSON(data []byte) error {
 	}
 	*r = decoded
 	return nil
+}
+
+// ScopeSelector identifies a declared scope type and its immutable node ID.
+type ScopeSelector struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+func (s ScopeSelector) Validate() error {
+	if !ValidOntologyKey(s.Type) || !validScopePart(s.Type) {
+		return fmt.Errorf("invalid scope type")
+	}
+	if !validScopePart(s.ID) {
+		return fmt.Errorf("invalid scope id")
+	}
+	return nil
+}
+
+func ValidOntologyKey(key string) bool {
+	return key != "" && !strings.ContainsAny(key, ". /\\\t\r\n*")
+}
+
+func validScopePart(value string) bool {
+	return value != "" && utf8.ValidString(value) && strings.TrimSpace(value) == value && !strings.ContainsFunc(value, unicode.IsControl)
 }
 
 type ResourceRef struct {

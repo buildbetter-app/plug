@@ -13,6 +13,7 @@ go_library(
         "//internal/core/port",
         "//internal/core/scopecoverage",
         "//internal/core/scopemigration",
+        "//internal/core/scopeprojection",
 		"//internal/core/reverseconverter",
         "//internal/storage/driver",
 		"//plugins/workflow",

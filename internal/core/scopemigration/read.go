@@ -542,3 +542,25 @@ func VerifyIdentity(ctx context.Context, r driver.Reader, expected string) error
 	}
 	return nil
 }
+
+// ScopeTargetWorkflow returns the sealed legacy overlay carried by a migrated
+// target. A scope created after cutover uses its immutable ID as its binding.
+func ScopeTargetWorkflow(ctx context.Context, reader driver.Reader, epoch Commitment, id string) (string, error) {
+	mapping, err := getRecord(ctx, reader, MappingID, "migration")
+	if err != nil {
+		return "", err
+	}
+	if mapping.Revision != model.Natural64(epoch.Revision) || bytesHash(mapping.Body) != epoch.MappingDigest {
+		return "", fmt.Errorf("scope mapping differs from the verified migration")
+	}
+	var image MappingImage
+	if err := json.Unmarshal(mapping.Body, &image); err != nil {
+		return "", err
+	}
+	for _, binding := range image.Bindings {
+		if binding.Target.ID == id {
+			return binding.SourceName, nil
+		}
+	}
+	return id, nil
+}

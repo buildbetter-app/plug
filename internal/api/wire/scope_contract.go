@@ -1,0 +1,150 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"slices"
+)
+
+const (
+	scopeRemovedRef  = "#/components/errors/ScopeSelectorRemoved"
+	scopeRequiredRef = "#/components/errors/ScopeSelectorRequired"
+)
+
+// ScopeCutoverJSON publishes the staged contract alongside the legacy
+// bootstrap artifact. Serving discovery publishes the selected descriptors.
+func (c *Catalog) ScopeCutoverJSON() json.RawMessage {
+	if staged, present := c.root["x-scope-cutover"]; present {
+		return schemaBytes(staged)
+	}
+	return nil
+}
+
+func (c *Catalog) installScopeContract(components schemaObject) {
+	cutover := c.root["x-scope-cutover"].(schemaObject)["components"].(schemaObject)
+	schemas := components["schemas"].(schemaObject)
+	for name, schema := range cutover["schemas"].(schemaObject) {
+		schemas[name] = schema
+	}
+	meta := copySchema(schemas["ScopedMeta"])
+	properties(meta)["scope"] = component("ScopeSelector")
+	schemas["ScopedMeta"] = meta
+	codes := schemas["ErrorCode"].(schemaObject)
+	errors := components["errors"].(schemaObject)
+	staged := cutover["errors"].(schemaObject)
+	for _, name := range []string{"ScopeSelectorRemoved", "ScopeSelectorRequired"} {
+		entry := staged[name].(schemaObject)
+		code := properties(entry["data"])["code"].(schemaObject)["const"].(string)
+		number, _ := entry["code"].(json.Number).Int64()
+		errors[name] = entry
+		c.errors[code] = ErrorDesc{Code: code, JSONRPC: int(number), Audience: "client"}
+		c.messages[code] = entry["message"].(string)
+		c.errorRefs[code] = "#/components/errors/" + name + "/data"
+		c.errorOrder = append(c.errorOrder, code)
+		codes["enum"] = append(codes["enum"].([]any), code)
+	}
+}
+
+func applyScopeContract(d MethodDesc) MethodDesc {
+	if d.Effect == "event" {
+		return d
+	}
+	d.Params = slices.DeleteFunc(d.Params, func(p Param) bool { return p.Name == "project" })
+	i := slices.IndexFunc(d.Params, func(p Param) bool { return p.Name == "_meta" })
+	if i >= 0 {
+		d.Params[i].Schema = schemaBytes(component("ScopedMeta"))
+	} else if d.Name == "server.hello" {
+		d.Params = append(d.Params, Param{Name: "_meta", Schema: schemaBytes(component("ScopedMeta"))})
+	}
+	d.Errors = append(d.Errors, scopeRemovedRef)
+	if RequiresScope(d.Name) {
+		d.Errors = slices.DeleteFunc(d.Errors, func(ref string) bool { return ref == "#/components/errors/ProjectRequired" })
+		d.Errors = append(d.Errors, scopeRequiredRef)
+	}
+	switch d.Name {
+	case "server.hello":
+		result := copySchema(d.Result)
+		delete(properties(result), "defaultProject")
+		properties(result)["defaultScope"] = component("ScopeSelector")
+		d.Result = schemaBytes(result)
+	case "presence.list":
+		result := copySchema(d.Result)
+		properties(result)["scope"] = component("ScopeSelector")
+		result["required"] = append(result["required"].([]any), "scope")
+		d.Result = schemaBytes(result)
+		d.Errors = append(d.Errors, "#/components/errors/NotFound", "#/components/errors/AuthzUnavailable")
+	}
+	return d
+}
+
+// RequiresExplicitScope identifies methods whose legacy contract required a
+// caller-supplied method-level selector.
+func RequiresExplicitScope(method string) bool {
+	return method == "ontology.schema" || method == "x.workflow.invoke"
+}
+
+func RequiresScope(method string) bool {
+	return RequiresExplicitScope(method) || method == "presence.list"
+}
+
+// RemovedScopeSelector inspects request selector positions, leaving application
+// fields, extension payloads and edge properties alone.
+func RemovedScopeSelector(method string, params map[string]any) string {
+	if meta, ok := params["_meta"].(map[string]any); ok {
+		if _, present := meta["project"]; present {
+			return "_meta.project"
+		}
+	}
+	if _, present := params["project"]; present {
+		return "project"
+	}
+	if method == "tx.apply" {
+		changeSet, _ := params["changeSet"].(map[string]any)
+		ops, _ := changeSet["ops"].([]any)
+		for i, raw := range ops {
+			op, _ := raw.(map[string]any)
+			if kind, _ := op["kind"].(string); kind == "create" {
+				if _, present := op["project"]; present {
+					return fmt.Sprintf("changeSet.ops[%d].project", i)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// LegacyNodeMetadata lets a client send legacy metadata with node-address
+// arguments while discovering whether the selected peer has cut over.
+func LegacyNodeMetadata(d MethodDesc) MethodDesc {
+	for i := range d.Params {
+		if d.Params[i].Name == "_meta" {
+			d.Params[i].Schema = schemaBytes(component("Meta"))
+			break
+		}
+	}
+	return d
+}
+
+// AppendScopeCutover stages the next contract in a checked-in bootstrap
+// document. Runtime OpenRPC remains a projection of the serving catalog.
+func (c *Catalog) AppendScopeCutover(document []byte) ([]byte, error) {
+	cutover := c.ScopeCutoverJSON()
+	if cutover == nil {
+		return document, nil
+	}
+	staged, err := json.MarshalIndent(map[string]json.RawMessage{
+		"x-scope-cutover": cutover,
+	}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	document = bytes.TrimSpace(document)
+	if len(document) < 2 || document[0] != '{' || document[len(document)-1] != '}' {
+		return nil, fmt.Errorf("expected an OpenRPC document object")
+	}
+	out := append([]byte(nil), bytes.TrimSpace(document[:len(document)-1])...)
+	out = append(out, ',', '\n')
+	out = append(out, staged[2:]...)
+	return append(out, '\n'), nil
+}

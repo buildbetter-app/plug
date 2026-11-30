@@ -19,6 +19,7 @@ type entry struct {
 	caller      Caller
 	owner       string
 	project     string
+	scope       *model.ScopeSelector
 	group       string
 	displayName string
 	focus       string
@@ -27,6 +28,13 @@ type entry struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	sequence    uint64
+}
+
+func (e *entry) belongsTo(project string, scope *model.ScopeSelector) bool {
+	if scope == nil {
+		return e.scope == nil && e.project == project
+	}
+	return e.scope != nil && *scope == *e.scope
 }
 
 type Manager struct {
@@ -143,7 +151,9 @@ func (m *Manager) prepare(ctx context.Context, caller Caller, project string) (c
 		return nil, nil, Caller{}, err
 	}
 	caller.Principal = by
-	if len(caller.Agent) > MaxResourceBytes || len(project) > MaxResourceBytes {
+	scope := model.ScopeFromContext(ctx)
+	if len(caller.Agent) > MaxResourceBytes || len(project) > MaxResourceBytes ||
+		scope != nil && len(scope.Type)+len(scope.ID)+1 > MaxResourceBytes {
 		return nil, nil, Caller{}, failure("invalid_params", "presence scope exceeds its bound")
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -165,6 +175,9 @@ func (m *Manager) prepare(ctx context.Context, caller Caller, project string) (c
 func (m *Manager) admit(ctx context.Context, by model.PrincipalRef, project string) error {
 	if err := m.capability(by); err != nil {
 		return err
+	}
+	if scope := model.ScopeFromContext(ctx); scope != nil {
+		return m.checkScope(ctx, by, *scope, model.Ref{})
 	}
 	if m.config.AuthorizationInstalled() {
 		if m.config.Policy == nil {
@@ -234,7 +247,7 @@ func (m *Manager) open(ctx context.Context, caller Caller, project string, onBeh
 	s := Session{SessionID: id, Principal: displayPrincipal(caller.Principal), OpenedAt: now, OnBehalfOf: name}
 	sessionCtx, sessionCancel := context.WithCancel(m.ctx)
 	m.sequence++
-	m.sessions[id] = &entry{session: s, caller: caller, owner: ownership(caller), project: project, group: group, displayName: displayName, expires: now.Add(m.config.IdleTTL), ctx: sessionCtx, cancel: sessionCancel, sequence: m.sequence}
+	m.sessions[id] = &entry{session: s, caller: caller, owner: ownership(caller), project: project, scope: model.ScopeFromContext(ctx), group: group, displayName: displayName, expires: now.Add(m.config.IdleTTL), ctx: sessionCtx, cancel: sessionCancel, sequence: m.sequence}
 	return s, nil
 }
 
@@ -270,7 +283,7 @@ func (m *Manager) CloseSession(ctx context.Context, caller Caller, id string) er
 	if err != nil {
 		return err
 	}
-	if err := m.admit(ctx, caller.Principal, e.project); err != nil {
+	if err := m.admit(sessionScopeContext(ctx, e.scope), caller.Principal, e.project); err != nil {
 		if isAbsent(err) {
 			return failure("not_found", "live session was not found")
 		}
@@ -313,7 +326,7 @@ func (m *Manager) SessionContext(ctx context.Context, caller Caller, id string) 
 	if err != nil {
 		return nil, err
 	}
-	if err := m.admit(ctx, caller.Principal, e.project); err != nil {
+	if err := m.admit(sessionScopeContext(ctx, e.scope), caller.Principal, e.project); err != nil {
 		if isAbsent(err) {
 			return nil, failure("not_found", "live session was not found")
 		}
@@ -357,7 +370,7 @@ func (m *Manager) Set(ctx context.Context, caller Caller, req SetRequest) (Prese
 func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before entry) (Presence, error) {
 	// Owning an ID does not permit moving a session out of a project whose
 	// current access has been revoked. Unreadable sessions share not_found.
-	if err := m.admit(ctx, caller.Principal, before.project); err != nil {
+	if err := m.admit(sessionScopeContext(ctx, before.scope), caller.Principal, before.project); err != nil {
 		if isAbsent(err) {
 			return Presence{}, failure("not_found", "live session was not found")
 		}
@@ -374,6 +387,11 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 			return Presence{}, err
 		}
 	}
+	scope := req.Scope
+	if scope == nil {
+		scope = before.scope
+	}
+	ctx = sessionScopeContext(ctx, scope)
 	project := before.project
 	if req.Project != "" {
 		project = req.Project
@@ -387,10 +405,12 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 		if err != nil {
 			return Presence{}, err
 		}
-		if !visible || (project != "" && v.Bead.Project != project) {
+		if !visible || (scope == nil && project != "" && v.Bead.Project != project) {
 			return Presence{}, failure("not_found", "focus resource was not found")
 		}
-		project = v.Bead.Project
+		if scope == nil {
+			project = v.Bead.Project
+		}
 	}
 	working := before.working
 	if req.WorkingOn != nil {
@@ -404,10 +424,12 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 		if err != nil {
 			return Presence{}, err
 		}
-		if !visible || (project != "" && v.Bead.Project != project) || !holdsClaim(caller, v, m.config.Clock()) {
+		if !visible || (scope == nil && project != "" && v.Bead.Project != project) || !holdsClaim(caller, v, m.config.Clock()) {
 			return Presence{}, failure("forbidden", "workingOn requires a current caller-owned claim in the presence project")
 		}
-		project = v.Bead.Project
+		if scope == nil {
+			project = v.Bead.Project
+		}
 	}
 	if err := m.admit(ctx, caller.Principal, project); err != nil {
 		if isAbsent(err) {
@@ -433,7 +455,7 @@ func (m *Manager) set(ctx context.Context, caller Caller, req SetRequest, before
 		return Presence{}, failure("busy", "session changed during presence validation")
 	}
 	updated := before
-	updated.project, updated.focus, updated.working, updated.group = project, focus, working, group
+	updated.project, updated.scope, updated.focus, updated.working, updated.group = project, scope, focus, working, group
 	updated.session.OnBehalfOf = name
 	updated.expires = m.config.Clock().Add(m.config.IdleTTL)
 	m.sequence++
@@ -450,4 +472,13 @@ func (m *Manager) Close() error {
 	m.mu.Unlock()
 	<-m.done
 	return nil
+}
+
+// Session checks always use the scope stored with that entry, even when a
+// caller supplies a different scope for a presence update.
+func sessionScopeContext(ctx context.Context, scope *model.ScopeSelector) context.Context {
+	if scope == nil {
+		return model.WithoutScope(ctx)
+	}
+	return model.WithScope(ctx, *scope)
 }

@@ -80,12 +80,15 @@ Writes accept --idempotency-key KEY to retry a write whose response was lost.
 var ErrHelp = errors.New("help requested")
 
 type Options struct {
-	Memory    bool
-	Server    string
-	Project   string
-	Agent     string
-	JSON      bool
-	serverSet bool
+	Memory     bool
+	Server     string
+	Project    string
+	Scope      string
+	projectSet bool
+	scopeSet   bool
+	Agent      string
+	JSON       bool
+	serverSet  bool
 }
 
 type Command struct {
@@ -98,12 +101,17 @@ type Command struct {
 
 // Parse separates the connection/session configuration from one named command.
 func Parse(args []string) (Options, []string, error) {
+	return parseOptions(args, false)
+}
+
+func parseOptions(args []string, deferProjectCheck bool) (Options, []string, error) {
 	var o Options
 	fs := flag.NewFlagSet("plug", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&o.Memory, "memory", false, "disposable memory storage")
 	fs.StringVar(&o.Server, "server", "", "server origin or /rpc/v1 URL")
 	fs.StringVar(&o.Project, "project", "local", "project")
+	fs.StringVar(&o.Scope, "scope", "", "typed scope selector")
 	fs.StringVar(&o.Agent, "agent", "plug-cli", "unverified anonymous agent label")
 	fs.BoolVar(&o.JSON, "json", false, "JSON output")
 	if err := fs.Parse(args); err != nil {
@@ -116,14 +124,19 @@ func Parse(args []string) (Options, []string, error) {
 		return o, nil, ErrHelp
 	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "server" {
+		switch f.Name {
+		case "server":
 			o.serverSet = true
+		case "project":
+			o.projectSet = true
+		case "scope":
+			o.scopeSet = true
 		}
 	})
 	if o.serverSet && strings.TrimSpace(o.Server) == "" {
 		return o, nil, fmt.Errorf("--server must not be empty")
 	}
-	if strings.TrimSpace(o.Project) == "" {
+	if !deferProjectCheck && !o.scopeSet && strings.TrimSpace(o.Project) == "" {
 		return o, nil, fmt.Errorf("--project must not be empty")
 	}
 	return o, fs.Args(), nil
@@ -132,10 +145,20 @@ func Parse(args []string) (Options, []string, error) {
 // ParseCommand builds canonical named parameters; validation at the registry
 // remains authoritative. Both transports expose the same named command slice.
 func ParseCommand(args []string) (Command, error) {
+	return parseCommand(args, false)
+}
+
+func parseCommand(args []string, allowScopeDefault bool) (Command, error) {
 	if len(args) == 0 {
 		return Command{}, fmt.Errorf("command is required")
 	}
 	name := args[0]
+	if name == "presence" {
+		if len(args) == 2 && args[1] == "list" {
+			return Command{Method: "presence.list"}, nil
+		}
+		return Command{}, fmt.Errorf("use presence list")
+	}
 	if name == "events" {
 		return parseEventsCommand(args[1:])
 	}
@@ -146,7 +169,7 @@ func ParseCommand(args []string) (Command, error) {
 		return parseGateCommand(args[1:])
 	}
 	if name == "ontology" {
-		return parseOntologyCommand(args[1:])
+		return parseOntologyCommand(args[1:], allowScopeDefault)
 	}
 	commandArgs := args[1:]
 	if name == "history" && len(commandArgs) > 0 && (commandArgs[0] == "get" || commandArgs[0] == "diff") {
@@ -157,7 +180,7 @@ func ParseCommand(args []string) (Command, error) {
 	} else if name == "history-diff" {
 		name = "history.diff"
 	}
-	allowed := map[string]bool{"ready": true, "get": true, "create": true, "claim": true, "update": true, "comment": true, "close": true, "reopen": true, "defer": true, "cancel": true, "fail": true, "link": true, "unlink": true, "batch": true, "history": true, "history.get": true, "history.diff": true, "health": true, "dump": true, "restore": true}
+	allowed := map[string]bool{"ready": true, "get": true, "create": true, "claim": true, "update": true, "comment": true, "close": true, "reopen": true, "defer": true, "cancel": true, "fail": true, "link": true, "unlink": true, "batch": true, "history": true, "history.get": true, "history.diff": true, "hello": true, "health": true, "dump": true, "restore": true}
 	if !allowed[name] {
 		return Command{}, fmt.Errorf("unsupported command %q", name)
 	}
@@ -223,7 +246,7 @@ func ParseCommand(args []string) (Command, error) {
 		add(&to, "to")
 		fs.StringVar(&from, "from-revision", "", "from revision")
 		fs.StringVar(&to, "to-revision", "", "to revision")
-	case "health":
+	case "health", "hello":
 	}
 	write := name == "create" || name == "update" || name == "claim" || name == "comment" || name == "close" || name == "reopen" || name == "defer" || name == "cancel" || name == "fail" || name == "link" || name == "unlink" || name == "batch"
 	if write {
@@ -424,6 +447,9 @@ func ParseCommand(args []string) (Command, error) {
 		}
 		p["fromRevision"], p["toRevision"] = fromValue, toValue
 	}
+	if name == "hello" {
+		c.Method = "server.hello"
+	}
 	if name == "health" {
 		c.Method = "admin.health"
 	}
@@ -465,7 +491,7 @@ func ParseCommand(args []string) (Command, error) {
 	return c, nil
 }
 
-func parseOntologyCommand(args []string) (Command, error) {
+func parseOntologyCommand(args []string, allowScopeDefault bool) (Command, error) {
 	if len(args) == 0 {
 		return Command{}, fmt.Errorf("ontology subcommand is required")
 	}
@@ -512,10 +538,10 @@ func parseOntologyCommand(args []string) (Command, error) {
 			cmd.Params["type"] = typ
 		}
 	case "schema":
-		if project == "" || typ == "" {
+		if typ == "" || project == "" && !allowScopeDefault {
 			return cmd, fmt.Errorf("ontology schema requires --project and --type")
 		}
-		cmd.Params["project"], cmd.Params["type"] = project, typ
+		cmd.Params["type"] = typ
 		if status != "" {
 			cmd.Params["status"] = status
 		}

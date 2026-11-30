@@ -14,6 +14,11 @@ const CodeUnsupported ErrorCode = "unsupported"
 // CodeSlugRetired carries an authorized immutable replacement for a retired slug.
 const CodeSlugRetired ErrorCode = "slug_retired"
 
+const (
+	CodeScopeSelectorRemoved  ErrorCode = "scope_selector_removed"
+	CodeScopeSelectorRequired ErrorCode = "scope_selector_required"
+)
+
 func validErrorCode(code ErrorCode) bool {
 	switch code {
 	case "parse_error", "invalid_request", "method_not_found", "invalid_params", "internal_error",
@@ -29,7 +34,7 @@ func validErrorCode(code ErrorCode) bool {
 		"post_subscriber_failed", "history_gone", "visibility_lost", "too_many_sessions", "filter_too_broad",
 		"scope_too_large", "destination_paused", "ref_moved", "unknown_field", "restore_requires_empty",
 		"restore_checksum_failed", "restore_violation", "human_presence_required", "authz_verify_failed",
-		"invalid_cursor", "compaction_unavailable", "stale_snapshot", "plugin_durable_state_unavailable", CodeUnsupported, CodeSlugRetired:
+		"invalid_cursor", "compaction_unavailable", "stale_snapshot", "plugin_durable_state_unavailable", CodeUnsupported, CodeSlugRetired, CodeScopeSelectorRemoved, CodeScopeSelectorRequired:
 		return true
 	default:
 		return false
