@@ -263,28 +263,45 @@ func CurrentSourcePlaneSnapshot(ctx context.Context, store interface {
 	Meta(context.Context) (Meta, error)
 	SourcePlaneSnapshotStore
 }, keys []string) (SourcePlaneSnapshot, error) {
-	meta, err := store.Meta(ctx)
+	return readCurrentSourcePlane(ctx, store.Meta, store.ReadSourcePlaneSnapshot, keys)
+}
+
+// CurrentSourcePlaneSnapshotMetadata pins the same view without loading
+// payloads. Only a caller that requested metadata uses this entry point.
+func CurrentSourcePlaneSnapshotMetadata(ctx context.Context, store interface {
+	Meta(context.Context) (Meta, error)
+	SourcePlaneMetadataSnapshotStore
+}, keys []string) (SourcePlaneSnapshot, error) {
+	return readCurrentSourcePlane(ctx, store.Meta, store.ReadSourcePlaneSnapshotMetadata, keys)
+}
+
+func readCurrentSourcePlane(ctx context.Context, metaAt func(context.Context) (Meta, error), read func(context.Context, View, []string) (SourcePlaneSnapshot, error), keys []string) (SourcePlaneSnapshot, error) {
+	meta, err := metaAt(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if meta.StoreID == "" || meta.Incarnation == "" {
 		return nil, ErrUnsupported
 	}
-	var r SourcePlaneSnapshot
-	if metadata, ok := store.(SourcePlaneMetadataSnapshotStore); ok {
-		r, err = metadata.ReadSourcePlaneSnapshotMetadata(ctx, View{Incarnation: meta.Incarnation}, keys)
-	} else {
-		r, err = store.ReadSourcePlaneSnapshot(ctx, View{Incarnation: meta.Incarnation}, keys)
-	}
+	r, err := read(ctx, View{Incarnation: meta.Incarnation}, keys)
 	if err != nil {
 		return nil, err
 	}
-	return currentSourcePlaneSnapshot{SourcePlaneSnapshot: r, id: meta.StoreID}, nil
+	bound := currentSourcePlaneSnapshot{SourcePlaneSnapshot: r, id: meta.StoreID}
+	if generation, ok := r.(SourcePlaneCheckpointGeneration); ok {
+		return currentSourcePlaneGenerationSnapshot{currentSourcePlaneSnapshot: bound, SourcePlaneCheckpointGeneration: generation}, nil
+	}
+	return bound, nil
 }
 
 type currentSourcePlaneSnapshot struct {
 	SourcePlaneSnapshot
 	id StoreID
+}
+
+type currentSourcePlaneGenerationSnapshot struct {
+	currentSourcePlaneSnapshot
+	SourcePlaneCheckpointGeneration
 }
 
 func (r currentSourcePlaneSnapshot) Snapshot() View {

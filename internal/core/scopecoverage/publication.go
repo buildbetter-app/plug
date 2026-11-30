@@ -519,11 +519,11 @@ func providerGenerationsMatch(evidence driver.EdgePropertyCertificate, cert Cert
 	return true
 }
 
-// ClosureCovers checks the installation revision without assuming that
-// subsequent writes preserved topology. Protected rebuild planning uses this
-// conservative check when it has no live interval certificate.
-func ClosureCovers(view driver.View, revision model.Revision) bool {
-	return view.At != nil && *view.At == revision
+// ClosureCovers authenticates the live certificate and checks its maintained
+// interval. Callers verifying the stored image itself use ReadClosure.
+func ClosureCovers(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot) (bool, error) {
+	cert, err := Read(ctx, r, source, compiled)
+	return err == nil && cert.coversClosure(r.Snapshot()), err
 }
 
 // coversClosure uses the interval the driver maintained under the graph

@@ -88,7 +88,7 @@ func (s *Store) ReadSourcePlaneSnapshot(ctx context.Context, view driver.View, k
 
 func (s *Store) ReadSourcePlaneSnapshotMetadata(ctx context.Context, view driver.View, keys []string) (driver.SourcePlaneSnapshot, error) {
 	if view.Incarnation == "" && view.At == nil && view.Branch.IsZero() {
-		return driver.CurrentSourcePlaneSnapshot(ctx, s, keys)
+		return driver.CurrentSourcePlaneSnapshotMetadata(ctx, s, keys)
 	}
 	return s.readCheckpointSnapshot(ctx, view, keys, false, true)
 }

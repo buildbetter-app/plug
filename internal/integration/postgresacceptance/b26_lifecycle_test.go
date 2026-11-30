@@ -1450,6 +1450,29 @@ func TestPreCutoverWorkflowInvokeFencesOnlyTheMigrationMarker(t *testing.T) {
 						if len(value.Items) != 1 || len(value.Runs) != 1 || value.Items[result.Items[0].ID] == nil {
 							t.Fatal("retry allocated a second identity")
 						}
+						if adapter == "checkpoint_only" {
+							const key = driver.SourcePlaneWorkflowNamespaceV1
+							store := fixture.store.(driver.SourcePlaneMetadataSnapshotStore)
+							r, err := store.ReadSourcePlaneSnapshotMetadata(ctx, driver.View{}, []string{key})
+							if err != nil {
+								t.Fatal(err)
+							}
+							generations, ok := r.(driver.SourcePlaneCheckpointGeneration)
+							if !ok {
+								_ = r.Close()
+								t.Fatal("current metadata snapshot lost its generation reader")
+							}
+							view := r.Snapshot()
+							observed, payloadErr := r.SourcePlaneCheckpoint(key)
+							generation, generationErr := generations.SourcePlaneCheckpointGeneration(key)
+							closeErr := r.Close()
+							if payloadErr != nil || generationErr != nil || closeErr != nil || len(observed.Payload) != 0 ||
+								generation != cp.Generation || observed.Generation != cp.Generation ||
+								view.StoreID != metadata.StoreID || view.Incarnation != metadata.Incarnation || view.At == nil || *view.At != head {
+								t.Fatalf("current metadata snapshot: view=%+v generation=%d checkpoint generation=%d bytes=%d errors=%v, %v, %v",
+									view, generation, observed.Generation, len(observed.Payload), payloadErr, generationErr, closeErr)
+							}
+						}
 						wantGeneration = before.Generation + 1
 					case "namespace", "marker":
 						var e *model.Error

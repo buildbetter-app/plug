@@ -16,6 +16,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologymigration"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	serverevents "github.com/buildbetter-app/plugs/internal/server/events"
@@ -1273,11 +1275,20 @@ func TestCheckpointInventoryRequiresOwnedMetadataCodec(t *testing.T) {
 func TestSameDocumentRefreshesClosureOnlyAfterHeadAdvances(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
+	member := bead(t, "member", "west", nil)
+	target := bead(t, "team", "west", nil)
+	member.Op, target.Op = model.OpCreate, model.OpCreate
+	f.seed(t, member, target)
 	build := NewCoverageBuilder(f.store, func(context.Context) (*workflowplugin.ScopeSourceAdmission, error) { return nil, nil })
 	f.svc.cfg.Coverage = build
 	f.svc.cfg.ProtectedApplier = pipeline.New(f.store, f.lease, pipeline.WithProtectedCoverage(build))
 	doc := f.base
 	doc.ScopeTypes = map[string]ontology.ScopeType{"team": {NodeType: "issue", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
+	doc.EdgeKinds = map[string]ontology.EdgeKind{"attachment": {}}
+	doc.ScopeRelations = map[string]ontology.ScopeRelation{"assigned": {
+		EdgeKind: "attachment", Directed: true, SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"team"},
+		Membership: ontology.ScopeMembership{AllowNestedScopes: true, Overlay: ontology.ScopeOverlay{Mode: ontology.ScopeOverlaySelected}},
+	}}
 	body, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -1294,7 +1305,7 @@ func TestSameDocumentRefreshesClosureOnlyAfterHeadAdvances(t *testing.T) {
 		}
 		return result.Commit.Revision
 	}
-	read := func() (model.Revision, error) {
+	read := func() (scopeclosure.Image, error) {
 		t.Helper()
 		meta, err := f.store.Meta(ctx)
 		if err != nil {
@@ -1319,28 +1330,97 @@ func TestSameDocumentRefreshesClosureOnlyAfterHeadAdvances(t *testing.T) {
 		if len(issues) != 0 {
 			t.Fatal(issues)
 		}
-		image, err := scopecoverage.ReadClosure(ctx, r, rows[0], compiled, "")
-		return image.Binding.Revision, err
+		return scopecoverage.ReadClosure(ctx, r, rows[0], compiled, "")
 	}
 	first := apply("1")
-	if rev, err := read(); err != nil || rev != first {
-		t.Fatalf("initial closure at %s: %s %v", first, rev, err)
+	if image, err := read(); err != nil || image.Binding.Revision != first || len(image.Rows) != 0 {
+		t.Fatalf("initial empty closure at %s: %+v %v", first, image, err)
 	}
 	if got := apply("2"); got != first {
 		t.Fatalf("already covered closure advanced %s -> %s", first, got)
 	}
-	write := f.seed(t, conformance.FixtureChange{Ref: model.Ref{ID: "audit-marker"}, Kind: "instance_config", Op: model.OpCreate, Body: []byte(`{"note":"unrelated graph revision"}`)})
-	if _, err := read(); err == nil {
-		t.Fatalf("stale closure admitted at %s", write.Revision)
+	neutral := f.seed(t, conformance.FixtureChange{Ref: model.Ref{ID: "audit-marker"}, Kind: "instance_config", Op: model.OpCreate, Body: []byte(`{"note":"scope-neutral revision"}`)})
+	if image, err := read(); err != nil || image.Binding.Revision != first || len(image.Rows) != 0 {
+		t.Fatalf("scope-neutral write at %s invalidated the closure: %+v %v", neutral.Revision, image, err)
 	}
-	refresh := apply("3")
-	if cmp, err := refresh.Compare(write.Revision); err != nil || cmp <= 0 {
-		t.Fatalf("missing closure refresh: %s -> %s", write.Revision, refresh)
+	if got := apply("3"); got != neutral.Revision {
+		t.Fatalf("maintained closure caused an unnecessary publication: %s -> %s", neutral.Revision, got)
 	}
-	if got, err := read(); err != nil || got != refresh {
-		t.Fatalf("refreshed closure at %s: %s %v", refresh, got, err)
+
+	// Add a membership with its ordinary property projection while leaving
+	// the closure image at the earlier certified publication.
+	addMembership := func() model.Revision {
+		t.Helper()
+		head, err := neutral.Revision.Uint64()
+		if err != nil {
+			t.Fatal(err)
+		}
+		edge := recordimage.Edge{Kind: "attachment", Relation: "assigned", Revision: head + 1,
+			Source: recordimage.NodeRef{Type: "issue", ID: member.Ref.ID},
+			Target: recordimage.NodeRef{Type: "issue", ID: target.Ref.ID}}
+		raw, err := json.Marshal(edge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := model.RefByID(edge.StorageID(), "0")
+		meta, err := f.store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := f.store.Write(ctx, f.lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Close()
+		keys := driver.ProviderIdentityLocks(nil, driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, driver.GraphBlockingSentinelLock)
+		locks := make(driver.LockSet, len(keys))
+		for i, key := range keys {
+			locks[i] = driver.LockRequest{Key: key, Mode: driver.LockUpdate}
+		}
+		if _, err := tx.Lock(ctx, locks); err != nil {
+			t.Fatal(err)
+		}
+		if at, err := tx.Head(ctx); err != nil || at != neutral.Revision {
+			t.Fatalf("membership publication head: %s %v", at, err)
+		}
+		if err := tx.Put(ctx, driver.Record{Ref: ref, Kind: "edge", Body: raw}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.(driver.EdgePropertyIndexWriter).StageEdgePropertySource(ctx, driver.EdgePropertySource{
+			Anchor: ref, Source: member.Ref, Project: "west", BodyDigest: driver.EdgePropertyBodyDigest(raw), Relation: edge.Relation,
+			Links: []driver.SourceLink{{To: target.Ref, Kind: edge.Kind, Relation: edge.Relation, Active: true}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.BumpSentinels(ctx, []driver.Sentinel{driver.SentinelGraphBlocking}); err != nil {
+			t.Fatal(err)
+		}
+		entry, err := tx.Commit(ctx, driver.ChangesetHeader{
+			Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: caller, LockKeys: keys,
+			Changes: []model.ChangeRecord{{Ref: ref, Op: model.OpCreate, FromRevision: "0"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entry.Revision
 	}
-	if got := apply("4"); got != refresh {
+	changed := addMembership()
+	if _, err := read(); !errors.Is(err, scopeclosure.ErrCoverage) {
+		t.Fatalf("closure admitted an uncertified membership change at %s: %v", changed, err)
+	}
+	later := f.seed(t, conformance.FixtureChange{Ref: model.Ref{ID: "audit-marker"}, Kind: "instance_config", Op: model.OpPatch, Body: []byte(`{"note":"after the membership change"}`)})
+	if _, err := read(); !errors.Is(err, scopeclosure.ErrCoverage) {
+		t.Fatalf("scope-neutral write at %s bridged an uncertified membership change: %v", later.Revision, err)
+	}
+	refresh := apply("4")
+	if cmp, err := refresh.Compare(later.Revision); err != nil || cmp <= 0 {
+		t.Fatalf("missing closure refresh: %s -> %s", later.Revision, refresh)
+	}
+	if image, err := read(); err != nil || image.Binding.Revision != refresh || len(image.Rows) != 1 ||
+		image.Rows[0].Member != member.Ref.ID || image.Rows[0].Ancestor != target.Ref.ID {
+		t.Fatalf("refreshed closure at %s: %+v %v", refresh, image, err)
+	}
+	if got := apply("5"); got != refresh {
 		t.Fatalf("covered refresh advanced %s -> %s", refresh, got)
 	}
 }

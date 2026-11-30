@@ -164,10 +164,16 @@ func (s *Service) readSource(ctx context.Context, by model.PrincipalRef, r drive
 		return source{}, failure("invalid_params", "protected ontology source cannot be decoded")
 	}
 	compiled, problems := service.CompileStoredOntology(ctx, r, rows[0], doc)
-	// An independently maintained property index may cover a newer head
-	// while the authenticated closure still covers only its publication.
-	rebuild := s.cfg.Coverage != nil && rebuildStore != "" && len(problems) == 0 &&
-		compiled.RequiresScopeCoverage() && !scopecoverage.ClosureCovers(r.Snapshot(), rows[0].Revision)
+	rebuild := false
+	if s.cfg.Coverage != nil && rebuildStore != "" && len(problems) == 0 && compiled.RequiresScopeCoverage() {
+		// The property index may outlive the closure. Use the driver's
+		// certified closure interval when deciding whether to rebuild.
+		covered, err := scopecoverage.ClosureCovers(ctx, r, rows[0], compiled)
+		if err != nil {
+			return source{}, mapped(err)
+		}
+		rebuild = !covered
+	}
 	if len(problems) != 0 && s.cfg.Coverage != nil && rebuildStore != "" && (doc.CoverageRevision == nil || *doc.CoverageRevision == rows[0].Revision) {
 		candidate, issues := doc.Candidate(rows[0].Revision)
 		if len(issues) == 0 && candidate.RequiresStorageCoverage() && scopecoverage.VerifyForRebuild(ctx, r, rebuildStore, rows[0], candidate) == nil {

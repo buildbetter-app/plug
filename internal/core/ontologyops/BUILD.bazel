@@ -36,6 +36,8 @@ go_test(
         "//internal/core/ontology",
         "//internal/core/ontologymigration",
         "//internal/core/pipeline",
+        "//internal/core/recordimage",
+        "//internal/core/scopeclosure",
         "//internal/core/service",
         "//internal/server/pluginhost",
         "//plugins/workflow",
