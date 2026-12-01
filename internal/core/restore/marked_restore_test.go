@@ -384,8 +384,8 @@ func rewriteMarkedMember(t *testing.T, original []byte, path string, change func
 	return rewriteMarkedMembers(t, original, map[string]func([]byte) []byte{path: change})
 }
 
-// Re-sign transport checksums so the test reaches the independent history
-// checks with valid manifest, tar and member digests.
+// Refresh archive checksums and line counts so tests reach the independent
+// history checks.
 func rewriteMarkedMembers(t *testing.T, original []byte, changes map[string]func([]byte) []byte) []byte {
 	t.Helper()
 	r := tar.NewReader(bytes.NewReader(original))
@@ -419,6 +419,14 @@ func rewriteMarkedMembers(t *testing.T, original []byte, changes map[string]func
 				changed++
 				raw = next
 				manifest.Files[header.Name] = dumpformat.File{Size: int64(len(raw)), SHA256: sha(raw)}
+				switch header.Name {
+				case "records/native.ndjson":
+					manifest.RecordCount = bytes.Count(raw, []byte{'\n'})
+				case "versions.ndjson":
+					manifest.VersionCount = bytes.Count(raw, []byte{'\n'})
+				case "changesets.ndjson":
+					manifest.ChangesetCount = bytes.Count(raw, []byte{'\n'})
+				}
 			}
 			commitment.WriteString(header.Name)
 			commitment.Write(raw)

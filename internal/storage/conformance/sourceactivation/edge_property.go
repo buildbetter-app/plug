@@ -474,4 +474,27 @@ func ImportedSourceEdges(t *testing.T, store driver.Store, lease driver.ActiveLe
 		t.Fatalf("rebuild property index with retained mirror: %v", err)
 	}
 	checkRecords(t, rebuilt, true)
+	t.Run("deleted_marker", func(t *testing.T) {
+		remove := marker
+		remove.Op, remove.Body = model.OpDelete, nil
+		t.Run("same_commit", func(t *testing.T) { checkRefusals(t, true, nil, remove) })
+		checkBuildRefusal := func(visible bool, change conformance.FixtureChange) {
+			t.Helper()
+			head := meta(t).Head
+			if _, err := seed(stageBuild(t), change); !errors.Is(err, driver.ErrUnsupported) ||
+				!strings.Contains(err.Error(), "cutover marker was deleted") {
+				t.Fatalf("property build with a deleted marker: %v", err)
+			}
+			checkRecords(t, head, visible)
+		}
+		checkBuildRefusal(true, remove)
+
+		deletedAt, err := seed(nil, remove)
+		if err != nil {
+			t.Fatalf("delete marker alone: %v", err)
+		}
+		checkRecords(t, deletedAt, false)
+		t.Run("later_commit", func(t *testing.T) { checkRefusals(t, false, nil) })
+		checkBuildRefusal(false, publication)
+	})
 }

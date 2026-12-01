@@ -321,25 +321,29 @@ func (d Dialect) LookupProperty(ctx context.Context, tx SQL, meta driver.Meta, a
 	return out, false, nil
 }
 
-// readMarker observes the final marker inside the graph commit transaction.
-func (d Dialect) readMarker(ctx context.Context, tx SQL) (driver.Record, error) {
-	var marker driver.Record
-	var err error
+// readMarker observes the final marker and any tombstone inside the graph
+// commit transaction.
+func (d Dialect) readMarker(ctx context.Context, tx SQL) (marker driver.Record, tombstoned bool, err error) {
 	markerKey := key(model.RefByID(model.ScopeMigrationMarkerID, "0"))
 	if d == Postgres {
-		err = tx.QueryRowContext(ctx, "SELECT kind,revision::text FROM plug_postgres.records WHERE key=$1 AND NOT deleted", d.key(markerKey)).
-			Scan(&marker.Kind, &marker.Revision)
-	} else {
-		var raw []byte
-		err = tx.QueryRowContext(ctx, "SELECT data FROM records WHERE key=?", markerKey).Scan(&raw)
-		if err == nil {
-			err = json.Unmarshal(raw, &marker)
+		err = tx.QueryRowContext(ctx, "SELECT kind,revision::text,deleted FROM plug_postgres.records WHERE key=$1", d.key(markerKey)).
+			Scan(&marker.Kind, &marker.Revision, &tombstoned)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
 		}
+		return
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return driver.Record{}, nil
+	var raw []byte
+	err = tx.QueryRowContext(ctx, "SELECT data FROM records WHERE key=?", markerKey).Scan(&raw)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// SQLite removes the live row. Objects retain the kind, and versions
+		// also capture a marker staged and deleted before its first publication.
+		err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM objects WHERE key=? UNION ALL SELECT 1 FROM versions WHERE key=?)", markerKey, markerKey).Scan(&tombstoned)
+	case err == nil:
+		err = json.Unmarshal(raw, &marker)
 	}
-	return marker, err
+	return
 }
 
 // Compare the complete supplied anchor inventory against durable final images.
@@ -399,15 +403,16 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 	if err != nil {
 		return err
 	}
-	marker, err := d.readMarker(ctx, tx)
+	build := stage.Build
+	marker, tombstoned, err := d.readMarker(ctx, tx)
 	if err != nil {
 		return err
 	}
-	cutover, err := PropertyCutover(marker)
+	cutover, err := PropertyCutover(marker, tombstoned, build != nil)
 	if err != nil {
 		return err
 	}
-	if !cutover.IsZero() {
+	if tombstoned || !cutover.IsZero() {
 		for id, after := range records {
 			// Both SQL writers retain the reference and immutable kind on deletes.
 			if err := CheckImportedSourceEdgeMutation(identities[id], after); err != nil {
@@ -415,7 +420,6 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			}
 		}
 	}
-	build := stage.Build
 	if build == nil {
 		var found int
 		b := bindings{d: d}

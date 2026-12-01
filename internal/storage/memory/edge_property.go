@@ -72,11 +72,15 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 	if err != nil {
 		return err
 	}
-	cutover, err := sourceindex.PropertyCutover(next.records[markerKey])
+	marker, live := next.records[markerKey]
+	_, known := next.kinds[markerKey]
+	tombstoned := !live && (known || len(next.versions[markerKey]) != 0)
+	build := t.propertyStage.Build
+	cutover, err := sourceindex.PropertyCutover(marker, tombstoned, build != nil)
 	if err != nil {
 		return err
 	}
-	if !cutover.IsZero() {
+	if tombstoned || !cutover.IsZero() {
 		for id, after := range t.records {
 			before := t.store.state.records[id]
 			if after == nil && before.Kind == "" && t.stagedImportedEdgeDeletes[id] {
@@ -87,7 +91,6 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			}
 		}
 	}
-	build := t.propertyStage.Build
 	prior := t.store.state.propertyRoots
 	if build == nil && len(prior) == 0 {
 		return nil

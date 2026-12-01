@@ -171,7 +171,14 @@ func CheckImportedSourceEdgeMutation(before driver.Record, after *driver.Record)
 }
 
 // PropertyCutover reads the boundary from the final durable marker row.
-func PropertyCutover(marker driver.Record) (model.Revision, error) {
+// A tombstone keeps the write fence in force but cannot authorize a rebuild.
+func PropertyCutover(marker driver.Record, tombstoned, rebuilding bool) (model.Revision, error) {
+	if tombstoned {
+		if rebuilding {
+			return "", fmt.Errorf("%w: edge index cutover marker was deleted", driver.ErrUnsupported)
+		}
+		return "", nil
+	}
 	if marker.Kind == "" && marker.Revision == "" {
 		return "", nil
 	}
