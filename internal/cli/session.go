@@ -59,6 +59,16 @@ type lostCreateResponse struct {
 func (e *lostCreateResponse) Error() string { return e.err.Error() }
 func (e *lostCreateResponse) Unwrap() error { return e.err }
 
+func isIndeterminateCreateError(err error) bool {
+	var wireErr *wire.Error
+	if !errors.As(err, &wireErr) {
+		return true
+	}
+	details := wireErr.Data.Details
+	return wireErr.Data.Code == "busy" &&
+		(details["outcome"] == "unknown" || details["committedRevision"] != nil || details["responsePending"] == true)
+}
+
 func (s *Session) Run(ctx context.Context, args []string) error {
 	return s.run(ctx, args, nil)
 }
@@ -146,7 +156,7 @@ func (s *Session) run(ctx context.Context, args []string, retry *lostCreateRespo
 				fmt.Fprintf(s.Err, "write create membership: %s\n", member)
 				create.key = result.IdempotencyKey
 				s.rememberCreateMembership(create, member)
-				if refusal == nil {
+				if isIndeterminateCreateError(err) {
 					return &lostCreateResponse{retry: create, err: err}
 				}
 			}

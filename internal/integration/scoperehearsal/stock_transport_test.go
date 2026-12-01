@@ -1151,7 +1151,7 @@ type cliCreateTransport struct {
 	client.Transport
 	ambiguous     bool
 	ontologyReads int
-	createReply   func([]byte) error
+	createReply   func([]byte) ([]byte, error)
 }
 
 func (tr *cliCreateTransport) RoundTrip(ctx context.Context, request []byte) ([]byte, error) {
@@ -1161,9 +1161,7 @@ func (tr *cliCreateTransport) RoundTrip(ctx context.Context, request []byte) ([]
 	}
 	reply, err := tr.Transport.RoundTrip(ctx, request)
 	if err == nil && call.Method == "bead.create" && tr.createReply != nil {
-		if err := tr.createReply(reply); err != nil {
-			return nil, err
-		}
+		return tr.createReply(reply)
 	}
 	if call.Method != "ontology.get" {
 		return reply, err
@@ -1315,6 +1313,16 @@ func TestStockCLIScopedCreateMembership(t *testing.T) {
 }
 
 func TestStockCLIScopedCreateReplaysAfterLostResponseAndOntologyEdit(t *testing.T) {
+	t.Run("transport", func(t *testing.T) {
+		testStockCLIScopedCreateRetry(t, nil)
+	})
+	t.Run("indeterminate busy", func(t *testing.T) {
+		testStockCLIScopedCreateRetry(t, map[string]any{"outcome": "unknown"})
+	})
+}
+
+func testStockCLIScopedCreateRetry(t *testing.T, busyDetails map[string]any) {
+	t.Helper()
 	ctx := t.Context()
 	const typ = "tracked"
 	path, _, base := migratedShadow(t, 1, func(source *ontology.Source) {
@@ -1354,7 +1362,22 @@ func TestStockCLIScopedCreateReplaysAfterLostResponseAndOntologyEdit(t *testing.
 	var editedAt model.Revision
 	var replays int
 	transport := &cliCreateTransport{Transport: inprocess.New(rt.RPC)}
-	transport.createReply = func(reply []byte) error {
+	catalog, err := wire.NodeCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	busyReply := func(reply []byte, details map[string]any) ([]byte, error) {
+		var response struct{ ID json.RawMessage }
+		if err := json.Unmarshal(reply, &response); err != nil {
+			t.Fatal(err)
+		}
+		refusal := catalog.NewError("busy", "", details)
+		if err := catalog.ValidateError(refusal); err != nil {
+			t.Fatal(err)
+		}
+		return json.Marshal(map[string]any{"jsonrpc": "2.0", "id": response.ID, "error": refusal})
+	}
+	transport.createReply = func(reply []byte) ([]byte, error) {
 		var response struct {
 			Result json.RawMessage
 			Error  *wire.Error
@@ -1364,7 +1387,7 @@ func TestStockCLIScopedCreateReplaysAfterLostResponseAndOntologyEdit(t *testing.
 			t.Fatal(err)
 		}
 		if response.Error != nil && len(original) != 0 {
-			return nil
+			return reply, nil
 		}
 		if response.Error != nil || len(response.Result) == 0 {
 			t.Fatalf("expected committed create result: %s", reply)
@@ -1379,7 +1402,7 @@ func TestStockCLIScopedCreateReplaysAfterLostResponseAndOntologyEdit(t *testing.
 				t.Fatalf("expected the original replay: %s", reply)
 			}
 			replays++
-			return nil
+			return reply, nil
 		}
 		original = result
 
@@ -1402,7 +1425,10 @@ func TestStockCLIScopedCreateReplaysAfterLostResponseAndOntologyEdit(t *testing.
 			t.Fatal(err)
 		}
 		editedAt = applied.Commit.Revision
-		return io.ErrUnexpectedEOF
+		if busyDetails != nil {
+			return busyReply(reply, busyDetails)
+		}
+		return nil, io.ErrUnexpectedEOF
 	}
 	newSession := func(out, diagnostic io.Writer) *cli.Session {
 		t.Helper()
@@ -1441,6 +1467,23 @@ func TestStockCLIScopedCreateReplaysAfterLostResponseAndOntologyEdit(t *testing.
 	// Explicit recovery wins even over the fresh session's cached inference.
 	if err := fresh.Run(ctx, append(args, "--membership", membership)); err != nil || !bytes.Equal(bytes.TrimSpace(out.Bytes()), original) || transport.ontologyReads != 2 || replays != 2 {
 		t.Fatalf("explicit retry: %v, output=%s ontology reads=%d replays=%d", err, out.Bytes(), transport.ontologyReads, replays)
+	}
+	if busyDetails != nil {
+		// A fresh inference for the used key is refused server-side. Return
+		// plain busy on the wire and check the second argv is never sent.
+		calls := 0
+		transport.createReply = func(reply []byte) ([]byte, error) {
+			calls++
+			return busyReply(reply, nil)
+		}
+		out.Reset()
+		diagnostic.Reset()
+		err := newSession(&out, &diagnostic).RunInput(ctx, strings.NewReader(line+line))
+		var plainBusy *wire.Error
+		if !errors.As(err, &plainBusy) || plainBusy.Data.Code != "busy" || len(plainBusy.Data.Details) != 0 ||
+			!strings.HasPrefix(err.Error(), "session line 1: ") || calls != 1 || out.Len() != 0 {
+			t.Fatalf("plain busy: err=%v, calls=%d, output=%s", err, calls, out.Bytes())
+		}
 	}
 	meta, err := rt.Store.Meta(ctx)
 	if err != nil || meta.Head != editedAt {
