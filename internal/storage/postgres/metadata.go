@@ -172,10 +172,13 @@ func (s *Store) saveCheckpoint(ctx context.Context, lease driver.ActiveLease, ke
 	if err != nil {
 		return zero, err
 	}
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		return zero, err
+	}
 	if _, err = s.checkLease(ctx, tx, lease, true); err != nil {
 		return zero, err
 	}
-	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
 	if err = tx.Commit(); err != nil {

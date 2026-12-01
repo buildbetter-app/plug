@@ -8,15 +8,22 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/client"
+	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -85,7 +92,7 @@ func TestMarkedPublicListsHonorPointAccess(t *testing.T) {
 	var readyRun, gateRun string
 	var providerEndpoints, gateEndpoints pointListEndpoints
 	var historical model.Revision
-	path, proof, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+	path, proof, base := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
 		ids := []string{retained.denied, retained.visible, retained.tail, ordinary.parent, ordinary.public, ordinary.private}
 		nextID := 0
 		writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithClock(func() time.Time { return historicalInstant }), pipeline.WithIDGenerator(func() (string, error) {
@@ -488,4 +495,114 @@ func TestMarkedPublicListsHonorPointAccess(t *testing.T) {
 		page, _ = call(t, method, limited)
 		checkPage(t, page, false, providerGates.denied)
 	})
+	t.Run("Gates/MovedProviderItem", func(t *testing.T) {
+		current := model.ScopeSelector{Type: "group", ID: "scope-now"}
+		selected := model.ScopeSelector{Type: "group", ID: "scope-old"}
+		item := ref(providerGates.denied)
+		editWorkflowFixtureMemberships(t, rt.Store, rt.Lease, []model.Ref{item}, []model.ScopeSelector{current}, selected, ontology.GateType)
+		admission := rt.Service.ScopeSourceAdmission
+		builder := ontologyops.NewCoverageBuilder(rt.Store, admission)
+		editor, err := ontologyops.New(rt.Store, rt.Lease, ontologyops.Config{
+			Source: locator, ScopeAdmission: admission, ValidatingPre: ontologyops.NoValidatingPre(),
+			Coverage: builder, ProtectedApplier: pipeline.New(rt.Store, rt.Lease, pipeline.WithProtectedCoverage(builder)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := editor.Plan(ctx, by, ontologyops.PlanRequest{Document: testJSON(t, base)})
+		if err != nil || !plan.Changes.Ready {
+			t.Fatalf("certify moved gate membership: %+v, %v", plan, err)
+		}
+		if _, err := editor.Apply(ctx, by, ontologyops.ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("e", 32)}); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := rt.Store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head = meta.Head
+		reader, err := rt.Store.Read(ctx, driver.View{Incarnation: incarnation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := scopemigration.PolicyAt(ctx, rt.Store, reader)
+		if err != nil || policy == nil {
+			reader.Close()
+			t.Fatalf("read moved gate policy: %v", err)
+		}
+		partition, found, routeErr := policy.ProviderPartition(ctx, item.ID)
+		member, memberErr := policy.Member(ctx, item.ID, &selected)
+		reader.Close()
+		if routeErr != nil || memberErr != nil || !found || partition != project || member.Scope != selected || member.Overlay != "Former" {
+			t.Fatalf("gate did not move away from its provider partition: %q, %+v, %v / %v", partition, member, routeErr, memberErr)
+		}
+		check := func(t *testing.T, c *client.Client, want ...string) {
+			t.Helper()
+			reply, err := c.Call(caller, "gate.list", nil, "")
+			var page pointListPage
+			if err != nil || json.Unmarshal(reply.JSON, &page) != nil || page.Items == nil {
+				t.Fatalf("list moved gate: %s, %v", reply.JSON, err)
+			}
+			checkPage(t, page, false, want...)
+			if bytes.Contains(reply.JSON, []byte(project)) {
+				t.Fatalf("gate list disclosed provider partition: %s", reply.JSON)
+			}
+		}
+		t.Run("stock", func(t *testing.T) {
+			c, err := client.NewScoped(inprocess.New(rt.RPC), selected, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(denied)
+			check(t, c, item.ID)
+			denied[item.ID] = true
+			check(t, c)
+		})
+		t.Run("guarded", func(t *testing.T) {
+			ns := authz.Namespace{StoreID: string(meta.StoreID), Incarnation: incarnation, InstallationID: "fixed", Authority: ref("authority")}
+			facts := authzfixed.Facts{Namespace: ns, NodeScopes: []authzfixed.NodeScope{{Ref: ref(selected.ID), Type: "team", InstallationID: ns.InstallationID}}}
+			keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+			token, err := keys.Issue(by, time.Now().Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			app, err := authzrpc.New(ctx, authzrpc.Config{
+				Store: rt.Store, Lease: rt.Lease, Namespace: ns, Provider: keys, Facts: authzrpc.StaticFacts{Facts: facts},
+				Ontology: identityOntology(t, rt.Store), HistoricalOntology: locator,
+				Workflow: openProvider(rt.Store, rt.Lease, incarnation),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// CP7 supplies scope-node Read. The test policy supplies the
+			// additional provider Read used by native workflow reports.
+			rules := &movedGateReadRules{RuleSet: app.Chain.Rules[0], scope: ref(selected.ID), allow: true}
+			app.Chain.Rules[0] = rules
+			c, err := client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: token.Token}, selected, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, c, item.ID)
+			rules.allow = false
+			check(t, c)
+		})
+	})
+}
+
+type movedGateReadRules struct {
+	authz.RuleSet
+	scope model.Ref
+	allow bool
+}
+
+func (r *movedGateReadRules) Eval(ctx context.Context, facts authz.Slice, checks []authz.CheckRequest) ([]authz.Decision, error) {
+	decisions, err := r.RuleSet.Eval(ctx, facts, checks)
+	if err == nil && r.allow {
+		for i, check := range checks {
+			if check.Action == authz.Read && check.Method == "bead.get" && check.Resource == (authz.Resource{Kind: authz.Project, Ref: r.scope}) {
+				decisions[i].Effect = authz.Allow
+			}
+		}
+	}
+	return decisions, err
 }

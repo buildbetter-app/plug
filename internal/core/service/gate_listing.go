@@ -24,7 +24,7 @@ type GateListRequest struct {
 	AwaitType        string
 }
 
-type GateVisibility func(context.Context, *Bead) (bool, error)
+type GateVisibility func(context.Context, driver.Reader, *Bead) (bool, error)
 
 func (s *Service) GateList(ctx context.Context, by model.PrincipalRef, req GateListRequest) (BeadPage, error) {
 	read, closeRead := s.nodeRelationAccess(ctx, by)
@@ -32,8 +32,16 @@ func (s *Service) GateList(ctx context.Context, by model.PrincipalRef, req GateL
 	if read == nil {
 		return s.GateListWithFilter(ctx, by, req, nil)
 	}
-	return s.GateListWithFilter(ctx, by, req, func(_ context.Context, bead *Bead) (bool, error) {
-		allowed, err := read(bead.Project, model.RefByID(bead.ID, "0"))
+	return s.GateListWithFilter(ctx, by, req, func(ctx context.Context, reader driver.Reader, bead *Bead) (bool, error) {
+		ref := model.RefByID(bead.ID, "0")
+		var allowed bool
+		var err error
+		if req.Scope != nil && bead.Kind == "workflow.item" {
+			// The pinned listing already proved membership and ownership.
+			allowed, err = s.readScopedWorkflowPoint(ctx, by, reader, req.Project, bead.Project, ref, false, nil)
+		} else {
+			allowed, err = read(bead.Project, ref)
+		}
 		if err != nil || !allowed {
 			return false, err
 		}
@@ -109,7 +117,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 			}
 		}
 		if visible != nil {
-			allowed, err := visible(ctx, &bead)
+			allowed, err := visible(ctx, r, &bead)
 			if err != nil {
 				return err
 			}

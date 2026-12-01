@@ -6,6 +6,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // GateList uses the existing bead read boundary before the selected gate
@@ -47,8 +48,18 @@ func (s *GuardedService) GateList(ctx context.Context, by model.PrincipalRef, re
 	if err != nil {
 		return service.BeadPage{}, err
 	}
-	page, err := delegate.GateListWithFilter(ctx, by, req, func(ctx context.Context, bead *service.Bead) (bool, error) {
-		result, err := s.Get(ctx, by, service.GetRequest{ID: model.RefByID(bead.ID, model.Natural64(0)), Project: req.Project, Agent: req.Agent})
+	page, err := delegate.GateListWithFilter(ctx, by, req, func(ctx context.Context, _ driver.Reader, bead *service.Bead) (bool, error) {
+		ref := model.RefByID(bead.ID, model.Natural64(0))
+		if req.Scope != nil && bead.Kind == "workflow.item" {
+			// The provider already checked ownership in the pinned image.
+			// Policy uses the selected scope and verifies the physical route.
+			allowed, err := s.workflowMemberRead(ctx, caller, authority, ref, bead.Project, req.Project, "bead.get")
+			if err != nil || !allowed {
+				return false, err
+			}
+			return true, s.projectRelations(ctx, caller, authority, bead)
+		}
+		result, err := s.Get(ctx, by, service.GetRequest{ID: ref, Project: req.Project, Agent: req.Agent})
 		if err != nil {
 			var typed *model.Error
 			if errors.As(err, &typed) && typed.Data.Code == "not_found" {

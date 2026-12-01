@@ -1114,7 +1114,7 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					currentScope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 					formerScope := model.ScopeSelector{Type: "group", ID: "scope-old"}
 					// Move the last live item to Former; its provider partition remains Current.
-					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{last}, []model.ScopeSelector{currentScope}, formerScope)
+					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{last}, []model.ScopeSelector{currentScope}, formerScope, "issue")
 					refresh("b")
 					terminalKey := strings.Repeat("4", 32)
 					deny(former, last, terminalKey)
@@ -1258,7 +1258,7 @@ func checkEventReadAcrossWorkflowRetirement(t *testing.T, store driver.Store, le
 }
 
 // Model an independently committed membership move.
-func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driver.ActiveLease, items []model.Ref, targets []model.ScopeSelector, replacement model.ScopeSelector) {
+func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driver.ActiveLease, items []model.Ref, targets []model.ScopeSelector, replacement model.ScopeSelector, itemType string) {
 	t.Helper()
 	ctx := t.Context()
 	meta, err := store.Meta(ctx)
@@ -1319,7 +1319,7 @@ func editWorkflowFixtureMemberships(t *testing.T, store driver.Store, lease driv
 		changes[row.Ref.ID] = indexedFixtureEdge{record: row, from: from}
 	}
 	for i, item := range items {
-		edge := scopemigration.Edge{Source: scopemigration.NodeRef{Type: "issue", ID: item.ID}, Target: scopemigration.NodeRef{Type: "team", ID: targets[i].ID}, Relation: "assigned"}
+		edge := scopemigration.Edge{Source: scopemigration.NodeRef{Type: itemType, ID: item.ID}, Target: scopemigration.NodeRef{Type: "team", ID: targets[i].ID}, Relation: "assigned"}
 		id := model.Ref{ID: edge.StorageID()}
 		rows, err := inv.Get(ctx, []model.Ref{id})
 		if err != nil || len(rows) != 1 || rows[0].Kind != "edge" {
