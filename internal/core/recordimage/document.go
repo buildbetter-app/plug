@@ -51,8 +51,8 @@ type Document struct {
 }
 
 // ReadNodeCore validates the original tokens before a write can replace them.
-// Migrated documents use a detached status projection for existing workflow
-// consumers. Body removes that projection from the persisted fields object.
+// Migrated documents expose status and labels to existing consumers. Body
+// removes their compatibility projections before persistence.
 func (d *Document) ReadNodeCore(raw []byte) error {
 	if d.Name == "" && d.Slug == nil {
 		return model.VisitBeadMembers(raw, func(key string, _ []byte) error {
@@ -117,8 +117,29 @@ func (d *Document) ReadNodeCore(raw []byte) error {
 	if title, ok := d.Fields["title"]; ok && title != d.Name {
 		return fmt.Errorf("node stores a conflicting title")
 	}
-	if d.Status != "" && d.Fields != nil {
+	if d.Fields == nil {
+		return nil
+	}
+	if d.Status != "" {
 		d.Fields["status"] = d.Status
+	}
+	d.Labels = nil
+	switch labels := d.Fields["labels"].(type) {
+	case []string:
+		d.Labels = append([]string(nil), labels...)
+	case []any:
+		if len(labels) == 0 {
+			break
+		}
+		projected := make([]string, len(labels))
+		for i, value := range labels {
+			label, ok := value.(string)
+			if !ok {
+				return nil
+			}
+			projected[i] = label
+		}
+		d.Labels = projected
 	}
 	return nil
 }

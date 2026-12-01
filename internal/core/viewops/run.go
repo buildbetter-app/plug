@@ -30,7 +30,7 @@ func queryMatches(row stored, term queryTerm) bool {
 		return term.labels.matches(row.doc.Labels)
 	}
 	if term.key == "title" {
-		value, _ := row.doc.Fields["title"].(string)
+		value, _ := row.doc.FieldValue("title").(string)
 		return strings.Contains(value, term.value)
 	}
 	return sortValue(row, term.key) == term.value
@@ -666,12 +666,25 @@ func (s *Service) grouped(ctx context.Context, candidates, pageRows, remainingRo
 func (s *Service) item(ctx context.Context, row stored, fields []string, rows []stored, authorized map[string]bool, pending map[string]ReadinessState) (Bead, error) {
 	driver.ReportReadWork(ctx, driver.ReadItemProjections, 1)
 	fieldsMap := cloneMap(row.doc.Fields)
+	if _, present := fieldsMap["title"]; row.doc.Name != "" && !present {
+		if fieldsMap == nil {
+			fieldsMap = make(map[string]any)
+		}
+		fieldsMap["title"] = row.doc.Name
+	}
 	metadata := cloneMetadata(row.doc.Metadata)
 	if fields != nil {
 		fieldsMap, metadata = projectMaps(fields, fieldsMap, metadata)
 	}
 	status, _ := row.doc.Fields["status"].(string)
 	item := Bead{ID: row.doc.ID, Type: row.doc.Type, Project: row.doc.Project, Revision: row.record.Revision, Status: status, Fields: fieldsMap, Metadata: metadata, Labels: append([]string(nil), row.doc.Labels...)}
+	if fields == nil || hasField(fields, "name") {
+		item.Name = row.doc.Name
+	}
+	if row.doc.Slug != nil && (fields == nil || hasField(fields, "slug")) {
+		slug := *row.doc.Slug
+		item.Slug = &slug
+	}
 	if state, ok := pending[row.doc.ID]; ok {
 		item.ReadinessPending = state.Pending
 	}

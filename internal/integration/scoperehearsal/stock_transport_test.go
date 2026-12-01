@@ -1142,6 +1142,168 @@ func markClaimable(source *ontology.Source) {
 	source.Base.Workflows["issue"] = issue
 }
 
+func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
+	ctx := t.Context()
+	const id, title, slug = "zz-task", "Alpha task", "alpha-task"
+	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithIDGenerator(func() (string, error) {
+			return id, nil
+		}))
+		by := model.PrincipalRef{Kind: "user", ID: "fixture"}
+		op := model.Op{Kind: model.OpCreate, Create: &model.CreateOp{
+			Type: "issue", Project: "Current", Fields: map[string]any{"title": title, "labels": []string{"alpha"}},
+		}}
+		if _, err := writer.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{op}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("1", 32)}); err != nil {
+			t.Fatal(err)
+		}
+		return 1, 1
+	}, markClaimable)
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, DefaultScope: &scope,
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	host := httptest.NewServer(rt.HTTPHandler)
+	defer host.Close()
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	selected, err := client.NewScoped(transport, scope, "migrated-labels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(t *testing.T, method string, params map[string]any, key string, out any) {
+		t.Helper()
+		result, err := selected.Call(ctx, method, params, key)
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		if out != nil {
+			if err := json.Unmarshal(result.JSON, out); err != nil {
+				t.Fatalf("%s: %s (%v)", method, result.JSON, err)
+			}
+		}
+	}
+
+	// The label comes from migration. Supply an explicit slug through the
+	// ordinary marked writer so the projection exercises both identities.
+	call(t, "tx.apply", map[string]any{"changeSet": map[string]any{"ops": []any{
+		map[string]any{"kind": "patch", "target": model.NodeRefByID(id), "slug": slug},
+	}}}, strings.Repeat("2", 32), nil)
+
+	var got service.GetResult
+	call(t, "bead.get", map[string]any{"id": model.NodeRefByID(id)}, "", &got)
+	if got.Bead.ID != id || got.Bead.Name != title || !slices.Equal(got.Bead.Labels, []string{"alpha"}) {
+		t.Fatalf("migrated bead.get: %+v", got.Bead)
+	}
+	for _, tc := range []struct {
+		field, id string
+		labels    []string
+	}{
+		{"labels", id, []string{"alpha"}},
+		{"excludeLabels", "task-1", []string{"stable", "urgent"}},
+	} {
+		t.Run("ready/"+tc.field, func(t *testing.T) {
+			var page struct{ Items []service.Bead }
+			filter := map[string]any{"types": []string{"issue"}, tc.field: []string{"alpha"}}
+			call(t, "bead.ready", map[string]any{"filter": filter}, "", &page)
+			if len(page.Items) != 1 || page.Items[0].ID != tc.id || !slices.Equal(page.Items[0].Labels, tc.labels) {
+				t.Fatalf("migrated bead.ready %s: %+v", tc.field, page.Items)
+			}
+		})
+	}
+
+	run := func(t *testing.T, definition map[string]any) []service.Bead {
+		t.Helper()
+		var page struct{ Items []service.Bead }
+		call(t, "view.run", map[string]any{"definition": definition}, "", &page)
+		return page.Items
+	}
+	for _, tc := range []struct {
+		name        string
+		fields      []string
+		hasIdentity bool
+		hasLabels   bool
+		hasTitle    bool
+	}{
+		{"default", nil, true, true, true},
+		{"fields", []string{"status", "labels", "fields", "metadata"}, false, true, true},
+		{"title", []string{"fields.title"}, false, false, true},
+		{"identity", []string{"id", "type", "name", "slug"}, true, false, false},
+		{"narrow", []string{"id", "type"}, false, false, false},
+		{"empty", []string{}, false, false, false},
+	} {
+		t.Run("projection/"+tc.name, func(t *testing.T) {
+			definition := map[string]any{"filter": map[string]any{"resources": []string{id}}}
+			if tc.fields != nil {
+				definition["fields"] = tc.fields
+			}
+			items := run(t, definition)
+			if len(items) != 1 || items[0].ID != id {
+				t.Fatalf("view.run matched %+v", items)
+			}
+			item := items[0]
+			if tc.hasIdentity {
+				if item.Name != title || item.Slug == nil || *item.Slug != slug {
+					t.Fatalf("view identity: %+v", item)
+				}
+			} else if item.Name != "" || item.Slug != nil {
+				t.Fatalf("unexpected view identity: %+v", item)
+			}
+			var labels []string
+			if tc.hasLabels {
+				labels = []string{"alpha"}
+			}
+			if !reflect.DeepEqual(item.Labels, labels) {
+				t.Fatalf("view labels = %#v, want %#v", item.Labels, labels)
+			}
+			if tc.hasTitle {
+				if item.Fields["title"] != title || (tc.name == "title" && len(item.Fields) != 1) {
+					t.Fatalf("view title projection: %+v", item.Fields)
+				}
+			} else if item.Fields != nil {
+				t.Fatalf("unexpected view fields: %+v", item.Fields)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		query string
+		sort  []string
+		want  []string
+	}{
+		{"title", "title=Alpha", nil, []string{id}},
+		{"label", "label=alpha", nil, []string{id}},
+		{"sort asc", "", []string{"title"}, []string{id, "task-1"}},
+		{"sort desc", "", []string{"-title"}, []string{"task-1", id}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := map[string]any{"types": []string{"issue"}}
+			definition := map[string]any{"filter": filter}
+			if tc.query != "" {
+				filter["query"] = tc.query
+			}
+			if tc.sort != nil {
+				definition["sort"] = tc.sort
+			}
+			items := run(t, definition)
+			ids := make([]string, len(items))
+			for i, item := range items {
+				ids[i] = item.ID
+			}
+			if !slices.Equal(ids, tc.want) {
+				t.Fatalf("view.run returned %v, want %v", ids, tc.want)
+			}
+		})
+	}
+}
+
 func TestStockMarkedScopeHandlersShareAuthority(t *testing.T) {
 	ctx := t.Context()
 	// Every replayed image must have an ontology at its own revision.

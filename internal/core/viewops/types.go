@@ -296,6 +296,8 @@ type RunRequest struct {
 
 type Bead struct {
 	ID               string         `json:"id"`
+	Name             string         `json:"name,omitempty"`
+	Slug             *string        `json:"slug,omitempty"`
 	Type             string         `json:"type"`
 	Project          string         `json:"project,omitempty"`
 	Revision         model.Revision `json:"revision"`

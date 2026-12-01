@@ -712,7 +712,8 @@ func supportedSort(key string) bool {
 }
 
 func supportedField(field string) bool {
-	if field == "id" || field == "type" || field == "project" || field == "status" || field == "revision" || field == "parent" || field == "labels" || field == "fields" || field == "metadata" {
+	switch field {
+	case "id", "name", "slug", "type", "project", "status", "revision", "parent", "labels", "fields", "metadata":
 		return true
 	}
 	if strings.HasPrefix(field, "fields.") {
@@ -859,7 +860,7 @@ func sortValue(row stored, key string) string {
 			return value
 		}
 	case "title":
-		if value, ok := row.doc.Fields["title"].(string); ok {
+		if value, ok := row.doc.FieldValue("title").(string); ok {
 			return value
 		}
 	case "revision":

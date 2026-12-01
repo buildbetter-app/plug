@@ -280,3 +280,48 @@ func TestScopeMembershipCannotCreateOrConsumeAnIDBeforeMigration(t *testing.T) {
 		t.Fatalf("legacy creation: %v", err)
 	}
 }
+
+func TestDecodeNamedNodeLabelsKeepCanonicalBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		want         []string
+	}{
+		{"string list", `{"labels":["alpha","beta"]}`, []string{"alpha", "beta"}},
+		{"empty list", `{"labels":[]}`, nil},
+		{"mixed list", `{"labels":["alpha",42]}`, nil},
+		{"custom field", `{"labels":{"color":"blue"}}`, nil},
+		{"null field", `{"labels":null}`, nil},
+		{"absent field", `{}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"id":"fixture","type":"issue","name":"Named item","slug":null,"status":"todo","revision":1,"fields":` + tc.fields + `}`)
+			doc, err := DecodeDocument(raw)
+			if err != nil || !reflect.DeepEqual(doc.Labels, tc.want) || doc.Fields["status"] != "todo" {
+				t.Fatalf("decoded named node: labels=%#v, fields=%v, err=%v", doc.Labels, doc.Fields, err)
+			}
+			doc.Fields["title"] = doc.Name
+			body, err := doc.Body()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var envelope map[string]json.RawMessage
+			if err := json.Unmarshal(body, &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if _, present := envelope["labels"]; present || string(envelope["fields"]) != tc.fields {
+				t.Fatalf("read projections leaked into the persisted image: %s", body)
+			}
+		})
+	}
+
+	raw := []byte(`{"id":"fixture","type":"issue","name":"Named item","fields":{"labels":["alpha"]}}`)
+	labels := []string{"alpha"}
+	doc := Document{ID: "fixture", Type: "issue", Name: "Named item", Fields: map[string]any{"labels": labels}}
+	if err := doc.ReadNodeCore(raw); err != nil || !reflect.DeepEqual(doc.Labels, labels) {
+		t.Fatalf("typed labels=%v, err=%v", doc.Labels, err)
+	}
+	doc.Labels[0] = "changed"
+	if labels[0] != "alpha" {
+		t.Fatal("projected labels alias the underlying typed field")
+	}
+}
