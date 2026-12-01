@@ -1330,7 +1330,15 @@ func TestSameDocumentRefreshesClosureOnlyAfterHeadAdvances(t *testing.T) {
 		if len(issues) != 0 {
 			t.Fatal(issues)
 		}
-		return scopecoverage.ReadClosure(ctx, r, rows[0], compiled, "")
+		covered, err := scopecoverage.ClosureCovers(ctx, r, rows[0], compiled)
+		if err != nil {
+			t.Fatalf("check closure coverage at %s: %v", meta.Head, err)
+		}
+		image, err := scopecoverage.ReadClosure(ctx, r, rows[0], compiled, "")
+		if covered != (err == nil) {
+			t.Fatalf("closure planner and reader differ at %s: covered=%t, read error=%v", meta.Head, covered, err)
+		}
+		return image, err
 	}
 	first := apply("1")
 	if image, err := read(); err != nil || image.Binding.Revision != first || len(image.Rows) != 0 {

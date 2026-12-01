@@ -289,7 +289,7 @@ func readCurrentSourcePlane(ctx context.Context, metaAt func(context.Context) (M
 	}
 	bound := currentSourcePlaneSnapshot{SourcePlaneSnapshot: r, id: meta.StoreID}
 	if generation, ok := r.(SourcePlaneCheckpointGeneration); ok {
-		return currentSourcePlaneGenerationSnapshot{currentSourcePlaneSnapshot: bound, SourcePlaneCheckpointGeneration: generation}, nil
+		return currentSourcePlaneGenerationSnapshot{currentSourcePlaneSnapshot: bound, generations: generation}, nil
 	}
 	return bound, nil
 }
@@ -301,7 +301,13 @@ type currentSourcePlaneSnapshot struct {
 
 type currentSourcePlaneGenerationSnapshot struct {
 	currentSourcePlaneSnapshot
-	SourcePlaneCheckpointGeneration
+	generations SourcePlaneCheckpointGeneration
+}
+
+var _ SourcePlaneCheckpointGeneration = currentSourcePlaneGenerationSnapshot{}
+
+func (r currentSourcePlaneGenerationSnapshot) SourcePlaneCheckpointGeneration(key string) (uint64, error) {
+	return r.generations.SourcePlaneCheckpointGeneration(key)
 }
 
 func (r currentSourcePlaneSnapshot) Snapshot() View {

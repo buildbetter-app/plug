@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -519,10 +520,14 @@ func providerGenerationsMatch(evidence driver.EdgePropertyCertificate, cert Cert
 	return true
 }
 
-// ClosureCovers authenticates the live certificate and checks its maintained
-// interval. Callers verifying the stored image itself use ReadClosure.
+// ClosureCovers checks the authenticated live interval for rebuild planning.
+// An unavailable or stale certificate selects a rebuild, which must establish
+// coverage from a fresh inventory. ReadClosure enforces coverage for reads.
 func ClosureCovers(ctx context.Context, r Reader, source driver.Record, compiled ontology.Snapshot) (bool, error) {
 	cert, err := Read(ctx, r, source, compiled)
+	if errors.Is(err, scopeclosure.ErrCoverage) || errors.Is(err, driver.ErrUnsupported) || errors.Is(err, driver.ErrCheckpointConflict) {
+		return false, nil
+	}
 	return err == nil && cert.coversClosure(r.Snapshot()), err
 }
 
