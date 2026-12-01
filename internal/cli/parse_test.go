@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
 
 func TestParsePreservesPatchValuesAndLargeRevision(t *testing.T) {
@@ -71,6 +74,76 @@ func TestParseRejectsInvalidCreateMembership(t *testing.T) {
 	}
 	if _, err := ParseCommand([]string{"update", "item", "--title", "Issue", "--membership", `{"relation":"assigned"}`}); err == nil || !strings.Contains(err.Error(), "unknown option --membership") {
 		t.Fatalf("membership on update returned %v", err)
+	}
+}
+
+func TestPrepareCreateMembershipRefusesExplicitTargetWithoutMatchingScope(t *testing.T) {
+	target := model.ScopeSelector{Type: "project", ID: "proj-ops"}
+	other := model.ScopeSelector{Type: "project", ID: "proj-other"}
+	for _, tc := range []struct {
+		name  string
+		scope *model.ScopeSelector
+	}{
+		{"no scope", nil},
+		{"mismatched scope", &other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := Session{}
+			member := model.CreateMembership{Relation: "in_project", Target: &target}
+			params := map[string]any{"membership": member}
+			err := session.prepareCreateMembership(t.Context(), params, tc.scope)
+			if err == nil || !strings.Contains(err.Error(), "matching --scope") || params["membership"].(model.CreateMembership).Target != &target {
+				t.Fatalf("target admission returned %v with params %+v", err, params)
+			}
+		})
+	}
+}
+
+func TestInferCreateMembershipRefusesInvalidCandidates(t *testing.T) {
+	for _, tc := range []struct {
+		name, scope, want string
+		relationArchived  bool
+		edgeArchived      bool
+		predicates        []ontology.ScopePredicate
+	}{
+		{name: "archived relation", scope: "project", want: "no membership relation", relationArchived: true},
+		{name: "archived edge kind", scope: "project", want: "no membership relation", edgeArchived: true},
+		{name: "no matching relation", scope: "team", want: "no membership relation"},
+		{name: "conflicting predicates", scope: "project", want: "conflicting values for property", predicates: []ontology.ScopePredicate{
+			{Property: "primary", Equals: true, Min: 1}, {Property: "primary", Equals: false, Min: 1},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ontology.Document{
+				EdgeKinds: map[string]ontology.EdgeKind{"attachment": {Archived: tc.edgeArchived}},
+				ScopeRelations: map[string]ontology.ScopeRelation{"in_project": {
+					Archived: tc.relationArchived, EdgeKind: "attachment",
+					SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"project"},
+					Membership: ontology.ScopeMembership{Predicates: tc.predicates},
+				}},
+			}
+			member, err := inferCreateMembership(doc, "issue", tc.scope)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "--membership JSON") || member != nil {
+				t.Fatalf("inference = %v, %v", member, err)
+			}
+		})
+	}
+}
+
+func TestCreateRetryMembershipCacheBound(t *testing.T) {
+	var session Session
+	first := createRetry{key: "key"}
+	for i := 0; i <= maxCreateRetries; i++ {
+		retry := createRetry{key: "key", request: [32]byte{byte(i)}}
+		session.rememberCreateMembership(retry, json.RawMessage(`{"relation":"assigned"}`))
+	}
+	if len(session.createMemberships) != maxCreateRetries || session.createMemberships[first] != nil {
+		t.Fatalf("expected the oldest entry to be evicted at the limit")
+	}
+	last := createRetry{key: "key", request: [32]byte{byte(maxCreateRetries)}}
+	session.forgetCreateMembership(last)
+	if len(session.createMemberships) != maxCreateRetries-1 || len(session.createRetryOrder) != maxCreateRetries-1 || session.createMemberships[last] != nil {
+		t.Fatal("forgotten retry still occupies a cache slot")
 	}
 }
 

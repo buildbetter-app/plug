@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -35,13 +36,38 @@ type Session struct {
 	LastRevision       string
 	scalarReferences   *bool
 	probeScopeContract func(context.Context) (bool, error)
+
+	createMemberships map[createRetry]json.RawMessage
+	createRetryOrder  []createRetry
 }
 
+const maxCreateRetries = 64
+
+// Match the original create parameters and client as well as the retry key.
+// The membership itself may be supplied explicitly on a retry.
+type createRetry struct {
+	client  *client.Client
+	key     string
+	request [sha256.Size]byte
+}
+
+type lostCreateResponse struct {
+	retry createRetry
+	err   error
+}
+
+func (e *lostCreateResponse) Error() string { return e.err.Error() }
+func (e *lostCreateResponse) Unwrap() error { return e.err }
+
 func (s *Session) Run(ctx context.Context, args []string) error {
+	return s.run(ctx, args, nil)
+}
+
+func (s *Session) run(ctx context.Context, args []string, retry *lostCreateResponse) error {
 	if s.Client == nil || s.Out == nil || s.Err == nil {
 		return fmt.Errorf("session is not configured")
 	}
-	if len(args) > 0 {
+	if retry == nil && len(args) > 0 {
 		switch args[0] {
 		case "dump":
 			return s.dump(ctx, args[1:])
@@ -69,6 +95,19 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	var create createRetry
+	if cmd.Method == "bead.create" && scope != nil {
+		params := maps.Clone(cmd.Params)
+		delete(params, "membership")
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		create = createRetry{s.Client, cmd.Key, sha256.Sum256(raw)}
+	}
+	if retry != nil && create != retry.retry {
+		return fmt.Errorf("expected the same create with --idempotency-key %s: %w", retry.retry.key, retry.err)
+	}
 	if s.probeScopeContract != nil && hasOntologyProjectFlag(args) {
 		typed, err := s.probeScopeContract(ctx)
 		if err != nil {
@@ -82,7 +121,10 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 		return err
 	}
 	if cmd.Method == "bead.create" {
-		if err := s.prepareCreateMembership(ctx, cmd.Params, scope); err != nil {
+		member := s.createMemberships[create]
+		if cmd.Params["membership"] == nil && member != nil {
+			cmd.Params["membership"] = member
+		} else if err := s.prepareCreateMembership(ctx, cmd.Params, scope); err != nil {
 			return err
 		}
 	}
@@ -100,8 +142,19 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 		}
 		if result.IdempotencyKey != "" {
 			fmt.Fprintf(s.Err, "write idempotency key: %s\n", result.IdempotencyKey)
+			if member, inferred := cmd.Params["membership"].(json.RawMessage); cmd.Method == "bead.create" && inferred {
+				fmt.Fprintf(s.Err, "write create membership: %s\n", member)
+				create.key = result.IdempotencyKey
+				s.rememberCreateMembership(create, member)
+				if refusal == nil {
+					return &lostCreateResponse{retry: create, err: err}
+				}
+			}
 		}
 		return s.nodeRefError(err)
+	}
+	if create.key != "" {
+		s.forgetCreateMembership(create)
 	}
 	decoded, err := wire.DecodeJSON(result.JSON)
 	if err != nil {
@@ -152,6 +205,27 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 	return s.format(object)
 }
 
+func (s *Session) rememberCreateMembership(retry createRetry, member json.RawMessage) {
+	if s.createMemberships == nil {
+		s.createMemberships = make(map[createRetry]json.RawMessage)
+	}
+	if _, exists := s.createMemberships[retry]; exists {
+		return
+	}
+	if len(s.createRetryOrder) == maxCreateRetries {
+		s.forgetCreateMembership(s.createRetryOrder[0])
+	}
+	s.createMemberships[retry] = member
+	s.createRetryOrder = append(s.createRetryOrder, retry)
+}
+
+func (s *Session) forgetCreateMembership(retry createRetry) {
+	delete(s.createMemberships, retry)
+	if i := slices.Index(s.createRetryOrder, retry); i >= 0 {
+		s.createRetryOrder = slices.Delete(s.createRetryOrder, i, i+1)
+	}
+}
+
 func (s *Session) prepareCreateMembership(ctx context.Context, params map[string]any, scope *model.ScopeSelector) error {
 	if member, explicit := params["membership"].(model.CreateMembership); explicit {
 		if member.Target != nil {
@@ -185,7 +259,11 @@ func (s *Session) prepareCreateMembership(ctx context.Context, params map[string
 	if err != nil {
 		return err
 	}
-	params["membership"] = member
+	raw, err := json.Marshal(member)
+	if err != nil {
+		return err
+	}
+	params["membership"] = json.RawMessage(raw)
 	return nil
 }
 
@@ -549,7 +627,8 @@ func (s *Session) bead(row map[string]any) error {
 }
 
 // RunInput executes one command array per line against the selected core.
-// It stops on the first refusal; earlier committed writes stay committed.
+// After an uncertain automatic create, the next command can retry that write
+// with its printed key. Other failures stop the session.
 // A blocking input must implement io.ReadCloser so cancellation can interrupt
 // its pending read. Finite readers need no additional lifetime handling.
 func (s *Session) RunInput(ctx context.Context, in io.Reader) error {
@@ -563,6 +642,8 @@ func (s *Session) RunInput(ctx context.Context, in io.Reader) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	line := 0
+	var retry *lostCreateResponse
+	var unresolved error
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -575,12 +656,18 @@ func (s *Session) RunInput(ctx context.Context, in io.Reader) error {
 		if err := wire.DecodeInto(scanner.Bytes(), &args); err != nil || len(args) == 0 {
 			return fmt.Errorf("session line %d: expected a nonempty JSON argv array", line)
 		}
-		if err := s.Run(ctx, args); err != nil {
-			return fmt.Errorf("session line %d: %w", line, err)
+		if err := s.run(ctx, args, retry); err != nil {
+			lineErr := fmt.Errorf("session line %d: %w", line, err)
+			if !errors.As(err, &retry) {
+				return lineErr
+			}
+			unresolved = lineErr
+			continue
 		}
+		retry, unresolved = nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return scanner.Err()
+	return errors.Join(unresolved, scanner.Err())
 }

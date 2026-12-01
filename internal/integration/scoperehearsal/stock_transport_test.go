@@ -27,6 +27,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
@@ -1150,6 +1151,7 @@ type cliCreateTransport struct {
 	client.Transport
 	ambiguous     bool
 	ontologyReads int
+	createReply   func([]byte) error
 }
 
 func (tr *cliCreateTransport) RoundTrip(ctx context.Context, request []byte) ([]byte, error) {
@@ -1158,6 +1160,11 @@ func (tr *cliCreateTransport) RoundTrip(ctx context.Context, request []byte) ([]
 		return nil, err
 	}
 	reply, err := tr.Transport.RoundTrip(ctx, request)
+	if err == nil && call.Method == "bead.create" && tr.createReply != nil {
+		if err := tr.createReply(reply); err != nil {
+			return nil, err
+		}
+	}
 	if call.Method != "ontology.get" {
 		return reply, err
 	}
@@ -1304,6 +1311,140 @@ func TestStockCLIScopedCreateMembership(t *testing.T) {
 				t.Fatalf("explicit create did not commit without an ontology read: %s", output.Bytes())
 			}
 		})
+	}
+}
+
+func TestStockCLIScopedCreateReplaysAfterLostResponseAndOntologyEdit(t *testing.T) {
+	ctx := t.Context()
+	const typ = "tracked"
+	path, _, base := migratedShadow(t, 1, func(source *ontology.Source) {
+		// Legacy fixture members keep their original relation. Only the new
+		// type initially requires the optional flag on its membership edge.
+		source.Base.Types[typ] = ontology.Type{Name: "Tracked item", Workflow: "issue"}
+		edge := source.Base.EdgeKinds["attachment"]
+		edge.Properties["flag"] = ontology.Field{Type: "boolean"}
+		source.Base.EdgeKinds["attachment"] = edge
+		relation := source.Base.ScopeRelations["assigned"]
+		relation.SourceTypes = []string{typ}
+		relation.Indexes = nil
+		relation.Membership.Predicates = append(slices.Clone(relation.Membership.Predicates), ontology.ScopePredicate{Property: "flag", Equals: true, Min: 1})
+		source.Base.ScopeRelations[typ] = relation
+	})
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	locator := service.StaticOntologySource(model.RefByID("ontology/test", "0"))
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, DefaultScope: &scope,
+		Ontology: &composition.OntologyConfig{Source: locator},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	admission := rt.Service.ScopeSourceAdmission
+	coverage := ontologyops.NewCoverageBuilder(rt.Store, admission)
+	editor, err := ontologyops.New(rt.Store, rt.Lease, ontologyops.Config{
+		Source: locator, ScopeAdmission: admission, ValidatingPre: ontologyops.NoValidatingPre(),
+		Coverage: coverage, ProtectedApplier: pipeline.New(rt.Store, rt.Lease, pipeline.WithProtectedCoverage(coverage)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var original []byte
+	var editedAt model.Revision
+	var replays int
+	transport := &cliCreateTransport{Transport: inprocess.New(rt.RPC)}
+	transport.createReply = func(reply []byte) error {
+		var response struct {
+			Result json.RawMessage
+			Error  *wire.Error
+			Meta   struct{ Replayed bool } `json:"_meta"`
+		}
+		if err := json.Unmarshal(reply, &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Error != nil && len(original) != 0 {
+			return nil
+		}
+		if response.Error != nil || len(response.Result) == 0 {
+			t.Fatalf("expected committed create result: %s", reply)
+		}
+		decoded, err := wire.DecodeJSON(response.Result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := testJSON(t, decoded)
+		if len(original) != 0 {
+			if !response.Meta.Replayed || !bytes.Equal(result, original) {
+				t.Fatalf("expected the original replay: %s", reply)
+			}
+			replays++
+			return nil
+		}
+		original = result
+
+		// Relax the positive predicate after the commit, before the CLI
+		// receives a response. The committed edge remains valid.
+		relation := base.ScopeRelations[typ]
+		for i, predicate := range relation.Membership.Predicates {
+			if predicate.Property == "flag" {
+				relation.Membership.Predicates[i].Min = 0
+			}
+		}
+		base.ScopeRelations[typ] = relation
+		by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+		plan, err := editor.Plan(ctx, by, ontologyops.PlanRequest{Document: testJSON(t, base)})
+		if err != nil || !plan.Changes.Ready {
+			t.Fatalf("plan predicate change: %+v, %v", plan, err)
+		}
+		applied, err := editor.Apply(ctx, by, ontologyops.ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("e", 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		editedAt = applied.Commit.Revision
+		return io.ErrUnexpectedEOF
+	}
+	newSession := func(out, diagnostic io.Writer) *cli.Session {
+		t.Helper()
+		scoped, err := client.NewScoped(transport, scope, "create-retry")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &cli.Session{Client: scoped, Out: out, Err: diagnostic, JSON: true}
+	}
+
+	key := strings.Repeat("a", 32)
+	args := []string{"create", "--type", typ, "--title", "Lost create", "--idempotency-key", key}
+	line := string(testJSON(t, args)) + "\n"
+	var out, diagnostic bytes.Buffer
+	session := newSession(&out, &diagnostic)
+	if err := session.RunInput(ctx, strings.NewReader(line+line)); err != nil {
+		t.Fatalf("same-session retry: %v", err)
+	}
+	const wantMembership = `{"properties":{"flag":true,"primary":true},"relation":"tracked"}`
+	wantDiagnostic := "write idempotency key: " + key + "\nwrite create membership: " + wantMembership + "\n"
+	if !strings.Contains(diagnostic.String(), wantDiagnostic) || !bytes.Equal(bytes.TrimSpace(out.Bytes()), original) || transport.ontologyReads != 1 || replays != 1 {
+		t.Fatalf("session retry output=%s diagnostic=%s ontology reads=%d replays=%d", out.Bytes(), diagnostic.Bytes(), transport.ontologyReads, replays)
+	}
+	_, printed, _ := strings.Cut(diagnostic.String(), "write create membership: ")
+	membership, _, _ := strings.Cut(printed, "\n")
+
+	// A fresh session without the printed JSON infers a different request.
+	out.Reset()
+	diagnostic.Reset()
+	fresh := newSession(&out, &diagnostic)
+	err = fresh.Run(ctx, args)
+	var refusal *wire.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != "idempotency_key_reused" || !strings.Contains(diagnostic.String(), `write create membership: {"properties":{"primary":true},"relation":"tracked"}`) {
+		t.Fatalf("fresh inference after edit: %v, %s", err, diagnostic.Bytes())
+	}
+	// Explicit recovery wins even over the fresh session's cached inference.
+	if err := fresh.Run(ctx, append(args, "--membership", membership)); err != nil || !bytes.Equal(bytes.TrimSpace(out.Bytes()), original) || transport.ontologyReads != 2 || replays != 2 {
+		t.Fatalf("explicit retry: %v, output=%s ontology reads=%d replays=%d", err, out.Bytes(), transport.ontologyReads, replays)
+	}
+	meta, err := rt.Store.Meta(ctx)
+	if err != nil || meta.Head != editedAt {
+		t.Fatalf("retry advanced the ontology edit head %s: %+v (%v)", editedAt, meta, err)
 	}
 }
 
