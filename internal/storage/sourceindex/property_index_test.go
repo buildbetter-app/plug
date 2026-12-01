@@ -17,6 +17,12 @@ import (
 func TestVerifyImageExcludesOnlyPreCutoverImportedSourceEdges(t *testing.T) {
 	row := driver.Record{Ref: model.RefByID("source/edge/imported", "0"), Kind: "edge", Revision: "7", Body: []byte(`{"from":"one","to":"two","type":"blocks"}`)}
 	id := key(row.Ref)
+	stage := PropertyStage{Sources: map[string]driver.EdgePropertySource{
+		id: {Anchor: row.Ref, Source: row.Ref, BodyDigest: driver.EdgePropertyBodyDigest(row.Body)},
+	}}
+	if _, err := stage.ChangeSource(row, Declaration{}); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("indexed staged provenance mirror: %v", err)
+	}
 	if err := VerifyImage(nil, id, row, "8"); err != nil {
 		t.Fatalf("pre-cutover mirror required an index anchor: %v", err)
 	}

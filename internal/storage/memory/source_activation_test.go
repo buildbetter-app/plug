@@ -97,6 +97,12 @@ func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
 	sourceactivation.EdgeProperties(t, s, sourceLease(t, s))
 }
 
+func TestImportedSourceEdgeCommitFence(t *testing.T) {
+	s := New()
+	defer s.Close()
+	sourceactivation.ImportedSourceEdges(t, s, sourceLease(t, s))
+}
+
 func TestScopeCoverageAcrossReceiptOnlyCheckpointCAS(t *testing.T) {
 	s := New()
 	defer s.Close()

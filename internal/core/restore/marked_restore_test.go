@@ -586,7 +586,7 @@ func markedTestLease(t *testing.T, store driver.Store) driver.ActiveLease {
 	return lease
 }
 
-func publishMarkedCutover(t *testing.T, store driver.Store, lease driver.ActiveLease) ([]byte, model.Revision) {
+func publishMarkedCutover(t *testing.T, store driver.Store, lease driver.ActiveLease, preCutover ...conformance.FixtureChange) ([]byte, model.Revision) {
 	t.Helper()
 	ctx := t.Context()
 	base := ontology.DeclaredDefaultDocument()
@@ -598,10 +598,11 @@ func publishMarkedCutover(t *testing.T, store driver.Store, lease driver.ActiveL
 	oldRef := model.RefByID("ontology", "0")
 	legacyRef := model.RefByID("legacy-issue", "0")
 	h := driver.ChangesetHeader{}
-	if _, err := conformance.Seed(ctx, store, lease, h, []conformance.FixtureChange{
+	first := append([]conformance.FixtureChange{
 		{Ref: oldRef, Kind: "ontology", Op: model.OpCreate, Body: oldBody},
 		{Ref: legacyRef, Kind: "bead", Op: model.OpCreate, Body: legacy},
-	}); err != nil {
+	}, preCutover...)
+	if _, err := conformance.Seed(ctx, store, lease, h, first); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conformance.Seed(ctx, store, lease, h, []conformance.FixtureChange{{Ref: model.RefByID("fixture-config", "0"), Kind: "config", Op: model.OpCreate, Body: []byte(`{}`)}}); err != nil {

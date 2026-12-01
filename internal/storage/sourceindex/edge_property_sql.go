@@ -321,30 +321,32 @@ func (d Dialect) LookupProperty(ctx context.Context, tx SQL, meta driver.Meta, a
 	return out, false, nil
 }
 
-// Executed after record publication inside the same commit. Compare the
-// complete supplied anchor inventory against actual durable final images.
-func (d Dialect) verifyPropertyBuild(ctx context.Context, tx SQL, build *driver.EdgePropertyBuild) error {
+// readMarker observes the final marker inside the graph commit transaction.
+func (d Dialect) readMarker(ctx context.Context, tx SQL) (driver.Record, error) {
 	var marker driver.Record
-	var markerErr error
+	var err error
 	markerKey := key(model.RefByID(model.ScopeMigrationMarkerID, "0"))
-	query := "SELECT r.key,r.data FROM records r JOIN objects o ON o.key=r.key WHERE o.kind IN ('bead','edge')"
 	if d == Postgres {
-		markerErr = tx.QueryRowContext(ctx, "SELECT kind,revision::text FROM plug_postgres.records WHERE key=$1 AND NOT deleted", d.key(markerKey)).
+		err = tx.QueryRowContext(ctx, "SELECT kind,revision::text FROM plug_postgres.records WHERE key=$1 AND NOT deleted", d.key(markerKey)).
 			Scan(&marker.Kind, &marker.Revision)
-		query = "SELECT key,body,kind,CASE WHEN kind='edge' THEN ref END,CASE WHEN kind='edge' THEN revision::text END FROM plug_postgres.records WHERE kind IN ('bead','edge') AND NOT deleted"
 	} else {
 		var raw []byte
-		markerErr = tx.QueryRowContext(ctx, "SELECT data FROM records WHERE key=?", markerKey).Scan(&raw)
-		if markerErr == nil {
-			markerErr = json.Unmarshal(raw, &marker)
+		err = tx.QueryRowContext(ctx, "SELECT data FROM records WHERE key=?", markerKey).Scan(&raw)
+		if err == nil {
+			err = json.Unmarshal(raw, &marker)
 		}
 	}
-	if markerErr != nil && !errors.Is(markerErr, sql.ErrNoRows) {
-		return markerErr
+	if errors.Is(err, sql.ErrNoRows) {
+		return driver.Record{}, nil
 	}
-	cutover, err := PropertyCutover(marker)
-	if err != nil {
-		return err
+	return marker, err
+}
+
+// Compare the complete supplied anchor inventory against durable final images.
+func (d Dialect) verifyPropertyBuild(ctx context.Context, tx SQL, build *driver.EdgePropertyBuild, cutover model.Revision) error {
+	query := "SELECT r.key,r.data FROM records r JOIN objects o ON o.key=r.key WHERE o.kind IN ('bead','edge')"
+	if d == Postgres {
+		query = "SELECT key,body,kind,CASE WHEN kind='edge' THEN ref END,CASE WHEN kind='edge' THEN revision::text END FROM plug_postgres.records WHERE kind IN ('bead','edge') AND NOT deleted"
 	}
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
@@ -397,6 +399,22 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 	if err != nil {
 		return err
 	}
+	marker, err := d.readMarker(ctx, tx)
+	if err != nil {
+		return err
+	}
+	cutover, err := PropertyCutover(marker)
+	if err != nil {
+		return err
+	}
+	if !cutover.IsZero() {
+		for id, after := range records {
+			// Both SQL writers retain the reference and immutable kind on deletes.
+			if err := CheckImportedSourceEdgeMutation(identities[id], after); err != nil {
+				return err
+			}
+		}
+	}
 	build := stage.Build
 	if build == nil {
 		var found int
@@ -418,7 +436,7 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 		if err := build.Base.Check(meta); err != nil {
 			return err
 		}
-		if err := d.verifyPropertyBuild(ctx, tx, build); err != nil {
+		if err := d.verifyPropertyBuild(ctx, tx, build, cutover); err != nil {
 			return err
 		}
 		// PostgreSQL Head serializes graph commits, while checkpoint-only
@@ -506,7 +524,7 @@ func (d Dialect) PublishProperties(ctx context.Context, tx SQL, meta driver.Meta
 			if _, err = tx.ExecContext(ctx, "UPDATE "+d.table("edge_property_facts")+" SET end_revision="+end+" WHERE "+where, b.args...); err != nil {
 				return err
 			}
-			if r == nil || r.Kind != "bead" && r.Kind != "edge" {
+			if r == nil || r.Kind != "bead" && r.Kind != "edge" || IsImportedSourceEdge(*r) {
 				continue
 			}
 			s, err := stage.ChangeSource(*r, decls[id])

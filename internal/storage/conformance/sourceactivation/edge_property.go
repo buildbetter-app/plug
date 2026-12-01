@@ -1,6 +1,7 @@
 package sourceactivation
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -315,5 +316,162 @@ func EdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) 
 		check(both, q, "item/operations,worker-a/team,worker-b/team,workflow:item/fixture/operations", false)
 	}
 	verify(store)
+	t.Run("unmarked_mirror_with_epoch", func(t *testing.T) {
+		mirror := ref(driver.SourcePlaneMirrorIDV1("edge", "demo", "dependencies", "before-cutover"))
+		for _, op := range []model.OpKind{model.OpCreate, model.OpPatch, model.OpDelete} {
+			if _, err := seed(nil, conformance.FixtureChange{Ref: mirror, Kind: "edge", Op: op, Body: body}); err != nil {
+				t.Fatalf("unmarked mirror %s: %v", op, err)
+			}
+		}
+	})
 	return verify
+}
+
+// ImportedSourceEdges exercises ordinary driver commits independently of the
+// migration planner and its coverage checks.
+func ImportedSourceEdges(t *testing.T, store driver.Store, lease driver.ActiveLease) {
+	t.Helper()
+	ctx := t.Context()
+	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
+	mirror := ref(driver.SourcePlaneMirrorIDV1("edge", "fixture", "dependencies", "existing"))
+	newMirror := ref(driver.SourcePlaneMirrorIDV1("edge", "fixture", "dependencies", "new"))
+	standalone := ref("ordinary-scope-edge")
+	marker := conformance.FixtureChange{Ref: ref(model.ScopeMigrationMarkerID), Kind: "migration", Op: model.OpCreate, Body: []byte("{}")}
+	body := []byte(`{"from":"one","to":"two","type":"blocks"}`)
+	revised := []byte(`{"from":"one","to":"three","type":"blocks"}`)
+	seed := func(stage func(driver.EdgePropertyIndexWriter) error, changes ...conformance.FixtureChange) (model.Revision, error) {
+		entry, err := conformance.Seed(ctx, propertyFixtureStore{store, stage}, lease, driver.ChangesetHeader{}, changes)
+		return entry.Revision, err
+	}
+	_, err := seed(nil,
+		conformance.FixtureChange{Ref: mirror, Kind: "edge", Op: model.OpCreate, Body: revised},
+		conformance.FixtureChange{Ref: standalone, Kind: "edge", Op: model.OpCreate, Body: []byte("{}")},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := seed(nil, conformance.FixtureChange{Ref: mirror, Kind: "edge", Op: model.OpPatch, Body: body})
+	if err != nil {
+		t.Fatalf("unmarked mirror revision: %v", err)
+	}
+	meta := func(t *testing.T) driver.Meta {
+		t.Helper()
+		m, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	checkRecords := func(t *testing.T, wantHead model.Revision, marked bool) {
+		t.Helper()
+		m := meta(t)
+		if m.Head != wantHead {
+			t.Fatalf("head = %s, want %s", m.Head, wantHead)
+		}
+		r, err := store.Read(ctx, driver.View{Incarnation: m.Incarnation, At: &wantHead})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		rows, err := r.Get(ctx, []model.Ref{mirror, newMirror, marker.Ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		present := map[string]driver.Record{}
+		for _, row := range rows {
+			present[row.Ref.ID] = row
+		}
+		got := present[mirror.ID]
+		if got.Kind != "edge" || got.Revision != original || !bytes.Equal(got.Body, body) ||
+			present[newMirror.ID].Kind != "" || (present[marker.Ref.ID].Kind == "migration") != marked {
+			t.Fatalf("mirror or marker state changed: %+v", present)
+		}
+	}
+	stageBuild := func(t *testing.T) func(driver.EdgePropertyIndexWriter) error {
+		t.Helper()
+		m := meta(t)
+		return func(w driver.EdgePropertyIndexWriter) error {
+			return w.StageEdgePropertyIndex(ctx, driver.EdgePropertyBuild{
+				Base:           driver.CoreSnapshotExpectation{StoreID: m.StoreID, Incarnation: m.Incarnation, Head: m.Head},
+				OntologyDigest: strings.Repeat("a", 64),
+				Sources: []driver.EdgePropertySource{
+					{Anchor: standalone, Source: standalone, BodyDigest: driver.EdgePropertyBodyDigest([]byte("{}"))},
+				},
+			})
+		}
+	}
+	checkRefusals := func(t *testing.T, marked bool, stage func(driver.EdgePropertyIndexWriter) error, extra ...conformance.FixtureChange) {
+		t.Helper()
+		head := meta(t).Head
+		for _, tc := range []struct {
+			name   string
+			change conformance.FixtureChange
+		}{
+			{"create", conformance.FixtureChange{Ref: newMirror, Kind: "edge", Op: model.OpCreate, Body: body}},
+			{"revise", conformance.FixtureChange{Ref: mirror, Kind: "edge", Op: model.OpPatch, Body: revised}},
+			{"delete", conformance.FixtureChange{Ref: mirror, Kind: "edge", Op: model.OpDelete}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := seed(stage, append([]conformance.FixtureChange{tc.change}, extra...)...); !errors.Is(err, driver.ErrUnsupported) ||
+					!strings.Contains(err.Error(), "cannot change imported source edge") {
+					t.Fatalf("commit bypassed the mirror fence: %v", err)
+				}
+				checkRecords(t, head, marked)
+			})
+		}
+	}
+	t.Run("install_marker", func(t *testing.T) {
+		checkRefusals(t, false, nil, marker)
+		t.Run("with_build", func(t *testing.T) { checkRefusals(t, false, stageBuild(t), marker) })
+	})
+	if _, err := seed(nil, marker); err != nil {
+		t.Fatalf("install marker with retained mirror: %v", err)
+	}
+	t.Run("without_epoch", func(t *testing.T) { checkRefusals(t, true, nil) })
+	t.Run("stage_then_delete", func(t *testing.T) {
+		m := meta(t)
+		tx, err := store.Write(ctx, lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Close()
+		record := driver.LockKey{Kind: driver.LockRecord, Ref: &newMirror}
+		if _, err := tx.Lock(ctx, []driver.LockRequest{{Key: record, Mode: driver.LockUpdate}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Head(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Put(ctx, driver.Record{Ref: newMirror, Kind: "edge", Body: body}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Delete(ctx, newMirror); err != nil {
+			t.Fatal(err)
+		}
+		_, err = tx.Commit(ctx, driver.ChangesetHeader{
+			Incarnation: m.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "system", ID: "storage-fixture"},
+			LockKeys: []driver.LockKey{record}, Changes: []model.ChangeRecord{{Ref: newMirror, Op: model.OpDelete}},
+		})
+		if !errors.Is(err, driver.ErrUnsupported) || !strings.Contains(err.Error(), "cannot change imported source edge") {
+			t.Fatalf("staged mirror tombstone bypassed the commit fence: %v", err)
+		}
+		if err := tx.Close(); err != nil {
+			t.Fatal(err)
+		}
+		checkRecords(t, m.Head, true)
+	})
+	publication := conformance.FixtureChange{Ref: ref("property-publication"), Kind: "ontology", Op: model.OpCreate, Body: []byte("{}")}
+	built, err := seed(stageBuild(t), publication)
+	if err != nil {
+		t.Fatalf("build property index with retained mirror: %v", err)
+	}
+	checkRecords(t, built, true)
+	t.Run("with_epoch", func(t *testing.T) { checkRefusals(t, true, nil) })
+	publication.Op = model.OpPatch
+	t.Run("rebuild", func(t *testing.T) { checkRefusals(t, true, stageBuild(t), publication) })
+	rebuilt, err := seed(stageBuild(t), publication)
+	if err != nil {
+		t.Fatalf("rebuild property index with retained mirror: %v", err)
+	}
+	checkRecords(t, rebuilt, true)
 }

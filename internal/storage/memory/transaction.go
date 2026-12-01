@@ -39,6 +39,7 @@ type transaction struct {
 	closed, locked, hasHead, committing bool
 	acquired                            driver.LockSet
 	records                             map[string]*driver.Record
+	stagedImportedEdgeDeletes           map[string]bool
 	derived                             map[string]driver.LockState
 	selectionAnnotated                  bool
 	blobs                               map[driver.Hash][]byte
@@ -144,6 +145,7 @@ func (t *transaction) finish() {
 	t.base = nil
 	t.acquired = nil
 	t.records = nil
+	t.stagedImportedEdgeDeletes = nil
 	t.nativeRecordSpool = nil
 	t.derived = nil
 	t.blobs = nil
@@ -335,6 +337,13 @@ func (t *transaction) Delete(ctx context.Context, ref driver.Ref) error {
 		if err := t.writable(driver.GraphBlockingSentinelLock); err != nil {
 			return err
 		}
+	}
+	// A staged create followed by Delete has no committed kind to consult.
+	if value != nil && sourceindex.IsImportedSourceEdge(*value) {
+		if t.stagedImportedEdgeDeletes == nil {
+			t.stagedImportedEdgeDeletes = make(map[string]bool)
+		}
+		t.stagedImportedEdgeDeletes[key] = true
 	}
 	t.replaceSourceDeclaration(key, nil)
 	t.records[key] = nil

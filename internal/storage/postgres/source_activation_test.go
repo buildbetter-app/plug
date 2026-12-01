@@ -86,6 +86,11 @@ func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
 	check(openTest(t, dsn))
 }
 
+func TestImportedSourceEdgeCommitFence(t *testing.T) {
+	s := openTest(t, freshDSN(t))
+	sourceactivation.ImportedSourceEdges(t, s, testLease(t, s))
+}
+
 func TestScopeCoverageAcrossReceiptOnlyCheckpointCAS(t *testing.T) {
 	dsn := freshDSN(t)
 	s := openTest(t, dsn)

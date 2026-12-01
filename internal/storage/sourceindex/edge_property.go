@@ -125,7 +125,7 @@ func (s *PropertyStage) StageSource(source driver.EdgePropertySource) error {
 // ChangeSource supplies only the final stage for an ordinary anchor. Raw
 // writes cannot extend certified coverage even if a previous stage existed.
 func (s *PropertyStage) ChangeSource(record driver.Record, d Declaration) (driver.EdgePropertySource, error) {
-	if record.Kind == "edge" && recordimage.IsImportedSourceEdgeID(record.Ref.ID) {
+	if IsImportedSourceEdge(record) {
 		return driver.EdgePropertySource{}, fmt.Errorf("%w: cannot index an imported source edge mutation", driver.ErrUnsupported)
 	}
 	id := key(record.Ref)
@@ -153,6 +153,23 @@ func OrdinaryBuild(b *driver.EdgePropertyBuild) map[string]string {
 	return out
 }
 
+// IsImportedSourceEdge identifies dependency provenance outside the property index.
+func IsImportedSourceEdge(row driver.Record) bool {
+	return row.Kind == "edge" && recordimage.IsImportedSourceEdgeID(row.Ref.ID)
+}
+
+// CheckImportedSourceEdgeMutation protects both the final image and its prior
+// identity. A nil after image represents a staged deletion.
+func CheckImportedSourceEdgeMutation(before driver.Record, after *driver.Record) error {
+	if after != nil && IsImportedSourceEdge(*after) {
+		before = *after
+	}
+	if IsImportedSourceEdge(before) {
+		return fmt.Errorf("%w: cannot change imported source edge %q after cutover", driver.ErrUnsupported, before.Ref.ID)
+	}
+	return nil
+}
+
 // PropertyCutover reads the boundary from the final durable marker row.
 func PropertyCutover(marker driver.Record) (model.Revision, error) {
 	if marker.Kind == "" && marker.Revision == "" {
@@ -167,7 +184,7 @@ func PropertyCutover(marker driver.Record) (model.Revision, error) {
 
 func VerifyImage(pending map[string]string, id string, row driver.Record, cutover model.Revision) error {
 	want, ok := pending[id]
-	if row.Kind == "edge" && recordimage.IsImportedSourceEdgeID(row.Ref.ID) {
+	if IsImportedSourceEdge(row) {
 		if ok || row.Ref.Validate() != nil || !row.Ref.IsID() || !row.Ref.Branch.IsZero() || key(row.Ref) != id ||
 			row.Revision.Validate() != nil || row.Revision.IsZero() || row.Revision.String() != string(row.Revision) {
 			return fmt.Errorf("%w: invalid imported source edge %q in edge index publication", driver.ErrUnsupported, row.Ref.ID)

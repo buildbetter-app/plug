@@ -97,6 +97,12 @@ func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
 	check(openStore(t, ctx, path))
 }
 
+func TestImportedSourceEdgeCommitFence(t *testing.T) {
+	ctx := t.Context()
+	s := openStore(t, ctx, filepath.Join(t.TempDir(), "source-mirror.db"))
+	sourceactivation.ImportedSourceEdges(t, s, getLease(t, ctx, s, driver.LeaseTTL))
+}
+
 func TestScopeCoverageAcrossReceiptOnlyCheckpointCAS(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "receipt-coverage.db")

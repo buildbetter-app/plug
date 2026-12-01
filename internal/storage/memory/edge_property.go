@@ -68,6 +68,25 @@ func checkpointGenerations(checkpoints map[string]driver.Checkpoint) map[string]
 }
 
 func (t *transaction) publishProperties(ctx context.Context, next *state) error {
+	markerKey, err := recordKey(model.RefByID(model.ScopeMigrationMarkerID, "0"))
+	if err != nil {
+		return err
+	}
+	cutover, err := sourceindex.PropertyCutover(next.records[markerKey])
+	if err != nil {
+		return err
+	}
+	if !cutover.IsZero() {
+		for id, after := range t.records {
+			before := t.store.state.records[id]
+			if after == nil && before.Kind == "" && t.stagedImportedEdgeDeletes[id] {
+				before = driver.Record{Ref: t.recordRef(id), Kind: "edge"}
+			}
+			if err := sourceindex.CheckImportedSourceEdgeMutation(before, after); err != nil {
+				return err
+			}
+		}
+	}
 	build := t.propertyStage.Build
 	prior := t.store.state.propertyRoots
 	if build == nil && len(prior) == 0 {
@@ -83,14 +102,6 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 	var extendClosure bool
 	if build != nil {
 		if err := build.Base.Check(t.store.state.meta); err != nil {
-			return err
-		}
-		markerKey, err := recordKey(model.RefByID(model.ScopeMigrationMarkerID, "0"))
-		if err != nil {
-			return err
-		}
-		cutover, err := sourceindex.PropertyCutover(next.records[markerKey])
-		if err != nil {
 			return err
 		}
 		pending := sourceindex.OrdinaryBuild(build)
@@ -200,7 +211,7 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			if _, ok := root.anchors[anchor]; ok {
 				removals = append(removals, anchor)
 			}
-			if r == nil || r.Kind != "bead" && r.Kind != "edge" {
+			if r == nil || r.Kind != "bead" && r.Kind != "edge" || sourceindex.IsImportedSourceEdge(*r) {
 				continue
 			}
 			decl := t.sourceDeclarations[id]

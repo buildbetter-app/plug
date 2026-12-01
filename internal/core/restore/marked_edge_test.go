@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
 )
@@ -134,6 +136,136 @@ func TestMarkedNativeRestoreRejectsMalformedEdgeHistory(t *testing.T) {
 				var refusal *model.Error
 				if !errors.As(err, &refusal) || !strings.Contains(refusal.Data.Hint, tc.hint) {
 					t.Fatalf("unexpected edge refusal: %#v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestMarkedNativeRestorePreservesOnlyPreCutoverImportedEdges(t *testing.T) {
+	ctx := t.Context()
+	source := memory.New()
+	defer source.Close()
+	ref := model.RefByID(driver.SourcePlaneMirrorIDV1("edge", "fixture", "dependencies", "legacy"), "0")
+	body := []byte(`{"from":"legacy-issue","to":"other","type":"blocks"}`)
+	lease := markedTestLease(t, source)
+	_, cutover := publishMarkedCutover(t, source, lease, conformance.FixtureChange{Ref: ref, Kind: "edge", Op: model.OpCreate, Body: body})
+	post, err := conformance.Seed(ctx, source, lease, driver.ChangesetHeader{Principal: markedOwner}, []conformance.FixtureChange{
+		{Ref: model.RefByID("fixture-config", "0"), Kind: "config", Op: model.OpPatch, Body: []byte(`{"after":true}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const original = model.Revision("1")
+	data, _, err := restore.Dump(ctx, source, "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("pre_cutover", func(t *testing.T) {
+		target := memory.New()
+		defer target.Close()
+		archive, err := dumpformat.Read(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest, hash := manifestForRestore(t, archive)
+		manager := restore.NewManager(target, markedTestLease(t, target), trustedPresenceVerifier())
+		proof := restore.Presence(presence)
+		session, err := manager.BeginAs(t.Context(), markedOwner, manifest, "full", proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.ChunkAs(t.Context(), markedOwner, session.RestoreID, 0, data, sha(data), proof); err != nil {
+			t.Fatal(err)
+		}
+		done, err := manager.Finish(t.Context(), session.RestoreID, hash, markedOwner, model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: "marked-mirror"}, proof)
+		if err != nil || done.State != "complete" {
+			t.Fatalf("restore retained dependency mirror: %+v, %v", done, err)
+		}
+		r, err := target.Read(t.Context(), driver.View{Incarnation: done.Incarnation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		rows, err := r.Get(t.Context(), []model.Ref{ref})
+		if err != nil || len(rows) != 1 || rows[0].Kind != "edge" || rows[0].Revision != original || !bytes.Equal(rows[0].Body, body) {
+			t.Fatalf("restored dependency mirror: %+v, %v", rows, err)
+		}
+	})
+
+	for _, at := range []model.Revision{cutover, post.Revision} {
+		for _, op := range []model.OpKind{model.OpPatch, model.OpDelete} {
+			t.Run(at.String()+"/"+string(op), func(t *testing.T) {
+				marshal := func(value any) []byte {
+					t.Helper()
+					raw, err := json.Marshal(value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return raw
+				}
+				changed := []byte(`{"from":"legacy-issue","to":"replacement","type":"blocks"}`)
+				deleted := op == model.OpDelete
+				version := driver.Version{Ref: ref, Revision: at, Deleted: deleted, Principal: markedOwner, CreatedAt: post.Time}
+				if !deleted {
+					version.Patch = marshal([]map[string]any{{"op": "replace", "path": "", "value": json.RawMessage(changed)}})
+				}
+				forged := rewriteMarkedMembers(t, data, map[string]func([]byte) []byte{
+					"versions.ndjson": func(raw []byte) []byte {
+						return bytes.Join([][]byte{bytes.TrimSuffix(raw, []byte{'\n'}), marshal(version), nil}, []byte{'\n'})
+					},
+					"changesets.ndjson": func(raw []byte) []byte {
+						lines := bytes.Split(raw, []byte{'\n'})
+						for i, line := range lines {
+							if len(line) == 0 {
+								continue
+							}
+							var set model.Changeset
+							if err := json.Unmarshal(line, &set); err != nil {
+								t.Fatal(err)
+							}
+							if set.Revision == at {
+								set.Changes = append(set.Changes, model.ChangeRecord{Ref: ref, Op: op, FromRevision: original})
+								lines[i] = marshal(set)
+								return bytes.Join(lines, []byte{'\n'})
+							}
+						}
+						t.Fatalf("no changeset at %s", at)
+						return nil
+					},
+					"records/native.ndjson": func(raw []byte) []byte {
+						lines := bytes.Split(raw, []byte{'\n'})
+						for i, line := range lines {
+							if len(line) == 0 {
+								continue
+							}
+							var image struct {
+								Ref      model.Ref       `json:"ref"`
+								Kind     string          `json:"kind"`
+								Revision model.Revision  `json:"revision"`
+								Body     json.RawMessage `json:"body"`
+							}
+							if err := json.Unmarshal(line, &image); err != nil {
+								t.Fatal(err)
+							}
+							if image.Ref.ID == ref.ID {
+								if deleted {
+									lines = append(lines[:i], lines[i+1:]...)
+								} else {
+									image.Revision, image.Body = at, changed
+									lines[i] = marshal(image)
+								}
+								return bytes.Join(lines, []byte{'\n'})
+							}
+						}
+						t.Fatal("missing mirror in head image")
+						return nil
+					},
+				})
+				err := assertMarkedRestoreRefusal(t, forged, "restore_violation")
+				var refusal *model.Error
+				if !errors.As(err, &refusal) || !strings.Contains(refusal.Data.Hint, "revised at or after cutover") {
+					t.Fatalf("unexpected mirror refusal: %v", err)
 				}
 			})
 		}
