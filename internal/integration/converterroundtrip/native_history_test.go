@@ -16,6 +16,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
@@ -402,6 +403,76 @@ func TestFullSourceHistoryPublishesOriginalProjectCatalogsAndRecovers(t *testing
 			}
 			assertProjectHistoryReadback(t, store, report, profile)
 		})
+	}
+}
+
+func TestNativeRestoreRecoversFullImportCheckpointOrigin(t *testing.T) {
+	ctx := t.Context()
+	source, lease, _ := openIdentityTarget(t, "sqlite")
+	data := mergedNativeHistory(t)
+	plan := nativeHistoryPlan(t, data, source, lease)
+	profile, err := BindSourceImport(ctx, bytes.NewReader(data), driver.RestoreImportProfile{
+		Admission: driver.RestoreImportAdmission{
+			Mode: "authenticated", Actor: model.PrincipalRef{Kind: "user", ID: "restore-admin"},
+			Authority: "restore-admin", AdmissionDigest: strings.Repeat("a", 64),
+		},
+		SourceStoreID: driver.StoreID(plan.SourceStoreID), Method: "offline.restore.import",
+		IdempotencyKey: strings.Repeat("b", 32), ArchiveDigest: plan.ArchiveSHA256,
+		HistoryMode: driver.RestoreHistoryModeFull, HistoryTime: time.Now().UTC().Format(time.RFC3339Nano),
+	}, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported, err := RestoreImportWithLease(ctx, bytes.NewReader(data), source, lease, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := imported.SourceOriginSHA256()
+	if want == "" {
+		t.Fatal("full import did not verify its original checkpoint")
+	}
+	defer imported.Close()
+
+	var native bytes.Buffer
+	manifest, err := restore.WriteNativeHead(ctx, source, &native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, targetLease, reopen := openIdentityTarget(t, "sqlite")
+	restoreNativeHeadForTest(t, ctx, target, targetLease, native.Bytes(), manifest)
+	target, targetLease = reopen()
+	retained := driver.WithRetainedSourceRead(ctx)
+	bound, recovered, found, err := RecoverBoundSourceImport(retained, target)
+	if err != nil || !found || bound.HistoryMode != driver.RestoreHistoryModeFull ||
+		recovered.Receipt == nil || recovered.Receipt.RequestHash != "" || recovered.SourceOriginSHA256() != want {
+		t.Fatalf("native full-import recovery: found=%t, origin=%q, want=%q, err=%v", found, recovered.SourceOriginSHA256(), want, err)
+	}
+	defer recovered.Close()
+
+	// Advance the checkpoint without changing the protected origin envelope.
+	// Initial-generation hash validation would otherwise reject the mutation
+	// before it reaches the immutable source comparison.
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(target, targetLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const namespace = driver.SourcePlaneWorkflowNamespaceV1
+	checkpoint, err := checkpoints.LoadCheckpoint(ctx, namespace)
+	if err != nil || checkpoint.Generation == 0 {
+		t.Fatalf("native restore did not retain the checkpoint: %v", err)
+	}
+	tampered := bytes.Replace(checkpoint.Payload, []byte(`"schema":"workflow/source-state/1"`), []byte(`"schema":"workflow/source-state/2"`), 1)
+	if bytes.Equal(tampered, checkpoint.Payload) {
+		t.Fatal("fixture is missing the immutable source schema")
+	}
+	if _, err := checkpoints.SaveCheckpoint(ctx, targetLease, namespace, checkpoint.Generation, tampered); err != nil {
+		t.Fatal(err)
+	}
+	_, refused, _, err := RecoverBoundSourceImport(retained, target)
+	defer refused.Close()
+	var mismatch driver.ErrRestoreBindingMismatch
+	if !errors.As(err, &mismatch) || mismatch.Field != "source.originDigest" || refused.SourceOriginSHA256() != "" {
+		t.Fatalf("native recovery accepted the tampered checkpoint: %v", err)
 	}
 }
 

@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
-
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -176,20 +176,30 @@ func makePlan(ctx context.Context, store driver.Store, spec specification, timin
 	return prepared{plan: plan, identities: identities, batch: changes, cfg: cfg, source: source, target: snap, publication: pub}, nil
 }
 
-func scanProvider(ctx context.Context, store driver.Store, inventory driver.CheckpointInventory, head driver.CoreSnapshotExpectation) (workflow.ScopeCheckpointInventory, driver.CheckpointSources, error) {
+func scanProvider(ctx context.Context, store driver.Store, inventory driver.CheckpointInventory, head driver.CoreSnapshotExpectation) (_ workflow.ScopeCheckpointInventory, _ driver.CheckpointSources, err error) {
 	var empty workflow.ScopeCheckpointInventory
-	profile, report, bound, err := converterroundtrip.RecoverBoundSourceImport(ctx, store)
+	// The import receipt remains provenance after ordinary replay expires.
+	retained := driver.WithRetainedSourceRead(ctx)
+	profile, report, bound, err := converterroundtrip.RecoverBoundSourceImport(retained, store)
 	if err != nil {
 		return empty, driver.CheckpointSources{}, err
 	}
 	var admission *workflow.ScopeSourceAdmission
 	if bound {
+		defer func() {
+			if closeErr := report.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+			if report.Archive != nil && report.Archive.HasNativeDelta() {
+				report.Archive.ReleaseNativeDecoded()
+			}
+		}()
 		if profile.SourcePlanes == nil || report.SourcePlanes == nil || len(report.SourcePlanes.Providers) != 1 {
 			return empty, driver.CheckpointSources{}, fmt.Errorf("incomplete installed source binding")
 		}
 		admission = &workflow.ScopeSourceAdmission{Binding: report.SourcePlanes.Providers[0], Plan: *profile.SourcePlanes, OriginSHA256: report.SourceOriginSHA256()}
 	}
-	provider, err := workflow.ScanScopeCutoverCheckpoint(ctx, inventory, head, admission)
+	provider, err := workflow.ScanScopeCutoverCheckpoint(retained, inventory, head, admission)
 	if err != nil {
 		return empty, driver.CheckpointSources{}, err
 	}

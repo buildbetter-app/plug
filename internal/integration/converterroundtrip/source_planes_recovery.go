@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/sourceprovenance"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
@@ -193,23 +194,31 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 		} else {
 			// Preserve historical reverse for archives containing provenance
 			// alone and for the full-history source replay contract.
+			var current json.RawMessage
 			if cp.Generation != 0 {
-				if _, err := recoverWorkflowCheckpoint(cp, binding.Providers[0]); err != nil {
+				current, err = recoverWorkflowCheckpoint(cp, binding.Providers[0])
+				if err != nil {
 					return Report{}, nil, err
 				}
 			}
 			if source.archive == nil {
 				return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.archive"}
 			}
+			work, release := source.archive.NativeDeltaAccountingScope()
+			defer release()
 			logical := source.logical
 			if logical == nil {
-				work, release := source.archive.NativeDeltaAccountingScope()
-				defer release()
 				image, prepErr := prepareSourceArchive(ctx, work, bound, true)
 				if prepErr != nil {
 					return Report{}, nil, prepErr
 				}
 				logical = image.LogicalImage()
+			}
+			if cp.Generation != 0 {
+				report.sourceOriginSHA256, err = verifyRecoveredSourceOrigin(ctx, work, logical, current)
+				if err != nil {
+					return Report{}, nil, err
+				}
 			}
 			report.Archive, report.SourcePlanes, report.collection = source.archive, &binding, source.collection
 			keepArchive = true
@@ -268,6 +277,16 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 		}
 		logical = image.LogicalImage()
 	}
+	report.sourceOriginSHA256, err = verifyRecoveredSourceOrigin(ctx, work, logical, current)
+	if err != nil {
+		return Report{}, nil, err
+	}
+	report.Archive, report.SourcePlanes, report.collection = archive, &binding, source.collection
+	keepArchive = true
+	return report, current, nil
+}
+
+func verifyRecoveredSourceOrigin(ctx context.Context, work *dumpformat.Archive, admitted, current []byte) (string, error) {
 	// The verifier borrows each image. Admit the hex commitments that are
 	// live together for the comparison, not reverse decoding/index scratch.
 	digest := func(logical []byte) (string, error) {
@@ -279,21 +298,18 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 		}
 		return sourceprovenance.SourceOriginDigest(ctx, logical)
 	}
-	initialDigest, err := digest(logical)
+	initialDigest, err := digest(admitted)
 	if err != nil {
-		return Report{}, nil, sourceInspectionFailure(err, driver.ErrRestoreBindingMismatch{Field: "source.reverseImage"})
+		return "", sourceInspectionFailure(err, driver.ErrRestoreBindingMismatch{Field: "source.reverseImage"})
 	}
 	currentDigest, err := digest(current)
 	if err != nil {
-		return Report{}, nil, sourceInspectionFailure(err, driver.ErrRestoreBindingMismatch{Field: "source.reverseImage"})
+		return "", sourceInspectionFailure(err, driver.ErrRestoreBindingMismatch{Field: "source.reverseImage"})
 	}
 	if initialDigest == "" || initialDigest != currentDigest {
-		return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.originDigest"}
+		return "", driver.ErrRestoreBindingMismatch{Field: "source.originDigest"}
 	}
-	report.sourceOriginSHA256 = currentDigest
-	report.Archive, report.SourcePlanes, report.collection = archive, &binding, source.collection
-	keepArchive = true
-	return report, current, nil
+	return currentDigest, nil
 }
 
 // The origin is immutable, while generation and live logical image can advance.

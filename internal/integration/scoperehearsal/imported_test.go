@@ -3,7 +3,9 @@ package scoperehearsal
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/core/sourceprovenance"
 	"github.com/buildbetter-app/plugs/internal/integration/graphcertfixture"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -39,11 +42,13 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 	defer archive.ReleaseNativeDecoded()
 	project := archive.Manifest().Projects[0].Prefix
 	profile := graphcertfixture.Plan(t, archive, driver.CheckpointLifetimeRestart)
+	const importMethod, importKey = "offline.restore.import", "0011223344556677889900aabbccddee"
+	owner := model.PrincipalRef{Kind: "user", ID: "restore-admin"}
 	request := map[string]any{
 		"format": "plug-native-receiving-request/1", "archive_sha256": archive.SHA256(),
 		"source_store_id": archive.Manifest().StoreID, "projects": []string{project},
-		"admission":       driver.RestoreImportAdmission{Mode: "authenticated", Actor: model.PrincipalRef{Kind: "user", ID: "restore-admin"}, Authority: "restore-admin", AdmissionDigest: graphcertfixture.Hash([]byte("scope-import-test"))},
-		"idempotency_key": "0011223344556677889900aabbccddee", "source_plan": profile,
+		"admission":       driver.RestoreImportAdmission{Mode: "authenticated", Actor: owner, Authority: "restore-admin", AdmissionDigest: graphcertfixture.Hash([]byte("scope-import-test"))},
+		"idempotency_key": importKey, "source_plan": profile, "restore_mode": "full",
 	}
 	req := filepath.Join(dir, "request.json")
 	if err := os.WriteFile(req, testJSON(t, request), 0600); err != nil {
@@ -60,6 +65,11 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 		t.Fatalf("receive disposable source: %v: %s", err, output)
 	}
 
+	issuer, err := driver.PrincipalKey(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ageImportedReceipt(t, backup, issuer, importMethod, importKey)
 	store := openSQLite(t, backup)
 	meta, err := store.Meta(ctx)
 	if err != nil {
@@ -68,6 +78,25 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 	reader, err := store.Read(ctx, driver.View{At: &meta.Head, Incarnation: meta.Incarnation})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if replay, err := reader.IdempotencyByKey(ctx, issuer, "", importMethod, importKey); err != nil || replay != nil {
+		t.Fatalf("ordinary replay returned the aged fixture receipt: found=%t, err=%v", replay != nil, err)
+	}
+	retained, err := driver.ReadNativeReverseReceipt(driver.WithRetainedSourceRead(ctx), reader, issuer, "", importMethod, importKey, nil)
+	if err != nil || retained == nil || retained.RequestHash == "" || retained.Commit.Revision != meta.Head {
+		t.Fatalf("original full import receipt unavailable after expiry: %v", err)
+	}
+	checkpoint, err := store.(driver.CheckpointStore).LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, logical, err := driver.ReadSourcePlaneCheckpointEnvelope(checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, err := sourceprovenance.SourceOriginDigest(ctx, logical)
+	if err != nil || origin == "" {
+		t.Fatalf("invalid fixture checkpoint origin: %v", err)
 	}
 	rows, err := reader.Get(ctx, []model.Ref{model.RefByID("ontology/beads-import", "0")})
 	if err != nil || len(rows) != 1 {
@@ -161,15 +190,25 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 		t.Fatal(err)
 	}
 	var result bytes.Buffer
-	if err := Run(ctx, []string{"-sqlite-backup", backup, "-spec", specPath, "-out", filepath.Join(dir, "trial")}, &result); err != nil {
+	budget := dumpformat.NewNativeDeltaBudget(0)
+	if err := Run(dumpformat.WithNativeDeltaBudget(ctx, budget), []string{"-sqlite-backup", backup, "-spec", specPath, "-out", filepath.Join(dir, "trial")}, &result); err != nil {
 		t.Fatal(err)
+	}
+	if usage := budget.Usage(); usage.PeakAccountedDecodedBytes == 0 || usage.CurrentAccountedDecodedBytes != 0 {
+		t.Fatalf("rehearsal archive accounting: peak=%d retained=%d", usage.PeakAccountedDecodedBytes, usage.CurrentAccountedDecodedBytes)
 	}
 	var receipt report
 	if err := json.Unmarshal(result.Bytes(), &receipt); err != nil {
 		t.Fatal(err)
 	}
 	pins := receipt.Commitment.Pins.Providers
-	if len(pins) != 1 || pins[0].Generation == 0 || pins[0].OriginDigest == "" || pins[0].InventoryDigest == "" || receipt.Memberships != len(profile.Entities) {
+	head, err := meta.Head.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pins) != 1 || pins[0].Generation != checkpoint.Generation || pins[0].OriginDigest != origin ||
+		pins[0].InventoryDigest == "" || receipt.Memberships != len(profile.Entities) ||
+		receipt.Commitment.Revision != head+1 || receipt.Commitment.PlanDigest == "" {
 		t.Fatalf("reopened migration lost provider or memberships: %+v", receipt)
 	}
 	t.Run("warm ordinary close", func(t *testing.T) {
@@ -243,4 +282,20 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 			t.Fatalf("warm source close closure: %+v, %v", image, err)
 		}
 	})
+}
+
+func ageImportedReceipt(t *testing.T, path, issuer, method, key string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := string(driver.ReceiptScopeKey(issuer, "", method, key))
+	result, err := db.ExecContext(t.Context(), "UPDATE replays SET created=? WHERE scope=?", time.Now().Add(-2*driver.IdempotencyWindow-time.Second).UnixNano(), scope)
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		t.Fatalf("aged %d import receipts, want one: %v", count, err)
+	}
 }
