@@ -6,23 +6,31 @@ import (
 	"unicode/utf8"
 )
 
+func labelStrings(value any) ([]string, bool) {
+	switch values := value.(type) {
+	case []string:
+		return values, true
+	case []any:
+		labels := make([]string, len(values))
+		for i, value := range values {
+			label, ok := value.(string)
+			if !ok {
+				return nil, false
+			}
+			labels[i] = label
+		}
+		return labels, true
+	default:
+		return nil, false
+	}
+}
+
 // labelSet keeps exact nonempty values. The limit matches the source-pinned
 // VARCHAR contract in Unicode scalars, not UTF-8 bytes. The input is never
 // modified: callers and earlier pending parent images may share its slices.
 func labelSet(value any) ([]string, error) {
-	labels := []string{}
-	switch values := value.(type) {
-	case []string:
-		labels = append(labels, values...)
-	case []any:
-		for _, value := range values {
-			label, ok := value.(string)
-			if !ok {
-				return nil, failure("invalid_params", "labels must be an array of strings")
-			}
-			labels = append(labels, label)
-		}
-	default:
+	labels, ok := labelStrings(value)
+	if !ok {
 		return nil, failure("invalid_params", "labels must be an array of strings")
 	}
 	set := make(map[string]bool, len(labels))
@@ -79,6 +87,13 @@ func (p *prepared) inheritLabels(ctx context.Context, child *pending) error {
 	var source any = parent.doc.Labels
 	if fields, present := parent.doc.Fields["labels"]; present {
 		source = fields
+		if parent.doc.Name != "" {
+			parentLabels, ok := labelStrings(fields)
+			if !ok {
+				return nil
+			}
+			source = parentLabels
+		}
 	}
 	labels, err := labelSet(source)
 	if err != nil {
@@ -87,6 +102,15 @@ func (p *prepared) inheritLabels(ctx context.Context, child *pending) error {
 	if len(labels) == 0 {
 		return nil
 	}
-	labels = append(labels, child.doc.Labels...)
-	return setLabels(child, labels, "request")
+	// applyFields keeps a named child's own labels in its ontology fields.
+	// Other field shapes belong to the ontology and are preserved as written.
+	own := child.doc.Labels
+	if field, present := child.doc.Fields["labels"]; child.doc.Name != "" && present {
+		var ok bool
+		own, ok = labelStrings(field)
+		if !ok {
+			return nil
+		}
+	}
+	return setLabels(child, append(labels, own...), "request")
 }

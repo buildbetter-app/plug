@@ -771,7 +771,7 @@ func (s *Service) validateCursor(cursor *Cursor, by model.PrincipalRef, agent, v
 	if cursor == nil {
 		return nil
 	}
-	if cursor.Version != 1 || cursor.Method != "view.run" || cursor.Incarnation == "" || cursor.Incarnation != incarnation || cursor.ViewID != viewID || cursor.DefinitionDigest != definitionDigest || cursor.Revision.Validate() != nil || cursor.Revision.String() == "<invalid integer>" {
+	if cursor.Version != CursorVersion || cursor.Method != "view.run" || cursor.Incarnation == "" || cursor.Incarnation != incarnation || cursor.ViewID != viewID || cursor.DefinitionDigest != definitionDigest || cursor.Revision.Validate() != nil || cursor.Revision.String() == "<invalid integer>" {
 		return failure("cursor_invalid", "cursor does not match the view request")
 	}
 	if (stale == nil) != (cursor.StaleCutoff == nil) || cursor.StaleCutoff != nil && cursor.StaleCutoff.IsZero() {

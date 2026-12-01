@@ -587,7 +587,7 @@ func stalePage(queryOrder, candidates []stored, authorized map[string]bool, star
 
 func (s *Service) nextCursor(by model.PrincipalRef, agent, viewID, definitionDigest, scopeDigest string, asOf AsOf, index uint64, cutoff *time.Time, staleResumeDigest string) *Cursor {
 	principal, _ := principalDigest(by, agent)
-	return &Cursor{Version: 1, Method: "view.run", PrincipalDigest: principal, DefinitionDigest: definitionDigest, ScopeDigest: scopeDigest, ViewID: viewID, OntologyRevision: s.cfg.OntologyRevision, Incarnation: asOf.Incarnation, Revision: asOf.Revision, Index: index, StaleResumeDigest: staleResumeDigest, StaleCutoff: cutoff}
+	return &Cursor{Version: CursorVersion, Method: "view.run", PrincipalDigest: principal, DefinitionDigest: definitionDigest, ScopeDigest: scopeDigest, ViewID: viewID, OntologyRevision: s.cfg.OntologyRevision, Incarnation: asOf.Incarnation, Revision: asOf.Revision, Index: index, StaleResumeDigest: staleResumeDigest, StaleCutoff: cutoff}
 }
 
 func (s *Service) typeSummaryResult(ctx context.Context, candidates, rows []stored, authorized map[string]bool, pending map[string]ReadinessState, definition Definition, asOf AsOf) (Result, error) {

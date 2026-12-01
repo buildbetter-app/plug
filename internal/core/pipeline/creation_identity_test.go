@@ -281,6 +281,54 @@ func TestScopeMembershipCannotCreateOrConsumeAnIDBeforeMigration(t *testing.T) {
 	}
 }
 
+func TestMarkedChildPersistsInheritedAndOwnLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		parent     any
+		child      any
+		wantField  string
+		wantLabels []string
+	}{
+		{"string lists", []string{"shared", "parent"}, []any{"shared", "own", "", "own"}, `["own","parent","shared"]`, []string{"own", "parent", "shared"}},
+		{"custom child object", []string{"parent"}, map[string]any{"color": "blue"}, `{"color":"blue"}`, nil},
+		{"mixed child list", []string{"parent"}, []any{"own", 42}, `["own",42]`, nil},
+		{"custom parent object", map[string]any{"color": "blue"}, []string{"own"}, `["own"]`, []string{"own"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setup(t)
+			w := h.writer(WithCreationIdentity(markedIdentity, nil))
+			parent := namedOp("parent")
+			parent.Create.Fields["labels"] = tc.parent
+			created := apply(t, w, model.ChangeSet{Ops: []model.Op{parent}}, meta(882))
+			parentRef := created.Results[0].Ref
+			child := namedOp("child")
+			child.Create.Parent = &parentRef
+			child.Create.Fields["labels"] = tc.child
+			created = apply(t, w, model.ChangeSet{Ops: []model.Op{child}}, meta(883))
+			rows, err := h.read(t).Get(t.Context(), []model.Ref{created.Results[0].Ref})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("read committed child: %+v, %v", rows, err)
+			}
+			body := rows[0].Body
+			var envelope struct {
+				Fields map[string]json.RawMessage
+				Labels json.RawMessage
+				Name   string
+			}
+			if err := json.Unmarshal(body, &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if envelope.Name == "" || envelope.Labels != nil || string(envelope.Fields["labels"]) != tc.wantField {
+				t.Fatalf("marked child body = %s, want fields.labels = %s and no top-level labels", body, tc.wantField)
+			}
+			doc, err := DecodeDocument(body)
+			if err != nil || !reflect.DeepEqual(doc.Labels, tc.wantLabels) {
+				t.Fatalf("child labels = %#v, want %#v (err=%v)", doc.Labels, tc.wantLabels, err)
+			}
+		})
+	}
+}
+
 func TestDecodeNamedNodeLabelsKeepCanonicalBody(t *testing.T) {
 	for _, tc := range []struct {
 		name, fields string

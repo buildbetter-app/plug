@@ -36,7 +36,7 @@ func NewCursorCodec(key []byte) (*CursorCodec, error) {
 }
 
 func (c *CursorCodec) Encode(cursor *viewops.Cursor) (string, error) {
-	if c == nil || cursor == nil || cursor.Version != 1 || cursor.Method != "view.run" {
+	if c == nil || cursor == nil || cursor.Version != viewops.CursorVersion || cursor.Method != "view.run" {
 		return "", fmt.Errorf("invalid view cursor")
 	}
 	body, err := json.Marshal(cursor)
@@ -74,7 +74,7 @@ func (c *CursorCodec) Decode(token string) (*viewops.Cursor, error) {
 		return nil, cursorInvalid()
 	}
 	var cursor viewops.Cursor
-	if err := json.Unmarshal(body, &cursor); err != nil || cursor.Version != 1 || cursor.Method != "view.run" || cursor.Incarnation == "" || cursor.Revision.Validate() != nil {
+	if err := json.Unmarshal(body, &cursor); err != nil || cursor.Version != viewops.CursorVersion || cursor.Method != "view.run" || cursor.Incarnation == "" || cursor.Revision.Validate() != nil {
 		return nil, cursorInvalid()
 	}
 	return &cursor, nil

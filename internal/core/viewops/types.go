@@ -250,6 +250,10 @@ type AsOf struct {
 	Incarnation string         `json:"incarnation,omitempty"`
 }
 
+// CursorVersion binds a continuation to the evaluator's candidate stream and
+// ordering. Version 2 resolves migrated titles and labels during evaluation.
+const CursorVersion = 2
+
 // Cursor is trusted only after viewrpc verifies its signature. Core still
 // checks every binding field before using the position.
 type Cursor struct {

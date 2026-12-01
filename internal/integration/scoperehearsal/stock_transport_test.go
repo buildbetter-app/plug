@@ -3,6 +3,9 @@ package scoperehearsal
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1145,7 +1148,9 @@ func markClaimable(source *ontology.Source) {
 func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
 	ctx := t.Context()
 	const id, title, slug = "zz-task", "Alpha task", "alpha-task"
-	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+	// Age both migrated versions for stale paging before updating the slug.
+	cutoverTime := time.Now().UTC().AddDate(0, 0, -2)
+	path, _, _ := migratedShadowAt(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
 		writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithIDGenerator(func() (string, error) {
 			return id, nil
 		}))
@@ -1157,10 +1162,11 @@ func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
 			t.Fatal(err)
 		}
 		return 1, 1
-	}, markClaimable)
+	}, false, cutoverTime, markClaimable)
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	signingKey := []byte(strings.Repeat("k", 32))
 	rt, err := composition.Open(ctx, composition.Config{
-		Driver: "sqlite", DSN: path, DefaultScope: &scope,
+		Driver: "sqlite", DSN: path, DefaultScope: &scope, CursorKey: signingKey,
 		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
 	})
 	if err != nil {
@@ -1189,6 +1195,89 @@ func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
 				t.Fatalf("%s: %s (%v)", method, result.JSON, err)
 			}
 		}
+	}
+
+	for _, tc := range []struct {
+		name           string
+		grouped, stale bool
+	}{
+		{"ordinary", false, false},
+		{"grouped", true, false},
+		{"stale", false, true},
+		{"grouped stale", true, true},
+	} {
+		t.Run("cursor/"+tc.name, func(t *testing.T) {
+			definition := map[string]any{
+				"filter": map[string]any{"types": []string{"issue"}},
+				"fields": []string{"id"}, "sort": []string{"title"}, "budgetTokens": 1,
+			}
+			if tc.grouped {
+				definition["groupBy"] = []string{"type"}
+			}
+			type page struct {
+				Items      []service.Bead
+				Groups     []struct{ Items []service.Bead }
+				NextCursor string
+				AsOf       json.RawMessage
+			}
+			checkItem := func(p page, want string) {
+				t.Helper()
+				items := p.Items
+				if tc.grouped {
+					if len(p.Groups) != 1 || len(items) != 0 {
+						t.Fatalf("expected one group and no top-level items: %+v", p)
+					}
+					items = p.Groups[0].Items
+				}
+				if len(items) != 1 || items[0].ID != want {
+					t.Fatalf("page items = %+v, want %s", items, want)
+				}
+			}
+			params := map[string]any{"definition": definition}
+			if tc.stale {
+				params["stale"] = map[string]any{"days": 1}
+			}
+			var first page
+			call(t, "view.run", params, "", &first)
+			checkItem(first, id)
+
+			// The old evaluator emitted task-1 first. Recreate its version-1
+			// cursor with the retained key and the fresh cursor's request bindings.
+			parts := strings.Split(first.NextCursor, ".")
+			if len(parts) != 3 || parts[0] != "v1" {
+				t.Fatalf("missing or malformed continuation: %q", first.NextCursor)
+			}
+			body, err := base64.RawURLEncoding.DecodeString(parts[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(body, &payload); err != nil {
+				t.Fatal(err)
+			}
+			payload["version"] = json.RawMessage(`1`)
+			if tc.stale {
+				resume := sha256.Sum256([]byte("task-1"))
+				payload["staleResume"] = testJSON(t, fmt.Sprintf("%x", resume))
+			}
+			body = testJSON(t, payload)
+			mac := hmac.New(sha256.New, signingKey)
+			_, _ = mac.Write(body)
+			params["cursor"] = "v1." + base64.RawURLEncoding.EncodeToString(body) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+			_, err = selected.Call(ctx, "view.run", params, "")
+			var remote *wire.Error
+			if !errors.As(err, &remote) || remote.Data.Code != "cursor_invalid" {
+				t.Fatalf("pre-fix cursor: got %v, want cursor_invalid", err)
+			}
+
+			var second page
+			params["cursor"] = first.NextCursor
+			call(t, "view.run", params, "", &second)
+			checkItem(second, "task-1")
+			if second.NextCursor != "" || !bytes.Equal(first.AsOf, second.AsOf) {
+				t.Fatalf("expected final page at %s, got %+v", first.AsOf, second)
+			}
+		})
 	}
 
 	// The label comes from migration. Supply an explicit slug through the
