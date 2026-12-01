@@ -198,7 +198,13 @@ func migratedShadowWithHistory(t *testing.T, maxMemberships int, seed func(drive
 	for _, configureSource := range configure {
 		configureSource(&candidate)
 	}
-	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, candidate), Membership: scopemigration.Config{Time: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: candidate.Base.ScopeRelations["assigned"].SourceTypes, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
+	cutoverTime := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	if seed != nil {
+		// Provider receipts seeded above use the real clock. Publish their
+		// fixture cutover after that receipt issuance.
+		cutoverTime = time.Now().UTC()
+	}
+	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, candidate), Membership: scopemigration.Config{Time: cutoverTime, Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: candidate.Base.ScopeRelations["assigned"].SourceTypes, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
 	specPath := filepath.Join(dir, "spec.json")
 	if err := os.WriteFile(specPath, testJSON(t, spec), 0600); err != nil {
 		t.Fatal(err)
@@ -1710,7 +1716,6 @@ func TestClosedWorkflowDemotionReservesItsTerminalIDWithTheOrdinaryDelete(t *tes
 			// Match the service hydrator, which copies the ordinary source type.
 			image.Type = sourceType
 			image.Title = "Finished"
-			image.Type = sourceType
 			image.Status = "closed"
 			return image, nil
 		}, func(_ workflow.DemoteResult, prepared workflow.PreparedState) error {
@@ -2004,9 +2009,16 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 	}
 	defer lease.Release(ctx)
 	runtime := identityOntology(t, store)
-	provider := openWorkflowProvider(t, store, lease)
+	provider, err := pluginhost.NewStockWorkflow(store, lease, cutover.Commitment.Pins.Incarnation)
+	if err != nil || provider == nil {
+		t.Fatalf("open stock workflow: %v", err)
+	}
+	policy := new(stockWorkflowPolicy)
+	policy.setGrants(true, true)
 	writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
-	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider), service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil }))
+	domain := service.New(store, lease, writer, service.WithOntology(runtime), service.WithWorkflow(provider),
+		service.WithNativeWorkflowAuthorizer(policy, nil),
+		service.WithNodeReferenceAccess("", func(context.Context, model.PrincipalRef, driver.Reader, model.Ref) error { return nil }))
 	_, err = domain.Update(ctx, by, service.UpdateRequest{ID: ref, Slug: json.RawMessage(`"queue-item"`)}, model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("1", 32)})
 	if err != nil {
 		t.Fatal(err)
@@ -2045,7 +2057,18 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 	if current.Generation != original.Generation+1 {
 		t.Fatalf("new terminal receipt generation %d, want %d", current.Generation, original.Generation+1)
 	}
-	requireNull(newKey)
+	// A provider receipt using the old selector format after R is not an
+	// authenticated pre-cutover receipt, even if it has the same successor.
+	refusePostCutoverReceipt := func() {
+		t.Helper()
+		reply := call(newKey)
+		errReply, _ := reply["error"].(map[string]any)
+		errData, _ := errReply["data"].(map[string]any)
+		if _, hasResult := reply["result"]; hasResult || errData["code"] != "precondition_failed" {
+			t.Fatalf("post-cutover legacy-form receipt: %+v", reply)
+		}
+	}
+	refusePostCutoverReceipt()
 	rename := model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("4", 32)}
 	update := service.UpdateRequest{ID: ref, Slug: json.RawMessage(`"queue-renamed"`)}
 	// A new connection must see the physical receipt generation and the
@@ -2066,7 +2089,7 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 		t.Fatalf("member rename immediately after a terminal receipt: %v", err)
 	}
 	requireNull(legacyKey)
-	requireNull(newKey)
+	refusePostCutoverReceipt()
 	fresh := call(strings.Repeat("3", 32))
 	errorValue, _ := fresh["error"].(map[string]any)
 	data, _ := errorValue["data"].(map[string]any)

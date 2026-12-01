@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -704,8 +705,11 @@ var errNoWorkflowClaimNextReceipt = errors.New("workflow claimNext receipt missi
 // item, not the candidate that caused the lookup, because a selector replay can
 // return a different item or a terminal null.
 func (s *Service) writeWorkflowClaimNextReceipt(ctx context.Context, by model.PrincipalRef, target model.Ref, meta model.WriteMeta, scope *ScopeSelector, budget ScopeBudget, selectReceipt func(context.Context, *workflowplugin.Provider) (workflowplugin.ClaimNextReceipt, bool, error)) (port.WriteOutcome, error) {
-	op := model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: target}}
-	return s.nativeWorkflowItemWrite(ctx, by, target, meta.Method, meta, op, func(ctx context.Context, provider *workflowplugin.Provider) (port.WriteOutcome, error) {
+	enforce, err := s.nativeWorkflowPolicy(ctx)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	apply := func(ctx context.Context, provider *workflowplugin.Provider) (port.WriteOutcome, error) {
 		if scope != nil {
 			// A retained result may fail the scope proof even without the staged
 			// policy adapter. Treat the lookup as an observation in that case.
@@ -716,6 +720,9 @@ func (s *Service) writeWorkflowClaimNextReceipt(ctx context.Context, by model.Pr
 			return port.WriteOutcome{}, err
 		}
 		if replayed && scope != nil {
+			if !receipt.Found && !receipt.LegacyIssuedAt.IsZero() && !enforce {
+				return port.WriteOutcome{}, failure("authz_unavailable", "legacy claimNext replay requires current write authorization")
+			}
 			if err := s.recheckWorkflowClaimNextScope(ctx, by, meta.Project, scope, budget, receipt); err != nil {
 				return port.WriteOutcome{}, refusedScopeProof(err)
 			}
@@ -724,7 +731,12 @@ func (s *Service) writeWorkflowClaimNextReceipt(ctx context.Context, by model.Pr
 			return port.WriteOutcome{Replayed: replayed, NullResult: true}, nil
 		}
 		return port.WriteOutcome{Commit: workflowClaimCommit(receipt.Item), Replayed: replayed}, nil
-	})
+	}
+	if !enforce {
+		return apply(ctx, s.workflowProvider())
+	}
+	op := model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: target}}
+	return s.writeAuthorizedWorkflowItem(ctx, by, target, meta.Method, meta, op, apply)
 }
 
 // legacyQueueIdentity is only available when the admitted typed scope is
@@ -738,7 +750,7 @@ func (s *Service) legacyQueueIdentity(ctx context.Context, by model.PrincipalRef
 		return "", err
 	}
 	defer r.Close()
-	route, err := s.workflowScopeRouteAt(ctx, r, *req.Scope)
+	route, err := s.workflowScopeRouteAt(ctx, r, *req.Scope.Model())
 	if err != nil {
 		return "", err
 	}
@@ -834,6 +846,33 @@ func (s *Service) recheckWorkflowClaimNextScope(ctx context.Context, by model.Pr
 	}
 	if receipt.Found {
 		return s.scopeContainsMember(bound, r, project, *scope, receipt.Item.ID, budget)
+	}
+	if receipt.ScopeCommitment == "" && !receipt.LegacyIssuedAt.IsZero() {
+		// The old selector hash does not bind a scope. Revalidate its sealed
+		// successor at the same head used for replay authorization.
+		route, err := s.workflowScopeRouteAt(bound, r, *scope.Model())
+		if err != nil {
+			return err
+		}
+		if route.legacy && route.partition == project {
+			epoch, err := s.identityVerifier.Epoch(bound, r)
+			if err != nil {
+				return mapped(err)
+			}
+			if epoch != nil && slices.ContainsFunc(epoch.Pins.Providers, func(pin scopemigration.ProviderPin) bool {
+				return pin.Namespace == driver.SourcePlaneWorkflowNamespaceV1
+			}) {
+				cutover, err := r.Changesets(bound, &driver.Cursor{Incarnation: view.Incarnation, Revision: model.Natural64(epoch.Revision - 1)}, 1)
+				if err != nil {
+					return mapped(err)
+				}
+				if len(cutover) == 1 && cutover[0].Kind == model.ChangesetMigration &&
+					cutover[0].Revision == model.Natural64(epoch.Revision) && cutover[0].Incarnation == view.Incarnation &&
+					receipt.LegacyIssuedAt.Before(cutover[0].Time) {
+					return nil
+				}
+			}
+		}
 	}
 	return s.recheckEmptyScope(bound, r, project, scope, budget, receipt.ScopeCommitment)
 }
@@ -1319,6 +1358,12 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 		return port.WriteOutcome{}, failure("cursor_invalid", "scoped claimNext candidate is missing its membership commitment")
 	}
 	if req.Scope != nil {
+		if method == "bead.claimNext" && !req.replayOnly {
+			if err := s.CheckScopeAccess(ctx, by, *req.Scope.Model()); err != nil {
+				return port.WriteOutcome{}, err
+			}
+		}
+		meta.Method = method
 		if workflowRef(req.ID) {
 			if physical, ok := s.SourceWorkflowProject(req.ID); ok {
 				ctx = context.WithValue(ctx, scopedSourceClaimKey{}, scopedSourceClaim{req.ID, meta.Project, physical})

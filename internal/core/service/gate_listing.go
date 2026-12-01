@@ -65,6 +65,9 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	scopeCommitment := ""
 	var scoped map[string]storedBead
 	if req.Scope != nil {
+		if err := s.AuthorizeScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
+			return BeadPage{}, err
+		}
 		selected, err := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, false)
 		if err != nil {
 			return BeadPage{}, err

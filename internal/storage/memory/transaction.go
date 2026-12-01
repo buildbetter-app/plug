@@ -721,12 +721,19 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 	if t.restore != nil {
 		publishCtx = ctx
 	}
+	var authorityErr error
 	if err := s.withLeasePublicationContext(publishCtx, t.lease, func() {
-		s.state = next
-		s.checkpoints = checkpoints
-		t.finish()
+		authorityErr = driver.ValidateWorkflowScopeAuthority(ctx)
+		if authorityErr == nil {
+			s.state = next
+			s.checkpoints = checkpoints
+			t.finish()
+		}
 	}); err != nil {
 		return model.Changeset{}, err
+	}
+	if authorityErr != nil {
+		return model.Changeset{}, authorityErr
 	}
 	return cloneJSON(entry)
 }

@@ -93,6 +93,20 @@ func (s *GuardedService) workflowModifyAuthority(ctx context.Context, by model.P
 		return "", &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
 	ref, found := authority.workflowProjectRef(project)
+	if authority.scopes != nil && authority.selected != nil {
+		scope := *authority.selected
+		target, err := authority.scopes.activeTarget(ctx, scope)
+		if err != nil {
+			return "", hierarchyUnavailable()
+		}
+		partition := target.Overlay
+		if partition == "" {
+			partition = scope.ID
+		}
+		if partition != project {
+			return "", forbidden("workflow scope changed")
+		}
+	}
 	if !found {
 		return "", forbidden("workflow project is not authorized")
 	}

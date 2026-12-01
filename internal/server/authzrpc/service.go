@@ -652,6 +652,13 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 		return nil, err
 	}
 	if scope != nil {
+		ctx = model.WithScope(ctx, *scope)
+	}
+	scope, err = model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if scope != nil {
 		if req.Scope == nil {
 			req.Scope = service.ScopeFromSelector(scope)
 		}

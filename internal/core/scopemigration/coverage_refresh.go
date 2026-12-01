@@ -144,9 +144,6 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 		chain = []string{seal}
 		ctx = driver.WithWorkflowRetirementPublication(ctx, seal, mutation)
 	}
-	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
-		return err
-	}
 	_, err = tx.Commit(ctx, driver.ChangesetHeader{
 		Incarnation: base.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"},
 		LockKeys: keys, ProviderAllocation: allocation, Changes: changes, Chain: chain,

@@ -34,6 +34,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/collab"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
+	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	"github.com/buildbetter-app/plugs/internal/server/transport/inprocess"
 	"github.com/buildbetter-app/plugs/internal/server/watch"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
@@ -1263,5 +1265,61 @@ func TestStockMarkedScopeHandlersShareAuthority(t *testing.T) {
 	replay, err := selected.Call(ctx, "bead.claimNext", filter, key)
 	if err != nil || !replay.Replayed || !bytes.Equal(claim, replay.JSON) {
 		t.Fatalf("scoped queue receipt: first %s, replay %+v (%v)", claim, replay, err)
+	}
+}
+
+func TestStockTypedReadersAndClaimRequireScopeNodeRead(t *testing.T) {
+	ctx := rpc.WithPrincipal(t.Context(), model.PrincipalRef{Kind: "user", ID: "user:scope-denial"})
+	path, _, _ := migratedShadow(t, 1)
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, DefaultScope: &scope,
+		Ontology:   &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		Compaction: &service.CompactionConfig{ThresholdDays: map[int]int{1: 30}},
+		NodeReadAccess: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if ref.ID == scope.ID {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	c, err := client.NewScoped(inprocess.New(rt.RPC), scope, "scope-denial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A member remains readable by point ID even while its scope node is denied.
+	if reply, err := c.Call(ctx, "bead.get", map[string]any{"id": model.NodeRefByID("task-1")}, ""); err != nil ||
+		!bytes.Contains(reply.JSON, []byte("task-1")) {
+		t.Fatalf("readable member control: %s, %v", reply.JSON, err)
+	}
+	for _, test := range []struct {
+		method string
+		params map[string]any
+		key    string
+	}{
+		{method: "bead.blocked"},
+		{method: "bead.cycles"},
+		{method: "gate.list"},
+		{method: "admin.compact", params: map[string]any{"dryRun": true}, key: strings.Repeat("1", 32)},
+		{method: "agent.brief"},
+		{method: "bead.claimNext", key: strings.Repeat("2", 32)},
+	} {
+		t.Run(test.method, func(t *testing.T) {
+			callCtx := ctx
+			if test.method == "admin.compact" {
+				// Use the admitted local admin route so the call reaches the
+				// scope check. The other calls exercise a User principal.
+				callCtx = t.Context()
+			}
+			reply, err := c.Call(callCtx, test.method, test.params, test.key)
+			var refusal *wire.Error
+			if !errors.As(err, &refusal) || refusal.Data.Code != "not_found" || len(reply.JSON) != 0 {
+				t.Fatalf("scope-node denial: result=%s err=%v", reply.JSON, err)
+			}
+		})
 	}
 }

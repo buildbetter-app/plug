@@ -124,7 +124,8 @@ type workflowScopeFence struct {
 type workflowScopeAuthorityKey struct{}
 
 // WithWorkflowScopeAuthority fences off-ledger authority independently of
-// a Writer attempt's tracked graph and checkpoint reads.
+// a Writer attempt's tracked graph and checkpoint reads. The callback executes
+// inside the storage publication boundary and must not reenter the store.
 func WithWorkflowScopeAuthority(ctx context.Context, validate func(context.Context) error) context.Context {
 	return context.WithValue(ctx, workflowScopeAuthorityKey{}, validate)
 }

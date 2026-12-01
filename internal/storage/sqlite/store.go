@@ -843,6 +843,9 @@ func (s *Store) commitImmediate(ctx context.Context, c *sql.Conn, l *activeLease
 		}
 		defer stop()
 	}
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		return durable, err
+	}
 	if _, err := c.ExecContext(context.WithoutCancel(ctx), `COMMIT`); err != nil {
 		return durable, commitError{error: err}
 	}

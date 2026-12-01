@@ -451,6 +451,9 @@ func (s *Service) claimed(ctx context.Context, by model.PrincipalRef, project st
 	defer r.Close()
 	var graph map[string]storedBead
 	if selector != nil {
+		if err := s.AuthorizeScopeAt(ctx, by, r, *selector.Model()); err != nil {
+			return nil, err
+		}
 		selected, selectErr := s.selectScope(ctx, r, project, selector, budget, false)
 		if selectErr != nil {
 			return nil, selectErr

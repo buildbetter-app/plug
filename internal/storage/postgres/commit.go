@@ -290,6 +290,10 @@ func (t *transaction) publish(ctx context.Context, key string) error {
 }
 
 func (t *transaction) commitSQL(ctx context.Context, key string) error {
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		_ = t.finish()
+		return err
+	}
 	restore := t.restore != nil && t.stream == nil
 	err := t.sql.Commit()
 	_ = t.finish()

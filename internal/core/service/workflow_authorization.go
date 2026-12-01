@@ -312,10 +312,14 @@ func (s *Service) nativeWorkflowItemWrite(ctx context.Context, by model.Principa
 	if !enforce {
 		return apply(ctx, provider)
 	}
+	return s.writeAuthorizedWorkflowItem(ctx, by, target, method, meta, op, apply)
+}
+
+func (s *Service) writeAuthorizedWorkflowItem(ctx context.Context, by model.PrincipalRef, target model.Ref, method string, meta model.WriteMeta, op model.Op, apply func(context.Context, *workflowplugin.Provider) (port.WriteOutcome, error)) (port.WriteOutcome, error) {
 	if meta.Method == "" {
 		meta.Method = method
 	}
-	return provider.ApplyAuthorizedItem(ctx, target, op, apply, func(ctx context.Context, stage port.AuthorizationStage, changes ...port.Change) (context.Context, error) {
+	return s.workflowProvider().ApplyAuthorizedItem(ctx, target, op, apply, func(ctx context.Context, stage port.AuthorizationStage, changes ...port.Change) (context.Context, error) {
 		// Empty claimNext results use the queue permit. A selected or
 		// replayed item requires both that permit and its own write grant.
 		if meta.Method == "bead.claimNext" && len(changes) != 0 {

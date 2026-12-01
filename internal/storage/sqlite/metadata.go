@@ -301,9 +301,6 @@ func (s *Store) saveCheckpoint(ctx context.Context, value driver.ActiveLease, ke
 				return err
 			}
 		}
-		if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
-			return err
-		}
 		_, err = c.ExecContext(ctx, `INSERT INTO checkpoints(key,generation,payload) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET generation=excluded.generation,payload=excluded.payload`, key, revKey(expected+1), payload)
 		return err
 	})

@@ -37,6 +37,9 @@ func (s *Service) ReadCyclesWithRouting(ctx context.Context, by model.PrincipalR
 	var graph map[string]cycleRow
 	var members map[string]bool
 	if req.Scope != nil {
+		if err := s.AuthorizeScopeAt(ctx, by, reader, *req.Scope.Model()); err != nil {
+			return CyclesResult{}, err
+		}
 		selected, err := s.selectScope(ctx, reader, req.Project, req.Scope, req.ScopeBudget, false)
 		if err != nil {
 			return CyclesResult{}, err

@@ -9,16 +9,21 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/cli"
 	"github.com/buildbetter-app/plugs/internal/client"
+	"github.com/buildbetter-app/plugs/internal/core/authz"
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/core/viewops"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
 	"github.com/buildbetter-app/plugs/internal/server/events"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -1013,6 +1018,79 @@ func TestMarkedCLIEventExportChecksBothMembershipEndpoints(t *testing.T) {
 			if !bytes.Contains(out.Bytes(), []byte(token)) {
 				t.Fatalf("missing authorized event value %q", token)
 			}
+		}
+	}
+}
+
+func TestGuardedTypedHistoryAcrossCutover(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "guarded-history", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	principal := model.PrincipalRef{Kind: "user", ID: "user:history-reader"}
+	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
+	pins := proof.Commitment.Pins
+	ns := authz.Namespace{StoreID: pins.StoreID, Incarnation: pins.Incarnation, InstallationID: "fixed", Authority: ref("authority")}
+	facts := authzfixed.Facts{
+		Namespace:  ns,
+		NodeScopes: []authzfixed.NodeScope{{Ref: ref(scope.ID), Type: "team", InstallationID: ns.InstallationID}},
+		Grants: []authz.Grant{{
+			Subject: authz.SubjectRef{Kind: principal.Kind, ID: principal.ID},
+			Scope:   authz.Scope{Kind: authz.NodeScope, Ref: ref(scope.ID)}, Role: "involved",
+		}},
+	}
+	authority, err := authzrpc.NewMutableFacts(facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+	token, err := keys.Issue(principal, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := authzrpc.New(ctx, authzrpc.Config{
+		Store: store, Lease: lease, Namespace: ns, Facts: authority, Provider: keys,
+		Ontology:           identityOntology(t, store),
+		HistoricalOntology: service.StaticOntologySource(ref("ontology/test")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: ref("config/history-fixture"), Kind: "config", Op: model.OpCreate, Body: []byte(`{}`),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: token.Token}, scope, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAt := func(at model.Revision) (client.Result, error) {
+		return c.Call(ctx, "history.query", map[string]any{"asOf": map[string]any{"revision": at}}, "")
+	}
+	revisions := []model.Revision{model.Natural64(proof.Commitment.Revision - 1), after.Revision}
+	for _, revision := range revisions {
+		result, err := readAt(revision)
+		if err != nil || !bytes.Contains(result.JSON, []byte("task-1")) || bytes.Contains(result.JSON, []byte("gone-1")) {
+			t.Fatalf("authorized history at %s: %s, %v", revision, result.JSON, err)
+		}
+	}
+	facts.Grants = nil
+	if err := authority.Replace(facts); err != nil {
+		t.Fatal(err)
+	}
+	for _, revision := range revisions {
+		result, err := readAt(revision)
+		var refusal *wire.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != "not_found" || len(result.JSON) != 0 {
+			t.Fatalf("revoked history at %s: %s, %v", revision, result.JSON, err)
 		}
 	}
 }

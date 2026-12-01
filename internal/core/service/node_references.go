@@ -407,6 +407,10 @@ func (s *Service) activeScopeAt(ctx context.Context, by model.PrincipalRef, r dr
 	if err := s.AuthorizeScopeAt(ctx, by, r, target); err != nil {
 		return nil, scopeclosure.Node{}, err
 	}
+	return s.scopeTargetAt(ctx, r, target)
+}
+
+func (s *Service) scopeTargetAt(ctx context.Context, r driver.Reader, target model.ScopeSelector) (*scopemigration.PolicyView, scopeclosure.Node, error) {
 	view, err := s.ScopePolicyAt(ctx, r)
 	if err != nil {
 		return nil, scopeclosure.Node{}, err

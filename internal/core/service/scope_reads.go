@@ -343,7 +343,18 @@ func (s *Service) withMemberScope(ctx context.Context, meta model.WriteMeta, mem
 		Member: member, Project: authProject, Scope: scope.Model(), Commitment: meta.ScopeCommitment, ReplayOnly: replayOnly,
 		Locks: []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &target}},
 		Recheck: func(ctx context.Context, r driver.Reader) error {
-			return s.scopeContainsMember(ctx, r, meta.Project, scope, member.ID, budget)
+			overlay := meta.Project
+			if meta.Method == "bead.claim" && meta.Scope != nil {
+				// Point writes use the Writer's modify grant. Resolve the
+				// overlay without a separate scope-node read requirement,
+				// on the same snapshot as the membership proof.
+				_, node, err := s.scopeTargetAt(ctx, r, *scope.Model())
+				if err != nil {
+					return err
+				}
+				overlay = node.Overlay
+			}
+			return s.scopeContainsMember(ctx, r, overlay, scope, member.ID, budget)
 		},
 	})
 }

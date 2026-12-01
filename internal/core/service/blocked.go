@@ -69,6 +69,9 @@ func (s *Service) BlockedWithFilter(ctx context.Context, by model.PrincipalRef, 
 	scopeCommitment := ""
 	var scopeMembers map[string]bool
 	if req.Scope != nil {
+		if err := s.AuthorizeScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
+			return BlockedPage{}, err
+		}
 		selected, selectErr := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, false)
 		if selectErr != nil {
 			return BlockedPage{}, selectErr

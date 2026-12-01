@@ -1211,7 +1211,7 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 		return BeadPage{}, err
 	}
 	defer r.Close()
-	if req.Scope != nil && !req.claimNext {
+	if req.Scope != nil {
 		if err := s.AuthorizeScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
 			return BeadPage{}, err
 		}
@@ -1618,14 +1618,14 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		useScopeIndex = epoch != nil && req.Scope != nil
 	}
 	var graph map[string]storedBead
-	var scopeCommitment string
+	var selectionCommitment string
 	if useScopeIndex {
 		selected, selectErr := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, true)
 		if selectErr != nil {
 			return BeadPage{}, selectErr
 		}
 		graph = selected.Rows
-		scopeCommitment = selected.Commitment
+		selectionCommitment = selected.Commitment
 	} else {
 		graph, err = scanBeadRecords(ctx, r, s.beadReadDecoder(ctx, r, true))
 	}
@@ -1645,8 +1645,8 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		defer current.Close()
 	}
 	var currentPolicy *scopemigration.PolicyView
+	var target scopeclosure.Node
 	if scope != nil {
-		var target scopeclosure.Node
 		currentPolicy, target, err = s.activeScopeAt(ctx, by, current, *scope)
 		if err != nil {
 			return BeadPage{}, err
@@ -1658,6 +1658,7 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 	read, closeRead := s.nodeRelationAccess(ctx, by)
 	defer closeRead()
 	items := []Bead{}
+	var legacyMembers []string
 	for _, id := range sortedIDs(graph) {
 		row := graph[id]
 		if (parents != nil && !parents[id]) || !matchesFilterSurface(row, req.Project, req.Scope, req.Filter, false) {
@@ -1668,6 +1669,7 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 			if !found || target.ID != scope.ID {
 				continue
 			}
+			legacyMembers = append(legacyMembers, id)
 		}
 		bead, err := beadValue(row)
 		if err != nil {
@@ -1691,17 +1693,22 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 	if err := s.admit(ctx, by); err != nil {
 		return BeadPage{}, err
 	}
+	if scope != nil && !useScopeIndex {
+		// Before R, the sealed legacy mapping supplies the selected
+		// membership. Bind the entire selection before page slicing.
+		selectionCommitment = scopeCommitment(*ScopeFromSelector(scope), currentPolicy.Ontology, target.Revision, legacyMembers)
+	}
 	view := r.Snapshot()
-	if req.Position != nil && req.Scope != nil && req.Position.ScopeCommitment != scopeCommitment {
+	if req.Position != nil && req.Scope != nil && req.Position.ScopeCommitment != selectionCommitment {
 		return BeadPage{}, failure("cursor_invalid", "typed scope membership changed; restart paging")
 	}
 	page, err := pageResult(items, limit, req.Position, AsOf{Revision: *view.At, Incarnation: view.Incarnation}, true, false)
 	if err != nil {
 		return BeadPage{}, err
 	}
-	page.ScopeCommitment = scopeCommitment
+	page.ScopeCommitment = selectionCommitment
 	if page.Next != nil {
-		page.Next.ScopeCommitment = scopeCommitment
+		page.Next.ScopeCommitment = selectionCommitment
 	}
 	return page, nil
 }

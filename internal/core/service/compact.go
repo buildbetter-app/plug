@@ -324,6 +324,9 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 	var scopeProject string
 	if req.Scope != nil {
 		scopeProject = project
+		if err := s.AuthorizeScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
+			return compactionCandidate{}, err
+		}
 		selected, selectErr := s.selectScope(ctx, r, project, req.Scope, req.ScopeBudget, false)
 		if selectErr != nil {
 			return compactionCandidate{}, selectErr

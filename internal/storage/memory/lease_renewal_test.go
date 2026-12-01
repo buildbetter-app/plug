@@ -102,6 +102,36 @@ func TestMemoryLeaseRenewalDuringSlowCommit(t *testing.T) {
 	}
 }
 
+func TestMemoryWorkflowPolicyRevokedUnderCommitMutex(t *testing.T) {
+	ctx := t.Context()
+	s := New()
+	defer s.Close()
+	lease, err := s.Lease(ctx, "workflow-policy", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	refused := errors.New("workflow policy revoked")
+	var revoked bool
+	s.beforeCommitHook = func() { revoked = true }
+	ctx = driver.WithWorkflowScopeAuthority(ctx, func(context.Context) error {
+		if revoked {
+			return refused
+		}
+		return nil
+	})
+	_, err = conformance.Seed(ctx, s, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: model.RefByID("late-policy", "0"), Kind: "test", Op: model.OpCreate, Body: []byte("{}"),
+	}})
+	if !errors.Is(err, refused) {
+		t.Fatalf("commit after in-lock revocation: %v", err)
+	}
+	meta, err := s.Meta(ctx)
+	if err != nil || !meta.Head.IsZero() {
+		t.Fatalf("revoked commit published: %+v, %v", meta, err)
+	}
+}
+
 func TestMemoryExpiredLeaseRefusesCommitPublication(t *testing.T) {
 	ctx := context.Background()
 	clock := testclock.New(t, time.Date(2037, 11, 1, 4, 29, 59, 999999999, time.UTC))

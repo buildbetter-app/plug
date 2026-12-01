@@ -126,6 +126,141 @@ func testMarkedNativeTransfer(t *testing.T, sourceEngine string, targetEngines .
 	}
 }
 
+// Install the revocation after both inventory expectations are staged and
+// immediately before the engine enters its own Commit path.
+type markedCommitBoundary struct {
+	driver.Store
+	driver.CheckpointInventoryStore
+	expectInventory func()
+	beforeCommit    func()
+}
+
+func (s markedCommitBoundary) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	tx, err := s.Store.Write(ctx, lease)
+	if err != nil {
+		return nil, err
+	}
+	return markedCommitBoundaryTx{
+		WriteTx: tx, CheckpointWriteTx: tx.(driver.CheckpointWriteTx),
+		CheckpointInventoryGuardTx: tx.(driver.CheckpointInventoryGuardTx),
+		EdgePropertyIndexWriter:    tx.(driver.EdgePropertyIndexWriter),
+		expectInventory:            s.expectInventory, beforeCommit: s.beforeCommit,
+	}, nil
+}
+
+type markedCommitBoundaryTx struct {
+	driver.WriteTx
+	driver.CheckpointWriteTx
+	driver.CheckpointInventoryGuardTx
+	driver.EdgePropertyIndexWriter
+	expectInventory func()
+	beforeCommit    func()
+}
+
+func (t markedCommitBoundaryTx) ExpectCheckpointInventory(ctx context.Context, expected map[string]uint64) error {
+	t.expectInventory()
+	return t.CheckpointInventoryGuardTx.ExpectCheckpointInventory(ctx, expected)
+}
+
+func (t markedCommitBoundaryTx) Commit(ctx context.Context, h driver.ChangesetHeader) (model.Changeset, error) {
+	t.beforeCommit()
+	return t.WriteTx.Commit(ctx, h)
+}
+
+func TestMarkedWorkflowJointPublicationChecksPolicyAtCommitAcrossDrivers(t *testing.T) {
+	for _, engine := range []string{"memory", "sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			ctx := t.Context()
+			store, _ := openMarkedTestStore(t, engine)
+			defer store.Close()
+			lease := markedTestLease(t, store)
+			defer lease.Release(ctx)
+			publishMarkedCutover(t, store, lease)
+			_, before := publishMarkedWorkflow(t, store, lease)
+			meta, err := store.Meta(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+			readInventory := func() map[string]uint64 {
+				t.Helper()
+				r, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				policy, err := scopemigration.PolicyAt(ctx, store, r)
+				if err != nil || policy == nil {
+					t.Fatalf("read certified scope inventory: %v", err)
+				}
+				return policy.Inventory()
+			}
+			inventory := readInventory()
+			provider, err := pluginhost.NewStockWorkflow(store, lease, meta.Incarnation)
+			if err != nil || provider == nil {
+				t.Fatalf("open stock workflow: %v", err)
+			}
+			prepared, err := provider.PrepareOperations(ctx, func(staged *workflow.Provider) error {
+				_, err := staged.Comment(ctx, markedOwner, model.RefByID(markedActive, "0"), "A guarded comment", model.WriteMeta{
+					Project: "fixture", Method: "bead.comment", IdempotencyKey: strings.Repeat("ab", 16),
+				})
+				return err
+			})
+			if err != nil || prepared.Empty() {
+				t.Fatalf("stage a workflow change: %v", err)
+			}
+			mutation, err := prepared.Checkpoint(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refused := errors.New("workflow policy generation changed")
+			var reachedCommit, revoked bool
+			checks := 0
+			bound, err := driver.BindWorkflowScopeFence(ctx, head, inventory, func(context.Context) error {
+				checks++
+				if !reachedCommit {
+					t.Error("final policy check ran before the storage boundary")
+				}
+				if revoked {
+					return refused
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			expectations := 0
+			wrapped := markedCommitBoundary{
+				Store: store, CheckpointInventoryStore: store.(driver.CheckpointInventoryStore),
+				expectInventory: func() { expectations++ },
+				beforeCommit:    func() { reachedCommit, revoked = true, true },
+			}
+			if err := scopemigration.PublishWorkflowCheckpoint(bound, wrapped, lease, head, mutation, nil, &head); !errors.Is(err, refused) || checks != 1 {
+				t.Fatalf("late revocation: got %v after %d checks, want refusal", err, checks)
+			}
+			checkpoints := store.(driver.CheckpointStore)
+			afterRefusal, err := checkpoints.LoadCheckpoint(ctx, mutation.Key)
+			if err != nil || afterRefusal.Generation != before.Generation || !bytes.Equal(afterRefusal.Payload, before.Payload) {
+				t.Fatalf("refusal changed checkpoint: generation %d, %v", afterRefusal.Generation, err)
+			}
+			still, err := store.Meta(ctx)
+			if err != nil || head.Check(still) != nil || readInventory()[mutation.Key] != before.Generation {
+				t.Fatalf("refusal changed graph or coverage: %+v, %v", still, err)
+			}
+			reachedCommit, revoked = false, false
+			wrapped.beforeCommit = func() { reachedCommit = true }
+			if err := scopemigration.PublishWorkflowCheckpoint(bound, wrapped, lease, head, mutation, nil, &head); err != nil || checks != 2 || expectations != 4 {
+				t.Fatalf("joint publication: %v, policy checks=%d, inventory expectations=%d", err, checks, expectations)
+			}
+			published, err := store.Meta(ctx)
+			at, _ := meta.Head.Uint64()
+			if err != nil || published.Head != model.Natural64(at+1) || readInventory()[mutation.Key] != before.Generation+1 {
+				t.Fatalf("joint publication missed graph or coverage: %+v, %v", published, err)
+			}
+		})
+	}
+}
+
 func openMarkedTestStore(t *testing.T, engine string) (driver.Store, func() driver.Store) {
 	t.Helper()
 	var d driver.Driver
