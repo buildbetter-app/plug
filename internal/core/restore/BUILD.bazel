@@ -9,6 +9,7 @@ go_library(
         "//internal/core/dumpformat",
         "//internal/core/model",
         "//internal/core/pipeline",
+        "//internal/core/recordimage",
         "//internal/core/scopemigration",
         "//internal/core/service",
         "//internal/storage/driver",

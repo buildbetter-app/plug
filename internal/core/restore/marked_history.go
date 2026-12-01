@@ -14,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -314,6 +315,9 @@ func readMarkedReplay(ctx context.Context, archive *dumpformat.Archive, records 
 			v.Ref.Branch = model.Natural64(0)
 		}
 		row := driver.OfflineHistoryRow{Record: driver.Record{Ref: v.Ref, Kind: kind, Revision: v.Revision, Body: body}, Deleted: v.Deleted}
+		if at >= cutover && kind == "edge" && recordimage.IsImportedSourceEdgeID(v.Ref.ID) {
+			return nil, fmt.Errorf("imported source edge %q revised at or after cutover", v.Ref.ID)
+		}
 		if at > cutover && kind == "edge" && !v.Deleted {
 			if _, err := scopemigration.DecodeStoredEdge(row.Record); err != nil {
 				return nil, err

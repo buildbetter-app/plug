@@ -12,6 +12,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -124,6 +125,9 @@ func (s *PropertyStage) StageSource(source driver.EdgePropertySource) error {
 // ChangeSource supplies only the final stage for an ordinary anchor. Raw
 // writes cannot extend certified coverage even if a previous stage existed.
 func (s *PropertyStage) ChangeSource(record driver.Record, d Declaration) (driver.EdgePropertySource, error) {
+	if record.Kind == "edge" && recordimage.IsImportedSourceEdgeID(record.Ref.ID) {
+		return driver.EdgePropertySource{}, fmt.Errorf("%w: cannot index an imported source edge mutation", driver.ErrUnsupported)
+	}
 	id := key(record.Ref)
 	if source, ok := s.Sources[id]; ok {
 		if source.BodyDigest != driver.EdgePropertyBodyDigest(record.Body) {
@@ -148,9 +152,34 @@ func OrdinaryBuild(b *driver.EdgePropertyBuild) map[string]string {
 	}
 	return out
 }
-func VerifyImage(pending map[string]string, id string, body []byte) error {
+
+// PropertyCutover reads the boundary from the final durable marker row.
+func PropertyCutover(marker driver.Record) (model.Revision, error) {
+	if marker.Kind == "" && marker.Revision == "" {
+		return "", nil
+	}
+	if marker.Kind != "migration" || marker.Revision.Validate() != nil || marker.Revision.IsZero() ||
+		marker.Revision.String() != string(marker.Revision) {
+		return "", fmt.Errorf("%w: invalid edge index cutover marker", driver.ErrUnsupported)
+	}
+	return marker.Revision, nil
+}
+
+func VerifyImage(pending map[string]string, id string, row driver.Record, cutover model.Revision) error {
 	want, ok := pending[id]
-	if !ok || want != driver.EdgePropertyBodyDigest(body) {
+	if row.Kind == "edge" && recordimage.IsImportedSourceEdgeID(row.Ref.ID) {
+		if ok || row.Ref.Validate() != nil || !row.Ref.IsID() || !row.Ref.Branch.IsZero() || key(row.Ref) != id ||
+			row.Revision.Validate() != nil || row.Revision.IsZero() || row.Revision.String() != string(row.Revision) {
+			return fmt.Errorf("%w: invalid imported source edge %q in edge index publication", driver.ErrUnsupported, row.Ref.ID)
+		}
+		if !cutover.IsZero() {
+			if order, err := row.Revision.Compare(cutover); err != nil || order >= 0 {
+				return fmt.Errorf("%w: imported source edge %q revised at or after cutover", driver.ErrUnsupported, row.Ref.ID)
+			}
+		}
+		return nil
+	}
+	if !ok || want != driver.EdgePropertyBodyDigest(row.Body) {
 		return fmt.Errorf("%w: edge index build omits or changes a live anchor", driver.ErrUnsupported)
 	}
 	delete(pending, id)

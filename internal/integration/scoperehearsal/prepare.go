@@ -14,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
@@ -135,7 +136,7 @@ func makePlan(ctx context.Context, store driver.Store, spec specification, timin
 	}
 	graphRecords := make([]driver.Record, 0, len(final))
 	for _, row := range final {
-		if row.Kind == "bead" || row.Kind == "edge" {
+		if row.Kind == "bead" || row.Kind == "edge" && !recordimage.IsImportedSourceEdgeID(row.Ref.ID) {
 			graphRecords = append(graphRecords, row)
 		}
 	}

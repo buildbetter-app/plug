@@ -324,9 +324,27 @@ func (d Dialect) LookupProperty(ctx context.Context, tx SQL, meta driver.Meta, a
 // Executed after record publication inside the same commit. Compare the
 // complete supplied anchor inventory against actual durable final images.
 func (d Dialect) verifyPropertyBuild(ctx context.Context, tx SQL, build *driver.EdgePropertyBuild) error {
+	var marker driver.Record
+	var markerErr error
+	markerKey := key(model.RefByID(model.ScopeMigrationMarkerID, "0"))
 	query := "SELECT r.key,r.data FROM records r JOIN objects o ON o.key=r.key WHERE o.kind IN ('bead','edge')"
 	if d == Postgres {
-		query = "SELECT key,body FROM plug_postgres.records WHERE kind IN ('bead','edge') AND NOT deleted"
+		markerErr = tx.QueryRowContext(ctx, "SELECT kind,revision::text FROM plug_postgres.records WHERE key=$1 AND NOT deleted", d.key(markerKey)).
+			Scan(&marker.Kind, &marker.Revision)
+		query = "SELECT key,body,kind,CASE WHEN kind='edge' THEN ref END,CASE WHEN kind='edge' THEN revision::text END FROM plug_postgres.records WHERE kind IN ('bead','edge') AND NOT deleted"
+	} else {
+		var raw []byte
+		markerErr = tx.QueryRowContext(ctx, "SELECT data FROM records WHERE key=?", markerKey).Scan(&raw)
+		if markerErr == nil {
+			markerErr = json.Unmarshal(raw, &marker)
+		}
+	}
+	if markerErr != nil && !errors.Is(markerErr, sql.ErrNoRows) {
+		return markerErr
+	}
+	cutover, err := PropertyCutover(marker)
+	if err != nil {
+		return err
 	}
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
@@ -336,18 +354,29 @@ func (d Dialect) verifyPropertyBuild(ctx context.Context, tx SQL, build *driver.
 	pending := OrdinaryBuild(build)
 	for rows.Next() {
 		var id string
-		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			return err
-		}
+		var row driver.Record
 		if d == SQLite {
-			var r driver.Record
-			if err := json.Unmarshal(raw, &r); err != nil {
+			var raw []byte
+			if err := rows.Scan(&id, &raw); err != nil {
 				return err
 			}
-			raw = r.Body
+			if err := json.Unmarshal(raw, &row); err != nil {
+				return err
+			}
+		} else {
+			var ref []byte
+			var revision sql.NullString
+			if err := rows.Scan(&id, &row.Body, &row.Kind, &ref, &revision); err != nil {
+				return err
+			}
+			if row.Kind == "edge" {
+				if err := json.Unmarshal(ref, &row.Ref); err != nil {
+					return err
+				}
+				row.Revision = model.Revision(revision.String)
+			}
 		}
-		if err := VerifyImage(pending, id, raw); err != nil {
+		if err := VerifyImage(pending, id, row, cutover); err != nil {
 			return err
 		}
 	}

@@ -199,3 +199,35 @@ func TestProjectionArchivedEdgeRetainsPhysicalEvidence(t *testing.T) {
 		t.Fatalf("missing retired edge evidence %+v", g)
 	}
 }
+
+func TestProjectionRetainsImportedSourceEdgeIdentityOutsideGraph(t *testing.T) {
+	cutover := model.Natural64(9)
+	source := ontology.Source{Base: ontology.DeclaredDefaultDocument(), MigrationRevision: &cutover}
+	snap, problems := source.Candidate(cutover)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	mirror := record("source/edge/legacy", "edge", `{"from":"task","to":"north","type":"blocks"}`)
+	graph, err := CollectWithBindings(snap, []driver.Record{mirror}, workflow.ScopeCheckpointInventory{}, nil, nil)
+	if err != nil || !reflect.DeepEqual(graph, Graph{}) {
+		t.Fatalf("imported provenance entered the graph: %+v, %v", graph, err)
+	}
+	for _, at := range []model.Revision{"9", "10"} {
+		late := mirror
+		late.Revision = at
+		if _, err := Collect(snap, []driver.Record{late}, workflow.ScopeCheckpointInventory{}, nil); err == nil || !strings.Contains(err.Error(), "revised at or after cutover") {
+			t.Fatalf("imported edge at %s: %v", at, err)
+		}
+	}
+	invalid := mirror
+	invalid.Ref = model.RefByID("source/edge/", "0")
+	if _, err := Collect(snap, []driver.Record{invalid}, workflow.ScopeCheckpointInventory{}, nil); err == nil || !strings.Contains(err.Error(), "unknown or repeated link member") {
+		t.Fatalf("bare prefix bypassed standalone decoding: %v", err)
+	}
+	provider := inventory()
+	provider.Items[0].ID = mirror.Ref.ID
+	provider.Relations = nil
+	if _, err := Collect(snap, []driver.Record{mirror}, provider, nil); err == nil || !strings.Contains(err.Error(), "collides with a physical record") {
+		t.Fatalf("provider claimed retained physical ID: %v", err)
+	}
+}

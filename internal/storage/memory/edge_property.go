@@ -85,6 +85,14 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 		if err := build.Base.Check(t.store.state.meta); err != nil {
 			return err
 		}
+		markerKey, err := recordKey(model.RefByID(model.ScopeMigrationMarkerID, "0"))
+		if err != nil {
+			return err
+		}
+		cutover, err := sourceindex.PropertyCutover(next.records[markerKey])
+		if err != nil {
+			return err
+		}
 		pending := sourceindex.OrdinaryBuild(build)
 		for id, r := range next.records {
 			if err := ctx.Err(); err != nil {
@@ -93,7 +101,7 @@ func (t *transaction) publishProperties(ctx context.Context, next *state) error 
 			if r.Kind != "bead" && r.Kind != "edge" {
 				continue
 			}
-			if err := sourceindex.VerifyImage(pending, id, r.Body); err != nil {
+			if err := sourceindex.VerifyImage(pending, id, r, cutover); err != nil {
 				return err
 			}
 		}

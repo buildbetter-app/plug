@@ -14,6 +14,28 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
+func TestVerifyImageExcludesOnlyPreCutoverImportedSourceEdges(t *testing.T) {
+	row := driver.Record{Ref: model.RefByID("source/edge/imported", "0"), Kind: "edge", Revision: "7", Body: []byte(`{"from":"one","to":"two","type":"blocks"}`)}
+	id := key(row.Ref)
+	if err := VerifyImage(nil, id, row, "8"); err != nil {
+		t.Fatalf("pre-cutover mirror required an index anchor: %v", err)
+	}
+	digest := driver.EdgePropertyBodyDigest(row.Body)
+	if err := VerifyImage(map[string]string{id: digest}, id, row, "8"); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("indexed provenance mirror: %v", err)
+	}
+	for _, revision := range []model.Revision{"0", "7.0", "8", "9"} {
+		row.Revision = revision
+		if err := VerifyImage(nil, id, row, "8"); !errors.Is(err, driver.ErrUnsupported) {
+			t.Fatalf("invalid provenance revision %s: %v", revision, err)
+		}
+	}
+	row.Ref = model.RefByID("ordinary-edge", "0")
+	if err := VerifyImage(nil, key(row.Ref), row, "8"); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("omitted standalone edge: %v", err)
+	}
+}
+
 func TestCompileReadyOntologyBindsDigestAndGeneration(t *testing.T) {
 	ref := model.RefByID("ontology/ready", "0")
 	source := ontology.Source{Base: ontology.DefaultDocument()}

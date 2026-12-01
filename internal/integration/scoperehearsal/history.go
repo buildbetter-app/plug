@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -97,9 +98,9 @@ func capture(ctx context.Context, store driver.Store, head driver.Reader, floor 
 		} else if row.Ref.IsID() {
 			reserved[row.Ref.ID] = true
 		}
-		// Only keep current bodies of bead/ontology rows. Other kinds can
-		// contain large source archives and only their identity is needed here.
-		if row.Kind != "bead" && row.Kind != "ontology" && row.Kind != "edge" {
+		// Keep graph and ontology bodies. Provenance-only records still reserve IDs.
+		standaloneEdge := row.Kind == "edge" && !recordimage.IsImportedSourceEdgeID(row.Ref.ID)
+		if row.Kind != "bead" && row.Kind != "ontology" && !standaloneEdge {
 			row.Body = nil
 		}
 		out.records[key] = row

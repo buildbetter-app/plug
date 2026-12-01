@@ -10,6 +10,7 @@ go_library(
         "//internal/core/ontology",
         "//internal/core/ontologyops",
         "//internal/core/pipeline",
+        "//internal/core/recordimage",
         "//internal/core/scopecoverage",
         "//internal/core/scopemigration",
         "//internal/core/scopeprojection",

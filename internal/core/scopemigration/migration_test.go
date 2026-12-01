@@ -311,11 +311,31 @@ func TestStandaloneEdgeStrictDecoder(t *testing.T) {
 	if _, err := recordimage.DecodeEdge([]byte(base)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := DecodeStoredEdge(driver.Record{Ref: model.RefByID("source/edge/provenance", "0"), Kind: "edge", Revision: "9", Body: []byte(base)}); err == nil {
+		t.Fatal("accepted a source mirror ID with standalone edge JSON")
+	}
 	for _, pair := range [][2]string{{`"id":"a"`, `"id":"x","id":"a"`}, {`"revision":9`, `"revision":9,"revision":9`}, {`"primary":true`, `"bad key":true`}, {`"kind":"assigned"`, `"kind":"assigned","surprise":false`}, {`"revision":9`, `"revision":9,"archived":null`}} {
 		if _, err := recordimage.DecodeEdge(bytes.ReplaceAll([]byte(base), []byte(pair[0]), []byte(pair[1]))); err == nil {
 			t.Fatalf("accepted %s", pair[1])
 		}
 	}
+}
+
+const importedMirrorID = "source/edge/migration-fixture"
+
+type importedMirrorRevisionReader struct {
+	driver.Reader
+	revision model.Revision
+}
+
+func (r importedMirrorRevisionReader) Query(ctx context.Context, q driver.Query) (driver.Page[driver.Record], error) {
+	page, err := r.Reader.Query(ctx, q)
+	for i := range page.Items {
+		if page.Items[i].Ref.ID == importedMirrorID {
+			page.Items[i].Revision = r.revision
+		}
+	}
+	return page, err
 }
 
 func TestPreIdentityReceiptReplaysUnusedIntegerTitle(t *testing.T) {
@@ -437,6 +457,7 @@ func TestReopenedReaderUsesPublishedMembershipAfterMove(t *testing.T) {
 		}
 	}
 	seed(conformance.FixtureChange{Ref: model.Ref{ID: in.Pins.SourceOntologyID}, Kind: "ontology", Op: model.OpCreate, Body: in.SourceOntologyBody},
+		conformance.FixtureChange{Ref: model.RefByID(importedMirrorID, "0"), Kind: "edge", Op: model.OpCreate, Body: []byte(`{"from":"issue-1","to":"other","type":"blocks"}`)},
 		conformance.FixtureChange{Ref: model.Ref{ID: "issue-1"}, Kind: "bead", Op: model.OpCreate, Body: in.Versions[0].Body})
 	for rev := 2; rev <= 7; rev++ {
 		if rev == 6 {
@@ -586,6 +607,21 @@ func TestReopenedReaderUsesPublishedMembershipAfterMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer atR.Close()
+	t.Run("ImportedSourceEdgeCannotBeRevisedAtCutover", func(t *testing.T) {
+		replay, err := OpenPublication(ctx, store, atR)
+		if err != nil || replay == nil {
+			t.Fatalf("authenticate cutover with legacy mirror: %v", err)
+		}
+		for _, revision := range []model.Revision{"8", "9"} {
+			forged := importedMirrorRevisionReader{Reader: atR, revision: revision}
+			if _, err := OpenPublication(ctx, store, forged); err == nil || !strings.Contains(err.Error(), "revised at or after cutover") {
+				t.Fatalf("cutover scan accepted imported edge revision %s: %v", revision, err)
+			}
+			if _, _, err := readBindings(ctx, forged, snap, replay, nil, nil); err == nil || !strings.Contains(err.Error(), "revised at or after cutover") {
+				t.Fatalf("overlay scan accepted imported edge revision %s: %v", revision, err)
+			}
+		}
+	})
 	t.Run("IdentityEpochUsesIndependentReceipt", func(t *testing.T) {
 		for _, marked := range []bool{false, true} {
 			// Reopen the historical view; the provider inventory at seven is closed.
@@ -684,6 +720,19 @@ func TestReopenedReaderUsesPublishedMembershipAfterMove(t *testing.T) {
 			t.Fatalf("inactive provider scope at %s: %v", state, err)
 		}
 	}
+	t.Run("WorkflowRetirementIgnoresImportedSourceEdges", func(t *testing.T) {
+		at := model.Natural64(10)
+		base := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: at}
+		inv, err := store.ReadCheckpointInventory(ctx, driver.View{Incarnation: meta.Incarnation, At: &at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inv.Close()
+		retirement := workflowRetirement{ids: []string{providerTeam}}
+		if err := retirement.prepare(ctx, inv, base, r8, nil); err != nil || len(retirement.edges) != 1 || retirement.edges[0].row.Ref.ID != edgeID(newEdge) {
+			t.Fatalf("prepare retirement with legacy mirror: %+v, %v", retirement.edges, err)
+		}
+	})
 	seed(conformance.FixtureChange{Ref: model.Ref{ID: MappingID}, Kind: "migration", Op: model.OpPatch, Body: []byte(`{"bindings":[]}`)})
 	if _, err := contextAt(11); err == nil {
 		t.Fatal("accepted replacement mapping")

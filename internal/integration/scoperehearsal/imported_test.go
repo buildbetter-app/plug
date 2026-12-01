@@ -335,8 +335,15 @@ func TestShadowRehearsesAgedLegacySingleTarSourceAndReleasesDecodedBudget(t *tes
 	generation := imported.SourcePlanes.Providers[0].Origin.InitialGeneration
 
 	source := model.RefByID("ontology/legacy-rehearsal", "0")
+	project := archive.Manifest().Projects[0].Prefix
+	mirror := model.RefByID(driver.SourcePlaneMirrorIDV1("edge", project, "dependencies", "legacy-blocks"), "0")
+	mirrorBody := testJSON(t, map[string]any{
+		"from": "b24-timer", "to": "b24-upstream", "type": "blocks",
+		"source_key": map[string]string{"project": project, "table": "dependencies", "id": "legacy-blocks"},
+	})
 	seeded, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
 		{Ref: source, Kind: "ontology", Op: model.OpCreate, Body: testJSON(t, ontology.Source{Base: ontology.DefaultDocument()})},
+		{Ref: mirror, Kind: "edge", Op: model.OpCreate, Body: mirrorBody},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -382,7 +389,7 @@ func TestShadowRehearsesAgedLegacySingleTarSourceAndReleasesDecodedBudget(t *tes
 		Membership: scopemigration.Config{
 			Time: time.Now().UTC(), Principal: owner, Relation: "ownership", EdgeKind: "assignment",
 			SourceTypes: []string{"issue"}, TargetType: "collection",
-			Targets: map[string]scopemigration.Target{archive.Manifest().Projects[0].Prefix: {ID: "scope-legacy"}},
+			Targets: map[string]scopemigration.Target{project: {ID: "scope-legacy"}},
 		},
 	}
 	budget := dumpformat.NewNativeDeltaBudget(0)
@@ -396,6 +403,41 @@ func TestShadowRehearsesAgedLegacySingleTarSourceAndReleasesDecodedBudget(t *tes
 	}
 	if usage := budget.Usage(); usage.PeakAccountedDecodedBytes == 0 || usage.CurrentAccountedDecodedBytes != 0 {
 		t.Fatalf("single-tar archive accounting: peak=%d retained=%d", usage.PeakAccountedDecodedBytes, usage.CurrentAccountedDecodedBytes)
+	}
+
+	runtime, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, Project: project, AuthMode: "anonymous",
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(source)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close(context.Background())
+	seal := result.Commitment
+	base := driver.CoreSnapshotExpectation{StoreID: driver.StoreID(seal.Pins.StoreID), Incarnation: seal.Pins.Incarnation, Head: model.Natural64(seal.Revision)}
+	// A pending mutation to the mirror must be refused before a rebuild can
+	// interpret its old revision as permission to omit it.
+	for _, body := range [][]byte{mirrorBody, nil} {
+		change := driver.Record{Ref: mirror, Kind: "edge", Revision: seeded.Revision, Body: body}
+		if _, err := scopemigration.PrepareCoverageRefresh(ctx, runtime.Store, base, []driver.Record{change}, nil, runtime.Service.ScopeSourceAdmission); !errors.Is(err, driver.ErrUnsupported) {
+			t.Fatalf("pending imported edge mutation: %v", err)
+		}
+	}
+	// Creating a new endpoint forces the ordinary writer to rebuild coverage.
+	commit, err := runtime.Service.Create(ctx, owner, service.CreateRequest{Type: "collection", Name: "After cutover"}, model.WriteMeta{Project: project, IdempotencyKey: strings.Repeat("1", 32)})
+	if err != nil || commit.Revision != model.Natural64(seal.Revision+1) {
+		t.Fatalf("ordinary write with retained dependency mirror: revision=%s, %v", commit.Revision, err)
+	}
+	current, err := runtime.Store.Read(ctx, driver.View{Incarnation: base.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, readErr := current.Get(ctx, []model.Ref{mirror})
+	if err := errors.Join(readErr, current.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Revision != seeded.Revision || !bytes.Equal(rows[0].Body, mirrorBody) {
+		t.Fatalf("cutover or refresh changed the imported edge: %+v", rows)
 	}
 }
 

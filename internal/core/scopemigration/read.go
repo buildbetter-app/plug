@@ -39,7 +39,8 @@ func getRecord(ctx context.Context, r pointReader, id, kind string) (driver.Reco
 // created by the migration also encode their relation and typed endpoints in
 // the record ID. Ordinary standalone edges may have opaque physical IDs.
 func DecodeStoredEdge(row driver.Record) (Edge, error) {
-	if row.Kind != "edge" || row.Ref.Validate() != nil || !row.Ref.IsID() || !row.Ref.Branch.IsZero() || !named(row.Ref.ID) {
+	if row.Kind != "edge" || row.Ref.Validate() != nil || !row.Ref.IsID() || !row.Ref.Branch.IsZero() ||
+		!named(row.Ref.ID) || recordimage.IsImportedSourceEdgeID(row.Ref.ID) {
 		return Edge{}, fmt.Errorf("invalid physical edge identity")
 	}
 	edge, err := recordimage.DecodeEdge(row.Body)
@@ -53,6 +54,20 @@ func DecodeStoredEdge(row driver.Record) (Edge, error) {
 		return Edge{}, fmt.Errorf("edge %q differs from its migration record key", row.Ref.ID)
 	}
 	return edge, nil
+}
+
+func isPreCutoverImportedSourceEdge(row driver.Record, cutover model.Revision) (bool, error) {
+	if row.Kind != "edge" || !recordimage.IsImportedSourceEdgeID(row.Ref.ID) {
+		return false, nil
+	}
+	if row.Ref.Validate() != nil || !row.Ref.IsID() || !row.Ref.Branch.IsZero() ||
+		row.Revision.Validate() != nil || row.Revision.IsZero() || row.Revision.String() != string(row.Revision) {
+		return false, fmt.Errorf("invalid imported source edge identity or revision for %q", row.Ref.ID)
+	}
+	if order, err := row.Revision.Compare(cutover); err != nil || order >= 0 {
+		return false, fmt.Errorf("imported source edge %q revised at or after cutover", row.Ref.ID)
+	}
+	return true, nil
 }
 
 // ScopeProjects is the immutable correspondence between cutover target IDs
@@ -552,6 +567,9 @@ func openVerifiedPublication(ctx context.Context, store IdentityStore, reader dr
 	}
 	var edgeBodies [][]byte
 	err = eachRecord(ctx, origin, "edge", func(row driver.Record) error {
+		if imported, err := isPreCutoverImportedSourceEdge(row, r); err != nil || imported {
+			return err
+		}
 		e, err := DecodeStoredEdge(row)
 		if err != nil {
 			return err
@@ -739,9 +757,15 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 		}
 	}
 	edges := []scopeclosure.Edge{}
+	cutover := model.Natural64(replay.seal.Revision)
+	scanned := 0
 	err = eachRecord(ctx, reader, "edge", func(row driver.Record) error {
-		if len(nodes)+len(edges) >= limits.MaxWork {
+		scanned++
+		if len(nodes)+scanned > limits.MaxWork {
 			return scopeclosure.ErrBudget
+		}
+		if imported, err := isPreCutoverImportedSourceEdge(row, cutover); err != nil || imported {
+			return err
 		}
 		e, err := DecodeStoredEdge(row)
 		if err != nil {

@@ -54,6 +54,14 @@ func CollectWithBindings(snapshot ontology.Snapshot, records []driver.Record, pr
 			return Graph{}, fmt.Errorf("invalid or repeated physical graph record %q", id)
 		}
 		anchors[id] = true
+		if row.Kind == "edge" && recordimage.IsImportedSourceEdgeID(id) {
+			if cutover := snapshot.MigrationRevision(); !cutover.IsZero() {
+				if order, err := row.Revision.Compare(cutover); err != nil || order >= 0 {
+					return Graph{}, fmt.Errorf("imported source edge %q revised at or after cutover", id)
+				}
+			}
+			continue
+		}
 		switch row.Kind {
 		case "edge":
 			continue
@@ -117,6 +125,9 @@ func CollectWithBindings(snapshot ontology.Snapshot, records []driver.Record, pr
 
 	rels := make(map[[3]string]bool)
 	for _, row := range records {
+		if row.Kind == "edge" && recordimage.IsImportedSourceEdgeID(row.Ref.ID) {
+			continue
+		}
 		src := driver.EdgePropertySource{Anchor: row.Ref, BodyDigest: driver.EdgePropertyBodyDigest(row.Body)}
 		if row.Kind == "bead" {
 			id := row.Ref.ID

@@ -10,6 +10,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopeprojection"
@@ -256,15 +257,16 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 			return nil, err
 		}
 	}
+	cutover := model.Natural64(replay.seal.Revision)
 	if retirement != nil {
-		if err := retirement.prepare(ctx, inventory, base, bound); err != nil {
+		if err := retirement.prepare(ctx, inventory, base, cutover, bound); err != nil {
 			return nil, err
 		}
 		for _, edge := range retirement.edges {
 			changes = append(changes, edge.row)
 		}
 	}
-	view, records, err := newCoverageView(ctx, inventory, base, changes, after, physical)
+	view, records, err := newCoverageView(ctx, inventory, base, cutover, changes, after, physical)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +307,7 @@ type workflowRetiredEdge struct {
 	change model.ChangeRecord
 }
 
-func (r *workflowRetirement) prepare(ctx context.Context, inv driver.CheckpointInventory, base driver.CoreSnapshotExpectation, admission *workflow.ScopeSourceAdmission) error {
+func (r *workflowRetirement) prepare(ctx context.Context, inv driver.CheckpointInventory, base driver.CoreSnapshotExpectation, cutover model.Revision, admission *workflow.ScopeSourceAdmission) error {
 	before, err := workflow.ScanScopeCheckpoint(ctx, inv, base, admission)
 	if err != nil {
 		return err
@@ -329,7 +331,15 @@ func (r *workflowRetirement) prepare(ctx context.Context, inv driver.CheckpointI
 	if err != nil || head == ^uint64(0) {
 		return driver.ErrUnsupported
 	}
+	scanned, maxWork := 0, scopeclosure.DefaultLimits().MaxWork
 	err = eachRecord(ctx, inv, "edge", func(row driver.Record) error {
+		scanned++
+		if scanned > maxWork {
+			return scopeclosure.ErrBudget
+		}
+		if imported, err := isPreCutoverImportedSourceEdge(row, cutover); err != nil || imported {
+			return err
+		}
 		edge, err := DecodeStoredEdge(row)
 		if err != nil || edge.Archived {
 			return err
@@ -340,9 +350,6 @@ func (r *workflowRetirement) prepare(ctx context.Context, inv driver.CheckpointI
 		}
 		if (src != "" && src != edge.Source.Type) || (dst != "" && dst != edge.Target.Type) {
 			return driver.ErrCheckpointConflict
-		}
-		if len(r.edges) >= scopeclosure.DefaultLimits().MaxWork {
-			return scopeclosure.ErrBudget
 		}
 		change := model.ChangeRecord{Ref: row.Ref, Op: model.OpUnlink, FromRevision: row.Revision, ChangedPaths: edge.ChangedPaths()}
 		edge.Archived, edge.Revision = true, head+1
@@ -425,7 +432,7 @@ type coverageView struct {
 	rows       map[string][]driver.Record
 }
 
-func newCoverageView(ctx context.Context, inventory driver.CheckpointInventory, base driver.CoreSnapshotExpectation, changes []driver.Record, checkpoint driver.Checkpoint, keys []string) (*coverageView, []driver.Record, error) {
+func newCoverageView(ctx context.Context, inventory driver.CheckpointInventory, base driver.CoreSnapshotExpectation, cutover model.Revision, changes []driver.Record, checkpoint driver.Checkpoint, keys []string) (*coverageView, []driver.Record, error) {
 	n, err := base.Head.Uint64()
 	if err != nil || n == ^uint64(0) {
 		return nil, nil, driver.ErrUnsupported
@@ -440,6 +447,9 @@ func newCoverageView(ctx context.Context, inventory driver.CheckpointInventory, 
 		if !row.Ref.IsID() || !row.Ref.Branch.IsZero() || (row.Kind != "bead" && row.Kind != "edge") {
 			return nil, nil, driver.ErrUnsupported
 		}
+		if row.Kind == "edge" && recordimage.IsImportedSourceEdgeID(row.Ref.ID) {
+			return nil, nil, driver.ErrUnsupported
+		}
 		if _, exists := v.changes[row.Ref.ID]; exists {
 			return nil, nil, driver.ErrConflict
 		}
@@ -447,13 +457,20 @@ func newCoverageView(ctx context.Context, inventory driver.CheckpointInventory, 
 		v.changes[row.Ref.ID] = row
 	}
 	var records []driver.Record
+	scanned, maxWork := 0, scopeclosure.DefaultLimits().MaxWork
 	for _, kind := range []string{"bead", "edge"} {
 		err := eachRecord(ctx, inventory, kind, func(row driver.Record) error {
+			scanned++
+			if scanned > maxWork {
+				return scopeclosure.ErrBudget
+			}
+			if kind == "edge" {
+				if imported, err := isPreCutoverImportedSourceEdge(row, cutover); err != nil || imported {
+					return err
+				}
+			}
 			if _, replaced := v.changes[row.Ref.ID]; !replaced {
 				v.rows[kind] = append(v.rows[kind], row)
-			}
-			if len(v.rows[kind]) > scopeclosure.DefaultLimits().MaxWork {
-				return scopeclosure.ErrBudget
 			}
 			return nil
 		})

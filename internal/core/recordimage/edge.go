@@ -12,6 +12,14 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
+// ImportedSourceEdgePrefix identifies dependency provenance retained by source import.
+const ImportedSourceEdgePrefix = "source/edge/"
+
+// IsImportedSourceEdgeID recognizes a nonempty, valid dependency mirror ID.
+func IsImportedSourceEdgeID(id string) bool {
+	return strings.HasPrefix(id, ImportedSourceEdgePrefix) && len(id) > len(ImportedSourceEdgePrefix) && validNodeKey(id)
+}
+
 // NodeRef identifies a branch-zero graph node by its immutable ID and type.
 type NodeRef struct {
 	Type string `json:"type"`

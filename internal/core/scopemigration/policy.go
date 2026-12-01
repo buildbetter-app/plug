@@ -541,7 +541,7 @@ func (r *scopePointReader) edgeGroup(ctx context.Context, kind driver.ScopePoint
 	}
 	result := make([]Edge, 0, len(group))
 	for _, row := range rows {
-		if !want[row.Ref.ID] || !rowIs(row, row.Ref.ID, "edge") {
+		if !want[row.Ref.ID] || !rowIs(row, row.Ref.ID, "edge") || recordimage.IsImportedSourceEdgeID(row.Ref.ID) {
 			return nil, scopeclosure.ErrCoverage
 		}
 		delete(want, row.Ref.ID)
