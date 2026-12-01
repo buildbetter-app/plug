@@ -583,6 +583,20 @@ func TestMarkedPublicListsHonorPointAccess(t *testing.T) {
 				t.Fatal(err)
 			}
 			check(t, c, item.ID)
+
+			// Keep scope-node Read and the project permit while excluding the gate.
+			restricted := by
+			restricted.Caveats = map[string]any{"refs": []model.Ref{ref(selected.ID)}}
+			restrictedToken, err := keys.Issue(restricted, time.Now().Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			restrictedClient, err := client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: restrictedToken.Token}, selected, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, restrictedClient)
+
 			rules.allow = false
 			check(t, c)
 		})

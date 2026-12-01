@@ -57,6 +57,12 @@ func (s *GuardedService) GateList(ctx context.Context, by model.PrincipalRef, re
 			if err != nil || !allowed {
 				return false, err
 			}
+			if !s.sourceRuntimeInstalled() {
+				allowed, err := s.checker.hierarchyRead(ctx, caller, authority, ref)
+				if err != nil || !allowed {
+					return false, err
+				}
+			}
 			return true, s.projectRelations(ctx, caller, authority, bead)
 		}
 		result, err := s.Get(ctx, by, service.GetRequest{ID: ref, Project: req.Project, Agent: req.Agent})
