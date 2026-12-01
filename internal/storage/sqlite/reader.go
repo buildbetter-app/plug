@@ -18,10 +18,12 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/historystream"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 type reader struct {
 	allocatorImage *driver.AllocatorSnapshot
+	propertyEpoch  *sourceindex.PropertyEpochCache
 	mu             sync.Mutex
 	store          *Store
 	tx             *sql.Tx
@@ -87,6 +89,9 @@ func (r *reader) pin(ctx context.Context, v driver.View) error {
 		_ = r.closeLegacyBlobs()
 		_ = r.tx.Rollback()
 	}
+	if r.owner == nil {
+		r.propertyEpoch = sourceindex.NewPropertyEpochCache(ctx)
+	}
 	r.tx = tx
 	r.meta = m
 	r.at = at
@@ -122,6 +127,7 @@ func (r *reader) Close() error {
 		return nil
 	}
 	r.closed = true
+	r.propertyEpoch.Clear()
 	err := errors.Join(r.closeLegacyBlobs(), r.tx.Rollback())
 	r.tx = nil
 	r.store.untrack(r)

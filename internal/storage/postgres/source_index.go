@@ -207,7 +207,7 @@ func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRel
 	if r.writer != nil && (len(r.writer.records)+len(r.writer.checkpointWrites) > 0 || r.writer.propertyStage.Build != nil) {
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
-	return sourceindex.Postgres.PropertyCoverage(ctx, r.sql, r.meta, r.at, digest, requireRelations)
+	return r.propertyEpoch.PropertyCoverage(ctx, sourceindex.Postgres, r.sql, r.meta, r.at, digest, requireRelations)
 }
 func (r *reader) LookupEdgeProperty(ctx context.Context, query driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error) {
 	r.mu.Lock()
@@ -218,7 +218,7 @@ func (r *reader) LookupEdgeProperty(ctx context.Context, query driver.EdgeProper
 	if r.writer != nil && (len(r.writer.records)+len(r.writer.checkpointWrites) > 0 || r.writer.propertyStage.Build != nil) {
 		return nil, false, driver.ErrUnsupported
 	}
-	return sourceindex.Postgres.LookupProperty(ctx, r.sql, r.meta, r.at, query)
+	return r.propertyEpoch.LookupProperty(ctx, sourceindex.Postgres, r.sql, r.meta, r.at, query)
 }
 
 var _ driver.EdgePropertyIndexReader = (*reader)(nil)

@@ -209,6 +209,12 @@ func IdentityEpoch(ctx context.Context, store driver.Store, reader IdentityReade
 }
 
 func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityReader) (*Commitment, error) {
+	return verifier.epoch(ctx, reader, false)
+}
+
+// Coverage predates the permanent name registry. Older epochs still need
+// the archived publication proof and never qualify for identity allocation.
+func (verifier *IdentityVerifier) epoch(ctx context.Context, reader IdentityReader, allowLegacy bool) (*Commitment, error) {
 	v := reader.Snapshot()
 	if v.At == nil || !v.Branch.IsZero() {
 		return nil, fmt.Errorf("pinned branch-zero view required")
@@ -240,6 +246,10 @@ func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityRead
 	if marker.Revision.String() != states[0].Revision.String() {
 		return nil, fmt.Errorf("migration marker observation changed")
 	}
+	at, err := v.At.Compare(marker.Revision)
+	if err != nil || at < 0 {
+		return nil, fmt.Errorf("migration marker is newer than the pinned snapshot")
+	}
 	markerDigest := bytesHash(marker.Body)
 	if known := verifier.proof.Load(); known != nil && known.markerDigest == markerDigest && v.Incarnation == known.seal.Pins.Incarnation && marker.Revision.String() == model.Natural64(known.seal.Revision).String() {
 		meta, err := store.Meta(ctx)
@@ -256,24 +266,29 @@ func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityRead
 		if retained >= 0 {
 			return nil, driver.ErrTruncated{Floor: meta.HistoryFloor}
 		}
-		return known.detached(), nil
+		if allowLegacy || validDigest(known.seal.Pins.IndexRoots["identity"]) {
+			return known.detached(), nil
+		}
+		return nil, fmt.Errorf("%w: migration did not seal the permanent name registry", driver.ErrUnsupported)
 	}
 	seal, err := verifyEpoch(ctx, store, v, marker)
 	if err != nil {
 		return nil, err
 	}
 	digest := seal.Pins.IndexRoots["identity"]
-	if !validDigest(digest) {
-		return nil, fmt.Errorf("%w: migration did not seal the permanent name registry", driver.ErrUnsupported)
-	}
-	rev := model.Natural64(seal.Revision)
-	origin, err := store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &rev})
-	if err != nil {
-		return nil, err
-	}
-	defer origin.Close()
-	if err := VerifyIdentity(ctx, origin, digest); err != nil {
-		return nil, err
+	if !allowLegacy || digest != "" {
+		if !validDigest(digest) {
+			return nil, fmt.Errorf("%w: migration did not seal the permanent name registry", driver.ErrUnsupported)
+		}
+		rev := model.Natural64(seal.Revision)
+		origin, err := store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &rev})
+		if err != nil {
+			return nil, err
+		}
+		defer origin.Close()
+		if err := VerifyIdentity(ctx, origin, digest); err != nil {
+			return nil, err
+		}
 	}
 	known := &identityProof{markerDigest: markerDigest, seal: seal}
 	verifier.proof.Store(known)
@@ -489,6 +504,14 @@ func (v *PublicationVerifier) Open(ctx context.Context, reader driver.Reader) (*
 	}
 	key := publicationKey{meta.StoreID, view.Incarnation, marker.Revision.String(), bytesHash(marker.Body)}
 	if known := v.proof.Load(); known != nil && known.key == key {
+		// Preserve the cold path's mapping check in the current view.
+		mapping, err := getRecord(ctx, reader, MappingID, "migration")
+		if err != nil {
+			return nil, err
+		}
+		if mapping.Revision != marker.Revision || bytesHash(mapping.Body) != known.replay.seal.MappingDigest {
+			return nil, fmt.Errorf("sealed mapping differs from the archived revision")
+		}
 		return known.replay, nil
 	}
 	replay, err := authenticatePublication(ctx, v.store, reader, *marker)

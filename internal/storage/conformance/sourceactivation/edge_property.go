@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
@@ -57,7 +58,29 @@ func (tx propertyFixtureTx) Commit(ctx context.Context, h driver.ChangesetHeader
 // ontology writer. The returned check opens new readers on a reopened store.
 func EdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) func(driver.Store) {
 	t.Helper()
+	return edgeProperties(t, store, lease, false)
+}
+
+func SQLEdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) func(driver.Store) {
+	t.Helper()
+	return edgeProperties(t, store, lease, true)
+}
+
+type propertyEpochReads struct{ atomic.Int64 }
+
+func (p *propertyEpochReads) ObserveReadWork(kind driver.ReadWorkKind, n int64) {
+	if kind == driver.ReadEdgePropertyEpochs {
+		p.Add(n)
+	}
+}
+
+func edgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease, measureEpochs bool) func(driver.Store) {
+	t.Helper()
 	ctx := context.Background()
+	reads := &propertyEpochReads{}
+	if measureEpochs {
+		ctx = driver.WithReadWorkObserver(ctx, reads)
+	}
 	ref := func(id string) model.Ref { return model.RefByID(id, model.Natural64(0)) }
 	source, target, other := ref("item"), ref("team"), ref("operations")
 	edge := ref("migration/projects-as-nodes/v1/edge/abcdef")
@@ -155,8 +178,23 @@ func EdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) 
 	pre.Close()
 	pinned := read(store, activated)
 	defer pinned.Close()
+	reads.Store(0)
 	check(pinned, query, "item/team,native/team,workflow:item/fixture/operations", false)
 	check(pinned, relationQuery, "native/team,workflow:item/fixture/operations", false)
+	if measureEpochs {
+		index := pinned.(driver.EdgePropertyIndexReader)
+		cert, err := index.EdgePropertyCoverage(ctx, query.OntologyDigest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert.ProviderGenerations[ns] = 99
+		cert.ObservedInventory[ns] = 99
+		cert.Metadata.Observed[ns] = 99
+		next, err := pinned.(driver.EdgePropertyDefinitionReader).EdgePropertyDefinitions(ctx, query.OntologyDigest)
+		if err != nil || next.ProviderGenerations[ns] != 1 || next.ObservedInventory[ns] != 1 || next.Metadata.Observed[ns] != 0 || reads.Load() != 1 {
+			t.Fatalf("pinned epoch was reloaded or changed: reads=%d cert=%+v err=%v", reads.Load(), next, err)
+		}
+	}
 	one := query
 	one.Limit = 1
 	check(pinned, one, "item/team", true)
@@ -172,7 +210,14 @@ func EdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) 
 	refuse(pinned, disabled)
 	wrong := query
 	wrong.OntologyDigest = strings.Repeat("f", 64)
+	reads.Store(0)
 	refuse(pinned, wrong)
+	if measureEpochs {
+		refuse(pinned, wrong)
+		if reads.Load() != 2 {
+			t.Fatalf("failed epoch lookups were cached: %d reads", reads.Load())
+		}
+	}
 	if _, err := seed(stage(build), conformance.FixtureChange{Ref: ref("stale"), Kind: "ontology", Op: model.OpCreate, Body: body}); !errors.Is(err, driver.ErrCheckpointConflict) {
 		t.Fatalf("stale build: %v", err)
 	}
@@ -310,7 +355,21 @@ func EdgeProperties(t *testing.T, store driver.Store, lease driver.ActiveLease) 
 		active := read(s, reactivated)
 		defer active.Close()
 		q.OntologyDigest = build.OntologyDigest
+		reads.Store(0)
 		check(active, q, "item/operations,workflow:item/fixture/operations", false)
+		if measureEpochs {
+			index := active.(driver.EdgePropertyIndexReader)
+			cert, err := index.EdgePropertyCoverage(ctx, q.OntologyDigest)
+			if err != nil || cert.Generation != reactivated || reads.Load() != 1 {
+				t.Fatalf("fresh reader did not validate the new epoch: reads=%d cert=%+v err=%v", reads.Load(), cert, err)
+			}
+			if err := active.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := index.LookupEdgeProperty(ctx, q); !errors.Is(err, driver.ErrTxClosed) {
+				t.Fatalf("closed reader returned cached epoch: %v", err)
+			}
+		}
 		both := read(s, concurrent.Head)
 		defer both.Close()
 		check(both, q, "item/operations,worker-a/team,worker-b/team,workflow:item/fixture/operations", false)

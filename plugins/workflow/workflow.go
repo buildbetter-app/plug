@@ -631,6 +631,15 @@ func cloneRef(ref *model.Ref) *model.Ref {
 	return &copy
 }
 
+func clonePrincipalRef(principal model.PrincipalRef) model.PrincipalRef {
+	principal.Caveats = cloneMetadata(principal.Caveats)
+	if principal.Sponsor != nil {
+		sponsor := clonePrincipalRef(*principal.Sponsor)
+		principal.Sponsor = &sponsor
+	}
+	return principal
+}
+
 func cloneRelation(link relationState) relationState {
 	clone := link
 	clone.To = model.RefByID(link.To.ID, link.To.Branch)
@@ -1341,6 +1350,11 @@ func (p *Provider) checkReplay(ctx context.Context, value persisted, by model.Pr
 		return false, err
 	}
 	if observer, ok := ctx.Value(closeReplayObserverKey{}).(func(receiptState)); ok {
+		receipt.Result = bytes.Clone(receipt.Result)
+		if receipt.CloseScope != nil {
+			scope := *receipt.CloseScope
+			receipt.CloseScope = &scope
+		}
 		observer(receipt)
 	}
 	// Creation provenance is internal to the provider view and deliberately
@@ -1571,10 +1585,10 @@ func itemViewAt(item itemState, now time.Time) ItemView {
 		view.Links = append(view.Links, relationView(link))
 	}
 	if item.Claim != nil && !now.After(item.Claim.ExpiresAt) {
-		view.Claim = &ClaimView{Principal: item.Claim.Principal, Agent: item.Claim.Agent, ExpiresAt: item.Claim.ExpiresAt, Generation: model.Natural64(item.Claim.Generation)}
+		view.Claim = &ClaimView{Principal: clonePrincipalRef(item.Claim.Principal), Agent: item.Claim.Agent, ExpiresAt: item.Claim.ExpiresAt, Generation: model.Natural64(item.Claim.Generation)}
 	}
 	for _, comment := range item.Comments {
-		view.Comments = append(view.Comments, CommentView{Body: comment.Body, Principal: comment.Principal, Time: comment.Time, Source: cloneCommentOrigin(comment.Source)})
+		view.Comments = append(view.Comments, CommentView{Body: comment.Body, Principal: clonePrincipalRef(comment.Principal), Time: comment.Time, Source: cloneCommentOrigin(comment.Source)})
 	}
 	return view
 }
@@ -1731,20 +1745,19 @@ func (p *Provider) Get(ctx context.Context, by model.PrincipalRef, id model.Ref,
 	if !id.IsID() || !strings.HasPrefix(id.ID, ItemPrefix) {
 		return ItemView{}, fail("not_found", "workflow item was not found")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	value, _, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return ItemView{}, err
 	}
-	item, ok := value.Items[id.ID]
+	item, ok := image.state.Items[id.ID]
 	if !ok {
 		return ItemView{}, fail("not_found", "workflow item was not found")
 	}
 	if err := p.authorized(item, by, meta); err != nil {
 		return ItemView{}, err
 	}
-	return p.itemViewIn(value, item), nil
+	return p.itemViewIn(image.state, item), nil
 }
 
 func (p *Provider) Ready(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta, include ...bool) ([]ItemView, error) {
@@ -1752,12 +1765,10 @@ func (p *Provider) Ready(ctx context.Context, by model.PrincipalRef, project str
 	return snapshot.Items, err
 }
 
-// ReadySnapshot reads the list and its generation together under the provider
-// lock. Cleanup, when needed, publishes first and supplies the returned revision.
+// ReadySnapshot reads the list and its revision from one provider observation.
 func (p *Provider) ReadySnapshot(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta, include ...bool) (ReadySnapshot, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	value, revision, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return ReadySnapshot{}, err
 	}
@@ -1766,7 +1777,7 @@ func (p *Provider) ReadySnapshot(ctx context.Context, by model.PrincipalRef, pro
 		includeEphemeral = include[0]
 	}
 	now := p.now().UTC()
-	snapshot, err := p.readySnapshot(ctx, value, revision, by, project, types, meta, now, includeEphemeral, nil)
+	snapshot, err := p.readySnapshot(ctx, image.state, image.revision, by, project, types, meta, now, includeEphemeral, nil)
 	if err != nil {
 		return ReadySnapshot{}, err
 	}
@@ -1847,13 +1858,12 @@ func (p *Provider) ReadySnapshotWithResolverAndCoreAt(ctx context.Context, by mo
 }
 
 func (p *Provider) readySnapshotWithResolverAndCoreAt(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta, includeEphemeral bool, ordinaryIDs []string, resolver BlockerResolver, now time.Time) (ReadySnapshot, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	value, revision, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return ReadySnapshot{}, err
 	}
-	return p.readySnapshotWithResolverAndCoreValue(ctx, by, project, types, meta, includeEphemeral, ordinaryIDs, resolver, value, revision, now, nil)
+	return p.readySnapshotWithResolverAndCoreValue(ctx, by, project, types, meta, includeEphemeral, ordinaryIDs, resolver, image.state, image.revision, now, nil)
 }
 
 func (p *Provider) readySnapshotWithResolverAndCoreValue(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta, includeEphemeral bool, ordinaryIDs []string, resolver BlockerResolver, value persisted, revision pluginapi.Revision, now time.Time, scopeMembers map[string]bool) (ReadySnapshot, error) {
@@ -1992,13 +2002,12 @@ func activeIDsForScope(value persisted, by model.PrincipalRef, meta model.WriteM
 // is visible to the caller. The service uses this before emitting core ready
 // rows; completed workflow items are satisfied and are never reported.
 func (p *Provider) OrdinaryBlocked(ctx context.Context, by model.PrincipalRef, ids []string, meta model.WriteMeta) (map[string]bool, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	value, _, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return nil, err
 	}
-	return ordinaryBlocked(value, ids, meta), nil
+	return ordinaryBlocked(image.state, ids, meta), nil
 }
 
 // OrdinaryBlockerSnapshot also binds the decision to a host-owned checkpoint
@@ -2080,17 +2089,19 @@ func (p *Provider) ordinaryCloseSnapshotAt(ctx context.Context, by model.Princip
 // publication. Ordinary claims join its expectation to the existing Writer
 // fence; read callers supply their already-pinned complete ordinary graph.
 func (p *Provider) OrdinaryParentSnapshot(ctx context.Context, by model.PrincipalRef, ids []string, meta model.WriteMeta, resolver BlockerResolver) (map[string]OrdinaryParentFact, driver.CheckpointExpectation, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	available := p.checkpointAvailable() || p.source != nil
+	p.mu.RUnlock()
 	facts := make(map[string]OrdinaryParentFact, len(ids))
-	if !p.checkpointAvailable() && p.source == nil {
+	if !available {
 		return facts, driver.CheckpointExpectation{}, nil
 	}
-	value, revision, err := p.readState(ctx)
+	image, release, err := p.lockReadImage(WithoutReceiptCleanup(ctx))
+	defer release()
 	if err != nil {
 		return nil, driver.CheckpointExpectation{}, err
 	}
-	r := parentReadiness{ctx: ctx, value: value, by: by, meta: meta, resolver: resolver, visiting: map[string]bool{}, done: map[string]bool{}}
+	r := parentReadiness{ctx: ctx, value: image.state, by: by, meta: meta, resolver: resolver, visiting: map[string]bool{}, done: map[string]bool{}}
 	for _, id := range ids {
 		fact, err := r.ordinary(id)
 		if err != nil {
@@ -2098,13 +2109,16 @@ func (p *Provider) OrdinaryParentSnapshot(ctx context.Context, by model.Principa
 		}
 		facts[id] = fact
 	}
+	if image.namespace.Key != "" {
+		return facts, image.namespace, nil
+	}
 	host, ok := p.state.(interface {
 		PrepareCheckpointExpectation(context.Context, string, pluginapi.Revision) (driver.CheckpointExpectation, error)
 	})
 	if !ok {
 		return nil, driver.CheckpointExpectation{}, driver.ErrUnsupported
 	}
-	expectation, err := host.PrepareCheckpointExpectation(ctx, stateKey, revision)
+	expectation, err := host.PrepareCheckpointExpectation(ctx, stateKey, image.revision)
 	return facts, expectation, err
 }
 
@@ -2171,14 +2185,13 @@ func ordinaryBlocked(value persisted, ids []string, meta model.WriteMeta) map[st
 // suppress a colliding durable row from aggregate ready results: an active workflow item
 // owns the reserved workflow:item/<id> name until completion.
 func (p *Provider) ActiveIDs(ctx context.Context) (map[string]struct{}, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	value, _, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return nil, err
 	}
-	ids := make(map[string]struct{}, len(value.Items))
-	for id := range value.Items {
+	ids := make(map[string]struct{}, len(image.state.Items))
+	for id := range image.state.Items {
 		ids[id] = struct{}{}
 	}
 	return ids, nil
@@ -2194,14 +2207,13 @@ func (p *Provider) Relations(ctx context.Context, by model.PrincipalRef, id mode
 	if err := validateRef(id); err != nil {
 		return nil, fail("invalid_params", "mixed-plane relation reads require an ordinary endpoint")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	value, _, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return nil, err
 	}
 	result := make([]RelationView, 0)
-	for _, item := range value.Items {
+	for _, item := range image.state.Items {
 		visible := p.authorized(item, by, meta) == nil
 		if !visible {
 			continue
@@ -3153,24 +3165,23 @@ func (p *Provider) ReplayClaimNext(ctx context.Context, by model.PrincipalRef, p
 }
 
 func (p *Provider) ReplayClaimNextReceipt(ctx context.Context, by model.PrincipalRef, project string, types []string, meta model.WriteMeta, legacyIdentity ...string) (ClaimNextReceipt, bool, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	meta.Project = project
 	meta.Method = "bead.claimNext"
-	value, _, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return ClaimNextReceipt{}, false, err
 	}
 	request := claimNextRequest(project, types, nil, meta)
 	var replay ClaimNextReceipt
-	ok, err := p.checkReplay(ctx, value, by, meta, request, &replay)
+	ok, err := p.checkReplay(ctx, image.state, by, meta, request, &replay)
 	if !ok && len(legacyIdentity) == 1 && legacyIdentity[0] != "" {
 		legacy := meta
 		legacy.Scope = nil
 		legacy.ClaimNextIdentity = legacyIdentity[0]
 		var matched receiptState
 		observed := context.WithValue(ctx, closeReplayObserverKey{}, func(receipt receiptState) { matched = receipt })
-		if hit, retryErr := p.checkReplay(observed, value, by, legacy, claimNextRequest(project, types, nil, legacy), &replay); hit && retryErr == nil {
+		if hit, retryErr := p.checkReplay(observed, image.state, by, legacy, claimNextRequest(project, types, nil, legacy), &replay); hit && retryErr == nil {
 			_, _, _, _, key, err := p.receiptScope(by, legacy)
 			if err != nil {
 				return ClaimNextReceipt{}, false, err
@@ -3574,7 +3585,7 @@ func (p *Provider) collectExpiredReceipts(value *persisted) bool {
 	return changed
 }
 
-// GC uses the same cleanup as ordinary workflow state loads. It deliberately
+// GC uses the same cleanup as workflow mutation loads. It deliberately
 // never deletes an unfinished run or its operation receipts, regardless of age.
 func (p *Provider) GC(ctx context.Context) error {
 	p.mu.Lock()
@@ -3586,31 +3597,29 @@ func (p *Provider) GC(ctx context.Context) error {
 // GetWithResolver reports current durable blocker satisfaction through the same
 // typed bridge used by ready and claimNext.
 func (p *Provider) GetWithResolver(ctx context.Context, by model.PrincipalRef, id model.Ref, meta model.WriteMeta, resolver BlockerResolver) (ItemView, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	value, _, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return ItemView{}, err
 	}
-	item, ok := value.Items[id.ID]
+	item, ok := image.state.Items[id.ID]
 	if !ok {
 		return ItemView{}, fail("not_found", "workflow item was not found")
 	}
 	if err := p.authorized(item, by, meta); err != nil {
 		return ItemView{}, err
 	}
-	view := p.itemViewIn(value, item)
-	view.Blocked, err = itemBlockedWithResolver(ctx, value, item, by, meta, resolver)
+	view := p.itemViewIn(image.state, item)
+	view.Blocked, err = itemBlockedWithResolver(ctx, image.state, item, by, meta, resolver)
 	return view, err
 }
 func (p *Provider) ActiveIDsFor(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (map[string]struct{}, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	value, _, err := p.load(ctx)
+	image, release, err := p.lockReadImage(ctx)
+	defer release()
 	if err != nil {
 		return nil, err
 	}
-	return activeIDs(value, by, meta), nil
+	return activeIDs(image.state, by, meta), nil
 }
 
 func activeIDs(value persisted, by model.PrincipalRef, meta model.WriteMeta) map[string]struct{} {

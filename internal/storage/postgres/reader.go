@@ -14,10 +14,12 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
 )
 
 type reader struct {
 	allocatorImage *driver.AllocatorSnapshot
+	propertyEpoch  *sourceindex.PropertyEpochCache
 	mu             sync.Mutex
 	store          *Store
 	sql            *sql.Tx
@@ -76,7 +78,7 @@ func (s *Store) Read(ctx context.Context, view driver.View) (driver.Reader, erro
 	if at > head {
 		return fail(driver.ErrFutureRevision{Requested: requested, Head: m.Head})
 	}
-	r := &reader{store: s, sql: tx, meta: m, at: at}
+	r := &reader{store: s, sql: tx, meta: m, at: at, propertyEpoch: sourceindex.NewPropertyEpochCache(ctx)}
 	if err = s.track(r); err != nil {
 		return fail(err)
 	}
@@ -95,6 +97,7 @@ func (r *reader) finish() error {
 	}
 	r.closed = true
 	r.allocatorImage = nil
+	r.propertyEpoch.Clear()
 	err := r.sql.Rollback()
 	if errors.Is(err, sql.ErrTxDone) {
 		err = nil

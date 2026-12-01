@@ -3,6 +3,7 @@ package sourceindex
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -318,5 +319,25 @@ func TestReadyEpochsReadsAnAbsentProjectionAsEmpty(t *testing.T) {
 	}
 	if got := Postgres.readyEpochs(absent); got != "plug_postgres.scope_ready_epochs" {
 		t.Fatalf("PostgreSQL relation changed: %q", got)
+	}
+}
+
+func TestPropertyEpochCacheClearsAndRejectsAnEndedSnapshot(t *testing.T) {
+	lifetime, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cache := NewPropertyEpochCache(lifetime)
+	cache.epoch = &propertyEpoch{Ontology: "ontology-digest", Generation: 7}
+	cache.readyTable = SQLite.readyEpochs(t.Context())
+	epoch, err := cache.read(t.Context(), SQLite, nil, driver.Meta{}, 7, "ontology-digest")
+	if err != nil || epoch.Generation != 7 {
+		t.Fatalf("pinned epoch: %+v err=%v", epoch, err)
+	}
+	cancel()
+	if _, err := cache.read(t.Context(), SQLite, nil, driver.Meta{}, 7, "ontology-digest"); !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("ended snapshot returned a cached epoch: %v", err)
+	}
+	cache.Clear()
+	if cache.epoch != nil {
+		t.Fatal("clearing the reader retained its epoch")
 	}
 }

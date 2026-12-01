@@ -92,21 +92,31 @@ func (p *Provider) ReadScopedCycleSnapshot(ctx context.Context, by model.Princip
 func (p *Provider) readCachedPinnedImage(ctx context.Context, expected *driver.CoreSnapshotExpectation) (pinnedWorkflowImage, error) {
 	head, namespace, err := p.closeMetadata(ctx)
 	if err == nil {
-		if !p.validPinnedIdentity(head, namespace) || expected != nil && head != *expected {
-			return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
-		}
-		key := closeCacheKey{storeID: namespace.StoreID, incarnation: namespace.Incarnation, namespace: namespace.Key, generation: namespace.Expected}
-		if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace); ok {
-			return image, err
-		}
-		p.pinnedReadCache.loadMu.Lock()
-		defer p.pinnedReadCache.loadMu.Unlock()
-		if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace); ok {
-			return image, err
-		}
-	} else if !errors.Is(err, driver.ErrUnsupported) {
+		return p.readPinnedImageAtMetadata(ctx, expected, head, namespace)
+	}
+	if !errors.Is(err, driver.ErrUnsupported) {
 		return pinnedWorkflowImage{}, err
 	}
+	return p.readPinnedImageForCache(ctx, expected)
+}
+
+func (p *Provider) readPinnedImageAtMetadata(ctx context.Context, expected *driver.CoreSnapshotExpectation, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) (pinnedWorkflowImage, error) {
+	if !p.validPinnedIdentity(head, namespace) || expected != nil && head != *expected {
+		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
+	}
+	key := closeCacheKey{storeID: namespace.StoreID, incarnation: namespace.Incarnation, namespace: namespace.Key, generation: namespace.Expected}
+	if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace); ok {
+		return image, err
+	}
+	p.pinnedReadCache.loadMu.Lock()
+	defer p.pinnedReadCache.loadMu.Unlock()
+	if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace); ok {
+		return image, err
+	}
+	return p.readPinnedImageForCache(ctx, expected)
+}
+
+func (p *Provider) readPinnedImageForCache(ctx context.Context, expected *driver.CoreSnapshotExpectation) (pinnedWorkflowImage, error) {
 	if err := ctx.Err(); err != nil {
 		return pinnedWorkflowImage{}, err
 	}
@@ -123,6 +133,25 @@ func (p *Provider) readCachedPinnedImage(ctx context.Context, expected *driver.C
 	key := closeCacheKey{storeID: image.namespace.StoreID, incarnation: image.namespace.Incarnation, namespace: image.namespace.Key, generation: image.namespace.Expected}
 	p.pinnedReadCache.remember(key, image)
 	return image, nil
+}
+
+// lockReadImage returns an immutable runtime observation and its lock release.
+// Legacy state adapters keep their existing load path and publish any eligible
+// receipt cleanup only under the exclusive lock. Callers always release the lock.
+func (p *Provider) lockReadImage(ctx context.Context) (pinnedWorkflowImage, func(), error) {
+	p.mu.RLock()
+	head, namespace, err := p.closeMetadata(ctx)
+	if err == nil {
+		image, err := p.readPinnedImageAtMetadata(ctx, nil, head, namespace)
+		return image, p.mu.RUnlock, err
+	}
+	if !errors.Is(err, driver.ErrUnsupported) {
+		return pinnedWorkflowImage{}, p.mu.RUnlock, err
+	}
+	p.mu.RUnlock()
+	p.mu.Lock()
+	value, revision, err := p.load(ctx)
+	return pinnedWorkflowImage{state: value, revision: revision}, p.mu.Unlock, err
 }
 
 func (p *Provider) cachedPinnedImage(ctx context.Context, key closeCacheKey, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) (pinnedWorkflowImage, bool, error) {

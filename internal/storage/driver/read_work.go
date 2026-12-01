@@ -14,6 +14,7 @@ const (
 	ReadPayloadRecords             ReadWorkKind = "payload_records_materialized"
 	ReadPayloadBytes               ReadWorkKind = "payload_body_bytes_materialized"
 	ReadWorkflowCheckpointPayloads ReadWorkKind = "workflow_checkpoint_payloads_materialized"
+	ReadEdgePropertyEpochs         ReadWorkKind = "edge_property_epochs_read"
 	// Numeric child identity candidates include rejected/staged identities and
 	// memory tree navigation nodes; SQL executor visits still need plan proof.
 	ReadChildIDCandidates ReadWorkKind = "numeric_child_id_candidates"

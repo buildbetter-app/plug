@@ -456,3 +456,142 @@ func TestPinnedMetadataReadsCanOverlap(t *testing.T) {
 		t.Fatalf("concurrent hits read %d full checkpoints, want 1", host.reads)
 	}
 }
+
+func TestProviderReadMethodsReusePinnedImage(t *testing.T) {
+	ctx := t.Context()
+	provider, host, by, ref := sourceCacheFixture(t)
+	ordinary := model.RefByID("ordinary-dependent", model.Natural64(0))
+	ids := []string{ordinary.ID}
+	item := host.value.Items[ref.ID]
+	item.Inbound = []relationState{{From: ordinary.ID, To: ref, Kind: "blocks"}}
+	item.Comments = []commentState{{
+		Body: "detached principal",
+		Principal: model.PrincipalRef{
+			Kind: "agent", ID: "commenter",
+			Sponsor: &model.PrincipalRef{Kind: "user", ID: "sponsor", Caveats: map[string]any{"scope": "original"}},
+		},
+	}}
+	host.value.Items[ref.ID] = item
+	meta := model.WriteMeta{Project: "test", Method: "bead.claimNext", IdempotencyKey: "read-probe"}
+	if _, err := provider.storeReceipt(host.value, by, meta, claimNextRequest(meta.Project, nil, nil, meta), ClaimNextReceipt{}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.PinScopeReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	probes := []struct {
+		name string
+		read func(context.Context) (bool, error)
+	}{
+		{"Relations", func(ctx context.Context) (bool, error) {
+			got, err := provider.Relations(ctx, by, ordinary, meta)
+			return len(got) == 1 && got[0].To.ID == ref.ID, err
+		}},
+		{"OrdinaryBlocked", func(ctx context.Context) (bool, error) {
+			got, err := provider.OrdinaryBlocked(ctx, by, ids, meta)
+			return got[ordinary.ID], err
+		}},
+		{"Get", func(ctx context.Context) (bool, error) {
+			got, err := provider.Get(ctx, by, ref, meta)
+			return got.ID == ref.ID, err
+		}},
+		{"GetWithResolver", func(ctx context.Context) (bool, error) {
+			got, err := provider.GetWithResolver(ctx, by, ref, meta, nil)
+			return got.ID == ref.ID, err
+		}},
+		{"ActiveIDs", func(ctx context.Context) (bool, error) {
+			got, err := provider.ActiveIDs(ctx)
+			_, found := got[ref.ID]
+			return found, err
+		}},
+		{"ActiveIDsFor", func(ctx context.Context) (bool, error) {
+			got, err := provider.ActiveIDsFor(ctx, by, meta)
+			_, found := got[ref.ID]
+			return found, err
+		}},
+		{"ReadySnapshot", func(ctx context.Context) (bool, error) {
+			got, err := provider.ReadySnapshot(ctx, by, meta.Project, nil, meta)
+			return len(got.Items) == 1 && got.Items[0].ID == ref.ID, err
+		}},
+		{"ReadySnapshotWithResolverAndCore", func(ctx context.Context) (bool, error) {
+			got, err := provider.ReadySnapshotWithResolverAndCore(ctx, by, meta.Project, nil, meta, true, ids, nil)
+			return got.BlockedOrdinary[ordinary.ID], err
+		}},
+		{"OrdinaryParentSnapshot", func(ctx context.Context) (bool, error) {
+			got, expectation, err := provider.OrdinaryParentSnapshot(ctx, by, ids, meta, nil)
+			return got[ordinary.ID].Blocked && expectation == host.physicalExpectation(), err
+		}},
+		{"ReplayClaimNextReceipt", func(ctx context.Context) (bool, error) {
+			_, found, err := provider.ReplayClaimNextReceipt(ctx, by, meta.Project, nil, meta)
+			return found, err
+		}},
+	}
+	// Gate metadata calls so a serialized reader cannot pass this check.
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	entered := make(chan struct{}, len(probes))
+	release := make(chan struct{})
+	host.beforeMetadata = func(ctx context.Context) error {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	results := make(chan error, len(probes))
+	for _, probe := range probes {
+		go func() {
+			match, err := probe.read(readCtx)
+			if err != nil || !match {
+				results <- fmt.Errorf("%s: matched=%v err=%v", probe.name, match, err)
+				return
+			}
+			results <- nil
+		}()
+	}
+	for range probes {
+		select {
+		case <-entered:
+		case <-readCtx.Done():
+			t.Fatal("provider read methods serialized their metadata reads")
+		}
+	}
+	close(release)
+	for range probes {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	host.beforeMetadata = nil
+	if host.reads != 1 {
+		t.Fatalf("warm methods performed %d full reads, want 1 total", host.reads)
+	}
+
+	first, err := provider.Get(ctx, by, ref, meta)
+	if err != nil || len(first.Comments) != 1 || first.Comments[0].Principal.Sponsor == nil {
+		t.Fatalf("missing workflow comment principal: %+v err=%v", first, err)
+	}
+	first.Comments[0].Principal.Sponsor.Caveats["scope"] = "changed"
+	second, err := provider.Get(ctx, by, ref, meta)
+	if err != nil || len(second.Comments) != 1 || second.Comments[0].Principal.Sponsor == nil ||
+		second.Comments[0].Principal.Sponsor.Caveats["scope"] != "original" || host.reads != 1 {
+		t.Fatalf("workflow comment view aliased cached principal: %+v reads=%d err=%v", second, host.reads, err)
+	}
+
+	host.generation++
+	delete(host.value.Items, ref.ID)
+	clear(host.value.Receipts)
+	facts, expectation, err := provider.OrdinaryParentSnapshot(ctx, by, ids, meta, nil)
+	if err != nil || facts[ordinary.ID].Blocked || expectation.Expected != host.generation || host.reads != 2 {
+		t.Fatalf("generation change kept old projection: facts=%v expected=%+v reads=%d err=%v", facts, expectation, host.reads, err)
+	}
+	if _, found, err := provider.ReplayClaimNextReceipt(ctx, by, meta.Project, nil, meta); err != nil || found || host.reads != 2 {
+		t.Fatalf("generation change kept old receipt: found=%v reads=%d err=%v", found, host.reads, err)
+	}
+	provider.Shutdown()
+	if active, err := provider.ActiveIDs(ctx); err != nil || len(active) != 0 || host.reads != 3 {
+		t.Fatalf("shutdown did not force refill: active=%v reads=%d err=%v", active, host.reads, err)
+	}
+}

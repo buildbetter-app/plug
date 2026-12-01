@@ -253,7 +253,7 @@ func (r *reader) propertyCoverage(ctx context.Context, digest string, requireRel
 	if r.owner != nil && (len(r.owner.records)+len(r.owner.checkpointWrites) > 0 || r.owner.propertyStage.Build != nil) {
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
-	return sourceindex.SQLite.PropertyCoverage(ctx, r.tx, r.meta, r.at, digest, requireRelations)
+	return r.propertyEpoch.PropertyCoverage(ctx, sourceindex.SQLite, r.tx, r.meta, r.at, digest, requireRelations)
 }
 func (r *reader) LookupEdgeProperty(ctx context.Context, query driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error) {
 	r.mu.Lock()
@@ -264,7 +264,7 @@ func (r *reader) LookupEdgeProperty(ctx context.Context, query driver.EdgeProper
 	if r.owner != nil && (len(r.owner.records)+len(r.owner.checkpointWrites) > 0 || r.owner.propertyStage.Build != nil) {
 		return nil, false, driver.ErrUnsupported
 	}
-	return sourceindex.SQLite.LookupProperty(ctx, r.tx, r.meta, r.at, query)
+	return r.propertyEpoch.LookupProperty(ctx, sourceindex.SQLite, r.tx, r.meta, r.at, query)
 }
 
 var _ driver.EdgePropertyIndexReader = (*reader)(nil)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -176,9 +177,14 @@ const coverageRefreshCacheEntries = 8
 // CoverageRefreshCache retains detached verified provider and metadata
 // inventory for one runtime. Each use reopens the pinned storage view.
 type CoverageRefreshCache struct {
-	mu      sync.Mutex
-	entries []coverageRefreshEntry
-	epoch   uint64
+	mu          sync.Mutex
+	entries     []coverageRefreshEntry
+	epoch       uint64
+	store       driver.Store
+	storeID     driver.StoreID
+	incarnation string
+	identity    *IdentityVerifier
+	publication *PublicationVerifier
 }
 
 type coverageRefreshKey struct {
@@ -209,7 +215,23 @@ func (c *CoverageRefreshCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = nil
+	c.store, c.storeID, c.incarnation = nil, "", ""
+	c.identity, c.publication = nil, nil
 	c.epoch++
+}
+
+func (c *CoverageRefreshCache) verifiers(store driver.Store, base driver.CoreSnapshotExpectation) (*IdentityVerifier, *PublicationVerifier, uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Drivers normally supply a stable pointer. A non-comparable facade
+	// cannot reuse a proof associated with a previous store handle.
+	if !reflect.ValueOf(store).Comparable() || store != c.store || c.storeID != base.StoreID || c.incarnation != base.Incarnation {
+		c.store, c.storeID, c.incarnation = store, base.StoreID, base.Incarnation
+		c.identity, c.publication = NewIdentityVerifier(store), NewPublicationVerifier(store)
+		c.entries = nil
+		c.epoch++
+	}
+	return c.identity, c.publication, c.epoch
 }
 
 func (c *CoverageRefreshCache) lookup(key coverageRefreshKey, sources driver.CheckpointSources) (workflow.ScopeCheckpointInventory, bool) {
@@ -348,24 +370,27 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 		return nil, err
 	}
 	defer r.Close()
-	keys := []driver.LockKey{{Kind: driver.LockRecord, Ref: &model.Ref{ID: MarkerID}}}
-	states, err := r.Observe(ctx, keys)
-	if err != nil {
+	var identity *IdentityVerifier
+	var archive *PublicationVerifier
+	var cacheEpoch uint64
+	var seal *Commitment
+	var marker *driver.Record
+	if cache != nil {
+		identity, archive, cacheEpoch = cache.verifiers(store, base)
+		seal, err = identity.epoch(ctx, r, true)
+	} else {
+		marker, err = observePublicationMarker(ctx, r)
+		if err == nil && marker != nil {
+			var verified Commitment
+			verified, err = verifyEpoch(ctx, store, r.Snapshot(), *marker)
+			seal = &verified
+		}
+	}
+	if err != nil || seal == nil {
 		return nil, err
 	}
-	if len(states) != 1 {
-		return nil, driver.ErrUnsupported
-	}
-	if !states[0].Present && states[0].Revision.IsZero() {
-		return nil, nil
-	}
-	marker, err := getRecord(ctx, r, MarkerID, "migration")
-	if err != nil {
-		return nil, err
-	}
-	seal, err := verifyEpoch(ctx, store, r.Snapshot(), marker)
-	if err != nil {
-		return nil, err
+	if seal.Pins.StoreID != string(base.StoreID) || seal.Pins.Incarnation != base.Incarnation {
+		return nil, driver.ErrCheckpointConflict
 	}
 	source, err := getRecord(ctx, r, seal.Pins.SourceOntologyID, "ontology")
 	if err != nil {
@@ -385,9 +410,17 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	if mutation == nil && preservesEndpointAdmission(ctx, r, source, snapshot, changes) {
 		return nil, nil
 	}
-	replay, err := openVerifiedPublication(ctx, store, r, marker, seal)
+	var replay *Replay
+	if archive != nil {
+		replay, err = archive.Open(ctx, r)
+	} else {
+		replay, err = openVerifiedPublication(ctx, store, r, *marker, *seal)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if replay == nil {
+		return nil, driver.ErrCheckpointConflict
 	}
 	if err := r.Close(); err != nil {
 		return nil, err
@@ -403,11 +436,7 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	var physical []string
 	var sources driver.CheckpointSources
 	var provider workflow.ScopeCheckpointInventory
-	var cacheEpoch uint64
 	if cache != nil && mutation == nil && retirement == nil {
-		cache.mu.Lock()
-		cacheEpoch = cache.epoch
-		cache.mu.Unlock()
 		if admission != nil {
 			bound, err = admission(ctx)
 			if err != nil {

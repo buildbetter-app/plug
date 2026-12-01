@@ -2128,7 +2128,41 @@ func TestStockTypedClaimNextFencesLedgerScopeGrant(t *testing.T) {
 
 type coverageInventoryReads struct {
 	driver.Store
-	full, metadata int
+	full, metadata, history int
+	cutover, preCutover     model.Revision
+	changeMeta              func(driver.Meta) driver.Meta
+	removedMarker           bool
+}
+
+func (s *coverageInventoryReads) Meta(ctx context.Context) (driver.Meta, error) {
+	meta, err := s.Store.Meta(ctx)
+	if err == nil && s.changeMeta != nil {
+		meta = s.changeMeta(meta)
+	}
+	return meta, err
+}
+
+func (s *coverageInventoryReads) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+	if view.At != nil && (*view.At == s.cutover || *view.At == s.preCutover) {
+		s.history++
+	}
+	reader, err := s.Store.Read(ctx, view)
+	if err == nil && s.removedMarker {
+		return removedCoverageMarker{reader}, nil
+	}
+	return reader, err
+}
+
+type removedCoverageMarker struct{ driver.Reader }
+
+func (r removedCoverageMarker) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	states, err := r.Reader.Observe(ctx, keys)
+	for i := range states {
+		if ref := states[i].Key.Ref; ref != nil && ref.ID == scopemigration.MarkerID {
+			states[i].Present = false
+		}
+	}
+	return states, err
 }
 
 func (s *coverageInventoryReads) ReadCheckpointInventory(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
@@ -2165,7 +2199,9 @@ func TestMarkedOrdinaryWritesReuseVerifiedCoverageInventory(t *testing.T) {
 		t.Fatalf("open workflow: %v", err)
 	}
 	installed := identityOntology(t, store)
-	counted := &coverageInventoryReads{Store: store}
+	counted := &coverageInventoryReads{
+		Store: store, cutover: model.Natural64(proof.Commitment.Revision), preCutover: model.Natural64(proof.Commitment.Pins.Head),
+	}
 	cache := scopemigration.NewCoverageRefreshCache()
 	var refreshed int
 	var lastDigest string
@@ -2206,6 +2242,10 @@ func TestMarkedOrdinaryWritesReuseVerifiedCoverageInventory(t *testing.T) {
 	if err != nil || len(first.Results) != 1 || counted.full != 1 || counted.metadata != 1 || refreshed != 1 {
 		t.Fatalf("initial create: %+v full=%d metadata=%d refreshes=%d err=%v", first, counted.full, counted.metadata, refreshed, err)
 	}
+	coldHistory := counted.history
+	if coldHistory == 0 {
+		t.Fatal("first refresh never authenticated the cutover")
+	}
 	if _, err := create(2); err != nil || counted.full != 1 || counted.metadata != 2 || refreshed != 2 {
 		t.Fatalf("warm create: full=%d metadata=%d refreshes=%d err=%v", counted.full, counted.metadata, refreshed, err)
 	}
@@ -2216,6 +2256,9 @@ func TestMarkedOrdinaryWritesReuseVerifiedCoverageInventory(t *testing.T) {
 	closed, err := svc.Close(ctx, by, service.CloseRequest{ID: first.Results[0].Ref}, writeMeta(4))
 	if err != nil || len(closed.Results) != 1 || counted.full != 1 || counted.metadata != beforeMetadata+1 || refreshed != beforeClose+1 {
 		t.Fatalf("ordinary close: %+v full=%d metadata=%d refreshes=%d (before %d) err=%v", closed, counted.full, counted.metadata, refreshed, beforeClose, err)
+	}
+	if counted.history != coldHistory {
+		t.Fatalf("warm creates and close reopened historical snapshots: cold=%d now=%d", coldHistory, counted.history)
 	}
 	checkpoints := store.(driver.CheckpointStore)
 	readCheckpoint := func() driver.Checkpoint {
@@ -2239,6 +2282,60 @@ func TestMarkedOrdinaryWritesReuseVerifiedCoverageInventory(t *testing.T) {
 	if _, err := create(6); err != nil || counted.full != 2 {
 		t.Fatalf("changed generation did not take the full inventory path: full=%d err=%v", counted.full, err)
 	}
+	current, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentBase := driver.CoreSnapshotExpectation{StoreID: current.StoreID, Incarnation: current.Incarnation, Head: current.Head}
+	reader, err := store.Read(ctx, driver.View{Incarnation: current.Incarnation, At: &current.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := reader.Get(ctx, []model.Ref{first.Results[0].Ref})
+	if err := errors.Join(err, reader.Close()); err != nil || len(records) != 1 {
+		t.Fatalf("read closed team: %v, %v", records, err)
+	}
+	refresh := func(changes []driver.Record) (*scopecoverage.Publication, error) {
+		return scopemigration.PrepareCoverageRefreshWithCache(ctx, counted, currentBase, changes, nil, nil, cache)
+	}
+	for range 2 {
+		if pub, err := refresh(records); err != nil || pub != nil || counted.history != coldHistory || counted.full != 2 {
+			t.Fatalf("endpoint-preserving refresh reread the archive: history=%d full=%d publication=%v err=%v", counted.history, counted.full, pub != nil, err)
+		}
+	}
+	counted.changeMeta = func(meta driver.Meta) driver.Meta {
+		meta.HistoryFloor = counted.cutover
+		return meta
+	}
+	var truncated driver.ErrTruncated
+	if _, err := refresh(nil); !errors.As(err, &truncated) || truncated.Floor != counted.cutover {
+		t.Fatalf("cached cutover accepted truncated history: %v", err)
+	}
+	counted.changeMeta = func(meta driver.Meta) driver.Meta {
+		meta.Incarnation = "changed-incarnation"
+		return meta
+	}
+	var changed driver.ErrIncarnationChanged
+	if _, err := refresh(nil); !errors.As(err, &changed) {
+		t.Fatalf("cached cutover accepted changed incarnation: %v", err)
+	}
+	counted.changeMeta = nil
+	counted.removedMarker = true
+	if _, err := refresh(nil); err == nil || !strings.Contains(err.Error(), "migration marker was removed") {
+		t.Fatalf("cached cutover accepted removed marker: %v", err)
+	}
+	counted.removedMarker = false
+	if counted.history != coldHistory {
+		t.Fatalf("warm identity refusals reopened archived history: cold=%d now=%d", coldHistory, counted.history)
+	}
+	cache.Clear()
+	if pub, err := refresh(nil); err != nil || pub == nil || counted.history <= coldHistory || counted.full != 3 {
+		t.Fatalf("clear did not reauthenticate the cutover: history=%d full=%d publication=%v err=%v", counted.history, counted.full, pub != nil, err)
+	}
+	reopenedHistory := counted.history
+	if pub, err := refresh(nil); err != nil || pub == nil || counted.history != reopenedHistory || counted.full != 3 {
+		t.Fatalf("refilled archive was not reused: history=%d full=%d publication=%v err=%v", counted.history, counted.full, pub != nil, err)
+	}
 	if _, err := checkpoints.SaveCheckpoint(ctx, lease, "plugin/unexpected/default/durable", 0, []byte("unexpected")); err != nil {
 		t.Fatal(err)
 	}
@@ -2251,7 +2348,7 @@ func TestMarkedOrdinaryWritesReuseVerifiedCoverageInventory(t *testing.T) {
 	base := driver.CoreSnapshotExpectation{StoreID: before.StoreID, Incarnation: before.Incarnation, Head: before.Head}
 	beforeMetadata = counted.metadata
 	rejected, err := scopemigration.PrepareCoverageRefreshWithCache(ctx, counted, base, nil, nil, nil, cache)
-	if rejected != nil || !errors.Is(err, driver.ErrUnsupported) || counted.full != 3 || counted.metadata != beforeMetadata+1 {
+	if rejected != nil || !errors.Is(err, driver.ErrUnsupported) || counted.full != 4 || counted.metadata != beforeMetadata+1 {
 		t.Fatalf("unknown key did not force full inventory refusal: full=%d metadata=%d err=%v", counted.full, counted.metadata, err)
 	}
 	_, err = create(7)

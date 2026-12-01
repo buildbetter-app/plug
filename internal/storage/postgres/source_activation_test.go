@@ -82,7 +82,7 @@ func TestSourceCoverageBuildLeaseRenewal(t *testing.T) {
 func TestDeclaredEdgePropertyIndexPublicationHistoryAndReopen(t *testing.T) {
 	dsn := freshDSN(t)
 	s := openTest(t, dsn)
-	check := sourceactivation.EdgeProperties(t, s, testLease(t, s))
+	check := sourceactivation.SQLEdgeProperties(t, s, testLease(t, s))
 	check(openTest(t, dsn))
 }
 

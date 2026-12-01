@@ -185,7 +185,50 @@ func (d Dialect) FencePropertyInventory(ctx context.Context, tx SQL, expected ma
 	return CheckGenerations(expected, gens)
 }
 
+// PropertyEpochCache belongs to one immutable SQL read snapshot. The reader
+// serializes access and clears it before closing or replacing the transaction.
+type PropertyEpochCache struct {
+	epoch      *propertyEpoch
+	readyTable string
+	done       <-chan struct{}
+}
+
+func NewPropertyEpochCache(ctx context.Context) *PropertyEpochCache {
+	return &PropertyEpochCache{done: ctx.Done()}
+}
+
+func (c *PropertyEpochCache) Clear() {
+	if c != nil {
+		c.epoch = nil
+	}
+}
+
+func (c *PropertyEpochCache) read(ctx context.Context, d Dialect, tx SQL, meta driver.Meta, at uint64, digest string) (propertyEpoch, error) {
+	if err := ctx.Err(); err != nil {
+		return propertyEpoch{}, err
+	}
+	if c == nil {
+		return d.readPropertyEpoch(ctx, tx, meta, at, digest)
+	}
+	select {
+	case <-c.done:
+		return propertyEpoch{}, sql.ErrTxDone
+	default:
+	}
+	// Legacy SQLite reads can opt out of the ready epoch table.
+	readyTable := d.readyEpochs(ctx)
+	if c.epoch != nil && c.epoch.Ontology == digest && c.readyTable == readyTable {
+		return *c.epoch, nil
+	}
+	e, err := d.readPropertyEpoch(ctx, tx, meta, at, digest)
+	if err == nil {
+		c.epoch, c.readyTable = &e, readyTable
+	}
+	return e, err
+}
+
 func (d Dialect) readPropertyEpoch(ctx context.Context, tx SQL, meta driver.Meta, at uint64, digest string) (propertyEpoch, error) {
+	driver.ReportReadWork(ctx, driver.ReadEdgePropertyEpochs, 1)
 	e, ok, err := d.propertyEpoch(ctx, tx, meta.Incarnation, at)
 	if err != nil {
 		return e, err
@@ -218,17 +261,30 @@ func (d Dialect) readPropertyEpoch(ctx context.Context, tx SQL, meta driver.Meta
 }
 
 func (d Dialect) PropertyCoverage(ctx context.Context, tx SQL, meta driver.Meta, at uint64, digest string, requireRelations bool) (driver.EdgePropertyCertificate, error) {
-	e, err := d.readPropertyEpoch(ctx, tx, meta, at, digest)
+	return (*PropertyEpochCache)(nil).PropertyCoverage(ctx, d, tx, meta, at, digest, requireRelations)
+}
+
+func (c *PropertyEpochCache) PropertyCoverage(ctx context.Context, d Dialect, tx SQL, meta driver.Meta, at uint64, digest string, requireRelations bool) (driver.EdgePropertyCertificate, error) {
+	e, err := c.read(ctx, d, tx, meta, at, digest)
 	if err != nil {
 		return driver.EdgePropertyCertificate{}, err
 	}
 	if requireRelations && at > e.RelationThrough {
 		return driver.EdgePropertyCertificate{}, driver.ErrUnsupported
 	}
+	cert := e.certificate(meta, at)
 	if requireRelations {
-		return e.coverageCertificate(meta, at), nil
+		cert = e.coverageCertificate(meta, at)
 	}
-	return e.certificate(meta, at), nil
+	if c != nil {
+		// A caller can retain and edit the certificate after the reader
+		// unlocks. Its maps and catalog policy must stay detached.
+		cert.ObservedInventory = maps.Clone(cert.ObservedInventory)
+		cert.ProviderGenerations = maps.Clone(cert.ProviderGenerations)
+		cert.Metadata = cert.Metadata.Clone()
+		cert.EndpointStatus = cert.EndpointStatus.Clone()
+	}
+	return cert, nil
 }
 
 func (e propertyEpoch) certificate(meta driver.Meta, at uint64) driver.EdgePropertyCertificate {
@@ -272,7 +328,11 @@ func (d Dialect) PropertyInstallation(ctx context.Context, tx SQL, meta driver.M
 }
 
 func (d Dialect) LookupProperty(ctx context.Context, tx SQL, meta driver.Meta, at uint64, q driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error) {
-	e, err := d.readPropertyEpoch(ctx, tx, meta, at, q.OntologyDigest)
+	return (*PropertyEpochCache)(nil).LookupProperty(ctx, d, tx, meta, at, q)
+}
+
+func (c *PropertyEpochCache) LookupProperty(ctx context.Context, d Dialect, tx SQL, meta driver.Meta, at uint64, q driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error) {
+	e, err := c.read(ctx, d, tx, meta, at, q.OntologyDigest)
 	if err != nil {
 		return nil, false, err
 	}
