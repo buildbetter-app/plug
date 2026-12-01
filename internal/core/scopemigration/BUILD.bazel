@@ -5,6 +5,7 @@ go_library(
     srcs = ["coverage_refresh.go", "images.go", "plan.go", "policy.go", "read.go", "replay.go", "scan.go", "types.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/scopemigration",
     deps = [
+        "//internal/core/checkpointmeta",
         "//internal/core/model",
         "//internal/core/nativeprojection",
         "//internal/core/ontology",

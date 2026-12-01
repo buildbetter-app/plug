@@ -2125,3 +2125,138 @@ func TestStockTypedClaimNextFencesLedgerScopeGrant(t *testing.T) {
 		t.Fatalf("claim advanced the graph beyond the grant withdrawal: %+v, %v", after, err)
 	}
 }
+
+type coverageInventoryReads struct {
+	driver.Store
+	full, metadata int
+}
+
+func (s *coverageInventoryReads) ReadCheckpointInventory(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
+	s.full++
+	return s.Store.(driver.CheckpointInventoryStore).ReadCheckpointInventory(ctx, view)
+}
+
+func (s *coverageInventoryReads) ReadCheckpointInventoryMetadata(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
+	s.metadata++
+	return s.Store.(driver.CheckpointInventoryMetadataStore).ReadCheckpointInventoryMetadata(ctx, view)
+}
+
+func TestMarkedOrdinaryWritesReuseVerifiedCoverageInventory(t *testing.T) {
+	ctx := t.Context()
+	// Teams inherit the issue workflow. Enable a close transition that
+	// changes scope target eligibility and therefore refreshes coverage.
+	path, proof, _ := migratedShadow(t, 1, func(source *ontology.Source) {
+		wf := source.Base.Workflows["issue"]
+		wf.Transitions = []ontology.Rule{{
+			From: []string{"todo"}, To: "done",
+			Guards: []ontology.Guard{{Kind: ontology.NoOpenChildren}, {Kind: ontology.NoOpenBlockers}},
+		}}
+		source.Base.Workflows["issue"] = wf
+	})
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "coverage-cache", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	provider, err := pluginhost.NewStockWorkflow(store, lease, proof.Commitment.Pins.Incarnation)
+	if err != nil || provider == nil {
+		t.Fatalf("open workflow: %v", err)
+	}
+	installed := identityOntology(t, store)
+	counted := &coverageInventoryReads{Store: store}
+	cache := scopemigration.NewCoverageRefreshCache()
+	var refreshed int
+	var lastDigest string
+	opts := append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(installed),
+		pipeline.WithCoverageRefresh(func(ctx context.Context, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation) (*scopecoverage.Publication, error) {
+			warm, err := scopemigration.PrepareCoverageRefreshWithCache(ctx, counted, base, changes, mutation, nil, cache)
+			if err != nil || warm == nil {
+				return warm, err
+			}
+			cold, err := scopemigration.PrepareCoverageRefresh(ctx, store, base, changes, mutation, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cold == nil {
+				t.Fatal("cold refresh omitted publication")
+			}
+			// PublicationDigest hashes the complete certificate including
+			// ProviderDigest from the projected head, base.Head + 1.
+			got, _ := warm.Digest()
+			want, _ := cold.Digest()
+			if got != want || got == lastDigest {
+				t.Fatalf("warm certificate=%s cold=%s previous=%s", got, want, lastDigest)
+			}
+			lastDigest = got
+			refreshed++
+			return warm, nil
+		}),
+	)
+	svc := service.New(store, lease, pipeline.New(store, lease, opts...), service.WithOntology(installed), service.WithWorkflow(provider))
+	by := model.PrincipalRef{Kind: "user", ID: "user:fixture"}
+	writeMeta := func(n int) model.WriteMeta {
+		return model.WriteMeta{Project: "Current", IdempotencyKey: fmt.Sprintf("%032x", n)}
+	}
+	create := func(key int) (model.Commit, error) {
+		return svc.Create(ctx, by, service.CreateRequest{Type: "team", Name: fmt.Sprintf("Cache fixture %d", key)}, writeMeta(key))
+	}
+	first, err := create(1)
+	if err != nil || len(first.Results) != 1 || counted.full != 1 || counted.metadata != 1 || refreshed != 1 {
+		t.Fatalf("initial create: %+v full=%d metadata=%d refreshes=%d err=%v", first, counted.full, counted.metadata, refreshed, err)
+	}
+	if _, err := create(2); err != nil || counted.full != 1 || counted.metadata != 2 || refreshed != 2 {
+		t.Fatalf("warm create: full=%d metadata=%d refreshes=%d err=%v", counted.full, counted.metadata, refreshed, err)
+	}
+	if _, err := svc.Update(ctx, by, service.UpdateRequest{ID: first.Results[0].Ref, Name: "Renamed cache fixture"}, writeMeta(3)); err != nil || counted.full != 1 {
+		t.Fatalf("ordinary update: full=%d err=%v", counted.full, err)
+	}
+	beforeClose, beforeMetadata := refreshed, counted.metadata
+	closed, err := svc.Close(ctx, by, service.CloseRequest{ID: first.Results[0].Ref}, writeMeta(4))
+	if err != nil || len(closed.Results) != 1 || counted.full != 1 || counted.metadata != beforeMetadata+1 || refreshed != beforeClose+1 {
+		t.Fatalf("ordinary close: %+v full=%d metadata=%d refreshes=%d (before %d) err=%v", closed, counted.full, counted.metadata, refreshed, beforeClose, err)
+	}
+	checkpoints := store.(driver.CheckpointStore)
+	readCheckpoint := func() driver.Checkpoint {
+		t.Helper()
+		checkpoint, err := checkpoints.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return checkpoint
+	}
+	previousCheckpoint := readCheckpoint()
+	claim := writeMeta(5)
+	claim.Method = "bead.claimNext"
+	if _, found, replay, err := provider.ClaimNext(ctx, by, "Current", []string{"issue"}, claim); err != nil || found || replay {
+		t.Fatalf("advance checkpoint generation: found=%v replay=%v err=%v", found, replay, err)
+	}
+	advanced := readCheckpoint()
+	if meta, err := store.Meta(ctx); err != nil || meta.Head != closed.Revision || !driver.WorkflowReceiptOnly(previousCheckpoint, advanced) {
+		t.Fatalf("claimNext did not advance only the checkpoint: old generation=%d new=%d head=%s err=%v", previousCheckpoint.Generation, advanced.Generation, meta.Head, err)
+	}
+	if _, err := create(6); err != nil || counted.full != 2 {
+		t.Fatalf("changed generation did not take the full inventory path: full=%d err=%v", counted.full, err)
+	}
+	if _, err := checkpoints.SaveCheckpoint(ctx, lease, "plugin/unexpected/default/durable", 0, []byte("unexpected")); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The service's creation policy also checks installed coverage and can
+	// reject the unknown key before reaching the refresh builder.
+	base := driver.CoreSnapshotExpectation{StoreID: before.StoreID, Incarnation: before.Incarnation, Head: before.Head}
+	beforeMetadata = counted.metadata
+	rejected, err := scopemigration.PrepareCoverageRefreshWithCache(ctx, counted, base, nil, nil, nil, cache)
+	if rejected != nil || !errors.Is(err, driver.ErrUnsupported) || counted.full != 3 || counted.metadata != beforeMetadata+1 {
+		t.Fatalf("unknown key did not force full inventory refusal: full=%d metadata=%d err=%v", counted.full, counted.metadata, err)
+	}
+	_, err = create(7)
+	after, metaErr := store.Meta(ctx)
+	if err == nil || metaErr != nil || before.Head != after.Head {
+		t.Fatalf("creation with an unknown checkpoint: head=%s -> %s err=%v meta=%v", before.Head, after.Head, err, metaErr)
+	}
+}

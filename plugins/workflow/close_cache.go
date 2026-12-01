@@ -37,6 +37,61 @@ type closeCache struct {
 	order   []closeCacheKey // insertion order, oldest first
 }
 
+// pinnedReadProjection shares only provider-owned decoded runtime facts.
+// The full source and original JSON bytes stay in the cold or lazy read.
+type pinnedReadProjection struct {
+	state        persisted
+	revision     pluginapi.Revision
+	hasSource    bool
+	sourceSchema string
+}
+
+type pinnedReadCache struct {
+	loadMu  sync.Mutex // coalesce concurrent cold reads of a large payload
+	mu      sync.RWMutex
+	entries map[closeCacheKey]pinnedReadProjection
+	order   []closeCacheKey
+}
+
+func (c *pinnedReadCache) lookup(key closeCacheKey) (pinnedReadProjection, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry, ok := c.entries[key]
+	return entry, ok
+}
+
+func (c *pinnedReadCache) remember(key closeCacheKey, image pinnedWorkflowImage) {
+	value := image.state
+	if len(value.Items)+len(value.Runs)+len(value.Receipts)+len(value.Audit) > closeCacheItems {
+		return
+	}
+	entry := pinnedReadProjection{revision: image.revision, hasSource: value.Source != nil}
+	if entry.hasSource {
+		entry.sourceSchema = value.Source.Schema
+	}
+	// The decoder owns these maps and nested values. Only read-only callers
+	// can share them; staged mutations decode their own full image.
+	value.Source = nil
+	entry.state = value
+	data, err := json.Marshal(value)
+	if err != nil || len(data) > closeCacheBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[closeCacheKey]pinnedReadProjection)
+	}
+	if _, exists := c.entries[key]; !exists {
+		if len(c.order) == closeCacheEntries {
+			delete(c.entries, c.order[0])
+			c.order = c.order[1:]
+		}
+		c.order = append(c.order, key)
+	}
+	c.entries[key] = entry
+}
+
 type workflowCheckpointMetadata interface {
 	ReadWorkflowRuntimeCheckpointMetadata(context.Context) (driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error)
 }
@@ -53,10 +108,13 @@ func (p *Provider) clearCloseCache() {
 	p.closeCache.entries = nil
 	p.closeCache.order = nil
 	p.closeCache.mu.Unlock()
+	p.pinnedReadCache.mu.Lock()
+	p.pinnedReadCache.entries = nil
+	p.pinnedReadCache.order = nil
+	p.pinnedReadCache.mu.Unlock()
 }
 
-// Shutdown discards the retained close projection before a runtime is
-// released. Host shutdown paths may call it before dropping the provider.
+// Shutdown discards retained projections before a runtime is released.
 func (p *Provider) Shutdown() {
 	if p == nil {
 		return
@@ -211,15 +269,19 @@ func (p *Provider) rememberCloseProjection(key closeCacheKey, projection closePr
 }
 
 func (p *Provider) closeObservation(ctx context.Context, expectedHead *driver.CoreSnapshotExpectation) (persisted, driver.CheckpointExpectation, error) {
+	if p.source != nil {
+		if _, staged := p.state.(*stagedState); !staged {
+			image, err := p.readCachedPinnedImage(ctx, expectedHead)
+			if !errors.Is(err, driver.ErrUnsupported) {
+				return image.state, image.namespace, err
+			}
+		}
+	}
 	head, namespace, err := p.closeMetadata(ctx)
 	if err == nil {
 		// State reads address workflow/state inside the checkpoint. The cache
 		// and publication fence are both bound to the host's physical namespace.
-		physicalKey := "plugin/" + p.plugin + "/" + p.instance + "/durable"
-		if p.source != nil {
-			physicalKey = p.source.Provider.Namespace
-		}
-		if namespace.StoreID == "" || namespace.Incarnation == "" || namespace.Key != physicalKey || driver.ValidateCheckpointKey(namespace.Key) != nil || head.StoreID != namespace.StoreID || head.Incarnation != namespace.Incarnation {
+		if !p.validPinnedIdentity(head, namespace) {
 			return persisted{}, driver.CheckpointExpectation{}, driver.ErrCheckpointConflict
 		}
 		if expectedHead != nil && head != *expectedHead {
@@ -245,6 +307,6 @@ func (p *Provider) closeObservation(ctx context.Context, expectedHead *driver.Co
 	if !errors.Is(err, driver.ErrUnsupported) {
 		return persisted{}, driver.CheckpointExpectation{}, err
 	}
-	value, _, err := p.observeState(ctx)
+	value, _, err := p.observeCheckpoint(ctx)
 	return value, driver.CheckpointExpectation{}, err
 }

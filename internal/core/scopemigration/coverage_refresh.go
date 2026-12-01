@@ -3,10 +3,15 @@ package scopemigration
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"sync"
 
+	"github.com/buildbetter-app/plugs/internal/core/checkpointmeta"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
@@ -27,7 +32,7 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 	if ids := workflow.AuthorizedCloseRetirements(ctx, base, expected); len(ids) != 0 {
 		retirement = &workflowRetirement{ids: ids}
 	}
-	refresh, err := prepareCoverageRefresh(ctx, store, base, nil, &mutation, admission, retirement)
+	refresh, err := prepareCoverageRefresh(ctx, store, base, nil, &mutation, admission, retirement, nil)
 	if err != nil {
 		return err
 	}
@@ -157,10 +162,186 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 // their property index together under the base Head and inventory fences.
 // A change with a nil Body deletes the record.
 func PrepareCoverageRefresh(ctx context.Context, store driver.Store, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error)) (*scopecoverage.Publication, error) {
-	return prepareCoverageRefresh(ctx, store, base, changes, mutation, admission, nil)
+	return PrepareCoverageRefreshWithCache(ctx, store, base, changes, mutation, admission, nil)
 }
 
-func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error), retirement *workflowRetirement) (*scopecoverage.Publication, error) {
+// PrepareCoverageRefreshWithCache reuses validated checkpoints for ordinary
+// graph writes and keeps the same complete inventory fence at commit.
+func PrepareCoverageRefreshWithCache(ctx context.Context, store driver.Store, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error), cache *CoverageRefreshCache) (*scopecoverage.Publication, error) {
+	return prepareCoverageRefresh(ctx, store, base, changes, mutation, admission, nil, cache)
+}
+
+const coverageRefreshCacheEntries = 8
+
+// CoverageRefreshCache retains detached verified provider and metadata
+// inventory for one runtime. Each use reopens the pinned storage view.
+type CoverageRefreshCache struct {
+	mu      sync.Mutex
+	entries []coverageRefreshEntry
+	epoch   uint64
+}
+
+type coverageRefreshKey struct {
+	namespace      driver.CheckpointExpectation
+	commitRevision model.Revision
+	commitDigest   [sha256.Size]byte
+	binding        driver.SourcePlaneProviderCommitV1
+	originDigest   string
+	planVersion    string
+	planDigest     string
+	planBytes      [sha256.Size]byte
+}
+
+type coverageRefreshEntry struct {
+	key      coverageRefreshKey
+	provider workflow.ScopeCheckpointInventory
+	metadata map[string]uint64
+}
+
+func NewCoverageRefreshCache() *CoverageRefreshCache {
+	return &CoverageRefreshCache{}
+}
+
+func (c *CoverageRefreshCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = nil
+	c.epoch++
+}
+
+func (c *CoverageRefreshCache) lookup(key coverageRefreshKey, sources driver.CheckpointSources) (workflow.ScopeCheckpointInventory, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, entry := range c.entries {
+		// The physical listing is exhaustive. Every metadata key must
+		// have passed its owner's codec at this generation.
+		if entry.key == key && maps.Equal(entry.metadata, sources.Metadata.Observed) {
+			return entry.provider, true
+		}
+	}
+	return workflow.ScopeCheckpointInventory{}, false
+}
+
+func (c *CoverageRefreshCache) remember(ctx context.Context, epoch uint64, key coverageRefreshKey, inv workflow.ScopeCheckpointInventory, sources driver.CheckpointSources) {
+	provider, ok := workflow.CacheScopeCheckpointInventory(inv)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.epoch != epoch {
+		return
+	}
+	for _, entry := range c.entries {
+		if entry.key == key && maps.Equal(entry.metadata, sources.Metadata.Observed) {
+			return
+		}
+	}
+	if len(c.entries) == coverageRefreshCacheEntries {
+		copy(c.entries, c.entries[1:])
+		c.entries = c.entries[:coverageRefreshCacheEntries-1]
+	}
+	c.entries = append(c.entries, coverageRefreshEntry{key: key, provider: provider, metadata: maps.Clone(sources.Metadata.Observed)})
+}
+
+func coverageCacheKey(ctx context.Context, inventory driver.CheckpointInventory, namespace driver.CheckpointExpectation, admission *workflow.ScopeSourceAdmission) (coverageRefreshKey, error) {
+	key := coverageRefreshKey{namespace: namespace}
+	ref := model.RefByID(driver.SourcePlaneCommitRecordID, model.Natural64(0))
+	rows, err := driver.GetNativeHeadRecords(ctx, inventory, []model.Ref{ref})
+	if err != nil {
+		return key, err
+	}
+	if admission == nil && len(rows) == 0 {
+		return key, nil
+	}
+	if admission == nil || len(rows) != 1 || rows[0].Ref.ID != ref.ID || !rows[0].Ref.Branch.IsZero() || rows[0].Kind != "instance_config" {
+		return key, driver.ErrUnsupported
+	}
+	key.commitRevision, key.commitDigest = rows[0].Revision, sha256.Sum256(rows[0].Body)
+	key.binding, key.originDigest = admission.Binding, admission.OriginSHA256
+	key.planVersion, key.planDigest = admission.Plan.Version, admission.Plan.JointPlanDigest
+	key.planBytes = sha256.Sum256(admission.Plan.CanonicalPlan)
+	return key, nil
+}
+
+func metadataCheckpointSources(inventory driver.CheckpointInventory, base driver.CoreSnapshotExpectation, physical []string) (driver.CheckpointSources, bool, error) {
+	var empty driver.CheckpointSources
+	reader, ok := inventory.(driver.SourcePlaneCheckpointGeneration)
+	view := inventory.Snapshot()
+	if !ok || view.At == nil || *view.At != base.Head || !view.Branch.IsZero() || view.Incarnation != base.Incarnation {
+		return empty, false, nil
+	}
+	const namespace = driver.SourcePlaneWorkflowNamespaceV1
+	metadata := checkpointmeta.CoreOwners()
+	sources := driver.CheckpointSources{Contributors: map[string]uint64{namespace: 0}, Metadata: &metadata}
+	for _, key := range physical {
+		generation, err := reader.SourcePlaneCheckpointGeneration(key)
+		if err != nil {
+			return empty, false, err
+		}
+		if generation == 0 {
+			return empty, false, driver.ErrCheckpointConflict
+		}
+		if key == namespace {
+			sources.Contributors[key] = generation
+		} else if _, ok := metadata.Owner(key); ok {
+			metadata.Observed[key] = generation
+		} else {
+			return empty, false, nil
+		}
+	}
+	return sources, true, nil
+}
+
+// cachedCoverageInventory owns the metadata reader only when it returns a hit.
+func cachedCoverageInventory(ctx context.Context, store driver.Store, pinned driver.View, base driver.CoreSnapshotExpectation, bound *workflow.ScopeSourceAdmission, cache *CoverageRefreshCache) (_ driver.CheckpointInventory, _ []string, _ driver.CheckpointSources, _ workflow.ScopeCheckpointInventory, err error) {
+	var sources driver.CheckpointSources
+	var provider workflow.ScopeCheckpointInventory
+	capability, ok := store.(driver.CheckpointInventoryMetadataStore)
+	if !ok {
+		return nil, nil, sources, provider, nil
+	}
+	inventory, err := capability.ReadCheckpointInventoryMetadata(ctx, pinned)
+	if errors.Is(err, driver.ErrUnsupported) {
+		return nil, nil, sources, provider, nil
+	}
+	if err != nil {
+		return nil, nil, sources, provider, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			err = errors.Join(err, inventory.Close())
+		}
+	}()
+	physical, err := inventory.CheckpointKeys()
+	if err != nil {
+		return nil, nil, sources, provider, err
+	}
+	sources, ok, err = metadataCheckpointSources(inventory, base, physical)
+	if err != nil || !ok {
+		return nil, nil, sources, provider, err
+	}
+	const namespace = driver.SourcePlaneWorkflowNamespaceV1
+	checkpoint := driver.CheckpointExpectation{StoreID: base.StoreID, Incarnation: base.Incarnation, Key: namespace, Expected: sources.Contributors[namespace]}
+	key, err := coverageCacheKey(ctx, inventory, checkpoint, bound)
+	if errors.Is(err, driver.ErrUnsupported) {
+		return nil, nil, sources, provider, nil
+	}
+	if err != nil {
+		return nil, nil, sources, provider, err
+	}
+	provider, keep = cache.lookup(key, sources)
+	if !keep {
+		return nil, nil, sources, provider, nil
+	}
+	return inventory, physical, sources, provider, nil
+}
+
+func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation, admission func(context.Context) (*workflow.ScopeSourceAdmission, error), retirement *workflowRetirement, cache *CoverageRefreshCache) (*scopecoverage.Publication, error) {
 	pinned := driver.View{Incarnation: base.Incarnation, At: &base.Head}
 	r, err := store.Read(ctx, pinned)
 	if err != nil {
@@ -215,28 +396,58 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	if !ok {
 		return nil, driver.ErrUnsupported
 	}
-	// These bytes and the ordinary records below must come from one view;
-	// storage rechecks the inventory at graph commit, including absent keys.
-	inventory, err := capability.ReadCheckpointInventory(driver.WithRetainedSourceRead(ctx), pinned)
-	if err != nil {
-		return nil, err
-	}
-	defer inventory.Close()
+	ctx = driver.WithRetainedSourceRead(ctx)
 	const namespace = driver.SourcePlaneWorkflowNamespaceV1
-	physical, err := inventory.CheckpointKeys()
-	if err != nil {
-		return nil, err
-	}
-	var before driver.Checkpoint
-	if slices.Contains(physical, namespace) {
-		before, err = inventory.SourcePlaneCheckpoint(namespace)
+	var bound *workflow.ScopeSourceAdmission
+	var inventory driver.CheckpointInventory
+	var physical []string
+	var sources driver.CheckpointSources
+	var provider workflow.ScopeCheckpointInventory
+	var cacheEpoch uint64
+	if cache != nil && mutation == nil && retirement == nil {
+		cache.mu.Lock()
+		cacheEpoch = cache.epoch
+		cache.mu.Unlock()
+		if admission != nil {
+			bound, err = admission(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		inventory, physical, sources, provider, err = cachedCoverageInventory(ctx, store, pinned, base, bound, cache)
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		cache = nil
 	}
-	sources, err := scopecoverage.CheckpointSources(ctx, inventory, driver.CheckpointExpectation{StoreID: base.StoreID, Incarnation: base.Incarnation, Key: namespace, Expected: before.Generation})
-	if err != nil {
-		return nil, err
+	cacheHit := inventory != nil
+	var before driver.Checkpoint
+	if cacheHit {
+		before.Generation = sources.Contributors[namespace]
+		defer inventory.Close()
+	} else {
+		// Payloads and ordinary records must come from one view. Storage
+		// rechecks the entire physical inventory at graph commit.
+		inventory, err = capability.ReadCheckpointInventory(ctx, pinned)
+		if err != nil {
+			return nil, err
+		}
+		defer inventory.Close()
+		physical, err = inventory.CheckpointKeys()
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(physical, namespace) {
+			before, err = inventory.SourcePlaneCheckpoint(namespace)
+			if err != nil {
+				return nil, err
+			}
+		}
+		sources, err = scopecoverage.CheckpointSources(ctx, inventory, driver.CheckpointExpectation{StoreID: base.StoreID, Incarnation: base.Incarnation, Key: namespace, Expected: before.Generation})
+		if err != nil {
+			return nil, err
+		}
 	}
 	expected := sources.Complete()
 	after := before
@@ -250,8 +461,7 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 		}
 		sources.Contributors[namespace] = after.Generation
 	}
-	var bound *workflow.ScopeSourceAdmission
-	if admission != nil {
+	if cache == nil && admission != nil {
 		bound, err = admission(ctx)
 		if err != nil {
 			return nil, err
@@ -270,7 +480,13 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	if err != nil {
 		return nil, err
 	}
-	provider, err := workflow.ScanScopeCheckpoint(ctx, view, view.head, bound)
+	if cacheHit {
+		view.metadataOnly = true
+		checkpoint := driver.CheckpointExpectation{StoreID: base.StoreID, Incarnation: base.Incarnation, Key: namespace, Expected: before.Generation}
+		provider, err = workflow.RebindCachedScopeInventory(ctx, provider, view, view.head, checkpoint)
+	} else {
+		provider, err = workflow.ScanScopeCheckpoint(ctx, view, view.head, bound)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +497,12 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	}
 	// Check the provider's retained lineage and compute overlays from the
 	// same final records used by both index builders.
-	bindings, err := readPinnedOverlayCatalog(ctx, view, snapshot, provider, replay, nil)
+	var bindings OverlayCatalog
+	if cacheHit {
+		bindings, err = readVerifiedOverlayCatalog(ctx, view, snapshot, provider, replay, nil)
+	} else {
+		bindings, err = readPinnedOverlayCatalog(ctx, view, snapshot, provider, replay, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -289,10 +510,19 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	if err != nil {
 		return nil, err
 	}
-	return scopecoverage.BuildRefresh(ctx, scopecoverage.Input{
+	publication, err := scopecoverage.BuildRefresh(ctx, scopecoverage.Input{
 		Base: base, Source: source, Snapshot: snapshot, Nodes: graph.Nodes, ReadyNodes: graph.ReadyNodes, Edges: graph.Edges, Sources: graph.Sources,
 		ProviderGenerations: sources.Contributors, Metadata: sources.Metadata, WorkflowNamespace: namespace, ProviderDigest: provider.InventorySHA256,
 	}, expected)
+	if err != nil {
+		return nil, err
+	}
+	if cache != nil && !cacheHit {
+		if key, err := coverageCacheKey(ctx, inventory, provider.Namespace, bound); err == nil {
+			cache.remember(ctx, cacheEpoch, key, provider, sources)
+		}
+	}
+	return publication, nil
 }
 
 type workflowRetirement struct {
@@ -425,11 +655,13 @@ func preservesEndpointAdmission(ctx context.Context, r driver.Reader, source dri
 // only. The underlying reader still owns the store snapshot and its lifetime.
 type coverageView struct {
 	driver.CheckpointInventory
-	head       driver.CoreSnapshotExpectation
-	checkpoint driver.Checkpoint
-	keys       []string
-	changes    map[string]driver.Record
-	rows       map[string][]driver.Record
+	head         driver.CoreSnapshotExpectation
+	checkpoint   driver.Checkpoint
+	metadataOnly bool
+	keys         []string
+	changes      map[string]driver.Record
+	rows         map[string][]driver.Record
+	beads        map[string]driver.Record
 }
 
 func newCoverageView(ctx context.Context, inventory driver.CheckpointInventory, base driver.CoreSnapshotExpectation, cutover model.Revision, changes []driver.Record, checkpoint driver.Checkpoint, keys []string) (*coverageView, []driver.Record, error) {
@@ -441,7 +673,7 @@ func newCoverageView(ctx context.Context, inventory driver.CheckpointInventory, 
 		keys = append(slices.Clone(keys), driver.SourcePlaneWorkflowNamespaceV1)
 		slices.Sort(keys)
 	}
-	v := &coverageView{CheckpointInventory: inventory, head: base, checkpoint: checkpoint, keys: keys, changes: map[string]driver.Record{}, rows: map[string][]driver.Record{}}
+	v := &coverageView{CheckpointInventory: inventory, head: base, checkpoint: checkpoint, keys: keys, changes: map[string]driver.Record{}, rows: map[string][]driver.Record{}, beads: map[string]driver.Record{}}
 	v.head.Head = model.Natural64(n + 1)
 	for _, row := range changes {
 		if !row.Ref.IsID() || !row.Ref.Branch.IsZero() || (row.Kind != "bead" && row.Kind != "edge") {
@@ -483,6 +715,11 @@ func newCoverageView(ctx context.Context, inventory driver.CheckpointInventory, 
 			}
 		}
 		slices.SortFunc(v.rows[kind], func(a, b driver.Record) int { return cmp.Compare(a.Ref.ID, b.Ref.ID) })
+		if kind == "bead" {
+			for _, row := range v.rows[kind] {
+				v.beads[row.Ref.ID] = row
+			}
+		}
 		records = append(records, v.rows[kind]...)
 	}
 	return v, records, nil
@@ -496,7 +733,7 @@ func (v *coverageView) Snapshot() driver.View {
 }
 
 func (v *coverageView) SourcePlaneCheckpoint(key string) (driver.Checkpoint, error) {
-	if key == driver.SourcePlaneWorkflowNamespaceV1 {
+	if !v.metadataOnly && key == driver.SourcePlaneWorkflowNamespaceV1 {
 		return v.checkpoint, nil
 	}
 	return v.CheckpointInventory.SourcePlaneCheckpoint(key)
@@ -505,16 +742,22 @@ func (v *coverageView) SourcePlaneCheckpoint(key string) (driver.Checkpoint, err
 func (v *coverageView) CheckpointKeys() ([]string, error) { return slices.Clone(v.keys), nil }
 
 func (v *coverageView) Get(ctx context.Context, refs []model.Ref) ([]driver.Record, error) {
-	if len(v.changes) == 0 {
-		return v.CheckpointInventory.Get(ctx, refs)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	var rows []driver.Record
 	for _, ref := range refs {
-		if row, pending := v.changes[ref.ID]; pending && ref.IsID() && ref.Branch.IsZero() {
-			if row.Body != nil {
+		if ref.IsID() && ref.Branch.IsZero() {
+			if row, ok := v.beads[ref.ID]; ok {
 				rows = append(rows, row)
+				continue
 			}
-			continue
+			if row, pending := v.changes[ref.ID]; pending {
+				if row.Body != nil {
+					rows = append(rows, row)
+				}
+				continue
+			}
 		}
 		got, err := v.CheckpointInventory.Get(ctx, []model.Ref{ref})
 		if err != nil {

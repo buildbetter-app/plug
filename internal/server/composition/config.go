@@ -256,6 +256,7 @@ type Runtime struct {
 	Dispatcher           *coreevents.Dispatcher
 	ProjectionStatus     coreevents.ProjectionStatusReader
 	reverseConverter     *reverseconverter.Converter
+	coverageRefreshCache *scopemigration.CoverageRefreshCache
 	archiveManager       *restore.Manager
 	restoreImport        *restoreImportAdapter
 	restoredWASI         *restoredWASI
@@ -1219,8 +1220,9 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		}
 		return r.Service.ScopeSourceAdmission(ctx)
 	}
+	r.coverageRefreshCache = scopemigration.NewCoverageRefreshCache()
 	writerOptions = append(writerOptions, pipeline.WithCoverageRefresh(func(ctx context.Context, base driver.CoreSnapshotExpectation, changes []driver.Record, mutation *driver.CheckpointMutation) (*scopecoverage.Publication, error) {
-		return scopemigration.PrepareCoverageRefresh(ctx, r.Store, base, changes, mutation, scopeAdmission)
+		return scopemigration.PrepareCoverageRefreshWithCache(ctx, r.Store, base, changes, mutation, scopeAdmission, r.coverageRefreshCache)
 	}))
 	var coverage pipeline.ProtectedCoverageBuilder
 	// Additional plugin runtimes need their own authenticated relation inventory.
@@ -1343,6 +1345,15 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	marked, err := r.Service.NodeReferencesEnabled(r.ctx)
 	if err != nil {
 		return fmt.Errorf("composition: bind current node authorization: %w", err)
+	}
+	if marked && r.Service.SourceRuntimeInstalled() {
+		// Read-only warmup runs outside the writer's pre-phase deadline. A
+		// failed warmup leaves normal request validation and retries in place.
+		_ = r.Service.WarmSourceWorkflowReadCache(r.ctx)
+		if current, err := r.Store.Meta(r.ctx); err == nil {
+			base := driver.CoreSnapshotExpectation{StoreID: current.StoreID, Incarnation: current.Incarnation, Head: current.Head}
+			_, _ = scopemigration.PrepareCoverageRefreshWithCache(r.ctx, r.Store, base, nil, nil, scopeAdmission, r.coverageRefreshCache)
+		}
 	}
 	// Without a node policy the fallback decision is independent of the row.
 	// Keep the anonymous view engine and unrestricted ontology plan semantics
@@ -1936,6 +1947,10 @@ func (r *Runtime) shutdown(ctx context.Context, closeStore bool) error {
 		}
 		r.closeErr = errors.Join(r.closeErr, closeRestoredWASI(r.restoredWASI))
 		<-r.renewDone
+		r.coverageRefreshCache.Clear()
+		if r.Service != nil {
+			r.Service.ShutdownWorkflowCaches()
+		}
 		if closeStore {
 			leaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			r.closeErr = errors.Join(r.closeErr, r.Lease.Release(leaseCtx))

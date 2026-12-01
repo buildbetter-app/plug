@@ -85,6 +85,7 @@ func (p *Provider) PrepareOperations(ctx context.Context, apply func(*Provider) 
 		copy := *state.head
 		return PreparedState{head: &copy}, nil
 	}
+	p.clearCloseCache()
 	return state.prepared(), nil
 }
 
@@ -237,9 +238,9 @@ func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op
 // terminal receipt on the checkpoint already certified by the caller. The
 // actual close replay still validates the original request hash and grants.
 func (p *Provider) TerminalClosePartition(ctx context.Context, by model.PrincipalRef, target model.Ref, meta model.WriteMeta, expected driver.CheckpointExpectation) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	image, err := p.readPinnedImage(ctx)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	image, err := p.readCachedPinnedImage(ctx, nil)
 	if err != nil {
 		return "", err
 	}

@@ -198,6 +198,24 @@ func (s *Service) workflowProvider() *workflowplugin.Provider {
 	return s.workflow
 }
 
+// WarmSourceWorkflowReadCache pins the installed source provider through the
+// same validation used by requests. It never publishes a checkpoint.
+func (s *Service) WarmSourceWorkflowReadCache(ctx context.Context) error {
+	if source := s.source.Load(); source != nil {
+		_, err := source.provider.PinScopeReady(ctx)
+		return err
+	}
+	return nil
+}
+
+// ShutdownWorkflowCaches releases projections owned by this service.
+func (s *Service) ShutdownWorkflowCaches() {
+	if source := s.source.Load(); source != nil {
+		source.provider.Shutdown()
+	}
+	s.workflow.Shutdown()
+}
+
 // SourceRuntimeInstalled lets the guarded transport select the canonical
 // writer authorization path instead of its legacy standalone provider path.
 func (s *Service) SourceRuntimeInstalled() bool { return s.source.Load() != nil }

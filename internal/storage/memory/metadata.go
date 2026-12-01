@@ -88,7 +88,8 @@ func (*Store) WorkflowCheckpointLifetime() driver.CheckpointLifetime {
 
 type sourcePlaneSnapshot struct {
 	*reader
-	checkpoints map[string]driver.Checkpoint
+	checkpoints       map[string]driver.Checkpoint
+	metadataInventory bool
 }
 
 // Core state and the complete requested namespace set are captured while
@@ -110,6 +111,10 @@ func (s *Store) ReadSourcePlaneSnapshotMetadata(ctx context.Context, view driver
 
 func (s *Store) ReadCheckpointInventory(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
 	return s.readCheckpointSnapshot(ctx, view, nil, true)
+}
+
+func (s *Store) ReadCheckpointInventoryMetadata(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
+	return s.readCheckpointSnapshot(ctx, view, nil, true, true)
 }
 
 func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, keys []string, all bool, metadataOnly ...bool) (*sourcePlaneSnapshot, error) {
@@ -145,13 +150,13 @@ func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, ke
 			return nil, driver.ErrCheckpointConflict
 		}
 		value := s.checkpoints[key]
-		totalBytes += len(value.Payload)
-		if all && totalBytes > driver.SourcePlaneMaxPlanBytes {
-			return nil, driver.ErrUnsupported
-		}
 		if metadata {
 			value.Payload = nil
 		} else {
+			totalBytes += len(value.Payload)
+			if all && totalBytes > driver.SourcePlaneMaxPlanBytes {
+				return nil, driver.ErrUnsupported
+			}
 			value.Payload = bytes.Clone(value.Payload)
 		}
 		checkpoints[key] = value
@@ -166,7 +171,7 @@ func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, ke
 	if len(s.state.propertyRoots) > 0 {
 		r.propertyCheckpoints = maps.Clone(s.checkpoints)
 	}
-	return &sourcePlaneSnapshot{reader: r, checkpoints: checkpoints}, nil
+	return &sourcePlaneSnapshot{reader: r, checkpoints: checkpoints, metadataInventory: all && len(metadataOnly) != 0 && metadataOnly[0]}, nil
 }
 
 func (r *sourcePlaneSnapshot) CheckpointKeys() ([]string, error) {
@@ -193,7 +198,7 @@ func (r *sourcePlaneSnapshot) SourcePlaneCheckpoint(key string) (driver.Checkpoi
 		return driver.Checkpoint{}, err
 	}
 	value, ok := r.checkpoints[key]
-	if !ok {
+	if !ok || r.metadataInventory {
 		return driver.Checkpoint{}, driver.ErrUnsupported
 	}
 	value.Payload = bytes.Clone(value.Payload)
@@ -219,11 +224,13 @@ func (r *sourcePlaneSnapshot) Close() error {
 	r.state = nil
 	r.now = nil
 	r.checkpoints = nil
+	r.propertyCheckpoints = nil
 	return nil
 }
 
 var _ driver.WorkflowCheckpointStore = (*Store)(nil)
 var _ driver.CheckpointInventoryStore = (*Store)(nil)
+var _ driver.CheckpointInventoryMetadataStore = (*Store)(nil)
 
 func (s *Store) SaveCheckpointIfRecord(ctx context.Context, lease driver.ActiveLease, key string, expected uint64, payload []byte, ref driver.Ref, revision model.Revision, incarnation string) (driver.Checkpoint, error) {
 	s.mu.Lock()

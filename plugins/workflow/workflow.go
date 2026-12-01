@@ -244,7 +244,8 @@ type Provider struct {
 	legacyItemAdmission func(context.Context) error
 	edgeValidatorSource func() EdgeValidator
 	closeCache          closeCache
-	mu                  sync.Mutex
+	pinnedReadCache     pinnedReadCache
+	mu                  sync.RWMutex
 }
 
 // UserContentGuard is the common rollback-window admission seam for native
@@ -881,6 +882,7 @@ func (p *Provider) WithEdgeValidatorSource(resolve func() EdgeValidator) *Provid
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.edgeValidatorSource = resolve
+	p.clearCloseCache()
 	return p
 }
 
@@ -904,7 +906,7 @@ func (p *Provider) validateItemEdges(item itemState) error {
 func validateItemEdges(item itemState, validate EdgeValidator) error {
 	parentRepresented := false
 	for _, relation := range item.Links {
-		if err := validate(item.Project, relation.Kind, relation.Properties); err != nil {
+		if err := validate(item.Project, relation.Kind, relation.Properties.Clone()); err != nil {
 			return err
 		}
 		if relation.Kind == "parent-child" && sameRef(&relation.To, item.Parent) {
@@ -918,7 +920,7 @@ func validateItemEdges(item itemState, validate EdgeValidator) error {
 	}
 	// Workflow edges and their durable endpoints share the authorized project.
 	for _, relation := range item.Inbound {
-		if err := validate(item.Project, relation.Kind, relation.Properties); err != nil {
+		if err := validate(item.Project, relation.Kind, relation.Properties.Clone()); err != nil {
 			return err
 		}
 	}
@@ -936,6 +938,8 @@ func (p *Provider) guardUserContent(kinds ...string) error {
 // A new incarnation cannot replay an old response, even when the checkpoint
 // namespace is restored into a fresh store.
 func (p *Provider) WithIdentity(plugin, instance, incarnation string) *Provider {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	previousPlugin, previousInstance, previousIncarnation := p.plugin, p.instance, p.incarnation
 	if plugin != "" {
 		p.plugin = plugin
@@ -1105,6 +1109,17 @@ func (p *Provider) loadForIssuance(ctx context.Context) (persisted, pluginapi.Re
 // load to obtain their own maps and only replace the staged image through Put.
 // Callers hold p.mu for the lifetime of the observation.
 func (p *Provider) observeState(ctx context.Context) (persisted, pluginapi.Revision, error) {
+	if staged, ok := p.state.(*stagedState); ok {
+		if err := staged.ensureFull(ctx); err != nil {
+			return persisted{}, "", err
+		}
+	}
+	return p.observeCheckpoint(ctx)
+}
+
+// observeCheckpoint also accepts a staged read-only projection for callers
+// that need only workflow runtime facts. Source routing uses observeState.
+func (p *Provider) observeCheckpoint(ctx context.Context) (persisted, pluginapi.Revision, error) {
 	if err := ctx.Err(); err != nil {
 		return persisted{}, "", err
 	}
@@ -1621,7 +1636,12 @@ func itemBlockedWithResolver(ctx context.Context, value persisted, item itemStat
 		if resolver == nil {
 			return true, nil
 		}
-		blocked, err := resolver.IsBlocked(ctx, by, meta, link.To, link.Kind, link.Metadata)
+		var metadata *model.LinkMetadata
+		if link.Metadata != nil {
+			copy := link.Metadata.Clone()
+			metadata = &copy
+		}
+		blocked, err := resolver.IsBlocked(ctx, by, meta, link.To, link.Kind, metadata)
 		if err != nil {
 			return false, err
 		}
@@ -1758,12 +1778,13 @@ func (p *Provider) ReadySnapshot(ctx context.Context, by model.PrincipalRef, pro
 // operation. The returned image is detached from the provider's live state
 // and carries the checkpoint expectation needed by a core publication fence.
 func (p *Provider) PinScopeReady(ctx context.Context) (*PinnedScopeReady, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	image, err := p.readPinnedImage(ctx)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	image, err := p.readCachedPinnedImage(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
+	image.state.Source = nil
 	return &PinnedScopeReady{provider: p, state: image.state, revision: image.revision, Head: image.head, Namespace: image.namespace}, nil
 }
 

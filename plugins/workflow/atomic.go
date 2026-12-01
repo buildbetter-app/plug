@@ -83,6 +83,7 @@ type stagedState struct {
 	head                  *driver.CoreSnapshotExpectation
 	namespace             *driver.CheckpointExpectation
 	observed              *persisted
+	loadFull              func(context.Context) (json.RawMessage, error)
 }
 
 // A staged decision uses the virtual image after prior ordered operations,
@@ -137,12 +138,27 @@ func (s *stagedState) PutAtHead(ctx context.Context, key string, value any, expe
 	}
 	return revision, err
 }
+func (s *stagedState) ensureFull(ctx context.Context) error {
+	if s.loadFull == nil {
+		return nil
+	}
+	value, err := s.loadFull(ctx)
+	if err != nil {
+		return err
+	}
+	s.value, s.loadFull, s.observed = value, nil, nil
+	return nil
+}
+
 func (s *stagedState) Read(ctx context.Context, key string, dst any) (bool, pluginapi.Revision, error) {
 	if !s.written && !s.loaded {
 		return s.base.Read(ctx, key, dst)
 	}
 	if key != s.key {
 		return s.base.Read(ctx, key, dst)
+	}
+	if err := s.ensureFull(ctx); err != nil {
+		return false, "", err
 	}
 	if len(s.value) == 0 {
 		return false, s.revision, nil
@@ -172,6 +188,11 @@ func (s *stagedState) PutWorkflowItems(ctx context.Context, key string, value an
 	return rev, err
 }
 func (s *stagedState) Put(ctx context.Context, key string, value any, expect pluginapi.Revision) (pluginapi.Revision, error) {
+	if key == s.key {
+		if err := s.ensureFull(ctx); err != nil {
+			return "", err
+		}
+	}
 	current, err := s.Revision(ctx, key)
 	if err != nil {
 		return "", err
@@ -239,21 +260,27 @@ func (p *Provider) PrepareSourceOperations(ctx context.Context, apply func(*Prov
 		return PreparedState{}, err
 	}
 	staged, state := p.staged()
-	snapshot, ok := p.state.(interface {
-		ReadSourceRuntimeCheckpoint(context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error)
-	})
-	if !ok {
+	if _, ok := p.state.(sourceRuntimeCheckpointReader); !ok {
 		return PreparedState{}, driver.ErrUnsupported
 	}
-	logical, revision, head, namespace, err := snapshot.ReadSourceRuntimeCheckpoint(ctx)
+	image, err := p.readCachedPinnedImage(ctx, nil)
 	if err != nil {
 		return PreparedState{}, err
 	}
-	if namespace.StoreID != head.StoreID || namespace.Incarnation != head.Incarnation || namespace.Key != p.source.Provider.Namespace {
-		return PreparedState{}, driver.ErrCheckpointConflict
+	state.key, state.value, state.revision, state.loaded = stateKey, image.logical, image.revision, true
+	state.head, state.namespace, state.observed = &image.head, &image.namespace, &image.state
+	if image.logical == nil {
+		state.loadFull = func(ctx context.Context) (json.RawMessage, error) {
+			logical, revision, head, namespace, err := p.readPinnedCheckpoint(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if revision != image.revision || namespace != image.namespace || head != image.head {
+				return nil, driver.ErrCheckpointConflict
+			}
+			return logical, nil
+		}
 	}
-	state.key, state.value, state.revision, state.loaded, state.head = stateKey, logical, revision, true, &head
-	state.namespace = &namespace
 	if err := apply(staged); err != nil {
 		return PreparedState{}, err
 	}
@@ -266,6 +293,7 @@ func (p *Provider) PrepareSourceOperations(ctx context.Context, apply func(*Prov
 		copy := *state.head
 		return PreparedState{head: &copy}, nil
 	}
+	p.clearCloseCache()
 	return state.prepared(), nil
 }
 
@@ -307,6 +335,7 @@ func (p *Provider) PromoteAtomic(ctx context.Context, by model.PrincipalRef, req
 	if err := publish(itemViewAt(item, p.now()), result, state.prepared()); err != nil {
 		return PromoteResult{}, err
 	}
+	p.clearCloseCache()
 	return result, nil
 }
 
@@ -374,5 +403,6 @@ func (p *Provider) DemoteAtomic(ctx context.Context, by model.PrincipalRef, req 
 	if err := publish(result, state.prepared()); err != nil {
 		return DemoteResult{}, err
 	}
+	p.clearCloseCache()
 	return result, nil
 }

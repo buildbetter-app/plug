@@ -68,6 +68,13 @@ type CheckpointInventoryStore interface {
 	ReadCheckpointInventory(context.Context, View) (CheckpointInventory, error)
 }
 
+// CheckpointInventoryMetadataStore observes the complete physical key set
+// and generations in the same view as the ordinary records. The inventory
+// implements SourcePlaneCheckpointGeneration and refuses payload reads.
+type CheckpointInventoryMetadataStore interface {
+	ReadCheckpointInventoryMetadata(context.Context, View) (CheckpointInventory, error)
+}
+
 // CheckpointGenerationObserver atomically observes the live graph metadata and
 // all physical checkpoint generations, without reading checkpoint payloads.
 // Generation zero is reserved for an absent checkpoint and is never returned.

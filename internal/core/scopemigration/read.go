@@ -653,6 +653,12 @@ func readPinnedOverlayCatalog(ctx context.Context, reader driver.CheckpointInven
 	if err := provider.VerifySnapshot(reader, head); err != nil {
 		return OverlayCatalog{}, err
 	}
+	return readVerifiedOverlayCatalog(ctx, reader, snapshot, provider, replay, visit)
+}
+
+// readVerifiedOverlayCatalog requires the caller to have authenticated the
+// provider image against this view, including its projected graph head.
+func readVerifiedOverlayCatalog(ctx context.Context, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory, replay *Replay, visit func(scopeclosure.Image)) (OverlayCatalog, error) {
 	binding := provider.PlanDigest
 	if binding == "" {
 		binding = provider.Namespace.Key

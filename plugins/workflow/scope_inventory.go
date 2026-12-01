@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -67,12 +68,11 @@ type ScopeCheckpointInventory struct {
 	InventorySHA256                               string `json:",omitempty"`
 	// Only cutover scans collect receipt fingerprints.
 	LegacyNullReceipts []string `json:"-"`
-	// Only a successful scan issues this seal. It is deliberately excluded
-	// from serialization; replayed or subsequently modified projections must
-	// be authenticated by a fresh scan.
+	// A successful scan or generation-fenced rebind issues this seal.
+	// Serialized projections do not retain it.
 	verifiedDigest string
-	// Owned only by the cold scanner, indexed by immutable provider ID.
-	// CheckpointSHA256 binds the complete original field images, while the
+	// Indexed by immutable provider ID. CheckpointSHA256 binds the complete
+	// original field images, while the
 	// exported inventory keeps its historical serialization and digest.
 	fields map[string]string
 }
@@ -175,16 +175,93 @@ func scanScopeCheckpoint(ctx context.Context, snapshot driver.SourcePlaneSnapsho
 	if err := out.collectScopeGraph(ctx, snapshot, state, plan); err != nil {
 		return empty, err
 	}
-	encoded, err := json.Marshal(out)
-	if err != nil {
+	if err := out.seal(); err != nil {
 		return empty, err
 	}
-	out.InventorySHA256 = sourceImageHash(encoded)
-	out.verifiedDigest = out.InventorySHA256
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
 	return out, nil
+}
+
+func (inv *ScopeCheckpointInventory) seal() error {
+	inv.InventorySHA256 = ""
+	encoded, err := json.Marshal(inv)
+	if err != nil {
+		return err
+	}
+	inv.InventorySHA256 = sourceImageHash(encoded)
+	inv.verifiedDigest = inv.InventorySHA256
+	return nil
+}
+
+func (inv ScopeCheckpointInventory) detached() ScopeCheckpointInventory {
+	inv.Items = slices.Clone(inv.Items)
+	inv.Routes = slices.Clone(inv.Routes)
+	inv.Partitions = slices.Clone(inv.Partitions)
+	inv.Relations = slices.Clone(inv.Relations)
+	for i := range inv.Relations {
+		relation := &inv.Relations[i]
+		relation.Properties = relation.Properties.Clone()
+		if relation.Metadata != nil {
+			metadata := relation.Metadata.Clone()
+			relation.Metadata = &metadata
+		}
+	}
+	inv.LegacyNullReceipts = slices.Clone(inv.LegacyNullReceipts)
+	inv.fields = maps.Clone(inv.fields)
+	return inv
+}
+
+// CacheScopeCheckpointInventory detaches a bounded scan result for retention.
+func CacheScopeCheckpointInventory(inv ScopeCheckpointInventory) (ScopeCheckpointInventory, bool) {
+	if inv.verifiedDigest == "" || inv.InventorySHA256 != inv.verifiedDigest {
+		return ScopeCheckpointInventory{}, false
+	}
+	if len(inv.Items)+len(inv.Routes)+len(inv.Relations)+len(inv.Partitions)+len(inv.LegacyNullReceipts) > closeCacheItems {
+		return ScopeCheckpointInventory{}, false
+	}
+	encoded, err := json.Marshal(inv)
+	if err != nil {
+		return ScopeCheckpointInventory{}, false
+	}
+	size := len(encoded)
+	for id, fields := range inv.fields {
+		size += len(id) + len(fields)
+		if size > closeCacheBytes {
+			return ScopeCheckpointInventory{}, false
+		}
+	}
+	if size > closeCacheBytes {
+		return ScopeCheckpointInventory{}, false
+	}
+	return inv.detached(), true
+}
+
+// RebindCachedScopeInventory uses a caller-authenticated checkpoint generation
+// and commit binding. Durable presence belongs to the projected graph, so it
+// is checked again before computing the same seal as the cold scan.
+func RebindCachedScopeInventory(ctx context.Context, inv ScopeCheckpointInventory, r driver.Reader, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) (ScopeCheckpointInventory, error) {
+	if err := ctx.Err(); err != nil {
+		return ScopeCheckpointInventory{}, err
+	}
+	view := r.Snapshot()
+	if view.At == nil || *view.At != head.Head || !view.Branch.IsZero() || view.Incarnation != head.Incarnation ||
+		head.StoreID != inv.Head.StoreID || head.Incarnation != inv.Head.Incarnation || inv.Namespace != namespace {
+		return ScopeCheckpointInventory{}, driver.ErrCheckpointConflict
+	}
+	if err := inv.verifyContents(); err != nil {
+		return ScopeCheckpointInventory{}, err
+	}
+	out := inv.detached()
+	out.Head = head
+	if err := out.refreshDurablePresence(ctx, r); err != nil {
+		return ScopeCheckpointInventory{}, err
+	}
+	if err := out.seal(); err != nil {
+		return ScopeCheckpointInventory{}, err
+	}
+	return out, ctx.Err()
 }
 
 // VerifySnapshot checks both the provenance of the decoded inventory and its
@@ -204,6 +281,13 @@ func (inv ScopeCheckpointInventory) VerifySnapshot(snapshot driver.CheckpointInv
 	}
 	if cp.Generation != inv.Namespace.Expected || sourceImageHash(cp.Payload) != inv.CheckpointSHA256 {
 		return driver.ErrCheckpointConflict
+	}
+	return inv.verifyContents()
+}
+
+func (inv ScopeCheckpointInventory) verifyContents() error {
+	if inv.verifiedDigest == "" || inv.InventorySHA256 != inv.verifiedDigest {
+		return invalidInventory("inventorySeal")
 	}
 	inv.InventorySHA256 = ""
 	encoded, err := json.Marshal(inv)
@@ -305,7 +389,7 @@ func ValidateOrdinaryRestoreCheckpoint(ctx context.Context, cp driver.Checkpoint
 	if err := validateCheckpointEdges(ctx, value.Items, validate); err != nil {
 		return nil, err
 	}
-	if _, err := checkpointRelations(ctx, value.Items, nil); err != nil {
+	if _, err := checkpointRelations(ctx, value.Items, false); err != nil {
 		return nil, err
 	}
 	return checkpointActiveItems(ctx, value, nil)
@@ -432,7 +516,6 @@ func scopeLogicalState(ctx context.Context, logical []byte) (persisted, string, 
 
 func (out *ScopeCheckpointInventory) collectScopeGraph(ctx context.Context, r driver.Reader, value persisted, plan *driver.SourcePlanePlanV1) error {
 	var byID map[string]driver.SourcePlaneEntityV1
-	durable := map[string]bool{}
 	partitions := map[string]bool{}
 	if plan != nil {
 		byID = map[string]driver.SourcePlaneEntityV1{}
@@ -442,9 +525,6 @@ func (out *ScopeCheckpointInventory) collectScopeGraph(ctx context.Context, r dr
 		for _, entity := range plan.Entities {
 			byID[entity.TargetID] = entity
 			partitions[entity.Source.Project] = true
-			if entity.TargetKind == "bead" {
-				durable[entity.TargetID] = false
-			}
 		}
 		for _, origin := range plan.Origins {
 			if origin.Project != "" {
@@ -469,35 +549,60 @@ func (out *ScopeCheckpointInventory) collectScopeGraph(ctx context.Context, r dr
 		out.fields[item.ID] = string(fields)
 	}
 	out.Items = items
-	relations, err := checkpointRelations(ctx, value.Items, durable)
+	relations, err := checkpointRelations(ctx, value.Items, true)
 	if err != nil {
 		return err
 	}
 	out.Relations = relations
-	if err := scopeDurablePresence(ctx, r, durable); err != nil {
-		return err
-	}
-	for _, relation := range relations {
-		if !workflowTarget(model.Ref{ID: relation.From}) && !durable[relation.From] || !workflowTarget(relation.To) && !durable[relation.To.ID] {
-			return invalidInventory("danglingRelation")
-		}
-	}
 	if plan != nil {
 		for _, e := range plan.Entities {
-			_, active := value.Items[e.TargetID]
-			entry := ScopeSourceRoute{Source: e.Source, TargetKind: e.TargetKind, TargetID: e.TargetID, Present: active || durable[e.TargetID], Route: e.Route}
-			if _, present := value.Items[e.Route.ActiveTargetID]; present {
-				entry.SelectedTargetID = e.Route.ActiveTargetID
-			} else if durable[e.Route.DurableTargetID] {
-				entry.SelectedTargetID = e.Route.DurableTargetID
-			}
-			out.Routes = append(out.Routes, entry)
+			out.Routes = append(out.Routes, ScopeSourceRoute{Source: e.Source, TargetKind: e.TargetKind, TargetID: e.TargetID, Route: e.Route})
 		}
 	}
 	for project := range partitions {
 		out.Partitions = append(out.Partitions, project)
 	}
 	sort.Strings(out.Partitions)
+	return out.refreshDurablePresence(ctx, r)
+}
+
+func (out *ScopeCheckpointInventory) refreshDurablePresence(ctx context.Context, r driver.Reader) error {
+	active := make(map[string]bool, len(out.Items))
+	for _, item := range out.Items {
+		active[item.ID] = true
+	}
+	durable := map[string]bool{}
+	for _, route := range out.Routes {
+		if route.TargetKind == "bead" {
+			durable[route.TargetID] = false
+		}
+	}
+	for _, relation := range out.Relations {
+		if !workflowTarget(model.Ref{ID: relation.From}) {
+			durable[relation.From] = false
+		}
+		if !workflowTarget(relation.To) {
+			durable[relation.To.ID] = false
+		}
+	}
+	if err := scopeDurablePresence(ctx, r, durable); err != nil {
+		return err
+	}
+	for _, relation := range out.Relations {
+		if !workflowTarget(model.Ref{ID: relation.From}) && !durable[relation.From] || !workflowTarget(relation.To) && !durable[relation.To.ID] {
+			return invalidInventory("danglingRelation")
+		}
+	}
+	for i := range out.Routes {
+		route := &out.Routes[i]
+		route.Present = active[route.TargetID] || durable[route.TargetID]
+		route.SelectedTargetID = ""
+		if active[route.Route.ActiveTargetID] {
+			route.SelectedTargetID = route.Route.ActiveTargetID
+		} else if durable[route.Route.DurableTargetID] {
+			route.SelectedTargetID = route.Route.DurableTargetID
+		}
+	}
 	return nil
 }
 
@@ -584,7 +689,7 @@ func verifyAdmittedRuns(ctx context.Context, state persisted, plan driver.Source
 // A scope migration inventories durable endpoints and requires a unique index
 // entry for each relation. Ordinary runtime checkpoints can retain parallel
 // property-free links and references to absent ordinary nodes.
-func checkpointRelations(ctx context.Context, items map[string]itemState, durable map[string]bool) ([]RelationView, error) {
+func checkpointRelations(ctx context.Context, items map[string]itemState, scopeInventory bool) ([]RelationView, error) {
 	type occurrence struct {
 		edge    relationState
 		out, in bool
@@ -607,7 +712,7 @@ func checkpointRelations(ctx context.Context, items map[string]itemState, durabl
 				k := relationKey(link)
 				fact := edges[k]
 				if side == 0 {
-					if fact.out && (durable != nil || len(link.Properties) != 0) {
+					if fact.out && (scopeInventory || len(link.Properties) != 0) {
 						return nil, invalidInventory("duplicateOutgoing")
 					}
 					fact.out = true
@@ -615,7 +720,7 @@ func checkpointRelations(ctx context.Context, items map[string]itemState, durabl
 						parentRepresented = true
 					}
 				} else {
-					if fact.in && (durable != nil || len(link.Properties) != 0) {
+					if fact.in && (scopeInventory || len(link.Properties) != 0) {
 						return nil, invalidInventory("duplicateIncoming")
 					}
 					fact.in = true
@@ -651,13 +756,11 @@ func checkpointRelations(ctx context.Context, items map[string]itemState, durabl
 				if _, ok := items[id]; !ok {
 					return nil, invalidInventory("missingWorkflowEndpoint")
 				}
-			} else if durable != nil {
-				durable[id] = false
 			}
 		}
 		keys = append(keys, k)
 	}
-	if durable == nil {
+	if !scopeInventory {
 		return nil, nil
 	}
 	sort.Strings(keys)

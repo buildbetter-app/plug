@@ -167,10 +167,35 @@ func TestScopeCheckpointPreservesKnownSourceRoutesAfterRetirement(t *testing.T) 
 	if out := collect(); out.Routes[1].Present || !out.Routes[0].Present || out.Routes[1].SelectedTargetID != "durable" || len(out.Items) != 0 {
 		t.Fatal("failed durable fallback", out)
 	}
+	base := driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(4)}
+	before := collect()
+	before.Head = base
+	before.Namespace = driver.CheckpointExpectation{StoreID: base.StoreID, Incarnation: base.Incarnation, Key: driver.SourcePlaneWorkflowNamespaceV1, Expected: 1}
+	if err := before.seal(); err != nil {
+		t.Fatal(err)
+	}
+	cached, ok := CacheScopeCheckpointInventory(before)
+	if !ok {
+		t.Fatal("verified inventory did not fit the cache")
+	}
 	delete(rows, "durable")
 	out := collect()
 	if len(out.Items) != 0 || len(out.Routes) != 3 || out.Routes[0].Present || out.Routes[0].SelectedTargetID != "" || out.Routes[0].Source.Plane == out.Routes[1].Source.Plane || !reflect.DeepEqual(out.Partitions, []string{"only-in-origins", "p"}) {
 		t.Fatal("dead routes or inert partition turned into membership", out)
+	}
+	after := base
+	after.Head = model.Natural64(5)
+	out.Head, out.Namespace = after, before.Namespace
+	if err := out.seal(); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := RebindCachedScopeInventory(t.Context(), cached, &scopeSnapshot{head: after, rows: rows}, after, before.Namespace)
+	if err != nil || !reflect.DeepEqual(rebound, out) || rebound.InventorySHA256 == before.InventorySHA256 {
+		t.Fatalf("rebound route inventory differs from cold inventory: %+v %v", rebound, err)
+	}
+	rebound.Routes[0].TargetID = "modified"
+	if cached.Routes[0].TargetID != "durable" || !cached.Routes[0].Present {
+		t.Fatal("rebind mutated cached source routes")
 	}
 }
 

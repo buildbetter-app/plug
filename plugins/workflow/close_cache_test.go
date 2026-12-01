@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -232,5 +233,226 @@ func TestOrdinaryCloseSnapshotShutdownClearsProjection(t *testing.T) {
 	}
 	if state.reads != 2 {
 		t.Fatalf("shutdown retained close projection, reads=%d", state.reads)
+	}
+}
+
+type pinnedSourceCacheState struct {
+	closeCacheState
+	beforeMetadata func(context.Context) error
+}
+
+func (s *pinnedSourceCacheState) ReadSourceRuntimeCheckpoint(ctx context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error) {
+	return s.ReadWorkflowRuntimeCheckpoint(ctx)
+}
+
+func (s *pinnedSourceCacheState) ReadSourceRuntimeCheckpointMetadata(ctx context.Context) (driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error) {
+	if s.beforeMetadata != nil {
+		if err := s.beforeMetadata(ctx); err != nil {
+			return driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, err
+		}
+	}
+	return s.ReadWorkflowRuntimeCheckpointMetadata(ctx)
+}
+
+func (s *pinnedSourceCacheState) PrepareCheckpoint(_ context.Context, key string, image any, expect pluginapi.Revision) (driver.CheckpointMutation, error) {
+	if key != stateKey || expect != pluginapi.Natural64(s.generation) {
+		return driver.CheckpointMutation{}, driver.ErrCheckpointConflict
+	}
+	raw, err := json.Marshal(image)
+	return driver.CheckpointMutation{StoreID: s.head.StoreID, Incarnation: s.head.Incarnation, Key: s.physicalExpectation().Key, Expected: s.generation, Payload: raw}, err
+}
+
+func (s *pinnedSourceCacheState) StageCheckpoint(_ context.Context, key string, expect uint64, payload []byte) error {
+	if key != s.physicalExpectation().Key || expect != s.generation {
+		return driver.ErrCheckpointConflict
+	}
+	value, err := decodePinnedWorkflowState(payload)
+	if err == nil {
+		s.value = value
+		s.generation++
+	}
+	return err
+}
+
+func sourceCacheFixture(t *testing.T) (*Provider, *pinnedSourceCacheState, model.PrincipalRef, model.Ref) {
+	t.Helper()
+	by := model.PrincipalRef{Kind: "user", ID: "actor"}
+	principal, err := driver.PrincipalKey(by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := ownerState{Project: "test", Principal: principal}
+	ref := model.RefByID("workflow:item/cache-test", model.Natural64(0))
+	run := "workflow:run/cache-test"
+	host := &pinnedSourceCacheState{closeCacheState: closeCacheState{
+		value: persisted{
+			Items:    map[string]itemState{ref.ID: {ID: ref.ID, RunID: run, Owner: owner, Project: owner.Project, Status: "open"}},
+			Runs:     map[string]runState{run: {ID: run, Owner: owner, Project: owner.Project, State: "active", ItemIDs: []string{ref.ID}}},
+			Receipts: map[string]receiptState{"fixture": {ItemID: ref.ID}},
+			Source: &sourceState{Schema: SourceStateSchema, Entities: []driver.SourcePlaneEntityV1{{
+				Source: driver.SourceEntityKey{Project: owner.Project, ID: "legacy"},
+				Route:  driver.SourcePlaneRouteV1{DurableTargetID: "ordinary-target"},
+			}}},
+		},
+		generation: 1,
+		head:       driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(4)},
+	}}
+	provider, err := New(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.WithIdentity(Alias, "default", host.head.Incarnation)
+	provider.source = &driver.SourcePlaneProviderCommitV1{Provider: driver.SourcePlaneProviderV1{Namespace: driver.SourcePlaneWorkflowNamespaceV1}}
+	return provider, host, by, ref
+}
+
+func TestPinnedReadCacheSharesValidatedGeneration(t *testing.T) {
+	ctx := t.Context()
+	provider, host, by, ref := sourceCacheFixture(t)
+	meta := model.WriteMeta{Project: "test"}
+	for i := 0; i < 3; i++ {
+		host.head.Head = model.Natural64(uint64(i + 4))
+		pinned, err := provider.PinScopeReady(ctx)
+		if err != nil || pinned.Head != host.head || pinned.Namespace.Expected != 1 {
+			t.Fatalf("pin %d: %v, %v", i, pinned, err)
+		}
+		lookup, err := provider.ReadActiveItemLookupAt(ctx, host.head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lookup(ctx, by, ref, meta); err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := provider.PrepareSourceOperations(ctx, func(staged *Provider) error {
+			_, namespace, err := staged.OrdinaryBlockerSnapshot(ctx, by, nil, meta)
+			if err != nil || namespace != host.physicalExpectation() {
+				t.Fatalf("staged fence: %+v, %v", namespace, err)
+			}
+			if image := staged.state.(*stagedState).observed; image == nil || image.Source != nil {
+				t.Fatal("staged projection retained source provenance")
+			}
+			return nil
+		})
+		head, present := prepared.CoreSnapshot()
+		if err != nil || !prepared.Empty() || !present || head != host.head {
+			t.Fatalf("ordinary preparation: head=%+v, present=%v, err=%v", head, present, err)
+		}
+	}
+	if host.reads != 1 {
+		t.Fatalf("unchanged generation payload reads=%d, want 1", host.reads)
+	}
+	host.generation++
+	host.value.Items = map[string]itemState{}
+	host.value.Runs = map[string]runState{}
+	host.value.Receipts = map[string]receiptState{}
+	pinned, err := provider.PinScopeReady(ctx)
+	if err != nil || len(pinned.state.Items)+len(pinned.state.Runs)+len(pinned.state.Receipts) != 0 || host.reads != 2 {
+		t.Fatalf("generation change kept stale runtime state: reads=%d err=%v", host.reads, err)
+	}
+	provider.Shutdown()
+	if _, err := provider.PinScopeReady(ctx); err != nil || host.reads != 3 {
+		t.Fatalf("shutdown did not release projection: reads=%d err=%v", host.reads, err)
+	}
+}
+
+func TestPinnedSourcePreparationLoadsFullImageOnlyWhenNeeded(t *testing.T) {
+	ctx := t.Context()
+	provider, host, by, ref := sourceCacheFixture(t)
+	if _, err := provider.PinScopeReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	meta := model.WriteMeta{Project: "test"}
+	if _, err := provider.PrepareSourceOperations(ctx, func(staged *Provider) error {
+		resolved, found, err := staged.ResolveSourceRef(ctx, by, meta.Project, "legacy", meta)
+		if err != nil || !found || resolved.ID != "ordinary-target" {
+			t.Fatalf("lazy source route: %+v %v %v", resolved, found, err)
+		}
+		return nil
+	}); err != nil || host.reads != 2 {
+		t.Fatalf("legacy route full reads=%d err=%v", host.reads, err)
+	}
+	mutate := func(staged *Provider) error {
+		value, revision, err := staged.readState(ctx)
+		if err != nil {
+			return err
+		}
+		item := value.Items[ref.ID]
+		item.Status = "claimed"
+		value.Items[ref.ID] = item
+		return staged.save(ctx, value, revision)
+	}
+	_, err := provider.PrepareSourceOperations(ctx, func(staged *Provider) error {
+		host.generation++
+		return mutate(staged)
+	})
+	if !errors.Is(err, driver.ErrCheckpointConflict) || host.reads != 3 || host.value.Items[ref.ID].Status != "open" {
+		t.Fatalf("lazy read failed to fence generation drift: reads=%d err=%v", host.reads, err)
+	}
+	if _, err := provider.PinScopeReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := provider.PrepareSourceOperations(ctx, mutate)
+	if err != nil || host.reads != 5 {
+		t.Fatalf("stable generation mutation: reads=%d err=%v", host.reads, err)
+	}
+	mutation, err := prepared.Checkpoint(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mutation.Stage(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := provider.PinScopeReady(ctx)
+	if err != nil || pinned.state.Items[ref.ID].Status != "claimed" || host.value.Source == nil || host.reads != 6 {
+		t.Fatalf("published mutation lost runtime data or source: reads=%d err=%v", host.reads, err)
+	}
+}
+
+func TestPinnedMetadataReadsCanOverlap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	provider, host, _, _ := sourceCacheFixture(t)
+	if _, err := provider.PinScopeReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const readers = 30
+	entered := make(chan struct{}, readers)
+	release := make(chan struct{})
+	host.beforeMetadata = func(ctx context.Context) error {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	results := make(chan error, readers)
+	for i := range readers {
+		go func() {
+			var err error
+			if i%2 == 0 {
+				_, err = provider.PinScopeReady(ctx)
+			} else {
+				_, err = provider.ReadActiveItemLookupAt(ctx, host.head)
+			}
+			results <- err
+		}()
+	}
+	for range readers {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("provider serialized metadata reads")
+		}
+	}
+	close(release)
+	for range readers {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if host.reads != 1 {
+		t.Fatalf("concurrent hits read %d full checkpoints, want 1", host.reads)
 	}
 }

@@ -97,6 +97,10 @@ func (s *Store) ReadCheckpointInventory(ctx context.Context, view driver.View) (
 	return s.readCheckpointSnapshot(ctx, view, nil, true)
 }
 
+func (s *Store) ReadCheckpointInventoryMetadata(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
+	return s.readCheckpointSnapshot(ctx, view, nil, true, true)
+}
+
 func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, keys []string, all bool, metadataOnly ...bool) (*sourcePlaneSnapshot, error) {
 	if len(keys) > driver.SourcePlaneMaxListEntries {
 		return nil, driver.ErrUnsupported
@@ -124,7 +128,7 @@ func (s *Store) readCheckpointSnapshot(ctx context.Context, view driver.View, ke
 		return nil, err
 	}
 	keep = true
-	return &sourcePlaneSnapshot{reader: r, checkpoints: checkpoints}, nil
+	return &sourcePlaneSnapshot{reader: r, checkpoints: checkpoints, metadataInventory: all && len(metadataOnly) != 0 && metadataOnly[0]}, nil
 }
 func (r *reader) sourceCheckpoints(ctx context.Context, keys []string, all bool, metadataOnly ...bool) (map[string]driver.Checkpoint, error) {
 	if err := r.check(ctx); err != nil {
@@ -209,7 +213,8 @@ func (r *reader) sourceCheckpoint(ctx context.Context, key string, metadataOnly 
 
 type sourcePlaneSnapshot struct {
 	*reader
-	checkpoints map[string]driver.Checkpoint
+	checkpoints       map[string]driver.Checkpoint
+	metadataInventory bool
 }
 
 func (r *sourcePlaneSnapshot) CheckpointKeys() ([]string, error) {
@@ -233,7 +238,7 @@ func (r *sourcePlaneSnapshot) SourcePlaneCheckpoint(key string) (driver.Checkpoi
 		return driver.Checkpoint{}, driver.ErrTxClosed
 	}
 	cp, ok := r.checkpoints[key]
-	if !ok {
+	if !ok || r.metadataInventory {
 		return driver.Checkpoint{}, driver.ErrUnsupported
 	}
 	cp.Payload = bytes.Clone(cp.Payload)
@@ -258,3 +263,4 @@ func (s *Store) WorkflowCheckpointLifetime() driver.CheckpointLifetime {
 
 var _ driver.WorkflowCheckpointStore = (*Store)(nil)
 var _ driver.CheckpointInventoryStore = (*Store)(nil)
+var _ driver.CheckpointInventoryMetadataStore = (*Store)(nil)

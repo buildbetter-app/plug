@@ -231,7 +231,10 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 			}
 			return commit.Results[0].Ref
 		}
-		cold, warm := canary("Cold ordinary close", "1"), canary("Warm ordinary close", "2")
+		startup := canary("Startup-warmed ordinary close", "1")
+		reused := canary("Reused ordinary close", "2")
+		cold := canary("Cold ordinary close after clearing", "5")
+		warm := canary("Warm ordinary close after refill", "6")
 		probe := &checkpointPayloadReads{}
 		measured := driver.WithReadWorkObserver(ctx, probe)
 		closeCanary := func(ref model.Ref, key string) model.Revision {
@@ -242,12 +245,22 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 			}
 			return commit.Revision
 		}
-		coldRevision := closeCanary(cold, "3")
-		if got := probe.Load(); got != 1 {
-			t.Fatalf("cold source close payload reads=%d, want one validated cache fill", got)
+		startupRevision := closeCanary(startup, "3")
+		if got := probe.Load(); got != 0 {
+			t.Fatalf("startup-warmed source close payload reads=%d, want zero", got)
+		}
+		reusedRevision := closeCanary(reused, "4")
+		if probe.Load() != 0 || reusedRevision == startupRevision {
+			t.Fatalf("reused source close: head=%s startup=%s payload reads=%d", reusedRevision, startupRevision, probe.Load())
+		}
+		runtime.Service.ShutdownWorkflowCaches()
+		probe.Store(0)
+		coldRevision := closeCanary(cold, "7")
+		if got := probe.Load(); got != 1 || coldRevision == reusedRevision {
+			t.Fatalf("source close after clearing: head=%s previous=%s payload reads=%d, want one validated cache fill", coldRevision, reusedRevision, got)
 		}
 		probe.Store(0)
-		warmRevision := closeCanary(warm, "4")
+		warmRevision := closeCanary(warm, "8")
 		if probe.Load() != 0 || warmRevision == coldRevision {
 			t.Fatalf("warm source close: head=%s cold=%s payload reads=%d", warmRevision, coldRevision, probe.Load())
 		}
@@ -259,7 +272,9 @@ func TestShadowRehearsesAdmittedNativeSourceAndReopensProviderRoutes(t *testing.
 		if *reader.Snapshot().At != warmRevision {
 			t.Fatalf("warm source close head=%s want %s", *reader.Snapshot().At, warmRevision)
 		}
-		checkClosedStatus(t, ctx, reader, warm, closedStatus)
+		for _, ref := range []model.Ref{startup, reused, cold, warm} {
+			checkClosedStatus(t, ctx, reader, ref, closedStatus)
+		}
 		stored, err := reader.Get(ctx, []model.Ref{sourceRef})
 		if err != nil || len(stored) != 1 {
 			t.Fatalf("reopened source ontology: %v, %v", stored, err)

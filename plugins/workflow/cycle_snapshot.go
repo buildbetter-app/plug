@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 	"sort"
@@ -35,9 +36,9 @@ type CycleSnapshot struct {
 // this includes blocked, closed and foreign-owner membership, and never samples
 // a clock, collects receipts, or publishes a checkpoint.
 func (p *Provider) ReadCycleSnapshot(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (CycleSnapshot, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	image, err := p.readPinnedImage(ctx)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	image, err := p.readCachedPinnedImage(ctx, nil)
 	if err != nil {
 		return CycleSnapshot{}, err
 	}
@@ -51,6 +52,7 @@ func (p *Provider) ReadCycleSnapshot(ctx context.Context, by model.PrincipalRef,
 
 type pinnedWorkflowImage struct {
 	state     persisted
+	logical   json.RawMessage // set only by a full read
 	head      driver.CoreSnapshotExpectation
 	namespace driver.CheckpointExpectation
 	revision  pluginapi.Revision
@@ -84,45 +86,108 @@ func (p *Provider) ReadScopedCycleSnapshot(ctx context.Context, by model.Princip
 	return graph, nil
 }
 
-// readPinnedImage reads the host's joint core/checkpoint snapshot under p.mu.
-// The source adapter verifies the installed import binding and origin.
-func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, error) {
-	var logical json.RawMessage
-	var revision pluginapi.Revision
-	var head driver.CoreSnapshotExpectation
-	var namespace driver.CheckpointExpectation
-	var err error
-	if snapshot, ok := p.state.(interface {
-		ReadWorkflowRuntimeCheckpoint(context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error)
-	}); ok {
-		logical, revision, head, namespace, err = snapshot.ReadWorkflowRuntimeCheckpoint(ctx)
-	} else if snapshot, ok := p.state.(interface {
-		ReadSourceRuntimeCheckpoint(context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error)
-	}); ok && p.source != nil {
-		logical, revision, head, namespace, err = snapshot.ReadSourceRuntimeCheckpoint(ctx)
-	} else {
-		return pinnedWorkflowImage{}, driver.ErrUnsupported
+// readCachedPinnedImage returns an immutable observation under a shared
+// provider lock. The graph head comes from the current joint read even when
+// the workflow generation has survived intervening ordinary commits.
+func (p *Provider) readCachedPinnedImage(ctx context.Context, expected *driver.CoreSnapshotExpectation) (pinnedWorkflowImage, error) {
+	head, namespace, err := p.closeMetadata(ctx)
+	if err == nil {
+		if !p.validPinnedIdentity(head, namespace) || expected != nil && head != *expected {
+			return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
+		}
+		key := closeCacheKey{storeID: namespace.StoreID, incarnation: namespace.Incarnation, namespace: namespace.Key, generation: namespace.Expected}
+		if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace); ok {
+			return image, err
+		}
+		p.pinnedReadCache.loadMu.Lock()
+		defer p.pinnedReadCache.loadMu.Unlock()
+		if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace); ok {
+			return image, err
+		}
+	} else if !errors.Is(err, driver.ErrUnsupported) {
+		return pinnedWorkflowImage{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return pinnedWorkflowImage{}, err
+	}
+	image, err := p.readPinnedImage(ctx)
 	if err != nil {
 		return pinnedWorkflowImage{}, err
 	}
-	if head.StoreID == "" || head.Incarnation == "" || namespace.StoreID != head.StoreID || namespace.Incarnation != head.Incarnation || driver.ValidateCheckpointKey(namespace.Key) != nil {
+	if err := ctx.Err(); err != nil {
+		return pinnedWorkflowImage{}, err
+	}
+	if expected != nil && image.head != *expected {
 		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
-	if p.source == nil && namespace.Key != "plugin/"+p.plugin+"/"+p.instance+"/durable" {
+	key := closeCacheKey{storeID: image.namespace.StoreID, incarnation: image.namespace.Incarnation, namespace: image.namespace.Key, generation: image.namespace.Expected}
+	p.pinnedReadCache.remember(key, image)
+	return image, nil
+}
+
+func (p *Provider) cachedPinnedImage(ctx context.Context, key closeCacheKey, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) (pinnedWorkflowImage, bool, error) {
+	entry, ok := p.pinnedReadCache.lookup(key)
+	if !ok {
+		return pinnedWorkflowImage{}, false, nil
+	}
+	if p.source != nil && (!entry.hasSource || entry.sourceSchema != SourceStateSchema) {
+		return pinnedWorkflowImage{}, true, driver.ErrCheckpointConflict
+	}
+	// The host may refresh its ontology independently of the checkpoint.
+	if err := validateCheckpointEdges(ctx, entry.state.Items, p.edgeValidator()); err != nil {
+		return pinnedWorkflowImage{}, true, err
+	}
+	return pinnedWorkflowImage{state: entry.state, head: head, namespace: namespace, revision: entry.revision}, true, ctx.Err()
+}
+
+func (p *Provider) validPinnedIdentity(head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) bool {
+	physicalKey := "plugin/" + p.plugin + "/" + p.instance + "/durable"
+	if p.source != nil {
+		physicalKey = p.source.Provider.Namespace
+	}
+	return head.StoreID != "" && head.Incarnation != "" && namespace.StoreID == head.StoreID &&
+		namespace.Incarnation == head.Incarnation && namespace.Key == physicalKey && driver.ValidateCheckpointKey(namespace.Key) == nil
+}
+
+type runtimeCheckpointReader interface {
+	ReadWorkflowRuntimeCheckpoint(context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error)
+}
+
+type sourceRuntimeCheckpointReader interface {
+	ReadSourceRuntimeCheckpoint(context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error)
+}
+
+func (p *Provider) readPinnedCheckpoint(ctx context.Context) (json.RawMessage, pluginapi.Revision, driver.CoreSnapshotExpectation, driver.CheckpointExpectation, error) {
+	if p.source != nil {
+		if snapshot, ok := p.state.(sourceRuntimeCheckpointReader); ok {
+			return snapshot.ReadSourceRuntimeCheckpoint(ctx)
+		}
+	}
+	if snapshot, ok := p.state.(runtimeCheckpointReader); ok {
+		return snapshot.ReadWorkflowRuntimeCheckpoint(ctx)
+	}
+	return nil, "", driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, driver.ErrUnsupported
+}
+
+func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, error) {
+	logical, revision, head, namespace, err := p.readPinnedCheckpoint(ctx)
+	if err != nil {
+		return pinnedWorkflowImage{}, err
+	}
+	if !p.validPinnedIdentity(head, namespace) {
 		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
 	value, err := decodePinnedWorkflowState(logical)
 	if err != nil {
 		return pinnedWorkflowImage{}, err
 	}
-	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema || namespace.Key != p.source.Provider.Namespace) {
+	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema) {
 		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
 	if err := validateCheckpointEdges(ctx, value.Items, p.edgeValidator()); err != nil {
 		return pinnedWorkflowImage{}, err
 	}
-	return pinnedWorkflowImage{state: value, head: head, namespace: namespace, revision: revision}, nil
+	return pinnedWorkflowImage{state: value, logical: logical, head: head, namespace: namespace, revision: revision}, nil
 }
 
 // decodePinnedWorkflowState admits the provider image used by pinned runtime
@@ -151,9 +216,9 @@ func decodePinnedWorkflowState(logical json.RawMessage) (persisted, error) {
 type ActiveItemLookup func(context.Context, model.PrincipalRef, model.Ref, model.WriteMeta) error
 
 func (p *Provider) ReadActiveItemLookupAt(ctx context.Context, expected driver.CoreSnapshotExpectation) (ActiveItemLookup, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	image, err := p.readPinnedImage(ctx)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	image, err := p.readCachedPinnedImage(ctx, &expected)
 	if err != nil {
 		return nil, err
 	}
@@ -192,11 +257,13 @@ func (p *Provider) activeItemLookup(items map[string]itemState, runs map[string]
 // StagedCycleGraph reads only the caller's detached ordered-operation image.
 // It is for graph validation inside the existing preparation participant.
 func (p *Provider) StagedCycleGraph(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta) (CycleSnapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	state, ok := p.state.(*stagedState)
 	if !ok {
 		return CycleSnapshot{}, driver.ErrUnsupported
 	}
-	value, revision, err := p.readState(ctx)
+	value, revision, err := p.observeCheckpoint(ctx)
 	if err != nil {
 		return CycleSnapshot{}, err
 	}
