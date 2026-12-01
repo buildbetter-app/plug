@@ -433,7 +433,7 @@ func (s *Service) Brief(ctx context.Context, by model.PrincipalRef, req BriefReq
 		}
 		result.Claims = claims
 	}
-	if req.Project != "" {
+	if req.Project != "" || req.Scope != nil {
 		ready, err := s.Ready(ctx, by, ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, Limit: 20})
 		if err != nil {
 			return BriefResult{}, err

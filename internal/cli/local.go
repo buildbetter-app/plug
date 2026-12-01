@@ -159,6 +159,19 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	if err := rpc.BindAdmin(registry, l.archiveManager); err != nil {
 		return fail(err)
 	}
+	reader, err := store.Read(localCtx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
+	if err != nil {
+		return fail(err)
+	}
+	epoch, err := scopemigration.IdentityEpoch(localCtx, store, reader)
+	closeErr := reader.Close()
+	if err = errors.Join(err, closeErr); err != nil {
+		return fail(err)
+	}
+	if epoch != nil {
+		const hint = "use --server to access this migrated ledger with its configured authorization policy"
+		return fail(&model.Error{Message: hint, Data: model.ErrorData{Code: model.CodeUnsupported, Hint: hint}})
+	}
 	server, err := rpc.New(registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: cfg.Project,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {

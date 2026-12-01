@@ -607,6 +607,7 @@ internal/core/viewops/parent_projection.go
 internal/core/viewops/revision_order.go
 internal/core/viewops/revision_order_test.go
 internal/core/viewops/run.go
+internal/core/viewops/scope.go
 internal/core/viewops/service.go
 internal/core/viewops/service_test.go
 internal/core/viewops/stale.go
@@ -2339,6 +2340,9 @@ internal/server/events/integration_test.go
 internal/server/events/node_authorization.go
 internal/server/events/projection_status.go
 internal/server/events/projection_status_test.go
+internal/server/events/scope_history.go
+internal/server/events/scope_replay.go
+internal/server/events/scope_replay_test.go
 internal/server/events/service.go
 internal/server/events/storage.go
 internal/server/ontologyrpc/BUILD.bazel

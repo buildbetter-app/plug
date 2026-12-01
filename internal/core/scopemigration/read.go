@@ -262,6 +262,54 @@ func (verifier *IdentityVerifier) Epoch(ctx context.Context, reader IdentityRead
 	return known.detached(), nil
 }
 
+// EdgeID returns the immutable standalone edge record identity.
+func EdgeID(edge Edge) string { return edgeID(edge) }
+
+func verifyPublicationReceipt(set model.Changeset, marker driver.Record, seal Commitment) error {
+	if marker.Kind != "migration" || marker.Ref.ID != MarkerID || !marker.Ref.Branch.IsZero() ||
+		set.Kind != model.ChangesetMigration || !set.Branch.IsZero() || marker.Revision != set.Revision ||
+		seal.Class != Class || seal.Revision == 0 || seal.Revision != seal.Pins.Head+1 ||
+		model.Natural64(seal.Revision) != set.Revision || seal.Pins.Incarnation != set.Incarnation ||
+		!slices.Equal(set.Chain, receiptChain(marker.Body)) ||
+		!slices.ContainsFunc(set.Changes, func(c model.ChangeRecord) bool {
+			return c.Op == model.OpCreate && c.Ref.Branch.IsZero() && c.Ref.ID == MarkerID && c.FromRevision.IsZero()
+		}) {
+		return fmt.Errorf("cutover marker differs from independent migration changeset receipt")
+	}
+	return nil
+}
+
+func observePublicationMarker(ctx context.Context, reader IdentityReader) (*driver.Record, error) {
+	view := reader.Snapshot()
+	if view.At == nil || !view.Branch.IsZero() {
+		return nil, fmt.Errorf("pinned branch-zero view required")
+	}
+	ref := model.RefByID(MarkerID, model.Natural64(0))
+	key := driver.LockKey{Kind: driver.LockRecord, Ref: &ref}
+	states, err := reader.Observe(ctx, []driver.LockKey{key})
+	if err != nil {
+		return nil, err
+	}
+	if len(states) != 1 || states[0].Key.Kind != key.Kind || states[0].Key.Ref == nil ||
+		states[0].Key.Ref.ID != MarkerID || !states[0].Key.Ref.Branch.IsZero() {
+		return nil, fmt.Errorf("missing migration marker observation")
+	}
+	if !states[0].Present {
+		if !states[0].Revision.IsZero() {
+			return nil, fmt.Errorf("migration marker was removed")
+		}
+		return nil, nil
+	}
+	marker, err := getRecord(ctx, reader, MarkerID, "migration")
+	if err != nil {
+		return nil, err
+	}
+	if marker.Revision != states[0].Revision {
+		return nil, fmt.Errorf("migration marker observation changed")
+	}
+	return &marker, nil
+}
+
 // verifyEpoch checks the immutable changeset before trusting any marker
 // values. Verifying epoch admission does not require scanning membership rows.
 func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker driver.Record) (Commitment, error) {
@@ -313,12 +361,11 @@ func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker
 	if err != nil {
 		return Commitment{}, err
 	}
-	if len(rows) != 1 || rows[0].Kind != model.ChangesetMigration || rows[0].Incarnation != v.Incarnation ||
-		rows[0].Revision != r || !rows[0].Branch.IsZero() || !slices.Equal(rows[0].Chain, receiptChain(marker.Body)) ||
-		!slices.ContainsFunc(rows[0].Changes, func(c model.ChangeRecord) bool {
-			return c.Op == model.OpCreate && c.Ref.Branch.IsZero() && c.Ref.ID == MarkerID && c.FromRevision.IsZero()
-		}) {
+	if len(rows) != 1 {
 		return Commitment{}, fmt.Errorf("cutover marker differs from independent migration changeset receipt")
+	}
+	if err := verifyPublicationReceipt(rows[0], marker, seal); err != nil {
+		return Commitment{}, err
 	}
 	target, err := getRecord(ctx, origin, seal.Pins.SourceOntologyID, "ontology")
 	if err != nil {
@@ -348,7 +395,19 @@ func verifyEpoch(ctx context.Context, store IdentityStore, v driver.View, marker
 // VerifyRestorePublication checks the original marker, receipt, ontology,
 // mapping and edges on the retained cutover image before restore publication.
 func VerifyRestorePublication(ctx context.Context, store IdentityStore, reader driver.Reader) (*Replay, error) {
-	return openStore(ctx, store, reader)
+	v := reader.Snapshot()
+	if v.At == nil || !v.Branch.IsZero() {
+		return nil, fmt.Errorf("pinned branch-zero view required")
+	}
+	marker, err := getRecord(ctx, reader, MarkerID, "migration")
+	if err != nil {
+		return nil, err
+	}
+	seal, err := verifyEpoch(ctx, store, v, marker)
+	if err != nil {
+		return nil, err
+	}
+	return openVerifiedPublication(ctx, store, reader, marker, seal)
 }
 
 // RebindRestorePublication binds an already verified publication to the new
@@ -362,26 +421,117 @@ func RebindRestorePublication(seal Commitment, incarnation string) ([]byte, []st
 	return raw, receiptChain(raw), nil
 }
 
-func openStore(ctx context.Context, store IdentityStore, reader driver.Reader) (*Replay, error) {
-	v := reader.Snapshot()
-	if v.At == nil || !v.Branch.IsZero() {
-		return nil, fmt.Errorf("pinned branch-zero view required")
-	}
-	marker, err := getRecord(ctx, reader, MarkerID, "migration")
-	if err != nil {
-		return nil, err
-	}
-	seal, err := verifyEpoch(ctx, store, v, marker)
-	if err != nil {
-		return nil, err
-	}
-	return openReplay(ctx, store, reader, seal, marker.Body)
+// PublicationVerifier caches the immutable archive authenticated at one
+// cutover. Each use still observes the marker at the requested head and
+// checks the current store identity and retained history.
+type PublicationVerifier struct {
+	store IdentityStore
+	proof atomic.Pointer[publicationProof]
 }
 
-func openReplay(ctx context.Context, store IdentityStore, reader driver.Reader, seal Commitment, marker []byte) (*Replay, error) {
+type publicationKey struct {
+	storeID      driver.StoreID
+	incarnation  string
+	revision     string
+	markerDigest string
+}
+
+type publicationProof struct {
+	key    publicationKey
+	replay *Replay
+}
+
+func NewPublicationVerifier(store IdentityStore) *PublicationVerifier {
+	return &PublicationVerifier{store: store}
+}
+
+func (v *PublicationVerifier) Open(ctx context.Context, reader driver.Reader) (*Replay, error) {
+	marker, err := observePublicationMarker(ctx, reader)
+	if err != nil || marker == nil {
+		return nil, err
+	}
+	meta, err := v.store.Meta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	view := reader.Snapshot()
+	if meta.Incarnation != view.Incarnation {
+		return nil, driver.ErrIncarnationChanged{From: view.Incarnation, To: meta.Incarnation}
+	}
+	at, err := view.At.Compare(marker.Revision)
+	if err != nil || at < 0 {
+		return nil, fmt.Errorf("migration marker is newer than the pinned snapshot")
+	}
+	retained, err := meta.HistoryFloor.Compare(marker.Revision)
+	if err != nil {
+		return nil, err
+	}
+	if retained >= 0 {
+		return nil, driver.ErrTruncated{Floor: meta.HistoryFloor}
+	}
+	key := publicationKey{meta.StoreID, view.Incarnation, marker.Revision.String(), bytesHash(marker.Body)}
+	if known := v.proof.Load(); known != nil && known.key == key {
+		return known.replay, nil
+	}
+	replay, err := authenticatePublication(ctx, v.store, reader, *marker)
+	if err != nil {
+		return nil, err
+	}
+	if replay.seal.Pins.StoreID != string(key.storeID) {
+		return nil, fmt.Errorf("migration marker belongs to another store")
+	}
+	v.proof.Store(&publicationProof{key: key, replay: replay})
+	return replay, nil
+}
+
+// OpenPublication authenticates the retained publication from a pinned head,
+// including the original ontology, mapping and complete edge image at R.
+func OpenPublication(ctx context.Context, store IdentityStore, reader driver.Reader) (*Replay, error) {
+	marker, err := observePublicationMarker(ctx, reader)
+	if err != nil || marker == nil {
+		return nil, err
+	}
+	return authenticatePublication(ctx, store, reader, *marker)
+}
+
+func authenticatePublication(ctx context.Context, store IdentityStore, reader driver.Reader, marker driver.Record) (*Replay, error) {
+	seal, err := verifyEpoch(ctx, store, reader.Snapshot(), marker)
+	if err != nil {
+		return nil, err
+	}
+	at := model.Natural64(seal.Pins.Head)
+	previous, err := store.Read(ctx, driver.View{Incarnation: seal.Pins.Incarnation, At: &at})
+	if err != nil {
+		return nil, err
+	}
+	defer previous.Close()
+	view := previous.Snapshot()
+	if view.At == nil || view.At.String() != at.String() || view.Incarnation != seal.Pins.Incarnation || !view.Branch.IsZero() {
+		return nil, fmt.Errorf("invalid pre-cutover ontology snapshot")
+	}
+	source, err := getRecord(ctx, previous, seal.Pins.SourceOntologyID, "ontology")
+	if err != nil {
+		return nil, err
+	}
+	if source.Revision.String() != model.Natural64(seal.Pins.OntologyRevision).String() || bytesHash(source.Body) != seal.Pins.SourceOntologyDigest {
+		return nil, fmt.Errorf("pre-cutover ontology differs from its publication pin")
+	}
+	return openVerifiedPublication(ctx, store, reader, marker, seal)
+}
+
+func openStore(ctx context.Context, store IdentityStore, reader driver.Reader) (*Replay, error) {
+	replay, err := OpenPublication(ctx, store, reader)
+	if err == nil && replay == nil {
+		return nil, driver.ErrNotFound
+	}
+	return replay, err
+}
+
+func openVerifiedPublication(ctx context.Context, store IdentityStore, reader driver.Reader, marker driver.Record, seal Commitment) (*Replay, error) {
 	v := reader.Snapshot()
 	r := model.Natural64(seal.Revision)
 	origin := reader
+	var err error
 	if v.At.String() != r.String() {
 		history, err := store.Read(ctx, driver.View{Incarnation: v.Incarnation, At: &r})
 		if err != nil {
@@ -414,7 +564,7 @@ func openReplay(ctx context.Context, store IdentityStore, reader driver.Reader, 
 	if err != nil {
 		return nil, err
 	}
-	return Open(seal, marker, mapping.Body, edgeBodies)
+	return Open(seal, marker.Body, mapping.Body, edgeBodies)
 }
 
 // ReadOverlayContexts returns the member side of ReadOverlayBindings.
@@ -433,7 +583,7 @@ func ReadOverlayBindings(ctx context.Context, store driver.Store, reader driver.
 	if *reader.Snapshot().At != model.Natural64(replay.seal.Revision) {
 		return nil, nil, fmt.Errorf("%w: pinned provider inventory required after cutover", scopeclosure.ErrCoverage)
 	}
-	return readBindings(ctx, reader, snapshot, replay, nil)
+	return readBindings(ctx, reader, snapshot, replay, nil, nil)
 }
 
 // ReadPinnedOverlayBindings uses the inventory produced by a trusted workflow
@@ -463,14 +613,20 @@ type OverlayCatalog struct {
 // ReadPinnedOverlayCatalog returns the scope bindings and format certified by
 // the same receipt. A scope-only publication does not activate identity rules.
 func ReadPinnedOverlayCatalog(ctx context.Context, store driver.Store, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory) (OverlayCatalog, error) {
+	return ReadPinnedOverlayImages(ctx, store, reader, snapshot, provider, nil)
+}
+
+// ReadPinnedOverlayImages optionally visits each validated current partition
+// while resolving its bindings. The caller must discard projections on error.
+func ReadPinnedOverlayImages(ctx context.Context, store driver.Store, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory, visit func(scopeclosure.Image)) (OverlayCatalog, error) {
 	replay, err := openStore(ctx, store, reader)
 	if err != nil {
 		return OverlayCatalog{}, err
 	}
-	return readPinnedOverlayCatalog(ctx, reader, snapshot, provider, replay)
+	return readPinnedOverlayCatalog(ctx, reader, snapshot, provider, replay, visit)
 }
 
-func readPinnedOverlayCatalog(ctx context.Context, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory, replay *Replay) (OverlayCatalog, error) {
+func readPinnedOverlayCatalog(ctx context.Context, reader driver.CheckpointInventory, snapshot ontology.Snapshot, provider workflow.ScopeCheckpointInventory, replay *Replay, visit func(scopeclosure.Image)) (OverlayCatalog, error) {
 	v := reader.Snapshot()
 	head := driver.CoreSnapshotExpectation{StoreID: driver.StoreID(replay.seal.Pins.StoreID), Incarnation: v.Incarnation, Head: *v.At}
 	if err := provider.VerifySnapshot(reader, head); err != nil {
@@ -486,14 +642,14 @@ func readPinnedOverlayCatalog(ctx context.Context, reader driver.CheckpointInven
 			return OverlayCatalog{}, fmt.Errorf("provider inventory lineage differs from cutover")
 		}
 	}
-	members, targets, err := readBindings(ctx, reader, snapshot, replay, &provider)
+	members, targets, err := readBindings(ctx, reader, snapshot, replay, &provider, visit)
 	if err != nil {
 		return OverlayCatalog{}, err
 	}
 	return OverlayCatalog{Members: members, Targets: targets, OriginalTargets: replay.targetWorkflows(), Identity: replay.seal.Pins.IndexRoots["identity"] != ""}, nil
 }
 
-func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.Snapshot, replay *Replay, provider *workflow.ScopeCheckpointInventory) (map[string]string, map[string]string, error) {
+func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.Snapshot, replay *Replay, provider *workflow.ScopeCheckpointInventory, visit func(scopeclosure.Image)) (map[string]string, map[string]string, error) {
 	v := reader.Snapshot()
 	source, err := getRecord(ctx, reader, replay.seal.Pins.SourceOntologyID, "ontology")
 	if err != nil {
@@ -508,9 +664,16 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 		return nil, nil, fmt.Errorf("installed scope declarations differ from reader ontology")
 	}
 	overlayByScope := replay.targetWorkflows()
+	limits := scopeclosure.PublicationLimits()
+	if visit != nil {
+		limits = scopeclosure.DefaultLimits()
+	}
 	nodes := []scopeclosure.Node{}
 	nodeTypes := map[string]string{}
 	err = eachRecord(ctx, reader, "bead", func(row driver.Record) error {
+		if len(nodes) >= limits.MaxWork {
+			return scopeclosure.ErrBudget
+		}
 		n, err := scopeprojection.MigratedEndpoint(row)
 		if err != nil {
 			return err
@@ -528,6 +691,9 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 	}
 	providerStatuses := map[string]string{}
 	addProviderNode := func(id, typ, status string, revision model.Revision) error {
+		if len(nodes) >= limits.MaxWork {
+			return scopeclosure.ErrBudget
+		}
 		if nodeTypes[id] != "" {
 			return fmt.Errorf("provider-owned node shadows ordinary or provider ID %q", id)
 		}
@@ -571,6 +737,9 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 	}
 	edges := []scopeclosure.Edge{}
 	err = eachRecord(ctx, reader, "edge", func(row driver.Record) error {
+		if len(nodes)+len(edges) >= limits.MaxWork {
+			return scopeclosure.ErrBudget
+		}
 		e, err := DecodeStoredEdge(row)
 		if err != nil {
 			return err
@@ -596,7 +765,7 @@ func readBindings(ctx context.Context, reader driver.Reader, snapshot ontology.S
 		}
 		return status, nil
 	}
-	return scopeclosure.ResolveOverlaysWithStatus(ctx, snapshot, binding, nodes, edges, scopeclosure.PublicationLimits(), resolveStatus)
+	return scopeclosure.ResolveOverlayImages(ctx, snapshot, binding, nodes, edges, limits, resolveStatus, visit)
 }
 
 func (r *Replay) targetWorkflows() map[string]string {

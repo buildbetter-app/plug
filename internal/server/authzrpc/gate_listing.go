@@ -11,18 +11,30 @@ import (
 // GateList uses the existing bead read boundary before the selected gate
 // limit. Inaccessible gates never consume slots, and read failures propagate.
 func (s *GuardedService) GateList(ctx context.Context, by model.PrincipalRef, req service.GateListRequest) (service.BeadPage, error) {
-	ctx = withScopeAuthority(ctx, req.Scope)
+	ctx, err := withScopeAuthority(ctx, req.Scope)
+	if err != nil {
+		return service.BeadPage{}, err
+	}
 	delegate, ok := s.delegate.(interface {
 		GateListWithFilter(context.Context, model.PrincipalRef, service.GateListRequest, service.GateVisibility) (service.BeadPage, error)
 	})
 	if !ok {
 		return service.BeadPage{}, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
 	}
-	_, snapshot, closeReader, err := s.current(ctx, nil)
+	reader, snapshot, closeReader, err := s.current(ctx, nil)
 	if err != nil {
 		return service.BeadPage{}, err
 	}
 	defer closeReader()
+	if scope := model.ScopeFromContext(ctx); scope != nil {
+		req.Project, err = s.ResolveScopeOverlay(ctx, by, reader, *scope)
+		if err != nil {
+			return service.BeadPage{}, err
+		}
+		if req.Project == "" {
+			req.Project = scope.ID
+		}
+	}
 	caller, err := s.checker.callerFor(ctx, by)
 	if err != nil {
 		return service.BeadPage{}, authzError(err)

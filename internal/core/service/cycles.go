@@ -61,8 +61,10 @@ func (s *Service) Cycles(ctx context.Context, by model.PrincipalRef, req CyclesR
 	if s.authorizationInstalled != nil && s.authorizationInstalled() {
 		return CyclesResult{}, failure("authz_unavailable", "cycle read authorization is unavailable")
 	}
-	if _, err := cycleLimit(req); err != nil {
-		return CyclesResult{}, err
+	if model.ScopeFromContext(ctx) == nil {
+		if _, err := cycleLimit(req); err != nil {
+			return CyclesResult{}, err
+		}
 	}
 	r, err := s.reader(ctx, by, nil)
 	if err != nil {

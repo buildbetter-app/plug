@@ -152,6 +152,10 @@ func nodeIdentityOptions(store driver.Store, verifier *scopemigration.IdentityVe
 }
 
 func certifiedIdentityCatalog(ctx context.Context, r port.SnapshotReader, epoch *scopemigration.Commitment) (ontology.Snapshot, error) {
+	return identityCatalog(ctx, r, epoch, scopecoverage.VerifyDefinitions)
+}
+
+func identityCatalog(ctx context.Context, r port.SnapshotReader, epoch *scopemigration.Commitment, verify func(context.Context, scopecoverage.Reader, driver.Record, ontology.Snapshot) error) (ontology.Snapshot, error) {
 	ref := model.RefByID(epoch.Pins.SourceOntologyID, model.Natural64(0))
 	rows, err := r.Get(ctx, []model.Ref{ref})
 	if err != nil {
@@ -173,7 +177,7 @@ func certifiedIdentityCatalog(ctx context.Context, r port.SnapshotReader, epoch 
 	if len(issues) != 0 || snapshot.MigrationRevision() != model.Natural64(epoch.Revision) {
 		return ontology.Snapshot{}, failure(model.CodeUnsupported, "identity policy does not match the verified migration revision")
 	}
-	if err := scopecoverage.VerifyDefinitions(ctx, r, rows[0], snapshot); err != nil {
+	if err := verify(ctx, r, rows[0], snapshot); err != nil {
 		if ctx.Err() != nil {
 			return ontology.Snapshot{}, ctx.Err()
 		}

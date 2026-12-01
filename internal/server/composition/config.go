@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +35,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
+	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
@@ -120,6 +123,8 @@ type EventAuthorization interface {
 	coreevents.ResourceAuthorization
 }
 
+var _ watch.ScopedPresenceSource = (*collab.Manager)(nil)
+
 // Config describes one server composition. Driver and DSN are intentionally
 // separate so an invalid combination can be refused before any listener is
 // opened. UI is enabled for shared servers and disabled by in-process callers.
@@ -167,6 +172,8 @@ type Config struct {
 	// RestorePresence is the trusted D32 verifier for existing admin.restore.*
 	// and the host-private converter import. Nil deliberately fails closed.
 	RestorePresence restore.PresenceVerifier
+	// PresencePolicy adds collaboration-specific admission and resource checks.
+	PresencePolicy collab.ReadPolicy
 	// RestoreImportPlanner is converter-owned inspection of the exact archive;
 	// composition never derives or accepts a caller-supplied derived digest.
 	RestoreImportPlanner RestoreImportPlanner
@@ -434,6 +441,7 @@ func (p *runtimeEventProvider) List(ctx context.Context, req service.EventProvid
 		Filter: coreevents.Filter{
 			Types:     append([]string(nil), req.Filter.Types...),
 			Resources: append([]string(nil), req.Filter.Resources...),
+			Scope:     model.ScopeFromContext(ctx),
 		},
 		After: req.After,
 		Limit: req.Limit,
@@ -442,6 +450,256 @@ func (p *runtimeEventProvider) List(ctx context.Context, req service.EventProvid
 		return service.EventPage{}, err
 	}
 	return service.EventPage{Events: page.Events, Cursor: page.Cursor}, nil
+}
+
+// scopeReads joins the certified graph policy to the same current point
+// grants used by node reads. Historical event membership never uses a
+// current graph row as its historical content.
+type scopeReads struct {
+	domain     *service.Service
+	read       service.NodeReadAccess
+	generation coreevents.ReadPolicyGeneration
+}
+
+func (s scopeReads) memberAt(ctx context.Context, reader driver.Reader, scope model.ScopeSelector, id string) (bool, error) {
+	policy, err := s.domain.ScopePolicyAt(ctx, reader)
+	if err != nil {
+		return false, err
+	}
+	if policy == nil {
+		return false, coreevents.ErrResourceAuthorization
+	}
+	if _, err := policy.Target(ctx, scope); err != nil {
+		if errors.Is(err, scopeclosure.ErrInvalid) || errors.Is(err, driver.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return policy.Contains(ctx, scope, id)
+}
+
+func (s scopeReads) eventAccess(ctx context.Context, by model.PrincipalRef, current driver.Reader, scope model.ScopeSelector) (servertsevents.ScopeDependencies, error) {
+	dependencies, _, err := s.readScope(ctx, by, current, current, scope, viewops.TypeSummaryCandidateCap, true)
+	return dependencies, err
+}
+
+func (s scopeReads) view(ctx context.Context, by model.PrincipalRef, content, current driver.Reader, scope model.ScopeSelector, limit int) (viewops.ScopeViewResult, error) {
+	dependencies, records, err := s.readScope(ctx, by, content, current, scope, limit, false)
+	return viewops.ScopeViewResult{Records: records, Commitment: dependencies.Commitment}, err
+}
+
+func (s scopeReads) readScope(ctx context.Context, by model.PrincipalRef, content, current driver.Reader, scope model.ScopeSelector, limit int, allowInactive bool) (servertsevents.ScopeDependencies, []driver.Record, error) {
+	var result servertsevents.ScopeDependencies
+	if _, err := model.EffectiveScope(ctx, &scope); err != nil {
+		return result, nil, err
+	}
+	ctx = model.WithScope(ctx, scope)
+	generation, err := s.generation.Current(ctx)
+	if err != nil {
+		return result, nil, err
+	}
+	if err := s.domain.AuthorizeScopeAt(ctx, by, current, scope); err != nil {
+		return result, nil, err
+	}
+	policy, err := s.domain.ScopePolicyAt(ctx, current)
+	if err != nil {
+		return result, nil, err
+	}
+	if policy == nil {
+		return result, nil, coreevents.ErrResourceAuthorization
+	}
+	node, err := policy.Target(ctx, scope)
+	active := err == nil
+	if !active {
+		if !errors.Is(err, scopeclosure.ErrInvalid) && !errors.Is(err, driver.ErrNotFound) {
+			return result, nil, err
+		}
+		// Event watches need to reach the event that made a scope inactive.
+		typ, typeErr := policy.NodeType(ctx, scope.ID)
+		definition := policy.Ontology.Effective("").Document().ScopeTypes[scope.Type]
+		if !allowInactive || typeErr != nil || definition.NodeType == "" || definition.NodeType != typ {
+			return result, nil, &model.Error{Data: model.ErrorData{Code: "not_found", Hint: "scope was not found"}}
+		}
+	}
+	relationSet := map[string]bool{}
+	nestedSet := map[string]bool{}
+	for _, overlay := range policy.Ontology.ScopeOverlays() {
+		doc := policy.Ontology.Effective(overlay).Document()
+		for name, relation := range doc.ScopeRelations {
+			if relation.Archived || !slices.Contains(relation.TargetScopeTypes, scope.Type) {
+				continue
+			}
+			relationSet[name] = true
+			if relation.Membership.AllowNestedScopes {
+				for _, typ := range relation.SourceTypes {
+					nestedSet[typ] = true
+				}
+			}
+		}
+	}
+	for name := range relationSet {
+		result.Relations = append(result.Relations, name)
+	}
+	for typ := range nestedSet {
+		result.NestedNodeTypes = append(result.NestedNodeTypes, typ)
+	}
+	slices.Sort(result.Relations)
+	slices.Sort(result.NestedNodeTypes)
+	contentPolicy := policy
+	if *content.Snapshot().At != *current.Snapshot().At {
+		contentPolicy, err = s.domain.ScopePolicyAt(ctx, content)
+		if err != nil {
+			return result, nil, err
+		}
+	}
+	var records []driver.Record
+	var membership []string
+	type closureEntry struct {
+		ID, Relation string
+		Depth        int
+	}
+	var closure []closureEntry
+	appendMember := func(ref model.Ref, row *driver.Record, member scopeclosure.MemberPolicy) error {
+		closure = append(closure, closureEntry{ref.ID, member.Relation, member.Depth})
+		if err := s.read(ctx, by, current, ref); err != nil {
+			var denied *model.Error
+			if errors.As(err, &denied) && (denied.Data.Code == "not_found" || denied.Data.Code == "forbidden") {
+				return nil
+			}
+			return err
+		}
+		if len(membership) >= limit {
+			return &model.Error{Data: model.ErrorData{Code: "scope_too_large", Hint: "scope exceeds the visible candidate bound"}}
+		}
+		membership = append(membership, ref.ID)
+		if row != nil {
+			records = append(records, *row)
+		}
+		return nil
+	}
+	contentActive := active
+	if contentActive && contentPolicy != nil && contentPolicy != policy {
+		_, err := contentPolicy.Target(ctx, scope)
+		if errors.Is(err, scopeclosure.ErrInvalid) || errors.Is(err, driver.ErrNotFound) {
+			contentActive = false
+		} else if err != nil {
+			return result, nil, err
+		}
+	}
+	if contentActive && contentPolicy != nil {
+		members, err := contentPolicy.Members(ctx, scope)
+		if errors.Is(err, scopeclosure.ErrBudget) {
+			return result, nil, &model.Error{Data: model.ErrorData{Code: "scope_too_large", Hint: "scope exceeds the closure bound"}}
+		}
+		if err != nil {
+			return result, nil, err
+		}
+		refs := make([]model.Ref, 0, len(members))
+		for id := range members {
+			refs = append(refs, model.RefByID(id, "0"))
+		}
+		slices.SortFunc(refs, func(a, b model.Ref) int { return strings.Compare(a.ID, b.ID) })
+		// Provider members also contribute to the event commitment. Only
+		// ordinary bead records enter the view engine's record projection.
+		for len(refs) != 0 {
+			n := min(len(refs), 1000)
+			batch := refs[:n]
+			refs = refs[n:]
+			rows, err := content.Get(ctx, batch)
+			if err != nil {
+				return result, nil, err
+			}
+			byID := make(map[string]driver.Record, len(rows))
+			for _, row := range rows {
+				if row.Kind != "bead" {
+					return result, nil, coreevents.ErrResourceAuthorization
+				}
+				byID[row.Ref.ID] = row
+			}
+			for _, ref := range batch {
+				var record *driver.Record
+				if row, found := byID[ref.ID]; found {
+					record = &row
+				}
+				if err := appendMember(ref, record, members[ref.ID]); err != nil {
+					return result, nil, err
+				}
+			}
+		}
+	} else if contentActive {
+		// Historical content preceding R still carries the original project.
+		// Its meaning comes only from the current authenticated correspondence.
+		var cursor *driver.Cursor
+		work := scopeclosure.DefaultLimits().MaxWork
+		for {
+			page, err := content.Query(ctx, driver.Query{Filter: map[string]any{"kind": "bead"}, Limit: 1000, Cursor: cursor})
+			if err != nil {
+				return result, nil, err
+			}
+			work -= len(page.Items)
+			if work < 0 {
+				return result, nil, &model.Error{Data: model.ErrorData{Code: "scope_too_large", Hint: "scope exceeds the historical discovery bound"}}
+			}
+			for _, row := range page.Items {
+				var image struct {
+					Project string `json:"project"`
+				}
+				if err := json.Unmarshal(row.Body, &image); err != nil {
+					return result, nil, err
+				}
+				target, found := policy.SourceScope(image.Project)
+				if !found || target.ID != scope.ID {
+					continue
+				}
+				if err := appendMember(row.Ref, &row, scopeclosure.MemberPolicy{}); err != nil {
+					return result, nil, err
+				}
+			}
+			if page.NextCursor == nil {
+				break
+			}
+			if len(page.Items) == 0 {
+				return result, nil, coreevents.ErrResourceAuthorization
+			}
+			cursor = page.NextCursor
+		}
+	}
+	latest, err := s.generation.Current(ctx)
+	if err != nil {
+		return result, nil, err
+	}
+	if latest != generation {
+		return result, nil, &model.Error{Data: model.ErrorData{Code: "stale_snapshot"}}
+	}
+	slices.SortFunc(closure, func(a, b closureEntry) int { return strings.Compare(a.ID, b.ID) })
+	slices.Sort(membership)
+	// Commit to scope declarations, topology, visible IDs and independently
+	// changing read grants. Unrelated graph revisions leave the binding stable.
+	digest := func(value any) (string, error) {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return "", err
+		}
+		return model.CanonicalDigest(raw), nil
+	}
+	declaration := policy
+	if contentPolicy != nil {
+		declaration = contentPolicy
+	}
+	result.Commitment.RelationDigest, err = digest([]any{scope, node.Overlay, declaration.Ontology.Digest(), result.Relations, result.NestedNodeTypes})
+	if err != nil {
+		return result, nil, err
+	}
+	result.Commitment.ClosureDigest, err = digest([]any{active, closure, declaration.Inventory()})
+	if err != nil {
+		return result, nil, err
+	}
+	result.Commitment.MembershipDigest, err = digest(membership)
+	if err != nil {
+		return result, nil, err
+	}
+	result.Commitment.AuthorizationDigest, err = digest([]any{by, generation})
+	return result, records, err
 }
 
 // runtimeEventAuthorization permits the no-policy fallback only while the
@@ -1153,9 +1411,20 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	}
 
 	// Collaboration and watches share the same lease and lifetime as the core.
-	r.Sessions, err = collab.New(r.ctx, collab.Config{
-		Service: r.Service, Lease: r.Lease, AuthorizationInstalled: func() bool { return false },
-	})
+	typedPresence, err := r.Service.NodeReferencesEnabled(r.ctx)
+	if err != nil {
+		return fmt.Errorf("composition: select presence policy: %w", err)
+	}
+	presence := collab.Config{
+		Service: r.Service, Lease: r.Lease, Policy: config.PresencePolicy,
+		AuthorizationInstalled: func() bool {
+			return config.PresencePolicy != nil || typedPresence && config.NodeReadAccess != nil
+		},
+	}
+	if typedPresence {
+		presence.CheckScope = r.Service.CheckPresenceScope
+	}
+	r.Sessions, err = collab.New(r.ctx, presence)
 	if err != nil {
 		return fmt.Errorf("composition: create collaboration manager: %w", err)
 	}
@@ -1173,7 +1442,11 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		Materializer:  servertsevents.HistoryMaterializer{Store: r.Store, ValidateBead: r.Service.ValidateHistoricalBead},
 		Authorization: eventAuthorization,
 	}
+	var scopeView viewops.ScopeViewReader
 	if marked {
+		scoped := scopeReads{domain: r.Service, read: nodeAccess, generation: pointGeneration}
+		eventReader.Scopes = servertsevents.NewScopeHistory(r.Store, scoped.eventAccess, scoped.memberAt).Resolve
+		scopeView = scoped.view
 		eventReader.Authorization = servertsevents.NodeAuthorization{
 			Policy: eventAuthorization, Store: r.Store, ReadNode: nodeAccess, Restricted: r.Service.ReadPolicyInstalled,
 			ReadPolicyGeneration: pointGeneration,
@@ -1241,6 +1514,7 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	requireWatchReadPolicyGeneration := marked && config.ViewReader != nil && config.ReadPolicyGeneration == nil
 	r.Views, err = viewops.New(r.Store, r.Lease, viewops.Config{
 		Views:                            viewReader,
+		ScopeView:                        scopeView,
 		Readiness:                        config.Readiness,
 		AuthorizeCaller:                  reportCaller,
 		BindReadAuthority:                marked && (pointReports || viewReader != nil || config.ParentProjection != nil || config.EpicProgress != nil),

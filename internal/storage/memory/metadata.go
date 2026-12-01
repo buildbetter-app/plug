@@ -45,6 +45,25 @@ func (s *Store) SaveCheckpointAtHead(ctx context.Context, lease driver.ActiveLea
 	if err := head.Check(s.state.meta); err != nil {
 		return driver.Checkpoint{}, err
 	}
+	inventory, err := driver.WorkflowScopeInventory(ctx, head)
+	if err != nil {
+		return driver.Checkpoint{}, err
+	}
+	if inventory != nil {
+		for key, value := range s.checkpoints {
+			if inventory[key] != value.Generation {
+				return driver.Checkpoint{}, driver.ErrCheckpointConflict
+			}
+		}
+		for key, generation := range inventory {
+			if s.checkpoints[key].Generation != generation {
+				return driver.Checkpoint{}, driver.ErrCheckpointConflict
+			}
+		}
+		if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+			return driver.Checkpoint{}, err
+		}
+	}
 	return s.saveCheckpoint(ctx, lease, key, expected, payload)
 }
 

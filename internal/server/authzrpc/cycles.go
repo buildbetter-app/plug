@@ -12,7 +12,10 @@ import (
 // Cycles authorizes each member against the same current authority used for
 // this report. Only placeholders/counts cross the boundary for hidden members.
 func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req service.CyclesRequest) (service.CyclesResult, error) {
-	ctx = withScopeAuthority(ctx, req.Scope)
+	ctx, err := withScopeAuthority(ctx, req.Scope)
+	if err != nil {
+		return service.CyclesResult{}, err
+	}
 	content, snapshot, _, err := s.current(ctx, nil)
 	if err != nil {
 		return service.CyclesResult{}, err
@@ -26,6 +29,15 @@ func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req 
 		return content.Close()
 	}
 	defer closeContent()
+	if scope := model.ScopeFromContext(ctx); scope != nil && req.IncludeEphemeral {
+		req.Project, err = s.ResolveScopeOverlay(ctx, by, content, *scope)
+		if err != nil {
+			return service.CyclesResult{}, err
+		}
+		if req.Project == "" {
+			req.Project = scope.ID
+		}
+	}
 	caller, err := s.checker.callerFor(ctx, by)
 	if err != nil {
 		return service.CyclesResult{}, authzError(err)

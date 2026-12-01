@@ -64,6 +64,15 @@ func newFixture(t *testing.T, authenticated bool) *fixture {
 
 func newFixtureWithClock(t *testing.T, authenticated bool, now func() time.Time) *fixture {
 	t.Helper()
+	return newTransportFixture(t, authenticated, now, nil)
+}
+
+type scopeFixtureService struct{ *service.Service }
+
+func (s scopeFixtureService) NodeReferencesEnabled(context.Context) (bool, error) { return true, nil }
+
+func newTransportFixture(t *testing.T, authenticated bool, now func() time.Time, scope *model.ScopeSelector) *fixture {
+	t.Helper()
 	f := &fixture{store: memory.New(), principal: model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}}
 	t.Cleanup(func() { _ = f.store.Close() })
 	ctx := context.Background()
@@ -99,7 +108,17 @@ func newFixtureWithClock(t *testing.T, authenticated bool, now func() time.Time)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rpc.BindService(registry, service.New(f.store, lease, writer, service.WithOntology(ontology))); err != nil {
+	var domain rpc.Service = service.New(f.store, lease, writer, service.WithOntology(ontology))
+	if scope != nil {
+		domain = scopeFixtureService{domain.(*service.Service)}
+		err := registry.Register("presence.list", func(ctx context.Context, c rpc.Call) (any, error) {
+			return map[string]any{"presence": []any{}, "scope": model.ScopeFromContext(ctx)}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rpc.BindService(registry, domain); err != nil {
 		t.Fatal(err)
 	}
 	if err := rpc.BindAdmin(registry, restore.NewManager(f.store, lease, nil)); err != nil {
@@ -109,7 +128,7 @@ func newFixtureWithClock(t *testing.T, authenticated bool, now func() time.Time)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.rpc, err = rpc.New(registry, rpc.Config{Incarnation: meta.Incarnation, DefaultProject: "i3", AuthMode: mode, OntologyRevision: model.Natural64(1)})
+	f.rpc, err = rpc.New(registry, rpc.Config{Incarnation: meta.Incarnation, DefaultProject: "i3", DefaultScope: scope, AuthMode: mode, OntologyRevision: model.Natural64(1)})
 	if err != nil {
 		t.Fatal(err)
 	}

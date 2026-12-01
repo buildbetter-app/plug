@@ -271,7 +271,10 @@ func (s *GuardedService) Ready(ctx context.Context, by model.PrincipalRef, req s
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return service.BeadPage{}, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
-	ctx = withScopeAuthority(ctx, req.Scope)
+	ctx, err := withScopeAuthority(ctx, req.Scope)
+	if err != nil {
+		return service.BeadPage{}, err
+	}
 	if req.Scope != nil && (req.Position == nil || req.Position.ScopeOrderToken != "") {
 		page, _, err := s.indexedScopedReady(ctx, by, req, false)
 		if !errors.Is(err, driver.ErrUnsupported) {
@@ -427,7 +430,10 @@ func (s *GuardedService) History(ctx context.Context, by model.PrincipalRef, req
 	if err := service.ValidateAsOf(req.AsOf); err != nil {
 		return service.BeadPage{}, err
 	}
-	ctx = withScopeAuthority(ctx, req.Scope)
+	ctx, err := withScopeAuthority(ctx, req.Scope)
+	if err != nil {
+		return service.BeadPage{}, err
+	}
 	full := req
 	// RPC validates the original selector against the signed cursor scope.
 	// Position is trusted domain state; retain its concrete snapshot before
@@ -544,7 +550,10 @@ func (s *GuardedService) UnlinkWithOutcome(ctx context.Context, by model.Princip
 	return s.delegate.UnlinkWithOutcome(ctx, by, req, meta)
 }
 func (s *GuardedService) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, req service.ClaimRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
-	ctx = withScopeAuthority(ctx, req.Scope)
+	ctx, err := withScopeAuthority(ctx, req.Scope)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
 		return s.workflowWrite(ctx, by, meta.Project, func(ctx context.Context) (port.WriteOutcome, error) {
 			return s.delegate.ClaimWithOutcome(ctx, by, req, meta)
@@ -553,10 +562,45 @@ func (s *GuardedService) ClaimWithOutcome(ctx context.Context, by model.Principa
 	return s.delegate.ClaimWithOutcome(ctx, by, req, meta)
 }
 
+func (s *GuardedService) ScopeWorkflowProject(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	r, _, closeReader, err := s.current(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer closeReader()
+	method := driver.PublicationMethod(ctx)
+	if method == "" || method == "bead.get" || method == "bead.ready" {
+		return s.ResolveScopeOverlay(ctx, by, r, scope)
+	}
+	return s.workflowPartitionAt(ctx, r, scope)
+}
+
+func (s *GuardedService) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) error {
+	r, _, closeReader, err := s.current(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer closeReader()
+	_, err = s.ResolveScopeOverlay(ctx, by, r, scope)
+	return err
+}
+
 func (s *GuardedService) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req workflowplugin.InvokeRequest, meta model.WriteMeta) (workflowplugin.InvokeResult, error) {
 	workflow, ok := s.delegate.(rpc.WorkflowService)
 	if !ok {
 		return workflowplugin.InvokeResult{}, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}
+	}
+	scope, err := model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return workflowplugin.InvokeResult{}, err
+	}
+	if scope != nil {
+		meta.Scope = scope
+		ctx, err = s.bindWorkflowScopeAuthority(model.WithScope(ctx, *scope), by, *scope, req.Project)
+		if err != nil {
+			return workflowplugin.InvokeResult{}, err
+		}
+		return workflow.WorkflowInvoke(ctx, by, req, meta)
 	}
 	if req.Mode != "ephemeral" {
 		// Permanent invocations use the ordinary Writer's transactional policy.
@@ -583,11 +627,12 @@ func workflowItemRef(ref model.Ref) bool {
 	return ref.IsID() && strings.HasPrefix(ref.ID, workflowplugin.ItemPrefix)
 }
 
-func withScopeAuthority(ctx context.Context, scope *service.ScopeSelector) context.Context {
-	if scope == nil {
-		return ctx
+func withScopeAuthority(ctx context.Context, scope *service.ScopeSelector) (context.Context, error) {
+	effective, err := model.EffectiveScope(ctx, scope.Model())
+	if err != nil || effective == nil {
+		return ctx, err
 	}
-	return model.WithScope(ctx, model.ScopeSelector{Type: scope.Type, ID: scope.ID})
+	return model.WithScope(ctx, *effective), nil
 }
 
 // ClaimNextWithOutcome keeps queue candidates visible to an Agent by applying
@@ -597,11 +642,21 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return nil, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 	}
-	ctx = withScopeAuthority(ctx, req.Scope)
 	if _, _, restricted := port.NodeWriteReplay(ctx); restricted {
 		// An ordinary receipt was already observed. The domain Writer must
 		// reauthorize and compare it; no workflow or live queue fallback.
 		return s.delegate.ClaimNextWithOutcome(ctx, by, req, meta)
+	}
+	scope, err := model.EffectiveScope(ctx, req.Scope.Model())
+	if err != nil {
+		return nil, err
+	}
+	if scope != nil {
+		if req.Scope == nil {
+			req.Scope = service.ScopeFromSelector(scope)
+		}
+		meta.Scope = scope
+		ctx = model.WithScope(ctx, *scope)
 	}
 	identity, err := service.ClaimNextRequestIdentity(req)
 	if err != nil {
@@ -792,7 +847,10 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 // a ready page. The selected candidate is still reauthorized by Writer after
 // this snapshot is closed, so the batch is a performance optimization only.
 func (s *GuardedService) nextClaimNextCandidate(ctx context.Context, by model.PrincipalRef, req service.ClaimNextRequest, page service.BeadPage, start int) (int, error) {
-	ctx = withScopeAuthority(ctx, req.Scope)
+	ctx, err := withScopeAuthority(ctx, req.Scope)
+	if err != nil {
+		return 0, err
+	}
 	var binding *BoundAuthorization
 	for i := start; i < len(page.Items); i++ {
 		if err := ctx.Err(); err != nil {
@@ -878,7 +936,10 @@ func (s *GuardedService) claimPage(ctx context.Context, by model.PrincipalRef, r
 // from publishing its terminal null receipt.
 func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.ClaimNextRequest, commitment string) port.ClaimNextReadyProbe {
 	return func(ctx context.Context, reader driver.Reader) (bool, error) {
-		ctx = withScopeAuthority(ctx, req.Scope)
+		ctx, err := withScopeAuthority(ctx, req.Scope)
+		if err != nil {
+			return false, err
+		}
 		if s.readyCandidates == nil {
 			return false, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 		}
@@ -944,7 +1005,7 @@ func claimNextCandidateConflict(err error) bool {
 }
 func (s *GuardedService) CommentWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CommentRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context) (port.WriteOutcome, error) {
+		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context, meta model.WriteMeta) (port.WriteOutcome, error) {
 			return s.delegate.CommentWithOutcome(ctx, by, req, meta)
 		})
 	}
@@ -952,7 +1013,7 @@ func (s *GuardedService) CommentWithOutcome(ctx context.Context, by model.Princi
 }
 func (s *GuardedService) CloseWithOutcome(ctx context.Context, by model.PrincipalRef, req service.CloseRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if workflowItemRef(req.ID) && !s.sourceRuntimeInstalled() {
-		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context) (port.WriteOutcome, error) {
+		return s.workflowItemWrite(ctx, by, req.ID, meta, func(ctx context.Context, meta model.WriteMeta) (port.WriteOutcome, error) {
 			return s.delegate.CloseWithOutcome(ctx, by, req, meta)
 		})
 	}

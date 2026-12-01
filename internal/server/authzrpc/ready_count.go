@@ -13,7 +13,10 @@ import (
 // page retains its existing cap and fresh authority fence; no raw delegate
 // total, hidden row, partial count, or cursor escapes on failure.
 func (s *GuardedService) ReadyCount(ctx context.Context, by model.PrincipalRef, req service.ReadyRequest) (service.ReadyCount, error) {
-	ctx = withScopeAuthority(ctx, req.Scope)
+	ctx, err := withScopeAuthority(ctx, req.Scope)
+	if err != nil {
+		return service.ReadyCount{}, err
+	}
 	if req.Scope != nil && req.Cursor == "" && req.Position == nil {
 		page, groups, err := s.indexedScopedReady(ctx, by, req, true)
 		if !errors.Is(err, driver.ErrUnsupported) {

@@ -122,10 +122,20 @@ func PinnedDirectBlockers(locate service.OntologySourceLocator, store ReadStore)
 
 const DirectBlockerExplainLimit = 100
 
+// ScopeViewReader selects certified member records at content and binds them
+// to the current relation, closure, membership and authorization observations.
+type ScopeViewReader func(ctx context.Context, by model.PrincipalRef, content, current driver.Reader, scope coreevents.ScopeSelector, limit int) (ScopeViewResult, error)
+
+type ScopeViewResult struct {
+	Records    []driver.Record
+	Commitment coreevents.ScopeCommitment
+}
+
 type Config struct {
 	// AuthorizeCaller checks principal eligibility on a marked host with no
 	// resource policy. Such a host can admit an unrestricted caller directly.
 	AuthorizeCaller    func(model.PrincipalRef) error
+	ScopeView          ScopeViewReader
 	AuthorizeRead      AuthorizeRead
 	AuthorizeReadBatch AuthorizeReadBatch
 	// BindReadAuthority requires saved definitions and all row decisions to
@@ -247,6 +257,7 @@ type Cursor struct {
 	Method           string         `json:"method"`
 	PrincipalDigest  string         `json:"principal"`
 	DefinitionDigest string         `json:"definition"`
+	ScopeDigest      string         `json:"scope,omitempty"`
 	ViewID           string         `json:"viewId,omitempty"`
 	OntologyRevision model.Revision `json:"ontology"`
 	Incarnation      string         `json:"incarnation"`
@@ -279,6 +290,7 @@ type RunRequest struct {
 	Cursor     *Cursor
 	AsOf       *AsOf
 	Project    string
+	Scope      *coreevents.ScopeSelector
 	Agent      string
 }
 
@@ -335,6 +347,7 @@ type ExplainRequest struct {
 	ViewID  string
 	ItemID  string
 	Project string
+	Scope   *coreevents.ScopeSelector
 	Agent   string
 }
 

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,14 +21,17 @@ import (
 )
 
 type Session struct {
-	Client        *client.Client
-	Authority     string
-	Out           io.Writer
-	Err           io.Writer
-	JSON          bool
-	HumanPresence map[string]any
-	LastID        string
-	LastRevision  string
+	Client             *client.Client
+	Authority          string
+	Out                io.Writer
+	Err                io.Writer
+	JSON               bool
+	HumanPresence      map[string]any
+	LastID             string
+	LastRevision       string
+	typedSelector      bool
+	scalarReferences   *bool
+	probeScopeContract func(context.Context) (bool, error)
 }
 
 func (s *Session) Run(ctx context.Context, args []string) error {
@@ -57,9 +61,18 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 			args[i] = s.LastRevision
 		}
 	}
-	cmd, err := ParseCommand(args)
+	cmd, err := parseCommand(args, s.typedSelector)
 	if err != nil {
 		return err
+	}
+	if s.probeScopeContract != nil && hasOntologyProjectFlag(args) {
+		typed, err := s.probeScopeContract(ctx)
+		if err != nil {
+			return err
+		}
+		if typed {
+			return removedCLIProject()
+		}
 	}
 	if err := s.resolveNodeArguments(ctx, cmd); err != nil {
 		return err
@@ -67,18 +80,15 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 	if cmd.AllEvents {
 		return s.allEvents(ctx, cmd)
 	}
-	if cmd.Method == "ontology.schema" {
-		if _, exists := cmd.Params["project"]; !exists {
-			cmd.Params["project"] = s.Client.Project()
-		}
-	}
-	var result client.Result
-	if cmd.Method == "server.hello" {
-		result, err = s.Client.ServerHello(ctx)
-	} else {
-		result, err = s.Client.Call(ctx, cmd.Method, cmd.Params, cmd.Key)
-	}
+	result, err := s.Client.Call(ctx, cmd.Method, cmd.Params, cmd.Key)
 	if err != nil {
+		var refusal *wire.Error
+		if errors.As(err, &refusal) && refusal.Data.Code == "scope_selector_removed" {
+			if _, legacy := cmd.Params["project"]; legacy {
+				return removedCLIProject()
+			}
+			return err
+		}
 		if result.IdempotencyKey != "" {
 			fmt.Fprintf(s.Err, "write idempotency key: %s\n", result.IdempotencyKey)
 		}

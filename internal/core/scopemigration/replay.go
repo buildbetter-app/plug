@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // Stage rechecks the operator's checked plan against the fresh authoritative
@@ -193,4 +195,18 @@ func (r *Replay) ScopesAt(at uint64, ref NodeRef, legacyBody []byte, current *Ed
 func (r *Replay) SourceScope(sourceName string) (NodeRef, bool) {
 	scope, ok := r.bindings[sourceName]
 	return scope, ok
+}
+
+// Revision identifies the authenticated publication boundary.
+func (r *Replay) Revision() uint64 { return r.seal.Revision }
+
+// VerifyPublication checks the exact cutover row supplied by the event log
+// against the marker already authenticated from the pinned head.
+func (r *Replay) VerifyPublication(set model.Changeset) error {
+	raw, err := json.Marshal(r.seal)
+	if err != nil {
+		return err
+	}
+	marker := driver.Record{Ref: model.RefByID(MarkerID, model.Natural64(0)), Kind: "migration", Revision: model.Natural64(r.seal.Revision), Body: raw}
+	return verifyPublicationReceipt(set, marker, r.seal)
 }

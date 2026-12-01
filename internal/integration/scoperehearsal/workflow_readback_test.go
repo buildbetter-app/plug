@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -108,7 +109,10 @@ func (f workflowReadbackFixture) publish(ctx context.Context, by model.Principal
 	if err != nil {
 		return err
 	}
-	_, err = f.writer.ApplyWorkflowMove(ctx, by, model.ChangeSet{Ops: ops}, meta, checkpoint, nil)
+	// The synthetic publisher intentionally exercises the unscoped move
+	// primitive after the transport has selected its provider partition.
+	meta.Scope = nil
+	_, err = f.writer.ApplyWorkflowMove(model.WithoutScope(ctx), by, model.ChangeSet{Ops: ops}, meta, checkpoint, nil)
 	if err != nil {
 		f.t.Logf("fixture publication: %v", err)
 	}
@@ -240,7 +244,13 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			}
 			call := func(method, key string, params, meta map[string]any) (json.RawMessage, *wire.Error) {
 				t.Helper()
-				meta["project"], meta["idempotencyKey"] = project, strings.Repeat(key, 32)
+				meta["idempotencyKey"] = strings.Repeat(key, 32)
+				if marked {
+					meta["scope"] = model.ScopeSelector{Type: "group", ID: "scope-now"}
+					delete(params, "project")
+				} else {
+					meta["project"] = project
+				}
 				params["_meta"] = meta
 				request := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "synthetic", "method": method, "params": params})
 				var out struct {
@@ -307,9 +317,9 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			}
 			if marked {
 				params := map[string]any{"template": "preview", "project": project, "mode": "permanent", "checklist": []workflow.ChecklistItem{{Label: "preview", Title: "Preview work", Type: workType}}}
-				before, calls := checkpoint(), reads
+				before, calls, scopeCalls := checkpoint(), reads, checked["scope-now"]
 				preview, refusal := call(invokeMethod, "9", params, map[string]any{"dryRun": true})
-				if refusal != nil || reads != calls {
+				if refusal != nil || reads-calls != checked["scope-now"]-scopeCalls {
 					t.Fatalf("permanent dry run: %s %+v, reads %d to %d", preview, refusal, calls, reads)
 				}
 				stable(before, json.RawMessage(`{"plane":"permanent","items":[]}`), preview)
@@ -409,6 +419,9 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 			}
 			demoteCheckpoint := checkpoint()
 			contains(first, true, parent.ID, neighbor.ID, edgeNote, moveTitle)
+			if marked && (demoted.Run.Project != "" || demoted.Item.Project != "" || bytes.Contains(first, []byte(`"project"`))) {
+				t.Fatalf("typed demotion exposed the provider partition: %s", first)
+			}
 			stable(demoteCheckpoint, first, success(demoteMethod, "6", demote))
 			generation++
 			unavailable[demoted.Item.ID] = true
@@ -558,7 +571,7 @@ func TestMarkedWorkflowMovesRequireSeparateWriterAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rpcClient, err := client.New(authenticatedFixtureRPC{handler: app.Handler, token: issued.Token}, project, "fixture")
+	rpcClient, err := client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: issued.Token}, model.ScopeSelector{Type: "group", ID: "scope-now"}, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -682,7 +695,11 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 			}
 			callWithText := func(project string, target model.Ref, token, text string) (client.Result, error) {
 				t.Helper()
-				c, err := client.New(authenticatedFixtureRPC{handler: app.Handler, token: key.Token}, project, "")
+				scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+				if project != "Current" {
+					scope.ID = "scope-old"
+				}
+				c, err := client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: key.Token}, scope, "")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -842,10 +859,11 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					t.Fatalf("explicit coverage publication: %v", err)
 				}
 			}
-			checkReplay := func(target model.Ref, key string, first client.Result) {
+			refresh("a")
+			checkReplay := func(project string, target model.Ref, key string, first client.Result) {
 				t.Helper()
 				cp, head := snapshot()
-				again, err := call(current, target, key)
+				again, err := call(project, target, key)
 				var body struct{ Results json.RawMessage }
 				if err != nil || !again.Replayed || !bytes.Equal(again.JSON, first.JSON) ||
 					json.Unmarshal(again.JSON, &body) != nil || string(body.Results) != "[]" || bytes.Contains(again.JSON, []byte(target.ID)) {
@@ -854,7 +872,7 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 				unchanged(cp, head)
 			}
 			checkCoverage(t, publishedHead, after.Generation)
-			checkReplay(fresh, freshKey, reply)
+			checkReplay(current, fresh, freshKey, reply)
 			staleTarget, staleKey := fresh, freshKey
 			if method == "bead.close" {
 				t.Run("terminal_replay_after_membership_retirement", func(t *testing.T) {
@@ -864,13 +882,13 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					editWorkflowFixtureMemberships(t, store, lease, []model.Ref{last}, []model.ScopeSelector{currentScope}, formerScope)
 					refresh("b")
 					terminalKey := strings.Repeat("4", 32)
-					deny(current, last, terminalKey)
+					deny(former, last, terminalKey)
 					facts.Grants = []authz.Grant{grant(formerProject)}
 					if err := authority.Replace(facts); err != nil {
 						t.Fatal(err)
 					}
 					before, beforeHead := snapshot()
-					closed, err := call(current, last, terminalKey)
+					closed, err := call(former, last, terminalKey)
 					if err != nil || closed.Replayed || len(closed.JSON) == 0 {
 						t.Fatalf("completing marked close: %+v %v", closed, err)
 					}
@@ -911,13 +929,13 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 						return scopemigration.Edge{Source: scopemigration.NodeRef{Type: "issue", ID: item.ID}, Target: scopemigration.NodeRef{Type: "team", ID: scope.ID}, Relation: "assigned"}
 					}
 					checkCoverage(t, head, after.Generation, membership(retained, currentScope), membership(fresh, currentScope), membership(last, formerScope))
-					checkReplay(last, terminalKey, closed)
+					checkReplay(former, last, terminalKey, closed)
 					checkEventReadAcrossWorkflowRetirement(t, store, lease, owner, pins.Incarnation, beforeHead, head)
-					deny(former, last, terminalKey)
+					deny(current, last, terminalKey)
 					deny(current, last, strings.Repeat("5", 32))
 					deny(current, fresh, freshKey) // earlier close has no completing membership proof
 					cp, head := snapshot()
-					changed, err := callWithText(current, last, terminalKey, "different reason")
+					changed, err := callWithText(former, last, terminalKey, "different reason")
 					var refusal *wire.Error
 					if !errors.As(err, &refusal) || refusal.Data.Code != "forbidden" || len(changed.JSON) != 0 || changed.Replayed {
 						t.Fatalf("changed terminal request: %+v %v", changed, err)
@@ -927,12 +945,12 @@ func TestMarkedNativeWorkflowCommentAndCloseUseMappedProjectAuthority(t *testing
 					if err := authority.Replace(facts); err != nil {
 						t.Fatal(err)
 					}
-					deny(current, last, terminalKey)
+					deny(former, last, terminalKey)
 					facts.Grants = []authz.Grant{grant(formerProject)}
 					if err := authority.Replace(facts); err != nil {
 						t.Fatal(err)
 					}
-					checkReplay(last, terminalKey, closed)
+					checkReplay(former, last, terminalKey, closed)
 					staleTarget, staleKey = last, terminalKey
 				})
 			}
@@ -1200,7 +1218,7 @@ func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t 
 		t.Fatal(err)
 	}
 	defer rt.Close(context.Background())
-	c, err := client.New(authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}, project, "")
+	c, err := client.NewScoped(authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}, model.ScopeSelector{Type: "group", ID: "scope-now"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1262,8 +1280,14 @@ func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t 
 		var stages []port.AuthorizationStage
 		for _, check := range policy.takeChecks() {
 			p := check.proposal
-			if p.Meta.Method != cmd.method || p.Meta.Project != project || !reflect.DeepEqual(p.Principal, owner) {
-				t.Fatalf("%s: unexpected policy proposal method=%q project=%q principal=%+v", cmd.method, p.Meta.Method, p.Meta.Project, p.Principal)
+			wantProject := project
+			if cmd.method == "bead.claimNext" && (cmd.digit == "3" || cmd.digit == "6") {
+				// Expired and unknown keys reach the typed core terminal decision.
+				wantProject = ""
+			}
+			wantScope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+			if p.Meta.Method != cmd.method || p.Meta.Project != wantProject || p.Meta.Scope == nil || *p.Meta.Scope != wantScope || !reflect.DeepEqual(p.Principal, owner) {
+				t.Fatalf("%s: unexpected policy proposal method=%q project=%q scope=%+v principal=%+v", cmd.method, p.Meta.Method, p.Meta.Project, p.Meta.Scope, p.Principal)
 			}
 			if cmd.method == "bead.claimNext" {
 				if len(p.Changes) != 0 {
@@ -1344,4 +1368,189 @@ func TestStockMarkedProviderWritesRequireCurrentAuthorityBeforeReceiptCleanup(t 
 	}
 	policy.setGrants(false, false)
 	refuse(claim("2"), after, port.AuthorizeReplay)
+}
+
+type stockRelationPolicy struct {
+	stockWorkflowPolicy
+	deniedEndpoint string
+	advance        func()
+}
+
+func (p *stockRelationPolicy) Authorize(ctx context.Context, stage port.AuthorizationStage, proposal port.ProposedChange, _ port.SnapshotReader) error {
+	if scope := model.ScopeFromContext(ctx); scope == nil || proposal.Meta.Scope == nil || *scope != *proposal.Meta.Scope ||
+		scope.ID != "scope-now" || len(proposal.Changes) != 2 {
+		return &model.Error{Data: model.ErrorData{Code: "internal_error", Hint: "missing relation authorization binding"}}
+	}
+	for _, change := range proposal.Changes {
+		if change.Resource.Ref.ID == p.deniedEndpoint {
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}
+		if change.Op.Link == nil || len(change.Before) == 0 || stage != port.AuthorizeReplay && len(change.After) == 0 {
+			return &model.Error{Data: model.ErrorData{Code: "internal_error", Hint: "missing relation endpoint images"}}
+		}
+	}
+	if stage == port.AuthorizeAfter && p.advance != nil {
+		p.advance()
+	}
+	return nil
+}
+
+func TestStockMarkedWorkflowRelationsRequireCurrentScopeAndEndpointAuthority(t *testing.T) {
+	ctx := t.Context()
+	owner := model.PrincipalRef{Kind: "user", ID: "user:relation-owner"}
+	const partition = "Current"
+	var issued workflow.InvokeResult
+	path, _, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		var err error
+		issued, err = openWorkflowProvider(t, store, lease).Invoke(ctx, owner, workflow.InvokeRequest{
+			Project: partition, Mode: "ephemeral", Template: "relation-authority",
+			Checklist: []workflow.ChecklistItem{
+				{Label: "source", Title: "Workflow source", Type: "issue"},
+				{Label: "target", Title: "Workflow target", Type: "issue"},
+			},
+		}, model.WriteMeta{Project: partition, IdempotencyKey: strings.Repeat("a", 32)})
+		if err != nil || len(issued.Items) != 2 {
+			t.Fatalf("seed workflow: %+v %v", issued, err)
+		}
+		return len(issued.Items), 0
+	})
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	allowScope := false
+	var generation uint64
+	policy := new(stockRelationPolicy)
+	keys := authnapikey.New(authnapikey.Config{})
+	token, err := keys.Issue(owner, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := composition.Config{
+		Driver: "sqlite", DSN: path, AuthMode: "authenticated",
+		Auth: authn.Config{Provider: keys},
+		Ontology: &composition.OntologyConfig{
+			Source:        service.StaticOntologySource(model.RefByID("ontology/test", "0")),
+			AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error { return nil },
+			Authorizer:    policy, EventContext: policy,
+		},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
+		NodeReadAccess: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if ref.ID == scope.ID && !allowScope {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	}
+	targets := []struct{ name, target string }{
+		{"workflow-to-workflow", issued.Items[1].ID},
+		{"workflow-to-ordinary", "task-1"},
+	}
+	t.Run("read_policy_without_write_authority", func(t *testing.T) {
+		readOnlyPolicy := config
+		readOnlyOntology := *config.Ontology
+		readOnlyOntology.Authorizer, readOnlyOntology.EventContext = nil, nil
+		readOnlyPolicy.Ontology = &readOnlyOntology
+		allowScope = true
+		rt, err := composition.Open(ctx, readOnlyPolicy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := rt.Close(context.Background()); err != nil {
+				t.Errorf("close read-only-policy composition: %v", err)
+			}
+		}()
+		selected, err := client.NewScoped(authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}, scope, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := rt.Store.(driver.CheckpointStore)
+		before, err := store.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, target := range targets {
+			for j, method := range []string{"bead.link", "bead.unlink"} {
+				params := map[string]any{"from": model.NodeRefByID(issued.Items[0].ID), "to": model.NodeRefByID(target.target), "kind": "related"}
+				got, err := selected.Call(ctx, method, params, fmt.Sprintf("%032x", i*2+j+1))
+				var refusal *wire.Error
+				if !errors.As(err, &refusal) || refusal.Data.Code != "authz_unavailable" || got.Replayed || len(got.JSON) != 0 {
+					t.Errorf("%s %s without write authority: %+v %v", target.name, method, got, err)
+				}
+				after, err := store.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+				if err != nil || after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+					t.Fatalf("refused %s changed provider checkpoint: %v", method, err)
+				}
+			}
+		}
+	})
+	rt, err := composition.Open(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	transport := authenticatedFixtureRPC{handler: rt.HTTPHandler, token: token.Token}
+	selected, err := client.NewScoped(transport, scope, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := func() driver.Checkpoint {
+		t.Helper()
+		cp, err := rt.Store.(driver.CheckpointStore).LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	for _, tc := range targets {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"from": model.NodeRefByID(issued.Items[0].ID), "to": model.NodeRefByID(tc.target), "kind": "related"}
+			for _, method := range []string{"bead.link", "bead.unlink"} {
+				t.Run(method, func(t *testing.T) {
+					before := checkpoint()
+					key := fmt.Sprintf("%032x", before.Generation+100)
+					refuse := func(code string) {
+						t.Helper()
+						got, err := selected.Call(ctx, method, params, key)
+						var refusal *wire.Error
+						if !errors.As(err, &refusal) || refusal.Data.Code != code || got.Replayed || len(got.JSON) != 0 {
+							t.Fatalf("%s want %s: %+v %v", method, code, got, err)
+						}
+						after := checkpoint()
+						if after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+							t.Fatalf("refused %s changed provider checkpoint", method)
+						}
+					}
+					allowScope = false
+					generation++
+					refuse("not_found")
+					allowScope = true
+					generation++
+					for _, id := range []string{issued.Items[0].ID, tc.target} {
+						policy.deniedEndpoint = id
+						refuse("forbidden")
+					}
+					policy.deniedEndpoint = ""
+					policy.advance = func() { generation++ }
+					refuse("write_conflict")
+					policy.advance = nil
+					got, err := selected.Call(ctx, method, params, key)
+					if err != nil || got.Replayed || checkpoint().Generation != before.Generation+1 {
+						t.Fatalf("authorized %s failed: %+v %v", method, got, err)
+					}
+					if err := rt.Service.CheckScopeAccess(ctx, owner, scope); err != nil {
+						t.Fatalf("scope coverage after %s: %v", method, err)
+					}
+					before = checkpoint()
+					replay, err := selected.Call(ctx, method, params, key)
+					after := checkpoint()
+					if err != nil || !replay.Replayed || !bytes.Equal(replay.JSON, got.JSON) ||
+						after.Generation != before.Generation || !bytes.Equal(after.Payload, before.Payload) {
+						t.Fatalf("authorized %s replay: %+v %v", method, replay, err)
+					}
+					allowScope = false
+					generation++
+					refuse("not_found")
+				})
+			}
+		})
+	}
 }

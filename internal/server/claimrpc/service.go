@@ -41,7 +41,7 @@ func Bind(registry *rpc.Registry, svc Service) error {
 		if err := wire.DecodeInto(c.Params, &p); err != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 		}
-		meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
+		meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, Scope: c.Meta.Scope, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
 		v, err := svc.ReleaseWithOutcome(ctx, c.Principal, service.ReleaseRequest{ID: p.ID, Reason: p.Reason}, meta)
 		if err != nil {
 			return nil, err
@@ -71,7 +71,7 @@ func Bind(registry *rpc.Registry, svc Service) error {
 			if err := wire.DecodeInto(c.Params, &p); err != nil {
 				return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 			}
-			meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
+			meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, Scope: c.Meta.Scope, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
 			v, err := heartbeat.HeartbeatWithOutcome(ctx, c.Principal, service.HeartbeatRequest{ID: p.ID}, meta)
 			if err != nil {
 				return nil, err

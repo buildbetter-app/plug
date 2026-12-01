@@ -346,6 +346,16 @@ func (e Effective) AdmitsScopeNode(scope ScopeType, nodeType, status string) boo
 		known && !s.Archived && slices.Contains(w.Statuses, status) && slices.Contains(scope.Active.StatusCategories, s.Category)
 }
 
+// ScopeOverlays lists the base and configured partitions carrying declarations.
+func (s Snapshot) ScopeOverlays() []string {
+	overlays := []string{""}
+	for name := range s.projects {
+		overlays = append(overlays, name)
+	}
+	slices.Sort(overlays)
+	return overlays
+}
+
 // EffectiveOverlay returns the effective declaration partition used by Effective.
 func (s Snapshot) EffectiveOverlay(project string) string {
 	if _, ok := s.projects[project]; ok {

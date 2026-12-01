@@ -399,7 +399,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer allowedTransport.Close()
-	allowedClient, err := client.New(allowedTransport, "Current", "cold-allowed")
+	allowedClient, err := client.New(allowedTransport, "", "cold-allowed")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestStockColdStartAfterMarkedWritesKeepsCurrentScopeCoverage(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer deniedTransport.Close()
-	deniedClient, err := client.New(deniedTransport, "Current", "cold-denied")
+	deniedClient, err := client.New(deniedTransport, "", "cold-denied")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -568,7 +568,7 @@ func TestAuthenticatedNodeReadsHideRevokedRelationEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer transport.Close()
-	core, err := client.New(transport, "Current", "cli-test")
+	core, err := client.NewScoped(transport, model.ScopeSelector{Type: "group", ID: "scope-now"}, "cli-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -835,7 +835,7 @@ func TestMarkedPresenceUsesCurrentResourceAndScopeGrantsThroughDelivery(t *testi
 	}
 	defer transport.Close()
 	const agent = "presence-test"
-	core, err := client.New(transport, "Current", agent)
+	core, err := client.NewScoped(transport, scope, agent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -900,9 +900,9 @@ func TestMarkedPresenceUsesCurrentResourceAndScopeGrantsThroughDelivery(t *testi
 		}
 	}
 	call("presence.set", set)
-	query := map[string]any{"project": "Current"}
+	query := map[string]any{}
 	rows(call("presence.list", query), true)
-	other, err := client.New(transport, "Former", agent)
+	other, err := client.NewScoped(transport, model.ScopeSelector{Type: "group", ID: "scope-former"}, agent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -912,7 +912,7 @@ func TestMarkedPresenceUsesCurrentResourceAndScopeGrantsThroughDelivery(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := watch.Request{Method: watch.MethodPresenceWatch, Project: "Current", Principal: by, Agent: agent, SessionID: session.SessionID, Ontology: "1"}
+	request := watch.Request{Method: watch.MethodPresenceWatch, Scope: scope, Principal: by, Agent: agent, SessionID: session.SessionID, Ontology: "1"}
 	sub, err := runtime.Watches.Open(lifetime, request)
 	if err != nil {
 		t.Fatal(err)
@@ -940,5 +940,328 @@ func TestMarkedPresenceUsesCurrentResourceAndScopeGrantsThroughDelivery(t *testi
 	wantDenied(core, "presence.list", query, "not_found")
 	if frame, err := after.Next(ctx); err == nil || frame.Cursor != "" {
 		t.Fatalf("scope-revoked delivery: %+v, %v", frame, err)
+	}
+}
+
+type presenceRevocationPolicy struct {
+	armed, hidden *atomic.Bool
+}
+
+func (p presenceRevocationPolicy) AdmitPresence(context.Context, model.PrincipalRef, string) (bool, error) {
+	return true, nil
+}
+
+func (p presenceRevocationPolicy) CanRead(_ context.Context, _ model.PrincipalRef, bead service.Bead) (bool, error) {
+	if bead.ID == "task-1" && p.armed.Swap(false) {
+		p.hidden.Store(true)
+	}
+	return true, nil
+}
+
+func TestStockMarkedTypedPresence(t *testing.T) {
+	ctx := t.Context()
+	path, proof, _ := migratedShadow(t, 1)
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	var hideTask, revokeDuringList atomic.Bool
+	installed := func() bool { return true }
+	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: installed})
+	sponsor := model.PrincipalRef{Kind: "user", ID: "user:presence-sponsor"}
+	agent := model.PrincipalRef{Kind: "agent", ID: "agent:presence-agent", Sponsor: &sponsor}
+	token, err := keys.Issue(agent, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, DefaultScope: &scope, Project: "Current",
+		AuthMode: "authenticated", Auth: authn.Config{Provider: keys, AuthorizationInstalled: installed},
+		Ontology: &composition.OntologyConfig{
+			Source: service.StaticOntologySource(model.RefByID("ontology/test", "0")),
+			AuthorizeRead: func(context.Context, model.PrincipalRef, model.ResourceRef, string) error {
+				return nil
+			},
+		},
+		PresencePolicy: presenceRevocationPolicy{armed: &revokeDuringList, hidden: &hideTask},
+		NodeReadAccess: func(_ context.Context, by model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if by.Kind != agent.Kind || by.ID != agent.ID || by.Sponsor == nil || by.Sponsor.ID != sponsor.ID ||
+				ref.ID == "task-1" && hideTask.Load() {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	host := httptest.NewServer(rt.HTTPHandler)
+	defer host.Close()
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL, Token: token.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	implicit, err := client.New(transport, "", "typed-presence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := client.NewScoped(transport, scope, "typed-presence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method string, params map[string]any, target *client.Client) []byte {
+		t.Helper()
+		reply, err := target.Call(ctx, method, params, "")
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return reply.JSON
+	}
+	if _, err := selected.Call(ctx, "bead.update", map[string]any{"id": model.NodeRefByID("task-1"), "fields": map[string]any{"title": "post-cutover graph commit"}}, strings.Repeat("c", 32)); err != nil {
+		t.Fatalf("post-cutover write: %v", err)
+	}
+	var hello struct{ DefaultScope model.ScopeSelector }
+	if err := json.Unmarshal(call("server.hello", nil, implicit), &hello); err != nil || hello.DefaultScope != scope {
+		t.Fatalf("typed default: %+v, %v", hello, err)
+	}
+	var session struct {
+		SessionID string
+		Principal model.PrincipalRef
+	}
+	if err := json.Unmarshal(call("session.open", nil, implicit), &session); err != nil ||
+		session.SessionID == "" || session.Principal.ID != agent.ID || session.Principal.Sponsor == nil ||
+		session.Principal.Sponsor.ID != sponsor.ID {
+		t.Fatalf("open scoped session: %+v, %v", session, err)
+	}
+	call("presence.set", map[string]any{"sessionId": session.SessionID, "focus": "bead/task-1"}, selected)
+	read := func(wantFocus string) {
+		t.Helper()
+		var result struct {
+			Scope    model.ScopeSelector
+			Presence []struct{ SessionID, Focus string }
+		}
+		raw := call("presence.list", nil, selected)
+		if err := json.Unmarshal(raw, &result); err != nil || result.Scope != scope ||
+			len(result.Presence) != 1 || result.Presence[0].SessionID != session.SessionID || result.Presence[0].Focus != wantFocus {
+			t.Fatalf("scoped presence: %s (%v)", raw, err)
+		}
+	}
+	read("bead/task-1")
+	revokeDuringList.Store(true)
+	_, err = selected.Call(ctx, "presence.list", nil, "")
+	var refusal *wire.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != "busy" || !hideTask.Load() || revokeDuringList.Load() {
+		t.Fatalf("in-flight member revocation: %v", err)
+	}
+	hideTask.Store(false)
+
+	openWatch := func(meta map[string]any, from, wantCode string) string {
+		t.Helper()
+		params := map[string]any{"sessionId": session.SessionID, "from": from, "_meta": meta}
+		raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "watch", "method": "presence.watch", "params": params})
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, host.URL+"/rpc/v1", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+token.Token)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Plug-RPC", "1")
+		request.Header.Set("Plug-Session", session.SessionID)
+		response, err := host.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("presence.watch HTTP %d: %s", response.StatusCode, body)
+		}
+		var reply struct {
+			Result struct{ SubscriptionID string }
+			Error  *wire.Error
+		}
+		if err := json.Unmarshal(body, &reply); err != nil {
+			t.Fatalf("presence.watch: %s (%v)", body, err)
+		}
+		if wantCode != "" {
+			if reply.Error == nil || reply.Error.Data.Code != wantCode || reply.Result.SubscriptionID != "" {
+				t.Fatalf("presence.watch wanted %s: %s", wantCode, body)
+			}
+			return ""
+		}
+		if reply.Error != nil || reply.Result.SubscriptionID == "" {
+			t.Fatalf("presence.watch: %s", body)
+		}
+		return reply.Result.SubscriptionID
+	}
+
+	watchCtx, cancelWatch := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelWatch()
+	defaultWatch, err := rt.Watches.AttachSession(watchCtx, openWatch(map[string]any{"agent": "typed-presence"}, "", ""), session.SessionID, session.Principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer defaultWatch.Close()
+	initial, err := defaultWatch.Next(watchCtx)
+	if err != nil || initial.Cursor == "" {
+		t.Fatalf("default scope snapshot: %+v, %v", initial, err)
+	}
+	otherType := model.ScopeSelector{Type: "other", ID: scope.ID}
+	openWatch(map[string]any{"agent": "typed-presence", "scope": otherType}, initial.Cursor, "cursor_invalid")
+	explicitWatch, err := rt.Watches.AttachSession(watchCtx, openWatch(map[string]any{"agent": "typed-presence", "scope": scope}, initial.Cursor, ""), session.SessionID, session.Principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer explicitWatch.Close()
+	snapshot, err := explicitWatch.Next(watchCtx)
+	if err != nil || snapshot.Cursor != initial.Cursor {
+		t.Fatalf("explicit scope resumed snapshot: %+v, %v", snapshot, err)
+	}
+	hideTask.Store(true)
+	delta, err := explicitWatch.Next(watchCtx)
+	if err != nil || delta.Kind != "delta" || delta.Cursor == initial.Cursor {
+		t.Fatalf("explicit scope poll: %+v, %v", delta, err)
+	}
+	read("")
+	if v, err := rt.Store.Meta(ctx); err != nil || v.Head <= model.Natural64(proof.Commitment.Revision) {
+		t.Fatalf("post-cutover head not advanced: %+v, %v", v, err)
+	}
+}
+
+func TestStockMarkedScopeHandlersShareAuthority(t *testing.T) {
+	ctx := t.Context()
+	// Every replayed image must have an ontology at its own revision.
+	path, proof, _ := migratedShadowWithHistory(t, 1, nil, true, func(source *ontology.Source) {
+		issue := source.Base.Workflows["issue"]
+		issue.Transitions = []ontology.Rule{{
+			From: []string{"todo"}, To: "in_progress",
+			Guards: []ontology.Guard{{Kind: ontology.NoOpenBlockers}, {Kind: ontology.Permission}},
+		}}
+		source.Base.Workflows["issue"] = issue
+	})
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, DefaultScope: &scope,
+		Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	host := httptest.NewServer(rt.HTTPHandler)
+	defer host.Close()
+	transport, err := client.NewHTTP(client.HTTPConfig{Server: host.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	selected, err := client.NewScoped(transport, scope, "scope-rehearsal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method string, params map[string]any, key string) []byte {
+		t.Helper()
+		result, err := selected.Call(ctx, method, params, key)
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return result.JSON
+	}
+	if schema := call("ontology.schema", map[string]any{"type": "issue"}, ""); !bytes.Contains(schema, []byte("properties")) {
+		t.Fatalf("scope ontology schema: %s", schema)
+	}
+	ready := call("bead.ready", map[string]any{"countOnly": true, "groupByType": true}, "")
+	var counted struct {
+		Count  *int
+		Groups map[string]int
+	}
+	if err := json.Unmarshal(ready, &counted); err != nil || counted.Count == nil || *counted.Count != 1 || counted.Groups["issue"] != 1 {
+		t.Fatalf("typed ready count: %s (%v)", ready, err)
+	}
+	// Execute an ordinary transaction after the publication boundary.
+	commit := call("tx.apply", map[string]any{"changeSet": map[string]any{"ops": []any{
+		map[string]any{"kind": "patch", "target": model.NodeRefByID("task-1"), "name": "Scoped task edit"},
+	}}}, strings.Repeat("8", 32))
+	var applied struct{ Revision model.Revision }
+	if err := json.Unmarshal(commit, &applied); err != nil || applied.Revision == model.Natural64(proof.Commitment.Revision) {
+		t.Fatalf("scoped transaction: %s (%v)", commit, err)
+	}
+	for _, at := range []model.Revision{model.Natural64(proof.Commitment.Revision - 1), applied.Revision} {
+		history := call("history.query", map[string]any{"asOf": map[string]any{"revision": at}}, "")
+		if !bytes.Contains(history, []byte("task-1")) || bytes.Contains(history, []byte("gone-1")) {
+			t.Fatalf("history scope at %s: %s", at, history)
+		}
+	}
+	view := call("view.run", map[string]any{"definition": map[string]any{"filter": map[string]any{"types": []string{"issue"}}}}, "")
+	if !bytes.Contains(view, []byte("task-1")) || bytes.Contains(view, []byte("gone-1")) {
+		t.Fatalf("view scope: %s", view)
+	}
+	var replayedEvents bytes.Buffer
+	_, err = selected.WalkEvents(ctx, map[string]any{"events": []string{"bead.updated"}}, "", 100, func(page client.EventPage) error {
+		for _, event := range page.Events {
+			replayedEvents.Write(event)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("event.list: %+v", err)
+	}
+	if !bytes.Contains(replayedEvents.Bytes(), []byte("Scoped task edit")) || bytes.Contains(replayedEvents.Bytes(), []byte("gone-1")) {
+		t.Fatalf("event scope: %s", replayedEvents.Bytes())
+	}
+	var live struct {
+		SessionID string
+		Principal model.PrincipalRef
+	}
+	if err := json.Unmarshal(call("session.open", nil, ""), &live); err != nil || live.SessionID == "" {
+		t.Fatalf("open session: %+v, %v", live, err)
+	}
+	params := map[string]any{"id": model.NodeRefByID("task-1"), "_meta": map[string]any{"agent": "scope-rehearsal"}}
+	raw := testJSON(t, map[string]any{"jsonrpc": "2.0", "id": "watch", "method": "bead.watch", "params": params})
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, host.URL+"/rpc/v1", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Plug-RPC", "1")
+	request.Header.Set("Plug-Session", live.SessionID)
+	response, err := host.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened struct {
+		Result struct{ SubscriptionID string }
+	}
+	if err := json.Unmarshal(body, &opened); err != nil || opened.Result.SubscriptionID == "" {
+		t.Fatalf("defaulted bead watch: %s, %v", body, err)
+	}
+	watchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	subscription, err := rt.Watches.AttachSession(watchCtx, opened.Result.SubscriptionID, live.SessionID, live.Principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subscription.Close()
+	if frame, err := subscription.Next(watchCtx); err != nil || frame.Cursor == "" {
+		t.Fatalf("scoped initial watch: %+v, %v", frame, err)
+	}
+	key := strings.Repeat("9", 32)
+	filter := map[string]any{"filter": map[string]any{"resources": []string{"task-1"}}}
+	claim := call("bead.claimNext", filter, key)
+	var claimed model.Commit
+	if err := json.Unmarshal(claim, &claimed); err != nil || len(claimed.Results) != 1 ||
+		claimed.Results[0].Ref.ID != "task-1" || claimed.LeaseExpiresAt == nil || claimed.LeaseTtlMs == nil {
+		t.Fatalf("scoped queue claim: %s (%v)", claim, err)
+	}
+	replay, err := selected.Call(ctx, "bead.claimNext", filter, key)
+	if err != nil || !replay.Replayed || !bytes.Equal(claim, replay.JSON) {
+		t.Fatalf("scoped queue receipt: first %s, replay %+v (%v)", claim, replay, err)
 	}
 }

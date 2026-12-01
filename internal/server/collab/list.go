@@ -11,7 +11,8 @@ import (
 )
 
 func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Presence, error) {
-	if project == "" {
+	scope := model.ScopeFromContext(ctx)
+	if project == "" && scope == nil {
 		return nil, failure("project_required", "supply a project for presence")
 	}
 	ctx, cancel, caller, err := m.prepare(ctx, caller, project)
@@ -19,7 +20,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		return nil, err
 	}
 	defer cancel()
-	if err := m.admit(ctx, caller.Principal, project); err != nil {
+	if err := m.admitPolicy(ctx, caller.Principal, project); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
@@ -29,7 +30,7 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 	}
 	entries := make([]*entry, 0, len(m.sessions))
 	for _, e := range m.sessions {
-		if e.project == project {
+		if e.belongsTo(project, scope) {
 			entries = append(entries, e)
 		}
 	}
@@ -40,6 +41,21 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		}
 		return entries[i].session.SessionID < entries[j].session.SessionID
 	})
+	var visibleMembers map[string]bool
+	var checkSnapshot func(context.Context) error
+	if scope != nil {
+		var refs []model.Ref
+		for _, e := range entries {
+			refs, err = presenceRefs(refs, e.focus, e.working)
+			if err != nil {
+				return nil, err
+			}
+		}
+		visibleMembers, checkSnapshot, err = m.checkScope(ctx, caller.Principal, *scope, refs)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Reads are current on EVERY list, including focus set before a revocation,
 	// moved/deleted resources, expired/reclaimed claims, and grouped members.
 	type resourceRead struct {
@@ -51,12 +67,12 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		if result, found := cache[resource]; found {
 			return result, nil
 		}
-		v, visible, err := m.read(ctx, caller, project, resource)
+		v, visible, err := m.read(ctx, caller, project, resource, visibleMembers)
 		// Retain only collaboration facts after policy has examined the real
 		// bead. Large text/attachment bodies do not accumulate in this cache.
 		v.Bead = service.Bead{ID: v.Bead.ID, Project: v.Bead.Project}
 		v.Attachments = nil
-		result := resourceRead{value: v, visible: visible && v.Bead.Project == project}
+		result := resourceRead{value: v, visible: visible && (scope != nil || v.Bead.Project == project)}
 		if err == nil {
 			cache[resource] = result
 		}
@@ -85,15 +101,26 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 		}
 		rows[i] = row
 	}
-	if err := m.admit(ctx, caller.Principal, project); err != nil {
+	if err := m.admitPolicy(ctx, caller.Principal, project); err != nil {
 		return nil, err
+	}
+	if scope != nil {
+		published := make(map[string]bool, len(cache))
+		for _, read := range cache {
+			if read.visible {
+				published[read.value.Bead.ID] = true
+			}
+		}
+		if err := m.checkScopedPublication(ctx, caller, published, checkSnapshot); err != nil {
+			return nil, err
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.checkLocked(ctx); err != nil {
 		return nil, err
 	}
-	if err := m.capability(caller.Principal); err != nil {
+	if err := m.capability(ctx, caller.Principal); err != nil {
 		return nil, err
 	}
 	out := []Presence{}
@@ -135,27 +162,46 @@ func (m *Manager) List(ctx context.Context, caller Caller, project string) ([]Pr
 	return out, nil
 }
 
+func presenceRefs(refs []model.Ref, focus string, working []string) ([]model.Ref, error) {
+	add := func(resource string) error {
+		id, err := resourceID(resource)
+		if err == nil {
+			refs = append(refs, model.RefByID(id, "0"))
+		}
+		return err
+	}
+	if focus != "" {
+		if err := add(focus); err != nil {
+			return nil, err
+		}
+	}
+	for _, resource := range working {
+		if err := add(resource); err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
+}
+
 // Snapshot is the watch manager's narrow transport port. It reuses List, so
 // every poll applies the same current resource masking and authorization as a
-// direct presence.list call. The trusted session must own the requested
-// project; a caller cannot use a live session to watch another scope.
+// direct presence.list call. The trusted session must own the selected scope
+// or legacy project throughout the poll.
 func (m *Manager) Snapshot(ctx context.Context, principal model.PrincipalRef, agent, sessionID, project string) ([]byte, error) {
-	if project == "" {
+	scope := model.ScopeFromContext(ctx)
+	if project == "" && scope == nil {
 		return nil, failure("project_required", "supply a project for presence")
 	}
 	caller := Caller{Principal: principal, Agent: agent}
-	lifetime, err := m.SessionContext(ctx, caller, sessionID)
+	lifetime, err := m.sessionContext(ctx, caller, sessionID, scope)
 	if err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
 	e, ownedErr := m.ownedLocked(caller, sessionID)
-	ownedProject := ""
-	if ownedErr == nil {
-		ownedProject = e.project
-	}
+	owned := ownedErr == nil && e.belongsTo(project, scope)
 	m.mu.Unlock()
-	if ownedErr != nil || ownedProject != project {
+	if !owned {
 		return nil, failure("not_found", "live session was not found")
 	}
 	// A snapshot belongs to both the request and the session. Keep request
@@ -173,6 +219,15 @@ func (m *Manager) Snapshot(ctx context.Context, principal model.PrincipalRef, ag
 	}
 	if err != nil {
 		return nil, err
+	}
+	if scope != nil {
+		m.mu.Lock()
+		current, ownedErr := m.ownedLocked(caller, sessionID)
+		owned := ownedErr == nil && current.belongsTo(project, scope)
+		m.mu.Unlock()
+		if !owned {
+			return nil, failure("not_found", "live session was not found")
+		}
 	}
 	data, err := json.Marshal(rows)
 	if err != nil {

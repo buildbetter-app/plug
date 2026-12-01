@@ -237,7 +237,7 @@ func (p *Policy) resolve(ctx context.Context, point policyPoint, proposal *propo
 		}
 	}
 	point.member = id
-	members, _, err := resolveOverlays(ctx, p.snapshot, p.binding, nodes, edges, &b, status, &point)
+	members, _, err := resolveOverlays(ctx, p.snapshot, p.binding, nodes, edges, &b, status, &point, nil)
 	if err != nil && !errors.Is(err, ErrNotMember) {
 		return policyPoint{}, err
 	}

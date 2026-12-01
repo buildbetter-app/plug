@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -88,5 +89,86 @@ func TestMalformedConfigFailsClosedBeforeMemorySelection(t *testing.T) {
 	code := Execute(context.Background(), []string{"--memory", "ready"}, strings.NewReader(""), &out, &errOut)
 	if code != 2 || out.Len() != 0 || !strings.Contains(errOut.String(), "unsupported storage key") || strings.Contains(errOut.String(), "memory storage is disposable") {
 		t.Fatalf("malformed config was not refused before local state: exit=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+}
+
+func TestRemoteScopeSelectorCutover(t *testing.T) {
+	var attempts, probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID, Method string
+			Params     map[string]any
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		meta, _ := request.Params["_meta"].(map[string]any)
+		response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
+		switch request.Method {
+		case "node.capabilities":
+			probes.Add(1)
+			response["result"] = map[string]bool{"scalarWriteReferences": true, "typedScopeSelectors": true}
+		case "presence.list":
+			if scope, ok := meta["scope"].(map[string]any); ok {
+				response["result"] = map[string]any{"presence": []any{}, "scope": scope}
+			} else {
+				t.Errorf("missing typed request: %v", request.Params)
+			}
+		default:
+			attempts.Add(1)
+			t.Errorf("unexpected dispatch after removed selector: %s %v", request.Method, request.Params)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer server.Close()
+	var out, diagnostic bytes.Buffer
+	run := func(args ...string) int {
+		out.Reset()
+		diagnostic.Reset()
+		return Execute(t.Context(), append([]string{"--server", server.URL, "--json"}, args...), nil, &out, &diagnostic)
+	}
+	if code := run("--scope", "group/path/to/id", "presence", "list"); code != 0 || !strings.Contains(out.String(), `"id":"path/to/id"`) {
+		t.Fatalf("typed CLI scope: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
+	}
+	missingArchive := filepath.Join(t.TempDir(), "missing.tar")
+	for _, args := range [][]string{
+		{"--project", "old", "get", "plug://127.0.0.1/not-a-node"},
+		{"--project", "old", "restore", missingArchive},
+		{"--project", "old", "--scope", "group/id", "create", "--title", "never committed"},
+		{"--project", "old", "create", "--title", "never committed"},
+		{"ontology", "schema", "--project", "old", "--type", "issue"},
+		{"--scope", "group/id", "ontology", "get", "--project=old"},
+	} {
+		if code := run(args...); code != 1 || out.Len() != 0 || !strings.Contains(diagnostic.String(), "scope_selector_removed") || !strings.Contains(diagnostic.String(), "--scope <type>/<id>") {
+			t.Fatalf("legacy selector: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
+		}
+	}
+	before := probes.Load()
+	for _, args := range [][]string{
+		{"--project", "old", "create"},
+		{"--project", "old", "--scope", "group/id", "create", "--unknown-option"},
+		{"ontology", "schema", "--project", "old"},
+		{"ontology", "plan", "--unknown-option", "--project=old"},
+		{"ontology", "diff", "--project"},
+	} {
+		if code := run(args...); code != 2 || out.Len() != 0 || diagnostic.Len() == 0 || strings.Contains(diagnostic.String(), "scope_selector_removed") {
+			t.Fatalf("local usage error: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
+		}
+	}
+	if code := run("--project", "old", "--scope", "group/id"); code != 0 || out.Len() == 0 || diagnostic.Len() != 0 {
+		t.Fatalf("local usage: status=%d stdout=%s stderr=%s", code, &out, &diagnostic)
+	}
+	for _, project := range []string{"", " 	 "} {
+		if code := run("--project", project, "presence", "list"); code != 2 || !strings.Contains(diagnostic.String(), "--project must not be empty") {
+			t.Fatalf("blank project: status=%d stderr=%s", code, &diagnostic)
+		}
+	}
+	if probes.Load() != before {
+		t.Fatal("invalid commands contacted the peer")
+	}
+	if attempts.Load() != 0 {
+		t.Fatalf("legacy command dispatches=%d", attempts.Load())
 	}
 }

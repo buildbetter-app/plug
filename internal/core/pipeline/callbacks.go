@@ -126,6 +126,7 @@ type claimScopeKey struct{}
 type ClaimScope struct {
 	Member  model.Ref
 	Project string
+	Scope   *model.ScopeSelector
 	// Commitment is the signed membership image selected by claimNext. It is
 	// carried alongside the lock/recheck callback so the transaction cannot
 	// silently downgrade a scoped request to an unbound claim.
@@ -157,8 +158,12 @@ func VerifyClaimMember(ctx context.Context, r port.SnapshotReader, target model.
 		return false, nil
 	}
 	pinned, ok := r.(*snapshotReader)
+	bound := scope.Project != "" && scope.Project == meta.Project
+	if meta.Scope != nil {
+		bound = scope.Scope != nil && *meta.Scope == *scope.Scope
+	}
 	if !ok || pinned.reader == nil || scope.Recheck == nil || meta.ScopeCommitment == "" ||
-		scope.Commitment != meta.ScopeCommitment || scope.Project == "" || scope.Project != meta.Project ||
+		scope.Commitment != meta.ScopeCommitment || !bound ||
 		!target.IsID() || !target.Branch.IsZero() || target.ID != scope.Member.ID || !scope.Member.Branch.IsZero() {
 		return false, failure("forbidden", "scoped claim target differs from its membership proof")
 	}

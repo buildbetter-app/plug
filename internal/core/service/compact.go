@@ -190,6 +190,14 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 	if err := s.admit(ctx, by); err != nil {
 		return port.WriteOutcome{}, err
 	}
+	scope, err := model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return port.WriteOutcome{}, err
+	}
+	if scope != nil {
+		meta.Scope = scope
+		ctx = model.WithScope(ctx, *scope)
+	}
 	if req.BeforeRevision != nil && req.BeforeRevision.Validate() != nil {
 		return port.WriteOutcome{}, failure("invalid_params", "invalid compaction revision boundary")
 	}
@@ -223,6 +231,9 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 	}
 	if req.Scope != nil {
 		ctx = s.withMemberScope(ctx, meta, candidate.row.record.Ref, *req.Scope, req.ScopeBudget, false)
+	}
+	if meta.Scope != nil {
+		meta.Project = ""
 	}
 	probe, err := s.authorizeCompaction(ctx, by, candidate.row.record.Ref, meta)
 	if err != nil {
@@ -294,7 +305,7 @@ func compactionBefore(aAt time.Time, aID string, bAt time.Time, bID string) bool
 }
 
 func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req CompactionRequest, project string) (compactionCandidate, error) {
-	if project == "" {
+	if project == "" && model.ScopeFromContext(ctx) == nil {
 		return compactionCandidate{}, failure("project_required", "supply a project")
 	}
 	thresholds := map[int]time.Duration{1: 30 * 24 * time.Hour, 2: 90 * 24 * time.Hour}
@@ -604,6 +615,9 @@ func (s *Service) replayCompaction(ctx context.Context, by model.PrincipalRef, r
 	if req.Scope != nil {
 		// Only the recorded target can replay; do not select or write a new member.
 		ctx = s.withMemberScope(ctx, meta, ref, *req.Scope, req.ScopeBudget, true)
+	}
+	if meta.Scope != nil {
+		meta.Project = ""
 	}
 	outcome, err := s.apply(ctx, by, meta.Method, cs, meta, true)
 	return outcome, true, nameReplayFailure(err)

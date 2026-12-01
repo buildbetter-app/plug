@@ -13,12 +13,16 @@ import (
 
 // capability prevents the baseline service's unfiltered Get from becoming an
 // authorization adapter. Installed policy without the real port always refuses.
-func (m *Manager) capability(by model.PrincipalRef) error {
-	if m.config.AuthorizationInstalled() {
-		if m.config.Policy == nil {
-			return failure("authz_unavailable", "current resource authorization is unavailable")
-		}
-	} else if by.Kind == "agent" || by.Sponsor != nil || len(by.Caveats) != 0 {
+func (m *Manager) capability(ctx context.Context, by model.PrincipalRef) error {
+	return m.checkCapability(ctx, by, m.config.AuthorizationInstalled())
+}
+
+func (m *Manager) checkCapability(ctx context.Context, by model.PrincipalRef, installed bool) error {
+	typed := model.ScopeFromContext(ctx) != nil
+	if typed && m.config.CheckScope == nil || installed && !typed && m.config.Policy == nil {
+		return failure("authz_unavailable", "current resource authorization is unavailable")
+	}
+	if !installed && (by.Kind == "agent" || by.Sponsor != nil || len(by.Caveats) != 0) {
 		return failure("authz_not_installed", "scoped principals require an authorization plugin")
 	}
 	return nil
@@ -28,6 +32,36 @@ func (m *Manager) capability(by model.PrincipalRef) error {
 // mutable node grants. It is consulted again at delivery on the session lifetime.
 func (m *Manager) PresenceDeliveryRecheck(ctx context.Context) (bool, error) {
 	return m.config.Service.PresenceDeliveryRecheck(ctx)
+}
+
+func (m *Manager) checkScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, refs []model.Ref) (map[string]bool, func(context.Context) error, error) {
+	if m.config.CheckScope == nil {
+		return nil, nil, failure("authz_unavailable", "current typed presence authorization is unavailable")
+	}
+	return m.config.CheckScope(ctx, by, scope, refs)
+}
+
+// checkScopedPublication rechecks host resource policy before using the pinned
+// membership fence. No graph walk is needed for either check.
+func (m *Manager) checkScopedPublication(ctx context.Context, caller Caller, visible map[string]bool, checkSnapshot func(context.Context) error) error {
+	if checkSnapshot == nil {
+		return failure("authz_unavailable", "current presence membership fence is unavailable")
+	}
+	if m.config.Policy != nil && m.config.AuthorizationInstalled() {
+		for id, allowed := range visible {
+			if !allowed {
+				continue
+			}
+			_, readable, err := m.read(ctx, caller, "", "bead/"+id, visible)
+			if err != nil {
+				return err
+			}
+			if !readable {
+				return failure("busy", "member authorization changed during presence read")
+			}
+		}
+	}
+	return checkSnapshot(ctx)
 }
 
 func resourceID(resource string) (string, error) {
@@ -45,21 +79,26 @@ func isAbsent(err error) bool {
 
 // read returns no resource on denial/absence. Arbitrary service/policy errors
 // refuse the entire response instead of manufacturing an empty/allowed result.
-func (m *Manager) read(ctx context.Context, caller Caller, project, resource string) (service.GetResult, bool, error) {
+func (m *Manager) read(ctx context.Context, caller Caller, project, resource string, visibleMembers map[string]bool) (service.GetResult, bool, error) {
 	id, err := resourceID(resource)
 	if err != nil {
 		return service.GetResult{}, false, err
 	}
 	by := caller.Principal
-	if err := m.capability(by); err != nil {
+	installed := m.config.AuthorizationInstalled()
+	if err := m.checkCapability(ctx, by, installed); err != nil {
 		return service.GetResult{}, false, err
 	}
-	installed := m.config.AuthorizationInstalled()
 	p, err := clonePrincipal(by)
 	if err != nil {
 		return service.GetResult{}, false, err
 	}
-	req := service.GetRequest{ID: model.RefByID(id, model.Natural64(0))}
+	ref := model.RefByID(id, model.Natural64(0))
+	scope := model.ScopeFromContext(ctx)
+	if scope != nil && !visibleMembers[id] {
+		return service.GetResult{}, false, nil
+	}
+	req := service.GetRequest{ID: ref}
 	marked, err := m.PresenceDeliveryRecheck(ctx)
 	if err != nil {
 		return service.GetResult{}, false, err
@@ -69,10 +108,8 @@ func (m *Manager) read(ctx context.Context, caller Caller, project, resource str
 		ctx = service.WithNodeReferenceCaller(ctx, project, caller.Agent)
 	}
 	v, err := m.config.Service.Get(ctx, p, req)
-	if err == nil && marked && v.Bead.ID == id {
-		// This project exists only in the collaboration policy's read image.
-		// Membership is proven even for providers that return a partition name.
-		v.Bead.Project, err = m.config.Service.CheckPresenceProject(ctx, by, project, req.ID)
+	if err == nil && marked && scope == nil && v.Bead.ID == id {
+		v.Bead.Project, err = m.config.Service.CheckPresenceProject(ctx, by, project, ref)
 	}
 	if ctx.Err() != nil {
 		return service.GetResult{}, false, failure("busy", "request was canceled")
@@ -83,13 +120,10 @@ func (m *Manager) read(ctx context.Context, caller Caller, project, resource str
 	if err != nil {
 		return service.GetResult{}, false, err
 	}
-	if v.Bead.ID != id || v.Bead.Project == "" {
+	if v.Bead.ID != id || scope == nil && v.Bead.Project == "" {
 		return service.GetResult{}, false, failure("internal_error", "invalid service resource result")
 	}
-	if installed {
-		if m.config.Policy == nil {
-			return service.GetResult{}, false, failure("authz_unavailable", "current resource authorization is unavailable")
-		}
+	if installed && m.config.Policy != nil {
 		p, _ = clonePrincipal(by)
 		allowed, err := m.config.Policy.CanRead(ctx, p, v.Bead)
 		if ctx.Err() != nil {

@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 )
 
@@ -67,8 +68,18 @@ func (m *Manager) handle(ctx context.Context, call rpc.Call) (any, error) {
 			Closed bool `json:"closed"`
 		}{true}, nil
 	case "presence.set":
-		return m.Set(ctx, caller, SetRequest{SessionID: p.SessionID, Project: call.Meta.Project, Focus: p.Focus, WorkingOn: p.WorkingOn, OnBehalfOf: p.OnBehalfOf})
+		return m.Set(ctx, caller, SetRequest{SessionID: p.SessionID, Project: call.Meta.Project, Scope: call.Meta.Scope, Focus: p.Focus, WorkingOn: p.WorkingOn, OnBehalfOf: p.OnBehalfOf})
 	case "presence.list":
+		if call.UsesTypedScopes() {
+			if call.Meta.Scope == nil {
+				return nil, failure(model.CodeScopeSelectorRequired, "supply _meta.scope with type and id")
+			}
+			rows, err := m.List(ctx, caller, "")
+			return struct {
+				Presence []Presence          `json:"presence"`
+				Scope    model.ScopeSelector `json:"scope"`
+			}{rows, *call.Meta.Scope}, err
+		}
 		project := call.Meta.Project
 		if p.Project != nil {
 			project = *p.Project

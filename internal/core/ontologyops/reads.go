@@ -86,7 +86,7 @@ func (s *Service) Check(ctx context.Context, by model.PrincipalRef, project stri
 		return CheckResult{}, err
 	}
 	defer r.Close()
-	src, err := s.source(ctx, by, r, project)
+	src, project, err := s.scopedSource(ctx, by, r, project)
 	if err != nil {
 		return CheckResult{}, err
 	}
@@ -226,6 +226,19 @@ func (s *Service) Diff(ctx context.Context, by model.PrincipalRef, project strin
 	if meta.Incarnation != b.Snapshot().Incarnation {
 		return DiffResult{}, failure("not_found", "ontology revisions belong to different incarnations")
 	}
+	var current driver.Reader
+	var selected source
+	if model.ScopeFromContext(ctx) != nil {
+		_, current, err = s.reader(ctx, by, nil)
+		if err != nil {
+			return DiffResult{}, err
+		}
+		defer current.Close()
+		selected, project, err = s.scopedSource(ctx, by, current, project)
+		if err != nil {
+			return DiffResult{}, err
+		}
+	}
 	left, err := s.source(ctx, by, a, project)
 	if err != nil {
 		return DiffResult{}, err
@@ -238,6 +251,14 @@ func (s *Service) Diff(ctx context.Context, by model.PrincipalRef, project strin
 		return DiffResult{}, failure("invalid_params", "historical sources are incompatible or do not compile")
 	}
 	x, y := left.compiled.Effective(project).Document(), right.compiled.Effective(project).Document()
+	if current != nil {
+		if !sameRef(selected.guard.Ref, left.guard.Ref) {
+			return DiffResult{}, failure("not_found", "ontology history is unavailable")
+		}
+		if err := s.recheckScope(ctx, by, current, selected); err != nil {
+			return DiffResult{}, err
+		}
+	}
 	xraw, _ := json.Marshal(x)
 	yraw, _ := json.Marshal(y)
 	result := DiffResult{FromRevision: from, ToRevision: to, Patch: []Patch{}}
@@ -262,7 +283,7 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, project st
 		return HistoryResult{}, err
 	}
 	defer r.Close()
-	src, err := s.source(ctx, by, r, project)
+	src, project, err := s.scopedSource(ctx, by, r, project)
 	if err != nil {
 		return HistoryResult{}, err
 	}
@@ -347,6 +368,9 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, project st
 			return HistoryResult{}, err
 		}
 	}
+	if err := s.recheckScope(ctx, by, r, src); err != nil {
+		return HistoryResult{}, err
+	}
 	return result, nil
 }
 
@@ -404,8 +428,12 @@ func (s *Service) scopedSource(ctx context.Context, by model.PrincipalRef, r dri
 	if err := s.authorize(ctx, by, ref, "ontology", overlay); err != nil {
 		return source{}, "", err
 	}
+	document, err := view.SourceDocument()
+	if err != nil {
+		return source{}, "", mapped(err)
+	}
 	return source{
-		policy: view, compiled: view.Ontology, problems: []Problem{},
+		policy: view, document: document, compiled: view.Ontology, problems: []Problem{},
 		guard: SourceGuard{Ref: ref, Revision: rev, Digest: view.Ontology.Digest()},
 	}, overlay, nil
 }

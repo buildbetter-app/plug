@@ -51,7 +51,7 @@ func TestMarkedDumpChecksWholeLedgerAccessForEveryPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.Close(ctx)
-	c, err := client.New(inprocess.New(runtime.RPC), "Current", "archive-fixture")
+	c, err := client.New(inprocess.New(runtime.RPC), "", "archive-fixture")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/viewops"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
@@ -118,6 +119,11 @@ func dispatch(ctx context.Context, service Service, codec *CursorCodec, call rpc
 	if err := wire.DecodeInto(call.Params, &p); err != nil {
 		return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 	}
+	scope, err := coreevents.EffectiveScope(ctx, p.Meta.Scope)
+	if err != nil {
+		return nil, err
+	}
+	p.Meta.Scope = scope
 	switch call.Method {
 	case "view.run":
 		if p.CountOnly && p.Cursor != nil {
@@ -131,7 +137,7 @@ func dispatch(ctx context.Context, service Service, codec *CursorCodec, call rpc
 				return nil, err
 			}
 		}
-		result, err := service.Run(ctx, call.Principal, viewops.RunRequest{CountOnly: p.CountOnly, Stale: p.Stale, ViewID: p.ViewID, Definition: p.Definition.domain(), Cursor: cursor, AsOf: p.AsOf.domain(), Project: call.Meta.Project, Agent: call.Meta.Agent})
+		result, err := service.Run(ctx, call.Principal, viewops.RunRequest{CountOnly: p.CountOnly, Stale: p.Stale, ViewID: p.ViewID, Definition: p.Definition.domain(), Cursor: cursor, AsOf: p.AsOf.domain(), Project: call.Meta.Project, Scope: p.Meta.Scope, Agent: call.Meta.Agent})
 		if err != nil {
 			return nil, err
 		}
@@ -147,7 +153,7 @@ func dispatch(ctx context.Context, service Service, codec *CursorCodec, call rpc
 		if p.Stale != nil {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "stale is only available on view.run"}}
 		}
-		result, err := service.Explain(ctx, call.Principal, viewops.ExplainRequest{ViewID: p.ViewID, ItemID: p.ItemID, Project: call.Meta.Project, Agent: call.Meta.Agent})
+		result, err := service.Explain(ctx, call.Principal, viewops.ExplainRequest{ViewID: p.ViewID, ItemID: p.ItemID, Project: call.Meta.Project, Scope: p.Meta.Scope, Agent: call.Meta.Agent})
 		if err != nil {
 			return nil, err
 		}
@@ -240,13 +246,16 @@ func continuationParams(call rpc.Call, p params, cursor string) (map[string]any,
 		}
 		params["definition"] = raw
 	}
-	if call.Meta.Project != "" || call.Meta.Agent != "" {
+	if call.Meta.Project != "" || call.Meta.Agent != "" || p.Meta.Scope != nil {
 		meta := map[string]any{}
 		if call.Meta.Project != "" {
 			meta["project"] = call.Meta.Project
 		}
 		if call.Meta.Agent != "" {
 			meta["agent"] = call.Meta.Agent
+		}
+		if p.Meta.Scope != nil {
+			meta["scope"] = *p.Meta.Scope
 		}
 		params["_meta"] = meta
 	}

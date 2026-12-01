@@ -199,12 +199,19 @@ func (s *slice) SourceBeadReference(ref model.Ref) bool {
 // supplied current authority reader. The caller has a separate response fence
 // when a historical or longer-running operation uses the resulting partition.
 func (s *GuardedService) ResolveScopeOverlay(ctx context.Context, by model.PrincipalRef, r driver.Reader, scope model.ScopeSelector) (string, error) {
+	return s.checker.resolveScopeOverlay(ctx, by, r, scope)
+}
+
+func (c *Checker) resolveScopeOverlay(ctx context.Context, by model.PrincipalRef, r driver.Reader, scope model.ScopeSelector) (string, error) {
+	if _, err := model.EffectiveScope(ctx, &scope); err != nil {
+		return "", err
+	}
 	ctx = model.WithScope(ctx, scope)
-	caller, err := s.checker.callerFor(ctx, by)
+	caller, err := c.callerFor(ctx, by)
 	if err != nil {
 		return "", authzError(err)
 	}
-	facts, err := s.checker.load(ctx, r, caller)
+	facts, err := c.load(ctx, r, caller)
 	if err != nil {
 		return "", hierarchyUnavailable()
 	}
@@ -219,18 +226,18 @@ func (s *GuardedService) ResolveScopeOverlay(ctx context.Context, by model.Princ
 		}
 		return "", hierarchyUnavailable()
 	}
-	decisions, err := s.checker.chain.Check(ctx, facts, []authz.CheckRequest{{Caller: caller, Action: authz.Read, Resource: authz.Resource{Kind: authz.Bead, Ref: model.Ref{ID: scope.ID}}, Method: "bead.get"}})
+	decisions, err := c.chain.Check(ctx, facts, []authz.CheckRequest{{Caller: caller, Action: authz.Read, Resource: authz.Resource{Kind: authz.Bead, Ref: model.Ref{ID: scope.ID}}, Method: "bead.get"}})
 	if err != nil {
 		return "", authzError(err)
 	}
 	if len(decisions) != 1 || decisions[0].Effect != authz.Allow {
 		return "", notFound()
 	}
-	binding, err := s.checker.readAuthorityBinding(ctx, caller, facts, r)
+	binding, err := c.readAuthorityBinding(ctx, caller, facts, r)
 	if err != nil {
 		return "", err
 	}
-	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
+	if err := c.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
 		return "", err
 	}
 	if n.Overlay == "" {

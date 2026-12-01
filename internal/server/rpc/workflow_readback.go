@@ -14,6 +14,13 @@ type workflowReadbackService interface {
 	WithWorkflowReadback(context.Context, model.PrincipalRef, string, string, func(func(model.Ref) bool)) bool
 }
 
+// scopedWorkflowResult keeps the private provider partition available to the
+// current-policy projection after dispatch.
+type scopedWorkflowResult struct {
+	result  any
+	project string
+}
+
 type workflowReadbackItem struct {
 	workflowplugin.ItemView
 	RunID *string `json:"runId,omitempty"`
@@ -51,6 +58,10 @@ func (s *Server) workflowReadback(ctx context.Context, by model.PrincipalRef, de
 		project = input.Project
 		fallback = workflowInvokeReadback{Plane: input.Mode, Items: []workflowReadbackItem{}}
 	}
+	scoped, typed := result.(scopedWorkflowResult)
+	if typed {
+		project, result = scoped.project, scoped.result
+	}
 	encoded, _ = json.Marshal(fallback)
 	defer func() { _ = recover() }() // A read adapter panic cannot undo publication.
 	policy, ok := s.registry.nodeReferences.(workflowReadbackService)
@@ -64,10 +75,65 @@ func (s *Server) workflowReadback(ctx context.Context, by model.PrincipalRef, de
 		return encoded
 	}
 	projected, err := json.Marshal(output)
+	if typed {
+		projected, err = redactScopedWorkflowResult(output)
+	}
 	if err == nil && s.registry.catalog.ValidateResult(desc, projected) == nil {
 		encoded = projected
 	}
 	return encoded
+}
+
+// Marshal only the provider objects through RawMessage maps. The public
+// envelopes retain their field order and nested values keep their exact bytes.
+func redactScopedWorkflowResult(result any) ([]byte, error) {
+	redact := func(value any) (json.RawMessage, error) {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &object); err != nil || object == nil {
+			return nil, err
+		}
+		delete(object, "project")
+		return json.Marshal(object)
+	}
+	switch v := result.(type) {
+	case workflowInvokeReadback:
+		out := struct {
+			Plane string            `json:"plane"`
+			Run   json.RawMessage   `json:"run,omitempty"`
+			Items []json.RawMessage `json:"items"`
+		}{Plane: v.Plane, Items: make([]json.RawMessage, 0, len(v.Items))}
+		var err error
+		if out.Run, err = redact(v.Run); err != nil {
+			return nil, err
+		}
+		for _, item := range v.Items {
+			raw, err := redact(item)
+			if err != nil {
+				return nil, err
+			}
+			out.Items = append(out.Items, raw)
+		}
+		return json.Marshal(out)
+	case workflowDemoteReadback:
+		run, err := redact(v.Run)
+		if err != nil {
+			return nil, err
+		}
+		item, err := redact(v.Item)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(struct {
+			Run  json.RawMessage `json:"run,omitempty"`
+			Item json.RawMessage `json:"item,omitempty"`
+		}{run, item})
+	default:
+		return json.Marshal(result)
+	}
 }
 
 func projectWorkflowReadback(result any, read func(model.Ref) bool) any {

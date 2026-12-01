@@ -248,7 +248,7 @@ func (d *durableAccess) workflowItemAdmission(ctx context.Context, types []strin
 	if a.Migrated() {
 		for _, typ := range types {
 			if _, ok := a.effective.InitialStatus(typ); !ok {
-				return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "workflow item type requires a declared initial status"}}
+				return nil, &model.Error{Data: model.ErrorData{Code: model.CodeUnsupported, Hint: "workflow item type requires an active ontology declaration"}}
 			}
 			if err := a.effective.CheckUnscopedCreation(typ); err != nil {
 				return nil, err
@@ -519,6 +519,9 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	if tx.Snapshot().Incarnation != m.Incarnation {
 		return driver.ErrCheckpointConflict
 	}
+	if err := driver.CheckWorkflowScopeFence(ctx, tx, head); err != nil {
+		return err
+	}
 	stage, ok := tx.(driver.CheckpointWriteTx)
 	if !ok {
 		return driver.ErrUnsupported
@@ -534,6 +537,9 @@ func (d *durableAccess) publishWorkflowItems(ctx context.Context, m driver.Check
 	// The user-scoped receipt lives in the checkpoint. Retain only the issuing
 	// provider in graph history, including when its private receipt expires.
 	header.ProviderAllocation = a
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		return err
+	}
 	_, err = tx.Commit(ctx, header)
 	return err
 }

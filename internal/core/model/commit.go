@@ -115,3 +115,27 @@ func ScopeFromContext(ctx context.Context) *ScopeSelector {
 	}
 	return &scope
 }
+
+// WithoutScope drops the request selector for a subsequent unscoped check.
+func WithoutScope(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scopeContextKey{}, struct{}{})
+}
+
+// EffectiveScope merges an explicit/default selector with the trusted
+// request context and returns a detached, validated selector.
+func EffectiveScope(ctx context.Context, selected *ScopeSelector) (*ScopeSelector, error) {
+	if admitted := ScopeFromContext(ctx); admitted != nil {
+		if selected != nil && *selected != *admitted {
+			return nil, &Error{Data: ErrorData{Code: "invalid_params", Hint: "scope selector differs from the admitted scope"}}
+		}
+		selected = admitted
+	}
+	if selected == nil {
+		return nil, nil
+	}
+	scope := *selected
+	if err := scope.Validate(); err != nil {
+		return nil, &Error{Data: ErrorData{Code: "invalid_params", Hint: err.Error()}}
+	}
+	return &scope, nil
+}

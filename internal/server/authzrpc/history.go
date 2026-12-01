@@ -108,6 +108,10 @@ func (s *GuardedService) currentAsOf(ctx context.Context, asOf *service.AsOf) (d
 // A historical spelling and a retired slug are both disclosed under current
 // authority. The binding is checked after the decision, as in history.get.
 func (c *Checker) authorizeNodeReference(ctx context.Context, by model.PrincipalRef, r driver.Reader, ref model.Ref) error {
+	if scope := model.ScopeFromContext(ctx); scope != nil && scope.ID == ref.ID && authz.CanonicalRef(ref) == nil {
+		_, err := c.resolveScopeOverlay(ctx, by, r, *scope)
+		return err
+	}
 	binding, err := c.ReadAuthorityBinding(ctx, by, r)
 	if err != nil {
 		return err

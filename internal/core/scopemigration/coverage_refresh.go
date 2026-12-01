@@ -104,6 +104,9 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 	if head != base.Head || tx.Snapshot().Incarnation != base.Incarnation {
 		return driver.ErrCheckpointConflict
 	}
+	if err := driver.CheckWorkflowScopeFence(ctx, tx, head); err != nil {
+		return err
+	}
 	stage, ok := tx.(driver.CheckpointWriteTx)
 	if !ok {
 		return driver.ErrUnsupported
@@ -140,6 +143,9 @@ func PublishWorkflowCheckpoint(ctx context.Context, store driver.Store, lease dr
 		}
 		chain = []string{seal}
 		ctx = driver.WithWorkflowRetirementPublication(ctx, seal, mutation)
+	}
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		return err
 	}
 	_, err = tx.Commit(ctx, driver.ChangesetHeader{
 		Incarnation: base.Incarnation, Kind: model.ChangesetWrite, Principal: model.PrincipalRef{Kind: "plugin", ID: "workflow"},
@@ -200,7 +206,7 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	if mutation == nil && preservesEndpointAdmission(ctx, r, source, snapshot, changes) {
 		return nil, nil
 	}
-	replay, err := openReplay(ctx, store, r, seal, marker.Body)
+	replay, err := openVerifiedPublication(ctx, store, r, marker, seal)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +282,7 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 	}
 	// Check the provider's retained lineage and compute overlays from the
 	// same final records used by both index builders.
-	bindings, err := readPinnedOverlayCatalog(ctx, view, snapshot, provider, replay)
+	bindings, err := readPinnedOverlayCatalog(ctx, view, snapshot, provider, replay, nil)
 	if err != nil {
 		return nil, err
 	}

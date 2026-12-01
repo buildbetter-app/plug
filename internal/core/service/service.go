@@ -282,7 +282,7 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 		return port.WriteOutcome{}, err
 	}
 	if strings.TrimSpace(meta.Project) == "" {
-		if meta.Project != "" || (method != "bead.create" && method != "tx.apply" && meta.Scope == nil) {
+		if meta.Project != "" {
 			return port.WriteOutcome{}, failure("project_required", "supply a project")
 		}
 		marked, err := s.nodeIdentityEnabled(ctx)
@@ -423,6 +423,18 @@ func workflowTypes(filter *Filter) []string {
 // Permanent invocations lower through the ordinary bead writer; ephemeral
 // invocations remain entirely in the workflow provider.
 func (s *Service) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req workflowplugin.InvokeRequest, meta model.WriteMeta) (workflowplugin.InvokeResult, error) {
+	scope, err := model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return workflowplugin.InvokeResult{}, err
+	}
+	if scope != nil {
+		meta.Scope = scope
+		ctx = model.WithScope(ctx, *scope)
+		ctx, err = s.bindWorkflowScope(ctx, by, *scope, req.Project)
+		if err != nil {
+			return workflowplugin.InvokeResult{}, err
+		}
+	}
 	if req.Mode == "ephemeral" {
 		if err := workflowplugin.ValidateInvokeRequest(req); err != nil {
 			return workflowplugin.InvokeResult{}, err
@@ -471,7 +483,15 @@ func (s *Service) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req
 			// still decides whether that type is active for this project.
 			types[index] = "issue"
 		}
-		ops[index] = model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Key: fmt.Sprintf("workflow-%x-%d", digest, index), Type: types[index], Project: req.Project, Fields: permanentWorkflowFields(item), Parent: item.Parent}}
+		create := &model.CreateOp{Key: fmt.Sprintf("workflow-%x-%d", digest, index), Type: types[index], Project: req.Project, Fields: permanentWorkflowFields(item), Parent: item.Parent}
+		if scope != nil {
+			create.Project = ""
+			// Workflows have no public membership-property payload.
+			// The Writer applies its declared unscoped-create policy and
+			// the invocation still carries its typed routing fence.
+
+		}
+		ops[index] = model.Op{Kind: model.OpCreate, Create: create}
 	}
 	for index, item := range req.Checklist {
 		target := model.RefByKey(fmt.Sprintf("workflow-%x-%d", digest, index))
@@ -495,6 +515,9 @@ func (s *Service) WorkflowInvoke(ctx context.Context, by model.PrincipalRef, req
 		}
 	}
 	meta.Project = req.Project
+	if scope != nil {
+		meta.Project = ""
+	}
 	out, err := s.apply(ctx, by, "x.workflow.invoke", model.ChangeSet{Ops: ops}, meta, false)
 	if err != nil {
 		return workflowplugin.InvokeResult{}, err
@@ -704,6 +727,28 @@ func (s *Service) writeWorkflowClaimNextReceipt(ctx context.Context, by model.Pr
 	})
 }
 
+// legacyQueueIdentity is only available when the admitted typed scope is
+// the sealed successor of this provider's original project.
+func (s *Service) legacyQueueIdentity(ctx context.Context, by model.PrincipalRef, req ClaimNextRequest) (string, error) {
+	if req.Scope == nil {
+		return "", nil
+	}
+	r, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	route, err := s.workflowScopeRouteAt(ctx, r, *req.Scope)
+	if err != nil {
+		return "", err
+	}
+	if !route.legacy || route.partition != req.Project {
+		return "", nil
+	}
+	req.Scope = nil
+	return ClaimNextRequestIdentity(req)
+}
+
 // ReplayWorkflowClaimNext checks only the provider-owned durable receipt for
 // this exact selector. It is an optional adapter seam used by the guarded RPC
 // service before it walks the live ready set; a miss must never consume a new
@@ -731,6 +776,10 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	if err != nil {
 		return nil, false, failure("invalid_params", "invalid claimNext selector")
 	}
+	legacyIdentity, err := s.legacyQueueIdentity(ctx, by, req)
+	if err != nil {
+		return nil, false, err
+	}
 	meta.ClaimNextIdentity = identity
 	meta.Method = "bead.claimNext"
 	meta.Project = req.Project
@@ -741,7 +790,7 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	}
 	var retained bool
 	out, err := s.writeWorkflowClaimNextReceipt(ctx, by, model.Ref{}, meta, req.Scope, req.ScopeBudget, func(ctx context.Context, provider *workflowplugin.Provider) (workflowplugin.ClaimNextReceipt, bool, error) {
-		receipt, replayed, err := provider.ReplayClaimNextReceipt(ctx, by, req.Project, nil, meta)
+		receipt, replayed, err := provider.ReplayClaimNextReceipt(ctx, by, req.Project, nil, meta, legacyIdentity)
 		retained = replayed
 		if err == nil && !replayed {
 			// Discard any staged cleanup on a miss. An ordinary candidate
@@ -816,6 +865,24 @@ func (s *Service) claim(ctx context.Context, by model.PrincipalRef, req ClaimReq
 // advance to the next candidate. NullResult retains the cataloged JSON-null
 // outcome and its replay metadata when the ready set is empty at commit.
 func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRef, req ClaimNextRequest, meta model.WriteMeta) (*port.WriteOutcome, error) {
+	scope, err := model.EffectiveScope(ctx, req.Scope.Model())
+	if err != nil {
+		return nil, err
+	}
+	if scope != nil {
+		ctx = model.WithScope(ctx, *scope)
+	}
+	scope, err = model.EffectiveScope(ctx, meta.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if scope != nil {
+		if req.Scope == nil {
+			req.Scope = ScopeFromSelector(scope)
+		}
+		meta.Scope = scope
+		ctx = model.WithScope(ctx, *scope)
+	}
 	if err := s.admit(ctx, by); err != nil {
 		return nil, err
 	}
@@ -896,7 +963,10 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 	if providerReplay != nil {
 		return nil, providerReplay
 	}
-	stockPolicy := s.nativeWorkflowPolicy(ctx)
+	stockPolicy, err := s.nativeWorkflowPolicy(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if stockPolicy {
 		// The live walk can still end in a refusal. It only observes the
 		// provider, including when an ordinary candidate wins the queue.
@@ -1096,7 +1166,11 @@ func (s *Service) CommitClaimNextEmpty(ctx context.Context, by model.PrincipalRe
 		if !includeEphemeral {
 			return s.commitCoreClaimNextEmpty(ctx, by, req, meta, probe)
 		}
-		if s.nativeWorkflowPolicy(ctx) {
+		enforce, err := s.nativeWorkflowPolicy(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		if enforce {
 			// The final provider lookup can publish its own terminal receipt.
 			// Its project permit must still hold after the live queue walk.
 			ctx, err = s.authorizeNativeWorkflow(ctx, by, meta, port.AuthorizeBefore)
@@ -1146,6 +1220,13 @@ func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.Princip
 		// under the head lock. A replay skips the probe, so prove the retained
 		// image against the Writer's current, authorized receipt reader.
 		ref := model.RefByID(req.Scope.ID, model.Natural64(0))
+		if meta.Scope != nil && probe != nil {
+			generation, err := s.readbackPolicyGeneration(ctx)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+			ctx = driver.WithWorkflowScopeAuthority(ctx, s.workflowScopeGenerationCheck(generation))
+		}
 		ctx = pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
 			Commitment: meta.ScopeCommitment, ReplayOnly: probe == nil,
 			Locks: []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &ref}},
@@ -1164,6 +1245,9 @@ func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.Princip
 	})
 	if !ok {
 		return port.WriteOutcome{}, failure("internal_error", "writer does not support claimNext terminal probes")
+	}
+	if meta.Scope != nil {
+		meta.Project = ""
 	}
 	out, err := writer.ApplyClaimNextEmpty(ctx, by, model.ChangeSet{Ops: []model.Op{}}, meta, probe)
 	return out, mapped(err)
@@ -1245,6 +1329,14 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 			meta.ScopeCommitment = memberScopeIdentity(*req.Scope, req.ScopeBudget)
 		}
 		ctx = s.withMemberScope(ctx, meta, req.ID, *req.Scope, req.ScopeBudget, req.replayOnly)
+	}
+	if meta.Scope != nil {
+		generation, err := s.readbackPolicyGeneration(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		ctx = driver.WithWorkflowScopeAuthority(ctx, s.workflowScopeGenerationCheck(generation))
+		meta.Project = ""
 	}
 	return s.apply(ctx, by, method, cs, meta, outcomeRequired)
 }
@@ -1508,6 +1600,11 @@ func (s *Service) LinkWithOutcome(ctx context.Context, by model.PrincipalRef, re
 		if err := validateWorkflowWrite(req.To, req.Expect, meta); err != nil && workflowRef(req.To) {
 			return port.WriteOutcome{}, err
 		}
+		if marked, err := s.nodeIdentityEnabled(ctx); err != nil {
+			return port.WriteOutcome{}, err
+		} else if marked {
+			return s.scopedWorkflowRelation(ctx, by, req, workflowReq, meta, model.OpLink)
+		}
 		if s.workflow.CanPrepareOrdinaryOperations() {
 			return s.linkWorkflowChecked(ctx, by, req, workflowReq, meta)
 		}
@@ -1558,6 +1655,11 @@ func (s *Service) UnlinkWithOutcome(ctx context.Context, by model.PrincipalRef, 
 		}
 		if err := validateWorkflowWrite(req.To, req.Expect, meta); err != nil && workflowRef(req.To) {
 			return port.WriteOutcome{}, err
+		}
+		if marked, err := s.nodeIdentityEnabled(ctx); err != nil {
+			return port.WriteOutcome{}, err
+		} else if marked {
+			return s.scopedWorkflowRelation(ctx, by, req, workflowReq, meta, model.OpUnlink)
 		}
 		if err := s.validateWorkflowEndpoints(ctx, by, meta.Project, req.From, req.To); err != nil {
 			return port.WriteOutcome{}, err

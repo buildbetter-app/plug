@@ -233,6 +233,43 @@ func (p *Provider) ApplyAuthorizedItem(ctx context.Context, target model.Ref, op
 	return outcome, nil
 }
 
+// TerminalClosePartition finds the private partition of an exact owned
+// terminal receipt on the checkpoint already certified by the caller. The
+// actual close replay still validates the original request hash and grants.
+func (p *Provider) TerminalClosePartition(ctx context.Context, by model.PrincipalRef, target model.Ref, meta model.WriteMeta, expected driver.CheckpointExpectation) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	image, err := p.readPinnedImage(ctx)
+	if err != nil {
+		return "", err
+	}
+	if image.namespace != expected {
+		return "", driver.ErrCheckpointConflict
+	}
+	var partition string
+	for storedKey, receipt := range image.state.Receipts {
+		if receipt.Method != "bead.close" || receipt.Key != meta.IdempotencyKey || receipt.ItemID != target.ID || !receipt.Terminal ||
+			receipt.CloseScope == nil || meta.Scope == nil || *receipt.CloseScope != *meta.Scope || !p.receiptRetained(image.state, receipt) {
+			continue
+		}
+		candidate := meta
+		candidate.Project = receipt.Project
+		principal, hash, agent, project, key, err := p.receiptScope(by, candidate)
+		if err != nil {
+			return "", err
+		}
+		if key != storedKey || receipt.Principal != principal || receipt.PrincipalHash != hash || receipt.Agent != agent || receipt.Project != project ||
+			receipt.Plugin != p.plugin || receipt.Instance != p.instance || receipt.Incarnation != p.incarnation {
+			continue
+		}
+		if partition != "" && partition != project {
+			return "", driver.ErrCheckpointConflict
+		}
+		partition = project
+	}
+	return partition, nil
+}
+
 func (p *Provider) authorizationImage(value persisted, target model.Ref) (json.RawMessage, error) {
 	if item, ok := value.Items[target.ID]; ok {
 		return json.Marshal(p.itemViewIn(value, item))

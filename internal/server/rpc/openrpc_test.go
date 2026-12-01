@@ -20,7 +20,8 @@ import (
 var generatedOpenRPC []byte
 
 func TestGeneratedOpenRPCDeterminism(t *testing.T) {
-	s := server(t, registry(t), rpc.Config{})
+	r := registry(t)
+	s := server(t, r, rpc.Config{})
 	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
 	first, err := s.OpenRPC(context.Background(), by)
 	if err != nil {
@@ -42,6 +43,10 @@ func TestGeneratedOpenRPCDeterminism(t *testing.T) {
 		t.Fatal(err)
 	}
 	document, err := rpc.BootstrapOpenRPC(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err = published.AppendScopeCutover(document)
 	if err != nil || !bytes.Equal(document, generatedOpenRPC) {
 		t.Fatalf("OpenRPC artifact stale; regenerate with //internal/server/rpc/cmd/openrpcgen: %v", err)
 	}

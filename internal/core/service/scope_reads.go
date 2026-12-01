@@ -28,6 +28,21 @@ type ScopeSelector struct {
 	Nested   bool   `json:"nested,omitempty"`
 }
 
+// Model returns the public address without storage traversal options.
+func (s *ScopeSelector) Model() *model.ScopeSelector {
+	if s == nil {
+		return nil
+	}
+	return &model.ScopeSelector{Type: s.Type, ID: s.ID}
+}
+
+func ScopeFromSelector(s *model.ScopeSelector) *ScopeSelector {
+	if s == nil {
+		return nil
+	}
+	return &ScopeSelector{Type: s.Type, ID: s.ID}
+}
+
 // ScopeBudget bounds candidate materialization and dependency expansion. A
 // zero budget selects the conservative certified defaults.
 type ScopeBudget struct {
@@ -325,7 +340,7 @@ func (s *Service) withMemberScope(ctx context.Context, meta model.WriteMeta, mem
 	// Only an authenticated migration route can supply Writer grant context.
 	authProject, _ := s.scopeProjects.Project(scope.ID)
 	return pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
-		Member: member, Project: authProject, Commitment: meta.ScopeCommitment, ReplayOnly: replayOnly,
+		Member: member, Project: authProject, Scope: scope.Model(), Commitment: meta.ScopeCommitment, ReplayOnly: replayOnly,
 		Locks: []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &target}},
 		Recheck: func(ctx context.Context, r driver.Reader) error {
 			return s.scopeContainsMember(ctx, r, meta.Project, scope, member.ID, budget)

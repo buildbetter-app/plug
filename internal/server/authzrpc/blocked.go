@@ -15,7 +15,10 @@ func (s *GuardedService) Blocked(ctx context.Context, by model.PrincipalRef, req
 	if s == nil || s.delegate == nil || s.checker == nil {
 		return service.BlockedPage{}, hierarchyUnavailable()
 	}
-	ctx = withScopeAuthority(ctx, req.Scope)
+	ctx, err := withScopeAuthority(ctx, req.Scope)
+	if err != nil {
+		return service.BlockedPage{}, err
+	}
 	delegate, ok := s.delegate.(interface {
 		BlockedWithFilter(context.Context, model.PrincipalRef, service.ReadyRequest, service.ReadyAuthorizer) (service.BlockedPage, error)
 	})

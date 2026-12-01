@@ -46,7 +46,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	if s == nil || s.store == nil {
 		return BeadPage{}, failure("unsupported", "gate listing requires a query source")
 	}
-	if strings.TrimSpace(req.Project) == "" {
+	if model.ScopeFromContext(ctx) == nil && strings.TrimSpace(req.Project) == "" {
 		return BeadPage{}, failure("project_required", "supply a project")
 	}
 	if req.Limit < 0 {
@@ -220,6 +220,9 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 			bead.WorkflowRunID, err = visibleRun(bead.WorkflowRunID)
 			if err != nil {
 				return BeadPage{}, err
+			}
+			if req.Scope != nil {
+				bead.Project = ""
 			}
 			page.Items = append(page.Items, bead)
 		}

@@ -200,7 +200,7 @@ func TestMarkedViewUsesCurrentPointPolicyAndRequiresEventAuthority(t *testing.T)
 				t.Fatal(err)
 			}
 			defer rt.Close(context.Background())
-			c, err := client.New(inprocess.New(rt.RPC), "Current", "fixture")
+			c, err := client.NewScoped(inprocess.New(rt.RPC), model.ScopeSelector{Type: "group", ID: "scope-now"}, "fixture")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -762,7 +762,7 @@ func TestMarkedExplicitIDHistoryAdmitsOnlyBeadsAndPublicMemory(t *testing.T) {
 			})
 		}
 	})
-	c, err := client.New(inprocess.New(rt.RPC), "Current", "history-fixture")
+	c, err := client.New(inprocess.New(rt.RPC), "", "history-fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -852,7 +852,7 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer rt.Close(context.Background())
-		c, err := client.New(inprocess.New(rt.RPC), "Current", "fixture")
+		c, err := client.New(inprocess.New(rt.RPC), "", "fixture")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -870,7 +870,7 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close(context.Background())
-	c, err := client.New(inprocess.New(rt.RPC), "Current", "fixture")
+	c, err := client.New(inprocess.New(rt.RPC), "", "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -889,7 +889,7 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 			t.Fatalf("current denial of %q: %s (%v)", tc.deny, reply.JSON, err)
 		}
 	}
-	t.Run("from_origin_stops_at_rehearsal_migration", func(t *testing.T) {
+	t.Run("from_origin_skips_authenticated_migration", func(t *testing.T) {
 		denied = "gone-1"
 		generation++
 		position := coreevents.Position{Incarnation: proof.Commitment.Pins.Incarnation, Revision: model.Natural64(proof.Commitment.Revision)}
@@ -898,17 +898,26 @@ func TestMarkedEventListIntersectsPointPolicyForRetainedOwners(t *testing.T) {
 			len(sets[0].Changes) == 0 || !slices.Contains(sets[0].Changes[0].ChangedPaths, "*") {
 			t.Fatalf("expected a rehearsal migration without event descriptors: %v", err)
 		}
-		_, _, err = (events.HistoryMaterializer{Store: rt.Store}).MaterializeForRead(ctx, sets[0], 0)
-		if !errors.Is(err, driver.ErrUnsupported) || !strings.Contains(err.Error(), "committed changed path is not a JSON Pointer") {
-			t.Fatalf("unexpected migration event diagnostic: %v", err)
+		materializer := events.HistoryMaterializer{Store: rt.Store}
+		internal := 0
+		for i, change := range sets[0].Changes {
+			if change.Ref.ID != model.ScopeMigrationMarkerID && change.Ref.ID != model.ScopeMigrationMappingID {
+				continue
+			}
+			internal++
+			_, _, err := materializer.MaterializeForRead(ctx, sets[0], i)
+			if !errors.Is(err, coreevents.ErrInternalChange) {
+				t.Fatalf("unauthenticated internal migration change %s: %v", change.Ref.ID, err)
+			}
+		}
+		if internal != 2 {
+			t.Fatalf("expected two internal migration changes, got %d", internal)
 		}
 		var out bytes.Buffer
 		session := cli.Session{Client: c, Out: &out, Err: io.Discard}
 		err = session.Run(rpc.WithPrincipal(ctx, by), []string{"events", "export", "--event", "bead.created", "--page-size", "1"})
-		var failure *wire.Error
-		if !errors.As(err, &failure) || failure.Data.Code != "internal_error" ||
-			!bytes.Contains(out.Bytes(), []byte("bead/task-1")) || bytes.Contains(out.Bytes(), []byte(denied)) {
-			t.Fatalf("expected export to stop after authorized pre-migration events: %v", err)
+		if err != nil || !bytes.Contains(out.Bytes(), []byte("bead/task-1")) || bytes.Contains(out.Bytes(), []byte(denied)) || bytes.Contains(out.Bytes(), []byte(model.ScopeMigrationMarkerID)) {
+			t.Fatalf("authenticated migration export: %s, %v", out.Bytes(), err)
 		}
 	})
 }
@@ -974,7 +983,7 @@ func TestMarkedCLIEventExportChecksBothMembershipEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := client.New(inprocess.New(rt.RPC), "Current", "export")
+	c, err := client.New(inprocess.New(rt.RPC), "", "export")
 	if err != nil {
 		t.Fatal(err)
 	}

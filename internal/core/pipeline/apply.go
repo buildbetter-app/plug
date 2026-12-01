@@ -156,7 +156,7 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 		}
 		meta.Scope = &selected
 	}
-	if meta.Scope != nil && (meta.Project != "" || memoryMethod(meta.Method) || len(cs.Ops) == 0) {
+	if meta.Scope != nil && (meta.Project != "" || memoryMethod(meta.Method) || len(cs.Ops) == 0 && meta.Method != "bead.claimNext") {
 		return port.WriteOutcome{}, failure(model.CodeUnsupported, "typed scope requires an ordinary graph transaction without legacy project metadata")
 	}
 	if meta.Return == "" {
@@ -182,7 +182,7 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 	if err != nil {
 		return port.WriteOutcome{}, failure("invalid_params", err.Error())
 	}
-	if err := bindCreationScopes(cs, meta.Scope); err != nil {
+	if err := bindCreationScopes(cs, meta.Scope, meta.Method); err != nil {
 		return port.WriteOutcome{}, err
 	}
 	by, err = clone(by)
@@ -860,6 +860,9 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if p.workflowHeadFence && head != p.proposal.BaseRevision {
 		return model.Commit{}, errStale
 	}
+	if err := driver.CheckWorkflowScopeFence(ctx, tx, head); err != nil {
+		return model.Commit{}, err
+	}
 	providerAllocation, err := driver.StageProviderIdentities(ctx, tx, move, head)
 	if err != nil {
 		return model.Commit{}, err
@@ -983,6 +986,9 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		if err != nil {
 			return model.Commit{}, err
 		}
+		if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+			return model.Commit{}, err
+		}
 		commit, err := noop.CommitNoop(ctx, driver.ChangesetHeader{AttemptID: attemptID, Incarnation: p.snapshot.Snapshot().Incarnation, Kind: kind, Time: w.cfg.now().UTC(), Principal: by, IdempotencyKey: meta.IdempotencyKey, Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: hash, Response: response, LockKeys: keys})
 		if unknown, ok := driver.Indeterminate(err); ok {
 			return model.Commit{}, unknown
@@ -1064,6 +1070,9 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 		if err := tx.BumpReadFacts(ctx, []driver.ReadFact{GraphValidityReadFact}); err != nil {
 			return model.Commit{}, err
 		}
+	}
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		return model.Commit{}, err
 	}
 	entry, err := tx.Commit(ctx, driver.ChangesetHeader{AttemptID: attemptID, Incarnation: p.snapshot.Snapshot().Incarnation, Kind: kind, Time: w.cfg.now().UTC(), Principal: by, Chain: chain, IdempotencyKey: meta.IdempotencyKey, Method: meta.Method, AgentLabel: meta.AgentLabel, RequestHash: hash, ScopeCommitment: selectedClaimNextScope(meta), Response: commit, ResponsePending: len(p.changed) != 0 && len(w.cfg.posts) > 0, ProviderAllocation: providerAllocation, Allocations: p.allocations, Mutators: p.mutators, Changes: changes, Events: events, LockKeys: keys})
 	if err != nil {

@@ -36,7 +36,16 @@ func reportClient(t *testing.T, svc *service.Service, incarnation, project strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := client.New(inprocess.New(server), project, "fixture")
+	var c *client.Client
+	marked, err := server.ScopeSelectorsEnabled(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if marked && project != "" {
+		c, err = client.NewScoped(inprocess.New(server), model.ScopeSelector{Type: "group", ID: "scope-now"}, "fixture")
+	} else {
+		c, err = client.New(inprocess.New(server), project, "fixture")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,9 +164,17 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 	var unavailable string
 	svc := service.New(store, lease, pipeline.New(store, lease), service.WithOntology(installed), service.WithWorkflow(provider),
 		service.WithWorkflowOntologySource(service.StaticOntologySource(ref("ontology/test")), false),
+		service.WithReadPolicyGeneration(func(context.Context) (uint64, error) { return 0, nil }),
 		service.WithMemoryReadAuthorizer(service.MemoryReadAuthorizerFunc(func(_ context.Context, who model.PrincipalRef, memory service.Memory) (bool, error) {
 			return who.ID == by.ID && memory.Key != "denied-memory", nil
 		})),
+		service.WithNodeWriteReferenceAccess(func(_ context.Context, who model.PrincipalRef, current driver.Reader, target model.Ref, method string) error {
+			if who.ID == by.ID && current.Snapshot().At != nil && method == "bead.link" &&
+				(target.ID == issued.Items[0].ID || target.ID == issued.Items[1].ID) {
+				return nil
+			}
+			return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+		}),
 		service.WithNodeReferenceAccess("", func(_ context.Context, who model.PrincipalRef, current driver.Reader, target model.Ref) error {
 			checks[target.ID]++
 			if who.ID != by.ID || current.Snapshot().At == nil {
@@ -310,11 +327,11 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 		}
 		clear(checks)
 		params := map[string]any{"includeTracks": true}
-		// Migrated ordinary rows have no legacy project anchor. They still
-		// participate in topology and every hydrated member needs a decision.
+		// The ordinary cycle is anchored by certified scope membership, and
+		// both hydrated members still need current point decisions.
 		got, err := scoped.Call(caller, "bead.cycles", params, "")
 		var result service.CyclesResult
-		if err != nil || json.Unmarshal(got.JSON, &result) != nil || !result.CycleCount.IsZero() || checks[parent] == 0 || checks[neighbor] == 0 {
+		if err != nil || json.Unmarshal(got.JSON, &result) != nil || result.CycleCount != "1" || len(result.Items) != 1 || checks[parent] == 0 || checks[neighbor] == 0 {
 			t.Fatalf("marked ordinary graph: %s checks=%v err=%v", got.JSON, checks, err)
 		}
 		unavailable = parent
@@ -324,6 +341,8 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 			t.Fatalf("unavailable ordinary policy: %s %v", got.JSON, err)
 		}
 		unavailable = ""
+		// Hide the ordinary cycle when checking the separate workflow cycle.
+		denied[parent], denied[neighbor] = true, true
 		for _, stage := range []string{"readable", "partial", "wholly_hidden"} {
 			denied[second], denied[first] = stage != "readable", stage == "wholly_hidden"
 			point, err := scoped.Call(caller, "bead.get", map[string]any{"id": model.NodeRefByID(second)}, "")
@@ -356,10 +375,13 @@ func TestMarkedBriefAndCyclePointAuthority(t *testing.T) {
 		}
 		clear(denied)
 		denied[first], denied[second] = true, true
+		denied[parent], denied[neighbor] = true, true
 		checkCycle(t, anchor, child)
 		denied[child] = true
 		checkCycle(t, anchor)
 		denied[child], denied[anchor] = false, true
+		checkCycle(t, child)
+		denied[child] = true
 		checkCycle(t)
 	})
 }

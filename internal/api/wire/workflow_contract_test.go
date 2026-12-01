@@ -43,6 +43,35 @@ func TestWorkflowInvocationResultSchemasSeparatePermanentAndEphemeral(t *testing
 	}
 }
 
+func TestScopedWorkflowDemoteResultSchema(t *testing.T) {
+	c, err := NodeCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	method, ok := c.Descriptor("x.workflow.run.demote")
+	if !ok {
+		t.Fatal("workflow demote descriptor is missing")
+	}
+	run := `"run":{"id":"workflow:run/one","mode":"ephemeral","state":"active"}`
+	item := `"item":{"id":"workflow:item/one","runId":"workflow:run/one","label":"one","title":"demoted","type":"issue","status":"todo","plane":"ephemeral","kind":"workflow.item","plugin":"workflow","revision":1}`
+	for _, tc := range []struct {
+		name, result string
+		valid        bool
+	}{
+		{"full redacted result", `{` + run + `,` + item + `}`, true},
+		{"privacy fallback", `{}`, true},
+		{"visible item only", `{` + item + `}`, true},
+		{"private run project", `{` + strings.Replace(run, `{"id"`, `{"project":"Current","id"`, 1) + `,` + item + `}`, false},
+		{"private item project", `{` + run + `,` + strings.Replace(item, `{"id"`, `{"project":"Current","id"`, 1) + `}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := c.ValidateResult(method, []byte(tc.result)); (err == nil) != tc.valid {
+				t.Fatalf("valid=%v result=%s error=%v", tc.valid, tc.result, err)
+			}
+		})
+	}
+}
+
 func TestWorkflowSchemasMatchCanonicalOpenRPC(t *testing.T) {
 	path := filepath.Join(os.Getenv("TEST_SRCDIR"), os.Getenv("TEST_WORKSPACE"), "engdocs/design/plug/contracts/openrpc.json")
 	raw, err := os.ReadFile(path)

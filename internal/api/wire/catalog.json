@@ -19572,5 +19572,446 @@
       "sourcePersistence": "Persist sourceAllocator unchanged in the restore receipt and project metadata key plug.restore.sourceAllocator."
     },
     "consumerProof": "Contract/schema checks do not qualify host admission, converter round-trip, storage/recovery, or UI rendering; those owners must supply exact-head runtime evidence."
+  },
+  "x-scope-cutover": {
+    "activation": "Verified durable migration marker at serving startup.",
+    "components": {
+      "schemas": {
+        "ScopeSelector": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "ScopedMeta": {
+          "type": "object",
+          "description": "Per-call transport metadata. Identity is never accepted here.",
+          "properties": {
+            "idempotencyKey": {
+              "type": "string",
+              "minLength": 16,
+              "description": "At least 128 bits of caller or SDK randomness for writes."
+            },
+            "deadlineMs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "traceparent": {
+              "type": "string"
+            },
+            "dryRun": {
+              "type": "boolean"
+            },
+            "return": {
+              "type": "string",
+              "enum": [
+                "full",
+                "minimal"
+              ]
+            },
+            "agent": {
+              "type": "string",
+              "description": "Unverified client label used only to scope anonymous leases and idempotency."
+            },
+            "replayed": {
+              "type": "boolean",
+              "readOnly": true
+            },
+            "scope": {
+              "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
+            }
+          },
+          "additionalProperties": false
+        },
+        "ScopedWorkflowItem": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "runId": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "plane": {
+              "type": "string",
+              "enum": [
+                "permanent",
+                "ephemeral"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "plugin": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "claim": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "comments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "labels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "metadata": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "parent": {
+              "$ref": "#/components/schemas/Ref"
+            },
+            "links": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/WorkflowRelationView"
+              }
+            },
+            "blocked": {
+              "type": "boolean"
+            },
+            "childCounter": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "required": [
+            "id",
+            "label",
+            "title",
+            "type",
+            "status",
+            "plane",
+            "kind",
+            "revision"
+          ],
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^workflow:item/."
+                },
+                "runId": {
+                  "type": "string",
+                  "pattern": "^workflow:run/."
+                },
+                "plane": {
+                  "const": "ephemeral"
+                },
+                "kind": {
+                  "const": "workflow.item"
+                },
+                "plugin": {
+                  "const": "workflow"
+                }
+              },
+              "required": [
+                "runId",
+                "plugin"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "plane": {
+                  "const": "permanent"
+                },
+                "kind": {
+                  "const": "bead"
+                },
+                "runId": {
+                  "const": ""
+                },
+                "plugin": {
+                  "const": ""
+                }
+              }
+            }
+          ],
+          "additionalProperties": false
+        },
+        "ScopedWorkflowRun": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "permanent",
+                "ephemeral"
+              ]
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "active",
+                "completed"
+              ]
+            },
+            "owner": {
+              "type": "string"
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "id",
+            "mode",
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        "ScopedWorkflowInvokeResult": {
+          "type": "object",
+          "properties": {
+            "plane": {
+              "type": "string",
+              "enum": [
+                "permanent",
+                "ephemeral"
+              ]
+            },
+            "run": {
+              "$ref": "#/x-scope-cutover/components/schemas/ScopedWorkflowRun"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/x-scope-cutover/components/schemas/ScopedWorkflowItem"
+              }
+            }
+          },
+          "required": [
+            "plane",
+            "items"
+          ],
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "plane": {
+                  "const": "permanent"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "plane": {
+                        "const": "permanent"
+                      }
+                    }
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "plane": {
+                  "const": "ephemeral"
+                },
+                "run": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^workflow:run/."
+                    },
+                    "mode": {
+                      "const": "ephemeral"
+                    }
+                  }
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "plane": {
+                        "const": "ephemeral"
+                      }
+                    }
+                  }
+                }
+              },
+              "required": [
+                "run"
+              ]
+            }
+          ],
+          "additionalProperties": false
+        }
+      },
+      "errors": {
+        "ScopeSelectorRemoved": {
+          "code": -32059,
+          "message": "project selector has been removed",
+          "data": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "scope_selector_removed"
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "retryAfterMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "hint": {
+                "type": "string"
+              },
+              "traceId": {
+                "type": "string"
+              },
+              "details": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "replacement": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "input",
+                  "replacement"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "code",
+              "retryable",
+              "details"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "ScopeSelectorRequired": {
+          "code": -32060,
+          "message": "a typed scope selector is required",
+          "data": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "scope_selector_required"
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "retryAfterMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "hint": {
+                "type": "string"
+              },
+              "traceId": {
+                "type": "string"
+              },
+              "details": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "required": [
+              "code",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    "request": {
+      "selector": "_meta.scope",
+      "cli": "--scope <type>/<id>",
+      "removed": [
+        "_meta.project",
+        "--project",
+        "presence.list project"
+      ]
+    },
+    "results": {
+      "server.hello": {
+        "defaultScope": {
+          "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
+        }
+      },
+      "node.capabilities": {
+        "typedScopeSelectors": {
+          "const": true
+        },
+        "defaultScope": {
+          "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
+        }
+      },
+      "presence.list": {
+        "scope": {
+          "$ref": "#/x-scope-cutover/components/schemas/ScopeSelector"
+        }
+      },
+      "x.workflow.invoke": {
+        "$ref": "#/x-scope-cutover/components/schemas/ScopedWorkflowInvokeResult"
+      }
+    }
   }
 }

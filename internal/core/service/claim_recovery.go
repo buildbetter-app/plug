@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
@@ -30,8 +29,8 @@ func (s *Service) ReleaseWithOutcome(ctx context.Context, by model.PrincipalRef,
 	if err := s.admit(ctx, by); err != nil {
 		return port.WriteOutcome{}, err
 	}
-	if strings.TrimSpace(meta.Project) == "" {
-		return port.WriteOutcome{}, failure("project_required", "supply a project")
+	if err := s.requirePointWriteSelector(ctx, meta); err != nil {
+		return port.WriteOutcome{}, err
 	}
 	writer, ok := s.writer.(claimReleaseWriter)
 	if !ok {

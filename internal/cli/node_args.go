@@ -178,6 +178,9 @@ func (s *Session) resolveNodeArguments(ctx context.Context, cmd Command) error {
 
 // The probe carries no target. Legacy ledgers do not bind this method.
 func (s *Session) scalarWriteReferences(ctx context.Context) (bool, error) {
+	if s.scalarReferences != nil {
+		return *s.scalarReferences, nil
+	}
 	_, err := s.Client.Call(ctx, "node.capabilities", nil, "")
 	if err != nil {
 		var refusal *wire.Error

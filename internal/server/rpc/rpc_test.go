@@ -267,9 +267,13 @@ func TestTypedScopeAdmissionFollowsMigratedRuntime(t *testing.T) {
 	requireCode(t, call(t, s, ctx, "bead.ready", params), "invalid_params")
 	probe.enabled = true
 	checkDiscovery(true)
-	for _, invalid := range []string{
+	for _, removed := range []string{
 		`{"_meta":{"scope":{"type":"team","id":"team-a"},"project":"unrelated"}}`,
 		`{"_meta":{"scope":{"type":"team","id":"team-a"},"project":""}}`,
+	} {
+		requireCode(t, call(t, s, ctx, "bead.ready", removed), "scope_selector_removed")
+	}
+	for _, invalid := range []string{
 		`{"_meta":{"scope":{"type":"team","id":"team-a","relation":"member"}}}`,
 		`{"_meta":{"scope":{"type":"team","id":"team-a","nested":false}}}`,
 	} {

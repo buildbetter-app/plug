@@ -33,6 +33,10 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
+	document, err = catalog.AppendScopeCutover(document)
+	if err != nil {
+		fail(err)
+	}
 	if *output == "" {
 		_, err = os.Stdout.Write(document)
 	} else {

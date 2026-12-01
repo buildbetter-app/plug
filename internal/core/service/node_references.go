@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
@@ -372,30 +374,54 @@ func (s *Service) publicNodeReadAccess(_ context.Context, by model.PrincipalRef,
 	return nil
 }
 
-// ResolveScopeOverlay verifies both scope activity and current access before a
-// caller can use the workflow this node supplies to its members.
-func (s *Service) ResolveScopeOverlay(ctx context.Context, by model.PrincipalRef, r driver.Reader, target model.ScopeSelector) (string, error) {
-	if err := target.Validate(); err != nil {
-		return "", failure("invalid_params", err.Error())
+// ScopePolicyAt exposes the certified graph policy at the supplied snapshot.
+func (s *Service) ScopePolicyAt(ctx context.Context, r driver.Reader) (*scopemigration.PolicyView, error) {
+	view, err := scopemigration.PolicyAt(ctx, s.store, r)
+	if errors.Is(err, scopeclosure.ErrBudget) {
+		return nil, failure("scope_too_large", "scope exceeds the closure bound")
 	}
-	if err := s.authorizeNodeReference(ctx, by, r, model.RefByID(target.ID, "0")); err != nil {
+	if err != nil {
+		return nil, mapped(err)
+	}
+	return view, nil
+}
+
+// AuthorizeScopeAt checks the selected node under current policy. Event replay
+// can separately decide whether to allow the change that deactivated it.
+func (s *Service) AuthorizeScopeAt(ctx context.Context, by model.PrincipalRef, r driver.Reader, target model.ScopeSelector) error {
+	if _, err := model.EffectiveScope(ctx, &target); err != nil {
+		return err
+	}
+	return s.authorizeNodeReference(model.WithScope(ctx, target), by, r, model.RefByID(target.ID, "0"))
+}
+
+func (s *Service) ResolveScopeOverlay(ctx context.Context, by model.PrincipalRef, r driver.Reader, target model.ScopeSelector) (string, error) {
+	_, node, err := s.activeScopeAt(ctx, by, r, target)
+	if err != nil {
 		return "", err
 	}
-	view, err := scopemigration.PolicyAt(ctx, s.store, r)
+	return node.Overlay, nil
+}
+
+func (s *Service) activeScopeAt(ctx context.Context, by model.PrincipalRef, r driver.Reader, target model.ScopeSelector) (*scopemigration.PolicyView, scopeclosure.Node, error) {
+	if err := s.AuthorizeScopeAt(ctx, by, r, target); err != nil {
+		return nil, scopeclosure.Node{}, err
+	}
+	view, err := s.ScopePolicyAt(ctx, r)
 	if err != nil {
-		return "", mapped(err)
+		return nil, scopeclosure.Node{}, err
 	}
 	if view == nil {
-		return "", failure(model.CodeUnsupported, "the typed scope contract requires a published migration")
+		return nil, scopeclosure.Node{}, failure(model.CodeUnsupported, "the typed scope contract requires a published migration")
 	}
 	node, err := view.Target(ctx, target)
 	if errors.Is(err, scopeclosure.ErrInvalid) || errors.Is(err, driver.ErrNotFound) {
-		return "", failure("not_found", "scope was not found")
+		return nil, scopeclosure.Node{}, failure("not_found", "scope was not found")
 	}
 	if err != nil {
-		return "", mapped(err)
+		return nil, scopeclosure.Node{}, mapped(err)
 	}
-	return node.Overlay, nil
+	return view, node, nil
 }
 
 func (s *Service) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, target model.ScopeSelector) error {
@@ -406,4 +432,150 @@ func (s *Service) CheckScopeAccess(ctx context.Context, by model.PrincipalRef, t
 	defer r.Close()
 	_, err = s.ResolveScopeOverlay(ctx, by, r, target)
 	return err
+}
+
+// requirePointWriteSelector admits the selector shape for an ordinary point
+// write. The Writer authorizes the immutable target with this scope in its
+// proposal, including for principals that cannot read the target or scope.
+func (s *Service) requirePointWriteSelector(ctx context.Context, meta model.WriteMeta) error {
+	if strings.TrimSpace(meta.Project) != "" {
+		return nil
+	}
+	if meta.Scope != nil {
+		if err := meta.Scope.Validate(); err != nil {
+			return failure("invalid_params", err.Error())
+		}
+	}
+	marked, err := s.nodeIdentityEnabled(ctx)
+	if err != nil {
+		return err
+	}
+	if !marked {
+		return failure("project_required", "supply a project")
+	}
+	return nil
+}
+
+// ScopeWorkflowProject routes an admitted selector to its private provider
+// partition. Reads check scope access here. Native writes authorize the
+// actual proposed changes independently before publishing.
+func (s *Service) ScopeWorkflowProject(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector) (string, error) {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return "", err
+	}
+	defer current.Close()
+	enforce, err := s.nativeWorkflowPolicy(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !enforce || driver.PublicationMethod(ctx) == "" || driver.PublicationMethod(ctx) == "bead.get" {
+		if err := s.AuthorizeScopeAt(ctx, by, current, scope); err != nil {
+			return "", err
+		}
+	}
+	return s.WorkflowPartitionAt(ctx, current, scope)
+}
+
+// CheckPresenceScope admits the target and returns readable graph members plus
+// a publication check. The check reauthorizes the target and admitted members
+// and rejects changed graph or provider state without rebuilding the closure.
+func (s *Service) CheckPresenceScope(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, refs []model.Ref) (map[string]bool, func(context.Context) error, error) {
+	requested := make(map[string]model.Ref, len(refs))
+	for _, ref := range refs {
+		if !ref.IsID() || !ref.Branch.IsZero() || ref.ID == "" {
+			return nil, nil, failure("invalid_params", "presence membership requires an immutable branch-zero resource")
+		}
+		requested[ref.ID] = ref
+	}
+	if _, err := model.EffectiveScope(ctx, &scope); err != nil {
+		return nil, nil, err
+	}
+	ctx = model.WithScope(ctx, scope)
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer current.Close()
+	policy, _, err := s.activeScopeAt(ctx, by, current, scope)
+	if err != nil {
+		return nil, nil, err
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return nil, nil, mapped(err)
+	}
+	snapshot := current.Snapshot()
+	if snapshot.At == nil || meta.Head != *snapshot.At || meta.Incarnation != snapshot.Incarnation {
+		return nil, nil, failure("busy", "scope membership changed during presence read")
+	}
+	head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: *snapshot.At}
+	inventory := policy.Inventory()
+	allowed := make(map[string]bool, len(requested))
+	members := make([]model.Ref, 0, len(requested))
+	for id, ref := range requested {
+		if id == scope.ID {
+			allowed[id] = true
+			continue
+		}
+		member, err := policy.Contains(ctx, scope, id)
+		if err != nil {
+			return nil, nil, mapped(err)
+		}
+		if !member {
+			continue
+		}
+		if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+			var refused *model.Error
+			if errors.As(err, &refused) && refused.Data.Code == "not_found" {
+				continue
+			}
+			return nil, nil, err
+		}
+		allowed[id] = true
+		members = append(members, ref)
+	}
+	return allowed, func(ctx context.Context) error {
+		return s.checkPresenceSnapshot(ctx, by, scope, members, head, inventory)
+	}, nil
+}
+
+func (s *Service) checkPresenceSnapshot(ctx context.Context, by model.PrincipalRef, scope model.ScopeSelector, members []model.Ref, head driver.CoreSnapshotExpectation, inventory map[string]uint64) error {
+	current, err := s.reader(ctx, by, nil)
+	if err != nil {
+		return err
+	}
+	defer current.Close()
+	view := current.Snapshot()
+	changed := failure("busy", "scope membership changed during presence read")
+	if view.At == nil || *view.At != head.Head || view.Incarnation != head.Incarnation {
+		return changed
+	}
+	if err := s.authorizeNodeReference(ctx, by, current, model.RefByID(scope.ID, "0")); err != nil {
+		return err
+	}
+	for _, ref := range members {
+		if err := s.authorizeNodeReference(ctx, by, current, ref); err != nil {
+			var refused *model.Error
+			if errors.As(err, &refused) && refused.Data.Code == "not_found" {
+				return failure("busy", "member authorization changed during presence read")
+			}
+			return err
+		}
+	}
+	policy, err := s.ScopePolicyAt(ctx, current)
+	if err != nil {
+		return err
+	}
+	if policy == nil || !maps.Equal(policy.Inventory(), inventory) {
+		return changed
+	}
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return mapped(err)
+	}
+	if meta.Head != head.Head || meta.Incarnation != head.Incarnation || meta.StoreID != head.StoreID {
+		return changed
+	}
+	return s.admit(ctx, by)
 }

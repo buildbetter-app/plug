@@ -1116,3 +1116,47 @@ func TestViewNativeBootstrapUsesDefaultOnlyBeforeInstall(t *testing.T) {
 	seed(conformance.FixtureChange{Ref: source, Kind: "ontology", Op: model.OpDelete})
 	check(cfg, "invalid_params")
 }
+
+func TestTypedScopeCompilesAndDoesNotActivateOnLegacyView(t *testing.T) {
+	scope := coreevents.ScopeSelector{Type: "workspace", ID: "team/1"}
+	terms, err := parseLabelQuery("scope=workspace/team/1 AND type=issue", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, terms, err := viewScope(&scope, "", terms)
+	if err != nil || selected == nil || *selected != scope || len(terms) != 1 || terms[0].key != "type" {
+		t.Fatalf("compiled membership = %+v, %+v, %v", selected, terms, err)
+	}
+	if _, _, err := viewScope(&scope, "legacy", nil); err == nil {
+		t.Fatal("mixed project and typed scope accepted")
+	}
+	ctx := context.Background()
+	by := model.PrincipalRef{Kind: "user", ID: "reader"}
+	store := &syntheticStore{meta: driver.Meta{Incarnation: "scope-view", Head: model.Natural64(1)}}
+	def := Definition{Filter: &Filter{Query: "scope=workspace/team/1"}}
+	svc, err := New(store, &testLease{lost: make(chan struct{})}, Config{
+		Views: savedViewMap{"scoped": def},
+		ScopeView: func(context.Context, model.PrincipalRef, driver.Reader, driver.Reader, coreevents.ScopeSelector, int) (ScopeViewResult, error) {
+			t.Fatal("unmarked reader entered typed membership")
+			return ScopeViewResult{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var typed *model.Error
+	for _, query := range []string{
+		"scope=workspace/team/1",
+		"scope=workspace/team/1 OR type=issue",
+		"scope=workspace/id AND",
+	} {
+		_, err = svc.Run(ctx, by, RunRequest{Definition: &Definition{Filter: &Filter{Query: query}}})
+		if !errors.As(err, &typed) || typed.Data.Code != "unknown_field" || typed.Data.Hint != "view query field is not supported: scope" {
+			t.Fatalf("unmarked scope query %q = %v", query, err)
+		}
+	}
+	_, err = svc.WatchBinding(ctx, by, "scoped")
+	if !errors.As(err, &typed) || typed.Data.Code != "unknown_field" {
+		t.Fatalf("unmarked scope watch = %v", err)
+	}
+}

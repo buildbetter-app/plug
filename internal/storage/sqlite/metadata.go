@@ -217,7 +217,14 @@ func (s *Store) SaveCheckpointAtHead(ctx context.Context, lease driver.ActiveLea
 		}
 		// saveCheckpoint owns BEGIN IMMEDIATE and the active lease fence.
 		// No ordinary commit can change this head until checkpoint publication.
-		return head.Check(meta)
+		if err := head.Check(meta); err != nil {
+			return err
+		}
+		inventory, err := driver.WorkflowScopeInventory(ctx, head)
+		if err != nil || inventory == nil {
+			return err
+		}
+		return sourceindex.SQLite.FencePropertyInventory(ctx, c, inventory)
 	})
 }
 
@@ -293,6 +300,9 @@ func (s *Store) saveCheckpoint(ctx context.Context, value driver.ActiveLease, ke
 			if err := sourceindex.SQLite.VerifyReceiptPublication(ctx, c, meta, key, &current, result); err != nil {
 				return err
 			}
+		}
+		if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+			return err
 		}
 		_, err = c.ExecContext(ctx, `INSERT INTO checkpoints(key,generation,payload) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET generation=excluded.generation,payload=excluded.payload`, key, revKey(expected+1), payload)
 		return err

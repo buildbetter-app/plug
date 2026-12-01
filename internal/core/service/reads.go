@@ -326,6 +326,13 @@ func pageOptions(project, viewID, cursor string, filter *Filter, limit int) (int
 	return limit, nil
 }
 
+func pageProject(ctx context.Context, project string) string {
+	if scope := model.ScopeFromContext(ctx); project == "" && scope != nil {
+		return scope.ID
+	}
+	return project
+}
+
 // For an already selected typed scope the membership edges supply the
 // partition. Historical unscoped requests still use the stored project.
 func matchesFilterSurface(row storedBead, project string, scope *ScopeSelector, filter *Filter, ready bool) bool {
@@ -1192,7 +1199,7 @@ func (s *Service) ReadyWithFilter(ctx context.Context, by model.PrincipalRef, re
 }
 
 func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req ReadyRequest, restartOnRevision bool) (BeadPage, error) {
-	limit, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, req.Limit)
+	limit, err := pageOptions(pageProject(ctx, req.Project), req.ViewID, req.Cursor, req.Filter, req.Limit)
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1204,6 +1211,11 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 		return BeadPage{}, err
 	}
 	defer r.Close()
+	if req.Scope != nil && !req.claimNext {
+		if err := s.AuthorizeScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
+			return BeadPage{}, err
+		}
+	}
 	rules := s.readyRules(ctx, r, s.ontology)
 	effective, err := rules.selectProject(req.Project, req.Filter)
 	if err != nil {
@@ -1527,7 +1539,7 @@ func (s *Service) ClaimNextReadyPage(ctx context.Context, by model.PrincipalRef,
 // ClaimNext's terminal transaction probe uses this to inspect the same fresh
 // write snapshot after head acquisition without opening a second reader.
 func (s *Service) ReadyCandidates(ctx context.Context, by model.PrincipalRef, req ReadyRequest, reader driver.Reader) ([]Bead, error) {
-	if _, err := pageOptions(req.Project, req.ViewID, req.Cursor, req.Filter, 1000); err != nil {
+	if _, err := pageOptions(pageProject(ctx, req.Project), req.ViewID, req.Cursor, req.Filter, 1000); err != nil {
 		return nil, err
 	}
 	if reader == nil {
@@ -1570,7 +1582,10 @@ func (s *Service) ReadyCandidates(ctx context.Context, by model.PrincipalRef, re
 }
 
 func (s *Service) History(ctx context.Context, by model.PrincipalRef, req HistoryRequest) (BeadPage, error) {
-	limit, err := s.pageOptions(req.Project, "", req.Cursor, req.Filter, req.Limit)
+	limit, err := pageOptions(pageProject(ctx, req.Project), "", req.Cursor, req.Filter, req.Limit)
+	if model.ScopeFromContext(ctx) == nil && err == nil {
+		err = s.validateLegacyFilter(req.Project, req.Filter)
+	}
 	if err != nil {
 		return BeadPage{}, err
 	}
@@ -1593,9 +1608,18 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		return BeadPage{}, err
 	}
 	defer r.Close()
+	scope := model.ScopeFromContext(ctx)
+	useScopeIndex := req.Scope != nil
+	if scope != nil {
+		epoch, err := s.identityVerifier.Epoch(ctx, r)
+		if err != nil {
+			return BeadPage{}, mapped(err)
+		}
+		useScopeIndex = epoch != nil && req.Scope != nil
+	}
 	var graph map[string]storedBead
 	var scopeCommitment string
-	if req.Scope != nil {
+	if useScopeIndex {
 		selected, selectErr := s.selectScope(ctx, r, req.Project, req.Scope, req.ScopeBudget, true)
 		if selectErr != nil {
 			return BeadPage{}, selectErr
@@ -1613,12 +1637,23 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		return BeadPage{}, err
 	}
 	var current driver.Reader
-	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked {
+	if _, marked := ctx.Value(nodeReferenceCallerKey{}).(*nodeReferenceCaller); marked || scope != nil {
 		current, err = s.reader(ctx, by, nil)
 		if err != nil {
 			return BeadPage{}, err
 		}
 		defer current.Close()
+	}
+	var currentPolicy *scopemigration.PolicyView
+	if scope != nil {
+		var target scopeclosure.Node
+		currentPolicy, target, err = s.activeScopeAt(ctx, by, current, *scope)
+		if err != nil {
+			return BeadPage{}, err
+		}
+		if err := checkLegacyFilter(currentPolicy.Ontology.Effective(target.Overlay), req.Filter); err != nil {
+			return BeadPage{}, err
+		}
 	}
 	read, closeRead := s.nodeRelationAccess(ctx, by)
 	defer closeRead()
@@ -1627,6 +1662,12 @@ func (s *Service) History(ctx context.Context, by model.PrincipalRef, req Histor
 		row := graph[id]
 		if (parents != nil && !parents[id]) || !matchesFilterSurface(row, req.Project, req.Scope, req.Filter, false) {
 			continue
+		}
+		if scope != nil && !useScopeIndex {
+			target, found := currentPolicy.SourceScope(row.doc.Project)
+			if !found || target.ID != scope.ID {
+				continue
+			}
 		}
 		bead, err := beadValue(row)
 		if err != nil {

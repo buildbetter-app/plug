@@ -143,9 +143,7 @@ func newServer(ctx context.Context, registry *Registry, config Config, bindForLe
 		if err := marked.registry.Register("node.resolve", marked.resolveScalar); err != nil {
 			return nil, err
 		}
-		if err := marked.registry.Register("node.capabilities", func(context.Context, Call) (any, error) {
-			return map[string]bool{"scalarWriteReferences": true}, nil
-		}); err != nil {
+		if err := marked.registry.Register("node.capabilities", marked.nodeCapabilities); err != nil {
 			return nil, err
 		}
 		if err := marked.registerDiscovery(); err != nil {
@@ -226,7 +224,7 @@ func (s *Server) selectCatalog(ctx context.Context) (*Server, error) {
 	if !marked {
 		return s, nil
 	}
-	if s.marked == nil || !s.registry.nodeReferences.NodeReferenceAccessConfigured() {
+	if s.marked == nil || s.registry.nodeReferences == nil || !s.registry.nodeReferences.NodeReferenceAccessConfigured() {
 		return nil, missingNodeAccess()
 	}
 	return s.marked, nil
@@ -234,6 +232,12 @@ func (s *Server) selectCatalog(ctx context.Context) (*Server, error) {
 
 func missingNodeAccess() error {
 	return &model.Error{Data: model.ErrorData{Code: "authz_unavailable", Hint: "a marked RPC ledger requires matching node resolution and read policy"}}
+}
+
+// ScopeSelectorsEnabled reports the serving contract without running discovery.
+func (s *Server) ScopeSelectorsEnabled(ctx context.Context) (bool, error) {
+	selected, err := s.requestServer(ctx)
+	return err == nil && selected.nodeAddresses, err
 }
 
 // Dispatch processes a complete message. nil means that the message contained
@@ -276,38 +280,11 @@ func withRequestDeadline(ctx context.Context, meta wire.Meta) (context.Context, 
 	return ctx, func() {}
 }
 
-// Inspect only former selector positions. Application fields and edge
-// properties may themselves contain arbitrary keys named project.
-func removedScopeSelector(method string, params map[string]any) string {
-	if meta, ok := params["_meta"].(map[string]any); ok {
-		if _, present := meta["project"]; present {
-			return "_meta.project"
-		}
-	}
-	if _, present := params["project"]; present {
-		return "project"
-	}
-	if method == "tx.apply" {
-		cs, _ := params["changeSet"].(map[string]any)
-		ops, _ := cs["ops"].([]any)
-		for i, raw := range ops {
-			op, _ := raw.(map[string]any)
-			if op["kind"] == "create" {
-				if _, present := op["project"]; present {
-					return fmt.Sprintf("changeSet.ops[%d].project", i)
-				}
-			}
-		}
-	}
-	return ""
-}
-
-// routedScopeMethod identifies methods that need a storage routing key in
-// addition to the public scope selector. The replacement-scope handlers use
-// the selector directly and must not depend on this migration mapping.
+// These scope-index readers need a sealed ontology overlay key as well as
+// the admitted public address. Provider writes resolve their own partition.
 func routedScopeMethod(method string) bool {
 	switch method {
-	case "bead.ready", "bead.claim", "bead.claimNext", "bead.blocked", "bead.cycles", "history.query", "gate.list", "agent.brief", "admin.compact":
+	case "bead.ready", "bead.blocked", "bead.cycles", "history.query", "gate.list", "agent.brief", "admin.compact":
 		return true
 	}
 	return false
@@ -356,29 +333,23 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	}
 	_ = json.Unmarshal(params, &envelope)
 	meta := envelope.Meta
-	var validated *wire.Catalog
 	dynamic := s.marked != nil
-	var removedSelector string
 	marked := s.nodeAddresses
-	if (dynamic || marked) && wire.ScopedMethod(method) {
+	removed := ""
+	if s.nodeAddresses || dynamic {
 		args, _ := object["params"].(map[string]any)
-		removedSelector = removedScopeSelector(method, args)
+		removed = wire.RemovedScopeSelector(method, args)
 	}
 	if dynamic {
-		legacy, base := s.registry.bindings[method]
-		modern, node := s.marked.registry.bindings[method]
+		baseBinding, base := s.registry.bindings[method]
+		nodeBinding, node := s.marked.registry.bindings[method]
 		if !base && !node {
 			return respond("method_not_found", "method has no bound handler", nil)
 		}
-		if base && node && (idPresent || legacy.desc.Idempotency != "required") {
-			// Both contracts refuse this request without a storage dependency.
-			// Preserve the deployed diagnostic even if the epoch source fails.
-			validated = s.registry.catalog
-			if invalid := validated.ValidateParams(legacy.desc, params); invalid != nil {
-				validated = s.marked.registry.catalog
-				if removedSelector == "" && validated.ValidateParams(modern.desc, params) != nil {
-					return respond("invalid_params", invalid.Error(), nil)
-				}
+		if method == "rpc.describe" && base && node && removed == "" {
+			baseErr := s.registry.catalog.ValidateParams(baseBinding.desc, params)
+			if baseErr != nil && s.marked.registry.catalog.ValidateParams(nodeBinding.desc, params) != nil {
+				return respond("invalid_params", baseErr.Error(), nil)
 			}
 		}
 		// Embedded registries may select their catalog per request. Bound even
@@ -396,16 +367,12 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 			}
 			return s.errorResponse(id, s.registry.catalog.MapError(err))
 		}
-		marked = selected != s || selected.nodeAddresses
+		marked = selected.nodeAddresses
 		s = selected
 	}
-	typedScope := marked && wire.ScopedMethod(method)
 	bound, exists := s.registry.bindings[method]
 	if !exists {
 		return respond("method_not_found", "method has no bound handler", nil)
-	}
-	if typedScope && removedSelector != "" {
-		return respond(string(model.CodeScopeSelectorRemoved), "use _meta.scope with type and id", map[string]any{"input": removedSelector, "replacement": "_meta.scope"})
 	}
 	if !idPresent && bound.desc.Idempotency == "required" {
 		if s.config.DroppedNotification != nil {
@@ -415,34 +382,36 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		return nil
 	}
-	rawParams, _ := object["params"].(map[string]any)
-	rawMeta, _ := rawParams["_meta"].(map[string]any)
-	routedScope := marked && routedScopeMethod(method)
-	if _, scoped := rawMeta["scope"]; scoped && marked && !typedScope {
-		if !routedScope {
-			return respond("invalid_params", "this method does not accept typed scope selectors", nil)
-		}
-		if _, supplied := rawMeta["project"]; supplied {
-			return respond("invalid_params", "use _meta.scope without _meta.project", nil)
-		}
-		if _, supplied := rawParams["project"]; supplied {
-			return respond("invalid_params", "use _meta.scope without a method-level project", nil)
-		}
+	if s.nodeAddresses && removed != "" {
+		return respond("scope_selector_removed", "use _meta.scope with type and id", map[string]any{"input": removed, "replacement": "_meta.scope"})
 	}
-	if validated != s.registry.catalog {
-		if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
-			return respond("invalid_params", err.Error(), nil)
-		}
+	if err = s.registry.catalog.ValidateParams(bound.desc, params); err != nil {
+		return respond("invalid_params", err.Error(), nil)
 	}
 	if bound.desc.Idempotency == "required" {
 		if err = wire.ValidateIdempotencyKey(meta.IdempotencyKey); err != nil {
 			return respond("invalid_params", err.Error(), nil)
 		}
 	}
-	if typedScope {
-		if meta.Scope == nil && s.config.DefaultScope != nil {
-			scope := *s.config.DefaultScope
-			meta.Scope = &scope
+	if s.nodeAddresses {
+		scope := meta.Scope
+		if scope == nil && !wire.RequiresExplicitScope(method) {
+			scope = s.config.DefaultScope
+		}
+		scope, err = model.EffectiveScope(ctx, scope)
+		if err != nil {
+			return respond("invalid_params", s.registry.catalog.MapError(err).Data.Hint, nil)
+		}
+		if scope != nil {
+			if meta.Scope == nil {
+				params, err = wire.WithDefaultScope(params, *scope)
+				if err != nil {
+					return respond("internal_error", "", nil)
+				}
+			}
+			effective := *scope
+			meta.Scope = &effective
+			ctx = model.WithScope(ctx, effective)
 		}
 	} else if meta.Project == "" && meta.Scope == nil {
 		meta.Project = s.config.DefaultProject
@@ -454,31 +423,28 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 		}
 		by = model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
 	}
-	if typedScope && strings.HasPrefix(method, "ontology.") && meta.Scope == nil {
-		return respond(string(model.CodeScopeSelectorRequired), "supply _meta.scope with type and id", nil)
+	if s.nodeAddresses && meta.Scope == nil && wire.RequiresScope(method) {
+		return respond("scope_selector_required", "supply _meta.scope with type and id", nil)
 	}
 	if _, err = json.Marshal(by); err != nil {
 		return respond("unauthenticated", "invalid authenticated principal", nil)
-	}
-	if (typedScope || routedScope) && meta.Scope != nil {
-		if err := meta.Scope.Validate(); err != nil {
-			return respond("invalid_params", err.Error(), nil)
-		}
-		ctx = model.WithScope(ctx, *meta.Scope)
 	}
 	if !dynamic {
 		var cancel context.CancelFunc
 		ctx, cancel = withRequestDeadline(ctx, meta)
 		defer cancel()
 	}
-	if routedScope && meta.Scope != nil {
+	if marked && meta.Scope != nil && routedScopeMethod(method) {
 		if ctx.Err() != nil {
 			return respond("busy", "request deadline or cancellation reached", nil)
 		}
-		if s.config.ScopeProject == nil {
+		if s.config.ScopeProject != nil {
+			meta.Project, err = s.config.ScopeProject(ctx, meta.Scope.ID)
+		} else if resolver, ok := s.registry.nodeReferences.(WorkflowScopeResolver); ok {
+			meta.Project, err = resolver.ScopeWorkflowProject(ctx, by, *meta.Scope)
+		} else {
 			return respond("unsupported", "the migrated scope routing context is unavailable", nil)
 		}
-		meta.Project, err = s.config.ScopeProject(ctx, meta.Scope.ID)
 		if err != nil {
 			if !idPresent {
 				return nil
@@ -542,16 +508,7 @@ func (s *Server) dispatchOne(ctx context.Context, data []byte) []byte {
 	if write {
 		ctx = driver.WithPublicationTiming(ctx, queueWait)
 	}
-	if s.nodeAddresses && !marked {
-		ctx, params, err = s.lowerNodeReferences(ctx, by, bound.desc, meta, params, &privateAddress)
-		if err != nil {
-			if !idPresent {
-				return nil
-			}
-			return s.errorResponse(id, s.nodeError(err, privateAddress))
-		}
-	}
-	call := Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging}
+	call := Call{Method: method, Params: params, Meta: meta, Principal: by, paging: paging, typedScopes: s.nodeAddresses}
 	result, callErr := invoke(driver.WithPublicationMethod(ctx, method), bound.handler, call)
 	if !idPresent {
 		return nil
@@ -715,19 +672,8 @@ func (s *Server) hello(ctx context.Context, c Call) (any, error) {
 		return nil, err
 	}
 	result := map[string]any{"serverVersion": s.config.ServerVersion, "protocolVersion": s.config.ProtocolVersion, "methodsHash": hash, "ontologyRevision": s.config.OntologyRevision, "authMode": s.config.AuthMode, "incarnation": c.paging.incarnation}
-	if _, marked := s.registry.bindings["node.resolve"]; marked {
-		if scope := s.config.DefaultScope; scope != nil && s.config.ScopeVisible != nil {
-			err := s.config.ScopeVisible(model.WithScope(ctx, *scope), c.Principal, *scope)
-			if err == nil {
-				result["defaultScope"] = *scope
-			} else {
-				var denied *model.Error
-				if !errors.As(err, &denied) || denied.Data.Code != "forbidden" && denied.Data.Code != "not_found" {
-					return nil, err
-				}
-			}
-		}
-		return result, nil
+	if s.nodeAddresses {
+		return s.publishDefaultScope(ctx, c.Principal, result)
 	}
 	if c.Meta.Project != "" {
 		result["defaultProject"] = c.Meta.Project
@@ -736,6 +682,28 @@ func (s *Server) hello(ctx context.Context, c Call) (any, error) {
 	}
 	return result, nil
 }
+func (s *Server) nodeCapabilities(ctx context.Context, c Call) (any, error) {
+	result := map[string]any{"scalarWriteReferences": true, "typedScopeSelectors": true}
+	return s.publishDefaultScope(ctx, c.Principal, result)
+}
+
+func (s *Server) publishDefaultScope(ctx context.Context, by model.PrincipalRef, result map[string]any) (any, error) {
+	scope := s.config.DefaultScope
+	if scope == nil || s.config.ScopeVisible == nil {
+		return result, nil
+	}
+	err := s.config.ScopeVisible(model.WithScope(ctx, *scope), by, *scope)
+	if err == nil {
+		result["defaultScope"] = *scope
+	} else {
+		var denied *model.Error
+		if !errors.As(err, &denied) || denied.Data.Code != "forbidden" && denied.Data.Code != "not_found" {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
 func (s *Server) methods(ctx context.Context, c Call) (any, error) {
 	_, names, hash, err := s.visible(ctx, c.Principal)
 	return map[string]any{"methods": names, "methodsHash": hash}, err
