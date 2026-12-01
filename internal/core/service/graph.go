@@ -190,19 +190,23 @@ func NewEnvelopeCheck(ctx context.Context, reader port.SnapshotReader, verifier 
 		if err != nil {
 			return mapped(err)
 		}
-		modern := false
-		if since != "" && since != "0" {
-			order, err := revision.Compare(since)
-			if err != nil {
-				return failure("internal_error", "invalid node revision at the migration boundary")
-			}
-			modern = order >= 0
-		}
-		if (name != "") != modern {
-			return failure("internal_error", "stored bead envelope disagrees with the authenticated migration revision")
-		}
-		return nil
+		return checkEnvelopeAtEpoch(name, revision, since)
 	}
+}
+
+func checkEnvelopeAtEpoch(name string, revision, since model.Revision) error {
+	modern := false
+	if since != "" && since != "0" {
+		order, err := revision.Compare(since)
+		if err != nil {
+			return failure("internal_error", "invalid node revision at the migration boundary")
+		}
+		modern = order >= 0
+	}
+	if (name != "") != modern {
+		return failure("internal_error", "stored bead envelope disagrees with the authenticated migration revision")
+	}
+	return nil
 }
 
 // Get and historical pages decode with the contract visible to their reader.

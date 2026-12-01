@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/authz"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
@@ -23,16 +24,17 @@ import (
 // It never accepts authorization facts from a request; the chain and source
 // are fixed at composition time and all source reads use the supplied snapshot.
 type Checker struct {
-	chain         authz.Chain
-	source        FactsSource
-	caller        CallerSource
-	store         driver.Store
-	lease         driver.ActiveLease
-	hierarchy     bool
-	boundIdentity service.NodeIdentityBinding
-	now           func() time.Time
-	lifecycle     bool
-	ontology      *service.Ontology
+	chain                authz.Chain
+	source               FactsSource
+	caller               CallerSource
+	store                driver.Store
+	lease                driver.ActiveLease
+	hierarchy            bool
+	boundIdentity        service.NodeIdentityBinding
+	readPolicyGeneration coreevents.ReadPolicyGeneration
+	now                  func() time.Time
+	lifecycle            bool
+	ontology             *service.Ontology
 }
 
 var _ port.Authorizer = (*Checker)(nil)
@@ -53,26 +55,9 @@ func (c *Checker) callerFor(ctx context.Context, p model.PrincipalRef) (authz.Ca
 }
 
 func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Caller) (*slice, error) {
-	if c == nil || c.source == nil || snapshot == nil {
-		return nil, fmt.Errorf("authorization snapshot source is unavailable")
-	}
-	facts, err := c.source.Load(ctx, snapshot)
+	s, err := c.loadFacts(ctx, snapshot, expected)
 	if err != nil {
 		return nil, err
-	}
-	if err := facts.Validate(); err != nil {
-		return nil, err
-	}
-	if facts.Namespace != c.chain.Namespace {
-		return nil, fmt.Errorf("authorization facts namespace changed")
-	}
-	state, err := observeACL(ctx, snapshot, facts.Namespace)
-	if err != nil {
-		return nil, err
-	}
-	s := &slice{
-		snapshot: snapshot, facts: facts, expected: expected,
-		authorizationRevision: state.Revision, authorizationBound: true,
 	}
 	if c.boundIdentity.Unmarked() {
 		select {
@@ -90,11 +75,35 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 			return nil, err
 		}
 		if policy != nil {
-			s.scopes = scopeFacts(policy, facts)
+			s.scopes = scopeFacts(policy, s.facts)
 			s.selected = model.ScopeFromContext(ctx)
 		}
 	}
 	return s, nil
+}
+
+func (c *Checker) loadFacts(ctx context.Context, snapshot Snapshot, expected authz.Caller) (*slice, error) {
+	if c == nil || c.source == nil || snapshot == nil {
+		return nil, fmt.Errorf("authorization snapshot source is unavailable")
+	}
+	facts, err := c.source.Load(ctx, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if err := facts.Validate(); err != nil {
+		return nil, err
+	}
+	if facts.Namespace != c.chain.Namespace {
+		return nil, fmt.Errorf("authorization facts namespace changed")
+	}
+	state, err := observeACL(ctx, snapshot, facts.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return &slice{
+		snapshot: snapshot, facts: facts, expected: expected,
+		authorizationRevision: state.Revision, authorizationBound: true,
+	}, nil
 }
 
 // BoundAuthorization is one authenticated action/kind/method bound to one

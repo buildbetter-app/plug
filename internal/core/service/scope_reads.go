@@ -16,6 +16,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -140,10 +141,17 @@ func scopeTarget(ctx context.Context, r driver.Reader, s ScopeSelector, effectiv
 	if err != nil {
 		return driver.Record{}, pipelineDocument{}, mapped(err)
 	}
-	if len(rows) != 1 || rows[0].Kind != "bead" || rows[0].Ref.ID != s.ID {
+	if len(rows) != 1 {
 		return driver.Record{}, pipelineDocument{}, failure("not_found", "typed scope node was not found")
 	}
-	doc, err := decoder(rows[0])
+	return validateScopeTarget(rows[0], s, effective, decoder)
+}
+
+func validateScopeTarget(row driver.Record, s ScopeSelector, effective ontology.Effective, decoder func(driver.Record) (pipelineDocument, error)) (driver.Record, pipelineDocument, error) {
+	if row.Kind != "bead" || row.Ref.ID != s.ID {
+		return driver.Record{}, pipelineDocument{}, failure("not_found", "typed scope node was not found")
+	}
+	doc, err := decoder(row)
 	if err != nil {
 		return driver.Record{}, pipelineDocument{}, err
 	}
@@ -152,7 +160,7 @@ func scopeTarget(ctx context.Context, r driver.Reader, s ScopeSelector, effectiv
 	if doc.Archived || !ok || !statusOK || !effective.AdmitsScopeNode(scopeType, doc.Type, status) {
 		return driver.Record{}, pipelineDocument{}, failure("not_found", "typed scope node is not active")
 	}
-	return rows[0], doc, nil
+	return row, doc, nil
 }
 
 // pipelineDocument keeps the scope helper independent of the concrete decoder
@@ -592,10 +600,10 @@ func (s ScopeSelector) String() string {
 	return fmt.Sprintf("%s/%s@%s", s.Type, s.ID, s.Relation)
 }
 
-// ScopeReadyAuthority authorizes the entire project on the same pinned
-// reader. A guarded host can use this seam only for a project-wide finite
-// predicate. Per-bead and check-only predicates use ordinary guarded Ready.
-type ScopeReadyAuthority func(context.Context, driver.Reader) (allow bool, refs []string, err error)
+// ScopeReadyAuthority authorizes indexed members on the same pinned reader
+// and authenticated policy view used for selection. The finite ref set is an
+// additional SQL restriction; other predicates use ordinary guarded Ready.
+type ScopeReadyAuthority func(context.Context, driver.Reader, *scopemigration.PolicyView) (allow bool, refs []string, err error)
 
 func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.PrincipalRef, req ReadyRequest, grouped bool, authorize ScopeReadyAuthority) (BeadPage, map[string]int, error) {
 	if req.Scope == nil || req.claimNext {
@@ -629,7 +637,17 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 	if !ok {
 		return BeadPage{}, nil, driver.ErrUnsupported
 	}
-	_, snapshot, cert, err := s.indexedScopeSource(ctx, r, req.Project)
+	var policy *scopemigration.PolicyView
+	var snapshot ontology.Snapshot
+	var cert scopecoverage.Certificate
+	if authorize == nil {
+		_, snapshot, cert, err = s.indexedScopeSource(ctx, r, req.Project)
+	} else {
+		policy, err = s.indexedScopePolicy(ctx, r, req.Project)
+		if err == nil {
+			snapshot, cert = policy.Ontology, policy.ReadyCoverage()
+		}
+	}
 	if err != nil {
 		return BeadPage{}, nil, err
 	}
@@ -683,17 +701,29 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 		}
 		offset = pos.Offset
 	}
-	if authorize != nil {
-		allowed, refs, err := authorize(ctx, r)
-		if err != nil {
+	var target driver.Record
+	if policy == nil {
+		target, _, err = scopeTarget(ctx, r, *req.Scope, effective, decode)
+	} else {
+		// The policy authenticated this exact reader's migration marker.
+		decode = scopeRecordDecoder(effective, s.beadReadDecoder(ctx, r, false), func(name string, revision model.Revision) error {
+			return checkEnvelopeAtEpoch(name, revision, policy.MigrationRevision())
+		})
+		target, err = policy.ReadyTargetRecord(ctx, req.Scope.ID)
+		if err != nil && !errors.Is(err, scopeclosure.ErrInvalid) {
 			return BeadPage{}, nil, err
+		}
+		// Run policy before disclosing target validation or cursor details.
+		allowed, refs, authErr := authorize(ctx, r, policy)
+		if authErr != nil {
+			return BeadPage{}, nil, authErr
 		}
 		if !allowed {
 			return page, map[string]int{}, nil
 		}
 		query.Allowed = refs
+		_, _, err = validateScopeTarget(target, *req.Scope, effective, decode)
 	}
-	target, _, err := scopeTarget(ctx, r, *req.Scope, effective, decode)
 	if err != nil {
 		var problem *model.Error
 		if req.Position != nil && errors.As(err, &problem) && problem.Data.Code == "not_found" {
@@ -768,6 +798,39 @@ func (s *Service) scopeCoversWorkflow(ctx context.Context, r driver.Reader, proj
 	view := r.Snapshot()
 	return view.At != nil && head.StoreID == cert.StoreID && head.Incarnation == view.Incarnation &&
 		head.Head == *view.At && cert.CoversWorkflow(namespace), nil
+}
+
+func (s *Service) indexedScopePolicy(ctx context.Context, r driver.Reader, project string) (*scopemigration.PolicyView, error) {
+	locate := s.workflowOntologySource
+	if locate == nil {
+		locate = s.historicalOntology
+	}
+	if locate == nil {
+		return nil, driver.ErrUnsupported
+	}
+	ref, err := locate(project)
+	if err != nil {
+		return nil, err
+	}
+	if ref.Validate() != nil || !protectedOntologyRef(ref) {
+		return nil, failure("invalid_params", "ontology source locator returned an unprotected branch-zero ID")
+	}
+	policy, err := s.identityVerifier.ReadyPolicyAt(ctx, r)
+	if errors.Is(err, driver.ErrUnsupported) {
+		return nil, err
+	}
+	if err != nil {
+		// Match the guard's existing refusal for an unauthenticated policy.
+		return nil, failure("authz_unavailable", "certified scope policy is unavailable")
+	}
+	if policy == nil {
+		return nil, driver.ErrUnsupported
+	}
+	source, _ := policy.Source()
+	if source.ID != ref.ID || !source.Branch.IsZero() {
+		return nil, failure("authz_unavailable", "indexed Ready and scope policy use different ontology sources")
+	}
+	return policy, nil
 }
 
 // Indexed reads authenticate the protected source against the publication

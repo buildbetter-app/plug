@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -151,98 +153,75 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 	if _, ok := chain.Rules[0].(*authzfixed.RuleSet); !ok {
 		return service.BeadPage{}, nil, driver.ErrUnsupported
 	}
-	var refs []string
-	if len(by.Caveats) != 0 {
-		// The finite refs caveat is the only supported per-resource
-		// restriction here. Intersect it in SQL before ordering or grouping.
-		if len(by.Caveats) != 1 || by.Caveats["refs"] == nil {
-			return service.BeadPage{}, nil, driver.ErrUnsupported
-		}
-		raw, err := json.Marshal(by.Caveats["refs"])
-		var allowed []model.Ref
-		if err != nil || json.Unmarshal(raw, &allowed) != nil || allowed == nil {
-			return service.BeadPage{}, nil, driver.ErrUnsupported
-		}
-		refs = make([]string, 0, len(allowed))
-		for _, ref := range allowed {
-			if authz.CanonicalRef(ref) != nil {
-				return service.BeadPage{}, nil, driver.ErrUnsupported
-			}
-			refs = append(refs, ref.ID)
-		}
-	}
-	caller, err := s.checker.callerFor(ctx, by)
+	// Own the credential before calling the custom caller source. The source may
+	// attach verification data, but it cannot replace the admitted principal.
+	request, err := authz.FreezeList(authz.ListRequest{Caller: authz.Caller{Principal: by}, Action: authz.Read, ResourceKind: authz.Bead, Method: "bead.ready"})
 	if err != nil {
 		return service.BeadPage{}, nil, authzError(err)
 	}
-	template, err := chain.Compile(authz.ListRequest{Caller: caller, Action: authz.Read, ResourceKind: authz.Bead, Method: "bead.ready"})
+	admitted := request.Caller.Principal
+	refs, err := indexedReadyRefs(admitted)
+	if err != nil {
+		return service.BeadPage{}, nil, err
+	}
+	caller, err := indexedReadyCaller(ctx, s.checker, admitted)
+	if err != nil {
+		return service.BeadPage{}, nil, err
+	}
+
+	// Only CP7 Read on Bead is in this chain. The selected scope authorizes
+	// the uniform part of the rule. The certified ordinary membership index
+	// intersects the exact refs caveat, including a present-empty caveat.
+	request.Caller = caller
+	request.Caller.Principal.Caveats = nil
+	template, err := chain.Compile(request)
 	if err != nil {
 		return service.BeadPage{}, nil, authzError(err)
 	}
-	var binding string
+	var proof indexedReadyProof
 	var revision model.Revision
-	page, groups, err := indexed.SelectIndexedScopeReady(ctx, by, req, grouped, func(ctx context.Context, r driver.Reader) (bool, []string, error) {
-		authority, err := s.checker.load(ctx, r, caller)
+	page, groups, err := indexed.SelectIndexedScopeReady(ctx, admitted, req, grouped, func(ctx context.Context, r driver.Reader, policy *scopemigration.PolicyView) (bool, []string, error) {
+		if policy == nil {
+			return false, nil, hierarchyUnavailable()
+		}
+		cert := policy.ReadyCoverage()
+		if string(cert.StoreID) != chain.Namespace.StoreID || cert.Incarnation != chain.Namespace.Incarnation {
+			return false, nil, hierarchyUnavailable()
+		}
+		if refs != nil && !policy.SupportsReadyRefs(req.Scope.Type, req.Scope.Relation) {
+			return false, nil, driver.ErrUnsupported
+		}
+		generation, err := s.checker.indexedReadyGeneration(ctx)
+		if err != nil {
+			return false, nil, err
+		}
+		authority, err := s.checker.loadFacts(ctx, r, request.Caller)
 		if err != nil {
 			return false, nil, hierarchyUnavailable()
 		}
+		authority.scopes = scopeFacts(policy, authority.facts)
+		authority.selected = model.ScopeFromContext(ctx)
+		authority.directTarget = true
 		revision = authority.authorizationRevision
 		if pos := req.Position; pos != nil && (!pos.AuthorizationBound || pos.AuthorizationRevision != revision) {
 			return false, nil, &model.Error{Data: model.ErrorData{Code: "cursor_invalid", Hint: "authorization facts changed since cursor issuance"}}
 		}
-		facts, err := readySnapshotFacts(ctx, authority)
+		permit, err := template.Match(ctx, authority, authz.Resource{Kind: authz.Bead, Ref: model.RefByID(req.Scope.ID, "0")})
 		if err != nil {
-			return false, nil, err
+			return false, nil, authzError(err)
 		}
-		permit := true
-		var allowedRefs []string
-		if refs != nil {
-			candidates := make([]model.Ref, len(refs))
-			for i, id := range refs {
-				candidates[i] = model.RefByID(id, model.Natural64(0))
-			}
-			rows, err := r.Get(ctx, candidates)
-			if err != nil {
-				return false, nil, err
-			}
-			present := make(map[string]bool, len(rows))
-			for _, row := range rows {
-				if row.Kind == "bead" && authz.CanonicalRef(row.Ref) == nil {
-					present[row.Ref.ID] = true
-				}
-			}
-			allowedRefs = make([]string, 0, len(refs))
-			for _, id := range refs {
-				if !present[id] {
-					continue
-				}
-				candidatePermit, err := template.Match(ctx, facts, authz.Resource{Kind: authz.Bead, Ref: model.RefByID(id, model.Natural64(0))})
-				if err != nil {
-					return false, nil, authzError(err)
-				}
-				if candidatePermit {
-					allowedRefs = append(allowedRefs, id)
-				}
-			}
-		} else {
-			// The scope certificate proves every returned candidate is a member.
-			// Check the selected immutable target itself, rather than inventing a
-			// synthetic resource that scope admission can never authorize.
-			wasDirectTarget := authority.directTarget
-			authority.directTarget = true
-			permit, err = template.Match(ctx, facts, authz.Resource{Kind: authz.Bead, Ref: model.RefByID(req.Scope.ID, model.Natural64(0))})
-			authority.directTarget = wasDirectTarget
-			if err != nil {
-				return false, nil, authzError(err)
-			}
-		}
-		binding, err = s.checker.readAuthorityBinding(ctx, caller, authority, r)
-		return permit, allowedRefs, err
+		proof.generation = generation
+		proof.view = r.Snapshot()
+		proof.ontology = policy.Ontology.Digest()
+		proof.publication = cert.PublicationDigest
+		proof.migration = policy.MigrationRevision()
+		proof.binding, err = s.checker.readAuthorityBinding(ctx, caller, authority, r)
+		return permit && (refs == nil || len(refs) != 0), refs, err
 	})
 	if err != nil {
 		return service.BeadPage{}, nil, err
 	}
-	if err := s.checker.ValidateReadAuthorityBinding(ctx, by, binding); err != nil {
+	if err := s.checker.validateIndexedReady(ctx, admitted, proof); err != nil {
 		return service.BeadPage{}, nil, err
 	}
 	if page.Next != nil {
@@ -250,4 +229,128 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 		page.Next.AuthorizationBound = true
 	}
 	return page, groups, nil
+}
+
+// Only the finite refs caveat is eligible for SQL. A workflow-style ID cannot
+// match a live ordinary projection row, so discard it after canonical validation.
+func indexedReadyRefs(by model.PrincipalRef) ([]string, error) {
+	if len(by.Caveats) == 0 {
+		return nil, nil
+	}
+	if len(by.Caveats) != 1 || by.Caveats["refs"] == nil {
+		return nil, driver.ErrUnsupported
+	}
+	raw, err := json.Marshal(by.Caveats["refs"])
+	var allowed []model.Ref
+	if err != nil || json.Unmarshal(raw, &allowed) != nil || allowed == nil {
+		return nil, driver.ErrUnsupported
+	}
+	refs := make([]string, 0, len(allowed))
+	for _, ref := range allowed {
+		if authz.CanonicalRef(ref) != nil {
+			return nil, driver.ErrUnsupported
+		}
+		if !strings.Contains(ref.ID, "/") {
+			refs = append(refs, ref.ID)
+		}
+	}
+	return refs, nil
+}
+
+func indexedReadyCaller(ctx context.Context, c *Checker, admitted model.PrincipalRef) (authz.Caller, error) {
+	owned, err := authz.FreezeList(authz.ListRequest{Caller: authz.Caller{Principal: admitted}})
+	if err != nil {
+		return authz.Caller{}, authzError(err)
+	}
+	caller, err := c.callerFor(ctx, owned.Caller.Principal)
+	if err != nil {
+		return authz.Caller{}, authzError(err)
+	}
+	if !samePrincipal(caller.Principal, admitted) {
+		return authz.Caller{}, hierarchyUnavailable()
+	}
+	caller.Principal = admitted
+	return caller, nil
+}
+
+type indexedReadyProof struct {
+	view                  driver.View
+	ontology, publication string
+	migration             model.Revision
+	binding               string
+	generation            uint64
+}
+
+func (c *Checker) indexedReadyGeneration(ctx context.Context) (uint64, error) {
+	if c.readPolicyGeneration == nil {
+		return 0, nil
+	}
+	generation, err := c.readPolicyGeneration.Current(ctx)
+	if err != nil {
+		return 0, hierarchyUnavailable()
+	}
+	return generation, nil
+}
+
+// Reload mutable authority and live storage evidence on a fresh reader. The
+// same head and incarnation already bind the immutable marker, mapping and
+// declaration. Checkpoint-only publications still change the observed inventory.
+func (c *Checker) validateIndexedReady(ctx context.Context, by model.PrincipalRef, proof indexedReadyProof) error {
+	if proof.view.At == nil || !proof.view.Branch.IsZero() || proof.binding == "" {
+		return hierarchyUnavailable()
+	}
+	current, _, closeReader, err := (&GuardedService{checker: c, lease: c.lease}).current(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer closeReader()
+	view := current.Snapshot()
+	if view.At == nil || *view.At != *proof.view.At || view.Incarnation != proof.view.Incarnation || view.Branch != proof.view.Branch {
+		return hierarchyUnavailable()
+	}
+	caller, err := indexedReadyCaller(ctx, c, by)
+	if err != nil {
+		return err
+	}
+	authority, err := c.loadFacts(ctx, current, caller)
+	if err != nil {
+		return hierarchyUnavailable()
+	}
+	reader, ok := current.(driver.EdgePropertyDefinitionReader)
+	if !ok {
+		return hierarchyUnavailable()
+	}
+	evidence, err := reader.EdgePropertyDefinitions(ctx, proof.ontology)
+	if err != nil || evidence.ObservedInventory == nil || evidence.PublicationDigest != proof.publication ||
+		string(evidence.StoreID) != c.chain.Namespace.StoreID || evidence.Incarnation != view.Incarnation ||
+		evidence.Revision != *view.At || evidence.OntologyDigest != proof.ontology {
+		return hierarchyUnavailable()
+	}
+	binding, err := c.readAuthorityBindingWithScope(ctx, caller, authority, current, &scopeReadBinding{
+		Selected: model.ScopeFromContext(ctx), Inventory: evidence.ObservedInventory,
+	})
+	if err != nil || binding != proof.binding {
+		return hierarchyUnavailable()
+	}
+	generation, err := c.indexedReadyGeneration(ctx)
+	if err != nil || generation != proof.generation {
+		return hierarchyUnavailable()
+	}
+	if err := current.Close(); err != nil {
+		return hierarchyUnavailable()
+	}
+	meta, err := c.store.Meta(ctx)
+	if err != nil {
+		return err
+	}
+	retained, err := meta.HistoryFloor.Compare(proof.migration)
+	if err != nil || retained >= 0 || meta.Head != *view.At || meta.Incarnation != view.Incarnation || string(meta.StoreID) != c.chain.Namespace.StoreID {
+		return hierarchyUnavailable()
+	}
+	select {
+	case <-c.lease.Lost():
+		return &model.Error{Data: model.ErrorData{Code: "busy", Retryable: true, Hint: "active storage lease was lost"}}
+	default:
+	}
+	return ctx.Err()
 }

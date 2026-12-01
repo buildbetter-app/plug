@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -51,6 +52,57 @@ func (v *PolicyView) SourceDocument() (ontology.Source, error) {
 }
 func (v *PolicyView) MigrationRevision() model.Revision { return v.Ontology.MigrationRevision() }
 func (v *PolicyView) Inventory() map[string]uint64      { return maps.Clone(v.reader.inventory) }
+
+// ReadyCoverage returns the certificate already authenticated by ReadyPolicyAt.
+func (v *PolicyView) ReadyCoverage() scopecoverage.Certificate { return v.reader.coverage }
+
+// ReadyTargetRecord supplies the ordinary scope record to the Ready decoder
+// and seeds the point policy's node cache from the same record.
+func (v *PolicyView) ReadyTargetRecord(ctx context.Context, id string) (driver.Record, error) {
+	row, provider, err := v.reader.node(ctx, id)
+	if err != nil || provider != nil {
+		return driver.Record{}, err
+	}
+	_, err = v.reader.cacheScopeNode(id, row, nil)
+	return row, err
+}
+
+// SupportsReadyRefs reports whether certified Ready membership proves the
+// point policy's membership predicate. Selected-governor rules can require
+// another target, and divergent scope declarations or multiple relations
+// can change the point decision. Such scopes retain per-resource checks.
+func (v *PolicyView) SupportsReadyRefs(scopeType, requestedRelation string) bool {
+	snapshot := v.Ontology
+	base := snapshot.Effective("").Document()
+	var relation string
+	for name, declared := range base.ScopeRelations {
+		if declared.Archived {
+			continue
+		}
+		if declared.Membership.Overlay.Mode == ontology.ScopeOverlaySelected {
+			return false
+		}
+		if slices.Contains(declared.TargetScopeTypes, scopeType) {
+			if relation != "" {
+				return false
+			}
+			relation = name
+		}
+	}
+	if relation == "" || requestedRelation != "" && requestedRelation != relation {
+		return false
+	}
+	for _, overlay := range snapshot.ScopeOverlays() {
+		if overlay == "" {
+			continue
+		}
+		doc := snapshot.Effective(overlay).Document()
+		if !reflect.DeepEqual(doc.ScopeRelations, base.ScopeRelations) || !reflect.DeepEqual(doc.ScopeTypes, base.ScopeTypes) {
+			return false
+		}
+	}
+	return true
+}
 
 // Contains proves direct or declared nested membership at the pinned revision.
 func (v *PolicyView) Contains(ctx context.Context, scope model.ScopeSelector, id string) (bool, error) {
@@ -150,18 +202,19 @@ type scopePointReader struct {
 		driver.EdgePropertyDefinitionReader
 		LookupEdgeProperty(context.Context, driver.EdgePropertyQuery) ([]driver.EdgePropertyMatch, bool, error)
 	}
-	binding   scopeclosure.Binding
-	digest    string
-	source    driver.Record
-	coverage  scopecoverage.Certificate
-	mapping   mappingNames
-	inventory map[string]uint64
-	provider  sync.Map
-	nodes     sync.Map
+	binding    scopeclosure.Binding
+	digest     string
+	source     driver.Record
+	coverage   scopecoverage.Certificate
+	mapping    mappingNames
+	inventory  map[string]uint64
+	coverageAt func(context.Context, string) (driver.EdgePropertyCertificate, error)
+	provider   sync.Map
+	nodes      sync.Map
 }
 
 func (r *scopePointReader) EdgePropertyCoverage(ctx context.Context, digest string) (driver.EdgePropertyCertificate, error) {
-	cert, err := r.index.EdgePropertyDefinitions(ctx, digest)
+	cert, err := r.coverageAt(ctx, digest)
 	if err == nil {
 		if cert.ObservedInventory == nil {
 			return cert, scopeclosure.ErrCoverage
@@ -199,7 +252,18 @@ func verifierFor(store driver.Store) *IdentityVerifier {
 // fallback participates. The Writer's snapshot adapter guards both the group
 // lookup and complete provider inventory even when a lookup is empty.
 func PolicyAt(ctx context.Context, store driver.Store, r PolicySnapshot) (*PolicyView, error) {
-	seal, err := verifierFor(store).Epoch(ctx, r)
+	return verifierFor(store).policyAt(ctx, r, false)
+}
+
+// ReadyPolicyAt uses the lease's authenticated epoch verifier and requires the
+// same relation coverage as the Ready projection. The policy and projection
+// consume one protected source and one certificate from the pinned reader.
+func (v *IdentityVerifier) ReadyPolicyAt(ctx context.Context, r PolicySnapshot) (*PolicyView, error) {
+	return v.policyAt(ctx, r, true)
+}
+
+func (v *IdentityVerifier) policyAt(ctx context.Context, r PolicySnapshot, ready bool) (*PolicyView, error) {
+	seal, err := v.Epoch(ctx, r)
 	if err != nil || seal == nil {
 		return nil, err
 	}
@@ -236,6 +300,9 @@ func PolicyAt(ctx context.Context, store driver.Store, r PolicySnapshot) (*Polic
 	if len(problems) != 0 || compiled.MigrationRevision() != rev {
 		return nil, scopeclosure.ErrCoverage
 	}
+	if ready && doc.CoverageRevision != nil && *doc.CoverageRevision != source.Revision {
+		return nil, driver.ErrUnsupported
+	}
 	p := &scopePointReader{PolicySnapshot: r, source: source, mapping: names, digest: compiled.Digest()}
 	var ok bool
 	p.index, ok = r.(interface {
@@ -244,6 +311,14 @@ func PolicyAt(ctx context.Context, store driver.Store, r PolicySnapshot) (*Polic
 	})
 	if !ok {
 		return nil, driver.ErrUnsupported
+	}
+	p.coverageAt = p.index.EdgePropertyDefinitions
+	if ready {
+		coverage, ok := r.(driver.EdgePropertyIndexReader)
+		if !ok {
+			return nil, driver.ErrUnsupported
+		}
+		p.coverageAt = coverage.EdgePropertyCoverage
 	}
 	cert, err := scopecoverage.Read(ctx, p, source, compiled)
 	if err != nil {
@@ -321,7 +396,12 @@ func (r *scopePointReader) ScopeNode(ctx context.Context, id string) (scopeclosu
 	if err != nil {
 		return scopeclosure.Node{}, err
 	}
+	return r.cacheScopeNode(id, row, provider)
+}
+
+func (r *scopePointReader) cacheScopeNode(id string, row driver.Record, provider *driver.ScopeProviderNode) (scopeclosure.Node, error) {
 	var n scopeclosure.Node
+	var err error
 	if provider == nil {
 		n, err = scopeprojection.MigratedEndpoint(row)
 	} else {

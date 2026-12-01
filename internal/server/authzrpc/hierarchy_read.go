@@ -540,7 +540,20 @@ func (c *Checker) ReadAuthorityBinding(ctx context.Context, principal model.Prin
 	return c.readAuthorityBinding(ctx, caller, s, snapshot)
 }
 
+type scopeReadBinding struct {
+	Selected  *model.ScopeSelector
+	Inventory map[string]uint64
+}
+
 func (c *Checker) readAuthorityBinding(ctx context.Context, caller authz.Caller, s *slice, snapshot Snapshot) (string, error) {
+	var scope *scopeReadBinding
+	if s.scopes != nil {
+		scope = &scopeReadBinding{s.selected, s.scopes.policy.Inventory()}
+	}
+	return c.readAuthorityBindingWithScope(ctx, caller, s, snapshot, scope)
+}
+
+func (c *Checker) readAuthorityBindingWithScope(ctx context.Context, caller authz.Caller, s *slice, snapshot Snapshot, scope *scopeReadBinding) (string, error) {
 	viewSource, ok := snapshot.(interface{ Snapshot() driver.View })
 	if !ok || viewSource.Snapshot().At == nil {
 		return "", hierarchyUnavailable()
@@ -559,13 +572,6 @@ func (c *Checker) readAuthorityBinding(ctx context.Context, caller authz.Caller,
 		}
 		states = append(states, values[0])
 	}
-	var scopeInputs any
-	if s.scopes != nil {
-		scopeInputs = struct {
-			Selected  *model.ScopeSelector
-			Inventory map[string]uint64
-		}{s.selected, s.scopes.policy.Inventory()}
-	}
 	data, err := json.Marshal(struct {
 		Version string
 		View    driver.View
@@ -573,8 +579,8 @@ func (c *Checker) readAuthorityBinding(ctx context.Context, caller authz.Caller,
 		Facts   any
 		ACL     model.Revision
 		States  []driver.LockState
-		Scope   any `json:",omitempty"`
-	}{"ep2/read-scope/2", view, caller, s.facts, s.authorizationRevision, states, scopeInputs})
+		Scope   *scopeReadBinding `json:",omitempty"`
+	}{"ep2/read-scope/2", view, caller, s.facts, s.authorizationRevision, states, scope})
 	if err != nil {
 		return "", hierarchyUnavailable()
 	}

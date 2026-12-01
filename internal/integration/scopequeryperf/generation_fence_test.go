@@ -3,15 +3,21 @@ package scopequeryperf_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -316,5 +322,198 @@ func testScopedTerminalReceipts(t *testing.T, engine string, nested bool) {
 		row.Body = asJSON(t, edge)
 		f.publish(t, &row, lockedCheck{})
 		checkReplay(target == scope.ID)
+	}
+}
+
+func TestIndexedScopedReadyReadBudget(t *testing.T) {
+	const size, sparseSize, limit = 128, 120, 50
+	f := openFixture(t, "sqlite", size, false)
+	// Start with the other cohort, then include real nonmembers and IDs that
+	// cannot contribute any ordinary Ready row.
+	f.grantIDs["sparse"] = []string{"legacy-example", "workflow:item/not-a-bead", "absent-member"}
+	for _, cohort := range []string{"one", "many"} {
+		for i := range sparseSize {
+			f.grantIDs["sparse"] = append(f.grantIDs["sparse"], idFor(cohort, i))
+		}
+	}
+	f.issueCredentials(t)
+	f.public = f.newGuarded(t)
+	for _, tc := range []struct {
+		visibility string
+		size       int
+	}{{"dense", size}, {"sparse", sparseSize}} {
+		t.Run(tc.visibility, func(t *testing.T) {
+			want := make(map[string]string)
+			groups := make(map[string]int)
+			for i := range tc.size {
+				id := idFor("many", i)
+				if typ, ready := f.groups[id]; ready {
+					want[id] = typ
+					groups[typ]++
+				}
+			}
+			check := func(read *fixture) {
+				t.Helper()
+				cursor := ""
+				seen := map[string]bool{}
+				for range 2 {
+					page, payloads, code := read.publicReady(t, "many", false, tc.visibility, limit, cursor, false)
+					if code != "" || payloads > 60 || len(page.Items) != limit || page.NextCursor == "" {
+						t.Fatalf("page size=%d code=%q payloads=%d cursor=%t", len(page.Items), code, payloads, page.NextCursor != "")
+					}
+					for _, item := range page.Items {
+						if seen[item.ID] || want[item.ID] != item.Type {
+							t.Fatalf("unexpected or repeated Ready item %+v", item)
+						}
+						seen[item.ID] = true
+					}
+					cursor = page.NextCursor
+				}
+				count, payloads, code := read.publicReady(t, "many", false, tc.visibility, limit, "", true)
+				if code != "" || payloads > 10 || count.Count != len(want) || !maps.Equal(count.Groups, groups) || len(count.Items) != 0 {
+					t.Fatalf("count=%d groups=%v code=%q payloads=%d", count.Count, count.Groups, code, payloads)
+				}
+			}
+			check(f)
+			cold := *f
+			cold.public = cold.newGuarded(t)
+			check(&cold)
+		})
+	}
+	empty := actor
+	empty.Caveats = map[string]any{"refs": []model.Ref{}}
+	for _, by := range []model.PrincipalRef{empty, {Kind: "service", ID: "service:scope-ready-denied"}} {
+		token, err := f.credentials.Issue(by, time.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.tokens["denied"] = token.Token
+		for _, grouped := range []bool{false, true} {
+			page, payloads, code := f.publicReady(t, "many", false, "denied", limit, "", grouped)
+			if code != "" || len(page.Items) != 0 || page.Count != 0 || len(page.Groups) != 0 || page.NextCursor != "" || payloads > 10 {
+				t.Fatalf("denied Ready for %s, grouped=%t: %+v, code=%q payloads=%d", by.Kind, grouped, page, code, payloads)
+			}
+		}
+	}
+
+	head, err := storeMeta(t, f.store).Head.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, now := model.Natural64(head+1), time.Now().UTC()
+	inactive := recordimage.Document{
+		ID: "inactive-leaf", Name: "inactive-leaf", Type: "collection", Status: "done",
+		CreatedAt: &now, CreatedBy: &actor, UpdatedAt: &now, Revision: rev,
+		Fields: map[string]any{"title": "Inactive scope", "status": "done", "priority": 0, "template": false},
+	}
+	body, err := inactive.Body()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.seedMigratedBatch(t, []conformance.FixtureChange{{Ref: ref(inactive.ID), Kind: "bead", Op: model.OpCreate, Body: body}}, rev); err != nil {
+		t.Fatal(err)
+	}
+	f.publish(t, nil, lockedCheck{})
+	for _, visibility := range []string{"dense", "sparse"} {
+		for _, grouped := range []bool{false, true} {
+			page, _, code := f.publicReady(t, "inactive", false, visibility, limit, "", grouped)
+			if code != "" || len(page.Items) != 0 || page.Count != 0 || len(page.Groups) != 0 || page.NextCursor != "" {
+				t.Fatalf("inactive scope visibility=%s grouped=%t: %+v, code=%q", visibility, grouped, page, code)
+			}
+		}
+	}
+}
+
+func TestIndexedScopedReadyFencesAuthorityDuringSelection(t *testing.T) {
+	t.Run("mutable facts", func(t *testing.T) {
+		f := openFixture(t, "sqlite", 8, false)
+		ns, projectRef := f.public.Namespace, ref("ready-fence-project")
+		facts := authzfixed.Facts{
+			Namespace: ns,
+			Projects:  []authzfixed.Project{{Ref: projectRef, Name: project, InstallationID: ns.InstallationID, Active: true}},
+			Grants: []authz.Grant{{
+				Subject: authz.SubjectRef{Kind: actor.Kind, ID: actor.ID},
+				Scope:   authz.Scope{Kind: authz.ProjectScope, Ref: projectRef}, Role: "involved",
+			}},
+		}
+		mutable, err := authzrpc.NewMutableFacts(facts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.public, err = authzrpc.New(t.Context(), authzrpc.Config{
+			Store: f.store, Lease: f.lease, Namespace: ns, Facts: mutable,
+			Provider: f.credentials, Workflow: f.stockWorkflow(t),
+			Ontology: service.NewOntology(f.snap.Effective), HistoricalOntology: service.StaticOntologySource(f.source.Ref),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkIndexedReadyRefusal(t, f, true, func() {
+			facts.Grants = nil
+			if err := mutable.Replace(facts); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("off-ledger policy generation", func(t *testing.T) {
+		f := openFixture(t, "sqlite", 8, false)
+		ns := f.public.Namespace
+		var generation uint64
+		var err error
+		f.public, err = authzrpc.New(t.Context(), authzrpc.Config{
+			Store: f.store, Lease: f.lease, Namespace: ns,
+			Facts:    authzrpc.StaticFacts{Facts: authzfixed.Facts{Namespace: ns}},
+			Provider: f.credentials, Workflow: f.stockWorkflow(t),
+			Ontology: service.NewOntology(f.snap.Effective), HistoricalOntology: service.StaticOntologySource(f.source.Ref),
+			ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkIndexedReadyRefusal(t, f, true, func() { generation++ })
+	})
+	t.Run("checkpoint generation", func(t *testing.T) {
+		f := openFixture(t, "sqlite", 8, false)
+		checkpoints, err := driver.RequireWorkflowCheckpointStore(f.store, f.lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const key = driver.SourcePlaneWorkflowNamespaceV1
+		before, err := checkpoints.LoadCheckpoint(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta := storeMeta(t, f.store)
+		head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+		checkIndexedReadyRefusal(t, f, false, func() {
+			payload := before.Payload
+			if before.Generation == 0 {
+				payload = []byte(`{"values":{}}`)
+			}
+			after, err := checkpoints.SaveCheckpointAtHead(t.Context(), f.lease, key, before.Generation, payload, head)
+			if err != nil || after.Generation != before.Generation+1 {
+				t.Fatalf("checkpoint publication: generation=%d, err=%v", after.Generation, err)
+			}
+		})
+		if err := head.Check(storeMeta(t, f.store)); err != nil {
+			t.Fatalf("checkpoint publication changed graph head: %v", err)
+		}
+	})
+}
+
+func checkIndexedReadyRefusal(t *testing.T, f *fixture, grouped bool, replace func()) {
+	t.Helper()
+	page, _, code := f.publicReady(t, "one", false, "dense", 3, "", grouped)
+	if code != "" || grouped && page.Count == 0 || !grouped && len(page.Items) == 0 {
+		t.Fatalf("baseline Ready: %+v, code=%q", page, code)
+	}
+	calls := 0
+	f.observePlan = func(driver.ScopeReadyPlan) {
+		calls++
+		replace()
+	}
+	page, _, code = f.publicReady(t, "one", false, "dense", 3, "", grouped)
+	if calls != 1 || code != "authz_unavailable" || len(page.Items) != 0 || page.Count != 0 || len(page.Groups) != 0 || page.NextCursor != "" {
+		t.Fatalf("Ready after authority change: %+v, code=%q, SQL plans=%d", page, code, calls)
 	}
 }

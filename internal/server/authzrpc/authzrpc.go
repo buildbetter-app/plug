@@ -185,6 +185,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 			generation = coreevents.StaticReadPolicyGeneration
 		}
 	}
+	checker.readPolicyGeneration = generation
 	ns, chain := checker.chain.Namespace, checker.chain
 	options := []pipeline.Option{pipeline.WithOntology(ontology), pipeline.WithAuthorizer(checker), pipeline.WithEventContext(checker), pipeline.WithClock(now)}
 	identityOptions, bindIdentity := checker.boundIdentity.Options(config.PrefixResolver)
