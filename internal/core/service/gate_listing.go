@@ -8,6 +8,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
 // GateListRequest asks for exact installed gate nodes. Limit zero is unlimited.
@@ -64,6 +65,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 	page := BeadPage{Items: []Bead{}, AsOf: AsOf{Revision: *view.At, Incarnation: view.Incarnation}}
 	scopeCommitment := ""
 	var scoped map[string]storedBead
+	var members map[string]bool
 	if req.Scope != nil {
 		if err := s.AuthorizeScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
 			return BeadPage{}, err
@@ -72,7 +74,7 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		if err != nil {
 			return BeadPage{}, err
 		}
-		scoped = selected.Rows
+		scoped, members = selected.Rows, selected.MemberIDs
 		scopeCommitment = selected.Commitment
 	}
 	type candidate struct {
@@ -172,8 +174,25 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		}
 		cursor = rows.NextCursor
 	}
-	if provider := s.workflowProvider(); provider != nil && scoped == nil {
-		items, err := provider.ListItems(ctx, by, req.Project, workflowMeta(by, "gate.list", req.Project, req.Agent))
+	if provider := s.workflowProvider(); provider != nil {
+		meta := workflowMeta(by, "gate.list", req.Project, req.Agent)
+		var items []workflowplugin.ItemView
+		if members == nil {
+			items, err = provider.ListItems(ctx, by, req.Project, meta)
+		} else {
+			image, pinErr := provider.PinScopeReady(ctx)
+			if pinErr != nil {
+				return BeadPage{}, pinErr
+			}
+			covered, coverErr := s.scopeCoversWorkflow(ctx, r, req.Project, image.Head, image.Namespace)
+			if coverErr != nil {
+				return BeadPage{}, coverErr
+			}
+			if !covered {
+				return BeadPage{}, failure("cursor_invalid", "workflow gate source changed while listing; repeat the read")
+			}
+			items, err = image.ListItemsForScope(ctx, by, meta, members)
+		}
 		if err != nil {
 			return BeadPage{}, err
 		}

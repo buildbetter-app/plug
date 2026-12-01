@@ -1261,9 +1261,10 @@ func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.Princip
 		if probe != nil && meta.ScopeCommitment == "" {
 			return port.WriteOutcome{}, failure("cursor_invalid", "scoped terminal claimNext requires its selected membership commitment")
 		}
-		// The terminal probe checks candidates and the membership commitment
-		// under the head lock. A replay skips the probe, so prove the retained
-		// image against the Writer's current, authorized receipt reader.
+		// The terminal probe checks candidates and membership under Head.
+		// The guarded Writer already checks scope Modify against tracked
+		// ACL facts. Stock checks scope Read during Writer preparation.
+		var authorize func(context.Context, driver.Reader) error
 		ref := model.RefByID(req.Scope.ID, model.Natural64(0))
 		if meta.Scope != nil && probe != nil {
 			generation, err := s.readbackPolicyGeneration(ctx)
@@ -1271,16 +1272,14 @@ func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.Princip
 				return port.WriteOutcome{}, err
 			}
 			ctx = driver.WithWorkflowScopeAuthority(ctx, s.workflowScopeGenerationCheck(generation))
-			checkReady := probe
-			probe = func(ctx context.Context, r driver.Reader) (bool, error) {
-				if err := s.authorizeClaimNextScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
-					return false, err
+			if s.claimNextScopeAccess == nil {
+				authorize = func(ctx context.Context, r driver.Reader) error {
+					return s.AuthorizeScopeAt(ctx, by, r, *req.Scope.Model())
 				}
-				return checkReady(ctx, r)
 			}
 		}
 		ctx = pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
-			Commitment: meta.ScopeCommitment, ReplayOnly: probe == nil,
+			Commitment: meta.ScopeCommitment, ReplayOnly: probe == nil, Authorize: authorize,
 			Locks: []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &ref}},
 			RecheckEmptyReplay: func(ctx context.Context, reader driver.Reader, retained string) error {
 				return s.recheckEmptyScope(ctx, reader, req.Project, req.Scope, req.ScopeBudget, retained)
@@ -1378,17 +1377,6 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 		ctx = driver.WithWorkflowScopeAuthority(ctx, s.workflowScopeGenerationCheck(generation))
 	}
 	if req.Scope != nil {
-		if method == "bead.claimNext" && !req.replayOnly {
-			r, err := s.reader(ctx, by, nil)
-			if err != nil {
-				return port.WriteOutcome{}, err
-			}
-			err = s.authorizeClaimNextScopeAt(ctx, by, r, *req.Scope.Model())
-			_ = r.Close()
-			if err != nil {
-				return port.WriteOutcome{}, err
-			}
-		}
 		meta.Method = method
 		if workflowRef(req.ID) {
 			if physical, ok := s.SourceWorkflowProject(req.ID); ok {
@@ -1399,7 +1387,7 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 		if method == "bead.claim" && meta.ScopeCommitment == "" {
 			meta.ScopeCommitment = memberScopeIdentity(*req.Scope, req.ScopeBudget)
 		}
-		ctx = s.withMemberScope(ctx, meta, req.ID, *req.Scope, req.ScopeBudget, req.replayOnly)
+		ctx = s.withMemberScope(ctx, by, meta, req.ID, *req.Scope, req.ScopeBudget, req.replayOnly)
 	}
 	if meta.Scope != nil {
 		meta.Project = ""

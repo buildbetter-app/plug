@@ -230,7 +230,7 @@ func (s *Service) CompactWithOutcome(ctx context.Context, by model.PrincipalRef,
 		return port.WriteOutcome{}, err
 	}
 	if req.Scope != nil {
-		ctx = s.withMemberScope(ctx, meta, candidate.row.record.Ref, *req.Scope, req.ScopeBudget, false)
+		ctx = s.withMemberScope(ctx, by, meta, candidate.row.record.Ref, *req.Scope, req.ScopeBudget, false)
 	}
 	if meta.Scope != nil {
 		meta.Project = ""
@@ -617,7 +617,7 @@ func (s *Service) replayCompaction(ctx context.Context, by model.PrincipalRef, r
 	cs := compactionChangeSet(before, summary, raw, value.Tier)
 	if req.Scope != nil {
 		// Only the recorded target can replay; do not select or write a new member.
-		ctx = s.withMemberScope(ctx, meta, ref, *req.Scope, req.ScopeBudget, true)
+		ctx = s.withMemberScope(ctx, by, meta, ref, *req.Scope, req.ScopeBudget, true)
 	}
 	if meta.Scope != nil {
 		meta.Project = ""

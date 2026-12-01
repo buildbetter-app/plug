@@ -133,8 +133,11 @@ type ClaimScope struct {
 	Commitment string
 	// ReplayOnly refuses to start a write if the receipt disappeared.
 	ReplayOnly bool
-	Locks      []driver.LockKey
-	Recheck    func(context.Context, driver.Reader) error
+	// Authorize runs on the Writer's preparation snapshot before it takes
+	// any storage locks. Publication must retain the same graph Head.
+	Authorize func(context.Context, driver.Reader) error
+	Locks     []driver.LockKey
+	Recheck   func(context.Context, driver.Reader) error
 	// RecheckEmptyReplay verifies the membership committed by the retained
 	// receipt. A terminal null has no item on which to run a point check.
 	RecheckEmptyReplay func(context.Context, driver.Reader, string) error

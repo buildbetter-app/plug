@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,38 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
+
+func TestCompileReadyOntologyBindsDigestAndGeneration(t *testing.T) {
+	ref := model.RefByID("ontology/ready", "0")
+	source := ontology.Source{Base: ontology.DefaultDocument()}
+	raw, err := json.Marshal(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := model.Natural64(3)
+	snapshot, problems := source.Candidate(revision)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	for _, tc := range []struct {
+		name       string
+		generation model.Revision
+		digest     string
+		want       error
+	}{
+		{"older matching source", "4", snapshot.Digest(), nil},
+		{"source newer than generation", "2", snapshot.Digest(), driver.ErrUnsupported},
+		{"digest mismatch", "4", strings.Repeat("f", 64), driver.ErrUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := driver.Record{Ref: ref, Kind: "ontology", Revision: revision, Body: raw}
+			got, err := CompileReadyOntology(row, ref, tc.generation, tc.digest)
+			if !errors.Is(err, tc.want) || err == nil && got.Digest() != snapshot.Digest() {
+				t.Fatalf("compile protected source: digest=%q err=%v, want %v", got.Digest(), err, tc.want)
+			}
+		})
+	}
+}
 
 func TestPropertyIndexKeyUsesCanonicalPredicateBytes(t *testing.T) {
 	index := ontology.EdgePropertyIndex{Name: "scope_home", Property: "home"}

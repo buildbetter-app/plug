@@ -1035,7 +1035,7 @@ func TestGuardedTypedHistoryAcrossCutover(t *testing.T) {
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
 	principal := model.PrincipalRef{Kind: "user", ID: "user:history-reader", Caveats: map[string]any{
-		"refs": []model.Ref{ref(scope.ID), ref("task-1")},
+		"refs": []model.Ref{ref(scope.ID), ref("task-1"), ref("gone-1")},
 	}}
 	pins := proof.Commitment.Pins
 	ns := authz.Namespace{StoreID: pins.StoreID, Incarnation: pins.Incarnation, InstallationID: "fixed", Authority: ref("authority")}

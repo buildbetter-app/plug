@@ -334,7 +334,12 @@ func TestScopedClaimCandidatesUseSelectedModifyGrant(t *testing.T) {
 		if err != nil || (i == 0) != want {
 			t.Fatalf("live member permit = %d, want allowed=%t: %v", i, want, err)
 		}
-		ready, err := g.claimNextReadyProbe(by, req, commitment)(ctx, reader)
+		binding, err := g.checker.BindAuthorization(ctx, reader, by, authz.Modify, authz.Bead, "bead.claimNext")
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := &claimNextProbeAuthority{binding: binding, view: view}
+		ready, err := g.claimNextReadyProbe(by, req, commitment, proof)(ctx, reader)
 		if err != nil || ready != want {
 			t.Fatalf("terminal member permit = %t, want %t: %v", ready, want, err)
 		}

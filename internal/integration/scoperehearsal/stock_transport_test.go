@@ -37,6 +37,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/inprocess"
 	"github.com/buildbetter-app/plugs/internal/server/watch"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -1391,5 +1392,73 @@ func TestStockTypedClaimNextFencesScopeGrantChanges(t *testing.T) {
 	after, err := rt.Store.Meta(ctx)
 	if err != nil || after.Head != before.Head {
 		t.Fatalf("revoked queue altered the graph: %+v, %v", after, err)
+	}
+}
+
+func TestStockTypedClaimNextFencesLedgerScopeGrant(t *testing.T) {
+	path, _, _ := migratedShadow(t, 1, markClaimable)
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	ctx := model.WithScope(t.Context(), scope)
+	by := model.PrincipalRef{Kind: "user", ID: "user:ledger-scope-fence"}
+	grant := model.RefByID("config/scope-read-grant", "0")
+	var runtime *composition.Runtime
+	var withdraw atomic.Bool
+	var revocation model.Revision
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, DefaultScope: &scope,
+		Ontology:             &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return 0, nil },
+		NodeReadAccess: func(ctx context.Context, _ model.PrincipalRef, r driver.Reader, ref model.Ref) error {
+			if ref.ID != scope.ID {
+				return nil
+			}
+			rows, err := r.Get(ctx, []model.Ref{grant})
+			if err != nil {
+				return err
+			}
+			if len(rows) != 1 || string(rows[0].Body) != `{"granted":true}` {
+				return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+			}
+			if withdraw.Swap(false) {
+				// Commit the withdrawal after reading the grant on the
+				// decision snapshot. The off-ledger generation stays fixed.
+				entry, err := conformance.Seed(ctx, runtime.Store, runtime.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+					Ref: grant, Kind: "config", Op: model.OpPatch, Body: []byte(`{"granted":false}`),
+				}})
+				if err != nil {
+					return err
+				}
+				revocation = entry.Revision
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime = rt
+	defer rt.Close(context.Background())
+	_, err = conformance.Seed(ctx, rt.Store, rt.Lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+		Ref: grant, Kind: "config", Op: model.OpCreate, Body: []byte(`{"granted":true}`),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := service.ScopeFromSelector(&scope)
+	page, err := rt.Service.ClaimNextReadyPage(ctx, by, service.ReadyRequest{Project: "Current", Scope: selector})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "task-1" || page.ScopeCommitment == "" {
+		t.Fatalf("ready control: %+v, %v", page, err)
+	}
+	withdraw.Store(true)
+	_, err = rt.Service.ClaimWithOutcome(ctx, by, service.ClaimRequest{
+		ID: model.RefByID("task-1", "0"), Scope: selector, ScopeCommitment: page.ScopeCommitment,
+	}, model.WriteMeta{Method: "bead.claimNext", Scope: &scope, Project: "Current", IdempotencyKey: strings.Repeat("6", 32)})
+	var refusal *model.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != "not_found" || revocation.IsZero() {
+		t.Fatalf("claim after ledger-backed scope withdrawal: %v, revision=%s", err, revocation)
+	}
+	after, err := rt.Store.Meta(ctx)
+	if err != nil || after.Head != revocation {
+		t.Fatalf("claim advanced the graph beyond the grant withdrawal: %+v, %v", after, err)
 	}
 }

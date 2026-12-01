@@ -215,8 +215,15 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 			return port.WriteOutcome{Commit: commit, Replayed: found && replayErr == nil}, replayErr
 		}
 		w.observePhaseSince(preCtx, PhaseReplay, phaseStarted, nil)
-		if scope, ok := claimScopeFromContext(ctx); ok && scope.ReplayOnly {
-			return port.WriteOutcome{}, failure("precondition_failed", "scoped operation receipt is no longer available")
+		if scope, ok := claimScopeFromContext(ctx); ok {
+			if scope.ReplayOnly {
+				return port.WriteOutcome{}, failure("precondition_failed", "scoped operation receipt is no longer available")
+			}
+			if scope.Authorize != nil {
+				if err := scope.Authorize(preCtx, reader); err != nil {
+					return port.WriteOutcome{}, err
+				}
+			}
 		}
 
 		// Preparation may resolve aliases in an operation union arm. Give each
@@ -769,7 +776,8 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	}
 	allocatorKeys = append(allocatorKeys, driver.ProviderIdentityLocks(move.ProviderIDs)...)
 	var scopeLocks []driver.LockKey
-	if claimScope, ok := claimScopeFromContext(ctx); ok {
+	claimScope, scoped := claimScopeFromContext(ctx)
+	if scoped {
 		if meta.Method == "bead.claimNext" && (claimScope.Commitment == "" || claimScope.Commitment != meta.ScopeCommitment) {
 			return model.Commit{}, failure("internal_error", "scoped claim lacks its selected membership commitment")
 		}
@@ -795,7 +803,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if err := p.snapshot.check(states); err != nil {
 		return model.Commit{}, err
 	}
-	if claimScope, ok := claimScopeFromContext(ctx); ok && claimScope.Recheck != nil {
+	if scoped && claimScope.Recheck != nil {
 		// Recheck through the locked transaction reader. The preparation
 		// snapshot predates lock acquisition and can otherwise miss a
 		// membership edge committed between candidate selection and claim.
@@ -857,7 +865,7 @@ func (w *Writer) transact(ctx context.Context, p *prepared, by model.PrincipalRe
 	if refresh != nil && head != refreshBase {
 		return model.Commit{}, errStale
 	}
-	if p.workflowHeadFence && head != p.proposal.BaseRevision {
+	if (p.workflowHeadFence || claimScope.Authorize != nil) && head != p.proposal.BaseRevision {
 		return model.Commit{}, errStale
 	}
 	if err := driver.CheckWorkflowScopeFence(ctx, tx, head); err != nil {

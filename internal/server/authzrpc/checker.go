@@ -435,6 +435,17 @@ func (c *Checker) authorize(ctx context.Context, stage port.AuthorizationStage, 
 			}
 		}
 	}
+	if proof, ok := ctx.Value(claimNextProbeKey{}).(*claimNextProbeAuthority); ok &&
+		stage == port.AuthorizeBefore && proposal.Meta.Method == "bead.claimNext" && changeCount == 0 {
+		request, err := authz.PrepareRequest(authz.ListRequest{
+			Caller: caller, Action: authz.Modify, ResourceKind: authz.Bead, Method: "bead.claimNext",
+		})
+		if err != nil {
+			return authzError(err)
+		}
+		proof.binding = &BoundAuthorization{checker: c, slice: s, request: request, kind: authz.Bead, method: "bead.claimNext"}
+		proof.view = reader.Snapshot()
+	}
 	return nil
 }
 

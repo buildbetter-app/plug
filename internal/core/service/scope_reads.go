@@ -335,12 +335,18 @@ func memberScopeIdentity(scope ScopeSelector, budget ScopeBudget) string {
 	return model.CanonicalDigest(raw)
 }
 
-func (s *Service) withMemberScope(ctx context.Context, meta model.WriteMeta, member model.Ref, scope ScopeSelector, budget ScopeBudget, replayOnly bool) context.Context {
+func (s *Service) withMemberScope(ctx context.Context, by model.PrincipalRef, meta model.WriteMeta, member model.Ref, scope ScopeSelector, budget ScopeBudget, replayOnly bool) context.Context {
 	target := model.RefByID(scope.ID, model.Natural64(0))
 	// Only an authenticated migration route can supply Writer grant context.
 	authProject, _ := s.scopeProjects.Project(scope.ID)
+	var authorize func(context.Context, driver.Reader) error
+	if meta.Method == "bead.claimNext" && !replayOnly {
+		authorize = func(ctx context.Context, r driver.Reader) error {
+			return s.authorizeClaimNextScopeAt(ctx, by, r, *scope.Model())
+		}
+	}
 	return pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
-		Member: member, Project: authProject, Scope: scope.Model(), Commitment: meta.ScopeCommitment, ReplayOnly: replayOnly,
+		Member: member, Project: authProject, Scope: scope.Model(), Commitment: meta.ScopeCommitment, ReplayOnly: replayOnly, Authorize: authorize,
 		Locks: []driver.LockKey{driver.GraphBlockingSentinelLock, {Kind: driver.LockRecord, Ref: &target}},
 		Recheck: func(ctx context.Context, r driver.Reader) error {
 			overlay := meta.Project

@@ -817,7 +817,9 @@ func (s *GuardedService) ClaimNextWithOutcome(ctx context.Context, by model.Prin
 				return nil, err
 			}
 			meta.ScopeCommitment = page.ScopeCommitment
-			out, err := s.commitEmpty(ctx, by, req, meta, s.claimNextReadyProbe(by, req, page.ScopeCommitment))
+			proof := new(claimNextProbeAuthority)
+			writeCtx := context.WithValue(ctx, claimNextProbeKey{}, proof)
+			out, err := s.commitEmpty(writeCtx, by, req, meta, s.claimNextReadyProbe(by, req, page.ScopeCommitment, proof))
 			if err != nil {
 				if errors.Is(err, port.ErrClaimNextReady) {
 					if repeatedConflictThisPass {
@@ -937,11 +939,18 @@ func (s *GuardedService) claimPage(ctx context.Context, by model.PrincipalRef, r
 	return s.delegate.Ready(ctx, by, req)
 }
 
-// claimNextReadyProbe applies the same per-candidate modify permit as the live
-// walk, but reads through the transaction that already owns the head. An
-// unauthorized ready bead therefore does not keep an otherwise empty queue
-// from publishing its terminal null receipt.
-func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.ClaimNextRequest, commitment string) port.ClaimNextReadyProbe {
+type claimNextProbeKey struct{}
+
+// The Writer's authorizer fills this per attempt after admitting the queue.
+// The storage-locked probe must never reload facts.
+type claimNextProbeAuthority struct {
+	binding *BoundAuthorization
+	view    driver.View
+}
+
+// claimNextReadyProbe evaluates readiness on the locked graph and candidate
+// Modify against the Writer's tracked authority from that same graph Head.
+func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.ClaimNextRequest, commitment string, proof *claimNextProbeAuthority) port.ClaimNextReadyProbe {
 	return func(ctx context.Context, reader driver.Reader) (bool, error) {
 		ctx, err := withScopeAuthority(ctx, req.Scope)
 		if err != nil {
@@ -950,6 +959,16 @@ func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.
 		if s.readyCandidates == nil {
 			return false, &model.Error{Message: "authorization service is unavailable", Data: model.ErrorData{Code: "authz_unavailable", Retryable: true}}
 		}
+		binding := proof.binding
+		if binding != nil {
+			current := reader.Snapshot()
+			if current.At == nil || proof.view.At == nil || *current.At != *proof.view.At ||
+				current.Incarnation != proof.view.Incarnation || current.Branch != proof.view.Branch {
+				return false, port.ErrClaimNextReady
+			}
+		} else if req.Scope != nil {
+			return false, hierarchyUnavailable()
+		}
 		items, err := s.readyCandidates(ctx, by, service.ReadyRequest{Project: req.Project, Scope: req.Scope, ScopeBudget: req.ScopeBudget, ScopeCommitment: commitment, ViewID: req.ViewID, Filter: req.Filter}, reader)
 		if err != nil {
 			return false, err
@@ -957,9 +976,8 @@ func (s *GuardedService) claimNextReadyProbe(by model.PrincipalRef, req service.
 		if len(items) == 0 {
 			return false, nil
 		}
-		binding, decisionErr := s.checker.BindAuthorization(ctx, reader, by, authz.Modify, authz.Bead, "bead.claimNext")
-		if decisionErr != nil {
-			return false, decisionErr
+		if binding == nil {
+			return false, hierarchyUnavailable()
 		}
 		for _, bead := range items {
 			allowed, err := s.claimMemberAllowed(ctx, binding, req, bead)

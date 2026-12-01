@@ -283,17 +283,21 @@ func (t *transaction) saveReceipt(ctx context.Context, scope []byte, h driver.Ch
 // All earlier SQL failures roll back determinately. A failed COMMIT without a
 // server SQLSTATE cannot prove whether publication reached the engine.
 func (t *transaction) publish(ctx context.Context, key string) error {
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		_ = t.finish()
+		return err
+	}
 	if err := t.fence(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = t.finish()
 		return err
 	}
 	return t.commitSQL(ctx, key)
 }
 
 func (t *transaction) commitSQL(ctx context.Context, key string) error {
-	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
-		_ = t.finish()
-		return err
-	}
 	restore := t.restore != nil && t.stream == nil
 	err := t.sql.Commit()
 	_ = t.finish()

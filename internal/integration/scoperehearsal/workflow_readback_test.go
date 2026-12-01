@@ -37,6 +37,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 	"github.com/buildbetter-app/plugs/plugins/workflow"
 )
 
@@ -449,10 +450,69 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 	}
 }
 
+// The replacement enters Write while MutableFacts holds its mutex. Let the
+// empty queue proceed only after it owns Head and that replacement has begun.
+type queuePublicationStore struct {
+	*sqlite.Store
+	claimHead          chan struct{}
+	replacementEntered chan struct{}
+}
+
+func (s *queuePublicationStore) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	if s.claimHead == nil {
+		return s.Store.Write(ctx, lease)
+	}
+	if driver.PublicationMethod(ctx) != "bead.claimNext" {
+		select {
+		case <-s.replacementEntered:
+		default:
+			close(s.replacementEntered)
+		}
+		return s.Store.Write(ctx, lease)
+	}
+	tx, err := s.Store.Write(ctx, lease)
+	if err != nil {
+		return nil, err
+	}
+	return &queuePublicationTx{
+		WriteTx: tx, EdgePropertyIndexReader: tx.(driver.EdgePropertyIndexReader),
+		EdgePropertyInstallReader:  tx.(driver.EdgePropertyInstallReader),
+		CheckpointInventoryGuardTx: tx.(driver.CheckpointInventoryGuardTx),
+		claimHead:                  s.claimHead, replacementEntered: s.replacementEntered,
+	}, nil
+}
+
+type queuePublicationTx struct {
+	driver.WriteTx
+	driver.EdgePropertyIndexReader
+	driver.EdgePropertyInstallReader
+	driver.CheckpointInventoryGuardTx
+	claimHead          chan struct{}
+	replacementEntered chan struct{}
+}
+
+func (t *queuePublicationTx) Head(ctx context.Context) (model.Revision, error) {
+	head, err := t.WriteTx.Head(ctx)
+	if err != nil {
+		return "", err
+	}
+	select {
+	case <-t.claimHead:
+	default:
+		close(t.claimHead)
+	}
+	select {
+	case <-t.replacementEntered:
+		return head, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
 func TestGuardedFreshTypedClaimNextUsesScopeModify(t *testing.T) {
 	ctx := t.Context()
 	path, _, _ := migratedShadow(t, 1, markClaimable)
-	store := openSQLite(t, path)
+	store := &queuePublicationStore{Store: openSQLite(t, path).(*sqlite.Store)}
 	defer store.Close()
 	lease, err := store.Lease(ctx, "guarded-typed-queue", driver.LeaseTTL)
 	if err != nil {
@@ -542,9 +602,66 @@ func TestGuardedFreshTypedClaimNextUsesScopeModify(t *testing.T) {
 	if err != nil || doc.Status != "in_progress" || doc.Lease == nil || doc.Lease.Principal.ID != agent.ID {
 		t.Fatalf("guarded queue did not claim the member: %s, %v", rows[0].Body, err)
 	}
-	facts.Grants = nil
-	if err := authority.Replace(facts); err != nil {
-		t.Fatal(err)
+	if !t.Run("empty queue while ACL replacement waits", func(t *testing.T) {
+		before, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		headHeld := make(chan struct{})
+		replacementEntered := make(chan struct{})
+		store.claimHead = headHeld
+		store.replacementEntered = replacementEntered
+		next := facts
+		next.Grants = nil
+		replaced := make(chan error, 1)
+		go func() {
+			select {
+			case <-headHeld:
+				replaced <- authority.Replace(next)
+			case <-ctx.Done():
+				replaced <- ctx.Err()
+			}
+		}()
+		type answer struct {
+			result client.Result
+			err    error
+		}
+		claimed := make(chan answer, 1)
+		go func() {
+			params := map[string]any{"filter": map[string]any{"includeEphemeral": false, "types": []string{"team"}}}
+			result, err := c.Call(ctx, "bead.claimNext", params, strings.Repeat("4", 32))
+			claimed <- answer{result, err}
+		}()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		select {
+		case got := <-claimed:
+			if got.err != nil || string(got.result.JSON) != "null" || got.result.Replayed {
+				t.Errorf("authorized empty queue: %s, %v", got.result.JSON, got.err)
+			}
+		case <-deadline.C:
+			// Release the lease so a regression can unwind its held locks.
+			_ = lease.Release(ctx)
+			t.Fatal("terminal claim blocked behind concurrent ACL replacement")
+		}
+		select {
+		case err := <-replaced:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-deadline.C:
+			_ = lease.Release(ctx)
+			t.Fatal("ACL replacement did not finish after terminal publication")
+		}
+		store.claimHead = nil
+		store.replacementEntered = nil
+		after, err := store.Meta(ctx)
+		at, _ := before.Head.Uint64()
+		if err != nil || after.Head != model.Natural64(at+2) {
+			t.Fatalf("expected one terminal receipt and one ACL publication: %+v, %v", after, err)
+		}
+	}) {
+		return
 	}
 	refuse("3")
 }
