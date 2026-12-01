@@ -123,3 +123,8 @@ filegroup(
     srcs = glob(["**"]),
     visibility = ["//visibility:public"],
 )
+
+exports_files(
+    ["testdata/recorded-timers/canonical904/timer-capture/timer-native-dump.tar"],
+    visibility = ["//internal/integration/scoperehearsal:__pkg__"],
+)

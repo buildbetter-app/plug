@@ -48,7 +48,7 @@ func makePlan(ctx context.Context, store driver.Store, spec specification, timin
 	if !ok {
 		return job, driver.ErrUnsupported
 	}
-	inventory, err := capable.ReadCheckpointInventory(ctx, driver.View{At: &meta.Head, Incarnation: meta.Incarnation})
+	inventory, err := capable.ReadCheckpointInventory(driver.WithRetainedSourceRead(ctx), driver.View{At: &meta.Head, Incarnation: meta.Incarnation})
 	if err != nil {
 		return job, err
 	}
@@ -190,7 +190,7 @@ func scanProvider(ctx context.Context, store driver.Store, inventory driver.Chec
 			if closeErr := report.Close(); closeErr != nil {
 				err = errors.Join(err, closeErr)
 			}
-			if report.Archive != nil && report.Archive.HasNativeDelta() {
+			if report.Archive != nil {
 				report.Archive.ReleaseNativeDecoded()
 			}
 		}()

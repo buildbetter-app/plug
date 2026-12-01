@@ -26,10 +26,12 @@ go_test(
     data = [
         "//cmd/plug:plug",
         "//internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz",
+        "//spec/cardb24:testdata/recorded-timers/canonical904/timer-capture/timer-native-dump.tar",
         "//tools/native-receive",
     ],
     env = {
         "PLUG_BINARY": "$(rootpath //cmd/plug:plug)",
+        "SCOPE_LEGACY_TAR": "$(rootpath //spec/cardb24:testdata/recorded-timers/canonical904/timer-capture/timer-native-dump.tar)",
         "SCOPE_NATIVE_CAPTURE": "$(rootpath //internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz)",
         "SCOPE_NATIVE_RECEIVER": "$(rootpath //tools/native-receive)",
     },
@@ -57,6 +59,7 @@ go_test(
         "//internal/core/service",
         "//internal/core/sourceprovenance",
         "//internal/core/viewops",
+        "//internal/integration/converterroundtrip",
         "//internal/integration/graphcertfixture",
         "//internal/plugins/authnapikey",
         "//internal/server/authn",

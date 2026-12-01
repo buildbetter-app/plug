@@ -278,7 +278,7 @@ func verifyShadow(ctx context.Context, store driver.Store, job prepared) error {
 	if !ok {
 		return driver.ErrUnsupported
 	}
-	current, err := capable.ReadCheckpointInventory(ctx, driver.View{At: &meta.Head, Incarnation: meta.Incarnation})
+	current, err := capable.ReadCheckpointInventory(driver.WithRetainedSourceRead(ctx), driver.View{At: &meta.Head, Incarnation: meta.Incarnation})
 	if err != nil {
 		return err
 	}
