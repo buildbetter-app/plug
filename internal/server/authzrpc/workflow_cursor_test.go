@@ -412,7 +412,7 @@ func TestWorkflowReadySignedRPCBindsCompiledWorkflowSnapshot(t *testing.T) {
 		if err := json.Unmarshal(body, &payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload.Version != 2 || !strings.HasPrefix(payload.ReadyMembership, "v2:") {
+		if payload.Version != 4 || !strings.HasPrefix(payload.ReadyMembership, "v2:") {
 			t.Fatalf("signed Ready did not use the compiled membership binding: %+v", payload)
 		}
 		// The original signed token must reach the guarded compiled Ready path,

@@ -16,7 +16,12 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
-const maxCursorBytes = 16384
+const (
+	maxCursorBytes = 16384
+	// Label hydration changes the candidate set used to interpret offsets.
+	pageCursorVersion    = 3
+	readyV2CursorVersion = 4
+)
 
 type pageCodec struct {
 	key         []byte
@@ -180,13 +185,11 @@ func (c *pageCodec) decode(call Call, p serviceParams) (*service.PagePosition, e
 		return nil, cursorInvalid()
 	}
 	var payload cursorPayload
-	if err = wire.DecodeInto(body, &payload); err != nil || (payload.Version != 1 && payload.Version != 2) || payload.Offset < 0 {
+	if err = wire.DecodeInto(body, &payload); err != nil || (payload.Version != pageCursorVersion && payload.Version != readyV2CursorVersion) || payload.Offset < 0 {
 		return nil, cursorInvalid()
 	}
-	// Version two is reserved for the domain-separated compiled Ready
-	// commitment. Version-one tokens retain the original digest verifier so
-	// existing signed cursors continue to work until normal expiry.
-	if (payload.Version == 2) != strings.HasPrefix(payload.ReadyMembership, "v2:") {
+	// Compiled Ready keeps its domain-separated membership commitment.
+	if (payload.Version == readyV2CursorVersion) != strings.HasPrefix(payload.ReadyMembership, "v2:") {
 		return nil, cursorInvalid()
 	}
 	// Check scope under the authenticated token's own generation before
@@ -261,7 +264,7 @@ func (c *pageCodec) encode(call Call, p serviceParams, position service.PagePosi
 		return "", err
 	}
 	payload := cursorPayload{
-		Version: 1, Method: call.Method, Principal: principal, Scope: scope,
+		Version: pageCursorVersion, Method: call.Method, Principal: principal, Scope: scope,
 		Ontology: c.ontology, Incarnation: c.incarnation, Offset: position.Offset,
 		AsOf:                  asOf{position.AsOf.Revision, position.AsOf.Incarnation},
 		AuthorizationRevision: position.AuthorizationRevision,
@@ -273,7 +276,7 @@ func (c *pageCodec) encode(call Call, p serviceParams, position service.PagePosi
 		ScopeOrderToken:       position.ScopeOrderToken,
 	}
 	if strings.HasPrefix(position.ReadyMembership, "v2:") {
-		payload.Version = 2
+		payload.Version = readyV2CursorVersion
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

@@ -3,6 +3,8 @@ package rpc_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -376,6 +378,122 @@ func TestSignedCursorPagingAtByteBoundary(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type filteredPagingProbe struct {
+	serviceProbe
+	page func(service.ReadyRequest) service.BeadPage
+}
+
+func (p *filteredPagingProbe) Ready(_ context.Context, _ model.PrincipalRef, r service.ReadyRequest) (service.BeadPage, error) {
+	return p.page(r), nil
+}
+
+func (p *filteredPagingProbe) Blocked(_ context.Context, _ model.PrincipalRef, r service.ReadyRequest) (service.BlockedPage, error) {
+	page := p.page(r)
+	out := service.BlockedPage{AsOf: page.AsOf, Next: page.Next, Membership: page.ReadyMembership}
+	for _, bead := range page.Items {
+		bead.Blocked = true
+		out.Items = append(out.Items, service.BlockedBead{Bead: bead, BlockedBy: []model.Ref{}, BlockedByCount: 1, HiddenBlockers: 1})
+	}
+	return out, nil
+}
+
+func TestFilteredReadyAndBlockedRejectPreHydrationPageCursors(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, method := range []string{"bead.ready", "bead.blocked"} {
+		for _, tc := range []struct {
+			filter, membership string
+			old, fresh, wrong  int
+		}{
+			{"excludeLabels", digest, 1, 3, 4},
+			{"labels", "v2:" + digest, 2, 4, 3},
+		} {
+			t.Run(method+"/"+tc.filter, func(t *testing.T) {
+				ctx := t.Context()
+				config := pagingConfig()
+				calls := 0
+				probe := &filteredPagingProbe{page: func(req service.ReadyRequest) service.BeadPage {
+					calls++
+					if req.Filter == nil {
+						t.Fatal("service lost the page filter")
+					}
+					labels := req.Filter.ExcludeLabels
+					if tc.filter == "labels" {
+						labels = req.Filter.Labels
+					}
+					if !reflect.DeepEqual(labels, []string{"stable"}) || req.Position != nil && req.Position.ReadyMembership != tc.membership {
+						t.Fatalf("service lost the label or membership binding: %+v", req)
+					}
+					at := service.AsOf{Revision: model.Natural64(9), Incarnation: config.Incarnation}
+					if req.Position != nil {
+						if req.Position.Offset != 1 || req.Position.AsOf != at {
+							t.Fatalf("wrong continuation position: %+v", req.Position)
+						}
+						return service.BeadPage{Items: []service.Bead{{ID: "last", Type: "issue"}}, AsOf: at, ReadyMembership: tc.membership}
+					}
+					return service.BeadPage{Items: []service.Bead{{ID: "first", Type: "issue"}}, AsOf: at, ReadyMembership: tc.membership,
+						Next: &service.PagePosition{Offset: 1, AsOf: at, ReadyMembership: tc.membership}}
+				}}
+				s := pagingServer(t, probe, config)
+				params := map[string]any{"limit": 1, "filter": map[string]any{tc.filter: []string{"stable"}}}
+				checkItem := func(page map[string]any, want string) {
+					t.Helper()
+					items := page["items"].([]any)
+					if len(items) != 1 {
+						t.Fatalf("expected one item: %v", page)
+					}
+					item := items[0].(map[string]any)
+					if method == "bead.blocked" {
+						item = item["bead"].(map[string]any)
+					}
+					if item["id"] != want {
+						t.Fatalf("page item = %v, want %s", item, want)
+					}
+				}
+				first := result(t, call(t, s, ctx, method, paramsJSON(t, params)))
+				checkItem(first, "first")
+				token := first["nextCursor"].(string)
+				encoded, _, ok := strings.Cut(token, ".")
+				if !ok {
+					t.Fatalf("missing signed cursor: %q", token)
+				}
+				body, err := base64.RawURLEncoding.DecodeString(encoded)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var payload map[string]json.RawMessage
+				if err := json.Unmarshal(body, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if string(payload["version"]) != fmt.Sprint(tc.fresh) {
+					t.Fatalf("payload version = %s, want %d", payload["version"], tc.fresh)
+				}
+				// Keep the authenticated request and position bindings. Reject
+				// the old payload version and the wrong current membership format.
+				for _, version := range []int{tc.old, tc.wrong} {
+					payload["version"] = json.RawMessage(fmt.Sprint(version))
+					body, err := json.Marshal(payload)
+					if err != nil {
+						t.Fatal(err)
+					}
+					mac := hmac.New(sha256.New, config.CursorKey)
+					_, _ = mac.Write(body)
+					params["cursor"] = base64.RawURLEncoding.EncodeToString(body) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+					requireCode(t, call(t, s, ctx, method, paramsJSON(t, params)), "cursor_invalid")
+				}
+				if calls != 1 {
+					t.Fatalf("rejected cursor reached service, calls=%d", calls)
+				}
+				params["cursor"] = token
+				last := result(t, call(t, s, ctx, method, paramsJSON(t, params)))
+				checkItem(last, "last")
+				if calls != 2 || last["nextCursor"] != nil {
+					t.Fatalf("expected a final page, calls=%d page=%v", calls, last)
+				}
+			})
+		}
 	}
 }
 

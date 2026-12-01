@@ -1147,21 +1147,30 @@ func markClaimable(source *ontology.Source) {
 
 func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
 	ctx := t.Context()
-	const id, title, slug = "zz-task", "Alpha task", "alpha-task"
-	// Age both migrated versions for stale paging before updating the slug.
+	const id, title, slug, lastID = "zz-task", "Alpha task", "alpha-task", "zzz-task"
+	// Age migrated versions for stale paging before updating the slug.
 	cutoverTime := time.Now().UTC().AddDate(0, 0, -2)
-	path, _, _ := migratedShadowAt(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+	path, proof, _ := migratedShadowAt(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+		ids := []string{id, lastID}
 		writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)), pipeline.WithIDGenerator(func() (string, error) {
-			return id, nil
+			if len(ids) == 0 {
+				return "", fmt.Errorf("unexpected fixture ID allocation")
+			}
+			next := ids[0]
+			ids = ids[1:]
+			return next, nil
 		}))
 		by := model.PrincipalRef{Kind: "user", ID: "fixture"}
-		op := model.Op{Kind: model.OpCreate, Create: &model.CreateOp{
-			Type: "issue", Project: "Current", Fields: map[string]any{"title": title, "labels": []string{"alpha"}},
-		}}
-		if _, err := writer.Apply(ctx, by, model.ChangeSet{Ops: []model.Op{op}}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("1", 32)}); err != nil {
+		var ops []model.Op
+		for _, name := range []string{title, "Zulu task"} {
+			ops = append(ops, model.Op{Kind: model.OpCreate, Create: &model.CreateOp{
+				Type: "issue", Project: "Current", Fields: map[string]any{"title": name, "labels": []string{"alpha"}},
+			}})
+		}
+		if _, err := writer.Apply(ctx, by, model.ChangeSet{Ops: ops}, model.WriteMeta{Method: "tx.apply", IdempotencyKey: strings.Repeat("1", 32)}); err != nil {
 			t.Fatal(err)
 		}
-		return 1, 1
+		return 2, 1
 	}, false, cutoverTime, markClaimable)
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 	signingKey := []byte(strings.Repeat("k", 32))
@@ -1197,6 +1206,63 @@ func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
 		}
 	}
 
+	t.Run("history cursor", func(t *testing.T) {
+		const method = "history.query"
+		revision := model.Natural64(proof.Commitment.Revision)
+		params := map[string]any{
+			"asOf":   map[string]any{"revision": revision},
+			"filter": map[string]any{"types": []string{"issue"}, "excludeLabels": []string{"stable"}},
+			"limit":  1,
+		}
+		checkPage := func(p service.BeadPage, want string) {
+			t.Helper()
+			if len(p.Items) != 1 || p.Items[0].ID != want || p.AsOf.Revision != revision {
+				t.Fatalf("expected only %s at revision %s, got %+v", want, revision, p)
+			}
+		}
+		var first service.BeadPage
+		call(t, method, params, "", &first)
+		checkPage(first, id)
+
+		// Before hydration task-1 passed the exclusion and occupied offset 0.
+		// Recreate its signed version-1 continuation at offset 1 with the
+		// same request, snapshot and unfiltered scope commitment.
+		encoded, _, ok := strings.Cut(first.NextCursor, ".")
+		if !ok {
+			t.Fatalf("missing signed continuation: %q", first.NextCursor)
+		}
+		body, err := base64.RawURLEncoding.DecodeString(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if string(payload["version"]) != "3" || string(payload["offset"]) != "1" || len(payload["scopeCommitment"]) == 0 {
+			t.Fatalf("unexpected signed scoped history position: %s", body)
+		}
+		payload["version"] = json.RawMessage(`1`)
+		body = testJSON(t, payload)
+		mac := hmac.New(sha256.New, signingKey)
+		_, _ = mac.Write(body)
+		params["cursor"] = base64.RawURLEncoding.EncodeToString(body) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+		_, err = selected.Call(ctx, method, params, "")
+		var remote *wire.Error
+		if !errors.As(err, &remote) || remote.Data.Code != "cursor_invalid" {
+			t.Fatalf("pre-fix history cursor: got %v, want cursor_invalid", err)
+		}
+
+		params["cursor"] = first.NextCursor
+		var last service.BeadPage
+		call(t, method, params, "", &last)
+		checkPage(last, lastID)
+		if last.NextCursor != "" || last.AsOf != first.AsOf {
+			t.Fatalf("expected final page at %+v, got %+v", first.AsOf, last)
+		}
+	})
+
+	viewResources := []string{"task-1", id}
 	for _, tc := range []struct {
 		name           string
 		grouped, stale bool
@@ -1208,7 +1274,7 @@ func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
 	} {
 		t.Run("cursor/"+tc.name, func(t *testing.T) {
 			definition := map[string]any{
-				"filter": map[string]any{"types": []string{"issue"}},
+				"filter": map[string]any{"types": []string{"issue"}, "resources": viewResources},
 				"fields": []string{"id"}, "sort": []string{"title"}, "budgetTokens": 1,
 			}
 			if tc.grouped {
@@ -1300,7 +1366,7 @@ func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
 	} {
 		t.Run("ready/"+tc.field, func(t *testing.T) {
 			var page struct{ Items []service.Bead }
-			filter := map[string]any{"types": []string{"issue"}, tc.field: []string{"alpha"}}
+			filter := map[string]any{"types": []string{"issue"}, "resources": viewResources, tc.field: []string{"alpha"}}
 			call(t, "bead.ready", map[string]any{"filter": filter}, "", &page)
 			if len(page.Items) != 1 || page.Items[0].ID != tc.id || !slices.Equal(page.Items[0].Labels, tc.labels) {
 				t.Fatalf("migrated bead.ready %s: %+v", tc.field, page.Items)
@@ -1373,7 +1439,7 @@ func TestStockMigratedLabelsAndViewTitles(t *testing.T) {
 		{"sort desc", "", []string{"-title"}, []string{"task-1", id}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			filter := map[string]any{"types": []string{"issue"}}
+			filter := map[string]any{"types": []string{"issue"}, "resources": viewResources}
 			definition := map[string]any{"filter": filter}
 			if tc.query != "" {
 				filter["query"] = tc.query

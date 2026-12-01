@@ -108,7 +108,7 @@ func TestCompiledReadyUsesPersistedIntegralJSONPriorityNumbers(t *testing.T) {
 		t.Fatalf("signed finite Ready rejected persisted integral numbers: page=%+v err=%v", signed, err)
 	}
 	version, membership := signedReadyPayload(t, signed.next.token)
-	if version != 2 || !strings.HasPrefix(membership, "v2:") {
+	if version != 4 || !strings.HasPrefix(membership, "v2:") {
 		t.Fatalf("signed Ready did not carry compiled v2 membership: version=%d membership=%q", version, membership)
 	}
 }
