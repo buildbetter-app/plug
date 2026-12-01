@@ -108,9 +108,14 @@ func newTransportFixture(t *testing.T, authenticated bool, now func() time.Time,
 	if err != nil {
 		t.Fatal(err)
 	}
-	var domain rpc.Service = service.New(f.store, lease, writer, service.WithOntology(ontology))
+	options := []service.Option{service.WithOntology(ontology)}
 	if scope != nil {
-		domain = scopeFixtureService{domain.(*service.Service)}
+		options = append(options, service.WithPublicNodeReferenceAccess(""))
+	}
+	domain := service.New(f.store, lease, writer, options...)
+	var bound rpc.Service = domain
+	if scope != nil {
+		bound = scopeFixtureService{domain}
 		err := registry.Register("presence.list", func(ctx context.Context, c rpc.Call) (any, error) {
 			return map[string]any{"presence": []any{}, "scope": model.ScopeFromContext(ctx)}, nil
 		})
@@ -118,7 +123,7 @@ func newTransportFixture(t *testing.T, authenticated bool, now func() time.Time,
 			t.Fatal(err)
 		}
 	}
-	if err := rpc.BindService(registry, domain); err != nil {
+	if err := rpc.BindService(registry, bound); err != nil {
 		t.Fatal(err)
 	}
 	if err := rpc.BindAdmin(registry, restore.NewManager(f.store, lease, nil)); err != nil {

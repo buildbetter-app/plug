@@ -2,6 +2,7 @@ package converterroundtrip_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -160,6 +161,20 @@ func TestImportedWorkflowGraphUsesSelectedScope(t *testing.T) {
 				by.Caveats = map[string]any{"projects": []model.Ref{tc.permit}}
 			}
 			blocked, err := guard.Service.Blocked(t.Context(), by, service.ReadyRequest{Project: selected, Scope: &scope})
+			cycleRequest := service.CyclesRequest{
+				Project: selected, Scope: &scope, IncludeEphemeral: true, IncludeTracks: true,
+			}
+			if tc.permit == physicalRef {
+				var blockedErr, cyclesErr *model.Error
+				if !errors.As(err, &blockedErr) || blockedErr.Data.Code != "not_found" {
+					t.Errorf("Blocked returned %v, want not_found", err)
+				}
+				_, err := guard.Service.Cycles(t.Context(), by, cycleRequest)
+				if !errors.As(err, &cyclesErr) || cyclesErr.Data.Code != "not_found" {
+					t.Errorf("Cycles returned %v, want not_found", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,9 +190,7 @@ func TestImportedWorkflowGraphUsesSelectedScope(t *testing.T) {
 					}
 				}
 			}
-			cycles, err := guard.Service.Cycles(t.Context(), by, service.CyclesRequest{
-				Project: selected, Scope: &scope, IncludeEphemeral: true, IncludeTracks: true,
-			})
+			cycles, err := guard.Service.Cycles(t.Context(), by, cycleRequest)
 			if err != nil {
 				t.Fatal(err)
 			}
