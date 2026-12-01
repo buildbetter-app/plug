@@ -159,9 +159,10 @@ func openScopeStore(t *testing.T, engine string, size int, nested, migrated bool
 }
 
 type scopeFixtureOptions struct {
-	allAgree      bool
-	beforeCutover func(*fixture)
-	afterSeed     func(*fixture)
+	allAgree          bool
+	equivalentOverlay bool
+	beforeCutover     func(*fixture)
+	afterSeed         func(*fixture)
 }
 
 func openScopeStoreWithOptions(t *testing.T, engine string, size int, nested, migrated bool, options scopeFixtureOptions) *fixture {
@@ -289,7 +290,11 @@ func openScopeStoreWithOptions(t *testing.T, engine string, size int, nested, mi
 		if options.beforeCutover != nil {
 			options.beforeCutover(f)
 		}
-		seal, err := scoperehearsal.MigrateFixture(ctx, store, lease, f.source.Ref.ID, asJSON(t, ontology.Source{Base: doc}), scopemigration.Config{
+		target := ontology.Source{Base: doc}
+		if options.equivalentOverlay {
+			target.Overlays = map[string]ontology.Document{"ops": {}}
+		}
+		seal, err := scoperehearsal.MigrateFixture(ctx, store, lease, f.source.Ref.ID, asJSON(t, target), scopemigration.Config{
 			Time: time.Now().UTC(), Principal: actor, Relation: relation, EdgeKind: kind, TargetType: "collection", SourceTypes: membership.SourceTypes,
 			Properties: model.LinkProperties{"enrolled": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{project: {ID: "original-collection"}},
 		})

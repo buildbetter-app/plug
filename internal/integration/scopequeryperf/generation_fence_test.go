@@ -643,14 +643,22 @@ func TestIndexedReadyClosesContentBeforeReturning(t *testing.T) {
 func TestIndexedReadyFencesAuthorityAfterReaderClose(t *testing.T) {
 	f := openFixture(t, "sqlite", 8, false)
 	req := service.ReadyRequest{Project: "one-leaf", Scope: &service.ScopeSelector{Type: "collection", ID: "one-leaf"}, GroupByType: true}
-	for _, mode := range []string{"checker generation", "domain generation", "history floor", "lease lost", "checkpoint"} {
+	for _, mode := range []string{"checker generation", "domain generation", "history floor", "lease lost", "lease lost during generation", "checkpoint"} {
 		t.Run(mode, func(t *testing.T) {
 			store := &readyFenceStore{Store: f.store, CheckpointGenerationObserver: f.store.(driver.CheckpointGenerationObserver)}
 			lease := readyFenceLease{ActiveLease: f.lease, lost: make(chan struct{})}
 			var generation uint64
+			var generationCalls int
+			var loseLeaseDuringGeneration bool
 			var checkerSource, domainSource coreevents.ReadPolicyGeneration
-			source := func(context.Context) (uint64, error) { return generation, nil }
-			if mode == "checker generation" {
+			source := func(context.Context) (uint64, error) {
+				generationCalls++
+				if loseLeaseDuringGeneration && generationCalls == 2 {
+					close(lease.lost)
+				}
+				return generation, nil
+			}
+			if mode == "checker generation" || mode == "lease lost during generation" {
 				checkerSource = source
 			}
 			if mode == "domain generation" {
@@ -661,9 +669,11 @@ func TestIndexedReadyFencesAuthorityAfterReaderClose(t *testing.T) {
 				t.Fatalf("baseline count: %+v, %v", count, err)
 			}
 			want := model.ErrorCode("authz_unavailable")
-			if mode == "lease lost" {
+			if mode == "lease lost" || mode == "lease lost during generation" {
 				want = "busy"
 			}
+			generationCalls = 0
+			loseLeaseDuringGeneration = mode == "lease lost during generation"
 			store.reads, store.closeAt = 0, 2
 			store.afterClose = func() error {
 				switch mode {
@@ -697,6 +707,9 @@ func TestIndexedReadyFencesAuthorityAfterReaderClose(t *testing.T) {
 				return nil
 			}
 			count, err := guarded.ReadyCount(t.Context(), actor, req)
+			if loseLeaseDuringGeneration && generationCalls != 2 {
+				t.Fatalf("expected final generation callback, got %d calls", generationCalls)
+			}
 			var typed *model.Error
 			if store.reads != 2 || store.afterClose != nil || count.Count != 0 || !count.AsOf.Revision.IsZero() ||
 				!errors.As(err, &typed) || typed.Data.Code != want {
@@ -738,8 +751,8 @@ func TestSparseReadyContinuationRefusesArchivedScope(t *testing.T) {
 }
 
 func TestIndexedReadyDeepScopeTargetBudget(t *testing.T) {
-	const size = 64
-	f := openScopeStoreWithOptions(t, "sqlite", size, true, true, scopeFixtureOptions{allAgree: true, afterSeed: func(f *fixture) {
+	const size = 128
+	f := openScopeStoreWithOptions(t, "sqlite", size, true, true, scopeFixtureOptions{allAgree: true, equivalentOverlay: true, afterSeed: func(f *fixture) {
 		f.grantIDs["sparse"] = f.grantIDs["dense"]
 		head, err := storeMeta(t, f.store).Head.Uint64()
 		if err != nil {
@@ -766,6 +779,9 @@ func TestIndexedReadyDeepScopeTargetBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}})
+	if f.snap.EffectiveOverlay("ops") != "ops" {
+		t.Fatal("expected configured ops overlay")
+	}
 	for _, visibility := range []string{"dense", "sparse"} {
 		page, payloads, code := f.publicReady(t, "one", true, visibility, 50, "", false)
 		if code != "" || len(page.Items) != 50 || page.NextCursor == "" || payloads > 60 {
@@ -773,7 +789,7 @@ func TestIndexedReadyDeepScopeTargetBudget(t *testing.T) {
 		}
 		next, payloads, code := f.publicReady(t, "one", true, visibility, 50, page.NextCursor, false)
 		want := size - (size+10)/11
-		if code != "" || len(next.Items) != want-50 || payloads > 60 {
+		if code != "" || len(next.Items) != 50 || next.NextCursor == "" || payloads > 60 {
 			t.Fatalf("deep %s continuation count=%d code=%q payloads=%d", visibility, len(next.Items), code, payloads)
 		}
 		count, payloads, code := f.publicReady(t, "one", true, visibility, 50, "", true)

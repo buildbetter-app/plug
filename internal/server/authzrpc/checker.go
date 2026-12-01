@@ -41,10 +41,7 @@ var _ port.Authorizer = (*Checker)(nil)
 var _ port.EventContextSource = (*Checker)(nil)
 
 func (c *Checker) callerFor(ctx context.Context, p model.PrincipalRef) (authz.Caller, error) {
-	if c == nil || c.caller == nil {
-		return authz.Caller{}, fmt.Errorf("authorization caller source is unavailable")
-	}
-	value, err := c.caller(ctx, p)
+	value, err := c.sourceCaller(ctx, p)
 	if err != nil {
 		return authz.Caller{}, err
 	}
@@ -52,6 +49,13 @@ func (c *Checker) callerFor(ctx context.Context, p model.PrincipalRef) (authz.Ca
 		return authz.Caller{}, fmt.Errorf("authorization caller source changed the authenticated principal")
 	}
 	return value, nil
+}
+
+func (c *Checker) sourceCaller(ctx context.Context, p model.PrincipalRef) (authz.Caller, error) {
+	if c == nil || c.caller == nil {
+		return authz.Caller{}, fmt.Errorf("authorization caller source is unavailable")
+	}
+	return c.caller(ctx, p)
 }
 
 func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Caller) (*slice, error) {

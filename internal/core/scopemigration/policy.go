@@ -67,15 +67,14 @@ func (v *PolicyView) ReadyTargetRecord(ctx context.Context, id string) (driver.R
 	return row, err
 }
 
-// ReadyTarget uses a current certified closure for base-only declarations with
-// uniform membership. The builder already validates every active ancestor;
-// at the same head, an endpoint archive, activity-class change, or topology
-// change prevents storage from extending that closure. A Ready scope key
-// alone would not prove the target's effective activity under other overlays.
+// ReadyTarget uses the certified closure when membership and ordinary target
+// activity are uniform across overlays. Publication validates active ancestors.
+// Endpoint archival, activity-class changes and topology changes prevent
+// storage from extending that closure to a new head.
 func (v *PolicyView) ReadyTarget(ctx context.Context, scope model.ScopeSelector) (scopeclosure.Node, error) {
 	cert, view := v.reader.coverage, v.reader.Snapshot()
 	if view.At == nil || !cert.CoversReady() || cert.ClosureThrough != *view.At ||
-		len(v.Ontology.ScopeOverlays()) != 1 || !v.SupportsReadyRefs(scope.Type, "") {
+		!v.SupportsReadyRefs(scope.Type, "") {
 		return v.Target(ctx, scope)
 	}
 	if err := scope.Validate(); err != nil {
@@ -85,7 +84,19 @@ func (v *PolicyView) ReadyTarget(ctx context.Context, scope model.ScopeSelector)
 	if err != nil {
 		return scopeclosure.Node{}, err
 	}
-	if node.Archived || !v.Ontology.Effective("").ActiveScope(scope.Type, node.Type, node.Status) {
+	if node.Archived {
+		return scopeclosure.Node{}, scopeclosure.ErrInvalid
+	}
+	if _, provider := v.reader.provider.Load(node.ID); provider {
+		return v.Target(ctx, scope)
+	}
+	active := v.Ontology.Effective("").ActiveScope(scope.Type, node.Type, node.Status)
+	for _, overlay := range v.Ontology.ScopeOverlays() {
+		if overlay != "" && v.Ontology.Effective(overlay).ActiveScope(scope.Type, node.Type, node.Status) != active {
+			return v.Target(ctx, scope)
+		}
+	}
+	if !active {
 		return scopeclosure.Node{}, scopeclosure.ErrInvalid
 	}
 	return node, nil

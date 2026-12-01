@@ -1,12 +1,14 @@
 package authzrpc
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"maps"
+	"reflect"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
@@ -166,7 +168,11 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 	if err != nil {
 		return service.BeadPage{}, nil, err
 	}
-	caller, err := indexedReadyCaller(ctx, s.checker, admitted)
+	admittedBytes, err := json.Marshal(admitted)
+	if err != nil {
+		return service.BeadPage{}, nil, authzError(err)
+	}
+	caller, err := indexedReadyCaller(ctx, s.checker, admitted, admittedBytes)
 	if err != nil {
 		return service.BeadPage{}, nil, err
 	}
@@ -224,7 +230,7 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 	if err != nil {
 		return service.BeadPage{}, nil, err
 	}
-	if err := s.validateIndexedReady(ctx, admitted, proof); err != nil {
+	if err := s.validateIndexedReady(ctx, admitted, admittedBytes, proof); err != nil {
 		return service.BeadPage{}, nil, err
 	}
 	if page.Next != nil {
@@ -234,43 +240,67 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 	return page, groups, nil
 }
 
-// Only the finite refs caveat is eligible for SQL. A workflow-style ID cannot
-// match a live ordinary projection row, so discard it after canonical validation.
+// Only the finite refs caveat is eligible for SQL. The frozen principal already
+// holds normalized JSON values. Validate the ID arm before dropping workflow
+// IDs, which cannot match live ordinary projection rows.
 func indexedReadyRefs(by model.PrincipalRef) ([]string, error) {
 	if len(by.Caveats) == 0 {
 		return nil, nil
 	}
-	if len(by.Caveats) != 1 || by.Caveats["refs"] == nil {
-		return nil, driver.ErrUnsupported
-	}
-	raw, err := json.Marshal(by.Caveats["refs"])
-	var allowed []model.Ref
-	if err != nil || json.Unmarshal(raw, &allowed) != nil || allowed == nil {
+	allowed, ok := by.Caveats["refs"].([]any)
+	if len(by.Caveats) != 1 || !ok || allowed == nil {
 		return nil, driver.ErrUnsupported
 	}
 	refs := make([]string, 0, len(allowed))
-	for _, ref := range allowed {
-		if authz.CanonicalRef(ref) != nil {
+	for _, value := range allowed {
+		fields, ok := value.(map[string]any)
+		if !ok {
 			return nil, driver.ErrUnsupported
 		}
-		if !strings.Contains(ref.ID, "/") {
-			refs = append(refs, ref.ID)
+		id, ok := fields["id"].(string)
+		if !ok {
+			return nil, driver.ErrUnsupported
+		}
+		var branch model.Natural
+		if value, present := fields["branch"]; present {
+			number, ok := value.(json.Number)
+			if !ok || len(fields) != 2 {
+				return nil, driver.ErrUnsupported
+			}
+			branch = model.Natural(number)
+		} else if len(fields) != 1 {
+			return nil, driver.ErrUnsupported
+		}
+		if authz.CanonicalRef(model.RefByID(id, branch)) != nil {
+			return nil, driver.ErrUnsupported
+		}
+		if !strings.Contains(id, "/") {
+			refs = append(refs, id)
 		}
 	}
 	return refs, nil
 }
 
-func indexedReadyCaller(ctx context.Context, c *Checker, admitted model.PrincipalRef) (authz.Caller, error) {
-	owned, err := authz.FreezeList(authz.ListRequest{Caller: authz.Caller{Principal: admitted}})
+func indexedReadyCaller(ctx context.Context, c *Checker, admitted model.PrincipalRef, admittedBytes []byte) (authz.Caller, error) {
+	// The source can mutate its input. Verify its response against the
+	// separately owned admission, and retain only its verification data.
+	var owned model.PrincipalRef
+	if err := json.Unmarshal(admittedBytes, &owned); err != nil {
+		return authz.Caller{}, authzError(err)
+	}
+	caller, err := c.sourceCaller(ctx, owned)
 	if err != nil {
 		return authz.Caller{}, authzError(err)
 	}
-	caller, err := c.callerFor(ctx, owned.Caller.Principal)
+	encoded, err := json.Marshal(caller.Principal)
 	if err != nil {
-		return authz.Caller{}, authzError(err)
-	}
-	if !samePrincipal(caller.Principal, admitted) {
 		return authz.Caller{}, hierarchyUnavailable()
+	}
+	if !bytes.Equal(encoded, admittedBytes) {
+		var normalized model.PrincipalRef
+		if json.Unmarshal(encoded, &normalized) != nil || !reflect.DeepEqual(normalized, admitted) {
+			return authz.Caller{}, hierarchyUnavailable()
+		}
 	}
 	caller.Principal = admitted
 	return caller, nil
@@ -300,7 +330,7 @@ func (s *GuardedService) indexedReadyGeneration(ctx context.Context) (uint64, er
 // Reload mutable authority and live storage evidence on a fresh reader. The
 // same head and incarnation already bind the immutable marker, mapping and
 // declaration. Checkpoint-only publications still change the observed inventory.
-func (s *GuardedService) validateIndexedReady(ctx context.Context, by model.PrincipalRef, proof indexedReadyProof) error {
+func (s *GuardedService) validateIndexedReady(ctx context.Context, admitted model.PrincipalRef, admittedBytes []byte, proof indexedReadyProof) error {
 	c := s.checker
 	if proof.view.At == nil || !proof.view.Branch.IsZero() || proof.binding == "" {
 		return hierarchyUnavailable()
@@ -319,7 +349,7 @@ func (s *GuardedService) validateIndexedReady(ctx context.Context, by model.Prin
 	if view.At == nil || *view.At != *proof.view.At || view.Incarnation != proof.view.Incarnation || view.Branch != proof.view.Branch {
 		return hierarchyUnavailable()
 	}
-	caller, err := indexedReadyCaller(ctx, c, by)
+	caller, err := indexedReadyCaller(ctx, c, admitted, admittedBytes)
 	if err != nil {
 		return err
 	}
@@ -374,6 +404,11 @@ func (s *GuardedService) validateIndexedReady(ctx context.Context, by model.Prin
 	default:
 	}
 	generation, err := s.indexedReadyGeneration(ctx)
+	select {
+	case <-c.lease.Lost():
+		return &model.Error{Data: model.ErrorData{Code: "busy", Retryable: true, Hint: "active storage lease was lost"}}
+	default:
+	}
 	if err != nil || generation != proof.generation {
 		return hierarchyUnavailable()
 	}

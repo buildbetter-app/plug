@@ -97,6 +97,75 @@ func TestBoundAuthorizationPreparesActualCheckerOnce(t *testing.T) {
 	}
 }
 
+func TestIndexedReadyFrozenRefs(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		caveats     map[string]any
+		want        []string
+		unsupported bool
+	}{
+		{name: "unrestricted"},
+		{name: "present empty", caveats: map[string]any{"refs": []model.Ref{}}, want: []string{}},
+		{name: "native refs", caveats: map[string]any{"refs": []model.Ref{model.RefByID("one", "0"), model.RefByID("workflow:item/2", "0")}}, want: []string{"one"}},
+		{name: "exact branch zero", caveats: map[string]any{"refs": json.RawMessage(`[{"id":"one","branch":-0.0e10},{"id":"two"}]`)}, want: []string{"one", "two"}},
+		{name: "null list", caveats: map[string]any{"refs": nil}, unsupported: true},
+		{name: "key ref", caveats: map[string]any{"refs": json.RawMessage(`[{"key":"one"}]`)}, unsupported: true},
+		{name: "unknown member", caveats: map[string]any{"refs": json.RawMessage(`[{"id":"one","extra":false}]`)}, unsupported: true},
+		{name: "null branch", caveats: map[string]any{"refs": json.RawMessage(`[{"id":"one","branch":null}]`)}, unsupported: true},
+		{name: "non-main workflow ref", caveats: map[string]any{"refs": json.RawMessage(`[{"id":"workflow:item/2","branch":1}]`)}, unsupported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frozen, err := authz.FreezeList(authz.ListRequest{Caller: authz.Caller{Principal: model.PrincipalRef{Kind: "user", ID: "reader", Caveats: tc.caveats}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := indexedReadyRefs(frozen.Caller.Principal)
+			if tc.unsupported {
+				if !errors.Is(err, driver.ErrUnsupported) {
+					t.Fatalf("refs = %v, %v, want unsupported", got, err)
+				}
+			} else if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("refs = %#v, %v, want %#v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestIndexedReadyCallerVerifiesFrozenAdmission(t *testing.T) {
+	native := []model.Ref{model.RefByID("one", "0")}
+	frozen, err := authz.FreezeList(authz.ListRequest{Caller: authz.Caller{Principal: model.PrincipalRef{
+		Kind: "user", ID: "reader", Caveats: map[string]any{"refs": native},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted := frozen.Caller.Principal
+	encoded, err := json.Marshal(admitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checker := &Checker{caller: func(_ context.Context, principal model.PrincipalRef) (authz.Caller, error) {
+		principal.Caveats["refs"] = native // Equivalent native representation.
+		return authz.Caller{Principal: principal, VerificationID: "verified"}, nil
+	}}
+	caller, err := indexedReadyCaller(t.Context(), checker, admitted, encoded)
+	if err != nil || caller.VerificationID != "verified" || !reflect.DeepEqual(caller.Principal, admitted) {
+		t.Fatalf("equivalent caller = %+v, %v", caller, err)
+	}
+	checker.caller = func(_ context.Context, principal model.PrincipalRef) (authz.Caller, error) {
+		principal.Caveats["refs"].([]any)[0].(map[string]any)["id"] = "other"
+		return authz.Caller{Principal: principal}, nil
+	}
+	_, err = indexedReadyCaller(t.Context(), checker, admitted, encoded)
+	var problem *model.Error
+	if !errors.As(err, &problem) || problem.Data.Code != "authz_unavailable" {
+		t.Fatalf("mutated caller = %v, want authz_unavailable", err)
+	}
+	if refs, err := indexedReadyRefs(admitted); err != nil || !reflect.DeepEqual(refs, []string{"one"}) {
+		t.Fatalf("source mutated admitted refs = %v, %v", refs, err)
+	}
+}
+
 type bindingRecordSnapshot struct {
 	preparationSnapshot
 	rows  map[string]driver.Record

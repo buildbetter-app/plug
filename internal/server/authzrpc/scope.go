@@ -20,6 +20,7 @@ type scopePolicy interface {
 	MigrationRevision() model.Revision
 	SourceScope(string) (scopemigration.NodeRef, bool)
 	Target(context.Context, model.ScopeSelector) (scopeclosure.Node, error)
+	ReadyTarget(context.Context, model.ScopeSelector) (scopeclosure.Node, error)
 	Member(context.Context, string, *model.ScopeSelector) (scopeclosure.MemberPolicy, error)
 	NodeType(context.Context, string) (string, error)
 	ProviderPartition(context.Context, string) (string, bool, error)
