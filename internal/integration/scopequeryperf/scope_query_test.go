@@ -701,9 +701,10 @@ func TestGuardedClaimNextAuthorizesMigratedMemberAtWriteAndReplay(t *testing.T) 
 		t.Fatal(err)
 	}
 	ns := f.public.Namespace
-	projectRef := ref("selected-project-registry")
-	facts := authzfixed.Facts{Namespace: ns, Projects: []authzfixed.Project{{Ref: projectRef, Name: route, InstallationID: ns.InstallationID, Active: true}},
-		Grants: []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: actor.ID}, Scope: authz.Scope{Kind: authz.ProjectScope, Ref: projectRef}, Role: "involved"}}}
+	scopeRef := ref(scope.ID)
+	facts := authzfixed.Facts{Namespace: ns,
+		NodeScopes: []authzfixed.NodeScope{{Ref: scopeRef, Type: scope.Type, InstallationID: ns.InstallationID}},
+		Grants:     []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: actor.ID}, Scope: authz.Scope{Kind: authz.NodeScope, Ref: scopeRef}, Role: "involved"}}}
 	source, err := authzrpc.NewMutableFacts(facts)
 	if err != nil {
 		t.Fatal(err)
