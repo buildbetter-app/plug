@@ -94,6 +94,48 @@ func (d Dialect) propertyEpoch(ctx context.Context, sqlTx SQL, inc string, at ui
 	return e, true, nil
 }
 
+// CurrentCheckpointGenerations reads head and the complete physical
+// checkpoint inventory in one statement snapshot, including an empty inventory.
+func (d Dialect) CurrentCheckpointGenerations(ctx context.Context, q SQL) (driver.Meta, map[string]uint64, error) {
+	var meta driver.Meta
+	query := "SELECT m.store_id,m.incarnation,m.schema_version,CAST(m.head AS TEXT),CAST(m.history_floor AS TEXT),c.key,CAST(c.generation AS TEXT)" +
+		" FROM " + d.table("meta") + " m LEFT JOIN " + d.table("checkpoints") + " c ON TRUE WHERE m.singleton"
+	rows, err := q.QueryContext(ctx, query)
+	if err != nil {
+		return meta, nil, err
+	}
+	defer rows.Close()
+	generations := map[string]uint64{}
+	for rows.Next() {
+		var key, generation sql.NullString
+		var head, floor string
+		if err := rows.Scan(&meta.StoreID, &meta.Incarnation, &meta.SchemaVersion, &head, &floor, &key, &generation); err != nil {
+			return driver.Meta{}, nil, err
+		}
+		h, headErr := strconv.ParseUint(head, 10, 64)
+		f, floorErr := strconv.ParseUint(floor, 10, 64)
+		if headErr != nil || floorErr != nil || f > h {
+			return driver.Meta{}, nil, driver.ErrUnsupported
+		}
+		meta.Head, meta.HistoryFloor, meta.State = model.Natural64(h), model.Natural64(f), "ready"
+		if !key.Valid && !generation.Valid {
+			continue
+		}
+		g, err := strconv.ParseUint(generation.String, 10, 64)
+		if !key.Valid || driver.ValidateCheckpointKey(key.String) != nil || err != nil || g == 0 {
+			return driver.Meta{}, nil, driver.ErrCheckpointConflict
+		}
+		generations[key.String] = g
+	}
+	if err := rows.Err(); err != nil {
+		return driver.Meta{}, nil, err
+	}
+	if meta.State != "ready" {
+		return driver.Meta{}, nil, driver.ErrUnsupported
+	}
+	return meta, generations, nil
+}
+
 func (d Dialect) propertyProviders(ctx context.Context, q SQL) (map[string]uint64, error) {
 	rows, err := q.QueryContext(ctx, "SELECT key,CAST(generation AS TEXT) FROM "+d.table("checkpoints"))
 	if err != nil {

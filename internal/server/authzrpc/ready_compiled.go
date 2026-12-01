@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
@@ -147,7 +148,8 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 		return service.BeadPage{}, nil, hierarchyUnavailable()
 	}
 	chain := s.checker.chain
-	if !ok || len(chain.Rules) != 1 || len(chain.Links) != 0 || by.Sponsor != nil {
+	_, hasLiveInventory := s.checker.store.(driver.CheckpointGenerationObserver)
+	if !ok || !hasLiveInventory || len(chain.Rules) != 1 || len(chain.Links) != 0 || by.Sponsor != nil {
 		return service.BeadPage{}, nil, driver.ErrUnsupported
 	}
 	if _, ok := chain.Rules[0].(*authzfixed.RuleSet); !ok {
@@ -191,7 +193,7 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 		if refs != nil && !policy.SupportsReadyRefs(req.Scope.Type, req.Scope.Relation) {
 			return false, nil, driver.ErrUnsupported
 		}
-		generation, err := s.checker.indexedReadyGeneration(ctx)
+		generation, err := s.indexedReadyGeneration(ctx)
 		if err != nil {
 			return false, nil, err
 		}
@@ -202,6 +204,7 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 		authority.scopes = scopeFacts(policy, authority.facts)
 		authority.selected = model.ScopeFromContext(ctx)
 		authority.directTarget = true
+		authority.certifiedReadyTarget = true
 		revision = authority.authorizationRevision
 		if pos := req.Position; pos != nil && (!pos.AuthorizationBound || pos.AuthorizationRevision != revision) {
 			return false, nil, &model.Error{Data: model.ErrorData{Code: "cursor_invalid", Hint: "authorization facts changed since cursor issuance"}}
@@ -221,7 +224,7 @@ func (s *GuardedService) indexedScopedReady(ctx context.Context, by model.Princi
 	if err != nil {
 		return service.BeadPage{}, nil, err
 	}
-	if err := s.checker.validateIndexedReady(ctx, admitted, proof); err != nil {
+	if err := s.validateIndexedReady(ctx, admitted, proof); err != nil {
 		return service.BeadPage{}, nil, err
 	}
 	if page.Next != nil {
@@ -281,29 +284,37 @@ type indexedReadyProof struct {
 	generation            uint64
 }
 
-func (c *Checker) indexedReadyGeneration(ctx context.Context) (uint64, error) {
-	if c.readPolicyGeneration == nil {
+func (s *GuardedService) indexedReadyGeneration(ctx context.Context) (uint64, error) {
+	source := s.checker.readPolicyGeneration
+	if source == nil {
+		if domain, ok := s.delegate.(*service.Service); ok {
+			source = domain.ReadPolicyGenerationSource()
+		}
+	}
+	if source == nil {
 		return 0, nil
 	}
-	generation, err := c.readPolicyGeneration.Current(ctx)
-	if err != nil {
-		return 0, hierarchyUnavailable()
-	}
-	return generation, nil
+	return source.Current(ctx)
 }
 
 // Reload mutable authority and live storage evidence on a fresh reader. The
 // same head and incarnation already bind the immutable marker, mapping and
 // declaration. Checkpoint-only publications still change the observed inventory.
-func (c *Checker) validateIndexedReady(ctx context.Context, by model.PrincipalRef, proof indexedReadyProof) error {
+func (s *GuardedService) validateIndexedReady(ctx context.Context, by model.PrincipalRef, proof indexedReadyProof) error {
+	c := s.checker
 	if proof.view.At == nil || !proof.view.Branch.IsZero() || proof.binding == "" {
 		return hierarchyUnavailable()
 	}
-	current, _, closeReader, err := (&GuardedService{checker: c, lease: c.lease}).current(ctx, nil)
+	current, _, closeReader, err := s.current(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer closeReader()
+	closed := false
+	defer func() {
+		if !closed {
+			closeReader()
+		}
+	}()
 	view := current.Snapshot()
 	if view.At == nil || *view.At != *proof.view.At || view.Incarnation != proof.view.Incarnation || view.Branch != proof.view.Branch {
 		return hierarchyUnavailable()
@@ -332,16 +343,26 @@ func (c *Checker) validateIndexedReady(ctx context.Context, by model.PrincipalRe
 	if err != nil || binding != proof.binding {
 		return hierarchyUnavailable()
 	}
-	generation, err := c.indexedReadyGeneration(ctx)
-	if err != nil || generation != proof.generation {
-		return hierarchyUnavailable()
-	}
+	closed = true
 	if err := current.Close(); err != nil {
 		return hierarchyUnavailable()
 	}
-	meta, err := c.store.Meta(ctx)
+	// Linearize the final storage check after releasing the authority reader.
+	// A same-head checkpoint commit can be invisible on the pinned reader.
+	inventory, ok := c.store.(driver.CheckpointGenerationObserver)
+	if !ok {
+		return hierarchyUnavailable()
+	}
+	meta, live, err := inventory.CurrentCheckpointGenerations(ctx)
 	if err != nil {
-		return err
+		return hierarchyUnavailable()
+	}
+	// Property evidence includes synthetic generation-zero entries for absent
+	// contributors. The live inventory contains only physical checkpoints.
+	expected := maps.Clone(evidence.ObservedInventory)
+	maps.DeleteFunc(expected, func(_ string, gen uint64) bool { return gen == 0 })
+	if !maps.Equal(live, expected) {
+		return hierarchyUnavailable()
 	}
 	retained, err := meta.HistoryFloor.Compare(proof.migration)
 	if err != nil || retained >= 0 || meta.Head != *view.At || meta.Incarnation != view.Incarnation || string(meta.StoreID) != c.chain.Namespace.StoreID {
@@ -351,6 +372,10 @@ func (c *Checker) validateIndexedReady(ctx context.Context, by model.PrincipalRe
 	case <-c.lease.Lost():
 		return &model.Error{Data: model.ErrorData{Code: "busy", Retryable: true, Hint: "active storage lease was lost"}}
 	default:
+	}
+	generation, err := s.indexedReadyGeneration(ctx)
+	if err != nil || generation != proof.generation {
+		return hierarchyUnavailable()
 	}
 	return ctx.Err()
 }

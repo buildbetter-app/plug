@@ -329,3 +329,12 @@ func (s *Store) RevokeCoreSession(ctx context.Context, id string) (bool, error) 
 var _ driver.CheckpointStore = (*Store)(nil)
 var _ driver.ResponseFinalizer = (*Store)(nil)
 var _ driver.CoreSessionStore = (*Store)(nil)
+
+var _ driver.CheckpointGenerationObserver = (*Store)(nil)
+
+func (s *Store) CurrentCheckpointGenerations(ctx context.Context) (driver.Meta, map[string]uint64, error) {
+	if err := s.check(ctx); err != nil {
+		return driver.Meta{}, nil, err
+	}
+	return sourceindex.Postgres.CurrentCheckpointGenerations(ctx, s.db)
+}

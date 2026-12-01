@@ -73,6 +73,7 @@ type fixture struct {
 	credentials      *authnapikey.Provider
 	cursorKey        [32]byte
 	migrated, nested bool
+	allAgree         bool
 	head             model.Revision
 	observePlan      func(driver.ScopeReadyPlan)
 	store            driver.Store
@@ -125,7 +126,7 @@ func openFixture(t *testing.T, engine string, size int, nested bool) *fixture {
 func openFixtureWithWorkflowMember(t *testing.T, engine string, size int, nested bool) (*fixture, string) {
 	t.Helper()
 	var member string
-	f := openScopeStoreWithLegacy(t, engine, size, nested, true, func(f *fixture) {
+	f := openScopeStoreWithOptions(t, engine, size, nested, true, scopeFixtureOptions{beforeCutover: func(f *fixture) {
 		result, err := f.stockWorkflow(t).Invoke(t.Context(), actor, workflow.InvokeRequest{
 			Project: project, Mode: "ephemeral", Template: "legacy-checklist",
 			Checklist: []workflow.ChecklistItem{{Label: "task", Title: "Existing task", Type: "issue"}},
@@ -134,7 +135,7 @@ func openFixtureWithWorkflowMember(t *testing.T, engine string, size int, nested
 			t.Fatalf("create workflow item before cutover: %+v, %v", result, err)
 		}
 		member = result.Items[0].ID
-	})
+	}})
 	return f, member
 }
 
@@ -154,10 +155,16 @@ func logEngineVersion(t *testing.T, engine, sqlDriver, dsn, query string) {
 
 func openScopeStore(t *testing.T, engine string, size int, nested, migrated bool) *fixture {
 	t.Helper()
-	return openScopeStoreWithLegacy(t, engine, size, nested, migrated, nil)
+	return openScopeStoreWithOptions(t, engine, size, nested, migrated, scopeFixtureOptions{})
 }
 
-func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, migrated bool, seedLegacy func(*fixture)) *fixture {
+type scopeFixtureOptions struct {
+	allAgree      bool
+	beforeCutover func(*fixture)
+	afterSeed     func(*fixture)
+}
+
+func openScopeStoreWithOptions(t *testing.T, engine string, size int, nested, migrated bool, options scopeFixtureOptions) *fixture {
 	t.Helper()
 	ctx := t.Context()
 	var backend driver.Driver
@@ -224,7 +231,7 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 			t.Error(err)
 		}
 	})
-	f := &fixture{store: store, lease: lease, nested: nested, migrated: migrated, grantIDs: map[string][]string{}, groups: map[string]string{}, cohortSize: size}
+	f := &fixture{store: store, lease: lease, nested: nested, migrated: migrated, allAgree: options.allAgree, grantIDs: map[string][]string{}, groups: map[string]string{}, cohortSize: size}
 	doc := ontology.DeclaredDefaultDocument()
 	if migrated {
 		doc.Types["issue"].Fields["closed_at"] = ontology.Field{Type: "string"}
@@ -263,6 +270,14 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 			Overlay:           ontology.ScopeOverlay{Mode: ontology.ScopeOverlayFromPredicate, Property: "enrolled", Equals: true},
 		}
 		membership.Indexes[0].Predicate = map[string]any{"active": true, "properties.enrolled": true}
+		if options.allAgree {
+			membership.Membership.Predicates = nil
+			membership.Membership.Overlay = ontology.ScopeOverlay{Mode: ontology.ScopeOverlayAllAgree}
+			membership.Indexes[0].Predicate = map[string]any{"active": true}
+			if nested {
+				membership.SourceTypes = append(membership.SourceTypes, "collection")
+			}
+		}
 		doc.ScopeRelations[relation] = membership
 		base := ontology.Source{Base: ontology.DefaultDocument()}
 		if _, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{
@@ -271,8 +286,8 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if seedLegacy != nil {
-			seedLegacy(f)
+		if options.beforeCutover != nil {
+			options.beforeCutover(f)
 		}
 		seal, err := scoperehearsal.MigrateFixture(ctx, store, lease, f.source.Ref.ID, asJSON(t, ontology.Source{Base: doc}), scopemigration.Config{
 			Time: time.Now().UTC(), Principal: actor, Relation: relation, EdgeKind: kind, TargetType: "collection", SourceTypes: membership.SourceTypes,
@@ -307,6 +322,9 @@ func openScopeStoreWithLegacy(t *testing.T, engine string, size int, nested, mig
 	// transactions. All services and timed public requests use the stock driver.
 	seedStart := time.Now()
 	seedCommits, maxCommit := f.seed(t, &wal)
+	if options.afterSeed != nil {
+		options.afterSeed(f)
+	}
 	if size == cohortSize {
 		t.Logf("SCOPE_SEED engine=%s items=%d seed_commits=%d seed_elapsed=%s max_seed_transaction_elapsed=%s", engine, 2*size, seedCommits, time.Since(seedStart), maxCommit)
 	}
@@ -660,7 +678,7 @@ func (f *fixture) seed(t *testing.T, wal *fixtureWAL) (int, time.Duration) {
 			}
 			node(id, typ, status, i%5)
 			edge(id, typ, leaf, leafType, true)
-			if cohort == "many" {
+			if cohort == "many" && !f.allAgree {
 				edge(id, typ, "second-leaf", leafType, false)
 			}
 			f.grantIDs["dense"] = append(f.grantIDs["dense"], id)

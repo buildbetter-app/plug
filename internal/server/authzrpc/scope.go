@@ -136,6 +136,10 @@ func (s *slice) targetBinding(ctx context.Context, r authz.Resource) (model.Scop
 		if selected == nil || selected.ID != r.Ref.ID {
 			return model.ScopeSelector{}, false, nil
 		}
+		if s.certifiedReadyTarget {
+			_, err := s.scopes.policy.ReadyTarget(ctx, *selected)
+			return scopeDecision(*selected, err)
+		}
 		_, err := s.scopes.activeTarget(ctx, *selected)
 		return scopeDecision(*selected, err)
 	}

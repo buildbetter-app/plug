@@ -605,7 +605,7 @@ func (s ScopeSelector) String() string {
 // additional SQL restriction; other predicates use ordinary guarded Ready.
 type ScopeReadyAuthority func(context.Context, driver.Reader, *scopemigration.PolicyView) (allow bool, refs []string, err error)
 
-func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.PrincipalRef, req ReadyRequest, grouped bool, authorize ScopeReadyAuthority) (BeadPage, map[string]int, error) {
+func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.PrincipalRef, req ReadyRequest, grouped bool, authorize ScopeReadyAuthority) (page BeadPage, groups map[string]int, err error) {
 	if req.Scope == nil || req.claimNext {
 		return BeadPage{}, nil, driver.ErrUnsupported
 	}
@@ -632,7 +632,15 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 	if err != nil {
 		return BeadPage{}, nil, err
 	}
-	defer r.Close()
+	// A result is publishable only after its content snapshot closes cleanly.
+	defer func() {
+		if closeErr := r.Close(); err == nil && closeErr != nil {
+			if errors.Is(closeErr, driver.ErrUnsupported) {
+				closeErr = failure("internal_error", "could not close the indexed Ready snapshot")
+			}
+			page, groups, err = BeadPage{}, nil, mapped(closeErr)
+		}
+	}()
 	reader, ok := r.(driver.ScopeReadyReader)
 	if !ok {
 		return BeadPage{}, nil, driver.ErrUnsupported
@@ -677,7 +685,7 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 	}
 	decode := s.scopedBeadDecoder(ctx, r, false, effective)
 	asOf := AsOf{Revision: *r.Snapshot().At, Incarnation: r.Snapshot().Incarnation}
-	page := BeadPage{AsOf: asOf, Items: []Bead{}}
+	page = BeadPage{AsOf: asOf, Items: []Bead{}}
 	query := driver.ScopeReadyQuery{
 		Now:            now,
 		Key:            driver.ScopeReadyKey{Overlay: snapshot.EffectiveOverlay(req.Project), Relation: req.Scope.Relation, Target: req.Scope.ID, Index: index, Nested: req.Scope.Nested},
@@ -719,6 +727,9 @@ func (s *Service) SelectIndexedScopeReady(ctx context.Context, by model.Principa
 			return BeadPage{}, nil, authErr
 		}
 		if !allowed {
+			if req.Position != nil {
+				return BeadPage{}, nil, failure("cursor_invalid", "certified scope changed; restart paging")
+			}
 			return page, map[string]int{}, nil
 		}
 		query.Allowed = refs

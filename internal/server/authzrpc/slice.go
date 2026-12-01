@@ -17,6 +17,7 @@ type slice struct {
 	scopes                *scopeFactsView
 	selected              *model.ScopeSelector
 	directTarget          bool
+	certifiedReadyTarget  bool
 	proposedScopes        map[string]model.ScopeSelector
 	snapshot              Snapshot
 	facts                 authzfixed.Facts

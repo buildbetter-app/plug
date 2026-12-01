@@ -9,6 +9,7 @@ _GRAPH_TEST_SRCS = [
 
 _GRAPH_TEST_DEPS = [
     "//internal/core/authz",
+    "//internal/core/events",
     "//internal/core/model",
     "//internal/core/ontology",
     "//internal/core/ontologyops",

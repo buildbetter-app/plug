@@ -454,3 +454,16 @@ var _ driver.NoopCommitter = (*transaction)(nil)
 var _ driver.CheckpointStore = (*Store)(nil)
 var _ driver.ResponseFinalizer = (*Store)(nil)
 var _ driver.CoreSessionStore = (*Store)(nil)
+
+var _ driver.CheckpointGenerationObserver = (*Store)(nil)
+
+func (s *Store) CurrentCheckpointGenerations(ctx context.Context) (driver.Meta, map[string]uint64, error) {
+	if err := s.check(ctx); err != nil {
+		return driver.Meta{}, nil, err
+	}
+	meta, generations, err := sourceindex.SQLite.CurrentCheckpointGenerations(ctx, s.db)
+	if err == nil && meta.SchemaVersion != schemaVersion && meta.SchemaVersion != streamSchemaVersion {
+		return driver.Meta{}, nil, driver.ErrUnsupported
+	}
+	return meta, generations, err
+}

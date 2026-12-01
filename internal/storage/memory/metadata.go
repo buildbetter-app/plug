@@ -13,6 +13,21 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
+var _ driver.CheckpointGenerationObserver = (*Store)(nil)
+
+func (s *Store) CurrentCheckpointGenerations(ctx context.Context) (driver.Meta, map[string]uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(ctx); err != nil {
+		return driver.Meta{}, nil, err
+	}
+	generations := make(map[string]uint64, len(s.checkpoints))
+	for key, checkpoint := range s.checkpoints {
+		generations[key] = checkpoint.Generation
+	}
+	return s.state.meta, generations, nil
+}
+
 func (s *Store) LoadCheckpoint(ctx context.Context, key string) (driver.Checkpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -2,14 +2,18 @@ package scopequeryperf_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
@@ -516,4 +520,304 @@ func checkIndexedReadyRefusal(t *testing.T, f *fixture, grouped bool, replace fu
 	if calls != 1 || code != "authz_unavailable" || len(page.Items) != 0 || page.Count != 0 || len(page.Groups) != 0 || page.NextCursor != "" {
 		t.Fatalf("Ready after authority change: %+v, code=%q, SQL plans=%d", page, code, calls)
 	}
+}
+
+type readyFenceStore struct {
+	driver.Store
+	driver.CheckpointGenerationObserver
+	closeAt    int
+	reads      int
+	afterClose func() error
+	floor      model.Revision
+}
+
+func (s *readyFenceStore) CurrentCheckpointGenerations(ctx context.Context) (driver.Meta, map[string]uint64, error) {
+	meta, inventory, err := s.CheckpointGenerationObserver.CurrentCheckpointGenerations(ctx)
+	if s.floor != "" {
+		meta.HistoryFloor = s.floor
+	}
+	return meta, inventory, err
+}
+
+func (s *readyFenceStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+	r, err := s.Store.Read(ctx, view)
+	if err != nil || s.afterClose == nil {
+		return r, err
+	}
+	s.reads++
+	if s.reads != s.closeAt {
+		return r, nil
+	}
+	hook := s.afterClose
+	s.afterClose = nil
+	return &readyFenceReader{
+		Reader: r, EdgePropertyIndexReader: r.(driver.EdgePropertyIndexReader),
+		EdgePropertyDefinitionReader: r.(driver.EdgePropertyDefinitionReader),
+		ScopeReadyReader:             r.(driver.ScopeReadyReader), afterClose: hook,
+	}, nil
+}
+
+type readyFenceReader struct {
+	driver.Reader
+	driver.EdgePropertyIndexReader
+	driver.EdgePropertyDefinitionReader
+	driver.ScopeReadyReader
+	afterClose func() error
+}
+
+func (r *readyFenceReader) Close() error {
+	if err := r.Reader.Close(); err != nil {
+		return err
+	}
+	if hook := r.afterClose; hook != nil {
+		r.afterClose = nil
+		return hook()
+	}
+	return nil
+}
+
+type readyFenceLease struct {
+	driver.ActiveLease
+	lost chan struct{}
+}
+
+func (l readyFenceLease) Lost() <-chan struct{} { return l.lost }
+
+func newIndexedReadyGuard(t *testing.T, f *fixture, store driver.Store, lease driver.ActiveLease, checkerGeneration, domainGeneration coreevents.ReadPolicyGeneration) *authzrpc.GuardedService {
+	t.Helper()
+	ctx := t.Context()
+	runtime := service.NewOntology(f.snap.Effective)
+	ns := f.public.Namespace
+	checker, err := authzrpc.NewChecker(ctx, store, lease, runtime, authzrpc.AuthorityConfig{
+		Facts:     authzrpc.StaticFacts{Facts: authzfixed.Facts{Namespace: ns}},
+		Namespace: ns, ReadPolicyGeneration: checkerGeneration,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := service.BindNodeIdentity(ctx, store, ns.Incarnation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bind := identity.Options(nil)
+	domain := service.New(store, lease, pipeline.New(store, lease), bind, service.WithOntology(runtime),
+		service.WithHistoricalOntology(service.StaticOntologySource(f.source.Ref)), service.WithReadPolicyGeneration(domainGeneration))
+	return checker.GuardService(domain)
+}
+
+func TestIndexedReadyClosesContentBeforeReturning(t *testing.T) {
+	f := openFixture(t, "sqlite", 8, false)
+	store := &readyFenceStore{Store: f.store, CheckpointGenerationObserver: f.store.(driver.CheckpointGenerationObserver)}
+	guarded := newIndexedReadyGuard(t, f, store, f.lease, nil, nil)
+	req := service.ReadyRequest{Project: "one-leaf", Scope: &service.ScopeSelector{Type: "collection", ID: "one-leaf"}}
+	closeFailure := errors.New("content reader close failed")
+	for _, mode := range []string{"page", "grouped", "denied"} {
+		t.Run(mode, func(t *testing.T) {
+			store.reads, store.closeAt = 0, 1
+			store.afterClose = func() error { return closeFailure }
+			var err error
+			if mode == "grouped" {
+				count, readErr := guarded.ReadyCount(t.Context(), actor, req)
+				err = readErr
+				if count.Count != 0 || !count.AsOf.Revision.IsZero() {
+					t.Fatalf("close failure disclosed count: %+v", count)
+				}
+			} else {
+				by := actor
+				if mode == "denied" {
+					by.Caveats = map[string]any{"refs": []model.Ref{}}
+				}
+				page, readErr := guarded.Ready(t.Context(), by, req)
+				err = readErr
+				if len(page.Items) != 0 || !page.AsOf.Revision.IsZero() {
+					t.Fatalf("close failure disclosed page: %+v", page)
+				}
+			}
+			if !errors.Is(err, closeFailure) || store.reads != 1 || store.afterClose != nil {
+				t.Fatalf("close result = %v, reads before hook = %d", err, store.reads)
+			}
+		})
+	}
+}
+
+func TestIndexedReadyFencesAuthorityAfterReaderClose(t *testing.T) {
+	f := openFixture(t, "sqlite", 8, false)
+	req := service.ReadyRequest{Project: "one-leaf", Scope: &service.ScopeSelector{Type: "collection", ID: "one-leaf"}, GroupByType: true}
+	for _, mode := range []string{"checker generation", "domain generation", "history floor", "lease lost", "checkpoint"} {
+		t.Run(mode, func(t *testing.T) {
+			store := &readyFenceStore{Store: f.store, CheckpointGenerationObserver: f.store.(driver.CheckpointGenerationObserver)}
+			lease := readyFenceLease{ActiveLease: f.lease, lost: make(chan struct{})}
+			var generation uint64
+			var checkerSource, domainSource coreevents.ReadPolicyGeneration
+			source := func(context.Context) (uint64, error) { return generation, nil }
+			if mode == "checker generation" {
+				checkerSource = source
+			}
+			if mode == "domain generation" {
+				domainSource = source
+			}
+			guarded := newIndexedReadyGuard(t, f, store, lease, checkerSource, domainSource)
+			if count, err := guarded.ReadyCount(t.Context(), actor, req); err != nil || count.Count == 0 {
+				t.Fatalf("baseline count: %+v, %v", count, err)
+			}
+			want := model.ErrorCode("authz_unavailable")
+			if mode == "lease lost" {
+				want = "busy"
+			}
+			store.reads, store.closeAt = 0, 2
+			store.afterClose = func() error {
+				switch mode {
+				case "checker generation", "domain generation":
+					generation++
+				case "history floor":
+					store.floor = f.snap.MigrationRevision()
+				case "lease lost":
+					close(lease.lost)
+				case "checkpoint":
+					cp, err := driver.RequireWorkflowCheckpointStore(f.store, f.lease)
+					if err != nil {
+						return err
+					}
+					const key = driver.SourcePlaneWorkflowNamespaceV1
+					before, err := cp.LoadCheckpoint(t.Context(), key)
+					if err != nil {
+						return err
+					}
+					if before.Generation == 0 {
+						before.Payload = []byte(`{"values":{}}`)
+					}
+					meta := storeMeta(t, f.store)
+					head := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+					after, err := cp.SaveCheckpointAtHead(t.Context(), f.lease, key, before.Generation, before.Payload, head)
+					if err != nil || after.Generation != before.Generation+1 || head.Check(storeMeta(t, f.store)) != nil {
+						t.Errorf("checkpoint-only write: generation=%d err=%v", after.Generation, err)
+						return errors.New("expected a checkpoint-only publication")
+					}
+				}
+				return nil
+			}
+			count, err := guarded.ReadyCount(t.Context(), actor, req)
+			var typed *model.Error
+			if store.reads != 2 || store.afterClose != nil || count.Count != 0 || !count.AsOf.Revision.IsZero() ||
+				!errors.As(err, &typed) || typed.Data.Code != want {
+				t.Fatalf("post-close %s: count=%+v err=%v reads=%d", mode, count, err, store.reads)
+			}
+		})
+	}
+}
+
+func TestSparseReadyContinuationRefusesArchivedScope(t *testing.T) {
+	const size = 4
+	f := openScopeStoreWithOptions(t, "sqlite", size, false, true, scopeFixtureOptions{allAgree: true, afterSeed: func(f *fixture) {
+		f.grantIDs["sparse"] = f.grantIDs["dense"]
+	}})
+	page, _, code := f.publicReady(t, "one", false, "sparse", 1, "", false)
+	if code != "" || len(page.Items) != 1 || page.NextCursor == "" {
+		t.Fatalf("issue sparse cursor: %+v code=%q", page, code)
+	}
+	changes := []conformance.FixtureChange{editReadyScope(t, f, "one-leaf", "todo", true)}
+	for i := range size {
+		changes = append(changes, conformance.FixtureChange{Ref: edgeRef(idFor("one", i), "one-leaf"), Kind: "edge", Op: model.OpDelete})
+	}
+	if _, err := conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, changes); err != nil {
+		t.Fatal(err)
+	}
+	f.publish(t, nil, lockedCheck{})
+	next, _, code := f.publicReady(t, "one", false, "sparse", 1, page.NextCursor, false)
+	if code != "cursor_invalid" || len(next.Items) != 0 {
+		t.Fatalf("retired sparse continuation: %+v code=%q", next, code)
+	}
+	for _, scope := range []string{"one", "missing"} {
+		for _, grouped := range []bool{false, true} {
+			page, _, code := f.publicReady(t, scope, false, "sparse", 1, "", grouped)
+			if code != "" || len(page.Items) != 0 || page.Count != 0 || page.NextCursor != "" {
+				t.Fatalf("fresh %s scope grouped=%t: %+v code=%q", scope, grouped, page, code)
+			}
+		}
+	}
+}
+
+func TestIndexedReadyDeepScopeTargetBudget(t *testing.T) {
+	const size = 64
+	f := openScopeStoreWithOptions(t, "sqlite", size, true, true, scopeFixtureOptions{allAgree: true, afterSeed: func(f *fixture) {
+		f.grantIDs["sparse"] = f.grantIDs["dense"]
+		head, err := storeMeta(t, f.store).Head.Uint64()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev, now := model.Natural64(head+1), time.Now().UTC()
+		child := "one-root"
+		var changes []conformance.FixtureChange
+		for i := 1; i <= 4; i++ {
+			parent := fmt.Sprintf("ancestor-%d", i)
+			doc := recordimage.Document{ID: parent, Name: parent, Type: "collection", Revision: rev,
+				CreatedAt: &now, UpdatedAt: &now, CreatedBy: &actor, Fields: map[string]any{"status": "todo", "priority": 0, "template": false}}
+			body, err := doc.Body()
+			if err != nil {
+				t.Fatal(err)
+			}
+			edge := recordimage.Edge{Kind: kind, Relation: relation, Source: recordimage.NodeRef{ID: child, Type: "collection"},
+				Target: recordimage.NodeRef{ID: parent, Type: "collection"}, Revision: head + 1, Properties: model.LinkProperties{"enrolled": []byte("true")}}
+			changes = append(changes, conformance.FixtureChange{Ref: ref(parent), Kind: "bead", Op: model.OpCreate, Body: body},
+				conformance.FixtureChange{Ref: edgeRef(child, parent), Kind: "edge", Op: model.OpCreate, Body: asJSON(t, edge)})
+			child = parent
+		}
+		if _, err := f.seedMigratedBatch(t, changes, rev); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	for _, visibility := range []string{"dense", "sparse"} {
+		page, payloads, code := f.publicReady(t, "one", true, visibility, 50, "", false)
+		if code != "" || len(page.Items) != 50 || page.NextCursor == "" || payloads > 60 {
+			t.Fatalf("deep %s page count=%d code=%q payloads=%d", visibility, len(page.Items), code, payloads)
+		}
+		next, payloads, code := f.publicReady(t, "one", true, visibility, 50, page.NextCursor, false)
+		want := size - (size+10)/11
+		if code != "" || len(next.Items) != want-50 || payloads > 60 {
+			t.Fatalf("deep %s continuation count=%d code=%q payloads=%d", visibility, len(next.Items), code, payloads)
+		}
+		count, payloads, code := f.publicReady(t, "one", true, visibility, 50, "", true)
+		if code != "" || count.Count != want || payloads > 10 {
+			t.Fatalf("deep %s grouped count=%d code=%q payloads=%d", visibility, count.Count, code, payloads)
+		}
+	}
+	// A normal commit that changes ancestor activity must stop extending the
+	// existing coverage interval, even though the selected node is untouched.
+	change := editReadyScope(t, f, "ancestor-4", "done", false)
+	if _, err := conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{change}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.store.Read(t.Context(), driver.View{Incarnation: storeMeta(t, f.store).Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.(driver.EdgePropertyIndexReader).EdgePropertyCoverage(t.Context(), f.snap.Digest())
+	if closeErr := r.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("stale relation coverage accepted: %v", err)
+	}
+}
+
+func editReadyScope(t *testing.T, f *fixture, id, status string, archived bool) conformance.FixtureChange {
+	t.Helper()
+	row := f.current(t, ref(id))
+	var doc recordimage.Document
+	if err := json.Unmarshal(row.Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := doc.ReadNodeCore(row.Body); err != nil {
+		t.Fatal(err)
+	}
+	head, err := storeMeta(t, f.store).Head.Uint64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.Revision, doc.Archived, doc.Fields["status"] = model.Natural64(head+1), archived, status
+	body, err := doc.Body()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conformance.FixtureChange{Ref: row.Ref, Kind: "bead", Op: model.OpPatch, Body: body, Graph: &conformance.FixtureGraphSource{}}
 }

@@ -164,7 +164,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	}
 	checker, err := newCheckerWithClock(ctx, config.Store, config.Lease, ontology, AuthorityConfig{
 		Facts: config.Facts, Namespace: config.Namespace, Caller: config.Caller,
-		Hierarchy: config.Hierarchy, LifecyclePolicy: config.LifecyclePolicy,
+		Hierarchy: config.Hierarchy, LifecyclePolicy: config.LifecyclePolicy, ReadPolicyGeneration: config.ReadPolicyGeneration,
 	}, now)
 	if err != nil {
 		return nil, err

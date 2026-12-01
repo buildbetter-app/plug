@@ -67,6 +67,30 @@ func (v *PolicyView) ReadyTargetRecord(ctx context.Context, id string) (driver.R
 	return row, err
 }
 
+// ReadyTarget uses a current certified closure for base-only declarations with
+// uniform membership. The builder already validates every active ancestor;
+// at the same head, an endpoint archive, activity-class change, or topology
+// change prevents storage from extending that closure. A Ready scope key
+// alone would not prove the target's effective activity under other overlays.
+func (v *PolicyView) ReadyTarget(ctx context.Context, scope model.ScopeSelector) (scopeclosure.Node, error) {
+	cert, view := v.reader.coverage, v.reader.Snapshot()
+	if view.At == nil || !cert.CoversReady() || cert.ClosureThrough != *view.At ||
+		len(v.Ontology.ScopeOverlays()) != 1 || !v.SupportsReadyRefs(scope.Type, "") {
+		return v.Target(ctx, scope)
+	}
+	if err := scope.Validate(); err != nil {
+		return scopeclosure.Node{}, scopeclosure.ErrInvalid
+	}
+	node, err := v.reader.ScopeNode(ctx, scope.ID)
+	if err != nil {
+		return scopeclosure.Node{}, err
+	}
+	if node.Archived || !v.Ontology.Effective("").ActiveScope(scope.Type, node.Type, node.Status) {
+		return scopeclosure.Node{}, scopeclosure.ErrInvalid
+	}
+	return node, nil
+}
+
 // SupportsReadyRefs reports whether certified Ready membership proves the
 // point policy's membership predicate. Selected-governor rules can require
 // another target, and divergent scope declarations or multiple relations

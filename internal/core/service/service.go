@@ -77,6 +77,12 @@ func WithReadPolicyGeneration(source coreevents.ReadPolicyGeneration) Option {
 	return func(s *Service) { s.readPolicyGeneration = source }
 }
 
+// ReadPolicyGenerationSource gives guarded readers the domain's configured
+// off-ledger authority fence when their checker has no separate source.
+func (s *Service) ReadPolicyGenerationSource() coreevents.ReadPolicyGeneration {
+	return s.readPolicyGeneration
+}
+
 // WithClaimNextScopeAccess lets the guarded host apply its queue Modify policy
 // to the selected scope. Ordinary reads still use the node Read policy.
 func WithClaimNextScopeAccess(check func(context.Context, model.PrincipalRef, driver.Reader, model.ScopeSelector) error) Option {

@@ -925,3 +925,53 @@ func TestMigrationLabelFieldPresenceAndConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestSupportsReadyRefs(t *testing.T) {
+	_, config, _ := fixture(t)
+	for _, tc := range []struct {
+		name     string
+		relation string
+		change   func(*ontology.Source)
+		want     bool
+	}{
+		{name: "default", want: true},
+		{name: "matching relation", relation: "owner", want: true},
+		{name: "wrong relation", relation: "other"},
+		{name: "selected governor", change: func(src *ontology.Source) {
+			r := src.Base.ScopeRelations["owner"]
+			r.Membership.Overlay = ontology.ScopeOverlay{Mode: ontology.ScopeOverlaySelected}
+			src.Base.ScopeRelations["owner"] = r
+		}},
+		{name: "two relations", change: func(src *ontology.Source) {
+			src.Base.Types["spare"] = ontology.Type{Name: "Spare", Workflow: "issue"}
+			r := src.Base.ScopeRelations["owner"]
+			r.SourceTypes = []string{"spare"}
+			src.Base.ScopeRelations["also-owner"] = r
+		}},
+		{name: "divergent overlay", change: func(src *ontology.Source) {
+			r := src.Base.ScopeRelations["owner"]
+			r.Membership.Active.Min = 0
+			src.Overlays = map[string]ontology.Document{
+				"Different": {ScopeRelations: map[string]ontology.ScopeRelation{"owner": r}},
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, err := ontology.DecodeSource(config.TargetOntologyBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != nil {
+				tc.change(&src)
+			}
+			snapshot, problems := src.Candidate(*src.MigrationRevision)
+			if len(problems) != 0 {
+				t.Fatal(problems)
+			}
+			policy := PolicyView{Ontology: snapshot}
+			if got := policy.SupportsReadyRefs("group", tc.relation); got != tc.want {
+				t.Fatalf("SupportsReadyRefs = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

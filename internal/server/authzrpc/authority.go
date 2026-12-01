@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
+	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
@@ -21,6 +22,8 @@ type AuthorityConfig struct {
 	Caller          CallerSource
 	Hierarchy       bool
 	LifecyclePolicy *LifecyclePolicyConfig
+	// ReadPolicyGeneration covers off-ledger changes in custom authority.
+	ReadPolicyGeneration coreevents.ReadPolicyGeneration
 }
 
 // NewChecker constructs the actual fixed chain and optional exact lifecycle
@@ -78,6 +81,7 @@ func newCheckerWithClock(ctx context.Context, store driver.Store, lease driver.A
 	}
 	checker := &Checker{chain: chain, source: config.Facts, caller: caller, store: store, lease: lease, hierarchy: config.Hierarchy, now: now, ontology: ontology}
 	checker.boundIdentity = identity
+	checker.readPolicyGeneration = config.ReadPolicyGeneration
 	checker.lifecycle = config.LifecyclePolicy != nil
 	if mutable, ok := config.Facts.(*MutableFacts); ok {
 		if err := mutable.bind(ctx, store, lease, ns); err != nil {
