@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -732,9 +733,7 @@ func TestSparseReadyContinuationRefusesArchivedScope(t *testing.T) {
 	for i := range size {
 		changes = append(changes, conformance.FixtureChange{Ref: edgeRef(idFor("one", i), "one-leaf"), Kind: "edge", Op: model.OpDelete})
 	}
-	if _, err := conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, changes); err != nil {
-		t.Fatal(err)
-	}
+	commitReadyScopeEdits(t, f, changes)
 	f.publish(t, nil, lockedCheck{})
 	next, _, code := f.publicReady(t, "one", false, "sparse", 1, page.NextCursor, false)
 	if code != "cursor_invalid" || len(next.Items) != 0 {
@@ -800,9 +799,7 @@ func TestIndexedReadyDeepScopeTargetBudget(t *testing.T) {
 	// A normal commit that changes ancestor activity must stop extending the
 	// existing coverage interval, even though the selected node is untouched.
 	change := editReadyScope(t, f, "ancestor-4", "done", false)
-	if _, err := conformance.Seed(t.Context(), f.store, f.lease, driver.ChangesetHeader{}, []conformance.FixtureChange{change}); err != nil {
-		t.Fatal(err)
-	}
+	commitReadyScopeEdits(t, f, []conformance.FixtureChange{change})
 	r, err := f.store.Read(t.Context(), driver.View{Incarnation: storeMeta(t, f.store).Incarnation})
 	if err != nil {
 		t.Fatal(err)
@@ -836,4 +833,75 @@ func editReadyScope(t *testing.T, f *fixture, id, status string, archived bool) 
 		t.Fatal(err)
 	}
 	return conformance.FixtureChange{Ref: row.Ref, Kind: "bead", Op: model.OpPatch, Body: body, Graph: &conformance.FixtureGraphSource{}}
+}
+
+func commitReadyScopeEdits(t *testing.T, f *fixture, changes []conformance.FixtureChange) {
+	t.Helper()
+	ctx := t.Context()
+	sentinels := []driver.Sentinel{driver.SentinelGraphBlocking}
+	keys := map[string]driver.LockKey{}
+	add := func(key driver.LockKey) {
+		id, err := driver.EncodeLockKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[id] = key
+	}
+	for _, c := range changes {
+		ref := c.Ref
+		add(driver.LockKey{Kind: driver.LockRecord, Ref: &ref})
+		if c.Kind == "bead" {
+			bead, err := driver.NewBeadSentinel(c.Ref.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sentinels = append(sentinels, bead)
+		}
+	}
+	for _, s := range sentinels {
+		add(driver.LockKey{Kind: driver.LockSentinel, Sentinel: s})
+	}
+	header := driver.ChangesetHeader{Kind: model.ChangesetWrite, Incarnation: storeMeta(t, f.store).Incarnation, Time: time.Now().UTC(), Principal: actor}
+	var locks driver.LockSet
+	for _, id := range slices.Sorted(maps.Keys(keys)) {
+		locks = append(locks, driver.LockRequest{Key: keys[id], Mode: driver.LockUpdate})
+		header.LockKeys = append(header.LockKeys, keys[id])
+	}
+	tx, err := f.store.Write(ctx, f.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	states, err := tx.Lock(ctx, locks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Head(ctx); err != nil {
+		t.Fatal(err)
+	}
+	from := map[string]model.Revision{}
+	for _, state := range states {
+		if state.Key.Kind == driver.LockRecord && state.Key.Ref != nil {
+			from[state.Key.Ref.ID] = state.Revision
+		}
+	}
+	for _, c := range changes {
+		switch c.Op {
+		case model.OpDelete:
+			if err := tx.Delete(ctx, c.Ref); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			if err := pipeline.PutSourceRecord(ctx, tx, driver.Record{Ref: c.Ref, Kind: c.Kind, Body: c.Body}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		header.Changes = append(header.Changes, model.ChangeRecord{Ref: c.Ref, Op: c.Op, FromRevision: from[c.Ref.ID], ChangedPaths: []string{"*"}})
+	}
+	if err := tx.BumpSentinels(ctx, sentinels); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(ctx, header); err != nil {
+		t.Fatal(err)
+	}
 }
