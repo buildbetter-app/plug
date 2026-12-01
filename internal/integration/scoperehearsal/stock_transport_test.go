@@ -28,6 +28,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/recordimage"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
@@ -1143,6 +1144,167 @@ func markClaimable(source *ontology.Source) {
 		Guards: []ontology.Guard{{Kind: ontology.NoOpenBlockers}, {Kind: ontology.Permission}},
 	}}
 	source.Base.Workflows["issue"] = issue
+}
+
+type cliCreateTransport struct {
+	client.Transport
+	ambiguous     bool
+	ontologyReads int
+}
+
+func (tr *cliCreateTransport) RoundTrip(ctx context.Context, request []byte) ([]byte, error) {
+	var call struct{ Method string }
+	if err := json.Unmarshal(request, &call); err != nil {
+		return nil, err
+	}
+	reply, err := tr.Transport.RoundTrip(ctx, request)
+	if call.Method != "ontology.get" {
+		return reply, err
+	}
+	tr.ontologyReads++
+	if err != nil || !tr.ambiguous {
+		return reply, err
+	}
+	// The real compiler rejects duplicate source/target pairs. Exercise the
+	// CLI's ambiguity guard at the response boundary using a real scoped read.
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(reply, &envelope); err != nil {
+		return nil, err
+	}
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(envelope["result"], &result); err != nil {
+		return nil, err
+	}
+	doc, err := ontology.Decode(result["document"])
+	if err != nil {
+		return nil, err
+	}
+	doc.ScopeRelations["alternate"] = doc.ScopeRelations["assigned"]
+	if result["document"], err = json.Marshal(doc); err != nil {
+		return nil, err
+	}
+	if envelope["result"], err = json.Marshal(result); err != nil {
+		return nil, err
+	}
+	return json.Marshal(envelope)
+}
+
+func TestStockCLIScopedCreateMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name, refusal string
+	}{
+		{name: "automatic"},
+		{name: "ambiguous", refusal: "alternate, assigned"},
+		{name: "required property", refusal: "required properties (primary)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			path, _, _ := migratedShadow(t, 1, func(source *ontology.Source) {
+				flow := source.Base.Workflows["issue"]
+				flow.Transitions = []ontology.Rule{{From: []string{flow.Initial}, To: flow.Slots[ontology.Close]}}
+				source.Base.Workflows["issue"] = flow
+				if tc.name == "required property" {
+					relation := source.Base.ScopeRelations["assigned"]
+					relation.Membership.Predicates = nil
+					relation.Membership.Overlay = ontology.ScopeOverlay{Mode: ontology.ScopeOverlayAllAgree}
+					for i := range relation.Indexes {
+						relation.Indexes[i].Predicate = map[string]any{"active": true}
+					}
+					source.Base.ScopeRelations["assigned"] = relation
+				}
+			})
+			scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+			rt, err := composition.Open(ctx, composition.Config{
+				Driver: "sqlite", DSN: path, DefaultScope: &scope,
+				Ontology: &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close(context.Background())
+			transport := &cliCreateTransport{Transport: inprocess.New(rt.RPC), ambiguous: tc.name == "ambiguous"}
+			scoped, err := client.NewScoped(transport, scope, "scope-cli")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			session := cli.Session{Client: scoped, Out: &output, Err: io.Discard, JSON: true}
+			run := func(args ...string) {
+				t.Helper()
+				output.Reset()
+				if err := session.Run(ctx, args); err != nil {
+					t.Fatalf("%v: %v", args, err)
+				}
+			}
+			get := func(id string) service.GetResult {
+				t.Helper()
+				run("get", id)
+				var got service.GetResult
+				if err := json.Unmarshal(output.Bytes(), &got); err != nil || got.Bead.ID != id {
+					t.Fatalf("get %s: %s (%v)", id, output.Bytes(), err)
+				}
+				return got
+			}
+			meta := func() driver.Meta {
+				t.Helper()
+				got, err := rt.Store.Meta(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			start := meta().Head
+			err = session.Run(ctx, []string{"create", "--title", "CLI scoped item", "--fields", `{"labels":["cli-test"]}`})
+			if transport.ontologyReads != 1 {
+				t.Fatalf("automatic membership made %d ontology reads", transport.ontologyReads)
+			}
+			if tc.refusal != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refusal) || !strings.Contains(err.Error(), "--membership JSON") || meta().Head != start || session.LastID != "" || output.Len() != 0 {
+					t.Fatalf("expected pre-write refusal %q, got %v and %s", tc.refusal, err, output.Bytes())
+				}
+			} else {
+				id := session.LastID
+				if err != nil || id == "" {
+					t.Fatalf("automatic create: %s (%v)", output.Bytes(), err)
+				}
+				got := get(id)
+				if got.Bead.Name != "CLI scoped item" || !slices.Equal(got.Bead.Labels, []string{"cli-test"}) {
+					t.Fatalf("automatic create readback: %+v", got.Bead)
+				}
+				// Scope memberships are stored as standalone edges.
+				want := recordimage.Edge{Relation: "assigned", Source: recordimage.NodeRef{Type: "issue", ID: id}, Target: recordimage.NodeRef{Type: "team", ID: scope.ID}}
+				reader, err := rt.Store.Read(ctx, driver.View{Incarnation: meta().Incarnation})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := reader.Get(ctx, []model.Ref{model.RefByID(want.StorageID(), "0")})
+				if closeErr := reader.Close(); err != nil || closeErr != nil || len(rows) != 1 {
+					t.Fatalf("automatic membership edge: %v (read: %v, close: %v)", rows, err, closeErr)
+				}
+				edge, err := recordimage.DecodeEdge(rows[0].Body)
+				if err != nil || edge.Kind != "attachment" || edge.Relation != want.Relation || edge.Source != want.Source || edge.Target != want.Target || string(edge.Properties["primary"]) != "true" {
+					t.Fatalf("automatic membership edge: %s (%v)", rows[0].Body, err)
+				}
+				run("update", id, "--title", "Renamed")
+				run("comment", id, "--body", "Scoped comment")
+				run("close", id)
+				got = get(id)
+				if got.Bead.Name != "Renamed" || got.Bead.Status != "done" || len(got.Comments) != 1 || got.Comments[0].Body != "Scoped comment" {
+					t.Fatalf("lifecycle readback: %+v", got)
+				}
+			}
+
+			membership := `{"relation":"assigned","properties":{"primary":true}}`
+			if tc.name == "ambiguous" {
+				membership = `{"target":{"type":"group","id":"scope-now"},"relation":"assigned","properties":{"primary":true}}`
+			}
+			before := meta().Head
+			run("create", "--name", "Explicit membership item", "--membership", membership)
+			if meta().Head == before || transport.ontologyReads != 1 || get(session.LastID).Bead.Name != "Explicit membership item" {
+				t.Fatalf("explicit create did not commit without an ontology read: %s", output.Bytes())
+			}
+		})
+	}
 }
 
 func TestStockMigratedLabelsAndViewTitles(t *testing.T) {

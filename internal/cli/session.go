@@ -12,12 +12,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
 
 type Session struct {
@@ -29,7 +33,6 @@ type Session struct {
 	HumanPresence      map[string]any
 	LastID             string
 	LastRevision       string
-	typedSelector      bool
 	scalarReferences   *bool
 	probeScopeContract func(context.Context) (bool, error)
 }
@@ -61,7 +64,8 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 			args[i] = s.LastRevision
 		}
 	}
-	cmd, err := parseCommand(args, s.typedSelector)
+	scope := s.Client.Scope()
+	cmd, err := parseCommand(args, scope != nil)
 	if err != nil {
 		return err
 	}
@@ -76,6 +80,11 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 	}
 	if err := s.resolveNodeArguments(ctx, cmd); err != nil {
 		return err
+	}
+	if cmd.Method == "bead.create" {
+		if err := s.prepareCreateMembership(ctx, cmd.Params, scope); err != nil {
+			return err
+		}
 	}
 	if cmd.AllEvents {
 		return s.allEvents(ctx, cmd)
@@ -141,6 +150,98 @@ func (s *Session) Run(ctx context.Context, args []string) error {
 		return err
 	}
 	return s.format(object)
+}
+
+func (s *Session) prepareCreateMembership(ctx context.Context, params map[string]any, scope *model.ScopeSelector) error {
+	if member, explicit := params["membership"].(model.CreateMembership); explicit {
+		if member.Target != nil {
+			if scope == nil || *member.Target != *scope {
+				return fmt.Errorf("--membership target requires a matching --scope TYPE/ID")
+			}
+			// Named create binds the target through _meta.scope.
+			member.Target = nil
+			params["membership"] = member
+		}
+		return nil
+	}
+	if scope == nil {
+		return nil
+	}
+	result, err := s.Client.Call(ctx, "ontology.get", map[string]any{}, "")
+	if err != nil {
+		return fmt.Errorf("cannot read ontology for automatic membership (supply --membership JSON): %w", err)
+	}
+	var response struct {
+		Document json.RawMessage
+	}
+	if err := json.Unmarshal(result.JSON, &response); err != nil {
+		return fmt.Errorf("invalid ontology.get response: %w", err)
+	}
+	doc, err := ontology.Decode(response.Document)
+	if err != nil {
+		return fmt.Errorf("cannot read the effective ontology document (supply --membership JSON): %w", err)
+	}
+	member, err := inferCreateMembership(doc, params["type"].(string), scope.Type)
+	if err != nil {
+		return err
+	}
+	params["membership"] = member
+	return nil
+}
+
+func inferCreateMembership(doc ontology.Document, typ, scopeType string) (map[string]any, error) {
+	var names []string
+	for name, relation := range doc.ScopeRelations {
+		edge, exists := doc.EdgeKinds[relation.EdgeKind]
+		if !relation.Archived && exists && !edge.Archived && slices.Contains(relation.SourceTypes, typ) && slices.Contains(relation.TargetScopeTypes, scopeType) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("no membership relation for node type %q in scope type %q. Supply --membership JSON or omit --scope", typ, scopeType)
+	}
+	if len(names) > 1 {
+		slices.Sort(names)
+		return nil, fmt.Errorf("multiple membership relations for node type %q in scope type %q (%s). Supply --membership JSON", typ, scopeType, strings.Join(names, ", "))
+	}
+	name := names[0]
+	relation := doc.ScopeRelations[name]
+	properties := map[string]any{}
+	addProperty := func(property string, value any) error {
+		if previous, present := properties[property]; present && !reflect.DeepEqual(previous, value) {
+			return fmt.Errorf("membership relation %q has conflicting values for property %q. Supply --membership JSON", name, property)
+		}
+		properties[property] = value
+		return nil
+	}
+	for _, predicate := range relation.Membership.Predicates {
+		if predicate.Min > 0 {
+			if err := addProperty(predicate.Property, predicate.Equals); err != nil {
+				return nil, err
+			}
+		}
+	}
+	overlay := relation.Membership.Overlay
+	if overlay.Mode == ontology.ScopeOverlayFromPredicate && overlay.Property != "" {
+		if err := addProperty(overlay.Property, overlay.Equals); err != nil {
+			return nil, err
+		}
+	}
+	var missing []string
+	for property, field := range doc.EdgeKinds[relation.EdgeKind].Properties {
+		if _, present := properties[property]; field.Required && !present {
+			missing = append(missing, property)
+		}
+	}
+	if len(missing) != 0 {
+		slices.Sort(missing)
+		return nil, fmt.Errorf("membership relation %q needs values for required properties (%s). Supply --membership JSON", name, strings.Join(missing, ", "))
+	}
+	member := map[string]any{"relation": name}
+	if len(properties) != 0 {
+		member["properties"] = properties
+	}
+	return member, nil
 }
 
 // HumanPresence is supplied by an interactive host when it has a trusted D32

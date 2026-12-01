@@ -117,7 +117,7 @@ func runRemote(ctx context.Context, server, source string, o Options, command []
 	}
 	remote, err := remoteClient(transport, o)
 	if err == nil {
-		session := &Session{Client: remote, Authority: transport.NodeAuthority(), Out: out, Err: errOut, JSON: o.JSON, typedSelector: o.scopeSet, scalarReferences: scalarReferences}
+		session := &Session{Client: remote, Authority: transport.NodeAuthority(), Out: out, Err: errOut, JSON: o.JSON, scalarReferences: scalarReferences}
 		if command[0] == "session" {
 			session.probeScopeContract = probeContract
 		}

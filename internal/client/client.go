@@ -59,6 +59,15 @@ func NewScoped(transport Transport, scope model.ScopeSelector, agent string) (*C
 	return c, nil
 }
 
+// Scope returns the client's explicit typed scope, if selected.
+func (c *Client) Scope() *model.ScopeSelector {
+	if c.scope == nil {
+		return nil
+	}
+	scope := *c.scope
+	return &scope
+}
+
 // NewSelecting preserves an explicit legacy selector and negotiates an omitted
 // selector only upon a server refusal that guarantees the call did not run.
 func NewSelecting(transport Transport, project, agent string, explicit bool) (*Client, error) {

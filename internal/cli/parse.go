@@ -14,7 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
-const Usage = `Usage: plug [--server URL | --memory] [--project PROJECT] [--agent LABEL] [--json] COMMAND
+const Usage = `Usage: plug [--server URL | --memory] [--scope TYPE/ID | --project PROJECT] [--agent LABEL] [--json] COMMAND
 
 Shared server:
   server                 Start the configured shared HTTP server
@@ -30,7 +30,7 @@ Commands:
   memory delete ID
   ready [--type TYPE] [--limit N] [--cursor TOKEN]
   get ID-OR-SLUG [--as-of REVISION]
-  create [--name NAME | --title TITLE] [--slug SLUG] [--type issue] [--fields JSON]
+  create [--name NAME | --title TITLE] [--slug SLUG] [--type issue] [--fields JSON] [--membership JSON]
   claim ID [--expect REVISION]
   update ID-OR-SLUG [--name NAME] [--slug SLUG | --clear-slug] [--fields JSON] [--expect REVISION]
   comment ID --body TEXT [--expect REVISION]
@@ -181,7 +181,7 @@ func parseCommand(args []string, allowScopeDefault bool) (Command, error) {
 	if !allowed[name] {
 		return Command{}, fmt.Errorf("unsupported command %q", name)
 	}
-	var nodeName, slug string
+	var nodeName, slug, membership string
 	var clearSlug bool
 	var title, typ, fields, body, reason, asOf, expect, id, key, cursor, from, to, kind, changeset, output, history string
 	var limit int
@@ -201,6 +201,7 @@ func parseCommand(args []string, allowScopeDefault bool) (Command, error) {
 		add(&title, "title")
 		fs.StringVar(&typ, "type", "issue", "type")
 		add(&fields, "fields")
+		add(&membership, "membership")
 	case "update":
 		add(&nodeName, "name")
 		add(&slug, "slug")
@@ -359,6 +360,18 @@ func parseCommand(args []string, allowScopeDefault bool) (Command, error) {
 				return c, fmt.Errorf("--type must not be empty")
 			}
 			p["type"] = typ
+			if seen["membership"] {
+				var member model.CreateMembership
+				if err := wire.DecodeInto([]byte(membership), &member); err != nil {
+					return c, fmt.Errorf("--membership requires a JSON object with a relation: %w", err)
+				}
+				if member.Target != nil {
+					if err := member.Target.Validate(); err != nil {
+						return c, fmt.Errorf("--membership target: %w", err)
+					}
+				}
+				p["membership"] = member
+			}
 		}
 	}
 	if name == "comment" {

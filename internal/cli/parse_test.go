@@ -40,6 +40,40 @@ func TestUnsupportedOrAmbiguousInputIsRefused(t *testing.T) {
 	}
 }
 
+func TestParseCreateMembership(t *testing.T) {
+	const membership = `{"relation":"in_project","properties":{"primary":true}}`
+	command, err := ParseCommand([]string{"create", "--name", "An issue", "--membership", membership})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := json.Marshal(command.Params["membership"]); err != nil || string(raw) != membership {
+		t.Fatalf("membership = %s, %v", raw, err)
+	}
+	options, args, err := Parse([]string{"--scope", "project/proj-ops", "create", "--title", "An issue", "--membership", `{"target":{"type":"project","id":"proj-ops"},"relation":"in_project"}`})
+	if err != nil || !options.scopeSet || options.Scope != "project/proj-ops" {
+		t.Fatalf("scope options = %+v, %v", options, err)
+	}
+	command, err = parseCommand(args, options.scopeSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"fields":{"title":"An issue"},"membership":{"target":{"type":"project","id":"proj-ops"},"relation":"in_project"},"type":"issue"}`
+	if raw, err := json.Marshal(command.Params); err != nil || command.Method != "bead.create" || string(raw) != want {
+		t.Fatalf("scoped create = %s, %v", raw, err)
+	}
+}
+
+func TestParseRejectsInvalidCreateMembership(t *testing.T) {
+	for _, raw := range []string{"", "{", "[]", "null", "{}", `{"relation":""}`, `{"relation":42}`, `{"relation":"assigned","properties":[]}`, `{"relation":"assigned","target":{"type":"project"}}`} {
+		if _, err := ParseCommand([]string{"create", "--title", "Issue", "--membership", raw}); err == nil || !strings.Contains(err.Error(), "--membership") {
+			t.Errorf("membership %q returned %v", raw, err)
+		}
+	}
+	if _, err := ParseCommand([]string{"update", "item", "--title", "Issue", "--membership", `{"relation":"assigned"}`}); err == nil || !strings.Contains(err.Error(), "unknown option --membership") {
+		t.Fatalf("membership on update returned %v", err)
+	}
+}
+
 func TestHistoryUsesCanonicalResourceFilter(t *testing.T) {
 	c, err := ParseCommand([]string{"history", "--as-of", "0002", "--id", "pl-1"})
 	if err != nil {
