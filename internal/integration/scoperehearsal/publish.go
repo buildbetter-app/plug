@@ -361,7 +361,7 @@ func verifyShadow(ctx context.Context, store driver.Store, job prepared) error {
 	// The inventory digest includes the reader head, which advances at R.
 	// Check the underlying checkpoint and immutable origin across that boundary.
 	for _, pin := range plan.Pins.Providers {
-		if pin.Namespace != provider.Namespace.Key || pin.Generation != provider.Namespace.Expected || pin.CheckpointDigest != provider.CheckpointSHA256 || pin.LogicalDigest != provider.LogicalSHA256 || pin.OriginDigest != provider.OriginSHA256 {
+		if pin.Namespace != provider.Namespace.Key || pin.Generation != provider.Namespace.Expected || pin.CheckpointDigest != provider.CheckpointSHA256 || pin.LogicalDigest != provider.LogicalSHA256 || pin.OriginDigest != provider.OriginSHA256 || !slices.Equal(pin.LegacyNullReceipts, provider.LegacyNullReceipts) {
 			return fmt.Errorf("reopened workflow checkpoint differs from the sealed source")
 		}
 	}

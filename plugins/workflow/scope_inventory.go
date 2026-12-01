@@ -65,6 +65,8 @@ type ScopeCheckpointInventory struct {
 	Partitions                                    []string
 	Relations                                     []RelationView
 	InventorySHA256                               string `json:",omitempty"`
+	// Only cutover scans collect receipt fingerprints.
+	LegacyNullReceipts []string `json:"-"`
 	// Only a successful scan issues this seal. It is deliberately excluded
 	// from serialization; replayed or subsequently modified projections must
 	// be authenticated by a fresh scan.
@@ -91,6 +93,16 @@ func invalidInventory(reason string) error {
 // joint reader and authenticates the store ID from the store used to open it.
 // All durable lookup and the workflow namespace use that same observation.
 func ScanScopeCheckpoint(ctx context.Context, snapshot driver.SourcePlaneSnapshot, head driver.CoreSnapshotExpectation, admission *ScopeSourceAdmission) (ScopeCheckpointInventory, error) {
+	return scanScopeCheckpoint(ctx, snapshot, head, admission, false)
+}
+
+// ScanScopeCutoverCheckpoint also seals the legacy terminal queue receipts
+// on the same checkpoint that supplies the migration's source inventory.
+func ScanScopeCutoverCheckpoint(ctx context.Context, snapshot driver.SourcePlaneSnapshot, head driver.CoreSnapshotExpectation, admission *ScopeSourceAdmission) (ScopeCheckpointInventory, error) {
+	return scanScopeCheckpoint(ctx, snapshot, head, admission, true)
+}
+
+func scanScopeCheckpoint(ctx context.Context, snapshot driver.SourcePlaneSnapshot, head driver.CoreSnapshotExpectation, admission *ScopeSourceAdmission, cutover bool) (ScopeCheckpointInventory, error) {
 	var empty ScopeCheckpointInventory
 	if err := ctx.Err(); err != nil {
 		return empty, err
@@ -148,6 +160,18 @@ func ScanScopeCheckpoint(ctx context.Context, snapshot driver.SourcePlaneSnapsho
 		return empty, invalidInventory("immutableOrigin")
 	}
 	out.OriginSHA256 = origin
+	if cutover {
+		for key, receipt := range state.Receipts {
+			proof, err := legacyNullReceiptDigest(key, receipt)
+			if err != nil {
+				return empty, err
+			}
+			if proof != "" {
+				out.LegacyNullReceipts = append(out.LegacyNullReceipts, proof)
+			}
+		}
+		slices.Sort(out.LegacyNullReceipts)
+	}
 	if err := out.collectScopeGraph(ctx, snapshot, state, plan); err != nil {
 		return empty, err
 	}

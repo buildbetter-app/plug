@@ -2942,7 +2942,26 @@ type ClaimNextReceipt struct {
 	Item            ItemView `json:"item"`
 	ScopeCommitment string   `json:"scopeCommitment,omitempty"`
 	// Set only after the legacy selector hash has matched a retained receipt.
-	LegacyIssuedAt time.Time `json:"-"`
+	LegacyNullDigest string `json:"-"`
+}
+
+// Hash the exact stored key and receipt, including its request hash and
+// original result. The same projection is used on the sealed cutover image.
+func legacyNullReceiptDigest(key string, receipt receiptState) (string, error) {
+	if receipt.Method != "bead.claimNext" || receipt.RunID != "" || receipt.ItemID != "" {
+		return "", nil
+	}
+	var result ClaimNextReceipt
+	if err := json.Unmarshal(receipt.Result, &result); err != nil {
+		return "", err
+	}
+	if result.Found || result.ScopeCommitment != "" {
+		return "", nil
+	}
+	return digest(struct {
+		Key     string       `json:"key"`
+		Receipt receiptState `json:"receipt"`
+	}{key, receipt})
 }
 
 func claimNextValues(receipt ClaimNextReceipt, replayed bool, err error) (ItemView, bool, bool, error) {
@@ -3131,11 +3150,12 @@ func (p *Provider) ReplayClaimNextReceipt(ctx context.Context, by model.Principa
 		var matched receiptState
 		observed := context.WithValue(ctx, closeReplayObserverKey{}, func(receipt receiptState) { matched = receipt })
 		if hit, retryErr := p.checkReplay(observed, value, by, legacy, claimNextRequest(project, types, nil, legacy), &replay); hit && retryErr == nil {
-			// A null receipt has no run and retains the expiry set at issuance.
-			if !replay.Found && matched.RunID == "" && matched.ItemID == "" && !matched.ExpiresAt.IsZero() {
-				replay.LegacyIssuedAt = matched.ExpiresAt.Add(-driver.IdempotencyWindow)
+			_, _, _, _, key, err := p.receiptScope(by, legacy)
+			if err != nil {
+				return ClaimNextReceipt{}, false, err
 			}
-			return replay, true, nil
+			replay.LegacyNullDigest, err = legacyNullReceiptDigest(key, matched)
+			return replay, true, err
 		}
 	}
 	return replay, ok, err

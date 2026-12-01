@@ -41,6 +41,7 @@ func (s markedCompactionService) CompactWithOutcome(ctx context.Context, by mode
 		return port.WriteOutcome{}, &model.Error{Data: model.ErrorData{Code: model.CodeScopeSelectorRequired}}
 	}
 	meta.Project, meta.Scope = s.project, nil
+	req.Scope = nil
 	return s.Service.CompactWithOutcome(model.WithoutScope(ctx), by, req, meta)
 }
 
@@ -126,7 +127,15 @@ func TestMarkedCompactionReadback(t *testing.T) {
 	if err := rpc.BindService(registry, markedCompactionService{Service: svc, scope: scope, project: project}); err != nil {
 		t.Fatal(err)
 	}
-	s, err := rpc.NewForLease(ctx, registry, rpc.Config{Incarnation: current().Incarnation, DefaultScope: &scope})
+	s, err := rpc.NewForLease(ctx, registry, rpc.Config{
+		Incarnation: current().Incarnation, DefaultScope: &scope,
+		ScopeProject: func(_ context.Context, id string) (string, error) {
+			if id != scope.ID {
+				return "", &model.Error{Data: model.ErrorData{Code: "not_found"}}
+			}
+			return project, nil
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

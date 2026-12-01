@@ -1033,21 +1033,15 @@ func TestGuardedTypedHistoryAcrossCutover(t *testing.T) {
 	}
 	defer lease.Release(ctx)
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
-	principal := model.PrincipalRef{Kind: "user", ID: "user:history-reader"}
 	ref := func(id string) model.Ref { return model.RefByID(id, "0") }
+	principal := model.PrincipalRef{Kind: "user", ID: "user:history-reader", Caveats: map[string]any{
+		"refs": []model.Ref{ref(scope.ID), ref("task-1")},
+	}}
 	pins := proof.Commitment.Pins
 	ns := authz.Namespace{StoreID: pins.StoreID, Incarnation: pins.Incarnation, InstallationID: "fixed", Authority: ref("authority")}
 	facts := authzfixed.Facts{
 		Namespace:  ns,
 		NodeScopes: []authzfixed.NodeScope{{Ref: ref(scope.ID), Type: "team", InstallationID: ns.InstallationID}},
-		Grants: []authz.Grant{{
-			Subject: authz.SubjectRef{Kind: principal.Kind, ID: principal.ID},
-			Scope:   authz.Scope{Kind: authz.NodeScope, Ref: ref(scope.ID)}, Role: "involved",
-		}},
-	}
-	authority, err := authzrpc.NewMutableFacts(facts)
-	if err != nil {
-		t.Fatal(err)
 	}
 	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
 	token, err := keys.Issue(principal, time.Now().Add(time.Hour))
@@ -1055,7 +1049,7 @@ func TestGuardedTypedHistoryAcrossCutover(t *testing.T) {
 		t.Fatal(err)
 	}
 	app, err := authzrpc.New(ctx, authzrpc.Config{
-		Store: store, Lease: lease, Namespace: ns, Facts: authority, Provider: keys,
+		Store: store, Lease: lease, Namespace: ns, Facts: authzrpc.StaticFacts{Facts: facts}, Provider: keys,
 		Ontology:           identityOntology(t, store),
 		HistoricalOntology: service.StaticOntologySource(ref("ontology/test")),
 	})
@@ -1082,8 +1076,18 @@ func TestGuardedTypedHistoryAcrossCutover(t *testing.T) {
 			t.Fatalf("authorized history at %s: %s, %v", revision, result.JSON, err)
 		}
 	}
-	facts.Grants = nil
-	if err := authority.Replace(facts); err != nil {
+	// Revoke the credential which could read the scope, then reissue the
+	// same subject with a point restriction that still admits the member.
+	if !keys.Revoke(token.ID) {
+		t.Fatal("history reader credential was not revoked")
+	}
+	principal.Caveats["refs"] = []model.Ref{ref("task-1")}
+	narrow, err := keys.Issue(principal, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: narrow.Token}, scope, "")
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, revision := range revisions {

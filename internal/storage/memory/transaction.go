@@ -717,23 +717,17 @@ func (t *transaction) Commit(ctx context.Context, header driver.ChangesetHeader)
 	if err := t.check(ctx); err != nil {
 		return model.Changeset{}, err
 	}
-	publishCtx := context.Background()
-	if t.restore != nil {
-		publishCtx = ctx
-	}
-	var authorityErr error
-	if err := s.withLeasePublicationContext(publishCtx, t.lease, func() {
-		authorityErr = driver.ValidateWorkflowScopeAuthority(ctx)
-		if authorityErr == nil {
-			s.state = next
-			s.checkpoints = checkpoints
-			t.finish()
-		}
-	}); err != nil {
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
 		return model.Changeset{}, err
 	}
-	if authorityErr != nil {
-		return model.Changeset{}, authorityErr
+	// The callback may have crossed a deadline. Check the current lease and
+	// request under leaseMu before publishing, while still holding Store.mu.
+	if err := s.withLeasePublicationContext(ctx, t.lease, func() {
+		s.state = next
+		s.checkpoints = checkpoints
+		t.finish()
+	}); err != nil {
+		return model.Changeset{}, err
 	}
 	return cloneJSON(entry)
 }

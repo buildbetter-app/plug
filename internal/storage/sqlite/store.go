@@ -814,6 +814,11 @@ func (s *Store) commitImmediate(ctx context.Context, c *sql.Conn, l *activeLease
 	if err := ctx.Err(); err != nil {
 		return durable, err
 	}
+	// Sample policy under the publication gate and immediate transaction.
+	// The remaining lease and cancellation checks must follow this callback.
+	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+		return durable, err
+	}
 	heartbeat := durable
 	if l != nil {
 		l.mu.Lock()
@@ -843,7 +848,7 @@ func (s *Store) commitImmediate(ctx context.Context, c *sql.Conn, l *activeLease
 		}
 		defer stop()
 	}
-	if err := driver.ValidateWorkflowScopeAuthority(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return durable, err
 	}
 	if _, err := c.ExecContext(context.WithoutCancel(ctx), `COMMIT`); err != nil {

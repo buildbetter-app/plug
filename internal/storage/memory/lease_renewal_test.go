@@ -180,3 +180,45 @@ func TestMemoryExpiredLeaseRefusesCommitPublication(t *testing.T) {
 		t.Fatalf("expired commit published head=%s err=%v", meta.Head, err)
 	}
 }
+
+func TestMemoryWorkflowPolicyCallbackRechecksPublicationFences(t *testing.T) {
+	for _, mode := range []string{"cancel", "expire"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := t.Context()
+			clock := testclock.New(t, time.Date(2037, 1, 1, 0, 0, 0, 0, time.UTC))
+			s, err := NewWithOptions(Options{Clock: clock.Now})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			lease, err := s.Lease(parent, "policy-callback", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(parent)
+			ctx, cancel := context.WithCancel(parent)
+			defer cancel()
+			calls := 0
+			bound := driver.WithWorkflowScopeAuthority(ctx, func(context.Context) error {
+				calls++
+				if mode == "cancel" {
+					cancel()
+				} else {
+					clock.Advance(t, driver.LeaseTTL+time.Nanosecond)
+				}
+				return nil
+			})
+			_, err = conformance.Seed(bound, s, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+				Ref: model.RefByID("policy-callback", "0"), Kind: "test", Op: model.OpCreate, Body: []byte("{}"),
+			}})
+			var fenced driver.ErrFenced
+			if calls != 1 || mode == "cancel" && !errors.Is(err, context.Canceled) || mode == "expire" && !errors.As(err, &fenced) {
+				t.Fatalf("publication after policy callback: calls=%d err=%v", calls, err)
+			}
+			meta, err := s.Meta(parent)
+			if err != nil || !meta.Head.IsZero() {
+				t.Fatalf("refused publication altered the ledger: %+v, %v", meta, err)
+			}
+		})
+	}
+}

@@ -395,6 +395,13 @@ func (s *Service) AuthorizeScopeAt(ctx context.Context, by model.PrincipalRef, r
 	return s.authorizeNodeReference(model.WithScope(ctx, target), by, r, model.RefByID(target.ID, "0"))
 }
 
+func (s *Service) authorizeClaimNextScopeAt(ctx context.Context, by model.PrincipalRef, r driver.Reader, scope model.ScopeSelector) error {
+	if s.claimNextScopeAccess != nil {
+		return s.claimNextScopeAccess(ctx, by, r, scope)
+	}
+	return s.AuthorizeScopeAt(ctx, by, r, scope)
+}
+
 func (s *Service) ResolveScopeOverlay(ctx context.Context, by model.PrincipalRef, r driver.Reader, target model.ScopeSelector) (string, error) {
 	_, node, err := s.activeScopeAt(ctx, by, r, target)
 	if err != nil {

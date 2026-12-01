@@ -102,9 +102,11 @@ func (d Dialect) readyOntology(ctx context.Context, tx SQL, e propertyEpoch) (on
 
 // CompileReadyOntology authenticates the protected source generation before an
 // ordinary write can continue its closure or ordered membership projection.
+// Provider changes can republish coverage without rewriting the source.
 func CompileReadyOntology(record driver.Record, ref model.Ref, generation model.Revision, digest string) (ontology.Snapshot, error) {
+	order, err := record.Revision.Compare(generation)
 	if ref.ID == "" || !ref.Branch.IsZero() || generation.IsZero() || record.Kind != "ontology" || record.Ref.ID != ref.ID ||
-		!record.Ref.Branch.IsZero() || record.Revision != generation {
+		!record.Ref.Branch.IsZero() || record.Revision.IsZero() || err != nil || order > 0 {
 		return ontology.Snapshot{}, driver.ErrUnsupported
 	}
 	source, err := ontology.DecodeSource(record.Body)

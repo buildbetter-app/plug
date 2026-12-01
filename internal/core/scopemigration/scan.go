@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // normalizedPins owns and orders inventories before any digest is computed.
@@ -29,6 +30,15 @@ func normalizedPins(p Pins) (Pins, error) {
 	for i, v := range p.Providers {
 		if !named(v.Namespace) || !named(v.Binding) || v.Generation == 0 || !validDigest(v.CheckpointDigest) || !validDigest(v.LogicalDigest) || !validDigest(v.InventoryDigest) || (v.OriginDigest != "" && !validDigest(v.OriginDigest)) || (i > 0 && p.Providers[i-1].Namespace == v.Namespace) {
 			return Pins{}, fmt.Errorf("invalid or ambiguous provider pin %q", v.Namespace)
+		}
+		if len(v.LegacyNullReceipts) > driver.SourcePlaneMaxListEntries {
+			return Pins{}, fmt.Errorf("legacy null receipt inventory exceeds its bound")
+		}
+		p.Providers[i].LegacyNullReceipts = slices.Clone(v.LegacyNullReceipts)
+		for j, proof := range v.LegacyNullReceipts {
+			if !validDigest(proof) || j > 0 && v.LegacyNullReceipts[j-1] >= proof {
+				return Pins{}, fmt.Errorf("invalid or unordered legacy null receipt inventory")
+			}
 		}
 	}
 	return p, nil

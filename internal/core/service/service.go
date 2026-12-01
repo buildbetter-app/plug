@@ -32,6 +32,7 @@ type Service struct {
 	nodeReadRestrictions         func() bool
 	readPolicyGeneration         coreevents.ReadPolicyGeneration
 	nodeReadAccess               NodeReadAccess
+	claimNextScopeAccess         func(context.Context, model.PrincipalRef, driver.Reader, model.ScopeSelector) error
 	publicNodeReads              bool
 	nodeWriteAccess              NodeWriteAccess
 	store                        driver.Store
@@ -74,6 +75,12 @@ func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = 
 // The host must advance the generation for every effective off-ledger change.
 func WithReadPolicyGeneration(source coreevents.ReadPolicyGeneration) Option {
 	return func(s *Service) { s.readPolicyGeneration = source }
+}
+
+// WithClaimNextScopeAccess lets the guarded host apply its queue Modify policy
+// to the selected scope. Ordinary reads still use the node Read policy.
+func WithClaimNextScopeAccess(check func(context.Context, model.PrincipalRef, driver.Reader, model.ScopeSelector) error) Option {
+	return func(s *Service) { s.claimNextScopeAccess = check }
 }
 
 // WithHistoricalOntology selects the protected source for as-of reads. Static
@@ -720,7 +727,7 @@ func (s *Service) writeWorkflowClaimNextReceipt(ctx context.Context, by model.Pr
 			return port.WriteOutcome{}, err
 		}
 		if replayed && scope != nil {
-			if !receipt.Found && !receipt.LegacyIssuedAt.IsZero() && !enforce {
+			if !receipt.Found && receipt.LegacyNullDigest != "" && !enforce {
 				return port.WriteOutcome{}, failure("authz_unavailable", "legacy claimNext replay requires current write authorization")
 			}
 			if err := s.recheckWorkflowClaimNextScope(ctx, by, meta.Project, scope, budget, receipt); err != nil {
@@ -788,9 +795,12 @@ func (s *Service) ReplayWorkflowClaimNext(ctx context.Context, by model.Principa
 	if err != nil {
 		return nil, false, failure("invalid_params", "invalid claimNext selector")
 	}
-	legacyIdentity, err := s.legacyQueueIdentity(ctx, by, req)
-	if err != nil {
-		return nil, false, err
+	var legacyIdentity string
+	if meta.Scope != nil {
+		legacyIdentity, err = s.legacyQueueIdentity(ctx, by, req)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	meta.ClaimNextIdentity = identity
 	meta.Method = "bead.claimNext"
@@ -847,7 +857,7 @@ func (s *Service) recheckWorkflowClaimNextScope(ctx context.Context, by model.Pr
 	if receipt.Found {
 		return s.scopeContainsMember(bound, r, project, *scope, receipt.Item.ID, budget)
 	}
-	if receipt.ScopeCommitment == "" && !receipt.LegacyIssuedAt.IsZero() {
+	if receipt.ScopeCommitment == "" && receipt.LegacyNullDigest != "" {
 		// The old selector hash does not bind a scope. Revalidate its sealed
 		// successor at the same head used for replay authorization.
 		route, err := s.workflowScopeRouteAt(bound, r, *scope.Model())
@@ -860,17 +870,13 @@ func (s *Service) recheckWorkflowClaimNextScope(ctx context.Context, by model.Pr
 				return mapped(err)
 			}
 			if epoch != nil && slices.ContainsFunc(epoch.Pins.Providers, func(pin scopemigration.ProviderPin) bool {
-				return pin.Namespace == driver.SourcePlaneWorkflowNamespaceV1
+				if pin.Namespace != driver.SourcePlaneWorkflowNamespaceV1 {
+					return false
+				}
+				_, found := slices.BinarySearch(pin.LegacyNullReceipts, receipt.LegacyNullDigest)
+				return found
 			}) {
-				cutover, err := r.Changesets(bound, &driver.Cursor{Incarnation: view.Incarnation, Revision: model.Natural64(epoch.Revision - 1)}, 1)
-				if err != nil {
-					return mapped(err)
-				}
-				if len(cutover) == 1 && cutover[0].Kind == model.ChangesetMigration &&
-					cutover[0].Revision == model.Natural64(epoch.Revision) && cutover[0].Incarnation == view.Incarnation &&
-					receipt.LegacyIssuedAt.Before(cutover[0].Time) {
-					return nil
-				}
+				return nil
 			}
 		}
 	}
@@ -1265,6 +1271,13 @@ func (s *Service) commitCoreClaimNextEmpty(ctx context.Context, by model.Princip
 				return port.WriteOutcome{}, err
 			}
 			ctx = driver.WithWorkflowScopeAuthority(ctx, s.workflowScopeGenerationCheck(generation))
+			checkReady := probe
+			probe = func(ctx context.Context, r driver.Reader) (bool, error) {
+				if err := s.authorizeClaimNextScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
+					return false, err
+				}
+				return checkReady(ctx, r)
+			}
 		}
 		ctx = pipeline.WithClaimScope(ctx, pipeline.ClaimScope{
 			Commitment: meta.ScopeCommitment, ReplayOnly: probe == nil,
@@ -1357,9 +1370,22 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 	if req.Scope != nil && method == "bead.claimNext" && req.ScopeCommitment == "" && !req.replayOnly {
 		return port.WriteOutcome{}, failure("cursor_invalid", "scoped claimNext candidate is missing its membership commitment")
 	}
+	if meta.Scope != nil {
+		generation, err := s.readbackPolicyGeneration(ctx)
+		if err != nil {
+			return port.WriteOutcome{}, err
+		}
+		ctx = driver.WithWorkflowScopeAuthority(ctx, s.workflowScopeGenerationCheck(generation))
+	}
 	if req.Scope != nil {
 		if method == "bead.claimNext" && !req.replayOnly {
-			if err := s.CheckScopeAccess(ctx, by, *req.Scope.Model()); err != nil {
+			r, err := s.reader(ctx, by, nil)
+			if err != nil {
+				return port.WriteOutcome{}, err
+			}
+			err = s.authorizeClaimNextScopeAt(ctx, by, r, *req.Scope.Model())
+			_ = r.Close()
+			if err != nil {
 				return port.WriteOutcome{}, err
 			}
 		}
@@ -1376,11 +1402,6 @@ func (s *Service) claimWithMethod(ctx context.Context, by model.PrincipalRef, re
 		ctx = s.withMemberScope(ctx, meta, req.ID, *req.Scope, req.ScopeBudget, req.replayOnly)
 	}
 	if meta.Scope != nil {
-		generation, err := s.readbackPolicyGeneration(ctx)
-		if err != nil {
-			return port.WriteOutcome{}, err
-		}
-		ctx = driver.WithWorkflowScopeAuthority(ctx, s.workflowScopeGenerationCheck(generation))
 		meta.Project = ""
 	}
 	return s.apply(ctx, by, method, cs, meta, outcomeRequired)

@@ -179,6 +179,9 @@ func (p *identityProof) detached() *Commitment {
 	seal := p.seal
 	seal.Pins.IndexRoots = maps.Clone(seal.Pins.IndexRoots)
 	seal.Pins.Providers = slices.Clone(seal.Pins.Providers)
+	for i := range seal.Pins.Providers {
+		seal.Pins.Providers[i].LegacyNullReceipts = slices.Clone(seal.Pins.Providers[i].LegacyNullReceipts)
+	}
 	return &seal
 }
 

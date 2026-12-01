@@ -195,6 +195,24 @@ func (s *slice) SourceBeadReference(ref model.Ref) bool {
 	return s.scopes != nil && workflowItemRef(ref) && authz.CanonicalRef(ref) == nil
 }
 
+// authorizeClaimNextScope applies the fixed queue permit on the caller's
+// snapshot, including the terminal Writer probe. It grants no scope Read.
+func (c *Checker) authorizeClaimNextScope(ctx context.Context, by model.PrincipalRef, r driver.Reader, scope model.ScopeSelector) error {
+	if _, err := model.EffectiveScope(ctx, &scope); err != nil {
+		return err
+	}
+	ctx = model.WithScope(ctx, scope)
+	caller, err := c.callerFor(ctx, by)
+	if err != nil {
+		return authzError(err)
+	}
+	facts, err := c.load(ctx, r, caller)
+	if err != nil || facts.scopes == nil {
+		return hierarchyUnavailable()
+	}
+	return c.checkWorkflowProject(ctx, facts, caller, model.RefByID(scope.ID, "0"))
+}
+
 // ResolveScopeOverlay checks the target as an ordinary readable node on the
 // supplied current authority reader. The caller has a separate response fence
 // when a historical or longer-running operation uses the resulting partition.

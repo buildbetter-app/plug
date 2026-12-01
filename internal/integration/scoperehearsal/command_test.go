@@ -81,6 +81,11 @@ func migratedShadowWithSeed(t *testing.T, maxMemberships int, seed func(driver.S
 
 func migratedShadowWithHistory(t *testing.T, maxMemberships int, seed func(driver.Store, driver.ActiveLease) (int, uint64), protectInitialEvents bool, configure ...func(*ontology.Source)) (string, report, ontology.Document) {
 	t.Helper()
+	return migratedShadowAt(t, maxMemberships, seed, protectInitialEvents, time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), configure...)
+}
+
+func migratedShadowAt(t *testing.T, maxMemberships int, seed func(driver.Store, driver.ActiveLease) (int, uint64), protectInitialEvents bool, cutoverTime time.Time, configure ...func(*ontology.Source)) (string, report, ontology.Document) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	input := filepath.Join(dir, "input.sqlite")
@@ -193,16 +198,10 @@ func migratedShadowWithHistory(t *testing.T, maxMemberships int, seed func(drive
 	base.ScopeTypes = map[string]ontology.ScopeType{"group": {NodeType: "team", Active: ontology.ScopeActivity{StatusCategories: []ontology.Category{ontology.Unstarted}}}}
 	base.EdgeKinds = map[string]ontology.EdgeKind{"attachment": {Properties: map[string]ontology.Field{"primary": {Type: "boolean", Required: true}}}}
 	one := 1
-	base.ScopeRelations = map[string]ontology.ScopeRelation{"assigned": {SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"group"}, EdgeKind: "attachment", Directed: true, Membership: ontology.ScopeMembership{Active: ontology.ScopeCardinality{Min: 1, Max: &maxMemberships}, Predicates: []ontology.ScopePredicate{{Property: "primary", Equals: true, Min: 1, Max: &one}}, Overlay: ontology.ScopeOverlay{Mode: "from_predicate", Property: "primary", Equals: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "current-owner", Key: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.primary": true}, Include: []string{"target_ref"}}}}}
+	base.ScopeRelations = map[string]ontology.ScopeRelation{"assigned": {SourceTypes: []string{"issue"}, TargetScopeTypes: []string{"group"}, EdgeKind: "attachment", Directed: true, Membership: ontology.ScopeMembership{Active: ontology.ScopeCardinality{Min: 1, Max: &maxMemberships}, Predicates: []ontology.ScopePredicate{{Property: "primary", Equals: true, Min: 1, Max: &one}}, Overlay: ontology.ScopeOverlay{Mode: "from_predicate", Property: "primary", Equals: true}}, Indexes: []ontology.EdgePropertyIndex{{Name: "current-owner", Key: []string{"source_ref"}, Predicate: map[string]any{"active": true, "properties.primary": true}, Include: []string{"target_ref"}}, {Name: "current-members", Key: []string{"target_ref"}, Predicate: map[string]any{"active": true, "properties.primary": true}, Include: []string{"source_ref"}}}}}
 	candidate := ontology.Source{Base: base}
 	for _, configureSource := range configure {
 		configureSource(&candidate)
-	}
-	cutoverTime := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
-	if seed != nil {
-		// Provider receipts seeded above use the real clock. Publish their
-		// fixture cutover after that receipt issuance.
-		cutoverTime = time.Now().UTC()
 	}
 	spec := specification{OntologyID: src.ID, Candidate: testJSON(t, candidate), Membership: scopemigration.Config{Time: cutoverTime, Principal: model.PrincipalRef{Kind: "system", ID: "rehearsal"}, Relation: "assigned", EdgeKind: "attachment", TargetType: "team", SourceTypes: candidate.Base.ScopeRelations["assigned"].SourceTypes, Properties: model.LinkProperties{"primary": json.RawMessage("true")}, Targets: map[string]scopemigration.Target{"Former": {ID: "scope-old"}, "Current": {ID: "scope-now", Slug: "current-team"}, "Retired": {ID: "scope-gone"}}}}
 	specPath := filepath.Join(dir, "spec.json")
@@ -1964,6 +1963,16 @@ func TestHistoricalWorkflowNamespaceAllowsNullClaimThenMemberRename(t *testing.T
 // A provider-owned terminal result retains the original ID selector even
 // when the public request later uses a slug that has since been retired.
 func checkRetiredWorkflowSelector(t *testing.T) {
+	t.Run("backdated cutover", func(t *testing.T) {
+		checkRetiredWorkflowSelectorAt(t, time.Now().UTC().AddDate(-1, 0, 0))
+	})
+	t.Run("future-dated cutover", func(t *testing.T) {
+		checkRetiredWorkflowSelectorAt(t, time.Now().UTC().AddDate(1, 0, 0))
+	})
+}
+
+func checkRetiredWorkflowSelectorAt(t *testing.T, cutoverTime time.Time) {
+	t.Helper()
 	ctx := t.Context()
 	const project = "Current"
 	ref := model.RefByID("task-1", model.Natural64(0))
@@ -1991,14 +2000,14 @@ func checkRetiredWorkflowSelector(t *testing.T) {
 	}
 	legacyKey, newKey := strings.Repeat("5", 32), strings.Repeat("6", 32)
 	var original driver.Checkpoint
-	path, cutover, _ := migratedShadowWithSeed(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
+	path, cutover, _ := migratedShadowAt(t, 1, func(store driver.Store, lease driver.ActiveLease) (int, uint64) {
 		seedNull(openWorkflowProvider(t, store, lease), legacyKey)
 		original = checkpoint(store)
 		return 0, 0
-	})
+	}, false, cutoverTime)
 	pins := cutover.Commitment.Pins.Providers
 	if len(pins) != 1 || pins[0].Namespace != driver.SourcePlaneWorkflowNamespaceV1 || original.Generation == 0 ||
-		pins[0].Generation != original.Generation || pins[0].CheckpointDigest != hashBytes(original.Payload) {
+		pins[0].Generation != original.Generation || pins[0].CheckpointDigest != hashBytes(original.Payload) || len(pins[0].LegacyNullReceipts) != 1 {
 		t.Fatalf("cutover omitted original provider receipt generation %d: %+v", original.Generation, pins)
 	}
 	store := openSQLite(t, path)

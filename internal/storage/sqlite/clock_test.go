@@ -188,3 +188,37 @@ func TestS1SQLiteDefaultClockUsesWallTimeAndUnchangedLeaseBudget(t *testing.T) {
 		t.Fatalf("default durable/local TTL diverged: row=%+v deadline=%s err=%v", row, local, err)
 	}
 }
+
+func TestSQLiteWorkflowPolicyCallbackRechecksPublicationFences(t *testing.T) {
+	for _, mode := range []string{"cancel", "expire"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := t.Context()
+			clock := testclock.New(t, time.Date(2037, 1, 1, 0, 0, 0, 0, time.UTC))
+			s := clockStore(t, clock)
+			lease := getLease(t, parent, s, driver.LeaseTTL)
+			ctx, cancel := context.WithCancel(parent)
+			defer cancel()
+			calls := 0
+			bound := driver.WithWorkflowScopeAuthority(ctx, func(context.Context) error {
+				calls++
+				if mode == "cancel" {
+					cancel()
+				} else {
+					clock.Advance(t, driver.LeaseTTL+time.Nanosecond)
+				}
+				return nil
+			})
+			_, err := conformance.Seed(bound, s, lease, driver.ChangesetHeader{}, []conformance.FixtureChange{{
+				Ref: model.RefByID("policy-callback", "0"), Kind: "test", Op: model.OpCreate, Body: []byte("{}"),
+			}})
+			var fenced driver.ErrFenced
+			if calls != 1 || mode == "cancel" && !errors.Is(err, context.Canceled) || mode == "expire" && !errors.As(err, &fenced) {
+				t.Fatalf("publication after policy callback: calls=%d err=%v", calls, err)
+			}
+			meta, err := s.Meta(parent)
+			if err != nil || !meta.Head.IsZero() {
+				t.Fatalf("refused publication altered the ledger: %+v, %v", meta, err)
+			}
+		})
+	}
+}

@@ -203,6 +203,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 		service.WithAuthorizationInstalled(func() bool { return true }),
 		service.WithNodeReferenceAccess(config.Authority, checker.authorizeNodeReference),
 		service.WithReadPolicyGeneration(generation),
+		service.WithClaimNextScopeAccess(checker.authorizeClaimNextScope),
 		service.WithNodeWriteReferenceAccess(checker.authorizeWriteNodeReference),
 	}
 	if config.HistoricalOntology != nil {

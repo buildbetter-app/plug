@@ -1212,7 +1212,11 @@ func (s *Service) readyCombined(ctx context.Context, by model.PrincipalRef, req 
 	}
 	defer r.Close()
 	if req.Scope != nil {
-		if err := s.AuthorizeScopeAt(ctx, by, r, *req.Scope.Model()); err != nil {
+		authorizeScope := s.AuthorizeScopeAt
+		if req.claimNext {
+			authorizeScope = s.authorizeClaimNextScopeAt
+		}
+		if err := authorizeScope(ctx, by, r, *req.Scope.Model()); err != nil {
 			return BeadPage{}, err
 		}
 	}

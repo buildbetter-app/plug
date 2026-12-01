@@ -1132,17 +1132,19 @@ func TestStockMarkedTypedPresence(t *testing.T) {
 	}
 }
 
+func markClaimable(source *ontology.Source) {
+	issue := source.Base.Workflows["issue"]
+	issue.Transitions = []ontology.Rule{{
+		From: []string{"todo"}, To: "in_progress",
+		Guards: []ontology.Guard{{Kind: ontology.NoOpenBlockers}, {Kind: ontology.Permission}},
+	}}
+	source.Base.Workflows["issue"] = issue
+}
+
 func TestStockMarkedScopeHandlersShareAuthority(t *testing.T) {
 	ctx := t.Context()
 	// Every replayed image must have an ontology at its own revision.
-	path, proof, _ := migratedShadowWithHistory(t, 1, nil, true, func(source *ontology.Source) {
-		issue := source.Base.Workflows["issue"]
-		issue.Transitions = []ontology.Rule{{
-			From: []string{"todo"}, To: "in_progress",
-			Guards: []ontology.Guard{{Kind: ontology.NoOpenBlockers}, {Kind: ontology.Permission}},
-		}}
-		source.Base.Workflows["issue"] = issue
-	})
+	path, proof, _ := migratedShadowWithHistory(t, 1, nil, true, markClaimable)
 	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
 	rt, err := composition.Open(ctx, composition.Config{
 		Driver: "sqlite", DSN: path, DefaultScope: &scope,
@@ -1321,5 +1323,73 @@ func TestStockTypedReadersAndClaimRequireScopeNodeRead(t *testing.T) {
 				t.Fatalf("scope-node denial: result=%s err=%v", reply.JSON, err)
 			}
 		})
+	}
+}
+
+func TestStockTypedClaimNextFencesScopeGrantChanges(t *testing.T) {
+	path, _, _ := migratedShadow(t, 1, markClaimable)
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	ctx := model.WithScope(t.Context(), scope)
+	by := model.PrincipalRef{Kind: "user", ID: "user:scope-fence"}
+	var generation atomic.Uint64
+	var deny, revokeDuringDecision atomic.Bool
+	rt, err := composition.Open(ctx, composition.Config{
+		Driver: "sqlite", DSN: path, DefaultScope: &scope,
+		Ontology:             &composition.OntologyConfig{Source: service.StaticOntologySource(model.RefByID("ontology/test", "0"))},
+		ReadPolicyGeneration: func(context.Context) (uint64, error) { return generation.Load(), nil },
+		NodeReadAccess: func(_ context.Context, _ model.PrincipalRef, _ driver.Reader, ref model.Ref) error {
+			if ref.ID == scope.ID {
+				if deny.Load() {
+					return &model.Error{Data: model.ErrorData{Code: "forbidden"}}
+				}
+				if revokeDuringDecision.Swap(false) {
+					deny.Store(true)
+					generation.Add(1)
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close(context.Background())
+	before, err := rt.Store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := service.ScopeFromSelector(&scope)
+	page, err := rt.Service.ClaimNextReadyPage(ctx, by, service.ReadyRequest{Project: "Current", Scope: selector})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "task-1" || page.ScopeCommitment == "" {
+		t.Fatalf("ready control: %+v, %v", page, err)
+	}
+	revokeDuringDecision.Store(true)
+	_, err = rt.Service.ClaimWithOutcome(ctx, by, service.ClaimRequest{
+		ID: model.RefByID("task-1", "0"), Scope: selector, ScopeCommitment: page.ScopeCommitment,
+	}, model.WriteMeta{Method: "bead.claimNext", Scope: &scope, Project: "Current", IdempotencyKey: strings.Repeat("4", 32)})
+	var refusal *model.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != "write_conflict" || revokeDuringDecision.Load() {
+		t.Fatalf("scope grant changed during candidate decision: %v", err)
+	}
+
+	deny.Store(false)
+	skipWorkflow := false
+	filter := &service.Filter{Resources: []string{"no-such-item"}, IncludeEphemeral: &skipWorkflow}
+	page, err = rt.Service.ClaimNextReadyPage(ctx, by, service.ReadyRequest{Project: "Current", Scope: selector, Filter: filter})
+	if err != nil || len(page.Items) != 0 || page.ScopeCommitment == "" {
+		t.Fatalf("empty ready control: %+v, %v", page, err)
+	}
+	deny.Store(true)
+	generation.Add(1)
+	probed := false
+	_, err = rt.Service.CommitClaimNextEmpty(ctx, by, service.ClaimNextRequest{Project: "Current", Scope: selector, Filter: filter},
+		model.WriteMeta{Scope: &scope, ScopeCommitment: page.ScopeCommitment, IdempotencyKey: strings.Repeat("5", 32)},
+		func(context.Context, driver.Reader) (bool, error) { probed = true; return false, nil })
+	if !errors.As(err, &refusal) || refusal.Data.Code != "not_found" || probed {
+		t.Fatalf("terminal queue published after scope revocation: %v, probe=%t", err, probed)
+	}
+	after, err := rt.Store.Meta(ctx)
+	if err != nil || after.Head != before.Head {
+		t.Fatalf("revoked queue altered the graph: %+v, %v", after, err)
 	}
 }

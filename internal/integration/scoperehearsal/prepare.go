@@ -189,7 +189,7 @@ func scanProvider(ctx context.Context, store driver.Store, inventory driver.Chec
 		}
 		admission = &workflow.ScopeSourceAdmission{Binding: report.SourcePlanes.Providers[0], Plan: *profile.SourcePlanes, OriginSHA256: report.SourceOriginSHA256()}
 	}
-	provider, err := workflow.ScanScopeCheckpoint(ctx, inventory, head, admission)
+	provider, err := workflow.ScanScopeCutoverCheckpoint(ctx, inventory, head, admission)
 	if err != nil {
 		return empty, driver.CheckpointSources{}, err
 	}
@@ -206,7 +206,7 @@ func addProvider(input *scopemigration.Input, p workflow.ScopeCheckpointInventor
 	if binding == "" {
 		binding = ns
 	}
-	input.Pins.Providers = []scopemigration.ProviderPin{{Namespace: ns, Generation: p.Namespace.Expected, Binding: binding, CheckpointDigest: p.CheckpointSHA256, LogicalDigest: p.LogicalSHA256, OriginDigest: p.OriginSHA256, InventoryDigest: p.InventorySHA256}}
+	input.Pins.Providers = []scopemigration.ProviderPin{{Namespace: ns, Generation: p.Namespace.Expected, Binding: binding, CheckpointDigest: p.CheckpointSHA256, LogicalDigest: p.LogicalSHA256, OriginDigest: p.OriginSHA256, InventoryDigest: p.InventorySHA256, LegacyNullReceipts: p.LegacyNullReceipts}}
 	for _, name := range p.Partitions {
 		input.SourcePartitions = append(input.SourcePartitions, scopemigration.SourcePartition{Provider: ns, Name: name})
 	}

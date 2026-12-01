@@ -241,6 +241,9 @@ func (d markedWorkflowWriteDelegate) UpdateWithOutcome(ctx context.Context, by m
 }
 
 func (d markedWorkflowWriteDelegate) ClaimWithOutcome(ctx context.Context, by model.PrincipalRef, req service.ClaimRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
+	// This fixture marks the RPC catalog only. Its provider is on an unmarked
+	// ledger, so supply the provider request for that actual storage contract.
+	req.Scope = nil
 	return d.afterOutcome(d.Service.ClaimWithOutcome(ctx, by, req, meta))
 }
 

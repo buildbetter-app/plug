@@ -449,6 +449,106 @@ func TestWorkflowReadbackUsesPostPublicationAuthority(t *testing.T) {
 	}
 }
 
+func TestGuardedFreshTypedClaimNextUsesScopeModify(t *testing.T) {
+	ctx := t.Context()
+	path, _, _ := migratedShadow(t, 1, markClaimable)
+	store := openSQLite(t, path)
+	defer store.Close()
+	lease, err := store.Lease(ctx, "guarded-typed-queue", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := model.ScopeSelector{Type: "group", ID: "scope-now"}
+	scopeRef := model.RefByID(scope.ID, "0")
+	sponsor := model.PrincipalRef{Kind: "user", ID: "user:queue-sponsor"}
+	agent := model.PrincipalRef{Kind: "agent", ID: "agent:queue-worker", Sponsor: &sponsor}
+	ns := authz.Namespace{StoreID: string(meta.StoreID), Incarnation: meta.Incarnation, InstallationID: "fixed", Authority: model.RefByID("authority", "0")}
+	facts := authzfixed.Facts{Namespace: ns, NodeScopes: []authzfixed.NodeScope{{Ref: scopeRef, Type: "team", InstallationID: ns.InstallationID}}}
+	authority, err := authzrpc.NewMutableFacts(facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+	issued, err := keys.Issue(agent, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := authzrpc.New(ctx, authzrpc.Config{
+		Store: store, Lease: lease, Provider: keys, Facts: authority, Namespace: ns,
+		Ontology: identityOntology(t, store), HistoricalOntology: service.StaticOntologySource(model.RefByID("ontology/test", "0")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.NewScoped(authenticatedFixtureRPC{handler: app.Handler, token: issued.Token}, scope, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(key string) (client.Result, error) {
+		return c.Call(ctx, "bead.claimNext", map[string]any{"filter": map[string]any{"includeEphemeral": false}}, strings.Repeat(key, 32))
+	}
+	refuse := func(key string) {
+		t.Helper()
+		before, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := call(key)
+		var denial *wire.Error
+		if !errors.As(err, &denial) || denial.Data.Code != "forbidden" || len(reply.JSON) != 0 {
+			t.Fatalf("sponsored agent without selected grant: %s, %v", reply.JSON, err)
+		}
+		after, err := store.Meta(ctx)
+		if err != nil || after.Head != before.Head {
+			t.Fatalf("denied queue advanced head: %+v, %v", after, err)
+		}
+	}
+	refuse("1")
+	facts.Grants = []authz.Grant{{
+		Subject: authz.SubjectRef{Kind: sponsor.Kind, ID: sponsor.ID},
+		Scope:   authz.Scope{Kind: authz.NodeScope, Ref: scopeRef}, Role: "involved",
+	}}
+	if err := authority.Replace(facts); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Call(ctx, "bead.get", map[string]any{"id": model.NodeRefByID(scope.ID)}, "")
+	var deniedRead *wire.Error
+	if !errors.As(err, &deniedRead) || deniedRead.Data.Code != "not_found" {
+		t.Fatalf("scope Modify must leave ordinary Read denied: %v", err)
+	}
+	reply, err := call("2")
+	if err != nil || reply.Replayed || bytes.Equal(reply.JSON, []byte("null")) {
+		t.Fatalf("fresh sponsored claim: %s, %v", reply.JSON, err)
+	}
+	head, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: head.Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := reader.Get(ctx, []model.Ref{model.RefByID("task-1", "0")})
+	reader.Close()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("read claimed item: %v, %v", rows, err)
+	}
+	doc, err := pipeline.DecodeDocument(rows[0].Body)
+	if err != nil || doc.Status != "in_progress" || doc.Lease == nil || doc.Lease.Principal.ID != agent.ID {
+		t.Fatalf("guarded queue did not claim the member: %s, %v", rows[0].Body, err)
+	}
+	facts.Grants = nil
+	if err := authority.Replace(facts); err != nil {
+		t.Fatal(err)
+	}
+	refuse("3")
+}
+
 func TestMarkedWorkflowMovesRequireSeparateWriterAuthority(t *testing.T) {
 	ctx := t.Context()
 	const project = "Current"
@@ -576,6 +676,24 @@ func TestMarkedWorkflowMovesRequireSeparateWriterAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := checkpoint()
+	t.Run("stale routed partition", func(t *testing.T) {
+		// Routing used an earlier overlay. The current certified scope still
+		// grants Modify, but only for its current partition.
+		stale := model.WriteMeta{Project: "Former", Scope: &scope}
+		_, promoteErr := app.Service.WorkflowPromote(scoped, by, workflow.PromoteRequest{}, stale)
+		_, demoteErr := app.Service.WorkflowDemote(scoped, by, workflow.DemoteRequest{}, stale)
+		for method, err := range map[string]error{promoteMethod: promoteErr, demoteMethod: demoteErr} {
+			var refusal *model.Error
+			if !errors.As(err, &refusal) || refusal.Data.Code != "forbidden" || refusal.Data.Hint != "workflow scope changed" {
+				t.Fatalf("%s accepted a stale partition: %v", method, err)
+			}
+		}
+		after, err := store.Meta(ctx)
+		cp := checkpoint()
+		if err != nil || after.Head != meta.Head || cp.Generation != before.Generation || !bytes.Equal(cp.Payload, before.Payload) {
+			t.Fatalf("stale partition changed graph or provider state: %v", err)
+		}
+	})
 	address := func(ref model.Ref) map[string]string { return map[string]string{"id": ref.ID} }
 	for _, move := range []struct {
 		method, key string

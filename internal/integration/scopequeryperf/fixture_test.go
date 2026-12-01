@@ -477,7 +477,8 @@ func (f *fixture) newService(t *testing.T, nodeAccess ...service.Option) *servic
 			t.Fatal(err)
 		}
 		identity, bind := binding.Options(nil)
-		options = append(options, bind, service.WithWorkflow(f.stockWorkflow(t)), service.WithWorkflowOntologySource(locator, false))
+		options = append(options, bind, service.WithWorkflow(f.stockWorkflow(t)), service.WithWorkflowOntologySource(locator, false),
+			service.WithReadPolicyGeneration(func(context.Context) (uint64, error) { return 0, nil }))
 		writerOptions = append(writerOptions, identity...)
 	}
 	options = append(options, nodeAccess...)

@@ -17,13 +17,14 @@ const MarkerID = model.ScopeMigrationMarkerID
 type NodeRef = recordimage.NodeRef
 
 type ProviderPin struct {
-	Namespace        string `json:"namespace"`
-	Binding          string `json:"binding"`
-	Generation       uint64 `json:"generation"`
-	LogicalDigest    string `json:"logicalDigest"`
-	OriginDigest     string `json:"originDigest,omitempty"`
-	InventoryDigest  string `json:"inventoryDigest"`
-	CheckpointDigest string `json:"checkpointDigest"`
+	Namespace          string   `json:"namespace"`
+	Binding            string   `json:"binding"`
+	Generation         uint64   `json:"generation"`
+	LogicalDigest      string   `json:"logicalDigest"`
+	OriginDigest       string   `json:"originDigest,omitempty"`
+	InventoryDigest    string   `json:"inventoryDigest"`
+	CheckpointDigest   string   `json:"checkpointDigest"`
+	LegacyNullReceipts []string `json:"legacyNullReceipts,omitempty"`
 }
 
 type Pins struct {

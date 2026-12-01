@@ -29,15 +29,6 @@ func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req 
 		return content.Close()
 	}
 	defer closeContent()
-	if scope := model.ScopeFromContext(ctx); scope != nil && req.IncludeEphemeral {
-		req.Project, err = s.ResolveScopeOverlay(ctx, by, content, *scope)
-		if err != nil {
-			return service.CyclesResult{}, err
-		}
-		if req.Project == "" {
-			req.Project = scope.ID
-		}
-	}
 	caller, err := s.checker.callerFor(ctx, by)
 	if err != nil {
 		return service.CyclesResult{}, authzError(err)
@@ -45,6 +36,15 @@ func (s *GuardedService) Cycles(ctx context.Context, by model.PrincipalRef, req 
 	authority, err := s.checker.load(ctx, snapshot, caller)
 	if err != nil {
 		return service.CyclesResult{}, hierarchyUnavailable()
+	}
+	if scope := model.ScopeFromContext(ctx); scope != nil && authority.scopes != nil && req.IncludeEphemeral {
+		req.Project, err = s.ResolveScopeOverlay(ctx, by, content, *scope)
+		if err != nil {
+			return service.CyclesResult{}, err
+		}
+		if req.Project == "" {
+			req.Project = scope.ID
+		}
 	}
 	readable := func(ctx context.Context, ref model.Ref, partition string) (bool, error) {
 		if workflowItemRef(ref) {
