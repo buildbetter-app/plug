@@ -2132,6 +2132,7 @@ type coverageInventoryReads struct {
 	cutover, preCutover     model.Revision
 	changeMeta              func(driver.Meta) driver.Meta
 	removedMarker           bool
+	changeMapping           func(*driver.Record)
 }
 
 func (s *coverageInventoryReads) Meta(ctx context.Context) (driver.Meta, error) {
@@ -2150,7 +2151,30 @@ func (s *coverageInventoryReads) Read(ctx context.Context, view driver.View) (dr
 	if err == nil && s.removedMarker {
 		return removedCoverageMarker{reader}, nil
 	}
+	if err == nil && s.changeMapping != nil {
+		return coverageMappingReader{
+			Reader: reader, EdgePropertyInstallReader: reader.(driver.EdgePropertyInstallReader),
+			EdgePropertyIndexReader: reader.(driver.EdgePropertyIndexReader), change: s.changeMapping,
+		}, nil
+	}
 	return reader, err
+}
+
+type coverageMappingReader struct {
+	driver.Reader
+	driver.EdgePropertyInstallReader
+	driver.EdgePropertyIndexReader
+	change func(*driver.Record)
+}
+
+func (r coverageMappingReader) Get(ctx context.Context, refs []model.Ref) ([]driver.Record, error) {
+	rows, err := r.Reader.Get(ctx, refs)
+	for i := range rows {
+		if rows[i].Ref.ID == scopemigration.MappingID {
+			r.change(&rows[i])
+		}
+	}
+	return rows, err
 }
 
 type removedCoverageMarker struct{ driver.Reader }
@@ -2303,6 +2327,17 @@ func TestMarkedOrdinaryWritesReuseVerifiedCoverageInventory(t *testing.T) {
 			t.Fatalf("endpoint-preserving refresh reread the archive: history=%d full=%d publication=%v err=%v", counted.history, counted.full, pub != nil, err)
 		}
 	}
+	mappingReads := 0
+	counted.changeMapping = func(row *driver.Record) {
+		mappingReads++
+		row.Body = []byte(`{}`)
+	}
+	if pub, err := refresh(records); pub != nil || err == nil || !strings.Contains(err.Error(), "sealed mapping differs") ||
+		mappingReads != 1 || counted.history != coldHistory || counted.full != 2 {
+		t.Fatalf("endpoint-preserving refresh accepted a tampered mapping: history=%d full=%d mapping=%d publication=%v err=%v",
+			counted.history, counted.full, mappingReads, pub != nil, err)
+	}
+	counted.changeMapping = nil
 	counted.changeMeta = func(meta driver.Meta) driver.Meta {
 		meta.HistoryFloor = counted.cutover
 		return meta

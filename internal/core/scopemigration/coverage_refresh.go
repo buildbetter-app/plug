@@ -234,9 +234,12 @@ func (c *CoverageRefreshCache) verifiers(store driver.Store, base driver.CoreSna
 	return c.identity, c.publication, c.epoch
 }
 
-func (c *CoverageRefreshCache) lookup(key coverageRefreshKey, sources driver.CheckpointSources) (workflow.ScopeCheckpointInventory, bool) {
+func (c *CoverageRefreshCache) lookup(epoch uint64, key coverageRefreshKey, sources driver.CheckpointSources) (workflow.ScopeCheckpointInventory, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.epoch != epoch {
+		return workflow.ScopeCheckpointInventory{}, false
+	}
 	for _, entry := range c.entries {
 		// The physical listing is exhaustive. Every metadata key must
 		// have passed its owner's codec at this generation.
@@ -319,7 +322,7 @@ func metadataCheckpointSources(inventory driver.CheckpointInventory, base driver
 }
 
 // cachedCoverageInventory owns the metadata reader only when it returns a hit.
-func cachedCoverageInventory(ctx context.Context, store driver.Store, pinned driver.View, base driver.CoreSnapshotExpectation, bound *workflow.ScopeSourceAdmission, cache *CoverageRefreshCache) (_ driver.CheckpointInventory, _ []string, _ driver.CheckpointSources, _ workflow.ScopeCheckpointInventory, err error) {
+func cachedCoverageInventory(ctx context.Context, store driver.Store, pinned driver.View, base driver.CoreSnapshotExpectation, bound *workflow.ScopeSourceAdmission, cache *CoverageRefreshCache, epoch uint64) (_ driver.CheckpointInventory, _ []string, _ driver.CheckpointSources, _ workflow.ScopeCheckpointInventory, err error) {
 	var sources driver.CheckpointSources
 	var provider workflow.ScopeCheckpointInventory
 	capability, ok := store.(driver.CheckpointInventoryMetadataStore)
@@ -356,7 +359,7 @@ func cachedCoverageInventory(ctx context.Context, store driver.Store, pinned dri
 	if err != nil {
 		return nil, nil, sources, provider, err
 	}
-	provider, keep = cache.lookup(key, sources)
+	provider, keep = cache.lookup(epoch, key, sources)
 	if !keep {
 		return nil, nil, sources, provider, nil
 	}
@@ -408,6 +411,13 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 		return nil, err
 	}
 	if mutation == nil && preservesEndpointAdmission(ctx, r, source, snapshot, changes) {
+		if archive != nil {
+			// This shortcut bypasses PublicationVerifier.Open. Authenticate
+			// the live mapping against the same seal before accepting it.
+			if err := verifySealedMapping(ctx, r, *seal); err != nil {
+				return nil, err
+			}
+		}
 		return nil, nil
 	}
 	var replay *Replay
@@ -443,7 +453,7 @@ func prepareCoverageRefresh(ctx context.Context, store driver.Store, base driver
 				return nil, err
 			}
 		}
-		inventory, physical, sources, provider, err = cachedCoverageInventory(ctx, store, pinned, base, bound, cache)
+		inventory, physical, sources, provider, err = cachedCoverageInventory(ctx, store, pinned, base, bound, cache, cacheEpoch)
 		if err != nil {
 			return nil, err
 		}

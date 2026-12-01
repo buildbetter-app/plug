@@ -53,6 +53,7 @@ func (p *Provider) ReadCycleSnapshot(ctx context.Context, by model.PrincipalRef,
 type pinnedWorkflowImage struct {
 	state     persisted
 	logical   json.RawMessage // set only by a full read
+	strict    bool
 	head      driver.CoreSnapshotExpectation
 	namespace driver.CheckpointExpectation
 	revision  pluginapi.Revision
@@ -92,35 +93,35 @@ func (p *Provider) ReadScopedCycleSnapshot(ctx context.Context, by model.Princip
 func (p *Provider) readCachedPinnedImage(ctx context.Context, expected *driver.CoreSnapshotExpectation) (pinnedWorkflowImage, error) {
 	head, namespace, err := p.closeMetadata(ctx)
 	if err == nil {
-		return p.readPinnedImageAtMetadata(ctx, expected, head, namespace)
+		return p.readPinnedImageAtMetadata(ctx, expected, head, namespace, true)
 	}
 	if !errors.Is(err, driver.ErrUnsupported) {
 		return pinnedWorkflowImage{}, err
 	}
-	return p.readPinnedImageForCache(ctx, expected)
+	return p.readPinnedImageForCache(ctx, expected, true)
 }
 
-func (p *Provider) readPinnedImageAtMetadata(ctx context.Context, expected *driver.CoreSnapshotExpectation, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) (pinnedWorkflowImage, error) {
+func (p *Provider) readPinnedImageAtMetadata(ctx context.Context, expected *driver.CoreSnapshotExpectation, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation, requireStrict bool) (pinnedWorkflowImage, error) {
 	if !p.validPinnedIdentity(head, namespace) || expected != nil && head != *expected {
 		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
 	key := closeCacheKey{storeID: namespace.StoreID, incarnation: namespace.Incarnation, namespace: namespace.Key, generation: namespace.Expected}
-	if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace); ok {
+	if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace, requireStrict); ok {
 		return image, err
 	}
 	p.pinnedReadCache.loadMu.Lock()
 	defer p.pinnedReadCache.loadMu.Unlock()
-	if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace); ok {
+	if image, ok, err := p.cachedPinnedImage(ctx, key, head, namespace, requireStrict); ok {
 		return image, err
 	}
-	return p.readPinnedImageForCache(ctx, expected)
+	return p.readPinnedImageForCache(ctx, expected, requireStrict)
 }
 
-func (p *Provider) readPinnedImageForCache(ctx context.Context, expected *driver.CoreSnapshotExpectation) (pinnedWorkflowImage, error) {
+func (p *Provider) readPinnedImageForCache(ctx context.Context, expected *driver.CoreSnapshotExpectation, requireStrict bool) (pinnedWorkflowImage, error) {
 	if err := ctx.Err(); err != nil {
 		return pinnedWorkflowImage{}, err
 	}
-	image, err := p.readPinnedImage(ctx)
+	image, err := p.readPinnedImage(ctx, requireStrict)
 	if err != nil {
 		return pinnedWorkflowImage{}, err
 	}
@@ -136,27 +137,30 @@ func (p *Provider) readPinnedImageForCache(ctx context.Context, expected *driver
 }
 
 // lockReadImage returns an immutable runtime observation and its lock release.
-// Legacy state adapters keep their existing load path and publish any eligible
-// receipt cleanup only under the exclusive lock. Callers always release the lock.
+// Legacy adapters and reads with expired receipts use the exclusive load
+// path. Callers always release the returned lock.
 func (p *Provider) lockReadImage(ctx context.Context) (pinnedWorkflowImage, func(), error) {
 	p.mu.RLock()
 	head, namespace, err := p.closeMetadata(ctx)
 	if err == nil {
-		image, err := p.readPinnedImageAtMetadata(ctx, nil, head, namespace)
-		return image, p.mu.RUnlock, err
-	}
-	if !errors.Is(err, driver.ErrUnsupported) {
+		image, err := p.readPinnedImageAtMetadata(ctx, nil, head, namespace, false)
+		if err != nil || ctx.Value(deferReceiptCleanupKey{}) == true || !p.hasExpiredReceipts(image.state) {
+			return image, p.mu.RUnlock, err
+		}
+	} else if !errors.Is(err, driver.ErrUnsupported) {
 		return pinnedWorkflowImage{}, p.mu.RUnlock, err
 	}
 	p.mu.RUnlock()
 	p.mu.Lock()
+	// A writer can publish between the locks. Recheck eligibility on the
+	// newly loaded image before attempting the cleanup CAS.
 	value, revision, err := p.load(ctx)
 	return pinnedWorkflowImage{state: value, revision: revision}, p.mu.Unlock, err
 }
 
-func (p *Provider) cachedPinnedImage(ctx context.Context, key closeCacheKey, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) (pinnedWorkflowImage, bool, error) {
+func (p *Provider) cachedPinnedImage(ctx context.Context, key closeCacheKey, head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation, requireStrict bool) (pinnedWorkflowImage, bool, error) {
 	entry, ok := p.pinnedReadCache.lookup(key)
-	if !ok {
+	if !ok || requireStrict && !entry.strict {
 		return pinnedWorkflowImage{}, false, nil
 	}
 	if p.source != nil && (!entry.hasSource || entry.sourceSchema != SourceStateSchema) {
@@ -166,7 +170,11 @@ func (p *Provider) cachedPinnedImage(ctx context.Context, key closeCacheKey, hea
 	if err := validateCheckpointEdges(ctx, entry.state.Items, p.edgeValidator()); err != nil {
 		return pinnedWorkflowImage{}, true, err
 	}
-	return pinnedWorkflowImage{state: entry.state, head: head, namespace: namespace, revision: entry.revision}, true, ctx.Err()
+	value := entry.state
+	if !requireStrict {
+		value.normalizeMaps()
+	}
+	return pinnedWorkflowImage{state: value, strict: entry.strict, head: head, namespace: namespace, revision: entry.revision}, true, ctx.Err()
 }
 
 func (p *Provider) validPinnedIdentity(head driver.CoreSnapshotExpectation, namespace driver.CheckpointExpectation) bool {
@@ -198,7 +206,7 @@ func (p *Provider) readPinnedCheckpoint(ctx context.Context) (json.RawMessage, p
 	return nil, "", driver.CoreSnapshotExpectation{}, driver.CheckpointExpectation{}, driver.ErrUnsupported
 }
 
-func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, error) {
+func (p *Provider) readPinnedImage(ctx context.Context, requireStrict bool) (pinnedWorkflowImage, error) {
 	logical, revision, head, namespace, err := p.readPinnedCheckpoint(ctx)
 	if err != nil {
 		return pinnedWorkflowImage{}, err
@@ -206,9 +214,12 @@ func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, er
 	if !p.validPinnedIdentity(head, namespace) {
 		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
 	}
-	value, err := decodePinnedWorkflowState(logical)
+	value, strict, err := decodeWorkflowImage(logical, requireStrict)
 	if err != nil {
 		return pinnedWorkflowImage{}, err
+	}
+	if !requireStrict {
+		value.normalizeMaps()
 	}
 	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema) {
 		return pinnedWorkflowImage{}, driver.ErrCheckpointConflict
@@ -216,28 +227,45 @@ func (p *Provider) readPinnedImage(ctx context.Context) (pinnedWorkflowImage, er
 	if err := validateCheckpointEdges(ctx, value.Items, p.edgeValidator()); err != nil {
 		return pinnedWorkflowImage{}, err
 	}
-	return pinnedWorkflowImage{state: value, logical: logical, head: head, namespace: namespace, revision: revision}, nil
+	return pinnedWorkflowImage{state: value, logical: logical, strict: strict, head: head, namespace: namespace, revision: revision}, nil
 }
 
-// decodePinnedWorkflowState admits the provider image used by pinned runtime
-// reads and by native restore before publishing an ordinary checkpoint.
+// decodePinnedWorkflowState is the strict decoder for pinned scope reads and
+// native restore. Older ordinary runtime reads also accept incomplete maps.
 func decodePinnedWorkflowState(logical json.RawMessage) (persisted, error) {
-	var value persisted
-	if len(logical) != 0 {
-		decoder := json.NewDecoder(bytes.NewReader(logical))
-		decoder.UseNumber()
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(value.decodeTarget()); err != nil {
-			return persisted{}, err
-		}
-		if err := decoder.Decode(new(any)); err != io.EOF {
-			return persisted{}, fail("internal_error", "workflow image has trailing data")
-		}
-		if value.Items == nil || value.Runs == nil || value.Receipts == nil {
-			return persisted{}, fail("internal_error", "workflow image is incomplete")
-		}
+	value, _, err := decodeWorkflowImage(logical, true)
+	return value, err
+}
+
+func decodeWorkflowImage(logical json.RawMessage, requireStrict bool) (persisted, bool, error) {
+	if len(logical) == 0 {
+		return persisted{}, true, nil
 	}
-	return value, nil
+	var value persisted
+	decoder := json.NewDecoder(bytes.NewReader(logical))
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(value.decodeTarget())
+	if err == nil {
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			return persisted{}, false, fail("internal_error", "workflow image has trailing data")
+		}
+		strict := value.Items != nil && value.Runs != nil && value.Receipts != nil
+		if requireStrict && !strict {
+			return persisted{}, false, fail("internal_error", "workflow image is incomplete")
+		}
+		return value, strict, nil
+	}
+	if requireStrict {
+		return persisted{}, false, err
+	}
+	// Legacy durable reads ignore unknown fields. Only the strict decoder
+	// can admit a projection for a caller that needs a pinned scope image.
+	value = persisted{}
+	if err := json.Unmarshal(logical, value.decodeTarget()); err != nil {
+		return persisted{}, false, err
+	}
+	return value, false, nil
 }
 
 // ActiveItemLookup performs read-only membership and owner checks on the same

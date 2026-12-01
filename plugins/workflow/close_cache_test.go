@@ -288,7 +288,7 @@ func sourceCacheFixture(t *testing.T) (*Provider, *pinnedSourceCacheState, model
 		value: persisted{
 			Items:    map[string]itemState{ref.ID: {ID: ref.ID, RunID: run, Owner: owner, Project: owner.Project, Status: "open"}},
 			Runs:     map[string]runState{run: {ID: run, Owner: owner, Project: owner.Project, State: "active", ItemIDs: []string{ref.ID}}},
-			Receipts: map[string]receiptState{"fixture": {ItemID: ref.ID}},
+			Receipts: map[string]receiptState{"fixture": {RunID: run, ItemID: ref.ID}},
 			Source: &sourceState{Schema: SourceStateSchema, Entities: []driver.SourcePlaneEntityV1{{
 				Source: driver.SourceEntityKey{Project: owner.Project, ID: "legacy"},
 				Route:  driver.SourcePlaneRouteV1{DurableTargetID: "ordinary-target"},
@@ -593,5 +593,137 @@ func TestProviderReadMethodsReusePinnedImage(t *testing.T) {
 	provider.Shutdown()
 	if active, err := provider.ActiveIDs(ctx); err != nil || len(active) != 0 || host.reads != 3 {
 		t.Fatalf("shutdown did not force refill: active=%v reads=%d err=%v", active, host.reads, err)
+	}
+}
+
+type receiptCleanupState struct {
+	*pinnedSourceCacheState
+	writes int
+}
+
+func (s *receiptCleanupState) Read(ctx context.Context, _ string, dst any) (bool, pluginapi.Revision, error) {
+	raw, rev, _, _, err := s.ReadSourceRuntimeCheckpoint(ctx)
+	if err != nil {
+		return false, "", err
+	}
+	err = json.Unmarshal(raw, dst)
+	return err == nil, rev, err
+}
+
+func (s *receiptCleanupState) Put(ctx context.Context, key string, value any, expect pluginapi.Revision) (pluginapi.Revision, error) {
+	if key != stateKey || expect != pluginapi.Natural64(s.generation) {
+		return "", driver.ErrCheckpointConflict
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	if err := s.StageCheckpoint(ctx, s.physicalExpectation().Key, s.generation, raw); err != nil {
+		return "", err
+	}
+	s.writes++
+	return pluginapi.Natural64(s.generation), nil
+}
+
+func TestMetadataBackedReadyCollectsExpiredReceipts(t *testing.T) {
+	ctx := t.Context()
+	provider, host, by, ref := sourceCacheFixture(t)
+	host.value.Receipts["terminal"] = receiptState{Terminal: true, RunID: "workflow:run/retired", ExpiresAt: time.Unix(1, 0)}
+	state := &receiptCleanupState{pinnedSourceCacheState: host}
+	provider.state = state
+	provider.WithClock(func() time.Time { return time.Unix(1, 0) })
+
+	if _, err := provider.PinScopeReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	meta := model.WriteMeta{Project: "test"}
+	if _, _, err := provider.OrdinaryParentSnapshot(ctx, by, nil, meta, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := provider.ReadySnapshot(WithoutReceiptCleanup(ctx), by, meta.Project, nil, meta); err != nil || ready.Revision != "1" {
+		t.Fatalf("read without receipt maintenance: revision=%s err=%v", ready.Revision, err)
+	}
+	if state.writes != 0 || host.reads != 1 || len(host.value.Receipts) != 2 {
+		t.Fatalf("read-only probes collected receipts: writes=%d reads=%d receipts=%d", state.writes, host.reads, len(host.value.Receipts))
+	}
+
+	ready, err := provider.ReadySnapshot(ctx, by, meta.Project, nil, meta)
+	if err != nil || ready.Revision != "2" || len(ready.Items) != 1 || ready.Items[0].ID != ref.ID || state.writes != 1 || host.reads != 2 {
+		t.Fatalf("ready did not publish cleanup: revision=%s items=%v writes=%d reads=%d err=%v", ready.Revision, ready.Items, state.writes, host.reads, err)
+	}
+	if _, retained := host.value.Receipts["fixture"]; !retained || len(host.value.Receipts) != 1 ||
+		len(host.value.Audit) != 1 || host.value.Audit[0].Event != "workflow.receipt.gc" {
+		t.Fatalf("cleanup did not preserve the unfinished receipt: receipts=%v audit=%v", host.value.Receipts, host.value.Audit)
+	}
+	for range 2 {
+		if _, err := provider.ReadySnapshot(ctx, by, meta.Project, nil, meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if state.writes != 1 || host.reads != 3 {
+		t.Fatalf("reads after cleanup did not reuse the new generation: writes=%d reads=%d", state.writes, host.reads)
+	}
+}
+
+func TestMetadataBackedRuntimeReadsAcceptNullMapsWithoutRelaxingScopeReads(t *testing.T) {
+	ctx := t.Context()
+	state := &closeCacheState{
+		raw:        []byte(`{"runs":null,"items":{},"receipts":{}}`),
+		generation: 1,
+		head:       driver.CoreSnapshotExpectation{StoreID: "store", Incarnation: "inc", Head: model.Natural64(4)},
+	}
+	provider, err := New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := model.PrincipalRef{Kind: "user", ID: "actor"}
+	meta := model.WriteMeta{Project: "test"}
+	item := model.RefByID("workflow:item/legacy", model.Natural64(0))
+	ordinary := model.RefByID("ordinary-legacy", model.Natural64(0))
+	var notFound *model.Error
+	if _, err := provider.Get(ctx, by, item, meta); !errors.As(err, &notFound) || notFound.Data.Code != "not_found" {
+		t.Fatalf("Get must treat the legacy empty image as empty: %v", err)
+	}
+	if ids, err := provider.ActiveIDs(ctx); err != nil || len(ids) != 0 {
+		t.Fatalf("ActiveIDs: %v %v", ids, err)
+	}
+	if ready, err := provider.ReadySnapshot(ctx, by, meta.Project, nil, meta); err != nil || len(ready.Items) != 0 || ready.Revision != "1" {
+		t.Fatalf("ReadySnapshot: %+v %v", ready, err)
+	}
+	if relations, err := provider.Relations(ctx, by, ordinary, meta); err != nil || len(relations) != 0 {
+		t.Fatalf("Relations: %v %v", relations, err)
+	}
+	if blocked, err := provider.OrdinaryBlocked(ctx, by, []string{ordinary.ID}, meta); err != nil || len(blocked) != 0 {
+		t.Fatalf("OrdinaryBlocked: %v %v", blocked, err)
+	}
+	if state.reads != 1 {
+		t.Fatalf("compatible runtime reads loaded %d payloads, want 1", state.reads)
+	}
+	var strictError *model.Error
+	if _, err := provider.PinScopeReady(ctx); !errors.As(err, &strictError) || strictError.Data.Hint != "workflow image is incomplete" {
+		t.Fatalf("strict scope read did not reject the incomplete image: %v", err)
+	}
+	if ids, err := provider.ActiveIDs(ctx); err != nil || len(ids) != 0 || state.reads != 2 {
+		t.Fatalf("strict refusal evicted the compatible projection: ids=%v reads=%d err=%v", ids, state.reads, err)
+	}
+	principal, err := driver.PrincipalKey(by)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := map[string]itemState{
+		item.ID: {ID: item.ID, Project: meta.Project, Owner: ownerState{Principal: principal, Project: meta.Project}},
+	}
+	state.raw, err = json.Marshal(map[string]any{"runs": nil, "items": items, "receipts": map[string]receiptState{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.generation++
+	for range 2 {
+		if view, err := provider.Get(ctx, by, item, meta); err != nil || view.ID != item.ID {
+			t.Fatalf("Get could not read an item with null runs: %+v %v", view, err)
+		}
+	}
+	if state.reads != 3 {
+		t.Fatalf("Get did not reuse its compatible projection: reads=%d", state.reads)
 	}
 }

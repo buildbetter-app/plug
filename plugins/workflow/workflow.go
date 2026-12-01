@@ -988,8 +988,19 @@ func (p *Provider) readCheckedState(ctx context.Context, validate EdgeValidator)
 		return persisted{}, "", err
 	}
 	if !found {
-		value = persisted{Runs: map[string]runState{}, Items: map[string]itemState{}, Receipts: map[string]receiptState{}}
+		value = persisted{}
 	}
+	value.normalizeMaps()
+	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema) {
+		return persisted{}, "", sourceRefusal("missing source-restored image")
+	}
+	if err := validateCheckpointEdges(ctx, value.Items, validate); err != nil {
+		return persisted{}, "", err
+	}
+	return value, revision, nil
+}
+
+func (value *persisted) normalizeMaps() {
 	if value.Runs == nil {
 		value.Runs = map[string]runState{}
 	}
@@ -999,13 +1010,6 @@ func (p *Provider) readCheckedState(ctx context.Context, validate EdgeValidator)
 	if value.Receipts == nil {
 		value.Receipts = map[string]receiptState{}
 	}
-	if p.source != nil && (value.Source == nil || value.Source.Schema != SourceStateSchema) {
-		return persisted{}, "", sourceRefusal("missing source-restored image")
-	}
-	if err := validateCheckpointEdges(ctx, value.Items, validate); err != nil {
-		return persisted{}, "", err
-	}
-	return value, revision, nil
 }
 
 // The state decoder has already materialized active items. Walk only their
@@ -3573,10 +3577,19 @@ func workflowCommit(id string, generation uint64) model.Commit {
 	return model.Commit{Revision: model.Natural64(0), Results: []model.OpResult{{Ref: model.RefByID(id, model.Natural64(0)), Revision: model.Natural64(generation)}}, Warnings: []model.Warning{}}
 }
 
+func (p *Provider) hasExpiredReceipts(value persisted) bool {
+	for _, receipt := range value.Receipts {
+		if !p.receiptRetained(value, receipt) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Provider) collectExpiredReceipts(value *persisted) bool {
 	changed := false
 	for key, receipt := range value.Receipts {
-		if !p.now().Before(receipt.ExpiresAt) && (receipt.RunID == "" || value.Runs[receipt.RunID].ID == "") {
+		if !p.receiptRetained(*value, receipt) {
 			p.appendAudit(value, "workflow.receipt.gc", receipt)
 			delete(value.Receipts, key)
 			changed = true

@@ -505,12 +505,8 @@ func (v *PublicationVerifier) Open(ctx context.Context, reader driver.Reader) (*
 	key := publicationKey{meta.StoreID, view.Incarnation, marker.Revision.String(), bytesHash(marker.Body)}
 	if known := v.proof.Load(); known != nil && known.key == key {
 		// Preserve the cold path's mapping check in the current view.
-		mapping, err := getRecord(ctx, reader, MappingID, "migration")
-		if err != nil {
+		if err := verifySealedMapping(ctx, reader, known.replay.seal); err != nil {
 			return nil, err
-		}
-		if mapping.Revision != marker.Revision || bytesHash(mapping.Body) != known.replay.seal.MappingDigest {
-			return nil, fmt.Errorf("sealed mapping differs from the archived revision")
 		}
 		return known.replay, nil
 	}
@@ -523,6 +519,17 @@ func (v *PublicationVerifier) Open(ctx context.Context, reader driver.Reader) (*
 	}
 	v.proof.Store(&publicationProof{key: key, replay: replay})
 	return replay, nil
+}
+
+func verifySealedMapping(ctx context.Context, reader pointReader, seal Commitment) error {
+	mapping, err := getRecord(ctx, reader, MappingID, "migration")
+	if err != nil {
+		return err
+	}
+	if mapping.Revision != model.Natural64(seal.Revision) || bytesHash(mapping.Body) != seal.MappingDigest {
+		return fmt.Errorf("sealed mapping differs from the archived revision")
+	}
+	return nil
 }
 
 // OpenPublication authenticates the retained publication from a pinned head,

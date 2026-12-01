@@ -1024,3 +1024,56 @@ func TestSupportsReadyRefs(t *testing.T) {
 		})
 	}
 }
+
+func TestCoverageRefreshLookupRejectsStaleEpoch(t *testing.T) {
+	ctx := t.Context()
+	store := memory.New()
+	defer store.Close()
+	other := memory.New()
+	defer other.Close()
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := driver.CoreSnapshotExpectation{StoreID: meta.StoreID, Incarnation: meta.Incarnation, Head: meta.Head}
+	view := driver.View{Incarnation: base.Incarnation, At: &base.Head}
+	inventory, err := store.ReadCheckpointInventoryMetadata(ctx, view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inventory.Close()
+	sources, ok, err := metadataCheckpointSources(inventory, base, nil)
+	if err != nil || !ok {
+		t.Fatalf("checkpoint metadata: ok=%v err=%v", ok, err)
+	}
+	key := coverageRefreshKey{namespace: driver.CheckpointExpectation{
+		StoreID: base.StoreID, Incarnation: base.Incarnation, Key: driver.SourcePlaneWorkflowNamespaceV1,
+	}}
+	cache := NewCoverageRefreshCache()
+	_, _, previous := cache.verifiers(store, base)
+	for _, reset := range []struct {
+		name  string
+		store driver.Store
+		clear bool
+	}{
+		{name: "rebind", store: other},
+		{name: "clear", store: other, clear: true},
+	} {
+		t.Run(reset.name, func(t *testing.T) {
+			if reset.clear {
+				cache.Clear()
+			}
+			_, _, current := cache.verifiers(reset.store, base)
+			// Keep the exact same key and observations so only the epoch
+			// distinguishes this entry from the in-flight refresh.
+			cache.entries = []coverageRefreshEntry{{key: key, metadata: sources.Metadata.Observed}}
+			if _, hit := cache.lookup(previous, key, sources); hit {
+				t.Fatal("a stale refresh reused an entry from a newer epoch")
+			}
+			if _, hit := cache.lookup(current, key, sources); !hit {
+				t.Fatal("a current refresh missed the matching entry")
+			}
+			previous = current
+		})
+	}
+}

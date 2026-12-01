@@ -42,6 +42,7 @@ type closeCache struct {
 type pinnedReadProjection struct {
 	state        persisted
 	revision     pluginapi.Revision
+	strict       bool
 	hasSource    bool
 	sourceSchema string
 }
@@ -65,7 +66,7 @@ func (c *pinnedReadCache) remember(key closeCacheKey, image pinnedWorkflowImage)
 	if len(value.Items)+len(value.Runs)+len(value.Receipts)+len(value.Audit) > closeCacheItems {
 		return
 	}
-	entry := pinnedReadProjection{revision: image.revision, hasSource: value.Source != nil}
+	entry := pinnedReadProjection{revision: image.revision, strict: image.strict, hasSource: value.Source != nil}
 	if entry.hasSource {
 		entry.sourceSchema = value.Source.Schema
 	}
