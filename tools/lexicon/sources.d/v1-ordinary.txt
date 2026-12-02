@@ -33,6 +33,7 @@ internal/core/pipeline/generated_gate_test.go
 internal/core/pipeline/typed_layer.go
 internal/core/pipeline/typed_locks_test.go
 internal/core/pipeline/typed_obligation.go
+internal/core/pipeline/typed_sealing_test.go
 internal/core/pipeline/typed_seam.go
 internal/core/service/edition2_ontology.go
 internal/core/service/edition2_ontology_test.go

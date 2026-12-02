@@ -206,9 +206,13 @@ func DecodeSubjectIndex(payload []byte) (SubjectIndex, error) {
 	return value.Index, nil
 }
 
+// strictJSON decodes one closed payload. Numbers in open members (the sealed
+// WorkloadInputs) stay json.Number, so a decoded instance re-encodes the exact
+// sealed text and its workload commitment can be recomputed.
 func strictJSON(payload []byte, out any) error {
 	dec := json.NewDecoder(bytes.NewReader(payload))
 	dec.DisallowUnknownFields()
+	dec.UseNumber()
 	if err := dec.Decode(out); err != nil {
 		return err
 	}

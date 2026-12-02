@@ -126,11 +126,13 @@ func CanonicalBytes(i Instance) ([]byte, error) {
 	return json.Marshal(i)
 }
 
-// Decode strictly decodes one canonical instance.
+// Decode strictly decodes one canonical instance. Workload numbers stay
+// json.Number, so the decoded instance keeps the exact sealed text.
 func Decode(data []byte) (Instance, error) {
 	var i Instance
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
+	dec.UseNumber()
 	if err := dec.Decode(&i); err != nil {
 		return Instance{}, err
 	}
