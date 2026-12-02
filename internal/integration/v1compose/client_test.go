@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/presence"
+	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/integration/v1presence/virtualauthn"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
@@ -270,4 +271,60 @@ func (h *host) stopToken(step, who, token string) (owner.StopStatus, reply) {
 		}
 	}
 	return status, r
+}
+
+// rawCall sends one JSON-RPC request with an explicit bearer and returns the
+// HTTP status and body. It never calls t.Fatal, so an admission hook running
+// on a server goroutine can use it; the exchange is still recorded (without
+// digests, which need the test goroutine).
+func (h *host) rawCall(step, who, token, method string, params map[string]any) (int, []byte, error) {
+	if params == nil {
+		params = map[string]any{}
+	}
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": step, "method": method, "params": params})
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.api.URL+httpjson.Path, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Plug-RPC", "1")
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := h.api.Client().Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	raw, err := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	var envelope struct {
+		Result json.RawMessage `json:"result"`
+		Error  *rpcError       `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &envelope)
+	h.ev.wire(step, who, method, reply{Status: res.StatusCode, Request: body, Response: raw, Result: envelope.Result, Error: envelope.Error}, digest{}, digest{})
+	return res.StatusCode, raw, nil
+}
+
+// rawStop sends identity.stop with token from any goroutine (see rawCall).
+func (h *host) rawStop(step, who, token string) (int, []byte, error) {
+	return h.rawCall(step, who, token, owner.StopMethod, map[string]any{
+		"statusSecret": statusSecret(step), "_meta": map[string]any{"idempotencyKey": idemKey("stop-" + step)},
+	})
+}
+
+// keyOf is the stop key of the named identity's current bearer.
+func (h *host) keyOf(who string) publication.Key {
+	h.t.Helper()
+	id, ok := h.ids[who]
+	if !ok {
+		h.t.Fatalf("unknown identity %q", who)
+	}
+	return publication.CredentialKey(id.token)
 }
