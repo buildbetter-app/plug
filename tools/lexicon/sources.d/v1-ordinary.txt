@@ -1,1 +1,4 @@
-internal/integration/v1ordinary/README.md
+internal/core/gatestate/BUILD.bazel
+internal/core/gatestate/CONTRACT.md
+internal/core/gatestate/contract.go
+internal/core/gatestate/contract_test.go

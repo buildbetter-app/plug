@@ -1,0 +1,15 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "gatestate",
+    srcs = ["contract.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/gatestate",
+    visibility = ["//visibility:public"],
+    deps = ["//internal/core/model"],
+)
+
+go_test(
+    name = "gatestate_test",
+    srcs = ["contract_test.go"],
+    embed = [":gatestate"],
+)
