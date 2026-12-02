@@ -2,15 +2,15 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "rpc",
-    srcs = ["blocked.go", "admin.go", "comments.go", "commit_readback.go", "compact.go", "cursor.go", "cycles.go", "gate_listing.go", "label_rename.go", "node_references.go", "registry.go", "server.go", "service.go", "workflow_readback.go"],
+    srcs = ["blocked.go", "admin.go", "comments.go", "commit_readback.go", "compact.go", "cursor.go", "cycles.go", "gate_listing.go", "label_rename.go", "node_references.go", "node_transition.go", "registry.go", "server.go", "service.go", "workflow_readback.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/server/rpc",
     visibility = ["//:__subpackages__"],
-    deps = ["//internal/api/wire", "//internal/core/model", "//internal/core/port", "//internal/core/restore", "//internal/core/service", "//internal/server/authn", "//internal/storage/driver", "//plugins/workflow"],
+    deps = ["//internal/api/wire", "//internal/core/gatestate", "//internal/core/model", "//internal/core/port", "//internal/core/restore", "//internal/core/service", "//internal/server/authn", "//internal/storage/driver", "//plugins/workflow"],
 )
 
 go_test(
     name = "rpc_test",
-    srcs = ["commit_readback_test.go", "cursor_test.go", "gate_integration_test.go", "integration_test.go", "node_references_test.go", "openrpc_test.go", "restore_logging_test.go", "rpc_test.go", "workflow_integration_test.go"],
+    srcs = ["commit_readback_test.go", "cursor_test.go", "gate_integration_test.go", "integration_test.go", "node_references_test.go", "node_transition_test.go", "openrpc_test.go", "restore_logging_test.go", "rpc_test.go", "workflow_integration_test.go"],
     embedsrcs = ["openrpc.json"],
     deps = [
         ":rpc",
@@ -20,6 +20,7 @@ go_test(
         "//internal/plugins/authzfixed",
         "//internal/server/authzrpc",
         "//internal/server/pluginhost",
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/pipeline",

@@ -80,6 +80,9 @@ func (w *Writer) ApplyProtected(ctx context.Context, by model.PrincipalRef, req 
 	if meta.Method != "ontology.apply" {
 		return port.WriteOutcome{}, failure("invalid_params", "protected apply requires ontology.apply")
 	}
+	if err := admitTypedAction(meta); err != nil {
+		return port.WriteOutcome{}, err
+	}
 	if meta.Return == "" {
 		meta.Return = "full"
 	}

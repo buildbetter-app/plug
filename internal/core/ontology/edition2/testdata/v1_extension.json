@@ -1,0 +1,68 @@
+{
+  "format": "plug.ontology/2",
+  "statuses": {
+    "draft": {"name": "Draft"},
+    "published": {"name": "Published"},
+    "staged": {"name": "Staged"},
+    "shipped": {"name": "Shipped"},
+    "pending": {"name": "Pending"},
+    "accepted": {"name": "Accepted"},
+    "declined": {"name": "Declined"}
+  },
+  "workflows": {
+    "editorial": {
+      "statuses": ["draft", "published"],
+      "initial": "draft",
+      "actions": {
+        "publish": {"from": ["draft"], "targets": ["published"], "default": "published", "guards": ["brief_text_approved"]}
+      }
+    },
+    "shipment": {
+      "statuses": ["staged", "shipped"],
+      "initial": "staged",
+      "actions": {
+        "deploy": {"from": ["staged"], "targets": ["shipped"], "default": "shipped", "obligation": {"policy": "deploy_review", "gate": {"relation": "review_gate"}, "workload_fields": ["artifact_digest"]}}
+      }
+    },
+    "assessment": {
+      "statuses": ["pending", "accepted", "declined"],
+      "initial": "pending",
+      "actions": {
+        "authorize_release": {"from": ["pending"], "targets": ["accepted"], "default": "accepted"},
+        "reject_release": {"from": ["pending"], "targets": ["declined"], "default": "declined"}
+      }
+    }
+  },
+  "types": {
+    "brief": {"name": "Brief", "workflow": "editorial", "fields": {
+      "approved_text": {"type": "boolean"}
+    }},
+    "release": {"name": "Release", "workflow": "shipment", "fields": {
+      "artifact_digest": {"type": "string", "required": true, "write": "create_only"}
+    }},
+    "review": {"name": "Review", "workflow": "assessment", "attestation_policy": "deploy_review"}
+  },
+  "guards": {
+    "brief_text_approved": {"op": "field_equals", "path": "fields.approved_text", "value": true}
+  },
+  "edge_kinds": {
+    "review_gate": {"name": "Review gate", "source_types": ["release"], "target_types": ["review"], "target_arms": ["local"], "on_delete": "restrict"}
+  },
+  "attestation_policies": {
+    "deploy_review": {
+      "statements": {
+        "approve": {"issuers": ["people_idp"], "installations": ["production"], "evidence_kinds": [], "visibility": "private_audit"},
+        "ci_pass": {"issuers": ["build_issuer"], "installations": ["production"], "evidence_kinds": [], "visibility": "private_audit", "exclusive_group": "ci_result"},
+        "ci_fail": {"issuers": ["build_issuer"], "installations": ["production"], "evidence_kinds": [], "visibility": "private_audit", "exclusive_group": "ci_result"}
+      },
+      "success": {"all_of": [
+        {"id": "human_approval", "min": 1, "statement": "approve", "eligible": {"principal_types": ["human"]}, "collapse_via": "self", "exclude": [{"duty": "guarded_subject_author", "key": "person_or_issuing_user_sponsor"}], "require_presence": true},
+        {"id": "verification", "min": 1, "statement": "ci_pass", "eligible": {"principal_types": ["ci_verifier"]}, "collapse_via": "self", "require_presence": false}
+      ]},
+      "failure": {"id": "veto", "min": 1, "statement": "ci_fail", "eligible": {"principal_types": ["ci_verifier"]}, "collapse_via": "self", "require_presence": false},
+      "on_success": "authorize_release",
+      "on_failure": "reject_release",
+      "disclosure": "visible_summary"
+    }
+  }
+}

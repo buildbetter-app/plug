@@ -154,14 +154,22 @@ func Defaults(e Effective, state BeadState) (BeadState, []Violation) {
 	if copy.Fields == nil {
 		copy.Fields = map[string]any{}
 	}
-	if e.LegacyContract() && copy.Template {
-		if _, exists := copy.Fields[legacyFlagField]; !exists {
-			copy.Fields[legacyFlagField] = true
+	if layered, owned := e.edition2.Type(copy.Type); owned {
+		// An owned type's field table is the extension layer's: its typed
+		// defaults only, never the legacy rank and flag fields.
+		if violations := edition2Defaults(layered, copy.Fields); len(violations) != 0 {
+			return BeadState{}, violations
 		}
-	}
-	for name, field := range t.Fields {
-		if _, exists := copy.Fields[name]; !exists && field.Default != nil && field.Owner == "" {
-			copy.Fields[name] = field.Default
+	} else {
+		if e.LegacyContract() && copy.Template {
+			if _, exists := copy.Fields[legacyFlagField]; !exists {
+				copy.Fields[legacyFlagField] = true
+			}
+		}
+		for name, field := range t.Fields {
+			if _, exists := copy.Fields[name]; !exists && field.Default != nil && field.Owner == "" {
+				copy.Fields[name] = field.Default
+			}
 		}
 	}
 	// Defaults from the compiled snapshot must not escape as mutable aliases.
@@ -201,6 +209,11 @@ func Validate(e Effective, before, after *BeadState, method string, facts GuardF
 	} // deletion cannot introduce ontology drift
 	if before != nil && before.ID != after.ID {
 		return invalid("id", "bead identity is immutable")
+	}
+	// Owned types of an attached edition-2 layer, node.transition and typed
+	// action context follow the layer; every other change keeps edition 1.
+	if routed, violations := validateEdition2(e, before, after, method, facts); routed {
+		return violations
 	}
 	gateMethod := isGateMethod(method)
 	if gateMethod {
@@ -345,6 +358,10 @@ func Validate(e Effective, before, after *BeadState, method string, facts GuardF
 func ValidateCloseSettlement(e Effective, before, after *BeadState, facts GuardFacts) []Violation {
 	if before == nil || after == nil {
 		return invalid("status", "close settlement requires an existing bead")
+	}
+	if e.Edition2Owns(before.Type) || e.Edition2Owns(after.Type) {
+		// A repeated close is still a slot verb; owned types have none.
+		return typedActionRequired()
 	}
 	target, ok := e.LifecycleStatus(before.Type, Close, facts.TargetStatus)
 	if !ok || before.Status != target || after.Status != target || before.Type != after.Type || before.Project != after.Project {
