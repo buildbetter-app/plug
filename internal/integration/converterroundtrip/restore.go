@@ -862,7 +862,7 @@ func recoverImportReader(ctx context.Context, r driver.Reader, meta driver.Meta,
 		var raw []byte
 		var readErr error
 		if bound.SourcePlanes != nil && evidence.NativeCaptureFiles != nil {
-			raw, readErr = readReverseMetadataBlob(ctx, r, driver.Hash(evidence.ArchiveSHA256), dumpformat.NativeDeltaRootBytes)
+			raw, readErr = readRetainedMetadataBlob(ctx, r, driver.Hash(evidence.ArchiveSHA256), dumpformat.NativeDeltaRootBytes)
 		} else {
 			raw, readErr = r.Blob(ctx, driver.Hash(evidence.ArchiveSHA256))
 		}
@@ -951,7 +951,7 @@ func compareImportBinding(ctx context.Context, r driver.Reader, evidence archive
 	if !ok {
 		return driver.ErrRestoreBindingMismatch{Field: "receipt.manifest"}
 	}
-	manifestRaw, err := readReverseMetadataBlob(ctx, r, driver.Hash(manifestFile.SHA256), dumpformat.MaxNativeHeadManifestBytes)
+	manifestRaw, err := readRetainedMetadataBlob(ctx, r, driver.Hash(manifestFile.SHA256), dumpformat.MaxNativeHeadManifestBytes)
 	if err != nil {
 		return err
 	}

@@ -7,16 +7,6 @@ var undoLiteralBindings = map[string][]undoLiteralBinding{
 			279: "34fb37d65837c429ad6815e11cb7b8c0272f2dbd76416f2cee235d9f0f27df4c",
 		}},
 	},
-	// Native metadata fields and source types used in the reverse-fidelity fixtures.
-	"internal/integration/converterroundtrip/source_planes_reverse_test.go": {
-		{name: "TestB11AdmittedNativeReverseMetadataPreservationAndConflicts", kind: "func", contextSHA256: "23e20f2ccd4590634fbd3062d1a9c1ab19d38f611de91cf09f01b1daba5fd59e", literals: map[int]string{
-			3302: "d970864cb90f9999b51854fc17275db9ccf9f49ac8b2ef429dd265c005c410b3",
-		}},
-		{name: "TestP35CustomTypesAndOpaqueMetadataAllDrivers", kind: "func", contextSHA256: "3de830d39898f36e572338439c67bc6ee43b2c785c6b156fa32b0e3c930892ca", literals: map[int]string{
-			104: "c00ae0a63348054ecc8343f23278fe13bfa5c44255e208ff6102ffc2d7910a53",
-			128: "cd282cd375dcc40a9fa0f06a7b72f24b7cacb587af40aea3f53227cbd6cb1124",
-		}},
-	},
 	"spec/cardb11/native_test.go": {
 		{name: "metadataAPI", kind: "func", contextSHA256: "604a8eea0e4600f8adcdccff73589e3678a3070c7c607b7b9cb76dff04ab43d0", literals: map[int]string{
 			2377: "32d6f0a5c7dd84ad27ec70dc3497538db281818520ce79b73eebf16c7672ee47",
@@ -125,13 +115,6 @@ var undoLiteralBindings = map[string][]undoLiteralBinding{
 		}},
 		{name: "TestPhysicalRestorePublicLossShapes", kind: "func", contextSHA256: "e614b89d92a7cb47cadefe78d9377fcddbb9e3273fc086bbffda24f8f89e2941", literals: map[int]string{
 			782: "35e2cc148f8d7bc2938e258d933308b15676af045a0543142dbdad2e60bceec0",
-		}},
-	},
-	"internal/storage/physicalrestore/undo_test.go": {
-		{name: "TestPhysicalUndoActualNativeSchemaWorkingFamilies", kind: "func", contextSHA256: "658c7207b35ae444c29ba91711b4e32982e98037af8602ac4a9069ac11cc83d3", literals: map[int]string{
-			476:  "c8831c77027a50042634a662a3f6b88f6ef3993367cdfc2615b1625867fe9b71",
-			2439: "b296d4880d41fe371d25c0d9f87373b4719f19a485b83bc4d7062d10f535dd65",
-			2765: "362f8a82838430db338b93b87be4275c044937fac24ae52a9e3086e02f430e8c",
 		}},
 	},
 	"internal/testutil/nativeoracle/oracle.go": {

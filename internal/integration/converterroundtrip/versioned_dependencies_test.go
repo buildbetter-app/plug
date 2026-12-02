@@ -149,7 +149,7 @@ func requireVersionedDependencyState(t *testing.T, store driver.Store, archive *
 			t.Fatalf("source edge missing: %v", err)
 		}
 		var body map[string]any
-		if decodeReverseJSON(rows[0].Body, &body) != nil {
+		if decodeImportJSON(rows[0].Body, &body) != nil {
 			t.Fatal("invalid source mirror")
 		}
 		for key, value := range edge.Body {
@@ -220,7 +220,7 @@ func TestVersionedDependencyImportReadinessSourceAndReopen(t *testing.T) {
 	}
 }
 
-func TestEmptyWaitsGateReadRestoreReverseAndReopenPreserveRawValue(t *testing.T) {
+func TestEmptyWaitsGateReadRestoreAndReopenPreserveRawValue(t *testing.T) {
 	for _, version := range []int{dumpformat.EdgeVersionTypedDependencies, dumpformat.EdgeVersionLocalOpaque} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			for _, test := range []struct {
@@ -246,10 +246,8 @@ func TestEmptyWaitsGateReadRestoreReverseAndReopenPreserveRawValue(t *testing.T)
 							// One child is still open, so an explicit empty gate is
 							// all-children even when its spawner is terminal.
 							requireVersionedDependencyState(t, store, archive, false)
-							requireDependencyReverse(t, store, archive, profile)
 							store, _ = reopen()
 							requireVersionedDependencyState(t, store, archive, false)
-							requireDependencyReverse(t, store, archive, profile)
 						})
 					}
 				})
@@ -288,7 +286,7 @@ func requireLocalOpaqueDependencyState(t *testing.T, store driver.Store, archive
 		t.Fatalf("source edge missing: %v", err)
 	}
 	var body map[string]any
-	if decodeReverseJSON(sourceRows[0].Body, &body) != nil {
+	if decodeImportJSON(sourceRows[0].Body, &body) != nil {
 		t.Fatal("invalid local opaque source mirror")
 	}
 	for key, value := range edge.Body {
@@ -336,10 +334,8 @@ func TestLocalOpaqueDependencyImportIsInertAndReopenSafe(t *testing.T) {
 						t.Fatal(err)
 					}
 					requireLocalOpaqueDependencyState(t, store, archive)
-					requireDependencyReverse(t, store, archive, profile)
 					store, _ = reopen()
 					requireLocalOpaqueDependencyState(t, store, archive)
-					requireDependencyReverse(t, store, archive, profile)
 				})
 			}
 		})
@@ -361,64 +357,6 @@ func requireImportedDependencyMetadata(t *testing.T, archive *dumpformat.Archive
 	}
 	if !reflect.DeepEqual(got.NativeExtensions, edge.NativeEdgeTokens) {
 		t.Fatal("imported native field tokens differ from the original archive")
-	}
-}
-
-func requireDependencyReverse(t *testing.T, store driver.Store, archive *dumpformat.Archive, profile driver.RestoreImportProfile) {
-	t.Helper()
-	before := savedLabelImport(t, store, archive, profile, "")
-	got, err := ReverseRestored(context.Background(), store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	type dependency struct {
-		ID, IssueID, To, External, Kind, Thread, CreatedAt, CreatedBy, Metadata string
-	}
-	dependencies := map[string]dependency{}
-	for _, line := range bytes.Split(bytes.TrimSpace(got.Result.JSONL), []byte{'\n'}) {
-		var issue struct {
-			ID           string `json:"id"`
-			Dependencies []struct {
-				ID        string `json:"id"`
-				IssueID   string `json:"issue_id"`
-				To        string `json:"depends_on_id"`
-				External  string `json:"depends_on_external"`
-				Kind      string `json:"type"`
-				Thread    string `json:"thread_id"`
-				CreatedAt string `json:"created_at"`
-				CreatedBy string `json:"created_by"`
-				Metadata  string `json:"metadata"`
-			} `json:"dependencies"`
-		}
-		if err := json.Unmarshal(line, &issue); err != nil {
-			t.Fatal(err)
-		}
-		for _, edge := range issue.Dependencies {
-			if _, duplicate := dependencies[edge.ID]; duplicate || edge.IssueID != issue.ID {
-				t.Fatal("reverse duplicated an edge or changed its owner")
-			}
-			dependencies[edge.ID] = dependency{edge.ID, edge.IssueID, edge.To, edge.External, edge.Kind, edge.Thread, edge.CreatedAt, edge.CreatedBy, edge.Metadata}
-		}
-	}
-	if len(dependencies) != len(archive.Records("edge")) {
-		t.Fatal("reverse edge census changed")
-	}
-	for _, edge := range archive.Records("edge") {
-		got, present := dependencies[edge.ID]
-		if !present || got.IssueID != edge.Body["from"] || got.To != edge.Body["to"] || got.External != "" || got.Kind != edge.Body["type"] || got.Thread != edge.Body["thread_id"] || got.CreatedAt != edge.Source.Fields["created_at"] || got.CreatedBy != edge.Source.Fields["created_by"] {
-			t.Fatalf("reverse dependency identity/target/source fields changed: %+v", got)
-		}
-		var envelope map[string]any
-		if err := decodeReverseJSON([]byte(got.Metadata), &envelope); err != nil || envelope["_plug_edge_id"] != edge.ID {
-			t.Fatalf("reverse dependency envelope changed: %s %v", got.Metadata, err)
-		}
-		payload, present := envelope["_plug_metadata"]
-		if present != (edge.Body["metadata"] != nil) || !reflect.DeepEqual(payload, edge.Body["metadata"]) {
-			t.Fatalf("reverse changed NULL/object/SQL-text metadata: %#v want %#v", payload, edge.Body["metadata"])
-		}
-	}
-	if !reflect.DeepEqual(before, savedLabelImport(t, store, archive, profile, "")) {
-		t.Fatal("reverse changed source records, history, derived rows, blobs or receipt")
 	}
 }
 
@@ -516,7 +454,7 @@ func fixed19DependencyBytes(t *testing.T, version int) []byte {
 	})
 }
 
-func TestFixed19TypedRestoreReverseReopenAndNonblockingEffects(t *testing.T) {
+func TestFixed19TypedRestoreReopenAndNonblockingEffects(t *testing.T) {
 	ctx := context.Background()
 	for _, version := range []int{dumpformat.EdgeVersionTypedDependencies, dumpformat.EdgeVersionLocalOpaque} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
@@ -532,7 +470,6 @@ func TestFixed19TypedRestoreReverseReopenAndNonblockingEffects(t *testing.T) {
 						t.Fatal(err)
 					}
 					for pass := 0; pass < 2; pass++ {
-						requireDependencyReverse(t, store, archive, profile)
 						state := savedLabelImport(t, store, archive, profile, "")
 						rows := map[string]driver.Record{}
 						for _, row := range state.Records {
@@ -560,7 +497,7 @@ func TestFixed19TypedRestoreReverseReopenAndNonblockingEffects(t *testing.T) {
 								requireImportedDependencyMetadata(t, archive, edge, doc.Links[0].Metadata)
 							}
 							var mirror map[string]any
-							if err := decodeReverseJSON(rows["source/edge/"+edge.ID].Body, &mirror); err != nil || !reflect.DeepEqual(mirror["source"], map[string]any(edge.Source.Fields)) {
+							if err := decodeImportJSON(rows["source/edge/"+edge.ID].Body, &mirror); err != nil || !reflect.DeepEqual(mirror["source"], map[string]any(edge.Source.Fields)) {
 								t.Fatalf("fixed dependency lost complete physical source: %v", err)
 							}
 							for field, value := range edge.Body {
@@ -648,7 +585,6 @@ func TestTypedTracksReadbackKeepsExpandedReportsAndPureLoopsInert(t *testing.T) 
 							t.Fatal(err)
 						}
 						requireVersionedDependencyState(t, store, archive, true)
-						requireDependencyReverse(t, store, archive, profile)
 						meta, err := store.Meta(ctx)
 						if err != nil {
 							t.Fatal(err)

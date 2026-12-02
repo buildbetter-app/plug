@@ -20,7 +20,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -60,7 +59,7 @@ func b13ImportedMemoryFixture(t *testing.T, mode string) []byte {
 	t.Helper()
 	input := admittedFixtureBytes(t)
 	if mode == "joint" {
-		input = sourceReverseFixture(t, false)
+		input = distinctSourceFixture(t, false)
 	}
 	base := authoredMixedMemoryFixtureFrom(t, input)
 	return rewriteData(t, func(members map[string][]byte) {
@@ -196,7 +195,7 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 					store, lease, reopen := openIdentityTarget(t, engine, func(value string) { dsn = value })
 					var profile driver.RestoreImportProfile
 					if mode == "joint" {
-						profile = sourceReverseProfile(t, data, store, lease, false)
+						profile = distinctSourceProfile(t, data, store, lease, false)
 					} else {
 						profile, _ = admittedImportProfile(t, data)
 					}
@@ -280,7 +279,7 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 					for _, key := range []string{"fixture", b13SourceKey} {
 						refs = append(refs, pipeline.MemoryOverlayRef(model.RefByID(idFor(key), model.Natural64(0))))
 					}
-					for _, row := range reverseState(t, store).Records {
+					for _, row := range importStoreState(t, store).Records {
 						refs = append(refs, row.Ref)
 					}
 					// PostgreSQL retains lock placeholders outside the rolled-back
@@ -523,87 +522,6 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 						}
 						t.Logf("B13 joint memory phase=%s engine=%s SQL_reopen=%t", label, engine, engine != "memory")
 					}
-					// Reverse is checked after the existing empty source is forgotten;
-					// the unchanged converter still honestly refuses an empty import value.
-					coreValue := ""
-					reverse := func(label string) {
-						before := snapshot()
-						result, e := ReverseRestoredWithOptions(ctx, store, reverseconverter.Options{All: true})
-						if e != nil {
-							t.Fatal("effective reverse", e)
-						}
-						got := map[string]any{}
-						decoder := json.NewDecoder(bytes.NewReader(result.Result.JSONL))
-						decoder.UseNumber()
-						for {
-							var row map[string]any
-							e := decoder.Decode(&row)
-							if e == io.EOF {
-								break
-							}
-							if e != nil {
-								t.Fatal(e)
-							}
-							if row["_type"] == "memory" {
-								key, ok := row["key"].(string)
-								if !ok {
-									t.Fatal(row)
-								}
-								if _, duplicate := got[key]; duplicate {
-									t.Fatal("duplicate reverse key")
-								}
-								got[key] = row["value"]
-							}
-						}
-						for _, key := range []string{"fixture", b13SourceKey} {
-							value, exists := got[key]
-							present, want := sourcePresent, sourceValue
-							if key == "fixture" {
-								present, want = emptyPresent, ""
-							}
-							if exists != present || present && value != want {
-								t.Fatalf("reverse effective value %q: %+v", key, got)
-							}
-						}
-						want := map[string]any{}
-						for _, row := range report.Archive.Records("memory") {
-							want[row.ID] = row.Source.Fields["value"]
-						}
-						if !sourcePresent {
-							delete(want, b13SourceKey)
-						} else {
-							want[b13SourceKey] = sourceValue
-						}
-						if !emptyPresent {
-							delete(want, "fixture")
-						}
-						if !neighborPresent {
-							delete(want, b13TrimmedNeighborKey)
-						}
-						if coreValue != "" {
-							want["Core Ω"] = coreValue
-						}
-						for _, row := range report.Archive.Records("config") {
-							value := row.Source.Fields["value"]
-							text, ok := value.(string)
-							if !ok {
-								data, e := json.Marshal(value)
-								if e != nil {
-									t.Fatal(e)
-								}
-								text = string(data)
-							}
-							want["plug.config/"+row.Source.Fields["key"].(string)] = text
-						}
-						if !reflect.DeepEqual(got, want) {
-							t.Fatalf("complete effective reverse mismatch: got=%+v want=%+v", got, want)
-						}
-
-						if !reflect.DeepEqual(before, snapshot()) {
-							t.Fatal("reverse wrote state")
-						}
-						b13Retain(t, mode+"-"+engine, "reverse-"+label, map[string]any{"effective_rows": got, "result": result})
-					}
 					sourceRef := model.RefByID(idFor(b13SourceKey), model.Natural64(0))
 					overlayRef := pipeline.MemoryOverlayRef(sourceRef)
 					var replacedRevision model.Revision
@@ -683,7 +601,7 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 						}
 						call("history.get", map[string]any{"ref": overlayRef, "asOf": map[string]any{"revision": replacedRevision}}, 0, "")
 					})
-					t.Run("empty-source-forget-enables-exact-effective-reverse", func(t *testing.T) {
+					t.Run("empty-source-replace-and-forget", func(t *testing.T) {
 						ref := model.RefByID(idFor("fixture"), model.Natural64(0))
 						scopes = append(scopes, importedMemoryWriteScope{"memory.delete", 674})
 						call("memory.delete", map[string]any{"id": ref.ID}, 674, "")
@@ -694,7 +612,6 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 						}
 						emptyPresent = false
 						views("")
-						reverse("replaced")
 						conserve("empty-forgotten")
 					})
 					t.Run("imported-forget-tombstone-hides-current-and-history-through-reopen", func(t *testing.T) {
@@ -711,11 +628,9 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 							call("history.get", map[string]any{"ref": model.RefByID(id, model.Natural64(0)), "asOf": map[string]any{"revision": replacedRevision}}, 0, "not_found")
 						}
 						views("")
-						reverse("forgotten")
 						conserve("imported-forgotten")
 						refresh("overlay-forgotten")
 						views("")
-						reverse("forgotten-reopened")
 						before := snapshot()
 						replay := call("memory.delete", map[string]any{"id": overlayRef.ID}, 675, "")
 						if !replay.Meta.Replayed || !bytes.Equal(replay.Result, first.Result) || !reflect.DeepEqual(before, snapshot()) {
@@ -723,7 +638,7 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 						}
 						refuse("memory.delete", map[string]any{"id": sourceRef.ID}, 676, "not_found")
 					})
-					t.Run("imported-re-remember-new-lifetime-and-effective-reverse", func(t *testing.T) {
+					t.Run("imported-re-remember-new-lifetime", func(t *testing.T) {
 						scopes = append(scopes, importedMemoryWriteScope{"memory.save", 677})
 						reply := call("memory.save", map[string]any{"key": b13SourceKey, "content": "Re-remembered Ω\n"}, 677, "")
 						b13ImportedReplacementResult(t, reply.Result, false)
@@ -731,11 +646,9 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 						decode(t, reply.Result, &commit)
 						sourcePresent, sourceValue = true, "Re-remembered Ω\n"
 						views("")
-						reverse("remembered")
 						conserve("remembered")
 						refresh("overlay-remembered")
 						views("")
-						reverse("remembered-reopened")
 						before := snapshot()
 						replay := call("memory.save", map[string]any{"key": b13SourceKey, "content": "Re-remembered Ω\n"}, 677, "")
 						if !replay.Meta.Replayed || !bytes.Equal(reply.Result, replay.Result) || !reflect.DeepEqual(before, snapshot()) {
@@ -760,8 +673,6 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 								t.Fatal("core change failed to publish once")
 							}
 							views(content)
-							coreValue = content
-							reverse(fmt.Sprintf("core-%d", i))
 							conserve(fmt.Sprintf("core-%d", i))
 						}
 						scopes = append(scopes, importedMemoryWriteScope{"memory.save", 653})
@@ -781,17 +692,14 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 					t.Run("sql-reopen-before-forget", func(t *testing.T) {
 						refresh("before-forget")
 						views("\tCore replaced Ω\n")
-						reverse("core-reopened")
 						conserve("reopened")
 					})
 					t.Run("core-forget-keeps-all-source-and-settings", func(t *testing.T) {
 						scopes = append(scopes, importedMemoryWriteScope{"memory.delete", 661})
 						call("memory.delete", map[string]any{"id": "b13-joint-core"}, 661, "")
-						coreValue = ""
 						refuse("memory.delete", map[string]any{"id": "b13-joint-core"}, 662, "not_found")
 						refresh("after-forget")
 						views("")
-						reverse("core-forgotten")
 						conserve("core-forgotten")
 					})
 					t.Run("invalid-overlay-bindings-refuse-atomically", func(t *testing.T) {
@@ -843,10 +751,8 @@ func TestB13JointSourceCoreProjectionAndConservation(t *testing.T) {
 						}
 						sourcePresent, neighborPresent = false, false
 						views("")
-						reverse("all-forgotten")
 						refresh("all-forgotten")
 						views("")
-						reverse("all-forgotten-reopened")
 						conserve("all-forgotten")
 					})
 

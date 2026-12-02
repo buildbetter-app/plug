@@ -99,62 +99,6 @@ func TestTypedAdapterRefusesIncompleteDuplicateWrongSourceAndUnsupportedInput(t 
 	}
 }
 
-func TestTypedComparisonCannotUseObservedTargetAsIntendedSourceOrBypassNativeRefusal(t *testing.T) {
-	data, binding := typedAdapterControl(t)
-	expected := adaptControl(t, data, binding)
-	var targetEvidence typedEvidence
-	if strictTypedJSON(data, &targetEvidence) != nil {
-		t.Fatal("control invalid")
-	}
-	targetEvidence.StoreID = "target-store"
-	targetData, _ := json.Marshal(targetEvidence)
-	targetBinding := binding
-	targetBinding.Role = "observed-target"
-	targetBinding.Workspace = "/target"
-	targetBinding.StoreID = "target-store"
-	observed := adaptControl(t, targetData, targetBinding)
-	if got := compareTypedManifests(binding.Case, expected, observed, true); got.Status != "PASS" || got.EqualityCredit != 1 {
-		t.Fatalf("distinct synthetic control comparison: %+v", got)
-	}
-	for _, test := range []struct {
-		name               string
-		expected, observed *typedManifest
-		accepted           bool
-	}{
-		{"original-missing", nil, observed, true}, {"target-missing", expected, nil, true}, {"self", observed, observed, true}, {"native-refused", expected, observed, false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			got := compareTypedManifests(binding.Case, test.expected, test.observed, test.accepted)
-			if got.Status != "GAP" || got.EqualityCredit != 0 || len(got.Gaps) == 0 {
-				t.Fatal("missing or refused evidence gained equality")
-			}
-		})
-	}
-	for _, test := range []struct {
-		name string
-		edit func(*typedManifest)
-	}{
-		{"wide-integer", func(m *typedManifest) { m.Evidence.Working.Tables[0].Rows[0][1].Value = "9007199254740992" }},
-		{"json-vs-sql-null", func(m *typedManifest) { m.Evidence.Working.Tables[0].Rows[0][2] = typedCell{Kind: "sql-null"} }},
-		{"blob-vs-text", func(m *typedManifest) { m.Evidence.Working.Tables[0].Rows[0][4] = typedCell{Kind: "string"} }},
-		{"absent-family", func(m *typedManifest) { m.Evidence.Working.Tables = nil }},
-		{"sql-type", func(m *typedManifest) { m.Evidence.Working.Tables[0].Columns[1].SQLType = "TEXT" }},
-		{"row-multiplicity", func(m *typedManifest) {
-			table := &m.Evidence.Working.Tables[0]
-			table.Rows = append(table.Rows, table.Rows[0])
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			m := adaptControl(t, targetData, targetBinding)
-			test.edit(m)
-			got := compareTypedManifests(binding.Case, expected, m, true)
-			if got.Status != "FAIL" || got.EqualityCredit != 0 || len(got.Differences) == 0 {
-				t.Fatal("typed difference gained equality")
-			}
-		})
-	}
-}
-
 func TestTypedCompanionCensusRefusesOmittedFamiliesRowsColumnsAndWrongImage(t *testing.T) {
 	data, binding := typedAdapterControl(t)
 	for _, test := range []struct {

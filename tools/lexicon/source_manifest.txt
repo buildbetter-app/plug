@@ -777,6 +777,7 @@ internal/integration/converterroundtrip/history_merge_test.go
 internal/integration/converterroundtrip/id_style_a_test.go
 internal/integration/converterroundtrip/identity_counters_test.go
 internal/integration/converterroundtrip/image.go
+internal/integration/converterroundtrip/import_state_test.go
 internal/integration/converterroundtrip/import_test.go
 internal/integration/converterroundtrip/imported_memory_public_test.go
 internal/integration/converterroundtrip/imported_memory_write_test.go
@@ -785,7 +786,6 @@ internal/integration/converterroundtrip/label_projection_test.go
 internal/integration/converterroundtrip/labels.go
 internal/integration/converterroundtrip/lease.go
 internal/integration/converterroundtrip/memory_import_test.go
-internal/integration/converterroundtrip/memory_reverse.go
 internal/integration/converterroundtrip/native_boundary_fixture_test.go
 internal/integration/converterroundtrip/native_boundary_receiving_test.go
 internal/integration/converterroundtrip/native_capture_set_cli_test.go
@@ -845,12 +845,6 @@ internal/integration/converterroundtrip/repair_test.go
 internal/integration/converterroundtrip/restore.go
 internal/integration/converterroundtrip/restore_finish_driver_fault_test.go
 internal/integration/converterroundtrip/restore_lease_test.go
-internal/integration/converterroundtrip/reverse.go
-internal/integration/converterroundtrip/reverse_loss.go
-internal/integration/converterroundtrip/reverse_loss_test.go
-internal/integration/converterroundtrip/reverse_physical_test.go
-internal/integration/converterroundtrip/reverse_test.go
-internal/integration/converterroundtrip/rollback_rehearsal_fixture_test.go
 internal/integration/converterroundtrip/roundtrip_test.go
 internal/integration/converterroundtrip/scoped_import_graph_test.go
 internal/integration/converterroundtrip/scoped_import_migration_test.go
@@ -859,12 +853,10 @@ internal/integration/converterroundtrip/source_authz_test.go
 internal/integration/converterroundtrip/source_checkpoint_test.go
 internal/integration/converterroundtrip/source_composition_test.go
 internal/integration/converterroundtrip/source_delete_test.go
+internal/integration/converterroundtrip/source_fixture_test.go
 internal/integration/converterroundtrip/source_inspection_errors_test.go
-internal/integration/converterroundtrip/source_mixed_links_reverse.go
 internal/integration/converterroundtrip/source_planes.go
 internal/integration/converterroundtrip/source_planes_recovery.go
-internal/integration/converterroundtrip/source_planes_reverse.go
-internal/integration/converterroundtrip/source_planes_reverse_test.go
 internal/integration/converterroundtrip/source_planes_test.go
 internal/integration/converterroundtrip/source_poststage_test.go
 internal/integration/converterroundtrip/source_public_test.go
@@ -2049,7 +2041,7 @@ internal/integration/offlinehistory/fixture_test.go
 internal/integration/offlinehistory/history_test.go
 internal/integration/offlinehistory/producer_test.go
 internal/integration/offlinehistory/refusal_edges_test.go
-internal/integration/offlinehistory/reverse_reopen_test.go
+internal/integration/offlinehistory/reopen_test.go
 internal/integration/offlinehistory/testdata/dolt-source-partial.md
 internal/integration/offlinehistory/testdata/dolt-source-partial.tar
 internal/integration/offlinehistory/testdata/full.tar
@@ -2723,10 +2715,7 @@ internal/storage/physicalrestore/manifest.go
 internal/storage/physicalrestore/native_rows.go
 internal/storage/physicalrestore/native_rows_test.go
 internal/storage/physicalrestore/native_schema.go
-internal/storage/physicalrestore/native_undo_test.go
 internal/storage/physicalrestore/restore_test.go
-internal/storage/physicalrestore/undo.go
-internal/storage/physicalrestore/undo_test.go
 internal/storage/postgres/BUILD.bazel
 internal/storage/postgres/README.md
 internal/storage/postgres/allocator.go
@@ -3566,7 +3555,6 @@ third_party/dolt-driver/physical_commit_test.go
 third_party/dolt-driver/physical_restore.go
 third_party/dolt-driver/physical_root_schema.go
 third_party/dolt-driver/physical_root_schema_test.go
-third_party/dolt-driver/physical_undo.go
 third_party/dolt-driver/physical_working.go
 third_party/dolt-driver/query_splitter.go
 third_party/dolt-driver/result.go
@@ -3678,7 +3666,6 @@ tools/lexicon/sources.d/cardb20.txt
 tools/lexicon/sources.d/wire.txt
 tools/native-physical-restore/BUILD.bazel
 tools/native-physical-restore/main.go
-tools/native-physical-restore/undo.go
 tools/native-receive/BUILD.bazel
 tools/native-receive/README.md
 tools/native-receive/capture_set.go
@@ -3725,7 +3712,6 @@ tools/rehearsal/transcript_consumer_test.go
 tools/rehearsal/transcript_test.go
 tools/roundtrip/BUILD.bazel
 tools/roundtrip/README.md
-tools/roundtrip/beads.go
 tools/roundtrip/beads_fresh.go
 tools/roundtrip/beads_fresh_archive.go
 tools/roundtrip/beads_fresh_archive_test.go
@@ -3739,16 +3725,16 @@ tools/roundtrip/beads_fresh_runtime_test.go
 tools/roundtrip/beads_fresh_server_runtime_test.go
 tools/roundtrip/beads_fresh_test.go
 tools/roundtrip/beads_native_regression_test.go
-tools/roundtrip/beads_refusal.go
-tools/roundtrip/beads_refusal_test.go
 tools/roundtrip/beads_runtime_test.go
-tools/roundtrip/beads_test.go
 tools/roundtrip/beads_typed.go
-tools/roundtrip/beads_typed_runtime_test.go
 tools/roundtrip/beads_typed_test.go
 tools/roundtrip/fresh_oracle.py
 tools/roundtrip/main.go
 tools/roundtrip/main_test.go
+tools/roundtrip/postgres.go
+tools/roundtrip/postgres_test.go
+tools/roundtrip/public_native_inputs_test.go
+tools/roundtrip/source_tools_test.go
 tools/roundtrip/testdata/fresh-native/beads-1a75f7.git-tree
 tools/roundtrip/testdata/fresh-native/beads-1a75f7.tar.gz
 tools/roundtrip/testdata/fresh-native/beads-ef3f15.git-tree

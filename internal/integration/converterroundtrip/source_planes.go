@@ -242,41 +242,6 @@ func prepareSourceArchive(ctx context.Context, archive *dumpformat.Archive, prof
 	return preparedSourceImage{logical: logical, hash: prepared.SHA256()}, nil
 }
 
-// Reverse publication owns detached lookup maps; core routing remains in
-// the same leaf implementation used by the deterministic receiving planner.
-type sourceCoreProjection struct {
-	projection     nativeprojection.SourceCoreProjection
-	entities       map[driver.SourceEntityKey]driver.SourcePlaneEntityV1
-	relations      map[driver.SourceEdgeKey]driver.SourcePlaneRelationV1
-	inertRelations map[driver.SourceEdgeKey]bool
-}
-
-func newSourceCoreProjection(profile *driver.RestoreImportProfile, archives ...*dumpformat.Archive) (sourceCoreProjection, error) {
-	p, err := nativeprojection.NewSourceCoreProjection(profile, archives...)
-	if err != nil {
-		return sourceCoreProjection{}, err
-	}
-	entities, err := p.Entities()
-	if err != nil {
-		return sourceCoreProjection{}, err
-	}
-	relations, err := p.Relations()
-	if err != nil {
-		return sourceCoreProjection{}, err
-	}
-	inert, err := p.InertRelations()
-	if err != nil {
-		return sourceCoreProjection{}, err
-	}
-	return sourceCoreProjection{projection: p, entities: entities, relations: relations, inertRelations: inert}, nil
-}
-
-func (p sourceCoreProjection) mapsField(source dumpformat.Record, field string) bool {
-	return p.projection.MapsField(source, field)
-}
-func (p sourceCoreProjection) coreEdge(source dumpformat.Record) (bool, error) {
-	return p.projection.CoreEdge(source)
-}
 func sourcePlaneMirrorID(source dumpformat.Record, joint bool) string {
 	return nativeprojection.SourcePlaneMirrorID(source, joint)
 }

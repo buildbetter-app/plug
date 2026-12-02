@@ -462,7 +462,7 @@ func nativeReopenImported(t *testing.T, f *fixture, o *nativePostObserver, denie
 	}
 	nativeBindImported(t, f, o, denied)
 }
-func nativeReplayAll(t *testing.T, root, archivePath string, expected []byte, config nativePublicConfigExpectation, protocol nativeRecordingFixture, historyOff nativeHistoryOffObservation) {
+func nativeReplayAll(t *testing.T, root, archivePath string, historyOff nativeHistoryOffObservation) {
 	t.Helper()
 	data, err := os.ReadFile(archivePath)
 	if err != nil {
@@ -498,26 +498,8 @@ func nativeReplayAll(t *testing.T, root, archivePath string, expected []byte, co
 			t.Cleanup(func() { observer.stopHostLease(t) })
 			var denied atomic.Bool
 			nativeBindImported(t, f, observer, &denied)
-			compare := func(label string) {
-				live, err := converterroundtrip.ReverseRestored(f.ctx, f.store)
-				if err != nil {
-					t.Fatalf("native %s live reverse %s: %v", engine, label, err)
-				}
-				nativeWriteRecordingBytes(t, filepath.Join(root, engine+"-"+label+"-reverse.jsonl"), live.Result.JSONL)
-				nativeWriteJSON(t, filepath.Join(root, engine+"-"+label+"-reverse-report.json"), live.Result.Report)
-				projection, err := nativeProjectJSONL(live.Result.JSONL, protocol.ProjectionFields, protocol.StatusCategories)
-				if err != nil {
-					t.Fatal(err)
-				}
-				nativeWriteRecordingBytes(t, filepath.Join(root, engine+"-"+label+"-projection.json"), projection)
-				if err = nativeComparePublicReverse(expected, projection, config, live.Result.Report.ConfigReferences, live.Result.Report.ConfigAsMemories); err != nil {
-					t.Fatalf("native %s %s semantic/config/source readback: %v", engine, label, err)
-				}
-			}
-			compare("import")
 			nativeImportedHistoryOffParity(t, root, f, observer, &denied, "import", source, historyOff)
 			nativeReopenImported(t, f, observer, &denied)
-			compare("reopen")
 			nativeImportedHistoryOffParity(t, root, f, observer, &denied, "reopen", source, historyOff)
 			nativeAssertSnapshotHistoryBoundary(t, root, f)
 			defer func() {

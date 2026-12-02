@@ -171,7 +171,7 @@ func TestSyntheticNativeBoundaryPublicationAndRecoveryAcrossDrivers(t *testing.T
 					if err != nil {
 						t.Fatal(err)
 					}
-					before := reverseState(t, store)
+					before := importStoreState(t, store)
 					checkpoints := map[string]json.RawMessage{}
 					for _, provider := range plan.Providers {
 						checkpoint, err := capability.LoadCheckpoint(ctx, provider.Namespace)
@@ -185,7 +185,7 @@ func TestSyntheticNativeBoundaryPublicationAndRecoveryAcrossDrivers(t *testing.T
 					if _, err := RestoreImportWithLease(ctx, bytes.NewReader(input), store, lease, newKey); !errors.Is(err, ErrTargetNotEmpty) {
 						t.Fatal("populated boundary destination must refuse", err)
 					}
-					if !reflect.DeepEqual(before, reverseState(t, store)) {
+					if !reflect.DeepEqual(before, importStoreState(t, store)) {
 						t.Fatal("populated boundary refusal changed core")
 					}
 					for namespace, saved := range checkpoints {

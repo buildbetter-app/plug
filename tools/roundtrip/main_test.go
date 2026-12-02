@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 )
 
 func TestHarnessHistoryModesAndPrivateOutput(t *testing.T) {
@@ -26,7 +25,7 @@ func TestHarnessHistoryModesAndPrivateOutput(t *testing.T) {
 		for _, mode := range []string{"full", "partial", "snapshot"} {
 			t.Run(engine+"/"+mode, func(t *testing.T) {
 				output := filepath.Join(root, engine+"-"+mode)
-				result := run([]string{"--input", "../../internal/integration/offlinehistory/testdata/dolt-source-partial.tar", "--output-dir", output, "--history-mode", mode, "--engine", engine, "--all"})
+				result := run([]string{"--input", "../../internal/integration/offlinehistory/testdata/dolt-source-partial.tar", "--output-dir", output, "--history-mode", mode, "--engine", engine})
 				if mode == "full" {
 					if result.Status != "BLOCK" || result.Stage != "history" || result.Reason != "history_non-contiguous" {
 						t.Fatalf("strict incomplete history: %+v", result)
@@ -37,81 +36,20 @@ func TestHarnessHistoryModesAndPrivateOutput(t *testing.T) {
 					}
 					return
 				}
-				if result.Status != "WAIT" || result.Stage != "beads_artifact" || result.Reason != "pinned_beads_artifact_required" || result.BeadsReimport != "WAIT" || result.BeadsReadback != "WAIT" || result.Writes != 1 || result.Claims != 1 || result.BaselineSHA256 == result.ReverseSHA256 || result.HistoryLossItems == 0 {
+				if result.Status != "PASS" || result.Stage != "complete" || result.Writes != 1 || result.Claims != 1 {
 					t.Fatalf("public runtime workload: %+v", result)
 				}
 				encoded, _ := json.Marshal(result)
 				t.Logf("PUBLIC_CONVERTER_OUTCOME %s", encoded)
-				if result.SourceHistoryComplete || result.SourceHistoryFirst != 3 || result.SourceHistoryHead != 3 || len(result.SourceHistoryGaps) != 2 || result.RestoredIncarnation == "" || result.ReverseIncarnation != result.RestoredIncarnation || result.ReverseAt == "" || result.HistoryFloor != "1" {
+				if result.SourceHistoryComplete || result.SourceHistoryFirst != 3 || result.SourceHistoryHead != 3 || len(result.SourceHistoryGaps) != 2 || result.RestoredIncarnation == "" || result.HistoryFloor != "1" {
 					t.Fatalf("history boundary: %+v", result)
 				}
-				for path, want := range map[string]os.FileMode{output: 0o700, filepath.Join(output, "reverse-baseline.jsonl"): 0o600, filepath.Join(output, "reverse-live.jsonl"): 0o600} {
-					info, err := os.Stat(path)
-					if err != nil || info.Mode().Perm() != want {
-						t.Fatal("runtime output permissions changed")
-					}
+				info, err := os.Stat(output)
+				if err != nil || info.Mode().Perm() != 0700 {
+					t.Fatal("runtime output permissions changed")
 				}
 			})
 		}
-	}
-}
-
-func TestHarnessDefaultExportDoesNotExerciseOmittedBeads(t *testing.T) {
-	root, err := os.MkdirTemp("/tmp", "plug-roundtrip-default-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(root)
-	for _, engine := range []string{"memory", "sqlite"} {
-		for _, exercise := range []bool{true, false} {
-			name := "no-exercise"
-			if exercise {
-				name = "exercise"
-			}
-			t.Run(engine+"/"+name, func(t *testing.T) {
-				output := filepath.Join(root, engine+"-"+name)
-				assertDefaultEphemeralOutcome(t, output, []string{"--engine", engine}, exercise)
-			})
-		}
-	}
-}
-
-func assertDefaultEphemeralOutcome(t *testing.T, output string, args []string, exercise bool) {
-	t.Helper()
-	args = append(args, "--input", "../../internal/integration/offlinehistory/testdata/dolt-source-partial.tar", "--output-dir", output, "--history-mode", "partial")
-	if !exercise {
-		args = append(args, "--exercise=false")
-	}
-	result := run(args)
-	if result.Claims != 0 || result.Writes != 0 || result.BaselineSHA256 == "" {
-		t.Fatalf("default omission performed a workload: %+v", result)
-	}
-	if exercise {
-		if result.Status != "BLOCK" || result.Stage != "workload" || result.Reason != "workload_requires_exported_bead" || result.ReverseSHA256 != "" {
-			t.Fatalf("omitted workload was not refused: %+v", result)
-		}
-		if _, err := os.Stat(filepath.Join(output, "reverse-live.jsonl")); !os.IsNotExist(err) {
-			t.Fatal("refused workload published a live reverse")
-		}
-		return
-	}
-	if result.Status != "WAIT" || result.Stage != "beads_artifact" || result.Reason != "pinned_beads_artifact_required" || result.ReverseSHA256 != result.BaselineSHA256 || result.ReverseIncarnation != result.RestoredIncarnation || result.ReverseAt == "" {
-		t.Fatalf("default read-only reverse: %+v", result)
-	}
-	data, err := os.ReadFile(filepath.Join(output, "reverse-live.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, raw := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		var line map[string]any
-		if json.Unmarshal([]byte(raw), &line) != nil || line["_type"] == "issue" {
-			t.Fatal("default export emitted an omitted bead")
-		}
-	}
-	data, err = os.ReadFile(filepath.Join(output, "reverse-report.json"))
-	var report reverseconverter.Report
-	if err != nil || json.Unmarshal(data, &report) != nil || len(report.OmittedEphemeralRows) != 3 {
-		t.Fatal("default export lost its explicit omissions")
 	}
 }
 
@@ -156,7 +94,7 @@ func TestHarnessNativeProfileCannotDiscloseManifestKind(t *testing.T) {
 	}
 	entries, err := os.ReadDir(output)
 	if err != nil || len(entries) != 0 {
-		t.Fatal("unsupported profile produced reverse files")
+		t.Fatal("unsupported profile produced target files")
 	}
 }
 
@@ -213,9 +151,7 @@ func TestHarnessGenuinePublicCompleteAndPartialProducerControls(t *testing.T) {
 		for _, test := range publicProducerCases() {
 			t.Run(engine+"/"+test.name, func(t *testing.T) {
 				args := []string{"--input", "../../internal/integration/converterroundtrip/testdata/" + test.file, "--output-dir", filepath.Join(root, engine+"-"+test.name), "--engine", engine}
-				if !test.complete {
-					args = append(args, "--all")
-				}
+
 				if test.mode != "" {
 					args = append(args, "--history-mode", test.mode)
 				}
@@ -245,12 +181,12 @@ func publicProducerCases() []publicProducerCase {
 func assertPublicProducerOutcome(t *testing.T, test publicProducerCase, got outcome) {
 	t.Helper()
 	if test.name == "partial-default-refused" {
-		if got.Status != "BLOCK" || got.Stage != "history" || got.Reason != "history_non-contiguous" || got.ReverseSHA256 != "" || got.RestoredIncarnation != "" {
+		if got.Status != "BLOCK" || got.Stage != "history" || got.Reason != "history_non-contiguous" || got.RestoredIncarnation != "" {
 			t.Fatalf("strict genuine partial boundary: %+v", got)
 		}
 		return
 	}
-	if got.Status != "WAIT" || got.Reason != "pinned_beads_artifact_required" || got.BeadsReimport != "WAIT" || got.BeadsReadback != "WAIT" || got.Claims != 1 || got.Writes != 1 || got.RestoredHead != test.head || got.HistoryFloor != test.floor || got.SourceHistoryComplete != test.complete || got.SourceHistoryFirst != test.first || got.SourceHistoryHead != test.sourceHead || len(got.SourceHistoryGaps) != test.gaps || got.RestoredIncarnation == "" || got.RestoredIncarnation != got.ReverseIncarnation || got.ReverseAt == "" || got.BaselineSHA256 == got.ReverseSHA256 || got.HistoryLossItems == 0 {
+	if got.Status != "PASS" || got.Stage != "complete" || got.Claims != 1 || got.Writes != 1 || got.RestoredHead != test.head || got.HistoryFloor != test.floor || got.SourceHistoryComplete != test.complete || got.SourceHistoryFirst != test.first || got.SourceHistoryHead != test.sourceHead || len(got.SourceHistoryGaps) != test.gaps || got.RestoredIncarnation == "" {
 		t.Fatalf("genuine producer runtime boundary: %+v", got)
 	}
 	encoded, _ := json.Marshal(got)

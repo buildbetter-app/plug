@@ -939,11 +939,6 @@ func nativeRecordCorpus(t *testing.T, root string, server *publicnative.Server, 
 	if !bytes.Equal(projected, archiveProjection) {
 		t.Fatal("native ordinary JSONL/archive semantic projections differ")
 	}
-	reverseExpectation, err := nativeProjectPublicReverseExpectation(projected, archive.Records("bead"), protocol.ReverseArchivedFields)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nativeWriteRecordingBytes(t, filepath.Join(root, "reverse-expectation.json"), reverseExpectation)
-	nativeReplayAll(t, root, archivePath, reverseExpectation, expected, protocol, historyOff)
+	nativeReplayAll(t, root, archivePath, historyOff)
 	nativeWriteJSON(t, filepath.Join(root, "provenance.json"), map[string]any{"schema": "plug.s1-b21-b24.native-exchange.v1", "recording": *nativeRecordingID, "corpus": corpus, "role_only_corpus_replay": false, "whole_native_corpus_replay": false, "source_commit": nativeBeadsCommit, "source_tree": nativeBeadsTree, "build_run": artifact.BuildRun, "binary_sha256": artifact.SHA256, "manifest_sha256": artifact.ManifestSHA, "build_info_sha256": nativeHashBytes(buildInfo), "ordinary_sha256": nativeHashBytes(ordinary), "archive_sha256": archive.SHA256(), "projection_sha256": nativeHashBytes(projected), "import_history_mode": "snapshot", "source_history_claim": false, "original_credit": "Nikhil Shinday; PR299 comparator, tests, recorder/profile/extractor preserved; e44 native helper source contributors"})
 }

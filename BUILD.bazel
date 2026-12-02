@@ -13,6 +13,7 @@ filegroup(
     name = "lexicon_tree",
     # A checkout inventory crosses package and hidden-directory boundaries;
     # native globs and a list of known package targets cannot do that.
+    # Archived migration evidence remains in the inventory after its runtime targets retire.
     srcs = [
         "//tools/lexicon/output_links:verified",
         "@lexicon_sources//:tree",

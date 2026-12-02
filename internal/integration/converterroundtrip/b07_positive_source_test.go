@@ -14,7 +14,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	proof "github.com/buildbetter-app/plugs/internal/integration/b07positive"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/depid"
@@ -27,7 +26,7 @@ import (
 // different source tables require the entire tuple in every comparison.
 func positiveSourceArchive(t *testing.T) []byte {
 	t.Helper()
-	base := sourceReverseFixture(t, true)
+	base := distinctSourceFixture(t, true)
 	return rewriteData(t, func(members map[string][]byte) {
 		reader := tar.NewReader(bytes.NewReader(base))
 		for {
@@ -111,7 +110,7 @@ type positiveSourceEdge struct {
 }
 
 // Both established import projections lower raw related to live relates-to.
-// The raw kind stays in the source/reverse tuple; this mapping applies only
+// The raw kind stays in the source tuple; this mapping applies only
 // when comparing that tuple with the committed public link representation.
 func positiveSourceLiveKind(raw string) string {
 	if raw == "related" {
@@ -136,7 +135,7 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 			data := positiveSourceArchive(t)
 			proof.Write(t, root, "authored-source.tar", data)
 			store, lease, reopen := openIdentityTarget(t, engine)
-			profile := sourceReverseProfile(t, data, store, lease, true)
+			profile := distinctSourceProfile(t, data, store, lease, true)
 			report, err := RestoreImportWithLease(ctx, bytes.NewReader(data), store, lease, profile)
 			if err != nil || report.SourcePlanes == nil || report.Receipt == nil || len(report.SourcePlanes.Providers) != 1 {
 				t.Fatal("admitted import missing", err)
@@ -228,30 +227,14 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 				}{edge.Tuple, positiveSourceLiveKind(edge.Tuple.Kind)})
 			}
 			proof.Save(t, root, "source-live-kind-bindings.json", kindBindings)
-			check := func(t *testing.T, label string, state proof.State, titles map[string]string) []byte {
+			check := func(t *testing.T, label string, state proof.State) {
 				t.Helper()
 				positiveLiveSourceEdges(t, state, expected, byTarget)
-				reversed, err := ReverseRestoredWithOptions(ctx, store, reverseconverter.Options{All: true})
-				if err != nil {
-					t.Fatal("mixed source reverse refused", err)
-				}
-				proof.Write(t, root, label+"-reverse.jsonl", reversed.Result.JSONL)
-				actual := positiveReverseSourceEdges(t, reversed.Result.JSONL, bySource)
-				proof.Save(t, root, label+"-edges.json", positiveEdgeList(actual))
-				if !reflect.DeepEqual(expected, actual) {
-					t.Fatalf("source/reverse complete tuple or exact token mismatch\nwant=%+v\ngot=%+v", positiveEdgeList(expected), positiveEdgeList(actual))
-				}
-				rows := sourceReverseRows(t, reversed.Result.JSONL)
-				for id, title := range titles {
-					if rows[id]["title"] != title {
-						t.Fatal("reverse exact patch readback differs", id)
-					}
-				}
+				proof.Save(t, root, label+"-edges.json", positiveEdgeList(expected))
 				proof.Same(t, state, capture(t))
-				return reversed.Result.JSONL
 			}
 			before := capture(t)
-			check(t, "initial", before, nil)
+			check(t, "initial", before)
 			metadata := &model.LinkMetadata{NativeExtensions: map[string]string{"beads.metadata": `" {\"public\":9007199254740993,\"n\":1.00e+02} "`, "beads.thread_id": `"\u03b1\\thread"`, "beads.future_empty": `""`, "beads.future_null": `null`, "beads.future_object": `{ "wide":9007199254740993, "n":1.00e+02 }`}}
 			ref := func(id string) model.Ref { return model.RefByID(id, model.Natural64(0)) }
 			links := []model.Op{
@@ -278,8 +261,7 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 				}
 				expected[positiveSourceTuple{"demo", table, depid.New(pair[0], pair[1]), pair[0], pair[1], "relates-to"}] = metadata.NativeExtensions
 			}
-			titles := map[string]string{"demo-9": "admitted active committed", "demo-8": "admitted durable committed"}
-			reverseAfter := check(t, "mixed-success", after, titles)
+			check(t, "mixed-success", after)
 			alias := call(t, "bead.get", "source-address-read", map[string]any{"id": ref("demo-9")}, "")
 			explicit := call(t, "bead.get", "active-target-read", map[string]any{"id": ref(active.TargetID)}, "")
 			if !bytes.Equal(alias.Result, explicit.Result) {
@@ -317,9 +299,7 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 				if !replayed.Meta.Replayed || !bytes.Equal(first.Result, replayed.Result) {
 					t.Fatal("reopened source mixed replay changed result")
 				}
-				if !bytes.Equal(reverseAfter, check(t, "replayed-reopened", after, titles)) {
-					t.Fatal("reopen/replay changed reverse bytes")
-				}
+				check(t, "replayed-reopened", after)
 			})
 			t.Run("ChangedRequestKeyReuseConservesBothPlanes", func(t *testing.T) {
 				changed := model.ChangeSet{Ops: append([]model.Op(nil), change.Ops...)}
@@ -335,9 +315,7 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 					{Kind: model.OpLink, Link: &model.LinkOp{From: ref("demo-9"), To: ref("demo-8"), LinkKind: "blocks"}},
 				}}
 				call(t, "tx.apply", "late-retype", map[string]any{"changeSet": bad}, "ontology_guard_failed")
-				if !bytes.Equal(reverseAfter, check(t, "late-retype-refused", after, titles)) {
-					t.Fatal("late refusal changed reverse bytes")
-				}
+				check(t, "late-retype-refused", after)
 			})
 			t.Run("MalformedOpaqueTokenConservesBothPlanes", func(t *testing.T) {
 				// Dispatch malformed opaque text to the server rather than asking
@@ -365,22 +343,20 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 				positiveJoinedEffect(t, after, unlinked, commit, "unlink-success", "", "bead.unlink")
 				key := positiveSourceTuple{"demo", dumpformat.EphemeralDependencyTable, depid.New("demo-9", "demo-7"), "demo-9", "demo-7", "relates-to"}
 				delete(expected, key)
-				check(t, "unlinked", unlinked, titles)
+				check(t, "unlinked", unlinked)
 				added := call(t, "tx.apply", "relink-success", map[string]any{"changeSet": model.ChangeSet{Ops: []model.Op{links[0]}}}, "")
 				decode(t, added.Result, &commit)
 				relinked := capture(t)
 				positiveJoinedEffect(t, unlinked, relinked, commit, "relink-success", "", "bead.link")
 				expected[key] = metadata.NativeExtensions
-				if !bytes.Equal(reverseAfter, check(t, "relinked", relinked, titles)) {
-					t.Fatal("unlink/relink changed exact reverse representation")
-				}
+				check(t, "relinked", relinked)
 				replayed := call(t, "tx.apply", "mixed-link-success", map[string]any{"changeSet": change}, "")
 				if !replayed.Meta.Replayed || !bytes.Equal(first.Result, replayed.Result) {
 					t.Fatal("replay after later writes lost original result")
 				}
 				proof.Same(t, relinked, capture(t))
 			})
-			t.Run("ExistingOriginMetadataChangeReplayAndReverse", func(t *testing.T) {
+			t.Run("ExistingOriginMetadataChangeReplay", func(t *testing.T) {
 				before := capture(t)
 				key := positiveSourceTuple{"demo", dumpformat.EphemeralDependencyTable, "equal\x00edge", "demo-9", "demo-8", "related"}
 				original, present := expected[key]
@@ -405,14 +381,12 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 					wantTokens[field] = token
 				}
 				expected[key] = wantTokens
-				reverse := check(t, "existing-origin-metadata", after, titles)
+				check(t, "existing-origin-metadata", after)
 				replayed := call(t, "tx.apply", "existing-origin-metadata", map[string]any{"changeSet": change}, "")
 				if !replayed.Meta.Replayed || !bytes.Equal(updated.Result, replayed.Result) {
 					t.Fatal("existing-origin metadata replay changed exact result/flag")
 				}
-				if !bytes.Equal(reverse, check(t, "existing-origin-metadata-replayed", after, titles)) {
-					t.Fatal("existing-origin replay changed raw identity/type/thread/token bytes")
-				}
+				check(t, "existing-origin-metadata-replayed", after)
 			})
 		})
 	}
@@ -577,115 +551,4 @@ func positiveLiveSourceEdges(t *testing.T, state proof.State, expected map[posit
 	if !reflect.DeepEqual(expected, actual) {
 		t.Fatalf("source/live exact edge tuple/token mismatch\nwant=%+v\ngot=%+v", positiveEdgeList(expected), positiveEdgeList(actual))
 	}
-}
-
-func positiveReverseSourceEdges(t *testing.T, data []byte, entities map[string]driver.SourcePlaneEntityV1) map[positiveSourceTuple]map[string]string {
-	t.Helper()
-	result := map[positiveSourceTuple]map[string]string{}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	for {
-		var issue struct {
-			ID           string                       `json:"id"`
-			Dependencies []map[string]json.RawMessage `json:"dependencies"`
-		}
-		if err := decoder.Decode(&issue); err == io.EOF {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		for _, edge := range issue.Dependencies {
-			text := func(name string) string {
-				var value string
-				if raw, ok := edge[name]; ok {
-					if err := json.Unmarshal(raw, &value); err != nil {
-						t.Fatal(name, err)
-					}
-				}
-				return value
-			}
-			from := entities[issue.ID]
-			table := dumpformat.DurableDependencyTable
-			if from.Source.Plane == dumpformat.EphemeralEntityTable {
-				table = dumpformat.EphemeralDependencyTable
-			}
-			key := positiveSourceTuple{from.Source.Project, table, text("id"), text("issue_id"), text("depends_on_id"), text("type")}
-			if key.From != issue.ID || key.Project == "" || key.ID == "" {
-				t.Fatal("reverse edge lost source/endpoints")
-			}
-			tokens := map[string]string{}
-			for name, value := range edge {
-				if dumpformat.NativeEdgeField(name) && name != "depends_on_id" && name != "metadata" {
-					tokens["beads."+name] = string(value)
-				}
-			}
-			metadataBytes := []byte(text("metadata"))
-			var metadata map[string]json.RawMessage
-			if err := json.Unmarshal(metadataBytes, &metadata); err != nil {
-				t.Fatal("reverse edge lacks metadata identity envelope", err)
-			}
-			var id string
-			if err := json.Unmarshal(metadata["_plug_edge_id"], &id); err != nil || id != key.ID {
-				t.Fatal("reverse metadata lost exact raw source edge ID")
-			}
-			if token, present, err := positiveRawObjectMember(metadataBytes, "_plug_metadata"); err != nil {
-				t.Fatal("reverse edge metadata token decode", err)
-			} else if present {
-				var semantic any
-				if err := json.Unmarshal(token, &semantic); err != nil {
-					t.Fatal("reverse edge metadata token is not valid JSON", err)
-				}
-				tokens["beads.metadata"] = string(token)
-			}
-			if _, duplicate := result[key]; duplicate {
-				t.Fatal("reverse duplicated complete source tuple")
-			}
-			result[key] = tokens
-		}
-	}
-	return result
-}
-
-// positiveRawObjectMember returns a top-level object member with the exact
-// bytes between its colon and the next delimiter. encoding/json's
-// RawMessage path trims that surrounding whitespace, which is part of the
-// native token contract under test here.
-func positiveRawObjectMember(data []byte, want string) ([]byte, bool, error) {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return nil, false, fmt.Errorf("metadata envelope is not an object")
-	}
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		if err != nil {
-			return nil, false, err
-		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return nil, false, fmt.Errorf("metadata envelope key is not text")
-		}
-		colon := int(decoder.InputOffset())
-		for colon < len(data) && data[colon] != ':' {
-			colon++
-		}
-		if colon == len(data) {
-			return nil, false, fmt.Errorf("metadata envelope member lacks colon")
-		}
-		start := colon + 1
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err != nil {
-			return nil, false, err
-		}
-		end := int(decoder.InputOffset())
-		for end < len(data) && (data[end] == ' ' || data[end] == '\t' || data[end] == '\r' || data[end] == '\n') {
-			end++
-		}
-		if key == want {
-			return append([]byte(nil), data[start:end]...), true, nil
-		}
-	}
-	if _, err := decoder.Token(); err != nil {
-		return nil, false, err
-	}
-	return nil, false, nil
 }

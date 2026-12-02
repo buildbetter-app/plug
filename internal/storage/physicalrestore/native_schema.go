@@ -124,19 +124,3 @@ func bindNativeRowSchema(source SourceBinding, tables []physicalcapture.SchemaTa
 	}
 	return authority, nil
 }
-
-func sameNativeColumns(left, right []dumpformat.NativeDeltaColumn) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i, a := range left {
-		b := right[i]
-		if a.Name != b.Name || a.SQLType != b.SQLType || (a.PrimaryKeyOrdinal == nil) != (b.PrimaryKeyOrdinal == nil) {
-			return false
-		}
-		if a.PrimaryKeyOrdinal != nil && *a.PrimaryKeyOrdinal != *b.PrimaryKeyOrdinal {
-			return false
-		}
-	}
-	return true
-}

@@ -92,7 +92,7 @@ func exerciseImportedIdentityWrites(t *testing.T, engine string, data []byte, so
 	// This fixture fails if its real PostgreSQL cannot start; there is
 	// no optional-driver skip or in-memory substitute for the SQL matrix.
 	store, lease, reopen := openIdentityTarget(t, engine)
-	empty := reverseState(t, store)
+	empty := importStoreState(t, store)
 	if !empty.Meta.Head.IsZero() || len(empty.Records) != 0 {
 		t.Fatal("identity restore requires a fresh target")
 	}
@@ -106,7 +106,7 @@ func exerciseImportedIdentityWrites(t *testing.T, engine string, data []byte, so
 	if p.HistoryMode == driver.RestoreHistoryModeFull && (report.Restored.Head.String() != "8" || !report.Restored.HistoryFloor.IsZero()) {
 		t.Fatalf("complete public history was flattened: %+v", report.Restored)
 	}
-	before := reverseState(t, store)
+	before := importStoreState(t, store)
 	beforeHead, err := before.Meta.Head.Uint64()
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +140,7 @@ func exerciseImportedIdentityWrites(t *testing.T, engine string, data []byte, so
 	created := 0
 	assertPreserved := func() {
 		t.Helper()
-		after := reverseState(t, store)
+		after := importStoreState(t, store)
 		if after.Meta.StoreID != before.Meta.StoreID || after.Meta.Incarnation != before.Meta.Incarnation || after.Meta.HistoryFloor != before.Meta.HistoryFloor || after.Meta.Head != model.Natural64(beforeHead+uint64(created)) || len(after.Records) != len(before.Records)+created {
 			t.Fatalf("creation changed restore identity/floor or published extra rows/revisions: %+v created=%d rows=%d", after.Meta, created, len(after.Records))
 		}
@@ -194,7 +194,7 @@ func exerciseImportedIdentityWrites(t *testing.T, engine string, data []byte, so
 	}
 	created++
 	assertPreserved()
-	beforeReplay := reverseState(t, store)
+	beforeReplay := importStoreState(t, store)
 	foundChild := false
 	for _, row := range beforeReplay.Records {
 		if row.Ref.ID == child {
@@ -209,16 +209,16 @@ func exerciseImportedIdentityWrites(t *testing.T, engine string, data []byte, so
 		t.Fatal("public child create did not persist its returned identity")
 	}
 	replay, err := writer.ApplyWithOutcome(ctx, p.Admission.Actor, changes, meta)
-	if err != nil || !replay.Replayed || !reflect.DeepEqual(replay.Commit, commit) || !reflect.DeepEqual(beforeReplay, reverseState(t, store)) {
+	if err != nil || !replay.Replayed || !reflect.DeepEqual(replay.Commit, commit) || !reflect.DeepEqual(beforeReplay, importStoreState(t, store)) {
 		t.Fatalf("child replay consumed another identity or changed restored state: %+v %v", replay, err)
 	}
 	store, lease = reopen()
-	if !reflect.DeepEqual(beforeReplay, reverseState(t, store)) {
+	if !reflect.DeepEqual(beforeReplay, importStoreState(t, store)) {
 		t.Fatal("reopen changed restored state or the first public child")
 	}
 	writer = pipeline.New(store, lease, options...)
 	replay, err = writer.ApplyWithOutcome(ctx, p.Admission.Actor, changes, meta)
-	if err != nil || !replay.Replayed || !reflect.DeepEqual(replay.Commit, commit) || !reflect.DeepEqual(beforeReplay, reverseState(t, store)) {
+	if err != nil || !replay.Replayed || !reflect.DeepEqual(replay.Commit, commit) || !reflect.DeepEqual(beforeReplay, importStoreState(t, store)) {
 		t.Fatalf("reopened writer did not retain child replay: %+v %v", replay, err)
 	}
 	second, err := writer.Apply(ctx, p.Admission.Actor, changes, model.WriteMeta{Method: "tx.apply", Project: "demo", IdempotencyKey: hashBytes([]byte("identity-child-after-reopen"))})
@@ -234,7 +234,7 @@ func exerciseImportedIdentityWrites(t *testing.T, engine string, data []byte, so
 	}
 	created++
 	assertPreserved()
-	after := reverseState(t, store)
+	after := importStoreState(t, store)
 	retained := make(map[string]driver.Record, len(after.Records))
 	for _, row := range after.Records {
 		retained[row.Ref.ID] = row
@@ -388,7 +388,7 @@ func identityPostgresDSN(t *testing.T) string {
 func assertImportedIdentityEvidence(t *testing.T, store driver.Store, source *dumpformat.Archive) {
 	t.Helper()
 	ctx := context.Background()
-	state := reverseState(t, store)
+	state := importStoreState(t, store)
 	r, err := store.Read(ctx, driver.View{Incarnation: state.Meta.Incarnation})
 	if err != nil {
 		t.Fatal(err)

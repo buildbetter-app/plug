@@ -11,8 +11,6 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/core/restore"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
@@ -22,12 +20,12 @@ import (
 // This reuses the labelled driver fixture from history_test.go. Its raw JSON
 // key order, null and wide integer are intentional byte-level oracles; this is
 // not evidence of a canonical Beads producer or native full-history replay.
-func TestNativeReversePartialHistoryBytesAndOrderAfterCloseReopen(t *testing.T) {
+func TestPartialHistoryBytesAndOrderAfterCloseReopen(t *testing.T) {
 	ctx := context.Background()
 	when := time.Date(2026, 11, 3, 0, 0, 0, 123456789, time.UTC)
 	for _, engine := range []string{"sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			open := persistentReverseOpener(t, engine)
+			open := persistentHistoryOpener(t, engine)
 			store := open()
 			defer func() { _ = store.Close() }()
 			tx, lease := begin(t, store)
@@ -52,11 +50,7 @@ func TestNativeReversePartialHistoryBytesAndOrderAfterCloseReopen(t *testing.T) 
 				t.Fatal(err)
 			}
 
-			before := assertReverseFixtureHistory(t, store, p, when)
-			assertNativeReverseUnsupported(t, store, before.Meta)
-			if after := assertReverseFixtureHistory(t, store, p, when); !reflect.DeepEqual(after, before) {
-				t.Fatal("native reverse boundary changed durable history before close")
-			}
+			before := assertReopenedFixtureHistory(t, store, p, when)
 			closed := store
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
@@ -65,25 +59,21 @@ func TestNativeReversePartialHistoryBytesAndOrderAfterCloseReopen(t *testing.T) 
 			if store == closed {
 				t.Fatal("reopen reused the closed store handle")
 			}
-			if reopened := assertReverseFixtureHistory(t, store, p, when); !reflect.DeepEqual(reopened, before) {
+			if reopened := assertReopenedFixtureHistory(t, store, p, when); !reflect.DeepEqual(reopened, before) {
 				t.Fatal("physical reopen changed exact bodies, versions, changesets or floor")
-			}
-			assertNativeReverseUnsupported(t, store, before.Meta)
-			if after := assertReverseFixtureHistory(t, store, p, when); !reflect.DeepEqual(after, before) {
-				t.Fatal("native reverse boundary changed durable history after reopen")
 			}
 		})
 	}
 }
 
-type reverseFixtureHistory struct {
+type reopenedFixtureHistory struct {
 	Meta       driver.Meta
 	Rows       []driver.Record
 	Versions   []driver.Version
 	Changesets []model.Changeset
 }
 
-func assertReverseFixtureHistory(t *testing.T, store driver.Store, p driver.RestoreImportProfile, when time.Time) reverseFixtureHistory {
+func assertReopenedFixtureHistory(t *testing.T, store driver.Store, p driver.RestoreImportProfile, when time.Time) reopenedFixtureHistory {
 	t.Helper()
 	ctx := context.Background()
 	meta, err := store.Meta(ctx)
@@ -181,63 +171,11 @@ func assertReverseFixtureHistory(t *testing.T, store driver.Store, p driver.Rest
 	if extra, err := r.Changesets(ctx, cursor, 1); err != nil || len(extra) != 0 {
 		t.Fatalf("unexpected changeset after final receipt: %+v %v", extra, err)
 	}
-	return reverseFixtureHistory{Meta: meta, Rows: page.Items, Versions: versions, Changesets: changesets}
+	return reopenedFixtureHistory{Meta: meta, Rows: page.Items, Versions: versions, Changesets: changesets}
 }
 
-type reverseWriteCounter struct {
-	driver.Store
-	writes int
-}
-
-func (s *reverseWriteCounter) ReadCheckpointInventory(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
-	capability, ok := s.Store.(driver.CheckpointInventoryStore)
-	if !ok {
-		return nil, driver.ErrUnsupported
-	}
-	return capability.ReadCheckpointInventory(ctx, view)
-}
-
-func (s *reverseWriteCounter) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
-	s.writes++
-	return s.Store.Write(ctx, lease)
-}
-
-func assertNativeReverseUnsupported(t *testing.T, store driver.Store, meta driver.Meta) {
-	t.Helper()
-	ctx := context.Background()
-	guard := &reverseWriteCounter{Store: store}
-	data, manifest, err := restore.Dump(ctx, guard, "full")
-	var truncated driver.ErrTruncated
-	if !errors.As(err, &truncated) || truncated.Floor != meta.HistoryFloor || len(data) != 0 || !reflect.DeepEqual(manifest, dumpformat.Manifest{}) {
-		t.Fatalf("full dump hid its retained floor or produced partial output: %+v %v", manifest, err)
-	}
-	data, manifest, err = restore.Dump(ctx, guard, "head")
-	if err != nil {
-		t.Fatal(err)
-	}
-	archive, err := dumpformat.Read(bytes.NewReader(data))
-	if err != nil || !archive.Native() || archive.Manifest().Scope != "plug-native-store" || manifest.NativeHead != meta.Head.String() || manifest.RecordCount != 2 || manifest.VersionCount != 2 || manifest.ChangesetCount != 0 {
-		t.Fatalf("native head fixture is not valid: %+v %v", manifest, err)
-	}
-	result, err := reverseconverter.ConvertArchive(data)
-	var refused *reverseconverter.Refusal
-	if !errors.As(err, &refused) || !reflect.DeepEqual(refused.Reasons, []string{"unsupported plug-dump manifest"}) || len(result.JSONL) != 0 || result.Digest != "" || result.Report.OutputDigest != "" || refused.Report.OutputDigest != "" {
-		t.Fatalf("unsupported native profile escaped the typed no-output boundary: %+v %v", result, err)
-	}
-	live, err := converterroundtrip.ReverseRestored(ctx, guard)
-	var liveRefusal converterroundtrip.ReverseRefusal
-	if !errors.As(err, &liveRefusal) || liveRefusal.Reason != "missing_source_evidence" || len(live.Result.JSONL) != 0 || live.Result.Digest != "" || live.Result.Report.OutputDigest != "" {
-		t.Fatalf("native store was treated as an imported-source profile: %+v %v", live, err)
-	}
-	if guard.writes != 0 {
-		t.Fatalf("read-only reverse boundary opened %d write transactions", guard.writes)
-	}
-}
-
-// The unchanged public SQLSource fixture has a proven partial range. This
-// checks Plug persistence and live head-state conversion, not Beads reimport
-// or canonical native-producer qualification.
-func TestPublicSourceLiveReverseAfterCloseReopen(t *testing.T) {
+// The unchanged public SQLSource fixture has a proven partial range.
+func TestPublicSourceHistoryAfterCloseReopen(t *testing.T) {
 	ctx := context.Background()
 	data, archive := doltProducerFixture(t)
 	for _, engine := range []string{"sqlite", "postgres"} {
@@ -252,10 +190,10 @@ func TestPublicSourceLiveReverseAfterCloseReopen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			open := persistentReverseOpener(t, engine)
+			open := persistentHistoryOpener(t, engine)
 			store := open()
 			defer func() { _ = store.Close() }()
-			lease, err := store.Lease(ctx, "reverse-public-reopen", driver.LeaseTTL)
+			lease, err := store.Lease(ctx, "public-source-reopen", driver.LeaseTTL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -267,7 +205,7 @@ func TestPublicSourceLiveReverseAfterCloseReopen(t *testing.T) {
 			if err := lease.Release(ctx); err != nil {
 				t.Fatal(err)
 			}
-			before := assertPublicReverseReopen(t, store, data, archive, report.Restored)
+			assertPublicSourceReopen(t, store, data, archive, report.Restored)
 			closed := store
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
@@ -276,15 +214,12 @@ func TestPublicSourceLiveReverseAfterCloseReopen(t *testing.T) {
 			if store == closed {
 				t.Fatal("reopen reused the closed public-source handle")
 			}
-			after := assertPublicReverseReopen(t, store, data, archive, report.Restored)
-			if !reflect.DeepEqual(after, before) {
-				t.Fatal("physical reopen changed public reverse bytes, digest, snapshot or loss disclosure")
-			}
+			assertPublicSourceReopen(t, store, data, archive, report.Restored)
 		})
 	}
 }
 
-func assertPublicReverseReopen(t *testing.T, store driver.Store, data []byte, archive *dumpformat.Archive, want driver.Meta) converterroundtrip.LiveReverse {
+func assertPublicSourceReopen(t *testing.T, store driver.Store, data []byte, archive *dumpformat.Archive, want driver.Meta) {
 	t.Helper()
 	ctx := context.Background()
 	meta, err := store.Meta(ctx)
@@ -301,22 +236,12 @@ func assertPublicReverseReopen(t *testing.T, store driver.Store, data []byte, ar
 	if err != nil || !bytes.Equal(envelope, data) {
 		t.Fatalf("public source lost its exact validated envelope: %v", err)
 	}
-	guard := &reverseWriteCounter{Store: store}
-	result, err := converterroundtrip.ReverseRestored(ctx, guard)
-	if err != nil || len(result.Result.JSONL) == 0 || result.Result.Digest == "" || result.Result.Report.OutputDigest != result.Result.Digest || len(result.Result.Report.LostPostSwitchHistory) == 0 || result.Snapshot.At == nil || *result.Snapshot.At != meta.Head || result.Snapshot.Incarnation != meta.Incarnation {
-		t.Fatalf("public partial source live reverse failed: %+v %v", result, err)
-	}
-	if guard.writes != 0 {
-		t.Fatal("public source reverse opened a write transaction")
-	}
-	return result
 }
 
-// Both calls return distinct handles to the same disposable persistent store.
 // The existing TestMain owns the PostgreSQL server and database cleanup.
-func persistentReverseOpener(t *testing.T, engine string) func() driver.Store {
+func persistentHistoryOpener(t *testing.T, engine string) func() driver.Store {
 	t.Helper()
-	dsn := filepath.Join(t.TempDir(), "reverse.db")
+	dsn := filepath.Join(t.TempDir(), "history.db")
 	if engine == "postgres" {
 		dsn = newPostgresDatabase(t)
 	}

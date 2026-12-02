@@ -15,7 +15,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -147,7 +146,7 @@ func b07OpaquePublic(t *testing.T, engine string, native map[string]string) {
 }
 
 // The archive is a declared authored shape control. Captured native tokens may
-// be supplied to this real import/reverse route, but it invents no native history.
+// be supplied to this real import route, but it invents no native history.
 func b07OpaqueArchive(t *testing.T, tokens map[string]string, configure ...func(map[string][]byte, map[string]any)) []byte {
 	t.Helper()
 	root := os.Getenv("PLUG_SOURCE_MODULE_ROOT")
@@ -317,56 +316,12 @@ func b07OpaqueImport(t *testing.T, engine string, tokens map[string]string) {
 	h.quiet(before, "imported-readd", h.call("bead.link", "imported-readd", map[string]any{"from": from, "to": to, "kind": "custom kind"}))
 	h.reopen()
 	before = h.snapshot()
-	reversed, e := converterroundtrip.ReverseRestoredWithOptions(h.ctx, h.runtime.Store, reverseconverter.Options{All: true})
-	if e != nil {
-		t.Fatal(e)
+	m = h.metadata(from, to)
+	if m == nil || !reflect.DeepEqual(m.NativeExtensions, want) {
+		t.Fatal("replayed link changed the retained opaque edge tokens after reopen")
 	}
 	h.same(before)
-	if e := os.WriteFile(filepath.Join(h.root, "reverse.jsonl"), reversed.Result.JSONL, 0600); e != nil {
-		t.Fatal(e)
-	}
-	found := false
-	decoder := json.NewDecoder(bytes.NewReader(reversed.Result.JSONL))
-	for {
-		var row struct {
-			ID           string                       `json:"id"`
-			Dependencies []map[string]json.RawMessage `json:"dependencies"`
-		}
-		e := decoder.Decode(&row)
-		if e == io.EOF {
-			break
-		}
-		if e != nil {
-			t.Fatal(e)
-		}
-		if row.ID != from.ID {
-			continue
-		}
-		for _, dep := range row.Dependencies {
-			if b07Text(t, dep["depends_on_id"]) != to.ID {
-				continue
-			}
-			found = true
-			for key, token := range want {
-				field := strings.TrimPrefix(key, "beads.")
-				got := dep[field]
-				if field == "metadata" {
-					var envelope map[string]json.RawMessage
-					if e := json.Unmarshal([]byte(b07Text(t, dep["metadata"])), &envelope); e != nil {
-						t.Fatal(e)
-					}
-					got = envelope["_plug_metadata"]
-				}
-				if string(got) != token {
-					t.Fatalf("reverse token %s changed: %q != %q", key, got, token)
-				}
-			}
-		}
-	}
-	if !found {
-		t.Fatal("reverse edge missing")
-	}
-	b07JSON(t, filepath.Join(h.root, "import-reverse-outcomes.json"), map[string]any{"archive_sha256": archive.SHA256(), "reverse_sha256": reversed.Result.Digest, "tokens": want, "source": "authored archive with supplied raw tokens; no source history"})
+	b07JSON(t, filepath.Join(h.root, "import-outcomes.json"), map[string]any{"archive_sha256": archive.SHA256(), "tokens": want, "source": "authored archive with supplied raw tokens; no source history"})
 }
 
 func b07RestoreArchive(t *testing.T, h *b07Host, raw []byte) {

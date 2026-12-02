@@ -34,7 +34,7 @@ type importedMemoryWriteState struct {
 func importedMemoryWriteSnapshot(t *testing.T, store driver.Store, lease driver.ActiveLease, refs []model.Ref, scopes []importedMemoryWriteScope, namespaces []string) importedMemoryWriteState {
 	t.Helper()
 	ctx := context.Background()
-	core := reverseState(t, store)
+	core := importStoreState(t, store)
 	s := importedMemoryWriteState{Meta: core.Meta, Records: core.Records, Versions: map[string]driver.Page[driver.Version]{}, Derived: map[driver.DerivedTable][]driver.DerivedRow{}, Receipts: map[string]*driver.IdempotencyRecord{}, Checkpoints: map[string]driver.Checkpoint{}}
 	var r driver.Reader
 	var joint driver.SourcePlaneSnapshot
@@ -106,7 +106,7 @@ func TestImportedMemoryWritesPreserveSourceEnvelopesAllDrivers(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			data := authoredMixedMemoryFixture(t)
 			if mode == "joint" {
-				data = authoredMixedMemoryFixtureFrom(t, sourceReverseFixture(t, false))
+				data = authoredMixedMemoryFixtureFrom(t, distinctSourceFixture(t, false))
 			}
 			for _, engine := range []string{"memory", "sqlite", "postgres"} {
 				t.Run(engine, func(t *testing.T) {
@@ -114,7 +114,7 @@ func TestImportedMemoryWritesPreserveSourceEnvelopesAllDrivers(t *testing.T) {
 					store, lease, reopen := openIdentityTarget(t, engine)
 					var profile driver.RestoreImportProfile
 					if mode == "joint" {
-						profile = sourceReverseProfile(t, data, store, lease, false)
+						profile = distinctSourceProfile(t, data, store, lease, false)
 					} else {
 						profile, _ = admittedImportProfile(t, data)
 					}
@@ -186,7 +186,7 @@ func TestImportedMemoryWritesPreserveSourceEnvelopesAllDrivers(t *testing.T) {
 					}
 					bind()
 					refs := []model.Ref{model.RefByID("b13-after-import", model.Natural64(0))}
-					for _, row := range reverseState(t, store).Records {
+					for _, row := range importStoreState(t, store).Records {
 						refs = append(refs, row.Ref)
 					}
 					var scopes []importedMemoryWriteScope
@@ -279,7 +279,7 @@ func TestImportedMemoryWritesPreserveSourceEnvelopesAllDrivers(t *testing.T) {
 						decode(t, reply.Result, &history)
 						var got pipeline.MemoryDocument
 						decode(t, history.Body, &got)
-						if got.ID != "b13-after-import" || got.Key != params["key"] || got.Content != params["content"] || !sameReverseJSON(got.Metadata, params["metadata"]) {
+						if got.ID != "b13-after-import" || got.Key != params["key"] || got.Content != params["content"] || !sameImportJSON(got.Metadata, params["metadata"]) {
 							t.Fatalf("canonical memory history lost exact public values: %+v", got)
 						}
 					}

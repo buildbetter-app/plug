@@ -3,7 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_binary")
 go_library(
     name = "native-physical-restore_lib",
     tags = ["manual"],
-    srcs = ["main.go", "undo.go"],
+    srcs = ["main.go"],
     importpath = "github.com/buildbetter-app/plugs/tools/native-physical-restore",
     visibility = ["//visibility:private"],
     deps = ["//internal/storage/physicalcapture", "//internal/storage/physicalrestore"],
@@ -14,4 +14,3 @@ go_binary(
     embed = [":native-physical-restore_lib"],
     visibility = ["//visibility:public"],
 )
-

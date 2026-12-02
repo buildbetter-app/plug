@@ -4,7 +4,6 @@ _DEPS = [
     "//internal/core/dumpformat",
     "//internal/core/model",
     "//internal/core/pipeline",
-    "//internal/core/reverseconverter",
     "//internal/core/service",
     "//internal/integration/converterroundtrip",
     "//internal/storage/driver",
@@ -14,7 +13,8 @@ _DEPS = [
 ]
 
 filegroup(
-    name = "readback_reference_fixtures",
+    # Runtime targets use only the forward fixtures they declare below.
+    name = "reference_fixtures",
     srcs = [
         "testdata/fresh-native/id-style-a-inputs.tar.gz",
         "testdata/fresh-native/id-style-a-inputs.provenance.json",
@@ -37,7 +37,7 @@ filegroup(
 
 go_binary(
     name = "roundtrip",
-    srcs = ["main.go", "beads.go", "beads_refusal.go"],
+    srcs = ["main.go", "postgres.go"],
     importpath = "github.com/buildbetter-app/plugs/tools/roundtrip",
     visibility = ["//visibility:public"],
     deps = _DEPS,
@@ -47,12 +47,28 @@ go_test(
     name = "roundtrip_test",
     size = "large",
     tags = ["local", "requires-network"],
-    srcs = ["main.go", "beads.go", "beads_refusal.go", "beads_typed.go", "beads_fresh.go", "beads_fresh_inputs.go", "beads_fresh_archive.go", "beads_fresh_id.go", "main_test.go", "beads_test.go", "beads_refusal_test.go", "beads_typed_test.go", "beads_fresh_test.go", "beads_fresh_inputs_test.go", "beads_fresh_archive_test.go", "beads_fresh_id_test.go"],
+    srcs = [
+        "beads_fresh.go",
+        "beads_fresh_archive.go",
+        "beads_fresh_archive_test.go",
+        "beads_fresh_id.go",
+        "beads_fresh_id_test.go",
+        "beads_fresh_inputs.go",
+        "beads_fresh_inputs_test.go",
+        "beads_fresh_test.go",
+        "beads_typed.go",
+        "beads_typed_test.go",
+        "main.go",
+        "main_test.go",
+        "postgres.go",
+        "postgres_test.go",
+        "source_tools_test.go",
+    ],
     data = [
         "testdata/fresh-native/recipe-profile.json",
         "//internal/integration/converterroundtrip:public_source_fixtures",
         "//internal/integration/offlinehistory:lexicon_files",
-    ] + glob(["testdata/readback-8f19/*"]) + ["testdata/fresh-native/id-style-a-inputs.tar.gz", "testdata/fresh-native/id-style-a-inputs.provenance.json"],
+    ] + ["testdata/fresh-native/id-style-a-inputs.tar.gz", "testdata/fresh-native/id-style-a-inputs.provenance.json"],
     deps = _DEPS,
 )
 
@@ -62,7 +78,18 @@ go_test(
     name = "fresh_same_run_native_test",
     size = "enormous",
     timeout = "eternal",
-    srcs = ["main.go", "beads.go", "beads_refusal.go", "beads_typed.go", "beads_fresh.go", "beads_fresh_inputs.go", "beads_fresh_archive.go", "beads_fresh_id.go", "beads_runtime_test.go", "beads_native_regression_test.go", "beads_typed_runtime_test.go", "beads_fresh_runtime_test.go", "beads_fresh_server_runtime_test.go", "beads_fresh_record_runtime_test.go", "beads_fresh_compose_runtime_test.go"],
+    srcs = [
+        "beads_fresh.go",
+        "beads_fresh_archive.go",
+        "beads_fresh_compose_runtime_test.go",
+        "beads_fresh_id.go",
+        "beads_fresh_inputs.go",
+        "beads_fresh_record_runtime_test.go",
+        "beads_fresh_runtime_test.go",
+        "beads_fresh_server_runtime_test.go",
+        "public_native_inputs_test.go",
+        "source_tools_test.go",
+    ],
     args = ["-test.run=^TestFreshSameRunIDStyleATwelveFixtures$$"],
     data = [
         "testdata/public-companion-profile.json",
@@ -75,8 +102,6 @@ go_test(
         "//internal/integration/converterroundtrip:converterroundtrip_test",
         "testdata/fresh-native/beads-ef3f15.tar.gz",
         "testdata/fresh-native/beads-ef3f15.git-tree",
-        "testdata/typed-reader/beads-e25cf4.tar.gz",
-        "testdata/typed-reader/beads-e25cf4.git-tree",
         "//internal/publicnative:dolt_runtime",
         "//internal/integration/offlinehistory:lexicon_files",
     ] + ["testdata/fresh-native/id-style-a-inputs.tar.gz", "testdata/fresh-native/id-style-a-inputs.provenance.json"],
@@ -86,27 +111,32 @@ go_test(
     },
     env_inherit = ["BAZEL_BIN", "BAZEL_RC", "BAZELISK_HOME", "BAZELISK_VERIFY_SHA256", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_WORKFLOW_REF"],
     tags = ["local", "manual", "requires-network"],
-    deps = _DEPS + ["//internal/publicnative", "@com_github_go_sql_driver_mysql//:mysql"],
+    deps = ["//internal/publicnative", "@com_github_go_sql_driver_mysql//:mysql"],
 )
 
 go_test(
-    name = "public_beads_runtime_test",
+    name = "public_source_runtime_test",
     size = "enormous",
     timeout = "eternal",
-    srcs = ["main.go", "beads.go", "beads_refusal.go", "beads_typed.go", "beads_runtime_test.go", "beads_native_regression_test.go", "beads_typed_runtime_test.go"],
-    args = ["-public-beads-runtime"],
+    srcs = [
+        "beads_native_regression_test.go",
+        "beads_runtime_test.go",
+        "main.go",
+        "main_test.go",
+        "postgres.go",
+        "postgres_test.go",
+        "public_native_inputs_test.go",
+        "source_tools_test.go",
+    ],
+    args = ["-public-source-runtime", "-test.run=^TestPublic(SourceRuntime|BeadsPreparedSourcePinRefusals)$$"],
     data = [
         "testdata/public-companion-profile.json",
-        "testdata/typed-reader/beads-e25cf4.tar.gz",
-        "testdata/typed-reader/beads-e25cf4.git-tree",
-        "//spec/s1-b25-b28:public_recording_protocol",
-        "//spec/s1-b09-native:public_capture_source",
         "//internal/integration/converterroundtrip:public_source_fixtures",
         "//internal/integration/offlinehistory:lexicon_files",
     ],
     tags = ["local", "manual", "requires-network"],
     env_inherit = ["BAZEL_BIN", "BAZEL_RC", "BAZELISK_HOME", "BAZELISK_VERIFY_SHA256", "GITHUB_RUN_ID"],
-    deps = _DEPS + ["//internal/publicnative"],
+    deps = _DEPS,
 )
 
 filegroup(

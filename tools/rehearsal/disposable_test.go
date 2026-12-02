@@ -38,7 +38,7 @@ func TestThreeDisposableRehearsals(t *testing.T) {
 						t.Fatalf("rollback digest is not a SHA-256: %q", digest)
 					}
 				}
-				if !run.Rollback.InputsFrozen || run.Rollback.Software != "WAIT_pinned_bundle_canary_only_no_redeployment" || run.Rollback.Complete != "WAIT_full_image_prompt_plugin_data_rollback_requires_redeployment_and_beads_readback" || run.Rollback.Data != run.Rollback.ReverseConversion {
+				if !run.Rollback.InputsFrozen || run.Rollback.Software != "WAIT_pinned_bundle_canary_only_no_redeployment" || run.Rollback.Complete != "WAIT_full_image_prompt_plugin_data_rollback_requires_redeployment_and_native_readback" || run.Rollback.Data != "WAIT_native_snapshot_recovery_requires_public_readback" {
 					t.Fatalf("rollback boundary changed: %+v", run.Rollback)
 				}
 				for _, row := range run.Shadow.Rows {
@@ -50,9 +50,6 @@ func TestThreeDisposableRehearsals(t *testing.T) {
 					if !strings.HasSuffix(wait, ":latency_target_unset") {
 						t.Fatalf("unexpected comparison issue: %s", wait)
 					}
-				}
-				if run.ReverseConversion != "WAIT_native_head_reverse_profile_refused" {
-					t.Fatalf("reverse boundary changed; independently review before qualification: %s", run.ReverseConversion)
 				}
 			}
 			waits := strings.Join(report.GateWaits, " ")
@@ -99,7 +96,7 @@ func TestDeployableRollbackTransition(t *testing.T) {
 			if err != nil {
 				t.Fatalf("actual transition failed: %v; report=%+v", err, report)
 			}
-			if report.Software != "PASS_digest_verified_old_candidate_old" || report.Complete != "PASS_executable_image_prompt_plugin_data_transition" || report.Data != "PASS_snapshot_restore_public_readback" || !strings.HasPrefix(report.ReverseConversion, "WAIT_") {
+			if report.Software != "PASS_digest_verified_old_candidate_old" || report.Complete != "PASS_executable_image_prompt_plugin_data_transition" || report.Data != "PASS_snapshot_restore_public_readback" {
 				t.Fatalf("qualification boundary: %+v", report)
 			}
 			if !report.InputsFrozen || !report.CandidatePinned || !report.OldToCandidate || !report.CandidatePublicReadback || !report.CandidateStopped || !report.CandidateToOld || !report.RollbackPublicReadback || !report.AtomicReplacements || !report.IncarnationBoundary || !report.CleanupVerified || !report.WrongDigestRefused || !report.PinMismatchRefused {

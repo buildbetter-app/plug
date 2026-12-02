@@ -15,7 +15,6 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -30,7 +29,7 @@ func b07SourceOpaqueTokens() map[string]string {
 
 func b07SourceOpaqueArchive(t *testing.T) []byte {
 	t.Helper()
-	base := sourceReverseFixture(t, true)
+	base := distinctSourceFixture(t, true)
 	return rewriteData(t, func(members map[string][]byte) {
 		reader := tar.NewReader(bytes.NewReader(base))
 		for {
@@ -109,7 +108,7 @@ func TestB07SourcePlaneOpaqueEdgeRoundTrip(t *testing.T) {
 			}
 			write("authored-source.tar", data)
 			store, lease, reopen := openIdentityTarget(t, engine)
-			profile := sourceReverseProfile(t, data, store, lease, true)
+			profile := distinctSourceProfile(t, data, store, lease, true)
 			report, err := RestoreImportWithLease(ctx, bytes.NewReader(data), store, lease, profile)
 			if err != nil {
 				t.Fatal(err)
@@ -117,6 +116,7 @@ func TestB07SourcePlaneOpaqueEdgeRoundTrip(t *testing.T) {
 			if report.SourcePlanes == nil {
 				t.Fatal("source plane import absent")
 			}
+			wantTitles := map[string]string{}
 			snapshot := func() []byte {
 				t.Helper()
 				capability, err := driver.RequireWorkflowCheckpointStore(store, lease)
@@ -149,6 +149,9 @@ func TestB07SourcePlaneOpaqueEdgeRoundTrip(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					if want, present := wantTitles[doc.ID]; present && doc.Fields["title"] != want {
+						t.Fatalf("live core title for %s differs: %v", doc.ID, doc.Fields["title"])
+					}
 					for _, link := range doc.Links {
 						metadata(link.Metadata)
 					}
@@ -162,7 +165,10 @@ func TestB07SourcePlaneOpaqueEdgeRoundTrip(t *testing.T) {
 				var namespace struct {
 					Values map[string]struct {
 						Value struct {
-							Items map[string]struct{ Links, Inbound []relation }
+							Items map[string]struct {
+								Title          string
+								Links, Inbound []relation
+							}
 						}
 					}
 				}
@@ -173,7 +179,10 @@ func TestB07SourcePlaneOpaqueEdgeRoundTrip(t *testing.T) {
 				if !exists || len(state.Value.Items) == 0 {
 					t.Fatal("source workflow checkpoint missing items")
 				}
-				for _, item := range state.Value.Items {
+				for id, item := range state.Value.Items {
+					if want, present := wantTitles[id]; present && item.Title != want {
+						t.Fatalf("live workflow title for %s differs: %s", id, item.Title)
+					}
 					for _, link := range append(item.Links, item.Inbound...) {
 						metadata(link.Metadata)
 					}
@@ -188,47 +197,12 @@ func TestB07SourcePlaneOpaqueEdgeRoundTrip(t *testing.T) {
 			}
 			before := snapshot()
 			write("state-before.json", before)
-			wantTitles := map[string]string{}
 			check := func(label string) {
 				t.Helper()
-				reversed, err := ReverseRestoredWithOptions(ctx, store, reverseconverter.Options{All: true})
-				if err != nil {
-					t.Fatal(err)
-				}
-				write(label+"-reverse.jsonl", reversed.Result.JSONL)
-				current := sourceReverseRows(t, reversed.Result.JSONL)
-				for id, title := range wantTitles {
-					if current[id]["title"] != title {
-						t.Fatalf("mixed public write missing from reverse: %s", id)
-					}
-				}
-				count := 0
-				decoder := json.NewDecoder(bytes.NewReader(reversed.Result.JSONL))
-				for {
-					var issue struct {
-						Dependencies []map[string]json.RawMessage `json:"dependencies"`
-					}
-					if err := decoder.Decode(&issue); err == io.EOF {
-						break
-					} else if err != nil {
-						t.Fatal(err)
-					}
-					for _, dependency := range issue.Dependencies {
-						count++
-						for key, token := range b07SourceOpaqueTokens() {
-							if string(dependency[key]) != token {
-								t.Fatalf("mixed source reverse changed %s token: %s", key, dependency[key])
-							}
-						}
-					}
-				}
-				if count != len(report.Archive.Records("edge")) {
-					t.Fatal("reverse edge census differs")
-				}
 				after := snapshot()
 				write(label+"-state.json", after)
 				if !bytes.Equal(before, after) {
-					t.Fatal("reverse or reopen changed core/source/namespace state")
+					t.Fatal("readback or reopen changed core/source/namespace state")
 				}
 			}
 			check("initial")
@@ -269,6 +243,7 @@ func TestB07SourcePlaneOpaqueEdgeRoundTrip(t *testing.T) {
 			}
 			var commit model.Commit
 			decode(t, first.Result, &commit)
+			wantTitles = map[string]string{"workflow:item/restored": "B07 committed active", "demo-8": "B07 committed durable"}
 			before = snapshot()
 			write("mixed-state.json", before)
 			decode(t, before, &later)
@@ -276,7 +251,6 @@ func TestB07SourcePlaneOpaqueEdgeRoundTrip(t *testing.T) {
 			if err != nil || later.Core.Meta.Head != model.Natural64(head+1) || commit.Revision != later.Core.Meta.Head || later.Namespace.Generation != prior.Namespace.Generation+1 || len(later.Core.Log) != len(prior.Core.Log)+1 || len(commit.Results) != 2 || commit.Results[0].Ref.ID != "workflow:item/restored" || commit.Results[1].Ref.ID != "demo-8" || prior.Core.WriteReceipt != nil || later.Core.WriteReceipt == nil || later.Core.WriteReceipt.ResponsePending {
 				t.Fatal("mixed write did not commit once in both planes with original operation order")
 			}
-			wantTitles = map[string]string{"demo-9": "B07 committed active", "demo-8": "B07 committed durable"}
 			check("mixed-success")
 			oldStore, oldEpoch = store, lease.Epoch()
 			store, lease = reopen()

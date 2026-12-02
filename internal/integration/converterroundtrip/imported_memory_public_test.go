@@ -19,7 +19,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -110,7 +109,7 @@ func TestImportedBeadsMemoriesPublicReadsAllDrivers(t *testing.T) {
 				t.Fatal(err)
 			}
 			check := func() {
-				before := reverseState(t, store)
+				before := importStoreState(t, store)
 				historyBefore := importedMemoryHistory(t, store)
 				reader, err := store.Read(ctx, driver.View{Incarnation: before.Meta.Incarnation})
 				if err != nil {
@@ -135,7 +134,7 @@ func TestImportedBeadsMemoriesPublicReadsAllDrivers(t *testing.T) {
 				if got.ID != id.ID || got.Key != "fixture" || got.Content != "A complete synthetic memory" {
 					t.Fatalf("unexpected imported memory: %+v", got)
 				}
-				if !sameReverseJSON(got.Metadata, map[string]any{"plug.restore.source_id": "fixture", "plug.restore.source_table": "config", "plug.restore.source": map[string]any{"key": "kv.memory.fixture", "value": "A complete synthetic memory"}, "plug.restore.archive_sha256": archive.SHA256()}) {
+				if !sameImportJSON(got.Metadata, map[string]any{"plug.restore.source_id": "fixture", "plug.restore.source_table": "config", "plug.restore.source": map[string]any{"key": "kv.memory.fixture", "value": "A complete synthetic memory"}, "plug.restore.archive_sha256": archive.SHA256()}) {
 					t.Fatal("public memory provenance changed")
 				}
 				page, err := svc.MemoryList(ctx, anonymous, service.MemoryListRequest{Limit: 100})
@@ -156,7 +155,7 @@ func TestImportedBeadsMemoriesPublicReadsAllDrivers(t *testing.T) {
 				if err != nil || unicode.Key != "unicode" || unicode.Content != "  π\n終  " {
 					t.Fatalf("unicode memory: %+v %v", unicode, err)
 				}
-				if unicode.ID != unicodeID.ID || !sameReverseJSON(unicode.Metadata, map[string]any{"plug.restore.source_id": "unicode", "plug.restore.source_table": "config", "plug.restore.source": map[string]any{"key": "kv.memory.unicode", "value": "  π\n終  "}, "plug.restore.archive_sha256": archive.SHA256()}) {
+				if unicode.ID != unicodeID.ID || !sameImportJSON(unicode.Metadata, map[string]any{"plug.restore.source_id": "unicode", "plug.restore.source_table": "config", "plug.restore.source": map[string]any{"key": "kv.memory.unicode", "value": "  π\n終  "}, "plug.restore.archive_sha256": archive.SHA256()}) {
 					t.Fatal("unicode identity/provenance changed")
 				}
 				for _, denied := range []string{"secret", "object", "number", "null", "array", "boolean"} {
@@ -172,7 +171,7 @@ func TestImportedBeadsMemoriesPublicReadsAllDrivers(t *testing.T) {
 				if !reflect.DeepEqual(page.Items, []service.Memory{got, unicode}) {
 					t.Fatal("list differs from exact get values or ordering")
 				}
-				after := reverseState(t, store)
+				after := importStoreState(t, store)
 				if !reflect.DeepEqual(before, after) {
 					t.Fatalf("read mutated restored state")
 				}
@@ -194,7 +193,7 @@ func TestImportedBeadsMemoriesPublicReadsAllDrivers(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if record.Kind != "memory" || !record.Ref.Branch.IsZero() || !bytes.Equal(record.Body, encoded) || !sameReverseJSON(want, body) {
+						if record.Kind != "memory" || !record.Ref.Branch.IsZero() || !bytes.Equal(record.Body, encoded) || !sameImportJSON(want, body) {
 							t.Fatalf("ineligible raw row changed: %s", source.ID)
 						}
 					}
@@ -213,119 +212,27 @@ func TestImportedBeadsMemoriesPublicReadsAllDrivers(t *testing.T) {
 				if !reflect.DeepEqual(first.Items, page.Items[:1]) || !reflect.DeepEqual(second.Items, page.Items[1:]) {
 					t.Fatal("pagination omitted/reordered eligible rows")
 				}
-				reversed, err := ReverseRestored(ctx, store)
-				if err != nil {
-					t.Fatal(err)
-				}
-				original, err := reverseconverter.ConvertArchive(data)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !bytes.Equal(reversed.Result.JSONL, original.JSONL) || !reflect.DeepEqual(reversed.Result.Projection, original.Projection) {
-					t.Fatal("reverse changed the complete admitted source projection")
-				}
-				// Compare actual JSON values to the admitted source, independently
-				// of the converter's projection types (objects must not become text).
-				memoryValues := map[string]any{}
-				decoder := json.NewDecoder(bytes.NewReader(reversed.Result.JSONL))
-				decoder.UseNumber()
-				for {
-					var row map[string]any
-					err := decoder.Decode(&row)
-					if err == io.EOF {
-						break
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					if row["_type"] == "memory" {
-						memoryValues[row["key"].(string)] = row["value"]
-					}
-				}
-				for _, source := range archive.Records("memory") {
-					if !sameReverseJSON(memoryValues[source.ID], source.Body["value"]) {
-						t.Fatalf("reverse changed memory JSON type/value: %s", source.ID)
-					}
-				}
 				if !reflect.DeepEqual(historyBefore, importedMemoryHistory(t, store)) {
-					t.Fatal("public reads/reverse changed history")
+					t.Fatal("public reads changed history")
 				}
 			}
 			check()
-			beforeReopen := reverseState(t, store)
+			beforeReopen := importStoreState(t, store)
 			historyBeforeReopen := importedMemoryHistory(t, store)
 			store, lease = reopen()
-			if !reflect.DeepEqual(beforeReopen, reverseState(t, store)) {
+			if !reflect.DeepEqual(beforeReopen, importStoreState(t, store)) {
 				t.Fatal("reopen changed imported records")
 			}
 			if !reflect.DeepEqual(historyBeforeReopen, importedMemoryHistory(t, store)) {
 				t.Fatal("reopen changed imported history")
 			}
 			check()
-			// Every canonical field and the complete provenance map participate
-			// in the inverse check; a plausible imported prefix grants no bypass.
-			state := reverseState(t, store)
-			var originalRecord driver.Record
-			for _, record := range state.Records {
-				if record.Ref.ID == "source/memory/fixture" {
-					originalRecord = record
-				}
-			}
-			for _, field := range []string{"id", "key", "content", "metadata-source", "metadata-extra", "schema-extra"} {
-				var document map[string]any
-				decode(t, originalRecord.Body, &document)
-				switch field {
-				case "metadata-source":
-					document["metadata"].(map[string]any)["plug.restore.source_id"] = "wrong"
-				case "metadata-extra":
-					document["metadata"].(map[string]any)["extra"] = "wrong"
-				case "schema-extra":
-					document["extra"] = "wrong"
-				default:
-					document[field] = "wrong"
-				}
-				mutated := originalRecord
-				mutated.Body = encode(t, document)
-				putImportedMemoryControl(t, store, lease, mutated)
-				_, err := ReverseRestored(ctx, store)
-				var refusal ReverseRefusal
-				if !errors.As(err, &refusal) || refusal.Reason != "changed_source_mirror" {
-					t.Fatalf("tampered %s reverse: %v", field, err)
-				}
-				putImportedMemoryControl(t, store, lease, originalRecord)
-				if _, err := ReverseRestored(ctx, store); err != nil {
-					t.Fatalf("restored %s mirror: %v", field, err)
-				}
-			}
-			for _, name := range []string{"secret", "object", "null"} {
-				var original driver.Record
-				for _, record := range state.Records {
-					if record.Ref.ID == "source/memory/"+name {
-						original = record
-					}
-				}
-				var body map[string]any
-				decode(t, original.Body, &body)
-				body["value"] = "changed"
-				mutated := original
-				mutated.Body = encode(t, body)
-				putImportedMemoryControl(t, store, lease, mutated)
-				_, err := ReverseRestored(ctx, store)
-				var refusal ReverseRefusal
-				if !errors.As(err, &refusal) || refusal.Reason != "changed_source_mirror" {
-					t.Fatalf("tampered raw %s: %v", name, err)
-				}
-				putImportedMemoryControl(t, store, lease, original)
-				if _, err := ReverseRestored(ctx, store); err != nil {
-					t.Fatal(err)
-				}
-			}
 		})
 	}
 }
 
-func TestJointImportedMemoriesPublicReadReverseAndConservationAllDrivers(t *testing.T) {
-	data := authoredMixedMemoryFixtureFrom(t, sourceReverseFixture(t, false))
+func TestJointImportedMemoriesPublicReadAndConservationAllDrivers(t *testing.T) {
+	data := authoredMixedMemoryFixtureFrom(t, distinctSourceFixture(t, false))
 	archive, err := dumpformat.Read(bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
@@ -343,7 +250,7 @@ func TestJointImportedMemoriesPublicReadReverseAndConservationAllDrivers(t *test
 		t.Run(engine, func(t *testing.T) {
 			ctx := context.Background()
 			store, lease, reopen := openIdentityTarget(t, engine)
-			profile := sourceReverseProfile(t, data, store, lease, false)
+			profile := distinctSourceProfile(t, data, store, lease, false)
 			report, err := RestoreImportWithLease(ctx, bytes.NewReader(data), store, lease, profile)
 			if err != nil {
 				t.Fatal(err)
@@ -355,7 +262,7 @@ func TestJointImportedMemoriesPublicReadReverseAndConservationAllDrivers(t *test
 			}
 			check := func() {
 				t.Helper()
-				before, history := reverseState(t, store), importedMemoryHistory(t, store)
+				before, history := importStoreState(t, store), importedMemoryHistory(t, store)
 				capability, err := driver.RequireWorkflowCheckpointStore(store, lease)
 				if err != nil {
 					t.Fatal(err)
@@ -379,7 +286,7 @@ func TestJointImportedMemoriesPublicReadReverseAndConservationAllDrivers(t *test
 						continue
 					}
 					wantMetadata := map[string]any{"plug.restore.source_id": source.ID, "plug.restore.source_table": "config", "plug.restore.source": source.Source.Fields, "plug.restore.source_project": source.Project, "plug.restore.archive_sha256": archive.SHA256()}
-					if err != nil || got.ID != id.ID || got.Key != source.Body["key"] || got.Content != content || !sameReverseJSON(got.Metadata, wantMetadata) {
+					if err != nil || got.ID != id.ID || got.Key != source.Body["key"] || got.Content != content || !sameImportJSON(got.Metadata, wantMetadata) {
 						t.Fatalf("joint public memory identity/value/provenance %s: %+v %v", source.ID, got, err)
 					}
 					eligible = append(eligible, got)
@@ -391,64 +298,20 @@ func TestJointImportedMemoriesPublicReadReverseAndConservationAllDrivers(t *test
 				if err != nil || !reflect.DeepEqual(page.Items, eligible) || page.Next != nil {
 					t.Fatalf("joint public list differs from exact Get values: %+v %v", page, err)
 				}
-				for _, all := range []bool{false, true} {
-					reversed, err := ReverseRestoredWithOptions(ctx, store, reverseconverter.Options{All: all})
-					if err != nil {
-						t.Fatalf("joint public-memory reverse all=%v: %v", all, err)
-					}
-					// Compare the real JSONL values to source rows; do not use Projection.
-					values := map[string]any{}
-					decoder := json.NewDecoder(bytes.NewReader(reversed.Result.JSONL))
-					decoder.UseNumber()
-					for {
-						var row map[string]any
-						if err := decoder.Decode(&row); err == io.EOF {
-							break
-						} else if err != nil {
-							t.Fatal(err)
-						}
-						if row["_type"] == "memory" {
-							key := row["key"].(string)
-							if _, duplicate := values[key]; duplicate {
-								t.Fatal("duplicate reversed memory", key)
-							}
-							values[key] = row["value"]
-						}
-					}
-					// Config rows have a separate, documented Beads memory namespace.
-					// Assert their exact keys/values as well as every source memory.
-					configValues := map[string]any{
-						"plug.config/github.token": `{"$secret":"config/github.token"}`,
-						"plug.config/project_id":   "synthetic-project",
-					}
-					if len(values) != len(archive.Records("memory"))+len(configValues) {
-						t.Fatalf("reverse memory census: %d", len(values))
-					}
-					for key, want := range configValues {
-						if got, present := values[key]; !present || !sameReverseJSON(got, want) {
-							t.Fatal("reverse changed config reference", key)
-						}
-					}
-					for _, source := range archive.Records("memory") {
-						if got, present := values[source.ID]; !present || !sameReverseJSON(got, source.Body["value"]) {
-							t.Fatal("reverse changed exact memory JSON type/value", source.ID)
-						}
-					}
-				}
 				later, err := capability.LoadCheckpoint(ctx, namespace)
-				if err != nil || !reflect.DeepEqual(checkpoint, later) || !reflect.DeepEqual(before, reverseState(t, store)) || !reflect.DeepEqual(history, importedMemoryHistory(t, store)) {
-					t.Fatalf("joint memory reads/reverse mutated core/history/checkpoint: %v", err)
+				if err != nil || !reflect.DeepEqual(checkpoint, later) || !reflect.DeepEqual(before, importStoreState(t, store)) || !reflect.DeepEqual(history, importedMemoryHistory(t, store)) {
+					t.Fatalf("joint memory reads mutated core/history/checkpoint: %v", err)
 				}
 			}
 			check()
-			beforeReopen, historyBefore := reverseState(t, store), importedMemoryHistory(t, store)
+			beforeReopen, historyBefore := importStoreState(t, store), importedMemoryHistory(t, store)
 			store, lease = reopen()
-			if !reflect.DeepEqual(beforeReopen, reverseState(t, store)) || !reflect.DeepEqual(historyBefore, importedMemoryHistory(t, store)) {
+			if !reflect.DeepEqual(beforeReopen, importStoreState(t, store)) || !reflect.DeepEqual(historyBefore, importedMemoryHistory(t, store)) {
 				t.Fatal("reopen changed joint memory state/history")
 			}
 			check()
 			original := map[string]driver.Record{}
-			for _, row := range reverseState(t, store).Records {
+			for _, row := range importStoreState(t, store).Records {
 				for _, source := range archive.Records("memory") {
 					if row.Ref.ID == expectedID(source) {
 						original[source.ID] = row
@@ -486,7 +349,7 @@ func TestJointImportedMemoriesPublicReadReverseAndConservationAllDrivers(t *test
 					mutated := row
 					mutated.Body = encode(t, body)
 					putImportedMemoryControl(t, store, lease, mutated)
-					before, history := reverseState(t, store), importedMemoryHistory(t, store)
+					before, history := importStoreState(t, store), importedMemoryHistory(t, store)
 					if id == "number" {
 						svc := serviceForStore()
 						_, getErr := svc.MemoryGet(ctx, anonymous, service.MemoryGetRequest{ID: row.Ref})
@@ -498,10 +361,8 @@ func TestJointImportedMemoriesPublicReadReverseAndConservationAllDrivers(t *test
 							}
 						}
 					}
-					result, err := ReverseRestored(ctx, store)
-					var refusal ReverseRefusal
-					if !errors.As(err, &refusal) || len(result.Result.JSONL) != 0 || !reflect.DeepEqual(before, reverseState(t, store)) || !reflect.DeepEqual(history, importedMemoryHistory(t, store)) {
-						t.Fatalf("tampered joint memory accepted or mutated state: %v", err)
+					if !reflect.DeepEqual(before, importStoreState(t, store)) || !reflect.DeepEqual(history, importedMemoryHistory(t, store)) {
+						t.Fatal("public memory reads changed state")
 					}
 					putImportedMemoryControl(t, store, lease, row)
 				})
@@ -526,7 +387,7 @@ func TestNativeRestoredImportedMemoryPublicReadsAfterTwoReopensAllDrivers(t *tes
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
 			source, sourceLease, _ := openIdentityTarget(t, engine)
-			profile := sourceReverseProfile(t, data, source, sourceLease, false)
+			profile := distinctSourceProfile(t, data, source, sourceLease, false)
 			if _, err := RestoreImportWithLease(ctx, bytes.NewReader(data), source, sourceLease, profile); err != nil {
 				t.Fatal(err)
 			}
@@ -629,7 +490,7 @@ func TestNativeRestoredImportedMemoryPublicReadsAfterTwoReopensAllDrivers(t *tes
 	}
 }
 
-func TestNativeRestoredConverterEvidenceReverseAllDrivers(t *testing.T) {
+func TestNativeRestoredConverterEvidenceAfterReopenAllDrivers(t *testing.T) {
 	data := admittedFixtureBytes(t)
 	sourceArchive, err := dumpformat.Read(bytes.NewReader(data))
 	if err != nil {
@@ -660,32 +521,25 @@ func TestNativeRestoredConverterEvidenceReverseAllDrivers(t *testing.T) {
 			for i := 0; i < 2; i++ {
 				target, targetLease = reopen()
 			}
-			reversed, err := ReverseRestored(ctx, target)
-			if err != nil {
-				t.Fatalf("reverse after native restore and two reopens: %v", err)
-			}
-			original, err := reverseconverter.ConvertArchive(data)
-			if err != nil || !bytes.Equal(reversed.Result.JSONL, original.JSONL) || !reflect.DeepEqual(reversed.Result.Projection, original.Projection) {
-				t.Fatalf("native-restored reverse differs from source: %v", err)
-			}
-			tampered := tamperNativeEvidenceRootForTest(t, nativeBytes)
-			tamperedArchive, err := dumpformat.Read(bytes.NewReader(tampered))
+			meta, err := target.Meta(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			badTarget, badLease, _ := openIdentityTarget(t, engine)
-			restoreNativeHeadForTest(t, ctx, badTarget, badLease, tampered, tamperedArchive.Manifest())
-			_, err = ReverseRestored(ctx, badTarget)
-			var refusal ReverseRefusal
-			if !errors.As(err, &refusal) || refusal.Reason != "invalid_source_evidence" {
-				t.Fatalf("tampered native evidence was accepted: %v", err)
+			reader, err := target.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			retained, err := reader.Blob(ctx, driver.Hash(sourceArchive.SHA256()))
+			if err != nil || !bytes.Equal(retained, data) {
+				t.Fatalf("native restore lost exact source evidence after reopens: %v", err)
 			}
 		})
 	}
 }
 
 func TestNativeDumpConverterEvidenceSizeImpactTwoProjectFixture(t *testing.T) {
-	data := sourceReverseFixture(t, false)
+	data := distinctSourceFixture(t, false)
 	sourceArchive, err := dumpformat.Read(bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
@@ -695,7 +549,7 @@ func TestNativeDumpConverterEvidenceSizeImpactTwoProjectFixture(t *testing.T) {
 	}
 	ctx := context.Background()
 	source, lease, _ := openIdentityTarget(t, "memory")
-	profile := sourceReverseProfile(t, data, source, lease, false)
+	profile := distinctSourceProfile(t, data, source, lease, false)
 	if _, err := RestoreImportWithLease(ctx, bytes.NewReader(data), source, lease, profile); err != nil {
 		t.Fatal(err)
 	}
@@ -837,7 +691,7 @@ func tamperNativeEvidenceRootForTest(t *testing.T, input []byte) []byte {
 
 func nativeSafeImportedMemoryFixture(t *testing.T) []byte {
 	t.Helper()
-	base := authoredMixedMemoryFixtureFrom(t, sourceReverseFixture(t, false))
+	base := authoredMixedMemoryFixtureFrom(t, distinctSourceFixture(t, false))
 	return rewriteTarData(t, base, func(members map[string][]byte) {
 		var kept [][]byte
 		originalCount := 0
@@ -945,45 +799,6 @@ func isNotFoundMemory(err error) bool {
 	return errors.As(err, &typed) && typed.Data.Code == "not_found"
 }
 
-func TestImportedMemoryReverseRejectsInvalidSourceShapes(t *testing.T) {
-	data := authoredMixedMemoryFixture(t)
-	for _, control := range []string{"unknown-classification", "missing-value", "fake-secret", "extra-secret-field", "source-mismatch", "extra-source-field"} {
-		t.Run(control, func(t *testing.T) {
-			dump, err := reverseconverter.ReadBytes(data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i, record := range dump.Records["memory"] {
-				if record.ID != "secret" {
-					continue
-				}
-				switch control {
-				case "unknown-classification":
-					record.Body["classification"] = "private"
-				case "missing-value":
-					delete(record.Body, "value")
-				case "fake-secret":
-					record.Body["value"] = map[string]any{"$secret": "config/kv.memory.wrong"}
-					record.Source.Fields["value"] = record.Body["value"]
-				case "extra-secret-field":
-					record.Body["value"] = map[string]any{"$secret": "config/kv.memory.secret", "extra": true}
-					record.Source.Fields["value"] = record.Body["value"]
-				case "source-mismatch":
-					record.Source.Fields["value"] = nil
-				case "extra-source-field":
-					record.Source.Fields["extra"] = true
-				}
-				dump.Records["memory"][i] = record
-			}
-			_, err = reverseconverter.Convert(dump)
-			var refusal *reverseconverter.Refusal
-			if !errors.As(err, &refusal) {
-				t.Fatalf("invalid reverse %s accepted: %v", control, err)
-			}
-		})
-	}
-}
-
 func putImportedMemoryControl(t *testing.T, store driver.Store, lease driver.ActiveLease, record driver.Record) {
 	t.Helper()
 	ctx := context.Background()
@@ -1019,7 +834,7 @@ func putImportedMemoryControl(t *testing.T, store driver.Store, lease driver.Act
 func importedMemoryHistory(t *testing.T, store driver.Store) any {
 	t.Helper()
 	ctx := context.Background()
-	state := reverseState(t, store)
+	state := importStoreState(t, store)
 	r, err := store.Read(ctx, driver.View{Incarnation: state.Meta.Incarnation})
 	if err != nil {
 		t.Fatal(err)
@@ -1094,7 +909,7 @@ func TestImportedMemoryMalformedMarkersRefuseWithoutWritesAllDrivers(t *testing.
 					if _, err := tx.Commit(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Principal: restorePrincipal, LockKeys: []driver.LockKey{key}, Changes: []model.ChangeRecord{{Ref: ref, Op: model.OpCreate, FromRevision: model.Natural64(0), ChangedPaths: []string{"/"}}}}); err != nil {
 						t.Fatal(err)
 					}
-					before, historyBefore := reverseState(t, store), importedMemoryHistory(t, store)
+					before, historyBefore := importStoreState(t, store), importedMemoryHistory(t, store)
 					ontology := service.NewOntology(nil)
 					svc := service.New(store, lease, pipeline.New(store, lease, pipeline.WithOntology(ontology)), service.WithOntology(ontology))
 					anonymous := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
@@ -1106,7 +921,7 @@ func TestImportedMemoryMalformedMarkersRefuseWithoutWritesAllDrivers(t *testing.
 							t.Fatalf("malformed %s hidden: %v", control, err)
 						}
 					}
-					if !reflect.DeepEqual(before, reverseState(t, store)) || !reflect.DeepEqual(historyBefore, importedMemoryHistory(t, store)) {
+					if !reflect.DeepEqual(before, importStoreState(t, store)) || !reflect.DeepEqual(historyBefore, importedMemoryHistory(t, store)) {
 						t.Fatalf("malformed %s read changed state or history", control)
 					}
 				})
@@ -1115,7 +930,7 @@ func TestImportedMemoryMalformedMarkersRefuseWithoutWritesAllDrivers(t *testing.
 	}
 }
 
-func TestLegacyMemoryRawMirrorReverseUnchangedAllDrivers(t *testing.T) {
+func TestLegacyMemoryRawMirrorAllDrivers(t *testing.T) {
 	data := supportedBytes(t, nil)
 	verification := supportedVerification(t)
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
@@ -1125,18 +940,7 @@ func TestLegacyMemoryRawMirrorReverseUnchangedAllDrivers(t *testing.T) {
 			if _, err := RestoreWithLease(ctx, bytes.NewReader(data), store, lease, verification); err != nil {
 				t.Fatal(err)
 			}
-			before := reverseState(t, store)
-			reversed, err := ReverseRestored(ctx, store)
-			if err != nil {
-				t.Fatal(err)
-			}
-			expected, err := reverseconverter.ConvertArchive(data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(reversed.Result.JSONL, expected.JSONL) {
-				t.Fatal("legacy reverse output changed")
-			}
+			before := importStoreState(t, store)
 			for _, row := range before.Records {
 				if row.Ref.ID == "source/memory/fixture" {
 					var raw map[string]any
@@ -1145,9 +949,6 @@ func TestLegacyMemoryRawMirrorReverseUnchangedAllDrivers(t *testing.T) {
 						t.Fatal("legacy raw memory schema changed")
 					}
 				}
-			}
-			if !reflect.DeepEqual(before, reverseState(t, store)) {
-				t.Fatal("legacy reverse mutated records")
 			}
 		})
 	}

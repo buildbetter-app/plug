@@ -11,7 +11,6 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	proof "github.com/buildbetter-app/plugs/internal/integration/b07positive"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -25,7 +24,7 @@ const b11AdmittedWorkflowItemID = "workflow:item/0000000000000000000000000000000
 
 func b11AdmittedProfile(t *testing.T, data []byte, store driver.Store, lease driver.ActiveLease) driver.RestoreImportProfile {
 	t.Helper()
-	profile := sourceReverseProfile(t, data, store, lease, true)
+	profile := distinctSourceProfile(t, data, store, lease, true)
 	plan, err := profile.SourcePlanes.Plan()
 	if err != nil {
 		t.Fatal(err)
@@ -152,19 +151,10 @@ func TestB11AdmittedMixedEdgeMetadataIdentityAndReopen(t *testing.T) {
 				durableKey: tokens(`" {\"wide\":9007199254740993} "`, `null`),
 				activeKey:  tokens(`" {\"wide\":9007199254740993} "`, `""`),
 			}
-			check := func(label string, state proof.State) []byte {
+			check := func(label string, state proof.State) {
 				t.Helper()
 				positiveLiveSourceEdges(t, state, expected, byTarget)
-				reversed, err := ReverseRestoredWithOptions(ctx, store, reverseconverter.Options{All: true})
-				if err != nil {
-					t.Fatal("source reverse refused", err)
-				}
-				proof.Write(t, root, label+"-reverse.jsonl", reversed.Result.JSONL)
-				actual := positiveReverseSourceEdges(t, reversed.Result.JSONL, bySource)
-				if !reflect.DeepEqual(expected, actual) {
-					t.Fatalf("source identity/type/token mismatch: want=%+v got=%+v", positiveEdgeList(expected), positiveEdgeList(actual))
-				}
-				proof.Save(t, root, label+"-edges.json", positiveEdgeList(actual))
+				proof.Save(t, root, label+"-edges.json", positiveEdgeList(expected))
 				for _, edge := range positiveEdgeList(expected) {
 					key, wantTokens := edge.Tuple, edge.Tokens
 					read := call("bead.get", label+"-read-"+key.From, map[string]any{"id": model.RefByID(key.From, model.Natural64(0))}, "")
@@ -193,7 +183,6 @@ func TestB11AdmittedMixedEdgeMetadataIdentityAndReopen(t *testing.T) {
 					}
 				}
 				proof.Same(t, state, capture())
-				return reversed.Result.JSONL
 			}
 			ref := func(id string) model.Ref { return model.RefByID(id, model.Natural64(0)) }
 			metadataText := func(text string) *model.LinkMetadata {
@@ -203,7 +192,7 @@ func TestB11AdmittedMixedEdgeMetadataIdentityAndReopen(t *testing.T) {
 				}
 				return &model.LinkMetadata{NativeExtensions: map[string]string{"beads.metadata": string(token)}}
 			}
-			baseline := check("initial", capture())
+			check("initial", capture())
 			type replayCase struct {
 				label  string
 				params map[string]any
@@ -229,9 +218,7 @@ func TestB11AdmittedMixedEdgeMetadataIdentityAndReopen(t *testing.T) {
 				decode(t, equal.Result, &commit)
 				after := capture()
 				b11EqualSourceRelationEffect(t, before, after, commit, label+"-equal-origin")
-				if !bytes.Equal(baseline, check(label+"-equal-origin", after)) {
-					t.Fatal("semantic re-add rewrote the recorded source image")
-				}
+				check(label+"-equal-origin", after)
 				replays = append(replays, replayCase{label + "-equal-origin", equalParams, equal.Result})
 
 				changed := metadataText(` {"outer":{"n":1.0,"array":[true,null,{"text":"x"}]},"wide":9007199254740993} `)
@@ -241,7 +228,7 @@ func TestB11AdmittedMixedEdgeMetadataIdentityAndReopen(t *testing.T) {
 				after = capture()
 				positiveJoinedEffect(t, before, after, commit, label+"-nested-change", "", "bead.link")
 				expected[key]["beads.metadata"] = changed.NativeExtensions["beads.metadata"]
-				changedReverse := check(label+"-nested-change", after)
+				check(label+"-nested-change", after)
 
 				before = capture()
 				call("bead.link", label+"-retype-refused", params("blocks", nil), "ontology_guard_failed")
@@ -258,11 +245,8 @@ func TestB11AdmittedMixedEdgeMetadataIdentityAndReopen(t *testing.T) {
 				decode(t, equal.Result, &commit)
 				after = capture()
 				b11EqualSourceRelationEffect(t, before, after, commit, label+"-equal-nested")
-				if !bytes.Equal(changedReverse, check(label+"-equal-nested", after)) {
-					t.Fatal("nested semantic equality changed raw origin/type/opaque tokens")
-				}
+				check(label+"-equal-nested", after)
 				replays = append(replays, replayCase{label + "-equal-nested", nestedParams, equal.Result})
-				baseline = changedReverse
 			}
 			before := capture()
 			oldStore, oldEpoch := store, lease.Epoch()
@@ -276,9 +260,7 @@ func TestB11AdmittedMixedEdgeMetadataIdentityAndReopen(t *testing.T) {
 				t.Fatal("source binding/original import receipt changed after reopen", err)
 			}
 			_, server = sourcePublicService(t, store, lease, bound, recovered, &sourcePublicPolicy{})
-			if !bytes.Equal(baseline, check("reopened", before)) {
-				t.Fatal("reopen changed source row identity or lexical values")
-			}
+			check("reopened", before)
 			for _, original := range replays {
 				replay := call("bead.link", original.label, original.params, "")
 				if !replay.Meta.Replayed || !bytes.Equal(original.result, replay.Result) {

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -17,6 +16,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
+	"github.com/buildbetter-app/plugs/internal/storage/physicalcapture"
 	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 )
 
@@ -325,33 +325,71 @@ func TestNativeRowReadbackRefusesIncompleteForeignMalformedSnapshots(t *testing.
 	})
 }
 
-func TestNativeUndoTaggedCellBoundary(t *testing.T) {
-	tests := []struct {
-		in   dumpformat.NativeDeltaCell
-		want Cell
+func TestNativeRowSchemaAuthorityDetachesAndRefusesPartial(t *testing.T) {
+	source := SourceBinding{SHA256: "public-source-binding", Working: &WorkingBinding{Image: Manifest{Tables: []Table{{Name: "ordered", Columns: []Column{{Name: "a", SQLType: "bigint"}, {Name: "b", SQLType: "bigint"}, {Name: "payload", SQLType: "text"}}}}}}}
+	input := func() []physicalcapture.SchemaTable {
+		first, second := uint64(1), uint64(0)
+		return []physicalcapture.SchemaTable{{Name: "ordered", Columns: []physicalcapture.SchemaColumn{
+			{Name: "a", DatabaseTypeName: "bigint", PrimaryKeyOrdinal: &first},
+			{Name: "b", DatabaseTypeName: "bigint", PrimaryKeyOrdinal: &second},
+			{Name: "payload", DatabaseTypeName: "text"},
+		}}}
+	}
+	tables := input()
+	authority, err := bindNativeRowSchema(source, tables)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*tables[0].Columns[0].PrimaryKeyOrdinal = 9
+	tables[0].Columns[0].Name = "changed"
+	tables[0].Name = "changed"
+	columns := authority.columns["ordered"]
+	if authority.sourceSHA256 != source.SHA256 || columns[0].Name != "a" || *columns[0].PrimaryKeyOrdinal != 1 || *columns[1].PrimaryKeyOrdinal != 0 || columns[2].PrimaryKeyOrdinal != nil {
+		t.Fatal("private schema authority aliases its original metadata observation")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func([]physicalcapture.SchemaTable) []physicalcapture.SchemaTable
 	}{
-		{dumpformat.NativeDeltaCell{Kind: "sql-null"}, Cell{Type: "null"}},
-		{dumpformat.NativeDeltaCell{Kind: "string", Value: "null"}, Cell{Type: "string", Data: "null"}},
-		{dumpformat.NativeDeltaCell{Kind: "int64", Value: "9007199254740993"}, Cell{Type: "int64", Data: "9007199254740993"}},
-		{dumpformat.NativeDeltaCell{Kind: "uint64", Value: "18446744073709551615"}, Cell{Type: "uint64", Data: "18446744073709551615"}},
-		{dumpformat.NativeDeltaCell{Kind: "bytes", Value: "AP8="}, Cell{Type: "bytes", Data: "AP8="}},
-		{dumpformat.NativeDeltaCell{Kind: "float32-bits", Value: "80000000"}, Cell{Type: "float32", Data: "-0"}},
-		{dumpformat.NativeDeltaCell{Kind: "float64-bits", Value: "3ff8000000000000"}, Cell{Type: "float64", Data: "1.5"}},
-	}
-	for _, test := range tests {
-		got, err := nativeUndoCell(test.in)
-		if err != nil || got != test.want {
-			t.Fatalf("%s: %+v %v", test.in.Kind, got, err)
-		}
-	}
-	for _, cell := range []dumpformat.NativeDeltaCell{{Kind: "secret-reference", Value: "unavailable"}, {Kind: "string-bytes", Value: "/w=="}, {Kind: "int8", Value: "128"}, {Kind: "float64-bits", Value: "7ff0000000000000"}, {Kind: "float32-bits", Value: "7fc00000"}} {
-		if _, err := nativeUndoCell(cell); err == nil {
-			t.Fatalf("unsupported %s accepted", cell.Kind)
-		}
-	}
-	// Keep the bit-level boundary explicit for signed zero.
-	v, err := decodeCell(Cell{Type: "float64", Data: "-0"})
-	if err != nil || !math.Signbit(v.(float64)) {
-		t.Fatal("negative zero lost")
+		{"missing_table", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable { return tables[:0] }},
+		{"extra_table", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable {
+			return append(tables, tables[0])
+		}},
+		{"wrong_table", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable {
+			tables[0].Name = "unbound"
+			return tables
+		}},
+		{"missing_column", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable {
+			tables[0].Columns = tables[0].Columns[:2]
+			return tables
+		}},
+		{"column_order", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable {
+			tables[0].Columns[0], tables[0].Columns[1] = tables[0].Columns[1], tables[0].Columns[0]
+			return tables
+		}},
+		{"sql_type", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable {
+			tables[0].Columns[0].DatabaseTypeName = "int"
+			return tables
+		}},
+		{"duplicate_key_order", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable {
+			*tables[0].Columns[0].PrimaryKeyOrdinal = 0
+			return tables
+		}},
+		{"missing_key_order", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable {
+			tables[0].Columns[1].PrimaryKeyOrdinal = nil
+			return tables
+		}},
+		{"outside_key_order", func(tables []physicalcapture.SchemaTable) []physicalcapture.SchemaTable {
+			*tables[0].Columns[0].PrimaryKeyOrdinal = 3
+			return tables
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := bindNativeRowSchema(source, tc.change(input()))
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Kind != "native-row-schema" || got.sourceSHA256 != "" || got.columns != nil {
+				t.Fatalf("incomplete/mismatched metadata retained schema authority: %+v %v", got, err)
+			}
+		})
 	}
 }

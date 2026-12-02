@@ -457,12 +457,12 @@ func TestNativeTablesMissingVersionRefusesNamedGapWithoutPublication(t *testing.
 		t.Run(engine, func(t *testing.T) {
 			store, lease, _ := openIdentityTarget(t, engine)
 			plan := nativeHistoryPlan(t, data, store, lease)
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			p := driver.RestoreImportProfile{Admission: driver.RestoreImportAdmission{Mode: "authenticated", Actor: model.PrincipalRef{Kind: "user", ID: "restore-admin"}, Authority: "restore-admin", AdmissionDigest: strings.Repeat("a", 64)}, SourceStoreID: driver.StoreID(plan.SourceStoreID), Method: "offline.restore.import", IdempotencyKey: strings.Repeat("b", 32), ArchiveDigest: plan.ArchiveSHA256, HistoryMode: driver.RestoreHistoryModeFull, HistoryTime: nativeFixtureTime.Format(time.RFC3339Nano)}
 			_, err := BindSourceImport(context.Background(), bytes.NewReader(data), p, plan)
 			var gap dumpformat.IncompleteHistoryError
 			var policy driver.ErrRestoreHistoryRefused
-			if !errors.As(err, &gap) || !errors.As(err, &policy) || gap.Project != "pl" || gap.StoreID != plan.SourceStoreID || gap.First != missing.Sequence || gap.Last != missing.Sequence || gap.CommitID != missing.CommitID || gap.Family != "issues" || gap.Reason != "historical-image-unavailable" || !reflect.DeepEqual(before, reverseState(t, store)) {
+			if !errors.As(err, &gap) || !errors.As(err, &policy) || gap.Project != "pl" || gap.StoreID != plan.SourceStoreID || gap.First != missing.Sequence || gap.Last != missing.Sequence || gap.CommitID != missing.CommitID || gap.Family != "issues" || gap.Reason != "historical-image-unavailable" || !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("native missing image was backfilled, flattened or lost its source gap", err)
 			}
 		})

@@ -132,7 +132,7 @@ func TestB27ImportedParentHierarchyAcrossDrivers(t *testing.T) {
 				defer func() { _ = lease.Release(ctx); _ = store.Close() }()
 			} else {
 				var cleanup func()
-				store, lease, cleanup = openReverseTarget(t, kind)
+				store, lease, cleanup = openImportTarget(t, kind)
 				defer cleanup()
 			}
 			if _, err := RestoreImportWithLease(ctx, bytes.NewReader(data), store, lease, profile); err != nil {
@@ -140,10 +140,6 @@ func TestB27ImportedParentHierarchyAcrossDrivers(t *testing.T) {
 			}
 			parents := map[string]string{"demo-7": "", "demo-7.4": "demo-7", "demo-8": "demo-7.4"}
 			assertImportParents(t, store, parents)
-			before, err := ReverseRestored(ctx, store)
-			if err != nil || bytes.Count(before.Result.JSONL, []byte(`"type":"parent-child"`)) != 2 {
-				t.Fatalf("exact parent reverse: %s %v", before.Result.JSONL, err)
-			}
 			if kind == "sqlite" {
 				if err := lease.Release(ctx); err != nil {
 					t.Fatal(err)
@@ -160,26 +156,17 @@ func TestB27ImportedParentHierarchyAcrossDrivers(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertImportParents(t, store, parents)
-				after, err := ReverseRestored(ctx, store)
-				if err != nil || !bytes.Equal(before.Result.JSONL, after.Result.JSONL) {
-					t.Fatalf("parent reverse changed after reopen: %v", err)
-				}
 			}
 			writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)))
 			meta := model.WriteMeta{Method: "tx.apply", Project: "demo", IdempotencyKey: strings.Repeat("d", 32)}
 			// Reparenting traverses and guards the restored transitive closure;
 			// a scalar-only patch would never discover an incompatible codec.
-			_, err = writer.Apply(ctx, profile.Admission.Actor, model.ChangeSet{Ops: []model.Op{{Kind: model.OpReparent, Reparent: &model.ReparentOp{Target: model.RefByID("demo-8", model.Natural64(0)), Parent: nil}}}}, meta)
+			_, err := writer.Apply(ctx, profile.Admission.Actor, model.ChangeSet{Ops: []model.Op{{Kind: model.OpReparent, Reparent: &model.ReparentOp{Target: model.RefByID("demo-8", model.Natural64(0)), Parent: nil}}}}, meta)
 			if err != nil {
 				t.Fatalf("ordinary reparent after restore: %v", err)
 			}
 			parents["demo-8"] = ""
 			assertImportParents(t, store, parents)
-			state := reverseState(t, store)
-			refused, err := ReverseRestored(ctx, store)
-			if err == nil || !strings.Contains(err.Error(), "changed_source_relationships") || len(refused.Result.JSONL) != 0 || !reflect.DeepEqual(state, reverseState(t, store)) {
-				t.Fatalf("changed parent reverse must refuse without output or mutation: %+v %v", refused, err)
-			}
 		})
 	}
 }
@@ -199,17 +186,17 @@ func TestB27InvalidImportedHierarchyRefusesBeforeWriteAcrossDrivers(t *testing.T
 	}
 	for _, kind := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(kind, func(t *testing.T) {
-			store, lease, cleanup := openReverseTarget(t, kind)
+			store, lease, cleanup := openImportTarget(t, kind)
 			defer cleanup()
 			target := &observedTarget{Store: store}
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			for _, test := range tests {
 				t.Run(test.name, func(t *testing.T) {
 					data := hierarchyImportBytes(t, test.edges)
 					p := profile
 					p.ArchiveDigest = digestBytes(data)
 					_, err := RestoreImportWithLease(context.Background(), bytes.NewReader(data), target, lease, p)
-					if err == nil || !strings.Contains(err.Error(), test.cause) || target.writes != 0 || !reflect.DeepEqual(before, reverseState(t, store)) {
+					if err == nil || !strings.Contains(err.Error(), test.cause) || target.writes != 0 || !reflect.DeepEqual(before, importStoreState(t, store)) {
 						t.Fatalf("invalid hierarchy was not atomically refused before writes: %v, writes=%d", err, target.writes)
 					}
 					if test.name == "missing-parent" {

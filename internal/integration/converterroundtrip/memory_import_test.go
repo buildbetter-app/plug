@@ -69,7 +69,7 @@ func TestImportedSourceMemoryIsReadableWithoutLosingProvenance(t *testing.T) {
 					var body map[string]any
 					decode(t, rows[0].Body, &body)
 					if joint {
-						if !sameReverseJSON(body["source"], source.Source.Fields) || !sameReverseJSON(body["value"], source.Body["value"]) || body["classification"] != source.Body["classification"] {
+						if !sameImportJSON(body["source"], source.Source.Fields) || !sameImportJSON(body["value"], source.Body["value"]) || body["classification"] != source.Body["classification"] {
 							t.Fatal("canonical projection changed raw memory value or source")
 						}
 					} else {
@@ -78,7 +78,7 @@ func TestImportedSourceMemoryIsReadableWithoutLosingProvenance(t *testing.T) {
 							"plug.restore.source": source.Source.Fields, "plug.restore.archive_sha256": archive.SHA256(),
 						}
 						want := map[string]any{"id": ref.ID, "key": source.Body["key"], "content": source.Body["value"], "metadata": metadata}
-						if !sameReverseJSON(body, want) || !sameReverseJSON(got.Metadata, metadata) {
+						if !sameImportJSON(body, want) || !sameImportJSON(got.Metadata, metadata) {
 							t.Fatal("public memory document changed exact source value or provenance")
 						}
 					}
@@ -105,7 +105,7 @@ func TestSourceMemoryJSONProjectionPreservesNumbersAndSecretReferences(t *testin
 		}
 		var decoded any
 		decode(t, []byte(body["content"].(string)), &decoded)
-		if !sameReverseJSON(decoded, value) || !sameReverseJSON(body["value"], value) {
+		if !sameImportJSON(decoded, value) || !sameImportJSON(body["value"], value) {
 			t.Fatal("source memory JSON changed")
 		}
 	}

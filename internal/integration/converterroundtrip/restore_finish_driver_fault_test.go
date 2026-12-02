@@ -163,7 +163,7 @@ func TestAdminRestoreDeadlineAndCancellationAreRetryableAcrossEngines(t *testing
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
 			store, lease, _ := openIdentityTarget(t, engine)
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			target := &restoreFinishFaultStore{Store: store}
 			var presenceFault func(context.Context) error
 			manager := coreRestore.NewManager(target, lease, coreRestore.PresenceVerifierFunc(func(ctx context.Context, _ string, _ string, _ coreRestore.Presence) error {
@@ -268,7 +268,7 @@ func TestAdminRestoreDeadlineAndCancellationAreRetryableAcrossEngines(t *testing
 				return fmt.Errorf("staging reached publication: %w", slow.Err())
 			}
 			call(ctx, "admin.restore.finish", finishKey, finish, "busy")
-			if commitAttempts != 1 || !reflect.DeepEqual(before, reverseState(t, store)) || receipt() != nil {
+			if commitAttempts != 1 || !reflect.DeepEqual(before, importStoreState(t, store)) || receipt() != nil {
 				t.Fatal("deadline did not reach publication or changed durable state")
 			}
 			cancelledFinish, cancelFinish := context.WithCancel(ctx)
@@ -280,7 +280,7 @@ func TestAdminRestoreDeadlineAndCancellationAreRetryableAcrossEngines(t *testing
 				return errors.Join(driver.ErrRestoreBindingMismatch{Field: "receipt"}, sql.ErrTxDone)
 			}
 			call(cancelledFinish, "admin.restore.finish", finishKey, finish, "busy")
-			if commitAttempts != 2 || !reflect.DeepEqual(before, reverseState(t, store)) || receipt() != nil {
+			if commitAttempts != 2 || !reflect.DeepEqual(before, importStoreState(t, store)) || receipt() != nil {
 				t.Fatal("cancellation did not reach publication or changed durable state")
 			}
 			// Exercise an unsettled interrupted COMMIT on a separate session.
@@ -297,7 +297,7 @@ func TestAdminRestoreDeadlineAndCancellationAreRetryableAcrossEngines(t *testing
 			finish["restoreId"] = unresolved.RestoreID
 			call(ctx, "admin.restore.finish", finishKey, finish, "busy")
 			call(ctx, "admin.restore.finish", finishKey, finish, "busy")
-			if commitAttempts != 3 || !reflect.DeepEqual(before, reverseState(t, store)) || receipt() != nil {
+			if commitAttempts != 3 || !reflect.DeepEqual(before, importStoreState(t, store)) || receipt() != nil {
 				t.Fatal("an unknown interrupted COMMIT admitted another write")
 			}
 			expectUnknown = false

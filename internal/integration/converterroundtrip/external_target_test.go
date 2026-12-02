@@ -3,7 +3,6 @@ package converterroundtrip
 import (
 	"bytes"
 	"context"
-	"reflect"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
@@ -40,7 +39,7 @@ func externalImportBytes(t *testing.T, target, kind string) []byte {
 	})
 }
 
-func TestRestoreAndLiveReverseRetainTypedExternalIdentity(t *testing.T) {
+func TestRestoreRetainsTypedExternalIdentity(t *testing.T) {
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
 			for _, test := range []struct{ target, kind string }{
@@ -52,7 +51,7 @@ func TestRestoreAndLiveReverseRetainTypedExternalIdentity(t *testing.T) {
 					ctx := context.Background()
 					data := externalImportBytes(t, test.target, test.kind)
 					profile, archive := admittedImportProfile(t, data)
-					store, lease, cleanup := openReverseTarget(t, engine)
+					store, lease, cleanup := openImportTarget(t, engine)
 					defer cleanup()
 					if _, err := RestoreImportWithLease(ctx, bytes.NewReader(data), store, lease, profile); err != nil {
 						t.Fatal(err)
@@ -80,21 +79,6 @@ func TestRestoreAndLiveReverseRetainTypedExternalIdentity(t *testing.T) {
 					r.Close()
 					if err := pipeline.BuildSourceIndexes(ctx, store, lease); err != nil {
 						t.Fatal(err)
-					}
-					before := reverseState(t, store)
-					reversed, err := ReverseRestored(ctx, store)
-					if err != nil || len(reversed.Result.Projection.Edges) != 1 {
-						t.Fatalf("live reverse: %v", err)
-					}
-					edge := reversed.Result.Projection.Edges[0]
-					if edge.TargetKind != "depends_on_external" || edge.To != test.target || edge.Type != test.kind {
-						t.Fatalf("reverse flattened target: %+v", edge)
-					}
-					if !bytes.Contains(reversed.Result.JSONL, []byte(`"depends_on_external":"`+test.target+`"`)) {
-						t.Fatalf("typed output absent: %s", reversed.Result.JSONL)
-					}
-					if !reflect.DeepEqual(before, reverseState(t, store)) {
-						t.Fatal("reverse mutated store")
 					}
 				})
 			}

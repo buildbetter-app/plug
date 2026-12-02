@@ -142,8 +142,8 @@ func actualOwnVersionProfile(t *testing.T, archive *dumpformat.Archive, data []b
 	duplicate.Key, duplicate.SinkKind, duplicate.Schema = "conflicting", "workflow:item", workflowplugin.SourceStateSchema
 	duplicate.Lifetime = string(plan.Target.Lifetime)
 	conflicting.Dispositions = []driver.SourcePlaneDispositionV1{duplicate, plan.Dispositions[0]}
-	before := reverseState(t, store)
-	if _, err := driver.NewSourcePlaneImportBindingV1(conflicting); !errors.Is(err, driver.ErrUnsupported) || !strings.Contains(err.Error(), "duplicate observed disposition tuple") || !reflect.DeepEqual(before, reverseState(t, store)) {
+	before := importStoreState(t, store)
+	if _, err := driver.NewSourcePlaneImportBindingV1(conflicting); !errors.Is(err, driver.ErrUnsupported) || !strings.Contains(err.Error(), "duplicate observed disposition tuple") || !reflect.DeepEqual(before, importStoreState(t, store)) {
 		t.Fatal("conflicting observed dispositions must refuse unchanged", err)
 	}
 	profile := driver.RestoreImportProfile{Admission: driver.RestoreImportAdmission{Mode: "authenticated", Actor: model.PrincipalRef{Kind: "user", ID: "restore-admin"}, Authority: "restore-admin", AdmissionDigest: strings.Repeat("a", 64)}, SourceStoreID: driver.StoreID(plan.SourceStoreID), Method: "offline.restore.import", IdempotencyKey: strings.Repeat("b", 32), ArchiveDigest: plan.ArchiveSHA256, HistoryMode: driver.RestoreHistoryModeFull, HistoryTime: time.Date(2026, 11, 10, 2, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)}
@@ -188,21 +188,30 @@ func assertActualOwnVersionReceiving(t *testing.T, store driver.Store, profile d
 		t.Fatal(err)
 	}
 	defer r.Close()
-	_, logical, err := recoverSourceImportReader(ctx, r, report.Restored, profile, Verification{ArchiveSHA256: profile.ArchiveDigest, DerivedSHA256: profile.DerivedDigest}, plan, report.RequestHash)
+	recovered, logical, err := recoverSourceImportReader(ctx, r, report.Restored, profile, Verification{ArchiveSHA256: profile.ArchiveDigest, DerivedSHA256: profile.DerivedDigest}, plan, report.RequestHash)
 	if err != nil {
 		t.Fatal("actual committed source-plane recovery", err)
 	}
-	current, err := workflowplugin.InspectSourceReverseImage(logical)
-	if err != nil {
-		t.Fatal("actual current provider readback", err)
-	}
-	if len(current.Entities) != 0 {
-		t.Fatal("archived source row became an invented live target")
+	defer recovered.Archive.ReleaseNativeDecoded()
+	if recovered.SourceOriginSHA256() == "" || recovered.SourceOriginSHA256() != report.SourceOriginSHA256() {
+		t.Fatal("actual current provider origin changed")
 	}
 	var raw struct {
-		Source struct{ Records []driver.SourcePlaneRecordV1 }
+		Items  map[string]json.RawMessage
+		Source struct {
+			Entities []driver.SourcePlaneEntityV1
+			Records  []driver.SourcePlaneRecordV1
+		}
 	}
 	decode(t, logical, &raw)
+	if len(raw.Items) != 0 {
+		t.Fatal("archived source row became an invented live target")
+	}
+	for _, entity := range raw.Source.Entities {
+		if entity.TargetKind == "workflow:item" {
+			t.Fatal("archive-only source row acquired a workflow target")
+		}
+	}
 	wantRecords := mustSourceRecords(t, archive)
 	sort.Slice(wantRecords, func(i, j int) bool { return hashBytes(wantRecords[i].Raw) < hashBytes(wantRecords[j].Raw) })
 	sort.Slice(raw.Source.Records, func(i, j int) bool {
@@ -349,7 +358,7 @@ func TestActualNativeOwnVersionReceivingAcrossThreeDrivers(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					before := reverseState(t, store)
+					before := importStoreState(t, store)
 					namespace := report.SourcePlanes.Providers[0].Provider.Namespace
 					checkpoint, err := capability.LoadCheckpoint(ctx, namespace)
 					if err != nil {
@@ -361,7 +370,7 @@ func TestActualNativeOwnVersionReceivingAcrossThreeDrivers(t *testing.T) {
 						t.Fatal("populated target import must refuse", err)
 					}
 					after, err := capability.LoadCheckpoint(ctx, namespace)
-					if err != nil || !reflect.DeepEqual(checkpoint, after) || !reflect.DeepEqual(before, reverseState(t, store)) {
+					if err != nil || !reflect.DeepEqual(checkpoint, after) || !reflect.DeepEqual(before, importStoreState(t, store)) {
 						t.Fatal("repeat refusal changed core or checkpoint", err)
 					}
 					store, lease = reopen()

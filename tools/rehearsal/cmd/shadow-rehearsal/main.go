@@ -21,7 +21,7 @@ func run() int {
 	kind := flag.String("driver", "sqlite", "memory or sqlite")
 	sha := flag.String("source-sha", "", "full candidate SHA")
 	tree := flag.String("source-tree", "", "full candidate tree")
-	gate := flag.String("gate-evidence", "", "sanitized trusted evidence JSON under /tmp/plug-swarm/work")
+	gate := flag.String("gate-evidence", "", "sanitized trusted evidence JSON, including complete_native_rollback, under /tmp/plug-swarm/work")
 	flag.Parse()
 	if flag.NArg() != 0 || (*local && *gate != "") {
 		fmt.Fprintln(os.Stderr, "choose one preparation or evidence mode")

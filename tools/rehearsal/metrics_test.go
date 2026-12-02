@@ -78,7 +78,7 @@ func completeGateEvidence(t *testing.T, now time.Time) GateEvidence {
 	t.Helper()
 	metrics := measured(t, 10, 0, 100, time.Millisecond, "")
 	end := utcDay(now)
-	e := GateEvidence{SourceSHA: strings.Repeat("a", 40), SourceTree: strings.Repeat("b", 40), ShadowStart: end.AddDate(0, 0, -14), ShadowEnd: end, LatencyTargets: map[string]time.Duration{"bead.ready": 50 * time.Millisecond}, ReferenceBaseline: true, Failover: true, Rollback: true, PlatformSafety: true, AuthenticatedStaging: true}
+	e := GateEvidence{SourceSHA: strings.Repeat("a", 40), SourceTree: strings.Repeat("b", 40), ShadowStart: end.AddDate(0, 0, -14), ShadowEnd: end, LatencyTargets: map[string]time.Duration{"bead.ready": 50 * time.Millisecond}, ReferenceBaseline: true, Failover: true, NativeRollback: true, PlatformSafety: true, AuthenticatedStaging: true}
 	for i := 0; i < 3; i++ {
 		e.Rehearsals = append(e.Rehearsals, Receipt{SourceSHA: e.SourceSHA, SourceTree: e.SourceTree, Digest: strings.Repeat(string(rune('a'+i)), 64), Finished: end.AddDate(0, 0, i-3).Add(23 * time.Hour), Clean: true})
 	}

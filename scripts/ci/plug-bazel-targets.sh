@@ -106,7 +106,7 @@ query_automatic_tests() {
   # Bazel renders list attributes as [tag, tag]. Match whole list items;
   # the first/last-character alternatives cover the surrounding brackets.
   local manual='(^.|, )manual(,|.$)'
-  query "($tests) except (attr(\"tags\", \"$manual\", $tests) except set(//tools/roundtrip:public_beads_runtime_test))"
+  query "($tests) except (attr(\"tags\", \"$manual\", $tests) except set(//tools/roundtrip:public_source_runtime_test))"
 }
 
 full_graph=0

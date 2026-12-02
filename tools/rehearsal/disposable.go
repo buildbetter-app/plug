@@ -37,7 +37,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/composition"
@@ -76,15 +75,13 @@ type PreparedRun struct {
 	Baseline            Metrics   `json:"baseline"`
 	Shadow              Metrics   `json:"shadow"`
 	ComparisonWaits     []string  `json:"comparison_waits"`
-	ReverseConversion   string    `json:"reverse_conversion"`
-	ReverseSeconds      float64   `json:"reverse_attempt_seconds"`
 	SoftwareRollback    string    `json:"software_rollback"`
 	Failover            string    `json:"managed_failover"`
 	Rollback            Rollback  `json:"rollback"`
 }
 
 // Rollback keeps bounded preparation separate from an executed transition.
-// Reverse/reimport qualification belongs to I6, not this native snapshot drill.
+// Data records the status of Plug-native snapshot recovery.
 type Rollback struct {
 	ImageDigest             string               `json:"image_digest"`
 	PromptDigest            string               `json:"prompt_digest"`
@@ -92,7 +89,6 @@ type Rollback struct {
 	DataDumpDigest          string               `json:"data_dump_digest"`
 	InputsFrozen            bool                 `json:"inputs_frozen"`
 	Software                string               `json:"software"`
-	ReverseConversion       string               `json:"reverse_conversion"`
 	Data                    string               `json:"data"`
 	Complete                string               `json:"complete"`
 	CandidatePinned         bool                 `json:"candidate_pinned"`
@@ -482,13 +478,6 @@ func runDisposable(ctx context.Context, kind, root string, index int, seen map[s
 	}
 	digest := sha256.Sum256(post)
 	run.DumpDigest = hex.EncodeToString(digest[:])
-	started := time.Now()
-	_, reverseErr := reverseconverter.ConvertArchive(post)
-	run.ReverseSeconds = time.Since(started).Seconds()
-	run.ReverseConversion = "WAIT_reverse_output_requires_import_readback_and_loss_review"
-	if reverseErr != nil {
-		run.ReverseConversion = "WAIT_native_head_reverse_profile_refused"
-	}
 	run.Rollback, err = rehearseRollback(ctx, root, index, sourceSHA, sourceTree, post, source.rpc)
 	if err != nil {
 		return run, err
@@ -726,27 +715,15 @@ func rehearseRollback(ctx context.Context, root string, index int, sourceSHA, so
 	if _, err := oldService.Call(ctx, "agent.brief", map[string]any{"budgetTokens": 1}, ""); err != nil {
 		return Rollback{}, fmt.Errorf("old disposable canary failed")
 	}
-	_, reverseErr := reverseconverter.ConvertArchive(post)
-	reverseStatus := "WAIT_reverse_output_requires_import_readback_and_loss_review"
-	var refusal *reverseconverter.Refusal
-	switch {
-	case reverseErr == nil:
-		reverseStatus = "WAIT_reverse_output_requires_import_readback_and_loss_review"
-	case errors.As(reverseErr, &refusal):
-		reverseStatus = "WAIT_reverse_conversion_refused"
-	default:
-		reverseStatus = "WAIT_reverse_conversion_unavailable"
-	}
 	return Rollback{
-		ImageDigest:       digests["image.manifest"],
-		PromptDigest:      digests["prompt.manifest"],
-		PluginDigest:      digests["plugin.manifest"],
-		DataDumpDigest:    digests["data.dump"],
-		InputsFrozen:      true,
-		Software:          "WAIT_pinned_bundle_canary_only_no_redeployment",
-		ReverseConversion: reverseStatus,
-		Data:              reverseStatus,
-		Complete:          "WAIT_full_image_prompt_plugin_data_rollback_requires_redeployment_and_beads_readback",
+		ImageDigest:    digests["image.manifest"],
+		PromptDigest:   digests["prompt.manifest"],
+		PluginDigest:   digests["plugin.manifest"],
+		DataDumpDigest: digests["data.dump"],
+		InputsFrozen:   true,
+		Software:       "WAIT_pinned_bundle_canary_only_no_redeployment",
+		Data:           "WAIT_native_snapshot_recovery_requires_public_readback",
+		Complete:       "WAIT_full_image_prompt_plugin_data_rollback_requires_redeployment_and_native_readback",
 	}, nil
 }
 
@@ -2230,8 +2207,7 @@ func runtimeCanary(ctx context.Context, h *ownedRuntime, b RuntimeBundle, observ
 }
 
 // RunDeployableRollback performs only the approved local-on-RunsOn drill.
-// Both editions are built from this same tested SHA/tree; this does not prove
-// compatibility with any historical release or any Beads reverse/reimport.
+// Both editions are built from the same tested SHA/tree.
 func RunDeployableRollback(ctx context.Context, kind, sha, tree string) (Rollback, error) {
 	return runDeployableRollback(ctx, kind, sha, tree, nil)
 }
@@ -2242,7 +2218,6 @@ func runDeployableRollback(ctx context.Context, kind, sha, tree string, fault fu
 	report.Software = "BLOCK"
 	report.Complete = "BLOCK"
 	report.Data = "BLOCK"
-	report.ReverseConversion = "WAIT_I6_public_reverse_reimport_readback"
 	if kind != "memory" && kind != "sqlite" {
 		return report, fmt.Errorf("disposable memory/sqlite required")
 	}
