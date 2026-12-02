@@ -143,6 +143,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if h.cfg.BeforeDispatch != nil {
+		h.cfg.BeforeDispatch(ctx)
+	}
 	response := h.rpc.Dispatch(rpc.WithPrincipal(ctx, identity.Principal()), data)
 	if len(response) == 0 {
 		w.WriteHeader(http.StatusNoContent)

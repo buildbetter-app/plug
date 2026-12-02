@@ -46,11 +46,11 @@ func worker(name string) model.PrincipalRef {
 
 // interceptor is a test-installed callback on a fence or owner hook.
 type interceptor struct {
-	mu       sync.Mutex
-	staged   func(context.Context, publication.FrameInfo)
-	admitted func(context.Context, publication.FrameInfo)
-	dispatch func(context.Context, []string)
-	authed   func(context.Context, publication.Key)
+	mu        sync.Mutex
+	staged    func(context.Context, publication.FrameInfo)
+	admitted  func(context.Context, publication.FrameInfo)
+	dispatch  func(context.Context, []string)
+	admitted2 func(context.Context, []publication.Key)
 }
 
 func (i *interceptor) onStaged(ctx context.Context, info publication.FrameInfo) {
@@ -80,18 +80,19 @@ func (i *interceptor) onDispatch(ctx context.Context, methods []string) {
 	}
 }
 
-func (i *interceptor) onAuthenticated(ctx context.Context, key publication.Key) {
+// onAdmission runs after authentication admission, before dispatch.
+func (i *interceptor) onAdmission(ctx context.Context, keys []publication.Key) {
 	i.mu.Lock()
-	fn := i.authed
+	fn := i.admitted2
 	i.mu.Unlock()
 	if fn != nil {
-		fn(ctx, key)
+		fn(ctx, keys)
 	}
 }
 
-func (i *interceptor) setAuthenticated(fn func(context.Context, publication.Key)) {
+func (i *interceptor) setAdmission(fn func(context.Context, []publication.Key)) {
 	i.mu.Lock()
-	i.authed = fn
+	i.admitted2 = fn
 	i.mu.Unlock()
 }
 
@@ -101,7 +102,7 @@ func (i *interceptor) set(staged, admitted func(context.Context, publication.Fra
 	i.mu.Unlock()
 }
 
-func (i *interceptor) clear() { i.set(nil, nil, nil); i.setAuthenticated(nil) }
+func (i *interceptor) clear() { i.set(nil, nil, nil); i.setAdmission(nil) }
 
 // hostOptions customizes one owner instance.
 type hostOptions struct {
@@ -216,7 +217,7 @@ func (h *host) bind() {
 		Tracer:       h.recorder,
 		FloorTimeout: h.opts.floorTimeout,
 		Issuers:      map[string]ed25519.PublicKey{"v1fence-issuer": h.issuer.Public().(ed25519.PublicKey)},
-		Hooks:        owner.Hooks{BeforeDispatch: h.hooks.onDispatch, AfterAuthentication: h.hooks.onAuthenticated},
+		Hooks:        owner.Hooks{BeforeDispatch: h.hooks.onDispatch, AfterAdmission: h.hooks.onAdmission},
 	})
 	if err != nil {
 		h.t.Fatal(err)

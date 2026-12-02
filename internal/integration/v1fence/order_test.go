@@ -92,6 +92,32 @@ func stoppedEnd(events []publication.Event, stream string) bool {
 	return false
 }
 
+// waitTrace waits until the server-side trace has an event matching match.
+// A client can read a frame's bytes before the server goroutine records the
+// frame's write_end, so order checks wait for it.
+func waitTrace(t *testing.T, recorder *publication.Recorder, match func(publication.Event) bool) []publication.Event {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		events := recorder.Events()
+		for _, event := range events {
+			if match(event) {
+				return events
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected trace event not recorded")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func writeEnd(info publication.FrameInfo) func(publication.Event) bool {
+	return func(event publication.Event) bool {
+		return event.Source == publication.SourceFence && event.Kind == publication.EventWriteEnd && event.Stream == info.Stream && event.Sequence == info.Sequence
+	}
+}
+
 func denyIndex(events []publication.Event, key publication.Key) int {
 	for i, event := range events {
 		if event.Kind == publication.EventDenyInstalled && len(event.Keys) == 1 && event.Keys[0] == key {
@@ -138,7 +164,7 @@ func TestF5Orderings(t *testing.T) {
 			close(gate.release)
 			call := await(t, got)
 			h.hooks.clear()
-			events := recorder.Events()
+			events := waitTrace(t, recorder, writeEnd(info))
 			if call.Status != http.StatusOK || call.BodySHA256 != info.Digest || call.Reply.Error != nil {
 				t.Fatalf("(a) admitted frame after stop: digest %s want %s: %s", call.BodySHA256, info.Digest, describe(call))
 			}
@@ -205,7 +231,7 @@ func TestF5Orderings(t *testing.T) {
 			if !ok || frame.Err != nil || digest(frame.Bytes) != info.Digest || frame.Partial {
 				t.Fatalf("(a watch) admitted frame after stop: ok=%v err=%v digest=%s want %s", ok, frame.Err, digest(frame.Bytes), info.Digest)
 			}
-			events := recorder.Events()
+			events := waitTrace(t, recorder, writeEnd(info))
 			admit, deny, end := traceIndex(events, publication.EventAdmit, info.Stream, info.Sequence), denyIndex(events, publication.CredentialKey(token)), traceIndex(events, publication.EventWriteEnd, info.Stream, info.Sequence)
 			if !(admit >= 0 && deny > admit && end > deny) {
 				t.Fatalf("(a watch) order admit=%d deny=%d write_end=%d", admit, deny, end)
@@ -282,12 +308,12 @@ func TestF5Orderings(t *testing.T) {
 			token := h.issue(worker("f5-b-commit"))
 			reached, release := make(chan struct{}), make(chan struct{})
 			var first atomic.Bool
-			// Pause the first post-authentication pass of the live key, before
-			// dispatch: the commit is prepared only after the stop, so the
-			// native pre-COMMIT fence check must refuse it. Later passes (the
-			// stop itself uses the same credential) are never held.
-			h.hooks.setAuthenticated(func(ctx context.Context, key publication.Key) {
-				if key != publication.CredentialKey(token) || !first.CompareAndSwap(false, true) {
+			// Pause the first request of the live key after authentication
+			// admission and before dispatch: the commit is prepared only after
+			// the stop, so the native pre-COMMIT fence check must refuse it.
+			// Later requests (the stop itself uses the same credential) pass.
+			h.hooks.setAdmission(func(ctx context.Context, keys []publication.Key) {
+				if len(keys) != 1 || keys[0] != publication.CredentialKey(token) || !first.CompareAndSwap(false, true) {
 					return
 				}
 				close(reached)
@@ -300,7 +326,7 @@ func TestF5Orderings(t *testing.T) {
 			select {
 			case <-reached:
 			case <-time.After(20 * time.Second):
-				t.Fatal("(b commit) post-authentication pause not reached")
+				t.Fatal("(b commit) post-admission pause not reached")
 			}
 			// A read during the paused preparation is served normally.
 			bystander := h.issue(readerUser)

@@ -66,8 +66,7 @@ func TestStopProviderRefusesStoppedKeyBeforeAndAfter(t *testing.T) {
 	stops := stopSet{stopped: {Key: stopped, StopID: "stop:1", Lifetime: LifetimeCredential, Term: 1, Sequence: 1}}
 	recorder := &publication.Recorder{}
 	inner := &credentialProvider{}
-	var afterKeys []publication.Key
-	provider, err := newStopProvider(inner, stops, recorder, func(_ context.Context, key publication.Key) { afterKeys = append(afterKeys, key) })
+	provider, err := NewStopProvider(inner, stops, recorder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,9 +78,6 @@ func TestStopProviderRefusesStoppedKeyBeforeAndAfter(t *testing.T) {
 	}
 	if _, err := provider.Authenticate(context.Background(), "token-live"); err != nil {
 		t.Fatalf("live key: %v", err)
-	}
-	if len(afterKeys) != 1 || afterKeys[0] != publication.CredentialKey("token-live") {
-		t.Fatalf("after hook keys = %v", afterKeys)
 	}
 	// A stop that lands while the inner provider verifies is refused by the
 	// After guard.

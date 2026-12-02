@@ -15,9 +15,8 @@ import (
 // stopped key is refused with authn.ErrUnauthenticated before the inner
 // provider runs (Before) and again after it admitted the credential
 // (After), so a stop that commits while the provider is verifying still
-// refuses the request. after, when non-nil, runs once the key passed both
-// checks (a trusted evidence hook); it never runs for a refused request.
-func StopGuards(stops publication.StopSet, tracer publication.Tracer, after func(context.Context, publication.Key)) (authn.Guards, error) {
+// refuses the request.
+func StopGuards(stops publication.StopSet, tracer publication.Tracer) (authn.Guards, error) {
 	if nilValue(stops) {
 		return authn.Guards{}, errors.New("owner: a stop set is required")
 	}
@@ -35,15 +34,8 @@ func StopGuards(stops publication.StopSet, tracer publication.Tracer, after func
 		Before: func(_ context.Context, token string) error {
 			return refuse(publication.CredentialKey(token))
 		},
-		After: func(ctx context.Context, token string, _ model.PrincipalRef, _ *authn.Credential) error {
-			key := publication.CredentialKey(token)
-			if err := refuse(key); err != nil {
-				return err
-			}
-			if after != nil {
-				after(ctx, key)
-			}
-			return nil
+		After: func(_ context.Context, token string, _ model.PrincipalRef, _ *authn.Credential) error {
+			return refuse(publication.CredentialKey(token))
 		},
 	}, nil
 }
@@ -53,14 +45,10 @@ func StopGuards(stops publication.StopSet, tracer publication.Tracer, after func
 // composed host keeps the issuer-verified credential that protected routes
 // resolve (the authn package is unchanged by the owner).
 func NewStopProvider(inner authn.Provider, stops publication.StopSet, tracer publication.Tracer) (authn.Provider, error) {
-	return newStopProvider(inner, stops, tracer, nil)
-}
-
-func newStopProvider(inner authn.Provider, stops publication.StopSet, tracer publication.Tracer, after func(context.Context, publication.Key)) (authn.Provider, error) {
 	if nilValue(inner) {
 		return nil, errors.New("owner: provider and stop set are required")
 	}
-	guards, err := StopGuards(stops, tracer, after)
+	guards, err := StopGuards(stops, tracer)
 	if err != nil {
 		return nil, err
 	}

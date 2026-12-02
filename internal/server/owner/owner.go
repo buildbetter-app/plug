@@ -75,10 +75,11 @@ type Hooks struct {
 	// check, before RPC dispatch, outside every lock. methods lists the
 	// JSON-RPC method names of the request body.
 	BeforeDispatch func(ctx context.Context, methods []string)
-	// AfterAuthentication runs after the wrapped provider admitted a
-	// credential and its stop key was checked, before dispatch, outside
-	// every lock.
-	AfterAuthentication func(ctx context.Context, key publication.Key)
+	// AfterAdmission runs on the JSON-RPC route after authentication
+	// admission (including the stop-set check) and request validation,
+	// immediately before dispatch, outside every lock. keys are the stop
+	// keys bound to the request.
+	AfterAdmission func(ctx context.Context, keys []publication.Key)
 }
 
 // Config is trusted composition-root state for one owner.
@@ -168,12 +169,21 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 		return nil, err
 	}
 	o := &Owner{cfg: config, store: config.Host.Store, lease: config.Host.Lease, fence: fence, registry: config.Registry, tracer: config.Tracer, phase: "new", instance: publication.NewNonce()}
-	provider, err := newStopProvider(config.Host.Provider, fence, config.Tracer, config.Hooks.AfterAuthentication)
+	provider, err := NewStopProvider(config.Host.Provider, fence, config.Tracer)
 	if err != nil {
 		return nil, err
 	}
 	host := config.Host
 	host.Provider = provider
+	if hook := config.Hooks.AfterAdmission; hook != nil {
+		prior := host.HTTP.BeforeDispatch
+		host.HTTP.BeforeDispatch = func(ctx context.Context) {
+			if prior != nil {
+				prior(ctx)
+			}
+			hook(ctx, publication.KeysFrom(ctx))
+		}
+	}
 	host.Fence = fence
 	host.Extensions = append(append([]authzrpc.HostExtension(nil), config.Host.Extensions...), stopExtension{owner: o})
 	comp, err := authzrpc.New(ctx, host)
