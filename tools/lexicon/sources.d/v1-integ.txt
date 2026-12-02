@@ -19,7 +19,13 @@ internal/integration/v1host/views.go
 internal/integration/v1host/watch.go
 internal/integration/v1host/wire.go
 internal/integration/v1host/wire_test.go
+internal/integration/v1vertical/diag_lifecycle_test.go
 internal/integration/v1vertical/h1_engines_test.go
+internal/integration/v1vertical/h2_fixed_reads_test.go
 internal/integration/v1vertical/h3_cold_replay_test.go
 internal/integration/v1vertical/h4_redaction_test.go
 internal/integration/v1vertical/harness_test.go
+internal/integration/v1vertical/typedscope/BUILD.bazel
+internal/integration/v1vertical/typedscope/README.md
+internal/integration/v1vertical/typedscope/main_test.go
+internal/integration/v1vertical/typedscope/typed_scope_test.go

@@ -52,7 +52,7 @@ type harnessCell struct {
 func harnessCells() []harnessCell {
 	return []harnessCell{
 		{"H1-engines", "S4", runH1Engines},
-		{"H2-fixed-reads", "S6", nil},
+		{"H2-fixed-reads", "S6", runH2FixedReads},
 		{"H3-cold-reopen-replay", "S4", runH3ColdReopenReplay},
 		{"H4-redaction", "S4", runH4Redaction},
 	}
@@ -204,6 +204,28 @@ func (s session) zero(t *testing.T, label string, cred *v1host.Credential, metho
 	x := s.call(label, cred, method, params, meta)
 	v1host.RequireZeroWrite(t, label, before, s.digest(t, label, "after"))
 	return x
+}
+
+// zeroAround runs one or more public calls between two digests labelled
+// label and requires a zero write.
+func (s session) zeroAround(t *testing.T, label string, run func()) {
+	t.Helper()
+	before := s.digest(t, label, "before")
+	run()
+	v1host.RequireZeroWrite(t, label, before, s.digest(t, label, "after"))
+}
+
+// writeAround runs one public write between two digests labelled label,
+// requires HTTP 200 with a result and exactly want, and returns the digest
+// after the write.
+func (s session) writeAround(t *testing.T, label string, want v1host.WriteDelta, run func() v1host.Exchange) v1host.StoreDigest {
+	t.Helper()
+	before := s.digest(t, label, "before")
+	x := run()
+	v1host.RequireOK(t, x)
+	after := s.digest(t, label, "after")
+	v1host.RequireWrite(t, label, before, after, want)
+	return after
 }
 
 // write sends one keyed write between two digests, requires a result and

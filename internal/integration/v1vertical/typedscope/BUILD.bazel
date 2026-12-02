@@ -1,0 +1,40 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+# Diagnostic H2T-q6-typed-scope of the V1 harness (not a brief cell): the
+# literal Q6 shape bead.ready countOnly+groupByType after a protected
+# typed-scope migration, on disposable file SQLite and PostgreSQL. TestMain
+# (v1host.RunWithPostgres) starts one labelled disposable PostgreSQL
+# container per run.
+#
+# Tagged "manual" pending request R1: the scoperehearsal library does not
+# list this package in its visibility, so the target cannot be analyzed
+# until //internal/integration/v1vertical/typedscope:__pkg__ is added to
+# go_library(name = "scoperehearsal") in
+# internal/integration/scoperehearsal/BUILD.bazel. Drop "manual" with that
+# change. go test runs it today.
+go_test(
+    name = "typedscope_test",
+    srcs = glob(["*_test.go"]),
+    size = "enormous",
+    tags = [
+        "local",
+        "manual",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/scopemigration",
+        "//internal/core/service",
+        "//internal/integration/scoperehearsal",
+        "//internal/integration/v1host",
+        "//internal/server/authzrpc",
+        "//internal/storage/driver",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

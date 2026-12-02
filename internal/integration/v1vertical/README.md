@@ -28,14 +28,17 @@ CP7 host from `internal/integration/v1host`.
   - Store digests are labelled readback through a separate read-only
     connection.
 
+- `TestDiagnostics` records the opt-in diagnostics on both engines, in suite
+  `v1-vertical-diagnostics` (see Diagnostics). They are not cells.
+
 ## Cells
 
-| Cell | Status in S4 | What it proves |
+| Cell | Landed | What it proves |
 |---|---|---|
-| `H1-engines` | implemented | open, seed, digest, close and cold reopen of each engine |
-| `H2-fixed-reads` | `NOT_RUN` until step S6 | Q4 page, Q6 grouped count, Q5 claim and null |
-| `H3-cold-reopen-replay` | implemented | write, exact-byte replay, changed-payload refusal, cold reopen, replay again |
-| `H4-redaction` | implemented | credential and connection-URL redaction, secret scan |
+| `H1-engines` | S4 | open, seed, digest, close and cold reopen of each engine |
+| `H2-fixed-reads` | S6 | discovery, Q4 pages, Q6 count and type summary, Q5 claim, refusals, null and replays |
+| `H3-cold-reopen-replay` | S4 | write, exact-byte replay, changed-payload refusal, cold reopen, replay again |
+| `H4-redaction` | S4 | credential and connection-URL redaction, secret scan |
 
 Every cell predeclares its steps. A cell is `PASS` only when every step
 passed and it made at least one public exchange.
@@ -68,6 +71,51 @@ policy: the owner may move `issue` from `todo` to `done`.
    owner read is repeated, then the host closes.
 
 Every read in H1 is a zero write.
+
+**H2-fixed-reads.** The V0 B14 fixed-route profile: the default ontology
+plus a `defect` type (a copy of `issue` named "Defect"), no lifecycle
+policy, and the CP7 `view.run` type summary mounted (`MountViews`).
+
+1. `open`. Readback after seeding: head 1, 1 changeset, 0 receipts and
+   1 record (the ontology source).
+2. `create`. The sponsored Agent creates the issues `q-alpha` and `q-beta`
+   and the defect `q-gamma`. Each is exactly one write: head +1, one
+   receipt, one record.
+3. `discovery`. `rpc.methods` is filtered per principal (CP7
+   `checker.Visible`).
+   - The owner sees `bead.ready`, `bead.get`, `view.run` and `view.explain`,
+     but not `bead.claimNext` or `bead.close`.
+   - The worker sees `bead.claimNext` and none of the User reads.
+4. `q4-owner`. The owner's `bead.ready` with limit 2 walks two pages: two
+   beads and a cursor, then one bead without a cursor. The union is the
+   workload in creation order, at the workload head.
+5. `q4-reader`. A User with no grant reads the same three beads. CP7 Read is
+   principal-kind User.
+6. `q6-count`. `bead.ready {"countOnly":true}` returns 3.
+7. `q6-view`. `view.run` with `filter.types [issue, defect]`, `fields []`
+   and `groupBy [type]` returns `{issue:2, defect:1}`.
+8. `q6-grouped-refused`. The literal `bead.ready countOnly+groupByType` is
+   refused `invalid_params` naming `groupByType` on this unmarked host
+   (decision D1; see `typedscope/`).
+9. `q5-claim`. The Agent's `bead.claimNext` of `q-alpha` is one write
+   (head +1, one receipt, no new record). The bead is `in_progress` under a
+   lease whose principal is `agent:v1-worker` sponsored by `user:v1-owner`.
+   That comes from the authenticated key: the request carries only `filter`
+   and `_meta`.
+10. `claim-forbidden`. The owner (a User) and the outsider Agent (its
+    sponsor has no grant) are refused `forbidden`.
+11. `after-claim`. The Q4 page and Q6 count drop the claimed bead. The type
+    summary still counts it, because it is not readiness-aware.
+12. `q5-null`. The next `bead.claimNext` of the same bead returns the
+    cataloged JSON null with a terminal receipt: head +1, one receipt, no
+    change.
+13. `replay-null` and `replay-claim`. The exact bytes of the null and of the
+    claim replay: the original bytes plus `,"_meta":{"replayed":true}`, and
+    nothing is written.
+14. `wire-evidence`. Both replay lines in `wire.jsonl` pass the independent
+    marker check.
+
+Every read and refusal in H2 is a zero write.
 
 **H3-cold-reopen-replay.** Default profile.
 
@@ -122,6 +170,30 @@ Every read in H1 is a zero write.
 
 Every read, refusal and replay in H4 is a zero write.
 
+## Diagnostics
+
+Diagnostics are not brief cells and never count toward H1-H4.
+
+**`D-lifecycle-q5`** (`TestDiagnostics`, suite `v1-vertical-diagnostics`).
+It stays `NOT_RUN` unless `PLUG_V1_DIAGNOSTICS=lifecycle-q5` is set; an
+unknown name fails the test.
+
+- Profile: H1's lifecycle profile.
+- Calls: the Agent's two creates, a Q5 claim and a Q5 null, a direct
+  `bead.claim` of the same bead (recorded only), and the owner's default
+  `bead.close`.
+- Every call has a `lifecycle-q5-request` note with the lease status and a
+  readback head before and after it.
+- In-process goroutine captures are taken at 10 s and 25 s of any request
+  still in flight (`lifecycle-q5-stall`).
+- The `lifecycle-q5-verdict` note holds the checks, computed observations,
+  and `cause: unconfirmed` when a check is RED.
+
+**`H2T-q6-typed-scope`** (package `typedscope`, suite `v1-typedscope`). The
+literal Q6 shape after a protected typed-scope migration; see
+`typedscope/README.md`. Its Bazel target is tagged `manual` until request R1
+is granted.
+
 ## Evidence
 
 All evidence is under `$TEST_UNDECLARED_OUTPUTS_DIR/`:
@@ -130,6 +202,8 @@ All evidence is under `$TEST_UNDECLARED_OUTPUTS_DIR/`:
 - `v1-vertical/<engine>/` holds `cells.json`, `wire.jsonl`,
   `digests.jsonl`, `redactions.jsonl`, `engines.jsonl`, `hosts.jsonl` and
   `notes.jsonl`. The v1host README describes each file.
+- `v1-vertical-diagnostics/<engine>/` holds the same files for the
+  diagnostics.
 - In `cells.json`, a cell whose subtest does not start (excluded by `-run`,
   or after `-failfast`) stays `NOT_RUN` with that reason.
 
@@ -145,9 +219,13 @@ OUT=<absolute evidence dir>/$RUN
 mkdir -p "$OUT"
 PLUG_TEST_CONTAINER_LABEL=$RUN TEST_UNDECLARED_OUTPUTS_DIR=$OUT \
   nice -n 10 go test -count=1 -p 4 -timeout 9m \
-  -run 'TestHarness/(sqlite|postgres)/(H1-engines|H3-cold-reopen-replay|H4-redaction)' \
+  -run 'TestHarness/(sqlite|postgres)/(H1-engines|H2-fixed-reads|H3-cold-reopen-replay|H4-redaction)' \
   ./internal/integration/v1vertical/
 ```
+
+To run the lifecycle diagnostic as well, set
+`PLUG_V1_DIAGNOSTICS=lifecycle-q5` and `-run TestDiagnostics`. It takes
+about a minute per engine while the claims run to the 30 s request timeout.
 
 - Use a fresh `TEST_UNDECLARED_OUTPUTS_DIR` for every run: a recorder
   refuses a directory that already holds evidence.
