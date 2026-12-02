@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "pgfixture",
+    srcs = ["postgres.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/integration/ontologyv0pg/b14pg/pgfixture",
+    visibility = ["//internal/integration/ontologyv0pg/b14pg:__subpackages__"],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
