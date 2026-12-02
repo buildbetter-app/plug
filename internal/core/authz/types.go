@@ -28,6 +28,12 @@ const (
 	ImportBulkHistory Action = "importBulkHistory"
 	Transition        Action = "transition"
 	OverrideGuard     Action = "override_guard"
+	// Create admits creating one node of CheckRequest.Typed.Type in the
+	// Typed.Project scope. The finite fixed component grants no Create.
+	Create Action = "create"
+	// Attest admits one statement class from one issuer on a gate node of
+	// Typed.Type in Typed.Project. It confers no decision or presence.
+	Attest Action = "attest"
 )
 
 type ResourceKind string
@@ -126,7 +132,30 @@ type CheckRequest struct {
 	// Transition is trusted host context, never RPC input. Strings are values,
 	// so freezing a request also detaches this exact target-status binding.
 	Transition TransitionContext
+	// Typed is trusted host context for generalized-ontology typed decisions
+	// (Create, typed Transition and Attest). The host derives it from the
+	// installed ontology and the stored or proposed record; never RPC input.
+	Typed TypedContext
 }
+
+// TypedContext binds one typed generalized-ontology decision. Type is the
+// node type of the resource (the created node, the transitioned subject or
+// the attested gate). Project is the registry project scope that node belongs
+// to. Action is the typed action key for Transition; Statement and Issuer are
+// the statement class and issuer key for Attest. Values only, so freezing a
+// request detaches this binding as well.
+type TypedContext struct {
+	Type       string
+	Project    model.Ref `json:",omitzero"`
+	Action     string
+	FromStatus string
+	ToStatus   string
+	Statement  string
+	Issuer     string
+}
+
+// IsZero reports an unbound typed context.
+func (t TypedContext) IsZero() bool { return t == TypedContext{} }
 
 type TransitionContext struct {
 	Scope                model.ScopeSelector `json:",omitzero"`

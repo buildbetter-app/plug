@@ -2,3 +2,14 @@ internal/core/gatestate/BUILD.bazel
 internal/core/gatestate/CONTRACT.md
 internal/core/gatestate/contract.go
 internal/core/gatestate/contract_test.go
+internal/core/gatestate/obligation.go
+internal/core/gatestate/obligation_test.go
+internal/core/ontology/edition2/BUILD.bazel
+internal/core/ontology/edition2/testdata/v1_extension.json
+internal/core/ontology/edition2/types.go
+internal/core/ontology/edition2/v1.go
+internal/core/ontology/edition2/v1_test.go
+internal/integration/v1ordinary/README.md
+internal/plugins/authzpermits/BUILD.bazel
+internal/plugins/authzpermits/permits.go
+internal/plugins/authzpermits/permits_test.go

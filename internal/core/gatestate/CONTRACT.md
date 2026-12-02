@@ -15,3 +15,20 @@ decision codecs.
 This is a V1 disposable contract. Storage adapters must preserve absent versus
 present observation and decision records and reject writes that alter sealed
 instance fields after creation.
+
+## Additive: obligation hook (V1 ordinary leaf)
+
+`ObligationHook` is the seam `node.transition` calls for a typed action whose
+compiled definition declares an obligation. The driver needs one sorted lock
+set acquired before `Head` and refuses undeclared writes, so the hook has two
+phases. `PlanObligation` reads only the pinned snapshot (`TxReader`, satisfied
+by `driver.Reader` and the Writer's `port.SnapshotReader`) and returns every
+record lock key it will read or write. `ConsumeObligation` runs inside the same
+`driver.WriteTx` after the writer acquired the union of its own and the planned
+keys and `Head`; it verifies the sealed successful decision for exactly
+(subject, action, gate, epoch) and the sealed workload under those locks, then
+stages its single consumption through the transaction. Any error refuses the
+action with zero writes; a hook never commits, rolls back or locks again.
+`RefuseObligations` is the default and refuses with `obligation_unsatisfied`.
+`ConsumptionRef` derives the one consumption key per (subject, action, gate,
+epoch); its slash-bearing ID never collides with a node ID.
