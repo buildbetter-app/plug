@@ -1,0 +1,53 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "v1compose",
+    srcs = [
+        "gate.go",
+        "host.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/server/v1compose",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/core/authorityfloor",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/publication",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/owner",
+        "//internal/server/principalauthn",
+        "//internal/server/stepup",
+        "//internal/storage/driver",
+    ],
+)
+
+go_test(
+    name = "v1compose_test",
+    srcs = [
+        "gate_test.go",
+        "host_test.go",
+    ],
+    deps = [
+        ":v1compose",
+        "//internal/api/wire",
+        "//internal/core/authorityfloor",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/owner",
+        "//internal/server/principalauthn",
+        "//internal/server/stepup",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/sqlite",
+    ],
+)
