@@ -20,10 +20,10 @@ import (
 )
 
 // digest is a labelled physical readback of the durable store. Graph covers
-// every graph-plane table (records, versions, changesets, lock-state history,
-// receipts, allocators); Protected covers the host-owned checkpoint keys
-// under principal/ and presence/; Other covers every other checkpoint. Lease
-// heartbeats and PostgreSQL lock placeholder rows are excluded.
+// every table of the engine schema (enumerated, not listed by hand) except
+// lease heartbeats, PostgreSQL lock placeholder rows and checkpoints;
+// Protected covers the host-owned checkpoint keys under principal/ and
+// presence/; Other covers every other checkpoint.
 type digest struct {
 	Graph     string `json:"graph"`
 	Protected string `json:"protected"`
@@ -31,10 +31,42 @@ type digest struct {
 	Head      string `json:"head"`
 }
 
-var (
-	sqliteGraphTables   = []string{"meta", "objects", "records", "versions", "key_history", "blobs", "changesets", "replays", "allocator_states", "core_sessions"}
-	postgresGraphTables = []string{"plug_postgres.meta", "plug_postgres.records", "plug_postgres.versions", "plug_postgres.states", "plug_postgres.blobs", "plug_postgres.changesets", "plug_postgres.receipts", "plug_postgres.allocator_states", "plug_postgres.core_sessions"}
-)
+// Tables excluded from the graph digest: lease heartbeats, PostgreSQL lock
+// placeholder rows (hashed lock keys inserted outside transactions) and the
+// checkpoint plane, which is digested separately by key prefix.
+var excludedTables = map[string]bool{"active_lease": true, "checkpoints": true, "lease": true, "locks": true, "sqlite_sequence": true}
+
+// graphTables enumerates every table of the engine's schema, so a new or
+// derived table can never fall outside the zero-write proof.
+func (h *host) graphTables(db *sql.DB) []string {
+	h.t.Helper()
+	query := `SELECT name FROM sqlite_master WHERE type = 'table'`
+	prefix := ""
+	if h.e.name == "postgres" {
+		query = `SELECT table_name FROM information_schema.tables WHERE table_schema = 'plug_postgres' AND table_type = 'BASE TABLE'`
+		prefix = "plug_postgres."
+	}
+	rows, err := db.QueryContext(h.ctx, query)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			h.t.Fatal(err)
+		}
+		if !excludedTables[name] {
+			tables = append(tables, prefix+name)
+		}
+	}
+	sort.Strings(tables)
+	if len(tables) < 8 {
+		h.t.Fatalf("schema enumeration found only %d tables", len(tables))
+	}
+	return tables
+}
 
 func (h *host) sqlHandle() *sql.DB {
 	h.t.Helper()
@@ -58,10 +90,9 @@ func (h *host) digest() digest {
 	h.t.Helper()
 	db := h.sqlHandle()
 	defer db.Close()
-	tables := sqliteGraphTables
+	tables := h.graphTables(db)
 	checkpoints := `SELECT key, generation, payload FROM checkpoints`
 	if h.e.name == "postgres" {
-		tables = postgresGraphTables
 		checkpoints = `SELECT convert_from(key, 'UTF8'), generation::text, payload FROM plug_postgres.checkpoints`
 	}
 	graph := sha256.New()
@@ -200,6 +231,8 @@ type evidence struct {
 	mu    sync.Mutex
 	steps int
 	start time.Time
+	// proof describes exactly which route each kind of step used.
+	proof string
 }
 
 var credentialFields = regexp.MustCompile(`(?i)("(?:token|accessToken|access_token|refreshToken|apiKey|authorization|dsn|databaseUrl|secret)"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"`)
@@ -216,7 +249,7 @@ func newEvidence(t *testing.T, cell, engineName string) *evidence {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	ev := &evidence{t: t, dir: dir, cell: cell, eng: engineName, start: time.Now().UTC()}
+	ev := &evidence{t: t, dir: dir, cell: cell, eng: engineName, start: time.Now().UTC(), proof: "public-wire (every asserted step is a loopback HTTP JSON-RPC exchange; store readback is labelled)"}
 	t.Cleanup(ev.finish)
 	return ev
 }
@@ -299,5 +332,5 @@ func (ev *evidence) finish() {
 		status = "NOT_RUN"
 	}
 	ev.append("summary.json", map[string]any{"cell": ev.cell, "engine": ev.eng, "status": status, "steps": ev.steps,
-		"start": ev.start.Format(time.RFC3339Nano), "end": time.Now().UTC().Format(time.RFC3339Nano), "proof": "public-wire"})
+		"start": ev.start.Format(time.RFC3339Nano), "end": time.Now().UTC().Format(time.RFC3339Nano), "proof": ev.proof})
 }

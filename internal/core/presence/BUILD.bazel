@@ -20,7 +20,10 @@ go_library(
 
 go_test(
     name = "presence_test",
-    srcs = ["service_test.go"],
+    srcs = [
+        "contract_test.go",
+        "service_test.go",
+    ],
     deps = [
         ":presence",
         "//internal/core/model",

@@ -379,9 +379,10 @@ func (s *Service) Complete(ctx context.Context, caller principal.Caller, challen
 			if challenge.ID != challengeID || challenge.BindingDigest != seen.BindingDigest {
 				return nil, Refusal(ClassMissing, "challenge_unknown")
 			}
-			// Only the challenge's own actor learns anything about its state.
+			// Only the challenge's own actor learns anything about it: any
+			// other caller gets the same refusal as an unknown handle.
 			if !caller.Active || !samePrincipal(caller.Actor, challenge.Binding.Actor) {
-				return nil, Refusal(ClassWrong, "caller_not_challenge_actor")
+				return nil, Refusal(ClassMissing, "challenge_unknown")
 			}
 			switch challenge.State {
 			case StatePending:
@@ -573,7 +574,9 @@ func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID st
 	if err := principal.DecodeAs(cp.Payload, ChallengeRecordKind, &challenge); err != nil {
 		return Consumption{}, err
 	}
-	if challenge.ID != challengeID {
+	// Only the challenge's own actor and credential learn anything about
+	// it: any other binding gets the same refusal as an unknown handle.
+	if challenge.ID != challengeID || !sameIdentity(challenge.Binding, want) {
 		return Consumption{}, Refusal(ClassMissing, "challenge_unknown")
 	}
 	switch challenge.State {
@@ -645,6 +648,13 @@ func validateWant(want Binding) error {
 		return Refusal(ClassStale, "binding_incomplete")
 	}
 	return nil
+}
+
+// sameIdentity compares the identity half of two bindings: actor, person,
+// issuer, subject, credential and session.
+func sameIdentity(stored, want Binding) bool {
+	return samePrincipal(stored.Actor, want.Actor) && stored.Person.ID == want.Person.ID && stored.Issuer == want.Issuer &&
+		stored.Subject == want.Subject && stored.CredentialID == want.CredentialID && stored.Session == want.Session
 }
 
 // bindingDifference names the first class of difference between the stored

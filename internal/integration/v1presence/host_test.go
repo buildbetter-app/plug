@@ -337,11 +337,14 @@ func (h *host) addIdentity(id *identity, fields map[string]string, memberOf []mo
 	h.ids[id.label] = id
 }
 
-// issue has the identity's issuer mint a fresh credential for it.
-func (h *host) issue(id *identity) {
+// issue has the identity's issuer mint a fresh two-hour credential for it.
+func (h *host) issue(id *identity) { h.issueUntil(id, h.clock.now().Add(2*time.Hour)) }
+
+// issueUntil has the identity's issuer mint a credential expiring at expires.
+func (h *host) issueUntil(id *identity, expires time.Time) {
 	h.t.Helper()
 	issued, err := id.issuer.Issue(h.ctx, h.registry, principalauthn.IssueRequest{
-		Subject: id.subject, Kind: id.kind, Principal: id.node, Sponsor: id.sponsor, ExpiresAt: h.clock.now().Add(2 * time.Hour),
+		Subject: id.subject, Kind: id.kind, Principal: id.node, Sponsor: id.sponsor, ExpiresAt: expires,
 	})
 	if err != nil {
 		h.t.Fatalf("issue %s: %v", id.label, err)

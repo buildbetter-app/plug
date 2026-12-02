@@ -150,6 +150,9 @@ func (e *Extension) begin(ctx context.Context, call rpc.Call) (any, error) {
 	if err := wire.DecodeInto(call.Params, &p); err != nil {
 		return nil, invalidParams("auth.stepUp.begin params are malformed")
 	}
+	if p.Meta.DryRun {
+		return nil, invalidParams("auth.stepUp.begin has no dry run")
+	}
 	if err := wire.ValidateIdempotencyKey(p.Operation.IdempotencyKey); err != nil {
 		return nil, invalidParams("operation.idempotencyKey is not a valid idempotency key")
 	}
@@ -208,6 +211,9 @@ func (e *Extension) complete(ctx context.Context, call rpc.Call) (any, error) {
 	var p completeParams
 	if err := wire.DecodeInto(call.Params, &p); err != nil {
 		return nil, invalidParams("auth.stepUp.complete params are malformed")
+	}
+	if p.Meta.DryRun {
+		return nil, invalidParams("auth.stepUp.complete has no dry run")
 	}
 	if p.ChallengeID == "" {
 		return nil, presence.Refusal(presence.ClassMissing, "challenge_absent")

@@ -123,7 +123,7 @@ func (r *bench) human(id, subject, credential string) principal.Caller {
 	actor, _ := principal.ActorFor(principal.KindUser, node, nil)
 	cred := principal.Credential{Issuer: "people_idp", ID: credential, Subject: subject, Kind: principal.KindUser, Actor: actor,
 		Principal: node, Generation: 1, Audience: "plug:production", IssuedAt: r.clock, ExpiresAt: r.clock.Add(time.Hour),
-		Ceiling: principal.Ceiling{Actions: []string{"attest"}, Resources: []string{}, Scopes: []string{}, Delegation: []string{}}, Status: principal.StatusActive}
+		Ceiling: principal.Ceiling{Actions: []string{"attest"}, Resources: []string{"*"}, Scopes: []string{"*"}, Delegation: []string{}}, Status: principal.StatusActive}
 	statement, err := principal.StatementBytes(cred)
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestBeginCompleteConsumeOnSQLite(t *testing.T) {
 	_, err = r.service.Complete(r.ctx, alice, begun.ChallengeID, aliceKey.assert(t, begun.Options, 0x01))
 	refused(t, err, presence.ClassWrong, "user_verification")
 	_, err = r.service.Complete(r.ctx, bob, begun.ChallengeID, aliceKey.assert(t, begun.Options, 0x05))
-	refused(t, err, presence.ClassWrong, "caller_not_challenge_actor")
+	refused(t, err, presence.ClassMissing, "challenge_unknown")
 
 	good := aliceKey.assert(t, begun.Options, 0x05)
 	assurance, err := r.service.Complete(r.ctx, alice, begun.ChallengeID, good)

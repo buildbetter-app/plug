@@ -20,6 +20,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -245,10 +248,16 @@ func (b Binding) Equal(other Binding) bool {
 
 // RequestDigests canonicalizes protected request params with RFC 8785 JSON.
 // paramsDigest covers every member except humanPresence and _meta;
-// expectDigest covers the expect member (JSON null when absent).
+// expectDigest covers the expect member (JSON null when absent). RFC 8785
+// serializes numbers as IEEE-754 doubles, so params holding a number that
+// a double cannot represent exactly are refused (I-JSON): two different
+// requests can never share a digest.
 func RequestDigests(params json.RawMessage) (paramsDigest, expectDigest string, err error) {
 	if len(params) > maxParamsCanonicalLength {
 		return "", "", fmt.Errorf("presence: params too large")
+	}
+	if err := exactNumbers(params); err != nil {
+		return "", "", err
 	}
 	var members map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(params))
@@ -382,4 +391,36 @@ func digestParts(parts ...string) string {
 		fmt.Fprintf(h, "%d:%s;", len(part), part)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// exactNumbers refuses any JSON number that does not round-trip exactly
+// through an IEEE-754 double.
+func exactNumbers(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		token, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("presence: params are not valid JSON")
+		}
+		number, ok := token.(json.Number)
+		if !ok {
+			continue
+		}
+		exact, ok := new(big.Rat).SetString(number.String())
+		if !ok {
+			return fmt.Errorf("presence: params hold an invalid number")
+		}
+		f, err := strconv.ParseFloat(number.String(), 64)
+		if err != nil {
+			return fmt.Errorf("presence: params hold a number outside the double range")
+		}
+		rounded, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
+		if !ok || exact.Cmp(rounded) != 0 {
+			return fmt.Errorf("presence: params hold a number a double cannot represent exactly")
+		}
+	}
 }

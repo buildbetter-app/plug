@@ -26,7 +26,7 @@ func TestIssueExpandsAbsentCeilingDimensions(t *testing.T) {
 		Subject: "alice", Kind: principal.KindUser, Principal: node, ExpiresAt: f.clock.Now().Add(time.Hour),
 		Ceiling: principal.Ceiling{
 			Actions:    nil,                                          // absent: expands to the issuer maximum
-			Resources:  []string{},                                   // explicit empty: denies
+			Resources:  nil,                                          // absent: expands to the issuer maximum
 			Scopes:     []string{"project:deploy", "project:deploy"}, // explicit subset, normalized
 			Delegation: nil,                                          // absent, and the maximum is empty
 		},
@@ -36,9 +36,16 @@ func TestIssueExpandsAbsentCeilingDimensions(t *testing.T) {
 	}
 	want := principal.Ceiling{
 		Actions:    []string{"attest", "read"},
-		Resources:  []string{},
+		Resources:  []string{"release"},
 		Scopes:     []string{"project:deploy"},
 		Delegation: []string{},
+	}
+	// An explicitly empty resource dimension denies everything. The fixed
+	// checker does not intersect ceilings in V1, so the host fails closed
+	// and never records (or admits) such a credential.
+	if denied, err := f.people.Issue(f.ctx, f.registry, IssueRequest{Subject: "alice", Kind: principal.KindUser, Principal: node,
+		ExpiresAt: f.clock.Now().Add(time.Hour), Ceiling: principal.Ceiling{Resources: []string{}}}); err == nil || denied.Token != "" {
+		t.Fatal("a deny-all ceiling was recorded")
 	}
 	if !reflect.DeepEqual(issued.Credential.Ceiling, want) {
 		t.Fatalf("issued ceiling = %#v, want %#v", issued.Credential.Ceiling, want)

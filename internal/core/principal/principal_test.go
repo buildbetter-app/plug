@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,7 +45,7 @@ func newFixture(t *testing.T) *fixture {
 			PublicKey: base64.StdEncoding.EncodeToString(pub), Status: principal.StatusActive, Generation: 1},
 		Credential: &principal.Credential{Installation: installation, Issuer: "people_idp", ID: "key-1", Subject: "alice", Kind: principal.KindUser,
 			Actor: actor, Principal: node, Generation: 1, Audience: "plug", IssuedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour),
-			Ceiling: principal.Ceiling{Actions: []string{"attest"}, Resources: []string{}, Scopes: []string{}, Delegation: []string{}}, Status: principal.StatusActive},
+			Ceiling: principal.Ceiling{Actions: []string{"attest"}, Resources: []string{"*"}, Scopes: []string{"*"}, Delegation: []string{}}, Status: principal.StatusActive},
 		Binding: &principal.Binding{Installation: installation, Issuer: "people_idp", Subject: "alice", Kind: principal.KindUser,
 			Targets: []principal.Target{{Principal: node, Status: principal.StatusActive}}, Generation: 1},
 		Node: &principal.Node{Installation: installation, Ref: node, Type: "human", Status: principal.StatusActive, Generation: 1},
@@ -83,6 +84,8 @@ func TestEvaluateReasons(t *testing.T) {
 		{"absent credential", func(f *fixture) { f.records.Credential = nil }, now, principal.ReasonUnknown},
 		{"revoked credential", func(f *fixture) { f.records.Credential.Status = principal.StatusRetired }, now, principal.ReasonRetired},
 		{"forged ceiling", func(f *fixture) { f.records.Credential.Ceiling.Actions = []string{"attest", "admin"} }, now, principal.ReasonMismatched},
+		{"deny-all ceiling", func(f *fixture) { f.records.Credential.Ceiling.Actions = []string{}; f.sign(t) }, now, principal.ReasonCeiling},
+		{"empty scope ceiling", func(f *fixture) { f.records.Credential.Ceiling.Scopes = []string{}; f.sign(t) }, now, principal.ReasonCeiling},
 		{"subject mismatch", func(f *fixture) { f.v.Subject = "mallory" }, now, principal.ReasonMismatched},
 		{"verified expiry mismatch", func(f *fixture) { f.v.ExpiresAt = now.Add(2 * time.Hour) }, now, principal.ReasonMismatched},
 		{"expired at the instant", func(f *fixture) {}, now.Add(time.Hour), principal.ReasonExpired},
@@ -189,5 +192,173 @@ func TestProtectedWriteRefusesOrdinaryKeysAndPublishesNoChangeset(t *testing.T) 
 	cp, err := store.(driver.CheckpointStore).LoadCheckpoint(ctx, key)
 	if err != nil || cp.Generation != 1 {
 		t.Fatalf("checkpoint readback %+v %v", cp, err)
+	}
+}
+
+func TestEvaluateAgentSponsor(t *testing.T) {
+	build := func(t *testing.T) *fixture {
+		f := newFixture(t)
+		f.records.Issuer.Kinds = map[principal.Kind]string{principal.KindUser: "human", principal.KindAgent: "agent"}
+		agentNode := model.RefByID("agt-1", model.Natural64(0))
+		sponsor := model.PrincipalRef{Kind: "user", ID: "user:hum-alice"}
+		actor, err := principal.ActorFor(principal.KindAgent, agentNode, &sponsor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		human := *f.records.Node
+		f.records.SponsorNode = &human
+		f.records.Node = &principal.Node{Installation: installation, Ref: agentNode, Type: "agent", Status: principal.StatusActive, Generation: 1}
+		f.records.Binding = &principal.Binding{Installation: installation, Issuer: "people_idp", Subject: "bot", Kind: principal.KindAgent,
+			Targets: []principal.Target{{Principal: agentNode, Status: principal.StatusActive}}, Generation: 1}
+		c := f.records.Credential
+		c.ID, c.Subject, c.Kind, c.Actor, c.Principal, c.Sponsor, c.SponsorPresent = "key-agent", "bot", principal.KindAgent, actor, agentNode, &sponsor, true
+		f.sign(t)
+		f.v = principal.Verified{Issuer: "people_idp", CredentialID: "key-agent", Subject: "bot", Kind: principal.KindAgent, ExpiresAt: c.ExpiresAt}
+		return f
+	}
+	f := build(t)
+	if c := principal.Evaluate(installation, f.v, f.records, now); !c.Active || c.Sponsor == nil || c.Sponsor.ID != "user:hum-alice" || c.SponsorGeneration != 1 {
+		t.Fatalf("active agent = %+v", c)
+	}
+	for name, mutate := range map[string]func(*fixture){
+		"unregistered sponsor": func(f *fixture) { f.records.SponsorNode = nil },
+		"inactive sponsor":     func(f *fixture) { f.records.SponsorNode.Status = principal.StatusInactive },
+		"retired sponsor":      func(f *fixture) { f.records.SponsorNode.Status = principal.StatusRetired },
+		"agent-class sponsor":  func(f *fixture) { f.records.SponsorNode.Type = "agent" },
+		"undeclared type":      func(f *fixture) { f.records.SponsorNode.Type = "ci_verifier" },
+		"other sponsor node":   func(f *fixture) { f.records.SponsorNode.Ref = model.RefByID("hum-other", model.Natural64(0)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := build(t)
+			mutate(f)
+			if c := principal.Evaluate(installation, f.v, f.records, now); c.Active || c.Reason != principal.ReasonSponsor {
+				t.Fatalf("Evaluate = active %v reason %q, want sponsor", c.Active, c.Reason)
+			}
+		})
+	}
+	f = build(t)
+	f.records.Credential.Sponsor, f.records.Credential.SponsorPresent = nil, false
+	f.sign(t)
+	if c := principal.Evaluate(installation, f.v, f.records, now); c.Active || c.Reason != principal.ReasonMismatched {
+		t.Fatalf("agent without sponsor = active %v reason %q", c.Active, c.Reason)
+	}
+}
+
+// registryFixture installs one active human on a real SQLite store.
+func registryFixture(t *testing.T) (context.Context, driver.Store, driver.ActiveLease, *principal.Registry, principal.Verified) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: filepath.Join(t.TempDir(), "r.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	lease, err := store.Lease(ctx, "registry-test", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := principal.NewRegistry(principal.RegistryConfig{Installation: installation, Store: store, Lease: lease, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t)
+	issuer := *f.records.Issuer
+	if _, err := registry.PutIssuer(ctx, issuer); err != nil {
+		t.Fatal(err)
+	}
+	node := *f.records.Node
+	if _, err := registry.PutNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Bind(ctx, "people_idp", "alice", principal.KindUser, node.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.RecordCredential(ctx, *f.records.Credential); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, store, lease, registry, f.v
+}
+
+func TestRecheckRefusesChangedCallerAndGuardsTheCommit(t *testing.T) {
+	ctx, store, lease, registry, v := registryFixture(t)
+	caller, err := registry.Resolve(ctx, v, now)
+	if err != nil || !caller.Active {
+		t.Fatalf("resolve %+v %v", caller, err)
+	}
+	locks, err := registry.LockRequests(caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]driver.LockKey, 0, len(locks))
+	for _, l := range locks {
+		keys = append(keys, l.Key)
+	}
+	// A change before the writer's Lock: Recheck returns a typed refusal.
+	if _, err := registry.SetNodeStatus(ctx, caller.Principal, principal.StatusActive); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := store.Write(ctx, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Lock(ctx, locks); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Head(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err = registry.Recheck(ctx, tx, caller, now)
+	var inactive *principal.InactiveError
+	if !errors.As(err, &inactive) || inactive.Reason != principal.ReasonMismatched {
+		t.Fatalf("recheck after a generation change: %v", err)
+	}
+	_ = tx.Rollback(ctx)
+	_ = tx.Close()
+
+	// No change: Recheck stages guards; a change racing in before commit
+	// fails the commit.
+	caller, _ = registry.Resolve(ctx, v, now)
+	tx, err = store.Write(ctx, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	if _, err := tx.Lock(ctx, locks); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Head(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Recheck(ctx, tx, caller, now); err != nil {
+		t.Fatal(err)
+	}
+	// A write outside this transaction's locks (direct CAS) changes the node.
+	key := principal.NodeKey(installation, caller.Principal)
+	cp, err := store.(driver.CheckpointStore).LoadCheckpoint(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.(driver.CheckpointStore).SaveCheckpoint(ctx, lease, key, cp.Generation, cp.Payload); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := store.Meta(ctx)
+	_, err = tx.(driver.NoopCommitter).CommitNoop(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Time: now,
+		Principal: caller.Actor, LockKeys: keys})
+	if !errors.Is(err, driver.ErrCheckpointConflict) {
+		t.Fatalf("commit after a guarded fact changed: %v", err)
+	}
+}
+
+func TestAdmissionResolverFollowsRegistryWrites(t *testing.T) {
+	ctx, _, _, registry, v := registryFixture(t)
+	admission := registry.AdmissionResolver()
+	if c, err := admission.Resolve(ctx, v, now); err != nil || !c.Active {
+		t.Fatalf("admission %+v %v", c, err)
+	}
+	if _, err := registry.RevokeCredential(ctx, "people_idp", v.CredentialID); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := admission.Resolve(ctx, v, now); err != nil || c.Active || c.Reason != principal.ReasonRetired {
+		t.Fatalf("admission after revocation %+v %v", c, err)
 	}
 }

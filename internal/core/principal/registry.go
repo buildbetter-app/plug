@@ -36,7 +36,19 @@ type Registry struct {
 	// checkpoints this registry loaded or published. Only the admission
 	// resolver reads it; every protected writer rechecks durable state.
 	admissionMu sync.RWMutex
-	admission   map[string]driver.Checkpoint
+	admission   map[string]admissionEntry
+	// fence counts forgets per key; a load that started before a forget
+	// never installs its result.
+	fence map[string]uint64
+}
+
+// admissionTTL bounds how long the admission copy serves an entry before
+// re-reading it, which bounds staleness from writers outside this registry.
+const admissionTTL = time.Second
+
+type admissionEntry struct {
+	cp     driver.Checkpoint
+	loaded time.Time
 }
 
 var _ Lookup = (*Registry)(nil)
@@ -55,7 +67,7 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 		now = time.Now
 	}
 	return &Registry{installation: config.Installation, store: config.Store, checkpoints: checkpoints, lease: config.Lease, now: now,
-		admission: map[string]driver.Checkpoint{}}, nil
+		admission: map[string]admissionEntry{}, fence: map[string]uint64{}}, nil
 }
 
 // AdmissionResolver resolves authenticated credentials for the admission
@@ -89,16 +101,17 @@ type admissionStore struct{ r *Registry }
 
 func (s admissionStore) LoadCheckpoint(ctx context.Context, key string) (driver.Checkpoint, error) {
 	s.r.admissionMu.RLock()
-	cp, ok := s.r.admission[key]
+	entry, ok := s.r.admission[key]
+	epoch := s.r.fence[key]
 	s.r.admissionMu.RUnlock()
-	if ok {
-		return cp, nil
+	if ok && time.Since(entry.loaded) < admissionTTL {
+		return entry.cp, nil
 	}
 	cp, err := s.r.checkpoints.LoadCheckpoint(ctx, key)
 	if err != nil {
 		return driver.Checkpoint{}, err
 	}
-	s.r.remember(key, cp)
+	s.r.rememberLoaded(key, cp, epoch)
 	return cp, nil
 }
 
@@ -106,21 +119,40 @@ func (s admissionStore) SaveCheckpoint(context.Context, driver.ActiveLease, stri
 	return driver.Checkpoint{}, fmt.Errorf("principal: the admission copy is read-only: %w", driver.ErrUnsupported)
 }
 
-// remember keeps the highest generation seen for key; generations only grow.
+// remember installs a checkpoint published by this registry. Generations
+// only grow, so an older entry never replaces a newer one.
 func (r *Registry) remember(key string, cp driver.Checkpoint) {
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
-	if existing, ok := r.admission[key]; ok && existing.Generation >= cp.Generation {
-		return
-	}
-	r.admission[key] = driver.Checkpoint{Generation: cp.Generation, Payload: append([]byte(nil), cp.Payload...)}
+	r.install(key, cp)
 }
 
+// rememberLoaded installs a checkpoint read from the store unless a forget
+// for key happened after the read began.
+func (r *Registry) rememberLoaded(key string, cp driver.Checkpoint, epoch uint64) {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+	if r.fence[key] != epoch {
+		return
+	}
+	r.install(key, cp)
+}
+
+func (r *Registry) install(key string, cp driver.Checkpoint) {
+	if existing, ok := r.admission[key]; ok && existing.cp.Generation > cp.Generation {
+		return
+	}
+	r.admission[key] = admissionEntry{cp: driver.Checkpoint{Generation: cp.Generation, Payload: append([]byte(nil), cp.Payload...)}, loaded: time.Now()}
+}
+
+// forget evicts keys after an uncertain commit and fences out loads that
+// began before the eviction.
 func (r *Registry) forget(keys []string) {
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
 	for _, key := range keys {
 		delete(r.admission, key)
+		r.fence[key]++
 	}
 }
 
@@ -162,17 +194,17 @@ func (r *Registry) Recheck(ctx context.Context, tx driver.WriteTx, caller Caller
 	}
 	current := Evaluate(r.installation, verified, records, now)
 	if !current.Active {
-		return current, nil
+		return current, &InactiveError{Reason: current.Reason}
 	}
 	if !refEqual(current.Principal, caller.Principal) || !actorEqual(current.Actor, caller.Actor) ||
 		current.CredentialGeneration != caller.CredentialGeneration || current.BindingGeneration != caller.BindingGeneration ||
-		current.IssuerGeneration != caller.IssuerGeneration || current.NodeGeneration != caller.NodeGeneration {
+		current.IssuerGeneration != caller.IssuerGeneration || current.NodeGeneration != caller.NodeGeneration ||
+		current.SponsorGeneration != caller.SponsorGeneration {
 		current.Active = false
 		current.Reason = ReasonMismatched
-		return current, nil
+		return current, &InactiveError{Reason: ReasonMismatched}
 	}
-	principal := current.Principal
-	for _, key := range RecordKeys(r.installation, verified, &principal) {
+	for _, key := range CallerKeys(current) {
 		if err := guarder.ExpectCheckpoint(ctx, key, gens[key]); err != nil {
 			return Caller{}, err
 		}
@@ -386,8 +418,16 @@ func (r *Registry) RecordCredential(ctx context.Context, cred Credential) (Crede
 	principal := cred.Principal
 	keys := RecordKeys(r.installation, verified, &principal)
 	issuerKey, credKey, bindingKey, nodeKey := keys[0], keys[1], keys[2], keys[3]
+	guards := []string{issuerKey, bindingKey, nodeKey}
+	sponsorKey := ""
+	if cred.Sponsor != nil {
+		if ref, ok := SponsorNodeRef(*cred.Sponsor); ok {
+			sponsorKey = NodeKey(r.installation, ref)
+			guards = append(guards, sponsorKey)
+		}
+	}
 	var out Credential
-	err := r.write(ctx, []string{credKey}, []string{issuerKey, bindingKey, nodeKey}, func(current map[string]driver.Checkpoint, now time.Time) (map[string][]byte, error) {
+	err := r.write(ctx, []string{credKey}, guards, func(current map[string]driver.Checkpoint, now time.Time) (map[string][]byte, error) {
 		if current[credKey].Generation != 0 {
 			return nil, fmt.Errorf("principal: credential identity is already bound")
 		}
@@ -403,7 +443,13 @@ func (r *Registry) RecordCredential(ctx context.Context, cred Credential) (Crede
 		if err != nil {
 			return nil, err
 		}
-		caller := Evaluate(r.installation, verified, Records{Issuer: issuer, Credential: &cred, Binding: binding, Node: node}, now)
+		var sponsor *Node
+		if sponsorKey != "" {
+			if sponsor, err = decodeCurrent[Node](current[sponsorKey], NodeRecordKind); err != nil {
+				return nil, err
+			}
+		}
+		caller := Evaluate(r.installation, verified, Records{Issuer: issuer, Credential: &cred, Binding: binding, Node: node, SponsorNode: sponsor}, now)
 		if !caller.Active {
 			return nil, fmt.Errorf("principal: credential does not resolve to an active principal (%s)", caller.Reason)
 		}

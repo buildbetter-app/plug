@@ -193,10 +193,7 @@ func (h *host) noGraphFootprint(step string) {
 	h.t.Helper()
 	db := h.sqlHandle()
 	defer db.Close()
-	tables := sqliteGraphTables
-	if h.e.name == "postgres" {
-		tables = postgresGraphTables
-	}
+	tables := h.graphTables(db)
 	counts := map[string]int{}
 	for _, table := range tables {
 		rows, err := db.QueryContext(h.ctx, "SELECT * FROM "+table)

@@ -64,7 +64,7 @@ func TestP4StepUpRefusals(t *testing.T) {
 			}, presence.ClassWrong, "credential_not_allowed"},
 			{"other-principal-completes", "bob", func() *presence.AssertionResponse {
 				return h.assert("alice", options)
-			}, presence.ClassWrong, "caller_not_challenge_actor"},
+			}, presence.ClassMissing, "challenge_unknown"},
 		}
 		for _, c := range wrong {
 			before := h.digest()
@@ -73,8 +73,19 @@ func TestP4StepUpRefusals(t *testing.T) {
 			h.conserve(c.step, before)
 		}
 
-		// Missing inputs.
+		// Neither step-up method has a dry run; a dry-run request is refused
+		// rather than performing a real protected write.
 		before := h.digest()
+		dry := beginParams(attestOperation("p4-dry"), nil)
+		dry["_meta"] = map[string]any{"dryRun": true}
+		h.refusedCode("begin-dry-run", h.call("begin-dry-run", "alice", "auth.stepUp.begin", dry), "invalid_params")
+		h.conserve("begin-dry-run", before)
+		r = h.call("complete-dry-run", "alice", "auth.stepUp.complete", map[string]any{"challengeId": begun.ChallengeID,
+			"credential": h.assert("alice", options), "_meta": map[string]any{"dryRun": true}})
+		h.refusedCode("complete-dry-run", r, "invalid_params")
+		h.conserve("complete-dry-run", before)
+
+		// Missing inputs.
 		r = h.complete("missing-assertion", "alice", begun.ChallengeID, nil)
 		h.refusedPresence("missing-assertion", r, presence.ClassMissing, "assertion_absent")
 		h.conserve("missing-assertion", before)

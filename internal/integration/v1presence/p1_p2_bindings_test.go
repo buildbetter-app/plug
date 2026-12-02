@@ -160,6 +160,23 @@ func TestP1Bindings(t *testing.T) {
 		}
 		h.conserve("zero-authority", before)
 
+		// An agent's authority depends on its exact sponsor's live state.
+		ivan := add("ivan", "ivan@people", "hum-ivan")
+		ivanActor := model.PrincipalRef{Kind: "user", ID: "user:" + ivan.node.ID}
+		helper := &identity{label: "helper", issuer: h.people, subject: "helper-agent", kind: principal.KindAgent, node: nodeRef("agt-helper"), nodeType: "agent", sponsor: &ivanActor}
+		h.addIdentity(helper, nil, nil)
+		h.ok("sponsored-agent-admitted", h.call("sponsored-agent-admitted", "helper", "bead.ready", map[string]any{"limit": 10}))
+		if _, err := h.registry.SetNodeStatus(h.ctx, ivan.node, principal.StatusInactive); err != nil {
+			t.Fatal(err)
+		}
+		before = h.digest()
+		caller := h.resolve("zero-authority-helper-sponsor-readback", "helper")
+		if caller.Active || caller.Reason != principal.ReasonSponsor {
+			t.Fatalf("agent with an inactive sponsor resolves to %+v", callerView(caller))
+		}
+		h.unauthenticated("zero-authority-helper-sponsor", h.call("zero-authority-helper-sponsor", "helper", "bead.ready", map[string]any{"limit": 10}))
+		h.conserve("zero-authority-helper-sponsor", before)
+
 		// Expiry is half-open: a credential at its expiry instant is refused.
 		gina := &identity{label: "gina", issuer: h.people, subject: "gina@people", kind: principal.KindUser, node: nodeRef("hum-gina"), nodeType: "human"}
 		h.addIdentity(gina, nil, nil)
@@ -178,6 +195,7 @@ func TestP1Bindings(t *testing.T) {
 func TestP2Service(t *testing.T) {
 	engines(t, func(t *testing.T, e engine) {
 		h := newHost(t, e, "P2-service")
+		h.ev.proof = "public-wire for admission, auth.stepUp.begin/complete and reads; the service presenting a human's handle runs the production presence.Seam in-process inside a real driver.WriteTx (brief item 5 test-only consuming effect)"
 		ci := h.resolve("resolve-ci", "ci")
 		if !ci.Active || ci.Issuer != buildIssuer || ci.Kind != principal.KindService || ci.PrincipalType != "ci_verifier" ||
 			ci.Actor.Kind != "service" || ci.Actor.ID != "service:svc-ci" || ci.Sponsor != nil || ci.SponsorPresent ||
@@ -211,7 +229,7 @@ func TestP2Service(t *testing.T) {
 		h.ok("alice-begin", r)
 		before = h.digest()
 		r = h.complete("service-completes-human", "ci", begun.ChallengeID, h.assert("alice", begun.PublicKey))
-		h.refusedPresence("service-completes-human", r, presence.ClassWrong, "caller_not_challenge_actor")
+		h.refusedPresence("service-completes-human", r, presence.ClassMissing, "challenge_unknown")
 		h.conserve("service-completes-human", before)
 		h.ok("alice-complete", h.complete("alice-complete", "alice", begun.ChallengeID, h.assert("alice", begun.PublicKey)))
 		before = h.digest()

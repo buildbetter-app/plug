@@ -81,6 +81,13 @@ const (
 	ReasonInactive   Reason = "inactive"
 	ReasonMismatched Reason = "mismatched"
 	ReasonExpired    Reason = "expired"
+	// ReasonCeiling: the issuer-signed ceiling explicitly denies every
+	// action, resource or scope.
+	ReasonCeiling Reason = "ceiling"
+	// ReasonSponsor: an agent credential's exact sponsor is not a
+	// registered, active, non-agent principal node (of the issuer-declared
+	// type for the sponsor's kind when the issuer declares one).
+	ReasonSponsor Reason = "sponsor"
 )
 
 // Issuer is the protected registry entry for one trusted issuer. Kinds maps
@@ -194,6 +201,7 @@ type Caller struct {
 	BindingGeneration    uint64              `json:"bindingGeneration"`
 	IssuerGeneration     uint64              `json:"issuerGeneration"`
 	NodeGeneration       uint64              `json:"nodeGeneration"`
+	SponsorGeneration    uint64              `json:"sponsorGeneration,omitempty"`
 	SessionGeneration    uint64              `json:"sessionGeneration"`
 	Audience             string              `json:"audience"`
 	ExpiresAt            time.Time           `json:"expiresAt"`
@@ -216,11 +224,49 @@ type Lookup interface {
 	// credential, binding and principal node facts of a resolved caller. A
 	// writer joins them to its single sorted lock set before Head.
 	LockRequests(caller Caller) ([]driver.LockRequest, error)
-	// Recheck re-resolves caller inside a writer's transaction after Lock,
-	// requires an active caller with the same generations, and stages
-	// commit-time checkpoint guards so a concurrent registry change refuses
-	// the commit. It never stages a write.
+	// Recheck re-resolves caller inside a writer's transaction after Lock.
+	// An inactive caller, or one whose principal, actor or any generation
+	// changed, returns a non-nil *InactiveError and stages nothing.
+	// Otherwise it stages commit-time checkpoint guards on every deciding
+	// fact, so a concurrent registry change refuses the commit. It never
+	// stages a write.
 	Recheck(ctx context.Context, tx driver.WriteTx, caller Caller, now time.Time) (Caller, error)
+}
+
+// InactiveError reports a zero-authority recheck. It carries only the
+// credential-free reason.
+type InactiveError struct{ Reason Reason }
+
+func (e *InactiveError) Error() string {
+	return "principal: caller has zero authority (" + string(e.Reason) + ")"
+}
+
+// CallerKeys returns every protected checkpoint key that decides a resolved
+// caller: issuer, credential, binding, principal node and, for an agent, the
+// exact sponsor's node.
+func CallerKeys(caller Caller) []string {
+	verified := Verified{Issuer: caller.Issuer, CredentialID: caller.CredentialID, Subject: caller.Subject, Kind: caller.Kind}
+	principal := caller.Principal
+	keys := RecordKeys(caller.Installation, verified, &principal)
+	if caller.Sponsor != nil {
+		if ref, ok := SponsorNodeRef(*caller.Sponsor); ok {
+			keys = append(keys, NodeKey(caller.Installation, ref))
+		}
+	}
+	return keys
+}
+
+// SponsorNodeRef derives the branch-zero principal node a sponsor actor names.
+func SponsorNodeRef(sponsor model.PrincipalRef) (model.Ref, bool) {
+	kind := Kind(sponsor.Kind)
+	if kind != KindUser && kind != KindService {
+		return model.Ref{}, false
+	}
+	id, ok := strings.CutPrefix(sponsor.ID, string(kind)+":")
+	if !ok || id == "" {
+		return model.Ref{}, false
+	}
+	return model.RefByID(id, model.Natural64(0)), true
 }
 
 // CallerLockRequests is the default Lookup.LockRequests implementation.
@@ -228,10 +274,8 @@ func CallerLockRequests(caller Caller) ([]driver.LockRequest, error) {
 	if caller.Installation == "" || !caller.Principal.IsID() {
 		return nil, fmt.Errorf("principal: caller is not resolved")
 	}
-	verified := Verified{Issuer: caller.Issuer, CredentialID: caller.CredentialID, Subject: caller.Subject, Kind: caller.Kind}
-	principal := caller.Principal
 	var out []driver.LockRequest
-	for _, key := range RecordKeys(caller.Installation, verified, &principal) {
+	for _, key := range CallerKeys(caller) {
 		lock, err := FactLock(key, driver.LockShare)
 		if err != nil {
 			return nil, err

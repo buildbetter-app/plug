@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/presence"
+	"github.com/buildbetter-app/plugs/internal/core/principal"
 	"github.com/gowebpki/jcs"
 )
 
@@ -156,6 +157,37 @@ func TestP3StepUpPositive(t *testing.T) {
 			t.Fatalf("enrolled authenticator readback = %+v (%v)", enrolled, err)
 		}
 		h.ev.readback("readback-authenticator", "enrolled authenticator", map[string]any{"signCount": enrolled.SignCount, "owner": enrolled.Owner, "enrollment": enrolled.Enrollment})
+
+		// The challenge expiry is capped by the credential deadline.
+		hank := &identity{label: "hank", issuer: h.people, subject: "hank@people", kind: principal.KindUser, node: nodeRef("hum-hank"), nodeType: "human"}
+		if _, err := h.registry.PutNode(h.ctx, principal.Node{Ref: hank.node, Type: "human", Status: principal.StatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.registry.Bind(h.ctx, peopleIssuer, hank.subject, principal.KindUser, hank.node); err != nil {
+			t.Fatal(err)
+		}
+		h.issueUntil(hank, h.clock.now().Add(90*time.Second))
+		h.ids["hank"] = hank
+		h.enroll(hank)
+		short, r := h.begin("begin-short-credential", "hank", attestOperation("p3-short"), nil)
+		h.ok("begin-short-credential", r)
+		remaining := hank.credential.ExpiresAt.Sub(short.IssuedAt)
+		if !short.ExpiresAt.Equal(hank.credential.ExpiresAt) || remaining <= 0 || remaining >= presence.MaxLifetime ||
+			short.PublicKey.Timeout <= 0 || short.PublicKey.Timeout > remaining.Milliseconds() {
+			t.Fatalf("short credential challenge: expires %s (credential %s) timeout %dms remaining %s", short.ExpiresAt, hank.credential.ExpiresAt, short.PublicKey.Timeout, remaining)
+		}
+		capped, _ := h.challenge("readback-capped", short.ChallengeID)
+		if !capped.ExpiresAt.Equal(hank.credential.ExpiresAt) {
+			t.Fatalf("capped challenge readback expires %s, want %s", capped.ExpiresAt, hank.credential.ExpiresAt)
+		}
+		// At the deadline the credential itself is refused at admission.
+		h.clock.advance(hank.credential.ExpiresAt.Sub(h.clock.now()))
+		before = h.digest()
+		r = h.call("begin-at-credential-deadline", "hank", "auth.stepUp.begin", beginParams(attestOperation("p3-late"), nil))
+		if r.Status != 401 || r.Error == nil || r.Error.Data.Code != "token_expired" {
+			t.Fatalf("begin at the credential deadline: HTTP %d %s", r.Status, r.Response)
+		}
+		h.conserve("begin-at-credential-deadline", before)
 	})
 }
 

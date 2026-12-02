@@ -20,6 +20,8 @@ type Records struct {
 	Credential *Credential
 	Binding    *Binding
 	Node       *Node
+	// SponsorNode is the node an agent credential's exact sponsor names.
+	SponsorNode *Node
 }
 
 // Evaluate resolves an issuer-verified credential against protected records.
@@ -83,6 +85,12 @@ func Evaluate(installation string, verified Verified, rec Records, now time.Time
 	if !now.Before(cred.ExpiresAt) {
 		return deny(ReasonExpired)
 	}
+	// V1 records and verifies the ceiling but the fixed checker does not
+	// intersect it, so an explicitly empty action, resource or scope
+	// dimension fails closed here rather than admitting full authority.
+	if len(cred.Ceiling.Actions) == 0 || len(cred.Ceiling.Resources) == 0 || len(cred.Ceiling.Scopes) == 0 {
+		return deny(ReasonCeiling)
+	}
 	binding := rec.Binding
 	if binding == nil || binding.Installation != installation || binding.Issuer != verified.Issuer ||
 		binding.Subject != verified.Subject || binding.Kind != verified.Kind {
@@ -130,10 +138,23 @@ func Evaluate(installation string, verified Verified, rec Records, now time.Time
 	}
 	switch verified.Kind {
 	case KindAgent:
-		if !cred.SponsorPresent || cred.Sponsor == nil || cred.Sponsor.Sponsor != nil ||
+		if !cred.SponsorPresent || cred.Sponsor == nil || cred.Sponsor.Sponsor != nil || len(cred.Sponsor.Caveats) != 0 ||
 			(cred.Sponsor.Kind != string(KindUser) && cred.Sponsor.Kind != string(KindService)) {
 			return deny(ReasonMismatched)
 		}
+		// The exact sponsor must itself be a registered, active principal
+		// node that is not agent-class. When this issuer declares a type for
+		// the sponsor's kind, the sponsor must be of exactly that type.
+		sponsorRef, ok := SponsorNodeRef(*cred.Sponsor)
+		sponsor := rec.SponsorNode
+		if !ok || sponsor == nil || sponsor.Installation != installation || !refEqual(sponsor.Ref, sponsorRef) ||
+			sponsor.Status != StatusActive || sponsor.Type == issuer.Kinds[KindAgent] {
+			return deny(ReasonSponsor)
+		}
+		if sponsorType, declared := issuer.Kinds[Kind(cred.Sponsor.Kind)]; declared && sponsor.Type != sponsorType {
+			return deny(ReasonSponsor)
+		}
+		caller.SponsorGeneration = sponsor.Generation
 	default:
 		if cred.SponsorPresent || cred.Sponsor != nil {
 			return deny(ReasonMismatched)
@@ -233,6 +254,23 @@ func Load(ctx context.Context, checkpoints driver.CheckpointStore, installation 
 	if rec.Credential != nil && rec.Credential.Principal.IsID() {
 		if err := loadInto(ctx, checkpoints, NodeKey(installation, rec.Credential.Principal), &rec, gens); err != nil {
 			return Records{}, nil, err
+		}
+	}
+	if rec.Credential != nil && rec.Credential.Sponsor != nil {
+		if ref, ok := SponsorNodeRef(*rec.Credential.Sponsor); ok {
+			key := NodeKey(installation, ref)
+			cp, err := checkpoints.LoadCheckpoint(ctx, key)
+			if err != nil {
+				return Records{}, nil, err
+			}
+			gens[key] = cp.Generation
+			if cp.Generation != 0 {
+				var node Node
+				if err := DecodeAs(cp.Payload, NodeRecordKind, &node); err != nil {
+					return Records{}, nil, err
+				}
+				rec.SponsorNode = &node
+			}
 		}
 	}
 	return rec, gens, nil

@@ -145,7 +145,7 @@ func (h *host) consumeEffect(step string, carrier json.RawMessage, want presence
 	if err != nil {
 		return consumption, err
 	}
-	h.ev.readback(step, "effect commit", map[string]any{"revision": changeset.Revision.String(), "effect": effectRef.Key, "changes": changeset.Changes})
+	h.ev.readback(step, "in-process production seam consumption committed in a real driver.WriteTx (test-only consuming effect, brief item 5)", map[string]any{"revision": changeset.Revision.String(), "effect": effectRef.Key, "changes": changeset.Changes})
 	return consumption, nil
 }
 
@@ -196,7 +196,7 @@ func (h *host) refusedLocal(step string, err error, class presence.Class, reason
 	if !ok || gotClass != class || gotReason != reason {
 		h.t.Fatalf("%s: want human_presence_required %s/%s, got %v (%s/%s)", step, class, reason, err, gotClass, gotReason)
 	}
-	h.ev.readback(step, "seam refusal", map[string]any{"code": presence.CodeHumanPresenceRequired, "class": gotClass, "reason": gotReason})
+	h.ev.readback(step, "in-process production seam refusal (test-only consuming effect, brief item 5)", map[string]any{"code": presence.CodeHumanPresenceRequired, "class": gotClass, "reason": gotReason})
 }
 
 func (h *host) requireState(step, id string, state presence.State) presence.Challenge {
@@ -215,6 +215,7 @@ func (h *host) requireState(step, id string, state presence.State) presence.Chal
 func TestP5Consume(t *testing.T) {
 	engines(t, func(t *testing.T, e engine) {
 		h := newHost(t, e, "P5-consume")
+		h.ev.proof = "public-wire for auth.stepUp.begin/complete and every refusal of the verifier callback; consumption runs the production presence.Seam in-process inside real driver.WriteTx transactions on the host's own store (brief item 5 test-only consuming effect; the public consuming route is wave-2 gate.attest)"
 		op := attestOperation("p5")
 		gate := gateBinding("p5")
 		want := h.wantBinding("alice", op, gate)
@@ -278,10 +279,15 @@ func TestP5Consume(t *testing.T) {
 			h.refusedLocal(c.step, err, presence.ClassStale, c.reason)
 			h.conserve(c.step, before)
 		}
+		// Another actor's binding learns nothing about the challenge: the
+		// refusal equals the one for an unknown handle, in every state.
 		bobWant := h.wantBinding("bob", op, gate)
 		_, err = h.consumeEffect("mismatch-actor", carrier, bobWant, effectCommit)
-		h.refusedLocal("mismatch-actor", err, presence.ClassStale, "actor_mismatch")
+		h.refusedLocal("mismatch-actor", err, presence.ClassMissing, "challenge_unknown")
 		h.conserve("mismatch-actor", before)
+		_, err = h.consumeEffect("mismatch-actor-pending", carrierFor(pending.ChallengeID), bobWant, effectCommit)
+		h.refusedLocal("mismatch-actor-pending", err, presence.ClassMissing, "challenge_unknown")
+		h.conserve("mismatch-actor-pending", before)
 		h.requireState("mismatch-readback", id, presence.StateConfirmed)
 
 		// Commit once.
@@ -297,11 +303,18 @@ func TestP5Consume(t *testing.T) {
 			t.Fatalf("consumed mark = %+v", c.Consumption)
 		}
 
-		// A second consumption refuses.
+		// A second consumption refuses, and the verifier callback refuses to
+		// re-confirm a consumed challenge.
 		before = h.digest()
 		_, err = h.consumeEffect("second-consume", carrier, want, effectCommit)
 		h.refusedLocal("second-consume", err, presence.ClassReplayed, "challenge_consumed")
 		h.conserve("second-consume", before)
+		r = h.complete("complete-after-consume", "alice", id, h.assert("alice", begun.PublicKey))
+		h.refusedPresence("complete-after-consume", r, presence.ClassReplayed, "challenge_consumed")
+		h.conserve("complete-after-consume", before)
+		_, err = h.consumeEffect("mismatch-actor-consumed", carrier, bobWant, effectCommit)
+		h.refusedLocal("mismatch-actor-consumed", err, presence.ClassMissing, "challenge_unknown")
+		h.conserve("mismatch-actor-consumed", before)
 
 		// Two concurrent writers race to consume one confirmed challenge:
 		// exactly one commits; the other observes the consumed mark.
@@ -353,13 +366,22 @@ func TestP5Consume(t *testing.T) {
 		expOp := attestOperation("p5-expiry")
 		expiring := h.confirmed("confirm-expiring", "alice", expOp, gate)
 		expWant := h.wantBinding("alice", expOp, gate)
+		pendingExpiry, r := h.begin("begin-expiring-pending", "alice", attestOperation("p5-expiry-pending"), gate)
+		h.ok("begin-expiring-pending", r)
 		keep := h.confirmed("confirm-across-reopen", "alice", attestOperation("p5-reopen"), gate)
 		keepWant := h.wantBinding("alice", attestOperation("p5-reopen"), gate)
-		h.clock.advance(expiring.ExpiresAt.Sub(h.clock.now()))
+		latest := expiring.ExpiresAt
+		if pendingExpiry.ExpiresAt.After(latest) {
+			latest = pendingExpiry.ExpiresAt
+		}
+		h.clock.advance(latest.Sub(h.clock.now()))
 		before = h.digest()
 		_, err = h.consumeEffect("expired", carrierFor(expiring.ChallengeID), expWant, effectCommit)
 		h.refusedLocal("expired", err, presence.ClassStale, "challenge_expired")
 		h.conserve("expired", before)
+		r = h.complete("complete-after-expiry", "alice", pendingExpiry.ChallengeID, h.assert("alice", pendingExpiry.PublicKey))
+		h.refusedPresence("complete-after-expiry", r, presence.ClassStale, "challenge_expired")
+		h.conserve("complete-after-expiry", before)
 		h.clock.advance(-presence.MaxLifetime)
 
 		// Cold reopen: the consumed state and a confirmed challenge persist.

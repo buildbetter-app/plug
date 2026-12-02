@@ -1,5 +1,6 @@
 internal/core/presence/BUILD.bazel
 internal/core/presence/contract.go
+internal/core/presence/contract_test.go
 internal/core/presence/enroll.go
 internal/core/presence/service.go
 internal/core/presence/service_test.go
