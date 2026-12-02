@@ -8,5 +8,6 @@ internal/core/principal/registry.go
 internal/core/principal/resolve.go
 internal/core/principal/write.go
 internal/integration/v1presence/README.md
+internal/plugins/authnapikey/key_test.go
 internal/server/authn/credential.go
 internal/server/authn/credential_test.go
