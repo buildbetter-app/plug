@@ -153,6 +153,9 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 	if config.Clock == nil {
 		config.Clock = time.Now
 	}
+	// Every owner mounts a watch transport on its composition (the caller may
+	// supply its own *Watch among the extensions).
+	config.Host.Extensions = withOwnerWatch(config.Host)
 	fenceConfig := config.Fence
 	fenceConfig.Tracer = config.Tracer
 	fence, err := publication.New(fenceConfig)
@@ -352,6 +355,9 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	}
 	if err := o.fence.Close(ctx); err != nil {
 		return authorityfloor.TermReceipt{}, err
+	}
+	if w := o.watchTransport(); w != nil {
+		_ = w.Close()
 	}
 	o.term, o.phase = receipt, "closed"
 	return receipt, nil
