@@ -2064,6 +2064,11 @@ internal/integration/ontologyrefusals/fixture_test.go
 internal/integration/ontologysql/BUILD.bazel
 internal/integration/ontologysql/README.md
 internal/integration/ontologysql/integration_test.go
+internal/integration/ontologyv0sqlite/semantic/BUILD.bazel
+internal/integration/ontologyv0sqlite/semantic/README.md
+internal/integration/ontologyv0sqlite/semantic/fixed_test.go
+internal/integration/ontologyv0sqlite/semantic/gates_test.go
+internal/integration/ontologyv0sqlite/semantic/recorder_test.go
 internal/integration/parentedcreateflat/BUILD.bazel
 internal/integration/permissions/BUILD.bazel
 internal/integration/permissions/compose.go
