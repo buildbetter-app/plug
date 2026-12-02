@@ -31,10 +31,10 @@ type TransitionRequest struct {
 // target, so the ontology alone derives the status change from the stored
 // record and nothing else may change; req.Expect observes the pinned
 // committed snapshot like any ChangeSet expectation. WriteMeta.Action carries
-// the action as trusted lowering context and joins the request hash, so a
-// reused key with another action is refused. An action that declares an
-// obligation uses the hook the host bound on ctx with
-// pipeline.WithObligationHook; without one it refuses with
+// the action as trusted lowering context; the Writer binds it into the
+// request hash and refuses it under any other method. An action that declares
+// an obligation uses the hook the host bound on ctx with
+// pipeline.WithObligationHook; without one the Writer refuses it with
 // gatestate.ObligationUnsatisfied and writes nothing.
 func (s *Service) TransitionWithOutcome(ctx context.Context, by model.PrincipalRef, req TransitionRequest, meta model.WriteMeta) (port.WriteOutcome, error) {
 	if err := namedRef(req.ID); err != nil {
