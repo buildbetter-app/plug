@@ -79,16 +79,27 @@ type ObligationReceipt struct {
 // obligation. The driver needs one sorted lock set acquired before Head, so
 // the hook runs in two phases inside the action's single write:
 //
-//  1. PlanObligation reads only the pinned graph snapshot the writer planned
-//     on (TxReader) and the checkpoint plane, and returns every read-fact
-//     lock request it needs: share for keys it only reads (the instance and
+//  1. PlanObligation runs before the write transaction. It reads the pinned
+//     graph snapshot the writer planned on (TxReader) and the checkpoint
+//     plane, verifies the sealed successful decision for exactly (subject,
+//     action, gate, epoch) and the sealed workload, notes the generation of
+//     every checkpoint key it relied on, and returns every read-fact lock
+//     request it needs: share for keys it only reads (the instance and
 //     decision) and update for keys it replaces (the consumption mark).
 //  2. ConsumeObligation runs in the same driver.WriteTx after the writer
-//     acquired the union of its own and the planned locks and Head. Under
-//     those locks it must reload and verify the sealed successful decision
-//     for exactly (subject, action, gate, epoch) and the sealed workload,
-//     fence every read key with ExpectCheckpoint, and stage its single
-//     consumption with StageCheckpoint. Checkpoint writes need no
+//     acquired the union of its own and the planned locks and Head. It never
+//     reads through the store (LoadCheckpoint, NewReader(store)) or any other
+//     pool connection: on PostgreSQL that asks the connection pool for
+//     another connection while the writer holds the store-wide write lock,
+//     and under pool pressure every writer stalls until the write budget
+//     expires. Instead it fences every checkpoint key it relied on with
+//     ExpectCheckpoint (Recheck) at the generation PlanObligation observed
+//     (sealed instance and decision records are immutable once written) and
+//     stages its single consumption with a generation-zero StageCheckpoint.
+//     Only the transaction's own graph reads (driver.WriteTx is a
+//     driver.Reader) are allowed. The driver enforces every expectation
+//     atomically at Commit; a changed generation publishes nothing and the
+//     writer retries the action as stale. Checkpoint writes need no
 //     ChangeRecord; they publish atomically with the writer's commit.
 //
 // Any error refuses the action with zero writes. A hook never commits, rolls

@@ -23,20 +23,28 @@ it (`FactLock`; `MergeLocks` builds one sorted driver lock set). The creating
 writer joins `CreationLockRequests` (update) to its single lock set and, after
 `Head`, calls `StageCreation`, which requires every key to be absent and
 publishes each by a generation-zero `StageCheckpoint` compare-and-set
-atomically with the graph commit. `Reader` loads the latest committed
-generation and returns an `Observation`; a writer that depends on it holds a
-share lock on the key and calls `Recheck` (`ExpectCheckpoint`) so the commit
-publishes nothing if the generation changed.
+atomically with the graph commit (the driver enforces the expectation at
+`Commit`). `Reader` loads the latest committed generation and returns an
+`Observation`; a writer that depends on it holds a share lock on the key and
+calls `Recheck` (`ExpectCheckpoint`) so the commit publishes nothing if the
+generation changed.
+
+No writer or hook reads the store (`LoadCheckpoint`, `NewReader(store)`) after
+`Head`: on PostgreSQL that asks the connection pool for another connection
+while the writer holds the store-wide write lock. Reads happen before the
+transaction; inside it, only expectations and stages.
 
 `ObligationHook` is the two-phase seam `node.transition` calls for an action
-with an obligation. `PlanObligation` reads the pinned graph snapshot
-(`TxReader`) and the checkpoint plane and returns read-fact lock requests
-(share for keys it reads, update for the consumption mark). `ConsumeObligation`
-runs in the same `driver.WriteTx` after the writer acquired the union of locks
-and `Head`; it verifies the sealed successful decision for exactly (subject,
-action, gate, epoch) and the sealed workload, fences reads with
-`ExpectCheckpoint` and stages its single consumption with `StageCheckpoint`.
-Any error refuses with zero writes. The attestation track
+with an obligation. `PlanObligation` runs before the transaction: it reads the
+pinned graph snapshot (`TxReader`) and the checkpoint plane, verifies the
+sealed successful decision for exactly (subject, action, gate, epoch) and the
+sealed workload, notes the generation of every key it relied on, and returns
+read-fact lock requests (share for keys it reads, update for the consumption
+mark). `ConsumeObligation` runs in the same `driver.WriteTx` after the writer
+acquired the union of locks and `Head`; it fences every relied-on key at its
+observed generation with `ExpectCheckpoint` (`Recheck`) and stages its single
+consumption with a generation-zero `StageCheckpoint`. Any error refuses with
+zero writes. The attestation track
 (`internal/core/gateattest`) owns the observation, decision and consumption
 keys and codecs and implements the hook; `RefuseObligations` is the default.
 The refusal is the existing `precondition_failed` code with

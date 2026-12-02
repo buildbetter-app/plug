@@ -87,6 +87,13 @@ func openMemory(t *testing.T) (*memory.Store, driver.ActiveLease) {
 
 func stageInTx(t *testing.T, store *memory.Store, lease driver.ActiveLease, instances []Instance) error {
 	t.Helper()
+	return stageInTxWith(t, store, lease, store, instances)
+}
+
+// stageInTxWith runs StageCreation in one write transaction after Lock and
+// Head, passing checkpoints as its capability argument, and commits.
+func stageInTxWith(t *testing.T, store *memory.Store, lease driver.ActiveLease, checkpoints driver.CheckpointStore, instances []Instance) error {
+	t.Helper()
 	ctx := context.Background()
 	meta, err := store.Meta(ctx)
 	if err != nil {
@@ -112,7 +119,7 @@ func stageInTx(t *testing.T, store *memory.Store, lease driver.ActiveLease, inst
 	if _, err := tx.Head(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := StageCreation(ctx, tx, store, instances); err != nil {
+	if err := StageCreation(ctx, tx, checkpoints, instances); err != nil {
 		return err
 	}
 	keys := make([]driver.LockKey, 0, len(locks))
@@ -157,6 +164,51 @@ func TestStageCreationPublishesOnceAndReadsBack(t *testing.T) {
 	again, _, _, _ := reader.Instance(ctx, instance.Gate)
 	if again.CreationRevision != instance.CreationRevision {
 		t.Fatal("sealed instance changed")
+	}
+}
+
+// unreadCheckpoints is a checkpoint capability that refuses every read.
+type unreadCheckpoints struct {
+	driver.CheckpointStore
+	loads int
+}
+
+func (u *unreadCheckpoints) LoadCheckpoint(context.Context, string) (driver.Checkpoint, error) {
+	u.loads++
+	return driver.Checkpoint{}, errors.New("store read inside the write transaction")
+}
+
+// StageCreation runs after Head inside the write transaction. A store read
+// there asks the connection pool for another connection while the writer
+// holds the store-wide write lock, so it must never read: the
+// generation-zero expectation of each stage is enforced at Commit.
+func TestStageCreationNeverReadsTheStore(t *testing.T) {
+	store, lease := openMemory(t)
+	ctx := context.Background()
+	unread := &unreadCheckpoints{CheckpointStore: store}
+	instance := sealedInstance()
+	if err := stageInTxWith(t, store, lease, unread, []Instance{instance}); err != nil {
+		t.Fatalf("creation without a store read: %v", err)
+	}
+	// A repeated creation of the same keys is refused by the driver at
+	// Commit, still without a store read, and publishes nothing.
+	if err := stageInTxWith(t, store, lease, unread, []Instance{instance}); !errors.Is(err, driver.ErrCheckpointConflict) {
+		t.Fatalf("repeated creation = %v, want a commit-time checkpoint conflict", err)
+	}
+	if unread.loads != 0 {
+		t.Fatalf("StageCreation read the store %d times", unread.loads)
+	}
+	reader, err := NewReader(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, observed, found, err := reader.Instance(ctx, instance.Gate)
+	if err != nil || !found || observed.Generation != 1 || got.WorkloadCommitment != instance.WorkloadCommitment {
+		t.Fatalf("sealed instance after the refused repeat: %#v %v %v %v", got, observed, found, err)
+	}
+	index, indexObserved, found, err := reader.Subject(ctx, instance.Subject)
+	if err != nil || !found || indexObserved.Generation != 1 || len(index.Bindings) != 1 {
+		t.Fatalf("subject index after the refused repeat: %#v %v %v %v", index, indexObserved, found, err)
 	}
 }
 

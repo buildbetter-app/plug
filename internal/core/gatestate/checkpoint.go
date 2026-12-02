@@ -366,9 +366,16 @@ func CreationLockRequests(subject model.Ref, gates []model.Ref) ([]driver.LockRe
 // StageCreation stages the sealed instances of one newly created guarded
 // subject and its subject index inside the creating write transaction. The
 // caller holds the CreationLockRequests locks and has taken Head. Every key
-// must still be absent; each is published by a generation-zero
-// compare-and-set atomically with the graph commit, so a concurrent or
-// repeated creation publishes nothing.
+// must still be absent: each is staged by a generation-zero StageCheckpoint,
+// whose expectation the driver enforces atomically with the graph commit, so
+// a concurrent or repeated creation publishes nothing (Commit fails with
+// driver.ErrCheckpointConflict, which the Writer retries as stale).
+//
+// StageCreation never reads the store. checkpoints only proves the checkpoint
+// capability: inside the write transaction a store read (LoadCheckpoint) asks
+// the connection pool for another connection while the writer holds the
+// store-wide write lock, so under pool pressure every writer would stall
+// until the write budget expired.
 func StageCreation(ctx context.Context, tx driver.WriteTx, checkpoints driver.CheckpointStore, instances []Instance) error {
 	stager, ok := tx.(driver.CheckpointWriteTx)
 	if !ok || checkpoints == nil {
@@ -414,13 +421,6 @@ func StageCreation(ctx context.Context, tx driver.WriteTx, checkpoints driver.Ch
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		current, err := checkpoints.LoadCheckpoint(ctx, key)
-		if err != nil {
-			return err
-		}
-		if current.Generation != 0 {
-			return driver.ErrCheckpointConflict
-		}
 		if err := stager.StageCheckpoint(ctx, key, 0, payloads[key]); err != nil {
 			return err
 		}
