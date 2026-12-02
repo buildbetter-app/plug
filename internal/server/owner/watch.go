@@ -790,8 +790,8 @@ func (o *Owner) refuseWatchEnded(w http.ResponseWriter) {
 // admitted and written through the publication fence, then flushed, bound to
 // the stream request's context. The 200 status and stream headers are held
 // until the first frame is admitted, so a refused first frame leaves room
-// for a typed refusal only. A refusal or a failed write ends the stream: it
-// is kept as the stream's typed end reason (for example "cancelled" when the
+// for a typed refusal only. A refusal or a failed write ends the stream: its
+// error is kept as the stream's end reason (for example "cancelled" when the
 // client went away, "expired" for a write past the frame's lifetime) and
 // fails every later Write. Non-200 answers (the adapter's own 400, 401, 404
 // and 503 control responses) pass through as is. It offers no Flush, Hijack
@@ -873,8 +873,9 @@ func (f *frameWriter) Write(p []byte) (int, error) {
 	})
 	if err != nil {
 		// A refusal at write start (cancelled, expired, closed) wrote zero
-		// bytes; a failed write is classified (cancelled, expired or
-		// write_failed). Either way the stream ends with this reason.
+		// bytes; a failed write is classified (cancelled, expired, or the
+		// transport's own error). Either way the stream ends with this error
+		// as its reason.
 		f.refused = err
 		return 0, err
 	}
