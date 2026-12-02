@@ -1,0 +1,35 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "v1compose_test",
+    size = "large",
+    srcs = glob(["*_test.go"]),
+    args = ["-test.v"],
+    tags = [
+        "exclusive",
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/core/authorityfloor",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/integration/v1presence/virtualauthn",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authzrpc",
+        "//internal/server/owner",
+        "//internal/server/principalauthn",
+        "//internal/server/transport/httpjson",
+        "//internal/server/v1compose",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)

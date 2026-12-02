@@ -1,4 +1,16 @@
+internal/integration/v1compose/BUILD.bazel
 internal/integration/v1compose/README.md
+internal/integration/v1compose/c1_gate_wired_test.go
+internal/integration/v1compose/client_test.go
+internal/integration/v1compose/engine_test.go
+internal/integration/v1compose/host_test.go
+internal/integration/v1compose/lifetime_linux_test.go
+internal/integration/v1compose/lifetime_other_test.go
+internal/integration/v1compose/lifetime_test.go
+internal/integration/v1compose/registry_test.go
+internal/integration/v1compose/state_test.go
+internal/integration/v1compose/store_test.go
+internal/integration/v1compose/trace_test.go
 internal/server/v1compose/BUILD.bazel
 internal/server/v1compose/gate.go
 internal/server/v1compose/gate_test.go
