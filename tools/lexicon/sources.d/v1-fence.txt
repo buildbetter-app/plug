@@ -4,9 +4,17 @@ internal/core/authorityfloor/trust.go
 internal/core/publication/BUILD.bazel
 internal/core/publication/commit.go
 internal/core/publication/context.go
+internal/core/publication/context_test.go
 internal/core/publication/fence.go
+internal/core/publication/fence_admission_test.go
+internal/core/publication/fence_lifecycle_test.go
+internal/core/publication/fence_ordering_test.go
+internal/core/publication/fence_saturation_test.go
+internal/core/publication/helpers_test.go
 internal/core/publication/lock.go
+internal/core/publication/lock_test.go
 internal/core/publication/trace.go
+internal/core/publication/trace_test.go
 internal/integration/v1fence/README.md
 internal/server/owner/BUILD.bazel
 internal/server/owner/extension.go

@@ -117,8 +117,8 @@ type Config struct {
 	// PublicationBudget caps a writer's wait for the exclusive side (K2:
 	// 250 ms stop local fence/publication budget).
 	PublicationBudget time.Duration
-	// FrameLifetime bounds queue residence plus write start for a frame
-	// without an explicit lifetime (K2: 5 s ordinary).
+	// FrameLifetime is the lane's bound on queue residence plus write start
+	// (K2: at most 5 s ordinary). A frame's own Lifetime can only shorten it.
 	FrameLifetime time.Duration
 	// MaxSlots caps reserved or queued frames per owner (K2: 1,024).
 	MaxSlots int
@@ -390,13 +390,14 @@ func (f *Fence) BeginCommit(ctx context.Context, intent CommitIntent) (*CommitTi
 		f.refuseCommit(intent, wait, err)
 		return nil, err
 	}
+	acquired := time.Now()
 	f.state.RLock()
 	term := f.term
 	err = f.admitCommitLocked(intent)
 	f.state.RUnlock()
 	if err != nil {
-		f.gate.unlock()
 		f.refuseCommit(intent, wait, err)
+		f.gate.unlock()
 		return nil, err
 	}
 	f.bump(func(s *Stats) {
@@ -405,7 +406,7 @@ func (f *Fence) BeginCommit(ctx context.Context, intent CommitIntent) (*CommitTi
 		}
 	})
 	f.trace(Event{Kind: EventCommitBegin, Term: term, Keys: intent.Keys, Method: intent.Method, Stream: intent.Request, WaitNanos: wait.Nanoseconds()})
-	return &CommitTicket{fence: f, intent: intent, term: term, acquired: time.Now(), wait: wait}, nil
+	return &CommitTicket{fence: f, intent: intent, term: term, acquired: acquired, wait: wait}, nil
 }
 
 func (f *Fence) admitCommitLocked(intent CommitIntent) error {
@@ -528,19 +529,29 @@ func (t *CommitTicket) Committed() {
 	if t == nil {
 		return
 	}
+	t.commit(nil)
+}
+
+// commit installs the staged denies and term open and applies transition (an
+// owner lifecycle change, which may return events to report) in one state
+// update, so the lock-free readers (Denied, Serving, Status) never observe a
+// partial publication. Events are reported before the exclusive side is
+// released, so a Recorder orders them before every admission or commit that
+// observes them.
+func (t *CommitTicket) commit(transition func(*Fence) []Event) {
 	first, denies, openTerm, opening := t.finish()
 	if !first {
 		return
 	}
 	f := t.fence
+	installed := make([]StopRecord, 0, len(opening)+len(denies))
 	f.state.Lock()
-	installed := 0
 	install := func(record StopRecord) {
 		if _, exists := f.denied[record.Key]; exists {
 			return // denies are monotone: the first durable stop is kept
 		}
 		f.denied[record.Key] = record
-		installed++
+		installed = append(installed, record)
 	}
 	for _, record := range opening {
 		install(record)
@@ -548,27 +559,44 @@ func (t *CommitTicket) Committed() {
 	for _, record := range denies {
 		install(record)
 	}
-	if openTerm != 0 && f.phase == PhaseNew {
+	opened := openTerm != 0 && f.phase == PhaseNew
+	if opened {
 		f.phase, f.term = PhaseOpen, openTerm
+	}
+	var events []Event
+	if transition != nil {
+		events = transition(f)
 	}
 	term := f.term
 	f.state.Unlock()
-	hold := time.Since(t.acquired)
-	f.gate.unlock()
-	f.bump(func(s *Stats) {
+	for _, record := range installed {
+		f.trace(Event{Kind: EventDenyInstalled, Term: record.Term, Sequence: record.Sequence, Keys: []Key{record.Key}, Stream: record.StopID})
+	}
+	if opened {
+		f.trace(Event{Kind: EventTermOpened, Term: openTerm})
+	}
+	for _, event := range events {
+		f.trace(event)
+	}
+	f.trace(Event{Kind: EventCommitted, Term: term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request})
+	f.release(t, func(s *Stats) {
 		s.Commits++
-		s.Denies += uint64(installed)
+		s.Denies += uint64(len(installed))
+	})
+}
+
+// release records the ticket's exclusive hold and releases the side.
+func (f *Fence) release(t *CommitTicket, update func(*Stats)) {
+	hold := time.Since(t.acquired)
+	f.bump(func(s *Stats) {
+		if update != nil {
+			update(s)
+		}
 		if hold > s.MaxExclusiveHold {
 			s.MaxExclusiveHold = hold
 		}
 	})
-	for _, record := range denies {
-		f.trace(Event{Kind: EventDenyInstalled, Term: record.Term, Sequence: record.Sequence, Keys: []Key{record.Key}, Stream: record.StopID})
-	}
-	if openTerm != 0 {
-		f.trace(Event{Kind: EventTermOpened, Term: openTerm})
-	}
-	f.trace(Event{Kind: EventCommitted, Term: term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request})
+	f.gate.unlock()
 }
 
 // Aborted discards staged denies after a proven rollback and releases the
@@ -580,8 +608,8 @@ func (t *CommitTicket) Aborted() {
 	if first, _, _, _ := t.finish(); !first {
 		return
 	}
-	t.fence.gate.unlock()
 	t.fence.trace(Event{Kind: EventAborted, Term: t.term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request})
+	t.fence.release(t, nil)
 }
 
 // Indeterminate latches data admission closed because COMMIT may have
@@ -598,12 +626,13 @@ func (t *CommitTicket) Indeterminate(reason string) {
 	f.state.Lock()
 	f.latched = true
 	f.state.Unlock()
-	f.gate.unlock()
 	f.trace(Event{Kind: EventIndeterminate, Term: t.term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request, Error: reason})
+	f.release(t, nil)
 }
 
 // Recover installs the durable stops read back by the owner after an
-// indeterminate publication and clears the latch.
+// indeterminate publication and clears the latch in the same state update,
+// so admission never reopens with an incomplete stop set.
 func (f *Fence) Recover(ctx context.Context, stops []StopRecord) error {
 	ticket, err := f.BeginCommit(ctx, CommitIntent{Control: true, Method: "owner.recover"})
 	if err != nil {
@@ -613,11 +642,10 @@ func (f *Fence) Recover(ctx context.Context, stops []StopRecord) error {
 		ticket.Aborted()
 		return err
 	}
-	f.state.Lock()
-	f.latched = false
-	f.state.Unlock()
-	ticket.Committed()
-	f.trace(Event{Kind: EventLatchRecovered, Term: ticket.term})
+	ticket.commit(func(f *Fence) []Event {
+		f.latched = false
+		return []Event{{Kind: EventLatchRecovered, Term: f.term}}
+	})
 	return nil
 }
 
@@ -628,29 +656,26 @@ func (f *Fence) BeginClose(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	f.state.Lock()
-	if f.phase == PhaseOpen || f.phase == PhaseNew {
-		f.phase = PhaseClosing
-	}
-	term := f.term
-	f.state.Unlock()
-	ticket.Committed()
-	f.trace(Event{Kind: EventTermClosing, Term: term})
+	ticket.commit(func(f *Fence) []Event {
+		if f.phase == PhaseOpen || f.phase == PhaseNew {
+			f.phase = PhaseClosing
+		}
+		return []Event{{Kind: EventTermClosing, Term: f.term}}
+	})
 	return nil
 }
 
-// Close refuses every later admission and commit.
+// Close refuses every later admission and commit, and revokes egress: an
+// admitted frame that has not begun its write can no longer write.
 func (f *Fence) Close(ctx context.Context) error {
 	ticket, err := f.BeginCommit(ctx, CommitIntent{Control: true, Method: "owner.closed"})
 	if err != nil {
 		return err
 	}
-	f.state.Lock()
-	f.phase = PhaseClosed
-	term := f.term
-	f.state.Unlock()
-	ticket.Committed()
-	f.trace(Event{Kind: EventTermClosed, Term: term})
+	ticket.commit(func(f *Fence) []Event {
+		f.phase = PhaseClosed
+		return []Event{{Kind: EventTermClosed, Term: f.term}}
+	})
 	return nil
 }
 
@@ -670,8 +695,9 @@ type Frame struct {
 	Keys []Key
 	// Bytes are the exact immutable wire bytes.
 	Bytes []byte
-	// Lifetime bounds queue residence and write start; zero uses the
-	// configured FrameLifetime.
+	// Lifetime is the frame's bound lifetime (for example its credential's
+	// remaining validity). It further caps the configured FrameLifetime and
+	// never extends it; zero uses FrameLifetime.
 	Lifetime time.Duration
 }
 
@@ -719,9 +745,9 @@ func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
 		return nil, ErrInvalid
 	}
 	size := int64(len(frame.Bytes))
-	lifetime := frame.Lifetime
-	if lifetime <= 0 {
-		lifetime = f.cfg.FrameLifetime
+	lifetime := f.cfg.FrameLifetime
+	if frame.Lifetime > 0 && frame.Lifetime < lifetime {
+		lifetime = frame.Lifetime
 	}
 	info := FrameInfo{Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: append([]Key(nil), frame.Keys...), Length: len(frame.Bytes)}
 	if size > f.cfg.MaxFrameBytes {
@@ -782,13 +808,23 @@ func (s *Staged) free() {
 	f.capacity.Unlock()
 }
 
-// Discard releases the frame's capacity without writing any byte.
+// Discard releases the frame's capacity without writing any byte. It ends a
+// staged frame, a frame whose admission is still pending (that Admit then
+// refuses with ErrInvalid) or an admitted frame whose write has not begun.
+// A frame whose write has begun keeps its reservation until the write
+// returns, so its stream never has two outstanding frames.
 func (s *Staged) Discard() {
 	if s == nil {
 		return
 	}
-	if s.state.Swap(frameDone) == frameDone {
-		return
+	for {
+		state := s.state.Load()
+		if state == frameWriting || state == frameDone {
+			return
+		}
+		if s.state.CompareAndSwap(state, frameDone) {
+			break
+		}
 	}
 	s.free()
 	s.fence.trace(Event{Kind: EventDiscard, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Digest: s.info.Digest})
@@ -796,64 +832,74 @@ func (s *Staged) Discard() {
 
 // Admit takes the shared side within AdmissionBudget, compares the term,
 // latch, keyed stop set and frame lifetime, and returns the write capability.
-// A refusal releases the reserved capacity; no byte of the frame can be
-// written afterwards.
+// Lock wait plus final admission stays within the admission budget and the
+// caller's deadline. A refusal releases the reserved capacity; no byte of the
+// frame can be written afterwards.
 func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 	if s == nil || ctx == nil || !s.state.CompareAndSwap(frameStaged, frameAdmitting) {
 		return nil, ErrInvalid
 	}
 	f := s.fence
-	start := time.Now()
 	deadline := boundedDeadline(ctx, f.cfg.AdmissionBudget)
-	var wait time.Duration
-	err := ctx.Err()
+	if ctx.Err() != nil {
+		return nil, s.refuseAdmission(0, 0, ErrDeadline)
+	}
+	wait, err := f.gate.rlock(ctx, deadline)
 	if err != nil {
+		return nil, s.refuseAdmission(0, wait, err)
+	}
+	f.state.RLock()
+	term := f.term
+	switch {
+	case f.phase != PhaseOpen:
+		err = ErrNotServing
+	case f.latched:
+		err = ErrLatched
+	default:
+		err = f.checkKeysLocked(s.info.Keys)
+	}
+	f.state.RUnlock()
+	if err == nil && !f.cfg.Clock().Before(s.info.Deadline) {
+		err = ErrExpired
+	}
+	if err == nil && (time.Now().After(deadline) || ctx.Err() != nil) {
 		err = ErrDeadline
-	} else {
-		wait, err = f.gate.rlock(ctx, deadline)
 	}
-	var term uint64
-	if err == nil {
-		f.state.RLock()
-		term = f.term
-		switch {
-		case f.phase != PhaseOpen:
-			err = ErrNotServing
-		case f.latched:
-			err = ErrLatched
-		default:
-			err = f.checkKeysLocked(s.info.Keys)
-		}
-		f.state.RUnlock()
-		if err == nil && !f.cfg.Clock().Before(s.info.Deadline) {
-			err = ErrExpired
-		}
-		if err == nil && time.Since(start) > f.cfg.AdmissionBudget {
-			err = ErrDeadline
-		}
-		if err == nil {
-			s.state.Store(frameAdmitted)
-		}
-		f.gate.runlock()
+	// The frame becomes writable here, under the shared side, unless it was
+	// discarded while its admission was pending.
+	if err == nil && !s.state.CompareAndSwap(frameAdmitting, frameAdmitted) {
+		err = ErrInvalid
 	}
+	// The outcome is reported before the shared side is released, so a
+	// Recorder orders it against every deny by the fence's own order.
 	if err != nil {
-		s.state.Store(frameDone)
-		s.free()
-		f.bump(func(st *Stats) { st.Refused++ })
-		f.trace(Event{Kind: EventAdmitRefused, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds(), Error: Reason(err)})
+		err = s.refuseAdmission(term, wait, err)
+		f.gate.runlock()
 		return nil, err
 	}
+	f.trace(Event{Kind: EventAdmit, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds()})
+	f.gate.runlock()
 	f.bump(func(st *Stats) {
 		st.Admitted++
 		if wait > st.MaxAdmissionWait {
 			st.MaxAdmissionWait = wait
 		}
 	})
-	f.trace(Event{Kind: EventAdmit, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds()})
 	if hook := f.cfg.Hooks.Admitted; hook != nil {
 		hook(ctx, s.Info())
 	}
 	return &Admitted{staged: s}, nil
+}
+
+// refuseAdmission ends a frame whose admission failed, releases its capacity
+// and reports the refusal. It returns err.
+func (s *Staged) refuseAdmission(term uint64, wait time.Duration, err error) error {
+	s.state.Store(frameDone)
+	s.free()
+	f := s.fence
+	f.bump(func(st *Stats) { st.Refused++ })
+	f.trace(Event{Kind: EventAdmitRefused, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds(), Error: Reason(err)})
+	return err
 }
 
 // Info returns the binding of the admitted frame.
@@ -862,9 +908,10 @@ func (a *Admitted) Info() FrameInfo { return a.staged.Info() }
 // Bytes returns a copy of the admitted wire bytes.
 func (a *Admitted) Bytes() []byte { return append([]byte(nil), a.staged.bytes...) }
 
-// Write rechecks the frame lifetime and hands the exact bytes to write. It
-// runs outside the fence and performs no database or floor work. The
-// capacity is released when write returns. Write may be called once.
+// Write rechecks the frame lifetime and the term's egress (a closed term
+// writes nothing) and hands the exact bytes to write. It runs outside the
+// fence and performs no database or floor work. The capacity is released
+// when write returns. Write may be called once.
 func (a *Admitted) Write(write func([]byte) error) error {
 	if a == nil || write == nil {
 		return ErrInvalid
@@ -878,10 +925,20 @@ func (a *Admitted) Write(write func([]byte) error) error {
 		s.state.Store(frameDone)
 		s.free()
 	}()
-	if !f.cfg.Clock().Before(s.info.Deadline) {
+	f.state.RLock()
+	closed := f.phase == PhaseClosed
+	f.state.RUnlock()
+	var refused error
+	switch {
+	case closed:
+		refused = ErrNotServing
+	case !f.cfg.Clock().Before(s.info.Deadline):
+		refused = ErrExpired
+	}
+	if refused != nil {
 		f.bump(func(st *Stats) { st.Refused++ })
-		f.trace(Event{Kind: EventWriteRefused, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Digest: s.info.Digest, Error: Reason(ErrExpired)})
-		return ErrExpired
+		f.trace(Event{Kind: EventWriteRefused, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Digest: s.info.Digest, Error: Reason(refused)})
+		return refused
 	}
 	f.trace(Event{Kind: EventWriteBegin, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest})
 	err := write(s.bytes)

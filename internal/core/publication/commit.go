@@ -19,14 +19,15 @@ import (
 // either the ordinary commit is entirely earlier, or it observes the deny and
 // is refused before COMMIT.
 //
-// When ctx carries an active ticket (WithTicket), CheckCommit compares under
-// that held ticket instead of acquiring the fence again.
+// When ctx carries an active ticket of this fence (WithTicket), CheckCommit
+// compares under that held ticket instead of acquiring the fence again. A
+// ticket of another fence is ignored: it holds nothing here.
 func (f *Fence) CheckCommit(ctx context.Context) error {
 	if f == nil || ctx == nil {
 		return ErrInvalid
 	}
 	keys := KeysFrom(ctx)
-	if ticket := TicketFrom(ctx); ticket != nil && ticket.Active() {
+	if ticket := TicketFrom(ctx); ticket != nil && ticket.fence == f && ticket.Active() {
 		return ticket.Check(keys...)
 	}
 	intent := CommitIntent{Keys: keys, Request: RequestFrom(ctx)}
@@ -43,18 +44,21 @@ func (f *Fence) CheckCommit(ctx context.Context) error {
 	term := f.term
 	err = f.admitCommitLocked(intent)
 	f.state.RUnlock()
-	f.gate.runlock()
+	// The outcome is reported before the shared side is released, so a
+	// Recorder orders it against every deny by the fence's own order.
 	if err != nil {
 		f.refuseCommit(intent, wait, err)
+		f.gate.runlock()
 		return err
 	}
+	f.trace(Event{Kind: EventCommitChecked, Term: term, Keys: keys, Stream: intent.Request, WaitNanos: wait.Nanoseconds()})
+	f.gate.runlock()
 	f.bump(func(s *Stats) {
 		s.Commits++
 		if wait > s.MaxCommitWait {
 			s.MaxCommitWait = wait
 		}
 	})
-	f.trace(Event{Kind: EventCommitChecked, Term: term, Keys: keys, Stream: intent.Request, WaitNanos: wait.Nanoseconds()})
 	return nil
 }
 
