@@ -15,11 +15,11 @@ import (
 // (types declared by the extension layer attached to the effective catalog).
 // Every other type keeps the edition-1 runtime unchanged.
 
-// normalizeEdition2Transition lowers node.transition: the typed action is dispatched
-// on the stored Before image of the single target node (never the proposal),
-// and the only patch is fields.status set to the action's default target.
-// Dispatch refusals are raised here with their typed codes and details.
-// Trusted action context on any other method refuses.
+// normalizeEdition2Transition lowers node.transition: the typed action is
+// dispatched on the stored Before image of the single target node (never the
+// proposal), and the only patch is fields.status set to the action's default
+// target. Dispatch refusals are raised here with their typed codes and
+// details. Trusted action context on any other method refuses.
 func (o *Ontology) normalizeEdition2Transition(proposal port.ProposedChange) ([]port.Patch, error) {
 	if proposal.Meta.Method != ontology.TransitionMethod {
 		return nil, violationsError([]ontology.Violation{{Code: "invalid_params", Field: "action", Message: "a typed action requires node.transition", Reason: ontology.ReasonActionContext}})
@@ -51,8 +51,9 @@ func (o *Ontology) normalizeEdition2Transition(proposal port.ProposedChange) ([]
 	return []port.Patch{{Resource: change.Resource, Paths: map[string]json.RawMessage{"fields.status": raw}}}, nil
 }
 
-// edition2ProposedDocument decodes a change's proposed image, if any. Normalize
-// uses it both to recognize owned types and for the edition-1 lowering.
+// edition2ProposedDocument decodes a change's proposed image, if any.
+// Normalize uses it both to recognize owned types and for the edition-1
+// lowering.
 func (o *Ontology) edition2ProposedDocument(change port.Change) (pipeline.Document, error) {
 	if !hasDocument(change.After) {
 		return pipeline.Document{}, nil

@@ -530,6 +530,91 @@ func TestEdition2NormalizeDispatchesOnlyCallerActions(t *testing.T) {
 	e2WantRefusal(t, err, "invalid_params", map[string]any{"reason": "unknown_action", "action": "close"})
 }
 
+// issue lowering and refusals on the layered host equal the same catalog
+// compiled without the layer and the stock built-in runtime, byte for byte.
+func TestEdition2LeavesIssueLoweringAndRefusalsUnchanged(t *testing.T) {
+	ctx := context.Background()
+	layer := e2CompiledLayer(t, nil)
+	document, err := ontology.MergeEdition2Projection(ontology.DefaultDocument(), layer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, problems := ontology.Compile(document, nil, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	runtimes := map[string]*Ontology{"layered": e2LayeredOntology(t, layer), "plain": NewOntology(snapshot.Effective), "stock": NewOntology(nil)}
+	ref := model.RefByID("pl-issue", "")
+	body := func(status string, fields map[string]any) []byte {
+		doc := pipeline.Document{ID: ref.ID, Type: "issue", Project: "local", Fields: map[string]any{}}
+		for key, value := range fields {
+			doc.Fields[key] = value
+		}
+		if status != "" {
+			doc.Fields["status"] = status
+		}
+		raw, err := doc.Body()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	stored := map[string]any{"title": "A", "priority": json.Number("2"), "template": false}
+	proposals := []port.ProposedChange{
+		{Meta: model.WriteMeta{Method: "bead.create"}, Changes: []port.Change{{Resource: model.ResourceRef{Kind: "bead", Ref: ref}, Op: model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Type: "issue", Fields: map[string]any{"title": "A"}}}, After: body("", map[string]any{"title": "A"}), SetBy: map[string]string{"fields.title": "request"}}}},
+		{Meta: model.WriteMeta{Method: "bead.create"}, Changes: []port.Change{{Resource: model.ResourceRef{Kind: "bead", Ref: ref}, Op: model.Op{Kind: model.OpCreate, Create: &model.CreateOp{Type: "issue", Fields: map[string]any{"approved_text": true}}}, After: body("", map[string]any{"approved_text": true}), SetBy: map[string]string{"fields.approved_text": "request"}}}},
+		{Meta: model.WriteMeta{Method: "bead.close"}, Changes: []port.Change{{Resource: model.ResourceRef{Kind: "bead", Ref: ref}, Op: model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref, Fields: map[string]any{}}}, Before: body("todo", stored), After: body("todo", stored)}}},
+		{Meta: model.WriteMeta{Method: "bead.update"}, Changes: []port.Change{{Resource: model.ResourceRef{Kind: "bead", Ref: ref}, Op: model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref, Fields: map[string]any{"approved_text": true}}}, Before: body("todo", stored), After: body("todo", map[string]any{"title": "A", "priority": json.Number("2"), "template": false, "approved_text": true}), SetBy: map[string]string{"fields.approved_text": "request"}}}},
+		{Meta: model.WriteMeta{Method: "bead.update"}, Changes: []port.Change{{Resource: model.ResourceRef{Kind: "bead", Ref: ref}, Op: model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref, Fields: map[string]any{"priority": "high"}}}, Before: body("todo", stored), After: body("todo", map[string]any{"title": "A", "priority": "high", "template": false}), SetBy: map[string]string{"fields.priority": "request"}}}},
+	}
+	for i, proposal := range proposals {
+		results := map[string]string{}
+		for name, runtime := range runtimes {
+			patches, normalizeErr := runtime.Normalize(ctx, proposal, nil)
+			var validateErr error
+			if !hasDocument(proposal.Changes[0].Before) || proposal.Meta.Method == "bead.update" {
+				// These proposals need no tracked graph read.
+				validateErr = runtime.Validate(ctx, proposal, nil)
+			}
+			encoded, err := json.Marshal(struct {
+				Patches   []port.Patch
+				Normalize any
+				Validate  any
+			}{patches, normalizeErr, validateErr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			results[name] = string(encoded)
+		}
+		if results["layered"] != results["plain"] || results["layered"] != results["stock"] {
+			t.Fatalf("proposal %d diverges: %#v", i, results)
+		}
+	}
+}
+
+// The Writer's create selector seam never refuses an owned type before
+// authorization: it keeps the initial status and Validate refuses the
+// selector afterwards. Unowned types keep their exact selection.
+func TestEdition2CreateStatusDefersOwnedSelectors(t *testing.T) {
+	o := e2LayeredOntology(t, e2CompiledLayer(t, nil))
+	for _, requested := range []string{"published", "draft", "no-such-status"} {
+		if status, ok := o.CreateStatus("local", edition2.V1BriefType, &requested); !ok || status != "draft" {
+			t.Fatalf("owned selector %q: %q %v", requested, status, ok)
+		}
+	}
+	if status, ok := o.CreateStatus("local", edition2.V1BriefType, nil); !ok || status != "draft" {
+		t.Fatalf("owned initial: %q %v", status, ok)
+	}
+	stock := NewOntology(nil)
+	for _, requested := range []string{"todo", "in_progress", "done", "draft", "nope"} {
+		gotStatus, gotOK := o.CreateStatus("local", "issue", &requested)
+		wantStatus, wantOK := stock.CreateStatus("local", "issue", &requested)
+		if gotStatus != wantStatus || gotOK != wantOK {
+			t.Fatalf("issue selector %q: layered %q %v, stock %q %v", requested, gotStatus, gotOK, wantStatus, wantOK)
+		}
+	}
+}
+
 func TestEdition2RequestTouchedExcludesHostAndLoweringWrites(t *testing.T) {
 	target := "draft"
 	for _, tc := range []struct {
