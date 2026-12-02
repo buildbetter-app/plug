@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -255,14 +256,11 @@ func TestF5Orderings(t *testing.T) {
 			h.hooks.set(nil, gate.hook, nil)
 			c := h.conn(calls)
 			h.renew()
-			got := make(chan wireCall, 1)
-			go func() {
-				got <- c.call(token, "a-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit a"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-a-commit"), "return": "full"})
-			}()
+			got := c.goCall(token, "a-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit a"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-a-commit"), "return": "full"})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-a-commit-stop")
 			close(gate.release)
-			call := <-got
+			call := await(t, got)
 			h.hooks.clear()
 			if call.Status != http.StatusOK || call.Reply.Error != nil || call.BodySHA256 != info.Digest {
 				t.Fatalf("(a commit) receipt after stop: %s", describe(call))
@@ -289,23 +287,22 @@ func TestF5Orderings(t *testing.T) {
 		{
 			token := h.issue(worker("f5-b-commit"))
 			reached, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			// Pause after authentication admitted the live key and before
+			var first atomic.Bool
+			// Pause the first post-authentication pass of the live key, before
 			// dispatch: the commit is prepared only after the stop, so the
-			// native pre-COMMIT fence check must refuse it.
+			// native pre-COMMIT fence check must refuse it. Later passes (the
+			// stop itself uses the same credential) are never held.
 			h.hooks.setAuthenticated(func(ctx context.Context, key publication.Key) {
-				if key != publication.CredentialKey(token) {
+				if key != publication.CredentialKey(token) || !first.CompareAndSwap(false, true) {
 					return
 				}
-				once.Do(func() { close(reached); <-release })
+				close(reached)
+				<-release
 			})
 			c := h.conn(calls)
 			h.renew()
 			headBefore := h.meta().Head
-			got := make(chan wireCall, 1)
-			go func() {
-				got <- c.call(token, "b-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit b"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-b-commit"), "return": "full"})
-			}()
+			got := c.goCall(token, "b-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit b"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-b-commit"), "return": "full"})
 			select {
 			case <-reached:
 			case <-time.After(20 * time.Second):
@@ -319,7 +316,7 @@ func TestF5Orderings(t *testing.T) {
 			}
 			stop := selfStop(t, h, calls, token, "f5-b-commit-stop")
 			close(release)
-			call := <-got
+			call := await(t, got)
 			h.hooks.clear()
 			refusedCall(t, call, http.StatusUnauthorized, "unauthenticated")
 			if headAfter := h.meta().Head; headAfter.String() != headBefore.String() {

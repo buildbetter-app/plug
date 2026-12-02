@@ -227,19 +227,16 @@ func TestF3Release(t *testing.T) {
 		}, nil)
 		paused.Add(2)
 		h.renew()
-		results := make(chan wireCall, 2)
+		var results []<-chan asyncCall
 		for i := 0; i < 2; i++ {
-			conn := h.conn(calls)
-			go func() {
-				results <- conn.call(reader, "reader", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
-			}()
+			results = append(results, h.conn(calls).goCall(reader, "reader", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project}))
 		}
 		paused.Wait()
 		saturatedStart := time.Now()
 		saturated := h.conn(calls).call(reader, "reader", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 		saturatedElapsed := time.Since(saturatedStart)
 		close(release)
-		first, second := <-results, <-results
+		first, second := await(t, results[0]), await(t, results[1])
 		h.hooks.clear()
 		refusedCall(t, saturated, http.StatusServiceUnavailable, "busy")
 		if first.Status != http.StatusOK || second.Status != http.StatusOK {

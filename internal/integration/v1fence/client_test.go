@@ -105,9 +105,19 @@ func (c *conn) localAddr() string {
 }
 
 // call posts one JSON-RPC request with an optional idempotency key and
-// returns the socket-observed response.
+// returns the socket-observed response. It must run on the test goroutine;
+// other goroutines use callE.
 func (c *conn) call(token, label, method string, params map[string]any, meta map[string]any) wireCall {
 	c.t.Helper()
+	call, err := c.callE(token, label, method, params, meta)
+	if err != nil {
+		c.t.Fatalf("%s: %v", method, err)
+	}
+	return call
+}
+
+// callE is call without testing.T failure, safe on any goroutine.
+func (c *conn) callE(token, label, method string, params map[string]any, meta map[string]any) (wireCall, error) {
 	p := map[string]any{}
 	for k, v := range params {
 		p[k] = v
@@ -121,18 +131,26 @@ func (c *conn) call(token, label, method string, params map[string]any, meta map
 	c.mu.Unlock()
 	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": p})
 	if err != nil {
-		c.t.Fatal(err)
+		return wireCall{}, err
 	}
-	return c.post(token, label, method, httpjson.Path, body)
+	return c.postE(token, label, method, httpjson.Path, body)
 }
 
 func (c *conn) post(token, label, method, path string, body []byte) wireCall {
 	c.t.Helper()
+	call, err := c.postE(token, label, method, path, body)
+	if err != nil {
+		c.t.Fatalf("%s: %v", method, err)
+	}
+	return call
+}
+
+func (c *conn) postE(token, label, method, path string, body []byte) (wireCall, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(c.trace(ctx), http.MethodPost, c.base+path, bytes.NewReader(body))
 	if err != nil {
-		c.t.Fatal(err)
+		return wireCall{}, err
 	}
 	req.Header.Set("Plug-RPC", "1")
 	req.Header.Set("Content-Type", "application/json")
@@ -142,12 +160,12 @@ func (c *conn) post(token, label, method, path string, body []byte) wireCall {
 	call := wireCall{Method: method, Credential: label, Request: json.RawMessage(body), Started: time.Now().UTC()}
 	res, err := c.client.Do(req)
 	if err != nil {
-		c.t.Fatalf("%s: %v", method, err)
+		return wireCall{}, err
 	}
 	raw, err := io.ReadAll(res.Body)
 	_ = res.Body.Close()
 	if err != nil {
-		c.t.Fatalf("%s read: %v", method, err)
+		return wireCall{}, fmt.Errorf("read: %w", err)
 	}
 	call.Finished = time.Now().UTC()
 	call.Status, call.Header, call.Body, call.BodySHA256 = res.StatusCode, res.Header.Clone(), string(raw), digest(raw)
@@ -158,7 +176,38 @@ func (c *conn) post(token, label, method, path string, body []byte) wireCall {
 	if c.journal != nil {
 		c.journal.add(call)
 	}
-	return call
+	return call, nil
+}
+
+// asyncCall is the outcome of a call made on another goroutine.
+type asyncCall struct {
+	call wireCall
+	err  error
+}
+
+// goCall runs callE on a new goroutine and delivers its outcome.
+func (c *conn) goCall(token, label, method string, params, meta map[string]any) <-chan asyncCall {
+	out := make(chan asyncCall, 1)
+	go func() {
+		call, err := c.callE(token, label, method, params, meta)
+		out <- asyncCall{call, err}
+	}()
+	return out
+}
+
+// await receives an async call's outcome on the test goroutine.
+func await(t *testing.T, ch <-chan asyncCall) wireCall {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if got.err != nil {
+			t.Fatalf("async call: %v", got.err)
+		}
+		return got.call
+	case <-time.After(90 * time.Second):
+		t.Fatal("async call did not finish")
+		return wireCall{}
+	}
 }
 
 // get performs a plain GET (health).

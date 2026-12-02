@@ -168,11 +168,10 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 		return nil, err
 	}
 	o := &Owner{cfg: config, store: config.Host.Store, lease: config.Host.Lease, fence: fence, registry: config.Registry, tracer: config.Tracer, phase: "new", instance: publication.NewNonce()}
-	provider, err := NewStopProvider(config.Host.Provider, fence, config.Tracer)
+	provider, err := newStopProvider(config.Host.Provider, fence, config.Tracer, config.Hooks.AfterAuthentication)
 	if err != nil {
 		return nil, err
 	}
-	provider.after = config.Hooks.AfterAuthentication
 	host := config.Host
 	host.Provider = provider
 	host.Fence = fence
