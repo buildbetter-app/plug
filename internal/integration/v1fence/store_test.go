@@ -3,9 +3,12 @@ package v1fence_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,11 +31,38 @@ const (
 	storeIndex      = "index_build"
 	storeRead       = "read_open"
 	storeLoad       = "checkpoint_load"
+	// TEST-ONLY begin events: reported immediately BEFORE the inner Read or
+	// Write call, so a window shows that no store transaction even started
+	// (an open event is reported only after the call returns). They carry
+	// the same request and connection attribution as the open events. They
+	// are not writeKinds: a write_begin is always followed by its own
+	// write_open (or an error-carrying write_open), which is the counted
+	// write.
+	storeReadBegin  = "read_begin"
+	storeWriteBegin = "write_begin"
+	// storeFaultInjected marks the TEST-ONLY SIMULATED indeterminate commit
+	// (faults_test.go): COMMIT not performed, outcome reported unknown.
+	storeFaultInjected = "fault_injected"
 )
 
 // writeKinds are the store-side kinds that open a write transaction or
 // publish directly.
 var writeKinds = map[string]bool{storeWriteOpen: true, storeCheckpoint: true, storeFinalize: true, storeSession: true, storeMigrate: true, storeIndex: true}
+
+// storeBegins returns the TEST-ONLY store begin events (read_begin and
+// write_begin) among events, in order. An empty result over a window means
+// no store Read or Write call started inside it through the host's counting
+// store. It cannot see store calls that bypass the counting store (h.raw,
+// the engine probe, lease renewals on h.lease, direct readback handles).
+func storeBegins(events []publication.Event) []publication.Event {
+	var out []publication.Event
+	for _, event := range events {
+		if event.Source == publication.SourceStore && (event.Kind == storeReadBegin || event.Kind == storeWriteBegin) {
+			out = append(out, event)
+		}
+	}
+	return out
+}
 
 // fullStore is the exported store surface shared by the SQLite and
 // PostgreSQL drivers. Both concrete stores implement all of it, so the
@@ -67,10 +97,16 @@ var (
 // countingStore reports every store-level call to the shared evidence trace
 // with the request identity bound by the owner (publication.WithRequest).
 // It never wraps a transaction, so no optional transaction capability is
-// hidden.
+// hidden, with one TEST-ONLY exception: while a SIMULATED indeterminate
+// commit is armed (faults_test.go), the armed request's SQLite write
+// transaction is returned inside a wrapper whose exported method set is
+// checked at runtime to equal the inner transaction's exactly.
 type countingStore struct {
 	fullStore
 	tracer publication.Tracer
+
+	faultMu sync.Mutex
+	fault   *simulatedCommitFault
 }
 
 func newCountingStore(t *testing.T, inner driver.Store, tracer publication.Tracer) *countingStore {
@@ -91,12 +127,18 @@ func (s *countingStore) note(ctx context.Context, kind string, err error) {
 }
 
 func (s *countingStore) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	s.note(ctx, storeWriteBegin, nil)
 	tx, err := s.fullStore.Write(ctx, lease)
 	s.note(ctx, storeWriteOpen, err)
-	return tx, err
+	if err != nil {
+		return tx, err
+	}
+	// Unarmed (the normal case) this returns tx itself, unwrapped.
+	return s.simulatedFor(ctx, tx)
 }
 
 func (s *countingStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+	s.note(ctx, storeReadBegin, nil)
 	r, err := s.fullStore.Read(ctx, view)
 	s.note(ctx, storeRead, err)
 	return r, err
@@ -233,6 +275,143 @@ func (p *engineProbe) sampleErr() (engineSample, error) {
 		}
 	}
 	return s, nil
+}
+
+// TEST-ONLY exact PostgreSQL transaction-ID boundary.
+//
+// xidMark returns N, the first transaction ID not yet assigned anywhere in
+// the disposable cluster at the time of its last query. It starts at
+// pg_snapshot_xmax(pg_current_snapshot()) (one past the highest completed
+// transaction; IDs at or above it can still be assigned and running) and
+// steps forward while pg_xact_status(N) answers with a status, stopping at
+// the first N for which pg_xact_status raises SQLSTATE 22023 ("transaction
+// ID ... is in the future", raised exactly when N >= the server's next full
+// transaction ID). PostgreSQL assigns transaction IDs in strictly increasing
+// order, so xidUnassigned(N) staying true later proves that no transaction
+// anywhere in the cluster was assigned an ID in between: no write, no
+// row lock, no pg_current_xact_id() call.
+//
+// What it sees: every transaction ID assignment in the cluster (all
+// databases, all connections, including the host's store through a pgProxy
+// and autovacuum, which TestMain disables). What it cannot see: read-only
+// transactions (they never get an ID), which request caused an assignment,
+// or anything outside PostgreSQL. The probe's own statements are
+// autocommit SELECTs on its pinned direct connection; they never assign a
+// transaction ID (the idle control in TestInstrumentControls checks that).
+const sqlstateXIDInFuture = "22023"
+
+// xidMark returns the first unassigned transaction ID (see above). It must
+// run on the test goroutine; hooks use xidMarkErr.
+func (p *engineProbe) xidMark(t *testing.T) uint64 {
+	t.Helper()
+	n, err := p.xidMarkErr()
+	if err != nil {
+		t.Fatalf("TEST-ONLY transaction-ID mark: %v", err)
+	}
+	return n
+}
+
+// xidMarkErr is xidMark without a testing.T, safe on a server-side hook.
+func (p *engineProbe) xidMarkErr() (uint64, error) {
+	if p.engine != "postgres" {
+		return 0, fmt.Errorf("the transaction-ID boundary is PostgreSQL-only (engine %s)", p.engine)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var xmax string
+	if err := p.conn.QueryRowContext(ctx, "SELECT pg_snapshot_xmax(pg_current_snapshot())::text").Scan(&xmax); err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseUint(xmax, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("snapshot xmax %q: %w", xmax, err)
+	}
+	// Transactions at or above xmax that are still running are assigned:
+	// step over them. A bounded walk: the tests never hold thousands open.
+	for steps := 0; steps < 100000; steps++ {
+		assigned, err := p.xidAssignedErr(ctx, n)
+		if err != nil {
+			return 0, err
+		}
+		if !assigned {
+			return n, nil
+		}
+		n++
+	}
+	return 0, fmt.Errorf("no unassigned transaction ID within 100000 of snapshot xmax %s", xmax)
+}
+
+// xidUnassigned reports whether transaction ID n is still unassigned: true
+// exactly when pg_xact_status(n) still raises SQLSTATE 22023. Any other
+// error fails the test.
+func (p *engineProbe) xidUnassigned(t *testing.T, n uint64) bool {
+	t.Helper()
+	unassigned, err := p.xidUnassignedErr(n)
+	if err != nil {
+		t.Fatalf("TEST-ONLY transaction-ID boundary check of %d: %v", n, err)
+	}
+	return unassigned
+}
+
+// xidUnassignedErr is xidUnassigned without a testing.T.
+func (p *engineProbe) xidUnassignedErr(n uint64) (bool, error) {
+	if p.engine != "postgres" {
+		return false, fmt.Errorf("the transaction-ID boundary is PostgreSQL-only (engine %s)", p.engine)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	assigned, err := p.xidAssignedErr(ctx, n)
+	return !assigned, err
+}
+
+// xidAssignedErr asks pg_xact_status about n on the pinned probe connection
+// (an autocommit SELECT: no transaction ID). A returned row, including NULL
+// for an ID too old to report, means n was assigned; SQLSTATE 22023 means n
+// is in the future (unassigned).
+func (p *engineProbe) xidAssignedErr(ctx context.Context, n uint64) (bool, error) {
+	var status sql.NullString
+	err := p.conn.QueryRowContext(ctx, "SELECT pg_xact_status($1::text::xid8)", strconv.FormatUint(n, 10)).Scan(&status)
+	if err == nil {
+		return true, nil
+	}
+	var coded interface{ SQLState() string }
+	if errors.As(err, &coded) && coded.SQLState() == sqlstateXIDInFuture {
+		return false, nil
+	}
+	return false, err
+}
+
+// assignXIDControl is the TEST-ONLY positive control of the boundary: on a
+// separate direct connection (not the pinned probe connection, not the
+// host's store, not a pgProxy) it opens a transaction, calls
+// pg_current_xact_id() (which assigns a transaction ID), rolls back and
+// returns the assigned ID.
+func (p *engineProbe) assignXIDControl(t *testing.T) uint64 {
+	t.Helper()
+	if p.engine != "postgres" {
+		t.Fatalf("the transaction-ID control is PostgreSQL-only (engine %s)", p.engine)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	db, err := sql.Open("pgx", p.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var xid string
+	if err := tx.QueryRowContext(ctx, "SELECT pg_current_xact_id()::text").Scan(&xid); err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.ParseUint(xid, 10, 64)
+	if err != nil {
+		t.Fatalf("assigned transaction ID %q: %v", xid, err)
+	}
+	return n
 }
 
 // sameWrites reports whether two samples show no engine write in between.

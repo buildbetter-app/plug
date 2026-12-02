@@ -109,6 +109,13 @@ type hostOptions struct {
 	owner        string
 	fence        publication.Config
 	floorTimeout time.Duration
+	// pgProxy (TEST-ONLY, PostgreSQL only) makes the host open its store
+	// through the fault proxy's loopback address instead of the engine's
+	// direct DSN. Only the host's store (h.raw, h.store and the lease) goes
+	// through it; the engine probe, engines() admin connection and direct
+	// readback handles keep the direct DSN. Create the proxy before the host
+	// so its cleanup runs after the host has closed its store.
+	pgProxy *pgProxy
 }
 
 // host is one owner instance on one engine.
@@ -158,9 +165,13 @@ func newHost(t *testing.T, e engine, floor *registryProcess, recorder *publicati
 
 func (h *host) open() {
 	h.t.Helper()
-	raw, err := h.e.open(h.ctx)
+	open := h.e.open
+	if h.opts.pgProxy != nil {
+		open = h.opts.pgProxy.opener(h.t, h.e)
+	}
+	raw, err := open(h.ctx)
 	if err != nil {
-		h.t.Fatal(err)
+		h.t.Fatal(redactDSN(err.Error()))
 	}
 	h.raw = raw
 	h.store = newCountingStore(h.t, raw, h.recorder)
@@ -308,7 +319,7 @@ func (h *host) reopen() {
 func (h *host) secondOwner(id string) *host {
 	h.t.Helper()
 	b := &host{t: h.t, ctx: h.ctx, e: h.e, recorder: h.recorder, floor: h.floor, keys: h.keys, issuer: h.issuer,
-		opts:  hostOptions{owner: id, fence: h.opts.fence, floorTimeout: h.opts.floorTimeout},
+		opts:  hostOptions{owner: id, fence: h.opts.fence, floorTimeout: h.opts.floorTimeout, pgProxy: h.opts.pgProxy},
 		hooks: &interceptor{}, probe: h.probe, raw: h.raw, store: h.store, lease: h.lease, base: h.base, seeded: true}
 	b.bind()
 	h.t.Cleanup(func() {
