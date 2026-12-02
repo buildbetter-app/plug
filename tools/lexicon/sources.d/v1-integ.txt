@@ -1,1 +1,9 @@
+internal/integration/v1host/BUILD.bazel
 internal/integration/v1host/README.md
+internal/integration/v1host/digest.go
+internal/integration/v1host/digest_test.go
+internal/integration/v1host/docker.go
+internal/integration/v1host/engines.go
+internal/integration/v1host/engines_test.go
+internal/integration/v1host/wire.go
+internal/integration/v1vertical/harness_test.go

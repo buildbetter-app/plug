@@ -1,0 +1,40 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# Shared V1 integration host: test support for the V1 integration packages
+# (it imports "testing"), hence testonly.
+go_library(
+    name = "v1host",
+    testonly = True,
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    importpath = "github.com/buildbetter-app/plugs/internal/integration/v1host",
+    visibility = ["//internal/integration:__subpackages__"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+# Unit tests: SQLite and pure logic only. They start no container and are
+# not acceptance cells.
+go_test(
+    name = "v1host_test",
+    srcs = glob(["*_test.go"]),
+    embed = [":v1host"],
+    tags = ["local"],
+    deps = [
+        "//internal/core/model",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
