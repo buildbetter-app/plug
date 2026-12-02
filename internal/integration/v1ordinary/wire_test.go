@@ -130,13 +130,41 @@ func (f *fixture) exchange(c call, body []byte, token string) reply {
 func (f *fixture) log(c call, r reply, token string, attempt int) {
 	f.t.Helper()
 	tokenSum := sha256.Sum256([]byte(token))
+	code, trace := responseError(r.raw)
 	line := object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": c.step, "method": c.method,
 		"principal": c.by, "idempotency_key": c.key, "http_status": r.status, "attempt": attempt,
 		"credential":    object{"scheme": "Bearer", "token_sha256": hex.EncodeToString(tokenSum[:])},
 		"request_bytes": f.redact(c.step, "request_bytes", r.request), "request_sha256": sha256Hex(r.request),
 		"response_bytes": f.redact(c.step, "response_bytes", r.raw), "response_sha256": sha256Hex(r.raw),
-		"started": r.started, "finished": r.finished}
+		"started": r.started, "finished": r.finished, "elapsed_ms": r.elapsed().Milliseconds(),
+		"error_code": code, "trace_id": trace}
 	f.record("wire.jsonl", line)
+}
+
+// elapsed is the measured wall time of one exchange.
+func (r reply) elapsed() time.Duration {
+	if r.finished.IsZero() || r.started.IsZero() {
+		return 0
+	}
+	return r.finished.Sub(r.started)
+}
+
+// responseError extracts the typed error code and transport trace ID of a
+// response, if any, as per-request evidence. It never validates; the
+// closed-schema check is checkEnvelope.
+func responseError(raw []byte) (string, string) {
+	var envelope struct {
+		Error *struct {
+			Data struct {
+				Code    string `json:"code"`
+				TraceID string `json:"traceId"`
+			} `json:"data"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Error == nil {
+		return "", ""
+	}
+	return envelope.Error.Data.Code, envelope.Error.Data.TraceID
 }
 
 // checkEnvelope parses the response and validates every error against the

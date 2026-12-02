@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -245,11 +246,15 @@ func typedRetry[T any](t *testing.T, call func() (T, error)) (T, error) {
 	var value T
 	var err error
 	for attempt := 1; attempt <= 5; attempt++ {
+		started := time.Now()
 		value, err = call()
 		if !typedBudgetExpired(err) {
 			return value, err
 		}
-		t.Logf("attempt %d: authorization budget expired, retrying: %v", attempt, err)
+		// Package unit tests only (owner rule): log every retried attempt
+		// with its attempt number, error code and elapsed time. Public-wire
+		// acceptance cells never retry.
+		t.Logf("typed retry attempt %d: code=authz_unavailable cause=%v elapsed=%s", attempt, context.DeadlineExceeded, time.Since(started))
 	}
 	return value, err
 }

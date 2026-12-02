@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"sort"
 	"sync"
-	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/gatestate"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -309,15 +308,17 @@ func (f *fixture) publicGate(step string, g guarded) {
 }
 
 // concurrentSameKey sends n identical requests (same principal, payload and
-// idempotency key) at once behind a start barrier. A typed retryable refusal
-// is recorded and retried with the same key and payload; nothing else is
-// retried. It requires one fresh commit, n-1 replays, identical result bytes
-// and exactly one published changeset.
+// idempotency key) at once behind a start barrier. No request is ever
+// retried (evidence rule: a RED is never hidden behind a rerun): every
+// response is recorded, and any refusal, including an authorization budget
+// expiry, fails the step with its code, trace ID and elapsed time. It
+// requires one fresh commit, n-1 replays, identical result bytes and exactly
+// one published changeset.
 func (f *fixture) concurrentSameKey(c call, n int) []reply {
 	f.t.Helper()
 	f.steps++
 	failed := f.t.Failed()
-	fresh, retried := 0, 0
+	fresh := 0
 	var before, after durableState
 	defer func() {
 		verdict := "PASS"
@@ -326,7 +327,7 @@ func (f *fixture) concurrentSameKey(c call, n int) []reply {
 			f.redSteps = append(f.redSteps, c.step)
 		}
 		f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": c.step, "method": c.method,
-			"principal": c.by, "kind": "concurrent-same-key", "requests": n, "fresh": fresh, "replayed": n - fresh, "retried_retryable": retried,
+			"principal": c.by, "kind": "concurrent-same-key", "requests": n, "fresh": fresh, "replayed": n - fresh, "retries": "none (evidence rule)",
 			"head_before": before.Meta.Head, "head_after": after.Meta.Head, "changesets": newChangesets(before, after), "verdict": verdict})
 	}()
 	f.track(c.by, c.method, c.key)
@@ -359,18 +360,16 @@ func (f *fixture) concurrentSameKey(c call, n int) []reply {
 	wg.Wait()
 	for i := range replies {
 		f.log(requests[i].req, replies[i], requests[i].token, 0)
+	}
+	for i := range replies {
 		f.checkEnvelope(&replies[i])
-		for attempt := 1; replies[i].err != nil && replies[i].err.Data.Retryable; attempt++ {
-			if attempt > 5 {
-				f.t.Fatalf("%s: retryable refusal %s persisted after 5 retries", requests[i].req.step, replies[i].code)
+		if replies[i].code != "" {
+			trace := ""
+			if replies[i].err != nil {
+				trace = replies[i].err.Data.TraceID
 			}
-			retried++
-			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
-			f.renew()
-			body, token := f.encode(requests[i].req)
-			replies[i] = f.exchange(requests[i].req, body, token)
-			f.log(requests[i].req, replies[i], token, attempt)
-			f.checkEnvelope(&replies[i])
+			f.t.Fatalf("%s: concurrent request refused %s (traceId %s, elapsed %s); no retry by evidence rule, cause unconfirmed",
+				requests[i].req.step, replies[i].code, trace, replies[i].elapsed())
 		}
 	}
 	after = f.state()

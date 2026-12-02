@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -59,10 +60,16 @@ func chainRetry(t *testing.T, check func() error) error {
 	t.Helper()
 	var err error
 	for attempt := 1; attempt <= 5; attempt++ {
-		if err = check(); !errors.Is(err, context.DeadlineExceeded) {
+		started := time.Now()
+		err = check()
+		var unavailable *authz.Error
+		if !errors.As(err, &unavailable) || unavailable.Code != "authz_unavailable" || !errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		t.Logf("attempt %d: authorization budget expired, retrying: %v", attempt, err)
+		// Package unit tests only (owner rule): retry solely an
+		// authz_unavailable whose cause is the chain's wall-clock deadline,
+		// logging the attempt number, error code and elapsed time.
+		t.Logf("chain retry attempt %d: code=%s cause=%v elapsed=%s", attempt, unavailable.Code, context.DeadlineExceeded, time.Since(started))
 	}
 	return err
 }
