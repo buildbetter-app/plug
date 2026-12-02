@@ -135,6 +135,30 @@ func (p *prepared) callerProtection(layer *edition2.Catalog, method string, op m
 	return nil
 }
 
+// protectedEndpoint classifies a caller link or unlink between a source and
+// an endpoint it already reaches through a protected relation, whatever kind
+// the caller names. That pair is host-owned gate state (the subject's
+// generated gate edge): the stored-link conflict, a missing link of the
+// requested kind and any change of the pair are refused only after
+// authorization, so an unauthorized caller cannot learn that the endpoint is
+// the source's gate. It runs after the endpoint is resolved and its target
+// kind normalized.
+func protectedEndpoint(layer *edition2.Catalog, current *pending, to model.Ref, targetKind model.LinkTargetKind) error {
+	if layer == nil || current == nil {
+		return nil
+	}
+	for _, link := range current.doc.Links {
+		storedTargetKind, err := link.TargetKind.Normalized()
+		if err != nil || storedTargetKind != targetKind || link.To.ID != to.ID {
+			continue
+		}
+		if layer.ProtectedRelation(link.Kind) {
+			return protectedRefusal("protected_relation", "protected relations change only with their generated gate")
+		}
+	}
+	return nil
+}
+
 // deferredRefusal is the state-dependent refusal preparation parks until
 // AuthorizeBefore admits the operations prepared so far: a typed protection
 // refusal first, otherwise a lease refusal. An unauthorized caller therefore

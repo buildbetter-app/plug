@@ -640,6 +640,38 @@ func TestProtectionsFollowAuthorization(t *testing.T) {
 	})
 }
 
+// A caller link or unlink between a guarded subject and its generated gate
+// is refused protected_relation only after authorization, whatever link kind
+// it names. An unauthorized caller gets exactly the authorization refusal it
+// gets for an ordinary endpoint, never the stored-link conflict or missing
+// link that would reveal the gate.
+func TestGateEndpointIsHiddenUntilAuthorized(t *testing.T) {
+	typedEngines(t, func(t *testing.T, h *typedHost) {
+		_, subject, gate := h.guardedRelease(typedKey(80), "sha256:endpoint")
+		issue := h.commit(typedAuthor, "bead.create", typedKey(81), createOp("issue", "", map[string]any{"title": "neighbor"})).Results[0].Ref
+		w := h.newWriter(h.rules, pipeline.WithAuthorizer(&outsiderDenied{changes: map[port.AuthorizationStage][]port.Change{}}))
+		n := 820
+		refuse := func(by model.PrincipalRef, method string, op model.Op, code model.ErrorCode, reason string) {
+			t.Helper()
+			n++
+			h.refuse(w, by, typedMeta(method, typedKey(n)), model.ChangeSet{Ops: []model.Op{op}}, code, reason)
+		}
+		for _, kind := range []string{"blocks", "related", "review_gate"} {
+			for _, op := range []struct {
+				kind   model.OpKind
+				method string
+			}{{model.OpLink, "bead.link"}, {model.OpUnlink, "bead.unlink"}} {
+				refuse(typedOutsider, op.method, linkOp(op.kind, subject, gate, kind), "forbidden", "")
+				refuse(typedOutsider, op.method, linkOp(op.kind, subject, issue, kind), "forbidden", "")
+				refuse(typedAuthor, op.method, linkOp(op.kind, subject, gate, kind), "protected_record", "protected_relation")
+			}
+		}
+		if links := h.doc(subject).Links; len(links) != 1 || links[0].Kind != "review_gate" || links[0].To.ID != gate.ID {
+			t.Fatalf("subject links = %#v", links)
+		}
+	})
+}
+
 func transitionMeta(key, action string) model.WriteMeta {
 	meta := typedMeta(pipeline.TypedActionMethod, key)
 	meta.Action = action

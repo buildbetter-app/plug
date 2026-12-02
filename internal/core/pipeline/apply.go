@@ -248,7 +248,10 @@ func (w *Writer) applyWithOutcome(ctx context.Context, by model.PrincipalRef, cs
 			if err == nil && p.deferredRefusal() != nil {
 				// Only an authorized caller learns that a bead is claimed by
 				// someone else or has no live claim, or that an operation
-				// touches protected gate state; anyone else is refused by
+				// touches protected gate state: preparation parks those
+				// refusals and runs no check that depends on the protected
+				// stored state (such as a link endpoint conflict with a
+				// generated gate edge) before them. Anyone else is refused by
 				// authorization exactly as for an ordinary bead.
 				if err = w.authorize(preCtx, port.AuthorizeBefore, p.proposal, p.snapshot); err == nil {
 					err = p.deferredRefusal()

@@ -710,6 +710,17 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				if e := p.loadLinkTarget(ctx, to, targetKind); e != nil {
 					return nil, e
 				}
+				if refusal == nil && generated == nil {
+					refusal = protectedEndpoint(w.typedLayer(current.doc.Project), current, to, targetKind)
+				}
+				if refusal != nil {
+					// A protection refusal is released only after
+					// AuthorizeBefore (see below). Nothing that depends on the
+					// stored links (endpoint conflict, missing link, mutation)
+					// may run before it, or an unauthorized caller could read
+					// protected gate state from the error.
+					break
+				}
 				localParentChild := kind == "parent-child" && targetKind != model.LinkTargetExternal
 				if localParentChild && op.Kind == model.OpLink {
 					parent, e := HierarchyParent(current.doc)
