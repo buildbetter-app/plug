@@ -86,45 +86,60 @@ func validCredential(credential Credential, principal model.PrincipalRef) bool {
 	return credential.Kind == principal.Kind && credential.Issuer != "" && credential.ID != ""
 }
 
-// AdmissionCheck runs after an inner provider admits a principal, for
-// example a stop or fence check. A non-nil error refuses the admission; Admit
-// sanitizes it like any provider error. credential is nil for an inner
-// provider without credentials.
-type AdmissionCheck func(ctx context.Context, principal model.PrincipalRef, credential *Credential) error
+// Guards are host-composed admission checks around an inner provider, for
+// example a stop or fence check keyed by the presented bearer. The token is
+// passed only so a check can derive its key; checks must never log, return or
+// retain it. A non-nil error refuses the admission; Admit sanitizes it like
+// any provider error.
+type Guards struct {
+	// Before runs before the inner provider; an error refuses without
+	// calling it.
+	Before func(ctx context.Context, token string) error
+	// After runs after the inner provider admits. credential is nil for an
+	// inner provider without credentials.
+	After func(ctx context.Context, token string, principal model.PrincipalRef, credential *Credential) error
+}
 
-// Guard wraps inner with check. The result implements CredentialProvider
+// Guard wraps inner with guards. The result implements CredentialProvider
 // exactly when inner does, so a wrapping provider never drops the
 // issuer-verified credential that protected routes resolve through
 // CredentialFor.
-func Guard(inner Provider, check AdmissionCheck) Provider {
-	if inner == nil || check == nil {
+func Guard(inner Provider, guards Guards) Provider {
+	if inner == nil || (guards.Before == nil && guards.After == nil) {
 		return inner
 	}
 	if credentialed, ok := inner.(CredentialProvider); ok {
-		return guardedCredential{inner: credentialed, check: check}
+		return guardedCredential{inner: credentialed, guards: guards}
 	}
-	return guardedProvider{inner: inner, check: check}
+	return guardedProvider{inner: inner, guards: guards}
 }
 
 type guardedProvider struct {
-	inner Provider
-	check AdmissionCheck
+	inner  Provider
+	guards Guards
 }
 
 func (g guardedProvider) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
+	if g.guards.Before != nil {
+		if err := g.guards.Before(ctx, token); err != nil {
+			return model.PrincipalRef{}, err
+		}
+	}
 	p, err := g.inner.Authenticate(ctx, token)
 	if err != nil {
 		return model.PrincipalRef{}, err
 	}
-	if err := g.check(ctx, p, nil); err != nil {
-		return model.PrincipalRef{}, err
+	if g.guards.After != nil {
+		if err := g.guards.After(ctx, token, p, nil); err != nil {
+			return model.PrincipalRef{}, err
+		}
 	}
 	return p, nil
 }
 
 type guardedCredential struct {
-	inner CredentialProvider
-	check AdmissionCheck
+	inner  CredentialProvider
+	guards Guards
 }
 
 func (g guardedCredential) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
@@ -133,13 +148,20 @@ func (g guardedCredential) Authenticate(ctx context.Context, token string) (mode
 }
 
 func (g guardedCredential) AuthenticateCredential(ctx context.Context, token string) (model.PrincipalRef, Credential, error) {
+	if g.guards.Before != nil {
+		if err := g.guards.Before(ctx, token); err != nil {
+			return model.PrincipalRef{}, Credential{}, err
+		}
+	}
 	p, credential, err := g.inner.AuthenticateCredential(ctx, token)
 	if err != nil {
 		return model.PrincipalRef{}, Credential{}, err
 	}
-	copied := credential
-	if err := g.check(ctx, p, &copied); err != nil {
-		return model.PrincipalRef{}, Credential{}, err
+	if g.guards.After != nil {
+		copied := credential
+		if err := g.guards.After(ctx, token, p, &copied); err != nil {
+			return model.PrincipalRef{}, Credential{}, err
+		}
 	}
 	return p, credential, nil
 }
