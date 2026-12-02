@@ -811,3 +811,59 @@ func TestObligationPlanAndConsumeShareOneCommit(t *testing.T) {
 		h.refuse(w, typedAuthor, transitionMeta(typedKey(52), "publish"), cs, "idempotency_key_reused", "")
 	})
 }
+
+func TestTwoGuardedCreatesSealOneGateEach(t *testing.T) {
+	typedEngines(t, func(t *testing.T, h *typedHost) {
+		before := h.state()
+		commit := h.commit(typedAuthor, "tx.apply", typedKey(60), createRelease("a", "sha256:first"), createRelease("b", "sha256:second"))
+		if len(commit.Results) != 2 {
+			t.Fatalf("results = %d", len(commit.Results))
+		}
+		reader, _ := gatestate.NewReader(h.store)
+		gates := map[string]bool{}
+		for i, digest := range []string{"sha256:first", "sha256:second"} {
+			subject := commit.Results[i].Ref
+			links := h.doc(subject).Links
+			if len(links) != 1 || links[0].Kind != "review_gate" {
+				t.Fatalf("subject %d links = %#v", i, links)
+			}
+			gate := model.Ref{ID: links[0].To.ID}
+			gates[gate.ID] = true
+			instance, _, found, err := reader.InstanceForSubject(h.ctx, subject, "deploy")
+			if err != nil || !found || instance.Gate.ID != gate.ID || instance.WorkloadInputs["artifact_digest"] != digest {
+				t.Fatalf("subject %d instance = %#v %v %v", i, instance, found, err)
+			}
+			if name := h.doc(gate).Fields["title"]; name != "review_gate deploy gate for "+subject.ID {
+				t.Fatalf("gate %d name = %v", i, name)
+			}
+		}
+		after := h.state()
+		if len(gates) != 2 || after.Changesets != before.Changesets+1 || len(after.Checkpoints) != len(before.Checkpoints)+4 || len(h.changeset(commit.Revision).Changes) != 4 {
+			t.Fatalf("two guarded creates: gates %v, %#v -> %#v", gates, before, after)
+		}
+	})
+}
+
+// Without an attached layer nothing changes: NUL-prefixed keys and the
+// relation kind are ordinary caller input and no gate is generated.
+func TestNoLayerKeepsOrdinaryBehavior(t *testing.T) {
+	typedEngines(t, func(t *testing.T, h *typedHost) {
+		w := h.newWriter(service.NewOntology(nil))
+		before := h.state()
+		outcome, err := h.applyWith(h.ctx, w, typedAuthor, typedMeta("tx.apply", typedKey(70)), model.ChangeSet{Ops: []model.Op{
+			createOp("issue", "\x00gate/0/deploy", map[string]any{"title": "first"}),
+			createOp("issue", "second", map[string]any{"title": "second"}),
+			linkOp(model.OpLink, model.RefByKey("\x00gate/0/deploy"), model.RefByKey("second"), "review_gate"),
+		}})
+		if err != nil || len(outcome.Commit.Results) != 3 {
+			t.Fatalf("plain batch = %#v %v", outcome, err)
+		}
+		if setter := outcome.Commit.Results[2].SetBy["links"]; setter != "request" {
+			t.Fatalf("link setter = %q", setter)
+		}
+		after := h.state()
+		if after.Changesets != before.Changesets+1 || !reflect.DeepEqual(before.Checkpoints, after.Checkpoints) || len(h.changeset(outcome.Commit.Revision).Changes) != 2 {
+			t.Fatalf("plain batch wrote %#v -> %#v", before, after)
+		}
+	})
+}
