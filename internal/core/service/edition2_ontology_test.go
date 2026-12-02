@@ -530,6 +530,29 @@ func TestEdition2NormalizeDispatchesOnlyCallerActions(t *testing.T) {
 	e2WantRefusal(t, err, "invalid_params", map[string]any{"reason": "unknown_action", "action": "close"})
 }
 
+// The Writer's create selector seam never refuses an owned type before
+// authorization: it keeps the initial status and Validate refuses the
+// selector afterwards. Unowned types keep their exact selection.
+func TestEdition2CreateStatusDefersOwnedSelectors(t *testing.T) {
+	o := e2LayeredOntology(t, e2CompiledLayer(t, nil))
+	for _, requested := range []string{"published", "draft", "no-such-status"} {
+		if status, ok := o.CreateStatus("local", edition2.V1BriefType, &requested); !ok || status != "draft" {
+			t.Fatalf("owned selector %q: %q %v", requested, status, ok)
+		}
+	}
+	if status, ok := o.CreateStatus("local", edition2.V1BriefType, nil); !ok || status != "draft" {
+		t.Fatalf("owned initial: %q %v", status, ok)
+	}
+	stock := NewOntology(nil)
+	for _, requested := range []string{"todo", "in_progress", "done", "draft", "nope"} {
+		gotStatus, gotOK := o.CreateStatus("local", "issue", &requested)
+		wantStatus, wantOK := stock.CreateStatus("local", "issue", &requested)
+		if gotStatus != wantStatus || gotOK != wantOK {
+			t.Fatalf("issue selector %q: layered %q %v, stock %q %v", requested, gotStatus, gotOK, wantStatus, wantOK)
+		}
+	}
+}
+
 func TestEdition2RequestTouchedExcludesHostAndLoweringWrites(t *testing.T) {
 	target := "draft"
 	for _, tc := range []struct {
