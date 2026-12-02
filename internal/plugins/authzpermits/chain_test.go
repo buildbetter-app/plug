@@ -52,6 +52,21 @@ func (s *recordingSlice) reads() []string {
 
 func chainRef(id string) model.Ref { return model.RefByID(id, model.Natural64(0)) }
 
+// chainRetry repeats a chain check only when the chain's 50 ms per-component
+// wall-clock budget expired, which a heavily loaded host can cause. Every
+// other result, including any other unavailable error, is returned as is.
+func chainRetry(t *testing.T, check func() error) error {
+	t.Helper()
+	var err error
+	for attempt := 1; attempt <= 5; attempt++ {
+		if err = check(); !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		t.Logf("attempt %d: authorization budget expired, retrying: %v", attempt, err)
+	}
+	return err
+}
+
 func chainCaller(p model.PrincipalRef) authz.Caller {
 	return authz.Caller{Principal: p, VerificationID: "verified-" + p.ID, CapturedEpoch: model.Natural64(1)}
 }
@@ -126,7 +141,6 @@ func TestChainAdmitsOnlyExactTuplesInActiveProjects(t *testing.T) {
 			Method: "bead.create", Typed: authz.TypedContext{Type: "release", Project: project}}, false, nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			s := &recordingSlice{namespace: ns, active: map[string]bool{"v1-project": true, "other-project": true}}
 			for _, chain := range []struct {
 				name  string
 				rules []authz.RuleSet
@@ -136,10 +150,16 @@ func TestChainAdmitsOnlyExactTuplesInActiveProjects(t *testing.T) {
 				{"permits+cp7", []authz.RuleSet{permits, fixed}, row.allow},
 				{"cp7", []authz.RuleSet{fixed}, false},
 			} {
-				s.mu.Lock()
-				s.checked = nil
-				s.mu.Unlock()
-				decisions, err := (authz.Chain{Namespace: ns, Rules: chain.rules}).Check(context.Background(), s, []authz.CheckRequest{row.request})
+				// Each attempt owns a fresh snapshot: a component that outlived
+				// an expired budget cannot record into the next attempt.
+				var s *recordingSlice
+				var decisions []authz.Decision
+				err := chainRetry(t, func() error {
+					s = &recordingSlice{namespace: ns, active: map[string]bool{"v1-project": true, "other-project": true}}
+					var err error
+					decisions, err = (authz.Chain{Namespace: ns, Rules: chain.rules}).Check(context.Background(), s, []authz.CheckRequest{row.request})
+					return err
+				})
 				if err != nil {
 					t.Fatalf("%s: %v", chain.name, err)
 				}
@@ -182,9 +202,12 @@ func TestEvalRefusesAnUnboundSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = (authz.Chain{Namespace: foreign, Rules: []authz.RuleSet{fixed, permits}}).Check(context.Background(), &recordingSlice{namespace: foreign, active: map[string]bool{"v1-project": true}}, []authz.CheckRequest{request})
+	err = chainRetry(t, func() error {
+		_, err := (authz.Chain{Namespace: foreign, Rules: []authz.RuleSet{fixed, permits}}).Check(context.Background(), &recordingSlice{namespace: foreign, active: map[string]bool{"v1-project": true}}, []authz.CheckRequest{request})
+		return err
+	})
 	var unavailable *authz.Error
-	if !errors.As(err, &unavailable) || unavailable.Code != "authz_unavailable" {
+	if !errors.As(err, &unavailable) || unavailable.Code != "authz_unavailable" || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("foreign namespace chain error = %v", err)
 	}
 }
