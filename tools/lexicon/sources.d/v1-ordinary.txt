@@ -14,7 +14,16 @@ internal/core/ontology/edition2/v1_test.go
 internal/core/ontology/edition2_layer.go
 internal/core/ontology/edition2_layer_test.go
 internal/core/pipeline/typed_seam.go
+internal/integration/v1ordinary/BUILD.bazel
 internal/integration/v1ordinary/README.md
+internal/integration/v1ordinary/engine_test.go
+internal/integration/v1ordinary/evidence_test.go
+internal/integration/v1ordinary/fixture_test.go
+internal/integration/v1ordinary/host_stock_test.go
+internal/integration/v1ordinary/o2_close_alias_test.go
+internal/integration/v1ordinary/o6_fixed_reads_test.go
+internal/integration/v1ordinary/state_test.go
+internal/integration/v1ordinary/wire_test.go
 internal/plugins/authzpermits/BUILD.bazel
 internal/plugins/authzpermits/permits.go
 internal/plugins/authzpermits/permits_test.go
