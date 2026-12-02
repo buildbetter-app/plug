@@ -826,16 +826,23 @@ def c4_wire(cwd, source):
         items = {item_name(item): item for item in ready["items"]}
         require("Recent P4" in items, "Recent P4 is not visible on the public ready page")
         ref = {"id": items["Recent P4"]["id"]}
-        versions = peer.call("history.versions", {"ref": ref, "_meta": meta}, step="history-versions")
-        revisions = sorted(int(v["revision"]) for v in versions["versions"])
-        require(revisions, "history.versions returned no version")
-        version = peer.call("history.get", {"ref": ref, "asOf": {"revision": revisions[0]}, "_meta": meta}, step="history-get")
+        # The stock composition does not mount history.versions; record that
+        # fact and take the as-of revision from the public point read instead.
+        versions_probe = peer.call("history.versions", {"ref": ref, "_meta": meta}, errors="*", step="history-versions-probe")
+        versions_mounted = "result" in versions_probe
+        point = peer.call("bead.get", {"id": ref, "_meta": meta}, step="record-revision")
+        as_of = int(point["bead"]["revision"])
+        version_reply = peer.call("history.get", {"ref": ref, "asOf": {"revision": as_of}, "_meta": meta}, errors="*", step="history-get")
         version_exchange = peer.last_exchange
-        source_history = peer.call("ontology.history", {"after": 0, "_meta": meta}, step="ontology-history")
+        version = version_reply.get("result")
+        history_reply = peer.call("ontology.history", {"after": 0, "_meta": meta}, errors="*", step="ontology-history")
         history_exchange = peer.last_exchange
+        source_history = history_reply.get("result")
     with host(cwd, "verify", db, "stored") as peer:
         after = json.loads((cwd / "verify.binding.json").read_bytes())["head"]
     require(str(before) == str(after), {"headBefore": before, "headAfter": after})
+    require(version is not None, {"historyGet": version_reply})
+    require(source_history is not None, {"ontologyHistory": history_reply})
     r1 = [row for row in source_history["revisions"] if str(row.get("revision")) == "1"]
     if r1:
         entry = r1[0]
@@ -854,7 +861,9 @@ def c4_wire(cwd, source):
                    "note": "r1 not returned by ontology.history on this fixture; no inference about other routes"}
     status(C4_WIRE, "PASS", "public-wire", fixtureCopyOf=F1, pinnedDbSha256=pin,
            headBefore=before, headAfter=after,
-           historyGet={"route": "history.get", "ref": "Recent P4", "asOfRevision": revisions[0],
+           historyVersionsProbe={"route": "history.versions", "mounted": versions_mounted,
+                                 "error": None if versions_mounted else versions_probe.get("error", {}).get("data", {}).get("code")},
+           historyGet={"route": "history.get", "ref": "Recent P4", "asOfRevision": as_of, "versionRevision": version.get("revision"),
                        "refShape": member_shape(version.get("ref"), "branch"),
                        "ref": version.get("ref"), "responseSha256": sha(version_exchange["response"].encode())},
            ontologyHistory={"route": "ontology.history", "params": {"after": 0, "_meta": meta},
