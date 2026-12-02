@@ -26,7 +26,16 @@ policy.
 | `O6-fixed-reads/I` | `o6_fixed_reads_test.go` | I (Q4, Q5 claim/null, Q6; the profile V1 qualifies Q5 on) |
 | `O6-fixed-reads/L` | `o6_fixed_reads_test.go` | L (Q5 recorded literally: RED, pre-existing predecessor behavior) |
 
-No cell retries a request.
+No cell retries a request. A refusal step names exactly one designed code
+and always runs its details check; a designed check this host cannot reach on
+the public wire (for example the `protected_relation` link refusal and the
+`tx.apply` touch-then-restore rule, both refused first by authorization
+because CP7 grants no principal a link or `tx.apply` patch) is recorded as a
+`NOT_RUN` step and in the cell's `not_run` list with its unit coverage.
+
+`pool_regression_test.go` is an engine-level PostgreSQL regression, not a
+cell: with every general pool connection but two held by pinned readers, a
+guarded release create through the Writer must still commit.
 
 Bazel target: `:v1ordinary_test`.
 
@@ -49,7 +58,8 @@ removes exactly its own container on exit. SQLite stores are files in
 
 Under `$TEST_UNDECLARED_OUTPUTS_DIR/v1-ordinary/<engine>/`:
 `cells.json` (every cell with PASS, RED or NOT_RUN and the SHA-256 of each
-evidence file), `cells/<cell>.json`, `wire.jsonl` (exact request and response
+evidence file), `cells/<cell>.json` (with `red_steps`, `deviations` and
+`not_run`; a cell with a deviation is never PASS), `wire.jsonl` (exact request and response
 bytes, redacted where needed, with the SHA-256 of the bearer token instead of
 the token), `digests.jsonl` (driver-oracle and SQL-table digests before and
 after every step), `steps.jsonl` (expected and observed outcome per step),
