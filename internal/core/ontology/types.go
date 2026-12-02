@@ -241,6 +241,12 @@ type Violation struct {
 	Field   string          `json:"field,omitempty"`
 	Guard   GuardKind       `json:"guard,omitempty"`
 	Message string          `json:"message"`
+	// Reason, Path and Action classify a provisional edition-2 refusal of an
+	// owned type (Edition2Details lifts them into public error details). An
+	// edition-1 violation leaves them empty, so its encoding is unchanged.
+	Reason string `json:"reason,omitempty"`
+	Path   string `json:"path,omitempty"`
+	Action string `json:"action,omitempty"`
 }
 
 // BeadState is an ontology view of a record, not a second storage model.
@@ -272,6 +278,15 @@ type GuardFacts struct {
 	Permission     *bool
 	SetBy          map[string]string // fields.<key> -> mutator identity
 	Touched        model.FieldSet    // trusted operation paths, including same-value status patches
+	// Action is the trusted typed action of a node.transition write
+	// (WriteMeta.Action); it is empty for every other method.
+	Action string
+	// RequestTouched lists the paths the caller's own request wrote: setter
+	// "request" plus the operation's own patch paths, even when a later
+	// operation restored the value. Trusted host writes (for example the
+	// generated gate expansion) and mutator writes are excluded. Only the
+	// edition-2 owned-type rules consult it.
+	RequestTouched model.FieldSet
 }
 
 type Effective struct {
