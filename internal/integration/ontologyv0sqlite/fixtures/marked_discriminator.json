@@ -1,0 +1,21 @@
+{
+  "orderSource": "engdocs/design/plug/generalized-ontology-and-principals.md:319-322",
+  "fieldBasis": "The R migration candidate declares reviewed as a boolean with default true. The unmarked source has no reviewed field.",
+  "target": "Recent P4",
+  "fields": {"reviewed": false},
+  "idempotencyKey": "20000000000000000000000000000001",
+  "expected": {
+    "unmarked": {
+      "order": ["Recent P4", "Old P3 first", "Old P0 second"],
+      "marker": null,
+      "field": null,
+      "write": "ontology_unknown_field"
+    },
+    "marked": {
+      "order": ["Old P0 second", "Old P3 first", "Recent P4"],
+      "marker": 13,
+      "field": {"type": "boolean", "default": true},
+      "write": "accepted"
+    }
+  }
+}

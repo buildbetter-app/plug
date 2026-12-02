@@ -2064,6 +2064,13 @@ internal/integration/ontologyrefusals/fixture_test.go
 internal/integration/ontologysql/BUILD.bazel
 internal/integration/ontologysql/README.md
 internal/integration/ontologysql/integration_test.go
+internal/integration/ontologyv0sqlite/fixtures/BUILD.bazel
+internal/integration/ontologyv0sqlite/fixtures/README.md
+internal/integration/ontologyv0sqlite/fixtures/fixtures_test.go
+internal/integration/ontologyv0sqlite/fixtures/marked_discriminator.json
+internal/integration/ontologyv0sqlite/fixtures/minimal-document.json
+internal/integration/ontologyv0sqlite/fixtures/population.json
+internal/integration/ontologyv0sqlite/fixtures/run_fixtures.py
 internal/integration/ontologyv0sqlite/semantic/BUILD.bazel
 internal/integration/ontologyv0sqlite/semantic/README.md
 internal/integration/ontologyv0sqlite/semantic/fixed_test.go

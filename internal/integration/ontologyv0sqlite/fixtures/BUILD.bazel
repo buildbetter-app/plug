@@ -1,0 +1,40 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "fixtures_test",
+    srcs = ["fixtures_test.go"],
+    data = [
+        "marked_discriminator.json",
+        "minimal-document.json",
+        "population.json",
+        "run_fixtures.py",
+        "//cmd/plug:plug",
+        "//tools/rehearsal/cmd/scope-rehearsal",
+    ],
+    env = {
+        "V0_FIXTURE_PLUG": "$(rootpath //cmd/plug:plug)",
+        "V0_FIXTURE_REHEARSAL": "$(rootpath //tools/rehearsal/cmd/scope-rehearsal)",
+    },
+    size = "medium",
+    tags = ["local", "manual"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/cli",
+        "//internal/client",
+        "//internal/core/dumpformat",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/restore",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/server/authn",
+        "//internal/server/composition",
+        "//internal/storage/driver",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
