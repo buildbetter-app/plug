@@ -136,7 +136,7 @@ func DefaultTreePolicy() TreePolicy {
 			"engdocs/design/plug/generalized-ontology-and-principals-review-log.md": {},
 			"engdocs/design/plug/generalized-ontology-and-principals.md":            {},
 			"engdocs/design/plug/generalized-ontology-census.md":                    {},
-			"engdocs/design/plug/spec/authority-witness.py":                         {},
+			"engdocs/design/plug/spec/authority-parity.py":                          {},
 			"engdocs/design/plug/spec/beads-compatibility-inventory.md":             {},
 			"engdocs/design/plug/spec/beads-method-inventory.go.txt":                {},
 			"engdocs/design/plug/spec/beads-transition-oracle.go.txt":               {},
