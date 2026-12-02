@@ -73,8 +73,10 @@ func testO4GeneratedGate(f *fixture) {
 	f.refuse("o4-retarget-update-binding", author, "bead.update", object{"id": idRef(g.Subject), "fields": object{"gate": idRef(other.Gate)}}, key(f.cell+"/update-binding"),
 		refusal("protected_record").with(object{"reason": "protected_field", "path": "fields.gate"}))
 
-	// Injected gates: a caller review, a caller gate in a batch, and
-	// caller-supplied sealed members on the subject.
+	// Injected gates: a caller review, a caller gate in a batch (with and
+	// without a caller review_gate edge; the caller review create is refused
+	// first, or authorization refuses the mixed batch), and caller-supplied
+	// sealed members on the subject.
 	f.refuse("o4-inject-review-create", author, "bead.create", object{"type": typeReview, "fields": object{}}, key(f.cell+"/inject-review"),
 		refusal("protected_record").with(object{"reason": "generated_gate"}))
 	f.refuse("o4-inject-batch-review", author, "tx.apply", object{"changeSet": object{"ops": []any{
@@ -85,7 +87,7 @@ func testO4GeneratedGate(f *fixture) {
 		object{"kind": "create", "key": "subject", "type": typeRelease, "fields": object{"artifact_digest": artifactDigest("o4-inject-edge")}},
 		object{"kind": "create", "key": "gate", "type": typeReview, "fields": object{}},
 		object{"kind": "link", "from": object{"key": "subject"}, "to": object{"key": "gate"}, "linkKind": "review_gate"},
-	}}}, key(f.cell+"/inject-batch-edge"), refusal("forbidden", "protected_record"))
+	}}}, key(f.cell+"/inject-batch-edge"), refusal("protected_record", "forbidden").with(object{"reason": "generated_gate"}))
 	for _, member := range []struct {
 		name  string
 		value any

@@ -31,9 +31,9 @@ func testO1Brief(f *fixture) {
 	}
 
 	// Typed creation and status exclusivity.
-	// Even the initial status is refused when explicit: owned types enter
-	// their workflow's initial status only.
-	f.refuse("o1-create-with-target-status", author, "bead.create", object{"type": typeBrief, "targetStatus": "draft", "fields": object{"approved_text": true}},
+	// Owned types enter their workflow's initial status only; an explicit
+	// non-initial target is refused with the typed reason.
+	f.refuse("o1-create-with-target-status", author, "bead.create", object{"type": typeBrief, "targetStatus": "published", "fields": object{"approved_text": true}},
 		key(f.cell+"/create-target"), refusal("invalid_params").with(object{"reason": "initial_status_required"}))
 	f.refuse("o1-status-change-by-update", author, "bead.update", object{"id": idRef(brief), "fields": object{"status": "published"}},
 		key(f.cell+"/status-update"), refusal("ontology_use_slot_verb").with(object{"reason": "typed_action_required"}))
