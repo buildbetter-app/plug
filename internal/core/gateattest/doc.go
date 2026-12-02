@@ -56,12 +56,21 @@
 //     consumption, the observation, group and tally records, evaluation, the
 //     decision and gate transition, and a fenced Commit or CommitNoop with
 //     bounded retries.
+//   - consume.go is the DecisionConsumer the ordinary track's obligation
+//     hook calls for a guarded action: Plan verifies the sealed successful
+//     decision of the action's gate epoch and plans its locks, Consume
+//     guards what Plan relied on and stages the single consumption record
+//     inside the action's own transaction.
 //
-// The writer and the decision consumer built on this core keep their
-// protected records in the store's checkpoint plane under host-owned keys,
-// never as graph records, and reach principals, presence, authority, fences
-// and sealed instances only through those ports, each mandatory, so the
-// owner composes them from the leaves' real implementations. V1 is a
-// disposable design harness that precedes the contract freeze; its
-// simplifications are recorded in the leaf handoff.
+// The writer and the decision consumer keep their protected records in the
+// store's checkpoint plane under host-owned keys, never as graph records,
+// and reach principals, presence, authority, fences and sealed instances
+// only through those ports, each mandatory, so the owner composes them from
+// the leaves' real implementations. Both follow the V1 rule that no store
+// read happens inside a write transaction: every read is planned before the
+// transaction with the checkpoint generation it saw, and the transaction
+// only reads through itself, guards those generations and stages
+// compare-and-set writes, so a change in between fails the commit and the
+// call replans. V1 is a disposable design harness that precedes the
+// contract freeze; its simplifications are recorded in the leaf handoff.
 package gateattest

@@ -26,19 +26,22 @@ func (unusedPort) LockRequests(Caller) ([]driver.LockRequest, error) { return ni
 func (unusedPort) Recheck(context.Context, driver.WriteTx, Caller, time.Time) (Caller, error) {
 	return Caller{}, errUnusedPort
 }
+func (unusedPort) Contributor(context.Context, Identity, time.Time) (Contributor, error) {
+	return Contributor{}, errUnusedPort
+}
 func (unusedPort) IdentityLockRequests(Identity) ([]driver.LockRequest, error) {
 	return nil, errUnusedPort
 }
-func (unusedPort) Live(context.Context, driver.WriteTx, Identity, time.Time) (bool, error) {
+func (unusedPort) Live(context.Context, driver.WriteTx, Contributor, time.Time) (bool, error) {
 	return false, errUnusedPort
 }
 
 type unusedPresence struct{}
 
-func (unusedPresence) LockRequests(string, PresenceRequest) ([]driver.LockRequest, error) {
+func (unusedPresence) Plan(context.Context, string, PresenceRequest) (PresencePlan, error) {
 	return nil, errUnusedPort
 }
-func (unusedPresence) Consume(context.Context, driver.WriteTx, string, PresenceRequest, time.Time) (PresenceReceipt, error) {
+func (unusedPresence) Consume(context.Context, driver.WriteTx, PresencePlan, time.Time) (PresenceReceipt, error) {
 	return PresenceReceipt{}, errUnusedPort
 }
 
@@ -62,14 +65,17 @@ func (unusedInstances) LockRequests(model.Ref) ([]driver.LockRequest, error) {
 func (unusedInstances) Instance(context.Context, model.Ref) (gatestate.Instance, uint64, bool, error) {
 	return gatestate.Instance{}, 0, false, errUnusedPort
 }
-func (unusedInstances) Recheck(context.Context, driver.WriteTx, model.Ref, uint64) (gatestate.Instance, error) {
-	return gatestate.Instance{}, errUnusedPort
+func (unusedInstances) Recheck(context.Context, driver.WriteTx, model.Ref, uint64) error {
+	return errUnusedPort
 }
-func (unusedInstances) ForSubject(context.Context, model.Ref, string) (model.Ref, uint64, bool, error) {
-	return model.Ref{}, 0, false, errUnusedPort
+func (unusedInstances) ForSubject(context.Context, model.Ref, string) (SubjectGate, bool, error) {
+	return SubjectGate{}, false, errUnusedPort
 }
 func (unusedInstances) SubjectLockRequests(model.Ref) ([]driver.LockRequest, error) {
 	return nil, errUnusedPort
+}
+func (unusedInstances) RecheckSubject(context.Context, driver.WriteTx, model.Ref, uint64) error {
+	return errUnusedPort
 }
 
 type unusedNode struct{}
@@ -88,9 +94,6 @@ func (unusedStorage) LockRequest(string, driver.LockMode) (driver.LockRequest, e
 	return driver.LockRequest{}, errUnusedPort
 }
 func (unusedStorage) Peek(context.Context, string) (driver.Checkpoint, error) {
-	return driver.Checkpoint{}, errUnusedPort
-}
-func (unusedStorage) Load(context.Context, driver.WriteTx, string) (driver.Checkpoint, error) {
 	return driver.Checkpoint{}, errUnusedPort
 }
 func (unusedStorage) Expect(context.Context, driver.WriteTx, string, uint64) error {
@@ -250,6 +253,91 @@ func TestPortsCaller(t *testing.T) {
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	return encode(t, v)
+}
+
+// TestPortsObservedFacts pins the planning observations the principals port
+// hands back to its in-transaction calls: the writer never interprets them,
+// the caller's identity never includes them, and only checkpoint keys are
+// accepted.
+func TestPortsObservedFacts(t *testing.T) {
+	c := activeCaller()
+	c.Observed = map[string]uint64{"principal/credential/abc": 3, "principal/node/def": 0}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("observed facts refused: %v", err)
+	}
+	if !reflect.DeepEqual(c.Identity(), activeCaller().Identity()) {
+		t.Error("the persisted identity depends on the observed facts")
+	}
+	inactive := Caller{Actor: user("retired"), Reason: "binding_inactive", Observed: map[string]uint64{"principal/node/x": 2}}
+	if err := inactive.Validate(); err != nil {
+		t.Errorf("an inactive caller with observed facts: %v", err)
+	}
+	for _, bad := range []string{"", " principal/x", "principal/x\x00"} {
+		c := activeCaller()
+		c.Observed = map[string]uint64{bad: 1}
+		if err := c.Validate(); err == nil {
+			t.Errorf("observed fact %q accepted", bad)
+		}
+	}
+
+	valid := Contributor{Identity: reviewerIdentity(), Active: true, ExpiresAt: at0().Add(time.Hour), Observed: map[string]uint64{"principal/node/def": 4}}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid contributor refused: %v", err)
+	}
+	lapsed := Contributor{Identity: reviewerIdentity(), Reason: "binding_inactive"}
+	if err := lapsed.Validate(); err != nil {
+		t.Errorf("an inactive contributor with a reason: %v", err)
+	}
+	for name, mutate := range map[string]func(*Contributor){
+		"invalid identity":         func(c *Contributor) { c.Identity.CredentialGeneration = 0 },
+		"active with a reason":     func(c *Contributor) { c.Reason = "binding_inactive" },
+		"inactive without reason":  func(c *Contributor) { c.Active = false },
+		"active without an end":    func(c *Contributor) { c.ExpiresAt = time.Time{} },
+		"reason with control text": func(c *Contributor) { c.Active, c.Reason = false, "a\nb" },
+		"observed non-key":         func(c *Contributor) { c.Observed = map[string]uint64{"": 1} },
+	} {
+		c := valid
+		mutate(&c)
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestPortsConsumerValidate(t *testing.T) {
+	complete := ConsumerPorts{Storage: unusedStorage{}, Instances: unusedInstances{}, Principals: unusedPort{}, Clock: func() time.Time { return at0() }}
+	if err := complete.Validate(); err != nil {
+		t.Fatalf("complete consumer composition refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*ConsumerPorts){
+		"Storage":    func(p *ConsumerPorts) { p.Storage = nil },
+		"Instances":  func(p *ConsumerPorts) { p.Instances = nil },
+		"Principals": func(p *ConsumerPorts) { p.Principals = nil },
+		"Clock":      func(p *ConsumerPorts) { p.Clock = nil },
+	} {
+		p := complete
+		mutate(&p)
+		err := p.Validate()
+		if !errors.Is(err, ErrNoPort) || !strings.HasSuffix(err.Error(), ": "+name) {
+			t.Errorf("nil %s: %v", name, err)
+		}
+		if _, err := NewDecisionConsumer(p); !errors.Is(err, ErrNoPort) {
+			t.Errorf("consumer built without %s: %v", name, err)
+		}
+	}
+	typed := complete
+	typed.Storage = (*CheckpointStorage)(nil)
+	var clock Clock
+	typed.Clock = clock
+	if err := typed.Validate(); !errors.Is(err, ErrNoPort) || !strings.HasSuffix(err.Error(), ": Storage, Clock") {
+		t.Errorf("typed nil consumer ports: %v", err)
+	}
+	if err := (ConsumerPorts{}).Validate(); !errors.Is(err, ErrNoPort) || !strings.HasSuffix(err.Error(), ": Storage, Instances, Principals, Clock") {
+		t.Errorf("empty consumer composition: %v", err)
+	}
+	if _, err := NewDecisionConsumer(complete); err != nil {
+		t.Errorf("complete consumer composition: %v", err)
+	}
 }
 
 func TestPortsPresenceReceipt(t *testing.T) {

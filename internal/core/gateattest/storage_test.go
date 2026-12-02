@@ -423,12 +423,12 @@ func TestStorageCheckpointPlane(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if cp, err := s.Peek(h.ctx, key); err != nil || cp.Generation != 0 || cp.Payload != nil {
+			t.Fatalf("peek absent: %+v %v", cp, err)
+		}
 		tx := h.write(t)
 		if _, err := tx.Lock(h.ctx, locks); err != nil {
 			t.Fatal(err)
-		}
-		if cp, err := s.Load(h.ctx, tx, key); err != nil || cp.Generation != 0 || cp.Payload != nil {
-			t.Fatalf("load absent: %+v %v", cp, err)
 		}
 		if _, err := tx.Head(h.ctx); err != nil {
 			t.Fatal(err)
@@ -557,22 +557,16 @@ func TestStorageRefusals(t *testing.T) {
 				t.Errorf("%s: %v, want %v", name, err, c.want)
 			}
 		}
-		if _, err := s.Load(h.ctx, tx, "presence/x"); !errors.Is(err, ErrInvalidKey) {
-			t.Errorf("load outside the namespace: %v", err)
-		}
 		if err := s.Expect(h.ctx, tx, "presence/x", 0); !errors.Is(err, ErrInvalidKey) {
 			t.Errorf("expect outside the namespace: %v", err)
 		}
-		if _, err := s.Load(h.ctx, nil, key); err == nil {
-			t.Error("load without a transaction")
+		if err := s.Expect(h.ctx, nil, key, 0); err == nil {
+			t.Error("expect without a transaction")
 		}
 		if err := s.Stage(h.ctx, nil, key, 0, payload); err == nil {
 			t.Error("stage without a transaction")
 		}
 		bare := plainTx{tx}
-		if _, err := s.Load(h.ctx, bare, key); !errors.Is(err, driver.ErrUnsupported) {
-			t.Errorf("load on a bare transaction: %v", err)
-		}
 		if err := s.Expect(h.ctx, bare, key, 0); !errors.Is(err, driver.ErrUnsupported) {
 			t.Errorf("expect on a bare transaction: %v", err)
 		}
