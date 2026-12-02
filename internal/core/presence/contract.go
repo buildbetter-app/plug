@@ -41,38 +41,50 @@ const (
 	maxParamsCanonicalLength = 1 << 20
 )
 
-// Typed refusal codes. human_presence_required is the existing catalog code;
-// the presence_proof_* codes classify wrong, missing, replayed and stale
-// proofs. Every refusal carries details.reason.
+// CodeHumanPresenceRequired is the only wire code for presence refusals.
+// The model and wire error catalogs are closed, so every refusal uses this
+// existing code (-32051, not retryable) and classifies itself through a
+// closed details.class and details.reason pair.
+const CodeHumanPresenceRequired model.ErrorCode = "human_presence_required"
+
+// Class classifies a presence refusal.
+type Class string
+
 const (
-	CodeHumanPresenceRequired model.ErrorCode = "human_presence_required"
-	CodeProofMissing          model.ErrorCode = "presence_proof_missing"
-	CodeProofInvalid          model.ErrorCode = "presence_proof_invalid"
-	CodeProofReplayed         model.ErrorCode = "presence_proof_replayed"
-	CodeProofStale            model.ErrorCode = "presence_proof_stale"
+	// ClassRequired: the request needs a present human and carries no
+	// confirmed challenge (absent carrier or a challenge still pending).
+	ClassRequired Class = "required"
+	// ClassWrong: a malformed or non-verifying assertion or carrier.
+	ClassWrong Class = "wrong"
+	// ClassMissing: no assertion, or an unknown or absent challenge handle.
+	ClassMissing Class = "missing"
+	// ClassReplayed: a reused assertion, an already confirmed or consumed
+	// challenge or a non-increasing signature counter.
+	ClassReplayed Class = "replayed"
+	// ClassStale: an expired challenge or one bound to another request,
+	// actor, credential, binding, issuer or person state.
+	ClassStale Class = "stale"
 )
 
-// Refusal returns a typed, credential-free presence refusal.
-func Refusal(code model.ErrorCode, reason string) *model.Error {
+// Refusal returns a typed, credential-free presence refusal. It changes no
+// authority; callers return it before staging any write.
+func Refusal(class Class, reason string) *model.Error {
 	return &model.Error{
-		Message:      string(code),
-		Data:         model.ErrorData{Code: code, Details: map[string]any{"reason": reason}},
+		Message:      "human presence check required",
+		Data:         model.ErrorData{Code: CodeHumanPresenceRequired, Details: map[string]any{"class": string(class), "reason": reason}},
 		NotRetryable: true,
 	}
 }
 
-// RefusalOf extracts a presence refusal code and reason from err.
-func RefusalOf(err error) (model.ErrorCode, string, bool) {
+// RefusalOf extracts the class and reason of a presence refusal.
+func RefusalOf(err error) (Class, string, bool) {
 	var failure *model.Error
-	if !errors.As(err, &failure) || failure == nil {
+	if !errors.As(err, &failure) || failure == nil || failure.Data.Code != CodeHumanPresenceRequired {
 		return "", "", false
 	}
-	switch failure.Data.Code {
-	case CodeHumanPresenceRequired, CodeProofMissing, CodeProofInvalid, CodeProofReplayed, CodeProofStale:
-		reason, _ := failure.Data.Details["reason"].(string)
-		return failure.Data.Code, reason, true
-	}
-	return "", "", false
+	class, _ := failure.Data.Details["class"].(string)
+	reason, _ := failure.Data.Details["reason"].(string)
+	return Class(class), reason, true
 }
 
 // Carrier is the humanPresence request carrier on protected methods:
@@ -94,16 +106,16 @@ func ParseCarrier(raw json.RawMessage) (Carrier, bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
-		return Carrier{}, false, Refusal(CodeProofMissing, "carrier_malformed")
+		return Carrier{}, false, Refusal(ClassWrong, "carrier_malformed")
 	}
 	if dec.More() {
-		return Carrier{}, false, Refusal(CodeProofMissing, "carrier_malformed")
+		return Carrier{}, false, Refusal(ClassWrong, "carrier_malformed")
 	}
 	if c.Mode != ModeVerifiedOperation {
-		return Carrier{}, false, Refusal(CodeProofMissing, "carrier_mode")
+		return Carrier{}, false, Refusal(ClassWrong, "carrier_mode")
 	}
 	if !ValidChallengeID(c.ChallengeID) {
-		return Carrier{}, false, Refusal(CodeProofMissing, "challenge_absent")
+		return Carrier{}, false, Refusal(ClassMissing, "challenge_absent")
 	}
 	return c, true, nil
 }
@@ -150,6 +162,7 @@ type Binding struct {
 	Subject              string             `json:"subject"`
 	CredentialID         string             `json:"credentialId"`
 	CredentialGeneration uint64             `json:"credentialGeneration"`
+	Session              string             `json:"session,omitempty"`
 	SessionGeneration    uint64             `json:"sessionGeneration"`
 	BindingGeneration    uint64             `json:"bindingGeneration"`
 	IssuerGeneration     uint64             `json:"issuerGeneration"`

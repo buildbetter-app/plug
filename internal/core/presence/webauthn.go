@@ -159,78 +159,78 @@ func (rp RelyingParty) VerifyAssertion(expect Expectation, enrolled Authenticato
 		return VerifiedAssertion{}, err
 	}
 	if response.ID == "" && response.RawID == "" && response.Response == (AssertionEnvelope{}) {
-		return VerifiedAssertion{}, Refusal(CodeProofMissing, "assertion_absent")
+		return VerifiedAssertion{}, Refusal(ClassMissing, "assertion_absent")
 	}
 	if response.Type != "public-key" {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "credential_type")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "credential_type")
 	}
 	rawID, err := decodeB64URL(response.RawID, maxCredentialID)
 	if err != nil || len(rawID) == 0 || response.ID != response.RawID {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "credential_id")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "credential_id")
 	}
 	if !containsExact(expect.AllowCredentials, response.ID) {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "credential_not_allowed")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "credential_not_allowed")
 	}
 	if enrolled.CredentialID != response.ID || enrolled.RPID != rp.ID || enrolled.Status != "active" ||
 		!enrolled.Owner.IsID() || enrolled.Owner.ID != expect.Owner.ID || !enrolled.Owner.Branch.IsZero() || !expect.Owner.Branch.IsZero() {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "credential_owner")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "credential_owner")
 	}
 	clientDataJSON, err := decodeB64URL(response.Response.ClientDataJSON, maxClientDataLength)
 	if err != nil || len(clientDataJSON) == 0 {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "client_data")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "client_data")
 	}
 	authData, err := decodeB64URL(response.Response.AuthenticatorData, maxAuthDataLength)
 	if err != nil {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "authenticator_data")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "authenticator_data")
 	}
 	signature, err := decodeB64URL(response.Response.Signature, maxSignatureLength)
 	if err != nil || len(signature) == 0 {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "signature")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "signature")
 	}
 	if response.Response.UserHandle != "" {
 		if _, err := decodeB64URL(response.Response.UserHandle, 64); err != nil {
-			return VerifiedAssertion{}, Refusal(CodeProofInvalid, "user_handle")
+			return VerifiedAssertion{}, Refusal(ClassWrong, "user_handle")
 		}
 	}
 	var cd clientData
 	if err := json.Unmarshal(clientDataJSON, &cd); err != nil {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "client_data")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "client_data")
 	}
 	if cd.Type != "webauthn.get" {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "client_data_type")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "client_data_type")
 	}
 	if len(expect.Challenge) == 0 || subtle.ConstantTimeCompare([]byte(cd.Challenge), []byte(base64.RawURLEncoding.EncodeToString(expect.Challenge))) != 1 {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "challenge")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "challenge")
 	}
 	if !containsExact(rp.Origins, cd.Origin) {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "origin")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "origin")
 	}
 	if cd.CrossOrigin != nil && *cd.CrossOrigin {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "cross_origin")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "cross_origin")
 	}
 	if len(authData) < 37 {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "authenticator_data")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "authenticator_data")
 	}
 	rpHash := sha256.Sum256([]byte(rp.ID))
 	if subtle.ConstantTimeCompare(authData[:32], rpHash[:]) != 1 {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "rp_id")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "rp_id")
 	}
 	flags := authData[32]
 	if flags&flagUserPresent == 0 {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "user_presence")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "user_presence")
 	}
 	if flags&flagUserVerified == 0 {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "user_verification")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "user_verification")
 	}
 	if flags&(flagAttested|flagExtensions) != 0 || len(authData) != 37 {
 		// Assertions carry no attested credential data; extension outputs
 		// are not requested, so their presence is refused rather than parsed.
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "authenticator_data")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "authenticator_data")
 	}
 	counter := binary.BigEndian.Uint32(authData[33:37])
 	key, err := enrolled.publicKey()
 	if err != nil {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "credential_key")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "credential_key")
 	}
 	clientDataHash := sha256.Sum256(clientDataJSON)
 	signed := make([]byte, 0, len(authData)+len(clientDataHash))
@@ -238,10 +238,10 @@ func (rp RelyingParty) VerifyAssertion(expect Expectation, enrolled Authenticato
 	signed = append(signed, clientDataHash[:]...)
 	digest := sha256.Sum256(signed)
 	if !ecdsa.VerifyASN1(key, digest[:], signature) {
-		return VerifiedAssertion{}, Refusal(CodeProofInvalid, "signature")
+		return VerifiedAssertion{}, Refusal(ClassWrong, "signature")
 	}
 	if (counter != 0 || enrolled.SignCount != 0) && counter <= enrolled.SignCount {
-		return VerifiedAssertion{}, Refusal(CodeProofReplayed, "sign_count")
+		return VerifiedAssertion{}, Refusal(ClassReplayed, "sign_count")
 	}
 	assertionDigest := sha256.New()
 	assertionDigest.Write(rawID)
