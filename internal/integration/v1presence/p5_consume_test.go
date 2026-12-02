@@ -149,6 +149,42 @@ func (h *host) consumeEffect(step string, carrier json.RawMessage, want presence
 	return consumption, nil
 }
 
+// consumeConcurrent is a goroutine-safe protected write (no t.Fatal): lock
+// the seam's set, consume and publish with a no-op commit.
+func (h *host) consumeConcurrent(challengeID string, want presence.Binding) error {
+	seam := h.ext.Seam()
+	locks, err := seam.LockRequests(challengeID, want)
+	if err != nil {
+		return err
+	}
+	meta, err := h.store.Meta(h.ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := h.store.Write(h.ctx, h.lease)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Lock(h.ctx, locks); err != nil {
+		return err
+	}
+	if _, err := tx.Head(h.ctx); err != nil {
+		return err
+	}
+	if _, err := seam.Consume(h.ctx, tx, challengeID, want); err != nil {
+		return err
+	}
+	keys := make([]driver.LockKey, 0, len(locks))
+	for _, l := range locks {
+		keys = append(keys, l.Key)
+	}
+	_, err = tx.(driver.NoopCommitter).CommitNoop(h.ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite,
+		Time: h.clock.now(), Principal: want.Actor, LockKeys: keys})
+	return err
+}
+
 func carrierFor(id string) json.RawMessage {
 	raw, _ := json.Marshal(map[string]any{"mode": presence.ModeVerifiedOperation, "challengeId": id})
 	return raw
@@ -266,6 +302,35 @@ func TestP5Consume(t *testing.T) {
 		_, err = h.consumeEffect("second-consume", carrier, want, effectCommit)
 		h.refusedLocal("second-consume", err, presence.ClassReplayed, "challenge_consumed")
 		h.conserve("second-consume", before)
+
+		// Two concurrent writers race to consume one confirmed challenge:
+		// exactly one commits; the other observes the consumed mark.
+		raceOp := attestOperation("p5-race")
+		race := h.confirmed("confirm-race", "alice", raceOp, gate)
+		raceWant := h.wantBinding("alice", raceOp, gate)
+		results := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			go func() { results <- h.consumeConcurrent(race.ChallengeID, raceWant) }()
+		}
+		var wins, refusals int
+		for i := 0; i < 2; i++ {
+			err := <-results
+			switch class, reason, ok := presence.RefusalOf(err); {
+			case err == nil:
+				wins++
+			case ok && class == presence.ClassReplayed && reason == "challenge_consumed":
+				refusals++
+			case errors.Is(err, driver.ErrCheckpointConflict):
+				refusals++
+			default:
+				t.Fatalf("concurrent consume: unexpected %v", err)
+			}
+		}
+		if wins != 1 || refusals != 1 {
+			t.Fatalf("concurrent consume: %d commits, %d refusals", wins, refusals)
+		}
+		h.ev.readback("concurrent-consume", "race outcome", map[string]any{"commits": wins, "refusals": refusals})
+		h.requireState("concurrent-consume-readback", race.ChallengeID, presence.StateConsumed)
 
 		// A changed binding generation (rebind then retire) makes a confirmed
 		// challenge stale.

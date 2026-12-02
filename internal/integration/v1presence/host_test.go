@@ -220,7 +220,7 @@ func (h *host) bind() {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	h.provider, err = principalauthn.NewProvider(principalauthn.ProviderConfig{Issuers: []*principalauthn.Issuer{h.people, h.build}, Resolver: h.registry, Now: h.clock.now})
+	h.provider, err = principalauthn.NewProvider(principalauthn.ProviderConfig{Issuers: []*principalauthn.Issuer{h.people, h.build}, Resolver: h.registry.AdmissionResolver(), Now: h.clock.now})
 	if err != nil {
 		h.t.Fatal(err)
 	}

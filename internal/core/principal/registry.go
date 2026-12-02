@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -30,6 +32,11 @@ type Registry struct {
 	checkpoints  driver.CheckpointStore
 	lease        driver.ActiveLease
 	now          func() time.Time
+	// admission is a write-through, generation-monotonic copy of protected
+	// checkpoints this registry loaded or published. Only the admission
+	// resolver reads it; every protected writer rechecks durable state.
+	admissionMu sync.RWMutex
+	admission   map[string]driver.Checkpoint
 }
 
 var _ Lookup = (*Registry)(nil)
@@ -47,7 +54,74 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Registry{installation: config.Installation, store: config.Store, checkpoints: checkpoints, lease: config.Lease, now: now}, nil
+	return &Registry{installation: config.Installation, store: config.Store, checkpoints: checkpoints, lease: config.Lease, now: now,
+		admission: map[string]driver.Checkpoint{}}, nil
+}
+
+// AdmissionResolver resolves authenticated credentials for the admission
+// path, which runs under a fixed short deadline. It serves protected
+// checkpoints from this registry's write-through copy and loads misses from
+// the store. Writes through this registry publish into the copy only after
+// a successful commit, and an uncertain commit evicts the affected keys.
+// Protected writers never use it: Begin, Complete, Consume and Recheck read
+// durable checkpoints under their own locks and commit guards.
+type AdmissionResolver struct{ registry *Registry }
+
+// AdmissionResolver returns the admission-path resolver.
+func (r *Registry) AdmissionResolver() AdmissionResolver { return AdmissionResolver{registry: r} }
+
+// Resolve implements the binding-aware provider's resolver.
+func (a AdmissionResolver) Resolve(ctx context.Context, verified Verified, now time.Time) (Caller, error) {
+	r := a.registry
+	if r == nil {
+		return Caller{}, fmt.Errorf("principal: admission resolver is not bound")
+	}
+	records, _, err := Load(ctx, admissionStore{r}, r.installation, verified)
+	if err != nil {
+		return Caller{}, err
+	}
+	return Evaluate(r.installation, verified, records, now), nil
+}
+
+// admissionStore adapts the write-through copy to driver.CheckpointStore for
+// Load; it never saves.
+type admissionStore struct{ r *Registry }
+
+func (s admissionStore) LoadCheckpoint(ctx context.Context, key string) (driver.Checkpoint, error) {
+	s.r.admissionMu.RLock()
+	cp, ok := s.r.admission[key]
+	s.r.admissionMu.RUnlock()
+	if ok {
+		return cp, nil
+	}
+	cp, err := s.r.checkpoints.LoadCheckpoint(ctx, key)
+	if err != nil {
+		return driver.Checkpoint{}, err
+	}
+	s.r.remember(key, cp)
+	return cp, nil
+}
+
+func (s admissionStore) SaveCheckpoint(context.Context, driver.ActiveLease, string, uint64, []byte) (driver.Checkpoint, error) {
+	return driver.Checkpoint{}, fmt.Errorf("principal: the admission copy is read-only: %w", driver.ErrUnsupported)
+}
+
+// remember keeps the highest generation seen for key; generations only grow.
+func (r *Registry) remember(key string, cp driver.Checkpoint) {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+	if existing, ok := r.admission[key]; ok && existing.Generation >= cp.Generation {
+		return
+	}
+	r.admission[key] = driver.Checkpoint{Generation: cp.Generation, Payload: append([]byte(nil), cp.Payload...)}
+}
+
+func (r *Registry) forget(keys []string) {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+	for _, key := range keys {
+		delete(r.admission, key)
+	}
 }
 
 // Installation returns the installation the registry serves.
@@ -113,7 +187,7 @@ func (r *Registry) Load(ctx context.Context, verified Verified) (Records, Genera
 }
 
 func (r *Registry) write(ctx context.Context, update, guard []string, stage func(current map[string]driver.Checkpoint, now time.Time) (map[string][]byte, error)) error {
-	_, err := RunProtectedWrite(ctx, r.store, r.lease, r.now, ProtectedWrite{
+	published, err := RunProtectedWrite(ctx, r.store, r.lease, r.now, ProtectedWrite{
 		Principal: HostCapability,
 		Update:    update,
 		Guard:     guard,
@@ -121,7 +195,17 @@ func (r *Registry) write(ctx context.Context, update, guard []string, stage func
 			return stage(current, now)
 		},
 	})
-	return err
+	if err != nil {
+		var uncertain driver.ErrIndeterminate
+		if errors.As(err, &uncertain) {
+			r.forget(update)
+		}
+		return err
+	}
+	for key, cp := range published {
+		r.remember(key, cp)
+	}
+	return nil
 }
 
 func decodeCurrent[T any](cp driver.Checkpoint, kind string) (*T, error) {
