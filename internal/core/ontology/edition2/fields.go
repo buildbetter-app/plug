@@ -96,10 +96,12 @@ func (c *Catalog) ValidateCreate(typeKey string, fields map[string]any) (map[str
 // that after adds, removes or changes (create_only_field); a protected field
 // that after adds, removes or changes (protected_field); a value in after
 // that is not valid for its field's type (invalid_field_value); and the
-// removal of a required field (missing_required_field). A required field
-// with a typed default may be removed because absent data reads as its
-// default. Values compare by typed equality, so json.Number("1") and
-// json.Number("1.0") are the same integer. The function is pure.
+// removal of a required field (missing_required_field), including one with a
+// typed default: ValidateCreate always stores required fields, and an update
+// must not leave a row that field_present would see differently. A required
+// field already absent from before is not a removal. Values compare by typed
+// equality, so json.Number("1") and json.Number("1.0") are the same integer.
+// The function is pure.
 func (c *Catalog) ValidateUpdate(typeKey string, before, after map[string]any) error {
 	t, ok := c.Type(typeKey)
 	if !ok {
@@ -127,7 +129,7 @@ func (c *Catalog) ValidateUpdate(typeKey string, before, after map[string]any) e
 		field := t.Fields[key]
 		_, had := before[key]
 		_, has := after[key]
-		if field.Required && field.Default == nil && had && !has {
+		if field.Required && had && !has {
 			return fieldError(FieldMissingRequired, key, "required field %q of type %q cannot be removed", key, t.Key)
 		}
 	}

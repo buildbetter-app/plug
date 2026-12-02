@@ -65,12 +65,17 @@ const (
 	jsonObject
 )
 
-// jsonNode is one strictly parsed JSON value and its JSON-pointer path.
-// Object members keep document order with unescaped, unique names; numbers
-// keep their exact literal so no value passes through float64.
+// jsonNode is one strictly parsed JSON value. Object members keep document
+// order with unescaped, unique names; numbers keep their exact literal so no
+// value passes through float64. A node records only its parent and its own
+// member name or item index, never its full path: paths are built on demand
+// by path, so parsing stays linear in the document size however long the
+// member names above a value are.
 type jsonNode struct {
 	kind    jsonKind
-	path    string
+	parent  *jsonNode // the enclosing container; nil for the document
+	name    string    // the member name, when parent is an object
+	index   int       // the item index, when parent is an array
 	boolean bool
 	text    string
 	members []jsonMember
@@ -80,6 +85,18 @@ type jsonNode struct {
 type jsonMember struct {
 	name  string
 	value *jsonNode
+}
+
+// path returns the JSON pointer of n, for example "/types/release/colour".
+// Only refusals and the few bounded definitions that report one call it.
+func (n *jsonNode) path() string {
+	if n.parent == nil {
+		return ""
+	}
+	if n.parent.kind == jsonArray {
+		return pointer(n.parent.path(), strconv.Itoa(n.index))
+	}
+	return pointer(n.parent.path(), n.name)
 }
 
 func (n *jsonNode) member(name string) *jsonNode {
@@ -114,8 +131,8 @@ func parseDocument(data []byte) (*jsonNode, error) {
 	if p.pos == len(p.data) {
 		return nil, planError(CodeSyntax, "", "the document is empty")
 	}
-	root, err := p.value("", 0)
-	if err != nil {
+	root := &jsonNode{}
+	if err := p.value(root, 0); err != nil {
 		return nil, err
 	}
 	p.space()
@@ -148,136 +165,139 @@ func (p *jsonParser) space() {
 	}
 }
 
-func (p *jsonParser) syntax(path, format string, args ...any) error {
-	return planError(CodeSyntax, path, "byte %d: %s", p.pos, fmt.Sprintf(format, args...))
+func (p *jsonParser) syntax(n *jsonNode, format string, args ...any) error {
+	return planError(CodeSyntax, n.path(), "byte %d: %s", p.pos, fmt.Sprintf(format, args...))
 }
 
-// value parses the value at path; depth counts its enclosing containers.
-func (p *jsonParser) value(path string, depth int) (*jsonNode, error) {
+// value parses the value of n, whose parent link is already set; depth
+// counts its enclosing containers.
+func (p *jsonParser) value(n *jsonNode, depth int) error {
 	switch c := p.peek(); {
 	case c == '{' || c == '[':
 		if depth+1 > MaxDocumentDepth {
-			return nil, planError(CodeBudget, path, "nesting depth exceeds the budget of %d", MaxDocumentDepth)
+			return planError(CodeBudget, n.path(), "nesting depth exceeds the budget of %d", MaxDocumentDepth)
 		}
 		if c == '{' {
-			return p.object(path, depth+1)
+			return p.object(n, depth+1)
 		}
-		return p.array(path, depth+1)
+		return p.array(n, depth+1)
 	case c == '"':
-		text, err := p.str(path)
+		text, err := p.str(n)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return &jsonNode{kind: jsonString, path: path, text: text}, nil
+		n.kind, n.text = jsonString, text
+		return nil
 	case c == '-' || c >= '0' && c <= '9':
 		text, ok := p.number()
 		if !ok {
-			return nil, p.syntax(path, "invalid number")
+			return p.syntax(n, "invalid number")
 		}
-		return &jsonNode{kind: jsonNumber, path: path, text: text}, nil
+		n.kind, n.text = jsonNumber, text
+		return nil
 	case c == 't' || c == 'f' || c == 'n':
 		for _, word := range []string{"true", "false", "null"} {
 			if bytes.HasPrefix(p.data[p.pos:], []byte(word)) {
 				p.pos += len(word)
-				switch word {
-				case "null":
-					return &jsonNode{kind: jsonNull, path: path}, nil
-				default:
-					return &jsonNode{kind: jsonBool, path: path, boolean: word == "true"}, nil
+				if word == "null" {
+					n.kind = jsonNull
+				} else {
+					n.kind, n.boolean = jsonBool, word == "true"
 				}
+				return nil
 			}
 		}
-		return nil, p.syntax(path, "invalid literal")
+		return p.syntax(n, "invalid literal")
 	case p.pos >= len(p.data):
-		return nil, p.syntax(path, "unexpected end of document")
+		return p.syntax(n, "unexpected end of document")
 	default:
-		return nil, p.syntax(path, "unexpected byte %q", c)
+		return p.syntax(n, "unexpected byte %q", c)
 	}
 }
 
-func (p *jsonParser) object(path string, depth int) (*jsonNode, error) {
-	node := &jsonNode{kind: jsonObject, path: path}
+func (p *jsonParser) object(n *jsonNode, depth int) error {
+	n.kind = jsonObject
 	p.pos++
 	p.space()
 	if p.peek() == '}' {
 		p.pos++
-		return node, nil
+		return nil
 	}
 	seen := map[string]bool{}
 	for {
 		p.space()
 		if p.peek() != '"' {
-			return nil, p.syntax(path, "expected a member name")
+			return p.syntax(n, "expected a member name")
 		}
-		name, err := p.str(path)
+		name, err := p.str(n)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		memberPath := pointer(path, name)
+		member := &jsonNode{parent: n, name: name}
 		if seen[name] {
-			return nil, planError(CodeDuplicateMember, memberPath, "member %q appears more than once", name)
+			return planError(CodeDuplicateMember, member.path(), "member %q appears more than once", name)
 		}
 		seen[name] = true
 		p.space()
 		if p.peek() != ':' {
-			return nil, p.syntax(memberPath, "expected ':'")
+			return p.syntax(member, "expected ':'")
 		}
 		p.pos++
 		p.space()
-		value, err := p.value(memberPath, depth)
-		if err != nil {
-			return nil, err
+		if err := p.value(member, depth); err != nil {
+			return err
 		}
-		node.members = append(node.members, jsonMember{name: name, value: value})
+		n.members = append(n.members, jsonMember{name: name, value: member})
 		p.space()
 		switch p.peek() {
 		case ',':
 			p.pos++
 		case '}':
 			p.pos++
-			return node, nil
+			return nil
 		default:
-			return nil, p.syntax(path, "expected ',' or '}'")
+			return p.syntax(n, "expected ',' or '}'")
 		}
 	}
 }
 
-func (p *jsonParser) array(path string, depth int) (*jsonNode, error) {
-	node := &jsonNode{kind: jsonArray, path: path}
+func (p *jsonParser) array(n *jsonNode, depth int) error {
+	n.kind = jsonArray
 	p.pos++
 	p.space()
 	if p.peek() == ']' {
 		p.pos++
-		return node, nil
+		return nil
 	}
 	for {
 		p.space()
-		item, err := p.value(pointer(path, strconv.Itoa(len(node.items))), depth)
-		if err != nil {
-			return nil, err
+		item := &jsonNode{parent: n, index: len(n.items)}
+		if err := p.value(item, depth); err != nil {
+			return err
 		}
-		node.items = append(node.items, item)
+		n.items = append(n.items, item)
 		p.space()
 		switch p.peek() {
 		case ',':
 			p.pos++
 		case ']':
 			p.pos++
-			return node, nil
+			return nil
 		default:
-			return nil, p.syntax(path, "expected ',' or ']'")
+			return p.syntax(n, "expected ',' or ']'")
 		}
 	}
 }
 
-// str decodes one string token. Only Unicode scalar values are admitted:
+// str decodes one string token inside n: the string value itself or a
+// member name of the object n. Only Unicode scalar values are admitted:
 // invalid UTF-8 and unpaired surrogate escapes refuse.
-func (p *jsonParser) str(path string) (string, error) {
+func (p *jsonParser) str(n *jsonNode) (string, error) {
 	p.pos++
 	var out strings.Builder
 	for {
 		if p.pos >= len(p.data) {
-			return "", p.syntax(path, "unterminated string")
+			return "", p.syntax(n, "unterminated string")
 		}
 		c := p.data[p.pos]
 		switch {
@@ -285,20 +305,20 @@ func (p *jsonParser) str(path string) (string, error) {
 			p.pos++
 			return out.String(), nil
 		case c == '\\':
-			r, err := p.escape(path)
+			r, err := p.escape(n)
 			if err != nil {
 				return "", err
 			}
 			out.WriteRune(r)
 		case c < 0x20:
-			return "", p.syntax(path, "control character in string")
+			return "", p.syntax(n, "control character in string")
 		case c < utf8.RuneSelf:
 			out.WriteByte(c)
 			p.pos++
 		default:
 			r, size := utf8.DecodeRune(p.data[p.pos:])
 			if r == utf8.RuneError && size == 1 {
-				return "", p.syntax(path, "invalid UTF-8 in string")
+				return "", p.syntax(n, "invalid UTF-8 in string")
 			}
 			out.Write(p.data[p.pos : p.pos+size])
 			p.pos += size
@@ -306,7 +326,7 @@ func (p *jsonParser) str(path string) (string, error) {
 	}
 }
 
-func (p *jsonParser) escape(path string) (rune, error) {
+func (p *jsonParser) escape(n *jsonNode) (rune, error) {
 	p.pos++
 	c := p.peek()
 	p.pos++
@@ -326,7 +346,7 @@ func (p *jsonParser) escape(path string) (rune, error) {
 	case 'u':
 		r, ok := p.hex4()
 		if !ok {
-			return 0, p.syntax(path, "invalid \\u escape")
+			return 0, p.syntax(n, "invalid \\u escape")
 		}
 		if !utf16.IsSurrogate(r) {
 			return r, nil
@@ -337,9 +357,9 @@ func (p *jsonParser) escape(path string) (rune, error) {
 				return utf16.DecodeRune(r, low), nil
 			}
 		}
-		return 0, p.syntax(path, "unpaired surrogate escape")
+		return 0, p.syntax(n, "unpaired surrogate escape")
 	default:
-		return 0, p.syntax(path, "invalid escape")
+		return 0, p.syntax(n, "invalid escape")
 	}
 }
 
@@ -442,16 +462,16 @@ func (s objectShape) read(n *jsonNode, what string) (map[string]*jsonNode, error
 		case contains(s.allowed, m.name):
 			out[m.name] = m.value
 		case contains(s.unsupported, m.name):
-			return nil, planError(CodeUnsupported, m.value.path, "%s member %q is outside the V1 subset", what, m.name)
+			return nil, planError(CodeUnsupported, m.value.path(), "%s member %q is outside the V1 subset", what, m.name)
 		case s.otherUnsupported:
-			return nil, planError(CodeUnsupported, m.value.path, "%s member %q is not admitted by the V1 subset", what, m.name)
+			return nil, planError(CodeUnsupported, m.value.path(), "%s member %q is not admitted by the V1 subset", what, m.name)
 		default:
-			return nil, planError(CodeUnknownMember, m.value.path, "%s has no member %q", what, m.name)
+			return nil, planError(CodeUnknownMember, m.value.path(), "%s has no member %q", what, m.name)
 		}
 	}
 	for _, name := range s.required {
 		if out[name] == nil {
-			return nil, planError(CodeMissingMember, pointer(n.path, name), "%s requires member %q", what, name)
+			return nil, planError(CodeMissingMember, pointer(n.path(), name), "%s requires member %q", what, name)
 		}
 	}
 	return out, nil
@@ -464,12 +484,33 @@ var kindNames = map[jsonKind]string{
 // expectKind refuses null everywhere: V1 has no nullable member.
 func expectKind(n *jsonNode, kind jsonKind, want string) error {
 	if n.kind == jsonNull {
-		return planError(CodeInvalidValue, n.path, "null is not permitted here; expected %s", want)
+		return planError(CodeInvalidValue, n.path(), "null is not permitted here; expected %s", want)
 	}
 	if n.kind != kind {
-		return planError(CodeInvalidValue, n.path, "expected %s, found %s", want, kindNames[n.kind])
+		return planError(CodeInvalidValue, n.path(), "expected %s, found %s", want, kindNames[n.kind])
 	}
 	return nil
+}
+
+// explicitEmpty refuses an optional member authored as an empty array (kind
+// jsonArray) or an empty object (kind jsonObject) whose compiled form encodes
+// exactly like the omitted member. A value of another kind is left to the
+// member's own decoder.
+func explicitEmpty(n *jsonNode, kind jsonKind, member string) error {
+	if n.kind == kind && len(n.items) == 0 && len(n.members) == 0 {
+		return erased(n, "an explicit empty "+member)
+	}
+	return nil
+}
+
+// erased refuses explicit presence that the compiled V1 form would erase:
+// empty optional lists and maps, and false optional booleans. Their compiled
+// encodings equal the omitted member's, so the digest could not bind the
+// presence the source states. They are legal plug.ontology/2 encodings that
+// the narrower V1 codec cannot represent, hence unsupported rather than
+// silently normalized.
+func erased(n *jsonNode, what string) error {
+	return planError(CodeUnsupported, n.path(), "%s is outside the V1 subset: it compiles exactly like the omitted member, so the digest cannot bind its presence; omit it", what)
 }
 
 func str(n *jsonNode) (string, error) {
@@ -482,7 +523,7 @@ func str(n *jsonNode) (string, error) {
 func nonEmptyString(n *jsonNode) (string, error) {
 	text, err := str(n)
 	if err == nil && text == "" {
-		err = planError(CodeInvalidValue, n.path, "expected a nonempty string")
+		err = planError(CodeInvalidValue, n.path(), "expected a nonempty string")
 	}
 	return text, err
 }
@@ -497,7 +538,7 @@ func boolean(n *jsonNode) (bool, error) {
 func identifier(n *jsonNode) (string, error) {
 	text, err := str(n)
 	if err == nil && !ValidIdentifier(text) {
-		err = planError(CodeInvalidValue, n.path, "%q is not a canonical identifier (lowercase letter, then lowercase letters, digits or underscore; at most %d bytes)", text, MaxIdentifierBytes)
+		err = planError(CodeInvalidValue, n.path(), "%q is not a canonical identifier (lowercase letter, then lowercase letters, digits or underscore; at most %d bytes)", text, MaxIdentifierBytes)
 	}
 	return text, err
 }
@@ -506,7 +547,7 @@ func identifier(n *jsonNode) (string, error) {
 func oneOf(n *jsonNode, values ...string) (string, error) {
 	text, err := str(n)
 	if err == nil && !contains(values, text) {
-		err = planError(CodeInvalidValue, n.path, "%q is not one of %s", text, strings.Join(values, ", "))
+		err = planError(CodeInvalidValue, n.path(), "%q is not one of %s", text, strings.Join(values, ", "))
 	}
 	return text, err
 }
@@ -518,7 +559,7 @@ func list(n *jsonNode, nonEmpty bool, item func(*jsonNode) (string, error)) ([]s
 		return nil, err
 	}
 	if nonEmpty && len(n.items) == 0 {
-		return nil, planError(CodeInvalidValue, n.path, "expected a nonempty array")
+		return nil, planError(CodeInvalidValue, n.path(), "expected a nonempty array")
 	}
 	out := make([]string, 0, len(n.items))
 	seen := make(map[string]bool, len(n.items))
@@ -528,7 +569,7 @@ func list(n *jsonNode, nonEmpty bool, item func(*jsonNode) (string, error)) ([]s
 			return nil, err
 		}
 		if seen[value] {
-			return nil, planError(CodeInvalidValue, element.path, "%q appears more than once", value)
+			return nil, planError(CodeInvalidValue, element.path(), "%q appears more than once", value)
 		}
 		seen[value] = true
 		out = append(out, value)
@@ -551,7 +592,7 @@ func definitions(n *jsonNode, what string) ([]jsonMember, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	for _, m := range out {
 		if !ValidIdentifier(m.name) {
-			return nil, planError(CodeInvalidValue, m.value.path, "%s key %q is not a canonical identifier", what, m.name)
+			return nil, planError(CodeInvalidValue, m.value.path(), "%s key %q is not a canonical identifier", what, m.name)
 		}
 	}
 	return out, nil
@@ -587,13 +628,13 @@ func literal(n *jsonNode) (scalar, error) {
 	case jsonNumber:
 		canonical, ok := canonicalInteger(n.text)
 		if !ok {
-			return scalar{}, planError(CodeInvalidValue, n.path, "numeric literal %s is not an integer", n.text)
+			return scalar{}, planError(CodeInvalidValue, n.path(), "numeric literal %s is not an integer", n.text)
 		}
 		return scalar{kind: jsonNumber, text: canonical}, nil
 	case jsonNull:
-		return scalar{}, planError(CodeInvalidValue, n.path, "null is not permitted here; V1 fields are not nullable")
+		return scalar{}, planError(CodeInvalidValue, n.path(), "null is not permitted here; V1 fields are not nullable")
 	default:
-		return scalar{}, planError(CodeUnsupported, n.path, "compound literals are outside the V1 subset")
+		return scalar{}, planError(CodeUnsupported, n.path(), "compound literals are outside the V1 subset")
 	}
 }
 

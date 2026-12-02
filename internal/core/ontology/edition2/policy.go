@@ -54,12 +54,18 @@ type policyDecoder struct {
 
 type policyLeaf struct {
 	leaf Leaf
-	path string
+	node *jsonNode
 }
 
 // decodePolicy decodes {statements, success, failure?, on_success,
-// on_failure?, disclosure}. V1 pairs failure with on_failure: a veto rule
-// without an outcome action, or the reverse, cannot settle a gate.
+// on_failure?, disclosure}. failure and on_failure are optional on their
+// own, with one V1 restriction: a failure rule needs on_failure. The V1 gate
+// has no lifecycle state besides its workflow status, and a terminal
+// decision moves the gate only through its outcome action, so a failure
+// rule without on_failure could resolve an epoch while the gate still reads
+// as pending; that form is unsupported. An on_failure without a failure rule
+// is admitted and linked like on_success, but nothing in V1 (which has no
+// timeout) dispatches it.
 func decodePolicy(key string, n *jsonNode) (Policy, error) {
 	m, err := policyShape.read(n, "attestation policy")
 	if err != nil {
@@ -88,11 +94,8 @@ func decodePolicy(key string, n *jsonNode) (Policy, error) {
 			return Policy{}, err
 		}
 	}
-	switch {
-	case p.Failure != nil && p.OnFailure == "":
-		return Policy{}, planError(CodeMissingMember, pointer(n.path, "on_failure"), "a failure rule requires on_failure")
-	case p.Failure == nil && p.OnFailure != "":
-		return Policy{}, planError(CodeMissingMember, pointer(n.path, "failure"), "on_failure requires a failure rule")
+	if p.Failure != nil && p.OnFailure == "" {
+		return Policy{}, planError(CodeUnsupported, m["failure"].path(), "a failure rule without on_failure is outside the V1 subset: a terminal failure must transition the gate through on_failure")
 	}
 	if p.Disclosure, err = oneOf(m["disclosure"], disclosures...); err != nil {
 		return Policy{}, err
@@ -152,7 +155,7 @@ func (d *policyDecoder) rule(n *jsonNode) (Rule, error) {
 		return Rule{AnyOf: leaves}, nil
 	}
 	if n.member("id") == nil {
-		return Rule{}, planError(CodeInvalidValue, n.path, `a rule is {"all_of":[...]}, {"any_of":[...]} or a leaf with member "id"`)
+		return Rule{}, planError(CodeInvalidValue, n.path(), `a rule is {"all_of":[...]}, {"any_of":[...]} or a leaf with member "id"`)
 	}
 	leaf, err := d.leaf(n)
 	if err != nil {
@@ -166,12 +169,12 @@ func (d *policyDecoder) leafList(n *jsonNode) ([]Leaf, error) {
 		return nil, err
 	}
 	if len(n.items) == 0 {
-		return nil, planError(CodeInvalidValue, n.path, "a rule requires at least one leaf")
+		return nil, planError(CodeInvalidValue, n.path(), "a rule requires at least one leaf")
 	}
 	out := make([]Leaf, 0, len(n.items))
 	for _, item := range n.items {
 		if item.kind == jsonObject && (item.member("all_of") != nil || item.member("any_of") != nil) {
-			return nil, planError(CodeUnsupported, item.path, "nested rule trees are outside the V1 subset")
+			return nil, planError(CodeUnsupported, item.path(), "nested rule trees are outside the V1 subset")
 		}
 		leaf, err := d.leaf(item)
 		if err != nil {
@@ -184,7 +187,7 @@ func (d *policyDecoder) leafList(n *jsonNode) ([]Leaf, error) {
 
 func (d *policyDecoder) leaf(n *jsonNode) (Leaf, error) {
 	if len(d.leaves) >= MaxPolicyLeaves {
-		return Leaf{}, planError(CodeBudget, n.path, "policy exceeds the budget of %d leaves", MaxPolicyLeaves)
+		return Leaf{}, planError(CodeBudget, n.path(), "policy exceeds the budget of %d leaves", MaxPolicyLeaves)
 	}
 	m, err := leafShape.read(n, "leaf")
 	if err != nil {
@@ -195,7 +198,7 @@ func (d *policyDecoder) leaf(n *jsonNode) (Leaf, error) {
 		return Leaf{}, err
 	}
 	if d.ids[leaf.ID] {
-		return Leaf{}, planError(CodeInvalidValue, m["id"].path, "leaf id %q is not unique in the policy", leaf.ID)
+		return Leaf{}, planError(CodeInvalidValue, m["id"].path(), "leaf id %q is not unique in the policy", leaf.ID)
 	}
 	d.ids[leaf.ID] = true
 	if leaf.Min, err = leafMin(m["min"]); err != nil {
@@ -205,7 +208,7 @@ func (d *policyDecoder) leaf(n *jsonNode) (Leaf, error) {
 		return Leaf{}, err
 	}
 	if _, ok := d.policy.Statements[leaf.Statement]; !ok {
-		return Leaf{}, planError(CodeUnknownReference, m["statement"].path, "statement %q is not declared by the policy", leaf.Statement)
+		return Leaf{}, planError(CodeUnknownReference, m["statement"].path(), "statement %q is not declared by the policy", leaf.Statement)
 	}
 	if leaf.Eligible, err = eligibility(m["eligible"]); err != nil {
 		return Leaf{}, err
@@ -214,6 +217,9 @@ func (d *policyDecoder) leaf(n *jsonNode) (Leaf, error) {
 		return Leaf{}, err
 	}
 	if node := m["exclude"]; node != nil {
+		if err := explicitEmpty(node, jsonArray, "exclude list"); err != nil {
+			return Leaf{}, err
+		}
 		if leaf.Exclude, err = exclusions(node); err != nil {
 			return Leaf{}, err
 		}
@@ -225,8 +231,11 @@ func (d *policyDecoder) leaf(n *jsonNode) (Leaf, error) {
 		if leaf.RequireLiveSession, err = boolean(node); err != nil {
 			return Leaf{}, err
 		}
+		if !leaf.RequireLiveSession {
+			return Leaf{}, erased(node, "an explicit require_live_session:false")
+		}
 	}
-	d.leaves = append(d.leaves, policyLeaf{leaf: leaf, path: n.path})
+	d.leaves = append(d.leaves, policyLeaf{leaf: leaf, node: n})
 	return leaf, nil
 }
 
@@ -237,7 +246,7 @@ func leafMin(n *jsonNode) (int, error) {
 	canonical, ok := canonicalInteger(n.text)
 	value, err := strconv.Atoi(canonical)
 	if !ok || err != nil || value < 1 || value > MaxLeafMin {
-		return 0, planError(CodeInvalidValue, n.path, "min %s is not an integer from 1 to %d", n.text, MaxLeafMin)
+		return 0, planError(CodeInvalidValue, n.path(), "min %s is not an integer from 1 to %d", n.text, MaxLeafMin)
 	}
 	return value, nil
 }
@@ -260,12 +269,12 @@ func eligibility(n *jsonNode) (Eligibility, error) {
 			return Eligibility{}, err
 		}
 		if len(defs) == 0 {
-			return Eligibility{}, planError(CodeInvalidValue, node.path, "protected_field must not be empty")
+			return Eligibility{}, planError(CodeInvalidValue, node.path(), "protected_field must not be empty")
 		}
 		e.ProtectedField = make(map[string]string, len(defs))
 		for _, def := range defs {
 			if def.value.kind == jsonBool || def.value.kind == jsonNumber {
-				return Eligibility{}, planError(CodeUnsupported, def.value.path, "V1 protected_field literals are identifier strings")
+				return Eligibility{}, planError(CodeUnsupported, def.value.path(), "V1 protected_field literals are identifier strings")
 			}
 			if e.ProtectedField[def.name], err = identifier(def.value); err != nil {
 				return Eligibility{}, err
@@ -290,7 +299,7 @@ func memberOf(n *jsonNode) (model.Ref, error) {
 		return model.Ref{}, err
 	}
 	if key := n.member("key"); key != nil {
-		return model.Ref{}, planError(CodeInvalidValue, key.path, "member_of must be a canonical id ref, not a key ref")
+		return model.Ref{}, planError(CodeInvalidValue, key.path(), "member_of must be a canonical id ref, not a key ref")
 	}
 	m, err := memberOfShape.read(n, "member_of ref")
 	if err != nil {
@@ -308,10 +317,10 @@ func memberOf(n *jsonNode) (model.Ref, error) {
 	encodeNode(n, &encoded)
 	var ref model.Ref
 	if err := json.Unmarshal(encoded.Bytes(), &ref); err != nil {
-		return model.Ref{}, planError(CodeInvalidValue, n.path, "member_of is not a canonical ref: %v", err)
+		return model.Ref{}, planError(CodeInvalidValue, n.path(), "member_of is not a canonical ref: %v", err)
 	}
 	if !ref.IsID() || ref.ID == "" || !ref.Branch.IsZero() {
-		return model.Ref{}, planError(CodeInvalidValue, n.path, "member_of requires a nonempty id on branch zero")
+		return model.Ref{}, planError(CodeInvalidValue, n.path(), "member_of requires a nonempty id on branch zero")
 	}
 	return model.RefByID(ref.ID, model.Natural64(0)), nil
 }
@@ -322,9 +331,9 @@ func collapseVia(n *jsonNode) (string, error) {
 		if n.text == CollapseSelf {
 			return CollapseSelf, nil
 		}
-		return "", planError(CodeUnsupported, n.path, "collapse_via %q is outside the V1 subset; V1 counts self only", n.text)
+		return "", planError(CodeUnsupported, n.path(), "collapse_via %q is outside the V1 subset; V1 counts self only", n.text)
 	case jsonObject:
-		return "", planError(CodeUnsupported, n.path, "relation collapse is outside the V1 subset; V1 counts self only")
+		return "", planError(CodeUnsupported, n.path(), "relation collapse is outside the V1 subset; V1 counts self only")
 	}
 	return "", expectKind(n, jsonString, `"self"`)
 }
@@ -346,7 +355,7 @@ func exclusions(n *jsonNode) ([]Exclusion, error) {
 			return nil, err
 		}
 		if duty != V1AuthorDuty {
-			return nil, planError(CodeUnsupported, m["duty"].path, "duty %q is outside the V1 subset; V1 declares only %s", duty, V1AuthorDuty)
+			return nil, planError(CodeUnsupported, m["duty"].path(), "duty %q is outside the V1 subset; V1 declares only %s", duty, V1AuthorDuty)
 		}
 		key, err := str(m["key"])
 		if err != nil {
@@ -355,13 +364,13 @@ func exclusions(n *jsonNode) ([]Exclusion, error) {
 		switch key {
 		case ExclusionKeySponsor:
 		case "actor":
-			return nil, planError(CodeUnsupported, m["key"].path, "exclusion key %q is outside the V1 subset", key)
+			return nil, planError(CodeUnsupported, m["key"].path(), "exclusion key %q is outside the V1 subset", key)
 		default:
-			return nil, planError(CodeInvalidValue, m["key"].path, "exclusion key %q is not one of actor, %s", key, ExclusionKeySponsor)
+			return nil, planError(CodeInvalidValue, m["key"].path(), "exclusion key %q is not one of actor, %s", key, ExclusionKeySponsor)
 		}
 		exclusion := Exclusion{Duty: duty, Key: key}
 		if slices.Contains(out, exclusion) {
-			return nil, planError(CodeInvalidValue, item.path, "exclusion %s/%s appears more than once", duty, key)
+			return nil, planError(CodeInvalidValue, item.path(), "exclusion %s/%s appears more than once", duty, key)
 		}
 		out = append(out, exclusion)
 	}
@@ -380,7 +389,7 @@ func (d *policyDecoder) checkAssurance() error {
 			}
 			for _, principal := range a.leaf.Eligible.PrincipalTypes {
 				if contains(b.leaf.Eligible.PrincipalTypes, principal) {
-					return planError(CodeInvalidValue, a.path, "statement %q is counted by leaves %q and %q with different presence requirements for principal type %q", a.leaf.Statement, b.leaf.ID, a.leaf.ID, principal)
+					return planError(CodeInvalidValue, a.node.path(), "statement %q is counted by leaves %q and %q with different presence requirements for principal type %q", a.leaf.Statement, b.leaf.ID, a.leaf.ID, principal)
 				}
 			}
 		}
