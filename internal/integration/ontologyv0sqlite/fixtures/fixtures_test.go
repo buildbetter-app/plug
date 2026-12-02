@@ -71,7 +71,8 @@ func TestFixtures(t *testing.T) {
 
 func runFixtures(t *testing.T) {
 	root := os.Getenv("V0_FIXTURE_EVIDENCE")
-	if root == "" {
+	packOutputs := root == ""
+	if packOutputs {
 		root = os.Getenv("TEST_UNDECLARED_OUTPUTS_DIR")
 	} else {
 		canonical, err := filepath.EvalSymlinks(root)
@@ -110,6 +111,9 @@ func runFixtures(t *testing.T) {
 		filepath.Join(runfiles, os.Getenv("V0_FIXTURE_REHEARSAL")), catalogFile)
 	cmd.Dir = home
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home}
+	if packOutputs {
+		cmd.Env = append(cmd.Env, "V0_FIXTURE_BUNDLE=1")
+	}
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	must(t, cmd.Run())
 }

@@ -19,6 +19,7 @@ import sys
 import tarfile
 import tempfile
 import traceback
+import zipfile
 from urllib.parse import urlsplit
 
 
@@ -686,7 +687,11 @@ def f2r(cwd, unmarked, marked):
             request["_meta"].update({"scope": selector} if selector else {"project": PROJECT})
             point = {"id": request["id"]}
             prior_doc = peer.call("bead.get", point, step="discriminator-before")
-            require("reviewed" not in prior_doc["bead"]["fields"], "discriminator field unexpectedly prepopulated")
+            before_fields = prior_doc["bead"]["fields"]
+            if want["field"] is None:
+                require("reviewed" not in before_fields, "unmarked field unexpectedly present")
+            else:
+                require(before_fields.get("reviewed") is want["field"]["default"], "marked default differed")
             before = logical(peer.dump("before.dump", "head"), db)
             original = peer.call("bead.update", request, errors="*", step="discriminator-update", request_id=501)
             original_exchange = peer.last_exchange
@@ -694,7 +699,7 @@ def f2r(cwd, unmarked, marked):
             require(observed == want, {"observed": observed, "expected": want})
             after_doc = peer.call("bead.get", point, step="discriminator-after")
             if label == "marked":
-                require(after_doc["bead"]["fields"].get("reviewed") is True, after_doc)
+                require(after_doc["bead"]["fields"].get("reviewed") is expected["fields"]["reviewed"], after_doc)
                 (lane / "accepted.result.json").write_bytes(exact_commit(original_exchange))
             else:
                 require(after_doc == prior_doc, "unmarked field refusal modified the node")
@@ -724,7 +729,8 @@ def f2r(cwd, unmarked, marked):
         same_snapshot(after, cold_before)
         same_snapshot(cold_before, cold_after)
         proven[label] = {"initialDbSha256": preopen, "physicalAfterCold": physical(db),
-                         "observed": observed, "acceptedPayloadSha256": sha(exact_commit(original_exchange)) if delta else None,
+                         "observed": observed, "fieldBefore": before_fields.get("reviewed"),
+                         "fieldAfter": after_doc["bead"]["fields"].get("reviewed"), "acceptedPayloadSha256": sha(exact_commit(original_exchange)) if delta else None,
                          "replayPayloadSha256": sha(replayed) if delta else None, "replayHeadDelta": 0, "replayReceiptDelta": 0,
                          "afterWrite": after, "afterReplay": cold_after}
     require(proven["marked"]["observed"] != proven["unmarked"]["observed"], "marked and unmarked discriminator agreed")
@@ -816,4 +822,9 @@ if __name__ == "__main__":
         status(FULL_DUMP, "NOT_RUN", "public-wire", reason="F1 did not reach the full dump probe")
     results = [json.loads((RUN / cell / "cell.json").read_bytes()) for cell in (F1, F2, F2R, F3, F4, FULL_DUMP)]
     save(RUN / "results.json", results)
+    if os.environ.get("V0_FIXTURE_BUNDLE") == "1":
+        with zipfile.ZipFile(ROOT / "outputs.zip", "x", compression=zipfile.ZIP_DEFLATED) as bundle:
+            for path in sorted(RUN.rglob("*")):
+                if path.is_file():
+                    bundle.write(path, path.relative_to(ROOT))
     sys.exit(any(row["status"] == "RED" for row in results[:-1]) or not results[-1].get("baselineMatch"))

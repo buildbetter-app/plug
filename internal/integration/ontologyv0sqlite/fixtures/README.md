@@ -24,7 +24,7 @@ a one-use 0600 file in the private test temp directory.
 | --- | --- |
 | F1 | Native public restore installs the stock unmarked source and two aged issues. The shared JSON-RPC corpus creates the remaining issues. Public ready shows the 48-hour ordering. |
 | F2 | `NOT_RUN`. The public ontology plan/apply document has no marker member. Scope rehearsal sets `target.MigrationRevision` in `internal/integration/scoperehearsal/prepare.go:88-89` and the migration plan checks it in `internal/core/scopemigration/plan.go:27`. F3 carries the marked-explicit observation. |
-| F2R | Independent SHA-256-verified copies of F1 and R run the same checked-in discriminator. The marked source publishes revision 13, uses declared priority order, and accepts the declared boolean field. Its cold replay returns identical commit bytes with zero new writes. |
+| F2R | Independent SHA-256-verified copies of F1 and R run the same checked-in discriminator. The marked source publishes revision 13, uses declared priority order, and exposes the declared boolean default. A write flips that field to false. Its cold replay returns identical commit bytes with zero new writes. |
 | F3 | Scope rehearsal publishes R from the F1 backup. An authenticated scoped read sees marker 13's declared order. The local CLI refuses the migrated epoch. |
 | F4 | The stock and pre-import genesis registries are captured. The pinned edition-2 document receives the actual refusal and the store stays at head 0. |
 | V0-X.F1.full-dump-after-restore | Public `admin.dump` returns `internal_error` rather than a typed truncated-history error after the floor-1 restore. The runner records this known adverse observation as RED and fails if it drifts. |
