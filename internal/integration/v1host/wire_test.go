@@ -314,6 +314,27 @@ func TestCredentialNeverShowsItsToken(t *testing.T) {
 	if data, err := json.Marshal(fake); err != nil || strings.Contains(string(data), "principal") {
 		t.Fatalf("an unissued credential claims a principal: %s %v", data, err)
 	}
+	// TokenParam encodes the exact token into request bytes only; every
+	// formatting verb prints the placeholder.
+	param := c.TokenParam()
+	raw, err := Request("H4/token", "bead.ready", map[string]any{"limit": 1, "token": param}, Meta{Project: "v1-project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"jsonrpc":"2.0","id":"H4/token","method":"bead.ready","params":{"_meta":{"project":"v1-project"},"limit":1,"token":"` + token + `"}}`; string(raw) != want {
+		t.Fatalf("TokenParam request bytes: %d bytes, want %d", len(raw), len(want))
+	}
+	for _, text := range []string{fmt.Sprint(param), fmt.Sprintf("%v %+v %#v %s %q %x", param, param, param, param, param, param)} {
+		if strings.Contains(text, token) || strings.Contains(text, token[39:]) || !strings.Contains(text, Redacted) {
+			t.Fatalf("formatted token parameter shows its token or lacks the placeholder: %d bytes", len(text))
+		}
+	}
+	var none *Credential
+	for _, p := range []any{none.TokenParam(), (&Credential{Role: "owner"}).TokenParam()} {
+		if _, err := json.Marshal(p); err == nil {
+			t.Fatal("a token parameter without a token encoded")
+		}
+	}
 	for _, bad := range []struct {
 		role  string
 		p     model.PrincipalRef

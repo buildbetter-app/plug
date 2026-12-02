@@ -1,11 +1,17 @@
 package v1vertical_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -21,40 +27,67 @@ import (
 // $TEST_UNDECLARED_OUTPUTS_DIR/v1-vertical/<engine>/.
 const harnessSuite = "v1-vertical"
 
-// harnessCell is one brief cell and the v1-integ step that lands its body.
-type harnessCell struct{ id, lands string }
+// harnessRoute is the public route every harness cell executes through.
+// It must not read as a credential to the redactor (for example the word
+// "bearer" followed by a space and a word), or evidence would redact it.
+const harnessRoute = "POST /rpc/v1 over loopback httptest into the stock fixed CP7 host " +
+	"(authzrpc.New with Hierarchy, authnapikey API keys)"
+
+// cellTimeout bounds the requests of one harness cell.
+const cellTimeout = 4 * time.Minute
+
+// cellBody is the body of one harness cell. e is a fresh location of the
+// engine, created for the cell and dropped when the cell ends.
+type cellBody func(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host.Engine)
+
+// harnessCell is one brief cell, the v1-integ step that lands its body and
+// the body (nil until it lands).
+type harnessCell struct {
+	id, lands string
+	run       cellBody
+}
 
 // harnessCells are the brief's harness self-test cells, run through the
 // public wire on both engines against the stock fixed CP7 host.
 func harnessCells() []harnessCell {
 	return []harnessCell{
-		{"H1-engines", "S4"},
-		{"H2-fixed-reads", "S6"},
-		{"H3-cold-reopen-replay", "S4"},
-		{"H4-redaction", "S4"},
+		{"H1-engines", "S4", runH1Engines},
+		{"H2-fixed-reads", "S6", nil},
+		{"H3-cold-reopen-replay", "S4", runH3ColdReopenReplay},
+		{"H4-redaction", "S4", runH4Redaction},
 	}
 }
 
-// TestHarness predeclares the harness cells on both engines. Cells whose
-// bodies have not landed yet stay NOT_RUN with that reason; none of them
-// can pass without executing through the public HTTP route.
+// TestHarness runs the harness cells on both engines, each on a fresh
+// store with its own host. Cells whose bodies have not landed stay
+// NOT_RUN with that reason; no cell can pass without executing through the
+// public HTTP route.
 func TestHarness(t *testing.T) {
 	v1host.Engines(t, func(t *testing.T, e v1host.Engine) {
+		cells := harnessCells()
 		var ids []string
-		for _, c := range harnessCells() {
-			ids = append(ids, c.id)
+		for _, hc := range cells {
+			ids = append(ids, hc.id)
 		}
 		rec := v1host.NewRecorder(t, harnessSuite, e, ids...)
-		for _, c := range harnessCells() {
-			rec.NotRun(c.id, "not executed: the cell body lands in v1-integ step "+c.lands)
+		for _, hc := range cells {
+			if hc.run == nil {
+				rec.NotRun(hc.id, "not executed: the cell body lands in v1-integ step "+hc.lands)
+				continue
+			}
+			rec.Cell(hc.id, harnessRoute, func(t *testing.T, c *v1host.Cell) {
+				hc.run(t, c, rec, e.Fresh(t))
+			})
 		}
-		checkPredeclared(t, rec, ids)
+		checkCellsDocument(t, rec, cells)
 	})
 }
 
-// checkPredeclared reads the recorder's cells.json back and checks that
-// every harness cell is predeclared NOT_RUN with a reason.
-func checkPredeclared(t *testing.T, rec *v1host.Recorder, ids []string) {
+// checkCellsDocument reads the recorder's cells.json back: every cell has
+// the recorder's status, a cell without a body is NOT_RUN with the step
+// that lands it, and an executed cell names the public-wire proof and its
+// route. A PASS cell made at least one public exchange.
+func checkCellsDocument(t *testing.T, rec *v1host.Recorder, cells []harnessCell) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(rec.Dir(), v1host.CellsFile))
 	if err != nil {
@@ -65,24 +98,433 @@ func checkPredeclared(t *testing.T, rec *v1host.Recorder, ids []string) {
 		Engine string   `json:"engine"`
 		Order  []string `json:"order"`
 		Cells  map[string]struct {
-			Status string `json:"status"`
-			Reason string `json:"reason"`
-			Proof  string `json:"proof"`
+			Status    string `json:"status"`
+			Reason    string `json:"reason"`
+			Proof     string `json:"proof"`
+			Route     string `json:"route"`
+			Exchanges *int   `json:"exchanges"`
 		} `json:"cells"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
+	var ids []string
+	for _, hc := range cells {
+		ids = append(ids, hc.id)
+	}
 	if doc.Suite != harnessSuite || doc.Engine != rec.Engine() || !slices.Equal(doc.Order, ids) || len(doc.Cells) != len(ids) {
 		t.Fatalf("cells.json: suite %q engine %q order %v (%d cells)", doc.Suite, doc.Engine, doc.Order, len(doc.Cells))
 	}
-	for _, id := range ids {
-		c := doc.Cells[id]
-		if c.Status != v1host.StatusNotRun || c.Reason == "" || c.Proof != "" {
-			t.Fatalf("cell %s: %+v, want NOT_RUN with a reason", id, c)
+	for _, hc := range cells {
+		got := doc.Cells[hc.id]
+		status, reason, _ := rec.Status(hc.id)
+		if got.Status != status || got.Reason != reason {
+			t.Fatalf("cell %s: cells.json says %s %q, the recorder %s %q", hc.id, got.Status, got.Reason, status, reason)
+		}
+		switch {
+		case hc.run == nil:
+			if got.Status != v1host.StatusNotRun || !strings.Contains(got.Reason, "step "+hc.lands) || got.Proof != "" {
+				t.Fatalf("cell %s: %+v, want NOT_RUN landing in %s", hc.id, got, hc.lands)
+			}
+		case got.Status == v1host.StatusNotRun:
+			// Not reached in this run (for example excluded by -run).
+		default:
+			if got.Proof != v1host.ProofPublicWire || got.Route != harnessRoute || got.Exchanges == nil {
+				t.Fatalf("cell %s: executed without the public-wire proof: %+v", hc.id, got)
+			}
+			if got.Status == v1host.StatusPass && *got.Exchanges == 0 {
+				t.Fatalf("cell %s: PASS without a public exchange", hc.id)
+			}
+		}
+		exchanges := -1
+		if got.Exchanges != nil {
+			exchanges = *got.Exchanges
+		}
+		t.Logf("%s %s: %s (exchanges %d) %s", rec.Engine(), hc.id, got.Status, exchanges, got.Reason)
+	}
+}
+
+// session is one cell's host and its public calls. Every call goes through
+// the host's current loopback route with the cell's recorder; digests are
+// labelled readback through a separate read-only connection.
+type session struct {
+	ctx context.Context
+	c   *v1host.Cell
+	h   *v1host.Host
+}
+
+// openHost opens the cell's host inside a step and registers its close on
+// the cell's test, so the host spans the remaining steps and closes (before
+// the fresh location is dropped) when the cell ends.
+func openHost(ctx context.Context, t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host.Engine, cfg v1host.HostConfig) session {
+	t.Helper()
+	h, err := v1host.NewHost(ctx, e, rec, c, cfg)
+	if err != nil {
+		t.Fatalf("open the host on %s: %v", e, err)
+	}
+	cellT := c.T()
+	cellT.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			cellT.Errorf("close the host on %s: %v", e, err)
+		}
+	})
+	return session{ctx: ctx, c: c, h: h}
+}
+
+// call sends one JSON-RPC call; label is the wire.jsonl step and the
+// request id suffix (<cell>/<label>).
+func (s session) call(label string, cred *v1host.Credential, method string, params map[string]any, meta v1host.Meta) v1host.Exchange {
+	return s.h.Client().Call(s.ctx, s.c, label, cred, method, params, meta)
+}
+
+// resend sends the exact request bytes of original again with cred.
+func (s session) resend(label string, cred *v1host.Credential, original v1host.Exchange) v1host.Exchange {
+	return s.h.Client().Resend(s.ctx, s.c, label, cred, original)
+}
+
+// digest reads one labelled readback digest of the host's store.
+func (s session) digest(t *testing.T, label, phase string) v1host.StoreDigest {
+	t.Helper()
+	return s.h.Digest(t, label, phase)
+}
+
+// project is the request metadata of a read in the host project.
+func (s session) project() v1host.Meta { return v1host.Meta{Project: s.h.Project()} }
+
+// keyed is the request metadata of a write in the host project: the
+// idempotency key of <cell>/<key label> and the full return shape.
+func (s session) keyed(keyLabel string) v1host.Meta {
+	return v1host.Meta{Project: s.h.Project(), IdempotencyKey: v1host.Key(s.c.ID() + "/" + keyLabel), Return: "full"}
+}
+
+// zero sends one call between two digests and requires a zero write.
+func (s session) zero(t *testing.T, label string, cred *v1host.Credential, method string, params map[string]any, meta v1host.Meta) v1host.Exchange {
+	t.Helper()
+	before := s.digest(t, label, "before")
+	x := s.call(label, cred, method, params, meta)
+	v1host.RequireZeroWrite(t, label, before, s.digest(t, label, "after"))
+	return x
+}
+
+// write sends one keyed write between two digests, requires a result and
+// exactly want, and returns the exchange and its decoded commit.
+func (s session) write(t *testing.T, label string, cred *v1host.Credential, method string, params map[string]any, want v1host.WriteDelta) (v1host.Exchange, commitResult) {
+	t.Helper()
+	before := s.digest(t, label, "before")
+	x := s.call(label, cred, method, params, s.keyed(label))
+	v1host.RequireOK(t, x)
+	after := s.digest(t, label, "after")
+	v1host.RequireWrite(t, label, before, after, want)
+	var commit commitResult
+	decodeResult(t, x, &commit)
+	if commit.Revision != after.Head {
+		t.Fatalf("%s: commit revision %d, store head %d", label, commit.Revision, after.Head)
+	}
+	return x, commit
+}
+
+// Result shapes the cells read (the catalog result schemas, partially).
+type (
+	helloResult struct {
+		AuthMode       string `json:"authMode"`
+		Incarnation    string `json:"incarnation"`
+		DefaultProject string `json:"defaultProject"`
+		MethodsHash    string `json:"methodsHash"`
+	}
+	readyPage struct {
+		Items      []json.RawMessage `json:"items"`
+		NextCursor string            `json:"nextCursor"`
+		Count      *int              `json:"count"`
+		AsOf       struct {
+			Revision    uint64 `json:"revision"`
+			Incarnation string `json:"incarnation"`
+		} `json:"asOf"`
+	}
+	commitResult struct {
+		Revision uint64 `json:"revision"`
+		Results  []struct {
+			Ref struct {
+				ID string `json:"id"`
+			} `json:"ref"`
+			Revision uint64          `json:"revision"`
+			Record   json.RawMessage `json:"record"`
+		} `json:"results"`
+	}
+	beadRecord struct {
+		ID       string         `json:"id"`
+		Type     string         `json:"type"`
+		Project  string         `json:"project"`
+		Status   string         `json:"status"`
+		Revision uint64         `json:"revision"`
+		Fields   map[string]any `json:"fields"`
+	}
+	beadGetResult struct {
+		Bead        beadRecord        `json:"bead"`
+		Attachments []json.RawMessage `json:"attachments"`
+	}
+)
+
+func decodeResult(t *testing.T, x v1host.Exchange, v any) {
+	t.Helper()
+	if err := x.DecodeResult(v); err != nil {
+		t.Fatalf("%s %s (seq %d): decode the result: %v", x.Method, x.Step, x.Seq, err)
+	}
+}
+
+// requireEmptyReady requires an empty ready page at revision.
+func requireEmptyReady(t *testing.T, x v1host.Exchange, revision uint64) readyPage {
+	t.Helper()
+	v1host.RequireOK(t, x)
+	var page readyPage
+	decodeResult(t, x, &page)
+	if len(page.Items) != 0 || page.NextCursor != "" || page.Count != nil || page.AsOf.Revision != revision {
+		t.Fatalf("%s %s: %d items, cursor %t, revision %d; want an empty page at revision %d",
+			x.Method, x.Step, len(page.Items), page.NextCursor != "", page.AsOf.Revision, revision)
+	}
+	return page
+}
+
+// role returns the default principal of role.
+func role(t *testing.T, name string) model.PrincipalRef {
+	t.Helper()
+	for _, s := range v1host.DefaultPrincipals() {
+		if s.Role == name {
+			return s.Principal
 		}
 	}
-	t.Logf("%s: %d harness cells predeclared NOT_RUN in %s", rec.Engine(), len(ids), filepath.Join(rec.Dir(), v1host.CellsFile))
+	t.Fatalf("no default principal has role %s", name)
+	return model.PrincipalRef{}
+}
+
+func samePrincipal(a, b model.PrincipalRef) bool {
+	x, errA := json.Marshal(a)
+	y, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(x, y)
+}
+
+// jsonEqual reports whether a and b have the same JSON encoding.
+func jsonEqual(t *testing.T, a, b any) bool {
+	t.Helper()
+	x, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bytes.Equal(x, y)
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// Evidence lines the cells read back. Byte fields decode the base64 of
+// wire.jsonl; the bytes are the redacted evidence, never the originals.
+type (
+	wireRecord struct {
+		Cell             string              `json:"cell"`
+		Step             string              `json:"step"`
+		Seq              int                 `json:"seq"`
+		Method           string              `json:"method"`
+		RPCID            string              `json:"rpc_id"`
+		Role             string              `json:"role"`
+		Principal        *model.PrincipalRef `json:"principal"`
+		CredentialSHA256 string              `json:"credential_sha256"`
+		HTTPStatus       int                 `json:"http_status"`
+		RequestBytes     []byte              `json:"request_bytes"`
+		ResponseBytes    []byte              `json:"response_bytes"`
+		RequestSHA256    string              `json:"request_sha256"`
+		ResponseSHA256   string              `json:"response_sha256"`
+		RequestRedacted  bool                `json:"request_redacted"`
+		ResponseRedacted bool                `json:"response_redacted"`
+		ErrorCode        string              `json:"error_code"`
+		Replayed         bool                `json:"replayed"`
+	}
+	redactionRecord struct {
+		Cell           string           `json:"cell"`
+		Step           string           `json:"step"`
+		Field          string           `json:"field"`
+		Seq            int              `json:"seq"`
+		Rules          []string         `json:"rules"`
+		Matches        []redactionMatch `json:"matches"`
+		OriginalSHA256 string           `json:"original_sha256"`
+		RedactedSHA256 string           `json:"redacted_sha256"`
+	}
+	redactionMatch struct {
+		Rule           string `json:"rule"`
+		OriginalSHA256 string `json:"original_sha256"`
+	}
+	engineRecord struct {
+		Cell string `json:"cell"`
+		v1host.EngineIdentity
+	}
+	noteRecord struct {
+		Cell  string          `json:"cell"`
+		Kind  string          `json:"kind"`
+		Value json.RawMessage `json:"value"`
+	}
+)
+
+// readJSONL decodes every line of an evidence file of the recorder.
+func readJSONL[T any](t *testing.T, rec *v1host.Recorder, file string) []T {
+	t.Helper()
+	f, err := os.Open(filepath.Join(rec.Dir(), file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var out []T
+	s := bufio.NewScanner(f)
+	s.Buffer(nil, 64<<20)
+	for s.Scan() {
+		var v T
+		if err := json.Unmarshal(s.Bytes(), &v); err != nil {
+			t.Fatalf("%s: undecodable evidence line: %v", file, err)
+		}
+		out = append(out, v)
+	}
+	if err := s.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// wireLine returns the wire.jsonl line of exchange seq.
+func wireLine(t *testing.T, rec *v1host.Recorder, seq int) wireRecord {
+	t.Helper()
+	for _, l := range readJSONL[wireRecord](t, rec, v1host.WireFile) {
+		if l.Seq == seq {
+			return l
+		}
+	}
+	t.Fatalf("wire.jsonl has no exchange %d", seq)
+	return wireRecord{}
+}
+
+// replayMarker is the member the dispatcher appends to a replayed
+// response, before its final brace. The cells check it independently of
+// the v1host assertions.
+const replayMarker = `,"_meta":{"replayed":true}`
+
+// checkReplayEvidence checks wire.jsonl for one cell: every replayed line
+// resends the exact request bytes of an earlier original line (HTTP 200
+// with a result, not replayed), and its response bytes are exactly the
+// original's with the replay marker inserted before the final brace. Where
+// neither response was redacted, the recorded SHA-256 values are those of
+// the bytes shown. It returns the number of replayed lines.
+func checkReplayEvidence(t *testing.T, rec *v1host.Recorder, cell string) int {
+	t.Helper()
+	lines := readJSONL[wireRecord](t, rec, v1host.WireFile)
+	replays := 0
+	for i, l := range lines {
+		if l.Cell != cell || !l.Replayed {
+			continue
+		}
+		replays++
+		original := slices.IndexFunc(lines[:i], func(o wireRecord) bool {
+			return o.Cell == cell && !o.Replayed && o.HTTPStatus == 200 && o.ErrorCode == "" && o.RequestSHA256 == l.RequestSHA256
+		})
+		if original < 0 {
+			t.Fatalf("wire.jsonl exchange %d (%s) is a replay without an earlier original", l.Seq, l.Step)
+		}
+		o := lines[original]
+		if !bytes.Equal(o.RequestBytes, l.RequestBytes) || l.HTTPStatus != o.HTTPStatus || l.RPCID != o.RPCID {
+			t.Fatalf("wire.jsonl exchange %d (%s): not the exact request of exchange %d", l.Seq, l.Step, o.Seq)
+		}
+		body := bytes.TrimRight(o.ResponseBytes, " \t\r\n")
+		if len(body) == 0 || body[len(body)-1] != '}' {
+			t.Fatalf("wire.jsonl exchange %d: the original response is not a JSON object", o.Seq)
+		}
+		want := append(append(bytes.Clone(body[:len(body)-1]), replayMarker...), '}')
+		want = append(want, o.ResponseBytes[len(body):]...)
+		if !bytes.Equal(l.ResponseBytes, want) {
+			t.Fatalf("wire.jsonl exchange %d (%s): the replay differs from exchange %d by more than the replay marker", l.Seq, l.Step, o.Seq)
+		}
+		if !o.ResponseRedacted && !l.ResponseRedacted {
+			if sha256Hex(o.ResponseBytes) != o.ResponseSHA256 || sha256Hex(l.ResponseBytes) != l.ResponseSHA256 {
+				t.Fatalf("wire.jsonl exchanges %d and %d: recorded response hashes do not match the bytes", o.Seq, l.Seq)
+			}
+		}
+		t.Logf("wire.jsonl exchange %d (%s) replays exchange %d (%s): +%d bytes, exactly the marker", l.Seq, l.Step, o.Seq, o.Step, len(l.ResponseBytes)-len(o.ResponseBytes))
+	}
+	return replays
+}
+
+// evidenceNeedles are raw strings no evidence view may hold: a bearer
+// scheme with a value, a PostgreSQL connection URL (raw or JSON-escaped)
+// and the H4 fixture password.
+func evidenceNeedles() []string {
+	return []string{"Bearer ", "postgres://", `postgres:\/\/`, "fixture-pass"}
+}
+
+var apiKeyPattern = regexp.MustCompile(`plg_k_[0-9a-f]{32}_`)
+
+// strictScan reads each file raw and, line by line and whole, as JSON:
+// every key and string value, and every string that decodes as base64
+// (the exact wire bytes), decoded. It fails t for each view that holds an
+// evidence needle or a Plug API key and names only the file, line, view
+// and rule. It returns the number of views read.
+func strictScan(t *testing.T, files []string) int {
+	t.Helper()
+	views := 0
+	check := func(file string, line int, view string, text []byte) {
+		views++
+		for _, needle := range evidenceNeedles() {
+			if bytes.Contains(text, []byte(needle)) {
+				t.Errorf("strict evidence scan: %s line %d (%s view): needle %d", file, line, view, slices.Index(evidenceNeedles(), needle))
+			}
+		}
+		if apiKeyPattern.Match(text) {
+			t.Errorf("strict evidence scan: %s line %d (%s view): Plug API key", file, line, view)
+		}
+	}
+	var walk func(file string, line int, view string, v any)
+	walk = func(file string, line int, view string, v any) {
+		switch x := v.(type) {
+		case string:
+			check(file, line, view, []byte(x))
+			if len(x) >= 4 && len(x)%4 == 0 {
+				if b, err := base64.StdEncoding.DecodeString(x); err == nil && len(b) != 0 {
+					check(file, line, view+">base64", b)
+					var inner any
+					if json.Unmarshal(b, &inner) == nil {
+						walk(file, line, view+">base64>json", inner)
+					}
+				}
+			}
+		case []any:
+			for _, e := range x {
+				walk(file, line, view, e)
+			}
+		case map[string]any:
+			for k, e := range x {
+				check(file, line, view, []byte(k))
+				walk(file, line, view, e)
+			}
+		}
+	}
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := filepath.Base(path)
+		var whole any
+		if json.Unmarshal(data, &whole) == nil {
+			walk(name, 0, "json", whole)
+		}
+		for i, line := range bytes.Split(data, []byte("\n")) {
+			check(name, i+1, "raw", line)
+			var v any
+			if json.Unmarshal(line, &v) == nil {
+				walk(name, i+1, "json", v)
+			}
+		}
+	}
+	return views
 }
 
 // requiredTables are durable tables every inventory must contain.
@@ -121,7 +563,11 @@ func TestEngines(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkIdentity(t, ctx, e)
+		id, err := e.Identity(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkEngineIdentity(t, e, id)
 
 		rb, err := e.OpenReadback(ctx)
 		if err != nil {
@@ -249,39 +695,43 @@ func seedChange(id string) []conformance.FixtureChange {
 	}}
 }
 
-func checkIdentity(t *testing.T, ctx context.Context, e v1host.Engine) {
+// checkEngineIdentity checks the non-secret identity of e: SQLite version
+// and WAL journal mode; or the PostgreSQL version, system identifier and
+// current database of this run's fixture container (exact name prefix,
+// run label, pinned image, loopback address other than the live ledger
+// port, and a server address of the container's own). It never contains a
+// DSN.
+func checkEngineIdentity(t *testing.T, e v1host.Engine, id v1host.EngineIdentity) {
 	t.Helper()
-	id, err := e.Identity(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id.Engine != e.Name || id.Location != e.Location || id.Version == "" {
+	if id.Engine != e.Name || id.Location != e.Location || id.Version == "" || id.StorageDriver == "" {
 		t.Fatalf("engine identity: %+v", id)
 	}
 	switch e.Name {
 	case v1host.EngineSQLite:
-		if id.JournalMode != "wal" || id.Fixture != nil {
+		if id.JournalMode != "wal" || id.Fixture != nil || id.SystemIdentifier != "" || id.Database != "" {
 			t.Fatalf("SQLite identity: %+v", id)
 		}
 	case v1host.EnginePostgres:
 		f := id.Fixture
-		if f == nil || id.SystemIdentifier == "" || id.Database != e.Location || f.SystemIdentifier != id.SystemIdentifier {
+		if f == nil || id.SystemIdentifier == "" || id.Database != e.Location || f.SystemIdentifier != id.SystemIdentifier || f.Version == "" {
 			t.Fatalf("PostgreSQL identity: %+v", id)
 		}
-		if !strings.HasPrefix(f.ContainerName, "plug-swarm-v1-vertical-") || f.RunLabel != os.Getenv(v1host.RunLabelEnv) || f.Image != v1host.PostgresImage {
+		if !strings.HasPrefix(f.ContainerName, "plug-swarm-v1-vertical-") || f.RunLabel != os.Getenv(v1host.RunLabelEnv) || f.Image != v1host.PostgresImage || f.ContainerID == "" {
 			t.Fatalf("fixture is not this run's container: %+v", f)
 		}
 		host, port, err := net.SplitHostPort(f.Address)
 		if err != nil || host != "127.0.0.1" || port == "55433" || !slices.Contains(f.ContainerIPs, f.ServerAddress) {
 			t.Fatalf("fixture address: %+v", f)
 		}
+	default:
+		t.Fatalf("unknown engine %s", e.Name)
 	}
 	data, err := json.Marshal(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, secret := range e.Secrets() {
-		if strings.Contains(string(data), string(secret)) {
+		if bytes.Contains(data, secret) {
 			t.Fatal("the engine identity contains a DSN")
 		}
 	}

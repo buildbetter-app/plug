@@ -55,6 +55,10 @@ const (
 	reasonUnreached     = "not executed: the scenario did not reach this cell"
 	reasonStepUnreached = "not executed: an earlier step failed or the cell ended first"
 	reasonNoExchange    = "no public wire exchange"
+	// A subtest that go test does not start: excluded by the -run filter
+	// (or skipped by -failfast after an earlier failure).
+	reasonCellNotStarted = "not executed: the cell's subtest did not start (excluded by the -run filter, or -failfast stopped the run)"
+	reasonStepNotStarted = "not executed: the step's subtest did not start (excluded by the -run filter, or -failfast stopped the run); a cell runs all its steps"
 )
 
 // evidenceFiles lists every file a recorder creates, cells.json first.
@@ -114,6 +118,7 @@ type cellRecord struct {
 	panicked              string
 	skipped               bool
 	failedBeforeChecks    bool
+	stepNotStarted        string // the step whose subtest did not start, if any
 }
 
 type stepRecord struct {
@@ -282,20 +287,35 @@ func (r *Recorder) NotRun(id, reason string) {
 // test and records its literal status. route names the public route the
 // cell executes through. It returns whether the cell is PASS. A cell never
 // calls t.Parallel: its subtest would return before its body ran, and the
-// cell is then RED.
+// cell is then RED. A cell whose subtest go test does not start (excluded
+// by the -run filter, or after a -failfast stop) stays NOT_RUN with that
+// reason.
 func (r *Recorder) Cell(id, route string, run func(t *testing.T, c *Cell)) bool {
 	r.t.Helper()
 	if err := r.beginCell(id, route); err != nil {
 		r.t.Fatal(err)
 	}
 	c := &Cell{id: id, rec: r}
-	var settled atomic.Bool
+	var entered, settled atomic.Bool
 	passed := r.t.Run(id, func(t *testing.T) {
+		entered.Store(true)
 		c.t = t
 		defer c.settle(t, &settled)
 		run(t, c)
 	})
+	if !entered.Load() {
+		r.cellNotStarted(id)
+		return false
+	}
 	return r.endCell(id, passed, !settled.Load())
+}
+
+// cellNotStarted returns a cell whose subtest never started to NOT_RUN.
+func (r *Recorder) cellNotStarted(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	*r.cells[id] = cellRecord{status: StatusNotRun, reason: reasonCellNotStarted}
+	r.saveLocked()
 }
 
 func (r *Recorder) beginCell(id, route string) error {
@@ -326,7 +346,7 @@ func (r *Recorder) endCell(id string, passed, unfinished bool) bool {
 	cr.running, cr.ended, cr.current = false, time.Now().UTC(), nil
 	facts := cellFacts{
 		Passed: passed, Unfinished: unfinished, Panic: cr.panicked, Skipped: cr.skipped,
-		FailedBeforeChecks: cr.failedBeforeChecks, Exchanges: cr.exchanges,
+		FailedBeforeChecks: cr.failedBeforeChecks, Exchanges: cr.exchanges, StepNotStarted: cr.stepNotStarted,
 	}
 	for _, s := range cr.steps {
 		facts.Steps = append(facts.Steps, stepFacts{Name: s.name, Status: s.status})
@@ -342,8 +362,9 @@ type cellFacts struct {
 	Unfinished         bool   // the subtest returned before the cell body finished (t.Parallel)
 	Panic              string // recovered panic value, if any
 	Skipped            bool
-	FailedBeforeChecks bool // the subtest had failed before the recorder's own checks
-	Exchanges          int  // completed public wire exchanges
+	FailedBeforeChecks bool   // the subtest had failed before the recorder's own checks
+	Exchanges          int    // completed public wire exchanges
+	StepNotStarted     string // a step whose subtest did not start (-run filter or -failfast)
 	Steps              []stepFacts
 }
 
@@ -363,7 +384,10 @@ func cellOutcome(f cellFacts) (status, reason string) {
 	if f.Skipped {
 		reasons = append(reasons, "the cell skipped; cells never skip")
 	}
-	stepFailed := false
+	if f.StepNotStarted != "" {
+		reasons = append(reasons, "step "+f.StepNotStarted+" did not start (-run filter or -failfast); a cell runs all its steps")
+	}
+	stepFailed := f.StepNotStarted != ""
 	for _, s := range f.Steps {
 		switch s.Status {
 		case StatusPass:
@@ -481,14 +505,17 @@ func (r *Recorder) declareSteps(id string, steps []string) error {
 // status. A failed step ends the cell (the remaining steps stay NOT_RUN).
 // A step that panics is recorded RED before the panic continues. A step
 // never calls t.Parallel: its subtest would return before it ran, and the
-// step is then RED.
+// step is then RED. A step whose subtest go test does not start (excluded
+// by the -run filter, or after a -failfast stop) stays NOT_RUN and ends the
+// cell, which is then RED: a cell runs all its steps.
 func (c *Cell) Step(name string, run func(t *testing.T)) {
 	c.t.Helper()
 	if err := c.rec.beginStep(c.id, name); err != nil {
 		c.t.Fatal(err)
 	}
-	var finished, skipped atomic.Bool
+	var entered, finished, skipped atomic.Bool
 	passed := c.t.Run(name, func(t *testing.T) {
+		entered.Store(true)
 		defer func() {
 			if p := recover(); p != nil {
 				c.rec.endStep(c.id, name, StatusRed, "panic: "+truncate(fmt.Sprint(p), 500))
@@ -502,6 +529,11 @@ func (c *Cell) Step(name string, run func(t *testing.T)) {
 		}()
 		run(t)
 	})
+	if !entered.Load() {
+		c.rec.stepNotStarted(c.id, name)
+		c.t.Errorf("step %s: %s", name, reasonStepNotStarted)
+		c.t.FailNow()
+	}
 	status, reason := StatusPass, ""
 	switch {
 	case !finished.Load():
@@ -543,6 +575,26 @@ func (r *Recorder) beginStep(id, name string) error {
 	cr.current = s
 	r.saveLocked()
 	return nil
+}
+
+// stepNotStarted returns a step whose subtest never started to NOT_RUN
+// and notes it on the cell.
+func (r *Recorder) stepNotStarted(id, name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cr := r.cells[id]
+	for _, s := range cr.steps {
+		if s.name == name {
+			s.status, s.reason, s.started, s.ended = StatusNotRun, reasonStepNotStarted, time.Time{}, time.Time{}
+		}
+	}
+	if cr.current != nil && cr.current.name == name {
+		cr.current = nil
+	}
+	if cr.stepNotStarted == "" {
+		cr.stepNotStarted = name
+	}
+	r.saveLocked()
 }
 
 func (r *Recorder) endStep(id, name, status, reason string) {

@@ -203,6 +203,8 @@ func TestCellOutcome(t *testing.T) {
 		{"skip", cellFacts{Passed: true, Skipped: true, Exchanges: 1}, StatusRed, "the cell skipped; cells never skip"},
 		{"failed for no recorded reason", cellFacts{Exchanges: 1}, StatusRed, "the cell's test failed"},
 		{"parallel cell", cellFacts{Passed: true, Unfinished: true, Exchanges: 1}, StatusRed, "the cell's test returned before its body finished; cells never call t.Parallel"},
+		{"step not started", cellFacts{Exchanges: 1, FailedBeforeChecks: true, StepNotStarted: "b", Steps: []stepFacts{{"a", StatusPass}, {"b", StatusNotRun}, {"c", StatusNotRun}}},
+			StatusRed, "step b did not start (-run filter or -failfast); a cell runs all its steps; step b NOT_RUN; step c NOT_RUN"},
 		{"everything", cellFacts{Panic: "boom", Skipped: true, Steps: []stepFacts{{"a", StatusRed}}}, StatusRed, "panic: boom; the cell skipped; cells never skip; step a RED; " + reasonNoExchange},
 	} {
 		status, reason := cellOutcome(c.facts)
@@ -222,7 +224,8 @@ func TestRecorderChildProcess(t *testing.T) {
 		return
 	}
 	stub := newStub(t)
-	rec := NewRecorder(t, "unit", newSQLiteEngine(t), "C1-pass", "C2-no-exchange", "C3-failed-step", "C4-not-run", "C5-unreached", "C6-outside-steps", "C7-parallel-step")
+	rec := NewRecorder(t, "unit", newSQLiteEngine(t), "C1-pass", "C2-no-exchange", "C3-failed-step", "C4-not-run", "C5-unreached", "C6-outside-steps", "C7-parallel-step",
+		"C8-filtered", "C9-filtered-step")
 	initial, err := os.ReadFile(filepath.Join(rec.Dir(), CellsFile))
 	if err != nil {
 		t.Fatal(err)
@@ -263,13 +266,29 @@ func TestRecorderChildProcess(t *testing.T) {
 		c.Step("call", func(t *testing.T) { RequireOK(t, client.Call(ctx, c, "call", owner, "stub.ok", nil, Meta{})) })
 		c.Step("parallel", func(t *testing.T) { t.Parallel() })
 	})
+	// The parent's -test.run pattern excludes cell C8 and step "excluded":
+	// their subtests never start.
+	if rec.Cell("C8-filtered", "unit stub", func(t *testing.T, c *Cell) {
+		RequireOK(t, client.Call(ctx, c, "call", owner, "stub.ok", nil, Meta{}))
+		t.Error("unit: an excluded cell ran")
+	}) {
+		t.Error("unit: an excluded cell reported PASS")
+	}
+	rec.Cell("C9-filtered-step", "unit stub", func(t *testing.T, c *Cell) {
+		c.Declare("kept", "excluded", "after")
+		c.Step("kept", func(t *testing.T) { RequireOK(t, client.Call(ctx, c, "kept", owner, "stub.ok", nil, Meta{})) })
+		c.Step("excluded", func(t *testing.T) { t.Error("unit: an excluded step ran") })
+		c.Step("after", func(t *testing.T) { t.Error("unit: a step after an excluded step ran") })
+	})
 }
 
 func TestRecorderLifecycle(t *testing.T) {
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRecorderChildProcess$", "-test.count=1", "-test.v")
+	// The pattern runs every child cell but C8 and every step but "excluded".
+	run := "-test.run=^TestRecorderChildProcess$/^C[1-79]-/^(call|record|quiet|first|second|third|parallel|kept|after)$"
+	cmd := exec.CommandContext(ctx, os.Args[0], run, "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), recorderChildEnv+"=1", OutputsEnv+"="+root)
 	out, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
@@ -284,17 +303,21 @@ func TestRecorderLifecycle(t *testing.T) {
 		"--- FAIL: TestRecorderChildProcess/C6-outside-steps",
 		"exchange 4 of cell C3-failed-step arrived outside the cell's run",
 		"step parallel: the step's test returned before it finished",
+		"--- FAIL: TestRecorderChildProcess/C9-filtered-step",
+		"step excluded: " + reasonStepNotStarted,
 	} {
 		if !bytes.Contains(out, []byte(want)) {
 			t.Fatalf("child output lacks %q:\n%s", want, out)
 		}
 	}
-	if bytes.Contains(out, []byte("an unreachable step ran")) {
-		t.Fatal("a step after a failed step ran")
+	for _, never := range []string{"an unreachable step ran", "an excluded cell", "an excluded step ran", "a step after an excluded step ran"} {
+		if bytes.Contains(out, []byte(never)) {
+			t.Fatalf("child output holds %q: a step or cell ran that must not have", never)
+		}
 	}
 
 	initial := readCells(t, filepath.Join(root, "initial-cells.json"))
-	if initial.Final || len(initial.Cells) != 7 {
+	if initial.Final || len(initial.Cells) != 9 {
 		t.Fatalf("initial cells.json: %+v", initial)
 	}
 	for _, id := range initial.Order {
@@ -334,6 +357,9 @@ func TestRecorderLifecycle(t *testing.T) {
 		"C5-unreached":     {StatusNotRun, reasonUnreached, -1, nil},
 		"C6-outside-steps": {StatusRed, "assertions outside the cell's steps failed", 1, nil},
 		"C7-parallel-step": {StatusRed, "step parallel RED", 1, []step{{"call", StatusPass}, {"parallel", StatusRed}}},
+		"C8-filtered":      {StatusNotRun, reasonCellNotStarted, -1, nil},
+		"C9-filtered-step": {StatusRed, "step excluded did not start (-run filter or -failfast); a cell runs all its steps; step excluded NOT_RUN; step after NOT_RUN", 1,
+			[]step{{"kept", StatusPass}, {"excluded", StatusNotRun}, {"after", StatusNotRun}}},
 	} {
 		c := final.Cells[id]
 		if c.Status != want.status || c.Reason != want.reason || count(c.Exchanges) != want.exchanges || !slices.Equal(steps(c), want.steps) {
@@ -350,13 +376,16 @@ func TestRecorderLifecycle(t *testing.T) {
 	if c := final.Cells["C3-failed-step"]; c.Steps[1].Reason != "the step's assertions failed" || c.Steps[2].Reason != reasonStepUnreached || c.Steps[2].UTCStart != "" {
 		t.Fatalf("C3 steps: %+v", c.Steps)
 	}
+	if c := final.Cells["C9-filtered-step"]; c.Steps[1].Reason != reasonStepNotStarted || c.Steps[1].UTCStart != "" || c.Steps[1].Exchanges != 0 || c.Steps[2].Reason != reasonStepUnreached {
+		t.Fatalf("C9 steps: %+v", c.Steps)
+	}
 
 	wire := readJSONLines(t, filepath.Join(dir, WireFile))
 	var cells []string
 	for _, line := range wire {
 		cells = append(cells, fmt.Sprint(line["cell"]))
 	}
-	if !slices.Equal(cells, []string{"C1-pass", "C3-failed-step", "C6-outside-steps", "C3-failed-step", "C7-parallel-step"}) {
+	if !slices.Equal(cells, []string{"C1-pass", "C3-failed-step", "C6-outside-steps", "C3-failed-step", "C7-parallel-step", "C9-filtered-step"}) {
 		t.Fatalf("wire.jsonl cells: %v", cells)
 	}
 	if lines := readJSONLines(t, filepath.Join(dir, DigestsFile)); len(lines) != 1 || lines[0]["cell"] != "C1-pass" || lines[0]["source"] != SourceReadback {

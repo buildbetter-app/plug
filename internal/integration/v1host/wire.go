@@ -192,6 +192,32 @@ func (c Credential) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
+// TokenParam returns a request parameter value that encodes as the
+// credential's bearer token, a JSON string. It exists for redaction
+// controls that put a credential inside a request body (cell H4):
+// Request marshals it into the exact request bytes, and the recorder,
+// which registers every token at issuance and on every send, redacts each
+// copy in evidence. Formatting the value prints the placeholder, never the
+// token; marshalling a nil or token-less credential fails.
+func (c *Credential) TokenParam() any {
+	if c == nil {
+		return tokenParam{}
+	}
+	return tokenParam{token: c.token}
+}
+
+// tokenParam is the JSON value of a credential's bearer token.
+type tokenParam struct{ token *secretToken }
+
+func (p tokenParam) MarshalJSON() ([]byte, error) {
+	if p.token == nil || p.token.value == "" {
+		return nil, errors.New("v1host: the credential has no token to encode")
+	}
+	return json.Marshal(p.token.value)
+}
+
+func (tokenParam) Format(f fmt.State, _ rune) { fmt.Fprint(f, Redacted) }
+
 // Key returns the idempotency key of a label: the hex SHA-256 of the label
 // (64 hex digits, 256 bits), deterministic so evidence is reproducible.
 func Key(label string) string { return sha256Hex([]byte(label)) }

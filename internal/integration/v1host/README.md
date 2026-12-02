@@ -10,10 +10,12 @@ The package is `testonly` and may import `testing`. It keeps no mutable
 package state except the write-once process PostgreSQL fixture that
 `RunWithPostgres` installs for `Engines`.
 
-Implemented so far (steps S1 to S3): engines, the PostgreSQL fixture, the
+Implemented so far (steps S1 to S4): engines, the PostgreSQL fixture, the
 store digest, redaction, the evidence recorder, the wire client, the host
 with its seeding, facts and credentials, and the watch placeholder types.
-The query helpers and the views extension follow in a later step.
+The harness cells H1, H3 and H4 in `internal/integration/v1vertical` use
+them on both engines. The query helpers and the views extension follow in a
+later step.
 
 ## Engines and the PostgreSQL fixture
 
@@ -122,7 +124,9 @@ value becomes `<redacted>`. The rules apply in this order:
    wherever it occurs, raw or JSON-escaped (with and without HTML escaping,
    so `&` written as `\u0026` is covered). Longer secrets go first.
 3. **API-key rule.** Any Plug API key `plg_k_<32 hex>_...`, issued or not.
-4. **Bearer rule.** The credential after a `Bearer` scheme word.
+4. **Bearer rule.** The credential after a `Bearer` scheme word. It also
+   matches ordinary text such as "bearer keys", so route descriptions, step
+   names and roles avoid the word "bearer" followed by a space.
 5. **URL rule.** Any `postgres`, `postgresql`, `sqlite`, `mysql` or `file`
    URL, including a JSON-escaped separator. Inside a JSON string it stops at
    an escaped quote, so the redacted document stays valid JSON.
@@ -160,9 +164,13 @@ the process environment and registers the engine's DSNs as literal secrets.
     that never ran, no public exchange, a skip, a panic, or a failure
     outside the steps.
   - `NotRun(id, reason)` sets the reason of a cell that did not run.
+  - A cell whose subtest `go test` does not start (excluded by `-run`, or
+    after `-failfast`) stays `NOT_RUN` with that reason.
 - **Steps.** `Cell.Declare` predeclares steps. `Cell.Step` runs one as a
   subtest. A failed step ends the cell, and the rest stay `NOT_RUN`. Cells
-  and steps never call `t.Parallel`.
+  and steps never call `t.Parallel`. A step whose subtest does not start
+  (`-run` or `-failfast`) is `NOT_RUN` with that reason and ends the cell,
+  which is then `RED`: a cell runs all its steps.
 - **Redaction.** Every line and every `cells.json` write passes through the
   recorder's redactor. Changes to whole lines are logged in
   `redactions.jsonl`.
@@ -196,7 +204,10 @@ follows no redirects and does no compression.
   `_meta` from inside `result`, which was a bug. Transport and decode
   failures are reported in the exchange.
 - **Credential.** It keeps its token unexported and never formats or
-  marshals it.
+  marshals it. `TokenParam()` returns a request parameter value that
+  encodes as the token, for redaction controls that put a credential inside
+  a request body (cell H4). It formats as the placeholder; the recorder has
+  registered the token, so every copy is redacted in evidence.
 - **Helpers.** `Key(label)` is the hex SHA-256 of the label, a valid
   idempotency key. `OutcomeProblems`, `RequireOK` and `RequireErrorCode`
   check the HTTP status and the typed error code.

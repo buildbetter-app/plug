@@ -16,4 +16,7 @@ internal/integration/v1host/seed.go
 internal/integration/v1host/watch.go
 internal/integration/v1host/wire.go
 internal/integration/v1host/wire_test.go
+internal/integration/v1vertical/h1_engines_test.go
+internal/integration/v1vertical/h3_cold_replay_test.go
+internal/integration/v1vertical/h4_redaction_test.go
 internal/integration/v1vertical/harness_test.go
