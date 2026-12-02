@@ -10,10 +10,10 @@ The package is `testonly` and may import `testing`. It keeps no mutable
 package state except the write-once process PostgreSQL fixture that
 `RunWithPostgres` installs for `Engines`.
 
-Implemented so far (steps S1 and S2): engines, the PostgreSQL fixture, the
-store digest, redaction, the evidence recorder and the wire client. The
-host, principals, query helpers and the watch placeholder follow in later
-steps.
+Implemented so far (steps S1 to S3): engines, the PostgreSQL fixture, the
+store digest, redaction, the evidence recorder, the wire client, the host
+with its seeding, facts and credentials, and the watch placeholder types.
+The query helpers and the views extension follow in a later step.
 
 ## Engines and the PostgreSQL fixture
 
@@ -201,10 +201,92 @@ follows no redirects and does no compression.
   idempotency key. `OutcomeProblems`, `RequireOK` and `RequireErrorCode`
   check the HTTP status and the typed error code.
 
+## Host
+
+`OpenHost(t, engine, recorder, cell, HostConfig{})` opens one disposable
+fixed-policy host on a fresh store location and closes it at the end of
+`t`. `NewHost(ctx, ...)` is the explicit form; its caller closes the host.
+Call `OpenHost` on the goroutine of `t`; inside a recorder cell that is the
+cell's test, so one host spans the cell's steps.
+
+- **Open.** The host opens the store, acquires its lease and renews it in
+  the background every `driver.LeaseRenewEvery`; the drivers do not renew
+  the 10 s lease themselves. `LeaseStatus` reports the epoch, loss, renewals
+  and the first renewal error.
+- **Seeding.** The store must be fresh (head 0). One `conformance.Seed`
+  changeset by `system:v1-configuration` creates the protected
+  configuration: the ontology source (`ontology/v1-host`, default
+  `{Base: ontology.DefaultDocument()}`), the lifecycle policy
+  `lifecycle-policy/v1-host` with exact grants (`CloseGrant`) when
+  `InstallLifecycle` is set, and any caller `Records` (for example the V1
+  edition-2 extension document). The store is then at head 1 with no
+  receipt. Workload kinds such as `bead` are refused: workload is written
+  only through the public route. A host is never re-seeded.
+- **Ontology.** On every bind the protected records are read from a reader
+  pinned to the head, and the `Ontology` hook compiles the installed catalog
+  from them. The default, `CompileOntology`, uses
+  `service.CompileStoredOntology`.
+- **Facts.** `HostFacts` gives one active project `v1-project` and an
+  involved grant on it for each principal with `ProjectGrant`: by default
+  only the owner. `HostConfig.Facts` edits them once, at open.
+  `Host.ReplaceFacts` replaces them through the bound `MutableFacts`, which
+  commits one ACL revision; later binds use the replaced facts.
+- **Principals and credentials.** `DefaultPrincipals`:
+
+  | Role | Principal | Grant |
+  |---|---|---|
+  | owner | User `user:v1-owner` | involved on the project |
+  | worker | Agent `agent:v1-worker`, sponsor `user:v1-owner` | none |
+  | reader | User `user:v1-reader` | none |
+  | verifier | Service `service:v1-ci-verifier` | none |
+  | outsider | Agent `agent:v1-outsider`, sponsor `user:v1-outsider` | none, nor for its sponsor |
+
+  An `Issuer` (default `NewAPIKeys`, a fresh `authnapikey` ring) issues one
+  credential per principal at open and at every reopen. Every token is
+  registered with the recorder's redactor before any request can send it;
+  evidence carries only role, principal and `credential_sha256`.
+  `Host.Credential(role)` panics for an unknown role, so a typo never sends
+  an unauthenticated request silently.
+- **Composition.** On every bind: a loopback listener (its URL is known
+  before any hook runs), the installed catalog, fresh `MutableFacts`, fresh
+  extensions from the `Extensions` factory, the issuer's provider wrapped by
+  `WrapProvider`, then `authzrpc.Config` with `Hierarchy`, the
+  `DefaultProject`, the tracked ontology audit, the installed catalog and a
+  stable 64-byte `CursorKey`. The lifecycle policy is added when installed.
+  `Configure` makes the last edit. `Compose` builds the composition; the
+  default is `authzrpc.New`, and the fence owner, which wraps
+  `authzrpc.New`, plugs in here. `Watch` mounts a watch transport, and
+  `WrapHandler` wraps the handler outermost.
+- **Transport.** The transport admits only authenticated requests once a
+  provider is installed, `server.hello` included: a request without a
+  bearer gets HTTP 401 `unauthenticated`.
+- **Lifecycle.**
+  - `Close` stops the listener, runs `Composed.Close`, stops the renewal,
+    releases the lease and closes the store.
+  - `Reopen` is a cold restart on the same location. It checks the store
+    identity and never re-seeds. A new issuer re-issues credentials for the
+    same principals, so the previous keys are refused. The cursor key stays
+    the same.
+  - `Rebind` replaces the composition on the same store and lease and keeps
+    the credentials.
+  - Edits passed to `Reopen` or `Rebind` may change the hooks. An edit that
+    changes the seeding or identity fields is refused.
+- **Evidence.**
+  - `engines.jsonl` gets the engine identity at open.
+  - `notes.jsonl` gets a `host-config` note (configuration and its digest)
+    and one `host-bind` note per bind: stored records with revisions and
+    hashes, lease epoch, head, facts digest and credential hashes.
+  - `hosts.jsonl` gets every open, reopen, rebind and close with route,
+    listen address, store identity and `config_sha256`.
+  - `Host.Digest` records labelled readback digests.
+- **Watch.** `Host.Watch` returns the mounted `WatchTransport`, or
+  `ErrWatchNotMounted` until the fence leaf's transport is composed.
+
 ## Running
 
-- Unit tests (SQLite, pure logic and an httptest JSON-RPC stub; no
-  container, not acceptance cells): `go test ./internal/integration/v1host/`.
+- Unit tests (SQLite, pure logic, an httptest JSON-RPC stub and SQLite
+  hosts on loopback; no container, not acceptance cells):
+  `go test ./internal/integration/v1host/`.
   They point `TEST_UNDECLARED_OUTPUTS_DIR` at a temporary directory. The
   recorder lifecycle test runs the test binary again as a child process,
   because its deliberately `RED` cells must fail a test.

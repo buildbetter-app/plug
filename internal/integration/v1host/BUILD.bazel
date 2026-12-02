@@ -13,17 +13,26 @@ go_library(
     visibility = ["//internal/integration:__subpackages__"],
     deps = [
         "//internal/api/wire",
+        "//internal/core/authz",
         "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
         "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/postgres",
         "//internal/storage/sqlite",
     ],
 )
 
-# Unit tests: SQLite, pure logic and an httptest JSON-RPC stub only. They
-# start no container and are not acceptance cells. The recorder lifecycle
-# test re-runs this test binary as a child process.
+# Unit tests: SQLite, pure logic, an httptest JSON-RPC stub and SQLite
+# hosts on loopback only. They start no container and are not acceptance
+# cells. The recorder lifecycle test re-runs this test binary as a child
+# process.
 go_test(
     name = "v1host_test",
     srcs = glob(["*_test.go"]),
@@ -31,7 +40,11 @@ go_test(
     tags = ["local"],
     deps = [
         "//internal/api/wire",
+        "//internal/core/authz",
         "//internal/core/model",
+        "//internal/core/service",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
         "//internal/server/transport/httpjson",
         "//internal/storage/conformance",
         "//internal/storage/driver",
