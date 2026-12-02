@@ -480,7 +480,7 @@ func (p countingProvider) Authenticate(ctx context.Context, token string) (model
 // fakeWatch is a watch transport placeholder for the mount test.
 type fakeWatch struct{}
 
-func (fakeWatch) Open(context.Context, *Credential, map[string]any) (WatchStream, error) {
+func (fakeWatch) Open(context.Context, WatchRequest) (WatchStream, error) {
 	return nil, errors.New("fake watch")
 }
 

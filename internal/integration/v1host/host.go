@@ -50,9 +50,9 @@ const (
 // The seeding and identity fields (Project through Principals) are fixed at
 // OpenHost: a Reopen or Rebind edit that changes them is refused, because a
 // host is never re-seeded. Facts runs once, at OpenHost; later authority
-// changes go through Host.ReplaceFacts. The composition hooks (Ontology
-// through WrapHandler) run on every bind, so a Reopen or Rebind edit may
-// change them. Every hook is optional.
+// changes go through Host.ReplaceFacts. The composition fields (Ontology
+// through WrapHandler, MountViews included) apply on every bind, so a
+// Reopen or Rebind edit may change them. Every hook is optional.
 type HostConfig struct {
 	// Project is the one active project and the server's default project.
 	Project string
@@ -82,6 +82,9 @@ type HostConfig struct {
 	// Ontology compiles the installed catalog from the pinned readback on
 	// every bind; nil is CompileOntology.
 	Ontology func(context.Context, OntologyInput) (*service.Ontology, error)
+	// MountViews binds view.run and view.explain on every bind: a fresh
+	// NewViewsExtension with the host cursor key, ahead of the Extensions.
+	MountViews bool
 	// Extensions returns fresh host extensions on every bind.
 	Extensions func(context.Context, BindContext) ([]authzrpc.HostExtension, error)
 	// Issuer creates the credential issuer at OpenHost and at every Reopen;
@@ -333,7 +336,7 @@ type configView struct {
 func (cfg HostConfig) hooks() []string {
 	var out []string
 	for name, set := range map[string]bool{
-		"facts": cfg.Facts != nil, "ontology": cfg.Ontology != nil, "extensions": cfg.Extensions != nil,
+		"facts": cfg.Facts != nil, "ontology": cfg.Ontology != nil, "extensions": cfg.Extensions != nil, "mount-views": cfg.MountViews,
 		"issuer": cfg.Issuer != nil, "wrap-provider": cfg.WrapProvider != nil, "configure": cfg.Configure != nil,
 		"compose": cfg.Compose != nil, "watch": cfg.Watch != nil, "wrap-handler": cfg.WrapHandler != nil,
 	} {
@@ -446,10 +449,15 @@ func (h *Host) bind(ctx context.Context, event string, issue bool) (err error) {
 		return fmt.Errorf("v1host: host facts: %w", err)
 	}
 	var extensions []authzrpc.HostExtension
+	if h.cfg.MountViews {
+		extensions = append(extensions, NewViewsExtension(bc.CursorKey))
+	}
 	if h.cfg.Extensions != nil {
-		if extensions, err = h.cfg.Extensions(lifetime, bc); err != nil {
+		more, err := h.cfg.Extensions(lifetime, bc)
+		if err != nil {
 			return fmt.Errorf("v1host: host extensions: %w", err)
 		}
+		extensions = append(extensions, more...)
 	}
 	provider := h.issuer.Provider()
 	if h.cfg.WrapProvider != nil {
@@ -593,6 +601,7 @@ type bindNote struct {
 	Stored          []seededRecord `json:"stored"`
 	LifecyclePolicy bool           `json:"lifecycle_policy"`
 	Extensions      int            `json:"extensions"`
+	ViewsMounted    bool           `json:"views_mounted"`
 	WatchMounted    bool           `json:"watch_mounted"`
 	FactsSHA256     string         `json:"facts_sha256"`
 	Issued          bool           `json:"credentials_issued"`
@@ -607,7 +616,8 @@ func (h *Host) recordBind(ctx context.Context, event, listen string, stored []se
 	note := bindNote{
 		Event: event, Generation: h.generation, Route: h.route, ListenAddress: listen, Head: head,
 		LeaseEpoch: h.lease.Epoch(), Stored: stored, LifecyclePolicy: h.cfg.InstallLifecycle,
-		Extensions: extensions, WatchMounted: h.bound.watch != nil, FactsSHA256: factsSHA256(h.facts), Issued: issued,
+		Extensions: extensions, ViewsMounted: h.cfg.MountViews, WatchMounted: h.bound.watch != nil,
+		FactsSHA256: factsSHA256(h.facts), Issued: issued,
 	}
 	for _, spec := range h.cfg.Principals {
 		note.Credentials = append(note.Credentials, h.credentials[spec.Role])

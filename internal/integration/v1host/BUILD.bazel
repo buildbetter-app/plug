@@ -17,11 +17,13 @@ go_library(
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/service",
+        "//internal/core/viewops",
         "//internal/plugins/authnapikey",
         "//internal/plugins/authzfixed",
         "//internal/server/authn",
         "//internal/server/authzrpc",
         "//internal/server/transport/httpjson",
+        "//internal/server/viewrpc",
         "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/postgres",
@@ -29,10 +31,10 @@ go_library(
     ],
 )
 
-# Unit tests: SQLite, pure logic, an httptest JSON-RPC stub and SQLite
-# hosts on loopback only. They start no container and are not acceptance
-# cells. The recorder lifecycle test re-runs this test binary as a child
-# process.
+# Unit tests: SQLite, pure logic, observed wire samples, httptest JSON-RPC
+# stubs and SQLite hosts on loopback only. They start no container and are
+# not acceptance cells. The recorder lifecycle test re-runs this test binary
+# as a child process.
 go_test(
     name = "v1host_test",
     srcs = glob(["*_test.go"]),
@@ -42,6 +44,7 @@ go_test(
         "//internal/api/wire",
         "//internal/core/authz",
         "//internal/core/model",
+        "//internal/core/ontology",
         "//internal/core/service",
         "//internal/server/authn",
         "//internal/server/authzrpc",

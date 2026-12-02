@@ -10,12 +10,12 @@ The package is `testonly` and may import `testing`. It keeps no mutable
 package state except the write-once process PostgreSQL fixture that
 `RunWithPostgres` installs for `Engines`.
 
-Implemented so far (steps S1 to S4): engines, the PostgreSQL fixture, the
+Implemented so far (steps S1 to S5): engines, the PostgreSQL fixture, the
 store digest, redaction, the evidence recorder, the wire client, the host
-with its seeding, facts and credentials, and the watch placeholder types.
+with its seeding, facts and credentials, the Q4, Q5 and Q6 query helpers,
+the views extension (`view.run`, `view.explain`) and the watch placeholder.
 The harness cells H1, H3 and H4 in `internal/integration/v1vertical` use
-them on both engines. The query helpers and the views extension follow in a
-later step.
+them on both engines; cell H2 (the fixed reads) lands in step S6.
 
 ## Engines and the PostgreSQL fixture
 
@@ -151,6 +151,7 @@ the process environment and registers the engine's DSNs as literal secrets.
 | `redactions.jsonl` | every redaction: cell, step, field, sequence, rules, matches and both SHA-256 values |
 | `engines.jsonl`, `hosts.jsonl` | engine identities and host lifecycle events of cells |
 | `notes.jsonl` | free-form cell notes |
+| `watch.jsonl` | frames of watch streams opened with `Host.OpenWatch` (only when a watch transport is mounted) |
 
 - **Statuses.** `cells.json` is written atomically (temporary file, then
   rename) at creation with every cell `NOT_RUN`, and again after every
@@ -259,8 +260,9 @@ cell's test, so one host spans the cell's steps.
   `Host.Credential(role)` panics for an unknown role, so a typo never sends
   an unauthenticated request silently.
 - **Composition.** On every bind: a loopback listener (its URL is known
-  before any hook runs), the installed catalog, fresh `MutableFacts`, fresh
-  extensions from the `Extensions` factory, the issuer's provider wrapped by
+  before any hook runs), the installed catalog, fresh `MutableFacts`, a
+  fresh views extension when `MountViews` is set, fresh extensions from the
+  `Extensions` factory, the issuer's provider wrapped by
   `WrapProvider`, then `authzrpc.Config` with `Hierarchy`, the
   `DefaultProject`, the tracked ontology audit, the installed catalog and a
   stable 64-byte `CursorKey`. The lifecycle policy is added when installed.
@@ -291,7 +293,90 @@ cell's test, so one host spans the cell's steps.
     listen address, store identity and `config_sha256`.
   - `Host.Digest` records labelled readback digests.
 - **Watch.** `Host.Watch` returns the mounted `WatchTransport`, or
-  `ErrWatchNotMounted` until the fence leaf's transport is composed.
+  `ErrWatchNotMounted` until the fence leaf's transport is composed. See
+  "Watch placeholder" below.
+
+## Query helpers
+
+The V0 fixed-policy reads every V1 host repeats. Each helper sends one call
+through the host's public route with the `Client`, so the exchange is
+evidence of the cell, and returns the parsed value, the `Exchange` (for
+digest and replay assertions) and an error.
+
+| Helper | Call | Result |
+|---|---|---|
+| `Q4Page(..., limit, cursor)` | `bead.ready {limit, cursor}` | `ReadyPage`: items, `nextCursor`, `asOf` |
+| `Q4Pages(..., limit, maxPages)` | `bead.ready` pages labelled `<step>.page<n>`, following `nextCursor` | every page; refuses a bead repeated across pages, a repeated cursor, and a walk longer than `maxPages` |
+| `Q6Count` | `bead.ready {countOnly:true}` | `ReadyCount` without groups |
+| `Q6Grouped` | `bead.ready {countOnly:true, groupByType:true}` | `ReadyCount` with object-form groups that add up to the count; only a typed-scope host serves it (pass `meta.Scope`), and the unmarked fixed host refuses it as `invalid_params` (`unknown parameter "groupByType"`) |
+| `Q6ViewSummary(..., filter)` | `view.run {definition:{filter, fields:[], groupBy:["type"]}}` | `ViewSummary`: array-form groups, the CP7 Q6 grouped count (decision #20's type summary); needs `MountViews` |
+| `Q5ClaimNext(..., resources)` | `bead.claimNext {filter:{resources}}` | `Claim`: the ClaimResult (results, lease, the claimed record's lease principal) or the cataloged JSON `null`; fills an empty idempotency key with `Key("<cell>/<step>")` and an empty return shape with `full` |
+
+- **Errors.** Anything but HTTP 200 with a well-formed result is a
+  `*QueryError` with the method, step, sequence, HTTP status, the typed
+  `error.data.code` of a refusal (`RefusalCode(err)`) and the problems.
+- **Strict parsing.** `ParseReadyPage`, `ParseReadyCount`,
+  `ParseViewSummary`, `ParseGroups` and `ParseClaim` check the catalog
+  shapes: required members, no unexpected member, no repeated member,
+  nonnegative integers, unique bead IDs and group keys, empty `items` on
+  counts, no elided (incomplete) group, and a claim record with the result's
+  ID. A page parser refuses a count result and the reverse, and each count
+  parser accepts only its own groups form (object for `bead.ready`, array
+  for `view.run`).
+- **No expectations.** A helper never asserts which beads or counts come
+  back; the cell does.
+- **View query grammar.** `view.run` queries are equality clauses joined by
+  `AND`; select several types with `ViewFilter.Types`.
+- **Discovery.** `rpc.methods` is filtered per principal: the User owner
+  sees the read methods (the views included) but not `bead.claimNext`.
+
+The unit tests parse observed wire samples copied verbatim from this
+leaf's go-test evidence (attempts 3, 57 and 63; see `query_test.go`).
+
+## Views extension
+
+`NewViewsExtension(cursorKey)` (or `NewViewsExtensionWith(ViewsConfig)`) is
+an `authzrpc.HostExtension` that binds `view.run` and `view.explain` on the
+fixed composition, the V0 CP7 Q6 composition:
+
+- `viewops` over the composition's store and lease;
+- `AuthorizeRead` is the guarded service's `bead.get` (`GuardedService.Get`),
+  so a view row is visible exactly when `bead.get` would return it;
+- `AuthorizeReadBatch` is `GuardedService.AuthorizeReadBatch`, the count
+  and type-summary path;
+- parent references go through the fixed checker
+  (`viewrpc.NewParentProjectionConfig`);
+- `viewrpc.BindWithConfig` signs view cursors with the host cursor key
+  (at least 32 bytes), so they survive a `Reopen`.
+
+An instance binds once; a second `BindHost` on it is refused, because its
+view service belongs to one composition. A registry that already binds a
+view method refuses both (`duplicate handler`) without registering either.
+`HostConfig.MountViews` creates a fresh instance on every bind, ahead of
+the `Extensions`. Without `ViewsConfig.Views` saved views are
+unconfigured: `view.explain` and a `view.run` by `viewId` are refused
+`not_found`. On the stock host without `MountViews`, `view.run` is
+`method_not_found`.
+
+## Watch placeholder
+
+The stock fixed composition serves HTTP JSON only; the fence leaf mounts
+the watch transport through `HostConfig.Watch`.
+
+- `WatchMount(ctx, BindContext, composition, handler)` returns a
+  `WatchTransport` and the handler to serve.
+- `WatchTransport.Open(ctx, WatchRequest)` receives the cell, step,
+  credential and parameters. A transport that subscribes over JSON-RPC
+  sends that call through `NewClient(BindContext.Recorder,
+  BindContext.URL, nil)` under the request's cell and step.
+- `Host.OpenWatch(ctx, step, cred, params)` opens a stream on the current
+  bind and records every frame in `watch.jsonl`: frame sequence, redacted
+  frame bytes (base64) and the SHA-256 of the original bytes. A redacted
+  frame is logged in `redactions.jsonl`; the open and the close are notes
+  (`watch-open`, `watch-close`). Frames are not JSON-RPC exchanges and
+  never count as a cell's public exchange.
+- Without a mounted transport, `Host.Watch` and `Host.OpenWatch` return
+  `ErrWatchNotMounted` and record nothing.
 
 ## Running
 
