@@ -281,7 +281,7 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 		binding := &HostBinding{
 			Store: config.Store, Lease: config.Lease, Writer: writer, Domain: domain,
 			Service: guarded, Checker: checker, Chain: chain, Namespace: ns,
-			Ontology: ontology, Registry: registry, Now: now,
+			Ontology: ontology, Registry: registry, Now: now, Fence: config.Fence,
 		}
 		for i, extension := range config.Extensions {
 			if nilValue(extension) {
