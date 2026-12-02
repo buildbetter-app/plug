@@ -40,6 +40,7 @@ F2R = "V0-F2R-MARKED-VIA-R"
 F3 = "V0-F3-R"
 F4 = "V0-F4-FRESH-PREG"
 FULL_DUMP = "V0-X.F1.full-dump-after-restore"
+C4_WIRE = "V0-X.C4.wire-shapes"
 PRESENCE = {"mode": "presence_check", "challenge": "v0-fixture-presence", "proof": "disposable archive fixture"}
 
 
@@ -794,6 +795,73 @@ def f4(cwd):
            methodsHash=discovery["methodsHash"], mounted=len(names), catalog=len(expected_names))
 
 
+def member_shape(obj, key):
+    if not isinstance(obj, dict) or key not in obj:
+        return "omitted"
+    value = obj[key]
+    if value is None:
+        return "null"
+    if value == []:
+        return "[]"
+    return "present:" + canonical(value).decode()
+
+
+def c4_wire(cwd, source):
+    """Read-only C4 observation on a pinned copy of the retained F1 fixture.
+
+    It records two public wire shapes that the logical exports leave open:
+    the version Ref.branch shape returned by history.get, and the r1 restore
+    changeset as returned by ontology.history, the public route that returns
+    changesets for the protected source. It writes nothing; the head is checked
+    from two independent process bindings.
+    """
+    require(source is not None, "F1 prerequisite was not established")
+    f1 = json.loads((RUN / F1 / "cell.json").read_bytes())
+    db = cwd / "fixture.sqlite"
+    pin = copy_pinned(source, db, f1["afterCold"]["dbSha256"])
+    meta = {"project": PROJECT}
+    with host(cwd, "observe", db, "stored") as peer:
+        before = json.loads((cwd / "observe.binding.json").read_bytes())["head"]
+        ready = peer.call("bead.ready", {"limit": 50, "_meta": meta}, step="locate-record")
+        items = {item_name(item): item for item in ready["items"]}
+        require("Recent P4" in items, "Recent P4 is not visible on the public ready page")
+        ref = {"id": items["Recent P4"]["id"]}
+        versions = peer.call("history.versions", {"ref": ref, "_meta": meta}, step="history-versions")
+        revisions = sorted(int(v["revision"]) for v in versions["versions"])
+        require(revisions, "history.versions returned no version")
+        version = peer.call("history.get", {"ref": ref, "asOf": {"revision": revisions[0]}, "_meta": meta}, step="history-get")
+        version_exchange = peer.last_exchange
+        source_history = peer.call("ontology.history", {"after": 0, "_meta": meta}, step="ontology-history")
+        history_exchange = peer.last_exchange
+    with host(cwd, "verify", db, "stored") as peer:
+        after = json.loads((cwd / "verify.binding.json").read_bytes())["head"]
+    require(str(before) == str(after), {"headBefore": before, "headAfter": after})
+    r1 = [row for row in source_history["revisions"] if str(row.get("revision")) == "1"]
+    if r1:
+        entry = r1[0]
+        restore = {
+            "returned": True,
+            "kind": entry.get("kind"),
+            "chainShape": member_shape(entry, "chain"),
+            "eventsShape": member_shape(entry, "events"),
+            "changeRefs": [change.get("ref") for change in entry.get("changes") or []],
+            "projection": "ontology.history keeps only changes to the protected source ref and drops events "
+                          "(internal/core/ontologyops/reads.go:319-345); a nil chain is rewritten to [] "
+                          "(reads.go:352-354). This is a projected changeset, not the raw history row.",
+        }
+    else:
+        restore = {"returned": False, "revisionsReturned": [row.get("revision") for row in source_history["revisions"]],
+                   "note": "r1 not returned by ontology.history on this fixture; no inference about other routes"}
+    status(C4_WIRE, "PASS", "public-wire", fixtureCopyOf=F1, pinnedDbSha256=pin,
+           headBefore=before, headAfter=after,
+           historyGet={"route": "history.get", "ref": "Recent P4", "asOfRevision": revisions[0],
+                       "refShape": member_shape(version.get("ref"), "branch"),
+                       "ref": version.get("ref"), "responseSha256": sha(version_exchange["response"].encode())},
+           ontologyHistory={"route": "ontology.history", "params": {"after": 0, "_meta": meta},
+                            "responseSha256": sha(history_exchange["response"].encode()), "r1": restore},
+           statusMeaning="PASS means the read-only observation executed with an unchanged head; the recorded shapes are facts, not a parity verdict")
+
+
 def run(cell, action, *args):
     cwd = RUN / cell
     cwd.mkdir()
@@ -818,9 +886,10 @@ if __name__ == "__main__":
     run(F2, f2, initial)
     run(F2R, f2r, initial, marked)
     run(F4, f4)
+    run(C4_WIRE, c4_wire, initial)
     if not (RUN / FULL_DUMP / "cell.json").exists():
         status(FULL_DUMP, "NOT_RUN", "public-wire", reason="F1 did not reach the full dump probe")
-    results = [json.loads((RUN / cell / "cell.json").read_bytes()) for cell in (F1, F2, F2R, F3, F4, FULL_DUMP)]
+    results = [json.loads((RUN / cell / "cell.json").read_bytes()) for cell in (F1, F2, F2R, F3, F4, C4_WIRE, FULL_DUMP)]
     save(RUN / "results.json", results)
     if os.environ.get("V0_FIXTURE_BUNDLE") == "1":
         with zipfile.ZipFile(ROOT / "outputs.zip", "x", compression=zipfile.ZIP_DEFLATED) as bundle:
