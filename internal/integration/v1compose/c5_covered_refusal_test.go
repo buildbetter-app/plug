@@ -68,7 +68,17 @@ type c5EpochRead struct {
 func TestC5CoveredRefusal(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		h := newBareHost(t, e, c5Cell, hostOptions{})
+		// Control (labelled readback on the raw store): the seeded stock
+		// ontology alone is not covered, so the refusal below is caused by
+		// the covered ontology publication, not by the fixture seed.
+		if err := stepup.RefuseCoveredStore(h.ctx, h.raw); err != nil {
+			t.Fatalf("control: the uncovered seeded store was classified as covered: %v", err)
+		}
+		h.ev.readback("control-uncovered", "stepup.RefuseCoveredStore on the seeded store before coverage", map[string]any{"refused": false})
 		cov := h.c5InstallCoverage("install-coverage")
+		if err := stepup.RefuseCoveredStore(h.ctx, h.raw); !errors.Is(err, stepup.ErrCoveredStore) {
+			t.Fatalf("control: the covered store is not classified as covered: %v", err)
+		}
 
 		// The epoch is installed and readable before the refusal.
 		pre := h.c5ReadEpoch(cov.OntologyDigest)
@@ -407,6 +417,12 @@ func c5Diagnostic(t *testing.T, main engine) {
 		t.Logf("DIAGNOSTIC GAP %s: the fence owner started on a covered store (ownership trace %v, journal key published %v); epoch definitions error %q, coverage error %q",
 			e.name, ownership, journalPublished, post.DefErr, post.CovErr)
 		result["verdict"] = "guard-gap-started"
+		// The installed epoch's definitions certificate, read before Start,
+		// shows whether the guard's own ownership branch would have refused
+		// had it been reached (the trace records which branch it took).
+		if owns, ok := pre.Definitions["metadataOwnsJournalKey"].(bool); ok {
+			result["epochMetadataOwnsJournalKeyBeforeStart"] = owns
+		}
 		if _, err := o.Close(d.ctx); err != nil {
 			t.Logf("DIAGNOSTIC %s: owner close after the gap start: %v", e.name, err)
 			result["closeError"] = err.Error()
