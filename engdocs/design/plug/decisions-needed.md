@@ -16,6 +16,8 @@ through Bazel with no hosted CI (2026-11-12), so no CI admin actions remain.
 
 ## Answered
 
+- **Generalized ontology and principals (2026-12-02, initiative brief).** Nikhil requested configurable Beads priors, arbitrary principal node types with bounded membership and sponsorship, explicit authentication binding, unified attributed gates and protected administration. The [edition-specific decision record](spec/generalized-ontology-decisions.md) scopes this directive against D17–D19, D25, AZ7–AZ9 and #18, preserves #20's query limits and records implementation defaults for review. The Go decision requires seven-model design clearance. Operator activation on a live ledger is a separate decision.
+
 - **Compaction head-of-line block (2026-11-24, Nikhil chose (a)):** raised
   2026-11-23 by B12. `admin.compact` works on one record per call, oldest
   eligible first, so a record whose summary is never smaller blocked every

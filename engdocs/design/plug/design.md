@@ -654,6 +654,8 @@ Every request carries one server-stamped principal from an authentication plugin
 
 The failed measured gate activated #15’s AZ1/AZ2 revisit. #17 answered the fixed project/team vocabulary; #18 now adopts the reviewed bounded candidate semantics below. This closes the concrete design choice for that slice; the failed historical latency result and contract/runtime acceptance obligations remain. Controller v2 separately authorizes scoped implementation, with PR admission under #19. Historical Cedar-specific material and old proposal statuses remain historical; they are not part of #18’s chosen finite component.
 
+**December 2 generalized-ontology initiative.** For the proposed edition 2 and its separate identity activation, Nikhil requested configurable workflow/edge/queue semantics, principal-node bindings and attributed gates. The [decision and installation record](spec/generalized-ontology-decisions.md) identifies the affected parts of A3, D17–D19, D25, AZ7–AZ9 and X1–X9, with explicit rules for existing installations. The implementation gate is tracked in the [review log](generalized-ontology-and-principals-review-log.md).
+
 ### Bounded fixed-permission candidate 18
 
 **#18 — DECIDED (2026-10-29, Paseo): Adopt reviewed bounded candidate

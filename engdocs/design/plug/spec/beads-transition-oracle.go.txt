@@ -1,0 +1,731 @@
+// Phase 1 design witness, loaded by a Go overlay into the service package.
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/memory"
+)
+
+type parityRule struct {
+	From   []string `json:"from"`
+	To     string   `json:"to"`
+	Guards []string `json:"guards"`
+}
+
+type parityTable struct {
+	Statuses []string                `json:"statuses"`
+	Initial  string                  `json:"initial"`
+	Actions  map[string][]parityRule `json:"actions"`
+	Create   map[string][]string     `json:"create"`
+}
+
+// The document is the candidate input. The source oracle independently
+// computes guard facts from graph images and request metadata.
+func readParityTable(t *testing.T) parityTable {
+	t.Helper()
+	data, err := os.ReadFile(os.Getenv("PLUG_DESIGN_SPEC"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin := "<!-- stock-transition-oracle -->\n" + strings.Repeat(string(rune(96)), 3) + "json\n"
+	if bytes.Count(data, []byte(begin)) != 1 {
+		t.Fatal("expected one marked stock transition table")
+	}
+	_, after, _ := strings.Cut(string(data), begin)
+	body, _, ok := strings.Cut(after, "\n"+strings.Repeat(string(rune(96)), 3))
+	if !ok {
+		t.Fatal("unterminated stock transition table")
+	}
+	if err := parityJSONKeys(json.NewDecoder(strings.NewReader(body))); err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(strings.NewReader(body))
+	decoder.DisallowUnknownFields()
+	var table parityTable
+	if err := decoder.Decode(&table); err != nil {
+		t.Fatal(err)
+	}
+	return table
+}
+
+func parityJSONKeys(d *json.Decoder) error {
+	var value func() error
+	value = func() error {
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'):
+			seen := map[string]bool{}
+			for d.More() {
+				key, err := d.Token()
+				if err != nil {
+					return err
+				}
+				name, ok := key.(string)
+				if !ok || seen[name] {
+					return fmt.Errorf("duplicate or invalid key %q", key)
+				}
+				seen[name] = true
+				if err := value(); err != nil {
+					return err
+				}
+			}
+		case json.Delim('['):
+			for d.More() {
+				if err := value(); err != nil {
+					return err
+				}
+			}
+		default:
+			return nil
+		}
+		_, err = d.Token()
+		return err
+	}
+	if err := value(); err != nil {
+		return err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return fmt.Errorf("trailing JSON after stock table")
+	}
+	return nil
+}
+
+type parityFacts struct {
+	template, directBlocked, ancestorBlocked, coreChild, providerChild bool
+	permission                                                         string
+	closedAncestor, importedDeferred, futureDefer, gateResolved        bool
+}
+
+func (f parityFacts) permits(t *testing.T, guards []string) bool {
+	t.Helper()
+	for _, guard := range guards {
+		pass := false
+		switch guard {
+		case "work_item":
+			pass = !f.template
+		case "clear_direct":
+			pass = !f.directBlocked
+		case "clear_claim":
+			pass = !f.directBlocked && !f.ancestorBlocked && !f.futureDefer
+		case "children_done":
+			pass = !f.coreChild
+		case "children_done_close":
+			pass = !f.coreChild && !f.providerChild
+		case "allowed":
+			pass = f.permission == "allow" || f.permission == ""
+		case "gate_observed":
+			pass = false // This live Writer never supplies Gates observations.
+		default:
+			t.Fatalf("unknown guard %q", guard)
+		}
+		if !pass {
+			return false
+		}
+	}
+	return true
+}
+
+func (table parityTable) permits(t *testing.T, action, from, to string, f parityFacts, settlement bool) bool {
+	t.Helper()
+	if !slices.Contains(table.Statuses, to) {
+		return false
+	}
+	if action == "create" {
+		guards, ok := table.Create[to]
+		return ok && f.permits(t, guards)
+	}
+	if from == to && !settlement {
+		return false
+	}
+	matches := false
+	for _, rule := range table.Actions[action] {
+		if rule.To != to || len(rule.From) != 0 && !slices.Contains(rule.From, from) {
+			continue
+		}
+		matches = true
+		if !f.permits(t, rule.Guards) {
+			return false
+		}
+	}
+	return matches || settlement
+}
+
+func parityRef(id string) model.Ref {
+	return model.RefByID(id, model.Natural64(0))
+}
+
+func parityDoc(id, status string) pipeline.Document {
+	return pipeline.Document{ID: id, Project: "parity", Type: "issue", Fields: map[string]any{"status": status}}
+}
+
+func parityBody(t *testing.T, doc pipeline.Document) json.RawMessage {
+	t.Helper()
+	data, err := doc.Body()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+type parityReader struct{ port.SnapshotReader }
+
+type parityCheck struct {
+	action, method, from, to string
+	explicit, settlement     bool
+	facts                    parityFacts
+}
+
+func checkParity(t *testing.T, snapshot ontology.Snapshot, table parityTable, check parityCheck) {
+	t.Helper()
+	f := check.facts
+	ctx := withWorkflowCloseFacts(context.Background())
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	options := []OntologyOption{WithOntologyClock(func() time.Time { return now })}
+	var observed []TransitionPermissionRequest
+	if f.permission != "" {
+		options = append(options, WithTransitionPermissionObserver(func(_ context.Context, req TransitionPermissionRequest, _ port.SnapshotReader) (TransitionPermissionObservation, error) {
+			observed = append(observed, req)
+			permission := f.permission == "allow"
+			result := TransitionPermissionObservation{AuthzInstalled: true}
+			if f.permission != "missing" {
+				result.Permission = &permission
+			}
+			return result, nil
+		}))
+	}
+	o := NewOntology(snapshot.Effective, options...)
+	o.Refresh(snapshot)
+	idx := table.Initial
+	old, next := parityDoc("subject", check.from), parityDoc("subject", check.to)
+	if f.template {
+		old.Fields["template"], next.Fields["template"] = true, true
+	}
+	if f.directBlocked {
+		old.Fields["blocked"], next.Fields["blocked"] = true, true
+	}
+	graph := map[string]storedBead{}
+	if f.ancestorBlocked || f.closedAncestor || f.importedDeferred {
+		parent := parityDoc("parent", idx)
+		switch {
+		case f.importedDeferred:
+			parent.Fields["status"] = "deferred"
+			at := now
+			if f.futureDefer {
+				at = now.Add(time.Nanosecond)
+			}
+			parent.Metadata = map[string]json.RawMessage{
+				"beads.source.status":      json.RawMessage("\"deferred\""),
+				"beads.source.defer_until": json.RawMessage(fmt.Sprintf("%q", at.Format(time.RFC3339Nano))),
+			}
+		case f.closedAncestor:
+			closed, ok := snapshot.Effective("parity").SlotStatus("issue", ontology.Close)
+			if !ok {
+				t.Fatal("missing close slot for terminal ancestor")
+			}
+			parent.Fields["status"] = closed
+			parent.Links = []pipeline.Link{{Kind: "blocks", To: parityRef("blocked-by")}}
+			graph["blocked-by"] = storedBead{doc: parityDoc("blocked-by", idx)}
+		default:
+			parent.Fields["blocked"] = true
+		}
+		graph[parent.ID] = storedBead{doc: parent}
+		ref := parityRef(parent.ID)
+		if f.closedAncestor {
+			immediate := parityDoc("immediate-parent", idx)
+			terminalRef := ref
+			immediate.Parent = &terminalRef
+			graph[immediate.ID] = storedBead{doc: immediate}
+			ref = parityRef(immediate.ID)
+		}
+		old.Parent, next.Parent = &ref, &ref
+	}
+	if f.gateResolved {
+		gate := parityDoc("resolved-gate", "done")
+		gate.Type = "gate"
+		gate.Fields["gate_kind"] = "deploy"
+		gate.Fields["gate_state"] = "resolved"
+		graph[gate.ID] = storedBead{doc: gate}
+	}
+	if f.coreChild {
+		child := parityDoc("child", idx)
+		ref := parityRef(next.ID)
+		child.Parent = &ref
+		graph[child.ID] = storedBead{doc: child}
+	}
+	if f.providerChild {
+		setWorkflowCloseFacts(ctx, map[string]bool{next.ID: true})
+	}
+	target := &check.to
+	if !check.explicit {
+		target = nil
+	}
+	ref := parityRef(next.ID)
+	change := port.Change{
+		Resource: model.ResourceRef{Kind: "bead", Ref: ref},
+		Op:       model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref}},
+		After:    parityBody(t, next),
+	}
+	meta := model.WriteMeta{Method: check.method, TargetStatus: target}
+	if check.action == "create" {
+		change.Op = model.Op{Kind: model.OpCreate, Create: &model.CreateOp{TargetStatus: target}}
+	} else {
+		change.Before = parityBody(t, old)
+	}
+	if check.method == "tx.apply" && check.action == "close" {
+		change.Op = model.Op{Kind: model.OpClose, Close: &model.CloseOp{Target: ref, TargetStatus: target}}
+	}
+	proposal := port.ProposedChange{Meta: meta, Changes: []port.Change{change}}
+	err := o.validate(ctx, proposal, parityReader{}, graph)
+	want := table.permits(t, check.action, check.from, check.to, f, check.settlement)
+	if want != (err == nil) {
+		t.Fatalf("parity mismatch %s %s -> %s facts=%+v: mapping allows=%t, source error=%#v", check.method, check.from, check.to, f, want, err)
+	}
+	if err != nil {
+		var refusal *model.Error
+		if !errors.As(err, &refusal) || refusal.Data.Code != "ontology_guard_failed" && refusal.Data.Code != "invalid_params" {
+			t.Fatalf("unexpected source error: %v", err)
+		}
+	}
+	for _, req := range observed {
+		method := check.method
+		if check.action == "close" {
+			method = "bead.close"
+		}
+		from := check.from
+		if from == "" {
+			from = table.Initial
+		}
+		if req.FromStatus != from || req.ToStatus != check.to || req.Method != method || req.Action != "transition" || req.Type != "issue" || req.Project != "parity" || req.Resource != change.Resource {
+			t.Fatalf("unexpected permission request: %+v", req)
+		}
+	}
+}
+
+func paritySource(t *testing.T, source ontology.Source) ontology.Snapshot {
+	t.Helper()
+	snapshot, problems := source.Compile(model.Natural64(7))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	return snapshot
+}
+
+func TestStockTransitionParity(t *testing.T) {
+	table := readParityTable(t)
+	revision := model.Natural64(7)
+	for _, tc := range []struct {
+		label  string
+		source ontology.Source
+		digest string
+	}{
+		{"legacy", ontology.Source{Base: ontology.LegacyDefaultDocument()}, "fa73e2abc7099ecd81b7132791b3e67222ff10adc2666618666abba3a45266e1"},
+		{"default", ontology.Source{Base: ontology.DefaultDocument()}, "b80838cbc7d5beaabfba4ecdd9fd8faab0c09acece15629c508d5798e0b60fab"},
+		{"marked", ontology.Source{Base: ontology.DeclaredDefaultDocument(), MigrationRevision: &revision}, "4bc9bbcdc9fd0e287e79349f25b3f607cac27c957ed8dc74bfe010871dd57f30"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			snapshot := paritySource(t, tc.source)
+			if snapshot.Digest() != tc.digest {
+				t.Fatal("source digest drift", snapshot.Digest())
+			}
+			workflow := tc.source.Base.Workflows["issue"]
+			if !slices.Equal(table.Statuses, workflow.Statuses) || table.Initial != workflow.Initial || len(table.Actions) != len(workflow.Slots) || len(table.Create) != 3 {
+				t.Fatal("stock status, initial, slot or creation census differs")
+			}
+			samples := 0
+			for _, action := range []string{"claim", "close", "reopen", "fail", "cancel", "defer"} {
+				destination := workflow.Slots[ontology.Slot(action)]
+				if len(table.Actions[action]) != 1 || table.Actions[action][0].To != destination {
+					t.Fatalf("missing or wrong slot %s", action)
+				}
+				for _, from := range table.Statuses {
+					for bits := 0; bits < 16; bits++ {
+						permission := "allow"
+						if bits&8 != 0 {
+							permission = "deny"
+						}
+						f := parityFacts{template: bits&1 != 0, directBlocked: bits&2 != 0, coreChild: bits&4 != 0, permission: permission}
+						checkParity(t, snapshot, table, parityCheck{action: action, method: "bead." + action, from: from, to: destination, settlement: action == "close" && from == destination, facts: f})
+						samples++
+					}
+				}
+			}
+			for _, check := range []parityCheck{
+				{action: "claim", method: "bead.claim", from: "todo", to: "in_progress", facts: parityFacts{ancestorBlocked: true}},
+				{action: "claim", method: "bead.claimNext", from: "todo", to: "in_progress", facts: parityFacts{ancestorBlocked: true}},
+				{action: "claim", method: "bead.claim", from: "todo", to: "in_progress", facts: parityFacts{closedAncestor: true}},
+				{action: "claim", method: "bead.claim", from: "todo", to: "in_progress", facts: parityFacts{permission: "missing"}},
+				{action: "close", method: "bead.close", from: "todo", to: "done", facts: parityFacts{ancestorBlocked: true}},
+				{action: "close", method: "bead.close", from: "todo", to: "done", facts: parityFacts{providerChild: true}},
+				{action: "close", method: "tx.apply", from: "todo", to: "done", facts: parityFacts{providerChild: true}},
+				{action: "fail", method: "bead.fail", from: "todo", to: "failed", facts: parityFacts{providerChild: true}},
+				{action: "close", method: "bead.close", from: "done", to: "done", explicit: true, settlement: true},
+				{action: "close", method: "tx.apply", from: "done", to: "done", settlement: true, facts: parityFacts{providerChild: true}},
+				{action: "create", method: "bead.create", to: "todo"},
+				{action: "create", method: "bead.create", to: "todo", explicit: true, facts: parityFacts{permission: "deny"}},
+				{action: "create", method: "bead.create", to: "in_progress", explicit: true, facts: parityFacts{ancestorBlocked: true}},
+				{action: "create", method: "bead.create", to: "in_progress", explicit: true, facts: parityFacts{directBlocked: true}},
+				{action: "create", method: "bead.create", to: "in_progress", explicit: true, facts: parityFacts{permission: "missing"}},
+				{action: "create", method: "bead.create", to: "in_progress", explicit: true, facts: parityFacts{permission: "allow"}},
+				{action: "create", method: "tx.apply", to: "backlog", explicit: true},
+				{action: "create", method: "tx.apply", to: "backlog", explicit: true, facts: parityFacts{permission: "deny"}},
+				{action: "create", method: "bead.create", to: "done", explicit: true},
+			} {
+				checkParity(t, snapshot, table, check)
+				samples++
+			}
+			if samples != 595 {
+				t.Fatal("stock denominator changed", samples)
+			}
+			t.Logf("%d service decisions compared, source digest %s", samples, snapshot.Digest())
+		})
+	}
+}
+
+func TestParityNativeAndOverlayRules(t *testing.T) {
+	archive, err := dumpformat.ReadFile("../../core/dumpformat/testdata/producer-0f44-reprocody.tar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeSource, ok := archive.NativeStatusOntology()
+	if !ok {
+		t.Fatal("missing native category contract")
+	}
+	native := nativeSource.Overlays["reprocody"]
+	table := parityTable{
+		Statuses: []string{"blocked", "closed", "deferred", "done", "hooked", "in_progress", "open", "parked", "pinned", "todo"},
+		Initial:  "open",
+		Actions: map[string][]parityRule{
+			"claim":  {{From: []string{"open", "todo"}, To: "in_progress", Guards: []string{"work_item", "clear_claim", "allowed"}}},
+			"close":  {{To: "closed", Guards: []string{"work_item", "children_done_close", "clear_direct", "allowed"}}, {To: "done", Guards: []string{"work_item", "children_done_close", "clear_direct", "allowed"}}},
+			"reopen": {{To: "open", Guards: []string{"allowed"}}, {To: "todo", Guards: []string{"allowed"}}},
+		},
+		Create: map[string][]string{"open": {}, "hooked": {"work_item", "clear_direct", "allowed"}},
+	}
+	snapshot := paritySource(t, ontology.Source{Base: nativeSource.Base, Overlays: map[string]ontology.Document{"parity": native}})
+	e := snapshot.Effective("parity")
+	if !slices.Equal(native.Workflows["issue"].Statuses, table.Statuses) ||
+		!e.SatisfiesBlocks("done") || e.SatisfiesConditionalBlocks("done") {
+		t.Fatal("native catalog keys or done success drift")
+	}
+	for _, slot := range []ontology.Slot{ontology.Fail, ontology.Cancel} {
+		if _, ok := e.SlotStatus("issue", slot); ok {
+			t.Fatal("native slot should be unavailable", slot)
+		}
+	}
+	for _, check := range []parityCheck{
+		{action: "close", method: "bead.close", from: "todo", to: "done", explicit: true},
+		{action: "close", method: "tx.apply", from: "todo", to: "done", explicit: true, facts: parityFacts{providerChild: true}},
+		{action: "close", method: "bead.close", from: "done", to: "done", explicit: true, settlement: true},
+		{action: "reopen", method: "bead.reopen", from: "done", to: "todo", explicit: true},
+		{action: "create", method: "bead.create", to: "hooked", explicit: true},
+		{action: "create", method: "bead.create", to: "hooked", explicit: true, facts: parityFacts{directBlocked: true}},
+		{action: "create", method: "bead.create", to: "hooked", explicit: true, facts: parityFacts{ancestorBlocked: true}},
+		{action: "claim", method: "bead.claim", from: "open", to: "in_progress", facts: parityFacts{importedDeferred: true}},
+		{action: "claim", method: "bead.claim", from: "open", to: "in_progress", facts: parityFacts{importedDeferred: true, futureDefer: true}},
+		{action: "fail", method: "bead.fail", from: "open", to: "closed"},
+		{action: "cancel", method: "bead.cancel", from: "open", to: "closed"},
+	} {
+		checkParity(t, snapshot, table, check)
+	}
+	base := ontology.DefaultDocument()
+	base.Statuses["retired"] = ontology.Status{Name: "Retired", Category: ontology.Unstarted}
+	baseWorkflow := base.Workflows["issue"]
+	baseWorkflow.Statuses = append(baseWorkflow.Statuses, "retired")
+	base.Workflows["issue"] = baseWorkflow
+	doc := ontology.DefaultDocument()
+	doc.Statuses["retired"] = ontology.Status{Name: "Retired", Category: ontology.Unstarted, Archived: true}
+	doc.Statuses["settled"] = ontology.Status{Name: "Settled", Category: ontology.Completed, Outcome: ontology.Success}
+	w := doc.Workflows["issue"]
+	w.Statuses = append(w.Statuses, "retired", "settled")
+	w.Transitions[0].From = nil // Legacy claim still requires a ready category.
+	w.Transitions = append(w.Transitions,
+		ontology.Rule{To: "settled", Guards: []ontology.Guard{{Kind: ontology.NoOpenChildren}}},
+		ontology.Rule{From: []string{"todo"}, To: "settled", Guards: []ontology.Guard{{Kind: ontology.NoOpenBlockers}, {Kind: ontology.Permission}}},
+	)
+	doc.Workflows["issue"] = w
+	table = readParityTable(t)
+	table.Statuses = append(table.Statuses, "retired", "settled")
+	table.Actions["claim"][0].From = []string{"todo", "retired"}
+	table.Actions["close"] = append(table.Actions["close"],
+		parityRule{To: "settled", Guards: []string{"children_done_close"}},
+		parityRule{From: []string{"todo"}, To: "settled", Guards: []string{"clear_direct", "allowed"}},
+	)
+	snapshot = paritySource(t, ontology.Source{Base: base, Overlays: map[string]ontology.Document{"parity": doc}})
+	for _, check := range []parityCheck{
+		{action: "close", method: "bead.close", from: "todo", to: "settled", explicit: true, facts: parityFacts{permission: "allow"}},
+		{action: "close", method: "bead.close", from: "todo", to: "settled", explicit: true, facts: parityFacts{permission: "deny"}},
+		{action: "close", method: "tx.apply", from: "todo", to: "settled", explicit: true, facts: parityFacts{directBlocked: true}},
+		{action: "close", method: "tx.apply", from: "todo", to: "settled", explicit: true, facts: parityFacts{providerChild: true}},
+		{action: "close", method: "bead.close", from: "retired", to: "settled", explicit: true, facts: parityFacts{directBlocked: true}},
+		{action: "close", method: "bead.close", from: "retired", to: "done"},
+		{action: "reopen", method: "bead.reopen", from: "retired", to: "todo"},
+		{action: "defer", method: "bead.defer", from: "retired", to: "backlog"},
+		{action: "create", method: "bead.create", to: "retired", explicit: true},
+		{action: "claim", method: "bead.claim", from: "todo", to: "in_progress"},
+		{action: "claim", method: "bead.claim", from: "retired", to: "in_progress"},
+		{action: "claim", method: "bead.claim", from: "backlog", to: "in_progress"},
+		{action: "claim", method: "bead.claim", from: "done", to: "in_progress"},
+	} {
+		checkParity(t, snapshot, table, check)
+	}
+	t.Log("11 native and 13 overlay decisions compared")
+}
+
+func TestParityCreateAndRepeatWriterEffects(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	defer store.Close()
+	lease, err := store.Lease(ctx, "phase-one-parity", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release(ctx)
+	o := NewOntology(nil)
+	s := New(store, lease, pipeline.New(store, lease, pipeline.WithOntology(o)), WithOntology(o))
+	by := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+	meta := func(key string) model.WriteMeta {
+		return model.WriteMeta{Project: "parity", AgentLabel: "parity", Agent: "parity", IdempotencyKey: fmt.Sprintf("%x", sha256.Sum256([]byte(key)))}
+	}
+	target := "in_progress"
+	create := CreateRequest{Type: "issue", TargetStatus: &target, Fields: map[string]any{"title": "parity issue"}}
+	result, err := s.CreateWithOutcome(ctx, by, create, meta("create-exact"))
+	if err != nil || len(result.Commit.Results) != 1 {
+		t.Fatalf("exact create: %+v %v", result, err)
+	}
+	ref := result.Commit.Results[0].Ref
+	read := func() pipeline.Document {
+		t.Helper()
+		current, err := store.Meta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := store.Read(ctx, driver.View{Incarnation: current.Incarnation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		rows, err := reader.Get(ctx, []model.Ref{ref})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("read exact body %v rows: %v", len(rows), err)
+		}
+		doc, err := pipeline.DecodeDocument(rows[0].Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	doc := read()
+	if state(doc).Status != target || doc.StartedAt != nil || doc.ClosedAt != nil || doc.Lease != nil || doc.CreatedAt == nil {
+		t.Fatalf("exact create incorrectly performed lifecycle effects: %+v", doc)
+	}
+	close := CloseRequest{ID: ref, Reason: "first"}
+	first, err := s.CloseWithOutcome(ctx, by, close, meta("close-first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled := read()
+	if settled.ClosedAt == nil || settled.CloseReason == nil || *settled.CloseReason != "first" || len(settled.Comments) != 1 {
+		t.Fatalf("first settlement: %+v", settled)
+	}
+	close.Reason = "again"
+	if _, err := s.CloseWithOutcome(ctx, by, close, meta("close-repeat")); err != nil {
+		t.Fatal(err)
+	}
+	repeated := read()
+	if repeated.ClosedAt == nil || !repeated.ClosedAt.Equal(*settled.ClosedAt) || repeated.CloseReason == nil || *repeated.CloseReason != "first" || len(repeated.Comments) != 2 {
+		t.Fatalf("repeat replaced first settlement: %+v", repeated)
+	}
+	close.Reason = "first"
+	replay, err := s.CloseWithOutcome(ctx, by, close, meta("close-first"))
+	if err != nil || !replay.Replayed {
+		t.Fatalf("close key replay: %+v %v", replay, err)
+	}
+	a, _ := json.Marshal(first.Commit)
+	b, _ := json.Marshal(replay.Commit)
+	if !bytes.Equal(a, b) {
+		t.Fatal("close replay changed commit bytes")
+	}
+	if _, err := s.ReopenWithOutcome(ctx, by, ReopenRequest{ID: ref}, meta("reopen")); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"claim-first", "claim-repeat"} {
+		if _, err := s.ClaimWithOutcome(ctx, by, ClaimRequest{ID: ref}, meta(key)); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if key == "claim-first" {
+			doc = read()
+		}
+	}
+	reclaimed := read()
+	if doc.StartedAt == nil || doc.Lease == nil || reclaimed.StartedAt == nil || reclaimed.Lease == nil ||
+		!doc.StartedAt.Equal(*reclaimed.StartedAt) || !doc.Lease.ExpiresAt.Equal(reclaimed.Lease.ExpiresAt) {
+		t.Fatalf("same holder claim replaced start or renewed lease: before=%+v after=%+v", doc, reclaimed)
+	}
+	if _, err := s.ReleaseWithOutcome(ctx, by, ReleaseRequest{ID: ref, Reason: "release"}, meta("release")); err != nil {
+		t.Fatal(err)
+	}
+	released := read()
+	if s := state(released).Status; s != "todo" || released.Lease != nil || released.ClosedAt != nil ||
+		released.StartedAt == nil || !released.StartedAt.Equal(*doc.StartedAt) {
+		t.Fatalf("release failed to clear settlement and lease while retaining last start: %+v", released)
+	}
+	var refusal *model.Error
+	if _, err := s.ReleaseWithOutcome(ctx, by, ReleaseRequest{ID: ref}, meta("release-again")); !errors.As(err, &refusal) || refusal.Data.Code != "lease_not_held" {
+		t.Fatalf("repeat release after removing lease: %v", err)
+	}
+	t.Log("exact create omitted lifecycle effects, repeated close preserved the first settlement and replay bytes, and same-holder claim and release had distinct effects")
+}
+
+func TestParityParentsAndMissingFacts(t *testing.T) {
+	ctx := context.Background()
+	archive, err := dumpformat.ReadFile("../dumpformat/testdata/producer-0f44-reprocody.tar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, ok := archive.NativeStatusOntology()
+	if !ok {
+		t.Fatal("native status contract missing")
+	}
+	stock := paritySource(t, ontology.Source{Base: ontology.DefaultDocument()})
+	imported := paritySource(t, ontology.Source{Base: native.Base})
+	for _, tc := range []struct {
+		name                         string
+		snapshot                     ontology.Snapshot
+		parent, open, closed, method string
+		blocked, want                bool
+	}{
+		{"add under done", stock, "done", "todo", "done", "bead.create", false, false},
+		{"reopen under done", stock, "done", "todo", "done", "bead.reopen", false, false},
+		{"reopen under working", stock, "in_progress", "todo", "done", "bead.reopen", false, true},
+		{"add under blocked working", stock, "in_progress", "todo", "done", "bead.create", true, false},
+		{"add under native blocked", imported, "blocked", "open", "closed", "bead.create", false, true},
+		{"reopen under native blocked with direct blocker", imported, "blocked", "open", "closed", "bead.reopen", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := NewOntology(tc.snapshot.Effective)
+			parent := parityDoc("parent", tc.parent)
+			if tc.blocked {
+				parent.Fields["blocked"] = true
+			}
+			ref := parityRef(parent.ID)
+			child := parityDoc("child", tc.open)
+			child.Parent = &ref
+			childRef := parityRef(child.ID)
+			change := port.Change{
+				Resource: model.ResourceRef{Kind: "bead", Ref: childRef},
+				After:    parityBody(t, child),
+				Op:       model.Op{Kind: model.OpCreate, Create: &model.CreateOp{}},
+			}
+			if tc.method == "bead.reopen" {
+				child.Fields["status"] = tc.closed
+				change.Before = parityBody(t, child)
+				change.Op = model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Target: childRef}}
+			}
+			p := port.ProposedChange{Changes: []port.Change{change}, Meta: model.WriteMeta{Method: tc.method}}
+			err := o.validate(ctx, p, parityReader{}, map[string]storedBead{parent.ID: {doc: parent}})
+			if tc.want != (err == nil) {
+				t.Fatalf("unchanged-parent decision want %t, got %v", tc.want, err)
+			}
+			if err != nil {
+				var refusal *model.Error
+				if !errors.As(err, &refusal) || refusal.Data.Code != "ontology_guard_failed" {
+					t.Fatalf("wrong unchanged-parent refusal: %v", err)
+				}
+			}
+		})
+	}
+
+	doc := ontology.DefaultDocument()
+	workflow := doc.Workflows["issue"]
+	workflow.Transitions[0].Guards = append(workflow.Transitions[0].Guards,
+		ontology.Guard{Kind: ontology.GatesResolved, Kinds: []string{"deploy"}})
+	doc.Workflows["issue"] = workflow
+	doc.GateKinds = map[string]ontology.GateKind{"deploy": {Resolver: "manual"}}
+	snapshot := paritySource(t, ontology.Source{Base: doc})
+	table := readParityTable(t)
+	table.Actions["claim"][0].Guards = append(table.Actions["claim"][0].Guards, "gate_observed")
+	checkParity(t, snapshot, table, parityCheck{action: "claim", method: "bead.claim", from: "todo", to: "in_progress", facts: parityFacts{gateResolved: true}})
+
+	for _, slot := range []ontology.Slot{ontology.Claim, ontology.Close} {
+		result, problems := ontology.Defaults(stock.Effective(""), ontology.BeadState{Type: "issue", Status: "todo"})
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		_, problems = ontology.Transition(stock.Effective(""), result, slot, ontology.GuardFacts{})
+		want := ontology.NoOpenBlockers
+		if slot == ontology.Close {
+			want = ontology.NoOpenChildren
+		}
+		if !slices.ContainsFunc(problems, func(v ontology.Violation) bool { return v.Guard == want }) {
+			t.Fatalf("%s accepted a missing guard observation: %v", slot, problems)
+		}
+	}
+	t.Log("6 unchanged-parent decisions, resolved-gate missing-observation refusal, and 2 missing graph facts checked")
+}
+
+func TestParityAwaitAndSparseDefaults(t *testing.T) {
+	revision := model.Natural64(7)
+	for _, tc := range []struct {
+		name   string
+		source ontology.Source
+	}{
+		{"unmarked", ontology.Source{Base: ontology.DefaultDocument()}},
+		{"marked", ontology.Source{Base: ontology.DeclaredDefaultDocument(), MigrationRevision: &revision}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			effective := paritySource(t, tc.source).Effective("").ForRuntime()
+			for key, val := range map[string]any{"await_type": "ci", "await_id": "build-1", "timeout": 23, "waiters": []string{"one", "one"}} {
+				fields := map[string]any{key: val}
+				row, problems := ontology.Defaults(effective, ontology.BeadState{Type: "issue", Fields: fields})
+				if len(problems) != 0 {
+					t.Fatal(problems)
+				}
+				if got := ontology.Validate(effective, nil, &row, "bead.create", ontology.GuardFacts{}); len(got) != 0 {
+					t.Fatalf("%s final create rejected: %v", key, got)
+				}
+				_, got := effective.CreationFields("issue", fields, nil)
+				if len(got) != 1 || got[0].Code != "invalid_params" || got[0].Field != "fields."+key {
+					t.Fatalf("%s certified preflight did not refuse: %v", key, got)
+				}
+			}
+			for _, field := range []struct {
+				name     string
+				values   map[string]any
+				expected bool
+			}{
+				{"missing", map[string]any{}, true},
+				{"null", map[string]any{"template": nil}, false},
+				{"wrong type", map[string]any{"template": "false"}, false},
+			} {
+				row := ontology.BeadState{Type: "issue", Status: "todo", Fields: field.values}
+				clear := true
+				_, problems := ontology.Transition(effective, row, ontology.Claim, ontology.GuardFacts{NoOpenBlockers: &clear})
+				if field.expected != (len(problems) == 0) {
+					t.Fatalf("%s template claim: %v", field.name, problems)
+				}
+			}
+			t.Log("4 await evaluator pairs and 3 template field cases checked")
+		})
+	}
+}

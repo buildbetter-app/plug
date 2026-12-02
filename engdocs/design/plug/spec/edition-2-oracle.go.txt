@@ -1,0 +1,1182 @@
+package ontology
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+)
+
+// Executable subset of edition-2-schema.md. The structs deliberately exclude
+// unimplemented members so the witness cannot certify a document using them.
+type e2Document struct {
+	Format        string                 `json:"format"`
+	Statuses      map[string]e2Status    `json:"statuses"`
+	Workflows     map[string]e2Workflow  `json:"workflows"`
+	Types         map[string]e2Type      `json:"types"`
+	Guards        map[string]e2Guard     `json:"guards,omitempty"`
+	Scope         map[string]e2Facet     `json:"scope_types,omitempty"`
+	Principals    map[string]e2Principal `json:"principal_types,omitempty"`
+	Compatibility *e2Compatibility       `json:"compatibility,omitempty"`
+}
+type e2Status struct {
+	Name     string `json:"name"`
+	Archived bool   `json:"archived,omitempty"`
+}
+type e2Type struct {
+	Name     string           `json:"name"`
+	Workflow string           `json:"workflow"`
+	Fields   map[string]Field `json:"fields,omitempty"`
+	Archived bool             `json:"archived,omitempty"`
+}
+type e2Facet struct {
+	NodeType string     `json:"node_type"`
+	Active   e2Activity `json:"active"`
+	Archived bool       `json:"archived,omitempty"`
+}
+type e2Principal struct {
+	Authenticatable *bool      `json:"authenticatable"`
+	Active          e2Activity `json:"active"`
+}
+type e2Activity struct {
+	StatusIn []string `json:"status_in"`
+}
+type e2Workflow struct {
+	Statuses  []string            `json:"statuses"`
+	Initial   string              `json:"initial"`
+	StateSets map[string][]string `json:"state_sets,omitempty"`
+	// Ordered rules retain the predecessor's conjunctive, diagnostic order.
+	TargetGuards []e2Rule            `json:"target_guards,omitempty"`
+	Actions      map[string]e2Action `json:"actions,omitempty"`
+	Archived     bool                `json:"archived,omitempty"`
+}
+type e2Rule struct {
+	From   []string `json:"from,omitempty"`
+	To     string   `json:"to"`
+	Guards []string `json:"guards,omitempty"`
+}
+type e2Guard struct {
+	Op    string `json:"op"`
+	Path  string `json:"path,omitempty"`
+	Value any    `json:"value,omitempty"`
+}
+type e2Action struct {
+	Default string     `json:"default"`
+	Targets []string   `json:"targets"`
+	From    []string   `json:"from"`
+	Effects []e2Effect `json:"effects,omitempty"`
+}
+type e2Effect struct {
+	Op   string `json:"op"`
+	When string `json:"when"`
+}
+type e2Compatibility struct {
+	FieldEpoch string                      `json:"field_epoch"`
+	Workflows  map[string]e2LegacyWorkflow `json:"workflows"`
+	Types      map[string]e2LegacyType     `json:"types"`
+}
+type e2LegacyType struct {
+	ReadyEligible *bool       `json:"ready_eligible,omitempty"`
+	ReadyOrder    []SortField `json:"ready_order,omitempty"`
+}
+type e2LegacyWorkflow struct {
+	Methods    map[string]e2Method `json:"methods"`
+	ReadyOrder []SortField         `json:"ready_order,omitempty"`
+}
+type e2Method struct {
+	Action    string `json:"action"`
+	Selector  string `json:"selector"`
+	SameState string `json:"same_state"`
+	Blockers  string `json:"blockers"`
+	Children  string `json:"children"`
+}
+type e2Labels struct {
+	category Category
+	outcome  Outcome
+}
+type e2SourceReceipt struct {
+	labels map[string]e2Labels
+	digest string
+	epoch  string
+}
+
+type e2Key struct{ from, to string }
+type e2WorkflowIR struct {
+	def   e2Workflow
+	rules map[e2Key][]e2Guard
+}
+type e2IR struct {
+	doc       e2Document
+	workflows map[string]e2WorkflowIR
+	digest    string
+}
+
+const (
+	e2Format   = "plug.ontology/2"
+	e2MaxBytes = 65536
+	e2MaxDepth = 24
+)
+
+func e2JSON(v any) []byte {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+func e2Hash(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
+
+// Walk before typed decoding. exact keys, duplicate names and EOF are
+// independent checks. UseNumber preserves comparison inputs and digests.
+func e2Read(dec *json.Decoder, path string, depth int) (any, error) {
+	if depth > e2MaxDepth {
+		return nil, fmt.Errorf("%s: depth limit", path)
+	}
+	token, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	switch token {
+	case json.Delim('{'):
+		m := map[string]any{}
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", path, err)
+			}
+			name := key.(string) // Decoder.Token only emits a string here.
+			child := path + "." + name
+			if _, ok := m[name]; ok {
+				return nil, fmt.Errorf("%s: duplicate member", child)
+			}
+			m[name], err = e2Read(dec, child, depth+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		_, err = dec.Token()
+		return m, err
+	case json.Delim('['):
+		a := []any{}
+		for dec.More() {
+			item, err := e2Read(dec, fmt.Sprintf("%s[%d]", path, len(a)), depth+1)
+			if err != nil {
+				return nil, err
+			}
+			a = append(a, item)
+		}
+		_, err = dec.Token()
+		return a, err
+	default:
+		return token, nil
+	}
+}
+
+// encoding/json replaces an unpaired escaped surrogate with U+FFFD.
+// Successful Token parsing guarantees that a backslash starts an escape.
+func e2ScalarStrings(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if raw[i] != 'u' {
+			continue
+		}
+		code, _ := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		i += 4
+		switch {
+		case code >= 0xd800 && code <= 0xdbff:
+			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return false
+			}
+			low, _ := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+			if low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			i += 6
+		case code >= 0xdc00 && code <= 0xdfff:
+			return false
+		}
+	}
+	return true
+}
+
+func e2Strict[T any](raw []byte) (T, any, error) {
+	var dst T
+	if len(raw) > e2MaxBytes || !utf8.Valid(raw) {
+		return dst, nil, fmt.Errorf("document: byte limit or invalid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tree, err := e2Read(dec, "document", 0)
+	if err != nil {
+		return dst, nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return dst, nil, fmt.Errorf("document: expected EOF after one object")
+	}
+	if !e2ScalarStrings(raw) {
+		return dst, nil, fmt.Errorf("document: unpaired UTF-16 surrogate")
+	}
+	if err := checkShape(tree, reflect.TypeFor[T](), "document"); err != nil {
+		return dst, nil, err
+	}
+	dec = json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	dec.DisallowUnknownFields()
+	err = dec.Decode(&dst)
+	return dst, tree, err
+}
+
+func e2Set(keys []string, accept func(string) bool) []string {
+	result := []string{}
+	for _, key := range keys {
+		if accept(key) {
+			result = append(result, key)
+		}
+	}
+	return result
+}
+
+func e2StockSets(keys []string, source map[string]e2Labels, statuses map[string]e2Status) map[string][]string {
+	sets := map[string][]string{}
+	sets["ready"] = e2Set(keys, func(k string) bool { return source[k].category.ReadyEligible() })
+	sets["started"] = e2Set(keys, func(k string) bool { return source[k].category.Started() })
+	sets["terminal"] = e2Set(keys, func(k string) bool { return source[k].category.Terminal() })
+	sets["success"] = e2Set(keys, func(k string) bool { return source[k].category.Completed() && source[k].outcome == Success })
+	sets["failure"] = e2Set(keys, func(k string) bool { return source[k].category == Completed && source[k].outcome == Failure })
+	sets["backlog"] = e2Set(keys, func(k string) bool { return source[k].category.Backlog() })
+	sets["create"] = e2Set(keys, func(k string) bool { return !statuses[k].Archived && !source[k].category.Terminal() })
+	return sets
+}
+
+func e2SlotEffects(slot Slot) []e2Effect {
+	switch slot {
+	case Claim:
+		return []e2Effect{{"stamp_start", "changed"}, {"clear_close", "changed"}, {"acquire_lease", "changed"}}
+	case Close:
+		return []e2Effect{{"record_first_reason", "first_success"}, {"append_close_comment", "new_reason"}, {"stamp_close", "first_success"}, {"release_lease", "admitted"}}
+	case Fail, Cancel:
+		return []e2Effect{{"stamp_close", "changed"}, {"release_lease", "admitted"}}
+	case Reopen, Defer:
+		return []e2Effect{{"clear_reason", "changed"}, {"clear_close", "changed"}, {"release_lease", "admitted"}}
+	}
+	return nil
+}
+
+func e2StockMethods(w Workflow) map[string]e2Method {
+	ordinary := func(slot Slot) e2Method {
+		return e2Method{Action: string(slot), Selector: "default_only", SameState: "refuse", Blockers: "direct", Children: "durable"}
+	}
+	methods := map[string]e2Method{
+		"bead.create": {"", "exact_create", "initial", "direct", "durable"},
+	}
+	for slot := range w.Slots {
+		methods[methodForSlot(slot)] = ordinary(slot)
+	}
+	if _, ok := w.Slots[Claim]; ok {
+		claim := ordinary(Claim)
+		claim.Blockers, claim.SameState = "direct_and_ready_ancestors", "same_holder_adapter"
+		methods["bead.claim"], methods["bead.claimNext"] = claim, claim
+	}
+	if _, ok := w.Slots[Close]; ok {
+		close := ordinary(Close)
+		close.Selector, close.SameState, close.Children = "exact_action", "guarded_settlement", "durable_and_provider"
+		methods["bead.close"] = close
+	}
+	if _, ok := w.Slots[Reopen]; ok {
+		reopen := ordinary(Reopen)
+		reopen.Selector = "exact_action"
+		methods["bead.reopen"] = reopen
+		methods["bead.release"] = ordinary(Reopen)
+	}
+	return methods
+}
+
+func e2Translate(raw []byte, epoch string) (e2Document, *e2SourceReceipt, error) {
+	d, tree, err := e2Strict[Document](raw)
+	if err != nil {
+		return e2Document{}, nil, err
+	}
+	for _, name := range []string{"allocator", "edge_kinds", "gate_kinds", "scope_types", "scope_relations"} {
+		if _, exists := tree.(map[string]any)[name]; exists {
+			return e2Document{}, nil, fmt.Errorf("document.%s: outside stock declaration translator", name)
+		}
+	}
+	if epoch != "unmarked" && epoch != "marked" {
+		return e2Document{}, nil, fmt.Errorf("field_epoch: unsupported")
+	}
+	if _, problems := Compile(d, nil, nil); len(problems) != 0 {
+		return e2Document{}, nil, fmt.Errorf("source compile: %v", problems)
+	}
+	out := e2Document{Format: e2Format, Statuses: map[string]e2Status{}, Workflows: map[string]e2Workflow{},
+		Types: map[string]e2Type{}, Guards: map[string]e2Guard{},
+		Compatibility: &e2Compatibility{FieldEpoch: epoch, Workflows: map[string]e2LegacyWorkflow{}, Types: map[string]e2LegacyType{}}}
+	receipt := &e2SourceReceipt{labels: map[string]e2Labels{}, digest: e2Hash(e2JSON(d)), epoch: epoch}
+	for k, status := range d.Statuses {
+		out.Statuses[k] = e2Status{status.Name, status.Archived}
+		receipt.labels[k] = e2Labels{status.Category, status.Outcome}
+	}
+	for k, typ := range d.Types {
+		out.Types[k] = e2Type{typ.Name, typ.Workflow, typ.Fields, typ.Archived}
+		out.Compatibility.Types[k] = e2LegacyType{typ.ReadyEligible, typ.ReadyOrder}
+	}
+	for _, k := range keys(d.Workflows) {
+		w := d.Workflows[k]
+		sets := e2StockSets(w.Statuses, receipt.labels, out.Statuses)
+		w2 := e2Workflow{Statuses: w.Statuses, Initial: w.Initial, Archived: w.Archived, StateSets: sets, Actions: map[string]e2Action{}}
+		out.Compatibility.Workflows[k] = e2LegacyWorkflow{e2StockMethods(w), w.ReadyOrder}
+		for slot, to := range w.Slots {
+			from, targets := w.Statuses, []string{to}
+			switch slot {
+			case Claim:
+				from = sets["ready"]
+			case Close:
+				targets = e2Set(sets["success"], func(s string) bool { return !out.Statuses[s].Archived })
+			case Reopen:
+				targets = e2Set(sets["ready"], func(s string) bool { return !out.Statuses[s].Archived })
+			case Cancel, Fail, Defer:
+			default:
+				return e2Document{}, nil, fmt.Errorf("workflows.%s.slots.%s: unsupported", k, slot)
+			}
+			w2.Actions[string(slot)] = e2Action{to, targets, from, e2SlotEffects(slot)}
+		}
+		for i, rule := range w.Transitions {
+			r := e2Rule{From: rule.From, To: rule.To}
+			for j, guard := range rule.Guards {
+				switch guard.Kind {
+				case FieldEquals:
+					if _, ok := guard.Value.(bool); !ok {
+						return e2Document{}, nil, fmt.Errorf("workflows.%s.transitions[%d].guards[%d]: outside stock boolean field equality", k, i, j)
+					}
+				case NotTemplate, NoOpenBlockers, NoOpenChildren, Permission:
+				default:
+					return e2Document{}, nil, fmt.Errorf("workflows.%s.transitions[%d].guards[%d]: unsupported", k, i, j)
+				}
+				id := fmt.Sprintf("rule_%s_%d_%d", k, i, j)
+				out.Guards[id] = e2Guard{string(guard.Kind), guard.Field, guard.Value}
+				r.Guards = append(r.Guards, id)
+			}
+			w2.TargetGuards = append(w2.TargetGuards, r)
+		}
+		out.Workflows[k] = w2
+	}
+	// Every source member must be consumed. Explicit empty/null/zero options
+	// that the stock constructors never produce may not be silently erased.
+	if !bytes.Equal(e2JSON(tree), e2Canonical(e2JSON(e2Reverse(out, receipt)))) {
+		return e2Document{}, nil, fmt.Errorf("document: unconsumed source declaration")
+	}
+	return out, receipt, nil
+}
+
+func e2Canonical(raw []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		panic(err)
+	}
+	return e2JSON(v)
+}
+
+func e2Reverse(doc e2Document, receipt *e2SourceReceipt) Document {
+	out := Document{Statuses: map[string]Status{}, Workflows: map[string]Workflow{}, Types: map[string]Type{}}
+	for k, s := range doc.Statuses {
+		out.Statuses[k] = Status{Name: s.Name, Archived: s.Archived, Category: receipt.labels[k].category, Outcome: receipt.labels[k].outcome}
+	}
+	for k, typ := range doc.Types {
+		old := doc.Compatibility.Types[k]
+		out.Types[k] = Type{Name: typ.Name, Workflow: typ.Workflow, Archived: typ.Archived, Fields: typ.Fields,
+			ReadyEligible: old.ReadyEligible, ReadyOrder: old.ReadyOrder}
+	}
+	for k, w := range doc.Workflows {
+		old := doc.Compatibility.Workflows[k]
+		legacy := Workflow{Statuses: w.Statuses, Initial: w.Initial, Archived: w.Archived, Slots: map[Slot]string{}, ReadyOrder: old.ReadyOrder}
+		for verb, action := range w.Actions {
+			legacy.Slots[Slot(verb)] = action.Default
+		}
+		for _, rule := range w.TargetGuards {
+			r := Rule{From: rule.From, To: rule.To}
+			for _, id := range rule.Guards {
+				g := doc.Guards[id]
+				r.Guards = append(r.Guards, Guard{Kind: GuardKind(g.Op), Field: g.Path, Value: g.Value})
+			}
+			legacy.Transitions = append(legacy.Transitions, r)
+		}
+		out.Workflows[k] = legacy
+	}
+	return out
+}
+
+var e2ID = regexp.MustCompile("^[a-z][a-z0-9_-]{0,127}$")
+
+func e2CheckSet(list, domain []string, path string) error {
+	seen := map[string]bool{}
+	for _, s := range list {
+		if seen[s] || !slices.Contains(domain, s) {
+			return fmt.Errorf("%s: repeated or unknown key %q", path, s)
+		}
+		seen[s] = true
+	}
+	return nil
+}
+
+func e2Compile(raw []byte, receipt *e2SourceReceipt) (e2IR, error) {
+	d, tree, err := e2Strict[e2Document](raw)
+	if err != nil {
+		return e2IR{}, err
+	}
+	bad := func(path string) (e2IR, error) {
+		return e2IR{}, fmt.Errorf("%s: invalid or unsupported definition", path)
+	}
+	if d.Format != e2Format || len(d.Statuses) == 0 || len(d.Workflows) == 0 || len(d.Types) == 0 {
+		return bad("document")
+	}
+	if !bytes.Equal(e2JSON(tree), e2Canonical(e2JSON(d))) {
+		return bad("document: explicit input would be normalized away")
+	}
+	if receipt != nil && (len(d.Scope) != 0 || len(d.Principals) != 0) {
+		return bad("compatibility: additional scope or principal definitions are outside the stock proof")
+	}
+	if (d.Compatibility == nil) != (receipt == nil) {
+		return bad("compatibility.protected_provenance")
+	}
+	if receipt != nil && len(receipt.labels) != len(d.Statuses) {
+		return bad("compatibility.status_coverage")
+	}
+
+	ir := e2IR{doc: d, workflows: map[string]e2WorkflowIR{}, digest: e2Hash(e2JSON(d))}
+	usedGuards := map[string]bool{}
+	for k, s := range d.Statuses {
+		hasReceipt := false
+		if receipt != nil {
+			_, hasReceipt = receipt.labels[k]
+		}
+		if !e2ID.MatchString(k) || s.Name == "" || receipt != nil && !hasReceipt {
+			return bad("statuses." + k)
+		}
+	}
+	for k, w := range d.Workflows {
+		p := "workflows." + k
+		if !e2ID.MatchString(k) || !slices.Contains(w.Statuses, w.Initial) || d.Statuses[w.Initial].Archived && !w.Archived {
+			return bad(p + ".initial")
+		}
+		if err := e2CheckSet(w.Statuses, keys(d.Statuses), p+".statuses"); err != nil {
+			return e2IR{}, err
+		}
+		active := e2Set(w.Statuses, func(k string) bool { return !d.Statuses[k].Archived })
+		for name, set := range w.StateSets {
+			if !e2ID.MatchString(name) {
+				return bad(p + ".state_sets." + name)
+			}
+			if err := e2CheckSet(set, w.Statuses, p+".state_sets."+name); err != nil {
+				return e2IR{}, err
+			}
+		}
+		linked := e2WorkflowIR{w, map[e2Key][]e2Guard{}}
+		for i, r := range w.TargetGuards {
+			rp := fmt.Sprintf("%s.target_guards[%d]", p, i)
+			if !slices.Contains(w.Statuses, r.To) {
+				return bad(rp + ".to")
+			}
+			if err := e2CheckSet(r.From, w.Statuses, rp+".from"); err != nil {
+				return e2IR{}, err
+			}
+			from := r.From
+			if len(from) == 0 && receipt != nil {
+				from = w.Statuses
+			}
+			if len(from) == 0 {
+				return bad(rp + ".from")
+			}
+			for _, source := range from {
+				pair := e2Key{source, r.To}
+				if _, found := linked.rules[pair]; !found {
+					linked.rules[pair] = nil
+				}
+				for _, id := range r.Guards {
+					g, ok := d.Guards[id]
+					if !ok || !e2ID.MatchString(id) {
+						return bad(rp + ".guards." + id)
+					}
+					switch GuardKind(g.Op) {
+					case FieldEquals:
+						if _, ok := g.Value.(bool); !ok || receipt == nil || !strings.HasPrefix(g.Path, "fields.") {
+							return bad("guards." + id + ".field_equals")
+						}
+					case NotTemplate, NoOpenChildren, NoOpenBlockers, Permission:
+						if receipt == nil || g.Path != "" || g.Value != nil {
+							return bad("guards." + id + ".legacy_operand")
+						}
+					default:
+						return bad("guards." + id + ".op")
+					}
+					linked.rules[pair] = append(linked.rules[pair], g)
+					usedGuards[id] = true
+				}
+			}
+		}
+		for name, a := range w.Actions {
+			ap := p + ".actions." + name
+			if !e2ID.MatchString(name) || len(a.From) == 0 || !slices.Contains(a.Targets, a.Default) {
+				return bad(ap)
+			}
+			if err := e2CheckSet(a.From, w.Statuses, ap+".from"); err != nil {
+				return e2IR{}, err
+			}
+			if err := e2CheckSet(a.Targets, active, ap+".targets"); err != nil {
+				return e2IR{}, err
+			}
+			if receipt == nil {
+				return bad(ap + ": generic action is outside the witness")
+			}
+		}
+		ir.workflows[k] = linked
+	}
+	if len(usedGuards) != len(d.Guards) {
+		return bad("guards.unreferenced")
+	}
+	for k, typ := range d.Types {
+		w, ok := ir.workflows[typ.Workflow]
+		if !e2ID.MatchString(k) || typ.Name == "" || !ok || w.def.Archived && !typ.Archived {
+			return bad("types." + k)
+		}
+		for name, field := range typ.Fields {
+			var invalid bool
+			validateField(field, "field", nil, func() { invalid = true }, func(string, string) { invalid = true })
+			if !e2ID.MatchString(name) || name == "status" || name == "type" || name == "id" || invalid {
+				return bad("types." + k + ".fields." + name)
+			}
+		}
+		for _, guards := range w.rules {
+			for _, g := range guards {
+				if g.Op == string(FieldEquals) {
+					field, ok := typ.Fields[strings.TrimPrefix(g.Path, "fields.")]
+					if !ok || !validValue(field, g.Value) {
+						return bad("types." + k + ".guard_field." + g.Path)
+					}
+				}
+			}
+		}
+	}
+	for k, facet := range d.Scope {
+		if !e2ID.MatchString(k) {
+			return bad("scope_types." + k)
+		}
+		if err := ir.checkFacet("scope_types."+k, facet.NodeType, facet.Active.StatusIn); err != nil {
+			return e2IR{}, err
+		}
+	}
+	for k, facet := range d.Principals {
+		if facet.Authenticatable == nil {
+			return bad("principal_types." + k + ".authenticatable")
+		}
+		if err := ir.checkFacet("principal_types."+k, k, facet.Active.StatusIn); err != nil {
+			return e2IR{}, err
+		}
+	}
+	if receipt != nil {
+		if err := e2LinkCompatibility(d, receipt); err != nil {
+			return e2IR{}, err
+		}
+	}
+	return ir, nil
+}
+
+func (ir e2IR) checkFacet(path, typ string, set []string) error {
+	t, ok := ir.doc.Types[typ]
+	if !ok || t.Archived || set == nil {
+		return fmt.Errorf("%s: missing active node type or activity set", path)
+	}
+	active := e2Set(ir.doc.Workflows[t.Workflow].Statuses, func(k string) bool { return !ir.doc.Statuses[k].Archived })
+	return e2CheckSet(set, active, path+".active.status_in")
+}
+func (ir e2IR) active(facet e2Facet, typ, status string) bool {
+	t, ok := ir.doc.Types[typ]
+	w := ir.doc.Workflows[t.Workflow]
+	return ok && !t.Archived && !w.Archived && !facet.Archived && typ == facet.NodeType &&
+		!ir.doc.Statuses[status].Archived && slices.Contains(w.Statuses, status) && slices.Contains(facet.Active.StatusIn, status)
+}
+
+func e2LinkCompatibility(d e2Document, receipt *e2SourceReceipt) error {
+	old := e2Reverse(d, receipt)
+	if len(d.Compatibility.Types) != len(d.Types) || len(d.Compatibility.Workflows) != len(d.Workflows) {
+		return fmt.Errorf("compatibility: incomplete workflow/type coverage")
+	}
+	for k := range d.Types {
+		if _, ok := d.Compatibility.Types[k]; !ok {
+			return fmt.Errorf("compatibility.types.%s: missing binding", k)
+		}
+	}
+	for k, w := range d.Workflows {
+		path := "compatibility.workflows." + k
+		adapter, ok := d.Compatibility.Workflows[k]
+		if !ok || !reflect.DeepEqual(adapter.Methods, e2StockMethods(old.Workflows[k])) {
+			return fmt.Errorf("%s.methods: incompatible binding", path)
+		}
+		want := e2StockSets(w.Statuses, receipt.labels, d.Statuses)
+		if !reflect.DeepEqual(w.StateSets, want) {
+			return fmt.Errorf("%s.state_sets: incomplete status projection", path)
+		}
+		for name, action := range w.Actions {
+			slot := Slot(name)
+			from, targets := w.Statuses, []string{action.Default}
+			if slot == Claim {
+				from = want["ready"]
+			}
+			if slot == Close || slot == Reopen {
+				set := "success"
+				if slot == Reopen {
+					set = "ready"
+				}
+				targets = e2Set(want[set], func(s string) bool { return !d.Statuses[s].Archived })
+			}
+			if methodForSlot(slot) == "" || !slices.Equal(action.From, from) || !slices.Equal(action.Targets, targets) ||
+				!reflect.DeepEqual(action.Effects, e2SlotEffects(slot)) {
+				return fmt.Errorf("%s.actions.%s: incompatible dispatch/effects", path, name)
+			}
+		}
+	}
+	if e2Hash(e2JSON(old)) != receipt.digest {
+		return fmt.Errorf("compatibility.source_digest: declaration differs from sealed source")
+	}
+	if d.Compatibility.FieldEpoch != receipt.epoch {
+		return fmt.Errorf("compatibility.field_epoch: differs from sealed source")
+	}
+	snap, problems := Compile(old, nil, nil)
+	if len(problems) != 0 {
+		return fmt.Errorf("compatibility: %v", problems)
+	}
+	if _, problems := e2Epoch(snap, d.Compatibility.FieldEpoch); len(problems) != 0 {
+		return fmt.Errorf("compatibility.field_epoch: %v", problems)
+	}
+	return nil
+}
+
+func e2Epoch(s Snapshot, epoch string) (Snapshot, []Problem) {
+	rev := model.Revision("1")
+	switch epoch {
+	case "unmarked":
+		return s.AtSourceRevision(rev, nil)
+	case "marked":
+		return s.AtSourceRevision(rev, &rev)
+	default:
+		return Snapshot{}, []Problem{{Path: "field_epoch", Message: "unknown epoch"}}
+	}
+}
+
+func (ir e2IR) selectTarget(typ, method string, requested *string) (string, bool) {
+	t, ok := ir.doc.Types[typ]
+	w := ir.doc.Workflows[t.Workflow]
+	if !ok || t.Archived || w.Archived {
+		return "", false
+	}
+	m := e2Method{Selector: "exact_create"}
+	if ir.doc.Compatibility != nil {
+		m = ir.doc.Compatibility.Workflows[t.Workflow].Methods[method]
+	} else if method != "node.create" {
+		return "", false
+	}
+	switch m.Selector {
+	case "exact_create":
+		if requested == nil {
+			return w.Initial, true
+		}
+		valid := *requested == w.Initial
+		if ir.doc.Compatibility != nil {
+			valid = slices.Contains(w.StateSets["create"], *requested)
+		}
+		return *requested, valid
+	case "exact_action", "default_only":
+		a, ok := w.Actions[m.Action]
+		if !ok {
+			return "", false
+		}
+		if requested == nil {
+			return a.Default, true
+		}
+		return *requested, m.Selector == "exact_action" && slices.Contains(a.Targets, *requested)
+	}
+	return "", false
+}
+
+func (ir e2IR) decide(method, from, to, typ string, fields map[string]any, projected bool, facts GuardFacts, allowSettlement bool) (bool, []GuardKind) {
+	t := ir.doc.Types[typ]
+	w := ir.workflows[t.Workflow]
+	m := ir.doc.Compatibility.Workflows[t.Workflow].Methods[method]
+	settle := false
+	if method == "bead.create" {
+		if to == w.def.Initial {
+			return true, nil
+		}
+		from = w.def.Initial
+	} else {
+		action := w.def.Actions[m.Action]
+		settle = allowSettlement && from == to && m.SameState == "guarded_settlement"
+		if !settle && (!slices.Contains(action.From, from) || from == to) {
+			return false, nil
+		}
+	}
+	guards, matched := w.rules[e2Key{from, to}]
+	var refused []GuardKind
+	for _, g := range guards {
+		passed := false
+		switch GuardKind(g.Op) {
+		case NotTemplate:
+			v, present := fields["template"]
+			passed = !projected && (!present || v == false)
+		case FieldEquals:
+			name := strings.TrimPrefix(g.Path, "fields.")
+			v, present := fields[name]
+			if !present {
+				v = t.Fields[name].Default
+			}
+			if v != nil {
+				passed = bytes.Equal(e2JSON(v), e2JSON(g.Value))
+			}
+		case Permission:
+			passed = !facts.AuthzInstalled || facts.Permission != nil && *facts.Permission
+		case NoOpenChildren:
+			passed = facts.NoOpenChildren != nil && *facts.NoOpenChildren
+		case NoOpenBlockers:
+			passed = facts.NoOpenBlockers != nil && *facts.NoOpenBlockers
+		}
+		if !passed {
+			refused = append(refused, GuardKind(g.Op))
+		}
+	}
+	return (settle || matched) && len(refused) == 0, refused
+}
+
+func (ir e2IR) plannedEffects(typ, method, from, to string, newReason bool) []string {
+	t := ir.doc.Types[typ]
+	w := ir.doc.Workflows[t.Workflow]
+	m := ir.doc.Compatibility.Workflows[t.Workflow].Methods[method]
+	var result []string
+	for _, effect := range w.Actions[m.Action].Effects {
+		include := false
+		switch effect.When {
+		case "changed":
+			include = from != to
+		case "first_success":
+			include = from != to && !slices.Contains(w.StateSets["success"], from)
+		case "new_reason":
+			include = newReason
+		case "admitted":
+			include = true
+		}
+		if include {
+			result = append(result, effect.Op)
+		}
+	}
+	return result
+}
+
+func e2Require(t *testing.T, have, want any) {
+	t.Helper()
+	if !reflect.DeepEqual(have, want) {
+		t.Fatalf("got %#v, want %#v", have, want)
+	}
+}
+
+type e2StockCase struct {
+	name, epoch, sourceDigest, targetDigest string
+	constructor                             func() Document
+}
+
+var e2Stocks = []e2StockCase{
+	{"legacy", "unmarked", "fa73e2abc7099ecd81b7132791b3e67222ff10adc2666618666abba3a45266e1", "fa76c1e66d5cf0b0e5431b9fa4a3f8297c4d14bcd76d2686c1b3e7363854f0cc", LegacyDefaultDocument},
+	{"default", "unmarked", "b80838cbc7d5beaabfba4ecdd9fd8faab0c09acece15629c508d5798e0b60fab", "b739877296e2a47c11166778805949339a8696aef0eeffdab1f481b25c193b9b", DefaultDocument},
+	{"marked", "marked", "4bc9bbcdc9fd0e287e79349f25b3f607cac27c957ed8dc74bfe010871dd57f30", "61e9f6c15c1bc3d54efd35218936fe3f3cc29697f5efd5d6b31c44ec1d343e2c", DeclaredDefaultDocument},
+}
+
+func TestEdition2StockDeclarations(t *testing.T) {
+	for _, tc := range e2Stocks {
+		t.Run(tc.name, func(t *testing.T) {
+			source := tc.constructor()
+			raw := e2JSON(source)
+			snapshot, problems := Compile(source, nil, nil)
+			if len(problems) != 0 {
+				t.Fatal(problems)
+			}
+			e2Require(t, snapshot.Digest(), tc.sourceDigest)
+			snapshot, problems = e2Epoch(snapshot, tc.epoch)
+			if len(problems) != 0 {
+				t.Fatal(problems)
+			}
+			e := snapshot.Effective("").ForRuntime()
+
+			target, receipt, err := e2Translate(raw, tc.epoch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded := e2JSON(target)
+			ir, err := e2Compile(encoded, receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e2Require(t, e2JSON(e2Reverse(ir.doc, receipt)), raw)
+			e2Require(t, e2JSON(ir.doc), encoded)
+			e2Require(t, ir.digest, tc.targetDigest)
+			e2Require(t, snapshot.Effective("").Document().Types["issue"].Fields["priority"].Type, source.Types["issue"].Fields["priority"].Type)
+			e2Require(t, e.Document().Types["issue"].Fields["priority"].Type, "integer")
+			e2Require(t, e.Document().Types["issue"].Fields["template"].Default, any(false))
+			e2Require(t, ir.doc.Compatibility.Workflows["issue"].ReadyOrder, source.Workflows["issue"].ReadyOrder)
+			e2Require(t, len(ir.doc.Guards), 12)
+			e2Require(t, len(ir.workflows["issue"].rules), 31)
+			t.Logf("source snapshot=%s declaration=%s compiled-input=%s statuses=%d workflows=%d types=%d fields=%d rules=%d guards=%d actions=%d state_sets=%d method_bindings=%d",
+				snapshot.Digest(), e2Hash(raw), ir.digest, len(ir.doc.Statuses), len(ir.doc.Workflows), len(ir.doc.Types),
+				len(ir.doc.Types["issue"].Fields), len(ir.doc.Workflows["issue"].TargetGuards), len(ir.doc.Guards),
+				len(ir.doc.Workflows["issue"].Actions), len(ir.doc.Workflows["issue"].StateSets),
+				len(ir.doc.Compatibility.Workflows["issue"].Methods))
+			e2Compare(t, e, ir, source.Workflows["issue"].Statuses)
+			e2ComparePriorSlots(t, e, ir, source.Workflows["issue"].Statuses)
+			e2CheckEffects(t, ir)
+		})
+	}
+}
+
+func e2GuardFailures(violations []Violation) []GuardKind {
+	var list []GuardKind
+	for _, v := range violations {
+		if v.Guard != "" {
+			list = append(list, v.Guard)
+		}
+	}
+	return list
+}
+
+func e2Compare(t *testing.T, e Effective, ir e2IR, states []string) {
+	t.Helper()
+	typ := "issue"
+	requests := []*string{nil}
+	for _, state := range append(slices.Clone(states), "unknown", "") {
+		requests = append(requests, &state)
+	}
+	methods := map[string]Slot{
+		"bead.claim": Claim, "bead.claimNext": Claim, "bead.close": Close, "bead.reopen": Reopen,
+		"bead.fail": Fail, "bead.cancel": Cancel, "bead.defer": Defer, "bead.release": Reopen, "bead.create": "",
+	}
+	type selected struct {
+		method  string
+		request *string
+		target  string
+	}
+	var accepted []selected
+	selectorCells := 0
+	for _, method := range keys(methods) {
+		for _, requested := range requests {
+			var to string
+			var ok bool
+			switch method {
+			case "bead.create":
+				to, ok = e.CreateStatus(typ, requested)
+			case "bead.release":
+				if requested == nil {
+					to, ok = e.LifecycleStatus(typ, Reopen, nil)
+				}
+			default:
+				to, ok = e.LifecycleStatus(typ, methods[method], requested)
+			}
+			got, allowed := ir.selectTarget(typ, method, requested)
+			if allowed != ok || ok && got != to {
+				t.Fatalf("dispatch %s %v got %q/%v, want %q/%v", method, requested, got, allowed, to, ok)
+			}
+			selectorCells++
+			if ok {
+				accepted = append(accepted, selected{method, requested, to})
+			}
+		}
+	}
+	e2Require(t, selectorCells, 81)
+	e2Require(t, len(accepted), 14)
+	_, ok := ir.selectTarget("unknown", "bead.close", nil)
+	e2Require(t, ok, false)
+	_, ok = ir.selectTarget(typ, "bead.update", nil)
+	e2Require(t, ok, false)
+	yes, no := true, false
+	facts := []*bool{nil, &no, &yes}
+	templates := []struct {
+		fields    map[string]any
+		projected bool
+	}{
+		{nil, false}, {map[string]any{"template": false}, false},
+		{map[string]any{"template": true}, false}, {nil, true},
+	}
+	cells, passes, refusals := 0, 0, 0
+	for _, route := range accepted {
+		fromStates := states
+		if route.method == "bead.create" {
+			fromStates = []string{""}
+		}
+		for _, from := range fromStates {
+			for _, template := range templates {
+				before := BeadState{ID: "test", Type: typ, Status: from, Fields: template.fields, Template: template.projected}
+				after := before
+				after.Status = route.target
+				for _, authz := range []bool{false, true} {
+					for _, perm := range facts {
+						for _, blockers := range facts {
+							for _, children := range facts {
+								f := GuardFacts{AuthzInstalled: authz, Permission: perm, NoOpenBlockers: blockers, NoOpenChildren: children, TargetStatus: route.request}
+								var result []Violation
+								switch {
+								case route.method == "bead.create":
+									result = Validate(e, nil, &after, route.method, f)
+								case route.method == "bead.close" && from == route.target:
+									result = ValidateCloseSettlement(e, &before, &after, f)
+								case route.method == "bead.release":
+									// Production lowering keeps the release admission at the host
+									// and uses reopen at the ontology transition boundary.
+									result = Validate(e, &before, &after, "bead.reopen", f)
+								default:
+									result = Validate(e, &before, &after, route.method, f)
+								}
+								got, refused := ir.decide(route.method, from, route.target, typ, template.fields, template.projected, f, true)
+								if got != (len(result) == 0) || !slices.Equal(refused, e2GuardFailures(result)) {
+									t.Fatalf("%s %q->%q template=%v projected=%v authz=%v perm=%v blockers=%v children=%v: target %v/%v source %v",
+										route.method, from, route.target, template.fields, template.projected, authz, perm, blockers, children, got, refused, result)
+								}
+								cells++
+								if got {
+									passes++
+								} else {
+									refusals++
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	e2Require(t, cells, 13824)
+	if passes == 0 || refusals == 0 {
+		t.Fatal("missing positive or refusing decisions")
+	}
+	t.Logf("selector cells=%d accepted=%d decision cells=%d permit=%d refuse=%d mismatches=0", selectorCells, len(accepted), cells, passes, refusals)
+}
+
+func e2ComparePriorSlots(t *testing.T, e Effective, ir e2IR, states []string) {
+	t.Helper()
+	cells := 0
+	for _, from := range states {
+		for _, slot := range []Slot{Claim, Close, Reopen, Fail, Cancel, Defer} {
+			for n := 0; n < 16; n++ {
+				template, blockers, children, permission := n&1 != 0, n&2 != 0, n&4 != 0, n&8 != 0
+				fields := map[string]any{"template": template}
+				row := BeadState{ID: "test", Type: "issue", Status: from, Fields: fields, Template: template}
+				facts := GuardFacts{AuthzInstalled: true, NoOpenBlockers: &blockers, NoOpenChildren: &children, Permission: &permission}
+				next, violations := Transition(e, row, slot, facts)
+				method := methodForSlot(slot)
+				to, selected := ir.selectTarget("issue", method, nil)
+				ok, _ := ir.decide(method, from, to, "issue", fields, template, facts, false)
+				if !selected || ok != (len(violations) == 0) || (ok && next.Status != to) {
+					t.Fatalf("strict slot %s from %s with mask %d: source %s/%v target %s/%v", slot, from, n, next.Status, violations, to, ok)
+				}
+				cells++
+			}
+		}
+	}
+	e2Require(t, cells, 576)
+	t.Logf("original strict slot matrix cells=%d mismatches=0", cells)
+}
+
+func e2CheckEffects(t *testing.T, ir e2IR) {
+	t.Helper()
+	cells := 0
+	list := func(method, from, to string, reason bool) []string {
+		cells++
+		return ir.plannedEffects("issue", method, from, to, reason)
+	}
+	e2Require(t, list("bead.create", "", "in_progress", false), []string(nil))
+	e2Require(t, list("bead.claim", "todo", "in_progress", false), []string{"stamp_start", "clear_close", "acquire_lease"})
+	e2Require(t, list("bead.claimNext", "todo", "in_progress", false), []string{"stamp_start", "clear_close", "acquire_lease"})
+	e2Require(t, list("bead.claim", "in_progress", "in_progress", false), []string(nil))
+	e2Require(t, list("bead.close", "todo", "done", true), []string{"record_first_reason", "append_close_comment", "stamp_close", "release_lease"})
+	e2Require(t, list("bead.close", "done", "done", true), []string{"append_close_comment", "release_lease"})
+	e2Require(t, list("bead.close", "done", "done", false), []string{"release_lease"})
+	e2Require(t, list("bead.close", "todo", "done", false), []string{"record_first_reason", "stamp_close", "release_lease"})
+	e2Require(t, list("bead.close", "failed", "done", true), []string{"record_first_reason", "append_close_comment", "stamp_close", "release_lease"})
+	for method, target := range map[string]string{"bead.reopen": "todo", "bead.release": "todo", "bead.defer": "backlog"} {
+		e2Require(t, list(method, "done", target, false), []string{"clear_reason", "clear_close", "release_lease"})
+	}
+	for method, target := range map[string]string{"bead.fail": "failed", "bead.cancel": "canceled"} {
+		e2Require(t, list(method, "todo", target, false), []string{"stamp_close", "release_lease"})
+	}
+	e2Require(t, cells, 14)
+	t.Logf("effect-plan cells=%d mismatches=0", cells)
+}
+
+func TestEdition2MinimalAndScopeActivity(t *testing.T) {
+	raw, err := os.ReadFile(os.Getenv("PLUG_EDITION2_MINIMAL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rename := range []bool{false, true} {
+		input := raw
+		typ, state := "document", "published"
+		if rename {
+			input = []byte(strings.NewReplacer("document", "folio", "publication", "cataloging", "published", "available").Replace(string(raw)))
+			typ, state = "folio", "available"
+		}
+		ir, err := e2Compile(input, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, ok := ir.selectTarget(typ, "node.create", nil)
+		e2Require(t, want, state)
+		e2Require(t, ok, true)
+		for _, legacyMethod := range []string{"bead.claim", "bead.create"} {
+			_, ok = ir.selectTarget(typ, legacyMethod, nil)
+			e2Require(t, ok, false)
+		}
+		t.Logf("minimal type=%s state=%s compiled-input=%s", typ, state, ir.digest)
+		d := ir.doc
+		w := d.Workflows[d.Types[typ].Workflow]
+		e2Require(t, len(w.Statuses), 1)
+		e2Require(t, len(w.Actions)+len(w.TargetGuards)+len(d.Types[typ].Fields), 0)
+		e2Require(t, d.Compatibility == nil, true)
+		d.Scope = map[string]e2Facet{"catalog": {NodeType: typ, Active: e2Activity{[]string{state}}}}
+		auth := false
+		d.Principals = map[string]e2Principal{typ: {&auth, e2Activity{[]string{}}}}
+		ir, err = e2Compile(e2JSON(d), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e2Require(t, ir.active(d.Scope["catalog"], typ, state), true)
+		e2Require(t, ir.active(e2Facet{NodeType: typ, Active: d.Principals[typ].Active}, typ, state), false)
+		e2Require(t, ir.active(d.Scope["catalog"], typ, "unknown"), false)
+		t.Logf("type=%s state=%s scope=active principal=inactive compiled-input=%s", typ, state, ir.digest)
+	}
+
+	// Synthetic predecessor scope and two effective target workflows.
+	// Translate the source binding against each target, including one with
+	// wholly different keys; predecessor categories retain exact spelling.
+	base := DefaultDocument()
+	base.ScopeTypes = map[string]ScopeType{"catalog": {NodeType: "issue", Active: ScopeActivity{[]Category{Unstarted}}}}
+	overlay := DefaultDocument()
+	renames := map[string]string{}
+	for k := range overlay.Statuses {
+		renames[k] = "renamed_" + k
+	}
+	for k, s := range maps.Clone(overlay.Statuses) {
+		delete(overlay.Statuses, k)
+		overlay.Statuses[renames[k]] = s
+	}
+	w := overlay.Workflows["issue"]
+	for i, k := range w.Statuses {
+		w.Statuses[i] = renames[k]
+	}
+	w.Initial = renames[w.Initial]
+	for s, k := range w.Slots {
+		w.Slots[s] = renames[k]
+	}
+	for i, r := range w.Transitions {
+		for j, k := range r.From {
+			r.From[j] = renames[k]
+		}
+		w.Transitions[i].To = renames[r.To]
+	}
+	overlay.Workflows["issue"] = w
+	snapshot, problems := Compile(base, map[string]Document{"renamed": overlay}, nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	selectorCells := 0
+	for _, overlayKey := range []string{"", "renamed"} {
+		e := snapshot.Effective(overlayKey)
+		d := e.Document()
+		pub := d.Types["issue"].Workflow
+		statuses := d.Workflows[pub].Statuses
+		from := base.ScopeTypes["catalog"]
+		facet := e2Facet{NodeType: from.NodeType, Active: e2Activity{e2Set(statuses, func(k string) bool {
+			s := d.Statuses[k]
+			return !s.Archived && slices.Contains(from.Active.StatusCategories, s.Category)
+		})}}
+		next := e2Document{Format: e2Format, Types: map[string]e2Type{"issue": {Name: "Synthetic", Workflow: pub}},
+			Statuses: map[string]e2Status{}, Workflows: map[string]e2Workflow{pub: {Statuses: statuses, Initial: d.Workflows[pub].Initial}},
+			Scope: map[string]e2Facet{"catalog": facet}}
+		for k, s := range d.Statuses {
+			next.Statuses[k] = e2Status{s.Name, s.Archived}
+		}
+		ir, err := e2Compile(e2JSON(next), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k := range d.Statuses {
+			e2Require(t, ir.active(facet, "issue", k), e.AdmitsScopeNode(from, "issue", k))
+			selectorCells++
+		}
+		e2Require(t, len(facet.Active.StatusIn), 1)
+		e2Require(t, facet.Active.StatusIn[0], next.Workflows[pub].Initial)
+	}
+	e2Require(t, selectorCells, 18)
+	t.Logf("synthetic scope selector decisions=%d across base and renamed effective target", selectorCells)
+}
+
+func TestEdition2Rejections(t *testing.T) {
+	doc, receipt, err := e2Translate(e2JSON(DeclaredDefaultDocument()), "marked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(e2JSON(doc))
+	cases := []struct {
+		name, input, path string
+		receipt           *e2SourceReceipt
+	}{
+		{"duplicate action", strings.Replace(raw, "\"actions\":{\"cancel\":", "\"actions\":{\"cancel\":{},\"cancel\":", 1), ".actions.cancel", receipt},
+		{"trailing value", raw + "{}", "EOF", receipt},
+		{"wrong key case", strings.Replace(raw, "\"format\":", "\"Format\":", 1), ".Format", receipt},
+		{"unknown member", strings.Replace(raw, "\"format\":", "\"flags\":{},\"format\":", 1), ".flags", receipt},
+		{"unsupported family", strings.Replace(raw, "\"format\":", "\"edge_kinds\":{},\"format\":", 1), ".edge_kinds", receipt},
+		{"null map", strings.Replace(raw, "\"format\":", "\"scope_types\":null,\"format\":", 1), ".scope_types", receipt},
+		{"wrong JSON type", strings.Replace(raw, "\"name\":\"Issue\"", "\"name\":true", 1), "name", receipt},
+		{"dangling guard", strings.Replace(raw, "\"rule_issue_0_0\",\"rule_issue_0_1\"", "\"missing\",\"rule_issue_0_1\"", 1), "guards.missing", receipt},
+		{"missing fact adapter", strings.Replace(raw, "\"direct_and_ready_ancestors\"", "\"direct\"", 1), ".methods", receipt},
+		{"missing effect", strings.Replace(raw, "{\"op\":\"acquire_lease\",\"when\":\"changed\"}", "{\"op\":\"stamp_start\",\"when\":\"changed\"}", 1), ".actions.claim", receipt},
+		{"invalid default", strings.Replace(raw, "\"default\":\"done\"", "\"default\":\"todo\"", 1), ".actions.close", receipt},
+		{"explicit stock member erased", strings.Replace(raw, "\"name\":\"Issue\"", "\"archived\":false,\"name\":\"Issue\"", 1), "normalized away", receipt},
+		{"injected scope binding", strings.Replace(raw, "\"format\":", "\"scope_types\":{\"new\":{\"node_type\":\"issue\",\"active\":{\"status_in\":[\"todo\"]}}},\"format\":", 1), "additional scope", receipt},
+		{"altered source-backed field", strings.Replace(raw, "\"maximum\":4", "\"maximum\":5", 1), "source_digest", receipt},
+		{"altered source field epoch", strings.Replace(raw, "\"field_epoch\":\"marked\"", "\"field_epoch\":\"unmarked\"", 1), "field_epoch", receipt},
+		{"unpaired Unicode escape", strings.Replace(raw, "\"name\":\"Issue\"", "\"name\":\"\\ud800\"", 1), "surrogate", receipt},
+		{"unbound compatibility", raw, "protected_provenance", nil},
+		{"oversize document", raw + strings.Repeat(" ", e2MaxBytes), "byte limit", receipt},
+		{"too deep", strings.Replace(raw, "\"format\":", "\"bad\":"+strings.Repeat("[", e2MaxDepth+1)+"0"+strings.Repeat("]", e2MaxDepth+1)+",\"format\":", 1), "depth limit", receipt},
+		{"scope category", "{\"format\":\"plug.ontology/2\",\"scope_types\":{\"catalog\":{\"node_type\":\"x\",\"active\":{\"status_categories\":[\"started\"]}}}}", ".status_categories", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := e2Compile([]byte(tc.input), tc.receipt); err == nil || !strings.Contains(err.Error(), tc.path) {
+				t.Fatalf("want error at %s: %v", tc.path, err)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, input, epoch, path string }{
+		{"unsupported source section", strings.Replace(string(e2JSON(DefaultDocument())), "\"statuses\":", "\"edge_kinds\":{},\"statuses\":", 1), "unmarked", ".edge_kinds"},
+		{"unconsumed source option", strings.Replace(string(e2JSON(DefaultDocument())), "\"name\":\"Issue\"", "\"archived\":false,\"name\":\"Issue\"", 1), "unmarked", "unconsumed"},
+		{"ambiguous epoch", string(e2JSON(DefaultDocument())), "", "field_epoch"},
+		{"duplicate source member", strings.Replace(string(e2JSON(DefaultDocument())), "\"statuses\":", "\"statuses\":{},\"statuses\":", 1), "unmarked", ".statuses"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := e2Translate([]byte(tc.input), tc.epoch); err == nil || !strings.Contains(err.Error(), tc.path) {
+				t.Fatalf("want error at %s: %v", tc.path, err)
+			}
+		})
+	}
+	t.Logf("target refusals=%d source refusals=4", len(cases))
+}

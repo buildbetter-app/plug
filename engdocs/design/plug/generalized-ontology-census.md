@@ -43,7 +43,7 @@ discriminator. A same-spelled local ID cannot satisfy an external dependency.
 
 | Surface | Behavior at the audited commit | Source |
 |---|---|---|
-| Link admission | One relation per typed source/target pair across kinds. Kind replacement requires unlink. Typed properties and metadata have separate update rules. Local self-links refuse. Existing endpoints are required for every local kind. An opaque custom relation is schedulingly inert. | `pipeline/prepare.go` link/unlink, `pipeline/dependency.go`, `model/changes.go` |
+| Link admission | One relation per typed source/target pair across kinds. Kind replacement requires unlink. Typed properties and metadata have separate update rules. Local self-links refuse. Existing endpoints are required for every local kind. An opaque custom relation is inert for scheduling. | `pipeline/prepare.go` link/unlink, `pipeline/dependency.go`, `model/changes.go` |
 | Hierarchy | Single logical parent, ordered detach/reparent, independent child-ID allocation. A property-bearing retained link and parent metadata have distinct representations. A parent change does not move the child's scope. | `pipeline/hierarchy.go`, `prepare.go`, `service/hierarchy_guards.go` |
 | Cycle and ancestry admission | Acyclic **union** of Parent, local `parent-child`, `blocks` and `conditional-blocks`. Separately, links of kinds `blocks`, `conditional-blocks` and `waits-for` cannot join ancestor and descendant in either direction. Hard deletion checks surviving incoming references and outgoing links. | `pipeline/graph_validation.go`, `blocking_hierarchy.go`, `hierarchy_indexed_graph.go` |
 | Cycle reporting | Base reporting traverses local blocks and conditional blocks. Optional tracks can complete a return path through a blocking edge. A pure tracks loop is excluded. Reporting redacts hidden positions and uses its own scope and counting rules. | `service/cycles.go`, `cycles_workflow*.go`, `storage/sourceindex/cycle_topology.go` |
@@ -62,7 +62,7 @@ distinguishable from a complete group containing zero children.
 | Input | Ordinary ready and transition checks | Blocked report / direct verdict |
 |---|---|---|
 | `blocks` | Satisfied by T. External or unavailable target cannot discharge it. | Blocked can count an unresolved reason. Direct verdict distinguishes unknown. |
-| `conditional-blocks` | Satisfied by F. A terminal success, cancel or native done/failure does not discharge the condition. | An unsatisfying terminal target can still be a display reason. Audit emits condition-change data. |
+| `conditional-blocks` | Satisfied by F. A terminal success, cancel or native done/success does not discharge the condition. | An unsatisfying terminal target can still be a display reason. Audit emits condition-change data. |
 | `waits-for`, no typed predicate | T(spawner) OR every direct child terminal. An empty set satisfies. | Direct verdict has the spawner shortcut. Blocked applies the child test and independently decides whether to show a spawner. An open spawner can be displayed for a satisfied wait, a terminal one omitted for an unsatisfied wait. |
 | `waits-for`, typed predicate | `(!O || (any_children && C)) && (!also_blocks || T(spawner))`. Both parent representations contribute children. | Direct verdict may return unknown for incomplete child facts. The independent spawner display rule still applies. |
 | Manual and inherited blockage | Boolean `fields.blocked` excludes subject and ready ancestors. A direct close guard sees subject and direct blocker facts. A direct claim also checks ancestors. Ready rejects an external parent on the subject. Ready walks past terminal ancestors, ignoring their blocker links while retaining their manual blocked check. | Blocked excludes literal `pinned` and terminal subjects, ignores the manual field as a direct reason, and propagates blocked seeds through hierarchy. Direct display reasons take precedence over parent fallback. Get has its own field/provider projection. |
@@ -108,7 +108,7 @@ and both scoped graph and query performance targets in `//internal/integration/s
 | Guard vocabulary | Field presence, typed equality, fixed template, direct open children, blockers, evidence kinds, resolved gate kinds, permission. Missing observations refuse a guard. Typed comparison uses final owned/defaulted fields. Transition permission uses the trusted actual from/to, method, scope and resource. Fixed-policy authority is method-specific. The wire has no free choice of transition intent via fields. `ontology/runtime.go`, `service/hierarchy_guards.go`, `server/authzrpc/lifecycle.go`. |
 | Ordinary fields | Primitive domains string, strings, enum, boolean, integer, number. Numeric bounds are signed integer bounds. Typed field ownership must be an admitted mutator, missing owner degrades writes. Status/type/project/metadata/id and special await names are reserved in the field schema. Stored body also carries parent and metadata, links, comments, attachments, lease, archive and lifecycle members. `ontology/{compile,check,schema}.go`, `recordimage/document.go`. |
 | Await | Permitted independent of type or resolver. `await_type` ≤32 Unicode scalars and `timeout` nonnegative signed int64 nanoseconds are create-only, including same-value touches. `await_id` ≤255 scalars. Ordered `waiters` preserves duplicates, up to 65,535 encoded JSON bytes, explicit public null normalizes to empty. Both per-operation and final validation apply. `ontology/await_members.go`, `service/await_members.go`. |
-| Gate | Five distinguished names are `gate_kind`, `gate_state`, `gate_approvals`, `gate_approval_count`, `gate_details`. Gate settlement dispatches by method and resulting state. List uses literal type gate, hides the close-slot status by default, zero limit means unlimited, and check filters await type **after** the limit. `ontology/{gate,runtime}.go`, `service/{gate,gate_listing,ontology}.go`. |
+| Gate | Five distinguished names are `gate_kind`, `gate_state`, `gate_approvals`, `gate_approval_count`, `gate_details`. Gate settlement dispatches by method and resulting state. List uses literal type gate, hides the close-slot status by default, zero limit means unlimited, and the CLI check operation uses the await-type filter of `gate.list` **after** the limit. `ontology/{gate,runtime}.go`, `service/{gate,gate_listing,ontology}.go`. |
 | Registered callbacks | Manifest supplies phase, read/own maximums, dataflow order, field masking and time budget. Core validates final proposals after mutators. Validating-pre adapters and planner manifests already have routing/coverage semantics of their own. The live writer's final timestamps/leases follow validation. Post failures produce warnings after commit. `pipeline/{apply,callbacks}.go`, `server/pluginhost/{load,adapters,fields}.go`, `ontologymigration/planner.go`. |
 
 ## Identity, policy and gates
@@ -116,7 +116,7 @@ and both scoped graph and query performance targets in `//internal/integration/s
 | Boundary | Source behavior |
 |---|---|
 | Verified identity | The wire model carries kind/id and optional sponsor/caveats. Six kinds are anonymous, user, agent, service, plugin and system. Authn admits a narrower public actor/sponsor shape than the historical gate evaluator. No-provider admission yields a single anonymous caller on loopback. A scoped token requires an installed authorizer. Host-deputy and system identities have trusted origins. `model/principal.go`, `server/authn/{authn,session}.go`. |
-| Presence | OIDC interactive user sessions can be checked for liveness. API-key authentication does not supply that proof. Ordinary manual gate approval does not require an interactive session. Anonymous ontology apply accepts an echo of the plan digest. Authenticated apply checks the live user and proof fields. A5's operation-bound one-use proof protocol has broader obligations. `plugins/authnoidc/session.go` under `internal`, `server/ontologyrpc/bind.go`. |
+| Presence | OIDC interactive user sessions can be checked for liveness. API-key authentication does not supply that proof. Ordinary manual gate approval does not require an interactive session. Anonymous ontology apply accepts an echo of the plan digest. Authenticated apply checks the live user and proof fields. A5's operation-bound one-use proof protocol has broader obligations. `internal/plugins/authnoidc/session.go`, `server/ontologyrpc/bind.go`. |
 | Finite policy | `SubjectRef` accepts user/team. Actions read, modify, importBulkHistory, transition and override_guard, resources bead/project/history, grant scopes authority/team/project/node. Prepared expressions support true/false, AND/OR, principal/sponsor kind, grant, active project and one-hop team involvement. Installed chain defaults deny, forbid wins, restrictions intersect. A pass alone grants nothing. `authz/{types,filter,chain,prepared}.go`. |
 | Grants and callers | Fixed tuple set admits user-admin at authority, user-member at team and user/team-involved at project/node. Chain method allowlist is exact. Actor and sponsor caveats intersect across actions, refs, projects and scopes, including empty sets. Registration, typed membership and live activity are independent checks. The stock checker can bind host-supplied facts and a default caller epoch. MutableFacts fences replacement with a derived revision. Generic selection on SQL drivers and the narrow certified Ready path have different capabilities. `internal/plugins/authzfixed`, `server/authzrpc/{authority,authzrpc,scope,slice,checker,ready_compiled}.go` under `internal`. |
 | Manual counts | Minimum positive uint32, default one. Humans collapse a user to itself or an agent/service to the terminal user sponsor. Principals count executing identities, including plugin and excluding system. Anonymous canonicalizes to one and cannot contribute at a multi-approval threshold. Receipt replay precedes live terminal-state evaluation. A duplicate on a recovered pending image can settle it without an additional approval event. `ontology/gate.go`, `pipeline/gate.go`, `service/gate.go`. |
@@ -197,3 +197,33 @@ three Go packages passed with `go test -count=1`. These checks exercise the
 existing compiler and evaluators. Generalized compilation, native replay and
 Q4/Q5/Q6 performance require their own candidate receipts. The historical A5
 measured workload missed its latency budgets on both engines.
+
+### Route-specific source checks
+
+The stock domain service exposes gate approval and report for installed gate
+kinds. The finite-policy registry exposes gate listing. The CLI's gate check
+uses the await-type projection of the gate.list RPC. A resolved gate produces
+no live GuardFacts.Gates value for a different node's transition at this pin.
+Explicit close selectors, even one equal to the default, refuse under the
+installed lifecycle policy. All four await members pass final create validation
+and refuse CreationFields in certified identity preallocation. Their declaration
+is reserved in the legacy schema.
+
+The selected G1 and B08 Bazel targets passed on draft commit
+`87b5f9123dc05064a76a59af32221c69767d5bee`, whose runtime sources equal the
+census pin. The B08 log lists memory, SQLite and PostgreSQL. A separate Go
+overlay probe exercised the two await evaluators under both source editions.
+See `server/authzrpc/checker.go` at the explicit close check,
+`service/ontology.go` in the guard observation path, and
+`service/creation_identity.go` at `CreationFields`.
+
+### Named view projections and marked local opening
+
+`internal/core/viewops/service.go:657` accepts only type grouping with
+explicit fields for summaries. `supportedSort` at 705 is a closed list, and
+`supportedField` accepts only title, description and status below
+`fields.*`, alongside whole-envelope projections. `viewops/run.go` separately
+parses the finite scalar query. Rename tests for generic fields must cover
+each entry. `internal/cli/local.go:193` refuses a migrated scope epoch and
+directs the caller to the configured server. Existing local auto-creation
+and the proposed explicit edition-2 initializer have different contracts.
