@@ -251,6 +251,8 @@ type want struct {
 	anyEvents bool
 	// guard is a required details.violations[].guard.
 	guard string
+	// hint is a required error.data.hint, matched exactly.
+	hint string
 }
 
 func refusal(code string) want { return want{outcome: refuses, codes: []string{code}} }
@@ -258,6 +260,8 @@ func refusal(code string) want { return want{outcome: refuses, codes: []string{c
 func (w want) with(details object) want { w.details = details; return w }
 
 func (w want) violating(guard string) want { w.guard = guard; return w }
+
+func (w want) hinting(hint string) want { w.hint = hint; return w }
 
 // step sends one request and asserts its fixture-authored effect against the
 // complete durable state before and after. Its verdict is its own: RED when
@@ -275,10 +279,14 @@ func (f *fixture) step(c call, w want) reply {
 			verdict = "RED"
 			f.redSteps = append(f.redSteps, c.step)
 		}
-		f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": c.step, "method": c.method,
+		line := object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": c.step, "method": c.method,
 			"principal": c.by, "kind": w.outcome, "expected_codes": w.codes, "expected_details": w.details, "expected_guard": w.guard, "expected_events": w.events,
 			"observed_code": r.code, "observed_details": errorDetails(r), "replayed": r.replayed,
-			"head_before": before.Meta.Head, "head_after": after.Meta.Head, "changesets": newChangesets(before, after), "verdict": verdict})
+			"head_before": before.Meta.Head, "head_after": after.Meta.Head, "changesets": newChangesets(before, after), "verdict": verdict}
+		if w.hint != "" {
+			line["expected_hint"], line["observed_hint"] = w.hint, errorHint(r)
+		}
+		f.record("steps.jsonl", line)
 	}()
 	if c.key != "" {
 		f.track(c.by, c.method, c.key)
@@ -350,6 +358,13 @@ func errorDetails(r reply) map[string]any {
 	return r.err.Data.Details
 }
 
+func errorHint(r reply) string {
+	if r.err == nil {
+		return ""
+	}
+	return r.err.Data.Hint
+}
+
 func (f *fixture) checkRefusal(c call, r reply, w want, before, after durableState) {
 	f.t.Helper()
 	if r.code == "" || len(r.result()) != 0 || r.replayed {
@@ -369,6 +384,9 @@ func (f *fixture) checkRefusal(c call, r reply, w want, before, after durableSta
 	}
 	if w.guard != "" && !violates(details, w.guard) {
 		f.t.Fatalf("%s: details carry no violation of guard %q (details %v)", c.step, w.guard, details)
+	}
+	if w.hint != "" && errorHint(r) != w.hint {
+		f.t.Fatalf("%s: error.data.hint = %q, want %q", c.step, errorHint(r), w.hint)
 	}
 	f.sameState(c.step, before, after)
 	if c.key != "" {

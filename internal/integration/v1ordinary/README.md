@@ -25,7 +25,7 @@ policy.
 | `O5-protected-fields` | `o5_protected_fields_test.go` | I |
 | `O4-generated-gate/N` | `profile_n_test.go` | N (subjects created on I, attacks on N) |
 | `O5-protected-fields/N` | `profile_n_test.go` | N (subject created on I, attacks on N) |
-| `O6-fixed-reads/I` | `o6_fixed_reads_test.go` | I (Q4, Q5 claim/null, Q6; the profile V1 qualifies Q5 on) |
+| `O6-fixed-reads/I` | `o6_fixed_reads_test.go` | I (Q4, Q5 claim/null; the profile V1 qualifies Q5 on. Q6 is only the countOnly total plus the unmarked `groupByType` refusal; the grouped count is `NOT_RUN`) |
 | `O6-fixed-reads/L` | `o6_fixed_reads_test.go` | L (Q5 recorded literally: RED, pre-existing predecessor behavior) |
 
 **Profile N** (owner request 2026-12-02) is the stock no-authorizer ordinary
@@ -60,6 +60,15 @@ the public wire (for example the `protected_relation` link refusal and the
 `tx.apply` touch-then-restore rule, both refused first by authorization
 because CP7 grants no principal a link or `tx.apply` patch) is recorded as a
 `NOT_RUN` step and in the cell's `not_run` list with its unit coverage.
+
+Q6 on Profile I is not the V0 grouped count. The unmarked catalog strips
+`bead.ready` `groupByType` and `authzrpc.New` binds no `view.run`, so the host
+serves no grouped count. `O6-fixed-reads/I` therefore runs the ungrouped
+`countOnly` total and the `invalid_params` refusal of `groupByType` (hint
+`unknown parameter "groupByType"`), and records
+`o6-q6-grouped-count-at-public-wire` as `NOT_RUN`. The substitute coverage is
+the V0 CP7 `viewops` grouped count (V0-Q1/V0-Q2) and the integrated
+V-REL-q4-q5-q6 `view.run` type summary.
 
 `pool_regression_test.go` is an engine-level PostgreSQL regression, not a
 cell: with every general pool connection but two held by pinned readers, a

@@ -13,15 +13,18 @@ import (
 )
 
 // TestO6FixedReadsI (cell O6-fixed-reads/I): on Profile I, the V1 host
-// without the User-close lifecycle policy, the V0 fixed-policy query
+// without the User-close lifecycle policy, the V0 fixed-policy Q4 and Q5
 // baselines hold through the public route: Q4 bead.ready pages under real
 // User read authority over issues an authenticated sponsored Agent created;
-// Q6 is the positive countOnly total plus the typed invalid_params refusal of
-// groupByType on the unmarked store (the catalog removes it); Q5
-// bead.claimNext by a sponsored Agent claims, then returns a durable null
-// that replays. Profile I is the profile V1 qualifies Q5 on (owner decision
-// 2026-12-02); it is not a substitute for the Profile L result, which
-// O6-fixed-reads/L records separately. Nothing is retried.
+// Q5 bead.claimNext by a sponsored Agent claims, then returns a durable null
+// that replays. Q6 on Profile I is only the positive ungrouped countOnly
+// total plus the typed invalid_params refusal of groupByType on the unmarked
+// store (the catalog removes it); it is not the V0 grouped count. This host
+// serves no grouped count (no groupByType, no view.run), so the cell records
+// the grouped count NOT_RUN with its substitute coverage. Profile I is the
+// profile V1 qualifies Q5 on (owner decision 2026-12-02); it is not a
+// substitute for the Profile L result, which O6-fixed-reads/L records
+// separately. Nothing is retried.
 func TestO6FixedReadsI(t *testing.T) { runCell(t, cellO6I, testO6FixedReads) }
 
 // TestO6FixedReadsL (cell O6-fixed-reads/L): on Profile L, the same
@@ -99,7 +102,8 @@ func testO6FixedReads(f *fixture) {
 		f.t.Fatalf("Agent ready page = %v next=%q, want empty", items, next)
 	}
 
-	// Q6: positive countOnly total, then the typed groupByType refusal.
+	// Q6 on Profile I: the positive ungrouped countOnly total, then the typed
+	// groupByType refusal of the unmarked catalog.
 	countReply := f.read("q6-count-only", reader, "bead.ready", object{"countOnly": true, "limit": 1000})
 	var count map[string]json.RawMessage
 	if err := json.Unmarshal(countReply.result(), &count); err != nil {
@@ -122,7 +126,13 @@ func testO6FixedReads(f *fixture) {
 			f.t.Fatalf("Q6 countOnly emitted %s", member)
 		}
 	}
-	f.refuse("q6-group-by-type-unmarked", reader, "bead.ready", object{"countOnly": true, "groupByType": true}, "", refusal("invalid_params"))
+	f.refuse("q6-group-by-type-unmarked", reader, "bead.ready", object{"countOnly": true, "groupByType": true}, "",
+		refusal("invalid_params").hinting(`unknown parameter "groupByType"`))
+	// The V0 Q6 baseline is a grouped count. This host serves none, so the
+	// total and the refusal above qualify no grouped count.
+	f.notRun("o6-q6-grouped-count-at-public-wire",
+		"the unmarked catalog strips bead.ready groupByType and authzrpc.New binds no view.run, so Profile I serves no grouped count",
+		"V0 CP7 viewops grouped count (V0-Q1/V0-Q2); integrated V-REL-q4-q5-q6 view.run type summary")
 
 	// Q5: the sponsored Agent claims the selected issue, then the same
 	// selector is exhausted and returns a durable null that replays.
