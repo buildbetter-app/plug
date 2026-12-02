@@ -838,13 +838,29 @@ def c4_wire(cwd, source):
         history_reply = peer.call("ontology.history", {"after": 0, "_meta": meta}, errors="*", step="ontology-history")
         history_exchange = peer.last_exchange
         source_history = history_reply.get("result")
+        floor_reply, floor_exchange = None, None
+        refusal = history_reply.get("error", {}).get("data", {})
+        if refusal.get("code") == "cursor_expired" and isinstance(refusal.get("details", {}).get("floor"), int):
+            # A restored store keeps history from its floor. Read the route at
+            # the floor to record what it can still return.
+            floor_reply = peer.call("ontology.history", {"after": refusal["details"]["floor"], "_meta": meta}, errors="*",
+                                    step="ontology-history-at-floor")
+            floor_exchange = peer.last_exchange
     with host(cwd, "verify", db, "stored") as peer:
         after = json.loads((cwd / "verify.binding.json").read_bytes())["head"]
     require(str(before) == str(after), {"headBefore": before, "headAfter": after})
     require(version is not None, {"historyGet": version_reply})
-    require(source_history is not None, {"ontologyHistory": history_reply})
-    r1 = [row for row in source_history["revisions"] if str(row.get("revision")) == "1"]
-    if r1:
+    r1 = [row for row in source_history["revisions"] if str(row.get("revision")) == "1"] if source_history is not None else []
+    if source_history is None:
+        require(floor_reply is not None and "result" in floor_reply, {"ontologyHistory": history_reply, "atFloor": floor_reply})
+        restore = {"returned": False,
+                   "refusal": {"after": 0, "code": refusal.get("code"), "details": refusal.get("details")},
+                   "atFloor": {"after": refusal["details"]["floor"],
+                               "revisionsReturned": [row.get("revision") for row in floor_reply["result"]["revisions"]],
+                               "responseSha256": sha(floor_exchange["response"].encode())},
+                   "note": "r1 is not publicly returned by ontology.history on this fixture: the native restore retains history "
+                           "from floor 1, so after=0 refuses cursor_expired and after>=1 excludes r1. No inference about other routes."}
+    elif r1:
         entry = r1[0]
         restore = {
             "returned": True,
