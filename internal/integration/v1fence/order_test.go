@@ -269,16 +269,19 @@ func TestF5Orderings(t *testing.T) {
 			}
 			var commit struct {
 				Results []struct {
-					ID string `json:"id"`
+					Ref struct {
+						ID string `json:"id"`
+					} `json:"ref"`
 				} `json:"results"`
 			}
-			if json.Unmarshal(call.Reply.Result, &commit) != nil || len(commit.Results) != 1 {
+			if json.Unmarshal(call.Reply.Result, &commit) != nil || len(commit.Results) != 1 || commit.Results[0].Ref.ID == "" {
 				t.Fatalf("(a commit) receipt: %s", call.Reply.Result)
 			}
-			if !beadExists(t, h, commit.Results[0].ID) {
-				t.Fatalf("(a commit) committed bead %s is missing", commit.Results[0].ID)
+			id := commit.Results[0].Ref.ID
+			if !beadExists(t, h, id) {
+				t.Fatalf("(a commit) committed bead %s is missing", id)
 			}
-			results["a-commit"] = map[string]any{"frame": info, "stop": stop, "receipt": call.Body, "bead": commit.Results[0].ID}
+			results["a-commit"] = map[string]any{"frame": info, "stop": stop, "receipt": call.Body, "bead": id}
 		}
 
 		// (b) commit staged before the stop: zero stale commits and zero

@@ -264,7 +264,7 @@ func TestF4Stop(t *testing.T) {
 
 		// 6. Readability of the event log after stops.
 		h.renew()
-		list := c.call(bystander, "bystander", "event.list", map[string]any{"filter": map[string]any{}}, nil)
+		list := c.call(bystander, "bystander", "event.list", map[string]any{"filter": map[string]any{}, "limit": 100}, nil)
 		if list.Status != http.StatusOK || list.Reply.Error != nil {
 			t.Fatalf("event.list after stops: %s", describe(list))
 		}
