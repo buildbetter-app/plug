@@ -23,8 +23,36 @@ policy.
 | `O3-permits` | `o3_permits_test.go` | I (CP7-alone control: same profile without the extension) |
 | `O4-generated-gate` | `o4_generated_gate_test.go` | I |
 | `O5-protected-fields` | `o5_protected_fields_test.go` | I |
+| `O4-generated-gate/N` | `profile_n_test.go` | N (subjects created on I, attacks on N) |
+| `O5-protected-fields/N` | `profile_n_test.go` | N (subject created on I, attacks on N) |
 | `O6-fixed-reads/I` | `o6_fixed_reads_test.go` | I (Q4, Q5 claim/null, Q6; the profile V1 qualifies Q5 on) |
 | `O6-fixed-reads/L` | `o6_fixed_reads_test.go` | L (Q5 recorded literally: RED, pre-existing predecessor behavior) |
+
+**Profile N** (owner request 2026-12-02) is the stock no-authorizer ordinary
+binding (`host_profile_n_test.go`): the authn-only composition of
+`internal/integration/apikey.New` (`pipeline.Writer` and `service.Service`
+bound by `rpc.BindService`, `rpc.New` in authenticated mode, API-key
+authentication, no authorizer) over the same store, installed catalog and V1
+edition-2 layer, with its ontology audit and no host extension. The authority
+spec (section 1) names this authn-only predecessor, next to the fixed-policy
+one, as an authenticated-compatibility composition. It was chosen over a fixed
+host with an explicit finite permit for these methods: the V1 permit
+component has only create, typed-transition and attest tuples and is consulted
+only by typed decisions, so it never widens an untyped route, and widening CP7
+itself would change the predecessor's fixed policy. With no authorizer nothing
+narrows, so every refusal on N comes from the Writer.
+
+Without an installed authorizer, authn refuses every scoped principal,
+including every Agent, so the /N cells write as the named User
+`user:v1-owner`. Their guarded subjects are created first on Profile I by the
+permitted Agent author, so every sealed duty is the verified author. On
+Profile I, CP7 grants no `bead.link`, `bead.unlink` or `tx.apply` patch, so
+authorization refuses those first and O4/O5 keep recording the protection
+behind it as NOT_RUN. On Profile N those methods reach the Writer (positive
+controls prove it), so the /N cells show the Writer's own protection on the
+wire, with complete store digests unchanged by every refusal. No
+authorization can widen what the Writer refuses, so a protection that holds
+with no authorizer holds under every authorizer.
 
 No cell retries a request. A refusal step names exactly one designed code
 and always runs its details check; a designed check this host cannot reach on

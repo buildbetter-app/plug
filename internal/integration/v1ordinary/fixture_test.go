@@ -264,6 +264,11 @@ type hostOptions struct {
 	Extensions bool
 	// Lifecycle installs the exact User-close lifecycle policy.
 	Lifecycle bool
+	// NoAuthorizer composes Profile N instead of authzrpc.New: the stock
+	// no-authorizer ordinary binding (the authn-only apikey.New composition)
+	// over the same catalog and V1 layer (bindNoAuthorizer). Extensions and
+	// Lifecycle do not apply to it.
+	NoAuthorizer bool
 }
 
 // Host profiles (owner decision 2026-12-02). Profile I is the V1 host
@@ -271,9 +276,18 @@ type hostOptions struct {
 // and null) and Q6 qualify there. Profile L is the same composition plus that
 // policy: O2's close alias runs there, and O6's Q5 is recorded literally on
 // it. Every evidence line names the profile.
+//
+// Profile N (owner request 2026-12-02) is the stock no-authorizer ordinary
+// binding (the authn-only apikey.New composition) over the same store,
+// catalog and V1 edition-2 layer. The /N cells
+// create their guarded subjects on Profile I (the permitted author, so every
+// sealed duty is the verified author) and then rebind the same store to
+// Profile N, where bead.link, bead.unlink and tx.apply patches reach the
+// Writer, so the Writer's own protection is shown on the public wire.
 var (
 	profileI = hostOptions{Extensions: true, Lifecycle: false}
 	profileL = hostOptions{Extensions: true, Lifecycle: true}
+	profileN = hostOptions{NoAuthorizer: true}
 )
 
 // cellProfiles selects the binding profile of each cell; the default is I.
@@ -286,8 +300,12 @@ func profileFor(cell string) hostOptions {
 	return profileI
 }
 
-// profileName is "L" with the lifecycle policy and "I" without it.
+// profileName is "N" for the no-authorizer binding, "L" with the lifecycle
+// policy and "I" without it.
 func profileName(options hostOptions) string {
+	if options.NoAuthorizer {
+		return "N"
+	}
 	if options.Lifecycle {
 		return "L"
 	}
@@ -299,6 +317,10 @@ func profileName(options hostOptions) string {
 // Hierarchy, and optionally the lifecycle policy and spec.Extensions. It
 // serves the real handler on a loopback listener.
 func (f *fixture) bind(options hostOptions) {
+	if options.NoAuthorizer {
+		f.bindNoAuthorizer(options)
+		return
+	}
 	f.t.Helper()
 	facts, err := authzrpc.NewMutableFacts(f.facts)
 	if err != nil {

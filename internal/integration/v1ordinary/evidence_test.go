@@ -27,9 +27,22 @@ const (
 	cellO5  = "O5-protected-fields"
 	cellO6I = "O6-fixed-reads/I"
 	cellO6L = "O6-fixed-reads/L"
+	cellO4N = "O4-generated-gate/N"
+	cellO5N = "O5-protected-fields/N"
 )
 
-var cellIDs = []string{cellO1, cellO2, cellO3, cellO4, cellO5, cellO6I, cellO6L}
+var cellIDs = []string{cellO1, cellO2, cellO3, cellO4, cellO4N, cellO5, cellO5N, cellO6I, cellO6L}
+
+// testedProfiles names the profile a cell qualifies when it differs from the
+// profile it binds first: the /N cells set up on Profile I and test on N.
+var testedProfiles = map[string]hostOptions{cellO4N: profileN, cellO5N: profileN}
+
+func testedProfile(cell string) hostOptions {
+	if profile, ok := testedProfiles[cell]; ok {
+		return profile
+	}
+	return profileFor(cell)
+}
 
 // cellFile is the per-cell evidence file name; cell IDs may contain "/".
 func cellFile(cell string) string { return strings.ReplaceAll(cell, "/", "_") + ".json" }
@@ -153,8 +166,8 @@ func runCell(t *testing.T, cell string, run func(*fixture)) {
 		})
 		result := cellResult{Cell: cell, Engine: name, Status: "PASS", Proof: "public-wire loopback HTTP", Started: started, Finished: time.Now().UTC()}
 		if f != nil {
-			result.Host, result.Steps, result.RedSteps, result.Deviations = "v1-profile-"+profileName(profileFor(cell)), f.steps, f.redSteps, f.deviations
-			result.Profile, result.NotRun = profileName(profileFor(cell)), f.notRunChecks
+			result.Host, result.Steps, result.RedSteps, result.Deviations = "v1-profile-"+profileName(testedProfile(cell)), f.steps, f.redSteps, f.deviations
+			result.Profile, result.NotRun = profileName(testedProfile(cell)), f.notRunChecks
 		}
 		switch {
 		case !ok:

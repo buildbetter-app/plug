@@ -379,6 +379,17 @@ func (f *fixture) checkRefusal(c call, r reply, w want, before, after durableSta
 	}
 }
 
+// chainMatches reports whether a committed changeset or event records the
+// authorization chain of the composed host: exactly the fixed CP7 component
+// on the V1 hosts (Profiles I and L), and no component on Profile N, whose
+// stock no-authorizer binding installs no authorizer.
+func (f *fixture) chainMatches(chain []string) bool {
+	if f.composed.NoAuthorizer {
+		return len(chain) == 0
+	}
+	return reflect.DeepEqual(chain, []string{"authz/fixed"})
+}
+
 // checkWrite requires exactly one new changeset at head+1 by the
 // authenticated principal with the step's key, canonical provenance on every
 // event, no rewritten history and a final receipt equal to the response.
@@ -403,14 +414,14 @@ func (f *fixture) checkWrite(c call, r reply, w want, before, after durableState
 	}
 	change := after.Changesets[len(after.Changesets)-1]
 	if change.Revision != commit.Revision || !reflect.DeepEqual(change.Principal, c.by) || change.IdempotencyKey != c.key ||
-		!reflect.DeepEqual(change.Chain, []string{"authz/fixed"}) {
+		!f.chainMatches(change.Chain) {
 		f.t.Fatalf("%s: changeset principal/key/chain differ: principal=%+v key=%q chain=%v", c.step, change.Principal, change.IdempotencyKey, change.Chain)
 	}
 	types := []model.DurableEventType{}
 	for i, event := range change.Events {
 		types = append(types, event.Type)
 		if event.Provenance.Method != c.method || event.Provenance.Cause.Root != c.key || event.Index.String() != strconv.Itoa(i) ||
-			!reflect.DeepEqual(event.Provenance.Chain, []string{"authz/fixed"}) {
+			!f.chainMatches(event.Provenance.Chain) {
 			f.t.Fatalf("%s: event %d provenance method=%q root=%q chain=%v", c.step, i, event.Provenance.Method, event.Provenance.Cause.Root, event.Provenance.Chain)
 		}
 	}
