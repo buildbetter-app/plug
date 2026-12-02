@@ -1,0 +1,27 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "fixtures_test",
+    srcs = ["fixtures_test.go"],
+    size = "medium",
+    tags = ["local", "manual"],
+    deps = [
+        "//internal/cli",
+        "//internal/client",
+        "//internal/core/dumpformat",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/restore",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/server/authn",
+        "//internal/server/composition",
+        "//internal/storage/driver",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
