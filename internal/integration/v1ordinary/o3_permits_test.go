@@ -21,12 +21,12 @@ func testO3Permits(f *fixture) {
 	digest := artifactDigest("o3-release")
 	releaseKey := key(f.cell + "/release")
 
-	f.rebind(hostOptions{Extensions: false, Lifecycle: true})
+	f.rebind(hostOptions{Extensions: false, Lifecycle: profileI.Lifecycle})
 	f.refuse("o3-cp7-alone-release-create", author, "bead.create", releaseFields(digest, nil), releaseKey, refusal("forbidden"))
 	f.refuse("o3-cp7-alone-brief-create", author, "bead.create", object{"type": typeBrief, "fields": object{"approved_text": true}}, key(f.cell+"/cp7-brief"), refusal("forbidden"))
 	f.refuse("o3-cp7-alone-no-typed-route", author, "node.transition", transition("pl-00000000000000000000000000000000", "publish"), key(f.cell+"/cp7-transition"), refusal("method_not_found"))
 
-	f.rebind(installed)
+	f.rebind(profileI)
 	g := f.createRelease("o3-extension-release-create", digest, releaseKey)
 	f.requireNewGateKeys("o3-extension-release-create", g, f.lastBefore, f.lastAfter)
 

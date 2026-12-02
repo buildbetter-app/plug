@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,15 +20,19 @@ import (
 
 // Cell IDs of the V1 ordinary leaf.
 const (
-	cellO1 = "O1-brief"
-	cellO2 = "O2-close-alias"
-	cellO3 = "O3-permits"
-	cellO4 = "O4-generated-gate"
-	cellO5 = "O5-protected-fields"
-	cellO6 = "O6-fixed-reads"
+	cellO1  = "O1-brief"
+	cellO2  = "O2-close-alias"
+	cellO3  = "O3-permits"
+	cellO4  = "O4-generated-gate"
+	cellO5  = "O5-protected-fields"
+	cellO6I = "O6-fixed-reads/I"
+	cellO6L = "O6-fixed-reads/L"
 )
 
-var cellIDs = []string{cellO1, cellO2, cellO3, cellO4, cellO5, cellO6}
+var cellIDs = []string{cellO1, cellO2, cellO3, cellO4, cellO5, cellO6I, cellO6L}
+
+// cellFile is the per-cell evidence file name; cell IDs may contain "/".
+func cellFile(cell string) string { return strings.ReplaceAll(cell, "/", "_") + ".json" }
 
 type object = map[string]any
 
@@ -117,6 +122,7 @@ type cellResult struct {
 	Engine   string    `json:"engine"`
 	Status   string    `json:"status"`
 	Host     string    `json:"host,omitempty"`
+	Profile  string    `json:"profile,omitempty"`
 	Reason   string    `json:"reason,omitempty"`
 	Proof    string    `json:"proof,omitempty"`
 	Started  time.Time `json:"started"`
@@ -142,13 +148,14 @@ func runCell(t *testing.T, cell string, run func(*fixture)) {
 		})
 		result := cellResult{Cell: cell, Engine: name, Status: "PASS", Proof: "public-wire loopback HTTP", Started: started, Finished: time.Now().UTC()}
 		if f != nil {
-			result.Host, result.Steps, result.RedSteps, result.Deviations = f.spec.Name, f.steps, f.redSteps, f.deviations
+			result.Host, result.Steps, result.RedSteps, result.Deviations = "v1-profile-"+profileName(profileFor(cell)), f.steps, f.redSteps, f.deviations
+			result.Profile = profileName(profileFor(cell))
 		}
 		if !ok {
 			result.Status = "RED"
 			result.Reason = "an assertion failed; see steps.jsonl and the go test log"
 		}
-		if err := sink.save(filepath.Join("cells", cell+".json"), result); err != nil {
+		if err := sink.save(filepath.Join("cells", cellFile(cell)), result); err != nil {
 			t.Error(err)
 		}
 	}
@@ -165,7 +172,7 @@ func aggregateCells(root string) error {
 		}
 		cells := []cellResult{}
 		for _, cell := range cellIDs {
-			raw, err := os.ReadFile(filepath.Join(dir, "cells", cell+".json"))
+			raw, err := os.ReadFile(filepath.Join(dir, "cells", cellFile(cell)))
 			if errors.Is(err, fs.ErrNotExist) {
 				cells = append(cells, cellResult{Cell: cell, Engine: name, Status: "NOT_RUN", Reason: "not executed in this run"})
 				continue

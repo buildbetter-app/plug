@@ -123,7 +123,7 @@ func newFixture(t *testing.T, cell string, e engine, sink *evidence) *fixture {
 	}
 	f.seed()
 	f.keys = authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
-	f.bind(installed)
+	f.bind(profileFor(cell))
 	return f
 }
 
@@ -263,9 +263,33 @@ type hostOptions struct {
 	Lifecycle bool
 }
 
-// installed is the binding design's host: the V1 extensions (when the build
-// has them) and the User-close lifecycle policy.
-var installed = hostOptions{Extensions: true, Lifecycle: true}
+// Host profiles (owner decision 2026-12-02). Profile I is the V1 host
+// without the User-close lifecycle policy: the V1 cells and Q4, Q5 (claim
+// and null) and Q6 qualify there. Profile L is the same composition plus that
+// policy: O2's close alias runs there, and O6's Q5 is recorded literally on
+// it. Every evidence line names the profile.
+var (
+	profileI = hostOptions{Extensions: true, Lifecycle: false}
+	profileL = hostOptions{Extensions: true, Lifecycle: true}
+)
+
+// cellProfiles selects the binding profile of each cell; the default is I.
+var cellProfiles = map[string]hostOptions{cellO2: profileL, cellO6L: profileL}
+
+func profileFor(cell string) hostOptions {
+	if profile, ok := cellProfiles[cell]; ok {
+		return profile
+	}
+	return profileI
+}
+
+// profileName is "L" with the lifecycle policy and "I" without it.
+func profileName(options hostOptions) string {
+	if options.Lifecycle {
+		return "L"
+	}
+	return "I"
+}
 
 // bind composes the fixed host on the open store: production authzrpc.New
 // with API-key authentication, new MutableFacts, the installed catalog,
@@ -283,16 +307,14 @@ func (f *fixture) bind(options hostOptions) {
 		Ontology: service.NewOntology(f.spec.Snapshot.Effective),
 		Audit:    service.NewTrackedOntologyAudit(service.StaticOntologySource(ontologySource)),
 	}
-	name := f.spec.Name
+	name := "v1-profile-" + profileName(options)
 	if options.Extensions && f.spec.Extensions != nil {
 		config.Extensions = f.spec.Extensions()
 	} else if f.spec.Extensions != nil {
-		name = "cp7-alone"
+		name = "cp7-alone-profile-" + profileName(options)
 	}
 	if options.Lifecycle {
 		config.LifecyclePolicy = &authzrpc.LifecyclePolicyConfig{Ref: lifecyclePolicy}
-	} else {
-		name += "/without-lifecycle-policy"
 	}
 	app, err := authzrpc.New(f.ctx, config)
 	if err != nil {
@@ -308,7 +330,7 @@ func (f *fixture) bind(options hostOptions) {
 	m := f.meta()
 	line := object{"cell": f.cell, "engine": f.engine.name, "host": name, "listen": addr.String(), "store_id": m.StoreID,
 		"incarnation": m.Incarnation, "head": m.Head, "lease_epoch": f.lease.Epoch(), "extensions": len(config.Extensions),
-		"hierarchy": true, "lifecycle_policy": options.Lifecycle, "ontology_source": ontologySource.ID}
+		"hierarchy": true, "lifecycle_policy": options.Lifecycle, "profile": profileName(options), "ontology_source": ontologySource.ID}
 	if f.spec.Layer != nil {
 		line["edition2_layer_digest"] = f.spec.Layer.Digest
 	}

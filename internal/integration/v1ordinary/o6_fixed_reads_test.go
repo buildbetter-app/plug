@@ -12,25 +12,34 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 )
 
-// TestO6FixedReads: on the installed host, the V0 fixed-policy query
-// baselines still hold through the public route: Q4 bead.ready pages under
-// real User read authority over issues an authenticated sponsored Agent
-// created; Q6 is the positive countOnly total plus the typed invalid_params
-// refusal of groupByType on the unmarked store (the catalog removes it); Q5
+// TestO6FixedReadsI (cell O6-fixed-reads/I): on Profile I, the V1 host
+// without the User-close lifecycle policy, the V0 fixed-policy query
+// baselines hold through the public route: Q4 bead.ready pages under real
+// User read authority over issues an authenticated sponsored Agent created;
+// Q6 is the positive countOnly total plus the typed invalid_params refusal of
+// groupByType on the unmarked store (the catalog removes it); Q5
 // bead.claimNext by a sponsored Agent claims, then returns a durable null
-// that replays.
-//
-// The binding V1 host carries the User-close lifecycle policy that O2's
-// installed close authority needs. With it, the transition-permission
-// observer enforces the issue's Permission guard and lifecycle grants can only
-// name Users, so the V0 Q5 claim cannot match on that host (pre-existing V0
-// composition interaction, evidenced per request by the permission guard
-// violation). The cell therefore records the actual Q5 bead.claimNext on the
-// binding host literally and is RED when it does not match the V0 baseline.
-// As a separately recorded control, Q5 claim/null then runs on the same store
-// with the same composition rebuilt without the lifecycle policy, the shape of
-// the V0 Q5 baseline (b04). Nothing is retried.
-func TestO6FixedReads(t *testing.T) { runCell(t, cellO6, testO6FixedReads) }
+// that replays. Profile I is the profile V1 qualifies Q5 on (owner decision
+// 2026-12-02); it is not a substitute for the Profile L result, which
+// O6-fixed-reads/L records separately. Nothing is retried.
+func TestO6FixedReadsI(t *testing.T) { runCell(t, cellO6I, testO6FixedReads) }
+
+// TestO6FixedReadsL (cell O6-fixed-reads/L): on Profile L, the same
+// composition plus the User-close lifecycle policy that O2's close authority
+// needs, the V0 Q5 request is recorded literally. With the policy the
+// transition-permission observer enforces the stock issue's Permission
+// guard and lifecycle grants can only name Users, so the V0 Q5 claim does not
+// hold there; the cell is RED by design of the predecessor composition, which
+// V1 does not change. The direct claim of an equivalent candidate is recorded
+// as cause evidence. Nothing is retried.
+func TestO6FixedReadsL(t *testing.T) { runCell(t, cellO6L, testO6FixedReadsL) }
+
+func testO6FixedReadsL(f *fixture) {
+	a := f.createIssue("q5-create-binding-candidate", author, "Q5 Profile L candidate", 3)
+	f.q5BindingHost(object{"filter": object{"resources": []string{a}}})
+	f.refuse("q5-claim-refused-under-lifecycle-policy", worker, "bead.claim", object{"id": idRef(a)}, key(f.cell+"/q5-claim-under-policy"),
+		refusal("ontology_guard_failed").violating("permission"))
+}
 
 func testO6FixedReads(f *fixture) {
 	// Fixture-authored corpus: creation order b, a, c with priorities 1, 0, 2.
@@ -102,22 +111,6 @@ func testO6FixedReads(f *fixture) {
 		}
 	}
 	f.refuse("q6-group-by-type-unmarked", reader, "bead.ready", object{"countOnly": true, "groupByType": true}, "", refusal("invalid_params"))
-
-	// Q5 on the binding host: the actual V0 Q5 method on a dedicated
-	// candidate, recorded literally against the V0 baseline (a claim commit).
-	d := f.createIssue("q5-create-binding-candidate", author, "Q5 binding-host candidate", 3)
-	f.q5BindingHost(object{"filter": object{"resources": []string{d}}})
-	// Cause evidence: the installed User-close lifecycle policy configures the
-	// transition-permission observer, so the stock issue's Permission guard is
-	// enforced on todo -> in_progress, and a lifecycle grant can only name a
-	// User. The sponsored Agent's direct claim is refused with zero writes.
-	f.refuse("q5-claim-refused-under-lifecycle-policy", worker, "bead.claim", object{"id": idRef(a)}, key(f.cell+"/q5-claim-under-policy"),
-		refusal("ontology_guard_failed").violating("permission"))
-	// Q5 baseline shape: the V0 claim/null baseline (b04) has no lifecycle
-	// policy. Rebuild the same composition on the same store without it.
-	f.deviate("q5-host-without-lifecycle-policy", "control, not a substitute: Q5 claim/null runs on the same store and the same composition rebuilt without the User-close lifecycle policy; "+
-		"on the binding host the V0 Q5 baseline does not hold (step q5-claimnext-binding-host is RED; cause evidence step q5-claim-refused-under-lifecycle-policy), and the V0 Q5 baseline (b04) has no lifecycle policy")
-	f.rebind(hostOptions{Extensions: true, Lifecycle: false})
 
 	// Q5: the sponsored Agent claims the selected issue, then the same
 	// selector is exhausted and returns a durable null that replays.
@@ -193,7 +186,7 @@ func (f *fixture) claimImage(r reply, id string) {
 }
 
 // q5BindingHost sends the V0 Q5 request (bead.claimNext by the sponsored
-// Agent) once on the binding V1 host and records the observed outcome
+// Agent) once on the bound host (Profile L) and records the observed outcome
 // literally. The V0 baseline expects a claim commit; any other outcome marks
 // the step and the cell RED with its code, details, trace ID and elapsed
 // time, and a refusal must still have written nothing. It never retries and
@@ -201,7 +194,7 @@ func (f *fixture) claimImage(r reply, id string) {
 func (f *fixture) q5BindingHost(selector object) {
 	f.t.Helper()
 	f.steps++
-	c := call{step: "q5-claimnext-binding-host", by: worker, method: "bead.claimNext", params: selector, key: key(f.cell + "/q5-claimnext-binding-host")}
+	c := call{step: "q5-claimnext-profile-L", by: worker, method: "bead.claimNext", params: selector, key: key(f.cell + "/q5-claimnext-profile-L")}
 	f.track(c.by, c.method, c.key)
 	before := f.state()
 	r := f.send(c)
@@ -215,7 +208,7 @@ func (f *fixture) q5BindingHost(selector object) {
 		if r.err != nil {
 			trace = r.err.Data.TraceID
 		}
-		f.t.Errorf("%s: the V0 Q5 baseline expects a claim commit on the binding V1 host; observed code=%q null=%v details=%v (traceId %s, elapsed %s)",
+		f.t.Errorf("%s: the V0 Q5 baseline expects a claim commit; on Profile L observed code=%q null=%v details=%v (traceId %s, elapsed %s)",
 			c.step, r.code, r.isNull(), errorDetails(r), trace, r.elapsed())
 		if r.code != "" {
 			f.sameState(c.step, before, after)

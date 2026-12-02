@@ -7,24 +7,26 @@ evaluated through the fixed authorization chain, and the host-only generated
 gate on guarded creation. Each cell runs on disposable SQLite and PostgreSQL
 stores through loopback HTTP.
 
-## Cells
+## Cells and host profiles
 
-| Cell | File |
-|---|---|
-| `O1-brief` | `o1_brief_test.go` |
-| `O2-close-alias` | `o2_close_alias_test.go` |
-| `O3-permits` | `o3_permits_test.go` |
-| `O4-generated-gate` | `o4_generated_gate_test.go` |
-| `O5-protected-fields` | `o5_protected_fields_test.go` |
-| `O6-fixed-reads` | `o6_fixed_reads_test.go` |
+Two explicitly labelled host profiles per engine (owner decision
+2026-12-02): **Profile I** is the V1 host (`authzrpc.New` with
+`Extensions: [&authzrpc.V1OrdinaryExtension{Permits}]`, the edition-2 layer
+over the stock catalog, Hierarchy, `MutableFacts`, API keys) without the
+User-close lifecycle policy; **Profile L** is the same composition plus that
+policy.
 
-Every cell runs on the V1 extension host (`host_full_test.go`): `authzrpc.New`
-with `Extensions: [&authzrpc.V1OrdinaryExtension{Permits}]`, the edition-2
-layer over the stock catalog, the User-close lifecycle policy, Hierarchy,
-`MutableFacts` and API keys. O3's CP7-alone control rebuilds the same
-composition on the same store without the extension; O6's Q5 control
-rebuilds it without the lifecycle policy (recorded as a control; the binding
-host comparison is recorded literally). No cell retries a request.
+| Cell | File | Profile |
+|---|---|---|
+| `O1-brief` | `o1_brief_test.go` | I |
+| `O2-close-alias` | `o2_close_alias_test.go` | L (needs the installed close authority) |
+| `O3-permits` | `o3_permits_test.go` | I (CP7-alone control: same profile without the extension) |
+| `O4-generated-gate` | `o4_generated_gate_test.go` | I |
+| `O5-protected-fields` | `o5_protected_fields_test.go` | I |
+| `O6-fixed-reads/I` | `o6_fixed_reads_test.go` | I (Q4, Q5 claim/null, Q6; the profile V1 qualifies Q5 on) |
+| `O6-fixed-reads/L` | `o6_fixed_reads_test.go` | L (Q5 recorded literally: RED, pre-existing predecessor behavior) |
+
+No cell retries a request.
 
 Bazel target: `:v1ordinary_test`.
 
