@@ -147,6 +147,7 @@ type Binding struct {
 	Actor                model.PrincipalRef `json:"actor"`
 	Person               model.Ref          `json:"person"`
 	Issuer               string             `json:"issuer"`
+	Subject              string             `json:"subject"`
 	CredentialID         string             `json:"credentialId"`
 	CredentialGeneration uint64             `json:"credentialGeneration"`
 	SessionGeneration    uint64             `json:"sessionGeneration"`
@@ -159,7 +160,7 @@ func (b Binding) Validate() error {
 	for name, value := range map[string]string{
 		"store": b.Store, "incarnation": b.Incarnation, "installation": b.Installation,
 		"method": b.Method, "paramsDigest": b.ParamsDigest, "expectDigest": b.ExpectDigest,
-		"idempotencyKey": b.IdempotencyKey, "issuer": b.Issuer, "credentialId": b.CredentialID,
+		"idempotencyKey": b.IdempotencyKey, "issuer": b.Issuer, "subject": b.Subject, "credentialId": b.CredentialID,
 	} {
 		if strings.TrimSpace(value) == "" {
 			return fmt.Errorf("presence binding %s is required", name)
@@ -323,8 +324,12 @@ type Seam interface {
 	Check(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error)
 }
 
-// ChallengeRef derives the host-owned record ref of a challenge ID.
-func ChallengeRef(id string) model.Ref { return model.RefByKey(KeyPrefix + "challenge/" + id) }
+// ChallengeRef derives the host-owned record ref of a challenge ID. The key
+// is a digest, so a record key never reveals the opaque challenge handle.
+func ChallengeRef(id string) model.Ref {
+	sum := sha256.Sum256([]byte("challenge\x00" + id))
+	return model.RefByKey(KeyPrefix + "challenge/" + hex.EncodeToString(sum[:]))
+}
 
 // AuthenticatorRef derives the host-owned record ref of an enrolled WebAuthn
 // credential, keyed by installation, relying party and credential ID.

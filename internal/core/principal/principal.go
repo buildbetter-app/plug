@@ -213,9 +213,26 @@ type Lookup interface {
 	// Active=false and a Reason, and a nil error; storage failures return an
 	// error.
 	Resolve(ctx context.Context, snapshot Getter, verified Verified, now time.Time) (Caller, error)
-	// LockRequests returns the share locks a writer joins to its single
-	// sorted lock set (before Head) to recheck caller under its write fence.
-	LockRequests(verified Verified) ([]driver.LockRequest, error)
+	// LockRequests returns the share locks on the issuer, credential,
+	// binding and principal node records of a resolved caller. A writer
+	// joins them to its single sorted lock set (before Head) and calls
+	// Resolve again on its driver.WriteTx to recheck the caller under its
+	// write fence; a changed generation refuses the write.
+	LockRequests(caller Caller) ([]driver.LockRequest, error)
+}
+
+// CallerLockRequests is the default Lookup.LockRequests implementation.
+func CallerLockRequests(caller Caller) ([]driver.LockRequest, error) {
+	if caller.Installation == "" || !caller.Principal.IsID() {
+		return nil, fmt.Errorf("principal: caller is not resolved")
+	}
+	verified := Verified{Issuer: caller.Issuer, CredentialID: caller.CredentialID, Subject: caller.Subject, Kind: caller.Kind}
+	principal := caller.Principal
+	var out []driver.LockRequest
+	for _, ref := range RecordRefs(caller.Installation, verified, &principal) {
+		out = append(out, ShareLock(ref))
+	}
+	return MergeLocks(out)
 }
 
 // IssuerRef, NodeRef, BindingRef and CredentialRef derive the host-owned
