@@ -90,6 +90,11 @@ func (v Verifier) State(state State, lineage string) error {
 	if state.Current.Term == 0 && len(state.Entries) == 0 {
 		return nil
 	}
+	// The embedded term must describe the same installation whose chain is
+	// verified below.
+	if state.Current.Installation != state.Installation {
+		return ErrSignature
+	}
 	previous := Genesis(state.Installation, lineage)
 	for _, entry := range state.Entries {
 		if entry.Previous != previous || ChainDigest(state.Installation, entry) != entry.Chain {

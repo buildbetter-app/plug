@@ -206,10 +206,24 @@ func ChainDigest(installation string, entry FloorEntry) string {
 }
 
 // FloorRoot returns the keyed snapshot root of a complete floor. Entries are
-// ordered by key, so the root is independent of journal order.
+// ordered by key, so the root is independent of journal order. Keys are
+// unique in a valid floor; the (term, sequence, chain) tiebreak only keeps
+// the root deterministic for a malformed floor that repeats a key.
 func FloorRoot(installation string, entries []FloorEntry) string {
 	sorted := append([]FloorEntry(nil), entries...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Key < sorted[j].Key })
+	sort.Slice(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		switch {
+		case a.Key != b.Key:
+			return a.Key < b.Key
+		case a.Term != b.Term:
+			return a.Term < b.Term
+		case a.Sequence != b.Sequence:
+			return a.Sequence < b.Sequence
+		default:
+			return a.Chain < b.Chain
+		}
+	})
 	e := newEncoder("root")
 	e.str(installation)
 	e.num(uint64(len(sorted)))
