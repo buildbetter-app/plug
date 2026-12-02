@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -47,24 +48,53 @@ var (
 	_ fullStore = (*postgres.Store)(nil)
 )
 
-// fullTx is the online transaction surface both engines implement. Only the
-// offline restore and history capabilities, which no composed host path
-// uses, are not forwarded.
+// fullTx is the online transaction surface both engines implement: every
+// driver interface that the SQLite and PostgreSQL transactions both satisfy,
+// except the offline restore and history capabilities (offlineTxMethods),
+// which no composed host path uses. TestInstrumentedTransactionForwardsSurface
+// pins the wrapper's method set against both real transaction types.
 type fullTx interface {
 	driver.WriteTx
-	driver.CheckpointWriteTx
+	driver.AllocatorContinuation
+	driver.AllocatorInventoryReader
+	driver.AllocatorReader
+	driver.AllocatorSnapshotReader
+	driver.BlobStreamReader
 	driver.CheckpointGuardTx
 	driver.CheckpointInventoryGuardTx
-	driver.NoopCommitter
-	driver.AllocatorContinuation
-	driver.HashAllocatorContinuation
-	driver.ParentCounterContinuation
-	driver.AllocatorReader
-	driver.ParentCounterReader
+	driver.CheckpointWriteTx
+	driver.CycleTopologyReader
+	driver.EdgePropertyDefinitionReader
+	driver.EdgePropertyIndexReader
 	driver.EdgePropertyIndexWriter
+	driver.EdgePropertyInstallReader
 	driver.GraphSourceWriter
+	driver.HashAllocatorContinuation
+	driver.HierarchyChildrenExcludingReader
+	driver.HierarchyChildrenReader
 	driver.HierarchySourceWriter
+	driver.InverseSourceLinksReader
+	driver.NameRegistryReader
+	driver.NativeAllocationReceiptReader
+	driver.NativeHeadRecordScanner
+	driver.NativeImportReceiptReader
+	driver.NativeVersionScanner
+	driver.NoopCommitter
+	driver.NumericChildReader
+	driver.ParentCounterContinuation
+	driver.ParentCounterReader
 	driver.ProjectGraphSourceWriter
+	driver.ScopeReadyReader
+	driver.SelectionReader
+}
+
+// offlineTxMethods are the offline restore and history transaction methods
+// the wrapper deliberately does not forward.
+var offlineTxMethods = map[string]bool{
+	"BindSourcePlaneImport": true, "CommitOfflineHistory": true, "PrepareNativeRestore": true, "PrepareOfflineHistory": true,
+	"PrepareOfflineRestore": true, "PrepareRestoreImport": true, "PrepareSourcePlaneHistory": true, "PrepareSourcePlaneImport": true,
+	"RestoreNativeAllocators": true, "StageNativeHistory": true, "StageNativeRestoreBlobs": true, "StageNativeRestoreCheckpoint": true,
+	"StageOfflineHistoryBlobs": true, "UseNativeRestoreRecordSpool": true,
 }
 
 // errTripwire refuses a store-level call made while a write transaction is
@@ -103,6 +133,7 @@ type storeLog struct {
 	Violations   []storeCall    `json:"violations"`
 	Transactions []txRecord     `json:"transactions"`
 	Faults       []string       `json:"faults,omitempty"`
+	Acknowledged int            `json:"acknowledgedControlViolations"`
 }
 
 // instrStore wraps the real store for every host component. It records
@@ -111,6 +142,14 @@ type storeLog struct {
 // it commits or is rolled back or closed, and refuses (strict) any
 // store-level call made while a transaction is open. It can inject one
 // indeterminate commit outcome: the commit publishes and the reply is lost.
+//
+// Strict mode is global, not per request: a cell must drive the host
+// sequentially, with no open watch streams, while the wrapper is strict.
+// Reads through a driver.Reader opened before the transaction are not
+// intercepted; no protected writer or owner journal path holds a Reader
+// across its transaction. A cell that deliberately provokes violations
+// (C6's controls) acknowledges them; the evidence fails a cell with any
+// unacknowledged violation on any wrapper it created.
 type instrStore struct {
 	fullStore
 	strict bool
@@ -125,6 +164,8 @@ type instrStore struct {
 	byOp       map[string]int
 	fault      func(staged []string) bool
 	faults     []string
+	// acknowledged counts deliberate violations provoked by a control.
+	acknowledged int
 }
 
 func newInstrStore(t *testing.T, inner driver.Store) *instrStore {
@@ -243,6 +284,23 @@ func (s *instrStore) takeFault(id uint64) bool {
 	return true
 }
 
+// acknowledge records n deliberate violations provoked by a control.
+func (s *instrStore) acknowledge(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.acknowledged += n
+}
+
+// unacknowledged returns the violations beyond those acknowledged.
+func (s *instrStore) unacknowledged() []storeCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.violations) <= s.acknowledged {
+		return nil
+	}
+	return append([]storeCall(nil), s.violations...)
+}
+
 // openCount reports how many transactions are open now.
 func (s *instrStore) openCount() int {
 	s.mu.Lock()
@@ -282,7 +340,7 @@ func (s *instrStore) log() storeLog {
 		open.Outcome = "open-at-log"
 		txs = append(txs, open)
 	}
-	return storeLog{Strict: s.strict, Calls: len(s.calls), CallsByOp: byOp, Violations: append([]storeCall{}, s.violations...), Transactions: txs, Faults: append([]string{}, s.faults...)}
+	return storeLog{Strict: s.strict, Calls: len(s.calls), CallsByOp: byOp, Violations: append([]storeCall{}, s.violations...), Transactions: txs, Faults: append([]string{}, s.faults...), Acknowledged: s.acknowledged}
 }
 
 func (s *instrStore) Meta(ctx context.Context) (driver.Meta, error) {
@@ -504,4 +562,49 @@ func (t *instrTx) Close() error {
 	err := t.fullTx.Close()
 	t.store.end(t.id, "closed")
 	return err
+}
+
+// TestInstrumentedTransactionForwardsSurface pins the wrapper's transaction
+// method set against both real engines: every exported method of the real
+// SQLite and PostgreSQL transaction is forwarded, except the offline restore
+// and history methods, so the instrumented host never silently loses a
+// capability.
+func TestInstrumentedTransactionForwardsSurface(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		ctx := context.Background()
+		raw, err := e.open(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		lease, err := raw.Lease(ctx, "v1-compose-surface", driver.LeaseTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release(ctx)
+		real, err := raw.Write(ctx, lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer real.Close()
+		wrapped := &instrTx{}
+		have := map[string]bool{}
+		for i := 0; i < reflect.TypeOf(wrapped).NumMethod(); i++ {
+			have[reflect.TypeOf(wrapped).Method(i).Name] = true
+		}
+		var missing []string
+		realType := reflect.TypeOf(real)
+		for i := 0; i < realType.NumMethod(); i++ {
+			name := realType.Method(i).Name
+			if !have[name] && !offlineTxMethods[name] {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) != 0 {
+			t.Fatalf("the instrumented transaction hides %s methods: %v", e.name, missing)
+		}
+		if _, ok := real.(fullTx); !ok {
+			t.Fatalf("the %s transaction does not implement the forwarded surface", e.name)
+		}
+	})
 }

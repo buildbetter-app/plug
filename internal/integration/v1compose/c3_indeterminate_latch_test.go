@@ -231,6 +231,11 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		if h.app.Fence().Serving() {
 			t.Fatal("latched: the fence serves again without recovery")
 		}
+		// The term is still open: the refusals come from the latch, not
+		// from a closed term.
+		if status := h.app.Fence().Status(); !status.Latched || status.Phase != publication.PhaseOpen {
+			t.Fatalf("latched: fence status %+v, want an open term with admission latched", status)
+		}
 		h.ev.readback("latched", "typed refusals while admission was latched", map[string]any{"refusals": refusals, "ownerEntryRefusals": entryRefusals, "storeCalls": len(latchedStoreCalls)})
 
 		// Step 3: recovery. The owner reads the journal and the floor back
@@ -280,6 +285,14 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		_, r = h.begin("recovered/bob-begin", "bob", attestOperation("c3-recovered-bob"), gateBinding("c3-recovered-bob"))
 		h.ok("recovered/bob-begin", r)
 		h.ok("recovered/ci-ready", h.call("recovered/ci-ready", "ci", "bead.ready", map[string]any{"limit": 10}))
+		// identity.stop works again after recovery: bob stops a fresh
+		// credential of his own, so the cell's main bearers stay usable.
+		h.issue(h.ids["bob"])
+		stopped, r := h.stop("recovered/bob-stop", "bob")
+		h.ok("recovered/bob-stop", r)
+		if stopped.Status != "stopped" && stopped.Status != "stop_effective_floor_pending" {
+			t.Fatalf("recovered/bob-stop: status %+v", stopped)
+		}
 
 		// The orphan from the lost reply is untouched: still pending at
 		// generation 1, until it expires.
@@ -290,7 +303,7 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		if got := h.generationOf(h.protectedKeys()[orphanKey]); got != 1 {
 			t.Fatalf("recovered: orphan key generation %d, want 1", got)
 		}
-		h.ev.readback("recovered", "orphan challenge after recovery (pending; expires, never completable: its handle never reached a caller)", map[string]any{
+		h.ev.readback("recovered", "orphan challenge after recovery (pending until it expires; its handle never reached any client over the wire)", map[string]any{
 			"challengeKey": orphanKey, "generation": generation, "state": still.State, "issuedAt": still.IssuedAt, "expiresAt": still.ExpiresAt,
 			"retryChallengeDiffers": retried.ChallengeID != orphan.ID})
 

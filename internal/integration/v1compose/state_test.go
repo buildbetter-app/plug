@@ -268,6 +268,24 @@ func newEvidence(t *testing.T, cell, engineName string) *evidence {
 
 func (ev *evidence) attachTrace(record *publication.Recorder) { ev.trace = record }
 
+// wrappers returns every instrumented store the cell created.
+func (ev *evidence) wrappers() []*instrStore {
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	return append([]*instrStore(nil), ev.stores...)
+}
+
+// requireNoViolations requires that no wrapper the cell created recorded an
+// unacknowledged store-level call inside a write transaction.
+func (h *host) requireNoViolations() {
+	h.t.Helper()
+	for i, store := range h.ev.wrappers() {
+		if extra := store.unacknowledged(); len(extra) != 0 {
+			h.t.Fatalf("store wrapper %d recorded store-level calls inside write transactions: %+v", i+1, extra)
+		}
+	}
+}
+
 func (ev *evidence) attachStore(store *instrStore) {
 	ev.mu.Lock()
 	defer ev.mu.Unlock()
@@ -349,8 +367,14 @@ func (ev *evidence) finish() {
 		ev.write("trace.json", ev.trace.Events())
 	}
 	var logs []storeLog
-	for _, store := range ev.stores {
+	for i, store := range ev.stores {
 		logs = append(logs, store.log())
+		// Every wrapper the cell created, not only the last one, must end
+		// with no store-level call inside a write transaction beyond the
+		// violations a control deliberately provoked and acknowledged.
+		if extra := store.unacknowledged(); len(extra) != 0 {
+			ev.t.Errorf("store wrapper %d recorded store-level calls inside write transactions: %+v", i+1, extra)
+		}
 	}
 	if len(logs) != 0 {
 		ev.write("store.json", logs)

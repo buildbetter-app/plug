@@ -88,10 +88,12 @@ func TestC1GateWired(t *testing.T) {
 		}
 		confirm("term-2", "c1-second")
 
-		log := h.store.log()
-		if len(log.Violations) != 0 {
-			t.Fatalf("store-level calls inside write transactions: %+v", log.Violations)
+		// Both wrappers (term 1 with the installation, the term-1 step-up and
+		// the Close journal write; term 2 after the reopen) are checked.
+		if wrappers := h.ev.wrappers(); len(wrappers) != 2 {
+			t.Fatalf("expected two store wrappers across the reopen, got %d", len(wrappers))
 		}
+		h.requireNoViolations()
 	})
 }
 

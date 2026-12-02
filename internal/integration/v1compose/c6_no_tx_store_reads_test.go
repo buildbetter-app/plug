@@ -204,6 +204,7 @@ func (h *host) c6Wire(method string, fn func()) string {
 func TestC6NoTxStoreReads(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		h := newBareHost(t, e, c6Cell, hostOptions{})
+		h.ev.proof = "mixed routes: auth.stepUp.begin, auth.stepUp.complete and identity.stop are public-wire loopback exchanges; registry mutations and enrollment are trusted offline host operations; term start, close and reopen are owner lifecycle calls; the controls are direct labelled calls. The route column of c6-operations.json is authoritative"
 		w := &c6Wrappers{accounted: map[*instrStore]int{}}
 		var table []c6Row
 		var controls []c6Control
@@ -374,8 +375,8 @@ func TestC6NoTxStoreReads(t *testing.T) {
 		final := h.store
 		controls = h.c6Controls()
 		log := final.log()
-		if len(log.Transactions) != w.accounted[final]+4 {
-			t.Fatalf("final wrapper: %d transactions, want the %d driven ones plus the baseline and three controls", len(log.Transactions), w.accounted[final])
+		if len(log.Transactions) != w.accounted[final]+5 {
+			t.Fatalf("final wrapper: %d transactions, want the %d driven ones plus the baseline and four controls", len(log.Transactions), w.accounted[final])
 		}
 		if len(log.Violations) != len(controls) {
 			t.Fatalf("final wrapper: %d violations, the controls account for %d: %+v", len(log.Violations), len(controls), log.Violations)
@@ -385,6 +386,10 @@ func TestC6NoTxStoreReads(t *testing.T) {
 				t.Fatalf("final wrapper violation %d (%s seq %d) is not the control %s seq %d", i, v.Op, v.Seq, controls[i].Op, controls[i].Seq)
 			}
 		}
+		// Every violation on the final wrapper is one of the deliberate
+		// controls above; acknowledge exactly those, so the evidence still
+		// fails the cell on any other.
+		final.acknowledge(len(controls))
 		for i, store := range w.stores[:len(w.stores)-1] {
 			if v := store.log().Violations; len(v) != 0 {
 				t.Fatalf("wrapper %d: violations outside the controls: %+v", i+1, v)
@@ -590,6 +595,39 @@ func (h *host) c6Controls() []c6Control {
 	out = append(out, c6Control{Name: "old writer shape: checkpoint load after Lock", Seq: v.Seq, Op: v.Op, Phase: "lock", SameRequest: v.SameRequest,
 		Error: err.Error(), Transaction: tx, Key: c6MutationKey, Generation: 0, Violation: v,
 		Note: "local test writer: Meta, Write, Lock(update fact lock), LoadCheckpoint (refused), would then Head, StageCheckpoint and CommitNoop"})
+
+	// 4. A production writer: the principal registry's own PutIssuer, whose
+	// request context carries an outer pre-COMMIT callback that reads the
+	// store. Callbacks chain outer first, so the read runs inside the
+	// registry's native commit before its fence gate acquires; the tripwire
+	// refuses it, the commit is refused and nothing is published.
+	probeIssuer := newIssuer(h.t, "c6_probe_issuer", map[principal.Kind]string{principal.KindUser: "human"}, h.clock)
+	issuerKey := principal.IssuerKey(installation, probeIssuer.Name())
+	before = h.digest()
+	calls, txs = h.store.mark()
+	mark = h.record.Mark()
+	var productionProbeErr error
+	productionProbed := false
+	probeCtx := driver.WithWorkflowScopeAuthority(publication.WithRequest(h.ctx, "c6-control-production-writer"), func(ctx context.Context) error {
+		productionProbed = true
+		_, productionProbeErr = h.store.LoadCheckpoint(ctx, issuerKey)
+		return productionProbeErr
+	})
+	_, err = h.app.Registry().PutIssuer(probeCtx, probeIssuer.Entry())
+	if !productionProbed || !errors.Is(productionProbeErr, errTripwire) || !errors.Is(err, errTripwire) {
+		h.t.Fatalf("control production-writer: probe ran %v error %v, PutIssuer error %v; want both refused by the tripwire", productionProbed, productionProbeErr, err)
+	}
+	v, tx = h.c6Single("control production-writer", calls, txs, "LoadCheckpoint", "commit")
+	h.nothingPublished("control production-writer", before)
+	if g := h.c6Generation(issuerKey); g != 0 {
+		h.t.Fatalf("control production-writer: issuer generation %d, want 0", g)
+	}
+	if begun := h.eventsOf(mark, publication.EventCommitBegin, v1compose.MethodRegistryCommit); len(begun) != 0 {
+		h.t.Fatalf("control production-writer: the refused commit took the exclusive side: %+v", begun)
+	}
+	out = append(out, c6Control{Name: "production registry writer: outer pre-COMMIT callback reads LoadCheckpoint", Seq: v.Seq, Op: v.Op, Phase: "commit", SameRequest: v.SameRequest,
+		Error: err.Error(), Transaction: tx, Key: issuerKey, Generation: 0, Violation: v,
+		Note: "principal.Registry.PutIssuer with driver.WithWorkflowScopeAuthority bound on the request context; refused inside the native commit before the gate acquired"})
 
 	h.ev.readback("controls", "protected control keys after the controls", map[string]any{
 		c6BaselineKey: h.c6Generation(c6BaselineKey), c6ControlKey: h.c6Generation(c6ControlKey), c6MutationKey: h.c6Generation(c6MutationKey),

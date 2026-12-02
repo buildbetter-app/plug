@@ -81,17 +81,30 @@ func TestMapErrorKeepsTypedErrorsAndMapsInfrastructure(t *testing.T) {
 		t.Fatalf("untyped error after the request ended mapped to %s", c)
 	}
 	// A passed deadline counts as ended even before the context's timer has
-	// fired: the driver may already have failed a statement on it.
-	passed, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
-	defer stop()
+	// fired: the driver may already have failed a statement on it. The
+	// context reports a past deadline while Err is still nil, which is the
+	// window the deadline branch exists for.
+	passed := passedDeadline{context.Background()}
+	if passed.Err() != nil {
+		t.Fatal("the precondition needs a nil Err")
+	}
 	if c := code(t, stepup.MapError(passed, errors.New("statement timeout"), func() bool { return false })); c != "busy" {
 		t.Fatalf("untyped error after the request deadline mapped to %s", c)
+	}
+	if c := code(t, stepup.MapError(passed, driver.ErrFenced{ExpectedEpoch: 2, ObservedEpoch: 3}, nil)); c != "lease_not_held" {
+		t.Fatalf("fenced under a passed deadline mapped to %s", c)
 	}
 	// A typed driver sentinel keeps its own mapping even then.
 	if c := code(t, stepup.MapError(ended, driver.ErrFenced{ExpectedEpoch: 2, ObservedEpoch: 3}, nil)); c != "lease_not_held" {
 		t.Fatalf("fenced after the request ended mapped to %s", c)
 	}
 }
+
+// passedDeadline reports a deadline in the past while Err stays nil: the
+// moment between a deadline passing and the context's timer firing.
+type passedDeadline struct{ context.Context }
+
+func (passedDeadline) Deadline() (time.Time, bool) { return time.Now().Add(-time.Second), true }
 
 func TestMapErrorTypesOwnerFenceRefusals(t *testing.T) {
 	ctx := context.Background()

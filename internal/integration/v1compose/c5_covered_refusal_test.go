@@ -13,6 +13,8 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/core/presence"
+	"github.com/buildbetter-app/plugs/internal/core/principal"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
@@ -69,6 +71,10 @@ type c5EpochRead struct {
 func TestC5CoveredRefusal(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		h := newBareHost(t, e, c5Cell, hostOptions{})
+		// C5 is a construction-time refusal: v1compose.New refuses before any
+		// listener exists, so no public-wire step is possible. The proof is
+		// the builder's typed error plus labelled readback.
+		h.ev.proof = "builder refusal (no wire step is possible: v1compose.New refuses before any listener exists); proof is the typed error plus labelled store digests, checkpoint keys, fence/owner/floor trace, floor term and instrumented store-call readback"
 		// Control (labelled readback on the raw store): the seeded stock
 		// ontology alone is not covered, so the refusal below is caused by
 		// the covered ontology publication, not by the fixture seed.
@@ -144,6 +150,22 @@ func TestC5CoveredRefusal(t *testing.T) {
 		}
 		h.ev.readback("refusal-store", "instrumented store calls during the refusal", map[string]any{"callsByOp": ops, "transactions": len(done)})
 
+		// The bind-time guard alone also refuses the real covered store: the
+		// stock fixed composition with only the step-up extension fails in
+		// BindHost with stepup.ErrCoveredStore and writes nothing. Both checks
+		// classify coverage from the protected ontology source record.
+		bindBefore := h.digest()
+		bindCalls, bindTxs := h.store.mark()
+		bindErr := h.c5BindHostOnly()
+		if !errors.Is(bindErr, stepup.ErrCoveredStore) {
+			t.Fatalf("authzrpc.New with only the step-up extension on a covered store: %v; want stepup.ErrCoveredStore", bindErr)
+		}
+		h.conserve("bindhost-refusal", bindBefore)
+		if _, bindViolations, bindDone := h.store.since(bindCalls, bindTxs); len(bindViolations) != 0 || len(bindDone) != 0 {
+			t.Fatalf("the bind-time refusal opened write transactions: %+v %+v", bindViolations, bindDone)
+		}
+		h.ev.readback("bindhost-refusal", "authzrpc.New with only the step-up extension", map[string]any{"error": bindErr.Error(), "isErrCoveredStore": true})
+
 		// The coverage is intact after the refusal.
 		post := h.c5ReadEpoch(cov.OntologyDigest)
 		if post.defErr != nil || post.covErr != nil {
@@ -163,6 +185,35 @@ func TestC5CoveredRefusal(t *testing.T) {
 		// owner's own start guard. Not part of the PASS criteria above.
 		c5Diagnostic(t, e)
 	})
+}
+
+// c5BindHostOnly composes the stock fixed host with only the step-up
+// extension (its principal registry and presence service on the same
+// instrumented store and lease) and returns the construction error.
+func (h *host) c5BindHostOnly() error {
+	h.t.Helper()
+	registry, err := principal.NewRegistry(principal.RegistryConfig{Installation: installation, Store: h.store, Lease: h.lease, Now: h.clock.now})
+	if err != nil {
+		return err
+	}
+	svc, err := presence.NewService(presence.ServiceConfig{Installation: installation, Store: h.store, Lease: h.lease,
+		RelyingParty: presence.RelyingParty{ID: rpID, Origins: []string{confirmOrigin}}, Operators: h.operator.Trust(),
+		Registry: registry, Methods: []string{"gate.attest"}, HumanTypes: []string{"human"}, Now: h.clock.now})
+	if err != nil {
+		return err
+	}
+	ext, err := stepup.New(stepup.Config{Service: svc, Registry: registry})
+	if err != nil {
+		return err
+	}
+	facts, err := authzrpc.NewMutableFacts(h.base)
+	if err != nil {
+		return err
+	}
+	_, err = authzrpc.New(h.ctx, authzrpc.Config{Store: h.store, Lease: h.lease, Facts: facts, Namespace: h.base.Namespace,
+		Provider:   authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }, Now: h.clock.now}),
+		Extensions: []authzrpc.HostExtension{ext}})
+	return err
 }
 
 // c5InstallCoverage plans and applies, on the raw store before any host
@@ -355,6 +406,7 @@ func c5Diagnostic(t *testing.T, main engine) {
 		}
 	}
 	d := newBareHost(t, e, c5DiagnosticCell, hostOptions{})
+	d.ev.proof = "diagnostic (not a PASS criterion): the summary status means the diagnostic ran cleanly; the guard verdict is in c5-diagnostic.json"
 	cov := d.c5InstallCoverage("diagnostic/install-coverage")
 	pre := d.c5ReadEpoch(cov.OntologyDigest)
 	if pre.defErr != nil || pre.covErr != nil {

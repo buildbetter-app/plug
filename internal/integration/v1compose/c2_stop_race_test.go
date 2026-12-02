@@ -100,6 +100,25 @@ func TestC2StopRace(t *testing.T) {
 		}
 		h.c2Bob("controls/bob")
 
+		// (d) Diagnostic, not a pass criterion: can a third, unstopped
+		// credential of the same human confirm the challenge begun under the
+		// now-stopped credential? Complete authorizes the challenge's actor,
+		// not the begin credential, so it may. The binding still names the
+		// stopped begin credential, and consumption requires exact binding
+		// equality, so a confirmation grants no authority while that
+		// credential stays stopped. The cell records what happens and only
+		// requires a typed answer.
+		h.issue(h.ids["alice"])
+		cross := h.complete("cross-credential/complete", "alice", begun.ChallengeID, h.assert("alice", begun.PublicKey))
+		if cross.Error != nil && (cross.Error.Data.Code == "internal_error" || cross.Error.Data.Code == "") {
+			t.Fatalf("cross-credential completion: untyped answer HTTP %d %s", cross.Status, cross.Response)
+		}
+		crossChallenge, crossGeneration := h.challenge("cross-credential/readback", begun.ChallengeID)
+		h.ev.readback("cross-credential", "diagnostic: completion of a stopped credential's challenge by another credential of the same human", map[string]any{
+			"httpStatus": cross.Status, "confirmed": cross.Error == nil, "challengeState": crossChallenge.State, "generation": crossGeneration,
+			"bindingCredentialIsBeginCredential": crossChallenge.Binding.CredentialID != h.ids["alice"].credential.ID,
+		})
+
 		log := h.store.log()
 		if len(log.Violations) != 0 {
 			t.Fatalf("store-level calls inside write transactions: %+v", log.Violations)
@@ -215,8 +234,13 @@ func (h *host) c2Race(step, method, token string, key publication.Key, send func
 	if len(stopDispatch.Keys) != 1 || stopDispatch.Keys[0] != key || deny.Term != h.term || deny.Stream != status.StopID || deny.Sequence != status.Sequence {
 		t.Fatalf("%s: the deny %+v is not the in-hook stop %+v", step, deny, status)
 	}
-	if refused.Error != publication.Reason(publication.ErrStopped) || len(refused.Keys) != 1 || refused.Keys[0] != key {
-		t.Fatalf("%s: commit refusal %+v is not the stopped key", step, refused)
+	// The refusing layer is the owner's request CheckCommit: it runs first in
+	// the outer-first callback chain and its intent carries no method. The
+	// gate's own Acquire never ran here; its refusal of a stopped key is
+	// pinned by the v1compose unit test
+	// TestCommitGateRefusesAKeyStoppedBeforeCommit.
+	if refused.Error != publication.Reason(publication.ErrStopped) || len(refused.Keys) != 1 || refused.Keys[0] != key || refused.Method != "" {
+		t.Fatalf("%s: commit refusal %+v is not the owner's request check refusing the stopped key", step, refused)
 	}
 	for _, event := range events {
 		switch event.Kind {
@@ -256,7 +280,7 @@ func (h *host) c2Race(step, method, token string, key publication.Key, send func
 			stopTxs = append(stopTxs, tx)
 		}
 	}
-	if len(mine) != 1 || mine[0].Outcome == "committed" || mine[0].Outcome == "published-reply-lost" ||
+	if len(mine) != 1 || mine[0].Outcome != "rolled-back" ||
 		!c2Contains(mine[0].Phases, "commit") || !c2Contains(mine[0].Phases, "commit-error") || !c2StagesProtected(mine[0].Staged) {
 		t.Fatalf("%s: request transactions %+v, want one protected write whose commit failed and rolled back", step, mine)
 	}

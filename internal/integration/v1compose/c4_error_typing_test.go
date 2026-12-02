@@ -26,8 +26,9 @@ import (
 // succeeds, so the retryable flag is honest.
 //
 // Two layers can write the refusal, and the cell attributes each case to
-// exactly one of them from the wire (HTTP status and hint) and the fence
-// trace of the request (admit or admit_refused of its response frame):
+// exactly one of them from the HTTP status and the fence trace of the
+// request (admit or admit_refused of its response frame); the hint alone
+// does not distinguish the layers for latched and not-serving refusals:
 //
 //   - the step-up mapping (stepup.MapError -> stepup.FenceError): the
 //     handler returns a typed JSON-RPC error that the owner releases through
@@ -417,14 +418,57 @@ func (c *c4Cell) drive(name string, fault c4Fault, method string, params map[str
 		outcome += " in the next term"
 	}
 
-	row := c4Row{Case: name, Sentinel: fault.sentinel, Method: method, Term: term, Request: request, HTTPStatus: r.Status,
-		JSONRPCCode: r.Error.Code, Code: r.Error.Data.Code, Retryable: r.Error.Data.Retryable, Hint: r.Error.Data.Hint,
-		Layer: fault.layer, CommitRefusal: fault.commit, CommitWaitNanos: wait, Release: "admitted", FenceOrder: joined(order), Retry: outcome}
-	if fault.release != "" {
-		row.Release = "admit_refused:" + fault.release
+	// The summary row is filled from observed values: the request's own
+	// commit refusal and release decision in the fence trace, and the wire.
+	commitRefusal, release := c4Observed(h, request, mark)
+	layer := c4LayerStepUp
+	if release != "admitted" {
+		layer = c4LayerRelease
 	}
+	if layer != fault.layer || commitRefusal != fault.commit || (fault.release != "" && release != "admit_refused:"+fault.release) {
+		t.Fatalf("%s: observed layer %s, commit refusal %q and release %q; the case expects %s, %q and %q", step, layer, commitRefusal, release, fault.layer, fault.commit, fault.release)
+	}
+	row := c4Row{Case: name, Sentinel: c4SentinelOf(commitRefusal), Method: method, Term: term, Request: request, HTTPStatus: r.Status,
+		JSONRPCCode: r.Error.Code, Code: r.Error.Data.Code, Retryable: r.Error.Data.Retryable, Hint: r.Error.Data.Hint,
+		Layer: layer, CommitRefusal: commitRefusal, CommitWaitNanos: wait, Release: release, FenceOrder: joined(order), Retry: outcome}
 	c.rows = append(c.rows, row)
 	h.ev.readback(step, "C4 case summary", row)
+}
+
+// c4Observed reads the request's commit refusal reason and the release
+// decision of its response frame from the fence trace after mark.
+func c4Observed(h *host, request string, mark uint64) (commitRefusal, release string) {
+	release = "none"
+	for _, event := range h.record.Since(mark) {
+		if event.Stream != request || event.Source != publication.SourceFence {
+			continue
+		}
+		switch event.Kind {
+		case publication.EventCommitRefused:
+			commitRefusal = event.Error
+		case publication.EventAdmit:
+			release = "admitted"
+		case publication.EventAdmitRefused:
+			release = "admit_refused:" + event.Error
+		}
+	}
+	return commitRefusal, release
+}
+
+// c4SentinelOf names the fence sentinel behind a trace refusal reason.
+func c4SentinelOf(reason string) string {
+	switch reason {
+	case publication.Reason(publication.ErrDeadline):
+		return "publication.ErrDeadline"
+	case publication.Reason(publication.ErrLatched):
+		return "publication.ErrLatched"
+	case publication.Reason(publication.ErrNotServing):
+		return "publication.ErrNotServing"
+	case publication.Reason(publication.ErrStopped):
+		return "publication.ErrStopped"
+	default:
+		return "unobserved:" + reason
+	}
 }
 
 // inject runs on the server goroutine between admission and dispatch, and
