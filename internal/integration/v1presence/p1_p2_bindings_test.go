@@ -36,8 +36,27 @@ func (h *host) resolve(step, who string) principal.Caller {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	h.ev.readback(step, "protected caller resolution", caller)
+	h.ev.readback(step, "protected caller resolution", callerView(caller))
 	return caller
+}
+
+// callerView is a JSON-safe projection of a resolution; zero-authority
+// resolutions carry no principal or actor.
+func callerView(c principal.Caller) map[string]any {
+	view := map[string]any{"installation": c.Installation, "issuer": c.Issuer, "subject": c.Subject, "kind": c.Kind,
+		"principal": c.Principal.ID, "principalType": c.PrincipalType, "actorKind": c.Actor.Kind, "actorID": c.Actor.ID,
+		"sponsorPresent": c.SponsorPresent, "credentialID": c.CredentialID, "credentialGeneration": c.CredentialGeneration,
+		"bindingGeneration": c.BindingGeneration, "issuerGeneration": c.IssuerGeneration, "nodeGeneration": c.NodeGeneration,
+		"audience": c.Audience, "expiresAt": c.ExpiresAt, "fields": c.Fields, "active": c.Active, "reason": c.Reason}
+	if c.Sponsor != nil {
+		view["sponsor"] = c.Sponsor.Kind + ":" + c.Sponsor.ID
+	}
+	var teams []string
+	for _, team := range c.MemberOf {
+		teams = append(teams, team.ID)
+	}
+	view["memberOf"] = teams
+	return view
 }
 
 // P1-bindings: (issuer, subject, kind) resolves to exactly one principal;
@@ -166,13 +185,19 @@ func TestP2Service(t *testing.T) {
 			t.Fatalf("service resolution = %+v", ci)
 		}
 
-		// Admitted through its own binding (not 401): CP7 grants a service no
-		// read permit, so the admitted service is refused by authorization.
+		// Admitted through its own binding: the request passes authentication
+		// (not 401) and reaches the guarded read, which returns a page.
 		before := h.digest()
 		r := h.call("service-read", "ci", "bead.ready", map[string]any{"limit": 10})
-		if r.Status == 401 || r.Error == nil || r.Error.Data.Code != "forbidden" {
-			t.Fatalf("service read: HTTP %d %s", r.Status, r.Response)
+		admitted := func(step string, r reply) {
+			var page struct {
+				Items []json.RawMessage `json:"items"`
+			}
+			if r.Status != 200 || r.Error != nil || json.Unmarshal(r.Result, &page) != nil || page.Items == nil {
+				t.Fatalf("%s: service not admitted: HTTP %d %s", step, r.Status, r.Response)
+			}
 		}
+		admitted("service-read", r)
 		h.conserve("service-read", before)
 
 		// A service cannot begin a human ceremony.
@@ -205,10 +230,7 @@ func TestP2Service(t *testing.T) {
 		h.conserve("service-subject-as-user", before)
 
 		// The service credential remains independently admitted afterwards.
-		r = h.call("service-still-admitted", "ci", "bead.ready", map[string]any{"limit": 10})
-		if r.Status == 401 || r.Error == nil || r.Error.Data.Code != "forbidden" {
-			t.Fatalf("service admission changed: HTTP %d %s", r.Status, r.Response)
-		}
+		admitted("service-still-admitted", h.call("service-still-admitted", "ci", "bead.ready", map[string]any{"limit": 10}))
 		raw, _ := json.Marshal(ci)
 		if strings.Contains(string(raw), h.ids["ci"].token) {
 			t.Fatal("resolution readback carries a bearer")
