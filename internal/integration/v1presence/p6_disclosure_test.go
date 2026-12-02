@@ -120,12 +120,16 @@ func TestP6Disclosure(t *testing.T) {
 			h.noDisclosure(step, r.Response, markers)
 			h.conserve(step, before)
 		}
-		// The fixed host binds no event.list; the protected plane produces no
-		// changeset or event for any reader to scan.
+		// The fixed host binds neither event.list nor bead.list; the protected
+		// plane produces no changeset or event for any reader to scan.
 		before := h.digest()
 		r = h.call("event-list", "alice", "event.list", map[string]any{"filter": map[string]any{"events": []string{"bead.created"}}, "limit": 10})
 		h.refusedCode("event-list", r, "method_not_found")
 		h.conserve("event-list", before)
+		r = h.call("bead-list", "alice", "bead.list", map[string]any{"limit": 10})
+		h.refusedCode("bead-list", r, "method_not_found")
+		h.noDisclosure("bead-list", r.Response, markers)
+		h.conserve("bead-list", before)
 
 		// Ordinary writes: the authorized agent can write ordinary records
 		// (control), and cannot create or modify protected ones.
