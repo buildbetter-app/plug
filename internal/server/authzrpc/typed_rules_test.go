@@ -2,6 +2,7 @@ package authzrpc
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzpermits"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 func TestTypedInstallRuleSetIsSealedAndNamespaceBound(t *testing.T) {
@@ -115,5 +117,71 @@ func TestTypedVisibleAdvertisesNodeTransitionOnly(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// typedBudgetReader enforces the Writer's bounded callback snapshot limit:
+// 32 point reads (Get refs and Observe keys) per invocation.
+type typedBudgetReader struct {
+	port.SnapshotReader
+	points int
+}
+
+func (r *typedBudgetReader) spend(points int) error {
+	r.points += points
+	if r.points > 32 {
+		return errors.New("subscriber snapshot read budget exceeded")
+	}
+	return nil
+}
+
+func (r *typedBudgetReader) Get(ctx context.Context, refs []model.Ref) ([]driver.Record, error) {
+	if err := r.spend(len(refs)); err != nil {
+		return nil, err
+	}
+	return r.SnapshotReader.Get(ctx, refs)
+}
+
+func (r *typedBudgetReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	if err := r.spend(len(keys)); err != nil {
+		return nil, err
+	}
+	return r.SnapshotReader.Observe(ctx, keys)
+}
+
+func TestTypedAuthorizationFitsTheBoundedEventContextSnapshot(t *testing.T) {
+	f := newTypedFixture(t, true, true)
+	f.install(t, typedV1Tuples()...)
+	var changes []port.Change
+	for _, suffix := range []string{"p", "q", "r"} {
+		changes = append(changes, typedReleaseChanges(t, "release-"+suffix, "review-"+suffix, typedTestProject)...)
+	}
+	// Distinct create keys per subject keep the batch well formed.
+	for i := range changes {
+		if changes[i].Op.Create != nil && changes[i].Op.Create.Key == "release" {
+			changes[i].Op.Create.Key = changes[i].Resource.Ref.ID
+		}
+		if changes[i].Op.Create != nil && changes[i].Op.Create.Key == typedGateKey {
+			changes[i].Op.Create.Key = typedGateKey + "/" + changes[i].Resource.Ref.ID
+		}
+		if changes[i].Op.Link != nil {
+			changes[i].Op.Link.From = changes[i].Resource.Ref
+			changes[i].Op.Link.To = model.RefByKey(typedGateKey + "/review-" + strings.TrimPrefix(changes[i].Resource.Ref.ID, "release-"))
+		}
+	}
+	changes = append(changes, typedBriefCreate(t, "brief-o", typedTestProject))
+	for _, proposal := range []port.ProposedChange{
+		typedProposal(typedAuthor(), "tx.apply", changes...),
+		typedTransitionProposal(typedAuthor(), "publish", f.typedTransitionChange(t, "brief-draft", typedSetStatus("published"))),
+	} {
+		reader := &typedBudgetReader{SnapshotReader: f.reader(t)}
+		got, err := f.app.Checker.EventContext(context.Background(), typedDetach(t, proposal), reader)
+		if err != nil {
+			t.Fatalf("%s event context after %d point reads: %v", proposal.Meta.Method, reader.points, err)
+		}
+		if len(got.Chain) != 1 || got.Chain[0] != "authz/fixed" {
+			t.Fatalf("event context chain = %v", got.Chain)
+		}
+		t.Logf("%s typed event context used %d point reads", proposal.Meta.Method, reader.points)
 	}
 }

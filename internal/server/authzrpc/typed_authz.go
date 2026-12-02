@@ -215,7 +215,7 @@ func (c *Checker) authorizeTypedCreates(ctx context.Context, stage port.Authoriz
 	if err != nil {
 		return authzError(err)
 	}
-	s, err := c.load(ctx, reader, caller)
+	s, err := c.load(ctx, typedReader(reader), caller)
 	if err != nil {
 		return typedUnavailable()
 	}
@@ -328,7 +328,7 @@ func (c *Checker) authorizeTypedTransition(ctx context.Context, stage port.Autho
 	if err != nil {
 		return authzError(err)
 	}
-	s, err := c.load(ctx, reader, caller)
+	s, err := c.load(ctx, typedReader(reader), caller)
 	if err != nil {
 		return typedUnavailable()
 	}
@@ -581,6 +581,16 @@ func typedWithout(body map[string]any, keys ...string) map[string]any {
 		delete(out, key)
 	}
 	return out
+}
+
+// typedReader memoizes identical successful point reads within one typed
+// authorization call, exactly as the hierarchy lifecycle route does. The chain
+// observes the same context, ACL, plugins and ontology dependencies for every
+// typed request; without the memo a batch of typed decisions would exhaust the
+// Writer's bounded event-context snapshot. Every first read, including a miss,
+// still joins the tracked commit guard, and nothing outlives the call.
+func typedReader(reader port.SnapshotReader) port.SnapshotReader {
+	return &hierarchyLifecycleSnapshot{SnapshotReader: reader, reads: map[string][]byte{}}
 }
 
 func typedUnavailable() error {
