@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -55,6 +54,8 @@ func TestFixtures(t *testing.T) {
 		runCLI(t, root)
 	case "seed":
 		makeSeed(t, root)
+	case "local-typed":
+		localRefusal(t, root)
 	default:
 		binary, err := os.Executable()
 		must(t, err)
@@ -180,6 +181,25 @@ func serve(t *testing.T, root string) {
 	if serveErr := <-done; serveErr != nil && !errors.Is(serveErr, net.ErrClosed) && !errors.Is(serveErr, context.Canceled) && !errors.Is(serveErr, http.ErrServerClosed) {
 		must(t, serveErr)
 	}
+}
+
+func localRefusal(t *testing.T, root string) {
+	db := localPath(t, root, "V0_FIXTURE_DB")
+	local, err := cli.OpenLocal(t.Context(), cli.LocalConfig{
+		Factory: cli.SQLiteFactory,
+		Storage: cli.StorageConfig{Driver: "sqlite", DSN: db},
+	})
+	if local != nil {
+		_ = local.Close()
+		t.Fatal("migrated fixture unexpectedly opened through the local client")
+	}
+	var refusal *model.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported {
+		t.Fatalf("unexpected local CLI opener result: %v", err)
+	}
+	must(t, json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"code": refusal.Data.Code, "message": refusal.Message, "hint": refusal.Data.Hint,
+	}))
 }
 
 func runCLI(t *testing.T, root string) {
