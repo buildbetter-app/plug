@@ -20,12 +20,10 @@ The I6 test uses the checked-in public synthetic archive
 checks the complete source census and digest, derives a deterministic admitted
 snapshot profile, restores into memory and SQLite, exercises `claimNext` and
 `tx.apply`, and validates the engine-neutral native `restore.Dump` archive's
-kind census and digest. The unchanged source archive is independently read and
-converted through `reverseconverter.Read`/`Convert`; IDs, dependency, comment,
-memory/config counts, archive rows and the exact output digest are checked.
-Native Plug dump records remain a Plug-owned format and are not silently
-presented as Beads JSONL. Full source-history replay remains strict by default;
-the synthetic fixture's unverified history is admitted only under explicit
+kind census and digest. The B17 archive controls also verify that explicit
+stored nulls survive native dump and restore. Full source-history replay
+remains strict by default.
+The synthetic fixture's unverified history is admitted only under explicit
 snapshot mode, with its archive evidence retained.
 
 The B20 close-event implementation is owned by I4. No private data, source

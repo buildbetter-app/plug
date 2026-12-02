@@ -48,6 +48,7 @@ go_test(
     args = ["-undo-source-inventory=$(rlocationpath @lexicon_sources//:source_inventory.json)"],
     data = [
         ":rule_files",
+        "//spec/s1-b21-b24:native_testdata/protocol.json",
         "//tools/roundtrip:reference_fixtures",
         "//:lexicon_tree",
         "@lexicon_sources//:source_inventory.json",

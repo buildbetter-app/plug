@@ -134,14 +134,14 @@ func TestNativeBlankPeerCredentialStillPasses(t *testing.T) {
 	}
 }
 
-func TestReverseHeadAdmitsWideJSONWithinMemoryBudget(t *testing.T) {
+func TestNativeHeadAdmitsWideJSONWithinMemoryBudget(t *testing.T) {
 	wrapping := `{"items":[`
 	wide := []byte(wrapping + strings.Repeat("0,", 100_000) + "0]}")
-	if got, err := DecodeReverseOriginFields(wide); err != nil || got != 100_001 {
-		t.Fatalf("wide retained origin fields=%d err=%v", got, err)
+	validate := func(body []byte) error {
+		record := []byte(`{"kind":"bead","ref":{"id":"wide","branch":0},"revision":1,"body":` + string(body) + "}")
+		return ValidateNativeHeadRecord(record)
 	}
-	record := []byte(`{"kind":"bead","ref":{"id":"wide","branch":0},"revision":1,"body":` + string(wide) + "}")
-	if err := ValidateNativeHeadRecord(record); err != nil {
+	if err := validate(wide); err != nil {
 		t.Fatalf("wide material record was refused: %v", err)
 	}
 	var object strings.Builder
@@ -150,27 +150,24 @@ func TestReverseHeadAdmitsWideJSONWithinMemoryBudget(t *testing.T) {
 		fmt.Fprintf(&object, "%q:1,", strconv.Itoa(i))
 	}
 	object.WriteString(`"end":1}`)
-	if got, err := DecodeReverseOriginFields([]byte(object.String())); err != nil || got != 80_001 {
-		t.Fatalf("wide object fields=%d err=%v", got, err)
+	if err := validate([]byte(object.String())); err != nil {
+		t.Fatalf("wide object was refused: %v", err)
 	}
 	body := []byte(`{"escaped":"` + strings.Repeat(`\"{:,[`, 100_000) + `","nested":[{}, [], null, 1]}`)
-	if fields, err := DecodeReverseOriginFields(body); err != nil || fields != 5 {
-		t.Fatalf("quoted delimiters or empty containers changed the count: fields=%d, err=%v", fields, err)
+	if err := validate(body); err != nil {
+		t.Fatalf("quoted delimiters or empty containers were refused: %v", err)
 	}
-	if _, err := DecodeReverseOriginFields([]byte(`{"same":1,"same":2}`)); err == nil {
-		t.Fatal("duplicate origin keys were admitted")
+	if err := validate([]byte(`{"same":1,"same":2}`)); err == nil {
+		t.Fatal("duplicate record body keys were admitted")
 	}
 }
 
-func TestReverseHeadHistoryMarkerChecksEachFrame(t *testing.T) {
+func TestNativeHeadHistoryMarkerChecksEachFrame(t *testing.T) {
 	const prefix = `{"kind":"beads-archive","ref":{"id":"plug-restore-history","branch":0},"revision":1,"body":`
 	letters := strings.Repeat(`{"frame":{"sequence":1}},`, 17000)
 	marker := `{"sourceFrames":[` + letters + `{"frame":{"sequence":1}}],"mapping":[]}`
 	if err := ValidateNativeHeadRecord([]byte(prefix + marker + "}")); err != nil {
 		t.Fatalf("wide marker with bounded frames was refused: %v", err)
-	}
-	if count, err := CountReverseHistoryMarkerFields([]byte(marker)); err != nil || count != 17002 {
-		t.Fatalf("wide marker field count=%d, err=%v", count, err)
 	}
 	wideFrame := `{"sourceFrames":[{"value":[` + strings.Repeat("0,", 100_000) + `0]}],"mapping":[]}`
 	if err := ValidateNativeHeadRecord([]byte(prefix + wideFrame + "}")); err != nil {

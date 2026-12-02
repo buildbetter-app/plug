@@ -2352,7 +2352,7 @@ func TestMarkedGateListUsesDeclaredOrderAndRefusesLegacyFilter(t *testing.T) {
 }
 
 func TestMarkedReadyRefusesLegacyWorkflowContinuations(t *testing.T) {
-	f := newRollbackWindowRuntime(t, "memory", false, nil)
+	f := newWorkflowLifecycleRuntime(t, "memory")
 	snap, problems := ontology.Compile(ontology.DeclaredDefaultDocument(), nil, nil)
 	if len(problems) != 0 {
 		t.Fatal(problems)

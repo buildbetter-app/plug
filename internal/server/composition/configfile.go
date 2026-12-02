@@ -47,12 +47,11 @@ func parseConfig(data []byte, directory string) (Config, error) {
 		return Config{}, err
 	}
 	config := Config{
-		Driver:         "memory",
-		Project:        DefaultProject,
-		Address:        DefaultAddress,
-		UI:             true,
-		RollbackWindow: false,
-		AuthMode:       "anonymous",
+		Driver:   "memory",
+		Project:  DefaultProject,
+		Address:  DefaultAddress,
+		UI:       true,
+		AuthMode: "anonymous",
 	}
 	// The local administrator may select an existing protected source identity.
 	// The file supplies no executable binding, source body or authorization;
@@ -80,8 +79,6 @@ func parseConfig(data []byte, directory string) (Config, error) {
 			defaultScope.ID, err = configString(raw, key)
 		case "ui":
 			config.UI, err = configBool(raw, key)
-		case "rollback_window":
-			config.RollbackWindow, err = configBool(raw, key)
 		case "transport.mode":
 			transportPresent = true
 			modePresent = true
@@ -308,8 +305,6 @@ func canonicalConfigKey(key string) (string, bool) {
 		return "project", true
 	case "ui", "server.ui":
 		return "ui", true
-	case "rollback_window", "server.rollback_window":
-		return "rollback_window", true
 	case "auth.mode", "ontology.source", "defaultScope.type", "defaultScope.id":
 		return key, true
 	case "transport.mode", "transport.cert_file", "transport.key_file", "transport.trusted_proxies":

@@ -218,7 +218,7 @@ func writeSQLiteLeaseConfig(t *testing.T) {
 	if err := os.Mkdir(".plug", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	config := "driver: sqlite\ndsn: .plug/server.db\nproject: ops\naddress: 127.0.0.1:0\nui: false\nrollback_window: true\n"
+	config := "driver: sqlite\ndsn: .plug/server.db\nproject: ops\naddress: 127.0.0.1:0\nui: false\n"
 	if err := os.WriteFile(filepath.Join(".plug", "config.yaml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}

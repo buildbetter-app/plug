@@ -275,7 +275,7 @@ func TestRestoreImportConflictClassificationAcrossStores(t *testing.T) {
 	}
 }
 
-func TestReverseHeadDumpPreservesNativeRestoreImage(t *testing.T) {
+func TestWriteNativeHeadPreservesNativeRestoreImage(t *testing.T) {
 	ctx := context.Background()
 	store := memory.New()
 	source, err := cli.OpenLocal(ctx, cli.LocalConfig{
@@ -291,33 +291,34 @@ func TestReverseHeadDumpPreservesNativeRestoreImage(t *testing.T) {
 	}
 	defer source.Close()
 	if _, err := source.Client.Call(ctx, "bead.create", map[string]any{
-		"type": "issue", "fields": map[string]any{"title": "reverse snapshot"},
+		"type": "issue", "fields": map[string]any{"title": "native head snapshot"},
 	}, ""); err != nil {
 		t.Fatal(err)
 	}
 	_, ordinary := captureDump(t, ctx, source.Client)
-	data, manifest, err := restore.DumpReverseHead(ctx, store)
+	var data bytes.Buffer
+	manifest, err := restore.WriteNativeHead(ctx, store, &data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	projected, err := dumpformat.Read(bytes.NewReader(data))
+	streamed, err := dumpformat.Read(bytes.NewReader(data.Bytes()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if manifest.History != "head" || ordinary.Manifest().VersionCount != 1 || manifest.VersionCount != 0 ||
 		ordinary.Manifest().NativeHead != manifest.NativeHead || ordinary.Manifest().NativeIncarnation != manifest.NativeIncarnation ||
 		ordinary.Manifest().RecordCount != manifest.RecordCount || ordinary.Manifest().Scope != manifest.Scope {
-		t.Fatalf("unexpected reverse head binding: %+v", manifest)
+		t.Fatalf("unexpected streamed native head binding: %+v", manifest)
 	}
 	if len(manifest.Files) != len(ordinary.Manifest().Files) {
 		t.Fatal("reverse head changed the member inventory")
 	}
 	for path := range ordinary.Manifest().Files {
 		before, _ := ordinary.NativeMember(path)
-		after, ok := projected.NativeMember(path)
+		after, ok := streamed.NativeMember(path)
 		if !ok || path == "versions.ndjson" && len(after) != 0 ||
 			path != "versions.ndjson" && !bytes.Equal(before, after) {
-			t.Fatalf("unexpected reverse head member %s", path)
+			t.Fatalf("unexpected streamed native head member %s", path)
 		}
 	}
 
@@ -329,10 +330,10 @@ func TestReverseHeadDumpPreservesNativeRestoreImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer target.Close()
-	restoreArchive(t, ctx, target.Client, data, projected)
+	restoreArchive(t, ctx, target.Client, data.Bytes(), streamed)
 	result, err := target.Client.Call(ctx, "bead.ready", map[string]any{"limit": 10}, "")
-	if err != nil || !bytes.Contains(result.JSON, []byte("reverse snapshot")) {
-		t.Fatalf("reverse snapshot readback: %s %v", result.JSON, err)
+	if err != nil || !bytes.Contains(result.JSON, []byte("native head snapshot")) {
+		t.Fatalf("native head snapshot readback: %s %v", result.JSON, err)
 	}
 }
 

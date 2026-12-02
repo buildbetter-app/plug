@@ -229,30 +229,19 @@ type InvokeResult struct {
 }
 
 type Provider struct {
-	state       pluginapi.DurableState
-	now         func() time.Time
-	persistent  bool
-	plugin      string
-	instance    string
-	incarnation string
-	source      *driver.SourcePlaneProviderCommitV1
-	// userContentGuard is installed by the trusted service composition. The
-	// provider calls it with the complete set of user-content kinds it is about
-	// to create, immediately before mutating its checkpoint image. Receipts,
-	// audit entries and other operational state are deliberately not included.
-	userContentGuard    func([]string) error
+	state               pluginapi.DurableState
+	now                 func() time.Time
+	persistent          bool
+	plugin              string
+	instance            string
+	incarnation         string
+	source              *driver.SourcePlaneProviderCommitV1
 	legacyItemAdmission func(context.Context) error
 	edgeValidatorSource func() EdgeValidator
 	closeCache          closeCache
 	pinnedReadCache     pinnedReadCache
 	mu                  sync.RWMutex
 }
-
-// UserContentGuard is the common rollback-window admission seam for native
-// provider writes. The callback receives actual provider-created kinds rather
-// than a service-side allowlist, so a future provider creation path must name
-// every user-content record it publishes before its checkpoint CAS.
-type UserContentGuard func([]string) error
 
 // WithLegacyItemAdmission checks whether a service-composed, restricted
 // durable state adapter may issue or edit fields using its legacy contract.
@@ -870,13 +859,6 @@ func (p *Provider) WithClock(now func() time.Time) *Provider {
 	return p
 }
 
-// WithUserContentGuard installs the trusted host guard for native user-content
-// creation. A nil guard restores the default (window disabled) behavior.
-func (p *Provider) WithUserContentGuard(guard UserContentGuard) *Provider {
-	p.userContentGuard = guard
-	return p
-}
-
 // EdgeValidator checks the complete property image of a link in its source
 // project. A nil validator means the compiled ontology has no edge kinds.
 type EdgeValidator func(project, kind string, properties model.LinkProperties) error
@@ -934,13 +916,6 @@ func validateItemEdges(item itemState, validate EdgeValidator) error {
 		}
 	}
 	return nil
-}
-
-func (p *Provider) guardUserContent(kinds ...string) error {
-	if p.userContentGuard == nil || len(kinds) == 0 {
-		return nil
-	}
-	return p.userContentGuard(append([]string(nil), kinds...))
 }
 
 // WithIdentity binds receipts to the plugin instance and store incarnation.
@@ -1473,9 +1448,6 @@ func (p *Provider) Invoke(ctx context.Context, by model.PrincipalRef, req Invoke
 	}
 	runID, err := newID("workflow:run/")
 	if err != nil {
-		return InvokeResult{}, err
-	}
-	if err := p.guardUserContent(RunKind, ItemKind); err != nil {
 		return InvokeResult{}, err
 	}
 	run := runState{ID: runID, Template: req.Template, Project: req.Project, Owner: ownerState{Principal: principal, Agent: agent, Project: req.Project}, State: "active", CreatedAt: p.now().UTC()}
@@ -2890,9 +2862,6 @@ func (p *Provider) Demote(ctx context.Context, by model.PrincipalRef, req Demote
 	item := itemState{ID: itemID, RunID: runID, Label: req.Label, Title: req.Title, Type: req.Type, Project: req.Project, Owner: run.Owner, Status: "open", Fields: cloneMetadata(req.Fields), Labels: normalizeLabels(req.Labels), Metadata: cloneMetadata(req.Metadata), Parent: cloneRef(req.Parent), Links: links}
 	if req.Status != "" {
 		item.Status = req.Status
-	}
-	if err := p.guardUserContent(RunKind, ItemKind); err != nil {
-		return DemoteResult{}, err
 	}
 	item.Blocked, item.ChildCounter = req.Blocked, req.ChildCounter
 	for _, comment := range req.Comments {

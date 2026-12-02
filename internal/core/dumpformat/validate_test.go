@@ -421,6 +421,23 @@ func committedNativeTestArchive(t *testing.T, mf Manifest, members map[string][]
 	return fixtureTar(t, members)
 }
 
+func TestArchiveReadersRejectRetiredProjection(t *testing.T) {
+	manifest := Manifest{Format: Format, Schema: 1, Scope: "plug-native-store", History: "head",
+		NativeStoreID: "source", NativeIncarnation: "source-inc", NativeHead: "0"}
+	members := map[string][]byte{"records/native.ndjson": nil, "versions.ndjson": nil,
+		"changesets.ndjson": nil, "config/sources.json": []byte("{}")}
+	committedNativeTestArchive(t, manifest, members)
+	raw := bytes.TrimSpace(members["manifest.json"])
+	members["manifest.json"] = append(bytes.Clone(raw[:len(raw)-1]), []byte(`,"native_reverse_projection":{"profile_copies":0}}`)...)
+	projected := fixtureTar(t, members)
+	if _, err := Read(bytes.NewReader(projected)); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("bounded reader accepted the retired manifest field: %v", err)
+	}
+	if _, err := ReadNativeHeadStream(t.Context(), bytes.NewReader(projected), int64(len(projected))); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("streamed reader accepted the retired manifest field: %v", err)
+	}
+}
+
 func TestNativeArchiveRejectsForeignMembersWithValidDigests(t *testing.T) {
 	for _, history := range []string{"head", "full"} {
 		for _, path := range []string{SourceHistoryMember, "unrecognized.json"} {

@@ -11,7 +11,6 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/port"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -60,8 +59,6 @@ type config struct {
 	newAllocatorChildID func(driver.OfflineAllocator, string) (string, error)
 	hierarchyMaxDepth   int
 	claimTTL            time.Duration
-	rollbackWindow      bool
-	reverseConverter    *reverseconverter.Converter
 	observer            Observer
 }
 
@@ -158,19 +155,6 @@ func WithHierarchyMaxDepth(depth int) Option {
 	return func(c *config) { c.hierarchyMaxDepth = depth }
 }
 func WithClaimTTL(ttl time.Duration) Option { return func(c *config) { c.claimTTL = ttl } }
-
-// WithRollbackWindow enables the common write-boundary admission guard. The
-// guard is disabled by default; host configuration is the only intended way to
-// enable it for a prepared switch-day window.
-func WithRollbackWindow(enabled bool) Option {
-	return func(c *config) { c.rollbackWindow = enabled }
-}
-
-// WithReverseConverter shares the actual reverse converter with the admission
-// guard. Its executable mappings, never client input, define representability.
-func WithReverseConverter(converter *reverseconverter.Converter) Option {
-	return func(c *config) { c.reverseConverter = converter }
-}
 
 // WithObserver replaces the default bounded in-process collector. Hosts may
 // use this only for another internal observer that obeys the same closed

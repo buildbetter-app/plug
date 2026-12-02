@@ -2949,13 +2949,14 @@ func TestWorkflowIssuanceFencesProtectedMembershipEdit(t *testing.T) {
 			}
 			defer lease.Release(ctx)
 			runtime := identityOntology(t, store)
-			writer := pipeline.New(store, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
-			owner := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
 			cp, err := driver.RequireWorkflowCheckpointStore(store, lease)
 			if err != nil {
 				t.Fatal(err)
 			}
-			state, err := pluginhost.NewWorkflowRuntimeState(cp, lease)
+			barrier := &workflowPublicationBarrier{Store: store, WorkflowCheckpointStore: cp}
+			writer := pipeline.New(barrier, lease, append(service.NodeIdentityOptions(store, nil), pipeline.WithOntology(runtime))...)
+			owner := model.PrincipalRef{Kind: "anonymous", ID: "anonymous"}
+			state, err := pluginhost.NewWorkflowRuntimeState(barrier, lease)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2978,17 +2979,13 @@ func TestWorkflowIssuanceFencesProtectedMembershipEdit(t *testing.T) {
 				t.Fatalf("plan: %+v %v", plan, err)
 			}
 			var applied model.Revision
-			provider.WithUserContentGuard(func([]string) error {
-				if applied != "" {
-					t.Fatal("unexpected second mint")
-				}
+			barrier.publish = func() {
 				result, err := edit.Apply(ctx, owner, ontologyops.ApplyRequest{PlanDigest: plan.PlanDigest}, model.WriteMeta{IdempotencyKey: strings.Repeat("3", 32)})
 				if err != nil {
 					t.Fatal(err)
 				}
 				applied = result.Commit.Revision
-				return nil
-			})
+			}
 			before, err := cp.LoadCheckpoint(ctx, driver.SourcePlaneWorkflowNamespaceV1)
 			if err != nil {
 				t.Fatal(err)
@@ -3037,7 +3034,7 @@ func TestWorkflowIssuanceFencesProtectedMembershipEdit(t *testing.T) {
 			verify()
 			// The service still holds the original runtime. A fresh admission
 			// must use the just-committed declarations, including the provider's
-			// implicit task type, before reaching the mint guard above.
+			// implicit task type, before attempting publication.
 			_, err = domain.WorkflowInvoke(ctx, owner, req, write)
 			if !errors.As(err, &refusal) || refusal.Data.Code != model.CodeUnsupported || !strings.Contains(refusal.Data.Hint, "atomic membership") {
 				t.Fatalf("implicit type accepted stale policy: %v", err)
@@ -3049,7 +3046,6 @@ func TestWorkflowIssuanceFencesProtectedMembershipEdit(t *testing.T) {
 				t.Fatalf("direct demotion bypassed typed membership: %v", err)
 			}
 			verify()
-			provider.WithUserContentGuard(nil)
 			req.Checklist[0].Type = "team"
 			if _, err = domain.WorkflowInvoke(ctx, owner, req, write); err != nil {
 				t.Fatalf("permitted type could not issue at new ontology revision: %v", err)

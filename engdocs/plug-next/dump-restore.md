@@ -1,33 +1,14 @@
 # Dump, restore, and portability
 
-This page is scoped to the audited `origin/main` snapshot
-[`5402faf12a21bbefa325a276ecce69f90fdd6b4e`](https://github.com/buildbetter-app/plugs/tree/5402faf12a21bbefa325a276ecce69f90fdd6b4e).
-It separates the archive operations that are present in this tree from the
-restore and rollback seams that are still under review.
+Plug-native dump and restore preserve a Plug store in the engine-neutral
+`plug-dump/1` format. Restore publishes into an empty target and rebuilds
+derived indexes and leases. Beads archives use a separate forward import path
+that requires a destination with an inherited Beads workflow and the
+explicit `beads-import` marker.
 
-## What is available on this snapshot
+## Validate a Beads source archive
 
-The current tree contains a read-only `plug-dump/1` archive reader and an
-offline merger in [`internal/core/dumpformat`](../../internal/core/dumpformat/README.md).
-`Read`, `ReadFile`, and `Validate` parse the complete archive in memory. They
-do not open a store, acquire a lease, create a revision, or write a target.
-`Merge` and `MergeArchives` accept validated archives and return one canonical
-archive; they also never open or modify a store.
-
-`plug dump`, `plug restore`, `admin.dump`, and `admin.restore.begin` /
-`admin.restore.chunk` / `admin.restore.finish` are not bound in the current
-executable or server composition. The catalog entries are contract
-descriptors, not an installed handler. The existing [CLI guide](../plug-runtime/cli.md)
-therefore continues to list dump and restore as unsupported on this snapshot.
-There is no installed reverse converter in this tree either.
-
-The command shapes and refusal rules below describe the reviewed portability
-boundary so that operators do not mistake a catalog entry or an open
-implementation branch for an available command.
-
-## Validate a `plug-dump/1` archive
-
-The current reader accepts the bounded Beads exporter scope only:
+The bounded Beads exporter profile uses these manifest fields.
 
 | Manifest field | Accepted value or rule |
 | --- | --- |
@@ -87,15 +68,14 @@ a native-store restore or full-history replay.
 
 ## Restore contract and refusal boundary
 
-The reviewed native command shape is:
+Use these commands for native archives.
 
 ```text
 plug dump --output FILE [--history full|head] [--page-size N]
-plug restore FILE [--history full|partial|snapshot]
+plug restore [--history full|partial|snapshot] FILE
 ```
 
-Those commands are reserved and unavailable on the current snapshot. The
-corresponding RPC contract is paged and admin-only:
+The server exposes paged, admin-only RPCs.
 
 | Method | Contract shape |
 | --- | --- |
@@ -115,6 +95,7 @@ The catalog's restore errors have distinct meanings:
 | --- | --- |
 | `restore_requires_empty` | The target already has records, history, or a committed revision, including a race detected at final publication. Restore never clears existing data. |
 | `restore_checksum_failed` | A manifest, member, page, archive, or submitted digest is malformed or does not match. |
+| `archive_too_large` | A dump exceeds the applicable archive ceiling. |
 | `restore_violation` | The validated input asks for an unsupported restore capability, has a non-contiguous or duplicate page, or carries an unrecorded disclosure/contract violation. |
 | `human_presence_required` | The required trusted human-presence proof is missing, invalid, or unavailable. |
 
@@ -127,76 +108,39 @@ while validation and capability refusals remain errors.
 
 ### Restore history modes
 
-Restore policy is strict by default. An omitted `history` value is `full`; an
-operator must explicitly choose `partial` or `snapshot` when source history
-cannot be imported as complete native Plug history. The policy is bound into
-the host admission digest and the transaction-local import profile.
+Use `--history full` for a native full archive. Full restore preserves the
+archive's retained history and validates its history commitments, including
+the identity registry and retained history in marked stores. For a native
+head archive use `--history snapshot`. The current image is published into a
+new incarnation, with a history floor that fences old cursors.
 
-| Restore mode | Behavior |
-| --- | --- |
-| `full` (default) | Requires a complete, verified, contiguous and mappable source history. It refuses with a typed `restore_violation` reason when history is unavailable, available but unverified, non-contiguous, unmappable, or when the current restore seam cannot replay it. |
-| `partial` | Opts into a verified range plus an explicit gap marker and history floor. The current importer refuses with typed `not-yet-supported` until replay and exact-gap recording are available; it never fabricates history. |
-| `snapshot` | Imports the current image only, establishes a new history floor at revision 1, and starts a new store incarnation. Reads below the floor return typed truncation; cursors from the old incarnation return `incarnation_changed`. `head` is accepted as a compatibility spelling. |
+Source imports default to full mode and require verified, contiguous and
+mappable history. Select partial mode for an admitted history range with an
+explicit gap, or snapshot mode for the current source image. A source archive
+with unavailable history requires snapshot mode. History declarations and
+restore mode are bound into the import profile.
 
-### Current image versus full history
-
-Readable history is not the same capability as injecting source history into a
-target. The reviewed restore adapter maps declarations as follows:
-
-| Dump history declaration | Required mode | Boundary |
-| --- | --- | --- |
-| `head` or `unavailable` | `RestoreModeCurrentImage` | A current-image writer may admit it only when the caller selected `snapshot`. |
-| Omitted, `full`, or `verified` | `RestoreModeFullHistory` | A target must explicitly advertise full-history injection; a readable `history` capability alone is insufficient. |
-| `available-unverified` | Full-history evidence is required | `ErrRestoreUnsupported` is returned and maps to `restore_violation`; it must not be flattened into a head image. |
-| Any other value | None | `ErrRestoreHistory` is returned and maps to `restore_violation`. |
-
-The current drivers do not advertise full-history injection. The native
-current-image seam therefore refuses source versions and changesets that it
-cannot replay, and converter archives with incomplete source disclosures
-require the explicit `snapshot` opt-in. A refusal happens after archive and
-digest validation but before target mutation. No implementation may silently
-turn an unverified or full-history archive into a current image.
+Native head dumps above 128 MiB use disk-backed streaming up to 2 GiB.
+The writer authenticates member sizes and content digests before delivering
+archive bytes. The upload path checks page digests and stages the streamed
+archive on disk. Restore authenticates the full archive and publishes records,
+retained evidence, allocator state and any workflow checkpoint atomically.
 
 ### Allocator continuation
 
-The archive's `projects` entries carry `prefix`, `id_mode`, `hash_length`,
-`last_id`, and direct-child `child_counters`. Validation proves that observed
-IDs do not exceed those bounds and that project prefixes cannot collide. That
-evidence alone does not seed a live allocator on the current snapshot.
+Native dumps include the engine-neutral allocator snapshot. Beads source
+archives declare allocator evidence in their project entries, including the
+ID mode and counters. Forward import binds original identities and allocator
+provenance to its destination plan. Subsequent creations use the recorded
+target prefix decision.
 
-The reviewed storage seam calls the engine-neutral state `OfflineAllocator`.
-Sequential state can continue top-level and direct-child IDs through
-`AllocatorContinuation` in the same atomic write transaction after the
-complete `AllocatorLock` set is held. Duplicate or conflicting prefixes refuse
-with `ErrConflict` before publication. Hash state may be retained as evidence,
-but `NextID` and `NextChildID` fail with `ErrUnsupported` until a hash
-collision/nonce contract is available. SQLite restart and concurrent
-sequential creates are covered by that seam; PostgreSQL continuation is a
-separate follow-on. Do not infer collision-free post-restore creation from a
-validated archive while that seam is not admitted.
+## Retained import evidence and readback limits
 
-## Reverse conversion and rollback
+Beads import is one-way. Existing import receipts and source records can
+remain as inert historical evidence in native backups.
 
-The reverse-converter boundary is offline and separate from forward restore.
-The reviewed package reads a validated head-state `plug-dump/1` archive and
-emits deterministic `beads-jsonl/1` bytes. It preserves supported issue IDs,
-kinds, statuses, categories and outcomes, text, labels, metadata, comments,
-memories, links, and link metadata. Configuration is represented as
-string-valued `plug.config/` memories; a secret remains a canonical JSON
-reference such as `{"$secret":"config/github.token"}`.
-
-The reverse converter records an input and output digest, a semantic
-projection, source warnings, intentionally lost post-switch history,
-archive/blob/principal families, unsupported fields, and configuration
-references. It refuses unknown members or kinds, malformed checksums or
-ordering, unsupported fields/statuses/links, active or ephemeral rows,
-external or dangling targets, duplicate identities, invalid typed values,
-unclassified configuration, and malformed secret references. The refusal is a
-typed `*Refusal` with the same structured report. The switch trial adapter
-calls this package offline.
-
-Offline reverse reopens the imported runtime against the original captures.
-With streaming store blobs, the retained head decodes configuration entries,
+Forward recovery verifies the restored runtime against the original captures.
+With streaming store blobs, the retained-source reader decodes configuration entries,
 portable history commits, events and frame rows, manifest inventory entries, and NDJSON rows
 individually. A completed capture keeps the exact wire bytes and the typed
 state needed for census comparisons. Native delta replay reads one logical
@@ -206,9 +150,7 @@ capture-set root and protected metadata have their own admission limits.
 Startup's protected metadata allowance covers the base64 representation of
 the existing binary source-plan range. SQLite startup streams the persisted
 restore changeset one change or event at a time and preserves its order for
-header validation. Standalone native reverse applies its transport allowance
-to the receipt changeset.
-Native transport history markers check their ledger entries individually
+header validation. Native transport history markers check their ledger entries individually
 inside the separately bounded native record.
 SQLite checks the workflow checkpoint's encoded size in the pinned query.
 Recovery reads the typed origin and borrows the logical image directly from
@@ -246,5 +188,4 @@ single-member `{"$secret":"name"}` object, rejects raw credential values or
 digests under sensitive keys, and never calls a secret provider. The catalog's
 `includeCiphertext` option is an explicit admin dump contract that requires
 the same trusted human-presence proof; it is not enabled by default and is not
-implemented by the current executable. Reverse conversion retains references
-in its `plug.config/` memory representation and never emits credential bytes.
+implemented by the current executable.

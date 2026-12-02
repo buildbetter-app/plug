@@ -54,6 +54,7 @@ func DefaultTreePolicy() TreePolicy {
 			"tools/roundtrip/testdata/fresh-native/beads-1a75f7.git-tree",
 			"tools/roundtrip/testdata/fresh-native/beads-ef3f15.git-tree",
 			"tools/roundtrip/testdata/typed-reader/beads-e25cf4.git-tree",
+			"spec/s1-b21-b24/native_testdata/protocol.json",
 			// Historical readback evidence is retained by exact path and digest.
 			"tools/roundtrip/testdata/readback-8f19/memory-complete-reverse-live.jsonl",
 			"tools/roundtrip/testdata/readback-8f19/memory-partial-reverse-live.jsonl",
@@ -63,6 +64,7 @@ func DefaultTreePolicy() TreePolicy {
 			"internal/core/dumpformat/testdata/commit-schema-registry-ff8006bf.json":    "cf71387bc62853dd48aa9e7e96dfe67cf1126cdd47c920758d1d4234b80cd253",
 			"spec/s1-b09-native/testdata/beads-446dbb.git-tree":                         "a2456b25849b281d86ac57a461e21e0cc244cd80602c20269d88e7b9e28bc246",
 			"spec/s1-b09-native/testdata/beads-9d6fff.git-tree":                         "23d84a56302ad19c50d9d25af733b2da50f9137aaf9308b273cab039b6023ae3",
+			"spec/s1-b21-b24/native_testdata/protocol.json":                             "b5ba3eaf61acc82541b2ea7b1b3189bb7e1327e28c807500afee8a131b4bb586",
 			"spec/recorded/goldens.json":                                                "26a086334357d55ea847daa301f45c9435a71bba75fb6c324456aebf459fbf32",
 			"spec/s1-b09-b12/reference-v2/cb40-41563023339.packet.json":                 "33cd8fdcb66b5b93f4a36329fc0598cb9c5d012fc350804809da5eb5a38d4067",
 			"spec/s1-b17-b20/reference/b18/record.py":                                   "375c516727d1dac47c395a7b117171e638f25a1e1f7b95a1c78f61d0552f973f",

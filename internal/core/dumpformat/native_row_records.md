@@ -6,8 +6,8 @@ native-history contract, revision 2, SHA-256
 
 Done for this layer means row/meta records reconstruct exact old table-body
 bytes, proven by independent serializer units and malformed-input controls.
-Receiving, persistence, complete public-history and physical undo proofs belong
-to the following integration layers.
+The receiving and storage integration layers cover persistence, retained
+history and physical fixture reconstruction.
 
 `NativeV1TableRecords` takes validated, canonically ordered normalized tables.
 It assigns explicit `v1-content-bag` identity: SHA-256 of exact row JSON plus a
@@ -66,8 +66,7 @@ authenticated source membership. Passing only known records cannot prove
 completeness. The reconstruction API refuses extra or wrong-Kind input rather
 than choosing a valid subset, and does not perform storage queries itself.
 
-The receiver still owns simultaneous retained/transient accounting under the
-unchanged 2 GiB decoded ceiling; cumulative work is diagnostic. Physical undo
-additionally needs the original typed immutable and complete working ports,
-same-source preserved copy and independent request/readback byte oracles.
-Normalized v1 equivalence does not grant permission to invoke that writer.
+The receiver accounts for retained and transient allocations under a 2 GiB
+decoded ceiling. Physical fixture reconstruction uses `ReadNativeRowTables`
+with an independently authenticated table census and source/root bindings.
+The restored row records remain inert source evidence.

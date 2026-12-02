@@ -1743,8 +1743,9 @@ func TestPolicyRejectsInvalidUTF8OutsideDeclaredBinary(t *testing.T) {
 	}
 }
 
-func TestDefaultPolicyBindsForwardFixturesAndHistoricalReadback(t *testing.T) {
+func TestDefaultPolicyBindsForwardFixturesAndHistoricalEvidence(t *testing.T) {
 	for _, name := range []string{
+		"spec/s1-b21-b24/native_testdata/protocol.json",
 		"tools/roundtrip/testdata/fresh-native/id-style-a-inputs.tar.gz",
 		"tools/roundtrip/testdata/fresh-native/id-style-a-inputs.provenance.json",
 		"tools/roundtrip/testdata/fresh-native/recipe-profile.json",
