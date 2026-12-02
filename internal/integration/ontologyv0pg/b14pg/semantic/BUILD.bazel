@@ -1,0 +1,40 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "semantic_test",
+    srcs = [
+        "fixed_test.go",
+        "gates_test.go",
+        "recorder_test.go",
+    ],
+    size = "large",
+    args = ["-test.v"],
+    tags = ["local", "requires-network"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/pipeline",
+        "//internal/core/port",
+        "//internal/core/service",
+        "//internal/integration/ontologyv0pg/b14pg/pgfixture",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/pluginhost",
+        "//internal/server/rpc",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//plugins/workflow",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

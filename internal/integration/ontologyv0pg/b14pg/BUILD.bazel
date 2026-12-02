@@ -16,6 +16,7 @@ go_test(
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/service",
+        "//internal/integration/ontologyv0pg/b14pg/pgfixture",
         "//internal/plugins/authnapikey",
         "//internal/plugins/authzfixed",
         "//internal/server/authzrpc",
@@ -28,6 +29,9 @@ go_test(
 
 filegroup(
     name = "lexicon_files",
-    srcs = glob(["**"]),
+    srcs = glob(["**"]) + [
+        "//internal/integration/ontologyv0pg/b14pg/pgfixture:lexicon_files",
+        "//internal/integration/ontologyv0pg/b14pg/semantic:lexicon_files",
+    ],
     visibility = ["//visibility:public"],
 )
