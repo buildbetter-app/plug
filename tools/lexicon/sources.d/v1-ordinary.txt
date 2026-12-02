@@ -13,6 +13,11 @@ internal/core/ontology/edition2/v1.go
 internal/core/ontology/edition2/v1_test.go
 internal/core/ontology/edition2_layer.go
 internal/core/ontology/edition2_layer_test.go
+internal/core/pipeline/generated_gate.go
+internal/core/pipeline/generated_gate_test.go
+internal/core/pipeline/typed_layer.go
+internal/core/pipeline/typed_locks_test.go
+internal/core/pipeline/typed_obligation.go
 internal/core/pipeline/typed_seam.go
 internal/core/service/node_transition.go
 internal/core/service/node_transition_test.go

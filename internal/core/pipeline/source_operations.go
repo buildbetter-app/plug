@@ -65,16 +65,16 @@ func (w *Writer) prepareSourceOperations(ctx context.Context, reader driver.Read
 	publication, err := source.prepare(ctx, reader, func(handle SourceOperationHandler) error {
 		var err error
 		p, err = w.prepare(context.WithValue(ctx, sourceHandlerKey{}, handle), reader, by, cs, meta, release)
-		if err == nil && p != nil && p.leaseRefusal != nil {
-			// Preparation stopped at a lease refusal. Stop the provider too,
-			// so it never stages, snapshots or reports results for a
+		if err == nil && p != nil && p.deferredRefusal() != nil {
+			// Preparation stopped at a lease or protection refusal. Stop the
+			// provider too, so it never stages, snapshots or reports results for a
 			// half-prepared batch; the refusal is authorized and released by
 			// the caller, outside the provider.
 			return errLeaseRefusalPending
 		}
 		return err
 	})
-	if p != nil && p.leaseRefusal != nil {
+	if p != nil && p.deferredRefusal() != nil {
 		// Whatever the provider returned after the sentinel is discarded with
 		// its staging: nothing from this attempt is published.
 		return p, nil
