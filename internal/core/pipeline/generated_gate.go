@@ -13,6 +13,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/gatestate"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -107,11 +108,14 @@ func (w *Writer) planGeneratedGates(cs model.ChangeSet, meta model.WriteMeta) ([
 }
 
 // typedDefaults returns the typed default of every gate field that declares
-// one, decoded with exact numbers.
+// one, decoded with exact numbers. Protected and host-reserved fields are
+// left out exactly as an ordinary create of an owned type leaves them out:
+// only their protected writer stores them, an absent field reads as its
+// typed default, and writing one would make the gate's own create refuse.
 func typedDefaults(typ edition2.Type) (map[string]any, error) {
 	fields := map[string]any{}
 	for name, field := range typ.Fields {
-		if len(field.Default) == 0 {
+		if len(field.Default) == 0 || field.Write == edition2.WriteProtected || ontology.Edition2ReservedPath("fields."+name) {
 			continue
 		}
 		decoder := json.NewDecoder(bytes.NewReader(field.Default))

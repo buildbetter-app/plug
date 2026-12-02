@@ -330,3 +330,46 @@ func TestCompileSelfGate(t *testing.T) {
 		t.Errorf("edge kinds = %+v", catalog.EdgeKinds)
 	}
 }
+
+// A generated gate type may declare defaulted fields of every write class,
+// including required protected ones: the host creates the gate from its
+// checked defaults and leaves protected and host-reserved fields to their
+// writer (an absent field reads as its typed default).
+func TestCompileGateTypeWithDefaultedFields(t *testing.T) {
+	doc := v1Map(t)
+	at(doc, "types", "review")["fields"] = map[string]any{
+		"rubric": map[string]any{"type": "string", "required": true, "default": "standard", "write": "protected"},
+		"notes":  map[string]any{"type": "string", "default": "none", "write": "protected"},
+		"level":  map[string]any{"type": "string", "required": true, "default": "basic"},
+		"track":  map[string]any{"type": "string", "required": true, "default": "main", "write": "create_only"},
+	}
+	catalog := compileOK(t, encode(t, doc))
+	review, ok := catalog.Type(V1ReviewType)
+	if !ok {
+		t.Fatal("review type missing")
+	}
+	for key, want := range map[string]struct {
+		write    WriteClass
+		required bool
+		value    string
+	}{
+		"rubric": {WriteProtected, true, `"standard"`},
+		"notes":  {WriteProtected, false, `"none"`},
+		"level":  {WriteOrdinary, true, `"basic"`},
+		"track":  {WriteCreateOnly, true, `"main"`},
+	} {
+		field := review.Fields[key]
+		if field.Write != want.write || field.Required != want.required || string(field.Default) != want.value {
+			t.Errorf("gate field %s = %+v, want %+v", key, field, want)
+		}
+	}
+	// ValidateCreate of an empty gate create supplies every default, so the
+	// required protected field never reads as missing.
+	created, err := catalog.ValidateCreate(V1ReviewType, map[string]any{})
+	if err != nil || created["rubric"] != "standard" || created["level"] != "basic" {
+		t.Fatalf("empty gate create = %v, %v", created, err)
+	}
+	if _, err := catalog.ValidateCreate(V1ReviewType, map[string]any{"rubric": "standard"}); err == nil {
+		t.Fatal("an ordinary create wrote a protected gate field")
+	}
+}

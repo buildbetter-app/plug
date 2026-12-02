@@ -114,3 +114,42 @@ func TestSealedWorkloadNumbersReadBackExactly(t *testing.T) {
 		}
 	})
 }
+
+// A required or optional protected gate field with a typed default is left
+// unset by the generated gate create, exactly as an ordinary create leaves
+// it: the guarded create commits one gate and the field reads as its
+// default. Ordinary and create-only defaults are still stored.
+func TestGeneratedGateLeavesProtectedDefaultsUnset(t *testing.T) {
+	layer := compiledLayer(t, func(document map[string]any) {
+		member(t, document, "types", "review")["fields"] = map[string]any{
+			"rubric": map[string]any{"type": "string", "required": true, "default": "standard", "write": "protected"},
+			"notes":  map[string]any{"type": "string", "default": "none", "write": "protected"},
+			"level":  map[string]any{"type": "string", "required": true, "default": "basic"},
+			"track":  map[string]any{"type": "string", "required": true, "default": "main", "write": "create_only"},
+		}
+	})
+	compiledEngines(t, layer, func(t *testing.T, h *typedHost) {
+		before := h.state()
+		commit, subject, gate := h.guardedRelease(typedKey(520), "sha256:defaults")
+		after := h.state()
+		if after.Changesets != before.Changesets+1 || len(after.Checkpoints) != len(before.Checkpoints)+2 || len(h.changeset(commit.Revision).Changes) != 2 {
+			t.Fatalf("guarded create with protected gate defaults: %#v -> %#v", before, after)
+		}
+		fields := h.doc(gate).Fields
+		for _, protected := range []string{"rubric", "notes"} {
+			if value, present := fields[protected]; present {
+				t.Fatalf("generated gate stored protected default %s = %v", protected, value)
+			}
+		}
+		if fields["level"] != "basic" || fields["track"] != "main" || fields["status"] != "pending" {
+			t.Fatalf("generated gate fields = %#v", fields)
+		}
+		truth, err := layer.EvalPredicate("review", edition2.Predicate{Op: edition2.OpFieldEquals, Path: "fields.rubric", Value: json.RawMessage(`"standard"`)}, edition2.Row{Status: "pending", Fields: fields})
+		if err != nil || truth != edition2.True {
+			t.Fatalf("absent protected field does not read as its default: %v %v", truth, err)
+		}
+		if bound, instance := h.sealedFor(subject); bound.ID != gate.ID || instance.Gate.ID != gate.ID {
+			t.Fatalf("sealed gate %s / %s, want %s", bound.ID, instance.Gate.ID, gate.ID)
+		}
+	})
+}
