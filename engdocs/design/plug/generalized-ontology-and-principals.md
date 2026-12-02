@@ -337,7 +337,7 @@ fresh probe. A partial index cannot prove an empty queue.
 
 Keep the existing cursor modes for migrated methods. New keyset cursors sign
 method, query and queue digest, typed scope commitment, subject and caveat
-digest, authority generation, order terms/last ref, incarnation and any
+digest, caller-specific direct fact lifetimes, applicable domain certificate and cut epochs, order terms/last ref, incarnation and any
 temporal validity horizon. Scope or policy/authorization changes invalidate
 the continuation before hydration. On checkpoints include the provider
 generation/valid-until. Queue counts apply to the full admitted selection before paging. Named views enforce #20's authorized-input and group limits. A capped/partial scan cannot establish a terminal or zero result. ClaimNext null is a write:
@@ -481,8 +481,7 @@ binding. A nested membership feature needs an explicit new protected policy.
 * Ordinary user-facing edits to a principal profile require an explicit
   per-field whitelist whose transitive use in authorization or gate
   eligibility is statically excluded. Default protection covers the whole
-  node. `authored_by` in a protected policy is an immutable verified actor ref or a protected creation
-  relation, never an editable claim. Binding a field as security-relevant
+  node. The `guarded_subject_author` duty records the verified creator and any issuing User sponsor at creation. Binding a field as security-relevant
   inventories its existing values and writers, including old grants and
   imports, before admitting the policy. A low-integrity descriptive edge or
   writable value cannot be upgraded into a grant by editing its declaration.
@@ -573,6 +572,8 @@ any of these new plans merely by implementing that interface.
 
 ## Attributed attestations and resolution
 
+A declared obligation is installed once by a present policy administrator. An authorized ordinary creation of a new guarded subject then causes the host's protected policy writer to allocate its declared gate, seal the binding and first epoch, and stamp the workload and authenticated creator duty in the **same creation commit**. This initialization requires no per-item administrator ceremony. The caller cannot choose or edit the gate. The self form uses the newly created subject itself. An already published item receives an obligation only through protected migration or administration.
+
 Each protected action instance also binds an immutable gate obligation (guarded subject, action, epoch, policy and workload). Ordinary edit, deletion, reparent, retype and link operations cannot remove or weaken this obligation. See the authority contract for supersession, veto and live eligibility. A gate is a durable node with a protected policy binding and a
 monotonic decision epoch. A policy names permitted statement classes/outcomes,
 issuer/installation constraints, quorum, success/failure actions, timeout and
@@ -586,7 +587,7 @@ identity by naming it. Preserve old routes as aliases with their original
 receipt keys; where an old route accepted unauthenticated resolver claims,
 I requires an explicit trusted mapping or retirement of that policy. At G without I, an explicitly admitted predecessor workflow indicator preserves its ordinary method and replay semantics.
 
-The `release` subject's `deploy` action binds one protected `review_gate` edge to a gate with policy `deploy_review`. Its sealed workload includes the artifact digest and the original subject author. `authorize_release` and `reject_release` transition the **gate**. Calling `deploy` later needs independent permission and a successful decision on that exact artifact, subject, action and epoch.
+The `release` subject's `deploy` action binds one protected `review_gate` edge to a gate with policy `deploy_review`. The author supplies the proposed artifact digest as a required create-only application field. The writer seals that exact digest in the protected workload alongside the original subject author. Deployment checks the artifact against the sealed digest. Supplying a digest confers no entitlement or approval. `authorize_release` and `reject_release` transition the **gate**. Calling `deploy` later needs independent permission and a successful decision on that exact artifact, subject, action and epoch.
 Installation `production` trusts `people_idp` for verified humans and
 `build_issuer` for its CI verifier. Type `human` declares the protected
 employment enum including `current`. The protected membership relation
@@ -601,7 +602,7 @@ The following declarations show the linked subject and gate. The surrounding ont
 ```json
 {
   "types": {
-    "release":{"name":"Release","workflow":"shipment","fields":{"artifact_digest":{"type":"string","write":"protected"}}},
+    "release":{"name":"Release","workflow":"shipment","fields":{"artifact_digest":{"type":"string","required":true,"write":"create_only"}}},
     "review":{"name":"Review","workflow":"assessment","attestation_policy":"deploy_review"}
   },
   "edge_kinds": {
@@ -661,8 +662,7 @@ The following declarations show the linked subject and gate. The surrounding ont
   disabled. A delegate can never transfer its sponsor's presence to its vote.
   A same-name credential from an untrusted issuer cannot satisfy a CI leaf.
 * Store each immutable observation with a host-derived attribution key. The observation key is (gate, epoch, actor, statement class, attribution arm). Self is the default arm. For a credential-sponsor-counted policy the arm is the verified issuance sponsor. A separate leaf/count-key uniqueness projection preserves the prior one-per-counted-person behavior, including when different actors share that person. Multiple keys for one actor can have different authorized sponsors and therefore count separately only under the original counting policy. Duplicate credentials for the same counted human cannot increase the count. Use stable idempotency and payload digests. Retrying the same observation
-  produces the original result. A conflicting statement for the same
-  exclusive outcome group refuses. Retraction or new evidence requires a new
+  produces the original result. A conflicting statement from the same actor in the same gate/epoch and exclusive group refuses. Another verifier's eligible negative can still veto a pending gate. Retraction or new evidence requires a new
   epoch/action. Store observed actor, binding and identity-generation evidence,
   eligible counted key(s), statement/policy/context digest, issuance and any
   proof-consumption receipt. Bind proposal/workload digest so a vote cannot
@@ -674,16 +674,14 @@ The following declarations show the linked subject and gate. The surrounding ont
   continuous validity via relevant revocation generations so deactivate and
   reactivate cannot resurrect a revoked observation. Validate proof at its
   recorded consumption, and check live subject/credential revocation at
-  resolution. Its short interactive challenge need not remain unexpired for
-  the lifetime of the gate. Accept an ineligible statement only as non-counting
+  resolution. A consumed proof survives challenge expiry. Ordinary logout, session expiry and proven clean owner turnover preserve the recorded positive for later settlement and execution by default. A `require_live_session:true` leaf also checks the submitting session at use. Verified compromise of that session, including an incident established after logout, disqualifies its positive under either setting. Accept an ineligible statement only as non-counting
   audit evidence where the policy expressly permits. Bound enumeration or
   refuse. Gate context, policy or duty-input changes require an explicit new
   epoch and fresh observations. Old observations never cross epochs.
 * Evaluate success/failure under one epoch lock. If both newly hold, the
   explicit failure rule wins. Evaluate timeout at the same authoritative
   instant in all entry points. A due deadline precedes a new vote at equality.
-  `on_timeout` selects a declared failure transition or an escalation/stale
-  observation. A fenced scheduler submits a typed trusted timer action using
+  The policy's `timeout.disposition` chooses failure, escalation or stale handling as permitted by the schema. A `timeout.action`, where required, resolves in the gate workflow. A fenced scheduler submits a typed trusted timer action using
   a deterministic key. Resuming an escalated manual or resolver epoch follows
   its explicitly selected policy. Legacy stale/report semantics retain their
   route. A failed transition guard leaves observation, proof, result and gate
@@ -771,7 +769,7 @@ when rehearsed in the same maintenance window.
    changes and resolver admission changes explicitly. Refuse undispositioned
    semantic differences. A protected plan is immutable and process-local until
    publication. An expired/evicted plan requires replanning.
-7. The first G activation on PostgreSQL always selects a prepared database and restricted runtime role under the storage contract, including for small stores. An installed authorizer requires the quiesced operator path on either engine. Subsequent ordinary apply enforces ≤5,000 affected migration rows, ≤5,000 changed
+7. For the first G on an existing SQLite store, quiesce the predecessor and build a separate private database and lock root. Verify the target, fence the predecessor, durably select the verified target and then grant the new lease. This also applies to small anonymous stores. On PostgreSQL select a prepared database and restricted runtime role under the same quiesced switch contract. Subsequent ordinary apply enforces ≤5,000 affected migration rows, ≤5,000 changed
    closure rows and the actual changeset/event cap **during plan and apply**.
    A source and N changed rows emitting one event each must satisfy N+1 ≤1,000;
    charge additional events and allocations individually. Never truncate to
@@ -844,7 +842,7 @@ The [Beads compatibility inventory](spec/beads-compatibility-inventory.md) binds
 | A | Strict decode/compile/get/schema/describe/plan/apply through the normal wire for the complete Beads editions and a renamed generic document. A one-state document and dual-role team keep system bookkeeping and have zero issue fields, slots, work lifecycle stamps or ready rows. Rename all relation/status/type/field keys and repeat. Negative corpus for unknown/cyclic/oversize definitions and index coverage. |
 | B | Golden pre-G vs post-G differential for all named and batch operations, two representations of Parent, DAG diamonds, pair and kind replacement, mixed cycle unions, each waits-for form, external collisions, guards and explanation/redaction separately. Include Beads ready vs claim exclusions, timer equality and ±1ns, all rank/declared cross-type tie cases, no creation time, provider-only, unassigned and terminal null cases. Compare the configured threshold-one manual approval and stale nonmanual report before G and at G without I on the same ordinary fixture. Preserve the corresponding fixed-policy refusals. At I test verified mapping, retired indicator and adoption hold. Verify errors, events, count/page order and receipt bytes or named edition projection. |
 | C | Authenticated RPC across ordinary, scoped, historical, provider and installed fixed-policy routes. Check point interpreter vs compiled SQL across all pages/counts, empty explicit caveats, multiple issuers, archived/reactivated principals, context revoke, project/team dual roles, hidden endpoints. Test ordinary create/retype/import/restore/callback/plan and cross-scope edits cannot introduce privileges. Public error projections must not enumerate secret membership. |
-| D | Attributed manual, resolver, hybrid, veto/timeout, multi-hop and ambiguous collapse, cross-leaf distinctness, authored-by exclusions, human presence from OIDC, API key without presence, and state changes while pending. Concurrent approval/resolve, old-key replay after archival, policy edit, revocation/inactive intermediates, context digest change and restart. Inspect immutable records, redacted event/watch, proof consumption and terminal decision identity. |
+| D | Attributed manual, resolver, hybrid, veto/timeout, multi-hop and ambiguous collapse, cross-leaf distinctness, authored-by exclusions, request-bound human verification from a qualifying issuer step-up or WebAuthn ceremony, API key without presence, and state changes while pending. Concurrent approval/resolve, old-key replay after archival, policy edit, revocation/inactive intermediates, context digest change and restart. Inspect immutable records, redacted event/watch, proof consumption and terminal decision identity. |
 | E | Force concurrent edge insert/insert, deletion of last path in a diamond, revocation vs claim/attest/read, ontology edit vs ordinary mutation, empty bucket vs insert, provider generation change at unchanged head, proof nonce vs two requests and two simultaneous last-admin changes. Assert serializable outcome, exact refusal or reset, and consistent history/index/receipt after injected pre-commit, mid-publication and response-loss failures. Test 4,999/5,000/5,001 closure changes separately from migration affected rows and 999/1,000/1,001 event cases. |
 | F | Rehearsal and cold recovery matrix above. Pin real baseline fixtures independently of the new decoder. Include old built-in, marked and native defaults, renamed scopes, removed overlay, active/archived principals, historical missing approvals/creator refs and forbidden resolver calls. Check both engine data and point-in-time history on both sides of G. |
 | P | Require P-lite before shared-contract freeze and P-full at the exact integrated head, in the [slice plan and qualification matrix](spec/generalized-ontology-slices.md). Run both SQL engines, Q4 ordered page, Q5 committed positive, contended and terminal claim, Q6 grouped count, independent all-page/count equality, the actual installed fixed provider, both 50,001-target-row rewrite timings and separate ordinary overflow refusals. Keep the inherited workload, latency and contention thresholds, original ordinary-view cap control, and historical REDs. Record one literal outcome per required cell. |
