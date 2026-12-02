@@ -28,6 +28,7 @@ assert len(report["runs"]) == 3
 assert all(run["public_transcript_compared"] and run["public_transcript_exchanges"] == 3 for run in report["runs"])
 rollback = report["runtime_rollback"]
 assert rollback["complete"] == "PASS_executable_image_prompt_plugin_data_transition"
+assert rollback["data"] == "PASS_snapshot_restore_public_readback"
 assert rollback["cleanup_verified"] is True
 assert rollback["wrong_digest_refused"] is True
 assert rollback["pin_mismatch_refused"] is True

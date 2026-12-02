@@ -5,7 +5,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-readonly SCRIPT_VERSION="r1-rollback-rehearsal-v1"
+readonly SCRIPT_VERSION="r1-rollback-rehearsal-v2"
 readonly BASE_WORK_ROOT="/tmp/plug-swarm/work"
 WORK_ROOT="${R1_WORK_ROOT:-$BASE_WORK_ROOT}"
 
@@ -14,7 +14,6 @@ source_dir=""
 plug_head_dump=""
 pre_manifest=""
 post_manifest=""
-reverse_command=""
 output_dir=""
 
 usage() {
@@ -30,14 +29,11 @@ Rehearsal options:
   --plug-head-dump FILE   synthetic or disposable Plug head-state dump
   --pre-switch-manifest FILE  pinned software/prompt/plugin manifest before switch
   --post-switch-manifest FILE pinned software/prompt/plugin manifest after switch
-  --reverse-command FILE  optional executable test adapter: FILE INPUT_DUMP OUTPUT_DIR
   --output DIR             evidence directory under /tmp/plug-swarm/work/
   --help                   show this help
 
-The harness freezes the copied Beads input read-only, verifies source immutability,
-and records digest-bound inputs. Adapter execution alone never qualifies reverse
-conversion or loss accounting. Production, staging, customer data,
-managed HA, deployment and release are never touched.
+The harness freezes the copied source read-only, verifies source immutability,
+and records digest-bound inputs for Plug-native recovery.
 USAGE
 }
 
@@ -102,28 +98,15 @@ write_plan() {
 script=$SCRIPT_VERSION
 mode=plan
 software_rollback_plan=pin pre-switch image/prompt/plugin manifests by digest; rehearse redeployment only in disposable resources
-data_rollback=keep Beads read-only; reverse a Plug head-state dump into a disposable frozen Beads copy
+data_rollback=freeze a Plug-native head dump for restoration into an empty target
 source_mutation=forbidden
-reverse_conversion=UNQUALIFIED (an adapter exit alone does not qualify fidelity)
 software_rollback=UNQUALIFIED (manifests are recorded; no redeployment is performed)
-loss_accounting=UNQUALIFIED until a real reverse report lists history, Plug-only kinds, blobs, principals, warnings, and unsupported fields
 managed_ha=UNQUALIFIED
 production=UNQUALIFIED
 customer_data=forbidden
 PLAN
   note "plan written to $output_dir/plan.txt"
   note "no source, store, cloud resource, deployment, or converter was touched"
-}
-
-run_reverse() {
-  local input_dump=$1 reverse_output=$2
-  [[ -x "$reverse_command" ]] || die "reverse command is not executable: $reverse_command"
-  safe_path "$reverse_command"
-  reverse_command=$(realpath -e -- "$reverse_command")
-  mkdir -p "$reverse_output"
-  # The adapter contract is intentionally tiny and disposable: input dump then output dir.
-  # This is a trusted adapter, not a sandbox. Never pass cloud/store credentials.
-  (cd "$reverse_output" && env -i PATH="$PATH" "$reverse_command" "$input_dump" "$reverse_output")
 }
 
 run_rehearsal() {
@@ -152,7 +135,7 @@ for directory, dirs, files in os.walk(sys.argv[1], followlinks=False):
 PY
   make_output_dir
 
-  local before after frozen dump_copy reverse_output reverse_status
+  local before after frozen dump_copy
   before=$(tree_digest "$source_dir")
   frozen="$output_dir/beads-readonly"
   cp -a --reflink=auto "$source_dir" "$frozen"
@@ -171,12 +154,6 @@ PY
   cp -- "$pre_manifest" "$output_dir/pre-switch-manifest"
   cp -- "$post_manifest" "$output_dir/post-switch-manifest"
   chmod 400 "$output_dir/pre-switch-manifest" "$output_dir/post-switch-manifest"
-  reverse_status=NOT_RUN
-  reverse_output="$output_dir/reverse-output"
-  if [[ -n "$reverse_command" ]]; then
-    run_reverse "$dump_copy" "$reverse_output"
-    reverse_status=PASS
-  fi
   after=$(tree_digest "$source_dir")
   [[ "$before" == "$after" ]] || die "source changed during rollback preparation"
 
@@ -192,9 +169,7 @@ PY
     echo "plug_head_dump_digest=$(file_digest "$dump_copy")"
     echo "pre_switch_manifest_digest=$(file_digest "$output_dir/pre-switch-manifest")"
     echo "post_switch_manifest_digest=$(file_digest "$output_dir/post-switch-manifest")"
-    echo "reverse_adapter_execution=$reverse_status"
-    echo "reverse_conversion=UNQUALIFIED"
-    echo "loss_accounting=UNQUALIFIED"
+    echo "native_recovery=NOT_RUN"
     echo "software_rollback=UNQUALIFIED (no redeployment performed)"
     echo "managed_ha=UNQUALIFIED"
     echo "production=UNQUALIFIED"
@@ -202,11 +177,6 @@ PY
   } > "$output_dir/rollback-rehearsal.txt"
   note "disposable Beads copy frozen read-only; source digest stayed $before"
   note "rollback report: $output_dir/rollback-rehearsal.txt"
-  if [[ "$reverse_status" == NOT_RUN ]]; then
-    note "reverse conversion was not invoked; loss accounting remains UNQUALIFIED"
-  else
-    note "trusted reverse adapter completed in disposable output $reverse_output; fidelity remains UNQUALIFIED"
-  fi
 }
 
 while (($#)); do
@@ -217,7 +187,6 @@ while (($#)); do
     --plug-head-dump) [[ $# -ge 2 ]] || die "--plug-head-dump needs FILE"; plug_head_dump=$2; shift 2 ;;
     --pre-switch-manifest) [[ $# -ge 2 ]] || die "--pre-switch-manifest needs FILE"; pre_manifest=$2; shift 2 ;;
     --post-switch-manifest) [[ $# -ge 2 ]] || die "--post-switch-manifest needs FILE"; post_manifest=$2; shift 2 ;;
-    --reverse-command) [[ $# -ge 2 ]] || die "--reverse-command needs FILE"; reverse_command=$2; shift 2 ;;
     --output) [[ $# -ge 2 ]] || die "--output needs DIR"; output_dir=$2; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;

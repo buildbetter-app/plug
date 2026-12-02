@@ -102,7 +102,7 @@ func TestB23SyntheticSQLSourceMappedPublicQueryHistoryAndPhysicalReopen(t *testi
 						t.Error(e)
 					}
 				})
-				before := reverseState(t, store)
+				before := importStoreState(t, store)
 				denied := false
 				for _, phase := range []string{"imported", "reopened"} {
 					if phase == "reopened" {
@@ -260,7 +260,7 @@ func TestB23SyntheticSQLSourceMappedPublicQueryHistoryAndPhysicalReopen(t *testi
 							t.Fatalf("below-floor source read: %+v", refusal)
 						}
 					}
-					if !reflect.DeepEqual(before, reverseState(t, store)) {
+					if !reflect.DeepEqual(before, importStoreState(t, store)) {
 						t.Fatal("public query/count/refusal changed restored records/history/mapping")
 					}
 				}

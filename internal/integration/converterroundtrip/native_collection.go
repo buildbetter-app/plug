@@ -197,9 +197,9 @@ func restorePreparedNativeCaptureCollection(ctx context.Context, p *nativeCollec
 	return report, nil
 }
 
-// Protected reverse metadata is small by format. Check the size on the
+// Protected retained-source metadata is small by format. Check the size on the
 // pinned reader before selecting or allocating the complete JSON value.
-func readReverseMetadataBlob(ctx context.Context, reader driver.Reader, hash driver.Hash, limit int64) ([]byte, error) {
+func readRetainedMetadataBlob(ctx context.Context, reader driver.Reader, hash driver.Hash, limit int64) ([]byte, error) {
 	if streams, ok := reader.(driver.BlobStreamReader); ok && driver.RetainedSourceRead(ctx) {
 		source, size, err := streams.OpenBlob(ctx, hash)
 		if err != nil {

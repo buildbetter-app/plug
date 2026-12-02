@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"reflect"
 	"sort"
@@ -63,7 +62,7 @@ func publicSourceFixture(t *testing.T, complete bool) ([]byte, *dumpformat.Archi
 	return data, a
 }
 
-func TestPublicDoltSourceRestoreHistoryAndLiveReverseAllDrivers(t *testing.T) {
+func TestPublicDoltSourceRestoreHistoryAndWriteAllDrivers(t *testing.T) {
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		for _, test := range []struct {
 			name        string
@@ -90,7 +89,7 @@ func TestPublicDoltSourceRestoreHistoryAndLiveReverseAllDrivers(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				store, lease, cleanup := openReverseTarget(t, engine)
+				store, lease, cleanup := openImportTarget(t, engine)
 				defer cleanup()
 				old, err := store.Meta(ctx)
 				if err != nil {
@@ -182,14 +181,6 @@ func TestPublicDoltSourceRestoreHistoryAndLiveReverseAllDrivers(t *testing.T) {
 						assertPublicSourceAsOf(t, store, report.Restored, source, frame.Sequence, revision, p.Admission.Actor)
 					}
 				}
-				baseline, err := reverseAllRestored(ctx, store)
-				if err != nil {
-					t.Fatal(err)
-				}
-				assertSourceOpaque(t, baseline.Result.JSONL, source)
-				if len(baseline.Result.Report.LostPostSwitchHistory) == 0 {
-					t.Fatal("head conversion claimed history replay")
-				}
 				id := source.Records("bead")[0].ID
 				writer := pipeline.New(store, lease, pipeline.WithOntology(service.NewOntology(nil)))
 				edit := func(description, key string) {
@@ -199,7 +190,7 @@ func TestPublicDoltSourceRestoreHistoryAndLiveReverseAllDrivers(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				edit("Public live reverse edit", "f")
+				edit("Public post-import edit", "f")
 				at := report.Restored.Head
 				historical, err := store.Read(ctx, driver.View{Incarnation: report.Restored.Incarnation, At: &at})
 				if err != nil {
@@ -214,21 +205,7 @@ func TestPublicDoltSourceRestoreHistoryAndLiveReverseAllDrivers(t *testing.T) {
 				if err != nil || !bytes.Equal(allocatorBytes, retainedBytes) {
 					t.Fatalf("post-import write lost allocator baseline: %v", err)
 				}
-				before := reverseState(t, store)
-				live, err := reverseAllRestored(ctx, store)
-				if err != nil || live.Snapshot.At == nil || live.Snapshot.At.String() != before.Meta.Head.String() || live.Snapshot.Incarnation != report.Restored.Incarnation || live.Result.Digest == baseline.Result.Digest {
-					t.Fatalf("live as-of boundary failed: %v", err)
-				}
-				assertPublicReverseDescription(t, live.Result.JSONL, id, "Public live reverse edit")
-				assertSourceOpaque(t, live.Result.JSONL, source)
-				if !reflect.DeepEqual(before, reverseState(t, store)) {
-					t.Fatal("reverse mutated the store")
-				}
-				captured, err := reverseAllRestored(ctx, reverseReadHook{Store: store, afterRead: func() { edit("Concurrent later edit", "e") }})
-				if err != nil || captured.Result.Digest != live.Result.Digest || captured.Snapshot.At == nil || *captured.Snapshot.At != *live.Snapshot.At {
-					t.Fatalf("reverse mixed live snapshots: %v", err)
-				}
-				t.Logf("PUBLIC_SOURCE_CONTROL archive=%s engine=%s mode=%s source_complete=%t first=%d head=%d target_head=%s floor=%s incarnation=%s reverse_at=%s reverse_incarnation=%s baseline_sha256=%s live_sha256=%s history_loss=%q beads_reimport=WAIT beads_readback=WAIT", source.SHA256(), engine, p.HistoryMode, h.Range.Complete, h.Range.First, h.Range.Head, report.Restored.Head, report.Restored.HistoryFloor, report.Restored.Incarnation, live.Snapshot.At, live.Snapshot.Incarnation, baseline.Result.Digest, live.Result.Digest, live.Result.Report.LostPostSwitchHistory)
+				t.Logf("PUBLIC_SOURCE_CONTROL archive=%s engine=%s mode=%s source_complete=%t first=%d head=%d target_head=%s floor=%s incarnation=%s", source.SHA256(), engine, p.HistoryMode, h.Range.Complete, h.Range.First, h.Range.Head, report.Restored.Head, report.Restored.HistoryFloor, report.Restored.Incarnation)
 			})
 		}
 	}
@@ -267,11 +244,11 @@ func assertPublicStoredImage(t *testing.T, r driver.Reader, source *dumpformat.A
 			t.Fatal(err)
 		}
 		for _, field := range []string{"title", "description", "priority"} {
-			if !sameReverseJSON(doc.Fields[field], bead.Body[field]) {
+			if !sameImportJSON(doc.Fields[field], bead.Body[field]) {
 				t.Fatalf("source field %s changed", field)
 			}
 		}
-		if !sameReverseJSON(append([]string{}, doc.Labels...), bead.Body["labels"]) {
+		if !sameImportJSON(append([]string{}, doc.Labels...), bead.Body["labels"]) {
 			t.Fatal("source labels changed")
 		}
 		for _, field := range dumpformat.OpaqueIssueFields() {
@@ -312,7 +289,7 @@ func assertPublicStoredImage(t *testing.T, r driver.Reader, source *dumpformat.A
 					}
 					var actual map[string]any
 					decode(t, got[0].Body, &actual)
-					if !sameReverseJSON(actual, want) {
+					if !sameImportJSON(actual, want) {
 						t.Fatal("complete public memory source/provenance changed")
 					}
 					continue
@@ -406,31 +383,11 @@ func assertPublicHistoryBinding(t *testing.T, r driver.Reader, source *dumpforma
 	}
 }
 
-func assertPublicReverseDescription(t *testing.T, data []byte, id, want string) {
-	t.Helper()
-	d := json.NewDecoder(bytes.NewReader(data))
-	for {
-		var row struct{ ID, Description string }
-		if err := d.Decode(&row); err == io.EOF {
-			t.Fatal("live bead missing")
-			return
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		if row.ID == id {
-			if row.Description != want {
-				t.Fatal("stale source substituted for live readback")
-			}
-			return
-		}
-	}
-}
-
 func TestPublicDoltPartialStrictRefusalAtomicAllDrivers(t *testing.T) {
 	data, _ := publicSourceFixture(t, false)
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			store, lease, cleanup := openReverseTarget(t, engine)
+			store, lease, cleanup := openImportTarget(t, engine)
 			defer cleanup()
 			p, _ := admittedImportProfile(t, data)
 			for _, populated := range []bool{false, true} {

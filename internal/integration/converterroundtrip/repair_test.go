@@ -739,13 +739,14 @@ func TestB27NonemptyAuxiliaryArchiveRetentionAcrossDrivers(t *testing.T) {
 						t.Fatalf("source fields, opaque bytes or verification flags changed: %s %s", record.Source.Table, got[0].Body)
 					}
 				}
-				dump, err := retainedReverseDump(ctx, r)
-				if err != nil || dump.Manifest.History != "available-unverified" {
-					t.Fatalf("retained reverse archive lost unverified disposition: %v", err)
+				validated, err := dumpformat.Read(bytes.NewReader(retained))
+				if err != nil || validated.Manifest().History != "available-unverified" {
+					t.Fatalf("retained source archive lost unverified disposition: %v", err)
 				}
 				member, _ := sourceArchive.Member("records/beads-archive.ndjson")
-				if !bytes.Equal(dump.Members["records/beads-archive.ndjson"], member) {
-					t.Fatal("retained reverse archive lost nonempty auxiliary rows")
+				got, _ := validated.Member("records/beads-archive.ndjson")
+				if !bytes.Equal(got, member) {
+					t.Fatal("retained source archive lost nonempty auxiliary rows")
 				}
 			}
 			t.Run("restored", check)

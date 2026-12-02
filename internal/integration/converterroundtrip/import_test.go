@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,7 +13,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -389,41 +387,6 @@ func TestAdmittedImportRestoresCommentAndServesWorkload(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(applied, replayed) {
 				t.Fatalf("tx.apply replay applied=%+v replay=%+v err=%v", applied, replayed, err)
 			}
-			if _, err := reverseconverter.ReadBytes(data); err != nil {
-				t.Fatalf("reverse read: %v", err)
-			} else if converted, err := reverseconverter.ConvertArchiveWithOptions(data, reverseconverter.Options{All: true}); err != nil {
-				t.Fatalf("reverse convert: %v", err)
-			} else {
-				decoder := json.NewDecoder(bytes.NewReader(converted.JSONL))
-				found := false
-				for {
-					var line struct {
-						ID       string                     `json:"id"`
-						Metadata map[string]json.RawMessage `json:"metadata"`
-					}
-					err := decoder.Decode(&line)
-					if errors.Is(err, io.EOF) {
-						break
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					if line.ID != agentStateID {
-						continue
-					}
-					for field, want := range opaque {
-						got, ok := line.Metadata["beads."+field]
-						encoded, marshalErr := json.Marshal(want)
-						if !ok || marshalErr != nil || !bytes.Equal(got, encoded) {
-							t.Fatalf("reverse %s metadata=%s want=%s (present=%v marshal=%v)", field, got, encoded, ok, marshalErr)
-						}
-					}
-					found = true
-				}
-				if !found {
-					t.Fatalf("reverse output omitted agent_state for %s", agentStateID)
-				}
-			}
 		})
 	}
 }
@@ -560,7 +523,7 @@ func TestSourcePlaneFoundationRefusesUnadaptedExecutionBeforeWrite(t *testing.T)
 			if _, err := p.Detached(); err != nil {
 				t.Fatal("valid detached preparation blocked", err)
 			}
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			counted := &labelWriteCounter{Store: store}
 			for _, call := range []func() error{
 				func() error {
@@ -577,7 +540,7 @@ func TestSourcePlaneFoundationRefusesUnadaptedExecutionBeforeWrite(t *testing.T)
 					t.Fatalf("unadapted joint execution=%v", err)
 				}
 			}
-			if counted.writes != 0 || !reflect.DeepEqual(before, reverseState(t, store)) {
+			if counted.writes != 0 || !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("refused joint execution mutated target")
 			}
 			cp := store.(driver.CheckpointStore)
@@ -611,7 +574,7 @@ func TestSourcePlaneFoundationRefusesUnadaptedExecutionBeforeWrite(t *testing.T)
 				t.Fatal(err)
 			}
 			afterCheckpoint, err := cp.LoadCheckpoint(ctx, namespace)
-			if err != nil || !reflect.DeepEqual(beforeCheckpoint, afterCheckpoint) || !reflect.DeepEqual(before, reverseState(t, store)) {
+			if err != nil || !reflect.DeepEqual(beforeCheckpoint, afterCheckpoint) || !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("direct refusal/rollback changed graph/checkpoint/receipt")
 			}
 			for _, mode := range []driver.RestoreHistoryMode{driver.RestoreHistoryModeFull, driver.RestoreHistoryModePartial} {
@@ -669,7 +632,7 @@ func TestSourcePlaneFoundationRefusesUnadaptedExecutionBeforeWrite(t *testing.T)
 						t.Fatal(err)
 					}
 					afterCheckpoint, err := cp.LoadCheckpoint(ctx, namespace)
-					if err != nil || !reflect.DeepEqual(beforeCheckpoint, afterCheckpoint) || !reflect.DeepEqual(before, reverseState(t, store)) {
+					if err != nil || !reflect.DeepEqual(beforeCheckpoint, afterCheckpoint) || !reflect.DeepEqual(before, importStoreState(t, store)) {
 						t.Fatal("history refusal/rollback changed graph/checkpoint/receipt")
 					}
 				})
@@ -769,7 +732,7 @@ func TestSourcePlaneArchiveCannotUseLegacyRestoreRoutes(t *testing.T) {
 		t.Run(engine, func(t *testing.T) {
 			ctx := context.Background()
 			store, lease, _ := openIdentityTarget(t, engine)
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			counted := &labelWriteCounter{Store: store}
 			cp := store.(driver.CheckpointStore)
 			namespace := "plugin/workflow/default/durable"
@@ -791,7 +754,7 @@ func TestSourcePlaneArchiveCannotUseLegacyRestoreRoutes(t *testing.T) {
 				}
 			}
 			afterCheckpoint, err := cp.LoadCheckpoint(ctx, namespace)
-			if err != nil || counted.writes != 0 || !reflect.DeepEqual(before, reverseState(t, store)) || !reflect.DeepEqual(beforeCheckpoint, afterCheckpoint) {
+			if err != nil || counted.writes != 0 || !reflect.DeepEqual(before, importStoreState(t, store)) || !reflect.DeepEqual(beforeCheckpoint, afterCheckpoint) {
 				t.Fatal("legacy route published or staged a partial plane")
 			}
 		})

@@ -45,17 +45,16 @@ type nativeRecordingProfile struct {
 }
 
 type nativeRecordingFixture struct {
-	Schema                string            `json:"schema"`
-	SourceCommit          string            `json:"source_commit"`
-	SourceTree            string            `json:"source_tree"`
-	Commands              []string          `json:"commands"`
-	ProjectionFields      []string          `json:"projection_fields"`
-	IDs                   []string          `json:"ids"`
-	MemoryKey             string            `json:"memory_key"`
-	ConfigKey             string            `json:"config_key"`
-	ExternalFamilies      []string          `json:"external_families"`
-	StatusCategories      map[string]string `json:"status_categories"`
-	ReverseArchivedFields []string          `json:"reverse_archived_fields"`
+	Schema           string            `json:"schema"`
+	SourceCommit     string            `json:"source_commit"`
+	SourceTree       string            `json:"source_tree"`
+	Commands         []string          `json:"commands"`
+	ProjectionFields []string          `json:"projection_fields"`
+	IDs              []string          `json:"ids"`
+	MemoryKey        string            `json:"memory_key"`
+	ConfigKey        string            `json:"config_key"`
+	ExternalFamilies []string          `json:"external_families"`
+	StatusCategories map[string]string `json:"status_categories"`
 }
 
 type nativePublicArtifact struct {
@@ -585,130 +584,6 @@ func nativeComparePublicConfigSources(config, memories []dumpformat.Record, poli
 	}
 	if !nativeEqualJSON(policy, expected.Policy) {
 		return errors.New("config policy differs from complete independent observations")
-	}
-	return nil
-}
-
-// This is the declared reverse mapping of validated input provenance, separate
-// from independently observed configuration and from the unchanged ordinary
-// JSONL/archive comparison. The explicit fixture names the nonnil source
-// archive fields for this vector; the protocol catalog names opaque columns.
-// Every generated key/value and all original user metadata remain exact.
-
-func nativeProjectPublicReverseExpectation(ordinary []byte, records []dumpformat.Record, archivedFields []string) ([]byte, error) {
-	projection, err := nativeDecodePublicProjection(ordinary)
-	if err != nil {
-		return nil, err
-	}
-	declared := map[string]bool{}
-	for _, field := range archivedFields {
-		if field == "" || declared[field] {
-			return nil, fmt.Errorf("invalid or duplicate reverse archive field %q", field)
-		}
-		declared[field] = true
-	}
-	if len(declared) == 0 {
-		return nil, errors.New("reverse archive field profile is empty")
-	}
-	seen := map[string]bool{}
-	for _, record := range records {
-		issue, exists := projection.Issues[record.ID]
-		if record.Kind != "bead" || record.Source.Table != "issues" || !exists || seen[record.ID] {
-			return nil, fmt.Errorf("reverse input issue census differs at %q", record.ID)
-		}
-		seen[record.ID] = true
-		metadata, ok := issue["metadata"].(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("ordinary issue %q metadata is not an object", record.ID)
-		}
-		add := func(key string, value any) error {
-			if _, collision := metadata[key]; collision {
-				return fmt.Errorf("ordinary issue %q metadata collides with declared reverse key %q", record.ID, key)
-			}
-			metadata[key] = value
-			return nil
-		}
-		for _, field := range dumpformat.OpaqueIssueFields() {
-			value, present := record.Source.Fields[field]
-			if !present || declared[field] {
-				return nil, fmt.Errorf("issue %q missing or overlapping opaque source field %q", record.ID, field)
-			}
-			if err := add("beads."+field, value); err != nil {
-				return nil, err
-			}
-		}
-		archived := map[string]any{}
-		for _, field := range archivedFields {
-			value, present := record.Source.Fields[field]
-			if !present {
-				return nil, fmt.Errorf("issue %q missing declared archive field %q", record.ID, field)
-			}
-			// Complete source provenance retains explicit nulls. The fixed
-			// reverse contract archives only nonnull values in metadata.
-			if value != nil {
-				archived[field] = value
-			}
-		}
-		// The accepted reverse contract also preserves a textual pinned value
-		// inside the source archive while mapping its public boolean value.
-		if value, textual := record.Source.Fields["pinned"].(string); textual {
-			archived["pinned"] = value
-		}
-		if len(archived) > 0 {
-			encoded, err := json.Marshal(archived)
-			if err != nil {
-				return nil, err
-			}
-			if err := add("_plug_source_fields", string(encoded)); err != nil {
-				return nil, err
-			}
-		}
-		if status, _ := record.Source.Fields["status"].(string); status == "" {
-			category, ok := record.Body["status_category"].(string)
-			if !ok || category == "" {
-				return nil, fmt.Errorf("issue %q lacks source status and category", record.ID)
-			}
-			if err := add("_plug_status_category", category); err != nil {
-				return nil, err
-			}
-		}
-		if outcome, present := record.Body["result"]; present && outcome != nil {
-			value, ok := outcome.(string)
-			if !ok || value == "" {
-				return nil, fmt.Errorf("issue %q has invalid result", record.ID)
-			}
-			if err := add("_plug_status_outcome", value); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if len(seen) != len(projection.Issues) {
-		return nil, errors.New("reverse input issue census is incomplete")
-	}
-	return json.Marshal(projection)
-}
-
-// Ordinary import retains exactly its original user memories. Reverse adds an
-// explicitly enumerated config-memory set; no prefix is discarded or treated
-// as effective source configuration. Report checks are independent of JSONL.
-
-func nativeComparePublicReverse(ordinary, actual []byte, expected nativePublicConfigExpectation, references []string, configCount int) error {
-	want, err := nativeDecodePublicProjection(ordinary)
-	if err != nil {
-		return err
-	}
-	got, err := nativeDecodePublicProjection(actual)
-	if err != nil {
-		return err
-	}
-	if !nativeEqualJSON(got.Issues, want.Issues) || !nativeEqualJSON(got.Edges, want.Edges) || !nativeEqualJSON(got.Comments, want.Comments) {
-		return errors.New("reverse changed issue/relation/comment semantics")
-	}
-	if !nativeEqualJSON(got.Memories, expected.Memories) {
-		return errors.New("reverse config/user-memory set or values differ")
-	}
-	if configCount != len(expected.Config) || len(references) != len(expected.References) || len(references) > 0 && !nativeEqualJSON(references, expected.References) {
-		return errors.New("reverse config report differs from independent observations")
 	}
 	return nil
 }

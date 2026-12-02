@@ -70,7 +70,7 @@ func RecoverBoundSourceImport(ctx context.Context, target driver.Store) (driver.
 	}
 	if commitBinding.StoreID != meta.StoreID || commitBinding.Incarnation != meta.Incarnation {
 		// A native dump/restore preserves the original source binding for
-		// reverse provenance. Its store incarnation cannot authorize live
+		// source provenance. Its store incarnation cannot authorize live
 		// provider adoption on this restored store.
 		return driver.RestoreImportProfile{}, Report{}, false, nil
 	}
@@ -192,8 +192,8 @@ func recoverSourceImportReader(ctx context.Context, r driver.SourcePlaneSnapshot
 				return Report{}, nil, driver.ErrRestoreBindingMismatch{Field: "source.importTime"}
 			}
 		} else {
-			// Preserve historical reverse for archives containing provenance
-			// alone and for the full-history source replay contract.
+			// Verify retained provenance for archival and full-history imports.
+			// Verify the current origin too when a checkpoint is present.
 			var current json.RawMessage
 			if cp.Generation != 0 {
 				current, err = recoverWorkflowCheckpoint(cp, binding.Providers[0])
@@ -328,7 +328,6 @@ func recoverWorkflowCheckpoint(cp driver.Checkpoint, provider driver.SourcePlane
 }
 
 // Resource admission and cancellation are not evidence of corrupt source data.
-// Recovery and live reverse also return this mapping directly to callers.
 // Keep semantic inspection diagnostics out of the returned refusal.
 func sourceInspectionFailure(cause, malformed error) error {
 	var commitConflict driver.ErrRestoreCommitConflict

@@ -17,7 +17,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
@@ -209,7 +208,7 @@ func statusRoundTripHistory(t *testing.T) ([]byte, []dumpformat.ProjectStatus) {
 	return writeTarMembers(t, members), statuses
 }
 
-func TestBeadsDestinationStatusRoundTripAllDrivers(t *testing.T) {
+func TestNativeImportedStatusConservationAllDrivers(t *testing.T) {
 	data, statuses := statusRoundTripHistory(t)
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
@@ -261,21 +260,19 @@ func TestBeadsDestinationStatusRoundTripAllDrivers(t *testing.T) {
 			if _, err := RestoreImportWithLease(ctx, bytes.NewReader(data), store, lease, profile); err != nil {
 				t.Fatal("import Beads status fixture", err)
 			}
-			reversed, err := ReverseRestoredWithOptions(ctx, store, reverseconverter.Options{BeadsDestination: true})
-			if err != nil {
-				t.Fatal("reverse Beads status fixture", err)
+			bound, recovered, found, err := RecoverBoundSourceImport(driver.WithRetainedSourceRead(ctx), store)
+			if err != nil || !found || !reflect.DeepEqual(bound, profile) || recovered.SourceOriginSHA256() == "" || recovered.Archive == nil {
+				t.Fatalf("recover admitted status fixture: found=%t err=%v", found, err)
 			}
-			rows := sourceReverseRows(t, reversed.Result.JSONL)
-			if len(rows) != len(statuses) {
-				t.Fatalf("reverse issue count = %d, want %d", len(rows), len(statuses))
+			defer recovered.Archive.ReleaseNativeDecoded()
+			got := recovered.Archive.Records("bead")
+			if len(got) != len(statuses) {
+				t.Fatalf("retained issue count = %d, want %d", len(got), len(statuses))
 			}
 			for i, status := range statuses {
-				t.Run(status.Name, func(t *testing.T) {
-					id := fmt.Sprintf("pl-p50%02d", i)
-					if got := rows[id]["status"]; got != status.Name {
-						t.Fatalf("Beads status = %q, want %q", got, status.Name)
-					}
-				})
+				if got[i].ID != fmt.Sprintf("pl-p50%02d", i) || got[i].Source.Fields["status"] != status.Name {
+					t.Fatalf("retained status for %s = %v, want %s", got[i].ID, got[i].Source.Fields["status"], status.Name)
+				}
 			}
 		})
 	}
@@ -553,7 +550,7 @@ func TestFullSourceHistoryRefusedPublicationConservesCoreAndNamespace(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			beforeCP, err := cap.LoadCheckpoint(ctx, plan.Providers[0].Namespace)
 			if err != nil {
 				t.Fatal(err)
@@ -565,7 +562,7 @@ func TestFullSourceHistoryRefusedPublicationConservesCoreAndNamespace(t *testing
 						t.Fatal("full joined incomplete publication accepted or wrong refusal", err)
 					}
 					cp, err := cap.LoadCheckpoint(ctx, plan.Providers[0].Namespace)
-					if err != nil || !reflect.DeepEqual(before, reverseState(t, store)) || !reflect.DeepEqual(cp, beforeCP) {
+					if err != nil || !reflect.DeepEqual(before, importStoreState(t, store)) || !reflect.DeepEqual(cp, beforeCP) {
 						t.Fatal("refused full history published core or namespace", err)
 					}
 				})

@@ -30,7 +30,7 @@ type GateEvidence struct {
 	LatencyTargets       map[string]time.Duration `json:"latency_targets_ns"`
 	ReferenceBaseline    bool                     `json:"reference_baseline"`
 	Failover             bool                     `json:"managed_failover"`
-	Rollback             bool                     `json:"complete_rollback"`
+	NativeRollback       bool                     `json:"complete_native_rollback"`
 	PlatformSafety       bool                     `json:"platform_safety"`
 	AuthenticatedStaging bool                     `json:"authenticated_staging"`
 }
@@ -85,7 +85,7 @@ func EvaluateGate(now time.Time, evidence GateEvidence) []string {
 			waits = append(waits, Compare(day.Baseline, day.Shadow, evidence.LatencyTargets)...)
 		}
 	}
-	for name, pass := range map[string]bool{"reference_baseline": evidence.ReferenceBaseline, "managed_failover": evidence.Failover, "complete_rollback": evidence.Rollback, "platform_safety": evidence.PlatformSafety, "authenticated_staging": evidence.AuthenticatedStaging} {
+	for name, pass := range map[string]bool{"reference_baseline": evidence.ReferenceBaseline, "managed_failover": evidence.Failover, "complete_native_rollback": evidence.NativeRollback, "platform_safety": evidence.PlatformSafety, "authenticated_staging": evidence.AuthenticatedStaging} {
 		if !pass {
 			waits = append(waits, name+"_unqualified")
 		}

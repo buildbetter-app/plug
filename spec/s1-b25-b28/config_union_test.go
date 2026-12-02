@@ -304,14 +304,6 @@ func TestB27ConfigUnionStoredOntologyAndReopenAcrossDrivers(t *testing.T) {
 						t.Fatal("configuration/ontology/history changed after real SQL reopen")
 					}
 				}
-				// Reverse has a deliberately separate profile boundary. This
-				// assertion prevents an import success from becoming a reverse claim.
-				state := configUnionSnapshotState(t, s, data, profile)
-				result, err := converterroundtrip.ReverseRestored(s.ctx, s.store)
-				var refusal converterroundtrip.ReverseRefusal
-				if !errors.As(err, &refusal) || refusal.Reason != "missing_source_evidence" || len(result.Result.JSONL) != 0 || !reflect.DeepEqual(state, configUnionSnapshotState(t, s, data, profile)) {
-					t.Fatalf("unreleased strict reverse path was not closed: %v", err)
-				}
 			})
 		}
 	}

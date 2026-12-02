@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -74,15 +73,6 @@ type typedManifest struct {
 	Binding        typedBinding  `json:"binding"`
 	EvidenceSHA256 string        `json:"evidence_sha256"`
 	Evidence       typedEvidence `json:"evidence"`
-}
-type typedAssessment struct {
-	Format         string         `json:"format"`
-	Case           string         `json:"case"`
-	Status         string         `json:"status"`
-	Gaps           []string       `json:"gaps"`
-	Differences    []string       `json:"differences"`
-	EqualityCredit int            `json:"equality_credit"`
-	Observed       *typedManifest `json:"observed,omitempty"`
 }
 
 const typedReaderCommit = "e25cf419c9bc516fa3dd91394ee93a846255d7ba"
@@ -434,81 +424,4 @@ func bindTypedArchive(archive []byte, manifest *typedManifest) error {
 		}
 	}
 	return nil
-}
-
-// SQL type, column presence/order and exact tagged cells participate in the
-// comparison. Row order does not; multiplicity does. No normalized defaults
-// or metadata values fill an absent native column or cell.
-func typedTableDifferences(expected, observed []typedTable, scope string) []string {
-	left, right := map[string]typedTable{}, map[string]typedTable{}
-	for _, table := range expected {
-		left[table.Name] = table
-	}
-	for _, table := range observed {
-		right[table.Name] = table
-	}
-	all := map[string]bool{}
-	for name := range left {
-		all[name] = true
-	}
-	for name := range right {
-		all[name] = true
-	}
-	differences := []string{}
-	for name := range all {
-		a, aOK := left[name]
-		b, bOK := right[name]
-		if !aOK || !bOK {
-			differences = append(differences, scope+"/"+name+"/presence")
-			continue
-		}
-		if !reflect.DeepEqual(a.Columns, b.Columns) {
-			differences = append(differences, scope+"/"+name+"/columns-and-sql-types")
-		}
-		rows := func(table typedTable) []string {
-			values := []string{}
-			for _, row := range table.Rows {
-				data, _ := json.Marshal(row)
-				values = append(values, string(data))
-			}
-			sort.Strings(values)
-			return values
-		}
-		if !reflect.DeepEqual(rows(a), rows(b)) {
-			differences = append(differences, scope+"/"+name+"/tagged-cells-and-row-multiplicity")
-		}
-	}
-	sort.Strings(differences)
-	return differences
-}
-
-func compareTypedManifests(caseName string, expected, observed *typedManifest, nativeAccepted bool) typedAssessment {
-	result := typedAssessment{Format: "plug-public-typed-comparison/1", Case: caseName, Status: "GAP", Gaps: []string{}, Differences: []string{}, Observed: observed}
-	if observed == nil {
-		result.Gaps = append(result.Gaps, "observed_target_typed_input_missing")
-	}
-	if expected == nil {
-		result.Gaps = append(result.Gaps, "intended_source_typed_input_not_supplied")
-	}
-	if !nativeAccepted {
-		result.Gaps = append(result.Gaps, "existing_native_raw_or_metadata_oracle_not_equal")
-	}
-	if len(result.Gaps) != 0 {
-		return result
-	}
-	if expected.Binding.Role != "intended-source" || observed.Binding.Role != "observed-target" || expected.Binding.Case != caseName || observed.Binding.Case != caseName || expected.Binding.SourceSHA256 != observed.Binding.SourceSHA256 || expected.Binding.LiveSHA256 != observed.Binding.LiveSHA256 || expected.Binding.Workspace == observed.Binding.Workspace || expected.Binding.StoreID == observed.Binding.StoreID || expected.EvidenceSHA256 == observed.EvidenceSHA256 {
-		result.Gaps = append(result.Gaps, "wrong_source_or_self_comparison")
-		return result
-	}
-	result.Differences = typedTableDifferences(expected.Evidence.Working.Tables, observed.Evidence.Working.Tables, "working")
-	// Immutable image identity and complete history are compared separately;
-	// a post-import commit cannot stand in for its original source commit.
-	if !reflect.DeepEqual(expected.Evidence.Images, observed.Evidence.Images) {
-		result.Differences = append(result.Differences, "immutable-images")
-	}
-	result.Status = "FAIL"
-	if len(result.Differences) == 0 {
-		result.Status, result.EqualityCredit = "PASS", 1
-	}
-	return result
 }

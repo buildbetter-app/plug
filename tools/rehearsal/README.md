@@ -18,9 +18,9 @@ then compares three actual public read calls over independent HTTP and MCP
 transport frames on the same quiescent restored store. The comparison keeps
 request IDs, caller metadata, complete results and exact numeric tokens; the
 ordinary sampled lifecycle writes remain outside its read-only profile.
-It then attempts reverse conversion of the post-workload native dump. The owned
-directory, stores, HTTP clients and listeners close before a successful report
-is returned.
+It freezes the post-workload Plug-native dump for the rollback rehearsal. The
+owned directory, stores, HTTP clients and listeners close before a successful
+report is returned.
 There is no input for a server URL, DSN, bearer, command adapter or cloud account.
 
 Agent workloads use service API keys. Dump/restore preparation uses a separate
@@ -37,8 +37,7 @@ The three sampled preparations retain their descriptor-only rollback rows and
 explicit WAIT results. Before returning PASS, `RunDisposable` also invokes the
 separate complete owned edition transition once, requires its source-bound real
 artifact/readback/cleanup receipt, and includes it as `runtime_rollback`. A
-failed transition or incomplete receipt blocks the caller preparation. Neither
-row qualifies a production deployment or reverse Beads data rollback.
+failed transition or incomplete receipt blocks the caller preparation.
 
 `RunDeployableRollback` separately builds two static Bazel edition profiles from
 one exact clean source SHA/tree and builds real scratch Docker images with
@@ -83,7 +82,7 @@ must fail with `incarnation_changed` while current cursors continue. An explicit
 write key must start without a prior receipt in each restored incarnation and
 then replay the identical response. The final old prompt and module canaries
 run after rollback. Native head snapshots deliberately do not claim original
-receipt/history replay or Beads reverse/reimport fidelity.
+receipt/history replay.
 
 Digest and source/image pin failures cannot activate a partial generation.
 A failed stop cannot start a successor. A failed candidate install/start/readback
@@ -151,8 +150,8 @@ The evaluator requires:
 - A completed shadow window of at least fourteen days and seven measured,
   complete UTC dates immediately before the window's end date. Each day is
   compared against the reference pool and explicit per-method targets.
-- Separately reviewed reference-pool, managed-failover, complete-rollback,
-  platform-safety and authenticated-staging evidence. Booleans in a trusted
+- Separately reviewed reference-pool, managed-failover, complete Plug-native rollback
+  (complete_native_rollback), platform-safety and authenticated-staging evidence. Booleans in a trusted
   record describe those external reviews; they do not produce or authenticate
   the underlying proof.
 
@@ -161,11 +160,8 @@ The evaluator requires:
 Three preparations in one session are not three nightly rehearsals and cannot
 replace a shadow fortnight or its last measured week. Reports always say
 `r1_qualification: WAIT`; same-session receipts are deliberately unclean for
-gate admission. The native-head reverse profile currently refuses the dump.
-That measured refusal is WAIT, and a future conversion alone would still need
-import, loss accounting and source-system readback. The consumed edition transition qualifies disposable snapshot deployment/rollback
-mechanics only. The sampled descriptor rows remain preparation evidence. Managed
-HA, RPO/RTO, staging, old-release/schema compatibility, Beads reverse/reimport,
+gate admission. The consumed edition transition exercises disposable snapshot deployment and rollback mechanics only. The sampled descriptor rows remain preparation evidence. Managed
+HA, RPO/RTO, staging, old-release/schema compatibility,
 concurrent writers, independent principals and the full I8/R1 gates remain
 unqualified. Full S1 remains 0/28 and E3 remains 4/5.
 

@@ -29,9 +29,9 @@ import xml.etree.ElementTree as ET
 
 CAPTURE_ERROR = 86
 # Existing automatically prepared manual exception; other captures stay opt-in.
-PUBLIC_RUNTIME_TARGET = "//tools/roundtrip:public_beads_runtime_test"
+PUBLIC_RUNTIME_TARGET = "//tools/roundtrip:public_source_runtime_test"
 PUBLIC_RUNTIME_TARGETS = frozenset({
-    "//tools/roundtrip:public_beads_runtime_test",
+    PUBLIC_RUNTIME_TARGET,
     "//spec/s1-b25-b28:public_recording_test",
 })
 # Native adoption replaces this and the descriptor only after official-byte

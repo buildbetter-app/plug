@@ -181,7 +181,7 @@ func TestNativeSchema66ReceivingCountsOmissionsAndPreservesSources(t *testing.T)
 				t.Fatal("own-version receiving", err)
 			}
 			assertNative66Receiving(t, store, report)
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			capability, err := driver.RequireWorkflowCheckpointStore(store, lease)
 			if err != nil {
 				t.Fatal(err)
@@ -204,11 +204,11 @@ func TestNativeSchema66ReceivingCountsOmissionsAndPreservesSources(t *testing.T)
 				t.Fatal("repeated import bypassed the populated-target guard", err)
 			}
 			after, err := capability.LoadCheckpoint(ctx, plan.Providers[0].Namespace)
-			if err != nil || !reflect.DeepEqual(checkpoint, after) || !reflect.DeepEqual(before, reverseState(t, store)) {
+			if err != nil || !reflect.DeepEqual(checkpoint, after) || !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("repeated import refusal changed core or namespace", err)
 			}
 			_, recoveredBefore, found, err := RecoverBoundSourceImport(ctx, store)
-			if err != nil || !found || !reflect.DeepEqual(report.Receipt, recoveredBefore.Receipt) || !reflect.DeepEqual(report.NativeSchemas, recoveredBefore.NativeSchemas) || !reflect.DeepEqual(report.NativeFamilies, recoveredBefore.NativeFamilies) || !reflect.DeepEqual(report.SourcePlanes, recoveredBefore.SourcePlanes) || !reflect.DeepEqual(before, reverseState(t, store)) {
+			if err != nil || !found || !reflect.DeepEqual(report.Receipt, recoveredBefore.Receipt) || !reflect.DeepEqual(report.NativeSchemas, recoveredBefore.NativeSchemas) || !reflect.DeepEqual(report.NativeFamilies, recoveredBefore.NativeFamilies) || !reflect.DeepEqual(report.SourcePlanes, recoveredBefore.SourcePlanes) || !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("read-only receipt recovery changed destination or accounting", err)
 			}
 			store, lease = reopen()
@@ -412,7 +412,7 @@ func TestNativeSchema66NamedGapRefusesBeforePublication(t *testing.T) {
 			store, lease, _ := openIdentityTarget(t, engine)
 			plan := nativeHistoryPlan(t, data, store, lease)
 			profile := driver.RestoreImportProfile{Admission: driver.RestoreImportAdmission{Mode: "authenticated", Actor: model.PrincipalRef{Kind: "user", ID: "restore-admin"}, Authority: "restore-admin", AdmissionDigest: strings.Repeat("a", 64)}, SourceStoreID: driver.StoreID(plan.SourceStoreID), Method: "offline.restore.import", IdempotencyKey: strings.Repeat("b", 32), ArchiveDigest: plan.ArchiveSHA256, HistoryMode: driver.RestoreHistoryModeFull, HistoryTime: nativeFixtureTime.Format(time.RFC3339Nano)}
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			capability, err := driver.RequireWorkflowCheckpointStore(store, lease)
 			if err != nil {
 				t.Fatal(err)
@@ -429,7 +429,7 @@ func TestNativeSchema66NamedGapRefusesBeforePublication(t *testing.T) {
 				t.Fatalf("source schema absence erased real history gap: %v", err)
 			}
 			after, err := capability.LoadCheckpoint(context.Background(), namespace)
-			if err != nil || !reflect.DeepEqual(before, reverseState(t, store)) || !reflect.DeepEqual(checkpoint, after) {
+			if err != nil || !reflect.DeepEqual(before, importStoreState(t, store)) || !reflect.DeepEqual(checkpoint, after) {
 				t.Fatal("gap refusal changed core or namespace", err)
 			}
 		})

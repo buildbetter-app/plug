@@ -48,7 +48,7 @@ func TestIDStyleAStoreWideHashRetriesRollbackAndReopen(t *testing.T) {
 			occupied = append(occupied, tombstone)
 			putIdentityOccupants(t, store, lease, occupied, false)
 			putIdentityOccupants(t, store, lease, []string{tombstone}, true)
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			want, _ := driver.HashCandidate("demo", input, 4, 1)
 			parent := "demo-7"
 			child := parent + ".5"
@@ -90,7 +90,7 @@ func TestIDStyleAStoreWideHashRetriesRollbackAndReopen(t *testing.T) {
 			if err = tx.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(before, reverseState(t, store)) {
+			if !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("rollback leaked allocator state or records")
 			}
 			options := []pipeline.Option{pipeline.WithClock(func() time.Time { return now }), pipeline.WithOntology(service.NewOntology(nil))}
@@ -101,14 +101,14 @@ func TestIDStyleAStoreWideHashRetriesRollbackAndReopen(t *testing.T) {
 			if err != nil || len(commit.Results) != 1 || commit.Results[0].Ref.ID != want {
 				t.Fatalf("ten global collisions plus tombstone did not select length4 nonce1: %+v %v want=%s", commit, err, want)
 			}
-			saved := reverseState(t, store)
+			saved := importStoreState(t, store)
 			store, lease = reopen()
-			if !reflect.DeepEqual(saved, reverseState(t, store)) {
+			if !reflect.DeepEqual(saved, importStoreState(t, store)) {
 				t.Fatal("reopen changed collision records or allocator state")
 			}
 			writer = pipeline.New(store, lease, options...)
 			replay, err := writer.ApplyWithOutcome(ctx, profile.Admission.Actor, changes, meta)
-			if err != nil || !replay.Replayed || !reflect.DeepEqual(commit, replay.Commit) || !reflect.DeepEqual(saved, reverseState(t, store)) {
+			if err != nil || !replay.Replayed || !reflect.DeepEqual(commit, replay.Commit) || !reflect.DeepEqual(saved, importStoreState(t, store)) {
 				t.Fatalf("reopen replay changed IDs/state: %+v %v", replay, err)
 			}
 			// Two real writers race the same restored parent, preserving the
@@ -274,7 +274,7 @@ func TestIDStyleATwoRestoredProjectsPreserveIDsAndIndependentCounters(t *testing
 			if _, err := RestoreImportWithLease(ctx, bytes.NewReader(data), store, lease, profile); err != nil {
 				t.Fatal(err)
 			}
-			initial := reverseState(t, store)
+			initial := importStoreState(t, store)
 			now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
 			creator, err := driver.PrincipalKey(profile.Admission.Actor)
 			if err != nil {
@@ -299,7 +299,7 @@ func TestIDStyleATwoRestoredProjectsPreserveIDsAndIndependentCounters(t *testing
 					t.Fatalf("%s counter=%+v err=%v", project, child, err)
 				}
 			}
-			committed := reverseState(t, store)
+			committed := importStoreState(t, store)
 			for _, original := range initial.Records {
 				found := false
 				for _, actual := range committed.Records {
@@ -313,7 +313,7 @@ func TestIDStyleATwoRestoredProjectsPreserveIDsAndIndependentCounters(t *testing
 				}
 			}
 			store, lease = reopen()
-			if !reflect.DeepEqual(committed, reverseState(t, store)) {
+			if !reflect.DeepEqual(committed, importStoreState(t, store)) {
 				t.Fatal("two-project reopen changed committed state")
 			}
 			writer = pipeline.New(store, lease, options...)
@@ -323,7 +323,7 @@ func TestIDStyleATwoRestoredProjectsPreserveIDsAndIndependentCounters(t *testing
 					t.Fatalf("%s reopened replay=%+v err=%v", project, outcome, err)
 				}
 			}
-			if !reflect.DeepEqual(committed, reverseState(t, store)) {
+			if !reflect.DeepEqual(committed, importStoreState(t, store)) {
 				t.Fatal("replayed project allocation changed state")
 			}
 			assertImportedIdentityEvidence(t, store, source)

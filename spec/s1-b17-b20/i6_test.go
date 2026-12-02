@@ -20,7 +20,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -51,7 +50,7 @@ func i6FixtureBytes(t *testing.T) []byte {
 // public fixture deliberately records its source sequential allocator and a
 // parent-child edge. The import contract admits hash-shaped source IDs and the
 // bounded restore seam represents that edge as a blocking relation. The raw
-// fixture remains untouched and is the reverse-converter input.
+// fixture remains untouched.
 func i6ImportArchive(t *testing.T, data []byte) []byte {
 	t.Helper()
 	members := i6TarMembers(t, data)
@@ -342,7 +341,7 @@ func i6Profile(t *testing.T, data []byte) driver.RestoreImportProfile {
 	}
 }
 
-func TestI6PublicSyntheticRestoreDumpReverseCensus(t *testing.T) {
+func TestI6PublicSyntheticRestoreDumpCensus(t *testing.T) {
 	ctx := context.Background()
 	raw := i6FixtureBytes(t)
 	source, err := dumpformat.Read(bytes.NewReader(raw))
@@ -365,37 +364,6 @@ func TestI6PublicSyntheticRestoreDumpReverseCensus(t *testing.T) {
 	profile := i6Profile(t, admitted)
 	if profile.SourceStoreID != "synthetic-store" || profile.ArchiveDigest != i6SHA256(admitted) {
 		t.Fatalf("profile is not bound to admitted bytes: %+v", profile)
-	}
-
-	// Reverse conversion validates the unchanged public archive. It is kept
-	// separate from the native Plug dump: native records are Plug-owned state,
-	// while this boundary converts the source-shaped plug-dump/1 interchange.
-	reverseDump, err := reverseconverter.Read(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("reverse read: %v", err)
-	}
-	reversed, err := reverseconverter.Convert(reverseDump)
-	if err != nil {
-		t.Fatalf("reverse convert: %v", err)
-	}
-	if reversed.Report.ArchiveRows != 105 || len(reversed.Projection.Issues) != 3 || len(reversed.Projection.Edges) != 1 || len(reversed.Projection.Comments) != 1 || len(reversed.Projection.Memories) != 3 {
-		t.Fatalf("reverse census projection=%+v report=%+v", reversed.Projection, reversed.Report)
-	}
-	if got := i6SHA256(reversed.JSONL); got != reversed.Digest || reversed.Report.OutputDigest != got {
-		t.Fatalf("reverse digest got=%s result=%s report=%s", got, reversed.Digest, reversed.Report.OutputDigest)
-	}
-	if got := []string{reversed.Projection.Issues[0].ID, reversed.Projection.Issues[1].ID, reversed.Projection.Issues[2].ID}; !strings.EqualFold(strings.Join(got, ","), "demo-7,demo-7.4,demo-8") {
-		t.Fatalf("reverse issue IDs=%v", got)
-	}
-	if edge := reversed.Projection.Edges[0]; edge.From != "demo-7.4" || edge.To != "demo-7" || edge.Type != "parent-child" {
-		t.Fatalf("reverse dependency=%+v", edge)
-	}
-	var header struct {
-		Schema string `json:"_schema"`
-	}
-	i6Decode(t, bytes.Split(reversed.JSONL, []byte{'\n'})[0], &header)
-	if header.Schema != reverseconverter.BeadsJSONL {
-		t.Fatalf("reverse header=%+v", header)
 	}
 
 	for _, engine := range []string{"memory", "sqlite"} {
@@ -477,7 +445,7 @@ func TestI6PublicSyntheticRestoreDumpReverseCensus(t *testing.T) {
 			if finalManifest.NativeHead != "3" || i6SHA256(finalNative) == i6SHA256(native) {
 				t.Fatalf("post-workload dump did not move head: head=%s", finalManifest.NativeHead)
 			}
-			t.Logf("I6 %s: source=%s admitted=%s restore rows=%d native=%s/%s claim=%s apply=%s reverse=%s", engine, i6FixtureSHA256, profile.ArchiveDigest, afterRestore.Rows, manifest.NativeHead, manifest.NativeDigest, claimedID, applied.Revision, reversed.Digest)
+			t.Logf("I6 %s: source=%s admitted=%s restore rows=%d native=%s/%s claim=%s apply=%s", engine, i6FixtureSHA256, profile.ArchiveDigest, afterRestore.Rows, manifest.NativeHead, manifest.NativeDigest, claimedID, applied.Revision)
 		})
 	}
 }

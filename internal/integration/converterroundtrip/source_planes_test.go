@@ -370,7 +370,7 @@ func TestJointSourceImportPublishesAndRecoversAcrossThreeStores(t *testing.T) {
 		t.Run(engine, func(t *testing.T) {
 			ctx := context.Background()
 			store, lease, reopen := openIdentityTarget(t, engine)
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			p := jointProfile(t, data, store, lease)
 			report, err := RestoreImportWithLease(ctx, bytes.NewReader(data), store, lease, p)
 			if err != nil {
@@ -685,7 +685,7 @@ func TestJointSourceImportRefusesIncompletePublicationWithoutWrites(t *testing.T
 				}
 				defer db.Close()
 			}
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			beforeCP, err := cap.LoadCheckpoint(ctx, "plugin/workflow/default/durable")
 			if err != nil {
 				t.Fatal(err)
@@ -701,7 +701,7 @@ func TestJointSourceImportRefusesIncompletePublicationWithoutWrites(t *testing.T
 						t.Fatal("incomplete joint publication accepted or failed at wrong boundary", err)
 					}
 					cp, err := cap.LoadCheckpoint(ctx, "plugin/workflow/default/durable")
-					if err != nil || !reflect.DeepEqual(beforeCP, cp) || !reflect.DeepEqual(before, reverseState(t, store)) {
+					if err != nil || !reflect.DeepEqual(beforeCP, cp) || !reflect.DeepEqual(before, importStoreState(t, store)) {
 						t.Fatal("joint refusal published a participant", err)
 					}
 					if db != nil && !reflect.DeepEqual(physical, jointPhysicalSQL(t, db, engine)) {

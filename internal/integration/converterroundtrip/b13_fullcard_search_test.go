@@ -41,7 +41,7 @@ func TestB13ImportedEmptyReplacementReplaysAndReopens(t *testing.T) {
 					store, lease, reopen := openIdentityTarget(t, engine, func(value string) { dsn = value })
 					var profile driver.RestoreImportProfile
 					if mode == "joint" {
-						profile = sourceReverseProfile(t, data, store, lease, false)
+						profile = distinctSourceProfile(t, data, store, lease, false)
 					} else {
 						profile, _ = admittedImportProfile(t, data)
 					}
@@ -125,7 +125,7 @@ func TestB13ImportedEmptyReplacementReplaysAndReopens(t *testing.T) {
 					}
 					overlay := pipeline.MemoryOverlayRef(model.RefByID(sourceID, model.Natural64(0)))
 					refs := []model.Ref{overlay}
-					for _, row := range reverseState(t, store).Records {
+					for _, row := range importStoreState(t, store).Records {
 						refs = append(refs, row.Ref)
 					}
 					var namespaces []string

@@ -275,7 +275,7 @@ func inspectReceivingTarget(t *testing.T, engine, target string, data []byte, ac
 	return encode(t, struct {
 		Core       any
 		Checkpoint any
-	}{reverseState(t, store), checkpoint})
+	}{importStoreState(t, store), checkpoint})
 }
 
 func TestNativeReceivingExecutableSynthetic66AndActual66And72(t *testing.T) {

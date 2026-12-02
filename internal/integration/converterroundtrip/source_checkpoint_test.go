@@ -43,13 +43,13 @@ func TestSourceCheckpointCapabilitiesAndAtomicSnapshotsAllDrivers(t *testing.T) 
 			if _, err := capability.SaveCheckpointAtHead(ctx, lease, namespace, 0, []byte("initial"), expect); err != nil {
 				t.Fatal(err)
 			}
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			pinned, err := capability.ReadSourcePlaneSnapshot(ctx, driver.View{Incarnation: meta.Incarnation}, []string{"missing", namespace})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer pinned.Close()
-			if !reflect.DeepEqual(before, reverseState(t, store)) {
+			if !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("snapshot guard wrote core state")
 			}
 			assertSourceCheckpoint(t, pinned, namespace, 1, "initial")
@@ -76,7 +76,7 @@ func TestSourceCheckpointCapabilitiesAndAtomicSnapshotsAllDrivers(t *testing.T) 
 				_ = tx.Close()
 			}
 			cp, err := capability.LoadCheckpoint(ctx, namespace)
-			if err != nil || cp.Generation != 2 || string(cp.Payload) != "active" || !reflect.DeepEqual(before, reverseState(t, store)) {
+			if err != nil || cp.Generation != 2 || string(cp.Payload) != "active" || !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("active-only commit/replay changed core or reapplied checkpoint", err)
 			}
 			// A failed mixed commit must not publish either plane or its receipt.
@@ -101,7 +101,7 @@ func TestSourceCheckpointCapabilitiesAndAtomicSnapshotsAllDrivers(t *testing.T) 
 				_ = tx.Close()
 				if fail {
 					cp, err := capability.LoadCheckpoint(ctx, namespace)
-					if err != nil || cp.Generation != 2 || string(cp.Payload) != "active" || !reflect.DeepEqual(before, reverseState(t, store)) {
+					if err != nil || cp.Generation != 2 || string(cp.Payload) != "active" || !reflect.DeepEqual(before, importStoreState(t, store)) {
 						t.Fatal("rejected mixed commit published", err)
 					}
 				}
@@ -215,7 +215,7 @@ func TestSourceCheckpointSQLSnapshotRejectsInterveningPublication(t *testing.T) 
 			cp := store.(driver.CheckpointStore)
 			for _, kind := range []string{"checkpoint", "core"} {
 				t.Run(kind, func(t *testing.T) {
-					before := reverseState(t, store)
+					before := importStoreState(t, store)
 					hook := &sourceSnapshotHookStore{Store: store, CheckpointStore: cp, HeadGuardedCheckpointStore: store.(driver.HeadGuardedCheckpointStore)}
 					hook.beforeWrite = func() {
 						if kind == "core" {
@@ -231,7 +231,7 @@ func TestSourceCheckpointSQLSnapshotRejectsInterveningPublication(t *testing.T) 
 					if _, err := adapter.ReadSourcePlaneSnapshot(ctx, driver.View{Incarnation: before.Meta.Incarnation}, []string{"workflow"}); !errors.Is(err, driver.ErrCheckpointConflict) {
 						t.Fatal("torn observations accepted", err)
 					}
-					after := reverseState(t, store)
+					after := importStoreState(t, store)
 					if kind == "checkpoint" && !reflect.DeepEqual(before, after) || kind == "core" && (after.Meta.Head.String() != "1" || len(after.Records) != 1) {
 						t.Fatal("snapshot certification published an extra mutation")
 					}

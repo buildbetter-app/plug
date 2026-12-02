@@ -102,13 +102,13 @@ execution = root / "execution"
 cp7 = ("//internal/integration/cp7latency:cp7_correctness_test",
        "//internal/integration/cp7latency:cp7_latency_sqlite_test",
        "//internal/integration/cp7latency:cp7_latency_postgres_test") if config.get("cp7") else ()
-public_target = (("//tools/roundtrip:public_beads_runtime_test",) if config.get("public_runtime") else ()) + (
+public_target = (("//tools/roundtrip:public_source_runtime_test",) if config.get("public_runtime") else ()) + (
     ("//spec/s1-b25-b28:public_recording_test",) if config.get("public_recording") else ())
 ordinary_policy = ("//pkg:manual_policy_test",) if config.get("manual_candidates") else ()
 count_capture = "//spec/s1-b21-b24:ordinary_count_capture_test"
 manual_targets = (count_capture, "//pkg:manual_capture_test") if config.get("manual_candidates") else ()
 tags = {count_capture: ["local", "manual"], "//pkg:manual_capture_test": ["manual", "local"],
-        "//tools/roundtrip:public_beads_runtime_test": ["local", "manual"],
+        "//tools/roundtrip:public_source_runtime_test": ["local", "manual"],
         "//pkg:manual_policy_test": ["manual-policy"]}
 test_labels = ("//pkg:pkg_test", "//consumer:consumer_test", "//libraryconsumer:library_test", "//tools/lexicon:lexicon_gate", *ordinary_policy, *cp7, *public_target)
 if command == "version":
@@ -130,7 +130,7 @@ elif command == "query":
     if expression.startswith("(") and boundary in expression:
         scope, tail = expression[1:].split(boundary, 1)
         pattern, end = json.JSONDecoder().raw_decode(tail)
-        assert tail[end:] == ', ' + scope + ') except set(//tools/roundtrip:public_beads_runtime_test))', expression
+        assert tail[end:] == ', ' + scope + ') except set(//tools/roundtrip:public_source_runtime_test))', expression
     if scope == 'kind("source file", deps(//...))':
         result = ["//pkg:file.go", "//pkg:cmd/nested/main.go"]
     elif '.*_library rule' in scope:
@@ -150,7 +150,7 @@ elif command == "query":
         result = ["//pkg:pkg_test", *ordinary_policy, *manual_targets]
     if pattern is not None:
         matcher = re.compile(pattern)
-        result = [label for label in result if label == "//tools/roundtrip:public_beads_runtime_test"
+        result = [label for label in result if label == "//tools/roundtrip:public_source_runtime_test"
                   or not matcher.search("[" + ", ".join(tags.get(label, [])) + "]")]
     print("\n".join(result))
 elif command == "test":
@@ -652,7 +652,7 @@ runpy.run_path(script, run_name="__main__")
     def assert_automatic_manual_boundary(out, prepared_runtime):
         count = "//spec/s1-b21-b24:ordinary_count_capture_test"
         manual = "//pkg:manual_capture_test"
-        runtime = "//tools/roundtrip:public_beads_runtime_test"
+        runtime = "//tools/roundtrip:public_source_runtime_test"
         ordinary = {"//pkg:pkg_test", "//pkg:manual_policy_test",
                     "//consumer:consumer_test", "//libraryconsumer:library_test"}
         selected = set((out / "selection/command-targets.txt").read_text().splitlines())
@@ -711,7 +711,7 @@ runpy.run_path(script, run_name="__main__")
 
     # Both complete resolved consumer selections use exactly the same workflow
     # predicate and four-value receipt check; no leaf is filtered or waived.
-    runtime_target = "//tools/roundtrip:public_beads_runtime_test"
+    runtime_target = "//tools/roundtrip:public_source_runtime_test"
     recording_target = "//spec/s1-b25-b28:public_recording_test"
     for name, config, mandatory in (
         ("pr290-only", {"public_runtime": True}, {runtime_target}),

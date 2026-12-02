@@ -60,11 +60,10 @@ The archive reader captures raw source tokens at every record decode, including
 records nested in source history, before map decoding. Unknown
 future edge columns are retained without relaxing required existing columns.
 Imported hierarchy metadata stays on the single parent representation rather
-than introducing another generic relationship. Reverse validates token/source
-correspondence and writes raw tokens without re-encoding them; the existing
-edge identity envelope retains the native metadata token as its payload.
+than introducing another generic relationship. The existing edge identity
+envelope retains the native metadata token as its payload.
 Authored unknown-field/malformed cases remain authored controls. Actual native
-thread observations are supplied separately to the same import/reverse path.
+thread observations are supplied separately to the same forward import path.
 Existing immutable source mirrors and archive digests remain authoritative.
 
 Named controls:
@@ -74,7 +73,7 @@ Named controls:
   complete ready sets, ordinary guards, external targets and typed metadata.
 - `TestB07OpaqueEdgeTokensAcrossStores`: byte fidelity, unknown fields,
   null/empty distinction, malformed atomic refusal, predicate inertness,
-  source import and independent reverse output, with SQL reopen.
+  source import and public readback after SQL reopen.
 - `TestB07PublicMixedPlaneIdentity`: explicit unavailable-capability control,
   SQL mixed endpoint identity, namespace-receipt-only no-op, replay, retype,
   typed unsupported generic batch routing, absent-item diagnostics, malformed
@@ -86,8 +85,8 @@ Named controls:
   checked in the initial/opaque phases, not used as a live update projection.
 - `TestB07SourcePlaneOpaqueEdgeRoundTrip` in converterroundtrip: future escaped,
   numeric and object tokens traverse the existing admitted source runtime on
-  all three stores, including successful mixed writes, reopen/replay, opaque
-  reverse and later true-retype/malformed mixed-batch conservation.
+  all three stores, including successful mixed writes, reopen/replay and
+  later true-retype/malformed mixed-batch conservation.
 - `TestB07CanonicalNativeEdgeCounterparts`: same-run canonical source-built
   twins plus the three actual public counterparts above.
 

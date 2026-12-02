@@ -47,9 +47,9 @@ boundary = ') except (attr("tags", '
 if expression.startswith("(") and boundary in expression:
     scope, tail = expression[1:].split(boundary, 1)
     pattern, end = json.JSONDecoder().raw_decode(tail)
-    assert tail[end:] == ', ' + scope + ') except set(//tools/roundtrip:public_beads_runtime_test))', expression
+    assert tail[end:] == ', ' + scope + ') except set(//tools/roundtrip:public_source_runtime_test))', expression
 count = "//spec/s1-b21-b24:ordinary_count_capture_test"
-runtime = "//tools/roundtrip:public_beads_runtime_test"
+runtime = "//tools/roundtrip:public_source_runtime_test"
 tags = {count: ["local", "manual"], "//pkg:manual_capture_test": ["manual", "local"],
         runtime: ["local", "manual"], "//pkg:manual_policy_test": ["manual-policy"],
         "//pkg:premanual_test": ["premanual"]}
@@ -165,7 +165,7 @@ from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 ordinary = {"//pkg:pkg_test", "//pkg:manual_policy_test", "//pkg:premanual_test"}
-runtime = "//tools/roundtrip:public_beads_runtime_test"
+runtime = "//tools/roundtrip:public_source_runtime_test"
 for name in ("package", "nested", "resource"):
     assert set((root / name / "touched-targets.txt").read_text().splitlines()) == ordinary, name
     assert set((root / name / "reverse-targets.txt").read_text().splitlines()) == {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -201,37 +200,6 @@ func requireLabelViews(t *testing.T, store driver.Store, lease driver.ActiveLeas
 	}
 }
 
-func requireReverseLabelValue(t *testing.T, store driver.Store, want []string) LiveReverse {
-	t.Helper()
-	got, err := ReverseRestored(context.Background(), store)
-	if err != nil || len(got.Result.JSONL) == 0 || got.Result.Digest == "" {
-		t.Fatalf("labelled live reverse refused: %v", err)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(got.Result.JSONL))
-	found := 0
-	for {
-		var row struct {
-			ID     string   `json:"id"`
-			Labels []string `json:"labels"`
-		}
-		if err := decoder.Decode(&row); err == io.EOF {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		if row.ID == importedLabelID {
-			found++
-			if !slices.Equal(row.Labels, want) {
-				t.Fatalf("reverse emitted stale/normalized labels: got=%v want=%v", row.Labels, want)
-			}
-		}
-	}
-	if found != 1 {
-		t.Fatalf("reverse lost the imported labelled bead: %d", found)
-	}
-	return got
-}
-
 func withoutLabelProjections(t *testing.T, raw []byte) []byte {
 	t.Helper()
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -285,7 +253,7 @@ func TestImportedLabelProjectionsAcrossHistoryAndSQLReopen(t *testing.T) {
 	}
 }
 
-func TestImportedSnapshotLabelProjectionRemainsReversibleAcrossDrivers(t *testing.T) {
+func TestImportedSnapshotLabelProjectionSurvivesEditsAcrossDrivers(t *testing.T) {
 	for _, engine := range []string{"memory", "sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) { exerciseImportedLabelProjections(t, engine, true) })
 	}
@@ -340,9 +308,8 @@ func exerciseImportedLabelProjections(t *testing.T, engine string, snapshot bool
 		}
 		requireBothLabelProjections(t, store, lease, p.Admission.Actor, importedLabelID, before.Meta.Head, want)
 		requireLabelViews(t, store, lease, p.Admission.Actor, before.Meta.Head, !renamed, renamed)
-		requireReverseLabelValue(t, store, want)
 		if after := savedLabelImport(t, store, source, p, key); !reflect.DeepEqual(before, after) {
-			t.Fatal("label projections/filter/count/reverse mutated imported state")
+			t.Fatal("label projections/filter/count mutated imported state")
 		}
 	}
 	check(false)
@@ -450,10 +417,10 @@ func TestImportedLabelContractRefusesBeforeWrite(t *testing.T) {
 			p.ArchiveDigest = hashBytes(data)
 			store, lease, cleanup := openTarget(t, "memory")
 			defer cleanup()
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			counted := &labelWriteCounter{Store: store}
 			_, err := RestoreImportWithLease(context.Background(), bytes.NewReader(data), counted, lease, p)
-			if err == nil || counted.writes != 0 || !reflect.DeepEqual(before, reverseState(t, store)) {
+			if err == nil || counted.writes != 0 || !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatalf("malformed/unwritable labels reached a write: err=%v writes=%d", err, counted.writes)
 			}
 			if test.parser {
@@ -491,113 +458,5 @@ func TestImportedLabelContractRefusesBeforeWrite(t *testing.T) {
 			}
 			requireBothLabelProjections(t, store, lease, p.Admission.Actor, idA, model.Natural64(1), test.want)
 		})
-	}
-}
-
-type labelProjectionStore struct {
-	driver.Store
-	change func(map[string]any)
-}
-
-func (s labelProjectionStore) ReadCheckpointInventory(ctx context.Context, view driver.View) (driver.CheckpointInventory, error) {
-	capability, ok := s.Store.(driver.CheckpointInventoryStore)
-	if !ok {
-		return nil, driver.ErrUnsupported
-	}
-	r, err := capability.ReadCheckpointInventory(ctx, view)
-	if err != nil {
-		return nil, err
-	}
-	return labelProjectionInventory{CheckpointInventory: r, change: s.change}, nil
-}
-
-type labelProjectionInventory struct {
-	driver.CheckpointInventory
-	change func(map[string]any)
-}
-
-func (r labelProjectionInventory) Query(ctx context.Context, q driver.Query) (driver.Page[driver.Record], error) {
-	return (labelProjectionReader{Reader: r.CheckpointInventory, change: r.change}).Query(ctx, q)
-}
-
-func (s labelProjectionStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
-	r, err := s.Store.Read(ctx, view)
-	if err != nil {
-		return nil, err
-	}
-	return labelProjectionReader{Reader: r, change: s.change}, nil
-}
-
-type labelProjectionReader struct {
-	driver.Reader
-	change func(map[string]any)
-}
-
-func (r labelProjectionReader) Query(ctx context.Context, q driver.Query) (driver.Page[driver.Record], error) {
-	page, err := r.Reader.Query(ctx, q)
-	if err != nil {
-		return page, err
-	}
-	for i, row := range page.Items {
-		if row.Ref.ID != importedLabelID {
-			continue
-		}
-		var doc map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(row.Body))
-		decoder.UseNumber()
-		if err := decoder.Decode(&doc); err != nil {
-			return page, err
-		}
-		r.change(doc)
-		page.Items[i].Body, err = json.Marshal(doc)
-		if err != nil {
-			return page, err
-		}
-	}
-	return page, nil
-}
-
-func TestLiveReverseRefusesConflictingTypedLabelsWithoutOutput(t *testing.T) {
-	data, _ := publicSourceFixture(t, true)
-	p, _ := admittedImportProfile(t, data)
-	store, lease, cleanup := openTarget(t, "memory")
-	defer cleanup()
-	if _, err := RestoreImportWithLease(context.Background(), bytes.NewReader(data), store, lease, p); err != nil {
-		t.Fatal(err)
-	}
-	before := reverseState(t, store)
-	baseline := requireReverseLabelValue(t, store, []string{importedOldLabel})
-	for _, test := range []struct {
-		name string
-		raw  any
-	}{
-		{"null", nil}, {"scalar", importedOldLabel}, {"mixed", []any{importedOldLabel, 1}},
-		{"empty-value", []any{""}}, {"duplicate", []any{importedOldLabel, importedOldLabel}},
-		{"unordered", []any{"z", "a"}}, {"overlong", []any{strings.Repeat("界", 256)}},
-		{"mismatch", []any{"different-label"}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			hook := labelProjectionStore{Store: store, change: func(doc map[string]any) { doc["fields"].(map[string]any)["labels"] = test.raw }}
-			got, err := ReverseRestored(context.Background(), hook)
-			var refused ReverseRefusal
-			if !errors.As(err, &refused) || refused.Reason != "inconsistent_live_labels" || len(got.Result.JSONL) != 0 || got.Result.Digest != "" || !reflect.DeepEqual(before, reverseState(t, store)) {
-				t.Fatalf("contradictory typed labels leaked reverse output/state: %+v %v", got, err)
-			}
-		})
-	}
-	legacy := labelProjectionStore{Store: store, change: func(doc map[string]any) { delete(doc["fields"].(map[string]any), "labels") }}
-	if got := requireReverseLabelValue(t, legacy, []string{importedOldLabel}); !bytes.Equal(got.Result.JSONL, baseline.Result.JSONL) || got.Result.Digest != baseline.Result.Digest {
-		t.Fatal("legacy absent-field compatibility changed reverse bytes")
-	}
-	empty := labelProjectionStore{Store: store, change: func(doc map[string]any) {
-		doc["fields"].(map[string]any)["labels"] = []any{}
-		delete(doc, "labels")
-	}}
-	requireReverseLabelValue(t, empty, nil)
-	unknown := labelProjectionStore{Store: store, change: func(doc map[string]any) { doc["fields"].(map[string]any)["unrepresentable"] = true }}
-	got, err := ReverseRestored(context.Background(), unknown)
-	var refused ReverseRefusal
-	if !errors.As(err, &refused) || refused.Reason != "unsupported_live_field" || len(got.Result.JSONL) != 0 || got.Result.Digest != "" || !reflect.DeepEqual(before, reverseState(t, store)) {
-		t.Fatalf("unknown-field refusal or reverse read-only boundary changed: %+v %v", got, err)
 	}
 }

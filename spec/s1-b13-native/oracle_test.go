@@ -332,7 +332,6 @@ func b13Public(t *testing.T, parent, workspace, engine string, archiveBytes []by
 		checks = append(checks, check{p: f.probe(fmt.Sprintf("imported-list-%02d", index), "memory.list", map[string]any{"query": query, "limit": 1000}, nil), kind: "list", query: query})
 	}
 	checks = append(checks, check{p: f.probe("imported-brief", "agent.brief", map[string]any{}, nil), kind: "brief"})
-	f.reverse("imported-live", after)
 	problems := []string{}
 	for _, c := range checks {
 		f.validProbe(c.p)
@@ -445,9 +444,6 @@ func b13Public(t *testing.T, parent, workspace, engine string, archiveBytes []by
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reverse conversion must retain the unmodified native source archive and
-	// the original settings plane after reachable live memory operations.
-	f.reverse("after-public-writes", final.After)
 	if engine != "memory" {
 		if durableReplay == nil {
 			t.Fatal("no actual successful HTTP write retained for durable replay")
@@ -1472,68 +1468,4 @@ func b13MemoryRequestHash(t *testing.T, p b13Probe, resolvedKey string) string {
 		DryRun                  bool
 	}{cs, p.Method, "b13", "full", "", false})
 	return b13SHA(data)
-}
-
-func (f *b13HTTPRun) reverse(label string, basis b13Image) {
-	f.t.Helper()
-	value, err := converterroundtrip.ReverseRestored(f.ctx, f.store)
-	b13RawSave(f.t, f.root, "reverse/"+label+"-return.raw.json", struct {
-		Value converterroundtrip.LiveReverse
-		Error error
-	}{value, err})
-	// Save actual byte/report output before interpreting success/refusal.
-	b13Bytes(f.t, f.root, "reverse/"+label+".jsonl", value.Result.JSONL)
-	b13RawSave(f.t, f.root, "reverse/"+label+"-report.raw.json", value.Result.Report)
-	after := f.image("reverse-" + label + "-after")
-	f.validImage(after)
-	if !reflect.DeepEqual(basis, after) {
-		f.t.Fatal("read-only reverse conversion changed complete state")
-	}
-	if label != "imported-live" {
-		// The frozen reverse seam declares changed/new/deleted source memories
-		// unsupported. Preserve that typed refusal; never export stale archive
-		// values or count this branch as successful live-memory reverse parity.
-		var refusal converterroundtrip.ReverseRefusal
-		if !errors.As(err, &refusal) || (refusal.Reason != "changed_source_mirror" && refusal.Reason != "missing_source_record" && refusal.Reason != "unmapped_live_record") || value.Result.JSONL != nil {
-			f.t.Fatalf("post-write reverse must preserve its literal unsupported-memory refusal: %v", err)
-		}
-		b13Save(f.t, f.root, "reverse/"+label+"-disposition.json", map[string]any{"status": "TYPED_REFUSAL_NOT_LIVE_MEMORY_REVERSE_PARITY", "reason": refusal.Reason, "source_archive_unchanged": true})
-		return
-	}
-	if err != nil {
-		f.t.Fatalf("initial unchanged native corpus reverse refused: %v", err)
-	}
-	archive, e := dumpformat.Read(bytes.NewReader(f.archive))
-	if e != nil {
-		f.t.Fatal(e)
-	}
-	memories := map[string]any{}
-	for _, line := range bytes.Split(value.Result.JSONL, []byte{'\n'}) {
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		row := b13Object(f.t, line)
-		if row["_type"] != "memory" {
-			continue
-		}
-		key, ok := row["key"].(string)
-		if !ok || key == "" {
-			f.t.Fatal("reverse memory key is invalid")
-		}
-		if _, duplicate := memories[key]; duplicate {
-			f.t.Fatal("duplicate reverse memory key")
-		}
-		memories[key] = row["value"]
-	}
-	for _, source := range archive.Records("memory") {
-		if !reflect.DeepEqual(memories[source.ID], b13DecodedValue(source.Body["value"])) {
-			f.t.Fatal("unchanged native memory value/source lineage was lost in actual reverse")
-		}
-	}
-	if value.Snapshot.At == nil || *value.Snapshot.At != basis.Meta.Head || value.Snapshot.Incarnation != basis.Meta.Incarnation {
-		f.t.Fatal("initial reverse did not use actual imported snapshot")
-	}
-	// Generic config conversion is separately visible in the retained complete
-	// report/JSONL. Its namespaced compatibility memories grant no public-list
-	// settings-isolation credit; HTTP must expose only the actual memory kind.
 }

@@ -44,14 +44,9 @@ topology restoration. A1's container timing does not qualify those targets.
 `rollback_rehearsal.sh --rehearse` accepts only disposable inputs under
 `/tmp/plug-swarm/work/`. It copies the Beads source read-only, records a
 content digest before and after the copy, freezes the copied tree, and records
-pre/post software manifests plus a Plug head-state dump by digest. An optional
-`--reverse-command` test adapter receives `INPUT_DUMP OUTPUT_DIR`; it must
-write only the disposable output directory. The adapter is trusted code, not
-sandboxed: it runs from its output directory with a clean environment, and must
-not contain credentials or connect to any external store. Its successful exit
-qualifies only adapter execution. Reverse fidelity, loss accounting, software
-redeployment, and the complete software/data rollback claim remain explicitly
-`UNQUALIFIED` until separately reviewed evidence exists.
+pre/post software manifests plus a Plug-native head-state dump by digest.
+The separate deployable rollback rehearsal restores a native snapshot into
+an empty target and checks public readback.
 
 Both scripts resolve paths before use and confine work-root overrides, inputs,
 and evidence to `/tmp/plug-swarm/work/`. Evidence directories must be new;

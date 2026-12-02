@@ -97,39 +97,7 @@ and source history cannot be claimed from the tool's new snapshot commit.
 Public fixture proof earns no real private-store reversal, cutover, official
 producer, trial/night, FullS1 or portable history qualification.
 
-## Undo on a preserved-store copy
-
-The separate `beads-physical-undo/1` request requires `history_mode: switch-back`.
-`BindWorkingSource` binds both the original immutable347 capture and the distinct
-complete typed working-root capture. The latter includes ignored current tables;
-neither port may be inferred from normalized `NativeTable` rows. Every physical
-user table needs explicit replacement rows, including empty tables. The driver
-authenticates the original database, HEAD, working root, schemas and cells before
-deletion, retains reserved tables, and uses one transaction for child-first
-deletion, parent-first insertion and every-cell readback. One native switch-back
-commit advances the active branch; original commit metadata, parents, other
-branches and tags must remain intact. Strict history replay is refused.
-
-The command's `--undo-preserved-copy` mode requires a closed preserved source and
-an absent disposable target. It hashes and copies the original files, performs
-the undo, closes and reopens the target, then verifies the actual graph, immutable
-versioned cells and complete working cells. Any failure after commit is explicitly
-indeterminate and retains all causes, including close and publication failures.
-Precommit refusal or cancellation rolls back all user-table changes.
-Every target, readback, loss and receipt path must be disjoint from the preserved
-source; overlap refuses before copying or opening the destination engine.
-
-`reverse_report` carries the existing converter Report without reclassification.
-Optional `reverse_report_bytes` carries its original file bytes, including file
-whitespace, through JSON transport; when both are present their compact JSON must
-agree exactly. This byte field is only for the loss file, never metadata cells.
-`UndoReportBytes` returns owned original bytes. The loss output preserves them and
-the undo receipt binds their SHA256. Native public fixtures test this transport;
-an actual Plug snapshot/project/source-plane binding and measured post-switch
-changeset/checkpoint census must still come from their owners. Explanation
-strings and historical fixture counts cannot supply that missing census.
-
-## Native row/meta readback and undo
+## Native row/meta readback
 
 `ReadNativeRowTables` consumes a caller-owned fixed `driver.Reader` snapshot.
 It enumerates unfiltered `Query` pages through the terminal cursor, selects both
@@ -143,46 +111,4 @@ table-envelope bytes. Caller authentication of the archive, mapping and source
 revision remains separate from these structural checks.
 
 Both `v1-content-bag` and `d3-physical` reconstruct. V1 does not require typed
-schema authority and never infers primary keys. `PrepareNativeRowUndo` is a
-separate physical-write boundary: it retains the original immutable347 and complete
-workingf791 bindings and a privately minted `ReadNativeRowSchema` authority. That
-reader authenticates the original database/HEAD/working root and complete typed
-binding before and after reading the owning driver's stored-root schema
-descriptors in an authenticated read-only scope. It includes ignored and reserved
-tables; empty SQL index listings do not establish physical keylessness. Preparation
-compares the full D3 SQL-column/type/PRIMARY-order descriptor before projecting
-to writer columns; absent or differently bound authority refuses. It requires D3
-typed current cells, the original table census/families and unchanged reserved
-view-schema evidence. Valid re-encoded PRIMARY addition/removal/reorder controls
-exercise this boundary, including reserved schemas whose SQL wrappers hide their
-indexes, separately from codec corruption controls.
-Missing typed values, schema/DDL/view intent and unavailable secret references
-refuse before the normal `Undo` call. SQL NULL, JSON `null`, integer widths,
-float bits and binary cells retain explicit tags. No CLI input format changes.
-The consumer passes the resulting request to existing `Undo`, then closes and
-reopens the copied store and calls existing `VerifyUndo`.
-
-`CanonicalPhysicalBytes` implements contract R2's SQL payload domain: original
-manifest struct fields; tables ordered by exact name; columns in SQL ordinal
-order with original type text; rows ordered by exact marshaled tagged-cell bytes,
-including duplicates. It does not parse or normalize `Cell.Data`. New commit
-metadata and nondeterministic raw Dolt container files are separate domains.
-
-`TestNativeRowUndoIndependentPublicNativeBytes` prepares the actual native Beads
-schema, nonempty public issues and ignored wisps, binary/NULL/numeric/empty/keyless
-controls and two retained source commits. For edited and no-edit cases it first
-copies the closed source three times, authors the expected copy with ordinary
-native DML, and freezes independently tagged expected user-request, complete
-immutable/working and reserved/view bytes before either adapter or writer runs.
-The old typed path and the new row/meta path each invoke normal Undo on their own
-preserved copy. Both are independently compared to those expected files after a
-real close/reopen; original rooted tables, source file inventories, one-commit
-receipts and original loss-report bytes remain separate assertions. Expected
-serialization does not invoke the writer or reconstruction helpers.
-
-This is a small disposable public-fixture qualification. The shared pure codec
-currently supplies no complete reservation API for reconstruction transients and
-outputs. Its normalized/D3/envelope allocations have no complete simultaneous
-ledger in this adapter; recorded process RSS/HWM is an observation, not proof of
-the unchanged 2 GiB decoded-held ceiling. This layer grants no large-fixture,
-private-store, full-history, production or admission credit.
+schema authority and never infers primary keys.

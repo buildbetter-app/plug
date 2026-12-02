@@ -847,7 +847,7 @@ func TestPublicNativeExternalExplicitHostPlan(t *testing.T) {
 	ctx := archive.WithNativeDeltaAccounting(context.Background())
 	store, lease, _ := openIdentityTarget(t, "memory")
 	plan := publicProofHostIntent(t, archive, nativeHistoryPlanFromArchive(t, archive, store, lease))
-	before := reverseState(t, store)
+	before := importStoreState(t, store)
 	profile := driver.RestoreImportProfile{Admission: driver.RestoreImportAdmission{Mode: "authenticated", Actor: model.PrincipalRef{Kind: "user", ID: "restore-admin"}, Authority: "restore-admin", AdmissionDigest: strings.Repeat("a", 64)}, SourceStoreID: driver.StoreID(archive.Manifest().StoreID), Method: "offline.restore.import", IdempotencyKey: strings.Repeat("b", 32), ArchiveDigest: archive.SHA256(), HistoryMode: driver.RestoreHistoryModeFull, HistoryTime: nativeFixtureTime.Format(time.RFC3339Nano)}
 	original, err := publicProofBindCapture(ctx, archive, profile, plan)
 	publicProofError(t, "original-host-binding", err)
@@ -894,7 +894,7 @@ func TestPublicNativeExternalExplicitHostPlan(t *testing.T) {
 			}
 		})
 	}
-	if !reflect.DeepEqual(before, reverseState(t, store)) {
+	if !reflect.DeepEqual(before, importStoreState(t, store)) {
 		t.Fatal("host plan binding or refusal changed target state")
 	}
 }
@@ -936,7 +936,7 @@ func TestPublicNativeExternalRestoreModes(t *testing.T) {
 	ctx := archive.WithNativeDeltaAccounting(context.Background())
 	store, lease, _ := openIdentityTarget(t, "memory")
 	plan := publicProofHostIntent(t, archive, nativeHistoryPlanFromArchive(t, archive, store, lease))
-	before := reverseState(t, store)
+	before := importStoreState(t, store)
 	for _, selected := range []string{"", "full", "partial", "snapshot"} {
 		name := selected
 		if name == "" {
@@ -960,7 +960,7 @@ func TestPublicNativeExternalRestoreModes(t *testing.T) {
 					t.Fatal("native mode refusal lost exact type/code/details", err, code, details)
 				}
 			}
-			if !reflect.DeepEqual(before, reverseState(t, store)) {
+			if !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("mode binding mutated the target")
 			}
 		})
@@ -1037,7 +1037,7 @@ func TestPublicNativeExternalSelectedModeBinding(t *testing.T) {
 	ctx := archive.WithNativeDeltaAccounting(context.Background())
 	store, lease, _ := openIdentityTarget(t, "memory")
 	plan := publicProofHostIntent(t, archive, nativeHistoryPlanFromArchive(t, archive, store, lease))
-	before := reverseState(t, store)
+	before := importStoreState(t, store)
 	hashes := map[string]bool{}
 	for _, tc := range []struct{ name, raw string }{
 		{"snapshot", `{"restore_mode":"snapshot"}`},
@@ -1063,7 +1063,7 @@ func TestPublicNativeExternalSelectedModeBinding(t *testing.T) {
 				t.Fatal("operator selection not independently hash bound", err)
 			}
 			hashes[hash] = true
-			if !reflect.DeepEqual(before, reverseState(t, store)) {
+			if !reflect.DeepEqual(before, importStoreState(t, store)) {
 				t.Fatal("selected binding mutated the target")
 			}
 		})
@@ -1138,7 +1138,7 @@ func TestPublicNativeExternalSelectedModeBinding(t *testing.T) {
 		err := publicProofCaptureSelection(archive, driver.RestoreHistoryModePartial, policy)
 		var refusal driver.ErrRestoreHistoryRefused
 		code, details, ok := driver.ErrorMapping(err)
-		if !errors.As(err, &refusal) || refusal.Mode != driver.RestoreHistoryModePartial || refusal.Reason != driver.RestoreHistoryReasonNonContiguous || !ok || code != "restore_violation" || details["reason"] != "non-contiguous" || !reflect.DeepEqual(before, reverseState(t, store)) {
+		if !errors.As(err, &refusal) || refusal.Mode != driver.RestoreHistoryModePartial || refusal.Reason != driver.RestoreHistoryReasonNonContiguous || !ok || code != "restore_violation" || details["reason"] != "non-contiguous" || !reflect.DeepEqual(before, importStoreState(t, store)) {
 			t.Fatal("source ordinal above actual authenticated head was not typed-refused", err, code, details)
 		}
 	})

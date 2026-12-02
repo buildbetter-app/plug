@@ -78,7 +78,7 @@ func completeGateEvidence(t *testing.T, now time.Time) GateEvidence {
 	t.Helper()
 	metrics := measured(t, 10, 0, 100, time.Millisecond, "")
 	end := utcDay(now)
-	e := GateEvidence{SourceSHA: strings.Repeat("a", 40), SourceTree: strings.Repeat("b", 40), ShadowStart: end.AddDate(0, 0, -14), ShadowEnd: end, LatencyTargets: map[string]time.Duration{"bead.ready": 50 * time.Millisecond}, ReferenceBaseline: true, Failover: true, Rollback: true, PlatformSafety: true, AuthenticatedStaging: true}
+	e := GateEvidence{SourceSHA: strings.Repeat("a", 40), SourceTree: strings.Repeat("b", 40), ShadowStart: end.AddDate(0, 0, -14), ShadowEnd: end, LatencyTargets: map[string]time.Duration{"bead.ready": 50 * time.Millisecond}, ReferenceBaseline: true, Failover: true, NativeRollback: true, PlatformSafety: true, AuthenticatedStaging: true}
 	for i := 0; i < 3; i++ {
 		e.Rehearsals = append(e.Rehearsals, Receipt{SourceSHA: e.SourceSHA, SourceTree: e.SourceTree, Digest: strings.Repeat(string(rune('a'+i)), 64), Finished: end.AddDate(0, 0, i-3).Add(23 * time.Hour), Clean: true})
 	}
@@ -120,6 +120,7 @@ func TestGateChecksActualNightlyStreakFreshnessAtExecutionAndShadowWindows(t *te
 		{"short-shadow", func(e *GateEvidence) { e.ShadowStart = e.ShadowEnd.Add(-time.Hour) }, "shadow_fortnight"},
 		{"missing-day", func(e *GateEvidence) { e.LastWeek = e.LastWeek[1:] }, "seven_complete"},
 		{"wrong-week", func(e *GateEvidence) { e.LastWeek[0].Date = e.LastWeek[0].Date.AddDate(0, 0, -1) }, "outside_last_week"},
+		{"unqualified-native-rollback", func(e *GateEvidence) { e.NativeRollback = false }, "complete_native_rollback_unqualified"},
 		{"unqualified-staging", func(e *GateEvidence) { e.AuthenticatedStaging = false }, "authenticated_staging_unqualified"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

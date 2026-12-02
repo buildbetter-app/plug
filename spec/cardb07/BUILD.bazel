@@ -5,7 +5,6 @@ DEPS = [
     "//internal/core/dumpformat",
     "//internal/core/model",
     "//internal/core/pipeline",
-    "//internal/core/reverseconverter",
     "//internal/core/service",
     "//internal/integration/converterroundtrip",
     "//internal/server/composition",

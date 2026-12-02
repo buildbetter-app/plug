@@ -441,7 +441,7 @@ func exerciseNativeHistoryReceivingLibrary(t *testing.T, input []byte, label str
 				t.Fatal("expected explicit single public provider", err)
 			}
 			namespace := plan.Providers[0].Namespace
-			before := reverseState(t, store)
+			before := importStoreState(t, store)
 			checkpoint, err := capability.LoadCheckpoint(ctx, namespace)
 			if err != nil {
 				t.Fatal(err)
@@ -452,7 +452,7 @@ func exerciseNativeHistoryReceivingLibrary(t *testing.T, input []byte, label str
 				t.Fatal("populated genuine multi-version destination must refuse", err)
 			}
 			after, err := capability.LoadCheckpoint(ctx, namespace)
-			if err != nil || !reflect.DeepEqual(before, reverseState(t, store)) || !reflect.DeepEqual(checkpoint, after) {
+			if err != nil || !reflect.DeepEqual(before, importStoreState(t, store)) || !reflect.DeepEqual(checkpoint, after) {
 				t.Fatal("populated refusal changed core or provider checkpoint", err)
 			}
 			store, lease = reopen()
@@ -525,7 +525,7 @@ func inspectNativeHistoryReceivingTarget(t *testing.T, engine, target string, in
 	if err != nil {
 		t.Fatal(err)
 	}
-	return encode(t, struct{ Core, Checkpoint any }{reverseState(t, store), checkpoint})
+	return encode(t, struct{ Core, Checkpoint any }{importStoreState(t, store), checkpoint})
 }
 
 func exerciseNativeCommitReceivingExecutable(t *testing.T, input []byte) {
