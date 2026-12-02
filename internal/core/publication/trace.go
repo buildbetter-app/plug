@@ -29,6 +29,16 @@ type Event struct {
 
 // Tracer receives events. Implementations must be safe for concurrent use and
 // must not block for long: tracing runs on release and commit paths.
+//
+// The fence reports each event that records a decision (admit, admit_refused,
+// commit_checked, commit_refused after acquisition, commit_begin,
+// deny_installed, term transitions, committed, aborted, indeterminate) while
+// the side of the fence that made the decision is still held. A Recorder's
+// order therefore matches the fence's own order: an admission reported
+// before a deny_installed event was decided before that deny, and one
+// reported after it observed the deny. Because of that, a Tracer must not
+// call Stage, Admit, CheckCommit or any commit method of the reporting fence;
+// it may read Status, Stats and Denied.
 type Tracer interface {
 	Trace(Event)
 }
