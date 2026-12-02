@@ -1,0 +1,2 @@
+internal/integration/ontologyv0pg/queryplans/BUILD.bazel
+internal/integration/ontologyv0pg/queryplans/cp7_postgres_plans_test.go

@@ -1,0 +1,61 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+# Reuse the CP7 workload and fixture verbatim. This diagnostic adds only the
+# PostgreSQL plan logging around individual calls on that fixture.
+_CP7_INPUTS = [
+    "fixture_test.go",
+    "measurement_test.go",
+    "work_counters_test.go",
+    "workload.json",
+]
+
+genrule(
+    name = "cp7_fixture_sources",
+    srcs = ["//internal/integration/cp7latency:lexicon_files"],
+    outs = _CP7_INPUTS,
+    cmd = """
+for source in $(locations //internal/integration/cp7latency:lexicon_files); do
+    name="$${source##*/}"
+    case "$$name" in
+        fixture_test.go|measurement_test.go|work_counters_test.go|workload.json)
+            cp "$$source" "$(@D)/$$name" || exit
+            ;;
+    esac
+done
+""",
+)
+
+go_test(
+    name = "cp7_postgres_product_plans_test",
+    srcs = [
+        "cp7_postgres_plans_test.go",
+        "fixture_test.go",
+        "measurement_test.go",
+        "work_counters_test.go",
+    ],
+    data = ["workload.json"],
+    embedsrcs = ["workload.json"],
+    size = "medium",
+    tags = ["manual", "requires-network"],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/pipeline",
+        "//internal/core/port",
+        "//internal/core/service",
+        "//internal/core/viewops",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authzrpc",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

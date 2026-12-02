@@ -1,0 +1,3 @@
+internal/integration/ontologyv0pg/fixtures/BUILD.bazel
+internal/integration/ontologyv0pg/fixtures/fixtures_test.go
+internal/integration/ontologyv0pg/fixtures/testdata/minimal-document.json

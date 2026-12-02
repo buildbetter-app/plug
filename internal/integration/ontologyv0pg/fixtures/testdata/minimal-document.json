@@ -1,0 +1,6 @@
+{
+  "format": "plug.ontology/2",
+  "statuses": {"published": {"name": "Published"}},
+  "types": {"document": {"name": "Document", "workflow": "publication"}},
+  "workflows": {"publication": {"statuses": ["published"], "initial": "published"}}
+}
