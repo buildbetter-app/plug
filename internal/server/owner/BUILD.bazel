@@ -39,6 +39,7 @@ go_test(
         "//internal/plugins/authnapikey",
         "//internal/plugins/authzfixed",
         "//internal/server/authzrpc",
+        "//internal/server/rpc",
         "//internal/server/transport/httpjson",
         "//internal/storage/conformance",
         "//internal/storage/driver",

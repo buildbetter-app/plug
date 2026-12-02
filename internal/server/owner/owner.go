@@ -47,9 +47,21 @@ const (
 	SourceOwner      = "owner"
 	EventAuthRefused = "auth_refused"
 	EventDispatch    = "dispatch"
-	EventRefusedNew  = "dispatch_refused"
-	EventTermOpen    = "registry_term_open"
-	EventTermClose   = "registry_term_close"
+	// EventRefusedNew refuses a new /rpc/v1 request or /watch/v1 stream while
+	// the owner does not serve. Error is "latched" while data admission is
+	// latched and "not_serving" while the term is not open; Route names the
+	// route and Connection the physical connection nonce, when bound.
+	EventRefusedNew = "dispatch_refused"
+	EventTermOpen   = "registry_term_open"
+	EventTermClose  = "registry_term_close"
+	// EventIndeterminateLatched reports a /rpc/v1 result that carried an
+	// unresolved indeterminate commit: the owner latched data admission and
+	// answered with a typed control response instead of the result. Route
+	// is "rpc", Connection the connection nonce, Stream the request nonce,
+	// Method the call's method and Detail its idempotency key. The fence
+	// reports the latch itself (publication.EventLatched) first, unless
+	// admission was already latched.
+	EventIndeterminateLatched = "indeterminate_latched"
 )
 
 var (
@@ -421,14 +433,17 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	return receipt, nil
 }
 
-// Recover reopens data admission after an indeterminate journal publication
-// or a floor continuity fault latched it. The operator calls it only after
-// making sure no uncertain native transaction can still commit (for example
-// the backend was terminated) and the floor was reconciled. It reads the
-// durable journal back, requires the verified external floor to agree with
-// it (every floor entry equals the local stop at the same position; local
-// entries beyond the floor are pending), and installs the durable stops
-// before clearing the latch. On any disagreement it stays latched.
+// Recover reopens data admission after an indeterminate publication (an
+// owner journal publication, or an ordinary commit whose result reported an
+// unknown outcome) or a floor continuity fault latched it. The operator
+// calls it only after making sure no uncertain native transaction can still
+// commit (for example the backend was terminated) and the floor was
+// reconciled. It reads the durable journal back, requires the verified
+// external floor to agree with it (every floor entry equals the local stop
+// at the same position; local entries beyond the floor are pending), and
+// installs the durable stops before clearing the latch (the fence reports
+// publication.EventLatchRecovered). On any disagreement it stays latched. A
+// recovered owner latches again on the next indeterminate publication.
 func (o *Owner) Recover(ctx context.Context) error {
 	o.mu.Lock()
 	phase, lineage := o.phase, o.lineage
