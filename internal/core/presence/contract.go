@@ -124,6 +124,19 @@ func ParseCarrier(raw json.RawMessage) (Carrier, bool, error) {
 	return c, true, nil
 }
 
+// RequireCarrier is ParseCarrier for a request that needs a present human: an
+// absent carrier refuses with class required (human_presence_required).
+func RequireCarrier(raw json.RawMessage) (Carrier, error) {
+	carrier, present, err := ParseCarrier(raw)
+	if err != nil {
+		return Carrier{}, err
+	}
+	if !present {
+		return Carrier{}, Refusal(ClassRequired, "carrier_absent")
+	}
+	return carrier, nil
+}
+
 // ValidChallengeID reports whether id is a syntactically admissible opaque
 // challenge handle.
 func ValidChallengeID(id string) bool {

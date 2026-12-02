@@ -522,7 +522,7 @@ func (s *Service) LockRequests(challengeID string, want Binding) ([]driver.LockR
 	if !ValidChallengeID(challengeID) {
 		return nil, Refusal(ClassMissing, "challenge_absent")
 	}
-	if err := want.Validate(); err != nil {
+	if err := validateWant(want); err != nil {
 		return nil, err
 	}
 	challenge, err := principal.FactLock(ChallengeKey(challengeID), driver.LockUpdate)
@@ -557,8 +557,8 @@ func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID st
 	if !ValidChallengeID(challengeID) {
 		return Consumption{}, Refusal(ClassMissing, "challenge_absent")
 	}
-	if err := want.Validate(); err != nil {
-		return Consumption{}, Refusal(ClassStale, "binding_incomplete")
+	if err := validateWant(want); err != nil {
+		return Consumption{}, err
 	}
 	key := ChallengeKey(challengeID)
 	cp, err := s.checkpoints.LoadCheckpoint(ctx, key)
@@ -632,6 +632,18 @@ func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID st
 		return Consumption{}, err
 	}
 	return out, nil
+}
+
+// validateWant classifies a writer-built binding: a caller that is not a
+// directly authenticated user can never present a human's proof.
+func validateWant(want Binding) error {
+	if want.Actor.Kind != "user" || want.Actor.Sponsor != nil || len(want.Actor.Caveats) != 0 {
+		return Refusal(ClassWrong, "actor_not_human")
+	}
+	if err := want.Validate(); err != nil {
+		return Refusal(ClassStale, "binding_incomplete")
+	}
+	return nil
 }
 
 // bindingDifference names the first class of difference between the stored
