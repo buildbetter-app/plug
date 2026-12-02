@@ -87,17 +87,22 @@ func ValidatePrincipals(specs []PrincipalSpec) error {
 	return nil
 }
 
-// Issuer issues bearer credentials that its Provider authenticates. A host
-// creates one issuer through its IssuerFactory at OpenHost and at every
-// Reopen, and issues one credential per principal with it; Rebind keeps the
-// issuer and its credentials. An issuer outside this package builds its
-// credentials with NewCredential.
+// Issuer issues bearer credentials that the host's provider authenticates.
+// A host creates one issuer through its IssuerFactory at OpenHost and at
+// every Reopen, before the composition, and issues one credential per
+// principal with it after the composition is built and before anything is
+// served; Rebind keeps the issuer and its credentials. An issuer outside
+// this package builds its credentials with NewCredential.
 type Issuer interface {
 	// Provider is the authentication provider of the current bind, before
-	// HostConfig.WrapProvider.
+	// HostConfig.WrapProvider. It may be nil only when HostConfig.Compose
+	// installs the authentication itself (for example a composer that builds
+	// a provider over the principal registry it creates); the host refuses
+	// a nil provider without Compose.
 	Provider() authn.Provider
 	// Issue issues a credential for spec.Principal, valid until expiresAt,
-	// with role spec.Role.
+	// with role spec.Role. It runs after HostConfig.Compose, so it may use
+	// what Compose built for this bind.
 	Issue(ctx context.Context, spec PrincipalSpec, expiresAt time.Time) (*Credential, error)
 }
 

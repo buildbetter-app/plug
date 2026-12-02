@@ -9,11 +9,12 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 )
 
-// The watch placeholder. The stock fixed composition serves HTTP JSON only;
-// the fence leaf mounts the watch transport. Until a HostConfig.Watch mount
-// is composed, Host.Watch and Host.OpenWatch return ErrWatchNotMounted.
-// Once it is, cells open streams with Host.OpenWatch, which records every
-// frame as evidence.
+// The watch hook. The stock fixed composition serves HTTP JSON only; on the
+// integrated host the fence owner serves the watch stream, and a
+// HostConfig.Watch mount supplies the transport that subscribes and reads
+// it (see internal/integration/v1vertical/COMPOSITION.md). Without a mount,
+// Host.Watch and Host.OpenWatch return ErrWatchNotMounted. With one, cells
+// open streams with Host.OpenWatch, which records every frame as evidence.
 
 // ErrWatchNotMounted is returned by Host.Watch and Host.OpenWatch when the
 // host has no watch transport: HostConfig.Watch is nil until the fence

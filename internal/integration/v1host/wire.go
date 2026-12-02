@@ -218,6 +218,26 @@ func (p tokenParam) MarshalJSON() ([]byte, error) {
 
 func (tokenParam) Format(f fmt.State, _ rune) { fmt.Fprint(f, Redacted) }
 
+// Authorize sets "Authorization: Bearer <token>" on an outgoing request. It
+// is for trusted transport code outside the Client, such as a watch
+// transport opening its stream on the host route; the token is never
+// formatted or returned. Register the credential with the recorder first
+// (Recorder.AddCredential; the host does so at issuance). A nil request, or
+// a nil or token-less credential, is refused.
+func (c *Credential) Authorize(req *http.Request) error {
+	if req == nil {
+		return errors.New("v1host: no request to authorize")
+	}
+	if c == nil || c.token == nil || c.token.value == "" {
+		return errors.New("v1host: the credential has no token")
+	}
+	if req.Header == nil {
+		req.Header = http.Header{}
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token.value)
+	return nil
+}
+
 // Key returns the idempotency key of a label: the hex SHA-256 of the label
 // (64 hex digits, 256 bits), deterministic so evidence is reproducible.
 func Key(label string) string { return sha256Hex([]byte(label)) }

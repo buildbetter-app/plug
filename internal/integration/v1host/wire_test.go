@@ -335,6 +335,25 @@ func TestCredentialNeverShowsItsToken(t *testing.T) {
 			t.Fatal("a token parameter without a token encoded")
 		}
 	}
+	// Authorize sets the bearer header of an outgoing request (a watch
+	// stream) and nothing else; a request or credential without a token is
+	// refused and left unchanged.
+	stream, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:1/watch", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Authorize(stream); err != nil || stream.Header.Get("Authorization") != "Bearer "+token || len(stream.Header) != 1 {
+		t.Fatalf("Authorize: %v, %d headers", err, len(stream.Header))
+	}
+	for _, cred := range []*Credential{none, {Role: "owner"}} {
+		empty := &http.Request{}
+		if err := cred.Authorize(empty); err == nil || empty.Header.Get("Authorization") != "" {
+			t.Fatal("a credential without a token authorized a request")
+		}
+	}
+	if err := c.Authorize(nil); err == nil {
+		t.Fatal("Authorize accepted a nil request")
+	}
 	for _, bad := range []struct {
 		role  string
 		p     model.PrincipalRef

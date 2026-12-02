@@ -10,12 +10,25 @@ The package is `testonly` and may import `testing`. It keeps no mutable
 package state except the write-once process PostgreSQL fixture that
 `RunWithPostgres` installs for `Engines`.
 
-Implemented so far (steps S1 to S5): engines, the PostgreSQL fixture, the
-store digest, redaction, the evidence recorder, the wire client, the host
-with its seeding, facts and credentials, the Q4, Q5 and Q6 query helpers,
-the views extension (`view.run`, `view.explain`) and the watch placeholder.
-The harness cells H1, H3 and H4 in `internal/integration/v1vertical` use
-them on both engines; cell H2 (the fixed reads) lands in step S6.
+It provides:
+
+- engines and the PostgreSQL fixture;
+- the store digest;
+- redaction and the evidence recorder;
+- the wire client;
+- the host, with its seeding, facts, credentials and composition hooks;
+- the Q4, Q5 and Q6 query helpers;
+- the views extension (`view.run`, `view.explain`);
+- the watch hook.
+
+Users:
+
+- `internal/integration/v1vertical` runs the harness cells H1-H4 and the
+  diagnostics on both engines.
+- `internal/integration/v1vertical/typedscope` runs the typed-scope
+  diagnostic H2T.
+- `internal/integration/v1vertical/COMPOSITION.md` describes how the
+  integrated V1 host composes the leaves through `HostConfig`.
 
 ## Engines and the PostgreSQL fixture
 
@@ -209,6 +222,9 @@ follows no redirects and does no compression.
   encodes as the token, for redaction controls that put a credential inside
   a request body (cell H4). It formats as the placeholder; the recorder has
   registered the token, so every copy is redacted in evidence.
+  `Authorize(req)` sets `Authorization: Bearer <token>` on an outgoing
+  request. It is for transport code outside the `Client`, such as a watch
+  transport opening its stream; the token is never formatted or returned.
 - **Helpers.** `Key(label)` is the hex SHA-256 of the label, a valid
   idempotency key. `OutcomeProblems`, `RequireOK` and `RequireErrorCode`
   check the HTTP status and the typed error code.
@@ -254,22 +270,41 @@ cell's test, so one host spans the cell's steps.
   | outsider | Agent `agent:v1-outsider`, sponsor `user:v1-outsider` | none, nor for its sponsor |
 
   An `Issuer` (default `NewAPIKeys`, a fresh `authnapikey` ring) issues one
-  credential per principal at open and at every reopen. Every token is
-  registered with the recorder's redactor before any request can send it;
-  evidence carries only role, principal and `credential_sha256`.
-  `Host.Credential(role)` panics for an unknown role, so a typo never sends
-  an unauthenticated request silently.
-- **Composition.** On every bind: a loopback listener (its URL is known
-  before any hook runs), the installed catalog, fresh `MutableFacts`, a
-  fresh views extension when `MountViews` is set, fresh extensions from the
-  `Extensions` factory, the issuer's provider wrapped by
-  `WrapProvider`, then `authzrpc.Config` with `Hierarchy`, the
-  `DefaultProject`, the tracked ontology audit, the installed catalog and a
-  stable 64-byte `CursorKey`. The lifecycle policy is added when installed.
-  `Configure` makes the last edit. `Compose` builds the composition; the
-  default is `authzrpc.New`, and the fence owner, which wraps
-  `authzrpc.New`, plugs in here. `Watch` mounts a watch transport, and
-  `WrapHandler` wraps the handler outermost.
+  credential per principal at open and at every reopen.
+  - The issuer is created before the composition, and its provider goes
+    into `authzrpc.Config`.
+  - Its credentials are issued after `Compose` and before the listener
+    serves, so an issuer may use what `Compose` built for the bind (for
+    example the principal registry of the presence composition).
+  - Every token is registered with the recorder's redactor before any
+    request can send it. Evidence carries only role, principal and
+    `credential_sha256`.
+  - `Host.Credential(role)` panics for an unknown role, so a typo never
+    sends an unauthenticated request silently.
+  - An issuer may have no provider only when `Compose` installs the
+    authentication itself. `config.Provider` is then nil, and
+    `WrapProvider` is not applied. Without `Compose`, such an issuer is
+    refused before anything is served.
+- **Composition.** Every bind runs these steps, in order:
+  1. A loopback listener. Its URL is known before any hook runs.
+  2. The installed catalog.
+  3. At open and reopen only, a new issuer.
+  4. Fresh `MutableFacts`.
+  5. A fresh views extension when `MountViews` is set, then fresh
+     extensions from the `Extensions` factory.
+  6. The issuer's provider, wrapped by `WrapProvider`.
+  7. `authzrpc.Config` with `Hierarchy`, the `DefaultProject`, the tracked
+     ontology audit, the installed catalog and a stable 64-byte
+     `CursorKey`. The lifecycle policy is added when installed.
+  8. `Configure` makes the last edit.
+  9. `Compose` builds the composition. The default is `authzrpc.New`.
+     Constructors that wrap `authzrpc.New` plug in here: the fence owner,
+     and the presence and fence composition.
+  10. At open and reopen only, the credentials.
+  11. `Watch` mounts a watch transport.
+  12. `WrapHandler` wraps the handler outermost.
+
+  Nothing is served until every step has succeeded.
 - **Transport.** The transport admits only authenticated requests once a
   provider is installed, `server.hello` included: a request without a
   bearer gets HTTP 401 `unauthenticated`.
@@ -293,8 +328,8 @@ cell's test, so one host spans the cell's steps.
     listen address, store identity and `config_sha256`.
   - `Host.Digest` records labelled readback digests.
 - **Watch.** `Host.Watch` returns the mounted `WatchTransport`, or
-  `ErrWatchNotMounted` until the fence leaf's transport is composed. See
-  "Watch placeholder" below.
+  `ErrWatchNotMounted` when `HostConfig.Watch` is unset. See "Watch hook"
+  below.
 
 ## Query helpers
 
@@ -358,10 +393,13 @@ unconfigured: `view.explain` and a `view.run` by `viewId` are refused
 `not_found`. On the stock host without `MountViews`, `view.run` is
 `method_not_found`.
 
-## Watch placeholder
+## Watch hook
 
-The stock fixed composition serves HTTP JSON only; the fence leaf mounts
-the watch transport through `HostConfig.Watch`.
+The stock fixed composition serves HTTP JSON only. On the integrated host,
+the fence owner serves the watch stream in its own handler.
+`HostConfig.Watch` then returns that handler unchanged, plus a transport
+that subscribes and reads the stream; see `COMPOSITION.md` section 4 in
+`internal/integration/v1vertical`.
 
 - `WatchMount(ctx, BindContext, composition, handler)` returns a
   `WatchTransport` and the handler to serve.

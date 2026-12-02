@@ -19,6 +19,7 @@ internal/integration/v1host/views.go
 internal/integration/v1host/watch.go
 internal/integration/v1host/wire.go
 internal/integration/v1host/wire_test.go
+internal/integration/v1vertical/COMPOSITION.md
 internal/integration/v1vertical/diag_lifecycle_test.go
 internal/integration/v1vertical/h1_engines_test.go
 internal/integration/v1vertical/h2_fixed_reads_test.go

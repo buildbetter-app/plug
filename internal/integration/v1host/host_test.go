@@ -17,6 +17,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -674,9 +675,17 @@ func TestHostRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wrong := func(context.Context, BindContext) (Issuer, error) { return mixedIssuer{}, nil }
+	wrong := func(context.Context, BindContext) (Issuer, error) { return mixedIssuer{ring: newRing()}, nil }
 	if _, err := NewHost(ctx, newSQLiteEngine(t), rec, nil, HostConfig{Issuer: wrong}); err == nil || !strings.Contains(err.Error(), "another role or principal") {
 		t.Fatalf("an issuer binding another principal: %v", err)
+	}
+	// An issuer without a provider needs a Compose that installs the
+	// authentication; the stock composition refuses it before serving.
+	providerless := func(context.Context, BindContext) (Issuer, error) {
+		return providerlessIssuer{slot: &composedRing{}}, nil
+	}
+	if _, err := NewHost(ctx, newSQLiteEngine(t), rec, nil, HostConfig{Issuer: providerless}); err == nil || !strings.Contains(err.Error(), "no authentication provider") {
+		t.Fatalf("an issuer without a provider and no Compose: %v", err)
 	}
 	broken := HostConfig{Ontology: func(context.Context, OntologyInput) (*service.Ontology, error) { return nil, errors.New("refused") }}
 	if _, err := NewHost(ctx, newSQLiteEngine(t), rec, nil, broken); err == nil || !strings.Contains(err.Error(), "refused") {
@@ -687,13 +696,164 @@ func TestHostRefusals(t *testing.T) {
 	}
 }
 
-// mixedIssuer issues every credential for the owner principal.
-type mixedIssuer struct{}
+// mixedIssuer has a real provider and issues every credential for the owner
+// principal, so the host's issuance check is what refuses it.
+type mixedIssuer struct{ ring *authnapikey.Provider }
 
-func (mixedIssuer) Provider() authn.Provider { return nil }
+func (i mixedIssuer) Provider() authn.Provider { return i.ring }
 
 func (mixedIssuer) Issue(_ context.Context, spec PrincipalSpec, _ time.Time) (*Credential, error) {
 	return NewCredential(spec.Role, model.PrincipalRef{Kind: "user", ID: "user:v1-owner"}, fakeToken(len(spec.Role)))
+}
+
+func newRing() *authnapikey.Provider {
+	return authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+}
+
+// composedRing is the provider a composer builds inside Compose, shared with
+// the issuer that issues from it afterwards. It has the shape of the
+// presence composition, whose binding-aware provider resolves the principal
+// registry its constructor creates.
+type composedRing struct {
+	mu   sync.Mutex
+	ring *authnapikey.Provider
+}
+
+func (s *composedRing) get() *authnapikey.Provider {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ring
+}
+
+func (s *composedRing) set(ring *authnapikey.Provider) {
+	s.mu.Lock()
+	s.ring = ring
+	s.mu.Unlock()
+}
+
+// providerlessIssuer has no provider of its own: it issues from the ring its
+// composer built and refuses to issue when none exists yet.
+type providerlessIssuer struct {
+	slot  *composedRing
+	event func(string)
+}
+
+func (providerlessIssuer) Provider() authn.Provider { return nil }
+
+func (i providerlessIssuer) Issue(_ context.Context, spec PrincipalSpec, expiresAt time.Time) (*Credential, error) {
+	ring := i.slot.get()
+	if ring == nil {
+		return nil, errors.New("asked to issue before Compose built the provider")
+	}
+	if i.event != nil {
+		i.event("issue:" + spec.Role)
+	}
+	issued, err := ring.Issue(spec.Principal, expiresAt)
+	if err != nil {
+		return nil, err
+	}
+	return NewCredential(spec.Role, spec.Principal, issued.Token)
+}
+
+// TestHostComposerOwnsAuthentication covers the seam of a composer that
+// builds the authentication itself, as the presence and fence composition
+// does: the issuer has no provider, Compose receives a nil config.Provider
+// and installs its own, and the host issues the credentials after Compose,
+// from what Compose built, before anything is served. Reopen issues again
+// after the new Compose; Rebind issues nothing and keeps the credentials.
+func TestHostComposerOwnsAuthentication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	rec := newTestRecorder(t, "host-composer-authn")
+	var mu sync.Mutex
+	var events []string
+	event := func(s string) {
+		mu.Lock()
+		events = append(events, s)
+		mu.Unlock()
+	}
+	take := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := events
+		events = nil
+		return out
+	}
+	slot := &composedRing{}
+	var wrapped atomic.Int32
+	cfg := HostConfig{
+		Issuer: func(_ context.Context, b BindContext) (Issuer, error) {
+			event("issuer:" + b.Event)
+			return providerlessIssuer{slot: slot, event: event}, nil
+		},
+		WrapProvider: func(p authn.Provider) authn.Provider { wrapped.Add(1); return p },
+		Configure: func(c *authzrpc.Config) error {
+			event("configure")
+			if c.Provider != nil {
+				return errors.New("an issuer without a provider reached the config with one")
+			}
+			return nil
+		},
+		Compose: func(ctx context.Context, b BindContext, c authzrpc.Config) (Composed, error) {
+			event("compose:" + b.Event)
+			// A new store handle gets a new ring; a rebind keeps the ring,
+			// as a store-backed registry keeps its credentials.
+			ring := slot.get()
+			if b.Event != EventRebind || ring == nil {
+				ring = newRing()
+			}
+			c.Provider = ring
+			comp, err := authzrpc.New(ctx, c)
+			if err != nil {
+				return Composed{}, err
+			}
+			slot.set(ring)
+			return Composed{Composition: comp, Close: func(context.Context) error { event("close"); return nil }}, nil
+		},
+	}
+	issued := func() []string {
+		var out []string
+		for _, spec := range DefaultPrincipals() {
+			out = append(out, "issue:"+spec.Role)
+		}
+		return out
+	}
+	h := OpenHost(t, newSQLiteEngine(t), rec, nil, cfg)
+	if got, want := take(), append([]string{"issuer:" + EventOpen, "configure", "compose:" + EventOpen}, issued()...); !slices.Equal(got, want) {
+		t.Fatalf("open order %v, want %v", got, want)
+	}
+	if wrapped.Load() != 0 {
+		t.Fatal("WrapProvider was applied to an issuer without a provider")
+	}
+	requireEmptyReady(t, readyCall(ctx, h, "ready", h.Credential(RoleOwner)), 1)
+	for _, spec := range DefaultPrincipals() {
+		c := h.Credential(spec.Role)
+		x := rec.Redactor().Redact([]byte(`{"x":"` + c.token.value + `"}`))
+		if !slices.Contains(x.Rules, "literal:credential:"+spec.Role) {
+			t.Fatalf("the %s token is not a registered literal secret (rules %v)", spec.Role, x.Rules)
+		}
+	}
+
+	old := h.Credential(RoleOwner)
+	h.Reopen(t)
+	if got, want := take(), append([]string{"close", "issuer:" + EventReopen, "configure", "compose:" + EventReopen}, issued()...); !slices.Equal(got, want) {
+		t.Fatalf("reopen order %v, want %v", got, want)
+	}
+	RequireErrorCode(t, readyCall(ctx, h, "ready-stale", old), http.StatusUnauthorized, "unauthenticated")
+	requireEmptyReady(t, readyCall(ctx, h, "ready-reopened", h.Credential(RoleOwner)), 1)
+
+	kept := h.Credential(RoleOwner)
+	h.Rebind(t)
+	if got, want := take(), []string{"close", "configure", "compose:" + EventRebind}; !slices.Equal(got, want) {
+		t.Fatalf("rebind order %v, want %v", got, want)
+	}
+	if h.Credential(RoleOwner) != kept {
+		t.Fatal("Rebind replaced the credentials")
+	}
+	requireEmptyReady(t, readyCall(ctx, h, "ready-rebound", kept), 1)
+	if wrapped.Load() != 0 {
+		t.Fatal("WrapProvider was applied to an issuer without a provider")
+	}
 }
 
 // TestHostInCell runs a host inside a recorder cell, the way the V1 cells

@@ -7,7 +7,10 @@ V1 acceptance matrix through public routes on disposable SQLite and
 PostgreSQL stores.
 
 For now it holds the harness self-test cells. They run on the stock fixed
-CP7 host from `internal/integration/v1host`.
+CP7 host from `internal/integration/v1host`. `COMPOSITION.md` describes how
+the integrated host composes the ordinary, presence, fence and attest
+leaves through `v1host.HostConfig`, and the adapters to the `gateattest`
+ports.
 
 ## Tests
 
@@ -119,22 +122,24 @@ Every read and refusal in H2 is a zero write.
 
 **H3-cold-reopen-replay.** Default profile.
 
-1. `create`. The Agent `agent:v1-worker`, sponsored by `user:v1-owner`,
+1. `open`. The host opens on a fresh store. Readback shows head 1,
+   1 changeset, 0 receipts and 1 record (the ontology source).
+2. `create`. The Agent `agent:v1-worker`, sponsored by `user:v1-owner`,
    creates a bead with key K. This is exactly one write: head +1, one
    receipt, one record.
-2. `replay`. The same request bytes are sent again. The response is the
+3. `replay`. The same request bytes are sent again. The response is the
    original bytes plus `,"_meta":{"replayed":true}` before the final brace,
    and nothing is written.
-3. `reuse-changed`. K with a changed title gets `idempotency_key_reused`
+4. `reuse-changed`. K with a changed title gets `idempotency_key_reused`
    and writes nothing.
-4. `cold-reopen`. The reopen gives a new store handle, lease, composition
+5. `cold-reopen`. The reopen gives a new store handle, lease, composition
    and key ring, with keys re-issued for the same principals. The digest is
    unchanged.
-5. `replay-after-reopen`. The same bytes, sent with the re-issued key,
+6. `replay-after-reopen`. The same bytes, sent with the re-issued key,
    replay again with no write.
-6. `stale-credential`. The pre-reopen key gets 401.
-7. `bead-get`. The owner's `bead.get` returns the title and status `todo`.
-8. `wire-evidence`. The cell re-reads `wire.jsonl`. Each of its two replay
+7. `stale-credential`. The pre-reopen key gets 401.
+8. `bead-get`. The owner's `bead.get` returns the title and status `todo`.
+9. `wire-evidence`. The cell re-reads `wire.jsonl`. Each of its two replay
    lines must differ from the original line only by the marker.
 
 **H4-redaction.** Default profile.
@@ -213,6 +218,8 @@ The JSON-RPC id is `<cell>/<label>`. The idempotency key is the SHA-256 of
 
 ## Running
 
+The cells alone:
+
 ```sh
 RUN=local-v1-integ-$(date -u +%Y%m%dT%H%M%SZ)
 OUT=<absolute evidence dir>/$RUN
@@ -223,9 +230,20 @@ PLUG_TEST_CONTAINER_LABEL=$RUN TEST_UNDECLARED_OUTPUTS_DIR=$OUT \
   ./internal/integration/v1vertical/
 ```
 
-To run the lifecycle diagnostic as well, set
-`PLUG_V1_DIAGNOSTICS=lifecycle-q5` and `-run TestDiagnostics`. It takes
-about a minute per engine while the claims run to the 30 s request timeout.
+The whole matrix is the same command without `-run`, on
+`./internal/integration/v1vertical/...`:
+
+- `TestEngines`;
+- `TestHarness` (H1-H4 on both engines);
+- `TestDiagnostics` (`D-lifecycle-q5` stays `NOT_RUN` unless requested);
+- the `typedscope` package (`H2T`).
+
+Each package starts its own container, under its own name prefix. It takes
+well under a minute.
+
+To run the lifecycle diagnostic, set `PLUG_V1_DIAGNOSTICS=lifecycle-q5`
+and `-run TestDiagnostics`. It takes about a minute per engine, because the
+claims run to the 30 s request timeout.
 
 - Use a fresh `TEST_UNDECLARED_OUTPUTS_DIR` for every run: a recorder
   refuses a directory that already holds evidence.

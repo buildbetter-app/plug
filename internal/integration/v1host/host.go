@@ -88,16 +88,20 @@ type HostConfig struct {
 	// Extensions returns fresh host extensions on every bind.
 	Extensions func(context.Context, BindContext) ([]authzrpc.HostExtension, error)
 	// Issuer creates the credential issuer at OpenHost and at every Reopen;
-	// nil is NewAPIKeys.
+	// nil is NewAPIKeys. Its credentials are issued after Compose and before
+	// the listener serves, so an issuer may use what Compose built.
 	Issuer IssuerFactory
 	// WrapProvider wraps the issuer's authentication provider (for example
-	// the fence's stop admission).
+	// the fence's stop admission). It is not applied when the issuer has no
+	// provider.
 	WrapProvider func(authn.Provider) authn.Provider
 	// Configure is the last edit of the authzrpc.Config before Compose.
 	Configure func(*authzrpc.Config) error
 	// Compose builds the served composition from the final config; nil is
-	// authzrpc.New. A constructor that wraps authzrpc.New (the fence owner)
-	// plugs in here.
+	// authzrpc.New. A constructor that wraps authzrpc.New (the fence owner,
+	// or the presence and fence composition) plugs in here. When the issuer
+	// has no provider, config.Provider is nil and Compose must install the
+	// authentication itself; without Compose such an issuer is refused.
 	Compose func(context.Context, BindContext, authzrpc.Config) (Composed, error)
 	// Watch mounts a watch transport; nil leaves Host.Watch returning
 	// ErrWatchNotMounted.
@@ -402,10 +406,11 @@ func (h *Host) openStore(ctx context.Context) error {
 }
 
 // bind builds and serves one composition on the open store: a loopback
-// listener, the installed catalog from a pinned readback, credentials (when
+// listener, the installed catalog from a pinned readback, a new issuer (when
 // issue is set), fresh MutableFacts and extensions, the provider, the
-// authzrpc.Config with its hooks, the composition, the watch mount and the
-// handler wrapper.
+// authzrpc.Config with its hooks, the composition, the credentials (when
+// issue is set), the watch mount and the handler wrapper. Nothing is served
+// before every step succeeded.
 func (h *Host) bind(ctx context.Context, event string, issue bool) (err error) {
 	server := httptest.NewUnstartedServer(http.NotFoundHandler())
 	addr, ok := server.Listener.Addr().(*net.TCPAddr)
@@ -436,12 +441,13 @@ func (h *Host) bind(ctx context.Context, event string, issue bool) (err error) {
 		return err
 	}
 	bc.Ontology = installed
+	issuer := h.issuer
 	if issue {
-		if err := h.issueCredentials(ctx, bc); err != nil {
+		if issuer, err = h.newIssuer(ctx, bc); err != nil {
 			return err
 		}
 	}
-	if h.issuer == nil {
+	if nilValue(issuer) {
 		return errors.New("v1host: the host has no credential issuer")
 	}
 	facts, err := authzrpc.NewMutableFacts(h.facts)
@@ -459,12 +465,22 @@ func (h *Host) bind(ctx context.Context, event string, issue bool) (err error) {
 		}
 		extensions = append(extensions, more...)
 	}
-	provider := h.issuer.Provider()
-	if h.cfg.WrapProvider != nil {
-		provider = h.cfg.WrapProvider(provider)
+	// An issuer without a provider leaves the authentication to Compose (a
+	// composer that builds its own provider, such as the presence
+	// composition over the principal registry it creates). WrapProvider
+	// applies only to a provider the issuer supplies.
+	var provider authn.Provider
+	if p := issuer.Provider(); !nilValue(p) {
+		provider = p
+		if h.cfg.WrapProvider != nil {
+			provider = h.cfg.WrapProvider(p)
+		}
 	}
 	if nilValue(provider) {
-		return errors.New("v1host: the host has no authentication provider")
+		if h.cfg.Compose == nil {
+			return errors.New("v1host: the host has no authentication provider")
+		}
+		provider = nil
 	}
 	config := authzrpc.Config{
 		CursorKey: bytes.Clone(h.cursorKey), Store: h.store, Lease: h.lease, Provider: provider, Facts: facts,
@@ -489,6 +505,17 @@ func (h *Host) bind(ctx context.Context, event string, issue bool) (err error) {
 	}
 	if b.composed.Composition == nil {
 		return errors.New("v1host: the composition is nil")
+	}
+	// Credentials are issued after Compose and before the listener serves,
+	// so an issuer may use what Compose built for this bind (for example a
+	// principal registry whose owner term Compose opened). Every token is
+	// registered with the recorder before any request can send it.
+	if issue {
+		credentials, err := h.issueAll(ctx, issuer)
+		if err != nil {
+			return err
+		}
+		h.issuer, h.credentials = issuer, credentials
 	}
 	handler := b.composed.Handler
 	if nilValue(handler) {
@@ -549,36 +576,42 @@ func (h *Host) installedOntology(ctx context.Context) (*service.Ontology, []seed
 	return installed, stored, nil
 }
 
-// issueCredentials creates the issuer of this store handle and issues one
-// credential per principal, registering every token with the recorder's
-// redactor before anything can send it.
-func (h *Host) issueCredentials(ctx context.Context, bc BindContext) error {
+// newIssuer creates the issuer of this store handle (at open and at every
+// reopen). Its provider, if any, goes into the composition; its credentials
+// are issued by issueAll once the composition exists.
+func (h *Host) newIssuer(ctx context.Context, bc BindContext) (Issuer, error) {
 	factory := h.cfg.Issuer
 	if factory == nil {
 		factory = NewAPIKeys
 	}
 	issuer, err := factory(ctx, bc)
 	if err != nil {
-		return fmt.Errorf("v1host: create the credential issuer: %w", err)
+		return nil, fmt.Errorf("v1host: create the credential issuer: %w", err)
 	}
 	if nilValue(issuer) {
-		return errors.New("v1host: the issuer factory returned no issuer")
+		return nil, errors.New("v1host: the issuer factory returned no issuer")
 	}
+	return issuer, nil
+}
+
+// issueAll issues one credential per principal, registering every token
+// with the recorder's redactor before anything can send it. A credential
+// for another role or principal than requested is refused.
+func (h *Host) issueAll(ctx context.Context, issuer Issuer) (map[string]*Credential, error) {
 	expires := time.Now().Add(CredentialLifetime)
 	credentials := map[string]*Credential{}
 	for _, spec := range h.Principals() {
 		c, err := issuer.Issue(ctx, spec, expires)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if c == nil || c.token == nil || c.Role != spec.Role || !samePrincipal(c.Principal, spec.Principal) {
-			return fmt.Errorf("v1host: the issuer returned a credential for another role or principal than %s", spec.Role)
+			return nil, fmt.Errorf("v1host: the issuer returned a credential for another role or principal than %s", spec.Role)
 		}
 		h.rec.AddCredential(c)
 		credentials[spec.Role] = c
 	}
-	h.issuer, h.credentials = issuer, credentials
-	return nil
+	return credentials, nil
 }
 
 func samePrincipal(a, b model.PrincipalRef) bool {
