@@ -57,7 +57,8 @@ type Status struct {
 	Name string `json:"name"`
 }
 
-// GateBinding is exactly self or one local subject-to-gate relation.
+// GateBinding is exactly self or one local subject-to-gate relation. Compile
+// accepts only the relation arm in V1; it refuses self as unsupported.
 type GateBinding struct {
 	Self     bool   `json:"self,omitempty"`
 	Relation string `json:"relation,omitempty"`
