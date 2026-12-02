@@ -2,8 +2,11 @@ package pipeline_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // compiledLayer compiles the embedded V1 extension document after mutate
@@ -150,6 +154,55 @@ func TestGeneratedGateLeavesProtectedDefaultsUnset(t *testing.T) {
 		}
 		if bound, instance := h.sealedFor(subject); bound.ID != gate.ID || instance.Gate.ID != gate.ID {
 			t.Fatalf("sealed gate %s / %s, want %s", bound.ID, instance.Gate.ID, gate.ID)
+		}
+	})
+}
+
+// sponsorlessCommitment spells the documented canonical JSON of a sealed
+// deploy instance whose creator duty records explicit sponsor absence.
+func sponsorlessCommitment(subject, gate model.Ref, policyDigest string, actor model.PrincipalRef, digest string) string {
+	text := fmt.Sprintf(`{"subject":{"id":%q},"action":"deploy","gate":{"id":%q},"policy":"deploy_review","policyDigest":%q,"epoch":1,`+
+		`"duties":[{"name":"guarded_subject_author","actor":{"kind":%q,"id":%q},"sponsorPresent":false}],`+
+		`"workload":{"artifact_digest":%q}}`, subject.ID, gate.ID, policyDigest, actor.Kind, actor.ID, digest)
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+// A creator without a sponsor seals the guarded_subject_author duty with an
+// explicit absence: no sponsor, SponsorPresent false in the instance, the
+// commitment and the stored payload, and never a caveat or an invented
+// sponsor.
+func TestSponsorlessCreatorSealsExplicitAbsence(t *testing.T) {
+	creators := []model.PrincipalRef{
+		{Kind: "user", ID: "user:v1-owner"},
+		{Kind: "agent", ID: "agent:v1-unsponsored"},
+		{Kind: "user", ID: "user:v1-caveated", Caveats: map[string]any{"actions": []any{"create"}}},
+	}
+	typedEngines(t, func(t *testing.T, h *typedHost) {
+		for i, creator := range creators {
+			digest := fmt.Sprintf("sha256:sponsorless-%d", i)
+			commit := h.commit(creator, "bead.create", typedKey(540+i), createRelease("", digest))
+			subject := commit.Results[0].Ref
+			gate, instance := h.sealedFor(subject)
+			want := gatestate.Duty{Name: "guarded_subject_author", Actor: model.PrincipalRef{Kind: creator.Kind, ID: creator.ID}}
+			if len(instance.Duties) != 1 || !reflect.DeepEqual(instance.Duties[0], want) {
+				t.Fatalf("%s duties = %#v, want exactly %#v", creator.ID, instance.Duties, want)
+			}
+			if commitment := sponsorlessCommitment(subject, gate, instance.PolicyDigest, creator, digest); instance.WorkloadCommitment != commitment {
+				t.Fatalf("%s commitment = %s, want %s", creator.ID, instance.WorkloadCommitment, commitment)
+			}
+			key, err := gatestate.InstanceKey(gate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, err := h.store.(driver.CheckpointStore).LoadCheckpoint(h.ctx, key)
+			if err != nil || stored.Generation != 1 {
+				t.Fatalf("%s stored instance generation %d: %v", creator.ID, stored.Generation, err)
+			}
+			payload := string(stored.Payload)
+			if !strings.Contains(payload, `"sponsorPresent":false`) || strings.Contains(payload, `"sponsor":`) || strings.Contains(payload, `"caveats"`) {
+				t.Fatalf("%s stored instance payload %s", creator.ID, payload)
+			}
 		}
 	})
 }
