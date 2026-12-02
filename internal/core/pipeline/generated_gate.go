@@ -203,9 +203,14 @@ func statementClasses(policy edition2.Policy) []gatestate.StatementClass {
 }
 
 // SealedWorkloadCommitment is the lowercase hex SHA-256 of the canonical JSON
-// of the sealed binding: subject, action, gate, policy and digest, epoch,
-// duties and the sealed workload values (map keys sorted by encoding/json).
-// Numeric workload values must keep their exact JSON text (json.Number).
+// of the sealed binding, in this member order:
+//
+//	{"subject":{"id":..},"action":..,"gate":{"id":..},"policy":..,"policyDigest":..,
+//	 "epoch":1,"duties":[..],"workload":{..}}
+//
+// Branch-zero refs encode as {"id":..}; workload map keys are sorted by
+// encoding/json. Numeric workload values must keep their exact JSON text
+// (json.Number) for a recomputation to match.
 func SealedWorkloadCommitment(instance gatestate.Instance) (string, error) {
 	workload := instance.WorkloadInputs
 	if workload == nil {
@@ -214,6 +219,12 @@ func SealedWorkloadCommitment(instance gatestate.Instance) (string, error) {
 	duties := instance.Duties
 	if duties == nil {
 		duties = []gatestate.Duty{}
+	}
+	canonical := func(ref model.Ref) model.Ref {
+		if ref.IsID() && ref.Branch.IsZero() {
+			return model.Ref{ID: ref.ID}
+		}
+		return ref
 	}
 	data, err := json.Marshal(struct {
 		Subject      model.Ref        `json:"subject"`
@@ -224,7 +235,7 @@ func SealedWorkloadCommitment(instance gatestate.Instance) (string, error) {
 		Epoch        uint64           `json:"epoch"`
 		Duties       []gatestate.Duty `json:"duties"`
 		Workload     map[string]any   `json:"workload"`
-	}{instance.Subject, instance.Action, instance.Gate, instance.Policy, instance.PolicyDigest, instance.Epoch, duties, workload})
+	}{canonical(instance.Subject), instance.Action, canonical(instance.Gate), instance.Policy, instance.PolicyDigest, instance.Epoch, duties, workload})
 	if err != nil {
 		return "", err
 	}
