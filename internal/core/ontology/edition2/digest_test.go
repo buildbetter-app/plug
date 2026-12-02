@@ -72,14 +72,22 @@ func TestDigestIgnoresMemberOrderWhitespaceAndEscapes(t *testing.T) {
 	if err := json.Indent(&indented, V1ExtensionDocument(), "", "\t"); err != nil {
 		t.Fatal(err)
 	}
+	// The escapes respell closed member names (name), definition keys and the
+	// references to them (published, deploy_review, approve) and plain values.
+	escaped := replaceAll(t, V1ExtensionDocument(),
+		`"name"`, `"`+jsonEscaped("name")+`"`, `"Draft"`, `"`+jsonEscaped("D")+`raft"`,
+		`"production"`, `"pr`+jsonEscaped("o")+`duction"`, `"deploy_review"`, `"deploy`+jsonEscaped("_")+`review"`,
+		`"approve"`, `"appr`+jsonEscaped("o")+`ve"`, `"plug.ontology/2"`, `"plug.ontology\/2"`,
+		`"Review gate"`, `"Review`+jsonEscaped(" ")+`gate"`, `"published"`, `"p`+jsonEscaped("u")+`blished"`)
+	if count := bytes.Count(escaped, []byte(`\u00`)); count < 20 {
+		t.Fatalf("the escaped variant carries only %d \\u escapes", count)
+	}
 	variants := map[string][]byte{
 		"sorted members":   encode(t, v1Map(t)),
 		"reversed members": encodeReversed(t, v1Map(t)),
 		"compact":          compact.Bytes(),
 		"indented":         indented.Bytes(),
-		"string escapes": replaceAll(t, V1ExtensionDocument(),
-			`"Draft"`, `"Draft"`, `"production"`, `"production"`, `"deploy_review"`, `"deploy_review"`,
-			`"plug.ontology/2"`, `"plug.ontology\/2"`, `"Review gate"`, `"Review gate"`, `"published"`, `"published"`),
+		"string escapes":   escaped,
 		"integer spellings": replaceAll(t, V1ExtensionDocument(), `"min": 1, "statement": "approve"`, `"min": 1.0, "statement": "approve"`,
 			`"min": 1, "statement": "ci_pass"`, `"min": 1e0, "statement": "ci_pass"`, `"min": 1, "statement": "ci_fail"`, `"min": 10E-1, "statement": "ci_fail"`),
 	}
@@ -97,14 +105,37 @@ func TestDigestIgnoresMemberOrderWhitespaceAndEscapes(t *testing.T) {
 	}
 }
 
+// A surrogate pair escape decodes to the supplementary character it spells,
+// so it compiles exactly like that character written as UTF-8, while the
+// changed name itself changes the digest.
+func TestDigestResolvesSurrogatePairEscapes(t *testing.T) {
+	base := compileOK(t, V1ExtensionDocument())
+	literal := compileOK(t, replaceAll(t, V1ExtensionDocument(), `"Draft"`, "\"Dr\U00010000aft\""))
+	pair := replaceAll(t, V1ExtensionDocument(), `"Draft"`, "\"Dr\\ud800\\udc00aft\"")
+	if !bytes.Contains(pair, []byte("\\ud800\\udc00")) {
+		t.Fatal("the document carries no surrogate pair escape")
+	}
+	escaped := compileOK(t, pair)
+	if got := escaped.Statuses["draft"].Name; got != "Dr\U00010000aft" {
+		t.Errorf("escaped name = %q", got)
+	}
+	if escaped.Digest != literal.Digest || escaped.Digest == base.Digest {
+		t.Errorf("digests: escaped %s, literal %s, base %s", escaped.Digest, literal.Digest, base.Digest)
+	}
+}
+
 // Raw operands and defaults are canonical JSON, so their source spelling
 // never reaches the digest, while their values do.
 func TestDigestCanonicalizesOperandsAndDefaults(t *testing.T) {
 	base := compileOK(t, []byte(taskDocument))
 	respelled := compileOK(t, replaceAll(t, []byte(taskDocument),
-		`"value": "high"`, `"value": "high"`, `"default": 0}`, `"default": 0.0e3}`, `"default": "low"}`, `"default": "low"}`))
+		`"value": "high"`, `"value": "h`+jsonEscaped("i")+`gh"`, `"default": 0}`, `"default": 0.0e3}`,
+		`"default": "low"}`, `"default": "l`+jsonEscaped("o")+`w"}`, `"value": true`, `"value": true `))
 	if respelled.Digest != base.Digest {
 		t.Errorf("respelled operands changed the digest")
+	}
+	if got := string(respelled.Guards["level_high"].Value); got != `"high"` {
+		t.Errorf("escaped operand = %s, want \"high\"", got)
 	}
 	if got := string(respelled.Types["task"].Fields["count"].Default); got != "0" {
 		t.Errorf("integer default = %s, want 0", got)

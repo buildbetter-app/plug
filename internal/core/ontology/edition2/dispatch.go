@@ -1,6 +1,9 @@
 package edition2
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // Dispatch refusal codes of a node.transition request.
 const (
@@ -33,7 +36,8 @@ func dispatchError(code, format string, args ...any) *DispatchError {
 // sources, and the first guard (in declaration order) that evaluates False
 // or Unknown. Dispatch never consults the action's obligation; the protected
 // writer checks it separately. Any other error reports a catalog whose guard
-// is not linked to the type, never a refusal of the request itself.
+// is not linked to the type, never a refusal of the request itself. The
+// returned Action is a deep copy: modifying it cannot change the catalog.
 func (c *Catalog) Dispatch(typeKey, action string, row Row) (Action, string, error) {
 	if _, ok := c.Type(typeKey); !ok {
 		return Action{}, "", dispatchError(DispatchUnknownType, "type %q is not declared by the catalog", typeKey)
@@ -63,5 +67,19 @@ func (c *Catalog) Dispatch(typeKey, action string, row Row) (Action, string, err
 			return Action{}, "", refusal
 		}
 	}
-	return a, a.Default, nil
+	return cloneAction(a), a.Default, nil
+}
+
+// cloneAction deep-copies a compiled action: its status and guard lists and
+// its obligation no longer share memory with the catalog.
+func cloneAction(a Action) Action {
+	a.From = slices.Clone(a.From)
+	a.Targets = slices.Clone(a.Targets)
+	a.Guards = slices.Clone(a.Guards)
+	if a.Obligation != nil {
+		obligation := *a.Obligation
+		obligation.WorkloadFields = slices.Clone(obligation.WorkloadFields)
+		a.Obligation = &obligation
+	}
+	return a
 }

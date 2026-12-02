@@ -118,7 +118,6 @@ func TestValidateUpdate(t *testing.T) {
 		"ordinary change":                    with("title", "y", "flag", true, "count", 4),
 		"create-only integer respelled":      with("batch", json.Number("1.0")),
 		"create-only integer as Go integer":  with("batch", 1),
-		"defaulted required field removed":   with("level", removed{}),
 		"optional ordinary field removed":    with("count", removed{}),
 		"protected field rewritten verbatim": with("seal", "s"),
 	}
@@ -126,6 +125,10 @@ func TestValidateUpdate(t *testing.T) {
 		if err := catalog.ValidateUpdate("task", before, after); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+	// A required field already absent from the stored row is not removed.
+	if err := catalog.ValidateUpdate("task", fields("title", "x"), fields("title", "y")); err != nil {
+		t.Errorf("required field absent before and after: %v", err)
 	}
 	cases := []struct {
 		name   string
@@ -146,6 +149,7 @@ func TestValidateUpdate(t *testing.T) {
 		{"invalid value", before, with("count", json.Number("1.5")), FieldInvalidValue, "count"},
 		{"explicit null", before, with("title", nil), FieldInvalidValue, "title"},
 		{"required field removed", before, with("title", removed{}), FieldMissingRequired, "title"},
+		{"defaulted required field removed", before, with("level", removed{}), FieldMissingRequired, "level"},
 		{"unknown field precedes create-only", before, with("bogus", 1, "origin", "other"), FieldUnknown, "bogus"},
 		{"create-only precedes protected", before, with("origin", "other", "seal", "t"), FieldCreateOnly, "origin"},
 		{"protected precedes invalid", before, with("seal", "t", "count", "many"), FieldProtected, "seal"},

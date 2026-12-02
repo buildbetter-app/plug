@@ -3,6 +3,7 @@ package edition2
 import (
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -30,6 +31,16 @@ func replaced(old, replacement string) document {
 }
 
 func raw(text string) document { return func(*testing.T) []byte { return []byte(text) } }
+
+// jsonEscaped spells every character of the ASCII string s as a JSON \uXXXX
+// escape, so a test document carries escapes the decoder must resolve.
+func jsonEscaped(s string) string {
+	var out strings.Builder
+	for _, r := range s {
+		fmt.Fprintf(&out, "\\u%04x", r)
+	}
+	return out.String()
+}
 
 func nestedNot(levels int) map[string]any {
 	p := map[string]any{"op": "field_present", "path": "fields.approved_text"}
@@ -80,8 +91,8 @@ func TestCompileRefusals(t *testing.T) {
 		{"trailing document", func(*testing.T) []byte { return append(V1ExtensionDocument(), "\n{}"...) }, CodeSyntax, ""},
 		{"trailing bytes", func(*testing.T) []byte { return append(V1ExtensionDocument(), 'x') }, CodeSyntax, ""},
 		{"document is not an object", raw("[]"), CodeInvalidValue, ""},
-		{"duplicate member after unescaping", replaced(`"draft": {"name": "Draft"}`, `"draft": {"name": "Draft", "name": "Draft"}`), CodeDuplicateMember, "/statuses/draft/name"},
-		{"duplicate definition key after unescaping", replaced(`"published": {"name": "Published"},`, `"published": {"name": "Published"}, "published": {"name": "Again"},`), CodeDuplicateMember, "/statuses/published"},
+		{"duplicate member", replaced(`"draft": {"name": "Draft"}`, `"draft": {"name": "Draft", "name": "Draft"}`), CodeDuplicateMember, "/statuses/draft/name"},
+		{"duplicate definition key", replaced(`"published": {"name": "Published"},`, `"published": {"name": "Published"}, "published": {"name": "Again"},`), CodeDuplicateMember, "/statuses/published"},
 		{"duplicate nested member", replaced(`"on_delete": "restrict"}`, `"on_delete": "restrict", "on_delete": "detach"}`), CodeDuplicateMember, "/edge_kinds/review_gate/on_delete"},
 		{"invalid UTF-8", replaced(`"Draft"`, "\"Dr\xffaft\""), CodeSyntax, "/statuses/draft/name"},
 		{"unpaired high surrogate", replaced(`"Draft"`, `"Dr\ud800aft"`), CodeSyntax, "/statuses/draft/name"},
@@ -98,7 +109,9 @@ func TestCompileRefusals(t *testing.T) {
 		// Document members.
 		{"missing format", edited(func(d map[string]any) { delete(d, "format") }), CodeMissingMember, "/format"},
 		{"other edition", replaced(`"plug.ontology/2"`, `"plug.ontology/1"`), CodeInvalidFormat, "/format"},
-		{"format not a string", edited(func(d map[string]any) { d["format"] = 2 }), CodeInvalidFormat, "/format"},
+		{"other edition precedes unknown members", edited(func(d map[string]any) { d["format"], d["colour"] = "plug.ontology/1", "red" }), CodeInvalidFormat, "/format"},
+		{"format not a string", edited(func(d map[string]any) { d["format"] = 2 }), CodeInvalidValue, "/format"},
+		{"null format", replaced(`"format": "plug.ontology/2"`, `"format": null`), CodeInvalidValue, "/format"},
 		{"other top-level member", edited(func(d map[string]any) { d["colour"] = "red" }), CodeUnsupported, "/colour"},
 		{"missing statuses", edited(func(d map[string]any) { delete(d, "statuses") }), CodeMissingMember, "/statuses"},
 		{"missing types", edited(func(d map[string]any) { delete(d, "types") }), CodeMissingMember, "/types"},
@@ -107,6 +120,7 @@ func TestCompileRefusals(t *testing.T) {
 		{"status without name", edited(func(d map[string]any) { at(d, "statuses")["draft"] = map[string]any{} }), CodeMissingMember, "/statuses/draft/name"},
 		{"empty status name", edited(func(d map[string]any) { at(d, "statuses", "draft")["name"] = "" }), CodeInvalidValue, "/statuses/draft/name"},
 		{"archived status", edited(func(d map[string]any) { at(d, "statuses", "draft")["archived"] = true }), CodeUnsupported, "/statuses/draft/archived"},
+		{"archived not a boolean", edited(func(d map[string]any) { at(d, "statuses", "draft")["archived"] = "no" }), CodeInvalidValue, "/statuses/draft/archived"},
 		{"noncanonical key", edited(func(d map[string]any) { at(d, "statuses")["Draft"] = map[string]any{"name": "Draft"} }), CodeInvalidValue, "/statuses/Draft"},
 
 		// Workflows and actions.
@@ -182,6 +196,11 @@ func TestCompileRefusals(t *testing.T) {
 		{"enum without values", edited(func(d map[string]any) { at(d, "types", "brief", "fields", "approved_text")["type"] = "enum" }), CodeMissingMember, approvedField + "/values"},
 		{"values on a boolean", edited(func(d map[string]any) { at(d, "types", "brief", "fields", "approved_text")["values"] = []any{"yes"} }), CodeInvalidValue, approvedField + "/values"},
 		{"invalid default", edited(func(d map[string]any) { at(d, "types", "brief", "fields", "approved_text")["default"] = "yes" }), CodeInvalidValue, approvedField + "/default"},
+		{"array default", edited(func(d map[string]any) { at(d, "types", "brief", "fields", "approved_text")["default"] = []any{true} }), CodeInvalidValue, approvedField + "/default"},
+		{"object default", edited(func(d map[string]any) {
+			at(d, "types", "brief", "fields", "approved_text")["default"] = map[string]any{"value": true}
+		}), CodeInvalidValue, approvedField + "/default"},
+		{"null default", edited(func(d map[string]any) { at(d, "types", "brief", "fields", "approved_text")["default"] = nil }), CodeInvalidValue, approvedField + "/default"},
 		{"unsupported field member", edited(func(d map[string]any) { at(d, "types", "brief", "fields", "approved_text")["minimum"] = 0 }), CodeUnsupported, approvedField + "/minimum"},
 		{"required protected field without default", edited(func(d map[string]any) {
 			at(d, "types", "brief", "fields")["approved_text"] = map[string]any{"type": "boolean", "write": "protected", "required": true}
@@ -259,8 +278,7 @@ func TestCompileRefusals(t *testing.T) {
 		{"outcome with an obligation", edited(func(d map[string]any) {
 			at(d, "workflows", "assessment", "actions", "authorize_release")["obligation"] = map[string]any{"policy": "deploy_review", "gate": map[string]any{"self": true}}
 		}), CodeInvalidValue, "/types/review/attestation_policy"},
-		{"failure without on_failure", edited(func(d map[string]any) { delete(at(d, "attestation_policies", "deploy_review"), "on_failure") }), CodeMissingMember, deployPolicy + "/on_failure"},
-		{"on_failure without failure", edited(func(d map[string]any) { delete(at(d, "attestation_policies", "deploy_review"), "failure") }), CodeMissingMember, deployPolicy + "/failure"},
+		{"failure without on_failure", edited(func(d map[string]any) { delete(at(d, "attestation_policies", "deploy_review"), "on_failure") }), CodeUnsupported, deployPolicy + "/failure"},
 		{"unknown disclosure", edited(func(d map[string]any) { at(d, "attestation_policies", "deploy_review")["disclosure"] = "public" }), CodeInvalidValue, deployPolicy + "/disclosure"},
 		{"unknown visibility", edited(func(d map[string]any) {
 			at(d, "attestation_policies", "deploy_review", "statements", "approve")["visibility"] = "public"
@@ -320,6 +338,24 @@ func TestCompileRefusals(t *testing.T) {
 		{"member_of unknown member", edited(func(d map[string]any) {
 			at(v1Leaf(d, 1), "eligible")["member_of"] = map[string]any{"id": "0000000001", "kind": "team"}
 		}), CodeUnknownMember, verificationLeaf + "/eligible/member_of/kind"},
+
+		// Explicit presence the compiled form would erase: each of these
+		// compiles exactly like the omitted member, so it is unsupported.
+		{"explicit archived false", edited(func(d map[string]any) { at(d, "statuses", "draft")["archived"] = false }), CodeUnsupported, "/statuses/draft/archived"},
+		{"explicit empty state_sets", edited(func(d map[string]any) { at(d, "workflows", "editorial")["state_sets"] = map[string]any{} }), CodeUnsupported, "/workflows/editorial/state_sets"},
+		{"explicit empty actions", edited(func(d map[string]any) { at(d, "workflows", "editorial")["actions"] = map[string]any{} }), CodeUnsupported, "/workflows/editorial/actions"},
+		{"explicit empty action guards", edited(func(d map[string]any) { at(d, "workflows", "editorial", "actions", "publish")["guards"] = []any{} }), CodeUnsupported, publishAction + "/guards"},
+		{"explicit empty workload_fields", edited(func(d map[string]any) {
+			at(d, "workflows", "shipment", "actions", "deploy", "obligation")["workload_fields"] = []any{}
+		}), CodeUnsupported, deployObligation + "/workload_fields"},
+		{"explicit empty fields", edited(func(d map[string]any) { at(d, "types", "review")["fields"] = map[string]any{} }), CodeUnsupported, "/types/review/fields"},
+		{"explicit empty guards map", edited(func(d map[string]any) { d["guards"] = map[string]any{} }), CodeUnsupported, "/guards"},
+		{"explicit empty edge_kinds map", edited(func(d map[string]any) { d["edge_kinds"] = map[string]any{} }), CodeUnsupported, "/edge_kinds"},
+		{"explicit empty attestation_policies map", edited(func(d map[string]any) { d["attestation_policies"] = map[string]any{} }), CodeUnsupported, "/attestation_policies"},
+		{"explicit empty exclude", edited(func(d map[string]any) { v1Leaf(d, 1)["exclude"] = []any{} }), CodeUnsupported, verificationLeaf + "/exclude"},
+		{"explicit require_live_session false", edited(func(d map[string]any) { v1Leaf(d, 1)["require_live_session"] = false }), CodeUnsupported, verificationLeaf + "/require_live_session"},
+		{"state_sets of another kind", edited(func(d map[string]any) { at(d, "workflows", "editorial")["state_sets"] = []any{} }), CodeInvalidValue, "/workflows/editorial/state_sets"},
+		{"exclude of another kind", edited(func(d map[string]any) { v1Leaf(d, 1)["exclude"] = map[string]any{} }), CodeInvalidValue, verificationLeaf + "/exclude"},
 	}
 	for _, unsupported := range documentShape.unsupported {
 		cases = append(cases, refusal{"top-level " + unsupported, edited(func(d map[string]any) { d[unsupported] = map[string]any{} }), CodeUnsupported, "/" + unsupported})
@@ -336,6 +372,110 @@ func TestCompileRefusals(t *testing.T) {
 			plan := planErrorOf(t, err)
 			if plan.Code != c.code || plan.Path != c.path || plan.Message == "" {
 				t.Fatalf("refusal = %q at %q (%s), want %q at %q", plan.Code, plan.Path, plan.Message, c.code, c.path)
+			}
+		})
+	}
+}
+
+// Member names and definition keys are compared after JSON unescaping, so an
+// escaped spelling of a name already present is a duplicate. The refusal
+// path is the JSON pointer of the unescaped name.
+func TestCompileDetectsDuplicatesAfterUnescaping(t *testing.T) {
+	cases := []struct{ name, old, replacement, path string }{
+		{"closed member", `"draft": {"name": "Draft"}`, `"draft": {"name": "Draft", "` + jsonEscaped("n") + `ame": "Draft"}`, "/statuses/draft/name"},
+		{"fully escaped member first", `"draft": {"name": "Draft"}`, `"draft": {"` + jsonEscaped("name") + `": "Draft", "name": "Draft"}`, "/statuses/draft/name"},
+		{"definition key", `"published": {"name": "Published"},`, `"published": {"name": "Published"}, "p` + jsonEscaped("u") + `blished": {"name": "Again"},`, "/statuses/published"},
+		{"nested member", `"on_delete": "restrict"}`, `"on_delete": "restrict", "` + jsonEscaped("on_delete") + `": "detach"}`, "/edge_kinds/review_gate/on_delete"},
+		{"escaped solidus and pointer escapes", `"published": {"name": "Published"},`, `"x~/y": {"name": "X"}, "x~\/y": {"name": "Y"}, "published": {"name": "Published"},`, "/statuses/x~0~1y"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(c.replacement, `\`) {
+				t.Fatal("the replacement carries no JSON escape")
+			}
+			_, err := Compile(replaced(c.old, c.replacement)(t))
+			if plan := planErrorOf(t, err); plan.Code != CodeDuplicateMember || plan.Path != c.path {
+				t.Fatalf("refusal = %q at %q (%s), want %q at %q", plan.Code, plan.Path, plan.Message, CodeDuplicateMember, c.path)
+			}
+		})
+	}
+}
+
+// allocated reports the bytes the heap allocated while f ran.
+func allocated(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// guardFanOut builds a document whose one guard of MaxPredicateNodes nodes is
+// referenced by the given number of actions of one workflow and linked for
+// the given number of subject types bound to it.
+func guardFanOut(actions, types int) []byte {
+	var b strings.Builder
+	b.WriteString(`{"format":"plug.ontology/2","statuses":{"s":{"name":"S"},"t":{"name":"T"}},"workflows":{"w":{"statuses":["s","t"],"initial":"s","actions":{`)
+	for i := range actions {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"a%d":{"targets":["t"],"default":"t","guards":["g"]}`, i)
+	}
+	b.WriteString(`}}},"types":{`)
+	for i := range types {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"t%d":{"name":"T","workflow":"w","fields":{"f":{"type":"boolean"}}}`, i)
+	}
+	b.WriteString(`},"guards":{"g":{"op":"any_of","args":[`)
+	for i := range MaxPredicateNodes - 1 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"op":"field_equals","path":"fields.f","value":true}`)
+	}
+	b.WriteString(`]}}}`)
+	return []byte(b.String())
+}
+
+// Memory and work stay bounded for documents that nearly fill the byte
+// budget: a long member name above many values is not copied into each
+// value's path, and a guard shared by many actions is linked once per
+// workflow and subject type. Before these bounds the first document made
+// Compile allocate about 1 GB and the second compiled for more than a
+// minute; each now needs a few MiB.
+func TestCompileMemoryAndWorkStayBounded(t *testing.T) {
+	longName := `{"` + strings.Repeat("/", 32000) + `":[` + strings.TrimSuffix(strings.Repeat("0,", 16763), ",") + `]}`
+	cases := []struct {
+		name     string
+		document []byte
+		code     string
+	}{
+		{"long member name above many values", []byte(longName), CodeMissingMember},
+		{"guard shared by many actions and subject types", guardFanOut(500, 450), ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if len(c.document) > MaxDocumentBytes || len(c.document) < MaxDocumentBytes*7/8 {
+				t.Fatalf("document is %d bytes; it must nearly fill the byte budget", len(c.document))
+			}
+			var catalog *Catalog
+			var err error
+			used := allocated(func() { catalog, err = Compile(c.document) })
+			switch {
+			case c.code != "":
+				if plan := planErrorOf(t, err); plan.Code != c.code {
+					t.Fatalf("refusal = %v, want %s", plan, c.code)
+				}
+			case err != nil:
+				t.Fatal(err)
+			case len(catalog.Types) != 450 || len(catalog.Workflows["w"].Actions) != 500:
+				t.Fatalf("compiled %d types and %d actions", len(catalog.Types), len(catalog.Workflows["w"].Actions))
+			}
+			if used > 64<<20 {
+				t.Errorf("Compile allocated %d MiB for a %d byte document", used>>20, len(c.document))
 			}
 		})
 	}

@@ -27,17 +27,17 @@ type predicateDecoder struct{ nodes int }
 
 func (d *predicateDecoder) decode(n *jsonNode, depth int) (Predicate, error) {
 	if depth > MaxPredicateDepth {
-		return Predicate{}, planError(CodeBudget, n.path, "predicate depth exceeds the budget of %d", MaxPredicateDepth)
+		return Predicate{}, planError(CodeBudget, n.path(), "predicate depth exceeds the budget of %d", MaxPredicateDepth)
 	}
 	if d.nodes++; d.nodes > MaxPredicateNodes {
-		return Predicate{}, planError(CodeBudget, n.path, "predicate exceeds the budget of %d nodes", MaxPredicateNodes)
+		return Predicate{}, planError(CodeBudget, n.path(), "predicate exceeds the budget of %d nodes", MaxPredicateNodes)
 	}
 	if err := expectKind(n, jsonObject, "a predicate object"); err != nil {
 		return Predicate{}, err
 	}
 	opNode := n.member("op")
 	if opNode == nil {
-		return Predicate{}, planError(CodeMissingMember, pointer(n.path, "op"), "predicate requires member \"op\"")
+		return Predicate{}, planError(CodeMissingMember, pointer(n.path(), "op"), "predicate requires member \"op\"")
 	}
 	opText, err := str(opNode)
 	if err != nil {
@@ -46,7 +46,7 @@ func (d *predicateDecoder) decode(n *jsonNode, depth int) (Predicate, error) {
 	op := PredicateOp(opText)
 	shape, ok := predicateShapes[op]
 	if !ok {
-		return Predicate{}, planError(CodeUnsupported, opNode.path, "predicate op %q is outside the V1 subset", opText)
+		return Predicate{}, planError(CodeUnsupported, opNode.path(), "predicate op %q is outside the V1 subset", opText)
 	}
 	m, err := shape.read(n, "predicate "+opText)
 	if err != nil {
@@ -60,7 +60,7 @@ func (d *predicateDecoder) decode(n *jsonNode, depth int) (Predicate, error) {
 			return Predicate{}, err
 		}
 		if len(args.items) == 0 {
-			return Predicate{}, planError(CodeInvalidValue, args.path, "%s requires at least one argument", opText)
+			return Predicate{}, planError(CodeInvalidValue, args.path(), "%s requires at least one argument", opText)
 		}
 		p.Args = make([]Predicate, 0, len(args.items))
 		for _, item := range args.items {
@@ -102,23 +102,26 @@ func fieldPath(n *jsonNode) (string, error) {
 	}
 	key, ok := strings.CutPrefix(path, fieldPathPrefix)
 	if !ok {
-		return "", planError(CodeUnsupported, n.path, "predicate path %q is outside the V1 subset; use fields.<key>", path)
+		return "", planError(CodeUnsupported, n.path(), "predicate path %q is outside the V1 subset; use fields.<key>", path)
 	}
 	if !ValidIdentifier(key) {
-		return "", planError(CodeInvalidValue, n.path, "field key %q in predicate path is not a canonical identifier", key)
+		return "", planError(CodeInvalidValue, n.path(), "field key %q in predicate path is not a canonical identifier", key)
 	}
 	return path, nil
 }
 
 // predicateLinker links guard predicates in the contexts of their consumers.
 // A status_in node resolves its set once; every other consuming workflow must
-// resolve it to the same statuses.
+// resolve it to the same statuses, in any order, because status_in is a
+// membership test. Each field_equals operand is decoded once.
 type predicateLinker struct {
 	resolvedBy map[*Predicate]string
+	operands   map[*Predicate]any
 }
 
-// link checks p, authored at path, for action in workflow w. When t is
-// non-nil it also checks field operands against that bound subject type.
+// link checks p, authored at path, for action in workflow w. With a nil t it
+// links the workflow operands (status_in sets); with a bound subject type t
+// it links the field operands against that type.
 func (l *predicateLinker) link(p *Predicate, path string, w Workflow, action string, t *Type) error {
 	switch p.Op {
 	case OpAllOf, OpAnyOf:
@@ -139,18 +142,21 @@ func (l *predicateLinker) link(p *Predicate, path string, w Workflow, action str
 			return planError(CodeUnknownReference, pointer(path, "path"), "field %q is not declared by type %q, which binds workflow %q of action %q", key, t.Key, w.Key, action)
 		}
 		if p.Op == OpFieldEquals {
-			if _, ok := fieldScalar(field, decodeRaw(p.Value)); !ok {
+			if _, ok := fieldScalar(field, l.operand(p)); !ok {
 				return planError(CodeInvalidValue, pointer(path, "value"), "value %s is not a valid %s value of field %q of type %q", p.Value, field.Kind, key, t.Key)
 			}
 		}
 	case OpStatusIn:
+		if t != nil {
+			return nil
+		}
 		set, ok := w.StateSets[p.Set]
 		if !ok {
 			return planError(CodeUnknownReference, pointer(path, "set"), "state set %q is not declared by workflow %q of action %q", p.Set, w.Key, action)
 		}
 		if prior, done := l.resolvedBy[p]; done {
-			if !equalStrings(p.Statuses, set) {
-				return planError(CodeInvalidValue, pointer(path, "set"), "state set %q resolves to different statuses in workflows %q and %q", p.Set, prior, w.Key)
+			if !sameMembers(p.Statuses, set) {
+				return planError(CodeInvalidValue, pointer(path, "set"), "state set %q holds different statuses in workflows %q and %q", p.Set, prior, w.Key)
 			}
 			return nil
 		}
@@ -158,6 +164,16 @@ func (l *predicateLinker) link(p *Predicate, path string, w Workflow, action str
 		l.resolvedBy[p] = w.Key
 	}
 	return nil
+}
+
+// operand returns the decoded field_equals operand of p, decoding it once.
+func (l *predicateLinker) operand(p *Predicate) any {
+	value, ok := l.operands[p]
+	if !ok {
+		value = decodeRaw(p.Value)
+		l.operands[p] = value
+	}
+	return value
 }
 
 // Truth is a three-valued predicate result. The zero value is Unknown, so an
@@ -193,14 +209,17 @@ type Row struct {
 // typeKey. field_present is True iff the key exists in row.Fields, including
 // an explicit null. field_equals compares typed values exactly (integers as
 // mathematical integers); an absent field compares its typed default and is
-// Unknown without one; a present value of another type or null is False.
+// Unknown without one. A present value outside the field's typed domain
+// (null, which no V1 field admits, another Go or JSON type, a fraction, a
+// float64 or a malformed json.Number) is not a definite comparison either,
+// so it is Unknown: no negation can turn invalid stored data into a pass.
 // status_in is True iff row.Status is in the compiled Statuses. all_of is
 // True if every argument is True and False if any is False; any_of is True if
 // any argument is True and False if every one is False; both are otherwise
 // Unknown. not swaps True and False and keeps Unknown. A predicate that is
 // not linked to the type (an undeclared field, an invalid operand or a state
-// set the type's workflow does not resolve to Statuses) is an error, not a
-// truth value.
+// set the type's workflow does not resolve to the members of Statuses) is an
+// error, not a truth value.
 func (c *Catalog) EvalPredicate(typeKey string, p Predicate, row Row) (Truth, error) {
 	t, ok := c.Type(typeKey)
 	if !ok {
@@ -278,10 +297,13 @@ func evaluate(t Type, w Workflow, p Predicate, row Row, depth int) (Truth, error
 			value = decodeRaw(field.Default)
 		}
 		stored, ok := fieldScalar(field, value)
-		return truth(ok && stored == operand), nil
+		if !ok {
+			return Unknown, nil
+		}
+		return truth(stored == operand), nil
 	case OpStatusIn:
 		set, ok := w.StateSets[p.Set]
-		if !ok || !equalStrings(set, p.Statuses) {
+		if !ok || !sameMembers(set, p.Statuses) {
 			return Unknown, fmt.Errorf("edition2: status_in set %q is not linked to workflow %q", p.Set, w.Key)
 		}
 		return truth(contains(p.Statuses, row.Status)), nil
@@ -297,14 +319,21 @@ func truth(value bool) Truth {
 	return False
 }
 
-func equalStrings(a, b []string) bool {
+// sameMembers reports whether two status lists hold exactly the same
+// statuses, each once, in any order.
+func sameMembers(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	for i := range a {
-		if a[i] != b[i] {
+	members := make(map[string]bool, len(a))
+	for _, status := range a {
+		members[status] = true
+	}
+	for _, status := range b {
+		if !members[status] {
 			return false
 		}
+		delete(members, status)
 	}
 	return true
 }

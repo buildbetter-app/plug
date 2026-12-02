@@ -195,15 +195,18 @@ func TestCompileV1ExtensionDocument(t *testing.T) {
 	}
 }
 
+// An omitted from compiles to every other workflow status in workflow order,
+// and an empty state set inside a nonempty state_sets map is kept: unlike an
+// empty optional member, its compiled form encodes it as [].
 func TestCompileOmittedSourcesAndPermittedForms(t *testing.T) {
 	doc := v1Map(t)
-	at(doc, "statuses")["review_ready"] = map[string]any{"name": "Ready", "archived": false}
+	at(doc, "statuses")["review_ready"] = map[string]any{"name": "Ready"}
 	editorial := at(doc, "workflows", "editorial")
 	editorial["statuses"] = []any{"draft", "review_ready", "published"}
 	editorial["state_sets"] = map[string]any{"open": []any{"draft", "review_ready"}, "none": []any{}}
 	publish := at(editorial, "actions", "publish")
 	delete(publish, "from")
-	publish["guards"] = []any{}
+	delete(publish, "guards")
 	catalog := compileOK(t, encode(t, doc))
 
 	action, _ := catalog.Action(V1BriefType, V1PublishAction)
@@ -214,30 +217,62 @@ func TestCompileOmittedSourcesAndPermittedForms(t *testing.T) {
 	if sets := workflow.StateSets; !reflect.DeepEqual(sets["open"], []string{"draft", "review_ready"}) || sets["none"] == nil || len(sets["none"]) != 0 {
 		t.Errorf("state sets = %#v", sets)
 	}
-	if status := catalog.Statuses["review_ready"]; status != (Status{Key: "review_ready", Name: "Ready"}) {
-		t.Errorf("archived:false status = %+v", status)
+	if canonical, _ := catalog.CanonicalJSON(); !bytes.Contains(canonical, []byte(`"none":[]`)) {
+		t.Errorf("the empty state set is not encoded: %s", canonical)
 	}
 }
 
-// One status_in guard may serve several workflows when its state set resolves
-// to the same statuses in each.
-func TestCompileSharedStatusGuard(t *testing.T) {
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(taskDocument), &doc); err != nil {
-		t.Fatal(err)
-	}
-	at(doc, "workflows")["rework"] = map[string]any{
-		"statuses": []any{"done", "todo", "doing"}, "initial": "done",
-		"state_sets": map[string]any{"active": []any{"todo", "doing"}},
-		"actions":    map[string]any{"close": map[string]any{"targets": []any{"done"}, "default": "done", "guards": []any{"is_active"}}},
-	}
-	at(doc, "types")["bug"] = map[string]any{"name": "Bug", "workflow": "rework"}
+// on_failure and failure are optional on their own, except that a failure
+// rule needs on_failure (refused elsewhere). An on_failure without a failure
+// rule is linked as an action of the gate workflow and bound by the digest.
+func TestCompileOnFailureWithoutFailureRule(t *testing.T) {
+	doc := v1Map(t)
+	delete(at(doc, "attestation_policies", "deploy_review"), "failure")
 	catalog := compileOK(t, encode(t, doc))
-	if got := catalog.Guards["is_active"].Statuses; !reflect.DeepEqual(got, []string{"todo", "doing"}) {
-		t.Errorf("shared status guard resolves to %q", got)
+	policy := catalog.Policies[V1DeployPolicy]
+	if policy.Failure != nil || policy.OnFailure != V1RejectAction || !bytes.Contains(policy.Canonical, []byte(`"on_failure":"reject_release"`)) {
+		t.Errorf("policy = %+v, canonical %s", policy, policy.Canonical)
 	}
-	if action, _ := catalog.Action("bug", "close"); !reflect.DeepEqual(action.From, []string{"todo", "doing"}) {
-		t.Errorf("omitted from = %q", action.From)
+	at(doc, "attestation_policies", "deploy_review")["on_failure"] = "deploy"
+	_, err := Compile(encode(t, doc))
+	if plan := planErrorOf(t, err); plan.Code != CodeInvalidValue || plan.Path != "/types/review/attestation_policy" {
+		t.Errorf("on_failure outside the gate workflow = %v", plan)
+	}
+}
+
+// One status_in guard may serve several workflows when its state set holds
+// the same statuses in each, in any order: status_in is a membership test.
+// The guard then evaluates and dispatches in every consuming workflow.
+func TestCompileSharedStatusGuard(t *testing.T) {
+	for _, active := range [][]any{{"todo", "doing"}, {"doing", "todo"}} {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(taskDocument), &doc); err != nil {
+			t.Fatal(err)
+		}
+		at(doc, "workflows")["rework"] = map[string]any{
+			"statuses": []any{"done", "todo", "doing"}, "initial": "done",
+			"state_sets": map[string]any{"active": active},
+			"actions":    map[string]any{"close": map[string]any{"targets": []any{"done"}, "default": "done", "guards": []any{"is_active"}}},
+		}
+		at(doc, "types")["bug"] = map[string]any{"name": "Bug", "workflow": "rework"}
+		catalog := compileOK(t, encode(t, doc))
+		guard := catalog.Guards["is_active"]
+		if !sameMembers(guard.Statuses, []string{"todo", "doing"}) {
+			t.Errorf("active %v: shared status guard resolves to %q", active, guard.Statuses)
+		}
+		if action, _ := catalog.Action("bug", "close"); !reflect.DeepEqual(action.From, []string{"todo", "doing"}) {
+			t.Errorf("active %v: omitted from = %q", active, action.From)
+		}
+		for _, typeKey := range []string{"task", "bug"} {
+			for status, want := range map[string]Truth{"todo": True, "doing": True, "done": False} {
+				if got, err := catalog.EvalPredicate(typeKey, guard, Row{Status: status}); err != nil || got != want {
+					t.Errorf("active %v: %s in %s = %s, %v; want %s", active, typeKey, status, got, err, want)
+				}
+			}
+		}
+		if _, target, err := catalog.Dispatch("bug", "close", Row{Status: "doing"}); err != nil || target != "done" {
+			t.Errorf("active %v: bug close = %q, %v", active, target, err)
+		}
 	}
 }
 
