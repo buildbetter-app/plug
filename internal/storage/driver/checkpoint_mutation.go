@@ -126,7 +126,25 @@ type workflowScopeAuthorityKey struct{}
 // WithWorkflowScopeAuthority fences off-ledger authority independently of
 // a Writer attempt's tracked graph and checkpoint reads. The callback executes
 // inside the storage publication boundary and must not reenter the store.
+//
+// Callbacks compose: binding a callback on a context that already carries one
+// runs the earlier (outer) callback first and the new (inner) callback only
+// if the outer one succeeds. An inner binding therefore cannot hide an outer
+// publication fence, such as a host's commit admission check bound at request
+// entry. A nil callback leaves the context unchanged.
 func WithWorkflowScopeAuthority(ctx context.Context, validate func(context.Context) error) context.Context {
+	if validate == nil {
+		return ctx
+	}
+	if outer, _ := ctx.Value(workflowScopeAuthorityKey{}).(func(context.Context) error); outer != nil {
+		inner := validate
+		validate = func(ctx context.Context) error {
+			if err := outer(ctx); err != nil {
+				return err
+			}
+			return inner(ctx)
+		}
+	}
 	return context.WithValue(ctx, workflowScopeAuthorityKey{}, validate)
 }
 
