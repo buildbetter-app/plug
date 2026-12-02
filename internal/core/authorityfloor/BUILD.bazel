@@ -1,0 +1,25 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "authorityfloor",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/buildbetter-app/plugs/internal/core/authorityfloor",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/publication",
+        "@org_modernc_sqlite//:sqlite",
+    ],
+)
+
+go_test(
+    name = "authorityfloor_test",
+    srcs = glob(["*_test.go"]),
+    embed = [":authorityfloor"],
+    deps = ["//internal/core/publication"],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

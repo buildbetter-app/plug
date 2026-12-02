@@ -1,0 +1,371 @@
+package v1fence_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/publication"
+	"github.com/buildbetter-app/plugs/internal/server/owner"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+// pauseGate blocks the first hook invocation that matches, reports it, and
+// releases it when the test says so. Later invocations pass through.
+type pauseGate struct {
+	match   func(publication.FrameInfo) bool
+	once    sync.Once
+	reached chan publication.FrameInfo
+	release chan struct{}
+}
+
+func newPauseGate(match func(publication.FrameInfo) bool) *pauseGate {
+	return &pauseGate{match: match, reached: make(chan publication.FrameInfo, 1), release: make(chan struct{})}
+}
+
+func (g *pauseGate) hook(_ context.Context, info publication.FrameInfo) {
+	if !g.match(info) {
+		return
+	}
+	fired := false
+	g.once.Do(func() { fired = true })
+	if !fired {
+		return
+	}
+	g.reached <- info
+	<-g.release
+}
+
+func (g *pauseGate) wait(t *testing.T) publication.FrameInfo {
+	t.Helper()
+	select {
+	case info := <-g.reached:
+		return info
+	case <-time.After(20 * time.Second):
+		t.Fatal("paused frame was not reached")
+		return publication.FrameInfo{}
+	}
+}
+
+func keyed(token, route string) func(publication.FrameInfo) bool {
+	key := publication.CredentialKey(token)
+	return func(info publication.FrameInfo) bool {
+		if info.Route != route {
+			return false
+		}
+		for _, k := range info.Keys {
+			if k == key {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func traceIndex(events []publication.Event, kind, stream string, sequence uint64) int {
+	for i, event := range events {
+		if event.Source == publication.SourceFence && event.Kind == kind && event.Stream == stream && event.Sequence == sequence {
+			return i
+		}
+	}
+	return -1
+}
+
+// stoppedEnd reports whether the trace attributes the end of a watch stream
+// to a keyed stop: a frame refused at admission as stopped, or the stream's
+// authority recheck ending it as stopped.
+func stoppedEnd(events []publication.Event, stream string) bool {
+	for _, event := range events {
+		if event.Stream != stream || event.Error != "stopped" {
+			continue
+		}
+		if (event.Source == publication.SourceFence && event.Kind == publication.EventAdmitRefused) || (event.Source == owner.SourceOwner && event.Kind == owner.EventWatchEnd) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitTrace waits until the server-side trace has an event matching match.
+// A client can read a frame's bytes before the server goroutine records the
+// frame's write_end, so order checks wait for it.
+func waitTrace(t *testing.T, recorder *publication.Recorder, match func(publication.Event) bool) []publication.Event {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		events := recorder.Events()
+		for _, event := range events {
+			if match(event) {
+				return events
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected trace event not recorded")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func writeEnd(info publication.FrameInfo) func(publication.Event) bool {
+	return func(event publication.Event) bool {
+		return event.Source == publication.SourceFence && event.Kind == publication.EventWriteEnd && event.Stream == info.Stream && event.Sequence == info.Sequence
+	}
+}
+
+func denyIndex(events []publication.Event, key publication.Key) int {
+	for i, event := range events {
+		if event.Kind == publication.EventDenyInstalled && len(event.Keys) == 1 && event.Keys[0] == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// selfStop stops token's own credential on a separate connection.
+func selfStop(t *testing.T, h *host, calls *journal, token, label string) owner.StopStatus {
+	t.Helper()
+	h.renew()
+	call := h.conn(calls).call(token, label, owner.StopMethod, map[string]any{"statusSecret": secret(label)}, map[string]any{"idempotencyKey": idem(label)})
+	return decodeResult[owner.StopStatus](t, call)
+}
+
+// TestF5Orderings establishes both orderings of a staged frame and a staged
+// commit against a keyed stop, with socket-observed bytes and sequences.
+func TestF5Orderings(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		ev := newEvidence(t, "F5-orderings", e.name)
+		recorder := &publication.Recorder{}
+		floor := startRegistry(t, installation, e.storeDir())
+		h := newHost(t, e, floor, recorder, hostOptions{})
+		h.start()
+		calls := &journal{}
+		ev.attach(recorder, calls)
+		creator := h.issue(worker("f5-creator"))
+		createBead(t, h, h.conn(calls), creator, "creator", "f5 seed")
+		results := map[string]any{}
+
+		// (a) RPC frame admitted before the stop: delivered afterwards on the
+		// same live connection with its admitted sequence and exact bytes.
+		{
+			token := h.issue(worker("f5-a-rpc"))
+			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			h.hooks.set(nil, gate.hook, nil)
+			c := h.conn(calls)
+			h.renew()
+			got := c.goCall(token, "a-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
+			info := gate.wait(t)
+			stop := selfStop(t, h, calls, token, "f5-a-rpc-stop")
+			close(gate.release)
+			call := await(t, got)
+			h.hooks.clear()
+			events := waitTrace(t, recorder, writeEnd(info))
+			if call.Status != http.StatusOK || call.BodySHA256 != info.Digest || call.Reply.Error != nil {
+				t.Fatalf("(a) admitted frame after stop: digest %s want %s: %s", call.BodySHA256, info.Digest, describe(call))
+			}
+			admit, deny, end := traceIndex(events, publication.EventAdmit, info.Stream, info.Sequence), denyIndex(events, publication.CredentialKey(token)), traceIndex(events, publication.EventWriteEnd, info.Stream, info.Sequence)
+			if !(admit >= 0 && deny > admit && end > deny) {
+				t.Fatalf("(a) order admit=%d deny=%d write_end=%d", admit, deny, end)
+			}
+			h.renew()
+			refusedCall(t, h.conn(calls).call(token, "a-rpc", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project}), http.StatusUnauthorized, "unauthenticated")
+			results["a-rpc"] = map[string]any{"frame": info, "stop": stop, "connection": call.Connection, "bodySha256": call.BodySHA256, "order": []int{admit, deny, end}}
+		}
+
+		// (b) RPC frame staged before the stop: zero stale bytes, typed
+		// refusal; a retry on a fresh connection rechecks current authority.
+		{
+			token := h.issue(worker("f5-b-rpc"))
+			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			h.hooks.set(gate.hook, nil, nil)
+			c := h.conn(calls)
+			h.renew()
+			got := c.goCall(token, "b-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
+			info := gate.wait(t)
+			stop := selfStop(t, h, calls, token, "f5-b-rpc-stop")
+			close(gate.release)
+			call := await(t, got)
+			h.hooks.clear()
+			refusedCall(t, call, http.StatusUnauthorized, "unauthenticated")
+			if call.BodySHA256 == info.Digest || strings.Contains(call.Body, `"items"`) {
+				t.Fatalf("(b) stale bytes reached the socket: %s", describe(call))
+			}
+			// The staged response carried the transport's nosniff header; the
+			// fence refusal writes only its own fresh headers.
+			if call.Header.Get("X-Content-Type-Options") != "" {
+				t.Fatalf("(b) a staged response header reached the socket: %v", call.Header)
+			}
+			events := recorder.Events()
+			if traceIndex(events, publication.EventAdmitRefused, info.Stream, info.Sequence) < 0 || traceIndex(events, publication.EventWriteBegin, info.Stream, info.Sequence) >= 0 {
+				t.Fatalf("(b) staged frame was not refused at admission")
+			}
+			h.renew()
+			retry := h.conn(calls).call(token, "b-rpc", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project})
+			refusedCall(t, retry, http.StatusUnauthorized, "unauthenticated")
+			if retry.Connection == call.Connection {
+				t.Fatalf("(b) retry reused the connection %s", retry.Connection)
+			}
+			results["b-rpc"] = map[string]any{"frame": info, "stop": stop, "refusal": call, "retry": retry}
+		}
+
+		// (a) watch frame admitted before the stop: delivered on the same
+		// stream with its admitted sequence and exact bytes; the next frame
+		// after the stop is refused and the stream ends without it.
+		{
+			token := h.issue(readerUser)
+			c := h.conn(calls)
+			_, stream, _ := openWatch(t, h, c, token, "a-watch")
+			gate := newPauseGate(keyed(token, owner.RouteWatch))
+			h.hooks.set(nil, gate.hook, nil)
+			createBead(t, h, h.conn(calls), creator, "creator", "f5 watch a")
+			info := gate.wait(t)
+			stop := selfStop(t, h, calls, token, "f5-a-watch-stop")
+			close(gate.release)
+			frame, ok := stream.next(10 * time.Second)
+			h.hooks.clear()
+			if !ok || frame.Err != nil || digest(frame.Bytes) != info.Digest || frame.Partial {
+				t.Fatalf("(a watch) admitted frame after stop: ok=%v err=%v digest=%s want %s", ok, frame.Err, digest(frame.Bytes), info.Digest)
+			}
+			events := waitTrace(t, recorder, writeEnd(info))
+			admit, deny, end := traceIndex(events, publication.EventAdmit, info.Stream, info.Sequence), denyIndex(events, publication.CredentialKey(token)), traceIndex(events, publication.EventWriteEnd, info.Stream, info.Sequence)
+			if !(admit >= 0 && deny > admit && end > deny) {
+				t.Fatalf("(a watch) order admit=%d deny=%d write_end=%d", admit, deny, end)
+			}
+			createBead(t, h, h.conn(calls), creator, "creator", "f5 watch after stop")
+			next, ok := stream.next(10 * time.Second)
+			if !ok || next.Err == nil {
+				t.Fatalf("(a watch) stream delivered a frame after the stop: ok=%v %q", ok, next.Bytes)
+			}
+			if !stoppedEnd(recorder.Events(), info.Stream) {
+				t.Fatalf("(a watch) the stream end is not attributed to the stop")
+			}
+			results["a-watch"] = map[string]any{"frame": info, "stop": stop, "connection": stream.Connection, "bytes": string(frame.Bytes), "order": []int{admit, deny, end}, "afterStop": next.Err.Error()}
+		}
+
+		// (b) watch frame staged before the stop: zero stale frame bytes.
+		{
+			token := h.issue(readerUser)
+			c := h.conn(calls)
+			_, stream, _ := openWatch(t, h, c, token, "b-watch")
+			gate := newPauseGate(keyed(token, owner.RouteWatch))
+			h.hooks.set(gate.hook, nil, nil)
+			createBead(t, h, h.conn(calls), creator, "creator", "f5 watch b")
+			info := gate.wait(t)
+			stop := selfStop(t, h, calls, token, "f5-b-watch-stop")
+			close(gate.release)
+			frame, ok := stream.next(10 * time.Second)
+			h.hooks.clear()
+			if !ok || frame.Err == nil || len(frame.Bytes) != 0 {
+				t.Fatalf("(b watch) staged frame reached the socket: ok=%v bytes=%q err=%v", ok, frame.Bytes, frame.Err)
+			}
+			if traceIndex(recorder.Events(), publication.EventAdmitRefused, info.Stream, info.Sequence) < 0 || !stoppedEnd(recorder.Events(), info.Stream) {
+				t.Fatalf("(b watch) no stopped admission refusal for the staged frame")
+			}
+			results["b-watch"] = map[string]any{"frame": info, "stop": stop, "streamEnd": frame.Err.Error()}
+		}
+
+		// (a) commit admitted before the stop: its receipt is released.
+		{
+			token := h.issue(worker("f5-a-commit"))
+			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			h.hooks.set(nil, gate.hook, nil)
+			c := h.conn(calls)
+			h.renew()
+			got := c.goCall(token, "a-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit a"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-a-commit"), "return": "full"})
+			info := gate.wait(t)
+			stop := selfStop(t, h, calls, token, "f5-a-commit-stop")
+			close(gate.release)
+			call := await(t, got)
+			h.hooks.clear()
+			if call.Status != http.StatusOK || call.Reply.Error != nil || call.BodySHA256 != info.Digest {
+				t.Fatalf("(a commit) receipt after stop: %s", describe(call))
+			}
+			var commit struct {
+				Results []struct {
+					Ref struct {
+						ID string `json:"id"`
+					} `json:"ref"`
+				} `json:"results"`
+			}
+			if json.Unmarshal(call.Reply.Result, &commit) != nil || len(commit.Results) != 1 || commit.Results[0].Ref.ID == "" {
+				t.Fatalf("(a commit) receipt: %s", call.Reply.Result)
+			}
+			id := commit.Results[0].Ref.ID
+			if !beadExists(t, h, id) {
+				t.Fatalf("(a commit) committed bead %s is missing", id)
+			}
+			results["a-commit"] = map[string]any{"frame": info, "stop": stop, "receipt": call.Body, "bead": id}
+		}
+
+		// (b) commit staged before the stop: zero stale commits and zero
+		// receipt bytes.
+		{
+			token := h.issue(worker("f5-b-commit"))
+			reached, release := make(chan struct{}), make(chan struct{})
+			var first atomic.Bool
+			// Pause the first request of the live key after authentication
+			// admission and before dispatch: the commit is prepared only after
+			// the stop, so the native pre-COMMIT fence check must refuse it.
+			// Later requests (the stop itself uses the same credential) pass.
+			h.hooks.setAdmission(func(ctx context.Context, keys []publication.Key, methods []string) {
+				if len(methods) != 1 || methods[0] != "bead.create" || len(keys) != 1 || keys[0] != publication.CredentialKey(token) || !first.CompareAndSwap(false, true) {
+					return
+				}
+				close(reached)
+				<-release
+			})
+			c := h.conn(calls)
+			h.renew()
+			headBefore := h.meta().Head
+			got := c.goCall(token, "b-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit b"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-b-commit"), "return": "full"})
+			select {
+			case <-reached:
+			case <-time.After(20 * time.Second):
+				t.Fatal("(b commit) post-admission pause not reached")
+			}
+			// A read during the paused preparation is served normally.
+			bystander := h.issue(readerUser)
+			during := readyPage(t, h, h.conn(calls), bystander, "bystander")
+			if during.Status != http.StatusOK || during.Reply.Error != nil {
+				t.Fatalf("(b commit) read during the paused preparation: %s", describe(during))
+			}
+			stop := selfStop(t, h, calls, token, "f5-b-commit-stop")
+			close(release)
+			call := await(t, got)
+			h.hooks.clear()
+			refusedCall(t, call, http.StatusUnauthorized, "unauthenticated")
+			if headAfter := h.meta().Head; headAfter.String() != headBefore.String() {
+				t.Fatalf("(b commit) stale commit: head %s -> %s", headBefore, headAfter)
+			}
+			refused := false
+			for _, event := range recorder.Events() {
+				if event.Kind == publication.EventCommitRefused && event.Error == "stopped" && len(event.Keys) == 1 && event.Keys[0] == publication.CredentialKey(token) {
+					refused = true
+				}
+			}
+			if !refused {
+				t.Fatal("(b commit) the commit fence did not refuse the staged commit")
+			}
+			results["b-commit"] = map[string]any{"stop": stop, "refusal": call, "head": headBefore.String(), "readDuringPause": during}
+		}
+
+		ev.write("orderings", results)
+	})
+}
+
+// beadExists reads a bead through a read-only snapshot (labelled readback).
+func beadExists(t *testing.T, h *host, id string) bool {
+	t.Helper()
+	reader, err := h.raw.Read(h.ctx, driver.View{Incarnation: h.meta().Incarnation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	records, err := reader.Get(h.ctx, []model.Ref{ref(id)})
+	return err == nil && len(records) == 1 && len(records[0].Body) != 0
+}
