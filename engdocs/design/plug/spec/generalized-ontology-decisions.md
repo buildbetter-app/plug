@@ -15,7 +15,7 @@ are separate events.
 | D3, D25, A3 and projects-as-nodes | Move category/outcome/slots, template/priority, scheduling link semantics and queue ranking into the explicitly selected work preset. Preserve the predecessor codec and typed R selector, allocation, field/key, history and scope-coverage contracts. Generic types can declare a single status and zero actions. |
 | D2, D17–D20, D21/22, P63, A4 deputies and A5 | An optional policy provider still owns authorization policy. Core checks host identity provenance, source integrity, capability ceilings and proof at protected ingress. The anonymous loopback/stdio profile remains available for ordinary unprotected Beads work. First adoption activates privileged operations only with verified enrollment and a usable installed policy. Installing a policy requires authentication. A server configured for protected identity cannot fall back to anonymous on startup failure. |
 | AZ7–AZ10, #17 and #18 X1–X3 | A policy plugin declares role vocabulary, assignment ceilings and the meaning of a grant. It selects one protected canonical source per grant. Its validated records can remain that source and point to principal nodes, or a sealed migration can replace them with protected relation tuples. Both feed the same versioned facts. The ontology binds the finite permission check to an action and resource. Role grants remain outside normal ontology fields and mutable overlays. Existing CP7 and Beads grant projections remain one-hop, with precisely their existing action coverage. A separately chosen generalized policy may select nested membership or sponsorship only with a finite bound and a certified complete closure. Naming a team cannot enable nested permissions. |
-| #18 X4–X6 and X8 | Keep canonical lock order, checked misses, host-only admission, proof lifetime, installation resource, seed/receipt consumption and last-admin checks. Represent new facts with versioned LockReadFact keys, covered SQL projections and the existing seven sentinel/nine logical DerivedTable families. New identity/attestation/enrollment methods have edition-bound names. The five existing management verbs retain their exact route and admission under the original profile. A user cannot invoke a privileged effect through an ordinary action. |
+| #18 X4–X6 and X8 | Keep canonical lock order, checked misses, host-only admission, proof lifetime, installation resource, seed/receipt consumption and last-admin checks. Represent new facts with versioned LockReadFact keys, covered SQL projections and the existing seven sentinel/nine logical DerivedTable families. New identity/attestation/enrollment methods have edition-bound names. X8's five specified management methods keep their decided names and admission contract in a profile that implements them. The stock production registry at the base does not mount them. A user cannot invoke a privileged effect through an ordinary action. |
 | X7/X9, #20 and A6 | Preserve positive claim selection and terminal proof under Head, the incumbent ready codec, A6 redaction and historical receipt projection. A fully compiled type-count summary with explicitly present empty fields and at most 100 groups may consume at most 100,000 authorized inputs. Ordinary views retain their 20,000 cap. Queue existence, cursor lookahead and authorization may never infer an empty population from truncation. Exceeding the applicable contract produces a typed refusal. |
 
 Source decisions and their dates are recorded in [A3–A6](../design.md) and
@@ -84,7 +84,7 @@ Extend the existing bounded, strict config parser. Proposed keys are
 `ontology.preset` (genesis only), `auth.provider_file` (issuer IDs, audience,
 allowed callback origins, credential classes, step-up assurance and secret
 handles), `auth.policy` (allowlisted installed finite rule-set manifest ID),
-and `bootstrap.seed_file` (one-use offline enrollment handle). Keep existing
+`auth.recovery_manifest` (I only, an operator-provisioned handle for the independent authority floor and serving-owner fence under authority §§3/5 and storage K2), and `bootstrap.seed_file` (one-use offline enrollment handle). Keep existing
 `ontology.source`, `auth.mode`, transport and defaultScope. Pin the canonical
 non-secret config and provider manifest to publication. Fail on duplicate
 keys/aliases, conflicting ontology selectors, unsupported capabilities or
@@ -92,7 +92,7 @@ issuer mismatch. Never include secret contents in diagnostics or checkpoints.
 The daemon reads credential verification material only from authorized private
 storage. Persist the credential verifier, trusted issuer, bound subject,
 ceilings and revocation generation for API keys in the protected store.
-No bearer value enters graph history, dumps, diagnostics or config receipts.
+No bearer value enters graph history, dumps, diagnostics or config receipts. A single-host I deployment can use an independently supervised journal on a separately administered durable volume outside both host-image and ledger rollback. Pin its adapter and trust root via `auth.recovery_manifest`. A file restored with the host image supplies no independent continuity. Its host adapter must provide the same monotone term, sequence, durability, writer fencing and recovery guarantees as an external adapter. Loss or rollback of both trust domains requires quarantine and independently established authority. Running reads use the verified serving term and current local facts. Local stops take effect even when the independent adapter is unavailable.
 
 Use the configured issuer's request-bound phishing-resistant step-up as the
 first presence adapter. It must verify a fresh single-use nonce, exact
@@ -122,7 +122,7 @@ sponsor and caveat codec. Where a new actor has no faithful projection,
 negotiate the versioned method or return typed unsupported before mutation.
 A fresh typed identity can never be derived from a client-supplied actor arm.
 
-Registered capabilities determine method visibility. Bind and advertise each
+Extension bridge grants are bounded by the protected effect classification in the protocol. Availability in the first-party host registry alone confers no extension access. Registered capabilities determine method visibility. Bind and advertise each
 method only if its host implementation, ontology/identity edition, provider,
 storage proof and policy compiler support that route and the caller can see
 it. Missing dependencies cause a diagnostic on startup or a typed unsupported

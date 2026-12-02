@@ -5,7 +5,15 @@ Edition-2 support is advertised per installed capability and storage edition.
 
 See the [authority contract](generalized-ontology-authority.md) for the full protected effect/actor/resource matrix, current-authority checks, proof route and stop protocol. The protected installation is a resource without a credential. Ordinary callbacks and imports cannot invoke these rights indirectly.
 
-[Storage and recovery](generalized-ontology-storage.md) defines the exact driver lock order and producer/consumer pairs for observed facts and misses, a transactional bounded response mailbox, the physical cutover and materialized history. The commit of a projected frame into its authenticated connection-bound transport slot linearizes disclosure. Acknowledged revocation fences every later release admission.
+[Storage and recovery](generalized-ontology-storage.md) defines the exact driver lock order and producer/consumer pairs for observed facts and misses, a single fenced serving owner for protected response admission, the physical cutover and materialized history. Transport handoff of an authorized, immutable, connection-bound frame under K2 linearizes disclosure. The local stop barrier orders both dependent writes and later frame admissions before external floor confirmation.
+
+## Extension bridge
+
+The host classifies a bound RPC and every resolved alias or nested operation by its protected effects before granting it to a WebUI extension. A frame manifest may grant an ordinary, bridge-admissible method only. Block authentication and enrollment, identity management and stop, grant management, protected source plan/apply, protected attestations and their compatibility aliases, and the verifier callback. Refuse an unknown class. A generic wrapper may forward only an independently admissible inner method. Apply the check during grant construction and again before dispatch. A name change or capability advertisement cannot change the effect class.
+
+The Go bridge and the embedded JavaScript grant validator consume the same generated descriptor restrictions and recursively reject proof and credential carriers in objects and arrays, including case variants of `humanPresence` and `challengeId`. Return only ordinary allowed response fields to the frame. The host renderer owns sensitive confirmation on the trusted verifier surface. An extension cannot request a challenge, receive its handle or present a proof. Keep `presence.list` and other previously granted collaboration routes under their original scoping rules. They supply no operation-bound user verification.
+
+S8 owns `internal/server/webui` including its embedded bridge. B0 freezes the bridge-admission classification in the route catalog. Gates C/D require matched Go and browser tests for allowed collaboration reads, grant denial for every protected effect, recursive proof-field denial before dispatch, and equivalent treatment of aliases on both entry paths. The existing D16 controls in `internal/server/webui/bridge_test.go` pin the predecessor behavior.
 
 ## Predicate truth and resource accounting
 
@@ -16,7 +24,7 @@ A covered grant lookup with no row is F. A covered quantified group with no
 members gives all/none T, any F, at_least(positive) F. An absent optional
 field compares U unless an explicit typed default applies. Explicit null
 equals null only for an admitted nullable equality. Negation preserves U;
-AND uses F before U, OR uses T before U. Only a true permit, a definitely
+AND uses F before U, OR uses T before U. Build the permit as the union of rule-set permits (or the sole legal terminal-link permit); union rule-set forbids and conjoin link/rule restrictions. The normalized template and illegal-link behavior are specified in the storage contract. Only a true permit, a definitely
 false forbid, and all true restrictions/caveats are sufficient to authorize.
 Unknown, a missing relation mapping or malformed operand cannot manufacture
 a permit. COUNT and LIMIT apply after this decision. Bind opaque inputs as
@@ -99,7 +107,7 @@ to recreate the original decision.
 | Store state | Selector and activity authority |
 |---|---|
 | Before R, G absent | Old scope defaults, wire syntax and original field epoch apply. The field marker alone cannot activate typed scope. |
-| R sealed, before G | Keep the authenticated typed selector/defaultScope and immutable node ID/slug rules. Mixed or legacy project syntax returns scope_selector_removed before dispatch. A missing required selector returns scope_selector_required. |
+| R sealed, before G | Keep the typed scope/defaultScope selector `{type,id}`. Resolve supported node references separately by ID or slug. Mixed or legacy project syntax returns scope_selector_removed before dispatch. A missing required selector returns scope_selector_required. |
 | R and G | Use the same R wire rules and the explicit G state predicates. Verified principal-node authority activates at the later identity seal I. Expand each old scope type's active.status_categories into the exact set of nonarchived workflow states satisfying it **per target type/effective overlay**, including empty scopes. Evaluate that predicate independently of any principal activity. A later workflow replacement must recompile both and pass an authority-impact plan. |
 | Genesis G | Initialize the typed-scope capability with an empty predecessor mapping in the genesis receipt. I is optional and separate. No old-project name fallback. Historical editions predating genesis are impossible. |
 
@@ -197,7 +205,7 @@ disclosing which fact decided it. Seal the full audit privately.
 A normal terminal workflow state can satisfy an ordinary completion predicate.
 Any protected positive authority depending on a gate must instead consume a
 verified decision for the required outcome, context digest, gate and policy
-epoch. A stock closed-looking bead, a historical close event, a failed gate
+epoch. A later action also rechecks the recorded live positive-source lifetimes required by authority §3. This changes eligibility for a future action and preserves the immutable historical decision. A stock closed-looking bead, a historical close event, a failed gate
 or a field named approved can never discharge that protected predicate.
 When importing a permissive legacy success path, bind a verified decision
 policy or keep it an explicitly non-authoritative workflow indicator.
@@ -307,10 +315,10 @@ operations cannot use this replay exception.
 ## Protected plan identity and callback order
 
 The v2 management target is exactly one of `{kind:"base"}` and
-`{kind:"scope",scope:<R selector>}`. Management requests selecting base
+`{kind:"scope",scope:{type,id}}`. Management requests selecting base
 bypass DefaultScope injection for target selection. Authenticate any separate
 request-context scope normally. For overlay management resolve exactly one R
-type and ID/slug arm and bind its canonical branch-zero identity. Apply names
+scope type and immutable ID, then bind the canonical branch-zero identity. A slug belongs to the separate node-reference resolution route and is never a management scope selector. Reject missing type/ID, a slug member or mixed arms before creating a plan. Apply names
 the same target and plan digest. The predecessor API retains its precise
 serving-era selector/refusal. Schema/read/describe/check/history/diff use the
 same target resolver as plan/apply in v2.
@@ -320,8 +328,7 @@ binds the immutable target, revision, candidate, exact inventory, normalized
 directives, proof requirements and source/postcondition digests.
 The v2 plan may be prepared by an authorized agent. The interactive applier
 reauthorizes with current authority, obtains (or reruns) the full authorized
-inventory and signs this target and plan digest through the protected presence
-operation. Bind actual appliedBy, session incarnation, assignment ceilings,
+inventory, and confirms the host-computed authority diff. The trusted confirmation surface shows the host-computed before/after authority impact, including affected scopes, issuers, entitlement gains and losses, protected gate consequences and maintainer reachability. Bind that summary and the retrievable full diff to the signed target and plan digest. Unknown or truncated material impact holds confirmation. Bind actual appliedBy, session incarnation, assignment ceilings,
 immutable candidate, expected old head/facts and fresh proof to the apply
 receipt. A less privileged planner cannot launder a hidden projection or
 action through a different applier. A stale, partial or differently scoped

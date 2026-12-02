@@ -108,7 +108,7 @@ and both scoped graph and query performance targets in `//internal/integration/s
 | Guard vocabulary | Field presence, typed equality, fixed template, direct open children, blockers, evidence kinds, resolved gate kinds, permission. Missing observations refuse a guard. Typed comparison uses final owned/defaulted fields. Transition permission uses the trusted actual from/to, method, scope and resource. Fixed-policy authority is method-specific. The wire has no free choice of transition intent via fields. `ontology/runtime.go`, `service/hierarchy_guards.go`, `server/authzrpc/lifecycle.go`. |
 | Ordinary fields | Primitive domains string, strings, enum, boolean, integer, number. Numeric bounds are signed integer bounds. Typed field ownership must be an admitted mutator, missing owner degrades writes. Status/type/project/metadata/id and special await names are reserved in the field schema. Stored body also carries parent and metadata, links, comments, attachments, lease, archive and lifecycle members. `ontology/{compile,check,schema}.go`, `recordimage/document.go`. |
 | Await | Permitted independent of type or resolver. `await_type` ≤32 Unicode scalars and `timeout` nonnegative signed int64 nanoseconds are create-only, including same-value touches. `await_id` ≤255 scalars. Ordered `waiters` preserves duplicates, up to 65,535 encoded JSON bytes, explicit public null normalizes to empty. Both per-operation and final validation apply. `ontology/await_members.go`, `service/await_members.go`. |
-| Gate | Five distinguished names are `gate_kind`, `gate_state`, `gate_approvals`, `gate_approval_count`, `gate_details`. Gate settlement dispatches by method and resulting state. List uses literal type gate, hides the close-slot status by default, zero limit means unlimited, and the CLI check operation uses the await-type filter of `gate.list` **after** the limit. `ontology/{gate,runtime}.go`, `service/{gate,gate_listing,ontology}.go`. |
+| Gate | Five distinguished names are `gate_kind`, `gate_state`, `gate_approvals`, `gate_approval_count`, `gate_details`. Gate settlement dispatches by method and resulting state. List uses literal type gate, hides the close-slot status by default, zero limit means unlimited, and the `gate.list` RPC applies `awaitType` **after** the limit. `ontology/{gate,runtime}.go`, `service/{gate,gate_listing,ontology}.go`. |
 | Registered callbacks | Manifest supplies phase, read/own maximums, dataflow order, field masking and time budget. Core validates final proposals after mutators. Validating-pre adapters and planner manifests already have routing/coverage semantics of their own. The live writer's final timestamps/leases follow validation. Post failures produce warnings after commit. `pipeline/{apply,callbacks}.go`, `server/pluginhost/{load,adapters,fields}.go`, `ontologymigration/planner.go`. |
 
 ## Identity, policy and gates
@@ -201,8 +201,7 @@ measured workload missed its latency budgets on both engines.
 ### Route-specific source checks
 
 The stock domain service exposes gate approval and report for installed gate
-kinds. The finite-policy registry exposes gate listing. The CLI's gate check
-uses the await-type projection of the gate.list RPC. A resolved gate produces
+kinds. The finite-policy registry exposes gate listing. The `gate.list` RPC accepts `awaitType`. The CLI gate subcommand exposes approve and report. A resolved gate produces
 no live GuardFacts.Gates value for a different node's transition at this pin.
 Explicit close selectors, even one equal to the default, refuse under the
 installed lifecycle policy. All four await members pass final create validation

@@ -194,9 +194,7 @@ duration, create-only type/timeout, ordered whole-value waiters and 65,535
 encoded bytes. Declare blocked, labels, priority, template and tracker fields
 on their participating types. Keep the named gate/list compatibility projection
 including template filtering before limit and await-type filtering after it.
-Five legacy gate fields become derived read projections or policy-selected
-creation inputs. Only a trusted attestation commit can create evidence,
-counts or a resolved decision. Source fields and extensions retain their exact
+At G without I, the five legacy gate fields keep their predecessor creation, projection and settlement semantics on admitted ordinary routes. At I the fields project protected decisions or supply policy-selected creation inputs. Only the protected gate writer can record counted evidence or resolve a protected obligation. Source fields and extensions retain their exact
 historical bytes and ownership during native import.
 
 Legacy `evidence_required(kind)` maps to ordinary attachment presence for that kind when its URI or content ref is nonempty, matching `core/service/ontology.go`. A compatibility attachment confers no authority. A signed-evidence policy uses the protected `evidence` primitive.
@@ -350,7 +348,7 @@ A durable null receipt at H+1 replays as the same currently authorized result.
 
 ## Principal nodes and authenticated callers
 
-A principal's stable identity is (installation lineage, canonical durable branch-zero local node ID). A live authorization or read handle binds that identity to the currently admitted incarnation, binding and credential generations. A lease takeover preserving the authenticated head/lineage advances fencing and requires fresh context validation. An older restored head requires target-authorized reconciliation before any new live handle is issued. The verified binding records the
+A principal's stable identity is (store lineage, installation, durable ref). The durable ref carries the canonical branch-zero local node ID. A live authorization or read handle binds that identity to the currently admitted incarnation, binding and credential generations. A lease takeover preserving the authenticated head/lineage advances fencing and requires fresh context validation. An older restored head requires target-authorized reconciliation before any new live handle is issued. The verified binding records the
 declared node type as a checked discriminator. Use injective length-framed
 keys for namespace, ref and relation. A display name, issuer subject without
 issuer, a scope selector alone or a serialized actor label is insufficient.
@@ -374,13 +372,13 @@ principal_relations:
     kind: member_of
     source_types: [human, agent, ci_verifier, team]
     target_types: [team]
-    closure: {acyclic: true, max_depth: 8, max_rows: 5000}
+    closure: {acyclic: true, max_depth: 8, max_reachable_per_start: 5000}
   sponsorship:
     kind: sponsored_by
     source_types: [agent, ci_verifier]
     target_types: [agent, human]
     cardinality: {max: 1}
-    closure: {acyclic: true, max_depth: 8, max_rows: 5000}
+    closure: {acyclic: true, max_depth: 8, max_reachable_per_start: 5000}
 ```
 
 The example uses the same edge schemas, indexes and graph integrity controls
@@ -390,7 +388,7 @@ nor an implicit permission. Sponsorship proves attribution/eligibility only
 where a policy explicitly uses it. It never supplies the sponsor's session.
 Acyclicity applies also to inactive **unarchived** edges and nodes, preventing
 reactivation of a hidden cycle. The active closure includes only live paths.
-Declaration depth is bounded by 64, rows by 5,000 and work by a declared fixed
+Declaration depth is bounded by 64. The limit on distinct reachable principal targets per start is 5,000; the separate bound on impacted logical pairs per ordinary transaction is also 5,000. Traversal work has a declared fixed
 budget no greater than 1,000,000 edge visits. Overflow is a typed refusal,
 including overflow while proving equivalence or counting affected pairs.
 Per-start cardinality, union groups and transitive fanout are independently
@@ -440,9 +438,7 @@ binding. A nested membership feature needs an explicit new protected policy.
    sponsor, a plugin, an application field nor collaboration presence can
    produce it. The verifier decides whether a human performed the ceremony.
    A type called human is insufficient evidence.
-5. Persist authoritative revocation before acknowledgement. Watch and cursor
-   revalidation, current get/list/count, receipt replay, history and event
-   delivery must observe the new generation. Preserve original private stored
+5. Commit a durable local denial before publishing the independent recovery floor. Return `stop_effective_floor_pending` while independent confirmation is outstanding. Full acknowledgement requires both records. Watch, cursor, current read, receipt replay and delivery validate the relevant live facts under the single serving owner's release fence. Direct credential and session stops fence the addressed key. Preserve original private stored
    attribution and project it under current disclosure. A provider outage
    or missing coverage fails privileged operations closed.
 
@@ -521,14 +517,13 @@ scope intersection and explicit denial retain their existing semantics.
 Parameterize all operands. Compile only operations with equivalent Go
 interpreter and SQL/driver conformance for both engines. Materialize closure
 and protected qualification facts before selecting the candidate generation.
-Tri-valued truth must be encoded explicitly with defined NULL semantics
-and bound miss buckets. A missing certificate returns unavailable before
+Represent each result as definite-true and definite-false Boolean arms. Both false denotes Unknown. Certified physical scalar encodings map to those arms explicitly, including a covered miss. SQL NULL cannot stand in for missing coverage. A missing certificate returns unavailable before
 the SQL executes. Read the complete policy and scope predicates before
 ORDER BY, keyset continuation, LIMIT or GROUP BY.
 
 | Projection and lookup | Required keys and maintenance |
 |---|---|
-| Nodes/edges | Partition base incidence by store, incarnation and branch. Use (edge_kind,relation,source,target) and its reverse with typed arm and archival state. Partition derived policy projections by their binding/effective generation; unchanged incidence never needs rewriting merely because a policy changed. Conditional property indexes use existing declarations and canonical values. Unique keys for pair groups and cardinality buckets. |
+| Nodes/edges | Partition base incidence by stable store lineage, installation and branch. A durable principal key is (store lineage, installation, durable ref). The serving incarnation fences caches, leases, cursors and live read facts. A failover preserves incidence and historical actor identity. Use (edge_kind,relation,source,target) and its reverse with typed arm and archival state. Partition derived policy projections by their binding/effective generation; unchanged incidence never needs rewriting merely because a policy changed. Conditional property indexes use existing declarations and canonical values. Unique keys for pair groups and cardinality buckets. |
 | Identity binding | Unique (issuer, external subject, installation) and (credential fingerprint, issuer) within matching namespace. Reverse lookup by principal. Current credential/session generation and revoked state, proof nonce and consumed receipt. Type/activity changes fence cached login results. |
 | Closure | (relation, descendant, ancestor), reverse (relation, ancestor, descendant), plus min depth and active/path-generation state. Enforce uniqueness independent of path count. On diamond removal recompute impacted pairs from surviving paths. Inactive intermediate, archive, reparent, relation rebind and status edit invalidate downstream pairs. Pin covered population including empty groups. |
 | Permissions | Both (subject,scope,role) and (scope,role,subject), member-to-active-group projection, selected scope member indexes and exact authority generations. Use EXISTS/semi-join for involvement, never multiply a row count by its number of proof paths. Bind both ends of a gate/scoped node for disclosure. |
@@ -563,7 +558,7 @@ For a small ordinary edit calculate the union of affected subject/ancestor
 pairs, prior and new projections, and downstream membership buckets ahead of
 publication. Bound **affected closure rows** at 5,000, inclusive, per operation
 and transaction. Independently bound visited unique vertices, depth and work.
-An ordinary expansion overflow returns a typed refusal before publication. A security revocation instead commits a bounded denial generation immediately and withdraws dependent positives pending recertification. A full sealed shadow
+An ordinary expansion overflow returns a typed refusal before publication. Direct session and credential stops commit the addressed lifetime and denial in bounded space. They preserve unrelated coverage. Bounded graph/grant deltas publish source and projections together. A structural reduction exceeding the online budget seals the dependent authority domain and enqueues recertification under authority §3. A sealed domain retains its adverse restrictions until a safe publication. The independently durable floor protocol applies to each stop. A full sealed shadow
 rebuild may process a larger population offline in bounded chunks and
 atomically select its complete generation with writers fenced. Track the
 independent source row/event caps in the migration section.
@@ -582,39 +577,69 @@ Each protected action instance also binds an immutable gate obligation (guarded 
 monotonic decision epoch. A policy names permitted statement classes/outcomes,
 issuer/installation constraints, quorum, success/failure actions, timeout and
 evidence disclosure. The input `gate.attest {ref, epoch, statement,
-evidence?, expect?, _meta}` never accepts the identity to count, sponsor,
-membership, presence, count or terminal state from the caller. Authentication
+evidence?, expect?, humanPresence?, _meta}` accepts an opaque host-issued proof handle when the leaf requires it. The host derives the counted identity, sponsor, membership, assurance, count and terminal state. Authentication
 and installed `attest` authority bind the actor, gate, epoch and statement.
 A host-run resolver signs or uses its configured verified service identity.
 An operator maps the old resolver identity to this principal and allowed
 statement kinds. A plain session or arbitrary plugin cannot claim a verifier
 identity by naming it. Preserve old routes as aliases with their original
 receipt keys; where an old route accepted unauthenticated resolver claims,
-cutover requires an explicit trusted mapping or disabling that policy.
+I requires an explicit trusted mapping or retirement of that policy. At G without I, an explicitly admitted predecessor workflow indicator preserves its ordinary method and replay semantics.
 
-For example, a deploy gate can require both two verified humans distinct from
-the author and one verifier from the release team. Names below are references
-resolved within the protected installation. The gated subject's authenticated author is a protected context input. Bind `authorize_release` and `reject_release` to declared workflow actions with system-checked effects. Missing or ambiguous author/collapse makes the human leaf unsatisfied. `release-team` stands for a
-canonical typed ref supplied at plan time.
+The `release` subject's `deploy` action binds one protected `review_gate` edge to a gate with policy `deploy_review`. Its sealed workload includes the artifact digest and the original subject author. `authorize_release` and `reject_release` transition the **gate**. Calling `deploy` later needs independent permission and a successful decision on that exact artifact, subject, action and epoch.
+Installation `production` trusts `people_idp` for verified humans and
+`build_issuer` for its CI verifier. Type `human` declares the protected
+employment enum including `current`. The protected membership relation
+targets the branch-zero team with ID `0000000001`. The complete policy
+below requires two nonauthor humans and one release-team verifier. A CI
+failure can veto release. The author exclusion uses the credential attribution
+sealed when the subject was authored.
 
-```yaml
-attestation_policies:
-  deploy_review:
-    success:
-      all_of:
-        - min: 2
-          statement: approve
-          eligible: {principal_types: [human], protected_field: {employment: current}}
-          collapse_via: self
-          exclude: [{duty: guarded_subject_author, key: person_or_issuing_user_sponsor}]
-          require_presence: true
-        - min: 1
-          statement: ci_pass
-          eligible: {principal_types: [ci_verifier], member_of: release-team}
-          collapse_via: self
-    failure: {min: 1, statement: ci_fail, eligible: {principal_types: [ci_verifier], member_of: release-team}}
-    on_success: authorize_release
-    on_failure: reject_release
+The following declarations show the linked subject and gate. The surrounding ontology supplies their state definitions, principal types, and issuer registry.
+
+<!-- deploy-obligation-example -->
+```json
+{
+  "types": {
+    "release":{"name":"Release","workflow":"shipment","fields":{"artifact_digest":{"type":"string","write":"protected"}}},
+    "review":{"name":"Review","workflow":"assessment","attestation_policy":"deploy_review"}
+  },
+  "edge_kinds": {
+    "review_gate":{"name":"Review gate","source_types":["release"],"target_types":["review"],"target_arms":["local"],"on_delete":"restrict"}
+  },
+  "workflows": {
+    "shipment":{"statuses":["staged","shipped"],"initial":"staged","actions":{
+      "deploy":{"from":["staged"],"targets":["shipped"],"default":"shipped","obligation":{"policy":"deploy_review","gate":{"relation":"review_gate"},"workload_fields":["artifact_digest"]}}
+    }},
+    "assessment":{"statuses":["pending","accepted","declined"],"initial":"pending","actions":{
+      "authorize_release":{"from":["pending"],"targets":["accepted"],"default":"accepted"},
+      "reject_release":{"from":["pending"],"targets":["declined"],"default":"declined"}
+    }}
+  }
+}
+```
+
+<!-- deploy-policy-example -->
+```json
+{
+  "attestation_policies": {
+    "deploy_review": {
+      "statements": {
+        "approve": {"issuers":["people_idp"],"installations":["production"],"evidence_kinds":[],"visibility":"private_audit"},
+        "ci_pass": {"issuers":["build_issuer"],"installations":["production"],"evidence_kinds":[],"visibility":"private_audit","exclusive_group":"ci_result"},
+        "ci_fail": {"issuers":["build_issuer"],"installations":["production"],"evidence_kinds":[],"visibility":"private_audit","exclusive_group":"ci_result"}
+      },
+      "success": {"all_of":[
+        {"id":"human_approval","min":2,"statement":"approve","eligible":{"principal_types":["human"],"protected_field":{"employment":"current"}},"collapse_via":"self","exclude":[{"duty":"guarded_subject_author","key":"person_or_issuing_user_sponsor"}],"require_presence":true},
+        {"id":"verification","min":1,"statement":"ci_pass","eligible":{"principal_types":["ci_verifier"],"member_of":{"id":"0000000001","branch":0}},"collapse_via":"self","require_presence":false}
+      ]},
+      "failure": {"id":"veto","min":1,"statement":"ci_fail","eligible":{"principal_types":["ci_verifier"],"member_of":{"id":"0000000001","branch":0}},"collapse_via":"self","require_presence":false},
+      "on_success":"authorize_release",
+      "on_failure":"reject_release",
+      "disclosure":"visible_summary"
+    }
+  }
+}
 ```
 
 * Leaves count **distinct eligible keys** with positive bounded minima. A leaf
@@ -628,7 +653,7 @@ attestation_policies:
   context, including their own declared collapse mapping. A multi-duty
   policy may require distinct counted keys across specified leaves. Default
   all_of/any_of evaluates leaves independently. A shared proof or identity
-  cannot satisfy declared distinct duties. For the initial generalized contract support distinct-duty groups only when participating leaves have statically disjoint terminal key domains, or a single explicit shared exclusive domain. For a shared domain solve bounded bipartite matching (one vertex per required slot and per counted key). Ordered augmenting paths by declaration order then canonical key find a feasible assignment; record the selected edges. Unsupported compound matching or exhausted work refuses, never chooses an arbitrary partial quorum. Bound leaf count 32, depth 8, distinct candidate participants
+  cannot satisfy declared distinct duties. The first I profile supports statically disjoint terminal key domains. GX adds a single explicitly shared exclusive domain using bounded bipartite matching (one vertex per required slot and per counted key). Ordered augmenting paths by declaration order then canonical key find a feasible assignment; record the selected edges. Unsupported compound matching or exhausted work refuses, never chooses an arbitrary partial quorum. Bound leaf count 32, depth 8, distinct candidate participants
   5,000 and matcher work 1,000,000. Refuse expensive policies at plan time.
 * `require_presence` can only count the executing human with a verified
   interactive proof bound to that gate/epoch/statement/request. Sponsorship
@@ -664,7 +689,7 @@ attestation_policies:
   route. A failed transition guard leaves observation, proof, result and gate
   unchanged unless the policy explicitly selects a separate pending-only
   operation. Return `resolution_guard_failed` with a disclosure-safe guard code on that failure. The compatibility aliases retain their original errors and atomic behavior.
-* A decision saves the immutable policy and artifact digests, source revisions,
+* A later protected action validates the sealed success, exact obligation, workload, current caller permission and the live positive-source lifetimes required by authority §3. A lapsed contributor can hold a future action and require a fresh epoch. The historical resolution and any action already committed remain auditable. A decision saves the immutable policy and artifact digests, source revisions,
   exact observations and counted keys per leaf, matching witnesses, exclusions,
   decision time and resulting transition/receipt. Atomic uniqueness guarantees
   one resolution per epoch. Later revocation, rename, reassignment, archival
@@ -678,7 +703,7 @@ attestation_policies:
 
 ## Cutover and lockout-safe migration
 
-Call format activation **G** and the optional protected identity seal **I**. Existing stores must publish authenticated scope revision **R** before G. The field epoch, R, G, I and coverage generations each have independent proof. At G without I apply the edition and profile rules in the decision record. Translate ordinary work semantics at G and protected identity authority at I. G may be the genesis publication of a new store. An existing
+Call format activation **G** and the optional protected identity seal **I**. Existing stores must publish authenticated scope revision **R** before G. The field epoch, R, G, I and coverage generations each have independent proof. At G without I apply the edition and profile rules in the decision record. Translate ordinary work semantics at G and protected identity authority at I. G may be the genesis publication of a new store. A store with a configured authorizer uses the quiesced offline operator switch for G. It cannot call the predecessor online ontology.apply, which is unbound on that composition. An existing
 store first classifies its actual envelope, provider, field and scope editions.
 When a predecessor receipt or required coverage proof is missing, return a typed prerequisite result listing that exact prerequisite. An existing store may adopt I through the protocol's offline populated-store route after G. A prerequisite must never be inferred from matching field
 names. The scope upgrade and G are separately inspectable revisions, even
@@ -746,7 +771,7 @@ when rehearsed in the same maintenance window.
    changes and resolver admission changes explicitly. Refuse undispositioned
    semantic differences. A protected plan is immutable and process-local until
    publication. An expired/evicted plan requires replanning.
-7. Ordinary apply enforces ≤5,000 affected migration rows, ≤5,000 changed
+7. The first G activation on PostgreSQL always selects a prepared database and restricted runtime role under the storage contract, including for small stores. An installed authorizer requires the quiesced operator path on either engine. Subsequent ordinary apply enforces ≤5,000 affected migration rows, ≤5,000 changed
    closure rows and the actual changeset/event cap **during plan and apply**.
    A source and N changed rows emitting one event each must satisfy N+1 ≤1,000;
    charge additional events and allocations individually. Never truncate to
@@ -807,19 +832,17 @@ marked types preserve their real sparse declarations. Keep documented wire
 selectors, errors, event and response ordering, timestamps, lease ownership,
 cursor modes and permission checks. An unsupported old installed route stays
 unavailable unless the operator explicitly installs its new authority.
-Where fidelity conflicts with protected security invariants (e.g. a legacy
-unattributed report), the plan refuses until a concrete mapping, deactivation,
-or accepted re-enrollment is selected. New Beads setups may explicitly select
+At G without I, preserve the ordinary indicators mounted in the predecessor profile. At I, adoption holds an unattributed legacy report until the operator verifies its mapping, explicitly retires its authority, or recollects eligible evidence. A G-only report cannot satisfy a protected obligation. New Beads setups may explicitly select
 the legacy-hybrid or marked-declared order profile.
 
 The [edition-2 declaration oracle](spec/edition-2-schema.md#edition-execution-and-compatibility-evidence) constructs, lowers, strictly compiles and losslessly reconstructs all declarations in each of the three stock Go constructors. It compares 243 selector cases, 41,472 lifecycle decisions, the original 1,728 strict-slot decisions and 42 effect plans, plus independent scope/principal activity and a minimal renamed document. This proves stock declaration coverage. Actual native/provider conversion, persistence and wire behavior have separate obligations.
 
-The [Beads compatibility inventory](spec/beads-compatibility-inventory.md) binds the method, argument form, effective edition, serving epoch, policy and owner plane. Its second oracle compares the worked fragment with live Go service validation over bounded graph images, exercises in-memory Writer effects and checks the mounted versus unavailable method inventory. Six deliberately corrupted inputs must be rejected. These design tests run with Go 1.26.10. The table below defines the remaining integrated gates.
+The [Beads compatibility inventory](spec/beads-compatibility-inventory.md) binds the method, argument form, effective edition, serving epoch, policy and owner plane. Its second oracle compares the worked fragment with live Go service validation over bounded graph images, exercises in-memory Writer effects and checks the mounted versus unavailable method inventory. Six deliberately corrupted inputs must be rejected. These design tests run with Go 1.26.10. The separate Python `authority-parity.py` is a synthetic model of protected policy and recovery invariants. Its output provides design evidence only. The table below defines the integrated gates.
 
 | ID | Required evidence on the integrated candidate |
 |---|---|
 | A | Strict decode/compile/get/schema/describe/plan/apply through the normal wire for the complete Beads editions and a renamed generic document. A one-state document and dual-role team keep system bookkeeping and have zero issue fields, slots, work lifecycle stamps or ready rows. Rename all relation/status/type/field keys and repeat. Negative corpus for unknown/cyclic/oversize definitions and index coverage. |
-| B | Golden pre-G vs post-G differential for all named and batch operations, two representations of Parent, DAG diamonds, pair and kind replacement, mixed cycle unions, each waits-for form, external collisions, guards and explanation/redaction separately. Include Beads ready vs claim exclusions, timer equality and ±1ns, all rank/declared cross-type tie cases, no creation time, provider-only, unassigned and terminal null cases. Verify errors, events, count/page order and receipt bytes or named edition projection. |
+| B | Golden pre-G vs post-G differential for all named and batch operations, two representations of Parent, DAG diamonds, pair and kind replacement, mixed cycle unions, each waits-for form, external collisions, guards and explanation/redaction separately. Include Beads ready vs claim exclusions, timer equality and ±1ns, all rank/declared cross-type tie cases, no creation time, provider-only, unassigned and terminal null cases. Compare the configured threshold-one manual approval and stale nonmanual report before G and at G without I on the same ordinary fixture. Preserve the corresponding fixed-policy refusals. At I test verified mapping, retired indicator and adoption hold. Verify errors, events, count/page order and receipt bytes or named edition projection. |
 | C | Authenticated RPC across ordinary, scoped, historical, provider and installed fixed-policy routes. Check point interpreter vs compiled SQL across all pages/counts, empty explicit caveats, multiple issuers, archived/reactivated principals, context revoke, project/team dual roles, hidden endpoints. Test ordinary create/retype/import/restore/callback/plan and cross-scope edits cannot introduce privileges. Public error projections must not enumerate secret membership. |
 | D | Attributed manual, resolver, hybrid, veto/timeout, multi-hop and ambiguous collapse, cross-leaf distinctness, authored-by exclusions, human presence from OIDC, API key without presence, and state changes while pending. Concurrent approval/resolve, old-key replay after archival, policy edit, revocation/inactive intermediates, context digest change and restart. Inspect immutable records, redacted event/watch, proof consumption and terminal decision identity. |
 | E | Force concurrent edge insert/insert, deletion of last path in a diamond, revocation vs claim/attest/read, ontology edit vs ordinary mutation, empty bucket vs insert, provider generation change at unchanged head, proof nonce vs two requests and two simultaneous last-admin changes. Assert serializable outcome, exact refusal or reset, and consistent history/index/receipt after injected pre-commit, mid-publication and response-loss failures. Test 4,999/5,000/5,001 closure changes separately from migration affected rows and 999/1,000/1,001 event cases. |

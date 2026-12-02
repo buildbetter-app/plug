@@ -73,3 +73,57 @@ One source correction affects Neon M3. `internal/storage/driver/keys.go:62` vali
 The three actual Go stock constructors round-trip in the edition-2 design compiler. The executable reference compares 41,472 lifecycle decisions, 243 selectors, 1,728 original slot decisions, 42 effect plans, and 18 scope-activity decisions. The service-level oracle compares 595 decisions for each constructor, exercises Writer effects, and verifies 14 registry/invocation rows. All six deliberate bad mappings/encodings are rejected. Both oracles pass on the pinned Go 1.26.10 production source. The authority model also passes 32 release implication cases plus sponsor, continuity, bounded-stop and recovery-floor checks. The Go wire/driver implementation of the proposed edition remains NOT_RUN.
 
 The corrections choose separate G and I activations, the existing #20 cap for ordinary views, a separate protected actor wire envelope, phishing-resistant operation-bound presence, the marked-store server-access rule and dedicated PostgreSQL database/role fencing. GX and GQ retain the requested generalized features after the one-hop vertical path. These are lead dispositions for design review. No operator deployment or live switch has taken place.
+
+## Round 2
+
+Reviewed commit `7a49e4c66032df7b08019d96dba1a559703e80a4`, tree
+`8fc50e4b5df89488b5d89835b028603f3c482b65`. Reports and the exact-head
+verification receipt live under `/tmp/plug-generalized-ontology-reviews-49864471/round-2`.
+
+| Reviewer | Blocker | Major | Minor | Open decision | Disposition on this commit and report SHA-256 |
+|---|---:|---:|---:|---:|---|
+| Astra | 0 | 4 | 1 | 0 | HOLD. All 17 of its round-1 findings closed. `e8219827ce07d095edd69d7fe016d17ad375f50a8e05a280b04bff438fa7a6d2`. |
+| Fable | 0 | 1 | 8 | 0 | HOLD. All 23 first-round findings closed. `d04ef11b4abdc762e2ee1ed8eb321b7e5f7835dd39f47eca93c5d6d0139921a4`. |
+| Opus | 0 | 2 | 4 | 0 | HOLD. The earlier product decision and 13 first-round majors closed. `6a8fc37c347ffb0a0657aff77a146541b1f0558a3c04f99781923be4a2214e3c`. |
+| Sol | 1 | 6 | 1 | 0 | HOLD. See carryovers B3, M3/M5/M6/M8 and m3. `bf29a07d82d96fabfcdbb8932ffca3b6784e814cbbb24e75a7406b460ef24eb6`. |
+| Sonnet | 0 | 2 | 8 | 0 | HOLD. Nine first-round majors closed, with residuals recorded as new M1/M2. `4b7ccb38b948e08629c498b771d175b4b34cf4356b7f40cb7777ad4c174db0bf`. |
+| Neon | 2 | 2 | 2 | 0 | HOLD. All 21 first-round findings closed. `1d4284927e5813b233b0905e581e90e82a4c5e7da4f136637b23e9e88c7a30ff`. |
+| Carbon | 0 | 1 | 2 | 0 | HOLD. All 14 first-round findings closed. `3aded1989da88ab9e9be6d176e8fa7c8854b013e50629cefceed831d09d204f5`. |
+
+**Astra M1/M2.** Accept. The unconditional presence text and closed exclusion
+codec contradicted the deploy example. Limit human proof to the protected
+management and leaf branches that require it. Use one linked duty/key encoding,
+complete statement issuers, visibility and leaf IDs, and exercise the exact
+published policy, CI admission, distinct humans and protected author snapshot.
+
+**Astra M3/M4.** Accept. Use directed reachability to identify changed closure
+pairs and the existing normalized chain template to compose SQL permissions.
+Verified the direction in `scopeclosure/build.go` and the distinction between
+passing link restrictions and rule-set permits in `authz/chain.go`. Three
+focused chain tests and the cross-partition nested membership test passed on
+the reviewed pin. Postulated SQL driver and incremental closure behavior
+still require implementation proof. A separate synthetic model on this revision checked every one-edge toggle across all 1,024 forward-edge DAGs on five ordered vertices. The corrected orientation covered all 10,240 minimum-distance deltas examined. The reversed orientation omitted a changed pair in 3,228 cells. See `round-2/lead-closure-orientation.py` and its log.
+
+**Astra m1.** Accept. Pending evidence retained on restore has no active
+vote in a new epoch. Continuity transfer has a distinct scope at first I
+adoption on an uninterrupted lineage.
+
+**Fable N1, Opus N1, Sonnet M1 and Neon M1.** Accept. The round-2 authority model explicitly made an unrelated caller unavailable after a stop. Use direct credential and session lifetime checks, bounded structural publication and a separately owned recertification path for protected high-fanout stops. A direct logout preserves unrelated exact counts, pages, claims and pending cursors. Put logout churn and administrative overflow in separate P/E controls.
+
+**Sol B3, Sonnet M2 and Neon B2.** Accept the ordering and continuity defects. The SQLite and PostgreSQL session metadata writers operate on their respective stores. An out-of-store floor has no implicit transaction with either writer. Publish a durable local denial first. Preserve an idempotent pending status during floor failure. Require independent confirmation for a fully acknowledged stop and a trustworthy serving term for recovery. A missing or unclosed term cannot authorize a stale backup. A separately administered local journal supports the single-host configuration. No interactive read requires an external service call.
+
+**Opus N2 and Neon B1.** Accept the serialization and unqualified cost. SQLite WAL reads currently avoid the publication file lock. Round 2 would have added an exclusive transaction for every protected response. Use a single fenced serving owner with bounded, connection-specific admission. Test true transport admission against revocation and takeover. Direct database publication, duplicate dispatch ownership and unproved failover are outside the admitted serving configuration. Keep costs in the first public vertical and full workload. The round-2 latency consequence is a design risk, with no measured candidate timing.
+
+**Sol M3/M5/M6/M8/R2-M1/R2-M2/m3.** Accept all. Separate G-only ordinary gate indicators from I adoption and require an explicit wire differential. A management target uses base or the actual typed scope selector in `model/ref.go`. Retain the archive page-size binding and the raw 1 MiB default through 64 MiB maximum in `restore/archive.go`, including RPC base64 framing. Correct directed closure and the complete author exclusion as above. Use confidential, fixed-size, authenticated G history cursors. The predecessor event codec signs readable JSON. Keep its original binding only on that codec. Baseline tests `TestScopeSelectorSwitchesWithThePinnedCatalog` and `TestSignedCursorBindingsAndLosslessPositions` passed on the reviewed pin. Fix both census references: `gate.list` receives `awaitType`; the CLI gate parser accepts approve and report.
+
+**Neon M2, m1/m2.** Accept. The pinned Go and JavaScript WebUI bridges deny certain method names, prefixes and credential keys. The collaboration registry owns session and presence methods. Bind step-up under `auth.stepUp.begin`, classify all protected effects at bridge creation and ingress, include the trusted renderer and recursive field checks, and assign S8 the bridge. K1 requires independent same-head fact generations. Legacy driver bump writes publish at the graph revision. The linked gate example supplies complete leaf/statement declarations and the protected duty operand. The existing scoped-bridge and D16 refusal tests passed on the reviewed pin. The new bridge publication and browser controls require candidate evidence.
+
+**Fable minors 1–8.** Accept. Allocate release, independent floor, stop and recertification ownership. Mark ordinary G and protected I separately. Use a closed-schema gate example. Normalize the observation key, layered predicate truth, logical versus physical projection families, and per-start versus build limits. Distinguish historical input pins and the five decided management names from mounted routes. Exercise the chosen release fence in timed I cells. Show host-computed authority impact to the confirming human. PostgreSQL selects its prepared database/role on the first G, even for a small store.
+
+**Opus n1–n4.** Accept. Stable incidence and principal refs follow the store lineage and installation. Incarnation fences live serving. Exercise the published hybrid gate. Budget cold compositions explicitly and reserve any reduction in a required feature or workload to Nikhil. Cody owns technical rework and evidence disposition.
+
+**Sonnet m1–m8.** Accept. Bound reachable nodes per start separately from the deployment/build envelope and changed-key limits. Identify the original oracle input and emit the candidate pin at execution. Keep ordinary G resolver behavior and require protected disposition at I. Route first G offline on an installed-authorizer profile. Include real K2 admission before B0. Freeze a complete descriptor-to-effect registry matched to the wire catalog. Move step-up to the reserved authentication family. The authority Python program is a synthetic design model. Driver, transport, issuer, recovery and latency qualification remain NOT_RUN.
+
+**Carbon M1, m1/m2.** Accept. Bind a protected action's obligation to self or an exact protected subject-to-gate relation. Resolve outcome actions in the gate workflow and independently authorize the subject action against the sealed successful decision. Link the verbatim two-workflow example and test invalid endpoint, policy, field and outcome bindings. The schema types protected scalar equalities explicitly. Separation of duties uses the authoring credential's immutable sponsor. Add the operator recovery manifest to the I configuration. The pinned lexicon checks Go identifiers and string literals, so promotion into ordinary Go tests retains native fixture semantics and reads its native data there. The registered design source remains the Round 2 input.
+
+**Round 2 gate.** Seven independent HOLD votes on one revision, zero unresolved product decisions. This is an intermediate design revision. No Phase 2 authorization follows from an individual disposition. The reviewed Go/Python oracle receipts and two uncached Bazel documentation gates are recorded in `round-2/lead-qualification.md`, SHA-256 `3532400ae94429b70b8f02b759e2be021bae963b3fed0d6c54042953de2f1ba4`. No runtime, P-full, recovery or live activation result is claimed for this revision.
