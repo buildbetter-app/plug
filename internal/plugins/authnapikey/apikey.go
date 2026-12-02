@@ -137,16 +137,40 @@ func (p *Provider) Revoke(id string) bool {
 	return true
 }
 
+// Key is the credential-free result of verifying one API key: its public
+// lookup ID (never the secret or its digest), a detached copy of its stored
+// principal and its explicit expiry.
+type Key struct {
+	ID        string
+	Principal model.PrincipalRef
+	ExpiresAt time.Time
+}
+
+// Authenticate implements authn.Provider. It applies exactly the checks and
+// errors of AuthenticateKey and returns only the key's principal.
 func (p *Provider) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
+	key, err := p.AuthenticateKey(ctx, token)
+	if err != nil {
+		return model.PrincipalRef{}, err
+	}
+	return key.Principal, nil
+}
+
+// AuthenticateKey verifies a bearer against the ring and returns the matching
+// key's public ID, principal and expiry. Errors are credential-free:
+// malformed, unknown, mismatched and revoked keys are unauthenticated, only a
+// matching expired key is token_expired, a scoped key without installed
+// authorization is authz_not_installed, and cancellation is unavailable.
+func (p *Provider) AuthenticateKey(ctx context.Context, token string) (Key, error) {
 	if ctx.Err() != nil {
-		return model.PrincipalRef{}, authn.ErrUnavailable
+		return Key{}, authn.ErrUnavailable
 	}
 	id, ok := parseKey(token)
 	if !ok {
-		return model.PrincipalRef{}, authn.ErrUnauthenticated
+		return Key{}, authn.ErrUnauthenticated
 	}
 	if !p.mu.lockContext(ctx) {
-		return model.PrincipalRef{}, authn.ErrUnavailable
+		return Key{}, authn.ErrUnavailable
 	}
 	record, exists := p.keys[id]
 	p.mu.Unlock()
@@ -154,19 +178,19 @@ func (p *Provider) Authenticate(ctx context.Context, token string) (model.Princi
 	digest := sha256.Sum256([]byte(token))
 	match := subtle.ConstantTimeCompare(digest[:], record.digest[:])
 	if match != 1 || !exists || record.revoked {
-		return model.PrincipalRef{}, authn.ErrUnauthenticated
+		return Key{}, authn.ErrUnauthenticated
 	}
 	if !p.now().Before(record.expiresAt) {
-		return model.PrincipalRef{}, authn.ErrTokenExpired
+		return Key{}, authn.ErrTokenExpired
 	}
 	if authn.IsScoped(record.principal) && !p.hasAuthorization() {
-		return model.PrincipalRef{}, authn.ErrAuthzNotInstalled
+		return Key{}, authn.ErrAuthzNotInstalled
 	}
 	principal, err := clonePrincipal(record.principal)
 	if err != nil || ctx.Err() != nil {
-		return model.PrincipalRef{}, authn.ErrUnavailable
+		return Key{}, authn.ErrUnavailable
 	}
-	return principal, nil
+	return Key{ID: id, Principal: principal, ExpiresAt: record.expiresAt}, nil
 }
 
 func (p *Provider) hasAuthorization() bool { return p.authz != nil && p.authz() }

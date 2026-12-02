@@ -1,0 +1,35 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "principalauthn",
+    srcs = [
+        "issuer.go",
+        "provider.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/server/principalauthn",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/principal",
+        "//internal/plugins/authnapikey",
+        "//internal/server/authn",
+    ],
+)
+
+go_test(
+    name = "principalauthn_test",
+    srcs = [
+        "fixture_test.go",
+        "issuer_test.go",
+        "provider_test.go",
+    ],
+    embed = [":principalauthn"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/principal",
+        "//internal/plugins/authnapikey",
+        "//internal/server/authn",
+        "//internal/storage/driver",
+        "//internal/storage/sqlite",
+    ],
+)
