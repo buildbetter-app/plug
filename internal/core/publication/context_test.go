@@ -102,6 +102,8 @@ func TestReasonMapsFenceErrorsToStableCodes(t *testing.T) {
 		{fmt.Errorf("commit: %w", stopped), "stopped"},
 		{ErrNotServing, "not_serving"},
 		{ErrLatched, "latched"},
+		{ErrCancelled, "cancelled"},
+		{fmt.Errorf("admit: %w", ErrCancelled), "cancelled"},
 		{ErrDeadline, "deadline"},
 		{ErrCapacity, "capacity"},
 		{fmt.Errorf("stage: %w", ErrCapacity), "capacity"},

@@ -25,6 +25,9 @@ import (
 // When ctx carries an active ticket of this fence (WithTicket), CheckCommit
 // compares under that held ticket instead of acquiring the fence again. A
 // ticket of another fence is ignored: it holds nothing here.
+//
+// A caller whose context is cancelled before or during the wait is refused
+// with ErrCancelled; a passed context deadline or budget is ErrDeadline.
 func (f *Fence) CheckCommit(ctx context.Context) error {
 	if f == nil || ctx == nil {
 		return ErrInvalid
@@ -35,8 +38,9 @@ func (f *Fence) CheckCommit(ctx context.Context) error {
 	}
 	intent := CommitIntent{Keys: keys, Request: RequestFrom(ctx)}
 	if ctx.Err() != nil {
-		f.refuseCommit(intent, 0, ErrDeadline)
-		return ErrDeadline
+		err := endedError(ctx)
+		f.refuseCommit(intent, 0, err)
+		return err
 	}
 	wait, err := f.gate.rlock(ctx, boundedDeadline(ctx, f.cfg.PublicationBudget))
 	if err != nil {
