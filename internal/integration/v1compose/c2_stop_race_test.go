@@ -64,6 +64,7 @@ func TestC2StopRace(t *testing.T) {
 		// admission and the completion's commit.
 		h.issue(h.ids["alice"])
 		secondToken := h.ids["alice"].token
+		secondCredentialID := h.ids["alice"].credential.ID
 		secondKey := h.keyOf("alice")
 		if secondKey == firstKey {
 			t.Fatal("the reissued credential has the stopped key")
@@ -116,7 +117,8 @@ func TestC2StopRace(t *testing.T) {
 		crossChallenge, crossGeneration := h.challenge("cross-credential/readback", begun.ChallengeID)
 		h.ev.readback("cross-credential", "diagnostic: completion of a stopped credential's challenge by another credential of the same human", map[string]any{
 			"httpStatus": cross.Status, "confirmed": cross.Error == nil, "challengeState": crossChallenge.State, "generation": crossGeneration,
-			"bindingCredentialIsBeginCredential": crossChallenge.Binding.CredentialID != h.ids["alice"].credential.ID,
+			"bindingCredentialIsBeginCredential":      crossChallenge.Binding.CredentialID == secondCredentialID,
+			"bindingCredentialIsCompletingCredential": crossChallenge.Binding.CredentialID == h.ids["alice"].credential.ID,
 		})
 
 		log := h.store.log()
