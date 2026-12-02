@@ -219,7 +219,9 @@ func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header 
 		_, err := w.Write(payload)
 		return err
 	})
-	if errors.Is(err, publication.ErrExpired) {
+	// A fence refusal at write start (expired lifetime, closed fence) wrote
+	// zero bytes; answer with the typed refusal rather than an empty 200.
+	if errors.Is(err, publication.ErrExpired) || errors.Is(err, publication.ErrNotServing) || errors.Is(err, publication.ErrInvalid) {
 		o.refuse(w, err)
 	}
 }

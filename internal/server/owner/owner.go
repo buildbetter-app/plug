@@ -120,6 +120,11 @@ type Owner struct {
 	registry authorityfloor.API
 	tracer   publication.Tracer
 
+	// instance distinguishes this owner process instance: only it can resume
+	// its own interrupted open (another instance with the same identity is
+	// refused by the registry while the term is open).
+	instance string
+
 	mu      sync.Mutex
 	term    authorityfloor.TermReceipt
 	lineage string
@@ -162,7 +167,7 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 	if err != nil {
 		return nil, err
 	}
-	o := &Owner{cfg: config, store: config.Host.Store, lease: config.Host.Lease, fence: fence, registry: config.Registry, tracer: config.Tracer, phase: "new"}
+	o := &Owner{cfg: config, store: config.Host.Store, lease: config.Host.Lease, fence: fence, registry: config.Registry, tracer: config.Tracer, phase: "new", instance: publication.NewNonce()}
 	provider, err := NewStopProvider(config.Host.Provider, fence, config.Tracer)
 	if err != nil {
 		return nil, err
@@ -268,11 +273,11 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 		// so the registry's atomic check refuses it (ErrTermOpen).
 		resume := request
 		resume.Predecessor = predecessor - 1
-		if current.Current.Owner == request.Owner && current.Current.Operation == openOperation(resume) && !local.hasTerm(predecessor) {
+		if current.Current.Owner == request.Owner && current.Current.Operation == o.openOperation(resume) && !local.hasTerm(predecessor) {
 			request = resume
 		}
 	}
-	request.OperationID = openOperation(request)
+	request.OperationID = o.openOperation(request)
 	callCtx, cancel := context.WithTimeout(ctx, o.cfg.FloorTimeout)
 	receipt, err := o.registry.OpenTerm(callCtx, request)
 	cancel()
@@ -373,17 +378,24 @@ func (o *Owner) readFloor(ctx context.Context, lineage string) (authorityfloor.S
 	if state.Installation != o.cfg.Binding.Installation {
 		return authorityfloor.State{}, fmt.Errorf("%w: registry answered for another installation", ErrContinuity)
 	}
-	if err := o.cfg.Verifier.State(state, lineage); err != nil {
+	// Classify a foreign lineage before chain verification, which would
+	// otherwise report it as a signature failure of the genesis link.
+	if err := o.cfg.Verifier.Term(state.Current); err != nil {
 		return authorityfloor.State{}, err
 	}
 	if state.Current.Term != 0 && state.Current.Lineage != lineage {
 		return authorityfloor.State{}, fmt.Errorf("%w: registry lineage differs", ErrContinuity)
 	}
+	if err := o.cfg.Verifier.State(state, lineage); err != nil {
+		return authorityfloor.State{}, err
+	}
 	return state, nil
 }
 
-func openOperation(request authorityfloor.OpenRequest) string {
-	return operationID("open", request.Installation, request.Lineage, request.Incarnation, request.Owner, strconv.FormatUint(request.Predecessor+1, 10))
+// openOperation is stable for this owner instance and term, so a lost open
+// response replays the identical operation, and differs between instances.
+func (o *Owner) openOperation(request authorityfloor.OpenRequest) string {
+	return operationID("open", request.Installation, request.Lineage, request.Incarnation, request.Owner, o.instance, strconv.FormatUint(request.Predecessor+1, 10))
 }
 
 func closeOperation(request authorityfloor.CloseRequest) string {
