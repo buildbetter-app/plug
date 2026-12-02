@@ -132,6 +132,27 @@ go_test(
     ],
 )
 
+go_test(
+    name = "typed_authz_test",
+    srcs = ["typed_authz_test.go", "typed_rules_test.go"],
+    embed = [":authzrpc"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/port",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
+    ],
+)
+
 filegroup(
     name = "lexicon_files",
     srcs = glob(["**"]),

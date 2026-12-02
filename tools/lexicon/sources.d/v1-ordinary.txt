@@ -20,3 +20,5 @@ internal/plugins/authzpermits/permits.go
 internal/plugins/authzpermits/permits_test.go
 internal/server/authzrpc/rule_install.go
 internal/server/authzrpc/typed_authz.go
+internal/server/authzrpc/typed_authz_test.go
+internal/server/authzrpc/typed_rules_test.go
