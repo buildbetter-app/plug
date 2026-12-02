@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -84,15 +85,24 @@ func loopback(t *testing.T, endpoint string) {
 
 func serve(t *testing.T) {
 	ctx := t.Context()
+	driverName := "postgres"
 	dsn := os.Getenv("V0_FIXTURE_DB")
-	db, err := url.Parse(dsn)
-	must(t, err)
-	if db.Scheme != "postgres" || db.Hostname() != "127.0.0.1" || db.Port() == "" ||
-		db.Port() == "55433" || db.Port() == "7788" || db.User == nil || db.User.Username() != "postgres" ||
-		db.RawQuery != "sslmode=disable" || !slices.Contains([]string{"/v0_unmarked", "/v0_marked", "/v0_r", "/v0_target"}, db.Path) {
-		t.Fatal("expected an isolated loopback PostgreSQL fixture DSN")
+	if os.Getenv("V0_FIXTURE_PROFILE") == "sqlite-bootstrap" {
+		driverName = "sqlite"
+		home, err := os.UserHomeDir()
+		must(t, err)
+		if dsn != filepath.Join(home, "rehearsal-source.sqlite") || !filepath.IsAbs(home) {
+			t.Fatal("expected the disposable rehearsal source in the fixture process home")
+		}
+	} else {
+		db, err := url.Parse(dsn)
+		if err != nil || db.Scheme != "postgres" || db.Hostname() != "127.0.0.1" || db.Port() == "" ||
+			db.Port() == "55433" || db.Port() == "7788" || db.User == nil || db.User.Username() != "postgres" ||
+			db.RawQuery != "sslmode=disable" || !slices.Contains([]string{"/v0_unmarked", "/v0_marked", "/v0_r", "/v0_r_copy", "/v0_target"}, db.Path) {
+			t.Fatal("expected an isolated loopback PostgreSQL fixture DSN")
+		}
 	}
-	cfg := composition.Config{Driver: "postgres", DSN: dsn, Project: project, Address: composition.DefaultAddress, AuthMode: "anonymous"}
+	cfg := composition.Config{Driver: driverName, DSN: dsn, Project: project, Address: composition.DefaultAddress, AuthMode: "anonymous"}
 	cfg.RestorePresence = restore.PresenceVerifierFunc(func(_ context.Context, method, digest string, p restore.Presence) error {
 		_, err := hex.DecodeString(digest)
 		allowed := slices.Contains([]string{"admin.dump", "admin.restore.begin", "admin.restore.chunk", "admin.restore.finish"}, method)
@@ -103,7 +113,7 @@ func serve(t *testing.T) {
 	})
 	var token string
 	switch os.Getenv("V0_FIXTURE_PROFILE") {
-	case "bootstrap":
+	case "bootstrap", "sqlite-bootstrap":
 	case "genesis":
 		cfg.NativeImportOntology = true
 	case "stored", "scoped", "scoped-archive":
