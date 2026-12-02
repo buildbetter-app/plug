@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/publication"
@@ -60,6 +61,7 @@ type ClientConfig struct {
 // (ErrTermOpen, ErrForeign, ErrRollback, ErrSkipped, ErrConflict, ErrInvalid,
 // ErrUnauthenticated).
 type Client struct {
+	mu       sync.RWMutex
 	base     string
 	keys     map[string][]byte
 	verifier Verifier
@@ -111,6 +113,29 @@ func NewClient(config ClientConfig) (*Client, error) {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil
+}
+
+// SetAddr points the client at the registry's new loopback address, for
+// example after the registry process restarted on its same file and key
+// with a new port, and drops idle connections to the old address. Calls
+// already in flight finish against the old address.
+func (c *Client) SetAddr(addr string) error {
+	address, err := loopbackAddress(addr)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.base = "http://" + address
+	c.mu.Unlock()
+	c.http.CloseIdleConnections()
+	return nil
+}
+
+// Addr returns the registry address the client calls.
+func (c *Client) Addr() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.base[len("http://"):]
 }
 
 // OpenTerm opens the next term and verifies the signed open receipt binds
@@ -240,7 +265,10 @@ func (c *Client) call(ctx context.Context, path, installation string, request, r
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(body))
+	c.mu.RLock()
+	base := c.base
+	c.mu.RUnlock()
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}

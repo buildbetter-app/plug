@@ -120,8 +120,18 @@ func TestRegistryRunsAsItsOwnProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The registry restarts on a new port; the same client (as held by an
+	// owner) follows it.
 	second := startProcess(t, args, addrFile)
-	client = connect(second)
+	if second.addr == first.addr {
+		t.Logf("the restarted registry reused port %s", second.addr)
+	}
+	if err := client.SetAddr(second.addr); err != nil || client.Addr() != second.addr {
+		t.Fatalf("set the restarted address %q: %v", client.Addr(), err)
+	}
+	if err := client.SetAddr("0.0.0.0:1"); err == nil {
+		t.Fatalf("the client accepted a non-loopback address")
+	}
 	state, err := client.ReadCurrent(ctx, instA)
 	if err != nil {
 		t.Fatalf("read after the crash: %v", err)
