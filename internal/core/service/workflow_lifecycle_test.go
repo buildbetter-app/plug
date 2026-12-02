@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -16,8 +17,106 @@ import (
 	"github.com/buildbetter-app/plugs/internal/server/pluginhost"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/memory"
+	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
 )
+
+// Demotion exercises restart persistence while forwarding graph and checkpoint
+// operations to the real store.
+type lifecyclePersistentCheckpoints struct {
+	driver.Store
+	driver.WorkflowCheckpointStore
+}
+
+func (lifecyclePersistentCheckpoints) Persistent() bool { return true }
+
+type workflowLifecycleRuntime struct {
+	store    driver.Store
+	lease    driver.ActiveLease
+	service  *Service
+	ontology *Ontology
+}
+
+func newWorkflowLifecycleRuntime(t *testing.T, engine string) *workflowLifecycleRuntime {
+	t.Helper()
+	ctx := context.Background()
+	var store driver.Store
+	var err error
+	switch engine {
+	case "memory":
+		store = memory.New()
+	case "sqlite":
+		store, err = (sqlite.Driver{}).Open(ctx, driver.Config{DSN: filepath.Join(t.TempDir(), "workflow-lifecycle.db")})
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("unknown workflow-lifecycle engine %q", engine)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	lease, err := store.Lease(ctx, "workflow-lifecycle-test", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lease.Release(context.Background()) })
+	ot := NewOntology(nil)
+	runtime := &workflowLifecycleRuntime{store: store, lease: lease, ontology: ot}
+	runtime.installWorkflow(t)
+	return runtime
+}
+
+func (r *workflowLifecycleRuntime) installWorkflow(t *testing.T) {
+	t.Helper()
+	checkpoints, err := driver.RequireWorkflowCheckpointStore(r.store, r.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkpoints.WorkflowCheckpointLifetime() == driver.CheckpointLifetimeProcess {
+		checkpoints = lifecyclePersistentCheckpoints{r.store, checkpoints}
+	}
+	state, err := pluginhost.NewWorkflowRuntimeState(checkpoints, r.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := workflowplugin.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := r.store.Meta(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.service = New(r.store, r.lease, pipeline.New(r.store, r.lease, pipeline.WithOntology(r.ontology)),
+		WithOntology(r.ontology),
+		WithWorkflow(provider.WithIdentity(workflowplugin.Alias, "default", meta.Incarnation)),
+	)
+}
+
+func lifecycleWorkflowRequest() workflowplugin.InvokeRequest {
+	return workflowplugin.InvokeRequest{
+		Template: "workflow-lifecycle",
+		Project:  "local",
+		Mode:     "ephemeral",
+		Checklist: []workflowplugin.ChecklistItem{
+			{Label: "first", Title: "first native item"},
+			{Label: "second", Title: "second native item"},
+		},
+	}
+}
+
+func lifecycleWorkflowCheckpoint(t *testing.T, store driver.Store) driver.Checkpoint {
+	t.Helper()
+	checkpoint, ok := store.(driver.CheckpointStore)
+	if !ok {
+		t.Fatal("store lacks checkpoint capability")
+	}
+	value, err := checkpoint.LoadCheckpoint(context.Background(), "plugin/workflow/default/durable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
 
 // The hook advances the actual core Head after the provider has consulted the
 // source and before it attempts the SQLite checkpoint CAS.
@@ -40,7 +139,7 @@ func (w interleavedTerminalWriter) ApplyClaimNextEmpty(ctx context.Context, by m
 
 func TestScopedTerminalClaimNextFencesLateWorkflowCandidate(t *testing.T) {
 	ctx := t.Context()
-	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	rt := newWorkflowLifecycleRuntime(t, "sqlite")
 	s := rt.service
 	before, err := rt.store.Meta(ctx)
 	if err != nil {
@@ -56,7 +155,7 @@ func TestScopedTerminalClaimNextFencesLateWorkflowCandidate(t *testing.T) {
 	members := map[string]bool{}
 	var late string
 	s.writer = interleavedTerminalWriter{writer, func() {
-		run, err := s.workflowProvider().Invoke(ctx, anonymous, rollbackWorkflowRequest(), meta(t))
+		run, err := s.workflowProvider().Invoke(ctx, anonymous, lifecycleWorkflowRequest(), meta(t))
 		if err != nil || len(run.Items) != 2 {
 			t.Fatalf("late workflow invocation: %v, %v", run, err)
 		}
@@ -104,7 +203,7 @@ func (r changedWorkflowHead) CheckWorkflowLifecycle(ctx context.Context, project
 
 func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing.T) {
 	ctx := context.Background()
-	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	rt := newWorkflowLifecycleRuntime(t, "sqlite")
 	// Composition's workflow runtime adapter supports joint tx.apply staging.
 	checkpoints, err := driver.RequireWorkflowCheckpointStore(rt.store, rt.lease)
 	if err != nil {
@@ -164,7 +263,7 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 		t.Fatalf("pre-import queue receipt: found=%v replay=%v error=%v", found, replayedEmpty, err)
 	}
 	writeSource("allowed", model.OpCreate)
-	req := rollbackWorkflowRequest()
+	req := lifecycleWorkflowRequest()
 	req.Checklist = []workflowplugin.ChecklistItem{{Label: "only", Title: "guarded", Type: "issue"}}
 	invoked, err := s.WorkflowInvoke(ctx, anonymous, req, meta(t))
 	if err != nil {
@@ -197,7 +296,7 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 	if err != nil || !receiptFound || replayedNull == nil || !replayedNull.Replayed || !replayedNull.NullResult {
 		t.Fatalf("historical empty receipt: %+v found=%v error=%v", replayedNull, receiptFound, err)
 	}
-	before := rollbackCheckpoint(t, rt.store)
+	before := lifecycleWorkflowCheckpoint(t, rt.store)
 	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
 	wantCode(t, err, "ontology_guard_failed")
 	_, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
@@ -206,11 +305,11 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 	wantCode(t, err, "ontology_guard_failed")
 	_, err = s.ClaimNextWithOutcome(ctx, anonymous, queue, queueMeta)
 	wantCode(t, err, "unsupported")
-	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+	if !reflect.DeepEqual(before, lifecycleWorkflowCheckpoint(t, rt.store)) {
 		t.Fatal("refusal persisted a workflow mutation or receipt")
 	}
 	rename("allowed")
-	before = rollbackCheckpoint(t, rt.store)
+	before = lifecycleWorkflowCheckpoint(t, rt.store)
 	WithWorkflowOntologySource(StaticOntologySource(sourceRef), true)(s)
 	ready(0)
 	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
@@ -223,7 +322,7 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, claimMeta)
 	wantCode(t, err, "ontology_guard_failed")
 	s.authorizationInstalled = nil
-	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+	if !reflect.DeepEqual(before, lifecycleWorkflowCheckpoint(t, rt.store)) {
 		t.Fatal("missing tracked permission observation published a mutation")
 	}
 	ready(1)
@@ -235,11 +334,11 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 	_, err = s.ClaimWithOutcome(ctx, anonymous, ClaimRequest{ID: ref}, selectedMeta)
 	wantCode(t, err, "ontology_guard_failed")
 	rename("allowed")
-	before = rollbackCheckpoint(t, rt.store)
+	before = lifecycleWorkflowCheckpoint(t, rt.store)
 	resolver := changedWorkflowHead{workflowCoreResolver: &workflowCoreResolver{service: s, principal: anonymous}, advance: func() { writeSource("updated guard", model.OpPatch) }}
 	_, err = s.workflowProvider().ClaimWithResolver(ctx, anonymous, ref, claimMeta, resolver)
 	wantCode(t, err, "write_conflict")
-	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+	if !reflect.DeepEqual(before, lifecycleWorkflowCheckpoint(t, rt.store)) {
 		t.Fatal("stale ontology head published a checkpoint")
 	}
 	ready(0)
@@ -261,11 +360,11 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 		}
 	}
 	writeSource("different while active", model.OpPatch)
-	before = rollbackCheckpoint(t, rt.store)
+	before = lifecycleWorkflowCheckpoint(t, rt.store)
 	_, err = s.CloseWithOutcome(ctx, anonymous, CloseRequest{ID: ref}, closeMeta)
 	wantCode(t, err, "ontology_guard_failed")
 	checkReplay(claimed.Commit)
-	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+	if !reflect.DeepEqual(before, lifecycleWorkflowCheckpoint(t, rt.store)) {
 		t.Fatal("active replay or refused close published a mutation")
 	}
 	writeSource("updated guard", model.OpPatch)
@@ -274,7 +373,7 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 		t.Fatal(err)
 	}
 	writeSource("different after completion", model.OpPatch)
-	before = rollbackCheckpoint(t, rt.store)
+	before = lifecycleWorkflowCheckpoint(t, rt.store)
 	// Run completion erases operational claim data. The terminal receipt
 	// preserves all other public commit fields, including the original item
 	// revision. A subsequent claimNext must return that exact response.
@@ -285,14 +384,14 @@ func TestMarkedProviderLifecycleFencesSelectionReplayAndEmptyFallback(t *testing
 	if err != nil || !bytes.Equal(mustJSON(t, closedAgain.Commit), mustJSON(t, closed.Commit)) {
 		t.Fatalf("replayed close commit=%+v want %+v error=%v", closedAgain.Commit, closed.Commit, err)
 	}
-	if !reflect.DeepEqual(before, rollbackCheckpoint(t, rt.store)) {
+	if !reflect.DeepEqual(before, lifecycleWorkflowCheckpoint(t, rt.store)) {
 		t.Fatal("terminal replay published a second mutation")
 	}
 }
 
 func TestProviderBlockerUsesPinnedOntologyWhileRuntimeRefreshIsPending(t *testing.T) {
 	ctx := context.Background()
-	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	rt := newWorkflowLifecycleRuntime(t, "sqlite")
 	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
 	rt.service.workflowOntologySource = StaticOntologySource(sourceRef)
 	blocker := model.RefByID("ordinary-blocker", model.Natural64(0))
@@ -344,7 +443,7 @@ func TestProviderBlockerUsesPinnedOntologyWhileRuntimeRefreshIsPending(t *testin
 
 func TestReadyAndClaimUsePublishedRulesBeforeRefresh(t *testing.T) {
 	ctx := context.Background()
-	rt := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	rt := newWorkflowLifecycleRuntime(t, "sqlite")
 	sourceRef := model.RefByID("ontology/workflow-test", model.Natural64(0))
 	locate := StaticOntologySource(sourceRef)
 	WithWorkflowOntologySource(locate, false)(rt.service)
@@ -391,7 +490,7 @@ func TestReadyAndClaimUsePublishedRulesBeforeRefresh(t *testing.T) {
 	}
 	old := create(1, false)
 	low, high := create(3, true), create(9, true)
-	invoke := rollbackWorkflowRequest()
+	invoke := lifecycleWorkflowRequest()
 	invoke.Checklist = []workflowplugin.ChecklistItem{
 		{Label: "old", Title: "Old workflow member", Type: "issue", Fields: fields(2, false)},
 		{Label: "new", Title: "New workflow member", Type: "issue", Fields: fields(6, true)},
@@ -469,7 +568,7 @@ func TestReadyAndClaimUsePublishedRulesBeforeRefresh(t *testing.T) {
 
 func TestIndexedScopeReadyUsesTheInstalledCheckpointNamespace(t *testing.T) {
 	ctx := t.Context()
-	runtime := newRollbackWindowRuntime(t, "sqlite", false, nil)
+	runtime := newWorkflowLifecycleRuntime(t, "sqlite")
 	checkpoints, err := driver.RequireWorkflowCheckpointStore(runtime.store, runtime.lease)
 	if err != nil {
 		t.Fatal(err)
@@ -515,7 +614,7 @@ func TestRegisteredProviderNodeRequiresCurrentOwnedCheckpoint(t *testing.T) {
 	for _, owner := range []model.PrincipalRef{anonymous, {Kind: "user", ID: "owner"}} {
 		t.Run(owner.Kind, func(t *testing.T) {
 			ctx := t.Context()
-			rt := newRollbackWindowRuntime(t, "memory", false, nil)
+			rt := newWorkflowLifecycleRuntime(t, "memory")
 			cp, err := driver.RequireWorkflowCheckpointStore(rt.store, rt.lease)
 			if err != nil {
 				t.Fatal(err)
@@ -540,7 +639,7 @@ func TestRegisteredProviderNodeRequiresCurrentOwnedCheckpoint(t *testing.T) {
 				}
 				return nil
 			}))
-			req := rollbackWorkflowRequest()
+			req := lifecycleWorkflowRequest()
 			req.Checklist = req.Checklist[:1]
 			invoked, err := s.WorkflowInvoke(ctx, owner, req, meta(t))
 			if err != nil {

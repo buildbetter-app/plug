@@ -34,7 +34,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/core/scopeclosure"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
@@ -147,16 +146,8 @@ type Config struct {
 	DefaultScope *model.ScopeSelector
 	Address      string
 	UI           bool
-	// RollbackWindow refuses newly created user-content kinds without an
-	// actual canonical reverse Beads mapping. It defaults to false and is a
-	// prepared switch-day control; it is never enabled by a live action here.
-	RollbackWindow bool
-	// ReverseConverter owns executable reverse mappings. The same instance is
-	// used by Runtime.ConvertReverse and both write guards.
-	// Nil selects canonical built-ins; YAML/RPC cannot register a mapping.
-	ReverseConverter *reverseconverter.Converter
-	AuthMode         string
-	Auth             authn.Config
+	AuthMode     string
+	Auth         authn.Config
 	// OIDC enables the existing OIDC provider. Its SessionStore is owned by
 	// composition and is replaced with the selected SQLite/PostgreSQL store;
 	// the typed config is not parsed from .plug/config.yaml yet.
@@ -255,7 +246,6 @@ type Runtime struct {
 	Projections          *coreevents.ProjectionRegistry
 	Dispatcher           *coreevents.Dispatcher
 	ProjectionStatus     coreevents.ProjectionStatusReader
-	reverseConverter     *reverseconverter.Converter
 	coverageRefreshCache *scopemigration.CoverageRefreshCache
 	archiveManager       *restore.Manager
 	restoreImport        *restoreImportAdapter
@@ -292,12 +282,6 @@ type runtimeSigningKeys struct {
 
 // LeaseRenewed reports whether this runtime has completed a successful renewal.
 func (r *Runtime) LeaseRenewed() bool { return r.renewed.Load() }
-
-// ConvertReverse uses the same immutable converter that controls this runtime's
-// write admission. The default converter refuses native workflow content.
-func (r *Runtime) ConvertReverse(dump reverseconverter.Dump) (reverseconverter.Result, error) {
-	return r.reverseConverter.Convert(dump)
-}
 
 // Open builds one core, registry, collaboration manager and watch manager.
 // It does not bind a listener; Listen is the explicit network boundary.
@@ -1202,11 +1186,8 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 	r.ontologyRuntime = ontologyRuntime
 	eventProvider := &runtimeEventProvider{}
 	nativeValidatorCount := 0
-	r.reverseConverter = config.ReverseConverter
 	writerOptions := []pipeline.Option{
 		pipeline.WithOntology(ontology),
-		pipeline.WithRollbackWindow(config.RollbackWindow),
-		pipeline.WithReverseConverter(r.reverseConverter),
 	}
 	identity, err := service.BindNodeIdentity(r.ctx, r.Store, meta.Incarnation)
 	if err != nil {
@@ -1305,8 +1286,6 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 		service.WithOntology(ontology),
 		service.WithWorkflowOntologySource(ontologyLocator, workflowPermissionConfigured),
 		service.WithHistoricalOntology(ontologyLocator),
-		service.WithRollbackWindow(config.RollbackWindow),
-		service.WithReverseConverter(r.reverseConverter),
 	}
 	if workflowPermissionConfigured {
 		var authorizer port.Authorizer

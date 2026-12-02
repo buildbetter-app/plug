@@ -17,7 +17,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
@@ -265,7 +264,7 @@ func requireB17Null(t *testing.T, raw json.RawMessage) {
 	}
 }
 
-func TestB17ArchiveStoredNullReverseConversionAndRestore(t *testing.T) {
+func TestB17ArchiveStoredNullRestore(t *testing.T) {
 	data := b17NullArchive(t)
 	archive, e := dumpformat.Read(bytes.NewReader(data))
 	if e != nil {
@@ -275,31 +274,6 @@ func TestB17ArchiveStoredNullReverseConversionAndRestore(t *testing.T) {
 	row := archive.Records("bead")[0]
 	md, _ := json.Marshal(row.Body["metadata"])
 	requireB17Null(t, md)
-	t.Run("AdmittedReverseConverter", func(t *testing.T) {
-		dump, e := reverseconverter.ReadBytes(data)
-		if e != nil {
-			t.Fatal(e)
-		}
-		result, e := reverseconverter.Convert(dump)
-		if e != nil {
-			t.Fatalf("reverse converter archive data: %v", e)
-		}
-		for _, line := range bytes.Split(bytes.TrimSpace(result.JSONL), []byte{'\n'}) {
-			var issue struct {
-				ID       string          `json:"id"`
-				Metadata json.RawMessage `json:"metadata"`
-			}
-			if e := json.Unmarshal(line, &issue); e != nil {
-				t.Fatal(e)
-			}
-			if issue.ID == row.ID {
-				requireB17Null(t, issue.Metadata)
-				t.Logf("B17 reverse JSONL data=%s; no external importer/readback claimed", issue.Metadata)
-				return
-			}
-		}
-		t.Fatal("reverse converter omitted issue")
-	})
 	for _, name := range []string{"memory", "sqlite"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
@@ -391,31 +365,6 @@ func TestB17SupportedOfflineStoredNullRestoreAndReverse(t *testing.T) {
 	}
 	verification := converterroundtrip.Verification{
 		ArchiveSHA256: archiveSHA, DerivedSHA256: derivedSHA,
-	}
-	dump, err := reverseconverter.ReadBytes(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	converted, err := reverseconverter.Convert(dump)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, line := range bytes.Split(bytes.TrimSpace(converted.JSONL), []byte{'\n'}) {
-		var issue struct {
-			ID       string          `json:"id"`
-			Metadata json.RawMessage `json:"metadata"`
-		}
-		if err := json.Unmarshal(line, &issue); err != nil {
-			t.Fatal(err)
-		}
-		if issue.ID == id {
-			requireB17Null(t, issue.Metadata)
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("reverse converter omitted supported B17 bead")
 	}
 	for _, name := range []string{"memory", "sqlite"} {
 		t.Run(name, func(t *testing.T) {

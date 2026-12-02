@@ -1,6 +1,8 @@
 load("@rules_go//go:def.bzl", "go_test")
 load("//internal/server/pluginbuild:test_sdk.bzl", "test_go_sdk")
 
+exports_files(["native_testdata/protocol.json"], visibility = ["//tools/lexicon:__pkg__"])
+
 test_go_sdk(
     name = "test_go_sdk",
     testonly = True,

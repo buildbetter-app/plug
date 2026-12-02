@@ -890,7 +890,7 @@ func s4FullSource(t *testing.T, pub ed25519.PublicKey, key ed25519.PrivateKey) (
 }
 
 func s4NativeConfig(dsn string) []byte {
-	return []byte(fmt.Sprintf("driver: sqlite\ndsn: %s\nlisten: 127.0.0.1:0\nproject: pl\nrollback_window: false\n", dsn))
+	return []byte(fmt.Sprintf("driver: sqlite\ndsn: %s\nlisten: 127.0.0.1:0\nproject: pl\n", dsn))
 }
 
 func s4SealSeed(t *testing.T, dir, original string) (string, string) {

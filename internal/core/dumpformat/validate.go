@@ -323,7 +323,7 @@ func readArchiveMembers(input io.Reader, data []byte, sha string, nativeDeltaAtt
 	if identity || cutover {
 		return nil, fmt.Errorf("node identity registry requires plug-native-store scope")
 	}
-	if _, present := members[NativeAllocatorMember]; present || manifest.NativeAllocatorProfile != "" || manifest.NativeAllocatorDigest != "" || manifest.NativeReverseProjection != nil {
+	if _, present := members[NativeAllocatorMember]; present || manifest.NativeAllocatorProfile != "" || manifest.NativeAllocatorDigest != "" {
 		return nil, fmt.Errorf("native allocator snapshot requires plug-native-store scope")
 	}
 	config := configEntrySource{data: members[SourceConfigMember], accounting: configAccounting{decoded: decodeWork}, bounded: nativeDeltaAttachment}
@@ -398,7 +398,7 @@ func allowedMember(name string) bool {
 func validateNativeArchive(manifest Manifest, members map[string][]byte, paths []string) error {
 	if manifest.Format != Format || manifest.Schema != 1 || manifest.Scope != "plug-native-store" ||
 		manifest.NativeStoreID == "" || manifest.NativeIncarnation == "" || manifest.NativeHead == "" ||
-		manifest.NativeDigest == "" || manifest.NativeReverseProjection != nil || manifest.RecordCount < 0 || manifest.VersionCount < 0 || manifest.ChangesetCount < 0 {
+		manifest.NativeDigest == "" || manifest.RecordCount < 0 || manifest.VersionCount < 0 || manifest.ChangesetCount < 0 {
 		return fmt.Errorf("unsupported native archive manifest")
 	}
 	if manifest.History != "full" && manifest.History != "head" {

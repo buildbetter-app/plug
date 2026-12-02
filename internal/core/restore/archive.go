@@ -110,21 +110,22 @@ type nativeRecord struct {
 	Body     json.RawMessage `json:"body"`
 }
 
-// nativeReverseEvidence is the durable converter evidence retained in the
+// nativeRestoreEvidence is the durable import evidence retained in the
 // restore/archive record. Native dumps copy only blobs named by this ledger,
 // which keeps ordinary native backups compact while preserving the exact
-// content-addressed source envelope needed by reverse conversion.
-type nativeReverseEvidence struct {
-	ArchiveSHA256           string                              `json:"archive_sha256"`
-	DerivedSHA256           string                              `json:"derived_sha256"`
-	Profile                 string                              `json:"profile"`
-	Members                 map[string]dumpformat.File          `json:"members"`
-	NativeCaptureFiles      map[string]dumpformat.File          `json:"native_capture_files,omitempty"`
-	NativeDecodedLimitBytes uint64                              `json:"native_decoded_limit_bytes,omitempty"`
-	SourceStore             string                              `json:"source_store"`
-	NativeIncarnation       string                              `json:"native_incarnation,omitempty"`
-	HistoryBinding          *dumpformat.HistoryBindingEvidence  `json:"history_binding,omitempty"`
-	ReverseOriginLoss       *dumpformat.NativeReverseOriginLoss `json:"reverse_origin_loss,omitempty"`
+// content-addressed source envelope used by forward import recovery.
+type nativeRestoreEvidence struct {
+	ArchiveSHA256           string                             `json:"archive_sha256"`
+	DerivedSHA256           string                             `json:"derived_sha256"`
+	Profile                 string                             `json:"profile"`
+	Members                 map[string]dumpformat.File         `json:"members"`
+	NativeCaptureFiles      map[string]dumpformat.File         `json:"native_capture_files,omitempty"`
+	NativeDecodedLimitBytes uint64                             `json:"native_decoded_limit_bytes,omitempty"`
+	SourceStore             string                             `json:"source_store"`
+	NativeIncarnation       string                             `json:"native_incarnation,omitempty"`
+	HistoryBinding          *dumpformat.HistoryBindingEvidence `json:"history_binding,omitempty"`
+	// Retain historical loss data when rebinding this record to a new incarnation.
+	LegacyOriginLoss json.RawMessage `json:"reverse_origin_loss,omitempty"`
 }
 
 func archiveDigest(paths []string, members map[string][]byte) string {
@@ -160,18 +161,6 @@ func (e *ArchiveTooLargeError) Error() string {
 // Dump captures one immutable reader snapshot and returns a deterministic
 // plug-dump/1 tar. A caller may page the returned bytes at the RPC boundary.
 func Dump(ctx context.Context, store driver.Store, history string) ([]byte, dumpformat.Manifest, error) {
-	return dump(ctx, store, history, true)
-}
-
-// DumpReverseHead captures the current records, allocator state, and retained
-// source evidence for an offline reverse trial. Native head restore publishes
-// those records and discards source version history, so this export uses an
-// empty versions member.
-func DumpReverseHead(ctx context.Context, store driver.Store) ([]byte, dumpformat.Manifest, error) {
-	return dump(ctx, store, "head", false)
-}
-
-func dump(ctx context.Context, store driver.Store, history string, includeVersions bool) ([]byte, dumpformat.Manifest, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, dumpformat.Manifest{}, err
 	}
@@ -186,10 +175,10 @@ func dump(ctx context.Context, store driver.Store, history string, includeVersio
 		return nil, dumpformat.Manifest{}, err
 	}
 	defer source.reader.Close()
-	return dumpFromSource(ctx, store, source, history, includeVersions)
+	return dumpFromSource(ctx, store, source, history)
 }
 
-func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSource, history string, includeVersions bool) ([]byte, dumpformat.Manifest, error) {
+func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSource, history string) ([]byte, dumpformat.Manifest, error) {
 	meta, reader, allocatorData := source.meta, source.reader, source.allocatorData
 	materialBytes := int64(len(allocatorData))
 	admit := func(n int64) error {
@@ -242,39 +231,28 @@ func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSo
 		}
 	}
 
-	// A converter restore retains its source envelope and referenced members as
-	// content-addressed blobs. Carry those exact blobs into a native backup so
-	// a later native restore can satisfy the same authenticated reverse path.
-	// Missing blobs are deliberately omitted for compatibility with older
-	// native-only backups. Their restore remains valid, and reverse retains its
-	// typed invalid_source_evidence refusal instead of inventing provenance.
-	reverseBlobs, err := nativeReverseEvidenceBlobs(ctx, reader, records, importTime != "", admit)
+	// Carry content-addressed source evidence into native backups for import recovery.
+	evidenceBlobs, err := nativeRestoreEvidenceBlobs(ctx, reader, records, importTime != "", admit)
 	if err != nil {
 		return nil, dumpformat.Manifest{}, err
 	}
 
-	var versions []driver.Version
-	var changesets []model.Changeset
-	if includeVersions || epoch != nil {
-		versions, changesets, err = nativeDumpHistory(ctx, reader, meta, history, records, history == "head" && epoch == nil, admit)
-		if err != nil {
-			return nil, dumpformat.Manifest{}, err
-		}
+	versions, changesets, err := nativeDumpHistory(ctx, reader, meta, history, records, history == "head" && epoch == nil, admit)
+	if err != nil {
+		return nil, dumpformat.Manifest{}, err
 	}
 
 	members := map[string][]byte{}
 	if err := appendNodeIdentity(ctx, store, reader, epoch, records, members, history == "full", versions, changesets); err != nil {
 		return nil, dumpformat.Manifest{}, err
 	}
-	if epoch != nil && includeVersions {
+	if epoch != nil {
 		var retained []byte
 		versions, changesets, retained, err = dumpMarkedHistory(ctx, store, meta, history, epoch.Revision, records, versions, changesets)
 		if err != nil {
 			return nil, dumpformat.Manifest{}, err
 		}
 		members[dumpformat.NativeMarkedHistoryMember] = retained
-	} else if !includeVersions {
-		versions, changesets = nil, nil
 	} else if history == "head" {
 		versions, err = latestNativeVersions(versions)
 		if err != nil {
@@ -287,7 +265,7 @@ func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSo
 	// Recheck the encoded member sizes. In particular, retained versions encode
 	// byte slices as base64, and rebinding can expand a current record.
 	encodedBytes := int64(len(allocatorData))
-	for _, blob := range reverseBlobs {
+	for _, blob := range evidenceBlobs {
 		encodedBytes += int64(len(blob))
 	}
 	for _, member := range members {
@@ -328,14 +306,14 @@ func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSo
 	members["changesets.ndjson"] = changesetData.Bytes()
 	members[dumpformat.NativeAllocatorMember] = allocatorData
 	// A marked archive carries its checkpoint inside its cutover history member.
-	if source.workflowCheckpoint != nil && (epoch == nil || !includeVersions) {
+	if source.workflowCheckpoint != nil && epoch == nil {
 		checkpointData, checkpointErr := dumpformat.EncodeNativeWorkflowCheckpoint(*source.workflowCheckpoint)
 		if checkpointErr != nil {
 			return nil, dumpformat.Manifest{}, checkpointErr
 		}
 		members[dumpformat.NativeWorkflowCheckpointMember] = checkpointData
 	}
-	for digest, data := range reverseBlobs {
+	for digest, data := range evidenceBlobs {
 		members["blobs/"+digest] = data
 	}
 	paths := make([]string, 0, len(members)+1)
@@ -364,8 +342,8 @@ func dumpFromSource(ctx context.Context, store driver.Store, source nativeDumpSo
 
 func bindNativeDumpRecord(record *nativeRecord, meta driver.Meta, historyBinding *dumpformat.HistoryBindingEvidence, importTime string) {
 	if historyBinding != nil && record.Ref.ID == "restore/archive" {
-		var evidence nativeReverseEvidence
-		if json.Unmarshal(record.Body, &evidence) == nil && hasConverterReverseEvidence(evidence) {
+		var evidence nativeRestoreEvidence
+		if json.Unmarshal(record.Body, &evidence) == nil && hasRetainedImportEvidence(evidence) {
 			evidence.HistoryBinding = historyBinding
 			evidence.NativeIncarnation = meta.Incarnation
 			if body, err := json.Marshal(evidence); err == nil {
@@ -605,8 +583,8 @@ func latestNativeVersions(versions []driver.Version) ([]driver.Version, error) {
 	return versions, nil
 }
 
-func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, records []nativeRecord, sourceSnapshot bool, admit func(int64) error) (map[string][]byte, error) {
-	digests, joined := nativeReverseEvidenceDigests(records, sourceSnapshot)
+func nativeRestoreEvidenceBlobs(ctx context.Context, reader driver.Reader, records []nativeRecord, sourceSnapshot bool, admit func(int64) error) (map[string][]byte, error) {
+	digests, joined := nativeRestoreEvidenceDigests(records, sourceSnapshot)
 	if sourceSnapshot && len(digests) == 0 {
 		return nil, fmt.Errorf("native source snapshot lacks its original archive evidence")
 	}
@@ -659,18 +637,18 @@ func nativeReverseEvidenceBlobs(ctx context.Context, reader driver.Reader, recor
 	return result, nil
 }
 
-func nativeReverseEvidenceDigests(records []nativeRecord, sourceSnapshot bool) (map[string]bool, bool) {
+func nativeRestoreEvidenceDigests(records []nativeRecord, sourceSnapshot bool) (map[string]bool, bool) {
 	digests := map[string]bool{}
 	joined := false
 	for _, record := range records {
 		if record.Ref.ID != "restore/archive" {
 			continue
 		}
-		var evidence nativeReverseEvidence
+		var evidence nativeRestoreEvidence
 		if json.Unmarshal(record.Body, &evidence) != nil {
 			continue
 		}
-		if !sourceSnapshot && !hasConverterReverseEvidence(evidence) {
+		if !sourceSnapshot && !hasRetainedImportEvidence(evidence) {
 			continue
 		}
 		if len(evidence.NativeCaptureFiles) != 0 && strings.HasPrefix(evidence.SourceStore, "merge-") {
@@ -693,12 +671,9 @@ func nativeReverseEvidenceDigests(records []nativeRecord, sourceSnapshot bool) (
 	return digests, joined
 }
 
-func hasConverterReverseEvidence(evidence nativeReverseEvidence) bool {
-	// Native capture-set evidence belongs to the native history recovery
-	// contract. A joined source-plane import is the one native form that also
-	// has a converter reverse path. Its aggregate store is the authenticated
-	// merge namespace. Keep single-source native backups on the P23 refusal
-	// boundary, and retain only the joined capture ledger for that reverse path.
+func hasRetainedImportEvidence(evidence nativeRestoreEvidence) bool {
+	// The joined import ledger is retained here. Single-source native capture
+	// recovery uses its own retained history evidence.
 	if len(evidence.NativeCaptureFiles) != 0 {
 		return strings.HasPrefix(evidence.SourceStore, "merge-")
 	}
@@ -713,11 +688,13 @@ func hasConverterReverseEvidence(evidence nativeReverseEvidence) bool {
 	return false
 }
 
+const nativeImportBindingID = "instance_config/restore-import/binding"
+
 func nativeDumpImportEvidence(ctx context.Context, reader driver.Reader, records []nativeRecord, checkpointPresent bool) (*dumpformat.HistoryBindingEvidence, string, error) {
 	var importBody, commitBody []byte
 	for _, row := range records {
 		switch row.Ref.ID {
-		case reverseImportBindingID:
+		case nativeImportBindingID:
 			importBody = row.Body
 		case driver.SourcePlaneCommitRecordID:
 			commitBody = row.Body
@@ -1215,7 +1192,7 @@ func (m *Manager) captureDumpSnapshot(ctx context.Context, history string, pageS
 		return dumpSnapshot{}, err
 	}
 	defer source.reader.Close()
-	data, _, err := dumpFromSource(ctx, m.store, source, history, true)
+	data, _, err := dumpFromSource(ctx, m.store, source, history)
 	if err == nil {
 		return dumpSnapshot{data: data, size: int64(len(data)), history: history, pageSize: pageSize, digest: memberDigest(data)}, nil
 	}
@@ -1239,15 +1216,15 @@ func (m *Manager) streamHeadDump(ctx context.Context, source nativeDumpSource, p
 	}()
 	hash := sha256.New()
 	out := io.MultiWriter(file, hash)
-	if _, err := writeNativeHeadFromSource(ctx, m.store, source, out, MaxReverseArchiveBytes, MaxReverseArchiveBytes, MaxReverseArchiveBytes, true); err != nil {
+	if _, err := writeNativeHeadFromSource(ctx, m.store, source, out); err != nil {
 		return dumpSnapshot{}, err
 	}
 	info, err := file.Stat()
 	if err != nil {
 		return dumpSnapshot{}, err
 	}
-	if info.Size() > MaxReverseArchiveBytes {
-		return dumpSnapshot{}, &ArchiveTooLargeError{ArchiveBytes: info.Size(), LimitBytes: MaxReverseArchiveBytes}
+	if info.Size() > dumpformat.MaxNativeHeadArchiveBytes {
+		return dumpSnapshot{}, &ArchiveTooLargeError{ArchiveBytes: info.Size(), LimitBytes: dumpformat.MaxNativeHeadArchiveBytes}
 	}
 	keep = true
 	return dumpSnapshot{file: file, size: info.Size(), history: "head", pageSize: pageSize, digest: hex.EncodeToString(hash.Sum(nil))}, nil
@@ -1487,7 +1464,7 @@ func (m *Manager) ChunkAs(ctx context.Context, principal model.PrincipalRef, id 
 	}
 	limit := int64(maxDumpBytes)
 	if session.nativeHead {
-		limit = MaxReverseArchiveBytes
+		limit = dumpformat.MaxNativeHeadArchiveBytes
 	}
 	if session.bytesReceived+int64(len(chunk)) > limit {
 		return RestoreStatus{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: "restore archive is too large"}}
@@ -1604,7 +1581,8 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 	var archiveBytes []byte
 	var streamed *dumpformat.NativeHeadStream
 	var archive *dumpformat.Archive
-	if session.nativeHead && session.spool != nil && session.bytesReceived > int64(maxDumpBytes) {
+	largeNativeHead := session.nativeHead && session.spool != nil && session.bytesReceived > int64(maxDumpBytes)
+	if largeNativeHead {
 		streamed, err = dumpformat.ReadNativeHeadStream(ctx, io.NewSectionReader(session.spool, 0, session.bytesReceived), session.bytesReceived)
 		if streamed != nil {
 			archive = streamed.Archive
@@ -1633,7 +1611,12 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 		return m.fail(id, err)
 	}
 	if err != nil {
-		return m.fail(id, &model.Error{Data: model.ErrorData{Code: "restore_checksum_failed", Hint: err.Error()}})
+		modelErr := &model.Error{Data: model.ErrorData{Code: "restore_checksum_failed", Hint: err.Error()}}
+		var limit *driver.ReverseJSONLimitError
+		if largeNativeHead && errors.As(err, &limit) {
+			return m.fail(id, fmt.Errorf("%w: %w", modelErr, err))
+		}
+		return m.fail(id, modelErr)
 	}
 	manifest := archive.Manifest()
 	if historyMode == driver.RestoreHistoryModeFull && manifest.Scope == "plug-native-store" && manifest.History != "full" {
@@ -1841,11 +1824,15 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		records, err = streamNativeRecordInventory(ctx, streamed)
 	}
 	if err != nil {
-		var limit *driver.ReverseJSONLimitError
-		if restoreInterrupted(err) || streamed != nil && errors.As(err, &limit) {
+		if restoreInterrupted(err) {
 			return model.Changeset{}, err
 		}
-		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		modelErr := &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		var limit *driver.ReverseJSONLimitError
+		if streamed != nil && errors.As(err, &limit) {
+			return model.Changeset{}, fmt.Errorf("%w: %w", modelErr, err)
+		}
+		return model.Changeset{}, modelErr
 	}
 	var replay *markedReplay
 	if _, marked := archive.Manifest().Files[dumpformat.NativeMarkedHistoryMember]; marked {
@@ -1879,7 +1866,7 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		}
 	}
 	manifest := archive.Manifest()
-	checkpoint, checkpointBound, expansion, err := m.prepareNativeRestoreAttachments(ctx, archive, records, streamed)
+	checkpoint, checkpointBound, err := m.prepareNativeRestoreAttachments(ctx, archive, records, streamed)
 	if err != nil {
 		if restoreInterrupted(err) {
 			return model.Changeset{}, err
@@ -2022,11 +2009,8 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		}
 	}
 	publish := func(record driver.Record) error {
-		if err := expansion.expand(&record); err != nil {
-			return &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
-		}
 		if archive.Native() && replay == nil {
-			if err := rebindNativeReverseEvidence(&record, prepared.Incarnation, reboundEnvelopeDigest); err != nil {
+			if err := rebindNativeRestoreEvidence(&record, prepared.Incarnation, reboundEnvelopeDigest); err != nil {
 				return &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
 			}
 		}
@@ -2040,7 +2024,7 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		if err := recordTx.UseNativeRestoreRecordSpool(ctx, recordSpool); err != nil {
 			return model.Changeset{}, err
 		}
-		if err := visitNativeStreamRecords(ctx, streamed, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+		if err := visitNativeStreamRecords(ctx, streamed, dumpformat.MaxNativeHeadArchiveBytes, func(record driver.Record, _ uint64) error {
 			return publish(record)
 		}); err != nil {
 			return model.Changeset{}, err
@@ -2052,12 +2036,9 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 			}
 		}
 	}
-	if err := expansion.complete(); err != nil {
-		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
-	}
 	if streamed != nil {
 		stream, ok := tx.(driver.NativeRestoreBlobTx)
-		if blobs := reverseHeadBlobSource(streamed); blobs != nil {
+		if blobs := nativeHeadBlobSource(streamed); blobs != nil {
 			if !ok {
 				return model.Changeset{}, fmt.Errorf("%w: streamed native restore blobs", driver.ErrUnsupported)
 			}
@@ -2066,7 +2047,7 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 			}
 		}
 	} else {
-		// Native dumps may carry converter reverse evidence as content-addressed
+		// Native dumps may carry source import evidence as content-addressed
 		// blobs. Publish each authenticated blob in the same atomic restore as its
 		// records. Legacy native archives simply have no matching members here.
 		blobPaths := make([]string, 0)
@@ -2142,7 +2123,7 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 
 func streamNativeRecordInventory(ctx context.Context, stream *dumpformat.NativeHeadStream) ([]driver.Record, error) {
 	var ontology []driver.Record
-	if err := visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+	if err := visitNativeStreamRecords(ctx, stream, dumpformat.MaxNativeHeadArchiveBytes, func(record driver.Record, _ uint64) error {
 		if record.Kind == "ontology" {
 			if len(ontology) != 0 {
 				return fmt.Errorf("multiple protected ontology sources without a selected source identity")
@@ -2157,7 +2138,7 @@ func streamNativeRecordInventory(ctx context.Context, stream *dumpformat.NativeH
 		return nil, err
 	}
 	var records []driver.Record
-	if err := visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+	if err := visitNativeStreamRecords(ctx, stream, dumpformat.MaxNativeHeadArchiveBytes, func(record driver.Record, _ uint64) error {
 		if record.Kind != "ontology" {
 			validation := make([]driver.Record, 0, len(ontology)+1)
 			validation = append(validation, ontology...)
@@ -2182,7 +2163,7 @@ func checkStreamIdentityRestore(ctx context.Context, stream *dumpformat.NativeHe
 			return fmt.Errorf("head restore cannot preserve the projects-as-nodes migration seal")
 		}
 	}
-	return visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+	return visitNativeStreamRecords(ctx, stream, dumpformat.MaxNativeHeadArchiveBytes, func(record driver.Record, _ uint64) error {
 		if record.Kind != "bead" {
 			return nil
 		}
@@ -2201,7 +2182,7 @@ func checkStreamIdentityRestore(ctx context.Context, stream *dumpformat.NativeHe
 }
 
 func checkStreamHeadRestoreMigration(ctx context.Context, stream *dumpformat.NativeHeadStream) error {
-	return visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+	return visitNativeStreamRecords(ctx, stream, dumpformat.MaxNativeHeadArchiveBytes, func(record driver.Record, _ uint64) error {
 		if record.Kind != "ontology" {
 			return nil
 		}
@@ -2239,7 +2220,7 @@ func checkHeadRestoreMigration(records []driver.Record) error {
 	return nil
 }
 
-func (m *Manager) prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Archive, records []driver.Record, stream *dumpformat.NativeHeadStream) (dumpformat.NativeWorkflowCheckpoint, bool, *reverseProjectionExpansion, error) {
+func (m *Manager) prepareNativeRestoreAttachments(ctx context.Context, archive *dumpformat.Archive, records []driver.Record, stream *dumpformat.NativeHeadStream) (dumpformat.NativeWorkflowCheckpoint, bool, error) {
 	manifest := archive.Manifest()
 	var checkpoint dumpformat.NativeWorkflowCheckpoint
 	var origin *driver.SourcePlaneOriginBindingV1
@@ -2247,18 +2228,16 @@ func (m *Manager) prepareNativeRestoreAttachments(ctx context.Context, archive *
 		var err error
 		checkpoint, err = dumpformat.DecodeNativeWorkflowCheckpoint(data)
 		if err != nil {
-			return checkpoint, false, nil, err
+			return checkpoint, false, err
 		}
 		origin, err = dumpformat.NativeWorkflowCheckpointOrigin(checkpoint.Generation, checkpoint.Payload)
 		if err != nil {
-			return checkpoint, false, nil, err
+			return checkpoint, false, err
 		}
 	}
-	projection := manifest.NativeReverseProjection
-	if projection == nil && checkpoint.Generation == 0 {
-		return checkpoint, false, nil, nil
+	if checkpoint.Generation == 0 {
+		return checkpoint, false, nil
 	}
-	var attachments []driver.Record
 	var binding *driver.SourcePlaneCommitBindingV1
 	var importRecord, evidenceRecord *driver.Record
 	collect := func(record driver.Record) error {
@@ -2272,56 +2251,42 @@ func (m *Manager) prepareNativeRestoreAttachments(ctx context.Context, archive *
 				return fmt.Errorf("invalid archived source-plane commitment")
 			}
 			binding = &value
-		case reverseImportBindingID:
+		case nativeImportBindingID:
 			if origin != nil {
 				if importRecord != nil || record.Kind != "instance_config" || !record.Ref.Branch.IsZero() {
 					return fmt.Errorf("invalid archived source-plane import profile")
 				}
 				importRecord = &record
 			}
-			if projection != nil {
-				attachments = append(attachments, record)
-			}
 		case "restore/archive":
 			if origin != nil {
 				evidenceRecord = &record
-			}
-			if projection != nil {
-				attachments = append(attachments, record)
 			}
 		}
 		return nil
 	}
 	if stream != nil {
-		if err := visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+		if err := visitNativeStreamRecords(ctx, stream, dumpformat.MaxNativeHeadArchiveBytes, func(record driver.Record, _ uint64) error {
 			return collect(record)
 		}); err != nil {
-			return checkpoint, false, nil, err
+			return checkpoint, false, err
 		}
 	} else {
 		for _, record := range records {
 			if err := collect(record); err != nil {
-				return checkpoint, false, nil, err
+				return checkpoint, false, err
 			}
 		}
 	}
 	if binding != nil && origin == nil {
-		return checkpoint, false, nil, fmt.Errorf("workflow checkpoint lacks its archived source-plane origin")
+		return checkpoint, false, fmt.Errorf("workflow checkpoint lacks its archived source-plane origin")
 	}
 	if origin != nil {
 		if err := m.validateArchivedWorkflowOrigin(manifest, checkpoint, *origin, binding, importRecord, evidenceRecord); err != nil {
-			return checkpoint, false, nil, err
+			return checkpoint, false, err
 		}
 	}
-	var expansion *reverseProjectionExpansion
-	if projection != nil {
-		var err error
-		expansion, err = prepareReverseProjection(attachments, projection)
-		if err != nil {
-			return checkpoint, false, nil, err
-		}
-	}
-	return checkpoint, origin != nil, expansion, nil
+	return checkpoint, origin != nil, nil
 }
 
 func (m *Manager) validateArchivedWorkflowOrigin(manifest dumpformat.Manifest, checkpoint dumpformat.NativeWorkflowCheckpoint, origin driver.SourcePlaneOriginBindingV1, binding *driver.SourcePlaneCommitBindingV1, importRecord, evidenceRecord *driver.Record) error {
@@ -2386,7 +2351,7 @@ func (m *Manager) validateArchivedWorkflowOrigin(manifest dumpformat.Manifest, c
 }
 
 func validateSnapshotEvidence(manifest dumpformat.Manifest, profile driver.RestoreImportProfile, record *driver.Record) error {
-	var evidence nativeReverseEvidence
+	var evidence nativeRestoreEvidence
 	if record == nil || !record.Ref.Branch.IsZero() || record.Kind != "restore-archive" ||
 		json.Unmarshal(record.Body, &evidence) != nil || evidence.SourceStore != string(profile.SourceStoreID) ||
 		evidence.ArchiveSHA256 != profile.ArchiveDigest || evidence.DerivedSHA256 != profile.DerivedDigest {
@@ -2410,7 +2375,7 @@ func validateSnapshotEvidence(manifest dumpformat.Manifest, profile driver.Resto
 	return nil
 }
 
-func rebindNativeReverseEvidence(record *driver.Record, incarnation, checkpointDigest string) error {
+func rebindNativeRestoreEvidence(record *driver.Record, incarnation, checkpointDigest string) error {
 	if record.Ref.ID == driver.SourcePlaneCommitRecordID && record.Kind == "instance_config" {
 		var binding driver.SourcePlaneCommitBindingV1
 		if err := json.Unmarshal(record.Body, &binding); err != nil {
@@ -2431,7 +2396,7 @@ func rebindNativeReverseEvidence(record *driver.Record, incarnation, checkpointD
 		record.Body = body
 	}
 	if record.Ref.ID == "restore/archive" && record.Kind == "restore-archive" {
-		var evidence nativeReverseEvidence
+		var evidence nativeRestoreEvidence
 		if err := json.Unmarshal(record.Body, &evidence); err != nil {
 			return err
 		}

@@ -1,3 +1,3 @@
-# Exact paths for forward migration provenance and the retained core converter fixture.
+# Exact paths for forward migration provenance and the retained forward import fixture.
 [zones]
-provenance = ["docs/migrate-from-beads.mdx", "internal/core/dumpformat/catalog.go", "internal/core/dumpformat/records.go", "internal/core/dumpformat/validate.go", "internal/core/dumpformat/validate_test.go", "internal/core/dumpformat/merge_fixture_test.go", "internal/core/reverseconverter/reverseconverter_test.go", "internal/integration/converterroundtrip/import_test.go", "internal/core/nativeprojection/planner.go"]
+provenance = ["docs/migrate-from-beads.mdx", "internal/core/dumpformat/catalog.go", "internal/core/dumpformat/records.go", "internal/core/dumpformat/validate.go", "internal/core/dumpformat/validate_test.go", "internal/core/dumpformat/merge_fixture_test.go", "internal/integration/converterroundtrip/import_test.go", "internal/core/nativeprojection/planner.go"]

@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/memory"
@@ -138,6 +139,25 @@ func TestArchiveSpoolExpiryAndShutdown(t *testing.T) {
 	}
 	requireSpoolReleased(t, liveDump)
 	requireSpoolReleased(t, liveUpload)
+}
+
+func TestNativeHeadUploadRefusesPageOverArchiveCeiling(t *testing.T) {
+	manager, presence := spoolTestManager(t)
+	const limit = dumpformat.MaxNativeHeadArchiveBytes
+	session := &restoreSession{
+		id: "upload", hash: memberDigest([]byte("manifest")), state: "receiving", nativeHead: true,
+		bytesReceived: limit - 1, receivedPages: 1, expires: time.Now().Add(archiveSessionTTL),
+	}
+	manager.restores[session.id] = session
+	page := []byte("next")
+	_, err := manager.ChunkAs(t.Context(), model.PrincipalRef{}, session.id, 1, page, memberDigest(page), presence)
+	var refusal *model.Error
+	if !errors.As(err, &refusal) || refusal.Data.Code != "restore_violation" || refusal.Data.Hint != "restore archive is too large" {
+		t.Fatalf("oversized native upload page: %v", err)
+	}
+	if session.bytesReceived != limit-1 || session.receivedPages != 1 || session.spool != nil {
+		t.Fatal("oversized page changed the accepted native upload")
+	}
 }
 
 func TestUploadSpoolRetryAndIndeterminateFinish(t *testing.T) {

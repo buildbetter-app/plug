@@ -130,7 +130,7 @@ func nativeAncestorPlanForStream(ctx context.Context, stream *dumpformat.NativeH
 	documents := make(map[string]pipeline.Document)
 	parents := make(map[string]string)
 	var graphBytes int64
-	err := visitNativeStreamRecords(ctx, stream, MaxReverseArchiveBytes, func(record driver.Record, _ uint64) error {
+	err := visitNativeStreamRecords(ctx, stream, dumpformat.MaxNativeHeadArchiveBytes, func(record driver.Record, _ uint64) error {
 		if record.Kind != "bead" {
 			return nil
 		}

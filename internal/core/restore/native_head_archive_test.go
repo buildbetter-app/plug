@@ -50,29 +50,29 @@ func (r *generatedBlobReader) Read(dst []byte) (int, error) {
 	return n, nil
 }
 
-type reverseStreamStore struct {
+type nativeStreamStore struct {
 	driver.Store
 	blobs map[driver.Hash]generatedBlob
 	peak  int
 	reads int
 }
 
-func (s *reverseStreamStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
+func (s *nativeStreamStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
 	s.reads++
 	r, err := s.Store.Read(ctx, view)
 	if err != nil {
 		return nil, err
 	}
-	return &reverseStreamSnapshot{Reader: r, AllocatorSnapshotReader: r.(driver.AllocatorSnapshotReader), source: s}, nil
+	return &nativeStreamSnapshot{Reader: r, AllocatorSnapshotReader: r.(driver.AllocatorSnapshotReader), source: s}, nil
 }
 
-type reverseStreamSnapshot struct {
+type nativeStreamSnapshot struct {
 	driver.Reader
 	driver.AllocatorSnapshotReader
-	source *reverseStreamStore
+	source *nativeStreamStore
 }
 
-func (s *reverseStreamSnapshot) Query(ctx context.Context, q driver.Query) (driver.Page[driver.Record], error) {
+func (s *nativeStreamSnapshot) Query(ctx context.Context, q driver.Query) (driver.Page[driver.Record], error) {
 	page, err := s.Reader.Query(ctx, q)
 	if err != nil || page.NextCursor != nil {
 		return page, err
@@ -92,7 +92,7 @@ func (s *reverseStreamSnapshot) Query(ctx context.Context, q driver.Query) (driv
 	return page, nil
 }
 
-func (s *reverseStreamSnapshot) OpenBlob(_ context.Context, hash driver.Hash) (io.ReadCloser, int64, error) {
+func (s *nativeStreamSnapshot) OpenBlob(_ context.Context, hash driver.Hash) (io.ReadCloser, int64, error) {
 	blob, ok := s.source.blobs[hash]
 	if !ok {
 		return nil, 0, driver.ErrNotFound
@@ -110,7 +110,7 @@ func (r *measuredArchiveReader) ReadAt(dst []byte, off int64) (int, error) {
 	return r.ReaderAt.ReadAt(dst, off)
 }
 
-func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
+func TestNativeHeadStreamOverLegacyCap(t *testing.T) {
 	ctx := context.Background()
 	store := memory.New()
 	defer store.Close()
@@ -130,7 +130,7 @@ func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
 	}, ""); err != nil {
 		t.Fatal(err)
 	}
-	input := &reverseStreamStore{Store: store, blobs: map[driver.Hash]generatedBlob{}}
+	input := &nativeStreamStore{Store: store, blobs: map[driver.Hash]generatedBlob{}}
 	for _, value := range []byte{1, 17, 255} {
 		const size = 45 << 20
 		h := sha256.New()
@@ -140,14 +140,14 @@ func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
 		}
 		input.blobs[driver.Hash(hex.EncodeToString(h.Sum(nil)))] = generatedBlob{size, value}
 	}
-	path := filepath.Join(t.TempDir(), "reverse-head.tar")
+	path := filepath.Join(t.TempDir(), "native-head.tar")
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
 	h := sha256.New()
-	manifest, err := restore.WriteReverseHead(ctx, input, io.MultiWriter(f, h))
+	manifest, err := restore.WriteNativeHead(ctx, input, io.MultiWriter(f, h))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,32 +158,33 @@ func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
 	if info.Size() <= dumpformat.MaxArchiveBytes || input.peak == 0 || input.peak > 1<<20 {
 		t.Fatalf("archive bytes=%d peak export copy=%d", info.Size(), input.peak)
 	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := &measuredArchiveReader{ReaderAt: f}
+	stream, err := dumpformat.ReadNativeHeadStream(ctx, archive, info.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedDigest := hex.EncodeToString(h.Sum(nil))
+	if stream.Archive.SHA256() != expectedDigest {
+		t.Fatal("native stream archive digest changed")
+	}
 	target, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: filepath.Join(t.TempDir(), "target.sqlite")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer target.Close()
-	lease, err := target.Lease(ctx, "reverse-stream-test", driver.LeaseTTL)
+	lease, err := target.Lease(ctx, "native-stream-test", driver.LeaseTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer lease.Release(ctx)
 	manager := restore.NewManager(target, lease, trustedPresenceVerifier())
+	defer manager.Close()
 	principal := model.PrincipalRef{Kind: "user", ID: "restore-owner"}
-	raw, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var overflow *restore.ArchiveTooLargeError
-	_, err = manager.RestoreReverseHead(ctx, nil, restore.MaxReverseArchiveBytes+512, sha(raw), "", principal, model.WriteMeta{}, restore.Presence(presence))
-	if !errors.As(err, &overflow) || overflow.Code() != "archive_too_large" || overflow.ArchiveBytes != restore.MaxReverseArchiveBytes+512 || overflow.LimitBytes != restore.MaxReverseArchiveBytes {
-		t.Fatalf("typed restore limit differs: %v", err)
-	}
-	t.Logf("restore refusal code=%s archive bytes=%d limit bytes=%d", overflow.Code(), overflow.ArchiveBytes, overflow.LimitBytes)
-	archive := &measuredArchiveReader{ReaderAt: f}
-	_, err = manager.RestoreReverseHead(ctx, archive, info.Size(), sha(raw), hex.EncodeToString(h.Sum(nil)),
-		principal, model.WriteMeta{}, restore.Presence(presence))
-	if err != nil {
+	if err := restoreNativeHeadPages(t, ctx, manager, principal, archive, info.Size(), raw); err != nil {
 		t.Fatal(err)
 	}
 	if archive.peak == 0 || archive.peak > 4<<20 {
@@ -219,13 +220,13 @@ func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sourceLease.Release(ctx)
-	expectedDigest := hex.EncodeToString(h.Sum(nil))
 	paged := restore.NewManager(input, sourceLease, restore.PresenceVerifierFunc(func(_ context.Context, method, digest string, _ restore.Presence) error {
 		if method != "admin.dump" || digest != expectedDigest {
 			return fmt.Errorf("dump presence differs from the archived bytes")
 		}
 		return nil
 	}))
+	defer paged.Close()
 	readsBefore := input.reads
 	pageHash := sha256.New()
 	var cursor string
@@ -255,32 +256,24 @@ func TestReverseHeadStreamOverLegacyCap(t *testing.T) {
 	}
 	input.peak = 0
 	var output bytes.Buffer
-	_, err = restore.WriteReverseHead(ctx, input, &output)
+	var overflow *restore.ArchiveTooLargeError
+	_, err = restore.WriteNativeHead(ctx, input, &output)
 	if !errors.As(err, &overflow) || overflow.Code() != "archive_too_large" || overflow.ArchiveBytes <= overflow.LimitBytes ||
-		overflow.LimitBytes != restore.MaxReverseArchiveBytes || input.peak != 0 || output.Len() != 0 {
+		overflow.LimitBytes != dumpformat.MaxNativeHeadArchiveBytes || input.peak != 0 || output.Len() != 0 {
 		t.Fatalf("typed export limit differs: error=%v reads=%d output=%d", err, input.peak, output.Len())
 	}
 	t.Logf("export refusal code=%s archive bytes=%d limit bytes=%d", overflow.Code(), overflow.ArchiveBytes, overflow.LimitBytes)
-	input.blobs = map[driver.Hash]generatedBlob{driver.Hash(sha([]byte("oversized"))): {size: restore.MaxReverseArchiveBytes + 1}}
+	input.blobs = map[driver.Hash]generatedBlob{driver.Hash(sha([]byte("oversized"))): {size: dumpformat.MaxNativeHeadArchiveBytes + 1}}
 	_, err = paged.DumpPage(ctx, "head", "", 1<<20, restore.Presence(presence))
 	var typed *model.Error
 	if !errors.As(err, &typed) || typed.Data.Code != "archive_too_large" || input.peak != 0 {
 		t.Fatalf("oversized evidence member was read or lost its RPC refusal: %v", err)
 	}
-
 }
 
 func TestStreamedNativeRestorePreservesJSONLimit(t *testing.T) {
 	_, image := nativeProfileArchive(t)
 	ctx := context.Background()
-	store := memory.New()
-	defer store.Close()
-	lease, err := store.Lease(ctx, "typed-json-limit", driver.LeaseTTL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release(ctx)
-	manager := restore.NewManager(store, lease, trustedPresenceVerifier())
 	for _, resource := range []string{"nesting_depth", "value_bytes"} {
 		t.Run(resource, func(t *testing.T) {
 			const prefix = `{"ref":{"id":"public"},"kind":"bead","revision":1,"body":`
@@ -291,9 +284,35 @@ func TestStreamedNativeRestorePreservesJSONLimit(t *testing.T) {
 				body = `"` + strings.Repeat("x", limit-len(prefix)-2) + `"`
 			}
 			line := []byte(prefix + body + "}\n")
-			data, manifestDigest := rewriteStreamedTestRecord(t, image, line, nil)
-			_, err := manager.RestoreReverseHead(ctx, bytes.NewReader(data), int64(len(data)), manifestDigest, sha(data),
-				model.PrincipalRef{Kind: "user", ID: "restore-owner"}, model.WriteMeta{}, restore.Presence(presence))
+			file, err := os.Create(filepath.Join(t.TempDir(), "pressure.tar"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			raw := writeNativeHeadFixture(t, file, image, line, nil, dumpformat.MaxArchiveBytes+512)
+			info, err := file.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := memory.New()
+			defer store.Close()
+			lease, err := store.Lease(ctx, "typed-json-limit", driver.LeaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release(ctx)
+			manager := restore.NewManager(store, lease, trustedPresenceVerifier())
+			defer manager.Close()
+			err = restoreNativeHeadPages(t, ctx, manager, model.PrincipalRef{Kind: "user", ID: "restore-owner"},
+				file, info.Size(), raw)
+			wantCode := model.ErrorCode("restore_violation")
+			if resource == "value_bytes" {
+				wantCode = "restore_checksum_failed"
+			}
+			var domain *model.Error
+			if !errors.As(err, &domain) || domain.Data.Code != wantCode || domain.Data.Hint == "" {
+				t.Fatalf("streamed restore lost typed domain refusal (want %s): %v", wantCode, err)
+			}
 			var refusal *driver.ReverseJSONLimitError
 			if !errors.As(err, &refusal) || refusal.Code() != "reverse_json_limit" ||
 				refusal.Resource != resource || refusal.Measured != uint64(limit+1) ||
@@ -306,7 +325,7 @@ func TestStreamedNativeRestorePreservesJSONLimit(t *testing.T) {
 	}
 }
 
-func TestStreamedNativeRestoreChecksAndRebindsProviderOrigin(t *testing.T) {
+func TestNativeHeadRestoreChecksAndRebindsProviderOrigin(t *testing.T) {
 	_, image := nativeProfileArchive(t)
 	ctx := t.Context()
 	manifest := image.Manifest()
@@ -420,7 +439,8 @@ func TestStreamedNativeRestoreChecksAndRebindsProviderOrigin(t *testing.T) {
 			case "missing-member":
 				delete(extra, "blobs/"+sourceFile.SHA256)
 			}
-			data, manifestDigest := rewriteStreamedTestRecord(t, image, recordLines, extra)
+			var data bytes.Buffer
+			raw := writeNativeHeadFixture(t, &data, image, recordLines, extra, 0)
 			var target driver.Store
 			if mismatch == "target-lifetime" {
 				target = memory.New()
@@ -437,8 +457,9 @@ func TestStreamedNativeRestoreChecksAndRebindsProviderOrigin(t *testing.T) {
 			}
 			defer lease.Release(ctx)
 			manager := restore.NewManager(target, lease, trustedPresenceVerifier())
-			_, err = manager.RestoreReverseHead(ctx, bytes.NewReader(data), int64(len(data)), manifestDigest, sha(data),
-				model.PrincipalRef{Kind: "user", ID: "restore-owner"}, model.WriteMeta{}, restore.Presence(presence))
+			defer manager.Close()
+			err = restoreNativeHeadPages(t, ctx, manager, model.PrincipalRef{Kind: "user", ID: "restore-owner"},
+				bytes.NewReader(data.Bytes()), int64(data.Len()), raw)
 			saved, checkpointErr := target.(driver.CheckpointStore).LoadCheckpoint(ctx, origin.Namespace)
 			if mismatch != "" {
 				var refusal *model.Error
@@ -449,7 +470,7 @@ func TestStreamedNativeRestoreChecksAndRebindsProviderOrigin(t *testing.T) {
 				return
 			}
 			if err != nil || checkpointErr != nil || saved.Generation != 1 {
-				t.Fatalf("streamed restore: %v, checkpoint error=%v", err, checkpointErr)
+				t.Fatalf("native head restore: %v, checkpoint error=%v", err, checkpointErr)
 			}
 			meta, err := target.Meta(ctx)
 			if err != nil {
@@ -475,7 +496,7 @@ func TestStreamedNativeRestoreChecksAndRebindsProviderOrigin(t *testing.T) {
 	}
 }
 
-func rewriteStreamedTestRecord(t *testing.T, image *dumpformat.Archive, record []byte, extra map[string][]byte) ([]byte, string) {
+func writeNativeHeadFixture(t *testing.T, out io.Writer, image *dumpformat.Archive, record []byte, extra map[string][]byte, paddingBytes int64) []byte {
 	t.Helper()
 	manifest := image.Manifest()
 	manifest.RecordCount = bytes.Count(record, []byte{'\n'})
@@ -490,10 +511,32 @@ func rewriteStreamedTestRecord(t *testing.T, image *dumpformat.Archive, record [
 			paths = append(paths, path)
 		}
 	}
+	var paddingPath string
+	var peak int
+	newPadding := func() io.Reader {
+		return &generatedBlobReader{remaining: paddingBytes, peak: &peak}
+	}
+	if paddingBytes != 0 {
+		digest := sha256.New()
+		if _, err := io.Copy(digest, newPadding()); err != nil {
+			t.Fatal(err)
+		}
+		hash := hex.EncodeToString(digest.Sum(nil))
+		paddingPath = "blobs/" + hash
+		manifest.Files[paddingPath] = dumpformat.File{Size: paddingBytes, SHA256: hash}
+		paths = append(paths, paddingPath)
+	}
 	sort.Strings(paths)
 	members := make(map[string][]byte, len(paths))
 	imageHash := sha256.New()
 	for _, path := range paths {
+		if path == paddingPath {
+			_, _ = io.WriteString(imageHash, path)
+			if _, err := io.Copy(imageHash, newPadding()); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		raw, ok := image.NativeMember(path)
 		if replacement, present := extra[path]; present {
 			raw, ok = replacement, true
@@ -518,19 +561,53 @@ func rewriteStreamedTestRecord(t *testing.T, image *dumpformat.Archive, record [
 		t.Fatal(err)
 	}
 	members["manifest.json"] = manifestRaw
-	var out bytes.Buffer
-	tarWriter := tar.NewWriter(&out)
+	tarWriter := tar.NewWriter(out)
 	for _, path := range append([]string{"manifest.json"}, paths...) {
 		raw := members[path]
-		if err := tarWriter.WriteHeader(&tar.Header{Name: path, Mode: 0600, Size: int64(len(raw)), ModTime: time.Unix(0, 0), Format: tar.FormatUSTAR}); err != nil {
+		size := int64(len(raw))
+		var source io.Reader = bytes.NewReader(raw)
+		if path == paddingPath {
+			size, source = paddingBytes, newPadding()
+		}
+		if err := tarWriter.WriteHeader(&tar.Header{Name: path, Mode: 0600, Size: size, ModTime: time.Unix(0, 0), Format: tar.FormatUSTAR}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tarWriter.Write(raw); err != nil {
+		if _, err := io.Copy(tarWriter, source); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := tarWriter.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return out.Bytes(), sha(manifestRaw)
+	return manifestRaw
+}
+
+func restoreNativeHeadPages(t *testing.T, ctx context.Context, manager *restore.Manager, principal model.PrincipalRef, data io.ReaderAt, size int64, raw []byte) error {
+	t.Helper()
+	var manifest map[string]any
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	proof := restore.Presence(presence)
+	status, err := manager.BeginAs(ctx, principal, manifest, "head", proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pageBytes = 1 << 20
+	buf := make([]byte, pageBytes)
+	for page, off := uint64(0), int64(0); off < size; page, off = page+1, off+pageBytes {
+		chunk := buf[:min(size-off, pageBytes)]
+		if _, err := data.ReadAt(chunk, off); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.ChunkAs(ctx, principal, status.RestoreID, page, chunk, sha(chunk), proof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, err = manager.Finish(ctx, status.RestoreID, sha(raw), principal,
+		model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: strings.Repeat("c", 64)}, proof)
+	if err == nil && status.State != "complete" {
+		t.Fatalf("restore status = %+v", status)
+	}
+	return err
 }

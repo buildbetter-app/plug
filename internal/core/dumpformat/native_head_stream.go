@@ -30,7 +30,7 @@ type NativeHeadStream struct {
 const nativeHeadCopyBytes = 1 << 20
 const MaxNativeHeadManifestBytes = 1 << 20
 
-// ReadNativeHeadStream admits the offline native head profile. Only the
+// ReadNativeHeadStream admits the streamed native head profile. Only the
 // small metadata members are retained. Record and blob bodies remain in the
 // caller's seekable input until publication.
 func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*NativeHeadStream, error) {
@@ -152,13 +152,13 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 			}
 			members[path] = data
 		default:
-			return nil, fmt.Errorf("unexpected reverse head member %q", path)
+			return nil, fmt.Errorf("unexpected native head member %q", path)
 		}
 		if hex.EncodeToString(memberHash.Sum(nil)) != file.SHA256 {
 			return nil, fmt.Errorf("native checksum mismatch for %q", path)
 		}
 	}
-	// The reverse writer emits exactly two zero EOF blocks. Check both even
+	// The native head writer emits exactly two zero EOF blocks. Check both even
 	// when tar.Reader reports EOF on an already exhausted stream.
 	end := make([]byte, 1024)
 	if _, err := raw.ReadAt(end, size-1024); err != nil || !bytes.Equal(end, make([]byte, len(end))) {
@@ -207,7 +207,7 @@ func ReadNativeHeadStream(ctx context.Context, raw io.ReaderAt, size int64) (*Na
 		}
 	}
 	if len(members["versions.ndjson"])+len(members["changesets.ndjson"]) != 0 {
-		return nil, fmt.Errorf("reverse archive cannot declare version history")
+		return nil, fmt.Errorf("streamed native head cannot declare version history")
 	}
 	return out, nil
 }
@@ -278,12 +278,6 @@ func validateNativeHeadManifest(m Manifest) error {
 		m.NativeHistoryContract != "" || m.SourceFamilyContract != "" {
 		return fmt.Errorf("unsupported streamed native head manifest")
 	}
-	if p := m.NativeReverseProjection; p != nil {
-		if p.ProfileCopies < 0 || p.ProfileCopies > m.RecordCount ||
-			p.DiscardedOrigins != nil && (p.DiscardedOrigins.Records <= 0 || p.DiscardedOrigins.Fields < p.DiscardedOrigins.Records) {
-			return fmt.Errorf("invalid reverse projection counts")
-		}
-	}
 	return nil
 }
 
@@ -296,22 +290,6 @@ func (s *NativeHeadStream) Member(path string) (*io.SectionReader, bool) {
 		return nil, false
 	}
 	return io.NewSectionReader(s.input, offset, s.Archive.manifest.Files[path].Size), true
-}
-
-// DecodeReverseOriginFields applies the same strict JSON validation as a
-// native archive record before its body can be reduced to an exact count.
-func DecodeReverseOriginFields(raw []byte) (int, error) {
-	if err := driver.CheckReverseJSONShape(raw); err != nil {
-		return 0, err
-	}
-	var body map[string]any
-	if err := decodeJSON(raw, &body); err != nil {
-		return 0, err
-	}
-	if body == nil {
-		return 0, fmt.Errorf("discarded native origin must be an object")
-	}
-	return CountFieldInstances(body), nil
 }
 
 // ValidateNativeHeadRecord validates one streamed native NDJSON record.
@@ -334,39 +312,21 @@ func ValidateNativeHeadRecord(raw []byte) error {
 	if err := driver.CheckReverseRecordJSON(record.Ref, record.Kind, record.Body, 1); err != nil {
 		return err
 	}
-	_, err := strictReverseFieldCount(raw, true)
-	return err
-}
-
-// CountReverseHistoryMarkerFields uses a token walk so counting a complete
-// transcript never materializes its decoded arrays.
-func CountReverseHistoryMarkerFields(raw []byte) (int, error) {
-	return strictReverseFieldCount(raw, false)
-}
-
-func strictReverseFieldCount(raw []byte, envelope bool) (int, error) {
 	if !utf8.Valid(raw) {
-		return 0, fmt.Errorf("invalid UTF-8 in streamed native record")
+		return fmt.Errorf("invalid UTF-8 in streamed native record")
 	}
 	if err := checkUnicodeEscapes(raw); err != nil {
-		return 0, err
+		return err
 	}
 	check := json.NewDecoder(bytes.NewReader(raw))
 	check.UseNumber()
-	var fields int
-	var err error
-	if envelope {
-		err = checkNativeHeadEnvelope(check)
-	} else {
-		fields, err = countJSONValue(check, 0)
-	}
-	if err != nil {
-		return 0, err
+	if err := checkNativeHeadEnvelope(check); err != nil {
+		return err
 	}
 	if _, err := check.Token(); err != io.EOF {
-		return 0, fmt.Errorf("trailing native JSON data")
+		return fmt.Errorf("trailing native JSON data")
 	}
-	return fields, nil
+	return nil
 }
 
 // encoding/json accepts case-insensitive struct keys. The streamed transport
@@ -396,29 +356,4 @@ func checkNativeHeadEnvelope(decoder *json.Decoder) error {
 		return fmt.Errorf("incomplete native record envelope")
 	}
 	return nil
-}
-
-func CountFieldInstances(value any) int {
-	switch value := value.(type) {
-	case map[string]any:
-		if len(value) == 0 {
-			return 1
-		}
-		total := 0
-		for _, child := range value {
-			total += CountFieldInstances(child)
-		}
-		return total
-	case []any:
-		if len(value) == 0 {
-			return 1
-		}
-		total := 0
-		for _, child := range value {
-			total += CountFieldInstances(child)
-		}
-		return total
-	default:
-		return 1
-	}
 }

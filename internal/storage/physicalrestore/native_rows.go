@@ -5,9 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"sort"
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
@@ -175,36 +173,4 @@ func ReadNativeRowTables(ctx context.Context, reader driver.Reader, census []Nat
 		return NativeRowReadback{}, nativeReadError("", "leftover table groups")
 	}
 	return out, nil
-}
-
-// CanonicalPhysicalBytes is the reviewed C(M) public SQL payload byte domain.
-// It never parses Cell.Data or coerces values. Raw database files, graph/root
-// identity and new commit metadata are separate preservation/proof domains.
-func CanonicalPhysicalBytes(manifest Manifest) ([]byte, error) {
-	if _, err := decode(manifest); err != nil {
-		return nil, err
-	}
-	out := Manifest{Format: manifest.Format, HistoryMode: manifest.HistoryMode, Tables: make([]Table, len(manifest.Tables))}
-	for i, table := range manifest.Tables {
-		owned := Table{Name: table.Name, Columns: append([]Column{}, table.Columns...), Rows: make([][]Cell, len(table.Rows))}
-		type rowBytes struct {
-			cells []Cell
-			data  []byte
-		}
-		rows := make([]rowBytes, len(table.Rows))
-		for ri, cells := range table.Rows {
-			data, err := json.Marshal(cells)
-			if err != nil {
-				return nil, err
-			}
-			rows[ri] = rowBytes{append([]Cell{}, cells...), data}
-		}
-		sort.Slice(rows, func(i, j int) bool { return bytes.Compare(rows[i].data, rows[j].data) < 0 })
-		for ri, row := range rows {
-			owned.Rows[ri] = row.cells
-		}
-		out.Tables[i] = owned
-	}
-	sort.Slice(out.Tables, func(i, j int) bool { return out.Tables[i].Name < out.Tables[j].Name })
-	return json.Marshal(out)
 }

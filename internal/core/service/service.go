@@ -17,7 +17,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
-	"github.com/buildbetter-app/plugs/internal/core/reverseconverter"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	workflowplugin "github.com/buildbetter-app/plugs/plugins/workflow"
@@ -52,8 +51,6 @@ type Service struct {
 	nativeWritePolicyInstalled   func() bool
 	ontologySourceCache          atomic.Pointer[compiledOntologySnapshot]
 	guardedReadyCache            atomic.Pointer[retainedReadyGraph]
-	rollbackWindow               bool
-	reverseConverter             *reverseconverter.Converter
 	source                       atomic.Pointer[sourceWorkflow]
 	compaction                   CompactionConfig
 }
@@ -138,22 +135,6 @@ func WithWorkflow(provider *workflowplugin.Provider) Option {
 		s.workflow = provider
 		if provider != nil {
 			s.configureWorkflowPolicy(provider)
-			// The provider owns the native checkpoint mutation. Install the same
-			// classifier used by the common Writer at that boundary so every
-			// provider-created user-content kind is checked immediately before
-			// publication. The closure reads the service's live switch/mapping so
-			// host-owned tests and reload seams retain ordinary toggle semantics.
-			provider.WithUserContentGuard(func(kinds []string) error {
-				if !s.rollbackWindow {
-					return nil
-				}
-				for _, kind := range kinds {
-					if err := s.rollbackWindowKind(kind); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
 		}
 	}
 }
@@ -196,20 +177,6 @@ func (s *Service) ValidateWorkflowCheckpoint(ctx context.Context) error {
 		return provider.ValidateCheckpointEdges(ctx)
 	}
 	return nil
-}
-
-// WithRollbackWindow enables the server-wide admission guard for newly
-// created user-content kinds that the canonical reverse path cannot represent.
-// It is disabled by default and is intended for the prepared switch-day
-// rollback window only.
-func WithRollbackWindow(enabled bool) Option {
-	return func(s *Service) { s.rollbackWindow = enabled }
-}
-
-// WithReverseConverter shares the actual reverse converter with the native
-// creation guard. A kind is admitted only through an executable conversion.
-func WithReverseConverter(converter *reverseconverter.Converter) Option {
-	return func(s *Service) { s.reverseConverter = converter }
 }
 
 // New never opens a transaction or storage driver. The composition root owns
@@ -268,17 +235,6 @@ func (s *Service) checkActiveLease() error {
 	default:
 		return nil
 	}
-}
-
-func (s *Service) rollbackWindowKind(kind string) error {
-	if !s.rollbackWindow {
-		return nil
-	}
-	classification := s.reverseConverter.ClassifyKind(kind)
-	if classification.Disposition == reverseconverter.KindUnrepresentable {
-		return reverseconverter.RollbackWindowRefusal(kind)
-	}
-	return nil
 }
 
 func namedRef(ref model.Ref) error {
