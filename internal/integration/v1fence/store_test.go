@@ -369,16 +369,66 @@ func (p *engineProbe) xidUnassignedErr(n uint64) (bool, error) {
 // for an ID too old to report, means n was assigned; SQLSTATE 22023 means n
 // is in the future (unassigned).
 func (p *engineProbe) xidAssignedErr(ctx context.Context, n uint64) (bool, error) {
+	_, assigned, err := p.xactStatus(ctx, n)
+	return assigned, err
+}
+
+// xactStatus returns pg_xact_status(n) ("in progress", "committed",
+// "aborted", or "" for an ID too old to report) and whether n is assigned.
+func (p *engineProbe) xactStatus(ctx context.Context, n uint64) (string, bool, error) {
 	var status sql.NullString
 	err := p.conn.QueryRowContext(ctx, "SELECT pg_xact_status($1::text::xid8)", strconv.FormatUint(n, 10)).Scan(&status)
 	if err == nil {
-		return true, nil
+		return status.String, true, nil
 	}
 	var coded interface{ SQLState() string }
 	if errors.As(err, &coded) && coded.SQLState() == sqlstateXIDInFuture {
-		return false, nil
+		return "", false, nil
 	}
-	return false, err
+	return "", false, err
+}
+
+// xidOutcome is the final status of one transaction ID.
+type xidOutcome struct {
+	XID    uint64 `json:"xid"`
+	Status string `json:"status"`
+}
+
+// xidOutcomes returns the final status of every transaction ID in
+// [from, to): the IDs assigned between two marks. It waits up to 10s for
+// IDs still "in progress" to end (a transaction whose connection was cut
+// ends when its server backend reads the closed socket) and fails the test
+// if one stays in progress or an ID in the range is unassigned. TEST-ONLY:
+// it sees each transaction's commit or abort, not which request owned it.
+func (p *engineProbe) xidOutcomes(t *testing.T, from, to uint64) []xidOutcome {
+	t.Helper()
+	if p.engine != "postgres" {
+		t.Fatalf("transaction-ID outcomes are PostgreSQL-only (engine %s)", p.engine)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out []xidOutcome
+	for n := from; n < to; n++ {
+		for {
+			status, assigned, err := p.xactStatus(ctx, n)
+			if err != nil {
+				t.Fatalf("TEST-ONLY transaction %d status: %v", n, err)
+			}
+			if !assigned {
+				t.Fatalf("TEST-ONLY transaction %d below the mark %d is unassigned", n, to)
+			}
+			if status != "in progress" {
+				out = append(out, xidOutcome{XID: n, Status: status})
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("TEST-ONLY transaction %d stayed in progress", n)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	return out
 }
 
 // assignXIDControl is the TEST-ONLY positive control of the boundary: on a

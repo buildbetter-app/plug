@@ -35,14 +35,17 @@ import (
 //     bead.create window is detected.
 //   - PostgreSQL fault proxy: a COMMIT cut makes bead.create answer the
 //     typed unknown outcome (-32016 busy, outcome unknown, idempotency key)
-//     with exactly one recorded cut and nothing committed (direct
-//     readback), and a retry with the same key commits once; a COMMIT
-//     acknowledgement drop commits (direct readback), the writer resolves
-//     its own durable receipt, and a retry replays it.
+//     with exactly one recorded cut, every transaction ID assigned during
+//     the request aborted and nothing committed (direct readback), and a
+//     retry with the same key commits once; a COMMIT acknowledgement drop
+//     commits (a committed transaction ID, direct readback), the writer
+//     resolves its own durable receipt, and a retry replays it.
 //   - SQLite SIMULATED indeterminate commit: the same typed unknown outcome,
-//     one fault_injected trace event attributed to the request, nothing
-//     committed, a retry commits once; the exact-surface check accepts the
-//     wrapper and rejects a wrapper that hides optional interfaces.
+//     one fault_injected trace event attributed to the request, no
+//     publication-lock open (no BEGIN IMMEDIATE) and no engine write during
+//     the request, nothing committed, a retry commits once; the
+//     exact-surface check accepts the wrapper and rejects a wrapper that
+//     hides optional interfaces.
 func TestInstrumentControls(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		ev := newEvidence(t, "F6-instrument-controls", e.name)
@@ -69,12 +72,10 @@ func TestInstrumentControls(t *testing.T) {
 		ev.write("begin-events", beginEventControls(t, h, recorder, c, reader, creator))
 		switch e.name {
 		case "sqlite":
-			if !lockProbeAvailable {
-				t.Fatal("the TEST-ONLY SQLite lock probe is unavailable on this OS")
-			}
-			ev.write("lock-probe", lockProbeControls(t, h, recorder, c, reader, creator))
+			probe := newLockProbe(t, h.e.dsn)
+			ev.write("lock-probe", lockProbeControls(t, h, recorder, c, reader, creator, probe))
 			ev.write("simulated-surface", simulatedSurfaceControls(t))
-			ev.write("simulated-indeterminate-commit", simulatedCommitControls(t, h, recorder, c))
+			ev.write("simulated-indeterminate-commit", simulatedCommitControls(t, h, recorder, c, probe))
 			ev.note("lock probe: inotify IN_OPEN on %s.plug-locks/{sha256(publication),sha256(head)} and a marker directory on one descriptor; counts are exact for zero", "<store path>")
 			ev.note("simulated indeterminate commit: %s", simulatedCommitLabel)
 		case "postgres":
@@ -223,9 +224,8 @@ type lockControl struct {
 	Request string    `json:"request,omitempty"`
 }
 
-func lockProbeControls(t *testing.T, h *host, recorder *publication.Recorder, c *conn, reader, creator string) []lockControl {
+func lockProbeControls(t *testing.T, h *host, recorder *publication.Recorder, c *conn, reader, creator string, probe *lockProbe) []lockControl {
 	t.Helper()
-	probe := newLockProbe(t, h.e.dsn)
 	var out []lockControl
 
 	// Negative: an idle window.
@@ -473,6 +473,11 @@ type faultControl struct {
 	Simulated       []simulatedCommitRecord `json:"simulatedCommits,omitempty"`
 	Wrapped         []simulatedWrap         `json:"wrappedTransactions,omitempty"`
 	FaultEvents     []publication.Event     `json:"faultEvents,omitempty"`
+	XIDs            []xidOutcome            `json:"transactionIdsDuringFault,omitempty"`
+	LockOpens       *lockOpens              `json:"lockOpensDuringFault,omitempty"`
+	EngineBefore    *engineSample           `json:"engineBeforeFault,omitempty"`
+	EngineAfter     *engineSample           `json:"engineAfterFault,omitempty"`
+	EngineDiff      string                  `json:"engineDiff,omitempty"`
 	Bead            string                  `json:"bead,omitempty"`
 	Retry           wireCall                `json:"retry"`
 	RetryRequest    string                  `json:"retryRequest"`
@@ -499,11 +504,23 @@ func proxyCommitCutControls(t *testing.T, h *host, recorder *publication.Recorde
 	baseline := len(proxy.faultLog())
 
 	h.renew()
+	from := h.probe.xidMark(t)
 	proxy.armCommitCut()
 	mark := recorder.Mark()
 	out.Faulted = beadCreate(c, token, "f6i-cut", "f6 commit cut", key)
 	out.Request = frameOf(t, recorder, mark, publication.CredentialKey(token)).Stream
 	unknownOutcome(t, out.Faulted, key)
+	// Every transaction ID assigned during the request ended aborted: the
+	// server never received COMMIT.
+	out.XIDs = h.probe.xidOutcomes(t, from, h.probe.xidMark(t))
+	if len(out.XIDs) == 0 {
+		t.Fatal("commit cut: the faulted write assigned no transaction ID")
+	}
+	for _, x := range out.XIDs {
+		if x.Status != "aborted" {
+			t.Fatalf("commit cut: transaction %d ended %q, want aborted: %+v", x.XID, x.Status, out.XIDs)
+		}
+	}
 	out.ProxyFaults = proxy.faultLog()[baseline:]
 	if len(out.ProxyFaults) != 1 || out.ProxyFaults[0].Mode != proxyCommitCut || proxy.armed() {
 		t.Fatalf("commit cut: want exactly one recorded cut, got %+v (armed %v)", out.ProxyFaults, proxy.armed())
@@ -551,10 +568,22 @@ func proxyAckDropControls(t *testing.T, h *host, recorder *publication.Recorder,
 	// resolves it from its own durable receipt, so the caller gets the
 	// committed receipt.
 	h.renew()
+	from := h.probe.xidMark(t)
 	proxy.armCommitAckDrop()
 	mark := recorder.Mark()
 	out.Faulted = beadCreate(c, token, "f6i-ackdrop", "f6 commit ack drop", key)
 	out.Request = frameOf(t, recorder, mark, publication.CredentialKey(token)).Stream
+	// The withheld acknowledgement belonged to a transaction that committed.
+	out.XIDs = h.probe.xidOutcomes(t, from, h.probe.xidMark(t))
+	committed := 0
+	for _, x := range out.XIDs {
+		if x.Status == "committed" {
+			committed++
+		}
+	}
+	if committed == 0 {
+		t.Fatalf("commit ack drop: no transaction ID assigned during the request committed: %+v", out.XIDs)
+	}
 	out.ProxyFaults = proxy.faultLog()[baseline:]
 	if len(out.ProxyFaults) != 1 || out.ProxyFaults[0].Mode != proxyCommitAckDrop || out.ProxyFaults[0].Tag != "COMMIT" || proxy.armed() {
 		t.Fatalf("commit ack drop: want exactly one withheld COMMIT acknowledgement, got %+v (armed %v)", out.ProxyFaults, proxy.armed())
@@ -644,7 +673,7 @@ func simulatedSurfaceControls(t *testing.T) surfaceControl {
 	return out
 }
 
-func simulatedCommitControls(t *testing.T, h *host, recorder *publication.Recorder, c *conn) faultControl {
+func simulatedCommitControls(t *testing.T, h *host, recorder *publication.Recorder, c *conn, probe *lockProbe) faultControl {
 	t.Helper()
 	direct := directStore(t, h.e)
 	by := worker("f6i-simulated")
@@ -658,11 +687,25 @@ func simulatedCommitControls(t *testing.T, h *host, recorder *publication.Record
 
 	h.renew()
 	fault := h.store.armSimulatedIndeterminateCommit(t, matchKeyMethod(publication.CredentialKey(token), "bead.create"))
+	before := h.probe.sample(t)
+	probe.mark("simulated-start")
 	mark := recorder.Mark()
 	out.Faulted = beadCreate(c, token, "f6i-simulated", "f6 simulated commit", key)
 	stage := frameOf(t, recorder, mark, publication.CredentialKey(token))
+	probe.mark("simulated-end")
+	after := h.probe.sample(t)
 	out.Request = stage.Stream
 	unknownOutcome(t, out.Faulted, key)
+	// COMMIT was not performed: the write took the head lock, but nothing
+	// opened the publication gate (no BEGIN IMMEDIATE) and the engine saw
+	// no write.
+	opens := probe.count("simulated-start", "simulated-end")
+	out.LockOpens, out.EngineBefore, out.EngineAfter = &opens, &before, &after
+	same, diff := h.probe.sameWrites(before, after)
+	out.EngineDiff = diff
+	if opens.Publication != 0 || opens.Head < 1 || !same {
+		t.Fatalf("simulated commit: want a head-lock open, no publication-lock open and no engine write, got %+v (%s)", opens, diff)
+	}
 	out.Simulated, out.Wrapped = fault.fired(), fault.wrapped()
 	if len(out.Simulated) != 1 || out.Simulated[0].Outcome != simulatedReportedUnknown || out.Simulated[0].Call != "Commit" ||
 		out.Simulated[0].Request != stage.Stream || out.Simulated[0].IdempotencyKey != key || fault.boundRequest() != stage.Stream {
