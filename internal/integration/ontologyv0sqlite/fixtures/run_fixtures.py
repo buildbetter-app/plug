@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -26,6 +27,7 @@ PACKAGE = Path(__file__).parent
 PRIVATE_ROOT = Path(os.environ["HOME"])
 POPULATION = PACKAGE / "population.json"
 MINIMAL_DOCUMENT = PACKAGE / "minimal-document.json"
+DISCRIMINATOR = PACKAGE / "marked_discriminator.json"
 RUN = Path(tempfile.mkdtemp(prefix="capture-", dir=ROOT))
 COMMANDS = RUN / "commands.jsonl"
 PROJECT = "v0-fixture"
@@ -33,6 +35,7 @@ SOURCE_ID = "ontology/v0-fixture"
 SCOPE = {"type": "collection", "id": "v0-scope"}
 F1 = "V0-F1-UNMARKED"
 F2 = "V0-F2-MARKED"
+F2R = "V0-F2R-MARKED-VIA-R"
 F3 = "V0-F3-R"
 F4 = "V0-F4-FRESH-PREG"
 FULL_DUMP = "V0-X.F1.full-dump-after-restore"
@@ -128,9 +131,10 @@ class Peer:
         require(endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1" and endpoint.port not in (None, 7788, 55433), self.endpoint)
         self.port = endpoint.port
 
-    def call(self, method, params=None, errors=(), step=None, authenticated=True):
+    def call(self, method, params=None, errors=(), step=None, authenticated=True, request_id=None):
         self.seq += 1
-        request = canonical({"jsonrpc": "2.0", "id": self.seq, "method": method, "params": params or {}})
+        request_id = self.seq if request_id is None else request_id
+        request = canonical({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         headers = {"Plug-RPC": "1", "Content-Type": "application/json", "Accept": "application/json"}
         if authenticated and self.bearer:
@@ -156,7 +160,7 @@ class Peer:
         if errors:
             require(response.get("error", {}).get("data", {}).get("code") in errors, response)
             return response["error"]
-        require(reply.status == 200 and response.get("id") == self.seq and "result" in response, response)
+        require(reply.status == 200 and response.get("id") == request_id and "result" in response, response)
         return response["result"]
 
     def dump(self, label, history="full"):
@@ -549,6 +553,8 @@ def f3(cwd, source):
         for i, guard in enumerate(transition.get("guards", [])):
             if guard.get("kind") == "not_template":
                 transition["guards"][i] = {"kind": "field_equals", "field": "fields.template", "value": False}
+    primary = json.loads(DISCRIMINATOR.read_bytes())["expected"]["marked"]["field"]
+    doc["types"]["issue"]["fields"]["reviewed"] = primary
     doc["types"]["collection"] = {**doc["types"]["issue"], "name": "Collection", "ready_eligible": False}
     doc["scope_types"] = {"collection": {"node_type": "collection", "active": {"status_categories": ["unstarted"]}}}
     doc["edge_kinds"] = {"assignment": {}}
@@ -615,6 +621,116 @@ def f3(cwd, source):
     require(snapshots[0]["sourceMarker"] == rehearsal["commitment"]["revision"] == 13 and rehearsal["memberships"] == 9, {"archive": snapshots[0], "report": rehearsal})
     status(F3, "PASS", "public-wire/CLI", warm=snapshots[0], cold=snapshots[1], beforeOpen=before_open, stopped=state,
            rehearsal=rehearsal, publicRead=reads[0], refusal=typed, membersSha256=sha(canonical(membership)))
+    return db
+
+
+def copy_pinned(source, target, pin):
+    observed = physical(source)
+    require(observed["dbSha256"] == pin, "source fixture diverged from its pin")
+    shutil.copyfile(source, target)
+    require(physical(target)["dbSha256"] == physical(source)["dbSha256"] == pin, "discriminator copy digest differs")
+    return pin
+
+
+def read_discriminator(peer, selector, names):
+    meta = {"scope": selector} if selector else {"project": PROJECT}
+    onto = ontology(peer, selector)
+    plan = peer.call("ontology.plan", {"document": onto["get"]["document"], "_meta": meta}, errors="*")
+    source_history = peer.call("ontology.history", {"after": 1, "_meta": meta})
+    source_revision = onto["get"]["revision"]
+    require(onto["describe"]["revision"] == source_revision, "ontology reads disagreed on the source revision")
+    require("result" in plan, plan)
+    marker = plan["result"]["changes"]["document"].get("migrationRevision")
+    if marker is not None:
+        require(any(row["revision"] == source_revision == marker and row["kind"] == "migration" for row in source_history["revisions"]),
+                {"marker": marker, "sourceRevision": source_revision, "history": source_history})
+    ready = peer.call("bead.ready", {"limit": 50, "_meta": meta})
+    items = {item_name(item): item for item in ready["items"]}
+    reviewed = onto["schema"]["properties"].get("reviewed")
+    if reviewed is not None:
+        reviewed = {key: reviewed[key] for key in ("type", "default")}
+    return {"order": [name for name in items if name in names], "marker": marker, "field": reviewed}, items
+
+
+def exact_commit(exchange):
+    raw = exchange["response"]
+    prefix = re.match(r'^\{"jsonrpc":"2\.0","id":\d+,"result":', raw)
+    require(prefix is not None, "write did not return a commit payload")
+    _, size = json.JSONDecoder().raw_decode(raw[prefix.end():])
+    return raw[prefix.end():prefix.end() + size].encode()
+
+
+def f2r(cwd, unmarked, marked):
+    require(unmarked is not None and marked is not None, "F1/F3 prerequisite was not established")
+    expected = json.loads(DISCRIMINATOR.read_bytes())
+    (cwd / "expected.json").write_bytes(DISCRIMINATOR.read_bytes())
+    f1 = json.loads((RUN / F1 / "cell.json").read_bytes())
+    f3 = json.loads((RUN / F3 / "cell.json").read_bytes())
+    pins = {"unmarked": f1["afterCold"]["dbSha256"], "marked": f3["stopped"][-1]["dbSha256"]}
+    proven = {}
+    cases = (
+        ("unmarked", unmarked, "stored", None),
+        ("marked", marked, "scoped-archive", SCOPE),
+    )
+    for label, source, profile, selector in cases:
+        lane = cwd / label
+        lane.mkdir()
+        db = lane / "fixture.sqlite"
+        preopen = copy_pinned(source, db, pins[label])
+        want = expected["expected"][label]
+        with host(lane, "warm", db, profile) as peer:
+            observed, items = read_discriminator(peer, selector, set(want["order"]))
+            target_id = items[expected["target"]]["id"]
+            request = {"id": {"id": target_id}, "fields": expected["fields"],
+                       "_meta": {"agent": "v0-discriminator", "idempotencyKey": expected["idempotencyKey"]}}
+            request["_meta"].update({"scope": selector} if selector else {"project": PROJECT})
+            point = {"id": request["id"]}
+            prior_doc = peer.call("bead.get", point, step="discriminator-before")
+            require("reviewed" not in prior_doc["fields"], "discriminator field unexpectedly prepopulated")
+            before = logical(peer.dump("before.dump", "head"), db)
+            original = peer.call("bead.update", request, errors="*", step="discriminator-update", request_id=501)
+            original_exchange = peer.last_exchange
+            observed["write"] = "accepted" if "result" in original else original["error"]["data"]["code"]
+            require(observed == want, {"observed": observed, "expected": want})
+            after_doc = peer.call("bead.get", point, step="discriminator-after")
+            if label == "marked":
+                require(after_doc["fields"].get("reviewed") is True, after_doc)
+                (lane / "accepted.result.json").write_bytes(exact_commit(original_exchange))
+            else:
+                require(after_doc == prior_doc, "unmarked field refusal modified the node")
+            after = logical(peer.dump("after.dump", "head"), db)
+            delta = int(label == "marked")
+            require(after["head"] == before["head"] + delta and after["receipts"] == before["receipts"] + delta,
+                    "discriminator write head or receipt delta differs")
+            if not delta:
+                same_snapshot(before, after)
+        with host(lane, "cold", db, profile, after["storeId"]) as peer:
+            readback, _ = read_discriminator(peer, selector, set(want["order"]))
+            require(readback == {key: val for key, val in want.items() if key != "write"}, readback)
+            cold_before = logical(peer.dump("before-replay.dump", "head"), db)
+            replay = peer.call("bead.update", request, errors="*", step="discriminator-cold-replay", request_id=501)
+            replay_exchange = peer.last_exchange
+            require(replay_exchange["request"] == original_exchange["request"], "cold replay request bytes changed")
+            if label == "marked":
+                replayed = exact_commit(replay_exchange)
+                require(replay.get("_meta", {}).get("replayed") is True and replayed == exact_commit(original_exchange),
+                        "cold replay commit bytes differed")
+                (lane / "replay.result.json").write_bytes(replayed)
+            else:
+                require(replay.get("error", {}).get("data", {}).get("code") == want["write"], replay)
+            cold_doc = peer.call("bead.get", point, step="discriminator-readback")
+            require(cold_doc == after_doc, "cold replay altered readback")
+            cold_after = logical(peer.dump("after-replay.dump", "head"), db)
+        same_snapshot(after, cold_before)
+        same_snapshot(cold_before, cold_after)
+        proven[label] = {"initialDbSha256": preopen, "physicalAfterCold": physical(db),
+                         "observed": observed, "acceptedPayloadSha256": sha(exact_commit(original_exchange)) if delta else None,
+                         "replayPayloadSha256": sha(replayed) if delta else None, "replayHeadDelta": 0, "replayReceiptDelta": 0,
+                         "afterWrite": after, "afterReplay": cold_after}
+    require(proven["marked"]["observed"] != proven["unmarked"]["observed"], "marked and unmarked discriminator agreed")
+    status(F2R, "PASS", "public-wire", profiles=proven, expectedSha256=sha(DISCRIMINATOR.read_bytes()),
+           provenance={"corpusSha256": sha(POPULATION.read_bytes()), "unmarkedCell": F1, "rehearsalCell": F3,
+                       "rehearsalPlanDigest": f3["rehearsal"]["commitment"]["planDigest"], "copyBeforeOpen": pins})
 
 
 def f4(cwd):
@@ -679,24 +795,25 @@ def run(cell, action, *args):
         return action(cwd, *args)
     except Exception as exc:
         (cwd / "failure.txt").write_bytes(redacted(traceback.format_exc().encode(), {}))
-        refused_prerequisite = cell in (F2, F3) and args == (None,)
+        refused_prerequisite = cell in (F2, F2R, F3) and any(arg is None for arg in args)
         status(cell, "NOT_RUN" if refused_prerequisite else "RED", "public-wire/CLI", reason=redacted(str(exc).encode(), {}).decode(errors="replace"))
         return None
 
 
 if __name__ == "__main__":
     inputs = {"runner": Path(__file__), "population": POPULATION, "minimalDocument": MINIMAL_DOCUMENT,
-              "catalogMethods": CATALOG, "host": BINARY, "plug": PLUG, "scopeRehearsal": REHEARSAL}
+              "catalogMethods": CATALOG, "discriminator": DISCRIMINATOR, "host": BINARY, "plug": PLUG, "scopeRehearsal": REHEARSAL}
     save(RUN / "inputs.json", {name + "Sha256": sha(path.read_bytes()) for name, path in inputs.items()})
     (RUN / POPULATION.name).write_bytes(POPULATION.read_bytes())
     print(f"V0_FIXTURE_CAPTURE={RUN.name}", flush=True)
     (RUN / FULL_DUMP).mkdir()
     initial = run(F1, f1)
-    run(F3, f3, initial)
+    marked = run(F3, f3, initial)
     run(F2, f2, initial)
+    run(F2R, f2r, initial, marked)
     run(F4, f4)
     if not (RUN / FULL_DUMP / "cell.json").exists():
         status(FULL_DUMP, "NOT_RUN", "public-wire", reason="F1 did not reach the full dump probe")
-    results = [json.loads((RUN / cell / "cell.json").read_bytes()) for cell in (F1, F2, F3, F4, FULL_DUMP)]
+    results = [json.loads((RUN / cell / "cell.json").read_bytes()) for cell in (F1, F2, F2R, F3, F4, FULL_DUMP)]
     save(RUN / "results.json", results)
     sys.exit(any(row["status"] == "RED" for row in results[:-1]) or not results[-1].get("baselineMatch"))
