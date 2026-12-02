@@ -31,6 +31,7 @@ go_test(
         "//internal/core/events",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/port",
         "//internal/storage/conformance",

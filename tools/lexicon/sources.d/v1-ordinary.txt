@@ -26,7 +26,11 @@ internal/core/ontology/edition2/v1.go
 internal/core/ontology/edition2/v1_test.go
 internal/core/ontology/edition2_layer.go
 internal/core/ontology/edition2_layer_test.go
+internal/core/ontology/edition2_runtime.go
+internal/core/ontology/edition2_runtime_test.go
 internal/core/pipeline/typed_seam.go
+internal/core/service/edition2_ontology.go
+internal/core/service/edition2_ontology_test.go
 internal/integration/v1ordinary/README.md
 internal/plugins/authzpermits/BUILD.bazel
 internal/plugins/authzpermits/permits.go
