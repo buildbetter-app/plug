@@ -109,7 +109,7 @@ func runReaper() int {
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	for attempt := 1; ; attempt++ {
 		out, err := docker("inspect", "--format", `{{index .Config.Labels "plug.test.run"}}`, name)
-		if err != nil && strings.Contains(string(out), "No such") {
+		if err != nil && strings.Contains(strings.ToLower(string(out)), "no such") {
 			fmt.Printf("reaper: %s is already removed\n", name)
 			return 0
 		}
