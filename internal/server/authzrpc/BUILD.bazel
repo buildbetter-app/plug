@@ -157,6 +157,27 @@ go_test(
 )
 
 go_test(
+    name = "v1_ordinary_host_test",
+    srcs = ["v1_ordinary_host_test.go"],
+    embed = [":authzrpc"],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
+        "//internal/storage/sqlite",
+    ],
+)
+
+go_test(
     name = "typed_authz_test",
     srcs = ["typed_authz_test.go", "typed_rules_test.go"],
     embed = [":authzrpc"],

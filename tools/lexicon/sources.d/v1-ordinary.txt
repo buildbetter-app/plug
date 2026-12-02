@@ -64,6 +64,7 @@ internal/server/authzrpc/typed_authz.go
 internal/server/authzrpc/typed_authz_test.go
 internal/server/authzrpc/typed_rules_test.go
 internal/server/authzrpc/v1_ordinary.go
+internal/server/authzrpc/v1_ordinary_host_test.go
 internal/server/authzrpc/v1_ordinary_test.go
 internal/server/rpc/node_transition.go
 internal/server/rpc/node_transition_test.go
