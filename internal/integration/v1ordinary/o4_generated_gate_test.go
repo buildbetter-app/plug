@@ -56,25 +56,33 @@ func testO4GeneratedGate(f *fixture) {
 	other := f.createRelease("o4-create-release-2", artifactDigest("o4-release-2"), key(f.cell+"/release-2"))
 	f.requireNewGateKeys("o4-create-release-2", other, f.lastBefore, f.lastAfter)
 
-	// Manual retarget of the protected edge or gate binding. An Agent holds
-	// no CP7 permit for link/unlink/tx.apply patches, so authorization may
-	// refuse before the typed protection; both write nothing.
-	relation := refusal("protected_record", "forbidden").with(object{"reason": "protected_relation"})
+	// Manual retarget of the protected edge or gate binding. On this host CP7
+	// grants Modify on beads only for bead.claim, bead.claimNext and
+	// bead.update, so no principal holds a bead.link, bead.unlink or tx.apply
+	// link permit: authorization always refuses these first, with forbidden,
+	// and writes nothing. The typed protected_relation refusal behind it is
+	// therefore not reachable on this public wire; it is recorded NOT_RUN
+	// below with its unit coverage.
+	relation := refusal("forbidden")
 	f.refuse("o4-retarget-bead-link", author, "bead.link", object{"from": idRef(g.Subject), "to": idRef(other.Gate), "kind": "review_gate"}, key(f.cell+"/link"), relation)
 	f.refuse("o4-retarget-bead-unlink", author, "bead.unlink", object{"from": idRef(g.Subject), "to": idRef(g.Gate), "kind": "review_gate"}, key(f.cell+"/unlink"), relation)
 	f.refuse("o4-retarget-tx-link", author, "tx.apply", object{"changeSet": object{"ops": []any{
 		object{"kind": "link", "from": idRef(g.Subject), "to": idRef(other.Gate), "linkKind": "review_gate"}}}}, key(f.cell+"/tx-link"), relation)
 	f.refuse("o4-retarget-tx-unlink", author, "tx.apply", object{"changeSet": object{"ops": []any{
 		object{"kind": "unlink", "from": idRef(g.Subject), "to": idRef(g.Gate), "linkKind": "review_gate"}}}}, key(f.cell+"/tx-unlink"), relation)
+	f.notRun("o4-protected-relation-at-public-wire",
+		"authorization refuses every caller link and unlink first: CP7 grants no bead.link, bead.unlink or tx.apply link to any principal of this host",
+		"internal/core/pipeline/generated_gate_test.go TestCallerOperationsCannotTouchGeneratedGateState and TestGateEndpointIsHiddenUntilAuthorized")
 	f.refuse("o4-retarget-update-gate", author, "bead.update", object{"id": idRef(g.Gate), "fields": object{"title": "retargeted gate"}}, key(f.cell+"/update-gate"),
 		refusal("protected_record").with(object{"reason": "protected_gate"}))
 	f.refuse("o4-retarget-update-binding", author, "bead.update", object{"id": idRef(g.Subject), "fields": object{"gate": idRef(other.Gate)}}, key(f.cell+"/update-binding"),
 		refusal("protected_record").with(object{"reason": "protected_field", "path": "fields.gate"}))
 
 	// Injected gates: a caller review, a caller gate in a batch (with and
-	// without a caller review_gate edge; the caller review create is refused
-	// first, or authorization refuses the mixed batch), and caller-supplied
-	// sealed members on the subject.
+	// without a caller review_gate edge; the author holds the release and
+	// review create permits, so the typed creates prepared up to the caller
+	// review pass AuthorizeBefore and the parked generated_gate refusal is
+	// released), and caller-supplied sealed members on the subject.
 	f.refuse("o4-inject-review-create", author, "bead.create", object{"type": typeReview, "fields": object{}}, key(f.cell+"/inject-review"),
 		refusal("protected_record").with(object{"reason": "generated_gate"}))
 	f.refuse("o4-inject-batch-review", author, "tx.apply", object{"changeSet": object{"ops": []any{
@@ -85,7 +93,7 @@ func testO4GeneratedGate(f *fixture) {
 		object{"kind": "create", "key": "subject", "type": typeRelease, "fields": object{"artifact_digest": artifactDigest("o4-inject-edge")}},
 		object{"kind": "create", "key": "gate", "type": typeReview, "fields": object{}},
 		object{"kind": "link", "from": object{"key": "subject"}, "to": object{"key": "gate"}, "linkKind": "review_gate"},
-	}}}, key(f.cell+"/inject-batch-edge"), refusal("protected_record", "forbidden").with(object{"reason": "generated_gate"}))
+	}}}, key(f.cell+"/inject-batch-edge"), refusal("protected_record").with(object{"reason": "generated_gate"}))
 	for _, member := range []struct {
 		name  string
 		value any

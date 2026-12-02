@@ -190,20 +190,37 @@ func (f *fixture) claimImage(r reply, id string) {
 // literally. The V0 baseline expects a claim commit; any other outcome marks
 // the step and the cell RED with its code, details, trace ID and elapsed
 // time, and a refusal must still have written nothing. It never retries and
-// uses Errorf so the separately recorded control still runs.
+// uses Errorf so the separately recorded control still runs. Its step line is
+// written in a defer, so an assertion that stops it still records RED.
 func (f *fixture) q5BindingHost(selector object) {
 	f.t.Helper()
 	f.steps++
 	c := call{step: "q5-claimnext-profile-L", by: worker, method: "bead.claimNext", params: selector, key: key(f.cell + "/q5-claimnext-profile-L")}
 	f.track(c.by, c.method, c.key)
-	before := f.state()
-	r := f.send(c)
-	after := f.state()
+	var r reply
+	var before, after durableState
+	done, red := false, false
+	defer func() {
+		verdict := "PASS"
+		if red || !done {
+			verdict = "RED"
+			f.redSteps = append(f.redSteps, c.step)
+		}
+		trace := ""
+		if r.err != nil {
+			trace = r.err.Data.TraceID
+		}
+		f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": c.step, "method": c.method,
+			"principal": c.by, "kind": "baseline-comparison", "expected": "V0 Q5 claim commit", "observed_code": r.code, "observed_null": r.isNull(),
+			"observed_details": errorDetails(r), "trace_id": trace, "elapsed_ms": r.elapsed().Milliseconds(), "head_before": before.Meta.Head, "head_after": after.Meta.Head,
+			"changesets": newChangesets(before, after), "verdict": verdict})
+	}()
+	before = f.state()
+	r = f.send(c)
+	after = f.state()
 	f.recordDigests(c.step, "binding-host-q5", before, after)
-	verdict := "PASS"
 	if r.code != "" || r.isNull() || len(r.result()) == 0 {
-		verdict = "RED"
-		f.redSteps = append(f.redSteps, c.step)
+		red = true
 		trace := ""
 		if r.err != nil {
 			trace = r.err.Data.TraceID
@@ -214,8 +231,5 @@ func (f *fixture) q5BindingHost(selector object) {
 			f.sameState(c.step, before, after)
 		}
 	}
-	f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": c.step, "method": c.method,
-		"principal": c.by, "kind": "baseline-comparison", "expected": "V0 Q5 claim commit", "observed_code": r.code, "observed_null": r.isNull(),
-		"observed_details": errorDetails(r), "head_before": before.Meta.Head, "head_after": after.Meta.Head,
-		"changesets": newChangesets(before, after), "verdict": verdict})
+	done = true
 }

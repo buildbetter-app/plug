@@ -5,12 +5,16 @@ import (
 	"testing"
 )
 
-// TestO5ProtectedFields: ordinary bead.create, bead.update and tx.apply that
-// touch a host-reserved gate path (fields.decision, epoch, duty, workload,
-// gate) or the create-only workload field after creation refuse
-// protected_record with zero writes, including a write of the unchanged value
-// and a set-then-restore inside one tx.apply. The stored subject, its gate
-// and the sealed instance are unchanged afterwards.
+// TestO5ProtectedFields: ordinary bead.create, bead.update and an owned-create
+// tx.apply that touch a host-reserved gate path (fields.decision, epoch,
+// duty, workload, gate) or the create-only workload field after creation
+// refuse protected_record with zero writes, including an update writing the
+// unchanged value. A set-then-restore inside one tx.apply writes nothing too,
+// but on this host it is refused forbidden: CP7 grants no principal a
+// tx.apply patch, so authorization refuses before the typed touch rule runs,
+// and that rule is recorded NOT_RUN at the public wire with its unit
+// coverage. The stored subject, its gate and the sealed instance are
+// unchanged afterwards.
 func TestO5ProtectedFields(t *testing.T) { runCell(t, cellO5, testO5ProtectedFields) }
 
 func testO5ProtectedFields(f *fixture) {
@@ -56,24 +60,29 @@ func testO5ProtectedFields(f *fixture) {
 	f.refuse("o5-batch-create-gate", author, "tx.apply", object{"changeSet": object{"ops": []any{
 		object{"kind": "create", "type": typeRelease, "fields": object{"artifact_digest": artifactDigest("o5-batch"), "gate": idRef(g.Gate)}},
 	}}}, key(f.cell+"/batch-create-gate"), protectedField("gate"))
-	// tx.apply set-then-restore inside one batch. The touch refuses even
-	// though the final image equals the stored one. CP7 grants an Agent no
-	// tx.apply patch, so authorization may refuse first; both write nothing.
+	// tx.apply set-then-restore inside one batch. CP7 grants no principal of
+	// this host a tx.apply patch, so authorization refuses first, with
+	// forbidden, and nothing is written. The typed touch rule (the touch
+	// refuses even though the final image equals the stored one) is not
+	// reachable here and is recorded NOT_RUN.
 	f.refuse("o5-batch-set-restore-create-only", author, "tx.apply", object{"changeSet": object{"ops": []any{
 		object{"kind": "patch", "target": idRef(g.Subject), "fields": object{"artifact_digest": artifactDigest("o5-swap")}},
 		object{"kind": "patch", "target": idRef(g.Subject), "fields": object{"artifact_digest": digest}},
-	}}}, key(f.cell+"/batch-set-restore-create-only"), refusal("protected_record", "forbidden").with(object{"reason": "create_only_field", "path": "fields.artifact_digest"}))
+	}}}, key(f.cell+"/batch-set-restore-create-only"), refusal("forbidden"))
 	f.refuse("o5-batch-set-restore-decision", author, "tx.apply", object{"changeSet": object{"ops": []any{
 		object{"kind": "patch", "target": idRef(g.Subject), "fields": object{"decision": "accepted"}},
 		object{"kind": "patch", "target": idRef(g.Subject), "fields": object{"decision": nil}},
-	}}}, key(f.cell+"/batch-set-restore-decision"), refusal("protected_record", "forbidden").with(object{"reason": "protected_field", "path": "fields.decision"}))
+	}}}, key(f.cell+"/batch-set-restore-decision"), refusal("forbidden"))
+	f.notRun("o5-touch-then-restore-at-public-wire",
+		"authorization refuses every tx.apply patch first: CP7 grants no tx.apply patch to any principal of this host",
+		"internal/core/service/edition2_ontology_test.go TestEdition2CreateAndProtectedFieldRefusals (set-then-restore of create_only_field and protected_field)")
 	// A new subject touched and restored in the same batch as its create:
 	// the authorization classifier refuses mixed typed creates and patches.
 	f.refuse("o5-batch-create-set-restore", author, "tx.apply", object{"changeSet": object{"ops": []any{
 		object{"kind": "create", "key": "subject", "type": typeRelease, "fields": object{"artifact_digest": artifactDigest("o5-batch-new")}},
 		object{"kind": "patch", "target": object{"key": "subject"}, "fields": object{"epoch": 3}},
 		object{"kind": "patch", "target": object{"key": "subject"}, "fields": object{"epoch": nil}},
-	}}}, key(f.cell+"/batch-create-set-restore"), refusal("forbidden", "protected_record"))
+	}}}, key(f.cell+"/batch-create-set-restore"), refusal("forbidden"))
 
 	// Nothing moved: the stored subject row and the sealed instance.
 	after := f.state()

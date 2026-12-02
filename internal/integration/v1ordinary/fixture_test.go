@@ -98,6 +98,9 @@ type fixture struct {
 	steps      int
 	redSteps   []string
 	deviations []string
+	// notRunChecks are designed checks this host cannot reach on the public
+	// wire (see notRun).
+	notRunChecks []string
 
 	renewMu   sync.Mutex
 	renewStop chan struct{}
@@ -434,8 +437,19 @@ func (f *fixture) reader() driver.Reader {
 }
 
 // deviate records a documented departure from the binding design's cell
-// shape in the cell result and the step log.
+// shape in the cell result and the step log. A deviation is never a PASS:
+// its step verdict is DEVIATION and runCell refuses PASS for the cell.
 func (f *fixture) deviate(step, reason string) {
 	f.deviations = append(f.deviations, reason)
-	f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": step, "kind": "deviation", "reason": reason, "verdict": "PASS"})
+	f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": step, "kind": "deviation", "reason": reason, "verdict": "DEVIATION"})
+}
+
+// notRun records a designed check this host cannot reach through the public
+// route, with the reason and the unit coverage that exercises it instead. It
+// appears in the cell result's not_run list and as a NOT_RUN step line, so a
+// passing cell never reads as proof of it.
+func (f *fixture) notRun(check, reason, coverage string) {
+	f.notRunChecks = append(f.notRunChecks, check+": "+reason+" (covered by "+coverage+")")
+	f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": check, "kind": "not-run",
+		"reason": reason, "coverage": coverage, "verdict": "NOT_RUN"})
 }

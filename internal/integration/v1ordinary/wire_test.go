@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -237,11 +236,12 @@ const (
 // want is the fixture-authored expectation of one step.
 type want struct {
 	outcome outcome
-	// codes are the admitted refusal codes; codes[0] is the designed code.
-	// More than one code is admitted only where the binding design leaves the
-	// authorization/typed-validation order observable to this caller.
+	// codes holds the one designed refusal code. A step never admits an
+	// alternative code, so its details and guard checks always run; a check
+	// this host cannot reach on the public wire is recorded NOT_RUN instead
+	// (see fixture.notRun).
 	codes []string
-	// details are required members of error.data.details for codes[0].
+	// details are required members of error.data.details.
 	details object
 	// original is the reply a replay must reproduce byte for byte.
 	original *reply
@@ -249,27 +249,29 @@ type want struct {
 	events []model.DurableEventType
 	// anyEvents admits a write whose event list is checked by the caller.
 	anyEvents bool
-	// guard is a required details.violations[].guard of codes[0].
+	// guard is a required details.violations[].guard.
 	guard string
 }
 
-func refusal(codes ...string) want { return want{outcome: refuses, codes: codes} }
+func refusal(code string) want { return want{outcome: refuses, codes: []string{code}} }
 
 func (w want) with(details object) want { w.details = details; return w }
 
 func (w want) violating(guard string) want { w.guard = guard; return w }
 
 // step sends one request and asserts its fixture-authored effect against the
-// complete durable state before and after.
+// complete durable state before and after. Its verdict is its own: RED when
+// one of its assertions stopped it (every assertion here is fatal) or failed
+// the test while it ran, whatever earlier steps recorded.
 func (f *fixture) step(c call, w want) reply {
 	f.t.Helper()
 	f.steps++
-	failed := f.t.Failed()
+	failedBefore, done := f.t.Failed(), false
 	var r reply
 	var before, after durableState
 	defer func() {
 		verdict := "PASS"
-		if f.t.Failed() && !failed {
+		if !done || !failedBefore && f.t.Failed() {
 			verdict = "RED"
 			f.redSteps = append(f.redSteps, c.step)
 		}
@@ -306,6 +308,7 @@ func (f *fixture) step(c call, w want) reply {
 	default:
 		f.t.Fatalf("%s: unknown outcome %q", c.step, w.outcome)
 	}
+	done = true
 	return r
 }
 
@@ -352,19 +355,20 @@ func (f *fixture) checkRefusal(c call, r reply, w want, before, after durableSta
 	if r.code == "" || len(r.result()) != 0 || r.replayed {
 		f.t.Fatalf("%s: want refusal %v without result; code=%q replayed=%v", c.step, w.codes, r.code, r.replayed)
 	}
-	if !slices.Contains(w.codes, r.code) {
-		f.t.Fatalf("%s: refusal code %q, want one of %v (details %v)", c.step, r.code, w.codes, errorDetails(r))
+	if len(w.codes) != 1 {
+		f.t.Fatalf("%s: a refusal step names exactly one designed code, got %v", c.step, w.codes)
 	}
-	if r.code == w.codes[0] {
-		details := errorDetails(r)
-		for name, value := range w.details {
-			if got, ok := details[name]; !ok || !reflect.DeepEqual(got, value) {
-				f.t.Fatalf("%s: error.data.details.%s = %v, want %v (details %v)", c.step, name, got, value, details)
-			}
+	if r.code != w.codes[0] {
+		f.t.Fatalf("%s: refusal code %q, want %q (details %v)", c.step, r.code, w.codes[0], errorDetails(r))
+	}
+	details := errorDetails(r)
+	for name, value := range w.details {
+		if got, ok := details[name]; !ok || !reflect.DeepEqual(got, value) {
+			f.t.Fatalf("%s: error.data.details.%s = %v, want %v (details %v)", c.step, name, got, value, details)
 		}
-		if w.guard != "" && !violates(details, w.guard) {
-			f.t.Fatalf("%s: details carry no violation of guard %q (details %v)", c.step, w.guard, details)
-		}
+	}
+	if w.guard != "" && !violates(details, w.guard) {
+		f.t.Fatalf("%s: details carry no violation of guard %q (details %v)", c.step, w.guard, details)
 	}
 	f.sameState(c.step, before, after)
 	if c.key != "" {

@@ -130,8 +130,13 @@ type cellResult struct {
 	Steps    int       `json:"steps"`
 	RedSteps []string  `json:"red_steps,omitempty"`
 	// Deviations are documented departures from the binding design's cell
-	// shape, each with the step that shows why.
+	// shape, each with the step that shows why. A cell with a deviation is
+	// never PASS.
 	Deviations []string `json:"deviations,omitempty"`
+	// NotRun lists designed checks this host cannot reach on the public wire,
+	// each with its reason and the unit coverage that exercises it instead.
+	// The cell's status covers only what it executed.
+	NotRun []string `json:"not_run,omitempty"`
 }
 
 // runCell runs one cell on both engines, each on a fresh store and one host,
@@ -149,11 +154,17 @@ func runCell(t *testing.T, cell string, run func(*fixture)) {
 		result := cellResult{Cell: cell, Engine: name, Status: "PASS", Proof: "public-wire loopback HTTP", Started: started, Finished: time.Now().UTC()}
 		if f != nil {
 			result.Host, result.Steps, result.RedSteps, result.Deviations = "v1-profile-"+profileName(profileFor(cell)), f.steps, f.redSteps, f.deviations
-			result.Profile = profileName(profileFor(cell))
+			result.Profile, result.NotRun = profileName(profileFor(cell)), f.notRunChecks
 		}
-		if !ok {
+		switch {
+		case !ok:
 			result.Status = "RED"
 			result.Reason = "an assertion failed; see steps.jsonl and the go test log"
+		case len(result.Deviations) != 0:
+			// PASS is only for a fully executed cell that matches the binding
+			// design; a documented deviation does not match it.
+			result.Status = "RED"
+			result.Reason = "the cell deviates from the binding design; see deviations and steps.jsonl"
 		}
 		if err := sink.save(filepath.Join("cells", cellFile(cell)), result); err != nil {
 			t.Error(err)

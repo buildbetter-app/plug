@@ -315,12 +315,13 @@ func (f *fixture) publicGate(step string, g guarded) {
 func (f *fixture) concurrentSameKey(c call, n int) []reply {
 	f.t.Helper()
 	f.steps++
-	failed := f.t.Failed()
+	failedBefore, done := f.t.Failed(), false
 	fresh := 0
 	var before, after durableState
 	defer func() {
+		// The verdict is this step's own (see step).
 		verdict := "PASS"
-		if f.t.Failed() && !failed {
+		if !done || !failedBefore && f.t.Failed() {
 			verdict = "RED"
 			f.redSteps = append(f.redSteps, c.step)
 		}
@@ -395,5 +396,6 @@ func (f *fixture) concurrentSameKey(c call, n int) []reply {
 	if !reflect.DeepEqual(change.Principal, c.by) || change.IdempotencyKey != c.key {
 		f.t.Fatalf("%s: concurrent commit principal/key differ", c.step)
 	}
+	done = true
 	return replies
 }
