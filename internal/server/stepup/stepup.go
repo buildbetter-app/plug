@@ -19,6 +19,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/presence"
 	"github.com/buildbetter-app/plugs/internal/core/principal"
+	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
@@ -144,7 +145,9 @@ func (e *Extension) mapError(ctx context.Context, err error) error {
 // MapError is the step-up error classification. ctx is the request context
 // and leaseLost reports whether the serving lease was lost. An untyped error
 // raised after the request context ended is busy, because some drivers
-// report a cancelled statement without wrapping the context error.
+// report a cancelled statement without wrapping the context error. Owner
+// fence refusals take the class the owner gives the same refusal at
+// admission (FenceError).
 func MapError(ctx context.Context, err error, leaseLost func() bool) error {
 	if err == nil {
 		return nil
@@ -155,6 +158,9 @@ func MapError(ctx context.Context, err error, leaseLost func() bool) error {
 	var failure *model.Error
 	if errors.As(err, &failure) {
 		return err
+	}
+	if mapped, ok := FenceError(err); ok {
+		return mapped
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return &model.Error{Message: "busy", Data: model.ErrorData{Code: "busy", Hint: "request deadline or cancellation reached; retry"}}
@@ -172,6 +178,39 @@ func MapError(ctx context.Context, err error, leaseLost func() bool) error {
 		return &model.Error{Message: "write_conflict", Data: model.ErrorData{Code: "write_conflict", Hint: "a concurrent protected write changed this state; retry"}}
 	}
 	return err
+}
+
+// FenceError maps an owner publication fence refusal that a protected
+// step-up commit can meet on a fenced owner host to the typed class the owner
+// gives the same refusal at admission (internal/server/owner, Owner.refuse):
+//
+//   - a stopped key is unauthenticated, and retrying cannot help;
+//   - a term that is not open, or admission latched after an uncertain
+//     publication, is retryable lease_not_held;
+//   - a bounded fence wait that ran out (and the release-side capacity and
+//     lifetime refusals) is retryable busy.
+//
+// publication.ErrTooLarge and publication.ErrInvalid are not mapped: a
+// step-up commit cannot meet the release lane's frame size, and ErrInvalid
+// reports composition misuse that must not be retried. ok is false for any
+// other error.
+func FenceError(err error) (error, bool) {
+	switch {
+	case err == nil:
+		return nil, false
+	case errors.Is(err, publication.ErrStopped):
+		return &model.Error{Message: "credential is stopped", Data: model.ErrorData{Code: "unauthenticated", Hint: "the admitted credential was stopped before the protected commit"}}, true
+	case errors.Is(err, publication.ErrNotServing):
+		return &model.Error{Message: "owner term is not open", Data: model.ErrorData{Code: "lease_not_held", Hint: "owner term is not open", Retryable: true}}, true
+	case errors.Is(err, publication.ErrLatched):
+		return &model.Error{Message: "owner admission is latched", Data: model.ErrorData{Code: "lease_not_held", Hint: "owner admission is latched pending reconciliation", Retryable: true}}, true
+	case errors.Is(err, publication.ErrTooLarge):
+		return nil, false
+	case errors.Is(err, publication.ErrDeadline), errors.Is(err, publication.ErrCapacity), errors.Is(err, publication.ErrExpired):
+		return &model.Error{Message: "protected commit refused", Data: model.ErrorData{Code: "busy", Hint: "publication fence " + publication.Reason(err) + "; retry", Retryable: true}}, true
+	default:
+		return nil, false
+	}
 }
 
 // CallerFor resolves the host-bound caller of an admitted request: the

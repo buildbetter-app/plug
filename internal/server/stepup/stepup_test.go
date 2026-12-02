@@ -13,6 +13,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/presence"
 	"github.com/buildbetter-app/plugs/internal/core/principal"
+	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
@@ -82,6 +83,55 @@ func TestMapErrorKeepsTypedErrorsAndMapsInfrastructure(t *testing.T) {
 	// A typed driver sentinel keeps its own mapping even then.
 	if c := code(t, stepup.MapError(ended, driver.ErrFenced{ExpectedEpoch: 2, ObservedEpoch: 3}, nil)); c != "lease_not_held" {
 		t.Fatalf("fenced after the request ended mapped to %s", c)
+	}
+}
+
+func TestMapErrorTypesOwnerFenceRefusals(t *testing.T) {
+	ctx := context.Background()
+	stopped := &publication.StoppedError{Record: publication.StopRecord{Key: publication.CredentialKey("t"), StopID: "s1", Lifetime: "credential", Term: 1}}
+	cases := []struct {
+		name      string
+		err       error
+		code      model.ErrorCode
+		retryable bool
+	}{
+		{"deadline", publication.ErrDeadline, "busy", true},
+		{"wrapped deadline", fmt.Errorf("sqlite: commit: %w", publication.ErrDeadline), "busy", true},
+		{"not serving", publication.ErrNotServing, "lease_not_held", true},
+		{"latched", fmt.Errorf("postgres: publish: %w", publication.ErrLatched), "lease_not_held", true},
+		{"stopped", publication.ErrStopped, "unauthenticated", false},
+		{"stopped record", fmt.Errorf("commit: %w", stopped), "unauthenticated", false},
+		{"capacity", publication.ErrCapacity, "busy", true},
+		{"expired", publication.ErrExpired, "busy", true},
+	}
+	for _, c := range cases {
+		// The fence class wins even after the request context ended or the
+		// lease was lost: the refusal is the more specific fact.
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+		for _, run := range []struct {
+			ctx  context.Context
+			lost func() bool
+		}{{ctx, nil}, {ended, func() bool { return true }}} {
+			got := stepup.MapError(run.ctx, c.err, run.lost)
+			var failure *model.Error
+			if !errors.As(got, &failure) || failure.Data.Code != c.code || failure.Data.Retryable != c.retryable {
+				t.Fatalf("%s: mapped to %#v, want %s retryable=%v", c.name, got, c.code, c.retryable)
+			}
+		}
+	}
+	// A frame larger than the release lane and composition misuse are not
+	// step-up refusals: they are left unmapped rather than given a retryable
+	// class (ErrTooLarge is also a capacity error, so order matters).
+	for _, err := range []error{publication.ErrTooLarge, publication.ErrInvalid} {
+		if mapped, ok := stepup.FenceError(err); ok || mapped != nil {
+			t.Fatalf("%v mapped to %v", err, mapped)
+		}
+	}
+	// An uncertain publication stays an uncertain publication.
+	uncertain := fmt.Errorf("commit: %w", driver.ErrIndeterminate{})
+	if got := stepup.MapError(ctx, uncertain, nil); got != uncertain {
+		t.Fatalf("indeterminate outcome changed: %v", got)
 	}
 }
 

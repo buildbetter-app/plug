@@ -1,1 +1,6 @@
 internal/integration/v1compose/README.md
+internal/server/v1compose/BUILD.bazel
+internal/server/v1compose/gate.go
+internal/server/v1compose/gate_test.go
+internal/server/v1compose/host.go
+internal/server/v1compose/host_test.go
