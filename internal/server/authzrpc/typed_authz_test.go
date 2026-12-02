@@ -664,10 +664,24 @@ func TestTypedTransitionDeniesEveryOtherAction(t *testing.T) {
 // active or inactive project, a generated gate, an ordinary node and a
 // missing node; for an owned create an active, inactive, unregistered or
 // absent project. No hint names a node's type or the project registry state.
+// A caveated key is such a caller too (permits never match a caveated
+// principal, even the author's), and a caveat that fails the typed decision
+// (an action outside "actions", a node or create outside "projects") refuses
+// exactly like the missing permit: the chain decides only after the stored
+// state checks passed, so its deny reason would tell owned nodes in active
+// projects and active project names apart.
 func TestTypedRefusalsAreUniformBeforeThePermit(t *testing.T) {
 	f := newTypedFixture(t, true, true)
 	f.install(t, typedV1Tuples()...)
 	stranger := model.PrincipalRef{Kind: "agent", ID: "agent:v1-bot", Sponsor: &model.PrincipalRef{Kind: "user", ID: "user:v1-stranger"}}
+	caveated := func(by model.PrincipalRef, caveats map[string]any) model.PrincipalRef {
+		by.Caveats = caveats
+		return by
+	}
+	reads := caveated(stranger, map[string]any{"actions": []any{"read"}})
+	modifies := caveated(stranger, map[string]any{"actions": []any{"modify"}})
+	inProject := caveated(stranger, map[string]any{"projects": []any{map[string]any{"id": typedTestProject}}})
+	authorReads := caveated(typedAuthor(), map[string]any{"actions": []any{"read"}})
 	missing := port.Change{Resource: model.ResourceRef{Kind: "bead", Ref: typedRef("brief-gone")},
 		Op:     model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Kind: model.OpPatch, Target: typedRef("brief-gone"), Fields: map[string]any{}}},
 		Before: f.bodies["brief-draft"], After: f.bodies["brief-draft"]}
@@ -698,12 +712,32 @@ func TestTypedRefusalsAreUniformBeforeThePermit(t *testing.T) {
 		"generated gate":   typedTransitionProposal(stranger, "authorize_release", f.typedTransitionChange(t, "review-new", nil)),
 		"ordinary node":    typedTransitionProposal(stranger, "publish", f.typedTransitionChange(t, "issue-open", nil)),
 		"missing node":     typedTransitionProposal(stranger, "publish", missing),
+
+		"read caveat, owned node":                typedTransitionProposal(reads, "publish", f.typedTransitionChange(t, "brief-draft", nil)),
+		"read caveat, guarded subject":           typedTransitionProposal(reads, "deploy", f.typedTransitionChange(t, "release-staged", nil)),
+		"read caveat, generated gate":            typedTransitionProposal(reads, "authorize_release", f.typedTransitionChange(t, "review-new", nil)),
+		"read caveat, inactive project":          typedTransitionProposal(reads, "publish", f.typedTransitionChange(t, "brief-closed", nil)),
+		"read caveat, ordinary node":             typedTransitionProposal(reads, "publish", f.typedTransitionChange(t, "issue-open", nil)),
+		"modify caveat, owned node":              typedTransitionProposal(modifies, "publish", f.typedTransitionChange(t, "brief-draft", nil)),
+		"modify caveat, guarded subject":         typedTransitionProposal(modifies, "deploy", f.typedTransitionChange(t, "release-staged", nil)),
+		"modify caveat, generated gate":          typedTransitionProposal(modifies, "authorize_release", f.typedTransitionChange(t, "review-new", nil)),
+		"project caveat, another active project": typedTransitionProposal(inProject, "publish", f.typedTransitionChange(t, "brief-other", nil)),
+		"project caveat, its own project":        typedTransitionProposal(inProject, "publish", f.typedTransitionChange(t, "brief-draft", nil)),
+		"author read caveat, owned node":         typedTransitionProposal(authorReads, "publish", f.typedTransitionChange(t, "brief-draft", nil)),
 	})
 	uniform(t, typedCreateDenied, map[string]port.ProposedChange{
 		"active project":       typedProposal(stranger, "bead.create", typedBriefCreate(t, "brief-u1", typedTestProject)),
 		"inactive project":     typedProposal(stranger, "bead.create", typedBriefCreate(t, "brief-u2", typedClosedProject)),
 		"unregistered project": typedProposal(stranger, "bead.create", typedBriefCreate(t, "brief-u3", "missing-project")),
 		"no project":           noProject,
+
+		"read caveat, active project":            typedProposal(reads, "bead.create", typedBriefCreate(t, "brief-u5", typedTestProject)),
+		"read caveat, inactive project":          typedProposal(reads, "bead.create", typedBriefCreate(t, "brief-u6", typedClosedProject)),
+		"modify caveat, active project":          typedProposal(modifies, "bead.create", typedBriefCreate(t, "brief-u7", typedTestProject)),
+		"project caveat, another active project": typedProposal(inProject, "bead.create", typedBriefCreate(t, "brief-u8", typedOtherProject)),
+		"project caveat, its own project":        typedProposal(inProject, "bead.create", typedBriefCreate(t, "brief-u9", typedTestProject)),
+		"project caveat, unregistered project":   typedProposal(inProject, "bead.create", typedBriefCreate(t, "brief-u10", "missing-project")),
+		"author read caveat, active project":     typedProposal(authorReads, "bead.create", typedReleaseChanges(t, "release-u1", "review-u1", typedTestProject)...),
 	})
 }
 

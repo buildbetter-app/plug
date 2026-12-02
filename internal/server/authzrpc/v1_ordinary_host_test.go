@@ -39,6 +39,8 @@ const (
 	v1HostProject       = "v1-project"
 	v1HostClosedProject = "closed-project"
 	v1HostGhostProject  = "ghost-project"
+	// v1HostOtherProject is a second active project with no grant or permit.
+	v1HostOtherProject = "other-project"
 )
 
 var (
@@ -126,6 +128,7 @@ func newV1HostFixture(t *testing.T, engine string, extension bool, seed ...confo
 		Projects: []authzfixed.Project{
 			{Ref: model.RefByID(v1HostProject, model.Natural64(0)), Name: v1HostProject, InstallationID: "fixed", Active: true},
 			{Ref: model.RefByID(v1HostClosedProject, model.Natural64(0)), Name: v1HostClosedProject, InstallationID: "fixed", Active: false},
+			{Ref: model.RefByID(v1HostOtherProject, model.Natural64(0)), Name: v1HostOtherProject, InstallationID: "fixed", Active: true},
 		},
 		Grants: []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: "user:v1-owner"}, Scope: authz.Scope{Kind: authz.ProjectScope, Ref: model.RefByID(v1HostProject, model.Natural64(0))}, Role: "involved"}},
 	}
@@ -333,14 +336,20 @@ func v1HostNode(t *testing.T, id, typ, project string, fields map[string]any) co
 
 // A caller without a permit gets one byte-identical public refusal from the
 // typed routes, whatever the target: node.transition on an ordinary issue, an
-// owned brief, a guarded release, its generated gate, a brief in an inactive
-// project or in an unregistered one; an owned create in an active, inactive or
-// unregistered project. Nothing is written.
+// owned brief, a guarded release, its generated gate, a brief in another
+// active project, in an inactive project or in an unregistered one; an owned
+// create in an active, another active, inactive or unregistered project. An
+// operator-issued caveated key of the same Agent gets the same bytes when its
+// caveats fail the typed decision (actions [read] or [modify], or projects
+// [v1-project] against a node or create in another project), so a caveat
+// never tells owned nodes in active projects, or active project names, apart.
+// Nothing is written.
 func TestV1HostTypedRefusalsAreUniform(t *testing.T) {
 	v1HostEngines(t, func(t *testing.T, engine string) {
 		f := newV1HostFixture(t, engine, true,
 			v1HostNode(t, "pl-closed-brief", "brief", v1HostClosedProject, map[string]any{"title": "Closed brief", "status": "draft"}),
-			v1HostNode(t, "pl-ghost-brief", "brief", v1HostGhostProject, map[string]any{"title": "Ghost brief", "status": "draft"}))
+			v1HostNode(t, "pl-ghost-brief", "brief", v1HostGhostProject, map[string]any{"title": "Ghost brief", "status": "draft"}),
+			v1HostNode(t, "pl-other-brief", "brief", v1HostOtherProject, map[string]any{"title": "Other brief", "status": "draft"}))
 		issue := f.commit("issue", v1HostAuthor, "bead.create", v1HostIssue("plain")).Results[0].Ref.ID
 		brief := f.commit("brief", v1HostAuthor, "bead.create", map[string]any{"type": "brief", "fields": map[string]any{"title": "Brief"}}).Results[0].Ref.ID
 		release := f.commit("release", v1HostAuthor, "bead.create", map[string]any{"type": "release", "fields": map[string]any{"title": "Release", "artifact_digest": "sha256:uniform"}}).Results[0]
@@ -372,34 +381,66 @@ func TestV1HostTypedRefusalsAreUniform(t *testing.T) {
 				}
 			}
 		}
-		transition := func(id, action string) func(int) v1HostReply {
+		// Caveated keys of v1HostBot (authnapikey issues scoped keys because
+		// authorization is installed).
+		scoped := func(caveats map[string]any) model.PrincipalRef {
+			by := v1HostBot
+			by.Caveats = caveats
+			return by
+		}
+		reads := scoped(map[string]any{"actions": []any{"read"}})
+		modifies := scoped(map[string]any{"actions": []any{"modify"}})
+		inProject := scoped(map[string]any{"projects": []any{map[string]any{"id": v1HostProject}}})
+		transitionAs := func(by model.PrincipalRef, label, id, action string) func(int) v1HostReply {
 			return func(n int) v1HostReply {
-				return f.call(v1HostBot, "node.transition", map[string]any{"id": v1HostID(id), "action": action}, v1HostKey(fmt.Sprintf("transition/%s/%s/%d", id, action, n)))
+				return f.call(by, "node.transition", map[string]any{"id": v1HostID(id), "action": action}, v1HostKey(fmt.Sprintf("transition/%s/%s/%s/%d", label, id, action, n)))
 			}
 		}
+		transition := func(id, action string) func(int) v1HostReply { return transitionAs(v1HostBot, "plain", id, action) }
 		transitions := map[string]func(int) v1HostReply{
 			"issue":                 transition(issue, "x"),
 			"brief":                 transition(brief, "publish"),
 			"release":               transition(release.Ref.ID, "deploy"),
 			"gate":                  transition(gate, "authorize_release"),
+			"other-project":         transition("pl-other-brief", "publish"),
 			"inactive-project":      transition("pl-closed-brief", "publish"),
 			"unregistered-project":  transition("pl-ghost-brief", "publish"),
 			"issue-unknown-action":  transition(issue, "deploy"),
 			"gate-unknown-action":   transition(gate, "x"),
 			"brief-unknown-action":  transition(brief, "x"),
 			"closed-unknown-action": transition("pl-closed-brief", "x"),
+
+			"read-caveat-issue":            transitionAs(reads, "read", issue, "x"),
+			"read-caveat-brief":            transitionAs(reads, "read", brief, "publish"),
+			"read-caveat-release":          transitionAs(reads, "read", release.Ref.ID, "deploy"),
+			"read-caveat-gate":             transitionAs(reads, "read", gate, "authorize_release"),
+			"read-caveat-inactive-project": transitionAs(reads, "read", "pl-closed-brief", "publish"),
+			"modify-caveat-brief":          transitionAs(modifies, "modify", brief, "publish"),
+			"modify-caveat-release":        transitionAs(modifies, "modify", release.Ref.ID, "deploy"),
+			"modify-caveat-gate":           transitionAs(modifies, "modify", gate, "authorize_release"),
+			"project-caveat-other-project": transitionAs(inProject, "project", "pl-other-brief", "publish"),
+			"project-caveat-own-project":   transitionAs(inProject, "project", brief, "publish"),
 		}
 		uniform("node.transition", typedTransitionDenied, transitions)
-		create := func(project string) func(int) v1HostReply {
+		createAs := func(by model.PrincipalRef, label, project string) func(int) v1HostReply {
 			return func(n int) v1HostReply {
-				return f.call(v1HostBot, "bead.create", map[string]any{"type": "release", "fields": map[string]any{"artifact_digest": "sha256:probe"}, "_meta": map[string]any{"project": project}},
-					v1HostKey(fmt.Sprintf("create/%s/%d", project, n)))
+				return f.call(by, "bead.create", map[string]any{"type": "release", "fields": map[string]any{"artifact_digest": "sha256:probe"}, "_meta": map[string]any{"project": project}},
+					v1HostKey(fmt.Sprintf("create/%s/%s/%d", label, project, n)))
 			}
 		}
+		create := func(project string) func(int) v1HostReply { return createAs(v1HostBot, "plain", project) }
 		uniform("owned create", typedCreateDenied, map[string]func(int) v1HostReply{
 			"active-project":       create(v1HostProject),
+			"other-active-project": create(v1HostOtherProject),
 			"inactive-project":     create(v1HostClosedProject),
 			"unregistered-project": create(v1HostGhostProject),
+
+			"read-caveat-active-project":          createAs(reads, "read", v1HostProject),
+			"read-caveat-inactive-project":        createAs(reads, "read", v1HostClosedProject),
+			"modify-caveat-active-project":        createAs(modifies, "modify", v1HostProject),
+			"project-caveat-other-active-project": createAs(inProject, "project", v1HostOtherProject),
+			"project-caveat-own-project":          createAs(inProject, "project", v1HostProject),
+			"project-caveat-unregistered-project": createAs(inProject, "project", v1HostGhostProject),
 		})
 		// The same holds after the nodes' project is deactivated (replacing
 		// the authority facts publishes its own empty system changeset).
