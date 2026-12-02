@@ -14,8 +14,15 @@ internal/core/ontology/edition2/v1_test.go
 internal/core/ontology/edition2_layer.go
 internal/core/ontology/edition2_layer_test.go
 internal/core/pipeline/typed_seam.go
+internal/core/service/node_transition.go
+internal/core/service/node_transition_test.go
 internal/integration/v1ordinary/README.md
 internal/plugins/authzpermits/BUILD.bazel
 internal/plugins/authzpermits/permits.go
 internal/plugins/authzpermits/permits_test.go
+internal/server/authzrpc/node_transition.go
 internal/server/authzrpc/rule_install.go
+internal/server/authzrpc/v1_ordinary.go
+internal/server/authzrpc/v1_ordinary_test.go
+internal/server/rpc/node_transition.go
+internal/server/rpc/node_transition_test.go

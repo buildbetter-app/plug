@@ -7,6 +7,7 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/events",
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/ontology/edition2",
@@ -29,6 +30,7 @@ go_test(
     tags = ["block-network", "exclusive"],
     deps = [
         "//internal/core/events",
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/pipeline",
