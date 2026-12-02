@@ -287,6 +287,8 @@ func (j *journal) mutateOnce(ctx context.Context, intent publication.CommitInten
 	if j.fence == nil {
 		return journalState{}, false, errors.New("owner: the journal has no publication fence")
 	}
+	ctx, release := publicationContext(ctx)
+	defer release()
 	checkpoints, err := j.checkpoints()
 	if err != nil {
 		return journalState{}, false, err
@@ -379,6 +381,35 @@ func (j *journal) mutateOnce(ctx context.Context, intent publication.CommitInten
 // recovers.
 func (j *journal) latch(reason string) {
 	j.fence.Latch(reason)
+}
+
+// publicationContext returns the context of one journal publication. It ends
+// with ctx (cancellation and deadline) and keeps ctx's trace attribution
+// (request and connection), but carries none of ctx's other values. The
+// journal's commits are the owner's own control publications: they must not
+// inherit a caller's keys, pre-COMMIT callbacks (which the storage driver may
+// compose outer first) or workflow bindings. Otherwise the request's fence
+// check would refuse the confirmation of a self-stop, whose key the stop has
+// just denied.
+func publicationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		base, cancel = context.WithDeadline(base, deadline)
+	} else {
+		base, cancel = context.WithCancel(base)
+	}
+	stop := context.AfterFunc(ctx, cancel)
+	if request := publication.RequestFrom(ctx); request != "" {
+		base = publication.WithRequest(base, request)
+	}
+	if connection := publication.ConnectionFrom(ctx); connection != "" {
+		base = publication.WithConnection(base, connection)
+	}
+	return base, func() {
+		stop()
+		cancel()
+	}
 }
 
 // recordStart durably records the open term and, in the same fenced

@@ -42,6 +42,7 @@ internal/server/authn/credential_test.go
 internal/server/owner/BUILD.bazel
 internal/server/owner/extension.go
 internal/server/owner/journal.go
+internal/server/owner/journal_context_test.go
 internal/server/owner/owner.go
 internal/server/owner/provider.go
 internal/server/owner/provider_test.go
