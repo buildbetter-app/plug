@@ -4026,6 +4026,11 @@ func (b *workflowPublicationBarrier) ReadSourcePlaneSnapshotMetadata(ctx context
 	return metadata.ReadSourcePlaneSnapshotMetadata(ctx, view, keys)
 }
 
+func (b *workflowPublicationBarrier) Persistent() bool {
+	persistent, ok := b.WorkflowCheckpointStore.(driver.PersistentCheckpointStore)
+	return ok && persistent.Persistent()
+}
+
 func TestProviderFieldOwnershipFollowsCommittedOntologyAcrossPublication(t *testing.T) {
 	for _, path := range []string{"invoke", "replacement"} {
 		t.Run(path, func(t *testing.T) {
