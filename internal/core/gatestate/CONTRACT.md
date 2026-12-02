@@ -44,7 +44,18 @@ mark). `ConsumeObligation` runs in the same `driver.WriteTx` after the writer
 acquired the union of locks and `Head`; it fences every relied-on key at its
 observed generation with `ExpectCheckpoint` (`Recheck`) and stages its single
 consumption with a generation-zero `StageCheckpoint`. Any error refuses with
-zero writes. The attestation track
+zero writes.
+
+Provisional simplification: the `ObligationReceipt` a hook returns is advisory.
+The V1 writer does not persist it or bind it into the action's idempotency
+receipt or changeset. The consumption checkpoint, staged under its fixed
+(subject, action, gate, epoch) key atomically with the action's commit, is the
+only durable application record, so it must bind that tuple and the sealed
+workload commitment (edition-2 schema: "bind the same tuple and workload
+digest into the decision and application receipt"). `ObligationRequest`
+carries no action identity (idempotency key, attempt, revision) a hook could
+bind instead. Binding the receipt into the action's private receipt is a B0
+item. The attestation track
 (`internal/core/gateattest`) owns the observation, decision and consumption
 keys and codecs and implements the hook; `RefuseObligations` is the default.
 The refusal is the existing `precondition_failed` code with

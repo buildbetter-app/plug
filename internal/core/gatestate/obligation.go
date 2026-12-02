@@ -67,8 +67,13 @@ func (r ObligationRequest) Validate() error {
 }
 
 // ObligationReceipt names the exact sealed decision a hook verified and the
-// checkpoint key it consumed. The writer binds it into the action's receipt.
-// The decision and consumption keys belong to the attestation track.
+// checkpoint key it consumed. It is advisory in V1: the writer does not
+// persist it or bind it into the action's idempotency receipt (deferred to
+// B0). The durable application record is the consumption checkpoint the hook
+// stages under its fixed (subject, action, gate, epoch) key, atomically with
+// the action's commit; that record must bind the tuple and the sealed
+// workload commitment. The decision and consumption keys belong to the
+// attestation track.
 type ObligationReceipt struct {
 	Instance       Instance `json:"instance"`
 	DecisionKey    string   `json:"decisionKey"`

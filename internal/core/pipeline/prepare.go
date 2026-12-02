@@ -122,7 +122,6 @@ type prepared struct {
 	obligation        *gatestate.ObligationRequest
 	obligationHook    gatestate.ObligationHook
 	obligationLocks   []driver.LockRequest
-	obligationReceipt *gatestate.ObligationReceipt
 	release           *claimReleaseMode
 	warnings          []model.Warning
 	mutators          []string

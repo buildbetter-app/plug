@@ -76,18 +76,17 @@ func (w *Writer) planObligation(ctx context.Context, p *prepared, by model.Princ
 }
 
 // consumeObligation runs inside the write transaction after Head and the
-// receipt recheck, once the planned locks are held. The hook verifies and
-// stages its single consumption; any error rolls the action back.
+// receipt recheck, once the planned locks are held. The hook fences and
+// stages its single consumption; any error rolls the action back. The
+// returned ObligationReceipt is advisory (see gatestate CONTRACT.md): the
+// consumption checkpoint is the durable application record, and binding the
+// receipt into the action's own receipt is deferred to B0.
 func (w *Writer) consumeObligation(ctx context.Context, tx driver.WriteTx, p *prepared) error {
 	if p.obligation == nil {
 		return nil
 	}
-	receipt, err := p.obligationHook.ConsumeObligation(ctx, tx, *p.obligation)
-	if err != nil {
-		return err
-	}
-	p.obligationReceipt = &receipt
-	return nil
+	_, err := p.obligationHook.ConsumeObligation(ctx, tx, *p.obligation)
+	return err
 }
 
 // prepareTypedEffects seals every generated gate from its final subject image
