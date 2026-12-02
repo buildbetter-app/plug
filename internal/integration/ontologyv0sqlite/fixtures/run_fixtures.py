@@ -646,7 +646,7 @@ def read_discriminator(peer, selector, names):
                 {"marker": marker, "sourceRevision": source_revision, "history": source_history})
     ready = peer.call("bead.ready", {"limit": 50, "_meta": meta})
     items = {item_name(item): item for item in ready["items"]}
-    reviewed = onto["schema"]["properties"].get("reviewed")
+    reviewed = onto["schema"]["properties"]["fields"]["properties"].get("reviewed")
     if reviewed is not None:
         reviewed = {key: reviewed[key] for key in ("type", "default")}
     return {"order": [name for name in items if name in names], "marker": marker, "field": reviewed}, items
@@ -686,7 +686,7 @@ def f2r(cwd, unmarked, marked):
             request["_meta"].update({"scope": selector} if selector else {"project": PROJECT})
             point = {"id": request["id"]}
             prior_doc = peer.call("bead.get", point, step="discriminator-before")
-            require("reviewed" not in prior_doc["fields"], "discriminator field unexpectedly prepopulated")
+            require("reviewed" not in prior_doc["bead"]["fields"], "discriminator field unexpectedly prepopulated")
             before = logical(peer.dump("before.dump", "head"), db)
             original = peer.call("bead.update", request, errors="*", step="discriminator-update", request_id=501)
             original_exchange = peer.last_exchange
@@ -694,7 +694,7 @@ def f2r(cwd, unmarked, marked):
             require(observed == want, {"observed": observed, "expected": want})
             after_doc = peer.call("bead.get", point, step="discriminator-after")
             if label == "marked":
-                require(after_doc["fields"].get("reviewed") is True, after_doc)
+                require(after_doc["bead"]["fields"].get("reviewed") is True, after_doc)
                 (lane / "accepted.result.json").write_bytes(exact_commit(original_exchange))
             else:
                 require(after_doc == prior_doc, "unmarked field refusal modified the node")
