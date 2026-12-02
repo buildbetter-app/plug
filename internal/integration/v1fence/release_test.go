@@ -82,9 +82,13 @@ func measure(t *testing.T, h *host, recorder *publication.Recorder, name string,
 	sampler := &stagedSampler{h: h, match: match}
 	h.hooks.set(sampler.hook, nil, nil)
 	bodyDigest, connection, status := do()
-	after := h.probe.sample(t)
 	h.hooks.clear()
 	info, before := sampler.result(t)
+	// The client can read the bytes before the server goroutine records the
+	// frame's write_end, so wait for it: the window and the engine sample
+	// after it then cover the whole release, stage to write_end.
+	events := waitTrace(t, recorder, writeEnd(info))
+	after := h.probe.sample(t)
 	record := releaseRecord{Case: name, Frame: info, Before: before, After: after, BodySHA256: bodyDigest, Connection: connection, Status: status}
 	record.SameEngine, record.EngineDiff = h.probe.sameWrites(before, after)
 	if !record.SameEngine {
@@ -93,7 +97,6 @@ func measure(t *testing.T, h *host, recorder *publication.Recorder, name string,
 	if bodyDigest != info.Digest {
 		t.Errorf("%s: socket bytes %s differ from the admitted frame %s", name, bodyDigest, info.Digest)
 	}
-	events := recorder.Events()
 	record.Window = releaseWindow(t, events, info.Route, info.Stream, info.Sequence)
 	for _, event := range record.Window {
 		if event.Kind == publication.EventAdmit {
