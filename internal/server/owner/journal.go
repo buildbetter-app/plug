@@ -1,0 +1,395 @@
+package owner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/publication"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+// recordKind prefixes the owner journal's host-owned checkpoint key. No
+// ordinary node writer stages checkpoint keys in this namespace.
+const recordKind = "plug.v1.owner"
+
+// journalVersion is the journal body schema version.
+const journalVersion = 1
+
+// ownerPrincipal is the host system identity for the owner's own bounded
+// metadata path (term start, floor confirmation, term close). It has exactly
+// that capability and is never used for a caller's write.
+var ownerPrincipal = model.PrincipalRef{Kind: "system", ID: "plug-v1-owner"}
+
+// journal is the owner's durable local term, stop, outbox and confirmation
+// state, kept in one host-owned checkpoint of the Plug store. Every mutation
+// is a native checkpoint CAS published under the owner's publication fence.
+type journal struct {
+	store        driver.Store
+	lease        driver.ActiveLease
+	installation string
+	now          func() time.Time
+}
+
+func newJournal(store driver.Store, lease driver.ActiveLease, installation string, now func() time.Time) *journal {
+	return &journal{store: store, lease: lease, installation: installation, now: now}
+}
+
+// journalState is the decoded journal record.
+type journalState struct {
+	Version      int         `json:"version"`
+	Installation string      `json:"installation"`
+	Lineage      string      `json:"lineage"`
+	Terms        []termEntry `json:"terms"`
+	Stops        []stopEntry `json:"stops"`
+}
+
+type termEntry struct {
+	Term        uint64                      `json:"term"`
+	Owner       string                      `json:"owner"`
+	Incarnation string                      `json:"incarnation"`
+	Open        authorityfloor.TermReceipt  `json:"open"`
+	StartedAt   time.Time                   `json:"startedAt"`
+	Sequence    uint64                      `json:"sequence"`
+	Close       *authorityfloor.TermReceipt `json:"close,omitempty"`
+	ClosedAt    *time.Time                  `json:"closedAt,omitempty"`
+}
+
+// stopEntry is one durable keyed deny plus its outbox payload and, once
+// confirmed, the verified signed floor receipt. Bearer material is never
+// stored: Key is a one-way stop key and StatusVerifier is a digest.
+type stopEntry struct {
+	StopID         string                        `json:"stopId"`
+	Key            string                        `json:"key"`
+	Lifetime       string                        `json:"lifetime"`
+	Term           uint64                        `json:"term"`
+	Sequence       uint64                        `json:"sequence"`
+	Class          string                        `json:"class"`
+	RequestID      string                        `json:"requestId"`
+	RequestDigest  string                        `json:"requestDigest"`
+	StatusVerifier string                        `json:"statusVerifier,omitempty"`
+	Initiator      *model.PrincipalRef           `json:"initiator,omitempty"`
+	Issuer         string                        `json:"issuer,omitempty"`
+	Receipt        string                        `json:"receipt"`
+	Previous       string                        `json:"previous"`
+	Chain          string                        `json:"chain"`
+	CommittedAt    time.Time                     `json:"committedAt"`
+	Confirmation   *authorityfloor.AppendReceipt `json:"confirmation,omitempty"`
+	ConfirmedAt    *time.Time                    `json:"confirmedAt,omitempty"`
+}
+
+func (s stopEntry) floorEntry() authorityfloor.FloorEntry {
+	return authorityfloor.FloorEntry{Term: s.Term, Sequence: s.Sequence, StopID: s.StopID, Key: s.Key, Lifetime: s.Lifetime, Receipt: s.Receipt, Previous: s.Previous, Chain: s.Chain}
+}
+
+func (s stopEntry) record() publication.StopRecord {
+	return publication.StopRecord{Key: publication.Key(s.Key), StopID: s.StopID, Lifetime: s.Lifetime, Term: s.Term, Sequence: s.Sequence}
+}
+
+func (st journalState) hasTerm(term uint64) bool {
+	for _, entry := range st.Terms {
+		if entry.Term == term {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *journalState) termEntry(term uint64) *termEntry {
+	for i := range st.Terms {
+		if st.Terms[i].Term == term {
+			return &st.Terms[i]
+		}
+	}
+	return nil
+}
+
+func (st journalState) termSequence(term uint64) uint64 {
+	for _, entry := range st.Terms {
+		if entry.Term == term {
+			return entry.Sequence
+		}
+	}
+	return 0
+}
+
+func (st journalState) stopRecords() []publication.StopRecord {
+	out := make([]publication.StopRecord, 0, len(st.Stops))
+	for _, stop := range st.Stops {
+		out = append(out, stop.record())
+	}
+	return out
+}
+
+func (st journalState) floorEntries() []authorityfloor.FloorEntry {
+	out := make([]authorityfloor.FloorEntry, 0, len(st.Stops))
+	for _, stop := range st.Stops {
+		out = append(out, stop.floorEntry())
+	}
+	return out
+}
+
+func (st journalState) pending() bool {
+	for _, stop := range st.Stops {
+		if stop.Confirmation == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// chain returns the journal chain digest after the last local entry, or the
+// installation genesis when no stop exists.
+func (st journalState) chain(installation, lineage string) string {
+	if len(st.Stops) == 0 {
+		return authorityfloor.Genesis(installation, lineage)
+	}
+	return st.Stops[len(st.Stops)-1].Chain
+}
+
+func (st journalState) stopByKey(key string) (stopEntry, bool) {
+	for _, stop := range st.Stops {
+		if stop.Key == key {
+			return stop, true
+		}
+	}
+	return stopEntry{}, false
+}
+
+func (st journalState) stopByRequest(requestID string) (stopEntry, bool) {
+	for _, stop := range st.Stops {
+		if stop.RequestID == requestID {
+			return stop, true
+		}
+	}
+	return stopEntry{}, false
+}
+
+// matchFloor requires the verified external floor to equal the local journal
+// exactly (same entries, order and chain). It is checked at start, when the
+// previous term must be cleanly closed and every local stop confirmed.
+func (st journalState) matchFloor(installation, lineage string, floor authorityfloor.State) error {
+	if len(floor.Entries) != len(st.Stops) {
+		return fmt.Errorf("%w: external floor has %d entries, local journal has %d", ErrContinuity, len(floor.Entries), len(st.Stops))
+	}
+	for i, stop := range st.Stops {
+		if stop.Confirmation == nil {
+			return fmt.Errorf("%w: local stop %s is unconfirmed at start", ErrContinuity, stop.StopID)
+		}
+		if floor.Entries[i] != stop.floorEntry() {
+			return fmt.Errorf("%w: floor entry %d differs", ErrContinuity, i)
+		}
+	}
+	if floor.Current.Term != 0 && floor.Current.Chain != st.chain(installation, lineage) {
+		return fmt.Errorf("%w: chain digest differs", ErrContinuity)
+	}
+	return nil
+}
+
+// key is the host-owned checkpoint key of this installation's journal. The
+// journal lives in the checkpoint plane: it never advances the graph head and
+// never appears in changesets, history or events, so ordinary readers and
+// event materialization are unaffected.
+func (j *journal) key() string { return recordKind + "/" + j.installation }
+
+func (j *journal) lock() (driver.LockRequest, error) {
+	fact, err := driver.NewReadFact(j.key())
+	if err != nil {
+		return driver.LockRequest{}, err
+	}
+	return driver.LockRequest{Key: driver.LockKey{Kind: driver.LockReadFact, Fact: fact}, Mode: driver.LockUpdate}, nil
+}
+
+func (j *journal) checkpoints() (driver.CheckpointStore, error) {
+	checkpoints, ok := j.store.(driver.CheckpointStore)
+	if !ok {
+		return nil, fmt.Errorf("owner: the journal needs a checkpoint store: %w", driver.ErrUnsupported)
+	}
+	return checkpoints, nil
+}
+
+func (j *journal) decode(cp driver.Checkpoint) (journalState, error) {
+	if cp.Generation == 0 || len(cp.Payload) == 0 {
+		return journalState{Version: journalVersion, Installation: j.installation}, nil
+	}
+	var state journalState
+	if err := json.Unmarshal(cp.Payload, &state); err != nil {
+		return journalState{}, fmt.Errorf("owner: journal checkpoint: %w", err)
+	}
+	if state.Version != journalVersion || state.Installation != j.installation {
+		return journalState{}, fmt.Errorf("owner: journal checkpoint does not match installation %s", j.installation)
+	}
+	return state, nil
+}
+
+// load reads the committed journal. It opens no transaction.
+func (j *journal) load(ctx context.Context) (journalState, error) {
+	state, _, err := j.loadGeneration(ctx)
+	return state, err
+}
+
+func (j *journal) loadGeneration(ctx context.Context) (journalState, uint64, error) {
+	checkpoints, err := j.checkpoints()
+	if err != nil {
+		return journalState{}, 0, err
+	}
+	cp, err := checkpoints.LoadCheckpoint(ctx, j.key())
+	if err != nil {
+		return journalState{}, 0, err
+	}
+	state, err := j.decode(cp)
+	return state, cp.Generation, err
+}
+
+// mutate runs change on the journal under its update read-fact lock and
+// publishes the result as a checkpoint CAS with CommitNoop, with gate bound
+// as the native pre-COMMIT callback. When change reports no change the
+// transaction rolls back before Head and nothing is written.
+func (j *journal) mutate(ctx context.Context, gate *publication.CommitGate, principal model.PrincipalRef, change func(*journalState) (bool, error)) (journalState, bool, error) {
+	checkpoints, err := j.checkpoints()
+	if err != nil {
+		return journalState{}, false, err
+	}
+	lock, err := j.lock()
+	if err != nil {
+		return journalState{}, false, err
+	}
+	meta, err := j.store.Meta(ctx)
+	if err != nil {
+		return journalState{}, false, err
+	}
+	tx, err := j.store.Write(ctx, j.lease)
+	if err != nil {
+		return journalState{}, false, err
+	}
+	defer func() { _ = tx.Close() }()
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	stager, okStage := tx.(driver.CheckpointWriteTx)
+	committer, okCommit := tx.(driver.NoopCommitter)
+	if !okStage || !okCommit {
+		return journalState{}, false, fmt.Errorf("owner: transaction lacks checkpoint publication: %w", driver.ErrUnsupported)
+	}
+	states, err := tx.Lock(ctx, []driver.LockRequest{lock})
+	if err != nil {
+		return journalState{}, false, err
+	}
+	if len(states) != 1 {
+		return journalState{}, false, errors.New("owner: journal lock was not acquired")
+	}
+	cp, err := checkpoints.LoadCheckpoint(ctx, j.key())
+	if err != nil {
+		return journalState{}, false, err
+	}
+	state, err := j.decode(cp)
+	if err != nil {
+		return journalState{}, false, err
+	}
+	changed, err := change(&state)
+	if err != nil || !changed {
+		return state, false, err
+	}
+	if _, err := tx.Head(ctx); err != nil {
+		return journalState{}, false, err
+	}
+	body, err := json.Marshal(state)
+	if err != nil {
+		return journalState{}, false, err
+	}
+	if err := stager.StageCheckpoint(ctx, j.key(), cp.Generation, body); err != nil {
+		return journalState{}, false, err
+	}
+	commitCtx := driver.WithWorkflowScopeAuthority(ctx, gate.Acquire)
+	_, err = committer.CommitNoop(commitCtx, driver.ChangesetHeader{
+		Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Time: j.now().UTC(),
+		Principal: principal, LockKeys: []driver.LockKey{lock.Key},
+	})
+	switch {
+	case err == nil && gate.Ticket() == nil:
+		// The driver published without running the fenced pre-COMMIT
+		// callback. The local fact view cannot be proven current: fail closed.
+		return state, true, errors.New("owner: journal publication bypassed the fence")
+	case err == nil:
+		gate.Committed()
+		return state, true, nil
+	default:
+		if _, unknown := driver.Indeterminate(err); unknown {
+			gate.Indeterminate("journal publication outcome unknown")
+		} else {
+			gate.Aborted()
+		}
+		return journalState{}, false, err
+	}
+}
+
+// recordStart durably records the open term and, in the same fenced
+// publication, installs the durable stops and opens admission.
+func (j *journal) recordStart(ctx context.Context, fence *publication.Fence, lineage string, receipt authorityfloor.TermReceipt, stops []publication.StopRecord) error {
+	gate := fence.Gate(publication.CommitIntent{Control: true, Method: "owner.start", Request: receipt.Operation})
+	if err := gate.Open(receipt.Term, stops); err != nil {
+		return err
+	}
+	_, changed, err := j.mutate(ctx, gate, ownerPrincipal, func(state *journalState) (bool, error) {
+		if state.Lineage == "" {
+			state.Lineage = lineage
+		}
+		if state.hasTerm(receipt.Term) {
+			return false, nil
+		}
+		state.Terms = append(state.Terms, termEntry{Term: receipt.Term, Owner: receipt.Owner, Incarnation: receipt.Incarnation, Open: receipt, StartedAt: j.now().UTC()})
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !changed {
+		// The start record already exists (an interrupted start of this same
+		// term): open the fence with a control publication.
+		ticket, err := fence.BeginCommit(ctx, publication.CommitIntent{Control: true, Method: "owner.start"})
+		if err != nil {
+			return err
+		}
+		if err := ticket.Open(receipt.Term, stops); err != nil {
+			ticket.Aborted()
+			return err
+		}
+		ticket.Committed()
+	}
+	return nil
+}
+
+// recordClose durably records the signed clean-close seal.
+func (j *journal) recordClose(ctx context.Context, fence *publication.Fence, receipt authorityfloor.TermReceipt) error {
+	gate := fence.Gate(publication.CommitIntent{Control: true, Method: "owner.close", Request: receipt.Operation})
+	_, _, err := j.mutate(ctx, gate, ownerPrincipal, func(state *journalState) (bool, error) {
+		term := state.termEntry(receipt.Term)
+		if term == nil {
+			return false, fmt.Errorf("%w: close for unknown term %d", ErrContinuity, receipt.Term)
+		}
+		if term.Close != nil {
+			return false, nil
+		}
+		closed := receipt
+		at := j.now().UTC()
+		term.Close, term.ClosedAt = &closed, &at
+		return true, nil
+	})
+	return err
+}
+
+// receiptDigest binds a local stop receipt without any bearer material.
+func receiptDigest(installation string, stop stopEntry) string {
+	h := sha256.New()
+	for _, part := range []string{"plug.v1.owner.stop-receipt", installation, stop.StopID, stop.Key, stop.Lifetime,
+		strconv.FormatUint(stop.Term, 10), strconv.FormatUint(stop.Sequence, 10), stop.Class, stop.RequestDigest} {
+		_, _ = h.Write([]byte(part))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}

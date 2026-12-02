@@ -1,7 +1,21 @@
-// Package publication is the owner-local response and write admission fence.
-// It has no storage dependency. A protected frame gets an immutable admission
-// ticket before it can reach a transport, while a keyed stop commits its
-// local deny under the exclusive publication side.
+// Package publication is the owner-local publication and admission fence of
+// the provisional generalized-ontology V1 I owner (Storage K2, Authority §5).
+// It has no storage, transport or floor dependency, so admitting or draining
+// a response cannot perform database work or call the external floor.
+//
+// One synchronization boundary has two sides:
+//
+//   - The exclusive publication side is taken by every fenced writer after its
+//     native locks are held and immediately before COMMIT (BeginCommit). The
+//     writer compares the current term and keyed stop set, commits, and
+//     installs any keyed deny before releasing the side. A keyed stop is such a
+//     writer. Lifecycle transitions (term open and close) also use this side.
+//   - The shared admission side is taken for a short, deadline-bounded
+//     comparison of a staged frame against the current term and stop set
+//     (Staged.Admit). A frame becomes writable only through a successful
+//     admission. Writing happens outside the boundary.
+//
+// Authentication admission reads the stop set through StopSet.
 package publication
 
 import (
@@ -10,299 +24,886 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/buildbetter-app/plugs/internal/core/model"
 )
 
 var (
-	ErrClosed    = errors.New("publication fence is closed")
-	ErrTerm      = errors.New("publication term is not open")
-	ErrStopped   = errors.New("publication key is stopped")
-	ErrDeadline  = errors.New("publication admission deadline reached")
-	ErrCapacity  = errors.New("publication capacity exhausted")
-	ErrInvalid   = errors.New("publication request is invalid")
+	// ErrNotServing refuses data admission and data commits before the owner
+	// term is open and after it starts closing.
+	ErrNotServing = errors.New("publication: owner is not serving")
+	// ErrLatched refuses data admission after an indeterminate publication
+	// until the owner reconciles its durable state.
+	ErrLatched = errors.New("publication: admission latched after an indeterminate publication")
+	// ErrStopped refuses a frame or commit that depends on a denied key.
+	ErrStopped = errors.New("publication: key is stopped")
+	// ErrDeadline reports that the bounded lock wait or admission budget ran
+	// out, or that the caller's context ended first.
+	ErrDeadline = errors.New("publication: admission deadline reached")
+	// ErrCapacity reports a full slot, byte, connection or stream lane.
+	ErrCapacity = errors.New("publication: release capacity exhausted")
+	// ErrExpired reports that a frame's admitted lifetime ended before its
+	// write began. Equality with the deadline is expired.
+	ErrExpired = errors.New("publication: frame lifetime ended")
+	// ErrInvalid reports a malformed request or misuse of a ticket.
+	ErrInvalid = errors.New("publication: invalid request")
 )
 
-// Config bounds the local fence. The default values are the K2 ordinary lane.
-type Config struct {
-	AdmissionDeadline time.Duration
-	QueueResidence   time.Duration
-	MaxSlots         int
-	MaxPayload       int64
-	Clock            func() time.Time
+// StoppedError carries the local deny that refused an admission or commit.
+type StoppedError struct {
+	Record StopRecord
 }
 
-// StopState is the durable/local projection of a keyed denial.
-type StopState struct {
-	Key         string `json:"key"`
-	StopID      string `json:"stopId"`
-	Sequence    uint64 `json:"sequence"`
-	Status      string `json:"status"`
-	Confirmed   bool   `json:"confirmed"`
-	RequestID   string `json:"requestId"`
+func (e *StoppedError) Error() string {
+	return fmt.Sprintf("publication: key %s is stopped by %s", e.Record.Key, e.Record.StopID)
 }
 
-// Stats is a copy of fence observations suitable for evidence. It does not
-// claim anything about database work performed by a caller callback.
-type Stats struct {
-	Admissions  uint64        `json:"admissions"`
-	Refusals    uint64        `json:"refusals"`
-	Stops       uint64        `json:"stops"`
-	Waits       uint64        `json:"waits"`
-	MaxWait     time.Duration `json:"maxWait"`
-	Open        bool          `json:"open"`
-	Term        uint64        `json:"term"`
-}
-
-// Fence is safe for concurrent transport and writer use. It intentionally
-// stores only current keyed denial state, never a principal proof or payload.
-type Fence struct {
-	mu      sync.Mutex
-	config  Config
-	open    bool
-	term    uint64
-	closed  bool
-	denied  map[string]StopState
-	stats   Stats
-	started time.Time
-}
-
-func New(config Config) (*Fence, error) {
-	if config.AdmissionDeadline == 0 {
-		config.AdmissionDeadline = 25 * time.Millisecond
-	}
-	if config.QueueResidence == 0 {
-		config.QueueResidence = 5 * time.Second
-	}
-	if config.MaxSlots == 0 {
-		config.MaxSlots = 1024
-	}
-	if config.MaxPayload == 0 {
-		config.MaxPayload = 64 << 20
-	}
-	if config.AdmissionDeadline < 0 || config.QueueResidence < 0 || config.MaxSlots < 1 || config.MaxPayload < 1 {
-		return nil, ErrInvalid
-	}
-	if config.Clock == nil {
-		config.Clock = time.Now
-	}
-	return &Fence{config: config, denied: map[string]StopState{}, started: config.Clock()}, nil
-}
-
-// OpenTerm makes the local serving fence usable after the external term and
-// local start record are durable. A different open term is refused.
-func (f *Fence) OpenTerm(term uint64) error {
-	if f == nil || term == 0 {
-		return ErrInvalid
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.closed {
-		return ErrClosed
-	}
-	if f.open {
-		if f.term == term {
-			return nil
-		}
-		return ErrTerm
-	}
-	f.open, f.term = true, term
-	f.stats.Open, f.stats.Term = true, term
-	return nil
-}
-
-// CloseTerm stops new admissions. Existing tickets remain valid until their
-// caller releases them, which preserves K2's admitted-frame ordering.
-func (f *Fence) CloseTerm() {
-	if f == nil {
-		return
-	}
-	f.mu.Lock()
-	f.open, f.closed = false, true
-	f.stats.Open = false
-	f.mu.Unlock()
-}
-
-func (f *Fence) Term() uint64 {
-	if f == nil {
-		return 0
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.term
-}
-
-// Admit checks the current keyed denial and returns an immutable ticket. The
-// optional method is used to permit replay of the control stop route itself.
-func (f *Fence) Admit(ctx context.Context, key, method string) (*Ticket, error) {
-	if key == "" {
-		return nil, ErrInvalid
-	}
-	start := time.Now()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
-		return nil, ErrDeadline
-	}
-	f.mu.Lock()
-	wait := time.Since(start)
-	f.stats.Waits++
-	if wait > f.stats.MaxWait {
-		f.stats.MaxWait = wait
-	}
-	defer f.mu.Unlock()
-	if f.closed {
-		f.stats.Refusals++
-		return nil, ErrClosed
-	}
-	if !f.open {
-		f.stats.Refusals++
-		return nil, ErrTerm
-	}
-	if prior, stopped := f.denied[key]; stopped && method != "identity.stop" {
-		f.stats.Refusals++
-		return nil, &StoppedError{State: prior}
-	}
-	if f.config.AdmissionDeadline > 0 && wait > f.config.AdmissionDeadline {
-		f.stats.Refusals++
-		return nil, ErrDeadline
-	}
-	f.stats.Admissions++
-	return &Ticket{fence: f, key: key, term: f.term, opened: f.config.Clock()}, nil
-}
-
-// Publish runs a bounded exclusive local publication callback. The callback
-// may perform the one native write needed by a stop, but response admission
-// itself never calls this method.
-func (f *Fence) Publish(ctx context.Context, callback func() error) error {
-	if f == nil || callback == nil {
-		return ErrInvalid
-	}
-	start := time.Now()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	wait := time.Since(start)
-	if deadline, ok := ctx.Deadline(); ok && time.Now().After(deadline) {
-		return ErrDeadline
-	}
-	if wait > 250*time.Millisecond {
-		return ErrDeadline
-	}
-	if f.closed {
-		return ErrClosed
-	}
-	if !f.open {
-		return ErrTerm
-	}
-	return callback()
-}
-
-// Stop commits a keyed denial after the caller has durably stored it. The
-// callback runs while the local publication side is held, so no new frame can
-// be admitted between durable local publication and the in-memory deny.
-func (f *Fence) Stop(ctx context.Context, state StopState, commit func() error) error {
-	if state.Key == "" || state.StopID == "" || commit == nil {
-		return ErrInvalid
-	}
-	if err := f.Publish(ctx, func() error {
-		if prior, exists := f.denied[state.Key]; exists {
-			if prior.StopID != state.StopID || prior.Sequence != state.Sequence {
-				return ErrStopped
-			}
-			return nil
-		}
-		if err := commit(); err != nil {
-			return err
-		}
-		f.denied[state.Key] = state
-		f.stats.Stops++
-		return nil
-	}); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (f *Fence) SetDenied(states []StopState) error {
-	if f == nil {
-		return ErrInvalid
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, state := range states {
-		if state.Key == "" || state.StopID == "" {
-			return ErrInvalid
-		}
-		f.denied[state.Key] = state
-	}
-	return nil
-}
-
-func (f *Fence) Denied(key string) (StopState, bool) {
-	if f == nil {
-		return StopState{}, false
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	state, ok := f.denied[key]
-	return state, ok
-}
-
-func (f *Fence) Stats() Stats {
-	if f == nil {
-		return Stats{}
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.stats
-}
-
-// Ticket is the only capability that may release a protected frame. Releasing
-// is deliberately a local operation and performs no storage or floor call.
-type Ticket struct {
-	fence  *Fence
-	key    string
-	term   uint64
-	opened time.Time
-	once   sync.Once
-}
-
-func (t *Ticket) Term() uint64 { if t == nil { return 0 }; return t.term }
-func (t *Ticket) Key() string  { if t == nil { return "" }; return t.key }
-func (t *Ticket) Release()     { if t != nil { t.once.Do(func() {}) } }
-
-// Stage freezes exact response bytes before admission. Staged bytes have no
-// socket capability until Admit is called.
-type Stage struct {
-	key   string
-	bytes []byte
-	digest string
-}
-
-func (f *Fence) Stage(key string, bytes []byte) (*Stage, error) {
-	if key == "" || len(bytes) == 0 || int64(len(bytes)) > f.config.MaxPayload {
-		return nil, ErrInvalid
-	}
-	sum := sha256.Sum256(bytes)
-	return &Stage{key: key, bytes: append([]byte(nil), bytes...), digest: hex.EncodeToString(sum[:])}, nil
-}
-func (s *Stage) Bytes() []byte { if s == nil { return nil }; return append([]byte(nil), s.bytes...) }
-func (s *Stage) Digest() string { if s == nil { return "" }; return s.digest }
-func (s *Stage) Admit(ctx context.Context, f *Fence, method string) (*Ticket, error) {
-	if s == nil || f == nil { return nil, ErrInvalid }
-	return f.Admit(ctx, s.key, method)
-}
-
-type StoppedError struct { State StopState }
-func (e *StoppedError) Error() string { return fmt.Sprintf("key %q is stopped", e.State.Key) }
 func (e *StoppedError) Unwrap() error { return ErrStopped }
 
-func KeyForPrincipal(principal model.PrincipalRef) string {
-	return principal.Kind + ":" + principal.ID
+// Reason maps a fence error to a short stable code for traces and wire
+// mapping. It returns "" for nil and "error" for an unrelated error.
+func Reason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrStopped):
+		return "stopped"
+	case errors.Is(err, ErrNotServing):
+		return "not_serving"
+	case errors.Is(err, ErrLatched):
+		return "latched"
+	case errors.Is(err, ErrDeadline):
+		return "deadline"
+	case errors.Is(err, ErrCapacity):
+		return "capacity"
+	case errors.Is(err, ErrExpired):
+		return "expired"
+	case errors.Is(err, ErrInvalid):
+		return "invalid"
+	default:
+		return "error"
+	}
+}
+
+// StopRecord is the local projection of one durable keyed denial.
+type StopRecord struct {
+	Key      Key    `json:"key"`
+	StopID   string `json:"stopId"`
+	Lifetime string `json:"lifetime"`
+	Term     uint64 `json:"term"`
+	Sequence uint64 `json:"sequence"`
+}
+
+func (r StopRecord) validate() error {
+	if r.Key == "" || r.StopID == "" || r.Lifetime == "" || r.Term == 0 || r.Sequence == 0 {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// StopSet is the read side of the keyed deny set. Authentication admission
+// uses it to refuse a stopped credential before dispatch. Lookups take no
+// database, floor or fence action.
+type StopSet interface {
+	Denied(Key) (StopRecord, bool)
+}
+
+// Config bounds the fence. Zero values select the Storage K2 ordinary lane.
+type Config struct {
+	// AdmissionBudget caps lock wait plus final admission (K2: 25 ms).
+	AdmissionBudget time.Duration
+	// PublicationBudget caps a writer's wait for the exclusive side (K2:
+	// 250 ms stop local fence/publication budget).
+	PublicationBudget time.Duration
+	// FrameLifetime bounds queue residence plus write start for a frame
+	// without an explicit lifetime (K2: 5 s ordinary).
+	FrameLifetime time.Duration
+	// MaxSlots caps reserved or queued frames per owner (K2: 1,024).
+	MaxSlots int
+	// MaxPayloadBytes caps reserved ordinary payload per owner (K2: 64 MiB).
+	MaxPayloadBytes int64
+	// MaxFrameBytes caps one ordinary serialized frame (K2: 1 MiB).
+	MaxFrameBytes int64
+	// MaxPerConnection caps outstanding frames per physical connection (K2: 8).
+	MaxPerConnection int
+	// Clock supplies the time used for frame lifetimes. Nil uses time.Now.
+	Clock func() time.Time
+	// Hooks are trusted composition callbacks; RPC callers cannot select them.
+	Hooks Hooks
+	// Tracer receives evidence events. Nil disables tracing.
+	Tracer Tracer
+}
+
+// Hooks lets a trusted composition (or an evidence harness) observe and pause
+// the release and commit paths at fixed points. A hook never runs while the
+// fence is held, so a paused hook cannot block a keyed stop.
+type Hooks struct {
+	// Staged runs after a frame's bytes are frozen and its capacity reserved,
+	// before admission. The frame has no write capability yet.
+	Staged func(context.Context, FrameInfo)
+	// Admitted runs after admission made the frame writable and before its
+	// first byte is written.
+	Admitted func(context.Context, FrameInfo)
+}
+
+func (c Config) withDefaults() (Config, error) {
+	if c.AdmissionBudget == 0 {
+		c.AdmissionBudget = 25 * time.Millisecond
+	}
+	if c.PublicationBudget == 0 {
+		c.PublicationBudget = 250 * time.Millisecond
+	}
+	if c.FrameLifetime == 0 {
+		c.FrameLifetime = 5 * time.Second
+	}
+	if c.MaxSlots == 0 {
+		c.MaxSlots = 1024
+	}
+	if c.MaxPayloadBytes == 0 {
+		c.MaxPayloadBytes = 64 << 20
+	}
+	if c.MaxFrameBytes == 0 {
+		c.MaxFrameBytes = 1 << 20
+	}
+	if c.MaxPerConnection == 0 {
+		c.MaxPerConnection = 8
+	}
+	if c.Clock == nil {
+		c.Clock = time.Now
+	}
+	if c.AdmissionBudget < 0 || c.PublicationBudget < 0 || c.FrameLifetime < 0 || c.MaxSlots < 1 ||
+		c.MaxPayloadBytes < 1 || c.MaxFrameBytes < 1 || c.MaxPerConnection < 1 || c.MaxFrameBytes > c.MaxPayloadBytes {
+		return Config{}, ErrInvalid
+	}
+	return c, nil
+}
+
+// Phase is the fence lifecycle state.
+type Phase string
+
+const (
+	PhaseNew     Phase = "new"
+	PhaseOpen    Phase = "open"
+	PhaseClosing Phase = "closing"
+	PhaseClosed  Phase = "closed"
+)
+
+// Stats is a copy of fence counters for evidence.
+type Stats struct {
+	Staged            uint64        `json:"staged"`
+	Admitted          uint64        `json:"admitted"`
+	Written           uint64        `json:"written"`
+	Refused           uint64        `json:"refused"`
+	Commits           uint64        `json:"commits"`
+	CommitRefusals    uint64        `json:"commitRefusals"`
+	Denies            uint64        `json:"denies"`
+	MaxAdmissionWait  time.Duration `json:"maxAdmissionWait"`
+	MaxCommitWait     time.Duration `json:"maxCommitWait"`
+	MaxExclusiveHold  time.Duration `json:"maxExclusiveHold"`
+	OutstandingFrames int           `json:"outstandingFrames"`
+	OutstandingBytes  int64         `json:"outstandingBytes"`
+}
+
+// Status is a consistent snapshot of the fence state.
+type Status struct {
+	Phase   Phase  `json:"phase"`
+	Term    uint64 `json:"term"`
+	Latched bool   `json:"latched"`
+	Denied  int    `json:"denied"`
+	Stats   Stats  `json:"stats"`
+}
+
+// Fence is safe for concurrent use. It stores keyed deny state and capacity
+// accounting only; it never holds a proof, a bearer or a store handle.
+type Fence struct {
+	cfg  Config
+	gate *gate
+
+	// state is written only while the exclusive side is held; the mutex
+	// makes lookups from authentication admission consistent.
+	state   sync.RWMutex
+	phase   Phase
+	term    uint64
+	latched bool
+	denied  map[Key]StopRecord
+
+	capacity sync.Mutex
+	slots    int
+	payload  int64
+	perConn  map[string]int
+	streams  map[string]bool
+
+	stats   sync.Mutex
+	counter Stats
+}
+
+// New returns a fence in PhaseNew: data admission and data commits refuse
+// until a control commit opens the term.
+func New(config Config) (*Fence, error) {
+	config, err := config.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	return &Fence{cfg: config, gate: newGate(), phase: PhaseNew, denied: map[Key]StopRecord{}, perConn: map[string]int{}, streams: map[string]bool{}}, nil
+}
+
+// Config returns the effective bounds.
+func (f *Fence) Config() Config { return f.cfg }
+
+// Denied implements StopSet.
+func (f *Fence) Denied(key Key) (StopRecord, bool) {
+	if f == nil || key == "" {
+		return StopRecord{}, false
+	}
+	f.state.RLock()
+	defer f.state.RUnlock()
+	record, ok := f.denied[key]
+	return record, ok
+}
+
+// DeniedRecords returns every local deny sorted by term and sequence.
+func (f *Fence) DeniedRecords() []StopRecord {
+	f.state.RLock()
+	out := make([]StopRecord, 0, len(f.denied))
+	for _, record := range f.denied {
+		out = append(out, record)
+	}
+	f.state.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Term != out[j].Term {
+			return out[i].Term < out[j].Term
+		}
+		return out[i].Sequence < out[j].Sequence
+	})
+	return out
+}
+
+// Status returns the current lifecycle state and counters.
+func (f *Fence) Status() Status {
+	f.state.RLock()
+	status := Status{Phase: f.phase, Term: f.term, Latched: f.latched, Denied: len(f.denied)}
+	f.state.RUnlock()
+	status.Stats = f.Stats()
+	return status
+}
+
+// Stats returns a copy of the counters.
+func (f *Fence) Stats() Stats {
+	f.stats.Lock()
+	stats := f.counter
+	f.stats.Unlock()
+	f.capacity.Lock()
+	stats.OutstandingFrames, stats.OutstandingBytes = f.slots, f.payload
+	f.capacity.Unlock()
+	return stats
+}
+
+// Serving reports whether data admission is currently possible.
+func (f *Fence) Serving() bool {
+	f.state.RLock()
+	defer f.state.RUnlock()
+	return f.phase == PhaseOpen && !f.latched
+}
+
+func (f *Fence) trace(event Event) {
+	if f.cfg.Tracer == nil {
+		return
+	}
+	event.Source = SourceFence
+	if event.At.IsZero() {
+		event.At = time.Now().UTC()
+	}
+	f.cfg.Tracer.Trace(event)
+}
+
+func (f *Fence) bump(update func(*Stats)) {
+	f.stats.Lock()
+	update(&f.counter)
+	f.stats.Unlock()
+}
+
+func boundedDeadline(ctx context.Context, budget time.Duration) time.Time {
+	deadline := time.Now().Add(budget)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	return deadline
+}
+
+// checkKeysLocked must be called with f.state held.
+func (f *Fence) checkKeysLocked(keys []Key) error {
+	for _, key := range keys {
+		if record, stopped := f.denied[key]; stopped {
+			return &StoppedError{Record: record}
+		}
+	}
+	return nil
+}
+
+// ---- Writer side ----
+
+// CommitIntent declares the commit a fenced writer is about to make.
+type CommitIntent struct {
+	// Keys are every stop key whose current deny must refuse this commit: the
+	// executing credential or session and every direct key that a positive
+	// proof in the commit depends on.
+	Keys []Key
+	// Control marks the owner's own bounded metadata path (term start,
+	// floor confirmation, term close). Only trusted owner code sets it. A
+	// control commit is admitted while the term is new, open or closing, and
+	// while admission is latched; a data commit only while the term is open.
+	Control bool
+	Method  string
+	Request string
+}
+
+// CommitTicket holds the exclusive publication side for one commit. The
+// writer must call exactly one of Committed, Aborted or Indeterminate.
+type CommitTicket struct {
+	fence    *Fence
+	intent   CommitIntent
+	term     uint64
+	acquired time.Time
+	wait     time.Duration
+	mu       sync.Mutex
+	done     bool
+	denies   []StopRecord
+	openTerm uint64
+	opening  []StopRecord
+}
+
+// BeginCommit waits at most PublicationBudget (and the context deadline) for
+// the exclusive side, then compares the term and stop set. A writer calls it
+// after its native locks are held and immediately before COMMIT.
+func (f *Fence) BeginCommit(ctx context.Context, intent CommitIntent) (*CommitTicket, error) {
+	if f == nil || ctx == nil {
+		return nil, ErrInvalid
+	}
+	if ctx.Err() != nil {
+		f.refuseCommit(intent, 0, ErrDeadline)
+		return nil, ErrDeadline
+	}
+	wait, err := f.gate.lock(ctx, boundedDeadline(ctx, f.cfg.PublicationBudget))
+	if err != nil {
+		f.refuseCommit(intent, wait, err)
+		return nil, err
+	}
+	f.state.RLock()
+	term := f.term
+	err = f.admitCommitLocked(intent)
+	f.state.RUnlock()
+	if err != nil {
+		f.gate.unlock()
+		f.refuseCommit(intent, wait, err)
+		return nil, err
+	}
+	f.bump(func(s *Stats) {
+		if wait > s.MaxCommitWait {
+			s.MaxCommitWait = wait
+		}
+	})
+	f.trace(Event{Kind: EventCommitBegin, Term: term, Keys: intent.Keys, Method: intent.Method, Stream: intent.Request, WaitNanos: wait.Nanoseconds()})
+	return &CommitTicket{fence: f, intent: intent, term: term, acquired: time.Now(), wait: wait}, nil
+}
+
+func (f *Fence) admitCommitLocked(intent CommitIntent) error {
+	switch f.phase {
+	case PhaseOpen:
+	case PhaseNew, PhaseClosing:
+		if !intent.Control {
+			return ErrNotServing
+		}
+	default:
+		return ErrNotServing
+	}
+	if f.latched && !intent.Control {
+		return ErrLatched
+	}
+	return f.checkKeysLocked(intent.Keys)
+}
+
+func (f *Fence) refuseCommit(intent CommitIntent, wait time.Duration, err error) {
+	f.bump(func(s *Stats) { s.CommitRefusals++ })
+	f.trace(Event{Kind: EventCommitRefused, Keys: intent.Keys, Method: intent.Method, Stream: intent.Request, WaitNanos: wait.Nanoseconds(), Error: Reason(err)})
+}
+
+// Term returns the owner term observed when the ticket was acquired.
+func (t *CommitTicket) Term() uint64 {
+	if t == nil {
+		return 0
+	}
+	return t.term
+}
+
+// Wait returns the measured wait for the exclusive side.
+func (t *CommitTicket) Wait() time.Duration {
+	if t == nil {
+		return 0
+	}
+	return t.wait
+}
+
+// Active reports whether the ticket still holds the exclusive side.
+func (t *CommitTicket) Active() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.done
+}
+
+// Check compares additional keys against the stop set under the held side.
+func (t *CommitTicket) Check(keys ...Key) error {
+	if !t.Active() {
+		return ErrInvalid
+	}
+	t.fence.state.RLock()
+	defer t.fence.state.RUnlock()
+	return t.fence.checkKeysLocked(keys)
+}
+
+// Deny stages keyed denies that become effective when Committed is called,
+// before the exclusive side is released.
+func (t *CommitTicket) Deny(records ...StopRecord) error {
+	if t == nil {
+		return ErrInvalid
+	}
+	for _, record := range records {
+		if err := record.validate(); err != nil {
+			return err
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done {
+		return ErrInvalid
+	}
+	t.denies = append(t.denies, records...)
+	return nil
+}
+
+// Open stages the term open transition for a control commit made while the
+// fence is new. The durable stops are installed and admission opens when
+// Committed is called.
+func (t *CommitTicket) Open(term uint64, stops []StopRecord) error {
+	if t == nil || term == 0 || !t.intent.Control {
+		return ErrInvalid
+	}
+	for _, record := range stops {
+		if err := record.validate(); err != nil {
+			return err
+		}
+	}
+	t.fence.state.RLock()
+	phase := t.fence.phase
+	t.fence.state.RUnlock()
+	if phase != PhaseNew {
+		return ErrInvalid
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done {
+		return ErrInvalid
+	}
+	t.openTerm, t.opening = term, append([]StopRecord(nil), stops...)
+	return nil
+}
+
+func (t *CommitTicket) finish() (bool, []StopRecord, uint64, []StopRecord) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done {
+		return false, nil, 0, nil
+	}
+	t.done = true
+	return true, t.denies, t.openTerm, t.opening
+}
+
+// Committed installs the staged denies and transitions, then releases the
+// exclusive side. The writer calls it only after a confirmed native commit.
+func (t *CommitTicket) Committed() {
+	if t == nil {
+		return
+	}
+	first, denies, openTerm, opening := t.finish()
+	if !first {
+		return
+	}
+	f := t.fence
+	f.state.Lock()
+	installed := 0
+	install := func(record StopRecord) {
+		if _, exists := f.denied[record.Key]; exists {
+			return // denies are monotone: the first durable stop is kept
+		}
+		f.denied[record.Key] = record
+		installed++
+	}
+	for _, record := range opening {
+		install(record)
+	}
+	for _, record := range denies {
+		install(record)
+	}
+	if openTerm != 0 && f.phase == PhaseNew {
+		f.phase, f.term = PhaseOpen, openTerm
+	}
+	term := f.term
+	f.state.Unlock()
+	hold := time.Since(t.acquired)
+	f.gate.unlock()
+	f.bump(func(s *Stats) {
+		s.Commits++
+		s.Denies += uint64(installed)
+		if hold > s.MaxExclusiveHold {
+			s.MaxExclusiveHold = hold
+		}
+	})
+	for _, record := range denies {
+		f.trace(Event{Kind: EventDenyInstalled, Term: record.Term, Sequence: record.Sequence, Keys: []Key{record.Key}, Stream: record.StopID})
+	}
+	if openTerm != 0 {
+		f.trace(Event{Kind: EventTermOpened, Term: openTerm})
+	}
+	f.trace(Event{Kind: EventCommitted, Term: term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request})
+}
+
+// Aborted discards staged denies after a proven rollback and releases the
+// exclusive side.
+func (t *CommitTicket) Aborted() {
+	if t == nil {
+		return
+	}
+	if first, _, _, _ := t.finish(); !first {
+		return
+	}
+	t.fence.gate.unlock()
+	t.fence.trace(Event{Kind: EventAborted, Term: t.term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request})
+}
+
+// Indeterminate latches data admission closed because COMMIT may have
+// entered with an unknown outcome, then releases the exclusive side. Only
+// Recover reopens admission, after the owner has read the durable outcome.
+func (t *CommitTicket) Indeterminate(reason string) {
+	if t == nil {
+		return
+	}
+	if first, _, _, _ := t.finish(); !first {
+		return
+	}
+	f := t.fence
+	f.state.Lock()
+	f.latched = true
+	f.state.Unlock()
+	f.gate.unlock()
+	f.trace(Event{Kind: EventIndeterminate, Term: t.term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request, Error: reason})
+}
+
+// Recover installs the durable stops read back by the owner after an
+// indeterminate publication and clears the latch.
+func (f *Fence) Recover(ctx context.Context, stops []StopRecord) error {
+	ticket, err := f.BeginCommit(ctx, CommitIntent{Control: true, Method: "owner.recover"})
+	if err != nil {
+		return err
+	}
+	if err := ticket.Deny(stops...); err != nil {
+		ticket.Aborted()
+		return err
+	}
+	f.state.Lock()
+	f.latched = false
+	f.state.Unlock()
+	ticket.Committed()
+	f.trace(Event{Kind: EventLatchRecovered, Term: ticket.term})
+	return nil
+}
+
+// BeginClose stops data admission and data commits. The owner's bounded
+// close path continues with control commits; Close ends the fence.
+func (f *Fence) BeginClose(ctx context.Context) error {
+	ticket, err := f.BeginCommit(ctx, CommitIntent{Control: true, Method: "owner.close"})
+	if err != nil {
+		return err
+	}
+	f.state.Lock()
+	if f.phase == PhaseOpen || f.phase == PhaseNew {
+		f.phase = PhaseClosing
+	}
+	term := f.term
+	f.state.Unlock()
+	ticket.Committed()
+	f.trace(Event{Kind: EventTermClosing, Term: term})
+	return nil
+}
+
+// Close refuses every later admission and commit.
+func (f *Fence) Close(ctx context.Context) error {
+	ticket, err := f.BeginCommit(ctx, CommitIntent{Control: true, Method: "owner.closed"})
+	if err != nil {
+		return err
+	}
+	f.state.Lock()
+	f.phase = PhaseClosed
+	term := f.term
+	f.state.Unlock()
+	ticket.Committed()
+	f.trace(Event{Kind: EventTermClosed, Term: term})
+	return nil
+}
+
+// ---- Release side ----
+
+// Frame is one complete serialized response or stream frame.
+type Frame struct {
+	// Route names the public transport, for example "rpc" or "watch".
+	Route string
+	// Connection is the physical connection nonce the frame is bound to.
+	Connection string
+	// Stream is the logical request or stream identity on that connection.
+	Stream string
+	// Sequence is the frame's sequence within its stream.
+	Sequence uint64
+	// Keys are the stop keys the frame's authority depends on.
+	Keys []Key
+	// Bytes are the exact immutable wire bytes.
+	Bytes []byte
+	// Lifetime bounds queue residence and write start; zero uses the
+	// configured FrameLifetime.
+	Lifetime time.Duration
+}
+
+// FrameInfo is the immutable binding of a staged frame.
+type FrameInfo struct {
+	Route      string    `json:"route"`
+	Connection string    `json:"connection"`
+	Stream     string    `json:"stream"`
+	Sequence   uint64    `json:"sequence"`
+	Keys       []Key     `json:"keys"`
+	Length     int       `json:"length"`
+	Digest     string    `json:"digest"`
+	Deadline   time.Time `json:"deadline"`
+}
+
+const (
+	frameStaged int32 = iota
+	frameAdmitting
+	frameAdmitted
+	frameWriting
+	frameDone
+)
+
+// Staged is a frame whose bytes are frozen and whose capacity is reserved.
+// It has no write capability until Admit succeeds.
+type Staged struct {
+	fence *Fence
+	info  FrameInfo
+	bytes []byte
+	state atomic.Int32
+	freed atomic.Bool
+}
+
+// Admitted is the only capability that can write a frame's bytes.
+type Admitted struct {
+	staged *Staged
+}
+
+func streamKey(connection, stream string) string { return connection + "\x00" + stream }
+
+// Stage reserves capacity without holding the fence and freezes the frame's
+// bytes. A full lane refuses immediately with ErrCapacity.
+func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
+	if f == nil || ctx == nil || len(frame.Bytes) == 0 || frame.Connection == "" || frame.Stream == "" || frame.Route == "" {
+		return nil, ErrInvalid
+	}
+	size := int64(len(frame.Bytes))
+	lifetime := frame.Lifetime
+	if lifetime <= 0 {
+		lifetime = f.cfg.FrameLifetime
+	}
+	info := FrameInfo{Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: append([]Key(nil), frame.Keys...), Length: len(frame.Bytes)}
+	if size > f.cfg.MaxFrameBytes {
+		f.refuseStage(info, ErrCapacity)
+		return nil, ErrCapacity
+	}
+	key := streamKey(frame.Connection, frame.Stream)
+	f.capacity.Lock()
+	full := f.slots >= f.cfg.MaxSlots || f.payload+size > f.cfg.MaxPayloadBytes ||
+		f.perConn[frame.Connection] >= f.cfg.MaxPerConnection || f.streams[key]
+	if !full {
+		f.slots++
+		f.payload += size
+		f.perConn[frame.Connection]++
+		f.streams[key] = true
+	}
+	f.capacity.Unlock()
+	if full {
+		f.refuseStage(info, ErrCapacity)
+		return nil, ErrCapacity
+	}
+	sum := sha256.Sum256(frame.Bytes)
+	info.Digest = hex.EncodeToString(sum[:])
+	info.Deadline = f.cfg.Clock().Add(lifetime)
+	staged := &Staged{fence: f, info: info, bytes: append([]byte(nil), frame.Bytes...)}
+	f.bump(func(s *Stats) { s.Staged++ })
+	f.trace(Event{Kind: EventStage, Route: info.Route, Connection: info.Connection, Stream: info.Stream, Sequence: info.Sequence, Length: info.Length, Digest: info.Digest, Keys: info.Keys})
+	if hook := f.cfg.Hooks.Staged; hook != nil {
+		hook(ctx, staged.Info())
+	}
+	return staged, nil
+}
+
+func (f *Fence) refuseStage(info FrameInfo, err error) {
+	f.bump(func(s *Stats) { s.Refused++ })
+	f.trace(Event{Kind: EventStageRefused, Route: info.Route, Connection: info.Connection, Stream: info.Stream, Sequence: info.Sequence, Length: info.Length, Keys: info.Keys, Error: Reason(err)})
+}
+
+// Info returns a copy of the frame binding.
+func (s *Staged) Info() FrameInfo {
+	info := s.info
+	info.Keys = append([]Key(nil), s.info.Keys...)
+	return info
+}
+
+func (s *Staged) free() {
+	if !s.freed.CompareAndSwap(false, true) {
+		return
+	}
+	f := s.fence
+	f.capacity.Lock()
+	f.slots--
+	f.payload -= int64(len(s.bytes))
+	if f.perConn[s.info.Connection]--; f.perConn[s.info.Connection] <= 0 {
+		delete(f.perConn, s.info.Connection)
+	}
+	delete(f.streams, streamKey(s.info.Connection, s.info.Stream))
+	f.capacity.Unlock()
+}
+
+// Discard releases the frame's capacity without writing any byte.
+func (s *Staged) Discard() {
+	if s == nil {
+		return
+	}
+	if s.state.Swap(frameDone) == frameDone {
+		return
+	}
+	s.free()
+	s.fence.trace(Event{Kind: EventDiscard, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Digest: s.info.Digest})
+}
+
+// Admit takes the shared side within AdmissionBudget, compares the term,
+// latch, keyed stop set and frame lifetime, and returns the write capability.
+// A refusal releases the reserved capacity; no byte of the frame can be
+// written afterwards.
+func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
+	if s == nil || ctx == nil || !s.state.CompareAndSwap(frameStaged, frameAdmitting) {
+		return nil, ErrInvalid
+	}
+	f := s.fence
+	start := time.Now()
+	deadline := boundedDeadline(ctx, f.cfg.AdmissionBudget)
+	var wait time.Duration
+	err := ctx.Err()
+	if err != nil {
+		err = ErrDeadline
+	} else {
+		wait, err = f.gate.rlock(ctx, deadline)
+	}
+	var term uint64
+	if err == nil {
+		f.state.RLock()
+		term = f.term
+		switch {
+		case f.phase != PhaseOpen:
+			err = ErrNotServing
+		case f.latched:
+			err = ErrLatched
+		default:
+			err = f.checkKeysLocked(s.info.Keys)
+		}
+		f.state.RUnlock()
+		if err == nil && !f.cfg.Clock().Before(s.info.Deadline) {
+			err = ErrExpired
+		}
+		if err == nil && time.Since(start) > f.cfg.AdmissionBudget {
+			err = ErrDeadline
+		}
+		if err == nil {
+			s.state.Store(frameAdmitted)
+		}
+		f.gate.runlock()
+	}
+	if err != nil {
+		s.state.Store(frameDone)
+		s.free()
+		f.bump(func(st *Stats) { st.Refused++ })
+		f.trace(Event{Kind: EventAdmitRefused, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds(), Error: Reason(err)})
+		return nil, err
+	}
+	f.bump(func(st *Stats) {
+		st.Admitted++
+		if wait > st.MaxAdmissionWait {
+			st.MaxAdmissionWait = wait
+		}
+	})
+	f.trace(Event{Kind: EventAdmit, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds()})
+	if hook := f.cfg.Hooks.Admitted; hook != nil {
+		hook(ctx, s.Info())
+	}
+	return &Admitted{staged: s}, nil
+}
+
+// Info returns the binding of the admitted frame.
+func (a *Admitted) Info() FrameInfo { return a.staged.Info() }
+
+// Bytes returns a copy of the admitted wire bytes.
+func (a *Admitted) Bytes() []byte { return append([]byte(nil), a.staged.bytes...) }
+
+// Write rechecks the frame lifetime and hands the exact bytes to write. It
+// runs outside the fence and performs no database or floor work. The
+// capacity is released when write returns. Write may be called once.
+func (a *Admitted) Write(write func([]byte) error) error {
+	if a == nil || write == nil {
+		return ErrInvalid
+	}
+	s := a.staged
+	if !s.state.CompareAndSwap(frameAdmitted, frameWriting) {
+		return ErrInvalid
+	}
+	f := s.fence
+	defer func() {
+		s.state.Store(frameDone)
+		s.free()
+	}()
+	if !f.cfg.Clock().Before(s.info.Deadline) {
+		f.bump(func(st *Stats) { st.Refused++ })
+		f.trace(Event{Kind: EventWriteRefused, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Digest: s.info.Digest, Error: Reason(ErrExpired)})
+		return ErrExpired
+	}
+	f.trace(Event{Kind: EventWriteBegin, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest})
+	err := write(s.bytes)
+	event := Event{Kind: EventWriteEnd, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest}
+	if err != nil {
+		event.Error = err.Error()
+	} else {
+		f.bump(func(st *Stats) { st.Written++ })
+	}
+	f.trace(event)
+	return err
+}
+
+// Discard releases an admitted frame that will not be written.
+func (a *Admitted) Discard() {
+	if a == nil {
+		return
+	}
+	s := a.staged
+	if !s.state.CompareAndSwap(frameAdmitted, frameDone) {
+		return
+	}
+	s.free()
+	s.fence.trace(Event{Kind: EventDiscard, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Digest: s.info.Digest})
 }

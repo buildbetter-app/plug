@@ -1,0 +1,24 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "owner",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/buildbetter-app/plugs/internal/server/owner",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/authorityfloor",
+        "//internal/core/model",
+        "//internal/core/publication",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/rpc",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/driver",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
