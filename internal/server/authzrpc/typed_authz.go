@@ -35,6 +35,20 @@ const typedTransitionMethod = "node.transition"
 // (the host's generated gate edge).
 const typedMixedHint = "mixed typed and ordinary creates are unsupported"
 
+// typedCreateDenied and typedTransitionDenied are the only refusals a typed
+// route returns once it depends on stored state or authority facts and until
+// the explicit permit decision admits the caller. A missing permit, a stored
+// node that is not an owned node, an inactive or unregistered project and an
+// unreadable stored image all refuse with exactly this hint, so a caller
+// without the permit learns nothing about the node, its type or the project
+// registry (the stock CP7 and hierarchy routes are equally uniform). Distinct
+// hints remain only for refusals that depend on the request alone, and for
+// stored-state refusals of a caller the permit already admitted.
+const (
+	typedCreateDenied     = "typed create is not permitted"
+	typedTransitionDenied = "typed transition is not permitted"
+)
+
 type typedRoute uint8
 
 const (
@@ -231,9 +245,6 @@ func (c *Checker) authorizeTypedCreates(ctx context.Context, stage port.Authoriz
 	if err != nil {
 		return typedUnavailable()
 	}
-	if !replay && len(rows) != 0 {
-		return forbidden("typed create requires a new node")
-	}
 	if replay {
 		if err := typedReplayNodes(rows, order, created, layers, proposal.Meta.Project); err != nil {
 			return err
@@ -242,21 +253,29 @@ func (c *Checker) authorizeTypedCreates(ctx context.Context, stage port.Authoriz
 	requests := make([]authz.CheckRequest, 0, len(order))
 	for _, id := range order {
 		node := created[id]
-		project, err := s.typedProject(node.project)
-		if err != nil {
-			return err
+		project, ok := s.typedProject(node.project)
+		if !ok {
+			return forbidden(typedCreateDenied)
 		}
 		requests = append(requests, authz.CheckRequest{
 			Caller: caller, Action: authz.Create, Resource: authz.Resource{Kind: authz.Bead, Ref: node.ref}, Method: proposal.Meta.Method,
 			Typed: authz.TypedContext{Type: node.typ, Project: project},
 		})
 	}
-	return c.checkTyped(ctx, s, requests, "typed create is not permitted")
+	if err := c.checkTyped(ctx, s, requests, typedCreateDenied); err != nil {
+		return err
+	}
+	// Only a caller the permit admitted learns that an identifier is taken.
+	if !replay && len(rows) != 0 {
+		return forbidden("typed create requires a new node")
+	}
+	return nil
 }
 
 // typedReplayNodes binds every created node of a replayed receipt to its
 // current stored image. The current type must still be the created owned
-// type; the current project is the scope of the re-checked Create.
+// type; the current project is the scope of the re-checked Create. A missing,
+// retyped or unreadable node refuses exactly like a missing permit.
 func typedReplayNodes(rows []driver.Record, order []string, created map[string]*typedCreated, layers *typedLayers, requestProject string) error {
 	current := make(map[string]driver.Record, len(rows))
 	for _, row := range rows {
@@ -272,11 +291,11 @@ func typedReplayNodes(rows []driver.Record, order []string, created map[string]*
 		node := created[id]
 		row, ok := current[id]
 		if !ok || row.Kind != "bead" {
-			return forbidden("typed create replay requires its current node")
+			return forbidden(typedCreateDenied)
 		}
 		doc, err := pipeline.DecodeDocument(row.Body)
 		if err != nil || doc.ID != id || doc.Type != node.typ || !layers.owns(typedLayerProject(doc.Project, requestProject), doc.Type) {
-			return forbidden("typed create replay requires its current node")
+			return forbidden(typedCreateDenied)
 		}
 		node.project = doc.Project
 	}
@@ -293,14 +312,14 @@ func (c *Checker) authorizeTypedTransition(ctx context.Context, stage port.Autho
 	if !typedStage(stage) {
 		return forbidden("unsupported typed authorization stage")
 	}
-	const existing = "node.transition requires exactly one existing owned node"
+	const shape = "node.transition requires exactly one node"
 	if len(proposal.Changes) != 1 {
-		return forbidden(existing)
+		return forbidden(shape)
 	}
 	change := proposal.Changes[0]
 	ref := change.Resource.Ref
 	if change.Resource.Kind != "bead" || !typedNodeRef(ref) {
-		return forbidden(existing)
+		return forbidden(shape)
 	}
 	patch := change.Op.Patch
 	if change.Op.Kind != model.OpPatch || patch == nil || len(patch.Fields) != 0 || patch.Name != "" || len(patch.Slug) != 0 ||
@@ -335,39 +354,44 @@ func (c *Checker) authorizeTypedTransition(ctx context.Context, stage port.Autho
 	if s.scopes != nil {
 		return forbidden("typed authorization requires an unmarked authority")
 	}
+	// From the stored read until the permit decision every refusal is the
+	// uniform denial: a missing, unreadable or ordinary node and an inactive
+	// or unregistered project look exactly like a missing permit.
 	rows, err := s.snapshot.Get(ctx, []model.Ref{ref})
 	if err != nil {
 		return typedUnavailable()
 	}
 	if len(rows) != 1 || rows[0].Kind != "bead" || rows[0].Ref.ID != ref.ID {
-		return forbidden(existing)
+		return forbidden(typedTransitionDenied)
 	}
 	stored, err := pipeline.DecodeDocument(rows[0].Body)
 	if err != nil || stored.ID != ref.ID {
-		return forbidden("invalid stored node image")
+		return forbidden(typedTransitionDenied)
 	}
 	layer := layers.layer(typedLayerProject(stored.Project, proposal.Meta.Project))
 	if _, owned := layer.Type(stored.Type); !owned {
-		return forbidden(existing)
+		return forbidden(typedTransitionDenied)
 	}
-	project, err := s.typedProject(stored.Project)
-	if err != nil {
-		return err
+	project, ok := s.typedProject(stored.Project)
+	if !ok {
+		return forbidden(typedTransitionDenied)
 	}
 	from, _ := stored.Fields["status"].(string)
 	to := ""
 	if declared, ok := layer.Action(stored.Type, action); ok {
 		to = declared.Default
 	}
-	if stage != port.AuthorizeReplay {
-		if err := validateTypedTransitionImages(rows[0], change, to); err != nil {
-			return err
-		}
-	}
-	return c.checkTyped(ctx, s, []authz.CheckRequest{{
+	if err := c.checkTyped(ctx, s, []authz.CheckRequest{{
 		Caller: caller, Action: authz.Transition, Resource: authz.Resource{Kind: authz.Bead, Ref: ref}, Method: typedTransitionMethod,
 		Typed: authz.TypedContext{Type: stored.Type, Project: project, Action: action, FromStatus: from, ToStatus: to},
-	}}, "typed transition is not permitted")
+	}}, typedTransitionDenied); err != nil {
+		return err
+	}
+	// Only a caller the permit admitted reaches the image checks.
+	if stage != port.AuthorizeReplay {
+		return validateTypedTransitionImages(rows[0], change, to)
+	}
+	return nil
 }
 
 // typedPermissionMembers are the permission-bearing node members.
@@ -452,20 +476,18 @@ func (c *Checker) checkTyped(ctx context.Context, s *slice, requests []authz.Che
 
 // typedProject resolves a node's stored project name through the immutable
 // registry of the loaded authority facts. A typed decision never invents a
-// project scope: an unknown or inactive project denies.
-func (s *slice) typedProject(name string) (model.Ref, error) {
+// project scope: an unknown or inactive project denies, and the caller
+// refuses it with the same uniform denial as a missing permit, so the
+// project registry cannot be enumerated.
+func (s *slice) typedProject(name string) (model.Ref, bool) {
 	if s != nil && s.scopes == nil && authz.ValidID(name) {
 		for _, project := range s.facts.Projects {
-			if project.Name != name {
-				continue
+			if project.Name == name {
+				return project.Ref, project.Active
 			}
-			if !project.Active {
-				return model.Ref{}, forbidden("typed node project is inactive")
-			}
-			return project.Ref, nil
 		}
 	}
-	return model.Ref{}, forbidden("typed node project is not registered")
+	return model.Ref{}, false
 }
 
 // typedCreateMembers are the only members an unmarked owned-type create image

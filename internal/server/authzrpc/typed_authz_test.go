@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -438,9 +439,12 @@ func TestTypedCreateDeniesEveryOtherTuple(t *testing.T) {
 		{"no sponsor", typedProposal(unsponsored, "bead.create", typedBriefCreate(t, "brief-f", typedTestProject)), "typed create is not permitted"},
 		{"caveated author", typedProposal(caveated, "bead.create", typedBriefCreate(t, "brief-g", typedTestProject)), "typed create is not permitted"},
 		{"another project", typedProposal(typedAuthor(), "bead.create", typedReleaseChanges(t, "release-d", "review-d", typedOtherProject)...), "typed create is not permitted"},
-		{"inactive project", typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-h", typedClosedProject)), "typed node project is inactive"},
-		{"unregistered project", typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-i", "missing-project")), "typed node project is not registered"},
-		{"no project", noProject, "typed node project is not registered"},
+		// Project registry state is never disclosed before the permit: an
+		// inactive, unregistered or absent project refuses like a missing
+		// permit.
+		{"inactive project", typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-h", typedClosedProject)), typedCreateDenied},
+		{"unregistered project", typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-i", "missing-project")), typedCreateDenied},
+		{"no project", noProject, typedCreateDenied},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			for _, stage := range typedWriteStages {
@@ -561,14 +565,14 @@ func TestTypedCreateReplayRechecksCurrentAuthority(t *testing.T) {
 			t.Fatalf("current permit replay: %v", err)
 		}
 	}
-	typedRequireDenied(t, f.authorize(t, port.AuthorizeReplay, replayOf("release-gone", "release", nil)), "typed create replay requires its current node")
-	typedRequireDenied(t, f.authorize(t, port.AuthorizeReplay, replayOf("brief-draft", "release", nil)), "typed create replay requires its current node")
+	typedRequireDenied(t, f.authorize(t, port.AuthorizeReplay, replayOf("release-gone", "release", nil)), typedCreateDenied)
+	typedRequireDenied(t, f.authorize(t, port.AuthorizeReplay, replayOf("brief-draft", "release", nil)), typedCreateDenied)
 
 	fixed := newTypedFixture(t, true, true)
 	typedRequireDenied(t, fixed.authorize(t, port.AuthorizeReplay, replayOf("release-new", "release", fixed.bodies["release-new"])), "typed create is not permitted")
 
 	f.deactivate(t, typedTestProject)
-	typedRequireDenied(t, f.authorize(t, port.AuthorizeReplay, replayOf("release-new", "release", f.bodies["release-new"])), "typed node project is inactive")
+	typedRequireDenied(t, f.authorize(t, port.AuthorizeReplay, replayOf("release-new", "release", f.bodies["release-new"])), typedCreateDenied)
 }
 
 func TestTypedTransitionRequiresTheExactActionPermit(t *testing.T) {
@@ -633,11 +637,14 @@ func TestTypedTransitionDeniesEveryOtherAction(t *testing.T) {
 		{"another agent", typedTransitionProposal(typedWorker(), "publish", draft()), "typed transition is not permitted"},
 		{"the sponsor user", typedTransitionProposal(model.PrincipalRef{Kind: "user", ID: "user:v1-owner"}, "publish", draft()), "typed transition is not permitted"},
 		{"another project", typedTransitionProposal(typedAuthor(), "publish", f.typedTransitionChange(t, "brief-other", nil)), "typed transition is not permitted"},
-		{"inactive project", typedTransitionProposal(typedAuthor(), "publish", f.typedTransitionChange(t, "brief-closed", nil)), "typed node project is inactive"},
-		{"ordinary node", typedTransitionProposal(typedAuthor(), "publish", f.typedTransitionChange(t, "issue-open", nil)), "existing owned node"},
-		{"missing node", typedTransitionProposal(typedAuthor(), "publish", missing), "existing owned node"},
+		// Stored state is never disclosed before the permit: an inactive
+		// project, an ordinary node and a missing node refuse like a missing
+		// permit.
+		{"inactive project", typedTransitionProposal(typedAuthor(), "publish", f.typedTransitionChange(t, "brief-closed", nil)), typedTransitionDenied},
+		{"ordinary node", typedTransitionProposal(typedAuthor(), "publish", f.typedTransitionChange(t, "issue-open", nil)), typedTransitionDenied},
+		{"missing node", typedTransitionProposal(typedAuthor(), "publish", missing), typedTransitionDenied},
 		{"no action", typedTransitionProposal(typedAuthor(), "", draft()), "typed action"},
-		{"two changes", twice, "existing owned node"},
+		{"two changes", twice, "exactly one node"},
 		{"field patch", typedTransitionProposal(typedAuthor(), "publish", nonEmpty), "empty patch"},
 		{"close operation", typedTransitionProposal(typedAuthor(), "publish", closeOp), "empty patch"},
 		{"patch of another node", typedTransitionProposal(typedAuthor(), "publish", elsewhere), "empty patch"},
@@ -650,6 +657,54 @@ func TestTypedTransitionDeniesEveryOtherAction(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A caller without the permit gets one identical refusal from the typed
+// routes whatever the stored state: for node.transition an owned node in an
+// active or inactive project, a generated gate, an ordinary node and a
+// missing node; for an owned create an active, inactive, unregistered or
+// absent project. No hint names a node's type or the project registry state.
+func TestTypedRefusalsAreUniformBeforeThePermit(t *testing.T) {
+	f := newTypedFixture(t, true, true)
+	f.install(t, typedV1Tuples()...)
+	stranger := model.PrincipalRef{Kind: "agent", ID: "agent:v1-bot", Sponsor: &model.PrincipalRef{Kind: "user", ID: "user:v1-stranger"}}
+	missing := port.Change{Resource: model.ResourceRef{Kind: "bead", Ref: typedRef("brief-gone")},
+		Op:     model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Kind: model.OpPatch, Target: typedRef("brief-gone"), Fields: map[string]any{}}},
+		Before: f.bodies["brief-draft"], After: f.bodies["brief-draft"]}
+	noProject := typedProposal(stranger, "bead.create", typedCreateChange(t, "brief-u4", "", "brief", "", map[string]any{"title": "No project"}))
+	noProject.Meta.Project = ""
+	uniform := func(t *testing.T, hint string, proposals map[string]port.ProposedChange) {
+		t.Helper()
+		for _, stage := range typedWriteStages {
+			var first *model.ErrorData
+			for name, proposal := range proposals {
+				err := f.authorize(t, stage, proposal)
+				var value *model.Error
+				if !errors.As(err, &value) || value.Data.Code != "forbidden" || value.Data.Hint != hint {
+					t.Fatalf("%s %s: error %v (%+v), want forbidden %q", stage, name, err, value, hint)
+				}
+				if first == nil {
+					first = &value.Data
+				} else if !reflect.DeepEqual(*first, value.Data) {
+					t.Fatalf("%s %s: error data %+v differs from %+v", stage, name, value.Data, *first)
+				}
+			}
+		}
+	}
+	uniform(t, typedTransitionDenied, map[string]port.ProposedChange{
+		"owned node":       typedTransitionProposal(stranger, "publish", f.typedTransitionChange(t, "brief-draft", nil)),
+		"inactive project": typedTransitionProposal(stranger, "publish", f.typedTransitionChange(t, "brief-closed", nil)),
+		"guarded subject":  typedTransitionProposal(stranger, "deploy", f.typedTransitionChange(t, "release-staged", nil)),
+		"generated gate":   typedTransitionProposal(stranger, "authorize_release", f.typedTransitionChange(t, "review-new", nil)),
+		"ordinary node":    typedTransitionProposal(stranger, "publish", f.typedTransitionChange(t, "issue-open", nil)),
+		"missing node":     typedTransitionProposal(stranger, "publish", missing),
+	})
+	uniform(t, typedCreateDenied, map[string]port.ProposedChange{
+		"active project":       typedProposal(stranger, "bead.create", typedBriefCreate(t, "brief-u1", typedTestProject)),
+		"inactive project":     typedProposal(stranger, "bead.create", typedBriefCreate(t, "brief-u2", typedClosedProject)),
+		"unregistered project": typedProposal(stranger, "bead.create", typedBriefCreate(t, "brief-u3", "missing-project")),
+		"no project":           noProject,
+	})
 }
 
 func TestTypedTransitionMayChangeOnlyTheStatus(t *testing.T) {
@@ -738,7 +793,7 @@ func TestTypedTransitionReplayRechecksCurrentAuthority(t *testing.T) {
 	typedRequireDenied(t, fixed.authorize(t, port.AuthorizeReplay, replayOf(fixed, fixed.bodies["brief-published"])), "typed transition is not permitted")
 
 	f.deactivate(t, typedTestProject)
-	typedRequireDenied(t, f.authorize(t, port.AuthorizeReplay, replayOf(f, nil)), "typed node project is inactive")
+	typedRequireDenied(t, f.authorize(t, port.AuthorizeReplay, replayOf(f, nil)), typedTransitionDenied)
 }
 
 func TestTypedActionRequiresTheTransitionRoute(t *testing.T) {
