@@ -1,0 +1,26 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+# The integrated V1 acceptance matrix. Both engines are mandatory: TestMain
+# starts one labelled disposable PostgreSQL container per run, and each cell
+# also runs on a disposable file SQLite store.
+go_test(
+    name = "v1vertical_test",
+    srcs = glob(["*_test.go"]),
+    size = "enormous",
+    tags = [
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/server/transport/httpjson",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
