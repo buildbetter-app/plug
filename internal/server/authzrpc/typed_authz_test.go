@@ -229,7 +229,35 @@ func (f *typedFixture) reader(t *testing.T) port.SnapshotReader {
 
 func (f *typedFixture) authorize(t *testing.T, stage port.AuthorizationStage, proposal port.ProposedChange) error {
 	t.Helper()
-	return f.app.Checker.Authorize(context.Background(), stage, typedDetach(t, proposal), f.reader(t))
+	_, err := typedRetry(t, func() (struct{}, error) {
+		return struct{}{}, f.app.Checker.Authorize(context.Background(), stage, typedDetach(t, proposal), f.reader(t))
+	})
+	return err
+}
+
+// typedRetry repeats one authorization call only when the chain's 50 ms
+// per-component wall-clock budget expired: a retryable authz_unavailable
+// whose cause is context.DeadlineExceeded, which a heavily loaded host can
+// produce. Every other answer, including any other unavailable error, is
+// returned unchanged, so each decision assertion applies to the final answer.
+func typedRetry[T any](t *testing.T, call func() (T, error)) (T, error) {
+	t.Helper()
+	var value T
+	var err error
+	for attempt := 1; attempt <= 5; attempt++ {
+		value, err = call()
+		if !typedBudgetExpired(err) {
+			return value, err
+		}
+		t.Logf("attempt %d: authorization budget expired, retrying: %v", attempt, err)
+	}
+	return value, err
+}
+
+func typedBudgetExpired(err error) bool {
+	var value *model.Error
+	return errors.As(err, &value) && value.Data.Code == "authz_unavailable" && value.Data.Retryable &&
+		strings.Contains(value.Message, context.DeadlineExceeded.Error())
 }
 
 func (f *typedFixture) deactivate(t *testing.T, project string) {
@@ -368,7 +396,9 @@ func TestTypedCreateRequiresTheExactCreatePermit(t *testing.T) {
 					}
 				}
 				// The Writer's undetached proposal (nil images) is equivalent.
-				if err := permitted.app.Checker.Authorize(context.Background(), port.AuthorizeBefore, release, permitted.reader(t)); err != nil {
+				if _, err := typedRetry(t, func() (struct{}, error) {
+					return struct{}{}, permitted.app.Checker.Authorize(context.Background(), port.AuthorizeBefore, release, permitted.reader(t))
+				}); err != nil {
 					t.Fatal(err)
 				}
 			})

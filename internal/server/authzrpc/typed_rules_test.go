@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/authz"
@@ -174,8 +175,11 @@ func TestTypedAuthorizationFitsTheBoundedEventContextSnapshot(t *testing.T) {
 		typedProposal(typedAuthor(), "tx.apply", changes...),
 		typedTransitionProposal(typedAuthor(), "publish", f.typedTransitionChange(t, "brief-draft", typedSetStatus("published"))),
 	} {
-		reader := &typedBudgetReader{SnapshotReader: f.reader(t)}
-		got, err := f.app.Checker.EventContext(context.Background(), typedDetach(t, proposal), reader)
+		var reader *typedBudgetReader
+		got, err := typedRetry(t, func() (port.EventContext, error) {
+			reader = &typedBudgetReader{SnapshotReader: f.reader(t)}
+			return f.app.Checker.EventContext(context.Background(), typedDetach(t, proposal), reader)
+		})
 		if err != nil {
 			t.Fatalf("%s event context after %d point reads: %v", proposal.Meta.Method, reader.points, err)
 		}
@@ -212,18 +216,28 @@ func TestTypedPermitsLeaveFixedReadsAndFiltersUnchanged(t *testing.T) {
 				{user, authz.Modify, "bead.update", []bool{false, false, false, false, false}},
 				{typedAuthor(), authz.Modify, "bead.create", []bool{false, false, false, false, false}},
 			} {
-				binding, err := f.app.Checker.BindAuthorization(ctx, f.reader(t), row.principal, row.action, authz.Bead, row.method)
-				if err != nil {
-					t.Fatal(err)
+				type bound struct {
+					binding *BoundAuthorization
+					checks  []bool
+					filter  *authz.PreparedFilter
 				}
-				got, err := binding.Check(ctx, refs)
+				// A fresh binding per attempt: Filter seals its compile result.
+				result, err := typedRetry(t, func() (bound, error) {
+					binding, err := f.app.Checker.BindAuthorization(ctx, f.reader(t), row.principal, row.action, authz.Bead, row.method)
+					if err != nil {
+						return bound{}, err
+					}
+					checks, err := binding.Check(ctx, refs)
+					if err != nil {
+						return bound{}, err
+					}
+					filter, err := binding.Filter()
+					return bound{binding, checks, filter}, err
+				})
 				if err != nil {
-					t.Fatal(err)
+					t.Fatalf("hierarchy=%v permits=%v %s %s: %v", hierarchy, installed, row.action, row.method, err)
 				}
-				filter, err := binding.Filter()
-				if err != nil {
-					t.Fatalf("hierarchy=%v permits=%v %s %s filter: %v", hierarchy, installed, row.action, row.method, err)
-				}
+				binding, got, filter := result.binding, result.checks, result.filter
 				for i, ref := range refs {
 					matched, err := filter.Match(ctx, binding.slice, authz.Resource{Kind: authz.Bead, Ref: ref})
 					if err != nil {
@@ -234,6 +248,48 @@ func TestTypedPermitsLeaveFixedReadsAndFiltersUnchanged(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// typedSlowRules outlasts the chain's per-component budget.
+type typedSlowRules struct{ delay time.Duration }
+
+func (r typedSlowRules) Eval(ctx context.Context, _ authz.Slice, requests []authz.CheckRequest) ([]authz.Decision, error) {
+	select {
+	case <-time.After(r.delay):
+	case <-ctx.Done():
+	}
+	out := make([]authz.Decision, len(requests))
+	for i := range out {
+		out[i].Effect = authz.NoDecision
+	}
+	return out, nil
+}
+
+func (typedSlowRules) Compile(q authz.ListRequest) (authz.FilterTemplate, error) {
+	q, err := authz.FreezeList(q)
+	return authz.FilterTemplate{Request: q, Permit: authz.FilterExpr{Op: authz.False}, Forbid: authz.FilterExpr{Op: authz.False}}, err
+}
+
+// The test retry recognizes exactly the chain's real budget expiry and never
+// hides a persistent one or any other refusal.
+func TestTypedRetryCoversOnlyTheChainBudget(t *testing.T) {
+	f := newTypedFixture(t, true, true)
+	f.install(t, typedV1Tuples()...)
+	if err := f.app.Checker.InstallRuleSet(typedSlowRules{delay: 200 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	proposal := typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-s", typedTestProject))
+	err := f.app.Checker.Authorize(context.Background(), port.AuthorizeBefore, typedDetach(t, proposal), f.reader(t))
+	typedRequireCode(t, err, "authz_unavailable")
+	if !typedBudgetExpired(err) {
+		t.Fatalf("the chain budget expiry was not recognized: %v", err)
+	}
+	typedRequireCode(t, f.authorize(t, port.AuthorizeBefore, proposal), "authz_unavailable")
+	for _, other := range []error{nil, forbidden("typed create is not permitted"), typedUnavailable(), hierarchyUnavailable()} {
+		if typedBudgetExpired(other) {
+			t.Fatalf("%v treated as a budget expiry", other)
 		}
 	}
 }
