@@ -1,0 +1,29 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "authzpermits",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/buildbetter-app/plugs/internal/plugins/authzpermits",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/model",
+    ],
+)
+
+go_test(
+    name = "authzpermits_test",
+    srcs = glob(["*_test.go"]),
+    embed = [":authzpermits"],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/plugins/authzfixed",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

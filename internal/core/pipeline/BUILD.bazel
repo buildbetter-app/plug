@@ -7,8 +7,10 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/checkpointmeta",
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/port",
         "//internal/core/recordimage",
         "//internal/core/scopecoverage",
@@ -21,9 +23,12 @@ go_test(
     srcs = glob(["*_test.go"]),
     embed = [":pipeline"],
     deps = [
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/port",
+        "//internal/core/service",
         "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/memory",
