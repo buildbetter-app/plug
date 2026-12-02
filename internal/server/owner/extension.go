@@ -35,8 +35,11 @@ func (e stopExtension) BindHost(_ context.Context, binding *authzrpc.HostBinding
 	return binding.Registry.Register(StopMethod, e.owner.handleStop)
 }
 
+// stopParams is the closed identity.stop parameter object. The transport
+// metadata member is validated by the dispatcher and carried in call.Meta.
 type stopParams struct {
-	StatusSecret string `json:"statusSecret,omitempty"`
+	StatusSecret string          `json:"statusSecret,omitempty"`
+	Meta         json.RawMessage `json:"_meta,omitempty"`
 }
 
 // handleStop stops the caller's own presented credential. The target is the
