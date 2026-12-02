@@ -20,7 +20,8 @@ stores through loopback HTTP.
 
 The `v1ordinary_full` build tag compiles the cells that need
 `edition2.Compile`, `authzrpc.V1OrdinaryExtension` and the merged route,
-ontology, pipeline and authz tracks (`host_full_test.go`). Without the tag,
+ontology, pipeline and authz tracks (`host_full_test.go`,
+`full_helpers_test.go`). Without the tag,
 `host_stock_test.go` installs the stock fixed CP7 host (no extension, stock
 catalog), O2 and O6 run on it, and O1/O3/O4/O5 are recorded `NOT_RUN` with
 that reason. With the tag, every cell runs on the V1 extension host

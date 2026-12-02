@@ -91,6 +91,9 @@ type fixture struct {
 	tracked    map[string]bool // checkpoint keys read through the driver
 	pgIdentity *pgIdentity
 
+	// lastBefore and lastAfter are the complete states around the latest step.
+	lastBefore, lastAfter durableState
+
 	seq        int
 	steps      int
 	redSteps   []string

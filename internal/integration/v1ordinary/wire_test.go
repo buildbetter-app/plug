@@ -256,6 +256,7 @@ func (f *fixture) step(c call, w want) reply {
 	before = f.state()
 	r = f.send(c)
 	after = f.state()
+	f.lastBefore, f.lastAfter = before, after
 	f.recordDigests(c.step, string(w.outcome), before, after)
 	switch w.outcome {
 	case refuses:
