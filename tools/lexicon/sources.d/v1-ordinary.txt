@@ -1,5 +1,7 @@
 internal/core/gatestate/BUILD.bazel
 internal/core/gatestate/CONTRACT.md
+internal/core/gatestate/checkpoint.go
+internal/core/gatestate/checkpoint_test.go
 internal/core/gatestate/contract.go
 internal/core/gatestate/contract_test.go
 internal/core/gatestate/obligation.go

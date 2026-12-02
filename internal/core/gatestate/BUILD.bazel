@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "gatestate",
     srcs = [
+        "checkpoint.go",
         "contract.go",
         "obligation.go",
     ],
@@ -17,6 +18,7 @@ go_library(
 go_test(
     name = "gatestate_test",
     srcs = [
+        "checkpoint_test.go",
         "contract_test.go",
         "obligation_test.go",
     ],
@@ -24,6 +26,7 @@ go_test(
     deps = [
         "//internal/core/model",
         "//internal/storage/driver",
+        "//internal/storage/memory",
     ],
 )
 

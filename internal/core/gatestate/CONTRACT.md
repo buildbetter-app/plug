@@ -1,34 +1,46 @@
-# Provisional gate state contract
+# Provisional gate state contract (checkpoint plane)
 
-`Instance` is the sealed gate record for one guarded subject/action instance.
-It binds branch-zero gate and subject references, action, policy and policy
-digest, epoch, workload commitment and inputs, creator duties, admitted
-statement classes, and creation revision. The review node's workflow status is
-the lifecycle state. Observations and decisions are separate immutable records.
-`ObservationRef` derives a self-attributed actor and statement key, while
-`DecisionRef` derives the one decision key for a gate epoch. `InstanceLock`,
-`ObservationLock`, `DecisionLock`, and `LockKeys` return driver record keys and
-preserve absence as a lock observation. `PinnedReader` requires a caller-owned
-driver snapshot for every lookup. The presence leaf owns the observation and
-decision codecs.
+Revised 2026-12-02 by owner-approved change: sealed gate state lives in the
+store's checkpoint plane, not as graph records. A committed graph record of an
+unknown kind has no canonical event and makes `event.list` fail for a whole
+page, and every graph commit appears in history.
 
-This is a V1 disposable contract. Storage adapters must preserve absent versus
-present observation and decision records and reject writes that alter sealed
-instance fields after creation.
+`Instance` is the sealed record for one guarded subject/action instance: gate
+and subject branch-zero refs, action, policy and policy digest, epoch, workload
+commitment and inputs, creator duties, admitted statement classes and the
+creation revision. It is written exactly once, in the subject's creation
+transaction, and never changes. The generated review node and its protected
+`review_gate` edge stay ordinary graph records with canonical events; the
+review node's workflow status is the gate's visible lifecycle state.
 
-## Additive: obligation hook (V1 ordinary leaf)
+Keys live under the host-owned prefix `gate/`: `InstanceKey(gate)` holds the
+instance and `SubjectKey(subject)` holds the subject-to-gate index
+(`SubjectIndex`, one `Binding` per obligated action). Payloads carry their
+`RecordKind` and decode strictly. No ordinary writer stages these keys.
 
-`ObligationHook` is the seam `node.transition` calls for a typed action whose
-compiled definition declares an obligation. The driver needs one sorted lock
-set acquired before `Head` and refuses undeclared writes, so the hook has two
-phases. `PlanObligation` reads only the pinned snapshot (`TxReader`, satisfied
-by `driver.Reader` and the Writer's `port.SnapshotReader`) and returns every
-record lock key it will read or write. `ConsumeObligation` runs inside the same
-`driver.WriteTx` after the writer acquired the union of its own and the planned
-keys and `Head`; it verifies the sealed successful decision for exactly
-(subject, action, gate, epoch) and the sealed workload under those locks, then
-stages its single consumption through the transaction. Any error refuses the
-action with zero writes; a hook never commits, rolls back or locks again.
-`RefuseObligations` is the default and refuses with `obligation_unsatisfied`.
-`ConsumptionRef` derives the one consumption key per (subject, action, gate,
-epoch); its slash-bearing ID never collides with a node ID.
+Locking and fencing: every key is serialized by the read-fact lock named for
+it (`FactLock`; `MergeLocks` builds one sorted driver lock set). The creating
+writer joins `CreationLockRequests` (update) to its single lock set and, after
+`Head`, calls `StageCreation`, which requires every key to be absent and
+publishes each by a generation-zero `StageCheckpoint` compare-and-set
+atomically with the graph commit. `Reader` loads the latest committed
+generation and returns an `Observation`; a writer that depends on it holds a
+share lock on the key and calls `Recheck` (`ExpectCheckpoint`) so the commit
+publishes nothing if the generation changed.
+
+`ObligationHook` is the two-phase seam `node.transition` calls for an action
+with an obligation. `PlanObligation` reads the pinned graph snapshot
+(`TxReader`) and the checkpoint plane and returns read-fact lock requests
+(share for keys it reads, update for the consumption mark). `ConsumeObligation`
+runs in the same `driver.WriteTx` after the writer acquired the union of locks
+and `Head`; it verifies the sealed successful decision for exactly (subject,
+action, gate, epoch) and the sealed workload, fences reads with
+`ExpectCheckpoint` and stages its single consumption with `StageCheckpoint`.
+Any error refuses with zero writes. The attestation track
+(`internal/core/gateattest`) owns the observation, decision and consumption
+keys and codecs and implements the hook; `RefuseObligations` is the default.
+The refusal is the existing `precondition_failed` code with
+`details.reason = "obligation_unsatisfied"` (the model and wire error catalogs
+are closed).
+
+This is a V1 disposable contract that precedes the B0 freeze.

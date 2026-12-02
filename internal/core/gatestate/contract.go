@@ -1,9 +1,17 @@
 // Package gatestate defines the provisional durable contract shared by the
-// generalized ontology gate writer and the later attestation leaf.
+// generalized ontology gate writer and the attestation track.
+//
+// The sealed gate Instance lives in the store's checkpoint plane under the
+// host-owned key namespace "gate/". It never advances the graph head or
+// appears in changesets, history, events or ordinary node reads, and no
+// ordinary writer can stage it. The generated review node and its protected
+// review_gate edge stay ordinary graph records with canonical events; the
+// review node's workflow status is the gate's visible lifecycle state.
+// Observation, decision and consumption records belong to the attestation
+// track (internal/core/gateattest) in the same checkpoint plane.
 package gatestate
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,15 +19,17 @@ import (
 	"strings"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
-	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
+// RecordKind names a sealed payload kind in the gate checkpoint namespace.
 type RecordKind string
 
 const (
-	InstanceRecord    RecordKind = "gate.instance"
-	ObservationRecord RecordKind = "gate.observation"
-	DecisionRecord    RecordKind = "gate.decision"
+	// InstanceRecord is the sealed gate instance stored at InstanceKey.
+	InstanceRecord RecordKind = "gate.instance"
+	// SubjectIndexRecord maps a guarded subject to its sealed gates and is
+	// stored at SubjectKey.
+	SubjectIndexRecord RecordKind = "gate.subject"
 )
 
 // State names the review workflow states. Lifecycle state lives on the
@@ -49,7 +59,8 @@ type StatementClass struct {
 }
 
 // Instance contains only sealed fields for one guarded subject/action
-// instance. Observations and decisions are separate immutable records.
+// instance. It is written once, in the subject's creation transaction, and
+// never changes; a new epoch is a new protected publication.
 type Instance struct {
 	Gate               model.Ref        `json:"gate"`
 	Subject            model.Ref        `json:"subject"`
@@ -71,7 +82,7 @@ func (i Instance) Validate() error {
 	if err := i.Subject.Validate(); err != nil {
 		return fmt.Errorf("subject: %w", err)
 	}
-	if !i.Gate.IsID() || !i.Subject.IsID() || !i.Gate.Branch.IsZero() || !i.Subject.Branch.IsZero() {
+	if !i.Gate.IsID() || !i.Subject.IsID() || !i.Gate.Branch.IsZero() || !i.Subject.Branch.IsZero() || i.Gate.ID == "" || i.Subject.ID == "" {
 		return fmt.Errorf("gate and subject must be branch-zero IDs")
 	}
 	for name, value := range map[string]string{"action": i.Action, "policy": i.Policy, "policyDigest": i.PolicyDigest, "workloadCommitment": i.WorkloadCommitment} {
@@ -82,7 +93,7 @@ func (i Instance) Validate() error {
 	if i.Epoch == 0 {
 		return fmt.Errorf("epoch must be positive")
 	}
-	if i.CreationRevision.Validate() != nil {
+	if i.CreationRevision.Validate() != nil || i.CreationRevision.IsZero() {
 		return fmt.Errorf("creation revision is required")
 	}
 	classes := map[string]bool{}
@@ -107,6 +118,7 @@ func (i Instance) Validate() error {
 	return nil
 }
 
+// CanonicalBytes is the canonical JSON of a valid instance.
 func CanonicalBytes(i Instance) ([]byte, error) {
 	if err := i.Validate(); err != nil {
 		return nil, err
@@ -114,6 +126,7 @@ func CanonicalBytes(i Instance) ([]byte, error) {
 	return json.Marshal(i)
 }
 
+// Decode strictly decodes one canonical instance.
 func Decode(data []byte) (Instance, error) {
 	var i Instance
 	dec := json.NewDecoder(strings.NewReader(string(data)))
@@ -131,87 +144,8 @@ func Decode(data []byte) (Instance, error) {
 	return i, nil
 }
 
+// PolicyDigest is the lowercase hex SHA-256 of a canonical policy definition.
 func PolicyDigest(policy []byte) string {
 	sum := sha256.Sum256(policy)
 	return hex.EncodeToString(sum[:])
-}
-
-func InstanceLock(ref model.Ref) (driver.LockKey, error) {
-	if err := ref.Validate(); err != nil || !ref.IsID() {
-		return driver.LockKey{}, fmt.Errorf("instance ref must be an ID")
-	}
-	return driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, nil
-}
-
-func derivedID(prefix string, gate model.Ref, epoch uint64, actor *model.PrincipalRef, statement string) string {
-	actorKey := ""
-	if actor != nil {
-		actorKey = actor.Kind + "\x00" + actor.ID
-	}
-	input := fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s\x00self", prefix, gate.ID, epoch, actorKey, statement)
-	sum := sha256.Sum256([]byte(input))
-	return prefix + "/" + hex.EncodeToString(sum[:])
-}
-
-func ObservationRef(gate model.Ref, epoch uint64, actor model.PrincipalRef, statement string) (model.Ref, error) {
-	if err := gate.Validate(); err != nil || !gate.IsID() || epoch == 0 || statement == "" || actor.Validate() != nil {
-		return model.Ref{}, fmt.Errorf("invalid observation identity")
-	}
-	return model.RefByID(derivedID("gate-observation", gate, epoch, &actor, statement), model.Natural64(0)), nil
-}
-
-func DecisionRef(gate model.Ref, epoch uint64) (model.Ref, error) {
-	if err := gate.Validate(); err != nil || !gate.IsID() || epoch == 0 {
-		return model.Ref{}, fmt.Errorf("invalid decision identity")
-	}
-	return model.RefByID(derivedID("gate-decision", gate, epoch, nil, ""), model.Natural64(0)), nil
-}
-
-func ObservationLock(gate model.Ref, epoch uint64, actor model.PrincipalRef, statement string) (driver.LockKey, error) {
-	ref, err := ObservationRef(gate, epoch, actor, statement)
-	if err != nil {
-		return driver.LockKey{}, err
-	}
-	return driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, nil
-}
-
-func DecisionLock(gate model.Ref, epoch uint64) (driver.LockKey, error) {
-	ref, err := DecisionRef(gate, epoch)
-	if err != nil {
-		return driver.LockKey{}, err
-	}
-	return driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, nil
-}
-
-// LockKeys returns the instance and decision absence keys. Observation keys
-// are derived separately after resolving one actor and statement class.
-func LockKeys(instance Instance) ([]driver.LockKey, error) {
-	instanceKey, err := InstanceLock(instance.Gate)
-	if err != nil {
-		return nil, err
-	}
-	decisionKey, err := DecisionLock(instance.Gate, instance.Epoch)
-	if err != nil {
-		return nil, err
-	}
-	return []driver.LockKey{instanceKey, decisionKey}, nil
-}
-
-type PinnedReader interface {
-	ReadGateInstance(context.Context, driver.Reader, model.Ref) (Instance, bool, error)
-	ReadGateInstanceForSubject(context.Context, driver.Reader, model.Ref) (Instance, bool, error)
-}
-
-func ReadForGate(ctx context.Context, reader PinnedReader, snapshot driver.Reader, gate model.Ref) (Instance, bool, error) {
-	if reader == nil || snapshot == nil {
-		return Instance{}, false, fmt.Errorf("nil pinned gate reader")
-	}
-	return reader.ReadGateInstance(ctx, snapshot, gate)
-}
-
-func ReadForSubject(ctx context.Context, reader PinnedReader, snapshot driver.Reader, subject model.Ref) (Instance, bool, error) {
-	if reader == nil || snapshot == nil {
-		return Instance{}, false, fmt.Errorf("nil pinned gate reader")
-	}
-	return reader.ReadGateInstanceForSubject(ctx, snapshot, subject)
 }
