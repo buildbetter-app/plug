@@ -2550,6 +2550,13 @@
                   }
                 },
                 "additionalProperties": false
+              },
+              "authenticatorAttachment": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "clientExtensionResults": {
+                "type": "object"
               }
             },
             "additionalProperties": false
@@ -14984,7 +14991,7 @@
     "methodCount": 89,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
     "nameSha256": "2d37d80ba6fa86c5434795b1d4ee066e1428431b62ea8b882815a5faaa427ca8",
-    "descriptorSha256": "b79599a093566c2330ce62193e70088100218dd472ea4b80d0160c2a6ae6f4b1",
+    "descriptorSha256": "8f540520becc91745e070cdaf48717d2c2d6ae62461c31972a466d5f62990ed1",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -15744,6 +15751,13 @@
                     }
                   },
                   "additionalProperties": false
+                },
+                "authenticatorAttachment": {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                "clientExtensionResults": {
+                  "type": "object"
                 }
               },
               "additionalProperties": false

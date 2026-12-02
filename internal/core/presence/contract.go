@@ -217,9 +217,29 @@ func (b Binding) Validate() error {
 	return nil
 }
 
-// Canonical returns the canonical JSON bytes of b.
+// Normalized returns b with every branch-zero ref in one canonical form, so
+// a ref decoded from the wire ({"id":"x"}) and one built in Go
+// (model.RefByID("x", model.Natural64(0))) bind identically.
+func (b Binding) Normalized() Binding {
+	b.Person = normalizeRef(b.Person)
+	if b.Gate != nil {
+		g := *b.Gate
+		g.Ref = normalizeRef(g.Ref)
+		b.Gate = &g
+	}
+	return b
+}
+
+func normalizeRef(r model.Ref) model.Ref {
+	if r.IsID() && r.Branch.IsZero() {
+		return model.RefByID(r.ID, model.Natural64(0))
+	}
+	return r
+}
+
+// Canonical returns the canonical JSON bytes of b with refs normalized.
 func (b Binding) Canonical() ([]byte, error) {
-	raw, err := json.Marshal(b)
+	raw, err := json.Marshal(b.Normalized())
 	if err != nil {
 		return nil, err
 	}

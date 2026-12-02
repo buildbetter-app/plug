@@ -31,7 +31,15 @@ type ProtectedWrite struct {
 	// after the last lock. It returns replacement payloads for a subset of
 	// the Update keys. An error rolls back with no write.
 	Stage func(ctx context.Context, current map[string]driver.Checkpoint, now time.Time) (map[string][]byte, error)
+	// Gate, when set, admits the commit through the owner's fence.
+	Gate CommitGate
 }
+
+// CommitGate is the named seam for the owner's publication/admission fence:
+// it runs after every check and immediately before the protected commit, and
+// its release reports whether the commit published. A gate error refuses the
+// write with nothing published.
+type CommitGate func(ctx context.Context) (release func(committed bool), err error)
 
 // HostCapability is the reserved host identity for trusted offline principal
 // registry operations. It is operation-specific and cannot act through any
@@ -158,13 +166,25 @@ func RunProtectedWrite(ctx context.Context, store driver.Store, lease driver.Act
 	for _, request := range locks {
 		lockKeys = append(lockKeys, request.Key)
 	}
-	if _, err := committer.CommitNoop(ctx, driver.ChangesetHeader{
+	release := func(bool) {}
+	if w.Gate != nil {
+		admitted, err := w.Gate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if admitted != nil {
+			release = admitted
+		}
+	}
+	_, err = committer.CommitNoop(ctx, driver.ChangesetHeader{
 		Incarnation: meta.Incarnation,
 		Kind:        model.ChangesetWrite,
 		Time:        now,
 		Principal:   w.Principal,
 		LockKeys:    lockKeys,
-	}); err != nil {
+	})
+	release(err == nil)
+	if err != nil {
 		return nil, err
 	}
 	return published, nil

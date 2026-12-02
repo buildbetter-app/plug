@@ -38,6 +38,9 @@ type ServiceConfig struct {
 	Now func() time.Time
 	// Random is the entropy source; nil uses crypto/rand.
 	Random io.Reader
+	// Gate optionally admits each protected commit (challenge issue,
+	// confirmation, enrollment) through the owner's fence.
+	Gate principal.CommitGate
 }
 
 // Service owns challenge issue, verified completion, offline enrollment and
@@ -54,6 +57,7 @@ type Service struct {
 	humanTypes   map[string]bool
 	now          func() time.Time
 	random       io.Reader
+	gate         principal.CommitGate
 }
 
 var _ Seam = (*Service)(nil)
@@ -83,7 +87,7 @@ func NewService(config ServiceConfig) (*Service, error) {
 	s := &Service{
 		installation: config.Installation, store: config.Store, checkpoints: checkpoints, lease: config.Lease,
 		rp: config.RelyingParty, operators: config.Operators, registry: config.Registry,
-		methods: map[string]bool{}, humanTypes: map[string]bool{}, now: config.Now, random: config.Random,
+		methods: map[string]bool{}, humanTypes: map[string]bool{}, now: config.Now, random: config.Random, gate: config.Gate,
 	}
 	s.rp.Origins = append([]string(nil), config.RelyingParty.Origins...)
 	s.operators.Keys = append(s.operators.Keys[:0:0], config.Operators.Keys...)
@@ -103,6 +107,11 @@ func NewService(config ServiceConfig) (*Service, error) {
 		s.random = rand.Reader
 	}
 	return s, nil
+}
+
+// Uses reports whether the service is bound to exactly this store and lease.
+func (s *Service) Uses(store driver.Store, lease driver.ActiveLease) bool {
+	return s.store == store && s.lease == lease && s.registry.Uses(store, lease)
 }
 
 // RelyingParty returns the configured relying party.
@@ -256,6 +265,7 @@ func (s *Service) Begin(ctx context.Context, caller principal.Caller, req BeginR
 		CredentialGeneration: caller.CredentialGeneration, BindingGeneration: caller.BindingGeneration,
 		IssuerGeneration: caller.IssuerGeneration,
 	}
+	binding = binding.Normalized()
 	if err := binding.Validate(); err != nil {
 		return Begun{}, invalidParams(err.Error())
 	}
@@ -277,6 +287,7 @@ func (s *Service) Begin(ctx context.Context, caller principal.Caller, req BeginR
 	guards := append([]string{indexKey}, s.callerKeys(binding)...)
 	var out Begun
 	_, err = principal.RunProtectedWrite(ctx, s.store, s.lease, s.now, principal.ProtectedWrite{
+		Gate:      s.gate,
 		Principal: caller.Actor,
 		Update:    []string{challengeKey},
 		Guard:     guards,
@@ -346,7 +357,7 @@ func (s *Service) Complete(ctx context.Context, caller principal.Caller, challen
 	if !ValidChallengeID(challengeID) {
 		return Assurance{}, Refusal(ClassMissing, "challenge_absent")
 	}
-	if assertion.ID == "" && assertion.RawID == "" && assertion.Response == (AssertionEnvelope{}) {
+	if assertion.ID == "" && assertion.RawID == "" && assertion.Response == (AssertionEnvelope{}) && assertion.Type == "" {
 		return Assurance{}, Refusal(ClassMissing, "assertion_absent")
 	}
 	challengeKey := ChallengeKey(challengeID)
@@ -364,10 +375,21 @@ func (s *Service) Complete(ctx context.Context, caller principal.Caller, challen
 	if _, err := decodeB64URL(assertion.ID, maxCredentialID); err != nil || assertion.ID == "" {
 		return Assurance{}, Refusal(ClassWrong, "credential_id")
 	}
+	// Only the challenge's actor may learn that its allow list excludes a
+	// credential; for everyone else this is an unknown handle. Checking the
+	// allow list before any lock keeps caller-chosen credential IDs from
+	// creating lock state.
+	if !caller.Active || !samePrincipal(caller.Actor, seen.Binding.Actor) {
+		return Assurance{}, Refusal(ClassMissing, "challenge_unknown")
+	}
+	if !containsExact(seen.AllowCredentials, assertion.ID) {
+		return Assurance{}, Refusal(ClassWrong, "credential_not_allowed")
+	}
 	authKey := AuthenticatorKey(s.installation, s.rp.ID, assertion.ID)
 	guards := s.callerKeys(seen.Binding)
 	var out Assurance
 	_, err = principal.RunProtectedWrite(ctx, s.store, s.lease, s.now, principal.ProtectedWrite{
+		Gate:      s.gate,
 		Principal: caller.Actor,
 		Update:    []string{challengeKey, authKey},
 		Guard:     guards,
@@ -475,6 +497,7 @@ func (s *Service) Enroll(ctx context.Context, canonical, signature []byte) (Auth
 	nodeKey := principal.NodeKey(s.installation, enrolled.Owner)
 	var out Authenticator
 	_, err = principal.RunProtectedWrite(ctx, s.store, s.lease, s.now, principal.ProtectedWrite{
+		Gate:      s.gate,
 		Principal: EnrollmentPrincipal,
 		Update:    []string{authKey, indexKey},
 		Guard:     []string{nodeKey},
@@ -562,6 +585,7 @@ func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID st
 	if err := validateWant(want); err != nil {
 		return Consumption{}, err
 	}
+	want = want.Normalized()
 	key := ChallengeKey(challengeID)
 	cp, err := s.checkpoints.LoadCheckpoint(ctx, key)
 	if err != nil {

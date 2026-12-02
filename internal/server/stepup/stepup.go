@@ -68,6 +68,11 @@ func (e *Extension) BindHost(ctx context.Context, host *authzrpc.HostBinding) er
 	if host == nil || host.Registry == nil || host.Store == nil {
 		return fmt.Errorf("stepup: incomplete host binding")
 	}
+	// Protected presence writes must land on the host's own store and lease;
+	// a different or wrapped store would silently bypass it.
+	if !e.service.Uses(host.Store, host.Lease) {
+		return fmt.Errorf("stepup: the presence service is bound to another store or lease than the host")
+	}
 	if err := host.Registry.Register(MethodBegin, e.begin); err != nil {
 		return err
 	}

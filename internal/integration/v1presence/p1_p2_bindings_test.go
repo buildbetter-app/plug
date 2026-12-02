@@ -238,6 +238,27 @@ func TestP2Service(t *testing.T) {
 		h.conserve("service-presents-human-proof", before)
 		h.requireState("human-challenge-still-confirmed", begun.ChallengeID, presence.StateConfirmed)
 
+		// A sponsored agent never supplies its sponsor's presence: it cannot
+		// begin, complete its sponsor's challenge or present its handle.
+		h.ok("agent-admitted", h.call("agent-admitted", "worker", "bead.ready", map[string]any{"limit": 10}))
+		before = h.digest()
+		r = h.call("agent-begin", "worker", "auth.stepUp.begin", beginParams(attestOperation("p2-agent"), nil))
+		h.refusedPresence("agent-begin", r, presence.ClassWrong, "actor_not_human")
+		h.conserve("agent-begin", before)
+		sponsorOp := attestOperation("p2-sponsor")
+		sponsorChallenge, r := h.begin("sponsor-begin", "alice", sponsorOp, nil)
+		h.ok("sponsor-begin", r)
+		before = h.digest()
+		r = h.complete("agent-completes-sponsor", "worker", sponsorChallenge.ChallengeID, h.assert("alice", sponsorChallenge.PublicKey))
+		h.refusedPresence("agent-completes-sponsor", r, presence.ClassMissing, "challenge_unknown")
+		h.conserve("agent-completes-sponsor", before)
+		h.ok("sponsor-complete", h.complete("sponsor-complete", "alice", sponsorChallenge.ChallengeID, h.assert("alice", sponsorChallenge.PublicKey)))
+		before = h.digest()
+		_, err = h.consumeEffect("agent-presents-sponsor-proof", carrierFor(sponsorChallenge.ChallengeID), h.wantBinding("worker", sponsorOp, nil), effectCommit)
+		h.refusedLocal("agent-presents-sponsor-proof", err, presence.ClassWrong, "actor_not_human")
+		h.conserve("agent-presents-sponsor-proof", before)
+		h.requireState("sponsor-challenge-still-confirmed", sponsorChallenge.ChallengeID, presence.StateConfirmed)
+
 		// A same-name credential from the service's issuer cannot act as the
 		// human, and a service credential presented as a user is refused.
 		sameName := h.rawKey(buildIssuer, model.PrincipalRef{Kind: "user", ID: "user:alice@people"})

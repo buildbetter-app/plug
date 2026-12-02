@@ -302,3 +302,56 @@ func TestIdentityFromContextAndCredentialFor(t *testing.T) {
 		t.Fatal("a plain provider identity produced a credential")
 	}
 }
+
+func TestGuardKeepsTheCredentialAndRunsTheCheck(t *testing.T) {
+	inner := guardProbe{principal: model.PrincipalRef{Kind: "user", ID: "user:a"}, credential: Credential{Issuer: "people_idp", Subject: "a", Kind: "user", ID: "k1"}}
+	refuse := false
+	var seen *Credential
+	guarded := Guard(inner, func(_ context.Context, p model.PrincipalRef, c *Credential) error {
+		seen = c
+		if refuse {
+			return ErrUnauthenticated
+		}
+		return nil
+	})
+	if _, ok := guarded.(CredentialProvider); !ok {
+		t.Fatal("a guard dropped the CredentialProvider capability")
+	}
+	a, err := New(Config{Provider: guarded, AuthorizationInstalled: func() bool { return true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := a.Admit(context.Background(), "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := identity.Credential(); !ok || c.ID != "k1" || seen == nil || seen.ID != "k1" {
+		t.Fatalf("credential through guard: %+v %v seen=%+v", c, ok, seen)
+	}
+	refuse = true
+	identity, err = a.Admit(context.Background(), "token")
+	if !errors.Is(err, ErrUnauthenticated) || identity.Principal().Kind != "" {
+		t.Fatalf("guard refusal: %+v %v", identity, err)
+	}
+	if _, ok := Guard(plainProbe{}, func(context.Context, model.PrincipalRef, *Credential) error { return nil }).(CredentialProvider); ok {
+		t.Fatal("a guard invented a credential capability")
+	}
+}
+
+type guardProbe struct {
+	principal  model.PrincipalRef
+	credential Credential
+}
+
+func (g guardProbe) Authenticate(context.Context, string) (model.PrincipalRef, error) {
+	return g.principal, nil
+}
+func (g guardProbe) AuthenticateCredential(context.Context, string) (model.PrincipalRef, Credential, error) {
+	return g.principal, g.credential, nil
+}
+
+type plainProbe struct{}
+
+func (plainProbe) Authenticate(context.Context, string) (model.PrincipalRef, error) {
+	return model.PrincipalRef{Kind: "user", ID: "user:a"}, nil
+}

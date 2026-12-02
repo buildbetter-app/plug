@@ -85,3 +85,61 @@ func samePrincipal(a, b model.PrincipalRef) bool {
 func validCredential(credential Credential, principal model.PrincipalRef) bool {
 	return credential.Kind == principal.Kind && credential.Issuer != "" && credential.ID != ""
 }
+
+// AdmissionCheck runs after an inner provider admits a principal, for
+// example a stop or fence check. A non-nil error refuses the admission; Admit
+// sanitizes it like any provider error. credential is nil for an inner
+// provider without credentials.
+type AdmissionCheck func(ctx context.Context, principal model.PrincipalRef, credential *Credential) error
+
+// Guard wraps inner with check. The result implements CredentialProvider
+// exactly when inner does, so a wrapping provider never drops the
+// issuer-verified credential that protected routes resolve through
+// CredentialFor.
+func Guard(inner Provider, check AdmissionCheck) Provider {
+	if inner == nil || check == nil {
+		return inner
+	}
+	if credentialed, ok := inner.(CredentialProvider); ok {
+		return guardedCredential{inner: credentialed, check: check}
+	}
+	return guardedProvider{inner: inner, check: check}
+}
+
+type guardedProvider struct {
+	inner Provider
+	check AdmissionCheck
+}
+
+func (g guardedProvider) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
+	p, err := g.inner.Authenticate(ctx, token)
+	if err != nil {
+		return model.PrincipalRef{}, err
+	}
+	if err := g.check(ctx, p, nil); err != nil {
+		return model.PrincipalRef{}, err
+	}
+	return p, nil
+}
+
+type guardedCredential struct {
+	inner CredentialProvider
+	check AdmissionCheck
+}
+
+func (g guardedCredential) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
+	p, _, err := g.AuthenticateCredential(ctx, token)
+	return p, err
+}
+
+func (g guardedCredential) AuthenticateCredential(ctx context.Context, token string) (model.PrincipalRef, Credential, error) {
+	p, credential, err := g.inner.AuthenticateCredential(ctx, token)
+	if err != nil {
+		return model.PrincipalRef{}, Credential{}, err
+	}
+	copied := credential
+	if err := g.check(ctx, p, &copied); err != nil {
+		return model.PrincipalRef{}, Credential{}, err
+	}
+	return p, credential, nil
+}

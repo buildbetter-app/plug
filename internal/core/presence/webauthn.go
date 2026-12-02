@@ -84,6 +84,11 @@ type AssertionResponse struct {
 	RawID    string            `json:"rawId"`
 	Type     string            `json:"type"`
 	Response AssertionEnvelope `json:"response"`
+	// AuthenticatorAttachment and ClientExtensionResults complete the WebAuthn
+	// Level 3 AuthenticationResponseJSON shape. The attachment is ignored; no
+	// extensions are requested, so any extension output is refused.
+	AuthenticatorAttachment string         `json:"authenticatorAttachment,omitempty"`
+	ClientExtensionResults  map[string]any `json:"clientExtensionResults,omitempty"`
 }
 
 // AssertionEnvelope is the AuthenticatorAssertionResponse.
@@ -161,11 +166,14 @@ func (rp RelyingParty) VerifyAssertion(expect Expectation, enrolled Authenticato
 	if err := rp.Validate(); err != nil {
 		return VerifiedAssertion{}, err
 	}
-	if response.ID == "" && response.RawID == "" && response.Response == (AssertionEnvelope{}) {
+	if response.ID == "" && response.RawID == "" && response.Response == (AssertionEnvelope{}) && response.Type == "" {
 		return VerifiedAssertion{}, Refusal(ClassMissing, "assertion_absent")
 	}
 	if response.Type != "public-key" {
 		return VerifiedAssertion{}, Refusal(ClassWrong, "credential_type")
+	}
+	if len(response.ClientExtensionResults) != 0 {
+		return VerifiedAssertion{}, Refusal(ClassWrong, "extensions")
 	}
 	rawID, err := decodeB64URL(response.RawID, maxCredentialID)
 	if err != nil || len(rawID) == 0 || response.ID != response.RawID {

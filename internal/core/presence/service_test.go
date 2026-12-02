@@ -253,7 +253,14 @@ func TestBeginCompleteConsumeOnSQLite(t *testing.T) {
 		t.Fatalf("rolled back consumption changed state: %s", c.State)
 	}
 
-	consumed, err := r.consume(begun.ChallengeID, want, true)
+	// A writer that builds its refs in Go (RefByID with an explicit zero
+	// branch) binds the same request as the wire-decoded challenge.
+	goRefs := want
+	goRefs.Person = model.RefByID(want.Person.ID, model.Natural64(0))
+	if !goRefs.Equal(want) {
+		t.Fatal("equivalent branch-zero refs bind differently")
+	}
+	consumed, err := r.consume(begun.ChallengeID, goRefs, true)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -251,7 +251,7 @@ func TestCeremonyPreconditions(t *testing.T) {
 			if got := declinedReason(err); got != tc.reason {
 				t.Fatalf("Assert error = %v, want a declined ceremony %q", err, tc.reason)
 			}
-			if response != (presence.AssertionResponse{}) {
+			if !reflect.DeepEqual(response, presence.AssertionResponse{}) {
 				t.Fatalf("a declined ceremony returned %+v", response)
 			}
 			if a.Counter() != 0 {

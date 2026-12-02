@@ -1,7 +1,6 @@
 package v1presence_test
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -73,14 +72,20 @@ func TestP3StepUpPositive(t *testing.T) {
 			begun.Binding.IdempotencyKey != op.Key {
 			t.Fatalf("begin binding = %+v, want method %s params %s expect %s key %s", begun.Binding, op.Method, wantParams, wantExpect, op.Key)
 		}
-		var echoedGate map[string]any
+		// The echo carries the canonical branch-zero ref form; every field is
+		// compared exactly, the ref by ID and canonical branch.
+		var echoedGate, sentGate presence.GateBinding
+		wantGate, _ := json.Marshal(gate)
 		if err := json.Unmarshal(begun.Binding.Gate, &echoedGate); err != nil {
 			t.Fatal(err)
 		}
-		wantGate, _ := json.Marshal(gate)
-		gotGate, _ := json.Marshal(echoedGate)
-		if !bytes.Equal(canonicalJSON(t, wantGate), canonicalJSON(t, gotGate)) {
-			t.Fatalf("gate binding echo = %s, want %s", gotGate, wantGate)
+		if err := json.Unmarshal(wantGate, &sentGate); err != nil {
+			t.Fatal(err)
+		}
+		if echoedGate.Ref.ID != sentGate.Ref.ID || echoedGate.Ref.Branch.String() != sentGate.Ref.Branch.String() || !echoedGate.Ref.IsID() ||
+			echoedGate.Epoch != sentGate.Epoch || echoedGate.Statement != sentGate.Statement ||
+			echoedGate.PolicyDigest != sentGate.PolicyDigest || echoedGate.WorkloadDigest != sentGate.WorkloadDigest {
+			t.Fatalf("gate binding echo = %s, want %s", begun.Binding.Gate, wantGate)
 		}
 		options := begun.PublicKey
 		nonce, err := base64.RawURLEncoding.DecodeString(options.Challenge)

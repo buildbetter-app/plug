@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/presence"
 )
 
@@ -34,6 +35,27 @@ func TestRequestDigestsRefuseInexactNumbers(t *testing.T) {
 	withMeta, _, _ := presence.RequestDigests(json.RawMessage(`{"epoch":1,"x":1.5,"y":0,"z":1000,"_meta":{"idempotencyKey":"k"},"humanPresence":{"mode":"verified_operation","challengeId":"c"}}`))
 	if withMeta != a {
 		t.Fatal("humanPresence or _meta changed the params digest")
+	}
+}
+
+func TestBindingNormalizesBranchZeroRefs(t *testing.T) {
+	var fromWire presence.GateBinding
+	if err := json.Unmarshal([]byte(`{"ref":{"id":"rev-1"},"epoch":1,"statement":"approve","policyDigest":"p","workloadDigest":"w"}`), &fromWire); err != nil {
+		t.Fatal(err)
+	}
+	built := fromWire
+	built.Ref = model.RefByID("rev-1", model.Natural64(0))
+	actor := model.PrincipalRef{Kind: "user", ID: "user:hum-a"}
+	a := presence.Binding{Method: "gate.attest", Actor: actor, Person: model.RefByID("hum-a", model.Natural64(0)), Gate: &fromWire}
+	b := presence.Binding{Method: "gate.attest", Actor: actor, Person: model.Ref{ID: "hum-a"}, Gate: &built}
+	if !a.Equal(b) {
+		t.Fatal("a wire-decoded gate ref and a Go-built branch-zero ref bind differently")
+	}
+	other := built
+	other.Ref = model.RefByID("rev-2", model.Natural64(0))
+	b.Gate = &other
+	if a.Equal(b) {
+		t.Fatal("different gate refs bind equally")
 	}
 }
 

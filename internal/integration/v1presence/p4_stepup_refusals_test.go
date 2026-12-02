@@ -3,6 +3,7 @@ package v1presence_test
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/presence"
@@ -107,9 +108,20 @@ func TestP4StepUpRefusals(t *testing.T) {
 			t.Fatalf("refusals changed the enrolled counter: %+v %v", enrolled, err)
 		}
 
-		// The same challenge remains usable.
+		// Extension outputs are refused: none are requested.
+		withExtensions := h.assert("alice", options)
+		before = h.digest()
+		r = h.call("extension-outputs", "alice", "auth.stepUp.complete", map[string]any{"challengeId": begun.ChallengeID,
+			"credential": standardJSON(t, withExtensions, map[string]any{"credProps": map[string]any{"rk": true}})})
+		h.refusedPresence("extension-outputs", r, presence.ClassWrong, "extensions")
+		h.conserve("extension-outputs", before)
+
+		// The same challenge remains usable, and the standard WebAuthn Level 3
+		// AuthenticationResponseJSON shape (authenticatorAttachment and an
+		// empty clientExtensionResults) is accepted.
 		good := h.assert("alice", options)
-		h.ok("confirm-after-refusals", h.complete("confirm-after-refusals", "alice", begun.ChallengeID, good))
+		h.ok("confirm-after-refusals", h.call("confirm-after-refusals", "alice", "auth.stepUp.complete", map[string]any{
+			"challengeId": begun.ChallengeID, "credential": standardJSON(t, good, map[string]any{})}))
 
 		// Replayed inputs.
 		before = h.digest()
@@ -136,4 +148,22 @@ func TestP4StepUpRefusals(t *testing.T) {
 		h.ok("confirm-second", h.complete("confirm-second", "alice", second.ChallengeID, h.assert("alice", second.PublicKey)))
 		h.ev.readback("refusal-summary", "challenges", map[string]any{"first": begun.ChallengeID, "second": second.ChallengeID})
 	})
+}
+
+// standardJSON renders an assertion the way a browser's
+// PublicKeyCredential.toJSON() does, with authenticatorAttachment and an
+// explicit clientExtensionResults object.
+func standardJSON(t *testing.T, a *presence.AssertionResponse, extensions map[string]any) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	out["authenticatorAttachment"] = "cross-platform"
+	out["clientExtensionResults"] = extensions
+	return out
 }

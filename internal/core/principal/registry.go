@@ -21,6 +21,8 @@ type RegistryConfig struct {
 	Lease        driver.ActiveLease
 	// Now is the host clock; nil uses time.Now.
 	Now func() time.Time
+	// Gate optionally admits each protected commit through the owner fence.
+	Gate CommitGate
 }
 
 // Registry is the checkpoint-backed protected principal-binding registry.
@@ -32,6 +34,7 @@ type Registry struct {
 	checkpoints  driver.CheckpointStore
 	lease        driver.ActiveLease
 	now          func() time.Time
+	gate         CommitGate
 	// admission is a write-through, generation-monotonic copy of protected
 	// checkpoints this registry loaded or published. Only the admission
 	// resolver reads it; every protected writer rechecks durable state.
@@ -66,7 +69,7 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Registry{installation: config.Installation, store: config.Store, checkpoints: checkpoints, lease: config.Lease, now: now,
+	return &Registry{installation: config.Installation, store: config.Store, checkpoints: checkpoints, lease: config.Lease, now: now, gate: config.Gate,
 		admission: map[string]admissionEntry{}, fence: map[string]uint64{}}, nil
 }
 
@@ -156,6 +159,11 @@ func (r *Registry) forget(keys []string) {
 	}
 }
 
+// Uses reports whether the registry is bound to exactly this store and lease.
+func (r *Registry) Uses(store driver.Store, lease driver.ActiveLease) bool {
+	return r.store == store && r.lease == lease
+}
+
 // Installation returns the installation the registry serves.
 func (r *Registry) Installation() string { return r.installation }
 
@@ -223,6 +231,7 @@ func (r *Registry) write(ctx context.Context, update, guard []string, stage func
 		Principal: HostCapability,
 		Update:    update,
 		Guard:     guard,
+		Gate:      r.gate,
 		Stage: func(_ context.Context, current map[string]driver.Checkpoint, now time.Time) (map[string][]byte, error) {
 			return stage(current, now)
 		},
