@@ -34,6 +34,8 @@ internal/integration/v1fence/release_test.go
 internal/integration/v1fence/stop_test.go
 internal/integration/v1fence/store_test.go
 internal/integration/v1fence/term_test.go
+internal/server/authn/credential.go
+internal/server/authn/credential_test.go
 internal/server/owner/BUILD.bazel
 internal/server/owner/extension.go
 internal/server/owner/journal.go
