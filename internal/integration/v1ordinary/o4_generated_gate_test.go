@@ -1,5 +1,3 @@
-//go:build v1ordinary_full
-
 package v1ordinary_test
 
 import (

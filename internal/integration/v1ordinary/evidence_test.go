@@ -17,10 +17,7 @@ import (
 	"time"
 )
 
-// Cell IDs of the V1 ordinary leaf. Cells listed in fullOnlyCells need the
-// edition-2 compiler, the V1 host extension and the ontology, pipeline and
-// route tracks; they are compiled only with the v1ordinary_full build tag
-// (see README.md).
+// Cell IDs of the V1 ordinary leaf.
 const (
 	cellO1 = "O1-brief"
 	cellO2 = "O2-close-alias"
@@ -31,8 +28,6 @@ const (
 )
 
 var cellIDs = []string{cellO1, cellO2, cellO3, cellO4, cellO5, cellO6}
-
-var fullOnlyCells = map[string]bool{cellO1: true, cellO3: true, cellO4: true, cellO5: true}
 
 type object = map[string]any
 
@@ -172,11 +167,7 @@ func aggregateCells(root string) error {
 		for _, cell := range cellIDs {
 			raw, err := os.ReadFile(filepath.Join(dir, "cells", cell+".json"))
 			if errors.Is(err, fs.ErrNotExist) {
-				reason := "not executed in this run"
-				if fullOnlyCells[cell] && !fullBuild {
-					reason = "requires the v1ordinary_full build tag (edition2.Compile, authzrpc.V1OrdinaryExtension and the merged route, ontology, pipeline and authz tracks)"
-				}
-				cells = append(cells, cellResult{Cell: cell, Engine: name, Status: "NOT_RUN", Reason: reason})
+				cells = append(cells, cellResult{Cell: cell, Engine: name, Status: "NOT_RUN", Reason: "not executed in this run"})
 				continue
 			}
 			if err != nil {
@@ -240,12 +231,7 @@ func writeNotRunCells(root, reason string) error {
 	return nil
 }
 
-func buildName() string {
-	if fullBuild {
-		return "v1ordinary_full"
-	}
-	return "default"
-}
+func buildName() string { return "v1-extension-host" }
 
 func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))

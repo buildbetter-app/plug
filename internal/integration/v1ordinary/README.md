@@ -7,37 +7,33 @@ evaluated through the fixed authorization chain, and the host-only generated
 gate on guarded creation. Each cell runs on disposable SQLite and PostgreSQL
 stores through loopback HTTP.
 
-## Cells and builds
+## Cells
 
-| Cell | File | Build |
-|---|---|---|
-| `O1-brief` | `o1_brief_test.go` | `v1ordinary_full` |
-| `O2-close-alias` | `o2_close_alias_test.go` | default and `v1ordinary_full` |
-| `O3-permits` | `o3_permits_test.go` | `v1ordinary_full` |
-| `O4-generated-gate` | `o4_generated_gate_test.go` | `v1ordinary_full` |
-| `O5-protected-fields` | `o5_protected_fields_test.go` | `v1ordinary_full` |
-| `O6-fixed-reads` | `o6_fixed_reads_test.go` | default and `v1ordinary_full` |
+| Cell | File |
+|---|---|
+| `O1-brief` | `o1_brief_test.go` |
+| `O2-close-alias` | `o2_close_alias_test.go` |
+| `O3-permits` | `o3_permits_test.go` |
+| `O4-generated-gate` | `o4_generated_gate_test.go` |
+| `O5-protected-fields` | `o5_protected_fields_test.go` |
+| `O6-fixed-reads` | `o6_fixed_reads_test.go` |
 
-The `v1ordinary_full` build tag compiles the cells that need
-`edition2.Compile`, `authzrpc.V1OrdinaryExtension` and the merged route,
-ontology, pipeline and authz tracks (`host_full_test.go`,
-`full_helpers_test.go`). Without the tag,
-`host_stock_test.go` installs the stock fixed CP7 host (no extension, stock
-catalog), O2 and O6 run on it, and O1/O3/O4/O5 are recorded `NOT_RUN` with
-that reason. With the tag, every cell runs on the V1 extension host
-(`authzrpc.New` with `Extensions: [&authzrpc.V1OrdinaryExtension{Permits}]`,
-the edition-2 layer over the stock catalog, the User-close lifecycle policy,
-Hierarchy, `MutableFacts` and API keys).
+Every cell runs on the V1 extension host (`host_full_test.go`): `authzrpc.New`
+with `Extensions: [&authzrpc.V1OrdinaryExtension{Permits}]`, the edition-2
+layer over the stock catalog, the User-close lifecycle policy, Hierarchy,
+`MutableFacts` and API keys. O3's CP7-alone control rebuilds the same
+composition on the same store without the extension; O6's Q5 control
+rebuilds it without the lifecycle policy (recorded as a control; the binding
+host comparison is recorded literally). No cell retries a request.
 
-Bazel targets: `:v1ordinary_test` (default build) and the manual
-`:v1ordinary_full_test` (`gotags = ["v1ordinary_full"]`).
+Bazel target: `:v1ordinary_test`.
 
 ## Running directly
 
 ```sh
 export PLUG_TEST_CONTAINER_LABEL=local-v1-ordinary-cells-$(date -u +%Y%m%dT%H%M%SZ)
 export TEST_UNDECLARED_OUTPUTS_DIR=<absolute evidence directory>
-nice -n 10 go test -count=1 -p 4 -buildvcs=false -timeout 9m [-tags v1ordinary_full] ./internal/integration/v1ordinary/...
+nice -n 10 go test -count=1 -p 4 -buildvcs=false -timeout 9m ./internal/integration/v1ordinary/...
 ```
 
 `TestMain` starts one disposable PostgreSQL container per test binary

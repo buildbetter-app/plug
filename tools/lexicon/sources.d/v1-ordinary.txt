@@ -45,7 +45,6 @@ internal/integration/v1ordinary/evidence_test.go
 internal/integration/v1ordinary/fixture_test.go
 internal/integration/v1ordinary/full_helpers_test.go
 internal/integration/v1ordinary/host_full_test.go
-internal/integration/v1ordinary/host_stock_test.go
 internal/integration/v1ordinary/o1_brief_test.go
 internal/integration/v1ordinary/o2_close_alias_test.go
 internal/integration/v1ordinary/o3_permits_test.go

@@ -1,47 +1,15 @@
 load("@rules_go//go:def.bzl", "go_test")
 
-# Default build: the harness plus O2-close-alias and O6-fixed-reads on the
-# installed host composition. O1/O3/O4/O5 are compiled only with the
-# v1ordinary_full build tag (see README.md); rules_go drops their files here
-# because their build constraint is unsatisfied.
+# Every cell (O1-O6) on the V1 extension host, on disposable SQLite and
+# PostgreSQL through loopback HTTP. TestMain starts one labelled PostgreSQL
+# container (PLUG_TEST_CONTAINER_LABEL, injected by the local-bazel wrapper).
 go_test(
     name = "v1ordinary_test",
     srcs = glob(["*_test.go"]),
     args = ["-test.v"],
     size = "large",
-    tags = ["local", "requires-network"],
-    deps = [
-        "//internal/api/wire",
-        "//internal/core/authz",
-        "//internal/core/model",
-        "//internal/core/ontology",
-        "//internal/core/ontology/edition2",
-        "//internal/core/pipeline",
-        "//internal/core/service",
-        "//internal/plugins/authnapikey",
-        "//internal/plugins/authzfixed",
-        "//internal/server/authzrpc",
-        "//internal/server/transport/httpjson",
-        "//internal/storage/conformance",
-        "//internal/storage/driver",
-        "//internal/storage/postgres",
-        "//internal/storage/sqlite",
-    ],
-)
-
-# Full V1 build: every cell (O1-O6) on the V1 extension host. It needs
-# edition2.Compile, authzrpc.V1OrdinaryExtension and the merged route,
-# ontology, pipeline and authz tracks, so it stays manual until the leaf
-# integration merges them.
-go_test(
-    name = "v1ordinary_full_test",
-    srcs = glob(["*_test.go"]),
-    args = ["-test.v"],
-    gotags = ["v1ordinary_full"],
-    size = "large",
     tags = [
         "local",
-        "manual",
         "requires-network",
     ],
     deps = [

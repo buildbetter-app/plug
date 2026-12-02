@@ -1,5 +1,3 @@
-//go:build v1ordinary_full
-
 package v1ordinary_test
 
 import (
@@ -11,10 +9,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/plugins/authzpermits"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 )
-
-// fullBuild reports whether the V1 extension cells are compiled. See
-// README.md for the v1ordinary_full build tag.
-const fullBuild = true
 
 // Principals named only by the permit tuples. No cell authenticates them;
 // they prove the installed set is exact and finite.
