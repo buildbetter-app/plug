@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -149,11 +150,11 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		}
 		keysAfter := h.protectedKeys()
 		gained := keyDiff(keysBefore, keysAfter)
-		if len(gained) != 1 || gained[0] != orphanKey || keysAfter[orphanKey] != "1" || len(keysAfter) != len(keysBefore)+1 {
+		if len(gained) != 1 || gained[0] != orphanKey || h.generationOf(keysAfter[orphanKey]) != 1 || len(keysAfter) != len(keysBefore)+1 {
 			t.Fatalf("lost-reply: protected keys gained %v (orphan %s at generation %s)", gained, orphanKey, keysAfter[orphanKey])
 		}
 		for key, generation := range keysBefore {
-			if keysAfter[key] != generation {
+			if h.generationOf(keysAfter[key]) != h.generationOf(generation) {
 				t.Fatalf("lost-reply: protected key %s moved from generation %s to %s", key, generation, keysAfter[key])
 			}
 		}
@@ -286,8 +287,8 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		if generation != 1 || still.State != presence.StatePending || !still.ExpiresAt.Equal(orphan.ExpiresAt) {
 			t.Fatalf("recovered: orphan generation %d state %s", generation, still.State)
 		}
-		if got := h.protectedKeys()[orphanKey]; got != "1" {
-			t.Fatalf("recovered: orphan key generation %s, want 1", got)
+		if got := h.generationOf(h.protectedKeys()[orphanKey]); got != 1 {
+			t.Fatalf("recovered: orphan key generation %d, want 1", got)
 		}
 		h.ev.readback("recovered", "orphan challenge after recovery (pending; expires, never completable: its handle never reached a caller)", map[string]any{
 			"challengeKey": orphanKey, "generation": generation, "state": still.State, "issuedAt": still.IssuedAt, "expiresAt": still.ExpiresAt,
@@ -305,6 +306,18 @@ func TestC3IndeterminateLatch(t *testing.T) {
 			"latchedRefusals": refusals, "orphanKey": orphanKey, "faults": log.Faults, "violations": len(log.Violations),
 		})
 	})
+}
+
+// generationOf parses a checkpoint generation from protectedKeys readback.
+// SQLite stores the generation as zero-padded decimal text and PostgreSQL as
+// a number; both denote the same generation.
+func (h *host) generationOf(text string) uint64 {
+	h.t.Helper()
+	generation, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		h.t.Fatalf("checkpoint generation %q: %v", text, err)
+	}
+	return generation
 }
 
 // keyDiff lists the keys of after that are absent from before, sorted.
