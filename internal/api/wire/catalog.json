@@ -7129,6 +7129,110 @@
       "x-agent-core": true,
       "x-stability": "v1",
       "x-authz-postfilter": "accepted-capped"
+    },
+    {
+      "name": "node.transition",
+      "summary": "Dispatch one declared typed action on a node.",
+      "description": "Provisional generalized-ontology route. Dispatches one action declared by the workflow of the node's installed type through the ordinary Writer. The installed ontology selects the destination from the stored record and checks the action's source states, guards and obligation; the caller supplies no status.",
+      "tags": [
+        {
+          "name": "core"
+        }
+      ],
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "id",
+          "schema": {
+            "$ref": "#/components/schemas/Ref"
+          },
+          "required": true
+        },
+        {
+          "name": "action",
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          },
+          "required": true,
+          "description": "Action key declared by the workflow of the node's type."
+        },
+        {
+          "name": "expect",
+          "schema": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Expect"
+            }
+          }
+        },
+        {
+          "name": "_meta",
+          "schema": {
+            "$ref": "#/components/schemas/Meta"
+          },
+          "description": "Transport metadata; not an application actor field."
+        }
+      ],
+      "result": {
+        "name": "result",
+        "description": "Result",
+        "schema": {
+          "$ref": "#/components/schemas/Commit"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/NotFound"
+        },
+        {
+          "$ref": "#/components/errors/Forbidden"
+        },
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/PreconditionFailed"
+        },
+        {
+          "$ref": "#/components/errors/WriteConflict"
+        },
+        {
+          "$ref": "#/components/errors/SubscriberUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/OntologyGuardFailed"
+        },
+        {
+          "$ref": "#/components/errors/Busy"
+        },
+        {
+          "$ref": "#/components/errors/RateLimited"
+        },
+        {
+          "$ref": "#/components/errors/ProjectRequired"
+        },
+        {
+          "$ref": "#/components/errors/IdempotencyKeyReused"
+        },
+        {
+          "$ref": "#/components/errors/OntologyUseSlotVerb"
+        },
+        {
+          "$ref": "#/components/errors/ProtectedRecord"
+        },
+        {
+          "$ref": "#/components/errors/LeaseNotHeld"
+        },
+        {
+          "$ref": "#/components/errors/LeaseExpired"
+        }
+      ],
+      "x-effect": "write",
+      "x-idempotency": "required",
+      "x-permission": "transition",
+      "x-agent-core": true,
+      "x-stability": "v1"
     }
   ],
   "components": {
@@ -14560,10 +14664,10 @@
     "format": "plug-method-registry/1",
     "status": "bounded-contract-artifact",
     "purpose": "Human-maintained bounded contract artifact, read independently of methods at validation time; validates the closed method inventory, descriptor fields and wire inventories before an implementation generator exists.",
-    "methodCount": 87,
+    "methodCount": 88,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
-    "nameSha256": "50abe444c30fbc487fbcb43271eceebfc686c4c2b8b563d45d0b7e859f52d6e6",
-    "descriptorSha256": "e932e88b6d9e9088a34d35f89048bfa0c3f500f9583ce5ae4c5dec3a32355cdf",
+    "nameSha256": "61ecceaad9f22727446a1842b103f0ec23e43a7e465b4002de228ba4047a7047",
+    "descriptorSha256": "65932121b8c812cdd55f59c3997ecafe28a7189234cb842534ddc502051ee2d0",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -17473,6 +17577,67 @@
           "#/components/errors/Busy",
           "#/components/errors/RateLimited",
           "#/components/errors/IdempotencyKeyReused",
+          "#/components/errors/LeaseNotHeld",
+          "#/components/errors/LeaseExpired"
+        ]
+      },
+      {
+        "name": "node.transition",
+        "effect": "write",
+        "idempotency": "required",
+        "permission": "transition",
+        "stability": "v1",
+        "agentCore": true,
+        "params": [
+          {
+            "name": "id",
+            "schema": {
+              "$ref": "#/components/schemas/Ref"
+            },
+            "required": true
+          },
+          {
+            "name": "action",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "required": true
+          },
+          {
+            "name": "expect",
+            "schema": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Expect"
+              }
+            }
+          },
+          {
+            "name": "_meta",
+            "schema": {
+              "$ref": "#/components/schemas/Meta"
+            },
+            "description": "Transport metadata; not an application actor field."
+          }
+        ],
+        "resultSchema": {
+          "$ref": "#/components/schemas/Commit"
+        },
+        "errors": [
+          "#/components/errors/NotFound",
+          "#/components/errors/Forbidden",
+          "#/components/errors/InvalidParams",
+          "#/components/errors/PreconditionFailed",
+          "#/components/errors/WriteConflict",
+          "#/components/errors/SubscriberUnavailable",
+          "#/components/errors/OntologyGuardFailed",
+          "#/components/errors/Busy",
+          "#/components/errors/RateLimited",
+          "#/components/errors/ProjectRequired",
+          "#/components/errors/IdempotencyKeyReused",
+          "#/components/errors/OntologyUseSlotVerb",
+          "#/components/errors/ProtectedRecord",
           "#/components/errors/LeaseNotHeld",
           "#/components/errors/LeaseExpired"
         ]
