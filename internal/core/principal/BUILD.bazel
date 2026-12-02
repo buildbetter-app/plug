@@ -1,0 +1,12 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "principal",
+    srcs = ["principal.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/principal",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/core/model",
+        "//internal/storage/driver",
+    ],
+)

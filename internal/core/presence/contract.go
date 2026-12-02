@@ -1,0 +1,334 @@
+// Package presence is the provisional V1 step-up presence contract: the
+// humanPresence request carrier, the exact operation binding of a durable
+// server-side challenge, the sealed WebAuthn assurance and the single-use
+// consumption seam a protected writer calls inside its write transaction.
+//
+// Challenge records live in the host-owned key namespace "presence/...".
+// Ordinary node methods address branch-zero node IDs only and can neither
+// read nor write them.
+package presence
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/gowebpki/jcs"
+)
+
+// ModeVerifiedOperation is the only protected humanPresence mode.
+const ModeVerifiedOperation = "verified_operation"
+
+// MaxLifetime bounds every challenge; it is further capped by the
+// credential and session deadline captured at issue.
+const MaxLifetime = 5 * time.Minute
+
+// Record kinds of the host-owned protected namespace.
+const (
+	ChallengeRecordKind      = "presence.challenge"
+	AuthenticatorRecordKind  = "presence.authenticator"
+	AssertionUseRecordKind   = "presence.assertion"
+	KeyPrefix                = "presence/"
+	maxChallengeIDLength     = 128
+	maxParamsCanonicalLength = 1 << 20
+)
+
+// Typed refusal codes. human_presence_required is the existing catalog code;
+// the presence_proof_* codes classify wrong, missing, replayed and stale
+// proofs. Every refusal carries details.reason.
+const (
+	CodeHumanPresenceRequired model.ErrorCode = "human_presence_required"
+	CodeProofMissing          model.ErrorCode = "presence_proof_missing"
+	CodeProofInvalid          model.ErrorCode = "presence_proof_invalid"
+	CodeProofReplayed         model.ErrorCode = "presence_proof_replayed"
+	CodeProofStale            model.ErrorCode = "presence_proof_stale"
+)
+
+// Refusal returns a typed, credential-free presence refusal.
+func Refusal(code model.ErrorCode, reason string) *model.Error {
+	return &model.Error{
+		Message:      string(code),
+		Data:         model.ErrorData{Code: code, Details: map[string]any{"reason": reason}},
+		NotRetryable: true,
+	}
+}
+
+// RefusalOf extracts a presence refusal code and reason from err.
+func RefusalOf(err error) (model.ErrorCode, string, bool) {
+	var failure *model.Error
+	if !errors.As(err, &failure) || failure == nil {
+		return "", "", false
+	}
+	switch failure.Data.Code {
+	case CodeHumanPresenceRequired, CodeProofMissing, CodeProofInvalid, CodeProofReplayed, CodeProofStale:
+		reason, _ := failure.Data.Details["reason"].(string)
+		return failure.Data.Code, reason, true
+	}
+	return "", "", false
+}
+
+// Carrier is the humanPresence request carrier on protected methods:
+// {"mode":"verified_operation","challengeId":"<opaque>"}.
+type Carrier struct {
+	Mode        string `json:"mode"`
+	ChallengeID string `json:"challengeId"`
+}
+
+// ParseCarrier strictly decodes an optional humanPresence member. Absent or
+// JSON null returns present=false. Any other shape, unknown member or mode is
+// a typed refusal; a carrier never names an actor or confers authority.
+func ParseCarrier(raw json.RawMessage) (Carrier, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return Carrier{}, false, nil
+	}
+	var c Carrier
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return Carrier{}, false, Refusal(CodeProofMissing, "carrier_malformed")
+	}
+	if dec.More() {
+		return Carrier{}, false, Refusal(CodeProofMissing, "carrier_malformed")
+	}
+	if c.Mode != ModeVerifiedOperation {
+		return Carrier{}, false, Refusal(CodeProofMissing, "carrier_mode")
+	}
+	if !ValidChallengeID(c.ChallengeID) {
+		return Carrier{}, false, Refusal(CodeProofMissing, "challenge_absent")
+	}
+	return c, true, nil
+}
+
+// ValidChallengeID reports whether id is a syntactically admissible opaque
+// challenge handle.
+func ValidChallengeID(id string) bool {
+	if id == "" || len(id) > maxChallengeIDLength {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// GateBinding binds a challenge to one gate statement when supplied.
+type GateBinding struct {
+	Ref            model.Ref `json:"ref"`
+	Epoch          uint64    `json:"epoch"`
+	Statement      string    `json:"statement"`
+	PolicyDigest   string    `json:"policyDigest"`
+	WorkloadDigest string    `json:"workloadDigest"`
+}
+
+// Binding is the exact operation a challenge authorizes. The writer rebuilds
+// it from the actual request, authenticated caller and live credential state
+// and requires byte-equal canonical bindings.
+type Binding struct {
+	Store                string             `json:"store"`
+	Incarnation          string             `json:"incarnation"`
+	Installation         string             `json:"installation"`
+	Method               string             `json:"method"`
+	ParamsDigest         string             `json:"paramsDigest"`
+	ExpectDigest         string             `json:"expectDigest"`
+	IdempotencyKey       string             `json:"idempotencyKey"`
+	Scope                string             `json:"scope,omitempty"`
+	Gate                 *GateBinding       `json:"gate,omitempty"`
+	Actor                model.PrincipalRef `json:"actor"`
+	Person               model.Ref          `json:"person"`
+	Issuer               string             `json:"issuer"`
+	CredentialID         string             `json:"credentialId"`
+	CredentialGeneration uint64             `json:"credentialGeneration"`
+	SessionGeneration    uint64             `json:"sessionGeneration"`
+	BindingGeneration    uint64             `json:"bindingGeneration"`
+	IssuerGeneration     uint64             `json:"issuerGeneration"`
+}
+
+// Validate checks that every mandatory binding field is present.
+func (b Binding) Validate() error {
+	for name, value := range map[string]string{
+		"store": b.Store, "incarnation": b.Incarnation, "installation": b.Installation,
+		"method": b.Method, "paramsDigest": b.ParamsDigest, "expectDigest": b.ExpectDigest,
+		"idempotencyKey": b.IdempotencyKey, "issuer": b.Issuer, "credentialId": b.CredentialID,
+	} {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("presence binding %s is required", name)
+		}
+	}
+	if b.Actor.Kind != "user" || b.Actor.Sponsor != nil || len(b.Actor.Caveats) != 0 || !strings.HasPrefix(b.Actor.ID, "user:") {
+		return fmt.Errorf("presence binding actor must be a directly authenticated user")
+	}
+	if !b.Person.IsID() || b.Person.ID == "" || !b.Person.Branch.IsZero() {
+		return fmt.Errorf("presence binding person must be a branch-zero node")
+	}
+	if b.CredentialGeneration == 0 || b.BindingGeneration == 0 || b.IssuerGeneration == 0 {
+		return fmt.Errorf("presence binding generations are required")
+	}
+	if b.Gate != nil {
+		g := b.Gate
+		if !g.Ref.IsID() || g.Ref.ID == "" || g.Epoch == 0 || g.Statement == "" || g.PolicyDigest == "" || g.WorkloadDigest == "" {
+			return fmt.Errorf("presence gate binding is incomplete")
+		}
+	}
+	return nil
+}
+
+// Canonical returns the canonical JSON bytes of b.
+func (b Binding) Canonical() ([]byte, error) {
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	return jcs.Transform(raw)
+}
+
+// Digest is the SHA-256 hex digest of the canonical binding.
+func (b Binding) Digest() (string, error) {
+	canonical, err := b.Canonical()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// Equal reports exact canonical equality of two bindings.
+func (b Binding) Equal(other Binding) bool {
+	left, err := b.Canonical()
+	if err != nil {
+		return false
+	}
+	right, err := other.Canonical()
+	return err == nil && bytes.Equal(left, right)
+}
+
+// RequestDigests canonicalizes protected request params with RFC 8785 JSON.
+// paramsDigest covers every member except humanPresence and _meta;
+// expectDigest covers the expect member (JSON null when absent).
+func RequestDigests(params json.RawMessage) (paramsDigest, expectDigest string, err error) {
+	if len(params) > maxParamsCanonicalLength {
+		return "", "", fmt.Errorf("presence: params too large")
+	}
+	var members map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(params))
+	dec.UseNumber()
+	if err := dec.Decode(&members); err != nil || members == nil {
+		return "", "", fmt.Errorf("presence: params must be a JSON object")
+	}
+	delete(members, "humanPresence")
+	delete(members, "_meta")
+	expect, ok := members["expect"]
+	if !ok {
+		expect = json.RawMessage("null")
+	}
+	paramsRaw, err := json.Marshal(members)
+	if err != nil {
+		return "", "", err
+	}
+	paramsCanonical, err := jcs.Transform(paramsRaw)
+	if err != nil {
+		return "", "", err
+	}
+	expectCanonical, err := jcs.Transform(expect)
+	if err != nil {
+		return "", "", err
+	}
+	p := sha256.Sum256(paramsCanonical)
+	e := sha256.Sum256(expectCanonical)
+	return hex.EncodeToString(p[:]), hex.EncodeToString(e[:]), nil
+}
+
+// State is the lifecycle of a challenge record.
+type State string
+
+const (
+	StatePending   State = "pending"
+	StateConfirmed State = "confirmed"
+	StateConsumed  State = "consumed"
+)
+
+// Assurance is the sealed server-side result of a verified ceremony.
+type Assurance struct {
+	Verifier         string    `json:"verifier"`
+	CredentialID     string    `json:"credentialId"`
+	SignCount        uint32    `json:"signCount"`
+	UserPresent      bool      `json:"userPresent"`
+	UserVerified     bool      `json:"userVerified"`
+	RPID             string    `json:"rpId"`
+	Origin           string    `json:"origin"`
+	ConfirmedAt      time.Time `json:"confirmedAt"`
+	AssertionDigest  string    `json:"assertionDigest"`
+	ClientDataDigest string    `json:"clientDataDigest"`
+}
+
+// ConsumptionMark is stored on a consumed challenge record.
+type ConsumptionMark struct {
+	ConsumedAt    time.Time `json:"consumedAt"`
+	Method        string    `json:"method"`
+	BindingDigest string    `json:"bindingDigest"`
+}
+
+// Challenge is the durable protected challenge record.
+type Challenge struct {
+	ID               string           `json:"id"`
+	Binding          Binding          `json:"binding"`
+	BindingDigest    string           `json:"bindingDigest"`
+	Nonce            string           `json:"nonce"`
+	RPID             string           `json:"rpId"`
+	Origin           string           `json:"origin"`
+	AllowCredentials []string         `json:"allowCredentials"`
+	IssuedAt         time.Time        `json:"issuedAt"`
+	ExpiresAt        time.Time        `json:"expiresAt"`
+	State            State            `json:"state"`
+	Assurance        *Assurance       `json:"assurance,omitempty"`
+	Consumption      *ConsumptionMark `json:"consumption,omitempty"`
+}
+
+// Consumption is returned to the committing writer for its private receipt.
+type Consumption struct {
+	ChallengeID   string    `json:"challengeId"`
+	Binding       Binding   `json:"binding"`
+	BindingDigest string    `json:"bindingDigest"`
+	Assurance     Assurance `json:"assurance"`
+	IssuedAt      time.Time `json:"issuedAt"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+	ConsumedAt    time.Time `json:"consumedAt"`
+	DryRun        bool      `json:"dryRun,omitempty"`
+}
+
+// Seam is the single-use consumption API a protected writer calls inside its
+// own driver.WriteTx. The writer merges LockRequests into its one sorted lock
+// set before Head, then calls Consume (or Check for dry run) after Lock and
+// before Commit. Consume stages the consumed mark in the same transaction; a
+// rollback leaves the same unexpired challenge usable.
+type Seam interface {
+	// LockRequests returns the challenge update lock plus the share locks on
+	// the credential, binding, issuer and person records the check reads.
+	LockRequests(challengeID string, want Binding) ([]driver.LockRequest, error)
+	// Consume verifies the confirmed, unconsumed, unexpired challenge, exact
+	// binding equality, same actor and current credential, binding, issuer
+	// and person state, then stages the consumed mark.
+	Consume(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error)
+	// Check performs every Consume check and stages nothing (dry run).
+	Check(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error)
+}
+
+// ChallengeRef derives the host-owned record ref of a challenge ID.
+func ChallengeRef(id string) model.Ref { return model.RefByKey(KeyPrefix + "challenge/" + id) }
+
+// AuthenticatorRef derives the host-owned record ref of an enrolled WebAuthn
+// credential, keyed by installation, relying party and credential ID.
+func AuthenticatorRef(installation, rpID, credentialID string) model.Ref {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s;%d:%s;%d:%s;", len(installation), installation, len(rpID), rpID, len(credentialID), credentialID)))
+	return model.RefByKey(KeyPrefix + "authenticator/" + hex.EncodeToString(sum[:]))
+}

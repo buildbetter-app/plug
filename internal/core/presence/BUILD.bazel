@@ -1,0 +1,13 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "presence",
+    srcs = ["contract.go"],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/presence",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/core/model",
+        "//internal/storage/driver",
+        "@com_github_gowebpki_jcs//:jcs",
+    ],
+)

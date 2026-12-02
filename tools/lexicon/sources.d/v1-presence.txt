@@ -1,1 +1,5 @@
+internal/core/presence/BUILD.bazel
+internal/core/presence/contract.go
+internal/core/principal/BUILD.bazel
+internal/core/principal/principal.go
 internal/integration/v1presence/README.md
