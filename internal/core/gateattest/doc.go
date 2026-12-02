@@ -38,10 +38,30 @@
 //     Policies, GateNode and Storage) and the Caller and Identity values;
 //     Ports.Validate refuses any missing port.
 //
+// The writer layer:
+//
+//   - storage.go is CheckpointStorage, the production Storage port over a
+//     driver store's checkpoint plane: read-fact lock requests, committed
+//     reads, commit-time guards and compare-and-set stages that publish with
+//     the writer's own commit, refusing keys outside the gate namespace and
+//     any write that is not the canonical record of its key.
+//   - node.go is RecordGateNode, the production GateNode port: the gate node
+//     is an ordinary bead, and a decision moves its status in the same
+//     commit as one patch with one bead.updated event, through the bead
+//     record codec and the typed source writer.
+//   - request.go is the gate.attest request (strict params decoding, the
+//     presence carrier) and its request hash, and the result JSON.
+//   - writer.go is Writer.Attest: replay with reauthorization, protected
+//     resolution, authority, the ordered refusals, one lock set, presence
+//     consumption, the observation, group and tally records, evaluation, the
+//     decision and gate transition, and a fenced Commit or CommitNoop with
+//     bounded retries.
+//
 // The writer and the decision consumer built on this core keep their
 // protected records in the store's checkpoint plane under host-owned keys,
 // never as graph records, and reach principals, presence, authority, fences
 // and sealed instances only through those ports, each mandatory, so the
-// owner composes them from the leaves' real implementations. V1 is a disposable design harness that precedes the
-// contract freeze; its simplifications are recorded in the leaf handoff.
+// owner composes them from the leaves' real implementations. V1 is a
+// disposable design harness that precedes the contract freeze; its
+// simplifications are recorded in the leaf handoff.
 package gateattest

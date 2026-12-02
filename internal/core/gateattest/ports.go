@@ -419,14 +419,18 @@ type Policies interface {
 // StaticPolicies is the production Policies value.
 var _ Policies = (*StaticPolicies)(nil)
 
-// NodeState is the gate node as a graph read sees it.
+// NodeState is the gate node as a graph read sees it. Unsupported is empty
+// when the port can transition the node; otherwise it names the node shape
+// the port cannot settle, and the writer refuses the gate after its
+// authority decision, before anything is staged.
 type NodeState struct {
-	Ref      model.Ref
-	Kind     string
-	Type     string
-	Project  string
-	Status   string
-	Revision model.Revision
+	Ref         model.Ref
+	Kind        string
+	Type        string
+	Project     string
+	Status      string
+	Revision    model.Revision
+	Unsupported string
 }
 
 // NodeTransition moves a gate node by one workflow action inside the
