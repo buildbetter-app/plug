@@ -3674,6 +3674,7 @@ tools/lexicon/sources.d/ontologyv0pg-b14pg.txt
 tools/lexicon/sources.d/ontologyv0pg-fixtures.txt
 tools/lexicon/sources.d/ontologyv0pg-queryplans.txt
 tools/lexicon/sources.d/v1-attest.txt
+tools/lexicon/sources.d/v1-compose.txt
 tools/lexicon/sources.d/v1-fence.txt
 tools/lexicon/sources.d/v1-integ.txt
 tools/lexicon/sources.d/v1-ordinary.txt
