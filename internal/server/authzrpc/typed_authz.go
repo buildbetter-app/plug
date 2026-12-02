@@ -20,10 +20,11 @@ import (
 //
 // A proposal that creates a node of a type owned by the installed edition-2
 // extension layer, and every node.transition, is authorized only by explicit
-// typed Create and Transition decisions on the live chain (the fixed CP7
-// component plus any separately installed finite rule set). Such proposals
-// never reach the fixed CP7, lifecycle, scoped-create or hierarchy routes,
-// and no other proposal changes route. The checker derives every typed
+// typed Create and Transition decisions on the typed chain (the base chain
+// with the fixed CP7 component, followed by the separately installed rule
+// sets; see InstallRuleSet). Such proposals never reach the fixed CP7,
+// lifecycle, scoped-create or hierarchy routes, and no other proposal changes
+// route or chain. The checker derives every typed
 // context from the installed layer, the Writer's images and the tracked
 // snapshot; nothing is taken from request input.
 
@@ -452,10 +453,10 @@ func validateTypedTransitionImages(row driver.Record, change port.Change, target
 	return nil
 }
 
-// checkTyped evaluates typed requests on the live chain. Any decision other
+// checkTyped evaluates typed requests on the typed chain. Any decision other
 // than Allow refuses the whole proposal.
 func (c *Checker) checkTyped(ctx context.Context, s *slice, requests []authz.CheckRequest, denied string) error {
-	decisions, err := c.chain.Check(ctx, s, requests)
+	decisions, err := c.typedChain().Check(ctx, s, requests)
 	if err != nil {
 		return authzError(err)
 	}

@@ -1,6 +1,7 @@
 // Package authzpermits is the provisional generalized-ontology V1 permit
-// component. It is a finite rule set of explicit tuples, installed by the
-// trusted host next to the fixed CP7 component in the same authz.Chain. It
+// component. It is a rule set of explicit tuples, installed by the trusted
+// host next to the fixed CP7 component in the authz.Chain that typed
+// decisions evaluate (untyped routes never consult it). It
 // grants only the exact create, typed transition and attest tuples it was
 // constructed with: there is no wildcard principal, type, scope, action,
 // statement or issuer, and it contributes nothing to list, read or claim

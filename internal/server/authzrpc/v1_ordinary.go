@@ -15,10 +15,11 @@ import (
 
 // V1OrdinaryExtension is the provisional generalized-ontology V1 host
 // extension for the ordinary path. It installs the explicit permit rule set
-// next to the fixed CP7 component in the checker's live chain and binds
-// node.transition to the guarded service, so every typed action write goes
-// through the composition's Writer, checker and receipts. Every member is
-// trusted host configuration; nothing here is selectable by a caller.
+// next to the fixed CP7 component in the checker's typed decision chain
+// (ordinary routes keep the exact base chain) and binds node.transition to
+// the guarded service, so every typed action write goes through the
+// composition's Writer, checker and receipts. Every member is trusted host
+// configuration; nothing here is selectable by a caller.
 type V1OrdinaryExtension struct {
 	// Permits are the exact permit tuples. Nil installs an empty finite rule
 	// set that grants nothing.

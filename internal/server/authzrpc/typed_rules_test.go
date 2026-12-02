@@ -293,3 +293,83 @@ func TestTypedRetryCoversOnlyTheChainBudget(t *testing.T) {
 		}
 	}
 }
+
+// Installed rule sets serve only typed decisions. The base chain that the
+// CP7, lifecycle, hierarchy, claim and read routes evaluate stays exactly the
+// composition's chain, so on the profile without a lifecycle policy the
+// hierarchy adapter keeps its request batching and the base chain keeps its
+// finite preparation, while the installed permits still decide the typed
+// route.
+func TestTypedRulesLeaveTheBaseChain(t *testing.T) {
+	f := newTypedFixture(t, true, false)
+	checker := f.app.Checker
+	base := append([]authz.RuleSet(nil), checker.chain.Rules...)
+	if !checker.canBatchHierarchyChecks() {
+		t.Fatal("hierarchy batching is disabled before any install")
+	}
+	f.install(t, typedV1Tuples()...)
+	if len(checker.chain.Rules) != len(base) || checker.chain.Rules[0] != base[0] {
+		t.Fatalf("the base chain changed: %d rule sets, want %d", len(checker.chain.Rules), len(base))
+	}
+	if !checker.canBatchHierarchyChecks() {
+		t.Fatal("an installed rule set disabled hierarchy batching")
+	}
+	typed := checker.typedChain()
+	if len(typed.Rules) != len(base)+1 || typed.Rules[0] != base[0] {
+		t.Fatalf("typed chain = %d rule sets, want the base followed by the permits", len(typed.Rules))
+	}
+	if _, ok := typed.Rules[len(base)].(*authzpermits.RuleSet); !ok {
+		t.Fatalf("typed chain tail = %T", typed.Rules[len(base)])
+	}
+	if err := f.authorize(t, port.AuthorizeBefore, typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-q", typedTestProject))); err != nil {
+		t.Fatalf("installed permit: %v", err)
+	}
+}
+
+// countingReader counts the snapshot points one authorization call reads.
+type countingReader struct {
+	port.SnapshotReader
+	points int
+}
+
+func (r *countingReader) Get(ctx context.Context, refs []model.Ref) ([]driver.Record, error) {
+	r.points += len(refs)
+	return r.SnapshotReader.Get(ctx, refs)
+}
+
+func (r *countingReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	r.points += len(keys)
+	return r.SnapshotReader.Observe(ctx, keys)
+}
+
+// An allowed untyped write costs exactly the same snapshot reads with the
+// permits installed as with CP7 alone. The Writer's event-context check runs
+// AuthorizeAfter on a bounded snapshot; extra reads there refuse ordinary
+// writes with authz_unavailable.
+func TestTypedRulesAddNoReadsToUntypedDecisions(t *testing.T) {
+	points := func(installed bool) int {
+		f := newTypedFixture(t, true, false)
+		if installed {
+			f.install(t, typedV1Tuples()...)
+		}
+		update := port.Change{Resource: model.ResourceRef{Kind: "bead", Ref: typedRef("issue-open")},
+			Op:     model.Op{Kind: model.OpPatch, Patch: &model.PatchOp{Kind: model.OpPatch, Target: typedRef("issue-open"), Fields: map[string]any{"title": "Renamed"}}},
+			Before: f.bodies["issue-open"],
+			After:  typedJSON(t, typedNode("issue-open", "issue", typedTestProject, map[string]any{"title": "Renamed", "status": "open", "priority": 2})),
+			SetBy:  map[string]string{"fields.title": "request"}}
+		proposal := typedProposal(typedWorker(), "bead.update", update)
+		proposal.Expect = []model.Precondition{typedExpect("issue-open"), typedExpect("brief-draft")}
+		counter := &countingReader{SnapshotReader: f.reader(t)}
+		if _, err := typedRetry(t, func() (struct{}, error) {
+			counter.points = 0
+			return struct{}{}, f.app.Checker.Authorize(context.Background(), port.AuthorizeAfter, typedDetach(t, proposal), counter)
+		}); err != nil {
+			t.Fatalf("installed=%v: untyped update: %v", installed, err)
+		}
+		return counter.points
+	}
+	alone, installed := points(false), points(true)
+	if alone == 0 || installed != alone {
+		t.Fatalf("untyped AuthorizeAfter reads %d points with the permits installed, %d with CP7 alone", installed, alone)
+	}
+}

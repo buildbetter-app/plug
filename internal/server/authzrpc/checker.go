@@ -40,6 +40,10 @@ type Checker struct {
 	// no rule set can be installed (see InstallRuleSet). Value copies of the
 	// checker share it.
 	sealed *atomic.Bool
+	// typedRules are the separately installed rule sets (InstallRuleSet).
+	// Only typed decisions evaluate them, on typedChain; chain stays the
+	// exact base chain for every other route.
+	typedRules []authz.RuleSet
 }
 
 var _ port.Authorizer = (*Checker)(nil)
