@@ -2,8 +2,7 @@
 
 The source baseline is `b399c38266d1a44269cfe91c931d70084df59c9c`.
 The [Phase 0 census](generalized-ontology-census.md) was committed in
-`aa7cc241c5b2a9b36c0bddb19dbbdf0563fc5a18`. The implementation decision
-is **WAIT** pending independent review of the [specification](generalized-ontology-and-principals.md).
+`aa7cc241c5b2a9b36c0bddb19dbbdf0563fc5a18`. Round 6 cleared the [specification](generalized-ontology-and-principals.md) for gated local implementation. See the [decision and reviewer receipts](#round-6).
 
 ## Evidence before round 1
 
@@ -209,3 +208,28 @@ Round 5 reviewed `cdfd2af591d65465684b869bb4975c7a05ae9492`, tree `0c0f18fbcefa8
 **Opus m1, Fable m1, Sonnet m1 and Neon m1/m2.** Record that expiry of a contributing CI key may require a protected fresh epoch and full reapproval. S2 already owns the three driver packages. Name the PostgreSQL, SQLite and memory commit validators explicitly in the generated-allocation census and include malformed private-result refusal at each commit entry. The main and storage contracts distinguish session expiry from the hard expiry of a contributing credential. The fixture checks the original CI key immediately before, at and after expiry while a replacement key is valid.
 
 **Round 5 gate.** Five CLEAR and two HOLD on the same commit. The two major reports concern one remote lifetime retirement condition. The panel reported five minors, zero blockers and zero open product decisions. Carbon verified that all 18 of its earlier findings remain closed. The next vote covers the retirement protocol and its design controls. Implementation and live activation remain NOT_RUN.
+
+## Round 6
+
+**GO for gated local implementation.** Seven of seven independent reviewers voted CLEAR on `b97cb110abe42f3fc3c956ed45cefcf4f94a5e58`, tree `ffd579ebaa5bd3827093ce4b5c0d4bdecf7c42e9`, parent/R5 `cdfd2af591d65465684b869bb4975c7a05ae9492`, production base `b399c38266d1a44269cfe91c931d70084df59c9c`. All seven reported zero unresolved blockers, majors and open product decisions. The lead verified all seven report digests and their Git pins. Reports and the qualification receipt are in `/tmp/plug-generalized-ontology-reviews-49864471/round-6`. The lead receipt has SHA-256 `eee752fa3568ec780204c24b5d14963483bc2e9b7d355323454f6c5badf5d8e9`.
+
+| Reviewer | Vote | Minors | Report SHA-256 |
+|---|---|---:|---|
+| Astra | CLEAR | 1 | `f4f0e2117b15dcdabbc53b6e5258088aef0b2876f9dbb08ad6485937852bbded` |
+| Carbon | CLEAR | 0 | `c985b19d6a573d4213955a72b701f560c41d86b17e02eef3c526882aec306fcd` |
+| Fable | CLEAR | 1 | `b3200f3006e0458dd06230fbda6b6f8053dae955d475d0d1decf80a13c3bc01f` |
+| Neon | CLEAR | 0 | `37d5f6895e721404291856b43dddfde1f1b8419e51cf89372a0d8e6c4acf3262` |
+| Opus | CLEAR | 2 | `77f2b550199c521420f789c02b7e578793550372ff68900ccfcc8b074eb484c3` |
+| Sol | CLEAR | 0 | `da0140f5f9bf02ac743626195fa846f8f52aac0d63e3cb26b7437c50a9e75220` |
+| Sonnet | CLEAR | 2 | `ef88ec318c91c7e60371528bcf40f735ce8e7551748167654830c42c0d9b30e5` |
+
+**R5-M1 closed.** Both originating reviewers, Astra and Sol, accepted retention of the exact denial evidence or reserved capacity until every entitled stream confirms closure. The Go controls, 13 synthetic authority groups and both uncached documentation gates passed. The six retirement mutations failed as expected.
+
+**Minor follow-ups.** The six reviewer-level notes identify four topics for implementation. Carry these into the issue bodies and B0 contract freeze.
+
+- **Opus and Sonnet, closure progress.** S4 and S6e must exercise a busy stream, including the interval before preparation. Verify a fresh closure can be acquired and installed while later positions are buffered. Keep the exact confirmed-head comparison and the admission backpressure defined in Authority §3.
+- **Opus and Sonnet, added streams.** S4 and S7 must verify that the immutable entitlement set recorded at issuance controls an existing lifetime. A newly configured stream gains no retroactive right through configuration alone. Exercise new issuance, an unauthorized historical event and authenticated offline reconstitution.
+- **Fable, E/F coverage.** B0 must carry the remote-retirement cases from Storage K2 and its E/F acceptance section into the shared acceptance inventory and the S2, S4 and S6e issue exits. Include interrupted install and readback, mixed denial kinds and authenticated stream transfer.
+- **Astra, synthetic count and frame evidence.** At B0 carry the issuance lifetime and all entitled streams into the count and frame oracle. After a stop at lifetime 2, require zero visible results and refusal of a new frame. A held entitled stream makes its dependent result unavailable. A disjoint issuer remains available. The R6 fixture established per-stream progress only for that count assertion.
+
+**Implementation order.** V0, V1, V-P and B0 run in dependency order. Wider implementation requires verified integrated prerequisites. Native two-engine qualification, the external adapters, performance and live activation remain NOT_RUN. The recorded identity failover restriction and CI credential lifetime notices apply before any rollout decision.
