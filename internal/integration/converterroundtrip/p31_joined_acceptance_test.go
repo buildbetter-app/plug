@@ -32,6 +32,7 @@ func TestP31JoinedSourceRecoveryDirectAndNativeRestoredAllDrivers(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			originDigest := report.SourceOriginSHA256()
 			if err := report.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -39,11 +40,15 @@ func TestP31JoinedSourceRecoveryDirectAndNativeRestoredAllDrivers(t *testing.T) 
 			check := func(label string, current driver.Store) {
 				t.Helper()
 				bound, recovered, found, err := RecoverBoundSourceImport(driver.WithRetainedSourceRead(ctx), current)
+				defer func() {
+					if err := recovered.Close(); err != nil {
+						t.Errorf("%s close recovered collection: %v", label, err)
+					}
+				}()
 				if err != nil || !found || !reflect.DeepEqual(bound, profile) {
 					t.Fatalf("%s retained source binding: found=%t err=%v", label, found, err)
 				}
-				defer recovered.Close()
-				if recovered.SourceOriginSHA256() == "" || recovered.SourceOriginSHA256() != report.SourceOriginSHA256() || recovered.Archive == nil || recovered.Archive.SHA256() != profile.ArchiveDigest {
+				if originDigest == "" || recovered.SourceOriginSHA256() != originDigest || recovered.Archive == nil || recovered.Archive.SHA256() != profile.ArchiveDigest {
 					t.Fatalf("%s changed the admitted archive or source origin", label)
 				}
 			}
@@ -66,7 +71,9 @@ func TestP31JoinedSourceRecoveryDirectAndNativeRestoredAllDrivers(t *testing.T) 
 			badTarget, badLease, _ := openIdentityTarget(t, engine)
 			restoreNativeHeadForTest(t, ctx, badTarget, badLease, tampered, tamperedArchive.Manifest())
 			_, recovered, _, err := RecoverBoundSourceImport(driver.WithRetainedSourceRead(ctx), badTarget)
-			defer recovered.Close()
+			if closeErr := recovered.Close(); closeErr != nil {
+				t.Errorf("close tampered recovery report: %v", closeErr)
+			}
 			if !errors.Is(err, driver.ErrConflict) {
 				t.Fatalf("tampered native evidence did not refuse with a binding conflict: %v", err)
 			}

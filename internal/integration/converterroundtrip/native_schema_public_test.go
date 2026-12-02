@@ -3,6 +3,7 @@ package converterroundtrip
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"

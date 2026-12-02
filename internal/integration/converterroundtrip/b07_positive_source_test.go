@@ -241,8 +241,9 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 				{Kind: model.OpLink, Link: &model.LinkOp{From: ref("demo-9"), To: ref("demo-7"), LinkKind: "relates-to", Metadata: metadata}},
 				{Kind: model.OpLink, Link: &model.LinkOp{From: ref("demo-8"), To: ref(active.TargetID), LinkKind: "relates-to", Metadata: metadata}},
 			}
+			const activeTitle = "admitted active committed"
 			change := model.ChangeSet{Ops: []model.Op{
-				{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref("demo-9"), Fields: map[string]any{"title": "admitted active committed"}}},
+				{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref("demo-9"), Fields: map[string]any{"title": activeTitle}}},
 				{Kind: model.OpPatch, Patch: &model.PatchOp{Target: ref("demo-8"), Fields: map[string]any{"title": "admitted durable committed"}}},
 				links[0], links[1],
 			}}
@@ -274,7 +275,7 @@ func TestB07AdmittedSourceMixedLinkSuccess(t *testing.T) {
 				} `json:"bead"`
 			}
 			decode(t, explicit.Result, &view)
-			if view.Bead.ID != active.TargetID || view.Bead.Fields["title"] != titles["demo-9"] || view.Bead.Project != "demo" || view.Bead.Kind != workflowplugin.ItemKind || view.Bead.Plugin != workflowplugin.Alias || view.Bead.Plane != "ephemeral" {
+			if view.Bead.ID != active.TargetID || view.Bead.Fields["title"] != activeTitle || view.Bead.Project != "demo" || view.Bead.Kind != workflowplugin.ItemKind || view.Bead.Plugin != workflowplugin.Alias || view.Bead.Plane != "ephemeral" {
 				t.Fatal("public admitted readback changed provider identity/title", view)
 			}
 			proof.Same(t, after, capture(t))

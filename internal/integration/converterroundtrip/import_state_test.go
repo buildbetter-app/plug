@@ -18,8 +18,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
 )
 
-// These full-archive preservation controls explicitly request the pinned --all
-// form. Default filtering and omission reports have separate joint controls.
 func openImportTarget(t *testing.T, kind string) (driver.Store, driver.ActiveLease, func()) {
 	t.Helper()
 	if kind != "postgres" {

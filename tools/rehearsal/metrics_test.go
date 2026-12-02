@@ -120,6 +120,7 @@ func TestGateChecksActualNightlyStreakFreshnessAtExecutionAndShadowWindows(t *te
 		{"short-shadow", func(e *GateEvidence) { e.ShadowStart = e.ShadowEnd.Add(-time.Hour) }, "shadow_fortnight"},
 		{"missing-day", func(e *GateEvidence) { e.LastWeek = e.LastWeek[1:] }, "seven_complete"},
 		{"wrong-week", func(e *GateEvidence) { e.LastWeek[0].Date = e.LastWeek[0].Date.AddDate(0, 0, -1) }, "outside_last_week"},
+		{"unqualified-native-rollback", func(e *GateEvidence) { e.NativeRollback = false }, "complete_native_rollback_unqualified"},
 		{"unqualified-staging", func(e *GateEvidence) { e.AuthenticatedStaging = false }, "authenticated_staging_unqualified"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

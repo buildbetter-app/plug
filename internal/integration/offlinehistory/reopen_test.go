@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/restore"
 	"github.com/buildbetter-app/plugs/internal/integration/converterroundtrip"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/postgres"
@@ -51,6 +52,7 @@ func TestPartialHistoryBytesAndOrderAfterCloseReopen(t *testing.T) {
 			}
 
 			before := assertReopenedFixtureHistory(t, store, p, when)
+			assertPartialHistoryNativeDumps(t, store, before.Meta)
 			closed := store
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
@@ -59,10 +61,51 @@ func TestPartialHistoryBytesAndOrderAfterCloseReopen(t *testing.T) {
 			if store == closed {
 				t.Fatal("reopen reused the closed store handle")
 			}
-			if reopened := assertReopenedFixtureHistory(t, store, p, when); !reflect.DeepEqual(reopened, before) {
+			reopened := assertReopenedFixtureHistory(t, store, p, when)
+			if !reflect.DeepEqual(reopened, before) {
 				t.Fatal("physical reopen changed exact bodies, versions, changesets or floor")
 			}
+			assertPartialHistoryNativeDumps(t, store, reopened.Meta)
 		})
+	}
+}
+
+type dumpWriteCounter struct {
+	driver.Store
+	writes int
+}
+
+func (s *dumpWriteCounter) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	s.writes++
+	return s.Store.Write(ctx, lease)
+}
+
+func assertPartialHistoryNativeDumps(t *testing.T, store driver.Store, meta driver.Meta) {
+	t.Helper()
+	ctx := context.Background()
+	guard := &dumpWriteCounter{Store: store}
+	t.Cleanup(func() {
+		if guard.writes != 0 {
+			t.Errorf("native dump opened %d write transactions", guard.writes)
+		}
+	})
+	data, manifest, err := restore.Dump(ctx, guard, "full")
+	var truncated driver.ErrTruncated
+	if !errors.As(err, &truncated) || truncated.Floor != meta.HistoryFloor || len(data) != 0 || !reflect.DeepEqual(manifest, dumpformat.Manifest{}) {
+		t.Fatalf("full dump must refuse at floor %s with zero output: bytes=%d manifest=%+v err=%v", meta.HistoryFloor, len(data), manifest, err)
+	}
+	data, _, err = restore.Dump(ctx, guard, "head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := dumpformat.Read(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest = archive.Manifest()
+	if !archive.Native() || manifest.Scope != "plug-native-store" || manifest.History != "head" ||
+		manifest.NativeHead != meta.Head.String() || manifest.RecordCount != 2 || manifest.VersionCount != 2 || manifest.ChangesetCount != 0 {
+		t.Fatalf("native head fixture has an unexpected census: %+v", manifest)
 	}
 }
 

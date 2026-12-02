@@ -768,6 +768,7 @@ internal/integration/converterroundtrip/b27_native_exports_test.go
 internal/integration/converterroundtrip/b27_native_interchange_test.go
 internal/integration/converterroundtrip/b27_native_positive_test.go
 internal/integration/converterroundtrip/b27_native_public_test.go
+internal/integration/converterroundtrip/checkpoint_inventory_test.go
 internal/integration/converterroundtrip/external_target_test.go
 internal/integration/converterroundtrip/graph_certification.go
 internal/integration/converterroundtrip/graph_certification_test.go

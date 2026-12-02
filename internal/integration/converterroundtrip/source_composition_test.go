@@ -359,6 +359,12 @@ func restoreSnapshotToColdSQLite(t *testing.T, source driver.Store, restoreActor
 	if err != nil {
 		t.Fatal(err)
 	}
+	var manifestMap map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(manifestRaw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&manifestMap); err != nil {
+		t.Fatal(err)
+	}
 	manifestDigest := fmt.Sprintf("%x", sha256.Sum256(manifestRaw))
 	archiveDigest := fmt.Sprintf("%x", sha256.Sum256(archive.Bytes()))
 	path := filepath.Join(t.TempDir(), "native-snapshot.db")
@@ -391,15 +397,51 @@ func restoreSnapshotToColdSQLite(t *testing.T, source driver.Store, restoreActor
 			return nil
 		}))
 		defer manager.Close()
-		publication, err := manager.RestoreReverseHead(ctx, bytes.NewReader(archive.Bytes()), int64(archive.Len()), manifestDigest, archiveDigest, restoreActor, model.WriteMeta{}, presence)
+		status, err := manager.BeginAs(ctx, restoreActor, manifestMap, "head", presence)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(publication.Principal, restoreActor) || publication.Time.Equal(originalTime) {
-			t.Fatal("native restore did not establish independent publication attribution")
+		wantMethods := []string{"admin.restore.begin"}
+		const pageSize = 1 << 20
+		data := archive.Bytes()
+		for page, offset := uint64(0), 0; offset < len(data); page++ {
+			end := min(offset+pageSize, len(data))
+			chunk := data[offset:end]
+			checksum := fmt.Sprintf("%x", sha256.Sum256(chunk))
+			if _, err := manager.ChunkAs(ctx, restoreActor, status.RestoreID, page, chunk, checksum, presence); err != nil {
+				t.Fatal(err)
+			}
+			wantMethods = append(wantMethods, "admin.restore.chunk")
+			offset = end
 		}
-		if !reflect.DeepEqual(methods, []string{"admin.restore.begin", "admin.restore.finish"}) {
-			t.Fatalf("native snapshot presence verified for %v", methods)
+		writeMeta := model.WriteMeta{Method: "admin.restore.finish", IdempotencyKey: archiveDigest}
+		status, err = manager.Finish(ctx, status.RestoreID, manifestDigest, restoreActor, writeMeta, presence)
+		if err != nil || status.State != "complete" {
+			t.Fatalf("native restore finish: status=%+v err=%v", status, err)
+		}
+		wantMethods = append(wantMethods, "admin.restore.finish")
+		if !reflect.DeepEqual(methods, wantMethods) {
+			t.Fatalf("native snapshot presence verified for %v, want %v", methods, wantMethods)
+		}
+		principal, err := driver.PrincipalKey(restoreActor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := store.Read(ctx, driver.View{Incarnation: status.Incarnation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := reader.IdempotencyByKey(ctx, principal, writeMeta.AgentLabel, writeMeta.Method, writeMeta.IdempotencyKey)
+		if err := errors.Join(err, reader.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if receipt == nil || receipt.ResponsePending || receipt.RequestHash != archiveDigest {
+			t.Fatal("native restore did not retain the bound publication receipt")
+		}
+		publication := receipt.Changeset
+		if publication.Kind != model.ChangesetRestore || publication.Incarnation != status.Incarnation ||
+			!reflect.DeepEqual(publication.Principal, restoreActor) || publication.Time.IsZero() || publication.Time.Equal(originalTime) {
+			t.Fatal("native restore did not establish independent publication attribution")
 		}
 	}) {
 		t.FailNow()

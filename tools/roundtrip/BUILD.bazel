@@ -87,6 +87,7 @@ go_test(
         "beads_fresh_record_runtime_test.go",
         "beads_fresh_runtime_test.go",
         "beads_fresh_server_runtime_test.go",
+        "beads_typed.go",
         "public_native_inputs_test.go",
         "source_tools_test.go",
     ],
@@ -111,7 +112,14 @@ go_test(
     },
     env_inherit = ["BAZEL_BIN", "BAZEL_RC", "BAZELISK_HOME", "BAZELISK_VERIFY_SHA256", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_WORKFLOW_REF"],
     tags = ["local", "manual", "requires-network"],
-    deps = ["//internal/publicnative", "@com_github_go_sql_driver_mysql//:mysql"],
+    deps = [
+        "//internal/core/dumpformat",
+        "//internal/core/model",
+        "//internal/core/pipeline",
+        "//internal/publicnative",
+        "//internal/storage/driver",
+        "@com_github_go_sql_driver_mysql//:mysql",
+    ],
 )
 
 go_test(

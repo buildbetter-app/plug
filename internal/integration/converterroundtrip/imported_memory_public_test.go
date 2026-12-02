@@ -321,7 +321,7 @@ func TestJointImportedMemoriesPublicReadAndConservationAllDrivers(t *testing.T) 
 			for _, control := range []string{"public-project", "public-source", "public-extra", "raw-project", "raw-missing-project", "raw-extra", "raw-missing-metadata", "raw-missing-source-id", "raw-classification-shape"} {
 				t.Run(control, func(t *testing.T) {
 					id := "fixture"
-					if control[:3] == "raw" {
+					if strings.HasPrefix(control, "raw-") {
 						id = "number"
 					}
 					row := original[id]
@@ -349,22 +349,23 @@ func TestJointImportedMemoriesPublicReadAndConservationAllDrivers(t *testing.T) 
 					mutated := row
 					mutated.Body = encode(t, body)
 					putImportedMemoryControl(t, store, lease, mutated)
+					defer putImportedMemoryControl(t, store, lease, row)
 					before, history := importStoreState(t, store), importedMemoryHistory(t, store)
-					if id == "number" {
-						svc := serviceForStore()
-						_, getErr := svc.MemoryGet(ctx, anonymous, service.MemoryGetRequest{ID: row.Ref})
-						_, listErr := svc.MemoryList(ctx, anonymous, service.MemoryListRequest{})
-						for _, err := range []error{getErr, listErr} {
-							var typed *model.Error
-							if !errors.As(err, &typed) || typed.Data.Code != "internal_error" {
-								t.Fatalf("malformed joint row hidden: %v", err)
-							}
+					svc := serviceForStore()
+					_, getErr := svc.MemoryGet(ctx, anonymous, service.MemoryGetRequest{ID: row.Ref})
+					_, listErr := svc.MemoryList(ctx, anonymous, service.MemoryListRequest{})
+					for _, result := range []struct {
+						method string
+						err    error
+					}{{"memory.get", getErr}, {"memory.list", listErr}} {
+						var typed *model.Error
+						if !errors.As(result.err, &typed) || typed.Data.Code != "internal_error" {
+							t.Errorf("%s accepted or hid malformed joint row %s: %v", result.method, id, result.err)
 						}
 					}
 					if !reflect.DeepEqual(before, importStoreState(t, store)) || !reflect.DeepEqual(history, importedMemoryHistory(t, store)) {
 						t.Fatal("public memory reads changed state")
 					}
-					putImportedMemoryControl(t, store, lease, row)
 				})
 			}
 		})
