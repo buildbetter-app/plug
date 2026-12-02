@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 )
@@ -123,6 +124,12 @@ func (o *Ontology) ImmutableDefault() (ontology.Effective, bool) {
 		return ontology.Effective{}, false
 	}
 	return o.resolve("").ForRuntime(), true
+}
+
+// Edition2 returns the provisional generalized-ontology extension layer of
+// the effective project catalog, or nil when none is installed.
+func (o *Ontology) Edition2(project string) *edition2.Catalog {
+	return o.effective(project).Edition2()
 }
 
 func (o *Ontology) effective(project string) ontology.Effective {

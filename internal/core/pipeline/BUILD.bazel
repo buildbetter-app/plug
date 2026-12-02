@@ -7,8 +7,10 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/checkpointmeta",
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/port",
         "//internal/core/recordimage",
         "//internal/core/scopecoverage",

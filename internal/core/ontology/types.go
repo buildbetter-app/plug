@@ -11,6 +11,8 @@ import (
 	"slices"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 )
 
 type Category string
@@ -277,6 +279,9 @@ type Effective struct {
 	degraded          map[string]bool
 	legacyTypes       map[string]Type
 	migrationRevision model.Revision
+	// edition2 is the provisional generalized-ontology V1 extension layer.
+	// It is attached by Snapshot.WithEdition2 and copied with the value.
+	edition2 *edition2.Catalog
 }
 
 // legacyBeadFields describes the fixed fields of the historical ledger format.
