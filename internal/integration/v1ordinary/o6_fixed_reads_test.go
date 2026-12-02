@@ -26,17 +26,29 @@ func TestO6FixedReadsI(t *testing.T) { runCell(t, cellO6I, testO6FixedReads) }
 
 // TestO6FixedReadsL (cell O6-fixed-reads/L): on Profile L, the same
 // composition plus the User-close lifecycle policy that O2's close authority
-// needs, the V0 Q5 request is recorded literally. With the policy the
-// transition-permission observer enforces the stock issue's Permission
-// guard and lifecycle grants can only name Users, so the V0 Q5 claim does not
-// hold there; the cell is RED by design of the predecessor composition, which
-// V1 does not change. The direct claim of an equivalent candidate is recorded
-// as cause evidence. Nothing is retried.
+// needs, the V0 Q5 request (bead.claimNext by the sponsored Agent) is sent
+// once and recorded literally; nothing is retried. Observed on this code: it
+// never returns the V0 claim. It stalls until a budget expires and returns
+// busy or authz_unavailable with no details, usually at the 30 s httpjson
+// request timeout and sometimes earlier through the 50 ms authorization chain
+// budget; the code and elapsed time vary by run, and each run's trace ID and
+// elapsed time are in the test log and wire.jsonl. The cell is therefore RED.
+// Cause unconfirmed by this cell's evidence. Suspected, from a reviewer's
+// per-request diagnostics of one stalled request: the claimNext candidate
+// loop in GuardedService.ClaimNextWithOutcome restarts without bound when the
+// candidate's claim is refused by the stock issue's Permission guard, which
+// the transition-permission observer enforces under the lifecycle policy. A
+// reviewer probe reproduced the same stall on the predecessor composition at
+// 29135a2dd, so V1 does not introduce it. The direct bead.claim of an
+// equivalent candidate is recorded afterwards as a related control (it
+// refuses ontology_guard_failed with the permission guard); it is a different
+// method and says nothing about the claimNext outcome.
 func TestO6FixedReadsL(t *testing.T) { runCell(t, cellO6L, testO6FixedReadsL) }
 
 func testO6FixedReadsL(f *fixture) {
 	a := f.createIssue("q5-create-binding-candidate", author, "Q5 Profile L candidate", 3)
 	f.q5BindingHost(object{"filter": object{"resources": []string{a}}})
+	// Related control, not cause evidence: a direct claim of the candidate.
 	f.refuse("q5-claim-refused-under-lifecycle-policy", worker, "bead.claim", object{"id": idRef(a)}, key(f.cell+"/q5-claim-under-policy"),
 		refusal("ontology_guard_failed").violating("permission"))
 }
