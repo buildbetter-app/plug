@@ -11,3 +11,9 @@ internal/integration/v1presence/README.md
 internal/plugins/authnapikey/key_test.go
 internal/server/authn/credential.go
 internal/server/authn/credential_test.go
+internal/server/principalauthn/BUILD.bazel
+internal/server/principalauthn/fixture_test.go
+internal/server/principalauthn/issuer.go
+internal/server/principalauthn/issuer_test.go
+internal/server/principalauthn/provider.go
+internal/server/principalauthn/provider_test.go
