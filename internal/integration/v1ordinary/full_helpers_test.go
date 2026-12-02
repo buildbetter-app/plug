@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
-	"regexp"
 	"sort"
 	"sync"
 
@@ -26,7 +25,15 @@ const (
 	typeReview  = edition2.V1ReviewType
 )
 
-var lowerHex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+// Reviewed digests of the embedded V1 extension document. They equal the
+// edition2 golden values (v1CatalogDigest and v1PolicyDigest in
+// internal/core/ontology/edition2/compile_test.go) and are copied here, not
+// read from the compiler: re-pin them deliberately whenever the document or
+// the compiler's canonical form changes.
+const (
+	v1ExtensionLayerDigest     = "4bd53219b91b93869e076a66e9dd23dd0f466c7004130c282c2a62397d365b81"
+	v1DeployReviewPolicyDigest = "b9a6bd743228fa512367b18411112dc4ee2ea00575ddb1705a0d707624dbdf33"
+)
 
 // expectedStatementClasses is every (statement, issuer) of deploy_review,
 // sorted.
@@ -214,11 +221,14 @@ func (f *fixture) sealedInstance(step string, g guarded) gatestate.Instance {
 	if instance.CreationRevision.String() != g.Commit.Revision.String() {
 		f.t.Fatalf("%s: creation revision %s, want the create commit %s", step, instance.CreationRevision, g.Commit.Revision)
 	}
-	// The policy digest has no fixture constant before the compiler lands; it
-	// must be lowercase SHA-256 hex equal to the installed layer's digest.
-	policy, ok := f.spec.Layer.Policy("deploy_review")
-	if !lowerHex64.MatchString(instance.PolicyDigest) || !ok || instance.PolicyDigest != policy.Digest {
-		f.t.Fatalf("%s: policy digest %q is not the installed deploy_review digest", step, instance.PolicyDigest)
+	// The sealed policy digest must be the reviewed deploy_review digest of
+	// the V1 document (a fixture constant) and, as a consistency check, the
+	// digest of the layer installed on this host.
+	if instance.PolicyDigest != v1DeployReviewPolicyDigest {
+		f.t.Fatalf("%s: policy digest %q, want the reviewed deploy_review digest %s", step, instance.PolicyDigest, v1DeployReviewPolicyDigest)
+	}
+	if policy, ok := f.spec.Layer.Policy("deploy_review"); !ok || policy.Digest != instance.PolicyDigest {
+		f.t.Fatalf("%s: the installed layer's deploy_review digest differs from the sealed %s", step, instance.PolicyDigest)
 	}
 	if len(instance.Duties) != 1 {
 		f.t.Fatalf("%s: instance has %d duties, want one", step, len(instance.Duties))
@@ -256,8 +266,9 @@ func (f *fixture) sealedInstance(step string, g guarded) gatestate.Instance {
 // workloadCommitment is the binding design's formula, written independently
 // here: lowercase hex SHA-256 of the canonical JSON of {subject, action,
 // gate, policy, policyDigest, epoch, duties, workload}. The members are the
-// instance's sealed values after the caller verified each against its
-// fixture-authored expectation, so only the formula is under test.
+// instance's sealed values after sealedInstance verified each against its
+// fixture-authored expectation (the policy digest against the reviewed
+// constant), so only the formula is under test.
 func workloadCommitment(i gatestate.Instance) (string, string) {
 	canonical, err := json.Marshal(struct {
 		Subject      model.Ref        `json:"subject"`

@@ -29,6 +29,9 @@ func installedHost(t *testing.T) hostSpec {
 	if err != nil {
 		t.Fatalf("compile the V1 extension document: %v", err)
 	}
+	if layer.Digest != v1ExtensionLayerDigest {
+		t.Fatalf("V1 extension layer digest %s, want the reviewed %s", layer.Digest, v1ExtensionLayerDigest)
+	}
 	document, err := ontology.MergeEdition2Projection(ontology.DefaultDocument(), layer)
 	if err != nil {
 		t.Fatalf("merge the edition-2 projection: %v", err)
