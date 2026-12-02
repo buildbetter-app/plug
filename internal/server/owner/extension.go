@@ -32,6 +32,10 @@ func (e stopExtension) BindHost(_ context.Context, binding *authzrpc.HostBinding
 	if binding.Fence != e.owner.fence {
 		return errors.New("owner: identity.stop must bind on the owner's own fence")
 	}
+	if binding.Domain == nil {
+		return errors.New("owner: the composition has no domain service")
+	}
+	e.owner.domain = binding.Domain
 	return binding.Registry.Register(StopMethod, e.owner.handleStop)
 }
 

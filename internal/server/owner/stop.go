@@ -211,12 +211,11 @@ func (o *Owner) existing(state journalState, request StopRequest, scope, digest 
 func (o *Owner) commitStop(ctx context.Context, term authorityfloor.TermReceipt, request StopRequest, scope, digest string) (stopEntry, bool, error) {
 	var committed stopEntry
 	var replayed bool
-	gate := o.fence.Gate(publication.CommitIntent{Method: "identity.stop", Request: scope})
 	principal := ownerPrincipal
 	if request.Class == ClassSelf {
 		principal = request.Initiator
 	}
-	_, _, err := o.journal.mutate(ctx, gate, principal, func(state *journalState) (bool, error) {
+	_, _, err := o.journal.mutate(ctx, publication.CommitIntent{Method: "identity.stop", Request: scope}, principal, func(state *journalState, gate *publication.CommitGate) (bool, error) {
 		stop, found, err := o.existing(*state, request, scope, digest)
 		if err != nil {
 			return false, err
@@ -322,8 +321,7 @@ func (o *Owner) continuityFault(ctx context.Context, stop stopEntry, cause error
 }
 
 func (o *Owner) confirm(ctx context.Context, stop stopEntry, receipt authorityfloor.AppendReceipt) error {
-	gate := o.fence.Gate(publication.CommitIntent{Control: true, Method: "owner.confirm", Request: stop.StopID})
-	_, _, err := o.journal.mutate(ctx, gate, ownerPrincipal, func(state *journalState) (bool, error) {
+	_, _, err := o.journal.mutate(ctx, publication.CommitIntent{Control: true, Method: "owner.confirm", Request: stop.StopID}, ownerPrincipal, func(state *journalState, _ *publication.CommitGate) (bool, error) {
 		for i := range state.Stops {
 			current := &state.Stops[i]
 			if current.StopID != stop.StopID {

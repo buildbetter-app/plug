@@ -261,11 +261,32 @@ func (j *journal) loadGeneration(ctx context.Context) (journalState, uint64, err
 	return state, cp.Generation, err
 }
 
-// mutate runs change on the journal under its update read-fact lock and
-// publishes the result as a checkpoint CAS with CommitNoop, with gate bound
-// as the native pre-COMMIT callback. When change reports no change the
-// transaction rolls back before Head and nothing is written.
-func (j *journal) mutate(ctx context.Context, gate *publication.CommitGate, principal model.PrincipalRef, change func(*journalState) (bool, error)) (journalState, bool, error) {
+// mutateAttempts bounds the optimistic CAS retries of one journal mutation.
+const mutateAttempts = 8
+
+// mutate applies change to the committed journal and publishes the result
+// as a checkpoint CAS with CommitNoop, with a fresh commit gate (built from
+// intent) bound as the native pre-COMMIT callback. It follows the V1 rule
+// that a write transaction performs no store or pool read after Lock/Head:
+// the journal is loaded (with its generation) before the transaction opens,
+// change runs on that snapshot, and the transaction only locks, takes Head,
+// stages the CAS at the loaded generation and commits. A CAS conflict (a
+// concurrent journal writer) retries from the load within mutateAttempts.
+// When change reports no change no transaction is opened at all.
+func (j *journal) mutate(ctx context.Context, intent publication.CommitIntent, principal model.PrincipalRef, change func(*journalState, *publication.CommitGate) (bool, error)) (journalState, bool, error) {
+	for attempt := 1; ; attempt++ {
+		state, changed, err := j.mutateOnce(ctx, intent, principal, change)
+		if errors.Is(err, driver.ErrCheckpointConflict) && attempt < mutateAttempts && ctx.Err() == nil {
+			continue
+		}
+		return state, changed, err
+	}
+}
+
+func (j *journal) mutateOnce(ctx context.Context, intent publication.CommitIntent, principal model.PrincipalRef, change func(*journalState, *publication.CommitGate) (bool, error)) (journalState, bool, error) {
+	if j.fence == nil {
+		return journalState{}, false, errors.New("owner: the journal has no publication fence")
+	}
 	checkpoints, err := j.checkpoints()
 	if err != nil {
 		return journalState{}, false, err
@@ -275,6 +296,24 @@ func (j *journal) mutate(ctx context.Context, gate *publication.CommitGate, prin
 		return journalState{}, false, err
 	}
 	meta, err := j.store.Meta(ctx)
+	if err != nil {
+		return journalState{}, false, err
+	}
+	// Read before the transaction: no pool read happens after Lock/Head.
+	cp, err := checkpoints.LoadCheckpoint(ctx, j.key())
+	if err != nil {
+		return journalState{}, false, err
+	}
+	state, err := j.decode(cp)
+	if err != nil {
+		return journalState{}, false, err
+	}
+	gate := j.fence.Gate(intent)
+	changed, err := change(&state, gate)
+	if err != nil || !changed {
+		return state, false, err
+	}
+	body, err := json.Marshal(state)
 	if err != nil {
 		return journalState{}, false, err
 	}
@@ -296,25 +335,11 @@ func (j *journal) mutate(ctx context.Context, gate *publication.CommitGate, prin
 	if len(states) != 1 {
 		return journalState{}, false, errors.New("owner: journal lock was not acquired")
 	}
-	cp, err := checkpoints.LoadCheckpoint(ctx, j.key())
-	if err != nil {
-		return journalState{}, false, err
-	}
-	state, err := j.decode(cp)
-	if err != nil {
-		return journalState{}, false, err
-	}
-	changed, err := change(&state)
-	if err != nil || !changed {
-		return state, false, err
-	}
 	if _, err := tx.Head(ctx); err != nil {
 		return journalState{}, false, err
 	}
-	body, err := json.Marshal(state)
-	if err != nil {
-		return journalState{}, false, err
-	}
+	// The CAS at the generation loaded before the transaction refuses a
+	// concurrent publication with ErrCheckpointConflict at commit.
 	if err := stager.StageCheckpoint(ctx, j.key(), cp.Generation, body); err != nil {
 		return journalState{}, false, err
 	}
@@ -328,10 +353,8 @@ func (j *journal) mutate(ctx context.Context, gate *publication.CommitGate, prin
 		// The driver published without running the fenced pre-COMMIT
 		// callback. The local fact view cannot be proven current: latch data
 		// admission closed (fail closed) until the owner recovers.
-		if j.fence != nil {
-			if ticket, latchErr := j.fence.BeginCommit(context.WithoutCancel(ctx), publication.CommitIntent{Control: true, Method: "owner.latch"}); latchErr == nil {
-				ticket.Indeterminate("journal publication bypassed the fence")
-			}
+		if ticket, latchErr := j.fence.BeginCommit(context.WithoutCancel(ctx), publication.CommitIntent{Control: true, Method: "owner.latch"}); latchErr == nil {
+			ticket.Indeterminate("journal publication bypassed the fence")
 		}
 		return state, true, errors.New("owner: journal publication bypassed the fence")
 	case err == nil:
@@ -349,12 +372,8 @@ func (j *journal) mutate(ctx context.Context, gate *publication.CommitGate, prin
 
 // recordStart durably records the open term and, in the same fenced
 // publication, installs the durable stops and opens admission.
-func (j *journal) recordStart(ctx context.Context, fence *publication.Fence, lineage string, receipt authorityfloor.TermReceipt, stops []publication.StopRecord) error {
-	gate := fence.Gate(publication.CommitIntent{Control: true, Method: "owner.start", Request: receipt.Operation})
-	if err := gate.Open(receipt.Term, stops); err != nil {
-		return err
-	}
-	_, changed, err := j.mutate(ctx, gate, ownerPrincipal, func(state *journalState) (bool, error) {
+func (j *journal) recordStart(ctx context.Context, fence *publication.Fence, lineage string, receipt authorityfloor.TermReceipt) error {
+	_, changed, err := j.mutate(ctx, publication.CommitIntent{Control: true, Method: "owner.start", Request: receipt.Operation}, ownerPrincipal, func(state *journalState, gate *publication.CommitGate) (bool, error) {
 		if state.Lineage == "" {
 			state.Lineage = lineage
 		}
@@ -371,6 +390,9 @@ func (j *journal) recordStart(ctx context.Context, fence *publication.Fence, lin
 			return false, fmt.Errorf("%w: term %d does not follow the recorded term %d", ErrContinuity, receipt.Term, latest.Term)
 		}
 		state.Terms = append(state.Terms, termEntry{Term: receipt.Term, Owner: receipt.Owner, Incarnation: receipt.Incarnation, Open: receipt, StartedAt: j.now().UTC()})
+		if err := gate.Open(receipt.Term, state.stopRecords()); err != nil {
+			return false, err
+		}
 		return true, nil
 	})
 	if err != nil {
@@ -378,12 +400,17 @@ func (j *journal) recordStart(ctx context.Context, fence *publication.Fence, lin
 	}
 	if !changed {
 		// The start record already exists (an interrupted start of this same
-		// term): open the fence with a control publication.
+		// term): open the fence with a control publication over the durable
+		// stops read back now.
+		state, err := j.load(ctx)
+		if err != nil {
+			return err
+		}
 		ticket, err := fence.BeginCommit(ctx, publication.CommitIntent{Control: true, Method: "owner.start"})
 		if err != nil {
 			return err
 		}
-		if err := ticket.Open(receipt.Term, stops); err != nil {
+		if err := ticket.Open(receipt.Term, state.stopRecords()); err != nil {
 			ticket.Aborted()
 			return err
 		}
@@ -393,9 +420,8 @@ func (j *journal) recordStart(ctx context.Context, fence *publication.Fence, lin
 }
 
 // recordClose durably records the signed clean-close seal.
-func (j *journal) recordClose(ctx context.Context, fence *publication.Fence, receipt authorityfloor.TermReceipt) error {
-	gate := fence.Gate(publication.CommitIntent{Control: true, Method: "owner.close", Request: receipt.Operation})
-	_, _, err := j.mutate(ctx, gate, ownerPrincipal, func(state *journalState) (bool, error) {
+func (j *journal) recordClose(ctx context.Context, receipt authorityfloor.TermReceipt) error {
+	_, _, err := j.mutate(ctx, publication.CommitIntent{Control: true, Method: "owner.close", Request: receipt.Operation}, ownerPrincipal, func(state *journalState, _ *publication.CommitGate) (bool, error) {
 		term := state.termEntry(receipt.Term)
 		if term == nil {
 			return false, fmt.Errorf("%w: close for unknown term %d", ErrContinuity, receipt.Term)

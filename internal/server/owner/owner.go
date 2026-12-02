@@ -37,6 +37,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
 	"github.com/buildbetter-app/plugs/internal/core/publication"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -59,6 +60,12 @@ var (
 	ErrContinuity = errors.New("owner: local journal and external floor disagree")
 	// ErrFloorPending refuses a clean close while a stop is unconfirmed.
 	ErrFloorPending = errors.New("owner: a stop is pending external floor confirmation")
+	// ErrUnownedCheckpoint refuses start on a store with an installed
+	// edge-property epoch whose checkpoint metadata contract does not own the
+	// owner journal key. Publishing an unowned checkpoint key there would
+	// permanently break edge-property lookups, scope-ready selection and the
+	// coverage builds; registering the owner is a B0 decision.
+	ErrUnownedCheckpoint = errors.New("owner: the owner journal checkpoint key has no registered checkpoint owner on a store with an installed edge-property epoch; publishing it would break edge-property and scope-ready coverage (register the owner at B0 before starting I here)")
 )
 
 // Binding names the installation this owner serves. Installation and Owner
@@ -113,6 +120,7 @@ type Owner struct {
 	lease    driver.ActiveLease
 	fence    *publication.Fence
 	comp     *authzrpc.Composition
+	domain   *service.Service
 	journal  *journal
 	registry authorityfloor.API
 	tracer   publication.Tracer
@@ -269,6 +277,9 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	if lineage == "" {
 		lineage = string(meta.StoreID)
 	}
+	if err := o.checkCheckpointOwnership(ctx, meta.Incarnation); err != nil {
+		return authorityfloor.TermReceipt{}, err
+	}
 	local, err := o.journal.load(ctx)
 	if err != nil {
 		return authorityfloor.TermReceipt{}, err
@@ -296,7 +307,7 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 				registry.Root != authorityfloor.FloorRoot(o.cfg.Binding.Installation, local.floorEntries()) || registry.Entries != len(local.Stops) {
 				return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's close of term %d does not bind the local final floor", ErrContinuity, registry.Term)
 			}
-			if err := o.journal.recordClose(ctx, o.fence, registry); err != nil {
+			if err := o.journal.recordClose(ctx, registry); err != nil {
 				return authorityfloor.TermReceipt{}, err
 			}
 		case registry.Term > latest.Term && registry.Status != authorityfloor.StatusOpen:
@@ -334,7 +345,7 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 		receipt.Installation != request.Installation || receipt.Lineage != lineage || receipt.Chain != current.Current.Chain && current.Current.Term != 0 {
 		return authorityfloor.TermReceipt{}, fmt.Errorf("%w: open receipt does not match the request", ErrContinuity)
 	}
-	if err := o.journal.recordStart(ctx, o.fence, lineage, receipt, local.stopRecords()); err != nil {
+	if err := o.journal.recordStart(ctx, o.fence, lineage, receipt); err != nil {
 		return authorityfloor.TermReceipt{}, err
 	}
 	o.term, o.lineage, o.phase = receipt, lineage, "open"
@@ -397,7 +408,7 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 		receipt.Chain != request.Chain || receipt.Root != request.Root || receipt.Entries != len(entries) {
 		return authorityfloor.TermReceipt{}, fmt.Errorf("%w: close receipt does not bind the final floor", ErrContinuity)
 	}
-	if err := o.journal.recordClose(ctx, o.fence, receipt); err != nil {
+	if err := o.journal.recordClose(ctx, receipt); err != nil {
 		return authorityfloor.TermReceipt{}, err
 	}
 	if err := o.fence.Close(ctx); err != nil {
@@ -454,6 +465,47 @@ func (o *Owner) Recover(ctx context.Context) error {
 		}
 	}
 	return o.fence.Recover(ctx, local.stopRecords())
+}
+
+// checkCheckpointOwnership refuses start, before the journal publishes
+// anything, when the store has an installed edge-property epoch whose
+// checkpoint metadata contract does not own the journal key. An unmarked
+// store (no scope identity epoch) has no such epoch. A store whose
+// coverage cannot be classified fails closed.
+func (o *Owner) checkCheckpointOwnership(ctx context.Context, incarnation string) error {
+	if o.domain == nil {
+		return errors.New("owner: the composition's domain service is not bound")
+	}
+	reader, err := o.store.Read(ctx, driver.View{Incarnation: incarnation})
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	policy, err := o.domain.ScopePolicyAt(ctx, reader)
+	if err != nil {
+		return fmt.Errorf("owner: cannot classify the store's edge-property coverage: %w", err)
+	}
+	if policy == nil {
+		return nil
+	}
+	definitions, ok := reader.(driver.EdgePropertyDefinitionReader)
+	if !ok {
+		return nil
+	}
+	certificate, err := definitions.EdgePropertyDefinitions(ctx, policy.Ontology.Digest())
+	if errors.Is(err, driver.ErrUnsupported) {
+		return nil // no edge-property epoch is installed for this ontology
+	}
+	if err != nil {
+		return fmt.Errorf("owner: cannot read the installed edge-property epoch: %w", err)
+	}
+	if certificate.Metadata != nil {
+		if _, owned := certificate.Metadata.Owner(o.journal.key()); owned {
+			return nil
+		}
+	}
+	o.trace(publication.Event{Kind: "unowned_checkpoint_refused", Error: o.journal.key()})
+	return ErrUnownedCheckpoint
 }
 
 func (o *Owner) readFloor(ctx context.Context, lineage string) (authorityfloor.State, error) {
