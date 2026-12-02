@@ -108,6 +108,9 @@ type Authenticator struct {
 	Status     string     `json:"status"`
 	EnrolledAt time.Time  `json:"enrolledAt"`
 	Enrollment Enrollment `json:"enrollment"`
+	// LastAssertionDigest identifies the last accepted assertion so an
+	// exact resubmission is classified as a replay.
+	LastAssertionDigest string `json:"lastAssertionDigest,omitempty"`
 }
 
 // Enrollment records how an authenticator was admitted.

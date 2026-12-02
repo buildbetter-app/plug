@@ -330,10 +330,10 @@ func lockSortKey(key driver.LockKey) string {
 }
 
 // StatementBytes is the canonical issuer-signed credential statement: every
-// persisted credential field except Signature and Status.
+// persisted credential field except the host-side Installation, Signature and
+// Status. The issuer asserts the audience; the host records the installation.
 func StatementBytes(c Credential) ([]byte, error) {
 	statement := struct {
-		Installation   string              `json:"installation"`
 		Issuer         string              `json:"issuer"`
 		ID             string              `json:"id"`
 		Subject        string              `json:"subject"`
@@ -348,7 +348,7 @@ func StatementBytes(c Credential) ([]byte, error) {
 		SponsorPresent bool                `json:"sponsorPresent"`
 		Ceiling        Ceiling             `json:"ceiling"`
 	}{
-		Installation: c.Installation, Issuer: c.Issuer, ID: c.ID, Subject: c.Subject, Kind: c.Kind,
+		Issuer: c.Issuer, ID: c.ID, Subject: c.Subject, Kind: c.Kind,
 		Actor: c.Actor, Principal: c.Principal, Generation: c.Generation, Audience: c.Audience,
 		IssuedAt: c.IssuedAt.UTC().Format(time.RFC3339Nano), ExpiresAt: c.ExpiresAt.UTC().Format(time.RFC3339Nano),
 		Sponsor: c.Sponsor, SponsorPresent: c.SponsorPresent, Ceiling: normalizeCeiling(c.Ceiling),
