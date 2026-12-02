@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/buildbetter-app/plugs/internal/core/gatestate"
 	"github.com/buildbetter-app/plugs/internal/core/model"
@@ -51,11 +52,24 @@ func (s *Service) TransitionWithOutcome(ctx context.Context, by model.PrincipalR
 // obligation hook bound for this call only. The hook is a function parameter
 // that only host composition supplies (the node.transition binder holds the
 // one its extension was configured with); no RPC input can select or replace
-// it. A nil hook binds gatestate.RefuseObligations, so a hook bound on an
-// outer context never reaches a call that was not given one.
+// it. A nil hook, including a typed nil, binds gatestate.RefuseObligations, so
+// a hook bound on an outer context never reaches a call that was not given
+// one and a missing hook always fails closed.
 func (s *Service) TransitionWithObligations(ctx context.Context, by model.PrincipalRef, req TransitionRequest, meta model.WriteMeta, hook gatestate.ObligationHook) (port.WriteOutcome, error) {
-	if hook == nil {
+	if absentObligationHook(hook) {
 		hook = gatestate.RefuseObligations{}
 	}
 	return s.TransitionWithOutcome(pipeline.WithObligationHook(ctx, hook), by, req, meta)
+}
+
+func absentObligationHook(hook gatestate.ObligationHook) bool {
+	if hook == nil {
+		return true
+	}
+	v := reflect.ValueOf(hook)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	}
+	return false
 }
