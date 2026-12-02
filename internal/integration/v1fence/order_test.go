@@ -312,8 +312,8 @@ func TestF5Orderings(t *testing.T) {
 			// admission and before dispatch: the commit is prepared only after
 			// the stop, so the native pre-COMMIT fence check must refuse it.
 			// Later requests (the stop itself uses the same credential) pass.
-			h.hooks.setAdmission(func(ctx context.Context, keys []publication.Key) {
-				if len(keys) != 1 || keys[0] != publication.CredentialKey(token) || !first.CompareAndSwap(false, true) {
+			h.hooks.setAdmission(func(ctx context.Context, keys []publication.Key, methods []string) {
+				if len(methods) != 1 || methods[0] != "bead.create" || len(keys) != 1 || keys[0] != publication.CredentialKey(token) || !first.CompareAndSwap(false, true) {
 					return
 				}
 				close(reached)

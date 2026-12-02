@@ -39,11 +39,11 @@ func TestStageEnforcesFrameAndLaneCapacity(t *testing.T) {
 	t.Run("frame bytes", func(t *testing.T) {
 		f, recorder := newOpenFence(t, Config{MaxFrameBytes: 16, MaxPayloadBytes: 1024})
 		stageFrame(t, f, testFrame("conn", "fits", 1, strings.Repeat("a", 16)))
-		if _, err := f.Stage(ctx, testFrame("conn", "large", 1, strings.Repeat("a", 17))); !errors.Is(err, ErrCapacity) {
-			t.Fatalf("oversized frame = %v, want ErrCapacity", err)
+		if _, err := f.Stage(ctx, testFrame("conn", "large", 1, strings.Repeat("a", 17))); !errors.Is(err, ErrCapacity) || !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("oversized frame = %v, want ErrTooLarge (a capacity refusal)", err)
 		}
 		refused := oneEvent(t, recorder.Events(), EventStageRefused, "large")
-		if refused.Error != "capacity" || refused.Length != 17 {
+		if refused.Error != "too_large" || refused.Length != 17 {
 			t.Fatalf("stage_refused = %+v", refused)
 		}
 		if stats := f.Stats(); stats.OutstandingFrames != 1 || stats.OutstandingBytes != 16 || stats.Refused != 1 {
@@ -56,8 +56,8 @@ func TestStageEnforcesFrameAndLaneCapacity(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			staged = append(staged, stageFrame(t, f, testFrame(fmt.Sprintf("conn-%d", i), "stream", 1, "body")))
 		}
-		if _, err := f.Stage(ctx, testFrame("conn-3", "stream", 1, "body")); !errors.Is(err, ErrCapacity) {
-			t.Fatalf("fourth slot = %v, want ErrCapacity", err)
+		if _, err := f.Stage(ctx, testFrame("conn-3", "stream", 1, "body")); !errors.Is(err, ErrCapacity) || errors.Is(err, ErrTooLarge) {
+			t.Fatalf("fourth slot = %v, want a retryable full-lane ErrCapacity", err)
 		}
 		staged[0].Discard()
 		stageFrame(t, f, testFrame("conn-3", "stream", 1, "body"))

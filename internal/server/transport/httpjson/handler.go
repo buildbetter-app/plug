@@ -144,7 +144,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if h.cfg.BeforeDispatch != nil {
-		h.cfg.BeforeDispatch(ctx)
+		if next := h.cfg.BeforeDispatch(ctx, data); next != nil {
+			ctx = next
+		}
 	}
 	response := h.rpc.Dispatch(rpc.WithPrincipal(ctx, identity.Principal()), data)
 	if len(response) == 0 {

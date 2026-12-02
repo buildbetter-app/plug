@@ -198,6 +198,7 @@ func TestF1Term(t *testing.T) {
 			t.Fatalf("close receipt %+v registry %+v", closed, state.Current)
 		}
 		refusedCall(t, c.call(reader, "reader", "bead.ready", map[string]any{"limit": 10}, map[string]any{"project": project}), http.StatusServiceUnavailable, "lease_not_held")
+		afterFirstClose := floor.snapshot(t)
 
 		// The next owner opens term 2 with the floor carried.
 		h.reopen()
@@ -205,8 +206,26 @@ func TestF1Term(t *testing.T) {
 		if next.Term != 2 || next.Chain != entry.Chain || next.Entries != 1 {
 			t.Fatalf("term 2 = %+v", next)
 		}
+		secondClose, err := h.owner.Close(context.Background())
+		if err != nil || secondClose.Term != 2 || secondClose.Status != authorityfloor.StatusClosed {
+			t.Fatalf("close term 2: %+v %v", secondClose, err)
+		}
+
+		// A rolled-back registry (an older copy of its file, behind the local
+		// journal) is a continuity fault: the next owner never serves.
+		floor.restoreSnapshot(t, afterFirstClose)
+		h.reopen()
+		h.renew()
+		if _, err := h.owner.Start(context.Background()); !errors.Is(err, owner.ErrContinuity) {
+			t.Fatalf("start against a rolled-back registry: %v", err)
+		}
+		c = h.conn(calls)
+		refusedCall(t, c.call(reader, "reader", "bead.ready", map[string]any{"limit": 10}, map[string]any{"project": project}), http.StatusServiceUnavailable, "lease_not_held")
+		if hp := readHealth(t, c); hp.Serving || hp.Term != 0 {
+			t.Fatalf("owner serves against a rolled-back registry: %+v", hp)
+		}
 		ev.write("registry-state", readFloor(t, floor))
-		ev.write("receipts", map[string]any{"open": term, "replay": replay, "close": closed, "next": next, "stop": ack})
+		ev.write("receipts", map[string]any{"open": term, "replay": replay, "close": closed, "next": next, "secondClose": secondClose, "stop": ack})
 		ev.note("registry paused with SIGSTOP during Start; dispatch refused with lease_not_held until the durable open")
 	})
 }

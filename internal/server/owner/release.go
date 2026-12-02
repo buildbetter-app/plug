@@ -130,10 +130,37 @@ func requestMethods(body []byte) ([]string, bool) {
 	return methods, batch
 }
 
+// rpcRequest is the request-scoped cell the dispatch seam fills with the
+// validated request's method names.
+type rpcRequest struct {
+	methods []string
+	batch   bool
+}
+
+type rpcRequestKey struct{}
+
+// beforeDispatch is the owner's httpjson BeforeDispatch seam. It runs after
+// authentication admission (including the stop-set check) and request
+// validation, with the bytes the transport read under its own limits.
+func (o *Owner) beforeDispatch(ctx context.Context, data []byte) context.Context {
+	methods, batch := requestMethods(data)
+	if cell, ok := ctx.Value(rpcRequestKey{}).(*rpcRequest); ok && cell != nil {
+		cell.methods, cell.batch = methods, batch
+	}
+	keys := publication.KeysFrom(ctx)
+	o.trace(publication.Event{Kind: EventDispatch, Route: RouteRPC, Connection: publication.ConnectionFrom(ctx), Stream: publication.RequestFrom(ctx), Keys: keys, Method: strings.Join(methods, ",")})
+	if hook := o.cfg.Hooks.AfterAdmission; hook != nil {
+		hook(ctx, keys, methods)
+	}
+	return ctx
+}
+
 // serveRPC admits dispatch only while the term is open, binds the request's
 // stop key, connection and request identity, installs the ordinary commit
 // check at the native pre-COMMIT callback, dispatches into a buffer, and
-// releases a dispatch result only through the publication fence.
+// releases a dispatch result only through the publication fence. It reads
+// no request bytes itself: the transport authenticates first and reads the
+// body under its own limits, deadline and concurrency slot.
 func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if !o.fence.Serving() {
@@ -155,24 +182,10 @@ func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx = driver.WithWorkflowScopeAuthority(ctx, o.fence.CheckCommit)
 	ctx = o.watchContext(ctx)
-	// Read the bounded body once to classify the request; the transport
-	// re-reads it from memory with its own limits.
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxRPCBody+1))
-	_ = r.Body.Close()
-	if err != nil {
-		o.refuse(w, publication.ErrInvalid)
-		return
-	}
-	methods, batch := requestMethods(body)
-	r = r.Clone(ctx)
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
-	o.trace(publication.Event{Kind: EventDispatch, Route: RouteRPC, Connection: connection, Stream: request, Keys: keys, Method: strings.Join(methods, ",")})
-	if hook := o.cfg.Hooks.BeforeDispatch; hook != nil {
-		hook(ctx, methods)
-	}
+	cell := &rpcRequest{}
+	ctx = context.WithValue(ctx, rpcRequestKey{}, cell)
 	buffer := newResponseBuffer(w)
-	o.comp.Handler.ServeHTTP(buffer, r)
+	o.comp.Handler.ServeHTTP(buffer, r.WithContext(ctx))
 	status := buffer.status
 	if status == 0 {
 		status = http.StatusOK
@@ -186,7 +199,7 @@ func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	frameKeys := keys
-	if !batch && len(methods) == 1 && methods[0] == StopMethod {
+	if !cell.batch && len(cell.methods) == 1 && cell.methods[0] == StopMethod {
 		// The initiating identity.stop request receives its minimal effect
 		// status even though its own credential is now stopped. The status
 		// carries no protected data and restores no authority.
@@ -194,10 +207,6 @@ func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	o.releaseFrame(ctx, w, buffer.header, buffer.body.Bytes(), publication.Frame{Route: RouteRPC, Connection: connection, Stream: request, Sequence: 1, Keys: frameKeys})
 }
-
-// maxRPCBody mirrors the JSON transport's default request limit; larger
-// bodies are refused by the transport itself.
-const maxRPCBody = 1 << 20
 
 // releaseFrame stages, admits and writes one complete response. A refusal
 // writes only a typed refusal: none of the staged status, headers or bytes.
@@ -213,11 +222,22 @@ func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header 
 		o.refuse(w, err)
 		return
 	}
+	deadline := admitted.Info().Deadline
 	err = admitted.Write(func(payload []byte) error {
+		// The admitted lifetime bounds the socket write (K2 finite write
+		// deadline), so a slow sink cannot hold the frame's reservation.
+		controller := http.NewResponseController(w)
+		_ = controller.SetWriteDeadline(deadline)
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
 		copyHeader(w.Header(), header)
 		w.WriteHeader(http.StatusOK)
-		_, err := w.Write(payload)
-		return err
+		if _, err := w.Write(payload); err != nil {
+			return err
+		}
+		if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		return nil
 	})
 	// A fence refusal at write start (expired lifetime, closed fence) wrote
 	// zero bytes; answer with the typed refusal rather than an empty 200.
@@ -238,6 +258,9 @@ func (o *Owner) refuse(w http.ResponseWriter, err error) {
 		typed = &model.Error{Message: "owner term is not open", Data: model.ErrorData{Code: "lease_not_held", Hint: "owner term is not open", Retryable: true}}
 	case errors.Is(err, publication.ErrLatched):
 		typed = &model.Error{Message: "owner admission is latched", Data: model.ErrorData{Code: "lease_not_held", Hint: "owner admission is latched pending reconciliation", Retryable: true}}
+	case errors.Is(err, publication.ErrTooLarge):
+		// The result exceeds the ordinary release lane; retrying cannot help.
+		typed = &model.Error{Message: "result exceeds the release lane", Data: model.ErrorData{Code: "unsupported", Hint: "the result exceeds the ordinary release frame size"}}
 	case errors.Is(err, publication.ErrDeadline), errors.Is(err, publication.ErrCapacity), errors.Is(err, publication.ErrExpired):
 		typed = &model.Error{Message: "release refused", Data: model.ErrorData{Code: "busy", Hint: "release " + publication.Reason(err), Retryable: true}}
 	case errors.Is(err, publication.ErrInvalid):
@@ -290,8 +313,15 @@ func (o *Owner) serveStopStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, err := o.StatusBySecret(r.Context(), request.StatusSecret)
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrStatusDenied):
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	case errors.Is(err, ErrContinuity):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "lease_not_held"})
+		return
+	case err != nil:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "busy"})
 		return
 	}
 	writeJSON(w, http.StatusOK, status)
@@ -341,7 +371,7 @@ func (o *Owner) serveIssuerStop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, status)
 	case errors.Is(err, ErrStopConflict):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "conflict"})
-	case errors.Is(err, ErrNotStarted):
+	case errors.Is(err, ErrNotStarted), errors.Is(err, ErrContinuity):
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "lease_not_held"})
 	default:
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "busy"})

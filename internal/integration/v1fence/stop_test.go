@@ -3,6 +3,7 @@ package v1fence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -297,6 +298,44 @@ func TestF4Stop(t *testing.T) {
 			t.Fatalf("cold replay made %d writes and %d floor calls", writes, calls)
 		}
 		finalGeneration, finalJournal := h.journalCheckpoint()
+
+		// 8. Floor continuity fault: the registry is restored to an older
+		// copy of its file while term 2 serves. The next stop commits its
+		// local deny, the registry refuses the append as skipped, and the
+		// owner latches I admission closed instead of reporting floor-pending.
+		beforeFourth := floor.snapshot(t)
+		fourth := h.issue(worker("f4-fourth"))
+		fifth := h.issue(worker("f4-fifth"))
+		h.renew()
+		fourthAck := decodeResult[owner.StopStatus](t, c.call(fourth, "fourth", owner.StopMethod, map[string]any{"statusSecret": secret("f4-fourth")}, map[string]any{"idempotencyKey": idem("f4-fourth")}))
+		if fourthAck.Status != owner.StatusStopped || fourthAck.Term != 2 || fourthAck.Sequence != 1 {
+			t.Fatalf("stop in term 2 = %+v", fourthAck)
+		}
+		floor.restoreSnapshot(t, beforeFourth)
+		h.renew()
+		faulted := c.call(fifth, "fifth", owner.StopMethod, map[string]any{"statusSecret": secret("f4-fifth")}, map[string]any{"idempotencyKey": idem("f4-fifth")})
+		refusedCall(t, faulted, http.StatusServiceUnavailable, "lease_not_held")
+		h.renew()
+		refusedCall(t, c.call(bystander, "bystander", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project}), http.StatusServiceUnavailable, "lease_not_held")
+		if hp := readHealth(t, c); hp.Serving {
+			t.Fatalf("owner still serves after a floor continuity fault: %+v", hp)
+		}
+		faultTraced := false
+		for _, event := range recorder.Events() {
+			if event.Kind == "floor_continuity_fault" {
+				faultTraced = true
+			}
+		}
+		if !faultTraced {
+			t.Fatal("no floor continuity fault was traced")
+		}
+		if err := h.owner.Recover(context.Background()); !errors.Is(err, owner.ErrContinuity) {
+			t.Fatalf("recover against the diverged floor: %v", err)
+		}
+		if hp := readHealth(t, c); hp.Serving {
+			t.Fatal("recover reopened admission against a diverged floor")
+		}
+		ev.write("continuity-fault", map[string]any{"fourth": fourthAck, "faulted": faulted})
 		ev.write("registry-state", readFloor(t, floor))
 		ev.write("registry-processes", floor.history())
 		ev.write("journal-readback", map[string]any{"pendingGeneration": pendingGeneration, "pending": pendingJournal, "confirmedGeneration": confirmedGeneration, "finalGeneration": finalGeneration, "final": finalJournal})

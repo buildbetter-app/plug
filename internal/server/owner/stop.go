@@ -34,6 +34,10 @@ const (
 const LifetimeCredential = "credential"
 
 var (
+	// ErrFloorContinuity is a floor continuity fault: the registry refused or
+	// mis-signed an append of an exact local outbox entry, or returned a
+	// receipt that does not match it. I admission is latched closed.
+	ErrFloorContinuity = fmt.Errorf("%w: floor continuity fault", ErrContinuity)
 	// ErrStopConflict refuses a request identity reused with a different
 	// payload, or a stop of an already stopped key by a conflicting request.
 	ErrStopConflict = errors.New("owner: stop request conflicts with the recorded stop")
@@ -172,6 +176,11 @@ func (o *Owner) Stop(ctx context.Context, request StopRequest) (StopStatus, erro
 		return statusOf(stop, replayed), nil
 	}
 	if err := o.reconcile(ctx); err != nil {
+		if errors.Is(err, ErrFloorContinuity) {
+			// The local deny is durable and installed, but I admission is
+			// latched: no clean acknowledgement can be given.
+			return StopStatus{}, err
+		}
 		o.trace(publication.Event{Kind: "floor_pending", Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: err.Error()})
 	}
 	state, err = o.journal.load(ctx)
@@ -270,19 +279,46 @@ func (o *Owner) reconcile(ctx context.Context) error {
 		receipt, err := o.registry.AppendStop(callCtx, request)
 		cancel()
 		if err != nil {
+			if floorFault(err) {
+				return o.continuityFault(ctx, stop, err)
+			}
 			return err
 		}
 		if err := o.cfg.Verifier.Append(receipt); err != nil {
-			return err
+			return o.continuityFault(ctx, stop, err)
 		}
 		if receipt.Entry != stop.floorEntry() || receipt.Installation != o.cfg.Binding.Installation || receipt.Owner != o.cfg.Binding.Owner {
-			return fmt.Errorf("%w: floor receipt does not match outbox entry %s", ErrContinuity, stop.StopID)
+			return o.continuityFault(ctx, stop, errors.New("floor receipt does not match the outbox entry"))
 		}
 		if err := o.confirm(ctx, stop, receipt); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// floorFault reports whether a registry error is a continuity fault rather
+// than an outage: any typed refusal (skipped, rollback, conflict, foreign,
+// invalid, unauthenticated) or an unverifiable signature. A pure transport
+// or availability failure (ErrUnavailable without ErrSignature) is an
+// outage and leaves the stop floor-pending.
+func floorFault(err error) bool {
+	if errors.Is(err, authorityfloor.ErrSignature) {
+		return true
+	}
+	return !errors.Is(err, authorityfloor.ErrUnavailable)
+}
+
+// continuityFault latches I admission closed (Storage M3 / Authority §5.4:
+// conflicting sequence, content or anti-rollback state closes admission)
+// and reports the fault. The local deny stays durable and installed.
+func (o *Owner) continuityFault(ctx context.Context, stop stopEntry, cause error) error {
+	reason := "floor continuity fault at " + stop.StopID + ": " + cause.Error()
+	if ticket, err := o.fence.BeginCommit(context.WithoutCancel(ctx), publication.CommitIntent{Control: true, Method: "owner.continuity"}); err == nil {
+		ticket.Indeterminate(reason)
+	}
+	o.trace(publication.Event{Kind: "floor_continuity_fault", Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: cause.Error()})
+	return fmt.Errorf("%w: %s: %v", ErrFloorContinuity, stop.StopID, cause)
 }
 
 func (o *Owner) confirm(ctx context.Context, stop stopEntry, receipt authorityfloor.AppendReceipt) error {
@@ -349,6 +385,9 @@ func (o *Owner) StatusBySecret(ctx context.Context, secret string) (StopStatus, 
 	o.mu.Unlock()
 	if phase == "open" {
 		if err := o.reconcile(ctx); err != nil {
+			if errors.Is(err, ErrFloorContinuity) {
+				return StopStatus{}, err
+			}
 			o.trace(publication.Event{Kind: "floor_pending", Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: err.Error()})
 		}
 		if state, err = o.journal.load(ctx); err != nil {

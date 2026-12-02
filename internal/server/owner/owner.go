@@ -71,15 +71,11 @@ type Binding struct {
 
 // Hooks are trusted evidence callbacks. RPC callers cannot select them.
 type Hooks struct {
-	// BeforeDispatch runs after authentication admission and the serving
-	// check, before RPC dispatch, outside every lock. methods lists the
-	// JSON-RPC method names of the request body.
-	BeforeDispatch func(ctx context.Context, methods []string)
 	// AfterAdmission runs on the JSON-RPC route after authentication
 	// admission (including the stop-set check) and request validation,
 	// immediately before dispatch, outside every lock. keys are the stop
-	// keys bound to the request.
-	AfterAdmission func(ctx context.Context, keys []publication.Key)
+	// keys bound to the request and methods its JSON-RPC method names.
+	AfterAdmission func(ctx context.Context, keys []publication.Key, methods []string)
 }
 
 // Config is trusted composition-root state for one owner.
@@ -175,14 +171,14 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 	}
 	host := config.Host
 	host.Provider = provider
-	if hook := config.Hooks.AfterAdmission; hook != nil {
-		prior := host.HTTP.BeforeDispatch
-		host.HTTP.BeforeDispatch = func(ctx context.Context) {
-			if prior != nil {
-				prior(ctx)
+	prior := host.HTTP.BeforeDispatch
+	host.HTTP.BeforeDispatch = func(ctx context.Context, data []byte) context.Context {
+		if prior != nil {
+			if next := prior(ctx, data); next != nil {
+				ctx = next
 			}
-			hook(ctx, publication.KeysFrom(ctx))
 		}
+		return o.beforeDispatch(ctx, data)
 	}
 	host.Fence = fence
 	host.Extensions = append(append([]authzrpc.HostExtension(nil), config.Host.Extensions...), stopExtension{owner: o})
@@ -214,8 +210,25 @@ func (o *Owner) TrustedHandler() http.Handler { return o.trusted }
 
 // ConnContext binds a fresh connection nonce; install it as
 // http.Server.ConnContext so frames are bound to their physical connection.
+// Without it each request mints its own nonce and the per-connection lane
+// bound applies per request (HTTPServer installs it).
 func (o *Owner) ConnContext(ctx context.Context, _ net.Conn) context.Context {
 	return publication.WithConnection(ctx, publication.NewNonce())
+}
+
+// HTTPServer returns an http.Server for the public routes with the owner's
+// connection binding and bounded header, read and idle timeouts. Frame
+// writes are bounded per frame by their admitted lifetime, so no absolute
+// server write timeout cuts long watch streams.
+func (o *Owner) HTTPServer() *http.Server {
+	return &http.Server{
+		Handler:           o.Handler(),
+		ConnContext:       o.ConnContext,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 }
 
 // Term returns the current signed term receipt and whether one is open.
@@ -269,6 +282,26 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	}
 	if err := local.matchFloor(o.cfg.Binding.Installation, lineage, current); err != nil {
 		return authorityfloor.TermReceipt{}, err
+	}
+	// The registry's term history must agree with the local journal: a
+	// registry behind it (restored, recreated) is a continuity fault, and a
+	// close the registry sealed but the local journal lacks (a lost close
+	// response) is reconciled only from the verified signed close.
+	if latest := local.latestTerm(); latest != nil {
+		switch registry := current.Current; {
+		case registry.Term < latest.Term:
+			return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's term %d is behind the local term %d", ErrContinuity, registry.Term, latest.Term)
+		case registry.Term == latest.Term && registry.Status == authorityfloor.StatusClosed && latest.Close == nil:
+			if registry.Sequence != latest.Sequence || registry.Chain != local.chain(o.cfg.Binding.Installation, lineage) ||
+				registry.Root != authorityfloor.FloorRoot(o.cfg.Binding.Installation, local.floorEntries()) || registry.Entries != len(local.Stops) {
+				return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's close of term %d does not bind the local final floor", ErrContinuity, registry.Term)
+			}
+			if err := o.journal.recordClose(ctx, o.fence, registry); err != nil {
+				return authorityfloor.TermReceipt{}, err
+			}
+		case registry.Term > latest.Term && registry.Status != authorityfloor.StatusOpen:
+			return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's term %d is ahead of the local term %d", ErrContinuity, registry.Term, latest.Term)
+		}
 	}
 	predecessor := current.Current.Term
 	request := authorityfloor.OpenRequest{
@@ -375,6 +408,52 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	}
 	o.term, o.phase = receipt, "closed"
 	return receipt, nil
+}
+
+// Recover reopens data admission after an indeterminate journal publication
+// or a floor continuity fault latched it. The operator calls it only after
+// making sure no uncertain native transaction can still commit (for example
+// the backend was terminated) and the floor was reconciled. It reads the
+// durable journal back, requires the verified external floor to agree with
+// it (every floor entry equals the local stop at the same position; local
+// entries beyond the floor are pending), and installs the durable stops
+// before clearing the latch. On any disagreement it stays latched.
+func (o *Owner) Recover(ctx context.Context) error {
+	o.mu.Lock()
+	phase, lineage := o.phase, o.lineage
+	o.mu.Unlock()
+	if phase != "open" {
+		return ErrNotStarted
+	}
+	local, err := o.journal.load(ctx)
+	if err != nil {
+		return err
+	}
+	floor, err := o.readFloor(ctx, lineage)
+	if err != nil {
+		return err
+	}
+	if floor.Current.Term != o.term.Term || floor.Current.Status != authorityfloor.StatusOpen || floor.Current.Owner != o.cfg.Binding.Owner {
+		return fmt.Errorf("%w: the registry's open term is not this owner's term", ErrContinuity)
+	}
+	if len(floor.Entries) > len(local.Stops) {
+		return fmt.Errorf("%w: the floor has entries the local journal lacks", ErrContinuity)
+	}
+	confirmed := 0
+	for _, stop := range local.Stops {
+		if stop.Confirmation != nil {
+			confirmed++
+		}
+	}
+	if len(floor.Entries) < confirmed {
+		return fmt.Errorf("%w: the floor lacks %d locally confirmed entries (registry rollback)", ErrContinuity, confirmed-len(floor.Entries))
+	}
+	for i, entry := range floor.Entries {
+		if entry != local.Stops[i].floorEntry() {
+			return fmt.Errorf("%w: floor entry %d differs from the local journal", ErrContinuity, i)
+		}
+	}
+	return o.fence.Recover(ctx, local.stopRecords())
 }
 
 func (o *Owner) readFloor(ctx context.Context, lineage string) (authorityfloor.State, error) {

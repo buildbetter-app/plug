@@ -3,13 +3,18 @@ package v1fence_test
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
+	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 )
 
 // releaseRecord is the evidence for one public response released through the
@@ -251,7 +256,9 @@ func TestF3Release(t *testing.T) {
 		if capacityRefusals == 0 {
 			t.Fatal("no capacity refusal recorded")
 		}
+		slow := slowSinkControl(t, h, recorder, reader, readerKey, creator)
 		stats := h.owner.Fence().Stats()
+		ev.write("slow-sink", slow)
 		ev.write("releases", records)
 		ev.write("controls", map[string]any{
 			"admissionBudget": budget.String(), "deadlineWait": deadlineWait.String(), "deadlineClientElapsed": elapsed.String(), "deadlineRefusal": blocked,
@@ -259,4 +266,99 @@ func TestF3Release(t *testing.T) {
 		})
 		ev.note("q6-grouped records whatever typed outcome the unmigrated fixture returns for groupByType; it is released through the fence either way")
 	})
+}
+
+// smallBufferListener shrinks the kernel send buffer of every accepted
+// connection, so a peer that stops reading blocks the server's write.
+type smallBufferListener struct{ net.Listener }
+
+func (l smallBufferListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			_ = tcp.SetWriteBuffer(4 << 10)
+		}
+	}
+	return conn, err
+}
+
+// slowSinkRecord is the evidence of the slow-sink control.
+type slowSinkRecord struct {
+	ResponseBytes   int                   `json:"responseBytes"`
+	Frame           publication.FrameInfo `json:"frame"`
+	WriteEndError   string                `json:"writeEndError"`
+	BlockedFor      string                `json:"blockedFor"`
+	FrameLifetime   string                `json:"frameLifetime"`
+	OutstandingLeft int                   `json:"outstandingFramesAfter"`
+}
+
+// slowSinkControl serves the owner on a listener with tiny send buffers and
+// requests a large Q4 page from a raw client with a tiny receive buffer that
+// never reads. The admitted frame's write must end with a deadline error at
+// its admitted lifetime and release its reservation (K2 finite write
+// deadline), instead of holding the slot indefinitely.
+func slowSinkControl(t *testing.T, h *host, recorder *publication.Recorder, reader string, readerKey publication.Key, creator string) slowSinkRecord {
+	t.Helper()
+	c := h.conn(nil)
+	big := strings.Repeat("v1fence slow sink payload ", 400)
+	for i := 0; i < 24; i++ {
+		createBead(t, h, c, creator, "creator", fmt.Sprintf("%s %02d", big, i))
+	}
+	server := httptest.NewUnstartedServer(nil)
+	server.Config = h.owner.HTTPServer()
+	server.Listener = smallBufferListener{server.Listener}
+	server.Start()
+	defer server.Close()
+	h.renew()
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"bead.ready","params":{"limit":100,"_meta":{"project":"` + project + `"}}}`)
+	raw, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if tcp, ok := raw.(*net.TCPConn); ok {
+		_ = tcp.SetReadBuffer(1 << 10)
+	}
+	mark := recorder.Mark()
+	request := "POST " + httpjson.Path + " HTTP/1.1\r\nHost: " + server.Listener.Addr().String() + "\r\nPlug-RPC: 1\r\nContent-Type: application/json\r\nAuthorization: Bearer " + reader +
+		"\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n"
+	if _, err := raw.Write(append([]byte(request), body...)); err != nil {
+		t.Fatal(err)
+	}
+	// Never read: wait for the admitted frame's write to end.
+	start := time.Now()
+	deadline := start.Add(h.owner.Fence().Config().FrameLifetime + 15*time.Second)
+	var record slowSinkRecord
+	for record.WriteEndError == "" {
+		if time.Now().After(deadline) {
+			t.Fatalf("the slow sink's admitted write never ended (outstanding %d)", h.owner.Fence().Stats().OutstandingFrames)
+		}
+		for _, event := range recorder.Since(mark) {
+			if event.Source != publication.SourceFence || event.Route != "rpc" {
+				continue
+			}
+			if event.Kind == publication.EventStage && len(event.Keys) == 1 && event.Keys[0] == readerKey {
+				record.Frame = publication.FrameInfo{Route: event.Route, Connection: event.Connection, Stream: event.Stream, Sequence: event.Sequence, Length: event.Length, Digest: event.Digest}
+			}
+			if event.Kind == publication.EventWriteEnd && record.Frame.Stream != "" && event.Stream == record.Frame.Stream && event.Error != "" {
+				record.WriteEndError = event.Error
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	record.BlockedFor = time.Since(start).Round(time.Millisecond).String()
+	record.ResponseBytes = record.Frame.Length
+	record.FrameLifetime = h.owner.Fence().Config().FrameLifetime.String()
+	if record.ResponseBytes < 64<<10 {
+		t.Fatalf("slow-sink response is too small to block: %d bytes", record.ResponseBytes)
+	}
+	waitIdle := time.Now().Add(5 * time.Second)
+	for h.owner.Fence().Stats().OutstandingFrames != 0 && time.Now().Before(waitIdle) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	record.OutstandingLeft = h.owner.Fence().Stats().OutstandingFrames
+	if record.OutstandingLeft != 0 {
+		t.Fatalf("the slow sink's frame kept its reservation: %d outstanding", record.OutstandingLeft)
+	}
+	return record
 }

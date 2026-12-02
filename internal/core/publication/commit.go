@@ -15,9 +15,12 @@ import (
 //
 // Graph writers serialize on Head, so a keyed stop (which takes the exclusive
 // side inside its own boundary and holds it across its COMMIT and deny
-// installation) and an ordinary commit's check-and-COMMIT never interleave:
-// either the ordinary commit is entirely earlier, or it observes the deny and
-// is refused before COMMIT.
+// installation) and an ordinary graph commit's check-and-COMMIT never
+// interleave: either the ordinary commit is entirely earlier, or it observes
+// the deny and is refused before COMMIT. A headless checkpoint publication
+// (no Head, for example a PostgreSQL heartbeat overlay) is checked here too,
+// but the shared side is released before its COMMIT, so such a commit can
+// still land just after a concurrent stop of its key.
 //
 // When ctx carries an active ticket of this fence (WithTicket), CheckCommit
 // compares under that held ticket instead of acquiring the fence again. A

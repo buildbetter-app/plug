@@ -113,6 +113,17 @@ func (st *journalState) termEntry(term uint64) *termEntry {
 	return nil
 }
 
+// latestTerm returns the highest recorded term, or nil.
+func (st journalState) latestTerm() *termEntry {
+	var latest *termEntry
+	for i := range st.Terms {
+		if latest == nil || st.Terms[i].Term > latest.Term {
+			latest = &st.Terms[i]
+		}
+	}
+	return latest
+}
+
 func (st journalState) termSequence(term uint64) uint64 {
 	for _, entry := range st.Terms {
 		if entry.Term == term {
@@ -347,8 +358,17 @@ func (j *journal) recordStart(ctx context.Context, fence *publication.Fence, lin
 		if state.Lineage == "" {
 			state.Lineage = lineage
 		}
-		if state.hasTerm(receipt.Term) {
+		if existing := state.termEntry(receipt.Term); existing != nil {
+			// Only an interrupted start of this exact open may find its own
+			// record; any other record of this term number is a continuity
+			// fault (for example a registry that reissued the number).
+			if existing.Close != nil || existing.Open != receipt {
+				return false, fmt.Errorf("%w: term %d is already recorded with another open", ErrContinuity, receipt.Term)
+			}
 			return false, nil
+		}
+		if latest := state.latestTerm(); latest != nil && (latest.Term >= receipt.Term || latest.Close == nil) {
+			return false, fmt.Errorf("%w: term %d does not follow the recorded term %d", ErrContinuity, receipt.Term, latest.Term)
 		}
 		state.Terms = append(state.Terms, termEntry{Term: receipt.Term, Owner: receipt.Owner, Incarnation: receipt.Incarnation, Open: receipt, StartedAt: j.now().UTC()})
 		return true, nil

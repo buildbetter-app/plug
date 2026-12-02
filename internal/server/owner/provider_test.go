@@ -3,8 +3,10 @@ package owner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
@@ -117,4 +119,29 @@ func (p *lateStop) AuthenticateCredential(ctx context.Context, token string) (mo
 func (p *lateStop) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
 	principal, _, err := p.AuthenticateCredential(ctx, token)
 	return principal, err
+}
+
+func TestFloorFaultClassification(t *testing.T) {
+	outage := fmt.Errorf("%w: connection refused", authorityfloor.ErrUnavailable)
+	badSignature := fmt.Errorf("%w: %w", authorityfloor.ErrSignature, authorityfloor.ErrUnavailable)
+	for _, tc := range []struct {
+		err   error
+		fault bool
+	}{
+		{outage, false},
+		{badSignature, true},
+		{authorityfloor.ErrSkipped, true},
+		{authorityfloor.ErrRollback, true},
+		{authorityfloor.ErrConflict, true},
+		{authorityfloor.ErrForeign, true},
+		{authorityfloor.ErrInvalid, true},
+		{authorityfloor.ErrUnauthenticated, true},
+	} {
+		if got := floorFault(tc.err); got != tc.fault {
+			t.Errorf("floorFault(%v) = %v, want %v", tc.err, got, tc.fault)
+		}
+	}
+	if !errors.Is(ErrFloorContinuity, ErrContinuity) {
+		t.Fatal("a floor continuity fault must be a continuity error")
+	}
 }

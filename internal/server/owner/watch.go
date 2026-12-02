@@ -849,7 +849,14 @@ func (f *frameWriter) Write(p []byte) (int, error) {
 		f.refused = err
 		return 0, err
 	}
+	deadline := admitted.Info().Deadline
 	err = admitted.Write(func(payload []byte) error {
+		// The frame's admitted lifetime bounds its socket write and flush
+		// (K2 finite write deadline), so a slow sink cannot hold the frame's
+		// reservation or the owner's close drain.
+		controller := http.NewResponseController(f.under)
+		_ = controller.SetWriteDeadline(deadline)
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
 		if !f.committed {
 			copyHeader(f.under.Header(), f.header)
 			f.under.WriteHeader(http.StatusOK)
@@ -858,7 +865,7 @@ func (f *frameWriter) Write(p []byte) (int, error) {
 		if _, err := f.under.Write(payload); err != nil {
 			return err
 		}
-		return http.NewResponseController(f.under).Flush()
+		return controller.Flush()
 	})
 	if err != nil {
 		if errors.Is(err, publication.ErrExpired) {

@@ -50,7 +50,7 @@ type interceptor struct {
 	staged    func(context.Context, publication.FrameInfo)
 	admitted  func(context.Context, publication.FrameInfo)
 	dispatch  func(context.Context, []string)
-	admitted2 func(context.Context, []publication.Key)
+	admitted2 func(context.Context, []publication.Key, []string)
 }
 
 func (i *interceptor) onStaged(ctx context.Context, info publication.FrameInfo) {
@@ -81,16 +81,16 @@ func (i *interceptor) onDispatch(ctx context.Context, methods []string) {
 }
 
 // onAdmission runs after authentication admission, before dispatch.
-func (i *interceptor) onAdmission(ctx context.Context, keys []publication.Key) {
+func (i *interceptor) onAdmission(ctx context.Context, keys []publication.Key, methods []string) {
 	i.mu.Lock()
 	fn := i.admitted2
 	i.mu.Unlock()
 	if fn != nil {
-		fn(ctx, keys)
+		fn(ctx, keys, methods)
 	}
 }
 
-func (i *interceptor) setAdmission(fn func(context.Context, []publication.Key)) {
+func (i *interceptor) setAdmission(fn func(context.Context, []publication.Key, []string)) {
 	i.mu.Lock()
 	i.admitted2 = fn
 	i.mu.Unlock()
@@ -217,13 +217,15 @@ func (h *host) bind() {
 		Tracer:       h.recorder,
 		FloorTimeout: h.opts.floorTimeout,
 		Issuers:      map[string]ed25519.PublicKey{"v1fence-issuer": h.issuer.Public().(ed25519.PublicKey)},
-		Hooks:        owner.Hooks{BeforeDispatch: h.hooks.onDispatch, AfterAdmission: h.hooks.onAdmission},
+		Hooks:        owner.Hooks{AfterAdmission: h.hooks.onAdmission},
 	})
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	h.public = httptest.NewUnstartedServer(h.owner.Handler())
-	h.public.Config.ConnContext = h.owner.ConnContext
+	// Serve through the owner's own server helper: connection binding and
+	// bounded timeouts as a composition would install them.
+	h.public = httptest.NewUnstartedServer(nil)
+	h.public.Config = h.owner.HTTPServer()
 	h.public.Start()
 	h.trust = httptest.NewServer(h.owner.TrustedHandler())
 }

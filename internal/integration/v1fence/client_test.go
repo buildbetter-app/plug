@@ -157,7 +157,7 @@ func (c *conn) postE(token, label, method, path string, body []byte) (wireCall, 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	call := wireCall{Method: method, Credential: label, Request: json.RawMessage(body), Started: time.Now().UTC()}
+	call := wireCall{Method: method, Credential: label, Request: redactSecrets(body), Started: time.Now().UTC()}
 	res, err := c.client.Do(req)
 	if err != nil {
 		return wireCall{}, err
@@ -363,4 +363,36 @@ var runNonce = nonce()
 func secret(label string) string {
 	sum := sha256.Sum256([]byte("v1fence-status-secret:" + runNonce + ":" + label))
 	return hex.EncodeToString(sum[:])
+}
+
+// redactSecrets replaces every statusSecret value in a recorded request body
+// with the SHA-256 of the original, so evidence never holds the secret.
+func redactSecrets(body []byte) json.RawMessage {
+	var value any
+	if err := json.Unmarshal(body, &value); err != nil {
+		return json.RawMessage(`"<unparsed request body sha256:` + digest(body) + `>"`)
+	}
+	var walk func(any) any
+	walk = func(node any) any {
+		switch typed := node.(type) {
+		case map[string]any:
+			for key, child := range typed {
+				if text, ok := child.(string); ok && key == "statusSecret" {
+					typed[key] = "<redacted sha256:" + digest([]byte(text)) + ">"
+					continue
+				}
+				typed[key] = walk(child)
+			}
+		case []any:
+			for i := range typed {
+				typed[i] = walk(typed[i])
+			}
+		}
+		return node
+	}
+	out, err := json.Marshal(walk(value))
+	if err != nil {
+		return json.RawMessage(`"<unencodable request body sha256:` + digest(body) + `>"`)
+	}
+	return out
 }

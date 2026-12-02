@@ -75,6 +75,8 @@ func (o *Owner) handleStop(ctx context.Context, call rpc.Call) (any, error) {
 		return nil, &model.Error{Message: "identity.stop request conflicts with the recorded stop", Data: model.ErrorData{Code: "idempotency_key_reused"}}
 	case errors.Is(err, ErrNotStarted):
 		return nil, &model.Error{Message: "owner term is not open", Data: model.ErrorData{Code: "lease_not_held", Retryable: true}}
+	case errors.Is(err, ErrContinuity):
+		return nil, &model.Error{Message: "owner admission is latched", Data: model.ErrorData{Code: "lease_not_held", Hint: "floor continuity fault; the local deny is durable", Retryable: true}}
 	case errors.Is(err, publication.ErrDeadline), errors.Is(err, publication.ErrLatched), errors.Is(err, publication.ErrNotServing):
 		return nil, &model.Error{Message: "stop publication refused", Data: model.ErrorData{Code: "busy", Hint: "stop " + publication.Reason(err), Retryable: true}}
 	default:

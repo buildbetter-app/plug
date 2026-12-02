@@ -258,6 +258,43 @@ func (r *registryProcess) end(sig syscall.Signal, reason string) {
 
 func (r *registryProcess) terminate() { r.end(syscall.SIGTERM, "terminated") }
 
+// registrySnapshot is a copy of the registry's SQLite files.
+type registrySnapshot map[string][]byte
+
+// snapshot copies the registry files while the process is paused, so the
+// copy is a consistent committed state (WAL frames included).
+func (r *registryProcess) snapshot(t *testing.T) registrySnapshot {
+	t.Helper()
+	r.pause(t)
+	defer r.resume(t)
+	snap := registrySnapshot{}
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(r.db + suffix)
+		if err == nil {
+			snap[suffix] = data
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	return snap
+}
+
+// restoreSnapshot kills the registry, replaces its files with snap (a
+// rollback of the external registry) and restarts it on the same address.
+func (r *registryProcess) restoreSnapshot(t *testing.T, snap registrySnapshot) {
+	t.Helper()
+	r.kill(t)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(r.db + suffix)
+	}
+	for suffix, data := range snap {
+		if err := os.WriteFile(r.db+suffix, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.restart(t)
+}
+
 // history returns the process lifetimes for evidence.
 func (r *registryProcess) history() []registryRun {
 	r.mu.Lock()

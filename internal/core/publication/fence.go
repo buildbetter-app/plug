@@ -44,6 +44,9 @@ var (
 	ErrDeadline = errors.New("publication: admission deadline reached")
 	// ErrCapacity reports a full slot, byte, connection or stream lane.
 	ErrCapacity = errors.New("publication: release capacity exhausted")
+	// ErrTooLarge reports a frame larger than the lane's frame size. It is a
+	// capacity refusal (errors.Is ErrCapacity) that retrying cannot clear.
+	ErrTooLarge = fmt.Errorf("%w: frame exceeds the lane's frame size", ErrCapacity)
 	// ErrExpired reports that a frame's admitted lifetime ended before its
 	// write began. Equality with the deadline is expired.
 	ErrExpired = errors.New("publication: frame lifetime ended")
@@ -76,6 +79,8 @@ func Reason(err error) string {
 		return "latched"
 	case errors.Is(err, ErrDeadline):
 		return "deadline"
+	case errors.Is(err, ErrTooLarge):
+		return "too_large"
 	case errors.Is(err, ErrCapacity):
 		return "capacity"
 	case errors.Is(err, ErrExpired):
@@ -751,8 +756,8 @@ func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
 	}
 	info := FrameInfo{Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: append([]Key(nil), frame.Keys...), Length: len(frame.Bytes)}
 	if size > f.cfg.MaxFrameBytes {
-		f.refuseStage(info, ErrCapacity)
-		return nil, ErrCapacity
+		f.refuseStage(info, ErrTooLarge)
+		return nil, ErrTooLarge
 	}
 	key := streamKey(frame.Connection, frame.Stream)
 	f.capacity.Lock()
