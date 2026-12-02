@@ -7129,6 +7129,73 @@
       "x-agent-core": true,
       "x-stability": "v1",
       "x-authz-postfilter": "accepted-capped"
+    },
+    {
+      "name": "identity.stop",
+      "summary": "Stop the caller's own presented credential",
+      "description": "Stop the caller's own presented credential. The target is the credential that authenticated this request; no parameter names another key or actor. The keyed deny is durable before the response and refuses the credential on every route. Status stopped is the full acknowledgement after the external floor confirms the stop; stop_effective_floor_pending means the deny is durable and effective while floor confirmation is pending. The optional statusSecret lets the caller read this stop's status after response loss without the stopped credential.",
+      "tags": [
+        {
+          "name": "auth"
+        }
+      ],
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "statusSecret",
+          "schema": {
+            "type": "string",
+            "minLength": 32,
+            "maxLength": 256
+          },
+          "description": "Optional high-entropy secret for status readback after response loss."
+        },
+        {
+          "name": "_meta",
+          "schema": {
+            "$ref": "#/components/schemas/Meta"
+          },
+          "description": "Transport metadata; not an application actor field."
+        }
+      ],
+      "result": {
+        "name": "result",
+        "description": "Result",
+        "schema": {
+          "$ref": "#/components/schemas/IdentityStopResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/Unauthenticated"
+        },
+        {
+          "$ref": "#/components/errors/Forbidden"
+        },
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/Busy"
+        },
+        {
+          "$ref": "#/components/errors/RateLimited"
+        },
+        {
+          "$ref": "#/components/errors/IdempotencyKeyReused"
+        },
+        {
+          "$ref": "#/components/errors/LeaseNotHeld"
+        },
+        {
+          "$ref": "#/components/errors/LeaseExpired"
+        }
+      ],
+      "x-effect": "write",
+      "x-idempotency": "required",
+      "x-permission": "write",
+      "x-agent-core": false,
+      "x-stability": "v1"
     }
   ],
   "components": {
@@ -11885,6 +11952,49 @@
             "additionalProperties": false
           }
         ]
+      },
+      "IdentityStopResult": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "stopped",
+              "stop_effective_floor_pending"
+            ]
+          },
+          "stopId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "term": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "chain": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "replayed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status",
+          "stopId",
+          "term",
+          "sequence",
+          "chain",
+          "confirmed",
+          "replayed"
+        ],
+        "additionalProperties": false
       }
     },
     "errors": {
@@ -14560,10 +14670,10 @@
     "format": "plug-method-registry/1",
     "status": "bounded-contract-artifact",
     "purpose": "Human-maintained bounded contract artifact, read independently of methods at validation time; validates the closed method inventory, descriptor fields and wire inventories before an implementation generator exists.",
-    "methodCount": 87,
+    "methodCount": 88,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
-    "nameSha256": "50abe444c30fbc487fbcb43271eceebfc686c4c2b8b563d45d0b7e859f52d6e6",
-    "descriptorSha256": "e932e88b6d9e9088a34d35f89048bfa0c3f500f9583ce5ae4c5dec3a32355cdf",
+    "nameSha256": "80ecb9e669146cae6ec91697cc9cf2bd1bf47d8f738e4e503df561815e9840af",
+    "descriptorSha256": "c614772953558e27520d8962dc73da7b69433220a1d4aad774ca61fd191971c6",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -17289,6 +17399,45 @@
           "#/components/errors/CursorExpired",
           "#/components/errors/HistoryGone",
           "#/components/errors/IncarnationChanged"
+        ]
+      },
+      {
+        "name": "identity.stop",
+        "effect": "write",
+        "idempotency": "required",
+        "permission": "write",
+        "stability": "v1",
+        "agentCore": false,
+        "params": [
+          {
+            "name": "statusSecret",
+            "schema": {
+              "type": "string",
+              "minLength": 32,
+              "maxLength": 256
+            },
+            "description": "Optional high-entropy secret for status readback after response loss."
+          },
+          {
+            "name": "_meta",
+            "schema": {
+              "$ref": "#/components/schemas/Meta"
+            },
+            "description": "Transport metadata; not an application actor field."
+          }
+        ],
+        "resultSchema": {
+          "$ref": "#/components/schemas/IdentityStopResult"
+        },
+        "errors": [
+          "#/components/errors/Unauthenticated",
+          "#/components/errors/Forbidden",
+          "#/components/errors/InvalidParams",
+          "#/components/errors/Busy",
+          "#/components/errors/RateLimited",
+          "#/components/errors/IdempotencyKeyReused",
+          "#/components/errors/LeaseNotHeld",
+          "#/components/errors/LeaseExpired"
         ]
       },
       {
