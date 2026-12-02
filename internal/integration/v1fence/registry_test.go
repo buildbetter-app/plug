@@ -80,8 +80,10 @@ func startRegistry(t *testing.T, installation string, storeDirs ...string) *regi
 	if err := os.WriteFile(r.capsFile, []byte(installation+" "+hex.EncodeToString(capability)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r.launch("127.0.0.1:0")
+	// Register the cleanup first so a launch that fails after starting the
+	// child still ends it.
 	t.Cleanup(r.terminate)
+	r.launch("127.0.0.1:0")
 	return r
 }
 
@@ -104,13 +106,22 @@ func (r *registryProcess) launch(listen string) {
 		}
 	}
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), registryProcessEnv+"=1")
+	// The child dies with this test process on every exit path, including a
+	// go test timeout panic that skips t.Cleanup: the kernel kills it when
+	// its parent dies (Linux) and it exits itself once reparented.
+	cmd.Env = append(os.Environ(), registryProcessEnv+"=1", parentPIDEnv+"="+strconv.Itoa(os.Getpid()))
+	cmd.SysProcAttr = childProcAttr()
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		_ = log.Close()
 		r.t.Fatal(err)
 	}
 	_ = log.Close()
+	// Own the child at once, so every failure below ends it through end().
+	r.mu.Lock()
+	r.cmd, r.pid = cmd, cmd.Process.Pid
+	r.runs = append(r.runs, registryRun{PID: cmd.Process.Pid, Started: time.Now().UTC()})
+	r.mu.Unlock()
 	deadline := time.Now().Add(15 * time.Second)
 	var addr string
 	for time.Now().Before(deadline) {
@@ -122,16 +133,20 @@ func (r *registryProcess) launch(listen string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if addr == "" {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		r.end(syscall.SIGKILL, "no address published")
 		r.t.Fatalf("registry process did not publish its address (log %s)", r.logFile)
 	}
 	if host, _, err := net.SplitHostPort(addr); err != nil || host != "127.0.0.1" {
+		r.end(syscall.SIGKILL, "non-loopback address")
 		r.t.Fatalf("registry must bind loopback, got %q", addr)
 	}
 	r.mu.Lock()
-	r.addr, r.cmd, r.pid = addr, cmd, cmd.Process.Pid
-	r.runs = append(r.runs, registryRun{PID: cmd.Process.Pid, Listen: addr, Started: time.Now().UTC()})
+	r.addr = addr
+	for i := range r.runs {
+		if r.runs[i].PID == cmd.Process.Pid {
+			r.runs[i].Listen = addr
+		}
+	}
 	r.mu.Unlock()
 }
 

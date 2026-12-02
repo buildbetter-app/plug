@@ -28,6 +28,9 @@ internal/integration/v1fence/client_test.go
 internal/integration/v1fence/engine_test.go
 internal/integration/v1fence/evidence_test.go
 internal/integration/v1fence/host_test.go
+internal/integration/v1fence/lifetime_linux_test.go
+internal/integration/v1fence/lifetime_other_test.go
+internal/integration/v1fence/lifetime_test.go
 internal/integration/v1fence/order_test.go
 internal/integration/v1fence/registry_test.go
 internal/integration/v1fence/release_test.go

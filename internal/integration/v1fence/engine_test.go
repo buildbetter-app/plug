@@ -59,7 +59,11 @@ func docker(args ...string) ([]byte, error) {
 // can turn a missing PostgreSQL engine into an acceptance pass.
 func TestMain(m *testing.M) {
 	if os.Getenv(registryProcessEnv) == "1" {
+		exitWithParent()
 		os.Exit(authorityfloor.Main(os.Args[1:], os.Getenv))
+	}
+	if os.Getenv(reaperEnv) == "1" {
+		os.Exit(runReaper())
 	}
 	os.Exit(runWithPostgres(m))
 }
@@ -70,7 +74,7 @@ func runWithPostgres(m *testing.M) (code int) {
 		fmt.Fprintln(os.Stderr, "PLUG_TEST_CONTAINER_LABEL is required so the disposable PostgreSQL container is attributable")
 		return 1
 	}
-	name := "plug-swarm-v1fence-" + nonce()
+	name := containerPrefix + nonce()
 	out, err := docker("run", "-d", "--rm", "--label", "plug.test.run="+label, "--name", name,
 		"-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_DB=plug_test",
 		"-p", "127.0.0.1::5432", postgresImage)
@@ -80,6 +84,9 @@ func runWithPostgres(m *testing.M) (code int) {
 	}
 	postgresContainer = name
 	fmt.Printf("Disposable PostgreSQL container: %s (label plug.test.run=%s)\n", name, label)
+	// The reaper removes the container if this process ends without running
+	// the deferred removal below (for example a go test timeout panic).
+	stopReaper, reaperErr := startReaper(name, label)
 	defer func() {
 		if out, err := docker("rm", "-f", "-v", name); err != nil {
 			fmt.Fprintf(os.Stderr, "remove owned PostgreSQL %s: %v %s\n", name, err, out)
@@ -87,7 +94,14 @@ func runWithPostgres(m *testing.M) (code int) {
 		} else {
 			fmt.Printf("Removed disposable PostgreSQL container: %s\n", name)
 		}
+		if stopReaper != nil {
+			stopReaper()
+		}
 	}()
+	if reaperErr != nil {
+		fmt.Fprintf(os.Stderr, "start the container reaper: %v\n", reaperErr)
+		return 1
+	}
 	out, err = docker("port", name, "5432/tcp")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "inspect disposable PostgreSQL port: %v %s\n", err, out)

@@ -122,6 +122,15 @@ func TestF1Term(t *testing.T) {
 		if opened < 0 || fenceOpen < 0 || firstDispatch < 0 || !(opened < fenceOpen && fenceOpen < firstDispatch) {
 			t.Fatalf("order registry open=%d fence open=%d first admitted dispatch=%d", opened, fenceOpen, firstDispatch)
 		}
+		// Start classifies the owner journal's checkpoint key against the
+		// store's installed edge-property epoch before it opens the term.
+		ownership := eventIndex(events, func(e publication.Event) bool {
+			return e.Source == owner.SourceOwner && e.Kind == owner.EventCheckpointOwnership
+		})
+		if ownership < 0 || ownership > opened || events[ownership].Method == owner.OwnershipRefused {
+			t.Fatalf("checkpoint ownership classification index=%d (registry open %d)", ownership, opened)
+		}
+		ev.write("checkpoint-ownership", events[ownership])
 
 		// Idempotent open: the identical operation replays the same signed
 		// receipt; any other open while the term is open is refused.

@@ -486,26 +486,49 @@ func (o *Owner) checkCheckpointOwnership(ctx context.Context, incarnation string
 		return fmt.Errorf("owner: cannot classify the store's edge-property coverage: %w", err)
 	}
 	if policy == nil {
+		o.traceOwnership(OwnershipNoScopePolicy)
 		return nil
 	}
 	definitions, ok := reader.(driver.EdgePropertyDefinitionReader)
 	if !ok {
+		o.traceOwnership(OwnershipNoDefinitionReader)
 		return nil
 	}
 	certificate, err := definitions.EdgePropertyDefinitions(ctx, policy.Ontology.Digest())
 	if errors.Is(err, driver.ErrUnsupported) {
-		return nil // no edge-property epoch is installed for this ontology
+		o.traceOwnership(OwnershipNoEpoch) // no edge-property epoch is installed for this ontology
+		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("owner: cannot read the installed edge-property epoch: %w", err)
 	}
 	if certificate.Metadata != nil {
 		if _, owned := certificate.Metadata.Owner(o.journal.key()); owned {
+			o.traceOwnership(OwnershipRegistered)
 			return nil
 		}
 	}
-	o.trace(publication.Event{Kind: "unowned_checkpoint_refused", Error: o.journal.key()})
+	o.traceOwnership(OwnershipRefused)
 	return ErrUnownedCheckpoint
+}
+
+// Checkpoint ownership outcomes, traced as EventCheckpointOwnership with the
+// outcome in Event.Method.
+const (
+	EventCheckpointOwnership    = "checkpoint_ownership"
+	OwnershipNoScopePolicy      = "no_scope_policy"
+	OwnershipNoDefinitionReader = "no_definition_reader"
+	OwnershipNoEpoch            = "no_edge_property_epoch"
+	OwnershipRegistered         = "registered"
+	OwnershipRefused            = "unowned_checkpoint_refused"
+)
+
+func (o *Owner) traceOwnership(outcome string) {
+	event := publication.Event{Kind: EventCheckpointOwnership, Method: outcome, Stream: o.journal.key()}
+	if outcome == OwnershipRefused {
+		event.Error = ErrUnownedCheckpoint.Error()
+	}
+	o.trace(event)
 }
 
 func (o *Owner) readFloor(ctx context.Context, lineage string) (authorityfloor.State, error) {
