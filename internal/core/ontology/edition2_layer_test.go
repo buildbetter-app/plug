@@ -44,6 +44,9 @@ func TestEdition2ProjectionCompilesAndAttaches(t *testing.T) {
 	if doc.Statuses["declined"].Outcome != Failure || doc.Statuses["accepted"].Outcome != Success || doc.Statuses["draft"].Category != Unstarted {
 		t.Fatalf("projected statuses %#v", doc.Statuses)
 	}
+	if doc.Types["review"].Fields[Edition2CoreNameField].Type != "string" || doc.Types["brief"].Fields["approved_text"].Type != "boolean" {
+		t.Fatalf("projected fields %#v", doc.Types)
+	}
 	if doc.Workflows["assessment"].Slots[Fail] != "declined" || doc.Workflows["editorial"].Slots[Close] != "published" {
 		t.Fatalf("projected slots %#v", doc.Workflows)
 	}

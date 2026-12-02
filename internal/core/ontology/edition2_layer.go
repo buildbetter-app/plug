@@ -99,10 +99,14 @@ func checkEdition2Layer(path string, e Effective, layer *edition2.Catalog) []Pro
 				problem("types/"+key+"/fields/"+name, "edition-1 field differs from the layer")
 			}
 		}
-		for name := range declared.Fields {
-			if _, ok := typ.Fields[name]; !ok {
-				problem("types/"+key+"/fields/"+name, "edition-1 field is not declared by the layer")
+		for name, field := range declared.Fields {
+			if _, ok := typ.Fields[name]; ok {
+				continue
 			}
+			if name == Edition2CoreNameField && field.Type == "string" && field.Owner == "" && !field.Required {
+				continue
+			}
+			problem("types/"+key+"/fields/"+name, "edition-1 field is not declared by the layer")
 		}
 	}
 	for key, typ := range e.document.Types {
@@ -112,6 +116,11 @@ func checkEdition2Layer(path string, e Effective, layer *edition2.Catalog) []Pro
 	}
 	return problems
 }
+
+// Edition2CoreNameField is the edition-1 field that carries an owned node's
+// edition-2 core name on legacy (unmarked) bodies. The projection declares it
+// on every owned type unless the layer declares a field of the same key.
+const Edition2CoreNameField = "title"
 
 // Edition2Projection returns the edition-1 structural declarations of the
 // layer's statuses, workflows and types, to be merged into a base document.
@@ -124,7 +133,8 @@ func checkEdition2Layer(path string, e Effective, layer *edition2.Catalog) []Pro
 //   - slots: close is the first completed/success status, reopen is the
 //     initial status and fail is the first completed/failure status;
 //   - no edition-1 transition rules; types are not ready-eligible;
-//   - fields keep their kind, enum values, required flag and default.
+//   - fields keep their kind, enum values, required flag and default, and
+//     every type also declares the optional string core name field "title".
 func Edition2Projection(layer *edition2.Catalog) (Document, error) {
 	if layer == nil {
 		return Document{}, fmt.Errorf("extension layer is required")
@@ -176,10 +186,7 @@ func Edition2Projection(layer *edition2.Catalog) (Document, error) {
 	}
 	eligible := false
 	for key, typ := range layer.Types {
-		projected := Type{Name: typ.Name, Workflow: typ.Workflow, ReadyEligible: &eligible}
-		if len(typ.Fields) != 0 {
-			projected.Fields = map[string]Field{}
-		}
+		projected := Type{Name: typ.Name, Workflow: typ.Workflow, ReadyEligible: &eligible, Fields: map[string]Field{Edition2CoreNameField: {Type: "string"}}}
 		for name, field := range typ.Fields {
 			next := Field{Type: string(field.Kind), Values: append([]string(nil), field.Values...), Required: field.Required}
 			if len(field.Default) != 0 {
