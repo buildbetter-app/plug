@@ -2485,6 +2485,15 @@
         },
         {
           "$ref": "#/components/errors/RateLimited"
+        },
+        {
+          "$ref": "#/components/errors/LeaseNotHeld"
+        },
+        {
+          "$ref": "#/components/errors/WriteConflict"
+        },
+        {
+          "$ref": "#/components/errors/IncarnationChanged"
         }
       ],
       "x-effect": "authn",
@@ -2656,6 +2665,15 @@
         },
         {
           "$ref": "#/components/errors/RateLimited"
+        },
+        {
+          "$ref": "#/components/errors/LeaseNotHeld"
+        },
+        {
+          "$ref": "#/components/errors/WriteConflict"
+        },
+        {
+          "$ref": "#/components/errors/IncarnationChanged"
         }
       ],
       "x-effect": "authn",
@@ -14991,7 +15009,7 @@
     "methodCount": 89,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
     "nameSha256": "2d37d80ba6fa86c5434795b1d4ee066e1428431b62ea8b882815a5faaa427ca8",
-    "descriptorSha256": "8f540520becc91745e070cdaf48717d2c2d6ae62461c31972a466d5f62990ed1",
+    "descriptorSha256": "6e502f53f177f377bd66397c86fe55a7c62a206e6410785062e035860fa6efbd",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -15694,7 +15712,10 @@
           "#/components/errors/TokenExpired",
           "#/components/errors/AuthnUnavailable",
           "#/components/errors/Busy",
-          "#/components/errors/RateLimited"
+          "#/components/errors/RateLimited",
+          "#/components/errors/LeaseNotHeld",
+          "#/components/errors/WriteConflict",
+          "#/components/errors/IncarnationChanged"
         ]
       },
       {
@@ -15839,7 +15860,10 @@
           "#/components/errors/TokenExpired",
           "#/components/errors/AuthnUnavailable",
           "#/components/errors/Busy",
-          "#/components/errors/RateLimited"
+          "#/components/errors/RateLimited",
+          "#/components/errors/LeaseNotHeld",
+          "#/components/errors/WriteConflict",
+          "#/components/errors/IncarnationChanged"
         ]
       },
       {

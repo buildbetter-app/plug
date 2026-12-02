@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/principal"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/gowebpki/jcs"
 )
@@ -366,26 +367,61 @@ type Consumption struct {
 	DryRun        bool      `json:"dryRun,omitempty"`
 }
 
-// Seam is the single-use consumption API a protected writer calls inside its
-// own driver.WriteTx. The writer merges LockRequests into its one sorted lock
-// set before Head, then calls Consume (or Check for dry run) after Head and
-// before its Commit. Consume stages a checkpoint compare-and-set of the
-// consumed mark plus commit-time guards on the credential, binding, issuer
-// and person facts; all publish atomically with the writer's commit, and the
-// writer adds no change record for them. A rollback or failed commit leaves
-// the same unexpired challenge usable.
+// Seam is the single-use consumption API a protected writer uses around its
+// own driver.WriteTx. V1 forbids store or pool reads inside a write
+// transaction after Lock/Head, so consumption is planned first:
+//
+//  1. Before opening its transaction, the writer calls Plan, which loads the
+//     challenge and the principal facts and records their generations.
+//  2. The writer merges plan.LockRequests() into its single sorted lock set,
+//     opens the transaction, locks, and takes Head.
+//  3. It calls Consume (or Check for a dry run) on the plan. Consume reads
+//     nothing: it decides every refusal from the planned observation with
+//     the clock sampled inside the transaction, then stages a checkpoint
+//     compare-and-set of the consumed mark on the planned challenge
+//     generation plus ExpectCheckpoint guards on the planned principal
+//     generations. These publish atomically with the writer's commit, and
+//     the writer adds no change record for them.
+//
+// If anything planned changed before the commit, the commit fails with
+// driver.ErrCheckpointConflict and the writer replans. A rollback or failed
+// commit leaves the same unexpired challenge usable.
 type Seam interface {
-	// LockRequests returns the update read-fact lock on the challenge plus
-	// share read-fact locks on the credential, binding, issuer and person
-	// facts named by want.
-	LockRequests(challengeID string, want Binding) ([]driver.LockRequest, error)
-	// Consume verifies the confirmed, unconsumed, unexpired challenge, exact
-	// binding equality (same actor) and current credential, binding, issuer
-	// and person state, then stages the consumed mark.
-	Consume(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error)
+	// Plan validates the inputs and observes the challenge and principal
+	// facts. It returns input refusals (absent handle, non-human or
+	// incomplete binding) and storage errors only.
+	Plan(ctx context.Context, challengeID string, want Binding) (Plan, error)
+	// Consume verifies the planned challenge is confirmed, unconsumed and
+	// unexpired, bound to exactly want (same actor), and that the planned
+	// credential, binding, issuer and person state is active with the same
+	// generations, then stages the consumed mark and the guards.
+	Consume(ctx context.Context, tx driver.WriteTx, plan Plan) (Consumption, error)
 	// Check performs every Consume check and stages nothing (dry run).
-	Check(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error)
+	Check(ctx context.Context, tx driver.WriteTx, plan Plan) (Consumption, error)
 }
+
+// Plan is the pre-transaction observation of one consumption. Its zero value
+// is not usable; obtain one from Seam.Plan.
+type Plan struct {
+	service      *Service
+	challengeID  string
+	want         Binding
+	locks        []driver.LockRequest
+	challenge    *Challenge
+	challengeGen uint64
+	records      principal.Records
+	facts        principal.Generations
+}
+
+// LockRequests returns the update read-fact lock on the challenge and the
+// share read-fact locks on the credential, binding, issuer and person facts.
+// The writer merges them (principal.MergeLocks) into its one lock set.
+func (p Plan) LockRequests() []driver.LockRequest {
+	return append([]driver.LockRequest(nil), p.locks...)
+}
+
+// ChallengeID returns the planned challenge handle.
+func (p Plan) ChallengeID() string { return p.challengeID }
 
 // ChallengeKey derives the protected checkpoint key of a challenge ID. The
 // key is a digest, so it never reveals the opaque challenge handle.

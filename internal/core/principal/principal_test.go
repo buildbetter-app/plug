@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -279,10 +280,10 @@ func registryFixture(t *testing.T) (context.Context, driver.Store, driver.Active
 	return ctx, store, lease, registry, f.v
 }
 
-func TestRecheckRefusesChangedCallerAndGuardsTheCommit(t *testing.T) {
+func TestRecheckGuardsRecordedGenerationsWithoutReading(t *testing.T) {
 	ctx, store, lease, registry, v := registryFixture(t)
 	caller, err := registry.Resolve(ctx, v, now)
-	if err != nil || !caller.Active {
+	if err != nil || !caller.Active || len(caller.Observed) != 4 {
 		t.Fatalf("resolve %+v %v", caller, err)
 	}
 	locks, err := registry.LockRequests(caller)
@@ -293,59 +294,214 @@ func TestRecheckRefusesChangedCallerAndGuardsTheCommit(t *testing.T) {
 	for _, l := range locks {
 		keys = append(keys, l.Key)
 	}
-	// A change before the writer's Lock: Recheck returns a typed refusal.
+	commit := func(tx driver.WriteTx) error {
+		meta, _ := store.Meta(ctx)
+		_, err := tx.(driver.NoopCommitter).CommitNoop(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Time: now,
+			Principal: caller.Actor, LockKeys: keys})
+		return err
+	}
+	open := func() driver.WriteTx {
+		tx, err := store.Write(ctx, lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Lock(ctx, locks); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Head(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+
+	// Unchanged facts: the guards pass and the commit publishes.
+	tx := open()
+	if _, err := registry.Recheck(ctx, tx, caller, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := commit(tx); err != nil {
+		t.Fatalf("commit with unchanged facts: %v", err)
+	}
+	_ = tx.Close()
+
+	// A registry change after resolution is caught by the recorded-generation
+	// guards at commit (Recheck itself reads nothing).
 	if _, err := registry.SetNodeStatus(ctx, caller.Principal, principal.StatusActive); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := store.Write(ctx, lease)
-	if err != nil {
-		t.Fatal(err)
+	tx = open()
+	if _, err := registry.Recheck(ctx, tx, caller, now); err != nil {
+		t.Fatalf("recheck stages guards without reading: %v", err)
 	}
-	if _, err := tx.Lock(ctx, locks); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Head(ctx); err != nil {
-		t.Fatal(err)
-	}
-	_, err = registry.Recheck(ctx, tx, caller, now)
-	var inactive *principal.InactiveError
-	if !errors.As(err, &inactive) || inactive.Reason != principal.ReasonMismatched {
-		t.Fatalf("recheck after a generation change: %v", err)
+	if err := commit(tx); !errors.Is(err, driver.ErrCheckpointConflict) {
+		t.Fatalf("commit after a guarded fact changed: %v", err)
 	}
 	_ = tx.Rollback(ctx)
 	_ = tx.Close()
 
-	// No change: Recheck stages guards; a change racing in before commit
-	// fails the commit.
-	caller, _ = registry.Resolve(ctx, v, now)
-	tx, err = store.Write(ctx, lease)
+	// Resolved-inactive, expired and unobserved callers refuse before staging.
+	// (The revocation runs with no transaction open: a held share fact lock
+	// would block its update lock.)
+	if _, err := registry.RevokeCredential(ctx, "people_idp", v.CredentialID); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := registry.Resolve(ctx, v, now)
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx = open()
 	defer tx.Close()
-	if _, err := tx.Lock(ctx, locks); err != nil {
-		t.Fatal(err)
+	var inactive *principal.InactiveError
+	if _, err := registry.Recheck(ctx, tx, caller, caller.ExpiresAt); !errors.As(err, &inactive) || inactive.Reason != principal.ReasonExpired {
+		t.Fatalf("recheck at the credential expiry: %v", err)
 	}
-	if _, err := tx.Head(ctx); err != nil {
-		t.Fatal(err)
+	if _, err := registry.Recheck(ctx, tx, revoked, now); !errors.As(err, &inactive) || inactive.Reason != principal.ReasonRetired {
+		t.Fatalf("recheck of a revoked caller: %v", err)
 	}
-	if _, err := registry.Recheck(ctx, tx, caller, now); err != nil {
-		t.Fatal(err)
+	unobserved := caller
+	unobserved.Observed = nil
+	if _, err := registry.Recheck(ctx, tx, unobserved, now); err == nil {
+		t.Fatal("recheck accepted a caller without observed generations")
 	}
-	// A write outside this transaction's locks (direct CAS) changes the node.
-	key := principal.NodeKey(installation, caller.Principal)
-	cp, err := store.(driver.CheckpointStore).LoadCheckpoint(ctx, key)
+}
+
+// faultStore wraps a real store so CommitNoop can publish and then report an
+// uncertain outcome, and records the commit context's marker.
+type faultStore struct {
+	driver.Store
+	indeterminate bool
+	sawMarker     bool
+}
+
+type markerKey struct{}
+
+func (s *faultStore) LoadCheckpoint(ctx context.Context, key string) (driver.Checkpoint, error) {
+	return s.Store.(driver.CheckpointStore).LoadCheckpoint(ctx, key)
+}
+
+func (s *faultStore) SaveCheckpoint(ctx context.Context, lease driver.ActiveLease, key string, gen uint64, payload []byte) (driver.Checkpoint, error) {
+	return s.Store.(driver.CheckpointStore).SaveCheckpoint(ctx, lease, key, gen, payload)
+}
+
+func (s *faultStore) Write(ctx context.Context, lease driver.ActiveLease) (driver.WriteTx, error) {
+	tx, err := s.Store.Write(ctx, lease)
+	if err != nil {
+		return nil, err
+	}
+	return &faultTx{WriteTx: tx, store: s}, nil
+}
+
+type faultTx struct {
+	driver.WriteTx
+	store *faultStore
+}
+
+func (t *faultTx) StageCheckpoint(ctx context.Context, key string, gen uint64, payload []byte) error {
+	return t.WriteTx.(driver.CheckpointWriteTx).StageCheckpoint(ctx, key, gen, payload)
+}
+
+func (t *faultTx) ExpectCheckpoint(ctx context.Context, key string, gen uint64) error {
+	return t.WriteTx.(driver.CheckpointGuardTx).ExpectCheckpoint(ctx, key, gen)
+}
+
+func (t *faultTx) CommitNoop(ctx context.Context, h driver.ChangesetHeader) (model.Commit, error) {
+	t.store.sawMarker = ctx.Value(markerKey{}) != nil
+	commit, err := t.WriteTx.(driver.NoopCommitter).CommitNoop(ctx, h)
+	if err == nil && t.store.indeterminate {
+		// The publication happened; only the reply was lost.
+		return model.Commit{}, driver.ErrIndeterminate{}
+	}
+	return commit, err
+}
+
+func TestCommitGateSeparatesIndeterminateFromConflict(t *testing.T) {
+	ctx := context.Background()
+	inner, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: filepath.Join(t.TempDir(), "gate.db")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.(driver.CheckpointStore).SaveCheckpoint(ctx, lease, key, cp.Generation, cp.Payload); err != nil {
+	defer inner.Close()
+	lease, err := inner.Lease(ctx, "gate-test", driver.LeaseTTL)
+	if err != nil {
 		t.Fatal(err)
 	}
-	meta, _ := store.Meta(ctx)
-	_, err = tx.(driver.NoopCommitter).CommitNoop(ctx, driver.ChangesetHeader{Incarnation: meta.Incarnation, Kind: model.ChangesetWrite, Time: now,
-		Principal: caller.Actor, LockKeys: keys})
-	if !errors.Is(err, driver.ErrCheckpointConflict) {
-		t.Fatalf("commit after a guarded fact changed: %v", err)
+	store := &faultStore{Store: inner}
+	clock := func() time.Time { return now }
+	key := principal.NodeKey(installation, model.RefByID("hum-gate", model.Natural64(0)))
+	var outcomes []string
+	gate := func(ctx context.Context) (context.Context, func(error), error) {
+		return context.WithValue(ctx, markerKey{}, true), func(commitErr error) {
+			_, unknown := driver.Indeterminate(commitErr)
+			switch {
+			case commitErr == nil:
+				outcomes = append(outcomes, "committed")
+			case unknown:
+				outcomes = append(outcomes, "indeterminate")
+			default:
+				outcomes = append(outcomes, "aborted")
+			}
+		}, nil
+	}
+	write := func(stage func(map[string]driver.Checkpoint) (map[string][]byte, error)) error {
+		_, err := principal.RunProtectedWrite(ctx, store, lease, clock, principal.ProtectedWrite{
+			Principal: principal.HostCapability, Update: []string{key}, Gate: gate,
+			Stage: func(_ context.Context, current map[string]driver.Checkpoint, _ time.Time) (map[string][]byte, error) {
+				return stage(current)
+			},
+		})
+		return err
+	}
+	payload := []byte(`{"kind":"principal.node","body":{}}`)
+
+	// Published, then the reply is lost: finish sees an indeterminate
+	// outcome and the checkpoint really is published.
+	store.indeterminate = true
+	err = write(func(map[string]driver.Checkpoint) (map[string][]byte, error) {
+		return map[string][]byte{key: payload}, nil
+	})
+	if _, unknown := driver.Indeterminate(err); !unknown {
+		t.Fatalf("lost reply: %v", err)
+	}
+	if !store.sawMarker {
+		t.Fatal("the commit did not run under the gate's context")
+	}
+	if cp, _ := store.LoadCheckpoint(ctx, key); cp.Generation != 1 {
+		t.Fatalf("published-then-indeterminate left generation %d", cp.Generation)
+	}
+	store.indeterminate = false
+
+	// A determinate conflict: a concurrent writer changes the key after the
+	// plan; every attempt aborts with nothing published by this write.
+	attempts := 0
+	err = write(func(current map[string]driver.Checkpoint) (map[string][]byte, error) {
+		attempts++
+		if _, err := store.SaveCheckpoint(ctx, lease, key, current[key].Generation, payload); err != nil {
+			return nil, err
+		}
+		return map[string][]byte{key: payload}, nil
+	})
+	if !errors.Is(err, driver.ErrCheckpointConflict) || attempts != 3 {
+		t.Fatalf("determinate conflict: %v after %d attempts", err, attempts)
+	}
+	if cp, _ := store.LoadCheckpoint(ctx, key); cp.Generation != 4 {
+		t.Fatalf("conflicting writer generation %d, want 4 (only the concurrent saves)", cp.Generation)
+	}
+
+	// A gate refusal publishes nothing and never calls finish.
+	before := len(outcomes)
+	refusing := func(ctx context.Context) (context.Context, func(error), error) {
+		return nil, nil, errors.New("fence closed")
+	}
+	if _, err := principal.RunProtectedWrite(ctx, store, lease, clock, principal.ProtectedWrite{
+		Principal: principal.HostCapability, Update: []string{key}, Gate: refusing,
+		Stage: func(context.Context, map[string]driver.Checkpoint, time.Time) (map[string][]byte, error) {
+			return map[string][]byte{key: payload}, nil
+		},
+	}); err == nil || len(outcomes) != before {
+		t.Fatalf("gate refusal: %v outcomes %v", err, outcomes)
+	}
+	if want := []string{"indeterminate", "aborted", "aborted", "aborted"}; !reflect.DeepEqual(outcomes, want) {
+		t.Fatalf("gate outcomes %v, want %v", outcomes, want)
 	}
 }
 

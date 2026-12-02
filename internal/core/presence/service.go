@@ -109,6 +109,16 @@ func NewService(config ServiceConfig) (*Service, error) {
 	return s, nil
 }
 
+// LeaseLost reports whether the service's store lease has been lost.
+func (s *Service) LeaseLost() bool {
+	select {
+	case <-s.lease.Lost():
+		return true
+	default:
+		return false
+	}
+}
+
 // Uses reports whether the service is bound to exactly this store and lease.
 func (s *Service) Uses(store driver.Store, lease driver.ActiveLease) bool {
 	return s.store == store && s.lease == lease && s.registry.Uses(store, lease)
@@ -309,7 +319,9 @@ func (s *Service) Begin(ctx context.Context, caller principal.Caller, req BeginR
 			if caller.ExpiresAt.Before(expires) {
 				expires = caller.ExpiresAt
 			}
-			if !expires.After(now) {
+			// A challenge needs at least one whole millisecond of life: the
+			// WebAuthn timeout is in milliseconds and must be at least 1.
+			if expires.Sub(now) < time.Millisecond {
 				return nil, Refusal(ClassStale, "credential_deadline")
 			}
 			challenge := Challenge{
@@ -372,21 +384,27 @@ func (s *Service) Complete(ctx context.Context, caller principal.Caller, challen
 	if err := principal.DecodeAs(pre.Payload, ChallengeRecordKind, &seen); err != nil {
 		return Assurance{}, err
 	}
-	if _, err := decodeB64URL(assertion.ID, maxCredentialID); err != nil || assertion.ID == "" {
-		return Assurance{}, Refusal(ClassWrong, "credential_id")
-	}
-	// Only the challenge's actor may learn that its allow list excludes a
-	// credential; for everyone else this is an unknown handle. Checking the
-	// allow list before any lock keeps caller-chosen credential IDs from
-	// creating lock state.
+	// Only the challenge's own actor learns anything about it: any other
+	// caller gets exactly the unknown-handle refusal, before any check of
+	// the submitted credential. Checking the allow list before any lock also
+	// keeps caller-chosen credential IDs from creating lock state.
 	if !caller.Active || !samePrincipal(caller.Actor, seen.Binding.Actor) {
 		return Assurance{}, Refusal(ClassMissing, "challenge_unknown")
+	}
+	if _, err := decodeB64URL(assertion.ID, maxCredentialID); err != nil || assertion.ID == "" {
+		return Assurance{}, Refusal(ClassWrong, "credential_id")
 	}
 	if !containsExact(seen.AllowCredentials, assertion.ID) {
 		return Assurance{}, Refusal(ClassWrong, "credential_not_allowed")
 	}
 	authKey := AuthenticatorKey(s.installation, s.rp.ID, assertion.ID)
 	guards := s.callerKeys(seen.Binding)
+	// Read the store identity before the transaction: nothing reads the
+	// store after Lock/Head.
+	meta, err := s.store.Meta(ctx)
+	if err != nil {
+		return Assurance{}, err
+	}
 	var out Assurance
 	_, err = principal.RunProtectedWrite(ctx, s.store, s.lease, s.now, principal.ProtectedWrite{
 		Gate:      s.gate,
@@ -415,10 +433,6 @@ func (s *Service) Complete(ctx context.Context, caller principal.Caller, challen
 			}
 			if !now.Before(challenge.ExpiresAt) {
 				return nil, Refusal(ClassStale, "challenge_expired")
-			}
-			meta, err := s.store.Meta(ctx)
-			if err != nil {
-				return nil, err
 			}
 			if string(meta.StoreID) != challenge.Binding.Store || meta.Incarnation != challenge.Binding.Incarnation {
 				return nil, Refusal(ClassStale, "incarnation_changed")
@@ -542,65 +556,80 @@ func (s *Service) Enroll(ctx context.Context, canonical, signature []byte) (Auth
 	return out, nil
 }
 
-// LockRequests implements Seam.
-func (s *Service) LockRequests(challengeID string, want Binding) ([]driver.LockRequest, error) {
+// Plan implements Seam. It is the only step that reads the store: it runs
+// before the writer opens its transaction, validates the inputs, loads the
+// challenge and the principal facts it depends on, and records their
+// generations and the lock requests. Input refusals are returned here; every
+// state-dependent refusal is decided by Consume or Check inside the
+// transaction from the planned observation.
+func (s *Service) Plan(ctx context.Context, challengeID string, want Binding) (Plan, error) {
 	if !ValidChallengeID(challengeID) {
-		return nil, Refusal(ClassMissing, "challenge_absent")
+		return Plan{}, Refusal(ClassMissing, "challenge_absent")
 	}
 	if err := validateWant(want); err != nil {
-		return nil, err
-	}
-	challenge, err := principal.FactLock(ChallengeKey(challengeID), driver.LockUpdate)
-	if err != nil {
-		return nil, err
-	}
-	locks := []driver.LockRequest{challenge}
-	for _, key := range s.callerKeys(want) {
-		lock, err := principal.FactLock(key, driver.LockShare)
-		if err != nil {
-			return nil, err
-		}
-		locks = append(locks, lock)
-	}
-	return principal.MergeLocks(locks)
-}
-
-// Consume implements Seam.
-func (s *Service) Consume(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error) {
-	return s.consume(ctx, tx, challengeID, want, false)
-}
-
-// Check implements Seam: every Consume check, nothing staged.
-func (s *Service) Check(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error) {
-	return s.consume(ctx, tx, challengeID, want, true)
-}
-
-func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding, dryRun bool) (Consumption, error) {
-	if tx == nil {
-		return Consumption{}, fmt.Errorf("presence: consumption needs the writer's transaction")
-	}
-	if !ValidChallengeID(challengeID) {
-		return Consumption{}, Refusal(ClassMissing, "challenge_absent")
-	}
-	if err := validateWant(want); err != nil {
-		return Consumption{}, err
+		return Plan{}, err
 	}
 	want = want.Normalized()
 	key := ChallengeKey(challengeID)
+	challengeLock, err := principal.FactLock(key, driver.LockUpdate)
+	if err != nil {
+		return Plan{}, err
+	}
+	locks := []driver.LockRequest{challengeLock}
+	for _, factKey := range s.callerKeys(want) {
+		lock, err := principal.FactLock(factKey, driver.LockShare)
+		if err != nil {
+			return Plan{}, err
+		}
+		locks = append(locks, lock)
+	}
+	if locks, err = principal.MergeLocks(locks); err != nil {
+		return Plan{}, err
+	}
 	cp, err := s.checkpoints.LoadCheckpoint(ctx, key)
 	if err != nil {
-		return Consumption{}, err
+		return Plan{}, err
 	}
-	if cp.Generation == 0 {
+	plan := Plan{service: s, challengeID: challengeID, want: want, locks: locks, challengeGen: cp.Generation}
+	if cp.Generation != 0 {
+		var challenge Challenge
+		if err := principal.DecodeAs(cp.Payload, ChallengeRecordKind, &challenge); err != nil {
+			return Plan{}, err
+		}
+		plan.challenge = &challenge
+	}
+	verified := principal.Verified{Issuer: want.Issuer, CredentialID: want.CredentialID, Subject: want.Subject, Kind: principal.KindUser}
+	if plan.records, plan.facts, err = s.registry.Load(ctx, verified); err != nil {
+		return Plan{}, err
+	}
+	return plan, nil
+}
+
+// Consume implements Seam. It reads nothing.
+func (s *Service) Consume(ctx context.Context, tx driver.WriteTx, plan Plan) (Consumption, error) {
+	return s.consume(ctx, tx, plan, false)
+}
+
+// Check implements Seam: every Consume check, nothing staged.
+func (s *Service) Check(ctx context.Context, tx driver.WriteTx, plan Plan) (Consumption, error) {
+	return s.consume(ctx, tx, plan, true)
+}
+
+func (s *Service) consume(ctx context.Context, tx driver.WriteTx, plan Plan, dryRun bool) (Consumption, error) {
+	if tx == nil {
+		return Consumption{}, fmt.Errorf("presence: consumption needs the writer's transaction")
+	}
+	if plan.service != s || plan.challengeID == "" {
+		return Consumption{}, fmt.Errorf("presence: consumption needs a plan from this service")
+	}
+	want := plan.want
+	challenge := plan.challenge
+	if challenge == nil {
 		return Consumption{}, Refusal(ClassMissing, "challenge_unknown")
-	}
-	var challenge Challenge
-	if err := principal.DecodeAs(cp.Payload, ChallengeRecordKind, &challenge); err != nil {
-		return Consumption{}, err
 	}
 	// Only the challenge's own actor and credential learn anything about
 	// it: any other binding gets the same refusal as an unknown handle.
-	if challenge.ID != challengeID || !sameIdentity(challenge.Binding, want) {
+	if challenge.ID != plan.challengeID || !sameIdentity(challenge.Binding, want) {
 		return Consumption{}, Refusal(ClassMissing, "challenge_unknown")
 	}
 	switch challenge.State {
@@ -613,6 +642,7 @@ func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID st
 	if challenge.Assurance == nil {
 		return Consumption{}, Refusal(ClassRequired, "challenge_unconfirmed")
 	}
+	// The clock is sampled inside the transaction, after the writer's locks.
 	now := s.now().UTC()
 	if !now.Before(challenge.ExpiresAt) {
 		return Consumption{}, Refusal(ClassStale, "challenge_expired")
@@ -621,11 +651,7 @@ func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID st
 		return Consumption{}, Refusal(ClassStale, reason)
 	}
 	verified := principal.Verified{Issuer: want.Issuer, CredentialID: want.CredentialID, Subject: want.Subject, Kind: principal.KindUser}
-	records, gens, err := s.registry.Load(ctx, verified)
-	if err != nil {
-		return Consumption{}, err
-	}
-	caller := principal.Evaluate(s.installation, verified, records, now)
+	caller := principal.Evaluate(s.installation, verified, plan.records, now)
 	if err := compareCaller(caller, want); err != nil {
 		return Consumption{}, err
 	}
@@ -634,7 +660,7 @@ func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID st
 		return Consumption{}, err
 	}
 	out := Consumption{
-		ChallengeID: challengeID, Binding: challenge.Binding, BindingDigest: digest, Assurance: *challenge.Assurance,
+		ChallengeID: plan.challengeID, Binding: challenge.Binding, BindingDigest: digest, Assurance: *challenge.Assurance,
 		IssuedAt: challenge.IssuedAt, ExpiresAt: challenge.ExpiresAt, ConsumedAt: now, DryRun: dryRun,
 	}
 	if dryRun {
@@ -645,18 +671,21 @@ func (s *Service) consume(ctx context.Context, tx driver.WriteTx, challengeID st
 	if !okStage || !okGuard {
 		return Consumption{}, fmt.Errorf("presence: transaction cannot stage checkpoints: %w", driver.ErrUnsupported)
 	}
+	// Guard exactly the generations observed by Plan: a registry change
+	// since then fails the writer's commit with ErrCheckpointConflict.
 	for _, guardKey := range s.callerKeys(want) {
-		if err := guarder.ExpectCheckpoint(ctx, guardKey, gens[guardKey]); err != nil {
+		if err := guarder.ExpectCheckpoint(ctx, guardKey, plan.facts[guardKey]); err != nil {
 			return Consumption{}, err
 		}
 	}
-	challenge.State = StateConsumed
-	challenge.Consumption = &ConsumptionMark{ConsumedAt: now, Method: want.Method, BindingDigest: digest}
-	payload, err := principal.EncodeEnvelope(ChallengeRecordKind, challenge)
+	consumed := *challenge
+	consumed.State = StateConsumed
+	consumed.Consumption = &ConsumptionMark{ConsumedAt: now, Method: want.Method, BindingDigest: digest}
+	payload, err := principal.EncodeEnvelope(ChallengeRecordKind, consumed)
 	if err != nil {
 		return Consumption{}, err
 	}
-	if err := stager.StageCheckpoint(ctx, key, cp.Generation, payload); err != nil {
+	if err := stager.StageCheckpoint(ctx, ChallengeKey(plan.challengeID), plan.challengeGen, payload); err != nil {
 		return Consumption{}, err
 	}
 	return out, nil

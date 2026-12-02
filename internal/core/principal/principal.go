@@ -210,6 +210,10 @@ type Caller struct {
 	MemberOf             []model.Ref         `json:"memberOf,omitempty"`
 	Active               bool                `json:"active"`
 	Reason               Reason              `json:"reason,omitempty"`
+	// Observed records the checkpoint generation of every deciding fact
+	// (CallerKeys) at resolution; zero is an observed absence. Recheck
+	// guards exactly these generations inside a writer's transaction.
+	Observed Generations `json:"observed,omitempty"`
 }
 
 // Lookup resolves authenticated callers through the protected registry.
@@ -224,12 +228,13 @@ type Lookup interface {
 	// credential, binding and principal node facts of a resolved caller. A
 	// writer joins them to its single sorted lock set before Head.
 	LockRequests(caller Caller) ([]driver.LockRequest, error)
-	// Recheck re-resolves caller inside a writer's transaction after Lock.
-	// An inactive caller, or one whose principal, actor or any generation
-	// changed, returns a non-nil *InactiveError and stages nothing.
-	// Otherwise it stages commit-time checkpoint guards on every deciding
-	// fact, so a concurrent registry change refuses the commit. It never
-	// stages a write.
+	// Recheck runs inside a writer's transaction after Lock and Head and
+	// reads nothing: V1 forbids store or pool reads there. A caller resolved
+	// inactive, or expired at now (half-open), returns a non-nil
+	// *InactiveError and stages nothing. Otherwise it stages commit-time
+	// checkpoint guards on exactly the generations recorded in
+	// caller.Observed at resolution, so any registry change since then fails
+	// the commit with driver.ErrCheckpointConflict. It never stages a write.
 	Recheck(ctx context.Context, tx driver.WriteTx, caller Caller, now time.Time) (Caller, error)
 }
 
