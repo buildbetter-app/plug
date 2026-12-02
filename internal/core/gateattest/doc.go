@@ -20,11 +20,28 @@
 //     evaluator (distinct counted keys per leaf, live positives, sticky
 //     vetoes, failure precedence).
 //
+// The record, refusal and port layer:
+//
+//   - records.go derives the host-owned checkpoint keys of the tally (the
+//     epoch lock), observation, exclusive-group, decision and consumption
+//     records under "gate/" with length-framed SHA-256 segments, the
+//     read-fact lock helpers and MergeLocks (driver order, strongest mode),
+//     and the strict envelope codecs {"kind","body"} of the five records:
+//     closed objects, one document to EOF, validation, a bounded size, no
+//     bearer-shaped text, and exactly one canonical byte form per record.
+//   - errors.go builds the typed refusals on the closed wire codes
+//     (forbidden, not_found, precondition_failed, human_presence_required,
+//     idempotency_key_reused, invalid_params, unauthenticated) with closed
+//     details.reason and details.class values, and RefusalOf classifies them.
+//   - ports.go declares the ports the writer reaches the rest of the host
+//     through (Clock, Principals, Presence, Authority, Fence, Instances,
+//     Policies, GateNode and Storage) and the Caller and Identity values;
+//     Ports.Validate refuses any missing port.
+//
 // The writer and the decision consumer built on this core keep their
 // protected records in the store's checkpoint plane under host-owned keys,
 // never as graph records, and reach principals, presence, authority, fences
-// and sealed instances only through ports declared in this package, each
-// mandatory, so the owner composes them from the leaves' real
-// implementations. V1 is a disposable design harness that precedes the
+// and sealed instances only through those ports, each mandatory, so the
+// owner composes them from the leaves' real implementations. V1 is a disposable design harness that precedes the
 // contract freeze; its simplifications are recorded in the leaf handoff.
 package gateattest

@@ -5,14 +5,18 @@ go_library(
     srcs = [
         "deploy.go",
         "doc.go",
+        "errors.go",
         "evaluate.go",
         "policy.go",
+        "ports.go",
+        "records.go",
     ],
     importpath = "github.com/buildbetter-app/plugs/internal/core/gateattest",
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/gatestate",
         "//internal/core/model",
+        "//internal/storage/driver",
         "@com_github_gowebpki_jcs//:jcs",
     ],
 )
@@ -21,10 +25,19 @@ go_test(
     name = "gateattest_test",
     size = "small",
     srcs = [
+        "errors_test.go",
         "evaluate_test.go",
         "policy_test.go",
+        "ports_test.go",
+        "records_test.go",
     ],
     embed = [":gateattest"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/storage/driver",
+    ],
 )
 
 filegroup(
