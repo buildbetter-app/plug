@@ -42,6 +42,7 @@ type c5Coverage struct {
 	StoredCoverage   model.Revision `json:"storedCoverageRevision"`
 	CoverageDigest   string         `json:"planCoverageDigest"`
 	OntologyDigest   string         `json:"ontologyDigest"`
+	CandidateDigest  string         `json:"candidateDigest"`
 	RequiresCoverage bool           `json:"requiresStorageCoverage"`
 }
 
@@ -210,7 +211,13 @@ func (h *host) c5InstallCoverage(step string) c5Coverage {
 	if len(problems) != 0 {
 		h.t.Fatalf("%s: the stored covered ontology does not verify: %+v", step, problems)
 	}
-	cov := c5Coverage{Applied: applied.Commit.Revision, PlannedCoverage: *plan.Changes.Document.CoverageRevision,
+	// The uncertified candidate compile (what stepup.RefuseCoveredStore
+	// classifies) is recorded beside the verified stored compile.
+	candidate, candidateProblems := source.Candidate(record.Revision)
+	if len(candidateProblems) != 0 {
+		h.t.Fatalf("%s: the stored covered ontology does not compile as a candidate: %+v", step, candidateProblems)
+	}
+	cov := c5Coverage{Applied: applied.Commit.Revision, CandidateDigest: candidate.Digest(), PlannedCoverage: *plan.Changes.Document.CoverageRevision,
 		StoredCoverage: *source.CoverageRevision, CoverageDigest: plan.Changes.CoverageDigest,
 		OntologyDigest: snapshot.Digest(), RequiresCoverage: snapshot.RequiresStorageCoverage()}
 	h.ev.readback(step, "covered ontology publication (production plan and apply)", cov)
