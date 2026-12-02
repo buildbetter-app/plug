@@ -18,3 +18,4 @@ internal/integration/v1ordinary/README.md
 internal/plugins/authzpermits/BUILD.bazel
 internal/plugins/authzpermits/permits.go
 internal/plugins/authzpermits/permits_test.go
+internal/server/authzrpc/rule_install.go

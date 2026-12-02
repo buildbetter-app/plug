@@ -3,6 +3,7 @@ package authzrpc
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
@@ -79,7 +80,7 @@ func newCheckerWithClock(ctx context.Context, store driver.Store, lease driver.A
 	if err != nil {
 		return nil, fmt.Errorf("authzrpc: bind migration epoch: %w", err)
 	}
-	checker := &Checker{chain: chain, source: config.Facts, caller: caller, store: store, lease: lease, hierarchy: config.Hierarchy, now: now, ontology: ontology}
+	checker := &Checker{chain: chain, source: config.Facts, caller: caller, store: store, lease: lease, hierarchy: config.Hierarchy, now: now, ontology: ontology, sealed: new(atomic.Bool)}
 	checker.boundIdentity = identity
 	checker.readPolicyGeneration = config.ReadPolicyGeneration
 	checker.lifecycle = config.LifecyclePolicy != nil

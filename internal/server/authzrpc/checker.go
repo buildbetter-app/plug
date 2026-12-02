@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
@@ -35,6 +36,10 @@ type Checker struct {
 	now                  func() time.Time
 	lifecycle            bool
 	ontology             *service.Ontology
+	// sealed is set when the checker first loads authority facts. After that
+	// no rule set can be installed (see InstallRuleSet). Value copies of the
+	// checker share it.
+	sealed *atomic.Bool
 }
 
 var _ port.Authorizer = (*Checker)(nil)
@@ -89,6 +94,9 @@ func (c *Checker) load(ctx context.Context, snapshot Snapshot, expected authz.Ca
 func (c *Checker) loadFacts(ctx context.Context, snapshot Snapshot, expected authz.Caller) (*slice, error) {
 	if c == nil || c.source == nil || snapshot == nil {
 		return nil, fmt.Errorf("authorization snapshot source is unavailable")
+	}
+	if c.sealed != nil {
+		c.sealed.Store(true)
 	}
 	facts, err := c.source.Load(ctx, snapshot)
 	if err != nil {
