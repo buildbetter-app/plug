@@ -31,6 +31,10 @@ class FloorReceipt:
     entry: Stop
     published_hash: str
 
+    @property
+    def commitment(self):
+        return digest("floor-append", self.entry.hash, self.published_hash)
+
 
 @dataclass(frozen=True)
 class Journal:
@@ -38,6 +42,7 @@ class Journal:
     anchor: str
     entries: tuple = ()
     confirmed: int = 0
+    receipts: tuple = ()
 
     def stop(self, key, request, lifetime=1):
         for entry in self.entries:
@@ -59,7 +64,14 @@ class Journal:
         if (entry not in self.entries or entry.seq > self.confirmed + 1
                 or receipt.published_hash != entry.hash):
             raise ValueError("unmatched confirmation")
-        return replace(self, confirmed=max(self.confirmed, entry.seq))
+        if entry.seq <= self.confirmed:
+            return self
+        return replace(self, confirmed=entry.seq, receipts=self.receipts + (receipt,))
+
+    def confirmed_receipt(self, entry):
+        if entry not in self.entries or entry.seq > self.confirmed:
+            raise ValueError("floor denial confirmation pending")
+        return self.receipts[entry.seq - 1]
 
     def status(self, entry):
         assert entry in self.entries
@@ -260,10 +272,90 @@ class IssuerChange:
     previous: str
     key: str
     lifetime: int = 1
+    signed_envelope: str = "fixture-signed-envelope"
 
     @property
     def hash(self):
-        return digest(self.stream, self.seq, self.previous, self.key, self.lifetime)
+        return digest(self.stream, self.seq, self.previous, self.key, self.lifetime,
+                      self.signed_envelope)
+
+
+@dataclass(frozen=True)
+class IssuerPosition:
+    term: int
+    stream: tuple
+    seq: int
+    previous: str
+    event_digest: str
+    denial_commitment: str
+
+
+@dataclass(frozen=True)
+class IssuerPositionReceipt:
+    position: IssuerPosition
+    publisher: int
+    signature: str
+
+    @classmethod
+    def issue(cls, position, publisher, registry_anchor):
+        # Stand-in for a signature from the independently pinned registry.
+        signature = digest("ConfirmIssuerPosition", registry_anchor, publisher, asdict(position))
+        return cls(position, publisher, signature)
+
+
+class IssuerPositionConflict(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class IssuerRegistry(Floor):
+    baselines: tuple = ()
+    positions: tuple = ()
+
+    def read_issuer_position(self, position, publisher, *, reachable=True):
+        if not reachable:
+            raise TimeoutError("issuer registry unavailable")
+        if not self.open or self.publisher != publisher:
+            raise ValueError("stale issuer publisher")
+        if not any(stream == position.stream for stream, _, _ in self.baselines):
+            raise ValueError("unregistered stream")
+        for receipt in self.positions:
+            committed = receipt.position
+            if (committed.stream, committed.seq) == (position.stream, position.seq):
+                if committed != replace(position, term=committed.term):
+                    raise IssuerPositionConflict("conflicting issuer position")
+                return receipt
+        if position.term != self.term:
+            raise ValueError("new issuer position requires the current term")
+        return None
+
+    def confirm_issuer_position(self, position, publisher, prepared, local, *, reachable=True):
+        # ConfirmIssuerPosition CAS over a registered issuer/stream/installation.
+        event, stop = next(((event, stop) for event, stop in prepared.received
+                            if (event.stream, event.seq) == (position.stream, position.seq)),
+                           (None, None))
+        if (event is None or prepared.forked or local.anchor != self.anchor
+                or position != prepared.prepare_position(event, local)):
+            raise ValueError("position lacks matching durable local preparation")
+        if (stop not in self.entries
+                or position.denial_commitment != FloorReceipt(stop, stop.hash).commitment):
+            raise ValueError("position lacks the actual independent floor denial")
+        receipt = self.read_issuer_position(position, publisher, reachable=reachable)
+        if receipt is not None:
+            return self, receipt
+
+        _, seq, chain = next(baseline for baseline in self.baselines
+                             if baseline[0] == position.stream)
+        for committed in self.positions:
+            prior = committed.position
+            if prior.stream == position.stream:
+                seq, chain = prior.seq, prior.event_digest
+        if position.seq != seq + 1:
+            raise ValueError("issuer position is not next")
+        if position.previous != chain:
+            raise IssuerPositionConflict("issuer predecessor mismatch")
+        receipt = IssuerPositionReceipt.issue(position, publisher, self.anchor)
+        return replace(self, positions=self.positions + (receipt,)), receipt
 
 
 @dataclass(frozen=True)
@@ -274,6 +366,7 @@ class IssuerPrefix:
     acknowledged: int
     received: tuple = ()
     forked: bool = False
+    confirmations: tuple = ()
 
     def ingest(self, event, local, *, verified):
         if (not verified or event.stream != self.stream
@@ -285,7 +378,8 @@ class IssuerPrefix:
         if event.seq <= self.applied:
             raise ValueError("change predates the verified baseline")
 
-        # Exact keyed denial can commit while issuer-prefix coverage is held.
+        # Durably prepare the authenticated event and keyed-stop reference
+        # together, even while issuer-prefix coverage is held.
         local, stop = local.stop(event.key, event.hash, event.lifetime)
         state = replace(self, received=self.received + ((event, stop),))
         for change, _ in sorted(state.received, key=lambda pair: pair[0].seq):
@@ -301,12 +395,46 @@ class IssuerPrefix:
     def covered(self):
         return not self.forked and all(event.seq <= self.applied for event, _ in self.received)
 
-    def acknowledge(self, event, local):
+    def prepare_position(self, event, local):
         stop = next((stop for known, stop in self.received if known == event), None)
-        if (stop is None or self.forked or event.seq > self.applied
-                or event.seq > self.acknowledged + 1 or local.status(stop) != "acknowledged"):
+        if stop is None or self.forked:
+            raise ValueError("issuer event has no usable local preparation")
+        denial = local.confirmed_receipt(stop)
+        return IssuerPosition(local.term, event.stream, event.seq, event.previous,
+                              event.hash, denial.commitment)
+
+    def publish_position(self, event, local, registry, publisher, *, reachable=True):
+        position = self.prepare_position(event, local)
+        try:
+            registry, receipt = registry.confirm_issuer_position(
+                position, publisher, self, local, reachable=reachable)
+        except IssuerPositionConflict:
+            return replace(self, forked=True), registry, None
+        return self, registry, receipt
+
+    def confirm_position(self, event, local, receipt):
+        position = self.prepare_position(event, local)
+        if (not isinstance(receipt, IssuerPositionReceipt) or receipt.position != position
+                or receipt != IssuerPositionReceipt.issue(position, receipt.publisher, local.anchor)
+                or event.seq > self.applied):
+            raise ValueError("issuer position confirmation does not match")
+        if receipt in self.confirmations:
+            return self
+        confirmed = self.confirmations[-1].position.seq if self.confirmations else self.acknowledged
+        if event.seq != confirmed + 1:
+            raise ValueError("issuer confirmation is not next")
+        return replace(self, confirmations=self.confirmations + (receipt,))
+
+    def acknowledge(self, event, local):
+        position = self.prepare_position(event, local)
+        # Confirmations survive a proven clean turnover with their original term.
+        confirmed = any(receipt.position == replace(position, term=receipt.position.term)
+                        for receipt in self.confirmations)
+        if event.seq > self.applied or event.seq > self.acknowledged + 1 or not confirmed:
             raise ValueError("issuer acknowledgement pending")
-        return replace(self, acknowledged=max(self.acknowledged, event.seq))
+        if event.seq <= self.acknowledged:
+            return self
+        return replace(self, acknowledged=event.seq)
 
     def admit_frame(self, frame, local):
         return frame.admit(local) if self.covered() else None
@@ -321,7 +449,9 @@ def issuer_prefix_cases():
     earlier = IssuerChange(upstream.stream, 10, upstream.chain, "build/earlier")
     later = IssuerChange(upstream.stream, 11, earlier.hash, "build/later")
     local = Journal(1, "adopted")
-    floor = Floor(1, 10, local.anchor, "live-store")
+    floor = IssuerRegistry(1, 10, local.anchor, "live-store",
+                           baselines=((upstream.stream, upstream.applied, upstream.chain),
+                                      (unaffected.stream, unaffected.applied, unaffected.chain)))
     waiting_frame = Frame(earlier.key, local.term)
     people_frame = Frame("people/key", local.term)
     assert upstream.admit_frame(waiting_frame, local) and upstream.exact_count(local, [earlier.key]) == 1
@@ -348,6 +478,8 @@ def issuer_prefix_cases():
     local = local.confirm(receipt)
     rejects(ValueError, gap.acknowledge, later, local)  # local floor is ahead of issuer prefix
 
+    rejects(ValueError, gap.publish_position, later, local, floor, floor.publisher)
+
     contiguous, local = gap.ingest(earlier, local, verified=True)
     assert contiguous.covered() and contiguous.applied == 11 and contiguous.chain == later.hash
     assert not local.active(earlier.key) and contiguous.admit_frame(waiting_frame, local) is None
@@ -356,9 +488,143 @@ def issuer_prefix_cases():
     floor, receipt = floor.append(local.entries[-1], floor.publisher)
     rejects(ValueError, contiguous.acknowledge, earlier, local)  # durable confirmation still pending
     local = local.confirm(receipt)
-    rejects(ValueError, contiguous.acknowledge, later, local)  # upstream order still matters
+    contiguous, floor, first_result = contiguous.publish_position(earlier, local, floor, floor.publisher)
+    contiguous, floor, next_result = contiguous.publish_position(later, local, floor, floor.publisher)
+    rejects(ValueError, contiguous.confirm_position, later, local, next_result)
+    contiguous = contiguous.confirm_position(earlier, local, first_result)
+    contiguous = contiguous.confirm_position(later, local, next_result)
+    rejects(ValueError, contiguous.acknowledge, later, local)  # even with both results persisted
     acked = contiguous.acknowledge(earlier, local).acknowledge(later, local)
-    assert acked.acknowledged == 11 and acked.acknowledge(later, local) == acked
+    assert acked.acknowledged == 11 and acked.acknowledge(later, local) is acked
+    assert unaffected.acknowledged == 4 and unaffected.exact_count(local, ["people/key"]) == 1
+
+
+def reused_issuer_denial_cases():
+    upstream = IssuerPrefix(("build", "revocations", "fixture-installation"), 9, "signed-baseline", 9)
+    first = IssuerChange(upstream.stream, 10, upstream.chain, "build/key", signed_envelope="signed-10")
+    second = replace(first, seq=11, previous=first.hash, signed_envelope="signed-11")
+    local = Journal(1, "adopted")
+    registry = IssuerRegistry(1, 10, local.anchor, "live-store",
+                              baselines=((upstream.stream, 9, upstream.chain),))
+    local, stop = local.stop(first.key, "local-admin")
+    registry, denial = registry.append(stop, registry.publisher)
+    local = local.confirm(denial)
+    blocked = Frame(first.key, local.term)
+
+    durable, unchanged = upstream.ingest(first, local, verified=True)
+    assert unchanged is local and durable.received == ((first, stop),)
+    assert durable.ingest(first, local, verified=True) == (durable, local)
+    assert stop.request == "local-admin" and stop.request != first.hash
+    position = durable.prepare_position(first, local)
+    assert position.denial_commitment == denial.commitment
+    assert local.status(stop) == "acknowledged" and durable.acknowledged == 9
+    rejects(ValueError, durable.acknowledge, first, local)
+    rejects(ValueError, durable.confirm_position, first, local, denial)
+    rejects(ValueError, durable.publish_position, first, local,
+            replace(registry, entries=()), registry.publisher)
+    rejects(ValueError, registry.confirm_issuer_position, position, registry.publisher, upstream, local)
+
+    # Another real floor receipt, including another lifetime of this key, cannot substitute.
+    other, other_stop = local.stop(first.key, "another-admin", first.lifetime + 1)
+    other_registry, other_denial = registry.append(other_stop, registry.publisher)
+    other = other.confirm(other_denial)
+    rejects(ValueError, other_registry.confirm_issuer_position,
+            replace(position, denial_commitment=other_denial.commitment),
+            registry.publisher, durable, other)
+    issuer, stream, installation = first.stream
+    for bad in (
+        replace(position, stream=(issuer, "other-stream", installation)),
+        replace(position, stream=(issuer, stream, "other-installation")),
+        replace(position, stream=("other-issuer", stream, installation)),
+        replace(position, event_digest=second.hash),
+        replace(position, term=registry.term + 1),
+    ):
+        rejects(ValueError, registry.confirm_issuer_position, bad, registry.publisher, durable, local)
+    rejects(ValueError, durable.publish_position, first, local, registry, registry.publisher + 1)
+    rejects(ValueError, durable.publish_position, first, local, replace(registry, open=False), registry.publisher)
+    rejects(TimeoutError, durable.publish_position, first, local, registry, registry.publisher, reachable=False)
+    assert durable.acknowledged == 9 and registry.positions == ()
+    assert durable.admit_frame(blocked, local) is None and local.active(first.key, first.lifetime + 1)
+
+    # The registry commits before the adapter loses its response. Reload only
+    # the durable local image after the modeled adapter restart.
+    _, registry, _ = durable.publish_position(first, local, registry, registry.publisher)
+    assert len(registry.positions) == 1 and durable.acknowledged == 9
+    restarted, local = deepcopy((durable, local))
+    assert restarted.confirmations == () and restarted.admit_frame(blocked, local) is None
+    proof = registry.read_issuer_position(position, registry.publisher)
+    assert proof == registry.positions[0]
+    rejects(IssuerPositionConflict, registry.read_issuer_position,
+            replace(position, event_digest=second.hash), registry.publisher)
+    repair = registry.claim_repair(local, StartProof("live-store", True, True, True, True))
+    rejects(ValueError, repair.read_issuer_position, position, registry.publisher)
+    assert repair.read_issuer_position(position, repair.publisher) == proof
+    assert restarted.publish_position(first, local, registry, registry.publisher) == (restarted, registry, proof)
+    rejects(ValueError, restarted.acknowledge, first, local)
+    rejects(ValueError, restarted.confirm_position, first, local, replace(proof, signature="unverified"))
+    rejects(ValueError, restarted.confirm_position, first, local,
+            IssuerPositionReceipt.issue(position, registry.publisher, "other-registry"))
+    confirmed = restarted.confirm_position(first, local, proof)
+    assert confirmed.acknowledged == 9 and confirmed.confirm_position(first, local, proof) is confirmed
+    ten = confirmed.acknowledge(first, local)
+    assert ten.acknowledged == 10 and ten.acknowledge(first, local) is ten
+    assert ten.ingest(first, local, verified=True) == (ten, local)
+
+    # A divergent signed event at 10 holds at ingress, and the independent
+    # registry detects the same fork from a separately prepared local view.
+    fork = replace(first, signed_envelope="forked-10")
+    held, unchanged = ten.ingest(fork, local, verified=True)
+    assert held.forked and not held.covered() and unchanged is local
+    rejects(ValueError, held.acknowledge, first, local)
+    divergent, _ = upstream.ingest(fork, local, verified=True)
+    held, same_registry, result = divergent.publish_position(fork, local, registry, registry.publisher)
+    assert held.forked and not held.covered() and same_registry is registry and result is None
+    wrong_parent = replace(second, previous="wrong-issuer-predecessor")
+    held, unchanged = ten.ingest(wrong_parent, local, verified=True)
+    assert held.forked and not held.covered() and unchanged is local
+    wrong_baseline = replace(upstream, chain="wrong-baseline")
+    wrong_first = replace(first, previous=wrong_baseline.chain)
+    bad_prefix, _ = wrong_baseline.ingest(wrong_first, local, verified=True)
+    at_baseline = replace(registry, positions=())
+    held, same_registry, result = bad_prefix.publish_position(
+        wrong_first, local, at_baseline, at_baseline.publisher)
+    assert held.forked and not held.covered() and same_registry is at_baseline and result is None
+
+    eleven_pending, unchanged = ten.ingest(second, local, verified=True)
+    assert unchanged is local and eleven_pending.applied == 11 and eleven_pending.acknowledged == 10
+    rejects(ValueError, eleven_pending.acknowledge, second, local)
+    rejects(ValueError, eleven_pending.confirm_position, second, local, proof)
+    eleven_pending, registry, next_proof = eleven_pending.publish_position(second, local, registry, registry.publisher)
+    assert next_proof.position.denial_commitment == proof.position.denial_commitment
+    assert next_proof.position.previous == proof.position.event_digest
+    assert next_proof.position.event_digest == second.hash and next_proof != proof
+    rejects(ValueError, eleven_pending.acknowledge, second, local)
+    assert eleven_pending.admit_frame(blocked, local) is None
+    eleven = eleven_pending.confirm_position(second, local, next_proof).acknowledge(second, local)
+    assert eleven.acknowledged == 11 and eleven.acknowledge(second, local) is eleven
+    assert eleven.ingest(second, local, verified=True) == (eleven, local)
+    assert eleven.publish_position(second, local, registry, registry.publisher) == (eleven, registry, next_proof)
+    assert eleven.confirmations == registry.positions == (proof, next_proof)
+    assert [receipt.position.seq for receipt in registry.positions] == [10, 11]
+    assert local.entries == registry.entries == (stop,) and local.receipts == (denial,)
+    assert eleven.admit_frame(blocked, local) is None
+
+    # The signed source checkpoint includes the confirmed issuer prefix. Its
+    # successor retries acknowledgement with the original receipts and denials.
+    source = digest(eleven.stream, eleven.applied, eleven.chain,
+                    [r.signature for r in eleven.confirmations])
+    sealed = replace(registry, fenced=True).close(local, 1, registry.chain, registry.entry_root, source)
+    assert sealed.permits_open_from_checkpoint(source)
+    assert not sealed.permits_open_from_checkpoint("missing-issuer-confirmation")
+    successor = replace(registry, term=registry.term + 1, publisher=registry.publisher + 1)
+    recovered_view = replace(local, term=successor.term)
+    retry = eleven.prepare_position(second, recovered_view)
+    assert retry.term != next_proof.position.term
+    assert successor.read_issuer_position(retry, successor.publisher) == next_proof
+    assert eleven.acknowledge(second, recovered_view) is eleven
+    rejects(ValueError, successor.read_issuer_position, retry, registry.publisher)
+    rejects(IssuerPositionConflict, successor.read_issuer_position,
+            replace(retry, event_digest="different-event"), successor.publisher)
 
 
 @dataclass(frozen=True)
@@ -492,13 +758,33 @@ def decision(positive, additional, admitted_veto, due, covered):
 
 
 @dataclass(frozen=True)
+class CompiledActionBinding:
+    stable_id: str
+
+    def application_key(self, subject, canonical_gate, epoch):
+        # Every obligated action compiles the same one-shot rule.
+        return (subject, self.stable_id, canonical_gate, epoch)
+
+
+def compile_action_binding(action, stable_id):
+    if "obligation" in action:
+        return CompiledActionBinding(stable_id)
+    return None
+
+
+@dataclass(frozen=True)
 class Obligation:
-    action_instance: str
+    subject: str
+    action_binding: CompiledActionBinding
     scope: str
     gate: str
     epoch: int
     policy: str
     workload: str
+
+    @property
+    def application_key(self):
+        return self.action_binding.application_key(self.subject, self.gate, self.epoch)
 
 
 @dataclass(frozen=True)
@@ -506,6 +792,11 @@ class Decision:
     obligation: Obligation
     outcome: str
     observations: tuple
+
+    @property
+    def seal(self):
+        # Stand-in for the commitment carried by a verified signed decision.
+        return digest("decision", asdict(self))
 
     def permits(self, current, authorized):
         return authorized and self.obligation == current and self.outcome == "success"
@@ -521,13 +812,14 @@ def gate_cases():
             assert base == overlay == "failure"
         cases += 1
 
-    obligation = Obligation("release#1", "scope", "gate", 1, "policy", "artifact")
+    binding = CompiledActionBinding("binding#1")
+    obligation = Obligation("release#1", binding, "scope", "gate", 1, "policy", "artifact")
     accepted = Decision(obligation, "success", ("human:alice", "verifier:one"))
     assert accepted.permits(obligation, True)
     assert not accepted.permits(obligation, False)
     for field, value in (("epoch", 2), ("scope", "other"), ("gate", "other"),
                          ("workload", "next"), ("policy", "new"),
-                         ("action_instance", "release#2")):
+                         ("subject", "release#2"), ("action_binding", CompiledActionBinding("binding#2"))):
         assert not accepted.permits(replace(obligation, **{field: value}), True)
     assert accepted.observations == ("human:alice", "verifier:one")
 
@@ -662,12 +954,43 @@ def compile_deploy_fixture(source):
     return leaves
 
 
+def check_workflow_linkage(workflow):
+    """Check the worked subset, whose status declarations are all active."""
+    fixture_object(workflow, {"statuses", "initial"}, {"actions"})
+
+    def checked_states(states):
+        if (not isinstance(states, list)
+                or any(not isinstance(state, str) or not state for state in states)
+                or len(set(states)) != len(states)):
+            raise ValueError("invalid workflow state list")
+        return set(states)
+
+    declared = checked_states(workflow["statuses"])
+    if not isinstance(workflow["initial"], str) or workflow["initial"] not in declared:
+        raise ValueError("initial state must be declared")
+    actions = workflow.get("actions", {})
+    if not isinstance(actions, dict):
+        raise ValueError("invalid workflow actions")
+    for action in actions.values():
+        fixture_object(action, {"targets", "default"}, {"from", "guards", "effects", "obligation"})
+        targets = checked_states(action["targets"])
+        if not targets <= declared:
+            raise ValueError("target states must be declared")
+        if not isinstance(action["default"], str) or action["default"] not in targets:
+            raise ValueError("default destination must be a declared target")
+        if not checked_states(action.get("from", [])) <= declared:
+            raise ValueError("source states must be declared")
+
+
 def link_deploy_obligation(fragment, policy):
     """Check the published cross-node deployment binding against its two workflows."""
     fixture_object(fragment, {"types", "workflows", "edge_kinds"})
     subject = fragment["types"]["release"]
     subject_flow = fragment["workflows"][subject["workflow"]]
-    action = subject_flow["actions"]["deploy"]
+    obligated = [action for action in subject_flow["actions"].values() if "obligation" in action]
+    if len(obligated) != 1:
+        raise ValueError("worked subject requires one obligated action")
+    action, = obligated
     obligation = fixture_object(action["obligation"], {"policy", "gate", "workload_fields"})
     gate = fixture_object(obligation["gate"], {"relation"})
     relation = fragment["edge_kinds"].get(gate["relation"])
@@ -683,12 +1006,17 @@ def link_deploy_obligation(fragment, policy):
     if (fields != ["artifact_digest"] or artifact != {"type": "string", "required": True, "write": "create_only"}
             or artifact["required"] is not True):
         raise ValueError("unsealed workload")
-    outcome_actions = fragment["workflows"][gate_type["workflow"]]["actions"]
+    gate_flow = fragment["workflows"][gate_type["workflow"]]
+    outcome_actions = gate_flow["actions"]
     for outcome in ("on_success", "on_failure"):
         linked = outcome_actions.get(policy[outcome])
         if not linked or "obligation" in linked:
             raise ValueError("unbound gate outcome")
-    return subject["workflow"], gate_type["workflow"]
+    check_workflow_linkage(subject_flow)
+    check_workflow_linkage(gate_flow)
+    # The installed binding supplies this identity independently of the action name.
+    binding = compile_action_binding(action, stable_id="shipment-binding#1")
+    return subject["workflow"], gate_type["workflow"], binding
 
 
 def fixture_json(text, name):
@@ -697,7 +1025,27 @@ def fixture_json(text, name):
 
 def obligation_fixture_cases(text, policy):
     fragment = fixture_json(text, "deploy-obligation-example")
-    assert link_deploy_obligation(fragment, policy) == ("shipment", "assessment")
+    subject_workflow, gate_workflow, binding = link_deploy_obligation(fragment, policy)
+    assert (subject_workflow, gate_workflow) == ("shipment", "assessment")
+    action_name, = (name for name, action in fragment["workflows"][subject_workflow]["actions"].items()
+                    if "obligation" in action)
+    renamed = deepcopy(fragment)
+    actions = renamed["workflows"][subject_workflow]["actions"]
+    actions[f"{action_name}_renamed"] = actions.pop(action_name)
+    _, _, renamed_binding = link_deploy_obligation(renamed, policy)
+    assert binding == renamed_binding
+    assert compile_action_binding({"from": ["staged"], "targets": ["shipped"], "default": "shipped"},
+                                  stable_id="ordinary-binding") is None
+
+    no_initial = deepcopy(fragment)
+    del no_initial["workflows"][subject_workflow]["initial"]
+    rejects(ValueError, link_deploy_obligation, no_initial, policy)
+    bad_default = deepcopy(fragment)
+    deploy = bad_default["workflows"][subject_workflow]["actions"][action_name]
+    deploy["default"] = "undeclared"
+    rejects(ValueError, link_deploy_obligation, bad_default, policy)
+    deploy["default"] = "staged"
+    rejects(ValueError, link_deploy_obligation, bad_default, policy)
     for reason in ("gate policy mismatch", "unsealed workload", "unbound obligation relation", "unbound gate outcome"):
         broken = deepcopy(fragment)
         if reason == "gate policy mismatch":
@@ -721,8 +1069,9 @@ def obligation_fixture_cases(text, policy):
         del broken["types"]["release"]["fields"]["artifact_digest"][field]
         rejects(ValueError, link_deploy_obligation, broken, policy)
     broken = deepcopy(fragment)
-    del broken["workflows"]["shipment"]["actions"]["deploy"]["obligation"]["workload_fields"]
+    del broken["workflows"][subject_workflow]["actions"][action_name]["obligation"]["workload_fields"]
     rejects(ValueError, link_deploy_obligation, broken, policy)
+    return binding, renamed_binding
 
 
 @dataclass(frozen=True)
@@ -736,12 +1085,11 @@ class CreatedRelease:
 
     def workload_for(self, artifact):
         bound = self.obligation
-        return digest(bound.action_instance, bound.scope, bound.gate, bound.epoch,
-                      bound.policy, self.duty, artifact)
+        return digest(bound.application_key, bound.scope, bound.policy, self.duty, artifact)
 
 
-def create_release(author_credential, artifact, key, *, prior=None, subject_right=True,
-                   gate_right=True, proposed_gate=None):
+def create_release(author_credential, artifact, key, action_binding, *, prior=None,
+                   subject_right=True, gate_right=True, proposed_gate=None):
     """Exercise one relation-bound create and its original receipt."""
     if not subject_right or not gate_right or proposed_gate is not None:
         raise ValueError("unauthorized create or caller-selected gate")
@@ -752,36 +1100,40 @@ def create_release(author_credential, artifact, key, *, prior=None, subject_righ
         if prior.request != request:
             raise ValueError("conflicting replay")
         return prior
-    obligation = Obligation("release#1/deploy", "shipment-scope", "review#1", 1, "deploy_review", "")
+    obligation = Obligation("release#1", action_binding, "shipment-scope", "review#1",
+                            1, "deploy_review", "")
     created = CreatedRelease(request, (author_credential.actor, author_credential.sponsor), obligation)
     return replace(created, obligation=replace(obligation, workload=created.workload_for(artifact)))
 
 
 def require_target(obligation, bindings):
-    targets = [gate for action, gate in bindings if action == obligation.action_instance]
-    owners = [action for action, gate in bindings if gate == obligation.gate]
-    if targets != [obligation.gate] or owners != [obligation.action_instance]:
+    owner = (obligation.subject, obligation.action_binding.stable_id)
+    targets = [gate for source, gate in bindings if source == owner]
+    owners = [source for source, gate in bindings if gate == obligation.gate]
+    if targets != [obligation.gate] or owners != [owner]:
         raise ValueError("binding needs one exact target and one owner per gate epoch")
 
 
-def creation_fixture_cases(author, artifact):
-    created = create_release(author, artifact, "req-1")
+def creation_fixture_cases(author, artifact, binding):
+    created = create_release(author, artifact, "req-1", binding)
     bound = created.obligation
     assert (bound.gate, bound.epoch, bound.policy) == ("review#1", 1, "deploy_review")
     assert (created.state, created.observations, created.ceremonies) == ("pending", (), 0)
     assert created.duty == (author.actor, author.sponsor)
     assert bound.workload == created.workload_for(artifact)
     later_credential = replace(author, sponsor="reviewer-b")
-    assert create_release(later_credential, artifact, "req-1", prior=created) is created
-    rejects(ValueError, create_release, later_credential, "other", "req-1", prior=created)
-    rejects(ValueError, create_release, author, artifact, "req-1", prior=created, gate_right=False)
-    rejects(ValueError, create_release, author, None, "req-1")
-    rejects(ValueError, create_release, author, artifact, "req-1", subject_right=False)
-    rejects(ValueError, create_release, author, artifact, "req-1", proposed_gate="review#2")
-    pair = (bound.action_instance, bound.gate)
+    assert create_release(later_credential, artifact, "req-1", binding, prior=created) is created
+    rejects(ValueError, create_release, later_credential, "other", "req-1", binding, prior=created)
+    rejects(ValueError, create_release, author, artifact, "req-1", binding,
+            prior=created, gate_right=False)
+    rejects(ValueError, create_release, author, None, "req-1", binding)
+    rejects(ValueError, create_release, author, artifact, "req-1", binding, subject_right=False)
+    rejects(ValueError, create_release, author, artifact, "req-1", binding, proposed_gate="review#2")
+    owner = (bound.subject, bound.action_binding.stable_id)
+    pair = (owner, bound.gate)
     require_target(bound, (pair,))
-    wrong = (bound.action_instance, "review#2")
-    other_owner = ("release#2/deploy", bound.gate)
+    wrong = (owner, "review#2")
+    other_owner = (("release#2", bound.action_binding.stable_id), bound.gate)
     for bindings in ((), (wrong,), (pair, pair), (pair, wrong), (pair, other_owner)):
         rejects(ValueError, require_target, bound, bindings)
     assert not Decision(bound, created.state, ()).permits(bound, True)
@@ -872,19 +1224,106 @@ class VerifiedObservation:
     employment: str = ""
     memberships: tuple = ()
     consumed_presence: bool = False
+    payload_digest: str = "fixture-observation-payload"
 
 
-def apply_once(decision, target, actor, request_key, *, may_execute, receipt=None):
-    """Model one committed effect for this instance and its authorized replay."""
+@dataclass(frozen=True)
+class ApplicationReceipt:
+    application: tuple
+    workload: str
+    decision_seal: str
+    actor: str
+    request_key: str
+    result: str
+
+
+def apply_once(decision, target, actor, request_key, *, current, may_execute, ledger):
+    """One serialized commit against the current binding and authoritative ledger."""
     if not decision.permits(target, may_execute):
         raise ValueError("current right and exact successful decision required")
-    application = (target.action_instance, target.gate, target.epoch, target.workload)
-    result = (actor, request_key, application)
-    if receipt is None:
-        return result
-    if receipt != result:
+    application = target.application_key
+    for receipt in ledger:
+        if (receipt.actor, receipt.request_key) == (actor, request_key):
+            if (receipt.application, receipt.workload, receipt.decision_seal) != (
+                    application, target.workload, decision.seal):
+                raise ValueError("conflicting application replay")
+            return ledger, receipt
+    if target != current:
+        raise ValueError("fresh application requires current binding")
+    if any(receipt.application == application for receipt in ledger):
         raise ValueError("instance already consumed")
-    return receipt
+    effect = digest("effect", application, target.workload)
+    receipt = ApplicationReceipt(application, target.workload, decision.seal, actor, request_key, effect)
+    # The returned ledger publishes the effect result and its receipt together.
+    return ledger + (receipt,), receipt
+
+
+def replace_gate_binding(created, artifact, new_gate, *, approved):
+    bound = created.obligation
+    if not approved or new_gate == bound.gate:
+        raise ValueError("replacement requires protected approval and a fresh gate")
+    replacement = replace(created, obligation=replace(bound, gate=new_gate, epoch=1))
+    return replace(replacement.obligation, workload=replacement.workload_for(artifact))
+
+
+def consumption_cases(created, signed, artifact, renamed_binding):
+    bound = created.obligation
+    assert bound.application_key == (bound.subject, bound.action_binding.stable_id, bound.gate, 1)
+    renamed = replace(bound, action_binding=renamed_binding)
+    assert renamed == bound and signed.permits(renamed, True)
+    altered = replace(bound, workload=created.workload_for("sha256:other-artifact"))
+    assert not signed.permits(altered, True)
+    other_workload_success = replace(signed, obligation=altered)
+    assert other_workload_success.seal != signed.seal
+
+    for winner, loser in (("deploy-1", "deploy-2"), ("deploy-2", "deploy-1")):
+        # Both orderings of the two prepared requests recheck the same committed slot.
+        ledger, receipt = apply_once(signed, renamed, "operator", winner, current=bound,
+                                     may_execute=True, ledger=())
+        assert (receipt.application, receipt.workload, receipt.decision_seal) == (
+            bound.application_key, bound.workload, signed.seal)
+        unchanged, replay = apply_once(signed, bound, "operator", winner, current=bound,
+                                       may_execute=True, ledger=ledger)
+        assert unchanged is ledger and replay is receipt
+        rejects(ValueError, apply_once, signed, renamed, "operator", loser,
+                current=bound, may_execute=True, ledger=ledger)
+        rejects(ValueError, apply_once, signed, bound, "operator", winner,
+                current=bound, may_execute=False, ledger=ledger)
+        rejects(ValueError, apply_once, signed, altered, "operator", winner,
+                current=bound, may_execute=True, ledger=ledger)
+        rejects(ValueError, apply_once, other_workload_success, altered, "operator", winner,
+                current=altered, may_execute=True, ledger=ledger)
+        rejects(ValueError, apply_once, other_workload_success, altered, "operator", loser,
+                current=altered, may_execute=True, ledger=ledger)
+        assert ledger == (receipt,)
+
+        rejects(ValueError, replace_gate_binding, created, artifact, "review#2", approved=False)
+        new = replace_gate_binding(created, artifact, "review#2", approved=True)
+        assert new.epoch == bound.epoch == 1 and new.workload != bound.workload
+        assert new.application_key == (*bound.application_key[:2], "review#2", 1)
+        rejects(ValueError, apply_once, signed, new, "operator", loser,
+                current=new, may_execute=True, ledger=ledger)
+        rejects(ValueError, apply_once, signed, bound, "operator", loser,
+                current=new, may_execute=True, ledger=ledger)
+        rejects(ValueError, apply_once, signed, bound, "operator", loser,
+                current=new, may_execute=True, ledger=())
+        pending = Decision(new, "pending", ())
+        rejects(ValueError, apply_once, pending, new, "operator", loser,
+                current=new, may_execute=True, ledger=ledger)
+        fresh = Decision(new, "success", ("fresh:human-a", "fresh:human-b", "fresh:verifier"))
+        rejects(ValueError, apply_once, fresh, new, "operator", winner,
+                current=new, may_execute=True, ledger=ledger)
+        ledger, new_receipt = apply_once(fresh, new, "operator", loser, current=new,
+                                         may_execute=True, ledger=ledger)
+        assert ledger == (receipt, new_receipt)
+        assert (new_receipt.application, new_receipt.workload, new_receipt.decision_seal) == (
+            new.application_key, new.workload, fresh.seal)
+        assert new_receipt.result != receipt.result and fresh.seal != signed.seal
+        unchanged, replay = apply_once(signed, bound, "operator", winner, current=new,
+                                       may_execute=True, ledger=ledger)
+        assert unchanged is ledger and replay is receipt
+        rejects(ValueError, apply_once, signed, bound, "operator", winner,
+                current=new, may_execute=False, ledger=ledger)
 
 
 def eligible_vote(policy, leaf, vote, duty):
@@ -908,11 +1347,11 @@ def eligible_vote(policy, leaf, vote, duty):
 def deploy_fixture_cases(text):
     policy = fixture_json(text, "deploy-policy-example")["attestation_policies"]["deploy_review"]
     leaves = published_deploy_leaves(policy)
-    obligation_fixture_cases(text, policy)
+    binding, renamed_binding = obligation_fixture_cases(text, policy)
     mutations = deploy_policy_mutation_cases(policy)
     artifact = "sha256:fixture-artifact"
     author = Credential("agent-author", "human-author", frozenset({"shipment-scope"}))
-    created = creation_fixture_cases(author, artifact)
+    created = creation_fixture_cases(author, artifact, binding)
     duty = created.duty
 
     def keys(name, observations):
@@ -924,6 +1363,28 @@ def deploy_fixture_cases(text):
     def settle(*observations, admitted_veto=False):
         return decision(quorum("human_approval", observations), quorum("verification", observations),
                         admitted_veto or quorum("veto", observations), due=False, covered=True)
+
+    def admit(state, target, vote):
+        if target != state.obligation:
+            raise ValueError("wrong gate epoch or obligation")
+        statement = policy["statements"][vote.statement]
+        group = statement.get("exclusive_group")
+        # This state holds one gate epoch. Use the executing actor for the
+        # group fence, independent of the per-leaf counted identity.
+        for known, result in state.observations:
+            if vote.actor != known.actor:
+                continue
+            if vote == known:
+                return state, result
+            if vote.statement == known.statement:
+                raise ValueError("conflicting observation payload")
+            known_group = policy["statements"][known.statement].get("exclusive_group")
+            if group is not None and group == known_group:
+                raise ValueError("conflicting exclusive-group statement")
+        if state.state != "pending" or not any(eligible_vote(policy, leaf, vote, duty) for leaf in leaves.values()):
+            raise ValueError("observation not admissible")
+        result = settle(*(known for known, _ in state.observations), vote)
+        return replace(state, state=result, observations=state.observations + ((vote, result),)), result
 
     a = VerifiedObservation("reviewer-a", "human", "people_idp", "approve", "reviewer-a",
                             employment="current", consumed_presence=True)
@@ -955,17 +1416,227 @@ def deploy_fixture_cases(text):
     assert settle(a, b, ci, replace(fail, memberships=()), admitted_veto=admitted) == "failure"
 
     bound = created.obligation
-    released = Decision(bound, outcome, (a, b, ci))
+    pending, first_result = admit(created, bound, ci)
+    assert pending.state == first_result == "pending" and pending.observations == ((ci, "pending"),)
+    assert admit(pending, bound, ci) == (pending, first_result)
+    for opposite in (replace(ci, statement="ci_fail"),
+                     replace(ci, statement="ci_fail", count_key="different-count-key")):
+        assert eligible_vote(policy, leaves["veto"], opposite, duty)
+        rejects(ValueError, admit, pending, bound, opposite)
+    rejects(ValueError, admit, pending, bound, replace(ci, payload_digest="changed-payload"))
+    rejects(ValueError, admit, pending, bound, replace(fail, memberships=()))
+    for other in (replace(bound, gate="review#2"), replace(bound, epoch=2)):
+        rejects(ValueError, admit, pending, other, fail)
+        fresh = replace(created, obligation=other)
+        assert admit(fresh, other, replace(ci, statement="ci_fail"))[1] == "failure"
+    assert pending.state == "pending" and pending.observations == ((ci, "pending"),)
+
+    failed, veto_result = admit(pending, bound, fail)
+    assert failed.state == veto_result == "failure"
+    assert failed.observations == ((ci, "pending"), (fail, "failure"))
+    assert admit(failed, bound, ci) == (failed, first_result)
+    assert admit(failed, bound, fail) == (failed, veto_result)
+    rejects(ValueError, admit, failed, bound, a)
+    # A verifier sharing a counted key still has a distinct group identity.
+    assert admit(pending, bound, replace(fail, count_key=ci.count_key))[1] == "failure"
+
+    successful = created
+    for vote in (a, b, ci):
+        successful, result = admit(successful, bound, vote)
+    assert successful.state == result == outcome == "success"
+    released = Decision(bound, outcome, tuple(vote for vote, _ in successful.observations))
     assert released.permits(bound, True) and not released.permits(bound, False)
-    altered = replace(bound, workload=created.workload_for("sha256:other-artifact"))
-    assert not released.permits(altered, True)
-    receipt = apply_once(released, bound, "operator", "deploy-1", may_execute=True)
-    assert apply_once(released, bound, "operator", "deploy-1", receipt=receipt, may_execute=True) is receipt
-    rejects(ValueError, apply_once, released, bound, "operator", "deploy-2", receipt=receipt, may_execute=True)
-    rejects(ValueError, apply_once, released, altered, "operator", "deploy-1", receipt=receipt, may_execute=True)
-    rejects(ValueError, apply_once, released, bound, "operator", "deploy-1", may_execute=False, receipt=receipt)
+    consumption_cases(created, released, artifact, renamed_binding)
     session_cases(released, leaves["human_approval"])
     return mutations
+
+
+@dataclass(frozen=True)
+class ExpiryReservation:
+    stop_receipt: str | None = None
+    floor_confirmed: bool = False
+    acknowledgement_pending: bool = False
+
+    @property
+    def unused(self):
+        return (self.stop_receipt is None and not self.floor_confirmed
+                and not self.acknowledgement_pending)
+
+
+@dataclass(frozen=True)
+class ExpiringSession:
+    issuance: int
+    expires_at: int
+    normal: ExpiryReservation | None = ExpiryReservation()
+    incident: ExpiryReservation | None = ExpiryReservation()
+
+
+@dataclass(frozen=True)
+class ExpiryProof:
+    now: int
+    through: int
+    clock_authenticated: bool
+    cutoff_authenticated: bool
+    # None means unknown. Each complete inventory lists (issuance, slot, duty).
+    local_holds: frozenset | None
+    independent_holds: frozenset | None
+    witness_holds: frozenset | None
+
+
+@dataclass(frozen=True)
+class ExpiryState:
+    capacity: int
+    now: int = 0
+    cutoff: int = 0
+    issued_through: int = 0
+    sessions: tuple = ()
+
+    @property
+    def slots(self):
+        return {(session.issuance, slot): reservation
+                for session in self.sessions for slot in ("normal", "incident")
+                if (reservation := getattr(session, slot)) is not None}
+
+    def issue(self, expires_at):
+        if expires_at <= self.now or len(self.slots) + 2 > self.capacity:
+            raise ValueError("expiry or reservation capacity")
+        session = ExpiringSession(self.issued_through + 1, expires_at)
+        return replace(self, issued_through=session.issuance,
+                       sessions=self.sessions + (session,)), session
+
+    def admits(self, session, now, *, authenticated):
+        row = next((row for row in self.sessions if row.issuance == session.issuance), None)
+        return (authenticated and row is not None and row.expires_at == session.expires_at
+                and self.now <= now < row.expires_at and row.issuance > self.cutoff
+                and row.normal is not None and row.normal.unused)
+
+    def incident_clear(self, issuance):
+        incident = self.slots.get((issuance, "incident"))
+        return incident is not None and incident.unused
+
+    def stop(self, issuance, slot, receipt, *, verified):
+        reservation = self.slots.get((issuance, slot))
+        if not verified or not receipt or reservation is None:
+            raise ValueError("stop requires verified authority and a retained slot")
+        if reservation.stop_receipt == receipt:
+            return self
+        if not reservation.unused:
+            raise ValueError("stop slot already populated")
+        rows = tuple(replace(row, **{slot: ExpiryReservation(receipt)}) if row.issuance == issuance
+                     else row for row in self.sessions)
+        return replace(self, sessions=rows)
+
+    def retire_unused(self, proof):
+        inventories = (proof.local_holds, proof.independent_holds, proof.witness_holds)
+        if (not proof.clock_authenticated or not proof.cutoff_authenticated
+                or proof.now < self.now or not self.cutoff <= proof.through <= self.issued_through
+                or any(inventory is None for inventory in inventories)
+                or any(row.issuance <= proof.through and proof.now < row.expires_at
+                       for row in self.sessions)):
+            raise ValueError("permanent expiry or complete retention unproved")
+        blocked = {(issuance, slot) for inventory in inventories for issuance, slot, _ in inventory}
+        retired = []
+        for row in self.sessions:
+            if row.issuance <= proof.through:
+                releasable = {slot: None for slot in ("normal", "incident")
+                              if (reservation := getattr(row, slot)) is not None and reservation.unused
+                              and (row.issuance, slot) not in blocked}
+                row = replace(row, **releasable)
+            if row.normal is not None or row.incident is not None:
+                retired.append(row)
+        # This issuance cutoff establishes inadmissibility. Stop entries retain their own
+        # floor confirmation, acknowledgement, tombstone and replay requirements.
+        return replace(self, now=proof.now, cutoff=proof.through, sessions=tuple(retired))
+
+    @property
+    def checkpoint(self):
+        # Stand-in for the independently verified current checkpoint on restart.
+        return digest("expiry-state", asdict(self))
+
+    def restart(self, verified_checkpoint):
+        if self.checkpoint != verified_checkpoint:
+            raise ValueError("restart differs from current expiry checkpoint")
+        return deepcopy(self)
+
+
+def natural_expiry_cases():
+    state, voter = ExpiryState(capacity=4).issue(expires_at=1)
+    state, interrupted = state.issue(expires_at=1)
+    assert state.admits(voter, 0, authenticated=True)
+    assert not state.admits(voter, 0, authenticated=False)
+    state = state.stop(interrupted.issuance, "normal", "interrupted-append", verified=True)
+    stale = state
+    # The default witnesses can outlive the voter session and need its incident fact.
+    actions = frozenset({(voter.issuance, "incident", "pending-action"),
+                         (voter.issuance, "incident", "settled-but-unexecuted-action")})
+    recovery = frozenset({(voter.issuance, "incident", "recovery")})
+    audit = frozenset({(voter.issuance, "incident", "audit")})
+    proof = ExpiryProof(now=1, through=interrupted.issuance, clock_authenticated=True,
+                        cutoff_authenticated=True, local_holds=recovery, independent_holds=audit,
+                        witness_holds=actions)
+    for unproved in (replace(proof, now=0), replace(proof, through=proof.through + 1),
+                     replace(proof, clock_authenticated=False), replace(proof, cutoff_authenticated=False),
+                     replace(proof, local_holds=None), replace(proof, independent_holds=None),
+                     replace(proof, witness_holds=None)):
+        rejects(ValueError, state.retire_unused, unproved)
+    for field in ("local_holds", "independent_holds", "witness_holds"):
+        held = getattr(proof, field) | {(voter.issuance, "normal", "retained-reference")}
+        assert (voter.issuance, "normal") in state.retire_unused(replace(proof, **{field: held})).slots
+
+    pending_key = (interrupted.issuance, "normal")
+    unconfirmed = state.slots[pending_key]
+    ack_pending = replace(unconfirmed, floor_confirmed=True, acknowledgement_pending=True)
+    ack_state = replace(state, sessions=(state.sessions[0], replace(state.sessions[1], normal=ack_pending)))
+    assert ack_state.retire_unused(proof).slots[pending_key] == ack_pending
+
+    state = state.retire_unused(proof)
+    persistent_slots = {(voter.issuance, "incident"): ExpiryReservation(), pending_key: unconfirmed}
+    assert state.slots == persistent_slots
+    assert state.incident_clear(voter.issuance)
+    assert not state.admits(voter, 1, authenticated=True)
+    assert not state.admits(voter, 0, authenticated=True)
+    rejects(ValueError, stale.restart, state.checkpoint)
+    rejects(ValueError, state.retire_unused, replace(proof, now=0))
+    rejects(ValueError, state.retire_unused, replace(proof, through=proof.through - 1))
+
+    # Repeated issue/expiry cycles contain no stop operation.
+    for instant in range(2, 26):
+        full, fresh = state.issue(expires_at=instant)
+        assert fresh.issuance == state.issued_through + 1 > state.cutoff
+        assert len(full.slots) == full.capacity == 4
+        assert full.admits(fresh, instant - 1, authenticated=True)
+        rejects(ValueError, full.issue, instant + 1)
+        proof = replace(proof, now=instant, through=fresh.issuance)
+        state = full.retire_unused(proof)
+        assert state.slots == persistent_slots
+        restored = state.restart(state.checkpoint)
+        assert restored.restart(state.checkpoint).retire_unused(proof) == state
+        assert not restored.admits(fresh, instant, authenticated=True)
+        assert not restored.admits(fresh, instant - 1, authenticated=True)
+        assert not restored.admits(voter, 0, authenticated=True)
+        state = restored
+
+    rejects(ValueError, state.retire_unused, replace(proof, now=state.now - 1))
+    no_holds = replace(proof, local_holds=frozenset(), independent_holds=frozenset(),
+                       witness_holds=frozenset())
+    for action in actions:
+        assert state.retire_unused(replace(no_holds, witness_holds=frozenset({action}))).incident_clear(
+            voter.issuance)
+    for field, holds in (("local_holds", recovery), ("independent_holds", audit)):
+        assert state.retire_unused(replace(no_holds, **{field: holds})).incident_clear(voter.issuance)
+    assert state.retire_unused(no_holds).slots == {pending_key: unconfirmed}
+
+    full, last = state.issue(expires_at=state.now + 1)
+    assert len(full.slots) == full.capacity and full.incident_clear(voter.issuance)
+    rejects(ValueError, full.stop, voter.issuance, "incident", "late-incident", verified=False)
+    stopped = full.stop(voter.issuance, "incident", "late-incident", verified=True)
+    assert stopped.stop(voter.issuance, "incident", "late-incident", verified=True) is stopped
+    assert len(stopped.slots) == full.capacity and not stopped.incident_clear(voter.issuance)
+    assert stopped.slots[(voter.issuance, "incident")].stop_receipt == "late-incident"
+    expired = stopped.retire_unused(replace(no_holds, now=last.expires_at, through=last.issuance))
+    assert expired.slots == {key: stopped.slots[key] for key in persistent_slots}
+    assert expired.restart(expired.checkpoint) == expired
+    return 24
 
 
 def main():
@@ -973,10 +1644,13 @@ def main():
     main_spec = Path(sys.argv[1]) if len(sys.argv) > 1 else integrated_spec
     mutations = deploy_fixture_cases(main_spec.read_text())
     print(f"PASS published deploy observations, sealed workload and author duty ({mutations} policy mutations)")
+    print("PASS synthetic exclusive-group admission, same-actor refusal, distinct-verifier veto and exact replay")
     print("PASS synthetic host create/replay, exact obligation target, one-shot deploy and zero instance ceremonies")
     print("PASS synthetic consumed vote across expiry, logout and clean turnover, verified stops and sealed history")
     issuer_prefix_cases()
     print("PASS synthetic issuer gap, keyed denial, unaffected coverage and ordered full acknowledgement")
+    reused_issuer_denial_cases()
+    print("PASS synthetic reused denial, independent issuer positions 9 -> 10 -> 11, readback and fork hold")
     floor_cases()
     print("PASS synthetic local denial, ordered floor append/confirmation, outages, repair and exact clean close")
     recertification_cases()
@@ -985,6 +1659,11 @@ def main():
     print("PASS synthetic credential ceiling, sponsor and live group intersection")
     cases = gate_cases()
     print(f"PASS synthetic gate snapshot, continuity and {cases} release implication cases")
+
+    print("PASS synthetic stable binding consumption, gate replacement and worked workflow linkage")
+    cycles = natural_expiry_cases()
+    print(f"PASS synthetic natural expiry ({cycles} cycles, zero churn stops, 4 reserved slots), "
+          "pinned incident, interrupted outbox, verified clock and restart")
 
 
 if __name__ == "__main__":

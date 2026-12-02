@@ -159,3 +159,33 @@ The seven reviewers received `4abb7a46a79383b19a6e0cbf78b9ebff70302ecc`, tree `5
 **Carbon m1.** Accept. The Edition-2 prose uses the schema's `guarded_subject_author`, `timeout.disposition` and `timeout.action`. The translator handles the predecessor spellings.
 
 **Round 3 gate.** Three CLEAR and four HOLD on one pin, with zero blockers, five reviewer-reported majors (including the shared logout finding), fourteen minors and one nonblocking deployment notice. No product decision prevents the next design vote. Runtime acceptance, two-engine performance, recovery on real storage and the live switch remain NOT_RUN.
+
+## Round 4
+
+The candidate was `a716eb961f8820838e3b2dfeeb7822158181eda6`, tree `78f9597d6818b38803502c6edd0036c51f9b98d7`, parent `4abb7a46a79383b19a6e0cbf78b9ebff70302ecc`, production base `b399c38266d1a44269cfe91c931d70084df59c9c`. Reports are under `/tmp/plug-generalized-ontology-reviews-49864471/round-4`. The initial prompt omitted its candidate and tree. The qualification receipt supplied both. The lead clarified them explicitly and checked each returned report against them. The qualification receipt SHA-256 is `b69e72d93a6bf6adcbd5b5c3d3860c9896428ce7c2c3c5b371b1f96f5cbb813f`, and the pin clarification SHA-256 is `d3bce3eb4e69cba6b89de5a23944f1c53b68ac0b77c28da58cfa62005fb8485e`.
+
+| Reviewer | Blockers | Majors | Minors | Open decisions | Verdict and report SHA-256 |
+|---|---:|---:|---:|---:|---|
+| Opus | 0 | 0 | 3 | 0 | CLEAR. `e1165bae9fbdd34f2399b8fc3aba556e323046563593f0ce3c872d7ccef09dc9` |
+| Neon | 0 | 0 | 0 | 0 | CLEAR. `b555a8b1ca03a3ae81dbd967c49d7d60c1747d862ea004f492c80f68c9d50509` |
+| Astra | 0 | 1 | 1 | 0 | HOLD. `3f9748b5f5bc9fd99e516466109321b086d437c719640507ef17ee0a38fb7390` |
+| Fable | 0 | 0 | 4 | 0 | CLEAR. `953087b3c97e10c809f4cbe33b83c364ad40a957daf53ae64f400cac358462f4` |
+| Carbon | 0 | 0 | 0 | 0 | CLEAR. `812a8d42831230aa7e36d9c74ad25ba33ac80ada561f2ca48e14fb5f4a338a0a` |
+| Sol | 0 | 2 | 2 | 0 | HOLD. `cdcb3d124b52d988b7dfc4b89d96027a0761c281e86c3ed88b10a41408c6cc71` |
+| Sonnet | 0 | 0 | 3 | 0 | CLEAR. `3d85f9ec98c84263400bdbf6ef24fa5491e4199bcf9c8312218ee0858aa4a3ed` |
+
+**Astra M1.** Accept. The Round 4 model deduplicates a local stop by key/lifetime. An issuer can later describe that same denial at a new signed sequence. The prior floor receipt proves the key is denied but cannot authenticate the later issuer event. Authority §§3/5 and Storage M3 require separate independent confirmation of each distinct position, durable local confirmation, ordered release, exact replay after response loss and recovery of both prefixes. The keyed denial remains effective throughout. A fork holds coverage.
+
+**Astra m1.** Accept. Admission of a statement in an exclusive group must check the original actor, gate and epoch before settlement. Require opposite classes from one verifier to conflict and another eligible verifier's adverse statement to veto a pending action.
+
+**Opus m1–m3 and Neon.** CP7 permits a finite set of write methods. V1 declares its scoped create permit for both subject and gate and checks the CP7-only refusal. At settlement and later action D checks the hard expiry of the actual CI credential at equality. A renewed credential cannot inherit a vote. B0, S6a, S6b and S7 have named allocation-receipt consumers for validate/replay/history/restore. Require both receipt codecs and a damaged private allocation control on each engine. Neon closed all 28 prior findings.
+
+**Sol M1 and m1.** Accept. Every obligation compiles to one application per canonical subject, stable action instance, gate ref and epoch. Thus a new gate at epoch 1 cannot collide with the old gate at epoch 1. Require fresh approval on protected replacement and preserve authorized replay of the original consumption. The rule applies after renaming. The constructor's workflow must also have a declared initial state and an active default in its declared targets.
+
+**Sol M2 and m2.** Accept. Empty normal-session reservations can retire against an independently authenticated permanent-expiry cutoff. An empty incident reservation has additional witness, audit and recovery holds. Populated unconfirmed entries retain their space. Add natural-expiry churn and restart to F alongside logout churn. The predecessor's marked direct CLI refuses after obtaining a lease. The pre-lease check is a successor requirement with an under-lease recheck if the mark changes.
+
+**Fable m1–m4.** Keep one final class per verifier in the worked exclusive group. An alternate policy may admit same-verifier reruns while pending by omitting the group. A different verifier can veto the worked policy while pending. Refuse deputy-created obligated subjects in the first I profile. The direct host constructor retains the actual caller. A CI credential's hard expiry withdraws its positive. Ordinary session-only expiry preserves a default consumed proof. A replacement long-lived credential cannot substitute for a recorded source. The edition has no separate statement TTL.
+
+**Sonnet m1–m3.** Remove the undeclared evidence TTL. Condition unclean same-store repair on a qualified continuity adapter and require reconstitution or quarantine on the minimum profile. Reject a live-session requirement on a sessionless route. Require a reachable protected writer and explicit scoped field right for nonidentity protected fields. Carbon closed all prior findings and raised none.
+
+**Round 4 gate.** Five CLEAR and two HOLD. Three substantive majors, zero blockers and zero open product decisions on the same revision. Continue the design review. Runtime, performance, native recovery, external verifier/issuer and activation remain NOT_RUN.

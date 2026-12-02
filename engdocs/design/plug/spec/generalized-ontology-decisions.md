@@ -130,5 +130,4 @@ it. Missing dependencies cause a diagnostic on startup or a typed unsupported
 operation under the descriptor; they never switch to unguarded service.
 Evidence uses the real server binary/config and CLI with a disposable issuer,
 ordinary anonymous and installed authenticated profiles, restart with a bound
-API key, cross-profile method visibility, and direct-local refusal before
-acquiring a writer lease on a marked store.
+API key, cross-profile method visibility, and marked direct-local refusal. At the production pin `OpenLocal` acquires a lease before checking the mark and refuses without dispatch. The successor preflights the authenticated mark before acquiring a writer lease on a protected target. Keep the under-lease recheck for a mark installed between preflight and acquisition, with zero local dispatch.

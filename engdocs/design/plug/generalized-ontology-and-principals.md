@@ -587,13 +587,13 @@ identity by naming it. Preserve old routes as aliases with their original
 receipt keys; where an old route accepted unauthenticated resolver claims,
 I requires an explicit trusted mapping or retirement of that policy. At G without I, an explicitly admitted predecessor workflow indicator preserves its ordinary method and replay semantics.
 
-The `release` subject's `deploy` action binds one protected `review_gate` edge to a gate with policy `deploy_review`. The author supplies the proposed artifact digest as a required create-only application field. The writer seals that exact digest in the protected workload alongside the original subject author. Deployment checks the artifact against the sealed digest. Supplying a digest confers no entitlement or approval. `authorize_release` and `reject_release` transition the **gate**. Calling `deploy` later needs independent permission and a successful decision on that exact artifact, subject, action and epoch.
+The `release` subject's `deploy` action binds one protected `review_gate` edge to a gate with policy `deploy_review`. The author supplies the proposed artifact digest as a required create-only application field. The writer seals that exact digest in the protected workload alongside the original subject author. Deployment checks the artifact against the sealed digest. Supplying a digest confers no entitlement or approval. `authorize_release` and `reject_release` transition the **gate**. Calling `deploy` later needs independent permission and a successful decision on that exact artifact and binding. Every obligated action consumes once per (subject, action instance, gate, epoch). A protected replacement on a new gate at epoch 1 needs a fresh success. Its consumption is distinct from the old gate's, and an authorized identical request replay still identifies its original receipt.
 Installation `production` trusts `people_idp` for verified humans and
 `build_issuer` for its CI verifier. Type `human` declares the protected
 employment enum including `current`. The protected membership relation
 targets the branch-zero team with ID `0000000001`. The complete policy
 below requires two nonauthor humans and one release-team verifier. A CI
-failure can veto release. The author exclusion uses the credential attribution
+failure can veto a pending release. The example treats a verifier's first final CI result for the epoch as definitive. A deployment that accepts reruns can declare separate nonexclusive pass/fail classes and allow an eligible fail while pending. Once the gate has settled, reviewing a changed build or replacing a final result requires a protected fresh epoch. The author exclusion uses the credential attribution
 sealed when the subject was authored.
 
 The following declarations show the linked subject and gate. The surrounding ontology supplies their state definitions, principal types, and issuer registry.
