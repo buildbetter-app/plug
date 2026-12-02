@@ -1,0 +1,891 @@
+# Generalized ontology, principals as nodes and unified gates
+
+## Scope and completion contract
+
+This is the implementation proposal against `b399c38266d1a44269cfe91c931d70084df59c9c`.
+The [source census](generalized-ontology-census.md) identifies the current
+behavior, including discrepancies between public methods. The existing
+[projects-as-nodes contract](projects-as-nodes.md) governs node identity,
+scope selectors, provider ownership and its historical cutover. A3–A6 in
+[the Plug design](design.md) supply the write ordering, authority and storage
+contracts. This proposal extends the finite A5 vocabulary and makes its
+one-hop policy available as a compatibility configuration.
+
+Done means an installation can operate a document, a principal, a scope and a
+hybrid approval workflow without issue semantics, and an existing Beads store
+can retain its observed behavior through migration, restart and authorized
+replay. Proof requires paired public-RPC receipts, guarded transaction races,
+verified recovery on both SQL engines, workload measurements and the integrated
+Bazel suite on the branch head. A source-level preset comparison covers only
+the behavior it exercises.
+
+The kernel owns canonical node identity, a type, required name, nullable slug,
+workflow state key, version, system times and immutable creation attribution.
+It owns typed refs, record namespaces, integrity, atomicity, authorization
+enforcement, authentication provenance, disclosure and receipt semantics.
+A workflow can have a single state and zero actions. A system timestamp on a
+new record does not oblige a queue to use it. Old images keep their real
+presence/absence. Comments, attachments, label inheritance, lifecycle stamps,
+claim leases and graph views are optional features with versioned codecs.
+
+## Document selection and compilation
+
+An existing ledger stays on its installed edition until an explicit protected
+cutover. A new store selects a versioned preset or supplies a complete document
+at initialization. The Beads CLI initializer explicitly requests the Beads
+preset. A general initializer requires its document or preset name. Opening a
+store, requesting a Beads method, installing a plugin or encountering a
+familiar type name cannot change the selection.
+
+The protected source envelope gains `format: "plug.ontology/2"` and an
+authenticated publication reference described below. In edition 2 retain
+`allocator`, `statuses`, `types`, `workflows`, `edge_kinds`,
+`scope_types` and `scope_relations`. Add `guards`, `queues`,
+`principal_types`, `principal_relations`, `attestation_policies` and
+`validating_pre`. `gate_kinds` on import translates to policy bindings on
+node types/instances. Ordinary field ownership remains distinct from a
+security-sensitive effect. Definitions replace whole keys in an overlay.
+Removed keys archive and never regain a different meaning.
+
+Compile the base and **every effective overlay**, including empty scopes.
+Produce immutable typed tables, a canonical definition digest and the set of
+required capabilities, source populations, indexes, read facts and invalidation
+writers for each operation. Compile cross-overlay edge contracts against the
+source's selected effective overlay and the actual target's effective overlay.
+For predicates on a target state, compile against a declared set in its own
+workflow. Ambiguous target dispatch, incomplete coverage of a possible endpoint
+type, mutually inconsistent definitions or an absent required capability refuse
+publication. Whole-document equality uses lossless typed numbers, distinct
+null/absence and sorted map keys. Preserve ordering for rules whose order is
+observable. Duplicate JSON keys, unknown options, mismatched types, dangling
+references and unbounded recursion are typed plan errors with paths. Validate
+active and retained archived definitions where historic records need them.
+
+The installation-wide protected base owns the principal classification,
+relations, credential bindings, grant predicate schema, attestation policy
+authority and privileges. Overlays may select a pre-authorized policy and
+narrow eligibility. They cannot weaken these definitions. Use structural
+subset checks for finite type/status/ref sets and conjunction with an existing
+predicate. Refuse a proposed relaxation or an unprovable inclusion. Changing a
+workflow/field/edge referenced by a protected definition is itself an
+identity-policy change, including under replacement of a whole overlay.
+
+## State machines and transitions
+
+A status has an immutable key, a display name and archival state. Edition 2
+requires neither category nor outcome. A workflow lists its statuses, explicit
+initial status, named state sets, actions and optional target guards. State
+sets are finite lists of keys. Each action names allowed source states, one
+destination or a finite permitted destination set with a default, guard IDs,
+and a typed effect list. A missing source selector means any different active
+state. Identical source/destination is rejected except for a declared
+settlement handler with its own guarded no-op/receipt behavior. An archived
+state can remain in history and in a satisfaction set. It cannot be newly
+entered. State-changing edits from a retained archived state require an
+explicit enabled exit or a migration directive.
+
+`node.transition {ref, action, targetStatus?, expect?, _meta}` and the tagged
+`transition` operation in `tx.apply` carry explicit intent. A host-stamped
+intent binds the principal, method, action, target, old/new state, scope and
+policy digest. A target selector must be in the action's destination set.
+A noninitial create follows an explicitly declared creation action from the
+initial state. A generic patch, including a same-value touch, cannot supply any
+of these intents. A type change uses a separate authorized migration/retype
+path and checks source and destination policy.
+
+For a chosen action require source membership, its guards, **all** matching
+target guards, existing resource/transition permissions and the protected
+effect admission. A missing matching allowed transition refuses. Conjoin
+overlapping original Beads rules when translating them. Distinct actions to
+the same destination do not weaken destination invariants. A protected lease,
+gate result, identity or permission-bearing field has a single writer class
+enforced on every route, including ordinary create, generic action, ordered
+batch, callback, bulk, import, repair and restore. Re-entering a terminal
+gate by an alternate action cannot fabricate a decision.
+
+Effects are a closed catalog. Initial entries are stamp/clear a server-owned
+instant, set/retain/clear the first settlement reason, append an attributed
+comment, acquire/renew/release a work lease and emit a typed event. Each declares
+its write paths, execution point and authority class. Duplicate/conflicting
+writers refuse compilation. The host supplies the clock, identity, lease epoch
+and attributed provenance. Evaluate pure guards on the final post-mutator
+proposal, then apply effects under the same transaction and revalidate dependent
+invariants. Effects never call a plugin under a write lock. Leasing retains
+the existing quiet heartbeat/TTL, holder, expiry and recovery contracts.
+A protected storage writer lease is independent of the optional work lease.
+
+Legacy aliases lower to the same action under the **original method** for
+authorization, idempotency, ordering, response shape and event labels. Claim
+and claimNext need their distinct caller/queue checks. Release verifies holder
+and lowers through its reopen action. Repeated close and same-holder claim use
+their original guarded settlement paths. Generic invocation requires its own
+permit and any sensitive authority needed by the effects. Unsupported aliases
+on another type return a typed capability error before mutation. Named provider
+writes use their admitted route and checkpoint fences. Activation requires a
+certified provider adapter for each selected action.
+
+### Executable default transition example
+
+This is the normalized state/action table for the stock issue workflow. Guard
+IDs here bind the following declarations in the preset: `work_item` compares
+`fields.template` to false with its typed default, `clear` checks the Beads
+direct blocker predicate including the manual field, `children_done` checks all
+direct children against their own terminal set, and `allowed` invokes the
+transition permission check. Permission remains inert on ordinary transitions
+in the compatibility no-authorizer installation. Protected identity and gate
+capabilities are checked independently.
+
+<!-- stock-transition-witness -->
+```json
+{
+  "statuses": ["todo", "in_progress", "done", "failed", "canceled", "backlog"],
+  "initial": "todo",
+  "actions": {
+    "claim":  {"from": ["todo"], "to": "in_progress", "guards": ["work_item", "clear", "allowed"]},
+    "close":  {"to": "done", "guards": ["work_item", "children_done", "clear", "allowed"]},
+    "reopen": {"to": "todo", "guards": ["allowed"]},
+    "fail":   {"to": "failed", "guards": ["children_done", "allowed"]},
+    "cancel": {"to": "canceled", "guards": ["allowed"]},
+    "defer":  {"to": "backlog", "guards": ["allowed"]}
+  }
+}
+```
+
+The worked example supplies the fixed destinations for this constructor. The
+general translator retains exact eligible close/reopen targets, original
+creation rules and differing guards in arbitrary installed overlays. Stamp
+start only on a real claim, preserve it across reopen, stamp first close on
+actual settlement, stamp cancel/fail, clear settlement on reopen/release/defer.
+Compatibility enables the existing reason/comment semantics. These are action
+effects, so exact create into a started status does not invent a start time.
+
+## Fields, guards and validating subscribers
+
+Use the existing field checker for string, integer, exact number, boolean,
+enum and ordered string arrays. Extend it with typed node refs with allowed
+target types, UTC instants, durations encoded as signed integer nanoseconds,
+bounded lists and closed objects. An opaque bounded JSON value is available
+only for data storage and exact equality. Validate max Unicode scalars, min/max
+inclusive numbers, list length, canonical encoded byte bound, uniqueness when
+declared, required/nullable, default-on-absence, explicit null normalization
+and create-only/immutable/server-generated ownership. Check request touches
+before folding operations so setting a create-only member and setting it back
+cannot evade validation. A missing value never silently acquires the meaning
+of false. Refs used for authority must be protected edges or protected typed
+projections, with existence, visibility and deletion rules. Ordinary strings,
+labels and JSON cannot identify a subject for authorization.
+
+In the Beads preset declare await type, ID, timeout and waiters on every
+previously accepting type. Retain 32/255 scalar limits, nonnegative int64
+duration, create-only type/timeout, ordered whole-value waiters and 65,535
+encoded bytes. Declare blocked, labels, priority, template and tracker fields
+on their participating types. Keep the named gate/list compatibility projection
+including template filtering before limit and await-type filtering after it.
+Five legacy gate fields become derived read projections or policy-selected
+creation inputs. Only a trusted attestation commit can create evidence,
+counts or a resolved decision. Source fields and extensions retain their exact
+historical bytes and ownership during native import.
+
+The predicate grammar is finite and side-effect free. Every leaf defines its
+schema, complete tracked observations, changes that invalidate the result,
+migration evaluation and SQL capability. `all_of`, `any_of` and `not` use
+three-valued logic. Evaluation errors propagate, even when an optimization
+would otherwise discard a corrupt certificate. Unknown never authorizes an
+action. An optional default for missing ordinary data must be explicitly typed.
+Only a proved empty enumeration makes `all` or `none` vacuously true.
+
+| Primitive | Inputs and result |
+|---|---|
+| `field_present`, `field_equals`, `field_in`, `field_compare`, `status_in` | Typed path, literal/set or comparable path on the bound subject, edge or target. Define missing, null, empty string and missing-with-default separately. Beads required-field uses present, nonnull and nonempty-string. |
+| `edge_quantified` | Declared relation, direction, optional property filter, endpoint type and predicate, `all/any/none/at_least(k)` and bounded traversal. Evaluate with typed endpoint discriminator and certified hit/miss buckets. The compiler enumerates possible subject/endpoint types. |
+| `satisfied` | A named satisfaction formula on an edge contract. Composes target state, edge properties and bounded child quantification. No arbitrary calls back into readiness. Reject recursive definition cycles. |
+| `evidence` | Attributed typed attachments or protected attestations of named kinds, counted once per stable identity. Bind source and version. Opaque URLs and caller-supplied approval arrays carry no authority. |
+| `quorum_met` | Bound policy, target, decision epoch and protected attestation set under the rules below. A public count field cannot discharge it. Reject cycles of dependent gate policies. |
+| `permission` | Trusted action/resource/scope/from/to under the current chain. Migration requires an explicit installed-authority observation and a bound candidate simulation. Never turn missing authority observations into a pass. |
+
+A validating-pre binding selects manifest plugin/instance/version, validator,
+eligible node types, operations, and an optional **typed** scope relation and
+target set. It can narrow the host manifest's reads. It has no write authority.
+Match against effective context on the final proposal. For retype/move/delete,
+run required validators from the old and new applicable routes, deduplicate by
+binding and scoped input, and include all changed batch members. Missing
+required plugin, version or manifest refuses. Optional fail-open is limited
+to advisory checks and returns its warning. Authority, structure and graph
+integrity are always enforced in core. Use the same matching function and
+manifest digest in dry-run, live prepare, protected plan, apply and recovery.
+Validators observe a masked proposal and tracked read-only snapshot outside
+the transaction. Fence all observations and the manifest, retry a fresh
+attempt on conflict. Prior observations cannot certify a changed proposal.
+
+## Structural and scheduling relations
+
+Extend the existing `edge_kinds` entry in place. Property definitions and
+indexes retain their encoding. Optional structural fields are `source_types`,
+`target_types`, `target_arms` (local, external, admitted provider),
+`hierarchy` (single_parent or dag), `acyclic` (boolean or named union of
+relation kinds), `pair_unique` (none, kind or named group), `on_delete`
+(restrict, detach), a named satisfaction predicate and a propagation binding.
+A declared hierarchy is directed child → parent and acyclic. A DAG permits
+several parents. Direction and endpoint identity participate in uniqueness.
+Default for newly declared structural relations is restrict. Ordinary
+unconstrained descriptive edges may opt into detach. No recursive delete
+effect. Detach requires edit rights on every affected source and permission
+on protected relations, bounds the whole mutation, publishes history and
+invalidates the old and new buckets. Principals, grants, credentials, counted
+identities and historical evidence prohibit physical deletion.
+
+Compile group-wide endpoint, pair, mixed-cycle and cross-relation constraints.
+A hierarchy can have a named disjoint-ancestry constraint prohibiting an edge
+between ancestor and descendant in either direction. Evaluate final post-image
+over all participating kinds after ordered operations. Changing a parent
+rechecks existing blocking edges, even if that edge itself did not change.
+Two concurrent edges can jointly close a cycle. Ordered row locks on their
+individual sources alone are insufficient. Use the topology generation fence
+below for absence, group enumeration and reachability. Scope and principal
+bindings attach to explicit edge definitions. A single protected relation
+used by more than one binding must satisfy their intersection.
+
+One logical graph reader normalizes ordinary embedded links, canonical Parent,
+standalone edges and admitted provider endpoints with versioned provenance.
+The parent and a matching retained link represent one logical parent.
+Conflicting parents refuse. External arms never bind a local ID. Protected
+principal/grant relations accept only local durable branch-zero nodes.
+Provider-only items retain their own body and generation. A failure to read
+either plane makes completeness unknown. Materialize incoming and outgoing
+indexes for all semantically active kinds, plus each declared property/group
+bucket. Include owner/plane in the physical key and use globally canonical
+typed refs at the logical boundary. Preserve raw import bytes for replay.
+
+The compatibility policy is parameterized by **consumer**. One implementation
+can evaluate these declared differences without changing observed answers:
+
+* Plain block is satisfied by a target in the terminal set for its own
+  workflow. Conditional block needs the target's original completed/failure
+  set. Terminal success does not discharge it. Provider-native closed lacks a
+  failure outcome. Preserve the existing condition-unmet event, its before/after
+  source revisions and endpoint disclosure.
+* Waits-for uses the child quantifiers and terminal-spawner rules in the
+  census. Metadata-absent and an explicit empty predicate keep distinct modes.
+  The Blocked report has a separate reason projection, subject eligibility and
+  propagation policy. Truth, public reason identity, hidden count and ordering
+  are separate outputs.
+* Preset cycle groups, ancestry exclusions, diagnostic tracks traversal and
+  pair groups reproduce their distinct edge sets. Ready optionally propagates
+  along its hierarchy. An unresolved external parent, ancestor manual flag,
+  terminal ancestor and an imported deferred parent with a direct-child timer
+  have explicit cases. The import adapter supplies protected provenance and
+  normalized source times. The direct claim guard, close guard and Blocked
+  display each select their own predicate. Refer to the census tables for the
+  complete legacy truth table. New documents get none of these behaviors until
+  they name the relations and bind the policies.
+
+## Queue membership and ordering
+
+A queue binds candidate types and scope, row/status predicates, an optional
+edge/ancestor predicate, claim availability, public selection defaults, and
+separate list/count/claim consumer policies. The supplied query filters can
+narrow membership within those policies. Counts and disclosure use complete
+authorization before paging. An empty declared set yields zero. A missing
+queue makes the operation unavailable. Dynamic fact requirements and ranked
+output are separate compiler products. Gates, principals and documents with
+no queue policy incur no ready-row creation-time requirement.
+
+Retain type-over-workflow `ready_order`. For new queues resolve explicit
+consumer → type → workflow → queue ordering. Append the canonical ID once
+for a total order, with plane tie-breaking only for existing mixed consumers.
+Implicit `createdAt` is an explicit compatibility declaration. Supported keys
+are existing typed scalar paths, exact numeric literals and one finite
+`age_case`. It compares a named authoritative instant against a positive
+constant duration at one evaluation clock, selects one of two literal/scalar
+key tuples of compatible types, and yields the next validity boundary.
+Durations, missing-input behavior, scalar order, nulls-last and stable
+collation are compiled. Reject mixed incompatible orders in a shared queue
+unless the established typed cross-domain ordering is selected.
+
+| Beads source edition | Compiled order and membership |
+|---|---|
+| Unmarked historical | `age_case(createdAt >= asOf-48h, [0, fields.priority default 2], [1,999])`, then createdAt/ID ascending. Max validated rank lag 60s inclusive. Strict missing real creation instant on an otherwise eligible visible row. ClaimNext spreads within the historical equal-key group. |
+| Marked explicit | Exact existing type/workflow scalar order and fallback createdAt/ID. Preserve the old requirement for creation, typed comparison and SQL key encoding. No implicit 48h bucket or equal-position rotation. |
+| Both ordinary Beads editions | Seven default type exclusions on public Ready, alias precedence from the census, explicit type opt-in and separate ClaimNext semantics. Preserve provider-specific ownership, deadline comparisons, typed scope, count and cursor behavior. |
+| New minimal document queue | Example `status_in(published)`, order `fields.name asc, id asc`, missing-field refusal only for fields it actually uses. No template, priority, claims or clock implied. |
+
+Extend `DerivedSortKey` with versioned keys including queue, consumer,
+definition digest and member ref. Value binds source revision, ordered binary
+tuple, evaluated time and next boundary. A ranked cache never authorizes
+membership. Recompute from authoritative data at the pinned clock when stale,
+missing or across the required boundary. For the legacy allowed-lag mode,
+validate the cached classification at rankedAt and preserve its precise
+one-minute behavior. Generalized queues default to exact boundary validity.
+Publish rank, membership changes, presence/absence buckets and through markers
+in the same transaction. A clock crossing or heartbeat can change eligibility
+without a graph revision. The query plan binds the clock/deadline or uses a
+fresh probe. A partial index cannot prove an empty queue.
+
+Keep the existing cursor modes for migrated methods. New keyset cursors sign
+method, query and queue digest, typed scope commitment, subject and caveat
+digest, authority generation, order terms/last ref, incarnation and any
+temporal validity horizon. Scope or policy/authorization changes invalidate
+the continuation before hydration. On checkpoints include the provider
+generation/valid-until. Count has no page cap. ClaimNext null is a write:
+Postgres takes Head then a fresh READ COMMITTED predicate observation. SQLite
+uses the IMMEDIATE writer admission. A candidate after Head releases the
+attempt and restarts. Seal the provider expectation even for zero candidates.
+A durable null receipt at H+1 replays as the same currently authorized result.
+
+## Principal nodes and authenticated callers
+
+A principal ref is a canonical durable local node ID on branch zero in an
+installation-bound store and incarnation. The verified binding records the
+declared node type as a checked discriminator. Use injective length-framed
+keys for namespace, ref and relation. A display name, issuer subject without
+issuer, a scope selector alone or a serialized actor label is insufficient.
+Archiving leaves the ID permanently reserved. A principal can also be a scope.
+A team may have an active scope and an inactive principal facet if the
+declared predicates differ. Evaluate the relevant facet independently.
+
+In this example the field `employment` is protected by the principal's
+mutation class. `team` already has an ordinary node type and workflow and can
+also be declared in `scope_types`. A `human` may be eligible for a quorum
+only after the credential/presence checks for that policy pass.
+
+```yaml
+principal_types:
+  human:       {authenticatable: true,  active: {status_in: [active]}}
+  agent:       {authenticatable: true,  active: {status_in: [enabled]}}
+  ci_verifier: {authenticatable: true,  active: {status_in: [enabled]}}
+  team:        {authenticatable: false, active: {status_in: [operating]}}
+principal_relations:
+  membership:
+    kind: member_of
+    source_types: [human, agent, ci_verifier, team]
+    target_types: [team]
+    closure: {acyclic: true, max_depth: 8, max_rows: 5000}
+  sponsorship:
+    kind: sponsored_by
+    source_types: [agent, ci_verifier]
+    target_types: [agent, human]
+    cardinality: {max: 1}
+    closure: {acyclic: true, max_depth: 8, max_rows: 5000}
+```
+
+The example uses the same edge schemas, indexes and graph integrity controls
+as other relations. Membership expands only across declared active nodes and
+edges, directed from member to group. Identity of a group grants neither login
+nor an implicit permission. Sponsorship proves attribution/eligibility only
+where a policy explicitly uses it. It never supplies the sponsor's session.
+Acyclicity applies also to inactive **unarchived** edges and nodes, preventing
+reactivation of a hidden cycle. The active closure includes only live paths.
+Declaration depth is bounded by 64, rows by 5,000 and work by a declared fixed
+budget no greater than 1,000,000 edge visits. Overflow is a typed refusal,
+including overflow while proving equivalence or counting affected pairs.
+Per-start cardinality, union groups and transitive fanout are independently
+bounded. Legacy membership uses exactly one hop and the old role/installation
+binding. A nested membership feature needs an explicit new protected policy.
+
+### Authentication and caveat intersection
+
+1. The configured authn provider verifies credential signature/digest, trusted
+   issuer, audience, expiry, token type and applicable session binding. Its
+   private host result names a verified Ref or an issuer-scoped stable subject
+   resolved through the protected one-to-one external-identity binding. The
+   host checks the provider is authorized for that issuer and principal type.
+   Subject strings from fields, mutable email/name, source archives, header
+   labels and graph edges alone cannot authenticate. Store fingerprints and
+   verification receipts, never bearer secrets, private keys or raw tokens.
+2. Capture immutable caller input: namespace/incarnation, issuer and binding
+   revision, principal ref, verified credential/session ID and generations,
+   expiry, canonical token caveats including sponsor caveats, any explicitly
+   authenticated delegation path, and the verification receipt. Reject
+   unrecognized critical caveats, malformed or conflicting bindings, disabled
+   providers, multiple principal targets and an inactive/archived or
+   non-authenticatable target. Persistent external ID bindings cannot be
+   reassigned by editing a node. Deliberate rebind requires revoking the old
+   binding and its existing sessions before acknowledging a new generation.
+3. At read time bind that caller to a fresh pinned Slice. At write time
+   recheck all binding, credential, session, graph and policy generations in
+   the commit guard, plus half-open wall-clock expiry at publication. Effective
+   permission is the intersection of the token's verified maximum authority,
+   every applicable signed delegation caveat, principal activity and eligible
+   live grants under the installed policy. An absent caveat dimension means
+   the issuer's configured maximum, an explicit empty set denies that
+   dimension. If token provenance limits the sponsor/path, graph traversal may
+   only confirm or narrow it. Changing sponsorship cannot silently substitute
+   a different user for an already issued delegated token. For unbound
+   credentials, live membership may supply grants *within* the issuer's
+   ceiling. Never re-stamp a stale session with a fresh generation on replay.
+4. Presence is an additional private host capability from an interactive
+   verification ceremony. The challenge binds store/incarnation, issuer,
+   principal, session and credential generation, exact method, canonical
+   sensitive request/policy/target digest, idempotency key and one nonce.
+   Lifetime ≤5 minutes and capped by credential/session expiry. Compare-and-
+   consume in the same committing transaction. A retry of the same committed
+   receipt reauthorizes before returning its projected result, without a
+   second consumption. A changed target, actor, key or payload needs a fresh
+   proof. Dry run never consumes a real proof. Neither a user-typed API key, a
+   sponsor, a plugin, an application field nor collaboration presence can
+   produce it. The verifier decides whether a human performed the ceremony.
+   A type called human is insufficient evidence.
+5. Persist authoritative revocation before acknowledgement. Watch and cursor
+   revalidation, current get/list/count, receipt replay, history and event
+   delivery must observe the new generation. Preserve original private stored
+   attribution and project it under current disclosure. A provider outage
+   or missing coverage fails privileged operations closed.
+
+### Bootstrap, administration and grants
+
+* The reserved system identity is host-internal and operation-specific. Its
+  capability names exactly which installation initialization, repair or
+  recovery it can perform. There is no general `system` credential, no
+  user-writable system node and no substitution of system for the executing
+  actor on ordinary writes.
+* Anonymous mode remains loopback-only and canonicalizes all labels to one
+  anonymous actor. Existing pre-cutover ordinary ledgers keep their no-auth
+  posture. In a generalized no-auth installation, ordinary non-sensitive
+  operations follow that selected policy. Single anonymous legacy approval is
+  available only on its explicit compatibility policy with presence disabled.
+  Identity administration, login bindings, presence-required gates and new
+  privileged attestations are inaccessible to an anonymous caller.
+* A new protected identity installation starts from an operator-configured
+  trusted issuer and a one-use local bootstrap capability bound to the store,
+  installation, seed plan digest and initial **verified** human subject.
+  Authenticate that subject and prove presence. In one transaction consume the
+  seed, create its principal/binding and initial admin grant, verify the
+  resulting maintenance routes and seal the installation. An empty database,
+  absence of a plugin, a guessed system ID or a restored marker never
+  re-enables bootstrap. Recovery needs an offline, audited, explicitly
+  operator-authorized procedure with the same invariants and fresh session
+  generation. It cannot cast gate votes.
+* Introduce distinct protected actions `identity.admin`, `grant.admin`,
+  `policy.apply` and `attest`. The operator's installation root and eligible
+  existing interactive admin policy control the first three. Evaluate
+  privileged changes under **pre-existing** authority and simulate the full
+  candidate chain for postconditions. A writer cannot grant itself the
+  authority to make the current change. Grant/credential records, principal
+  create, retype in either direction, archive/reactivation, membership and
+  sponsorship, any fields used for qualification, quorum policy attachment
+  and security-relevant edge properties need a protected, audited writer.
+  Rebinding a type already in use as a principal type counts as retyping its
+  entire population. Check *both* edges and endpoints, including incoming
+  edges stored in other records and data supplied by a mutator or provider.
+  Deny physical delete and downgrade of a historical principal identity.
+* Ordinary user-facing edits to a principal profile require an explicit
+  per-field whitelist whose transitive use in authorization or gate
+  eligibility is statically excluded. Default protection covers the whole
+  node. `authored_by` is immutable server attribution or a protected creation
+  relation, never an editable claim. Binding a field as security-relevant
+  inventories its existing values and writers, including old grants and
+  imports, before admitting the policy. A low-integrity descriptive edge or
+  writable value cannot be upgraded into a grant by editing its declaration.
+* Direct grants are protected versioned tuples (subject node, typed resource
+  scope/installation, validated role, activity). Whether encoded as a record
+  or typed edge, each tuple has one canonical authority. Compile role,
+  membership and grant projections from that source. Ordinary links with
+  the same spelling never confer a role. Keep default policy allowlists,
+  project involvement, deny precedence and one-hop group tests exactly.
+  Separate audit-only prior creator/comment actors from active login subjects.
+  Preserve the old grant role and scope through a sealed mapping, including
+  registry misses and empty cohorts.
+
+## Authorization compiler, storage and consistency
+
+Extend `authz.SubjectRef` with typed principal-node identity in the new source
+edition. Decode old user/team keys only through the sealed correspondence.
+`Groups` becomes a complete bounded relation enumeration, `TeamActive` a
+typed activity read, and `CheckContext` verifies the live binding described
+above. The same compiled policy supplies point decisions and list/claim
+restrictions. Permit AND restrictions AND caveats AND NOT forbid is the
+per-resource decision. Preserve the semantics of check-only host links:
+uncompilable authority is a typed unsupported route for Q4/Q5/Q6. Never
+post-filter a capped SQL page or count it as a complete answer. The legacy
+bounded compatibility interfaces can continue under their original edition.
+
+SQL-capable `FilterExpr` remains a closed, host-constructed IR. Add bound
+principal type/activity, closure membership with a named relation and
+depth bound, grant-exists on a declared typed scope, and an exact indexed
+scalar comparison on a protected field. Boolean composition, exact refs,
+scope intersection and explicit denial retain their existing semantics.
+Parameterize all operands. Compile only operations with equivalent Go
+interpreter and SQL/driver conformance for both engines. Materialize closure
+and protected qualification facts before selecting the candidate generation.
+Tri-valued truth must be encoded explicitly with defined NULL semantics
+and bound miss buckets. A missing certificate returns unavailable before
+the SQL executes. Read the complete policy and scope predicates before
+ORDER BY, keyset continuation, LIMIT or GROUP BY.
+
+| Projection and lookup | Required keys and maintenance |
+|---|---|
+| Nodes/edges | Partition by store, incarnation, branch and policy generation. Typed node by ref/type/activity. Edge indexes in both (kind,source,target) and (kind,target,source) directions including typed arm and archive state. Conditional property indexes use existing declarations and canonical values. Unique keys for pair groups and cardinality buckets. |
+| Identity binding | Unique (issuer, external subject, installation) and (credential fingerprint, issuer) within matching namespace. Reverse lookup by principal. Current credential/session generation and revoked state, proof nonce and consumed receipt. Type/activity changes fence cached login results. |
+| Closure | (relation, descendant, ancestor), reverse (relation, ancestor, descendant), plus min depth and active/path-generation state. Enforce uniqueness independent of path count. On diamond removal recompute impacted pairs from surviving paths. Inactive intermediate, archive, reparent, relation rebind and status edit invalidate downstream pairs. Pin covered population including empty groups. |
+| Permissions | Both (subject,scope,role) and (scope,role,subject), member-to-active-group projection, selected scope member indexes and exact authority generations. Use EXISTS/semi-join for involvement, never multiply a row count by its number of proof paths. Bind both ends of a gate/scoped node for disclosure. |
+| Queue and decision | (queue,scope,policy,order_key,member_ref), member-to-bucket, grouped type indexes and rank-through/deadline facts. Attestation keys by (gate,epoch,actor,class) and (gate,epoch,counted_identity,branch). Decision-by-gate/epoch is unique. Bind statement kind and context digest to every attestation. |
+
+Use complete source and derived versions with durable lock identities for
+absent records, zero-cardinality groups and tombstones. Initial implementation
+may use conservative generation fences per installation/relation (and queue)
+pending measured sharding. Prepare all before/after facts, source indexes,
+provider checkpoint expectations, identity/ACL/context, attestation set,
+quorum, proof, ready buckets and receipt keys. Sort unique strongest lock
+modes under the driver's canonical order, record → read fact → sentinel →
+derived, and acquire Head last. Use the existing checkpoint admission
+protocol for mixed writes. Recheck cached generations, lease, incarnation,
+negative enumerations, proof expiry, selected scope and old images at commit.
+No late lock expansion or plugin callback under Head. A changed dependency
+abandons and prepares a fresh bounded attempt. Do not reuse an earlier allow.
+
+A writer which can alter a predicate must bump its dependency, even on the
+first insert into an empty bucket, last removal, change of typed property,
+scope/ontology rebind, credential revocation or provider-only generation
+advance. Capture old AND new groups when moving. Semantic certificates bind
+invariant version, effective definition digest, generation, source
+inventories, policy epochs and provider contributions. A legacy graph-validity
+v2 certificate cannot certify generalized groups. Publish source versions,
+derived changes, inverses, closures, history, audit, decision, proof
+consumption and receipt atomically. A failed prepare/commit changes none.
+After restore change incarnation and invalidate all process-local permits,
+cursors and leases. Readers use a pinned complete generation. Current-authority
+historical readback is separately pinned and guarded through delivery.
+
+For a small ordinary edit calculate the union of affected subject/ancestor
+pairs, prior and new projections, and downstream membership buckets ahead of
+publication. Bound **affected closure rows** at 5,000, inclusive, per operation
+and transaction. Independently bound visited unique vertices, depth and work.
+An overflow returns a typed refusal before publication. A full sealed shadow
+rebuild may process a larger population offline in bounded chunks and
+atomically select its complete generation with writers fenced. Track the
+independent source row/event caps in the migration section.
+
+Q4 joins covered, authorized members to ordered keys, Q5 uses the equivalent
+eligibility for selection **and** a fresh guarded write, Q6 aggregates before
+pagination. Keep separate narrow sparse probes and dense indexed joins as
+selected by measured plans. For Q5 account for all retries, preparation,
+locks, fresh terminal observation, update and COMMIT. `FilterExpr.Match` is
+a differential oracle. Today's generic SQL selection seam cannot qualify
+any of these new plans merely by implementing that interface.
+
+## Attributed attestations and resolution
+
+A gate is an ordinary durable node with a protected policy binding and a
+monotonic decision epoch. A policy names permitted statement classes/outcomes,
+issuer/installation constraints, quorum, success/failure actions, timeout and
+evidence disclosure. The input `gate.attest {ref, epoch, statement,
+evidence?, expect?, _meta}` never accepts the identity to count, sponsor,
+membership, presence, count or terminal state from the caller. Authentication
+and installed `attest` authority bind the actor, gate, epoch and statement.
+A host-run resolver signs or uses its configured verified service identity.
+An operator maps the old resolver identity to this principal and allowed
+statement kinds. A plain session or arbitrary plugin cannot claim a verifier
+identity by naming it. Preserve old routes as aliases with their original
+receipt keys; where an old route accepted unauthenticated resolver claims,
+cutover requires an explicit trusted mapping or disabling that policy.
+
+For example, a deploy gate can require both a verified human distinct from
+the author and one verifier from the release team. Names below are references
+resolved within the protected installation. `release-team` stands for a
+canonical typed ref supplied at plan time.
+
+```yaml
+attestation_policies:
+  deploy_review:
+    success:
+      all_of:
+        - min: 2
+          statement: approve
+          eligible: {principal_types: [human], protected_field: {employment: current}}
+          collapse_via: self
+          exclude: [authored_by]
+          require_presence: true
+        - min: 1
+          statement: ci_pass
+          eligible: {principal_types: [ci_verifier], member_of: release-team}
+          collapse_via: self
+    failure: {min: 1, statement: ci_fail, eligible: {principal_types: [ci_verifier], member_of: release-team}}
+    on_success: authorize_release
+    on_failure: reject_release
+```
+
+* Leaves count **distinct eligible keys** with positive bounded minima. A leaf
+  accepts one statement class and bound principal type, membership, protected
+  scalar predicates and optional proof. `collapse_via` is self or a bounded
+  principal-relation traversal to a specified terminal type, e.g. sponsored_by
+  → human or member_of → team. Zero or multiple distinct terminal candidates
+  makes the observation ineligible for that leaf. Multiple paths to the same
+  key count once. Compare exclusion refs against the actor **and** its counted
+  identity. Bind authored-by/other duties to protected refs in the exact gate
+  context, including their own declared collapse mapping. A multi-duty
+  policy may require distinct counted keys across specified leaves. Default
+  all_of/any_of evaluates leaves independently. A shared proof or identity
+  cannot satisfy declared distinct duties. Reject ambiguous assignments or
+  use a deterministic feasible distinct-key matching ordered by leaf ID and
+  canonical key. Bound leaf count 32, depth 8, distinct candidate participants
+  5,000 and matcher work 1,000,000. Refuse expensive policies at plan time.
+* `require_presence` can only count the executing human with a verified
+  interactive proof bound to that gate/epoch/statement/request. Sponsorship
+  collapse is available to the stock humans-counting policy with presence
+  disabled. A delegate can never transfer its sponsor's presence to its vote.
+  A same-name credential from an untrusted issuer cannot satisfy a CI leaf.
+* Store one immutable observation per (gate, epoch, actor, statement class)
+  with stable idempotency and payload digest. Retrying the same observation
+  produces the original result. A conflicting statement for the same
+  exclusive outcome group refuses. Retraction or new evidence requires a new
+  epoch/action. Store observed actor, binding and identity-generation evidence,
+  eligible counted key(s), statement/policy/context digest, issuance and any
+  proof-consumption receipt. Bind proposal/workload digest so a vote cannot
+  authorize a different artifact. Never persist bearer credentials.
+* For a pending epoch, reevaluate eligibility of each stored observation
+  against a fresh guarded live graph **and its originally eligible counted
+  identities**. A changed sponsor/team cannot transfer an old vote to a new
+  key or retroactively qualify a previously ineligible leaf. Require
+  continuous validity via relevant revocation generations so deactivate and
+  reactivate cannot resurrect a revoked observation. Validate proof at its
+  recorded consumption, and check live subject/credential revocation at
+  resolution. Its short interactive challenge need not remain unexpired for
+  the lifetime of the gate. Accept an ineligible statement only as non-counting
+  audit evidence where the policy expressly permits. Bound enumeration or
+  refuse. Gate context, policy or duty-input changes require an explicit new
+  epoch and fresh observations. Old observations never cross epochs.
+* Evaluate success/failure under one epoch lock. If both newly hold, the
+  explicit failure rule wins. Evaluate timeout at the same authoritative
+  instant in all entry points. A due deadline precedes a new vote at equality.
+  `on_timeout` selects a declared failure transition or an escalation/stale
+  observation. A fenced scheduler submits a typed trusted timer action using
+  a deterministic key. Resuming an escalated manual or resolver epoch follows
+  its explicitly selected policy. Legacy stale/report semantics retain their
+  route. A failed transition guard leaves observation, proof, result and gate
+  unchanged unless the policy explicitly selects a separate pending-only
+  operation. The compatibility aliases retain their atomic behavior.
+* A decision saves the immutable policy and artifact digests, source revisions,
+  exact observations and counted keys per leaf, matching witnesses, exclusions,
+  decision time and resulting transition/receipt. Atomic uniqueness guarantees
+  one resolution per epoch. Later revocation, rename, reassignment, archival
+  or policy edits cannot rewrite it. Reopening for a new review creates a new
+  epoch under protected authority. Pending legacy observations with no proof
+  can never qualify for presence. A closed legacy count with incomplete
+  identity evidence is retained as an explicitly historical result with its
+  available observations and count; never manufacture an identity to fill a
+  gap. Snapshots and event views redact hidden principals, nested refs and
+  resolver evidence under current permissions while preserving stored bytes.
+
+## Cutover and lockout-safe migration
+
+Call the new activation revision **G**. The earlier field epoch, scope
+migration revision **R**, identity seal and coverage generations remain
+independent. G may be the genesis publication of a new store. An existing
+store first classifies its actual envelope, provider, field and scope editions.
+A source that lacks a prior required identity/coverage capability must install
+it using its authenticated predecessor procedure or obtain an explicit
+unsupported plan. A prerequisite must never be inferred from matching field
+names. The scope upgrade and G are separately inspectable revisions, even
+when rehearsed in the same maintenance window.
+
+1. At one store/incarnation/head under the active writer lease, inventory
+   current and retained ontology sources, base and every overlay, nodes and
+   typed edges, parent representations, installed providers and generation
+   receipts, credentials and revocations, old typed/scope grants and groups,
+   gate observations, clocks, active leases, session bindings and idempotency
+   receipts. Enumerate independent counts/digests and compare to the scan.
+   Include zero-member scopes, deleted rows referenced from history, projectless
+   base context and inactive/retired actors. Declared issuer and old actor
+   mappings must be one-to-one with source evidence. Equal display names or
+   same ID text across legacy kinds cannot merge identities. Multiple verified
+   credentials for one principal need explicit links.
+2. Plan from the actual installed effective document and provider, preserving
+   custom keys, field defaults, sparse values, rule intersections, aliases and
+   per-consumer compatibility matrices. Import native-category and portable
+   status editions through their own decoder. Translate authenticated grants
+   and credential/sponsor authorities separately from historical attributions.
+   Legacy audit-only actors can be archived, non-login principals or sealed
+   unresolved historical actors. They provide no live entitlement. Credential
+   secrets are outside the migration artifact. Require separately verified
+   re-enrollment or revoke sessions whose provenance or caveats cannot be
+   faithfully rebound. Show every affected subject and route to authorized
+   administrators. Never silently collapse identity or change a ready order.
+3. Bind management RPC to an explicit base selector or a verified typed scope
+   resolving exactly one effective overlay. Ambiguity or stale overlay refuses.
+   Extend the wire directive union with closed versioned map-state/type/field,
+   move/rebind/archive-edge, map-actor/binding, revoke-session and gate-policy
+   dispositions, plus tightly scoped grandfather for ordinary data drift. Name
+   original selector, original digest/revision, intended final identity and
+   postcondition. Respect old and new owners. No grandfather or fail-open for
+   identity, evidence, missing facts, closure coverage, ACLs or privilege class.
+   A type mapping into or out of a principal type requires identity-admin and
+   all corresponding protected validation, even in a plan that also changes
+   which types are principal types.
+4. Simulate the **final** multi-record graph, including canonical Parent,
+   embedded and standalone edges, provider facts, absent buckets and concurrent
+   source generations. Validate final node fields/refs, structural constraints,
+   protected field writers, queue membership/order, delegate and membership
+   closures, gate eligibility and bound validating-pre inputs using the same
+   compiled engine as the Writer. Produce digest-only/redacted diagnostics
+   when current authority cannot expose an endpoint. Require full authorized
+   inventory for a plan. Missing observations fail the plan.
+5. Simulate bootstrap/seed consumption, actual proof issuers, active existing
+   admins and reachable login/renew/revoke, identity/grant administration,
+   ontology plan/apply and audited recovery routes under the entire resulting
+   policy chain. Keep at least one independently verified, usable human
+   maintainer with the required protected rights and presence capability,
+   who is eligible before and after an ordinary protected change. Require
+   explicit two-step handover for replacing the last maintainer. Seed creation
+   is the separately sealed bootstrap exception. Reject policies whose required
+   quorum is impossible from eligible distinct active identities or unavailable
+   proof providers at installation. Check route availability as well as
+   abstract Eval results. Disabling the final issuer, changing protected
+   type/field definitions, archiving an admin, or narrowing a grant/caveat
+   triggers the same check. Session expiry or external credential loss may
+   still require operator recovery. No fabricated online fallback.
+6. Return exact inventories, proposed source and directive hashes, affected
+   row, event, closure and index counts, old/new samples and unmatched effects,
+   policy/filter/capability/version pins, actor, exact CAS and applicable
+   route. Classify retained pending votes, terminal receipts, token-binding
+   changes and resolver admission changes explicitly. Refuse undispositioned
+   semantic differences. A protected plan is immutable and process-local until
+   publication. An expired/evicted plan requires replanning.
+7. Ordinary apply enforces ≤5,000 affected migration rows, ≤5,000 changed
+   closure rows and the actual changeset/event cap **during plan and apply**.
+   A source and N changed rows emitting one event each must satisfy N+1 ≤1,000;
+   charge additional events and allocations individually. Never truncate to
+   fit. For larger cutovers choose the quiesced shadow route: consistent
+   store-aware backup plus provider checkpoints, independently sealed
+   inventories, bounded generation build, full validation, frozen lease,
+   exact head/epoch/credential and provider CAS, and one authenticated
+   generation switch. Prepare large immutable artifacts before switching.
+   Publish an atomic manifest referring to content-addressed verified
+   sections and their historical base. History/restore readers must understand
+   this format before the first switch. No series of publicly visible partial
+   authority updates. Failure/crash before G leaves the prior generation
+   authoritative. After G recover from the committed manifest and receipt.
+8. In the migration changeset bind `migration/generalized-ontology/v1` to
+   store/incarnation, parent head, G, predecessor markers/receipts, sealed
+   mappings/input digests, inventories, exact candidate digest, event and
+   closure counts, checkpoint origins/generations, index certificates, proof
+   and operator-approved plan digest. Authenticate marker bytes against the
+   independent changeset receipt on cold open. Preserve the earlier mapping
+   and checkpoint bytes, including a provider that has no active items.
+   Sign/fence all writers, including native restore/import, repair and direct
+   shadow-driver paths. Old binaries reject opening a store with an unsupported
+   active edition for writes. Enforce that at the storage access/lease layer
+   or through an exclusive upgraded store incarnation inaccessible to old
+   writers. A JSON tag recognized only by new binaries is insufficient.
+9. Before G, historical decode/replay uses the exact original schema, event
+   bodies, principal descriptors, request hash and receipt keys. At/after G
+   use the authenticated generation, including as-of graph/checkpoint and the
+   historical policy/decision reference. Use current authorization for what
+   can be delivered. Preserve the old key namespace for replay by the same
+   sealed subject; an ambiguous mapping or changed caller refuses. Never run
+   old effects during replay. Keep history floor ≤ earliest required marker
+   revision minus one, or install a separately authenticated successor proof.
+   Changes to policy after G are new revisions. Rolling a binary back requires
+   the sealed pre-G backup and a separate incidence/recovery decision. It is
+   never an in-place downgrade of successful post-G writes.
+
+For disposable rehearsals run unmarked, field-marked, typed scoped, actual
+native-status import with provider, and Plug-native full restore fixtures on
+SQLite and PostgreSQL. Include checkpoint-only mutation at a stable graph
+head, truly empty initialization, live and tombstoned rows, suppressed
+provider branches, interrupted publication and transition across R then G.
+Keep authoritative pre/post hashes, before/at/after historical query and
+receipt bytes, permitted disclosure deltas, throughput, cold reopen and
+transaction traces. A currently unsupported marked source-plane or streaming
+restore combination needs a real implementation before that combination can
+be admitted. Scope rehearsal and working on this branch do not authorize
+switching the production ledger.
+
+## Compatibility example and acceptance evidence
+
+Lower the installed category to explicit sets for ready, started, terminal,
+success, failure and backlog where a preset consumer needs them. Preserve
+the exact Completed/failure test, native done/success restriction and the
+original closed slot domain. Attach the original action names, method-bound
+effects and public aliases. For each legacy type that implicitly received
+priority/template/await, copy the effective field schema and exposure. For
+marked types preserve their real sparse declarations. Keep documented wire
+selectors, errors, event and response ordering, timestamps, lease ownership,
+cursor modes and permission checks. An unsupported old installed route stays
+unavailable unless the operator explicitly installs its new authority.
+Where fidelity conflicts with protected security invariants (e.g. a legacy
+unattributed report), the plan refuses until a concrete mapping, deactivation,
+or accepted re-enrollment is selected. New Beads setups may explicitly select
+the legacy-hybrid or marked-declared order profile.
+
+The [executable transition witness](spec/beads-transition-witness.go.txt)
+strictly decodes and links the worked table above, enumerates every stock
+source state, slot and combination of four independent guard facts, and
+compares its decisions with the real Go evaluator for three constructor/epoch
+combinations. The initial table is the actual input to that check. This
+design-time proof covers compilation of the stock transition fragment.
+Full preset acceptance requires the following additional runtime receipts.
+
+The baseline comparison executed 576 cases per edition, 1,728 in all:
+
+| Constructor / source epoch | Effective compilation digest | Mismatches |
+|---|---|---:|
+| LegacyDefaultDocument / unmarked | `fa73e2abc7099ecd81b7132791b3e67222ff10adc2666618666abba3a45266e1` | 0 |
+| DefaultDocument / unmarked | `b80838cbc7d5beaabfba4ecdd9fd8faab0c09acece15629c508d5798e0b60fab` | 0 |
+| DeclaredDefaultDocument / marked | `4bc9bbcdc9fd0e287e79349f25b3f607cac27c957ed8dc74bfe010871dd57f30` | 0 |
+
+Reproduce from the repository root using Go 1.26.10. The temporary overlay
+adds one test input to the Go invocation and the example comes directly from
+this document.
+
+```sh
+timeout -k 10 120 python3 -c '
+import json, os, pathlib, subprocess, tempfile
+r = pathlib.Path.cwd()
+d = r / "engdocs/design/plug"
+with tempfile.TemporaryDirectory() as tmp:
+    overlay = pathlib.Path(tmp, "overlay.json")
+    source = r / "internal/core/ontology/generalized_design_witness_test.go"
+    overlay.write_text(json.dumps({"Replace": {str(source): str(d / "spec/beads-transition-witness.go.txt")}}))
+    env = dict(os.environ, PLUG_DESIGN_SPEC=str(d / "generalized-ontology-and-principals.md"))
+    subprocess.run(["go", "test", "-overlay", str(overlay), "-count=1", "-run", "^TestStockDesignWitness$", "-v", "./internal/core/ontology"], env=env, check=True)
+' </dev/null
+```
+
+| ID | Required evidence on the integrated candidate |
+|---|---|
+| A | Strict decode/compile/get/schema/describe/plan/apply through the normal wire for the complete Beads editions and a renamed generic document. One-state document and dual-role team operate with zero issue fields, slots, timestamps or ready rows. Rename all relation/status/type/field keys and repeat. Negative corpus for unknown/cyclic/oversize definitions and index coverage. |
+| B | Golden pre-G vs post-G differential for all named and batch operations, two representations of Parent, DAG diamonds, pair and kind replacement, mixed cycle unions, each waits-for form, external collisions, guards and explanation/redaction separately. Include Beads ready vs claim exclusions, timer equality and ±1ns, all rank/declared cross-type tie cases, no creation time, provider-only, unassigned and terminal null cases. Verify errors, events, count/page order and receipt bytes or named edition projection. |
+| C | Authenticated RPC across ordinary, scoped, historical, provider and installed fixed-policy routes. Check point interpreter vs compiled SQL across all pages/counts, empty explicit caveats, multiple issuers, archived/reactivated principals, context revoke, project/team dual roles, hidden endpoints. Test ordinary create/retype/import/restore/callback/plan and cross-scope edits cannot introduce privileges. Public error projections must not enumerate secret membership. |
+| D | Attributed manual, resolver, hybrid, veto/timeout, multi-hop and ambiguous collapse, cross-leaf distinctness, authored-by exclusions, human presence from OIDC, API key without presence, and state changes while pending. Concurrent approval/resolve, old-key replay after archival, policy edit, revocation/inactive intermediates, context digest change and restart. Inspect immutable records, redacted event/watch, proof consumption and terminal decision identity. |
+| E | Force concurrent edge insert/insert, deletion of last path in a diamond, revocation vs claim/attest/read, ontology edit vs ordinary mutation, empty bucket vs insert, provider generation change at unchanged head, proof nonce vs two requests and two simultaneous last-admin changes. Assert serializable outcome, exact refusal or reset, and consistent history/index/receipt after injected pre-commit, mid-publication and response-loss failures. Test 4,999/5,000/5,001 closure changes separately from migration affected rows and 999/1,000/1,001 event cases. |
+| F | Rehearsal and cold recovery matrix above. Pin real baseline fixtures independently of the new decoder. Include old built-in, marked and native defaults, renamed scopes, removed overlay, active/archived principals, historical missing approvals/creator refs and forbidden resolver calls. Check both engine data and point-in-time history on both sides of G. |
+| P | Execute Q4 page, Q5 successful and terminal/contended claim, Q6 grouped count with actual SQL/lock plans. Both engines, 100,000 nodes/depth 10, 100%, 1% and 0.1% visibility with exact totals, current Plans A/B where applicable, three warmups and ≥20 measured samples per cell. Every Q4 and end-to-end Q5 p95 <50 ms, Q6 p95 <250 ms. Retain all samples, SQL EXPLAIN plans, rows scanned/returned, allocation, chosen strategy and engine version. Include dense/sparse, warm and fresh generations, and timed 50,001-row shadow rewrite or exact ordinary refusal. Record 200-agent contention with the installed authorizer and mutator, required write-conflict rate <1%. An isolated SQL timing, positive subquery, aggregate average or historical spike cannot pass P. |
+
+Each receipt records commit/tree/parent/base, clean input, command and exit,
+tool/engine/fixture digests, start/end, cells attempted, failed and unsupported.
+A failed prerequisite is NOT_RUN. Preserve historical RED and new adverse
+cells. The final integrated certification names the exact branch head including
+any review fix. HEAD moves invalidate earlier claims about that head.
+
+## Slices, ownership and integration order
+
+Each row has one write owner while active. The contract slice freezes shared
+Go types/ports, operation tags, error codes, digest encodings, source edition
+and golden reference fixtures before their consumers launch. `depends on`
+means the predecessor must be verified and integrated onto the initiative
+branch. Later slices may edit a previously owned package only after that
+owner has landed. For concurrent slices that share an existing package,
+the table explicitly assigns files or new package directories. The manager
+who owns the entry point merges its adapters. Cross-owner contract changes
+return to the integration lead before either consumer changes it.
+
+| Slice | Depends on | Files or packages owned, contract and receipt |
+|---|---|---|
+| S1. Edition and IR | — | `internal/core/ontology` schemas/compiler, protected source codec, `model` and `port` additions, frozen IR/receipt wire types, versioned new `driver` interfaces. Pure preset translator and minimal generic fixture. Compile both editions, compare witness and deterministic digests; enforce security closure, capability and budget validation. A/source B. |
+| S2. Storage projections | S1 | `internal/storage/{driver,memory,sourceindex,sqlite,postgres}`. Implement guarded versioned indexes, hits/misses, closure/epochs, proof and receipt atomic primitives, SQL lowering/explain hooks, support detection, historical gates. Differential driver conformance and bounds/rollback parts of C/E/P. No source activation. |
+| S3. Graphs and guards | S1 | New `internal/core/graphpolicy` and `guardfacts`, existing `scopeclosure` read-only interface adapter if needed. Pure generic structural/quantifier and consumer-specific evaluator over a versioned graph interface, final-group validation and cycle unions, immutable tracked observations. Golden B + deferred/fanout/unknown tests. No live Writer or driver edits. |
+| S4. Verified principal and policy | S2, S3 | `internal/core/authz`, `internal/server/{authn,authzrpc}`, `internal/plugins/{authnoidc,authnapikey,authzfixed}` and new `internal/core/principal`. Bind verified node/caveats, protected grants/closure, proof/context checks, Eval and FilterExpr execution contract, bootstrap and lockout simulator. Actual fixed, no-auth and proof-provider tests C/E. Composition wiring comes later. |
+| S5. Unified gate evaluator | S3 | New `internal/core/attestation` only. Receives immutable verified actor/proof, graph observations and snapshot ports from S1. Pure policy compilation/evaluation, stable distinct matching, history/decision codec, bounds and legacy adapters. D with deterministic inputs, no production permit. |
+| S6. Writer, services and queue | S2, S3, S4, S5 | `internal/core/{pipeline,service,recordimage}`, `internal/server/pluginhost`, `plugins/workflow`. Wire ordered actions, protected and ordinary admission, validator routing, graph, queue/claim, gate/identity effects and all bypass paths. Embed S4/S5, perform commit-guard races and checkpoint fences. Existing callers continue on pre-G rules. B–E targeted. |
+| S7. Migration and recovery | S6 | `internal/core/{ontologymigration,ontologyops,scopemigration,scopecoverage,scopeprojection,restore,dumpformat,nativeprojection}`, shadow tooling. Authoritative full inventory and lockout simulation, wire-plan DTOs behind ports, G and predecessor proofs, cutover/restore/replay. F/E, caps and explicit refusals. |
+| S8. Public surface and disclosure | S6 | `internal/api/wire`, `internal/server/{rpc,ontologyrpc}`, `cmd/plug`, SDKs, `internal/core/{events,viewops}`, `pluginapi`. Expose typed transitions and attest aliases, schemas, CLI preset selection, masked receipt/history/event output and stable legacy errors. Public B/C/D and redaction tests with disposable host. No edit to S7 packages. |
+| S9. Composition and qualification | S7, S8 | `internal/server/composition`, integrated spec/integration/performance fixtures and the final wire capability switch. Actual authn/authorizer/ontology/provider setup; qualify the complete migration/rollback boundary and both engines. A–F and P, integrated Bazel, local artifacts and cleanup. |
+
+Wave S1 is a single prerequisite. S2/S3 can run concurrently. As soon as S3
+lands S5 can start, while S4 waits for S2 and S3. S7/S8 are independent after
+S6. Leaf executors own disjoint files in separate worktrees. The overseer
+validates each dependency at a recorded branch commit, merges verified slices,
+and repeats integration tests there. A green pure package cannot close its
+parent runtime acceptance item. Seed the epic, children and dependency links
+only after all seven reviewers clear the reviewed revision. Implementation
+ends on the local initiative branch.
