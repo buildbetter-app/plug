@@ -185,3 +185,55 @@ func TestTypedAuthorizationFitsTheBoundedEventContextSnapshot(t *testing.T) {
 		t.Logf("%s typed event context used %d point reads", proposal.Meta.Method, reader.points)
 	}
 }
+
+// The permit component contributes nothing to reads, lists or claims: point
+// checks and compiled filters keep the fixed CP7 answers once it is installed.
+func TestTypedPermitsLeaveFixedReadsAndFiltersUnchanged(t *testing.T) {
+	ctx := context.Background()
+	refs := []model.Ref{typedRef("brief-draft"), typedRef("issue-open"), typedRef("brief-other"), typedRef("brief-closed"), typedRef("release-staged")}
+	user := model.PrincipalRef{Kind: "user", ID: "user:v1-owner"}
+	for _, hierarchy := range []bool{false, true} {
+		for _, installed := range []bool{false, true} {
+			f := newTypedFixture(t, hierarchy, true)
+			if installed {
+				f.install(t, typedV1Tuples()...)
+			}
+			for _, row := range []struct {
+				principal model.PrincipalRef
+				action    authz.Action
+				method    string
+				want      []bool
+			}{
+				{user, authz.Read, "bead.ready", []bool{true, true, true, true, true}},
+				{user, authz.Read, "bead.get", []bool{true, true, true, true, true}},
+				{typedAuthor(), authz.Read, "bead.ready", []bool{false, false, false, false, false}},
+				{typedAuthor(), authz.Modify, "bead.claimNext", []bool{true, true, true, false, true}},
+				{typedWorker(), authz.Modify, "bead.update", []bool{true, true, true, false, true}},
+				{user, authz.Modify, "bead.update", []bool{false, false, false, false, false}},
+				{typedAuthor(), authz.Modify, "bead.create", []bool{false, false, false, false, false}},
+			} {
+				binding, err := f.app.Checker.BindAuthorization(ctx, f.reader(t), row.principal, row.action, authz.Bead, row.method)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := binding.Check(ctx, refs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				filter, err := binding.Filter()
+				if err != nil {
+					t.Fatalf("hierarchy=%v permits=%v %s %s filter: %v", hierarchy, installed, row.action, row.method, err)
+				}
+				for i, ref := range refs {
+					matched, err := filter.Match(ctx, binding.slice, authz.Resource{Kind: authz.Bead, Ref: ref})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got[i] != row.want[i] || matched != row.want[i] {
+						t.Fatalf("hierarchy=%v permits=%v %s %s %s on %s: check=%v filter=%v, want %v", hierarchy, installed, row.principal.ID, row.action, row.method, ref.ID, got[i], matched, row.want[i])
+					}
+				}
+			}
+		}
+	}
+}
