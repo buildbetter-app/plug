@@ -270,6 +270,12 @@ func (c *Checker) authorize(ctx context.Context, stage port.AuthorizationStage, 
 	if proposal.Meta.Scope != nil {
 		ctx = model.WithScope(ctx, *proposal.Meta.Scope)
 	}
+	// Owned-type creates and node.transition are authorized only by explicit
+	// typed decisions on the live chain. They never reach the scoped-create,
+	// hierarchy, CP7 or lifecycle routes below; every other proposal does.
+	if handled, err := c.authorizeTyped(ctx, stage, proposal, reader); handled {
+		return err
+	}
 	for _, ch := range proposal.Changes {
 		if _, ok := scopedCreateTarget(ch, proposal.Meta); ok {
 			if reader == nil {
@@ -591,6 +597,10 @@ func (c *Checker) modifyDecision(ctx context.Context, snapshot Snapshot, p model
 func (c *Checker) Visible(_ context.Context, p model.PrincipalRef, d wire.MethodDesc) (bool, error) {
 	if d.Permission == "none" || d.Name == "server.hello" || strings.HasPrefix(d.Name, "rpc.") {
 		return true, nil
+	}
+	if d.Name == typedTransitionMethod {
+		// An explicit typed permit can name a User or a User-sponsored Agent.
+		return p.Kind == "user" || p.Kind == "agent" && p.Sponsor != nil && p.Sponsor.Kind == "user", nil
 	}
 	if d.Permission == "read" {
 		return p.Kind == "user", nil

@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "authzrpc",
-    srcs = ["authority.go", "authzrpc.go", "blocked.go", "checker.go", "claim.go", "cycles.go", "gate_listing.go", "hierarchy.go", "hierarchy_read.go", "history.go", "lifecycle.go", "node_reference_batch.go", "node_transition.go", "ready_compiled.go", "ready_count.go", "rule_install.go", "scope.go", "service.go", "slice.go", "source_workflow.go", "v1_ordinary.go", "workflow_claimnext.go", "workflow_lifecycle.go", "workflow_reads.go"],
+    srcs = ["authority.go", "authzrpc.go", "blocked.go", "checker.go", "claim.go", "cycles.go", "gate_listing.go", "hierarchy.go", "hierarchy_read.go", "history.go", "lifecycle.go", "node_reference_batch.go", "node_transition.go", "ready_compiled.go", "ready_count.go", "rule_install.go", "scope.go", "service.go", "slice.go", "source_workflow.go", "typed_authz.go", "v1_ordinary.go", "workflow_claimnext.go", "workflow_lifecycle.go", "workflow_reads.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/server/authzrpc",
     visibility = ["//:__subpackages__"],
     deps = [
@@ -151,6 +151,27 @@ go_test(
         "//internal/server/rpc",
         "//internal/server/transport/httpjson",
         "//internal/server/transport/inprocess",
+        "//internal/storage/driver",
+        "//internal/storage/memory",
+    ],
+)
+
+go_test(
+    name = "typed_authz_test",
+    srcs = ["typed_authz_test.go", "typed_rules_test.go"],
+    embed = [":authzrpc"],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/port",
+        "//internal/core/service",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/storage/conformance",
         "//internal/storage/driver",
         "//internal/storage/memory",
     ],

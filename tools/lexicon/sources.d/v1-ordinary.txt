@@ -18,10 +18,14 @@ internal/core/service/node_transition.go
 internal/core/service/node_transition_test.go
 internal/integration/v1ordinary/README.md
 internal/plugins/authzpermits/BUILD.bazel
+internal/plugins/authzpermits/chain_test.go
 internal/plugins/authzpermits/permits.go
 internal/plugins/authzpermits/permits_test.go
 internal/server/authzrpc/node_transition.go
 internal/server/authzrpc/rule_install.go
+internal/server/authzrpc/typed_authz.go
+internal/server/authzrpc/typed_authz_test.go
+internal/server/authzrpc/typed_rules_test.go
 internal/server/authzrpc/v1_ordinary.go
 internal/server/authzrpc/v1_ordinary_test.go
 internal/server/rpc/node_transition.go

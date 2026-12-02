@@ -1,0 +1,239 @@
+package authzrpc
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/core/authz"
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/port"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzpermits"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+)
+
+func TestTypedInstallRuleSetIsSealedAndNamespaceBound(t *testing.T) {
+	f := newTypedFixture(t, true, true)
+	checker := f.app.Checker
+	installed := len(checker.Chain().Rules)
+	if err := checker.InstallRuleSet(nil); err == nil {
+		t.Fatal("nil rule set installed")
+	}
+	var absent *authzpermits.RuleSet
+	if err := checker.InstallRuleSet(absent); err == nil {
+		t.Fatal("typed nil rule set installed")
+	}
+	foreign := f.app.Namespace
+	foreign.InstallationID = "foreign"
+	other, err := authzpermits.New(foreign, typedV1Tuples())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checker.InstallRuleSet(other); err == nil || !strings.Contains(err.Error(), "namespace") {
+		t.Fatalf("foreign namespace rule set: %v", err)
+	}
+	if got := len(checker.Chain().Rules); got != installed {
+		t.Fatalf("refused installs changed the live chain: %d rule sets, want %d", got, installed)
+	}
+	rules, err := authzpermits.New(f.app.Namespace, typedV1Tuples())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checker.InstallRuleSet(rules); err != nil {
+		t.Fatal(err)
+	}
+	live := checker.Chain()
+	if len(live.Rules) != installed+1 || live.Rules[installed] != authz.RuleSet(rules) {
+		t.Fatalf("live chain = %d rule sets, want the permits appended after %d", len(live.Rules), installed)
+	}
+	// Chain returns a copy, and the composition's construction-time copy
+	// never gains the extension's rule set.
+	live.Rules[installed] = nil
+	if checker.Chain().Rules[installed] != authz.RuleSet(rules) || len(f.app.Chain.Rules) != installed {
+		t.Fatal("chain copies alias the live installation")
+	}
+	if err := f.authorize(t, port.AuthorizeBefore, typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-m", typedTestProject))); err != nil {
+		t.Fatalf("installed permit: %v", err)
+	}
+	again, err := authzpermits.New(f.app.Namespace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checker.InstallRuleSet(again); err == nil || !strings.Contains(err.Error(), "before the checker serves a decision") {
+		t.Fatalf("install after a served decision: %v", err)
+	}
+	if len(checker.Chain().Rules) != installed+1 {
+		t.Fatal("a refused install changed the live chain")
+	}
+
+	// A denied decision seals the checker too: CP7 alone cannot be widened
+	// after it has answered.
+	g := newTypedFixture(t, true, true)
+	typedRequireDenied(t, g.authorize(t, port.AuthorizeBefore, typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-n", typedTestProject))), "typed create is not permitted")
+	late, err := authzpermits.New(g.app.Namespace, typedV1Tuples())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.app.Checker.InstallRuleSet(late); err == nil {
+		t.Fatal("rule set installed after a denied decision")
+	}
+	typedRequireDenied(t, g.authorize(t, port.AuthorizeBefore, typedProposal(typedAuthor(), "bead.create", typedBriefCreate(t, "brief-n", typedTestProject))), "typed create is not permitted")
+}
+
+func TestTypedVisibleAdvertisesNodeTransitionOnly(t *testing.T) {
+	user := model.PrincipalRef{Kind: "user", ID: "user:v1-owner"}
+	sponsored := typedAuthor()
+	serviceSponsored := model.PrincipalRef{Kind: "agent", ID: "agent:v1-author", Sponsor: &model.PrincipalRef{Kind: "service", ID: "service:v1-ci"}}
+	unsponsored := model.PrincipalRef{Kind: "agent", ID: "agent:v1-author"}
+	service := model.PrincipalRef{Kind: "service", ID: "service:v1-ci"}
+	principals := []model.PrincipalRef{user, sponsored, serviceSponsored, unsponsored, service}
+	for _, lifecycle := range []bool{false, true} {
+		f := newTypedFixture(t, true, lifecycle)
+		for _, row := range []struct {
+			desc wire.MethodDesc
+			want []bool // user, sponsored agent, service-sponsored agent, unsponsored agent, service
+		}{
+			{wire.MethodDesc{Name: "node.transition", Permission: "transition"}, []bool{true, true, false, false, false}},
+			// Every other method keeps its existing discovery policy.
+			{wire.MethodDesc{Name: "x.transition", Permission: "transition"}, []bool{false, false, false, false, false}},
+			{wire.MethodDesc{Name: "bead.create", Permission: "write"}, []bool{false, false, false, false, false}},
+			{wire.MethodDesc{Name: "bead.update", Permission: "write"}, []bool{false, true, false, false, false}},
+			{wire.MethodDesc{Name: "bead.close", Permission: "write"}, []bool{lifecycle, false, false, false, false}},
+			{wire.MethodDesc{Name: "tx.apply", Permission: "write"}, []bool{lifecycle, false, false, false, false}},
+			{wire.MethodDesc{Name: "x.workflow.invoke", Permission: "write"}, []bool{true, true, false, false, false}},
+			{wire.MethodDesc{Name: "bead.get", Permission: "read"}, []bool{true, false, false, false, false}},
+			{wire.MethodDesc{Name: "gate.approve", Permission: "approve"}, []bool{false, false, false, false, false}},
+			{wire.MethodDesc{Name: "rpc.methods", Permission: "none"}, []bool{true, true, true, true, true}},
+		} {
+			for i, principal := range principals {
+				got, err := f.app.Checker.Visible(context.Background(), principal, row.desc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != row.want[i] {
+					t.Fatalf("lifecycle=%v %s for %s/%s (sponsor %v) = %v, want %v", lifecycle, row.desc.Name, principal.Kind, principal.ID, principal.Sponsor != nil, got, row.want[i])
+				}
+			}
+		}
+	}
+}
+
+// typedBudgetReader enforces the Writer's bounded callback snapshot limit:
+// 32 point reads (Get refs and Observe keys) per invocation.
+type typedBudgetReader struct {
+	port.SnapshotReader
+	points int
+}
+
+func (r *typedBudgetReader) spend(points int) error {
+	r.points += points
+	if r.points > 32 {
+		return errors.New("subscriber snapshot read budget exceeded")
+	}
+	return nil
+}
+
+func (r *typedBudgetReader) Get(ctx context.Context, refs []model.Ref) ([]driver.Record, error) {
+	if err := r.spend(len(refs)); err != nil {
+		return nil, err
+	}
+	return r.SnapshotReader.Get(ctx, refs)
+}
+
+func (r *typedBudgetReader) Observe(ctx context.Context, keys []driver.LockKey) ([]driver.LockState, error) {
+	if err := r.spend(len(keys)); err != nil {
+		return nil, err
+	}
+	return r.SnapshotReader.Observe(ctx, keys)
+}
+
+func TestTypedAuthorizationFitsTheBoundedEventContextSnapshot(t *testing.T) {
+	f := newTypedFixture(t, true, true)
+	f.install(t, typedV1Tuples()...)
+	var changes []port.Change
+	for _, suffix := range []string{"p", "q", "r"} {
+		changes = append(changes, typedReleaseChanges(t, "release-"+suffix, "review-"+suffix, typedTestProject)...)
+	}
+	// Distinct create keys per subject keep the batch well formed.
+	for i := range changes {
+		if changes[i].Op.Create != nil && changes[i].Op.Create.Key == "release" {
+			changes[i].Op.Create.Key = changes[i].Resource.Ref.ID
+		}
+		if changes[i].Op.Create != nil && changes[i].Op.Create.Key == typedGateKey {
+			changes[i].Op.Create.Key = typedGateKey + "/" + changes[i].Resource.Ref.ID
+		}
+		if changes[i].Op.Link != nil {
+			changes[i].Op.Link.From = changes[i].Resource.Ref
+			changes[i].Op.Link.To = model.RefByKey(typedGateKey + "/review-" + strings.TrimPrefix(changes[i].Resource.Ref.ID, "release-"))
+		}
+	}
+	changes = append(changes, typedBriefCreate(t, "brief-o", typedTestProject))
+	for _, proposal := range []port.ProposedChange{
+		typedProposal(typedAuthor(), "tx.apply", changes...),
+		typedTransitionProposal(typedAuthor(), "publish", f.typedTransitionChange(t, "brief-draft", typedSetStatus("published"))),
+	} {
+		reader := &typedBudgetReader{SnapshotReader: f.reader(t)}
+		got, err := f.app.Checker.EventContext(context.Background(), typedDetach(t, proposal), reader)
+		if err != nil {
+			t.Fatalf("%s event context after %d point reads: %v", proposal.Meta.Method, reader.points, err)
+		}
+		if len(got.Chain) != 1 || got.Chain[0] != "authz/fixed" {
+			t.Fatalf("event context chain = %v", got.Chain)
+		}
+		t.Logf("%s typed event context used %d point reads", proposal.Meta.Method, reader.points)
+	}
+}
+
+// The permit component contributes nothing to reads, lists or claims: point
+// checks and compiled filters keep the fixed CP7 answers once it is installed.
+func TestTypedPermitsLeaveFixedReadsAndFiltersUnchanged(t *testing.T) {
+	ctx := context.Background()
+	refs := []model.Ref{typedRef("brief-draft"), typedRef("issue-open"), typedRef("brief-other"), typedRef("brief-closed"), typedRef("release-staged")}
+	user := model.PrincipalRef{Kind: "user", ID: "user:v1-owner"}
+	for _, hierarchy := range []bool{false, true} {
+		for _, installed := range []bool{false, true} {
+			f := newTypedFixture(t, hierarchy, true)
+			if installed {
+				f.install(t, typedV1Tuples()...)
+			}
+			for _, row := range []struct {
+				principal model.PrincipalRef
+				action    authz.Action
+				method    string
+				want      []bool
+			}{
+				{user, authz.Read, "bead.ready", []bool{true, true, true, true, true}},
+				{user, authz.Read, "bead.get", []bool{true, true, true, true, true}},
+				{typedAuthor(), authz.Read, "bead.ready", []bool{false, false, false, false, false}},
+				{typedAuthor(), authz.Modify, "bead.claimNext", []bool{true, true, true, false, true}},
+				{typedWorker(), authz.Modify, "bead.update", []bool{true, true, true, false, true}},
+				{user, authz.Modify, "bead.update", []bool{false, false, false, false, false}},
+				{typedAuthor(), authz.Modify, "bead.create", []bool{false, false, false, false, false}},
+			} {
+				binding, err := f.app.Checker.BindAuthorization(ctx, f.reader(t), row.principal, row.action, authz.Bead, row.method)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := binding.Check(ctx, refs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				filter, err := binding.Filter()
+				if err != nil {
+					t.Fatalf("hierarchy=%v permits=%v %s %s filter: %v", hierarchy, installed, row.action, row.method, err)
+				}
+				for i, ref := range refs {
+					matched, err := filter.Match(ctx, binding.slice, authz.Resource{Kind: authz.Bead, Ref: ref})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got[i] != row.want[i] || matched != row.want[i] {
+						t.Fatalf("hierarchy=%v permits=%v %s %s %s on %s: check=%v filter=%v, want %v", hierarchy, installed, row.principal.ID, row.action, row.method, ref.ID, got[i], matched, row.want[i])
+					}
+				}
+			}
+		}
+	}
+}
