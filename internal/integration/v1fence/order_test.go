@@ -132,14 +132,11 @@ func TestF5Orderings(t *testing.T) {
 			h.hooks.set(nil, gate.hook, nil)
 			c := h.conn(calls)
 			h.renew()
-			got := make(chan wireCall, 1)
-			go func() {
-				got <- c.call(token, "a-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
-			}()
+			got := c.goCall(token, "a-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-a-rpc-stop")
 			close(gate.release)
-			call := <-got
+			call := await(t, got)
 			h.hooks.clear()
 			events := recorder.Events()
 			if call.Status != http.StatusOK || call.BodySHA256 != info.Digest || call.Reply.Error != nil {
@@ -162,14 +159,11 @@ func TestF5Orderings(t *testing.T) {
 			h.hooks.set(gate.hook, nil, nil)
 			c := h.conn(calls)
 			h.renew()
-			got := make(chan wireCall, 1)
-			go func() {
-				got <- c.call(token, "b-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
-			}()
+			got := c.goCall(token, "b-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-b-rpc-stop")
 			close(gate.release)
-			call := <-got
+			call := await(t, got)
 			h.hooks.clear()
 			refusedCall(t, call, http.StatusUnauthorized, "unauthenticated")
 			if call.BodySHA256 == info.Digest || strings.Contains(call.Body, `"items"`) {
