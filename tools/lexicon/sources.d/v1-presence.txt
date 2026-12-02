@@ -6,6 +6,7 @@ internal/core/presence/service_test.go
 internal/core/presence/webauthn.go
 internal/core/principal/BUILD.bazel
 internal/core/principal/principal.go
+internal/core/principal/principal_test.go
 internal/core/principal/registry.go
 internal/core/principal/resolve.go
 internal/core/principal/write.go
