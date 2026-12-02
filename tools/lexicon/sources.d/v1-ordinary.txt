@@ -21,3 +21,5 @@ internal/plugins/authzpermits/BUILD.bazel
 internal/plugins/authzpermits/permits.go
 internal/plugins/authzpermits/permits_test.go
 internal/server/authzrpc/rule_install.go
+internal/server/rpc/node_transition.go
+internal/server/rpc/node_transition_test.go
