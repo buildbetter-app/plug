@@ -197,7 +197,7 @@ func (s *c4Staged) disarm() (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ran, err := s.ran, s.err
-	s.stream, s.fn = "", nil
+	s.stream, s.fn, s.ran, s.err = "", nil, false, nil
 	return ran, err
 }
 
