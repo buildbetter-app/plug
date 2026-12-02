@@ -635,6 +635,26 @@ func (t *CommitTicket) Indeterminate(reason string) {
 	f.release(t, nil)
 }
 
+// Latch closes data admission and data commits at once (fail closed) after
+// a fault the owner cannot resolve locally, such as a publication that may
+// have committed outside the fence or a floor continuity fault. It takes
+// neither side of the boundary, so it never waits and cannot fail: a latch
+// only adds refusals. Frames admitted before it are still released, as after
+// a stop. Recover clears it.
+func (f *Fence) Latch(reason string) {
+	if f == nil {
+		return
+	}
+	f.state.Lock()
+	first := !f.latched
+	f.latched = true
+	term := f.term
+	f.state.Unlock()
+	if first {
+		f.trace(Event{Kind: EventLatched, Term: term, Error: reason})
+	}
+}
+
 // Recover installs the durable stops read back by the owner after an
 // indeterminate publication and clears the latch in the same state update,
 // so admission never reopens with an incomplete stop set.

@@ -313,9 +313,7 @@ func floorFault(err error) bool {
 // and reports the fault. The local deny stays durable and installed.
 func (o *Owner) continuityFault(ctx context.Context, stop stopEntry, cause error) error {
 	reason := "floor continuity fault at " + stop.StopID + ": " + cause.Error()
-	if ticket, err := o.fence.BeginCommit(context.WithoutCancel(ctx), publication.CommitIntent{Control: true, Method: "owner.continuity"}); err == nil {
-		ticket.Indeterminate(reason)
-	}
+	o.fence.Latch(reason)
 	o.trace(publication.Event{Kind: "floor_continuity_fault", Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: cause.Error()})
 	return fmt.Errorf("%w: %s: %v", ErrFloorContinuity, stop.StopID, cause)
 }

@@ -353,21 +353,32 @@ func (j *journal) mutateOnce(ctx context.Context, intent publication.CommitInten
 		// The driver published without running the fenced pre-COMMIT
 		// callback. The local fact view cannot be proven current: latch data
 		// admission closed (fail closed) until the owner recovers.
-		if ticket, latchErr := j.fence.BeginCommit(context.WithoutCancel(ctx), publication.CommitIntent{Control: true, Method: "owner.latch"}); latchErr == nil {
-			ticket.Indeterminate("journal publication bypassed the fence")
-		}
+		j.latch("journal publication bypassed the fence")
 		return state, true, errors.New("owner: journal publication bypassed the fence")
 	case err == nil:
 		gate.Committed()
 		return state, true, nil
 	default:
-		if _, unknown := driver.Indeterminate(err); unknown {
+		_, unknown := driver.Indeterminate(err)
+		switch {
+		case unknown && gate.Ticket() == nil:
+			// The outcome is unknown and the fenced pre-COMMIT callback never
+			// ran, so the publication may have committed outside the fence:
+			// latch, as for a proven bypass.
+			j.latch("journal publication outcome unknown outside the fence")
+		case unknown:
 			gate.Indeterminate("journal publication outcome unknown")
-		} else {
+		default:
 			gate.Aborted()
 		}
 		return journalState{}, false, err
 	}
+}
+
+// latch closes data admission (fail closed) at once, until the owner
+// recovers.
+func (j *journal) latch(reason string) {
+	j.fence.Latch(reason)
 }
 
 // recordStart durably records the open term and, in the same fenced

@@ -71,6 +71,7 @@ const (
 	EventTermClosing    = "term_closing"
 	EventTermClosed     = "term_closed"
 	EventLatchRecovered = "latch_recovered"
+	EventLatched        = "latched"
 )
 
 // Recorder is an in-memory Tracer that assigns one global sequence.

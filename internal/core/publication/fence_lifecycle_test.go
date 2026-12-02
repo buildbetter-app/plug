@@ -472,3 +472,54 @@ func TestRecoverPublishesStopsTogetherWithTheLatchClear(t *testing.T) {
 		t.Fatal("recovery did not finish")
 	}
 }
+
+// TestLatchClosesAdmissionWithoutWaiting checks that Latch closes data
+// admission and data commits at once, even while another writer holds the
+// exclusive side, and that Recover clears it.
+func TestLatchClosesAdmissionWithoutWaiting(t *testing.T) {
+	ctx := context.Background()
+	f, recorder := newOpenFence(t, Config{})
+	staged := stageFrame(t, f, testFrame("conn", "before", 1, "before"))
+	admitted, err := staged.Admit(ctx)
+	if err != nil {
+		t.Fatalf("Admit before the latch: %v", err)
+	}
+	holder, err := f.BeginCommit(ctx, CommitIntent{Control: true, Method: "test.hold"})
+	if err != nil {
+		t.Fatalf("BeginCommit(test.hold): %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		f.Latch("test fault")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(f.Config().PublicationBudget):
+		t.Fatal("Latch waited for the exclusive side")
+	}
+	holder.Aborted()
+	f.Latch("second fault")
+	if status := f.Status(); !status.Latched || f.Serving() {
+		t.Fatalf("status after Latch = %+v", status)
+	}
+	if got := writeAll(t, admitted); string(got) != "before" {
+		t.Fatalf("frame admitted before the latch wrote %q", got)
+	}
+	if _, err := stageFrame(t, f, testFrame("conn", "after", 1, "after")).Admit(ctx); !errors.Is(err, ErrLatched) {
+		t.Fatalf("Admit after Latch = %v, want ErrLatched", err)
+	}
+	if _, err := f.BeginCommit(ctx, CommitIntent{Method: "bead.create"}); !errors.Is(err, ErrLatched) {
+		t.Fatalf("data BeginCommit after Latch = %v, want ErrLatched", err)
+	}
+	if err := f.Recover(ctx, nil); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if !f.Serving() {
+		t.Fatal("Recover did not clear the latch")
+	}
+	latched := eventsOf(recorder.Events(), EventLatched)
+	if len(latched) != 1 || latched[0].Error != "test fault" || latched[0].Term != 1 {
+		t.Fatalf("latch trace = %+v, want exactly the first latch", latched)
+	}
+}
