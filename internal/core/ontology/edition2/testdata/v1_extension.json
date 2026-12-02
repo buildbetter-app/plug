@@ -35,7 +35,7 @@
   },
   "types": {
     "brief": {"name": "Brief", "workflow": "editorial", "fields": {
-      "approved_text": {"type": "boolean", "write": "ordinary"}
+      "approved_text": {"type": "boolean"}
     }},
     "release": {"name": "Release", "workflow": "shipment", "fields": {
       "artifact_digest": {"type": "string", "required": true, "write": "create_only"}

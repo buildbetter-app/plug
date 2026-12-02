@@ -504,11 +504,14 @@ func explicitEmpty(n *jsonNode, kind jsonKind, member string) error {
 }
 
 // erased refuses explicit presence that the compiled V1 form would erase:
-// empty optional lists and maps, and false optional booleans. Their compiled
-// encodings equal the omitted member's, so the digest could not bind the
-// presence the source states. They are legal plug.ontology/2 encodings that
-// the narrower V1 codec cannot represent, hence unsupported rather than
-// silently normalized.
+// empty optional lists and maps, false optional booleans (archived,
+// require_live_session, a field's required) and a field's default write
+// class ordinary. Their compiled encodings equal the omitted member's, so the
+// digest could not bind the presence the source states. They are legal
+// plug.ontology/2 encodings that the narrower V1 codec cannot represent,
+// hence unsupported rather than silently normalized. (An action's explicit
+// from equal to its default expansion is a normalized definition, not erased
+// presence; see decodeAction.)
 func erased(n *jsonNode, what string) error {
 	return planError(CodeUnsupported, n.path(), "%s is outside the V1 subset: it compiles exactly like the omitted member, so the digest cannot bind its presence; omit it", what)
 }

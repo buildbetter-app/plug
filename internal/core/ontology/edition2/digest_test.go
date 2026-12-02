@@ -205,6 +205,39 @@ func TestDigestChangesWithSemantics(t *testing.T) {
 	}
 }
 
+// Presence the compiled form would erase is refused (see TestCompileRefusals),
+// while an action's explicit from equal to its default expansion is a
+// normalized definition: it compiles to the same canonical bytes and digest
+// as the omitted member. A from that differs from the expansion changes the
+// digest.
+func TestDigestNormalizesFromEqualToItsExpansion(t *testing.T) {
+	base := compileOK(t, V1ExtensionDocument())
+	baseCanonical, err := base.CanonicalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range [][]string{
+		{"workflows", "editorial", "actions", "publish"},
+		{"workflows", "shipment", "actions", "deploy"},
+	} {
+		doc := v1Map(t)
+		delete(at(doc, path...), "from")
+		catalog := compileOK(t, encode(t, doc))
+		canonical, err := catalog.CanonicalJSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if catalog.Digest != base.Digest || !bytes.Equal(canonical, baseCanonical) {
+			t.Errorf("omitted from at %v: digest %s, want the explicit expansion's %s", path, catalog.Digest, base.Digest)
+		}
+	}
+	doc := v1Map(t)
+	delete(at(doc, "workflows", "assessment", "actions", "authorize_release"), "from")
+	if catalog := compileOK(t, encode(t, doc)); catalog.Digest == base.Digest {
+		t.Error("an omitted from whose expansion differs from the explicit list kept the digest")
+	}
+}
+
 func TestDigestDefinitions(t *testing.T) {
 	catalog := compileOK(t, V1ExtensionDocument())
 	canonical, err := catalog.CanonicalJSON()

@@ -66,8 +66,12 @@ var (
 // members detected after unescaping, valid UTF-8 scalar strings, lossless
 // numbers, no null, and the MaxDocumentBytes and MaxDocumentDepth budgets.
 // Explicit presence that the compiled form would erase (an empty optional
-// list or map, archived:false, require_live_session:false) is refused as
-// unsupported, so the digest binds everything the source states. Each
+// list or map, archived:false, require_live_session:false, a field's
+// required:false or write:"ordinary") is refused as unsupported, so the
+// digest binds everything the source states. An action's explicit from list
+// equal to its default expansion is a normalized definition instead: V1
+// refuses archived statuses, so both denote the same finite set of active
+// sources and compile and digest identically. Each
 // definition is then validated locally, and finally the compiler links
 // statuses, workflows, actions, guards, types, fields, edge kinds, policies
 // and obligations across the document. Memory stays linear in the document
@@ -285,6 +289,10 @@ func decodeAction(w Workflow, key string, n *jsonNode) (Action, error) {
 	if !contains(a.Targets, a.Default) {
 		return Action{}, planError(CodeInvalidValue, m["default"].path(), "default %q is not one of the targets of action %q", a.Default, key)
 	}
+	// An omitted from expands to every other workflow status. V1 has no
+	// archived status, so that is every active source, and an explicit list
+	// equal to the expansion is the same normalized definition (same compiled
+	// form and digest), not erased presence.
 	if node := m["from"]; node != nil {
 		if a.From, err = statuses(node); err != nil {
 			return Action{}, err
@@ -422,6 +430,9 @@ func decodeField(key string, n *jsonNode) (Field, error) {
 		if f.Required, err = boolean(node); err != nil {
 			return Field{}, err
 		}
+		if !f.Required {
+			return Field{}, erased(node, "an explicit required:false")
+		}
 	}
 	if node := m["write"]; node != nil {
 		write, err := str(node)
@@ -429,7 +440,9 @@ func decodeField(key string, n *jsonNode) (Field, error) {
 			return Field{}, err
 		}
 		switch WriteClass(write) {
-		case WriteOrdinary, WriteCreateOnly, WriteProtected:
+		case WriteOrdinary:
+			return Field{}, erased(node, `an explicit write:"ordinary"`)
+		case WriteCreateOnly, WriteProtected:
 			f.Write = WriteClass(write)
 		case "immutable", "server":
 			return Field{}, planError(CodeUnsupported, node.path(), "write class %q is outside the V1 subset", write)

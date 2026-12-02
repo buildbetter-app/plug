@@ -262,10 +262,10 @@ func TestCompileRefusals(t *testing.T) {
 			at(d, "types")["hotfix"] = map[string]any{"name": "Hotfix", "workflow": "shipment"}
 		}), CodeInvalidValue, deployObligation + "/gate/self"},
 		{"workload field not create_only", edited(func(d map[string]any) {
-			at(d, "types", "release", "fields", "artifact_digest")["write"] = "ordinary"
+			delete(at(d, "types", "release", "fields", "artifact_digest"), "write")
 		}), CodeInvalidValue, deployObligation + "/workload_fields/0"},
 		{"workload field not required", edited(func(d map[string]any) {
-			at(d, "types", "release", "fields", "artifact_digest")["required"] = false
+			delete(at(d, "types", "release", "fields", "artifact_digest"), "required")
 		}), CodeInvalidValue, deployObligation + "/workload_fields/0"},
 		{"undeclared workload field", edited(func(d map[string]any) {
 			at(d, "workflows", "shipment", "actions", "deploy", "obligation")["workload_fields"] = []any{"nope"}
@@ -354,6 +354,8 @@ func TestCompileRefusals(t *testing.T) {
 		{"explicit empty attestation_policies map", edited(func(d map[string]any) { d["attestation_policies"] = map[string]any{} }), CodeUnsupported, "/attestation_policies"},
 		{"explicit empty exclude", edited(func(d map[string]any) { v1Leaf(d, 1)["exclude"] = []any{} }), CodeUnsupported, verificationLeaf + "/exclude"},
 		{"explicit require_live_session false", edited(func(d map[string]any) { v1Leaf(d, 1)["require_live_session"] = false }), CodeUnsupported, verificationLeaf + "/require_live_session"},
+		{"explicit required false", edited(func(d map[string]any) { at(d, "types", "brief", "fields", "approved_text")["required"] = false }), CodeUnsupported, approvedField + "/required"},
+		{"explicit ordinary write class", edited(func(d map[string]any) { at(d, "types", "brief", "fields", "approved_text")["write"] = "ordinary" }), CodeUnsupported, approvedField + "/write"},
 		{"state_sets of another kind", edited(func(d map[string]any) { at(d, "workflows", "editorial")["state_sets"] = []any{} }), CodeInvalidValue, "/workflows/editorial/state_sets"},
 		{"exclude of another kind", edited(func(d map[string]any) { v1Leaf(d, 1)["exclude"] = map[string]any{} }), CodeInvalidValue, verificationLeaf + "/exclude"},
 	}
