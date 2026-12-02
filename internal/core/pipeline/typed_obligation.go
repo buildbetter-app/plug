@@ -16,15 +16,14 @@ import (
 // asks the bound hook (the refusing default without one) for the read-fact
 // locks it needs. A planning error refuses with zero writes.
 func (w *Writer) planObligation(ctx context.Context, p *prepared, by model.PrincipalRef, meta model.WriteMeta) error {
-	if meta.Method != TypedActionMethod || meta.Action == "" {
+	if meta.Method != TypedActionMethod || meta.Action == "" || len(p.refs) != 1 {
 		return nil
 	}
-	if len(p.refs) != 1 {
-		return failure("invalid_params", "node.transition requires exactly one existing node")
-	}
+	// Admission lowers node.transition to one patch. Only a stored core node
+	// can be an owned type; a provider item has no layer obligation.
 	subject := p.writes[p.refs[0].ID]
 	if subject == nil || subject.deleted || subject.kind != "bead" || len(subject.before) == 0 {
-		return failure("invalid_params", "node.transition requires exactly one existing node")
+		return nil
 	}
 	stored, err := DecodeDocument(subject.before)
 	if err != nil {
