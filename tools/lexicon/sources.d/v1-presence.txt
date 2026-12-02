@@ -38,3 +38,4 @@ internal/server/principalauthn/provider.go
 internal/server/principalauthn/provider_test.go
 internal/server/stepup/BUILD.bazel
 internal/server/stepup/stepup.go
+internal/server/stepup/stepup_test.go

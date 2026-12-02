@@ -1,13 +1,16 @@
 package v1presence_test
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/presence"
+	"github.com/buildbetter-app/plugs/internal/core/principal"
 	"github.com/buildbetter-app/plugs/internal/integration/v1presence/virtualauthn"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // P4-stepup-refusals: wrong, missing and replayed inputs are refused through
@@ -74,6 +77,10 @@ func TestP4StepUpRefusals(t *testing.T) {
 			h.conserve(c.step, before)
 		}
 
+		// A non-owner learns nothing from a malformed or empty credential id:
+		// for a live handle the refusal equals the unknown-handle refusal.
+		h.nonOwnerProbes("live", begun.ChallengeID)
+
 		// Neither step-up method has a dry run; a dry-run request is refused
 		// rather than performing a real protected write.
 		before := h.digest()
@@ -123,6 +130,9 @@ func TestP4StepUpRefusals(t *testing.T) {
 		h.ok("confirm-after-refusals", h.call("confirm-after-refusals", "alice", "auth.stepUp.complete", map[string]any{
 			"challengeId": begun.ChallengeID, "credential": standardJSON(t, good, map[string]any{})}))
 
+		// The same holds for a confirmed handle.
+		h.nonOwnerProbes("confirmed", begun.ChallengeID)
+
 		// Replayed inputs.
 		before = h.digest()
 		r = h.complete("replayed-assertion", "alice", begun.ChallengeID, good)
@@ -147,7 +157,90 @@ func TestP4StepUpRefusals(t *testing.T) {
 		// The second challenge is still usable with a fresh assertion.
 		h.ok("confirm-second", h.complete("confirm-second", "alice", second.ChallengeID, h.assert("alice", second.PublicKey)))
 		h.ev.readback("refusal-summary", "challenges", map[string]any{"first": begun.ChallengeID, "second": second.ChallengeID})
+
+		// Infrastructure failures are typed and retryable, never internal
+		// errors: a held protected fact lock hits the request deadline (busy),
+		// and the identical retry succeeds once the lock is released.
+		held := h.holdFact(presence.OwnerIndexKey(installation, rpID, nodeRef("hum-alice")))
+		blocked := beginParams(attestOperation("p4-blocked"), nil)
+		blocked["_meta"] = map[string]any{"deadlineMs": 2000}
+		before = h.digest()
+		r = h.call("begin-blocked-by-held-lock", "alice", "auth.stepUp.begin", blocked)
+		if r.Error == nil || r.Error.Data.Code != "busy" || !r.Error.Data.Retryable {
+			t.Fatalf("held lock: want retryable busy, got HTTP %d %s", r.Status, r.Response)
+		}
+		h.conserve("begin-blocked-by-held-lock", before)
+		held()
+		h.ok("begin-retry-after-release", h.call("begin-retry-after-release", "alice", "auth.stepUp.begin", blocked))
+
+		// A lost store lease is lease_not_held or busy, never internal_error.
+		if err := h.lease.Release(h.ctx); err != nil {
+			t.Fatal(err)
+		}
+		h.lease = nil
+		r = h.call("begin-after-lease-loss", "alice", "auth.stepUp.begin", beginParams(attestOperation("p4-lease"), nil))
+		if r.Error == nil || (r.Error.Data.Code != "lease_not_held" && r.Error.Data.Code != "busy") || !r.Error.Data.Retryable {
+			t.Fatalf("lost lease: want retryable lease_not_held or busy, got HTTP %d %s", r.Status, r.Response)
+		}
 	})
+}
+
+// nonOwnerProbes sends malformed and empty credential ids as two
+// non-owners (another human and the CI service) and requires exactly the
+// unknown-handle refusal with no durable change.
+func (h *host) nonOwnerProbes(label, challengeID string) {
+	h.t.Helper()
+	for _, who := range []string{"bob", "ci"} {
+		for name, id := range map[string]string{"malformed": "!!x!!", "empty": ""} {
+			step := "non-owner-" + label + "-" + who + "-" + name
+			before := h.digest()
+			r := h.call(step, who, "auth.stepUp.complete", map[string]any{"challengeId": challengeID, "credential": map[string]any{"id": id, "type": "public-key"}})
+			h.refusedPresence(step, r, presence.ClassMissing, "challenge_unknown")
+			h.conserve(step, before)
+			unknown := h.call(step+"-never-issued", who, "auth.stepUp.complete", map[string]any{"challengeId": "neverIssuedChallengeHandle0123456", "credential": map[string]any{"id": id, "type": "public-key"}})
+			if string(normalizeTrace(r.Response)) != string(normalizeTrace(unknown.Response)) {
+				h.t.Fatalf("%s: live and never-issued handles answer differently:\n%s\n%s", step, r.Response, unknown.Response)
+			}
+		}
+	}
+}
+
+// holdFact holds an update read-fact lock on one protected key in a
+// separate write transaction until the returned release is called.
+func (h *host) holdFact(key string) (release func()) {
+	h.t.Helper()
+	lock, err := principal.FactLock(key, driver.LockUpdate)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	tx, err := h.store.Write(h.ctx, h.lease)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if _, err := tx.Lock(h.ctx, []driver.LockRequest{lock}); err != nil {
+		h.t.Fatal(err)
+	}
+	return func() {
+		_ = tx.Rollback(context.Background())
+		_ = tx.Close()
+	}
+}
+
+// normalizeTrace removes the per-response trace ID and JSON-RPC id so two
+// refusals can be compared byte for byte.
+func normalizeTrace(raw []byte) []byte {
+	var envelope map[string]any
+	if json.Unmarshal(raw, &envelope) != nil {
+		return raw
+	}
+	delete(envelope, "id")
+	if e, ok := envelope["error"].(map[string]any); ok {
+		if d, ok := e["data"].(map[string]any); ok {
+			delete(d, "traceId")
+		}
+	}
+	out, _ := json.Marshal(envelope)
+	return out
 }
 
 // standardJSON renders an assertion the way a browser's

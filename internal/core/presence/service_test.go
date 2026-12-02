@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -112,6 +113,10 @@ func newBench(t *testing.T) *bench {
 }
 
 func (r *bench) human(id, subject, credential string) principal.Caller {
+	return r.humanUntil(id, subject, credential, r.clock.Add(time.Hour))
+}
+
+func (r *bench) humanUntil(id, subject, credential string, expires time.Time) principal.Caller {
 	t := r.t
 	node := model.RefByID(id, model.Natural64(0))
 	if _, err := r.registry.PutNode(r.ctx, principal.Node{Ref: node, Type: "human", Status: principal.StatusActive}); err != nil {
@@ -122,7 +127,7 @@ func (r *bench) human(id, subject, credential string) principal.Caller {
 	}
 	actor, _ := principal.ActorFor(principal.KindUser, node, nil)
 	cred := principal.Credential{Issuer: "people_idp", ID: credential, Subject: subject, Kind: principal.KindUser, Actor: actor,
-		Principal: node, Generation: 1, Audience: "plug:production", IssuedAt: r.clock, ExpiresAt: r.clock.Add(time.Hour),
+		Principal: node, Generation: 1, Audience: "plug:production", IssuedAt: r.clock, ExpiresAt: expires,
 		Ceiling: principal.Ceiling{Actions: []string{"attest"}, Resources: []string{"*"}, Scopes: []string{"*"}, Delegation: []string{}}, Status: principal.StatusActive}
 	statement, err := principal.StatementBytes(cred)
 	if err != nil {
@@ -163,26 +168,36 @@ func refused(t *testing.T, err error, class presence.Class, reason string) {
 	}
 }
 
-// consume runs the seam inside one real write transaction and publishes the
-// staged mark with the transaction's no-op commit.
+// consume plans before the transaction, then runs the seam inside one real
+// write transaction and publishes the staged mark with its no-op commit.
 func (r *bench) consume(id string, want presence.Binding, commit bool) (presence.Consumption, error) {
+	return r.consumeBetween(id, want, commit, nil)
+}
+
+// consumeBetween runs between after Plan and before the transaction opens,
+// to model a concurrent change the commit guards must catch.
+func (r *bench) consumeBetween(id string, want presence.Binding, commit bool, between func()) (presence.Consumption, error) {
+	plan, err := r.service.Plan(r.ctx, id, want)
+	if err != nil {
+		return presence.Consumption{}, err
+	}
+	if between != nil {
+		between()
+	}
 	tx, err := r.store.Write(r.ctx, r.lease)
 	if err != nil {
 		r.t.Fatal(err)
 	}
 	defer tx.Close()
 	defer tx.Rollback(context.Background())
-	locks, err := r.service.LockRequests(id, want)
-	if err != nil {
-		return presence.Consumption{}, err
-	}
+	locks := plan.LockRequests()
 	if _, err := tx.Lock(r.ctx, locks); err != nil {
 		r.t.Fatal(err)
 	}
 	if _, err := tx.Head(r.ctx); err != nil {
 		r.t.Fatal(err)
 	}
-	out, err := r.service.Consume(r.ctx, tx, id, want)
+	out, err := r.service.Consume(r.ctx, tx, plan)
 	if err != nil || !commit {
 		return out, err
 	}
@@ -225,6 +240,16 @@ func TestBeginCompleteConsumeOnSQLite(t *testing.T) {
 	refused(t, err, presence.ClassWrong, "user_verification")
 	_, err = r.service.Complete(r.ctx, bob, begun.ChallengeID, aliceKey.assert(t, begun.Options, 0x05))
 	refused(t, err, presence.ClassMissing, "challenge_unknown")
+	// A non-owner learns nothing from a malformed or empty credential id:
+	// the refusal equals the one for an unknown handle.
+	for _, malformed := range []presence.AssertionResponse{{ID: "!!x!!", Type: "public-key"}, {ID: "", Type: "public-key"}} {
+		_, err = r.service.Complete(r.ctx, bob, begun.ChallengeID, malformed)
+		refused(t, err, presence.ClassMissing, "challenge_unknown")
+		_, err = r.service.Complete(r.ctx, bob, "neverIssuedChallengeHandle0123456", malformed)
+		refused(t, err, presence.ClassMissing, "challenge_unknown")
+	}
+	_, err = r.service.Complete(r.ctx, alice, begun.ChallengeID, presence.AssertionResponse{ID: "!!x!!", Type: "public-key"})
+	refused(t, err, presence.ClassWrong, "credential_id")
 
 	good := aliceKey.assert(t, begun.Options, 0x05)
 	assurance, err := r.service.Complete(r.ctx, alice, begun.ChallengeID, good)
@@ -236,6 +261,10 @@ func TestBeginCompleteConsumeOnSQLite(t *testing.T) {
 	}
 	_, err = r.service.Complete(r.ctx, alice, begun.ChallengeID, good)
 	refused(t, err, presence.ClassReplayed, "challenge_confirmed")
+	for _, malformed := range []presence.AssertionResponse{{ID: "!!x!!", Type: "public-key"}, {ID: "", Type: "public-key"}} {
+		_, err = r.service.Complete(r.ctx, bob, begun.ChallengeID, malformed)
+		refused(t, err, presence.ClassMissing, "challenge_unknown")
+	}
 
 	// Mismatched request and generation refuse; a rollback keeps it usable.
 	mismatch := want
@@ -307,4 +336,78 @@ func TestExpiryAndRevocationRefuse(t *testing.T) {
 	refused(t, err, presence.ClassStale, "credential_retired")
 	_, err = r.consume("unknownchallengehandle", b.Binding, true)
 	refused(t, err, presence.ClassMissing, "challenge_unknown")
+}
+
+// TestPlanGuardsCatchChangesBeforeCommit: Plan observes; a registry change
+// between Plan and the commit fails the commit through the planned guards,
+// and the challenge stays confirmed and usable.
+func TestPlanGuardsCatchChangesBeforeCommit(t *testing.T) {
+	r := newBench(t)
+	alice := r.human("hum-alice", "alice", "key-alice")
+	key := newSigner(t)
+	r.enroll(key, alice.Principal)
+	begun, err := r.service.Begin(r.ctx, alice, presence.BeginRequest{Method: "gate.attest", Params: json.RawMessage(`{"a":1}`), IdempotencyKey: "0123456789abcdef0123456789abcdef"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.service.Complete(r.ctx, alice, begun.ChallengeID, key.assert(t, begun.Options, 0x05)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.consumeBetween(begun.ChallengeID, begun.Binding, true, func() {
+		// A node update bumps the person fact's generation.
+		if _, err := r.registry.SetNodeStatus(r.ctx, alice.Principal, principal.StatusActive); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !errors.Is(err, driver.ErrCheckpointConflict) {
+		t.Fatalf("commit after a planned fact changed: %v", err)
+	}
+	if c, _, _ := r.service.Challenge(r.ctx, begun.ChallengeID); c.State != presence.StateConfirmed {
+		t.Fatalf("a failed commit changed the challenge: %s", c.State)
+	}
+	if _, err := r.consume(begun.ChallengeID, begun.Binding, true); err != nil {
+		t.Fatalf("replanned consumption: %v", err)
+	}
+}
+
+// TestBeginRefusesSubMillisecondDeadlines (fixed clock): a credential with
+// under 1 ms left is refused as stale with nothing written; 1 ms is enough.
+func TestBeginRefusesSubMillisecondDeadlines(t *testing.T) {
+	r := newBench(t)
+	observer := r.store.(driver.CheckpointGenerationObserver)
+	for _, c := range []struct {
+		id      string
+		gap     time.Duration
+		refused bool
+	}{{"hum-tight", 500 * time.Microsecond, true}, {"hum-ok", time.Millisecond, false}} {
+		caller := r.humanUntil(c.id, c.id, "key-"+c.id, r.clock.Add(c.gap))
+		key := newSigner(t)
+		r.enroll(key, caller.Principal)
+		_, before, err := observer.CurrentCheckpointGenerations(r.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		begun, err := r.service.Begin(r.ctx, caller, presence.BeginRequest{Method: "gate.attest", Params: json.RawMessage(`{"a":1}`), IdempotencyKey: "0123456789abcdef0123456789abcdef"})
+		_, after, _ := observer.CurrentCheckpointGenerations(r.ctx)
+		if c.refused {
+			refused(t, err, presence.ClassStale, "credential_deadline")
+			if len(after) != len(before) {
+				t.Fatalf("a refused begin wrote a checkpoint: %d -> %d", len(before), len(after))
+			}
+			continue
+		}
+		if err != nil || begun.Options.Timeout < 1 || !begun.ExpiresAt.Equal(caller.ExpiresAt) {
+			t.Fatalf("1 ms begin: %+v %v", begun, err)
+		}
+	}
+	for _, timeout := range []time.Duration{500 * time.Microsecond, -time.Second} {
+		if err := (presence.RelyingParty{ID: rpID, Origins: []string{origin}, Timeout: timeout}).Validate(); err == nil {
+			t.Fatalf("timeout %s accepted", timeout)
+		}
+	}
+	for _, timeout := range []time.Duration{0, time.Millisecond} {
+		if err := (presence.RelyingParty{ID: rpID, Origins: []string{origin}, Timeout: timeout}).Validate(); err != nil {
+			t.Fatalf("timeout %s refused: %v", timeout, err)
+		}
+	}
 }

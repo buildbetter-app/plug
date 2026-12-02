@@ -53,6 +53,9 @@ func (rp RelyingParty) Validate() error {
 	if len(rp.Origins) == 0 {
 		return fmt.Errorf("presence: at least one trusted origin is required")
 	}
+	if rp.Timeout < 0 || rp.Timeout != 0 && rp.Timeout < time.Millisecond {
+		return fmt.Errorf("presence: a request timeout must be zero or at least one millisecond")
+	}
 	for _, origin := range rp.Origins {
 		if !strings.HasPrefix(origin, "https://") || strings.HasSuffix(origin, "/") || strings.ContainsAny(origin, " \t\r\n") {
 			return fmt.Errorf("presence: trusted origin must be an https origin without a path")

@@ -11,6 +11,7 @@ package stepup
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -18,9 +19,11 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/presence"
 	"github.com/buildbetter-app/plugs/internal/core/principal"
+	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
 // Method names bound by this extension.
@@ -73,10 +76,102 @@ func (e *Extension) BindHost(ctx context.Context, host *authzrpc.HostBinding) er
 	if !e.service.Uses(host.Store, host.Lease) {
 		return fmt.Errorf("stepup: the presence service is bound to another store or lease than the host")
 	}
+	if err := RefuseCoveredStore(ctx, host.Store); err != nil {
+		return err
+	}
 	if err := host.Registry.Register(MethodBegin, e.begin); err != nil {
 		return err
 	}
 	return host.Registry.Register(MethodComplete, e.complete)
+}
+
+// ErrCoveredStore refuses composing presence on a store whose protected
+// ontology installed, or requires, edge-property storage coverage. The
+// principal/ and presence/ checkpoint keys have no registered checkpoint
+// owner, so on such a store the first protected write would permanently break
+// coverage reads and coverage rebuilds. Registering owners (or moving these
+// records out of the checkpoint inventory) is an owner/B0 decision.
+var ErrCoveredStore = errors.New("stepup: the store has or requires edge-property coverage; presence checkpoints have no registered checkpoint owner")
+
+// RefuseCoveredStore returns ErrCoveredStore when any protected ontology
+// source on the store records installed coverage (coverageRevision) or
+// compiles to a snapshot that requires storage coverage. Compositions that
+// write principal or presence records before binding the host should call it
+// first.
+func RefuseCoveredStore(ctx context.Context, store driver.Store) error {
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		return err
+	}
+	reader, err := store.Read(ctx, driver.View{Incarnation: meta.Incarnation})
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	var cursor *driver.Cursor
+	for {
+		page, err := reader.Query(ctx, driver.Query{Filter: map[string]any{"kind": "ontology"}, Cursor: cursor, Limit: 1000})
+		if err != nil {
+			return err
+		}
+		for _, record := range page.Items {
+			source, err := service.DecodeOntologySource(record.Body)
+			if err != nil {
+				return fmt.Errorf("stepup: cannot classify protected ontology source coverage: %w", err)
+			}
+			if source.CoverageRevision != nil {
+				return ErrCoveredStore
+			}
+			if snapshot, problems := source.Candidate(record.Revision); len(problems) == 0 && snapshot.RequiresStorageCoverage() {
+				return ErrCoveredStore
+			}
+		}
+		if page.NextCursor == nil {
+			return nil
+		}
+		cursor = page.NextCursor
+	}
+}
+
+// mapError keeps typed refusals and uncertain publications unchanged and
+// maps infrastructure failures to their retryable wire classes, so a driver
+// sentinel or a context error never crosses the JSON-RPC boundary as
+// internal_error.
+func (e *Extension) mapError(ctx context.Context, err error) error {
+	return MapError(ctx, err, e.service.LeaseLost)
+}
+
+// MapError is the step-up error classification. ctx is the request context
+// and leaseLost reports whether the serving lease was lost. An untyped error
+// raised after the request context ended is busy, because some drivers
+// report a cancelled statement without wrapping the context error.
+func MapError(ctx context.Context, err error, leaseLost func() bool) error {
+	if err == nil {
+		return nil
+	}
+	if _, unknown := driver.Indeterminate(err); unknown {
+		return err
+	}
+	var failure *model.Error
+	if errors.As(err, &failure) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return &model.Error{Message: "busy", Data: model.ErrorData{Code: "busy", Hint: "request deadline or cancellation reached; retry"}}
+	}
+	if code, details, ok := driver.ErrorMapping(err); ok {
+		return &model.Error{Message: string(code), Data: model.ErrorData{Code: code, Details: details}}
+	}
+	if leaseLost != nil && leaseLost() {
+		return &model.Error{Message: "lease_not_held", Data: model.ErrorData{Code: "lease_not_held", Hint: "the store lease was lost; retry"}}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return &model.Error{Message: "busy", Data: model.ErrorData{Code: "busy", Hint: "request deadline or cancellation reached; retry"}}
+	}
+	if errors.Is(err, driver.ErrCheckpointConflict) || errors.Is(err, driver.ErrConflict) {
+		return &model.Error{Message: "write_conflict", Data: model.ErrorData{Code: "write_conflict", Hint: "a concurrent protected write changed this state; retry"}}
+	}
+	return err
 }
 
 // CallerFor resolves the host-bound caller of an admitted request: the
@@ -163,7 +258,7 @@ func (e *Extension) begin(ctx context.Context, call rpc.Call) (any, error) {
 	}
 	caller, err := CallerFor(ctx, e.registry, e.registry.Now(), call.Principal)
 	if err != nil {
-		return nil, err
+		return nil, e.mapError(ctx, err)
 	}
 	request := presence.BeginRequest{
 		Method: p.Operation.Method, Params: p.Operation.Params, IdempotencyKey: p.Operation.IdempotencyKey, Scope: p.Scope,
@@ -174,7 +269,7 @@ func (e *Extension) begin(ctx context.Context, call rpc.Call) (any, error) {
 	}
 	begun, err := e.service.Begin(ctx, caller, request)
 	if err != nil {
-		return nil, err
+		return nil, e.mapError(ctx, err)
 	}
 	bound := boundRequest{
 		Method: begun.Binding.Method, ParamsDigest: begun.Binding.ParamsDigest, ExpectDigest: begun.Binding.ExpectDigest,
@@ -228,11 +323,11 @@ func (e *Extension) complete(ctx context.Context, call rpc.Call) (any, error) {
 	}
 	caller, err := CallerFor(ctx, e.registry, e.registry.Now(), call.Principal)
 	if err != nil {
-		return nil, err
+		return nil, e.mapError(ctx, err)
 	}
 	assurance, err := e.service.Complete(ctx, caller, p.ChallengeID, *p.Credential)
 	if err != nil {
-		return nil, err
+		return nil, e.mapError(ctx, err)
 	}
 	return completeResult{
 		ChallengeID: p.ChallengeID, State: string(presence.StateConfirmed), ConfirmedAt: stamp(assurance.ConfirmedAt),

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -91,11 +90,11 @@ func (a AdmissionResolver) Resolve(ctx context.Context, verified Verified, now t
 	if r == nil {
 		return Caller{}, fmt.Errorf("principal: admission resolver is not bound")
 	}
-	records, _, err := Load(ctx, admissionStore{r}, r.installation, verified)
+	records, gens, err := Load(ctx, admissionStore{r}, r.installation, verified)
 	if err != nil {
 		return Caller{}, err
 	}
-	return Evaluate(r.installation, verified, records, now), nil
+	return observe(Evaluate(r.installation, verified, records, now), gens), nil
 }
 
 // admissionStore adapts the write-through copy to driver.CheckpointStore for
@@ -170,13 +169,26 @@ func (r *Registry) Installation() string { return r.installation }
 // Now samples the registry clock.
 func (r *Registry) Now() time.Time { return r.now() }
 
-// Resolve implements Lookup.
+// Resolve implements Lookup. The returned caller records the generations
+// of every deciding fact it was resolved from.
 func (r *Registry) Resolve(ctx context.Context, verified Verified, now time.Time) (Caller, error) {
-	records, _, err := Load(ctx, r.checkpoints, r.installation, verified)
+	records, gens, err := Load(ctx, r.checkpoints, r.installation, verified)
 	if err != nil {
 		return Caller{}, err
 	}
-	return Evaluate(r.installation, verified, records, now), nil
+	return observe(Evaluate(r.installation, verified, records, now), gens), nil
+}
+
+// observe attaches the generations of the caller's deciding facts.
+func observe(caller Caller, gens Generations) Caller {
+	if !caller.Principal.IsID() {
+		return caller
+	}
+	caller.Observed = Generations{}
+	for _, key := range CallerKeys(caller) {
+		caller.Observed[key] = gens[key]
+	}
+	return caller
 }
 
 // LockRequests implements Lookup.
@@ -187,37 +199,33 @@ func (r *Registry) LockRequests(caller Caller) ([]driver.LockRequest, error) {
 	return CallerLockRequests(caller)
 }
 
-// Recheck implements Lookup. The caller's share locks must already be held
-// by tx. It reloads the four protected facts, requires the same principal and
-// generations, and stages commit-time guards on all of them.
+// Recheck implements Lookup. It reads nothing inside the transaction.
 func (r *Registry) Recheck(ctx context.Context, tx driver.WriteTx, caller Caller, now time.Time) (Caller, error) {
 	guarder, ok := tx.(driver.CheckpointGuardTx)
 	if !ok {
 		return Caller{}, fmt.Errorf("principal: transaction cannot guard checkpoints: %w", driver.ErrUnsupported)
 	}
-	verified := Verified{Issuer: caller.Issuer, CredentialID: caller.CredentialID, Subject: caller.Subject, Kind: caller.Kind}
-	records, gens, err := Load(ctx, r.checkpoints, r.installation, verified)
-	if err != nil {
-		return Caller{}, err
+	if caller.Installation != r.installation {
+		return caller, &InactiveError{Reason: ReasonMismatched}
 	}
-	current := Evaluate(r.installation, verified, records, now)
-	if !current.Active {
-		return current, &InactiveError{Reason: current.Reason}
+	if !caller.Active {
+		return caller, &InactiveError{Reason: caller.Reason}
 	}
-	if !refEqual(current.Principal, caller.Principal) || !actorEqual(current.Actor, caller.Actor) ||
-		current.CredentialGeneration != caller.CredentialGeneration || current.BindingGeneration != caller.BindingGeneration ||
-		current.IssuerGeneration != caller.IssuerGeneration || current.NodeGeneration != caller.NodeGeneration ||
-		current.SponsorGeneration != caller.SponsorGeneration {
-		current.Active = false
-		current.Reason = ReasonMismatched
-		return current, &InactiveError{Reason: ReasonMismatched}
+	if !now.Before(caller.ExpiresAt) {
+		return caller, &InactiveError{Reason: ReasonExpired}
 	}
-	for _, key := range CallerKeys(current) {
-		if err := guarder.ExpectCheckpoint(ctx, key, gens[key]); err != nil {
+	keys := CallerKeys(caller)
+	for _, key := range keys {
+		if _, recorded := caller.Observed[key]; !recorded {
+			return caller, fmt.Errorf("principal: caller was not resolved with observed generations")
+		}
+	}
+	for _, key := range keys {
+		if err := guarder.ExpectCheckpoint(ctx, key, caller.Observed[key]); err != nil {
 			return Caller{}, err
 		}
 	}
-	return current, nil
+	return caller, nil
 }
 
 // Load returns the protected records and generations of a verified
@@ -237,8 +245,7 @@ func (r *Registry) write(ctx context.Context, update, guard []string, stage func
 		},
 	})
 	if err != nil {
-		var uncertain driver.ErrIndeterminate
-		if errors.As(err, &uncertain) {
+		if _, uncertain := driver.Indeterminate(err); uncertain {
 			r.forget(update)
 		}
 		return err

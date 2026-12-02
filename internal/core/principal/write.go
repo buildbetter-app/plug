@@ -26,20 +26,29 @@ type ProtectedWrite struct {
 	// Guard lists protected keys the write only reads. Each is held under a
 	// share read-fact lock and guarded at commit.
 	Guard []string
-	// Stage receives the current checkpoints of every Update and Guard key,
-	// loaded after the lock set was acquired, and the clock sample taken
-	// after the last lock. It returns replacement payloads for a subset of
-	// the Update keys. An error rolls back with no write.
+	// Stage receives the checkpoints of every Update and Guard key, loaded
+	// before the transaction opened, and the clock sample taken after the
+	// last lock. It returns replacement payloads for a subset of the Update
+	// keys. Stage must not read the store: V1 forbids store or pool reads
+	// inside a write transaction after Lock/Head. Every loaded generation is
+	// compare-and-set or guarded at commit, so a change since the load fails
+	// the commit and the write is replanned. An error rolls back with no
+	// write.
 	Stage func(ctx context.Context, current map[string]driver.Checkpoint, now time.Time) (map[string][]byte, error)
 	// Gate, when set, admits the commit through the owner's fence.
 	Gate CommitGate
 }
 
-// CommitGate is the named seam for the owner's publication/admission fence:
-// it runs after every check and immediately before the protected commit, and
-// its release reports whether the commit published. A gate error refuses the
-// write with nothing published.
-type CommitGate func(ctx context.Context) (release func(committed bool), err error)
+// CommitGate is the named pre-COMMIT seam for the owner's publication fence,
+// mirroring the owner journal writer. It runs after every check, immediately
+// before the protected commit, and returns the context the commit must run
+// under (for example one carrying driver.WithWorkflowScopeAuthority(ctx,
+// gate.Acquire)) and a finish callback. finish receives the commit's error
+// exactly once: nil means published, an error for which
+// driver.Indeterminate reports true means the outcome is unknown (the fence
+// latches), and any other error means nothing was published. A gate error
+// refuses the write with nothing published and finish is not called.
+type CommitGate func(ctx context.Context) (commitCtx context.Context, finish func(commitErr error), err error)
 
 // HostCapability is the reserved host identity for trusted offline principal
 // registry operations. It is operation-specific and cannot act through any
@@ -52,8 +61,13 @@ func ProtectedNamespace(key string) bool {
 		strings.HasPrefix(key, "presence/") && len(key) > len("presence/")
 }
 
-// RunProtectedWrite executes w in one driver.WriteTx and publishes it with
-// CommitNoop: the graph head, changesets, history and events are unchanged.
+// protectedWriteAttempts bounds replanning after a commit-time generation
+// conflict (a concurrent protected writer changed a loaded key).
+const protectedWriteAttempts = 3
+
+// RunProtectedWrite loads every key, then executes w in one driver.WriteTx
+// and publishes it with CommitNoop: the graph head, changesets, history and
+// events are unchanged. No store read happens inside the transaction.
 func RunProtectedWrite(ctx context.Context, store driver.Store, lease driver.ActiveLease, clock func() time.Time, w ProtectedWrite) (map[string]driver.Checkpoint, error) {
 	if store == nil || lease == nil || clock == nil || w.Stage == nil || len(w.Update) == 0 {
 		return nil, fmt.Errorf("principal: protected write is not configured")
@@ -89,9 +103,35 @@ func RunProtectedWrite(ctx context.Context, store driver.Store, lease driver.Act
 	if err != nil {
 		return nil, err
 	}
+	keys := append(append([]string{}, w.Update...), w.Guard...)
+	for attempt := 1; ; attempt++ {
+		published, err := protectedWriteOnce(ctx, store, checkpoints, lease, clock, w, locks, keys, updates)
+		if err == nil || attempt == protectedWriteAttempts || !errors.Is(err, driver.ErrCheckpointConflict) {
+			return published, err
+		}
+		if _, unknown := driver.Indeterminate(err); unknown || ctx.Err() != nil {
+			return published, err
+		}
+	}
+}
+
+func protectedWriteOnce(ctx context.Context, store driver.Store, checkpoints driver.CheckpointStore, lease driver.ActiveLease, clock func() time.Time,
+	w ProtectedWrite, locks []driver.LockRequest, keys []string, updates map[string]bool) (map[string]driver.Checkpoint, error) {
 	meta, err := store.Meta(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// Plan before the transaction: no pool read happens after Lock/Head.
+	current := map[string]driver.Checkpoint{}
+	for _, key := range keys {
+		if _, seen := current[key]; seen {
+			continue
+		}
+		cp, err := checkpoints.LoadCheckpoint(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		current[key] = cp
 	}
 	tx, err := store.Write(ctx, lease)
 	if err != nil {
@@ -112,17 +152,6 @@ func RunProtectedWrite(ctx context.Context, store driver.Store, lease driver.Act
 	if len(states) != len(locks) {
 		return nil, errors.New("principal: protected lock set was not acquired")
 	}
-	current := map[string]driver.Checkpoint{}
-	for _, key := range append(append([]string{}, w.Update...), w.Guard...) {
-		if _, seen := current[key]; seen {
-			continue
-		}
-		cp, err := checkpoints.LoadCheckpoint(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		current[key] = cp
-	}
 	if _, err := tx.Head(ctx); err != nil {
 		return nil, err
 	}
@@ -134,13 +163,18 @@ func RunProtectedWrite(ctx context.Context, store driver.Store, lease driver.Act
 	if len(payloads) == 0 {
 		return nil, errors.New("principal: protected write stages no change")
 	}
-	keys := make([]string, 0, len(current))
-	for key := range current {
-		keys = append(keys, key)
+	for key := range payloads {
+		if _, ok := current[key]; !ok {
+			return nil, fmt.Errorf("principal: protected write to an undeclared key")
+		}
 	}
-	sort.Strings(keys)
+	sorted := make([]string, 0, len(current))
+	for key := range current {
+		sorted = append(sorted, key)
+	}
+	sort.Strings(sorted)
 	published := map[string]driver.Checkpoint{}
-	for _, key := range keys {
+	for _, key := range sorted {
 		cp := current[key]
 		payload, write := payloads[key]
 		switch {
@@ -157,33 +191,31 @@ func RunProtectedWrite(ctx context.Context, store driver.Store, lease driver.Act
 			}
 		}
 	}
-	for key := range payloads {
-		if _, ok := current[key]; !ok {
-			return nil, fmt.Errorf("principal: protected write to an undeclared key")
-		}
-	}
 	lockKeys := make([]driver.LockKey, 0, len(locks))
 	for _, request := range locks {
 		lockKeys = append(lockKeys, request.Key)
 	}
-	release := func(bool) {}
+	commitCtx, finish := ctx, func(error) {}
 	if w.Gate != nil {
-		admitted, err := w.Gate(ctx)
+		gated, done, err := w.Gate(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if admitted != nil {
-			release = admitted
+		if gated != nil {
+			commitCtx = gated
+		}
+		if done != nil {
+			finish = done
 		}
 	}
-	_, err = committer.CommitNoop(ctx, driver.ChangesetHeader{
+	_, err = committer.CommitNoop(commitCtx, driver.ChangesetHeader{
 		Incarnation: meta.Incarnation,
 		Kind:        model.ChangesetWrite,
 		Time:        now,
 		Principal:   w.Principal,
 		LockKeys:    lockKeys,
 	})
-	release(err == nil)
+	finish(err)
 	if err != nil {
 		return nil, err
 	}

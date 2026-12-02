@@ -1,0 +1,153 @@
+package stepup_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/authz"
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/presence"
+	"github.com/buildbetter-app/plugs/internal/core/principal"
+	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
+	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
+	"github.com/buildbetter-app/plugs/internal/server/stepup"
+	"github.com/buildbetter-app/plugs/internal/storage/conformance"
+	"github.com/buildbetter-app/plugs/internal/storage/driver"
+	"github.com/buildbetter-app/plugs/internal/storage/sqlite"
+)
+
+func code(t *testing.T, err error) model.ErrorCode {
+	t.Helper()
+	var failure *model.Error
+	if !errors.As(err, &failure) {
+		t.Fatalf("not a typed error: %v", err)
+	}
+	return failure.Data.Code
+}
+
+func TestMapErrorKeepsTypedErrorsAndMapsInfrastructure(t *testing.T) {
+	refusal := presence.Refusal(presence.ClassStale, "challenge_expired")
+	if got := stepup.MapError(context.Background(), refusal, nil); got != refusal {
+		t.Fatalf("presence refusal changed: %v", got)
+	}
+	invalid := &model.Error{Data: model.ErrorData{Code: "invalid_params"}}
+	if got := stepup.MapError(context.Background(), invalid, nil); got != invalid {
+		t.Fatalf("typed error changed: %v", got)
+	}
+	if got := stepup.MapError(context.Background(), authn.ErrUnauthenticated, nil); !errors.Is(got, authn.ErrUnauthenticated) {
+		t.Fatalf("authn failure changed: %v", got)
+	}
+	uncertain := fmt.Errorf("commit: %w", driver.ErrIndeterminate{IdempotencyKey: "k"})
+	if got := stepup.MapError(context.Background(), uncertain, nil); got != uncertain {
+		t.Fatalf("indeterminate outcome changed: %v", got)
+	}
+	for _, err := range []error{context.DeadlineExceeded, fmt.Errorf("lock: %w", context.Canceled)} {
+		if c := code(t, stepup.MapError(context.Background(), err, nil)); c != "busy" {
+			t.Fatalf("%v mapped to %s", err, c)
+		}
+	}
+	if c := code(t, stepup.MapError(context.Background(), fmt.Errorf("write: %w", driver.ErrFenced{ExpectedEpoch: 2, ObservedEpoch: 3}), nil)); c != "lease_not_held" {
+		t.Fatalf("fenced mapped to %s", c)
+	}
+	if c := code(t, stepup.MapError(context.Background(), fmt.Errorf("commit: %w", driver.ErrIncarnationChanged{From: "a", To: "b"}), nil)); c != "incarnation_changed" {
+		t.Fatalf("incarnation change mapped to %s", c)
+	}
+	for _, err := range []error{driver.ErrCheckpointConflict, fmt.Errorf("commit: %w", driver.ErrConflict)} {
+		if c := code(t, stepup.MapError(context.Background(), err, nil)); c != "write_conflict" {
+			t.Fatalf("%v mapped to %s", err, c)
+		}
+	}
+	if c := code(t, stepup.MapError(context.Background(), errors.New("socket closed"), func() bool { return true })); c != "lease_not_held" {
+		t.Fatalf("lost lease mapped to %s", c)
+	}
+	unknown := errors.New("unclassified")
+	if got := stepup.MapError(context.Background(), unknown, func() bool { return false }); got != unknown {
+		t.Fatalf("unclassified error changed: %v", got)
+	}
+	// A driver may report a cancelled statement without wrapping the context
+	// error; once the request context ended it is still busy.
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if c := code(t, stepup.MapError(ended, errors.New("canceling statement due to user request"), func() bool { return false })); c != "busy" {
+		t.Fatalf("untyped error after the request ended mapped to %s", c)
+	}
+	// A typed driver sentinel keeps its own mapping even then.
+	if c := code(t, stepup.MapError(ended, driver.ErrFenced{ExpectedEpoch: 2, ObservedEpoch: 3}, nil)); c != "lease_not_held" {
+		t.Fatalf("fenced after the request ended mapped to %s", c)
+	}
+}
+
+func TestBindHostRefusesCoveredStores(t *testing.T) {
+	ctx := context.Background()
+	store, err := (sqlite.Driver{}).Open(ctx, driver.Config{DSN: filepath.Join(t.TempDir(), "covered.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	lease, err := store.Lease(ctx, "stepup-test", driver.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := func(id string, source service.OntologySource) {
+		body, err := service.MarshalOntologySource(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conformance.Seed(ctx, store, lease, driver.ChangesetHeader{Principal: model.PrincipalRef{Kind: "system", ID: "stepup-ontology-fixture"}},
+			[]conformance.FixtureChange{{Ref: model.RefByID(id, model.Natural64(0)), Kind: "ontology", Op: model.OpCreate, Body: body}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("ontology/plain", service.OntologySource{Base: ontology.DefaultDocument()})
+	if err := stepup.RefuseCoveredStore(ctx, store); err != nil {
+		t.Fatalf("an uncovered store was refused: %v", err)
+	}
+	compose := func() error {
+		registry, err := principal.NewRegistry(principal.RegistryConfig{Installation: "production", Store: store, Lease: lease})
+		if err != nil {
+			return err
+		}
+		svc, err := presence.NewService(presence.ServiceConfig{Installation: "production", Store: store, Lease: lease,
+			RelyingParty: presence.RelyingParty{ID: "plug.test", Origins: []string{"https://confirm.plug.test"}},
+			Registry:     registry, Methods: []string{"gate.attest"}, HumanTypes: []string{"human"}})
+		if err != nil {
+			return err
+		}
+		ext, err := stepup.New(stepup.Config{Service: svc, Registry: registry})
+		if err != nil {
+			return err
+		}
+		meta, err := store.Meta(ctx)
+		if err != nil {
+			return err
+		}
+		ns := authz.Namespace{StoreID: string(meta.StoreID), Incarnation: meta.Incarnation, InstallationID: "production", Authority: model.RefByID("authority", model.Natural64(0))}
+		facts, err := authzrpc.NewMutableFacts(authzfixed.Facts{Namespace: ns})
+		if err != nil {
+			return err
+		}
+		_, err = authzrpc.New(ctx, authzrpc.Config{Store: store, Lease: lease, Facts: facts, Namespace: ns,
+			Provider:   authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }, Now: time.Now}),
+			Extensions: []authzrpc.HostExtension{ext}})
+		return err
+	}
+	if err := compose(); err != nil {
+		t.Fatalf("composition on an uncovered store: %v", err)
+	}
+	revision := model.Natural64(1)
+	seed("ontology/covered", service.OntologySource{Base: ontology.DefaultDocument(), CoverageRevision: &revision})
+	if err := stepup.RefuseCoveredStore(ctx, store); !errors.Is(err, stepup.ErrCoveredStore) {
+		t.Fatalf("a covered store was not refused: %v", err)
+	}
+	if err := compose(); !errors.Is(err, stepup.ErrCoveredStore) {
+		t.Fatalf("BindHost composed presence on a covered store: %v", err)
+	}
+}

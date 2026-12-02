@@ -66,12 +66,20 @@ func (h *host) wantBinding(who string, op operation, gate map[string]any) presen
 }
 
 // consumeEffect is the test-only consuming effect: a protected-request shaped
-// write that parses the humanPresence carrier, joins the production seam's
-// lock requests to its own single lock set, consumes inside its real
+// write that parses the humanPresence carrier, plans the consumption before
+// opening its transaction (no store read happens after Lock/Head), joins the
+// plan's lock requests to its own single lock set, consumes inside its real
 // driver.WriteTx and commits one graph changeset (a test record) together
 // with the staged consumed mark. It goes through exactly the Seam the
 // wave-2 gate writer calls.
 func (h *host) consumeEffect(step string, carrier json.RawMessage, want presence.Binding, mode effectMode) (presence.Consumption, error) {
+	h.t.Helper()
+	return h.consumeEffectBetween(step, carrier, want, mode, nil)
+}
+
+// consumeEffectBetween runs between after Plan and before the transaction
+// opens, to model a concurrent change the planned guards must catch.
+func (h *host) consumeEffectBetween(step string, carrier json.RawMessage, want presence.Binding, mode effectMode, between func()) (presence.Consumption, error) {
 	h.t.Helper()
 	seam := h.ext.Seam()
 	c, err := presence.RequireCarrier(carrier)
@@ -79,12 +87,15 @@ func (h *host) consumeEffect(step string, carrier json.RawMessage, want presence
 		return presence.Consumption{}, err
 	}
 	effectRef := model.RefByKey(fmt.Sprintf("v1presence-test/effect/%s/%d", step, time.Now().UnixNano()))
-	seamLocks, err := seam.LockRequests(c.ChallengeID, want)
+	plan, err := seam.Plan(h.ctx, c.ChallengeID, want)
 	if err != nil {
 		return presence.Consumption{}, err
 	}
+	if between != nil {
+		between()
+	}
 	ref := effectRef
-	locks, err := principal.MergeLocks(seamLocks, []driver.LockRequest{{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, Mode: driver.LockUpdate}})
+	locks, err := principal.MergeLocks(plan.LockRequests(), []driver.LockRequest{{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &ref}, Mode: driver.LockUpdate}})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -109,9 +120,9 @@ func (h *host) consumeEffect(step string, carrier json.RawMessage, want presence
 		h.t.Fatal(err)
 	}
 	if mode == effectDryRun {
-		return seam.Check(h.ctx, tx, c.ChallengeID, want)
+		return seam.Check(h.ctx, tx, plan)
 	}
-	consumption, err := seam.Consume(h.ctx, tx, c.ChallengeID, want)
+	consumption, err := seam.Consume(h.ctx, tx, plan)
 	if err != nil {
 		return presence.Consumption{}, err
 	}
@@ -153,10 +164,11 @@ func (h *host) consumeEffect(step string, carrier json.RawMessage, want presence
 // the seam's set, consume and publish with a no-op commit.
 func (h *host) consumeConcurrent(challengeID string, want presence.Binding) error {
 	seam := h.ext.Seam()
-	locks, err := seam.LockRequests(challengeID, want)
+	plan, err := seam.Plan(h.ctx, challengeID, want)
 	if err != nil {
 		return err
 	}
+	locks := plan.LockRequests()
 	meta, err := h.store.Meta(h.ctx)
 	if err != nil {
 		return err
@@ -173,7 +185,7 @@ func (h *host) consumeConcurrent(challengeID string, want presence.Binding) erro
 	if _, err := tx.Head(h.ctx); err != nil {
 		return err
 	}
-	if _, err := seam.Consume(h.ctx, tx, challengeID, want); err != nil {
+	if _, err := seam.Consume(h.ctx, tx, plan); err != nil {
 		return err
 	}
 	keys := make([]driver.LockKey, 0, len(locks))
@@ -344,6 +356,31 @@ func TestP5Consume(t *testing.T) {
 		}
 		h.ev.readback("concurrent-consume", "race outcome", map[string]any{"commits": wins, "refusals": refusals})
 		h.requireState("concurrent-consume-readback", race.ChallengeID, presence.StateConsumed)
+
+		// A principal fact that changes after planning fails the commit
+		// through the planned guards; the challenge stays confirmed and a
+		// replanned consumption succeeds.
+		guardOp := attestOperation("p5-guard")
+		guarded := h.confirmed("confirm-guarded", "alice", guardOp, gate)
+		guardWant := h.wantBinding("alice", guardOp, gate)
+		var afterChange digest
+		_, err = h.consumeEffectBetween("planned-fact-changed", carrierFor(guarded.ChallengeID), guardWant, effectCommit, func() {
+			if _, err := h.registry.SetNodeStatus(h.ctx, nodeRef("hum-alice"), principal.StatusActive); err != nil {
+				t.Fatal(err)
+			}
+			afterChange = h.digest()
+		})
+		if !errors.Is(err, driver.ErrCheckpointConflict) {
+			t.Fatalf("commit after a planned fact changed: %v", err)
+		}
+		h.requireState("planned-fact-changed-readback", guarded.ChallengeID, presence.StateConfirmed)
+		h.conserve("planned-fact-changed", afterChange)
+		// The node generation is not part of the challenge binding, so the
+		// replanned consumption commits.
+		if _, err := h.consumeEffect("replanned-consume", carrierFor(guarded.ChallengeID), guardWant, effectCommit); err != nil {
+			t.Fatalf("replanned consumption: %v", err)
+		}
+		h.requireState("replanned-consume-readback", guarded.ChallengeID, presence.StateConsumed)
 
 		// A changed binding generation (rebind then retire) makes a confirmed
 		// challenge stale.
