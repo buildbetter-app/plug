@@ -327,7 +327,7 @@ func (f *fixture) concurrentSameKey(c call, n int) []reply {
 		}
 		f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": c.step, "method": c.method,
 			"principal": c.by, "kind": "concurrent-same-key", "requests": n, "fresh": fresh, "replayed": n - fresh, "retried_retryable": retried,
-			"head_before": before.Meta.Head, "head_after": after.Meta.Head, "verdict": verdict})
+			"head_before": before.Meta.Head, "head_after": after.Meta.Head, "changesets": newChangesets(before, after), "verdict": verdict})
 	}()
 	f.track(c.by, c.method, c.key)
 	before = f.state()

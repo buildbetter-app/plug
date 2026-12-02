@@ -248,7 +248,7 @@ func (f *fixture) step(c call, w want) reply {
 		f.record("steps.jsonl", object{"cell": f.cell, "engine": f.engine.name, "host": f.hostName, "step": c.step, "method": c.method,
 			"principal": c.by, "kind": w.outcome, "expected_codes": w.codes, "expected_details": w.details, "expected_guard": w.guard, "expected_events": w.events,
 			"observed_code": r.code, "observed_details": errorDetails(r), "replayed": r.replayed,
-			"head_before": before.Meta.Head, "head_after": after.Meta.Head, "verdict": verdict})
+			"head_before": before.Meta.Head, "head_after": after.Meta.Head, "changesets": newChangesets(before, after), "verdict": verdict})
 	}()
 	if c.key != "" {
 		f.track(c.by, c.method, c.key)
@@ -290,6 +290,15 @@ func (f *fixture) track(by model.PrincipalRef, method, k string) receiptScope {
 	scope := receiptScope{Principal: principal, Method: method, Key: k}
 	f.queries[scope] = true
 	return scope
+}
+
+// newChangesets returns the changesets a step appended (empty for a step
+// that wrote nothing).
+func newChangesets(before, after durableState) []model.Changeset {
+	if len(after.Changesets) < len(before.Changesets) {
+		return nil
+	}
+	return after.Changesets[len(before.Changesets):]
 }
 
 // violates reports whether details.violations names guard.
