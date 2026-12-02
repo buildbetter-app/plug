@@ -1,0 +1,307 @@
+package v1fence_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
+	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/publication"
+	"github.com/buildbetter-app/plugs/internal/server/owner"
+)
+
+// stopEvents counts the store writes and floor calls recorded after mark.
+func writesAndFloor(events []publication.Event) (writes, floor int) {
+	for _, event := range events {
+		switch {
+		case event.Source == publication.SourceStore && writeKinds[event.Kind]:
+			writes++
+		case event.Source == publication.SourceFloor:
+			floor++
+		}
+	}
+	return writes, floor
+}
+
+func subscribeAll(t *testing.T, h *host, c *conn, token, label string) subscription {
+	t.Helper()
+	return subscribeFrom(t, h, c, token, label, "")
+}
+
+func subscribeFrom(t *testing.T, h *host, c *conn, token, label, from string) subscription {
+	t.Helper()
+	h.renew()
+	params := map[string]any{"filter": map[string]any{}}
+	if from != "" {
+		params["from"] = from
+	}
+	return decodeResult[subscription](t, c.call(token, label, "event.subscribe", params, nil))
+}
+
+// watchReset is the terminal reset control a watch sends when the client
+// must resubscribe from snapshotCursor.
+type watchReset struct {
+	Events []struct {
+		Type    string `json:"type"`
+		Details struct {
+			Reason         string `json:"reason"`
+			SnapshotCursor string `json:"snapshotCursor"`
+		} `json:"details"`
+	} `json:"events"`
+}
+
+// openWatch opens an event.subscribe watch and its NDJSON stream for token
+// on c, following the watch protocol: a terminal watch.reset (for example the
+// ontology_changed reset of a fresh fixture whose first changeset is the
+// ontology source) is answered by resubscribing from its snapshot cursor. It
+// returns the stream after its first non-reset snapshot frame.
+func openWatch(t *testing.T, h *host, c *conn, token, label string) (subscription, *watchStream, watchFrame) {
+	t.Helper()
+	from := ""
+	for attempt := 0; attempt < 4; attempt++ {
+		sub := subscribeFrom(t, h, c, token, label, from)
+		stream := c.stream(token, sub.ID)
+		if stream.Status != http.StatusOK {
+			t.Fatalf("watch stream for %s: HTTP %d", label, stream.Status)
+		}
+		first, ok := stream.next(10 * time.Second)
+		if !ok || first.Err != nil {
+			t.Fatalf("watch snapshot for %s: ok=%v %+v", label, ok, first)
+		}
+		var reset watchReset
+		if err := json.Unmarshal(first.Bytes, &reset); err != nil {
+			t.Fatalf("watch snapshot for %s: %v", label, err)
+		}
+		cursor := ""
+		for _, event := range reset.Events {
+			if event.Type == "watch.reset" {
+				cursor = event.Details.SnapshotCursor
+			}
+		}
+		if cursor == "" {
+			return sub, stream, first
+		}
+		if next, ok := stream.next(10 * time.Second); !ok || next.Err == nil {
+			t.Fatalf("watch for %s continued after a terminal reset: ok=%v %+v", label, ok, next)
+		}
+		from = cursor
+	}
+	t.Fatalf("watch for %s kept resetting", label)
+	return subscription{}, nil, watchFrame{}
+}
+
+func createBead(t *testing.T, h *host, c *conn, token, label, title string) wireCall {
+	t.Helper()
+	h.renew()
+	call := c.call(token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}},
+		map[string]any{"project": project, "idempotencyKey": idem(label + ":" + title), "return": "full"})
+	if call.Status != http.StatusOK || call.Reply.Error != nil {
+		t.Fatalf("create %s: %s", title, describe(call))
+	}
+	return call
+}
+
+func readyPage(t *testing.T, h *host, c *conn, token, label string) wireCall {
+	t.Helper()
+	h.renew()
+	return c.call(token, label, "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
+}
+
+// TestF4Stop: keyed stop through identity.stop with full acknowledgement;
+// with the registry unreachable the local deny is durable, every route
+// denies the key immediately and the response is the durable floor-pending
+// result; a retry after recovery commits exactly one confirmation; a
+// completed replay makes zero new writes; the stop and its replay survive a
+// clean close and cold reopen.
+func TestF4Stop(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		ev := newEvidence(t, "F4-stop", e.name)
+		recorder := &publication.Recorder{}
+		floor := startRegistry(t, installation, e.storeDir())
+		h := newHost(t, e, floor, recorder, hostOptions{floorTimeout: 2 * time.Second})
+		h.start()
+		calls := &journal{}
+		ev.attach(recorder, calls)
+		c := h.conn(calls)
+		bystander := h.issue(readerUser)
+		creator := h.issue(worker("f4-creator"))
+		first := h.issue(worker("f4-first"))
+		// second holds a watch stream, so it is a user (the fixed policy grants
+		// event and bead reads to users).
+		second := h.issue(model.PrincipalRef{Kind: "user", ID: "user:v1fence-f4-second"})
+		third := h.issue(worker("f4-third"))
+		createBead(t, h, c, creator, "creator", "f4 seed")
+
+		// 1. Full acknowledgement.
+		h.renew()
+		full := c.call(first, "first", owner.StopMethod, map[string]any{"statusSecret": secret("f4-first")}, map[string]any{"idempotencyKey": idem("f4-first")})
+		ack := decodeResult[owner.StopStatus](t, full)
+		if ack.Status != owner.StatusStopped || !ack.Confirmed || ack.Sequence != 1 || ack.Replayed {
+			t.Fatalf("full ack = %+v", ack)
+		}
+		h.renew()
+		refusedCall(t, c.call(first, "first", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project}), http.StatusUnauthorized, "unauthenticated")
+		if call := readyPage(t, h, c, bystander, "bystander"); call.Status != http.StatusOK {
+			t.Fatalf("bystander after first stop: %s", describe(call))
+		}
+
+		// 2. Completed replay: zero writes and zero floor calls.
+		generation, _ := h.journalCheckpoint()
+		mark := recorder.Mark()
+		probeBefore := h.probe.sample(t)
+		replay := h.statusBySecret(c, secret("f4-first"))
+		var replayed owner.StopStatus
+		if replay.Status != http.StatusOK || json.Unmarshal([]byte(replay.Body), &replayed) != nil || replayed.StopID != ack.StopID || !replayed.Confirmed || !replayed.Replayed {
+			t.Fatalf("status replay: %s", describe(replay))
+		}
+		probeAfter := h.probe.sample(t)
+		if writes, calls := writesAndFloor(recorder.Since(mark)); writes != 0 || calls != 0 {
+			t.Fatalf("completed replay made %d store writes and %d floor calls", writes, calls)
+		}
+		if same, why := h.probe.sameWrites(probeBefore, probeAfter); !same {
+			t.Fatalf("completed replay changed the engine: %s", why)
+		}
+		if after, _ := h.journalCheckpoint(); after != generation {
+			t.Fatalf("completed replay changed the journal generation %d -> %d", generation, after)
+		}
+
+		// 3. Registry unreachable: durable floor-pending and immediate denial.
+		h.renew()
+		watcher := h.conn(calls)
+		sub, stream, _ := openWatch(t, h, watcher, second, "second")
+		floor.kill(t)
+		h.renew()
+		pending := c.call(second, "second", owner.StopMethod, map[string]any{"statusSecret": secret("f4-second")}, map[string]any{"idempotencyKey": idem("f4-second")})
+		pend := decodeResult[owner.StopStatus](t, pending)
+		if pend.Status != owner.StatusFloorPending || pend.Confirmed || pend.Sequence != 2 {
+			t.Fatalf("floor-pending result = %+v", pend)
+		}
+		pendingGeneration, pendingJournal := h.journalCheckpoint()
+		h.renew()
+		refusedCall(t, c.call(second, "second", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project}), http.StatusUnauthorized, "unauthenticated")
+		h.renew()
+		refusedCall(t, c.call(second, "second", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "after stop"}}, map[string]any{"project": project, "idempotencyKey": idem("f4-second-create")}), http.StatusUnauthorized, "unauthenticated")
+		h.renew()
+		refusedCall(t, c.call(second, "second", "event.subscribe", map[string]any{"filter": map[string]any{}}, nil), http.StatusUnauthorized, "unauthenticated")
+		if fresh := h.conn(calls).stream(second, sub.ID); fresh.Status != http.StatusUnauthorized {
+			t.Fatalf("stopped key opened a watch stream: HTTP %d", fresh.Status)
+		}
+		createBead(t, h, c, creator, "creator", "f4 after pending stop")
+		if frame, ok := stream.next(10 * time.Second); !ok || frame.Err == nil || len(frame.Bytes) != 0 {
+			t.Fatalf("existing stream of the stopped key delivered a new frame or stayed open: %+v ok=%v", frame, ok)
+		}
+		if !stoppedEnd(recorder.Events(), sub.ID) {
+			t.Fatalf("the end of the stopped key's stream is not attributed to the stop")
+		}
+		if call := readyPage(t, h, c, bystander, "bystander"); call.Status != http.StatusOK {
+			t.Fatalf("bystander while the floor is down: %s", describe(call))
+		}
+
+		// 4. Recovery: exactly one confirmation and one full acknowledgement.
+		floor.restart(t)
+		mark = recorder.Mark()
+		retry := h.statusBySecret(c, secret("f4-second"))
+		var confirmed owner.StopStatus
+		if retry.Status != http.StatusOK || json.Unmarshal([]byte(retry.Body), &confirmed) != nil || confirmed.Status != owner.StatusStopped || !confirmed.Confirmed || confirmed.StopID != pend.StopID {
+			t.Fatalf("retry after recovery: %s", describe(retry))
+		}
+		confirmedGeneration, _ := h.journalCheckpoint()
+		if confirmedGeneration != pendingGeneration+1 {
+			t.Fatalf("recovery committed %d journal publications, want exactly one", confirmedGeneration-pendingGeneration)
+		}
+		if writes, _ := writesAndFloor(recorder.Since(mark)); writes != 1 {
+			t.Fatalf("recovery made %d store writes, want one confirmation", writes)
+		}
+		mark = recorder.Mark()
+		again := h.statusBySecret(c, secret("f4-second"))
+		if again.Status != http.StatusOK || again.Body != retry.Body {
+			t.Fatalf("replay after confirmation differs: %s vs %s", again.Body, retry.Body)
+		}
+		if writes, calls := writesAndFloor(recorder.Since(mark)); writes != 0 || calls != 0 {
+			t.Fatalf("confirmed replay made %d writes and %d floor calls", writes, calls)
+		}
+		if state := readFloor(t, floor); len(state.Entries) != 2 || state.Entries[1].StopID != pend.StopID || state.Current.Sequence != 2 {
+			t.Fatalf("floor after recovery = %+v", state)
+		}
+
+		// 5. Trusted issuer stop while the registry is unreachable: durable
+		// floor-pending and immediate denial; retrying the identical notice
+		// after recovery commits exactly one confirmation and returns one
+		// full acknowledgement; a completed replay makes zero writes.
+		floor.kill(t)
+		notice := owner.IssuerNotice{Notice: "notice-" + nonce()[:8], Key: string(publication.CredentialKey(third)), Lifetime: owner.LifetimeCredential}
+		issued := h.issuerStop(calls, notice)
+		var issuerPending owner.StopStatus
+		if issued.Status != http.StatusOK || json.Unmarshal([]byte(issued.Body), &issuerPending) != nil || issuerPending.Status != owner.StatusFloorPending || issuerPending.Sequence != 3 {
+			t.Fatalf("issuer stop with the floor down: %s", describe(issued))
+		}
+		h.renew()
+		refusedCall(t, c.call(third, "third", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project}), http.StatusUnauthorized, "unauthenticated")
+		floor.restart(t)
+		issuerGeneration, _ := h.journalCheckpoint()
+		mark = recorder.Mark()
+		retried := h.issuerStop(calls, notice)
+		var issuerAck owner.StopStatus
+		if retried.Status != http.StatusOK || json.Unmarshal([]byte(retried.Body), &issuerAck) != nil || issuerAck.Status != owner.StatusStopped || !issuerAck.Confirmed || issuerAck.StopID != issuerPending.StopID {
+			t.Fatalf("issuer retry after recovery: %s", describe(retried))
+		}
+		if after, _ := h.journalCheckpoint(); after != issuerGeneration+1 {
+			t.Fatalf("issuer retry committed %d journal publications, want exactly one", after-issuerGeneration)
+		}
+		if writes, _ := writesAndFloor(recorder.Since(mark)); writes != 1 {
+			t.Fatalf("issuer retry made %d store writes, want one confirmation", writes)
+		}
+		mark = recorder.Mark()
+		if again := h.issuerStop(calls, notice); again.Status != http.StatusOK || again.Body != retried.Body {
+			t.Fatalf("issuer replay: %s", describe(again))
+		}
+		if writes, calls := writesAndFloor(recorder.Since(mark)); writes != 0 || calls != 0 {
+			t.Fatalf("issuer replay made %d writes and %d floor calls", writes, calls)
+		}
+
+		// 6. Readability of the event log after stops.
+		h.renew()
+		list := c.call(bystander, "bystander", "event.list", map[string]any{"filter": map[string]any{}}, nil)
+		if list.Status != http.StatusOK || list.Reply.Error != nil {
+			t.Fatalf("event.list after stops: %s", describe(list))
+		}
+
+		// 7. Clean close, cold reopen and durable readback.
+		closed, err := h.owner.Close(context.Background())
+		if err != nil || closed.Entries != 3 || closed.Sequence != 3 {
+			t.Fatalf("clean close after stops: %+v %v", closed, err)
+		}
+		h.reopen()
+		reopened := h.start()
+		if reopened.Term != 2 || reopened.Entries != 3 {
+			t.Fatalf("reopened term = %+v", reopened)
+		}
+		c = h.conn(calls)
+		for _, token := range []string{first, second, third} {
+			h.renew()
+			refusedCall(t, c.call(token, "stopped", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project}), http.StatusUnauthorized, "unauthenticated")
+		}
+		if call := readyPage(t, h, c, bystander, "bystander"); call.Status != http.StatusOK {
+			t.Fatalf("bystander after cold reopen: %s", describe(call))
+		}
+		mark = recorder.Mark()
+		cold := h.statusBySecret(c, secret("f4-first"))
+		var coldAck owner.StopStatus
+		if cold.Status != http.StatusOK || json.Unmarshal([]byte(cold.Body), &coldAck) != nil || coldAck.StopID != ack.StopID || coldAck.Chain != ack.Chain || !coldAck.Confirmed {
+			t.Fatalf("cold status replay: %s", describe(cold))
+		}
+		if writes, calls := writesAndFloor(recorder.Since(mark)); writes != 0 || calls != 0 {
+			t.Fatalf("cold replay made %d writes and %d floor calls", writes, calls)
+		}
+		finalGeneration, finalJournal := h.journalCheckpoint()
+		ev.write("registry-state", readFloor(t, floor))
+		ev.write("registry-processes", floor.history())
+		ev.write("journal-readback", map[string]any{"pendingGeneration": pendingGeneration, "pending": pendingJournal, "confirmedGeneration": confirmedGeneration, "finalGeneration": finalGeneration, "final": finalJournal})
+		ev.write("acks", map[string]any{"full": ack, "replay": replayed, "pending": pend, "confirmed": confirmed, "issuerPending": issuerPending, "issuer": issuerAck, "cold": coldAck, "closed": closed, "reopened": reopened})
+		ev.note("registry killed with SIGKILL during the second stop and restarted on the same file and address before the retry")
+		_ = authorityfloor.StatusOpen
+	})
+}
