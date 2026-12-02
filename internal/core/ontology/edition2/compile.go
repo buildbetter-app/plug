@@ -65,9 +65,20 @@ var (
 // Decoding is strict: exactly one JSON document, closed objects, duplicate
 // members detected after unescaping, valid UTF-8 scalar strings, lossless
 // numbers, no null, and the MaxDocumentBytes and MaxDocumentDepth budgets.
-// Each definition is then validated locally, and finally the compiler links
+// Explicit presence that the compiled form would erase (an empty optional
+// list or map, archived:false, require_live_session:false) is refused as
+// unsupported, so the digest binds everything the source states. Each
+// definition is then validated locally, and finally the compiler links
 // statuses, workflows, actions, guards, types, fields, edge kinds, policies
-// and obligations across the document.
+// and obligations across the document. Memory stays linear in the document
+// size, and each guard is linked once per workflow and subject type rather
+// than once per referencing action, so any document inside the budgets
+// compiles in bounded time.
+//
+// The returned Catalog is read-only and safe for concurrent readers. Its
+// accessors return values that share slices, maps and pointers with it, so
+// callers must not modify them; Dispatch returns a detached copy of the
+// action it selects.
 func Compile(document []byte) (*Catalog, error) {
 	root, err := parseDocument(document)
 	if err != nil {
@@ -104,16 +115,30 @@ func (c *compiler) decode(root *jsonNode) error {
 	if root.kind != jsonObject {
 		return planError(CodeInvalidValue, "", "the document must be a JSON object")
 	}
+	// The format is checked before the member set: another edition's document
+	// is reported as such rather than by its first unknown member. Like every
+	// member, a null or another JSON kind is an invalid value; only a string
+	// naming another format is an invalid format.
 	format := root.member("format")
 	if format == nil {
 		return planError(CodeMissingMember, "/format", "document requires member \"format\"")
 	}
-	if format.kind != jsonString || format.text != Format {
-		return planError(CodeInvalidFormat, format.path, "format must be the string %q", Format)
+	if err := expectKind(format, jsonString, "the string "+strconv.Quote(Format)); err != nil {
+		return err
+	}
+	if format.text != Format {
+		return planError(CodeInvalidFormat, format.path(), "format %q is not %q, the only format this compiler admits", format.text, Format)
 	}
 	m, err := documentShape.read(root, "document")
 	if err != nil {
 		return err
+	}
+	for _, member := range []string{"guards", "edge_kinds", "attestation_policies"} {
+		if node := m[member]; node != nil {
+			if err := explicitEmpty(node, jsonObject, member+" map"); err != nil {
+				return err
+			}
+		}
 	}
 	c.cat = &Catalog{Format: Format}
 	if c.cat.Statuses, err = decodeMap(m["statuses"], "status", decodeStatus); err != nil {
@@ -168,7 +193,9 @@ func decodeMap[T any](n *jsonNode, what string, decode func(string, *jsonNode) (
 	return out, nil
 }
 
-// decodeStatus decodes {name, archived?}. Archived statuses are outside V1.
+// decodeStatus decodes {name, archived?}. Archived statuses are outside V1,
+// and the compiled Status has no archived member, so an explicit
+// archived:false is erased presence and unsupported too.
 func decodeStatus(key string, n *jsonNode) (Status, error) {
 	m, err := statusShape.read(n, "status")
 	if err != nil {
@@ -184,8 +211,9 @@ func decodeStatus(key string, n *jsonNode) (Status, error) {
 			return Status{}, err
 		}
 		if archived {
-			return Status{}, planError(CodeUnsupported, node.path, "archived statuses are outside the V1 subset")
+			return Status{}, planError(CodeUnsupported, node.path(), "archived statuses are outside the V1 subset")
 		}
+		return Status{}, erased(node, "an explicit archived:false")
 	}
 	return Status{Key: key, Name: name}, nil
 }
@@ -205,6 +233,9 @@ func decodeWorkflow(key string, n *jsonNode) (Workflow, error) {
 		return Workflow{}, err
 	}
 	if node := m["state_sets"]; node != nil {
+		if err := explicitEmpty(node, jsonObject, "state_sets map"); err != nil {
+			return Workflow{}, err
+		}
 		if w.StateSets, err = decodeMap(node, "state set", func(_ string, n *jsonNode) ([]string, error) {
 			return list(n, false, func(n *jsonNode) (string, error) { return memberStatus(w, n) })
 		}); err != nil {
@@ -212,6 +243,9 @@ func decodeWorkflow(key string, n *jsonNode) (Workflow, error) {
 		}
 	}
 	if node := m["actions"]; node != nil {
+		if err := explicitEmpty(node, jsonObject, "actions map"); err != nil {
+			return Workflow{}, err
+		}
 		if w.Actions, err = decodeMap(node, "action", func(key string, n *jsonNode) (Action, error) {
 			return decodeAction(w, key, n)
 		}); err != nil {
@@ -225,7 +259,7 @@ func decodeWorkflow(key string, n *jsonNode) (Workflow, error) {
 func memberStatus(w Workflow, n *jsonNode) (string, error) {
 	status, err := identifier(n)
 	if err == nil && !contains(w.Statuses, status) {
-		err = planError(CodeUnknownReference, n.path, "status %q is not a status of workflow %q", status, w.Key)
+		err = planError(CodeUnknownReference, n.path(), "status %q is not a status of workflow %q", status, w.Key)
 	}
 	return status, err
 }
@@ -249,7 +283,7 @@ func decodeAction(w Workflow, key string, n *jsonNode) (Action, error) {
 		return Action{}, err
 	}
 	if !contains(a.Targets, a.Default) {
-		return Action{}, planError(CodeInvalidValue, m["default"].path, "default %q is not one of the targets of action %q", a.Default, key)
+		return Action{}, planError(CodeInvalidValue, m["default"].path(), "default %q is not one of the targets of action %q", a.Default, key)
 	}
 	if node := m["from"]; node != nil {
 		if a.From, err = statuses(node); err != nil {
@@ -264,12 +298,11 @@ func decodeAction(w Workflow, key string, n *jsonNode) (Action, error) {
 		}
 	}
 	if node := m["guards"]; node != nil {
-		guards, err := identifierList(node, false)
-		if err != nil {
+		if err := explicitEmpty(node, jsonArray, "guards list"); err != nil {
 			return Action{}, err
 		}
-		if len(guards) > 0 {
-			a.Guards = guards
+		if a.Guards, err = identifierList(node, true); err != nil {
+			return Action{}, err
 		}
 	}
 	if node := m["obligation"]; node != nil {
@@ -299,14 +332,14 @@ func decodeObligation(n *jsonNode) (Obligation, error) {
 	}
 	switch {
 	case len(gate) != 1:
-		return Obligation{}, planError(CodeInvalidValue, m["gate"].path, `gate must be exactly {"self":true} or {"relation":edge_kind}`)
+		return Obligation{}, planError(CodeInvalidValue, m["gate"].path(), `gate must be exactly {"self":true} or {"relation":edge_kind}`)
 	case gate["self"] != nil:
 		self, err := boolean(gate["self"])
 		if err != nil {
 			return Obligation{}, err
 		}
 		if !self {
-			return Obligation{}, planError(CodeInvalidValue, gate["self"].path, `gate must be exactly {"self":true} or {"relation":edge_kind}`)
+			return Obligation{}, planError(CodeInvalidValue, gate["self"].path(), `gate must be exactly {"self":true} or {"relation":edge_kind}`)
 		}
 		o.Gate.Self = true
 	default:
@@ -315,12 +348,11 @@ func decodeObligation(n *jsonNode) (Obligation, error) {
 		}
 	}
 	if node := m["workload_fields"]; node != nil {
-		fields, err := identifierList(node, false)
-		if err != nil {
+		if err := explicitEmpty(node, jsonArray, "workload_fields list"); err != nil {
 			return Obligation{}, err
 		}
-		if len(fields) > 0 {
-			o.WorkloadFields = fields
+		if o.WorkloadFields, err = identifierList(node, true); err != nil {
+			return Obligation{}, err
 		}
 	}
 	return o, nil
@@ -340,6 +372,9 @@ func decodeType(key string, n *jsonNode) (Type, error) {
 		return Type{}, err
 	}
 	if node := m["fields"]; node != nil {
+		if err := explicitEmpty(node, jsonObject, "fields map"); err != nil {
+			return Type{}, err
+		}
 		if t.Fields, err = decodeMap(node, "field", decodeField); err != nil {
 			return Type{}, err
 		}
@@ -353,9 +388,10 @@ func decodeType(key string, n *jsonNode) (Type, error) {
 }
 
 // decodeField decodes {type, values?, required?, default?, write?}. The
-// default must be a valid value of the field and compiles to canonical JSON.
-// A required protected field must carry a default: V1 registers no protected
-// writer that could initialize it.
+// default must be a valid value of the field and compiles to canonical JSON;
+// every V1 field kind is a scalar, so an array or object default is an
+// invalid value. A required protected field must carry a default: V1
+// registers no protected writer that could initialize it.
 func decodeField(key string, n *jsonNode) (Field, error) {
 	m, err := fieldShape.read(n, "field")
 	if err != nil {
@@ -369,18 +405,18 @@ func decodeField(key string, n *jsonNode) (Field, error) {
 	switch f.Kind {
 	case KindString, KindBoolean, KindInteger:
 		if node := m["values"]; node != nil {
-			return Field{}, planError(CodeInvalidValue, node.path, "values are only valid for enum fields")
+			return Field{}, planError(CodeInvalidValue, node.path(), "values are only valid for enum fields")
 		}
 	case KindEnum:
 		node := m["values"]
 		if node == nil {
-			return Field{}, planError(CodeMissingMember, pointer(n.path, "values"), "an enum field requires member \"values\"")
+			return Field{}, planError(CodeMissingMember, pointer(n.path(), "values"), "an enum field requires member \"values\"")
 		}
 		if f.Values, err = list(node, true, str); err != nil {
 			return Field{}, err
 		}
 	default:
-		return Field{}, planError(CodeUnsupported, m["type"].path, "field type %q is outside the V1 subset (string, boolean, integer, enum)", kind)
+		return Field{}, planError(CodeUnsupported, m["type"].path(), "field type %q is outside the V1 subset (string, boolean, integer, enum)", kind)
 	}
 	if node := m["required"]; node != nil {
 		if f.Required, err = boolean(node); err != nil {
@@ -396,23 +432,26 @@ func decodeField(key string, n *jsonNode) (Field, error) {
 		case WriteOrdinary, WriteCreateOnly, WriteProtected:
 			f.Write = WriteClass(write)
 		case "immutable", "server":
-			return Field{}, planError(CodeUnsupported, node.path, "write class %q is outside the V1 subset", write)
+			return Field{}, planError(CodeUnsupported, node.path(), "write class %q is outside the V1 subset", write)
 		default:
-			return Field{}, planError(CodeInvalidValue, node.path, "write class %q is not one of ordinary, create_only, protected", write)
+			return Field{}, planError(CodeInvalidValue, node.path(), "write class %q is not one of ordinary, create_only, protected", write)
 		}
 	}
 	if node := m["default"]; node != nil {
+		if node.kind == jsonArray || node.kind == jsonObject {
+			return Field{}, planError(CodeInvalidValue, node.path(), "default is not a valid %s value of field %q: V1 field kinds are scalars", f.Kind, key)
+		}
 		value, err := literal(node)
 		if err != nil {
 			return Field{}, err
 		}
 		if _, ok := fieldScalar(f, decodeRaw(value.raw())); !ok {
-			return Field{}, planError(CodeInvalidValue, node.path, "default is not a valid %s value of field %q", f.Kind, key)
+			return Field{}, planError(CodeInvalidValue, node.path(), "default is not a valid %s value of field %q", f.Kind, key)
 		}
 		f.Default = value.raw()
 	}
 	if f.Write == WriteProtected && f.Required && f.Default == nil {
-		return Field{}, planError(CodeInvalidValue, m["required"].path, "required protected field %q needs a default: V1 registers no protected writer to initialize it", key)
+		return Field{}, planError(CodeInvalidValue, m["required"].path(), "required protected field %q needs a default: V1 registers no protected writer to initialize it", key)
 	}
 	return f, nil
 }
@@ -493,16 +532,27 @@ func (c *compiler) link() error {
 // field of each such type, field_equals operands must be valid for the
 // field, and status_in sets must be state sets of the workflow. Guards no
 // action references are checked syntactically only.
+//
+// The outcome depends only on the workflow and its subject types, never on
+// the referencing action, so each guard is linked once per workflow (by the
+// first referencing action in key order, which refusals name). The work is
+// therefore bounded by the guard nodes times the subject types, not by the
+// number of actions that share a guard.
 func (c *compiler) linkGuards() error {
-	linker := &predicateLinker{resolvedBy: map[*Predicate]string{}}
+	linker := &predicateLinker{resolvedBy: map[*Predicate]string{}, operands: map[*Predicate]any{}}
 	for _, wk := range slices.Sorted(maps.Keys(c.cat.Workflows)) {
 		w := c.cat.Workflows[wk]
+		linked := map[string]bool{}
 		for _, ak := range slices.Sorted(maps.Keys(w.Actions)) {
 			for i, id := range w.Actions[ak].Guards {
 				guard, ok := c.guards[id]
 				if !ok {
 					return planError(CodeUnknownReference, pointer("", "workflows", wk, "actions", ak, "guards", strconv.Itoa(i)), "guard %q is not declared", id)
 				}
+				if linked[id] {
+					continue
+				}
+				linked[id] = true
 				path := pointer("", "guards", id)
 				if err := linker.link(guard, path, w, ak, nil); err != nil {
 					return err

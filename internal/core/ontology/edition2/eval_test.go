@@ -72,8 +72,9 @@ func TestEvalPredicateLeaves(t *testing.T) {
 		{"equal boolean", equals("flag", "true"), Row{Fields: fields("flag", true)}, True},
 		{"unequal boolean", equals("flag", "true"), Row{Fields: fields("flag", false)}, False},
 		{"absent without a default", equals("flag", "true"), Row{}, Unknown},
-		{"explicit null", equals("flag", "true"), Row{Fields: fields("flag", nil)}, False},
-		{"value of another type", equals("flag", "true"), Row{Fields: fields("flag", "true")}, False},
+		{"explicit null is not a typed value", equals("flag", "true"), Row{Fields: fields("flag", nil)}, Unknown},
+		{"value of another type", equals("flag", "true"), Row{Fields: fields("flag", "true")}, Unknown},
+		{"enum value outside the values", equals("level", `"high"`), Row{Fields: fields("level", "mid")}, Unknown},
 		{"absent compares its default", equals("level", `"low"`), Row{}, True},
 		{"absent default differs", equals("level", `"high"`), Row{}, False},
 		{"enum", equals("level", `"high"`), Row{Fields: fields("level", "high")}, True},
@@ -83,8 +84,10 @@ func TestEvalPredicateLeaves(t *testing.T) {
 		{"integer spelled with an exponent", equals("count", "2"), Row{Fields: fields("count", json.Number("20e-1"))}, True},
 		{"Go integer", equals("count", "2"), Row{Fields: fields("count", 2)}, True},
 		{"unequal integer", equals("count", "2"), Row{Fields: fields("count", json.Number("3"))}, False},
-		{"fraction is not an integer", equals("count", "2"), Row{Fields: fields("count", json.Number("2.5"))}, False},
-		{"float is not exact", equals("count", "2"), Row{Fields: fields("count", 2.0)}, False},
+		{"fraction is not an integer", equals("count", "2"), Row{Fields: fields("count", json.Number("2.5"))}, Unknown},
+		{"float is not exact", equals("count", "2"), Row{Fields: fields("count", 2.0)}, Unknown},
+		{"malformed number", equals("count", "2"), Row{Fields: fields("count", json.Number(""))}, Unknown},
+		{"numeric string", equals("count", "2"), Row{Fields: fields("count", "2")}, Unknown},
 		{"integers beyond float64 precision", equals("count", "9007199254740993"), Row{Fields: fields("count", json.Number("9007199254740993"))}, True},
 		{"neighbors beyond float64 precision", equals("count", "9007199254740993"), Row{Fields: fields("count", json.Number("9007199254740992"))}, False},
 		{"absent integer default", equals("count", "0"), Row{}, True},
@@ -139,6 +142,35 @@ func TestEvalPredicateTruthTables(t *testing.T) {
 	}
 }
 
+// A stored value outside the field's typed domain is Unknown, so negation
+// cannot turn invalid data into a pass, while valid values still decide.
+func TestEvalPredicateNegatesOnlyTypedValues(t *testing.T) {
+	catalog := compileOK(t, []byte(taskDocument))
+	notZero, notFlag := not(equals("count", "0")), not(equals("flag", "true"))
+	cases := []struct {
+		name string
+		p    Predicate
+		row  Row
+		want Truth
+	}{
+		{"float64 zero", notZero, Row{Fields: fields("count", float64(0))}, Unknown},
+		{"string zero", notZero, Row{Fields: fields("count", "0")}, Unknown},
+		{"null", notZero, Row{Fields: fields("count", nil)}, Unknown},
+		{"empty number", notZero, Row{Fields: fields("count", json.Number(""))}, Unknown},
+		{"string flag", notFlag, Row{Fields: fields("flag", "true")}, Unknown},
+		{"null flag", notFlag, Row{Fields: fields("flag", nil)}, Unknown},
+		{"zero", notZero, Row{Fields: fields("count", json.Number("0"))}, False},
+		{"one", notZero, Row{Fields: fields("count", json.Number("1"))}, True},
+		{"absent compares the default", notZero, Row{}, False},
+		{"false flag", notFlag, Row{Fields: fields("flag", false)}, True},
+	}
+	for _, c := range cases {
+		if got, err := catalog.EvalPredicate("task", c.p, c.row); err != nil || got != c.want {
+			t.Errorf("%s: EvalPredicate = %s, %v; want %s", c.name, got, err, c.want)
+		}
+	}
+}
+
 // A predicate that is not linked to the evaluated type is an error, never a
 // truth value that could admit or refuse an action.
 func TestEvalPredicateRefusesUnlinkedPredicates(t *testing.T) {
@@ -159,6 +191,7 @@ func TestEvalPredicateRefusesUnlinkedPredicates(t *testing.T) {
 		"unresolved state set":     {"task", Predicate{Op: OpStatusIn, Set: "active"}},
 		"undeclared state set":     {"task", Predicate{Op: OpStatusIn, Set: "closed", Statuses: []string{"done"}}},
 		"state set of other names": {"task", Predicate{Op: OpStatusIn, Set: "active", Statuses: []string{"done"}}},
+		"repeated status":          {"task", Predicate{Op: OpStatusIn, Set: "active", Statuses: []string{"todo", "todo"}}},
 		"unsupported op":           {"task", Predicate{Op: "field_in", Path: "fields.flag"}},
 		"empty all_of":             {"task", allOf()},
 		"not without an argument":  {"task", Predicate{Op: OpNot}},

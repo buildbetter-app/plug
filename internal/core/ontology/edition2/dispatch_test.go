@@ -1,6 +1,7 @@
 package edition2
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 )
@@ -86,5 +87,64 @@ func TestDispatchAdmitted(t *testing.T) {
 	}
 	if got := (&DispatchError{Code: DispatchGuardFailed, Message: "guard g is false", Guard: "g"}).Error(); got != "guard_failed: guard g is false" {
 		t.Errorf("Error() = %q", got)
+	}
+}
+
+// A negated guard refuses a stored value outside the field's typed domain
+// instead of admitting it: the comparison is Unknown, not False.
+func TestDispatchRefusesNegatedGuardOverInvalidStoredValues(t *testing.T) {
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(taskDocument), &doc); err != nil {
+		t.Fatal(err)
+	}
+	at(doc, "guards")["not_zero"] = map[string]any{"op": "not", "arg": map[string]any{"op": "field_equals", "path": "fields.count", "value": 0}}
+	at(doc, "workflows", "work", "actions", "start")["guards"] = []any{"not_zero"}
+	catalog := compileOK(t, encode(t, doc))
+	for _, value := range []any{float64(0), "0", nil, json.Number(""), true, json.Number("0")} {
+		_, _, err := catalog.Dispatch("task", "start", Row{Status: "todo", Fields: fields("count", value)})
+		var refusal *DispatchError
+		if !errors.As(err, &refusal) || refusal.Code != DispatchGuardFailed || refusal.Guard != "not_zero" {
+			t.Errorf("count %#v: Dispatch error = %v, want guard_failed on not_zero", value, err)
+		}
+	}
+	if _, target, err := catalog.Dispatch("task", "start", Row{Status: "todo", Fields: fields("count", json.Number("1"))}); err != nil || target != "doing" {
+		t.Errorf("count 1: Dispatch = %q, %v", target, err)
+	}
+}
+
+// Dispatch returns a deep copy: editing the returned action cannot change
+// the compiled catalog, its digest or a later dispatch.
+func TestDispatchReturnsADetachedAction(t *testing.T) {
+	v1, err := V1ExtensionCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := Row{Status: "staged", Fields: fields(V1WorkloadField, "sha256:aa")}
+	deploy, _, err := v1.Dispatch(V1ReleaseType, V1DeployAction, staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish, _, err := v1.Dispatch(V1BriefType, V1PublishAction, Row{Status: "draft", Fields: fields(V1BriefGuardField, true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deploy.From[0], deploy.Targets[0], deploy.Default = "shipped", "staged", "staged"
+	deploy.Obligation.GateType, deploy.Obligation.Policy, deploy.Obligation.Gate.Relation = V1BriefType, "other", "other"
+	deploy.Obligation.WorkloadFields[0] = "other"
+	publish.Guards[0] = "other"
+
+	canonical, err := v1.CanonicalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v1.Digest != v1CatalogDigest || sha256Hex(canonical) != v1CatalogDigest {
+		t.Errorf("editing a dispatched action changed the catalog: digest %s", sha256Hex(canonical))
+	}
+	if again, target, err := v1.Dispatch(V1ReleaseType, V1DeployAction, staged); err != nil || target != "shipped" ||
+		again.Obligation.GateType != V1ReviewType || again.Obligation.WorkloadFields[0] != V1WorkloadField {
+		t.Errorf("second deploy dispatch = %+v to %q, %v", again, target, err)
+	}
+	if again, _, err := v1.Dispatch(V1BriefType, V1PublishAction, Row{Status: "draft", Fields: fields(V1BriefGuardField, true)}); err != nil || again.Guards[0] != "brief_text_approved" {
+		t.Errorf("second publish dispatch = %+v, %v", again, err)
 	}
 }
