@@ -75,6 +75,10 @@ type Hooks struct {
 	// check, before RPC dispatch, outside every lock. methods lists the
 	// JSON-RPC method names of the request body.
 	BeforeDispatch func(ctx context.Context, methods []string)
+	// AfterAuthentication runs after the wrapped provider admitted a
+	// credential and its stop key was checked, before dispatch, outside
+	// every lock.
+	AfterAuthentication func(ctx context.Context, key publication.Key)
 }
 
 // Config is trusted composition-root state for one owner.
@@ -160,6 +164,7 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 	if err != nil {
 		return nil, err
 	}
+	provider.after = config.Hooks.AfterAuthentication
 	host := config.Host
 	host.Provider = provider
 	host.Fence = fence

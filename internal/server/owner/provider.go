@@ -19,6 +19,7 @@ type StopProvider struct {
 	inner  authn.Provider
 	stops  publication.StopSet
 	tracer publication.Tracer
+	after  func(context.Context, publication.Key)
 }
 
 // NewStopProvider wraps inner with the stop-set lookup.
@@ -41,6 +42,9 @@ func (p *StopProvider) Authenticate(ctx context.Context, token string) (model.Pr
 	}
 	if err := p.refuse(key); err != nil {
 		return model.PrincipalRef{}, err
+	}
+	if p.after != nil {
+		p.after(ctx, key)
 	}
 	return principal, nil
 }
