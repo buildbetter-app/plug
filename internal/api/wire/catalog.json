@@ -2237,6 +2237,434 @@
       "x-max-ops": 1000
     },
     {
+      "name": "auth.stepUp.begin",
+      "summary": "Begin a request-bound step-up presence challenge.",
+      "description": "Issue a durable server-side challenge bound to one exact protected operation for the authenticated human and return WebAuthn request options. Provisional V1 identity route.",
+      "tags": [
+        {
+          "name": "core"
+        }
+      ],
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "operation",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "method": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "params": {
+                "type": "object"
+              },
+              "idempotencyKey": {
+                "type": "string",
+                "minLength": 16,
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "method",
+              "params",
+              "idempotencyKey"
+            ],
+            "additionalProperties": false
+          },
+          "required": true
+        },
+        {
+          "name": "scope",
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        {
+          "name": "gate",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "ref": {
+                "$ref": "#/components/schemas/Ref"
+              },
+              "epoch": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "statement": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "policyDigest": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "workloadDigest": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "ref",
+              "epoch",
+              "statement",
+              "policyDigest",
+              "workloadDigest"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "_meta",
+          "schema": {
+            "$ref": "#/components/schemas/Meta"
+          },
+          "description": "Transport metadata; not an application actor field."
+        }
+      ],
+      "result": {
+        "name": "result",
+        "description": "Result",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "challengeId": {
+              "type": "string"
+            },
+            "issuedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "expiresAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "publicKey": {
+              "type": "object",
+              "properties": {
+                "challenge": {
+                  "type": "string"
+                },
+                "rpId": {
+                  "type": "string"
+                },
+                "allowCredentials": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "const": "public-key"
+                      },
+                      "id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "userVerification": {
+                  "type": "string",
+                  "const": "required"
+                },
+                "timeout": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "challenge",
+                "rpId",
+                "allowCredentials",
+                "userVerification",
+                "timeout"
+              ],
+              "additionalProperties": false
+            },
+            "binding": {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "type": "string"
+                },
+                "paramsDigest": {
+                  "type": "string"
+                },
+                "expectDigest": {
+                  "type": "string"
+                },
+                "idempotencyKey": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                },
+                "gate": {
+                  "type": "object",
+                  "properties": {
+                    "ref": {
+                      "$ref": "#/components/schemas/Ref"
+                    },
+                    "epoch": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "statement": {
+                      "type": "string"
+                    },
+                    "policyDigest": {
+                      "type": "string"
+                    },
+                    "workloadDigest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ref",
+                    "epoch",
+                    "statement",
+                    "policyDigest",
+                    "workloadDigest"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "method",
+                "paramsDigest",
+                "expectDigest",
+                "idempotencyKey"
+              ],
+              "additionalProperties": false
+            },
+            "bindingDigest": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "challengeId",
+            "issuedAt",
+            "expiresAt",
+            "publicKey",
+            "binding",
+            "bindingDigest"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/HumanPresenceRequired"
+        },
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/Unauthenticated"
+        },
+        {
+          "$ref": "#/components/errors/TokenExpired"
+        },
+        {
+          "$ref": "#/components/errors/AuthnUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/Busy"
+        },
+        {
+          "$ref": "#/components/errors/RateLimited"
+        }
+      ],
+      "x-effect": "authn",
+      "x-idempotency": "none",
+      "x-permission": "none",
+      "x-agent-core": false,
+      "x-stability": "v1"
+    },
+    {
+      "name": "auth.stepUp.complete",
+      "summary": "Complete a step-up presence challenge with a WebAuthn assertion.",
+      "description": "Verifier callback from the trusted confirmation surface. Verifies the assertion against the challenge and the enrolled credential and seals the confirmed assurance server-side. Provisional V1 identity route.",
+      "tags": [
+        {
+          "name": "core"
+        }
+      ],
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "challengeId",
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        {
+          "name": "credential",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "maxLength": 8192
+              },
+              "rawId": {
+                "type": "string",
+                "maxLength": 8192
+              },
+              "type": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "response": {
+                "type": "object",
+                "properties": {
+                  "clientDataJSON": {
+                    "type": "string",
+                    "maxLength": 8192
+                  },
+                  "authenticatorData": {
+                    "type": "string",
+                    "maxLength": 8192
+                  },
+                  "signature": {
+                    "type": "string",
+                    "maxLength": 8192
+                  },
+                  "userHandle": {
+                    "type": "string",
+                    "maxLength": 8192
+                  }
+                },
+                "additionalProperties": false
+              },
+              "authenticatorAttachment": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "clientExtensionResults": {
+                "type": "object"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "_meta",
+          "schema": {
+            "$ref": "#/components/schemas/Meta"
+          },
+          "description": "Transport metadata; not an application actor field."
+        }
+      ],
+      "result": {
+        "name": "result",
+        "description": "Result",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "challengeId": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string",
+              "const": "confirmed"
+            },
+            "confirmedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "assurance": {
+              "type": "object",
+              "properties": {
+                "verifier": {
+                  "type": "string",
+                  "const": "webauthn"
+                },
+                "credentialId": {
+                  "type": "string"
+                },
+                "signCount": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "userPresent": {
+                  "type": "boolean"
+                },
+                "userVerified": {
+                  "type": "boolean"
+                },
+                "rpId": {
+                  "type": "string"
+                },
+                "origin": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "verifier",
+                "credentialId",
+                "signCount",
+                "userPresent",
+                "userVerified",
+                "rpId",
+                "origin"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "challengeId",
+            "state",
+            "confirmedAt",
+            "assurance"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/HumanPresenceRequired"
+        },
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/Unauthenticated"
+        },
+        {
+          "$ref": "#/components/errors/TokenExpired"
+        },
+        {
+          "$ref": "#/components/errors/AuthnUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/Busy"
+        },
+        {
+          "$ref": "#/components/errors/RateLimited"
+        }
+      ],
+      "x-effect": "authn",
+      "x-idempotency": "none",
+      "x-permission": "none",
+      "x-agent-core": false,
+      "x-stability": "v1"
+    },
+    {
       "name": "auth.whoami",
       "summary": "Return the server-stamped principal and authentication context.",
       "description": "Return the server-stamped principal and authentication context.",
@@ -14560,10 +14988,10 @@
     "format": "plug-method-registry/1",
     "status": "bounded-contract-artifact",
     "purpose": "Human-maintained bounded contract artifact, read independently of methods at validation time; validates the closed method inventory, descriptor fields and wire inventories before an implementation generator exists.",
-    "methodCount": 87,
+    "methodCount": 89,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
-    "nameSha256": "50abe444c30fbc487fbcb43271eceebfc686c4c2b8b563d45d0b7e859f52d6e6",
-    "descriptorSha256": "e932e88b6d9e9088a34d35f89048bfa0c3f500f9583ce5ae4c5dec3a32355cdf",
+    "nameSha256": "2d37d80ba6fa86c5434795b1d4ee066e1428431b62ea8b882815a5faaa427ca8",
+    "descriptorSha256": "8f540520becc91745e070cdaf48717d2c2d6ae62461c31972a466d5f62990ed1",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -15036,6 +15464,382 @@
           "#/components/errors/RateLimited",
           "#/components/errors/Busy",
           "#/components/errors/ProjectRequired"
+        ]
+      },
+      {
+        "name": "auth.stepUp.begin",
+        "effect": "authn",
+        "idempotency": "none",
+        "permission": "none",
+        "stability": "v1",
+        "agentCore": false,
+        "params": [
+          {
+            "name": "operation",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "params": {
+                  "type": "object"
+                },
+                "idempotencyKey": {
+                  "type": "string",
+                  "minLength": 16,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "method",
+                "params",
+                "idempotencyKey"
+              ],
+              "additionalProperties": false
+            },
+            "required": true
+          },
+          {
+            "name": "scope",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "gate",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "$ref": "#/components/schemas/Ref"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "statement": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "policyDigest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "workloadDigest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "required": [
+                "ref",
+                "epoch",
+                "statement",
+                "policyDigest",
+                "workloadDigest"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "_meta",
+            "schema": {
+              "$ref": "#/components/schemas/Meta"
+            },
+            "description": "Transport metadata; not an application actor field."
+          }
+        ],
+        "resultSchema": {
+          "type": "object",
+          "properties": {
+            "challengeId": {
+              "type": "string"
+            },
+            "issuedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "expiresAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "publicKey": {
+              "type": "object",
+              "properties": {
+                "challenge": {
+                  "type": "string"
+                },
+                "rpId": {
+                  "type": "string"
+                },
+                "allowCredentials": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "const": "public-key"
+                      },
+                      "id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "userVerification": {
+                  "type": "string",
+                  "const": "required"
+                },
+                "timeout": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "challenge",
+                "rpId",
+                "allowCredentials",
+                "userVerification",
+                "timeout"
+              ],
+              "additionalProperties": false
+            },
+            "binding": {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "type": "string"
+                },
+                "paramsDigest": {
+                  "type": "string"
+                },
+                "expectDigest": {
+                  "type": "string"
+                },
+                "idempotencyKey": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                },
+                "gate": {
+                  "type": "object",
+                  "properties": {
+                    "ref": {
+                      "$ref": "#/components/schemas/Ref"
+                    },
+                    "epoch": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "statement": {
+                      "type": "string"
+                    },
+                    "policyDigest": {
+                      "type": "string"
+                    },
+                    "workloadDigest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ref",
+                    "epoch",
+                    "statement",
+                    "policyDigest",
+                    "workloadDigest"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "method",
+                "paramsDigest",
+                "expectDigest",
+                "idempotencyKey"
+              ],
+              "additionalProperties": false
+            },
+            "bindingDigest": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "challengeId",
+            "issuedAt",
+            "expiresAt",
+            "publicKey",
+            "binding",
+            "bindingDigest"
+          ],
+          "additionalProperties": false
+        },
+        "errors": [
+          "#/components/errors/HumanPresenceRequired",
+          "#/components/errors/InvalidParams",
+          "#/components/errors/Unauthenticated",
+          "#/components/errors/TokenExpired",
+          "#/components/errors/AuthnUnavailable",
+          "#/components/errors/Busy",
+          "#/components/errors/RateLimited"
+        ]
+      },
+      {
+        "name": "auth.stepUp.complete",
+        "effect": "authn",
+        "idempotency": "none",
+        "permission": "none",
+        "stability": "v1",
+        "agentCore": false,
+        "params": [
+          {
+            "name": "challengeId",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "credential",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 8192
+                },
+                "rawId": {
+                  "type": "string",
+                  "maxLength": 8192
+                },
+                "type": {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                "response": {
+                  "type": "object",
+                  "properties": {
+                    "clientDataJSON": {
+                      "type": "string",
+                      "maxLength": 8192
+                    },
+                    "authenticatorData": {
+                      "type": "string",
+                      "maxLength": 8192
+                    },
+                    "signature": {
+                      "type": "string",
+                      "maxLength": 8192
+                    },
+                    "userHandle": {
+                      "type": "string",
+                      "maxLength": 8192
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "authenticatorAttachment": {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                "clientExtensionResults": {
+                  "type": "object"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "_meta",
+            "schema": {
+              "$ref": "#/components/schemas/Meta"
+            },
+            "description": "Transport metadata; not an application actor field."
+          }
+        ],
+        "resultSchema": {
+          "type": "object",
+          "properties": {
+            "challengeId": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string",
+              "const": "confirmed"
+            },
+            "confirmedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "assurance": {
+              "type": "object",
+              "properties": {
+                "verifier": {
+                  "type": "string",
+                  "const": "webauthn"
+                },
+                "credentialId": {
+                  "type": "string"
+                },
+                "signCount": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "userPresent": {
+                  "type": "boolean"
+                },
+                "userVerified": {
+                  "type": "boolean"
+                },
+                "rpId": {
+                  "type": "string"
+                },
+                "origin": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "verifier",
+                "credentialId",
+                "signCount",
+                "userPresent",
+                "userVerified",
+                "rpId",
+                "origin"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "challengeId",
+            "state",
+            "confirmedAt",
+            "assurance"
+          ],
+          "additionalProperties": false
+        },
+        "errors": [
+          "#/components/errors/HumanPresenceRequired",
+          "#/components/errors/InvalidParams",
+          "#/components/errors/Unauthenticated",
+          "#/components/errors/TokenExpired",
+          "#/components/errors/AuthnUnavailable",
+          "#/components/errors/Busy",
+          "#/components/errors/RateLimited"
         ]
       },
       {

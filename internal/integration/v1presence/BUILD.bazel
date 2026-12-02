@@ -1,0 +1,33 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "v1presence_test",
+    size = "large",
+    srcs = glob(["*_test.go"]),
+    args = ["-test.v"],
+    tags = [
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/service",
+        "//internal/integration/v1presence/virtualauthn",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/server/principalauthn",
+        "//internal/server/stepup",
+        "//internal/server/transport/httpjson",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+        "@com_github_gowebpki_jcs//:jcs",
+    ],
+)
