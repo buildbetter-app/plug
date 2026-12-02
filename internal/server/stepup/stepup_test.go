@@ -80,6 +80,13 @@ func TestMapErrorKeepsTypedErrorsAndMapsInfrastructure(t *testing.T) {
 	if c := code(t, stepup.MapError(ended, errors.New("canceling statement due to user request"), func() bool { return false })); c != "busy" {
 		t.Fatalf("untyped error after the request ended mapped to %s", c)
 	}
+	// A passed deadline counts as ended even before the context's timer has
+	// fired: the driver may already have failed a statement on it.
+	passed, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
+	defer stop()
+	if c := code(t, stepup.MapError(passed, errors.New("statement timeout"), func() bool { return false })); c != "busy" {
+		t.Fatalf("untyped error after the request deadline mapped to %s", c)
+	}
 	// A typed driver sentinel keeps its own mapping even then.
 	if c := code(t, stepup.MapError(ended, driver.ErrFenced{ExpectedEpoch: 2, ObservedEpoch: 3}, nil)); c != "lease_not_held" {
 		t.Fatalf("fenced after the request ended mapped to %s", c)

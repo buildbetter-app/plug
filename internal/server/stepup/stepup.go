@@ -171,13 +171,27 @@ func MapError(ctx context.Context, err error, leaseLost func() bool) error {
 	if leaseLost != nil && leaseLost() {
 		return &model.Error{Message: "lease_not_held", Data: model.ErrorData{Code: "lease_not_held", Hint: "the store lease was lost; retry"}}
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if requestEnded(ctx) {
 		return &model.Error{Message: "busy", Data: model.ErrorData{Code: "busy", Hint: "request deadline or cancellation reached; retry"}}
 	}
 	if errors.Is(err, driver.ErrCheckpointConflict) || errors.Is(err, driver.ErrConflict) {
 		return &model.Error{Message: "write_conflict", Data: model.ErrorData{Code: "write_conflict", Hint: "a concurrent protected write changed this state; retry"}}
 	}
 	return err
+}
+
+// requestEnded reports whether the request context was cancelled or its
+// deadline has passed. The deadline is checked directly because a driver can
+// observe it (and fail a statement) before the context's timer fires.
+func requestEnded(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // FenceError maps an owner publication fence refusal that a protected
