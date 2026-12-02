@@ -1,0 +1,34 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "gateattest",
+    srcs = [
+        "deploy.go",
+        "doc.go",
+        "evaluate.go",
+        "policy.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/core/gateattest",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "@com_github_gowebpki_jcs//:jcs",
+    ],
+)
+
+go_test(
+    name = "gateattest_test",
+    size = "small",
+    srcs = [
+        "evaluate_test.go",
+        "policy_test.go",
+    ],
+    embed = [":gateattest"],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

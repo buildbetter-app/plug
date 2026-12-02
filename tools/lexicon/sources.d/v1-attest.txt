@@ -1,3 +1,10 @@
+internal/core/gateattest/BUILD.bazel
+internal/core/gateattest/deploy.go
+internal/core/gateattest/doc.go
+internal/core/gateattest/evaluate.go
+internal/core/gateattest/evaluate_test.go
+internal/core/gateattest/policy.go
+internal/core/gateattest/policy_test.go
 internal/integration/v1attest/BUILD.bazel
 internal/integration/v1attest/README.md
 internal/integration/v1attest/digest_test.go
