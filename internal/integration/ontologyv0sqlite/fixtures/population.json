@@ -1,0 +1,179 @@
+{
+  "schema": "plug.generalized-ontology.v0.public-population/1",
+  "project": "v0-fixture",
+  "reference_encoding": "An object which consists of $ref alone resolves to the branch-zero ref from the named earlier step. The two age records are initialization inputs, before this corpus.",
+  "steps": [
+    {
+      "step": "recent-p4",
+      "method": "bead.create",
+      "params": {
+        "type": "issue",
+        "fields": {
+          "title": "Recent P4",
+          "priority": 4
+        },
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000001"
+        }
+      }
+    },
+    {
+      "step": "parent",
+      "method": "bead.create",
+      "params": {
+        "type": "issue",
+        "fields": {
+          "title": "Parent P2",
+          "priority": 2,
+          "labels": [
+            "v0",
+            "parent"
+          ]
+        },
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000002"
+        }
+      }
+    },
+    {
+      "step": "child",
+      "method": "bead.create",
+      "params": {
+        "type": "issue",
+        "fields": {
+          "title": "Child P1",
+          "priority": 1,
+          "await_type": "timer",
+          "await_id": "fixture-timer"
+        },
+        "parent": {
+          "$ref": "parent"
+        },
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000003"
+        }
+      }
+    },
+    {
+      "step": "blocker",
+      "method": "bead.create",
+      "params": {
+        "type": "issue",
+        "fields": {
+          "title": "Blocker P3",
+          "priority": 3
+        },
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000004"
+        }
+      }
+    },
+    {
+      "step": "blocked",
+      "method": "bead.create",
+      "params": {
+        "type": "issue",
+        "fields": {
+          "title": "Blocked P0",
+          "priority": 0
+        },
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000005"
+        }
+      }
+    },
+    {
+      "step": "closed",
+      "method": "bead.create",
+      "params": {
+        "type": "issue",
+        "fields": {
+          "title": "Closed P1",
+          "priority": 1
+        },
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000006"
+        }
+      }
+    },
+    {
+      "step": "claimed",
+      "method": "bead.create",
+      "params": {
+        "type": "issue",
+        "fields": {
+          "title": "Claimed P2",
+          "priority": 2
+        },
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000007"
+        }
+      }
+    },
+    {
+      "step": "blocks",
+      "method": "bead.link",
+      "params": {
+        "from": {
+          "$ref": "blocked"
+        },
+        "to": {
+          "$ref": "blocker"
+        },
+        "kind": "blocks",
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000008"
+        }
+      }
+    },
+    {
+      "step": "close",
+      "method": "bead.close",
+      "params": {
+        "id": {
+          "$ref": "closed"
+        },
+        "reason": "Fixture close",
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "00000000000000000000000000000009"
+        }
+      }
+    },
+    {
+      "step": "claim",
+      "method": "bead.claim",
+      "params": {
+        "id": {
+          "$ref": "claimed"
+        },
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "0000000000000000000000000000000a"
+        }
+      }
+    },
+    {
+      "step": "comment",
+      "method": "bead.comment",
+      "params": {
+        "id": {
+          "$ref": "parent"
+        },
+        "body": "Fixture comment",
+        "_meta": {
+          "agent": "v0-fixture-population",
+          "idempotencyKey": "0000000000000000000000000000000b"
+        }
+      }
+    }
+  ]
+}

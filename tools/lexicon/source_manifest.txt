@@ -2065,7 +2065,11 @@ internal/integration/ontologysql/BUILD.bazel
 internal/integration/ontologysql/README.md
 internal/integration/ontologysql/integration_test.go
 internal/integration/ontologyv0sqlite/fixtures/BUILD.bazel
+internal/integration/ontologyv0sqlite/fixtures/README.md
 internal/integration/ontologyv0sqlite/fixtures/fixtures_test.go
+internal/integration/ontologyv0sqlite/fixtures/minimal-document.json
+internal/integration/ontologyv0sqlite/fixtures/population.json
+internal/integration/ontologyv0sqlite/fixtures/run_fixtures.py
 internal/integration/parentedcreateflat/BUILD.bazel
 internal/integration/permissions/BUILD.bazel
 internal/integration/permissions/compose.go

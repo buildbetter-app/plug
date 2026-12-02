@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/cli"
 	"github.com/buildbetter-app/plugs/internal/client"
 	"github.com/buildbetter-app/plugs/internal/core/dumpformat"
@@ -41,13 +42,20 @@ const scopeID = "v0-scope"
 const archiveChallenge = "v0-fixture-presence"
 const archiveProof = "disposable archive fixture"
 
+const fixturePackage = "internal/integration/ontologyv0sqlite/fixtures"
+
 func TestFixtures(t *testing.T) {
-	root, err := filepath.EvalSymlinks(os.Getenv("V0_FIXTURE_EVIDENCE"))
-	must(t, err)
-	if !strings.HasPrefix(root, "/tmp/plug-generalized-ontology-reviews-") || filepath.Base(root) != "leaf-fixtures" {
-		t.Fatal("fixture evidence root must be the disposable leaf-fixtures directory")
+	mode := os.Getenv("V0_FIXTURE_MODE")
+	if mode == "" {
+		runFixtures(t)
+		return
 	}
-	switch os.Getenv("V0_FIXTURE_MODE") {
+	root, err := filepath.EvalSymlinks(os.Getenv("V0_FIXTURE_ROOT"))
+	must(t, err)
+	if !filepath.IsAbs(root) || !strings.HasPrefix(filepath.Base(root), "capture-") {
+		t.Fatal("child requires the private fixture capture directory")
+	}
+	switch mode {
 	case "serve":
 		serve(t, root)
 	case "cli":
@@ -57,18 +65,53 @@ func TestFixtures(t *testing.T) {
 	case "local-typed":
 		localRefusal(t, root)
 	default:
-		binary, err := os.Executable()
-		must(t, err)
-		python, err := exec.LookPath("python3")
-		must(t, err)
-		home, err := os.MkdirTemp(root, "runner-home-")
-		must(t, err)
-		cmd := exec.CommandContext(t.Context(), python, filepath.Join(root, "run-fixtures.py"), root, binary, os.Getenv("PLUG_SOURCE_MODULE_ROOT"))
-		cmd.Dir = root
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home}
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		must(t, cmd.Run())
+		t.Fatal("unknown fixture command")
 	}
+}
+
+func runFixtures(t *testing.T) {
+	root := os.Getenv("V0_FIXTURE_EVIDENCE")
+	if root == "" {
+		root = os.Getenv("TEST_UNDECLARED_OUTPUTS_DIR")
+	} else {
+		canonical, err := filepath.EvalSymlinks(root)
+		must(t, err)
+		if !strings.HasPrefix(canonical, "/tmp/plug-generalized-ontology-reviews-") || filepath.Base(canonical) != "leaf-fixtures" {
+			t.Fatal("explicit evidence must select the disposable leaf-fixtures directory")
+		}
+	}
+	if !filepath.IsAbs(root) {
+		t.Fatal("fixture capture output directory is unavailable")
+	}
+	must(t, os.MkdirAll(root, 0700))
+	root, err := filepath.EvalSymlinks(root)
+	must(t, err)
+	binary, err := os.Executable()
+	must(t, err)
+	python, err := exec.LookPath("python3")
+	must(t, err)
+	runfiles := filepath.Join(os.Getenv("TEST_SRCDIR"), os.Getenv("TEST_WORKSPACE"))
+	if !filepath.IsAbs(runfiles) {
+		t.Fatal("fixture runfiles are unavailable")
+	}
+	home, err := os.MkdirTemp(os.Getenv("TEST_TMPDIR"), "fixture-private-")
+	must(t, err)
+	defer os.RemoveAll(home)
+	catalog, err := wire.DefaultCatalog()
+	must(t, err)
+	names := []string{}
+	for _, desc := range catalog.Descriptors() {
+		names = append(names, desc.Name)
+	}
+	catalogFile := filepath.Join(home, "catalog-methods.json")
+	must(t, os.WriteFile(catalogFile, encode(t, names), 0600))
+	cmd := exec.CommandContext(t.Context(), python, filepath.Join(runfiles, fixturePackage, "run_fixtures.py"),
+		root, binary, filepath.Join(runfiles, os.Getenv("V0_FIXTURE_PLUG")),
+		filepath.Join(runfiles, os.Getenv("V0_FIXTURE_REHEARSAL")), catalogFile)
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home}
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	must(t, cmd.Run())
 }
 
 func must(t *testing.T, err error) {
@@ -119,7 +162,6 @@ func serve(t *testing.T, root string) {
 		}
 		return nil
 	})
-	var token string
 	switch os.Getenv("V0_FIXTURE_PROFILE") {
 	case "stock":
 	case "genesis":
@@ -134,7 +176,9 @@ func serve(t *testing.T, root string) {
 			keys := authnapikey.New(authnapikey.Config{})
 			issued, err := keys.Issue(owner, time.Now().Add(time.Hour))
 			must(t, err)
-			token = issued.Token
+			// The launcher creates a fresh private home and consumes this file
+			// before sending an authenticated fixture request.
+			must(t, handoffBearer(issued.Token))
 			cfg.AuthMode = "authenticated"
 			cfg.Auth = authn.Config{Provider: keys}
 			cfg.NodeReadAccess = func(_ context.Context, by model.PrincipalRef, _ driver.Reader, _ model.Ref) error {
@@ -170,7 +214,7 @@ func serve(t *testing.T, root string) {
 	loopback(t, endpoint)
 	err = json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"endpoint": endpoint, "storeId": meta.StoreID, "incarnation": meta.Incarnation,
-		"db": db, "head": meta.Head, "sqlite": sqliteVersion, "go": runtime.Version(), "token": token,
+		"fixtureFile": filepath.Base(db), "head": meta.Head, "sqlite": sqliteVersion, "go": runtime.Version(),
 	})
 	must(t, err)
 	done := make(chan error, 1)
@@ -181,6 +225,22 @@ func serve(t *testing.T, root string) {
 	if serveErr := <-done; serveErr != nil && !errors.Is(serveErr, net.ErrClosed) && !errors.Is(serveErr, context.Canceled) && !errors.Is(serveErr, http.ErrServerClosed) {
 		must(t, serveErr)
 	}
+}
+
+func handoffBearer(bearer string) error {
+	home := os.Getenv("HOME")
+	if !filepath.IsAbs(home) {
+		return errors.New("fixture bearer handoff requires a private home")
+	}
+	file, err := os.OpenFile(filepath.Join(home, ".fixture-bearer"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return errors.New("create fixture bearer handoff")
+	}
+	_, writeErr := io.WriteString(file, bearer)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return errors.New("write fixture bearer handoff")
+	}
+	return nil
 }
 
 func localRefusal(t *testing.T, root string) {
@@ -217,16 +277,7 @@ func runCLI(t *testing.T, root string) {
 	session := &cli.Session{Client: c, Out: os.Stdout, Err: os.Stderr, JSON: true,
 		HumanPresence: map[string]any{"mode": "presence_check", "challenge": archiveChallenge, "proof": archiveProof}}
 	path := localPath(t, root, "V0_FIXTURE_ARCHIVE")
-	var args []string
-	switch os.Getenv("V0_FIXTURE_CLI") {
-	case "dump":
-		args = []string{"dump", "--output", path, "--history", os.Getenv("V0_FIXTURE_HISTORY")}
-	case "restore":
-		args = []string{"restore", path, "--history", "head"}
-	default:
-		t.Fatal("unknown fixture CLI operation")
-	}
-	must(t, session.Run(t.Context(), args))
+	must(t, session.Run(t.Context(), []string{"dump", "--output", path, "--history", os.Getenv("V0_FIXTURE_HISTORY")}))
 }
 
 func makeSeed(t *testing.T, root string) {
@@ -283,6 +334,14 @@ func makeSeed(t *testing.T, root string) {
 		names = append(names, name)
 	}
 	members["records/native.ndjson"], members["versions.ndjson"] = records.Bytes(), versions.Bytes()
+	allocator, err := driver.DecodeAllocatorSnapshot(members[dumpformat.NativeAllocatorMember])
+	must(t, err)
+	allocator.At = model.Natural64(1)
+	allocatorData, err := driver.EncodeAllocatorSnapshot(allocator)
+	must(t, err)
+	members[dumpformat.NativeAllocatorMember] = allocatorData
+	allocatorHash := sha256.Sum256(allocatorData)
+	manifest.NativeAllocatorDigest = hex.EncodeToString(allocatorHash[:])
 	slices.Sort(names)
 	h := sha256.New()
 	for _, name := range names {
