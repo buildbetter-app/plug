@@ -5,5 +5,10 @@ internal/integration/v1host/digest_test.go
 internal/integration/v1host/docker.go
 internal/integration/v1host/engines.go
 internal/integration/v1host/engines_test.go
+internal/integration/v1host/recorder.go
+internal/integration/v1host/recorder_test.go
+internal/integration/v1host/redact.go
+internal/integration/v1host/redact_test.go
 internal/integration/v1host/wire.go
+internal/integration/v1host/wire_test.go
 internal/integration/v1vertical/harness_test.go

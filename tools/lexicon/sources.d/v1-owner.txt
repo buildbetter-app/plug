@@ -1,4 +1,3 @@
 internal/integration/v1vertical/BUILD.bazel
 internal/integration/v1vertical/README.md
 internal/integration/v1vertical/engine_test.go
-internal/integration/v1vertical/recorder_test.go

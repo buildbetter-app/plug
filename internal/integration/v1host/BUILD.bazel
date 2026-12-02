@@ -13,21 +13,26 @@ go_library(
     visibility = ["//internal/integration:__subpackages__"],
     deps = [
         "//internal/api/wire",
+        "//internal/core/model",
+        "//internal/server/transport/httpjson",
         "//internal/storage/driver",
         "//internal/storage/postgres",
         "//internal/storage/sqlite",
     ],
 )
 
-# Unit tests: SQLite and pure logic only. They start no container and are
-# not acceptance cells.
+# Unit tests: SQLite, pure logic and an httptest JSON-RPC stub only. They
+# start no container and are not acceptance cells. The recorder lifecycle
+# test re-runs this test binary as a child process.
 go_test(
     name = "v1host_test",
     srcs = glob(["*_test.go"]),
     embed = [":v1host"],
     tags = ["local"],
     deps = [
+        "//internal/api/wire",
         "//internal/core/model",
+        "//internal/server/transport/httpjson",
         "//internal/storage/conformance",
         "//internal/storage/driver",
     ],

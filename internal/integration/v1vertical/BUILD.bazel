@@ -15,7 +15,6 @@ go_test(
     deps = [
         "//internal/core/model",
         "//internal/integration/v1host",
-        "//internal/server/transport/httpjson",
         "//internal/storage/conformance",
         "//internal/storage/driver",
     ],

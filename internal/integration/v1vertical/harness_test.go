@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,74 @@ import (
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
+
+// harnessSuite is the evidence suite of the harness self-test cells:
+// $TEST_UNDECLARED_OUTPUTS_DIR/v1-vertical/<engine>/.
+const harnessSuite = "v1-vertical"
+
+// harnessCell is one brief cell and the v1-integ step that lands its body.
+type harnessCell struct{ id, lands string }
+
+// harnessCells are the brief's harness self-test cells, run through the
+// public wire on both engines against the stock fixed CP7 host.
+func harnessCells() []harnessCell {
+	return []harnessCell{
+		{"H1-engines", "S4"},
+		{"H2-fixed-reads", "S6"},
+		{"H3-cold-reopen-replay", "S4"},
+		{"H4-redaction", "S4"},
+	}
+}
+
+// TestHarness predeclares the harness cells on both engines. Cells whose
+// bodies have not landed yet stay NOT_RUN with that reason; none of them
+// can pass without executing through the public HTTP route.
+func TestHarness(t *testing.T) {
+	v1host.Engines(t, func(t *testing.T, e v1host.Engine) {
+		var ids []string
+		for _, c := range harnessCells() {
+			ids = append(ids, c.id)
+		}
+		rec := v1host.NewRecorder(t, harnessSuite, e, ids...)
+		for _, c := range harnessCells() {
+			rec.NotRun(c.id, "not executed: the cell body lands in v1-integ step "+c.lands)
+		}
+		checkPredeclared(t, rec, ids)
+	})
+}
+
+// checkPredeclared reads the recorder's cells.json back and checks that
+// every harness cell is predeclared NOT_RUN with a reason.
+func checkPredeclared(t *testing.T, rec *v1host.Recorder, ids []string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(rec.Dir(), v1host.CellsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Suite  string   `json:"suite"`
+		Engine string   `json:"engine"`
+		Order  []string `json:"order"`
+		Cells  map[string]struct {
+			Status string `json:"status"`
+			Reason string `json:"reason"`
+			Proof  string `json:"proof"`
+		} `json:"cells"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Suite != harnessSuite || doc.Engine != rec.Engine() || !slices.Equal(doc.Order, ids) || len(doc.Cells) != len(ids) {
+		t.Fatalf("cells.json: suite %q engine %q order %v (%d cells)", doc.Suite, doc.Engine, doc.Order, len(doc.Cells))
+	}
+	for _, id := range ids {
+		c := doc.Cells[id]
+		if c.Status != v1host.StatusNotRun || c.Reason == "" || c.Proof != "" {
+			t.Fatalf("cell %s: %+v, want NOT_RUN with a reason", id, c)
+		}
+	}
+	t.Logf("%s: %d harness cells predeclared NOT_RUN in %s", rec.Engine(), len(ids), filepath.Join(rec.Dir(), v1host.CellsFile))
+}
 
 // requiredTables are durable tables every inventory must contain.
 var requiredTables = map[string][]string{

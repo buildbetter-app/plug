@@ -10,9 +10,10 @@ The package is `testonly` and may import `testing`. It keeps no mutable
 package state except the write-once process PostgreSQL fixture that
 `RunWithPostgres` installs for `Engines`.
 
-Implemented so far (step S1): engines, the PostgreSQL fixture and the store
-digest. The evidence recorder, wire client, host, principals, query helpers
-and the watch placeholder follow in later steps.
+Implemented so far (steps S1 and S2): engines, the PostgreSQL fixture, the
+store digest, redaction, the evidence recorder and the wire client. The
+host, principals, query helpers and the watch placeholder follow in later
+steps.
 
 ## Engines and the PostgreSQL fixture
 
@@ -107,10 +108,106 @@ substitute for the public wire.
     before the final brace. The raw response bytes are decoded independently
     of any parsed fields.
 
+## Redaction
+
+`Redactor` removes credential material from evidence bytes. Every replaced
+value becomes `<redacted>`. The rules apply in this order:
+
+1. **Field rule.** The string value of every credential-named JSON member,
+   matched case-insensitively: `token`, `accessToken`, `refreshToken`,
+   `apiKey`, `authorization`, `bearer`, `dsn`, `databaseUrl`, `password`,
+   `secret`, `clientSecret`, `privateKey` and `seed`. `AddField` adds names.
+   Only string values are matched.
+2. **Literal rule.** Every secret registered with `AddSecret(label, value)`,
+   wherever it occurs, raw or JSON-escaped (with and without HTML escaping,
+   so `&` written as `\u0026` is covered). Longer secrets go first.
+3. **API-key rule.** Any Plug API key `plg_k_<32 hex>_...`, issued or not.
+4. **Bearer rule.** The credential after a `Bearer` scheme word.
+5. **URL rule.** Any `postgres`, `postgresql`, `sqlite`, `mysql` or `file`
+   URL, including a JSON-escaped separator. Inside a JSON string it stops at
+   an escaped quote, so the redacted document stays valid JSON.
+
+`Redact` reports the rules that fired, every replaced value as its rule
+plus the SHA-256 of the exact replaced bytes, and the SHA-256 of the whole
+original and redacted bytes. Assertions always use the in-memory originals.
+
+## Evidence recorder
+
+`NewRecorder(t, suite, engine, cells...)` owns
+`$TEST_UNDECLARED_OUTPUTS_DIR/<suite>/<engine>/`, one recorder per suite and
+engine. The directory must be empty, so two recorders never mix evidence.
+The recorder removes `PLUG_SERVER`, `PLUG_TOKEN` and `PLUG_LEDGER_SCOPE` from
+the process environment and registers the engine's DSNs as literal secrets.
+
+| File | Content |
+|---|---|
+| `cells.json` | per cell: `status` (`PASS`, `RED` or `NOT_RUN`), `reason`, and for an executed cell `proof: public-wire`, `route`, start and end, `exchanges`, `digests` and ordered `steps`; at the end `final: true` and the `secret_scan` summary |
+| `wire.jsonl` | one line per exchange: cell, step, sequence, method, raw RPC id, role, principal, credential SHA-256, HTTP status, start and elapsed time, redacted request and response bytes (base64), SHA-256 of the original bytes, redaction flags, error code, `replayed` |
+| `digests.jsonl` | labelled readback digests (`source: readback`) |
+| `redactions.jsonl` | every redaction: cell, step, field, sequence, rules, matches and both SHA-256 values |
+| `engines.jsonl`, `hosts.jsonl` | engine identities and host lifecycle events of cells |
+| `notes.jsonl` | free-form cell notes |
+
+- **Statuses.** `cells.json` is written atomically (temporary file, then
+  rename) at creation with every cell `NOT_RUN`, and again after every
+  change.
+  - `Cell(id, route, run)` runs a predeclared cell as a subtest. It is
+    `RED` from its start, so a crash, kill or timeout leaves `RED`.
+  - It becomes `PASS` only when its test passed, every step it declared or
+    ran is `PASS`, and it made at least one public wire exchange, meaning a
+    complete HTTP response through the client.
+  - Otherwise it is `RED` with every reason: a failed step, a declared step
+    that never ran, no public exchange, a skip, a panic, or a failure
+    outside the steps.
+  - `NotRun(id, reason)` sets the reason of a cell that did not run.
+- **Steps.** `Cell.Declare` predeclares steps. `Cell.Step` runs one as a
+  subtest. A failed step ends the cell, and the rest stay `NOT_RUN`. Cells
+  and steps never call `t.Parallel`.
+- **Redaction.** Every line and every `cells.json` write passes through the
+  recorder's redactor. Changes to whole lines are logged in
+  `redactions.jsonl`.
+- **Secret scan.** `Scan` and `ScanSecrets` read every file of the
+  directory, plus the PostgreSQL fixture evidence of the engine and any
+  extra files. Each file is scanned raw line by line and then as JSON; every
+  string, and every string that decodes as base64 (the wire bytes), is
+  scanned decoded. A scan reports registered literals, credential fields
+  whose value is not the placeholder, Plug API keys, bearer credentials and
+  connection URLs. A hit names the file, line, view and rule, never the
+  secret. The recorder scans its directory at the end of its test and fails
+  the test on any hit.
+
+## Wire client
+
+`NewClient(recorder, baseURL, httpClient)` accepts only
+`http://<loopback IP>:<port>`. Its default HTTP client uses no proxy,
+follows no redirects and does no compression.
+
+- **Sending.** `Send` posts exact caller bytes to `POST /rpc/v1` with
+  `Plug-RPC: 1`, `Content-Type: application/json` and, with a credential,
+  `Authorization: Bearer <token>`. `Call` builds the bytes with `Request`
+  (id `<cell>/<step>`, `_meta` from `Meta`). `Resend` sends an earlier
+  exchange's bytes again, optionally with a re-issued credential.
+- **Recording.** Headers are never recorded. Every token sent is registered
+  with the redactor first.
+- **Exchange.** It holds the exact request and response bytes, the HTTP
+  status, start and elapsed time, the parsed `result`, the `error` and its
+  `error.data.code`, and `Replayed`. `Replayed` comes only from the
+  top-level `"_meta":{"replayed":true}` member; the owner skeleton read
+  `_meta` from inside `result`, which was a bug. Transport and decode
+  failures are reported in the exchange.
+- **Credential.** It keeps its token unexported and never formats or
+  marshals it.
+- **Helpers.** `Key(label)` is the hex SHA-256 of the label, a valid
+  idempotency key. `OutcomeProblems`, `RequireOK` and `RequireErrorCode`
+  check the HTTP status and the typed error code.
+
 ## Running
 
-- Unit tests (SQLite and pure logic, no container, not acceptance cells):
-  `go test ./internal/integration/v1host/`.
+- Unit tests (SQLite, pure logic and an httptest JSON-RPC stub; no
+  container, not acceptance cells): `go test ./internal/integration/v1host/`.
+  They point `TEST_UNDECLARED_OUTPUTS_DIR` at a temporary directory. The
+  recorder lifecycle test runs the test binary again as a child process,
+  because its deliberately `RED` cells must fail a test.
 - Live fixture and engines: `internal/integration/v1vertical`, with
   `PLUG_TEST_CONTAINER_LABEL` and an absolute `TEST_UNDECLARED_OUTPUTS_DIR`
   set.
