@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -402,16 +404,15 @@ func TestIndeterminateResultLatchesAndIsNeverReleased(t *testing.T) {
 // ends (the client went away), so the frame's admission runs for a gone
 // client.
 func pauseRPC(key publication.Key, reached chan<- publication.FrameInfo) *frameHook {
-	fired := make(chan struct{})
+	var once sync.Once
 	hook := frameHook(func(ctx context.Context, info publication.FrameInfo) {
 		if info.Route != RouteRPC || len(info.Keys) != 1 || info.Keys[0] != key {
 			return
 		}
-		select {
-		case <-fired:
+		first := false
+		once.Do(func() { first = true })
+		if !first {
 			return
-		default:
-			close(fired)
 		}
 		reached <- info
 		select {
@@ -505,17 +506,18 @@ func TestWatchEndsCancelledWhenTheClientLeaves(t *testing.T) {
 	stream = f.stream(reader, staged.SubscriptionID)
 	stream.line(t)
 	reached := make(chan publication.FrameInfo, 1)
-	fired := make(chan struct{})
+	var once sync.Once
+	var fired atomic.Bool
 	hook := frameHook(func(ctx context.Context, info publication.FrameInfo) {
 		if info.Route != RouteWatch || info.Stream != staged.SubscriptionID || info.Sequence != 2 {
 			return
 		}
-		select {
-		case <-fired:
+		first := false
+		once.Do(func() { first = true })
+		if !first {
 			return
-		default:
-			close(fired)
 		}
+		fired.Store(true)
 		reached <- info
 		select {
 		case <-ctx.Done():
@@ -537,9 +539,7 @@ func TestWatchEndsCancelledWhenTheClientLeaves(t *testing.T) {
 	if end := ownerTrace(events, EventWatchEnd, staged.SubscriptionID); len(end) != 1 || end[0].Error != "cancelled" || end[0].Sequence != 2 {
 		t.Fatalf("staged stream end %+v; want one cancelled end at frame 2", end)
 	}
-	select {
-	case <-fired:
-	default:
+	if !fired.Load() {
 		t.Fatal("the staged frame hook never ran")
 	}
 	if stats := f.owner.Fence().Stats(); stats.OutstandingFrames != 0 {
