@@ -127,6 +127,34 @@ type Config struct {
 	LifecyclePolicy *LifecyclePolicyConfig
 	// ReadPolicyGeneration covers off-ledger changes in custom facts and caller sources.
 	ReadPolicyGeneration coreevents.ReadPolicyGeneration
+	// Extensions are trusted host composition for the provisional generalized
+	// ontology V1 routes. Each runs once, in order, after the stock fixed
+	// bindings and before the dispatcher snapshots the registry. Callers cannot
+	// select an extension; an extension error fails construction.
+	Extensions []HostExtension
+}
+
+// HostExtension binds additional catalog methods to the same store, lease,
+// Writer, checker and chain as the stock fixed bindings. It receives no
+// caller-selected input and must route every write through the bound Writer.
+type HostExtension interface {
+	BindHost(context.Context, *HostBinding) error
+}
+
+// HostBinding is the construction-time view of one fixed composition. It is
+// valid only during BindHost; extensions retain the values they need.
+type HostBinding struct {
+	Store     driver.Store
+	Lease     driver.ActiveLease
+	Writer    *pipeline.Writer
+	Domain    *service.Service
+	Service   *GuardedService
+	Checker   *Checker
+	Chain     authz.Chain
+	Namespace authz.Namespace
+	Ontology  *service.Ontology
+	Registry  *rpc.Registry
+	Now       func() time.Time
 }
 
 // Composition owns the installed chain and is useful to hosts that need the
@@ -237,6 +265,21 @@ func newWithClock(ctx context.Context, config Config, now func() time.Time) (*Co
 	}
 	if err := claimrpc.Bind(registry, guarded); err != nil {
 		return nil, err
+	}
+	if len(config.Extensions) != 0 {
+		binding := &HostBinding{
+			Store: config.Store, Lease: config.Lease, Writer: writer, Domain: domain,
+			Service: guarded, Checker: checker, Chain: chain, Namespace: ns,
+			Ontology: ontology, Registry: registry, Now: now,
+		}
+		for i, extension := range config.Extensions {
+			if nilValue(extension) {
+				return nil, fmt.Errorf("authzrpc: nil host extension %d", i)
+			}
+			if err := extension.BindHost(ctx, binding); err != nil {
+				return nil, fmt.Errorf("authzrpc: host extension %d: %w", i, err)
+			}
+		}
 	}
 	server, err := rpc.NewForLease(ctx, registry, rpc.Config{
 		Incarnation: ns.Incarnation, DefaultProject: config.DefaultProject, CursorKey: config.CursorKey,
