@@ -56,8 +56,8 @@ Local and external IDs belong to separate identity domains, even when spelled
 the same. External scheduling edges stay unresolved and fail readiness closed;
 external association edges stay inert. They never bind to local graph members,
 indexes, child fanout, blocker authorization, or outcome notifications. Admitted
-archive restore and reverse conversion retain the external arm. Generated
-archive checks do not establish compatibility with a native Beads importer.
+archive restore retains the external arm. Generated archive checks do not
+establish compatibility with a native Beads importer.
 
 ## Parent changes
 

@@ -46,9 +46,9 @@ At the portability guide's historical snapshot, the tree has a read-only
 `plug-dump/1` Beads archive validator and an offline merger. That snapshot
 does not bind `plug dump`, `plug restore`, native `admin.dump` or
 `admin.restore.*`, and has no reverse converter. Later main includes the
-native restore and reverse-converter packages; their presence does not
-establish runtime or production qualification. The guide retains the
-historical archive surface and reviewed contracts within its stated limits.
+native restore packages; their presence does not establish runtime or
+production qualification. The guide retains the historical archive surface and
+reviewed contracts within its stated limits.
 
 ## Run the examples
 

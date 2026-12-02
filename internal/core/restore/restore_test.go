@@ -311,7 +311,7 @@ func TestWriteNativeHeadPreservesNativeRestoreImage(t *testing.T) {
 		t.Fatalf("unexpected streamed native head binding: %+v", manifest)
 	}
 	if len(manifest.Files) != len(ordinary.Manifest().Files) {
-		t.Fatal("reverse head changed the member inventory")
+		t.Fatal("native head changed the member inventory")
 	}
 	for path := range ordinary.Manifest().Files {
 		before, _ := ordinary.NativeMember(path)

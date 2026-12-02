@@ -121,7 +121,7 @@ type File struct {
 }
 
 // HistoryBindingEvidence carries the exact source restore receipt identity
-// needed to validate history-bearing converter reverse after native restore.
+// retained for source recovery verification after native restore.
 // It is copied from the authenticated source receipt and never recomputed.
 type HistoryBindingEvidence struct {
 	RequestHash string `json:"request_hash"`

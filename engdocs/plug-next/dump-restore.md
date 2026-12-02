@@ -72,7 +72,7 @@ Use these commands for native archives.
 
 ```text
 plug dump --output FILE [--history full|head] [--page-size N]
-plug restore [--history full|partial|snapshot] FILE
+plug restore FILE [--history full|head]
 ```
 
 The server exposes paged, admin-only RPCs.
@@ -80,7 +80,7 @@ The server exposes paged, admin-only RPCs.
 | Method | Contract shape |
 | --- | --- |
 | `admin.dump` | `history` is `full` or `head`; `cursor` continues a snapshot; `pageSize` is 1 through 67108864; the result is a `DumpPage` with `dumpId`, zero-based `page`, base64 `data`, optional `nextPage`, `done`, and a per-page `sha256`. |
-| `admin.restore.begin` | Admits a manifest and an explicit history policy in `history` (`full` by default; `partial` and `snapshot` are opt-ins; `head` remains a compatibility alias for `snapshot`) and returns `RestoreStatus` in `receiving` state. The target must be empty before a session is admitted. |
+| `admin.restore.begin` | Admits a manifest and an explicit history policy in `history` (`full` by default; `partial` and `snapshot` are opt-ins; `head` remains a compatibility alias for `snapshot`) and returns `RestoreStatus` in `receiving` state. RPC admission currently refuses `partial` mode with `restore_violation`. The target must be empty before a session is admitted. |
 | `admin.restore.chunk` | Appends one zero-based `page` for a `restoreId`; `data` and its required `sha256` are checked before the page is retained. Pages are contiguous and unique. |
 | `admin.restore.finish` | Takes `restoreId` and `manifestSha256`, validates the complete archive, then publishes the restore atomically if the target is still empty. |
 
@@ -108,23 +108,31 @@ while validation and capability refusals remain errors.
 
 ### Restore history modes
 
-Use `--history full` for a native full archive. Full restore preserves the
-archive's retained history and validates its history commitments, including
-the identity registry and retained history in marked stores. For a native
-head archive use `--history snapshot`. The current image is published into a
-new incarnation, with a history floor that fences old cursors.
+The CLI `plug restore` command accepts `--history full` or `--history head`.
+Native `--history full` restore requires a marked full archive carrying both
+its identity registry and retained replay history; unmarked native full-history
+archives are refused because ordinary source versions and changesets are not
+replayed on the direct restore seam. For an unmarked native head archive, use
+`plug restore FILE --history head` (or `history: "snapshot"` / `"head"` on
+`admin.restore.begin`). The current image is published into a new incarnation,
+with a history floor that fences old cursors. A marked head archive without its
+retained publication member is refused.
 
-Source imports default to full mode and require verified, contiguous and
-mappable history. Select partial mode for an admitted history range with an
-explicit gap, or snapshot mode for the current source image. A source archive
-with unavailable history requires snapshot mode. History declarations and
-restore mode are bound into the import profile.
+Source imports via `admin.restore.begin` default to `full` mode and require
+verified, contiguous, and mappable history. RPC admission currently refuses
+`partial` mode with `restore_violation` rather than fabricating a range; a
+source archive with unavailable history requires `snapshot` mode (`head`
+alias). History declarations and restore mode are bound into the import
+profile.
 
-Native head dumps above 128 MiB use disk-backed streaming up to 2 GiB.
-The writer authenticates member sizes and content digests before delivering
-archive bytes. The upload path checks page digests and stages the streamed
-archive on disk. Restore authenticates the full archive and publishes records,
-retained evidence, allocator state and any workflow checkpoint atomically.
+Unmarked native head dumps above 128 MiB use disk-backed streaming up to 2 GiB.
+Marked archives replay their retained history and carry their workflow
+checkpoint inside that retained publication member, so they always take the
+bounded archive path rather than the streamed head path. The writer
+authenticates member sizes and content digests before delivering archive bytes.
+The upload path checks page digests and stages the streamed archive on disk.
+Restore authenticates the full archive and publishes records, retained
+evidence, allocator state and any workflow checkpoint atomically.
 
 ### Allocator continuation
 

@@ -26,8 +26,8 @@ tagged tests and binaries; all tests, binaries and nogo checks remain enabled.
 
 `physicalrestore.Restore(ctx, dedicatedIdleConn, manifest)` inserts a complete
 physical row set into existing empty tables through normal native Dolt SQL.
-It does not call `types.Issue`, create/update/import commands, migrations or
-logical reverse conversion. No existing command semantics change.
+It does not call `types.Issue`, create/update/import commands, or migrations.
+No existing command semantics change.
 
 The `beads-physical-restore/1` envelope requires `history_mode: snapshot`, exact
 table/column names and SQL types, and a cell for every column in every row.
@@ -43,8 +43,6 @@ refuse. SQL constraints remain active. No DDL or UPSERT is performed.
 owned detached cells. The existing `NativeTable` archive does not carry enough
 type information to construct this envelope; callers must bind an independently
 captured same-source schema. Do not infer types from JSON shapes or metadata.
-The reverse converter's interim physical guards remain mandatory until its
-owner supplies and verifies this separately bound route.
 
 The driver validates all expressions before the first insert, uses one SQL
 transaction, reads the actual physical working root independently of expected

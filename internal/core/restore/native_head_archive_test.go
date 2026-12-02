@@ -305,6 +305,14 @@ func TestStreamedNativeRestorePreservesJSONLimit(t *testing.T) {
 			defer manager.Close()
 			err = restoreNativeHeadPages(t, ctx, manager, model.PrincipalRef{Kind: "user", ID: "restore-owner"},
 				file, info.Size(), raw)
+			wantCode := model.ErrorCode("restore_violation")
+			if resource == "value_bytes" {
+				wantCode = "restore_checksum_failed"
+			}
+			var domain *model.Error
+			if !errors.As(err, &domain) || domain.Data.Code != wantCode || domain.Data.Hint == "" {
+				t.Fatalf("streamed restore lost typed domain refusal (want %s): %v", wantCode, err)
+			}
 			var refusal *driver.ReverseJSONLimitError
 			if !errors.As(err, &refusal) || refusal.Code() != "reverse_json_limit" ||
 				refusal.Resource != resource || refusal.Measured != uint64(limit+1) ||

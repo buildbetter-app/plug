@@ -1611,11 +1611,12 @@ func (m *Manager) Finish(ctx context.Context, id, manifestHash string, principal
 		return m.fail(id, err)
 	}
 	if err != nil {
+		modelErr := &model.Error{Data: model.ErrorData{Code: "restore_checksum_failed", Hint: err.Error()}}
 		var limit *driver.ReverseJSONLimitError
 		if largeNativeHead && errors.As(err, &limit) {
-			return m.fail(id, err)
+			return m.fail(id, fmt.Errorf("%w: %w", modelErr, err))
 		}
-		return m.fail(id, &model.Error{Data: model.ErrorData{Code: "restore_checksum_failed", Hint: err.Error()}})
+		return m.fail(id, modelErr)
 	}
 	manifest := archive.Manifest()
 	if historyMode == driver.RestoreHistoryModeFull && manifest.Scope == "plug-native-store" && manifest.History != "full" {
@@ -1823,11 +1824,15 @@ func (m *Manager) apply(ctx context.Context, archive *dumpformat.Archive, princi
 		records, err = streamNativeRecordInventory(ctx, streamed)
 	}
 	if err != nil {
-		var limit *driver.ReverseJSONLimitError
-		if restoreInterrupted(err) || streamed != nil && errors.As(err, &limit) {
+		if restoreInterrupted(err) {
 			return model.Changeset{}, err
 		}
-		return model.Changeset{}, &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		modelErr := &model.Error{Data: model.ErrorData{Code: "restore_violation", Hint: err.Error()}}
+		var limit *driver.ReverseJSONLimitError
+		if streamed != nil && errors.As(err, &limit) {
+			return model.Changeset{}, fmt.Errorf("%w: %w", modelErr, err)
+		}
+		return model.Changeset{}, modelErr
 	}
 	var replay *markedReplay
 	if _, marked := archive.Manifest().Files[dumpformat.NativeMarkedHistoryMember]; marked {

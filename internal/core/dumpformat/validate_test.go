@@ -422,18 +422,37 @@ func committedNativeTestArchive(t *testing.T, mf Manifest, members map[string][]
 }
 
 func TestArchiveReadersRejectRetiredProjection(t *testing.T) {
-	manifest := Manifest{Format: Format, Schema: 1, Scope: "plug-native-store", History: "head",
-		NativeStoreID: "source", NativeIncarnation: "source-inc", NativeHead: "0"}
-	members := map[string][]byte{"records/native.ndjson": nil, "versions.ndjson": nil,
-		"changesets.ndjson": nil, "config/sources.json": []byte("{}")}
-	committedNativeTestArchive(t, manifest, members)
+	allocator := []byte(`{"version":"plug-native-allocator/1","store_id":"source","incarnation":"source-inc","at":0,"coverage_floor":0,"projects":[],"parents":[]}`)
+	manifest := Manifest{
+		Format: Format, Schema: 1, Scope: "plug-native-store", StoreID: "source", NativeStoreID: "source",
+		NativeIncarnation: "source-inc", NativeHead: "0", History: "head",
+		Projects: []Project{}, Kinds: []Kind{}, Sources: []Disposition{},
+		Warnings: []string{}, Verification: map[string]string{}, Files: map[string]File{},
+		NativeAllocatorProfile: NativeAllocatorVersion, NativeAllocatorDigest: digest(allocator),
+	}
+	members := map[string][]byte{
+		"records/native.ndjson": nil,
+		"versions.ndjson":       nil,
+		"changesets.ndjson":     nil,
+		"config/sources.json":   []byte("{}\n"),
+		NativeAllocatorMember:   allocator,
+	}
+	baseline := committedNativeTestArchive(t, manifest, members)
+	a, err := Read(bytes.NewReader(baseline))
+	if err != nil {
+		t.Fatalf("bounded reader rejected clean native head baseline: %v", err)
+	}
+	a.ReleaseNativeDecoded()
+	if _, err := ReadNativeHeadStream(t.Context(), bytes.NewReader(baseline), int64(len(baseline))); err != nil {
+		t.Fatalf("streamed reader rejected clean native head baseline: %v", err)
+	}
 	raw := bytes.TrimSpace(members["manifest.json"])
 	members["manifest.json"] = append(bytes.Clone(raw[:len(raw)-1]), []byte(`,"native_reverse_projection":{"profile_copies":0}}`)...)
 	projected := fixtureTar(t, members)
-	if _, err := Read(bytes.NewReader(projected)); err == nil || !strings.Contains(err.Error(), "unknown field") {
+	if _, err := Read(bytes.NewReader(projected)); err == nil || !strings.Contains(err.Error(), "unknown typed JSON member") {
 		t.Fatalf("bounded reader accepted the retired manifest field: %v", err)
 	}
-	if _, err := ReadNativeHeadStream(t.Context(), bytes.NewReader(projected), int64(len(projected))); err == nil || !strings.Contains(err.Error(), "unknown field") {
+	if _, err := ReadNativeHeadStream(t.Context(), bytes.NewReader(projected), int64(len(projected))); err == nil || !strings.Contains(err.Error(), "unknown typed JSON member") {
 		t.Fatalf("streamed reader accepted the retired manifest field: %v", err)
 	}
 }
