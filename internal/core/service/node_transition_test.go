@@ -189,6 +189,9 @@ func TestTransitionObligationHookIsBoundForOneCall(t *testing.T) {
 		{"nil hook binds the refusing default over an outer hook", func(s *Service) (port.WriteOutcome, error) {
 			return s.TransitionWithObligations(outer, anonymous, req, meta(t), nil)
 		}, "gatestate.RefuseObligations"},
+		{"typed nil hook fails closed", func(s *Service) (port.WriteOutcome, error) {
+			return s.TransitionWithObligations(outer, anonymous, req, meta(t), (*transitionHook)(nil))
+		}, "gatestate.RefuseObligations"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, recorder := transitionFixture(t)
