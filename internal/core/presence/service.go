@@ -379,6 +379,10 @@ func (s *Service) Complete(ctx context.Context, caller principal.Caller, challen
 			if challenge.ID != challengeID || challenge.BindingDigest != seen.BindingDigest {
 				return nil, Refusal(ClassMissing, "challenge_unknown")
 			}
+			// Only the challenge's own actor learns anything about its state.
+			if !caller.Active || !samePrincipal(caller.Actor, challenge.Binding.Actor) {
+				return nil, Refusal(ClassWrong, "caller_not_challenge_actor")
+			}
 			switch challenge.State {
 			case StatePending:
 			case StateConfirmed:
@@ -388,9 +392,6 @@ func (s *Service) Complete(ctx context.Context, caller principal.Caller, challen
 			}
 			if !now.Before(challenge.ExpiresAt) {
 				return nil, Refusal(ClassStale, "challenge_expired")
-			}
-			if !caller.Active || !samePrincipal(caller.Actor, challenge.Binding.Actor) {
-				return nil, Refusal(ClassWrong, "caller_not_challenge_actor")
 			}
 			meta, err := s.store.Meta(ctx)
 			if err != nil {
