@@ -1,1 +1,8 @@
+internal/integration/v1attest/BUILD.bazel
 internal/integration/v1attest/README.md
+internal/integration/v1attest/digest_test.go
+internal/integration/v1attest/engine_test.go
+internal/integration/v1attest/fixture_test.go
+internal/integration/v1attest/harness_test.go
+internal/integration/v1attest/host_test.go
+internal/integration/v1attest/recorder_test.go
