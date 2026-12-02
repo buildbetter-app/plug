@@ -300,18 +300,20 @@ func (f *simulatedCommitFault) wrap(ctx context.Context, tx driver.WriteTx) (dri
 	return wrapped, nil
 }
 
-// fire records the simulated unknown outcome, spends the fault and reports
-// the fault_injected store event with the request attribution.
+// fire records the simulated unknown outcome and spends the fault in one
+// step, then reports the fault_injected store event with the request
+// attribution.
 func (f *simulatedCommitFault) fire(ctx context.Context, call, key string) {
-	f.add(ctx, call, key, simulatedReportedUnknown, nil)
-	f.mu.Lock()
-	f.spent = true
-	f.mu.Unlock()
+	f.record(ctx, call, key, simulatedReportedUnknown, nil, true)
 	f.tracer.Trace(publication.Event{Source: publication.SourceStore, Kind: storeFaultInjected, Stream: publication.RequestFrom(ctx),
 		Connection: publication.ConnectionFrom(ctx), Method: driver.PublicationMethod(ctx), Error: simulatedCommitLabel})
 }
 
 func (f *simulatedCommitFault) add(ctx context.Context, call, key, outcome string, err error) {
+	f.record(ctx, call, key, outcome, err, false)
+}
+
+func (f *simulatedCommitFault) record(ctx context.Context, call, key, outcome string, err error, spend bool) {
 	record := simulatedCommitRecord{Label: simulatedCommitLabel, Call: call, Outcome: outcome, Request: publication.RequestFrom(ctx),
 		Connection: publication.ConnectionFrom(ctx), PublicationMethod: driver.PublicationMethod(ctx), IdempotencyKey: key, At: time.Now().UTC()}
 	if err != nil {
@@ -319,6 +321,7 @@ func (f *simulatedCommitFault) add(ctx context.Context, call, key, outcome strin
 	}
 	f.mu.Lock()
 	f.records = append(f.records, record)
+	f.spent = f.spent || spend
 	f.mu.Unlock()
 }
 

@@ -445,17 +445,17 @@ func (p *engineProbe) assignXIDControl(t *testing.T) uint64 {
 	defer cancel()
 	db, err := sql.Open("pgx", p.path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(redactDSN(err.Error()))
 	}
 	defer db.Close()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(redactDSN(err.Error()))
 	}
 	defer func() { _ = tx.Rollback() }()
 	var xid string
 	if err := tx.QueryRowContext(ctx, "SELECT pg_current_xact_id()::text").Scan(&xid); err != nil {
-		t.Fatal(err)
+		t.Fatal(redactDSN(err.Error()))
 	}
 	n, err := strconv.ParseUint(xid, 10, 64)
 	if err != nil {
