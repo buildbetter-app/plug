@@ -189,3 +189,23 @@ The candidate was `a716eb961f8820838e3b2dfeeb7822158181eda6`, tree `78f9597d6818
 **Sonnet m1–m3.** Remove the undeclared evidence TTL. Condition unclean same-store repair on a qualified continuity adapter and require reconstitution or quarantine on the minimum profile. Reject a live-session requirement on a sessionless route. Require a reachable protected writer and explicit scoped field right for nonidentity protected fields. Carbon closed all prior findings and raised none.
 
 **Round 4 gate.** Five CLEAR and two HOLD. Three substantive majors, zero blockers and zero open product decisions on the same revision. Continue the design review. Runtime, performance, native recovery, external verifier/issuer and activation remain NOT_RUN.
+
+## Round 5
+
+Round 5 reviewed `cdfd2af591d65465684b869bb4975c7a05ae9492`, tree `0c0f18fbcefa8ba1b1e49972cf9a69528f093b0a`, parent `a716eb961f8820838e3b2dfeeb7822158181eda6`, production base `b399c38266d1a44269cfe91c931d70084df59c9c`. Reports are under `/tmp/plug-generalized-ontology-reviews-49864471/round-5`. The exact-pin lead receipt is `3cf0a1a7fd63e0b559af754d18a357be5d65d9cc4824ca0496108e073e4d4523`. It retains the first Bazel deadline and the uncached 2/2 rerun with the same test settings. Runtime qualification remains NOT_RUN.
+
+| Reviewer | Blockers | Majors | Minors | Open decisions | Verdict and report SHA-256 |
+|---|---:|---:|---:|---:|---|
+| Opus | 0 | 0 | 1 | 0 | CLEAR. `a7f244b724501fd5b88ad2223ff4a718e13cfdfc9d9d14a2e912d78c3ecbcd2a` |
+| Sonnet | 0 | 0 | 1 | 0 | CLEAR. `c118511b68f44fe66bd8467e43363497c258c2a4b075c9eef0732f36e889eb70` |
+| Sol | 0 | 1 | 0 | 0 | HOLD. `f7491217d2984c372784119aced2b65353179901fc800c8cd1313f3442fd64b8` |
+| Astra | 0 | 1 | 0 | 0 | HOLD. `6d72aca8d418a4dd90948b38f68b9384349889aca5dd0d4b55b06f5e2831d8ac` |
+| Fable | 0 | 0 | 1 | 0 | CLEAR. `b6783991536e91b5c443a2fce71c10f4832ed55d1d50be8dd21a19c22ee494f2` |
+| Carbon | 0 | 0 | 0 | 0 | CLEAR. `3bad90601e2edaaf6f0665cb4dacc0c064c19b7bbbd8665b83cd8662e6a8ffad` |
+| Neon | 0 | 0 | 2 | 0 | CLEAR. `781881326e0e3eaf941bec9a6f5649179d4b20d27a9b4ace9602fb58ae0a6cfb` |
+
+**Sol M1 and Astra M1.** Accept the shared retirement defect. Choose the issuer closure contract. A valid delayed event can still use its reserved capacity or original proof. Actual reclamation waits for the issuer's authenticated guarantee that no subsequent position can name that lifetime. A purported new position after that point is a stream contradiction. Confirm all earlier positions and independently checkpoint and locally install each stream’s signed closure before reclaiming capacity. Reject reuse and protect incident, pending delivery and witness holds across restart. Qualify this combination under E/F. Plug-local expiry keeps the direct retirement path.
+
+**Opus m1, Fable m1, Sonnet m1 and Neon m1/m2.** Record that expiry of a contributing CI key may require a protected fresh epoch and full reapproval. S2 already owns the three driver packages. Name the PostgreSQL, SQLite and memory commit validators explicitly in the generated-allocation census and include malformed private-result refusal at each commit entry. The main and storage contracts distinguish session expiry from the hard expiry of a contributing credential. The fixture checks the original CI key immediately before, at and after expiry while a replacement key is valid.
+
+**Round 5 gate.** Five CLEAR and two HOLD on the same commit. The two major reports concern one remote lifetime retirement condition. The panel reported five minors, zero blockers and zero open product decisions. Carbon verified that all 18 of its earlier findings remain closed. The next vote covers the retirement protocol and its design controls. Implementation and live activation remain NOT_RUN.

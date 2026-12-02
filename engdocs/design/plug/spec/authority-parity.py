@@ -308,9 +308,110 @@ class IssuerPositionConflict(ValueError):
 
 
 @dataclass(frozen=True)
+class IssuanceRange:
+    namespace: str
+    streams: tuple
+    window: int
+
+    def key(self, issuance):
+        return f"{self.streams[0][0]}/{self.namespace}/{issuance}"
+
+
+@dataclass(frozen=True)
+class ClosureWatermark:
+    stream: tuple
+    namespace: str
+    baseline: tuple
+    barrier: tuple
+    predecessor: str
+    after: int
+    through: int
+    signature: str = ""
+
+    def signed(self, registry_anchor):
+        # Stand-in for the installed issuer trust root and its closure promise.
+        signature = digest("issuer-closure", registry_anchor, self.stream[0],
+                           asdict(replace(self, signature="")))
+        return replace(self, signature=signature)
+
+
+@dataclass(frozen=True)
+class ClosureReceipt:
+    watermark: ClosureWatermark
+    term: int
+    publisher: int
+    signature: str
+
+    @classmethod
+    def issue(cls, watermark, registry):
+        return cls(watermark, registry.term, registry.publisher,
+                   cls.commitment(watermark, registry.anchor, registry.term, registry.publisher))
+
+    @staticmethod
+    def commitment(watermark, anchor, term, publisher):
+        return digest("ConfirmIssuerClosure", anchor, term, publisher, asdict(watermark))
+
+
+@dataclass(frozen=True)
 class IssuerRegistry(Floor):
     baselines: tuple = ()
     positions: tuple = ()
+    closure_ranges: tuple = ()
+    closures: tuple = ()
+
+    def supports_range(self, issuance_range):
+        if issuance_range not in self.closure_ranges or not issuance_range.streams:
+            return False
+        issuer, _, installation = issuance_range.streams[0]
+        return (bool(issuance_range.namespace) and issuance_range.window > 0
+                and len(set(issuance_range.streams)) == len(issuance_range.streams)
+                and all((stream[0], stream[2]) == (issuer, installation)
+                        and self.baseline(stream) is not None for stream in issuance_range.streams))
+
+    def baseline(self, stream):
+        return next(((seq, chain) for identity, seq, chain in self.baselines
+                     if identity == stream), None)
+
+    def closure_head(self, stream):
+        return next((r for r in reversed(self.closures) if r.watermark.stream == stream), None)
+
+    def check_closure(self, watermark, prefix, expiry):
+        scope = prefix.issuance_range
+        prior = prefix.closure
+        if (scope is None or scope != expiry.issuance_range or not self.supports_range(scope)
+                or prefix.stream not in scope.streams or watermark.stream != prefix.stream
+                or watermark.namespace != scope.namespace
+                or watermark.baseline != self.baseline(prefix.stream)
+                or watermark != watermark.signed(self.anchor)
+                or watermark.predecessor != (prior.signature if prior else "")
+                or watermark.after != (prior.watermark.through if prior else 0)
+                or not watermark.after < watermark.through <= expiry.issued_through
+                or prefix.forked or prefix.window_hold > prefix.applied):
+            raise ValueError("unproved issuer closure")
+        baseline_seq, _ = watermark.baseline
+        positions = tuple(r for r in self.positions if r.position.stream == prefix.stream)
+        local_head = prefix.confirmed_head(watermark.baseline)
+        if (watermark.barrier != local_head or positions != prefix.confirmations
+                or local_head[0] != baseline_seq + len(positions)
+                or prefix.applied < local_head[0]
+                or (prefix.applied == local_head[0] and prefix.chain != local_head[1])):
+            raise ValueError("closure requires the current contiguous confirmed head")
+
+    def confirm_closure(self, prefix, expiry, publisher, *, reachable=True):
+        if not reachable:
+            raise TimeoutError("closure registry unavailable")
+        if not self.open or self.publisher != publisher or prefix.pending_closure is None:
+            raise ValueError("closure requires the current publisher and durable prepare")
+        watermark = prefix.pending_closure
+        for receipt in self.closures:
+            if receipt.watermark == watermark:
+                return self, receipt
+        self.check_closure(watermark, prefix, expiry)
+        if (self.closure_head(prefix.stream) != prefix.closure
+                or prefix.contradicts(watermark)):
+            raise IssuerPositionConflict("closure CAS or suffix conflict")
+        receipt = ClosureReceipt.issue(watermark, self)
+        return replace(self, closures=self.closures + (receipt,)), receipt
 
     def read_issuer_position(self, position, publisher, *, reachable=True):
         if not reachable:
@@ -343,6 +444,14 @@ class IssuerRegistry(Floor):
         receipt = self.read_issuer_position(position, publisher, reachable=reachable)
         if receipt is not None:
             return self, receipt
+        scope = next((scope for scope in self.closure_ranges if position.stream in scope.streams), None)
+        if scope is not None and (prepared.issuance_range != scope or event.key != scope.key(event.lifetime)):
+            raise ValueError("position is outside the installed normal-end namespace")
+        closure = self.closure_head(position.stream)
+        if closure is not None and event.lifetime <= closure.watermark.through:
+            raise IssuerPositionConflict("event contradicts independent issuer closure")
+        if prepared.pending_closure is not None:
+            raise ValueError("reconcile prepared closure before confirming new positions")
 
         _, seq, chain = next(baseline for baseline in self.baselines
                              if baseline[0] == position.stream)
@@ -367,8 +476,67 @@ class IssuerPrefix:
     received: tuple = ()
     forked: bool = False
     confirmations: tuple = ()
+    issuance_range: IssuanceRange | None = None
+    pending_closure: ClosureWatermark | None = None
+    closure: ClosureReceipt | None = None
+    window_hold: int = 0
 
-    def ingest(self, event, local, *, verified):
+    def confirmed_head(self, baseline):
+        if not self.confirmations:
+            return baseline
+        position = self.confirmations[-1].position
+        return position.seq, position.event_digest
+
+    def contradicts(self, watermark):
+        return any(event.seq > watermark.barrier[0] and event.lifetime <= watermark.through
+                   for event, _ in self.received)
+
+    def prepare_closure(self, watermark, expiry, registry):
+        registry.check_closure(watermark, self, expiry)
+        if self.pending_closure not in (None, watermark):
+            raise ValueError("different closure already prepared")
+        if self.contradicts(watermark):
+            return replace(self, forked=True)
+        return replace(self, pending_closure=watermark)
+
+    def publish_closure(self, expiry, registry, publisher):
+        try:
+            registry, receipt = registry.confirm_closure(self, expiry, publisher)
+        except IssuerPositionConflict:
+            return replace(self, forked=True), registry, None
+        return self, registry, receipt
+
+    def install_closure(self, receipt, expiry, registry, publisher):
+        if (not registry.open or registry.publisher != publisher
+                or not isinstance(receipt, ClosureReceipt)
+                or receipt != registry.closure_head(self.stream)
+                or receipt.signature != ClosureReceipt.commitment(
+                    receipt.watermark, registry.anchor, receipt.term, receipt.publisher)):
+            raise ValueError("closure readback requires the current verified registry and publisher")
+        if receipt == self.closure and self.pending_closure is None:
+            return self
+        if receipt.watermark != self.pending_closure:
+            raise ValueError("closure does not match durable preparation")
+        registry.check_closure(receipt.watermark, self, expiry)
+        if self.contradicts(receipt.watermark):
+            return replace(self, forked=True)
+        return replace(self, closure=receipt, pending_closure=None)
+
+    def resume_stream(self, registry, *, continuity_verified):
+        # A replacement adapter keeps the same admitted logical stream. A new
+        # stream identity would require a separately authenticated succession.
+        baseline = registry.baseline(self.stream)
+        positions = tuple(r for r in registry.positions if r.position.stream == self.stream)
+        if (not continuity_verified or not registry.open or baseline is None
+                or not registry.supports_range(self.issuance_range)
+                or self.stream not in self.issuance_range.streams
+                or self.closure != registry.closure_head(self.stream) or self.pending_closure is not None
+                or self.confirmations != positions
+                or (self.applied, self.chain) != self.confirmed_head(baseline)):
+            raise ValueError("stream succession lacks current closure and prefix continuity")
+        return deepcopy(self)
+
+    def ingest(self, event, local, *, verified, expiry=None):
         if (not verified or event.stream != self.stream
                 or not event.key.startswith(self.stream[0] + "/")):
             raise ValueError("unverified issuer change")
@@ -377,6 +545,26 @@ class IssuerPrefix:
                 return (self if event == known else replace(self, forked=True)), local
         if event.seq <= self.applied:
             raise ValueError("change predates the verified baseline")
+
+        if self.issuance_range is not None:
+            scope = self.issuance_range
+            if (expiry is None or expiry.issuance_range != scope or self.stream not in scope.streams
+                    or not 0 < event.lifetime <= expiry.issued_through
+                    or event.key != scope.key(event.lifetime)):
+                raise ValueError("event is outside the admitted issuance range")
+            if self.forked:
+                return self, local
+            if self.closure is not None and event.lifetime <= self.closure.watermark.through:
+                return replace(self, forked=True), local
+            if event.seq > self.acknowledged + scope.window:
+                if self.pending_closure is not None and event.lifetime <= self.pending_closure.through:
+                    return replace(self, forked=True), local
+                return replace(self, window_hold=max(self.window_hold, event.seq)), local
+            slot = expiry.slots.get((event.lifetime, "normal"))
+            if slot is None or (not slot.unused and not any(
+                    (stop.key, stop.lifetime, stop.hash) == (event.key, event.lifetime, slot.stop_receipt)
+                    for stop in local.entries)):
+                raise ValueError("issuer position lacks its reserved slot or exact stop")
 
         # Durably prepare the authenticated event and keyed-stop reference
         # together, even while issuer-prefix coverage is held.
@@ -393,7 +581,8 @@ class IssuerPrefix:
         return state, local
 
     def covered(self):
-        return not self.forked and all(event.seq <= self.applied for event, _ in self.received)
+        return (not self.forked and self.window_hold <= self.applied
+                and all(event.seq <= self.applied for event, _ in self.received))
 
     def prepare_position(self, event, local):
         stop = next((stop for known, stop in self.received if known == event), None)
@@ -420,6 +609,8 @@ class IssuerPrefix:
             raise ValueError("issuer position confirmation does not match")
         if receipt in self.confirmations:
             return self
+        if self.pending_closure is not None:
+            raise ValueError("reconcile prepared closure before confirming new positions")
         confirmed = self.confirmations[-1].position.seq if self.confirmations else self.acknowledged
         if event.seq != confirmed + 1:
             raise ValueError("issuer confirmation is not next")
@@ -880,26 +1071,28 @@ def session_cases(accepted, leaf):
 
 @dataclass(frozen=True)
 class PositiveWitness:
-    session: str
+    session: str | None
     issuing_term: int
     expires_at: int
     sources: tuple
     require_live_session: bool = False
+    credential_expires_at: int | None = None
 
     @property
     def incident_key(self):
         return f"{self.session}:compromise"
 
     def mark_compromised(self, journal, *, verified):
-        if not verified:
-            raise ValueError("unverified compromise")
+        if not verified or self.session is None:
+            raise ValueError("session and verified compromise required")
         return journal.stop(self.incident_key, "verified-compromise")
 
     def continuous(self, journal, now):
         return (all(journal.active(key) for key in self.sources)
-                and journal.active(self.incident_key)
+                and (self.credential_expires_at is None or now < self.credential_expires_at)
+                and (self.session is None or journal.active(self.incident_key))
                 and (not self.require_live_session
-                     or (journal.term == self.issuing_term and now < self.expires_at
+                     or (self.session is not None and journal.term == self.issuing_term and now < self.expires_at
                          and journal.active(self.session))))
 
 
@@ -1448,6 +1641,14 @@ def deploy_fixture_cases(text):
     assert released.permits(bound, True) and not released.permits(bound, False)
     consumption_cases(created, released, artifact, renamed_binding)
     session_cases(released, leaves["human_approval"])
+
+    journal = Journal(1, "adopted")
+    original_key = f"credential:{ci.actor}:1"
+    verifier = PositiveWitness(None, journal.term, 0, (original_key,), credential_expires_at=20)
+    assert live_positive(released, bound, journal, "caller", verifier, 19)
+    assert journal.active(f"credential:{ci.actor}:2")
+    for now in (20, 21):
+        assert not live_positive(released, bound, journal, "caller", verifier, now)
     return mutations
 
 
@@ -1469,6 +1670,7 @@ class ExpiringSession:
     expires_at: int
     normal: ExpiryReservation | None = ExpiryReservation()
     incident: ExpiryReservation | None = ExpiryReservation()
+    namespace: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1490,6 +1692,7 @@ class ExpiryState:
     cutoff: int = 0
     issued_through: int = 0
     sessions: tuple = ()
+    issuance_range: IssuanceRange | None = None
 
     @property
     def slots(self):
@@ -1497,16 +1700,21 @@ class ExpiryState:
                 for session in self.sessions for slot in ("normal", "incident")
                 if (reservation := getattr(session, slot)) is not None}
 
-    def issue(self, expires_at):
+    def issue(self, expires_at, *, registry=None):
+        scope = self.issuance_range
+        if scope is not None and (registry is None or not registry.supports_range(scope)):
+            raise ValueError("issuer closure capability is unproved")
         if expires_at <= self.now or len(self.slots) + 2 > self.capacity:
             raise ValueError("expiry or reservation capacity")
-        session = ExpiringSession(self.issued_through + 1, expires_at)
+        session = ExpiringSession(self.issued_through + 1, expires_at,
+                                  namespace=scope.namespace if scope else None)
         return replace(self, issued_through=session.issuance,
                        sessions=self.sessions + (session,)), session
 
     def admits(self, session, now, *, authenticated):
         row = next((row for row in self.sessions if row.issuance == session.issuance), None)
         return (authenticated and row is not None and row.expires_at == session.expires_at
+                and row.namespace == session.namespace
                 and self.now <= now < row.expires_at and row.issuance > self.cutoff
                 and row.normal is not None and row.normal.unused)
 
@@ -1526,7 +1734,30 @@ class ExpiryState:
                      else row for row in self.sessions)
         return replace(self, sessions=rows)
 
-    def retire_unused(self, proof):
+    def ingest(self, prefix, event, journal, *, verified):
+        next_prefix, next_journal = prefix.ingest(event, journal, verified=verified, expiry=self)
+        # Return both durable projections of the same synthetic owner commit.
+        if len(next_prefix.received) == len(prefix.received):
+            return self, next_prefix, next_journal
+        _, stop = next_prefix.received[-1]
+        return self.stop(event.lifetime, "normal", stop.hash, verified=True), next_prefix, next_journal
+
+    def retirement_cutoff(self, prefixes, registry):
+        scope = self.issuance_range
+        if registry is None or not registry.supports_range(scope):
+            return 0
+        by_stream = {prefix.stream: prefix for prefix in prefixes}
+        cutoffs = []
+        for stream in scope.streams:
+            prefix = by_stream.get(stream)
+            receipt = registry.closure_head(stream)
+            if (prefix is None or prefix.issuance_range != scope or not prefix.covered()
+                    or prefix.pending_closure is not None or receipt is None or prefix.closure != receipt):
+                return 0
+            cutoffs.append(receipt.watermark.through)
+        return min(cutoffs)
+
+    def retire_unused(self, proof, *, prefixes=(), registry=None, journal=None):
         inventories = (proof.local_holds, proof.independent_holds, proof.witness_holds)
         if (not proof.clock_authenticated or not proof.cutoff_authenticated
                 or proof.now < self.now or not self.cutoff <= proof.through <= self.issued_through
@@ -1535,12 +1766,25 @@ class ExpiryState:
                        for row in self.sessions)):
             raise ValueError("permanent expiry or complete retention unproved")
         blocked = {(issuance, slot) for inventory in inventories for issuance, slot, _ in inventory}
+        remote = self.issuance_range is not None
+        closed_through = self.retirement_cutoff(prefixes, registry) if remote else proof.through
+        confirmed = ({(r.entry.key, r.entry.lifetime, r.entry.hash) for r in journal.receipts}
+                     if journal is not None else set())
+        if remote:
+            blocked.update((event.lifetime, "normal") for prefix in prefixes for event, _ in prefix.received
+                           if event.seq > prefix.acknowledged)
         retired = []
         for row in self.sessions:
             if row.issuance <= proof.through:
                 releasable = {slot: None for slot in ("normal", "incident")
                               if (reservation := getattr(row, slot)) is not None and reservation.unused
                               and (row.issuance, slot) not in blocked}
+                if remote and row.issuance > closed_through:
+                    releasable.pop("normal", None)
+                elif remote and row.normal is not None and (row.issuance, "normal") not in blocked:
+                    exact = (self.issuance_range.key(row.issuance), row.issuance, row.normal.stop_receipt)
+                    if exact in confirmed and not row.normal.acknowledgement_pending:
+                        releasable["normal"] = None
                 row = replace(row, **releasable)
             if row.normal is not None or row.incident is not None:
                 retired.append(row)
@@ -1639,6 +1883,229 @@ def natural_expiry_cases():
     return 24
 
 
+def issuer_retirement_case(previously_denied):
+    stream = ("build", "primary", "fixture-installation")
+    secondary = ("build", "secondary", stream[2])
+    scope = IssuanceRange("ci-normal-end", (stream, secondary), window=2)
+    primary = IssuerPrefix(stream, 9, "signed-baseline", 9, issuance_range=scope)
+    backup = IssuerPrefix(secondary, 4, "secondary-baseline", 4, issuance_range=scope)
+    unaffected = IssuerPrefix(("people", "independent", stream[2]), 0, "people-baseline", 0)
+    journal = Journal(1, "closure-fixture-registry")
+    registry = IssuerRegistry(1, 10, journal.anchor, "live-store", closure_ranges=(scope,),
+                              baselines=((stream, 9, primary.chain), (secondary, 4, backup.chain)))
+    publisher = registry.publisher
+    expiry = ExpiryState(capacity=5, issuance_range=scope)
+    rejects(ValueError, expiry.issue, 1, registry=replace(registry, closure_ranges=()))
+    expiry, expired = expiry.issue(1, registry=registry)
+    expiry, live = expiry.issue(10, registry=registry)
+    key = scope.key(expired.issuance)
+    live_key = scope.key(live.issuance)
+    assert expiry.admits(expired, 0, authenticated=True)
+    assert not expiry.admits(replace(expired, namespace="wrong-namespace"), 0, authenticated=True)
+    assert not expiry.admits(expired, 1, authenticated=True)
+    first = IssuerChange(stream, 10, primary.chain, key, expired.issuance)
+
+    if previously_denied:
+        expiry, primary, journal = expiry.ingest(primary, first, journal, verified=True)
+        registry, denial = registry.append(journal.entries[0], publisher)
+        journal = journal.confirm(denial)
+        primary, registry, position = primary.publish_position(first, journal, registry, publisher)
+        primary = primary.confirm_position(first, journal, position).acknowledge(first, journal)
+
+    incident_hold = frozenset({(expired.issuance, "incident", "surviving-witness")})
+    proof = ExpiryProof(1, expired.issuance, True, True, frozenset(), frozenset(), incident_hold)
+    stale_expiry = expiry
+    expiry = expiry.retire_unused(proof, prefixes=(primary, backup), registry=registry, journal=journal)
+    normal = (expired.issuance, "normal")
+    assert expiry.slots[normal] == stale_expiry.slots[normal]
+    assert expiry.slots[normal].unused is not previously_denied
+    assert not expiry.admits(expired, 0, authenticated=True)
+    rejects(ValueError, expiry.issue, 2, registry=registry)
+
+    if not previously_denied:
+        # A complete baseline can close an unused slot without manufacturing any stop or position.
+        empty_registry = registry
+        empty_prefixes = []
+        for prefix in (primary, backup):
+            baseline = empty_registry.baseline(prefix.stream)
+            empty_seal = ClosureWatermark(prefix.stream, scope.namespace, baseline, baseline,
+                                          "", 0, expired.issuance).signed(empty_registry.anchor)
+            rejects(ValueError, replace(prefix, chain="wrong-local-baseline").prepare_closure,
+                    empty_seal, expiry, empty_registry)
+            ready = prefix.prepare_closure(empty_seal, expiry, empty_registry)
+            empty_registry, empty_receipt = empty_registry.confirm_closure(ready, expiry, publisher)
+            empty_prefixes.append(ready.install_closure(empty_receipt, expiry, empty_registry, publisher))
+        freed = expiry.retire_unused(proof, prefixes=empty_prefixes, registry=empty_registry)
+        assert normal not in freed.slots and freed.incident_clear(expired.issuance)
+        assert journal.entries == empty_registry.entries == empty_registry.positions == ()
+
+    event = IssuerChange(stream, primary.applied + 1, primary.chain, key, expired.issuance)
+    beyond_window = replace(event, seq=event.seq + scope.window)
+    stalled, blocked, unchanged = expiry.ingest(primary, beyond_window, journal, verified=True)
+    assert stalled == expiry and unchanged == journal and not blocked.covered()
+    assert blocked.received == primary.received and blocked.acknowledged == primary.acknowledged
+    assert deepcopy(blocked) == blocked
+    rejects(ValueError, stalled.issue, 2, registry=registry)
+    rejects(ValueError, expiry.ingest, primary, replace(event, key=live_key), journal, verified=True)
+    expiry, primary, journal = expiry.ingest(primary, event, journal, verified=True)
+    stop, = journal.entries
+    assert expiry.slots[normal].stop_receipt == stop.hash
+    assert stop.request == (first.hash if previously_denied else event.hash)
+    assert not journal.active(key, expired.issuance)
+    if not previously_denied:
+        rejects(TimeoutError, registry.append, stop, publisher, reachable=False)
+        registry, denial = registry.append(stop, publisher)
+        rejects(ValueError, primary.publish_position, event, journal, registry, publisher)
+        journal = deepcopy(journal).confirm(registry.append(stop, publisher)[1])
+    rejects(TimeoutError, primary.publish_position, event, journal, registry, publisher, reachable=False)
+    _, committed, fresh = primary.publish_position(event, journal, registry, publisher)
+    assert fresh.position.denial_commitment == denial.commitment
+    assert fresh.position.event_digest == event.hash
+    assert len(committed.positions) == (2 if previously_denied else 1)
+
+    baseline = registry.baseline(stream)
+    seal = ClosureWatermark(stream, scope.namespace, baseline, (event.seq, event.hash), "", 0,
+                            expired.issuance).signed(registry.anchor)
+    # Local applied position alone is insufficient, including after independent position commit.
+    rejects(ValueError, primary.prepare_closure, seal, expiry, registry)
+    restarted = deepcopy(primary)
+    rejects(ValueError, restarted.prepare_closure, seal, expiry, committed)
+    rejects(ValueError, restarted.acknowledge, event, journal)
+    assert committed.read_issuer_position(restarted.prepare_position(event, journal), publisher) == fresh
+    primary = restarted.confirm_position(event, journal, fresh).acknowledge(event, journal)
+    registry = committed
+    assert len(registry.entries) == 1
+    assert primary.acknowledged == event.seq
+
+    for changes in (
+        {"barrier": (event.seq - 1, event.previous)}, {"barrier": (event.seq + 1, "gap")},
+        {"barrier": (event.seq, "wrong-chain")}, {"baseline": (9, "wrong-baseline")},
+        {"stream": secondary}, {"stream": ("build", "primary", "elsewhere")},
+        {"stream": ("wrong-issuer", "primary", stream[2])}, {"namespace": "wrong-namespace"},
+        {"predecessor": "wrong-predecessor"}, {"after": 1}, {"through": live.issuance + 1},
+    ):
+        invalid = replace(seal, **changes).signed(registry.anchor)
+        rejects(ValueError, primary.prepare_closure, invalid, expiry, registry)
+        assert expiry.retire_unused(proof, prefixes=(primary, backup), registry=registry,
+                                   journal=journal).slots[normal] == expiry.slots[normal]
+    rejects(ValueError, primary.prepare_closure, replace(seal, signature="forged"), expiry, registry)
+
+    late = IssuerChange(stream, event.seq + 1, event.hash, key, expired.issuance)
+    later = IssuerChange(stream, event.seq + 1, event.hash, live_key, live.issuance)
+    _, buffered, _ = expiry.ingest(primary, replace(late, seq=late.seq + 1), journal, verified=True)
+    assert not buffered.covered() and buffered.prepare_closure(seal, expiry, registry).forked
+
+    prepared = primary.prepare_closure(seal, expiry, registry)
+    rejects(TimeoutError, registry.confirm_closure, prepared, expiry, publisher, reachable=False)
+    rejects(ValueError, registry.confirm_closure, prepared, expiry, publisher + 1)
+    _, contradictory, _ = expiry.ingest(prepared, late, journal, verified=True)
+    held, unchanged_registry, result = contradictory.publish_closure(expiry, registry, publisher)
+    assert held.forked and unchanged_registry is registry and result is None
+
+    # If a position wins the independent CAS, a previously signed barrier cannot close.
+    race_expiry, race, race_journal = expiry.ingest(primary, later, journal, verified=True)
+    race_registry, race_denial = registry.append(race_journal.entries[-1], publisher)
+    race_journal = race_journal.confirm(race_denial)
+    _, race_registry, _ = race.publish_position(later, race_journal, race_registry, publisher)
+    rejects(ValueError, race_registry.confirm_closure, prepared, race_expiry, publisher)
+
+    _, registry, receipt = prepared.publish_closure(expiry, registry, publisher)
+    assert expiry.retire_unused(proof, prefixes=(prepared, backup), registry=registry,
+                               journal=journal).slots[normal] == expiry.slots[normal]
+    prepared = deepcopy(prepared)
+    _, contradictory, unchanged = expiry.ingest(prepared, late, journal, verified=True)
+    assert unchanged == journal
+    held, unchanged_registry, result = contradictory.publish_position(late, journal, registry, publisher)
+    assert held.forked and unchanged_registry is registry and result is None
+    held = contradictory.install_closure(receipt, expiry, registry, publisher)
+    assert held.forked and not held.covered() and held.closure is None
+    assert held.acknowledged == event.seq and deepcopy(held) == held
+    assert registry.confirm_closure(prepared, expiry, publisher) == (registry, receipt)
+    rejects(ValueError, prepared.install_closure, replace(receipt, signature="forged"), expiry,
+            registry, publisher)
+    primary = prepared.install_closure(receipt, expiry, registry, publisher)
+    assert expiry.retire_unused(proof, prefixes=(primary,), registry=registry,
+                               journal=journal).slots[normal] == expiry.slots[normal]
+
+    backup_baseline = registry.baseline(secondary)
+    backup_seal = replace(seal, stream=secondary, baseline=backup_baseline, barrier=backup_baseline)
+    backup = backup.prepare_closure(backup_seal.signed(registry.anchor), expiry, registry)
+    registry, backup_receipt = registry.confirm_closure(backup, expiry, publisher)
+    backup = backup.install_closure(backup_receipt, expiry, registry, publisher)
+    prefixes = primary, backup
+
+    for inventory in ("local_holds", "independent_holds", "witness_holds"):
+        pinned = getattr(proof, inventory) | frozenset({(*normal, "retained-proof")})
+        assert normal in expiry.retire_unused(replace(proof, **{inventory: pinned}),
+                                             prefixes=prefixes, registry=registry, journal=journal).slots
+    assert normal in expiry.retire_unused(proof, prefixes=prefixes, registry=registry).slots
+    undelivered = replace(primary, acknowledged=event.seq - 1)
+    assert normal in expiry.retire_unused(proof, prefixes=(undelivered, backup),
+                                         registry=registry, journal=journal).slots
+    freed = expiry.retire_unused(proof, prefixes=prefixes, registry=registry, journal=journal)
+    assert normal not in freed.slots and freed.incident_clear(expired.issuance)
+    incident = freed.stop(expired.issuance, "incident", "verified-late-compromise", verified=True)
+    assert not incident.incident_clear(expired.issuance) and normal not in incident.slots
+    assert len(freed.slots) == len(expiry.slots) - 1
+    assert freed.retire_unused(proof, prefixes=prefixes, registry=registry, journal=journal) == freed
+    rejects(ValueError, expiry.restart, freed.checkpoint)
+    freed = freed.restart(freed.checkpoint)
+    assert not freed.admits(expired, 0, authenticated=True)
+    assert freed.admits(live, 1, authenticated=True)
+    issued, fresh_lifetime = freed.issue(2, registry=registry)
+    assert fresh_lifetime.issuance > live.issuance and len(issued.slots) == issued.capacity
+
+    source = digest(freed.checkpoint, [asdict(p) for p in prefixes])
+    closed = replace(registry, fenced=True).close(journal, journal.confirmed, registry.chain,
+                                                  registry.entry_root, source)
+    assert closed.permits_open_from_checkpoint(source)
+    assert not closed.permits_open_from_checkpoint(digest(expiry.checkpoint, [asdict(prepared)]))
+    successor = replace(registry, term=2, publisher=publisher + 1)
+    primary, backup = deepcopy(prefixes)
+    assert primary.install_closure(receipt, freed, successor, successor.publisher) == primary
+    assert successor.confirm_closure(prepared, freed, successor.publisher) == (successor, receipt)
+    rejects(ValueError, primary.install_closure, receipt, freed, successor, publisher)
+    primary = primary.resume_stream(successor, continuity_verified=True)
+    rejects(ValueError, primary.resume_stream, successor, continuity_verified=False)
+    rejects(ValueError, replace(primary, closure=None).resume_stream, successor, continuity_verified=True)
+    renamed = replace(primary, stream=("build", "unbound-replacement", stream[2]))
+    rejects(ValueError, renamed.resume_stream, successor, continuity_verified=True)
+    assert freed.retirement_cutoff((renamed, backup), successor) == 0
+
+    rejects(ValueError, freed.ingest, primary, late, journal, verified=False)
+    held_state, held, unchanged = freed.ingest(primary, late, journal, verified=True)
+    assert held_state == freed and held.forked and not held.covered() and unchanged == journal
+    assert held.closure == receipt and held.acknowledged == event.seq
+    assert deepcopy(held).closure == receipt
+    rejects(ValueError, held.acknowledge, late, journal)
+    assert unaffected.exact_count(journal, ["people/key"]) == 1
+    assert backup.exact_count(journal, [live_key]) == 1
+
+    # A separate order on the healthy stream accepts the next live-lifetime event.
+    later_expiry, buffered, journal = freed.ingest(prepared, later, journal, verified=True)
+    registry, live_denial = registry.append(journal.entries[-1], publisher)
+    journal = journal.confirm(live_denial)
+    rejects(ValueError, buffered.publish_position, later, journal, registry, publisher)
+    advancing = buffered.install_closure(receipt, later_expiry, registry, publisher)
+    advancing, registry, result = advancing.publish_position(later, journal, registry, publisher)
+    advancing = advancing.confirm_position(later, journal, result).acknowledge(later, journal)
+    assert advancing.acknowledged == later.seq and advancing.covered()
+    assert advancing.acknowledge(event, journal) == advancing
+    assert registry.confirm_closure(prepared, expiry, publisher) == (registry, receipt)
+    stale = replace(seal, predecessor=receipt.signature, after=expired.issuance, through=live.issuance)
+    rejects(ValueError, advancing.prepare_closure, stale.signed(registry.anchor), later_expiry, registry)
+    next_seal = replace(stale, barrier=(later.seq, later.hash)).signed(registry.anchor)
+    next_pending = advancing.prepare_closure(next_seal, later_expiry, registry)
+    _, registry, next_receipt = next_pending.publish_closure(later_expiry, registry, publisher)
+    advancing = next_pending.install_closure(next_receipt, later_expiry, registry, publisher)
+    assert advancing.closure.watermark.through > receipt.watermark.through
+    assert registry.confirm_closure(prepared, expiry, publisher) == (registry, receipt)
+    rejects(ValueError, primary.resume_stream, registry, continuity_verified=True)
+    rejects(ValueError, advancing.prepare_closure, seal, later_expiry, registry)
+    rejects(ValueError, later_expiry.retire_unused, replace(proof, through=live.issuance),
+            prefixes=(advancing, backup), registry=registry, journal=journal)
+
+
 def main():
     integrated_spec = Path(__file__).resolve().parents[1] / "generalized-ontology-and-principals.md"
     main_spec = Path(sys.argv[1]) if len(sys.argv) > 1 else integrated_spec
@@ -1646,7 +2113,7 @@ def main():
     print(f"PASS published deploy observations, sealed workload and author duty ({mutations} policy mutations)")
     print("PASS synthetic exclusive-group admission, same-actor refusal, distinct-verifier veto and exact replay")
     print("PASS synthetic host create/replay, exact obligation target, one-shot deploy and zero instance ceremonies")
-    print("PASS synthetic consumed vote across expiry, logout and clean turnover, verified stops and sealed history")
+    print("PASS synthetic consumed vote across session expiry, logout and clean turnover, CI credential expiry and verified stops")
     issuer_prefix_cases()
     print("PASS synthetic issuer gap, keyed denial, unaffected coverage and ordered full acknowledgement")
     reused_issuer_denial_cases()
@@ -1664,6 +2131,10 @@ def main():
     cycles = natural_expiry_cases()
     print(f"PASS synthetic natural expiry ({cycles} cycles, zero churn stops, 4 reserved slots), "
           "pinned incident, interrupted outbox, verified clock and restart")
+    for previously_denied in (False, True):
+        issuer_retirement_case(previously_denied)
+    print("PASS synthetic remote expiry, fresh issuer position, closure CAS/readback, "
+          "reclamation and contradiction hold (unused and already denied)")
 
 
 if __name__ == "__main__":

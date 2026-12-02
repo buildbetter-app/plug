@@ -593,7 +593,7 @@ Installation `production` trusts `people_idp` for verified humans and
 employment enum including `current`. The protected membership relation
 targets the branch-zero team with ID `0000000001`. The complete policy
 below requires two nonauthor humans and one release-team verifier. A CI
-failure can veto a pending release. The example treats a verifier's first final CI result for the epoch as definitive. A deployment that accepts reruns can declare separate nonexclusive pass/fail classes and allow an eligible fail while pending. Once the gate has settled, reviewing a changed build or replacing a final result requires a protected fresh epoch. The author exclusion uses the credential attribution
+failure can veto a pending release. The example treats a verifier's first final CI result for the epoch as definitive. If the contributing CI credential expires before deployment, a present policy administrator must open a fresh epoch and collect its approvals. Operators can avoid that interruption by choosing a credential whose remaining validity covers the planned attestation-to-deployment interval. A deployment that accepts reruns can declare separate nonexclusive pass/fail classes and allow an eligible fail while pending. Once the gate has settled, reviewing a changed build or replacing a final result requires a protected fresh epoch. The author exclusion uses the credential attribution
 sealed when the subject was authored.
 
 The following declarations show the linked subject and gate. The surrounding ontology supplies their state definitions, principal types, and issuer registry.
@@ -674,7 +674,7 @@ The following declarations show the linked subject and gate. The surrounding ont
   continuous validity via relevant revocation generations so deactivate and
   reactivate cannot resurrect a revoked observation. Validate proof at its
   recorded consumption, and check live subject/credential revocation at
-  resolution. A consumed proof survives challenge expiry. Ordinary logout, session expiry and proven clean owner turnover preserve the recorded positive for later settlement and execution by default. A `require_live_session:true` leaf also checks the submitting session at use. Verified compromise of that session, including an incident established after logout, disqualifies its positive under either setting. Accept an ineligible statement only as non-counting
+  resolution. A consumed proof survives challenge expiry. The contributing credential must still be live at settlement and deployment. Its hard expiry disqualifies the positive at equality, even if the verifier has a new credential. Ordinary logout, session expiry and proven clean owner turnover preserve the recorded positive for later settlement and execution by default. A `require_live_session:true` leaf also checks the submitting session at use. Verified compromise of that session, including an incident established after logout, disqualifies its positive under either setting. Accept an ineligible statement only as non-counting
   audit evidence where the policy expressly permits. Bound enumeration or
   refuse. Gate context, policy or duty-input changes require an explicit new
   epoch and fresh observations. Old observations never cross epochs.
