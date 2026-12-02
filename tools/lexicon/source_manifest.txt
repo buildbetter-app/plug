@@ -3658,6 +3658,9 @@ tools/lexicon/rules.d/source-planes.toml
 tools/lexicon/rules.go
 tools/lexicon/source_manifest.txt
 tools/lexicon/sources.d/cardb20.txt
+tools/lexicon/sources.d/ontologyv0pg-b14pg.txt
+tools/lexicon/sources.d/ontologyv0pg-fixtures.txt
+tools/lexicon/sources.d/ontologyv0pg-queryplans.txt
 tools/lexicon/sources.d/wire.txt
 tools/native-physical-restore/BUILD.bazel
 tools/native-physical-restore/main.go

@@ -1,0 +1,8 @@
+# V0-PG leaf package (generalized ontology V0, PostgreSQL baseline).
+# Owner: leaf b14pg. Test targets are added by that leaf only.
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
