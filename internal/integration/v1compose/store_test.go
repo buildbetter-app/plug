@@ -86,6 +86,42 @@ type fullTx interface {
 	driver.ProjectGraphSourceWriter
 	driver.ScopeReadyReader
 	driver.SelectionReader
+	retainedInventory
+}
+
+// retainedInventory is the retained-history inventory both engines'
+// transactions expose (asserted ad hoc by the scope rehearsal).
+type retainedInventory interface {
+	VisitRetainedVersionRefs(context.Context, func(model.Ref, string) error) error
+	RetainedImageDigest(context.Context) (string, error)
+}
+
+// sqliteOnlyTx is the SQLite transaction's reader surface beyond fullTx
+// (driver.DerivedPrefixReader, driver.NativeHeadRecordReader and
+// driver.NativeReverseReceiptReader).
+type sqliteOnlyTx interface {
+	DerivedRowsForPrefixes(context.Context, driver.DerivedTable, []string) ([]driver.DerivedRow, error)
+	GetNativeHeadRecords(context.Context, []driver.Ref) ([]driver.Record, error)
+	ReadNativeReverseReceipt(context.Context, string, string, string, string, func(driver.Ref) bool) (*driver.IdempotencyRecord, error)
+}
+
+// postgresOnlyTx is the PostgreSQL transaction's reader surface beyond
+// fullTx (the driver's source recovery receipt reader).
+type postgresOnlyTx interface {
+	ReadSourceRecoveryReceipt(context.Context, string, string, string, string) (*driver.IdempotencyRecord, error)
+}
+
+// instrTxSQLite and instrTxPostgres add each engine's own reader surface to
+// the instrumented transaction, so a capability check sees exactly what the
+// real transaction offers.
+type instrTxSQLite struct {
+	*instrTx
+	sqliteOnlyTx
+}
+
+type instrTxPostgres struct {
+	*instrTx
+	postgresOnlyTx
 }
 
 // offlineTxMethods are the offline restore and history transaction methods
@@ -391,7 +427,14 @@ func (s *instrStore) Write(ctx context.Context, lease driver.ActiveLease) (drive
 		_ = tx.Close()
 		return nil, fmt.Errorf("v1compose instrumented store: %T lacks the online transaction surface", tx)
 	}
-	return s.register(ctx, full), nil
+	base := s.register(ctx, full)
+	switch extra := tx.(type) {
+	case sqliteOnlyTx:
+		return &instrTxSQLite{instrTx: base, sqliteOnlyTx: extra}, nil
+	case postgresOnlyTx:
+		return &instrTxPostgres{instrTx: base, postgresOnlyTx: extra}, nil
+	}
+	return base, nil
 }
 
 func (s *instrStore) Close() error {
@@ -508,6 +551,9 @@ type instrTx struct {
 	id    uint64
 }
 
+// realTx returns the wrapped engine transaction (surface test only).
+func (t *instrTx) realTx() fullTx { return t.fullTx }
+
 func (t *instrTx) Lock(ctx context.Context, requests []driver.LockRequest) ([]driver.LockState, error) {
 	t.store.phase(t.id, "lock")
 	return t.fullTx.Lock(ctx, requests)
@@ -566,9 +612,9 @@ func (t *instrTx) Close() error {
 
 // TestInstrumentedTransactionForwardsSurface pins the wrapper's transaction
 // method set against both real engines: every exported method of the real
-// SQLite and PostgreSQL transaction is forwarded, except the offline restore
-// and history methods, so the instrumented host never silently loses a
-// capability.
+// SQLite and PostgreSQL transaction is forwarded by the wrapper Write returns
+// for that engine, except the offline restore and history methods, so the
+// instrumented host never silently loses a capability.
 func TestInstrumentedTransactionForwardsSurface(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		ctx := context.Background()
@@ -582,15 +628,17 @@ func TestInstrumentedTransactionForwardsSurface(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer lease.Release(ctx)
-		real, err := raw.Write(ctx, lease)
+		store := newInstrStore(t, raw)
+		wrapped, err := store.Write(ctx, lease)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer real.Close()
-		wrapped := &instrTx{}
+		defer wrapped.Close()
+		real := wrapped.(interface{ realTx() fullTx }).realTx()
 		have := map[string]bool{}
-		for i := 0; i < reflect.TypeOf(wrapped).NumMethod(); i++ {
-			have[reflect.TypeOf(wrapped).Method(i).Name] = true
+		wrappedType := reflect.TypeOf(wrapped)
+		for i := 0; i < wrappedType.NumMethod(); i++ {
+			have[wrappedType.Method(i).Name] = true
 		}
 		var missing []string
 		realType := reflect.TypeOf(real)
@@ -601,10 +649,7 @@ func TestInstrumentedTransactionForwardsSurface(t *testing.T) {
 			}
 		}
 		if len(missing) != 0 {
-			t.Fatalf("the instrumented transaction hides %s methods: %v", e.name, missing)
-		}
-		if _, ok := real.(fullTx); !ok {
-			t.Fatalf("the %s transaction does not implement the forwarded surface", e.name)
+			t.Fatalf("the instrumented %s transaction (%T) hides methods of %T: %v", e.name, wrapped, real, missing)
 		}
 	})
 }
