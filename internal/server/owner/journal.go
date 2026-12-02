@@ -36,6 +36,8 @@ type journal struct {
 	lease        driver.ActiveLease
 	installation string
 	now          func() time.Time
+	// fence is latched when a publication cannot be proven fenced.
+	fence *publication.Fence
 }
 
 func newJournal(store driver.Store, lease driver.ActiveLease, installation string, now func() time.Time) *journal {
@@ -313,7 +315,13 @@ func (j *journal) mutate(ctx context.Context, gate *publication.CommitGate, prin
 	switch {
 	case err == nil && gate.Ticket() == nil:
 		// The driver published without running the fenced pre-COMMIT
-		// callback. The local fact view cannot be proven current: fail closed.
+		// callback. The local fact view cannot be proven current: latch data
+		// admission closed (fail closed) until the owner recovers.
+		if j.fence != nil {
+			if ticket, latchErr := j.fence.BeginCommit(context.WithoutCancel(ctx), publication.CommitIntent{Control: true, Method: "owner.latch"}); latchErr == nil {
+				ticket.Indeterminate("journal publication bypassed the fence")
+			}
+		}
 		return state, true, errors.New("owner: journal publication bypassed the fence")
 	case err == nil:
 		gate.Committed()

@@ -175,6 +175,7 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 	}
 	o.comp = comp
 	o.journal = newJournal(config.Host.Store, config.Host.Lease, config.Binding.Installation, config.Clock)
+	o.journal.fence = fence
 	o.public = o.newPublicHandler()
 	o.trusted = o.newTrustedHandler()
 	return o, nil
@@ -258,11 +259,14 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 		Owner: o.cfg.Binding.Owner, Predecessor: predecessor,
 	}
 	if current.Current.Status == authorityfloor.StatusOpen {
-		// Only an interrupted open of this exact owner and term resumes; any
-		// other open term is a live or unclean predecessor.
-		request.Predecessor = predecessor - 1
-		if current.Current.Owner != request.Owner || current.Current.Operation != openOperation(request) || local.hasTerm(predecessor) {
-			return authorityfloor.TermReceipt{}, authorityfloor.ErrTermOpen
+		// Only an interrupted open of this exact owner and term resumes (the
+		// identical operation replays its signed receipt). Any other open
+		// term is a live or unclean predecessor: the open below is still sent
+		// so the registry's atomic check refuses it (ErrTermOpen).
+		resume := request
+		resume.Predecessor = predecessor - 1
+		if current.Current.Owner == request.Owner && current.Current.Operation == openOperation(resume) && !local.hasTerm(predecessor) {
+			request = resume
 		}
 	}
 	request.OperationID = openOperation(request)
