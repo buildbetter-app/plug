@@ -1,0 +1,34 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "virtualauthn",
+    testonly = True,
+    srcs = [
+        "authenticator.go",
+        "ceremony.go",
+        "operator.go",
+    ],
+    importpath = "github.com/buildbetter-app/plugs/internal/integration/v1presence/virtualauthn",
+    visibility = ["//internal/integration:__subpackages__"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/presence",
+    ],
+)
+
+go_test(
+    name = "virtualauthn_test",
+    size = "small",
+    srcs = ["virtualauthn_test.go"],
+    embed = [":virtualauthn"],
+    deps = [
+        "//internal/core/model",
+        "//internal/core/presence",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

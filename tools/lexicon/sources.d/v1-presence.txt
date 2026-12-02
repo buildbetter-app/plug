@@ -8,3 +8,8 @@ internal/core/principal/registry.go
 internal/core/principal/resolve.go
 internal/core/principal/write.go
 internal/integration/v1presence/README.md
+internal/integration/v1presence/virtualauthn/BUILD.bazel
+internal/integration/v1presence/virtualauthn/authenticator.go
+internal/integration/v1presence/virtualauthn/ceremony.go
+internal/integration/v1presence/virtualauthn/operator.go
+internal/integration/v1presence/virtualauthn/virtualauthn_test.go
