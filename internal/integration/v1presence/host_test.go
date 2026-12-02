@@ -26,6 +26,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/integration/v1presence/virtualauthn"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/principalauthn"
 	"github.com/buildbetter-app/plugs/internal/server/stepup"
@@ -93,6 +94,49 @@ func (id *identity) actor() model.PrincipalRef {
 	return actor
 }
 
+// admissionProbe is test-side instrumentation around the real binding-aware
+// provider. It delegates every call unchanged and records the admission
+// duration and outcome class (never the bearer) so a transient
+// authn_unavailable has per-request diagnostics in the evidence.
+type admissionProbe struct {
+	inner *principalauthn.Provider
+	mu    sync.Mutex
+	last  admissionSample
+}
+
+type admissionSample struct {
+	Micros   int64  `json:"micros"`
+	Outcome  string `json:"outcome"`
+	Deadline string `json:"deadline,omitempty"`
+}
+
+func (p *admissionProbe) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
+	actor, _, err := p.AuthenticateCredential(ctx, token)
+	return actor, err
+}
+
+func (p *admissionProbe) AuthenticateCredential(ctx context.Context, token string) (model.PrincipalRef, authn.Credential, error) {
+	start := time.Now()
+	actor, credential, err := p.inner.AuthenticateCredential(ctx, token)
+	sample := admissionSample{Micros: time.Since(start).Microseconds(), Outcome: "admitted"}
+	if err != nil {
+		sample.Outcome = err.Error()
+	}
+	if ctx.Err() != nil {
+		sample.Deadline = ctx.Err().Error()
+	}
+	p.mu.Lock()
+	p.last = sample
+	p.mu.Unlock()
+	return actor, credential, err
+}
+
+func (p *admissionProbe) sample() admissionSample {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.last
+}
+
 // host is one disposable fixed-policy host per engine: the stock
 // authzrpc.New composition (fixed CP7 checker, guarded service, loopback
 // HTTP JSON) with the binding-aware API-key provider and the step-up
@@ -117,6 +161,7 @@ type host struct {
 	service  *presence.Service
 	ext      *stepup.Extension
 	provider *principalauthn.Provider
+	probe    *admissionProbe
 	comp     *authzrpc.Composition
 	api      *httptest.Server
 	base     authzfixed.Facts
@@ -224,6 +269,7 @@ func (h *host) bind() {
 	if err != nil {
 		h.t.Fatal(err)
 	}
+	h.probe = &admissionProbe{inner: h.provider}
 	h.service, err = presence.NewService(presence.ServiceConfig{
 		Installation: installation, Store: h.store, Lease: h.lease,
 		RelyingParty: presence.RelyingParty{ID: rpID, Origins: []string{confirmOrigin}, Timeout: presence.MaxLifetime},
@@ -242,7 +288,7 @@ func (h *host) bind() {
 		h.t.Fatal(err)
 	}
 	h.comp, err = authzrpc.New(h.ctx, authzrpc.Config{
-		Store: h.store, Lease: h.lease, Provider: h.provider, Facts: facts,
+		Store: h.store, Lease: h.lease, Provider: h.probe, Facts: facts,
 		Namespace: h.base.Namespace, DefaultProject: project, Hierarchy: true,
 		Audit:      service.NewTrackedOntologyAudit(service.StaticOntologySource(sourceRef)),
 		Extensions: []authzrpc.HostExtension{h.ext},
@@ -413,10 +459,29 @@ func (h *host) call(step, who, method string, params map[string]any) reply {
 	return h.callToken(step, who, id.token, method, params)
 }
 
-// callToken sends one JSON-RPC request with an explicit bearer. The bearer is
-// sent only in the Authorization header; evidence records the request body,
-// the response body, the HTTP status and the state digests around it.
+// callToken sends one JSON-RPC request with an explicit bearer. A retryable
+// authn_unavailable (HTTP 503) never reaches a handler; it is recorded with
+// its measured admission diagnostics, required to change no durable state,
+// and retried a bounded number of times. Every other outcome is returned
+// unchanged for exact assertion.
 func (h *host) callToken(step, who, token, method string, params map[string]any) reply {
+	h.t.Helper()
+	for attempt := 1; ; attempt++ {
+		before := h.digest()
+		r := h.callOnce(step, who, token, method, params, before)
+		if r.Status != http.StatusServiceUnavailable || r.Error == nil || r.Error.Data.Code != "authn_unavailable" || !r.Error.Data.Retryable || attempt == 4 {
+			return r
+		}
+		h.conserve(step+"/transient-admission", before)
+		h.ev.readback(step, "transient admission unavailable (retryable 503, no handler reached); retried", map[string]any{"attempt": attempt, "admission": h.probe.sample()})
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// callOnce sends one JSON-RPC request. The bearer is sent only in the
+// Authorization header; evidence records the request body, the response
+// body, the HTTP status and the state digests around it.
+func (h *host) callOnce(step, who, token, method string, params map[string]any, before digest) reply {
 	h.t.Helper()
 	if params == nil {
 		params = map[string]any{}
@@ -426,7 +491,6 @@ func (h *host) callToken(step, who, token, method string, params map[string]any)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	before := h.digest()
 	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.api.URL+httpjson.Path, bytes.NewReader(body))
 	if err != nil {
 		h.t.Fatal(err)

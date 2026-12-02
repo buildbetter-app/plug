@@ -19,6 +19,7 @@ go_test(
         "//internal/integration/v1presence/virtualauthn",
         "//internal/plugins/authnapikey",
         "//internal/plugins/authzfixed",
+        "//internal/server/authn",
         "//internal/server/authzrpc",
         "//internal/server/principalauthn",
         "//internal/server/stepup",
