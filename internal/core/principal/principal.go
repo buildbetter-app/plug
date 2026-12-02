@@ -8,10 +8,14 @@
 // ceiling of one admitted credential. Unknown, ambiguous, retired, inactive and
 // mismatched bindings supply zero authority.
 //
-// All records live in a host-owned key namespace ("principal/..."). Ordinary
-// node methods address branch-zero node IDs only, so they can neither read nor
-// write these records. The executing actor is always derived from the
-// verified credential and the protected binding, never from request fields.
+// All records live in the store's checkpoint plane under the host-owned key
+// namespace "principal/...". Checkpoints never advance the graph head and
+// never appear in changesets, history, events or ordinary node reads, and no
+// ordinary writer can stage them. Writers serialize on a read-fact lock named
+// for each key, compare-and-set the checkpoint generation at commit, and fence
+// read-only dependencies with commit-time checkpoint guards. The executing
+// actor is always derived from the verified credential and the protected
+// binding, never from request fields.
 package principal
 
 import (
@@ -62,8 +66,8 @@ const (
 	CredentialRecordKind = "principal.credential"
 )
 
-// KeyPrefix is the host-owned record key namespace. Every protected principal
-// record key starts with it; ordinary node methods cannot address key refs.
+// KeyPrefix is the host-owned checkpoint key namespace. Every protected
+// principal record key starts with it.
 const KeyPrefix = "principal/"
 
 // Reason names why a caller resolved to zero authority. It is a stable,
@@ -200,25 +204,23 @@ type Caller struct {
 	Reason               Reason              `json:"reason,omitempty"`
 }
 
-// Getter is the read portion shared by driver readers and write transactions.
-type Getter interface {
-	Get(context.Context, []model.Ref) ([]driver.Record, error)
-}
-
 // Lookup resolves authenticated callers through the protected registry.
 // Implementations hold no per-request state.
 type Lookup interface {
-	// Resolve maps one issuer-verified credential to its Caller at the given
-	// pinned snapshot. Zero-authority outcomes return a Caller with
-	// Active=false and a Reason, and a nil error; storage failures return an
-	// error.
-	Resolve(ctx context.Context, snapshot Getter, verified Verified, now time.Time) (Caller, error)
-	// LockRequests returns the share locks on the issuer, credential,
-	// binding and principal node records of a resolved caller. A writer
-	// joins them to its single sorted lock set (before Head) and calls
-	// Resolve again on its driver.WriteTx to recheck the caller under its
-	// write fence; a changed generation refuses the write.
+	// Resolve maps one issuer-verified credential to its Caller from the
+	// current protected registry state. Zero-authority outcomes return a
+	// Caller with Active=false and a Reason, and a nil error; storage
+	// failures return an error.
+	Resolve(ctx context.Context, verified Verified, now time.Time) (Caller, error)
+	// LockRequests returns the share read-fact locks on the issuer,
+	// credential, binding and principal node facts of a resolved caller. A
+	// writer joins them to its single sorted lock set before Head.
 	LockRequests(caller Caller) ([]driver.LockRequest, error)
+	// Recheck re-resolves caller inside a writer's transaction after Lock,
+	// requires an active caller with the same generations, and stages
+	// commit-time checkpoint guards so a concurrent registry change refuses
+	// the commit. It never stages a write.
+	Recheck(ctx context.Context, tx driver.WriteTx, caller Caller, now time.Time) (Caller, error)
 }
 
 // CallerLockRequests is the default Lookup.LockRequests implementation.
@@ -229,29 +231,33 @@ func CallerLockRequests(caller Caller) ([]driver.LockRequest, error) {
 	verified := Verified{Issuer: caller.Issuer, CredentialID: caller.CredentialID, Subject: caller.Subject, Kind: caller.Kind}
 	principal := caller.Principal
 	var out []driver.LockRequest
-	for _, ref := range RecordRefs(caller.Installation, verified, &principal) {
-		out = append(out, ShareLock(ref))
+	for _, key := range RecordKeys(caller.Installation, verified, &principal) {
+		lock, err := FactLock(key, driver.LockShare)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, lock)
 	}
 	return MergeLocks(out)
 }
 
-// IssuerRef, NodeRef, BindingRef and CredentialRef derive the host-owned
-// record refs. Components are length framed so distinct tuples never share a
-// key.
-func IssuerRef(installation, issuer string) model.Ref {
-	return model.RefByKey(KeyPrefix + "issuer/" + frame(installation, issuer))
+// IssuerKey, NodeKey, BindingKey and CredentialKey derive the host-owned
+// checkpoint keys. Components are length framed so distinct tuples never
+// share a key.
+func IssuerKey(installation, issuer string) string {
+	return KeyPrefix + "issuer/" + frame(installation, issuer)
 }
 
-func NodeRef(installation string, node model.Ref) model.Ref {
-	return model.RefByKey(KeyPrefix + "node/" + frame(installation, node.ID, node.Branch.String()))
+func NodeKey(installation string, node model.Ref) string {
+	return KeyPrefix + "node/" + frame(installation, node.ID, node.Branch.String())
 }
 
-func BindingRef(installation, issuer, subject string, kind Kind) model.Ref {
-	return model.RefByKey(KeyPrefix + "binding/" + frame(installation, issuer, subject, string(kind)))
+func BindingKey(installation, issuer, subject string, kind Kind) string {
+	return KeyPrefix + "binding/" + frame(installation, issuer, subject, string(kind))
 }
 
-func CredentialRef(installation, issuer, credentialID string) model.Ref {
-	return model.RefByKey(KeyPrefix + "credential/" + frame(installation, issuer, credentialID))
+func CredentialKey(installation, issuer, credentialID string) string {
+	return KeyPrefix + "credential/" + frame(installation, issuer, credentialID)
 }
 
 // frame hashes length-framed components into a fixed-width key segment.
@@ -263,16 +269,14 @@ func frame(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ShareLock returns a share record lock request for ref.
-func ShareLock(ref model.Ref) driver.LockRequest {
-	r := ref
-	return driver.LockRequest{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &r}, Mode: driver.LockShare}
-}
-
-// UpdateLock returns an update record lock request for ref.
-func UpdateLock(ref model.Ref) driver.LockRequest {
-	r := ref
-	return driver.LockRequest{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &r}, Mode: driver.LockUpdate}
+// FactLock returns the read-fact lock request that serializes access to one
+// protected checkpoint key.
+func FactLock(key string, mode driver.LockMode) (driver.LockRequest, error) {
+	fact, err := driver.NewReadFact(key)
+	if err != nil {
+		return driver.LockRequest{}, err
+	}
+	return driver.LockRequest{Key: driver.LockKey{Kind: driver.LockReadFact, Fact: fact}, Mode: mode}, nil
 }
 
 // MergeLocks joins lock sets into one sorted, duplicate-free set. A key

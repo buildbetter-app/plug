@@ -3,9 +3,13 @@
 // server-side challenge, the sealed WebAuthn assurance and the single-use
 // consumption seam a protected writer calls inside its write transaction.
 //
-// Challenge records live in the host-owned key namespace "presence/...".
-// Ordinary node methods address branch-zero node IDs only and can neither
-// read nor write them.
+// Challenge, authenticator and owner-index records live in the store's
+// checkpoint plane under the host-owned key namespace "presence/...". They
+// never advance the graph head or appear in changesets, history, events or
+// ordinary node reads, and no ordinary writer can stage them. A writer locks
+// a challenge through the read fact named for its key, and the consumed mark
+// is a checkpoint compare-and-set published atomically with that writer's
+// commit.
 package presence
 
 import (
@@ -31,11 +35,11 @@ const ModeVerifiedOperation = "verified_operation"
 // credential and session deadline captured at issue.
 const MaxLifetime = 5 * time.Minute
 
-// Record kinds of the host-owned protected namespace.
+// Record kinds and the key prefix of the host-owned protected namespace.
 const (
 	ChallengeRecordKind      = "presence.challenge"
 	AuthenticatorRecordKind  = "presence.authenticator"
-	AssertionUseRecordKind   = "presence.assertion"
+	OwnerIndexRecordKind     = "presence.owner"
 	KeyPrefix                = "presence/"
 	maxChallengeIDLength     = 128
 	maxParamsCanonicalLength = 1 << 20
@@ -322,31 +326,47 @@ type Consumption struct {
 
 // Seam is the single-use consumption API a protected writer calls inside its
 // own driver.WriteTx. The writer merges LockRequests into its one sorted lock
-// set before Head, then calls Consume (or Check for dry run) after Lock and
-// before Commit. Consume stages the consumed mark in the same transaction; a
-// rollback leaves the same unexpired challenge usable.
+// set before Head, then calls Consume (or Check for dry run) after Head and
+// before its Commit. Consume stages a checkpoint compare-and-set of the
+// consumed mark plus commit-time guards on the credential, binding, issuer
+// and person facts; all publish atomically with the writer's commit, and the
+// writer adds no change record for them. A rollback or failed commit leaves
+// the same unexpired challenge usable.
 type Seam interface {
-	// LockRequests returns the challenge update lock plus the share locks on
-	// the credential, binding, issuer and person records the check reads.
+	// LockRequests returns the update read-fact lock on the challenge plus
+	// share read-fact locks on the credential, binding, issuer and person
+	// facts named by want.
 	LockRequests(challengeID string, want Binding) ([]driver.LockRequest, error)
 	// Consume verifies the confirmed, unconsumed, unexpired challenge, exact
-	// binding equality, same actor and current credential, binding, issuer
+	// binding equality (same actor) and current credential, binding, issuer
 	// and person state, then stages the consumed mark.
 	Consume(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error)
 	// Check performs every Consume check and stages nothing (dry run).
 	Check(ctx context.Context, tx driver.WriteTx, challengeID string, want Binding) (Consumption, error)
 }
 
-// ChallengeRef derives the host-owned record ref of a challenge ID. The key
-// is a digest, so a record key never reveals the opaque challenge handle.
-func ChallengeRef(id string) model.Ref {
-	sum := sha256.Sum256([]byte("challenge\x00" + id))
-	return model.RefByKey(KeyPrefix + "challenge/" + hex.EncodeToString(sum[:]))
+// ChallengeKey derives the protected checkpoint key of a challenge ID. The
+// key is a digest, so it never reveals the opaque challenge handle.
+func ChallengeKey(id string) string {
+	return KeyPrefix + "challenge/" + digestParts("challenge", id)
 }
 
-// AuthenticatorRef derives the host-owned record ref of an enrolled WebAuthn
-// credential, keyed by installation, relying party and credential ID.
-func AuthenticatorRef(installation, rpID, credentialID string) model.Ref {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s;%d:%s;%d:%s;", len(installation), installation, len(rpID), rpID, len(credentialID), credentialID)))
-	return model.RefByKey(KeyPrefix + "authenticator/" + hex.EncodeToString(sum[:]))
+// AuthenticatorKey derives the protected checkpoint key of an enrolled
+// WebAuthn credential.
+func AuthenticatorKey(installation, rpID, credentialID string) string {
+	return KeyPrefix + "authenticator/" + digestParts(installation, rpID, credentialID)
+}
+
+// OwnerIndexKey derives the protected checkpoint key listing one person's
+// enrolled credential IDs for a relying party.
+func OwnerIndexKey(installation, rpID string, owner model.Ref) string {
+	return KeyPrefix + "owner/" + digestParts(installation, rpID, owner.ID, owner.Branch.String())
+}
+
+func digestParts(parts ...string) string {
+	h := sha256.New()
+	for _, part := range parts {
+		fmt.Fprintf(h, "%d:%s;", len(part), part)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

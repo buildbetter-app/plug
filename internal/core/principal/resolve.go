@@ -198,81 +198,90 @@ func actorEqual(a, b model.PrincipalRef) bool {
 	return err == nil && bytes.Equal(left, right)
 }
 
-// RecordRefs returns the four record refs that decide a verified credential:
+// RecordKeys returns the checkpoint keys that decide a verified credential:
 // issuer, credential, binding and, when known, the principal node.
-func RecordRefs(installation string, verified Verified, principal *model.Ref) []model.Ref {
-	refs := []model.Ref{
-		IssuerRef(installation, verified.Issuer),
-		CredentialRef(installation, verified.Issuer, verified.CredentialID),
-		BindingRef(installation, verified.Issuer, verified.Subject, verified.Kind),
+func RecordKeys(installation string, verified Verified, principal *model.Ref) []string {
+	keys := []string{
+		IssuerKey(installation, verified.Issuer),
+		CredentialKey(installation, verified.Issuer, verified.CredentialID),
+		BindingKey(installation, verified.Issuer, verified.Subject, verified.Kind),
 	}
 	if principal != nil {
-		refs = append(refs, NodeRef(installation, *principal))
+		keys = append(keys, NodeKey(installation, *principal))
 	}
-	return refs
+	return keys
 }
 
-// Load reads the protected records of a verified credential from a pinned
-// snapshot or a locked write transaction. The node is read through the
-// credential's recorded principal so a single Get suffices for the first
-// three records and a second Get reads the node.
-func Load(ctx context.Context, snapshot Getter, installation string, verified Verified) (Records, error) {
-	if snapshot == nil {
-		return Records{}, fmt.Errorf("principal: nil snapshot")
-	}
-	refs := RecordRefs(installation, verified, nil)
-	records, err := snapshot.Get(ctx, refs)
-	if err != nil {
-		return Records{}, err
+// Generations records the checkpoint generation each protected key had when
+// it was loaded; zero is an observed absence.
+type Generations map[string]uint64
+
+// Load reads the protected records of a verified credential from the
+// checkpoint plane. The principal node is read through the credential's
+// recorded principal.
+func Load(ctx context.Context, checkpoints driver.CheckpointStore, installation string, verified Verified) (Records, Generations, error) {
+	if checkpoints == nil {
+		return Records{}, nil, fmt.Errorf("principal: checkpoint store is unavailable: %w", driver.ErrUnsupported)
 	}
 	var rec Records
-	for _, record := range records {
-		if err := rec.absorb(record); err != nil {
-			return Records{}, err
+	gens := Generations{}
+	for _, key := range RecordKeys(installation, verified, nil) {
+		if err := loadInto(ctx, checkpoints, key, &rec, gens); err != nil {
+			return Records{}, nil, err
 		}
 	}
 	if rec.Credential != nil && rec.Credential.Principal.IsID() {
-		nodes, err := snapshot.Get(ctx, []model.Ref{NodeRef(installation, rec.Credential.Principal)})
-		if err != nil {
-			return Records{}, err
-		}
-		for _, record := range nodes {
-			if err := rec.absorb(record); err != nil {
-				return Records{}, err
-			}
+		if err := loadInto(ctx, checkpoints, NodeKey(installation, rec.Credential.Principal), &rec, gens); err != nil {
+			return Records{}, nil, err
 		}
 	}
-	return rec, nil
+	return rec, gens, nil
 }
 
-func (rec *Records) absorb(record driver.Record) error {
-	switch record.Kind {
+func loadInto(ctx context.Context, checkpoints driver.CheckpointStore, key string, rec *Records, gens Generations) error {
+	cp, err := checkpoints.LoadCheckpoint(ctx, key)
+	if err != nil {
+		return err
+	}
+	gens[key] = cp.Generation
+	if cp.Generation == 0 {
+		return nil
+	}
+	kind, body, err := DecodePayload(cp.Payload)
+	if err != nil {
+		return err
+	}
+	return rec.absorb(kind, body)
+}
+
+func (rec *Records) absorb(kind string, body []byte) error {
+	switch kind {
 	case IssuerRecordKind:
 		var v Issuer
-		if err := decodeStrict(record.Body, &v); err != nil {
+		if err := decodeStrict(body, &v); err != nil {
 			return err
 		}
 		rec.Issuer = &v
 	case CredentialRecordKind:
 		var v Credential
-		if err := decodeStrict(record.Body, &v); err != nil {
+		if err := decodeStrict(body, &v); err != nil {
 			return err
 		}
 		rec.Credential = &v
 	case BindingRecordKind:
 		var v Binding
-		if err := decodeStrict(record.Body, &v); err != nil {
+		if err := decodeStrict(body, &v); err != nil {
 			return err
 		}
 		rec.Binding = &v
 	case NodeRecordKind:
 		var v Node
-		if err := decodeStrict(record.Body, &v); err != nil {
+		if err := decodeStrict(body, &v); err != nil {
 			return err
 		}
 		rec.Node = &v
 	default:
-		return fmt.Errorf("principal: unexpected record kind %q", record.Kind)
+		return fmt.Errorf("principal: unexpected protected record kind %q", kind)
 	}
 	return nil
 }
@@ -289,8 +298,14 @@ func decodeStrict(data []byte, out any) error {
 	return nil
 }
 
-// Encode returns the record kind and canonical body of a protected value.
-func Encode(value any) (string, []byte, error) {
+// envelope is the checkpoint payload of one protected record.
+type envelope struct {
+	Kind string          `json:"kind"`
+	Body json.RawMessage `json:"body"`
+}
+
+// EncodePayload returns the checkpoint payload of a protected value.
+func EncodePayload(value any) ([]byte, error) {
 	var kind string
 	switch value.(type) {
 	case Issuer, *Issuer:
@@ -302,8 +317,40 @@ func Encode(value any) (string, []byte, error) {
 	case Node, *Node:
 		kind = NodeRecordKind
 	default:
-		return "", nil, fmt.Errorf("principal: unsupported record type %T", value)
+		return nil, fmt.Errorf("principal: unsupported record type %T", value)
 	}
+	return EncodeEnvelope(kind, value)
+}
+
+// EncodeEnvelope wraps a protected value of the given kind.
+func EncodeEnvelope(kind string, value any) ([]byte, error) {
 	body, err := json.Marshal(value)
-	return kind, body, err
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(envelope{Kind: kind, Body: body})
+}
+
+// DecodePayload unwraps a protected checkpoint payload.
+func DecodePayload(payload []byte) (string, []byte, error) {
+	var env envelope
+	if err := decodeStrict(payload, &env); err != nil {
+		return "", nil, err
+	}
+	if env.Kind == "" || len(env.Body) == 0 {
+		return "", nil, fmt.Errorf("principal: protected payload is incomplete")
+	}
+	return env.Kind, env.Body, nil
+}
+
+// DecodeAs unwraps a payload of an expected kind into out.
+func DecodeAs(payload []byte, kind string, out any) error {
+	got, body, err := DecodePayload(payload)
+	if err != nil {
+		return err
+	}
+	if got != kind {
+		return fmt.Errorf("principal: protected key holds kind %q, want %q", got, kind)
+	}
+	return decodeStrict(body, out)
 }

@@ -4,7 +4,9 @@ go_library(
     name = "principal",
     srcs = [
         "principal.go",
+        "registry.go",
         "resolve.go",
+        "write.go",
     ],
     importpath = "github.com/buildbetter-app/plugs/internal/core/principal",
     visibility = ["//visibility:public"],
