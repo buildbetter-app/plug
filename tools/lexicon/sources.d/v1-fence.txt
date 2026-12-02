@@ -31,3 +31,4 @@ internal/server/owner/provider.go
 internal/server/owner/release.go
 internal/server/owner/stop.go
 internal/server/owner/watch.go
+internal/server/owner/watch_test.go

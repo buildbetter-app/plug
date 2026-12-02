@@ -154,6 +154,7 @@ func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 		ctx = publication.WithKeys(ctx, keys...)
 	}
 	ctx = driver.WithWorkflowScopeAuthority(ctx, o.fence.CheckCommit)
+	ctx = o.watchContext(ctx)
 	// Read the bounded body once to classify the request; the transport
 	// re-reads it from memory with its own limits.
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRPCBody+1))
