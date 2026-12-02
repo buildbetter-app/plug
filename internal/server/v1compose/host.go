@@ -171,8 +171,9 @@ func New(ctx context.Context, config Config) (*Host, error) {
 
 // Config returns the composition used, so a harness can rebuild the host on
 // a reopened store (a cold reopen) with only Host.Store and Host.Lease
-// replaced. A caller-supplied owner.Watch extension must not be reused
-// across owners.
+// replaced. Caller-supplied Host.Extensions are reused as given: an
+// extension that binds to exactly one host (an owner.Watch, or any extension
+// that keeps host state) must be replaced before the rebuild.
 func (h *Host) Config() Config { return h.config }
 
 // Start opens the owner term (external term open, journal entry, fence open
