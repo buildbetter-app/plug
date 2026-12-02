@@ -52,6 +52,7 @@ internal/integration/v1ordinary/o3_permits_test.go
 internal/integration/v1ordinary/o4_generated_gate_test.go
 internal/integration/v1ordinary/o5_protected_fields_test.go
 internal/integration/v1ordinary/o6_fixed_reads_test.go
+internal/integration/v1ordinary/pool_regression_test.go
 internal/integration/v1ordinary/state_test.go
 internal/integration/v1ordinary/wire_test.go
 internal/plugins/authzpermits/BUILD.bazel
