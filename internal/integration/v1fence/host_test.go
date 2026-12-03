@@ -20,6 +20,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
+	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -116,6 +117,14 @@ type hostOptions struct {
 	// readback handles keep the direct DSN. Create the proxy before the host
 	// so its cleanup runs after the host has closed its store.
 	pgProxy *pgProxy
+	// beforeDispatch (TEST-ONLY) is installed as the composition's httpjson
+	// BeforeDispatch seam (authzrpc.Config.HTTP.BeforeDispatch). The owner
+	// runs it before its own seam on every validated /rpc/v1 dispatch, with
+	// the request's stop keys, request and connection already bound. A
+	// pre-COMMIT callback it binds with driver.WithWorkflowScopeAuthority
+	// replaces the owner's CheckCommit binding for that request, so such a
+	// callback must call the owner fence's CheckCommit itself.
+	beforeDispatch func(context.Context, []byte) context.Context
 }
 
 // host is one owner instance on one engine.
@@ -220,6 +229,7 @@ func (h *host) bind() {
 			Store: h.store, Lease: h.lease, Provider: h.keys, Facts: h.facts,
 			Namespace: h.base.Namespace, DefaultProject: project, Hierarchy: true,
 			Audit: service.NewTrackedOntologyAudit(service.StaticOntologySource(sourceRef)),
+			HTTP:  httpjson.Config{BeforeDispatch: h.opts.beforeDispatch},
 		},
 		Registry:     h.floor.client(h.t, h.recorder),
 		Verifier:     h.floor.verifier(),
