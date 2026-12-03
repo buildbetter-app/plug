@@ -390,11 +390,17 @@ type commitPlan struct {
 
 func (p *commitPlan) open() { p.once.Do(func() { close(p.release) }) }
 
-func (p *commitPlan) wait(t *testing.T, what string) commitCall {
+// wait returns the paused callback, or fails as soon as the writer answers
+// without pausing.
+func (p *commitPlan) wait(t *testing.T, what string, writer <-chan asyncCall) commitCall {
 	t.Helper()
 	select {
 	case call := <-p.reached:
 		return call
+	case got := <-writer:
+		_, calls := p.record()
+		t.Fatalf("%s: the writer answered without pausing (callbacks %+v): %s %v", what, calls, describe(got.call), got.err)
+		return commitCall{}
 	case <-time.After(20 * time.Second):
 		t.Fatalf("%s: the writer's pre-COMMIT callback was not paused", what)
 		return commitCall{}
@@ -1819,9 +1825,9 @@ func (c *f6Cell) pausedCase(i int, level, target string) map[string]any {
 	case "postgres":
 		xidStart = h.probe.xidMark(t)
 	}
-	update := h.conn(c.calls).goCall(c.creator, "creator", "bead.update", map[string]any{"id": target, "fields": map[string]any{"title": newTitle}},
+	update := h.conn(c.calls).goCall(c.creator, "creator", "bead.update", map[string]any{"id": map[string]any{"id": target}, "fields": map[string]any{"title": newTitle}},
 		map[string]any{"project": project, "idempotencyKey": idem("f6-" + label), "return": "full"})
-	pausedCall := plan.wait(t, label)
+	pausedCall := plan.wait(t, label, update)
 	if pausedCall.Level != level {
 		t.Fatalf("%s: paused at %s (%s), want the %s-level call", label, pausedCall.Level, pausedCall.Caller, level)
 	}
@@ -1862,7 +1868,7 @@ func (c *f6Cell) pausedCase(i int, level, target string) map[string]any {
 	// Reads on another connection while the writer is paused.
 	rc := h.conn(c.calls)
 	get, getCall := c.measureRPC(label+"-bead.get", c.readerKey, func() wireCall {
-		return rc.call(c.reader, "reader", "bead.get", map[string]any{"id": target}, nil)
+		return rc.call(c.reader, "reader", "bead.get", map[string]any{"id": map[string]any{"id": target}}, nil)
 	})
 	params, meta := readyParams()
 	ready, readyCall := c.measureRPC(label+"-bead.ready", c.readerKey, func() wireCall {
@@ -1897,7 +1903,7 @@ func (c *f6Cell) pausedCase(i int, level, target string) map[string]any {
 	}
 	h.renew()
 	after := h.conn(c.calls)
-	reread := after.call(c.reader, "reader", "bead.get", map[string]any{"id": target}, nil)
+	reread := after.call(c.reader, "reader", "bead.get", map[string]any{"id": map[string]any{"id": target}}, nil)
 	if titles := f6Titles(reread.Reply.Result); !f6Contains(titles, newTitle) {
 		t.Errorf("%s: the re-read after the commit shows %v, want %q", label, titles, newTitle)
 	}
