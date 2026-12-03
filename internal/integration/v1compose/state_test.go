@@ -244,6 +244,29 @@ type evidence struct {
 	proof  string
 	trace  *publication.Recorder
 	stores []*instrStore
+	// transients lists every transient refusal the harness retried, re-drove
+	// or handed back (callToken, C4's own call and re-drive), in order;
+	// summary.json reports them with a count per kind.
+	transients []map[string]any
+}
+
+// transient records one transient refusal of kind at step; finish writes the
+// list and a count per kind to summary.json.
+func (ev *evidence) transient(kind, step string, detail map[string]any) {
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	ev.transients = append(ev.transients, map[string]any{"kind": kind, "step": step, "detail": detail})
+}
+
+// transientCounts counts the recorded transients per kind.
+func (ev *evidence) transientCounts() map[string]int {
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	counts := map[string]int{}
+	for _, record := range ev.transients {
+		counts[record["kind"].(string)]++
+	}
+	return counts
 }
 
 var credentialFields = regexp.MustCompile(`(?i)("(?:token|accessToken|access_token|refreshToken|apiKey|authorization|dsn|databaseUrl|secret|statusSecret)"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"`)
@@ -386,6 +409,11 @@ func (ev *evidence) finish() {
 	if ev.t.Skipped() {
 		status = "NOT_RUN"
 	}
+	counts := ev.transientCounts()
+	ev.mu.Lock()
+	transients := append([]map[string]any{}, ev.transients...)
+	ev.mu.Unlock()
 	ev.append("summary.json", map[string]any{"cell": ev.cell, "engine": ev.eng, "status": status, "steps": ev.steps,
-		"start": ev.start.Format(time.RFC3339Nano), "end": time.Now().UTC().Format(time.RFC3339Nano), "proof": ev.proof})
+		"start": ev.start.Format(time.RFC3339Nano), "end": time.Now().UTC().Format(time.RFC3339Nano), "proof": ev.proof,
+		"transientCounts": counts, "transients": transients})
 }

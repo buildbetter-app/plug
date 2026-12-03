@@ -176,9 +176,10 @@ type host struct {
 	released int
 	ids      map[string]*identity
 	tokens   []string
-	// admissionRetries counts callToken's retries of a transient
-	// authn_unavailable answer (C6 accepts a refused attempt's reads only
-	// within this count).
+	// admissionRetries counts the retries of a transient authn_unavailable
+	// that the fence trace shows never reached dispatch (callToken and C4's
+	// own call). C6 accepts a refused attempt's registry reads only within
+	// this count.
 	admissionRetries int
 }
 
