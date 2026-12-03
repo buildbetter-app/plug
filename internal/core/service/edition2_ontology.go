@@ -24,6 +24,9 @@ func (o *Ontology) normalizeEdition2Transition(proposal port.ProposedChange) ([]
 	if proposal.Meta.Method != ontology.TransitionMethod {
 		return nil, violationsError([]ontology.Violation{{Code: "invalid_params", Field: "action", Message: "a typed action requires node.transition", Reason: ontology.ReasonActionContext}})
 	}
+	if proposal.Meta.TargetStatus != nil {
+		return nil, failure("invalid_params", "targetStatus on node.transition requires Format-G Edition-2 mode")
+	}
 	scope := func(message string) error {
 		return violationsError([]ontology.Violation{{Code: "invalid_params", Field: "status", Message: message, Reason: ontology.ReasonTransitionScope}})
 	}

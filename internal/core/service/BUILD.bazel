@@ -26,6 +26,11 @@ go_library(
 go_test(
     name = "service_test",
     srcs = glob(["*_test.go"], exclude = ["history_sqlite_rpc_test.go", "blocked_read_test.go"]),
+    data = [
+        ":lexicon_files",
+        "//internal/core/ontology:lexicon_files",
+        "//internal/core/pipeline:lexicon_files",
+    ],
     embed = [":service"],
     tags = ["block-network", "exclusive"],
     deps = [

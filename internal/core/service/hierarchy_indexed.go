@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -33,6 +34,9 @@ func (o *Ontology) indexedGuardGraph(ctx context.Context, proposal port.Proposed
 		doc, err := decodeDocument(change.After)
 		if err != nil || doc.ID != change.Resource.Ref.ID || driver.ValidateHierarchyRef(change.Resource.Ref) != nil {
 			return nil, false, failure("ontology_guard_failed", "invalid indexed guard image")
+		}
+		if eff := o.effective(doc.Project); eff.Edition2Mode() && catalogNeedsCustomIncomingScan(eff.Edition2G()) {
+			return nil, false, nil
 		}
 		overlay[doc.ID] = storedBead{doc: doc}
 		childParents[doc.ID] = true // NoOpenChildren on each changed bead.
@@ -155,12 +159,27 @@ func (o *Ontology) indexedGuardGraph(ctx context.Context, proposal port.Proposed
 					return nil, false, nil
 				}
 			}
+			rowEff := o.effective(row.doc.Project)
+			var rowGCat *edition2.Catalog
+			if rowEff.Edition2Mode() {
+				rowGCat = rowEff.Edition2G()
+			}
 			for _, link := range row.doc.Links {
 				if link.TargetKind == model.LinkTargetExternal {
 					continue
 				}
+				enqueueTarget := false
 				switch link.Kind {
 				case "parent-child", "blocks", "conditional-blocks", "waits-for":
+					enqueueTarget = true
+				default:
+					if rowGCat != nil {
+						if _, ok := rowGCat.EdgeKinds[link.Kind]; ok {
+							enqueueTarget = true
+						}
+					}
+				}
+				if enqueueTarget {
 					if !enqueue(link.To.ID) {
 						return nil, false, nil
 					}

@@ -251,13 +251,19 @@ func (a *TrackedOntologyAudit) DecideConditional(ctx context.Context, change por
 	if len(rows) != 1 || !sameResolvedRef(rows[0].Ref, sourceRef) || rows[0].Kind != "ontology" {
 		return port.ConditionalDecision{}, auditError("ontology source record is missing or has an unsupported kind")
 	}
-	source, err := DecodeOntologySource(rows[0].Body)
-	if err != nil {
-		return port.ConditionalDecision{}, auditError("unsupported protected ontology source: " + err.Error())
-	}
-	snapshot, problems := CompileStoredOntology(ctx, reader, rows[0], source)
-	if len(problems) != 0 {
-		return port.ConditionalDecision{}, auditError("protected ontology source does not compile")
+	snapshot, isG, err := compileFormatGEnvelopeRecord(rows[0].Body)
+	if !isG {
+		source, decodeErr := DecodeOntologySource(rows[0].Body)
+		if decodeErr != nil {
+			return port.ConditionalDecision{}, auditError("unsupported protected ontology source: " + decodeErr.Error())
+		}
+		var problems []ontology.Problem
+		snapshot, problems = CompileStoredOntology(ctx, reader, rows[0], source)
+		if len(problems) != 0 {
+			return port.ConditionalDecision{}, auditError("protected ontology source does not compile")
+		}
+	} else if err != nil {
+		return port.ConditionalDecision{}, auditError("protected Format-G ontology source does not compile")
 	}
 	effective := snapshot.Effective(after.Project)
 	beforeDecision, err := conditionDecision(effective, before.Type, beforeStatus)
@@ -291,11 +297,15 @@ func conditionDecision(effective ontology.Effective, typ, status string) (model.
 	if !ok || definition.Archived {
 		return model.ConditionDecision{}, auditError("ontology status is missing or archived")
 	}
+	terminal := definition.Category.Terminal()
+	if effective.Edition2Mode() && effective.GCompatibility() == nil {
+		terminal = effective.GIsTerminalStatus(typ, status)
+	}
 	decision := model.ConditionDecision{
 		Status:    status,
 		Category:  string(definition.Category),
 		Outcome:   string(definition.Outcome),
-		Terminal:  definition.Category.Terminal(),
+		Terminal:  terminal,
 		Satisfied: effective.SatisfiesConditionalBlocks(status),
 	}
 	if err := decision.Validate(); err != nil {

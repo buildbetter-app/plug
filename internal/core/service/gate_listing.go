@@ -96,7 +96,14 @@ func (s *Service) GateListWithFilter(ctx context.Context, by model.PrincipalRef,
 		if bead.Type != ontology.GateType || req.Scope == nil && bead.Project != req.Project {
 			return nil
 		}
-		closed, _ := effective.SlotStatus(bead.Type, ontology.Close)
+		var closed string
+		if effective.Edition2Mode() {
+			if res, err := effective.GResolveMethod(bead.Type, "bead.close", nil); err == nil {
+				closed = res.Target
+			}
+		} else {
+			closed, _ = effective.SlotStatus(bead.Type, ontology.Close)
+		}
 		isClosed := closed != "" && bead.Status == closed
 		if bead.Kind == "workflow.item" {
 			isClosed = bead.Status == "closed"

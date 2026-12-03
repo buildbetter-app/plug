@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "ontology",
-    srcs = ["await_members.go", "behavior.go", "check.go", "compile.go", "decode.go", "default.go", "edition2_g.go", "edition2_layer.go", "edition2_lower.go", "edition2_runtime.go", "gate.go", "plan.go", "runtime.go", "schema.go", "scope.go", "source.go", "types.go"],
+    srcs = ["await_members.go", "behavior.go", "check.go", "compile.go", "decode.go", "default.go", "edition2_g.go", "edition2_g_runtime.go", "edition2_layer.go", "edition2_lower.go", "edition2_runtime.go", "gate.go", "plan.go", "runtime.go", "schema.go", "scope.go", "source.go", "types.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/ontology",
     deps = [
         "//internal/core/model",

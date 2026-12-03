@@ -575,6 +575,9 @@ func (s *Service) readyItems(ctx context.Context, by model.PrincipalRef, req Rea
 // path after collecting both facts from one provider checkpoint, so no later
 // eligibility call can silently observe a different plane.
 func (s *Service) readyItemsFromGraph(ctx context.Context, by model.PrincipalRef, req ReadyRequest, r driver.Reader, graph map[string]storedBead, workflowBlocked map[string]bool, now time.Time, rules *readyRules) ([]Bead, map[string]readyOrderKey, error) {
+	if eff := rules.ontology.effective(req.Project); eff.Edition2Mode() && eff.GCompatibility() == nil {
+		return s.readyQueueItemsFromGraph(ctx, by, req, r, graph, workflowBlocked, now, rules)
+	}
 	stored, err := loadReadySortKeys(ctx, r, rules.ontology.effective(req.Project))
 	if err != nil {
 		return nil, nil, err

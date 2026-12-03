@@ -66,19 +66,32 @@ func (s *Service) staleCandidates(ctx context.Context, reader driver.Reader, con
 		if !ok || status == "" {
 			return nil, failure("invalid_params", "persisted bead has no status for stale selection")
 		}
-		category, known := effective.Category(status)
-		if !known {
-			continue
-		}
-		// A present status is an exact status selector. In particular, a
-		// present empty string is not the same as omission and therefore
-		// cannot fall back to the default active categories.
-		if filter.Status != nil {
-			if status != *filter.Status {
+		if effective.Edition2Mode() {
+			if _, known := effective.Status(status); !known {
 				continue
 			}
-		} else if !category.ReadyEligible() && !category.Started() {
-			continue
+			if filter.Status != nil {
+				if status != *filter.Status {
+					continue
+				}
+			} else if !effective.GIsActiveStaleStatus(row.doc.Type, status) {
+				continue
+			}
+		} else {
+			category, known := effective.Category(status)
+			if !known {
+				continue
+			}
+			// A present status is an exact status selector. In particular, a
+			// present empty string is not the same as omission and therefore
+			// cannot fall back to the default active categories.
+			if filter.Status != nil {
+				if status != *filter.Status {
+					continue
+				}
+			} else if !category.ReadyEligible() && !category.Started() {
+				continue
+			}
 		}
 		updated, err := latestPersistedUpdate(ctx, reader, row.record)
 		if err != nil {

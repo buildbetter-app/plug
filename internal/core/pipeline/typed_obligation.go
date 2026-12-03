@@ -29,6 +29,12 @@ func (w *Writer) planObligation(ctx context.Context, p *prepared, by model.Princ
 	if err != nil {
 		return err
 	}
+	if eff := w.effectiveOntology(p, stored.Project); eff.Edition2Mode() {
+		if eff.GIsObligationOrSettlementAction(stored.Type, meta.Action) {
+			return failure(model.CodeUnsupported, "Profile I obligations are unsupported on G-without-I stores")
+		}
+		return nil
+	}
 	layer := w.typedLayer(stored.Project)
 	if layer == nil {
 		return nil

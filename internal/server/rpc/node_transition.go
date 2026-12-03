@@ -23,10 +23,40 @@ type NodeTransitionService interface {
 // nodeTransitionParams is the closed params object. Strict decoding refuses
 // any member outside the descriptor, including a status selector.
 type nodeTransitionParams struct {
-	ID     *model.Ref           `json:"id"`
-	Action string               `json:"action"`
-	Expect []model.Precondition `json:"expect"`
-	Meta   wire.Meta            `json:"_meta"`
+	ID           *model.Ref           `json:"id"`
+	Action       string               `json:"action"`
+	TargetStatus *string              `json:"targetStatus,omitempty"`
+	Expect       []model.Precondition `json:"expect"`
+	Meta         wire.Meta            `json:"_meta"`
+}
+
+// NodeTransitionHandler constructs the strict node.transition JSON-RPC handler
+// for svc and hook. A nil hook binds gatestate.RefuseObligations so obligated
+// actions refuse with zero writes.
+func NodeTransitionHandler(svc NodeTransitionService, hook gatestate.ObligationHook) (Handler, error) {
+	if nodeTransitionNil(svc) {
+		return nil, fmt.Errorf("nil node transition service")
+	}
+	if hook == nil {
+		hook = gatestate.RefuseObligations{}
+	} else if nodeTransitionNil(hook) {
+		return nil, fmt.Errorf("nil node transition obligation hook")
+	}
+	return func(ctx context.Context, c Call) (any, error) {
+		var p nodeTransitionParams
+		if err := wire.DecodeInto(c.Params, &p); err != nil {
+			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
+		}
+		if p.ID == nil {
+			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "id is required"}}
+		}
+		meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, Scope: c.Meta.Scope, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
+		v, err := svc.TransitionWithObligations(ctx, c.Principal, service.TransitionRequest{ID: *p.ID, Action: p.Action, TargetStatus: p.TargetStatus, Expect: p.Expect}, meta, hook)
+		if err != nil {
+			return nil, err
+		}
+		return writeOutcome(v), nil
+	}, nil
 }
 
 // BindNodeTransition registers the cataloged node.transition descriptor. The
@@ -38,29 +68,14 @@ type nodeTransitionParams struct {
 // writes. Registration fails before changing the registry when the descriptor
 // is missing or already bound.
 func BindNodeTransition(registry *Registry, svc NodeTransitionService, hook gatestate.ObligationHook) error {
-	if registry == nil || nodeTransitionNil(svc) {
+	if registry == nil {
 		return fmt.Errorf("nil node transition service or registry")
 	}
-	if hook == nil {
-		hook = gatestate.RefuseObligations{}
-	} else if nodeTransitionNil(hook) {
-		return fmt.Errorf("nil node transition obligation hook")
+	handler, err := NodeTransitionHandler(svc, hook)
+	if err != nil {
+		return err
 	}
-	return registry.Register(service.NodeTransitionMethod, func(ctx context.Context, c Call) (any, error) {
-		var p nodeTransitionParams
-		if err := wire.DecodeInto(c.Params, &p); err != nil {
-			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
-		}
-		if p.ID == nil {
-			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "id is required"}}
-		}
-		meta := model.WriteMeta{Method: c.Method, AgentLabel: c.Meta.Agent, Project: c.Meta.Project, Scope: c.Meta.Scope, IdempotencyKey: c.Meta.IdempotencyKey, DryRun: c.Meta.DryRun, Return: c.Meta.Return, Traceparent: c.Meta.Traceparent, Agent: c.Meta.Agent}
-		v, err := svc.TransitionWithObligations(ctx, c.Principal, service.TransitionRequest{ID: *p.ID, Action: p.Action, Expect: p.Expect}, meta, hook)
-		if err != nil {
-			return nil, err
-		}
-		return writeOutcome(v), nil
-	})
+	return registry.Register(service.NodeTransitionMethod, handler)
 }
 
 func nodeTransitionNil(value any) bool {

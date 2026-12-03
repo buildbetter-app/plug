@@ -76,6 +76,9 @@ func Default() Effective {
 
 // InitialStatus gives the create default for a type.
 func (e Effective) InitialStatus(typ string) (string, bool) {
+	if e.Edition2Mode() {
+		return e.gInitialStatus(typ)
+	}
 	t, ok := e.document.Types[typ]
 	if !ok || t.Archived || e.degraded[typ] {
 		return "", false

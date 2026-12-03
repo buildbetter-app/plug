@@ -59,6 +59,9 @@ func (o *Ontology) validateWorkflowCloseChildren(doc pipeline.Document, requeste
 		return nil
 	}
 	e := o.effective(doc.Project)
+	if e.Edition2Mode() {
+		return o.validateWorkflowCloseChildrenG(e, doc, requested)
+	}
 	target, ok := e.LifecycleStatus(doc.Type, ontology.Close, requested)
 	if !ok {
 		return nil // The ordinary ontology phase reports invalid selection.

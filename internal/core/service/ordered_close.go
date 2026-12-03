@@ -78,9 +78,14 @@ func (o *Ontology) ValidateOrdered(ctx context.Context, images []port.Change, fi
 				change.SetBy["fields."+name] = "request"
 			}
 		case model.OpPatch:
+			patchEff := o.effective(after.Project)
 			for name, value := range image.Op.Patch.Fields {
 				if value == nil {
-					delete(after.Fields, name)
+					if patchEff.Edition2Mode() && patchEff.GFieldNullable(after.Type, name) {
+						after.Fields[name] = nil
+					} else {
+						delete(after.Fields, name)
+					}
 				} else {
 					after.Fields[name] = value
 				}

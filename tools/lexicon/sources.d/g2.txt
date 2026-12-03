@@ -1,0 +1,11 @@
+internal/core/ontology/edition2_g_runtime.go
+internal/core/pipeline/edition2_g.go
+internal/core/pipeline/edition2_g_audit_scale_test.go
+internal/core/service/edition2_g_callgraph_test.go
+internal/core/service/edition2_g_differential_test.go
+internal/core/service/edition2_g_facts.go
+internal/core/service/edition2_g_generalized_test.go
+internal/core/service/edition2_g_queues.go
+internal/core/service/edition2_g_runtime.go
+internal/core/viewops/edition2_g_stale_test.go
+internal/server/rpc/node_transition_g_test.go

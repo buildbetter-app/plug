@@ -156,8 +156,13 @@ func (s *Service) WorkflowPromote(ctx context.Context, by model.PrincipalRef, re
 		category, known := effective.Category(state(target.doc).Status)
 		compatible := known && (item.Status == "open" || item.Status == "claimed") && category.ReadyEligible()
 		if item.Status == "closed" {
-			closeStatus, ok := effective.SlotStatus(item.Type, ontology.Close)
-			compatible = ok && state(target.doc).Status == closeStatus
+			if effective.Edition2Mode() {
+				res, err := effective.GResolveMethod(item.Type, "bead.close", nil)
+				compatible = err == nil && state(target.doc).Status == res.Target
+			} else {
+				closeStatus, ok := effective.SlotStatus(item.Type, ontology.Close)
+				compatible = ok && state(target.doc).Status == closeStatus
+			}
 		}
 		if !compatible {
 			return failure("invalid_params", "prepare the promotion target in the equivalent ontology lifecycle state before moving")

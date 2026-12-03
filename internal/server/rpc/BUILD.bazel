@@ -10,7 +10,7 @@ go_library(
 
 go_test(
     name = "rpc_test",
-    srcs = ["commit_readback_test.go", "cursor_test.go", "gate_integration_test.go", "integration_test.go", "node_references_test.go", "node_transition_test.go", "openrpc_test.go", "restore_logging_test.go", "rpc_test.go", "workflow_integration_test.go"],
+    srcs = ["commit_readback_test.go", "cursor_test.go", "gate_integration_test.go", "integration_test.go", "node_references_test.go", "node_transition_g_test.go", "node_transition_test.go", "openrpc_test.go", "restore_logging_test.go", "rpc_test.go", "workflow_integration_test.go"],
     embedsrcs = ["openrpc.json"],
     deps = [
         ":rpc",
@@ -23,6 +23,7 @@ go_test(
         "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/port",
         "//internal/core/service",

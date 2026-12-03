@@ -110,7 +110,8 @@ func Edition2Details(v Violation) map[string]any {
 		details["action"] = v.Action
 	case ReasonGuardFailed:
 		details["guard"] = string(v.Guard)
-	case ReasonProtectedField, ReasonCreateOnlyField, fieldUnknown, fieldInvalidValue, fieldMissingRequired:
+	case ReasonProtectedField, ReasonCreateOnlyField, fieldUnknown, fieldInvalidValue, fieldMissingRequired,
+		edition2.FieldImmutable, edition2.FieldServer, edition2.FieldOwned:
 		if v.Path != "" {
 			details["path"] = v.Path
 		} else if key, ok := strings.CutPrefix(v.Field, "fields."); ok {
