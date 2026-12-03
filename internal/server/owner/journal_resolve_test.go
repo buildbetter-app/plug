@@ -53,6 +53,11 @@ func TestStopCommitsWhenItsCallerLeavesDuringTheCommit(t *testing.T) {
 	}()
 	awaitClosed(t, pause.reached, "the stop's COMMIT")
 	cancel()
+	// A context derived from the caller with context.AfterFunc ends on its
+	// own goroutine shortly after the caller: wait, so a publication that
+	// still ended with its caller would observe the cancellation before
+	// COMMIT.
+	time.Sleep(100 * time.Millisecond)
 	close(pause.release)
 	// The caller is gone, so the stop's reply fails after its commit (its
 	// floor reconcile reads with the caller's context).
