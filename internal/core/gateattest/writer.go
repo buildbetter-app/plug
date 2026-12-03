@@ -64,23 +64,30 @@ func NewWriter(store driver.Store, lease driver.ActiveLease, ports Ports) (*Writ
 // authenticated principal by and, when it settles the epoch, seals the
 // decision and moves the gate node in the same commit.
 //
-// One attempt reads a pinned snapshot: the caller's receipt (a hit replays
-// the original result bytes after reauthorizing the caller, a changed
-// request refuses), the caller's protected resolution, the gate node, the
-// sealed instance, the authority decision, the sealed policy and the epoch's
-// records. It plans the complete lock set, locks it, takes the graph head,
-// samples the clock once, rechecks every planning read under the locks,
-// refuses in a fixed order with nothing staged, consumes the presence
-// proof, stages the immutable observation, its exclusive-group claim and the
-// tally, evaluates the policy over live positive contributions and, on a
-// terminal outcome, stages the gate node transition and the decision. The
-// commit runs behind the publication fence's admission ticket: CommitNoop
-// for a pending observation (head unchanged), Commit at head+1 with one
-// bead.updated event for a decision.
+// One attempt first plans, before any write transaction: on a pinned
+// snapshot it reads the caller's receipt (a hit replays the original result
+// bytes after reauthorizing the caller, a changed request refuses), the
+// caller's protected resolution, the gate node, the sealed instance, the
+// authority decision, the sealed policy and the epoch's records, runs the
+// ordered refusals, plans the presence consumption and the liveness of
+// earlier positive contributors, and plans the complete lock set. The
+// locked half then locks that set, takes the graph head, samples the clock
+// once and rechecks without reading through the store (V1 forbids store
+// reads inside a write transaction): the transaction's own reads, the
+// acquired lock states and commit-time guards on every planned generation.
+// It refuses in a fixed order with nothing published, consumes the presence
+// proof, stages the immutable observation, its exclusive-group claim and
+// the tally at their planned generations, evaluates the policy over live
+// positive contributions and, on a terminal outcome, stages the gate node
+// transition and the decision. The commit runs behind the publication
+// fence's admission ticket: CommitNoop for a pending observation (head
+// unchanged), Commit at head+1 with one bead.updated event for a decision.
+// A planned fact that changed before the commit fails it with
+// driver.ErrCheckpointConflict, publishing nothing, and the attempt replans.
 //
 // Refusals are typed *model.Error values on closed codes and write nothing.
-// An uncertain commit resolves through a fresh receipt read and otherwise
-// returns the driver's ErrIndeterminate.
+// An uncertain commit resolves, after the transaction is closed, through a
+// fresh receipt read and otherwise returns the driver's ErrIndeterminate.
 func (w *Writer) Attest(ctx context.Context, by model.PrincipalRef, req Request) (AttestOutcome, error) {
 	if w == nil || isNil(w.store) || isNil(w.lease) || w.ports.Validate() != nil {
 		return AttestOutcome{}, fmt.Errorf("%w: the writer is not constructed", ErrNoPort)
@@ -341,7 +348,10 @@ type callKeys struct {
 	tally, observation, group, decision string
 }
 
-// plan is the planning state of one attempt.
+// plan is the planning state of one attempt. Everything the locked half
+// relies on is read here, before the write transaction, together with the
+// checkpoint generation it was read at; the locked half reads nothing
+// through the store and guards or compare-and-sets those generations.
 type plan struct {
 	incarnation string
 	caller      Caller
@@ -351,22 +361,31 @@ type plan struct {
 	statement Statement
 	// from lists the source statuses of the policy's outcome actions; the
 	// gate is open while its status is in every one of them.
-	from     [][]string
-	success  map[string]bool
-	keys     callKeys
-	subject  model.Ref
-	tallyGen uint64
+	from    [][]string
+	success map[string]bool
+	keys    callKeys
+	subject model.Ref
+	// epoch is the epoch's records as planning read them; the locked half
+	// guards or compare-and-sets exactly these generations.
+	epoch    epochState
 	positive []TallyEntry
-	presence bool
-	want     PresenceRequest
-	locks    []driver.LockRequest
+	// contributors is the planned state of every earlier positive
+	// contributor, by tally entry key.
+	contributors map[string]Contributor
+	presence     bool
+	presencePlan PresencePlan
+	want         PresenceRequest
+	locks        []driver.LockRequest
 }
 
 // plan resolves and authorizes the caller on the pinned snapshot, binds the
 // sealed policy, checks the expectations, reads the epoch's records, runs
-// the ordered refusals against them and plans the complete lock set.
+// the ordered refusals against them, plans the presence consumption and
+// the earlier contributors' liveness, and plans the complete lock set. It
+// is the only phase that reads through the store.
 func (w *Writer) plan(ctx context.Context, snapshot driver.Reader, c *call) (*plan, error) {
-	caller, err := w.resolve(ctx, c, w.ports.Clock().UTC())
+	now := w.ports.Clock().UTC()
+	caller, err := w.resolve(ctx, c, now)
 	if err != nil {
 		return nil, err
 	}
@@ -403,25 +422,43 @@ func (w *Writer) plan(ctx context.Context, snapshot driver.Reader, c *call) (*pl
 	if p.keys, err = keysOf(c, p.statement); err != nil {
 		return nil, err
 	}
-	epoch, err := readEpoch(ctx, p, func(ctx context.Context, key string) (driver.Checkpoint, error) {
-		return w.ports.Storage.Peek(ctx, key)
-	})
+	if p.epoch, err = w.readEpoch(ctx, p); err != nil {
+		return nil, err
+	}
+	own, err := epochRefusal(c, p, auth.node, auth.instance, p.epoch)
+	if own {
+		// The observation is this very request's: when its receipt is live
+		// the call restarts into the replay path instead of refusing.
+		live, rerr := w.receiptLive(ctx, c)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if live {
+			return nil, fmt.Errorf("%w: this request's observation was committed concurrently", ErrStale)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	if err := w.refuseEpoch(ctx, c, p, auth.node, auth.instance, epoch); err != nil {
-		return nil, err
-	}
-	admission, err := admitCaller(c, p, caller, auth.instance, epoch.tally)
+	admission, err := admitCaller(c, p, caller, auth.instance, p.epoch.tally)
 	if err != nil {
 		return nil, err
 	}
-	p.tallyGen = epoch.tallyGen
-	if epoch.tally != nil {
-		for _, e := range epoch.tally.Entries {
-			if p.positiveEntry(e) {
-				p.positive = append(p.positive, e)
+	p.contributors = map[string]Contributor{}
+	if p.epoch.tally != nil {
+		for _, e := range p.epoch.tally.Entries {
+			if !p.positiveEntry(e) {
+				continue
 			}
+			contributor, err := w.ports.Principals.Contributor(ctx, e.Identity, now)
+			if err != nil {
+				return nil, err
+			}
+			if err := contributor.Validate(); err != nil || !reflect.DeepEqual(contributor.Identity.normalized(), e.Identity.normalized()) {
+				return nil, errors.New("gateattest: the principals port resolved an invalid earlier contributor")
+			}
+			p.positive = append(p.positive, e)
+			p.contributors[e.Key] = contributor
 		}
 	}
 	p.presence = admission.RequiresPresence
@@ -430,6 +467,14 @@ func (w *Writer) plan(ctx context.Context, snapshot driver.Reader, c *call) (*pl
 		Gate: PresenceGate{Ref: c.gate, Epoch: c.req.Epoch, Statement: c.req.Statement,
 			PolicyDigest: auth.instance.PolicyDigest, WorkloadDigest: auth.instance.WorkloadCommitment},
 		Caller: caller,
+	}
+	if p.presence {
+		if p.presencePlan, err = w.ports.Presence.Plan(ctx, c.req.Presence.ChallengeID, p.want); err != nil {
+			return nil, err
+		}
+		if isNil(p.presencePlan) {
+			return nil, errors.New("gateattest: the presence port planned no consumption")
+		}
 	}
 	if p.locks, err = w.planLocks(c, p); err != nil {
 		return nil, err
@@ -578,9 +623,11 @@ type epochState struct {
 	group          *Group
 }
 
-// readEpoch loads and strictly decodes the epoch's records through load. A
-// tally recorded under another sealed binding refuses as a changed policy.
-func readEpoch(ctx context.Context, p *plan, load func(context.Context, string) (driver.Checkpoint, error)) (epochState, error) {
+// readEpoch peeks and strictly decodes the epoch's records before the write
+// transaction. A tally recorded under another sealed binding refuses as a
+// changed policy.
+func (w *Writer) readEpoch(ctx context.Context, p *plan) (epochState, error) {
+	load := w.ports.Storage.Peek
 	var s epochState
 	cp, err := load(ctx, p.keys.decision)
 	if err != nil {
@@ -643,40 +690,33 @@ func decodeAt[T interface{ Key() (string, error) }](key string, payload []byte, 
 	return value, nil
 }
 
-// refuseEpoch runs the first ordered refusals: the epoch, a settled epoch, a
-// duplicate observation and an exclusive group conflict. An observation the
-// same call already committed (its receipt is live) restarts the attempt so
-// it replays instead of refusing.
-func (w *Writer) refuseEpoch(ctx context.Context, c *call, p *plan, node NodeState, instance gatestate.Instance, s epochState) error {
+// epochRefusal runs the first ordered refusals on one view of the epoch:
+// the epoch, a settled epoch, a duplicate observation and an exclusive
+// group conflict. It reads nothing. own reports a duplicate whose receipt
+// ref is this very request; the planning phase then asks the receipt store
+// whether the call should replay instead of refusing.
+func epochRefusal(c *call, p *plan, node NodeState, instance gatestate.Instance, s epochState) (own bool, err error) {
 	if instance.Epoch != c.req.Epoch {
-		return RefusePrecondition(ReasonEpochMismatch)
+		return false, RefusePrecondition(ReasonEpochMismatch)
 	}
 	if s.decisionGen != 0 || s.tally != nil && s.tally.Settled || !p.open(node.Status) {
-		return RefusePrecondition(ReasonEpochSettled)
+		return false, RefusePrecondition(ReasonEpochSettled)
 	}
 	if o := s.observation; o != nil {
-		if o.Receipt.Method == Method && o.Receipt.PrincipalKey == c.principalKey && o.Receipt.IdempotencyKey == c.req.IdempotencyKey {
-			own, err := w.receiptLive(ctx, c)
-			if err != nil {
-				return err
-			}
-			if own {
-				return fmt.Errorf("%w: this request's observation was committed concurrently", ErrStale)
-			}
-		}
-		return RefusePrecondition(ReasonDuplicateObservation)
+		own = o.Receipt.Method == Method && o.Receipt.PrincipalKey == c.principalKey && o.Receipt.IdempotencyKey == c.req.IdempotencyKey
+		return own, RefusePrecondition(ReasonDuplicateObservation)
 	}
 	if g := s.group; g != nil {
 		if g.Statement == c.req.Statement {
-			return errors.New("gateattest: an exclusive group claim exists without its observation")
+			return false, errors.New("gateattest: an exclusive group claim exists without its observation")
 		}
-		return RefusePrecondition(ReasonExclusiveGroupConflict)
+		return false, RefusePrecondition(ReasonExclusiveGroupConflict)
 	}
-	return nil
+	return false, nil
 }
 
-// receiptLive reports, through a fresh snapshot, whether the call's receipt
-// exists for the same request.
+// receiptLive reports, through a fresh snapshot opened before any write
+// transaction, whether the call's receipt exists for the same request.
 func (w *Writer) receiptLive(ctx context.Context, c *call) (bool, error) {
 	reader, err := w.reader(ctx)
 	if err != nil {
@@ -748,9 +788,7 @@ func (w *Writer) planLocks(c *call, p *plan) ([]driver.LockRequest, error) {
 		}
 	}
 	if p.presence {
-		if err := add(w.ports.Presence.LockRequests(c.req.Presence.ChallengeID, p.want)); err != nil {
-			return nil, err
-		}
+		sets = append(sets, p.presencePlan.LockRequests())
 	}
 	if err := add(w.ports.Principals.LockRequests(p.caller)); err != nil {
 		return nil, err
@@ -772,40 +810,60 @@ func (w *Writer) planLocks(c *call, p *plan) ([]driver.LockRequest, error) {
 	return MergeLocks(sets...)
 }
 
-// publish runs the locked half of an attempt in one write transaction.
+// uncertain is a commit whose outcome is unknown. The transaction is closed
+// before the outcome is resolved through a fresh receipt read, so no store
+// read ever runs while the write transaction is open.
+type uncertain struct {
+	ours    json.RawMessage
+	unknown driver.ErrIndeterminate
+}
+
+// publish runs the locked half of an attempt in one write transaction and
+// closes it before resolving an uncertain commit.
 func (w *Writer) publish(ctx context.Context, c *call, p *plan) (AttestOutcome, error) {
 	tx, err := w.store.Write(ctx, w.lease)
 	if err != nil {
 		return AttestOutcome{}, err
 	}
-	defer tx.Close()
-	defer tx.Rollback(context.WithoutCancel(ctx))
+	out, unknown, err := w.locked(ctx, tx, c, p)
+	_ = tx.Rollback(context.WithoutCancel(ctx))
+	_ = tx.Close()
+	if unknown != nil {
+		return w.resolveUnknown(ctx, c, unknown.ours, unknown.unknown)
+	}
+	return out, err
+}
+
+// locked acquires the complete planned lock set, takes Head, samples the
+// clock once, rechecks the plan without reading through the store, stages
+// and commits. It never closes tx.
+func (w *Writer) locked(ctx context.Context, tx driver.WriteTx, c *call, p *plan) (AttestOutcome, *uncertain, error) {
 	noop, ok := tx.(driver.NoopCommitter)
 	if !ok {
-		return AttestOutcome{}, fmt.Errorf("gateattest: the transaction cannot publish a no-op commit: %w", driver.ErrUnsupported)
+		return AttestOutcome{}, nil, fmt.Errorf("gateattest: the transaction cannot publish a no-op commit: %w", driver.ErrUnsupported)
 	}
 	states, err := tx.Lock(ctx, p.locks)
 	if err != nil {
-		return AttestOutcome{}, err
+		return AttestOutcome{}, nil, err
 	}
 	if len(states) != len(p.locks) {
-		return AttestOutcome{}, errors.New("gateattest: the driver did not acquire the complete lock set")
+		return AttestOutcome{}, nil, errors.New("gateattest: the driver did not acquire the complete lock set")
 	}
 	head, err := tx.Head(ctx)
 	if err != nil {
-		return AttestOutcome{}, err
+		return AttestOutcome{}, nil, err
 	}
 	now := w.ports.Clock().UTC()
 	if now.IsZero() {
-		return AttestOutcome{}, errors.New("gateattest: the clock returned no instant")
+		return AttestOutcome{}, nil, errors.New("gateattest: the clock returned no instant")
 	}
 	locked, err := lockedStates(states)
 	if err != nil {
-		return AttestOutcome{}, err
+		return AttestOutcome{}, nil, err
 	}
 	s, err := w.recheck(ctx, tx, c, p, locked, now)
 	if err != nil {
-		return AttestOutcome{}, err
+		return AttestOutcome{}, nil, err
 	}
 	return w.stage(ctx, tx, noop, c, p, s, head, now)
 }
@@ -814,15 +872,18 @@ func (w *Writer) publish(ctx context.Context, c *call, p *plan) (AttestOutcome, 
 type rechecked struct {
 	caller    Caller
 	node      NodeState
-	instance  gatestate.Instance
-	epoch     epochState
 	admission Admission
 }
 
-// recheck repeats every planning read under the locks: the authority fence
-// state, the gate node, the expectations, the sealed instance, the caller,
-// the call's receipt and the epoch's records, then runs the ordered
-// refusals again. Anything that changed since planning is stale.
+// recheck runs under the locks after Head and reads nothing through the
+// store: the authority fence states come from the acquired locks, the gate
+// node, the subject expectation and the call's receipt from the
+// transaction's own reads, and the sealed instance and the caller are
+// guarded at their planned generations. The ordered refusals then run again
+// on the planned epoch records with the rechecked node and caller. The
+// epoch records themselves are guarded or compare-and-set at their planned
+// generations when they are staged, so a change since planning fails the
+// commit and the attempt replans.
 func (w *Writer) recheck(ctx context.Context, tx driver.WriteTx, c *call, p *plan, locked map[string]driver.LockState, now time.Time) (rechecked, error) {
 	for _, observed := range p.fence {
 		key, err := driver.EncodeLockKey(observed.Key)
@@ -853,12 +914,8 @@ func (w *Writer) recheck(ctx context.Context, tx driver.WriteTx, c *call, p *pla
 	if err := checkExpectations(c, p, node.Revision, subjectRevision, subjectPresent); err != nil {
 		return rechecked{}, err
 	}
-	instance, err := w.ports.Instances.Recheck(ctx, tx, c.gate, p.generation)
-	if err != nil {
+	if err := w.ports.Instances.Recheck(ctx, tx, c.gate, p.generation); err != nil {
 		return rechecked{}, err
-	}
-	if !reflect.DeepEqual(instance, p.instance) {
-		return rechecked{}, fmt.Errorf("%w: the sealed instance changed after planning", ErrStale)
 	}
 	caller, err := w.ports.Principals.Recheck(ctx, tx, p.caller, now)
 	if err != nil {
@@ -877,72 +934,68 @@ func (w *Writer) recheck(ctx context.Context, tx driver.WriteTx, c *call, p *pla
 	if prior != nil {
 		return rechecked{}, fmt.Errorf("%w: the call's receipt appeared after planning", ErrStale)
 	}
-	epoch, err := readEpoch(ctx, p, func(ctx context.Context, key string) (driver.Checkpoint, error) {
-		return w.ports.Storage.Load(ctx, tx, key)
-	})
-	if err != nil {
+	if _, err := epochRefusal(c, p, node, p.instance, p.epoch); err != nil {
 		return rechecked{}, err
 	}
-	if err := w.refuseEpoch(ctx, c, p, node, instance, epoch); err != nil {
-		return rechecked{}, err
-	}
-	if epoch.tallyGen != p.tallyGen {
-		return rechecked{}, fmt.Errorf("%w: the epoch tally changed after planning", ErrStale)
-	}
-	admission, err := admitCaller(c, p, caller, instance, epoch.tally)
+	admission, err := admitCaller(c, p, caller, p.instance, p.epoch.tally)
 	if err != nil {
 		return rechecked{}, err
 	}
 	if admission.RequiresPresence != p.presence {
 		return rechecked{}, fmt.Errorf("%w: the presence requirement changed after planning", ErrStale)
 	}
-	return rechecked{caller: caller, node: node, instance: instance, epoch: epoch, admission: admission}, nil
+	return rechecked{caller: caller, node: node, admission: admission}, nil
 }
 
 // stage consumes the presence proof, stages the observation, its group
 // claim and the tally, evaluates the epoch and, on a terminal outcome,
 // stages the gate node transition and the decision; then it commits behind
-// the publication fence.
-func (w *Writer) stage(ctx context.Context, tx driver.WriteTx, noop driver.NoopCommitter, c *call, p *plan, s rechecked, head model.Revision, now time.Time) (AttestOutcome, error) {
+// the publication fence. It reads nothing through the store: the presence
+// port and the principals port decide from their plans, and every epoch
+// record is staged or guarded at its planned generation.
+func (w *Writer) stage(ctx context.Context, tx driver.WriteTx, noop driver.NoopCommitter, c *call, p *plan, s rechecked, head model.Revision, now time.Time) (AttestOutcome, *uncertain, error) {
 	var presence *PresenceReceipt
 	if s.admission.RequiresPresence {
-		want := p.want
-		want.Caller = s.caller
-		receipt, err := w.ports.Presence.Consume(ctx, tx, c.req.Presence.ChallengeID, want, now)
+		receipt, err := w.ports.Presence.Consume(ctx, tx, p.presencePlan, now)
 		if err != nil {
-			return AttestOutcome{}, err
+			return AttestOutcome{}, nil, err
 		}
 		if err := receipt.Validate(); err != nil {
-			return AttestOutcome{}, fmt.Errorf("gateattest: the presence port returned an invalid receipt: %w", err)
+			return AttestOutcome{}, nil, fmt.Errorf("gateattest: the presence port returned an invalid receipt: %w", err)
 		}
 		receipt = receipt.normalized()
 		presence = &receipt
 	}
+	instance := p.instance
 	actorKey, _ := ActorKey(c.by)
 	receiptRef := ReceiptRef{Method: Method, PrincipalKey: c.principalKey, IdempotencyKey: c.req.IdempotencyKey}
 	observation := Observation{
 		Gate: c.gate, Epoch: c.req.Epoch, Statement: c.req.Statement, Arm: ArmSelf, ActorKey: actorKey,
 		Identity: s.caller.Identity(), Leaves: s.admission.Leaves, Adverse: s.admission.Adverse,
-		Policy: s.instance.Policy, PolicyDigest: s.instance.PolicyDigest, WorkloadCommitment: s.instance.WorkloadCommitment,
+		Policy: instance.Policy, PolicyDigest: instance.PolicyDigest, WorkloadCommitment: instance.WorkloadCommitment,
 		RequestHash: c.hash, Evidence: c.evidence, Presence: presence, SubmittedAt: now, Receipt: receiptRef,
 	}
 	entry, err := EntryOf(observation)
 	if err != nil {
-		return AttestOutcome{}, err
+		return AttestOutcome{}, nil, err
 	}
 
 	// Earlier positive contributions count only while their contributors
 	// are live; vetoes count regardless.
 	var earlier []TallyEntry
-	if s.epoch.tally != nil {
-		earlier = s.epoch.tally.Entries
+	if p.epoch.tally != nil {
+		earlier = p.epoch.tally.Entries
 	}
 	live := make([]bool, len(earlier))
 	tallied := make([]Tallied, 0, len(earlier)+1)
 	for i, e := range earlier {
 		if p.positiveEntry(e) {
-			if live[i], err = w.ports.Principals.Live(ctx, tx, e.Identity, now); err != nil {
-				return AttestOutcome{}, err
+			contributor, ok := p.contributors[e.Key]
+			if !ok {
+				return AttestOutcome{}, nil, fmt.Errorf("gateattest: earlier contributor %q was not planned", e.Key)
+			}
+			if live[i], err = w.ports.Principals.Live(ctx, tx, contributor, now); err != nil {
+				return AttestOutcome{}, nil, err
 			}
 		}
 		tallied = append(tallied, e.Tallied(live[i]))
@@ -950,15 +1003,15 @@ func (w *Writer) stage(ctx context.Context, tx driver.WriteTx, noop driver.NoopC
 	tallied = append(tallied, entry.Tallied(p.positiveEntry(entry)))
 	result, err := Evaluate(p.policy, tallied)
 	if errors.Is(err, ErrSharedDomain) {
-		return AttestOutcome{}, RefusePrecondition(ReasonPolicyUnsupported)
+		return AttestOutcome{}, nil, RefusePrecondition(ReasonPolicyUnsupported)
 	}
 	if err != nil {
-		return AttestOutcome{}, fmt.Errorf("gateattest: evaluate: %w", err)
+		return AttestOutcome{}, nil, fmt.Errorf("gateattest: evaluate: %w", err)
 	}
 
-	tally := Tally{Gate: c.gate, Epoch: c.req.Epoch, Policy: s.instance.Policy, PolicyDigest: s.instance.PolicyDigest, WorkloadCommitment: s.instance.WorkloadCommitment}
-	if s.epoch.tally != nil {
-		tally = *s.epoch.tally
+	tally := Tally{Gate: c.gate, Epoch: c.req.Epoch, Policy: instance.Policy, PolicyDigest: instance.PolicyDigest, WorkloadCommitment: instance.WorkloadCommitment}
+	if p.epoch.tally != nil {
+		tally = *p.epoch.tally
 		tally.Entries = slices.Clone(tally.Entries)
 	}
 	tally.Entries = append(tally.Entries, entry)
@@ -976,18 +1029,18 @@ func (w *Writer) stage(ctx context.Context, tx driver.WriteTx, noop driver.NoopC
 		}
 		from, to, ok := w.ports.Policies.Transition(s.node.Type, action)
 		if !ok || !slices.Contains(from, s.node.Status) {
-			return AttestOutcome{}, fmt.Errorf("gateattest: the gate workflow cannot run %q from %q", action, s.node.Status)
+			return AttestOutcome{}, nil, fmt.Errorf("gateattest: the gate workflow cannot run %q from %q", action, s.node.Status)
 		}
 		revision, err := nextRevision(head)
 		if err != nil {
-			return AttestOutcome{}, err
+			return AttestOutcome{}, nil, err
 		}
 		change, err = w.ports.GateNode.Stage(ctx, tx, NodeTransition{
 			Gate: c.gate, Action: action, From: s.node.Status, To: to, Method: Method, Revision: revision, Now: now,
 			Cause: model.EventCause{Root: c.req.IdempotencyKey, Depth: model.Natural64(0), Chain: []string{}}, Chain: chain,
 		})
 		if err != nil {
-			return AttestOutcome{}, err
+			return AttestOutcome{}, nil, err
 		}
 		entries := tally.Entries
 		observations := make([]DecisionObservation, len(entries))
@@ -1002,22 +1055,22 @@ func (w *Writer) stage(ctx context.Context, tx driver.WriteTx, noop driver.NoopC
 			}
 		}
 		decision = &Decision{
-			Gate: c.gate, Subject: normalizeRef(s.instance.Subject), Action: s.instance.Action, Policy: s.instance.Policy,
-			PolicyDigest: s.instance.PolicyDigest, WorkloadCommitment: s.instance.WorkloadCommitment, Epoch: c.req.Epoch,
+			Gate: c.gate, Subject: normalizeRef(instance.Subject), Action: instance.Action, Policy: instance.Policy,
+			PolicyDigest: instance.PolicyDigest, WorkloadCommitment: instance.WorkloadCommitment, Epoch: c.req.Epoch,
 			Outcome: result.Outcome, GateAction: action, FromStatus: s.node.Status, ToStatus: to, Revision: revision,
 			DecidedAt: now, Observations: observations, Leaves: result.Leaves,
-			Exclusions: decisionExclusions(p.policy, s.instance.Duties), Receipt: receiptRef,
+			Exclusions: decisionExclusions(p.policy, instance.Duties), Receipt: receiptRef,
 		}
 		tally.Settled, tally.DecisionKey = true, p.keys.decision
 		resultRevision, status = revision, to
 		set := model.Changeset{Kind: model.ChangesetWrite, Revision: revision, Changes: []model.ChangeRecord{change.Change}, Chain: chain, Events: change.Events}
 		if err := set.ValidateEvents(); err != nil {
-			return AttestOutcome{}, fmt.Errorf("gateattest: the decision's event plan is invalid: %w", err)
+			return AttestOutcome{}, nil, fmt.Errorf("gateattest: the decision's event plan is invalid: %w", err)
 		}
 	}
 
-	if err := w.stageRecords(ctx, tx, p, s.epoch, observation, tally, decision); err != nil {
-		return AttestOutcome{}, err
+	if err := w.stageRecords(ctx, tx, p, observation, tally, decision); err != nil {
+		return AttestOutcome{}, nil, err
 	}
 	leaves := make([]string, len(s.admission.Leaves))
 	for i, counted := range s.admission.Leaves {
@@ -1032,7 +1085,7 @@ func (w *Writer) stage(ctx context.Context, tx driver.WriteTx, noop driver.NoopC
 	}
 	resultBytes, err := EncodeResult(view)
 	if err != nil {
-		return AttestOutcome{}, err
+		return AttestOutcome{}, nil, err
 	}
 	header := driver.ChangesetHeader{
 		Incarnation: p.incarnation, Kind: model.ChangesetWrite, Time: now, Principal: c.by, Chain: chain,
@@ -1049,10 +1102,10 @@ func (w *Writer) stage(ctx context.Context, tx driver.WriteTx, noop driver.NoopC
 		IdempotencyKey: c.req.IdempotencyKey, Terminal: terminal,
 	})
 	if err != nil {
-		return AttestOutcome{}, fenceRefusal(err)
+		return AttestOutcome{}, nil, fenceRefusal(err)
 	}
 	if isNil(ticket) {
-		return AttestOutcome{}, errors.New("gateattest: the fence port began no admission ticket")
+		return AttestOutcome{}, nil, errors.New("gateattest: the fence port began no admission ticket")
 	}
 	check := &admissionCheck{ticket: ticket}
 	fenced := driver.WithWorkflowScopeAuthority(ctx, check.acquire)
@@ -1063,34 +1116,37 @@ func (w *Writer) stage(ctx context.Context, tx driver.WriteTx, noop driver.NoopC
 			err = driver.ErrIndeterminate{IdempotencyKey: c.req.IdempotencyKey}
 		}
 		if err != nil {
-			return w.unpublished(ctx, c, check, resultBytes, err)
+			return unpublished(check, resultBytes, err)
 		}
 		check.published()
-		return ours, nil
+		return ours, nil, nil
 	}
 	committed, err := noop.CommitNoop(fenced, header)
 	if err != nil {
-		return w.unpublished(ctx, c, check, resultBytes, err)
+		return unpublished(check, resultBytes, err)
 	}
 	check.published()
 	if len(committed.Results) == 1 && bytes.Equal(committed.Results[0].Record, resultBytes) {
-		return ours, nil
+		return ours, nil, nil
 	}
 	// The store answered with an earlier receipt of the same request, which
 	// published nothing of this attempt: replay it.
 	record, revision, err := receiptResult(committed, c.gate)
 	if err != nil {
-		return AttestOutcome{}, err
+		return AttestOutcome{}, nil, err
 	}
-	return AttestOutcome{Result: record, Replayed: true, Revision: revision}, nil
+	return AttestOutcome{Result: record, Replayed: true, Revision: revision}, nil, nil
 }
 
-// stageRecords stages the epoch's checkpoint records: the immutable
-// observation and group claim at generation zero, the tally at the loaded
-// generation, and the decision at generation zero on a terminal outcome or
-// a guard of its absence otherwise. An over-limit tally or decision refuses
-// as tally_full.
-func (w *Writer) stageRecords(ctx context.Context, tx driver.WriteTx, p *plan, epoch epochState, observation Observation, tally Tally, decision *Decision) error {
+// stageRecords stages the epoch's checkpoint records at the generations
+// planning read: the immutable observation and group claim at generation
+// zero, the tally at its planned generation, and the decision at generation
+// zero on a terminal outcome or a guard of its absence otherwise. A record
+// that changed since planning fails the commit with
+// driver.ErrCheckpointConflict and the attempt replans. An over-limit tally
+// or decision refuses as tally_full.
+func (w *Writer) stageRecords(ctx context.Context, tx driver.WriteTx, p *plan, observation Observation, tally Tally, decision *Decision) error {
+	epoch := p.epoch
 	type write struct {
 		key      string
 		expected uint64
@@ -1214,24 +1270,24 @@ func (a *admissionCheck) published() {
 }
 
 // unpublished handles a failed commit. An uncertain outcome is reported to
-// the ticket as indeterminate and resolved through a fresh receipt read; a
-// determinate failure aborts the ticket and returns the fence's refusal or
-// the driver error (conflicts restart the attempt).
-func (w *Writer) unpublished(ctx context.Context, c *call, a *admissionCheck, ours json.RawMessage, err error) (AttestOutcome, error) {
-	if unknown, uncertain := driver.Indeterminate(err); uncertain {
+// the ticket as indeterminate and returned for resolution once the
+// transaction is closed; a determinate failure aborts the ticket and returns
+// the fence's refusal or the driver error (conflicts restart the attempt).
+func unpublished(a *admissionCheck, ours json.RawMessage, err error) (AttestOutcome, *uncertain, error) {
+	if unknown, isUncertain := driver.Indeterminate(err); isUncertain {
 		a.ticket.Indeterminate("commit outcome unknown")
-		return w.resolveUnknown(ctx, c, ours, unknown)
+		return AttestOutcome{}, &uncertain{ours: ours, unknown: unknown}, nil
 	}
 	a.ticket.Aborted()
 	if _, fenceErr := a.state(); fenceErr != nil {
-		return AttestOutcome{}, fenceRefusal(fenceErr)
+		return AttestOutcome{}, nil, fenceRefusal(fenceErr)
 	}
-	return AttestOutcome{}, err
+	return AttestOutcome{}, nil, err
 }
 
 // resolveUnknown reads the call's receipt through a fresh snapshot after an
-// uncertain commit. A receipt of this request is the committed answer;
-// otherwise the outcome stays unknown.
+// uncertain commit, once the write transaction is closed. A receipt of this
+// request is the committed answer; otherwise the outcome stays unknown.
 func (w *Writer) resolveUnknown(ctx context.Context, c *call, ours json.RawMessage, unknown driver.ErrIndeterminate) (AttestOutcome, error) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resolveTimeout)
 	defer cancel()

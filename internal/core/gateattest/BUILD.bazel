@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "gateattest",
     srcs = [
+        "consume.go",
         "deploy.go",
         "doc.go",
         "errors.go",
@@ -30,6 +31,7 @@ go_test(
     name = "gateattest_test",
     size = "small",
     srcs = [
+        "consume_test.go",
         "errors_test.go",
         "evaluate_test.go",
         "node_test.go",

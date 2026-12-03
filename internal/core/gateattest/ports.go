@@ -18,6 +18,19 @@ import (
 // sealed instances, policies, the gate node and the checkpoint plane only
 // through the ports below. The owner composes them from the real leaves;
 // every port is mandatory and there is no permit-all default.
+//
+// V1 forbids store or pool reads inside a write transaction after Lock and
+// Head: on PostgreSQL such a read asks the connection pool for another
+// connection while the writer holds the store-wide write lock. The ports
+// therefore split every protected read in two. A planning call reads before
+// the transaction and records the checkpoint generation of every fact it
+// relied on; the in-transaction call reads nothing, decides from that
+// observation and stages commit-time guards (ExpectCheckpoint) or
+// compare-and-set writes (StageCheckpoint) at the observed generations. A
+// fact that changed in between fails the commit with
+// driver.ErrCheckpointConflict, publishing nothing, and the writer replans.
+// Inside the transaction only the transaction's own reads (it is a
+// driver.Reader) are allowed.
 
 var (
 	// ErrNoPort refuses a composition with a missing port.
@@ -64,6 +77,11 @@ type Caller struct {
 	// Active is false for a zero-authority caller, with a Reason.
 	Active bool
 	Reason string
+	// Observed records, by checkpoint key, the generation of every fact that
+	// decided the caller when the principals port resolved it (zero is an
+	// observed absence). The writer never interprets it: Recheck guards
+	// exactly these generations inside the write transaction.
+	Observed map[string]uint64
 }
 
 // Validate checks a resolved caller. An inactive caller needs only a valid
@@ -71,6 +89,9 @@ type Caller struct {
 func (c Caller) Validate() error {
 	if _, ok := ActorKey(c.Actor); !ok || c.Actor.Validate() != nil {
 		return errors.New("caller actor is not a valid principal")
+	}
+	if err := validateObserved(c.Observed); err != nil {
+		return fmt.Errorf("caller %v", err)
 	}
 	if !c.Active {
 		if !validOpaque(c.Reason, maxOpaqueBytes) {
@@ -218,25 +239,75 @@ func bare(p model.PrincipalRef) bool {
 // Principals resolves and fences the authenticated caller and earlier
 // contributors through the protected principal registry.
 type Principals interface {
-	// Resolve maps the authenticated principal to its Caller at now. The
-	// host's verified credential reaches it through ctx, never through
-	// request params. A zero-authority caller is Active=false with a Reason
-	// and a nil error; storage failures are errors.
+	// Resolve maps the authenticated principal to its Caller at now, before
+	// any write transaction, recording the generation of every deciding fact
+	// in Caller.Observed. The host's verified credential reaches it through
+	// ctx, never through request params. A zero-authority caller is
+	// Active=false with a Reason and a nil error; storage failures are
+	// errors.
 	Resolve(ctx context.Context, by model.PrincipalRef, now time.Time) (Caller, error)
 	// LockRequests returns share read-fact locks on every fact that decides
 	// the caller.
 	LockRequests(caller Caller) ([]driver.LockRequest, error)
-	// Recheck re-resolves the caller inside tx after the writer locked it.
-	// A changed generation returns an error wrapping ErrStale; a caller who
-	// lost authority returns Active=false with a Reason. Otherwise it stages
-	// commit-time guards on every deciding fact and never stages a write.
+	// Recheck runs inside tx after Lock and Head and reads nothing. A caller
+	// resolved inactive, or expired at now, returns Active=false with a
+	// Reason and stages nothing. Otherwise it stages commit-time guards on
+	// exactly caller.Observed and returns the caller; it never stages a
+	// write.
 	Recheck(ctx context.Context, tx driver.WriteTx, caller Caller, now time.Time) (Caller, error)
+	// Contributor resolves, before any write transaction, the current state
+	// of an earlier contributor from its persisted identity, recording the
+	// generation of every deciding fact in Contributor.Observed.
+	Contributor(ctx context.Context, identity Identity, now time.Time) (Contributor, error)
 	// IdentityLockRequests returns share read-fact locks on the facts that
 	// decide an earlier contributor's persisted identity.
 	IdentityLockRequests(identity Identity) ([]driver.LockRequest, error)
-	// Live reports, inside tx under those locks, whether the contributor is
-	// still active and unexpired at now, and guards the facts it read.
-	Live(ctx context.Context, tx driver.WriteTx, identity Identity, now time.Time) (bool, error)
+	// Live runs inside tx after Lock and Head and reads nothing: it stages
+	// commit-time guards on exactly contributor.Observed and reports whether
+	// the contribution is still live at now (active and unexpired).
+	Live(ctx context.Context, tx driver.WriteTx, contributor Contributor, now time.Time) (bool, error)
+}
+
+// Contributor is the planning-time state of an earlier contributor: the
+// persisted identity it was resolved from, whether it still holds
+// authority (Reason says why not), when its authority ends, and the
+// generation of every fact that decided it. Only the principals port
+// interprets Observed.
+type Contributor struct {
+	Identity  Identity
+	Active    bool
+	Reason    string
+	ExpiresAt time.Time
+	Observed  map[string]uint64
+}
+
+// Validate checks a contributor state: a valid identity, a reason exactly
+// when inactive, and valid observed checkpoint keys.
+func (c Contributor) Validate() error {
+	if err := c.Identity.Validate(); err != nil {
+		return fmt.Errorf("contributor identity: %v", err)
+	}
+	if c.Active != (c.Reason == "") || c.Reason != "" && !validOpaque(c.Reason, maxOpaqueBytes) {
+		return errors.New("an inactive contributor, and only an inactive one, states its reason")
+	}
+	if c.Active && c.ExpiresAt.IsZero() {
+		return errors.New("an active contributor states when its authority ends")
+	}
+	if err := validateObserved(c.Observed); err != nil {
+		return fmt.Errorf("contributor %v", err)
+	}
+	return nil
+}
+
+// validateObserved requires every observed fact to be a valid checkpoint
+// key.
+func validateObserved(observed map[string]uint64) error {
+	for key := range observed {
+		if err := driver.ValidateCheckpointKey(key); err != nil {
+			return fmt.Errorf("observed fact %q is not a checkpoint key: %v", key, err)
+		}
+	}
+	return nil
 }
 
 // PresenceGate binds a presence proof to one gate statement.
@@ -300,17 +371,30 @@ func (r PresenceReceipt) normalized() PresenceReceipt {
 	return r
 }
 
+// PresencePlan is the presence port's pre-transaction observation of one
+// challenge consumption. The writer only merges its lock requests (the
+// update lock on the challenge and share locks on the facts its binding
+// names) into its single lock set and hands the plan back to Consume.
+type PresencePlan interface {
+	LockRequests() []driver.LockRequest
+}
+
 // Presence consumes host-issued presence proofs inside the writer's
 // transaction.
 type Presence interface {
-	// LockRequests returns the update lock on the challenge and share locks
-	// on the facts its binding names.
-	LockRequests(challengeID string, want PresenceRequest) ([]driver.LockRequest, error)
-	// Consume verifies, after Head and under those locks, a confirmed,
-	// unconsumed, unexpired challenge bound to exactly want, and stages its
-	// consumed mark to publish atomically with tx's commit. Its typed
+	// Plan runs before the write transaction: it validates the handle,
+	// observes the challenge and the facts its binding names for exactly
+	// want, and records their generations. Its typed human_presence_required
+	// refusals (for example an unknown handle) pass through the writer
+	// unchanged.
+	Plan(ctx context.Context, challengeID string, want PresenceRequest) (PresencePlan, error)
+	// Consume runs inside tx after Lock and Head and reads nothing: it
+	// decides from the plan at now that the challenge is confirmed,
+	// unconsumed, unexpired and bound to exactly the planned request, then
+	// stages the consumed mark at the planned generation and guards on the
+	// planned facts, to publish atomically with tx's commit. Its typed
 	// human_presence_required refusals pass through the writer unchanged.
-	Consume(ctx context.Context, tx driver.WriteTx, challengeID string, want PresenceRequest, now time.Time) (PresenceReceipt, error)
+	Consume(ctx context.Context, tx driver.WriteTx, plan PresencePlan, now time.Time) (PresenceReceipt, error)
 }
 
 // AttestTarget is the host-derived subject of one attest decision. Project
@@ -387,23 +471,36 @@ type Fence interface {
 }
 
 // Instances reads the sealed gate instances the ordinary track writes at
-// subject creation in the checkpoint plane.
+// subject creation in the checkpoint plane. Sealed instances and subject
+// indexes are immutable once written.
 type Instances interface {
 	// LockRequests returns the share read-fact locks on gate's instance.
 	LockRequests(gate model.Ref) ([]driver.LockRequest, error)
-	// Instance reads gate's sealed instance outside any transaction for
-	// planning, with its checkpoint generation (zero when absent).
+	// Instance reads gate's sealed instance before any write transaction,
+	// with its checkpoint generation (zero when absent).
 	Instance(ctx context.Context, gate model.Ref) (gatestate.Instance, uint64, bool, error)
-	// Recheck reloads the instance inside tx under the caller's locks,
-	// requires generation (an error wrapping ErrStale otherwise) and stages
-	// a commit-time guard on it.
-	Recheck(ctx context.Context, tx driver.WriteTx, gate model.Ref, generation uint64) (gatestate.Instance, error)
-	// ForSubject resolves the sealed gate and epoch of one obligated
-	// subject action through the subject index, for planning.
-	ForSubject(ctx context.Context, subject model.Ref, action string) (gate model.Ref, epoch uint64, found bool, err error)
+	// Recheck runs inside tx after Lock and Head and reads nothing: it
+	// stages a commit-time guard that gate's instance is still at
+	// generation.
+	Recheck(ctx context.Context, tx driver.WriteTx, gate model.Ref, generation uint64) error
+	// ForSubject resolves the sealed gate and epoch of one obligated subject
+	// action through the subject index, before any write transaction.
+	ForSubject(ctx context.Context, subject model.Ref, action string) (SubjectGate, bool, error)
 	// SubjectLockRequests returns the share read-fact locks on the subject
 	// index of subject.
 	SubjectLockRequests(subject model.Ref) ([]driver.LockRequest, error)
+	// RecheckSubject runs inside tx after Lock and Head and reads nothing:
+	// it stages a commit-time guard that subject's index is still at
+	// generation.
+	RecheckSubject(ctx context.Context, tx driver.WriteTx, subject model.Ref, generation uint64) error
+}
+
+// SubjectGate is the sealed gate of one obligated subject action as the
+// subject index names it, with the index's checkpoint generation.
+type SubjectGate struct {
+	Gate       model.Ref
+	Epoch      uint64
+	Generation uint64
 }
 
 // Policies resolves sealed policies and gate workflow transitions.
@@ -467,17 +564,16 @@ type GateNode interface {
 }
 
 // Storage is the checkpoint plane under the host-owned gate namespace: lock
-// planning, reads and staged compare-and-set writes that publish atomically
-// with the writer's own commit. It refuses keys outside KeyPrefix.
+// planning, planning reads and staged guards and compare-and-set writes
+// that publish atomically with the writer's own commit. It has no read
+// inside a write transaction. It refuses keys outside KeyPrefix.
 type Storage interface {
 	// LockRequest returns the read-fact lock request of one gate key.
 	LockRequest(key string, mode driver.LockMode) (driver.LockRequest, error)
-	// Peek loads the latest committed checkpoint outside any transaction,
-	// for planning only. Generation zero is an observed absence.
+	// Peek loads the latest committed checkpoint before any write
+	// transaction, for planning only. Generation zero is an observed
+	// absence.
 	Peek(ctx context.Context, key string) (driver.Checkpoint, error)
-	// Load loads the latest committed checkpoint inside tx after the caller
-	// locked key. It stages nothing.
-	Load(ctx context.Context, tx driver.WriteTx, key string) (driver.Checkpoint, error)
 	// Expect stages a commit-time guard that key is still at generation.
 	Expect(ctx context.Context, tx driver.WriteTx, key string, generation uint64) error
 	// Stage stages a compare-and-set of key from expected to expected+1

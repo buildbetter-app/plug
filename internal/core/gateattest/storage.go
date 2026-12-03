@@ -8,10 +8,11 @@ import (
 )
 
 // CheckpointStorage is the production Storage port: the store's checkpoint
-// plane under the host-owned gate namespace. Reads go through the store's
-// committed checkpoint view; guards and compare-and-set writes are staged on
-// the caller's write transaction and publish atomically with its Commit or
-// CommitNoop. It never commits, rolls back or locks by itself.
+// plane under the host-owned gate namespace. Planning reads go through the
+// store's committed checkpoint view before any write transaction; guards
+// and compare-and-set writes are staged on the caller's write transaction
+// and publish atomically with its Commit or CommitNoop. It never reads
+// inside a transaction, and never commits, rolls back or locks by itself.
 //
 // Every key must be a canonical key under KeyPrefix. A staged write must
 // additionally name one of this track's record families (tally, observation,
@@ -51,27 +52,14 @@ func (s *CheckpointStorage) LockRequest(key string, mode driver.LockMode) (drive
 	return FactLock(key, mode)
 }
 
-// Peek loads the latest committed checkpoint of key outside any transaction.
-// The value is a planning hint only: the writer reloads it under its lock.
+// Peek loads the latest committed checkpoint of key before any write
+// transaction. A caller that relies on the value locks the key's read fact
+// and guards (Expect) or compare-and-sets (Stage) the peeked generation in
+// its transaction, so a change in between fails the commit and publishes
+// nothing. There is deliberately no read inside a write transaction: V1
+// forbids store reads after Lock and Head.
 func (s *CheckpointStorage) Peek(ctx context.Context, key string) (driver.Checkpoint, error) {
 	if err := s.ready(); err != nil {
-		return driver.Checkpoint{}, err
-	}
-	if err := gateKey(key); err != nil {
-		return driver.Checkpoint{}, err
-	}
-	return s.store.LoadCheckpoint(ctx, key)
-}
-
-// Load loads the latest committed checkpoint of key after the caller locked
-// its read fact in tx. Every writer of a gate key holds that key's update
-// lock until it commits, so the loaded generation cannot change before tx
-// ends. Load stages nothing; Expect or Stage guards the generation at commit.
-func (s *CheckpointStorage) Load(ctx context.Context, tx driver.WriteTx, key string) (driver.Checkpoint, error) {
-	if err := s.ready(); err != nil {
-		return driver.Checkpoint{}, err
-	}
-	if _, _, err := checkpointTx(tx); err != nil {
 		return driver.Checkpoint{}, err
 	}
 	if err := gateKey(key); err != nil {
