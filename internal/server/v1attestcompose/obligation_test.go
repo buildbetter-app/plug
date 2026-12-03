@@ -14,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/gateattest"
 	"github.com/buildbetter-app/plugs/internal/core/gatestate"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/principal"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -547,7 +548,11 @@ func TestObligationHookConsumesTheExactDecisionOnceOnBothEngines(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		consumer, err := gateattest.NewDecisionConsumer(gateattest.ConsumerPorts{Storage: storage, Instances: instances, Principals: principals, Clock: b.clock.Now})
+		policies, err := NewPolicies(PolicySource{Layer: freshV1Layer(t), Document: edition2.V1ExtensionDocument(), Pins: V1PolicyPins()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumer, err := gateattest.NewDecisionConsumer(gateattest.ConsumerPorts{Storage: storage, Instances: instances, Principals: principals, Policies: policies, Clock: b.clock.Now})
 		if err != nil {
 			t.Fatal(err)
 		}
