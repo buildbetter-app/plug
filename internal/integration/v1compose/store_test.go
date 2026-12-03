@@ -225,6 +225,13 @@ type instrStore struct {
 	faults     []string
 	// acknowledged counts deliberate violations provoked by a control.
 	acknowledged int
+	// slow is the fence defect probe's read delay (slowAfterCommit): the
+	// request identity it applies to, the delay, whether one of that
+	// request's write transactions has committed, and the delayed calls.
+	slowRequest string
+	slowDelay   time.Duration
+	slowActive  bool
+	slowed      []storeCall
 }
 
 func newInstrStore(t *testing.T, inner driver.Store) *instrStore {
@@ -330,7 +337,37 @@ func (s *instrStore) end(id uint64, outcome string) {
 		tx.Outcome = outcome
 		s.done = append(s.done, *tx)
 		delete(s.open, id)
+		if outcome == "committed" && tx.Request != "" && tx.Request == s.slowRequest {
+			s.slowActive = true
+		}
 	}
+}
+
+// slowAfterCommit arms the fence defect probe's read delay for one request
+// identity: once a write transaction of request has committed, every later
+// LoadCheckpoint carrying request waits delay, or returns its context's
+// error when the context ends first, as a store whose reads outlast the
+// caller's deadline does. The request's own reads before its commit are
+// untouched. An empty request disarms it; it returns the calls it delayed.
+func (s *instrStore) slowAfterCommit(request string, delay time.Duration) []storeCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slowed := s.slowed
+	s.slowRequest, s.slowDelay, s.slowActive, s.slowed = request, delay, false, nil
+	return slowed
+}
+
+// slowFor returns the armed delay when ctx carries the slowed request after
+// its commit, and records the call.
+func (s *instrStore) slowFor(ctx context.Context, op string) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	request := publication.RequestFrom(ctx)
+	if !s.slowActive || request == "" || request != s.slowRequest {
+		return 0
+	}
+	s.slowed = append(s.slowed, storeCall{Op: op, Request: request, Connection: publication.ConnectionFrom(ctx)})
+	return s.slowDelay
 }
 
 // armIndeterminate makes the next commit of a transaction whose staged keys
@@ -518,6 +555,15 @@ func (s *instrStore) FinalizeResponse(ctx context.Context, lease driver.ActiveLe
 func (s *instrStore) LoadCheckpoint(ctx context.Context, key string) (driver.Checkpoint, error) {
 	if err := s.enter(ctx, "LoadCheckpoint"); err != nil {
 		return driver.Checkpoint{}, err
+	}
+	if delay := s.slowFor(ctx, "LoadCheckpoint"); delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return driver.Checkpoint{}, ctx.Err()
+		}
 	}
 	return s.fullStore.LoadCheckpoint(ctx, key)
 }

@@ -8,6 +8,7 @@ internal/integration/v1compose/c5_covered_refusal_test.go
 internal/integration/v1compose/c6_no_tx_store_reads_test.go
 internal/integration/v1compose/client_test.go
 internal/integration/v1compose/engine_test.go
+internal/integration/v1compose/fence_defect_p1_test.go
 internal/integration/v1compose/fh1_profile_i_test.go
 internal/integration/v1compose/fh2_profile_l_test.go
 internal/integration/v1compose/fh3_profile_n_test.go
