@@ -1,0 +1,68 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# Provisional V1 composition of the gate.attest writer ports with the real V1
+# leaves (ledger issue 0000000011). The deps cover every adapter of the
+# package design: ordinary (gatestate, edition-2), authority (authz, authzrpc,
+# authzfixed), presence (principal, presence, authn), fence (publication) and
+# the attestation track (gateattest).
+go_library(
+    name = "v1attestcompose",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    importpath = "github.com/buildbetter-app/plugs/internal/server/v1attestcompose",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology/edition2",
+        "//internal/core/pipeline",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/plugins/authzfixed",
+        "//internal/server/authn",
+        "//internal/server/authzrpc",
+        "//internal/storage/driver",
+    ],
+)
+
+# Unit tests. The store-backed tests run on a disposable file SQLite store and
+# on a disposable PostgreSQL container that each top-level store test starts
+# with the run label PLUG_TEST_CONTAINER_LABEL (injected by the local-bazel
+# wrapper) and removes by its exact name. Both engines are mandatory.
+go_test(
+    name = "v1attestcompose_test",
+    size = "large",
+    srcs = glob(["*_test.go"]),
+    embed = [":v1attestcompose"],
+    tags = [
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/core/authz",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology/edition2",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/server/authzrpc",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

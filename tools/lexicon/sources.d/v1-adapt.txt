@@ -1,1 +1,5 @@
+internal/server/v1attestcompose/BUILD.bazel
 internal/server/v1attestcompose/README.md
+internal/server/v1attestcompose/doc.go
+internal/server/v1attestcompose/policies.go
+internal/server/v1attestcompose/policies_test.go
