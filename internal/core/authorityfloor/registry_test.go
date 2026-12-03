@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -254,22 +256,40 @@ func TestCloseBindsTheExactFinalFloor(t *testing.T) {
 		m.add(entry)
 	}
 	base := m.closeRequest("close-1", ownerA, term.Term, 2)
+	// Each value the close binds is checked on its own.
 	mutations := map[string]func(*CloseRequest){
 		"sequence low":     func(r *CloseRequest) { r.Sequence = 1 },
 		"sequence high":    func(r *CloseRequest) { r.Sequence = 3 },
 		"chain":            func(r *CloseRequest) { r.Chain = m.entries[0].Chain },
 		"root":             func(r *CloseRequest) { r.Root = FloorRoot(instA, m.entries[:1]) },
-		"missing entry":    func(r *CloseRequest) { r.Entries = r.Entries[:1] },
-		"extra entry":      func(r *CloseRequest) { r.Entries = append(r.Entries, m.next(term.Term, 3, "key-3")) },
-		"journal order":    func(r *CloseRequest) { r.Entries[0], r.Entries[1] = r.Entries[1], r.Entries[0] },
-		"entry field":      func(r *CloseRequest) { r.Entries[1].Lifetime = "session" },
-		"entry receipt":    func(r *CloseRequest) { r.Entries[0].Receipt = digestOf("other") },
-		"no entries":       func(r *CloseRequest) { r.Entries = nil },
-		"root and entries": func(r *CloseRequest) { r.Entries = r.Entries[:1]; r.Root = FloorRoot(instA, r.Entries) },
+		"entry count low":  func(r *CloseRequest) { r.Entries = 1 },
+		"entry count high": func(r *CloseRequest) { r.Entries = 3 },
+		"no entry count":   func(r *CloseRequest) { r.Entries = 0 },
+		"root and count":   func(r *CloseRequest) { r.Root, r.Entries = FloorRoot(instA, m.entries[:1]), 1 },
+	}
+	// The close of a caller whose floor differs from the registry's in one
+	// entry's content, the journal order or the length (its chain, root and
+	// count derived from that floor) is refused too.
+	divergent := map[string]func([]FloorEntry) []FloorEntry{
+		"missing entry": func(e []FloorEntry) []FloorEntry { return e[:1] },
+		"extra entry":   func(e []FloorEntry) []FloorEntry { return append(e, m.next(term.Term, 3, "key-3")) },
+		"journal order": func(e []FloorEntry) []FloorEntry { e[0], e[1] = e[1], e[0]; return e },
+		"entry field":   func(e []FloorEntry) []FloorEntry { e[1].Lifetime = "session"; return e },
+		"entry receipt": func(e []FloorEntry) []FloorEntry { e[0].Receipt = digestOf("other"); return e },
+		"no entries":    func([]FloorEntry) []FloorEntry { return nil },
+	}
+	for name, floor := range divergent {
+		mutations["floor with "+name] = func(r *CloseRequest) {
+			*r = closeOf(instA, r.OperationID, r.Owner, r.Term, r.Sequence, floor(append([]FloorEntry(nil), m.entries...)))
+		}
+	}
+	// Derived from the registry's own floor, the same derivation is exactly
+	// the binding close.
+	if derived := closeOf(instA, base.OperationID, ownerA, term.Term, 2, m.entries); derived != base {
+		t.Fatalf("the close derived from the floor %+v differs from %+v", derived, base)
 	}
 	for name, mutate := range mutations {
 		request := base
-		request.Entries = append([]FloorEntry(nil), base.Entries...)
 		request.OperationID = "close-" + strings.ReplaceAll(name, " ", "-")
 		mutate(&request)
 		_, err := f.client.CloseTerm(ctx, request)
@@ -313,6 +333,97 @@ func TestCloseBindsTheExactFinalFloor(t *testing.T) {
 	again.OperationID = "close-again"
 	_, err = f.client.CloseTerm(ctx, again)
 	wantErr(t, err, ErrForeign)
+}
+
+// TestCloseSealsAFloorBeyondTheOldRequestLimit seals a term whose floor
+// holds more owner-shaped entries than a close that listed the floor could
+// carry within MaxRequestBytes (about 2,535). The entries are appended
+// directly on the registry; the close, its replay and the next term's close
+// go through the real loopback client. The close request is the same size
+// at any floor size.
+//
+// Every append makes the registry read its whole floor to recompute the
+// root, so building the floor costs time quadratic in its size, and the race
+// detector slows those reads several fold. With -race the floor is therefore
+// 600 entries whose stop ID, key, lifetime and receipt fields are at the
+// registry's field limit; listing it exceeds the request limit too.
+func TestCloseSealsAFloorBeyondTheOldRequestLimit(t *testing.T) {
+	t.Parallel()
+	f := newFixtureIn(t, fastDir(t))
+	ctx := context.Background()
+	term := f.open(openRequest(instA, "open-1", 0))
+	m := newModel(instA)
+	floor, nextEntry := 3000, m.nextStop
+	if raceDetector {
+		floor, nextEntry = 600, m.nextWide
+	}
+	for i := 1; i <= floor; i++ {
+		entry := nextEntry(term.Term, uint64(i), fmt.Sprintf("large-%d", i))
+		if _, err := f.registry.AppendStop(ctx, appendRequest(instA, fmt.Sprintf("append-%d", i), ownerA, entry)); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+		m.add(entry)
+	}
+	// Listing this floor alone exceeds the request limit.
+	listed, err := json.Marshal(m.entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) <= MaxRequestBytes {
+		t.Fatalf("the listed floor is %d bytes, not beyond the %d-byte request limit", len(listed), MaxRequestBytes)
+	}
+	request := m.closeRequest("close-1", ownerA, term.Term, uint64(floor))
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) > 1024 {
+		t.Fatalf("the close request is %d bytes", len(body))
+	}
+	// A close that misses only the last entry is refused at this size too.
+	for name, mutate := range map[string]func(*CloseRequest){
+		"entry count": func(r *CloseRequest) { r.Entries = floor - 1 },
+		"floor": func(r *CloseRequest) {
+			*r = closeOf(instA, r.OperationID, ownerA, term.Term, uint64(floor-1), m.entries[:floor-1])
+		},
+	} {
+		short := request
+		short.OperationID = "close-short-" + strings.ReplaceAll(name, " ", "-")
+		mutate(&short)
+		_, err := f.client.CloseTerm(ctx, short)
+		wantErr(t, err, ErrConflict)
+	}
+	seal := f.closeTerm(request)
+	if seal.Status != StatusClosed || seal.Term != term.Term || seal.Sequence != uint64(floor) || seal.Chain != m.chain() ||
+		seal.Root != m.root() || seal.Entries != floor || seal.Operation != "close-1" || seal.Owner != ownerA {
+		t.Fatalf("seal %+v", seal)
+	}
+	if replay := f.closeTerm(request); replay != seal {
+		t.Fatalf("close replay %+v, want %+v", replay, seal)
+	}
+	again := request
+	again.OperationID = "close-again"
+	_, err = f.client.CloseTerm(ctx, again)
+	wantErr(t, err, ErrForeign)
+	// The complete floor reads back, verifies from genesis and matches the
+	// seal.
+	state := f.read(instA)
+	if state.Current != seal || !sameEntries(state.Entries, m.entries) {
+		t.Fatalf("current read %+v (%d entries), want the seal %+v", state.Current, len(state.Entries), seal)
+	}
+
+	// The next term carries the floor and closes the same way.
+	next := f.open(openRequest(instA, "open-2", term.Term))
+	if next.Term != 2 || next.Entries != floor || next.Chain != m.chain() || next.Root != m.root() {
+		t.Fatalf("second term %+v", next)
+	}
+	entry := nextEntry(next.Term, 1, "large-next")
+	f.appendEntry(appendRequest(instA, "append-next", ownerA, entry))
+	m.add(entry)
+	second := f.closeTerm(m.closeRequest("close-2", ownerA, next.Term, 1))
+	if second.Term != 2 || second.Sequence != 1 || second.Entries != floor+1 || second.Chain != m.chain() || second.Root != m.root() {
+		t.Fatalf("second seal %+v", second)
+	}
 }
 
 func TestANewTermCarriesTheFloor(t *testing.T) {
@@ -553,6 +664,13 @@ func TestRequestsAreValidated(t *testing.T) {
 	closeBad = m.closeRequest("close", ownerA, 0, 0)
 	_, err = f.client.CloseTerm(ctx, closeBad)
 	wantErr(t, err, ErrInvalid)
+	closeBad = m.closeRequest("close", ownerA, term.Term, 0)
+	closeBad.Entries = -1
+	_, err = f.client.CloseTerm(ctx, closeBad)
+	wantErr(t, err, ErrInvalid)
+	if state := f.read(instA); state.Current.Status != StatusOpen {
+		t.Fatalf("an invalid close sealed the term: %+v", state.Current)
+	}
 	_, err = f.registry.ReadCurrent(ctx, "")
 	wantErr(t, err, ErrInvalid)
 	_, err = f.registry.ReadCurrentNonce(ctx, instA, "not-hex-at-all-zz")

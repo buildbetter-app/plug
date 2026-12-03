@@ -13,6 +13,9 @@ go_library(
 
 go_test(
     name = "authorityfloor_test",
+    # The large-floor close test appends 3,000 durable entries; on a loaded
+    # host that alone can approach the medium timeout.
+    size = "large",
     srcs = glob(["*_test.go"]),
     embed = [":authorityfloor"],
     deps = ["//internal/core/publication"],

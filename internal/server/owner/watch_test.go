@@ -121,7 +121,7 @@ func (r *memoryRegistry) CloseTerm(_ context.Context, request authorityfloor.Clo
 	}
 	closed := r.current
 	closed.Status, closed.Operation = authorityfloor.StatusClosed, request.OperationID
-	closed.Sequence, closed.Chain, closed.Root, closed.Entries = request.Sequence, request.Chain, request.Root, len(request.Entries)
+	closed.Sequence, closed.Chain, closed.Root, closed.Entries = request.Sequence, request.Chain, request.Root, len(r.entries)
 	r.current = r.signer.SignTerm(closed)
 	return r.current, nil
 }
