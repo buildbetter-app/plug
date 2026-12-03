@@ -28,10 +28,12 @@ import (
 //
 //   - release: the author's guarded release create (artifact_digest set) is
 //     one changeset holding the release and its generated review gate. The
-//     labelled readback through the checkpoint plane shows one sealed gate
-//     (the subject index binds deploy to it), the protected review_gate
-//     edge, epoch 1, the recomputed workload commitment and the single
-//     creator duty, and no attestation record and no presence ceremony;
+//     subject's public image, read back from the store, holds exactly one
+//     link: review_gate to the gate (vcRelease). The labelled readback
+//     through the checkpoint plane shows one sealed gate (the subject index
+//     binds deploy to it), epoch 1, the recomputed workload commitment and
+//     the single creator duty, and no attestation record and no presence
+//     ceremony;
 //   - step-up: the reviewer's auth.stepUp.begin binds the exact gate.attest
 //     approve request (the method, the gate, epoch 1, statement approve, the
 //     sealed policy digest and workload commitment, the call's idempotency
@@ -157,7 +159,7 @@ func vcRunAttestDecision(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v
 			t.Fatalf("release: gate %s epoch %d already holds attestation records: tally %t, %d observations, %d groups, decision %t, consumption %t",
 				rel.Gate, vcSealedEpoch, none.Tally.Present(), len(none.Observations), len(none.Groups), none.Decision.Present(), none.Consumption.Present())
 		}
-		c.Note("attest-decision-sealed", map[string]any{"subject": rel.Subject, "gate": rel.Gate, "edge": edition2.V1ReviewRelation,
+		c.Note("attest-decision-sealed", map[string]any{"subject": rel.Subject, "gate": rel.Gate, "edgeReadback": "attest-release-subject-readback",
 			"epoch": sealed.Epoch, "policy": sealed.Policy, "policyDigest": sealed.PolicyDigest, "workloadCommitment": sealed.WorkloadCommitment,
 			"duties": sealed.Duties, "creationRevision": sealed.CreationRevision})
 	})

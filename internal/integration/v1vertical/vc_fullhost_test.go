@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -432,6 +433,7 @@ func (fx *vcFullHost) compose(ctx context.Context, bc v1host.BindContext, config
 	bc.Recorder.RecordNote(bc.Cell, "v1-fullhost-bind", map[string]any{
 		"event": bc.Event, "generation": bc.Generation, "profile": app.Profile(), "layerDigest": app.Layer().Layer.Digest,
 		"term": term.Term, "installation": vcInstallation, "floorRegistry": fx.floor.id, "attest": attest != nil,
+		"floorProcess":  map[string]any{"pid": fx.floor.cmd.Process.Pid, "testPid": os.Getpid(), "listen": fx.floor.addr},
 		"countingStore": fx.opts.CountStore, "hostClock": fx.opts.HostClock,
 	})
 	return v1host.Composed{
@@ -530,10 +532,27 @@ func (i *vcIssuer) Issue(ctx context.Context, spec v1host.PrincipalSpec, _ time.
 	if err != nil {
 		return nil, fmt.Errorf("issue %s: %w", spec.Role, err)
 	}
+	if err := vcIssuedActor(spec.Principal, issued.Credential); err != nil {
+		return nil, fmt.Errorf("issue %s: %w", spec.Role, err)
+	}
 	fx.mu.Lock()
 	id.token, id.credential = issued.Token, issued.Credential
 	fx.mu.Unlock()
 	return v1host.NewCredential(spec.Role, spec.Principal, issued.Token)
+}
+
+// vcIssuedActor requires that the real issuer bound the actor the host
+// expects for the role, sponsor included, so the harness's role and
+// principal labels describe the credential the server will authenticate.
+func vcIssuedActor(want model.PrincipalRef, credential principal.Credential) error {
+	got := credential.Actor
+	if got.Sponsor == nil && credential.Sponsor != nil {
+		got.Sponsor = credential.Sponsor
+	}
+	if !samePrincipal(got, want) {
+		return fmt.Errorf("the issuer bound actor %s:%s (sponsored %t), want %s:%s", got.Kind, got.ID, got.Sponsor != nil, want.Kind, want.ID)
+	}
+	return nil
 }
 
 // ReissueOnReopen selects whether a cold Reopen issues fresh credentials
@@ -591,6 +610,9 @@ func (fx *vcFullHost) Reissue(ctx context.Context, rec *v1host.Recorder, role st
 	})
 	if err != nil {
 		return nil, err
+	}
+	if err := vcIssuedActor(fx.Host.Principal(role), issued.Credential); err != nil {
+		return nil, fmt.Errorf("reissue %s: %w", role, err)
 	}
 	fx.mu.Lock()
 	id.token, id.credential = issued.Token, issued.Credential
@@ -666,6 +688,8 @@ func (w *vcWatch) open(ctx context.Context, req v1host.WatchRequest, params map[
 		}
 		x := w.client.Call(ctx, req.Cell, step, req.Credential, "event.subscribe", params, v1host.Meta{})
 		if vcTransient(x) && attempt < 5 {
+			w.rec.RecordNote(req.Cell, "watch-open-retried", map[string]any{"step": step, "attempt": attempt, "on": "subscribe",
+				"code": x.ErrorCode, "httpStatus": x.HTTPStatus})
 			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
 			continue
 		}
@@ -681,6 +705,8 @@ func (w *vcWatch) open(ctx context.Context, req v1host.WatchRequest, params map[
 		stream, err := w.attach(ctx, req, opened.SubscriptionID)
 		var refused *vcWatchRefused
 		if errors.As(err, &refused) && refused.Status == http.StatusServiceUnavailable && attempt < 5 {
+			w.rec.RecordNote(req.Cell, "watch-open-retried", map[string]any{"step": step, "attempt": attempt, "on": "attach",
+				"httpStatus": refused.Status, "bodySHA256": vcSHA256(refused.Body)})
 			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
 			continue
 		}

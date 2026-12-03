@@ -34,10 +34,8 @@ type vcCell struct {
 	run    cellBody
 }
 
-// vcCells are the brief 80 public-wire cells. V-REL-receipt-watch is the
-// matrix cell (C18) that carries brief 80's gate.attest write receipt of
-// V-REL: the v1host recorder holds no NOT_RUN step inside a PASS cell, so
-// the receipt is its own cell and V-REL-q4-q5-q6 runs without it.
+// vcCells are the brief 80 public-wire cells, the V cells of matrix
+// revision 2, all on the full Profile I host with the real attest adapters.
 // V-AUDIT-static makes no public exchange and is TestVAuditStatic.
 func vcCells() []vcCell {
 	return []vcCell{
@@ -47,8 +45,7 @@ func vcCells() []vcCell {
 		{id: "V-ATTEST-deploy", attest: true, run: vcRunAttestDeploy},
 		{id: "V-ATTEST-veto", attest: true, run: vcRunAttestVeto},
 		{id: "V-STOP-orderings-protected", attest: true, run: vcRunStopOrderingsProtected},
-		{id: "V-REL-q4-q5-q6", run: vcRunRelQ4Q5Q6},
-		{id: "V-REL-receipt-watch", attest: true, run: vcRunRelReceiptWatch},
+		{id: "V-REL-q4-q5-q6", attest: true, run: vcRunRelQ4Q5Q6},
 	}
 }
 
@@ -89,13 +86,16 @@ func vcSHA256(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// vcTransient reports a retryable unavailability that reached no write: an
-// authn_unavailable (HTTP 503, before any handler), an authz_unavailable
-// (the authorization chain's evaluation budget elapsed on a loaded host), or
-// a busy (HTTP 503: the transport's concurrency limit or a busy driver). A
-// busy whose details report an unknown commit outcome is never transient:
-// the commit may have published (the owner latches pending reconciliation).
-// vcRetry proves each transient attempt wrote nothing.
+// vcTransient reports a retryable unavailability: an authn_unavailable
+// (HTTP 503, refused at admission before any handler), an authz_unavailable
+// (HTTP 200: the authorization chain could not decide in time, typically its
+// evaluation budget on this loaded host; the code is a catch-all, so a
+// persistent cause still fails after the bounded retries), or a busy (HTTP
+// 503: on the owner host, the release fence refused to admit the response,
+// for example its admission budget elapsed). A busy can follow a committed
+// write: vcRetry's zero-write proof then fails the cell rather than retry.
+// A busy whose details report an unknown commit outcome is never transient
+// (the owner latches pending reconciliation).
 func vcTransient(x v1host.Exchange) bool {
 	if x.Error == nil || !x.Error.Data.Retryable {
 		return false
@@ -125,7 +125,8 @@ func vcRetry(t *testing.T, s session, label string, call func(step string) v1hos
 			return x
 		}
 		v1host.RequireZeroWrite(t, step, before, s.digest(t, step, "transient-after"))
-		s.c.Note("transient-unavailable", map[string]any{"step": step, "attempt": attempt, "code": x.ErrorCode, "httpStatus": x.HTTPStatus})
+		s.c.Note("transient-unavailable", map[string]any{"step": step, "attempt": attempt, "code": x.ErrorCode, "httpStatus": x.HTTPStatus,
+			"hint": x.Error.Data.Hint, "traceId": x.Error.Data.TraceID})
 		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
 	}
 }
@@ -176,6 +177,7 @@ func (fx *vcFullHost) waitWriteEnd(t *testing.T, mark uint64, route, digest stri
 // no floor call inside the window, records the window and returns it.
 func (fx *vcFullHost) releaseWindow(t *testing.T, rec *v1host.Recorder, c *v1host.Cell, step, kind string, mark uint64, route, digest string, wireSeq int) vcWindow {
 	t.Helper()
+	fx.requireCountStore(t, step)
 	events := fx.waitWriteEnd(t, mark, route, digest)
 	w := vcWindow{Step: step, Case: kind, Route: route, Digest: digest, WireSeq: wireSeq}
 	start, end := -1, -1
@@ -245,10 +247,24 @@ func (fx *vcFullHost) releasedFrame(t *testing.T, rec *v1host.Recorder, c *v1hos
 	return fx.releaseWindow(t, rec, c, step, "watch-frame", mark, owner.RouteWatch, vcSHA256(append(append([]byte(nil), frame.Bytes...), '\n')), 0)
 }
 
-// requireReadOnly requires that the store events of the request stream of
-// w are reads only (read_open, checkpoint_load).
+// requireCountStore fails a release-window or dispatch check on a fixture
+// without the counting store: without it the trace holds no store events and
+// "no store write" would hold for any behavior.
+func (fx *vcFullHost) requireCountStore(t *testing.T, step string) {
+	t.Helper()
+	if !fx.opts.CountStore {
+		t.Fatalf("%s: release-window checks need vcOptions.CountStore (the store instrument)", step)
+	}
+}
+
+// requireReadOnly requires that the request stream of w made store calls
+// and that they are reads only (read_open, checkpoint_load). An empty
+// stream fails: the request's store calls must be attributed to prove it.
 func requireReadOnly(t *testing.T, step string, w vcWindow) {
 	t.Helper()
+	if len(w.Request) == 0 {
+		t.Fatalf("%s: the read request %s made no attributed store call, so its reads cannot be shown", step, w.Stream)
+	}
 	for _, kind := range w.Request {
 		if vcWriteKinds[kind] {
 			t.Fatalf("%s: the read request %s made a store write %q", step, w.Stream, kind)
@@ -262,6 +278,17 @@ func requireReadOnly(t *testing.T, step string, w vcWindow) {
 // (wire.jsonl sequence).
 func (fx *vcFullHost) allReleased(t *testing.T, rec *v1host.Recorder, c *v1host.Cell, step string, mark uint64, wireFrom int) int {
 	t.Helper()
+	return fx.allReleasedWindows(t, rec, c, step, mark, wireFrom, false)
+}
+
+// allReleasedWindows is allReleased that, with windows set, also records the
+// release window of every dispatch (trace-windows.jsonl) and requires each
+// to hold no store write and no floor call. Use it only in a cell whose
+// requests run one at a time: a concurrent write would fall inside another
+// request's window.
+func (fx *vcFullHost) allReleasedWindows(t *testing.T, rec *v1host.Recorder, c *v1host.Cell, step string, mark uint64, wireFrom int, windows bool) int {
+	t.Helper()
+	fx.requireCountStore(t, step)
 	events := fx.trace.Since(mark)
 	var requests, methods []string
 	for _, event := range events {
@@ -288,9 +315,60 @@ func (fx *vcFullHost) allReleased(t *testing.T, rec *v1host.Recorder, c *v1host.
 		if !subsequenceOf(order, publication.EventStage, publication.EventAdmit, publication.EventWriteBegin, publication.EventWriteEnd) {
 			t.Fatalf("%s: dispatch %d (%s) was not released through the owner fence: %s", step, i+1, methods[i], strings.Join(order, ","))
 		}
+		if windows {
+			fx.dispatchWindow(t, rec, c, fmt.Sprintf("%s/%d", step, i+1), methods[i], events, request)
+		}
 	}
-	c.Note("all-dispatches-released", map[string]any{"step": step, "dispatches": len(requests), "methods": methods})
+	c.Note("all-dispatches-released", map[string]any{"step": step, "dispatches": len(requests), "methods": methods, "windows": windows})
 	return len(requests)
+}
+
+// dispatchWindow records the release window of one dispatched request (its
+// rpc frame, stage to write_end) and requires no store write and no floor
+// call inside it.
+func (fx *vcFullHost) dispatchWindow(t *testing.T, rec *v1host.Recorder, c *v1host.Cell, step, method string, events []publication.Event, request string) {
+	t.Helper()
+	w := vcWindow{Step: step, Case: method, Route: owner.RouteRPC, Stream: request}
+	start, end := -1, -1
+	for i, event := range events {
+		if event.Source != publication.SourceFence || event.Route != owner.RouteRPC || event.Stream != request {
+			continue
+		}
+		switch event.Kind {
+		case publication.EventStage:
+			if start < 0 {
+				start, w.Sequence, w.Digest = i, event.Sequence, event.Digest
+			}
+		case publication.EventWriteEnd:
+			end = i
+		}
+	}
+	if start < 0 || end < start {
+		t.Fatalf("%s: no release window for dispatch %s (%s)", step, request, method)
+	}
+	w.Events = append([]publication.Event(nil), events[start:end+1]...)
+	for _, event := range w.Events {
+		switch {
+		case event.Source == publication.SourceFence && event.Route == owner.RouteRPC && event.Stream == request:
+			w.Order = append(w.Order, event.Kind)
+			if event.Kind == publication.EventAdmit {
+				w.AdmitWait = event.WaitNanos
+			}
+		case event.Source == publication.SourceStore && vcWriteKinds[event.Kind]:
+			w.StoreWrite++
+		case event.Source == publication.SourceFloor:
+			w.FloorCalls++
+		}
+	}
+	for _, event := range events {
+		if event.Source == publication.SourceStore && event.Stream == request {
+			w.Request = append(w.Request, event.Kind)
+		}
+	}
+	rec.Append(vcTraceWindowsFile, map[string]any{"cell": c.ID(), "window": w})
+	if w.StoreWrite != 0 || w.FloorCalls != 0 {
+		t.Fatalf("%s: the release window of %s (%s) holds %d store writes and %d floor calls", step, request, method, w.StoreWrite, w.FloorCalls)
+	}
 }
 
 // subsequenceOf reports whether want appears in got in order.

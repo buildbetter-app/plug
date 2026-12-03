@@ -222,7 +222,8 @@ var vcAuditAllowlist = []vcAuditAllow{
 	{Rule: "A2-writer-without-authorizer", File: "internal/server/v1compose/profile_n.go", Decl: "NewProfileN", Max: 1,
 		Why: "Profile N is by design the ordinary leaf's stock no-authorizer binding (brief 61; the NHost doc in profile_n.go: no authorizer, " +
 			"no V1 extension, no presence route, no owner term and no fence, so every refusal comes from the Writer's own protection). " +
-			"It binds only rpc.BindService and its registry gate refuses writes. The V cells run on Profile I, whose Writer is built with " +
+			"It binds rpc.BindService on a pipeline.Writer with no authorizer (bead.create, bead.update, tx.apply and the other ordinary methods, " +
+			"governed by the Writer's own protection), and its principal registry gate refuses registry writes. The V cells run on Profile I, whose Writer is built with " +
 			"pipeline.WithAuthorizer(checker) in authzrpc newWithClock (pin PIN-A-writer-authorizer)."},
 	{Rule: "D2-exported-mutable-var", File: "internal/core/presence/service.go", Decl: "EnrollmentPrincipal", Max: 1,
 		Why: "The reserved receipt principal (system/presence-enrollment) of the offline enrollment protected write. Go has no struct " +
@@ -237,8 +238,10 @@ var vcAuditAllowlist = []vcAuditAllow{
 	{Rule: "A1-permit-only-eventread", File: "internal/core/events/ports.go", Decl: "(AllowAll).ReadResource", Max: 1,
 		Why: "The resource form of events.AllowAll; same reason as (AllowAll).Read: unreferenced by every package of the V1 closure."},
 	{Rule: "A1-permit-only-ruleset", File: "internal/core/authz/chain.go", Decl: "(Chain).Check", Max: 1,
-		Why: "The documented uninstalled-chain branch (inside if !c.installed()). It cannot run on a V1 host: the only authz.Chain literal " +
-			"in the closure (authzrpc newCheckerWithClock) installs Rules (pin PIN-A-chain-has-rules) and A2-uninstalled-chain finds none."},
+		Why: "The documented uninstalled-chain branch (inside if !c.installed()). In the closure A2-uninstalled-chain finds no authz.Chain " +
+			"literal without Rules, no declared authz.Chain without an initializer and no new(authz.Chain); the only authz.Chain literal " +
+			"(authzrpc newCheckerWithClock) installs Rules (pin PIN-A-chain-has-rules) and is the checker's chain. Limit: a chain held in a " +
+			"struct field that is never assigned is not detected (no data-flow analysis)."},
 	{Rule: "A1-permit-only-ruleset", File: "internal/core/authz/chain.go", Decl: "(Chain).CheckPrepared", Max: 1,
 		Why: "The prepared form of the same uninstalled-chain branch; same reason as (Chain).Check."},
 	{Rule: "C1-receipt-fabricated", File: "internal/server/v1attestcompose/presence.go", Decl: "receiptOf", Max: 1,
@@ -1018,7 +1021,16 @@ func (s *vcAuditScan) ruleA2(u *vcAuditUnit) {
 				})
 				return false
 			}
+		case *ast.ValueSpec:
+			// A declared authz.Chain without an initializer is the zero
+			// chain: no rules installed.
+			if x.Type != nil && f.is(x.Type, vcAuditPAuthz, "Chain") && len(x.Values) == 0 {
+				s.reportUnit("A2-uninstalled-chain", u, x, "var of type authz.Chain without an initializer (the zero chain allows every unscoped caller)")
+			}
 		case *ast.CallExpr:
+			if vcAuditIsIdent(x.Fun, "new") && len(x.Args) == 1 && f.is(x.Args[0], vcAuditPAuthz, "Chain") {
+				s.reportUnit("A2-uninstalled-chain", u, x, "new(authz.Chain) (the zero chain allows every unscoped caller)")
+			}
 			if f.is(x.Fun, vcAuditPPipeline, "WithAuthorizer") && len(x.Args) == 1 && vcAuditIsIdent(x.Args[0], "nil") {
 				s.reportUnit("A2-nil-authorizer", u, x, "pipeline.WithAuthorizer(nil)")
 			}
@@ -2444,6 +2456,9 @@ func vcAuditPins() []vcAuditPin {
 		{ID: "PIN-C-adapter-receipt-from-seam", File: "internal/server/v1attestcompose/presence.go", Decl: "(*Presence).Consume",
 			Want: "a call receiptOf(consumed) on the seam's consumption result", Match: vcAuditPinCall("receiptOf", "consumed"),
 			Why: "The receipt the writer records is mapped from the seam's own consumption result (allowlist entries for receiptOf)"},
+		{ID: "PIN-C-adapter-receipt-only-caller", File: "internal/server/v1attestcompose/presence.go", Decl: "(*Presence).Consume",
+			Want: "the package's only call of receiptOf, inside (*Presence).Consume", Match: vcAuditPinOnlyCall("receiptOf"),
+			Why: "The receiptOf allowlist entries hold only while Consume is its one caller: a second call site could map a consumption from elsewhere"},
 		{ID: "PIN-C-observation-presence-from-port", File: "internal/core/gateattest/writer.go", Decl: "(*Writer).stage",
 			Want: "an Observation{Presence: p} whose p is &receipt of the port's Consume", Match: vcAuditPinInventory("C.observation-presence"),
 			Why: "The only recorded proof is the port's consumption receipt"},
@@ -2472,6 +2487,30 @@ func vcAuditPinCall(callee, arg string) func(*vcAuditScan, *vcAuditFile, *ast.Fu
 			return !held
 		})
 		return held
+	}
+}
+
+// vcAuditPinOnlyCall holds when the pinned declaration's package calls
+// callee exactly once in its production files, and that call is inside the
+// pinned declaration.
+func vcAuditPinOnlyCall(callee string) func(*vcAuditScan, *vcAuditFile, *ast.FuncDecl) bool {
+	return func(_ *vcAuditScan, f *vcAuditFile, fd *ast.FuncDecl) bool {
+		if f.Pkg == nil || fd.Body == nil {
+			return false
+		}
+		total, inside := 0, 0
+		for _, file := range f.Pkg.Files {
+			ast.Inspect(file.AST, func(n ast.Node) bool {
+				if c, ok := n.(*ast.CallExpr); ok && vcAuditRender(file.Fset, c.Fun) == callee {
+					total++
+					if file == f && c.Pos() >= fd.Body.Pos() && c.End() <= fd.Body.End() {
+						inside++
+					}
+				}
+				return true
+			})
+		}
+		return total == 1 && inside == 1
 	}
 }
 
@@ -2721,6 +2760,15 @@ func composeOpenChain(ns authz.Namespace) authz.Chain {
 
 func composeEmptyRules(ns authz.Namespace) authz.Chain {
 	return authz.Chain{Namespace: ns, Rules: []authz.RuleSet{}}
+}
+
+func zeroChainVar() authz.Chain {
+	var open authz.Chain
+	return open
+}
+
+func zeroChainNew() *authz.Chain {
+	return new(authz.Chain)
 }
 
 func composeNilLinks(ns authz.Namespace) authz.Chain {
@@ -3234,6 +3282,8 @@ var vcAuditCanaryPlants = []vcAuditPlant{
 	{"A2-uninstalled-chain", vcAuditCanaryAuthz, "composeOpenChain", "a chain without Links or Rules"},
 	{"A2-uninstalled-chain", vcAuditCanaryAuthz, "composeEmptyRules", "a chain with an empty Rules literal"},
 	{"A2-uninstalled-chain", vcAuditCanaryAuthz, "composeNilLinks", "a chain with Links: nil"},
+	{"A2-uninstalled-chain", vcAuditCanaryAuthz, "zeroChainVar", "a declared authz.Chain without an initializer"},
+	{"A2-uninstalled-chain", vcAuditCanaryAuthz, "zeroChainNew", "new(authz.Chain)"},
 	{"A2-writer-without-authorizer", vcAuditCanaryAuthz, "composeBareWriter", "pipeline.New without an authorizer"},
 	{"A2-nil-authorizer", vcAuditCanaryAuthz, "composeNilAuthorizer", "pipeline.WithAuthorizer(nil)"},
 	{"A2-writer-without-authorizer", vcAuditCanaryAuthz, "composeNilAuthorizer", "pipeline.New whose only authorizer is nil"},
@@ -3371,28 +3421,32 @@ func vcAuditCanarySources() []vcAuditPackageSource {
 // ---------------------------------------------------------------- evidence model
 
 type vcAuditDoc struct {
-	Label      string            `json:"label"`
-	Cell       string            `json:"cell"`
-	Brief      string            `json:"brief"`
-	Clause     string            `json:"clause"`
-	Status     string            `json:"status"`
-	Reasons    []string          `json:"reasons"`
-	Head       string            `json:"head"`
-	HeadSource string            `json:"headSource"`
-	Root       string            `json:"root"`
-	RootSource string            `json:"rootSource"`
-	Module     string            `json:"module"`
-	GoVersion  string            `json:"goVersion"`
-	Platform   string            `json:"platform"`
-	TreeDigest string            `json:"treeDigest"`
-	Rules      []vcAuditRuleDoc  `json:"rules"`
-	Closure    vcAuditClosureDoc `json:"closure"`
-	Tiers      []vcAuditTierDoc  `json:"tiers"`
-	Allowlist  []vcAuditAllowDoc `json:"allowlist"`
-	Pins       []vcAuditPinDoc   `json:"pins"`
-	Canary     vcAuditCanaryDoc  `json:"canary"`
-	Adapter    vcAuditSubCheck   `json:"adapterChecks"`
-	Limits     []string          `json:"limits"`
+	Label      string   `json:"label"`
+	Cell       string   `json:"cell"`
+	Brief      string   `json:"brief"`
+	Clause     string   `json:"clause"`
+	Status     string   `json:"status"`
+	Reasons    []string `json:"reasons"`
+	Head       string   `json:"head"`
+	HeadSource string   `json:"headSource"`
+	Root       string   `json:"root"`
+	RootSource string   `json:"rootSource"`
+	Module     string   `json:"module"`
+	GoVersion  string   `json:"goVersion"`
+	Platform   string   `json:"platform"`
+	TreeDigest string   `json:"treeDigest"`
+	// AuditSource is the sha256 of this audit's own source (its rules,
+	// allowlist, pins and pinned closure) as read from the source root, so
+	// a verdict is tied to the exact audit that produced it.
+	AuditSource string            `json:"auditSourceSha256"`
+	Rules       []vcAuditRuleDoc  `json:"rules"`
+	Closure     vcAuditClosureDoc `json:"closure"`
+	Tiers       []vcAuditTierDoc  `json:"tiers"`
+	Allowlist   []vcAuditAllowDoc `json:"allowlist"`
+	Pins        []vcAuditPinDoc   `json:"pins"`
+	Canary      vcAuditCanaryDoc  `json:"canary"`
+	Adapter     vcAuditSubCheck   `json:"adapterChecks"`
+	Limits      []string          `json:"limits"`
 }
 
 type vcAuditRuleDoc struct {
@@ -3606,6 +3660,12 @@ func vcAuditRun(env vcAuditEnv) *vcAuditResult {
 		doc.Adapter.Status, doc.Adapter.Reason = "RUN", ""
 	}
 	doc.TreeDigest = vcAuditTreeDigest(scans)
+	if self, err := os.ReadFile(filepath.Join(root, "internal", "integration", "v1vertical", "vc_audit_static_test.go")); err == nil {
+		sum := sha256.Sum256(self)
+		doc.AuditSource = hex.EncodeToString(sum[:])
+	} else {
+		fail("the audit's own source is not readable under the source root: %v", err)
+	}
 	doc.Status = vcAuditPass
 	if len(doc.Reasons) > 0 {
 		doc.Status = vcAuditRed
@@ -3903,7 +3963,7 @@ func vcAuditRuleDocs() []vcAuditRuleDoc {
 			"A1-permit-literal-authority: a gateattest.AuthorityDecision{Permit: true} literal in an authority",
 			"A1-permit-only-eventread: an event read authorization that only ever returns Readable: true",
 			"A2-events-allowall: a reference to events.AllowAll outside package events",
-			"A2-uninstalled-chain: an authz.Chain literal without Links or Rules (or with nil or empty ones); it allows every unscoped caller",
+			"A2-uninstalled-chain: an authz.Chain literal without Links or Rules (or with nil or empty ones), a declared authz.Chain without an initializer, or new(authz.Chain); each allows every unscoped caller",
 			"A2-writer-without-authorizer: pipeline.New or NewWithTelemetry outside package pipeline without a non-nil pipeline.WithAuthorizer (an options... spread passes when the same declaration builds one)",
 			"A2-nil-authorizer: pipeline.WithAuthorizer(nil)",
 			"A2-permit-wildcard: an authzpermits.Tuple literal (or tuple slice literal) holding the string \"*\" or the empty string",

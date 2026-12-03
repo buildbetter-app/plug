@@ -438,8 +438,35 @@ func vcRelease(t *testing.T, s session, fx *vcFullHost, label string, digestByte
 	if b.ID != gate || b.Type != edition2.V1ReviewType || b.Status != gateattest.StatusPending || b.Project != vcProject || b.Fields["title"] != vcGateTitle(subject) {
 		t.Fatalf("%s: public gate id match %t type %q status %q project %q title %v", label, b.ID == gate, b.Type, b.Status, b.Project, b.Fields["title"])
 	}
+	// The review_gate edge as stored: the subject's public image (a zero
+	// write) holds exactly one link, review_gate to the generated gate,
+	// read back from the store, not echoed from the create's response.
+	var sx v1host.Exchange
+	s.zeroAround(t, label+"/subject-get", func() {
+		sx = vcRetry(t, s, label+"/subject-get", func(step string) v1host.Exchange {
+			return s.call(step, reviewer, "bead.get", map[string]any{"id": map[string]any{"id": subject}}, s.project())
+		})
+	})
+	v1host.RequireOK(t, sx)
+	var image struct {
+		Bead map[string]any `json:"bead"`
+	}
+	decodeResult(t, sx, &image)
+	fields, _ := image.Bead["fields"].(map[string]any)
+	links, _ := image.Bead["links"].([]any)
+	if image.Bead["id"] != subject || image.Bead["type"] != edition2.V1ReleaseType || image.Bead["status"] != "staged" ||
+		fields[edition2.V1WorkloadField] != digest || len(links) != 1 {
+		t.Fatalf("%s: public subject id match %t type %v status %v digest match %t with %d links, want one review_gate link", label,
+			image.Bead["id"] == subject, image.Bead["type"], image.Bead["status"], fields[edition2.V1WorkloadField] == digest, len(links))
+	}
+	link, _ := links[0].(map[string]any)
+	to, _ := link["to"].(map[string]any)
+	if link["kind"] != edition2.V1ReviewRelation || to["id"] != gate {
+		t.Fatalf("%s: the stored subject link is %v, want %s to %s", label, link, edition2.V1ReviewRelation, gate)
+	}
 	rel := vcReleased{Subject: subject, Gate: gate, Revision: commit.Revision, Digest: digest, Key: key, X: x, GateX: gx}
 	s.c.Note("attest-release", rel)
+	s.c.Note("attest-release-subject-readback", map[string]any{"step": label + "/subject-get", "source": "public bead.get (zero write)", "subject": subject, "links": links})
 	return rel
 }
 

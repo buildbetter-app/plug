@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/gateattest"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/integration/v1host"
 	"github.com/buildbetter-app/plugs/internal/server/v1compose"
@@ -28,20 +29,25 @@ import (
 //     arrives as one watch.delta frame from the snapshot cursor;
 //   - Q4 pages [a, b, c] one item per page in priority order to the User;
 //     the Agent reads nothing;
-//   - Q6: the countOnly total is 3 and the view.run type summary (the
-//     harness views extension mounted through the host's extension seam) is
-//     {issue: 3};
+//   - Q6: the countOnly total is 3; after the author's brief, the view.run
+//     type summary (the harness views extension mounted through the host's
+//     extension seam) is {issue: 3, brief: 1};
 //   - Q5: the Agent claims a, a User's claim is refused forbidden with no
 //     write, the same selector then returns the durable null, and both
 //     replay with the exact bytes and no write;
+//   - the write receipt of gate.attest: CI's ci_pass on a fresh release's
+//     gate is released through the fence after the attest Fence port's
+//     commit gate, and its exact bytes replay (vcRelAttestReceipt,
+//     vcRelAttestReplay);
 //   - every RPC dispatch of the cell was released through the fence.
 //
-// The gate.attest write receipt of brief 80's V-REL is cell
-// V-REL-receipt-watch (matrix clause C18), which needs the attest adapters.
+// The host is the full Profile I host with the real attest adapters
+// (matrix revision 2: V cells run with them).
 func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host.Engine) {
 	ctx, cancel := context.WithTimeout(context.Background(), cellTimeout)
 	defer cancel()
-	c.Declare("open", "discovery", "watch-open", "create", "q4", "q6-count", "q6-view", "q5-claim", "claim-forbidden", "q5-null", "replays", "all-released", "evidence")
+	c.Declare("open", "discovery", "watch-open", "create", "q4", "q6-count", "brief-create", "q6-view", "q5-claim", "claim-forbidden", "q5-null",
+		"attest-receipt", "replays", "all-released", "evidence")
 	var (
 		fx              *vcFullHost
 		s               session
@@ -53,10 +59,13 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 		stream          v1host.WatchStream
 		snapshot        vcFrameDoc
 		reviewer, agent *v1host.Credential
+		attestX         v1host.Exchange
+		attestW         vcWindow
+		replayW         vcWindow
 	)
 
 	c.Step("open", func(t *testing.T) {
-		fx, s = openVCFullHost(ctx, t, c, rec, e, vcOptions{CountStore: true})
+		fx, s = openVCFullHost(ctx, t, c, rec, e, vcOptions{Attest: true, CountStore: true})
 		start, wireStart = fx.trace.Mark(), wireSeqNow(t, rec)
 		reviewer, agent = fx.Host.Credential(vcRoleReviewer), fx.Host.Credential(vcRoleAgent)
 		d := s.digest(t, "open", "after")
@@ -138,13 +147,16 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 	c.Step("create", func(t *testing.T) {
 		mark := fx.trace.Mark()
 		b, _ = create(t, "create-b", "V-REL corpus b", 1)
-		frame := vcNextFrame(ctx, t, stream, "create-b/delta")
-		doc := vcParseFrame(t, frame)
-		if !doc.deltaCarries(snapshot.Cursor, b) {
-			t.Fatalf("the watch frame after the create of %s is not its delta from %s: %s", b, snapshot.Cursor, frame.Bytes)
-		}
-		fx.releasedFrame(t, rec, c, "create-b/delta", mark, frame)
-		_ = stream.Close()
+		// Reading the frame, its release and the stream's close write
+		// nothing durable.
+		s.zeroAround(t, "create-b/delta", func() {
+			frame := vcNextFrame(ctx, t, stream, "create-b/delta")
+			events := vcDeltaExactCreate(t, "create-b/delta", frame, snapshot, b, head)
+			fx.releasedFrame(t, rec, c, "create-b/delta", mark, frame)
+			_ = stream.Close()
+			c.Note("v-rel-delta", map[string]any{"subscriptionId": snapshot.SubscriptionID, "from": snapshot.Cursor, "events": events,
+				"frameSHA256": vcSHA256(frame.Bytes)})
+		})
 		a, _ = create(t, "create-a", "V-REL corpus a", 0)
 		cIssue, _ = create(t, "create-c", "V-REL corpus c", 2)
 	})
@@ -203,6 +215,18 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 		})
 	})
 
+	c.Step("brief-create", func(t *testing.T) {
+		// A second type for the grouped count: the author's brief.
+		mark := fx.trace.Mark()
+		x, commit := vcWrite(t, s, "brief-create", fx.Host.Credential(vcRoleAuthor), "bead.create",
+			map[string]any{"type": "brief", "fields": map[string]any{"approved_text": true}}, v1host.WriteDelta{Head: 1, Receipts: 1, Records: 1})
+		if len(commit.Results) != 1 || commit.Results[0].Ref.ID == "" {
+			t.Fatalf("brief-create: %d results", len(commit.Results))
+		}
+		fx.releasedExchange(t, rec, c, "brief-create", mark, x)
+		head = commit.Revision
+	})
+
 	c.Step("q6-view", func(t *testing.T) {
 		s.zeroAround(t, "q6-view", func() {
 			mark := fx.trace.Mark()
@@ -210,15 +234,15 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 			var qerr error
 			x := vcRetry(t, s, "q6-view", func(step string) v1host.Exchange {
 				var x v1host.Exchange
-				summary, x, qerr = v1host.Q6ViewSummary(s.ctx, s.h.Client(), s.c, step, reviewer, s.project(), v1host.ViewFilter{Types: []string{"issue"}})
+				summary, x, qerr = v1host.Q6ViewSummary(s.ctx, s.h.Client(), s.c, step, reviewer, s.project(), v1host.ViewFilter{Types: []string{"issue", "brief"}})
 				return x
 			})
 			if qerr != nil {
 				t.Fatalf("Q6 view.run type summary: %v", qerr)
 			}
 			requireReadOnly(t, "q6-view", fx.releasedExchange(t, rec, c, "q6-view", mark, x))
-			if !sameCounts(summary.Groups.Counts, map[string]int{"issue": 3}) || summary.AsOf.Revision != head {
-				t.Fatalf("Q6 type summary %v at %d, want {issue:3} at %d", summary.Groups.Counts, summary.AsOf.Revision, head)
+			if !sameCounts(summary.Groups.Counts, map[string]int{"issue": 3, "brief": 1}) || summary.AsOf.Revision != head {
+				t.Fatalf("Q6 type summary %v at %d, want {issue:3, brief:1} at %d", summary.Groups.Counts, summary.AsOf.Revision, head)
 			}
 			c.Note("v-rel-q6-view", map[string]any{"definition": viewDefinition(t, x), "groups": summary.Groups.Counts})
 		})
@@ -266,6 +290,13 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 		head = after.Head
 	})
 
+	c.Step("attest-receipt", func(t *testing.T) {
+		rel := vcRelease(t, s, fx, "release", vcReceiptWatchDigestByte)
+		sealed := vcSealed(t, s, "release/sealed", rel.Gate)
+		vcRequireSealed(t, fx, "release/sealed", sealed, rel)
+		attestX, attestW = vcRelAttestReceipt(t, fx, s, rec, c, rel, sealed)
+	})
+
 	c.Step("replays", func(t *testing.T) {
 		for _, r := range []struct {
 			label    string
@@ -275,6 +306,7 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 			x := vcRetry(t, s, r.label, func(step string) v1host.Exchange { return s.resend(step, agent, r.original) })
 			v1host.RequireReplay(t, r.label, r.original, x, before, s.digest(t, r.label, "after"))
 		}
+		replayW = vcRelAttestReplay(t, fx, s, rec, c, attestX)
 	})
 
 	c.Step("all-released", func(t *testing.T) {
@@ -284,8 +316,20 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 	})
 
 	c.Step("evidence", func(t *testing.T) {
-		if got := checkReplayEvidence(t, rec, c.ID()); got != 2 {
-			t.Fatalf("wire.jsonl holds %d replays for %s, want 2", got, c.ID())
+		if got := checkReplayEvidence(t, rec, c.ID()); got != 3 {
+			t.Fatalf("wire.jsonl holds %d replays for %s, want 3 (the claim, the null and the gate.attest receipt)", got, c.ID())
+		}
+		if got := vcReceiptWatchLines(t, rec, vcReceiptWatchTraceFile, c.ID()); got != 2 {
+			t.Fatalf("%d gate.attest request traces recorded for %s, want 2 (the receipt and its replay)", got, c.ID())
+		}
+		// The released digests are the hashes of the exact response bytes the
+		// wire evidence records.
+		for _, w := range []vcWindow{attestW, replayW} {
+			l := wireLine(t, rec, w.WireSeq)
+			if l.Cell != c.ID() || l.Method != gateattest.Method || l.HTTPStatus != http.StatusOK || l.ResponseSHA256 != w.Digest || l.Replayed != (w.Step == "attest-replay") {
+				t.Fatalf("%s: wire.jsonl exchange %d is %s %s HTTP %d replayed %t with response digest match %t", w.Step, w.WireSeq, l.Cell, l.Method,
+					l.HTTPStatus, l.Replayed, l.ResponseSHA256 == w.Digest)
+			}
 		}
 		windows := 0
 		for _, l := range readJSONL[map[string]json.RawMessage](t, rec, vcTraceWindowsFile) {

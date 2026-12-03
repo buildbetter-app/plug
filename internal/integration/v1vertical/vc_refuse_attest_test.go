@@ -116,10 +116,12 @@ func vcRunRefuseAttest(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1h
 	defer cancel()
 	c.Declare("open", "releases", "exclusion", "presence-required", "approve", "duplicate-vote", "other-actor-key",
 		"proof-binding", "consumed-proof", "group-conflict", "settle", "settled-epoch", "no-read-authority",
-		"ordinary-writes", "expired-proof", "lost-eligibility", "records", "evidence")
+		"ordinary-writes", "expired-proof", "lost-eligibility", "records", "evidence", "all-released")
 	var (
 		fx                                            *vcFullHost
 		s                                             session
+		refuseStart                                   uint64
+		refuseWire                                    int
 		author, reviewer, reviewer2, ci, agent        *v1host.Credential
 		gateVote, gateProof, gateGroup, gateAuthority vcRefuseGate
 		approveProof                                  vcProof
@@ -182,7 +184,8 @@ func vcRunRefuseAttest(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1h
 	}
 
 	c.Step("open", func(t *testing.T) {
-		fx, s = openVCFullHost(ctx, t, c, rec, e, vcOptions{Attest: true, HostClock: true})
+		fx, s = openVCFullHost(ctx, t, c, rec, e, vcOptions{Attest: true, HostClock: true, CountStore: true})
+		refuseStart, refuseWire = fx.trace.Mark(), wireSeqNow(t, rec)
 		author, reviewer, reviewer2 = fx.Host.Credential(vcRoleAuthor), fx.Host.Credential(vcRoleReviewer), fx.Host.Credential(vcRoleReviewer2)
 		ci, agent = fx.Host.Credential(vcRoleCI), fx.Host.Credential(vcRoleAgent)
 		d := s.digest(t, "open", "after")
@@ -747,6 +750,14 @@ func vcRunRefuseAttest(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1h
 			t.Fatalf("%s lists %v, want the cell's refusals %v", vcRefuseCasesFile, listed, labels)
 		}
 		c.Note("v-refuse-summary", map[string]any{"refusals": len(cases), "proofs": len(proofs), "labels": strings.Join(labels, ",")})
+	})
+
+	c.Step("all-released", func(t *testing.T) {
+		// Every typed refusal and every admitted write of the cell was
+		// released through the owner fence, each in its own trace window
+		// with no store write and no floor call. Transport refusals (HTTP
+		// 401 at admission) are never dispatched and so are not counted.
+		fx.allReleasedWindows(t, rec, c, "all-released", refuseStart, refuseWire, true)
 	})
 }
 

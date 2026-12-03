@@ -95,17 +95,20 @@ const vcVetoEvidenceFile = "attest-veto.jsonl"
 func vcRunAttestVeto(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host.Engine) {
 	ctx, cancel := context.WithTimeout(context.Background(), cellTimeout)
 	defer cancel()
-	c.Declare("open", "release-a", "veto-a", "readback-a", "release-b", "approve-b", "veto-b", "readback-b", "deploy-declined", "settled")
+	c.Declare("open", "release-a", "veto-a", "readback-a", "release-b", "approve-b", "veto-b", "readback-b", "deploy-declined", "settled", "all-released")
 	var (
 		fx               *vcFullHost
 		s                session
 		relA, relB       vcReleased
 		sealedA, sealedB gatestate.Instance
 		vetoA, vetoB     vcVetoSettle
+		start            uint64
+		wireStart        int
 	)
 
 	c.Step("open", func(t *testing.T) {
-		fx, s = openVCFullHost(ctx, t, c, rec, e, vcOptions{Attest: true})
+		fx, s = openVCFullHost(ctx, t, c, rec, e, vcOptions{Attest: true, CountStore: true})
+		start, wireStart = fx.trace.Mark(), wireSeqNow(t, rec)
 		d := s.digest(t, "open", "after")
 		// The composition writes nothing durable at bind: only the seeded V1
 		// ontology source is a live record (adapter-dependent: the attest
@@ -253,6 +256,12 @@ func vcRunAttestVeto(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1hos
 			}
 		}
 		c.Note("veto-settled-refusals", map[string]any{"cases": len(cases), "reason": gateattest.ReasonEpochSettled, "hint": hint})
+	})
+
+	c.Step("all-released", func(t *testing.T) {
+		// Every response of the cell was released through the owner fence,
+		// each in its own trace window with no store write and no floor call.
+		fx.allReleasedWindows(t, rec, c, "all-released", start, wireStart, true)
 	})
 }
 

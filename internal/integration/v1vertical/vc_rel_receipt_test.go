@@ -2,10 +2,8 @@ package v1vertical_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -16,7 +14,6 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/integration/v1host"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
-	"github.com/buildbetter-app/plugs/internal/server/v1compose"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -29,238 +26,100 @@ const vcReceiptWatchDigestByte byte = 0x18
 // dispatch, store calls, fence decisions and the release of its response).
 const vcReceiptWatchTraceFile = "receipt-watch-requests.jsonl"
 
-// vcRunRelReceiptWatch is cell V-REL-receipt-watch (matrix clause C18): the
-// part of brief 80 item 7 (V-REL) that needs the gate.attest route, "one
-// watch frame" and "the write receipt of gate.attest", each released through
-// the owner's publication fence on the full Profile I host with a trace
-// window that holds no store write (vcCountingStore reports every store call
-// into the fence's trace):
-//
-//   - the reviewer (a User) opens the owner watch, handling the terminal
-//     watch.reset of a fresh store exactly as V-REL-q4-q5-q6 does;
-//   - the author's guarded release create (vcRelease: the release and its
-//     generated review gate in one changeset) arrives as one watch.delta
-//     frame from the snapshot cursor carrying the bead.created events of
-//     both; the create's response, the reviewer's gate read and the frame
-//     are each released through the fence;
-//   - CI's gate.attest ci_pass on the sealed epoch is a pending observation,
-//     a receipt-only no-op commit (vcRequireReceiptOnly). Its request trace
-//     is the owner's pre-COMMIT check (commit_checked), the attest Fence
-//     port's commit gate (commit_begin and committed, method gate.attest,
-//     exactly CI's stop key), then the release of its response (stage,
-//     admit, write_begin, write_end) with no store write in the window. The
-//     receipt and the epoch's records read back through the receipt scope
-//     and the checkpoint plane;
-//   - the exact request bytes replay the original result with the replay
-//     marker, with no store write and no commit anywhere in the replay's
-//     request;
-//   - every RPC dispatch of the cell was released through the fence.
-//
-// The cell needs the attest adapters (vcAttestComposer, brief 70); until
-// they merge, the runner records it NOT_RUN with vcAttestMissing. The
-// commit_begin and committed shape is the Fence adapter's (COMPOSITION.md
-// section 6): Begin returns fence.Gate(publication.CommitIntent{Keys:
-// publication.KeysFrom(ctx), Request: publication.RequestFrom(ctx), Method:
-// "gate.attest"}), whose Acquire the writer itself binds as the native
-// pre-COMMIT callback (gateattest/writer.go:1100-1111), inner to the owner's
-// CheckCommit that serveRPC bound (driver.WithWorkflowScopeAuthority chains
-// outer first, storage/driver/checkpoint_mutation.go:135-149).
-func vcRunRelReceiptWatch(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host.Engine) {
-	ctx, cancel := context.WithTimeout(context.Background(), cellTimeout)
-	defer cancel()
-	c.Declare("open", "watch-open", "release", "attest", "replay", "all-released", "evidence")
-	var (
-		fx                 *vcFullHost
-		s                  session
-		start              uint64
-		wireStart, windows int
-		reviewer           *v1host.Credential
-		stream             v1host.WatchStream
-		snapshot           vcFrameDoc
-		rel                vcReleased
-		sealed             gatestate.Instance
-		attestX            v1host.Exchange
-		attestW, replayW   vcWindow
-	)
+// vcRelAttestReceipt is the gate.attest write receipt of V-REL-q4-q5-q6
+// (brief 80 item 7, clause C18): CI's gate.attest ci_pass on rel's sealed
+// epoch is a pending observation, a receipt-only no-op commit
+// (vcRequireReceiptOnly). Its request trace is the owner's pre-COMMIT check
+// (commit_checked), the attest Fence port's commit gate (commit_begin and
+// committed, method gate.attest, exactly CI's stop key), then the release of
+// its response (stage, admit, write_begin, write_end) with no store write in
+// the window. The receipt and the epoch's records read back through the
+// receipt scope and the checkpoint plane. The commit_begin and committed
+// shape is the attest Fence adapter's (COMPOSITION.md section 6).
+func vcRelAttestReceipt(t *testing.T, fx *vcFullHost, s session, rec *v1host.Recorder, c *v1host.Cell, rel vcReleased, sealed gatestate.Instance) (v1host.Exchange, vcWindow) {
+	t.Helper()
+	var attestW vcWindow
+	ci := fx.Host.Credential(vcRoleCI)
+	ciKey := fx.StopKey(vcRoleCI)
+	actor := vcActorKey(t, ci.Principal)
+	params := vcAttestParams(rel.Gate, sealed.Epoch, gateattest.StatementCIPass)
+	key := vcAttestKey(s, "attest")
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := gateattest.RequestHash(raw)
+	if err != nil {
+		t.Fatalf("attest: request hash of the params: %v", err)
+	}
+	outer := s.digest(t, "attest", "outer-before")
+	mark := fx.trace.Mark()
+	// A pending observation: the edition-2 deploy_review policy settles
+	// only with an approval and a ci_pass (all_of), so ci_pass alone is
+	// a receipt-only CommitNoop at the unchanged head (writer.go:1121-1128).
+	r, x := vcAttestWrite(t, s, "attest", ci, params, key, false)
+	after := s.digest(t, "attest", "outer-after")
+	var p []string
+	if !vcRevisionIs(r.Revision, rel.Revision) {
+		p = append(p, fmt.Sprintf("answered at revision %s, the release committed at %d", r.Revision, rel.Revision))
+	}
+	// ci_pass by a ci_verifier counts toward the verification leaf only
+	// (edition-2 deploy_review; result leaves, writer.go:1075-1078).
+	if !slices.Equal(r.Observation.Leaves, []string{gateattest.LeafVerification}) {
+		p = append(p, fmt.Sprintf("observation leaves %v, want [%s]", r.Observation.Leaves, gateattest.LeafVerification))
+	}
+	// The observation and the tally at generation zero, and CI's
+	// ci_result claim; the decision key is only guarded
+	// (writer.stageRecords, writer.go:1148-1185).
+	if added := vcRowsAdded(outer, after, vcCheckpointTable(after.Engine)); added != 3 {
+		p = append(p, fmt.Sprintf("%d checkpoint rows added, want 3 (the observation, the epoch tally and the ci_result claim)", added))
+	}
+	if len(p) != 0 {
+		t.Fatalf("attest: gate.attest ci_pass as CI: %s", strings.Join(p, "; "))
+	}
 
-	c.Step("open", func(t *testing.T) {
-		fx, s = openVCFullHost(ctx, t, c, rec, e, vcOptions{Attest: true, CountStore: true})
-		start, wireStart = fx.trace.Mark(), wireSeqNow(t, rec)
-		reviewer = fx.Host.Credential(vcRoleReviewer)
-		// The attest composition only builds adapters over readers
-		// (COMPOSITION.md section 6), so the store is the seeded V1 ontology
-		// source and the protected registry rows, as for V-REL-q4-q5-q6.
-		d := s.digest(t, "open", "after")
-		if d.Head != 1 || d.Receipts != 0 || d.Records != 1 {
-			t.Fatalf("opened full host store: head %d receipts %d records %d; want 1, 0, 1 (the seeded V1 ontology source)", d.Head, d.Receipts, d.Records)
-		}
-		app := fx.App()
-		if app.Profile() != v1compose.ProfileI || app.Layer().Layer.Digest != v1compose.V1ExtensionLayerDigest || !app.Fence().Serving() {
-			t.Fatalf("full host: profile %q layer %s serving %t", app.Profile(), app.Layer().Layer.Digest, app.Fence().Serving())
-		}
-		c.Note("v-rel-receipt-open", map[string]any{"head": d.Head, "changesets": d.Changesets, "records": d.Records, "receipts": d.Receipts,
-			"profile": app.Profile(), "layerDigest": app.Layer().Layer.Digest, "attest": true})
-	})
+	// The write receipt is released through the owner fence; the window
+	// from its stage to its write_end holds no store write and no floor
+	// call (releaseWindow fails the step otherwise).
+	attestW = fx.releasedExchange(t, rec, c, "attest", mark, x)
+	tr := vcReceiptWatchRequest(t, fx, rec, c, "attest", mark, attestW, gateattest.Method, ciKey)
+	vcReceiptWatchFencedCommit(t, "attest", tr, ciKey)
 
-	c.Step("watch-open", func(t *testing.T) {
-		s.zeroAround(t, "watch-open", func() {
-			from := ""
-			for attempt := 1; attempt <= 4 && stream == nil; attempt++ {
-				params := map[string]any{"filter": map[string]any{}}
-				if from != "" {
-					params["from"] = from
-				}
-				mark := fx.trace.Mark()
-				st, err := fx.Host.OpenWatch(ctx, fmt.Sprintf("watch-open-%d", attempt), reviewer, params)
-				if err != nil {
-					t.Fatalf("open the owner watch (attempt %d): %v", attempt, err)
-				}
-				frame := vcNextFrame(ctx, t, st, "watch-open")
-				doc := vcParseFrame(t, frame)
-				fx.releasedFrame(t, rec, c, fmt.Sprintf("watch-open-%d", attempt), mark, frame)
-				windows++
-				if reset, cursor := doc.reset(); reset {
-					_ = st.Close()
-					if cursor == "" {
-						t.Fatalf("a terminal watch.reset without a snapshot cursor: %s", frame.Bytes)
-					}
-					from = cursor
-					continue
-				}
-				stream, snapshot = st, doc
-			}
-			if stream == nil {
-				t.Fatal("the owner watch kept resetting")
-			}
-		})
-		c.Note("v-rel-receipt-watch", map[string]any{"subscriptionId": snapshot.SubscriptionID, "cursor": snapshot.Cursor})
-	})
+	// Labelled readback through the checkpoint plane and the receipt scope.
+	records := vcGateRecords(t, s, "attest/records", sealed, sealed.Epoch)
+	vcReceiptWatchRecords(t, fx, "attest/records", records, r, ci, actor, key, hash)
+	vcReceiptWatchReceipt(t, "attest/receipt", vcReceipt(t, s, "attest/receipt", ci.Principal, gateattest.Method, key), rel, x, hash)
+	c.Note("v-rel-receipt-attest", map[string]any{"gate": rel.Gate, "epoch": sealed.Epoch, "statement": gateattest.StatementCIPass,
+		"status": r.Status, "revision": r.Revision, "observationKey": r.Observation.Key, "leaves": r.Observation.Leaves,
+		"requestHash": hash, "responseSHA256": attestW.Digest, "stream": tr.Stream, "fence": tr.Fence, "storeWrites": tr.Writes,
+		"admitWaitNanos": attestW.AdmitWait})
+	return x, attestW
+}
 
-	c.Step("release", func(t *testing.T) {
-		mark := fx.trace.Mark()
-		rel = vcRelease(t, s, fx, "release", vcReceiptWatchDigestByte)
-		fx.releasedExchange(t, rec, c, "release", mark, rel.X)
-		requireReadOnly(t, "release/gate-get", fx.releasedExchange(t, rec, c, "release/gate-get", mark, rel.GateX))
-		frame := vcNextFrame(ctx, t, stream, "release/delta")
-		doc := vcParseFrame(t, frame)
-		events := vcReceiptWatchDelta(t, "release/delta", frame, snapshot, rel)
-		fx.releasedFrame(t, rec, c, "release/delta", mark, frame)
-		windows += 3
-		_ = stream.Close()
-		// The gate.attest below names the epoch sealed at creation, read
-		// back through the checkpoint plane (labelled readback).
-		sealed = vcSealed(t, s, "release/sealed", rel.Gate)
-		vcRequireSealed(t, fx, "release/sealed", sealed, rel)
-		c.Note("v-rel-receipt-delta", map[string]any{"subject": rel.Subject, "gate": rel.Gate, "revision": rel.Revision,
-			"fromCursor": snapshot.Cursor, "toCursor": doc.Cursor, "events": events, "frameSHA256": vcSHA256(frame.Bytes)})
-	})
-
-	c.Step("attest", func(t *testing.T) {
-		ci := fx.Host.Credential(vcRoleCI)
-		ciKey := fx.StopKey(vcRoleCI)
-		actor := vcActorKey(t, ci.Principal)
-		params := vcAttestParams(rel.Gate, sealed.Epoch, gateattest.StatementCIPass)
-		key := vcAttestKey(s, "attest")
-		raw, err := json.Marshal(params)
-		if err != nil {
-			t.Fatal(err)
-		}
-		hash, err := gateattest.RequestHash(raw)
-		if err != nil {
-			t.Fatalf("attest: request hash of the params: %v", err)
-		}
-		outer := s.digest(t, "attest", "outer-before")
-		mark := fx.trace.Mark()
-		// A pending observation: the edition-2 deploy_review policy settles
-		// only with an approval and a ci_pass (all_of), so ci_pass alone is
-		// a receipt-only CommitNoop at the unchanged head (writer.go:1121-1128).
-		r, x := vcAttestWrite(t, s, "attest", ci, params, key, false)
-		after := s.digest(t, "attest", "outer-after")
-		attestX = x
-		var p []string
-		if !vcRevisionIs(r.Revision, rel.Revision) {
-			p = append(p, fmt.Sprintf("answered at revision %s, the release committed at %d", r.Revision, rel.Revision))
-		}
-		// ci_pass by a ci_verifier counts toward the verification leaf only
-		// (edition-2 deploy_review; result leaves, writer.go:1075-1078).
-		if !slices.Equal(r.Observation.Leaves, []string{gateattest.LeafVerification}) {
-			p = append(p, fmt.Sprintf("observation leaves %v, want [%s]", r.Observation.Leaves, gateattest.LeafVerification))
-		}
-		// The observation and the tally at generation zero, and CI's
-		// ci_result claim; the decision key is only guarded
-		// (writer.stageRecords, writer.go:1148-1185).
-		if added := vcRowsAdded(outer, after, vcCheckpointTable(after.Engine)); added != 3 {
-			p = append(p, fmt.Sprintf("%d checkpoint rows added, want 3 (the observation, the epoch tally and the ci_result claim)", added))
-		}
-		if len(p) != 0 {
-			t.Fatalf("attest: gate.attest ci_pass as CI: %s", strings.Join(p, "; "))
-		}
-
-		// The write receipt is released through the owner fence; the window
-		// from its stage to its write_end holds no store write and no floor
-		// call (releaseWindow fails the step otherwise).
-		attestW = fx.releasedExchange(t, rec, c, "attest", mark, x)
-		windows++
-		tr := vcReceiptWatchRequest(t, fx, rec, c, "attest", mark, attestW, gateattest.Method, ciKey)
-		vcReceiptWatchFencedCommit(t, "attest", tr, ciKey)
-
-		// Labelled readback through the checkpoint plane and the receipt scope.
-		records := vcGateRecords(t, s, "attest/records", sealed, sealed.Epoch)
-		vcReceiptWatchRecords(t, fx, "attest/records", records, r, ci, actor, key, hash)
-		vcReceiptWatchReceipt(t, "attest/receipt", vcReceipt(t, s, "attest/receipt", ci.Principal, gateattest.Method, key), rel, x, hash)
-		c.Note("v-rel-receipt-attest", map[string]any{"gate": rel.Gate, "epoch": sealed.Epoch, "statement": gateattest.StatementCIPass,
-			"status": r.Status, "revision": r.Revision, "observationKey": r.Observation.Key, "leaves": r.Observation.Leaves,
-			"requestHash": hash, "responseSHA256": attestW.Digest, "stream": tr.Stream, "fence": tr.Fence, "storeWrites": tr.Writes,
-			"admitWaitNanos": attestW.AdmitWait})
-	})
-
-	c.Step("replay", func(t *testing.T) {
-		ci := fx.Host.Credential(vcRoleCI)
-		before := s.digest(t, "attest-replay", "before")
-		mark := fx.trace.Mark()
-		x := vcRetry(t, s, "attest-replay", func(step string) v1host.Exchange { return s.resend(step, ci, attestX) })
-		v1host.RequireReplay(t, "attest-replay", attestX, x, before, s.digest(t, "attest-replay", "after"))
-		replayW = fx.releasedExchange(t, rec, c, "attest-replay", mark, x)
-		windows++
-		// A replay reauthorizes on a snapshot and returns the receipt's bytes:
-		// no lock, no write transaction, no commit (writer.go:236-262), so its
-		// request makes store reads only and the fence only releases it.
-		requireReadOnly(t, "attest-replay", replayW)
-		tr := vcReceiptWatchRequest(t, fx, rec, c, "attest-replay", mark, replayW, gateattest.Method, fx.StopKey(vcRoleCI))
-		release := []string{publication.EventStage, publication.EventAdmit, publication.EventWriteBegin, publication.EventWriteEnd}
-		if !slices.Equal(tr.Fence, release) || len(tr.Writes) != 0 {
-			t.Fatalf("attest-replay: fence events %s and store writes %v, want only %s and none", strings.Join(tr.Fence, ","), tr.Writes, strings.Join(release, ","))
-		}
-		c.Note("v-rel-receipt-replay", map[string]any{"original": attestX.Seq, "replay": x.Seq, "responseSHA256": replayW.Digest,
-			"stream": tr.Stream, "fence": tr.Fence, "requestStoreKinds": replayW.Request})
-	})
-
-	c.Step("all-released", func(t *testing.T) {
-		n := fx.allReleased(t, rec, c, "all-released", start, wireStart)
-		stats := fx.App().Fence().Stats()
-		c.Note("v-rel-receipt-fence", map[string]any{"dispatches": n, "stats": stats})
-	})
-
-	c.Step("evidence", func(t *testing.T) {
-		if got := checkReplayEvidence(t, rec, c.ID()); got != 1 {
-			t.Fatalf("wire.jsonl holds %d replays for %s, want 1 (the gate.attest receipt)", got, c.ID())
-		}
-		if got := vcReceiptWatchLines(t, rec, vcTraceWindowsFile, c.ID()); got != windows {
-			t.Fatalf("%d trace windows recorded for %s, want the %d the cell checked", got, c.ID(), windows)
-		}
-		if got := vcReceiptWatchLines(t, rec, vcReceiptWatchTraceFile, c.ID()); got != 2 {
-			t.Fatalf("%d request traces recorded for %s, want 2 (the gate.attest and its replay)", got, c.ID())
-		}
-		// The released digests are the hashes of the exact response bytes the
-		// wire evidence records.
-		for _, w := range []vcWindow{attestW, replayW} {
-			l := wireLine(t, rec, w.WireSeq)
-			if l.Cell != c.ID() || l.Method != gateattest.Method || l.HTTPStatus != http.StatusOK || l.ResponseSHA256 != w.Digest || l.Replayed != (w.Step == "attest-replay") {
-				t.Fatalf("%s: wire.jsonl exchange %d is %s %s HTTP %d replayed %t with response digest match %t", w.Step, w.WireSeq, l.Cell, l.Method,
-					l.HTTPStatus, l.Replayed, l.ResponseSHA256 == w.Digest)
-			}
-		}
-	})
+// vcRelAttestReplay resends the exact bytes of the gate.attest receipt: the
+// original result with the replay marker, no store write, and in the
+// replay's request no lock, write transaction or commit, only the release.
+func vcRelAttestReplay(t *testing.T, fx *vcFullHost, s session, rec *v1host.Recorder, c *v1host.Cell, attestX v1host.Exchange) vcWindow {
+	t.Helper()
+	var replayW vcWindow
+	ci := fx.Host.Credential(vcRoleCI)
+	before := s.digest(t, "attest-replay", "before")
+	mark := fx.trace.Mark()
+	x := vcRetry(t, s, "attest-replay", func(step string) v1host.Exchange { return s.resend(step, ci, attestX) })
+	v1host.RequireReplay(t, "attest-replay", attestX, x, before, s.digest(t, "attest-replay", "after"))
+	replayW = fx.releasedExchange(t, rec, c, "attest-replay", mark, x)
+	// A replay reauthorizes on a snapshot and returns the receipt's bytes:
+	// no lock, no write transaction, no commit (writer.go:236-262), so its
+	// request makes store reads only and the fence only releases it.
+	requireReadOnly(t, "attest-replay", replayW)
+	tr := vcReceiptWatchRequest(t, fx, rec, c, "attest-replay", mark, replayW, gateattest.Method, fx.StopKey(vcRoleCI))
+	release := []string{publication.EventStage, publication.EventAdmit, publication.EventWriteBegin, publication.EventWriteEnd}
+	if !slices.Equal(tr.Fence, release) || len(tr.Writes) != 0 {
+		t.Fatalf("attest-replay: fence events %s and store writes %v, want only %s and none", strings.Join(tr.Fence, ","), tr.Writes, strings.Join(release, ","))
+	}
+	c.Note("v-rel-receipt-replay", map[string]any{"original": attestX.Seq, "replay": x.Seq, "responseSHA256": replayW.Digest,
+		"stream": tr.Stream, "fence": tr.Fence, "requestStoreKinds": replayW.Request})
+	return replayW
 }
 
 // vcReceiptWatchEvent is the part of one durable watch event the cell reads
@@ -291,52 +150,36 @@ type vcReceiptWatchFrame struct {
 	} `json:"events"`
 }
 
-// vcReceiptWatchDelta requires that frame is the delta of rel's create on the
+// vcDeltaExactCreate requires that frame is the delta of one create on the
 // snapshot's subscription: exactly one control event, a watch.delta whose
-// details name the subscription, run from the snapshot cursor to the frame's
-// cursor (types.go:214-224), and carry the guarded create's event plan as
-// v1ordinary proves it (full_helpers_test.go:141-159): one bead.created of
-// the release, one of its generated review gate, at most one bead.linked of
-// the release, all at the create's revision. It returns the events as
+// details name the subscription and run from the snapshot cursor to the
+// frame's cursor (internal/server/watch/types.go), carrying exactly one
+// durable bead.created of id at revision. It returns the events as
 // "<type> <resource>".
-func vcReceiptWatchDelta(t *testing.T, step string, frame v1host.WatchFrame, snapshot vcFrameDoc, rel vcReleased) []string {
+func vcDeltaExactCreate(t *testing.T, step string, frame v1host.WatchFrame, snapshot vcFrameDoc, id string, revision uint64) []string {
 	t.Helper()
 	var doc vcReceiptWatchFrame
 	if err := json.Unmarshal(frame.Bytes, &doc); err != nil {
 		t.Fatalf("%s: undecodable watch frame %d: %v", step, frame.Seq, err)
 	}
 	if doc.SubscriptionID != snapshot.SubscriptionID || len(doc.Events) != 1 {
-		t.Fatalf("%s: the frame after the release create carries %d events (subscription match %t), want one watch.delta",
+		t.Fatalf("%s: the frame after the create carries %d events (subscription match %t), want one watch.delta",
 			step, len(doc.Events), doc.SubscriptionID == snapshot.SubscriptionID)
 	}
 	delta := doc.Events[0]
 	d := delta.Details
 	if delta.Type != string(model.EventWatchDelta) || delta.Category != string(model.EventControl) || d.SubscriptionID != snapshot.SubscriptionID ||
 		d.FromCursor != snapshot.Cursor || d.ToCursor == "" || d.ToCursor != doc.Cursor {
-		t.Fatalf("%s: control event %s (%s) on the subscription %t from the snapshot cursor %t to the frame cursor %t, want the release create's watch.delta",
+		t.Fatalf("%s: control event %s (%s) on the subscription %t from the snapshot cursor %t to the frame cursor %t, want the create's watch.delta",
 			step, delta.Type, delta.Category, d.SubscriptionID == snapshot.SubscriptionID, d.FromCursor == snapshot.Cursor, d.ToCursor != "" && d.ToCursor == doc.Cursor)
 	}
-	subject, gate := "bead/"+rel.Subject, "bead/"+rel.Gate
-	created, linked := map[string]int{}, 0
 	got := make([]string, 0, len(d.Events))
 	for _, event := range d.Events {
 		got = append(got, event.Type+" "+event.Resource)
-		if event.Category != string(model.EventDurable) || !vcRevisionIs(event.Revision, rel.Revision) {
-			t.Fatalf("%s: delta event %s %s (%s) at revision %s, want a durable event of the release create at %d", step, event.Type, event.Resource,
-				event.Category, event.Revision, rel.Revision)
-		}
-		switch {
-		case event.Type == string(model.EventBeadCreated):
-			created[event.Resource]++
-		case event.Type == string(model.EventBeadLinked) && event.Resource == subject:
-			linked++
-		default:
-			t.Fatalf("%s: the release create's delta carries %s %s", step, event.Type, event.Resource)
-		}
 	}
-	if len(created) != 2 || created[subject] != 1 || created[gate] != 1 || linked > 1 {
-		t.Fatalf("%s: the delta carries %v, want one bead.created of the release %s and one of its gate %s (and at most one bead.linked of the release)",
-			step, got, rel.Subject, rel.Gate)
+	if len(d.Events) != 1 || d.Events[0].Category != string(model.EventDurable) || d.Events[0].Type != string(model.EventBeadCreated) ||
+		d.Events[0].Resource != "bead/"+id || !vcRevisionIs(d.Events[0].Revision, revision) {
+		t.Fatalf("%s: the delta carries %v, want exactly one durable bead.created of bead/%s at revision %d", step, got, id, revision)
 	}
 	return got
 }
