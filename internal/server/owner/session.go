@@ -89,6 +89,9 @@ func (w *Watch) session(key publication.Key) *credentialSession {
 	now := time.Now()
 	w.sessionMu.Lock()
 	defer w.sessionMu.Unlock()
+	if w.sessions == nil {
+		w.sessions = map[publication.Key]*credentialSession{}
+	}
 	s := w.sessions[key]
 	if s == nil {
 		ctx, cancel := context.WithCancelCause(w.lifetime)

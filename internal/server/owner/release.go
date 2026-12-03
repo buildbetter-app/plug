@@ -484,9 +484,9 @@ func (o *Owner) refuse(w http.ResponseWriter, err error) {
 		o.refuseAdmission(w, failure)
 		return
 	}
-	if errors.Is(err, errSessionIdle) {
-		// The credential's watch session ended after its idle TTL before the
-		// stream's first frame.
+	if errors.Is(err, errSessionIdle) || errors.Is(err, errSessionReleased) {
+		// The credential's watch session ended (after its idle TTL) before
+		// the stream's first frame: the watch must be reopened.
 		o.refuseWatchEnded(w)
 		return
 	}
