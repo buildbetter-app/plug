@@ -185,6 +185,12 @@ func normalize(cfg HostConfig) (HostConfig, error) {
 	if err := ValidatePrincipals(cfg.Principals); err != nil {
 		return HostConfig{}, err
 	}
+	if cfg.TransientAttempts == 0 {
+		cfg.TransientAttempts = DefaultTransientAttempts
+	}
+	if cfg.TransientAttempts < 1 || cfg.TransientAttempts > MaxTransientAttempts {
+		return HostConfig{}, fmt.Errorf("v1host: TransientAttempts %d is outside 1..%d (0 is the default %d)", cfg.TransientAttempts, MaxTransientAttempts, DefaultTransientAttempts)
+	}
 	return cfg, nil
 }
 

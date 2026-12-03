@@ -51,9 +51,9 @@ const (
 // OpenHost: a Reopen or Rebind edit that changes them is refused, because a
 // host is never re-seeded. Facts runs once, at OpenHost; later authority
 // changes go through Host.ReplaceFacts. The composition fields (Ontology
-// through CloseGrace, MountViews included) apply on every bind, so a Reopen
-// or Rebind edit may change them; the CloseGrace that ends a bind is the
-// one that bind was made with. Every hook is optional.
+// through TransientAttempts, MountViews included) apply on every bind, so a
+// Reopen or Rebind edit may change them; the CloseGrace that ends a bind is
+// the one that bind was made with. Every hook is optional.
 type HostConfig struct {
 	// Project is the one active project and the server's default project.
 	Project string
@@ -115,6 +115,14 @@ type HostConfig struct {
 	// watch stream that nothing ended) before closing their connections and
 	// noting host-unbind-forced; zero or less is DefaultCloseGrace.
 	CloseGrace time.Duration
+	// TransientAttempts bounds the sends of one call on the host's client
+	// (Host.Client) when the server answers a transient time-limit refusal
+	// (ClassifyTransient): 0 is DefaultTransientAttempts; 1 sends every call
+	// once, for a literal record such as a diagnostic that must see each
+	// refusal as it came; at most MaxTransientAttempts. Every send is
+	// recorded, and the client resends only after proving the refused
+	// attempt changed nothing.
+	TransientAttempts int
 }
 
 // DefaultCloseGrace is the CloseGrace of a HostConfig that sets none.
@@ -368,12 +376,14 @@ func seedFingerprint(cfg HostConfig) (string, error) {
 // configView is the non-secret description of a host configuration whose
 // SHA-256 is hosts.jsonl config_sha256; it is recorded in notes.jsonl.
 type configView struct {
-	Project        string          `json:"project"`
-	InstallationID string          `json:"installation_id"`
-	Seeded         []seededRecord  `json:"seeded"`
-	Principals     []PrincipalSpec `json:"principals"`
-	Hierarchy      bool            `json:"hierarchy"`
-	Hooks          []string        `json:"hooks"`
+	Project           string          `json:"project"`
+	InstallationID    string          `json:"installation_id"`
+	Seeded            []seededRecord  `json:"seeded"`
+	Principals        []PrincipalSpec `json:"principals"`
+	Hierarchy         bool            `json:"hierarchy"`
+	Hooks             []string        `json:"hooks"`
+	TransientAttempts int             `json:"transient_attempts"`
+	TransientWindow   string          `json:"transient_window"`
 }
 
 // hooks lists the composition hooks in use, sorted.
@@ -398,6 +408,7 @@ func (h *Host) noteConfig(seeded []seededRecord) {
 	view := configView{
 		Project: h.cfg.Project, InstallationID: h.cfg.InstallationID, Seeded: seeded,
 		Principals: h.cfg.Principals, Hierarchy: true, Hooks: h.cfg.hooks(),
+		TransientAttempts: h.cfg.TransientAttempts, TransientWindow: fmt.Sprintf("%s <= elapsed < %s", TransientMinElapsed, TransientMaxElapsed),
 	}
 	if view.Hooks == nil {
 		view.Hooks = []string{}
@@ -584,6 +595,7 @@ func (h *Host) bind(ctx context.Context, event string, issue bool) (err error) {
 	if b.client, err = NewClient(h.rec, server.URL, nil); err != nil {
 		return err
 	}
+	b.client.retry = h.retryPolicy()
 	b.facts, b.ontology = facts, installed
 	h.bound = b
 	h.route = "POST " + b.client.URL()
@@ -1089,6 +1101,26 @@ func (h *Host) Watch() (WatchTransport, error) {
 	}
 	return h.bound.watch, nil
 }
+
+// retryPolicy is the transient resend policy of the bind's client: nil
+// when HostConfig.TransientAttempts is 1.
+func (h *Host) retryPolicy() *retryPolicy {
+	if h.cfg.TransientAttempts <= 1 {
+		return nil
+	}
+	return &retryPolicy{attempts: h.cfg.TransientAttempts, lo: TransientMinElapsed, hi: TransientMaxElapsed, backoff: transientBackoff, guard: h}
+}
+
+// refusalDigest reads a readback digest of the host's store through a
+// separate read-only connection, for the client's proof that a refused
+// attempt changed nothing. The client records it when it uses it.
+func (h *Host) refusalDigest(ctx context.Context) (StoreDigest, error) {
+	d, err := h.engine.ReadDigest(ctx)
+	return d, h.engine.scrub(err)
+}
+
+// refusalLease is the lease status at a refused attempt.
+func (h *Host) refusalLease() LeaseStatus { return h.LeaseStatus() }
 
 // Digest reads the labelled readback digest of the host's store through a
 // separate read-only connection and records it for the host's cell. It

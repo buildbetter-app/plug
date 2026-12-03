@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -86,7 +87,9 @@ func TestHarness(t *testing.T) {
 // checkCellsDocument reads the recorder's cells.json back: every cell has
 // the recorder's status, a cell without a body is NOT_RUN with the step
 // that lands it, and an executed cell names the public-wire proof and its
-// route. A PASS cell made at least one public exchange.
+// route. A PASS cell made at least one public exchange. Every executed
+// cell's transient refusals are checked from the evidence files
+// (checkTransientEvidence).
 func checkCellsDocument(t *testing.T, rec *v1host.Recorder, cells []harnessCell) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(rec.Dir(), v1host.CellsFile))
@@ -98,11 +101,12 @@ func checkCellsDocument(t *testing.T, rec *v1host.Recorder, cells []harnessCell)
 		Engine string   `json:"engine"`
 		Order  []string `json:"order"`
 		Cells  map[string]struct {
-			Status    string `json:"status"`
-			Reason    string `json:"reason"`
-			Proof     string `json:"proof"`
-			Route     string `json:"route"`
-			Exchanges *int   `json:"exchanges"`
+			Status     string `json:"status"`
+			Reason     string `json:"reason"`
+			Proof      string `json:"proof"`
+			Route      string `json:"route"`
+			Exchanges  *int   `json:"exchanges"`
+			Transients *int   `json:"transient_refusals"`
 		} `json:"cells"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
@@ -135,12 +139,19 @@ func checkCellsDocument(t *testing.T, rec *v1host.Recorder, cells []harnessCell)
 			if got.Status == v1host.StatusPass && *got.Exchanges == 0 {
 				t.Fatalf("cell %s: PASS without a public exchange", hc.id)
 			}
+			if got.Transients == nil {
+				t.Fatalf("cell %s: executed without a transient_refusals count", hc.id)
+			}
+			checkTransientEvidence(t, rec, hc.id, got.Status, *got.Transients)
 		}
-		exchanges := -1
+		exchanges, transients := -1, -1
 		if got.Exchanges != nil {
 			exchanges = *got.Exchanges
 		}
-		t.Logf("%s %s: %s (exchanges %d) %s", rec.Engine(), hc.id, got.Status, exchanges, got.Reason)
+		if got.Transients != nil {
+			transients = *got.Transients
+		}
+		t.Logf("%s %s: %s (exchanges %d, transient refusals %d) %s", rec.Engine(), hc.id, got.Status, exchanges, transients, got.Reason)
 	}
 }
 
@@ -363,7 +374,9 @@ type (
 		RequestRedacted  bool                `json:"request_redacted"`
 		ResponseRedacted bool                `json:"response_redacted"`
 		ErrorCode        string              `json:"error_code"`
+		TraceID          string              `json:"trace_id"`
 		Replayed         bool                `json:"replayed"`
+		Attempt          int                 `json:"attempt"`
 	}
 	redactionRecord struct {
 		Cell           string           `json:"cell"`
@@ -473,6 +486,123 @@ func checkReplayEvidence(t *testing.T, rec *v1host.Recorder, cell string) int {
 		t.Logf("wire.jsonl exchange %d (%s) replays exchange %d (%s): +%d bytes, exactly the marker", l.Seq, l.Step, o.Seq, o.Step, len(l.ResponseBytes)-len(o.ResponseBytes))
 	}
 	return replays
+}
+
+// Evidence of transient refusals: the notes.jsonl value of kind
+// v1host.TransientNoteKind (the members the check reads) and a
+// digests.jsonl line.
+type (
+	transientRecord struct {
+		Step      string `json:"step"`
+		Seq       int    `json:"seq"`
+		Attempt   int    `json:"attempt"`
+		Code      string `json:"error_code"`
+		Transient bool   `json:"transient"`
+		ZeroWrite *bool  `json:"zero_write"`
+		Decision  string `json:"decision"`
+		Cause     string `json:"cause"`
+	}
+	digestRecord struct {
+		Cell        string `json:"cell"`
+		Step        string `json:"step"`
+		Phase       string `json:"phase"`
+		Source      string `json:"source"`
+		StoreID     string `json:"store_id"`
+		Incarnation string `json:"incarnation"`
+		Head        uint64 `json:"head"`
+		Records     int    `json:"records"`
+		Receipts    int    `json:"receipts"`
+		Changesets  int    `json:"changesets"`
+		Digest      string `json:"digest"`
+	}
+)
+
+// checkTransientEvidence re-reads the evidence of one executed cell and
+// checks every time-limit refusal the host client noted, independently of
+// the client's own checks:
+//
+//   - the counted notes (transient) number the cell's transient_refusals;
+//   - each note names a wire line of the cell with its step, sequence,
+//     attempt and error code, and claims no cause;
+//   - each counted note has a readback digest before and after its attempt
+//     with the same store, head, counters and durable digest (a zero write);
+//   - each retried note is followed by a wire line of the same step with the
+//     next attempt number and exactly the same request bytes;
+//   - a PASS cell has no time-limit refusal the client returned (every one
+//     it noted was retried).
+//
+// It returns the number of counted notes.
+func checkTransientEvidence(t *testing.T, rec *v1host.Recorder, cell, status string, counted int) int {
+	t.Helper()
+	wire := map[int]wireRecord{}
+	for _, l := range readJSONL[wireRecord](t, rec, v1host.WireFile) {
+		if l.Cell == cell {
+			wire[l.Seq] = l
+		}
+	}
+	digests := map[string]digestRecord{}
+	for _, d := range readJSONL[digestRecord](t, rec, v1host.DigestsFile) {
+		if d.Cell == cell {
+			digests[d.Step+"/"+d.Phase] = d
+		}
+	}
+	transients := 0
+	for _, n := range readJSONL[noteRecord](t, rec, v1host.NotesFile) {
+		if n.Cell != cell || n.Kind != v1host.TransientNoteKind {
+			continue
+		}
+		var r transientRecord
+		if err := json.Unmarshal(n.Value, &r); err != nil {
+			t.Fatalf("cell %s: undecodable transient note: %v", cell, err)
+		}
+		w, ok := wire[r.Seq]
+		if !ok || w.Step != r.Step || w.Attempt != r.Attempt || w.ErrorCode != r.Code || !v1host.IsTransientCode(r.Code) {
+			t.Fatalf("cell %s: transient note %s seq %d attempt %d (%s) does not name its wire line", cell, r.Step, r.Seq, r.Attempt, r.Code)
+		}
+		if !strings.HasPrefix(r.Cause, "unconfirmed") {
+			t.Fatalf("cell %s: transient note %s seq %d claims a cause", cell, r.Step, r.Seq)
+		}
+		if status == v1host.StatusPass && r.Decision != v1host.TransientRetried {
+			t.Fatalf("cell %s is PASS but the client returned the time-limit refusal %s seq %d: %s", cell, r.Step, r.Seq, r.Decision)
+		}
+		if !r.Transient {
+			continue
+		}
+		transients++
+		phase := fmt.Sprintf("attempt-%d", r.Attempt)
+		before, hasBefore := digests[r.Step+"/"+phase+"-before"]
+		after, hasAfter := digests[r.Step+"/"+phase+"-after"]
+		if r.ZeroWrite != nil {
+			if !hasBefore || !hasAfter || before.Source != v1host.SourceReadback || after.Source != v1host.SourceReadback {
+				t.Fatalf("cell %s: transient refusal %s seq %d has no readback digest pair", cell, r.Step, r.Seq)
+			}
+			zero := before.StoreID == after.StoreID && before.Incarnation == after.Incarnation && before.Head == after.Head &&
+				before.Records == after.Records && before.Receipts == after.Receipts && before.Changesets == after.Changesets && before.Digest == after.Digest
+			if zero != *r.ZeroWrite {
+				t.Fatalf("cell %s: transient refusal %s seq %d notes zero_write %t, its digests say %t", cell, r.Step, r.Seq, *r.ZeroWrite, zero)
+			}
+		}
+		if r.Decision != v1host.TransientRetried {
+			continue
+		}
+		if r.ZeroWrite == nil || !*r.ZeroWrite {
+			t.Fatalf("cell %s: transient refusal %s seq %d was retried without a proven zero write", cell, r.Step, r.Seq)
+		}
+		resent := false
+		for seq, l := range wire {
+			if seq > r.Seq && l.Step == r.Step && l.Attempt == r.Attempt+1 && l.RequestSHA256 == w.RequestSHA256 && bytes.Equal(l.RequestBytes, w.RequestBytes) && l.RPCID == w.RPCID {
+				resent = true
+			}
+		}
+		if !resent {
+			t.Fatalf("cell %s: transient refusal %s seq %d was not resent with the exact request bytes", cell, r.Step, r.Seq)
+		}
+		t.Logf("cell %s: %s seq %d attempt %d %s (trace %s) was a zero write and was resent", cell, r.Step, r.Seq, r.Attempt, r.Code, w.TraceID)
+	}
+	if transients != counted {
+		t.Fatalf("cell %s: %d transient refusal notes, cells.json counts %d", cell, transients, counted)
+	}
+	return transients
 }
 
 // evidenceNeedles are raw strings no evidence view may hold: a bearer

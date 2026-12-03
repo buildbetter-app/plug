@@ -52,19 +52,25 @@ func defectSource() service.OntologySource {
 // pages, and a User with no grant reads the same beads (CP7 Read is
 // principal-kind User). The Q6 count and the Q6 view.run type summary
 // answer {issue:2, defect:1}; the literal bead.ready groupByType shape is
-// refused invalid_params on this unmarked host. The Agent's Q5 claim takes
-// the first bead with a lease the server derives from the authenticated
-// key (one write, no new record); the User owner and the outsider Agent,
-// whose sponsor has no grant, are refused forbidden with no write. After
-// the claim the ready reads drop the claimed bead and the summary does not.
-// The next Q5 claim of the same bead is the cataloged JSON null with a
-// terminal receipt (one write, no change). Resending the exact bytes of the
-// null and of the claim replays each byte for byte with no write. Every read
-// and refusal is a zero write.
+// refused invalid_params on this unmarked host. At the same revision the
+// Service and both Agents (the worker, whose User sponsor holds the grant,
+// and the outsider) read the Q6 type summary, the Q6 count and a Q4 page
+// and get HTTP 200 with no group, a count of 0 and an empty page: real read
+// authority filters every non-User, so a permit-all read path (the view.run
+// read callbacks included) fails this cell on both engines. The Agent's Q5
+// claim takes the first bead with a lease the server derives from the
+// authenticated key (one write, no new record); the User owner and the
+// outsider Agent, whose sponsor has no grant, are refused forbidden with no
+// write. After the claim the ready reads drop the claimed bead and the
+// summary does not, and the non-Users, the claim holder included, still
+// read nothing. The next Q5 claim of the same bead is the cataloged JSON
+// null with a terminal receipt (one write, no change). Resending the exact
+// bytes of the null and of the claim replays each byte for byte with no
+// write. Every read and refusal is a zero write.
 func runH2FixedReads(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host.Engine) {
 	ctx, cancel := context.WithTimeout(context.Background(), cellTimeout)
 	defer cancel()
-	c.Declare("open", "create", "discovery", "q4-owner", "q4-reader", "q6-count", "q6-view", "q6-grouped-refused",
+	c.Declare("open", "create", "discovery", "q4-owner", "q4-reader", "q6-count", "q6-view", "q6-grouped-refused", "q6-nonuser",
 		"q5-claim", "claim-forbidden", "after-claim", "q5-null", "replay-null", "replay-claim", "wire-evidence")
 	var s session
 	ids := map[string]string{} // workload name -> bead ID
@@ -221,6 +227,18 @@ func runH2FixedReads(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1hos
 		}
 	})
 
+	c.Step("q6-nonuser", func(t *testing.T) {
+		// The Q6 type summary, the Q6 count and a Q4 page by the Service and
+		// both Agents at the owner's revision. CP7 Read filters non-Users
+		// rather than refusing them, so each read answers HTTP 200 with
+		// nothing visible; the owner's reads above saw the whole workload.
+		var seen map[string]any
+		s.zeroAround(t, "q6-nonuser", func() {
+			seen = requireNonUserReads(ctx, t, s, "q6-nonuser", workloadHead)
+		})
+		c.Note("h2-q6-nonuser", seen)
+	})
+
 	c.Step("q5-claim", func(t *testing.T) {
 		worker := s.h.Credential(v1host.RoleWorker)
 		var err error
@@ -303,6 +321,13 @@ func runH2FixedReads(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1hos
 				t.Fatalf("Q6 summary after the claim: %+v %v; want %v at revision %d", summary, err, h2Summary(), claimHead)
 			}
 		})
+		// The non-Users, the worker that now holds the claim lease included,
+		// still read nothing at the claim revision.
+		var seen map[string]any
+		s.zeroAround(t, "after-claim.nonuser", func() {
+			seen = requireNonUserReads(ctx, t, s, "after-claim.nonuser", claimHead)
+		})
+		c.Note("h2-after-claim-nonuser", seen)
 	})
 
 	c.Step("q5-null", func(t *testing.T) {
@@ -342,6 +367,49 @@ func runH2FixedReads(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1hos
 			t.Fatalf("wire.jsonl holds %d replays of cell %s, want 2", n, c.ID())
 		}
 	})
+}
+
+// h2NonUsers are the H2 callers that are not Users: the Service, the Agent
+// whose User sponsor holds the project grant, and the Agent whose sponsor
+// holds none.
+func h2NonUsers() []string {
+	return []string{v1host.RoleVerifier, v1host.RoleWorker, v1host.RoleOutsider}
+}
+
+// requireNonUserReads sends, for each H2 non-User, the Q6 view.run type
+// summary of the workload types, the Q6 bead.ready count and a Q4 page of
+// up to 10 beads, labelled <label>.<role>.<read>. Each must answer HTTP 200
+// with a well-formed result at revision: no group, a count of 0, and an
+// empty page without a cursor. It returns the observed outcomes for the
+// cell's notes.
+func requireNonUserReads(ctx context.Context, t *testing.T, s session, label string, revision uint64) map[string]any {
+	t.Helper()
+	seen := map[string]any{"revision": revision}
+	for _, r := range h2NonUsers() {
+		cred := s.h.Credential(r)
+		kind := cred.Principal.Kind
+		if kind == "user" {
+			t.Fatalf("role %s is a User; the non-User reads need a Service or an Agent", r)
+		}
+		summary, sx, err := v1host.Q6ViewSummary(ctx, s.h.Client(), s.c, label+"."+r+".q6-view", cred, s.project(), h2Types())
+		if err != nil || sx.HTTPStatus != http.StatusOK || len(summary.Groups.Keys) != 0 || len(summary.Groups.Counts) != 0 || summary.AsOf.Revision != revision {
+			t.Fatalf("%s (%s) view.run type summary: groups %v at revision %d (%v); want HTTP 200 with no group at revision %d",
+				r, kind, summary.Groups.Counts, summary.AsOf.Revision, err, revision)
+		}
+		count, cx, err := v1host.Q6Count(ctx, s.h.Client(), s.c, label+"."+r+".q6-count", cred, s.project())
+		if err != nil || cx.HTTPStatus != http.StatusOK || count.Count != 0 || count.Groups != nil || count.AsOf.Revision != revision {
+			t.Fatalf("%s (%s) bead.ready countOnly: %d at revision %d (%v); want HTTP 200 with 0 at revision %d",
+				r, kind, count.Count, count.AsOf.Revision, err, revision)
+		}
+		page, px, err := v1host.Q4Page(ctx, s.h.Client(), s.c, label+"."+r+".q4", cred, s.project(), 10, "")
+		if err != nil || px.HTTPStatus != http.StatusOK || len(page.Items) != 0 || page.NextCursor != "" || page.AsOf.Revision != revision {
+			t.Fatalf("%s (%s) bead.ready page: %v (cursor %t) at revision %d (%v); want HTTP 200 with no bead at revision %d",
+				r, kind, page.IDs(), page.NextCursor != "", page.AsOf.Revision, err, revision)
+		}
+		seen[r] = map[string]any{"kind": kind, "view_groups": len(summary.Groups.Keys), "count": count.Count, "page_items": len(page.Items),
+			"view_sha256": sha256Hex(sx.Response), "count_sha256": sha256Hex(cx.Response), "page_sha256": sha256Hex(px.Response)}
+	}
+	return seen
 }
 
 // methods sends rpc.methods with role's credential as a zero write and

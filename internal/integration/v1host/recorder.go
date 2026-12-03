@@ -51,7 +51,8 @@ const SourceReadback = "readback"
 const (
 	statusRule = "PASS: executed, every step PASS and at least one public HTTP JSON-RPC exchange; " +
 		"RED: executed with a mismatch, a failed or unfinished step, a skip, a panic or no public exchange; " +
-		"NOT_RUN: not executed, with the reason"
+		"NOT_RUN: not executed, with the reason; " +
+		"transient_refusals counts the transient time-limit refusals the host client resent or gave up on, each a zero write listed in notes.jsonl (kind transient-refusal)"
 	reasonUnreached     = "not executed: the scenario did not reach this cell"
 	reasonStepUnreached = "not executed: an earlier step failed or the cell ended first"
 	reasonNoExchange    = "no public wire exchange"
@@ -109,22 +110,22 @@ type Recorder struct {
 }
 
 type cellRecord struct {
-	status, reason, route string
-	started, ended        time.Time
-	running               bool
-	exchanges, digests    int
-	steps                 []*stepRecord
-	current               *stepRecord
-	panicked              string
-	skipped               bool
-	failedBeforeChecks    bool
-	stepNotStarted        string // the step whose subtest did not start, if any
+	status, reason, route          string
+	started, ended                 time.Time
+	running                        bool
+	exchanges, digests, transients int
+	steps                          []*stepRecord
+	current                        *stepRecord
+	panicked                       string
+	skipped                        bool
+	failedBeforeChecks             bool
+	stepNotStarted                 string // the step whose subtest did not start, if any
 }
 
 type stepRecord struct {
-	name, status, reason string
-	started, ended       time.Time
-	exchanges            int
+	name, status, reason  string
+	started, ended        time.Time
+	exchanges, transients int
 }
 
 // NewRecorder creates the recorder of suite on e.Name under the absolute
@@ -704,7 +705,9 @@ func (r *Recorder) Append(file string, v any) {
 
 // wireLine is one wire.jsonl entry. Request and response bytes are the
 // redacted exact bytes (base64 in JSON); their SHA-256 values hash the
-// originals. Headers, including Authorization, are never recorded.
+// originals. Headers, including Authorization, are never recorded. Attempt
+// numbers the sends of one call (a host client resends the exact bytes after
+// a transient refusal); trace_id is error.data.traceId.
 type wireLine struct {
 	Cell             string              `json:"cell"`
 	Step             string              `json:"step"`
@@ -724,7 +727,9 @@ type wireLine struct {
 	RequestRedacted  bool                `json:"request_redacted"`
 	ResponseRedacted bool                `json:"response_redacted"`
 	ErrorCode        string              `json:"error_code,omitempty"`
+	TraceID          string              `json:"trace_id,omitempty"`
 	Replayed         bool                `json:"replayed"`
+	Attempt          int                 `json:"attempt"`
 	TransportError   string              `json:"transport_error,omitempty"`
 	DecodeError      string              `json:"decode_error,omitempty"`
 }
@@ -757,7 +762,8 @@ func (r *Recorder) recordExchange(c *Cell, x *Exchange) {
 		ElapsedNS: x.Elapsed.Nanoseconds(), RequestBytes: request.Redacted, ResponseBytes: response.Redacted,
 		RequestSHA256: request.OriginalSHA256, ResponseSHA256: response.OriginalSHA256,
 		RequestRedacted: request.Changed(), ResponseRedacted: response.Changed(),
-		ErrorCode: x.ErrorCode, Replayed: x.Replayed, TransportError: x.TransportError, DecodeError: x.DecodeError,
+		ErrorCode: x.ErrorCode, TraceID: x.TraceID, Replayed: x.Replayed, Attempt: x.Attempt,
+		TransportError: x.TransportError, DecodeError: x.DecodeError,
 	}
 	if x.Principal.Kind != "" {
 		p := x.Principal
@@ -775,6 +781,27 @@ func (r *Recorder) recordExchange(c *Cell, x *Exchange) {
 		r.logRedactionLocked(x.Cell, x.Step, "response", x.Seq, response)
 	}
 	r.appendLocked(WireFile, line)
+}
+
+// recordTransient appends one TransientNote to notes.jsonl. A transient
+// refusal (n.Transient) is also counted for its cell and the cell's current
+// step, in cells.json transient_refusals.
+func (r *Recorder) recordTransient(c *Cell, n TransientNote) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cr, ok := r.cells[c.ID()]; ok && n.Transient && cr.running {
+		cr.transients++
+		if cr.current != nil {
+			cr.current.transients++
+		}
+		r.saveLocked()
+	}
+	r.appendLocked(NotesFile, struct {
+		Cell  string        `json:"cell"`
+		Kind  string        `json:"kind"`
+		UTC   string        `json:"utc"`
+		Value TransientNote `json:"value"`
+	}{c.ID(), TransientNoteKind, utcNow(), n})
 }
 
 func (r *Recorder) logRedactionLocked(cell, step, field string, seq int, x Redaction) {
@@ -856,24 +883,26 @@ type cellsDocument struct {
 }
 
 type cellView struct {
-	Status    string     `json:"status"`
-	Reason    string     `json:"reason,omitempty"`
-	Proof     string     `json:"proof,omitempty"`
-	Route     string     `json:"route,omitempty"`
-	UTCStart  string     `json:"utc_start,omitempty"`
-	UTCEnd    string     `json:"utc_end,omitempty"`
-	Exchanges *int       `json:"exchanges,omitempty"`
-	Digests   *int       `json:"digests,omitempty"`
-	Steps     []stepView `json:"steps,omitempty"`
+	Status     string     `json:"status"`
+	Reason     string     `json:"reason,omitempty"`
+	Proof      string     `json:"proof,omitempty"`
+	Route      string     `json:"route,omitempty"`
+	UTCStart   string     `json:"utc_start,omitempty"`
+	UTCEnd     string     `json:"utc_end,omitempty"`
+	Exchanges  *int       `json:"exchanges,omitempty"`
+	Digests    *int       `json:"digests,omitempty"`
+	Transients *int       `json:"transient_refusals,omitempty"`
+	Steps      []stepView `json:"steps,omitempty"`
 }
 
 type stepView struct {
-	Name      string `json:"name"`
-	Status    string `json:"status"`
-	Reason    string `json:"reason,omitempty"`
-	Exchanges int    `json:"exchanges"`
-	UTCStart  string `json:"utc_start,omitempty"`
-	UTCEnd    string `json:"utc_end,omitempty"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Reason     string `json:"reason,omitempty"`
+	Exchanges  int    `json:"exchanges"`
+	Transients int    `json:"transient_refusals,omitempty"`
+	UTCStart   string `json:"utc_start,omitempty"`
+	UTCEnd     string `json:"utc_end,omitempty"`
 }
 
 func (r *Recorder) cellsDocumentLocked() cellsDocument {
@@ -885,13 +914,13 @@ func (r *Recorder) cellsDocumentLocked() cellsDocument {
 		cr := r.cells[id]
 		v := cellView{Status: cr.status, Reason: cr.reason}
 		if !cr.started.IsZero() {
-			exchanges, digests := cr.exchanges, cr.digests
+			exchanges, digests, transients := cr.exchanges, cr.digests, cr.transients
 			v.Proof, v.Route = ProofPublicWire, cr.route
 			v.UTCStart, v.UTCEnd = formatUTC(cr.started), formatUTC(cr.ended)
-			v.Exchanges, v.Digests = &exchanges, &digests
+			v.Exchanges, v.Digests, v.Transients = &exchanges, &digests, &transients
 			for _, s := range cr.steps {
 				v.Steps = append(v.Steps, stepView{
-					Name: s.name, Status: s.status, Reason: s.reason, Exchanges: s.exchanges,
+					Name: s.name, Status: s.status, Reason: s.reason, Exchanges: s.exchanges, Transients: s.transients,
 					UTCStart: formatUTC(s.started), UTCEnd: formatUTC(s.ended),
 				})
 			}

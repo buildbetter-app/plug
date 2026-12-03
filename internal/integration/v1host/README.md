@@ -195,12 +195,12 @@ the process environment and registers the engine's DSNs as literal secrets.
 
 | File | Content |
 |---|---|
-| `cells.json` | per cell: `status` (`PASS`, `RED` or `NOT_RUN`), `reason`, and for an executed cell `proof: public-wire`, `route`, start and end, `exchanges`, `digests` and ordered `steps`; at the end `final: true` and the `secret_scan` summary |
-| `wire.jsonl` | one line per exchange: cell, step, sequence, method, raw RPC id, role, principal, credential SHA-256, HTTP status, start and elapsed time, redacted request and response bytes (base64), SHA-256 of the original bytes, redaction flags, error code, `replayed` |
-| `digests.jsonl` | labelled readback digests (`source: readback`) |
+| `cells.json` | per cell: `status` (`PASS`, `RED` or `NOT_RUN`), `reason`, and for an executed cell `proof: public-wire`, `route`, start and end, `exchanges`, `digests`, `transient_refusals` and ordered `steps` (each with its `exchanges` and, when any, `transient_refusals`); at the end `final: true` and the `secret_scan` summary |
+| `wire.jsonl` | one line per exchange: cell, step, sequence, method, raw RPC id, role, principal, credential SHA-256, HTTP status, start and elapsed time, redacted request and response bytes (base64), SHA-256 of the original bytes, redaction flags, error code, `trace_id` (`error.data.traceId`), `replayed`, and `attempt` (the send of its call, from 1) |
+| `digests.jsonl` | labelled readback digests (`source: readback`); a transient refusal adds `attempt-<n>-before` and `attempt-<n>-after` of its step |
 | `redactions.jsonl` | every redaction: cell, step, field, sequence, rules, matches and both SHA-256 values |
 | `engines.jsonl`, `hosts.jsonl` | engine identities and host lifecycle events of cells |
-| `notes.jsonl` | free-form cell notes |
+| `notes.jsonl` | free-form cell notes, and one `transient-refusal` note per time-limit refusal the host client saw (see "Wire client") |
 | `watch.jsonl` | frames of watch streams opened with `Host.OpenWatch` (only when a watch transport is mounted) |
 
 - **Statuses.** `cells.json` is written atomically (temporary file, then
@@ -264,7 +264,49 @@ follows no redirects and does no compression.
   transport opening its stream; the token is never formatted or returned.
 - **Helpers.** `Key(label)` is the hex SHA-256 of the label, a valid
   idempotency key. `OutcomeProblems`, `RequireOK` and `RequireErrorCode`
-  check the HTTP status and the typed error code.
+  check the HTTP status and the typed error code. An unexpected error is
+  named with its code, message, retryable flag, trace ID, elapsed time and
+  attempt, and why a time-limit refusal was not resent. `ReplayProblems`
+  (and `RequireReplay`) names an error response the same way instead of
+  comparing bytes against it.
+- **Transient time-limit refusals.** On a loaded host the stock
+  composition answers some requests `authz_unavailable` (HTTP 200) or
+  `authn_unavailable` (HTTP 503), both retryable. The owner's and the
+  review's per-request diagnostics (instrumented builds, 2026-12-03) traced
+  every refusal they instrumented to a fixed time limit expiring: a chain
+  component's budget (`internal/core/authz` `Chain.budget`, 50 ms by
+  default), the Writer's fixed 100 ms authorize stage
+  (`internal/core/pipeline` `Writer.authorize`), or the 50 ms
+  authentication provider limit. The wire carries no server-side cause
+  (every `authz_unavailable` source answers the same shape), so for any
+  other refusal the cause is unconfirmed and that expiry only suspected.
+  - A client from `NewClient` sends every call once. The host's client
+    (`Host.Client`, and every query helper through it) resends a refusal
+    with the exact same bytes (same JSON-RPC id and idempotency key), at
+    most `HostConfig.TransientAttempts` sends in all (default
+    `DefaultTransientAttempts`, 5), with a backoff of 50 ms times the
+    attempt.
+  - It resends only a refusal that `ClassifyTransient` calls retryable:
+    the code with its HTTP status, `retryable: true`, no hint, no details,
+    no result, no replay marker, and an elapsed time in
+    `[TransientMinElapsed, TransientMaxElapsed)` = [50 ms, 5 s). A sooner
+    answer cannot be such an expiry; a later one is a stall and surfaces.
+  - It proves each refused attempt changed nothing: a readback digest
+    before every send and after a refusal must agree (`ZeroWriteProblems`),
+    and the storage lease must not be lost (a past renewal error is only
+    recorded). Otherwise it stops and returns the refusal.
+  - Every send is a `wire.jsonl` line. Each time-limit refusal is a
+    `transient-refusal` note (`TransientNote`: step, sequence, attempt,
+    code, trace ID, elapsed time, window, digest marks, lease, decision,
+    and the cause "unconfirmed"); the ones in the window count in the
+    cell's and step's `transient_refusals`, so load-induced refusals stay
+    visible rather than hidden. The returned exchange carries the earlier
+    refusals in `Refused`, its `Attempt`, and in `Retry` why a refusal was
+    not resent (`exhausted: ...`, `stopped: ...`, `not retried: ...`).
+  - A call that expects a time-limit refusal sends with
+    `WithoutTransientRetry(ctx)`; `OutcomeProblems` refuses such an
+    expectation on an exchange the client resent. A host that must record
+    every refusal as it came sets `TransientAttempts: 1`.
 
 ## Host
 
@@ -368,6 +410,9 @@ cell's test, so one host spans the cell's steps.
     the same.
   - `Rebind` replaces the composition on the same store and lease and keeps
     the credentials.
+  - The bind's client resends transient time-limit refusals under
+    `TransientAttempts` (see "Wire client"); the `host-config` note records
+    the attempt limit and the window.
   - Edits passed to `Reopen` or `Rebind` may change the hooks. An edit that
     changes the seeding or identity fields is refused.
 - **Evidence.**
@@ -479,6 +524,11 @@ that subscribes and reads the stream; see `COMPOSITION.md` section 4 in
   They point `TEST_UNDECLARED_OUTPUTS_DIR` at a temporary directory. The
   recorder lifecycle test runs the test binary again as a child process,
   because its deliberately `RED` cells must fail a test.
+  - The transient resend tests (`transient_test.go`) answer synthetic
+    time-limit refusals, from a scripted stub with a fake digest guard and
+    from a handler wrapper in front of a real SQLite host, to exercise the
+    classification, the zero-write proof, the exact resend and the
+    evidence deterministically. They are harness tests, not cells.
   - The fixture start and reaper tests (`fixture_start_test.go`) use a
     fake Docker CLI written into a temporary directory. The code under test
     gets a `PATH` holding only that fake plus `sleep` and `date`, so no

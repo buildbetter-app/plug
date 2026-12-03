@@ -253,11 +253,15 @@ func runDiagLifecycleQ5(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1
 	var alpha, beta string
 
 	c.Step("open", func(t *testing.T) {
+		// TransientAttempts 1: this is the literal Profile L record, so every
+		// request is sent once and its outcome is recorded as it came, never
+		// resent after a time-limit refusal.
 		s = openHost(ctx, t, c, rec, e, v1host.HostConfig{
 			InstallLifecycle: true,
 			Lifecycle: []authzrpc.LifecycleGrant{
 				v1host.CloseGrant(v1host.DefaultProject, role(t, v1host.RoleOwner), "issue", "todo", "done"),
 			},
+			TransientAttempts: 1,
 		})
 		d := s.digest(t, "open", "after")
 		if d.Head != 1 || d.Changesets != 1 || d.Receipts != 0 || d.Records != 2 {

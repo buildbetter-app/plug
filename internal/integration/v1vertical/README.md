@@ -32,6 +32,15 @@ ports.
     `authzrpc.New` (fixed CP7, `Hierarchy`) with `authnapikey` API keys.
   - Store digests are labelled readback through a separate read-only
     connection.
+  - The host's client resends a transient time-limit refusal
+    (`authz_unavailable` or `authn_unavailable`) with the exact bytes, at
+    most 5 sends, and only after proving the refused attempt wrote nothing
+    (see the v1host README, "Wire client"). After the cells, every executed
+    cell's refusals are checked again from the evidence files alone: each
+    note names its wire line, each counted one has an equal readback digest
+    pair, each retried one is followed by the next attempt with the same
+    request bytes, a PASS cell gave up on none, and the count equals the
+    cell's `transient_refusals`. The test log prints that count per cell.
 
 - `TestDiagnostics` records the opt-in diagnostics on both engines, in suite
   `v1-vertical-diagnostics` (see Diagnostics). They are not cells.
@@ -41,7 +50,7 @@ ports.
 | Cell | Landed | What it proves |
 |---|---|---|
 | `H1-engines` | S4 | open, seed, digest, close and cold reopen of each engine |
-| `H2-fixed-reads` | S6 | discovery, Q4 pages, Q6 count and type summary, Q5 claim, refusals, null and replays |
+| `H2-fixed-reads` | S6 | discovery, Q4 pages, Q6 count and type summary, the same reads filtered for non-Users, Q5 claim, refusals, null and replays |
 | `H3-cold-reopen-replay` | S4 | write, exact-byte replay, changed-payload refusal, cold reopen, replay again |
 | `H4-redaction` | S4 | credential and connection-URL redaction, secret scan |
 
@@ -102,22 +111,30 @@ policy, and the CP7 `view.run` type summary mounted (`MountViews`).
 8. `q6-grouped-refused`. The literal `bead.ready countOnly+groupByType` is
    refused `invalid_params` naming `groupByType` on this unmarked host
    (decision D1; see `typedscope/`).
-9. `q5-claim`. The Agent's `bead.claimNext` of `q-alpha` is one write
+9. `q6-nonuser`. At the same revision, the Service, the worker Agent (its
+   User sponsor holds the grant) and the outsider Agent each read the Q6
+   type summary, the Q6 count and a Q4 page. Each answers HTTP 200 with no
+   group, a count of 0 and an empty page: CP7 Read filters non-Users. A
+   permit-all read path, including the `view.run` read callbacks, fails
+   this step on both engines.
+10. `q5-claim`. The Agent's `bead.claimNext` of `q-alpha` is one write
    (head +1, one receipt, no new record). The bead is `in_progress` under a
    lease whose principal is `agent:v1-worker` sponsored by `user:v1-owner`.
    That comes from the authenticated key: the request carries only `filter`
    and `_meta`.
-10. `claim-forbidden`. The owner (a User) and the outsider Agent (its
+11. `claim-forbidden`. The owner (a User) and the outsider Agent (its
     sponsor has no grant) are refused `forbidden`.
-11. `after-claim`. The Q4 page and Q6 count drop the claimed bead. The type
-    summary still counts it, because it is not readiness-aware.
-12. `q5-null`. The next `bead.claimNext` of the same bead returns the
+12. `after-claim`. The Q4 page and Q6 count drop the claimed bead. The type
+    summary still counts it, because it is not readiness-aware. The three
+    non-Users, the worker that holds the claim included, still read
+    nothing at the claim revision.
+13. `q5-null`. The next `bead.claimNext` of the same bead returns the
     cataloged JSON null with a terminal receipt: head +1, one receipt, no
     change.
-13. `replay-null` and `replay-claim`. The exact bytes of the null and of the
+14. `replay-null` and `replay-claim`. The exact bytes of the null and of the
     claim replay: the original bytes plus `,"_meta":{"replayed":true}`, and
     nothing is written.
-14. `wire-evidence`. Both replay lines in `wire.jsonl` pass the independent
+15. `wire-evidence`. Both replay lines in `wire.jsonl` pass the independent
     marker check.
 
 Every read and refusal in H2 is a zero write.
@@ -173,7 +190,9 @@ Every read and refusal in H2 is a zero write.
 8. `redaction-hashes`. Every H4 redaction entry must reproduce from the
    in-memory original: the original SHA-256, the redacted SHA-256 (equal to
    the hash of the `wire.jsonl` bytes), the rules and the matches. An
-   exchange has an entry exactly when re-redaction changes it.
+   exchange has an entry exactly when re-redaction changes it. The cell's
+   exchanges include any transient refusal a call was resent after; each
+   has its own wire line and is checked the same way.
 
 Every read, refusal and replay in H4 is a zero write.
 
@@ -185,7 +204,16 @@ Diagnostics are not brief cells and never count toward H1-H4.
 It stays `NOT_RUN` unless `PLUG_V1_DIAGNOSTICS=lifecycle-q5` is set; an
 unknown name fails the test.
 
-- Profile: H1's lifecycle profile.
+- Profile: H1's lifecycle profile. It is the stock-host counterpart of the
+  owner's Profile L: the exact User-close lifecycle policy on the fixed CP7
+  host, without the V1 leaves (`COMPOSITION.md`, section 1). The owner's
+  decision records that the claim-next stall reproduces on the pure V0
+  composition, records Q5 on Profile L literally RED and hands it to the
+  queue/claim owner (D2, `COMPOSITION.md` section 7). The qualifying Q5
+  cell runs on Profile I. This diagnostic is the literal record of that
+  limitation here.
+- Its host sends every request once (`TransientAttempts: 1`), so each
+  outcome is recorded exactly as it came, never resent.
 - Calls: the Agent's two creates, a Q5 claim and a Q5 null, a direct
   `bead.claim` of the same bead (recorded only), and the owner's default
   `bead.close`.

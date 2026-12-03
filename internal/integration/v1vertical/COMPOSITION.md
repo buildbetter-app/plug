@@ -3,8 +3,8 @@
 These are provisional notes for the V1 owner (ledger issue 0000000011). They
 cover two things:
 
-- how one host per engine composes every V1 leaf through
-  `v1host.HostConfig`;
+- how the host of each engine, in the owner's two profiles I and L,
+  composes every V1 leaf through `v1host.HostConfig`;
 - the adapters the owner writes from the leaves to the `gateattest` ports.
 
 The leaves were read with `git show` at the heads below. Names may still
@@ -18,25 +18,70 @@ leaves land.
 | `impl/generalized-v1-attest` | `dbaca4a97` | `internal/core/gateattest`: ports and writer. There is no `gate.attest` extension or decision consumer yet. |
 | `impl/generalized-v1-adapt` | `1965889ba` | `internal/server/v1attestcompose`: a README only |
 
-## 1. One host per engine
+## 1. Two host profiles per engine
 
 Each cell runs on SQLite and then PostgreSQL. It opens one host with
 `v1host.OpenHost(t, engine.Fresh(t), rec, cell, cfg)` and sends every
 request through the served handler over loopback. v1host itself writes only
-the seeding changeset, its lease and `ReplaceFacts`. The integrated `cfg`:
+the seeding changeset, its lease and `ReplaceFacts`.
 
-| `HostConfig` field | Integrated value |
-|---|---|
-| `Source` | `{Base: merged}`, where `merged` is `ontology.MergeEdition2Projection(ontology.DefaultDocument(), layer)` (section 2) |
-| `InstallLifecycle`, `Lifecycle` | `CloseGrant(owner, issue, todo, done)`, for the ordinary close alias O2 (see D2 in section 7) |
-| `Principals` | `DefaultPrincipals()` plus the permit principals the ordinary cells use: author `agent:v1-author` (sponsor `user:v1-owner`), approver `user:v1-approver` and CI `service:v1-ci` |
-| `Ontology` | the edition-2 hook (section 2) |
-| `MountViews` | `true`, so the `view.run` type summary serves the Q6 grouped count (D1) |
-| `Extensions` | fresh ordinary and attest extensions on every bind (section 3) |
-| `Issuer` | the presence bindings issuer, with no provider of its own (section 4) |
-| `Compose` | `v1compose.New`, then `Start`, then the registry bindings (section 4) |
-| `Watch` | an adapter over the owner's watch route (section 4) |
-| `WrapProvider`, `WrapHandler`, `Configure` | unset (section 4) |
+The owner decided on two labelled profiles per engine
+(`round-6/implementation/v1/decision-q5-host-profiles.md`, 2026-12-02,
+"Owner decision: V1 host profiles for Q5 and the close alias"):
+
+- **Profile I** has no lifecycle policy. It hosts Q4, Q5 (claim and null),
+  Q6, the write receipt and watch release, the protected gate, attest and
+  stop. The qualifying Q5 cell runs here.
+- **Profile L** is Profile I plus the exact User-close lifecycle policy. It
+  hosts O2 only: the `bead.close` alias with its selector-specific refusal
+  and authorized replay. Q5 on Profile L is recorded literally RED (see D2,
+  section 7); it is never the qualifying Q5 cell.
+
+| `HostConfig` field | Profile I | Profile L |
+|---|---|---|
+| `Source` | `{Base: merged}`, where `merged` is `ontology.MergeEdition2Projection(ontology.DefaultDocument(), layer)` (section 2) | same |
+| `InstallLifecycle`, `Lifecycle` | unset: `false`, no grants | `true`, `CloseGrant(owner, issue, todo, done)` |
+| `Principals` | `DefaultPrincipals()` plus the permit principals the ordinary cells use: author `agent:v1-author` (sponsor `user:v1-owner`), approver `user:v1-approver` and CI `service:v1-ci` | same |
+| `Ontology` | the edition-2 hook (section 2) | same |
+| `MountViews` | `true`, so the `view.run` type summary serves the Q6 grouped count (D1) | same |
+| `Extensions` | fresh ordinary and attest extensions on every bind (section 3) | same |
+| `Issuer` | the presence bindings issuer, with no provider of its own (section 4) | same |
+| `Compose` | `v1compose.New`, then `Start`, then the registry bindings (section 4) | same |
+| `Watch` | an adapter over the owner's watch route (section 4) | same |
+| `WrapProvider`, `WrapHandler`, `Configure` | unset (section 4) | same |
+| `TransientAttempts` | unset: the default 5 (see below) | same |
+
+**Composing through the v1compose full builder.** If `Compose` builds the
+host with `v1compose.Config.V1` set (`V1.Profile` `ProfileI` or
+`ProfileL`), the builder installs the V1 layer and the profile's policy
+itself, and `prepareV1` refuses a `Host.Ontology`, `Host.Audit`,
+`Host.HistoricalOntology` or `Host.LifecyclePolicy` that is already set.
+v1host always sets `Ontology` and `Audit` (and `LifecyclePolicy` with
+`InstallLifecycle`), so the `Compose` hook clears all four before the call,
+as the vertical cells' `compose` does (`vc_fullhost_test.go`, branch
+`impl/generalized-v1-vcells` at `764b89027`). For Profile L it also passes
+`v1host.NodeRef(v1host.LifecyclePolicyID)` as `V1.LifecyclePolicy`: the
+record v1host seeds with `InstallLifecycle`. Profile I passes none, and
+`prepareV1` refuses one ("profile I has no lifecycle policy").
+
+**Transient time-limit refusals.** On this loaded host the stock
+composition answers some requests `authz_unavailable` (HTTP 200) or
+`authn_unavailable` (HTTP 503), both retryable. The owner's and the
+review's per-request diagnostics (instrumented builds, 2026-12-03) traced
+every refusal they instrumented to a fixed authorization or authentication
+time limit expiring; the wire carries no cause, so for any other refusal
+the cause is unconfirmed and that expiry is only suspected. The host's client
+(`Host.Client`, and every query helper through it) resends such a refusal
+with the exact request bytes, at most `HostConfig.TransientAttempts` sends
+in all (default 5). It does so only when the refusal has the bare
+time-limit shape inside 50 ms <= elapsed < 5 s, a readback digest before
+and after it shows no change, and the storage lease is not lost. Every send is
+a `wire.jsonl` line with its `attempt` and `trace_id`; each refusal is a
+`transient-refusal` note with the cause "unconfirmed", counted in the
+cell's `transient_refusals`. A call that expects a time-limit refusal sends
+with `v1host.WithoutTransientRetry(ctx)`, and a literal record (such as
+`D-lifecycle-q5`) sets `TransientAttempts: 1`. See the v1host README, "Wire
+client".
 
 ## 2. The edition-2 record and the `Ontology` hook
 
@@ -349,15 +394,23 @@ construction otherwise.
      unmarked store.
    - On the integrated host, use the `view.run` type summary for the Q6
      grouped count (`MountViews`; H2 step `q6-view`).
-4. **D2: the lifecycle policy and Q5.**
+4. **D2: the lifecycle policy and Q5 (decided).**
    - On a host with the exact User-close lifecycle policy, the Agent's
-     `bead.claimNext` runs to the 30 s request timeout. It ends
-     `authz_unavailable` or `busy` (diagnostic `D-lifecycle-q5`, RED on
-     both engines).
+     `bead.claimNext` does not claim. It ends `authz_unavailable` or `busy`
+     with no write (diagnostic `D-lifecycle-q5`, RED on both engines). In
+     attempt 131, three of the four Q5 requests ran 28-30 s; the PostgreSQL
+     claim ended at 2.3 s.
    - Cause unconfirmed. Suspected: a policy refusal that `claimNextRace`
      keeps retrying.
-   - The integrated host needs both the policy (O2) and Q5 (V-REL), so this
-     needs an owner decision or a product fix.
+   - Decided by the owner (`decision-q5-host-profiles.md`, items 1-3): the
+     qualifying Q5 cell runs on Profile I, which has no lifecycle policy,
+     and O2 runs on Profile L. Q5 on Profile L is recorded literally RED as
+     a predecessor limitation (it reproduces on the V0 composition) and is
+     handed to the queue/claim owner (S6c).
+   - `D-lifecycle-q5` is the literal record of that limitation on the stock
+     fixed host with the same User-close policy (Profile L's policy without
+     the V1 leaves). Its host sends each request once
+     (`TransientAttempts: 1`), so every outcome is recorded as it came.
 5. **`event.list` over the seeding changeset.**
    - The seeded `lifecycle_policy` record has no canonical event in the
      default describer (section 2).

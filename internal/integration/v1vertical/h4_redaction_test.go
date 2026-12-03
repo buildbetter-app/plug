@@ -53,8 +53,12 @@ func runH4Redaction(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 	var fake *v1host.Credential
 	var subject string
 	var subjectRevision uint64
+	// sent holds every exchange of the cell in order: the transient
+	// refusals a call was resent after (Exchange.Refused) are exchanges with
+	// wire lines of their own, checked like the rest.
 	var sent []v1host.Exchange
 	keep := func(x v1host.Exchange) v1host.Exchange {
+		sent = append(sent, x.Refused...)
 		sent = append(sent, x)
 		return x
 	}

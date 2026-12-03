@@ -16,6 +16,8 @@ internal/integration/v1host/recorder_test.go
 internal/integration/v1host/redact.go
 internal/integration/v1host/redact_test.go
 internal/integration/v1host/seed.go
+internal/integration/v1host/transient.go
+internal/integration/v1host/transient_test.go
 internal/integration/v1host/unbind_test.go
 internal/integration/v1host/views.go
 internal/integration/v1host/watch.go

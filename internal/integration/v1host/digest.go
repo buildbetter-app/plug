@@ -430,7 +430,10 @@ func RequireWrite(t testing.TB, step string, before, after StoreDigest, want Wri
 // _meta.replayed marker, and the result bytes must be equal. When the
 // JSON-RPC ids are equal the replay must be exactly the original bytes with
 // the marker appended before the final brace. The raw response bytes are
-// decoded here, independently of any parsed Exchange fields.
+// decoded here, independently of any parsed Exchange fields. An error
+// response is named with its error.data.code, retryable flag and trace ID
+// (and, for a time-limit refusal, why the client did not resend it), and
+// the byte comparisons, meaningless against an error, are skipped.
 func ReplayProblems(original, replay Exchange, before, after StoreDigest) []string {
 	var p []string
 	for _, z := range ZeroWriteProblems(before, after) {
@@ -445,7 +448,16 @@ func ReplayProblems(original, replay Exchange, before, after StoreDigest) []stri
 		return append(p, fmt.Sprintf("undecodable response: original %v, replay %v", oerr, rerr))
 	}
 	if o.Error != nil || r.Error != nil {
-		p = append(p, "a replay compares two successful results; an error response is present")
+		for _, side := range []struct {
+			name string
+			env  envelope
+			x    Exchange
+		}{{"original", o, original}, {"replay", r, replay}} {
+			if side.env.Error != nil {
+				p = append(p, fmt.Sprintf("the %s is an error response, not a result: %s", side.name, envelopeErrorFacts(side.env, side.x)))
+			}
+		}
+		return p
 	}
 	if len(o.Result) == 0 || len(r.Result) == 0 {
 		p = append(p, "a response has no result member")

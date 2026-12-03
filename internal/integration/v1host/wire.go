@@ -42,6 +42,15 @@ var rolePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 // issuer's binding; the server derives identity from the credential).
 // TransportError is set when no complete HTTP response arrived, and
 // DecodeError when the response is not a single JSON-RPC envelope.
+//
+// A host client resends the exact bytes after a transient time-limit
+// refusal (see ClassifyTransient). Attempt numbers the sends of one call
+// from 1; Refused holds the transient refusals that preceded this exchange
+// in its call, oldest first, each a recorded exchange of its own that the
+// client proved changed nothing. Retry explains why the client returned a
+// time-limit refusal without resending it (again): the attempt limit, a
+// store change, a lost lease, the context, or a refusal outside the
+// transient shape. TraceID is error.data.traceId.
 type Exchange struct {
 	Cell, Step, Method, ID, Role string
 	Principal                    model.PrincipalRef
@@ -52,17 +61,45 @@ type Exchange struct {
 	Result                       json.RawMessage
 	Error                        *wire.Error
 	ErrorCode                    string
+	TraceID                      string
 	Replayed                     bool
 	TransportError, DecodeError  string
 	Started                      time.Time
 	Elapsed                      time.Duration
+	Attempt                      int
+	Refused                      []Exchange
+	Retry                        string
 }
 
 // Format prints a summary without the request and response bytes, for
 // every verb.
 func (x Exchange) Format(f fmt.State, _ rune) {
-	fmt.Fprintf(f, "v1host.Exchange{seq:%d cell:%q step:%q method:%q role:%q http:%d error:%q replayed:%t transport:%q decode:%q elapsed:%s request:%dB response:%dB}",
-		x.Seq, x.Cell, x.Step, x.Method, x.Role, x.HTTPStatus, x.ErrorCode, x.Replayed, x.TransportError, x.DecodeError, x.Elapsed, len(x.Request), len(x.Response))
+	fmt.Fprintf(f, "v1host.Exchange{seq:%d cell:%q step:%q method:%q role:%q http:%d error:%q replayed:%t transport:%q decode:%q elapsed:%s attempt:%d refused:%d retry:%q request:%dB response:%dB}",
+		x.Seq, x.Cell, x.Step, x.Method, x.Role, x.HTTPStatus, x.ErrorCode, x.Replayed, x.TransportError, x.DecodeError, x.Elapsed,
+		x.Attempt, len(x.Refused), x.Retry, len(x.Request), len(x.Response))
+}
+
+// errorFacts describes the error of x for a failure message: its code,
+// message, retryable flag, trace ID, elapsed time and attempt, and why a
+// time-limit refusal was not resent. It never includes request or response
+// bytes.
+func errorFacts(x Exchange) string {
+	if x.Error == nil {
+		return ""
+	}
+	s := fmt.Sprintf("%s (message %q, retryable %t", x.ErrorCode, x.Error.Message, x.Error.Data.Retryable)
+	if x.TraceID != "" {
+		s += ", traceId " + x.TraceID
+	}
+	s += fmt.Sprintf(", %s", x.Elapsed.Round(time.Microsecond))
+	if x.Attempt > 1 {
+		s += fmt.Sprintf(", attempt %d after %d transient refusals", x.Attempt, len(x.Refused))
+	}
+	s += ")"
+	if x.Retry != "" {
+		s += "; transient retry " + x.Retry
+	}
+	return s
 }
 
 // DecodeResult decodes the result member into v.
@@ -89,6 +126,30 @@ type envelope struct {
 }
 
 func (e envelope) replayed() bool { return e.Meta != nil && e.Meta.Replayed }
+
+// envelopeErrorFacts describes the error member of env, the decoded
+// response of x, for a failure message: its error.data.code, retryable flag
+// and trace ID, and why a time-limit refusal was not resent. It never
+// includes request or response bytes.
+func envelopeErrorFacts(env envelope, x Exchange) string {
+	var e wire.Error
+	if err := json.Unmarshal(env.Error, &e); err != nil {
+		return "an undecodable error member: " + err.Error()
+	}
+	s := fmt.Sprintf("error %s (retryable %t", e.Data.Code, e.Data.Retryable)
+	if e.Data.TraceID != "" {
+		s += ", traceId " + e.Data.TraceID
+	}
+	s += fmt.Sprintf(", HTTP %d, %s", x.HTTPStatus, x.Elapsed.Round(time.Microsecond))
+	if x.Attempt > 1 {
+		s += fmt.Sprintf(", attempt %d", x.Attempt)
+	}
+	s += ")"
+	if x.Retry != "" {
+		s += "; transient retry " + x.Retry
+	}
+	return s
+}
 
 func decodeEnvelope(response []byte) (envelope, error) {
 	var e envelope
@@ -129,7 +190,7 @@ func (x *Exchange) decode() {
 			x.DecodeError = "undecodable error member: " + err.Error()
 			return
 		}
-		x.Error, x.ErrorCode = &e, e.Data.Code
+		x.Error, x.ErrorCode, x.TraceID = &e, e.Data.Code, e.Data.TraceID
 	}
 	if len(x.Result) == 0 && x.Error == nil {
 		x.DecodeError = "the envelope has neither result nor error"
@@ -285,10 +346,15 @@ func requestFacts(raw []byte) (method, id string) {
 // plus Authorization: Bearer <token> when a credential is given) and records
 // every exchange with its recorder. Headers are never recorded; every token
 // it sends is registered with the recorder's redactor first.
+//
+// A client from NewClient sends every call once. The host's client
+// (Host.Client) also resends a transient time-limit refusal under the
+// host's HostConfig.TransientAttempts; see ClassifyTransient.
 type Client struct {
-	rec  *Recorder
-	base string
-	hc   *http.Client
+	rec   *Recorder
+	base  string
+	hc    *http.Client
+	retry *retryPolicy
 }
 
 // NewClient returns a client of the route at baseURL, which must be
@@ -344,7 +410,7 @@ func (c *Client) Call(ctx context.Context, cell *Cell, step string, cred *Creden
 	}
 	raw, err := Request(id, method, params, meta)
 	if err != nil {
-		x := Exchange{Cell: cell.ID(), Step: step, Method: method, TransportError: "encode request: " + err.Error()}
+		x := Exchange{Cell: cell.ID(), Step: step, Method: method, Attempt: 1, TransportError: "encode request: " + err.Error()}
 		c.rec.recordExchange(cell, &x)
 		return x
 	}
@@ -358,9 +424,22 @@ func (c *Client) Resend(ctx context.Context, cell *Cell, step string, cred *Cred
 }
 
 // Send posts raw unchanged and records the exchange. Only an exchange with
-// a complete HTTP response counts as a public exchange of the cell.
+// a complete HTTP response counts as a public exchange of the cell. On a
+// host client, a transient time-limit refusal that provably changed nothing
+// is followed by a resend of the same bytes, at most the host's attempt
+// limit in all, unless ctx carries WithoutTransientRetry; every send is
+// recorded, and the last is returned with the earlier refusals in Refused.
 func (c *Client) Send(ctx context.Context, cell *Cell, step string, cred *Credential, raw []byte) Exchange {
-	x := Exchange{Cell: cell.ID(), Step: step, Request: bytes.Clone(raw)}
+	if p := c.retry; p != nil && p.attempts > 1 && !transientRetryDisabled(ctx) {
+		return c.sendWithRetry(ctx, p, cell, step, cred, raw)
+	}
+	return c.sendOnce(ctx, cell, step, cred, raw, 1)
+}
+
+// sendOnce posts raw unchanged as the given attempt of its call and records
+// the exchange.
+func (c *Client) sendOnce(ctx context.Context, cell *Cell, step string, cred *Credential, raw []byte, attempt int) Exchange {
+	x := Exchange{Cell: cell.ID(), Step: step, Request: bytes.Clone(raw), Attempt: attempt}
 	x.Method, x.ID = requestFacts(raw)
 	if cred != nil {
 		x.Role, x.Principal, x.CredentialSHA256 = cred.Role, cred.Principal, cred.SHA256
@@ -405,7 +484,11 @@ func (c *Client) Send(ctx context.Context, cell *Cell, step string, cred *Creden
 
 // OutcomeProblems explains why x is not the expected outcome: a complete
 // exchange with HTTP status, and either a result (code "") or an error with
-// error.data.code equal to code.
+// error.data.code equal to code. An unexpected error is named with its
+// code, message, retryable flag, trace ID, elapsed time and attempt, and
+// with the reason a time-limit refusal was not resent. An expected
+// authz_unavailable or authn_unavailable on an exchange the client resent is
+// refused: send such a call with WithoutTransientRetry.
 func OutcomeProblems(x Exchange, status int, code string) []string {
 	var p []string
 	if x.TransportError != "" {
@@ -419,13 +502,16 @@ func OutcomeProblems(x Exchange, status int, code string) []string {
 	}
 	switch {
 	case code == "" && x.Error != nil:
-		p = append(p, fmt.Sprintf("error %s (%s), want a result", x.ErrorCode, x.Error.Message))
+		p = append(p, fmt.Sprintf("error %s (%s), want a result; the error: %s", x.ErrorCode, x.Error.Message, errorFacts(x)))
 	case code == "" && len(x.Result) == 0:
 		p = append(p, "no result member")
 	case code != "" && x.Error == nil:
 		p = append(p, "a result, want error "+code)
 	case code != "" && x.ErrorCode != code:
-		p = append(p, fmt.Sprintf("error %s, want %s", x.ErrorCode, code))
+		p = append(p, fmt.Sprintf("error %s, want %s; the error: %s", x.ErrorCode, code, errorFacts(x)))
+	}
+	if IsTransientCode(code) && (x.Attempt > 1 || len(x.Refused) != 0) {
+		p = append(p, fmt.Sprintf("the call expects %s but the client resent it (attempt %d); send it with WithoutTransientRetry", code, x.Attempt))
 	}
 	return p
 }

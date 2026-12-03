@@ -309,11 +309,17 @@ func TestReplayProblems(t *testing.T) {
 	}
 	original := exchange(200, `{"jsonrpc":"2.0","id":"h3/e1","result":{"revision":"3","results":[]}}`)
 	exact := exchange(200, `{"jsonrpc":"2.0","id":"h3/e1","result":{"revision":"3","results":[]},"_meta":{"replayed":true}}`)
+	// A transient time-limit refusal in place of the replay (the H3 failure
+	// the review saw read as "result bytes differ"): the problems name the
+	// code, its retryable flag and trace ID, and why the client stopped, and
+	// no byte comparison is reported against it.
+	refusedReplay := exchange(200, `{"jsonrpc":"2.0","id":"h3/e1","error":{"code":-32005,"message":"authorization unavailable","data":{"code":"authz_unavailable","retryable":true,"traceId":"869fddeae7c338e26ce21164098e7901"}}}`)
+	refusedReplay.Attempt, refusedReplay.Retry = 5, "exhausted: 5 of 5 attempts refused"
 	for _, c := range []struct {
 		name             string
 		original, replay Exchange
 		after            StoreDigest
-		want             []string
+		want, absent     []string
 	}{
 		{name: "exact replay", original: original, replay: exact, after: base},
 		{name: "exact replay with a renewed lease", original: original, replay: exact, after: leaseOnly},
@@ -326,7 +332,12 @@ func TestReplayProblems(t *testing.T) {
 		{name: "reordered envelope", original: original, replay: exchange(200, `{"id":"h3/e1","jsonrpc":"2.0","result":{"revision":"3","results":[]},"_meta":{"replayed":true}}`), after: base, want: []string{"not the original bytes plus the replay marker"}},
 		{name: "store moved", original: original, replay: exact, after: moved, want: []string{"zero-write: head moved 3 -> 4", "durable digest changed in [meta]"}},
 		{name: "status differs", original: original, replay: Exchange{HTTPStatus: 409, Response: exact.Response}, after: base, want: []string{"HTTP status 409, original 200"}},
-		{name: "error response", original: original, replay: exchange(200, `{"jsonrpc":"2.0","id":"h3/e1","error":{"code":-32602,"message":"x","data":{"code":"idempotency_key_reused","retryable":false}},"_meta":{"replayed":true}}`), after: base, want: []string{"an error response is present", "has no result member"}},
+		{name: "error response", original: original, replay: exchange(200, `{"jsonrpc":"2.0","id":"h3/e1","error":{"code":-32602,"message":"x","data":{"code":"idempotency_key_reused","retryable":false}},"_meta":{"replayed":true}}`), after: base,
+			want: []string{"the replay is an error response, not a result: error idempotency_key_reused (retryable false, HTTP 200"}, absent: []string{"result bytes differ", "replay marker"}},
+		{name: "transient refusal for the replay", original: original, replay: refusedReplay, after: base,
+			want:   []string{"the replay is an error response, not a result: error authz_unavailable (retryable true, traceId 869fddeae7c338e26ce21164098e7901, HTTP 200", "attempt 5)", "transient retry exhausted: 5 of 5 attempts refused"},
+			absent: []string{"result bytes differ", "replay marker", "the original is"}},
+		{name: "error original", original: refusedReplay, replay: exact, after: base, want: []string{"the original is an error response, not a result: error authz_unavailable"}, absent: []string{"the replay is"}},
 		{name: "original already replayed", original: exact, replay: exact, after: base, want: []string{"the original response is itself marked replayed"}},
 		{name: "undecodable", original: original, replay: exchange(200, `not json`), after: base, want: []string{"undecodable response"}},
 	} {
@@ -339,6 +350,11 @@ func TestReplayProblems(t *testing.T) {
 			for _, w := range c.want {
 				if !strings.Contains(joined, w) {
 					t.Fatalf("problems %q lack %q", joined, w)
+				}
+			}
+			for _, a := range c.absent {
+				if strings.Contains(joined, a) {
+					t.Fatalf("problems %q mention %q", joined, a)
 				}
 			}
 		})
