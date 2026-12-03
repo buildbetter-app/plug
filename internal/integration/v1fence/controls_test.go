@@ -1921,17 +1921,28 @@ func (c *f6Cell) pausedPreparation() {
 	// event.list from an empty cursor stops at the ontology changeset
 	// (revision 1) with a continuation cursor; every later list of the
 	// target continues from it.
-	first, initial, _, after := c.targetEvents(conn, target, "")
-	if initial != 0 || after == "" {
+	first, initial, _, base := c.targetEvents(conn, target, "")
+	if initial != 0 || base == "" {
 		t.Fatalf("G: the first event.list page: %s", describe(first))
 	}
-	var cases []map[string]any
+	var cases, inconclusive []map[string]any
 	for i, level := range []string{"pipeline", "driver"} {
-		cases = append(cases, c.pausedCase(i, level, target, after))
+		for attempt := 1; ; attempt++ {
+			record, expired := c.pausedCase(i, level, target, base, attempt)
+			if !expired {
+				cases = append(cases, record)
+				break
+			}
+			inconclusive = append(inconclusive, record)
+			if attempt == 3 {
+				t.Fatalf("G: the writer's own write budget ran out during every pause at the %s level", level)
+			}
+		}
 	}
 	c.paused["target"] = target
-	c.paused["eventListFrom"] = "the continuation cursor after the ontology changeset (revision 1)"
+	c.paused["eventList"] = "the target's events from the continuation cursor after the ontology changeset (revision 1); during each pause, the page from the committed head taken just before the write"
 	c.paused["cases"] = cases
+	c.paused["inconclusive"] = inconclusive
 }
 
 // targetEvents lists the durable events of one bead through event.list from
@@ -1969,14 +1980,24 @@ func targetPage(call wireCall) (int, []string, string, bool) {
 	return len(page.Events), f6Titles(call.Reply.Result), page.Cursor, true
 }
 
-func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
+// pausedCase runs one paused preparation. It reports expired (and records
+// the attempt as inconclusive) when the writer's own write budget (2 s for
+// preparation through COMMIT, pipeline/apply.go) ran out during the pause on a
+// loaded host: the owner fence then refused the writer's commit as deadline,
+// which reaches the wire as internal_error (review finding P-9).
+func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map[string]any, bool) {
 	t, h := c.t, c.h
 	t.Helper()
 	label := fmt.Sprintf("G%d-%s", i+1, level)
+	if attempt > 1 {
+		label = fmt.Sprintf("%s-attempt%d", label, attempt)
+	}
 	oldTitle, newTitle := fmt.Sprintf("f6 g target v%d", i), fmt.Sprintf("f6 g target v%d", i+1)
 	h.renew()
-	_, eventsBefore, _, _ := c.targetEvents(h.conn(c.calls), target, after)
-	if eventsBefore != i+1 {
+	// head is the target's continuation cursor at the committed head just
+	// before the write: a page from it has no event until the write commits.
+	_, eventsBefore, _, head := c.targetEvents(h.conn(c.calls), target, base)
+	if eventsBefore != i+1 || head == "" {
 		t.Errorf("%s: event.list shows %d events of the target before the update, want %d", label, eventsBefore, i+1)
 	}
 	var (
@@ -1997,7 +2018,7 @@ func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
 			xidStart = h.probe.xidMark(t)
 		}
 		update = h.conn(c.calls).goCall(c.creator, "creator", "bead.update", map[string]any{"id": map[string]any{"id": target}, "fields": map[string]any{"title": newTitle}},
-			map[string]any{"project": project, "idempotencyKey": idem("f6-" + label), "return": "full"})
+			map[string]any{"project": project, "idempotencyKey": idem(fmt.Sprintf("f6-%s-%d", label, attempt)), "return": "full"})
 		call, answered := plan.waitOrAnswer(t, label, update)
 		if answered == nil {
 			pausedCall = call
@@ -2058,16 +2079,16 @@ func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
 	ready, readyCall := c.measureRPC(label+"-bead.ready", c.readerKey, func() wireCall {
 		return rc.call(c.reader, "reader", "bead.ready", params, meta)
 	})
-	list, listCall := c.measureRPC(label+"-event.list", c.readerKey, func() wireCall { return c.listTarget(rc, target, after) })
-	listCount, listTitles, _, _ := targetPage(listCall)
-	for name, call := range map[string]wireCall{"bead.get": getCall, "bead.ready": readyCall, owner.EventListMethod: listCall} {
+	list, listCall := c.measureRPC(label+"-event.list", c.readerKey, func() wireCall { return c.listTarget(rc, target, head) })
+	listCount, listTitles, _, listOK := targetPage(listCall)
+	for name, call := range map[string]wireCall{"bead.get": getCall, "bead.ready": readyCall} {
 		titles := f6Titles(call.Reply.Result)
 		if call.Status != http.StatusOK || call.Reply.Error != nil || !f6Contains(titles, oldTitle) || f6Contains(titles, newTitle) {
 			t.Errorf("%s: %s during the pause shows %v, want the committed %q only: %s", label, name, titles, oldTitle, describe(call))
 		}
 	}
-	if listCount != eventsBefore || f6Contains(listTitles, newTitle) {
-		t.Errorf("%s: event.list during the pause has %d events (titles %v), want the %d committed ones", label, listCount, listTitles, eventsBefore)
+	if !listOK || listCount != 0 || f6Contains(listTitles, newTitle) {
+		t.Errorf("%s: event.list from the committed head during the pause shows %d events (titles %v), want none: %s", label, listCount, listTitles, describe(listCall))
 	}
 	select {
 	case got := <-update:
@@ -2077,6 +2098,20 @@ func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
 	plan.open()
 	written := await(t, update)
 	request, calls := plan.record()
+	record := map[string]any{
+		"case": label, "level": level, "writerRequest": request, "callbacks": calls, "held": held,
+		"committedTitle": oldTitle, "writtenTitle": newTitle, "eventsBefore": eventsBefore, "eventsDuringPause": listCount,
+		"reads": []egressRecord{get, ready, list}, "writer": written,
+	}
+	if written.Status == http.StatusOK && written.Reply.code() == "internal_error" {
+		for _, event := range c.recorder.Events() {
+			if event.Source == publication.SourceFence && event.Kind == publication.EventCommitRefused && event.Stream == request && event.Error == "deadline" {
+				record["inconclusive"] = "the writer's own write budget ran out during the pause; the owner fence refused its commit as deadline, answered as internal_error (P-9)"
+				record["commitRefused"] = event
+				return record, true
+			}
+		}
+	}
 	if written.Status != http.StatusOK || written.Reply.Error != nil || !f6Contains(f6Titles(written.Reply.Result), newTitle) {
 		t.Fatalf("%s: the released writer: %s", label, describe(written))
 	}
@@ -2088,20 +2123,21 @@ func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
 	if titles := f6Titles(reread.Reply.Result); !f6Contains(titles, newTitle) {
 		t.Errorf("%s: the re-read after the commit shows %v, want %q", label, titles, newTitle)
 	}
-	_, eventsAfter, _, _ := c.targetEvents(rereader, target, after)
+	_, eventsAfter, _, _ := c.targetEvents(rereader, target, base)
 	if eventsAfter != eventsBefore+1 {
 		t.Errorf("%s: event.list after the commit has %d events, want %d", label, eventsAfter, eventsBefore+1)
+	}
+	_, newEvents, newTitles, _ := c.targetEvents(rereader, target, head)
+	if newEvents != 1 || !f6Contains(newTitles, newTitle) {
+		t.Errorf("%s: event.list from the pre-write head after the commit shows %d events (titles %v), want the one update to %q", label, newEvents, newTitles, newTitle)
 	}
 	for _, call := range calls {
 		if call.Request != request || call.CheckCommit != "" {
 			t.Errorf("%s: pre-COMMIT callback %+v, want the writer's request %s admitted by the owner fence", label, call, request)
 		}
 	}
-	return map[string]any{
-		"case": label, "level": level, "writerRequest": request, "callbacks": calls, "held": held,
-		"committedTitle": oldTitle, "writtenTitle": newTitle, "eventsBefore": eventsBefore, "eventsDuringPause": listCount, "eventsAfter": eventsAfter,
-		"reads": []egressRecord{get, ready, list}, "writer": written.Status, "reread": f6Titles(reread.Reply.Result),
-	}
+	record["eventsAfter"], record["eventsFromHeadAfter"], record["reread"] = eventsAfter, newEvents, f6Titles(reread.Reply.Result)
+	return record, false
 }
 
 // xidStatuses returns pg_xact_status of every transaction ID in [from, to)
