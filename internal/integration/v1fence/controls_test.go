@@ -1695,28 +1695,13 @@ func (c *f6Cell) denyVersusFloor() {
 			beginAt = i
 		}
 	}
-	appendAt := index(func(event publication.Event) bool {
-		return event.Source == publication.SourceFloor && event.Kind == "append" && event.Term == pendingStatus.Term && event.Sequence == pendingStatus.Sequence
-	})
 	if dispatchAt < 0 || beginAt < 0 || denyAt < 0 {
 		t.Fatalf("F: dispatch %d, commit_begin %d, deny_installed %d not found in order", dispatchAt, beginAt, denyAt)
-	}
-	if appendAt <= denyAt {
-		t.Errorf("F: the floor append (index %d) does not follow deny_installed (index %d)", appendAt, denyAt)
 	}
 	localDeny := deny.At.Sub(events[dispatchAt].At)
 	commitWait := time.Duration(events[beginAt].WaitNanos)
 	if commitWait > fence.Config().PublicationBudget || localDeny > f6LocalDenyBudget {
 		t.Errorf("F: local deny took %v with a commit_begin wait of %v, want at most %v and %v", localDeny, commitWait, f6LocalDenyBudget, fence.Config().PublicationBudget)
-	}
-	var firstAppend publication.Event
-	var appendStartAfterDeny time.Duration
-	if appendAt >= 0 {
-		firstAppend = events[appendAt]
-		appendStartAfterDeny = firstAppend.At.Add(-time.Duration(firstAppend.WaitNanos)).Sub(deny.At)
-		if appendStartAfterDeny < -5*time.Millisecond {
-			t.Errorf("F: the floor append started %v before deny_installed", -appendStartAfterDeny)
-		}
 	}
 
 	// Resume the registry; the status route confirms the stop exactly once.
@@ -1739,16 +1724,39 @@ func (c *f6Cell) denyVersusFloor() {
 	if !confirmed.Confirmed || confirmed.StopID != pendingStatus.StopID {
 		t.Errorf("F: confirmed status %+v for stop %s", confirmed, pendingStatus.StopID)
 	}
+	// The floor append ordering is read from the whole trace after the
+	// confirmation: wherever the sender runs, its first append for this
+	// stop is traced when that call ends.
 	all := c.recorder.Since(mark)
 	var confirms []publication.Event
-	var successful publication.Event
-	for _, event := range all {
+	var firstAppend, successful publication.Event
+	appendAt := -1
+	for i, event := range all {
 		if event.Source == publication.SourceFence && event.Kind == publication.EventCommitted && event.Method == "owner.confirm" && event.Stream == pendingStatus.StopID {
 			confirms = append(confirms, event)
 		}
-		if event.Source == publication.SourceFloor && event.Kind == "append" && event.Term == pendingStatus.Term && event.Sequence == pendingStatus.Sequence && event.Error == "" {
-			successful = event
+		if event.Source == publication.SourceFloor && event.Kind == "append" && event.Term == pendingStatus.Term && event.Sequence == pendingStatus.Sequence {
+			if appendAt < 0 {
+				appendAt, firstAppend = i, event
+			}
+			if event.Error == "" {
+				successful = event
+			}
 		}
+	}
+	// events is a prefix of all (both start at mark), so denyAt indexes both.
+	if appendAt <= denyAt {
+		t.Errorf("F: the first floor append (index %d) does not follow deny_installed (index %d)", appendAt, denyAt)
+	}
+	appendStartAfterDeny := firstAppend.At.Add(-time.Duration(firstAppend.WaitNanos)).Sub(deny.At)
+	if appendAt >= 0 && appendStartAfterDeny < -5*time.Millisecond {
+		t.Errorf("F: the floor append started %v before deny_installed", -appendStartAfterDeny)
+	}
+	if successful.Seq == 0 {
+		t.Errorf("F: no successful floor append was traced for the confirmed stop")
+	}
+	if n := countWhere(all[:denyAt], func(event publication.Event) bool { return event.Source == publication.SourceFloor }); n != 0 {
+		t.Errorf("F: %d floor calls ended before the local deny was installed; the deny must not wait for the floor", n)
 	}
 	if len(confirms) != 1 {
 		t.Fatalf("F: want exactly one owner.confirm commit for %s, got %d", pendingStatus.StopID, len(confirms))
@@ -1763,6 +1771,7 @@ func (c *f6Cell) denyVersusFloor() {
 		"dispatch":   events[dispatchAt], "commitBegin": events[beginAt], "denyInstalled": deny,
 		"localDeny": localDeny.String(), "commitBeginWait": commitWait.String(), "budget": f6LocalDenyBudget.String(),
 		"denyObservedAfter": denySeen.String(), "denyPrecedesFloorAppend": appendAt > denyAt, "firstAppendStartAfterDeny": appendStartAfterDeny.String(),
+		"floorEventsBeforeDeny": countWhere(all[:denyAt], func(event publication.Event) bool { return event.Source == publication.SourceFloor }),
 	}
 	c.denyFloor["whileOutstanding"] = map[string]any{
 		"responseOutstanding": outstanding, "checksEndedAfter": checksDone.String(),
