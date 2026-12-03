@@ -34,7 +34,7 @@ ports.
     connection.
   - The host's client resends a transient time-limit refusal
     (`authz_unavailable` or `authn_unavailable`) with the exact bytes, at
-    most 5 sends, and only after proving the refused attempt wrote nothing
+    most 6 sends, and only after proving the refused attempt wrote nothing
     (see the v1host README, "Wire client"). After the cells, every executed
     cell's refusals are checked again from the evidence files alone: each
     note names its wire line, each counted one has an equal readback digest

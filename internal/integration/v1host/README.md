@@ -284,7 +284,7 @@ follows no redirects and does no compression.
     (`Host.Client`, and every query helper through it) resends a refusal
     with the exact same bytes (same JSON-RPC id and idempotency key), at
     most `HostConfig.TransientAttempts` sends in all (default
-    `DefaultTransientAttempts`, 5), with a backoff of 50 ms times the
+    `DefaultTransientAttempts`, 6), with a backoff of 50 ms times the
     attempt.
   - It resends only a refusal that `ClassifyTransient` calls retryable:
     the code with its HTTP status, `retryable: true`, no hint, no details,

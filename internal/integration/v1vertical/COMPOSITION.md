@@ -49,7 +49,7 @@ The owner decided on two labelled profiles per engine
 | `Compose` | `v1compose.New`, then `Start`, then the registry bindings (section 4) | same |
 | `Watch` | an adapter over the owner's watch route (section 4) | same |
 | `WrapProvider`, `WrapHandler`, `Configure` | unset (section 4) | same |
-| `TransientAttempts` | unset: the default 5 (see below) | same |
+| `TransientAttempts` | unset: the default 6 (see below) | same |
 
 **Composing through the v1compose full builder.** If `Compose` builds the
 host with `v1compose.Config.V1` set (`V1.Profile` `ProfileI` or
@@ -73,7 +73,7 @@ time limit expiring; the wire carries no cause, so for any other refusal
 the cause is unconfirmed and that expiry is only suspected. The host's client
 (`Host.Client`, and every query helper through it) resends such a refusal
 with the exact request bytes, at most `HostConfig.TransientAttempts` sends
-in all (default 5). It does so only when the refusal has the bare
+in all (default 6). It does so only when the refusal has the bare
 time-limit shape inside 50 ms <= elapsed < 5 s, a readback digest before
 and after it shows no change, and the storage lease is not lost. Every send is
 a `wire.jsonl` line with its `attempt` and `trace_id`; each refusal is a

@@ -42,8 +42,10 @@ import (
 const (
 	// DefaultTransientAttempts is the attempt limit of one call on a host
 	// client when HostConfig.TransientAttempts is zero: the first send and
-	// four resends.
-	DefaultTransientAttempts = 5
+	// five resends. Five sends were nearly used up on this host: a call was
+	// answered after three consecutive real transient refusals (attempt 155,
+	// PostgreSQL H2 claim-forbidden.outsider).
+	DefaultTransientAttempts = 6
 	// MaxTransientAttempts bounds HostConfig.TransientAttempts.
 	MaxTransientAttempts = 10
 	// TransientMinElapsed is the smallest time limit in the stock
