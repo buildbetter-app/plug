@@ -33,8 +33,10 @@ import (
 // native pre-COMMIT callback.
 //
 //   - begin: auth.stepUp.begin is refused on the wire with the owner's
-//     result-free control refusal (401 unauthenticated, not retryable, id
-//     null, no hint), the trace orders begin admission < stop admission <
+//     result-free control refusal (401 unauthenticated, not retryable, the
+//     owner's closed control shape with no result, hint or details; its
+//     JSON-RPC id is recorded, see controlID), the trace orders begin
+//     admission < stop admission <
 //     deny_installed < the begin request's commit refusal < the stop guard's
 //     refusal of the re-admitted bearer < the owner's refusal of the result
 //     frame before staging, the begin request never takes the exclusive side,
@@ -218,17 +220,20 @@ func (h *host) c2Race(step, method, token string, key publication.Key, want c2Ex
 	// The step-up call is refused with the exact typed class and nothing of
 	// its result: the owner re-admits the request's bearer before staging the
 	// result frame, and the stop guard refuses the stopped key. The answer is
-	// the owner's control refusal (401 unauthenticated, not retryable, id
-	// null, no hint or details), never the buffered dispatch result.
+	// the owner's control refusal, never the buffered dispatch result (which
+	// the owner's release would write as HTTP 200): HTTP 401 unauthenticated,
+	// not retryable, JSON-RPC -32001 "authentication required", in the
+	// owner's closed control shape (members error, id and jsonrpc only; data
+	// members code, retryable and traceId only: no result, hint or details).
+	// The trace below proves which layer wrote it. The JSON-RPC id is
+	// recorded, not pinned (controlID): the owner answers null today although
+	// the request's id is known after dispatch.
 	h.refused(step+"/call", r, http.StatusUnauthorized, "unauthenticated", false)
-	var control struct {
-		ID     json.RawMessage `json:"id"`
-		Result json.RawMessage `json:"result"`
-	}
-	if err := json.Unmarshal(r.Response, &control); err != nil || string(control.ID) != "null" || control.Result != nil ||
-		r.Error.Code != -32001 || r.Error.Message != "authentication required" || r.Error.Data.Hint != "" || r.Error.Data.Details != nil {
+	controlShape(t, step+"/call", r.Response, "code", "retryable", "traceId")
+	if r.Error.Code != -32001 || r.Error.Message != "authentication required" || r.Error.Data.Hint != "" || r.Error.Data.Details != nil {
 		t.Fatalf("%s: the refusal is not the owner's result-free control refusal: HTTP %d %s", step, r.Status, r.Response)
 	}
+	controlResponseID := h.controlID(step+"/call", r)
 
 	// Fence trace order (labelled diagnostics): the step-up request was
 	// admitted and dispatched, then the stop was admitted, the deny was
@@ -397,6 +402,7 @@ func (h *host) c2Race(step, method, token string, key publication.Key, want c2Ex
 		"stopGuard":          guards,
 		"sessionEnd":         ended,
 		"releaseRefusal":     map[string]any{"kind": readmit.Kind, "route": readmit.Route, "sequence": readmit.Sequence, "error": readmit.Error, "keys": readmit.Keys},
+		"controlResponseId":  controlResponseID,
 		"floorConfirmations": map[string]any{"unattributedTransactions": unattributed, "ownerConfirmCommits": confirms},
 		"commitRefusal":      map[string]any{"method": refused.Method, "error": refused.Error, "keys": refused.Keys},
 		"stop":               status, "requestTransactions": mine, "stopTransactions": stopTxs,

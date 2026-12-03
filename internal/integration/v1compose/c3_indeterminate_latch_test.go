@@ -170,10 +170,13 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		bobKey := h.keyOf("bob")
 		ciKey := h.keyOf("ci")
 
+		// Baseline: a ci read answers normally before the fault, so the
+		// latched refusals below are caused by the latch, not by the caller.
 		baseline := h.call("baseline/ci-ready", "ci", "bead.ready", map[string]any{"limit": 10})
 		h.ok("baseline/ci-ready", baseline)
 
-		// Step 1: the lost reply.
+		// Step 1: the lost reply. alice's begin publishes its challenge and
+		// the commit reports an unknown outcome.
 		const lostLabel = "c3-lost"
 		lostOp := attestOperation(lostLabel)
 		challengePrefix := presence.KeyPrefix + "challenge/"
@@ -192,13 +195,19 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		// the buffered dispatch result: HTTP 503, JSON-RPC -32016 busy,
 		// retryable, the owner's hint, details exactly {"outcome":"unknown"}
 		// (neither the begin call nor the lost commit carries an idempotency
-		// key, so none is echoed).
+		// key, so none is echoed). The handler's own answer (the RPC layer's
+		// retryable busy for an unknown commit outcome, inside an HTTP 200
+		// body) is never staged for release, and no byte of it, nor of the
+		// published challenge, reaches the wire. The JSON-RPC id is recorded,
+		// not pinned (controlID): the owner answers null today although the
+		// request's id is known after dispatch.
 		h.refused("lost-reply/begin", lost, http.StatusServiceUnavailable, "busy", true)
 		if lost.Error.Code != jsonRPCBusy || lost.Error.Data.Hint != indeterminateHint ||
 			!reflect.DeepEqual(lost.Error.Data.Details, map[string]any{"outcome": "unknown"}) {
 			t.Fatalf("lost-reply/begin: code %d hint %q details %v, want %d %q {outcome: unknown}", lost.Error.Code, lost.Error.Data.Hint, lost.Error.Data.Details, jsonRPCBusy, indeterminateHint)
 		}
-		lostID := controlShape(t, "lost-reply/begin", lost.Response, "code", "details", "hint", "retryable", "traceId")
+		controlShape(t, "lost-reply/begin", lost.Response, "code", "details", "hint", "retryable", "traceId")
+		lostID := h.controlID("lost-reply/begin", lost)
 		for _, leak := range []string{"challengeId", "publicKey", "bindingDigest", "issuedAt", "expiresAt", rpcIndeterminateHint} {
 			if strings.Contains(string(lost.Response), leak) {
 				t.Fatalf("lost-reply/begin: the answer carries %q from the buffered dispatch result: %s", leak, lost.Response)
@@ -273,6 +282,12 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		}
 		h.ev.readback("lost-reply", "instrumented store transaction of the lost reply", map[string]any{"transaction": windowTxs[0], "fault": faults[len(faults)-1]})
 
+		// The publication really happened, so the latch guards a real unknown
+		// outcome and not a rollback: the graph plane, the head and the owner
+		// journal are unchanged, and the protected plane gained exactly one
+		// key, the staged challenge key, at generation 1, while every other
+		// protected key kept its generation. The durable orphan is alice's
+		// pending challenge for the lost operation.
 		afterLost := h.graphUnchanged("lost-reply", before)
 		if afterLost.Protected == before.Protected || afterLost.Journal != before.Journal {
 			t.Fatalf("lost-reply: protected %v -> %v, journal %v -> %v; want a protected publication and no journal change", before.Protected, afterLost.Protected, before.Journal, afterLost.Journal)
@@ -297,7 +312,12 @@ func TestC3IndeterminateLatch(t *testing.T) {
 			t.Fatalf("lost-reply/begin: the answer discloses the orphan challenge: %s", lost.Response)
 		}
 
-		// Step 2: latched refusals at the owner's entry check.
+		// Step 2: while latched, every admission refuses at the owner's entry
+		// check (admissionRefusal reports the latch, reason "latched") with
+		// the typed retryable class, the latch hint and the closed control
+		// shape, and changes nothing, for any caller and any method (alice and
+		// bob step-up, a ci read, alice's own identity.stop). No request
+		// reaches authentication or dispatch, and the store is not touched.
 		latchedMark := h.record.Mark()
 		latchedCalls, latchedTxs := h.store.mark()
 		type refusal struct {
@@ -308,6 +328,7 @@ func TestC3IndeterminateLatch(t *testing.T) {
 			JSONRPC int    `json:"jsonRpcCode"`
 			Code    string `json:"code"`
 			Hint    string `json:"hint"`
+			ID      string `json:"id"`
 		}
 		var refusals []refusal
 		latched := func(step, who, method string, r reply, before digest) {
@@ -318,8 +339,10 @@ func TestC3IndeterminateLatch(t *testing.T) {
 			}
 			controlShape(t, step, r.Response, "code", "hint", "retryable", "traceId")
 			h.conserve(step, before)
-			refusals = append(refusals, refusal{Step: step, Caller: who, Method: method, Status: r.Status, JSONRPC: r.Error.Code, Code: r.Error.Data.Code, Hint: r.Error.Data.Hint})
+			refusals = append(refusals, refusal{Step: step, Caller: who, Method: method, Status: r.Status, JSONRPC: r.Error.Code, Code: r.Error.Data.Code, Hint: r.Error.Data.Hint, ID: h.controlID(step, r)})
 		}
+		// /healthz reports the same latch without dispatch or authentication:
+		// the term is open, admission is latched, the owner does not serve.
 		latchedHealth := h.health("latched/health")
 		if latchedHealth.Status != "ok" || latchedHealth.Serving || !latchedHealth.Latched || latchedHealth.Phase != string(publication.PhaseOpen) || latchedHealth.Term != h.term {
 			t.Fatalf("latched/health: %+v, want latched, not serving, term %d open", latchedHealth, h.term)
@@ -337,6 +360,9 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		_, r = h.stop("latched/alice-stop", "alice")
 		latched("latched/alice-stop", "alice", owner.StopMethod, r, before)
 
+		// The window holds exactly the four owner entry refusals, all of the
+		// latch: no request reached dispatch and the fence decided nothing
+		// else.
 		window := h.record.Since(latchedMark)
 		if len(window) != 4 {
 			t.Fatalf("latched: %d events, want exactly the 4 owner entry refusals: %+v", len(window), window)
@@ -350,6 +376,9 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		if len(latchedStoreCalls) != 0 || len(violations) != 0 || len(windowTxs) != 0 {
 			t.Fatalf("latched: store calls %+v, transactions %+v; want none", latchedStoreCalls, windowTxs)
 		}
+		// The refusal is admission-wide, not per credential: no stop record
+		// exists for any of the refused credentials (alice's own stop was
+		// itself refused), and bob and ci never touched the fault.
 		for label, key := range map[string]publication.Key{"alice": aliceKey, "bob": bobKey, "ci": ciKey} {
 			if _, denied := h.app.Fence().Denied(key); denied {
 				t.Fatalf("latched: %s's credential is denied; the refusal must come from the latch alone", label)
@@ -358,15 +387,21 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		if h.app.Fence().Serving() {
 			t.Fatal("latched: the fence serves again without recovery")
 		}
+		// The term is still open: the refusals come from the latch, not from
+		// a closed term.
 		if status := h.app.Fence().Status(); !status.Latched || status.Phase != publication.PhaseOpen {
 			t.Fatalf("latched: fence status %+v, want an open term with admission latched", status)
 		}
+		// A refusal reads the latch and never latches again.
 		if epoch := h.app.Fence().LatchEpoch(); epoch != epochLatched {
 			t.Fatalf("latched: latch epoch %d -> %d; a refusal must not latch", epochLatched, epoch)
 		}
 		h.ev.readback("latched", "typed refusals while admission was latched", map[string]any{"refusals": refusals, "ownerEntryRefusals": len(window), "storeCalls": len(latchedStoreCalls)})
 
-		// Step 3: recovery.
+		// Step 3: recovery. The owner reads the external floor back and
+		// clears the latch with its owner.recover control commit; nothing
+		// durable changes, and the store sees only rolled-back, unstaged
+		// transactions (readback, no write).
 		before = h.digest()
 		recoverMark := h.record.Mark()
 		recoverCalls, recoverTxs := h.store.mark()
@@ -405,7 +440,10 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		}
 		h.ev.readback("recover", "latch recovery", map[string]any{"events": recoverWindow, "transactions": windowTxs, "fenceStatus": h.app.Fence().Status()})
 
-		// Step 4: admission is open again for every caller.
+		// Step 4: admission is open again for every caller. alice retries the
+		// lost operation with the same idempotency key, as the indeterminate
+		// answer's hint asks: begin mints a fresh challenge (never the orphan)
+		// and complete confirms it, both as fenced protected commits.
 		before = h.digest()
 		mark = h.record.Mark()
 		retried, r := h.begin("recovered/alice-begin", "alice", lostOp, gateBinding(lostLabel))
@@ -436,6 +474,9 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		_, r = h.begin("recovered/bob-begin", "bob", attestOperation("c3-recovered-bob"), gateBinding("c3-recovered-bob"))
 		h.ok("recovered/bob-begin", r)
 		h.ok("recovered/ci-ready", h.call("recovered/ci-ready", "ci", "bead.ready", map[string]any{"limit": 10}))
+		// identity.stop works again after recovery (alice's was refused while
+		// latched): bob stops a fresh credential of his own, so the cell's
+		// main bearers stay usable.
 		h.issue(h.ids["bob"])
 		stopped, r := h.stop("recovered/bob-stop", "bob")
 		h.ok("recovered/bob-stop", r)
@@ -451,6 +492,9 @@ func TestC3IndeterminateLatch(t *testing.T) {
 			}
 		}
 
+		// The orphan from the lost reply is untouched by the recovery and the
+		// retry: still pending at generation 1, with its original expiry,
+		// until it expires (no client holds its handle).
 		still, generation := h.challenge("recovered/orphan", orphan.ID)
 		if generation != 1 || still.State != presence.StatePending || !still.ExpiresAt.Equal(orphan.ExpiresAt) {
 			t.Fatalf("recovered: orphan generation %d state %s", generation, still.State)
@@ -462,6 +506,10 @@ func TestC3IndeterminateLatch(t *testing.T) {
 			"challengeKey": orphanKey, "generation": generation, "state": still.State, "issuedAt": still.IssuedAt, "expiresAt": still.ExpiresAt,
 			"retryChallengeDiffers": retried.ChallengeID != orphan.ID, "bobStopStatus": stopped.Status})
 
+		// Every wrapper used (the cell never reopens, so one): zero
+		// store-level calls inside a write transaction across the whole cell,
+		// including the fault, the refusals and the recovery, and no
+		// transaction left open.
 		log := h.store.log()
 		if len(log.Violations) != 0 || h.store.openCount() != 0 {
 			t.Fatalf("store-level calls inside write transactions: %+v (open %d)", log.Violations, h.store.openCount())
@@ -469,7 +517,7 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		h.ev.write("c3.json", map[string]any{
 			"cell": "C3-indeterminate-latch", "engine": e.name, "lostReplyRequest": request,
 			"lostReplyWire": map[string]any{"httpStatus": lost.Status, "jsonRpcCode": lost.Error.Code, "code": lost.Error.Data.Code, "retryable": lost.Error.Data.Retryable,
-				"hint": lost.Error.Data.Hint, "details": lost.Error.Data.Details, "id": string(lostID)},
+				"hint": lost.Error.Data.Hint, "details": lost.Error.Data.Details, "id": lostID},
 			"latchEpoch":      map[string]uint64{"before": epochBefore, "latched": epochLatched},
 			"latchedRefusals": refusals, "orphanKey": orphanKey, "faults": log.Faults, "violations": len(log.Violations),
 			"health": map[string]any{"latched": latchedHealth, "recovered": recoveredHealth},
