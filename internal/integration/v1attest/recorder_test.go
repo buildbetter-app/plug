@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,8 +36,12 @@ func subcellCatalog(cell string) []string {
 	switch cell {
 	case "AT3-refusals":
 		return at3Subcells()
+	case "AT4-replay-cold":
+		return at4Subcells()
 	case "AT5-veto":
 		return []string{"pass-then-veto", "approve-then-veto"}
+	case "AT6-deploy-consume":
+		return at6Subcells()
 	}
 	return nil
 }
@@ -103,6 +108,9 @@ type recorder struct {
 	// subcells holds the executed sub-cell statuses of each cell of this
 	// recorder, in execution order.
 	subcells map[string][]object
+	// prerequisites holds, by "<cell>/<sub-cell>", why a dependent sub-cell
+	// was not run: the earlier step it relies on did not complete.
+	prerequisites map[string]string
 }
 
 func newRecorder(t *testing.T, engineName string) *recorder {
@@ -111,7 +119,7 @@ func newRecorder(t *testing.T, engineName string) *recorder {
 	if !filepath.IsAbs(outputs) {
 		t.Fatal("TEST_UNDECLARED_OUTPUTS_DIR must name an absolute evidence directory")
 	}
-	r := &recorder{root: filepath.Join(outputs, "v1-attest"), engine: engineName, subcells: map[string][]object{}}
+	r := &recorder{root: filepath.Join(outputs, "v1-attest"), engine: engineName, subcells: map[string][]object{}, prerequisites: map[string]string{}}
 	r.dir = filepath.Join(r.root, engineName)
 	check(t, os.MkdirAll(filepath.Join(r.dir, "cells.d"), 0o700))
 	for _, name := range evidenceFiles() {
@@ -204,6 +212,11 @@ func (r *recorder) cell(t *testing.T, id, route string, run func(t *testing.T)) 
 	start := utcNow()
 	r.mu.Lock()
 	delete(r.subcells, id)
+	for key := range r.prerequisites {
+		if strings.HasPrefix(key, id+"/") {
+			delete(r.prerequisites, key)
+		}
+	}
 	r.mu.Unlock()
 	executed, skipped := false, false
 	ok := t.Run(id, func(t *testing.T) {
@@ -263,6 +276,11 @@ func (r *recorder) subcell(t *testing.T, cell, name string, run func(t *testing.
 	case !executed || skipped:
 		status["status"] = "NOT_RUN"
 		status["reason"] = "the sub-cell subtest did not run to completion (not started or skipped)"
+		r.mu.Lock()
+		if missing, ok := r.prerequisites[cell+"/"+name]; ok {
+			status["reason"] = "prerequisite missing: " + missing
+		}
+		r.mu.Unlock()
 	case ok:
 		status["status"] = "PASS"
 	default:
@@ -273,6 +291,21 @@ func (r *recorder) subcell(t *testing.T, cell, name string, run func(t *testing.
 	r.subcells[cell] = append(r.subcells[cell], status)
 	r.mu.Unlock()
 	return ok
+}
+
+// requirePrior stops a running sub-cell of cell as NOT_RUN, recording the
+// missing prerequisite, unless ok: the earlier step it relies on did not
+// complete (that step reports its own RED). The cell then fails because a
+// catalogued sub-cell did not run.
+func (r *recorder) requirePrior(t *testing.T, cell, name string, ok bool, missing string) {
+	t.Helper()
+	if ok {
+		return
+	}
+	r.mu.Lock()
+	r.prerequisites[cell+"/"+name] = missing
+	r.mu.Unlock()
+	t.Skip("prerequisite missing: " + missing)
 }
 
 // subcellRan reports whether a sub-cell of cell executed to completion.
