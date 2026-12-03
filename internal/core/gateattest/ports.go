@@ -275,6 +275,22 @@ type Principals interface {
 	// Live runs inside tx after Lock and Head and reads nothing: it stages
 	// commit-time guards on exactly contributor.Observed and reports whether
 	// the contribution is still live at now (active and unexpired).
+	//
+	// V1 liveness is present-state only: neither Contributor nor Live asks
+	// whether the contribution stayed live since it was submitted, and no
+	// adapter compares the generations the Identity recorded. A contributor
+	// deactivated (or whose binding, credential or issuer was retired)
+	// after it attested and then made active again with the same identity
+	// counts again, so a deactivate-and-reactivate cycle brings its stored
+	// positive back, at settlement and at consumption (AT7-continuity-gap
+	// pins this on both engines). Authority §3 requires a remove/re-add to
+	// end the lifetime durably, including one a net-identical projection
+	// hides, while a generation change alone has no effect, so a plain
+	// generation comparison would refuse too much. Before the B0 freeze the
+	// registry keeps a per-principal lapse epoch that advances only on
+	// deactivation, revocation, retirement or lost eligibility, Identity
+	// records it at submission, and Contributor reports the contribution
+	// inactive once it moved.
 	Live(ctx context.Context, tx driver.WriteTx, contributor Contributor, now time.Time) (bool, error)
 }
 

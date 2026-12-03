@@ -28,6 +28,7 @@ internal/integration/v1attest/README.md
 internal/integration/v1attest/adapters_test.go
 internal/integration/v1attest/commit_test.go
 internal/integration/v1attest/consume_test.go
+internal/integration/v1attest/continuity_test.go
 internal/integration/v1attest/digest_test.go
 internal/integration/v1attest/engine_test.go
 internal/integration/v1attest/evaluator_test.go

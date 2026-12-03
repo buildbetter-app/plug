@@ -27,7 +27,8 @@ type object = map[string]any
 // (v1-attest/pure); the AT1-evaluator cell here is their engine projection
 // through the public route (see evaluator_test.go).
 func cellCatalog() []string {
-	return []string{"AT0-harness", "AT0-adapters", "AT1-evaluator", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT4-replay-race", "AT5-veto", "AT6-deploy-consume"}
+	return []string{"AT0-harness", "AT0-adapters", "AT1-evaluator", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT4-replay-race", "AT5-veto", "AT6-deploy-consume",
+		"AT7-continuity-gap"}
 }
 
 // subcellCatalog lists the predeclared sub-cells of a cell in report order.
@@ -48,6 +49,8 @@ func subcellCatalog(cell string) []string {
 		return []string{"pass-then-veto", "approve-then-veto"}
 	case "AT6-deploy-consume":
 		return at6Subcells()
+	case "AT7-continuity-gap":
+		return at7Subcells()
 	}
 	return nil
 }
