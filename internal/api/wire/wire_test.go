@@ -16,7 +16,7 @@ func TestBoundedCatalogParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(c.Descriptors()); got != 91 {
+	if got := len(c.Descriptors()); got != 92 {
 		t.Fatalf("method inventory = %d", got)
 	}
 	if _, ok := c.Descriptor("bead.comments"); ok {
@@ -25,14 +25,14 @@ func TestBoundedCatalogParity(t *testing.T) {
 	if got := len(c.ErrorCatalog()); got != 64 {
 		t.Fatalf("error inventory = %d", got)
 	}
-	if digest(catalogJSON) != "45ea78bd58d7d8275d5929f790496a652a7abf7658e517a305c766f7341a3984" {
+	if digest(catalogJSON) != "2fb63203861f864219a38ee44c21097ce14d9c5d4d1860db8aaa95c5e36515f8" {
 		t.Fatal("bounded source snapshot changed; reconcile approved contract")
 	}
 	// These changes affect one of two independent descriptor representations.
 	for _, change := range []struct{ before, after string }{
 		{`"x-agent-core": true`, `"x-agent-core": false`},
-		{`"methodCount": 91`, `"methodCount": 90`},
-		{`"nameSha256": "4eb28432`, `"nameSha256": "f4cc1165`},
+		{`"methodCount": 92`, `"methodCount": 91`},
+		{`"nameSha256": "7ea0b3a9`, `"nameSha256": "f4cc1165`},
 		{`"stability": "v1"`, `"stability": ""`},
 		{`"#/components/errors/RateLimited"`, `"#/components/errors/NotARealError"`},
 	} {
@@ -61,7 +61,7 @@ func TestBoundedCatalogParity(t *testing.T) {
 	if err = json.Unmarshal(generated, &document); err != nil {
 		t.Fatal(err)
 	}
-	if len(document.Methods) != 91 {
+	if len(document.Methods) != 92 {
 		t.Fatal("generator dropped inventory methods")
 	}
 	for _, method := range document.Methods {
