@@ -7,6 +7,8 @@ internal/server/v1attestcompose/fence.go
 internal/server/v1attestcompose/fence_test.go
 internal/server/v1attestcompose/instances.go
 internal/server/v1attestcompose/instances_test.go
+internal/server/v1attestcompose/obligation.go
+internal/server/v1attestcompose/obligation_test.go
 internal/server/v1attestcompose/policies.go
 internal/server/v1attestcompose/policies_test.go
 internal/server/v1attestcompose/presence.go
