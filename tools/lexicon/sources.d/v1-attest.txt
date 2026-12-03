@@ -24,6 +24,7 @@ internal/core/gateattest/writer_test.go
 internal/integration/v1attest/BUILD.bazel
 internal/integration/v1attest/README.md
 internal/integration/v1attest/adapters_test.go
+internal/integration/v1attest/commit_test.go
 internal/integration/v1attest/digest_test.go
 internal/integration/v1attest/engine_test.go
 internal/integration/v1attest/fixture_test.go
@@ -31,5 +32,6 @@ internal/integration/v1attest/harness_test.go
 internal/integration/v1attest/host_test.go
 internal/integration/v1attest/ports_test.go
 internal/integration/v1attest/recorder_test.go
+internal/integration/v1attest/refusals_test.go
 internal/server/authzrpc/attest_extension.go
 internal/server/authzrpc/attest_extension_test.go
