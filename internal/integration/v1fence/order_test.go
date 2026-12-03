@@ -16,17 +16,29 @@ import (
 )
 
 // pauseGate blocks the first hook invocation that matches, reports it, and
-// releases it when the test says so. Later invocations pass through.
+// releases it when the test opens it. Later invocations pass through.
 type pauseGate struct {
 	match   func(publication.FrameInfo) bool
 	once    sync.Once
 	reached chan publication.FrameInfo
 	release chan struct{}
+	opened  sync.Once
 }
 
-func newPauseGate(match func(publication.FrameInfo) bool) *pauseGate {
-	return &pauseGate{match: match, reached: make(chan publication.FrameInfo, 1), release: make(chan struct{})}
+// newPauseGate returns a closed gate and registers its opening as a test
+// cleanup. Call it after newHost: cleanups run last-in first-out, so a test
+// that fails inside the pause window opens the gate before the host's
+// servers close (httptest.Server.Close waits for every active handler, so a
+// handler left blocked in the gate would hang the test binary).
+func newPauseGate(t *testing.T, match func(publication.FrameInfo) bool) *pauseGate {
+	t.Helper()
+	g := &pauseGate{match: match, reached: make(chan publication.FrameInfo, 1), release: make(chan struct{})}
+	t.Cleanup(g.open)
+	return g
 }
+
+// open releases the paused invocation. It is safe to call more than once.
+func (g *pauseGate) open() { g.opened.Do(func() { close(g.release) }) }
 
 func (g *pauseGate) hook(_ context.Context, info publication.FrameInfo) {
 	if !g.match(info) {
@@ -153,14 +165,14 @@ func TestF5Orderings(t *testing.T) {
 		// same live connection with its admitted sequence and exact bytes.
 		{
 			token := h.issue(worker("f5-a-rpc"))
-			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			gate := newPauseGate(t, keyed(token, owner.RouteRPC))
 			h.hooks.set(nil, gate.hook, nil)
 			c := h.conn(calls)
 			h.renew()
 			got := c.goCall(token, "a-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-a-rpc-stop")
-			close(gate.release)
+			gate.open()
 			call := await(t, got)
 			h.hooks.clear()
 			events := waitTrace(t, recorder, writeEnd(info))
@@ -180,14 +192,14 @@ func TestF5Orderings(t *testing.T) {
 		// refusal; a retry on a fresh connection rechecks current authority.
 		{
 			token := h.issue(worker("f5-b-rpc"))
-			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			gate := newPauseGate(t, keyed(token, owner.RouteRPC))
 			h.hooks.set(gate.hook, nil, nil)
 			c := h.conn(calls)
 			h.renew()
 			got := c.goCall(token, "b-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-b-rpc-stop")
-			close(gate.release)
+			gate.open()
 			call := await(t, got)
 			h.hooks.clear()
 			refusedCall(t, call, http.StatusUnauthorized, "unauthenticated")
@@ -219,12 +231,12 @@ func TestF5Orderings(t *testing.T) {
 			token := h.issue(readerUser)
 			c := h.conn(calls)
 			_, stream, _ := openWatch(t, h, c, token, "a-watch")
-			gate := newPauseGate(keyed(token, owner.RouteWatch))
+			gate := newPauseGate(t, keyed(token, owner.RouteWatch))
 			h.hooks.set(nil, gate.hook, nil)
 			createBead(t, h, h.conn(calls), creator, "creator", "f5 watch a")
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-a-watch-stop")
-			close(gate.release)
+			gate.open()
 			frame, ok := stream.next(10 * time.Second)
 			h.hooks.clear()
 			if !ok || frame.Err != nil || digest(frame.Bytes) != info.Digest || frame.Partial {
@@ -251,12 +263,12 @@ func TestF5Orderings(t *testing.T) {
 			token := h.issue(readerUser)
 			c := h.conn(calls)
 			_, stream, _ := openWatch(t, h, c, token, "b-watch")
-			gate := newPauseGate(keyed(token, owner.RouteWatch))
+			gate := newPauseGate(t, keyed(token, owner.RouteWatch))
 			h.hooks.set(gate.hook, nil, nil)
 			createBead(t, h, h.conn(calls), creator, "creator", "f5 watch b")
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-b-watch-stop")
-			close(gate.release)
+			gate.open()
 			frame, ok := stream.next(10 * time.Second)
 			h.hooks.clear()
 			if !ok || frame.Err == nil || len(frame.Bytes) != 0 {
@@ -271,14 +283,14 @@ func TestF5Orderings(t *testing.T) {
 		// (a) commit admitted before the stop: its receipt is released.
 		{
 			token := h.issue(worker("f5-a-commit"))
-			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			gate := newPauseGate(t, keyed(token, owner.RouteRPC))
 			h.hooks.set(nil, gate.hook, nil)
 			c := h.conn(calls)
 			h.renew()
 			got := c.goCall(token, "a-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit a"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-a-commit"), "return": "full"})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-a-commit-stop")
-			close(gate.release)
+			gate.open()
 			call := await(t, got)
 			h.hooks.clear()
 			if call.Status != http.StatusOK || call.Reply.Error != nil || call.BodySHA256 != info.Digest {

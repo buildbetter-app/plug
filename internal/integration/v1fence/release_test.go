@@ -215,9 +215,15 @@ func TestF3Release(t *testing.T) {
 
 		// K2 saturation control: both slots held by admitted frames paused
 		// before their write; a third response is refused at staging with
-		// no wait, then the paused frames complete.
+		// no wait, then the paused frames complete. The paused frames are
+		// released by open, which also runs at cleanup before the host's
+		// servers close (cleanups run last-in first-out), so a failure inside
+		// the pause window cannot leave a handler blocked in the hook.
 		var paused sync.WaitGroup
 		release := make(chan struct{})
+		var opened sync.Once
+		open := func() { opened.Do(func() { close(release) }) }
+		t.Cleanup(open)
 		var count sync.Mutex
 		admittedFrames := 0
 		h.hooks.set(nil, func(_ context.Context, info publication.FrameInfo) {
@@ -239,11 +245,20 @@ func TestF3Release(t *testing.T) {
 		for i := 0; i < 2; i++ {
 			results = append(results, h.conn(calls).goCall(reader, "reader", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project}))
 		}
-		paused.Wait()
+		allPaused := make(chan struct{})
+		go func() {
+			paused.Wait()
+			close(allPaused)
+		}()
+		select {
+		case <-allPaused:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the two saturating frames were not admitted and paused")
+		}
 		saturatedStart := time.Now()
 		saturated := h.conn(calls).call(reader, "reader", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 		saturatedElapsed := time.Since(saturatedStart)
-		close(release)
+		open()
 		first, second := await(t, results[0]), await(t, results[1])
 		h.hooks.clear()
 		refusedCall(t, saturated, http.StatusServiceUnavailable, "busy")
