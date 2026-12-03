@@ -41,14 +41,14 @@ type vcCell struct {
 // V-AUDIT-static makes no public exchange and is TestVAuditStatic.
 func vcCells() []vcCell {
 	return []vcCell{
-		{id: "V-ATTEST-decision", attest: true, run: nil},
-		{id: "V-ATTEST-replay-cold", attest: true, run: nil},
-		{id: "V-REFUSE-attest", attest: true, run: nil},
-		{id: "V-ATTEST-deploy", attest: true, run: nil},
-		{id: "V-ATTEST-veto", attest: true, run: nil},
-		{id: "V-STOP-orderings-protected", attest: true, run: nil},
+		{id: "V-ATTEST-decision", attest: true, run: vcRunAttestDecision},
+		{id: "V-ATTEST-replay-cold", attest: true, run: vcRunAttestReplayCold},
+		{id: "V-REFUSE-attest", attest: true, run: vcRunRefuseAttest},
+		{id: "V-ATTEST-deploy", attest: true, run: vcRunAttestDeploy},
+		{id: "V-ATTEST-veto", attest: true, run: vcRunAttestVeto},
+		{id: "V-STOP-orderings-protected", attest: true, run: vcRunStopOrderingsProtected},
 		{id: "V-REL-q4-q5-q6", run: vcRunRelQ4Q5Q6},
-		{id: "V-REL-receipt-watch", attest: true, run: nil},
+		{id: "V-REL-receipt-watch", attest: true, run: vcRunRelReceiptWatch},
 	}
 }
 
@@ -90,13 +90,20 @@ func vcSHA256(b []byte) string {
 }
 
 // vcTransient reports a retryable unavailability that reached no write: an
-// authn_unavailable (HTTP 503, before any handler) or an authz_unavailable
-// (the authorization chain's evaluation budget elapsed on a loaded host).
+// authn_unavailable (HTTP 503, before any handler), an authz_unavailable
+// (the authorization chain's evaluation budget elapsed on a loaded host), or
+// a busy (HTTP 503: the transport's concurrency limit or a busy driver). A
+// busy whose details report an unknown commit outcome is never transient:
+// the commit may have published (the owner latches pending reconciliation).
+// vcRetry proves each transient attempt wrote nothing.
 func vcTransient(x v1host.Exchange) bool {
 	if x.Error == nil || !x.Error.Data.Retryable {
 		return false
 	}
-	return (x.HTTPStatus == http.StatusServiceUnavailable && x.ErrorCode == "authn_unavailable") ||
+	if outcome, _ := x.Error.Data.Details["outcome"].(string); outcome == "unknown" {
+		return false
+	}
+	return (x.HTTPStatus == http.StatusServiceUnavailable && (x.ErrorCode == "authn_unavailable" || x.ErrorCode == "busy")) ||
 		(x.HTTPStatus == http.StatusOK && x.ErrorCode == "authz_unavailable")
 }
 

@@ -73,7 +73,7 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 	})
 
 	c.Step("discovery", func(t *testing.T) {
-		user := s.methods(t, "discovery-reviewer", vcRoleReviewer)
+		user := vcMethods(t, s, "discovery-reviewer", vcRoleReviewer)
 		for _, m := range []string{"bead.ready", "bead.get", "view.run", "event.subscribe", "auth.stepUp.begin"} {
 			if !slices.Contains(user, m) {
 				t.Fatalf("the reviewer's methods lack %s: %v", m, user)
@@ -82,7 +82,7 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 		if slices.Contains(user, "bead.claimNext") {
 			t.Fatalf("a User is offered bead.claimNext: %v", user)
 		}
-		worker := s.methods(t, "discovery-agent", vcRoleAgent)
+		worker := vcMethods(t, s, "discovery-agent", vcRoleAgent)
 		if !slices.Contains(worker, "bead.claimNext") {
 			t.Fatalf("the sponsored Agent is not offered bead.claimNext: %v", worker)
 		}
@@ -272,7 +272,7 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 			original v1host.Exchange
 		}{{"replay-claim", claimX}, {"replay-null", nullX}} {
 			before := s.digest(t, r.label, "before")
-			x := s.resend(r.label, agent, r.original)
+			x := vcRetry(t, s, r.label, func(step string) v1host.Exchange { return s.resend(step, agent, r.original) })
 			v1host.RequireReplay(t, r.label, r.original, x, before, s.digest(t, r.label, "after"))
 		}
 	})
@@ -298,6 +298,28 @@ func vcRunRelQ4Q5Q6(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1host
 			t.Fatalf("%d trace windows recorded for %s", windows, c.ID())
 		}
 	})
+}
+
+// vcMethods sends rpc.methods with role's credential as a zero write
+// (session.methods, with a transient unavailability retried through
+// vcRetry) and returns the listed methods.
+func vcMethods(t *testing.T, s session, label, role string) []string {
+	t.Helper()
+	before := s.digest(t, label, "before")
+	x := vcRetry(t, s, label, func(step string) v1host.Exchange {
+		return s.call(step, s.h.Credential(role), "rpc.methods", map[string]any{}, v1host.Meta{})
+	})
+	v1host.RequireZeroWrite(t, label, before, s.digest(t, label, "after"))
+	v1host.RequireOK(t, x)
+	var got struct {
+		Methods     []string `json:"methods"`
+		MethodsHash string   `json:"methodsHash"`
+	}
+	decodeResult(t, x, &got)
+	if len(got.Methods) == 0 || got.MethodsHash == "" {
+		t.Fatalf("%s: %d methods, hash %t", label, len(got.Methods), got.MethodsHash != "")
+	}
+	return got.Methods
 }
 
 // vcWrite sends one keyed write between two digests (a transient
