@@ -536,8 +536,16 @@ func TestStopPrecedesSizeRefusal(t *testing.T) {
 			t.Fatalf("control: size refusals %+v; want one too_large refusal of a page over %d bytes", tooLarge, limit)
 		}
 
-		pauseDispatch := func(token string) (<-chan struct{}, chan struct{}) {
+		// pauseDispatch holds the first bead.ready dispatch of token. Its
+		// open is Once-guarded and registered as a test cleanup (after
+		// newHost, so it runs before the host closes): a failure inside the
+		// pause window releases the parked handler instead of hanging the
+		// binary until the go test or Bazel timeout (the P-14 pattern).
+		pauseDispatch := func(token string) (<-chan struct{}, func()) {
 			reached, release := make(chan struct{}), make(chan struct{})
+			var opened sync.Once
+			open := func() { opened.Do(func() { close(release) }) }
+			t.Cleanup(open)
 			var once sync.Once
 			key := publication.CredentialKey(token)
 			h.hooks.setAdmission(func(_ context.Context, keys []publication.Key, methods []string) {
@@ -549,7 +557,7 @@ func TestStopPrecedesSizeRefusal(t *testing.T) {
 					<-release
 				})
 			})
-			return reached, release
+			return reached, open
 		}
 		awaitReached := func(reached <-chan struct{}, what string) {
 			select {
@@ -561,13 +569,13 @@ func TestStopPrecedesSizeRefusal(t *testing.T) {
 
 		// Stop during dispatch.
 		stopped := h.issue(readerUser)
-		reached, release := pauseDispatch(stopped)
+		reached, open := pauseDispatch(stopped)
 		h.renew()
 		mark := recorder.Mark()
 		got := h.conn(calls).goCall(stopped, "stopped", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 		awaitReached(reached, "stop")
 		stop := selfStop(t, h, calls, stopped, "p7-stop")
-		close(release)
+		open()
 		call := await(t, got)
 		h.hooks.clear()
 		refusedCall(t, call, http.StatusUnauthorized, "unauthenticated")
@@ -588,13 +596,13 @@ func TestStopPrecedesSizeRefusal(t *testing.T) {
 		// refuse a credential), the page is refused at staging as too large,
 		// and the latch takes precedence on the wire.
 		latchedKey := h.issue(readerUser)
-		reached, release = pauseDispatch(latchedKey)
+		reached, open = pauseDispatch(latchedKey)
 		h.renew()
 		mark = recorder.Mark()
 		got = h.conn(calls).goCall(latchedKey, "latched", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 		awaitReached(reached, "latch")
 		h.owner.Fence().Latch("p7 latch during dispatch")
-		close(release)
+		open()
 		latched := await(t, got)
 		h.hooks.clear()
 		refusedCall(t, latched, http.StatusServiceUnavailable, "lease_not_held")
