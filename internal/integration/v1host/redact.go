@@ -19,12 +19,22 @@ const Redacted = "<redacted>"
 
 // DefaultCredentialFields returns the JSON member names whose string values
 // are always redacted, matched case-insensitively. The slice is fresh on
-// every call.
+// every call. statusSecret is the stop-status capability of identity.stop
+// (the fence owner returns a stop's status to whoever holds it).
 func DefaultCredentialFields() []string {
 	return []string{
 		"token", "accessToken", "refreshToken", "apiKey", "authorization", "bearer",
-		"dsn", "databaseUrl", "password", "secret", "clientSecret", "privateKey", "seed",
+		"dsn", "databaseUrl", "password", "secret", "clientSecret", "statusSecret", "privateKey", "seed",
 	}
+}
+
+// CredentialFieldSuffixes returns the name endings that make any JSON member
+// a credential member, matched case-insensitively after a prefix of letters,
+// digits, "_" and "-": a member named statusSecret, status_secret, stopSecret,
+// sessionToken or adminPassword is redacted without being listed. The slice
+// is fresh on every call.
+func CredentialFieldSuffixes() []string {
+	return []string{"secret", "token", "password"}
 }
 
 // Rule patterns. Compiled regular expressions are immutable.
@@ -45,17 +55,23 @@ var (
 	secretLabelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._/-]*$`)
 )
 
-// compileFieldRule matches "<field>": "<string>" for any listed field. The
-// groups are the field name as written, the separator and the quoted value.
-// Only string values are matched: a credential in Plug's protocol is a
-// string, and an object or number cannot be cut out of a document by a
-// regular expression without parsing it.
+// compileFieldRule matches "<field>": "<string>" for any listed field and
+// for any member name ending in a CredentialFieldSuffixes entry. The groups
+// are the field name as written, the separator and the quoted value. Only
+// string values are matched: a credential in Plug's protocol is a string,
+// and an object or number cannot be cut out of a document by a regular
+// expression without parsing it.
 func compileFieldRule(fields []string) *regexp.Regexp {
-	quoted := make([]string, len(fields))
-	for i, f := range fields {
-		quoted[i] = regexp.QuoteMeta(f)
+	names := make([]string, 0, len(fields)+1)
+	for _, f := range fields {
+		names = append(names, regexp.QuoteMeta(f))
 	}
-	return regexp.MustCompile(`(?i)"(` + strings.Join(quoted, "|") + `)"(\s*:\s*)("(?:[^"\\]|\\.)*")`)
+	suffixes := CredentialFieldSuffixes()
+	for i, s := range suffixes {
+		suffixes[i] = regexp.QuoteMeta(s)
+	}
+	names = append(names, `[A-Za-z0-9_-]*(?:`+strings.Join(suffixes, "|")+`)`)
+	return regexp.MustCompile(`(?i)"(` + strings.Join(names, "|") + `)"(\s*:\s*)("(?:[^"\\]|\\.)*")`)
 }
 
 // RedactionMatch is one replaced value: the rule that replaced it and the
@@ -84,7 +100,8 @@ func (x Redaction) Changed() bool { return len(x.Matches) != 0 }
 // order:
 //
 //  1. field rule: the string value of every credential-named JSON member
-//     (DefaultCredentialFields, extended with AddField);
+//     (DefaultCredentialFields, extended with AddField, and any name ending
+//     in a CredentialFieldSuffixes entry);
 //  2. literal rule: every registered secret (AddSecret), wherever it
 //     occurs, raw or in its JSON-escaped forms;
 //  3. api-key rule: any Plug API key, registered or not;

@@ -4,12 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Unit tests of the fixture's pure logic. No container is started here;
@@ -180,7 +178,8 @@ func TestRunPreconditions(t *testing.T) {
 
 func TestDSNsStayOutOfMessages(t *testing.T) {
 	admin := "postgres://postgres@127.0.0.1:32768/plug_test?sslmode=disable&application_name=v1host-admin"
-	pg := &Postgres{identity: PostgresIdentity{ContainerName: "plug-swarm-v1-vertical-" + strings.Repeat("0", 24), Address: "127.0.0.1:32768"}, adminDSN: admin}
+	name := "plug-swarm-v1-vertical-" + strings.Repeat("0", 24)
+	pg := &Postgres{name: name, identity: PostgresIdentity{ContainerName: name, Address: "127.0.0.1:32768"}, adminDSN: admin}
 	e := Engine{Name: EnginePostgres, SQLDriver: "pgx", Location: "v1host_unit", dsn: "postgres://postgres@127.0.0.1:32768/v1host_unit?sslmode=disable", pg: pg}
 	readback, err := e.readbackDSN()
 	if err != nil || !strings.Contains(readback, "default_transaction_read_only=on") {
@@ -234,54 +233,4 @@ func TestRequireFixtureIsMandatory(t *testing.T) {
 			tb.Fatalf("wrong fixture")
 		}
 	}))
-}
-
-func TestReaperFollowsTheProcess(t *testing.T) {
-	// The name is owned but never created, so the reaper's exact-name
-	// removal finds nothing and must not log a removal.
-	name := "plug-swarm-v1host-unit-" + nonce()
-	logPath := filepath.Join(t.TempDir(), "reaper.log")
-	ended := exec.Command("/bin/true")
-	if err := ended.Run(); err != nil {
-		t.Fatal(err)
-	}
-	reaper, err := startReaper(ended.ProcessState.Pid(), name, logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	exited := make(chan *os.ProcessState, 1)
-	go func() {
-		state, _ := reaper.Wait()
-		exited <- state
-	}()
-	select {
-	case state := <-exited:
-		if state == nil || !state.Success() {
-			t.Fatalf("reaper exit: %v", state)
-		}
-	case <-time.After(time.Minute):
-		_ = reaper.Kill()
-		t.Fatal("the reaper did not exit after its process ended")
-	}
-	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the reaper logged a removal of a container that never existed: %v", err)
-	}
-
-	alive, err := startReaper(os.Getpid(), name, logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stopped := make(chan struct{})
-	go func() {
-		stopReaper(alive)
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(30 * time.Second):
-		t.Fatal("stopReaper did not end a reaper of a live process")
-	}
-	if _, err := startReaper(os.Getpid(), "plug-ledger-pg17", logPath); err == nil {
-		t.Fatal("a reaper started for a container outside the fixture namespace")
-	}
 }

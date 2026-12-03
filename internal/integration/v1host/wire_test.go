@@ -542,6 +542,130 @@ func TestClientAgainstStub(t *testing.T) {
 	}
 }
 
+// TestStatusSecretStaysOutOfEvidence sends an identity.stop request with a
+// statusSecret (the fence owner's stop-status capability) through the
+// Client, and the stub echoes it back. The recorded request and response
+// carry the placeholder with a field:statusSecret redaction, the recorder's
+// own scan of the evidence is clean, and a statusSecret value planted in
+// evidence unredacted is a scan hit. A status secret registered as a
+// literal, as COMPOSITION.md section 4 asks, is also caught in plain text.
+func TestStatusSecretStaysOutOfEvidence(t *testing.T) {
+	stub := newStub(t)
+	rec := newTestRecorder(t, "W2-status-secret")
+	client := mustClient(t, rec, stub.URL)
+	stopper := mustCredential(t, "stopper", user("v1-owner"), fakeToken(3))
+	sum := sha256.Sum256([]byte("v1host-unit-status-secret"))
+	statusSecret := hex.EncodeToString(sum[:]) // 64 hex digits, the fence's status secret shape
+	ctx := context.Background()
+
+	var stop, echo Exchange
+	passed := rec.Cell("W2-status-secret", "unit stub: POST /rpc/v1", func(t *testing.T, c *Cell) {
+		c.Declare("stop", "echo")
+		c.Step("stop", func(t *testing.T) {
+			stop = client.Call(ctx, c, "stop", stopper, "identity.stop", map[string]any{"statusSecret": statusSecret}, Meta{IdempotencyKey: Key("W2/stop")})
+			RequireErrorCode(t, stop, http.StatusOK, "method_not_found")
+			if !bytes.Contains(stop.Request, []byte(`"statusSecret":"`+statusSecret+`"`)) || !bytes.Equal(stub.last().Body, stop.Request) {
+				t.Fatal("the stub did not receive the exact request with its statusSecret")
+			}
+		})
+		c.Step("echo", func(t *testing.T) {
+			echo = client.Call(ctx, c, "echo", stopper, "stub.echo", map[string]any{"statusSecret": statusSecret}, Meta{})
+			RequireOK(t, echo)
+			if !bytes.Contains(echo.Response, []byte(statusSecret)) {
+				t.Fatal("the in-memory echo response lacks the status secret")
+			}
+		})
+	})
+	if !passed {
+		t.Fatal("the status secret cell did not pass")
+	}
+
+	lines := readJSONLines(t, filepath.Join(rec.Dir(), WireFile))
+	if len(lines) != 2 || lines[0]["method"] != "identity.stop" {
+		t.Fatalf("wire.jsonl: %d lines", len(lines))
+	}
+	for i, x := range []Exchange{stop, echo} {
+		line := lines[i]
+		request, response := decodeB64(t, line["request_bytes"]), decodeB64(t, line["response_bytes"])
+		if line["request_redacted"] != true || line["request_sha256"] != sha256Hex(x.Request) {
+			t.Fatalf("wire line %d: the request is not recorded redacted: %v", i+1, line)
+		}
+		for name, b := range map[string][]byte{"request": request, "response": response} {
+			if bytes.Contains(b, []byte(statusSecret)) {
+				t.Fatalf("wire line %d records the status secret in its %s", i+1, name)
+			}
+		}
+		if !bytes.Contains(request, []byte(`"statusSecret":"<redacted>"`)) || !json.Valid(request) {
+			t.Fatalf("wire line %d request is not redacted in place: %s", i+1, request)
+		}
+	}
+	if echoed := decodeB64(t, lines[1]["response_bytes"]); lines[1]["response_redacted"] != true || !bytes.Contains(echoed, []byte(`"statusSecret":"<redacted>"`)) {
+		t.Fatalf("the echoed response is not redacted in place: %s", echoed)
+	}
+	var stopRedaction map[string]any
+	for _, r := range readJSONLines(t, filepath.Join(rec.Dir(), RedactionsFile)) {
+		if r["step"] == "stop" && r["field"] == "request" {
+			stopRedaction = r
+		}
+	}
+	if stopRedaction == nil || !strings.Contains(fmt.Sprint(stopRedaction["rules"]), "field:statusSecret") || stopRedaction["original_sha256"] != sha256Hex(stop.Request) {
+		t.Fatalf("redactions.jsonl has no field:statusSecret entry for the stop request: %v", stopRedaction)
+	}
+	matches, _ := stopRedaction["matches"].([]any)
+	if len(matches) != 1 || fmt.Sprint(matches[0].(map[string]any)["original_sha256"]) != sha256Hex([]byte(statusSecret)) {
+		t.Fatalf("the stop request's redaction match does not hash the status secret: %v", matches)
+	}
+	if s := rec.ScanSecrets(t); len(s.Hits) != 0 {
+		t.Fatalf("the redacted evidence holds secrets: %+v", s.Hits)
+	}
+
+	// A status secret that reaches evidence unredacted is a scan hit, in JSON
+	// and inside base64 wire bytes; registered as a literal, it is a hit in
+	// plain text too.
+	encoded := base64.StdEncoding.EncodeToString([]byte(`{"jsonrpc":"2.0","id":"x","method":"identity.stop","params":{"statusSecret":"` + statusSecret + `"}}`))
+	plain := "stop status secret " + statusSecret + "\n"
+	for _, c := range []struct {
+		file, content, rule, view string
+		register                  bool
+	}{
+		{"planted-status.jsonl", `{"statusSecret":"` + statusSecret + `"}` + "\n", "field:statusSecret", "raw", false},
+		{"planted-status-wire.jsonl", `{"request_bytes":"` + encoded + `"}` + "\n", "field:statusSecret", "json>base64", false},
+		{"planted-status.txt", plain, "literal:stop-status:unit", "raw", true},
+	} {
+		if c.register {
+			if err := rec.Redactor().AddSecret("stop-status:unit", []byte(statusSecret)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := filepath.Join(rec.Dir(), c.file)
+		if err := os.WriteFile(path, []byte(c.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := rec.Scan()
+		if rmErr := os.Remove(path); rmErr != nil {
+			t.Fatal(rmErr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(s.Hits, func(h ScanHit) bool {
+			return h.File == filepath.Join("unit", EngineSQLite, c.file) && h.Rule == c.rule && h.Line == 1 && strings.HasPrefix(h.View, c.view)
+		}) {
+			t.Fatalf("%s: no %s hit in the %s view: %+v", c.file, c.rule, c.view, s.Hits)
+		}
+		summary, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(summary, []byte(statusSecret)) {
+			t.Fatalf("%s: the scan summary repeats the status secret", c.file)
+		}
+	}
+	if x := rec.Redactor().Redact([]byte(plain)); string(x.Redacted) != "stop status secret <redacted>\n" || !slices.Equal(x.Rules, []string{"literal:stop-status:unit"}) {
+		t.Fatalf("a registered status secret in plain text: %q %v", x.Redacted, x.Rules)
+	}
+}
+
 func nilIfEmpty(s string) any {
 	if s == "" {
 		return nil

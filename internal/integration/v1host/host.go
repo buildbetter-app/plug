@@ -51,8 +51,9 @@ const (
 // OpenHost: a Reopen or Rebind edit that changes them is refused, because a
 // host is never re-seeded. Facts runs once, at OpenHost; later authority
 // changes go through Host.ReplaceFacts. The composition fields (Ontology
-// through WrapHandler, MountViews included) apply on every bind, so a
-// Reopen or Rebind edit may change them. Every hook is optional.
+// through CloseGrace, MountViews included) apply on every bind, so a Reopen
+// or Rebind edit may change them; the CloseGrace that ends a bind is the
+// one that bind was made with. Every hook is optional.
 type HostConfig struct {
 	// Project is the one active project and the server's default project.
 	Project string
@@ -109,7 +110,15 @@ type HostConfig struct {
 	// WrapHandler wraps the public handler outermost (for example the
 	// fence's release gate).
 	WrapHandler func(http.Handler) http.Handler
+	// CloseGrace is how long Close, Reopen and Rebind wait, once
+	// Composed.Close returned, for requests still active on the bind (a
+	// watch stream that nothing ended) before closing their connections and
+	// noting host-unbind-forced; zero or less is DefaultCloseGrace.
+	CloseGrace time.Duration
 }
+
+// DefaultCloseGrace is the CloseGrace of a HostConfig that sets none.
+const DefaultCloseGrace = 3 * time.Second
 
 // BindContext describes one bind of a host to the hooks. Values are valid
 // for the bind; hooks keep what they need. URL is the loopback base URL the
@@ -133,8 +142,11 @@ type BindContext struct {
 
 // Composed is one served composition. Handler nil serves
 // Composition.Handler. ConnContext, when set, is installed on the loopback
-// server. Close, when set, runs after the listener stops and before the
-// lease is released.
+// server. Close, when set, runs once the listener has stopped accepting
+// connections and before the harness waits for active requests, so the
+// close can end what the composition still serves (the fence owner's close
+// ends its watch streams); then the lifetime context of the bind is
+// cancelled, and the lease is released after the requests finished.
 type Composed struct {
 	Composition *authzrpc.Composition
 	Handler     http.Handler
@@ -186,11 +198,39 @@ type Host struct {
 type binding struct {
 	cancel   context.CancelFunc
 	server   *httptest.Server
+	conns    connTracker
+	grace    time.Duration
 	client   *Client
 	composed Composed
 	facts    *authzrpc.MutableFacts
 	watch    WatchTransport
 	ontology *service.Ontology
+}
+
+// connTracker counts the listener's connections that carry an active
+// request, from the server's connection state hook.
+type connTracker struct {
+	mu     sync.Mutex
+	active map[net.Conn]bool
+}
+
+func (c *connTracker) track(conn net.Conn, state http.ConnState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active == nil {
+		c.active = map[net.Conn]bool{}
+	}
+	if state == http.StateActive {
+		c.active[conn] = true
+	} else {
+		delete(c.active, conn)
+	}
+}
+
+func (c *connTracker) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.active)
 }
 
 // OpenHost opens a host on a fresh store at e with NewHost and closes it at
@@ -532,8 +572,14 @@ func (h *Host) bind(ctx context.Context, event string, issue bool) (err error) {
 	if nilValue(handler) {
 		return errors.New("v1host: the public handler is nil")
 	}
+	b.grace = h.cfg.CloseGrace
+	if b.grace <= 0 {
+		b.grace = DefaultCloseGrace
+	}
 	server.Config.Handler = handler
 	server.Config.ConnContext = b.composed.ConnContext
+	// httptest chains its own connection tracking after this hook.
+	server.Config.ConnState = b.conns.track
 	server.Start()
 	if b.client, err = NewClient(h.rec, server.URL, nil); err != nil {
 		return err
@@ -681,9 +727,19 @@ func cloneFacts(f authzfixed.Facts) authzfixed.Facts {
 	return out
 }
 
-// unbind stops serving the current composition: the client's idle
-// connections, the listener (waiting for active requests), Composed.Close
-// and the bind's lifetime context.
+// unbind stops serving the current composition so that the composition's
+// own close can end what it serves:
+//
+//  1. the bind client's idle connections close, keep-alives stop and the
+//     listener stops accepting, so no new request arrives;
+//  2. Composed.Close runs while requests may still be active, so a stream
+//     the composition serves (the fence owner's watch) ends because the
+//     composition closed, not because its client gave up;
+//  3. the bind's lifetime context is cancelled;
+//  4. the server waits for active requests. A request still active after
+//     the bind's CloseGrace has its connection closed by the harness, noted
+//     as host-unbind-forced, so no stream can hold a transition until the
+//     test times out.
 func (h *Host) unbind() error {
 	b := h.bound
 	if b == nil {
@@ -693,7 +749,8 @@ func (h *Host) unbind() error {
 	if b.client != nil {
 		b.client.Close()
 	}
-	b.server.Close()
+	b.server.Config.SetKeepAlivesEnabled(false)
+	_ = b.server.Listener.Close()
 	var err error
 	if b.composed.Close != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), hostTimeout)
@@ -701,7 +758,45 @@ func (h *Host) unbind() error {
 		cancel()
 	}
 	b.cancel()
-	return err
+	forced, active, drainErr := b.drain()
+	if forced {
+		h.rec.RecordNote(h.cell, "host-unbind-forced", struct {
+			Generation  int    `json:"generation"`
+			Route       string `json:"route"`
+			GraceMS     int64  `json:"grace_ms"`
+			Connections int    `json:"active_connections"`
+		}{h.generation, h.route, b.grace.Milliseconds(), active})
+	}
+	return errors.Join(err, drainErr)
+}
+
+// drain closes the bind's server, waiting for active requests. When the
+// grace runs out first, it closes every client connection (forced), reports
+// how many carried an active request, and waits up to hostTimeout for their
+// handlers to return.
+func (b *binding) drain() (forced bool, active int, err error) {
+	closed := make(chan struct{})
+	go func() {
+		b.server.Close()
+		close(closed)
+	}()
+	grace := time.NewTimer(b.grace)
+	defer grace.Stop()
+	select {
+	case <-closed:
+		return false, 0, nil
+	case <-grace.C:
+	}
+	active = b.conns.count()
+	b.server.CloseClientConnections()
+	limit := time.NewTimer(hostTimeout)
+	defer limit.Stop()
+	select {
+	case <-closed:
+		return true, active, nil
+	case <-limit.C:
+		return true, active, fmt.Errorf("v1host: requests were still active %s after the harness closed their connections", hostTimeout)
+	}
 }
 
 // closeStore unbinds, stops the lease renewal, releases the lease and

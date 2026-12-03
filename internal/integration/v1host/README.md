@@ -34,11 +34,20 @@ Users:
 
 - `RunWithPostgres(m, "plug-swarm-<package>-")` is the whole `TestMain`. It
   exits 1 before any container starts when `PLUG_TEST_CONTAINER_LABEL` is
-  missing or `TEST_UNDECLARED_OUTPUTS_DIR` is not absolute. Otherwise it
-  starts exactly one labelled `--rm` container, writes
-  `postgres-<container name>.json`, runs the tests, removes the container by
-  exact name and rewrites the file with `removed` and `removed_utc`. A failed
-  removal fails the run.
+  missing or `TEST_UNDECLARED_OUTPUTS_DIR` is not absolute. Otherwise, in
+  this order:
+  1. Before any Docker call, it names the one fixture, writes
+     `postgres-<container name>.json` (`removed: false`, no container ID
+     yet) and prints the exact name and run label (`v1host: starting
+     disposable PostgreSQL container <name>, run label <label>; ...`).
+  2. Still before `docker run`, it starts the reaper and installs the
+     SIGINT and SIGTERM guard, both keyed on that exact name.
+  3. It starts exactly one labelled `--rm` container under that name,
+     identifies it, rewrites the file with the identity and prints it.
+  4. It runs the tests, removes the container by exact name and rewrites
+     the file with `removed` and `removed_utc`.
+
+  A failed start or removal fails the run.
 - `StartPostgres` identifies the container positively. Docker must report,
   for the exact name, the container ID `docker run` returned, this run's
   `plug.test.run` label, the pinned image and auto-removal. The published
@@ -46,11 +55,20 @@ Users:
   55433 (the live ledger) is refused. The server reached through that port
   must report one of the container's own network addresses
   (`inet_server_addr()`). Any failure removes the container by exact name.
-- Backstops: SIGINT and SIGTERM, and a `-test.timeout` panic due within 15 s,
-  remove the container first and record `interrupted`. A reaper in its own
-  session removes the exact name once the test process has ended (for a
-  panicking test, SIGKILL or a crash) and notes it in
-  `postgres-<name>.reaper.log`.
+- Backstops, all keyed on the exact name from before `docker run`:
+  - SIGINT and SIGTERM, from step 2 until the final evidence is written,
+    remove the container first (after an in-flight `docker run` returned,
+    since Docker may still create the container until then), record
+    `interrupted` and exit 1. This covers a signal while the container
+    starts or waits to accept connections.
+  - A `-test.timeout` panic due within 15 s removes the container first and
+    records `interrupted`. That deadline is armed when the tests start,
+    because the testing package's alarm starts then.
+  - A reaper in its own session removes the exact name once the test process
+    has ended (a panicking test, SIGKILL or a crash, during the start too)
+    and notes it in `postgres-<name>.reaper.log`. Because a `docker run` can
+    outlive the process and create the container later, it checks the exact
+    name 12 times, 5 s apart, until it removes it.
 - `Engines(t, run)` runs `run` as `sqlite` then `postgres` subtests, on a
   fresh SQLite file and a fresh PostgreSQL database that is dropped
   `WITH (FORCE)` at cleanup. PostgreSQL is mandatory: without a fixture the
@@ -79,7 +97,8 @@ Users:
 - It never lists, filters, stops or execs into containers, and never selects
   them by image.
 - If a run is killed and its container remains, remove only the exact name
-  recorded in `postgres-<name>.json` and stdout.
+  recorded in `postgres-<name>.json` and stdout. Both hold the name from
+  before `docker run`.
 
 ## Store digest (labelled readback)
 
@@ -129,10 +148,20 @@ substitute for the public wire.
 value becomes `<redacted>`. The rules apply in this order:
 
 1. **Field rule.** The string value of every credential-named JSON member,
-   matched case-insensitively: `token`, `accessToken`, `refreshToken`,
-   `apiKey`, `authorization`, `bearer`, `dsn`, `databaseUrl`, `password`,
-   `secret`, `clientSecret`, `privateKey` and `seed`. `AddField` adds names.
-   Only string values are matched.
+   matched case-insensitively:
+   - the listed names `token`, `accessToken`, `refreshToken`, `apiKey`,
+     `authorization`, `bearer`, `dsn`, `databaseUrl`, `password`, `secret`,
+     `clientSecret`, `statusSecret`, `privateKey` and `seed`
+     (`DefaultCredentialFields`). `statusSecret` is the stop-status
+     capability of `identity.stop`: the fence owner returns a stop's status
+     to whoever holds it.
+   - any member name that ends in `secret`, `token` or `password`
+     (`CredentialFieldSuffixes`) after letters, digits, `_` and `-`, such as
+     `status_secret`, `stopSecret`, `sessionToken` or `adminPassword`. A
+     name that only contains one of these words, such as `tokenType` or
+     `secretRef`, is not matched.
+
+   `AddField` adds names. Only string values are matched.
 2. **Literal rule.** Every secret registered with `AddSecret(label, value)`,
    wherever it occurs, raw or JSON-escaped (with and without HTML escaping,
    so `&` written as `\u0026` is covered). Longer secrets go first.
@@ -147,6 +176,14 @@ value becomes `<redacted>`. The rules apply in this order:
 `Redact` reports the rules that fired, every replaced value as its rule
 plus the SHA-256 of the exact replaced bytes, and the SHA-256 of the whole
 original and redacted bytes. Assertions always use the in-memory originals.
+
+A cell that creates a secret the host did not issue, such as the status
+secret of an `identity.stop` request, registers it with
+`Recorder.Redactor().AddSecret(label, secret)` before sending it. The field
+rule covers the JSON member; the literal rule also covers every other copy,
+such as one in a hint, a note, plain text, or the body of the non-JSON-RPC
+stop-status request. The secret scan then reports any copy that reaches
+evidence.
 
 ## Evidence recorder
 
@@ -309,8 +346,22 @@ cell's test, so one host spans the cell's steps.
   provider is installed, `server.hello` included: a request without a
   bearer gets HTTP 401 `unauthenticated`.
 - **Lifecycle.**
-  - `Close` stops the listener, runs `Composed.Close`, stops the renewal,
-    releases the lease and closes the store.
+  - Every `Close`, `Reopen` and `Rebind` first ends the current bind, in
+    this order:
+    1. It stops keep-alives and the listener, so no new request arrives.
+    2. It runs `Composed.Close` while requests may still be active. A
+       stream the composition serves, such as the fence owner's watch,
+       therefore ends because the composition closed, not because its
+       client gave up.
+    3. It cancels the bind's lifetime context.
+    4. It waits for active requests. A request still active after
+       `HostConfig.CloseGrace` (default `DefaultCloseGrace`, 3 s) has its
+       connection closed by the harness. A `host-unbind-forced` note
+       records the generation, route, grace and number of active
+       connections, so a stream cut by the harness is never mistaken for
+       one the composition ended.
+  - `Close` then stops the renewal, releases the lease and closes the
+    store.
   - `Reopen` is a cold restart on the same location. It checks the store
     identity and never re-seeds. A new issuer re-issues credentials for the
     same principals, so the previous keys are refused. The cursor key stays
@@ -415,6 +466,10 @@ that subscribes and reads the stream; see `COMPOSITION.md` section 4 in
   never count as a cell's public exchange.
 - Without a mounted transport, `Host.Watch` and `Host.OpenWatch` return
   `ErrWatchNotMounted` and record nothing.
+- A stream may stay open across `Close`, `Reopen` or `Rebind`. The
+  composition's close ends it (see "Lifecycle" above), and the cell can then
+  read the end of the stream. v1host never closes the client side of a
+  stream for the cell.
 
 ## Running
 
@@ -424,6 +479,12 @@ that subscribes and reads the stream; see `COMPOSITION.md` section 4 in
   They point `TEST_UNDECLARED_OUTPUTS_DIR` at a temporary directory. The
   recorder lifecycle test runs the test binary again as a child process,
   because its deliberately `RED` cells must fail a test.
+  - The fixture start and reaper tests (`fixture_start_test.go`) use a
+    fake Docker CLI written into a temporary directory. The code under test
+    gets a `PATH` holding only that fake plus `sleep` and `date`, so no
+    Docker daemon is reached.
+  - `TestRunWithPostgresGuardsTheStart` runs the start sequence in a child
+    process and sends it SIGTERM while the fixture waits for readiness.
 - Live fixture and engines: `internal/integration/v1vertical`, with
   `PLUG_TEST_CONTAINER_LABEL` and an absolute `TEST_UNDECLARED_OUTPUTS_DIR`
   set.

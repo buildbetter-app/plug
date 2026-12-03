@@ -284,23 +284,47 @@ func dockerGone(ctx context.Context, name string) (bool, error) {
 // reaperScript removes one owned container by exact name once the given
 // process has ended (or after a three-hour cap), and notes a removal in the
 // given log. It backs up TestMain's own cleanup for the cases that skip it:
-// a panicking test, a SIGKILL, or a crash. `docker rm -f` also succeeds for
-// a missing name, so the exact name must resolve before a removal is noted.
-const reaperScript = `pid=$1 name=$2 log=$3 n=0
+// a panicking test, a SIGKILL, or a crash. RunWithPostgres starts it before
+// `docker run`, so it also covers a process that dies while the container
+// starts. A `docker run` the process started can still create the container
+// after the process ended, so the exact name is checked $4 times, $5
+// seconds apart, until it is removed. `docker rm -f` also succeeds for a
+// missing name, so the exact name must resolve before a removal is noted.
+const reaperScript = `pid=$1 name=$2 log=$3 checks=$4 every=$5 n=0 k=0
 while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 5400 ]; do sleep 2; n=$((n+1)); done
-if docker --host=` + dockerHost + ` container inspect --format '{{.Id}}' "$name" >/dev/null 2>&1 &&
-  docker --host=` + dockerHost + ` rm -f -v "$name" >/dev/null 2>&1; then
-  printf '%s removed %s after process %s ended\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$pid" >>"$log"
-fi`
+while [ "$k" -lt "$checks" ]; do
+  if docker --host=` + dockerHost + ` container inspect --format '{{.Id}}' "$name" >/dev/null 2>&1 &&
+    docker --host=` + dockerHost + ` rm -f -v "$name" >/dev/null 2>&1; then
+    printf '%s removed %s after process %s ended\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$pid" >>"$log"
+    exit 0
+  fi
+  k=$((k+1))
+  if [ "$k" -lt "$checks" ]; then sleep "$every"; fi
+done`
+
+// reaperWindow is how often, and how far apart, the reaper checks the exact
+// name once the process has ended.
+type reaperWindow struct {
+	checks int
+	every  time.Duration
+}
+
+// defaultReaperWindow checks for about a minute after the process ended: a
+// `docker run` that outlived the process has created its container by then.
+func defaultReaperWindow() reaperWindow { return reaperWindow{checks: 12, every: 5 * time.Second} }
 
 // startReaper starts the reaper for one owned container in its own session,
 // so an interrupt of the test's process group does not end it. It inherits
 // no output stream, so it never holds a go test pipe open.
-func startReaper(pid int, name, logPath string) (*os.Process, error) {
+func startReaper(pid int, name, logPath string, w reaperWindow) (*os.Process, error) {
 	if err := ownedName(name); err != nil {
 		return nil, err
 	}
-	cmd := exec.Command("/bin/sh", "-c", reaperScript, "v1host-reaper", strconv.Itoa(pid), name, logPath)
+	if w.checks < 1 || w.every < 0 || w.every%time.Second != 0 {
+		return nil, fmt.Errorf("v1host: invalid reaper window %d checks every %s", w.checks, w.every)
+	}
+	cmd := exec.Command("/bin/sh", "-c", reaperScript, "v1host-reaper", strconv.Itoa(pid), name, logPath,
+		strconv.Itoa(w.checks), strconv.Itoa(int(w.every/time.Second)))
 	cmd.Env = dockerEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {

@@ -82,13 +82,24 @@ type PostgresEvidence struct {
 }
 
 // Postgres is one disposable PostgreSQL container owned by this process.
-// It keeps its admin DSN private; String and GoString never print it.
+// Its exact name, run label and start time are fixed before `docker run`,
+// so every removal path (a failed start, TestMain, the signal guard, the
+// test deadline and the reaper) acts on the exact name from the first
+// Docker call on. It keeps its admin DSN private; String and GoString never
+// print it.
 type Postgres struct {
+	name, runLabel string // fixed by newPostgres
+
+	state    sync.Mutex    // guards stopping, running, identity, adminDSN and admin
+	stopping bool          // a removal began: no docker run may start
+	running  chan struct{} // set while a docker run is in flight; closed when it returns
 	identity PostgresIdentity
 	adminDSN string
 	admin    *sql.DB
 
-	mu         sync.Mutex // guards the removal outcome; held across removal
+	// mu guards the removal outcome and is held across removal. Lock order:
+	// mu, then state.
+	mu         sync.Mutex
 	removed    bool
 	removedUTC string
 	removeErr  error
@@ -111,6 +122,20 @@ func nonce() string {
 // it must report one of the container's own network addresses. On any
 // failure the container is removed by exact name before returning.
 func StartPostgres(ctx context.Context, namePrefix, runLabel string) (*Postgres, error) {
+	p, err := newPostgres(namePrefix, runLabel)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.start(ctx); err != nil {
+		return nil, p.abandon(err)
+	}
+	return p, nil
+}
+
+// newPostgres names one fixture namePrefix+<nonce> and fixes its run label
+// and start time. Nothing runs yet; the evidence of the fixture can already
+// be written.
+func newPostgres(namePrefix, runLabel string) (*Postgres, error) {
 	if err := validNamePrefix(namePrefix); err != nil {
 		return nil, err
 	}
@@ -118,68 +143,118 @@ func StartPostgres(ctx context.Context, namePrefix, runLabel string) (*Postgres,
 		return nil, err
 	}
 	name := namePrefix + nonce()
-	started := time.Now().UTC()
-	id, err := dockerRun(ctx, name, runLabel)
+	if err := ownedName(name); err != nil {
+		return nil, err
+	}
+	return &Postgres{name: name, runLabel: runLabel, identity: PostgresIdentity{
+		Image: PostgresImage, ContainerName: name, RunLabel: runLabel, StartedUTC: time.Now().UTC().Format(time.RFC3339Nano),
+	}}, nil
+}
+
+// start runs the container under the fixed exact name and identifies it.
+// It removes nothing on failure: the caller removes by exact name.
+func (p *Postgres) start(ctx context.Context) error {
+	running, err := p.beginRun()
+	if err != nil {
+		return err
+	}
+	id, err := dockerRun(ctx, p.name, p.runLabel)
+	p.endRun(running)
 	if err != nil {
 		// Docker may have created the container before failing or timing out.
-		return nil, abandonContainer(name, err)
+		return err
 	}
-	p := &Postgres{identity: PostgresIdentity{
-		Image: PostgresImage, ContainerName: name, ContainerID: id,
-		RunLabel: runLabel, StartedUTC: started.Format(time.RFC3339Nano),
-	}}
-	if err := p.identify(ctx); err != nil {
-		if p.admin != nil {
-			_ = p.admin.Close()
-		}
-		return nil, abandonContainer(name, err)
-	}
-	return p, nil
+	p.state.Lock()
+	p.identity.ContainerID = id
+	p.state.Unlock()
+	return p.identify(ctx, id)
 }
 
-func abandonContainer(name string, cause error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
+// beginRun marks a docker run in flight, unless a removal already began.
+func (p *Postgres) beginRun() (chan struct{}, error) {
+	p.state.Lock()
+	defer p.state.Unlock()
+	if p.stopping {
+		return nil, fmt.Errorf("v1host: the removal of %s began before docker run; no container was started", p.name)
+	}
+	p.running = make(chan struct{})
+	return p.running, nil
+}
+
+// endRun marks the docker run of beginRun returned.
+func (p *Postgres) endRun(running chan struct{}) {
+	p.state.Lock()
+	p.running = nil
+	p.state.Unlock()
+	close(running)
+}
+
+// stopStarting forbids any later docker run and returns the completion of
+// the one in flight, or nil.
+func (p *Postgres) stopStarting() <-chan struct{} {
+	p.state.Lock()
+	defer p.state.Unlock()
+	p.stopping = true
+	if p.running == nil {
+		return nil
+	}
+	return p.running
+}
+
+// abandon removes a fixture whose start failed by its exact name, and
+// returns cause with the removal outcome.
+func (p *Postgres) abandon(cause error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout+dockerTimeout)
 	defer cancel()
-	if err := dockerRemove(ctx, name); err != nil {
-		return fmt.Errorf("%w (removing container %s by exact name also failed: %v)", cause, name, err)
+	if err := p.Remove(ctx); err != nil {
+		return fmt.Errorf("%w (removing container %s by exact name also failed: %v)", cause, p.name, err)
 	}
-	return fmt.Errorf("%w (no container named %s remains)", cause, name)
+	return fmt.Errorf("%w (no container named %s remains)", cause, p.name)
 }
 
-func (p *Postgres) identify(ctx context.Context) error {
-	name := p.identity.ContainerName
-	facts, err := dockerInspect(ctx, name)
+// identify checks the container behind the exact name positively and
+// records its identity as it is learned, so evidence written meanwhile (by
+// the signal guard) shows how far identification got.
+func (p *Postgres) identify(ctx context.Context, id string) error {
+	facts, err := dockerInspect(ctx, p.name)
 	if err != nil {
 		return err
 	}
-	if err := verifyContainer(facts, p.identity.ContainerID, name, p.identity.RunLabel); err != nil {
+	if err := verifyContainer(facts, id, p.name, p.runLabel); err != nil {
 		return err
 	}
-	address, err := dockerPort(ctx, name)
+	address, err := dockerPort(ctx, p.name)
 	if err != nil {
 		return err
 	}
+	dsn := "postgres://postgres@" + address + "/plug_test?sslmode=disable&application_name=v1host-admin"
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return scrubError(err, dsn)
+	}
+	db.SetMaxOpenConns(4)
+	p.state.Lock()
 	p.identity.Address = address
-	p.identity.ContainerIPs = append([]string(nil), facts.IPs...)
-	p.adminDSN = "postgres://postgres@" + address + "/plug_test?sslmode=disable&application_name=v1host-admin"
-	if p.admin, err = sql.Open("pgx", p.adminDSN); err != nil {
-		return p.scrub(err)
+	p.identity.ContainerIPs = slices.Clone(facts.IPs)
+	p.adminDSN, p.admin = dsn, db
+	p.state.Unlock()
+	if err := waitReady(ctx, db); err != nil {
+		return scrubError(err, dsn)
 	}
-	p.admin.SetMaxOpenConns(4)
-	if err := waitReady(ctx, p.admin); err != nil {
-		return p.scrub(err)
-	}
+	var version, system string
 	var server sql.NullString
-	if err := p.admin.QueryRowContext(ctx, `SELECT version(), (SELECT system_identifier::text FROM pg_control_system()), host(inet_server_addr())`).
-		Scan(&p.identity.Version, &p.identity.SystemIdentifier, &server); err != nil {
-		return p.scrub(fmt.Errorf("read fixture identity: %w", err))
+	if err := db.QueryRowContext(ctx, `SELECT version(), (SELECT system_identifier::text FROM pg_control_system()), host(inet_server_addr())`).
+		Scan(&version, &system, &server); err != nil {
+		return scrubError(fmt.Errorf("read fixture identity: %w", err), dsn)
 	}
-	p.identity.ServerAddress = server.String
-	if p.identity.Version == "" || p.identity.SystemIdentifier == "" {
+	p.state.Lock()
+	p.identity.Version, p.identity.SystemIdentifier, p.identity.ServerAddress = version, system, server.String
+	p.state.Unlock()
+	if version == "" || system == "" {
 		return errors.New("fixture reported an empty version or system identifier")
 	}
 	if !slices.Contains(facts.IPs, server.String) {
-		return fmt.Errorf("the server behind %s reports address %q, which is not an address of container %s %v", address, server.String, name, facts.IPs)
+		return fmt.Errorf("the server behind %s reports address %q, which is not an address of container %s %v", address, server.String, p.name, facts.IPs)
 	}
 	return nil
 }
@@ -203,22 +278,32 @@ func waitReady(ctx context.Context, db *sql.DB) error {
 }
 
 // String and GoString keep the admin DSN out of every formatted message.
-func (p *Postgres) String() string   { return "v1host.Postgres(" + p.identity.ContainerName + ")" }
+func (p *Postgres) String() string   { return "v1host.Postgres(" + p.name + ")" }
 func (p *Postgres) GoString() string { return p.String() }
 
 // Identity returns a copy of the non-secret fixture identity.
 func (p *Postgres) Identity() PostgresIdentity {
+	p.state.Lock()
+	defer p.state.Unlock()
 	id := p.identity
-	id.ContainerIPs = append([]string(nil), p.identity.ContainerIPs...)
+	id.ContainerIPs = slices.Clone(p.identity.ContainerIPs)
 	return id
+}
+
+// dsn is the admin DSN ("" before identification).
+func (p *Postgres) dsn() string {
+	p.state.Lock()
+	defer p.state.Unlock()
+	return p.adminDSN
 }
 
 // Secrets returns the DSN material this fixture holds, for redaction only.
 func (p *Postgres) Secrets() [][]byte {
-	if p.adminDSN == "" {
+	dsn := p.dsn()
+	if dsn == "" {
 		return nil
 	}
-	return [][]byte{[]byte(p.adminDSN)}
+	return [][]byte{[]byte(dsn)}
 }
 
 // Evidence returns the identity and the removal outcome so far.
@@ -227,14 +312,20 @@ func (p *Postgres) Evidence() PostgresEvidence {
 	defer p.mu.Unlock()
 	e := PostgresEvidence{PostgresIdentity: p.Identity(), Removed: p.removed, RemovedUTC: p.removedUTC, Interrupted: p.interrupt}
 	if p.removeErr != nil {
-		e.RemoveError = scrubError(p.removeErr, p.adminDSN).Error()
+		e.RemoveError = scrubError(p.removeErr, p.dsn()).Error()
 	}
 	return e
 }
 
 // EvidencePath is <dir>/postgres-<container name>.json.
 func (p *Postgres) EvidencePath(dir string) string {
-	return filepath.Join(dir, "postgres-"+p.identity.ContainerName+".json")
+	return filepath.Join(dir, "postgres-"+p.name+".json")
+}
+
+// ReaperLogPath is <dir>/postgres-<container name>.reaper.log, where the
+// reaper notes a removal.
+func (p *Postgres) ReaperLogPath(dir string) string {
+	return strings.TrimSuffix(p.EvidencePath(dir), ".json") + ".reaper.log"
 }
 
 // WriteEvidence atomically (re)writes postgres-<container name>.json.
@@ -264,18 +355,30 @@ func writeFileAtomic(path string, data []byte) error {
 }
 
 // Remove force-removes the container (with its volumes) by its exact
-// recorded name and confirms the name no longer resolves. It is safe to
-// call more than once and from several goroutines; a failed attempt may be
-// retried, a successful one is final.
+// recorded name and confirms the name no longer resolves. No docker run for
+// the name starts afterwards, and one still in flight (a signal arrived
+// while the container started) is waited for first, because Docker may
+// create the container until it returns. It is safe to call more than once
+// and from several goroutines; a failed attempt may be retried, a
+// successful one is final.
 func (p *Postgres) Remove(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.removed {
 		return nil
 	}
-	err := dockerRemove(ctx, p.identity.ContainerName)
-	if p.admin != nil {
-		_ = p.admin.Close()
+	if running := p.stopStarting(); running != nil {
+		select {
+		case <-running:
+		case <-ctx.Done():
+		}
+	}
+	err := dockerRemove(ctx, p.name)
+	p.state.Lock()
+	admin := p.admin
+	p.state.Unlock()
+	if admin != nil {
+		_ = admin.Close()
 	}
 	p.removed = err == nil
 	p.removedUTC = time.Now().UTC().Format(time.RFC3339Nano)
@@ -291,7 +394,18 @@ func (p *Postgres) noteInterrupt(reason string) {
 	}
 }
 
-func (p *Postgres) scrub(err error) error { return scrubError(err, p.adminDSN) }
+func (p *Postgres) scrub(err error) error { return scrubError(err, p.dsn()) }
+
+// adminAccess returns the admin handle and the mapped address, or an error
+// before identification.
+func (p *Postgres) adminAccess() (*sql.DB, string, error) {
+	p.state.Lock()
+	defer p.state.Unlock()
+	if p.admin == nil || p.identity.Address == "" {
+		return nil, "", fmt.Errorf("v1host: the PostgreSQL fixture %s is not started", p.name)
+	}
+	return p.admin, p.identity.Address, nil
+}
 
 func (p *Postgres) createDatabase(ctx context.Context) (name, dsn string, err error) {
 	p.mu.Lock()
@@ -300,15 +414,23 @@ func (p *Postgres) createDatabase(ctx context.Context) (name, dsn string, err er
 	if removed {
 		return "", "", errors.New("v1host: the PostgreSQL fixture was already removed")
 	}
+	admin, address, err := p.adminAccess()
+	if err != nil {
+		return "", "", err
+	}
 	name = "v1host_" + nonce()
-	if _, err := p.admin.ExecContext(ctx, `CREATE DATABASE `+quoteIdent(name)); err != nil {
+	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+quoteIdent(name)); err != nil {
 		return "", "", p.scrub(fmt.Errorf("create owned database %s: %w", name, err))
 	}
-	return name, "postgres://postgres@" + p.identity.Address + "/" + name + "?sslmode=disable", nil
+	return name, "postgres://postgres@" + address + "/" + name + "?sslmode=disable", nil
 }
 
 func (p *Postgres) dropDatabase(ctx context.Context, name string) error {
-	if _, err := p.admin.ExecContext(ctx, `DROP DATABASE IF EXISTS `+quoteIdent(name)+` WITH (FORCE)`); err != nil {
+	admin, _, err := p.adminAccess()
+	if err != nil {
+		return err
+	}
+	if _, err := admin.ExecContext(ctx, `DROP DATABASE IF EXISTS `+quoteIdent(name)+` WITH (FORCE)`); err != nil {
 		return p.scrub(fmt.Errorf("drop owned database %s: %w", name, err))
 	}
 	return nil
@@ -368,18 +490,37 @@ func runPreconditions(namePrefix string) (label, outputs string, err error) {
 //	func TestMain(m *testing.M) { os.Exit(v1host.RunWithPostgres(m, "plug-swarm-v1-vertical-")) }
 //
 // It refuses to start without PLUG_TEST_CONTAINER_LABEL and an absolute
-// TEST_UNDECLARED_OUTPUTS_DIR (exit 1), starts exactly one fixture with
-// StartPostgres, writes postgres-<name>.json, prints the non-secret
-// identity, runs the tests, removes the container by exact name and
-// rewrites the evidence with the removal outcome. A failed removal fails
-// the run. SIGINT and SIGTERM, and an imminent -test.timeout panic, also
-// remove the container by exact name first. For exits that skip all of
-// this (a panicking test, SIGKILL, a crash) a reaper in its own session
-// removes the exact name once this process has ended and notes it in
-// postgres-<name>.reaper.log; the JSON evidence then still says
-// removed:false. If even that fails, remove only the exact name recorded in
-// the evidence file and stdout.
+// TEST_UNDECLARED_OUTPUTS_DIR (exit 1). Before any Docker call it names the
+// one fixture, writes postgres-<name>.json (removed:false, no container ID
+// yet), prints the exact name and run label, starts the reaper and installs
+// the SIGINT and SIGTERM guard. Only then does it run and identify the
+// container as StartPostgres does. It rewrites the evidence with the
+// identity, prints it, runs the tests, removes the container by exact name
+// and rewrites the evidence with the removal outcome. A failed start or
+// removal fails the run.
+//
+// The backstops are keyed on the exact name from before `docker run`:
+//   - SIGINT and SIGTERM, from then until the final evidence is written,
+//     remove the container first (once an in-flight `docker run` returned),
+//     record interrupted and exit 1;
+//   - an imminent -test.timeout panic removes it first and records
+//     interrupted;
+//   - for exits that skip all of this (a panicking test, SIGKILL or a
+//     crash, during the start too), the reaper, in its own session, removes
+//     the exact name once this process has ended, checking for about a
+//     minute in case a `docker run` outlived the process, and notes the
+//     removal in postgres-<name>.reaper.log; the JSON evidence then still
+//     says removed:false.
+//
+// If even that fails, remove only the exact name recorded in the evidence
+// file and stdout.
 func RunWithPostgres(m *testing.M, namePrefix string) int {
+	return runWithPostgres(m.Run, namePrefix, defaultReaperWindow())
+}
+
+// runWithPostgres is RunWithPostgres with the tests as run and an explicit
+// reaper window.
+func runWithPostgres(run func() int, namePrefix string, window reaperWindow) int {
 	label, outputs, err := runPreconditions(namePrefix)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "v1host:", err)
@@ -388,27 +529,40 @@ func RunWithPostgres(m *testing.M, namePrefix string) int {
 	if !flag.Parsed() {
 		flag.Parse()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
-	pg, err := StartPostgres(ctx, namePrefix, label)
-	cancel()
+	pg, err := newPostgres(namePrefix, label)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "v1host: start disposable PostgreSQL:", err)
+		fmt.Fprintf(os.Stderr, "v1host: %v; no container was started\n", err)
 		return 1
 	}
-	id := pg.Identity()
-	reaper, err := startReaper(os.Getpid(), id.ContainerName, filepath.Join(outputs, "postgres-"+id.ContainerName+".reaper.log"))
+	// The exact name is recorded, and every backstop keyed on it is in
+	// place, before Docker is asked for anything.
+	path, err := pg.WriteEvidence(outputs)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "v1host: the process-exit reaper did not start; TestMain removal still applies:", err)
+		fmt.Fprintln(os.Stderr, "v1host: write PostgreSQL fixture evidence; no container was started:", err)
+		return 1
 	}
+	fmt.Printf("v1host: starting disposable PostgreSQL container %s, run label %s; fixture evidence %s\n", pg.name, label, path)
+	reaper, err := startReaper(os.Getpid(), pg.name, pg.ReaperLogPath(outputs), window)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "v1host: the process-exit reaper did not start; the TestMain and signal removals still apply:", err)
+	}
+	stopGuard := guardSignals(pg, outputs)
 	finish := func(code int) int {
 		code = finishPostgres(pg, outputs, code)
+		stopGuard()
 		if pg.Evidence().Removed {
 			stopReaper(reaper)
 		}
 		return code
 	}
-	path, err := pg.WriteEvidence(outputs)
+	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
+	err = pg.start(ctx)
+	cancel()
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "v1host: start disposable PostgreSQL:", pg.abandon(err))
+		return finish(1)
+	}
+	if _, err := pg.WriteEvidence(outputs); err != nil {
 		fmt.Fprintln(os.Stderr, "v1host: write PostgreSQL fixture evidence:", err)
 		return finish(1)
 	}
@@ -416,22 +570,22 @@ func RunWithPostgres(m *testing.M, namePrefix string) int {
 		fmt.Fprintln(os.Stderr, "v1host:", err)
 		return finish(1)
 	}
+	id := pg.Identity()
 	fmt.Printf("v1host: disposable PostgreSQL container %s (id %s) at %s, server %s, run label %s\n",
 		id.ContainerName, id.ContainerID[:12], id.Address, id.ServerAddress, id.RunLabel)
 	fmt.Printf("v1host: fixture evidence %s\n", path)
 	fmt.Printf("Real engine: %s\nImage: %s\n", id.Version, id.Image)
-	stop := guardRemoval(pg, outputs)
-	code := m.Run()
-	stop()
+	stopDeadline := armDeadline(pg, outputs)
+	code := run()
+	stopDeadline()
 	return finish(code)
 }
 
 func finishPostgres(pg *Postgres, outputs string, code int) int {
-	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout+dockerTimeout)
 	defer cancel()
-	name := pg.Identity().ContainerName
 	if err := pg.Remove(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "v1host: remove owned PostgreSQL %s: %v\n", name, err)
+		fmt.Fprintf(os.Stderr, "v1host: remove owned PostgreSQL %s: %v\n", pg.name, err)
 		code = 1
 	}
 	path, err := pg.WriteEvidence(outputs)
@@ -439,43 +593,56 @@ func finishPostgres(pg *Postgres, outputs string, code int) int {
 		fmt.Fprintln(os.Stderr, "v1host: write PostgreSQL fixture evidence:", err)
 		code = 1
 	}
-	fmt.Printf("v1host: disposable PostgreSQL container %s removed=%t; evidence %s\n", name, pg.Evidence().Removed, path)
+	fmt.Printf("v1host: disposable PostgreSQL container %s removed=%t; evidence %s\n", pg.name, pg.Evidence().Removed, path)
 	return code
 }
 
-// guardRemoval removes the container by exact name when the process is
-// interrupted, and shortly before a -test.timeout panic would kill it
-// without running TestMain's cleanup.
-func guardRemoval(pg *Postgres, outputs string) (stop func()) {
+// guardSignals removes the container by exact name when SIGINT or SIGTERM
+// arrives, from its installation (before `docker run`) until stop: it
+// records the signal, removes the container (Remove waits for an in-flight
+// docker run first), writes the evidence and exits 1. stop returns once the
+// guard is gone; while the guard handles a signal, the process exits first.
+func guardSignals(pg *Postgres, outputs string) (stop func()) {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	done := make(chan struct{})
-	var deadline *time.Timer
-	if timeout := testTimeout(); timeout > 0 {
-		margin := min(maxRemoveMargin, timeout/10)
-		deadline = time.AfterFunc(timeout-margin, func() {
-			pg.noteInterrupt(fmt.Sprintf("test deadline: removed %s before the -test.timeout of %s", margin, timeout))
-			fmt.Fprintf(os.Stderr, "v1host: the -test.timeout of %s is %s away; removing the PostgreSQL fixture first\n", timeout, margin)
-			finishPostgres(pg, outputs, 1)
-		})
-	}
+	done, exited := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(exited)
 		select {
 		case sig := <-signals:
 			pg.noteInterrupt("signal " + sig.String())
-			fmt.Fprintf(os.Stderr, "v1host: %s received; removing the PostgreSQL fixture\n", sig)
+			fmt.Fprintf(os.Stderr, "v1host: %s received; removing the PostgreSQL fixture %s by exact name\n", sig, pg.name)
 			finishPostgres(pg, outputs, 1)
 			os.Exit(1)
 		case <-done:
 		}
 	}()
+	var once sync.Once
 	return func() {
-		signal.Stop(signals)
-		if deadline != nil {
-			deadline.Stop()
-		}
-		close(done)
+		once.Do(func() {
+			signal.Stop(signals)
+			close(done)
+			<-exited
+		})
 	}
+}
+
+// armDeadline removes the container by exact name shortly before a
+// -test.timeout panic would kill the process without TestMain's cleanup.
+// The testing package starts that alarm when the tests start, so the
+// deadline is armed right before them.
+func armDeadline(pg *Postgres, outputs string) (stop func()) {
+	timeout := testTimeout()
+	if timeout <= 0 {
+		return func() {}
+	}
+	margin := min(maxRemoveMargin, timeout/10)
+	deadline := time.AfterFunc(timeout-margin, func() {
+		pg.noteInterrupt(fmt.Sprintf("test deadline: removed %s before the -test.timeout of %s", margin, timeout))
+		fmt.Fprintf(os.Stderr, "v1host: the -test.timeout of %s is %s away; removing the PostgreSQL fixture first\n", timeout, margin)
+		finishPostgres(pg, outputs, 1)
+	})
+	return func() { deadline.Stop() }
 }
 
 func testTimeout() time.Duration {
@@ -751,7 +918,7 @@ func (e Engine) scrub(err error) error {
 		secrets = append(secrets, dsn)
 	}
 	if e.pg != nil {
-		secrets = append(secrets, e.pg.adminDSN)
+		secrets = append(secrets, e.pg.dsn())
 	}
 	return scrubError(err, secrets...)
 }

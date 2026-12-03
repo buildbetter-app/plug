@@ -15,8 +15,10 @@ ports.
 ## Tests
 
 - `TestMain` calls `v1host.RunWithPostgres(m, "plug-swarm-v1-vertical-")`.
-  It starts one labelled `--rm` PostgreSQL container, records its identity
-  in `postgres-<name>.json` and removes it by exact name.
+  It records the container's exact name in `postgres-<name>.json` and on
+  stdout before any Docker call. It then starts one labelled `--rm`
+  PostgreSQL container under that name, records its identity in the same
+  file and removes it by exact name.
   - Both engines are mandatory.
   - Without `PLUG_TEST_CONTAINER_LABEL` and an absolute
     `TEST_UNDECLARED_OUTPUTS_DIR`, the package fails before any container

@@ -5,6 +5,7 @@ internal/integration/v1host/digest_test.go
 internal/integration/v1host/docker.go
 internal/integration/v1host/engines.go
 internal/integration/v1host/engines_test.go
+internal/integration/v1host/fixture_start_test.go
 internal/integration/v1host/host.go
 internal/integration/v1host/host_test.go
 internal/integration/v1host/principals.go
@@ -15,6 +16,7 @@ internal/integration/v1host/recorder_test.go
 internal/integration/v1host/redact.go
 internal/integration/v1host/redact_test.go
 internal/integration/v1host/seed.go
+internal/integration/v1host/unbind_test.go
 internal/integration/v1host/views.go
 internal/integration/v1host/watch.go
 internal/integration/v1host/wire.go

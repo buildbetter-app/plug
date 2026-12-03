@@ -37,7 +37,7 @@ func requireRedaction(t *testing.T, x Redaction, original []byte) {
 func TestRedactCredentialFields(t *testing.T) {
 	r := NewRedactor()
 	defaults := DefaultCredentialFields()
-	for _, want := range []string{"bearer", "clientSecret", "token", "authorization", "dsn", "password", "seed"} {
+	for _, want := range []string{"bearer", "clientSecret", "statusSecret", "token", "authorization", "dsn", "password", "seed"} {
 		if !slices.Contains(defaults, want) {
 			t.Fatalf("default credential fields lack %s: %v", want, defaults)
 		}
@@ -80,6 +80,55 @@ func TestRedactCredentialFields(t *testing.T) {
 		if x := r.Redact([]byte(doc)); x.Changed() || string(x.Redacted) != doc {
 			t.Fatalf("%s changed to %s", doc, x.Redacted)
 		}
+	}
+}
+
+// TestRedactCredentialSuffixes checks the suffix rule: any member name that
+// ends in secret, token or password (any case, after letters, digits, "_"
+// and "-") is a credential member, so the identity.stop statusSecret and its
+// other spellings are redacted without being listed; names that only contain
+// those words, and values that are not strings, stay as they are.
+func TestRedactCredentialSuffixes(t *testing.T) {
+	r := NewRedactor()
+	if got := CredentialFieldSuffixes(); !slices.Equal(got, []string{"secret", "token", "password"}) {
+		t.Fatalf("credential field suffixes: %v", got)
+	}
+	suffixes := CredentialFieldSuffixes()
+	suffixes[0] = "changed"
+	if CredentialFieldSuffixes()[0] == "changed" {
+		t.Fatal("CredentialFieldSuffixes shares its slice")
+	}
+	statusSecret := strings.Repeat("0f", 32) // the 64-hex shape of a status secret
+	for _, name := range []string{
+		"statusSecret", "status_secret", "StatusSecret", "STATUS-SECRET", "stopSecret", "webhookSecret",
+		"sessionToken", "x_refresh_token", "csrfToken", "adminPassword", "NEW_PASSWORD",
+	} {
+		doc := []byte(`{"keep":"visible","` + name + `":"` + statusSecret + `","n":1}`)
+		x := r.Redact(doc)
+		if want := `{"keep":"visible","` + name + `":"<redacted>","n":1}`; string(x.Redacted) != want {
+			t.Fatalf("member %s:\n got %s\nwant %s", name, x.Redacted, want)
+		}
+		requireRedaction(t, x, doc)
+		if len(x.Matches) != 1 || x.Matches[0].Rule != "field:"+name || x.Matches[0].OriginalSHA256 != sha256Hex([]byte(statusSecret)) {
+			t.Fatalf("member %s matches: %+v", name, x.Matches)
+		}
+	}
+	for _, doc := range []string{
+		`{"secretRef":"a"}`, `{"tokenType":"Bearer"}`, `{"tokens":"a"}`, `{"passwords":"a"}`, `{"passwordPolicy":"a"}`,
+		`{"statusSecretSha256":"abc"}`, `{"status secret":"a"}`, `{"x.token":"a"}`,
+		`{"statusSecret":null}`, `{"statusSecret":7}`, `{"statusSecret":{"nested":1}}`, `{"note":"statusSecret"}`,
+		`{"hint":"unknown parameter \"statusSecret\""}`, `{"statusSecret":"<redacted>"}`,
+	} {
+		if x := r.Redact([]byte(doc)); x.Changed() || string(x.Redacted) != doc {
+			t.Fatalf("%s changed to %s", doc, x.Redacted)
+		}
+	}
+	// The suffix rule stays in force after AddField recompiles the rule.
+	if err := r.AddField("sessionCookie"); err != nil {
+		t.Fatal(err)
+	}
+	if x := r.Redact([]byte(`{"stopSecret":"a","sessionCookie":"b"}`)); string(x.Redacted) != `{"stopSecret":"<redacted>","sessionCookie":"<redacted>"}` {
+		t.Fatalf("after AddField: %s", x.Redacted)
 	}
 }
 

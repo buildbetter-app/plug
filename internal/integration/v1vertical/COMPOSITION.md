@@ -147,9 +147,20 @@ composes through `HostConfig.Compose`, not through `WrapProvider` or
    - `ConnContext: h.Owner().ConnContext`;
    - `Close`: `h.Close`, wrapped to drop the term receipt.
 
-v1host runs `Close` after the listener stops and before it releases the
-lease, so `Close`, `Reopen` and `Rebind` all close the term cleanly. The
-external floor registry is a loopback process that lives with the cell.
+v1host runs `Close` once the listener stops accepting connections and
+before it waits for active requests and releases the lease, so `Close`,
+`Reopen` and `Rebind` all close the term cleanly.
+
+- A watch stream still open at that point ends because of the owner's
+  close (`not_serving`), not because of its client. A cell can keep a
+  `Host.OpenWatch` stream open across a `Reopen` and read the end of it.
+- A request the close leaves active is cut after `HostConfig.CloseGrace`
+  (3 s by default) and noted as `host-unbind-forced`. With the owner this
+  should not happen; if it does, the note shows that the harness, not the
+  owner, ended the stream.
+
+The external floor registry is a loopback process that lives with the
+cell.
 
 **Credentials.**
 
@@ -159,6 +170,22 @@ external floor registry is a loopback process that lives with the cell.
   `v1host.NewCredential`.
 - `Reopen` issues new credentials on the reopened registry. `Rebind` keeps
   the existing ones.
+
+**Stop status secrets.** `identity.stop` takes a `statusSecret`. The owner's
+`POST /control/v1/stop-status` (`owner.StopStatusPath`) returns the stop's
+status to anyone who presents that secret, so it is a credential.
+
+- The redactor already redacts a `statusSecret` member, and any member
+  whose name ends in `secret`, `token` or `password`. The secret scan
+  reports such a member that reaches evidence unredacted.
+- Register each status secret before the request that carries it:
+  `rec.Redactor().AddSecret("stop-status:<label>", secret)`. The literal
+  rule then also redacts copies outside that member, in hints, notes or
+  plain text, and the scan reports any copy that reaches evidence.
+- This covers the stop-status request too. It is not JSON-RPC, so the
+  `Client` does not send or record it. A cell that records it (as a note,
+  or through `Recorder.Append`) records it after the registration, and the
+  recorder redacts it like any other line.
 
 **Handler.**
 
