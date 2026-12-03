@@ -121,17 +121,24 @@ type AppendReceipt struct {
 	Signature    string     `json:"signature"`
 }
 
-// CloseRequest seals the open term at its exact final journal state. Entries
-// is the complete floor, including entries carried from earlier terms.
+// CloseRequest seals the open term at its exact final journal state: the
+// term's last Sequence, the journal Chain digest after the last entry of any
+// term, the floor Root and the number of floor Entries, each exactly as the
+// seal (TermReceipt) binds them. The floor includes the entries carried from
+// earlier terms. The request carries no entries, so its size does not grow
+// with the floor: the registry checks every value against the entries it
+// already holds. A caller derives Chain with JournalChain over its own
+// complete floor, so the digest commits to every field of every entry in
+// journal order.
 type CloseRequest struct {
-	OperationID  string       `json:"operationId"`
-	Installation string       `json:"installation"`
-	Owner        string       `json:"owner"`
-	Term         uint64       `json:"term"`
-	Sequence     uint64       `json:"sequence"`
-	Chain        string       `json:"chain"`
-	Root         string       `json:"root"`
-	Entries      []FloorEntry `json:"entries"`
+	OperationID  string `json:"operationId"`
+	Installation string `json:"installation"`
+	Owner        string `json:"owner"`
+	Term         uint64 `json:"term"`
+	Sequence     uint64 `json:"sequence"`
+	Chain        string `json:"chain"`
+	Root         string `json:"root"`
+	Entries      int    `json:"entries"`
 }
 
 // State is a fresh signed read of an installation: its latest term (open or
@@ -203,6 +210,22 @@ func ChainDigest(installation string, entry FloorEntry) string {
 	e.str(entry.Receipt)
 	e.str(entry.Previous)
 	return e.sum()
+}
+
+// JournalChain returns the journal chain digest after entries and reports
+// whether they form one chain from the genesis of installation and lineage:
+// each entry's Previous is the digest before it and its Chain is its
+// ChainDigest. It returns false at the first entry that breaks the chain. A
+// digest it returns commits to every field of every entry, in journal order.
+func JournalChain(installation, lineage string, entries []FloorEntry) (string, bool) {
+	chain := Genesis(installation, lineage)
+	for _, entry := range entries {
+		if entry.Previous != chain || ChainDigest(installation, entry) != entry.Chain {
+			return "", false
+		}
+		chain = entry.Chain
+	}
+	return chain, true
 }
 
 // FloorRoot returns the keyed snapshot root of a complete floor. Entries are

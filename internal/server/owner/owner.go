@@ -409,10 +409,11 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 
 // Close stops admission, drains admitted frames, has the single floor sender
 // confirm every pending stop (on the owner-lifetime context; ctx bounds only
-// the wait), seals the term at the registry binding its final sequence,
-// chain digest and every floor entry, and records the close locally. Once
-// the term is sealed it ends the owner-lifetime context: the drained sender
-// never runs again. A failed Close leaves the lifetime open for a retry.
+// the wait), seals the term at the registry binding its final sequence, the
+// journal chain digest over every floor entry, the floor root and the entry
+// count (closeRequest), and records the close locally. Once the term is
+// sealed it ends the owner-lifetime context: the drained sender never runs
+// again. A failed Close leaves the lifetime open for a retry.
 func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -445,13 +446,10 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	if local.pending() {
 		return authorityfloor.TermReceipt{}, ErrFloorPending
 	}
-	entries := local.floorEntries()
-	request := authorityfloor.CloseRequest{
-		Installation: o.cfg.Binding.Installation, Owner: o.cfg.Binding.Owner, Term: o.term.Term,
-		Sequence: local.termSequence(o.term.Term), Chain: local.chain(o.cfg.Binding.Installation, o.lineage),
-		Root: authorityfloor.FloorRoot(o.cfg.Binding.Installation, entries), Entries: entries,
+	request, err := o.closeRequest(local)
+	if err != nil {
+		return authorityfloor.TermReceipt{}, err
 	}
-	request.OperationID = closeOperation(request)
 	callCtx, cancel := context.WithTimeout(ctx, o.cfg.FloorTimeout)
 	receipt, err := o.registry.CloseTerm(callCtx, request)
 	cancel()
@@ -463,7 +461,7 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 		return authorityfloor.TermReceipt{}, err
 	}
 	if receipt.Status != authorityfloor.StatusClosed || receipt.Term != request.Term || receipt.Sequence != request.Sequence ||
-		receipt.Chain != request.Chain || receipt.Root != request.Root || receipt.Entries != len(entries) {
+		receipt.Chain != request.Chain || receipt.Root != request.Root || receipt.Entries != request.Entries {
 		return authorityfloor.TermReceipt{}, fmt.Errorf("%w: close receipt does not bind the final floor", ErrContinuity)
 	}
 	if err := o.journal.recordClose(ctx, receipt); err != nil {
@@ -480,6 +478,30 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	o.life.end()
 	o.term, o.phase = receipt, "closed"
 	return receipt, nil
+}
+
+// closeRequest builds the clean close of the open term from the committed
+// local journal. The request lists no floor entries, so it is the same size
+// at any floor size; the registry checks each value against the floor it
+// holds. It binds the term's final sequence, the floor root, the entry count
+// and the journal chain digest, which it recomputes over every local entry
+// from the lineage's genesis: the digest commits to every field of every
+// entry in journal order, as listing the entries did. A local journal that
+// is not one chain from genesis is a continuity fault and is never sent.
+// The caller holds o.mu.
+func (o *Owner) closeRequest(local journalState) (authorityfloor.CloseRequest, error) {
+	entries := local.floorEntries()
+	chain, ok := authorityfloor.JournalChain(o.cfg.Binding.Installation, o.lineage, entries)
+	if !ok {
+		return authorityfloor.CloseRequest{}, fmt.Errorf("%w: the local journal is not one chain from genesis", ErrContinuity)
+	}
+	request := authorityfloor.CloseRequest{
+		Installation: o.cfg.Binding.Installation, Owner: o.cfg.Binding.Owner, Term: o.term.Term,
+		Sequence: local.termSequence(o.term.Term), Chain: chain,
+		Root: authorityfloor.FloorRoot(o.cfg.Binding.Installation, entries), Entries: len(entries),
+	}
+	request.OperationID = closeOperation(request)
+	return request, nil
 }
 
 // Recover reopens data admission after an indeterminate publication (an

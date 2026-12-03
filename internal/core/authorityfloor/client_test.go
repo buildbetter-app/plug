@@ -219,6 +219,10 @@ func TestClientDetectsTamperedResults(t *testing.T) {
 	transport.set(func(_ string, d map[string]any) { flipField(d, "chain") })
 	_, err = tampered.CloseTerm(ctx, m.closeRequest("close-1", ownerA, term.Term, 1))
 	wantTampered("close chain", err)
+	// The replayed seal's entry count is signed too.
+	transport.set(func(_ string, d map[string]any) { d["entries"] = json.Number("2") })
+	_, err = tampered.CloseTerm(ctx, m.closeRequest("close-1", ownerA, term.Term, 1))
+	wantTampered("close entry count", err)
 
 	// A verifier pinned to another key or registry identity accepts nothing.
 	otherKey := f.newClient(ClientConfig{Verifier: testSigner("another key").Verifier()})
