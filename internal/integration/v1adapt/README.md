@@ -12,7 +12,7 @@ no retry.
 |---|---|---|---|---|
 | `AD1-policy-digest` | `ad1_policy_digest_test.go` | stock Profile I | `public-wire`, `readback`, `construction` | implemented |
 | `AD2-authority` | `ad2_authority_test.go` | stock Profile I, then CP7 alone on the same store | `public-wire`, `readback`, `construction`, `go-api` | implemented |
-| `AD3-obligation` | not yet | V1 full host (`v1compose.New`) | | not implemented: `NOT_RUN` |
+| `AD3-obligation` | `ad3_obligation_test.go`, `flow_test.go` | V1 full host (`v1compose.New`, profile I) | `public-wire`, `readback`, `local`, `direct-hook` | implemented |
 | `AD4-no-tx-store-reads` | not yet | V1 full host with a strict store wrapper | | not implemented: `NOT_RUN` |
 
 **AD1-policy-digest.** The author creates a release through the public
@@ -50,8 +50,46 @@ method. A wrong-issuer check cannot be sent on the wire either, because there
 the issuer is the caller's own credential issuer. As a public-wire control,
 the CP7-alone host refuses the author's typed release create with
 `forbidden`. This shows that host has no permit rule set. The design also
-backs rows 1, 2, 7 and 8 with AD3's `gate.attest` wire steps. Those
-references are added with AD3; they are not part of AD2's pass condition.
+backs rows 1, 2, 7 and 8 with AD3's `gate.attest` wire steps; AD3's proof
+names them. They are not part of AD2's pass condition.
+
+**AD3-obligation.** On the V1 full host, `node.transition deploy` of a
+release needs the exact successful decision of its sealed gate and
+consumes it once. Every `gate.attest`, step-up and `node.transition` call
+goes over loopback HTTP to the owner's handler. The steps:
+
+1. The author creates a release; its commit seals the generated review gate
+   (readback: the instance carries the reviewed `deploy_review` digest).
+2. `deploy` is refused before any decision: `precondition_failed`,
+   `obligation_unsatisfied`, class `decision_missing`, with nothing written.
+3. Three `gate.attest` refusals, each writing nothing: the approver's
+   `approve` without a proof (`human_presence_required`, the authority
+   allowed it; AD2 row 1), the approver's `ci_pass` (`forbidden`,
+   `attest_permit`; row 7) and the CI service's `approve` (`not_found` with
+   no hint and no details; row 8).
+4. The approver begins a step-up bound to the exact approval operation and
+   the sealed gate (`auth.stepUp.begin`). The virtual authenticator answers
+   the request options, and `auth.stepUp.complete` confirms the challenge.
+5. The approval with that proof is a pending observation: a no-op commit
+   that adds the observation and the tally and consumes the challenge. Its
+   `_meta.deadlineMs` is 2^53+1, a number a double cannot hold exactly
+   (owner review A-1). The same request replays its bytes.
+6. `deploy` is still refused (`decision_missing`).
+7. The CI service's `ci_pass`, with its real `build_issuer` credential,
+   settles the gate in one commit: `accepted`, decision `success`,
+   `authorize_release` (row 2).
+8. `deploy` succeeds in one commit that adds exactly the consumption
+   record. A second `deploy` is refused on the wire with `equal_transition`,
+   before any consumption check; the deploy's own key replays its receipt.
+   A labelled direct call of the obligation hook, with the request the
+   pipeline built, is refused as `consumed`. The hook comes from
+   `Attestation.Attest` on the host's own parts, because the host's hook is
+   internal to `v1compose.New`.
+9. Readback: the stored decision (gate, subject, action, gate action,
+   statuses, outcome, policy and digest, workload commitment, epoch,
+   observations, leaves, the author exclusion, receipt) and the consumption
+   record. The owner's fence admitted the two attest commits with the
+   caller's credential key and nothing for the refusals or the replay.
 
 ## Hosts
 
