@@ -344,9 +344,10 @@ func (j *journal) mutateOnce(caller context.Context, intent publication.CommitIn
 		return journalState{}, false, err
 	}
 	// The last use of the caller's context: it must still be waiting, with
-	// budget left. From here the publication runs on the owner's own context
-	// to its native outcome.
-	if err := waiting(ctx); err != nil {
+	// budget left (checked on the caller itself; the read context ends after
+	// it asynchronously). From here the publication runs on the owner's own
+	// context to its native outcome.
+	if err := waiting(caller); err != nil {
 		return journalState{}, false, err
 	}
 	pub, cancel := publicationContext(caller, j.publicationBudget())
