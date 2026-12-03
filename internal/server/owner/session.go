@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sync"
 	"time"
 
@@ -25,7 +26,9 @@ import (
 //     or not an expiry is reported (reason "session_idle");
 //   - the first definitive refusal of an admission of the credential:
 //     expired, revoked or unknown at its provider, or stopped. That covers a
-//     re-admission (readmit) and a refused stream attach (serveWatch);
+//     re-admission (readmit), the transport's own authentication admission
+//     of a request presenting the credential (transportRefused) and a
+//     refused stream attach (serveWatch);
 //   - a stop of the credential's key, once its deny is installed
 //     (Owner.Stop; reason "stopped");
 //   - the watch transport's close.
@@ -112,6 +115,36 @@ func (o *Owner) endCredentialSession(key publication.Key, cause error) {
 	if w := o.watchTransport(); w != nil {
 		w.endSession(key, cause)
 	}
+}
+
+// transportRefused ends the watch session of the request's own bearer when
+// the transport's authentication admission definitively refused it: the
+// composition answered the request with that admission's HTTP 401 (the
+// credential is unknown, revoked or expired at its provider, or its key is
+// stopped). The refusal's typed code names the reason (token_expired or
+// unauthenticated), and a denied key is reported as stopped. Any other
+// answer, including the 503 of an unavailable provider, ends nothing.
+func (o *Owner) transportRefused(ctx context.Context, status int, body []byte) {
+	credential := bearerCredentialFrom(ctx)
+	if status != http.StatusUnauthorized || credential == nil {
+		return
+	}
+	cause := error(authn.ErrUnauthenticated)
+	var refusal struct {
+		Error struct {
+			Data struct {
+				Code string `json:"code"`
+			} `json:"data"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &refusal) == nil && refusal.Error.Data.Code == string(authn.ErrTokenExpired) {
+		cause = authn.ErrTokenExpired
+	}
+	if record, stopped := o.fence.Denied(credential.key); stopped {
+		cause = &publication.StoppedError{Record: record}
+	}
+	// The credential's live session, whichever request or stream acquired it.
+	o.endCredentialSession(credential.key, cause)
 }
 
 // endSession ends the live session of key, if any, with cause.

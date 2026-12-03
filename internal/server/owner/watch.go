@@ -92,16 +92,16 @@ type WatchConfig struct {
 // identity is derived from the credential's stop key and its lifetime is the
 // credential's (session.go). It ends at the earlier of the credential's
 // reported expiry and SessionTTL without an admission, at the first
-// definitive refusal of an admission of the credential (a re-admission or a
-// stream attach), when a stop of the credential's key installs its deny, or
-// when the transport closes, and every watch opened under it then closes,
-// attached or not. Every open, poll and queued-frame delivery, and every
-// coalescing window of a halted watch, rechecks that the owner serves and
-// that the credential's key is not stopped, so a stopped credential's
-// watches close within one coalescing window, and the fence refuses any
-// frame of a stopped key at admission. Every frame re-admits the stream's
-// bearer before it is staged and is bound to the credential's reported
-// expiry.
+// definitive refusal of an admission of the credential (a re-admission, the
+// transport's authentication admission or a stream attach), when a stop of
+// the credential's key installs its deny, or when the transport closes, and
+// every watch opened under it then closes, attached or not. Every open, poll
+// and queued-frame delivery, and every coalescing window of a halted watch,
+// rechecks that the owner serves and that the credential's key is not
+// stopped, so a stopped credential's watches close within one coalescing
+// window, and the fence refuses any frame of a stopped key at admission.
+// Every frame re-admits the stream's bearer before it is staged and is bound
+// to the credential's reported expiry.
 //
 // The watch path only reads: Store.Meta (a plain SELECT on SQLite) and
 // Store.Read and Store.Health (read-only transactions), for the event scan

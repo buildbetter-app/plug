@@ -295,6 +295,9 @@ func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *resp
 		status = http.StatusOK
 	}
 	if status != http.StatusOK || buffer.body.Len() == 0 {
+		// A definitive authentication refusal of the request's own bearer
+		// ends the credential's watch session (transportRefused).
+		o.transportRefused(ctx, status, buffer.body.Bytes())
 		if clientGone(ctx) {
 			abandon()
 		}
