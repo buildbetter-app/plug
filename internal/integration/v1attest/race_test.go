@@ -239,7 +239,8 @@ func (h *host) raceScenario(t *testing.T, step string, scenario func(t *testing.
 // at4RaceSubcells lists the AT4-replay-race sub-cells in execution and
 // report order. Each runs on its own fresh gate.
 func at4RaceSubcells() []string {
-	return []string{"planning-identical", "planning-changed", "locked-expect-identical", "locked-expect-changed"}
+	return []string{"planning-identical", "planning-changed", "locked-expect-identical", "locked-expect-changed",
+		"planning-group-identical", "planning-group-duplicate"}
 }
 
 // TestAT4ReplayRace is the AT4-replay-race cell. On each engine, through
@@ -269,6 +270,22 @@ func at4RaceSubcells() []string {
 // and a later changed one refuses idempotency_key_reused. The engine events
 // reader reads the whole log with exactly one bead.updated per settled
 // gate.
+//
+// Two more sub-cells hold the overlapping request at its first Peek of
+// service:ci2's ci_result exclusive-group claim, while service:ci2's
+// ci_pass under K records a pending observation (asserted with
+// requirePending; no approval exists, so the gate stays pending). Planning
+// has then read the decision and the tally before the original's commit
+// and reads the claim and the observation after it:
+//   - planning-group-identical: the identical request (lost-reply retry)
+//     gets the original result bytes with _meta.replayed;
+//   - planning-group-duplicate: the same statement under another key K2
+//     (a duplicate vote) gets precondition_failed{duplicate_observation},
+//     as the same request sent later does, and K2 keeps no receipt.
+//
+// In both the overlapping request writes nothing, begins no fence admission
+// and publishes no event. Before the writer read the claim ahead of the
+// observation, both answered internal_error (retryable false).
 func TestAT4ReplayRace(t *testing.T) {
 	engines(t, func(t *testing.T, e engine) {
 		rec := newRecorder(t, e.name)
@@ -367,6 +384,81 @@ func TestAT4ReplayRace(t *testing.T) {
 			scenario("planning-changed", racePeek, false, ciPass, reused)
 			scenario("locked-expect-identical", raceLockPlan, true, ciFail, replays)
 			scenario("locked-expect-changed", raceLockPlan, true, ciPass, reused)
+
+			// groupRace runs one group-window scenario on a fresh gate: the
+			// original (ci2's ci_pass under K) records a pending observation
+			// while the overlapping request of ci2 (under K, or under K2 for
+			// a duplicate vote) waits at its first Peek of ci2's ci_result
+			// claim.
+			groupRace := func(t *testing.T, step string, try int, duplicate bool) bool {
+				suffix := fmt.Sprintf("%s-%d", step, try)
+				gateID, subjectID := "review-"+suffix, "release-"+suffix
+				h.seedPair(t, step+"/seed-pair", suffix)
+				h.sealGate(t, step+"/seal", fx, gateID, subjectID, author(), nil)
+				var err error
+				if events, err = h.eventsDiagnostic(t, step+"/events-before"); err != nil {
+					t.Fatalf("%s: the engine events reader failed: %s", step, redactText(err.Error()))
+				}
+				k, overlapKey := key(suffix), key(suffix)
+				if duplicate {
+					overlapKey = key(suffix + "/duplicate")
+				}
+				originalParams := attestParams(gateID, ciPass, k, "")
+				overlapParams := attestParams(gateID, ciPass, overlapKey, "")
+				windowKey, err := gateattest.GroupKey(nodeRef(gateID), 1, actorKeyOf(ciService2()), gateattest.GroupCIResult)
+				check(t, err)
+				var original rpcResult
+				var originalResult gateattest.AttestResult
+				var afterOriginal storeDigest
+				var tickets int
+				overlap, reached := h.overlap(t, step+"/overlapping", fx, racePeek, windowKey, ciService2(), overlapParams, func() {
+					originalResult, original = h.requirePending(t, step+"/original", fx, ciService2(), ciPass, originalParams,
+						[]string{gateattest.LeafVerification}, false)
+					afterOriginal, tickets = h.digest(t, step+"/after-original"), fx.fence.count()
+				})
+				if !reached {
+					t.Fatalf("%s: the overlapping request never ran through its race window (last answer HTTP %d %s)", step, overlap.Status, overlap.Code)
+				}
+				if overlap.transient() != "" {
+					return true
+				}
+				afterOverlap := h.digest(t, step+"/after-overlapping")
+				h.assertZeroWrite(t, step+"/overlapping", "a write by the overlapping request", afterOriginal, afterOverlap)
+				requireNoAdmission(t, step+"/overlapping", fx, tickets)
+				if duplicate {
+					want := refusalWant{status: http.StatusOK, code: string(gateattest.CodePreconditionFailed),
+						details: object{"reason": string(gateattest.ReasonDuplicateObservation)}}
+					requireExactRefusal(t, step+"/overlapping", overlap, want)
+					h.refuse(t, fx, step+"/later-duplicate", refusalCase{refusalWant: want, phase: "planning", suspect: "a second observation of one actor and statement"},
+						func() rpcResult {
+							return h.call(t, step+"/later-duplicate", ciService2(), gateattest.Method, overlapParams)
+						})
+					if record := h.receiptReadback(t, step+"/duplicate-receipt", ciService2(), overlapKey); record != nil {
+						t.Fatalf("%s: the refused duplicate vote's key holds a receipt", step)
+					}
+				} else {
+					h.assertReplayBytes(t, step+"/overlapping", original, overlap)
+					h.replayExpect(t, step+"/later-identical", fx, ciService2(), overlapParams, original)
+				}
+				revision, err := originalResult.Revision.Uint64()
+				check(t, err)
+				h.requireReceipt(t, step+"/receipt", ciService2(), k, gateID, originalParams, original.Result, revision)
+				after, err := h.eventsDiagnostic(t, step+"/events")
+				if err != nil {
+					t.Fatalf("%s: the engine events reader failed: %s", step, redactText(err.Error()))
+				}
+				if len(after) != len(events) {
+					t.Fatalf("%s: a pending original and its overlapping request must publish no event: %d -> %d events", step, len(events), len(after))
+				}
+				return false
+			}
+			groupScenario := func(name string, duplicate bool) {
+				rec.subcell(t, cell, name, func(t *testing.T) {
+					h.raceScenario(t, name, func(t *testing.T, try int) bool { return groupRace(t, name, try, duplicate) })
+				})
+			}
+			groupScenario("planning-group-identical", false)
+			groupScenario("planning-group-duplicate", true)
 
 			final := h.digest(t, "final")
 			after, err := h.eventsDiagnostic(t, "events-after")
