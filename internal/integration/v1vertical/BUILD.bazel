@@ -33,6 +33,7 @@ go_test(
         "//internal/server/authzrpc",
         "//internal/server/owner",
         "//internal/server/principalauthn",
+        "//internal/server/v1attestcompose",
         "//internal/server/v1compose",
         "//internal/storage/conformance",
         "//internal/storage/driver",
