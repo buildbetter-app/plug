@@ -163,9 +163,10 @@ type Owner struct {
 	lineage string
 	phase   string
 
-	// send serializes the single floor sender (§5.4): each sender pass holds
-	// it. Request paths never take it; they signal the sender and wait.
-	send sync.Mutex
+	// send serializes the single floor sender (§5.4): each sender pass and
+	// Recover hold it, each acquiring it within its own context. Request
+	// paths never take it; they signal the sender and wait.
+	send slot
 	// life is the owner-lifetime context of the floor sender, sender its
 	// single background sender, journalSlot the serialization of stop-path
 	// journal publications, and credentials the admission provenance that
@@ -424,8 +425,10 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 // the wait), seals the term at the registry binding its final sequence, the
 // journal chain digest over every floor entry, the floor root and the entry
 // count (closeRequest), and records the close locally. Once the term is
-// sealed it ends the owner-lifetime context: the drained sender never runs
-// again. A failed Close leaves the lifetime open for a retry.
+// sealed it ends the owner-lifetime context and waits, within ctx, for the
+// drained sender to stop: it never runs again, and no resume stays
+// scheduled. A failed Close leaves the lifetime open for a retry, and the
+// sender keeps resuming any unconfirmed stop with bounded backoff.
 func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -486,8 +489,11 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 		_ = w.Close()
 	}
 	// The sender drained above and admission is closed, so no stop can
-	// commit or wait again: end the owner lifetime.
+	// commit or wait again: end the owner lifetime, which also ends any
+	// scheduled resume, and let the sender stop (waiting within ctx; the
+	// sealed close stands either way).
 	o.life.end()
+	o.awaitSenderStopped(ctx)
 	o.term, o.phase = receipt, "closed"
 	return receipt, nil
 }
@@ -525,7 +531,10 @@ func (o *Owner) closeRequest(local journalState) (authorityfloor.CloseRequest, e
 //
 // It holds the single floor sender from the journal read through the fence
 // recovery (the same lock order as reconcile), so no floor append or
-// confirmation lands between its reads. It reads the fence's latch epoch
+// confirmation lands between its reads. It acquires the sender within ctx:
+// while a sender pass runs (each of its store steps is bounded, see
+// senderStep), Recover returns ctx's error by ctx's deadline rather than
+// waiting for the pass. It reads the fence's latch epoch
 // first, drains the journal's native lock (so no journal publication can
 // still commit), reads the durable journal back, and requires the verified
 // external floor to agree with it (every floor entry equals the local stop
@@ -547,8 +556,10 @@ func (o *Owner) Recover(ctx context.Context) error {
 	if phase != "open" {
 		return ErrNotStarted
 	}
-	o.send.Lock()
-	defer o.send.Unlock()
+	if err := o.send.acquire(ctx); err != nil {
+		return err
+	}
+	defer o.send.release()
 	epoch := o.fence.LatchEpoch()
 	if err := o.journal.drain(ctx); err != nil {
 		return err
