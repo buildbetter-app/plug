@@ -218,13 +218,15 @@ func (o *Owner) admissionRefusal() error {
 }
 
 // serveRPC admits dispatch only while the term is open and admission is not
-// latched, binds the request's stop key, connection and request identity,
-// installs the ordinary commit check at the native pre-COMMIT callback,
-// dispatches into a buffer, and releases a dispatch result only through the
-// publication fence (release). A buffered result that reports an unresolved
-// indeterminate commit is never released: it latches admission. It reads no
-// request bytes itself: the transport authenticates first and reads the body
-// under its own limits, deadline and concurrency slot.
+// latched, binds the request's stop key, bearer credential (and with it the
+// credential's watch session), connection and request identity, installs the
+// ordinary commit check at the native pre-COMMIT callback (checkCommit, whose
+// refusals are typed), dispatches into a buffer, and releases a dispatch
+// result only through the publication fence (release). A buffered result
+// that reports an unresolved indeterminate commit is never released: it
+// latches admission. It reads no request bytes itself: the transport
+// authenticates first and reads the body under its own limits, deadline and
+// concurrency slot.
 func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := o.admissionRefusal(); err != nil {
@@ -243,8 +245,14 @@ func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 	if token, ok := bearer(r); ok {
 		keys = []publication.Key{publication.CredentialKey(token)}
 		ctx = publication.WithKeys(ctx, keys...)
+		// The bearer is re-admitted before its result is staged
+		// (releaseFrame); the transport's own admission reports the
+		// credential's expiry to its watch session (observeAdmission).
+		credential := o.bearerCredential(keys[0], token)
+		defer credential.release()
+		ctx = withBearerCredential(ctx, credential)
 	}
-	ctx = driver.WithWorkflowScopeAuthority(ctx, o.fence.CheckCommit)
+	ctx = driver.WithWorkflowScopeAuthority(ctx, o.checkCommit)
 	ctx = o.watchContext(ctx)
 	cell := &rpcRequest{}
 	ctx = context.WithValue(ctx, rpcRequestKey{}, cell)
@@ -302,20 +310,38 @@ func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *resp
 	o.releaseFrame(ctx, w, buffer.header, buffer.body.Bytes(), frame)
 }
 
-// releaseFrame stages, admits and writes one complete response. A refusal
-// writes only a typed refusal: none of the staged status, headers or bytes.
-// Admission and the write are bound to the request's context, so a caller
-// that went away is refused as cancelled and receives nothing.
+// releaseFrame stages, admits and writes one complete response. When
+// serveRPC bound the request's bearer for one of the frame's keys, it first
+// re-admits the bearer through the provider chain and stop guards and bounds
+// the frame by the credential's reported expiry (Frame.NotAfter): a revoked,
+// expired or stopped credential is refused with the typed authentication
+// answer before anything is staged, and a frame is never admitted or written
+// at or after the expiry. A refusal writes only a typed refusal: none of the
+// staged status, headers or bytes. A stop, term or latch refusal takes
+// precedence over a size or capacity refusal (stageRefusal). Admission and
+// the write are bound to the request's context, so a caller that went away
+// is refused as cancelled and receives nothing.
 func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header http.Header, body []byte, frame publication.Frame) {
 	frame.Bytes = body
+	if credential := bearerCredentialFrom(ctx); credential != nil && containsKey(frame.Keys, credential.key) {
+		notAfter, err := credential.readmit(ctx)
+		if err != nil {
+			o.trace(publication.Event{Kind: EventCredentialRefused, Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: frame.Keys, Error: endReason(err)})
+			o.refuse(w, err)
+			return
+		}
+		if !notAfter.IsZero() && (frame.NotAfter.IsZero() || notAfter.Before(frame.NotAfter)) {
+			frame.NotAfter = notAfter
+		}
+	}
 	staged, err := o.fence.Stage(ctx, frame)
 	if err != nil {
-		o.refuse(w, err)
+		o.refuse(w, o.stageRefusal(frame, err))
 		return
 	}
 	admitted, err := staged.Admit(ctx)
 	if err != nil {
-		o.refuse(w, err)
+		o.refuse(w, o.credentialExpired(frame.NotAfter, err))
 		return
 	}
 	deadline := admitted.Info().Deadline
@@ -337,12 +363,13 @@ func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header 
 		}
 		return nil
 	})
-	// A fence refusal at write start (cancelled caller, expired lifetime,
-	// closed fence) wrote zero bytes; answer it with the typed refusal (none
-	// for a cancelled caller) rather than an empty 200. A write that began
-	// and failed already started the response: nothing more is written.
+	// A fence refusal at write start (cancelled caller, expired lifetime or
+	// credential, closed fence) wrote zero bytes; answer it with the typed
+	// refusal (none for a cancelled caller) rather than an empty 200. A write
+	// that began and failed already started the response: nothing more is
+	// written.
 	if err != nil && !begun {
-		o.refuse(w, err)
+		o.refuse(w, o.credentialExpired(frame.NotAfter, err))
 	}
 }
 
@@ -444,10 +471,24 @@ func (o *Owner) answerIndeterminate(w http.ResponseWriter, key string) {
 
 // refuse writes a typed refusal that discloses nothing about a result. A
 // cancelled refusal writes nothing at all: its client is gone, so the
-// response is abandoned instead of answering a dead socket.
+// response is abandoned instead of answering a dead socket. A refused
+// re-admission of the request's own bearer (an expired, revoked or unknown
+// credential, or an unavailable provider) is answered exactly as the
+// transport's authentication admission answers it.
 func (o *Owner) refuse(w http.ResponseWriter, err error) {
 	if errors.Is(err, publication.ErrCancelled) {
 		abandon()
+	}
+	var failure authn.Failure
+	if errors.As(err, &failure) {
+		o.refuseAdmission(w, failure)
+		return
+	}
+	if errors.Is(err, errSessionIdle) || errors.Is(err, errSessionReleased) {
+		// The credential's watch session ended (after its idle TTL) before
+		// the stream's first frame: the watch must be reopened.
+		o.refuseWatchEnded(w)
+		return
 	}
 	status := http.StatusServiceUnavailable
 	var typed error

@@ -15,7 +15,10 @@ import (
 // stopped key is refused with authn.ErrUnauthenticated before the inner
 // provider runs (Before) and again after it admitted the credential
 // (After), so a stop that commits while the provider is verifying still
-// refuses the request.
+// refuses the request. An admission that passes After is reported to the
+// owner's record of the request's own bearer, when the owner bound one to
+// the request context, so the credential's watch session learns its
+// reported expiry at the request's transport admission.
 func StopGuards(stops publication.StopSet, tracer publication.Tracer) (authn.Guards, error) {
 	if nilValue(stops) {
 		return authn.Guards{}, errors.New("owner: a stop set is required")
@@ -34,8 +37,13 @@ func StopGuards(stops publication.StopSet, tracer publication.Tracer) (authn.Gua
 		Before: func(_ context.Context, token string) error {
 			return refuse(publication.CredentialKey(token))
 		},
-		After: func(_ context.Context, token string, _ model.PrincipalRef, _ *authn.Credential) error {
-			return refuse(publication.CredentialKey(token))
+		After: func(ctx context.Context, token string, principal model.PrincipalRef, credential *authn.Credential) error {
+			key := publication.CredentialKey(token)
+			if err := refuse(key); err != nil {
+				return err
+			}
+			observeAdmission(ctx, key, principal, credential)
+			return nil
 		},
 	}, nil
 }
