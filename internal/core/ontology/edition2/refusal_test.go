@@ -254,13 +254,17 @@ func TestCompileRefusals(t *testing.T) {
 		{"unknown gate member", edited(func(d map[string]any) {
 			at(d, "workflows", "shipment", "actions", "deploy", "obligation")["gate"] = map[string]any{"edge": "review_gate"}
 		}), CodeUnknownMember, deployObligation + "/gate/edge"},
+		// The self arm decodes but is outside the V1 subset (V1 seals relation
+		// gates only): a self gate naming a declared policy refuses
+		// unsupported at its self member, before its subject count and policy
+		// binding are checked.
 		{"self gate on a subject without the policy", edited(func(d map[string]any) {
 			at(d, "workflows", "shipment", "actions", "deploy", "obligation")["gate"] = map[string]any{"self": true}
-		}), CodeInvalidValue, deployObligation + "/policy"},
+		}), CodeUnsupported, deployObligation + "/gate/self"},
 		{"self gate with two subject types", edited(func(d map[string]any) {
 			at(d, "workflows", "shipment", "actions", "deploy", "obligation")["gate"] = map[string]any{"self": true}
 			at(d, "types")["hotfix"] = map[string]any{"name": "Hotfix", "workflow": "shipment"}
-		}), CodeInvalidValue, deployObligation + "/gate/self"},
+		}), CodeUnsupported, deployObligation + "/gate/self"},
 		{"workload field not create_only", edited(func(d map[string]any) {
 			delete(at(d, "types", "release", "fields", "artifact_digest"), "write")
 		}), CodeInvalidValue, deployObligation + "/workload_fields/0"},

@@ -324,7 +324,8 @@ func decodeAction(w Workflow, key string, n *jsonNode) (Action, error) {
 }
 
 // decodeObligation decodes {policy, gate, workload_fields?} where gate is
-// exactly {"self":true} or {"relation":edge_kind}.
+// exactly {"self":true} or {"relation":edge_kind}. linkObligations refuses
+// the self arm as outside the V1 subset.
 func decodeObligation(n *jsonNode) (Obligation, error) {
 	m, err := obligationShape.read(n, "obligation")
 	if err != nil {
@@ -623,16 +624,18 @@ func (c *compiler) linkPolicyBindings() error {
 // ["local"], restricts deletion, and is used by no other obligation of the
 // workflow; it becomes a protected relation. The gate type must bind the
 // obligation's policy, give every required field a default (the host
-// creates it from defaults), and not construct further relation gates. A
-// self gate requires exactly one subject type that binds the policy, and at
-// most one self gate per workflow. Workload fields must be declared by every
+// creates it from defaults), and not construct further relation gates. The
+// self gate arm ({"self":true}) decodes but is outside the V1 subset and
+// refuses unsupported: V1 seals relation gates only (the generated-gate
+// writer seals an instance for a relation arm alone), so a self-gated action
+// could never be satisfied. Workload fields must be declared by every
 // subject type as required create_only fields (a V1 simplification of
 // "supplied under its declared authority").
 func (c *compiler) linkObligations() error {
 	for _, wk := range slices.Sorted(maps.Keys(c.cat.Workflows)) {
 		w := c.cat.Workflows[wk]
 		subjects := c.subjects[wk]
-		selfAction, relationActions := "", map[string]string{}
+		relationActions := map[string]string{}
 		for _, ak := range slices.Sorted(maps.Keys(w.Actions)) {
 			o := w.Actions[ak].Obligation
 			if o == nil {
@@ -642,21 +645,12 @@ func (c *compiler) linkObligations() error {
 			if _, ok := c.cat.Policies[o.Policy]; !ok {
 				return planError(CodeUnknownReference, pointer(base, "policy"), "attestation policy %q is not declared", o.Policy)
 			}
-			var gateType string
 			if o.Gate.Self {
-				path := pointer(base, "gate", "self")
-				if selfAction != "" {
-					return planError(CodeInvalidValue, path, "workflow %q already binds a self gate through action %q", wk, selfAction)
-				}
-				if len(subjects) != 1 {
-					return planError(CodeInvalidValue, path, "a self gate must resolve to exactly one concrete subject type; workflow %q is bound to %d types", wk, len(subjects))
-				}
-				selfAction, gateType = ak, subjects[0]
-			} else {
-				var err error
-				if gateType, err = c.linkGateRelation(wk, ak, o.Gate.Relation, subjects, relationActions, pointer(base, "gate", "relation")); err != nil {
-					return err
-				}
+				return planError(CodeUnsupported, pointer(base, "gate", "self"), "the self gate arm is outside the V1 subset; V1 seals relation gates only")
+			}
+			gateType, err := c.linkGateRelation(wk, ak, o.Gate.Relation, subjects, relationActions, pointer(base, "gate", "relation"))
+			if err != nil {
+				return err
 			}
 			if bound := c.cat.Types[gateType].AttestationPolicy; bound != o.Policy {
 				return planError(CodeInvalidValue, pointer(base, "policy"), "gate type %q must bind attestation policy %q as its attestation_policy", gateType, o.Policy)

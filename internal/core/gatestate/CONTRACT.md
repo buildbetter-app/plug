@@ -18,6 +18,14 @@ instance and `SubjectKey(subject)` holds the subject-to-gate index
 (`SubjectIndex`, one `Binding` per obligated action). Payloads carry their
 `RecordKind` and decode strictly. No ordinary writer stages these keys.
 
+V1 seals relation gates only. The generated-gate writer creates and seals an
+`Instance` only for an obligation whose gate is a relation
+(`{"relation":edge_kind}`). It seals nothing for the self arm
+(`{"self":true}`), so a self-gated action could never be satisfied. The
+edition-2 compiler therefore refuses the self arm as `ontology_unsupported`
+at `.../obligation/gate/self`. Sealing a subject as its own gate is outside
+V1.
+
 Locking and fencing: every key is serialized by the read-fact lock named for
 it (`FactLock`; `MergeLocks` builds one sorted driver lock set). The creating
 writer joins `CreationLockRequests` (update) to its single lock set and, after

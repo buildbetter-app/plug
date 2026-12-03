@@ -304,8 +304,12 @@ func TestCompileDesignPolicyExample(t *testing.T) {
 	}
 }
 
-// A self gate makes the subject its own gate: the subject type binds the
-// policy and the outcomes are actions of the subject's own workflow.
+// A self gate would make the subject its own gate: the subject type binds the
+// policy and the outcomes are actions of the subject's own workflow. The arm
+// is outside the V1 subset: V1 seals relation gates only (the generated-gate
+// writer seals no instance for a self gate, so its action could never be
+// satisfied), so even this otherwise complete self-gated document refuses
+// unsupported at the gate's self member and compiles to no catalog.
 func TestCompileSelfGate(t *testing.T) {
 	doc := v1Map(t)
 	statuses := at(doc, "statuses")
@@ -320,14 +324,17 @@ func TestCompileSelfGate(t *testing.T) {
 	delete(doc, "edge_kinds")
 	delete(at(doc, "types"), "review")
 	delete(at(doc, "workflows"), "assessment")
-	catalog := compileOK(t, encode(t, doc))
-
-	action, _ := catalog.Action(V1ReleaseType, V1DeployAction)
-	if o := action.Obligation; o == nil || !o.Gate.Self || o.GateType != V1ReleaseType {
-		t.Fatalf("self obligation = %+v", o)
+	catalog, err := Compile(encode(t, doc))
+	if catalog != nil {
+		t.Errorf("the self-gated document returned a catalog")
 	}
-	if catalog.EdgeKinds != nil {
-		t.Errorf("edge kinds = %+v", catalog.EdgeKinds)
+	plan := planErrorOf(t, err)
+	const (
+		path    = "/workflows/shipment/actions/deploy/obligation/gate/self"
+		message = "the self gate arm is outside the V1 subset; V1 seals relation gates only"
+	)
+	if plan.Code != CodeUnsupported || plan.Path != path || plan.Message != message {
+		t.Fatalf("self gate refusal = %q at %q (%s), want %q at %q (%s)", plan.Code, plan.Path, plan.Message, CodeUnsupported, path, message)
 	}
 }
 

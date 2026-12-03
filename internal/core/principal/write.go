@@ -46,8 +46,10 @@ type ProtectedWrite struct {
 // gate.Acquire)) and a finish callback. finish receives the commit's error
 // exactly once: nil means published, an error for which
 // driver.Indeterminate reports true means the outcome is unknown (the fence
-// latches), and any other error means nothing was published. A gate error
-// refuses the write with nothing published and finish is not called.
+// latches), and any other error means nothing was published. A commit that
+// panics reports an indeterminate error to finish before the panic
+// continues. A gate error refuses the write with nothing published and
+// finish is not called.
 type CommitGate func(ctx context.Context) (commitCtx context.Context, finish func(commitErr error), err error)
 
 // HostCapability is the reserved host identity for trusted offline principal
@@ -208,6 +210,16 @@ func protectedWriteOnce(ctx context.Context, store driver.Store, checkpoints dri
 			finish = done
 		}
 	}
+	// finish runs exactly once. When the commit panics its outcome is unknown
+	// to this writer, so it is reported as indeterminate before the panic
+	// continues: a fence latches instead of keeping its exclusive side held.
+	reported := false
+	defer func() {
+		if !reported {
+			reported = true
+			finish(fmt.Errorf("principal: protected commit did not return: %w", driver.ErrIndeterminate{}))
+		}
+	}()
 	_, err = committer.CommitNoop(commitCtx, driver.ChangesetHeader{
 		Incarnation: meta.Incarnation,
 		Kind:        model.ChangesetWrite,
@@ -215,6 +227,7 @@ func protectedWriteOnce(ctx context.Context, store driver.Store, checkpoints dri
 		Principal:   w.Principal,
 		LockKeys:    lockKeys,
 	})
+	reported = true
 	finish(err)
 	if err != nil {
 		return nil, err
