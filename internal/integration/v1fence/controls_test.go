@@ -23,6 +23,8 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/publication"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -177,8 +179,11 @@ type f6Cell struct {
 	clock    *fenceClock
 	gate     *dispatchGate
 	proxy    *pgProxy
-	locks    *lockProbe
-	markers  int
+	// issued is the fixture notice issuer's own key ring (see F4): keys
+	// issued from it report the issuer's credential namespace at admission.
+	issued  *authnapikey.Provider
+	locks   *lockProbe
+	markers int
 
 	creator, reader       string
 	creatorKey, readerKey publication.Key
@@ -201,10 +206,17 @@ func newF6Cell(t *testing.T, e engine) *f6Cell {
 		paused: map[string]any{}, indeterm: map[string]any{}}
 	c.ev = newEvidence(t, f6CellName, e.name)
 	c.floor = startRegistry(t, installation, e.storeDir())
+	c.issued = authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
 	opts := hostOptions{
 		fence:          publication.Config{MaxSlots: f6MaxSlots, MaxFrameBytes: f6MaxFrameBytes, Clock: c.clock.now},
 		floorTimeout:   f6FloorTimeout,
 		beforeDispatch: c.gate.beforeDispatch,
+		// As in F4: the host's API keys plus the notice issuer's ring, with
+		// the credential issuer reported at admission, so a trusted issuer
+		// stop can name a key of its own namespace.
+		provider: func(local *authnapikey.Provider) authn.Provider {
+			return issuedProvider{local: local, issued: c.issued}
+		},
 	}
 	if e.name == "postgres" {
 		// Created before the host so its cleanup runs after the host closes
@@ -1705,9 +1717,16 @@ func (c *f6Cell) stopBudgetIssuer() map[string]any {
 	t.Helper()
 	fence := h.owner.Fence()
 	budget := fence.Config().PublicationBudget
-	token := h.issue(worker("f6-issuer-budget"))
+	// A key of the notice issuer's own namespace, presented once so this
+	// owner records its credential issuer at admission (an issuer may stop
+	// only keys of its namespace; an unrecorded key fails closed).
+	token := issueFrom(t, c.issued, worker("f6-issuer-budget"))
 	key := publication.CredentialKey(token)
-	notice := owner.IssuerNotice{Notice: "f6-notice-" + nonce()[:8], Key: string(key), Lifetime: owner.LifetimeCredential}
+	h.renew()
+	if presented := h.conn(c.calls).call(token, "f6-issuer-budget", "bead.ready", map[string]any{"limit": 1}, map[string]any{"project": project}); presented.Status == http.StatusUnauthorized {
+		t.Errorf("E: the issuer-namespace key did not authenticate: %s", describe(presented))
+	}
+	notice := owner.IssuerNotice{Installation: installation, Notice: "f6-notice-" + nonce()[:8], Key: string(key), Lifetime: owner.LifetimeCredential}
 	scope := "issuer:v1fence-issuer:" + notice.Notice
 	generation, _ := h.journalCheckpoint()
 	h.renew()
