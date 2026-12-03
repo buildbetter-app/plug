@@ -300,6 +300,9 @@ func (h *host) attachWatch(who, subscription string) (*watchStream, int, []byte,
 		return nil, res.StatusCode, raw, errors.New("the watch stream was refused")
 	}
 	w := &watchStream{frames: make(chan watchFrame, 16), errs: make(chan error, 1), cancel: cancel}
+	// A cell that fails with the stream attached must not hold the
+	// listener's graceful shutdown open (cleanups run before the host's).
+	h.t.Cleanup(w.close)
 	go func() {
 		defer res.Body.Close()
 		reader := bufio.NewReader(res.Body)

@@ -355,7 +355,10 @@ func (h *Host) WatchURL() string {
 	return h.serving.url + owner.WatchPath
 }
 
-// Shutdown stops the served listener (Close closes the term).
+// Shutdown stops the served listener (Close closes the term). It waits for
+// in-flight requests and open watch streams until ctx ends, then closes every
+// remaining connection; close the term first, or pass a bounded ctx, when
+// streams may be open.
 func (h *Host) Shutdown(ctx context.Context) error {
 	if h.serving == nil {
 		return nil

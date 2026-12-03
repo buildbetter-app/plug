@@ -412,11 +412,16 @@ func (h *host) shutdown() {
 		h.api = nil
 	}
 	if h.base != "" {
+		// A failed cell can leave a watch stream open. Bound the graceful
+		// shutdown: when it ends, the builder closes every remaining
+		// connection (Host.Shutdown and NHost.Shutdown fall back to Close).
+		ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
 		if h.n != nil {
-			_ = h.n.Shutdown(h.ctx)
+			_ = h.n.Shutdown(ctx)
 		} else if h.app != nil {
-			_ = h.app.Shutdown(h.ctx)
+			_ = h.app.Shutdown(ctx)
 		}
+		cancel()
 		h.base = ""
 	}
 	if h.trusted != nil {

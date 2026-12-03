@@ -73,18 +73,34 @@ func (h *host) call(step, who, method string, params map[string]any) reply {
 // callToken sends one JSON-RPC request with an explicit bearer. A retryable
 // authn_unavailable (HTTP 503) never reaches a handler; it is recorded,
 // required to change no durable state, and retried a bounded number of
-// times. Every other outcome is returned unchanged for exact assertion.
+// times.
+//
+// On the full-host cells a retryable authz_unavailable (HTTP 200) is handled
+// the same way. The authorization chain runs every evaluation under its
+// budget (internal/core/authz Chain.budget: 50 ms by default, 100 ms
+// ceiling), and a loaded host can exceed it (diagnostic: "authz_unavailable:
+// context deadline exceeded"). The refusal is recorded, must change nothing
+// durable, and is retried with backoff up to five times. Every other outcome
+// is returned unchanged for exact assertion.
 func (h *host) callToken(step, who, token, method string, params map[string]any) reply {
 	h.t.Helper()
 	for attempt := 1; ; attempt++ {
 		before := h.digest()
 		r := h.callOnce(step, who, token, method, params, before)
-		if r.Status != http.StatusServiceUnavailable || r.Error == nil || r.Error.Data.Code != "authn_unavailable" || !r.Error.Data.Retryable || attempt == 4 {
+		switch {
+		case r.Error == nil || !r.Error.Data.Retryable:
+			return r
+		case r.Status == http.StatusServiceUnavailable && r.Error.Data.Code == "authn_unavailable" && attempt < 4:
+			h.conserve(step+"/transient-admission", before)
+			h.ev.readback(step, "transient admission unavailable (retryable 503, no handler reached); retried", map[string]any{"attempt": attempt})
+			time.Sleep(25 * time.Millisecond)
+		case h.opts.profile != "" && r.Status == http.StatusOK && r.Error.Data.Code == "authz_unavailable" && attempt < 6:
+			h.conserve(step+"/transient-authorization", before)
+			h.ev.readback(step, "transient authorization unavailable (retryable; the authorization budget elapsed on a loaded host); retried", map[string]any{"attempt": attempt, "method": method})
+			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		default:
 			return r
 		}
-		h.conserve(step+"/transient-admission", before)
-		h.ev.readback(step, "transient admission unavailable (retryable 503, no handler reached); retried", map[string]any{"attempt": attempt})
-		time.Sleep(25 * time.Millisecond)
 	}
 }
 

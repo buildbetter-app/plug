@@ -185,7 +185,8 @@ func (n *NHost) BaseURL() string {
 	return n.serving.url
 }
 
-// Shutdown stops the served listener.
+// Shutdown stops the served listener. It waits for in-flight requests until
+// ctx ends, then closes every remaining connection.
 func (n *NHost) Shutdown(ctx context.Context) error {
 	if n.serving == nil {
 		return nil
