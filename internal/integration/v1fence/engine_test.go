@@ -75,9 +75,12 @@ func runWithPostgres(m *testing.M) (code int) {
 		return 1
 	}
 	name := containerPrefix + nonce()
+	// Autovacuum is off so no background worker assigns transaction IDs: the
+	// TEST-ONLY exact transaction-ID boundary (engineProbe.xidMark) must see
+	// only the transactions the tests themselves start.
 	out, err := docker("run", "-d", "--rm", "--label", "plug.test.run="+label, "--name", name,
 		"-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_DB=plug_test",
-		"-p", "127.0.0.1::5432", postgresImage)
+		"-p", "127.0.0.1::5432", postgresImage, "-c", "autovacuum=off")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "start disposable PostgreSQL: %v %s\n", err, out)
 		return 1
@@ -139,7 +142,12 @@ func runWithPostgres(m *testing.M) (code int) {
 		fmt.Fprintf(os.Stderr, "identify disposable PostgreSQL: %v %q\n", err, database)
 		return 1
 	}
-	fmt.Printf("Real engine: %s\nImage: %s\n", version, postgresImage)
+	var autovacuum string
+	if err := db.QueryRowContext(ctx, "SHOW autovacuum").Scan(&autovacuum); err != nil || autovacuum != "off" {
+		fmt.Fprintf(os.Stderr, "disposable PostgreSQL must run with autovacuum off: %v %q\n", err, autovacuum)
+		return 1
+	}
+	fmt.Printf("Real engine: %s\nImage: %s\nAutovacuum: %s\n", version, postgresImage, autovacuum)
 	return m.Run()
 }
 

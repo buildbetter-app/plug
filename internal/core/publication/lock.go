@@ -27,8 +27,20 @@ func (g *gate) broadcast() {
 	g.changed = make(chan struct{})
 }
 
-// rlock acquires the shared side before deadline. It returns the measured
-// wait and ErrDeadline, or the context error, when the side was not acquired.
+// waitError is the refusal of a wait that gave up: ErrCancelled when the
+// caller's context was cancelled, otherwise ErrDeadline (the deadline passed
+// or the context's own deadline did). A cancelled caller is reported as
+// cancelled even when its budget ran out at the same time: it is gone.
+func waitError(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return endedError(ctx)
+	}
+	return ErrDeadline
+}
+
+// rlock acquires the shared side before deadline. When the side was not
+// acquired it returns the measured wait and ErrCancelled (the context was
+// cancelled) or ErrDeadline (the deadline or the context's deadline passed).
 func (g *gate) rlock(ctx context.Context, deadline time.Time) (time.Duration, error) {
 	start := time.Now()
 	timer := time.NewTimer(time.Until(deadline))
@@ -45,9 +57,9 @@ func (g *gate) rlock(ctx context.Context, deadline time.Time) (time.Duration, er
 		select {
 		case <-ch:
 		case <-timer.C:
-			return time.Since(start), ErrDeadline
+			return time.Since(start), waitError(ctx)
 		case <-ctx.Done():
-			return time.Since(start), ErrDeadline
+			return time.Since(start), waitError(ctx)
 		}
 	}
 }
@@ -59,7 +71,8 @@ func (g *gate) runlock() {
 	g.mu.Unlock()
 }
 
-// lock acquires the exclusive side before deadline.
+// lock acquires the exclusive side before deadline, with the same refusals
+// as rlock.
 func (g *gate) lock(ctx context.Context, deadline time.Time) (time.Duration, error) {
 	start := time.Now()
 	timer := time.NewTimer(time.Until(deadline))
@@ -88,7 +101,7 @@ func (g *gate) lock(ctx context.Context, deadline time.Time) (time.Duration, err
 			g.waiting--
 			g.broadcast()
 			g.mu.Unlock()
-			return time.Since(start), ErrDeadline
+			return time.Since(start), waitError(ctx)
 		}
 	}
 }

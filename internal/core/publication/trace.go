@@ -24,7 +24,11 @@ type Event struct {
 	Keys       []Key     `json:"keys,omitempty"`
 	Method     string    `json:"method,omitempty"`
 	WaitNanos  int64     `json:"waitNanos,omitempty"`
-	Error      string    `json:"error,omitempty"`
+	// Error is the event's short stable reason, for example a Reason code.
+	Error string `json:"error,omitempty"`
+	// Detail is supporting text for Error that is not a stable code, for
+	// example a failed frame write's raw transport error.
+	Detail string `json:"detail,omitempty"`
 }
 
 // Tracer receives events. Implementations must be safe for concurrent use and

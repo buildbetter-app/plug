@@ -24,9 +24,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -40,8 +44,14 @@ var (
 	// ErrStopped refuses a frame or commit that depends on a denied key.
 	ErrStopped = errors.New("publication: key is stopped")
 	// ErrDeadline reports that the bounded lock wait or admission budget ran
-	// out, or that the caller's context ended first.
+	// out, or that the caller's context passed its deadline first.
 	ErrDeadline = errors.New("publication: admission deadline reached")
+	// ErrCancelled reports that the caller cancelled (its context ended with
+	// context.Canceled) before or while the fence decided, or that the peer of
+	// a frame write is gone. It is a deadline refusal (errors.Is ErrDeadline),
+	// so callers that handle ErrDeadline keep working, and Reason reports it
+	// as "cancelled".
+	ErrCancelled = fmt.Errorf("%w: the caller cancelled", ErrDeadline)
 	// ErrCapacity reports a full slot, byte, connection or stream lane.
 	ErrCapacity = errors.New("publication: release capacity exhausted")
 	// ErrTooLarge reports a frame larger than the lane's frame size. It is a
@@ -77,6 +87,8 @@ func Reason(err error) string {
 		return "not_serving"
 	case errors.Is(err, ErrLatched):
 		return "latched"
+	case errors.Is(err, ErrCancelled):
+		return "cancelled"
 	case errors.Is(err, ErrDeadline):
 		return "deadline"
 	case errors.Is(err, ErrTooLarge):
@@ -91,6 +103,11 @@ func Reason(err error) string {
 		return "error"
 	}
 }
+
+// ReasonWriteFailed is the write_end reason of a frame write that failed for
+// a reason other than a gone peer ("cancelled") or a write timeout
+// ("expired"). WriteContext returns such a failure unchanged.
+const ReasonWriteFailed = "write_failed"
 
 // StopRecord is the local projection of one durable keyed denial.
 type StopRecord struct {
@@ -227,12 +244,16 @@ type Fence struct {
 	gate *gate
 
 	// state is written only while the exclusive side is held; the mutex
-	// makes lookups from authentication admission consistent.
+	// makes lookups from authentication admission consistent. Latch is the
+	// exception: it writes latched and latchEpoch without either side.
 	state   sync.RWMutex
 	phase   Phase
 	term    uint64
 	latched bool
-	denied  map[Key]StopRecord
+	// latchEpoch counts latches: every Latch call and every
+	// CommitTicket.Indeterminate advances it (see LatchEpoch).
+	latchEpoch uint64
+	denied     map[Key]StopRecord
 
 	capacity sync.Mutex
 	slots    int
@@ -312,6 +333,21 @@ func (f *Fence) Serving() bool {
 	return f.phase == PhaseOpen && !f.latched
 }
 
+// LatchEpoch returns the latch epoch, a monotone counter that every Latch
+// call and every CommitTicket.Indeterminate advances, whether or not
+// admission was already latched. An owner reads it before it reads the
+// durable state it recovers from and passes it to Recover or RecoverFrom,
+// which refuse to reopen admission if any latch was raised after that
+// read.
+func (f *Fence) LatchEpoch() uint64 {
+	if f == nil {
+		return 0
+	}
+	f.state.RLock()
+	defer f.state.RUnlock()
+	return f.latchEpoch
+}
+
 func (f *Fence) trace(event Event) {
 	if f.cfg.Tracer == nil {
 		return
@@ -335,6 +371,16 @@ func boundedDeadline(ctx context.Context, budget time.Duration) time.Time {
 		deadline = ctxDeadline
 	}
 	return deadline
+}
+
+// endedError is the typed refusal for a context that has ended: ErrCancelled
+// when the caller cancelled it (context.Canceled) and ErrDeadline when its
+// deadline passed.
+func endedError(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ErrCancelled
+	}
+	return ErrDeadline
 }
 
 // checkKeysLocked must be called with f.state held.
@@ -377,18 +423,24 @@ type CommitTicket struct {
 	denies   []StopRecord
 	openTerm uint64
 	opening  []StopRecord
+	// latchEpoch and raised record the latch that Indeterminate set.
+	latchEpoch uint64
+	raised     bool
 }
 
 // BeginCommit waits at most PublicationBudget (and the context deadline) for
 // the exclusive side, then compares the term and stop set. A writer calls it
-// after its native locks are held and immediately before COMMIT.
+// after its native locks are held and immediately before COMMIT. A caller
+// whose context is cancelled before or during the wait is refused with
+// ErrCancelled; a passed context deadline or budget is ErrDeadline.
 func (f *Fence) BeginCommit(ctx context.Context, intent CommitIntent) (*CommitTicket, error) {
 	if f == nil || ctx == nil {
 		return nil, ErrInvalid
 	}
 	if ctx.Err() != nil {
-		f.refuseCommit(intent, 0, ErrDeadline)
-		return nil, ErrDeadline
+		err := endedError(ctx)
+		f.refuseCommit(intent, 0, err)
+		return nil, err
 	}
 	wait, err := f.gate.lock(ctx, boundedDeadline(ctx, f.cfg.PublicationBudget))
 	if err != nil {
@@ -544,13 +596,32 @@ func (t *CommitTicket) Committed() {
 // released, so a Recorder orders them before every admission or commit that
 // observes them.
 func (t *CommitTicket) commit(transition func(*Fence) []Event) {
+	t.commitUnless(nil, transition)
+}
+
+// commitUnless is commit guarded by refuse, which runs under the state lock
+// before anything is installed. When refuse returns an event, the ticket
+// ends without installing its staged denies, term open or transition: that
+// event and an aborted event are reported before the exclusive side is
+// released, and commitUnless returns false. Otherwise it commits as commit
+// does and returns true.
+func (t *CommitTicket) commitUnless(refuse func(*Fence) *Event, transition func(*Fence) []Event) bool {
 	first, denies, openTerm, opening := t.finish()
 	if !first {
-		return
+		return false
 	}
 	f := t.fence
-	installed := make([]StopRecord, 0, len(opening)+len(denies))
 	f.state.Lock()
+	if refuse != nil {
+		if refusal := refuse(f); refusal != nil {
+			f.state.Unlock()
+			f.trace(*refusal)
+			f.trace(Event{Kind: EventAborted, Term: t.term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request})
+			f.release(t, nil)
+			return false
+		}
+	}
+	installed := make([]StopRecord, 0, len(opening)+len(denies))
 	install := func(record StopRecord) {
 		if _, exists := f.denied[record.Key]; exists {
 			return // denies are monotone: the first durable stop is kept
@@ -588,6 +659,7 @@ func (t *CommitTicket) commit(transition func(*Fence) []Event) {
 		s.Commits++
 		s.Denies += uint64(len(installed))
 	})
+	return true
 }
 
 // release records the ticket's exclusive hold and releases the side.
@@ -618,8 +690,10 @@ func (t *CommitTicket) Aborted() {
 }
 
 // Indeterminate latches data admission closed because COMMIT may have
-// entered with an unknown outcome, then releases the exclusive side. Only
-// Recover reopens admission, after the owner has read the durable outcome.
+// entered with an unknown outcome, advances the latch epoch, then releases
+// the exclusive side. Its staged denies and term open are dropped. Only
+// Recover or RecoverFrom reopens admission, after the owner has read the
+// durable outcome; LatchEpoch reports the epoch this call set.
 func (t *CommitTicket) Indeterminate(reason string) {
 	if t == nil {
 		return
@@ -629,18 +703,41 @@ func (t *CommitTicket) Indeterminate(reason string) {
 	}
 	f := t.fence
 	f.state.Lock()
+	raised := !f.latched
 	f.latched = true
+	f.latchEpoch++
+	epoch := f.latchEpoch
 	f.state.Unlock()
+	t.mu.Lock()
+	t.latchEpoch, t.raised = epoch, raised
+	t.mu.Unlock()
 	f.trace(Event{Kind: EventIndeterminate, Term: t.term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request, Error: reason})
 	f.release(t, nil)
+}
+
+// LatchEpoch reports the latch epoch that Indeterminate set on this ticket,
+// and whether that call raised the latch (data admission was not latched
+// before it). It returns zero and false when Indeterminate was not called.
+// An owner that resolves the unknown outcome may reopen admission with
+// RecoverFrom at this epoch only when this call raised the latch: an
+// earlier latch has a cause of its own that this outcome does not settle.
+func (t *CommitTicket) LatchEpoch() (uint64, bool) {
+	if t == nil {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.latchEpoch, t.raised
 }
 
 // Latch closes data admission and data commits at once (fail closed) after
 // a fault the owner cannot resolve locally, such as a publication that may
 // have committed outside the fence or a floor continuity fault. It takes
 // neither side of the boundary, so it never waits and cannot fail: a latch
-// only adds refusals. Frames admitted before it are still released, as after
-// a stop. Recover clears it.
+// only adds refusals. Every call advances the latch epoch, also while
+// admission is already latched, so a recovery read before it cannot clear
+// it. Frames admitted before it are still released, as after a stop.
+// Recover clears it.
 func (f *Fence) Latch(reason string) {
 	if f == nil {
 		return
@@ -648,6 +745,7 @@ func (f *Fence) Latch(reason string) {
 	f.state.Lock()
 	first := !f.latched
 	f.latched = true
+	f.latchEpoch++
 	term := f.term
 	f.state.Unlock()
 	if first {
@@ -655,22 +753,62 @@ func (f *Fence) Latch(reason string) {
 	}
 }
 
-// Recover installs the durable stops read back by the owner after an
-// indeterminate publication and clears the latch in the same state update,
-// so admission never reopens with an incomplete stop set.
-func (f *Fence) Recover(ctx context.Context, stops []StopRecord) error {
+// EventRecoverRefused reports a recovery that the fence refused under the
+// exclusive side because a latch was raised after the owner read its latch
+// epoch (Error is ReasonLatchEpochChanged): the fence installed nothing and
+// stays latched. An aborted event for the recovery follows it.
+const EventRecoverRefused = "recover_refused"
+
+// ReasonLatchEpochChanged is the Error of EventRecoverRefused.
+const ReasonLatchEpochChanged = "latch_epoch_changed"
+
+// Recover is RecoverFrom with the durable stops already read back.
+func (f *Fence) Recover(ctx context.Context, epoch uint64, stops []StopRecord) error {
+	stops = append([]StopRecord(nil), stops...)
+	return f.RecoverFrom(ctx, epoch, func(context.Context) ([]StopRecord, error) { return stops, nil })
+}
+
+// RecoverFrom reopens data admission after a latch (an indeterminate
+// publication or a fault). The owner reads epoch (LatchEpoch) before it
+// reads the durable state it recovers from. RecoverFrom takes the exclusive
+// side within PublicationBudget, calls read under it to read the durable
+// stops back while no fenced publication can commit, and installs them and
+// clears the latch in one state update, so admission never reopens with an
+// incomplete stop set. If the latch epoch is no longer epoch (a Latch or an
+// indeterminate commit happened after the owner's read, which may have
+// dropped a stop's staged deny or reported a fault the owner never
+// checked), it refuses: it installs nothing, stays latched, reports
+// EventRecoverRefused and returns ErrLatched. A read error or an invalid
+// record also refuses and keeps the latch. read must not call the fence.
+func (f *Fence) RecoverFrom(ctx context.Context, epoch uint64, read func(context.Context) ([]StopRecord, error)) error {
+	if f == nil || ctx == nil || read == nil {
+		return ErrInvalid
+	}
 	ticket, err := f.BeginCommit(ctx, CommitIntent{Control: true, Method: "owner.recover"})
 	if err != nil {
+		return err
+	}
+	stops, err := read(ctx)
+	if err != nil {
+		ticket.Aborted()
 		return err
 	}
 	if err := ticket.Deny(stops...); err != nil {
 		ticket.Aborted()
 		return err
 	}
-	ticket.commit(func(f *Fence) []Event {
+	recovered := ticket.commitUnless(func(f *Fence) *Event {
+		if f.latchEpoch == epoch {
+			return nil
+		}
+		return &Event{Kind: EventRecoverRefused, Term: f.term, Method: "owner.recover", Error: ReasonLatchEpochChanged}
+	}, func(f *Fence) []Event {
 		f.latched = false
 		return []Event{{Kind: EventLatchRecovered, Term: f.term}}
 	})
+	if !recovered {
+		return ErrLatched
+	}
 	return nil
 }
 
@@ -722,8 +860,15 @@ type Frame struct {
 	Bytes []byte
 	// Lifetime is the frame's bound lifetime (for example its credential's
 	// remaining validity). It further caps the configured FrameLifetime and
-	// never extends it; zero uses FrameLifetime.
+	// never extends it; zero uses FrameLifetime. Stage refuses a negative
+	// Lifetime as expired.
 	Lifetime time.Duration
+	// NotAfter, when set, is the absolute end of the frame's authority (for
+	// example its credential's expiry). The frame's deadline is the earlier
+	// of NotAfter and the lifetime bound, so it is never admitted or written
+	// at or after NotAfter. Stage refuses a frame whose NotAfter is not after
+	// the clock (equality is expired). Zero sets no absolute bound.
+	NotAfter time.Time
 }
 
 // FrameInfo is the immutable binding of a staged frame.
@@ -764,7 +909,10 @@ type Admitted struct {
 func streamKey(connection, stream string) string { return connection + "\x00" + stream }
 
 // Stage reserves capacity without holding the fence and freezes the frame's
-// bytes. A full lane refuses immediately with ErrCapacity.
+// bytes. A full lane refuses immediately with ErrCapacity. A frame whose
+// authority has already ended (a NotAfter that is not after the clock, or a
+// negative Lifetime) is refused with ErrExpired before any size or capacity
+// check, and its deadline never passes NotAfter.
 func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
 	if f == nil || ctx == nil || len(frame.Bytes) == 0 || frame.Connection == "" || frame.Stream == "" || frame.Route == "" {
 		return nil, ErrInvalid
@@ -775,6 +923,11 @@ func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
 		lifetime = frame.Lifetime
 	}
 	info := FrameInfo{Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: append([]Key(nil), frame.Keys...), Length: len(frame.Bytes)}
+	now := f.cfg.Clock()
+	if frame.Lifetime < 0 || !frame.NotAfter.IsZero() && !now.Before(frame.NotAfter) {
+		f.refuseStage(info, ErrExpired)
+		return nil, ErrExpired
+	}
 	if size > f.cfg.MaxFrameBytes {
 		f.refuseStage(info, ErrTooLarge)
 		return nil, ErrTooLarge
@@ -796,7 +949,10 @@ func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
 	}
 	sum := sha256.Sum256(frame.Bytes)
 	info.Digest = hex.EncodeToString(sum[:])
-	info.Deadline = f.cfg.Clock().Add(lifetime)
+	info.Deadline = now.Add(lifetime)
+	if !frame.NotAfter.IsZero() && frame.NotAfter.Before(info.Deadline) {
+		info.Deadline = frame.NotAfter
+	}
 	staged := &Staged{fence: f, info: info, bytes: append([]byte(nil), frame.Bytes...)}
 	f.bump(func(s *Stats) { s.Staged++ })
 	f.trace(Event{Kind: EventStage, Route: info.Route, Connection: info.Connection, Stream: info.Stream, Sequence: info.Sequence, Length: info.Length, Digest: info.Digest, Keys: info.Keys})
@@ -859,7 +1015,10 @@ func (s *Staged) Discard() {
 // latch, keyed stop set and frame lifetime, and returns the write capability.
 // Lock wait plus final admission stays within the admission budget and the
 // caller's deadline. A refusal releases the reserved capacity; no byte of the
-// frame can be written afterwards.
+// frame can be written afterwards. A caller whose context is cancelled before
+// the wait, during it or before the final admission is refused with
+// ErrCancelled (reason "cancelled"); a passed deadline or budget is
+// ErrDeadline.
 func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 	if s == nil || ctx == nil || !s.state.CompareAndSwap(frameStaged, frameAdmitting) {
 		return nil, ErrInvalid
@@ -867,7 +1026,7 @@ func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 	f := s.fence
 	deadline := boundedDeadline(ctx, f.cfg.AdmissionBudget)
 	if ctx.Err() != nil {
-		return nil, s.refuseAdmission(0, 0, ErrDeadline)
+		return nil, s.refuseAdmission(0, 0, endedError(ctx))
 	}
 	wait, err := f.gate.rlock(ctx, deadline)
 	if err != nil {
@@ -887,7 +1046,11 @@ func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 	if err == nil && !f.cfg.Clock().Before(s.info.Deadline) {
 		err = ErrExpired
 	}
-	if err == nil && (time.Now().After(deadline) || ctx.Err() != nil) {
+	switch {
+	case err != nil:
+	case ctx.Err() != nil:
+		err = endedError(ctx)
+	case time.Now().After(deadline):
 		err = ErrDeadline
 	}
 	// The frame becomes writable here, under the shared side, unless it was
@@ -933,12 +1096,41 @@ func (a *Admitted) Info() FrameInfo { return a.staged.Info() }
 // Bytes returns a copy of the admitted wire bytes.
 func (a *Admitted) Bytes() []byte { return append([]byte(nil), a.staged.bytes...) }
 
-// Write rechecks the frame lifetime and the term's egress (a closed term
-// writes nothing) and hands the exact bytes to write. It runs outside the
-// fence and performs no database or floor work. The capacity is released
-// when write returns. Write may be called once.
+// Write is WriteContext without a caller lifetime:
+// WriteContext(context.Background(), write).
 func (a *Admitted) Write(write func([]byte) error) error {
-	if a == nil || write == nil {
+	return a.WriteContext(context.Background(), write)
+}
+
+// WriteContext rechecks the frame lifetime and the term's egress (a closed
+// term writes nothing) and hands the exact bytes to write. It runs outside
+// the fence and performs no database or floor work. The capacity is released
+// when write returns. A frame is written at most once: a second call, or a
+// call after Discard, returns ErrInvalid.
+//
+// ctx is the lifetime of the write's caller, for example the HTTP request
+// whose peer receives the frame. If ctx has ended with context.Canceled
+// before the write starts, the peer is gone: WriteContext writes nothing,
+// releases the frame's capacity, reports write_refused with reason
+// "cancelled" and returns ErrCancelled. Any other ended context (a passed
+// deadline) does not refuse the write; the frame's own lifetime bounds it.
+//
+// A failed write is classified in its write_end event (Event.Error carries
+// the reason, Event.Detail the transport's error text) and in the returned
+// error, which wraps the transport's error:
+//   - a peer that is gone (syscall.EPIPE, syscall.ECONNRESET, net.ErrClosed,
+//     io.ErrClosedPipe, or ctx ended with context.Canceled) is ErrCancelled,
+//     reason "cancelled";
+//   - a write deadline or timeout (os.ErrDeadlineExceeded or a net.Error
+//     whose Timeout is true) is ErrExpired, reason "expired";
+//   - any other failure keeps the transport's error unchanged, reason
+//     "write_failed".
+//
+// The timeout check comes first: an HTTP server cancels the request context
+// of a connection whose write failed, so a timed-out write must not be
+// reported as a gone peer.
+func (a *Admitted) WriteContext(ctx context.Context, write func([]byte) error) error {
+	if a == nil || ctx == nil || write == nil {
 		return ErrInvalid
 	}
 	s := a.staged
@@ -955,6 +1147,8 @@ func (a *Admitted) Write(write func([]byte) error) error {
 	f.state.RUnlock()
 	var refused error
 	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		refused = ErrCancelled
 	case closed:
 		refused = ErrNotServing
 	case !f.cfg.Clock().Before(s.info.Deadline):
@@ -969,12 +1163,28 @@ func (a *Admitted) Write(write func([]byte) error) error {
 	err := write(s.bytes)
 	event := Event{Kind: EventWriteEnd, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest}
 	if err != nil {
-		event.Error = err.Error()
+		event.Detail = err.Error()
+		err, event.Error = classifyWrite(ctx, err)
 	} else {
 		f.bump(func(st *Stats) { st.Written++ })
 	}
 	f.trace(event)
 	return err
+}
+
+// classifyWrite maps a failed frame write to the error WriteContext returns
+// and the reason its write_end event reports (see WriteContext).
+func classifyWrite(ctx context.Context, err error) (error, string) {
+	var timeout net.Error
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout():
+		return fmt.Errorf("%w: %w", ErrExpired, err), Reason(ErrExpired)
+	case errors.Is(err, syscall.EPIPE), errors.Is(err, syscall.ECONNRESET), errors.Is(err, net.ErrClosed),
+		errors.Is(err, io.ErrClosedPipe), errors.Is(ctx.Err(), context.Canceled):
+		return fmt.Errorf("%w: %w", ErrCancelled, err), Reason(ErrCancelled)
+	default:
+		return err, ReasonWriteFailed
+	}
 }
 
 // Discard releases an admitted frame that will not be written.

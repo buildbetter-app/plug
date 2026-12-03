@@ -268,7 +268,7 @@ func TestCloseRefusesEveryLaterAdmissionCommitAndWrite(t *testing.T) {
 	if err := f.CheckCommit(ctx); !errors.Is(err, ErrNotServing) {
 		t.Fatalf("CheckCommit after Close = %v", err)
 	}
-	if err := f.Recover(ctx, nil); !errors.Is(err, ErrNotServing) {
+	if err := f.Recover(ctx, f.LatchEpoch(), nil); !errors.Is(err, ErrNotServing) {
 		t.Fatalf("Recover after Close = %v", err)
 	}
 	if err := f.BeginClose(ctx); !errors.Is(err, ErrNotServing) {
@@ -372,7 +372,7 @@ func TestRecoverInstallsDurableStopsAndClearsTheLatch(t *testing.T) {
 
 	// An invalid read-back refuses recovery, keeps the latch and releases
 	// the exclusive side.
-	if err := f.Recover(ctx, []StopRecord{{Key: key}}); !errors.Is(err, ErrInvalid) {
+	if err := f.Recover(ctx, f.LatchEpoch(), []StopRecord{{Key: key}}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("Recover with an invalid record = %v, want ErrInvalid", err)
 	}
 	if !f.Status().Latched {
@@ -383,7 +383,7 @@ func TestRecoverInstallsDurableStopsAndClearsTheLatch(t *testing.T) {
 	}
 
 	durable := stopRecord(key, "stop-recovered", 3)
-	if err := f.Recover(ctx, []StopRecord{durable}); err != nil {
+	if err := f.Recover(ctx, f.LatchEpoch(), []StopRecord{durable}); err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
 	if status := f.Status(); status.Latched || !f.Serving() || status.Denied != 1 {
@@ -427,11 +427,12 @@ func TestRecoverPublishesStopsTogetherWithTheLatchClear(t *testing.T) {
 	f, _ := newOpenFence(t, Config{})
 	key := CredentialKey("bearer-recovered-atomically")
 	latch(t, f)
+	epoch := f.LatchEpoch()
 
 	f.state.RLock()
 	recoverDone := make(chan error, 1)
 	go func() {
-		recoverDone <- f.Recover(context.Background(), []StopRecord{stopRecord(key, "stop-atomic", 1)})
+		recoverDone <- f.Recover(context.Background(), epoch, []StopRecord{stopRecord(key, "stop-atomic", 1)})
 	}()
 	// TryRLock fails once Recover's state update is queued.
 	deadline := time.Now().Add(testTimeout)
@@ -512,7 +513,7 @@ func TestLatchClosesAdmissionWithoutWaiting(t *testing.T) {
 	if _, err := f.BeginCommit(ctx, CommitIntent{Method: "bead.create"}); !errors.Is(err, ErrLatched) {
 		t.Fatalf("data BeginCommit after Latch = %v, want ErrLatched", err)
 	}
-	if err := f.Recover(ctx, nil); err != nil {
+	if err := f.Recover(ctx, f.LatchEpoch(), nil); err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
 	if !f.Serving() {

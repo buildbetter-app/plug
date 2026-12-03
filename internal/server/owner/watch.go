@@ -72,6 +72,12 @@ type WatchConfig struct {
 	MaxLag               time.Duration
 	Coalesce             time.Duration
 	PageLimit            int
+	// SessionTTL bounds the watch session of a credential whose provider
+	// reports no expiry: the session, and every watch opened under it, ends
+	// after SessionTTL without an admission of the credential. Zero selects
+	// DefaultSessionTTL; it may shorten, never widen, that ceiling. A
+	// credential's reported expiry bounds its session instead.
+	SessionTTL time.Duration
 }
 
 // Watch is the owner's watch transport, an authzrpc.HostExtension. BindHost
@@ -84,10 +90,16 @@ type WatchConfig struct {
 //
 // A watch session is bound to the authenticated bearer credential: its
 // identity is derived from the credential's stop key and its lifetime is the
-// transport's lifetime. Every open, poll and queued-frame delivery rechecks
-// that the owner serves and that the credential's key is not stopped, so a
-// stopped credential's watches close within one coalescing window, and the
-// fence refuses any frame of a stopped key at admission.
+// credential's (session.go). It ends at the credential's reported expiry,
+// after SessionTTL without an admission when no expiry is reported, at the
+// first definitive refusal of the credential's re-admission, or when the
+// transport closes, and every watch opened under it then closes, attached or
+// not. Every open, poll and queued-frame delivery rechecks that the owner
+// serves and that the credential's key is not stopped, so a stopped
+// credential's watches close within one coalescing window, and the fence
+// refuses any frame of a stopped key at admission. Every frame re-admits the
+// stream's bearer before it is staged and is bound to the credential's
+// reported expiry.
 //
 // The watch path only reads: Store.Meta (a plain SELECT on SQLite) and
 // Store.Read and Store.Health (read-only transactions), for the event scan
@@ -112,6 +124,10 @@ type Watch struct {
 	manager   *watch.Manager
 	adapter   *watchhttp.Adapter
 	admission *authn.Authenticator
+
+	// sessions are the live credential sessions by credential key.
+	sessionMu sync.Mutex
+	sessions  map[publication.Key]*credentialSession
 }
 
 var _ authzrpc.HostExtension = (*Watch)(nil)
@@ -122,6 +138,9 @@ var _ authzrpc.HostExtension = (*Watch)(nil)
 func NewWatch(config WatchConfig) (*Watch, error) {
 	if config.CursorKey != nil && len(config.CursorKey) < minWatchCursorKey {
 		return nil, errors.New("owner: a watch cursor key needs at least 32 bytes")
+	}
+	if config.SessionTTL < 0 || config.SessionTTL > DefaultSessionTTL {
+		return nil, errors.New("owner: a watch session TTL must be between zero and five minutes")
 	}
 	return newWatch(config), nil
 }
@@ -134,8 +153,11 @@ func newWatch(config WatchConfig) *Watch {
 	} else {
 		config.CursorKey = append([]byte(nil), config.CursorKey...)
 	}
+	if config.SessionTTL == 0 {
+		config.SessionTTL = DefaultSessionTTL
+	}
 	lifetime, stop := context.WithCancel(context.Background())
-	return &Watch{config: config, lifetime: lifetime, stop: stop}
+	return &Watch{config: config, lifetime: lifetime, stop: stop, sessions: map[publication.Key]*credentialSession{}}
 }
 
 // HostWatchConfig completes config for a watch on host. An unset cursor key
@@ -243,8 +265,8 @@ func (w *Watch) BindHost(_ context.Context, binding *authzrpc.HostBinding) error
 	return nil
 }
 
-// Close ends the transport lifetime: every open watch closes and every stream
-// ends. Opens and attaches are refused afterwards.
+// Close ends the transport lifetime: every credential session and open watch
+// closes and every stream ends. Opens and attaches are refused afterwards.
 func (w *Watch) Close() error {
 	if w == nil {
 		return nil
@@ -253,6 +275,7 @@ func (w *Watch) Close() error {
 	w.closed = true
 	manager := w.manager
 	w.mu.Unlock()
+	w.closeSessions()
 	w.stop()
 	if manager != nil {
 		return manager.Close()
@@ -351,11 +374,8 @@ func watchError(err error) error {
 
 // streamAuthority returns nil while the owner serves and key is not stopped.
 func (o *Owner) streamAuthority(key publication.Key) error {
-	if !o.fence.Serving() {
-		if o.fence.Status().Latched {
-			return publication.ErrLatched
-		}
-		return publication.ErrNotServing
+	if err := o.admissionRefusal(); err != nil {
+		return err
 	}
 	if record, stopped := o.fence.Denied(key); stopped {
 		return &publication.StoppedError{Record: record}
@@ -623,19 +643,21 @@ func (o *Owner) watchTransport() *Watch {
 	return nil
 }
 
-// watchContext binds the trusted watch session of the request's single stop
-// key, so event.subscribe and bead.watch open on the transport lifetime and
-// event.unsubscribe and the stream attach find the same session. serveRPC
-// calls it after binding the stop key; it allocates no state, and the
-// session is used only by a dispatch that the composition's authenticator
-// admitted with the same bearer.
+// watchContext binds the trusted watch session of the request's bearer
+// credential, so event.subscribe and bead.watch open on the credential's
+// session lifetime (not the transport's) and event.unsubscribe and the stream
+// attach find the same session. serveRPC calls it after binding the bearer
+// (bearerCredential); the session is used only by a dispatch that the
+// composition's authenticator admitted with the same bearer, and that
+// admission reports the credential's expiry to the session before any watch
+// opens.
 func (o *Owner) watchContext(ctx context.Context) context.Context {
-	w := o.watchTransport()
+	credential := bearerCredentialFrom(ctx)
 	keys := publication.KeysFrom(ctx)
-	if w == nil || len(keys) != 1 {
+	if credential == nil || credential.session == nil || len(keys) != 1 || keys[0] != credential.key {
 		return ctx
 	}
-	return watchhttp.WithSession(ctx, watchSession(keys[0]), w.lifetime)
+	return watchhttp.WithSession(ctx, watchSession(credential.key), credential.session.ctx)
 }
 
 // mountWatch mounts the owner's watch stream on the public mux. Every frame
@@ -653,19 +675,25 @@ func (o *Owner) mountWatch(mux *http.ServeMux) {
 	mux.HandleFunc(WatchPath, func(rw http.ResponseWriter, r *http.Request) { o.serveWatch(w, rw, r) })
 }
 
-// serveWatch admits a stream only while the owner serves, for an unstopped
-// bearer credential that the composition's provider chain authenticates, and
-// for a subscription of that credential's session. It then streams through a
-// frameWriter, so every NDJSON frame is staged, admitted, written and flushed
-// through the fence. A frame refused at admission writes zero bytes and ends
-// the stream: a typed refusal when no frame reached the socket, otherwise an
-// aborted response. A stream whose authority ends (stop or owner close) is
-// aborted the same way.
+// serveWatch admits a stream only while the owner serves (a latched owner
+// refuses with the typed latched result), for an unstopped, unexpired bearer
+// credential that the composition's provider chain authenticates, and for a
+// subscription of that credential's session. It then streams through a
+// frameWriter, so every NDJSON frame re-admits the bearer and is staged,
+// admitted, written and flushed through the fence, bound to the credential's
+// reported expiry. A frame refused at re-admission or admission writes zero
+// bytes and ends the stream: a typed refusal when no frame reached the
+// socket, otherwise an aborted response. A stream whose authority ends (stop,
+// latch, owner close, or the end of the credential's session at its expiry,
+// idle TTL or a refused re-admission) is aborted the same way. A client that
+// goes away ends the stream with the reason "cancelled" and receives nothing
+// more. A refused attach of an expired or revoked credential ends its
+// session, so its unattached watches close too.
 func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if !o.fence.Serving() {
-		o.trace(publication.Event{Kind: EventRefusedNew, Route: RouteWatch, Error: publication.Reason(publication.ErrNotServing)})
-		o.refuse(rw, publication.ErrNotServing)
+	if err := o.admissionRefusal(); err != nil {
+		o.trace(publication.Event{Kind: EventRefusedNew, Route: RouteWatch, Connection: publication.ConnectionFrom(ctx), Error: publication.Reason(err)})
+		o.refuse(rw, err)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -693,7 +721,23 @@ func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 		err = authn.ErrUnauthenticated
 	}
 	if err != nil {
+		if presented && definitive(err) {
+			w.endSession(key, err)
+		}
 		o.refuseAdmission(rw, err)
+		return
+	}
+	credential := &bearerCredential{o: o, key: key, token: token, admission: w.admission, session: w.session(key)}
+	defer credential.release()
+	var reported *authn.Credential
+	if value, ok := identity.Credential(); ok {
+		reported = &value
+	}
+	credential.admitted(identity.Principal(), reported)
+	notAfter := credentialExpiry(reported)
+	if !notAfter.IsZero() && !o.clock().Before(notAfter) {
+		credential.session.end(authn.ErrTokenExpired)
+		o.refuseAdmission(rw, authn.ErrTokenExpired)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, watchhttp.DefaultMaxRequestBytes+1))
@@ -706,13 +750,13 @@ func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 	keys := []publication.Key{key}
 	ctx = publication.WithKeys(ctx, key)
 	ctx = watchhttp.WithPrincipal(ctx, identity.Principal())
-	ctx = watchhttp.WithSession(ctx, watchSession(key), w.lifetime)
+	ctx = watchhttp.WithSession(ctx, watchSession(key), credential.session.ctx)
 	request := r.Clone(ctx)
 	request.Body = io.NopCloser(bytes.NewReader(body))
 	request.ContentLength = int64(len(body))
 	frames := &frameWriter{
-		ctx: ctx, fence: o.fence, under: rw, header: http.Header{},
-		frame: publication.Frame{Route: RouteWatch, Connection: connection, Stream: subscription, Keys: keys},
+		owner: o, ctx: ctx, fence: o.fence, under: rw, header: http.Header{}, credential: credential,
+		frame: publication.Frame{Route: RouteWatch, Connection: connection, Stream: subscription, Keys: keys, NotAfter: notAfter},
 	}
 	o.trace(publication.Event{Kind: EventWatchAttach, Route: RouteWatch, Connection: connection, Stream: subscription, Keys: keys})
 	w.adapter.ServeHTTP(frames, request)
@@ -725,10 +769,20 @@ func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 	if reason == nil {
 		reason = o.streamAuthority(key)
 	}
-	o.trace(publication.Event{Kind: EventWatchEnd, Route: RouteWatch, Connection: connection, Stream: subscription, Sequence: frames.sequence, Keys: keys, Error: publication.Reason(reason)})
+	if reason == nil {
+		// The credential's session ended (its expiry, idle TTL or a refused
+		// re-admission), which closed the stream's watch.
+		reason = credential.session.err()
+	}
+	if reason == nil && errors.Is(ctx.Err(), context.Canceled) {
+		// The client went away while the stream waited for its next frame.
+		reason = publication.ErrCancelled
+	}
+	o.trace(publication.Event{Kind: EventWatchEnd, Route: RouteWatch, Connection: connection, Stream: subscription, Sequence: frames.sequence, Keys: keys, Error: endReason(reason)})
 	switch {
 	case !frames.committed && reason != nil:
-		// No byte reached the socket: answer only with the typed refusal.
+		// No byte reached the socket: answer only with the typed refusal,
+		// and with nothing at all when the client is gone (cancelled).
 		o.refuse(rw, reason)
 	case !frames.committed:
 		// The watch failed before its first frame (for example a retryable
@@ -737,7 +791,7 @@ func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 	case reason != nil:
 		// Admitted frames already reached the socket. Abort the response so
 		// the client observes a broken stream, never a clean end after a
-		// refused frame or a lost authority.
+		// refused or failed frame, a lost authority or a cancellation.
 		panic(http.ErrAbortHandler)
 	}
 }
@@ -778,25 +832,33 @@ func (o *Owner) refuseAdmission(w http.ResponseWriter, err error) {
 
 func (o *Owner) refuseWatchEnded(w http.ResponseWriter) {
 	typed := &model.Error{Message: "watch stream ended", Data: model.ErrorData{Code: "busy", Hint: "watch stream ended before its first frame; reopen the watch", Retryable: true}}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write(o.comp.RPC.TransportError(typed))
+	o.writeControl(w, http.StatusServiceUnavailable, typed)
 }
 
 // frameWriter is the http.ResponseWriter handed to the watch adapter, which
-// writes each NDJSON frame with exactly one Write. Each such Write is staged,
-// admitted and written through the publication fence, then flushed. The 200
-// status and stream headers are held until the first frame is admitted, so a
-// refused first frame leaves room for a typed refusal only. A refusal writes
-// zero bytes of the frame and fails every later Write. Non-200 answers (the
-// adapter's own 400, 401, 404 and 503 control responses) pass through as is.
-// It offers no Flush, Hijack or Unwrap path around the fence.
+// writes each NDJSON frame with exactly one Write. Each such Write re-admits
+// the stream's bearer through the provider chain and stop guards, then is
+// staged, admitted and written through the publication fence, bound to the
+// credential's reported expiry (Frame.NotAfter) and the stream request's
+// context, then flushed. The 200 status and stream headers are held until the
+// first frame is admitted, so a refused first frame leaves room for a typed
+// refusal only. A refusal or a failed write ends the stream: its error is
+// kept as the stream's end reason (for example "cancelled" when the client
+// went away, "token_expired" for a credential that expired, "expired" for a
+// write past the frame's lifetime) and fails every later Write. A stop, term
+// or latch refusal takes precedence over a size or capacity refusal at
+// staging. Non-200 answers (the adapter's own 400, 401, 404 and 503 control
+// responses) pass through as is. It offers no Flush, Hijack or Unwrap path
+// around the fence.
 type frameWriter struct {
+	owner *Owner
 	ctx   context.Context
 	fence *publication.Fence
 	under http.ResponseWriter
-	// frame is the binding template: route, connection, stream and keys.
+	// credential is the stream's bearer, re-admitted before each frame.
+	credential *bearerCredential
+	// frame is the binding template: route, connection, stream, keys and the
+	// credential's expiry reported at attach.
 	frame       publication.Frame
 	header      http.Header
 	status      int
@@ -839,18 +901,32 @@ func (f *frameWriter) Write(p []byte) (int, error) {
 	frame := f.frame
 	frame.Keys = append([]publication.Key(nil), f.frame.Keys...)
 	frame.Sequence, frame.Bytes = f.sequence, p
+	if f.credential != nil {
+		// The credential must still be admitted (unexpired, not revoked, not
+		// stopped) when its frame is staged; its latest reported expiry
+		// bounds the frame.
+		notAfter, err := f.credential.readmit(f.ctx)
+		if err != nil {
+			f.owner.trace(publication.Event{Kind: EventCredentialRefused, Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: frame.Keys, Error: endReason(err)})
+			f.refused = err
+			return 0, err
+		}
+		if !notAfter.IsZero() {
+			frame.NotAfter = notAfter
+		}
+	}
 	staged, err := f.fence.Stage(f.ctx, frame)
 	if err != nil {
-		f.refused = err
-		return 0, err
+		f.refused = f.owner.stageRefusal(frame, err)
+		return 0, f.refused
 	}
 	admitted, err := staged.Admit(f.ctx)
 	if err != nil {
-		f.refused = err
-		return 0, err
+		f.refused = f.owner.credentialExpired(frame.NotAfter, err)
+		return 0, f.refused
 	}
 	deadline := admitted.Info().Deadline
-	err = admitted.Write(func(payload []byte) error {
+	err = admitted.WriteContext(f.ctx, func(payload []byte) error {
 		// The frame's admitted lifetime bounds its socket write and flush
 		// (K2 finite write deadline), so a slow sink cannot hold the frame's
 		// reservation or the owner's close drain.
@@ -868,10 +944,12 @@ func (f *frameWriter) Write(p []byte) (int, error) {
 		return controller.Flush()
 	})
 	if err != nil {
-		if errors.Is(err, publication.ErrExpired) {
-			f.refused = err
-		}
-		return 0, err
+		// A refusal at write start (cancelled, expired, closed) wrote zero
+		// bytes; a failed write is classified (cancelled, expired, or the
+		// transport's own error). Either way the stream ends with this error
+		// as its reason.
+		f.refused = f.owner.credentialExpired(frame.NotAfter, err)
+		return 0, f.refused
 	}
 	return len(p), nil
 }
