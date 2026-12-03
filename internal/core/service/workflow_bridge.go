@@ -206,6 +206,9 @@ func (r *workflowCoreResolver) CheckWorkflowLifecycle(ctx context.Context, proje
 // The provider owns three internal states. Interpret each through the type's
 // compiled workflow before evaluating ordinary field and transition guards.
 func workflowTransition(e ontology.Effective, item workflowplugin.ItemView, slot ontology.Slot, authz bool) error {
+	if e.Edition2Mode() {
+		return workflowTransitionG(e, item, slot, authz)
+	}
 	var status string
 	var ok bool
 	switch item.Status {

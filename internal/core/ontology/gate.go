@@ -60,6 +60,9 @@ type GateDecision struct {
 // Gate returns a detached active gate definition. A caller cannot mutate a
 // compiled snapshot through Params.
 func (e Effective) Gate(kind string) (GateKind, bool) {
+	if e.Edition2Mode() && !e.LegacyGateIndicatorsEnabled() {
+		return GateKind{}, false
+	}
 	definition, ok := e.document.GateKinds[kind]
 	if !ok || definition.Archived {
 		return GateKind{}, false

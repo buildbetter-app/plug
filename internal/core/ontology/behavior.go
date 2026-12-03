@@ -142,6 +142,9 @@ func matchFieldGuard(g Guard, field Field, fields map[string]any) bool {
 // ReadyFieldsPass applies row-local equality guards on the claim transition.
 // The legacy format implicitly filtered its flag even without a claim guard.
 func (e Effective) ReadyFieldsPass(row BeadState) bool {
+	if e.Edition2Mode() {
+		return e.gReadyFieldsPass(row)
+	}
 	if e.LegacyContract() {
 		return historicalFlagPasses(row)
 	}
@@ -174,6 +177,9 @@ type sortValue struct {
 type ReadyTuple []sortValue
 
 func (e Effective) ReadyTuple(typ, id string, fields map[string]any, created time.Time) (ReadyTuple, []Violation) {
+	if e.Edition2Mode() {
+		return e.gReadyTuple(typ, id, fields, created)
+	}
 	t := e.document.Types[typ]
 	order := t.ReadyOrder
 	if len(order) == 0 {

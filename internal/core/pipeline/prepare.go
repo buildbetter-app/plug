@@ -15,6 +15,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/gatestate"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -143,6 +144,9 @@ type prepared struct {
 	checkpointReads   map[string]uint64
 	workflowHeadFence bool
 	readySort         readySortPlan
+	writer            *Writer
+	effectiveCache    map[string]ontology.Effective
+	emittedEvents     map[string][]string
 	claimOntology     port.Ontology
 	source            *SourcePublication
 	external          map[int]SourceOperation
@@ -249,7 +253,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 	if _, err := snapshot.observe(ctx, []driver.LockKey{driver.OntologySentinelLock, driver.PluginsSentinelLock}); err != nil {
 		return nil, err
 	}
-	p := &prepared{population: &w.population, snapshot: snapshot, writes: map[string]*pending{}, release: release, proposal: port.ProposedChange{RequestID: meta.IdempotencyKey, Principal: by, BaseRevision: *reader.Snapshot().At, DryRun: meta.DryRun, Meta: meta, Changes: []port.Change{}}, warnings: []model.Warning{}, allocatorCursors: map[string]uint64{}, allocatorSeen: map[string]bool{}, allocatorCounts: map[string]uint64{}, maxHierarchyDepth: w.cfg.hierarchyMaxDepth}
+	p := &prepared{writer: w, population: &w.population, snapshot: snapshot, writes: map[string]*pending{}, release: release, proposal: port.ProposedChange{RequestID: meta.IdempotencyKey, Principal: by, BaseRevision: *reader.Snapshot().At, DryRun: meta.DryRun, Meta: meta, Changes: []port.Change{}}, warnings: []model.Warning{}, allocatorCursors: map[string]uint64{}, allocatorSeen: map[string]bool{}, allocatorCounts: map[string]uint64{}, maxHierarchyDepth: w.cfg.hierarchyMaxDepth}
 	if meta.Scope != nil {
 		active, err := p.nodeIdentityEnabled(ctx, w)
 		if err != nil {
@@ -480,7 +484,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				current.doc.CreatedBy = &by
 				current.doc.UpdatedAt = &createdAt
 			}
-			if err = applyFields(current, c.Fields, setter); err != nil {
+			if err = applyFields(current, c.Fields, setter, p.effectiveOntology(current.doc.Project)); err != nil {
 				return nil, err
 			}
 			if c.TargetStatus != nil {
@@ -644,7 +648,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 						return nil, err
 					}
 				}
-				if err = applyFields(current, op.Patch.Fields, "request"); err != nil {
+				if err = applyFields(current, op.Patch.Fields, "request", p.effectiveOntology(current.doc.Project)); err != nil {
 					return nil, err
 				}
 			case model.OpClose:
@@ -721,8 +725,10 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					// protected gate state from the error.
 					break
 				}
+				linkEffective := p.effectiveOntology(current.doc.Project)
 				localParentChild := kind == "parent-child" && targetKind != model.LinkTargetExternal
-				if localParentChild && op.Kind == model.OpLink {
+				dagParentChild := isFormatGDAGParentChild(linkEffective)
+				if localParentChild && !dagParentChild && op.Kind == model.OpLink {
 					parent, e := HierarchyParent(current.doc)
 					if e != nil {
 						return nil, e
@@ -732,27 +738,9 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					}
 				}
 				// The endpoint is read, not written, unless another op targets it.
-				found := -1
-				conflictingKind := ""
-				for i, link := range current.doc.Links {
-					storedTargetKind, e := link.TargetKind.Normalized()
-					if e != nil {
-						return nil, failure("ontology_guard_failed", "invalid stored link target kind")
-					}
-					if storedTargetKind != targetKind || link.To.ID != to.ID {
-						continue
-					}
-					if link.Kind == kind {
-						found = i
-						continue
-					}
-					conflictingKind = link.Kind
-					// All dependency kinds share one typed endpoint identity (B07/B11).
-					// A type change requires an explicit unlink before the link;
-					// nonblocking kinds still retain their independent graph effects.
-					if op.Kind == model.OpLink {
-						return nil, failure("ontology_guard_failed", fmt.Sprintf("dependency endpoints already have link kind %s", link.Kind))
-					}
+				found, conflictingKind, pairErr := checkFormatGLinkPairUnique(linkEffective, current, kind, to, targetKind, op.Kind)
+				if pairErr != nil {
+					return nil, pairErr
 				}
 				if op.Kind == model.OpUnlink && found < 0 && conflictingKind != "" {
 					return nil, failure("not_found", "link of the requested kind does not exist")
@@ -827,7 +815,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 						current.doc.Links = append(current.doc.Links[:found], current.doc.Links[found+1:]...)
 					}
 				}
-				if localParentChild {
+				if localParentChild && !dagParentChild {
 					if op.Kind == model.OpLink {
 						parent, e := p.resolveParent(ctx, &to, scope, target.ID)
 						if e != nil {
@@ -1700,7 +1688,7 @@ func (p *pending) identityTransition() (old, next string, create, changed bool) 
 	return
 }
 
-func applyFields(p *pending, fields map[string]any, setter string) error {
+func applyFields(p *pending, fields map[string]any, setter string, effective ontology.Effective) error {
 	for name, value := range fields {
 		if name == "" || strings.ContainsAny(name, "./\x00") {
 			return failure("invalid_params", "field names must be nonempty unqualified keys")
@@ -1714,14 +1702,18 @@ func applyFields(p *pending, fields map[string]any, setter string) error {
 			p.setBy["name"] = setter
 			continue
 		}
-		if name == "labels" && p.doc.Name == "" {
+		if name == "labels" && p.doc.Name == "" && (!effective.Edition2Mode() || effective.GCompatibility() != nil) {
 			if err := setLabels(p, value, setter); err != nil {
 				return err
 			}
 			continue
 		}
 		if value == nil {
-			delete(p.doc.Fields, name)
+			if effective.Edition2Mode() && effective.GFieldNullable(p.doc.Type, name) {
+				p.doc.Fields[name] = nil
+			} else {
+				delete(p.doc.Fields, name)
+			}
 		} else {
 			p.doc.Fields[name] = value
 		}
@@ -1784,7 +1776,7 @@ func (p *prepared) patches(patches []port.Patch, owner string, owns []string) er
 			if err := decode(raw, &value); err != nil {
 				return failure("invalid_params", "mutator returned invalid JSON")
 			}
-			if err := applyFields(pending, map[string]any{name: value}, owner); err != nil {
+			if err := applyFields(pending, map[string]any{name: value}, owner, p.effectiveOntology(pending.doc.Project)); err != nil {
 				return err
 			}
 		}
@@ -1942,6 +1934,13 @@ func (w *Writer) checkLease(ctx context.Context, doc Document, by model.Principa
 
 func (w *Writer) claims(p *prepared, by model.PrincipalRef, meta model.WriteMeta) error {
 	stamp := w.cfg.now().UTC()
+	handled, err := w.applyFormatGEffects(p, by, meta, stamp)
+	if err != nil {
+		return err
+	}
+	if handled {
+		return p.refresh()
+	}
 	if err := w.lifecycleTimes(p, stamp); err != nil {
 		return err
 	}
@@ -2064,7 +2063,9 @@ func (p *prepared) graph(ctx context.Context) error {
 		p.graphPreserved = true
 		return nil
 	}
-	if docs == nil {
+	pureG := p.isPureFormatGWrite()
+	hasGEdges := p.hasFormatGStructuralEdges()
+	if docs == nil && !pureG && !hasGEdges {
 		indexed, err := p.observeIndexedGraphIncoming(ctx)
 		if err != nil {
 			return err
@@ -2094,6 +2095,17 @@ func (p *prepared) graph(ctx context.Context) error {
 		}
 	}
 
+	if pureG {
+		if err := p.detachFormatGDeletedEdges(ctx, docs); err != nil {
+			return err
+		}
+		if err := p.validateFormatGStructuralEdges(ctx, docs); err != nil {
+			return err
+		}
+		p.graphValidated, err = p.graphCoverageActive(ctx)
+		return err
+	}
+
 	// A deleted bead's outgoing edges would disappear silently; require explicit
 	// unlink operations first so the change log represents each removed edge.
 	for _, pending := range p.writes {
@@ -2103,6 +2115,11 @@ func (p *prepared) graph(ctx context.Context) error {
 	}
 	if err := ValidateGraphDocuments(ctx, docs); err != nil {
 		return err
+	}
+	if hasGEdges {
+		if err := p.validateFormatGStructuralEdges(ctx, docs); err != nil {
+			return err
+		}
 	}
 	p.graphValidated, err = p.graphCoverageActive(ctx)
 	return err

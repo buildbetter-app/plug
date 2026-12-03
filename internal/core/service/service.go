@@ -267,7 +267,7 @@ func (s *Service) apply(ctx context.Context, by model.PrincipalRef, method strin
 	if (method == "bead.claim" || method == "bead.claimNext") && (s.workflowOntologySource != nil || s.historicalOntology != nil) {
 		ctx = pipeline.WithClaimOntology(ctx, s.bindClaimOntology)
 	}
-	if method != "bead.close" && method != "bead.reopen" {
+	if method != "bead.close" && method != "bead.reopen" && method != NodeTransitionMethod {
 		meta.TargetStatus = nil
 	}
 	source := s.source.Load()
@@ -1009,6 +1009,12 @@ func (s *Service) ClaimNextWithOutcome(ctx context.Context, by model.PrincipalRe
 					}
 				}
 				out, claimErr = s.ClaimWithOutcome(candidateCtx, by, claimRequest, candidateMeta)
+			} else if eff := s.ontology.effective(req.Project); eff.Edition2Mode() && eff.GCompatibility() == nil {
+				if q, ok := eff.Edition2G().Queues["ready"]; ok && q.Consumers.Claim != nil && q.Consumers.Claim.Action != "" {
+					out, claimErr = s.TransitionWithOutcome(ctx, by, TransitionRequest{ID: claimRequest.ID, Action: q.Consumers.Claim.Action}, candidateMeta)
+				} else {
+					out, claimErr = s.claimWithMethod(ctx, by, claimRequest, candidateMeta, true, "bead.claimNext")
+				}
 			} else {
 				out, claimErr = s.claimWithMethod(ctx, by, claimRequest, candidateMeta, true, "bead.claimNext")
 			}

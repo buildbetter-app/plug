@@ -453,6 +453,9 @@ func readOntologySource(ctx context.Context, reader ontologyRecordReader, locate
 }
 
 func compileOntologyRecord(ctx context.Context, reader ontologyRecordReader, row *driver.Record) (ontology.Snapshot, error) {
+	if snapshot, isG, err := compileFormatGEnvelopeRecord(row.Body); isG {
+		return snapshot, err
+	}
 	source, err := DecodeOntologySource(row.Body)
 	if err != nil {
 		return ontology.Snapshot{}, failure("invalid_params", "unsupported protected ontology source")

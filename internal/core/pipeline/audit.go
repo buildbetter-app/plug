@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -59,7 +60,7 @@ func (w *Writer) prepareAudit(ctx context.Context, p *prepared) error {
 			overlay = overlay || value.memory != nil && value.memory.Overlay != nil
 		}
 	}
-	if len(p.changed) == 0 || (!w.cfg.auditSet && p.release == nil && !gate && !ordinaryClose && !attachment && !overlay && len(p.memberships) == 0 && len(p.closes) == 0) {
+	if len(p.changed) == 0 || (!w.cfg.auditSet && p.release == nil && !gate && !ordinaryClose && !attachment && !overlay && len(p.memberships) == 0 && len(p.closes) == 0 && len(p.emittedEvents) == 0) {
 		return nil
 	}
 	coreRecovery := p.release != nil && p.release.reclaim
@@ -107,33 +108,19 @@ func (w *Writer) prepareAudit(ctx context.Context, p *prepared) error {
 	if len(blockers) == 0 {
 		return nil
 	}
-	graph, err := p.auditGraph(ctx)
+	edges, overflow, err := p.auditConditionalEdges(ctx, blockers)
 	if err != nil {
 		return err
-	}
-	edges := map[string][]auditDependent{}
-	for id, row := range graph {
-		seen := map[string]bool{}
-		for _, link := range row.doc.Links {
-			if link.TargetKind == model.LinkTargetExternal || link.Kind != "conditional-blocks" || !blockers[link.To.ID] {
-				continue
-			}
-			if !link.To.IsID() || !link.To.Branch.IsZero() || seen[link.To.ID] || id == link.To.ID {
-				return failure("invalid_params", "invalid affected conditional edge")
-			}
-			seen[link.To.ID] = true
-			// Query guards the predicate, including misses/inserts. Point reads
-			// also guard the exact membership image and its source revision.
-			if _, err := p.snapshot.Get(ctx, []model.Ref{row.ref}); err != nil {
-				return err
-			}
-			edges[link.To.ID] = append(edges[link.To.ID], auditDependent{row.ref, row.revision})
-		}
 	}
 	count := len(p.changed)
 	ids := make([]string, 0, len(edges))
 	for id := range edges {
 		ids = append(ids, id)
+	}
+	for id := range overflow {
+		if _, exists := edges[id]; !exists {
+			ids = append(ids, id)
+		}
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
@@ -168,6 +155,9 @@ func (w *Writer) prepareAudit(ctx context.Context, p *prepared) error {
 		if method != "bead.close" && method != "bead.cancel" || method == "bead.close" && ((decision.After.Category != "completed" && decision.After.Category != "done") || decision.After.Outcome != "success") || method == "bead.cancel" && decision.After.Category != "canceled" {
 			return failure("invalid_params", "unsatisfied terminal decision requires its trusted close or cancel slot")
 		}
+		if overflow[id] {
+			return failure("scope_too_large", "complete atomic event plan exceeds 1000 descriptors")
+		}
 		dependents := edges[id]
 		sort.Slice(dependents, func(i, j int) bool { return dependents[i].ref.ID < dependents[j].ref.ID })
 		count += len(dependents)
@@ -177,6 +167,109 @@ func (w *Writer) prepareAudit(ctx context.Context, p *prepared) error {
 		p.audit.transitions[id] = auditTransition{decision, dependents}
 	}
 	return nil
+}
+
+// auditConditionalEdges locates incoming conditional-blocks dependents of the
+// status-changed blockers. When the storage driver supports indexed
+// InverseSourceLinks, it queries only the affected blockers directly so stores
+// exceeding 20,000 total beads never hit auditScanLimit on ordinary status
+// transitions. Legacy drivers without InverseSourceLinks retain auditGraph.
+func (p *prepared) auditConditionalEdges(ctx context.Context, blockers map[string]bool) (map[string][]auditDependent, map[string]bool, error) {
+	blockerIDs := make([]string, 0, len(blockers))
+	for id := range blockers {
+		blockerIDs = append(blockerIDs, id)
+	}
+	sort.Strings(blockerIDs)
+	excluded := make([]model.Ref, 0, len(p.writes))
+	for _, pending := range p.writes {
+		if pending.kind == "memory" {
+			continue
+		}
+		excluded = append(excluded, pending.ref)
+	}
+	sort.Slice(excluded, func(i, j int) bool { return excluded[i].ID < excluded[j].ID })
+
+	edges := map[string][]auditDependent{}
+	overflow := map[string]bool{}
+	indexedSupported := true
+	kinds := []driver.IncomingLinkKind{driver.IncomingLinkConditionalBlocks}
+	queryLimit := model.MaxChangesetEvents + 1
+	if queryLimit > driver.SourceLinkMaxLimit {
+		queryLimit = driver.SourceLinkMaxLimit
+	}
+	for _, bid := range blockerIDs {
+		targetRef := model.RefByID(bid, model.Natural64(0))
+		rows, more, err := p.snapshot.InverseSourceLinks(ctx, []model.Ref{targetRef}, kinds, excluded, queryLimit)
+		if errors.Is(err, driver.ErrUnsupported) {
+			indexedSupported = false
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if more {
+			overflow[bid] = true
+		}
+		for _, record := range rows {
+			doc, err := DecodeDocument(record.Body)
+			if err != nil || doc.ID != record.Ref.ID || !record.Ref.IsID() || !record.Ref.Branch.IsZero() || record.Kind != "bead" {
+				return nil, nil, failure("internal_error", "invalid bead in conditional edge snapshot")
+			}
+			seen := map[string]bool{}
+			for _, link := range doc.Links {
+				if link.TargetKind == model.LinkTargetExternal || link.Kind != "conditional-blocks" || link.To.ID != bid {
+					continue
+				}
+				if !link.To.IsID() || !link.To.Branch.IsZero() || seen[link.To.ID] || doc.ID == link.To.ID {
+					return nil, nil, failure("invalid_params", "invalid affected conditional edge")
+				}
+				seen[link.To.ID] = true
+				edges[bid] = append(edges[bid], auditDependent{record.Ref, record.Revision})
+			}
+		}
+	}
+	if indexedSupported {
+		// Merge in-flight writes (not deleted) for same-batch conditional-blocks edges.
+		for id, pending := range p.writes {
+			if pending.kind == "memory" || pending.deleted {
+				continue
+			}
+			seen := map[string]bool{}
+			for _, link := range pending.doc.Links {
+				if link.TargetKind == model.LinkTargetExternal || link.Kind != "conditional-blocks" || !blockers[link.To.ID] {
+					continue
+				}
+				if !link.To.IsID() || !link.To.Branch.IsZero() || seen[link.To.ID] || id == link.To.ID {
+					return nil, nil, failure("invalid_params", "invalid affected conditional edge")
+				}
+				seen[link.To.ID] = true
+				edges[link.To.ID] = append(edges[link.To.ID], auditDependent{pending.ref, pending.revision})
+			}
+		}
+		return edges, overflow, nil
+	}
+
+	graph, err := p.auditGraph(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for id, row := range graph {
+		seen := map[string]bool{}
+		for _, link := range row.doc.Links {
+			if link.TargetKind == model.LinkTargetExternal || link.Kind != "conditional-blocks" || !blockers[link.To.ID] {
+				continue
+			}
+			if !link.To.IsID() || !link.To.Branch.IsZero() || seen[link.To.ID] || id == link.To.ID {
+				return nil, nil, failure("invalid_params", "invalid affected conditional edge")
+			}
+			seen[link.To.ID] = true
+			if _, err := p.snapshot.Get(ctx, []model.Ref{row.ref}); err != nil {
+				return nil, nil, err
+			}
+			edges[link.To.ID] = append(edges[link.To.ID], auditDependent{row.ref, row.revision})
+		}
+	}
+	return edges, nil, nil
 }
 
 type auditRow struct {
@@ -331,6 +424,13 @@ func (p *prepared) ordinaryEvent(pending *pending, op model.OpKind) (model.Durab
 		method := p.lifecycleMethod(pending)
 		if event, ok := map[string]model.DurableEventType{"bead.claim": model.EventBeadClaimed, "bead.claimNext": model.EventBeadClaimed, "bead.close": model.EventBeadClosed, "bead.fail": model.EventBeadFailed, "bead.cancel": model.EventBeadCanceled, "bead.reopen": model.EventBeadReopened, "bead.defer": model.EventBeadDeferred}[method]; ok {
 			return event, nil
+		}
+		if pending != nil && len(p.emittedEvents[pending.ref.ID]) > 0 {
+			for _, name := range p.emittedEvents[pending.ref.ID] {
+				if event, ok := validEmittedDurableEvent(name); ok {
+					return event, nil
+				}
+			}
 		}
 	}
 	if pending != nil && pending.kind == "memory" {

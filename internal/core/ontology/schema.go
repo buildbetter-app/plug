@@ -10,6 +10,9 @@ import (
 // links and other core record data belong to their own schemas. A target status
 // adds fields_required guards for that target to the field requirements.
 func (e Effective) Schema(typ, status string) (map[string]any, []Violation) {
+	if e.Edition2Mode() {
+		return e.gSchema(typ, status)
+	}
 	t, ok := e.document.Types[typ]
 	if !ok || t.Archived {
 		return nil, invalid("type", "unknown or archived type")
@@ -170,6 +173,9 @@ func (e Effective) CheckInputEncoding(fields map[string]any) []Violation {
 }
 
 func (e Effective) CheckStoredFields(typ string, fields map[string]any, revision model.Revision) []Violation {
+	if e.Edition2Mode() {
+		return e.gCheckStoredFields(typ, fields, revision)
+	}
 	if e.BeforeFieldMigration(revision) {
 		return checkHistoricalFields(fields)
 	}
@@ -185,6 +191,9 @@ func (e Effective) CheckStoredFields(typ string, fields map[string]any, revision
 // plugin-owned fields are populated later by their mutators. The ordinary
 // Writer still validates the complete post-mutation image and transition guards.
 func (e Effective) CreationFields(typ string, fields map[string]any, target *string) (map[string]any, []Violation) {
+	if e.Edition2Mode() {
+		return e.gCreationFields(typ, fields, target)
+	}
 	if _, ok := e.CreateStatus(typ, target); !ok {
 		return nil, invalid("targetStatus", "create target must name a declared nonterminal workflow status")
 	}
@@ -216,6 +225,9 @@ func (e Effective) CreationFields(typ string, fields map[string]any, target *str
 
 // DeclaresField tests a field against the compiled type without cloning the document.
 func (e Effective) DeclaresField(typ, name string) bool {
+	if e.Edition2Mode() {
+		return e.gDeclaresField(typ, name)
+	}
 	_, ok := e.document.Types[typ].Fields[name]
 	return ok
 }

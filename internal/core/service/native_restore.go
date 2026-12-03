@@ -92,6 +92,10 @@ func validateNativeRestoreRecords(records []driver.Record, marked bool) (workflo
 			if err = pipeline.ValidateDocumentEdges(doc, effective); err != nil {
 				break
 			}
+			if effective.Edition2Mode() {
+				err = restoreValidateG(effective, doc)
+				break
+			}
 			// Normalize a detached image so omitted historical defaults validate
 			// without changing archived bytes. Restoring an existing lifecycle
 			// status does not represent a create or a status transition.

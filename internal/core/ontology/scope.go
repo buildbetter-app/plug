@@ -19,6 +19,7 @@ type ScopeType struct {
 }
 type ScopeActivity struct {
 	StatusCategories []Category `json:"status_categories"`
+	StatusIn         []string   `json:"status_in,omitempty"`
 }
 type ScopeRelation struct {
 	SourceTypes      []string            `json:"source_types"`
@@ -48,6 +49,9 @@ func (b ScopeCardinality) Allows(count int) bool {
 // declaration. An auxiliary workflow link or a legacy project label supplies
 // no certified membership for a newly issued item.
 func (e Effective) CheckUnscopedCreation(typ string) error {
+	if e.Edition2Mode() {
+		return e.gCheckUnscopedCreation(typ)
+	}
 	for _, name := range keys(e.document.ScopeRelations) {
 		rel := e.document.ScopeRelations[name]
 		if rel.Archived || !slices.Contains(rel.SourceTypes, typ) {
@@ -244,6 +248,9 @@ func validateRelationIndexes(edge EdgeKind, indexes []EdgePropertyIndex, path st
 }
 
 func (e Effective) RequiresScopeCoverage() bool {
+	if e.Edition2Mode() {
+		return e.gRequiresScopeCoverage()
+	}
 	for _, r := range e.document.ScopeRelations {
 		if !r.Archived {
 			return true
@@ -271,6 +278,9 @@ func (s Snapshot) RequiresScopeCoverage() bool {
 // ScopeTypesForNode returns the declared selector keys for a node type.
 // A scope's selector key can differ from its node type.
 func (e Effective) ScopeTypesForNode(nodeType string) []string {
+	if e.Edition2Mode() {
+		return e.gScopeTypesForNode(nodeType)
+	}
 	var names []string
 	for key, scope := range e.document.ScopeTypes {
 		if !scope.Archived && scope.NodeType == nodeType {
@@ -282,6 +292,9 @@ func (e Effective) ScopeTypesForNode(nodeType string) []string {
 }
 
 func (e Effective) ScopeType(name string) (ScopeType, bool) {
+	if e.Edition2Mode() {
+		return e.gScopeType(name)
+	}
 	scope, ok := e.document.ScopeTypes[name]
 	scope.Active.StatusCategories = slices.Clone(scope.Active.StatusCategories)
 	return scope, ok && !scope.Archived
@@ -291,6 +304,9 @@ func (e Effective) ScopeType(name string) (ScopeType, bool) {
 // address. A declaration per source/target type pair does not guarantee a
 // unique relation for queries that span several source types.
 func (e Effective) UniqueScopeRelation(targetType string) (string, bool) {
+	if e.Edition2Mode() {
+		return e.gUniqueScopeRelation(targetType)
+	}
 	var name string
 	for key, relation := range e.document.ScopeRelations {
 		if relation.Archived || !slices.Contains(relation.TargetScopeTypes, targetType) {
@@ -305,6 +321,9 @@ func (e Effective) UniqueScopeRelation(targetType string) (string, bool) {
 }
 
 func (e Effective) ScopeRelation(name string) (ScopeRelation, bool) {
+	if e.Edition2Mode() {
+		return e.gScopeRelation(name)
+	}
 	relation, ok := e.document.ScopeRelations[name]
 	if !ok || relation.Archived {
 		return ScopeRelation{}, false
@@ -332,6 +351,9 @@ func (e Effective) ScopeRelation(name string) (ScopeRelation, bool) {
 // ActiveScope checks the selector's declared node type, workflow and category
 // on this effective ontology. The caller supplies the node's archive state.
 func (e Effective) ActiveScope(name, nodeType, status string) bool {
+	if e.Edition2Mode() {
+		return e.edition2G.ActiveScope(name, nodeType, status)
+	}
 	scope, ok := e.document.ScopeTypes[name]
 	return ok && e.AdmitsScopeNode(scope, nodeType, status)
 }
@@ -339,6 +361,9 @@ func (e Effective) ActiveScope(name, nodeType, status string) bool {
 // AdmitsScopeNode uses the target's workflow when the membership declaration
 // comes from a different overlay.
 func (e Effective) AdmitsScopeNode(scope ScopeType, nodeType, status string) bool {
+	if e.Edition2Mode() {
+		return e.gAdmitsScopeNode(scope, nodeType, status)
+	}
 	t := e.document.Types[nodeType]
 	w := e.document.Workflows[t.Workflow]
 	s, known := e.document.Statuses[status]

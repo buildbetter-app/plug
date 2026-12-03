@@ -348,9 +348,16 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		if (req.Scope == nil && row.doc.Project != project) || req.BeforeRevision != nil && compareNatural(row.record.Revision, *req.BeforeRevision) >= 0 {
 			continue
 		}
-		category, ok := s.ontology.effective(project).Category(state(row.doc).Status)
-		if !ok || !category.Completed() {
-			continue
+		eff := s.ontology.effective(project)
+		if eff.Edition2Mode() {
+			if !eff.GIsCompletedStatus(row.doc.Type, state(row.doc).Status) {
+				continue
+			}
+		} else {
+			category, ok := eff.Category(state(row.doc).Status)
+			if !ok || !category.Completed() {
+				continue
+			}
 		}
 		if !canRead(row) {
 			continue
@@ -392,8 +399,15 @@ func (s *Service) nextCompaction(ctx context.Context, by model.PrincipalRef, req
 		cursor, ok := graph[*req.AfterID]
 		cursorAt := time.Time{}
 		if ok && (req.Scope != nil || cursor.doc.Project == project) && canRead(cursor) {
-			category, known := s.ontology.effective(project).Category(state(cursor.doc).Status)
-			if known && category.Completed() {
+			eff := s.ontology.effective(project)
+			completed := false
+			if eff.Edition2Mode() {
+				completed = eff.GIsCompletedStatus(cursor.doc.Type, state(cursor.doc).Status)
+			} else {
+				category, known := eff.Category(state(cursor.doc).Status)
+				completed = known && category.Completed()
+			}
+			if completed {
 				if cursorAt, err = s.compactionClosedAt(ctx, by, r, cursor, scopeProject); err != nil {
 					return compactionCandidate{}, err
 				}
@@ -535,8 +549,14 @@ func (s *Service) compactionClosedAt(ctx context.Context, by model.PrincipalRef,
 		if scopeProject != "" && prior.doc.Name != "" {
 			project = scopeProject
 		}
-		category, ok := s.ontology.effective(project).Category(state(prior.doc).Status)
-		closed := ok && category.Completed()
+		eff := s.ontology.effective(project)
+		closed := false
+		if eff.Edition2Mode() {
+			closed = eff.GIsCompletedStatus(prior.doc.Type, state(prior.doc).Status)
+		} else {
+			category, ok := eff.Category(state(prior.doc).Status)
+			closed = ok && category.Completed()
+		}
 		if !closed {
 			closedAt = time.Time{}
 		} else if known && !wasClosed {

@@ -104,7 +104,14 @@ func (o *Ontology) noOpenChildren(parent pipeline.Document, graph map[string]sto
 		if !linked {
 			continue
 		}
-		category, known := o.effective(child.doc.Project).Category(state(child.doc).Status)
+		childEff := o.effective(child.doc.Project)
+		if childEff.Edition2Mode() {
+			if !childEff.GIsTerminalStatus(child.doc.Type, state(child.doc).Status) {
+				return false
+			}
+			continue
+		}
+		category, known := childEff.Category(state(child.doc).Status)
 		if !known || !category.Terminal() {
 			return false
 		}
@@ -145,7 +152,14 @@ func (o *Ontology) validateHierarchyParents(proposal port.ProposedChange, graph 
 			continue
 		}
 		doc := parent.doc
-		effective := o.effective(doc.Project).Document()
+		parentEff := o.effective(doc.Project)
+		if parentEff.Edition2Mode() {
+			if err := o.validateHierarchyParentsG(parentEff, doc, graph); err != nil {
+				return err
+			}
+			continue
+		}
+		effective := parentEff.Document()
 		typ, exists := effective.Types[doc.Type]
 		if !exists {
 			return failure("ontology_guard_failed", "parent workflow is unavailable")

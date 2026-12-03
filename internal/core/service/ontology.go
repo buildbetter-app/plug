@@ -179,6 +179,9 @@ func (o *Ontology) CloseSlots(project, beadType string) (string, string, bool) {
 // CloseStatuses extends selection without breaking existing omitted-slot hooks.
 func (o *Ontology) CloseStatuses(project, beadType string, requested *string) (string, string, bool) {
 	e := o.effective(project)
+	if e.Edition2Mode() {
+		return o.closeStatusesG(e, beadType, requested)
+	}
 	initial, hasInitial := e.InitialStatus(beadType)
 	target, hasTarget := e.LifecycleStatus(beadType, ontology.Close, requested)
 	return initial, target, hasInitial && hasTarget
@@ -187,6 +190,9 @@ func (o *Ontology) CloseStatuses(project, beadType string, requested *string) (s
 // CreateStatus is selection only. Ordered/final validation owns all guards.
 func (o *Ontology) CreateStatus(project, beadType string, requested *string) (string, bool) {
 	e := o.effective(project)
+	if e.Edition2Mode() {
+		return o.createStatusG(e, beadType, requested)
+	}
 	if requested != nil && e.Edition2Owns(beadType) {
 		// An owned type admits no create selector. Selection stays on its
 		// initial status so that the typed initial_status_required refusal
@@ -220,11 +226,16 @@ func operationMethod(proposal port.ProposedChange, change port.Change) string {
 	return proposal.Meta.Method
 }
 
-func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, _ port.SnapshotReader) ([]port.Patch, error) {
+func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, reader port.SnapshotReader) ([]port.Patch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if proposal.Meta.Method == ontology.TransitionMethod || proposal.Meta.Action != "" {
+		if len(proposal.Changes) == 1 && hasDocument(proposal.Changes[0].Before) {
+			if stored, err := decodeChangeDocument(proposal.Changes[0].Before, proposal.Changes[0]); err == nil && o.effective(stored.Project).Edition2Mode() {
+				return o.normalizeEdition2GTransition(ctx, proposal, reader)
+			}
+		}
 		return o.normalizeEdition2Transition(proposal)
 	}
 	if isGateMethod(proposal.Meta.Method) && proposal.Meta.GateAction == "" {
@@ -247,6 +258,14 @@ func (o *Ontology) Normalize(ctx context.Context, proposal port.ProposedChange, 
 		// The proposed image is decoded once. A malformed image keeps its
 		// edition-1 refusal at the same point as before.
 		doc, decodeErr := o.edition2ProposedDocument(change)
+		if decodeErr == nil && hasDocument(change.After) && o.effective(doc.Project).Edition2Mode() {
+			gPatches, err := o.normalizeFormatGChange(ctx, proposal, change, doc, lastClose[statusResource(change.Resource)] == i)
+			if err != nil {
+				return nil, err
+			}
+			patches = append(patches, gPatches...)
+			continue
+		}
 		if decodeErr == nil && hasDocument(change.After) && o.effective(doc.Project).Edition2Owns(doc.Type) {
 			// Owned types are lowered only by their layer: typed create
 			// defaults. Slot, gate and edition-1 input lowering never apply;
@@ -516,6 +535,13 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 			}
 		}
 	}
+	if !lifecycle && proposal.Meta.Method == ontology.TransitionMethod && len(proposal.Changes) == 1 && hasDocument(proposal.Changes[0].Before) {
+		if stored, decodeErr := decodeChangeDocument(proposal.Changes[0].Before, proposal.Changes[0]); decodeErr == nil {
+			if eff := o.effective(stored.Project); eff.Edition2Mode() && graphNeededForGTransition(eff, stored.Type, proposal.Meta.Action) {
+				lifecycle = true
+			}
+		}
+	}
 	var graph map[string]storedBead
 	graphNeeded, err := hierarchyGraphNeeded(proposal)
 	if err != nil {
@@ -577,6 +603,27 @@ func (o *Ontology) validate(ctx context.Context, proposal port.ProposedChange, r
 			}
 			v := nodeState(o.effective(old.Project), old)
 			before = &v
+		}
+		afterEff := o.effective(doc.Project)
+		if afterEff.Edition2Mode() || (before != nil && o.effective(before.Project).Edition2Mode()) {
+			effectiveMethod := method
+			closeSettlement := settlement
+			if proposal.Meta.Method == ontology.TransitionMethod {
+				effectiveMethod = ontology.TransitionMethod
+				closeSettlement = false
+			} else if change.Op.Kind == model.OpClose {
+				if proposal.Meta.Method != "tx.apply" && !(proposal.Meta.Method == "bead.close" && len(proposal.Changes) == 1) {
+					return failure("invalid_params", "close operation requires tx.apply or a single named close")
+				}
+				effectiveMethod = "bead.close"
+				single := proposal
+				single.Changes = []port.Change{change}
+				closeSettlement = o.closeSettlement(single)
+			}
+			if err := o.validateFormatGChange(ctx, proposal, change, before, after, doc, effectiveMethod, closeSettlement, graph, reader, createTargets); err != nil {
+				return err
+			}
+			continue
 		}
 		typed := o.edition2Governs(proposal, before, after)
 		facts := ontology.GuardFacts{SetBy: change.SetBy, TargetStatus: requestedStatus(proposal, change)}
@@ -757,6 +804,9 @@ func (o *Ontology) closeSettlement(p port.ProposedChange) bool {
 		if err != nil {
 			return false
 		}
+		if e := o.effective(before.Project); e.Edition2Mode() {
+			return o.closeSettlementG(e, p, c, before)
+		}
 		target, ok := o.effective(before.Project).LifecycleStatus(before.Type, ontology.Close, requestedStatus(p, c))
 		return ok && state(before).Status == target
 	}
@@ -771,9 +821,15 @@ func (o *Ontology) closeSettlement(p port.ProposedChange) bool {
 	if err != nil {
 		return false
 	}
-	target, ok := o.effective(before.Project).LifecycleStatus(before.Type, ontology.Close, requestedStatus(p, first))
-	if !ok || state(before).Status != target {
-		return false
+	if e := o.effective(before.Project); e.Edition2Mode() {
+		if !o.closeSettlementG(e, p, first, before) {
+			return false
+		}
+	} else {
+		target, ok := o.effective(before.Project).LifecycleStatus(before.Type, ontology.Close, requestedStatus(p, first))
+		if !ok || state(before).Status != target {
+			return false
+		}
 	}
 	if len(p.Changes) == 2 {
 		reason := p.Changes[1]

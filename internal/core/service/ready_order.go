@@ -123,6 +123,10 @@ func (rules *readyRules) Validate(ctx context.Context, p port.ProposedChange, r 
 	return err
 }
 
+func (rules *readyRules) EdgeOntology(project string) ontology.Effective {
+	return rules.ontology.EdgeOntology(project)
+}
+
 func (rules *readyRules) ReadySortKey(doc pipeline.Document, at time.Time) (int, int, bool, error) {
 	bucket, rank, known, err := rules.ontology.ReadySortKey(doc, at)
 	if rules.err != nil {
@@ -223,7 +227,20 @@ func readyOrderKeysFromStored(graph map[string]storedBead, now time.Time, effect
 			return nil, &model.Error{Message: "ready order requires persisted creation time", Data: model.ErrorData{Code: "internal_error", Details: map[string]any{"reason": "ready_creation_time_unavailable"}}}
 		}
 		if !effective.LegacyContract() {
-			tuple, problems := effective.ReadyTuple(row.doc.Type, id, row.doc.Fields, createdAt)
+			var tuple ontology.ReadyTuple
+			var problems []ontology.Violation
+			if effective.Edition2Mode() {
+				cat := effective.Edition2G()
+				t := cat.Types[row.doc.Type]
+				var order = resolveGQueueOrder(cat, cat.Queues["ready"], nil, row.doc.Type)
+				if t.ReadyOrder == nil && cat.Workflows[t.Workflow].ReadyOrder == nil && cat.Queues["ready"].Order == nil {
+					tuple, problems = effective.ReadyTuple(row.doc.Type, id, row.doc.Fields, createdAt)
+				} else {
+					tuple, problems = effective.GOrderTuple(order, row.doc.Type, id, row.doc.Fields, createdAt, now)
+				}
+			} else {
+				tuple, problems = effective.ReadyTuple(row.doc.Type, id, row.doc.Fields, createdAt)
+			}
 			if len(problems) != 0 {
 				return nil, failure("internal_error", "invalid persisted ready order field")
 			}

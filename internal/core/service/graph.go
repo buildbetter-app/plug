@@ -513,15 +513,29 @@ func (o *Ontology) readyAncestors(doc pipeline.Document, graph map[string]stored
 			return false, nil
 		}
 		status := state(row.doc).Status
-		category, known := o.effective(row.doc.Project).Category(status)
-		if !known || row.doc.Fields["blocked"] == true {
+		ancEff := o.effective(row.doc.Project)
+		var isKnown, isBacklog, isTerminal bool
+		if ancEff.Edition2Mode() {
+			_, isKnown = ancEff.Status(status)
+			if ancEff.GCompatibility() != nil {
+				c, ok := ancEff.Category(status)
+				isKnown, isBacklog, isTerminal = ok, c.Backlog(), c.Terminal()
+			} else {
+				isBacklog = ancEff.GStatusInSet(row.doc.Type, "backlog", status)
+				isTerminal = ancEff.GIsTerminalStatus(row.doc.Type, status)
+			}
+		} else {
+			category, known := ancEff.Category(status)
+			isKnown, isBacklog, isTerminal = known, category.Backlog(), category.Terminal()
+		}
+		if !isKnown || row.doc.Fields["blocked"] == true {
 			return false, nil
 		}
-		if category.Backlog() && !o.importedDeferredParentAllows(row.doc, status, doc.ID == subjectID) {
+		if isBacklog && !o.importedDeferredParentAllows(row.doc, status, doc.ID == subjectID) {
 			return false, nil
 		}
 		// Terminal ancestors' dependency links have no scheduling effect.
-		if !category.Terminal() {
+		if !isTerminal {
 			unblocked, err := o.noOpenBlockers(row.doc, graph)
 			if err != nil || !unblocked {
 				return unblocked, err

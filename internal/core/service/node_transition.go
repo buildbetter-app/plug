@@ -21,9 +21,10 @@ const NodeTransitionMethod = "node.transition"
 // the destination from the stored record, and only trusted host composition
 // supplies an obligation hook (TransitionWithObligations).
 type TransitionRequest struct {
-	ID     model.Ref
-	Action string
-	Expect []model.Precondition
+	ID           model.Ref
+	Action       string
+	TargetStatus *string
+	Expect       []model.Precondition
 }
 
 // TransitionWithOutcome dispatches req.Action on req.ID through the same
@@ -44,6 +45,7 @@ func (s *Service) TransitionWithOutcome(ctx context.Context, by model.PrincipalR
 		return port.WriteOutcome{}, failure("invalid_params", "node.transition requires an action")
 	}
 	meta.Action = req.Action
+	meta.TargetStatus = req.TargetStatus
 	cs := model.ChangeSet{Ops: []model.Op{{Kind: model.OpPatch, Patch: &model.PatchOp{Target: req.ID, Fields: map[string]any{}}}}, Expect: req.Expect}
 	return s.apply(ctx, by, NodeTransitionMethod, cs, meta, true)
 }
