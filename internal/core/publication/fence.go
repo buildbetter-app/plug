@@ -244,12 +244,16 @@ type Fence struct {
 	gate *gate
 
 	// state is written only while the exclusive side is held; the mutex
-	// makes lookups from authentication admission consistent.
+	// makes lookups from authentication admission consistent. Latch is the
+	// exception: it writes latched and latchEpoch without either side.
 	state   sync.RWMutex
 	phase   Phase
 	term    uint64
 	latched bool
-	denied  map[Key]StopRecord
+	// latchEpoch counts latches: every Latch call and every
+	// CommitTicket.Indeterminate advances it (see LatchEpoch).
+	latchEpoch uint64
+	denied     map[Key]StopRecord
 
 	capacity sync.Mutex
 	slots    int
@@ -329,6 +333,21 @@ func (f *Fence) Serving() bool {
 	return f.phase == PhaseOpen && !f.latched
 }
 
+// LatchEpoch returns the latch epoch, a monotone counter that every Latch
+// call and every CommitTicket.Indeterminate advances, whether or not
+// admission was already latched. An owner reads it before it reads the
+// durable state it recovers from and passes it to Recover or RecoverFrom,
+// which refuse to reopen admission if any latch was raised after that
+// read.
+func (f *Fence) LatchEpoch() uint64 {
+	if f == nil {
+		return 0
+	}
+	f.state.RLock()
+	defer f.state.RUnlock()
+	return f.latchEpoch
+}
+
 func (f *Fence) trace(event Event) {
 	if f.cfg.Tracer == nil {
 		return
@@ -404,6 +423,9 @@ type CommitTicket struct {
 	denies   []StopRecord
 	openTerm uint64
 	opening  []StopRecord
+	// latchEpoch and raised record the latch that Indeterminate set.
+	latchEpoch uint64
+	raised     bool
 }
 
 // BeginCommit waits at most PublicationBudget (and the context deadline) for
@@ -574,13 +596,32 @@ func (t *CommitTicket) Committed() {
 // released, so a Recorder orders them before every admission or commit that
 // observes them.
 func (t *CommitTicket) commit(transition func(*Fence) []Event) {
+	t.commitUnless(nil, transition)
+}
+
+// commitUnless is commit guarded by refuse, which runs under the state lock
+// before anything is installed. When refuse returns an event, the ticket
+// ends without installing its staged denies, term open or transition: that
+// event and an aborted event are reported before the exclusive side is
+// released, and commitUnless returns false. Otherwise it commits as commit
+// does and returns true.
+func (t *CommitTicket) commitUnless(refuse func(*Fence) *Event, transition func(*Fence) []Event) bool {
 	first, denies, openTerm, opening := t.finish()
 	if !first {
-		return
+		return false
 	}
 	f := t.fence
-	installed := make([]StopRecord, 0, len(opening)+len(denies))
 	f.state.Lock()
+	if refuse != nil {
+		if refusal := refuse(f); refusal != nil {
+			f.state.Unlock()
+			f.trace(*refusal)
+			f.trace(Event{Kind: EventAborted, Term: t.term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request})
+			f.release(t, nil)
+			return false
+		}
+	}
+	installed := make([]StopRecord, 0, len(opening)+len(denies))
 	install := func(record StopRecord) {
 		if _, exists := f.denied[record.Key]; exists {
 			return // denies are monotone: the first durable stop is kept
@@ -618,6 +659,7 @@ func (t *CommitTicket) commit(transition func(*Fence) []Event) {
 		s.Commits++
 		s.Denies += uint64(len(installed))
 	})
+	return true
 }
 
 // release records the ticket's exclusive hold and releases the side.
@@ -648,8 +690,10 @@ func (t *CommitTicket) Aborted() {
 }
 
 // Indeterminate latches data admission closed because COMMIT may have
-// entered with an unknown outcome, then releases the exclusive side. Only
-// Recover reopens admission, after the owner has read the durable outcome.
+// entered with an unknown outcome, advances the latch epoch, then releases
+// the exclusive side. Its staged denies and term open are dropped. Only
+// Recover or RecoverFrom reopens admission, after the owner has read the
+// durable outcome; LatchEpoch reports the epoch this call set.
 func (t *CommitTicket) Indeterminate(reason string) {
 	if t == nil {
 		return
@@ -659,18 +703,41 @@ func (t *CommitTicket) Indeterminate(reason string) {
 	}
 	f := t.fence
 	f.state.Lock()
+	raised := !f.latched
 	f.latched = true
+	f.latchEpoch++
+	epoch := f.latchEpoch
 	f.state.Unlock()
+	t.mu.Lock()
+	t.latchEpoch, t.raised = epoch, raised
+	t.mu.Unlock()
 	f.trace(Event{Kind: EventIndeterminate, Term: t.term, Keys: t.intent.Keys, Method: t.intent.Method, Stream: t.intent.Request, Error: reason})
 	f.release(t, nil)
+}
+
+// LatchEpoch reports the latch epoch that Indeterminate set on this ticket,
+// and whether that call raised the latch (data admission was not latched
+// before it). It returns zero and false when Indeterminate was not called.
+// An owner that resolves the unknown outcome may reopen admission with
+// RecoverFrom at this epoch only when this call raised the latch: an
+// earlier latch has a cause of its own that this outcome does not settle.
+func (t *CommitTicket) LatchEpoch() (uint64, bool) {
+	if t == nil {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.latchEpoch, t.raised
 }
 
 // Latch closes data admission and data commits at once (fail closed) after
 // a fault the owner cannot resolve locally, such as a publication that may
 // have committed outside the fence or a floor continuity fault. It takes
 // neither side of the boundary, so it never waits and cannot fail: a latch
-// only adds refusals. Frames admitted before it are still released, as after
-// a stop. Recover clears it.
+// only adds refusals. Every call advances the latch epoch, also while
+// admission is already latched, so a recovery read before it cannot clear
+// it. Frames admitted before it are still released, as after a stop.
+// Recover clears it.
 func (f *Fence) Latch(reason string) {
 	if f == nil {
 		return
@@ -678,6 +745,7 @@ func (f *Fence) Latch(reason string) {
 	f.state.Lock()
 	first := !f.latched
 	f.latched = true
+	f.latchEpoch++
 	term := f.term
 	f.state.Unlock()
 	if first {
@@ -685,22 +753,62 @@ func (f *Fence) Latch(reason string) {
 	}
 }
 
-// Recover installs the durable stops read back by the owner after an
-// indeterminate publication and clears the latch in the same state update,
-// so admission never reopens with an incomplete stop set.
-func (f *Fence) Recover(ctx context.Context, stops []StopRecord) error {
+// EventRecoverRefused reports a recovery that the fence refused under the
+// exclusive side because a latch was raised after the owner read its latch
+// epoch (Error is ReasonLatchEpochChanged): the fence installed nothing and
+// stays latched. An aborted event for the recovery follows it.
+const EventRecoverRefused = "recover_refused"
+
+// ReasonLatchEpochChanged is the Error of EventRecoverRefused.
+const ReasonLatchEpochChanged = "latch_epoch_changed"
+
+// Recover is RecoverFrom with the durable stops already read back.
+func (f *Fence) Recover(ctx context.Context, epoch uint64, stops []StopRecord) error {
+	stops = append([]StopRecord(nil), stops...)
+	return f.RecoverFrom(ctx, epoch, func(context.Context) ([]StopRecord, error) { return stops, nil })
+}
+
+// RecoverFrom reopens data admission after a latch (an indeterminate
+// publication or a fault). The owner reads epoch (LatchEpoch) before it
+// reads the durable state it recovers from. RecoverFrom takes the exclusive
+// side within PublicationBudget, calls read under it to read the durable
+// stops back while no fenced publication can commit, and installs them and
+// clears the latch in one state update, so admission never reopens with an
+// incomplete stop set. If the latch epoch is no longer epoch (a Latch or an
+// indeterminate commit happened after the owner's read, which may have
+// dropped a stop's staged deny or reported a fault the owner never
+// checked), it refuses: it installs nothing, stays latched, reports
+// EventRecoverRefused and returns ErrLatched. A read error or an invalid
+// record also refuses and keeps the latch. read must not call the fence.
+func (f *Fence) RecoverFrom(ctx context.Context, epoch uint64, read func(context.Context) ([]StopRecord, error)) error {
+	if f == nil || ctx == nil || read == nil {
+		return ErrInvalid
+	}
 	ticket, err := f.BeginCommit(ctx, CommitIntent{Control: true, Method: "owner.recover"})
 	if err != nil {
+		return err
+	}
+	stops, err := read(ctx)
+	if err != nil {
+		ticket.Aborted()
 		return err
 	}
 	if err := ticket.Deny(stops...); err != nil {
 		ticket.Aborted()
 		return err
 	}
-	ticket.commit(func(f *Fence) []Event {
+	recovered := ticket.commitUnless(func(f *Fence) *Event {
+		if f.latchEpoch == epoch {
+			return nil
+		}
+		return &Event{Kind: EventRecoverRefused, Term: f.term, Method: "owner.recover", Error: ReasonLatchEpochChanged}
+	}, func(f *Fence) []Event {
 		f.latched = false
 		return []Event{{Kind: EventLatchRecovered, Term: f.term}}
 	})
+	if !recovered {
+		return ErrLatched
+	}
 	return nil
 }
 

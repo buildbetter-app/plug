@@ -120,6 +120,12 @@ type hostOptions struct {
 	// after the stock ontology seed and before the owner is composed. It
 	// runs once per store (never on reopen or for a second owner).
 	prepare func(*host)
+	// tracer (TEST-ONLY, optional) receives every event the owner reports
+	// through its Config.Tracer (owner and fence events, not the store or
+	// floor client events) after the recorder has recorded it. It runs on
+	// the reporting goroutine, inside the fence where the fence reports a
+	// decision: a pause there holds that side of the fence.
+	tracer publication.Tracer
 }
 
 // host is one owner instance on one engine.
@@ -232,7 +238,7 @@ func (h *host) bind() {
 		Verifier:     h.floor.verifier(),
 		Binding:      owner.Binding{Installation: installation, Owner: h.opts.owner},
 		Fence:        fence,
-		Tracer:       h.recorder,
+		Tracer:       h.ownerTracer(),
 		FloorTimeout: h.opts.floorTimeout,
 		Issuers:      map[string]ed25519.PublicKey{"v1fence-issuer": h.issuer.Public().(ed25519.PublicKey)},
 		Hooks:        owner.Hooks{AfterAdmission: h.hooks.onAdmission},
@@ -371,4 +377,13 @@ func (h *host) journalCheckpoint() (uint64, json.RawMessage) {
 		h.t.Fatal(err)
 	}
 	return cp.Generation, json.RawMessage(cp.Payload)
+}
+
+// ownerTracer is the owner's tracer: the recorder, then the optional
+// TEST-ONLY hostOptions.tracer.
+func (h *host) ownerTracer() publication.Tracer {
+	if h.opts.tracer == nil {
+		return h.recorder
+	}
+	return publication.Tee{h.recorder, h.opts.tracer}
 }

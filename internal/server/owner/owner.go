@@ -309,25 +309,33 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	if err := local.matchFloor(o.cfg.Binding.Installation, lineage, current); err != nil {
 		return authorityfloor.TermReceipt{}, err
 	}
-	// The registry's term history must agree with the local journal: a
-	// registry behind it (restored, recreated) is a continuity fault, and a
-	// close the registry sealed but the local journal lacks (a lost close
-	// response) is reconciled only from the verified signed close.
-	if latest := local.latestTerm(); latest != nil {
-		switch registry := current.Current; {
-		case registry.Term < latest.Term:
-			return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's term %d is behind the local term %d", ErrContinuity, registry.Term, latest.Term)
-		case registry.Term == latest.Term && registry.Status == authorityfloor.StatusClosed && latest.Close == nil:
-			if registry.Sequence != latest.Sequence || registry.Chain != local.chain(o.cfg.Binding.Installation, lineage) ||
-				registry.Root != authorityfloor.FloorRoot(o.cfg.Binding.Installation, local.floorEntries()) || registry.Entries != len(local.Stops) {
-				return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's close of term %d does not bind the local final floor", ErrContinuity, registry.Term)
-			}
-			if err := o.journal.recordClose(ctx, registry); err != nil {
-				return authorityfloor.TermReceipt{}, err
-			}
-		case registry.Term > latest.Term && registry.Status != authorityfloor.StatusOpen:
-			return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's term %d is ahead of the local term %d", ErrContinuity, registry.Term, latest.Term)
+	// The registry's term history must agree with the local journal. A local
+	// journal without a term (a store never started, or restored from before
+	// its first start) counts as term 0. A registry behind the local term
+	// (restored, recreated) is a continuity fault. A close the registry
+	// sealed but the local journal lacks (a lost close response) is
+	// reconciled only from the verified signed close. A registry term ahead
+	// of the local term that is not open is a continuity fault: the local
+	// store lost that term's writes (for example a restore from before it).
+	// An open registry term goes on to the resume or ErrTermOpen path below.
+	latest := local.latestTerm()
+	var latestTerm uint64
+	if latest != nil {
+		latestTerm = latest.Term
+	}
+	switch registry := current.Current; {
+	case registry.Term < latestTerm:
+		return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's term %d is behind the local term %d", ErrContinuity, registry.Term, latestTerm)
+	case latest != nil && registry.Term == latest.Term && registry.Status == authorityfloor.StatusClosed && latest.Close == nil:
+		if registry.Sequence != latest.Sequence || registry.Chain != local.chain(o.cfg.Binding.Installation, lineage) ||
+			registry.Root != authorityfloor.FloorRoot(o.cfg.Binding.Installation, local.floorEntries()) || registry.Entries != len(local.Stops) {
+			return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's close of term %d does not bind the local final floor", ErrContinuity, registry.Term)
 		}
+		if err := o.journal.recordClose(ctx, registry); err != nil {
+			return authorityfloor.TermReceipt{}, err
+		}
+	case registry.Term > latestTerm && registry.Status != authorityfloor.StatusOpen:
+		return authorityfloor.TermReceipt{}, fmt.Errorf("%w: the registry's term %d is ahead of the local term %d", ErrContinuity, registry.Term, latestTerm)
 	}
 	predecessor := current.Current.Term
 	request := authorityfloor.OpenRequest{
@@ -335,13 +343,20 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 		Owner: o.cfg.Binding.Owner, Predecessor: predecessor,
 	}
 	if current.Current.Status == authorityfloor.StatusOpen {
-		// Only an interrupted open of this exact owner and term resumes (the
-		// identical operation replays its signed receipt). Any other open
-		// term is a live or unclean predecessor: the open below is still sent
-		// so the registry's atomic check refuses it (ErrTermOpen).
+		// Only an interrupted open of this exact owner instance and term
+		// resumes (the identical operation replays its signed receipt): the
+		// registry's open term carries this instance's open operation, and
+		// the local journal either lacks the term (the start record never
+		// landed) or holds it open under that same operation (the start
+		// record landed but its publication reported an unknown outcome).
+		// recordStart still refuses a record whose open receipt differs. Any
+		// other open term is a live or unclean predecessor: the open below is
+		// still sent so the registry's atomic check refuses it (ErrTermOpen).
 		resume := request
 		resume.Predecessor = predecessor - 1
-		if current.Current.Owner == request.Owner && current.Current.Operation == o.openOperation(resume) && !local.hasTerm(predecessor) {
+		entry := local.termEntry(predecessor)
+		resumable := entry == nil || entry.Close == nil && entry.Open.Operation == current.Current.Operation
+		if current.Current.Owner == request.Owner && current.Current.Operation == o.openOperation(resume) && resumable {
 			request = resume
 		}
 	}
@@ -439,30 +454,69 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 // Recover reopens data admission after an indeterminate publication (an
 // owner journal publication, or an ordinary commit whose result reported an
 // unknown outcome) or a floor continuity fault latched it. The operator
-// calls it only after making sure no uncertain native transaction can still
-// commit (for example the backend was terminated) and the floor was
-// reconciled. It reads the durable journal back, requires the verified
+// calls it only after making sure no uncertain native ordinary transaction
+// can still commit (for example the backend was terminated) and the floor
+// was reconciled; an uncertain owner journal transaction is drained here.
+//
+// It holds the single floor sender from the journal read through the fence
+// recovery (the same lock order as reconcile), so no floor append or
+// confirmation lands between its reads. It reads the fence's latch epoch
+// first, drains the journal's native lock (so no journal publication can
+// still commit), reads the durable journal back, and requires the verified
 // external floor to agree with it (every floor entry equals the local stop
-// at the same position; local entries beyond the floor are pending), and
-// installs the durable stops before clearing the latch (the fence reports
-// publication.EventLatchRecovered). On any disagreement it stays latched. A
-// recovered owner latches again on the next indeterminate publication.
+// at the same position; local entries beyond the floor are pending). The
+// fence then reads the journal again under its exclusive side, checks the
+// same agreement, and installs the durable stops before clearing the latch
+// (the fence reports publication.EventLatchRecovered).
+//
+// A latch raised after the epoch read (an indeterminate commit, whose
+// staged deny the first read may lack, or another fault) makes the fence
+// refuse: Recover stays latched and returns publication.ErrLatched. Every
+// continuity disagreement latches admission (fail closed) and returns
+// ErrContinuity. Any other failure leaves the latch as it is. A recovered
+// owner latches again on the next indeterminate publication.
 func (o *Owner) Recover(ctx context.Context) error {
 	o.mu.Lock()
-	phase, lineage := o.phase, o.lineage
+	phase, lineage, term := o.phase, o.lineage, o.term
 	o.mu.Unlock()
 	if phase != "open" {
 		return ErrNotStarted
+	}
+	o.send.Lock()
+	defer o.send.Unlock()
+	epoch := o.fence.LatchEpoch()
+	if err := o.journal.drain(ctx); err != nil {
+		return err
 	}
 	local, err := o.journal.load(ctx)
 	if err != nil {
 		return err
 	}
 	floor, err := o.readFloor(ctx, lineage)
-	if err != nil {
-		return err
+	if err == nil {
+		err = o.recoverable(term, local, floor)
 	}
-	if floor.Current.Term != o.term.Term || floor.Current.Status != authorityfloor.StatusOpen || floor.Current.Owner != o.cfg.Binding.Owner {
+	if err != nil {
+		return o.recoverFault(err)
+	}
+	return o.fence.RecoverFrom(ctx, epoch, func(ctx context.Context) ([]publication.StopRecord, error) {
+		current, err := o.journal.load(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := o.recoverable(term, current, floor); err != nil {
+			return nil, o.recoverFault(err)
+		}
+		return current.stopRecords(), nil
+	})
+}
+
+// recoverable reports whether the verified external floor agrees with the
+// local journal for recovering term: the registry's open term is this
+// owner's term, every floor entry equals the local stop at the same
+// position, and every locally confirmed stop is on the floor.
+func (o *Owner) recoverable(term authorityfloor.TermReceipt, local journalState, floor authorityfloor.State) error {
+	if floor.Current.Term != term.Term || floor.Current.Status != authorityfloor.StatusOpen || floor.Current.Owner != o.cfg.Binding.Owner {
 		return fmt.Errorf("%w: the registry's open term is not this owner's term", ErrContinuity)
 	}
 	if len(floor.Entries) > len(local.Stops) {
@@ -482,7 +536,17 @@ func (o *Owner) Recover(ctx context.Context) error {
 			return fmt.Errorf("%w: floor entry %d differs from the local journal", ErrContinuity, i)
 		}
 	}
-	return o.fence.Recover(ctx, local.stopRecords())
+	return nil
+}
+
+// recoverFault latches admission closed when Recover found a continuity
+// fault, so a recovery attempt never leaves admission open against a floor
+// it refuses, and returns err.
+func (o *Owner) recoverFault(err error) error {
+	if errors.Is(err, ErrContinuity) {
+		o.fence.Latch("recover: " + err.Error())
+	}
+	return err
 }
 
 // checkCheckpointOwnership refuses start, before the journal publishes
