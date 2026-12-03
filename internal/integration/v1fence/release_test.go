@@ -2,10 +2,12 @@ package v1fence_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +22,8 @@ import (
 // releaseRecord is the evidence for one public response released through the
 // fence: the staged binding, engine samples taken at the staged point (after
 // the domain call, before admission) and after the client read the bytes,
-// and the trace window from stage to write_end.
+// the trace window from stage to write_end, and the JSON-RPC result or watch
+// event the case asserted on the released bytes.
 type releaseRecord struct {
 	Case        string                `json:"case"`
 	Frame       publication.FrameInfo `json:"frame"`
@@ -33,6 +36,7 @@ type releaseRecord struct {
 	Window      []publication.Event   `json:"window"`
 	AdmitWaitNS int64                 `json:"admitWaitNanos"`
 	Status      int                   `json:"status"`
+	Outcome     string                `json:"outcome"`
 }
 
 // stagedSampler samples the engine at the first staged frame that matches.
@@ -109,11 +113,112 @@ func measure(t *testing.T, h *host, recorder *publication.Recorder, name string,
 	return record
 }
 
-func rpcCase(c *conn, token, label, method string, params, meta map[string]any) func() (string, string, int) {
+// rpcCase returns measure's call for one JSON-RPC request and the
+// socket-observed call it fills in. measure checks only the release (HTTP
+// status, bytes and trace window); a JSON-RPC error is HTTP 200 and is
+// released exactly like a result, so each case asserts its JSON-RPC outcome
+// on the returned call.
+func rpcCase(c *conn, token, label, method string, params, meta map[string]any) (func() (string, string, int), *wireCall) {
+	call := &wireCall{}
 	return func() (string, string, int) {
-		call := c.call(token, label, method, params, meta)
+		*call = c.call(token, label, method, params, meta)
 		return call.BodySHA256, call.Connection, call.Status
+	}, call
+}
+
+// receiptRef asserts a write receipt with exactly one ref and returns its
+// id.
+func receiptRef(t *testing.T, name string, call wireCall) string {
+	t.Helper()
+	var receipt struct {
+		Results []struct {
+			Ref struct {
+				ID string `json:"id"`
+			} `json:"ref"`
+		} `json:"results"`
 	}
+	if call.Status != http.StatusOK || call.Reply.Error != nil || json.Unmarshal(call.Reply.Result, &receipt) != nil || len(receipt.Results) != 1 || receipt.Results[0].Ref.ID == "" {
+		t.Fatalf("%s: want a write receipt with one ref, got %s", name, describe(call))
+	}
+	return receipt.Results[0].Ref.ID
+}
+
+// pageIDs asserts a Q4 page result and returns its item ids.
+func pageIDs(t *testing.T, name string, call wireCall) []string {
+	t.Helper()
+	var page struct {
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	if call.Reply.Error != nil || json.Unmarshal(call.Reply.Result, &page) != nil || page.Items == nil {
+		t.Errorf("%s: want a page result, got %s", name, describe(call))
+		return nil
+	}
+	ids := make([]string, 0, len(page.Items))
+	for _, item := range page.Items {
+		ids = append(ids, item.ID)
+	}
+	return ids
+}
+
+// claimRef returns the ref id of a Q5 claim, or "" for a result of exactly
+// null. A JSON-RPC error, a missing result or a claim without exactly one
+// ref fails the test.
+func claimRef(t *testing.T, name string, call wireCall) string {
+	t.Helper()
+	if call.Status != http.StatusOK || call.Reply.Error != nil || len(call.Reply.Result) == 0 {
+		t.Fatalf("%s: want a claim or null, got %s", name, describe(call))
+	}
+	if string(call.Reply.Result) == "null" {
+		return ""
+	}
+	var claim struct {
+		Results []struct {
+			Ref struct {
+				ID string `json:"id"`
+			} `json:"ref"`
+		} `json:"results"`
+	}
+	if json.Unmarshal(call.Reply.Result, &claim) != nil || len(claim.Results) != 1 || claim.Results[0].Ref.ID == "" {
+		t.Fatalf("%s: want a claim with one ref, got %s", name, describe(call))
+	}
+	return claim.Results[0].Ref.ID
+}
+
+// watchedEvent reports whether a watch frame carries, in a watch.delta, the
+// bead.created event of bead id with title.
+func watchedEvent(frame []byte, id, title string) error {
+	var decoded struct {
+		Events []struct {
+			Type    string `json:"type"`
+			Details struct {
+				Events []struct {
+					Type  string `json:"type"`
+					After struct {
+						ID     string `json:"id"`
+						Fields struct {
+							Title string `json:"title"`
+						} `json:"fields"`
+					} `json:"after"`
+				} `json:"events"`
+			} `json:"details"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(frame, &decoded); err != nil {
+		return fmt.Errorf("decode the frame: %w", err)
+	}
+	for _, control := range decoded.Events {
+		if control.Type != "watch.delta" {
+			continue
+		}
+		for _, event := range control.Details.Events {
+			if event.Type == "bead.created" && event.After.ID == id && event.After.Fields.Title == title {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("the frame carries no bead.created event of %s %q: %s", id, title, frame)
 }
 
 // TestF3Release releases a write receipt, a Q4 page, Q6 counts, a Q5 claim,
@@ -142,49 +247,127 @@ func TestF3Release(t *testing.T) {
 		}
 		var records []releaseRecord
 
-		// Write receipt.
-		records = append(records, measure(t, h, recorder, "write-receipt", match(creatorKey, owner.RouteRPC), rpcCase(c, creator, "creator", "bead.create",
-			map[string]any{"type": "issue", "fields": map[string]any{"title": "f3 one"}}, map[string]any{"project": project, "idempotencyKey": idem("f3-one"), "return": "full"})))
-		createBead(t, h, c, creator, "creator", "f3 two")
+		// Every case asserts its JSON-RPC result (or watch event) on the
+		// released bytes, not only the release itself.
 
-		// Q4 page.
-		records = append(records, measure(t, h, recorder, "q4-page", match(readerKey, owner.RouteRPC), rpcCase(c, reader, "reader", "bead.ready",
-			map[string]any{"limit": 50}, map[string]any{"project": project})))
-		// Q6 count.
-		records = append(records, measure(t, h, recorder, "q6-count", match(readerKey, owner.RouteRPC), rpcCase(c, reader, "reader", "bead.ready",
-			map[string]any{"countOnly": true, "limit": 50}, map[string]any{"project": project})))
-		// Q6 grouped count (typed scope); its typed outcome is released too.
-		records = append(records, measure(t, h, recorder, "q6-grouped", match(readerKey, owner.RouteRPC), rpcCase(c, reader, "reader", "bead.ready",
-			map[string]any{"countOnly": true, "groupByType": true, "limit": 50}, map[string]any{"project": project, "scope": map[string]any{"type": "project", "id": project}})))
-		// Q5 claim, then claim the rest, then Q5 null.
-		records = append(records, measure(t, h, recorder, "q5-claim", match(claimerKey, owner.RouteRPC), rpcCase(c, claimer, "claimer", "bead.claimNext",
-			map[string]any{}, map[string]any{"project": project, "idempotencyKey": idem("f3-claim-1")})))
-		for i := 2; i < 10; i++ {
-			h.renew()
-			call := c.call(claimer, "claimer", "bead.claimNext", map[string]any{}, map[string]any{"project": project, "idempotencyKey": idem(fmt.Sprintf("f3-claim-%d", i))})
-			if call.Status != http.StatusOK || call.Reply.Error != nil {
-				t.Fatalf("drain claims: %s", describe(call))
-			}
-			if string(call.Reply.Result) == "null" {
-				break
+		// Write receipt.
+		do, receipt := rpcCase(c, creator, "creator", "bead.create",
+			map[string]any{"type": "issue", "fields": map[string]any{"title": "f3 one"}}, map[string]any{"project": project, "idempotencyKey": idem("f3-one"), "return": "full"})
+		record := measure(t, h, recorder, "write-receipt", match(creatorKey, owner.RouteRPC), do)
+		one := receiptRef(t, "write-receipt", *receipt)
+		record.Outcome = "write receipt for " + one
+		records = append(records, record)
+		two := receiptRef(t, "create f3 two", createBead(t, h, c, creator, "creator", "f3 two"))
+		created := []string{one, two}
+
+		// Q4 page: it lists the created beads.
+		do, page := rpcCase(c, reader, "reader", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
+		record = measure(t, h, recorder, "q4-page", match(readerKey, owner.RouteRPC), do)
+		ids := pageIDs(t, "q4-page", *page)
+		for _, id := range created {
+			if !slices.Contains(ids, id) {
+				t.Errorf("q4-page: the page %v lacks the created bead %s", ids, id)
 			}
 		}
-		records = append(records, measure(t, h, recorder, "q5-null", match(claimerKey, owner.RouteRPC), rpcCase(c, claimer, "claimer", "bead.claimNext",
-			map[string]any{}, map[string]any{"project": project, "idempotencyKey": idem("f3-claim-null")})))
+		record.Outcome = fmt.Sprintf("page of %d items %v", len(ids), ids)
+		records = append(records, record)
 
-		// Watch frame.
+		// Q6 count: the two ready beads.
+		do, counted := rpcCase(c, reader, "reader", "bead.ready", map[string]any{"countOnly": true, "limit": 50}, map[string]any{"project": project})
+		record = measure(t, h, recorder, "q6-count", match(readerKey, owner.RouteRPC), do)
+		var ready struct {
+			Count *int `json:"count"`
+		}
+		if counted.Reply.Error != nil || json.Unmarshal(counted.Reply.Result, &ready) != nil || ready.Count == nil || *ready.Count != len(created) {
+			t.Errorf("q6-count: want count %d, got %s", len(created), describe(*counted))
+		} else {
+			record.Outcome = fmt.Sprintf("count %d", *ready.Count)
+		}
+		records = append(records, record)
+
+		// Q6 grouped count: an expected refusal on this fixture, not a grouped
+		// count. The host serves the unmigrated public catalog
+		// (wire.UnmarkedCatalog), which has neither _meta.scope nor
+		// groupByType, and the RPC service answers groupByType only with
+		// countOnly and a typed scope, so no grouped count can be requested
+		// here. Parameter validation refuses the request with a typed
+		// invalid_params error, a JSON-RPC error carried in HTTP 200 that is
+		// released through the fence like a result.
+		do, grouped := rpcCase(c, reader, "reader", "bead.ready",
+			map[string]any{"countOnly": true, "groupByType": true, "limit": 50}, map[string]any{"project": project, "scope": map[string]any{"type": "project", "id": project}})
+		record = measure(t, h, recorder, "q6-grouped", match(readerKey, owner.RouteRPC), do)
+		if grouped.Reply.Error == nil || grouped.Reply.code() != "invalid_params" || len(grouped.Reply.Result) != 0 || !strings.Contains(grouped.Reply.Error.Data.Hint, `unknown member "scope"`) {
+			t.Errorf("q6-grouped: want the expected invalid_params refusal of the unknown _meta.scope, got %s", describe(*grouped))
+		} else {
+			record.Outcome = "expected refusal: invalid_params, " + grouped.Reply.Error.Data.Hint
+		}
+		records = append(records, record)
+
+		// Q5 claim: a claim of one of the created beads.
+		do, claim := rpcCase(c, claimer, "claimer", "bead.claimNext", map[string]any{}, map[string]any{"project": project, "idempotencyKey": idem("f3-claim-1")})
+		record = measure(t, h, recorder, "q5-claim", match(claimerKey, owner.RouteRPC), do)
+		firstClaim := claimRef(t, "q5-claim", *claim)
+		if firstClaim == "" {
+			t.Fatalf("q5-claim: want a claim, got a null result: %s", describe(*claim))
+		}
+		record.Outcome = "claim of " + firstClaim
+		records = append(records, record)
+		// Claim the rest. A null is accepted only after non-null claims of
+		// every created bead (so never before a non-null claim), and the
+		// drain must end in a null within its bound.
+		claimed := []string{firstClaim}
+		drained := false
+		for i := 2; i < 10 && !drained; i++ {
+			h.renew()
+			id := claimRef(t, "drain claims", c.call(claimer, "claimer", "bead.claimNext", map[string]any{}, map[string]any{"project": project, "idempotencyKey": idem(fmt.Sprintf("f3-claim-%d", i))}))
+			switch {
+			case id != "":
+				claimed = append(claimed, id)
+			case len(claimed) < len(created):
+				t.Fatalf("drain claims: a null result while a created bead is unclaimed (claimed %v of %v)", claimed, created)
+			default:
+				drained = true
+			}
+		}
+		if !drained {
+			t.Fatalf("drain claims: claimNext never returned null after claiming %v", claimed)
+		}
+		slices.Sort(claimed)
+		if want := slices.Sorted(slices.Values(created)); !slices.Equal(claimed, want) {
+			t.Errorf("drain claims: claimed %v, want each created bead %v exactly once", claimed, want)
+		}
+		// Q5 null: a result of exactly null.
+		do, empty := rpcCase(c, claimer, "claimer", "bead.claimNext", map[string]any{}, map[string]any{"project": project, "idempotencyKey": idem("f3-claim-null")})
+		record = measure(t, h, recorder, "q5-null", match(claimerKey, owner.RouteRPC), do)
+		if empty.Status != http.StatusOK || empty.Reply.Error != nil || string(empty.Reply.Result) != "null" {
+			t.Errorf("q5-null: want a result of exactly null, got %s", describe(*empty))
+		} else {
+			record.Outcome = "null"
+		}
+		records = append(records, record)
+
+		// Watch frame: the bead.created event of the watched bead.
 		watcher := h.conn(calls)
 		_, stream, _ := openWatch(t, h, watcher, reader, "reader")
-		records = append(records, measure(t, h, recorder, "watch-frame", match(readerKey, owner.RouteWatch), func() (string, string, int) {
-			createBead(t, h, c, creator, "creator", "f3 watched")
+		var watched string
+		var watchedFrame []byte
+		record = measure(t, h, recorder, "watch-frame", match(readerKey, owner.RouteWatch), func() (string, string, int) {
+			watched = receiptRef(t, "create f3 watched", createBead(t, h, c, creator, "creator", "f3 watched"))
 			frame, ok := stream.next(10 * time.Second)
 			if !ok || frame.Err != nil || frame.Partial {
 				t.Fatalf("watch frame: ok=%v %+v", ok, frame)
 			}
+			watchedFrame = frame.Bytes
 			return digest(frame.Bytes), stream.Connection, stream.Status
-		}))
+		})
+		if err := watchedEvent(watchedFrame, watched, "f3 watched"); err != nil {
+			t.Errorf("watch-frame: %v", err)
+		} else {
+			record.Outcome = `bead.created event of ` + watched + ` "f3 watched"`
+		}
+		records = append(records, record)
 		for _, record := range records {
-			if record.Case != "q6-grouped" && record.Status != http.StatusOK {
+			if record.Status != http.StatusOK {
 				t.Errorf("%s: HTTP %d", record.Case, record.Status)
 			}
 		}
@@ -282,7 +465,8 @@ func TestF3Release(t *testing.T) {
 			"admissionBudget": budget.String(), "deadlineWait": deadlineWait.String(), "deadlineClientElapsed": elapsed.String(), "deadlineRefusal": blocked,
 			"saturatedClientElapsed": saturatedElapsed.String(), "saturatedRefusal": saturated, "capacityRefusals": capacityRefusals, "stats": stats,
 		})
-		ev.note("q6-grouped records whatever typed outcome the unmigrated fixture returns for groupByType; it is released through the fence either way")
+		ev.note("Each release case asserts its JSON-RPC result or watch event, recorded as the release record's outcome: write-receipt one ref; q4-page lists both created beads; q6-count is 2; q5-claim claims a created bead (the drain then claims the other and ends in null); q5-null is exactly null; watch-frame carries the bead.created event of \"f3 watched\".")
+		ev.note("q6-grouped is an expected refusal, not a grouped count: the host serves the unmigrated public catalog, which has neither _meta.scope nor groupByType, so the request is refused at parameter validation with invalid_params (unknown member \"scope\"), a JSON-RPC error in HTTP 200 that is released through the fence like a result. No grouped count can be requested on this fixture.")
 	})
 }
 
