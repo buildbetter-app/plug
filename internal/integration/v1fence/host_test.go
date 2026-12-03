@@ -109,6 +109,10 @@ type hostOptions struct {
 	owner        string
 	fence        publication.Config
 	floorTimeout time.Duration
+	// prepare is fixture setup that newHost runs on the raw store and lease
+	// after the stock ontology seed and before the owner is composed. It
+	// runs once per store (never on reopen or for a second owner).
+	prepare func(*host)
 }
 
 // host is one owner instance on one engine.
@@ -152,6 +156,9 @@ func newHost(t *testing.T, e engine, floor *registryProcess, recorder *publicati
 	h.open()
 	t.Cleanup(h.close)
 	h.seed()
+	if opts.prepare != nil {
+		opts.prepare(h)
+	}
 	h.bind()
 	return h
 }

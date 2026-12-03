@@ -15,6 +15,8 @@ go_test(
         "//internal/core/authz",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontologyops",
+        "//internal/core/pipeline",
         "//internal/core/publication",
         "//internal/core/service",
         "//internal/plugins/authnapikey",
@@ -26,6 +28,7 @@ go_test(
         "//internal/storage/driver",
         "//internal/storage/postgres",
         "//internal/storage/sqlite",
+        "//plugins/workflow",
     ],
 )
 
