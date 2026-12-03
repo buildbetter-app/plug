@@ -2,7 +2,6 @@ package v1compose
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -79,7 +78,8 @@ type Config struct {
 	FloorTimeout time.Duration
 	DrainTimeout time.Duration
 	// IssuerStops verify trusted issuer stop notices (fixture-only in V1).
-	IssuerStops map[string]ed25519.PublicKey
+	// Each issuer is scoped to the credential issuer namespaces it may stop.
+	IssuerStops map[string]owner.IssuerConfig
 }
 
 // Host is one composed V1 owner host: the fixed CP7 checker and guarded

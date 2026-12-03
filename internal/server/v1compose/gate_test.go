@@ -310,7 +310,7 @@ func TestCommitGateIndeterminateLatchesUntilRecover(t *testing.T) {
 		t.Fatalf("latched admission: err %v", err)
 	}
 	assertMapped(t, err, "lease_not_held", true)
-	if err := b.fence.Recover(b.ctx, nil); err != nil {
+	if err := b.fence.Recover(b.ctx, b.fence.LatchEpoch(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.write(requestContext(b.ctx, "req-recovered"), "principal/v1compose/after"); err != nil || !b.fence.Serving() {
