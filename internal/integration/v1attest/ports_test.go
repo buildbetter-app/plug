@@ -215,7 +215,12 @@ func encodePrincipal(r principalRecord) ([]byte, error) {
 // registry. Resolve and Contributor read the caller's registry record
 // before the write transaction and record its generation; Recheck and Live
 // read nothing and guard that generation.
-type fixturePrincipals struct{ store driver.CheckpointStore }
+// LockRequests also opens the race window an AT4-replay-race sub-cell armed
+// for the caller (raceHooks; a no-op otherwise).
+type fixturePrincipals struct {
+	store driver.CheckpointStore
+	races *raceHooks
+}
 
 var _ gateattest.Principals = (*fixturePrincipals)(nil)
 
@@ -288,6 +293,9 @@ func sameSponsor(stamped, registered *model.PrincipalRef) bool {
 }
 
 func (p *fixturePrincipals) LockRequests(c gateattest.Caller) ([]driver.LockRequest, error) {
+	if key, err := adapterKey(c.Actor); err == nil {
+		p.races.fire(raceLockPlan, key)
+	}
 	request, err := fixtureFactLock(principalKeyOf(c.Actor), driver.LockShare)
 	return []driver.LockRequest{request}, err
 }

@@ -51,7 +51,11 @@
 //     record codec and the typed source writer.
 //   - request.go is the gate.attest request (strict params decoding, the
 //     presence carrier) and its request hash, and the result JSON.
-//   - writer.go is Writer.Attest: replay with reauthorization, protected
+//   - writer.go is Writer.Attest: request-shape refusals (expectations on
+//     the gate only, no credential-shaped receipt key), receipt-first
+//     replay with reauthorization (the receipt is read again before any
+//     planning refusal is returned and first under the locks, so a request
+//     overlapping its own committed original replays it), protected
 //     resolution, authority, the ordered refusals, one lock set, presence
 //     consumption, the observation, group and tally records, evaluation, the
 //     decision and gate transition, and a fenced Commit or CommitNoop with

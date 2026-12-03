@@ -36,10 +36,12 @@ func at3Subcells() []string {
 		"proof-stale-expired",
 		"proof-stale-mismatched",
 		"invalid-carrier",
+		"invalid-params-credential-key",
 		"proof-replayed-consumed",
 		"duplicate-observation",
 		"idempotency-key-reused",
 		"exclusive-group-conflict",
+		"expect-non-gate",
 		"epoch-settled",
 		"fence-denied",
 	}
@@ -219,13 +221,13 @@ func TestAT3Refusals(t *testing.T) {
 				phase: "transport", suspect: "a write by an unauthenticated request"}
 			sub("unauthenticated-missing-bearer", func(t *testing.T, step string) {
 				h.refuse(t, fx, step, unauthenticated, func() rpcResult {
-					return h.rpc.call(t, h.ctx, h.cell, step, "no-authorization-header", "", gateattest.Method,
+					return h.exchange(t, step, "no-authorization-header", "", gateattest.Method,
 						attestParams("review-1", approve, key("unauthenticated-missing"), ""))
 				})
 			})
 			sub("unauthenticated-invalid-bearer", func(t *testing.T, step string) {
 				h.refuse(t, fx, step, unauthenticated, func() rpcResult {
-					return h.rpc.call(t, h.ctx, h.cell, step, "malformed-bearer", "v1attest-malformed-bearer", gateattest.Method,
+					return h.exchange(t, step, "malformed-bearer", "v1attest-malformed-bearer", gateattest.Method,
 						attestParams("review-1", approve, key("unauthenticated-invalid"), ""))
 				})
 			})
@@ -341,6 +343,27 @@ func TestAT3Refusals(t *testing.T) {
 				h.refuse(t, fx, step, want, func() rpcResult { return h.call(t, step, ciService(), gateattest.Method, params) })
 			})
 
+			// An idempotency key that both the wire's and the pipeline's key
+			// rules accept, but that carries an API-key token prefix (in either
+			// letter case), would be copied into the protected records, whose
+			// encoder refuses credential-shaped text. It is refused from the
+			// request alone, before any read, as invalid params; the request is
+			// otherwise one the writer would record (service:ci's ci_pass).
+			sub("invalid-params-credential-key", func(t *testing.T, step string) {
+				want := planning(string(gateattest.CodeInvalidParams), nil, "a write by a request whose key carries credential-shaped text")
+				want.hint, want.hinted = "the idempotency key must not contain credential-shaped text", true
+				names := []string{"lower-case-prefix", "upper-case-prefix"}
+				var refused []rpcResult
+				for i, k := range []string{"plg_k_AAAAAAAAAAAAAAAAAAAAAA", "PLG_K_AAAAAAAAAAAAAAAAAAAAAA"} {
+					label := step + "/" + names[i]
+					params := attestParams("review-3", gateattest.StatementCIPass, k, "")
+					refused = append(refused, h.refuse(t, fx, label, want, func() rpcResult {
+						return h.call(t, label, ciService(), gateattest.Method, params)
+					}))
+				}
+				h.requireSameRefusal(t, step, names, refused...)
+			})
+
 			// Authorized setup write 1 (excluded from the zero-write claims):
 			// the reviewer's present approval on review-1 consumes C1.
 			setup, _ := h.requirePending(t, "setup-approve-review-1", fx, reviewer(), approve, setupParams, []string{gateattest.LeafHumanApproval}, true)
@@ -378,6 +401,44 @@ func TestAT3Refusals(t *testing.T) {
 					func() rpcResult {
 						return h.call(t, step, ciService(), gateattest.Method, attestParams("review-4", gateattest.StatementCIFail, key("group-conflict"), ""))
 					})
+			})
+
+			// Expectations name the gate only. service:ci holds the attest
+			// permit on review-4 and has its own pending ci_pass there (setup
+			// write 2), but the fixed chain shows it no bead: bead.get of the
+			// subject release-4 is not_found. Expectations on the subject at
+			// its exact revision and at another one, on another release and on
+			// an unknown ID are refused alike from the request alone, so no
+			// refusal tells the caller which node is the gate's subject,
+			// whether it exists or its revision.
+			sub("expect-non-gate", func(t *testing.T, step string) {
+				hidden := h.call(t, step+"/subject-hidden", ciService(), "bead.get", object{"id": object{"id": "release-4"}, "_meta": object{"project": project}})
+				requireRefusal(t, step+"/subject-hidden", hidden, string(gateattest.CodeNotFound), nil)
+				want := planning(string(gateattest.CodeInvalidParams), nil, "a write by a request expecting a node other than the gate")
+				want.hint, want.hinted = "expect takes revision preconditions on the gate only", true
+				probes := []struct {
+					name     string
+					id       string
+					revision uint64
+				}{
+					{"subject-at-its-revision", "release-4", h.beads["release-4"].Revision},
+					{"subject-at-another-revision", "release-4", 999},
+					{"another-release", "release-3", h.beads["release-3"].Revision},
+					{"unknown-node", "v1attest-missing", 1},
+				}
+				names := make([]string, len(probes))
+				refused := make([]rpcResult, len(probes))
+				for i, probe := range probes {
+					label := step + "/" + probe.name
+					params := attestParams("review-4", gateattest.StatementCIPass, key("expect-"+probe.name), "")
+					params["expect"] = []object{{"ref": object{"id": probe.id}, "revision": probe.revision}}
+					names[i] = probe.name
+					refused[i] = h.refuse(t, fx, label, want, func() rpcResult { return h.call(t, label, ciService(), gateattest.Method, params) })
+				}
+				h.requireSameRefusal(t, step, names, refused...)
+				h.rec.readback(t, h.cell, step+"/probes", "expectation probes on nodes other than the gate (the subject's true revision is fixture data)", object{
+					"subject": "release-4", "subject_revision": h.beads["release-4"].Revision, "another_release": "release-3", "caller": actorKeyOf(ciService()),
+				})
 			})
 
 			// Authorized setup write 3: service:ci's ci_pass settles review-1.
