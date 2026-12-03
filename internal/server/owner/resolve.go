@@ -107,11 +107,8 @@ type ordinaryRun struct {
 	reopened bool
 }
 
-// recorded returns the run's latch epochs (none for a nil run).
+// recorded returns the run's latch epochs.
 func (r *ordinaryRun) recorded() []uint64 {
-	if r == nil {
-		return nil
-	}
 	out := make([]uint64, 0, len(r.epochs))
 	for epoch := range r.epochs {
 		out = append(out, epoch)
@@ -203,6 +200,11 @@ func (o *Owner) latchOrdinary(method string) (uint64, *ordinaryRun) {
 // It returns the outcome and what decided it.
 func (o *Owner) settleOrdinary(ctx context.Context, epoch uint64, run *ordinaryRun) (string, string) {
 	l := &o.ordinary
+	if run == nil {
+		// Another cause holds the latch; this resolution can never reopen
+		// it, so it does not wait for a drain either.
+		return OrdinaryUnresolved, fmt.Sprintf("not drained: admission was already latched by another cause before latch epoch %d, left to its own recovery", epoch)
+	}
 	// The drain covers every latch recorded before it began: each of those
 	// commits had reported its outcome before its latch, so its transaction
 	// held Head (or had ended) before the drain asked for Head.
@@ -211,9 +213,6 @@ func (o *Owner) settleOrdinary(ctx context.Context, epoch uint64, run *ordinaryR
 	l.mu.Unlock()
 	if err := o.drainOrdinary(ctx); err != nil {
 		return OrdinaryUnresolved, "drain: " + err.Error()
-	}
-	if run == nil {
-		return OrdinaryUnresolved, fmt.Sprintf("drained; admission was already latched by another cause before latch epoch %d, left to its own recovery", epoch)
 	}
 	l.reopen.Lock()
 	defer l.reopen.Unlock()

@@ -205,19 +205,20 @@ func TestIndeterminateResolutionThatCannotDrainStaysLatched(t *testing.T) {
 
 // TestIndeterminateResolutionLeavesALatchOfAnotherCause: an ordinary
 // commit's resolution never clears a latch it did not raise. A latch raised
-// before the commit's latch, and one raised while its resolution is held,
-// each stay after the drain: the resolution traces unresolved, the caller
-// gets the latched hint, and only Owner.Recover reopens admission.
+// before the commit's latch stays without a drain (nothing could reopen
+// it), and one raised while the resolution is held stays after the drain:
+// the resolution traces unresolved, the caller gets the latched hint, and
+// only Owner.Recover reopens admission.
 func TestIndeterminateResolutionLeavesALatchOfAnotherCause(t *testing.T) {
 	f := newWatchFixture(t)
 	holds := holdResolutions(f)
 	reader, writer := f.token(watchUser), f.token(watchAgent)
 	for _, tc := range []struct {
-		name, key, detail string
-		before, during    bool
+		name, key, prefix, detail string
+		before, during            bool
 	}{
-		{name: "an earlier latch", key: "aa11bb22cc33dd44ee55ff6600778899", detail: "already latched by another cause", before: true},
-		{name: "a later latch", key: "99887766554433221100ffeeddccbbaa", detail: "has another cause", during: true},
+		{name: "an earlier latch", key: "aa11bb22cc33dd44ee55ff6600778899", prefix: "not drained: ", detail: "already latched by another cause", before: true},
+		{name: "a later latch", key: "99887766554433221100ffeeddccbbaa", prefix: "drained; ", detail: "has another cause", during: true},
 	} {
 		mark := f.recorder.Mark()
 		if tc.before {
@@ -233,8 +234,8 @@ func TestIndeterminateResolutionLeavesALatchOfAnotherCause(t *testing.T) {
 		got := awaitRelease(t, pending, tc.name)
 		indeterminateAnswer(t, got.bufferedRelease, response, tc.key)
 		resolved := resolvedFor(t, f.recorder, mark, got.stream)
-		if resolved.Error != OrdinaryUnresolved || !strings.HasPrefix(resolved.Detail, "drained; ") || !strings.Contains(resolved.Detail, tc.detail) {
-			t.Fatalf("%s: indeterminate_resolved %+v; want unresolved after the drain (%s)", tc.name, resolved, tc.detail)
+		if resolved.Error != OrdinaryUnresolved || !strings.HasPrefix(resolved.Detail, tc.prefix) || !strings.Contains(resolved.Detail, tc.detail) {
+			t.Fatalf("%s: indeterminate_resolved %+v; want unresolved (%s%s)", tc.name, resolved, tc.prefix, tc.detail)
 		}
 		if recovered := fenceEvents(f.recorder, mark, publication.EventLatchRecovered); len(recovered) != 0 || !f.owner.Fence().Status().Latched {
 			t.Fatalf("%s: the resolution reopened a latch of another cause: %+v", tc.name, recovered)
