@@ -21,3 +21,7 @@ internal/server/v1compose/gate.go
 internal/server/v1compose/gate_test.go
 internal/server/v1compose/host.go
 internal/server/v1compose/host_test.go
+internal/server/v1compose/profile_n.go
+internal/server/v1compose/serve.go
+internal/server/v1compose/v1.go
+internal/server/v1compose/v1_test.go
