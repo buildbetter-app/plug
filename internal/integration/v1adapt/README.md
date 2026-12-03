@@ -65,6 +65,36 @@ no permit rule set is installed. Neither host has a publication fence, so
 neither can host the `gate.attest` extension; AD3 and AD4 need the V1 full
 host for that.
 
+The V1 full host (`fullhost_test.go`) is the owner's production builder,
+`v1compose.New`, with profile I. `V1.Attest` is set to
+`v1attestcompose.Attestation{Facts}.Attest`, a method value of exactly the
+type `v1compose.Attestation`, with no glue; `Facts` is the very
+`MutableFacts` value given to the host. The builder composes the principal
+registry, the binding-aware provider, presence step-up, the V1 ordinary
+extension with the permits and the obligation hook the attestation returns,
+the `gate.attest` extension and the fence owner. Its installation is
+`production`, because every `deploy_review` statement admits only that
+installation. The external term and floor registry runs in process on a
+loopback listener (`authorityfloor.Serve`), with its own SQLite file outside
+the store directory. The host serves the owner's HTTP server on a loopback
+listener and opens the owner term. Then trusted provisioning writes the
+registry through its host operations: both issuers, and for the owner, the
+approver, the author (an agent sponsored by the owner) and the CI service a
+principal node, a binding and one real credential from its issuer. The
+approver enrolls a virtual authenticator through the operator route. Each
+identity sends its one provisioned bearer on every request.
+
+For AD4 the full host is composed on a strict store wrapper
+(`store_test.go`, copied from the v1compose cells' C6 wrapper). Every host
+component uses it from composition on. It records every store-level call
+with the owner's request identity and a phase label (`compose`, `start`,
+`provision`, `flow:<step>`, `controls:<step>`), tracks each write
+transaction from `Write` until it commits, rolls back or closes, and refuses
+any store-level call made while a transaction is open. Readback always uses
+the raw store, outside the wrapper. `TestAD4WrapperForwardsTransactionSurface`
+and `TestAD4WrapperForwardsStoreSurface` pin its method sets against both
+real engines.
+
 A cell file registers its cell with `registerCell`. A catalogued cell that
 no file registers is recorded `NOT_RUN` with the reason "not implemented in
 this package yet".
@@ -76,8 +106,12 @@ this package yet".
   elapsed time, and the step is RED. A cause is written as "cause
   unconfirmed; X suspected" unless the evidence proves it.
 - A refusal step names exactly one designed code.
-- Each step records its route: `public-wire`, `go-api`, `readback` or
-  `construction`.
+- Each step records its route: `public-wire`, `go-api`, `readback`,
+  `construction`, `direct-hook` (a labelled direct call of the obligation
+  hook) or `local` (test-process only: the virtual authenticator, the AD4
+  controls).
+- On the full host each public step also records the request identity the
+  owner bound to it. Exactly one owner dispatch event must name it.
 - Statuses are literal: PASS (fully executed and matching), RED (executed,
   mismatch) or NOT_RUN (a missing prerequisite, with the reason).
 
@@ -86,7 +120,7 @@ this package yet".
 ```sh
 export PLUG_TEST_CONTAINER_LABEL=local-v1-adapt-cells-$(date -u +%Y%m%dT%H%M%SZ)
 export TEST_UNDECLARED_OUTPUTS_DIR=<absolute evidence directory>
-nice -n 10 go test -count=1 -p 4 -buildvcs=false -timeout 15m ./internal/integration/v1adapt/...
+nice -n 10 go test -count=1 -p 4 -buildvcs=false -timeout 25m ./internal/integration/v1adapt/...
 ```
 
 Afterwards remove only the containers that carry exactly that label.
@@ -112,11 +146,15 @@ Under `$TEST_UNDECLARED_OUTPUTS_DIR/v1-adapt/<engine>/`:
 - `hosts.jsonl`: each host composition, with the rule sets of the typed
   chain and the base chain;
 - `wire.jsonl`: exact request and response bytes, redacted where needed,
-  with the SHA-256 of the bearer token instead of the token;
+  with the SHA-256 of the bearer token instead of the token and
+  `sha256:<hex>` of each step-up challenge handle instead of the handle;
 - `digests.jsonl`: driver-oracle and SQL-table digests before and after
   every public step and around the AD2 decisions;
 - `readback.jsonl`: labelled direct readback;
 - `construction.jsonl`: AD1's adapter constructions;
 - `decisions.jsonl`: AD2's decisions, each with its fence keys, chain and
   elapsed time;
+- `registry.jsonl`: the full host's provisioned principals (credential IDs
+  and the SHA-256 of each bearer, never the bearer);
+- `fence.jsonl`: the owner's fence decisions per public request;
 - `redactions.jsonl`.

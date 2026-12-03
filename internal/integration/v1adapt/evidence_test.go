@@ -61,6 +61,13 @@ const (
 	// routeConstruction is the construction of an adapter from explicit
 	// inputs, outside any request.
 	routeConstruction = "construction"
+	// routeDirectHook is a labelled direct call of the obligation hook a
+	// v1attestcompose.Attestation returns, outside any request (AD3 and AD4:
+	// the second consumption, which the public route refuses earlier).
+	routeDirectHook = "direct-hook"
+	// routeLocal is a step that runs only in the test process: the virtual
+	// authenticator's assertion, and AD4's tripwire controls.
+	routeLocal = "local"
 )
 
 // cellFile is the per-cell evidence file name; cell IDs may contain "/".
@@ -124,6 +131,19 @@ var credentialFields = regexp.MustCompile(`(?i)("(?:token|accessToken|refreshTok
 var connectionURLs = regexp.MustCompile(`(?i)(?:postgres(?:ql)?|sqlite|mysql|file)://[^"[:space:]]+`)
 var bearerTokens = regexp.MustCompile(`plg_k_[0-9a-f]{32}_[A-Za-z0-9_-]{43}`)
 
+// challengeHandles matches a step-up challenge handle. Evidence keeps its
+// SHA-256 ("sha256:<hex>") instead of the handle, so begin, complete and
+// the attest call can still be matched.
+var challengeHandles = regexp.MustCompile(`("challengeId"[[:space:]]*:[[:space:]]*)"([^"\\]*)"`)
+
+func hashChallengeHandles(raw []byte) []byte {
+	return challengeHandles.ReplaceAllFunc(raw, func(match []byte) []byte {
+		parts := challengeHandles.FindSubmatch(match)
+		out := append([]byte{}, parts[1]...)
+		return append(out, []byte(`"sha256:`+sha256Hex(parts[2])+`"`)...)
+	})
+}
+
 func sha256Hex(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
@@ -135,6 +155,7 @@ func (f *fixture) redact(step, field string, original []byte) string {
 	redacted := credentialFields.ReplaceAll(original, []byte(`${1}"<redacted>"`))
 	redacted = connectionURLs.ReplaceAll(redacted, []byte("<redacted>"))
 	redacted = bearerTokens.ReplaceAll(redacted, []byte("<redacted-bearer>"))
+	redacted = hashChallengeHandles(redacted)
 	if !bytes.Equal(redacted, original) {
 		f.record("redactions.jsonl", object{"cell": f.cell, "engine": f.engine.name, "step": step, "field": field, "original_sha256": sha256Hex(original)})
 	}
@@ -168,9 +189,20 @@ type cellResult struct {
 	Deviations []string `json:"deviations,omitempty"`
 }
 
-// runCell runs one cell on both engines, each on a fresh store and host,
-// and writes PASS or RED for every engine it ran.
+// runCell runs one cell on both engines, each on a fresh store and stock
+// Profile I host, and writes PASS or RED for every engine it ran.
 func runCell(t *testing.T, cell string, run func(*fixture)) {
+	t.Helper()
+	runCellOn(t, cell, newFixture, run)
+}
+
+// fixtureBuilder opens a fresh store on one engine and composes the cell's
+// host on it.
+type fixtureBuilder func(t *testing.T, cell string, e engine, sink *evidence) *fixture
+
+// runCellOn runs one cell on both engines, each on a fresh store and the
+// host build composes, and writes PASS or RED for every engine it ran.
+func runCellOn(t *testing.T, cell string, build fixtureBuilder, run func(*fixture)) {
 	t.Helper()
 	if _, registered := cellProofs[cell]; !registered {
 		t.Fatalf("cell %s is not registered with registerCell", cell)
@@ -180,7 +212,7 @@ func runCell(t *testing.T, cell string, run func(*fixture)) {
 		started := time.Now().UTC()
 		var f *fixture
 		ok := t.Run(name, func(t *testing.T) {
-			f = newFixture(t, cell, openEngine(t, name), sink)
+			f = build(t, cell, openEngine(t, name), sink)
 			run(f)
 		})
 		result := cellResult{Cell: cell, Engine: name, Status: "PASS", Proof: cellProofs[cell], Started: started, Finished: time.Now().UTC()}
@@ -328,6 +360,7 @@ func (f *fixture) local(step, route string, run func(c *check)) bool {
 	f.t.Helper()
 	f.steps++
 	f.routes[route] = true
+	f.labelStep(step)
 	c := &check{data: object{}}
 	done := false
 	started := time.Now().UTC()
@@ -356,6 +389,15 @@ func (f *fixture) local(step, route string, run func(c *check)) bool {
 	}
 	done = true
 	return len(c.problems) == 0
+}
+
+// labelStep names the store-level calls of the step that follows on the AD4
+// strict wrapper ("flow:<step>", "controls:<step>"); it does nothing without
+// a wrapper or a label prefix.
+func (f *fixture) labelStep(step string) {
+	if f.full != nil && f.labelPrefix != "" {
+		f.full.phase(f.labelPrefix + step)
+	}
 }
 
 // deviate records a documented departure from the binding design's cell

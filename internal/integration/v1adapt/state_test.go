@@ -97,7 +97,7 @@ func (f *fixture) state() durableState {
 	if !ok {
 		f.t.Fatal("store must expose the checkpoint plane")
 	}
-	sawSource, sawPolicy := false, false
+	sawSource, sawPolicy, policyRows := false, false, 0
 	for _, row := range s.Records {
 		rowRef := row.Ref
 		addLock(driver.LockKey{Kind: driver.LockRecord, Ref: &rowRef})
@@ -110,6 +110,7 @@ func (f *fixture) state() durableState {
 		case "ontology":
 			sawSource = row.Ref.ID == ontologySource.ID && string(row.Body) == string(f.sourceBody)
 		case "lifecycle_policy":
+			policyRows++
 			sawPolicy = row.Ref.ID == lifecyclePolicy.ID && string(row.Body) == string(f.policyBody)
 		case "bead":
 			for _, sentinel := range []func(string) (driver.Sentinel, error){driver.NewBeadSentinel, driver.NewClosureSentinel} {
@@ -132,7 +133,13 @@ func (f *fixture) state() durableState {
 			f.tracked[lease] = true
 		}
 	}
-	if !sawSource || !sawPolicy {
+	// The stock fixture seeds one lifecycle policy record to keep the
+	// v1ordinary store shape; the full host (profile I) stores none.
+	policyOK := policyRows == 1 && sawPolicy
+	if f.policyBody == nil {
+		policyOK = policyRows == 0
+	}
+	if !sawSource || !policyOK {
 		f.t.Fatal("protected ontology source or lifecycle policy is missing or changed")
 	}
 	s.Changesets, err = r.Changesets(f.ctx, nil, 1000)

@@ -176,8 +176,13 @@ type fixture struct {
 	ontology *service.Ontology
 	app      *authzrpc.Composition
 	api      *httptest.Server
-	composed hostOptions
-	hostName string
+	// full is the V1 full host of the AD3 and AD4 cells (fullhost_test.go);
+	// nil on the stock host.
+	full *fullHost
+	// labelPrefix prefixes each step name to label the AD4 wrapper's calls.
+	labelPrefix string
+	composed    hostOptions
+	hostName    string
 	// hosts lists every host composition bound on the store, in order.
 	hosts   []string
 	catalog *wire.Catalog
@@ -232,6 +237,16 @@ func newFixture(t *testing.T, cell string, e engine, sink *evidence) *fixture {
 // keeps the store shape of the v1ordinary cells.
 func (f *fixture) seed() {
 	f.t.Helper()
+	f.seedSource("fixed")
+	f.seedPolicy()
+}
+
+// seedSource persists the protected ontology source (the merged edition-1
+// projection of the V1 layer, the body v1compose verifies) and fixes the
+// authority facts: the namespace of installation, the active project and
+// the owner's involved grant.
+func (f *fixture) seedSource(installation string) {
+	f.t.Helper()
 	body, err := service.MarshalOntologySource(service.OntologySource{Base: f.spec.Document})
 	if err != nil {
 		f.t.Fatal(err)
@@ -243,12 +258,19 @@ func (f *fixture) seed() {
 	}
 	f.sourceBody = append([]byte(nil), body...)
 	m := f.meta()
-	ns := authz.Namespace{StoreID: string(m.StoreID), Incarnation: m.Incarnation, InstallationID: "fixed", Authority: ref("authority")}
+	ns := authz.Namespace{StoreID: string(m.StoreID), Incarnation: m.Incarnation, InstallationID: installation, Authority: ref("authority")}
 	f.facts = authzfixed.Facts{
 		Namespace: ns,
-		Projects:  []authzfixed.Project{{Ref: ref(project), Name: project, InstallationID: "fixed", Active: true}},
+		Projects:  []authzfixed.Project{{Ref: ref(project), Name: project, InstallationID: installation, Active: true}},
 		Grants:    []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: owner.ID}, Scope: authz.Scope{Kind: authz.ProjectScope, Ref: ref(project)}, Role: "involved"}},
 	}
+}
+
+// seedPolicy persists the exact User-close lifecycle policy record of the
+// v1ordinary store for the namespace seedSource fixed.
+func (f *fixture) seedPolicy() {
+	f.t.Helper()
+	ns := f.facts.Namespace
 	grants := []authzrpc.LifecycleGrant{
 		{Principal: owner, Project: ref(project), Type: "issue", FromStatus: "todo", ToStatus: "done", Actions: []authz.Action{authz.Modify, authz.Transition}, Effect: authz.Allow},
 		{Principal: owner, Project: ref(project), Type: "issue", FromStatus: "done", ToStatus: "done", Actions: []authz.Action{authz.Modify, authz.Transition}, Effect: authz.Allow},

@@ -37,6 +37,9 @@ type reply struct {
 	replayed bool
 	started  time.Time
 	finished time.Time
+	// nonce is the request identity the full host's owner bound to this
+	// request (the Stream of its one dispatch event); "" on the stock host.
+	nonce string
 }
 
 func (r reply) result() json.RawMessage { return r.envelope["result"] }
@@ -69,47 +72,85 @@ type call struct {
 	params  object
 	key     string
 	project string
+	// meta, when not nil, is the exact _meta member to send instead of the
+	// default {project, idempotencyKey, return}. noMeta sends no _meta.
+	meta   object
+	noMeta bool
 }
 
-// send performs one real HTTP POST to the loopback host with a fresh API key
-// for the authenticated principal, and records the exact request and
-// response bytes (redacted where needed) plus the SHA-256 of the bearer
-// token, never the token. It never retries.
+// send performs one real HTTP POST to the loopback host with the bearer of
+// the authenticated principal (a fresh API key on the stock host, the
+// identity's provisioned credential on the full host), and records the
+// exact request and response bytes (redacted where needed) plus the SHA-256
+// of the bearer token, never the token. On the full host it also records
+// the request identity the owner bound (exactly one dispatch event must
+// name it). It never retries.
 func (f *fixture) send(c call) reply {
 	f.t.Helper()
 	f.renew()
 	body, token := f.encode(c)
+	var mark uint64
+	if f.full != nil {
+		mark = f.full.record.Mark()
+	}
 	r := f.exchange(c, body, token)
+	dispatches := 0
+	if f.full != nil {
+		r.nonce, dispatches = f.full.dispatchSince(mark)
+	}
 	f.log(c, r, token)
 	f.checkEnvelope(&r)
+	if f.full != nil && dispatches != 1 {
+		f.t.Fatalf("%s: %d owner dispatch events for one request, want exactly one (%s)", c.step, dispatches, r.diagnostics())
+	}
 	return r
+}
+
+// bearer returns the credential the request authenticates with.
+func (f *fixture) bearer(by model.PrincipalRef) string {
+	f.t.Helper()
+	if f.full != nil {
+		id, ok := f.full.ids[by.ID]
+		if !ok || id.token == "" {
+			f.t.Fatalf("no provisioned credential for %s", by.ID)
+		}
+		return id.token
+	}
+	issued, err := f.keys.Issue(by, time.Now().Add(time.Hour))
+	if err != nil {
+		f.t.Fatalf("issue API key for %s: %v", by.ID, err)
+	}
+	return issued.Token
 }
 
 func (f *fixture) encode(c call) ([]byte, string) {
 	f.t.Helper()
-	issued, err := f.keys.Issue(c.by, time.Now().Add(time.Hour))
-	if err != nil {
-		f.t.Fatalf("issue API key for %s: %v", c.by.ID, err)
-	}
+	token := f.bearer(c.by)
 	params := object{}
 	for k, v := range c.params {
 		params[k] = v
 	}
-	p := c.project
-	if p == "" {
-		p = project
+	switch {
+	case c.noMeta:
+	case c.meta != nil:
+		params["_meta"] = c.meta
+	default:
+		p := c.project
+		if p == "" {
+			p = project
+		}
+		meta := object{"project": p}
+		if c.key != "" {
+			meta["idempotencyKey"], meta["return"] = c.key, "full"
+		}
+		params["_meta"] = meta
 	}
-	meta := object{"project": p}
-	if c.key != "" {
-		meta["idempotencyKey"], meta["return"] = c.key, "full"
-	}
-	params["_meta"] = meta
 	f.seq++
 	raw, err := json.Marshal(object{"jsonrpc": "2.0", "id": f.seq, "method": c.method, "params": params})
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return raw, issued.Token
+	return raw, token
 }
 
 // exchange is safe for concurrent use; it never touches testing.T.
@@ -149,6 +190,9 @@ func (f *fixture) log(c call, r reply, token string) {
 		"response_bytes": f.redact(c.step, "response_bytes", r.raw), "response_sha256": sha256Hex(r.raw),
 		"started": r.started, "finished": r.finished, "elapsed_ms": r.elapsed().Milliseconds(),
 		"error_code": code, "trace_id": trace}
+	if f.full != nil {
+		line["owner_request"] = r.nonce
+	}
 	f.record("wire.jsonl", line)
 }
 
@@ -228,10 +272,10 @@ func (f *fixture) checkEnvelope(r *reply) {
 	if strings.TrimSpace(e.Data.TraceID) == "" {
 		f.t.Fatalf("%s: public error omitted the transport trace ID", r.step)
 	}
-	if r.status != http.StatusOK {
-		f.t.Fatalf("%s: RPC error %s arrived with HTTP %d", r.step, e.Data.Code, r.status)
-	}
 	r.code, r.err = e.Data.Code, &e
+	if r.status != http.StatusOK {
+		f.t.Fatalf("%s: RPC error %s arrived with HTTP %d (%s)", r.step, e.Data.Code, r.status, r.diagnostics())
+	}
 }
 
 // outcome names the expected effect of one public step.
@@ -242,6 +286,10 @@ const (
 	refuses outcome = "refusal" // typed error, zero writes, no receipt
 	replays outcome = "replay"  // replayed original result bytes, zero writes
 	reads   outcome = "read"    // result, zero writes
+	// verified is a fresh result whose effect the step's verify function
+	// checks in full: a checkpoint-plane write (step-up, a pending
+	// attestation) or a gate.attest decision commit.
+	verified outcome = "verified"
 )
 
 // want is the fixture-authored expectation of one step.
@@ -262,6 +310,11 @@ type want struct {
 	guard string
 	// hint is a required error.data.hint, matched exactly.
 	hint string
+	// bare requires a refusal with neither a hint nor details.
+	bare bool
+	// verify checks a verified step's result and its effect on the complete
+	// durable state; on a read or a write it runs after the outcome checks.
+	verify func(r reply, before, after durableState)
 }
 
 // refusal expects exactly one designed refusal code.
@@ -273,6 +326,8 @@ func (w want) violating(guard string) want { w.guard = guard; return w }
 
 func (w want) hinting(hint string) want { w.hint = hint; return w }
 
+func (w want) withoutHintOrDetails() want { w.bare = true; return w }
+
 // step sends one request and asserts its fixture-authored effect against the
 // complete durable state before and after. Its verdict is its own: RED when
 // one of its assertions stopped it (every assertion here is fatal) or failed
@@ -281,6 +336,7 @@ func (f *fixture) step(c call, w want) reply {
 	f.t.Helper()
 	f.steps++
 	f.routes[routeWire] = true
+	f.labelStep(c.step)
 	failedBefore, done := f.t.Failed(), false
 	var r reply
 	var before, after durableState
@@ -297,6 +353,10 @@ func (f *fixture) step(c call, w want) reply {
 			"head_before": before.Meta.Head, "head_after": after.Meta.Head, "changesets": newChangesets(before, after), "verdict": verdict}
 		if w.hint != "" {
 			line["expected_hint"], line["observed_hint"] = w.hint, errorHint(r)
+		}
+		if f.full != nil {
+			line["owner_request"] = r.nonce
+			line["new_checkpoints"] = newCheckpoints(before, after)
 		}
 		f.record("steps.jsonl", line)
 	}()
@@ -321,8 +381,19 @@ func (f *fixture) step(c call, w want) reply {
 			f.t.Fatalf("%s: want a read result; code=%q (%s)", c.step, r.code, r.diagnostics())
 		}
 		f.sameState(c.step, before, after)
+		if w.verify != nil {
+			w.verify(r, before, after)
+		}
 	case writes:
 		f.checkWrite(c, r, w, before, after)
+		if w.verify != nil {
+			w.verify(r, before, after)
+		}
+	case verified:
+		if r.code != "" || r.replayed || len(r.result()) == 0 || r.isNull() || w.verify == nil {
+			f.t.Fatalf("%s: want a fresh result; code=%q replayed=%v details=%v (%s)", c.step, r.code, r.replayed, errorDetails(r), r.diagnostics())
+		}
+		w.verify(r, before, after)
 	default:
 		f.t.Fatalf("%s: unknown outcome %q", c.step, w.outcome)
 	}
@@ -406,6 +477,9 @@ func (f *fixture) checkRefusal(c call, r reply, w want, before, after durableSta
 	}
 	if w.hint != "" && errorHint(r) != w.hint {
 		f.t.Fatalf("%s: error.data.hint = %q, want %q", c.step, errorHint(r), w.hint)
+	}
+	if w.bare && (errorHint(r) != "" || len(details) != 0) {
+		f.t.Fatalf("%s: refusal carries hint %q and details %v, want neither", c.step, errorHint(r), details)
 	}
 	f.sameState(c.step, before, after)
 	if c.key != "" {
