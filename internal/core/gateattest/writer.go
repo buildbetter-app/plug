@@ -652,6 +652,27 @@ type epochState struct {
 // readEpoch peeks and strictly decodes the epoch's records before the write
 // transaction. A tally recorded under another sealed binding refuses as a
 // changed policy.
+//
+// Each peek reads the latest committed state on its own, not one snapshot,
+// so a concurrent commit (another call's, or this very request's original
+// when a lost-reply retry overlaps it) can land between any two of them.
+// The records are append-only, and one commit publishes an observation
+// together with its tally entry, its exclusive-group claim and, on a
+// terminal outcome, the decision. The keys are read in the order decision,
+// tally, exclusive-group claim, observation, so every view such a commit
+// can leave is either refused by epochRefusal with a typed refusal (which
+// planningRefusal turns into the replay of the call's own original) or
+// caught by the locked half's guards and compare-and-set writes:
+//   - a commit after the group read shows the observation without its
+//     claim: duplicate_observation, or nothing of this actor (both keys
+//     absent), whose compare-and-set from generation zero then fails;
+//   - a commit before the group read shows the claim and, read after it,
+//     the observation: duplicate_observation for the same statement and
+//     exclusive_group_conflict for the other statement of the group.
+//
+// A claim with the call's own statement whose observation is absent is
+// therefore never a view of a concurrent commit, only an inconsistent
+// store, and epochRefusal keeps it an internal error.
 func (w *Writer) readEpoch(ctx context.Context, p *plan) (epochState, error) {
 	load := w.ports.Storage.Peek
 	var s epochState
@@ -677,16 +698,7 @@ func (w *Writer) readEpoch(ctx context.Context, p *plan) (epochState, error) {
 		}
 		s.tally = &t
 	}
-	if cp, err = load(ctx, p.keys.observation); err != nil {
-		return epochState{}, err
-	}
-	if s.observationGen = cp.Generation; cp.Generation != 0 {
-		o, err := decodeAt(p.keys.observation, cp.Payload, DecodeObservation)
-		if err != nil {
-			return epochState{}, err
-		}
-		s.observation = &o
-	}
+	// The exclusive-group claim is read before the observation (see above).
 	if p.keys.group != "" {
 		if cp, err = load(ctx, p.keys.group); err != nil {
 			return epochState{}, err
@@ -698,6 +710,16 @@ func (w *Writer) readEpoch(ctx context.Context, p *plan) (epochState, error) {
 			}
 			s.group = &g
 		}
+	}
+	if cp, err = load(ctx, p.keys.observation); err != nil {
+		return epochState{}, err
+	}
+	if s.observationGen = cp.Generation; cp.Generation != 0 {
+		o, err := decodeAt(p.keys.observation, cp.Payload, DecodeObservation)
+		if err != nil {
+			return epochState{}, err
+		}
+		s.observation = &o
 	}
 	return s, nil
 }
@@ -721,7 +743,10 @@ func decodeAt[T interface{ Key() (string, error) }](key string, payload []byte, 
 // group conflict. It reads nothing. A refusal caused by this very
 // request's concurrent commit (its own decision or observation) restarts
 // into the replay path through planningRefusal in the planning phase and
-// through the receipt check that opens recheck under the locks.
+// through the receipt check that opens recheck under the locks. Because
+// readEpoch reads the group claim before the observation, a claim with
+// this statement but no observation is no view of a concurrent commit: it
+// is an inconsistent store and stays an internal error.
 func epochRefusal(c *call, p *plan, node NodeState, instance gatestate.Instance, s epochState) error {
 	if instance.Epoch != c.req.Epoch {
 		return RefusePrecondition(ReasonEpochMismatch)

@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
 
@@ -253,5 +256,204 @@ func TestWriterReplayRaceLocked(t *testing.T) {
 			t.Errorf("changed: admissions %d, want only the original's", f.fence.count()-tickets)
 		}
 		f.assertUnchanged(t, afterOriginal, "changed: the overlapping changed request")
+	})
+}
+
+// epochWindow names one epoch record key in the order readEpoch reads them.
+type epochWindow struct {
+	name string
+	key  func(gate model.Ref, statement string) string
+}
+
+// epochWindows lists the epoch record keys a planning call peeks, in
+// readEpoch's order: the decision, the tally, service:ci2's ci_result
+// exclusive-group claim, then its observation of the statement.
+func epochWindows() []epochWindow {
+	return []epochWindow{
+		{"decision", func(gate model.Ref, _ string) string { return keyOf(DecisionKey(gate, 1)) }},
+		{"tally", func(gate model.Ref, _ string) string { return keyOf(TallyKey(gate, 1)) }},
+		{"group", func(gate model.Ref, _ string) string { return keyOf(GroupKey(gate, 1, "service:ci2", GroupCIResult)) }},
+		{"observation", func(gate model.Ref, statement string) string {
+			return keyOf(ObservationKey(gate, 1, "service:ci2", statement))
+		}},
+	}
+}
+
+// TestWriterReplayRaceEpochReads holds an overlapping call of service:ci2 at
+// its first Peek of each epoch record in turn, in readEpoch's order, and
+// commits service:ci2's original there, so the overlapping call's planning
+// reads the records before the window as they were before that commit and
+// the rest as they are after it. Each scenario runs on a fresh gate. Every
+// window must give a typed answer about the committed state, never an
+// internal error:
+//   - identical: the same request (same key) replays the original result
+//     bytes, for a pending original (ci_pass, which stays pending without an
+//     approval) and a terminal one (ci_fail, a veto);
+//   - duplicate: the same statement under another key is a duplicate vote.
+//     After a pending original it refuses duplicate_observation in every
+//     window. After a terminal original it refuses epoch_settled in the
+//     decision and tally windows (planning reads the settled epoch) and
+//     duplicate_observation in the group and observation windows (planning
+//     read the epoch open, then its own observation), while the same
+//     request sent later refuses epoch_settled.
+//
+// Before the group-before-observation read order, the group window (a
+// commit between the observation read and the claim read) left planning
+// with a claim of the same statement and no observation, an untyped error
+// (internal_error on the wire) for both the identical and the duplicate
+// request. The overlapping call never opens a write transaction, writes
+// nothing and begins no fence admission.
+func TestWriterReplayRaceEpochReads(t *testing.T) {
+	forEngines(t, func(t *testing.T, h *testHost) {
+		f := newWriterFixture(t, h)
+		overlapping, held := overlappingWriter(t, f)
+		type variant struct {
+			name      string
+			statement string
+			terminal  bool
+			duplicate bool
+		}
+		variants := []variant{
+			{"identical-pending", StatementCIPass, false, false},
+			{"identical-terminal", StatementCIFail, true, false},
+			{"duplicate-pending", StatementCIPass, false, true},
+			{"duplicate-terminal", StatementCIFail, true, true},
+		}
+		gates := 1
+		for _, window := range epochWindows() {
+			for _, v := range variants {
+				label := window.name + "/" + v.name
+				gates++
+				suffix := fmt.Sprintf("%d", gates)
+				// Each scenario reports on its own; they run in order on
+				// one fixture, each on its own fresh gate.
+				t.Run(label, func(t *testing.T) {
+					f.seedGate(t, suffix, nil)
+					gateID := "review-" + suffix
+					gate := testNode(gateID)
+					key := testKey("race/epoch/" + label + "/original")
+					overlapKey := key
+					if v.duplicate {
+						overlapKey = testKey("race/epoch/" + label + "/duplicate")
+					}
+					for _, k := range []string{key, overlapKey} {
+						f.scopes["service:ci2 "+k] = [2]string{"service:ci2", k}
+					}
+					original := f.request(t, attestArgs{gate: gateID, statement: v.statement}, key)
+					overlap := f.request(t, attestArgs{gate: gateID, statement: v.statement}, overlapKey)
+					var first AttestOutcome
+					var firstErr error
+					var afterOriginal map[string]string
+					var ticketsAfterOriginal int
+					fired := held.count()
+					held.arm(window.key(gate, v.statement), func() {
+						first, firstErr = f.writer.Attest(h.ctx, testCI2, original)
+						afterOriginal, ticketsAfterOriginal = f.image(t), f.fence.count()
+					})
+					mark := f.audit.mark()
+					out, err := overlapping.Attest(h.ctx, testCI2, overlap)
+					if held.count() != fired+1 {
+						t.Fatalf("%s: the window hook fired %d times, want once", label, held.count()-fired)
+					}
+					if firstErr != nil {
+						t.Fatalf("%s: the original execution: %v", label, firstErr)
+					}
+					result, derr := DecodeResult(first.Result)
+					if derr != nil || first.Replayed || (result.Decision != nil) != v.terminal {
+						t.Fatalf("%s: the original was not a fresh %s execution: %s (%v)", label, map[bool]string{true: "terminal", false: "pending"}[v.terminal], first.Result, derr)
+					}
+					if v.terminal && result.Decision.Outcome != OutcomeFailure {
+						t.Fatalf("%s: the terminal original did not settle a failure: %s", label, first.Result)
+					}
+					switch {
+					case !v.duplicate:
+						if err != nil || !out.Replayed || !bytes.Equal(out.Result, first.Result) || out.Revision.String() != first.Revision.String() {
+							t.Fatalf("%s: the overlapping identical request did not replay the original bytes: %+v %v", label, out, err)
+						}
+					default:
+						want := ReasonDuplicateObservation
+						if v.terminal && (window.name == "decision" || window.name == "tally") {
+							want = ReasonEpochSettled
+						}
+						if _, typed := RefusalOf(err); !typed {
+							t.Fatalf("%s: the overlapping duplicate vote got an untyped error, want precondition_failed %s: %v", label, want, err)
+						}
+						if got := refusalOf(t, err); got.Code != CodePreconditionFailed || got.Reason != want {
+							t.Fatalf("%s: the overlapping duplicate vote refused %+v, want precondition_failed %s", label, got, want)
+						}
+					}
+					if txs := f.audit.since(mark); len(txs) != 1 {
+						t.Fatalf("%s: want only the original's write transaction, got %d", label, len(txs))
+					}
+					if f.fence.count() != ticketsAfterOriginal {
+						t.Errorf("%s: the overlapping request began a fence admission", label)
+					}
+					f.assertUnchanged(t, afterOriginal, label+": the overlapping request")
+
+					// The same request sent after the original commits.
+					later, err := f.writer.Attest(h.ctx, testCI2, overlap)
+					switch {
+					case !v.duplicate:
+						if err != nil || !later.Replayed || !bytes.Equal(later.Result, first.Result) {
+							t.Fatalf("%s: a later identical request did not replay: %+v %v", label, later, err)
+						}
+					default:
+						want := ReasonDuplicateObservation
+						if v.terminal {
+							want = ReasonEpochSettled
+						}
+						if got := refusalOf(t, err); got.Code != CodePreconditionFailed || got.Reason != want {
+							t.Fatalf("%s: a later duplicate vote refused %+v, want precondition_failed %s", label, got, want)
+						}
+					}
+					f.assertUnchanged(t, afterOriginal, label+": the later request")
+				})
+			}
+		}
+	})
+}
+
+// TestWriterGroupClaimWithoutObservation pins the one epoch view readEpoch's
+// order leaves to corruption: service:ci2's ci_result claim on ci_pass with
+// no ci_pass observation (labelled fixture state; no commit publishes one
+// without the other). Its own ci_pass is then an internal error, not a
+// typed refusal and never a replay or a write, after one planning attempt
+// and no write transaction; its ci_fail, the group's other statement, is
+// the typed exclusive_group_conflict.
+func TestWriterGroupClaimWithoutObservation(t *testing.T) {
+	forEngines(t, func(t *testing.T, h *testHost) {
+		f := newWriterFixture(t, h)
+		gate := testNode("review-1")
+		claim, err := EncodeGroup(Group{Gate: gate, Epoch: 1, ActorKey: "service:ci2", Group: GroupCIResult, Statement: StatementCIPass,
+			ObservationKey: keyOf(ObservationKey(gate, 1, "service:ci2", StatementCIPass))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.h.seedCheckpoints(t, map[string][]byte{keyOf(GroupKey(gate, 1, "service:ci2", GroupCIResult)): claim})
+		pass, fail := testKey("corrupt/ci-pass"), testKey("corrupt/ci-fail")
+		for _, k := range []string{pass, fail} {
+			f.scopes["service:ci2 "+k] = [2]string{"service:ci2", k}
+		}
+		before := f.image(t)
+		mark := f.audit.mark()
+		planned := f.principals.passes("service:ci2")
+		_, err = f.attest(t, testCI2, attestArgs{gate: "review-1", statement: StatementCIPass}, pass)
+		if err == nil {
+			t.Fatal("a claim without its observation was accepted")
+		}
+		if _, typed := RefusalOf(err); typed || restartable(err) || !strings.Contains(err.Error(), "exclusive group claim exists without its observation") {
+			t.Fatalf("a claim without its observation: %v, want the untyped inconsistency error", err)
+		}
+		if passes := f.principals.passes("service:ci2") - planned; passes != 0 {
+			t.Errorf("the inconsistent epoch reached lock planning %d times", passes)
+		}
+		_, err = f.attest(t, testCI2, attestArgs{gate: "review-1", statement: StatementCIFail}, fail)
+		if got := refusalOf(t, err); got.Code != CodePreconditionFailed || got.Reason != ReasonExclusiveGroupConflict {
+			t.Fatalf("the group's other statement refused %+v, want exclusive_group_conflict", got)
+		}
+		if txs := f.audit.since(mark); len(txs) != 0 {
+			t.Fatalf("the refused calls opened %d write transactions", len(txs))
+		}
+		f.assertUnchanged(t, before, "calls on an inconsistent epoch")
 	})
 }
