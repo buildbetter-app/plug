@@ -212,8 +212,12 @@ unknown name fails the test.
   queue/claim owner (D2, `COMPOSITION.md` section 7). The qualifying Q5
   cell runs on Profile I. This diagnostic is the literal record of that
   limitation here.
-- Its host sends every request once (`TransientAttempts: 1`), so each
-  outcome is recorded exactly as it came, never resent.
+- Its subject requests (the Q5 claim and null, the direct claim and the
+  close) are sent once (`v1host.WithoutTransientRetry`), so each outcome is
+  recorded exactly as it came. Its two setup creates may be resent after a
+  transient time-limit refusal that provably wrote nothing, like any
+  harness call (attempt 150: a create refused that way had ended the
+  PostgreSQL record before its subject).
 - Calls: the Agent's two creates, a Q5 claim and a Q5 null, a direct
   `bead.claim` of the same bead (recorded only), and the owner's default
   `bead.close`.

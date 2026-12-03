@@ -79,9 +79,9 @@ and after it shows no change, and the storage lease is not lost. Every send is
 a `wire.jsonl` line with its `attempt` and `trace_id`; each refusal is a
 `transient-refusal` note with the cause "unconfirmed", counted in the
 cell's `transient_refusals`. A call that expects a time-limit refusal sends
-with `v1host.WithoutTransientRetry(ctx)`, and a literal record (such as
-`D-lifecycle-q5`) sets `TransientAttempts: 1`. See the v1host README, "Wire
-client".
+with `v1host.WithoutTransientRetry(ctx)`, as `D-lifecycle-q5` does for its
+subject requests, and a host whose every call must be literal sets
+`TransientAttempts: 1`. See the v1host README, "Wire client".
 
 ## 2. The edition-2 record and the `Ontology` hook
 
@@ -409,8 +409,9 @@ construction otherwise.
      handed to the queue/claim owner (S6c).
    - `D-lifecycle-q5` is the literal record of that limitation on the stock
      fixed host with the same User-close policy (Profile L's policy without
-     the V1 leaves). Its host sends each request once
-     (`TransientAttempts: 1`), so every outcome is recorded as it came.
+     the V1 leaves). It sends its subject requests once
+     (`v1host.WithoutTransientRetry`), so each outcome is recorded as it
+     came.
 5. **`event.list` over the seeding changeset.**
    - The seeded `lifecycle_policy` record has no canonical event in the
      default describer (section 2).

@@ -143,8 +143,12 @@ type lifecycleRequest struct {
 	Details    map[string]any `json:"details,omitempty"`
 	Transport  string         `json:"transport_error,omitempty"`
 	ElapsedMS  int64          `json:"elapsed_ms"`
-	Before     lifecycleState `json:"before"`
-	After      lifecycleState `json:"after"`
+	// Attempt is the send that answered: 1 for a subject request, which is
+	// never resent; a setup create resent after transient refusals has a
+	// higher attempt, and those refusals are in wire.jsonl and notes.jsonl.
+	Attempt int            `json:"attempt"`
+	Before  lifecycleState `json:"before"`
+	After   lifecycleState `json:"after"`
 	// StallCaptures counts the goroutine captures taken while the request
 	// was still in flight (notes kind lifecycle-q5-stall).
 	StallCaptures int `json:"stall_captures"`
@@ -253,15 +257,11 @@ func runDiagLifecycleQ5(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1
 	var alpha, beta string
 
 	c.Step("open", func(t *testing.T) {
-		// TransientAttempts 1: this is the literal Profile L record, so every
-		// request is sent once and its outcome is recorded as it came, never
-		// resent after a time-limit refusal.
 		s = openHost(ctx, t, c, rec, e, v1host.HostConfig{
 			InstallLifecycle: true,
 			Lifecycle: []authzrpc.LifecycleGrant{
 				v1host.CloseGrant(v1host.DefaultProject, role(t, v1host.RoleOwner), "issue", "todo", "done"),
 			},
-			TransientAttempts: 1,
 		})
 		d := s.digest(t, "open", "after")
 		if d.Head != 1 || d.Changesets != 1 || d.Receipts != 0 || d.Records != 2 {
@@ -270,12 +270,23 @@ func runDiagLifecycleQ5(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1
 	})
 
 	c.Step("requests", func(t *testing.T) {
-		probe := func(label, role, method string, params map[string]any) *lifecycleRequest {
+		// The subject requests (the Q5 claim and null, the direct claim and
+		// the close) are the literal record: each is sent once
+		// (WithoutTransientRetry), so its outcome is recorded as it came. The
+		// setup creates may be resent after a transient time-limit refusal
+		// that provably wrote nothing (attempt 150: a create refused that way
+		// ended the PostgreSQL record before its subject), like any harness
+		// call; such a refusal stays in wire.jsonl and notes.jsonl.
+		probe := func(label, role, method string, params map[string]any, literal bool) *lifecycleRequest {
 			t.Helper()
 			r := &lifecycleRequest{Label: label, Role: role}
 			r.Before = lifecycleProbeState(ctx, c, s.h, label, "before")
 			watch := watchStall(label)
-			r.x = s.call(label, s.h.Credential(role), method, params, s.keyed(label))
+			callCtx := s.ctx
+			if literal {
+				callCtx = v1host.WithoutTransientRetry(callCtx)
+			}
+			r.x = s.h.Client().Call(callCtx, c, label, s.h.Credential(role), method, params, s.keyed(label))
 			stalls := watch.stop()
 			r.After = lifecycleProbeState(ctx, c, s.h, label, "after")
 			r.StallCaptures, r.stalls = len(stalls), stalls
@@ -284,6 +295,7 @@ func runDiagLifecycleQ5(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1
 			}
 			x := r.x
 			r.Method, r.Seq, r.HTTPStatus, r.ErrorCode, r.Transport, r.ElapsedMS = x.Method, x.Seq, x.HTTPStatus, x.ErrorCode, x.TransportError, x.Elapsed.Milliseconds()
+			r.Attempt = x.Attempt
 			if x.Error != nil {
 				r.Hint, r.Retryable, r.Details = x.Error.Data.Hint, x.Error.Data.Retryable, x.Error.Data.Details
 			}
@@ -299,7 +311,7 @@ func runDiagLifecycleQ5(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1
 		}
 		created := map[string]string{}
 		for _, b := range []struct{ name, title string }{{"alpha", "d-alpha"}, {"beta", "d-beta"}} {
-			r := probe("create."+b.name, v1host.RoleWorker, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": b.title}})
+			r := probe("create."+b.name, v1host.RoleWorker, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": b.title}}, false)
 			var commit commitResult
 			if r.x.Error == nil && r.x.DecodeResult(&commit) == nil && len(commit.Results) == 1 {
 				created[b.name] = commit.Results[0].Ref.ID
@@ -310,13 +322,13 @@ func runDiagLifecycleQ5(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1
 			t.Fatalf("the workload creates did not both return a bead (alpha %t, beta %t); see the lifecycle-q5-request notes", alpha != "", beta != "")
 		}
 		claim := map[string]any{"filter": map[string]any{"resources": []string{alpha}}}
-		probe("q5-claim", v1host.RoleWorker, "bead.claimNext", claim)
-		probe("q5-null", v1host.RoleWorker, "bead.claimNext", claim)
+		probe("q5-claim", v1host.RoleWorker, "bead.claimNext", claim, true)
+		probe("q5-null", v1host.RoleWorker, "bead.claimNext", claim, true)
 		// Not a Q5 step: the same Agent's direct claim of the same bead,
 		// recorded (never checked) to show the outcome of the one claim
 		// claimNext attempts.
-		probe("claim-direct", v1host.RoleWorker, "bead.claim", map[string]any{"id": map[string]any{"id": alpha}})
-		probe("close", v1host.RoleOwner, "bead.close", map[string]any{"id": map[string]any{"id": beta}})
+		probe("claim-direct", v1host.RoleWorker, "bead.claim", map[string]any{"id": map[string]any{"id": alpha}}, true)
+		probe("close", v1host.RoleOwner, "bead.close", map[string]any{"id": map[string]any{"id": beta}}, true)
 	})
 
 	c.Step("checks", func(t *testing.T) {
