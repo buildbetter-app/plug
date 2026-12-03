@@ -64,13 +64,13 @@ func (s *peekHook) count() int {
 // the overlapping call, whose storage port carries a peek hook.
 func overlappingWriter(t *testing.T, f *writerFixture) (*Writer, *peekHook) {
 	t.Helper()
-	hooked := &peekHook{Storage: f.storage}
+	held := &peekHook{Storage: f.storage}
 	w, err := NewWriter(f.audit, f.h.lease, Ports{Principals: f.principals, Presence: f.presence, Authority: f.authority, Fence: f.fence,
-		Instances: f.instances, Policies: f.policies, GateNode: f.node, Storage: hooked, Clock: f.clock.Now})
+		Instances: f.instances, Policies: f.policies, GateNode: f.node, Storage: held, Clock: f.clock.Now})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return w, hooked
+	return w, held
 }
 
 // requireTerminalOriginal requires the original execution to have settled
@@ -100,7 +100,7 @@ func TestWriterReplayRacePlanning(t *testing.T) {
 		f := newWriterFixture(t, h)
 		f.seedGate(t, "2", nil)
 		f.seedGate(t, "3", nil)
-		overlapping, hooked := overlappingWriter(t, f)
+		overlapping, held := overlappingWriter(t, f)
 
 		// 1. The identical request overlapping its terminal original.
 		key := testKey("race/planning/identical")
@@ -110,14 +110,14 @@ func TestWriterReplayRacePlanning(t *testing.T) {
 		var originalErr error
 		var afterOriginal map[string]string
 		var ticketsAfterOriginal int
-		hooked.arm(keyOf(DecisionKey(testNode("review-1"), 1)), func() {
+		held.arm(keyOf(DecisionKey(testNode("review-1"), 1)), func() {
 			original, originalErr = f.writer.Attest(h.ctx, testCI2, req)
 			afterOriginal, ticketsAfterOriginal = f.image(t), f.fence.count()
 		})
 		mark := f.audit.mark()
 		out, err := overlapping.Attest(h.ctx, testCI2, req)
-		if hooked.count() != 1 {
-			t.Fatalf("identical: the window hook fired %d times, want 1", hooked.count())
+		if held.count() != 1 {
+			t.Fatalf("identical: the window hook fired %d times, want 1", held.count())
 		}
 		requireTerminalOriginal(t, "identical", original, originalErr, OutcomeFailure)
 		if err != nil || !out.Replayed || !bytes.Equal(out.Result, original.Result) || out.Revision.String() != original.Revision.String() {
@@ -139,14 +139,14 @@ func TestWriterReplayRacePlanning(t *testing.T) {
 		f.scopes["service:ci2 "+key] = [2]string{"service:ci2", key}
 		first := f.request(t, attestArgs{gate: "review-2", statement: StatementCIFail}, key)
 		changed := f.request(t, attestArgs{gate: "review-2", statement: StatementCIPass}, key)
-		hooked.arm(keyOf(DecisionKey(testNode("review-2"), 1)), func() {
+		held.arm(keyOf(DecisionKey(testNode("review-2"), 1)), func() {
 			original, originalErr = f.writer.Attest(h.ctx, testCI2, first)
 			afterOriginal, ticketsAfterOriginal = f.image(t), f.fence.count()
 		})
 		mark = f.audit.mark()
 		_, err = overlapping.Attest(h.ctx, testCI2, changed)
-		if hooked.count() != 2 {
-			t.Fatalf("changed: the window hook fired %d times in all, want 2", hooked.count())
+		if held.count() != 2 {
+			t.Fatalf("changed: the window hook fired %d times in all, want 2", held.count())
 		}
 		requireTerminalOriginal(t, "changed", original, originalErr, OutcomeFailure)
 		if got := refusalOf(t, err); got.Code != CodeIdempotencyKeyReused {
@@ -167,13 +167,13 @@ func TestWriterReplayRacePlanning(t *testing.T) {
 		key = testKey("race/planning/pending")
 		f.scopes["service:ci "+key] = [2]string{"service:ci", key}
 		pending := f.request(t, attestArgs{gate: "review-3", statement: StatementCIPass}, key)
-		hooked.arm(keyOf(DecisionKey(testNode("review-3"), 1)), func() {
+		held.arm(keyOf(DecisionKey(testNode("review-3"), 1)), func() {
 			original, originalErr = f.writer.Attest(h.ctx, testCI, pending)
 			afterOriginal = f.image(t)
 		})
 		out, err = overlapping.Attest(h.ctx, testCI, pending)
-		if originalErr != nil || hooked.count() != 3 {
-			t.Fatalf("pending: original %v, hook fired %d times in all", originalErr, hooked.count())
+		if originalErr != nil || held.count() != 3 {
+			t.Fatalf("pending: original %v, hook fired %d times in all", originalErr, held.count())
 		}
 		if result, derr := DecodeResult(original.Result); derr != nil || result.Decision != nil {
 			t.Fatalf("pending: the original was not pending: %s", original.Result)

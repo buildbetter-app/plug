@@ -189,8 +189,8 @@ PLUG_TEST_CONTAINER_LABEL=$RUN TEST_UNDECLARED_OUTPUTS_DIR=$OUT \
 ```
 
 Select one cell with `-run 'TestAT1'`, `-run 'TestAT4'` (both AT4 cells) or `-run 'TestAT6'`, or the whole
-package with `-run .` (every cell on both engines; it took about two
-to three minutes on the shared host at load averages of 150-250). Every run writes `v1-attest/cells.json` for
+package with `-run .` (every cell on both engines; it took two to five
+minutes on the shared host at load averages of 150-260). Every run writes `v1-attest/cells.json` for
 both engines under its own outputs directory.
 
 After a killed run, remove only the exact container name recorded in
