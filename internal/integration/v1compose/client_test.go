@@ -71,9 +71,12 @@ func (h *host) call(step, who, method string, params map[string]any) reply {
 }
 
 // callToken sends one JSON-RPC request with an explicit bearer. A retryable
-// authn_unavailable (HTTP 503) never reaches a handler; it is recorded,
-// required to change no durable state, and retried a bounded number of
-// times.
+// authn_unavailable (HTTP 503) from transport admission never reaches a
+// handler; it is recorded, counted (admissionRetries), required to change no
+// durable state, and retried a bounded number of times. The owner's
+// re-admission of the bearer before release can also answer
+// authn_unavailable after a dispatch (it then traces credential_refused for
+// the request); the same no-change requirement applies.
 //
 // On the full-host cells a retryable authz_unavailable (HTTP 200) is handled
 // the same way. The authorization chain runs every evaluation under its
@@ -92,6 +95,7 @@ func (h *host) callToken(step, who, token, method string, params map[string]any)
 			return r
 		case r.Status == http.StatusServiceUnavailable && r.Error.Data.Code == "authn_unavailable" && attempt < 4:
 			h.conserve(step+"/transient-admission", before)
+			h.admissionRetries++
 			h.ev.readback(step, "transient admission unavailable (retryable 503, no handler reached); retried", map[string]any{"attempt": attempt})
 			time.Sleep(25 * time.Millisecond)
 		case h.opts.profile != "" && r.Status == http.StatusOK && r.Error.Data.Code == "authz_unavailable" && attempt < 6:

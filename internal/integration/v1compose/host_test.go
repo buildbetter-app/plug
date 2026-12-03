@@ -176,6 +176,10 @@ type host struct {
 	released int
 	ids      map[string]*identity
 	tokens   []string
+	// admissionRetries counts callToken's retries of a transient
+	// authn_unavailable answer (C6 accepts a refused attempt's reads only
+	// within this count).
+	admissionRetries int
 }
 
 func newIssuer(t *testing.T, name string, kinds map[principal.Kind]string, c *clock) *principalauthn.Issuer {

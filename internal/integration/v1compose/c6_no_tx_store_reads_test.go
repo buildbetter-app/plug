@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/presence"
 	"github.com/buildbetter-app/plugs/internal/core/principal"
@@ -28,6 +30,9 @@ const (
 	c6BaselineKey   = "principal/v1compose/control-baseline"
 	c6MutationKey   = "principal/v1compose/control-load-after-lock"
 )
+
+// c6StopID is the shape of an answered stop ID.
+var c6StopID = regexp.MustCompile(`^stop:[0-9a-f]{32}$`)
 
 // c6Phases is the only transaction shape a protected or journal writer may
 // have: open, Lock, Head, then the no-op commit. A store-level call inside it
@@ -52,7 +57,19 @@ type c6Row struct {
 	CallsAfterLastTx int            `json:"callsAfterLastTransaction"`
 	CallOps          map[string]int `json:"callOps"`
 	AttributedCalls  int            `json:"callsAttributedToRequest,omitempty"`
-	Violations       []storeCall    `json:"violations"`
+	// Connection is the HTTP request's connection (its owner dispatch
+	// event's).
+	Connection string `json:"connection,omitempty"`
+	// Attribution is, per transaction, whose context it and the store-level
+	// calls leading to it run on: "request", "owner-floor-sender" or "none".
+	Attribution []string `json:"transactionAttribution,omitempty"`
+	// AdmissionRetries counts callToken's authn_unavailable retries during
+	// the operation, and RefusedAttempts lists, per refused attempt's request
+	// identity, the store-level reads it made before its retry was
+	// dispatched (see c6Account).
+	AdmissionRetries int                    `json:"admissionRetries,omitempty"`
+	RefusedAttempts  map[string][]storeCall `json:"refusedAttemptCalls,omitempty"`
+	Violations       []storeCall            `json:"violations"`
 }
 
 // c6Wrappers tracks every instrumented wrapper the cell used and how many
@@ -72,32 +89,115 @@ func (w *c6Wrappers) index(store *instrStore) int {
 	return len(w.stores)
 }
 
+// c6Expect is what c6Account requires of one operation beyond its wrapper
+// marks.
+type c6Expect struct {
+	// committed lists the fence intent methods the transactions committed
+	// through, in order.
+	committed []string
+	// request is the request identity the owner bound for an HTTP operation
+	// ("" for trusted offline and owner lifecycle operations, which run under
+	// the test's background context), and connection the connection of its
+	// owner dispatch event.
+	request, connection string
+	// floorSender marks, per transaction, the ones the owner's single floor
+	// sender commits (nil marks none).
+	floorSender []bool
+	// retries counts callToken's authn_unavailable retries during the
+	// operation, and streams holds every trace stream recorded during it.
+	retries int
+	streams map[string]bool
+}
+
 // c6Account builds the row of one operation from a wrapper mark and requires
 // the exact accounting: zero store-level calls while a transaction was open,
 // exactly len(committed) transactions, each committed with the canonical
 // phase shape and staging only its own plane (the owner journal key for the
-// journal's methods, host-owned protected keys otherwise), each attributed to
-// request ("" for trusted offline and owner lifecycle operations, which run
-// under the test's background context), every store-level call of an HTTP
-// operation attributed to its request, and no transaction left open.
-// committed lists the fence intent methods the transactions committed
-// through, in order; the fence's committed events since recordMark must
-// match it exactly when checkFence is set.
-func (h *host) c6Account(w *c6Wrappers, table *[]c6Row, name, route string, store *instrStore, calls, txs int, request string, committed []string) c6Row {
+// journal's methods, host-owned protected keys otherwise), and no
+// transaction left open.
+//
+// Attribution is required per transaction and per Write segment (the calls
+// after the previous transaction's Write, through the transaction's own
+// Write). A transaction the owner's single floor sender commits (the stop's
+// floor confirmation) runs on the owner-lifetime context, never the
+// caller's, so it and its segment's calls carry no request and no connection,
+// and it runs on a goroutine of its own; nothing may follow it. Every other
+// transaction and segment carries the operation's request ("" for trusted
+// offline and owner lifecycle operations), and each call or transaction of
+// an HTTP request also carries its connection; calls after the last Write
+// belong to the operation's own path. The fence binds a floor-sender
+// transaction to its operation instead (c6StopChain).
+//
+// One exception is a pre-dispatch admission retry. callToken retries an
+// authn_unavailable answer, and the refused attempt may already have made
+// registry reads under its own request identity. A call carrying an identity
+// X other than the request and "" is accepted only when X appears in no
+// trace stream of the operation (no dispatch and no owner refusal after
+// dispatch), every call carrying X is a read made before the request's first
+// call, no transaction carries X, and the operation saw at least as many
+// retries as distinct identities X.
+func (h *host) c6Account(w *c6Wrappers, table *[]c6Row, name, route string, store *instrStore, calls, txs int, want c6Expect) c6Row {
 	h.t.Helper()
-	want := len(committed)
+	count := len(want.committed)
+	if want.floorSender != nil && len(want.floorSender) != count {
+		h.t.Fatalf("%s: %d floor-sender marks for %d transactions", name, len(want.floorSender), count)
+	}
+	sender := func(i int) bool { return i < len(want.floorSender) && want.floorSender[i] }
+	// attributed is the request and connection of transaction i and of the
+	// calls of its segment.
+	attributed := func(i int) (string, string) {
+		if sender(i) {
+			return "", ""
+		}
+		return want.request, want.connection
+	}
 	got, violations, done := store.since(calls, txs)
-	row := c6Row{Operation: name, Route: route, Wrapper: w.index(store), Request: request, Transactions: done, FenceCommits: committed,
-		CallOps: map[string]int{}, Violations: append([]storeCall{}, violations...)}
-	n := 0
-	for _, call := range got {
+	row := c6Row{Operation: name, Route: route, Wrapper: w.index(store), Request: want.request, Connection: want.connection, Transactions: done,
+		FenceCommits: want.committed, CallOps: map[string]int{}, AdmissionRetries: want.retries, Violations: append([]storeCall{}, violations...)}
+	for i := 0; i < count; i++ {
+		switch {
+		case sender(i):
+			row.Attribution = append(row.Attribution, "owner-floor-sender")
+		case want.request != "":
+			row.Attribution = append(row.Attribution, "request")
+		default:
+			row.Attribution = append(row.Attribution, "none")
+		}
+	}
+	firstRequestCall := -1
+	for i, call := range got {
+		if want.request != "" && call.Request == want.request {
+			firstRequestCall = i
+			break
+		}
+	}
+	type foreignCall struct {
+		at   int
+		call storeCall
+	}
+	foreign := map[string][]foreignCall{}
+	var misattributed []storeCall
+	n, segment := 0, 0
+	for i, call := range got {
 		row.CallOps[call.Op]++
-		if request != "" && call.Request == request {
+		if want.request != "" && call.Request == want.request {
 			row.AttributedCalls++
+		}
+		wantRequest, wantConnection := want.request, want.connection
+		if segment < count {
+			wantRequest, wantConnection = attributed(segment)
+		}
+		switch {
+		case call.Request == wantRequest && (wantRequest == "" || call.Connection == wantConnection):
+		case want.request != "" && call.Request != "" && call.Request != want.request:
+			foreign[call.Request] = append(foreign[call.Request], foreignCall{at: i, call: call})
+		default:
+			misattributed = append(misattributed, call)
 		}
 		if call.Op == "Write" {
 			row.CallsBeforeTx = append(row.CallsBeforeTx, n)
 			n = 0
+			segment++
 			continue
 		}
 		n++
@@ -106,37 +206,74 @@ func (h *host) c6Account(w *c6Wrappers, table *[]c6Row, name, route string, stor
 	for _, tx := range done {
 		row.Outcomes = append(row.Outcomes, tx.Outcome)
 	}
+	for x, calls := range foreign {
+		if row.RefusedAttempts == nil {
+			row.RefusedAttempts = map[string][]storeCall{}
+		}
+		for _, c := range calls {
+			row.RefusedAttempts[x] = append(row.RefusedAttempts[x], c.call)
+		}
+	}
 	*table = append(*table, row)
 	if len(violations) != 0 {
 		h.t.Fatalf("%s: %d store-level calls while a write transaction was open: %+v", name, len(violations), violations)
 	}
-	if len(done) != want || len(row.CallsBeforeTx) != want {
-		h.t.Fatalf("%s: %d transactions ended (%d Write calls), want %d: %+v", name, len(done), len(row.CallsBeforeTx), want, done)
+	if len(done) != count || len(row.CallsBeforeTx) != count {
+		h.t.Fatalf("%s: %d transactions ended (%d Write calls), want %d: %+v", name, len(done), len(row.CallsBeforeTx), count, done)
+	}
+	requestGoroutines := map[uint64]bool{}
+	for i, tx := range done {
+		if !sender(i) {
+			requestGoroutines[tx.Goroutine] = true
+		}
 	}
 	for i, tx := range done {
 		if tx.Outcome != "committed" || !slices.Equal(tx.Phases, c6Phases) {
 			h.t.Fatalf("%s: transaction %d outcome %s phases %v, want committed with %v", name, tx.ID, tx.Outcome, tx.Phases, c6Phases)
 		}
-		if tx.Request != request {
-			h.t.Fatalf("%s: transaction %d attributed to request %q, want %q", name, tx.ID, tx.Request, request)
+		if request, connection := attributed(i); tx.Request != request || tx.Connection != connection {
+			h.t.Fatalf("%s: transaction %d attributed to request %q connection %q, want %q and %q", name, tx.ID, tx.Request, tx.Connection, request, connection)
 		}
-		journal := committed[i] == owner.StopMethod || strings.HasPrefix(committed[i], "owner.")
+		if sender(i) && (tx.Goroutine == 0 || requestGoroutines[tx.Goroutine]) {
+			h.t.Fatalf("%s: transaction %d (%s) is not the owner floor sender's: goroutine %d, request-path goroutines %v", name, tx.ID, want.committed[i], tx.Goroutine, requestGoroutines)
+		}
+		journal := want.committed[i] == owner.StopMethod || strings.HasPrefix(want.committed[i], "owner.")
 		for _, key := range tx.Staged {
 			if journal && key != journalKey || !journal && !principal.ProtectedNamespace(key) {
-				h.t.Fatalf("%s: transaction %d (%s) staged %v outside its plane", name, tx.ID, committed[i], tx.Staged)
+				h.t.Fatalf("%s: transaction %d (%s) staged %v outside its plane", name, tx.ID, want.committed[i], tx.Staged)
 			}
 		}
 		if len(tx.Staged) == 0 {
 			h.t.Fatalf("%s: transaction %d staged nothing", name, tx.ID)
 		}
 	}
-	if request != "" && row.AttributedCalls != len(got) {
-		h.t.Fatalf("%s: %d of %d store-level calls carry the request's attribution", name, row.AttributedCalls, len(got))
+	if len(misattributed) != 0 {
+		h.t.Fatalf("%s: %d of %d store-level calls do not carry their segment's attribution %v (request %q, connection %q): %+v",
+			name, len(misattributed), len(got), row.Attribution, want.request, want.connection, misattributed)
+	}
+	if count > 0 && sender(count-1) && n != 0 {
+		h.t.Fatalf("%s: %d store-level calls after the floor sender's confirmation", name, n)
+	}
+	for x, calls := range foreign {
+		for _, c := range calls {
+			if want.streams[x] || c.call.Op == "Write" || firstRequestCall < 0 || c.at > firstRequestCall {
+				h.t.Fatalf("%s: call %+v of another request %q is not a refused attempt's read before the request's first call (traced %v, first request call %d)",
+					name, c.call, x, want.streams[x], firstRequestCall)
+			}
+		}
+		for _, tx := range done {
+			if tx.Request == x {
+				h.t.Fatalf("%s: transaction %d belongs to the refused attempt %q", name, tx.ID, x)
+			}
+		}
+	}
+	if len(foreign) > want.retries {
+		h.t.Fatalf("%s: store-level calls of %d other requests, but only %d admission retries", name, len(foreign), want.retries)
 	}
 	if open := store.openCount(); open != 0 {
 		h.t.Fatalf("%s: %d write transactions still open", name, open)
 	}
-	w.accounted[store] += want
+	w.accounted[store] += count
 	return row
 }
 
@@ -154,13 +291,15 @@ func (h *host) c6Committed(mark uint64) []string {
 
 // c6Measure drives one operation on the current wrapper and requires that
 // the fence committed exactly the listed intents meanwhile (one per write
-// transaction). fn returns the request identity the owner bound for an HTTP
-// operation, or "".
-func (h *host) c6Measure(w *c6Wrappers, table *[]c6Row, name, route string, committed []string, fn func() string) {
+// transaction). floorSender marks the transactions the owner's floor sender
+// commits (nil for none). fn returns the request identity the owner bound for
+// an HTTP operation, or "".
+func (h *host) c6Measure(w *c6Wrappers, table *[]c6Row, name, route string, committed []string, floorSender []bool, fn func() string) {
 	h.t.Helper()
 	store := h.store
 	calls, txs := store.mark()
 	mark := h.record.Mark()
+	retries := h.admissionRetries
 	request := fn()
 	if store != h.store {
 		h.t.Fatalf("%s: the instrumented wrapper changed during the operation", name)
@@ -168,7 +307,19 @@ func (h *host) c6Measure(w *c6Wrappers, table *[]c6Row, name, route string, comm
 	if got := h.c6Committed(mark); !slices.Equal(got, committed) {
 		h.t.Fatalf("%s: fence committed %v, want %v", name, got, committed)
 	}
-	h.c6Account(w, table, name, route, store, calls, txs, request, committed)
+	want := c6Expect{committed: committed, request: request, floorSender: floorSender, retries: h.admissionRetries - retries, streams: map[string]bool{}}
+	for _, event := range h.record.Since(mark) {
+		if event.Stream != "" {
+			want.streams[event.Stream] = true
+		}
+		if request != "" && event.Source == owner.SourceOwner && event.Kind == owner.EventDispatch && event.Stream == request {
+			want.connection = event.Connection
+		}
+	}
+	if request != "" && want.connection == "" {
+		h.t.Fatalf("%s: no owner dispatch with a connection for request %s", name, request)
+	}
+	h.c6Account(w, table, name, route, store, calls, txs, want)
 }
 
 // c6Repeat returns n copies of method.
@@ -220,41 +371,41 @@ func TestC6NoTxStoreReads(t *testing.T) {
 		// Composition and the term start. v1compose.New refuses a covered
 		// store with plain reads and opens no transaction; Start writes the
 		// journal's term entry in exactly one fenced control transaction.
-		h.c6Measure(w, &table, "compose host (v1compose.New)", "owner-lifecycle", nil, func() string { h.bind(); return "" })
-		h.c6Measure(w, &table, "owner start (journal term entry)", "owner-lifecycle", []string{"owner.start"}, func() string { h.start(); return "" })
+		h.c6Measure(w, &table, "compose host (v1compose.New)", "owner-lifecycle", nil, nil, func() string { h.bind(); return "" })
+		h.c6Measure(w, &table, "owner start (journal term entry)", "owner-lifecycle", []string{"owner.start"}, nil, func() string { h.start(); return "" })
 
 		// The harness installation: PutIssuer x2, PutNode x3, Bind x3,
 		// credential issue x3 and enrollment x2, each one protected write.
-		h.c6Measure(w, &table, "registry installation (11 registry writes, 2 enrollments)", "trusted-offline", append(c6Repeat(v1compose.MethodRegistryCommit, 11), c6Repeat(v1compose.MethodPresenceCommit, 2)...), func() string { h.installRegistry(); return "" })
+		h.c6Measure(w, &table, "registry installation (11 registry writes, 2 enrollments)", "trusted-offline", append(c6Repeat(v1compose.MethodRegistryCommit, 11), c6Repeat(v1compose.MethodPresenceCommit, 2)...), nil, func() string { h.installRegistry(); return "" })
 
 		// Each registry mutation individually, then enrollment of a new human.
 		reg := h.app.Registry()
 		extra := newIssuer(t, "c6_extra_issuer", map[principal.Kind]string{principal.KindService: "ci_verifier"}, h.clock)
-		h.c6Measure(w, &table, "registry PutIssuer", "trusted-offline", []string{v1compose.MethodRegistryCommit}, func() string {
+		h.c6Measure(w, &table, "registry PutIssuer", "trusted-offline", []string{v1compose.MethodRegistryCommit}, nil, func() string {
 			if _, err := reg.PutIssuer(h.ctx, extra.Entry()); err != nil {
 				t.Fatalf("PutIssuer: %v", err)
 			}
 			return ""
 		})
 		carol := &identity{label: "carol", issuer: h.people, subject: "carol@people", kind: principal.KindUser, node: nodeRef("hum-carol"), nodeType: "human"}
-		h.c6Measure(w, &table, "registry PutNode", "trusted-offline", []string{v1compose.MethodRegistryCommit}, func() string {
+		h.c6Measure(w, &table, "registry PutNode", "trusted-offline", []string{v1compose.MethodRegistryCommit}, nil, func() string {
 			if _, err := reg.PutNode(h.ctx, principal.Node{Ref: carol.node, Type: carol.nodeType, Status: principal.StatusActive, Fields: map[string]string{"employment": "current"}}); err != nil {
 				t.Fatalf("PutNode: %v", err)
 			}
 			return ""
 		})
-		h.c6Measure(w, &table, "registry Bind", "trusted-offline", []string{v1compose.MethodRegistryCommit}, func() string {
+		h.c6Measure(w, &table, "registry Bind", "trusted-offline", []string{v1compose.MethodRegistryCommit}, nil, func() string {
 			if _, err := reg.Bind(h.ctx, carol.issuer.Name(), carol.subject, carol.kind, carol.node); err != nil {
 				t.Fatalf("Bind: %v", err)
 			}
 			return ""
 		})
-		h.c6Measure(w, &table, "credential issue (Issuer.Issue -> RecordCredential)", "trusted-offline", []string{v1compose.MethodRegistryCommit}, func() string {
+		h.c6Measure(w, &table, "credential issue (Issuer.Issue -> RecordCredential)", "trusted-offline", []string{v1compose.MethodRegistryCommit}, nil, func() string {
 			h.issue(carol)
 			h.ids[carol.label] = carol
 			return ""
 		})
-		h.c6Measure(w, &table, "enrollment of a new human (presence.Service.Enroll)", "trusted-offline", []string{v1compose.MethodPresenceCommit}, func() string { h.enroll(carol); return "" })
+		h.c6Measure(w, &table, "enrollment of a new human (presence.Service.Enroll)", "trusted-offline", []string{v1compose.MethodPresenceCommit}, nil, func() string { h.enroll(carol); return "" })
 
 		// auth.stepUp.begin and auth.stepUp.complete over the public route:
 		// one protected presence write each, attributed to the request the
@@ -263,7 +414,7 @@ func TestC6NoTxStoreReads(t *testing.T) {
 		stepUp := func(step, label string) {
 			t.Helper()
 			var begun beginResult
-			h.c6Measure(w, &table, step+": auth.stepUp.begin", "public-http", []string{v1compose.MethodPresenceCommit}, func() string {
+			h.c6Measure(w, &table, step+": auth.stepUp.begin", "public-http", []string{v1compose.MethodPresenceCommit}, nil, func() string {
 				mark := h.record.Mark()
 				request := h.c6Wire("auth.stepUp.begin", func() {
 					var r reply
@@ -273,7 +424,7 @@ func TestC6NoTxStoreReads(t *testing.T) {
 				h.requireFencedCommit(step+"/begin", mark, "auth.stepUp.begin", aliceKey)
 				return request
 			})
-			h.c6Measure(w, &table, step+": auth.stepUp.complete", "public-http", []string{v1compose.MethodPresenceCommit}, func() string {
+			h.c6Measure(w, &table, step+": auth.stepUp.complete", "public-http", []string{v1compose.MethodPresenceCommit}, nil, func() string {
 				mark := h.record.Mark()
 				request := h.c6Wire("auth.stepUp.complete", func() {
 					done := h.complete(step+"/complete", "alice", begun.ChallengeID, h.assert("alice", begun.PublicKey))
@@ -295,14 +446,14 @@ func TestC6NoTxStoreReads(t *testing.T) {
 		stepUp("term-1", "c6-first")
 
 		// The remaining registry mutations on the new identity.
-		h.c6Measure(w, &table, "registry SetNodeStatus", "trusted-offline", []string{v1compose.MethodRegistryCommit}, func() string {
+		h.c6Measure(w, &table, "registry SetNodeStatus", "trusted-offline", []string{v1compose.MethodRegistryCommit}, nil, func() string {
 			node, err := reg.SetNodeStatus(h.ctx, carol.node, principal.StatusInactive)
 			if err != nil || node.Status != principal.StatusInactive {
 				t.Fatalf("SetNodeStatus: %+v %v", node, err)
 			}
 			return ""
 		})
-		h.c6Measure(w, &table, "registry RevokeCredential", "trusted-offline", []string{v1compose.MethodRegistryCommit}, func() string {
+		h.c6Measure(w, &table, "registry RevokeCredential", "trusted-offline", []string{v1compose.MethodRegistryCommit}, nil, func() string {
 			cred, err := reg.RevokeCredential(h.ctx, carol.issuer.Name(), carol.credential.ID)
 			if err != nil || cred.Status != principal.StatusRetired {
 				t.Fatalf("RevokeCredential: %+v %v", cred, err)
@@ -311,16 +462,38 @@ func TestC6NoTxStoreReads(t *testing.T) {
 		})
 
 		// identity.stop over the public route: the journal's keyed stop
-		// commit and, after the external floor append, the confirmation
-		// commit. Both run under the request's attribution.
-		h.c6Measure(w, &table, "identity.stop (journal stop commit + floor confirmation)", "public-http", []string{owner.StopMethod, "owner.confirm"}, func() string {
-			return h.c6Wire(owner.StopMethod, func() {
-				status, r := h.stop("stop-bob", "bob")
+		// commit runs under the request's attribution (request and
+		// connection). After the external floor append, the owner's single
+		// floor sender commits the confirmation on the owner-lifetime context
+		// (Storage M3's separately scheduled owner reconciler, Authority
+		// section 5 item 4), so that transaction and the sender's reads carry
+		// no request and no connection and run on the sender's own goroutine.
+		// The confirmation is bound to this request by the fence's own order
+		// and the answer's stop ID (c6StopChain), and the answer is released
+		// only after it committed. Exactly those two journal publications
+		// happen: the journal key's generation advances by two and nothing
+		// else changes.
+		h.c6Measure(w, &table, "identity.stop (journal stop commit + floor confirmation)", "public-http", []string{owner.StopMethod, "owner.confirm"}, []bool{false, true}, func() string {
+			mark := h.record.Mark()
+			bobKey := h.keyOf("bob")
+			before := h.digest()
+			journalBefore := h.c6Generation(journalKey)
+			var status owner.StopStatus
+			request := h.c6Wire(owner.StopMethod, func() {
+				var r reply
+				status, r = h.stop("stop-bob", "bob")
 				h.ok("stop-bob", r)
-				if status.Status != owner.StatusStopped || !status.Confirmed {
-					t.Fatalf("stop-bob: status %+v, want a confirmed stop", status)
+				if status.Status != owner.StatusStopped || !status.Confirmed || status.Replayed || !c6StopID.MatchString(status.StopID) ||
+					status.Term != h.term || status.Sequence != 1 || status.Chain == "" {
+					t.Fatalf("stop-bob: status %+v, want the confirmed first stop (sequence 1) of term %d with a stop ID and chain", status, h.term)
 				}
 			})
+			h.c6StopChain("stop-bob", mark, request, bobKey, status)
+			after := h.nothingPublished("stop-bob", before)
+			if journalAfter := h.c6Generation(journalKey); after.Journal == before.Journal || journalAfter != journalBefore+2 {
+				t.Fatalf("stop-bob: journal generation %d -> %d, want the stop commit and its confirmation (+2)", journalBefore, journalAfter)
+			}
+			return request
 		})
 
 		// Clean owner close and cold reopen: the old wrapper sees the
@@ -354,8 +527,8 @@ func TestC6NoTxStoreReads(t *testing.T) {
 			t.Fatalf("cold reopen: fence committed %v (journal entries %v), want the fence close, the journal close entry, the fence closed transition, then the journal start entry", closeKinds, journalCommits)
 		}
 		h.ev.readback("cold-reopen", "fence commits during close and reopen", map[string]any{"committed": closeKinds, "journalEntries": journalCommits})
-		h.c6Account(w, &table, "owner close (journal close entry)", "owner-lifecycle", old, oldCalls, oldTxs, "", []string{"owner.close"})
-		h.c6Account(w, &table, "cold reopen: compose host + owner start (journal term entry)", "owner-lifecycle", h.store, 0, 0, "", []string{"owner.start"})
+		h.c6Account(w, &table, "owner close (journal close entry)", "owner-lifecycle", old, oldCalls, oldTxs, c6Expect{committed: []string{"owner.close"}})
+		h.c6Account(w, &table, "cold reopen: compose host + owner start (journal term entry)", "owner-lifecycle", h.store, 0, 0, c6Expect{committed: []string{"owner.start"}})
 		stepUp("term-2", "c6-second")
 
 		// Every wrapper: the table accounts for every transaction it saw, and
@@ -396,6 +569,72 @@ func TestC6NoTxStoreReads(t *testing.T) {
 			}
 		}
 	})
+}
+
+// c6StopChain binds one identity.stop's two journal transactions to its
+// request through the fence's own decision order (the Recorder's order): the
+// owner's dispatch of the request with the caller's own key, the stop commit
+// that installs that key's deny under the answer's stop ID and sequence, the
+// one external floor append of that sequence, the owner's confirmation
+// commit of that stop ID, and only then the release of the request's answer
+// (stage, admit, write_begin, write_end).
+func (h *host) c6StopChain(step string, mark uint64, request string, key publication.Key, status owner.StopStatus) {
+	h.t.Helper()
+	events := h.record.Since(mark)
+	ownKey := func(e publication.Event) bool { return len(e.Keys) == 1 && e.Keys[0] == key }
+	fence := func(kind, method, stream string) func(publication.Event) bool {
+		return func(e publication.Event) bool {
+			return e.Source == publication.SourceFence && e.Kind == kind && (method == "" || e.Method == method) && (stream == "" || e.Stream == stream)
+		}
+	}
+	chain := []struct {
+		name  string
+		match func(publication.Event) bool
+	}{
+		{"dispatch", func(e publication.Event) bool {
+			return e.Source == owner.SourceOwner && e.Kind == owner.EventDispatch && e.Method == owner.StopMethod && e.Stream == request && ownKey(e)
+		}},
+		{"stop commit_begin", fence(publication.EventCommitBegin, owner.StopMethod, "")},
+		{"deny_installed", func(e publication.Event) bool {
+			return fence(publication.EventDenyInstalled, "", status.StopID)(e) && ownKey(e) && e.Sequence == status.Sequence
+		}},
+		{"stop committed", fence(publication.EventCommitted, owner.StopMethod, "")},
+		{"floor append", func(e publication.Event) bool {
+			return e.Source == publication.SourceFloor && e.Kind == authorityfloor.KindAppend && e.Sequence == status.Sequence && e.Error == ""
+		}},
+		{"confirm commit_begin", fence(publication.EventCommitBegin, "owner.confirm", status.StopID)},
+		{"confirm committed", fence(publication.EventCommitted, "owner.confirm", status.StopID)},
+		{"answer stage", fence(publication.EventStage, "", request)},
+		{"answer admit", fence(publication.EventAdmit, "", request)},
+		{"answer write_begin", fence(publication.EventWriteBegin, "", request)},
+		{"answer write_end", fence(publication.EventWriteEnd, "", request)},
+	}
+	at := -1
+	seqs := map[string]uint64{}
+	for _, link := range chain {
+		found := -1
+		for i := at + 1; i < len(events); i++ {
+			if link.match(events[i]) {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			h.t.Fatalf("%s: no %s after the previous link of the stop chain", step, link.name)
+		}
+		at = found
+		seqs[link.name] = events[found].Seq
+	}
+	floor := 0
+	for _, e := range events {
+		if e.Source == publication.SourceFloor {
+			floor++
+		}
+	}
+	if floor != 1 {
+		h.t.Fatalf("%s: %d floor calls, want the one append of the stop", step, floor)
+	}
+	h.ev.readback(step, "identity.stop chain in fence order", map[string]any{"request": request, "stopId": status.StopID, "sequence": status.Sequence, "seq": seqs})
 }
 
 // c6Control is one deliberate tripwire control and its evidence.
