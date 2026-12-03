@@ -237,6 +237,11 @@ type vcOptions struct {
 	// provider, presence, owner journal and AttestParts.Now). Off, those use
 	// time.Now; the issuers always use the fixture clock.
 	HostClock bool
+	// WrapStore, when set, wraps the store the full host uses on every bind,
+	// outside the counting store (for example a cell's wrapper that holds one
+	// request's write transaction at its opening). The harness's own seeding,
+	// lease and digests stay on the raw store.
+	WrapStore func(driver.Store, publication.Tracer) driver.Store
 }
 
 // vcFullHost is one cell's full host on one engine location.
@@ -363,6 +368,9 @@ func (fx *vcFullHost) compose(ctx context.Context, bc v1host.BindContext, config
 			return v1host.Composed{}, fmt.Errorf("store %T lacks the shared driver surface", config.Store)
 		}
 		config.Store = &vcCountingStore{vcFullStore: full, tracer: fx.trace}
+	}
+	if fx.opts.WrapStore != nil {
+		config.Store = fx.opts.WrapStore(config.Store, fx.trace)
 	}
 	var attest v1compose.Attestation
 	if fx.opts.Attest {
