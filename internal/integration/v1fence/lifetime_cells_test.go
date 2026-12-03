@@ -117,6 +117,26 @@ func newRingHost(t *testing.T, e engine, floor *registryProcess, recorder *publi
 	return h, ring
 }
 
+// setupBead creates a bead as cell setup, not as the subject under test.
+// A retryable refusal (for example the authorization chain's 50 ms budget
+// running out on a loaded host) is retried with the same idempotency key at
+// most twice, logged, as a client must.
+func setupBead(t *testing.T, h *host, c *conn, token, label, title string) wireCall {
+	t.Helper()
+	for attempt := 0; ; attempt++ {
+		h.renew()
+		call := c.call(token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}},
+			map[string]any{"project": project, "idempotencyKey": idem(label + ":" + title), "return": "full"})
+		if call.Status == http.StatusOK && call.Reply.Error == nil {
+			return call
+		}
+		if attempt == 2 || call.Reply.Error == nil || !call.Reply.Error.Data.Retryable {
+			t.Fatalf("setup create %q: %s", title, describe(call))
+		}
+		t.Logf("setup create %q: retry %d after a retryable refusal: %s", title, attempt+1, describe(call))
+	}
+}
+
 // ownerEventsOf returns the owner events of kind among events.
 func ownerEventsOf(events []publication.Event, kind string) []publication.Event {
 	var out []publication.Event
@@ -240,7 +260,7 @@ func TestLifetimeCells(t *testing.T) {
 		calls := &journal{}
 		ev.attach(recorder, calls)
 		creator := ring.issue(t, worker("p1-creator"), time.Now().Add(2*time.Hour)).Token
-		createBead(t, h, h.conn(calls), creator, "creator", "p1 seed")
+		setupBead(t, h, h.conn(calls), creator, "creator", "p1 seed")
 		results := map[string]any{}
 		results["expiry-mid-stream"] = expiryMidStream(t, h, ring, recorder, calls, creator)
 		results["revoke-after-attach"] = revokeAfterAttach(t, h, ring, recorder, calls, creator)
@@ -278,7 +298,7 @@ func expiryMidStream(t *testing.T, h *host, ring *credentialRing, recorder *publ
 	if wait := time.Until(expires.Add(-lane + time.Second)); wait > 0 {
 		time.Sleep(wait)
 	}
-	createBead(t, h, c, creator, "creator", "p1 delivered before the expiry")
+	setupBead(t, h, c, creator, "creator", "p1 delivered before the expiry")
 	delta, ok := stream.next(10 * time.Second)
 	if !ok || delta.Err != nil || delta.Partial {
 		t.Fatalf("expiry: delta before the expiry: ok=%v %+v", ok, delta)
@@ -305,7 +325,7 @@ func expiryMidStream(t *testing.T, h *host, ring *credentialRing, recorder *publ
 		t.Fatalf("expiry: the stream ended at %v; want at the credential's expiry %v", end.At, expires)
 	}
 	closed := waitWatchCount(t, h, key, 0, "expiry")
-	createBead(t, h, c, creator, "creator", "p1 created after the expiry")
+	setupBead(t, h, c, creator, "creator", "p1 created after the expiry")
 
 	events := recorder.Events()
 	lastWrite := noWriteFrom(t, "expiry", events, key, expires)
@@ -353,7 +373,7 @@ func revokeAfterAttach(t *testing.T, h *host, ring *credentialRing, recorder *pu
 		t.Fatal("revoke: the provider did not revoke the key")
 	}
 	revoked := time.Now().UTC()
-	createBead(t, h, c, creator, "creator", "p1 created after the revoke")
+	setupBead(t, h, c, creator, "creator", "p1 created after the revoke")
 	end := streamEnd(t, "revoke", stream, 10*time.Second)
 	closed := waitWatchCount(t, h, key, 0, "revoke")
 
@@ -441,7 +461,7 @@ func TestLifetimeUnreportedExpiry(t *testing.T) {
 		ev.attach(recorder, calls)
 		c := h.conn(calls)
 		creator := h.issue(worker("p1u-creator"))
-		createBead(t, h, c, creator, "creator", "p1u seed")
+		setupBead(t, h, c, creator, "creator", "p1u seed")
 		expires := time.Now().Add(5 * time.Second).Truncate(time.Millisecond).UTC()
 		issued, err := h.keys.Issue(model.PrincipalRef{Kind: "user", ID: "user:v1fence-p1u-expiring"}, expires)
 		if err != nil {
@@ -455,7 +475,7 @@ func TestLifetimeUnreportedExpiry(t *testing.T) {
 		}
 		time.Sleep(time.Until(expires.Add(200 * time.Millisecond)))
 		mark := recorder.Mark()
-		createBead(t, h, c, creator, "creator", "p1u created after the expiry")
+		setupBead(t, h, c, creator, "creator", "p1u created after the expiry")
 		end := streamEnd(t, "unreported expiry", stream, 10*time.Second)
 		closed := waitWatchCount(t, h, key, 0, "unreported expiry")
 		events := recorder.Since(mark)
@@ -499,7 +519,7 @@ func TestStopPrecedesSizeRefusal(t *testing.T) {
 		creator := h.issue(worker("p7-creator"))
 		title := strings.Repeat("p7 oversize page ", 120)
 		for i := 0; i < 12; i++ {
-			createBead(t, h, c, creator, "creator", title+string(rune('a'+i)))
+			setupBead(t, h, c, creator, "creator", title+string(rune('a'+i)))
 		}
 
 		// Control: the page exceeds the limit for a live key.
