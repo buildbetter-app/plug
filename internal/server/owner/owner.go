@@ -479,7 +479,7 @@ func (o *Owner) Recover(ctx context.Context) error {
 			return fmt.Errorf("%w: floor entry %d differs from the local journal", ErrContinuity, i)
 		}
 	}
-	return o.fence.Recover(ctx, local.stopRecords())
+	return o.fence.Recover(ctx, o.fence.LatchEpoch(), local.stopRecords())
 }
 
 // checkCheckpointOwnership refuses start, before the journal publishes

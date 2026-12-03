@@ -203,3 +203,8 @@ func (g *CommitGate) Aborted() { g.Ticket().Aborted() }
 
 // Indeterminate latches data admission and releases the side.
 func (g *CommitGate) Indeterminate(reason string) { g.Ticket().Indeterminate(reason) }
+
+// LatchEpoch reports the latch epoch that Indeterminate set and whether it
+// raised the latch (see CommitTicket.LatchEpoch). It returns zero and false
+// before Acquire or without Indeterminate.
+func (g *CommitGate) LatchEpoch() (uint64, bool) { return g.Ticket().LatchEpoch() }
