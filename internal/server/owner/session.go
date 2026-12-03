@@ -334,12 +334,20 @@ func credentialExpiry(credential *authn.Credential) time.Time {
 	return credential.ExpiresAt
 }
 
+// readmitAttempts bounds the admissions of one re-admission while the
+// provider chain answers unavailable (for example when its 50 ms admission
+// budget runs out on a loaded host). A definitive refusal is never retried,
+// and no frame is released without a successful admission.
+const readmitAttempts = 3
+
 // readmit re-admits the bearer and returns the end of its frames' authority:
 // the credential's reported expiry, or zero when none is reported. A refusal
 // of a stopped key is the stop; an expired credential, a revoked or unknown
 // bearer, another principal or a stop is definitive and ends the credential's
 // watch session, so its unattached watches close too. A credential whose
-// reported expiry is not after the clock is refused as expired.
+// reported expiry is not after the clock is refused as expired. An
+// unavailable provider is asked again, readmitAttempts times in all, before
+// the frame is refused as authn_unavailable (the session lives on).
 func (c *bearerCredential) readmit(ctx context.Context) (time.Time, error) {
 	if errors.Is(ctx.Err(), context.Canceled) {
 		// The caller is gone: it receives nothing.
@@ -350,7 +358,17 @@ func (c *bearerCredential) readmit(ctx context.Context) (time.Time, error) {
 		// always mounts with the admission chain. Fail closed.
 		return time.Time{}, authn.ErrUnavailable
 	}
-	identity, err := c.admission.Admit(ctx, c.token)
+	var identity authn.Identity
+	var err error
+	for attempt := 0; attempt < readmitAttempts; attempt++ {
+		identity, err = c.admission.Admit(ctx, c.token)
+		if !errors.Is(err, authn.ErrUnavailable) || ctx.Err() != nil {
+			break
+		}
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return time.Time{}, publication.ErrCancelled
+	}
 	if err == nil && !c.samePrincipal(identity.Principal()) {
 		err = authn.ErrUnauthenticated
 	}

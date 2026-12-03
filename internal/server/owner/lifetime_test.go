@@ -89,8 +89,10 @@ type lifetimeOptions struct {
 	// credentials reports each key's expiry through an expiringRing; false
 	// authenticates with the bare ring, which reports none.
 	credentials bool
-	sessionTTL  time.Duration
-	fence       func(*publication.Config)
+	// provider, when set, wraps the bare ring instead (credentials unset).
+	provider   func(*authnapikey.Provider) authn.Provider
+	sessionTTL time.Duration
+	fence      func(*publication.Config)
 }
 
 // newLifetimeFixture is newWatchFixture with a configurable provider, watch
@@ -170,6 +172,8 @@ func newLifetimeFixture(t *testing.T, opts lifetimeOptions) (*watchFixture, *exp
 	if opts.credentials {
 		ring = newExpiringRing(f.keys)
 		provider = ring
+	} else if opts.provider != nil {
+		provider = opts.provider(f.keys)
 	}
 	registry, verifier := newMemoryRegistry(t)
 	cursorKey := sha256.Sum256([]byte("owner-lifetime-test-cursor-key"))
@@ -700,5 +704,90 @@ func TestCommitDeadlineAnswersRetryableBusy(t *testing.T) {
 	retry := f.call(writer, "bead.create", params, idempotencyKey("commit-deadline"))
 	if retry.status != http.StatusOK || retry.Error != nil || len(retry.Result) == 0 {
 		t.Fatalf("retry after the commit deadline: HTTP %d %s", retry.status, retry.raw)
+	}
+}
+
+// flakyRing answers unavailable for chosen calls of one bearer, as a provider
+// whose admission budget ran out does, and otherwise authenticates with the
+// ring.
+type flakyRing struct {
+	ring  *authnapikey.Provider
+	mu    sync.Mutex
+	token string
+	calls int
+	fail  map[int]bool
+}
+
+// arm counts the calls for token from one and fails the listed calls.
+func (r *flakyRing) arm(token string, fail ...int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.token, r.calls, r.fail = token, 0, map[int]bool{}
+	for _, call := range fail {
+		r.fail[call] = true
+	}
+}
+
+func (r *flakyRing) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func (r *flakyRing) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
+	r.mu.Lock()
+	unavailable := false
+	if token == r.token {
+		r.calls++
+		unavailable = r.fail[r.calls]
+	}
+	r.mu.Unlock()
+	if unavailable {
+		return model.PrincipalRef{}, authn.ErrUnavailable
+	}
+	return r.ring.Authenticate(ctx, token)
+}
+
+// TestReadmissionRetriesAnUnavailableProvider: a re-admission that the
+// provider answers unavailable is asked again, readmitAttempts times in all,
+// and the result is released once an admission succeeds. When every attempt
+// is unavailable the result is refused with the typed authn_unavailable
+// answer and the credential's session lives on.
+func TestReadmissionRetriesAnUnavailableProvider(t *testing.T) {
+	flaky := &flakyRing{}
+	f, _ := newLifetimeFixture(t, lifetimeOptions{provider: func(ring *authnapikey.Provider) authn.Provider {
+		flaky.ring = ring
+		return flaky
+	}})
+	params := map[string]any{"filter": map[string]any{}, "limit": 10}
+
+	// Call 1 is the transport admission; calls 2 and 3, the first two
+	// re-admission attempts, are unavailable; call 4 admits.
+	recovered := f.token(watchUser)
+	flaky.arm(recovered, 2, 3)
+	mark := f.recorder.Mark()
+	reply := f.call(recovered, EventListMethod, params, "")
+	if reply.status != http.StatusOK || reply.Error != nil || len(reply.Result) == 0 || flaky.count() != 4 {
+		t.Fatalf("event.list after two unavailable re-admissions: HTTP %d %s after %d provider calls; want the result after 4", reply.status, reply.raw, flaky.count())
+	}
+	if refused := ownerEvents(f.recorder.Events(), mark, EventCredentialRefused); len(refused) != 0 {
+		t.Fatalf("a recovered re-admission was refused: %+v", refused)
+	}
+
+	unavailable := f.token(watchUser)
+	key := publication.CredentialKey(unavailable)
+	flaky.arm(unavailable, 2, 3, 4)
+	mark = f.recorder.Mark()
+	reply = f.call(unavailable, EventListMethod, params, "")
+	if reply.status != http.StatusServiceUnavailable || reply.Error == nil || reply.Error.Data.Code != "authn_unavailable" || !reply.Error.Data.Retryable ||
+		len(reply.Result) != 0 || flaky.count() != 1+readmitAttempts {
+		t.Fatalf("event.list with an unavailable provider: HTTP %d %s after %d provider calls; want authn_unavailable after %d", reply.status, reply.raw, flaky.count(), 1+readmitAttempts)
+	}
+	events := f.recorder.Events()
+	if refused := ownerEvents(events, mark, EventCredentialRefused); len(refused) != 1 || refused[0].Error != "authn_unavailable" {
+		t.Fatalf("credential refusals %+v", refused)
+	}
+	if ends := sessionEnds(events, mark, key); len(ends) != 0 {
+		t.Fatalf("an unavailable provider ended the credential's session: %+v", ends)
 	}
 }
