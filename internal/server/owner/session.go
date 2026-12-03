@@ -17,15 +17,18 @@ import (
 //
 // Every watch is opened under the trusted session of one bearer credential
 // (its stop key). The session's context is the lifetime of every watch the
-// credential opens over RPC, attached to a stream or not, so ending the
-// session closes them all. A session ends:
-//   - at the credential's expiry, when its provider reports one
+// credential opens over RPC, attached to a stream or not, halted or not, so
+// ending the session closes them all. A session ends at the earliest of:
+//   - the credential's expiry, when its provider reports one
 //     (authn.Credential.ExpiresAt; reason "token_expired");
-//   - after WatchConfig.SessionTTL without an admission of the credential,
-//     when no expiry is reported (reason "session_idle");
-//   - at the first definitive refusal of a re-admission of the credential:
-//     expired, revoked or unknown at its provider, or stopped;
-//   - when the watch transport closes.
+//   - WatchConfig.SessionTTL without an admission of the credential, whether
+//     or not an expiry is reported (reason "session_idle");
+//   - the first definitive refusal of an admission of the credential:
+//     expired, revoked or unknown at its provider, or stopped. That covers a
+//     re-admission (readmit) and a refused stream attach (serveWatch);
+//   - a stop of the credential's key, once its deny is installed
+//     (Owner.Stop; reason "stopped");
+//   - the watch transport's close.
 //
 // Every release re-admits the request's own bearer through the provider
 // chain and the stop guards immediately before its frame is staged, and binds
@@ -70,10 +73,9 @@ type credentialSession struct {
 	// Guarded by w.sessionMu.
 	timer *time.Timer
 	// expires is the credential's reported expiry; zero while none was
-	// reported. Once known, it is the session's deadline.
+	// reported. Once known, the session ends at the earlier of it and idle.
 	expires time.Time
-	// idle is the idle deadline, the session's deadline while no expiry is
-	// known.
+	// idle is the idle deadline: SessionTTL after the latest admission.
 	idle time.Time
 	// refs counts the requests and streams holding the session; gen counts
 	// acquisitions, so a release never discards a session acquired since.
@@ -104,6 +106,14 @@ func (w *Watch) session(key publication.Key) *credentialSession {
 	return s
 }
 
+// endCredentialSession ends the watch session of key, if any, with cause,
+// closing every watch the credential opened.
+func (o *Owner) endCredentialSession(key publication.Key, cause error) {
+	if w := o.watchTransport(); w != nil {
+		w.endSession(key, cause)
+	}
+}
+
 // endSession ends the live session of key, if any, with cause.
 func (w *Watch) endSession(key publication.Key, cause error) {
 	w.sessionMu.Lock()
@@ -124,8 +134,11 @@ func (w *Watch) closeSessions() {
 	}
 }
 
+// deadlineLocked is the earlier of the idle deadline and the reported
+// expiry: a reported expiry never lets a credential's session outlive its
+// idle TTL.
 func (s *credentialSession) deadlineLocked() time.Time {
-	if !s.expires.IsZero() {
+	if !s.expires.IsZero() && s.expires.Before(s.idle) {
 		return s.expires
 	}
 	return s.idle
@@ -140,8 +153,9 @@ func (s *credentialSession) armLocked(now time.Time) {
 	s.timer.Reset(wait)
 }
 
-// expire ends the session at its deadline (equality included). A timer that
-// fires before a deadline that moved re-arms.
+// expire ends the session at its deadline (equality included): with the
+// reason token_expired when the reported expiry was reached, otherwise
+// session_idle. A timer that fires before a deadline that moved re-arms.
 func (s *credentialSession) expire() {
 	now := time.Now()
 	s.w.sessionMu.Lock()
@@ -155,7 +169,7 @@ func (s *credentialSession) expire() {
 		return
 	}
 	cause := errSessionIdle
-	if !s.expires.IsZero() {
+	if !s.expires.IsZero() && !now.Before(s.expires) {
 		cause = authn.ErrTokenExpired
 	}
 	s.endLocked()
@@ -200,7 +214,7 @@ func (s *credentialSession) finish(cause error) {
 
 // admitted records a successful admission of the session's credential: it
 // refreshes the idle TTL and adopts a reported expiry, which then bounds the
-// session instead of the idle TTL.
+// session together with the idle TTL.
 func (s *credentialSession) admitted(expires time.Time) {
 	now := time.Now()
 	s.w.sessionMu.Lock()
