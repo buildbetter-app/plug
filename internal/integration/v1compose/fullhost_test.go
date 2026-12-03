@@ -331,6 +331,14 @@ func (h *host) nextFrame(step string, w *watchStream, timeout time.Duration) wat
 		h.ev.readback(step, "watch frame (public stream)", json.RawMessage(frame.Raw))
 		return frame
 	case err := <-w.errs:
+		// A frame read before the stream ended is delivered first.
+		select {
+		case frame := <-w.frames:
+			w.errs <- err
+			h.ev.readback(step, "watch frame (public stream)", json.RawMessage(frame.Raw))
+			return frame
+		default:
+		}
 		h.t.Fatalf("%s: the watch stream ended before the frame: %v", step, err)
 	case <-time.After(timeout):
 		h.t.Fatalf("%s: no watch frame within %s", step, timeout)

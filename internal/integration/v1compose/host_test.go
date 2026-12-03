@@ -241,6 +241,10 @@ func (h *host) open() {
 		h.t.Fatal(err)
 	}
 	h.store = newInstrStore(h.t, h.raw)
+	// The full-host cells serve a live watch whose manager reads the store
+	// on its own goroutine: attribute violations to the transaction's
+	// request or goroutine (see instrStore).
+	h.store.concurrentReaders = h.opts.profile != ""
 	h.ev.attachStore(h.store)
 	ctx, cancel := context.WithCancel(context.Background())
 	h.renew = cancel
