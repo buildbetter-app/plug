@@ -26,6 +26,7 @@ internal/core/publication/trace_test.go
 internal/integration/v1fence/BUILD.bazel
 internal/integration/v1fence/README.md
 internal/integration/v1fence/client_test.go
+internal/integration/v1fence/covered_test.go
 internal/integration/v1fence/engine_test.go
 internal/integration/v1fence/evidence_test.go
 internal/integration/v1fence/faults_test.go
@@ -46,6 +47,8 @@ internal/integration/v1fence/term_test.go
 internal/server/authn/credential.go
 internal/server/authn/credential_test.go
 internal/server/owner/BUILD.bazel
+internal/server/owner/coverage.go
+internal/server/owner/coverage_test.go
 internal/server/owner/extension.go
 internal/server/owner/journal.go
 internal/server/owner/journal_context_test.go
