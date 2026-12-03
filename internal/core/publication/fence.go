@@ -752,8 +752,15 @@ type Frame struct {
 	Bytes []byte
 	// Lifetime is the frame's bound lifetime (for example its credential's
 	// remaining validity). It further caps the configured FrameLifetime and
-	// never extends it; zero uses FrameLifetime.
+	// never extends it; zero uses FrameLifetime. Stage refuses a negative
+	// Lifetime as expired.
 	Lifetime time.Duration
+	// NotAfter, when set, is the absolute end of the frame's authority (for
+	// example its credential's expiry). The frame's deadline is the earlier
+	// of NotAfter and the lifetime bound, so it is never admitted or written
+	// at or after NotAfter. Stage refuses a frame whose NotAfter is not after
+	// the clock (equality is expired). Zero sets no absolute bound.
+	NotAfter time.Time
 }
 
 // FrameInfo is the immutable binding of a staged frame.
@@ -794,7 +801,10 @@ type Admitted struct {
 func streamKey(connection, stream string) string { return connection + "\x00" + stream }
 
 // Stage reserves capacity without holding the fence and freezes the frame's
-// bytes. A full lane refuses immediately with ErrCapacity.
+// bytes. A full lane refuses immediately with ErrCapacity. A frame whose
+// authority has already ended (a NotAfter that is not after the clock, or a
+// negative Lifetime) is refused with ErrExpired before any size or capacity
+// check, and its deadline never passes NotAfter.
 func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
 	if f == nil || ctx == nil || len(frame.Bytes) == 0 || frame.Connection == "" || frame.Stream == "" || frame.Route == "" {
 		return nil, ErrInvalid
@@ -805,6 +815,11 @@ func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
 		lifetime = frame.Lifetime
 	}
 	info := FrameInfo{Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Keys: append([]Key(nil), frame.Keys...), Length: len(frame.Bytes)}
+	now := f.cfg.Clock()
+	if frame.Lifetime < 0 || !frame.NotAfter.IsZero() && !now.Before(frame.NotAfter) {
+		f.refuseStage(info, ErrExpired)
+		return nil, ErrExpired
+	}
 	if size > f.cfg.MaxFrameBytes {
 		f.refuseStage(info, ErrTooLarge)
 		return nil, ErrTooLarge
@@ -826,7 +841,10 @@ func (f *Fence) Stage(ctx context.Context, frame Frame) (*Staged, error) {
 	}
 	sum := sha256.Sum256(frame.Bytes)
 	info.Digest = hex.EncodeToString(sum[:])
-	info.Deadline = f.cfg.Clock().Add(lifetime)
+	info.Deadline = now.Add(lifetime)
+	if !frame.NotAfter.IsZero() && frame.NotAfter.Before(info.Deadline) {
+		info.Deadline = frame.NotAfter
+	}
 	staged := &Staged{fence: f, info: info, bytes: append([]byte(nil), frame.Bytes...)}
 	f.bump(func(s *Stats) { s.Staged++ })
 	f.trace(Event{Kind: EventStage, Route: info.Route, Connection: info.Connection, Stream: info.Stream, Sequence: info.Sequence, Length: info.Length, Digest: info.Digest, Keys: info.Keys})
