@@ -32,6 +32,36 @@ func (h *host) requestEvents(mark uint64, method string) (string, []publication.
 	return request, out
 }
 
+// requireAllReleased requires that every RPC request the owner dispatched
+// after mark was released through the fence (stage, admit, write_begin,
+// write_end in order), and that the dispatches are exactly the want public
+// responses that carried a dispatch result.
+func (h *host) requireAllReleased(step string, mark uint64, want int) {
+	h.t.Helper()
+	events := h.record.Since(mark)
+	var requests, methods []string
+	for _, event := range events {
+		if event.Source == owner.SourceOwner && event.Kind == owner.EventDispatch && event.Route == owner.RouteRPC {
+			requests, methods = append(requests, event.Stream), append(methods, event.Method)
+		}
+	}
+	if len(requests) != want || want == 0 {
+		h.t.Fatalf("%s: %d owner dispatches after mark %d, want the %d dispatch results the client received", step, len(requests), mark, want)
+	}
+	for i, request := range requests {
+		var order []string
+		for _, event := range events {
+			if event.Stream == request && event.Source == publication.SourceFence {
+				order = append(order, event.Kind)
+			}
+		}
+		if !subsequence(order, publication.EventStage, publication.EventAdmit, publication.EventWriteBegin, publication.EventWriteEnd) {
+			h.t.Fatalf("%s: dispatch %d (%s) was not released through the fence: %s", step, i+1, methods[i], joined(order))
+		}
+	}
+	h.ev.readback(step, "every dispatch released through the owner fence", map[string]any{"dispatches": len(requests), "methods": methods})
+}
+
 // kinds lists the fence decision kinds of events (commit and release path).
 func kinds(events []publication.Event) []string {
 	var out []string

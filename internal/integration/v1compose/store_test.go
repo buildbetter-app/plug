@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -148,12 +149,19 @@ type storeCall struct {
 	OpenTx      []uint64 `json:"openTx,omitempty"`
 	OpenPhases  []string `json:"openPhases,omitempty"`
 	SameRequest bool     `json:"sameRequest,omitempty"`
-	Stack       []string `json:"stack,omitempty"`
+	// SameGoroutine reports that the call ran on the goroutine that opened
+	// one of the open transactions.
+	SameGoroutine bool `json:"sameGoroutine,omitempty"`
+	// Concurrent marks a call recorded, not refused, in concurrent-reader
+	// mode: it belongs to no open transaction's request or goroutine.
+	Concurrent bool     `json:"concurrent,omitempty"`
+	Stack      []string `json:"stack,omitempty"`
 }
 
 // txRecord is one write transaction opened through the wrapper.
 type txRecord struct {
 	ID         uint64   `json:"id"`
+	Goroutine  uint64   `json:"goroutine,omitempty"`
 	Request    string   `json:"request,omitempty"`
 	Connection string   `json:"connection,omitempty"`
 	Phases     []string `json:"phases"`
@@ -170,6 +178,10 @@ type storeLog struct {
 	Transactions []txRecord     `json:"transactions"`
 	Faults       []string       `json:"faults,omitempty"`
 	Acknowledged int            `json:"acknowledgedControlViolations"`
+	// ConcurrentReaders and ConcurrentCalls report concurrent-reader mode
+	// and every call it recorded without refusing.
+	ConcurrentReaders bool        `json:"concurrentReadersAllowed,omitempty"`
+	ConcurrentCalls   []storeCall `json:"concurrentCalls,omitempty"`
 }
 
 // instrStore wraps the real store for every host component. It records
@@ -181,6 +193,14 @@ type storeLog struct {
 //
 // Strict mode is global, not per request: a cell must drive the host
 // sequentially, with no open watch streams, while the wrapper is strict.
+// The full-host cells serve a live watch, whose manager reads the store on
+// its own goroutine while other requests write. They use concurrent-reader
+// mode: a call is a violation (refused when strict) when it carries the
+// request of an open transaction or runs on the goroutine that opened one;
+// any other call made while a transaction is open belongs to a concurrent
+// reader and is recorded (concurrentCalls), not refused. A writer that hands
+// a store-level read to another goroutine with a context stripped of its
+// request would not be attributed in that mode.
 // Reads through a driver.Reader opened before the transaction are not
 // intercepted; no protected writer or owner journal path holds a Reader
 // across its transaction. A cell that deliberately provokes violations
@@ -189,6 +209,8 @@ type storeLog struct {
 type instrStore struct {
 	fullStore
 	strict bool
+	// concurrentReaders selects concurrent-reader mode (full-host cells).
+	concurrentReaders bool
 
 	mu         sync.Mutex
 	seq        uint64
@@ -197,6 +219,7 @@ type instrStore struct {
 	done       []txRecord
 	calls      []storeCall
 	violations []storeCall
+	concurrent []storeCall
 	byOp       map[string]int
 	fault      func(staged []string) bool
 	faults     []string
@@ -225,16 +248,26 @@ func (s *instrStore) enter(ctx context.Context, op string) error {
 		s.calls = append(s.calls, call)
 		return nil
 	}
+	goroutine := goroutineID()
 	for id, tx := range s.open {
 		call.OpenTx = append(call.OpenTx, id)
 		call.OpenPhases = append(call.OpenPhases, fmt.Sprintf("%d:%s", id, tx.Phases[len(tx.Phases)-1]))
 		if tx.Request != "" && tx.Request == call.Request {
 			call.SameRequest = true
 		}
+		if tx.Goroutine != 0 && tx.Goroutine == goroutine {
+			call.SameGoroutine = true
+		}
 	}
 	sort.Slice(call.OpenTx, func(i, j int) bool { return call.OpenTx[i] < call.OpenTx[j] })
 	sort.Strings(call.OpenPhases)
 	call.Stack = callers()
+	if s.concurrentReaders && !call.SameRequest && !call.SameGoroutine {
+		call.Concurrent = true
+		s.calls = append(s.calls, call)
+		s.concurrent = append(s.concurrent, call)
+		return nil
+	}
 	s.calls = append(s.calls, call)
 	s.violations = append(s.violations, call)
 	if s.strict {
@@ -270,7 +303,7 @@ func (s *instrStore) register(ctx context.Context, tx fullTx) *instrTx {
 	defer s.mu.Unlock()
 	s.nextTx++
 	id := s.nextTx
-	s.open[id] = &txRecord{ID: id, Request: publication.RequestFrom(ctx), Connection: publication.ConnectionFrom(ctx), Phases: []string{"open"}}
+	s.open[id] = &txRecord{ID: id, Goroutine: goroutineID(), Request: publication.RequestFrom(ctx), Connection: publication.ConnectionFrom(ctx), Phases: []string{"open"}}
 	return &instrTx{fullTx: tx, store: s, id: id}
 }
 
@@ -376,7 +409,24 @@ func (s *instrStore) log() storeLog {
 		open.Outcome = "open-at-log"
 		txs = append(txs, open)
 	}
-	return storeLog{Strict: s.strict, Calls: len(s.calls), CallsByOp: byOp, Violations: append([]storeCall{}, s.violations...), Transactions: txs, Faults: append([]string{}, s.faults...), Acknowledged: s.acknowledged}
+	return storeLog{Strict: s.strict, Calls: len(s.calls), CallsByOp: byOp, Violations: append([]storeCall{}, s.violations...), Transactions: txs, Faults: append([]string{}, s.faults...), Acknowledged: s.acknowledged,
+		ConcurrentReaders: s.concurrentReaders, ConcurrentCalls: append([]storeCall(nil), s.concurrent...)}
+}
+
+// goroutineID returns the current goroutine's ID from its stack header
+// ("goroutine N [...]"), or zero when it cannot be read.
+func goroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	fields := strings.Fields(strings.TrimPrefix(string(buf[:n]), "goroutine "))
+	if len(fields) == 0 {
+		return 0
+	}
+	id, err := strconv.ParseUint(fields[0], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
 }
 
 func (s *instrStore) Meta(ctx context.Context) (driver.Meta, error) {
@@ -650,6 +700,83 @@ func TestInstrumentedTransactionForwardsSurface(t *testing.T) {
 		}
 		if len(missing) != 0 {
 			t.Fatalf("the instrumented %s transaction (%T) hides methods of %T: %v", e.name, wrapped, real, missing)
+		}
+	})
+}
+
+// TestInstrStoreAttributesConcurrentReaders pins the wrapper's two modes
+// while a write transaction is open. The global strict mode refuses a
+// store-level call from any goroutine. Concurrent-reader mode (the full-host
+// cells) refuses a call on the transaction's goroutine or carrying its
+// request, and records a call from another goroutine without refusing it.
+func TestInstrStoreAttributesConcurrentReaders(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		ctx := context.Background()
+		raw, err := e.open(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		lease, err := raw.Lease(ctx, "v1-compose-attribution", driver.LeaseTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release(ctx)
+		for _, concurrent := range []bool{false, true} {
+			store := newInstrStore(t, raw)
+			store.concurrentReaders = concurrent
+			request := publication.WithRequest(ctx, "attribution-request")
+			tx, err := store.Write(request, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// From another goroutine: wait until the wrapper has recorded the
+			// call while the transaction is open (the inner store may wait for
+			// that transaction), and collect the result after it ends.
+			elsewhere := func(callCtx context.Context) chan error {
+				before, _ := store.mark()
+				done := make(chan error, 1)
+				go func() {
+					_, err := store.Meta(callCtx)
+					done <- err
+				}()
+				deadline := time.Now().Add(10 * time.Second)
+				for calls, _ := store.mark(); calls == before; calls, _ = store.mark() {
+					if time.Now().After(deadline) {
+						t.Fatal("the call from another goroutine was never recorded")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				return done
+			}
+			result := func(done chan error) error {
+				select {
+				case err := <-done:
+					return err
+				case <-time.After(30 * time.Second):
+					t.Fatal("the call from another goroutine never returned")
+					return nil
+				}
+			}
+			_, onGoroutine := store.Meta(ctx)
+			withRequestDone := elsewhere(request)
+			otherGoroutineDone := elsewhere(ctx)
+			_ = tx.Close()
+			withRequest, otherGoroutine := result(withRequestDone), result(otherGoroutineDone)
+			log := store.log()
+			if !errors.Is(onGoroutine, errTripwire) || !errors.Is(withRequest, errTripwire) {
+				t.Fatalf("concurrent=%v: the transaction's own goroutine (%v) and request (%v) were not refused", concurrent, onGoroutine, withRequest)
+			}
+			switch {
+			case !concurrent && (!errors.Is(otherGoroutine, errTripwire) || len(log.Violations) != 3 || len(log.ConcurrentCalls) != 0):
+				t.Fatalf("global strict: another goroutine %v, violations %d, concurrent %d", otherGoroutine, len(log.Violations), len(log.ConcurrentCalls))
+			case concurrent && (otherGoroutine != nil || len(log.Violations) != 2 || len(log.ConcurrentCalls) != 1 || !log.ConcurrentCalls[0].Concurrent ||
+				log.ConcurrentCalls[0].SameRequest || log.ConcurrentCalls[0].SameGoroutine || len(log.ConcurrentCalls[0].OpenTx) != 1):
+				t.Fatalf("concurrent readers: another goroutine %v, violations %+v, concurrent %+v", otherGoroutine, log.Violations, log.ConcurrentCalls)
+			}
+			if !log.Violations[0].SameGoroutine || !log.Violations[1].SameRequest || log.Violations[1].SameGoroutine {
+				t.Fatalf("concurrent=%v: attribution %+v", concurrent, log.Violations)
+			}
 		}
 	})
 }

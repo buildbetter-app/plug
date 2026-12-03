@@ -206,11 +206,11 @@ func (h *host) c5BindHostOnly() error {
 	if err != nil {
 		return err
 	}
-	facts, err := authzrpc.NewMutableFacts(h.base)
+	facts, err := authzrpc.NewMutableFacts(h.facts)
 	if err != nil {
 		return err
 	}
-	_, err = authzrpc.New(h.ctx, authzrpc.Config{Store: h.store, Lease: h.lease, Facts: facts, Namespace: h.base.Namespace,
+	_, err = authzrpc.New(h.ctx, authzrpc.Config{Store: h.store, Lease: h.lease, Facts: facts, Namespace: h.facts.Namespace,
 		Provider:   authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }, Now: h.clock.now}),
 		Extensions: []authzrpc.HostExtension{ext}})
 	return err
@@ -412,7 +412,7 @@ func c5Diagnostic(t *testing.T, main engine) {
 	if pre.defErr != nil || pre.covErr != nil {
 		t.Fatalf("diagnostic: installed epoch unreadable before start: definitions %v, coverage %v", pre.defErr, pre.covErr)
 	}
-	facts, err := authzrpc.NewMutableFacts(d.base)
+	facts, err := authzrpc.NewMutableFacts(d.facts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func c5Diagnostic(t *testing.T, main engine) {
 	o, err := owner.New(d.ctx, owner.Config{
 		Host: authzrpc.Config{
 			Store: d.store, Lease: d.lease, Provider: authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }, Now: d.clock.now}),
-			Facts: facts, Namespace: d.base.Namespace, DefaultProject: project, Hierarchy: true,
+			Facts: facts, Namespace: d.facts.Namespace, DefaultProject: project, Hierarchy: true,
 			Audit: service.NewTrackedOntologyAudit(service.StaticOntologySource(sourceRef)),
 		},
 		Registry: d.floor.client(t, d.record), Verifier: d.floor.verifier(),

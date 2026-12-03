@@ -35,7 +35,30 @@ type reply struct {
 	Response []byte
 	Result   json.RawMessage
 	Error    *rpcError
+	// Replayed is the envelope's top-level _meta.replayed marker.
+	Replayed bool
 }
+
+// endpoint is the served base URL: the httptest listener of the compose
+// cells, or the builder's own loopback listener of the full-host cells.
+func (h *host) endpoint() string {
+	if h.api != nil {
+		return h.api.URL
+	}
+	return h.base
+}
+
+// httpClient is the client for the served listener.
+func (h *host) httpClient() *http.Client {
+	if h.api != nil {
+		return h.api.Client()
+	}
+	return fullHostClient
+}
+
+// fullHostClient bounds every full-host request; watch streams use their own
+// client.
+var fullHostClient = &http.Client{Timeout: 90 * time.Second}
 
 // call sends one JSON-RPC request as the named identity over loopback HTTP.
 func (h *host) call(step, who, method string, params map[string]any) reply {
@@ -50,18 +73,34 @@ func (h *host) call(step, who, method string, params map[string]any) reply {
 // callToken sends one JSON-RPC request with an explicit bearer. A retryable
 // authn_unavailable (HTTP 503) never reaches a handler; it is recorded,
 // required to change no durable state, and retried a bounded number of
-// times. Every other outcome is returned unchanged for exact assertion.
+// times.
+//
+// On the full-host cells a retryable authz_unavailable (HTTP 200) is handled
+// the same way. The authorization chain runs every evaluation under its
+// budget (internal/core/authz Chain.budget: 50 ms by default, 100 ms
+// ceiling), and a loaded host can exceed it (diagnostic: "authz_unavailable:
+// context deadline exceeded"). The refusal is recorded, must change nothing
+// durable, and is retried with backoff up to five times. Every other outcome
+// is returned unchanged for exact assertion.
 func (h *host) callToken(step, who, token, method string, params map[string]any) reply {
 	h.t.Helper()
 	for attempt := 1; ; attempt++ {
 		before := h.digest()
 		r := h.callOnce(step, who, token, method, params, before)
-		if r.Status != http.StatusServiceUnavailable || r.Error == nil || r.Error.Data.Code != "authn_unavailable" || !r.Error.Data.Retryable || attempt == 4 {
+		switch {
+		case r.Error == nil || !r.Error.Data.Retryable:
+			return r
+		case r.Status == http.StatusServiceUnavailable && r.Error.Data.Code == "authn_unavailable" && attempt < 4:
+			h.conserve(step+"/transient-admission", before)
+			h.ev.readback(step, "transient admission unavailable (retryable 503, no handler reached); retried", map[string]any{"attempt": attempt})
+			time.Sleep(25 * time.Millisecond)
+		case h.opts.profile != "" && r.Status == http.StatusOK && r.Error.Data.Code == "authz_unavailable" && attempt < 6:
+			h.conserve(step+"/transient-authorization", before)
+			h.ev.readback(step, "transient authorization unavailable (retryable; the authorization budget elapsed on a loaded host); retried", map[string]any{"attempt": attempt, "method": method})
+			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		default:
 			return r
 		}
-		h.conserve(step+"/transient-admission", before)
-		h.ev.readback(step, "transient admission unavailable (retryable 503, no handler reached); retried", map[string]any{"attempt": attempt})
-		time.Sleep(25 * time.Millisecond)
 	}
 }
 
@@ -78,7 +117,7 @@ func (h *host) callOnce(step, who, token, method string, params map[string]any, 
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.api.URL+httpjson.Path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.endpoint()+httpjson.Path, bytes.NewReader(body))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -87,7 +126,7 @@ func (h *host) callOnce(step, who, token, method string, params map[string]any, 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	res, err := h.api.Client().Do(req)
+	res, err := h.httpClient().Do(req)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -101,11 +140,17 @@ func (h *host) callOnce(step, who, token, method string, params map[string]any, 
 	var envelope struct {
 		Result json.RawMessage `json:"result"`
 		Error  *rpcError       `json:"error"`
+		Meta   struct {
+			Replayed bool `json:"replayed"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		h.t.Fatalf("%s: non-JSON response (HTTP %d): %s", step, res.StatusCode, raw)
 	}
-	r.Result, r.Error = envelope.Result, envelope.Error
+	r.Result, r.Error, r.Replayed = envelope.Result, envelope.Error, envelope.Meta.Replayed
+	if r.Status == http.StatusOK && len(raw) > 0 {
+		h.released++
+	}
 	h.credentialFree(step, raw)
 	h.ev.wire(step, who, method, r, before, after)
 	return r
@@ -285,7 +330,7 @@ func (h *host) rawCall(step, who, token, method string, params map[string]any) (
 	if err != nil {
 		return 0, nil, err
 	}
-	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.api.URL+httpjson.Path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.endpoint()+httpjson.Path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -294,7 +339,7 @@ func (h *host) rawCall(step, who, token, method string, params map[string]any) (
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	res, err := h.api.Client().Do(req)
+	res, err := h.httpClient().Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
