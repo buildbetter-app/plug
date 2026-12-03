@@ -14,6 +14,7 @@ internal/core/publication/context.go
 internal/core/publication/context_test.go
 internal/core/publication/fence.go
 internal/core/publication/fence_admission_test.go
+internal/core/publication/fence_cancel_test.go
 internal/core/publication/fence_lifecycle_test.go
 internal/core/publication/fence_ordering_test.go
 internal/core/publication/fence_saturation_test.go
@@ -27,11 +28,16 @@ internal/integration/v1fence/README.md
 internal/integration/v1fence/client_test.go
 internal/integration/v1fence/engine_test.go
 internal/integration/v1fence/evidence_test.go
+internal/integration/v1fence/faults_test.go
 internal/integration/v1fence/host_test.go
+internal/integration/v1fence/instruments_test.go
 internal/integration/v1fence/lifetime_linux_test.go
 internal/integration/v1fence/lifetime_other_test.go
 internal/integration/v1fence/lifetime_test.go
+internal/integration/v1fence/lockprobe_linux_test.go
+internal/integration/v1fence/lockprobe_other_test.go
 internal/integration/v1fence/order_test.go
+internal/integration/v1fence/proxy_test.go
 internal/integration/v1fence/registry_test.go
 internal/integration/v1fence/release_test.go
 internal/integration/v1fence/stop_test.go
@@ -47,6 +53,7 @@ internal/server/owner/owner.go
 internal/server/owner/provider.go
 internal/server/owner/provider_test.go
 internal/server/owner/release.go
+internal/server/owner/release_test.go
 internal/server/owner/stop.go
 internal/server/owner/watch.go
 internal/server/owner/watch_test.go
