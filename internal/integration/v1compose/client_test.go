@@ -35,7 +35,30 @@ type reply struct {
 	Response []byte
 	Result   json.RawMessage
 	Error    *rpcError
+	// Replayed is the envelope's top-level _meta.replayed marker.
+	Replayed bool
 }
+
+// endpoint is the served base URL: the httptest listener of the compose
+// cells, or the builder's own loopback listener of the full-host cells.
+func (h *host) endpoint() string {
+	if h.api != nil {
+		return h.api.URL
+	}
+	return h.base
+}
+
+// httpClient is the client for the served listener.
+func (h *host) httpClient() *http.Client {
+	if h.api != nil {
+		return h.api.Client()
+	}
+	return fullHostClient
+}
+
+// fullHostClient bounds every full-host request; watch streams use their own
+// client.
+var fullHostClient = &http.Client{Timeout: 90 * time.Second}
 
 // call sends one JSON-RPC request as the named identity over loopback HTTP.
 func (h *host) call(step, who, method string, params map[string]any) reply {
@@ -78,7 +101,7 @@ func (h *host) callOnce(step, who, token, method string, params map[string]any, 
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.api.URL+httpjson.Path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.endpoint()+httpjson.Path, bytes.NewReader(body))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -87,7 +110,7 @@ func (h *host) callOnce(step, who, token, method string, params map[string]any, 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	res, err := h.api.Client().Do(req)
+	res, err := h.httpClient().Do(req)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -101,11 +124,14 @@ func (h *host) callOnce(step, who, token, method string, params map[string]any, 
 	var envelope struct {
 		Result json.RawMessage `json:"result"`
 		Error  *rpcError       `json:"error"`
+		Meta   struct {
+			Replayed bool `json:"replayed"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		h.t.Fatalf("%s: non-JSON response (HTTP %d): %s", step, res.StatusCode, raw)
 	}
-	r.Result, r.Error = envelope.Result, envelope.Error
+	r.Result, r.Error, r.Replayed = envelope.Result, envelope.Error, envelope.Meta.Replayed
 	h.credentialFree(step, raw)
 	h.ev.wire(step, who, method, r, before, after)
 	return r
@@ -285,7 +311,7 @@ func (h *host) rawCall(step, who, token, method string, params map[string]any) (
 	if err != nil {
 		return 0, nil, err
 	}
-	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.api.URL+httpjson.Path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.endpoint()+httpjson.Path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -294,7 +320,7 @@ func (h *host) rawCall(step, who, token, method string, params map[string]any) (
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	res, err := h.api.Client().Do(req)
+	res, err := h.httpClient().Do(req)
 	if err != nil {
 		return 0, nil, err
 	}

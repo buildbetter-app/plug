@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"net"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -99,9 +100,12 @@ func (a *admissionHooks) call(ctx context.Context, keys []publication.Key, metho
 	}
 }
 
-// hostOptions tunes one host. Zero values select the K2 fence defaults.
+// hostOptions tunes one host. Zero values select the K2 fence defaults and
+// the presence and fence composition alone; profile selects a full V1 host
+// (fullhost_test.go).
 type hostOptions struct {
-	fence publication.Config
+	fence   publication.Config
+	profile v1compose.Profile
 }
 
 // host is one disposable composed V1 owner host per engine, built by the
@@ -131,9 +135,11 @@ type host struct {
 	renew   context.CancelFunc
 	renewed sync.WaitGroup
 	app     *v1compose.Host
+	n       *v1compose.NHost
 	api     *httptest.Server
+	base    string
 	trusted *httptest.Server
-	base    authzfixed.Facts
+	facts   authzfixed.Facts
 	term    uint64
 	seq     int
 	ids     map[string]*identity
@@ -187,10 +193,14 @@ func newBareHost(t *testing.T, e engine, cell string, opts hostOptions) *host {
 	h.floor = startRegistry(t, installation, e.storeDir())
 	h.open()
 	t.Cleanup(h.close)
+	if opts.profile != "" {
+		h.fhSeed()
+		return h
+	}
 	h.seedOntology(sourceRef, service.OntologySource{Base: ontology.DefaultDocument()})
 	m := h.meta()
 	ns := authz.Namespace{StoreID: string(m.StoreID), Incarnation: m.Incarnation, InstallationID: installation, Authority: nodeRef("authority")}
-	h.base = authzfixed.Facts{Namespace: ns,
+	h.facts = authzfixed.Facts{Namespace: ns,
 		Projects: []authzfixed.Project{{Ref: nodeRef(project), Name: project, InstallationID: installation, Active: true}},
 		Grants: []authz.Grant{{Subject: authz.SubjectRef{Kind: "user", ID: "user:hum-alice"},
 			Scope: authz.Scope{Kind: authz.ProjectScope, Ref: nodeRef(project)}, Role: "involved"}},
@@ -251,13 +261,16 @@ func (h *host) open() {
 // config is the production composition for this host.
 func (h *host) config() v1compose.Config {
 	h.t.Helper()
-	facts, err := authzrpc.NewMutableFacts(h.base)
+	facts, err := authzrpc.NewMutableFacts(h.facts)
 	if err != nil {
 		h.t.Fatal(err)
 	}
+	if h.opts.profile != "" {
+		return h.fhConfig(facts)
+	}
 	return v1compose.Config{
 		Host: authzrpc.Config{
-			Store: h.store, Lease: h.lease, Facts: facts, Namespace: h.base.Namespace, DefaultProject: project, Hierarchy: true,
+			Store: h.store, Lease: h.lease, Facts: facts, Namespace: h.facts.Namespace, DefaultProject: project, Hierarchy: true,
 			Audit: service.NewTrackedOntologyAudit(service.StaticOntologySource(sourceRef)),
 		},
 		Installation: installation, Owner: ownerID,
@@ -280,6 +293,16 @@ func (h *host) bind() {
 	h.app, err = v1compose.New(h.ctx, h.config())
 	if err != nil {
 		h.t.Fatal(err)
+	}
+	if h.opts.profile != "" {
+		// Full V1 hosts are served by the builder's own loopback listener.
+		h.base, err = h.app.Serve()
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		h.trusted = httptest.NewServer(h.app.TrustedHandler())
+		h.ev.host(strings.TrimPrefix(h.base, "http://"), h.meta())
+		return
 	}
 	h.api = httptest.NewUnstartedServer(nil)
 	h.api.Config = h.app.HTTPServer()
@@ -312,6 +335,10 @@ func (h *host) start() {
 // then authenticator enrollment through the operator route.
 func (h *host) installRegistry() {
 	h.t.Helper()
+	if h.opts.profile != "" {
+		h.fhInstall()
+		return
+	}
 	for _, issuer := range []*principalauthn.Issuer{h.people, h.build} {
 		if _, err := h.app.Registry().PutIssuer(h.ctx, issuer.Entry()); err != nil {
 			h.t.Fatal(err)
@@ -376,6 +403,14 @@ func (h *host) shutdown() {
 	if h.api != nil {
 		h.api.Close()
 		h.api = nil
+	}
+	if h.base != "" {
+		if h.n != nil {
+			_ = h.n.Shutdown(h.ctx)
+		} else if h.app != nil {
+			_ = h.app.Shutdown(h.ctx)
+		}
+		h.base = ""
 	}
 	if h.trusted != nil {
 		h.trusted.Close()
