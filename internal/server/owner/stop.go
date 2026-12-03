@@ -365,8 +365,9 @@ func (o *Owner) commitStop(ctx context.Context, term authorityfloor.TermReceipt,
 // the committed entry. It fails only with ErrFloorContinuity, when the
 // sender's pass for this stop latched I admission.
 func (o *Owner) answer(ctx context.Context, stop stopEntry, replayed bool) (StopStatus, error) {
+	status := statusOf(stop, replayed)
 	if stop.Confirmation != nil {
-		return statusOf(stop, replayed), nil
+		return status, nil
 	}
 	confirmed, why, err := o.awaitConfirmation(ctx, stop)
 	if err != nil {
@@ -374,10 +375,14 @@ func (o *Owner) answer(ctx context.Context, stop stopEntry, replayed bool) (Stop
 		// latched: no clean acknowledgement can be given.
 		return StopStatus{}, err
 	}
-	if confirmed.Confirmation == nil {
+	if !confirmed {
 		o.trace(publication.Event{Kind: EventFloorPending, Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: why})
+		return status, nil
 	}
-	return statusOf(confirmed, replayed), nil
+	// The sender confirms an entry only with a verified receipt whose entry
+	// equals the local outbox entry, so the confirmed chain is stop.Chain.
+	status.Status, status.Confirmed, status.Chain = StatusStopped, true, stop.Chain
+	return status, nil
 }
 
 // ---- single floor sender ----
@@ -406,9 +411,9 @@ type floorSender struct {
 	// a waiter whose signal is at or below completed has had a pass.
 	requested, completed uint64
 	result               error
-	// confirmed holds every durably confirmed stop a pass has read or
-	// confirmed, by stop ID. Confirmation is monotone, so it only grows.
-	confirmed map[string]stopEntry
+	// confirmed holds the stop ID of every durably confirmed stop a pass has
+	// read or confirmed. Confirmation is monotone, so it only grows.
+	confirmed map[string]bool
 	// changed is closed (and replaced) whenever the sender learns of a new
 	// confirmation or a pass finishes.
 	changed chan struct{}
@@ -442,10 +447,10 @@ func (s *floorSender) observe(stops ...stopEntry) {
 			continue
 		}
 		if s.confirmed == nil {
-			s.confirmed = map[string]stopEntry{}
+			s.confirmed = map[string]bool{}
 		}
-		if _, known := s.confirmed[stop.StopID]; !known {
-			s.confirmed[stop.StopID] = stop
+		if !s.confirmed[stop.StopID] {
+			s.confirmed[stop.StopID] = true
 			added = true
 		}
 	}
@@ -509,12 +514,12 @@ func (o *Owner) runFloorSender(life context.Context) {
 }
 
 // awaitConfirmation signals the sender and waits for stop's durable
-// confirmation for at most FloorTimeout and never past ctx. It returns the
-// confirmed entry; or stop itself (floor-pending) with the reason the wait
-// ended, when ctx or the budget ends first or a pass that started after the
-// signal ended without confirming it. It fails only with ErrFloorContinuity,
+// confirmation for at most FloorTimeout and never past ctx. It reports
+// whether the confirmation is durable, and otherwise why the wait ended:
+// ctx or the budget ended first, or a pass that started after the signal
+// ended without confirming the stop. It fails only with ErrFloorContinuity,
 // when that pass latched I admission.
-func (o *Owner) awaitConfirmation(ctx context.Context, stop stopEntry) (stopEntry, string, error) {
+func (o *Owner) awaitConfirmation(ctx context.Context, stop stopEntry) (bool, string, error) {
 	generation := o.signalFloor()
 	life := o.life.context()
 	budget := time.NewTimer(o.cfg.FloorTimeout)
@@ -522,17 +527,20 @@ func (o *Owner) awaitConfirmation(ctx context.Context, stop stopEntry) (stopEntr
 	s := &o.sender
 	for {
 		s.mu.Lock()
-		if confirmed, ok := s.confirmed[stop.StopID]; ok {
+		if s.confirmed[stop.StopID] {
 			s.mu.Unlock()
-			return confirmed, "", nil
+			return true, "", nil
 		}
 		if s.completed >= generation {
 			result := s.result
 			s.mu.Unlock()
 			if errors.Is(result, ErrFloorContinuity) {
-				return stopEntry{}, "", result
+				return false, "", result
 			}
-			return stop, "floor pass: " + errorText(result), nil
+			if result == nil {
+				return false, "floor pass ended without its confirmation", nil
+			}
+			return false, "floor pass: " + result.Error(), nil
 		}
 		changed := s.changedLocked()
 		s.mu.Unlock()
@@ -540,13 +548,13 @@ func (o *Owner) awaitConfirmation(ctx context.Context, stop stopEntry) (stopEntr
 		case <-changed:
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return stop, "caller deadline", nil
+				return false, "caller deadline", nil
 			}
-			return stop, "caller cancelled", nil
+			return false, "caller cancelled", nil
 		case <-budget.C:
-			return stop, "floor wait budget", nil
+			return false, "floor wait budget", nil
 		case <-life.Done():
-			return stop, "owner closed", nil
+			return false, "owner closed", nil
 		}
 	}
 }
