@@ -105,7 +105,7 @@ func vcRelAttestReplay(t *testing.T, fx *vcFullHost, s session, rec *v1host.Reco
 	ci := fx.Host.Credential(vcRoleCI)
 	before := s.digest(t, "attest-replay", "before")
 	mark := fx.trace.Mark()
-	x := vcRetry(t, s, "attest-replay", func(step string) v1host.Exchange { return s.resend(step, ci, attestX) })
+	x := vcSend(t, s, "attest-replay", func(step string) v1host.Exchange { return s.resend(step, ci, attestX) })
 	v1host.RequireReplay(t, "attest-replay", attestX, x, before, s.digest(t, "attest-replay", "after"))
 	replayW = fx.releasedExchange(t, rec, c, "attest-replay", mark, x)
 	// A replay reauthorizes on a snapshot and returns the receipt's bytes:

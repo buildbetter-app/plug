@@ -532,7 +532,7 @@ func (w *vcDecisionWindows) frame(t *testing.T, step string, mark uint64, frame 
 }
 
 // vcDecisionGate is the reviewer's public bead.get of rel's review gate as a
-// zero write (a transient unavailability is retried by vcRetry), released
+// zero write (a transient unavailability is resent by the host client under the v1host rules), released
 // through the owner fence with a read-only request stream. It requires the
 // public image: the gate's ID, type review, the wanted workflow status (the
 // stored fields.status, service/graph.go beadValue 584-607), the
@@ -543,7 +543,7 @@ func vcDecisionGate(t *testing.T, s session, windows *vcDecisionWindows, label s
 	var x v1host.Exchange
 	s.zeroAround(t, label, func() {
 		mark := windows.fx.trace.Mark()
-		x = vcRetry(t, s, label, func(step string) v1host.Exchange {
+		x = vcSend(t, s, label, func(step string) v1host.Exchange {
 			return s.call(step, reviewer, "bead.get", map[string]any{"id": map[string]any{"id": rel.Gate}}, s.project())
 		})
 		v1host.RequireOK(t, x)

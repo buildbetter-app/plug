@@ -427,7 +427,7 @@ func vcRelease(t *testing.T, s session, fx *vcFullHost, label string, digestByte
 	}
 	var gx v1host.Exchange
 	s.zeroAround(t, label+"/gate-get", func() {
-		gx = vcRetry(t, s, label+"/gate-get", func(step string) v1host.Exchange {
+		gx = vcSend(t, s, label+"/gate-get", func(step string) v1host.Exchange {
 			return s.call(step, reviewer, "bead.get", map[string]any{"id": map[string]any{"id": gate}}, s.project())
 		})
 	})
@@ -443,7 +443,7 @@ func vcRelease(t *testing.T, s session, fx *vcFullHost, label string, digestByte
 	// read back from the store, not echoed from the create's response.
 	var sx v1host.Exchange
 	s.zeroAround(t, label+"/subject-get", func() {
-		sx = vcRetry(t, s, label+"/subject-get", func(step string) v1host.Exchange {
+		sx = vcSend(t, s, label+"/subject-get", func(step string) v1host.Exchange {
 			return s.call(step, reviewer, "bead.get", map[string]any{"id": map[string]any{"id": subject}}, s.project())
 		})
 	})
@@ -645,7 +645,7 @@ func vcRevisionIs(r model.Revision, n uint64) bool {
 
 // vcAttestCall sends one gate.attest as cred with _meta {project,
 // idempotencyKey: key} (no return or dryRun member), retrying a transient
-// unavailability under the same key (vcRetry, which requires each transient
+// unavailability under the same key (the host client's classified resend, which requires each transient
 // attempt to be a zero write), and decodes a successful result strictly
 // (gateattest.DecodeResult: gate, epoch, revision, status, the caller's
 // observation {statement, key, leaves, presence, submittedAt} and, when the
@@ -657,7 +657,7 @@ func vcRevisionIs(r model.Revision, n uint64) bool {
 func vcAttestCall(t *testing.T, s session, label string, cred *v1host.Credential, params map[string]any, key string) (gateattest.AttestResult, v1host.Exchange) {
 	t.Helper()
 	meta := v1host.Meta{Project: s.h.Project(), IdempotencyKey: key}
-	x := vcRetry(t, s, label, func(step string) v1host.Exchange {
+	x := vcSend(t, s, label, func(step string) v1host.Exchange {
 		return s.call(step, cred, gateattest.Method, params, meta)
 	})
 	if x.HTTPStatus != http.StatusOK || x.Error != nil || len(x.Result) == 0 {
@@ -1016,7 +1016,7 @@ func vcStepUp(t *testing.T, s session, fx *vcFullHost, label, role string, b vcB
 
 // vcStepUpBegin runs auth.stepUp.begin as role's host credential with
 // vcBeginParams(b) and no _meta, between two digests (a transient
-// unavailability is retried by vcRetry). It requires:
+// unavailability is resent by the host client under the v1host rules). It requires:
 //
 //   - a checkpoint-only write that adds exactly the pending challenge row
 //     (vcRequireCheckpointOnly);
@@ -1036,7 +1036,7 @@ func vcStepUpBegin(t *testing.T, s session, fx *vcFullHost, label, role string, 
 		t.Fatalf("%s: role %s has no enrolled virtual authenticator", label, role)
 	}
 	before := s.digest(t, label, "before")
-	x := vcRetry(t, s, label, func(step string) v1host.Exchange {
+	x := vcSend(t, s, label, func(step string) v1host.Exchange {
 		return s.call(step, cred, vcMethodStepUpBegin, vcBeginParams(b), v1host.Meta{})
 	})
 	v1host.RequireOK(t, x)
@@ -1125,7 +1125,7 @@ func vcStepUpComplete(t *testing.T, s session, fx *vcFullHost, label, role strin
 		t.Fatalf("%s: the virtual authenticator of %s declined the ceremony: %v", label, role, err)
 	}
 	before := s.digest(t, label, "before")
-	x := vcRetry(t, s, label, func(step string) v1host.Exchange {
+	x := vcSend(t, s, label, func(step string) v1host.Exchange {
 		return s.call(step, cred, vcMethodStepUpComplete, map[string]any{"challengeId": begun.ChallengeID, "credential": assertion}, v1host.Meta{})
 	})
 	v1host.RequireOK(t, x)

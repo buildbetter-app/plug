@@ -428,7 +428,7 @@ func vcRunAttestDeploy(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1h
 		author := fx.Host.Credential(vcRoleAuthor)
 		before := s.digest(t, "deploy-replay", "before")
 		mark := fx.trace.Mark()
-		x := vcRetry(t, s, "deploy-replay", func(step string) v1host.Exchange { return s.resend(step, author, deployX) })
+		x := vcSend(t, s, "deploy-replay", func(step string) v1host.Exchange { return s.resend(step, author, deployX) })
 		v1host.RequireReplay(t, "deploy-replay", deployX, x, before, s.digest(t, "deploy-replay", "after"))
 		requireReadOnly(t, "deploy-replay", fx.releasedExchange(t, rec, c, "deploy-replay", mark, x))
 		windows++
@@ -549,7 +549,7 @@ func vcDeployJSON(t *testing.T, v any) string {
 }
 
 // vcDeployRefused sends the author's deploy of subject (node.transition under
-// the key s.keyed(label); a transient unavailability is retried by vcRetry
+// the key s.keyed(label); a transient unavailability is resent by the host client under the v1host rules
 // under the same key) between two digests and requires:
 //
 //   - the typed refusal want (vcRefused: HTTP 200, the code, not retryable,
@@ -571,7 +571,7 @@ func vcDeployRefused(t *testing.T, s session, fx *vcFullHost, rec *v1host.Record
 	var x v1host.Exchange
 	s.zeroAround(t, label, func() {
 		mark := fx.trace.Mark()
-		x = vcRetry(t, s, label, func(step string) v1host.Exchange {
+		x = vcSend(t, s, label, func(step string) v1host.Exchange {
 			return s.call(step, author, service.NodeTransitionMethod, vcDeployParams(subject), meta)
 		})
 		vcRefused(t, s, label, x, http.StatusOK, want.Code, want.Reason, want.Class)
@@ -600,7 +600,7 @@ func vcDeployRead(t *testing.T, s session, fx *vcFullHost, label, id string) bea
 	reviewer := fx.Host.Credential(vcRoleReviewer)
 	var x v1host.Exchange
 	s.zeroAround(t, label, func() {
-		x = vcRetry(t, s, label, func(step string) v1host.Exchange {
+		x = vcSend(t, s, label, func(step string) v1host.Exchange {
 			return s.call(step, reviewer, "bead.get", map[string]any{"id": map[string]any{"id": id}}, s.project())
 		})
 	})

@@ -354,7 +354,7 @@ func vcVetoGateImage(t *testing.T, s session, fx *vcFullHost, label string, rel 
 	reviewer := fx.Host.Credential(vcRoleReviewer)
 	var x v1host.Exchange
 	s.zeroAround(t, label, func() {
-		x = vcRetry(t, s, label, func(step string) v1host.Exchange {
+		x = vcSend(t, s, label, func(step string) v1host.Exchange {
 			return s.call(step, reviewer, "bead.get", map[string]any{"id": map[string]any{"id": rel.Gate}}, s.project())
 		})
 	})
@@ -590,7 +590,7 @@ func vcVetoDeployRefused(t *testing.T, s session, fx *vcFullHost, label string, 
 	params := map[string]any{"id": map[string]any{"id": rel.Subject}, "action": edition2.V1DeployAction}
 	var x v1host.Exchange
 	s.zeroAround(t, label, func() {
-		x = vcRetry(t, s, label, func(step string) v1host.Exchange {
+		x = vcSend(t, s, label, func(step string) v1host.Exchange {
 			return s.call(step, author, service.NodeTransitionMethod, params, meta)
 		})
 		vcRefused(t, s, label, x, http.StatusOK, string(gateattest.CodePreconditionFailed),

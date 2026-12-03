@@ -86,49 +86,118 @@ func vcSHA256(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// vcTransient reports a retryable unavailability: an authn_unavailable
-// (HTTP 503, refused at admission before any handler), an authz_unavailable
-// (HTTP 200: the authorization chain could not decide in time, typically its
-// evaluation budget on this loaded host; the code is a catch-all, so a
-// persistent cause still fails after the bounded retries), or a busy (HTTP
-// 503: on the owner host, the release fence refused to admit the response,
-// for example its admission budget elapsed). A busy can follow a committed
-// write: vcRetry's zero-write proof then fails the cell rather than retry.
-// A busy whose details report an unknown commit outcome is never transient
-// (the owner latches pending reconciliation).
-func vcTransient(x v1host.Exchange) bool {
-	if x.Error == nil || !x.Error.Data.Retryable {
-		return false
-	}
-	if outcome, _ := x.Error.Data.Details["outcome"].(string); outcome == "unknown" {
-		return false
-	}
-	return (x.HTTPStatus == http.StatusServiceUnavailable && (x.ErrorCode == "authn_unavailable" || x.ErrorCode == "busy")) ||
-		(x.HTTPStatus == http.StatusOK && x.ErrorCode == "authz_unavailable")
+// vcSend sends one public call under label. A transient time-limit refusal
+// is resent by the host client itself, under the v1host rules
+// (ClassifyTransient: classified, proven zero-write by a readback digest and
+// the lease, and counted as transient-refusal notes in the cell's
+// transient_refusals); the cells add no resend policy of their own, and an
+// unknown commit outcome is never resent.
+func vcSend(t *testing.T, s session, label string, call func(step string) v1host.Exchange) v1host.Exchange {
+	t.Helper()
+	return call(label)
 }
 
-// vcRetry runs one public call (attempt 1 under label, later attempts under
-// label/retry-<n>) and retries a transient unavailability at most four
-// times. Each transient attempt must leave the store digest unchanged; it
-// is recorded as a note. Every other outcome is returned unchanged for
-// exact assertion.
-func vcRetry(t *testing.T, s session, label string, call func(step string) v1host.Exchange) v1host.Exchange {
+// vcClientTransientKind is the notes.jsonl kind of a transient time-limit
+// refusal on a client without the host's resend policy (vcClassified).
+const vcClientTransientKind = "cell-client-transient-refusal"
+
+// vcTransientCause is the recorded cause of such a refusal, as the host
+// client records it: the wire carries no server-side cause.
+const vcTransientCause = "unconfirmed: the wire carries no server-side cause (every authz_unavailable source answers the same shape); " +
+	"an authorization or authentication time limit expiring on a loaded host is suspected"
+
+// vcClassifiedNote is one vcClientTransientKind note: the host client's
+// v1host.TransientNote fields, plus the client the attempt was sent on.
+type vcClassifiedNote struct {
+	v1host.TransientNote
+	Client string `json:"client"`
+}
+
+// vcClassified applies the host client's transient rule (v1host
+// transient.go) to a call on a client that has no resend policy (a cell's
+// own connection, v1host.NewClient), with the same bounds and the same
+// proofs. send performs one attempt under step; prev is nil for the first
+// attempt and the refused exchange otherwise, so a later attempt resends
+// prev's exact request bytes. An attempt answered with a refusal that
+// v1host.ClassifyTransient marks retryable is followed by another only when a
+// readback digest before and after it proves it changed nothing and the
+// storage lease is still held, after the host client's backoff (50 ms times
+// the refused attempt), and at most v1host.DefaultTransientAttempts attempts
+// are sent in all. Every refusal with a transient code is a
+// vcClientTransientKind note. A non-transient outcome, a refusal outside the
+// transient shape, a refused attempt that changed the store or lost the
+// lease, and the last allowed attempt are returned unchanged, so the
+// caller's assertion fails with the code named. Use it only for reads and
+// refusals; a write is never resent here.
+func vcClassified(t *testing.T, s session, label, client string, send func(step string, prev *v1host.Exchange) v1host.Exchange) v1host.Exchange {
 	t.Helper()
+	var prev *v1host.Exchange
 	for attempt := 1; ; attempt++ {
 		step := label
 		if attempt > 1 {
-			step = fmt.Sprintf("%s/retry-%d", label, attempt)
+			step = fmt.Sprintf("%s/resend-%d", label, attempt)
 		}
-		before := s.digest(t, step, "transient-before")
-		x := call(step)
-		if !vcTransient(x) || attempt == 5 {
+		phase := fmt.Sprintf("attempt-%d", attempt)
+		before := s.digest(t, step, phase+"-before")
+		x := send(step, prev)
+		class := v1host.ClassifyTransient(x)
+		if class.Code == "" {
 			return x
 		}
-		v1host.RequireZeroWrite(t, step, before, s.digest(t, step, "transient-after"))
-		s.c.Note("transient-unavailable", map[string]any{"step": step, "attempt": attempt, "code": x.ErrorCode, "httpStatus": x.HTTPStatus,
-			"hint": x.Error.Data.Hint, "traceId": x.Error.Data.TraceID})
+		n := vcClassifiedNote{Client: client, TransientNote: v1host.TransientNote{
+			Step: step, Seq: x.Seq, Method: x.Method, Attempt: attempt, MaxAttempts: v1host.DefaultTransientAttempts,
+			HTTPStatus: x.HTTPStatus, Code: x.ErrorCode, TraceID: x.TraceID, ElapsedMS: float64(x.Elapsed.Microseconds()) / 1000,
+			Window:    fmt.Sprintf("%s <= elapsed < %s", v1host.TransientMinElapsed, v1host.TransientMaxElapsed),
+			Transient: class.Retryable, Cause: vcTransientCause,
+		}}
+		if !class.Retryable {
+			n.Decision = "not retried: " + class.Reason
+			s.c.Note(vcClientTransientKind, n)
+			return x
+		}
+		after := s.digest(t, step, phase+"-after")
+		problems := v1host.ZeroWriteProblems(before, after)
+		zero := len(problems) == 0
+		lease := s.h.LeaseStatus()
+		n.ZeroWrite, n.Lease = &zero, &lease
+		n.Before = &v1host.DigestMark{Head: before.Head, Digest: before.Digest}
+		n.After = &v1host.DigestMark{Head: after.Head, Digest: after.Digest}
+		var stop []string
+		if !zero {
+			stop = append(stop, "the refused attempt changed the store: "+strings.Join(problems, "; "))
+		}
+		if lease.Lost {
+			stop = append(stop, "the storage lease is lost, so a lease loss, not a time limit, may explain the refusal")
+		}
+		switch {
+		case len(stop) != 0:
+			n.Decision = "stopped: " + strings.Join(stop, "; ")
+		case attempt >= v1host.DefaultTransientAttempts:
+			n.Decision = fmt.Sprintf("exhausted: %d of %d attempts refused", attempt, v1host.DefaultTransientAttempts)
+		default:
+			n.Decision = v1host.TransientRetried
+		}
+		s.c.Note(vcClientTransientKind, n)
+		if n.Decision != v1host.TransientRetried {
+			return x
+		}
 		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		refused := x
+		prev = &refused
 	}
+}
+
+// vcSendClassified sends call on client, a cell's own connection, under
+// vcClassified: a refused attempt is resent as its exact request bytes on
+// the same client with cred, the credential call sent.
+func vcSendClassified(t *testing.T, s session, label string, client *v1host.Client, cred *v1host.Credential, call func(step string) v1host.Exchange) v1host.Exchange {
+	t.Helper()
+	return vcClassified(t, s, label, "the cell's own connection client", func(step string, prev *v1host.Exchange) v1host.Exchange {
+		if prev == nil {
+			return call(step)
+		}
+		return client.Resend(s.ctx, s.c, step, cred, *prev)
+	})
 }
 
 // vcWindow is one released frame's trace window: the fence events of the

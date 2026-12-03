@@ -658,136 +658,105 @@ func (e *vcWatchRefused) Error() string {
 	return fmt.Sprintf("watch attach refused: HTTP %d", e.Status)
 }
 
-// Open sends event.subscribe (a recorded public exchange, step
-// "<step>/subscribe") with req.Params, then attaches POST /watch/v1
-// {"subscriptionId":...} with the same credential. The stream lives until
-// Close or the end of ctx; a terminal watch.reset frame is returned to the
-// cell, which subscribes again from its snapshotCursor. A transient
-// unavailability of the subscribe (vcTransient) or of the attach (HTTP 503)
-// is retried at most four times under "<step>/subscribe/retry-<n>"; every
-// cell wraps its watch opening in a zero-write digest check.
+// Open sends event.subscribe through the host's own client (a recorded
+// public exchange, step "<step>/subscribe"; a transient time-limit refusal is
+// resent by that client under the v1host rules), then attaches POST
+// /watch/v1 {"subscriptionId":...} once with the same credential. The stream
+// lives until Close or the end of ctx; a terminal watch.reset frame is
+// returned to the cell, which subscribes again from its snapshotCursor. An
+// end the cell did not cause is recorded with the owner's own trace of it
+// (vcObservedStream).
 func (w *vcWatch) Open(ctx context.Context, req v1host.WatchRequest) (v1host.WatchStream, error) {
 	params := req.Params
 	if params == nil {
 		params = map[string]any{"filter": map[string]any{}}
 	}
-	raw, subscription, err := w.open(ctx, req, params)
+	client := w.client
+	if w.fx.Host != nil {
+		client = w.fx.Host.Client()
+	}
+	x := client.Call(ctx, req.Cell, req.Step+"/subscribe", req.Credential, "event.subscribe", params, v1host.Meta{})
+	if p := v1host.OutcomeProblems(x, http.StatusOK, ""); len(p) != 0 {
+		return nil, fmt.Errorf("event.subscribe: %s", strings.Join(p, "; "))
+	}
+	var opened struct {
+		SubscriptionID string `json:"subscriptionId"`
+	}
+	if err := x.DecodeResult(&opened); err != nil || opened.SubscriptionID == "" {
+		return nil, fmt.Errorf("event.subscribe result: %v", err)
+	}
+	stream, err := w.attach(ctx, req, opened.SubscriptionID)
 	if err != nil {
 		return nil, err
 	}
-	return &vcResumingStream{w: w, ctx: ctx, req: req, params: params, cur: raw, subscription: subscription}, nil
+	return &vcObservedStream{w: w, req: req, cur: stream, subscription: opened.SubscriptionID}, nil
 }
 
-// open subscribes (retrying a transient unavailability) and attaches one
-// stream, returning it with its subscription ID.
-func (w *vcWatch) open(ctx context.Context, req v1host.WatchRequest, params map[string]any) (*vcStream, string, error) {
-	for attempt := 1; ; attempt++ {
-		step := req.Step + "/subscribe"
-		if attempt > 1 {
-			step = fmt.Sprintf("%s/retry-%d", step, attempt)
-		}
-		x := w.client.Call(ctx, req.Cell, step, req.Credential, "event.subscribe", params, v1host.Meta{})
-		if vcTransient(x) && attempt < 5 {
-			w.rec.RecordNote(req.Cell, "watch-open-retried", map[string]any{"step": step, "attempt": attempt, "on": "subscribe",
-				"code": x.ErrorCode, "httpStatus": x.HTTPStatus})
-			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
-			continue
-		}
-		if p := v1host.OutcomeProblems(x, http.StatusOK, ""); len(p) != 0 {
-			return nil, "", fmt.Errorf("event.subscribe: %s", strings.Join(p, "; "))
-		}
-		var opened struct {
-			SubscriptionID string `json:"subscriptionId"`
-		}
-		if err := x.DecodeResult(&opened); err != nil || opened.SubscriptionID == "" {
-			return nil, "", fmt.Errorf("event.subscribe result: %v", err)
-		}
-		stream, err := w.attach(ctx, req, opened.SubscriptionID)
-		var refused *vcWatchRefused
-		if errors.As(err, &refused) && refused.Status == http.StatusServiceUnavailable && attempt < 5 {
-			w.rec.RecordNote(req.Cell, "watch-open-retried", map[string]any{"step": step, "attempt": attempt, "on": "attach",
-				"httpStatus": refused.Status, "bodySHA256": vcSHA256(refused.Body)})
-			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
-			continue
-		}
-		return stream, opened.SubscriptionID, err
-	}
-}
-
-// vcWatchTransientEnds are the owner's watch_end reasons that only a loaded
-// host causes: the fence refused a frame's admission within its budget
-// (deadline) or its lane was full (capacity). Nothing was released, so a
-// watch client resumes from the cursor of the last frame it received.
-var vcWatchTransientEnds = map[string]bool{"deadline": true, "capacity": true}
-
-// vcResumingStream is one cell-level watch stream. When the owner ends the
-// stream for a transient reason (vcWatchTransientEnds, read from the
-// owner's watch_end trace event of the subscription), it subscribes again
-// from the cursor of the last frame the cell received, at most three times,
-// and records a watch-resumed note. Any other end (a stop, a closed term,
-// a refused credential, the client's own close) is returned to the cell.
-type vcResumingStream struct {
+// vcObservedStream is one cell-level watch stream. When a read fails while
+// the cell's context is live (the server ended the stream), it records once,
+// as a watch-ended note, the owner's own trace of the end: the watch_end of
+// the subscription and the watch_session_end and credential_refused events
+// of the credential's stop key, each with the owner's reason. It never
+// reopens: a watch the server ended is the cell's outcome to assert.
+type vcObservedStream struct {
 	w            *vcWatch
-	ctx          context.Context
 	req          v1host.WatchRequest
-	params       map[string]any
 	cur          *vcStream
 	subscription string
-	cursor       string
-	resumes      int
+	mu           sync.Mutex
+	recorded     bool
 }
 
-func (s *vcResumingStream) Next(ctx context.Context) (v1host.WatchFrame, error) {
-	for {
-		frame, err := s.cur.Next(ctx)
-		if err == nil {
-			var doc struct {
-				Cursor string `json:"cursor"`
-			}
-			if json.Unmarshal(frame.Bytes, &doc) == nil && doc.Cursor != "" {
-				s.cursor = doc.Cursor
-			}
-			return frame, nil
-		}
-		if ctx.Err() != nil || s.resumes >= 3 {
-			return frame, err
-		}
-		reason, ended := s.w.fx.watchEnd(s.subscription)
-		if !ended || !vcWatchTransientEnds[reason] {
-			return frame, err
-		}
-		params := map[string]any{}
-		for k, v := range s.params {
-			params[k] = v
-		}
-		if s.cursor != "" {
-			params["from"] = s.cursor
-		}
-		s.resumes++
-		req := s.req
-		req.Step = fmt.Sprintf("%s/resume-%d", s.req.Step, s.resumes)
-		next, subscription, oerr := s.w.open(s.ctx, req, params)
-		if oerr != nil {
-			return frame, errors.Join(err, oerr)
-		}
-		s.w.rec.RecordNote(s.req.Cell, "watch-resumed", map[string]any{"step": s.req.Step, "endedSubscription": s.subscription,
-			"reason": reason, "from": s.cursor, "subscription": subscription, "resume": s.resumes})
-		_ = s.cur.Close()
-		s.cur, s.subscription = next, subscription
+func (s *vcObservedStream) Next(ctx context.Context) (v1host.WatchFrame, error) {
+	frame, err := s.cur.Next(ctx)
+	if err == nil || ctx.Err() != nil {
+		return frame, err
 	}
+	s.mu.Lock()
+	first := !s.recorded
+	s.recorded = true
+	s.mu.Unlock()
+	if first {
+		role := ""
+		if s.req.Credential != nil {
+			role = s.req.Credential.Role
+		}
+		s.w.rec.RecordNote(s.req.Cell, "watch-ended", map[string]any{"step": s.req.Step, "subscription": s.subscription,
+			"error": err.Error(), "ownerTrace": s.w.fx.watchEndEvents(s.subscription, role)})
+	}
+	return frame, err
 }
 
-func (s *vcResumingStream) Close() error { return s.cur.Close() }
+func (s *vcObservedStream) Close() error { return s.cur.Close() }
 
-// watchEnd reports the owner's watch_end reason of subscription, if the
-// owner ended that stream.
-func (fx *vcFullHost) watchEnd(subscription string) (string, bool) {
+// watchEndEvents are the owner's trace events of how a watch ended: the
+// watch_end of subscription, and the watch_session_end and
+// credential_refused events of role's current stop key or of the
+// subscription.
+func (fx *vcFullHost) watchEndEvents(subscription, role string) []publication.Event {
+	var key publication.Key
+	if role != "" {
+		key = fx.StopKey(role)
+	}
+	var out []publication.Event
 	for _, event := range fx.trace.Events() {
-		if event.Source == owner.SourceOwner && event.Kind == owner.EventWatchEnd && event.Stream == subscription {
-			return event.Error, true
+		if event.Source != owner.SourceOwner {
+			continue
+		}
+		hasKey := false
+		for _, k := range event.Keys {
+			if key != "" && k == key {
+				hasKey = true
+			}
+		}
+		switch {
+		case event.Kind == owner.EventWatchEnd && event.Stream == subscription:
+			out = append(out, event)
+		case (event.Kind == owner.EventSessionEnd || event.Kind == owner.EventCredentialRefused) && (event.Stream == subscription || hasKey):
+			out = append(out, event)
 		}
 	}
-	return "", false
+	return out
 }
 
 // attach opens POST /watch/v1 for subscription with req's credential.
@@ -895,6 +864,6 @@ var (
 	_ v1host.Issuer         = (*vcIssuer)(nil)
 	_ v1host.WatchTransport = (*vcWatch)(nil)
 	_ v1host.WatchStream    = (*vcStream)(nil)
-	_ v1host.WatchStream    = (*vcResumingStream)(nil)
+	_ v1host.WatchStream    = (*vcObservedStream)(nil)
 	_ driver.Store          = (*vcCountingStore)(nil)
 )

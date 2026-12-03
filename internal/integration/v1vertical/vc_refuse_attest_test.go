@@ -165,7 +165,7 @@ func vcRunRefuseAttest(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1h
 		t.Helper()
 		var x v1host.Exchange
 		s.zeroAround(t, label, func() {
-			x = vcRetry(t, s, label, func(step string) v1host.Exchange { return s.resend(step, cred, original) })
+			x = vcSend(t, s, label, func(step string) v1host.Exchange { return s.resend(step, cred, original) })
 			vcRefused(t, s, label, x, http.StatusOK, code, reason, class)
 		})
 		if receipt := vcReceipt(t, s, label+"/receipt", cred.Principal, gateattest.Method, key); receipt != nil {
@@ -697,7 +697,7 @@ func vcRunRefuseAttest(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e v1h
 			label := "records/gate-get-" + g.name
 			var x v1host.Exchange
 			s.zeroAround(t, label, func() {
-				x = vcRetry(t, s, label, func(step string) v1host.Exchange {
+				x = vcSend(t, s, label, func(step string) v1host.Exchange {
 					return s.call(step, reviewer2, "bead.get", map[string]any{"id": map[string]any{"id": g.gate.rel.Gate}}, s.project())
 				})
 			})
@@ -830,7 +830,7 @@ func vcRefuseOrdinary(t *testing.T, s session, label string, cred *v1host.Creden
 	t.Helper()
 	var x v1host.Exchange
 	s.zeroAround(t, label, func() {
-		x = vcRetry(t, s, label, func(step string) v1host.Exchange { return s.call(step, cred, method, params, s.keyed(label)) })
+		x = vcSend(t, s, label, func(step string) v1host.Exchange { return s.call(step, cred, method, params, s.keyed(label)) })
 		vcRefused(t, s, label, x, http.StatusOK, code, reason, "")
 	})
 	got, present := x.Error.Data.Details["path"]

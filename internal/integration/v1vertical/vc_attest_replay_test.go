@@ -310,7 +310,7 @@ func vcRunAttestReplayCold(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e
 		mark := fx.Trace().Mark()
 		var x v1host.Exchange
 		s.zeroAround(t, label, func() {
-			x = vcRetry(t, s, label, func(step string) v1host.Exchange { return s.resend(step, other, approve.X) })
+			x = vcSend(t, s, label, func(step string) v1host.Exchange { return s.resend(step, other, approve.X) })
 			vcRefused(t, s, label, x, http.StatusOK, string(gateattest.CodePreconditionFailed), string(gateattest.ReasonEpochSettled), "")
 		})
 		if !bytes.Equal(x.Request, approve.X.Request) {
@@ -356,10 +356,10 @@ func vcRunAttestReplayCold(t *testing.T, c *v1host.Cell, rec *v1host.Recorder, e
 		reviewer := fx.Host.Credential(vcRoleReviewer)
 		var gateX, releaseX v1host.Exchange
 		s.zeroAround(t, "readback/public", func() {
-			gateX = vcRetry(t, s, "readback/gate-get", func(step string) v1host.Exchange {
+			gateX = vcSend(t, s, "readback/gate-get", func(step string) v1host.Exchange {
 				return s.call(step, reviewer, "bead.get", map[string]any{"id": map[string]any{"id": rel.Gate}}, s.project())
 			})
-			releaseX = vcRetry(t, s, "readback/release-get", func(step string) v1host.Exchange {
+			releaseX = vcSend(t, s, "readback/release-get", func(step string) v1host.Exchange {
 				return s.call(step, reviewer, "bead.get", map[string]any{"id": map[string]any{"id": rel.Subject}}, s.project())
 			})
 		})
@@ -426,7 +426,7 @@ type vcReplayColdReadback struct {
 
 // vcReplayColdResend resends the exact request bytes of o (s.resend: the same
 // JSON-RPC id, key and payload) as cred between two digests, retrying a
-// transient unavailability (vcRetry, each transient attempt a zero write),
+// transient unavailability (the host client's classified resend, each transient attempt a zero write),
 // and requires a byte-identical zero-write replay (v1host.RequireReplay: the
 // original response with ,"_meta":{"replayed":true} before the final brace,
 // equal result bytes, no store change). The replayed result decodes to
@@ -437,7 +437,7 @@ func vcReplayColdResend(t *testing.T, s session, fx *vcFullHost, rec *v1host.Rec
 	t.Helper()
 	mark := fx.Trace().Mark()
 	before := s.digest(t, label, "before")
-	x := vcRetry(t, s, label, func(step string) v1host.Exchange { return s.resend(step, cred, o.X) })
+	x := vcSend(t, s, label, func(step string) v1host.Exchange { return s.resend(step, cred, o.X) })
 	after := s.digest(t, label, "after")
 	v1host.RequireReplay(t, label, o.X, x, before, after)
 	got, err := gateattest.DecodeResult(x.Result)
