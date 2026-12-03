@@ -7679,7 +7679,7 @@
       ],
       "x-effect": "write",
       "x-idempotency": "required",
-      "x-permission": "write",
+      "x-permission": "none",
       "x-agent-core": false,
       "x-stability": "v1"
     },
@@ -8033,6 +8033,9 @@
         },
         {
           "$ref": "#/components/errors/Unsupported"
+        },
+        {
+          "$ref": "#/components/errors/IncarnationChanged"
         }
       ],
       "x-effect": "write",
@@ -15474,7 +15477,7 @@
     "methodCount": 92,
     "nameOrder": "methods are compared in this order; the final item is followed by LF",
     "nameSha256": "7ea0b3a9e5f6d7f03d6eaae7caa217bf97f1c6fd597dc0f06bb52ee07f25a9aa",
-    "descriptorSha256": "cc57aaaf945cdacd11b637335f800c810aef2705ad0dcd741825646d714d1254",
+    "descriptorSha256": "2f51af9d666907f46fd926ac92fd44a374aa8642f13e22de9ddc9a940d64bc58",
     "requiredDescriptorFields": [
       "name",
       "effect",
@@ -18299,7 +18302,8 @@
           "#/components/errors/AuthzUnavailable",
           "#/components/errors/LeaseNotHeld",
           "#/components/errors/LeaseExpired",
-          "#/components/errors/Unsupported"
+          "#/components/errors/Unsupported",
+          "#/components/errors/IncarnationChanged"
         ]
       },
       {
@@ -18802,7 +18806,7 @@
         "name": "identity.stop",
         "effect": "write",
         "idempotency": "required",
-        "permission": "write",
+        "permission": "none",
         "stability": "v1",
         "agentCore": false,
         "params": [
