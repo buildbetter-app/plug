@@ -17,6 +17,8 @@ internal/core/publication/context_test.go
 internal/core/publication/fence.go
 internal/core/publication/fence_admission_test.go
 internal/core/publication/fence_cancel_test.go
+internal/core/publication/fence_control_test.go
+internal/core/publication/fence_latch_epoch_test.go
 internal/core/publication/fence_lifecycle_test.go
 internal/core/publication/fence_notafter_test.go
 internal/core/publication/fence_ordering_test.go
@@ -30,7 +32,9 @@ internal/core/publication/trace_test.go
 internal/integration/v1fence/BUILD.bazel
 internal/integration/v1fence/README.md
 internal/integration/v1fence/client_test.go
+internal/integration/v1fence/commit_hint_cells_test.go
 internal/integration/v1fence/commit_mapping_test.go
+internal/integration/v1fence/control_answer_test.go
 internal/integration/v1fence/controls_test.go
 internal/integration/v1fence/covered_test.go
 internal/integration/v1fence/engine_test.go
@@ -49,6 +53,7 @@ internal/integration/v1fence/order_test.go
 internal/integration/v1fence/proxy_test.go
 internal/integration/v1fence/registry_test.go
 internal/integration/v1fence/release_test.go
+internal/integration/v1fence/session_end_cells_test.go
 internal/integration/v1fence/stop_queue_test.go
 internal/integration/v1fence/stop_test.go
 internal/integration/v1fence/store_test.go
@@ -56,6 +61,11 @@ internal/integration/v1fence/term_test.go
 internal/server/authn/credential.go
 internal/server/authn/credential_test.go
 internal/server/owner/BUILD.bazel
+internal/server/owner/close_test.go
+internal/server/owner/commit_hint_test.go
+internal/server/owner/commitcheck.go
+internal/server/owner/control.go
+internal/server/owner/control_answer_test.go
 internal/server/owner/coverage.go
 internal/server/owner/coverage_test.go
 internal/server/owner/extension.go
@@ -70,10 +80,15 @@ internal/server/owner/recover_race_test.go
 internal/server/owner/refusal.go
 internal/server/owner/release.go
 internal/server/owner/release_test.go
+internal/server/owner/resolve.go
+internal/server/owner/resolve_test.go
 internal/server/owner/session.go
+internal/server/owner/session_end_test.go
 internal/server/owner/start_resume_test.go
 internal/server/owner/stop.go
 internal/server/owner/stop_test.go
 internal/server/owner/term_harness_test.go
+internal/server/owner/transport_refusal_test.go
 internal/server/owner/watch.go
 internal/server/owner/watch_test.go
+internal/server/watch/halted_authority_test.go
