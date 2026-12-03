@@ -280,10 +280,12 @@ func (r *Registry) AppendStop(ctx context.Context, request AppendRequest) (Appen
 	return receipt, nil
 }
 
-// CloseTerm seals the open term. Sequence, Chain, Root and the complete
-// Entries list must equal the registry's state exactly (ErrConflict
-// otherwise); the term and owner must be the open term's (ErrForeign). A
-// replay of the same operation returns the original seal.
+// CloseTerm seals the open term. Sequence, Chain, Root and the Entries count
+// must equal the registry's state exactly (ErrConflict otherwise); the term
+// and owner must be the open term's (ErrForeign), so a sealed term refuses a
+// new close. The request lists no entries: the registry checks it against the
+// floor it holds, so a close is the same size at any floor size. A replay of
+// the same operation returns the original seal.
 func (r *Registry) CloseTerm(ctx context.Context, request CloseRequest) (TermReceipt, error) {
 	var receipt TermReceipt
 	if err := decodeStored(r.closeTerm(ctx, request))(&receipt); err != nil {
@@ -493,8 +495,8 @@ func (r *Registry) closeTerm(ctx context.Context, request CloseRequest) ([]byte,
 			return nil, err
 		}
 		root := FloorRoot(request.Installation, entries)
-		if request.Sequence != term.sequence || request.Chain != installation.chain || request.Root != root || !sameEntries(request.Entries, entries) {
-			return nil, fmt.Errorf("%w: the close does not bind the exact final sequence, chain, root and entries", ErrConflict)
+		if request.Sequence != term.sequence || request.Chain != installation.chain || request.Root != root || request.Entries != len(entries) {
+			return nil, fmt.Errorf("%w: the close does not bind the exact final sequence, chain, root and entry count", ErrConflict)
 		}
 		receipt := r.signer.SignTerm(TermReceipt{
 			Installation: request.Installation, Lineage: term.lineage, Incarnation: term.incarnation, Owner: term.owner,
@@ -717,19 +719,18 @@ func storeOperation(ctx context.Context, tx *sql.Tx, installation, operation, ki
 	return err
 }
 
-func sameEntries(a, b []FloorEntry) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // ---- validation and canonical request digests ----
+
+// ValidField reports whether value satisfies the registry's rule for every
+// identifier, key, lifetime and digest field: non-empty UTF-8 of at most
+// MaxFieldBytes bytes without control characters. An owner checks the fields
+// of a stop with it before any local commit, so an entry the registry must
+// refuse never reaches the owner's outbox.
+func ValidField(value string) bool { return validField(value) }
+
+// ValidateEntry applies the registry's AppendStop entry rules to entry. The
+// error wraps ErrInvalid; the registry refuses exactly these entries.
+func ValidateEntry(entry FloorEntry) error { return validEntry(entry) }
 
 // validField accepts a non-empty bounded UTF-8 string without control
 // characters.
@@ -835,11 +836,8 @@ func (request CloseRequest) validate() error {
 		return invalid("chain digest")
 	case !validField(request.Root):
 		return invalid("root digest")
-	}
-	for _, entry := range request.Entries {
-		if err := validEntry(entry); err != nil {
-			return err
-		}
+	case request.Entries < 0:
+		return invalid("entry count")
 	}
 	return nil
 }
@@ -886,10 +884,8 @@ func closeDigest(request CloseRequest) string {
 	e.num(request.Sequence)
 	e.str(request.Chain)
 	e.str(request.Root)
-	e.num(uint64(len(request.Entries)))
-	for _, entry := range request.Entries {
-		e.entry(entry)
-	}
+	// The entry count, as validated (never negative).
+	e.num(uint64(request.Entries))
 	return e.sum()
 }
 

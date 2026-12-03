@@ -54,9 +54,9 @@ func eventIndex(events []publication.Event, match func(publication.Event) bool) 
 }
 
 // TestF1Term: the owner admits no dispatch until its external term open is
-// durable; the open is idempotent; a close binds the final sequence, chain
-// digest and every floor entry; foreign, rollback and skipped floor updates
-// are refused by the registry.
+// durable; the open is idempotent; a close binds the final sequence, the
+// chain digest over every floor entry, the floor root and the entry count;
+// foreign, rollback and skipped floor updates are refused by the registry.
 func TestF1Term(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		ev := newEvidence(t, "F1-term", e.name)
@@ -192,9 +192,10 @@ func TestF1Term(t *testing.T) {
 			t.Fatalf("refused updates changed the floor: %+v", after.Current)
 		}
 
-		// A close that does not bind the exact final floor is refused; the
-		// owner's clean close binds sequence, chain, root and every entry.
-		if _, err := direct.CloseTerm(ctx, authorityfloor.CloseRequest{OperationID: "close:short", Installation: installation, Owner: "owner-a", Term: 1, Sequence: 0, Chain: entry.Previous, Root: authorityfloor.FloorRoot(installation, nil), Entries: []authorityfloor.FloorEntry{}}); !errors.Is(err, authorityfloor.ErrConflict) {
+		// A close that does not bind the exact final floor (here the close of
+		// the empty floor) is refused; the owner's clean close binds the
+		// sequence, chain, root and entry count of the final floor.
+		if _, err := direct.CloseTerm(ctx, authorityfloor.CloseRequest{OperationID: "close:short", Installation: installation, Owner: "owner-a", Term: 1, Sequence: 0, Chain: entry.Previous, Root: authorityfloor.FloorRoot(installation, nil)}); !errors.Is(err, authorityfloor.ErrConflict) {
 			t.Fatalf("mismatched close: %v", err)
 		}
 		closed, err := h.owner.Close(context.Background())

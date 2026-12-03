@@ -75,6 +75,10 @@ func (o *Owner) handleStop(ctx context.Context, call rpc.Call) (any, error) {
 	switch {
 	case err == nil:
 		return status, nil
+	case errors.Is(err, ErrInvalidStop):
+		return nil, &model.Error{Message: "invalid identity.stop request", Data: model.ErrorData{Code: "invalid_params"}}
+	case errors.Is(err, ErrIssuerNamespace):
+		return nil, &model.Error{Message: "identity.stop is not authorized for this key", Data: model.ErrorData{Code: "forbidden"}}
 	case errors.Is(err, ErrStopConflict):
 		return nil, &model.Error{Message: "identity.stop request conflicts with the recorded stop", Data: model.ErrorData{Code: "idempotency_key_reused"}}
 	case errors.Is(err, ErrNotStarted):

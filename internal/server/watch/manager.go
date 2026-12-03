@@ -597,7 +597,12 @@ func (current *watch) step() error {
 	current.mu.Lock()
 	if current.halted {
 		current.mu.Unlock()
-		return nil
+		// A halted watch polls nothing more, but it keeps its terminal frame
+		// for the session: recheck the binding source's current authority
+		// every window, so a refused authority (for example a stopped
+		// credential or an owner that stopped serving) closes it as it closes
+		// a polling watch.
+		return current.manager.haltedAuthority(current.ctx, current.request)
 	}
 	oldCursor, oldBinding := current.cursor, cloneBinding(current.binding)
 	current.mu.Unlock()
@@ -1483,6 +1488,26 @@ func (m *Manager) detach(current *watch) {
 			delete(m.session, current.session)
 		}
 	}
+}
+
+// haltedAuthority rechecks a halted watch's authority through the binding
+// source, as binding asks it on every step of a polling watch, without
+// reading the event log. A manager without a binding source, and a view
+// watch (whose binding comes from the view resolver), have nothing to
+// recheck.
+func (m *Manager) haltedAuthority(ctx context.Context, request Request) error {
+	if m.config.Bindings == nil || request.Method == MethodViewWatch || request.ViewID != "" {
+		return nil
+	}
+	if request.Filter.Scope != nil {
+		scope, err := model.EffectiveScope(ctx, request.Filter.Scope)
+		if err != nil {
+			return err
+		}
+		ctx = model.WithScope(ctx, *scope)
+	}
+	_, err := m.config.Bindings.Current(ctx, request)
+	return err
 }
 
 func (m *Manager) binding(ctx context.Context, request Request) (Binding, error) {

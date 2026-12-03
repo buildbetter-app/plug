@@ -406,12 +406,14 @@ func TestWriteHandsOverTheExactFrozenBytes(t *testing.T) {
 		t.Fatalf("stats = %+v", stats)
 	}
 
-	// A failed transport write is reported and still ends the frame.
+	// A failed transport write is reported and still ends the frame. An
+	// unclassified failure keeps its error unchanged; write_end carries the
+	// typed reason and the transport's text.
 	failed := admitFrame(t, f, testFrame("conn", "failing", 1, "failing"))
 	if err := failed.Write(func([]byte) error { return errors.New("broken pipe") }); err == nil || err.Error() != "broken pipe" {
 		t.Fatalf("failed write = %v", err)
 	}
-	if end := oneEvent(t, recorder.Events(), EventWriteEnd, "failing"); end.Error != "broken pipe" {
+	if end := oneEvent(t, recorder.Events(), EventWriteEnd, "failing"); end.Error != ReasonWriteFailed || end.Detail != "broken pipe" {
 		t.Fatalf("write_end for a failed write = %+v", end)
 	}
 	if stats := f.Stats(); stats.Written != 1 {

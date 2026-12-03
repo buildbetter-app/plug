@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/publication"
+	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
 )
 
@@ -97,7 +100,10 @@ func openWatch(t *testing.T, h *host, c *conn, token, label string) (subscriptio
 func createBead(t *testing.T, h *host, c *conn, token, label, title string) wireCall {
 	t.Helper()
 	h.renew()
-	call := c.call(token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}},
+	// Setup, not the behaviour under test: a transient time-limit refusal is
+	// resent under the classified, zero-write-proven, recorded rules of
+	// setupCall (transient_test.go).
+	call := setupCall(t, h, c, token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}},
 		map[string]any{"project": project, "idempotencyKey": idem(label + ":" + title), "return": "full"})
 	if call.Status != http.StatusOK || call.Reply.Error != nil {
 		t.Fatalf("create %s: %s", title, describe(call))
@@ -111,18 +117,74 @@ func readyPage(t *testing.T, h *host, c *conn, token, label string) wireCall {
 	return c.call(token, label, "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 }
 
+// Credential issuers of the F4 host. The fixture notice issuer's namespace
+// is issuerCredentials: the credentials of its own key ring. The host's own
+// API-key ring reports localCredentials, outside every notice issuer's
+// namespace.
+const (
+	issuerCredentials = "v1fence-issuer"
+	localCredentials  = "v1fence-local"
+)
+
+// issuedProvider admits the host's API keys and the fixture issuer's keys
+// and reports which credential issuer verified each, as a multi-issuer
+// credential provider does. The owner records that issuer per stop key at
+// admission; an issuer notice may name only keys of its own namespace.
+type issuedProvider struct {
+	local, issued *authnapikey.Provider
+}
+
+func (p issuedProvider) Authenticate(ctx context.Context, token string) (model.PrincipalRef, error) {
+	principal, _, err := p.AuthenticateCredential(ctx, token)
+	return principal, err
+}
+
+func (p issuedProvider) AuthenticateCredential(ctx context.Context, token string) (model.PrincipalRef, authn.Credential, error) {
+	for _, ring := range []struct {
+		issuer string
+		keys   *authnapikey.Provider
+	}{{localCredentials, p.local}, {issuerCredentials, p.issued}} {
+		principal, err := ring.keys.Authenticate(ctx, token)
+		if errors.Is(err, authn.ErrUnauthenticated) {
+			continue
+		}
+		if err != nil {
+			return model.PrincipalRef{}, authn.Credential{}, err
+		}
+		// The API key's public identifier; the secret part is never used.
+		id, _, _ := strings.Cut(strings.TrimPrefix(token, "plg_k_"), "_")
+		return principal, authn.Credential{Issuer: ring.issuer, Subject: principal.ID, Kind: principal.Kind, ID: id}, nil
+	}
+	return model.PrincipalRef{}, authn.Credential{}, authn.ErrUnauthenticated
+}
+
+func issueFrom(t *testing.T, ring *authnapikey.Provider, by model.PrincipalRef) string {
+	t.Helper()
+	issued, err := ring.Issue(by, time.Now().Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return issued.Token
+}
+
 // TestF4Stop: keyed stop through identity.stop with full acknowledgement;
 // with the registry unreachable the local deny is durable, every route
 // denies the key immediately and the response is the durable floor-pending
 // result; a retry after recovery commits exactly one confirmation; a
-// completed replay makes zero new writes; the stop and its replay survive a
-// clean close and cold reopen.
+// completed replay makes zero new writes; a trusted issuer stops only a key
+// of its own credential namespace on this installation, and a notice naming
+// another namespace's key or signed for another installation makes zero
+// writes and zero floor calls; the stops and their replays survive a clean
+// close and cold reopen.
 func TestF4Stop(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		ev := newEvidence(t, "F4-stop", e.name)
 		recorder := &publication.Recorder{}
 		floor := startRegistry(t, installation, e.storeDir())
-		h := newHost(t, e, floor, recorder, hostOptions{floorTimeout: 2 * time.Second})
+		issued := authnapikey.New(authnapikey.Config{AuthorizationInstalled: func() bool { return true }})
+		h := newHost(t, e, floor, recorder, hostOptions{floorTimeout: 2 * time.Second, provider: func(local *authnapikey.Provider) authn.Provider {
+			return issuedProvider{local: local, issued: issued}
+		}})
 		h.start()
 		calls := &journal{}
 		ev.attach(recorder, calls)
@@ -133,7 +195,9 @@ func TestF4Stop(t *testing.T) {
 		// second holds a watch stream, so it is a user (the fixed policy grants
 		// event and bead reads to users).
 		second := h.issue(model.PrincipalRef{Kind: "user", ID: "user:v1fence-f4-second"})
-		third := h.issue(worker("f4-third"))
+		// third is a credential of the fixture issuer's own key ring: its
+		// credential issuer is in the notice issuer's namespace.
+		third := issueFrom(t, issued, worker("f4-third"))
 		createBead(t, h, c, creator, "creator", "f4 seed")
 
 		// 1. Full acknowledgement.
@@ -228,16 +292,61 @@ func TestF4Stop(t *testing.T) {
 			t.Fatalf("floor after recovery = %+v", state)
 		}
 
-		// 5. Trusted issuer stop while the registry is unreachable: durable
-		// floor-pending and immediate denial; retrying the identical notice
-		// after recovery commits exactly one confirmation and returns one
-		// full acknowledgement; a completed replay makes zero writes.
+		// 5. Trusted issuer stops. The issuer's own credential is admitted
+		// first, so the owner records its credential issuer. A notice naming a
+		// key of the host's own API-key ring (outside the issuer's namespace)
+		// and a notice signed for another installation are refused with no
+		// store write, no engine write, no journal publication and no floor
+		// call; both named keys keep working.
+		h.renew()
+		if call := readyPage(t, h, c, third, "third"); call.Status != http.StatusOK {
+			t.Fatalf("the issuer's credential before its stop: %s", describe(call))
+		}
+		refusals := map[string]wireCall{}
+		for _, refusal := range []struct {
+			label  string
+			notice owner.IssuerNotice
+		}{
+			{"foreign-namespace", owner.IssuerNotice{Installation: installation, Notice: "notice-foreign-" + nonce()[:8], Key: string(publication.CredentialKey(bystander)), Lifetime: owner.LifetimeCredential}},
+			{"other-installation", owner.IssuerNotice{Installation: installation + "-other", Notice: "notice-elsewhere-" + nonce()[:8], Key: string(publication.CredentialKey(third)), Lifetime: owner.LifetimeCredential}},
+		} {
+			before, _ := h.journalCheckpoint()
+			mark := recorder.Mark()
+			probeBefore := h.probe.sample(t)
+			refused := h.issuerStop(calls, refusal.notice)
+			probeAfter := h.probe.sample(t)
+			if refused.Status != http.StatusForbidden || refused.Body != `{"error":"forbidden"}` {
+				t.Fatalf("%s issuer notice: %s", refusal.label, describe(refused))
+			}
+			if writes, floorCalls := writesAndFloor(recorder.Since(mark)); writes != 0 || floorCalls != 0 {
+				t.Fatalf("%s issuer notice made %d store writes and %d floor calls", refusal.label, writes, floorCalls)
+			}
+			if same, why := h.probe.sameWrites(probeBefore, probeAfter); !same {
+				t.Fatalf("%s issuer notice changed the engine: %s", refusal.label, why)
+			}
+			if after, _ := h.journalCheckpoint(); after != before {
+				t.Fatalf("%s issuer notice changed the journal generation %d -> %d", refusal.label, before, after)
+			}
+			refusals[refusal.label] = refused
+		}
+		for label, token := range map[string]string{"bystander": bystander, "third": third} {
+			if call := readyPage(t, h, c, token, label); call.Status != http.StatusOK {
+				t.Fatalf("%s after the refused issuer notices: %s", label, describe(call))
+			}
+		}
+		ev.write("issuer-refusals", refusals)
+
+		// The issuer stops its own credential while the registry is
+		// unreachable: durable floor-pending and immediate denial; retrying
+		// the identical notice after recovery commits exactly one
+		// confirmation and returns one full acknowledgement; a completed
+		// replay makes zero writes.
 		floor.kill(t)
-		notice := owner.IssuerNotice{Notice: "notice-" + nonce()[:8], Key: string(publication.CredentialKey(third)), Lifetime: owner.LifetimeCredential}
-		issued := h.issuerStop(calls, notice)
+		notice := owner.IssuerNotice{Installation: installation, Notice: "notice-" + nonce()[:8], Key: string(publication.CredentialKey(third)), Lifetime: owner.LifetimeCredential}
+		issuerStopped := h.issuerStop(calls, notice)
 		var issuerPending owner.StopStatus
-		if issued.Status != http.StatusOK || json.Unmarshal([]byte(issued.Body), &issuerPending) != nil || issuerPending.Status != owner.StatusFloorPending || issuerPending.Sequence != 3 {
-			t.Fatalf("issuer stop with the floor down: %s", describe(issued))
+		if issuerStopped.Status != http.StatusOK || json.Unmarshal([]byte(issuerStopped.Body), &issuerPending) != nil || issuerPending.Status != owner.StatusFloorPending || issuerPending.Sequence != 3 {
+			t.Fatalf("issuer stop with the floor down: %s", describe(issuerStopped))
 		}
 		h.renew()
 		refusedCall(t, c.call(third, "third", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project}), http.StatusUnauthorized, "unauthenticated")
@@ -340,7 +449,8 @@ func TestF4Stop(t *testing.T) {
 		ev.write("registry-processes", floor.history())
 		ev.write("journal-readback", map[string]any{"pendingGeneration": pendingGeneration, "pending": pendingJournal, "confirmedGeneration": confirmedGeneration, "finalGeneration": finalGeneration, "final": finalJournal})
 		ev.write("acks", map[string]any{"full": ack, "replay": replayed, "pending": pend, "confirmed": confirmed, "issuerPending": issuerPending, "issuer": issuerAck, "cold": coldAck, "closed": closed, "reopened": reopened})
-		ev.note("registry killed with SIGKILL during the second stop and restarted on the same file and address before the retry")
+		ev.note("registry killed with SIGKILL before the second stop was sent (not during it) and restarted on the same file and address before the status retry; killed again before the issuer notice and restarted before its retry")
+		ev.note("issuer notices are bound to the installation and scoped to the issuer's credential namespace: a notice naming a key of the host's own API-key ring and a notice signed for another installation were refused with 403 and no write or floor call")
 		_ = authorityfloor.StatusOpen
 	})
 }
