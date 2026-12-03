@@ -13,7 +13,7 @@ no retry.
 | `AD1-policy-digest` | `ad1_policy_digest_test.go` | stock Profile I | `public-wire`, `readback`, `construction` | implemented |
 | `AD2-authority` | `ad2_authority_test.go` | stock Profile I, then CP7 alone on the same store | `public-wire`, `readback`, `construction`, `go-api` | implemented |
 | `AD3-obligation` | `ad3_obligation_test.go`, `flow_test.go` | V1 full host (`v1compose.New`, profile I) | `public-wire`, `readback`, `local`, `direct-hook` | implemented |
-| `AD4-no-tx-store-reads` | not yet | V1 full host with a strict store wrapper | | not implemented: `NOT_RUN` |
+| `AD4-no-tx-store-reads` | `ad4_no_tx_store_reads_test.go`, `flow_test.go`, `store_test.go` | V1 full host on the strict store wrapper | `public-wire`, `readback`, `local`, `direct-hook` | implemented |
 
 **AD1-policy-digest.** The author creates a release through the public
 `bead.create` route. The ordinary create path seals a gate instance. A
@@ -90,6 +90,33 @@ goes over loopback HTTP to the owner's handler. The steps:
    observations, leaves, the author exclusion, receipt) and the consumption
    record. The owner's fence admitted the two attest commits with the
    caller's credential key and nothing for the refusals or the replay.
+
+**AD4-no-tx-store-reads.** The V1 full host is composed on the strict store
+wrapper. Composition, the owner term start, provisioning, the whole AD3
+flow (steps named `ad4-flow-*`) and the controls all run under it. The
+cell first checks the wrapper's method sets on this engine (a surface
+prerequisite; a failure stops the cell). Every AD3 expectation must hold.
+Then four controls run through the composer's own Fence adapter, each with
+its own request identity and the owner's commit check as the outer
+pre-COMMIT callback:
+
+- baseline: a protected write without a store call commits, so the
+  refusals below come from the wrapper, not from the key, payload or gate;
+- head: a Stage closure calls `Store.Meta` after Lock and Head, where
+  `ConsumeObligation`, `Principals.Live` and `Presence.Consume` run;
+- commit: a callback after the owner's check and the real `Acquire` calls
+  `LoadCheckpoint`; the fence records `aborted` and does not latch;
+- lock: a local writer loads a checkpoint after Lock.
+
+`ad4-assert` requires the violation list to be exactly those three
+controls, in order, and acknowledges them. Every other transaction
+committed. Only the writes of the flow opened a transaction, each
+attributed to its own owner request. The approval's no-op commit stages
+exactly the observation, tally and challenge keys. The ci_pass commit
+stages exactly the observation, group, tally and decision keys. The deploy
+commit stages exactly the consumption key. Each of these three has its
+`LoadCheckpoint`, `Meta` and `Read` planning calls recorded before its
+`Write`.
 
 ## Hosts
 
@@ -195,4 +222,7 @@ Under `$TEST_UNDECLARED_OUTPUTS_DIR/v1-adapt/<engine>/`:
 - `registry.jsonl`: the full host's provisioned principals (credential IDs
   and the SHA-256 of each bearer, never the bearer);
 - `fence.jsonl`: the owner's fence decisions per public request;
+- `store.jsonl`, `surface.jsonl` and `controls.jsonl`: AD4's wrapper log
+  (every store-level call, transaction and violation, and a summary), its
+  surface prerequisite and its controls;
 - `redactions.jsonl`.
