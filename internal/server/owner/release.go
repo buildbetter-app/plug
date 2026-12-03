@@ -104,37 +104,78 @@ func copyHeader(dst, src http.Header) {
 	}
 }
 
-// requestMethods returns the JSON-RPC method names of a request body and
-// whether it is a batch. Malformed bodies return no names.
-func requestMethods(body []byte) ([]string, bool) {
+// rpcCall is one JSON-RPC call of a request body: its raw id (nil when the
+// call has none) and its method name.
+type rpcCall struct {
+	id     json.RawMessage
+	method string
+}
+
+// requestCalls returns the JSON-RPC calls of a request body and whether it
+// is a batch. Malformed bodies return no calls.
+func requestCalls(body []byte) ([]rpcCall, bool) {
 	body = bytes.TrimSpace(body)
-	var calls []json.RawMessage
+	var raws []json.RawMessage
 	batch := len(body) > 0 && body[0] == '['
 	if batch {
-		if json.Unmarshal(body, &calls) != nil {
+		if json.Unmarshal(body, &raws) != nil {
 			return nil, true
 		}
 	} else {
-		calls = []json.RawMessage{body}
+		raws = []json.RawMessage{body}
 	}
-	methods := make([]string, 0, len(calls))
-	for _, raw := range calls {
+	calls := make([]rpcCall, 0, len(raws))
+	for _, raw := range raws {
 		var envelope struct {
-			Method string `json:"method"`
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
 		}
 		if json.Unmarshal(raw, &envelope) != nil {
 			return nil, batch
 		}
-		methods = append(methods, envelope.Method)
+		calls = append(calls, rpcCall{id: envelope.ID, method: envelope.Method})
 	}
-	return methods, batch
+	return calls, batch
+}
+
+// callMethods returns the method names of calls, nil for no calls (a
+// malformed body).
+func callMethods(calls []rpcCall) []string {
+	if calls == nil {
+		return nil
+	}
+	methods := make([]string, len(calls))
+	for i, call := range calls {
+		methods[i] = call.method
+	}
+	return methods
 }
 
 // rpcRequest is the request-scoped cell the dispatch seam fills with the
-// validated request's method names.
+// validated request's calls.
 type rpcRequest struct {
+	calls   []rpcCall
 	methods []string
 	batch   bool
+}
+
+// method names the call that the response element with id answers: the
+// single call of a request, or the batch call with the same raw id (the
+// dispatcher echoes the request's id bytes). Otherwise it names every method
+// of the request.
+func (r *rpcRequest) method(id json.RawMessage) string {
+	if r == nil {
+		return ""
+	}
+	if !r.batch && len(r.calls) == 1 {
+		return r.calls[0].method
+	}
+	for _, call := range r.calls {
+		if len(id) != 0 && bytes.Equal(bytes.TrimSpace(call.id), bytes.TrimSpace(id)) {
+			return call.method
+		}
+	}
+	return strings.Join(r.methods, ",")
 }
 
 type rpcRequestKey struct{}
@@ -143,9 +184,10 @@ type rpcRequestKey struct{}
 // authentication admission (including the stop-set check) and request
 // validation, with the bytes the transport read under its own limits.
 func (o *Owner) beforeDispatch(ctx context.Context, data []byte) context.Context {
-	methods, batch := requestMethods(data)
+	calls, batch := requestCalls(data)
+	methods := callMethods(calls)
 	if cell, ok := ctx.Value(rpcRequestKey{}).(*rpcRequest); ok && cell != nil {
-		cell.methods, cell.batch = methods, batch
+		cell.calls, cell.methods, cell.batch = calls, methods, batch
 	}
 	keys := publication.KeysFrom(ctx)
 	o.trace(publication.Event{Kind: EventDispatch, Route: RouteRPC, Connection: publication.ConnectionFrom(ctx), Stream: publication.RequestFrom(ctx), Keys: keys, Method: strings.Join(methods, ",")})
@@ -155,17 +197,39 @@ func (o *Owner) beforeDispatch(ctx context.Context, data []byte) context.Context
 	return ctx
 }
 
-// serveRPC admits dispatch only while the term is open, binds the request's
-// stop key, connection and request identity, installs the ordinary commit
-// check at the native pre-COMMIT callback, dispatches into a buffer, and
-// releases a dispatch result only through the publication fence. It reads
-// no request bytes itself: the transport authenticates first and reads the
-// body under its own limits, deadline and concurrency slot.
+// admissionRefusal returns nil while the owner serves. Otherwise it returns
+// the typed refusal of a new request or stream: ErrLatched while data
+// admission is latched (in any phase), and ErrNotServing while the term is
+// simply not open.
+func (o *Owner) admissionRefusal() error {
+	if o.fence.Serving() {
+		return nil
+	}
+	// One snapshot decides; it may show admission reopened since the check.
+	status := o.fence.Status()
+	switch {
+	case status.Latched:
+		return publication.ErrLatched
+	case status.Phase != publication.PhaseOpen:
+		return publication.ErrNotServing
+	default:
+		return nil
+	}
+}
+
+// serveRPC admits dispatch only while the term is open and admission is not
+// latched, binds the request's stop key, connection and request identity,
+// installs the ordinary commit check at the native pre-COMMIT callback,
+// dispatches into a buffer, and releases a dispatch result only through the
+// publication fence (release). A buffered result that reports an unresolved
+// indeterminate commit is never released: it latches admission. It reads no
+// request bytes itself: the transport authenticates first and reads the body
+// under its own limits, deadline and concurrency slot.
 func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if !o.fence.Serving() {
-		o.trace(publication.Event{Kind: EventRefusedNew, Route: RouteRPC, Error: publication.Reason(publication.ErrNotServing)})
-		o.refuse(w, publication.ErrNotServing)
+	if err := o.admissionRefusal(); err != nil {
+		o.trace(publication.Event{Kind: EventRefusedNew, Route: RouteRPC, Connection: publication.ConnectionFrom(ctx), Error: publication.Reason(err)})
+		o.refuse(w, err)
 		return
 	}
 	connection := publication.ConnectionFrom(ctx)
@@ -186,30 +250,62 @@ func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
 	ctx = context.WithValue(ctx, rpcRequestKey{}, cell)
 	buffer := newResponseBuffer(w)
 	o.comp.Handler.ServeHTTP(buffer, r.WithContext(ctx))
+	o.release(ctx, w, buffer, cell, publication.Frame{Route: RouteRPC, Connection: connection, Stream: request, Sequence: 1, Keys: keys})
+}
+
+// clientGone reports whether the request's context was cancelled. An HTTP
+// server cancels a request when its client closes the connection (or a write
+// on it failed), so nothing written afterwards reaches the client.
+func clientGone(ctx context.Context) bool { return errors.Is(ctx.Err(), context.Canceled) }
+
+// abandon ends a response whose client is gone without writing anything:
+// no status line, no body and no default empty 200. The server recovers the
+// panic and closes the connection.
+func abandon() { panic(http.ErrAbortHandler) }
+
+// release answers one buffered /rpc/v1 dispatch. A result that reports an
+// unresolved indeterminate commit latches admission (latchIndeterminate) and
+// is replaced by a typed control response (answerIndeterminate). A transport
+// control response (authentication, framing, limits, notifications) carries
+// no dispatch result and is written as is. Any other result is staged,
+// admitted and written through the fence as frame (releaseFrame). Nothing is
+// written to a client that is gone (clientGone): the latch still happens, but
+// the response is abandoned.
+func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *responseBuffer, cell *rpcRequest, frame publication.Frame) {
+	if unresolved, ok := indeterminateCommit(buffer.body.Bytes()); ok {
+		o.latchIndeterminate(frame.Connection, frame.Stream, cell.method(unresolved.id), unresolved.idempotencyKey)
+		if clientGone(ctx) {
+			abandon()
+		}
+		o.answerIndeterminate(w, unresolved.idempotencyKey)
+		return
+	}
 	status := buffer.status
 	if status == 0 {
 		status = http.StatusOK
 	}
 	if status != http.StatusOK || buffer.body.Len() == 0 {
-		// Transport control responses (authentication, framing, limits,
-		// notifications) carry no dispatch result and are written as is.
+		if clientGone(ctx) {
+			abandon()
+		}
 		copyHeader(w.Header(), buffer.header)
 		w.WriteHeader(status)
 		_, _ = w.Write(buffer.body.Bytes())
 		return
 	}
-	frameKeys := keys
 	if !cell.batch && len(cell.methods) == 1 && cell.methods[0] == StopMethod {
 		// The initiating identity.stop request receives its minimal effect
 		// status even though its own credential is now stopped. The status
 		// carries no protected data and restores no authority.
-		frameKeys = nil
+		frame.Keys = nil
 	}
-	o.releaseFrame(ctx, w, buffer.header, buffer.body.Bytes(), publication.Frame{Route: RouteRPC, Connection: connection, Stream: request, Sequence: 1, Keys: frameKeys})
+	o.releaseFrame(ctx, w, buffer.header, buffer.body.Bytes(), frame)
 }
 
 // releaseFrame stages, admits and writes one complete response. A refusal
 // writes only a typed refusal: none of the staged status, headers or bytes.
+// Admission and the write are bound to the request's context, so a caller
+// that went away is refused as cancelled and receives nothing.
 func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header http.Header, body []byte, frame publication.Frame) {
 	frame.Bytes = body
 	staged, err := o.fence.Stage(ctx, frame)
@@ -223,7 +319,9 @@ func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header 
 		return
 	}
 	deadline := admitted.Info().Deadline
-	err = admitted.Write(func(payload []byte) error {
+	begun := false
+	err = admitted.WriteContext(ctx, func(payload []byte) error {
+		begun = true
 		// The admitted lifetime bounds the socket write (K2 finite write
 		// deadline), so a slow sink cannot hold the frame's reservation.
 		controller := http.NewResponseController(w)
@@ -239,15 +337,118 @@ func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header 
 		}
 		return nil
 	})
-	// A fence refusal at write start (expired lifetime, closed fence) wrote
-	// zero bytes; answer with the typed refusal rather than an empty 200.
-	if errors.Is(err, publication.ErrExpired) || errors.Is(err, publication.ErrNotServing) || errors.Is(err, publication.ErrInvalid) {
+	// A fence refusal at write start (cancelled caller, expired lifetime,
+	// closed fence) wrote zero bytes; answer it with the typed refusal (none
+	// for a cancelled caller) rather than an empty 200. A write that began
+	// and failed already started the response: nothing more is written.
+	if err != nil && !begun {
 		o.refuse(w, err)
 	}
 }
 
-// refuse writes a typed refusal that discloses nothing about a result.
+// indeterminateHint is the hint of the control response that replaces a
+// result reporting an unresolved indeterminate commit.
+const indeterminateHint = "commit outcome unknown; owner admission is latched pending reconciliation; retry the same request and idempotency key after recovery"
+
+// unresolvedCommit is a response element that reports an unresolved
+// indeterminate commit.
+type unresolvedCommit struct {
+	// id is the element's raw JSON-RPC id.
+	id json.RawMessage
+	// idempotencyKey is the commit's idempotency key ("" when the error
+	// carries none).
+	idempotencyKey string
+}
+
+// indeterminateCommitCode is the JSON-RPC code of the catalog's busy error,
+// which the dispatcher answers an unknown commit outcome with.
+var indeterminateCommitCode = []byte("-32016")
+
+// indeterminateCommit classifies a buffered JSON-RPC response body, a single
+// response object or a batch array. It returns the first element that
+// reports an unresolved indeterminate commit: error.code is -32016,
+// error.data.code is "busy" and error.data.details.outcome is "unknown",
+// and the details carry neither committedRevision nor responsePending (a
+// busy error that carries either is determinate; a member whose value is
+// null carries nothing). Member names match exactly. A malformed body or
+// element matches nothing.
+func indeterminateCommit(body []byte) (unresolvedCommit, bool) {
+	// The code is a JSON number literal, which has no escaped spelling: a
+	// body without it cannot match, so ordinary results skip the parse.
+	if !bytes.Contains(body, indeterminateCommitCode) {
+		return unresolvedCommit{}, false
+	}
+	body = bytes.TrimSpace(body)
+	elements := []json.RawMessage{body}
+	if len(body) > 0 && body[0] == '[' {
+		if json.Unmarshal(body, &elements) != nil {
+			return unresolvedCommit{}, false
+		}
+	}
+	for _, element := range elements {
+		if unresolved, ok := unresolvedElement(element); ok {
+			return unresolved, true
+		}
+	}
+	return unresolvedCommit{}, false
+}
+
+func unresolvedElement(element json.RawMessage) (unresolvedCommit, bool) {
+	var response, failure, data, details map[string]json.RawMessage
+	var dataCode, outcome string
+	if json.Unmarshal(element, &response) != nil || json.Unmarshal(response["error"], &failure) != nil ||
+		!bytes.Equal(bytes.TrimSpace(failure["code"]), indeterminateCommitCode) ||
+		json.Unmarshal(failure["data"], &data) != nil || json.Unmarshal(data["code"], &dataCode) != nil || dataCode != "busy" ||
+		json.Unmarshal(data["details"], &details) != nil || json.Unmarshal(details["outcome"], &outcome) != nil || outcome != "unknown" {
+		return unresolvedCommit{}, false
+	}
+	carries := func(name string) bool {
+		value, ok := details[name]
+		return ok && !bytes.Equal(bytes.TrimSpace(value), []byte("null"))
+	}
+	if carries("committedRevision") || carries("responsePending") {
+		return unresolvedCommit{}, false
+	}
+	var key string
+	if json.Unmarshal(details["idempotencyKey"], &key) != nil {
+		key = ""
+	}
+	return unresolvedCommit{id: response["id"], idempotencyKey: key}, true
+}
+
+// latchIndeterminate handles a dispatch result that reports an unresolved
+// indeterminate ordinary commit of method. The commit may have published
+// after the fence's pre-COMMIT check, so the owner latches data admission
+// closed (fail closed) until Recover and traces EventIndeterminateLatched.
+// The result itself is never released (answerIndeterminate replaces it).
+func (o *Owner) latchIndeterminate(connection, request, method, key string) {
+	o.fence.Latch("ordinary commit outcome unknown: " + method)
+	o.trace(publication.Event{Kind: EventIndeterminateLatched, Route: RouteRPC, Connection: connection, Stream: request, Method: method, Detail: key})
+}
+
+// answerIndeterminate writes the typed control response that replaces a
+// result with an unresolved indeterminate commit: HTTP 503 and a JSON-RPC
+// busy error (id null) whose details carry the unknown outcome and the
+// commit's idempotency key (omitted when it has none). None of the buffered
+// status, headers or bytes reach the socket.
+func (o *Owner) answerIndeterminate(w http.ResponseWriter, key string) {
+	details := map[string]any{"outcome": "unknown"}
+	if key != "" {
+		details["idempotencyKey"] = key
+	}
+	o.writeControl(w, http.StatusServiceUnavailable, &model.Error{
+		Message: "commit outcome unknown",
+		Data:    model.ErrorData{Code: "busy", Retryable: true, Hint: indeterminateHint, Details: details},
+	})
+}
+
+// refuse writes a typed refusal that discloses nothing about a result. A
+// cancelled refusal writes nothing at all: its client is gone, so the
+// response is abandoned instead of answering a dead socket.
 func (o *Owner) refuse(w http.ResponseWriter, err error) {
+	if errors.Is(err, publication.ErrCancelled) {
+		abandon()
+	}
 	status := http.StatusServiceUnavailable
 	var typed error
 	switch {
@@ -270,6 +471,12 @@ func (o *Owner) refuse(w http.ResponseWriter, err error) {
 		status = http.StatusInternalServerError
 		typed = &model.Error{Message: "internal error", Data: model.ErrorData{Code: "internal_error"}}
 	}
+	o.writeControl(w, status, typed)
+}
+
+// writeControl writes a typed control response: a JSON-RPC error envelope
+// with id null, framed by the composition's catalog.
+func (o *Owner) writeControl(w http.ResponseWriter, status int, typed error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
@@ -279,12 +486,14 @@ func (o *Owner) refuse(w http.ResponseWriter, err error) {
 type healthResponse struct {
 	Status  string `json:"status"`
 	Serving bool   `json:"serving"`
+	Latched bool   `json:"latched"`
 	Phase   string `json:"phase"`
 	Term    uint64 `json:"term"`
 }
 
 // serveHealth answers without dispatch or authentication, including for a
-// refused second owner. It discloses no protected data.
+// refused second owner. It discloses no protected data. Serving and Latched
+// come from one fence snapshot.
 func (o *Owner) serveHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -292,7 +501,10 @@ func (o *Owner) serveHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := o.fence.Status()
-	writeJSON(w, http.StatusOK, healthResponse{Status: "ok", Serving: o.fence.Serving(), Phase: string(status.Phase), Term: status.Term})
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status: "ok", Serving: status.Phase == publication.PhaseOpen && !status.Latched, Latched: status.Latched,
+		Phase: string(status.Phase), Term: status.Term,
+	})
 }
 
 type statusRequest struct {

@@ -351,11 +351,8 @@ func watchError(err error) error {
 
 // streamAuthority returns nil while the owner serves and key is not stopped.
 func (o *Owner) streamAuthority(key publication.Key) error {
-	if !o.fence.Serving() {
-		if o.fence.Status().Latched {
-			return publication.ErrLatched
-		}
-		return publication.ErrNotServing
+	if err := o.admissionRefusal(); err != nil {
+		return err
 	}
 	if record, stopped := o.fence.Denied(key); stopped {
 		return &publication.StoppedError{Record: record}
@@ -653,19 +650,21 @@ func (o *Owner) mountWatch(mux *http.ServeMux) {
 	mux.HandleFunc(WatchPath, func(rw http.ResponseWriter, r *http.Request) { o.serveWatch(w, rw, r) })
 }
 
-// serveWatch admits a stream only while the owner serves, for an unstopped
-// bearer credential that the composition's provider chain authenticates, and
-// for a subscription of that credential's session. It then streams through a
+// serveWatch admits a stream only while the owner serves (a latched owner
+// refuses with the typed latched result), for an unstopped bearer credential
+// that the composition's provider chain authenticates, and for a
+// subscription of that credential's session. It then streams through a
 // frameWriter, so every NDJSON frame is staged, admitted, written and flushed
 // through the fence. A frame refused at admission writes zero bytes and ends
 // the stream: a typed refusal when no frame reached the socket, otherwise an
-// aborted response. A stream whose authority ends (stop or owner close) is
-// aborted the same way.
+// aborted response. A stream whose authority ends (stop, latch or owner
+// close) is aborted the same way. A client that goes away ends the stream
+// with the reason "cancelled" and receives nothing more.
 func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if !o.fence.Serving() {
-		o.trace(publication.Event{Kind: EventRefusedNew, Route: RouteWatch, Error: publication.Reason(publication.ErrNotServing)})
-		o.refuse(rw, publication.ErrNotServing)
+	if err := o.admissionRefusal(); err != nil {
+		o.trace(publication.Event{Kind: EventRefusedNew, Route: RouteWatch, Connection: publication.ConnectionFrom(ctx), Error: publication.Reason(err)})
+		o.refuse(rw, err)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -725,10 +724,15 @@ func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 	if reason == nil {
 		reason = o.streamAuthority(key)
 	}
+	if reason == nil && errors.Is(ctx.Err(), context.Canceled) {
+		// The client went away while the stream waited for its next frame.
+		reason = publication.ErrCancelled
+	}
 	o.trace(publication.Event{Kind: EventWatchEnd, Route: RouteWatch, Connection: connection, Stream: subscription, Sequence: frames.sequence, Keys: keys, Error: publication.Reason(reason)})
 	switch {
 	case !frames.committed && reason != nil:
-		// No byte reached the socket: answer only with the typed refusal.
+		// No byte reached the socket: answer only with the typed refusal,
+		// and with nothing at all when the client is gone (cancelled).
 		o.refuse(rw, reason)
 	case !frames.committed:
 		// The watch failed before its first frame (for example a retryable
@@ -737,7 +741,7 @@ func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 	case reason != nil:
 		// Admitted frames already reached the socket. Abort the response so
 		// the client observes a broken stream, never a clean end after a
-		// refused frame or a lost authority.
+		// refused or failed frame, a lost authority or a cancellation.
 		panic(http.ErrAbortHandler)
 	}
 }
@@ -778,20 +782,20 @@ func (o *Owner) refuseAdmission(w http.ResponseWriter, err error) {
 
 func (o *Owner) refuseWatchEnded(w http.ResponseWriter) {
 	typed := &model.Error{Message: "watch stream ended", Data: model.ErrorData{Code: "busy", Hint: "watch stream ended before its first frame; reopen the watch", Retryable: true}}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write(o.comp.RPC.TransportError(typed))
+	o.writeControl(w, http.StatusServiceUnavailable, typed)
 }
 
 // frameWriter is the http.ResponseWriter handed to the watch adapter, which
 // writes each NDJSON frame with exactly one Write. Each such Write is staged,
-// admitted and written through the publication fence, then flushed. The 200
-// status and stream headers are held until the first frame is admitted, so a
-// refused first frame leaves room for a typed refusal only. A refusal writes
-// zero bytes of the frame and fails every later Write. Non-200 answers (the
-// adapter's own 400, 401, 404 and 503 control responses) pass through as is.
-// It offers no Flush, Hijack or Unwrap path around the fence.
+// admitted and written through the publication fence, then flushed, bound to
+// the stream request's context. The 200 status and stream headers are held
+// until the first frame is admitted, so a refused first frame leaves room
+// for a typed refusal only. A refusal or a failed write ends the stream: its
+// error is kept as the stream's end reason (for example "cancelled" when the
+// client went away, "expired" for a write past the frame's lifetime) and
+// fails every later Write. Non-200 answers (the adapter's own 400, 401, 404
+// and 503 control responses) pass through as is. It offers no Flush, Hijack
+// or Unwrap path around the fence.
 type frameWriter struct {
 	ctx   context.Context
 	fence *publication.Fence
@@ -850,7 +854,7 @@ func (f *frameWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	deadline := admitted.Info().Deadline
-	err = admitted.Write(func(payload []byte) error {
+	err = admitted.WriteContext(f.ctx, func(payload []byte) error {
 		// The frame's admitted lifetime bounds its socket write and flush
 		// (K2 finite write deadline), so a slow sink cannot hold the frame's
 		// reservation or the owner's close drain.
@@ -868,9 +872,11 @@ func (f *frameWriter) Write(p []byte) (int, error) {
 		return controller.Flush()
 	})
 	if err != nil {
-		if errors.Is(err, publication.ErrExpired) {
-			f.refused = err
-		}
+		// A refusal at write start (cancelled, expired, closed) wrote zero
+		// bytes; a failed write is classified (cancelled, expired, or the
+		// transport's own error). Either way the stream ends with this error
+		// as its reason.
+		f.refused = err
 		return 0, err
 	}
 	return len(p), nil

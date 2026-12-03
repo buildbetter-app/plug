@@ -24,9 +24,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -40,8 +44,14 @@ var (
 	// ErrStopped refuses a frame or commit that depends on a denied key.
 	ErrStopped = errors.New("publication: key is stopped")
 	// ErrDeadline reports that the bounded lock wait or admission budget ran
-	// out, or that the caller's context ended first.
+	// out, or that the caller's context passed its deadline first.
 	ErrDeadline = errors.New("publication: admission deadline reached")
+	// ErrCancelled reports that the caller cancelled (its context ended with
+	// context.Canceled) before or while the fence decided, or that the peer of
+	// a frame write is gone. It is a deadline refusal (errors.Is ErrDeadline),
+	// so callers that handle ErrDeadline keep working, and Reason reports it
+	// as "cancelled".
+	ErrCancelled = fmt.Errorf("%w: the caller cancelled", ErrDeadline)
 	// ErrCapacity reports a full slot, byte, connection or stream lane.
 	ErrCapacity = errors.New("publication: release capacity exhausted")
 	// ErrTooLarge reports a frame larger than the lane's frame size. It is a
@@ -77,6 +87,8 @@ func Reason(err error) string {
 		return "not_serving"
 	case errors.Is(err, ErrLatched):
 		return "latched"
+	case errors.Is(err, ErrCancelled):
+		return "cancelled"
 	case errors.Is(err, ErrDeadline):
 		return "deadline"
 	case errors.Is(err, ErrTooLarge):
@@ -91,6 +103,11 @@ func Reason(err error) string {
 		return "error"
 	}
 }
+
+// ReasonWriteFailed is the write_end reason of a frame write that failed for
+// a reason other than a gone peer ("cancelled") or a write timeout
+// ("expired"). WriteContext returns such a failure unchanged.
+const ReasonWriteFailed = "write_failed"
 
 // StopRecord is the local projection of one durable keyed denial.
 type StopRecord struct {
@@ -337,6 +354,16 @@ func boundedDeadline(ctx context.Context, budget time.Duration) time.Time {
 	return deadline
 }
 
+// endedError is the typed refusal for a context that has ended: ErrCancelled
+// when the caller cancelled it (context.Canceled) and ErrDeadline when its
+// deadline passed.
+func endedError(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ErrCancelled
+	}
+	return ErrDeadline
+}
+
 // checkKeysLocked must be called with f.state held.
 func (f *Fence) checkKeysLocked(keys []Key) error {
 	for _, key := range keys {
@@ -381,14 +408,17 @@ type CommitTicket struct {
 
 // BeginCommit waits at most PublicationBudget (and the context deadline) for
 // the exclusive side, then compares the term and stop set. A writer calls it
-// after its native locks are held and immediately before COMMIT.
+// after its native locks are held and immediately before COMMIT. A caller
+// whose context is cancelled before or during the wait is refused with
+// ErrCancelled; a passed context deadline or budget is ErrDeadline.
 func (f *Fence) BeginCommit(ctx context.Context, intent CommitIntent) (*CommitTicket, error) {
 	if f == nil || ctx == nil {
 		return nil, ErrInvalid
 	}
 	if ctx.Err() != nil {
-		f.refuseCommit(intent, 0, ErrDeadline)
-		return nil, ErrDeadline
+		err := endedError(ctx)
+		f.refuseCommit(intent, 0, err)
+		return nil, err
 	}
 	wait, err := f.gate.lock(ctx, boundedDeadline(ctx, f.cfg.PublicationBudget))
 	if err != nil {
@@ -859,7 +889,10 @@ func (s *Staged) Discard() {
 // latch, keyed stop set and frame lifetime, and returns the write capability.
 // Lock wait plus final admission stays within the admission budget and the
 // caller's deadline. A refusal releases the reserved capacity; no byte of the
-// frame can be written afterwards.
+// frame can be written afterwards. A caller whose context is cancelled before
+// the wait, during it or before the final admission is refused with
+// ErrCancelled (reason "cancelled"); a passed deadline or budget is
+// ErrDeadline.
 func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 	if s == nil || ctx == nil || !s.state.CompareAndSwap(frameStaged, frameAdmitting) {
 		return nil, ErrInvalid
@@ -867,7 +900,7 @@ func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 	f := s.fence
 	deadline := boundedDeadline(ctx, f.cfg.AdmissionBudget)
 	if ctx.Err() != nil {
-		return nil, s.refuseAdmission(0, 0, ErrDeadline)
+		return nil, s.refuseAdmission(0, 0, endedError(ctx))
 	}
 	wait, err := f.gate.rlock(ctx, deadline)
 	if err != nil {
@@ -887,7 +920,11 @@ func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 	if err == nil && !f.cfg.Clock().Before(s.info.Deadline) {
 		err = ErrExpired
 	}
-	if err == nil && (time.Now().After(deadline) || ctx.Err() != nil) {
+	switch {
+	case err != nil:
+	case ctx.Err() != nil:
+		err = endedError(ctx)
+	case time.Now().After(deadline):
 		err = ErrDeadline
 	}
 	// The frame becomes writable here, under the shared side, unless it was
@@ -933,12 +970,41 @@ func (a *Admitted) Info() FrameInfo { return a.staged.Info() }
 // Bytes returns a copy of the admitted wire bytes.
 func (a *Admitted) Bytes() []byte { return append([]byte(nil), a.staged.bytes...) }
 
-// Write rechecks the frame lifetime and the term's egress (a closed term
-// writes nothing) and hands the exact bytes to write. It runs outside the
-// fence and performs no database or floor work. The capacity is released
-// when write returns. Write may be called once.
+// Write is WriteContext without a caller lifetime:
+// WriteContext(context.Background(), write).
 func (a *Admitted) Write(write func([]byte) error) error {
-	if a == nil || write == nil {
+	return a.WriteContext(context.Background(), write)
+}
+
+// WriteContext rechecks the frame lifetime and the term's egress (a closed
+// term writes nothing) and hands the exact bytes to write. It runs outside
+// the fence and performs no database or floor work. The capacity is released
+// when write returns. A frame is written at most once: a second call, or a
+// call after Discard, returns ErrInvalid.
+//
+// ctx is the lifetime of the write's caller, for example the HTTP request
+// whose peer receives the frame. If ctx has ended with context.Canceled
+// before the write starts, the peer is gone: WriteContext writes nothing,
+// releases the frame's capacity, reports write_refused with reason
+// "cancelled" and returns ErrCancelled. Any other ended context (a passed
+// deadline) does not refuse the write; the frame's own lifetime bounds it.
+//
+// A failed write is classified in its write_end event (Event.Error carries
+// the reason, Event.Detail the transport's error text) and in the returned
+// error, which wraps the transport's error:
+//   - a peer that is gone (syscall.EPIPE, syscall.ECONNRESET, net.ErrClosed,
+//     io.ErrClosedPipe, or ctx ended with context.Canceled) is ErrCancelled,
+//     reason "cancelled";
+//   - a write deadline or timeout (os.ErrDeadlineExceeded or a net.Error
+//     whose Timeout is true) is ErrExpired, reason "expired";
+//   - any other failure keeps the transport's error unchanged, reason
+//     "write_failed".
+//
+// The timeout check comes first: an HTTP server cancels the request context
+// of a connection whose write failed, so a timed-out write must not be
+// reported as a gone peer.
+func (a *Admitted) WriteContext(ctx context.Context, write func([]byte) error) error {
+	if a == nil || ctx == nil || write == nil {
 		return ErrInvalid
 	}
 	s := a.staged
@@ -955,6 +1021,8 @@ func (a *Admitted) Write(write func([]byte) error) error {
 	f.state.RUnlock()
 	var refused error
 	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		refused = ErrCancelled
 	case closed:
 		refused = ErrNotServing
 	case !f.cfg.Clock().Before(s.info.Deadline):
@@ -969,12 +1037,28 @@ func (a *Admitted) Write(write func([]byte) error) error {
 	err := write(s.bytes)
 	event := Event{Kind: EventWriteEnd, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest}
 	if err != nil {
-		event.Error = err.Error()
+		event.Detail = err.Error()
+		err, event.Error = classifyWrite(ctx, err)
 	} else {
 		f.bump(func(st *Stats) { st.Written++ })
 	}
 	f.trace(event)
 	return err
+}
+
+// classifyWrite maps a failed frame write to the error WriteContext returns
+// and the reason its write_end event reports (see WriteContext).
+func classifyWrite(ctx context.Context, err error) (error, string) {
+	var timeout net.Error
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout():
+		return fmt.Errorf("%w: %w", ErrExpired, err), Reason(ErrExpired)
+	case errors.Is(err, syscall.EPIPE), errors.Is(err, syscall.ECONNRESET), errors.Is(err, net.ErrClosed),
+		errors.Is(err, io.ErrClosedPipe), errors.Is(ctx.Err(), context.Canceled):
+		return fmt.Errorf("%w: %w", ErrCancelled, err), Reason(ErrCancelled)
+	default:
+		return err, ReasonWriteFailed
+	}
 }
 
 // Discard releases an admitted frame that will not be written.
