@@ -128,7 +128,7 @@ func verifyStoreEdition(ctx context.Context, store driver.Store, meta driver.Met
 		if gMarker.Incarnation != meta.Incarnation {
 			return verifiedEdition{}, fmt.Errorf("composition: Format-G marker incarnation %q does not match store %q", gMarker.Incarnation, meta.Incarnation)
 		}
-		env, err := edition2.CompileEnvelopeG(gMarker.EnvelopeJSON)
+		env, err := edition2.CompileSealedEnvelopeG(gMarker.EnvelopeJSON)
 		if err != nil {
 			return verifiedEdition{}, fmt.Errorf("composition: compile Format-G envelope: %w", err)
 		}

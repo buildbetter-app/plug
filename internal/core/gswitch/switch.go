@@ -15,6 +15,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
@@ -153,7 +154,7 @@ func inspectSourceStore(ctx context.Context, store driver.Store, req SwitchReque
 	if _, problems := ontology.CompileEdition2G(env); len(problems) != 0 {
 		return nil, fmt.Errorf("gswitch validate lowered Format-G envelope: %s: %s", problems[0].Path, problems[0].Message)
 	}
-	envRaw, err := json.Marshal(env)
+	envRaw, err := edition2.MarshalSealedEnvelope(env)
 	if err != nil {
 		return nil, fmt.Errorf("gswitch marshal lowered envelope: %w", err)
 	}
@@ -223,7 +224,7 @@ func inspectSourceStore(ctx context.Context, store driver.Store, req SwitchReque
 		predecessorMarkerDigest: predDigest,
 		sourceSnapshotDigest:    sourceSnapshotDigest,
 		envelopeJSON:            compactEnv.Bytes(),
-		envelopeDigest:          sha256Hex(compactEnv.Bytes()),
+		envelopeDigest:          env.DeclarationDigest,
 		compilationDigest:       env.CompilationDigest,
 		allocatorRootDigest:     allocDigest,
 		checkpointRootDigest:    cpDigest,

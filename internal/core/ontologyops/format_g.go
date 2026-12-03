@@ -47,9 +47,10 @@ func resolveManagementTarget(target *gedition.ManagementTarget, project string) 
 
 func isEdition2EnvelopeBody(raw []byte) bool {
 	var probe struct {
-		Format string `json:"format"`
+		Format       string `json:"format"`
+		SealedFormat string `json:"sealedFormat"`
 	}
-	return json.Unmarshal(raw, &probe) == nil && probe.Format == edition2.Format
+	return json.Unmarshal(raw, &probe) == nil && (probe.Format == edition2.Format || probe.SealedFormat == "plug.ontology/2+compat")
 }
 
 func decodeAndCompileEdition2Source(ctx context.Context, r driver.Reader, rec driver.Record) (*edition2.Envelope, ontology.Snapshot, []Problem, error) {
@@ -60,7 +61,7 @@ func decodeAndCompileEdition2Source(ctx context.Context, r driver.Reader, rec dr
 	} else if !found {
 		return nil, ontology.Snapshot{}, nil, failure("invalid_params", "plug.ontology/2 source requires a Format-G store marker")
 	}
-	env, err := edition2.CompileEnvelopeG(rec.Body)
+	env, err := edition2.CompileSealedEnvelopeG(rec.Body)
 	if err != nil {
 		var pe *edition2.PlanError
 		if errors.As(err, &pe) {

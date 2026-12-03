@@ -1405,7 +1405,12 @@ func (r *Runtime) bind(config Config, previous *Runtime) error {
 			return fmt.Errorf("composition: create ontology service: %w", err)
 		}
 	}
-	registry, err := rpc.NewRegistry()
+	var registry *rpc.Registry
+	if verifiedEdition.info.Edition == gedition.EditionG {
+		registry, err = rpc.NewFormatGRegistry()
+	} else {
+		registry, err = rpc.NewRegistry()
+	}
 	if err != nil {
 		return fmt.Errorf("composition: create RPC registry: %w", err)
 	}

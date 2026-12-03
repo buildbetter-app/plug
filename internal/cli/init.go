@@ -37,7 +37,7 @@ const GenesisOntologySourceID = "ontology/format-g"
 // in driver.Config.Options by default during offline genesis initialization.
 // Callers and integration layers can also opt in per call via
 // InitConfig.FormatGDriverOptions.
-var FormatGDriverOptionsEnabled = false
+var FormatGDriverOptionsEnabled = true
 
 // FormatGOptions returns the canonical driver.Config.Options map selecting
 // Format-G storage initialization.

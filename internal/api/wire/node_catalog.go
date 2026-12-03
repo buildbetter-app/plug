@@ -45,6 +45,24 @@ var cachedUnmarkedCatalog = sync.OnceValues(func() (*Catalog, error) {
 		return nil, err
 	}
 	c.methods[ready.Name] = ready
+	for _, name := range []string{
+		"ontology.get", "ontology.describe", "ontology.schema",
+		"ontology.check", "ontology.plan", "ontology.history", "ontology.diff",
+	} {
+		m, ok := c.methods[name]
+		if !ok {
+			continue
+		}
+		m.Params = slices.DeleteFunc(slices.Clone(m.Params), func(p Param) bool { return p.Name == "target" })
+		if name == "ontology.schema" {
+			for i := range m.Params {
+				if m.Params[i].Name == "project" {
+					m.Params[i].Required = true
+				}
+			}
+		}
+		c.methods[name] = m
+	}
 	return c, nil
 })
 

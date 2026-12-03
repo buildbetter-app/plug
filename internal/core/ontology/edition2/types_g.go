@@ -359,6 +359,8 @@ type Envelope struct {
 	Base                 *Catalog                   `json:"base"`
 	Overlays             map[string]*Catalog        `json:"overlays,omitempty"`
 	OverlayPatches       map[string]json.RawMessage `json:"-"`
+	SourceEnvelopeJSON   json.RawMessage            `json:"-"`
+	Compat               *EnvelopeCompatibility     `json:"-"`
 	DeclarationDigest    string                     `json:"-"`
 	SourceSnapshotDigest string                     `json:"-"`
 	CompilationDigest    string                     `json:"-"`

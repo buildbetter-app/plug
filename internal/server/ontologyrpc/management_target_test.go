@@ -92,7 +92,7 @@ func (s *spyOntologyService) Diff(_ context.Context, _ model.PrincipalRef, proje
 
 func newSpyRPC(t *testing.T, spy *spyOntologyService) *inprocess.Transport {
 	t.Helper()
-	reg, err := rpc.NewRegistry()
+	reg, err := rpc.NewFormatGRegistry()
 	if err != nil {
 		t.Fatal(err)
 	}

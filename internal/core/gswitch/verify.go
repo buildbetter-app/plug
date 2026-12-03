@@ -1,7 +1,6 @@
 package gswitch
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -246,55 +245,27 @@ func verifyMarkerEnvelopeJSON(marker gedition.Marker) error {
 	if err := json.Unmarshal(marker.EnvelopeJSON, &top); err != nil || top == nil {
 		return fmt.Errorf("marker envelopeJson is not a valid JSON object")
 	}
-	var format string
-	if rawFmt, ok := top["format"]; !ok || json.Unmarshal(rawFmt, &format) != nil || format != edition2.Format {
-		return fmt.Errorf("marker envelopeJson must declare format %q", edition2.Format)
-	}
-	// Refuse any Profile I authority members at envelope or catalog level.
-	for _, forbidden := range []string{"attestation_policies", "principal_types", "principal_relations"} {
-		if _, exists := top[forbidden]; exists {
-			return fmt.Errorf("Profile I member %q is forbidden on G-without-I marker", forbidden)
-		}
-	}
-	if baseRaw, ok := top["base"]; ok {
-		var baseObj map[string]json.RawMessage
-		if err := json.Unmarshal(baseRaw, &baseObj); err != nil || baseObj == nil {
-			return fmt.Errorf("marker envelopeJson.base is not an object")
-		}
-		for _, forbidden := range []string{"attestation_policies", "principal_types", "principal_relations"} {
-			if _, exists := baseObj[forbidden]; exists {
-				return fmt.Errorf("Profile I member %q is forbidden in marker envelopeJson.base", forbidden)
-			}
-		}
-	}
-
+	var env *edition2.Envelope
+	var err error
 	if marker.Genesis {
-		env, err := edition2.CompileEnvelopeG(marker.EnvelopeJSON)
+		env, err = edition2.CompileEnvelopeG(marker.EnvelopeJSON)
 		if err != nil {
 			return fmt.Errorf("compile genesis envelopeJson: %w", err)
 		}
-		if _, problems := ontology.CompileEdition2G(env); len(problems) != 0 {
-			return fmt.Errorf("compile genesis snapshot: %s: %s", problems[0].Path, problems[0].Message)
+	} else {
+		env, err = edition2.CompileSealedEnvelopeG(marker.EnvelopeJSON)
+		if err != nil {
+			return fmt.Errorf("compile switched envelopeJson: %w", err)
 		}
-		if env.DeclarationDigest != marker.EnvelopeDigest {
-			return fmt.Errorf("genesis marker envelopeDigest mismatch")
-		}
-		if env.CompilationDigest != marker.CompilationDigest {
-			return fmt.Errorf("genesis marker compilationDigest mismatch")
-		}
-		return nil
 	}
-
-	// Non-genesis switched marker: verify canonical envelope digest matches.
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, marker.EnvelopeJSON); err != nil {
-		return fmt.Errorf("compact switched envelopeJson: %w", err)
+	if _, problems := ontology.CompileEdition2G(env); len(problems) != 0 {
+		return fmt.Errorf("compile marker snapshot: %s: %s", problems[0].Path, problems[0].Message)
 	}
-	if sha256Hex(compact.Bytes()) != marker.EnvelopeDigest {
-		// Also accept CompileEnvelopeG declaration digest if authored pure Edition-2.
-		if env, err := edition2.CompileEnvelopeG(compact.Bytes()); err != nil || env.DeclarationDigest != marker.EnvelopeDigest {
-			return fmt.Errorf("switched marker envelopeDigest does not match envelopeJson")
-		}
+	if env.DeclarationDigest != marker.EnvelopeDigest {
+		return fmt.Errorf("marker envelopeDigest mismatch")
+	}
+	if env.CompilationDigest != marker.CompilationDigest {
+		return fmt.Errorf("marker compilationDigest mismatch")
 	}
 	return nil
 }

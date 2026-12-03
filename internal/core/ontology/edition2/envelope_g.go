@@ -190,6 +190,20 @@ func compileEnvelopeG(raw []byte, compat *EnvelopeCompatibility) (*Envelope, err
 	// Seal distinct digests for the envelope.
 	var declBuf bytes.Buffer
 	encodeNode(root, &declBuf)
+	env.SourceEnvelopeJSON = append(json.RawMessage(nil), declBuf.Bytes()...)
+	if compat != nil {
+		cpCompat := &EnvelopeCompatibility{
+			Base:                 cloneCompatibility(compat.Base),
+			SourceSnapshotDigest: compat.SourceSnapshotDigest,
+		}
+		if len(compat.Overlays) > 0 {
+			cpCompat.Overlays = make(map[string]*Compatibility, len(compat.Overlays))
+			for k, v := range compat.Overlays {
+				cpCompat.Overlays[k] = cloneCompatibility(v)
+			}
+		}
+		env.Compat = cpCompat
+	}
 	env.DeclarationDigest = sha256Hex(declBuf.Bytes())
 	if compat != nil && compat.SourceSnapshotDigest != "" {
 		env.SourceSnapshotDigest = compat.SourceSnapshotDigest
@@ -202,6 +216,55 @@ func compileEnvelopeG(raw []byte, compat *EnvelopeCompatibility) (*Envelope, err
 	}
 	env.CompilationDigest = sha256Hex(compiledBytes)
 	return env, nil
+}
+
+const sealedEnvelopeFormat = "plug.ontology/2+compat"
+
+type sealedEnvelopePayload struct {
+	SealedFormat  string                 `json:"sealedFormat"`
+	Source        json.RawMessage        `json:"source"`
+	Compatibility *EnvelopeCompatibility `json:"compatibility"`
+}
+
+// MarshalSealedEnvelope encodes a compiled Format-G Envelope for durable
+// storage inside a trusted Format-G edition marker or switched ontology record.
+// Pure genesis envelopes serialize as their canonical source envelope; lowered
+// predecessor envelopes carry their compiler-sealed compatibility provenance.
+func MarshalSealedEnvelope(env *Envelope) ([]byte, error) {
+	if env == nil || len(env.SourceEnvelopeJSON) == 0 {
+		return nil, planError(CodeInvalidValue, "", "compiled envelope with canonical source is required")
+	}
+	if env.Compat == nil {
+		return append([]byte(nil), env.SourceEnvelopeJSON...), nil
+	}
+	return json.Marshal(sealedEnvelopePayload{
+		SealedFormat:  sealedEnvelopeFormat,
+		Source:        env.SourceEnvelopeJSON,
+		Compatibility: env.Compat,
+	})
+}
+
+// CompileSealedEnvelopeG compiles a trusted stored Format-G envelope payload,
+// accepting either a pure plug.ontology/2 source envelope or a sealed
+// compatibility-lowered envelope written by the Format-G switch publisher.
+// Public authoring paths must continue calling CompileEnvelopeG instead.
+func CompileSealedEnvelopeG(raw []byte) (*Envelope, error) {
+	var probe struct {
+		SealedFormat string `json:"sealedFormat"`
+	}
+	if json.Unmarshal(raw, &probe) == nil && probe.SealedFormat == sealedEnvelopeFormat {
+		var payload sealedEnvelopePayload
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&payload); err != nil {
+			return nil, planError(CodeSyntax, "", "invalid sealed Format-G envelope: %v", err)
+		}
+		if payload.SealedFormat != sealedEnvelopeFormat || len(payload.Source) == 0 || payload.Compatibility == nil {
+			return nil, planError(CodeInvalidValue, "", "incomplete sealed Format-G envelope")
+		}
+		return CompileEnvelopeGWithCompatibility(payload.Source, payload.Compatibility)
+	}
+	return CompileEnvelopeG(raw)
 }
 
 // mergeOverlayNodes replaces whole-key definitions from patchNode onto a deep

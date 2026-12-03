@@ -27,6 +27,16 @@ type Service interface {
 	Diff(context.Context, model.PrincipalRef, string, model.Revision, model.Revision) (ontologyops.DiffResult, error)
 }
 
+type TargetService interface {
+	Service
+	GetTarget(context.Context, model.PrincipalRef, *gedition.ManagementTarget) (ontologyops.Result, error)
+	DescribeTarget(context.Context, model.PrincipalRef, *gedition.ManagementTarget, string) (ontologyops.Result, error)
+	SchemaTarget(context.Context, model.PrincipalRef, *gedition.ManagementTarget, string, string) (map[string]any, error)
+	CheckTarget(context.Context, model.PrincipalRef, *gedition.ManagementTarget) (ontologyops.CheckResult, error)
+	HistoryTarget(context.Context, model.PrincipalRef, *gedition.ManagementTarget, model.Revision, int) (ontologyops.HistoryResult, error)
+	DiffTarget(context.Context, model.PrincipalRef, *gedition.ManagementTarget, model.Revision, model.Revision) (ontologyops.DiffResult, error)
+}
+
 type ApplyService interface {
 	Service
 	Apply(context.Context, model.PrincipalRef, ontologyops.ApplyRequest, model.WriteMeta) (port.WriteOutcome, error)
@@ -93,36 +103,36 @@ type humanPresence struct {
 
 // resolveManagementProject strictly resolves either the v2 ManagementTarget or
 // legacy project/default selector before dispatching to ontologyops.
-func resolveManagementProject(method string, p params, call rpc.Call) (string, error) {
+func resolveManagementProject(method string, p params, call rpc.Call) (string, *gedition.ManagementTarget, error) {
 	if len(p.Target) != 0 {
 		if method == "ontology.apply" {
-			return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ontology.apply does not accept target"}}
+			return "", nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ontology.apply does not accept target"}}
 		}
 		if p.Project != nil {
-			return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "project and target are mutually exclusive"}}
+			return "", nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "project and target are mutually exclusive"}}
 		}
 		target, err := gedition.DecodeManagementTarget(p.Target)
 		if err != nil {
-			return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
+			return "", nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 		}
 		switch target.Kind {
 		case gedition.TargetKindBase:
 			// Explicit base management target bypasses default project/scope injection.
-			return "", nil
+			return "", &target, nil
 		case gedition.TargetKindScope:
-			return gedition.CanonicalScopeKey(*target.Scope), nil
+			return gedition.CanonicalScopeKey(*target.Scope), &target, nil
 		default:
-			return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "unsupported management target kind"}}
+			return "", nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "unsupported management target kind"}}
 		}
 	}
 	if method == "ontology.schema" && p.Project == nil && call.Meta.Scope == nil {
-		return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ontology.schema requires project or target"}}
+		return "", nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ontology.schema requires project or target"}}
 	}
 	project := call.Meta.Project
 	if p.Project != nil {
 		project = *p.Project
 	}
-	return project, nil
+	return project, nil, nil
 }
 
 func dispatch(ctx context.Context, service Service, call rpc.Call) (any, error) {
@@ -130,21 +140,35 @@ func dispatch(ctx context.Context, service Service, call rpc.Call) (any, error) 
 	if err := wire.DecodeInto(call.Params, &p); err != nil {
 		return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 	}
-	project, err := resolveManagementProject(call.Method, p, call)
+	project, target, err := resolveManagementProject(call.Method, p, call)
 	if err != nil {
 		return nil, err
 	}
+	ts, hasTargetSvc := service.(TargetService)
 	switch call.Method {
 	case "ontology.get":
+		if target != nil && hasTargetSvc {
+			return ts.GetTarget(ctx, call.Principal, target)
+		}
 		return service.Get(ctx, call.Principal, project)
 	case "ontology.describe":
+		if target != nil && hasTargetSvc {
+			return ts.DescribeTarget(ctx, call.Principal, target, p.Type)
+		}
 		return service.Describe(ctx, call.Principal, project, p.Type)
 	case "ontology.schema":
+		if target != nil && hasTargetSvc {
+			return ts.SchemaTarget(ctx, call.Principal, target, p.Type, p.Status)
+		}
 		return service.Schema(ctx, call.Principal, project, p.Type, p.Status)
 	case "ontology.check":
+		if target != nil && hasTargetSvc {
+			return ts.CheckTarget(ctx, call.Principal, target)
+		}
 		return service.Check(ctx, call.Principal, project)
 	case "ontology.plan":
-		return service.Plan(ctx, call.Principal, ontologyops.PlanRequest{Project: project, Document: p.Document, Expect: p.Expect, TypeMappings: p.TypeMappings})
+		req := ontologyops.PlanRequest{Project: project, Target: target, Document: p.Document, Expect: p.Expect, TypeMappings: p.TypeMappings}
+		return service.Plan(ctx, call.Principal, req)
 	case "ontology.apply":
 		if err := admitHumanApply(ctx, call.Principal, p.PlanDigest, p.HumanPresence); err != nil {
 			return nil, err
@@ -164,8 +188,14 @@ func dispatch(ctx context.Context, service Service, call rpc.Call) (any, error) 
 		if err != nil || limit > 1000 {
 			return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "limit outside 1..1000"}}
 		}
+		if target != nil && hasTargetSvc {
+			return ts.HistoryTarget(ctx, call.Principal, target, p.After, int(limit))
+		}
 		return service.History(ctx, call.Principal, project, p.After, int(limit))
 	case "ontology.diff":
+		if target != nil && hasTargetSvc {
+			return ts.DiffTarget(ctx, call.Principal, target, p.FromRevision, p.ToRevision)
+		}
 		return service.Diff(ctx, call.Principal, project, p.FromRevision, p.ToRevision)
 	default:
 		return nil, &model.Error{Data: model.ErrorData{Code: "method_not_found"}}

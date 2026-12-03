@@ -64,6 +64,17 @@ func NewRegistry() (*Registry, error) {
 	return &Registry{catalog: c, bindings: map[string]binding{}}, nil
 }
 
+// NewFormatGRegistry creates a registry backed by the Format-G catalog
+// (exposing Format-G parameters such as ontology.* management targets while
+// keeping pre-G unmarked ledgers on UnmarkedCatalog).
+func NewFormatGRegistry() (*Registry, error) {
+	c, err := wire.DefaultCatalog()
+	if err != nil {
+		return nil, err
+	}
+	return &Registry{catalog: c, bindings: map[string]binding{}}, nil
+}
+
 // Register binds an actual handler to its authoritative descriptor. An unbound
 // inventory method is unsupported and never appears in runtime discovery.
 // Register all handlers before New; New snapshots the registry.
