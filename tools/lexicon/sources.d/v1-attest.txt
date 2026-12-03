@@ -21,6 +21,7 @@ internal/core/gateattest/request_test.go
 internal/core/gateattest/storage.go
 internal/core/gateattest/storage_test.go
 internal/core/gateattest/writer.go
+internal/core/gateattest/writer_lease_test.go
 internal/core/gateattest/writer_race_test.go
 internal/core/gateattest/writer_test.go
 internal/integration/v1attest/BUILD.bazel

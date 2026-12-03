@@ -89,8 +89,12 @@ func NewWriter(store driver.Store, lease driver.ActiveLease, ports Ports) (*Writ
 // driver.ErrCheckpointConflict, publishing nothing, and the attempt replans.
 //
 // Refusals are typed *model.Error values on closed codes and write nothing.
-// An uncertain commit resolves, after the transaction is closed, through a
-// fresh receipt read and otherwise returns the driver's ErrIndeterminate.
+// A lost active lease refuses lease_not_held before planning and again
+// before the write transaction. An uncertain commit resolves, after the
+// transaction is closed, through a fresh receipt read and otherwise returns
+// the driver's ErrIndeterminate. Any other driver error left over at the end
+// is mapped to its closed catalog code (mapDriverError), so a fenced lease
+// during Write, Lock or the commit is lease_not_held, never an untyped error.
 func (w *Writer) Attest(ctx context.Context, by model.PrincipalRef, req Request) (AttestOutcome, error) {
 	if w == nil || isNil(w.store) || isNil(w.lease) || w.ports.Validate() != nil {
 		return AttestOutcome{}, fmt.Errorf("%w: the writer is not constructed", ErrNoPort)
@@ -105,10 +109,54 @@ func (w *Writer) Attest(ctx context.Context, by model.PrincipalRef, req Request)
 		}
 		out, err := w.attempt(ctx, c)
 		if err == nil || !restartable(err) {
-			return out, err
+			return out, mapDriverError(err)
 		}
 	}
 	return AttestOutcome{}, refuseWriteConflict()
+}
+
+// mapDriverError maps a raw driver error left over at the end of a call the
+// way the ordinary service maps its own (internal/core/service), so no
+// driver sentinel crosses the JSON-RPC boundary as an untyped error: an
+// uncertain publication passes through unchanged for the dispatcher to
+// report, a typed refusal is kept, and an error with a closed catalog
+// mapping (driver.ErrorMapping: a fenced lease, a changed incarnation)
+// becomes a typed *model.Error with the mapping's details and its code's
+// retryable flag, of which only lease_not_held is retryable. Anything else
+// passes through; the dispatcher sanitizes it as internal_error.
+func mapDriverError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, uncertain := driver.Indeterminate(err); uncertain {
+		return err
+	}
+	var refusal *model.Error
+	if errors.As(err, &refusal) {
+		return err
+	}
+	if code, details, ok := driver.ErrorMapping(err); ok {
+		return &model.Error{Message: "gate attestation failed in storage",
+			Data: model.ErrorData{Code: code, Details: details, Retryable: code == codeLeaseNotHeld}}
+	}
+	return err
+}
+
+// codeLeaseNotHeld is the closed wire code of a lost or taken-over active
+// storage lease; the catalog flags it retryable.
+const codeLeaseNotHeld model.ErrorCode = "lease_not_held"
+
+// leaseHeld refuses lease_not_held once the store's active lease is lost
+// (fenced, released or not renewed): such a server stops admitting reads
+// and writes, and the caller retries against the new holder.
+func (w *Writer) leaseHeld() error {
+	select {
+	case <-w.lease.Lost():
+		return &model.Error{Message: "gate attestation lost the active storage lease",
+			Data: model.ErrorData{Code: codeLeaseNotHeld, Hint: "active storage lease has been lost", Retryable: true}}
+	default:
+		return nil
+	}
 }
 
 // call is one checked request.
@@ -224,7 +272,13 @@ func restartable(err error) bool {
 	return errors.Is(err, ErrStale) || errors.Is(err, driver.ErrConflict) || errors.Is(err, driver.ErrCheckpointConflict)
 }
 
+// attempt runs one optimistic attempt. The active lease is checked before
+// the receipt read and planning, and again before the write transaction
+// opens.
 func (w *Writer) attempt(ctx context.Context, c *call) (AttestOutcome, error) {
+	if err := w.leaseHeld(); err != nil {
+		return AttestOutcome{}, err
+	}
 	reader, err := w.reader(ctx)
 	if err != nil {
 		return AttestOutcome{}, err
@@ -242,6 +296,9 @@ func (w *Writer) attempt(ctx context.Context, c *call) (AttestOutcome, error) {
 		return AttestOutcome{}, w.planningRefusal(ctx, c, err)
 	}
 	if err := reader.Close(); err != nil {
+		return AttestOutcome{}, err
+	}
+	if err := w.leaseHeld(); err != nil {
 		return AttestOutcome{}, err
 	}
 	return w.publish(ctx, c, p)
