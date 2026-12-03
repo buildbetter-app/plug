@@ -53,6 +53,18 @@ import (
 //     server's CommandComplete for it (tag COMMIT or ROLLBACK), does not
 //     relay it, closes both sides and records a commit_ack_drop. The server
 //     finished the COMMIT; the client never learns the outcome.
+//   - armCommitHold: that COMMIT is held, not forwarded, and recorded as a
+//     commit_hold; both sides stay open, so the server-side transaction
+//     stays open (in progress, holding its locks, including Head) while the
+//     client waits for an answer. The hold ends when the client side sends
+//     anything or ends (a client that gave up, for example pgx after its
+//     context ended: a Terminate or EOF) or when the test releases it. The
+//     proxy then closes both sides without ever forwarding the COMMIT and
+//     records a commit_hold_cut whose Tag says which ended it
+//     ("client_gone" or "released"). The server never receives COMMIT and
+//     rolls the transaction back when the connection drops; the client
+//     sees no answer to its COMMIT (pgx reports an error without SQLSTATE,
+//     which the PostgreSQL driver reports as driver.ErrIndeterminate).
 type pgProxy struct {
 	t        *testing.T
 	target   string
@@ -67,7 +79,23 @@ type pgProxy struct {
 	conns    map[int]*proxyConn
 	faults   []proxyFault
 	problems []string
+	// hold is the armed COMMIT hold (armCommitHold), taken by the
+	// connection that holds its COMMIT.
+	hold *proxyHold
 }
+
+// proxyHold is one armed COMMIT hold.
+type proxyHold struct {
+	// held receives the proxy connection ID that holds the COMMIT.
+	held chan int
+	// released is closed by release.
+	released chan struct{}
+	once     sync.Once
+}
+
+// release ends the hold (once): the proxy closes both sides of the held
+// connection. It is idempotent and safe before the hold took effect.
+func (h *proxyHold) release() { h.once.Do(func() { close(h.released) }) }
 
 // proxyFault is one fault the proxy applied. It carries no message
 // content: the connection is the proxy's own accept counter.
@@ -86,12 +114,20 @@ const (
 	// proxyAckDropRelayed records that the armed COMMIT failed with an
 	// ErrorResponse, which was relayed: no acknowledgement was dropped.
 	proxyAckDropRelayed = "commit_ack_drop_error_relayed"
+	// proxyCommitHold records a held COMMIT; proxyCommitHoldCut records
+	// that the proxy ended the hold by closing both sides (Tag
+	// proxyHoldClientGone or proxyHoldReleased).
+	proxyCommitHold     = "commit_hold"
+	proxyCommitHoldCut  = "commit_hold_cut"
+	proxyHoldClientGone = "client_gone"
+	proxyHoldReleased   = "released"
 )
 
 const (
 	proxyArmNone int32 = iota
 	proxyArmCut
 	proxyArmAckDrop
+	proxyArmHold
 )
 
 // PostgreSQL startup request codes (protocol 3).
@@ -189,8 +225,26 @@ func (p *pgProxy) armCommitCut() { p.arm.Store(proxyArmCut) }
 // comment). It replaces any unconsumed arm.
 func (p *pgProxy) armCommitAckDrop() { p.arm.Store(proxyArmAckDrop) }
 
+// armCommitHold arms one COMMIT hold (see the type comment) and returns its
+// handle. It replaces any unconsumed arm. The hold is released at test
+// cleanup, so a failed assertion never leaves a held connection behind.
+func (p *pgProxy) armCommitHold() *proxyHold {
+	hold := &proxyHold{held: make(chan int, 1), released: make(chan struct{})}
+	p.t.Cleanup(hold.release)
+	p.mu.Lock()
+	p.hold = hold
+	p.mu.Unlock()
+	p.arm.Store(proxyArmHold)
+	return hold
+}
+
 // disarm withdraws an unconsumed arm and reports whether one was pending.
-func (p *pgProxy) disarm() bool { return p.arm.Swap(proxyArmNone) != proxyArmNone }
+func (p *pgProxy) disarm() bool {
+	p.mu.Lock()
+	p.hold = nil
+	p.mu.Unlock()
+	return p.arm.Swap(proxyArmNone) != proxyArmNone
+}
 
 // armed reports whether a fault is armed and not yet consumed.
 func (p *pgProxy) armed() bool { return p.arm.Load() != proxyArmNone }
@@ -349,6 +403,9 @@ func (p *pgProxy) frontend(c *proxyConn) {
 				// Set before forwarding, so the backend pump cannot read the
 				// acknowledgement first.
 				c.awaitAck.Store(true)
+			case p.arm.CompareAndSwap(proxyArmHold, proxyArmNone):
+				p.holdCommit(c)
+				return
 			}
 		}
 		if _, err := c.server.Write(msg); err != nil {
@@ -356,6 +413,38 @@ func (p *pgProxy) frontend(c *proxyConn) {
 			return
 		}
 	}
+}
+
+// holdCommit holds connection c's COMMIT (armCommitHold): it is never
+// forwarded, and both sides stay open, until the client side sends anything
+// or ends, or the test releases the hold. The proxy then closes both sides.
+// The client's further message is read only to notice it: it is neither
+// forwarded nor recorded.
+func (p *pgProxy) holdCommit(c *proxyConn) {
+	p.mu.Lock()
+	hold := p.hold
+	p.hold = nil
+	p.mu.Unlock()
+	p.record(proxyFault{Mode: proxyCommitHold, Connection: c.id, At: time.Now().UTC()})
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		_, _ = readTyped(c.client)
+	}()
+	var released <-chan struct{}
+	if hold != nil {
+		hold.held <- c.id
+		released = hold.released
+	}
+	reason := proxyHoldClientGone
+	select {
+	case <-gone:
+	case <-released:
+		reason = proxyHoldReleased
+	}
+	p.record(proxyFault{Mode: proxyCommitHoldCut, Connection: c.id, At: time.Now().UTC(), Tag: reason})
+	c.closeBoth()
+	<-gone
 }
 
 // backend relays typed server messages and withholds an armed COMMIT

@@ -1,12 +1,14 @@
 package v1fence_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -98,16 +100,24 @@ var f6Instruments = map[string]string{
 		"every pause is released at test cleanup so a failure cannot leave a handler blocked.",
 	"controlTicket": "TEST-ONLY control ticket (Fence.BeginCommit with Control true) holding the exclusive publication side; released exactly once.",
 	"commitGate": "TEST-ONLY pre-COMMIT callback bound by a test httpjson BeforeDispatch for one writer request only " +
-		"(driver.WithWorkflowScopeAuthority). The inner binding replaces the owner's CheckCommit binding for that request, so the gate calls the owner fence's CheckCommit itself.",
+		"(driver.WithWorkflowScopeAuthority). The inner binding replaces the owner's CheckCommit binding for that request, so the gate calls the owner's own " +
+		"CheckCommit (owner.Owner.CheckCommit: the fence's check with the owner's commit-refusal mapping) on the commit's own context: the gated writer is checked and answered exactly as production checks and answers it.",
+	"resolutionHook": "TEST-ONLY owner Hooks.Resolving: it runs after the owner latched admission for an unresolved indeterminate ordinary commit and before the owner's resolution " +
+		"(drain, then reopen). Block H holds it to observe the latched window and releases it (every hold is also released at cleanup); other controls only take a transaction-ID mark there.",
+	"headHolder": "TEST-ONLY write transaction on the host's store and lease holding the empty lock set and Head, as any graph writer holds Head through its COMMIT, " +
+		"so the owner's drain cannot complete within its resolution budget (block H's undecided case); rolled back by the test.",
+	"headLocker": "TEST-ONLY xmax of plug_postgres.meta read on the probe's direct connection: while a transaction is in progress after Head (SELECT ... FOR UPDATE of that row), it is that transaction's ID.",
 	"callerProbe": "TEST-ONLY runtime.Callers lookup of the function that invoked driver.ValidateWorkflowScopeAuthority, naming the pause level " +
 		"(internal/core/pipeline: pipeline level; internal/storage/sqlite or postgres: driver level).",
 	"lockProbe": "TEST-ONLY SQLite inotify probe of the plug publication and head lock files (lockprobe_linux_test.go); counts are exact for zero.",
 	"sqliteWriterProbe": "TEST-ONLY raw SQLite connection (not the store, not the plug lock files) trying BEGIN IMMEDIATE with busy_timeout 0: " +
 		"SQLITE_BUSY means another connection holds the write lock; a success is rolled back at once.",
-	"xidBoundary":     "TEST-ONLY exact PostgreSQL transaction-ID boundary (engineProbe.xidMark, cluster-wide, autovacuum off).",
-	"storeBegins":     "TEST-ONLY countingStore read_begin and write_begin events, attributed by request and connection.",
-	"byteCounter":     "TEST-ONLY byte-counting listener of a second server for the same owner handler; it counts the bytes the server handed to each accepted connection.",
-	"pgProxy":         "TEST-ONLY PostgreSQL wire proxy; its COMMIT cut is a REAL engine fault (the server never receives COMMIT and rolls the transaction back).",
+	"xidBoundary": "TEST-ONLY exact PostgreSQL transaction-ID boundary (engineProbe.xidMark, cluster-wide, autovacuum off).",
+	"storeBegins": "TEST-ONLY countingStore read_begin and write_begin events, attributed by request and connection.",
+	"byteCounter": "TEST-ONLY byte-counting listener of a second server for the same owner handler; it counts the bytes the server handed to each accepted connection.",
+	"pgProxy": "TEST-ONLY PostgreSQL wire proxy; its COMMIT cut is a REAL engine fault (the server never receives COMMIT and rolls the transaction back). " +
+		"Its COMMIT hold keeps one COMMIT unforwarded with both sides open (the transaction stays in progress holding Head) until the client side sends anything or ends, " +
+		"or the test releases it; then it closes both sides and the server rolls the transaction back.",
 	"simulatedCommit": simulatedCommitLabel + " (TEST-ONLY SQLite wrapper, faults_test.go).",
 	"registryPause":   "SIGSTOP and SIGCONT of the external registry process (registryProcess.pause and resume).",
 }
@@ -226,7 +236,7 @@ func newF6Cell(t *testing.T, e engine) *f6Cell {
 		c.ev.attachValue("proxy", func() any { return c.proxy.stats() })
 	}
 	c.h = newHost(t, e, c.floor, c.recorder, opts)
-	c.gate.bind(c.h.owner.Fence())
+	c.gate.bind(c.h.owner)
 	c.h.start()
 	c.calls = &journal{}
 	c.ev.attach(c.recorder, c.calls)
@@ -260,7 +270,9 @@ func newF6Cell(t *testing.T, e engine) *f6Cell {
 		c.ev.note("indeterminate commit: %s", simulatedCommitLabel)
 	} else {
 		c.ev.note("indeterminate commit: REAL engine fault, TEST-ONLY pgProxy COMMIT cut armed from the writer's driver-level pre-COMMIT callback")
+		c.ev.note("caller ends during COMMIT: REAL engine transaction, TEST-ONLY pgProxy COMMIT hold; the caller resets its connection or its _meta.deadlineMs passes")
 	}
+	c.ev.note("indeterminate resolution: the TEST-ONLY owner Hooks.Resolving holds the owner's resolution in block H; undecided case: the TEST-ONLY head holder")
 	c.creator = c.h.issue(worker("f6-creator"))
 	c.reader = c.h.issue(readerUser)
 	c.creatorKey, c.readerKey = publication.CredentialKey(c.creator), publication.CredentialKey(c.reader)
@@ -392,6 +404,8 @@ func (h *controlHold) releasedAt() time.Time {
 }
 
 // commitCall is one invocation of a commit plan's pre-COMMIT callback.
+// CheckCommit is the typed code of the owner's refusal ("" when the owner's
+// CheckCommit admitted the commit).
 type commitCall struct {
 	Index       int       `json:"index"`
 	Request     string    `json:"request"`
@@ -401,6 +415,19 @@ type commitCall struct {
 	DriverHook  bool      `json:"driverActionRan"`
 	CheckCommit string    `json:"ownerCheckCommit"`
 	At          time.Time `json:"at"`
+}
+
+// refusalCode is the typed code of an owner pre-COMMIT refusal ("" when the
+// commit was admitted).
+func refusalCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var typed *model.Error
+	if errors.As(err, &typed) {
+		return string(typed.Data.Code)
+	}
+	return "untyped: " + publication.Reason(err)
 }
 
 // commitPlan arms the TEST-ONLY pre-COMMIT gate for the next /rpc/v1
@@ -452,7 +479,7 @@ func (p *commitPlan) record() (string, []commitCall) {
 	return p.request, append([]commitCall(nil), p.calls...)
 }
 
-func (p *commitPlan) check(ctx context.Context, fence *publication.Fence) error {
+func (p *commitPlan) check(ctx context.Context, o *owner.Owner) error {
 	caller := validateCaller()
 	call := commitCall{Request: publication.RequestFrom(ctx), Caller: caller, Level: callerLevel(caller), At: time.Now().UTC()}
 	p.mu.Lock()
@@ -467,10 +494,11 @@ func (p *commitPlan) check(ctx context.Context, fence *publication.Fence) error 
 		p.reached <- call
 		<-p.release
 	}
-	// The owner binds the fence's CheckCommit as the pre-COMMIT callback;
-	// this binding replaced it for the writer's request, so run it here.
-	err := fence.CheckCommit(ctx)
-	call.CheckCommit = publication.Reason(err)
+	// The owner binds its CheckCommit (the fence's check with the owner's
+	// commit-refusal mapping) as the pre-COMMIT callback; this binding
+	// replaced it for the writer's request, so run exactly it here.
+	err := o.CheckCommit(ctx)
+	call.CheckCommit = refusalCode(err)
 	if err == nil && call.Level == "driver" && p.atDriver != nil {
 		p.mu.Lock()
 		run := !p.driverRan
@@ -492,13 +520,13 @@ func (p *commitPlan) check(ctx context.Context, fence *publication.Fence) error 
 // every other request untouched.
 type dispatchGate struct {
 	mu    sync.Mutex
-	fence *publication.Fence
+	owner *owner.Owner
 	plan  *commitPlan
 }
 
-func (g *dispatchGate) bind(fence *publication.Fence) {
+func (g *dispatchGate) bind(o *owner.Owner) {
 	g.mu.Lock()
-	g.fence = fence
+	g.owner = o
 	g.mu.Unlock()
 }
 
@@ -525,8 +553,8 @@ func (g *dispatchGate) arm(t *testing.T, plan *commitPlan) *commitPlan {
 
 func (g *dispatchGate) beforeDispatch(ctx context.Context, data []byte) context.Context {
 	g.mu.Lock()
-	plan, fence := g.plan, g.fence
-	if plan == nil || fence == nil || !hasKey(publication.KeysFrom(ctx), plan.key) || rpcMethod(data) != plan.method {
+	plan, o := g.plan, g.owner
+	if plan == nil || o == nil || !hasKey(publication.KeysFrom(ctx), plan.key) || rpcMethod(data) != plan.method {
 		g.mu.Unlock()
 		return ctx
 	}
@@ -535,7 +563,7 @@ func (g *dispatchGate) beforeDispatch(ctx context.Context, data []byte) context.
 	plan.mu.Lock()
 	plan.request = publication.RequestFrom(ctx)
 	plan.mu.Unlock()
-	return driver.WithWorkflowScopeAuthority(ctx, func(ctx context.Context) error { return plan.check(ctx, fence) })
+	return driver.WithWorkflowScopeAuthority(ctx, func(ctx context.Context) error { return plan.check(ctx, o) })
 }
 
 // onResolving is the owner's TEST-ONLY Hooks.Resolving on the cell's hosts
@@ -2047,8 +2075,9 @@ func targetPage(call wireCall) (int, []string, string, bool) {
 // pausedCase runs one paused preparation. It reports expired (and records
 // the attempt as inconclusive) when the writer's own write budget (2 s for
 // preparation through COMMIT, pipeline/apply.go) ran out during the pause on a
-// loaded host: the owner fence then refused the writer's commit as deadline,
-// which reaches the wire as internal_error (review finding P-9).
+// loaded host: the owner's CheckCommit, which the TEST-ONLY commit gate runs,
+// then refused the writer's commit before COMMIT as a deadline, answered as
+// the owner answers it in production: a retryable busy, nothing committed.
 func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map[string]any, bool) {
 	t, h := c.t, c.h
 	t.Helper()
@@ -2121,6 +2150,9 @@ func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map
 			}
 		}
 	case "postgres":
+		// At both levels the paused writer holds its locks and Head: one of
+		// its transaction IDs is in progress and is the meta row's head
+		// locker (Head is SELECT ... FOR UPDATE of that row).
 		xidPaused := h.probe.xidMark(t)
 		statuses := c.xidStatuses(xidStart, xidPaused)
 		inProgress := 0
@@ -2129,9 +2161,13 @@ func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map
 				inProgress++
 			}
 		}
-		held["writerTransactionIds"] = statuses
-		if level == "driver" && inProgress == 0 {
+		locker := headLocker(t, h.probe)
+		held["writerTransactionIds"], held["headLocker"], held["headHeldByAnInProgressWriterTransaction"] = statuses, locker, holdsHead(statuses, locker)
+		if inProgress == 0 {
 			t.Errorf("%s: no transaction ID of the paused writer is in progress: %+v", label, statuses)
+		}
+		if !holdsHead(statuses, locker) {
+			t.Errorf("%s: Head (the meta row's lock, xmax %d) is not held by an in-progress transaction of the paused writer: %+v", label, locker, statuses)
 		}
 	}
 	// Reads on another connection while the writer is paused.
@@ -2167,10 +2203,11 @@ func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map
 		"committedTitle": oldTitle, "writtenTitle": newTitle, "eventsBefore": eventsBefore, "eventsDuringPause": listCount,
 		"reads": []egressRecord{get, ready, list}, "writer": written,
 	}
-	if written.Status == http.StatusOK && written.Reply.code() == "internal_error" {
+	if written.Status == http.StatusOK && written.Reply.code() == "busy" && written.Reply.Error.Data.Retryable {
 		for _, event := range c.recorder.Events() {
 			if event.Source == publication.SourceFence && event.Kind == publication.EventCommitRefused && event.Stream == request && event.Error == "deadline" {
-				record["inconclusive"] = "the writer's own write budget ran out during the pause; the owner fence refused its commit as deadline, answered as internal_error (P-9)"
+				record["inconclusive"] = "the writer's own write budget ran out during the pause; the owner's CheckCommit (run by the TEST-ONLY commit gate) refused its commit before COMMIT as a deadline, " +
+					"answered as production answers it: a retryable busy, nothing committed"
 				record["commitRefused"] = event
 				return record, true
 			}
@@ -2208,27 +2245,202 @@ func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map
 // without waiting for running ones (TEST-ONLY).
 func (c *f6Cell) xidStatuses(from, to uint64) []xidOutcome {
 	c.t.Helper()
-	if to < from || to-from > 1000 {
-		c.t.Fatalf("transaction-ID range [%d, %d) is out of bounds", from, to)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	var out []xidOutcome
-	for n := from; n < to; n++ {
-		status, assigned, err := c.h.probe.xactStatus(ctx, n)
-		if err != nil || !assigned {
-			c.t.Fatalf("TEST-ONLY transaction %d status: assigned %v, %v", n, assigned, err)
-		}
-		out = append(out, xidOutcome{XID: n, Status: status})
-	}
-	return out
+	return probeXIDStatuses(c.t, c.h.probe, from, to)
 }
 
 // ---- H. Indeterminate ordinary commit ----
 
+// indeterminate is block H. An ordinary commit whose result reports an
+// unresolved indeterminate outcome latches admission at once, and the owner
+// then resolves it on its own context: it drains the store's Head and
+// reopens admission over the durable stops.
+//
+//	H1 the latched window, observed while the owner's resolution is held
+//	   (TEST-ONLY Hooks.Resolving): new RPC, new watch, a frame staged before
+//	   the latch and /healthz refuse with the typed latched result; released,
+//	   the resolution reopens admission without Owner.Recover, the caller
+//	   gets the typed unknown outcome with the retry hint, and a retry with
+//	   the same key commits once;
+//	H2 a resolution that cannot decide (another writer holds Head past its
+//	   budget) stays latched until Owner.Recover;
+//	H3 (PostgreSQL) a caller that ends its request while its COMMIT is in
+//	   flight (held by the TEST-ONLY pgProxy) leaves no lasting latch, by a
+//	   reset connection and by a _meta.deadlineMs that passes.
 func (c *f6Cell) indeterminate() {
+	c.indeterminateLatchedWindow()
+	c.indeterminateUndecided()
+	if c.e.name == "postgres" {
+		c.callerEndsDuringCommit("reset")
+		c.callerEndsDuringCommit("deadline")
+	}
+}
+
+// resolutionHold is block H's TEST-ONLY owner Hooks.Resolving: it holds the
+// first resolution after it is installed until the test opens it (cleanup
+// opens it too, so a failure never leaves a handler blocked).
+type resolutionHold struct {
+	reached chan resolutionStart
+	release chan struct{}
+	once    sync.Once
+	fired   atomic.Bool
+}
+
+// resolutionStart is the request a held resolution belongs to.
+type resolutionStart struct {
+	Request    string `json:"request"`
+	Connection string `json:"connection"`
+}
+
+func (r *resolutionHold) open() { r.once.Do(func() { close(r.release) }) }
+
+func (c *f6Cell) holdResolution() *resolutionHold {
+	r := &resolutionHold{reached: make(chan resolutionStart, 1), release: make(chan struct{})}
+	c.t.Cleanup(r.open)
+	c.h.hooks.setResolving(func(ctx context.Context) {
+		if !r.fired.CompareAndSwap(false, true) {
+			return
+		}
+		r.reached <- resolutionStart{Request: publication.RequestFrom(ctx), Connection: publication.ConnectionFrom(ctx)}
+		<-r.release
+	})
+	return r
+}
+
+// indeterminateFault is the engine's indeterminate commit fault for one
+// credential's bead.create: the SIMULATED SQLite fault, or on PostgreSQL a
+// commit plan that arms the REAL pgProxy COMMIT cut from the writer's
+// driver-level pre-COMMIT callback.
+type indeterminateFault struct {
+	sqlite   *simulatedCommitFault
+	plan     *commitPlan
+	baseline int
+}
+
+func (c *f6Cell) armIndeterminate(key publication.Key) *indeterminateFault {
+	if c.e.name == "sqlite" {
+		return &indeterminateFault{sqlite: c.h.store.armSimulatedIndeterminateCommit(c.t, matchKeyMethod(key, "bead.create"))}
+	}
+	return &indeterminateFault{baseline: len(c.proxy.faultLog())}
+}
+
+// attempt arms what one attempt needs (PostgreSQL: a fresh commit plan).
+func (f *indeterminateFault) attempt(c *f6Cell, key publication.Key) {
+	if f.sqlite == nil {
+		f.plan = c.gate.arm(c.t, &commitPlan{key: key, method: "bead.create", atDriver: c.proxy.armCommitCut})
+	}
+}
+
+// unspent reports whether no commit of the attempt reached the fault.
+func (f *indeterminateFault) unspent() bool {
+	if f.sqlite != nil {
+		return f.sqlite.boundRequest() == "" && len(f.sqlite.fired()) == 0
+	}
+	_, calls := f.plan.record()
+	return len(calls) == 0
+}
+
+// check requires that the fault fired exactly once for request and records
+// its evidence.
+func (f *indeterminateFault) check(c *f6Cell, label, request string, record map[string]any) {
+	t := c.t
+	if f.sqlite != nil {
+		fired := f.sqlite.fired()
+		if len(fired) != 1 || fired[0].Outcome != simulatedReportedUnknown || fired[0].Request != request {
+			t.Errorf("%s: simulated commit records %+v, want one reported-unknown commit of request %s", label, fired, request)
+		}
+		record["fault"] = simulatedCommitLabel
+		record["simulatedCommits"], record["wrappedTransactions"] = fired, f.sqlite.wrapped()
+		return
+	}
+	faults := c.proxy.faultLog()[f.baseline:]
+	bound, calls := f.plan.record()
+	armedAtDriver := false
+	for _, call := range calls {
+		if call.DriverHook && call.Level == "driver" && strings.Contains(call.Caller, "/internal/storage/postgres.") {
+			armedAtDriver = true
+		}
+	}
+	if len(faults) != 1 || faults[0].Mode != proxyCommitCut || c.proxy.armed() || !armedAtDriver || bound != request {
+		t.Errorf("%s: want one COMMIT cut armed at the writer's driver-level callback, got faults %+v callbacks %+v (request %s)", label, faults, calls, bound)
+	}
+	record["fault"] = "REAL engine fault: TEST-ONLY pgProxy COMMIT cut armed from the writer's driver-level pre-COMMIT callback"
+	record["proxyFaults"], record["callbacks"] = faults, calls
+}
+
+// spentOnce requires that the retry did not fire the fault again.
+func (f *indeterminateFault) spentOnce(c *f6Cell, label string, retryMark uint64) {
+	if f.sqlite != nil {
+		if countKind(c.recorder.Since(retryMark), storeFaultInjected) != 0 || len(f.sqlite.fired()) != 1 {
+			c.t.Errorf("%s: the spent simulated fault fired again", label)
+		}
+		return
+	}
+	if len(c.proxy.faultLog()) != f.baseline+1 {
+		c.t.Errorf("%s: the retry was faulted too: %+v", label, c.proxy.faultLog())
+	}
+}
+
+// faultedCreate sends the faulted bead.create with key until the owner's
+// resolution of its unknown outcome is held, and returns the pending call,
+// the held resolution and the recorder mark of that attempt. A create
+// refused before any commit (authz_unavailable) is sent again with the same
+// key while the fault is unspent.
+func (c *f6Cell) faultedCreate(label string, fault *indeterminateFault, faultKey publication.Key, token, key, title string, hold *resolutionHold) (<-chan asyncCall, resolutionStart, uint64) {
 	t, h := c.t, c.h
 	t.Helper()
+	for attempt := 1; ; attempt++ {
+		fault.attempt(c, faultKey)
+		h.renew()
+		mark := c.recorder.Mark()
+		pending := h.conn(c.calls).goCall(token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}},
+			map[string]any{"project": project, "idempotencyKey": key, "return": "full"})
+		select {
+		case held := <-hold.reached:
+			return pending, held, mark
+		case got := <-pending:
+			if got.err == nil && authzUnavailable(got.call) && fault.unspent() && attempt < f6MaxAttempts {
+				c.noteRetry(label, attempt, got.call)
+				continue
+			}
+			t.Fatalf("%s: the faulted create answered before the owner's resolution was held: %s %v", label, describe(got.call), got.err)
+		case <-time.After(60 * time.Second):
+			t.Fatalf("%s: the owner's resolution was never held", label)
+		}
+	}
+}
+
+// retryOnce retries the faulted create with the same key after admission
+// reopened and requires that the store holds exactly one commit of it.
+func (c *f6Cell) retryOnce(label string, fault *indeterminateFault, direct driver.Store, by model.PrincipalRef, token, key, title string, before readback, record map[string]any) {
+	t, h := c.t, c.h
+	t.Helper()
+	h.renew()
+	retryMark := c.recorder.Mark()
+	retry, attempts := c.retry(label+" retry", func() wireCall {
+		return beadCreate(h.conn(c.calls), token, label, title, key)
+	})
+	bead := createdBead(t, retry)
+	// Only a retry that was itself retried may replay its own first commit;
+	// the direct readback below proves exactly one commit either way.
+	if retry.Reply.Meta.Replayed && attempts == 1 {
+		t.Errorf("%s: the retry replayed a receipt: %s", label, describe(retry))
+	}
+	afterRetry := directReadback(t, direct, by, "bead.create", key)
+	exists := directBeadExists(t, direct, bead)
+	if !afterRetry.Receipt || afterRetry.Head != before.Head+1 || !exists {
+		t.Errorf("%s: the retry did not commit exactly once: before %+v after %+v bead %v", label, before, afterRetry, exists)
+	}
+	if fault != nil {
+		fault.spentOnce(c, label, retryMark)
+	}
+	record["retry"], record["bead"], record["readbackAfterRetry"], record["retryBeadExists"] = retry, bead, afterRetry, exists
+}
+
+// indeterminateLatchedWindow is H1.
+func (c *f6Cell) indeterminateLatchedWindow() {
+	t, h := c.t, c.h
+	t.Helper()
+	const label = "H"
 	by := worker("f6-indeterminate")
 	token := h.issue(by)
 	faultKey := publication.CredentialKey(token)
@@ -2254,42 +2466,15 @@ func (c *f6Cell) indeterminate() {
 	pendingRead := h.conn(c.calls).goCall(latchToken, "f6-latch", "bead.ready", params, meta)
 	staged := pause.wait(t, "H: frame staged before the latch")
 
-	var fault *simulatedCommitFault
-	var plan *commitPlan
-	baseline := 0
-	if c.e.name == "sqlite" {
-		fault = h.store.armSimulatedIndeterminateCommit(t, matchKeyMethod(faultKey, "bead.create"))
-	} else {
-		baseline = len(c.proxy.faultLog())
-	}
-	var mark uint64
-	var faulted wireCall
-	for attempt := 1; ; attempt++ {
-		if c.e.name == "postgres" {
-			plan = c.gate.arm(t, &commitPlan{key: faultKey, method: "bead.create", atDriver: c.proxy.armCommitCut})
-		}
-		h.renew()
-		mark = c.recorder.Mark()
-		faulted = beadCreate(h.conn(c.calls), token, "f6-indeterminate", "f6 indeterminate", key)
-		// A create refused before any commit (authz_unavailable) is retried
-		// with the same idempotency key while the fault is still unspent.
-		unspent := false
-		if c.e.name == "sqlite" {
-			unspent = fault.boundRequest() == "" && len(fault.fired()) == 0
-		} else {
-			_, calls := plan.record()
-			unspent = len(calls) == 0
-		}
-		if !authzUnavailable(faulted) || !unspent || attempt == f6MaxAttempts {
-			break
-		}
-		c.noteRetry("H faulted create", attempt, faulted)
-	}
-	unknownOutcome(t, faulted, key)
-	if faulted.Header.Get("X-Content-Type-Options") != "" || strings.Contains(faulted.Body, `"results"`) {
-		t.Errorf("H: part of the buffered response reached the socket: %s", describe(faulted))
-	}
+	// The owner's resolution of the unknown outcome is held after the latch.
+	hold := c.holdResolution()
+	defer h.hooks.setResolving(nil)
+	fault := c.armIndeterminate(faultKey)
+	pending, held, mark := c.faultedCreate("f6-indeterminate", fault, faultKey, token, key, "f6 indeterminate", hold)
 	latched := latchedRequest(t, h, c.recorder, mark, key)
+	if held.Request != latched.Stream {
+		t.Errorf("H: the held resolution belongs to request %s, want the latched request %s", held.Request, latched.Stream)
+	}
 	events := c.recorder.Since(mark)
 	latchAt, ownerAt := -1, -1
 	for i, event := range events {
@@ -2301,7 +2486,12 @@ func (c *f6Cell) indeterminate() {
 		}
 	}
 	if latchAt < 0 || ownerAt < latchAt || events[latchAt].Error != "ordinary commit outcome unknown: bead.create" {
-		t.Errorf("H: the fence latch (index %d) must precede indeterminate_latched (index %d) with the commit's method", latchAt, ownerAt)
+		t.Fatalf("H: the fence latch (index %d) must precede indeterminate_latched (index %d) with the commit's method", latchAt, ownerAt)
+	}
+	select {
+	case got := <-pending:
+		t.Fatalf("H: the faulted create answered while the owner's resolution was held: %s %v", describe(got.call), got.err)
+	default:
 	}
 
 	// While latched: new RPC, new watch stream, the held frame and health.
@@ -2334,73 +2524,399 @@ func (c *f6Cell) indeterminate() {
 	if refusedNew[owner.RouteRPC] < 1 || refusedNew[owner.RouteWatch] < 1 {
 		t.Errorf("H: dispatch_refused latched events by route = %v, want rpc and watch", refusedNew)
 	}
+	if resolved := countWhere(c.recorder.Since(mark), func(event publication.Event) bool {
+		return event.Source == owner.SourceOwner && event.Kind == owner.EventIndeterminateResolved
+	}); resolved != 0 {
+		t.Errorf("H: %d resolutions traced while the resolution was held", resolved)
+	}
 	afterFault := directReadback(t, direct, by, "bead.create", key)
 	if afterFault != before {
 		t.Errorf("H: the faulted create published: before %+v after %+v", before, afterFault)
 	}
-	record := map[string]any{"faulted": faulted, "latchedEvent": latched, "fenceLatch": events[latchAt], "newRPC": newRPC,
+
+	// Released, the owner's resolution drains the store's Head and reopens
+	// admission (no Owner.Recover); then the caller gets the typed unknown
+	// outcome with the retry hint, and none of the buffered result.
+	hold.open()
+	faulted := await(t, pending)
+	unknownOutcome(t, faulted, key, unknownRetryHint)
+	if faulted.Header.Get("X-Content-Type-Options") != "" || strings.Contains(faulted.Body, `"results"`) {
+		t.Errorf("H: part of the buffered response reached the socket: %s", describe(faulted))
+	}
+	_, resolved := resolvedRequest(t, c.recorder, mark, key, owner.OrdinaryResolved)
+	reopened := readF6Health(t, h.conn(nil))
+	if !reopened.Serving || reopened.Latched || !h.owner.Fence().Serving() {
+		t.Errorf("H: after the owner's resolution /healthz = %+v, fence %+v; want serving without Owner.Recover", reopened, h.owner.Fence().Status())
+	}
+	record := map[string]any{"faulted": faulted, "latchedEvent": latched, "fenceLatch": events[latchAt], "heldResolution": held, "newRPC": newRPC,
 		"newWatchStream": map[string]any{"status": stream.Status, "body": string(streamRaw)}, "health": health,
 		"heldFrame": staged.info, "heldFrameAnswer": heldCall, "heldFrameRefusal": heldRefusal, "dispatchRefused": refusedNew,
-		"readbackBefore": before, "readbackAfterFault": afterFault}
-	switch c.e.name {
-	case "sqlite":
-		fired := fault.fired()
-		if len(fired) != 1 || fired[0].Outcome != simulatedReportedUnknown || fired[0].Request != latched.Stream {
-			t.Errorf("H: simulated commit records %+v, want one reported-unknown commit of request %s", fired, latched.Stream)
+		"resolvedEvent": resolved, "healthAfterResolution": reopened, "readbackBefore": before, "readbackAfterFault": afterFault}
+	fault.check(c, label, latched.Stream, record)
+
+	// Admission reopened without Owner.Recover: a read, then the retry with
+	// the same key, which commits exactly once.
+	h.renew()
+	read, _ := c.retry("H read after the resolution", func() wireCall {
+		return h.conn(c.calls).call(latchToken, "f6-latch", "bead.ready", params, meta)
+	})
+	if read.Status != http.StatusOK || read.Reply.Error != nil {
+		t.Errorf("H: a read after the resolution: %s", describe(read))
+	}
+	record["readAfterResolution"] = read.Status
+	c.retryOnce("f6-indeterminate", fault, direct, by, token, key, "f6 indeterminate", before, record)
+	c.indeterm["H"] = record
+}
+
+// holdHead is the TEST-ONLY head holder: a write transaction on the host's
+// raw store and lease that takes the empty lock set and Head, as a graph
+// writer holds Head through its COMMIT. It returns the rollback (once; also
+// run at cleanup).
+func (c *f6Cell) holdHead() func() {
+	c.t.Helper()
+	ctx := context.Background()
+	tx, err := c.h.raw.Write(ctx, c.h.lease)
+	if err != nil {
+		c.t.Fatalf("TEST-ONLY head holder: %v", err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = tx.Rollback(ctx)
+			_ = tx.Close()
+		})
+	}
+	c.t.Cleanup(release)
+	if _, err := tx.Lock(ctx, nil); err != nil {
+		release()
+		c.t.Fatalf("TEST-ONLY head holder: lock: %v", err)
+	}
+	if _, err := tx.Head(ctx); err != nil {
+		release()
+		c.t.Fatalf("TEST-ONLY head holder: head: %v", err)
+	}
+	return release
+}
+
+// awaitRenewing waits for an async call and renews the store lease every
+// 2 s meanwhile: the owner's drain and the head holder run on it.
+func (c *f6Cell) awaitRenewing(what string, pending <-chan asyncCall) wireCall {
+	c.t.Helper()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	timeout := time.After(2 * time.Minute)
+	for {
+		select {
+		case got := <-pending:
+			if got.err != nil {
+				c.t.Fatalf("%s: %v", what, got.err)
+			}
+			return got.call
+		case <-ticker.C:
+			c.h.renew()
+		case <-timeout:
+			c.t.Fatalf("%s: no answer", what)
+			return wireCall{}
 		}
-		record["fault"] = simulatedCommitLabel
-		record["simulatedCommits"], record["wrappedTransactions"] = fired, fault.wrapped()
-	case "postgres":
-		faults := c.proxy.faultLog()[baseline:]
-		request, calls := plan.record()
-		armedAtDriver := false
-		for _, call := range calls {
-			if call.DriverHook && call.Level == "driver" && strings.Contains(call.Caller, "/internal/storage/postgres.") {
-				armedAtDriver = true
+	}
+}
+
+// indeterminateUndecided is H2: the owner's drain cannot complete because
+// another native writer (the TEST-ONLY head holder) holds Head past the
+// resolution budget. The resolution traces unresolved, the caller gets the
+// typed unknown outcome with the latched hint, admission stays latched (also
+// after that writer ends: nothing reopens it on its own), and only
+// Owner.Recover reopens it; a retry with the same key then commits once.
+func (c *f6Cell) indeterminateUndecided() {
+	t, h := c.t, c.h
+	t.Helper()
+	const label = "H-undecided"
+	by := worker("f6-undecided")
+	token := h.issue(by)
+	faultKey := publication.CredentialKey(token)
+	key := idem("f6-undecided")
+	direct := directStore(t, h.e)
+	before := directReadback(t, direct, by, "bead.create", key)
+	if before.Receipt {
+		t.Fatalf("%s: a receipt exists before the call", label)
+	}
+	reader := h.issue(f6User("undecided-reader"))
+	params, meta := readyParams()
+	hold := c.holdResolution()
+	defer h.hooks.setResolving(nil)
+	fault := c.armIndeterminate(faultKey)
+	pending, held, mark := c.faultedCreate("f6-undecided", fault, faultKey, token, key, "f6 undecided", hold)
+	latched := latchedRequest(t, h, c.recorder, mark, key)
+	// Another native writer takes Head while the owner holds the latch; the
+	// faulted writer's transaction has already ended.
+	releaseHead := c.holdHead()
+	h.renew()
+	holderAt := time.Now().UTC()
+	hold.open()
+	faulted := c.awaitRenewing(label, pending)
+	answeredAfter := time.Since(holderAt)
+	unknownOutcome(t, faulted, key, unknownLatchedHint)
+	_, resolved := resolvedRequest(t, c.recorder, mark, key, owner.OrdinaryUnresolved)
+	if !strings.HasPrefix(resolved.Detail, "drain: ") {
+		t.Errorf("%s: indeterminate_resolved %+v, want unresolved by the drain", label, resolved)
+	}
+	if recovered := countWhere(c.recorder.Since(mark), func(event publication.Event) bool {
+		return event.Source == publication.SourceFence && event.Kind == publication.EventLatchRecovered
+	}); recovered != 0 || !h.owner.Fence().Status().Latched {
+		t.Fatalf("%s: an undrained commit reopened admission: %d recoveries, status %+v", label, recovered, h.owner.Fence().Status())
+	}
+	refused := h.conn(c.calls).call(reader, "f6-undecided-reader", "bead.ready", params, meta)
+	f6TypedRefusal(t, label+": a new RPC while latched", refused, http.StatusServiceUnavailable, -32021, "lease_not_held", f6LatchedHint, true)
+	releaseHead()
+	stillLatched := readF6Health(t, h.conn(nil))
+	if !stillLatched.Latched || stillLatched.Serving {
+		t.Errorf("%s: /healthz after the head holder ended = %+v, want latched until Owner.Recover", label, stillLatched)
+	}
+	afterFault := directReadback(t, direct, by, "bead.create", key)
+	if afterFault != before {
+		t.Errorf("%s: the faulted create published: before %+v after %+v", label, before, afterFault)
+	}
+	record := map[string]any{"faulted": faulted, "latchedEvent": latched, "heldResolution": held, "resolvedEvent": resolved,
+		"answeredAfterHeadHolder": answeredAfter.String(), "newRPCWhileLatched": refused, "healthAfterHeadHolderEnded": stillLatched,
+		"readbackBefore": before, "readbackAfterFault": afterFault}
+	fault.check(c, label, latched.Stream, record)
+
+	// Only the operator's Owner.Recover reopens admission.
+	recoverLatch(t, h, c.recorder)
+	record["recoveredBy"] = "Owner.Recover"
+	c.retryOnce("f6-undecided", fault, direct, by, token, key, "f6 undecided", before, record)
+	c.indeterm[label] = record
+}
+
+// rawAnswer is a raw client's parsed HTTP answer.
+type rawAnswer struct {
+	status int
+	body   []byte
+}
+
+// readRawAnswer reads one HTTP response from a raw client connection.
+func readRawAnswer(conn net.Conn, out chan<- rawAnswer) {
+	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		return
+	}
+	body, _ := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	out <- rawAnswer{status: response.StatusCode, body: body}
+}
+
+// refusedBeforeCommit reports whether a create answer is a retryable
+// refusal made before any COMMIT on a loaded host: authz_unavailable, or
+// (with a caller deadline) the deadline passing before the commit.
+func refusedBeforeCommit(reply rpcReply, deadline bool) bool {
+	if reply.Error == nil || !reply.Error.Data.Retryable {
+		return false
+	}
+	switch reply.code() {
+	case "authz_unavailable":
+		return true
+	case "busy":
+		return deadline && reply.Error.Data.Hint == "request deadline or cancellation reached"
+	}
+	return false
+}
+
+// noteRefusedBeforeCommit records an H3 attempt that was refused before its
+// COMMIT was held: authz_unavailable under the cell's retry rule
+// (noteRetry), a caller deadline that passed before COMMIT in the case's
+// record. Either way nothing reached COMMIT and the attempt is repeated with
+// the same key on a fresh hold.
+func (c *f6Cell) noteRefusedBeforeCommit(label string, attempt int, call wireCall, record map[string]any) {
+	if authzUnavailable(call) {
+		c.noteRetry(label, attempt, call)
+		return
+	}
+	passed, _ := record["deadlinePassedBeforeCommit"].([]string)
+	record["deadlinePassedBeforeCommit"] = append(passed, call.Body)
+}
+
+// callerEndsDuringCommit is H3, block H's PostgreSQL negative control: an
+// ordinary bead.create's COMMIT is in flight (held unforwarded by the
+// TEST-ONLY pgProxy, its transaction in progress) when the caller ends its
+// request, by resetting its connection ("reset") or by a _meta.deadlineMs
+// that passes ("deadline"). The writer reports an unknown outcome and the
+// owner latches, but its resolution drains the transaction (the proxy
+// closed it once the client gave up, so the server rolled it back) and
+// reopens admission: no lasting latch and no Owner.Recover. The reset
+// caller receives nothing (the server hands no byte to its socket); the
+// deadline caller receives the typed unknown outcome with the retry hint. A
+// retry with the same key commits exactly once.
+func (c *f6Cell) callerEndsDuringCommit(mode string) {
+	t, h := c.t, c.h
+	t.Helper()
+	label := "H-caller-ends-" + mode
+	by := worker("f6-caller-ends-" + mode)
+	token := h.issue(by)
+	key := idem("f6-caller-ends-" + mode)
+	direct := directStore(t, h.e)
+	before := directReadback(t, direct, by, "bead.create", key)
+	if before.Receipt {
+		t.Fatalf("%s: a receipt exists before the call", label)
+	}
+	baseline := len(c.proxy.faultLog())
+	marks, unhook := resolutionMarks(h)
+	defer unhook()
+	record := map[string]any{"case": label, "readbackBefore": before}
+	var (
+		from, mark uint64
+		hold       *proxyHold
+	)
+	switch mode {
+	case "reset":
+		// A second server for the same owner handler counts the bytes it
+		// hands to each client socket.
+		counter := &byteCounter{conns: map[string]*countedConn{}}
+		server := httptest.NewUnstartedServer(nil)
+		server.Config = h.owner.HTTPServer()
+		server.Listener = countingListener{Listener: server.Listener, counter: counter}
+		server.Start()
+		t.Cleanup(server.Close)
+		body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "bead.create",
+			"params": map[string]any{"type": "issue", "fields": map[string]any{"title": "f6 caller ends reset"},
+				"_meta": map[string]any{"project": project, "idempotencyKey": key, "return": "full"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw *net.TCPConn
+	attempts:
+		for attempt := 1; ; attempt++ {
+			h.renew()
+			from = h.probe.xidMark(t)
+			hold = c.proxy.armCommitHold()
+			mark = c.recorder.Mark()
+			raw = f6RawRPC(t, server.Listener.Addr().String(), token, body)
+			answered := make(chan rawAnswer, 1)
+			go readRawAnswer(raw, answered)
+			select {
+			case <-hold.held:
+				break attempts
+			case answer := <-answered:
+				c.proxy.disarm()
+				_ = raw.Close()
+				var reply rpcReply
+				if json.Unmarshal(answer.body, &reply) == nil && refusedBeforeCommit(reply, false) && attempt < f6MaxAttempts {
+					c.noteRefusedBeforeCommit(label, attempt, wireCall{Method: "bead.create", Status: answer.status, Body: string(answer.body), Reply: reply}, record)
+					continue
+				}
+				t.Fatalf("%s: the create answered without reaching COMMIT: HTTP %d %s", label, answer.status, answer.body)
+			case <-time.After(60 * time.Second):
+				t.Fatalf("%s: the create's COMMIT was never held", label)
 			}
 		}
-		if len(faults) != 1 || faults[0].Mode != proxyCommitCut || c.proxy.armed() || !armedAtDriver || request != latched.Stream {
-			t.Errorf("H: want one COMMIT cut armed at the writer's driver-level callback, got faults %+v callbacks %+v (request %s)", faults, calls, request)
+		client := raw.LocalAddr().String()
+		// While held, the writer's transaction is in progress and holds Head.
+		heldXIDs, locker := heldWriter(t, label, h, from)
+		record["transactionIdsWhileHeld"], record["headLockerWhileHeld"] = heldXIDs, locker
+		// SO_LINGER 0: closing sends a reset instead of a FIN.
+		if err := raw.SetLinger(0); err != nil {
+			t.Fatal(err)
 		}
-		record["fault"] = "REAL engine fault: TEST-ONLY pgProxy COMMIT cut armed from the writer's driver-level pre-COMMIT callback"
-		record["proxyFaults"], record["callbacks"] = faults, calls
+		record["resetAt"] = time.Now().UTC()
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		latched, resolved := resolvedRequest(t, c.recorder, mark, key, owner.OrdinaryResolved)
+		socket := counter.closedStat(t, client)
+		if !socket.Known || socket.Offered != 0 || socket.Written != 0 {
+			t.Errorf("%s: the server handed %d bytes (%d written) to the reset caller, want none", label, socket.Offered, socket.Written)
+		}
+		record["latchedEvent"], record["resolvedEvent"], record["serverSocket"] = latched, resolved, socket
+		record["client"] = "raw TCP, SO_LINGER 0 reset while its COMMIT is held"
+		c.endedCommit(label, record, from, locker, marks, baseline)
+	case "deadline":
+		const deadlineMs = 1500
+		var pending <-chan asyncCall
+		sent := time.Now()
+	deadlines:
+		for attempt := 1; ; attempt++ {
+			h.renew()
+			from = h.probe.xidMark(t)
+			hold = c.proxy.armCommitHold()
+			mark = c.recorder.Mark()
+			sent = time.Now()
+			pending = h.conn(c.calls).goCall(token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f6 caller ends deadline"}},
+				map[string]any{"project": project, "idempotencyKey": key, "return": "full", "deadlineMs": deadlineMs})
+			select {
+			case <-hold.held:
+				break deadlines
+			case got := <-pending:
+				c.proxy.disarm()
+				if got.err == nil && refusedBeforeCommit(got.call.Reply, true) && attempt < f6MaxAttempts {
+					c.noteRefusedBeforeCommit(label, attempt, got.call, record)
+					continue
+				}
+				t.Fatalf("%s: the create answered without reaching COMMIT: %s %v", label, describe(got.call), got.err)
+			case <-time.After(60 * time.Second):
+				t.Fatalf("%s: the create's COMMIT was never held", label)
+			}
+		}
+		// Nothing releases the hold: the caller's deadline passes during
+		// COMMIT, pgx gives up and the proxy closes the held connection.
+		faulted := await(t, pending)
+		record["answeredAfter"], record["deadlineMs"] = time.Since(sent).String(), deadlineMs
+		unknownOutcome(t, faulted, key, unknownRetryHint)
+		latched, resolved := resolvedRequest(t, c.recorder, mark, key, owner.OrdinaryResolved)
+		record["faulted"], record["latchedEvent"], record["resolvedEvent"] = faulted, latched, resolved
+		// The writer's transaction ended before the resolution began; it is
+		// the one in progress while held (recorded, not asserted here: the
+		// caller's deadline may pass during the probe's queries; the commit
+		// hold's instrument control asserts it).
+		c.endedCommit(label, record, from, 0, marks, baseline)
 	}
+	afterFault := directReadback(t, direct, by, "bead.create", key)
+	if afterFault != before {
+		t.Errorf("%s: the held COMMIT published: before %+v after %+v", label, before, afterFault)
+	}
+	record["readbackAfterFault"] = afterFault
+	c.retryOnce(label, nil, direct, by, token, key, "f6 caller ends "+mode, before, record)
+	if len(c.proxy.faultLog()) != baseline+2 {
+		t.Errorf("%s: the retry was held or faulted too: %+v", label, c.proxy.faultLog()[baseline:])
+	}
+	c.indeterm[label] = record
+}
 
-	// Recovery reopens admission; the retry with the same key commits once.
-	recoverLatch(t, h, c.recorder)
-	h.renew()
-	read, _ := c.retry("H read after recovery", func() wireCall { return h.conn(c.calls).call(latchToken, "f6-latch", "bead.ready", params, meta) })
-	if read.Status != http.StatusOK || read.Reply.Error != nil {
-		t.Errorf("H: a read after recovery: %s", describe(read))
+// endedCommit checks what a caller that ended during its held COMMIT left
+// behind: admission open again without Owner.Recover, the proxy's one hold
+// ended because the client gave up, the writer's transaction aborted before
+// the owner's resolution began (when locker is known, that transaction is
+// the head locker), and only the drain's rolled-back transaction after it.
+func (c *f6Cell) endedCommit(label string, record map[string]any, from, locker uint64, marks <-chan uint64, baseline int) {
+	t, h := c.t, c.h
+	t.Helper()
+	health := readF6Health(t, h.conn(nil))
+	if !health.Serving || health.Latched || !h.owner.Fence().Serving() {
+		t.Errorf("%s: /healthz after the owner's resolution = %+v, fence %+v; want serving with no lasting latch", label, health, h.owner.Fence().Status())
 	}
-	h.renew()
-	retryMark := c.recorder.Mark()
-	retry, attempts := c.retry("H retry after recovery", func() wireCall {
-		return beadCreate(h.conn(c.calls), token, "f6-indeterminate", "f6 indeterminate", key)
-	})
-	bead := createdBead(t, retry)
-	// Only a retry that was itself retried may replay its own first commit;
-	// the direct readback below proves exactly one commit either way.
-	if retry.Reply.Meta.Replayed && attempts == 1 {
-		t.Errorf("H: the retry replayed a receipt: %s", describe(retry))
+	faults := c.proxy.faultLog()[baseline:]
+	if len(faults) != 2 || faults[0].Mode != proxyCommitHold || faults[1].Mode != proxyCommitHoldCut || faults[1].Tag != proxyHoldClientGone ||
+		faults[0].Connection != faults[1].Connection || c.proxy.armed() {
+		t.Errorf("%s: want one COMMIT hold ended because the client gave up, got %+v (armed %v)", label, faults, c.proxy.armed())
 	}
-	afterRetry := directReadback(t, direct, by, "bead.create", key)
-	exists := directBeadExists(t, direct, bead)
-	if !afterRetry.Receipt || afterRetry.Head != before.Head+1 || !exists {
-		t.Errorf("H: the retry did not commit exactly once: before %+v after %+v bead %v", before, afterRetry, exists)
-	}
-	switch c.e.name {
-	case "sqlite":
-		if countKind(c.recorder.Since(retryMark), storeFaultInjected) != 0 || len(fault.fired()) != 1 {
-			t.Errorf("H: the spent simulated fault fired again")
+	resolutionAt := resolutionMark(t, marks)
+	xids := h.probe.xidOutcomes(t, from, resolutionAt)
+	if locker != 0 {
+		lockerAborted(t, label, xids, locker)
+	} else {
+		aborted := 0
+		for _, x := range xids {
+			if x.Status == "aborted" {
+				aborted++
+			}
 		}
-	case "postgres":
-		if len(c.proxy.faultLog()) != baseline+1 {
-			t.Errorf("H: the retry was faulted too: %+v", c.proxy.faultLog())
+		if aborted == 0 {
+			t.Errorf("%s: no transaction ID of the request aborted before its resolution: %+v", label, xids)
 		}
 	}
-	record["readAfterRecover"], record["retry"], record["bead"], record["readbackAfterRetry"], record["retryBeadExists"] = read.Status, retry, bead, afterRetry, exists
-	c.indeterm["H"] = record
+	drained := h.probe.xidOutcomes(t, resolutionAt, h.probe.xidMark(t))
+	drainedOnly(t, label, drained)
+	record["healthAfterResolution"], record["proxyFaults"] = health, faults
+	record["transactionIdsBeforeResolution"], record["transactionIdMarkAtResolution"], record["transactionIdsFromResolution"] = xids, resolutionAt, drained
+	record["recoveredBy"] = "the owner's resolution (no Owner.Recover)"
 }
 
 // ---- B (frame size). Too large ----
