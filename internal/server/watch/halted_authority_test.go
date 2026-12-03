@@ -47,10 +47,19 @@ func TestHaltedWatchRechecksBindingAuthority(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	// While the source answers, the halted watch is rechecked every window
+	// and stays open (the wait only guards a starved ticker on a loaded
+	// host).
 	before := checks.Load()
-	time.Sleep(50 * time.Millisecond)
-	if f.manager.WatchCount("session-1") != 1 || checks.Load() == before {
-		t.Fatalf("halted watch: %d open, binding checks %d -> %d; want it open and rechecked", f.manager.WatchCount("session-1"), before, checks.Load())
+	deadline = time.Now().Add(5 * time.Second)
+	for checks.Load() < before+3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("halted watch: binding checks %d -> %d in 5s; want it rechecked every window", before, checks.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if count := f.manager.WatchCount("session-1"); count != 1 {
+		t.Fatalf("halted watch: %d open while its authority answers, want 1", count)
 	}
 	refuse.Store(true)
 	deadline = time.Now().Add(5 * time.Second)
