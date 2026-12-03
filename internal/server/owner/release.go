@@ -224,7 +224,8 @@ func (o *Owner) admissionRefusal() error {
 // refusals are typed), dispatches into a buffer, and releases a dispatch
 // result only through the publication fence (release). A buffered result
 // that reports an unresolved indeterminate commit is never released: it
-// latches admission. It reads no request bytes itself: the transport
+// latches admission until the owner has resolved the commit
+// (resolveIndeterminate). It reads no request bytes itself: the transport
 // authenticates first and reads the body under its own limits, deadline and
 // concurrency slot.
 func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
@@ -272,20 +273,23 @@ func clientGone(ctx context.Context) bool { return errors.Is(ctx.Err(), context.
 func abandon() { panic(http.ErrAbortHandler) }
 
 // release answers one buffered /rpc/v1 dispatch. A result that reports an
-// unresolved indeterminate commit latches admission (latchIndeterminate) and
-// is replaced by a typed control response (answerIndeterminate). A transport
-// control response (authentication, framing, limits, notifications) carries
-// no dispatch result and is written as is. Any other result is staged,
-// admitted and written through the fence as frame (releaseFrame). Nothing is
-// written to a client that is gone (clientGone): the latch still happens, but
-// the response is abandoned.
+// unresolved indeterminate commit latches admission at once, is resolved on
+// the owner's own context (resolveIndeterminate: drain the native
+// transaction, then reopen when nothing else holds the latch) and is
+// replaced by a typed control response (answerIndeterminate) whose hint
+// tells whether admission is still latched. A transport control response
+// (authentication, framing, limits, notifications) carries no dispatch
+// result and is written as is. Any other result is staged, admitted and
+// written through the fence as frame (releaseFrame). Nothing is written to a
+// client that is gone (clientGone): the latch and its resolution still
+// happen, but the response is abandoned.
 func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *responseBuffer, cell *rpcRequest, frame publication.Frame) {
 	if unresolved, ok := indeterminateCommit(buffer.body.Bytes()); ok {
-		o.latchIndeterminate(frame.Connection, frame.Stream, cell.method(unresolved.id), unresolved.idempotencyKey)
+		latched := o.resolveIndeterminate(ctx, frame.Connection, frame.Stream, cell.method(unresolved.id), unresolved.idempotencyKey)
 		if clientGone(ctx) {
 			abandon()
 		}
-		o.answerIndeterminate(w, unresolved.idempotencyKey)
+		o.answerIndeterminate(w, unresolved.idempotencyKey, latched)
 		return
 	}
 	status := buffer.status
@@ -373,9 +377,16 @@ func (o *Owner) releaseFrame(ctx context.Context, w http.ResponseWriter, header 
 	}
 }
 
-// indeterminateHint is the hint of the control response that replaces a
-// result reporting an unresolved indeterminate commit.
-const indeterminateHint = "commit outcome unknown; owner admission is latched pending reconciliation; retry the same request and idempotency key after recovery"
+// Hints of the control response that replaces a result reporting an
+// unresolved indeterminate commit: indeterminateHint while owner admission
+// is still latched when the owner answers (the resolution could not reopen
+// it, or another cause holds the latch), indeterminateRetryHint once the
+// owner's resolution drained the commit's transaction and admission is open
+// again.
+const (
+	indeterminateHint      = "commit outcome unknown; owner admission is latched pending reconciliation; retry the same request and idempotency key after recovery"
+	indeterminateRetryHint = "commit outcome unknown; retry the same request and idempotency key"
+)
 
 // unresolvedCommit is a response element that reports an unresolved
 // indeterminate commit.
@@ -443,29 +454,24 @@ func unresolvedElement(element json.RawMessage) (unresolvedCommit, bool) {
 	return unresolvedCommit{id: response["id"], idempotencyKey: key}, true
 }
 
-// latchIndeterminate handles a dispatch result that reports an unresolved
-// indeterminate ordinary commit of method. The commit may have published
-// after the fence's pre-COMMIT check, so the owner latches data admission
-// closed (fail closed) until Recover and traces EventIndeterminateLatched.
-// The result itself is never released (answerIndeterminate replaces it).
-func (o *Owner) latchIndeterminate(connection, request, method, key string) {
-	o.fence.Latch("ordinary commit outcome unknown: " + method)
-	o.trace(publication.Event{Kind: EventIndeterminateLatched, Route: RouteRPC, Connection: connection, Stream: request, Method: method, Detail: key})
-}
-
 // answerIndeterminate writes the typed control response that replaces a
-// result with an unresolved indeterminate commit: HTTP 503 and a JSON-RPC
-// busy error (id null) whose details carry the unknown outcome and the
-// commit's idempotency key (omitted when it has none). None of the buffered
-// status, headers or bytes reach the socket.
-func (o *Owner) answerIndeterminate(w http.ResponseWriter, key string) {
+// result with an unresolved indeterminate commit: HTTP 503 and a retryable
+// JSON-RPC busy error (id null) whose details carry the unknown outcome and
+// the commit's idempotency key (omitted when it has none), with the latched
+// hint while owner admission is latched and the retry hint otherwise. None
+// of the buffered status, headers or bytes reach the socket.
+func (o *Owner) answerIndeterminate(w http.ResponseWriter, key string, latched bool) {
 	details := map[string]any{"outcome": "unknown"}
 	if key != "" {
 		details["idempotencyKey"] = key
 	}
+	hint := indeterminateRetryHint
+	if latched {
+		hint = indeterminateHint
+	}
 	o.writeControl(w, http.StatusServiceUnavailable, &model.Error{
 		Message: "commit outcome unknown",
-		Data:    model.ErrorData{Code: "busy", Retryable: true, Hint: indeterminateHint, Details: details},
+		Data:    model.ErrorData{Code: "busy", Retryable: true, Hint: hint, Details: details},
 	})
 }
 

@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
-	"strings"
+	"strconv"
 	"testing"
 	"time"
 
@@ -36,17 +36,24 @@ import (
 //     bead.create window is detected.
 //   - PostgreSQL fault proxy: a COMMIT cut makes bead.create answer the
 //     typed unknown outcome (-32016 busy, outcome unknown, idempotency key)
-//     with exactly one recorded cut, the cut write transaction aborted and
-//     nothing committed (direct readback), and a retry with the same key
-//     commits once; a COMMIT acknowledgement drop commits (a committed
+//     after the owner latched admission, drained the store's Head and
+//     reopened admission (indeterminate_resolved resolved; the retry hint),
+//     with exactly one recorded cut, the cut write transaction aborted
+//     before the resolution began and the drain's own transaction rolled
+//     back, nothing committed (direct readback), and a retry with the same
+//     key commits once; a COMMIT acknowledgement drop commits (a committed
 //     transaction ID, direct readback), the writer resolves its own durable
-//     receipt, and a retry replays it.
-//   - SQLite SIMULATED indeterminate commit: the same typed unknown outcome,
-//     one fault_injected trace event attributed to the request, no
+//     receipt, and a retry replays it; a COMMIT hold keeps the writer's
+//     transaction in progress and holding Head (the meta row's xmax) while
+//     the caller waits, and releasing it aborts that transaction: the
+//     caller gets the same resolved unknown outcome, nothing committed, and
+//     a retry, which the disarmed proxy does not hold, commits once.
+//   - SQLite SIMULATED indeterminate commit: the same resolved typed unknown
+//     outcome, one fault_injected trace event attributed to the request, no
 //     publication-lock open (no BEGIN IMMEDIATE) and no engine write during
-//     the request, nothing committed, a retry commits once; the
-//     exact-surface check accepts the wrapper and rejects a wrapper that
-//     hides optional interfaces.
+//     the request and its resolution, nothing committed, a retry commits
+//     once; the exact-surface check accepts the wrapper and rejects a
+//     wrapper that hides optional interfaces.
 func TestInstrumentControls(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		ev := newEvidence(t, "F6-instrument-controls", e.name)
@@ -83,9 +90,12 @@ func TestInstrumentControls(t *testing.T) {
 			ev.write("xid-boundary", xidBoundaryControls(t, h, recorder, c, reader, creator))
 			ev.write("proxy-commit-cut", proxyCommitCutControls(t, h, recorder, c, proxy))
 			ev.write("proxy-commit-ack-drop", proxyAckDropControls(t, h, recorder, c, proxy))
+			ev.write("proxy-commit-hold", proxyCommitHoldControls(t, h, recorder, c, proxy))
 			ev.note("transaction-ID boundary: first unassigned ID from pg_snapshot_xmax(pg_current_snapshot()) stepped while pg_xact_status answers; unassigned while pg_xact_status raises SQLSTATE 22023; autovacuum off")
 			ev.note("host store through the TEST-ONLY pgProxy; engine probe and readback handles direct")
 			ev.note("commit cut: a committed transaction ID during the cut request is the driver's autocommit lock-placeholder insert (postgres Store.ensureLockKeys, no graph state); the cut write transaction aborted")
+			ev.note("resolution boundary: the TEST-ONLY owner Hooks.Resolving takes a transaction-ID mark when the owner's resolution begins; IDs from it on are the drain's (its Head row lock), which rolls back")
+			ev.note("commit hold: the TEST-ONLY pgProxy holds one COMMIT unforwarded; the head locker is the xmax of plug_postgres.meta read on the probe's direct connection")
 		}
 	})
 }
@@ -432,21 +442,187 @@ func directBeadExists(t *testing.T, store driver.Store, id string) bool {
 	return err == nil && len(records) == 1 && len(records[0].Body) != 0
 }
 
+// The owner's hints of the typed unknown-outcome answer (owner release.go):
+// unknownRetryHint when the owner's resolution reopened admission before it
+// answered, unknownLatchedHint while admission is still latched.
+const (
+	unknownRetryHint   = "commit outcome unknown; retry the same request and idempotency key"
+	unknownLatchedHint = "commit outcome unknown; owner admission is latched pending reconciliation; retry the same request and idempotency key after recovery"
+)
+
 // unknownOutcome asserts the owner's typed answer to an unresolved
-// indeterminate commit: the owner latched admission and answered with a
-// control response (HTTP 503, JSON-RPC error -32016, data.code busy,
-// retryable, data.details.outcome unknown and the request's idempotency key,
-// no result) instead of releasing the buffered response through the fence.
-func unknownOutcome(t *testing.T, call wireCall, key string) {
+// indeterminate commit: a control response (HTTP 503, JSON-RPC error
+// -32016, data.code busy, retryable, data.details.outcome unknown and the
+// request's idempotency key, no result) instead of the buffered response,
+// with exactly hint.
+func unknownOutcome(t *testing.T, call wireCall, key, hint string) {
 	t.Helper()
 	if call.Status != http.StatusServiceUnavailable || call.Reply.Error == nil || len(call.Reply.Result) != 0 {
 		t.Fatalf("want the typed unknown-outcome control response, got %s", describe(call))
 	}
 	details := call.Reply.Error.Data.Details
 	if call.Reply.Error.Code != -32016 || call.Reply.code() != "busy" || !call.Reply.Error.Data.Retryable ||
-		details["outcome"] != "unknown" || details["idempotencyKey"] != key || !strings.Contains(call.Reply.Error.Data.Hint, "latched") {
-		t.Fatalf("want retryable -32016 busy outcome unknown with idempotency key %s and the latched hint, got %s", key, describe(call))
+		details["outcome"] != "unknown" || details["idempotencyKey"] != key || call.Reply.Error.Data.Hint != hint {
+		t.Fatalf("want retryable -32016 busy outcome unknown with idempotency key %s and hint %q, got %s", key, hint, describe(call))
 	}
+}
+
+// resolvedRequest waits for the owner's resolution of the unresolved
+// commit with idempotency key key reported after mark, and returns its
+// indeterminate_latched and indeterminate_resolved events. It requires the
+// resolution's outcome and that the request staged no frame: none of its
+// buffered response reached the fence or the socket. For a resolved outcome
+// the commit's own latch raised the fence's latch (EventLatched before
+// indeterminate_latched) and the fence reported exactly one recovery
+// between the two owner events.
+func resolvedRequest(t *testing.T, recorder *publication.Recorder, mark uint64, key, outcome string) (publication.Event, publication.Event) {
+	t.Helper()
+	var latched, resolved []publication.Event
+	var events []publication.Event
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		events = recorder.Since(mark)
+		latched, resolved = nil, nil
+		for _, event := range events {
+			if event.Source == owner.SourceOwner && event.Kind == owner.EventIndeterminateLatched && event.Detail == key {
+				latched = append(latched, event)
+			}
+		}
+		for _, event := range events {
+			if len(latched) == 1 && event.Source == owner.SourceOwner && event.Kind == owner.EventIndeterminateResolved && event.Stream == latched[0].Stream {
+				resolved = append(resolved, event)
+			}
+		}
+		if len(resolved) != 0 || time.Now().After(deadline) {
+			break
+		}
+	}
+	if len(latched) != 1 || latched[0].Stream == "" || len(resolved) != 1 {
+		t.Fatalf("want one indeterminate_latched and one indeterminate_resolved event for idempotency key %s, got %+v and %+v", key, latched, resolved)
+	}
+	l, r := latched[0], resolved[0]
+	if r.Error != outcome || r.Route != owner.RouteRPC || r.Connection != l.Connection || r.Method != l.Method {
+		t.Fatalf("indeterminate_resolved %+v after %+v; want outcome %s for the same request", r, l, outcome)
+	}
+	for _, event := range events {
+		if event.Source == publication.SourceFence && event.Kind == publication.EventStage && event.Stream == l.Stream {
+			t.Fatalf("the unresolved request %s staged a frame: %+v", l.Stream, event)
+		}
+	}
+	if outcome == owner.OrdinaryResolved {
+		raised, recovered := false, 0
+		for _, event := range events {
+			switch {
+			case event.Source == publication.SourceFence && event.Kind == publication.EventLatched && event.Seq < l.Seq && event.Error == "ordinary commit outcome unknown: "+l.Method:
+				raised = true
+			case event.Source == publication.SourceFence && event.Kind == publication.EventLatchRecovered && l.Seq < event.Seq && event.Seq < r.Seq:
+				recovered++
+			}
+		}
+		if !raised || recovered != 1 {
+			t.Fatalf("resolved commit %s: fence latch raised by it %v, recoveries between its latch and resolution %d; want true and 1", l.Stream, raised, recovered)
+		}
+	}
+	return l, r
+}
+
+// resolutionMarks (TEST-ONLY, PostgreSQL) installs the owner's
+// Hooks.Resolving as a non-blocking probe: at the start of each resolution
+// it takes a transaction-ID mark (xidMarkErr, safe on a server goroutine).
+// IDs below the mark were assigned before the resolution began; IDs from it
+// on include the drain's own transaction (its Head row lock). The hook is
+// removed when the returned function is called.
+func resolutionMarks(h *host) (<-chan uint64, func()) {
+	marks := make(chan uint64, 4)
+	h.hooks.setResolving(func(context.Context) {
+		if n, err := h.probe.xidMarkErr(); err == nil {
+			select {
+			case marks <- n:
+			default:
+			}
+		}
+	})
+	return marks, func() { h.hooks.setResolving(nil) }
+}
+
+// resolutionMark receives the mark of the one resolution after a call.
+func resolutionMark(t *testing.T, marks <-chan uint64) uint64 {
+	t.Helper()
+	select {
+	case n := <-marks:
+		return n
+	case <-time.After(30 * time.Second):
+		t.Fatal("no resolution began")
+		return 0
+	}
+}
+
+// drainedOnly requires that every transaction ID in [from, to) ended
+// aborted and that there is at least one: from a resolution's start, only
+// the owner's drain assigns an ID (its Head row lock) and it rolls back
+// without publishing.
+func drainedOnly(t *testing.T, label string, outcomes []xidOutcome) {
+	t.Helper()
+	if len(outcomes) == 0 {
+		t.Fatalf("%s: the resolution's drain assigned no transaction ID", label)
+	}
+	for _, x := range outcomes {
+		if x.Status != "aborted" {
+			t.Fatalf("%s: transaction %d after the resolution began ended %s, want every one rolled back: %+v", label, x.XID, x.Status, outcomes)
+		}
+	}
+}
+
+// probeXIDStatuses returns pg_xact_status of every transaction ID in
+// [from, to) without waiting for running ones (TEST-ONLY).
+func probeXIDStatuses(t *testing.T, p *engineProbe, from, to uint64) []xidOutcome {
+	t.Helper()
+	if to < from || to-from > 1000 {
+		t.Fatalf("transaction-ID range [%d, %d) is out of bounds", from, to)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out []xidOutcome
+	for n := from; n < to; n++ {
+		status, assigned, err := p.xactStatus(ctx, n)
+		if err != nil || !assigned {
+			t.Fatalf("TEST-ONLY transaction %d status: assigned %v, %v", n, assigned, err)
+		}
+		out = append(out, xidOutcome{XID: n, Status: status})
+	}
+	return out
+}
+
+// headLocker returns the xmax of the PostgreSQL store's meta row, read on
+// the probe's pinned direct connection (an autocommit SELECT: no
+// transaction ID, no lock wait). Every writer takes Head as SELECT ... FOR
+// UPDATE of that row and later updates it, so while a writer's transaction
+// is in progress after Head, the xmax of the row version others see is that
+// writer's transaction ID (32 bits; the fixture cluster is in its first
+// transaction-ID epoch). TEST-ONLY.
+func headLocker(t *testing.T, p *engineProbe) uint64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var xmax string
+	if err := p.conn.QueryRowContext(ctx, "SELECT xmax::text FROM plug_postgres.meta WHERE singleton").Scan(&xmax); err != nil {
+		t.Fatalf("TEST-ONLY meta row xmax: %v", err)
+	}
+	n, err := strconv.ParseUint(xmax, 10, 64)
+	if err != nil {
+		t.Fatalf("TEST-ONLY meta row xmax %q: %v", xmax, err)
+	}
+	return n
+}
+
+// holdsHead reports whether one of statuses is an in-progress transaction
+// whose ID is the meta row's head locker.
+func holdsHead(statuses []xidOutcome, locker uint64) bool {
+	for _, status := range statuses {
+		if status.Status == "in progress" && status.XID&0xffffffff == locker {
+			return true
+		}
+	}
+	return false
 }
 
 // latchedRequest returns the owner's indeterminate_latched event for the
@@ -517,6 +693,10 @@ type faultControl struct {
 	Wrapped         []simulatedWrap         `json:"wrappedTransactions,omitempty"`
 	FaultEvents     []publication.Event     `json:"faultEvents,omitempty"`
 	XIDs            []xidOutcome            `json:"transactionIdsDuringFault,omitempty"`
+	ResolutionMark  uint64                  `json:"transactionIdMarkAtResolution,omitempty"`
+	DrainXIDs       []xidOutcome            `json:"transactionIdsFromResolution,omitempty"`
+	HeldXIDs        []xidOutcome            `json:"transactionIdsWhileHeld,omitempty"`
+	HeadLocker      uint64                  `json:"headLockerWhileHeld,omitempty"`
 	LockOpens       *lockOpens              `json:"lockOpensDuringFault,omitempty"`
 	EngineBefore    *engineSample           `json:"engineBeforeFault,omitempty"`
 	EngineAfter     *engineSample           `json:"engineAfterFault,omitempty"`
@@ -527,7 +707,10 @@ type faultControl struct {
 	AfterRetry      readback                `json:"readbackAfterRetry"`
 	RetryBeadExists bool                    `json:"retryBeadExists"`
 	Latched         publication.Event       `json:"latchedEvent,omitempty"`
-	Recovered       bool                    `json:"recoveredBeforeRetry,omitempty"`
+	Resolved        publication.Event       `json:"resolvedEvent,omitempty"`
+	// ServingAfterFault: admission was open again after the faulted call,
+	// without Owner.Recover.
+	ServingAfterFault bool `json:"servingAfterFault"`
 }
 
 func beadCreate(c *conn, token, label, title, key string) wireCall {
@@ -549,20 +732,31 @@ func proxyCommitCutControls(t *testing.T, h *host, recorder *publication.Recorde
 	baseline := len(proxy.faultLog())
 
 	h.renew()
+	marks, unhook := resolutionMarks(h)
+	defer unhook()
 	from := h.probe.xidMark(t)
 	proxy.armCommitCut()
 	mark := recorder.Mark()
 	out.Faulted = beadCreate(c, token, "f6i-cut", "f6 commit cut", key)
-	unknownOutcome(t, out.Faulted, key)
-	out.Latched = latchedRequest(t, h, recorder, mark, key)
+	// The owner latched, drained the store's Head and reopened admission
+	// before it answered.
+	unknownOutcome(t, out.Faulted, key, unknownRetryHint)
+	out.Latched, out.Resolved = resolvedRequest(t, recorder, mark, key, owner.OrdinaryResolved)
 	out.Request = out.Latched.Stream
+	out.ServingAfterFault = h.owner.Fence().Serving()
+	if !out.ServingAfterFault {
+		t.Fatalf("commit cut: admission is not open after the owner's resolution: %+v", h.owner.Fence().Status())
+	}
 	// The server never received COMMIT: the write transaction ended
-	// aborted and nothing is left in progress. A committed ID in the window
-	// is expected: before the write transaction locks new keys, the
-	// PostgreSQL driver inserts their placeholder lock rows in autocommit on
-	// its separate lock connection (Store.ensureLockKeys); they carry no
-	// graph state (the readback below shows no publication).
-	out.XIDs = h.probe.xidOutcomes(t, from, h.probe.xidMark(t))
+	// aborted before the resolution began, and nothing is left in progress.
+	// A committed ID in the window is expected: before the write
+	// transaction locks new keys, the PostgreSQL driver inserts their
+	// placeholder lock rows in autocommit on its separate lock connection
+	// (Store.ensureLockKeys); they carry no graph state (the readback below
+	// shows no publication). From the resolution's start, only the drain
+	// assigned an ID, and it rolled back.
+	out.ResolutionMark = resolutionMark(t, marks)
+	out.XIDs = h.probe.xidOutcomes(t, from, out.ResolutionMark)
 	aborted := 0
 	for _, x := range out.XIDs {
 		if x.Status == "aborted" {
@@ -570,8 +764,10 @@ func proxyCommitCutControls(t *testing.T, h *host, recorder *publication.Recorde
 		}
 	}
 	if aborted == 0 {
-		t.Fatalf("commit cut: no transaction ID assigned during the request aborted: %+v", out.XIDs)
+		t.Fatalf("commit cut: no transaction ID assigned during the request before its resolution aborted: %+v", out.XIDs)
 	}
+	out.DrainXIDs = h.probe.xidOutcomes(t, out.ResolutionMark, h.probe.xidMark(t))
+	drainedOnly(t, "commit cut", out.DrainXIDs)
 	out.ProxyFaults = proxy.faultLog()[baseline:]
 	if len(out.ProxyFaults) != 1 || out.ProxyFaults[0].Mode != proxyCommitCut || proxy.armed() {
 		t.Fatalf("commit cut: want exactly one recorded cut, got %+v (armed %v)", out.ProxyFaults, proxy.armed())
@@ -581,10 +777,8 @@ func proxyCommitCutControls(t *testing.T, h *host, recorder *publication.Recorde
 		t.Fatalf("commit cut: the cut COMMIT published: before %+v after %+v", out.Before, out.AfterFault)
 	}
 
-	// Recovery reopens admission; the retry with the same key then commits
-	// exactly once.
-	recoverLatch(t, h, recorder)
-	out.Recovered = true
+	// The retry with the same key commits exactly once, without any
+	// operator recovery.
 	h.renew()
 	mark = recorder.Mark()
 	out.Retry = beadCreate(c, token, "f6i-cut", "f6 commit cut", key)
@@ -670,6 +864,143 @@ func proxyAckDropControls(t *testing.T, h *host, recorder *publication.Recorder,
 	return out
 }
 
+// heldCreate arms the TEST-ONLY COMMIT hold and sends one bead.create with
+// key (and _meta.deadlineMs when deadline is positive) until its COMMIT is
+// held. A create refused before its COMMIT with the retryable
+// authz_unavailable (a loaded host) is sent again with the same key on a
+// fresh arm, at most f6MaxAttempts times. It returns the hold, the pending
+// call, the transaction-ID mark and the recorder mark taken before the
+// held attempt.
+func heldCreate(t *testing.T, h *host, recorder *publication.Recorder, proxy *pgProxy, c *conn, token, label, title, key string, deadline int) (*proxyHold, <-chan asyncCall, uint64, uint64) {
+	t.Helper()
+	meta := map[string]any{"project": project, "idempotencyKey": key, "return": "full"}
+	if deadline > 0 {
+		meta["deadlineMs"] = deadline
+	}
+	for attempt := 1; ; attempt++ {
+		h.renew()
+		from := h.probe.xidMark(t)
+		hold := proxy.armCommitHold()
+		mark := recorder.Mark()
+		pending := c.goCall(token, label, "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": title}}, meta)
+		select {
+		case <-hold.held:
+			return hold, pending, from, mark
+		case got := <-pending:
+			proxy.disarm()
+			if got.err == nil && authzUnavailable(got.call) && attempt < f6MaxAttempts {
+				t.Logf("%s: attempt %d refused before COMMIT: %s", label, attempt, describe(got.call))
+				continue
+			}
+			t.Fatalf("%s: the create answered without reaching COMMIT: %s %v", label, describe(got.call), got.err)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s: the create's COMMIT was never held", label)
+		}
+	}
+}
+
+// heldWriter requires that a writer transaction is in progress and holds
+// Head while its COMMIT is held: one in-progress ID since from is the meta
+// row's head locker. It returns the statuses and the locker.
+func heldWriter(t *testing.T, label string, h *host, from uint64) ([]xidOutcome, uint64) {
+	t.Helper()
+	statuses := probeXIDStatuses(t, h.probe, from, h.probe.xidMark(t))
+	locker := headLocker(t, h.probe)
+	if !holdsHead(statuses, locker) {
+		t.Fatalf("%s: no in-progress writer transaction holds Head while its COMMIT is held: locker %d, transactions %+v", label, locker, statuses)
+	}
+	return statuses, locker
+}
+
+// lockerAborted requires that the held writer's transaction (the head
+// locker) ended aborted.
+func lockerAborted(t *testing.T, label string, outcomes []xidOutcome, locker uint64) {
+	t.Helper()
+	for _, x := range outcomes {
+		if x.XID&0xffffffff == locker {
+			if x.Status != "aborted" {
+				t.Fatalf("%s: the held writer's transaction %d ended %s, want aborted", label, x.XID, x.Status)
+			}
+			return
+		}
+	}
+	t.Fatalf("%s: the held writer's transaction (locker %d) is not among %+v", label, locker, outcomes)
+}
+
+// proxyCommitHoldControls proves the TEST-ONLY COMMIT hold. Positive: while
+// the proxy holds a bead.create's COMMIT the caller has no answer and the
+// writer's transaction is in progress holding Head (the meta row's xmax is
+// its ID); releasing the hold closes the connection, the server never
+// receives COMMIT and the transaction aborts before the owner's resolution
+// begins, so the caller gets the resolved typed unknown outcome and nothing
+// is committed. Negative: the disarmed proxy does not hold the retry with
+// the same key, which commits once.
+func proxyCommitHoldControls(t *testing.T, h *host, recorder *publication.Recorder, c *conn, proxy *pgProxy) faultControl {
+	t.Helper()
+	const label = "commit hold"
+	direct := directStore(t, h.e)
+	by := worker("f6i-hold")
+	token := h.issue(by)
+	key := idem("f6i-commit-hold")
+	out := faultControl{Case: "commit-hold", IdempotencyKey: key}
+	out.Before = directReadback(t, direct, by, "bead.create", key)
+	if out.Before.Receipt {
+		t.Fatal("commit hold: a receipt exists before the call")
+	}
+	baseline := len(proxy.faultLog())
+	marks, unhook := resolutionMarks(h)
+	defer unhook()
+	hold, pending, from, mark := heldCreate(t, h, recorder, proxy, c, token, "f6i-hold", "f6 commit hold", key, 0)
+	out.HeldXIDs, out.HeadLocker = heldWriter(t, label, h, from)
+	select {
+	case got := <-pending:
+		t.Fatalf("commit hold: the caller answered while its COMMIT was held: %s %v", describe(got.call), got.err)
+	default:
+	}
+	hold.release()
+	out.Faulted = await(t, pending)
+	unknownOutcome(t, out.Faulted, key, unknownRetryHint)
+	out.Latched, out.Resolved = resolvedRequest(t, recorder, mark, key, owner.OrdinaryResolved)
+	out.Request = out.Latched.Stream
+	out.ServingAfterFault = h.owner.Fence().Serving()
+	if !out.ServingAfterFault {
+		t.Fatalf("commit hold: admission is not open after the owner's resolution: %+v", h.owner.Fence().Status())
+	}
+	out.ResolutionMark = resolutionMark(t, marks)
+	out.XIDs = h.probe.xidOutcomes(t, from, out.ResolutionMark)
+	lockerAborted(t, label, out.XIDs, out.HeadLocker)
+	out.DrainXIDs = h.probe.xidOutcomes(t, out.ResolutionMark, h.probe.xidMark(t))
+	drainedOnly(t, label, out.DrainXIDs)
+	out.ProxyFaults = proxy.faultLog()[baseline:]
+	if len(out.ProxyFaults) != 2 || out.ProxyFaults[0].Mode != proxyCommitHold || out.ProxyFaults[1].Mode != proxyCommitHoldCut ||
+		out.ProxyFaults[1].Tag != proxyHoldReleased || out.ProxyFaults[0].Connection != out.ProxyFaults[1].Connection || proxy.armed() {
+		t.Fatalf("commit hold: want one hold released by the test, got %+v (armed %v)", out.ProxyFaults, proxy.armed())
+	}
+	out.AfterFault = directReadback(t, direct, by, "bead.create", key)
+	if out.AfterFault != out.Before {
+		t.Fatalf("commit hold: the held COMMIT published: before %+v after %+v", out.Before, out.AfterFault)
+	}
+
+	// Negative control: the disarmed proxy does not hold the retry.
+	h.renew()
+	mark = recorder.Mark()
+	out.Retry = beadCreate(c, token, "f6i-hold", "f6 commit hold", key)
+	out.RetryRequest = frameOf(t, recorder, mark, publication.CredentialKey(token)).Stream
+	out.Bead = createdBead(t, out.Retry)
+	if out.Retry.Reply.Meta.Replayed {
+		t.Fatalf("commit hold: the retry replayed a receipt: %s", describe(out.Retry))
+	}
+	out.AfterRetry = directReadback(t, direct, by, "bead.create", key)
+	out.RetryBeadExists = directBeadExists(t, direct, out.Bead)
+	if !out.AfterRetry.Receipt || out.AfterRetry.Head != out.Before.Head+1 || !out.RetryBeadExists {
+		t.Fatalf("commit hold: the retry did not commit exactly once: before %+v after %+v bead %v", out.Before, out.AfterRetry, out.RetryBeadExists)
+	}
+	if len(proxy.faultLog()) != baseline+2 {
+		t.Fatalf("commit hold: the retry was held too: %+v", proxy.faultLog())
+	}
+	return out
+}
+
 // surfaceControl is the evidence of the exact-surface check controls.
 type surfaceControl struct {
 	InnerType           string   `json:"innerType"`
@@ -745,15 +1076,21 @@ func simulatedCommitControls(t *testing.T, h *host, recorder *publication.Record
 	probe.mark("simulated-start")
 	mark := recorder.Mark()
 	out.Faulted = beadCreate(c, token, "f6i-simulated", "f6 simulated commit", key)
-	unknownOutcome(t, out.Faulted, key)
-	out.Latched = latchedRequest(t, h, recorder, mark, key)
+	// The owner latched, drained the store's Head and reopened admission
+	// before it answered.
+	unknownOutcome(t, out.Faulted, key, unknownRetryHint)
+	out.Latched, out.Resolved = resolvedRequest(t, recorder, mark, key, owner.OrdinaryResolved)
+	out.ServingAfterFault = h.owner.Fence().Serving()
+	if !out.ServingAfterFault {
+		t.Fatalf("simulated commit: admission is not open after the owner's resolution: %+v", h.owner.Fence().Status())
+	}
 	probe.mark("simulated-end")
 	after := h.probe.sample(t)
 	stage := out.Latched
 	out.Request = stage.Stream
-	// COMMIT was not performed: the write took the head lock, but nothing
-	// opened the publication gate (no BEGIN IMMEDIATE) and the engine saw
-	// no write.
+	// COMMIT was not performed: the write and the owner's drain took the
+	// head lock, but nothing opened the publication gate (no BEGIN
+	// IMMEDIATE) and the engine saw no write.
 	opens := probe.count("simulated-start", "simulated-end")
 	out.LockOpens, out.EngineBefore, out.EngineAfter = &opens, &before, &after
 	same, diff := h.probe.sameWrites(before, after)
@@ -785,10 +1122,8 @@ func simulatedCommitControls(t *testing.T, h *host, recorder *publication.Record
 		t.Fatalf("simulated commit: something published: before %+v after %+v", out.Before, out.AfterFault)
 	}
 
-	// Recovery reopens admission. The fault is spent: the retry with the
-	// same key commits exactly once.
-	recoverLatch(t, h, recorder)
-	out.Recovered = true
+	// The fault is spent: the retry with the same key commits exactly once,
+	// without any operator recovery.
 	h.renew()
 	mark = recorder.Mark()
 	out.Retry = beadCreate(c, token, "f6i-simulated", "f6 simulated commit", key)

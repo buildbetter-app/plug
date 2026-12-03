@@ -739,18 +739,31 @@ func (t *CommitTicket) LatchEpoch() (uint64, bool) {
 // it. Frames admitted before it are still released, as after a stop.
 // Recover clears it.
 func (f *Fence) Latch(reason string) {
+	f.LatchWithEpoch(reason)
+}
+
+// LatchWithEpoch is Latch that also reports the latch epoch this call set
+// and whether this call raised the latch (data admission was not latched
+// before it), as CommitTicket.LatchEpoch does for Indeterminate. The epoch
+// is read in the same state update that latches, so no other latch can come
+// between them. An owner that later settles this latch's cause may reopen
+// admission with RecoverFrom at that epoch only when this call raised the
+// latch: an earlier latch has a cause of its own. It returns zero and false
+// on a nil fence.
+func (f *Fence) LatchWithEpoch(reason string) (uint64, bool) {
 	if f == nil {
-		return
+		return 0, false
 	}
 	f.state.Lock()
-	first := !f.latched
+	raised := !f.latched
 	f.latched = true
 	f.latchEpoch++
-	term := f.term
+	epoch, term := f.latchEpoch, f.term
 	f.state.Unlock()
-	if first {
+	if raised {
 		f.trace(Event{Kind: EventLatched, Term: term, Error: reason})
 	}
+	return epoch, raised
 }
 
 // EventRecoverRefused reports a recovery that the fence refused under the

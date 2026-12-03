@@ -99,6 +99,15 @@ type Hooks struct {
 	// immediately before dispatch, outside every lock. keys are the stop
 	// keys bound to the request and methods its JSON-RPC method names.
 	AfterAdmission func(ctx context.Context, keys []publication.Key, methods []string)
+	// Resolving (TEST-ONLY) runs when the owner has latched data admission
+	// for a /rpc/v1 result that reports an unresolved indeterminate ordinary
+	// commit and traced EventIndeterminateLatched, immediately before it
+	// resolves the commit (drain, then reopen). ctx is the resolution's own
+	// owner context: it carries the request's trace attribution
+	// (publication.RequestFrom and ConnectionFrom) and no deadline; the
+	// resolution budget starts when the hook returns. A test holds it to
+	// observe the latched window. Production compositions leave it nil.
+	Resolving func(ctx context.Context)
 }
 
 // Config is trusted composition-root state for one owner.
@@ -165,6 +174,9 @@ type Owner struct {
 	sender      floorSender
 	journalSlot slot
 	credentials credentialIssuers
+	// ordinary accounts for the latches of unresolved indeterminate ordinary
+	// commits (resolve.go).
+	ordinary ordinaryLatches
 
 	public  http.Handler
 	trusted http.Handler
