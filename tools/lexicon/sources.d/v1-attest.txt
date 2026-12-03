@@ -20,6 +20,7 @@ internal/core/gateattest/request_test.go
 internal/core/gateattest/storage.go
 internal/core/gateattest/storage_test.go
 internal/core/gateattest/writer.go
+internal/core/gateattest/writer_race_test.go
 internal/core/gateattest/writer_test.go
 internal/integration/v1attest/BUILD.bazel
 internal/integration/v1attest/README.md
@@ -33,6 +34,7 @@ internal/integration/v1attest/fixture_test.go
 internal/integration/v1attest/harness_test.go
 internal/integration/v1attest/host_test.go
 internal/integration/v1attest/ports_test.go
+internal/integration/v1attest/race_test.go
 internal/integration/v1attest/recorder_test.go
 internal/integration/v1attest/refusals_test.go
 internal/integration/v1attest/replay_test.go

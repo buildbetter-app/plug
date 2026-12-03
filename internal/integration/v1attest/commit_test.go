@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,8 +99,10 @@ type terminalWant struct {
 	// must name (live positives for a success, vetoes for a failure).
 	contributors []model.PrincipalRef
 	// presence is set when the terminal submission itself carries the
-	// presence proof it consumes (a settling approval).
-	presence bool
+	// presence proof it consumes (a settling approval); challenge is then
+	// the key of the fixture challenge it must have consumed.
+	presence  bool
+	challenge string
 	// exclusionKeys are the sorted duty keys the decision's author exclusion
 	// compared; nil means the default gate author user:author alone.
 	exclusionKeys []string
@@ -118,9 +121,12 @@ type decisionEntry struct {
 // caller's, one /status patch of the gate from its previous revision with
 // one bead.updated event published under gate.attest; the sealed decision
 // record holds every observation, the per-leaf counts, the author
-// exclusion and the receipt; the tally is settled; and the commit ran
-// behind exactly one fence admission (begin, acquire, committed) whose
-// intent names the earlier contributors it depends on.
+// exclusion and the receipt; the tally is settled; the stored settling
+// observation holds exactly this submission (requireSettlingObservation)
+// and every observation the decision counted is a copy of its stored
+// immutable record; and the commit ran behind exactly one fence admission
+// (begin, acquire, committed) whose intent names the earlier contributors
+// it depends on.
 func (h *host) requireTerminal(t testing.TB, step string, fx *attestFixture, want terminalWant, params object) (gateattest.AttestResult, gateattest.Decision) {
 	t.Helper()
 	result, decision, _ := h.requireTerminalCall(t, step, fx, want, params)
@@ -213,6 +219,10 @@ func (h *host) requireTerminalCall(t testing.TB, step string, fx *attestFixture,
 		t.Fatalf("%s: the tally is not settled on the decision: %+v", step, tally)
 	}
 
+	// The stored settling observation, and every counted observation.
+	h.requireSettlingObservation(t, step, fx, want, params, result, decision, observationKey)
+	h.requireCountedObservations(t, step, decision, tally)
+
 	// One fence admission, naming the contributors the decision relies on.
 	ticket := tickets + 1
 	intent := fx.fence.intent(ticket)
@@ -234,6 +244,141 @@ func (h *host) requireTerminalCall(t testing.TB, step string, fx *attestFixture,
 			step, fx.fence.count()-tickets, ticket, trace, intent.Terminal, contributors, wantContributors)
 	}
 	return result, decision, call
+}
+
+// registeredIdentity is the persisted identity the principals test adapter
+// resolves for by from its current registry record: the Caller its Resolve
+// builds from that record, through Caller.Identity.
+func registeredIdentity(t testing.TB, fx *attestFixture, by model.PrincipalRef) gateattest.Identity {
+	t.Helper()
+	fx.mu.Lock()
+	r, ok := fx.principals[actorKeyOf(by)]
+	fx.mu.Unlock()
+	if !ok {
+		t.Fatalf("%s is not registered in the fixture", actorKeyOf(by))
+	}
+	c := gateattest.Caller{
+		Installation: r.Installation, Issuer: r.Issuer, Subject: r.Subject, Kind: by.Kind, Principal: r.Principal,
+		PrincipalType: r.PrincipalType, Actor: by, SponsorPresent: r.Sponsor != nil, CredentialID: r.CredentialID,
+		CredentialGeneration: r.CredentialGeneration, BindingGeneration: r.BindingGeneration, IssuerGeneration: r.IssuerGeneration,
+		NodeGeneration: r.NodeGeneration, SponsorGeneration: r.SponsorGeneration, SessionGeneration: r.SessionGeneration,
+		ExpiresAt: r.ExpiresAt.UTC(), Active: true,
+	}
+	if r.Sponsor != nil {
+		sponsor := bareRef(*r.Sponsor)
+		c.Sponsor = &sponsor
+	}
+	return c.Identity()
+}
+
+// requireSettlingObservation reads back, as labelled readback, the stored
+// immutable observation of the submission that settled the epoch and
+// requires every member: generation 1; the gate, epoch, statement, arm and
+// actor key; the caller's identity as its registry record resolves; the
+// leaves the public result reported, each counted under the caller's key
+// (V1 collapses to self); adversity exactly for a ci_fail veto; the sealed
+// policy, digest and workload; the hash of exactly the request params; the
+// request's evidence; the submission instant, equal to the result's and to
+// the sealed decision's; the caller's receipt scope; and, for a settling
+// approval, the receipt of exactly the fixture challenge it consumed (its
+// key, binding digest, verifier and confirmation, consumed at the
+// submission instant), or no presence receipt otherwise.
+func (h *host) requireSettlingObservation(t testing.TB, step string, fx *attestFixture, want terminalWant, params object, result gateattest.AttestResult, decision gateattest.Decision, key string) gateattest.Observation {
+	t.Helper()
+	instance := fx.sealed(t, want.gate)
+	o, generation := checkpointReadback(t, h, step+"/observation", key, gateattest.DecodeObservation)
+	raw := marshal(t, params)
+	hash, err := gateattest.RequestHash(raw)
+	check(t, err)
+	meta, _ := params["_meta"].(object)
+	idempotencyKey, _ := meta["idempotencyKey"].(string)
+	parsed, err := gateattest.ParseRequest(raw, idempotencyKey)
+	check(t, err)
+	evidence := append([]gateattest.Evidence{}, parsed.Evidence...)
+	slices.SortFunc(evidence, func(a, b gateattest.Evidence) int { return strings.Compare(a.Kind, b.Kind) })
+	leaves := make([]gateattest.Counted, len(result.Observation.Leaves))
+	for i, leaf := range result.Observation.Leaves {
+		leaves[i] = gateattest.Counted{Leaf: leaf, CountKey: actorKeyOf(want.by)}
+	}
+	identity := registeredIdentity(t, fx, want.by)
+	var problems []string
+	if generation != 1 || o.Gate.ID != want.gate || o.Epoch != 1 || o.Statement != want.statement || o.Arm != gateattest.ArmSelf ||
+		o.ActorKey != actorKeyOf(want.by) {
+		problems = append(problems, "generation, gate, epoch, statement, arm or actor key")
+	}
+	if string(marshal(t, o.Identity)) != string(marshal(t, identity)) {
+		problems = append(problems, "identity")
+	}
+	if len(leaves) == 0 || !reflect.DeepEqual(o.Leaves, leaves) {
+		problems = append(problems, "leaves")
+	}
+	if o.Adverse != (want.statement == gateattest.StatementCIFail) {
+		problems = append(problems, "adverse")
+	}
+	if o.Policy != instance.Policy || o.PolicyDigest != instance.PolicyDigest || o.WorkloadCommitment != instance.WorkloadCommitment {
+		problems = append(problems, "sealed binding")
+	}
+	if o.RequestHash != hash {
+		problems = append(problems, "request hash")
+	}
+	if !slices.Equal(o.Evidence, evidence) {
+		problems = append(problems, "evidence")
+	}
+	if !o.SubmittedAt.Equal(result.Observation.SubmittedAt) || !o.SubmittedAt.Equal(decision.DecidedAt) || result.Decision == nil ||
+		!o.SubmittedAt.Equal(result.Decision.DecidedAt) {
+		problems = append(problems, "submittedAt")
+	}
+	if idempotencyKey != want.key || o.Receipt != (gateattest.ReceiptRef{Method: gateattest.Method, PrincipalKey: principalKey(want.by), IdempotencyKey: want.key}) {
+		problems = append(problems, "receipt ref")
+	}
+	presence := object{"want": want.presence}
+	switch p := o.Presence; {
+	case !want.presence:
+		if p != nil {
+			problems = append(problems, "an unexpected presence receipt")
+		}
+	case want.challenge == "":
+		t.Fatalf("%s: a settling approval names no challenge to read back", step)
+	default:
+		challenge := requireChallengeState(t, h, step+"/challenge", want.challenge, 2, challengeConsumed)
+		presence["challenge"], presence["binding_digest"] = want.challenge, challenge.BindingDigest
+		if p == nil || p.ChallengeKey != want.challenge || p.BindingDigest != challenge.BindingDigest || p.Verifier != challengeVerifier ||
+			!p.ConfirmedAt.Equal(challenge.ConfirmedAt) || challenge.ConsumedAt == nil || !p.ConsumedAt.Equal(*challenge.ConsumedAt) ||
+			!p.ConsumedAt.Equal(o.SubmittedAt) || !p.UserPresent || !p.UserVerified || challenge.Actor != actorKeyOf(want.by) {
+			problems = append(problems, "presence receipt")
+		}
+	}
+	h.rec.readback(t, h.cell, step+"/observation-check", "stored settling observation compared with the request, the registry record, the sealed instance, the result and the decision", object{
+		"key": key, "generation": generation, "actor": o.ActorKey, "statement": o.Statement, "leaves": o.Leaves, "adverse": o.Adverse,
+		"request_hash_matches": o.RequestHash == hash, "evidence": len(o.Evidence), "submitted_at": o.SubmittedAt,
+		"decided_at": decision.DecidedAt, "receipt": o.Receipt, "presence": presence, "problems": problems,
+	})
+	if len(problems) != 0 {
+		t.Fatalf("%s: the stored settling observation differs in %v: %+v", step, problems, o)
+	}
+	return o
+}
+
+// requireCountedObservations requires every observation the sealed
+// decision counted to be, entry for entry, a copy of its stored immutable
+// observation record (identity, leaves and adversity as recorded at
+// submission), and the settled tally to index exactly those entries.
+func (h *host) requireCountedObservations(t testing.TB, step string, decision gateattest.Decision, tally gateattest.Tally) {
+	t.Helper()
+	if len(tally.Entries) != len(decision.Observations) {
+		t.Fatalf("%s: the tally indexes %d observations, the decision counted %d", step, len(tally.Entries), len(decision.Observations))
+	}
+	for i, counted := range decision.Observations {
+		stored, generation := checkpointReadback(t, h, step+"/counted-observation", counted.Key, gateattest.DecodeObservation)
+		if generation != 1 {
+			t.Fatalf("%s: counted observation %d (%s) is at generation %d", step, i, counted.Key, generation)
+		}
+		entry, err := gateattest.EntryOf(stored)
+		check(t, err)
+		if string(marshal(t, entry)) != string(marshal(t, counted.TallyEntry)) || string(marshal(t, entry)) != string(marshal(t, tally.Entries[i])) {
+			t.Fatalf("%s: decision entry %d is not a copy of its stored observation: decision %+v, stored %+v, tally %+v", step, i, counted.TallyEntry, entry, tally.Entries[i])
+		}
+	}
 }
 
 // requirePending runs one gate.attest call that must record a pending

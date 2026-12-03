@@ -466,7 +466,7 @@ func TestAT1Evaluator(t *testing.T) {
 				params, challenge = present(t, "success/a1r-approve", "success-a1r", reviewer(), gate("a1r"))
 				want := success(gate("a1r"), approve, reviewer(), "success-a1r",
 					[]decisionEntry{{ciService(), ciPass, true}, {reviewer(), approve, true}}, leaves, ciService())
-				want.presence = true
+				want.presence, want.challenge = true, challenge
 				second := settle(t, "success/a1r-approve", want, params)
 				requireChallengeState(t, h, "success/a1r-approve/challenge", challenge, 2, challengeConsumed)
 				h.rec.readback(t, h.cell, "success/order", "both submission orders settle the same outcome and per-leaf results", object{
@@ -723,7 +723,7 @@ func TestAT1Evaluator(t *testing.T) {
 				want := success(gate("a10"), approve, reviewer(), "lapsed-a10-reviewer",
 					[]decisionEntry{{reviewer2(), approve, false}, {ciService(), ciPass, true}, {reviewer(), approve, true}},
 					[]gateattest.LeafResult{at1Leaf(human, reviewer()), at1Leaf(verification, ciService()), at1Leaf(veto)}, ciService())
-				want.presence = true
+				want.presence, want.challenge = true, challenge
 				settle(t, step+"/a10-reviewer", want, params)
 				requireChallengeState(t, h, step+"/a10-reviewer/challenge", challenge, 2, challengeConsumed)
 				// 10.2: service:ci2's ci_pass of review-a10c is pending; ci2

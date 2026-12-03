@@ -273,7 +273,7 @@ func TestAT4ReplayCold(t *testing.T) {
 				h.refuse(t, fx, step+"/stale-bearer", refusalCase{refusalWant: refusalWant{status: http.StatusUnauthorized, code: string(gateattest.CodeUnauthenticated)},
 					phase: "transport", suspect: "a write by a request with a key of the closed host"},
 					func() rpcResult {
-						return h.rpc.call(t, h.ctx, h.cell, step+"/stale-bearer", "pre-reopen-bearer", stale, gateattest.Method, p1)
+						return h.exchange(t, step+"/stale-bearer", "pre-reopen-bearer", stale, gateattest.Method, p1)
 					})
 				reread, err := h.eventsDiagnostic(t, step+"/events")
 				if err != nil {

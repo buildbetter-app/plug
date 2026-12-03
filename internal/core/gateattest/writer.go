@@ -70,10 +70,13 @@ func NewWriter(store driver.Store, lease driver.ActiveLease, ports Ports) (*Writ
 // caller's protected resolution, the gate node, the sealed instance, the
 // authority decision, the sealed policy and the epoch's records, runs the
 // ordered refusals, plans the presence consumption and the liveness of
-// earlier positive contributors, and plans the complete lock set. The
+// earlier positive contributors, and plans the complete lock set. A
+// planning refusal is returned only after a fresh read finds no receipt for
+// the call; otherwise the attempt restarts into the replay path. The
 // locked half then locks that set, takes the graph head, samples the clock
 // once and rechecks without reading through the store (V1 forbids store
-// reads inside a write transaction): the transaction's own reads, the
+// reads inside a write transaction): first the call's receipt (a hit
+// restarts into the replay path), then the transaction's own reads, the
 // acquired lock states and commit-time guards on every planned generation.
 // It refuses in a fixed order with nothing published, consumes the presence
 // proof, stages the immutable observation, its exclusive-group claim and
@@ -121,8 +124,25 @@ type call struct {
 // checkCall runs the request shape checks: an authenticated principal, a
 // branch-zero gate ID, a positive epoch, a statement key, unique evidence
 // kinds with SHA-256 digests, a verified_operation presence carrier, no dry
-// run, revision-only expectations, a receipt key and params whose strict
-// decoding is exactly the typed request.
+// run, revision-only expectations on the gate itself, a receipt key without
+// credential-shaped text and params whose strict decoding is exactly the
+// typed request. It reads nothing, so its refusals depend on the request
+// alone.
+//
+// Expectations name the gate only. gate.attest admits a write to the gate
+// (its status, on a terminal decision) and to nothing else, and an
+// expectation discloses its target's pre-image only as part of an admitted
+// write (the base checker requires the write permit on every expectation
+// target). An expectation on any other node, the gate's sealed subject
+// included, is refused here, before any read, with the one hint every
+// other node gets, so a refusal never tells the caller which node is the
+// subject, whether it exists or at which revision.
+//
+// The idempotency key is copied into the observation and decision records,
+// whose encoder refuses credential-shaped text (an API-key token prefix or
+// a bearer marker) so that no credential is ever persisted. Such a key is
+// therefore refused here as invalid params instead of failing every
+// attempt at encoding with an untyped error.
 func checkCall(by model.PrincipalRef, req Request) (*call, error) {
 	actorKey, ok := ActorKey(by)
 	if !ok || by.Validate() != nil || by.Kind == "anonymous" {
@@ -159,12 +179,16 @@ func checkCall(by model.PrincipalRef, req Request) (*call, error) {
 		if e.Revision != nil {
 			revision, err = e.Revision.Uint64()
 		}
-		if e.Revision == nil || err != nil || revision > MaxExactInteger || e.Field != "" || e.Hash != "" || branchZeroNode(e.Ref) != nil {
-			return nil, RefuseInvalidParams("expect takes revision preconditions on the gate and its subject only")
+		if e.Revision == nil || err != nil || revision > MaxExactInteger || e.Field != "" || e.Hash != "" || branchZeroNode(e.Ref) != nil ||
+			e.Ref.ID != req.Gate.ID {
+			return nil, RefuseInvalidParams(expectHint)
 		}
 	}
 	if !ValidIdempotencyKey(req.IdempotencyKey) {
 		return nil, RefuseInvalidParams("an idempotency key of at least 128 bits is required")
+	}
+	if bearerShaped([]byte(req.IdempotencyKey)) {
+		return nil, RefuseInvalidParams(credentialKeyHint)
 	}
 	parsed, err := ParseRequest(req.Params, req.IdempotencyKey)
 	if err != nil {
@@ -179,6 +203,13 @@ func checkCall(by model.PrincipalRef, req Request) (*call, error) {
 	}
 	return &call{by: by, principalKey: actorKey, req: req, gate: normalizeRef(req.Gate), hash: hash, evidence: evidence}, nil
 }
+
+// The request-shape refusal hints of an expectation and of a receipt key.
+// They describe the request only, never stored state.
+const (
+	expectHint        = "expect takes revision preconditions on the gate only"
+	credentialKeyHint = "the idempotency key must not contain credential-shaped text"
+)
 
 // restartable reports the errors that restart an attempt from a fresh
 // snapshot. A typed refusal or an uncertain commit never restarts.
@@ -208,12 +239,42 @@ func (w *Writer) attempt(ctx context.Context, c *call) (AttestOutcome, error) {
 	}
 	p, err := w.plan(ctx, reader, c)
 	if err != nil {
-		return AttestOutcome{}, err
+		return AttestOutcome{}, w.planningRefusal(ctx, c, err)
 	}
 	if err := reader.Close(); err != nil {
 		return AttestOutcome{}, err
 	}
 	return w.publish(ctx, c, p)
+}
+
+// planningRefusal returns a typed refusal of the planning phase only once a
+// fresh snapshot shows the call still has no receipt; any other error
+// passes through unchanged.
+//
+// The call's receipt is read on the pinned planning snapshot, but planning
+// then reads the epoch's records (Storage.Peek) and the presence plan at
+// their latest committed state. An execution of this very request (the
+// same principal, method and key) that commits in between, for example a
+// lost-reply retry overlapping its original, leaves planning looking at its
+// own committed effects: its observation is a duplicate, its decision
+// settled the epoch, its proof is consumed. The receipt and those records
+// publish atomically, so a receipt found now restarts the call into the
+// replay path, which answers exactly as a call that started after that
+// commit: the original result bytes for the same request, and
+// idempotency_key_reused for a changed one.
+func (w *Writer) planningRefusal(ctx context.Context, c *call, err error) error {
+	var refusal *model.Error
+	if !errors.As(err, &refusal) {
+		return err
+	}
+	live, rerr := w.receiptLive(ctx, c)
+	if rerr != nil {
+		return rerr
+	}
+	if live {
+		return fmt.Errorf("%w: the call's receipt was committed while it was planning", ErrStale)
+	}
+	return err
 }
 
 // reader opens a snapshot of the store's current incarnation at its head.
@@ -364,7 +425,6 @@ type plan struct {
 	from    [][]string
 	success map[string]bool
 	keys    callKeys
-	subject model.Ref
 	// epoch is the epoch's records as planning read them; the locked half
 	// guards or compare-and-sets exactly these generations.
 	epoch    epochState
@@ -379,10 +439,11 @@ type plan struct {
 }
 
 // plan resolves and authorizes the caller on the pinned snapshot, binds the
-// sealed policy, checks the expectations, reads the epoch's records, runs
-// the ordered refusals against them, plans the presence consumption and
-// the earlier contributors' liveness, and plans the complete lock set. It
-// is the only phase that reads through the store.
+// sealed policy, checks the gate expectations, reads the epoch's records,
+// runs the ordered refusals against them, plans the presence consumption
+// and the earlier contributors' liveness, and plans the complete lock set.
+// It is the only phase that reads through the store. Its typed refusals are
+// final only after planningRefusal found no receipt for the call.
 func (w *Writer) plan(ctx context.Context, snapshot driver.Reader, c *call) (*plan, error) {
 	now := w.ports.Clock().UTC()
 	caller, err := w.resolve(ctx, c, now)
@@ -396,7 +457,7 @@ func (w *Writer) plan(ctx context.Context, snapshot driver.Reader, c *call) (*pl
 	if auth.node.Unsupported != "" {
 		return nil, refuseUnsupported("this gate node shape cannot be settled by the attestation writer")
 	}
-	p := &plan{incarnation: snapshot.Snapshot().Incarnation, caller: caller, authorized: auth, subject: normalizeRef(auth.instance.Subject)}
+	p := &plan{incarnation: snapshot.Snapshot().Incarnation, caller: caller, authorized: auth}
 	if len(auth.decision.Fence) != 0 {
 		if p.fence, err = snapshot.Observe(ctx, auth.decision.Fence); err != nil {
 			return nil, err
@@ -408,15 +469,7 @@ func (w *Writer) plan(ctx context.Context, snapshot driver.Reader, c *call) (*pl
 	if err := w.bindPolicy(c, p); err != nil {
 		return nil, err
 	}
-	subjectRevision, subjectPresent := model.Revision(""), false
-	if p.expectsSubject(c) {
-		record, found, err := readRecord(ctx, snapshot, p.subject)
-		if err != nil {
-			return nil, err
-		}
-		subjectRevision, subjectPresent = record.Revision, found
-	}
-	if err := checkExpectations(c, p, auth.node.Revision, subjectRevision, subjectPresent); err != nil {
+	if err := checkExpectations(c, auth.node.Revision); err != nil {
 		return nil, err
 	}
 	if p.keys, err = keysOf(c, p.statement); err != nil {
@@ -425,19 +478,7 @@ func (w *Writer) plan(ctx context.Context, snapshot driver.Reader, c *call) (*pl
 	if p.epoch, err = w.readEpoch(ctx, p); err != nil {
 		return nil, err
 	}
-	own, err := epochRefusal(c, p, auth.node, auth.instance, p.epoch)
-	if own {
-		// The observation is this very request's: when its receipt is live
-		// the call restarts into the replay path instead of refusing.
-		live, rerr := w.receiptLive(ctx, c)
-		if rerr != nil {
-			return nil, rerr
-		}
-		if live {
-			return nil, fmt.Errorf("%w: this request's observation was committed concurrently", ErrStale)
-		}
-	}
-	if err != nil {
+	if err := epochRefusal(c, p, auth.node, auth.instance, p.epoch); err != nil {
 		return nil, err
 	}
 	admission, err := admitCaller(c, p, caller, auth.instance, p.epoch.tally)
@@ -560,31 +601,16 @@ func (p *plan) open(status string) bool {
 	return true
 }
 
-func (p *plan) expectsSubject(c *call) bool {
+// checkExpectations requires every revision expectation, each naming the
+// gate (checkCall refused any other node), to hold against the gate
+// record's revision. The gate record is present here, so an expectation of
+// its absence (revision zero) fails.
+func checkExpectations(c *call, gateRevision model.Revision) error {
 	for _, e := range c.req.Expect {
-		if e.Ref.ID == p.subject.ID {
-			return true
+		if e.Ref.ID != c.gate.ID {
+			return RefuseInvalidParams(expectHint)
 		}
-	}
-	return false
-}
-
-// checkExpectations requires every revision expectation to name the gate or
-// its subject and to hold.
-func checkExpectations(c *call, p *plan, gateRevision, subjectRevision model.Revision, subjectPresent bool) error {
-	for _, e := range c.req.Expect {
-		var current model.Revision
-		var present bool
-		switch e.Ref.ID {
-		case c.gate.ID:
-			current, present = gateRevision, true
-		case p.subject.ID:
-			current, present = subjectRevision, subjectPresent
-		default:
-			return RefuseInvalidParams("expect takes revision preconditions on the gate and its subject only")
-		}
-		want := *e.Revision
-		if want.IsZero() && present || !want.IsZero() && (!present || current.String() != want.String()) {
+		if want := *e.Revision; want.IsZero() || gateRevision.String() != want.String() {
 			return RefusePrecondition(ReasonExpectation)
 		}
 	}
@@ -692,31 +718,33 @@ func decodeAt[T interface{ Key() (string, error) }](key string, payload []byte, 
 
 // epochRefusal runs the first ordered refusals on one view of the epoch:
 // the epoch, a settled epoch, a duplicate observation and an exclusive
-// group conflict. It reads nothing. own reports a duplicate whose receipt
-// ref is this very request; the planning phase then asks the receipt store
-// whether the call should replay instead of refusing.
-func epochRefusal(c *call, p *plan, node NodeState, instance gatestate.Instance, s epochState) (own bool, err error) {
+// group conflict. It reads nothing. A refusal caused by this very
+// request's concurrent commit (its own decision or observation) restarts
+// into the replay path through planningRefusal in the planning phase and
+// through the receipt check that opens recheck under the locks.
+func epochRefusal(c *call, p *plan, node NodeState, instance gatestate.Instance, s epochState) error {
 	if instance.Epoch != c.req.Epoch {
-		return false, RefusePrecondition(ReasonEpochMismatch)
+		return RefusePrecondition(ReasonEpochMismatch)
 	}
 	if s.decisionGen != 0 || s.tally != nil && s.tally.Settled || !p.open(node.Status) {
-		return false, RefusePrecondition(ReasonEpochSettled)
+		return RefusePrecondition(ReasonEpochSettled)
 	}
-	if o := s.observation; o != nil {
-		own = o.Receipt.Method == Method && o.Receipt.PrincipalKey == c.principalKey && o.Receipt.IdempotencyKey == c.req.IdempotencyKey
-		return own, RefusePrecondition(ReasonDuplicateObservation)
+	if s.observation != nil {
+		return RefusePrecondition(ReasonDuplicateObservation)
 	}
 	if g := s.group; g != nil {
 		if g.Statement == c.req.Statement {
-			return false, errors.New("gateattest: an exclusive group claim exists without its observation")
+			return errors.New("gateattest: an exclusive group claim exists without its observation")
 		}
-		return false, RefusePrecondition(ReasonExclusiveGroupConflict)
+		return RefusePrecondition(ReasonExclusiveGroupConflict)
 	}
-	return false, nil
+	return nil
 }
 
 // receiptLive reports, through a fresh snapshot opened before any write
-// transaction, whether the call's receipt exists for the same request.
+// transaction, whether the call's receipt scope (principal, method, key)
+// holds a receipt, for this request or a changed one; the replay path then
+// tells the two apart.
 func (w *Writer) receiptLive(ctx context.Context, c *call) (bool, error) {
 	reader, err := w.reader(ctx)
 	if err != nil {
@@ -761,8 +789,8 @@ func admitCaller(c *call, p *plan, caller Caller, instance gatestate.Instance, t
 // gate node transition locks, the sealed instance, the epoch's tally,
 // observation, group and decision keys for update, the presence challenge
 // when a proof is consumed, the caller's facts, the facts of every earlier
-// positive contributor, the authority fence keys and the subject record
-// when an expectation names it.
+// positive contributor and the authority fence keys. Expectations name the
+// gate only, whose record the transition locks already hold.
 func (w *Writer) planLocks(c *call, p *plan) ([]driver.LockRequest, error) {
 	var sets [][]driver.LockRequest
 	add := func(set []driver.LockRequest, err error) error {
@@ -798,13 +826,9 @@ func (w *Writer) planLocks(c *call, p *plan) ([]driver.LockRequest, error) {
 			return nil, err
 		}
 	}
-	fence := make([]driver.LockRequest, 0, len(p.decision.Fence)+1)
+	fence := make([]driver.LockRequest, 0, len(p.decision.Fence))
 	for _, key := range p.decision.Fence {
 		fence = append(fence, driver.LockRequest{Key: key, Mode: driver.LockShare})
-	}
-	if p.expectsSubject(c) {
-		subject := p.subject
-		fence = append(fence, driver.LockRequest{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &subject}, Mode: driver.LockShare})
 	}
 	sets = append(sets, fence)
 	return MergeLocks(sets...)
@@ -876,15 +900,29 @@ type rechecked struct {
 }
 
 // recheck runs under the locks after Head and reads nothing through the
-// store: the authority fence states come from the acquired locks, the gate
-// node, the subject expectation and the call's receipt from the
-// transaction's own reads, and the sealed instance and the caller are
-// guarded at their planned generations. The ordered refusals then run again
-// on the planned epoch records with the rechecked node and caller. The
-// epoch records themselves are guarded or compare-and-set at their planned
+// store: the call's receipt, the gate node and its expectations come from
+// the transaction's own reads, the authority fence states from the
+// acquired locks, and the sealed instance and the caller are guarded at
+// their planned generations. The ordered refusals then run again on the
+// planned epoch records with the rechecked node and caller. The epoch
+// records themselves are guarded or compare-and-set at their planned
 // generations when they are staged, so a change since planning fails the
 // commit and the attempt replans.
+//
+// The receipt is checked first, as attempt reads it first: an execution of
+// this very request that committed after planning (its locks overlap this
+// attempt's, so it can only have committed before they were acquired) has
+// moved the gate, consumed the proof or settled the epoch, and any later
+// check would refuse its own effects. A receipt found here restarts the
+// attempt into the replay path instead.
 func (w *Writer) recheck(ctx context.Context, tx driver.WriteTx, c *call, p *plan, locked map[string]driver.LockState, now time.Time) (rechecked, error) {
+	prior, err := tx.IdempotencyByKey(ctx, c.principalKey, "", Method, c.req.IdempotencyKey)
+	if err != nil {
+		return rechecked{}, err
+	}
+	if prior != nil {
+		return rechecked{}, fmt.Errorf("%w: the call's receipt appeared after planning", ErrStale)
+	}
 	for _, observed := range p.fence {
 		key, err := driver.EncodeLockKey(observed.Key)
 		if err != nil {
@@ -902,16 +940,7 @@ func (w *Writer) recheck(ctx context.Context, tx driver.WriteTx, c *call, p *pla
 	if !found || node.Kind != nodeKind || node.Type != p.node.Type || node.Project != p.node.Project || node.Unsupported != "" {
 		return rechecked{}, fmt.Errorf("%w: the gate node changed after planning", ErrStale)
 	}
-	subjectRevision, subjectPresent := model.Revision(""), false
-	if p.expectsSubject(c) {
-		subject := p.subject
-		state, ok := lockedRecord(locked, subject)
-		if !ok {
-			return rechecked{}, errors.New("gateattest: the subject expectation lock was not acquired")
-		}
-		subjectRevision, subjectPresent = state.Revision, state.Present
-	}
-	if err := checkExpectations(c, p, node.Revision, subjectRevision, subjectPresent); err != nil {
+	if err := checkExpectations(c, node.Revision); err != nil {
 		return rechecked{}, err
 	}
 	if err := w.ports.Instances.Recheck(ctx, tx, c.gate, p.generation); err != nil {
@@ -927,14 +956,7 @@ func (w *Writer) recheck(ctx context.Context, tx driver.WriteTx, c *call, p *pla
 	if !reflect.DeepEqual(caller.Identity(), p.caller.Identity()) {
 		return rechecked{}, fmt.Errorf("%w: the caller's facts changed after planning", ErrStale)
 	}
-	prior, err := tx.IdempotencyByKey(ctx, c.principalKey, "", Method, c.req.IdempotencyKey)
-	if err != nil {
-		return rechecked{}, err
-	}
-	if prior != nil {
-		return rechecked{}, fmt.Errorf("%w: the call's receipt appeared after planning", ErrStale)
-	}
-	if _, err := epochRefusal(c, p, node, p.instance, p.epoch); err != nil {
+	if err := epochRefusal(c, p, node, p.instance, p.epoch); err != nil {
 		return rechecked{}, err
 	}
 	admission, err := admitCaller(c, p, caller, p.instance, p.epoch.tally)
@@ -1220,15 +1242,6 @@ func lockedStates(states []driver.LockState) (map[string]driver.LockState, error
 		out[key] = state
 	}
 	return out, nil
-}
-
-func lockedRecord(locked map[string]driver.LockState, ref model.Ref) (driver.LockState, bool) {
-	key, err := driver.EncodeLockKey(driver.LockKey{Kind: driver.LockRecord, Ref: &ref})
-	if err != nil {
-		return driver.LockState{}, false
-	}
-	state, ok := locked[key]
-	return state, ok
 }
 
 // admissionCheck is the publication fence callback of one commit. The

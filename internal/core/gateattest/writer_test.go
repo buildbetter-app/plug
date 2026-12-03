@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/api/wire"
 	"github.com/buildbetter-app/plugs/internal/core/gatestate"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	serverevents "github.com/buildbetter-app/plugs/internal/server/events"
@@ -246,18 +247,21 @@ func (p *testPresence) Consume(ctx context.Context, tx driver.WriteTx, plan Pres
 type testPermit struct{ actor, gateType, project, statement, issuer string }
 
 // testAuthority permits exactly the listed tuples, shows the gate to the
-// listed actors and fences every answer on the listed lock keys.
+// listed actors and fences every answer on the listed lock keys. It counts
+// the decisions it was asked for.
 type testAuthority struct {
-	mu      sync.Mutex
-	visible map[string]bool
-	permits map[testPermit]bool
-	fence   []driver.LockKey
+	mu        sync.Mutex
+	visible   map[string]bool
+	permits   map[testPermit]bool
+	fence     []driver.LockKey
+	decisions int
 }
 
 func (a *testAuthority) Decide(_ context.Context, _ driver.Reader, by model.PrincipalRef, target AttestTarget) (AuthorityDecision, error) {
 	key, _ := ActorKey(by)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.decisions++
 	permit := a.permits[testPermit{key, target.GateType, target.Project, target.Statement, target.Issuer}]
 	return AuthorityDecision{Permit: permit, Visible: a.visible[key], Fence: slices.Clone(a.fence), Chain: []string{}}, nil
 }
@@ -266,6 +270,13 @@ func (a *testAuthority) set(p testPermit, permit bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.permits[p] = permit
+}
+
+// asked returns the number of decisions made so far.
+func (a *testAuthority) asked() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.decisions
 }
 
 // testFence records the admission lifecycle per ticket ("<n>:<event>"),
@@ -1322,6 +1333,137 @@ func TestWriterNew(t *testing.T) {
 	}
 }
 
+// settling is the expected settling submission of one gate epoch: the
+// caller, the exact request (its params and key), the leaves its
+// observation counts and, for a present approval, the challenge it
+// consumed.
+type settling struct {
+	actor     model.PrincipalRef
+	args      attestArgs
+	key       string
+	leaves    []Counted
+	challenge string
+}
+
+// requireSettlingObservation decodes, as labelled readback, the stored
+// observation of the submission that settled a gate epoch and requires
+// every member: the gate, epoch, statement, arm and actor key; the
+// caller's registered identity; the leaves the result reported, with
+// their counted keys; adversity exactly for a veto statement; the sealed
+// binding; the hash of exactly the request params; the request's
+// evidence; the submission instant, equal to the result's and to the
+// decision's; the call's receipt scope; and, for a present approval, the
+// receipt of the consumed challenge (bound to this request, consumed at
+// the submission instant), or no presence receipt otherwise. It then
+// requires every observation the sealed decision counted to equal, entry
+// for entry, the stored immutable observation under its key, and the
+// settled tally to index exactly those entries.
+func (f *writerFixture) requireSettlingObservation(t *testing.T, label string, want settling, result AttestResult, decision Decision) Observation {
+	t.Helper()
+	gateID := want.args.gate
+	gate := testNode(gateID)
+	instance, ok := f.gates[gateID]
+	if !ok {
+		t.Fatalf("%s: gate %s was not sealed by the fixture", label, gateID)
+	}
+	actorKey, _ := ActorKey(want.actor)
+	key := keyOf(ObservationKey(gate, 1, actorKey, want.args.statement))
+	if result.Observation.Key != key || result.Decision == nil {
+		t.Fatalf("%s: the result names observation %q (decision %v), want %q and a decision", label, result.Observation.Key, result.Decision != nil, key)
+	}
+	cp := f.h.peek(t, key)
+	o, err := DecodeObservation(cp.Payload)
+	if err != nil || cp.Generation != 1 {
+		t.Fatalf("%s: settling observation readback generation %d: %v", label, cp.Generation, err)
+	}
+	f.principals.mu.Lock()
+	caller, registered := f.principals.callers[actorKey]
+	f.principals.mu.Unlock()
+	if !registered {
+		t.Fatalf("%s: %s is not registered", label, actorKey)
+	}
+	req := f.request(t, want.args, want.key)
+	hash, err := RequestHash(req.Params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := append([]Evidence{}, req.Evidence...)
+	slices.SortFunc(evidence, func(a, b Evidence) int { return strings.Compare(a.Kind, b.Kind) })
+	leaves := make([]string, len(o.Leaves))
+	for i, c := range o.Leaves {
+		leaves[i] = c.Leaf
+	}
+	var problems []string
+	if o.Gate.ID != gateID || o.Epoch != 1 || o.Statement != want.args.statement || o.Arm != ArmSelf || o.ActorKey != actorKey {
+		problems = append(problems, "gate, epoch, statement, arm or actor key")
+	}
+	if !bytes.Equal(mustJSON(t, o.Identity), mustJSON(t, caller.Identity().normalized())) {
+		problems = append(problems, "identity")
+	}
+	if !reflect.DeepEqual(o.Leaves, want.leaves) || !slices.Equal(leaves, result.Observation.Leaves) {
+		problems = append(problems, "leaves")
+	}
+	if o.Adverse != (want.args.statement == StatementCIFail) {
+		problems = append(problems, "adverse")
+	}
+	if o.Policy != instance.Policy || o.PolicyDigest != instance.PolicyDigest || o.WorkloadCommitment != instance.WorkloadCommitment {
+		problems = append(problems, "sealed binding")
+	}
+	if o.RequestHash != hash {
+		problems = append(problems, "request hash")
+	}
+	if !slices.Equal(o.Evidence, evidence) {
+		problems = append(problems, "evidence")
+	}
+	if !o.SubmittedAt.Equal(result.Observation.SubmittedAt) || !o.SubmittedAt.Equal(decision.DecidedAt) || !o.SubmittedAt.Equal(result.Decision.DecidedAt) {
+		problems = append(problems, "submittedAt")
+	}
+	if o.Receipt != (ReceiptRef{Method: Method, PrincipalKey: actorKey, IdempotencyKey: want.key}) {
+		problems = append(problems, "receipt ref")
+	}
+	switch p := o.Presence; {
+	case want.challenge == "" && p != nil:
+		problems = append(problems, "an unexpected presence receipt")
+	case want.challenge != "":
+		challenge := f.presence.challenges[want.challenge]
+		if p == nil || p.ChallengeKey != challengeKey(want.challenge) || p.BindingDigest != Frame(actorKey, want.args.statement, want.key) ||
+			p.Verifier != "gateattest-unit-test" || !p.ConfirmedAt.Equal(challenge.confirmed) || !p.ConsumedAt.Equal(o.SubmittedAt) ||
+			!p.UserPresent || !p.UserVerified || !result.Observation.Presence {
+			problems = append(problems, "presence receipt")
+		}
+		if consumed := f.h.peek(t, challengeKey(want.challenge)); consumed.Generation != 1 {
+			problems = append(problems, fmt.Sprintf("challenge consumption (generation %d)", consumed.Generation))
+		}
+	}
+	if len(problems) != 0 {
+		t.Fatalf("%s: the stored settling observation differs in %v: %+v", label, problems, o)
+	}
+
+	// The decision's counted observations are the stored immutable records.
+	tally, err := DecodeTally(f.h.peek(t, keyOf(TallyKey(gate, 1))).Payload)
+	if err != nil || len(tally.Entries) != len(decision.Observations) {
+		t.Fatalf("%s: settled tally %+v %v", label, tally, err)
+	}
+	for i, counted := range decision.Observations {
+		cp := f.h.peek(t, counted.Key)
+		stored, err := DecodeObservation(cp.Payload)
+		if err != nil || cp.Generation != 1 {
+			t.Fatalf("%s: observation %d (%s) readback generation %d: %v", label, i, counted.Key, cp.Generation, err)
+		}
+		entry, err := EntryOf(stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(mustJSON(t, entry), mustJSON(t, counted.TallyEntry)) || !bytes.Equal(mustJSON(t, entry), mustJSON(t, tally.Entries[i])) {
+			t.Fatalf("%s: decision entry %d does not copy its stored observation: %+v vs %+v (tally %+v)", label, i, counted.TallyEntry, entry, tally.Entries[i])
+		}
+	}
+	if last := decision.Observations[len(decision.Observations)-1]; last.Key != key {
+		t.Fatalf("%s: the decision's last observation is %s, want the settling %s", label, last.Key, key)
+	}
+	return o
+}
+
 // TestWriterSmoke runs the writer end to end on both engines: a pending
 // ci_pass leaves the head unchanged and its observation readable; the same
 // request replays the original bytes; a changed request under the same key
@@ -1434,6 +1576,11 @@ func TestWriterSmoke(t *testing.T) {
 			decision.Receipt != (ReceiptRef{Method, "user:reviewer", approveKey}) {
 			t.Fatalf("decision readback %+v", decision)
 		}
+		settlingArgs := attestArgs{gate: "review-1", statement: StatementApprove, challenge: challenge}
+		if o := f.requireSettlingObservation(t, "settling approval", settling{actor: testReviewer, args: settlingArgs, key: approveKey,
+			leaves: []Counted{{Leaf: LeafHumanApproval, CountKey: "user:reviewer"}}, challenge: challenge}, final, decision); !o.SubmittedAt.Equal(now) {
+			t.Fatalf("the settling observation was submitted at %s, want %s", o.SubmittedAt, now)
+		}
 		tally, err = DecodeTally(h.peek(t, tallyKey).Payload)
 		if err != nil || !tally.Settled || tally.DecisionKey != decisionKey || len(tally.Entries) != 2 {
 			t.Fatalf("settled tally %+v %v", tally, err)
@@ -1481,9 +1628,10 @@ func TestWriterSmoke(t *testing.T) {
 // pending ci_pass, the gate node's transition locks, the sealed instance
 // (share), the epoch's tally, observation, exclusive-group and decision keys
 // (update), the caller's facts and the authority fence (share); for the
-// terminal approval, additionally the presence challenge (update), the
-// earlier positive contributor's facts (share) and the subject record named
-// by an expectation (share), and no group key.
+// terminal approval carrying a revision expectation on the gate,
+// additionally the presence challenge (update) and the earlier positive
+// contributor's facts (share), no group key and nothing for the
+// expectation beyond the gate record the transition already locks.
 func TestWriterLockSet(t *testing.T) {
 	forEngines(t, func(t *testing.T, h *testHost) {
 		f := newWriterFixture(t, h)
@@ -1547,11 +1695,10 @@ func TestWriterLockSet(t *testing.T) {
 
 		approveKey := testKey("locks/approve")
 		challenge := f.challenge(testReviewer, StatementApprove, approveKey)
-		subject := testNode("release-1")
-		release := f.gates["review-1"].CreationRevision
+		reviewRevision := h.records(t, gate).Revision
 		mark = f.audit.mark()
 		_, result := f.mustAttest(t, testReviewer, attestArgs{gate: "review-1", statement: StatementApprove, challenge: challenge,
-			expect: []any{map[string]any{"ref": map[string]string{"id": "release-1"}, "revision": json.RawMessage(release.String())}}}, approveKey)
+			expect: []any{map[string]any{"ref": map[string]string{"id": "review-1"}, "revision": json.RawMessage(reviewRevision.String())}}}, approveKey)
 		if result.Decision == nil || result.Decision.Outcome != OutcomeSuccess {
 			t.Fatalf("the approval did not settle: %+v", result)
 		}
@@ -1562,8 +1709,8 @@ func TestWriterLockSet(t *testing.T) {
 		check("terminal approve", txs[0], merge(nodeLocks, instanceLocks,
 			[]driver.LockRequest{update(TallyKey(gate, 1)), update(ObservationKey(gate, 1, "user:reviewer", StatementApprove)),
 				update(DecisionKey(gate, 1)), factLockOf(challengeKey(challenge), driver.LockUpdate),
-				factLockOf(principalFact("user:reviewer"), driver.LockShare), factLockOf(principalFact("service:ci"), driver.LockShare),
-				{Key: driver.LockKey{Kind: driver.LockRecord, Ref: &subject}, Mode: driver.LockShare}}, fenceShare), "Commit")
+				factLockOf(principalFact("user:reviewer"), driver.LockShare), factLockOf(principalFact("service:ci"), driver.LockShare)},
+			fenceShare), "Commit")
 		for _, l := range txs[0].locks {
 			if l.Key.Kind == driver.LockRecord && l.Key.Ref.ID == "review-1" && l.Mode != driver.LockUpdate {
 				t.Errorf("the gate record is locked %s, want update", l.Mode)
@@ -1683,6 +1830,13 @@ func TestWriterCommitShapes(t *testing.T) {
 				t.Fatalf("exactly one changeset with one change and one event: %d %v", len(sets), err)
 			}
 		})
+		decision, err := DecodeDecision(h.peek(t, keyOf(DecisionKey(gate, 1))).Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.requireSettlingObservation(t, "terminal approval", settling{actor: testReviewer,
+			args: attestArgs{gate: "review-1", statement: StatementApprove, challenge: challenge}, key: approveKey,
+			leaves: []Counted{{Leaf: LeafHumanApproval, CountKey: "user:reviewer"}}, challenge: challenge}, result, decision)
 	})
 }
 
@@ -1708,6 +1862,8 @@ type writerRefusal struct {
 	setup  func(t *testing.T, f *writerFixture, key string) attestArgs
 	want   Refusal
 	locked bool
+	// key overrides the case's derived idempotency key.
+	key string
 }
 
 func gateArgs(gate, statement string) func(*testing.T, *writerFixture, string) attestArgs {
@@ -1775,7 +1931,18 @@ func TestWriterRefusalsPublishNothing(t *testing.T) {
 			}, want: Refusal{Code: CodePreconditionFailed, Reason: ReasonExpectation}},
 			{name: "expectation on another node", actor: testCI, setup: func(*testing.T, *writerFixture, string) attestArgs {
 				return attestArgs{gate: "review-1", statement: StatementCIPass, expect: []any{map[string]any{"ref": map[string]string{"id": "release-2"}, "revision": 1}}}
-			}, want: Refusal{Code: CodeInvalidParams}},
+			}, want: Refusal{Code: CodeInvalidParams, Hint: expectHint}},
+			{name: "expectation on the gate's subject", actor: testCI, setup: func(_ *testing.T, f *writerFixture, _ string) attestArgs {
+				release := f.gates["review-1"].CreationRevision
+				return attestArgs{gate: "review-1", statement: StatementCIPass, expect: []any{map[string]any{"ref": map[string]string{"id": "release-1"}, "revision": json.RawMessage(release.String())}}}
+			}, want: Refusal{Code: CodeInvalidParams, Hint: expectHint}},
+			{name: "expectation on an unknown node", actor: testCI, setup: func(*testing.T, *writerFixture, string) attestArgs {
+				return attestArgs{gate: "review-1", statement: StatementCIPass, expect: []any{map[string]any{"ref": map[string]string{"id": "release-missing"}, "revision": 1}}}
+			}, want: Refusal{Code: CodeInvalidParams, Hint: expectHint}},
+			{name: "credential-shaped idempotency key", actor: testCI, setup: gateArgs("review-1", StatementCIPass),
+				key: "plg_k_AAAAAAAAAAAAAAAAAAAAAA", want: Refusal{Code: CodeInvalidParams, Hint: credentialKeyHint}},
+			{name: "credential-shaped idempotency key, upper case", actor: testCI, setup: gateArgs("review-1", StatementCIPass),
+				key: "PLG_K_AAAAAAAAAAAAAAAAAAAAAA", want: Refusal{Code: CodeInvalidParams, Hint: credentialKeyHint}},
 			{name: "epoch mismatch", actor: testCI, setup: func(*testing.T, *writerFixture, string) attestArgs {
 				return attestArgs{gate: "review-1", epoch: 2, statement: StatementCIPass}
 			}, want: Refusal{Code: CodePreconditionFailed, Reason: ReasonEpochMismatch}},
@@ -1840,6 +2007,9 @@ func TestWriterRefusalsPublishNothing(t *testing.T) {
 			if c.want.Code == CodeIdempotencyKeyReused {
 				key = ciKey2
 			}
+			if c.key != "" {
+				key = c.key
+			}
 			args := c.setup(t, f, key)
 			if principalKey, ok := ActorKey(c.actor); ok {
 				f.scopes[principalKey+" "+key] = [2]string{principalKey, key}
@@ -1849,7 +2019,7 @@ func TestWriterRefusalsPublishNothing(t *testing.T) {
 			tickets := f.fence.count()
 			_, err := f.attest(t, c.actor, args, key)
 			got, ok := RefusalOf(err)
-			if !ok || !sameRefusal(got, c.want) {
+			if !ok || !sameRefusal(got, c.want) || c.want.Hint != "" && got.Hint != c.want.Hint {
 				t.Errorf("%s: %v, want %+v", c.name, err, c.want)
 				continue
 			}
@@ -1864,6 +2034,126 @@ func TestWriterRefusalsPublishNothing(t *testing.T) {
 			if f.fence.count() != tickets {
 				t.Errorf("%s: a refusal began a fence admission", c.name)
 			}
+		}
+	})
+}
+
+// TestWriterExpectGateOnly proves a revision expectation can name the gate
+// only, and that one on any other node is refused from the request alone:
+// after service:ci's own pending ci_pass on review-1, the same caller (who
+// holds the attest permit but no permit on any release) sends expectations
+// on the gate's sealed subject at its exact revision and at a wrong one, on
+// another release and on an unknown ID. Every probe is invalid_params with
+// the one expectation hint, identical across the four, refused before the
+// authority port is consulted and before any write transaction, and
+// publishes nothing, so the refusals tell nothing about which node is the
+// subject, whether it exists or its revision. Controls: an expectation on
+// the gate at its revision reaches the epoch refusals (duplicate
+// observation), and at another revision is precondition_failed/expectation.
+func TestWriterExpectGateOnly(t *testing.T) {
+	forEngines(t, func(t *testing.T, h *testHost) {
+		f := newWriterFixture(t, h)
+		f.seedGate(t, "2", nil)
+		args := attestArgs{gate: "review-1", statement: StatementCIPass}
+		f.mustAttest(t, testCI, args, testKey("expect/first"))
+		release := f.gates["review-1"].CreationRevision
+		review := h.records(t, testNode("review-1")).Revision
+		expectOn := func(id string, revision string) attestArgs {
+			a := args
+			a.expect = []any{map[string]any{"ref": map[string]string{"id": id}, "revision": json.RawMessage(revision)}}
+			return a
+		}
+		probes := []struct {
+			name string
+			args attestArgs
+		}{
+			{"subject at its revision", expectOn("release-1", release.String())},
+			{"subject at another revision", expectOn("release-1", "999")},
+			{"another release", expectOn("release-2", f.gates["review-2"].CreationRevision.String())},
+			{"unknown node", expectOn("release-missing", "1")},
+		}
+		var first Refusal
+		for i, probe := range probes {
+			key := testKey("expect/" + probe.name)
+			f.scopes["service:ci "+key] = [2]string{"service:ci", key}
+			before := f.image(t)
+			mark := f.audit.mark()
+			asked := f.authority.asked()
+			_, err := f.attest(t, testCI, probe.args, key)
+			got := refusalOf(t, err)
+			if got != (Refusal{Code: CodeInvalidParams, Hint: expectHint}) {
+				t.Errorf("%s: %+v, want invalid_params with the expectation hint", probe.name, got)
+			}
+			if i == 0 {
+				first = got
+			} else if got != first {
+				t.Errorf("%s: the refusal %+v is distinguishable from %+v", probe.name, got, first)
+			}
+			if n := f.authority.asked() - asked; n != 0 {
+				t.Errorf("%s: the authority port was asked %d times before the refusal", probe.name, n)
+			}
+			if txs := f.audit.since(mark); len(txs) != 0 {
+				t.Errorf("%s: the refusal opened %d write transactions", probe.name, len(txs))
+			}
+			f.assertUnchanged(t, before, probe.name)
+		}
+
+		key := testKey("expect/gate at its revision")
+		if _, err := f.attest(t, testCI, expectOn("review-1", review.String()), key); !sameRefusal(refusalOf(t, err),
+			Refusal{Code: CodePreconditionFailed, Reason: ReasonDuplicateObservation}) {
+			t.Errorf("an expectation on the gate at its revision: %v, want duplicate_observation", err)
+		}
+		key = testKey("expect/gate at another revision")
+		if _, err := f.attest(t, testCI, expectOn("review-1", "999"), key); !sameRefusal(refusalOf(t, err),
+			Refusal{Code: CodePreconditionFailed, Reason: ReasonExpectation}) {
+			t.Errorf("an expectation on the gate at another revision: %v, want expectation", err)
+		}
+	})
+}
+
+// TestWriterCredentialShapedKey proves an idempotency key that both the
+// pipeline's key rule and the wire accept, but that carries an API-key
+// token prefix in any letter case, is refused as invalid_params before any
+// read and publishes nothing, while the record encoder keeps refusing such
+// text as defence in depth; a key one character away is accepted and
+// recorded.
+func TestWriterCredentialShapedKey(t *testing.T) {
+	for _, key := range []string{"plg_k_AAAAAAAAAAAAAAAAAAAAAA", "PLG_K_AAAAAAAAAAAAAAAAAAAAAA", "AAAAplg_k_AAAAAAAAAAAAAAAAAA"} {
+		if !ValidIdempotencyKey(key) {
+			t.Fatalf("precondition: the pipeline key rule refuses %q", key)
+		}
+		if err := wire.ValidateIdempotencyKey(key); err != nil {
+			t.Fatalf("precondition: the wire refuses %q: %v", key, err)
+		}
+	}
+	forEngines(t, func(t *testing.T, h *testHost) {
+		f := newWriterFixture(t, h)
+		args := attestArgs{gate: "review-1", statement: StatementCIPass}
+		for _, key := range []string{"plg_k_AAAAAAAAAAAAAAAAAAAAAA", "PLG_K_AAAAAAAAAAAAAAAAAAAAAA", "AAAAplg_k_AAAAAAAAAAAAAAAAAA"} {
+			f.scopes["service:ci "+key] = [2]string{"service:ci", key}
+			before := f.image(t)
+			mark := f.audit.mark()
+			asked, tickets := f.authority.asked(), f.fence.count()
+			_, err := f.attest(t, testCI, args, key)
+			if got := refusalOf(t, err); got != (Refusal{Code: CodeInvalidParams, Hint: credentialKeyHint}) {
+				t.Errorf("key %d: %+v, want invalid_params with the credential hint", len(key), got)
+			}
+			if f.authority.asked() != asked || f.fence.count() != tickets || len(f.audit.since(mark)) != 0 {
+				t.Errorf("a credential-shaped key reached the authority, the fence or a write transaction")
+			}
+			f.assertUnchanged(t, before, "a credential-shaped key")
+		}
+		control := "plg_x_AAAAAAAAAAAAAAAAAAAAAA"
+		if _, result := f.mustAttest(t, testCI, args, control); result.Status != StatusPending {
+			t.Fatalf("the control key: %+v", result)
+		}
+		o, err := DecodeObservation(h.peek(t, keyOf(ObservationKey(testNode("review-1"), 1, "service:ci", StatementCIPass))).Payload)
+		if err != nil || o.Receipt.IdempotencyKey != control {
+			t.Fatalf("the control key's observation %+v %v", o, err)
+		}
+		o.Receipt.IdempotencyKey = "plg_k_AAAAAAAAAAAAAAAAAAAAAA"
+		if _, err := EncodeObservation(o); !errors.Is(err, ErrInvalidRecord) {
+			t.Fatalf("the record encoder accepted a credential-shaped receipt key: %v", err)
 		}
 	})
 }

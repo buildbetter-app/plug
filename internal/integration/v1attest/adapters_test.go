@@ -24,6 +24,9 @@ type attestFixture struct {
 	clock   *fixtureClock
 	permits *permitTuples
 	fence   *admissionFence
+	// races is the AT4-replay-race window hook; nil (no hook, no wrapper)
+	// on every other cell.
+	races *raceHooks
 
 	mu         sync.Mutex
 	ext        *authzrpc.AttestExtension
@@ -62,7 +65,10 @@ func (fx *attestFixture) writer() *gateattest.Writer {
 // ports is the AttestPortsFactory: test adapters for principals, presence,
 // the attest permit, the fence, sealed instances and the clock; the real
 // fixed chain for visibility; and the production policy registry, gate node
-// and checkpoint storage over the host's own store and ontology.
+// and checkpoint storage over the host's own store and ontology. On the
+// AT4-replay-race cell only, the checkpoint storage sits behind a labelled
+// pass-through (raceStorage) that forwards every call unchanged and can
+// hold one armed Peek in its race window.
 func (fx *attestFixture) ports(b *authzrpc.HostBinding) (gateattest.Ports, error) {
 	if b == nil || b.Checker == nil || b.Ontology == nil {
 		return gateattest.Ports{}, errors.New("attest fixture: the host binding lacks its checker or ontology")
@@ -71,9 +77,13 @@ func (fx *attestFixture) ports(b *authzrpc.HostBinding) (gateattest.Ports, error
 	if !ok {
 		return gateattest.Ports{}, driver.ErrUnsupported
 	}
-	storage, err := gateattest.NewCheckpointStorage(b.Store)
+	production, err := gateattest.NewCheckpointStorage(b.Store)
 	if err != nil {
 		return gateattest.Ports{}, err
+	}
+	var storage gateattest.Storage = production
+	if fx.races != nil {
+		storage = &raceStorage{Storage: production, races: fx.races}
 	}
 	acl, err := aclFence(b.Namespace)
 	if err != nil {
@@ -83,7 +93,7 @@ func (fx *attestFixture) ports(b *authzrpc.HostBinding) (gateattest.Ports, error
 	fx.binds++
 	fx.mu.Unlock()
 	return gateattest.Ports{
-		Principals: &fixturePrincipals{store: checkpoints},
+		Principals: &fixturePrincipals{store: checkpoints, races: fx.races},
 		Presence:   &fixturePresence{store: checkpoints},
 		Authority:  &fixtureAuthority{checker: b.Checker, acl: acl, permits: fx.permits},
 		Fence:      fx.fence,
@@ -363,7 +373,12 @@ func (h *host) confirmChallenge(t testing.TB, step string, fx *attestFixture, id
 // agent:author-bot sponsored by user:reviewer).
 func newAttestHost(t *testing.T, e engine, rec *recorder, cell string) (*host, *attestFixture) {
 	t.Helper()
-	fx := newAttestFixture()
+	return newAttestHostWith(t, e, rec, cell, newAttestFixture())
+}
+
+// newAttestHostWith is newAttestHost over a prepared fixture.
+func newAttestHostWith(t *testing.T, e engine, rec *recorder, cell string, fx *attestFixture) (*host, *attestFixture) {
+	t.Helper()
 	h := newHost(t, e, rec, cell, hostConfig{Attest: fx})
 	h.registerPrincipals(t, "seed-principals", fx)
 	h.sealGate(t, "seal-review-1", fx, "review-1", "release-1", author(), nil)

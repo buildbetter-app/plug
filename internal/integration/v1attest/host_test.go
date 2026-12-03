@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"reflect"
@@ -323,10 +324,74 @@ func (h *host) token(t testing.TB, p model.PrincipalRef) string {
 	return issued.Token
 }
 
-// call sends one public JSON-RPC request authenticated as p.
+// call sends one public JSON-RPC request authenticated as p (see exchange).
 func (h *host) call(t testing.TB, step string, p model.PrincipalRef, method string, params object) rpcResult {
 	t.Helper()
-	return h.rpc.call(t, h.ctx, h.cell, step, principalKey(p), h.token(t, p), method, params)
+	return h.exchange(t, step, principalKey(p), h.token(t, p), method, params)
+}
+
+// transientAttempts bounds the attempts of one public request whose
+// earlier attempts the host answered with a retryable transient refusal.
+const transientAttempts = 5
+
+// exchange sends one public JSON-RPC request with an explicit bearer (empty
+// for none); as is the caller's non-secret label.
+//
+// The host bounds authentication and the authorization chain by time
+// budgets (internal/core/authz Chain.budget: 50 ms by default, 100 ms
+// ceiling; authentication 50 ms), and on this shared host an evaluation can
+// overrun them under load. The host then refuses with a retryable
+// transient (rpcResult.transient: HTTP 503 authn_unavailable before any
+// handler, HTTP 200 authz_unavailable). Such an attempt must have changed
+// nothing, so it is checked and retried: a complete store digest is taken
+// before each attempt, and after a transient refusal the logical digest
+// and head must be unchanged and no fence admission may have begun; the
+// attempt is recorded as labelled readback with its number and method, and
+// the request is sent again after attempt x 50 ms, at most
+// transientAttempts times. Later attempts carry the request id
+// "<step>/attempt-<n>". Every other outcome, and the last attempt's, is
+// returned unchanged for the cell's exact assertions, so a refusal that
+// persists through the retries turns the cell RED, and a real refusal,
+// never flagged retryable, is never retried.
+func (h *host) exchange(t testing.TB, step, as, token, method string, params object) rpcResult {
+	t.Helper()
+	before := h.digest(t, step+"/transient-guard")
+	for attempt := 1; ; attempt++ {
+		id := step
+		if attempt > 1 {
+			id = fmt.Sprintf("%s/attempt-%d", step, attempt)
+		}
+		tickets := h.fenceTickets()
+		r := h.rpc.call(t, h.ctx, h.cell, id, as, token, method, params)
+		kind := r.transient()
+		if kind == "" || attempt == transientAttempts {
+			return r
+		}
+		after := h.digest(t, id+"/transient-after")
+		begun := h.fenceTickets() - tickets
+		changed := changedTables(before, after)
+		ok := before.Logical == after.Logical && before.Head == after.Head && len(changed) == 0 && begun == 0
+		h.rec.readback(t, h.cell, id+"/transient", "retryable transient refusal of the public route (a bounded admission step ran out of time); zero-write checked, then retried", object{
+			"attempt": attempt, "method": method, "as": as, "http_status": r.Status, "code": kind, "retryable": true,
+			"elapsed_ms": r.Elapsed.Milliseconds(), "zero_write": ok, "changed_tables": changed, "fence_admissions": begun,
+			"head_before": before.Head, "head_after": after.Head, "backoff_ms": attempt * 50, "max_attempts": transientAttempts,
+		})
+		if !ok {
+			t.Fatalf("%s: a transient %s attempt changed the store (head %d -> %d, changed %v, fence admissions %d); cause unconfirmed",
+				id, kind, before.Head, after.Head, changed, begun)
+		}
+		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		before = after
+	}
+}
+
+// fenceTickets is the number of admissions the attest fixture's fence has
+// begun, or zero on a host without the gate.attest extension.
+func (h *host) fenceTickets() int {
+	if h.cfg.Attest == nil {
+		return 0
+	}
+	return h.cfg.Attest.fence.count()
 }
 
 // beadView is the subset of a public bead.get result the cells assert.

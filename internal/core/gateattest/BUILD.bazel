@@ -40,6 +40,7 @@ go_test(
         "records_test.go",
         "request_test.go",
         "storage_test.go",
+        "writer_race_test.go",
         "writer_test.go",
     ],
     embed = [":gateattest"],
