@@ -7,6 +7,7 @@ go_library(
     visibility = ["//internal:__subpackages__"],
     deps = [
         "//internal/api/wire",
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/core/ontologyops",
         "//internal/core/port",
@@ -21,6 +22,7 @@ go_test(
     embed = [":ontologyrpc"],
     deps = [
         "//internal/api/wire",
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/core/ontology",
         "//internal/core/ontologyops",

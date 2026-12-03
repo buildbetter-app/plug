@@ -25,6 +25,9 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 	if isServerCommand(args) {
 		return executeServer(ctx, args, out, errOut)
 	}
+	if isInitCommand(args) {
+		return executeInit(ctx, Options{}, args[1:], out, errOut, factory)
+	}
 	o, command, err := Parse(args)
 	if errors.Is(err, ErrHelp) {
 		fmt.Fprint(out, Usage)
@@ -33,6 +36,9 @@ func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 	if err != nil {
 		fmt.Fprintln(errOut, err)
 		return 2
+	}
+	if len(command) > 0 && command[0] == "init" {
+		return executeInit(ctx, o, command[1:], out, errOut, factory)
 	}
 	if err := validateCommand(command, o.scopeSet); err != nil {
 		return commandDiagnostic(out, errOut, err)

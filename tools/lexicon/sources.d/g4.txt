@@ -1,0 +1,7 @@
+cmd/plug/format_g_init_test.go
+internal/api/wire/management_target_contract_test.go
+internal/cli/init.go
+internal/cli/init_test.go
+internal/server/composition/edition_g.go
+internal/server/composition/edition_g_test.go
+internal/server/ontologyrpc/management_target_test.go

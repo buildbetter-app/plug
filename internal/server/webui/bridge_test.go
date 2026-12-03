@@ -1,15 +1,18 @@
 package webui_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/server/webui"
 )
@@ -287,5 +290,139 @@ func TestFrameBundleRejectsCredentialOrNetworkCode(t *testing.T) {
 				t.Fatalf("unsafe frame accepted: %v", err)
 			}
 		})
+	}
+}
+
+func TestBridgeRefusesProtectedEffectsAndProofCarriersGoAndJS(t *testing.T) {
+	forbiddenMethods := []string{
+		"gate.attest", "gate.Attest",
+		"identity.stop", "identity.bind", "identity.revoke",
+		"grant.create", "grant.revoke",
+		"ontology.apply", "ontology.plan",
+		"presence.challenge", "presence.verify", "presence.Challenge", "presence.Verify",
+		"auth.stepUp.begin", "auth.stepUp.complete", "auth.enroll", "auth.callback",
+		"authn.verify", "attestation.submit", "enrollment.begin",
+		"plugin.plan", "plugin.apply",
+		"network.fetch", "http.request", "secret.get",
+	}
+	for _, method := range forbiddenMethods {
+		t.Run("grant_denies_"+method, func(t *testing.T) {
+			if _, err := webui.NewBridge(webui.BridgeGrant{Project: "web", Methods: []string{method}}); err == nil {
+				t.Fatalf("bridge grant admitted protected method %q", method)
+			}
+		})
+	}
+
+	// Legacy collaboration methods remain permitted under original scoping rules.
+	allowedCollab := []string{"presence.list", "presence.set", "presence.watch", "session.open", "session.close", "bead.get", "plug_call"}
+	bridge, err := webui.NewBridge(webui.BridgeGrant{Project: "web", Methods: allowedCollab})
+	if err != nil {
+		t.Fatalf("bridge refused permitted collaboration methods: %v", err)
+	}
+	for _, method := range []string{"presence.list", "presence.set", "presence.watch", "session.open", "session.close"} {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","id":"ok","method":%q,"params":{"_meta":{"project":"web"}}}`, method)
+		if _, err := bridge.Authorize([]byte(raw)); err != nil {
+			t.Fatalf("permitted collaboration method %q refused: %v", method, err)
+		}
+	}
+
+	// Generic wrapper cannot forward protected inner methods.
+	for _, inner := range []string{"gate.attest", "identity.stop", "ontology.apply", "presence.challenge", "presence.verify", "grant.create"} {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","id":"wrap","method":"plug_call","params":{"_meta":{"project":"web"},"method":%q}}`, inner)
+		_, err := bridge.Authorize([]byte(raw))
+		var refusal *webui.BridgeError
+		if !errors.As(err, &refusal) || refusal.Code != "method_not_granted" {
+			t.Fatalf("plug_call wrapper admitted protected method %q: err=%v", inner, err)
+		}
+	}
+	if _, err := bridge.Authorize([]byte(`{"jsonrpc":"2.0","id":"wrap-ok","method":"plug_call","params":{"_meta":{"project":"web"},"method":"presence.list"}}`)); err != nil {
+		t.Fatalf("plug_call wrapper refused ordinary collaboration method: %v", err)
+	}
+
+	// Recursive denial of humanPresence/challengeId case variants across objects and nested arrays.
+	proofPayloads := map[string]string{
+		"top_humanPresence":         `{"_meta":{"project":"web"},"humanPresence":{"mode":"presence_check"}}`,
+		"upper_HUMANPRESENCE":       `{"_meta":{"project":"web"},"HUMANPRESENCE":"x"}`,
+		"mixed_HumanPresence":       `{"_meta":{"project":"web"},"nested":{"HumanPresence":{"proof":"p"}}}`,
+		"snake_human_presence":      `{"_meta":{"project":"web"},"nested":{"human_presence":{"proof":"p"}}}`,
+		"top_challengeId":           `{"_meta":{"project":"web"},"challengeId":"c-1"}`,
+		"upper_CHALLENGEID":         `{"_meta":{"project":"web"},"CHALLENGEID":"c-1"}`,
+		"snake_challenge_id":        `{"_meta":{"project":"web"},"items":[{"challenge_id":"c-1"}]}`,
+		"nested_array_human":        `{"_meta":{"project":"web"},"ops":[[{"HumanPresence":"x"}]]}`,
+		"deep_nested_array_chal":    `{"_meta":{"project":"web"},"ops":[[[{"ChallengeId":"c-2"}]]]}`,
+		"nested_presence_handle":    `{"_meta":{"project":"web"},"ops":[[{"presenceHandle":"h-1"}]]}`,
+		"nested_attestation_proof":  `{"_meta":{"project":"web"},"ops":[[{"attestationProof":"p-1"}]]}`,
+	}
+	for name, params := range proofPayloads {
+		t.Run("field_denies_"+name, func(t *testing.T) {
+			raw := fmt.Sprintf(`{"jsonrpc":"2.0","id":"proof","method":"bead.get","params":%s}`, params)
+			_, err := bridge.Authorize([]byte(raw))
+			var refusal *webui.BridgeError
+			if !errors.As(err, &refusal) || refusal.Code != "bridge_field_denied" {
+				t.Fatalf("proof carrier %s escaped Go bridge: err=%v", name, err)
+			}
+		})
+	}
+
+	// Verify the embedded static/app.js bridge guard matches Go identically.
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node required for JS bridge parity test: %v", err)
+	}
+	handler, err := webui.New(webui.Config{Project: "web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL + "/ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appJS, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("fetch /ui/app.js: status=%d err=%v", resp.StatusCode, err)
+	}
+	src := string(appJS)
+	start := strings.Index(src, "const bridgeDeniedMethods")
+	end := strings.Index(src, "function bridgeProjectDenied")
+	if start < 0 || end <= start {
+		t.Fatalf("could not locate bridge guard section in app.js")
+	}
+	guardSlice := src[start:end]
+	forbiddenJSON, _ := json.Marshal(forbiddenMethods)
+	allowedJSON, _ := json.Marshal([]string{"presence.list", "presence.set", "presence.watch", "session.open", "session.close", "bead.get"})
+	payloadList := make([]json.RawMessage, 0, len(proofPayloads))
+	for _, p := range proofPayloads {
+		payloadList = append(payloadList, json.RawMessage(p))
+	}
+	payloadsJSON, _ := json.Marshal(payloadList)
+	jsScript := fmt.Sprintf(`
+%s
+const forbidden = %s;
+for (const m of forbidden) {
+  if (!bridgeMethodDenied(m)) throw new Error("JS failed to deny method: " + m);
+  if (!bridgeWrapperDenied("plug_call", { method: m })) throw new Error("JS failed to deny wrapped method: " + m);
+}
+const allowed = %s;
+for (const m of allowed) {
+  if (bridgeMethodDenied(m)) throw new Error("JS wrongly denied allowed method: " + m);
+  if (bridgeWrapperDenied("plug_call", { method: m })) throw new Error("JS wrongly denied wrapped allowed method: " + m);
+}
+const payloads = %s;
+for (const p of payloads) {
+  if (!bridgeFieldDenied(p)) throw new Error("JS failed to deny proof carrier: " + JSON.stringify(p));
+}
+if (bridgeFieldDenied({ _meta: { project: "web" }, id: "p-1", ops: [[{ title: "clean" }]] })) {
+  throw new Error("JS wrongly denied clean payload");
+}
+console.log("JS_BRIDGE_PARITY_OK");
+`, guardSlice, forbiddenJSON, allowedJSON, payloadsJSON)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, node, "-e", jsScript).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "JS_BRIDGE_PARITY_OK") {
+		t.Fatalf("JS bridge parity check failed: err=%v out=%s", err, string(out))
 	}
 }

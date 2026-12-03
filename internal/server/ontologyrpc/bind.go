@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/buildbetter-app/plugs/internal/api/wire"
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontologyops"
 	"github.com/buildbetter-app/plugs/internal/core/port"
@@ -68,6 +69,7 @@ func Bind(registry *rpc.Registry, service Service) error {
 
 type params struct {
 	Project       *string                   `json:"project,omitempty"`
+	Target        json.RawMessage           `json:"target,omitempty"`
 	Type          string                    `json:"type,omitempty"`
 	Status        string                    `json:"status,omitempty"`
 	Document      json.RawMessage           `json:"document,omitempty"`
@@ -89,14 +91,48 @@ type humanPresence struct {
 	Proof     string `json:"proof"`
 }
 
+// resolveManagementProject strictly resolves either the v2 ManagementTarget or
+// legacy project/default selector before dispatching to ontologyops.
+func resolveManagementProject(method string, p params, call rpc.Call) (string, error) {
+	if len(p.Target) != 0 {
+		if method == "ontology.apply" {
+			return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ontology.apply does not accept target"}}
+		}
+		if p.Project != nil {
+			return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "project and target are mutually exclusive"}}
+		}
+		target, err := gedition.DecodeManagementTarget(p.Target)
+		if err != nil {
+			return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
+		}
+		switch target.Kind {
+		case gedition.TargetKindBase:
+			// Explicit base management target bypasses default project/scope injection.
+			return "", nil
+		case gedition.TargetKindScope:
+			return gedition.CanonicalScopeKey(*target.Scope), nil
+		default:
+			return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "unsupported management target kind"}}
+		}
+	}
+	if method == "ontology.schema" && p.Project == nil && call.Meta.Scope == nil {
+		return "", &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: "ontology.schema requires project or target"}}
+	}
+	project := call.Meta.Project
+	if p.Project != nil {
+		project = *p.Project
+	}
+	return project, nil
+}
+
 func dispatch(ctx context.Context, service Service, call rpc.Call) (any, error) {
 	var p params
 	if err := wire.DecodeInto(call.Params, &p); err != nil {
 		return nil, &model.Error{Data: model.ErrorData{Code: "invalid_params", Hint: err.Error()}}
 	}
-	project := call.Meta.Project
-	if p.Project != nil {
-		project = *p.Project
+	project, err := resolveManagementProject(call.Method, p, call)
+	if err != nil {
+		return nil, err
 	}
 	switch call.Method {
 	case "ontology.get":

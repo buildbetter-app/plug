@@ -8,14 +8,16 @@ test_go_sdk(
 
 go_library(
     name = "composition",
-    srcs = ["artifact.go", "config.go", "configfile.go", "mcp.go", "native.go", "node_http.go", "restore_import.go", "source_workflow.go", "telemetry.go"],
+    srcs = ["artifact.go", "config.go", "configfile.go", "edition_g.go", "mcp.go", "native.go", "node_http.go", "restore_import.go", "source_workflow.go", "telemetry.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/server/composition",
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/events",
         "//internal/core/dumpformat",
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/ontologyops",
         "//internal/core/ontologymigration",
         "//internal/core/pipeline",
@@ -76,8 +78,10 @@ go_test(
         "//internal/core/authz",
         "//internal/core/events",
         "//internal/core/dumpformat",
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/port",
         "//internal/core/restore",

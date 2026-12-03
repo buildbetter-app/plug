@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/client"
 	coreevents "github.com/buildbetter-app/plugs/internal/core/events"
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/pipeline"
 	"github.com/buildbetter-app/plugs/internal/core/restore"
@@ -94,6 +95,17 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 		}
 		return nil, fmt.Errorf("storage factory must return a store and cleanup")
 	}
+	// Preflight BOTH the R migration marker and the Format-G edition marker
+	// BEFORE acquiring a writer lease on a protected target.
+	preflightMeta, err := store.Meta(ctx)
+	if err != nil {
+		_ = closeStore()
+		return nil, err
+	}
+	if err := checkLocalEpoch(ctx, store, preflightMeta); err != nil {
+		_ = closeStore()
+		return nil, err
+	}
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		_ = closeStore()
@@ -117,9 +129,8 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	if err != nil {
 		return fail(err)
 	}
-	// Only the serving process has the ledger's configured authorization policy.
-	// Check the authenticated epoch under the local lease before exposing any
-	// method, including event and archive reads.
+	// Under-lease recheck catches any R or Format-G mark installed between
+	// preflight and lease acquisition, refusing with zero local dispatch.
 	if err := checkLocalEpoch(localCtx, store, meta); err != nil {
 		return fail(err)
 	}
@@ -159,19 +170,6 @@ func OpenLocal(ctx context.Context, cfg LocalConfig) (*Local, error) {
 	if err := rpc.BindAdmin(registry, l.archiveManager); err != nil {
 		return fail(err)
 	}
-	reader, err := store.Read(localCtx, driver.View{Incarnation: meta.Incarnation, At: &meta.Head})
-	if err != nil {
-		return fail(err)
-	}
-	epoch, err := scopemigration.IdentityEpoch(localCtx, store, reader)
-	closeErr := reader.Close()
-	if err = errors.Join(err, closeErr); err != nil {
-		return fail(err)
-	}
-	if epoch != nil {
-		const hint = "use --server to access this migrated ledger with its configured authorization policy"
-		return fail(&model.Error{Message: hint, Data: model.ErrorData{Code: model.CodeUnsupported, Hint: hint}})
-	}
 	server, err := rpc.New(registry, rpc.Config{
 		Incarnation: meta.Incarnation, DefaultProject: cfg.Project,
 		CurrentIncarnation: func(ctx context.Context) (string, error) {
@@ -196,6 +194,14 @@ func checkLocalEpoch(ctx context.Context, store driver.Store, meta driver.Meta) 
 		return err
 	}
 	defer reader.Close()
+	_, gFound, gErr := gedition.ReadMarker(ctx, reader)
+	if gFound {
+		const hint = "use --server to access this generalized Format-G ledger with its configured server policy"
+		return &model.Error{Message: hint, Data: model.ErrorData{Code: model.CodeUnsupported, Hint: hint}}
+	}
+	if gErr != nil {
+		return gErr
+	}
 	epoch, err := scopemigration.IdentityEpoch(ctx, store, reader)
 	if err != nil {
 		return err

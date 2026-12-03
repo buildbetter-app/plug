@@ -33,7 +33,7 @@ _PLUG_TEST_DEPS = [
 
 go_test(
     name = "plug_test",
-    srcs = _PLUG_TEST_SRCS + ["marker_publication_test.go", "write_release_parity_test.go"],
+    srcs = _PLUG_TEST_SRCS + ["format_g_init_test.go", "marker_publication_test.go", "write_release_parity_test.go"],
     args = ["-test.v"],
     data = [
         ":plug",
@@ -49,7 +49,7 @@ go_test(
         "PRE_CUTOVER_RECEIVER": "$(rootpath //tools/native-receive)",
         "PRE_CUTOVER_FIXTURE": "$(rootpath //internal/integration/converterroundtrip:testdata/public-native-delta-small-0e4d5da4.tar.gz)",
     },
-    deps = _PLUG_TEST_DEPS + ["//internal/core/ontology"],
+    deps = _PLUG_TEST_DEPS + ["//internal/core/gedition", "//internal/core/ontology"],
 )
 
 # The coordinator supplies the pinned backup. The test owns its PostgreSQL engine.
