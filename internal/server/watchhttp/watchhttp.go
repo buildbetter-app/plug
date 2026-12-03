@@ -262,9 +262,29 @@ func (a *Adapter) open(ctx context.Context, principal model.PrincipalRef, reques
 	}
 	subscription, err := a.manager.Open(lifetime, request)
 	if err != nil {
+		if lifetime.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, watch.ErrSubscriptionClosed)) {
+			return nil, lifetimeEnded(lifetime)
+		}
 		return nil, mapError(err)
 	}
 	return map[string]any{"subscriptionId": subscription.ID(), "cursor": subscription.Cursor()}, nil
+}
+
+// lifetimeEnded is the refusal of an open whose trusted session lifetime
+// ended before or while the watch opened. It is the lifetime's cause when the
+// host ended it with a typed error (a *model.Error or *wire.Error in the
+// cause's chain, for example an expired or revoked credential), and
+// otherwise a retryable busy that asks the client to reopen the watch. It is
+// never the bare context error, which the dispatcher would answer as an
+// untyped internal_error.
+func lifetimeEnded(lifetime context.Context) error {
+	cause := context.Cause(lifetime)
+	var domain *model.Error
+	var typed *wire.Error
+	if errors.As(cause, &domain) || errors.As(cause, &typed) {
+		return cause
+	}
+	return &model.Error{Message: "watch session ended", Data: model.ErrorData{Code: "busy", Hint: "the watch session ended before the watch opened; reopen the watch", Retryable: true}}
 }
 
 func (a *Adapter) unsubscribe(ctx context.Context, call rpc.Call) (any, error) {
