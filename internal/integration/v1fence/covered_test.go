@@ -303,6 +303,7 @@ func TestCoveredStoreStartRefusal(t *testing.T) {
 		h.renew()
 		var startErrs []string
 		var refusals []publication.Event
+		var samples []map[string]engineSample
 		for attempt := 1; attempt <= 2; attempt++ {
 			sampleBefore := h.probe.sample(t)
 			mark := len(recorder.Events())
@@ -327,6 +328,7 @@ func TestCoveredStoreStartRefusal(t *testing.T) {
 			}
 			startErrs = append(startErrs, err.Error())
 			refusals = append(refusals, ownership[0])
+			samples = append(samples, map[string]engineSample{"before": sampleBefore, "after": sampleAfter})
 		}
 
 		// Nothing was published: no journal key or other checkpoint change,
@@ -376,6 +378,7 @@ func TestCoveredStoreStartRefusal(t *testing.T) {
 			"headAfter":         metaAfter.Head.String(),
 			"checkpointsBefore": checkpointsBefore,
 			"checkpointsAfter":  checkpointsAfter,
+			"engineSamples":     samples,
 			"registryAfter":     floorAfter.Current,
 			"epochBefore":       epochBefore,
 			"epochAfter":        epochAfter,
@@ -404,8 +407,11 @@ func TestCoveredStoreStartRefusal(t *testing.T) {
 		if len(controlOwnership) != 1 || controlOwnership[0] != owner.OwnershipNoScopePolicy {
 			t.Fatalf("control ownership trace = %v", controlOwnership)
 		}
-		if generation, _ := ch.journalCheckpoint(); generation == 0 {
-			t.Fatal("control: the journal key was not published")
+		// The same checkpoint readback that found no journal key on the
+		// covered store finds the key the control start published.
+		_, controlCheckpoints := ch.checkpoints()
+		if generation, _ := ch.journalCheckpoint(); generation == 0 || controlCheckpoints[journalKey] != generation {
+			t.Fatalf("control: journal key generation %d, checkpoint readback %v", generation, controlCheckpoints)
 		}
 		cc := ch.conn(calls)
 		controlReader := ch.issue(readerUser)
@@ -425,6 +431,7 @@ func TestCoveredStoreStartRefusal(t *testing.T) {
 			"label":          "control: a fresh uncovered store of the same engine starts, serves and closes",
 			"term":           term,
 			"ownershipTrace": controlOwnership,
+			"checkpoints":    controlCheckpoints,
 			"close":          closed,
 			"trace":          controlRecorder.Events(),
 		})
