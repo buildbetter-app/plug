@@ -14,16 +14,24 @@ import (
 // every /rpc/v1 dispatch: the fence's final term and stop-set comparison
 // (publication.Fence.CheckCommit) with its refusals mapped to typed errors.
 // Both native drivers run it immediately before COMMIT and roll the
-// transaction back on its error, so every refusal is a proven rollback and is
-// answered as such, never as internal_error:
+// transaction back on its error, so every refusal is a proven rollback of
+// this publication and is answered as such, never as internal_error:
 //   - a deadline (including a cancelled caller) or capacity refusal is a
-//     retryable busy;
+//     retryable busy. Its hint claims only that this publication rolled
+//     back: a request that publishes more than once (bead.heartbeat reserves
+//     its receipt, saves the lease overlay and publishes the receipt, each
+//     behind this check) may already have committed an earlier publication,
+//     which a retry with the same idempotency key resumes or replays;
 //   - a term that is not open, or latched admission, is a retryable
 //     lease_not_held, as the release refusals answer;
 //   - a stopped key is unauthenticated.
 func (o *Owner) checkCommit(ctx context.Context) error {
 	return commitRefusal(o.fence.CheckCommit(ctx))
 }
+
+// commitRefusalHint completes the hint of a deadline or capacity refusal of
+// the pre-COMMIT check after "commit <reason>".
+const commitRefusalHint = "; this publication was rolled back; retry with the same idempotency key"
 
 func commitRefusal(err error) error {
 	switch {
@@ -36,7 +44,7 @@ func commitRefusal(err error) error {
 	case errors.Is(err, publication.ErrNotServing):
 		return &model.Error{Message: "owner term is not open", Data: model.ErrorData{Code: "lease_not_held", Hint: "owner term is not open", Retryable: true}}
 	case errors.Is(err, publication.ErrDeadline), errors.Is(err, publication.ErrCapacity):
-		return &model.Error{Message: "commit refused before publication", Data: model.ErrorData{Code: "busy", Hint: "commit " + publication.Reason(err) + "; nothing was committed", Retryable: true}}
+		return &model.Error{Message: "commit refused before publication", Data: model.ErrorData{Code: "busy", Hint: "commit " + publication.Reason(err) + commitRefusalHint, Retryable: true}}
 	default:
 		return err
 	}

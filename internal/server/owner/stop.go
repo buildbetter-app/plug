@@ -217,7 +217,9 @@ func statusOf(stop stopEntry, replayed bool) StopStatus {
 }
 
 // Stop commits the keyed deny and its outbox record under the publication
-// fence, signals the single floor sender and answers from the durable entry.
+// fence, ends the key's credential watch session (closing every watch the
+// credential opened), signals the single floor sender and answers from the
+// durable entry.
 // The floor append and its confirmation run in the sender on the owner
 // lifetime context, never on ctx, so a caller that disconnects or runs out
 // of time cannot cancel them. The answer is the full acknowledgement when the
@@ -258,6 +260,11 @@ func (o *Owner) Stop(ctx context.Context, request StopRequest) (StopStatus, erro
 			return StopStatus{}, err
 		}
 	}
+	// The key's deny is installed: end its credential's watch session now, so
+	// every watch the credential opened closes with the reason stopped,
+	// attached or not and halted or not, instead of at the session's idle or
+	// expiry deadline.
+	o.endCredentialSession(publication.Key(stop.Key), &publication.StoppedError{Record: stop.record()})
 	return o.answer(ctx, stop, replayed)
 }
 

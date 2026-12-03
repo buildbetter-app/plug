@@ -134,7 +134,9 @@ type StopSet interface {
 
 // Config bounds the fence. Zero values select the Storage K2 ordinary lane.
 type Config struct {
-	// AdmissionBudget caps lock wait plus final admission (K2: 25 ms).
+	// AdmissionBudget caps lock wait plus final admission (K2: 25 ms) of an
+	// ordinary frame. A control-lane frame uses its StageControl budget,
+	// never less than this one.
 	AdmissionBudget time.Duration
 	// PublicationBudget caps a writer's wait for the exclusive side (K2:
 	// 250 ms stop local fence/publication budget).
@@ -226,6 +228,10 @@ type Stats struct {
 	MaxExclusiveHold  time.Duration `json:"maxExclusiveHold"`
 	OutstandingFrames int           `json:"outstandingFrames"`
 	OutstandingBytes  int64         `json:"outstandingBytes"`
+	// OutstandingControl counts the frames reserved in the control lane
+	// (StageControl). OutstandingFrames and OutstandingBytes count the
+	// ordinary lane only.
+	OutstandingControl int `json:"outstandingControl"`
 }
 
 // Status is a consistent snapshot of the fence state.
@@ -261,6 +267,10 @@ type Fence struct {
 	perConn  map[string]int
 	streams  map[string]bool
 
+	// control is the control lane's slot semaphore (StageControl): one token
+	// per reserved control frame, outside the ordinary lane's accounting.
+	control chan struct{}
+
 	stats   sync.Mutex
 	counter Stats
 }
@@ -272,7 +282,8 @@ func New(config Config) (*Fence, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Fence{cfg: config, gate: newGate(), phase: PhaseNew, denied: map[Key]StopRecord{}, perConn: map[string]int{}, streams: map[string]bool{}}, nil
+	return &Fence{cfg: config, gate: newGate(), phase: PhaseNew, denied: map[Key]StopRecord{}, perConn: map[string]int{}, streams: map[string]bool{},
+		control: make(chan struct{}, ControlSlots)}, nil
 }
 
 // Config returns the effective bounds.
@@ -323,6 +334,7 @@ func (f *Fence) Stats() Stats {
 	f.capacity.Lock()
 	stats.OutstandingFrames, stats.OutstandingBytes = f.slots, f.payload
 	f.capacity.Unlock()
+	stats.OutstandingControl = len(f.control)
 	return stats
 }
 
@@ -894,6 +906,8 @@ type FrameInfo struct {
 	Length     int       `json:"length"`
 	Digest     string    `json:"digest"`
 	Deadline   time.Time `json:"deadline"`
+	// Control marks a frame reserved in the control lane (StageControl).
+	Control bool `json:"control,omitempty"`
 }
 
 const (
@@ -912,6 +926,9 @@ type Staged struct {
 	bytes []byte
 	state atomic.Int32
 	freed atomic.Bool
+	// budget bounds the admission (lock wait plus final admission) of a
+	// control-lane frame (info.Control); ordinary frames use AdmissionBudget.
+	budget time.Duration
 }
 
 // Admitted is the only capability that can write a frame's bytes.
@@ -980,6 +997,119 @@ func (f *Fence) refuseStage(info FrameInfo, err error) {
 	f.trace(Event{Kind: EventStageRefused, Route: info.Route, Connection: info.Connection, Stream: info.Stream, Sequence: info.Sequence, Length: info.Length, Keys: info.Keys, Error: Reason(err)})
 }
 
+// ---- Control lane ----
+
+// ControlSlots caps the frames reserved in the control lane at once
+// (StageControl). The control lane is outside every ordinary lane cap.
+const ControlSlots = 64
+
+// LaneControl is the Detail of the stage, stage_refused, admit and
+// admit_refused events of a control-lane frame (StageControl).
+const LaneControl = "control"
+
+// StageControl reserves one control response in the fence's control lane and
+// freezes its bytes. A control response is a typed answer that carries no
+// protected data and depends on no stop key, for example the minimal effect
+// status that answers the request which stopped its own credential (Storage
+// K2 bounds control responses independently of blocked data queues). A frame
+// with keys is invalid.
+//
+// The control lane is reserved outside the ordinary lane's slot, byte,
+// per-connection and per-stream caps, so a full or blocked data lane never
+// refuses a control response. It holds at most ControlSlots frames of at most
+// MaxFrameBytes each. While it is full, StageControl waits for a slot within
+// budget and refuses with ErrCapacity when none frees, or with ErrCancelled
+// or ErrDeadline when ctx ends first. A frame whose authority already ended
+// is refused with ErrExpired, and a frame over MaxFrameBytes with
+// ErrTooLarge, before any wait.
+//
+// budget also replaces AdmissionBudget for the frame's admission (Admit):
+// lock wait plus final admission takes at most budget, never less than
+// AdmissionBudget, and is still capped by the caller's deadline. An exclusive
+// holder of the fence (a keyed stop's commit, a floor confirmation) therefore
+// delays a control response within budget instead of refusing it at the
+// ordinary budget. Admission still refuses the frame while the term is not
+// open (ErrNotServing) or admission is latched (ErrLatched), and after the
+// frame's lifetime (ErrExpired). WriteContext, Discard and the frame
+// lifetime apply as they do to every frame.
+func (f *Fence) StageControl(ctx context.Context, frame Frame, budget time.Duration) (*Staged, error) {
+	if f == nil || ctx == nil || len(frame.Bytes) == 0 || frame.Connection == "" || frame.Stream == "" || frame.Route == "" || len(frame.Keys) != 0 || budget <= 0 {
+		return nil, ErrInvalid
+	}
+	budget = max(budget, f.cfg.AdmissionBudget)
+	size := int64(len(frame.Bytes))
+	lifetime := f.cfg.FrameLifetime
+	if frame.Lifetime > 0 && frame.Lifetime < lifetime {
+		lifetime = frame.Lifetime
+	}
+	info := FrameInfo{Route: frame.Route, Connection: frame.Connection, Stream: frame.Stream, Sequence: frame.Sequence, Length: len(frame.Bytes), Control: true}
+	if frame.Lifetime < 0 || !frame.NotAfter.IsZero() && !f.cfg.Clock().Before(frame.NotAfter) {
+		f.refuseControlStage(info, 0, ErrExpired)
+		return nil, ErrExpired
+	}
+	if size > f.cfg.MaxFrameBytes {
+		f.refuseControlStage(info, 0, ErrTooLarge)
+		return nil, ErrTooLarge
+	}
+	wait, err := f.reserveControl(ctx, boundedDeadline(ctx, budget))
+	if err != nil {
+		f.refuseControlStage(info, wait, err)
+		return nil, err
+	}
+	sum := sha256.Sum256(frame.Bytes)
+	info.Digest = hex.EncodeToString(sum[:])
+	info.Deadline = f.cfg.Clock().Add(lifetime)
+	if !frame.NotAfter.IsZero() && frame.NotAfter.Before(info.Deadline) {
+		info.Deadline = frame.NotAfter
+	}
+	staged := &Staged{fence: f, info: info, bytes: append([]byte(nil), frame.Bytes...), budget: budget}
+	f.bump(func(s *Stats) { s.Staged++ })
+	f.trace(Event{Kind: EventStage, Route: info.Route, Connection: info.Connection, Stream: info.Stream, Sequence: info.Sequence, Length: info.Length, Digest: info.Digest, WaitNanos: wait.Nanoseconds(), Detail: LaneControl})
+	if hook := f.cfg.Hooks.Staged; hook != nil {
+		hook(ctx, staged.Info())
+	}
+	return staged, nil
+}
+
+// reserveControl takes one control-lane slot before deadline. It returns
+// the measured wait, and ErrCapacity when no slot freed in time or
+// ErrCancelled or ErrDeadline when ctx ended first.
+func (f *Fence) reserveControl(ctx context.Context, deadline time.Time) (time.Duration, error) {
+	select {
+	case f.control <- struct{}{}:
+		return 0, nil
+	default:
+	}
+	start := time.Now()
+	if ctx.Err() != nil {
+		return 0, endedError(ctx)
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case f.control <- struct{}{}:
+		return time.Since(start), nil
+	case <-ctx.Done():
+		return time.Since(start), endedError(ctx)
+	case <-timer.C:
+		return time.Since(start), ErrCapacity
+	}
+}
+
+func (f *Fence) refuseControlStage(info FrameInfo, wait time.Duration, err error) {
+	f.bump(func(s *Stats) { s.Refused++ })
+	f.trace(Event{Kind: EventStageRefused, Route: info.Route, Connection: info.Connection, Stream: info.Stream, Sequence: info.Sequence, Length: info.Length, WaitNanos: wait.Nanoseconds(), Error: Reason(err), Detail: LaneControl})
+}
+
+// lane is the Detail of the frame's lane events: LaneControl for a
+// control-lane frame, empty for an ordinary one.
+func (s *Staged) lane() string {
+	if s.info.Control {
+		return LaneControl
+	}
+	return ""
+}
+
 // Info returns a copy of the frame binding.
 func (s *Staged) Info() FrameInfo {
 	info := s.info
@@ -992,6 +1122,10 @@ func (s *Staged) free() {
 		return
 	}
 	f := s.fence
+	if s.info.Control {
+		<-f.control
+		return
+	}
 	f.capacity.Lock()
 	f.slots--
 	f.payload -= int64(len(s.bytes))
@@ -1024,20 +1158,24 @@ func (s *Staged) Discard() {
 	s.fence.trace(Event{Kind: EventDiscard, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Digest: s.info.Digest})
 }
 
-// Admit takes the shared side within AdmissionBudget, compares the term,
-// latch, keyed stop set and frame lifetime, and returns the write capability.
-// Lock wait plus final admission stays within the admission budget and the
-// caller's deadline. A refusal releases the reserved capacity; no byte of the
-// frame can be written afterwards. A caller whose context is cancelled before
-// the wait, during it or before the final admission is refused with
-// ErrCancelled (reason "cancelled"); a passed deadline or budget is
-// ErrDeadline.
+// Admit takes the shared side within AdmissionBudget (a control-lane frame:
+// within its StageControl budget), compares the term, latch, keyed stop set
+// and frame lifetime, and returns the write capability. Lock wait plus final
+// admission stays within the admission budget and the caller's deadline. A
+// refusal releases the reserved capacity; no byte of the frame can be
+// written afterwards. A caller whose context is cancelled before the wait,
+// during it or before the final admission is refused with ErrCancelled
+// (reason "cancelled"); a passed deadline or budget is ErrDeadline.
 func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 	if s == nil || ctx == nil || !s.state.CompareAndSwap(frameStaged, frameAdmitting) {
 		return nil, ErrInvalid
 	}
 	f := s.fence
-	deadline := boundedDeadline(ctx, f.cfg.AdmissionBudget)
+	budget := f.cfg.AdmissionBudget
+	if s.info.Control {
+		budget = s.budget
+	}
+	deadline := boundedDeadline(ctx, budget)
 	if ctx.Err() != nil {
 		return nil, s.refuseAdmission(0, 0, endedError(ctx))
 	}
@@ -1078,7 +1216,7 @@ func (s *Staged) Admit(ctx context.Context) (*Admitted, error) {
 		f.gate.runlock()
 		return nil, err
 	}
-	f.trace(Event{Kind: EventAdmit, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds()})
+	f.trace(Event{Kind: EventAdmit, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds(), Detail: s.lane()})
 	f.gate.runlock()
 	f.bump(func(st *Stats) {
 		st.Admitted++
@@ -1099,7 +1237,7 @@ func (s *Staged) refuseAdmission(term uint64, wait time.Duration, err error) err
 	s.free()
 	f := s.fence
 	f.bump(func(st *Stats) { st.Refused++ })
-	f.trace(Event{Kind: EventAdmitRefused, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds(), Error: Reason(err)})
+	f.trace(Event{Kind: EventAdmitRefused, Term: term, Route: s.info.Route, Connection: s.info.Connection, Stream: s.info.Stream, Sequence: s.info.Sequence, Length: s.info.Length, Digest: s.info.Digest, Keys: s.info.Keys, WaitNanos: wait.Nanoseconds(), Error: Reason(err), Detail: s.lane()})
 	return err
 }
 

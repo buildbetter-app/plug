@@ -279,10 +279,11 @@ func abandon() { panic(http.ErrAbortHandler) }
 // replaced by a typed control response (answerIndeterminate) whose hint
 // tells whether admission is still latched. A transport control response
 // (authentication, framing, limits, notifications) carries no dispatch
-// result and is written as is. Any other result is staged, admitted and
-// written through the fence as frame (releaseFrame). Nothing is written to a
-// client that is gone (clientGone): the latch and its resolution still
-// happen, but the response is abandoned.
+// result and is written as is. The answer of a single identity.stop call is
+// released through the fence's control lane (releaseControl). Any other
+// result is staged, admitted and written through the fence as frame
+// (releaseFrame). Nothing is written to a client that is gone (clientGone):
+// the latch and its resolution still happen, but the response is abandoned.
 func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *responseBuffer, cell *rpcRequest, frame publication.Frame) {
 	if unresolved, ok := indeterminateCommit(buffer.body.Bytes()); ok {
 		latched := o.resolveIndeterminate(ctx, frame.Connection, frame.Stream, cell.method(unresolved.id), unresolved.idempotencyKey)
@@ -297,6 +298,9 @@ func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *resp
 		status = http.StatusOK
 	}
 	if status != http.StatusOK || buffer.body.Len() == 0 {
+		// A definitive authentication refusal of the request's own bearer
+		// ends the credential's watch session (transportRefused).
+		o.transportRefused(ctx, status, buffer.body.Bytes())
 		if clientGone(ctx) {
 			abandon()
 		}
@@ -308,8 +312,11 @@ func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *resp
 	if !cell.batch && len(cell.methods) == 1 && cell.methods[0] == StopMethod {
 		// The initiating identity.stop request receives its minimal effect
 		// status even though its own credential is now stopped. The status
-		// carries no protected data and restores no authority.
-		frame.Keys = nil
+		// carries no protected data and restores no authority: it is released
+		// as a control response, never refused by the data lane's capacity
+		// or its ordinary admission budget (releaseControl).
+		o.releaseControl(ctx, w, buffer.header, buffer.body.Bytes(), frame)
+		return
 	}
 	o.releaseFrame(ctx, w, buffer.header, buffer.body.Bytes(), frame)
 }

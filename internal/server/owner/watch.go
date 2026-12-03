@@ -72,11 +72,11 @@ type WatchConfig struct {
 	MaxLag               time.Duration
 	Coalesce             time.Duration
 	PageLimit            int
-	// SessionTTL bounds the watch session of a credential whose provider
-	// reports no expiry: the session, and every watch opened under it, ends
-	// after SessionTTL without an admission of the credential. Zero selects
-	// DefaultSessionTTL; it may shorten, never widen, that ceiling. A
-	// credential's reported expiry bounds its session instead.
+	// SessionTTL bounds the watch session of every credential: the session,
+	// and every watch opened under it, ends after SessionTTL without an
+	// admission of the credential. Zero selects DefaultSessionTTL; it may
+	// shorten, never widen, that ceiling. A credential's reported expiry
+	// ends its session earlier when it comes first.
 	SessionTTL time.Duration
 }
 
@@ -90,16 +90,18 @@ type WatchConfig struct {
 //
 // A watch session is bound to the authenticated bearer credential: its
 // identity is derived from the credential's stop key and its lifetime is the
-// credential's (session.go). It ends at the credential's reported expiry,
-// after SessionTTL without an admission when no expiry is reported, at the
-// first definitive refusal of the credential's re-admission, or when the
-// transport closes, and every watch opened under it then closes, attached or
-// not. Every open, poll and queued-frame delivery rechecks that the owner
-// serves and that the credential's key is not stopped, so a stopped
-// credential's watches close within one coalescing window, and the fence
-// refuses any frame of a stopped key at admission. Every frame re-admits the
-// stream's bearer before it is staged and is bound to the credential's
-// reported expiry.
+// credential's (session.go). It ends at the earlier of the credential's
+// reported expiry and SessionTTL without an admission, at the first
+// definitive refusal of an admission of the credential (a re-admission, the
+// transport's authentication admission or a stream attach), when a stop of
+// the credential's key installs its deny, or when the transport closes, and
+// every watch opened under it then closes, attached or not. Every open, poll
+// and queued-frame delivery, and every coalescing window of a halted watch,
+// rechecks that the owner serves and that the credential's key is not
+// stopped, so a stopped credential's watches close within one coalescing
+// window, and the fence refuses any frame of a stopped key at admission.
+// Every frame re-admits the stream's bearer before it is staged and is bound
+// to the credential's reported expiry.
 //
 // The watch path only reads: Store.Meta (a plain SELECT on SQLite) and
 // Store.Read and Store.Health (read-only transactions), for the event scan
@@ -383,9 +385,10 @@ func (o *Owner) streamAuthority(key publication.Key) error {
 	return nil
 }
 
-// watchAuthority is the manager's binding source: every open, poll and
-// snapshot or delta delivery fails with the typed refusal once the owner
-// stops serving or the session's credential is stopped, closing the watch.
+// watchAuthority is the manager's binding source: every open, poll, halted
+// watch's coalescing window and snapshot or delta delivery fails with the
+// typed refusal once the owner stops serving or the session's credential is
+// stopped, closing the watch.
 // The manager delivers a queued terminal reset (no durable payload) without
 // consulting it; the fence's admission check still refuses that frame.
 type watchAuthority struct{ w *Watch }
@@ -687,8 +690,8 @@ func (o *Owner) mountWatch(mux *http.ServeMux) {
 // latch, owner close, or the end of the credential's session at its expiry,
 // idle TTL or a refused re-admission) is aborted the same way. A client that
 // goes away ends the stream with the reason "cancelled" and receives nothing
-// more. A refused attach of an expired or revoked credential ends its
-// session, so its unattached watches close too.
+// more. A refused attach of an expired, revoked or stopped credential ends
+// its session, so its unattached watches close too.
 func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := o.admissionRefusal(); err != nil {
@@ -712,6 +715,9 @@ func (o *Owner) serveWatch(w *Watch, rw http.ResponseWriter, r *http.Request) {
 		key = publication.CredentialKey(token)
 		if record, stopped := o.fence.Denied(key); stopped {
 			o.trace(publication.Event{Kind: EventWatchEnd, Route: RouteWatch, Connection: connection, Keys: []publication.Key{key}, Term: record.Term, Sequence: record.Sequence, Error: publication.Reason(publication.ErrStopped)})
+			// The stopped credential's session ends with every watch it
+			// opened, for example a halted one this attach named.
+			w.endSession(key, &publication.StoppedError{Record: record})
 			o.refuse(rw, &publication.StoppedError{Record: record})
 			return
 		}
