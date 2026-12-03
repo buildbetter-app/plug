@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -158,6 +159,26 @@ type bufferedRelease struct {
 
 func (f *watchFixture) release(token string, request, response []byte) bufferedRelease {
 	f.t.Helper()
+	got := <-f.startRelease(token, request, response)
+	if got.err != nil {
+		f.t.Fatal(got.err)
+	}
+	return got.bufferedRelease
+}
+
+// releaseResult is the outcome of an asynchronous buffered release.
+type releaseResult struct {
+	bufferedRelease
+	err error
+}
+
+// startRelease runs release on its own goroutine (it never calls a testing.T
+// failure method there) and delivers its socket-observed response, so a
+// test can act while the owner holds the release (for example in
+// Hooks.Resolving). The request's connection and stream nonces are fixed
+// before the call: the stream is the request identity the resolution
+// reports.
+func (f *watchFixture) startRelease(token string, request, response []byte) <-chan releaseResult {
 	connection, stream := publication.NewNonce(), publication.NewNonce()
 	key := publication.CredentialKey(token)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -171,22 +192,35 @@ func (f *watchFixture) release(token string, request, response []byte) bufferedR
 		f.owner.release(ctx, w, buffer, &rpcRequest{calls: calls, methods: callMethods(calls), batch: batch},
 			publication.Frame{Route: RouteRPC, Connection: connection, Stream: stream, Sequence: 1, Keys: []publication.Key{key}})
 	}))
-	defer server.Close()
-	reply, err := server.Client().Post(server.URL+httpjson.Path, "application/json", bytes.NewReader(request))
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	body, err := io.ReadAll(reply.Body)
-	_ = reply.Body.Close()
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	return bufferedRelease{status: reply.StatusCode, header: reply.Header, body: body, connection: connection, stream: stream}
+	done := make(chan releaseResult, 1)
+	go func() {
+		result := releaseResult{bufferedRelease: bufferedRelease{connection: connection, stream: stream}}
+		reply, err := server.Client().Post(server.URL+httpjson.Path, "application/json", bytes.NewReader(request))
+		if err == nil {
+			var body []byte
+			body, err = io.ReadAll(reply.Body)
+			_ = reply.Body.Close()
+			result.status, result.header, result.body = reply.StatusCode, reply.Header, body
+		}
+		result.err = err
+		// Close waits for the handler, so everything the owner did for this
+		// release happens before the test receives its result.
+		server.Close()
+		done <- result
+	}()
+	return done
 }
 
 // indeterminateAnswer checks the typed control response that replaces an
-// indeterminate result.
+// indeterminate result while owner admission is still latched.
 func indeterminateAnswer(t *testing.T, got bufferedRelease, buffered []byte, key string) {
+	t.Helper()
+	indeterminateAnswerHint(t, got, buffered, key, indeterminateHint)
+}
+
+// indeterminateAnswerHint checks the typed control response that replaces
+// an indeterminate result, with exactly hint.
+func indeterminateAnswerHint(t *testing.T, got bufferedRelease, buffered []byte, key, hint string) {
 	t.Helper()
 	if got.status != http.StatusServiceUnavailable || got.header.Get("Content-Type") != "application/json" || got.header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("indeterminate answer: HTTP %d %v %s", got.status, got.header, got.body)
@@ -214,9 +248,9 @@ func indeterminateAnswer(t *testing.T, got bufferedRelease, buffered []byte, key
 	}
 	e := envelope.Error
 	if envelope.JSONRPC != "2.0" || string(envelope.ID) != "null" || envelope.Result != nil || e == nil || e.Code != -32016 || e.Message != "server or driver busy" ||
-		e.Data.Code != "busy" || !e.Data.Retryable || e.Data.Hint != indeterminateHint ||
+		e.Data.Code != "busy" || !e.Data.Retryable || e.Data.Hint != hint ||
 		len(e.Data.Details) != 2 || e.Data.Details["outcome"] != "unknown" || e.Data.Details["idempotencyKey"] != key {
-		t.Fatalf("indeterminate answer %s", got.body)
+		t.Fatalf("indeterminate answer %s; want hint %q", got.body, hint)
 	}
 }
 
@@ -319,14 +353,18 @@ func TestLatchedOwnerRefusesNewRequestsAndStreams(t *testing.T) {
 }
 
 // TestIndeterminateResultLatchesAndIsNeverReleased releases the dispatcher's
-// own indeterminate bead.create results through the owner's release path:
-// the owner latches admission, traces the latch and answers with the typed
-// control response instead of any buffered byte; new requests are refused
-// as latched until Recover, and a recovered owner latches again on the next
-// indeterminate result. A determinate busy result and a success are released
-// through the fence unchanged and do not latch.
+// own indeterminate bead.create results through the owner's release path
+// and holds each resolution in the TEST-ONLY Hooks.Resolving. While it is
+// held the owner has latched admission and traced the latch, new requests
+// are refused as latched and health reports the latch. Released, the
+// resolution drains the store's Head and reopens admission without
+// Owner.Recover, and the caller receives the typed control response with
+// the retry hint instead of any buffered byte. A reopened owner latches
+// again on the next indeterminate result. A determinate busy result and a
+// success are released through the fence unchanged and do not latch.
 func TestIndeterminateResultLatchesAndIsNeverReleased(t *testing.T) {
 	f := newWatchFixture(t)
+	holds := holdResolutions(f)
 	reader, writer := f.token(watchUser), f.token(watchAgent)
 	const key = "8a7b6c5d4e3f20112233445566778899"
 	singleRequest, single, batchRequest, batch := dispatcherIndeterminate(t, key)
@@ -358,18 +396,26 @@ func TestIndeterminateResultLatchesAndIsNeverReleased(t *testing.T) {
 	for round, tc := range []struct {
 		request, response []byte
 	}{{singleRequest, single}, {batchRequest, batch}} {
+		what := fmt.Sprintf("round %d", round)
 		mark := f.recorder.Mark()
-		got := f.release(writer, tc.request, tc.response)
-		indeterminateAnswer(t, got, tc.response, key)
+		pending := f.startRelease(writer, tc.request, tc.response)
+		held := holds.wait(t, what)
+		// The latched window: the resolution is held after the latch.
 		if status := f.owner.Fence().Status(); !status.Latched || status.Stats.OutstandingFrames != 0 {
-			t.Fatalf("round %d: fence after an indeterminate result = %+v", round, status)
+			t.Fatalf("%s: fence while the resolution is held = %+v", what, status)
 		}
 		latchedRefusal(t, "event.list", f.call(reader, EventListMethod, map[string]any{"filter": map[string]any{}, "limit": 10}, ""))
 		if report := f.health(); !report.Latched || report.Serving {
-			t.Fatalf("round %d: health = %+v", round, report)
+			t.Fatalf("%s: health = %+v", what, report)
 		}
-		if err := f.owner.Recover(f.ctx); err != nil {
-			t.Fatalf("round %d: Recover: %v", round, err)
+		if resolved := ownerEvents(f.recorder, mark, EventIndeterminateResolved); len(resolved) != 0 {
+			t.Fatalf("%s: resolved while the resolution was held: %+v", what, resolved)
+		}
+		held.open()
+		got := awaitRelease(t, pending, what)
+		indeterminateAnswerHint(t, got.bufferedRelease, tc.response, key, indeterminateRetryHint)
+		if status := f.owner.Fence().Status(); status.Latched || !f.owner.Fence().Serving() || status.Stats.OutstandingFrames != 0 {
+			t.Fatalf("%s: fence after the resolution = %+v; want admission reopened without Recover", what, status)
 		}
 		f.list(reader, map[string]any{})
 
@@ -380,20 +426,25 @@ func TestIndeterminateResultLatchesAndIsNeverReleased(t *testing.T) {
 		})
 		refusals := eventsAfter(events, mark, refusedNew(RouteRPC))
 		recovered := eventsAfter(events, mark, fenceKind(publication.EventLatchRecovered))
-		if len(latched) != 1 || len(marked) != 1 || len(refusals) != 1 || len(recovered) != 1 {
-			t.Fatalf("round %d: trace latched=%+v indeterminate=%+v refusals=%+v recovered=%+v", round, latched, marked, refusals, recovered)
+		resolved := ownerEvents(f.recorder, mark, EventIndeterminateResolved)
+		if len(latched) != 1 || len(marked) != 1 || len(refusals) != 1 || len(recovered) != 1 || len(resolved) != 1 {
+			t.Fatalf("%s: trace latched=%+v indeterminate=%+v refusals=%+v recovered=%+v resolved=%+v", what, latched, marked, refusals, recovered, resolved)
 		}
-		m := marked[0]
+		m, r := marked[0], resolved[0]
 		if latched[0].Error != "ordinary commit outcome unknown: bead.create" || m.Route != RouteRPC || m.Connection != got.connection ||
-			m.Stream != got.stream || m.Method != "bead.create" || m.Detail != key {
-			t.Fatalf("round %d: latch %+v and indeterminate_latched %+v", round, latched[0], m)
+			m.Stream != got.stream || m.Method != "bead.create" || m.Detail != key || held.request != got.stream || held.connection != got.connection {
+			t.Fatalf("%s: latch %+v, indeterminate_latched %+v, held resolution %+v", what, latched[0], m, held)
 		}
-		if !(latched[0].Seq < m.Seq && m.Seq < refusals[0].Seq && refusals[0].Error == "latched" && refusals[0].Seq < recovered[0].Seq) {
-			t.Fatalf("round %d: trace order latch=%d indeterminate=%d refusal=%d (%s) recovered=%d", round, latched[0].Seq, m.Seq, refusals[0].Seq, refusals[0].Error, recovered[0].Seq)
+		if r.Error != OrdinaryResolved || r.Route != RouteRPC || r.Connection != got.connection || r.Stream != got.stream || r.Method != "bead.create" ||
+			!strings.HasPrefix(r.Detail, "drained; admission reopened at latch epoch") {
+			t.Fatalf("%s: indeterminate_resolved %+v; want resolved after the drain", what, r)
+		}
+		if !(latched[0].Seq < m.Seq && m.Seq < refusals[0].Seq && refusals[0].Error == "latched" && refusals[0].Seq < recovered[0].Seq && recovered[0].Seq < r.Seq) {
+			t.Fatalf("%s: trace order latch=%d indeterminate=%d refusal=%d (%s) recovered=%d resolved=%d", what, latched[0].Seq, m.Seq, refusals[0].Seq, refusals[0].Error, recovered[0].Seq, r.Seq)
 		}
 		for _, event := range events {
 			if event.Seq > mark && event.Source == publication.SourceFence && event.Stream == got.stream {
-				t.Fatalf("round %d: the indeterminate result reached the fence's release path: %+v", round, event)
+				t.Fatalf("%s: the indeterminate result reached the fence's release path: %+v", what, event)
 			}
 		}
 	}
