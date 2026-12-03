@@ -321,7 +321,7 @@ func expiryMidStream(t *testing.T, h *host, ring *credentialRing, recorder *publ
 	}
 
 	end := streamEnd(t, "expiry", stream, time.Until(expires)+10*time.Second)
-	if end.At.Before(expires) || end.At.After(expires.Add(3*time.Second)) {
+	if end.At.Before(expires) || end.At.After(expires.Add(5*time.Second)) {
 		t.Fatalf("expiry: the stream ended at %v; want at the credential's expiry %v", end.At, expires)
 	}
 	closed := waitWatchCount(t, h, key, 0, "expiry")

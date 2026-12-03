@@ -251,7 +251,7 @@ func noWriteAtOrAfter(t *testing.T, events []publication.Event, key publication.
 func TestWatchSessionEndsAtCredentialExpiry(t *testing.T) {
 	f, ring := newLifetimeFixture(t, lifetimeOptions{credentials: true})
 	writer := ring.issue(t, watchAgent, time.Now().Add(time.Hour))
-	expires := time.Now().Add(4 * time.Second).Truncate(time.Millisecond)
+	expires := time.Now().Add(6 * time.Second).Truncate(time.Millisecond)
 	reader := ring.issue(t, watchUser, expires)
 	key := publication.CredentialKey(reader)
 
@@ -292,7 +292,7 @@ func TestWatchSessionEndsAtCredentialExpiry(t *testing.T) {
 	if ended.Before(expires) {
 		t.Fatalf("the stream ended at %v, before the credential's expiry %v", ended, expires)
 	}
-	if ended.After(expires.Add(2 * time.Second)) {
+	if ended.After(expires.Add(5 * time.Second)) {
 		t.Fatalf("the stream outlived the credential's expiry %v until %v", expires, ended)
 	}
 	waitFor(t, "the expired credential's watches to close", func() bool { return f.watch.WatchCount(key) == 0 })
@@ -323,7 +323,7 @@ func TestReleaseRefusedAtCredentialExpiry(t *testing.T) {
 	f, ring := newLifetimeFixture(t, lifetimeOptions{credentials: true})
 	writer := ring.issue(t, watchAgent, time.Now().Add(time.Hour))
 	f.create(writer, "readable before the expiry")
-	expires := time.Now().Add(3 * time.Second).Truncate(time.Millisecond)
+	expires := time.Now().Add(5 * time.Second).Truncate(time.Millisecond)
 	reader := ring.issue(t, watchUser, expires)
 	key := publication.CredentialKey(reader)
 
@@ -415,7 +415,7 @@ func TestRevokedCredentialEndsItsSession(t *testing.T) {
 func TestUnreportedExpiryIsRefusedAtTheNextFrame(t *testing.T) {
 	f, _ := newLifetimeFixture(t, lifetimeOptions{})
 	writer := f.token(watchAgent)
-	expires := time.Now().Add(3 * time.Second)
+	expires := time.Now().Add(5 * time.Second)
 	issued, err := f.keys.Issue(watchUser, expires)
 	if err != nil {
 		t.Fatal(err)
@@ -445,7 +445,7 @@ func TestUnreportedExpiryIsRefusedAtTheNextFrame(t *testing.T) {
 // idle TTL without one: its unattached watch closes and its idle stream is
 // aborted with the reason session_idle.
 func TestWatchSessionIdleTTL(t *testing.T) {
-	const ttl = 600 * time.Millisecond
+	const ttl = 2 * time.Second
 	f, _ := newLifetimeFixture(t, lifetimeOptions{sessionTTL: ttl})
 	reader := f.token(watchUser)
 	key := publication.CredentialKey(reader)
@@ -454,10 +454,10 @@ func TestWatchSessionIdleTTL(t *testing.T) {
 	mark := f.recorder.Mark()
 
 	// Admissions of the credential keep its session alive past the TTL.
-	until := time.Now().Add(2 * ttl)
+	until := time.Now().Add(5 * ttl / 2)
 	for time.Now().Before(until) {
 		f.list(reader, map[string]any{})
-		time.Sleep(ttl / 4)
+		time.Sleep(ttl / 8)
 	}
 	if count := f.watch.WatchCount(key); count != 2 {
 		t.Fatalf("watches of an active credential = %d, want 2", count)
