@@ -275,8 +275,10 @@ func abandon() { panic(http.ErrAbortHandler) }
 // unresolved indeterminate commit latches admission (latchIndeterminate) and
 // is replaced by a typed control response (answerIndeterminate). A transport
 // control response (authentication, framing, limits, notifications) carries
-// no dispatch result and is written as is. Any other result is staged,
-// admitted and written through the fence as frame (releaseFrame). Nothing is
+// no dispatch result and is written as is. The answer of a single
+// identity.stop call is released through the fence's control lane
+// (releaseControl). Any other result is staged, admitted and written through
+// the fence as frame (releaseFrame). Nothing is
 // written to a client that is gone (clientGone): the latch still happens, but
 // the response is abandoned.
 func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *responseBuffer, cell *rpcRequest, frame publication.Frame) {
@@ -304,8 +306,11 @@ func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *resp
 	if !cell.batch && len(cell.methods) == 1 && cell.methods[0] == StopMethod {
 		// The initiating identity.stop request receives its minimal effect
 		// status even though its own credential is now stopped. The status
-		// carries no protected data and restores no authority.
-		frame.Keys = nil
+		// carries no protected data and restores no authority: it is released
+		// as a control response, never refused by the data lane's capacity
+		// or its ordinary admission budget (releaseControl).
+		o.releaseControl(ctx, w, buffer.header, buffer.body.Bytes(), frame)
+		return
 	}
 	o.releaseFrame(ctx, w, buffer.header, buffer.body.Bytes(), frame)
 }
