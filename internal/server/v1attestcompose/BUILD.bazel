@@ -52,6 +52,7 @@ go_test(
         "//internal/core/ontology/edition2",
         "//internal/core/presence",
         "//internal/core/principal",
+        "//internal/core/publication",
         "//internal/plugins/authnapikey",
         "//internal/plugins/authzfixed",
         "//internal/plugins/authzpermits",
