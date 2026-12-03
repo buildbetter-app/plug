@@ -117,6 +117,14 @@ type decisionEntry struct {
 // intent names the earlier contributors it depends on.
 func (h *host) requireTerminal(t testing.TB, step string, fx *attestFixture, want terminalWant, params object) (gateattest.AttestResult, gateattest.Decision) {
 	t.Helper()
+	result, decision, _ := h.requireTerminalCall(t, step, fx, want, params)
+	return result, decision
+}
+
+// requireTerminalCall is requireTerminal that also returns the exact public
+// exchange, for cells that later compare replayed bytes with it.
+func (h *host) requireTerminalCall(t testing.TB, step string, fx *attestFixture, want terminalWant, params object) (gateattest.AttestResult, gateattest.Decision, rpcResult) {
+	t.Helper()
 	gate := nodeRef(want.gate)
 	instance := fx.sealed(t, want.gate)
 	before := h.digest(t, step+"/before")
@@ -215,7 +223,7 @@ func (h *host) requireTerminal(t testing.TB, step string, fx *attestFixture, wan
 		t.Fatalf("%s: fence admissions %d, ticket %d trace %v terminal %t contributors %v (want %v)",
 			step, fx.fence.count()-tickets, ticket, trace, intent.Terminal, contributors, wantContributors)
 	}
-	return result, decision
+	return result, decision, call
 }
 
 // requirePending runs one gate.attest call that must record a pending
