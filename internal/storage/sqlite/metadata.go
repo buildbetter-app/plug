@@ -462,7 +462,7 @@ func (s *Store) CurrentCheckpointGenerations(ctx context.Context) (driver.Meta, 
 		return driver.Meta{}, nil, err
 	}
 	meta, generations, err := sourceindex.SQLite.CurrentCheckpointGenerations(ctx, s.db)
-	if err == nil && meta.SchemaVersion != schemaVersion && meta.SchemaVersion != streamSchemaVersion {
+	if err == nil && !supportedSchemaVersion(meta.SchemaVersion) {
 		return driver.Meta{}, nil, driver.ErrUnsupported
 	}
 	return meta, generations, err

@@ -2,12 +2,15 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "restore",
-    srcs = ["allocation_history.go", "archive.go", "archive_spool_other.go", "archive_spool_windows.go", "marked_history.go", "native_head_archive.go", "native_hierarchy.go", "node_identity.go", "slug_history.go"],
+    srcs = ["allocation_history.go", "archive.go", "archive_spool_other.go", "archive_spool_windows.go", "format_g.go", "marked_history.go", "native_head_archive.go", "native_hierarchy.go", "node_identity.go", "slug_history.go"],
     importpath = "github.com/buildbetter-app/plugs/internal/core/restore",
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/dumpformat",
+        "//internal/core/gedition",
         "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/recordimage",
         "//internal/core/scopemigration",
@@ -30,8 +33,11 @@ go_test(
         "//internal/cli",
         "//internal/client",
         "//internal/core/dumpformat",
+        "//internal/core/gedition",
+        "//internal/core/gswitch",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/port",
         "//internal/core/scopecoverage",

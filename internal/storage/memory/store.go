@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 	"github.com/buildbetter-app/plugs/internal/storage/sourceindex"
@@ -26,8 +27,14 @@ func (Driver) Open(ctx context.Context, cfg driver.Config) (driver.Store, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if (cfg.DSN != "" && cfg.DSN != ":memory:") || len(cfg.Options) != 0 {
-		return nil, fmt.Errorf("memory: unsupported configuration")
+	if cfg.DSN != "" && cfg.DSN != ":memory:" {
+		return nil, fmt.Errorf("%w: memory unsupported configuration", driver.ErrUnsupported)
+	}
+	for k, v := range cfg.Options {
+		raw, ok := v.(string)
+		if k != gedition.OptionFormatEdition || !ok || raw != gedition.EditionG {
+			return nil, fmt.Errorf("%w: memory unsupported option %q", driver.ErrUnsupported, k)
+		}
 	}
 	return New(), nil
 }

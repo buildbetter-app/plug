@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"sync"
 
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/ontologymigration"
@@ -82,10 +83,12 @@ type Problem struct {
 }
 
 type Result struct {
-	Revision model.Revision     `json:"revision"`
-	Document *ontology.Document `json:"document,omitempty"`
-	Problems []Problem          `json:"problems"`
-	Drifted  bool               `json:"drifted"`
+	Revision     model.Revision             `json:"revision"`
+	Target       *gedition.ManagementTarget `json:"target,omitempty"`
+	Document     *ontology.Document         `json:"document,omitempty"`
+	EnvelopeJSON json.RawMessage            `json:"envelopeJson,omitempty"`
+	Problems     []Problem                  `json:"problems"`
+	Drifted      bool                       `json:"drifted"`
 }
 
 type CheckResult struct {
@@ -96,6 +99,7 @@ type CheckResult struct {
 
 type PlanRequest struct {
 	Project      string
+	Target       *gedition.ManagementTarget
 	Document     json.RawMessage
 	Expect       []model.Precondition
 	TypeMappings []TypeMapping
@@ -135,11 +139,13 @@ type PlannedRevision struct {
 	StoreID        driver.StoreID           `json:"storeId"`
 	Incarnation    string                   `json:"incarnation"`
 	BaseRevision   model.Revision           `json:"baseRevision"`
-	Principal      model.PrincipalRef       `json:"principal"`
-	Project        string                   `json:"project,omitempty"`
-	Source         SourceGuard              `json:"source"`
-	Document       service.OntologySource   `json:"document"`
-	Expect         []model.Precondition     `json:"expect"`
+	Principal      model.PrincipalRef         `json:"principal"`
+	Project        string                     `json:"project,omitempty"`
+	Target         *gedition.ManagementTarget `json:"target,omitempty"`
+	Source         SourceGuard                `json:"source"`
+	Document       service.OntologySource     `json:"document"`
+	Edition2Body   json.RawMessage            `json:"edition2Body,omitempty"`
+	Expect         []model.Precondition       `json:"expect"`
 	Migration      ontologymigration.Report `json:"migration"`
 	Ready          bool                     `json:"ready"`
 }
@@ -165,9 +171,10 @@ type DiffResult struct {
 
 // Patch is an RFC 6902 operation over the effective ontology document.
 type Patch struct {
-	Op    string             `json:"op"`
-	Path  string             `json:"path"`
-	Value *ontology.Document `json:"value,omitempty"`
+	Op           string             `json:"op"`
+	Path         string             `json:"path"`
+	Value        *ontology.Document `json:"value,omitempty"`
+	EnvelopeJSON json.RawMessage    `json:"envelopeJson,omitempty"`
 }
 
 type retainedPlan struct {

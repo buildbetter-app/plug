@@ -11,6 +11,7 @@ import (
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 	"github.com/buildbetter-app/plugs/internal/core/scopecoverage"
 	"github.com/buildbetter-app/plugs/internal/core/scopemigration"
 	"github.com/buildbetter-app/plugs/internal/core/service"
@@ -99,6 +100,13 @@ func (s *Service) authorizeSource(ctx context.Context, by model.PrincipalRef, sr
 			return err
 		}
 	}
+	if src.edition2Env != nil {
+		for scopeKey := range src.edition2Env.Overlays {
+			if err := s.authorize(ctx, by, src.guard.Ref, "ontology", scopeKey); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -122,12 +130,14 @@ func (s *Service) reader(ctx context.Context, by model.PrincipalRef, at *model.R
 }
 
 type source struct {
-	policy   *scopemigration.PolicyView
-	rebuild  bool
-	document service.OntologySource
-	compiled ontology.Snapshot
-	problems []Problem
-	guard    SourceGuard
+	policy      *scopemigration.PolicyView
+	rebuild     bool
+	document    service.OntologySource
+	edition2Env *edition2.Envelope
+	edition2Raw []byte
+	compiled    ontology.Snapshot
+	problems    []Problem
+	guard       SourceGuard
 }
 
 func sameRef(a, b model.Ref) bool {
@@ -157,6 +167,25 @@ func (s *Service) readSource(ctx context.Context, by model.PrincipalRef, r drive
 	}
 	if len(rows) != 1 || !sameRef(rows[0].Ref, ref) || rows[0].Kind != "ontology" || rows[0].Revision == "" || rows[0].Revision.Validate() != nil {
 		return source{}, failure("invalid_params", "unsupported protected ontology source identity, kind or revision")
+	}
+	if isEdition2EnvelopeBody(rows[0].Body) {
+		env, compiled, problems, err := decodeAndCompileEdition2Source(ctx, r, rows[0])
+		if err != nil {
+			return source{}, err
+		}
+		out := source{
+			edition2Env: env,
+			edition2Raw: append([]byte(nil), rows[0].Body...),
+			compiled:    compiled,
+			problems:    problems,
+			guard:       SourceGuard{Ref: ref, Revision: rows[0].Revision, BodyHash: bytesDigest(rows[0].Body), Digest: compiled.Digest()},
+		}
+		if len(out.problems) != 0 {
+			if err := s.authorizeSource(ctx, by, out); err != nil {
+				return source{}, err
+			}
+		}
+		return out, nil
 	}
 	// The service owner supplies the one strict source-envelope decoder.
 	doc, err := service.DecodeOntologySource(rows[0].Body)

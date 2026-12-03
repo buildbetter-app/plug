@@ -32,20 +32,28 @@ func (s *Service) Describe(ctx context.Context, by model.PrincipalRef, project, 
 	if len(src.problems) != 0 {
 		return result, nil
 	}
-	doc := src.compiled.Effective(project).Document()
-	if typ != "" {
-		t, exists := doc.Types[typ]
-		if !exists || t.Archived {
-			return Result{}, failure("not_found", "ontology type is unknown or archived")
+	if src.edition2Env != nil {
+		raw, err := edition2EffectiveJSON(src.edition2Env.EffectiveForScope(project), typ)
+		if err != nil {
+			return Result{}, err
 		}
-		w := doc.Workflows[t.Workflow]
-		statuses := map[string]ontology.Status{}
-		for _, key := range w.Statuses {
-			statuses[key] = doc.Statuses[key]
+		result.EnvelopeJSON = raw
+	} else {
+		doc := src.compiled.Effective(project).Document()
+		if typ != "" {
+			t, exists := doc.Types[typ]
+			if !exists || t.Archived {
+				return Result{}, failure("not_found", "ontology type is unknown or archived")
+			}
+			w := doc.Workflows[t.Workflow]
+			statuses := map[string]ontology.Status{}
+			for _, key := range w.Statuses {
+				statuses[key] = doc.Statuses[key]
+			}
+			doc = ontology.Document{Types: map[string]ontology.Type{typ: t}, Workflows: map[string]ontology.Workflow{t.Workflow: w}, Statuses: statuses}
 		}
-		doc = ontology.Document{Types: map[string]ontology.Type{typ: t}, Workflows: map[string]ontology.Workflow{t.Workflow: w}, Statuses: statuses}
+		result.Document = &doc
 	}
-	result.Document = &doc
 	checked, err := s.integrity(ctx, by, r, src, project)
 	if err != nil {
 		return Result{}, err
@@ -69,6 +77,16 @@ func (s *Service) Schema(ctx context.Context, by model.PrincipalRef, project, ty
 	}
 	if err = src.valid(); err != nil {
 		return nil, err
+	}
+	if src.edition2Env != nil {
+		schema, err := edition2Schema(src.edition2Env.EffectiveForScope(project), typ, status)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.recheckScope(ctx, by, r, src); err != nil {
+			return nil, err
+		}
+		return schema, nil
 	}
 	schema, violations := src.compiled.Effective(project).ForRuntime().Schema(typ, status)
 	if len(violations) != 0 {
@@ -127,13 +145,23 @@ func (s *Service) integrity(ctx context.Context, by model.PrincipalRef, r driver
 			if err != nil || !sameRef(ref, src.guard.Ref) {
 				return CheckResult{}, failure("invalid_params", "integrity check requires one authoritative ontology source")
 			}
-			checked := ontology.Check(src.compiled.Effective(row.State.Project).ForStoredRevision(row.Revision), &row.State, &row.State, model.FieldSet{"type"}, "ontology.check", ontology.GuardFacts{})
-			if len(checked.Violations) != 0 {
-				problemRefs = append(problemRefs, member)
-				problemOverlay = row.State.Project
-			}
-			for _, violation := range checked.Violations {
-				result.Problems = append(result.Problems, Problem{Path: fmt.Sprintf("beads.%s.%s", row.State.ID, violation.Field), Code: string(violation.Code), Message: violation.Message})
+			eff := src.compiled.Effective(row.State.Project).ForStoredRevision(row.Revision)
+			if eff.Edition2Mode() {
+				e2Problems := checkEdition2Row(eff.Edition2G(), row.State)
+				if len(e2Problems) != 0 {
+					problemRefs = append(problemRefs, member)
+					problemOverlay = row.State.Project
+					result.Problems = append(result.Problems, e2Problems...)
+				}
+			} else {
+				checked := ontology.Check(eff, &row.State, &row.State, model.FieldSet{"type"}, "ontology.check", ontology.GuardFacts{})
+				if len(checked.Violations) != 0 {
+					problemRefs = append(problemRefs, member)
+					problemOverlay = row.State.Project
+				}
+				for _, violation := range checked.Violations {
+					result.Problems = append(result.Problems, Problem{Path: fmt.Sprintf("beads.%s.%s", row.State.ID, violation.Field), Code: string(violation.Code), Message: violation.Message})
+				}
 			}
 		}
 	}
@@ -249,6 +277,29 @@ func (s *Service) Diff(ctx context.Context, by model.PrincipalRef, project strin
 	}
 	if left.valid() != nil || right.valid() != nil || !sameRef(left.guard.Ref, right.guard.Ref) {
 		return DiffResult{}, failure("invalid_params", "historical sources are incompatible or do not compile")
+	}
+	if left.edition2Env != nil && right.edition2Env != nil {
+		xraw, err := left.edition2Env.EffectiveForScope(project).CanonicalJSON()
+		if err != nil {
+			return DiffResult{}, err
+		}
+		yraw, err := right.edition2Env.EffectiveForScope(project).CanonicalJSON()
+		if err != nil {
+			return DiffResult{}, err
+		}
+		if current != nil {
+			if !sameRef(selected.guard.Ref, left.guard.Ref) {
+				return DiffResult{}, failure("not_found", "ontology history is unavailable")
+			}
+			if err := s.recheckScope(ctx, by, current, selected); err != nil {
+				return DiffResult{}, err
+			}
+		}
+		result := DiffResult{FromRevision: from, ToRevision: to, Patch: []Patch{}}
+		if string(xraw) != string(yraw) {
+			result.Patch = append(result.Patch, Patch{Op: "replace", Path: "", EnvelopeJSON: json.RawMessage(yraw)})
+		}
+		return result, nil
 	}
 	x, y := left.compiled.Effective(project).Document(), right.compiled.Effective(project).Document()
 	if current != nil {

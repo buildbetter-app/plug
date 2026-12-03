@@ -29,7 +29,7 @@ func (r *reader) blobInfo(ctx context.Context, hash driver.Hash) (blobInfo, erro
 	var info blobInfo
 	var size sql.NullInt64
 	query := `SELECT rowid, rev, length(data), NULL FROM blobs WHERE hash=? AND rev<=?`
-	if r.meta.SchemaVersion == streamSchemaVersion {
+	if r.meta.SchemaVersion == streamSchemaVersion || r.meta.SchemaVersion == formatGSchemaVersion {
 		query = `SELECT rowid, rev, length(data), stream_size FROM blobs WHERE hash=? AND rev<=?`
 	}
 	err := r.tx.QueryRowContext(ctx, query,

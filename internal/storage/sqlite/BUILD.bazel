@@ -6,6 +6,7 @@ go_library(
     importpath = "github.com/buildbetter-app/plugs/internal/storage/sqlite",
     visibility = ["//:__subpackages__"],
     deps = [
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/storage/driver",
         "//internal/storage/historystream",
@@ -25,6 +26,7 @@ go_test(
     embed = [":sqlite"],
     deps = [
         "//internal/core/dumpformat",
+        "//internal/core/gedition",
         "//internal/core/model",
         "//internal/core/pipeline",
         "//internal/core/port",

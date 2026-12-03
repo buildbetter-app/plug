@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/buildbetter-app/plugs/internal/core/gedition"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 )
@@ -27,9 +28,10 @@ const (
 // Type are mandatory; an empty ID selects all rows of that project and type.
 // Overlapping writes to the same row member are refused, even if identical.
 type Target struct {
-	Project string `json:"project"`
-	Type    string `json:"type"`
-	ID      string `json:"id,omitempty"`
+	Project          string                     `json:"project"`
+	ManagementTarget *gedition.ManagementTarget `json:"managementTarget,omitempty"`
+	Type             string                     `json:"type"`
+	ID               string                     `json:"id,omitempty"`
 }
 
 // Directive is an internal typed contract, not an expansion of ontology.plan's
@@ -62,6 +64,7 @@ type Request struct {
 	Current    Version
 	Candidate  Version
 	Directives []Directive
+	Target     *gedition.ManagementTarget
 }
 
 // Row preserves the complete ontology view, including unknown custom fields
@@ -190,10 +193,11 @@ type RowPlan struct {
 }
 
 type Report struct {
-	Format             string                   `json:"format"`
-	PlanDigest         string                   `json:"planDigest"`
-	MigrationRevision  model.Revision           `json:"migrationRevision,omitempty"`
-	Current            Reference                `json:"current"`
+	Format             string                     `json:"format"`
+	PlanDigest         string                     `json:"planDigest"`
+	MigrationRevision  model.Revision             `json:"migrationRevision,omitempty"`
+	Target             *gedition.ManagementTarget `json:"target,omitempty"`
+	Current            Reference                  `json:"current"`
 	Candidate          Reference                `json:"candidate"`
 	Compilation        ontology.CompilationPlan `json:"compilation"`
 	Inventory          Inventory                `json:"inventory"`
