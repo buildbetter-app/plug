@@ -731,6 +731,17 @@ func sameEntries(a, b []FloorEntry) bool {
 
 // ---- validation and canonical request digests ----
 
+// ValidField reports whether value satisfies the registry's rule for every
+// identifier, key, lifetime and digest field: non-empty UTF-8 of at most
+// MaxFieldBytes bytes without control characters. An owner checks the fields
+// of a stop with it before any local commit, so an entry the registry must
+// refuse never reaches the owner's outbox.
+func ValidField(value string) bool { return validField(value) }
+
+// ValidateEntry applies the registry's AppendStop entry rules to entry. The
+// error wraps ErrInvalid; the registry refuses exactly these entries.
+func ValidateEntry(entry FloorEntry) error { return validEntry(entry) }
+
 // validField accepts a non-empty bounded UTF-8 string without control
 // characters.
 func validField(value string) bool {

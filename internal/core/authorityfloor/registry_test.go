@@ -576,6 +576,64 @@ func TestRequestsAreValidated(t *testing.T) {
 	}
 }
 
+// TestExportedFieldRulesAreTheRegistryRules pins ValidField and
+// ValidateEntry to the registry's own refusals: an owner that checks a stop
+// with them before its local commit never commits an entry the registry
+// must refuse, and refuses nothing the registry would accept.
+func TestExportedFieldRulesAreTheRegistryRules(t *testing.T) {
+	t.Parallel()
+	for value, want := range map[string]bool{
+		"credential":                         true,
+		strings.Repeat("k", MaxFieldBytes):   true,
+		strings.Repeat("k", MaxFieldBytes+1): false,
+		"":                                   false,
+		"key\n":                              false,
+		"life\x01time":                       false,
+		"nul\x00":                            false,
+		"del\x7f":                            false,
+		string([]byte{0xff, 0xfe}):           false,
+		"caf\u00e9 \u00b5 non-ASCII text":    true,
+	} {
+		if got := ValidField(value); got != want {
+			t.Errorf("ValidField(%q) = %v, want %v", value, got, want)
+		}
+	}
+	f := newFixture(t)
+	ctx := context.Background()
+	term := f.open(openRequest(instA, "open", 0))
+	m := newModel(instA)
+	refused := map[string]func(*FloorEntry){
+		"513-byte key":         func(e *FloorEntry) { e.Key = strings.Repeat("k", MaxFieldBytes+1) },
+		"key with a newline":   func(e *FloorEntry) { e.Key += "\n" },
+		"control in lifetime":  func(e *FloorEntry) { e.Lifetime = "credential\x07" },
+		"invalid UTF-8 key":    func(e *FloorEntry) { e.Key = string([]byte{0xc3, 0x28}) },
+		"empty stop ID":        func(e *FloorEntry) { e.StopID = "" },
+		"zero sequence":        func(e *FloorEntry) { e.Sequence = 0 },
+		"oversized prior link": func(e *FloorEntry) { e.Previous = strings.Repeat("p", MaxFieldBytes+1) },
+	}
+	for name, mutate := range refused {
+		entry := m.next(term.Term, 1, "key-1")
+		mutate(&entry)
+		entry = chained(instA, entry)
+		if err := ValidateEntry(entry); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("ValidateEntry accepted an entry with a %s: %v", name, err)
+		}
+		if _, err := f.registry.AppendStop(ctx, appendRequest(instA, "append-"+name, ownerA, entry)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("the registry did not refuse an entry with a %s as invalid: %v", name, err)
+		}
+	}
+	// The boundary entry passes both and is appended.
+	edge := m.next(term.Term, 1, strings.Repeat("k", MaxFieldBytes))
+	edge.StopID = "stop:edge"
+	edge = chained(instA, edge)
+	if err := ValidateEntry(edge); err != nil {
+		t.Fatalf("ValidateEntry refused a %d-byte key: %v", MaxFieldBytes, err)
+	}
+	if _, err := f.registry.AppendStop(ctx, appendRequest(instA, "append-edge", ownerA, edge)); err != nil {
+		t.Fatalf("the registry refused a %d-byte key: %v", MaxFieldBytes, err)
+	}
+}
+
 func TestRegistryFileStaysOutsidePlugStores(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
