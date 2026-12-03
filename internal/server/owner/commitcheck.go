@@ -11,5 +11,8 @@ import "context"
 // stopped key unauthenticated). The binding is a single context value, so a
 // trusted composition seam that binds its own pre-COMMIT callback for a
 // request replaces the owner's; such a callback calls CheckCommit with the
-// commit's own context to keep the owner's check and its answers.
+// commit's own context to keep the owner's check and its answers. A check
+// that passes marks the request's commit as checked, as the bound callback
+// does, so its release answers a published result whose bearer cannot be
+// re-admitted with the committed outcome rather than a bare refusal.
 func (o *Owner) CheckCommit(ctx context.Context) error { return o.checkCommit(ctx) }
