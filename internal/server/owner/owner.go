@@ -60,12 +60,15 @@ var (
 	ErrContinuity = errors.New("owner: local journal and external floor disagree")
 	// ErrFloorPending refuses a clean close while a stop is unconfirmed.
 	ErrFloorPending = errors.New("owner: a stop is pending external floor confirmation")
-	// ErrUnownedCheckpoint refuses start on a store with an installed
-	// edge-property epoch whose checkpoint metadata contract does not own the
-	// owner journal key. Publishing an unowned checkpoint key there would
+	// ErrUnownedCheckpoint refuses start on a store whose ontology installed
+	// or requires edge-property coverage when no installed epoch's checkpoint
+	// metadata contract owns the owner journal key: the epoch's metadata does
+	// not own it, a covered source has no installed epoch yet (its coverage
+	// build would meet the unowned key), or the store's reader cannot read
+	// the epoch definitions. Publishing an unowned checkpoint key there would
 	// permanently break edge-property lookups, scope-ready selection and the
 	// coverage builds; registering the owner is a B0 decision.
-	ErrUnownedCheckpoint = errors.New("owner: the owner journal checkpoint key has no registered checkpoint owner on a store with an installed edge-property epoch; publishing it would break edge-property and scope-ready coverage (register the owner at B0 before starting I here)")
+	ErrUnownedCheckpoint = errors.New("owner: the owner journal checkpoint key has no registered checkpoint owner on a store whose ontology installed or requires edge-property coverage; publishing it would break edge-property and scope-ready coverage (register the owner at B0 before starting I here)")
 )
 
 // Binding names the installation this owner serves. Installation and Owner
@@ -468,10 +471,27 @@ func (o *Owner) Recover(ctx context.Context) error {
 }
 
 // checkCheckpointOwnership refuses start, before the journal publishes
-// anything, when the store has an installed edge-property epoch whose
-// checkpoint metadata contract does not own the journal key. An unmarked
-// store (no scope identity epoch) has no such epoch. A store whose
-// coverage cannot be classified fails closed.
+// anything, unless publishing the journal key leaves the store's
+// edge-property coverage intact. On one pinned reader it classifies the
+// stored ontology sources (CoveredOntologySources) and reads the scope
+// policy, then checks the edge-property epoch of every covered source's
+// digest and of the scope policy's ontology:
+//
+//   - An installed epoch whose checkpoint metadata does not own the journal
+//     key is refused (ErrUnownedCheckpoint).
+//   - A covered source without an installed epoch is refused: its coverage is
+//     installed or required, so the coverage build would meet the unowned
+//     key. A store with no scope identity seal (no policy) can still be
+//     covered: an ontology publication with scope types installs an epoch
+//     without one.
+//   - A covered store whose reader cannot read epoch definitions is refused.
+//   - With no covered source, a store without a policy, a policy without an
+//     installed epoch and a reader without definitions start as before.
+//
+// A store that cannot be classified fails closed (ErrUnclassifiedCoverage).
+// Each decision is traced as EventCheckpointOwnership with the outcome in
+// Event.Method, the epoch digest in Event.Digest and, for a refusal or a
+// failure, the source and reason in Event.Error.
 func (o *Owner) checkCheckpointOwnership(ctx context.Context, incarnation string) error {
 	if o.domain == nil {
 		return errors.New("owner: the composition's domain service is not bound")
@@ -481,35 +501,62 @@ func (o *Owner) checkCheckpointOwnership(ctx context.Context, incarnation string
 		return err
 	}
 	defer reader.Close()
+	covered, err := CoveredOntologySources(ctx, reader)
+	if err != nil {
+		return o.ownershipFailed("", err)
+	}
 	policy, err := o.domain.ScopePolicyAt(ctx, reader)
 	if err != nil {
-		return fmt.Errorf("owner: cannot classify the store's edge-property coverage: %w", err)
+		return o.ownershipFailed("", fmt.Errorf("%w: %w", ErrUnclassifiedCoverage, err))
 	}
-	if policy == nil {
-		o.traceOwnership(OwnershipNoScopePolicy)
+	if len(covered) == 0 && policy == nil {
+		o.traceOwnership(OwnershipNoScopePolicy, "", nil)
 		return nil
 	}
 	definitions, ok := reader.(driver.EdgePropertyDefinitionReader)
 	if !ok {
-		o.traceOwnership(OwnershipNoDefinitionReader)
+		if len(covered) != 0 {
+			return o.refuseOwnership(covered[0].Digest, fmt.Errorf("%w: %s cannot be checked: the store's reader has no edge-property definition reader", ErrUnownedCheckpoint, covered[0]))
+		}
+		o.traceOwnership(OwnershipNoDefinitionReader, policy.Ontology.Digest(), nil)
 		return nil
 	}
-	certificate, err := definitions.EdgePropertyDefinitions(ctx, policy.Ontology.Digest())
-	if errors.Is(err, driver.ErrUnsupported) {
-		o.traceOwnership(OwnershipNoEpoch) // no edge-property epoch is installed for this ontology
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("owner: cannot read the installed edge-property epoch: %w", err)
-	}
-	if certificate.Metadata != nil {
-		if _, owned := certificate.Metadata.Owner(o.journal.key()); owned {
-			o.traceOwnership(OwnershipRegistered)
-			return nil
+	for _, source := range covered {
+		if err := o.checkEpoch(ctx, definitions, source.Digest, &source); err != nil {
+			return err
 		}
 	}
-	o.traceOwnership(OwnershipRefused)
-	return ErrUnownedCheckpoint
+	if policy != nil && !coversDigest(covered, policy.Ontology.Digest()) {
+		return o.checkEpoch(ctx, definitions, policy.Ontology.Digest(), nil)
+	}
+	return nil
+}
+
+// checkEpoch checks the installed edge-property epoch keyed by digest.
+// source is the covered source the digest belongs to, or nil for the scope
+// policy's ontology when no covered source shares its digest: then a missing
+// epoch is the no_edge_property_epoch outcome, while a covered source without
+// an epoch is refused.
+func (o *Owner) checkEpoch(ctx context.Context, definitions driver.EdgePropertyDefinitionReader, digest string, source *CoveredSource) error {
+	subject := "the scope policy's ontology (digest " + digest + ")"
+	if source != nil {
+		subject = source.String()
+	}
+	certificate, err := definitions.EdgePropertyDefinitions(ctx, digest)
+	switch {
+	case errors.Is(err, driver.ErrUnsupported) && source == nil:
+		o.traceOwnership(OwnershipNoEpoch, digest, nil) // no edge-property epoch is installed for this ontology
+		return nil
+	case errors.Is(err, driver.ErrUnsupported):
+		return o.refuseOwnership(digest, fmt.Errorf("%w: %s has no installed edge-property epoch; the coverage build it needs would meet the unowned journal key", ErrUnownedCheckpoint, subject))
+	case err != nil:
+		return o.ownershipFailed(digest, fmt.Errorf("%w: cannot read the installed edge-property epoch of %s: %w", ErrUnclassifiedCoverage, subject, err))
+	}
+	if _, owned := certificate.Metadata.Owner(o.journal.key()); owned {
+		o.traceOwnership(OwnershipRegistered, digest, nil)
+		return nil
+	}
+	return o.refuseOwnership(digest, fmt.Errorf("%w: the installed edge-property epoch of %s does not own %s", ErrUnownedCheckpoint, subject, o.journal.key()))
 }
 
 // Checkpoint ownership outcomes, traced as EventCheckpointOwnership with the
@@ -520,15 +567,32 @@ const (
 	OwnershipNoDefinitionReader = "no_definition_reader"
 	OwnershipNoEpoch            = "no_edge_property_epoch"
 	OwnershipRegistered         = "registered"
-	OwnershipRefused            = "unowned_checkpoint_refused"
+	// OwnershipRefused is every refusal (ErrUnownedCheckpoint); Event.Error
+	// names the source, its coverage (installed or required) and the reason.
+	OwnershipRefused = "unowned_checkpoint_refused"
+	// OwnershipUnclassified is a start that failed closed because the
+	// coverage could not be classified (ErrUnclassifiedCoverage).
+	OwnershipUnclassified = "coverage_unclassified"
 )
 
-func (o *Owner) traceOwnership(outcome string) {
-	event := publication.Event{Kind: EventCheckpointOwnership, Method: outcome, Stream: o.journal.key()}
-	if outcome == OwnershipRefused {
-		event.Error = ErrUnownedCheckpoint.Error()
+func (o *Owner) traceOwnership(outcome, digest string, err error) {
+	event := publication.Event{Kind: EventCheckpointOwnership, Method: outcome, Stream: o.journal.key(), Digest: digest}
+	if err != nil {
+		event.Error = err.Error()
 	}
 	o.trace(event)
+}
+
+// refuseOwnership traces and returns a refusal.
+func (o *Owner) refuseOwnership(digest string, err error) error {
+	o.traceOwnership(OwnershipRefused, digest, err)
+	return err
+}
+
+// ownershipFailed traces and returns a classification failure.
+func (o *Owner) ownershipFailed(digest string, err error) error {
+	o.traceOwnership(OwnershipUnclassified, digest, err)
+	return err
 }
 
 func (o *Owner) readFloor(ctx context.Context, lineage string) (authorityfloor.State, error) {
