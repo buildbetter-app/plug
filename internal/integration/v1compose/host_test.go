@@ -142,8 +142,11 @@ type host struct {
 	facts   authzfixed.Facts
 	term    uint64
 	seq     int
-	ids     map[string]*identity
-	tokens  []string
+	// released counts public RPC responses with HTTP 200 and a body: the
+	// dispatch results the owner must release through its fence.
+	released int
+	ids      map[string]*identity
+	tokens   []string
 }
 
 func newIssuer(t *testing.T, name string, kinds map[principal.Kind]string, c *clock) *principalauthn.Issuer {

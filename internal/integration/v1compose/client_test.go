@@ -132,6 +132,9 @@ func (h *host) callOnce(step, who, token, method string, params map[string]any, 
 		h.t.Fatalf("%s: non-JSON response (HTTP %d): %s", step, res.StatusCode, raw)
 	}
 	r.Result, r.Error, r.Replayed = envelope.Result, envelope.Error, envelope.Meta.Replayed
+	if r.Status == http.StatusOK && len(raw) > 0 {
+		h.released++
+	}
 	h.credentialFree(step, raw)
 	h.ev.wire(step, who, method, r, before, after)
 	return r

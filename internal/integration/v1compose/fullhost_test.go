@@ -453,5 +453,6 @@ func (h *host) fhRebindN(step string) {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	h.ev.readback(step, "profile N composed on the same store and lease", map[string]any{"profile": n.Profile(), "layerDigest": n.Layer().Layer.Digest, "listen": h.base})
+	h.ev.host(strings.TrimPrefix(h.base, "http://"), h.meta())
+	h.ev.readback(step, "profile N composed on the same store and lease", map[string]any{"profile": n.Profile(), "layerDigest": n.Layer().Layer.Digest, "listen": h.base, "durableStops": n.Stops()})
 }

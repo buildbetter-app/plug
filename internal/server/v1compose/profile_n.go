@@ -11,6 +11,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/principal"
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/server/authn"
+	"github.com/buildbetter-app/plugs/internal/server/owner"
 	"github.com/buildbetter-app/plugs/internal/server/principalauthn"
 	"github.com/buildbetter-app/plugs/internal/server/rpc"
 	"github.com/buildbetter-app/plugs/internal/server/stepup"
@@ -25,8 +26,8 @@ var ErrReadOnlyRegistry = errors.New("v1compose: profile N has no owner fence; p
 
 // NConfig is trusted composition-root state for one profile N host.
 type NConfig struct {
-	// Store and Lease are the caller's store and lease. No owner term may be
-	// open on the store while profile N serves it.
+	// Store and Lease are the caller's store and lease. NewProfileN refuses
+	// a store whose owner journal records a term that was not closed.
 	Store driver.Store
 	Lease driver.ActiveLease
 	// Installation names the protected principal registry to resolve
@@ -48,11 +49,14 @@ type NConfig struct {
 // (pipeline.Writer with no authorizer, service.Service bound by
 // rpc.BindService, rpc.New in authenticated mode) with the V1 catalog,
 // edition-2 layer and ontology audit, and the binding-aware provider over the
-// store's protected principal registry, read only. There is no authorizer, no
-// V1 extension, no presence route, no owner term and no fence: every refusal
-// comes from the Writer's own protection, which holds under any authorizer
-// because authorization only narrows. As with any authn-only composition,
-// admission refuses scoped principals (agents); users and services remain.
+// store's protected principal registry, read only, guarded by the owner's
+// durable keyed stops (owner.StopGuards over the stops recorded in the owner
+// journal), so a credential stopped on an owner host stays refused. There is
+// no authorizer, no V1 extension, no presence route, no owner term and no
+// fence: every refusal comes from the Writer's own protection, which holds
+// under any authorizer because authorization only narrows. As with any
+// authn-only composition, admission refuses scoped principals (agents); users
+// and services remain.
 type NHost struct {
 	config   NConfig
 	layer    V1Layer
@@ -60,11 +64,13 @@ type NHost struct {
 	registry *principal.Registry
 	provider *principalauthn.Provider
 	serving  *served
+	stops    int
 }
 
 // NewProfileN composes profile N on config.Store and config.Lease. It
-// refuses a covered store and a protected ontology source that is not the V1
-// catalog before constructing anything.
+// refuses a covered store, a protected ontology source that is not the V1
+// catalog, and a store whose owner journal records an open term (or cannot be
+// read), before constructing anything.
 func NewProfileN(ctx context.Context, config NConfig) (*NHost, error) {
 	if ctx == nil {
 		return nil, errors.New("v1compose: a context is required")
@@ -80,6 +86,10 @@ func NewProfileN(ctx context.Context, config NConfig) (*NHost, error) {
 		return nil, err
 	}
 	if err := verifyOntologySource(ctx, config.Store, config.OntologyRef, layer); err != nil {
+		return nil, err
+	}
+	stops, err := loadOwnerState(ctx, config.Store, config.Installation)
+	if err != nil {
 		return nil, err
 	}
 	installed := service.NewOntology(layer.Snapshot.Effective)
@@ -113,7 +123,11 @@ func NewProfileN(ctx context.Context, config NConfig) (*NHost, error) {
 	if err != nil {
 		return nil, err
 	}
-	admission, err := authn.New(authn.Config{Provider: provider})
+	guards, err := owner.StopGuards(stops, nil)
+	if err != nil {
+		return nil, err
+	}
+	admission, err := authn.New(authn.Config{Provider: authn.Guard(provider, guards)})
 	if err != nil {
 		return nil, err
 	}
@@ -121,8 +135,11 @@ func NewProfileN(ctx context.Context, config NConfig) (*NHost, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &NHost{config: config, layer: layer, handler: handler, registry: registry, provider: provider}, nil
+	return &NHost{config: config, layer: layer, handler: handler, registry: registry, provider: provider, stops: len(stops)}, nil
 }
+
+// Stops reports how many durable keyed stops profile N enforces.
+func (n *NHost) Stops() int { return n.stops }
 
 // refuseRegistryWrites is profile N's commit gate: protected registry writes
 // are refused before any commit.

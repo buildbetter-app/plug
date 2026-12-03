@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authz"
@@ -148,6 +149,13 @@ type AttestParts struct {
 // V1 ordinary extension (so its permits are already installed on the typed
 // chain) and before the caller's extensions; a nil hook keeps the ordinary
 // leaf's refusing default (gatestate.RefuseObligations).
+//
+// The hook is returned before any route is bound, so an attestation writer
+// that only exists once its extension binds (it needs the HostBinding's
+// Fence, Checker or Chain) must return a hook that late-binds to that writer
+// and refuses until it is bound. Parts.Gate is a principal.CommitGate (the
+// protected-write fence port); an attestation writer that commits through
+// the owner fence takes HostBinding.Fence in BindHost instead.
 type Attestation func(ctx context.Context, parts AttestParts) ([]authzrpc.HostExtension, gatestate.ObligationHook, error)
 
 // readRecord reads one record at the store head through a read snapshot.
@@ -175,8 +183,8 @@ func readRecord(ctx context.Context, store driver.Store, ref model.Ref) (driver.
 // holds exactly the V1 catalog: kind ontology, the merged edition-1
 // projection as its base, no overlays, plugins, coverage or migration marker.
 func verifyOntologySource(ctx context.Context, store driver.Store, ref model.Ref, layer V1Layer) error {
-	if !ref.IsID() || ref.ID == "" {
-		return fmt.Errorf("%w: the ontology ref is not an ID", ErrOntologySource)
+	if !protectedOntologyRef(ref) {
+		return fmt.Errorf("%w: the ontology ref is not a protected branch-zero ontology ID", ErrOntologySource)
 	}
 	record, ok, err := readRecord(ctx, store, ref)
 	if err != nil {
@@ -203,8 +211,49 @@ func verifyOntologySource(ctx context.Context, store driver.Store, ref model.Ref
 	return nil
 }
 
+// protectedOntologyRef mirrors the tracked ontology audit's runtime rule for a
+// protected source ref (service.protectedOntologyRef): an ID ref on branch
+// zero named "ontology" or "ontology/...". Composition refuses any other ref
+// instead of serving a host whose first audited write would fail.
+func protectedOntologyRef(ref model.Ref) bool {
+	return ref.IsID() && ref.ID != "" && ref.Branch.IsZero() && (ref.ID == "ontology" || strings.HasPrefix(ref.ID, "ontology/"))
+}
+
+// boundNamespace returns the namespace the CP7 checker binds for configured
+// (authzrpc's checker construction): each unset field defaults to the store's
+// ID and incarnation, installation "fixed" and authority/0, and the result
+// must validate and match the store. The lifecycle policy check and the
+// attestation parts use this namespace, not the raw configured one.
+func boundNamespace(ctx context.Context, store driver.Store, configured authz.Namespace) (authz.Namespace, error) {
+	meta, err := store.Meta(ctx)
+	if err != nil {
+		return authz.Namespace{}, err
+	}
+	ns := configured
+	if ns.StoreID == "" {
+		ns.StoreID = string(meta.StoreID)
+	}
+	if ns.Incarnation == "" {
+		ns.Incarnation = meta.Incarnation
+	}
+	if ns.InstallationID == "" {
+		ns.InstallationID = "fixed"
+	}
+	if ns.Authority.ID == "" {
+		ns.Authority = model.RefByID("authority", model.Natural64(0))
+	}
+	if err := ns.Validate(); err != nil {
+		return authz.Namespace{}, fmt.Errorf("v1compose: invalid namespace: %w", err)
+	}
+	if ns.StoreID != string(meta.StoreID) || ns.Incarnation != meta.Incarnation {
+		return authz.Namespace{}, errors.New("v1compose: the namespace does not match the store")
+	}
+	return ns, nil
+}
+
 // verifyLifecyclePolicy requires the profile L lifecycle policy record: kind
-// lifecycle_policy, the host's namespace and at least one grant.
+// lifecycle_policy, the bound namespace and at least one grant, each valid
+// under the runtime grant rules (validLifecycleGrant).
 func verifyLifecyclePolicy(ctx context.Context, store driver.Store, ref model.Ref, namespace authz.Namespace) error {
 	if !ref.IsID() || ref.ID == "" {
 		return fmt.Errorf("%w: the policy ref is not an ID", ErrLifecyclePolicy)
@@ -223,5 +272,42 @@ func verifyLifecyclePolicy(ctx context.Context, store driver.Store, ref model.Re
 	if policy.Namespace != namespace || len(policy.Grants) == 0 {
 		return fmt.Errorf("%w: record %s", ErrLifecyclePolicy, ref.ID)
 	}
+	for _, grant := range policy.Grants {
+		if !validLifecycleGrant(grant) {
+			return fmt.Errorf("%w: record %s has an invalid grant", ErrLifecyclePolicy, ref.ID)
+		}
+	}
 	return nil
+}
+
+// validLifecycleGrant mirrors the runtime lifecycle grant rules that do not
+// depend on the request snapshot (authzrpc lifecycle.go): an exact user
+// principal with no sponsor or caveats, a canonical project or a valid scope
+// (never both), a valid type and statuses, an allow or deny effect, and at
+// least one action, each modify, transition or override_guard. Whether a
+// scope grant applies (the store marks native scopes) stays a runtime check.
+func validLifecycleGrant(grant authzrpc.LifecycleGrant) bool {
+	principal := grant.Principal
+	if principal.Kind != "user" || principal.Sponsor != nil || len(principal.Caveats) != 0 || !authz.ValidID(principal.ID) {
+		return false
+	}
+	if grant.Scope != nil {
+		if grant.Project != (model.Ref{}) || grant.Scope.Validate() != nil {
+			return false
+		}
+	} else if authz.CanonicalRef(grant.Project) != nil {
+		return false
+	}
+	if !authz.ValidID(grant.Type) || !authz.ValidID(grant.FromStatus) || !authz.ValidID(grant.ToStatus) {
+		return false
+	}
+	if (grant.Effect != authz.Allow && grant.Effect != authz.Deny) || len(grant.Actions) == 0 {
+		return false
+	}
+	for _, action := range grant.Actions {
+		if action != authz.Modify && action != authz.Transition && action != authz.OverrideGuard {
+			return false
+		}
+	}
+	return true
 }

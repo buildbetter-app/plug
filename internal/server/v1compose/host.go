@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
+	"github.com/buildbetter-app/plugs/internal/core/authz"
 	"github.com/buildbetter-app/plugs/internal/core/gatestate"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/presence"
@@ -143,12 +144,13 @@ func New(ctx context.Context, config Config) (*Host, error) {
 		return nil, err
 	}
 	var layer *V1Layer
+	var namespace authz.Namespace
 	if config.V1 != nil {
-		compiled, err := prepareV1(ctx, config)
+		compiled, bound, err := prepareV1(ctx, config)
 		if err != nil {
 			return nil, err
 		}
-		layer = &compiled
+		layer, namespace = &compiled, bound
 	}
 	slot := &fenceSlot{}
 	registry, err := principal.NewRegistry(principal.RegistryConfig{
@@ -192,7 +194,7 @@ func New(ctx context.Context, config Config) (*Host, error) {
 	if config.V1 != nil {
 		v1, err := bindV1(ctx, config, &host, *layer, AttestParts{
 			StepUp: ext, Registry: registry, Store: config.Host.Store, Lease: config.Host.Lease,
-			Installation: config.Installation, Namespace: config.Host.Namespace, Gate: slot.gate, Now: config.Now,
+			Installation: config.Installation, Namespace: namespace, Gate: slot.gate, Now: config.Now,
 		})
 		if err != nil {
 			return nil, err
@@ -215,38 +217,43 @@ func New(ctx context.Context, config Config) (*Host, error) {
 	return &Host{config: config, owner: o, registry: registry, provider: provider, presence: service, stepup: ext, slot: slot, layer: layer}, nil
 }
 
-// prepareV1 validates the V1 configuration, compiles the digest-pinned layer
-// and verifies the protected records it depends on. It reads only.
-func prepareV1(ctx context.Context, config Config) (V1Layer, error) {
+// prepareV1 validates the V1 configuration, compiles the digest-pinned layer,
+// verifies the protected records it depends on and returns the namespace the
+// CP7 checker will bind (boundNamespace). It reads only.
+func prepareV1(ctx context.Context, config Config) (V1Layer, authz.Namespace, error) {
 	v1 := config.V1
 	switch v1.Profile {
 	case ProfileI:
 		if v1.LifecyclePolicy != (model.Ref{}) {
-			return V1Layer{}, errors.New("v1compose: profile I has no lifecycle policy")
+			return V1Layer{}, authz.Namespace{}, errors.New("v1compose: profile I has no lifecycle policy")
 		}
 	case ProfileL:
 		if v1.LifecyclePolicy == (model.Ref{}) {
-			return V1Layer{}, errors.New("v1compose: profile L requires the User-close lifecycle policy")
+			return V1Layer{}, authz.Namespace{}, errors.New("v1compose: profile L requires the User-close lifecycle policy")
 		}
 	default:
-		return V1Layer{}, fmt.Errorf("v1compose: profile %q is not an owner host profile", v1.Profile)
+		return V1Layer{}, authz.Namespace{}, fmt.Errorf("v1compose: profile %q is not an owner host profile", v1.Profile)
 	}
 	if config.Host.Ontology != nil || config.Host.Audit != nil || config.Host.HistoricalOntology != nil || config.Host.LifecyclePolicy != nil {
-		return V1Layer{}, errors.New("v1compose: Host.Ontology, Audit, HistoricalOntology and LifecyclePolicy must be unset with V1; the builder installs the V1 layer")
+		return V1Layer{}, authz.Namespace{}, errors.New("v1compose: Host.Ontology, Audit, HistoricalOntology and LifecyclePolicy must be unset with V1; the builder installs the V1 layer")
 	}
 	layer, err := CompileV1Layer()
 	if err != nil {
-		return V1Layer{}, err
+		return V1Layer{}, authz.Namespace{}, err
 	}
 	if err := verifyOntologySource(ctx, config.Host.Store, v1.OntologyRef, layer); err != nil {
-		return V1Layer{}, err
+		return V1Layer{}, authz.Namespace{}, err
+	}
+	namespace, err := boundNamespace(ctx, config.Host.Store, config.Host.Namespace)
+	if err != nil {
+		return V1Layer{}, authz.Namespace{}, err
 	}
 	if v1.Profile == ProfileL {
-		if err := verifyLifecyclePolicy(ctx, config.Host.Store, v1.LifecyclePolicy, config.Host.Namespace); err != nil {
-			return V1Layer{}, err
+		if err := verifyLifecyclePolicy(ctx, config.Host.Store, v1.LifecyclePolicy, namespace); err != nil {
+			return V1Layer{}, authz.Namespace{}, err
 		}
 	}
-	return layer, nil
+	return layer, namespace, nil
 }
 
 // bindV1 installs the V1 layer on host (a fresh service ontology every build,

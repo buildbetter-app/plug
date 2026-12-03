@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "gate.go",
         "host.go",
+        "owner_state.go",
         "profile_n.go",
         "serve.go",
         "v1.go",

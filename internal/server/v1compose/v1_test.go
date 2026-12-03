@@ -14,6 +14,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/principal"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzpermits"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/transport/httpjson"
@@ -41,16 +42,26 @@ func (u *unitHost) seedV1(t *testing.T) {
 // seedPolicy seeds a User-close lifecycle policy record for namespace.
 func (u *unitHost) seedPolicy(t *testing.T, namespace authz.Namespace) {
 	t.Helper()
-	owner := model.PrincipalRef{Kind: "user", ID: "user:v1-owner"}
-	body, err := json.Marshal(authzrpc.LifecyclePolicy{Namespace: namespace, Grants: []authzrpc.LifecycleGrant{{
-		Principal: owner, Project: model.RefByID("v1-project", model.Natural64(0)), Type: "issue", FromStatus: "todo", ToStatus: "done",
+	u.seedPolicyAt(t, v1PolicyRef, namespace, userCloseGrant(model.PrincipalRef{Kind: "user", ID: "user:v1-owner"}))
+}
+
+// userCloseGrant is the User-close grant for principal on v1-project.
+func userCloseGrant(principal model.PrincipalRef) authzrpc.LifecycleGrant {
+	return authzrpc.LifecycleGrant{
+		Principal: principal, Project: model.RefByID("v1-project", model.Natural64(0)), Type: "issue", FromStatus: "todo", ToStatus: "done",
 		Actions: []authz.Action{authz.Modify, authz.Transition}, Effect: authz.Allow,
-	}}})
+	}
+}
+
+// seedPolicyAt seeds a lifecycle policy record holding grants at ref.
+func (u *unitHost) seedPolicyAt(t *testing.T, ref model.Ref, namespace authz.Namespace, grants ...authzrpc.LifecycleGrant) {
+	t.Helper()
+	body, err := json.Marshal(authzrpc.LifecyclePolicy{Namespace: namespace, Grants: grants})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conformance.Seed(u.ctx, u.store, u.lease, driver.ChangesetHeader{Principal: model.PrincipalRef{Kind: "system", ID: "v1compose-policy-fixture"}},
-		[]conformance.FixtureChange{{Ref: v1PolicyRef, Kind: "lifecycle_policy", Op: model.OpCreate, Body: body}}); err != nil {
+		[]conformance.FixtureChange{{Ref: ref, Kind: "lifecycle_policy", Op: model.OpCreate, Body: body}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -165,6 +176,48 @@ func TestNewV1ProfileLRequiresItsPolicy(t *testing.T) {
 	}
 }
 
+// TestNewV1ProfileLBindsTheCheckerNamespace leaves the installation and
+// authority of the host namespace unset. The CP7 checker defaults them, so
+// the lifecycle policy check and the attestation parts must use the bound
+// namespace, not the raw configured one; a grant the runtime would refuse is
+// refused at composition.
+func TestNewV1ProfileLBindsTheCheckerNamespace(t *testing.T) {
+	u := newUnitHost(t)
+	u.seedV1(t)
+	meta, err := u.store.Meta(u.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := authz.Namespace{StoreID: string(meta.StoreID), Incarnation: meta.Incarnation, InstallationID: "fixed", Authority: model.RefByID("authority", model.Natural64(0))}
+	facts, err := authzrpc.NewMutableFacts(authzfixed.Facts{Namespace: bound})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := u.config(t)
+	config.Host.Facts, config.Host.Namespace = facts, authz.Namespace{StoreID: bound.StoreID}
+	var parts v1compose.AttestParts
+	attest := func(_ context.Context, p v1compose.AttestParts) ([]authzrpc.HostExtension, gatestate.ObligationHook, error) {
+		parts = p
+		return nil, nil, nil
+	}
+	invalid := model.RefByID("lifecycle-policy/v1-invalid", model.Natural64(0))
+	agent := userCloseGrant(model.PrincipalRef{Kind: "agent", ID: "agent:v1-worker", Sponsor: &model.PrincipalRef{Kind: "user", ID: "user:v1-owner"}})
+	u.seedPolicyAt(t, invalid, bound, agent)
+	config.V1 = &v1compose.V1{Profile: v1compose.ProfileL, OntologyRef: v1SourceRef, Permits: unitPermits(), LifecyclePolicy: invalid, Attest: attest}
+	if _, err := v1compose.New(u.ctx, config); !errors.Is(err, v1compose.ErrLifecyclePolicy) {
+		t.Fatalf("a policy granting an agent: %v", err)
+	}
+	u.seedPolicy(t, bound)
+	config.V1.LifecyclePolicy = v1PolicyRef
+	host, err := v1compose.New(u.ctx, config)
+	if err != nil || host.Profile() != v1compose.ProfileL {
+		t.Fatalf("profile L on the defaulted namespace: %v", err)
+	}
+	if parts.Namespace != bound {
+		t.Fatalf("attestation namespace %+v, want the bound %+v", parts.Namespace, bound)
+	}
+}
+
 func TestNewV1RefusesAnAmbiguousOrForeignComposition(t *testing.T) {
 	u := newUnitHost(t)
 	u.seedV1(t)
@@ -172,6 +225,14 @@ func TestNewV1RefusesAnAmbiguousOrForeignComposition(t *testing.T) {
 	other.InstallationID = "another-installation"
 	u.seedPolicy(t, other)
 	stock := model.RefByID("ontology/plain", model.Natural64(0))
+	// The V1 source at an ID outside the protected ontology names: the
+	// tracked audit would refuse every audited write, so composition does.
+	source, err := v1compose.V1OntologySource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unprotected := model.RefByID("catalog/v1-unit", model.Natural64(0))
+	seedOntology(t, u.ctx, u.store, u.lease, unprotected.ID, source)
 	cases := map[string]struct {
 		v1     v1compose.V1
 		mutate func(*v1compose.Config)
@@ -184,7 +245,10 @@ func TestNewV1RefusesAnAmbiguousOrForeignComposition(t *testing.T) {
 			mutate: func(c *v1compose.Config) { c.Host.Ontology = service.NewOntology(nil) }},
 		"a missing source":       {v1: v1compose.V1{Profile: v1compose.ProfileI, OntologyRef: model.RefByID("ontology/absent", model.Natural64(0))}, want: v1compose.ErrOntologySource},
 		"the stock catalog only": {v1: v1compose.V1{Profile: v1compose.ProfileI, OntologyRef: stock}, want: v1compose.ErrOntologySource},
-		"a foreign policy":       {v1: v1compose.V1{Profile: v1compose.ProfileL, OntologyRef: v1SourceRef, LifecyclePolicy: v1PolicyRef}, want: v1compose.ErrLifecyclePolicy},
+		"an unprotected source":  {v1: v1compose.V1{Profile: v1compose.ProfileI, OntologyRef: unprotected}, want: v1compose.ErrOntologySource},
+		"a namespace of another store": {v1: v1compose.V1{Profile: v1compose.ProfileI, OntologyRef: v1SourceRef},
+			mutate: func(c *v1compose.Config) { c.Host.Namespace.StoreID = "another-store" }},
+		"a foreign policy": {v1: v1compose.V1{Profile: v1compose.ProfileL, OntologyRef: v1SourceRef, LifecyclePolicy: v1PolicyRef}, want: v1compose.ErrLifecyclePolicy},
 		"a failing attestation": {v1: v1compose.V1{Profile: v1compose.ProfileI, OntologyRef: v1SourceRef,
 			Attest: func(context.Context, v1compose.AttestParts) ([]authzrpc.HostExtension, gatestate.ObligationHook, error) {
 				return nil, nil, errors.New("attest adapters unavailable")
@@ -217,6 +281,38 @@ func TestNewV1RefusesAnAmbiguousOrForeignComposition(t *testing.T) {
 	b, _ := service.MarshalOntologySource(v1Source)
 	if string(a) == string(b) {
 		t.Fatal("the V1 projection equals the stock catalog")
+	}
+}
+
+// TestNewProfileNRefusesAnOpenOwnerTerm composes profile N around one owner
+// term of profile I on the same store: before the term (no owner journal),
+// while it is open (refused: an owner may be serving the store), and after
+// it closes.
+func TestNewProfileNRefusesAnOpenOwnerTerm(t *testing.T) {
+	u := newUnitHost(t)
+	u.seedV1(t)
+	config := u.config(t)
+	config.V1 = &v1compose.V1{Profile: v1compose.ProfileI, OntologyRef: v1SourceRef, Permits: unitPermits()}
+	host, err := v1compose.New(u.ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nconfig := v1compose.NConfig{Store: u.store, Lease: u.lease, Installation: unitInstallation, OntologyRef: v1SourceRef,
+		Issuers: config.Issuers, DefaultProject: "v1-project"}
+	if n, err := v1compose.NewProfileN(u.ctx, nconfig); err != nil || n.Stops() != 0 {
+		t.Fatalf("profile N before any owner term: %v", err)
+	}
+	if _, err := host.Start(u.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v1compose.NewProfileN(u.ctx, nconfig); !errors.Is(err, v1compose.ErrOwnerTermOpen) {
+		t.Fatalf("profile N while the owner term is open: %v", err)
+	}
+	if _, err := host.Close(u.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := v1compose.NewProfileN(u.ctx, nconfig); err != nil || n.Stops() != 0 {
+		t.Fatalf("profile N after the term closed: %v", err)
 	}
 }
 

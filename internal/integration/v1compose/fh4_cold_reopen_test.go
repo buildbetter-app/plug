@@ -1,6 +1,7 @@
 package v1compose_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/buildbetter-app/plugs/internal/core/service"
@@ -8,11 +9,14 @@ import (
 )
 
 // FH4-cold-reopen: on a profile I host the author creates and publishes a
-// brief; the owner term closes, every host handle is closed, the same store
-// and floor registry are reopened, and the builder rebinds the same
-// configuration (Host.Reopen) into the next term. The earlier writes replay
-// with byte-identical result bytes, with the same credential and with a
-// freshly issued credential of the same principal, and nothing durable
+// brief; the owner term closes, the listener, store and lease are closed, the
+// same store is reopened (its protected principal registry, issuers and owner
+// journal are read back from it), and the builder rebinds the same
+// configuration (Host.Reopen) into the next term. The authority floor service
+// is outside the store and stays up across the reopen, like the PostgreSQL
+// server; the rebound host reuses the same floor client. The earlier writes
+// replay with byte-identical result bytes, with the same credential and with
+// a freshly issued credential of the same principal, and nothing durable
 // changes.
 func TestFH4ColdReopen(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
@@ -62,6 +66,7 @@ func (h *host) fhReopen(step string) {
 	if h.base, err = reopened.Serve(); err != nil {
 		h.t.Fatal(err)
 	}
+	h.ev.host(strings.TrimPrefix(h.base, "http://"), h.meta())
 	h.start()
 	after := h.digest()
 	if got := h.meta(); got.StoreID != meta.StoreID || got.Incarnation != meta.Incarnation || got.Head != meta.Head {

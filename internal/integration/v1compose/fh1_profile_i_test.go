@@ -27,6 +27,7 @@ import (
 func TestFH1ProfileISmoke(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		h := newHost(t, e, "FH1-profile-I-smoke", hostOptions{profile: v1compose.ProfileI})
+		start, served := h.record.Mark(), h.released
 		if h.app.Profile() != v1compose.ProfileI || h.app.Layer().Layer.Digest != v1compose.V1ExtensionLayerDigest {
 			t.Fatalf("profile %q layer %s", h.app.Profile(), h.app.Layer().Layer.Digest)
 		}
@@ -114,10 +115,15 @@ func TestFH1ProfileISmoke(t *testing.T) {
 		// The release: one create writes the subject, its private review
 		// gate in pending, the protected review_gate edge and a sealed gate
 		// instance; deploy refuses with the default refusing hook.
-		subject, gate := h.fhRelease("release-create", "fh1/release", "ab")
+		subject, gate, created := h.fhRelease("release-create", "fh1/release", "ab")
 		sealed := h.fhSealedInstance("release-sealed-gate", gate)
-		if sealed.Subject.ID != subject || sealed.Epoch != 1 || sealed.Action != "deploy" || sealed.Policy != "deploy_review" || sealed.PolicyDigest != fhDeployReviewPolicyDigest {
+		if sealed.Gate.ID != gate || sealed.Subject.ID != subject || sealed.Epoch != 1 || sealed.Action != "deploy" || sealed.Policy != "deploy_review" || sealed.PolicyDigest != fhDeployReviewPolicyDigest {
 			t.Fatalf("sealed gate instance %+v", sealed)
+		}
+		// Provenance: the gate and its sealed instance were created by the
+		// release's own commit.
+		if sealed.CreationRevision.String() != created.String() {
+			t.Fatalf("sealed gate created at %s, the release committed at %s", sealed.CreationRevision, created)
 		}
 		before := h.digest()
 		deploy := h.fhCall("release-deploy-without-decision", "author", service.NodeTransitionMethod, map[string]any{"id": idObject(subject), "action": "deploy"}, fhKey("fh1/deploy"))
@@ -164,6 +170,9 @@ func TestFH1ProfileISmoke(t *testing.T) {
 		if denied := h.eventsOf(0, publication.EventDenyInstalled, ""); len(denied) != 1 {
 			t.Fatalf("deny_installed events %d, want 1", len(denied))
 		}
+		// Every route this cell dispatched was released through the owner
+		// fence, not only the sampled ones above.
+		h.requireAllReleased("all-dispatches-released", start, h.released-served)
 		h.requireNoViolations()
 	})
 }
@@ -242,9 +251,10 @@ func fhDeltaCarries(frame watchFrame, from, id string) bool {
 
 // fhRelease creates a guarded release as the permitted author: one create
 // writes the subject and its private review gate, linked by the protected
-// review_gate edge the host sets. It returns the subject and gate IDs after
-// reading the gate back through the public route.
-func (h *host) fhRelease(step, key, digestByte string) (string, string) {
+// review_gate edge the host sets. It returns the subject and gate IDs and the
+// release's commit revision after reading the gate back through the public
+// route.
+func (h *host) fhRelease(step, key, digestByte string) (string, string, model.Revision) {
 	t := h.t
 	t.Helper()
 	release := h.fhCommit(step, h.fhCall(step, "author", "bead.create", map[string]any{"type": "release", "fields": map[string]any{"artifact_digest": "sha256:" + strings.Repeat(digestByte, 32)}}, fhKey(key)), 1)
@@ -275,5 +285,5 @@ func (h *host) fhRelease(step, key, digestByte string) (string, string) {
 		gateImage.Bead.Type != "review" || gateImage.Bead.Status != "pending" || gateImage.Bead.Fields["title"] != "review_gate deploy gate for "+subject {
 		t.Fatalf("%s: generated gate image %+v (%v)", step, gateImage, err)
 	}
-	return subject, gate
+	return subject, gate, release.Revision
 }

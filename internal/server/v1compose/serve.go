@@ -35,10 +35,15 @@ func serve(server *http.Server) (*served, error) {
 }
 
 // shutdown stops accepting connections, waits for active requests and
-// returns the server's own error, if any.
+// returns the server's own error, if any. When the graceful shutdown fails
+// (ctx ends while a long stream such as a watch is still open), it closes
+// every remaining connection before returning, so no listener or connection
+// outlives the dropped handle.
 func (s *served) shutdown(ctx context.Context) error {
 	if err := s.server.Shutdown(ctx); err != nil {
-		return err
+		closeErr := s.server.Close()
+		<-s.done
+		return errors.Join(err, closeErr)
 	}
 	return <-s.done
 }
