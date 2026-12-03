@@ -197,6 +197,7 @@ var vcAuditClosurePinned = []string{
 	"internal/server/rpc",
 	"internal/server/stepup",
 	"internal/server/transport/httpjson",
+	"internal/server/v1attestcompose",
 	"internal/server/v1compose",
 	"internal/server/watch",
 	"internal/server/watchhttp",
@@ -240,6 +241,14 @@ var vcAuditAllowlist = []vcAuditAllow{
 			"in the closure (authzrpc newCheckerWithClock) installs Rules (pin PIN-A-chain-has-rules) and A2-uninstalled-chain finds none."},
 	{Rule: "A1-permit-only-ruleset", File: "internal/core/authz/chain.go", Decl: "(Chain).CheckPrepared", Max: 1,
 		Why: "The prepared form of the same uninstalled-chain branch; same reason as (Chain).Check."},
+	{Rule: "C1-receipt-fabricated", File: "internal/server/v1attestcompose/presence.go", Decl: "receiptOf", Max: 1,
+		Why: "receiptOf maps one presence.Consumption to the attest PresenceReceipt field by field. Its only caller is the adapter's " +
+			"(*Presence).Consume, which passes exactly the value p.seam.Consume(ctx, tx, held.plan) returned inside the writer's " +
+			"transaction (pins PIN-C-adapter-consumes-through-seam and PIN-C-adapter-receipt-from-seam), so the receipt is the seam's own " +
+			"consumption, never a prevalidated proof. Merged at 145278d5e; the adapter owner may inline it into Consume to drop this entry."},
+	{Rule: "C5-proof-accepted-as-input", File: "internal/server/v1attestcompose/presence.go", Decl: "receiptOf", Max: 1,
+		Why: "The same helper: its presence.Consumption parameter is the seam's consumption result from the one call site in " +
+			"(*Presence).Consume (pins PIN-C-adapter-consumes-through-seam and PIN-C-adapter-receipt-from-seam), not a proof accepted from a caller."},
 }
 
 // ---------------------------------------------------------------- model
@@ -2429,6 +2438,12 @@ func vcAuditPins() []vcAuditPin {
 		{ID: "PIN-C-presence-consumed-in-tx", File: "internal/core/gateattest/writer.go", Decl: "(*Writer).stage",
 			Want: "a call <x>.Presence.Consume(ctx, tx, ...) with the function's own driver.WriteTx", Match: vcAuditPinPresence("Consume"),
 			Why: "The writer consumes presence only through its port, inside its transaction"},
+		{ID: "PIN-C-adapter-consumes-through-seam", File: "internal/server/v1attestcompose/presence.go", Decl: "(*Presence).Consume",
+			Want: "a call p.seam.Consume(ctx, tx, held.plan)", Match: vcAuditPinCall("p.seam.Consume", "tx"),
+			Why: "The attest Presence adapter consumes the proof only through the presence seam, inside the writer's transaction"},
+		{ID: "PIN-C-adapter-receipt-from-seam", File: "internal/server/v1attestcompose/presence.go", Decl: "(*Presence).Consume",
+			Want: "a call receiptOf(consumed) on the seam's consumption result", Match: vcAuditPinCall("receiptOf", "consumed"),
+			Why: "The receipt the writer records is mapped from the seam's own consumption result (allowlist entries for receiptOf)"},
 		{ID: "PIN-C-observation-presence-from-port", File: "internal/core/gateattest/writer.go", Decl: "(*Writer).stage",
 			Want: "an Observation{Presence: p} whose p is &receipt of the port's Consume", Match: vcAuditPinInventory("C.observation-presence"),
 			Why: "The only recorded proof is the port's consumption receipt"},
