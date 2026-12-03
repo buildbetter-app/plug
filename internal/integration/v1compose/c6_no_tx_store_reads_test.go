@@ -34,6 +34,15 @@ const (
 // c6StopID is the shape of an answered stop ID.
 var c6StopID = regexp.MustCompile(`^stop:[0-9a-f]{32}$`)
 
+// c6AdmissionReads are the only store-level calls a refused pre-dispatch
+// admission attempt may have made: the transport's authentication runs the
+// binding-aware provider, whose registry resolver (principal.Load over the
+// admission copy, principal.admissionStore) reads the caller's registry
+// checkpoints with driver.CheckpointStore.LoadCheckpoint and nothing else. A
+// refused attempt's Meta, Read or Health, any save, session or lease call,
+// Migrate, index build or Write is not one of them.
+var c6AdmissionReads = map[string]bool{"LoadCheckpoint": true}
+
 // c6Phases is the only transaction shape a protected or journal writer may
 // have: open, Lock, Head, then the no-op commit. A store-level call inside it
 // would be recorded as a violation by the strict wrapper.
@@ -129,13 +138,16 @@ type c6Expect struct {
 // transaction to its operation instead (c6StopChain).
 //
 // One exception is a pre-dispatch admission retry. callToken retries an
-// authn_unavailable answer, and the refused attempt may already have made
-// registry reads under its own request identity. A call carrying an identity
-// X other than the request and "" is accepted only when X appears in no
-// trace stream of the operation (no dispatch and no owner refusal after
-// dispatch), every call carrying X is a read made before the request's first
+// authn_unavailable answer that the fence trace shows never reached
+// dispatch, and the refused attempt may already have made registry reads
+// under its own request identity. A call carrying an identity X other than
+// the request and "" is accepted only when X appears in no trace stream of
+// the operation (no dispatch and no owner refusal after dispatch), every
+// call carrying X is one of the authentication path's registry reads
+// (c6AdmissionReads: only LoadCheckpoint) made before the request's first
 // call, no transaction carries X, and the operation saw at least as many
-// retries as distinct identities X.
+// retries as distinct identities X. Any other call of X, a write or a
+// store-level mutation outside a transaction included, fails the cell.
 func (h *host) c6Account(w *c6Wrappers, table *[]c6Row, name, route string, store *instrStore, calls, txs int, want c6Expect) c6Row {
 	h.t.Helper()
 	count := len(want.committed)
@@ -256,9 +268,9 @@ func (h *host) c6Account(w *c6Wrappers, table *[]c6Row, name, route string, stor
 	}
 	for x, calls := range foreign {
 		for _, c := range calls {
-			if want.streams[x] || c.call.Op == "Write" || firstRequestCall < 0 || c.at > firstRequestCall {
-				h.t.Fatalf("%s: call %+v of another request %q is not a refused attempt's read before the request's first call (traced %v, first request call %d)",
-					name, c.call, x, want.streams[x], firstRequestCall)
+			if want.streams[x] || !c6AdmissionReads[c.call.Op] || firstRequestCall < 0 || c.at > firstRequestCall {
+				h.t.Fatalf("%s: call %+v of another request %q is not a refused attempt's registry read before the request's first call (traced %v, admission read %v, first request call %d)",
+					name, c.call, x, want.streams[x], c6AdmissionReads[c.call.Op], firstRequestCall)
 			}
 		}
 		for _, tx := range done {
