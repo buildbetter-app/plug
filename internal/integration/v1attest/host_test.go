@@ -33,6 +33,12 @@ type hostConfig struct {
 	// every bind, so a cold reopen binds fresh extension values against the
 	// reopened store. Nil installs no extension.
 	Extensions func(*host) ([]authzrpc.HostExtension, error)
+	// Attest attaches the gate.attest extension, composed from the labelled
+	// test adapters of this fixture, after Extensions on every bind. The
+	// fixture's permit tuples, fence and clock survive a cold reopen; the
+	// extension and its store-bound adapters are rebuilt against the
+	// reopened store.
+	Attest *attestFixture
 }
 
 // host is one disposable fixed-policy host for one cell on one engine: the
@@ -67,6 +73,7 @@ type host struct {
 	rpc    *rpcClient
 	seeder *pipeline.Writer
 	seedID string
+	beads  map[string]seededBead
 	binds  int
 }
 
@@ -169,6 +176,11 @@ func (h *host) bind(t testing.TB) {
 		extensions, err = h.cfg.Extensions(h)
 		check(t, err)
 	}
+	if h.cfg.Attest != nil {
+		ext, err := h.cfg.Attest.extension()
+		check(t, err)
+		extensions = append(extensions, ext)
+	}
 	h.comp, err = authzrpc.New(h.ctx, authzrpc.Config{
 		Store: h.store, Lease: h.lease, Provider: h.keys, Facts: facts,
 		Namespace: h.facts.Namespace, DefaultProject: project, Hierarchy: true,
@@ -199,8 +211,11 @@ func (h *host) bind(t testing.TB) {
 	head, _ := m.Head.Uint64()
 	h.rec.readback(t, h.cell, "bind", "host composition bound", object{
 		"bind": h.binds, "listener": addr.String(), "store_id": string(m.StoreID), "incarnation": m.Incarnation,
-		"head": head, "lease_epoch": h.lease.Epoch(), "extensions": len(extensions),
+		"head": head, "lease_epoch": h.lease.Epoch(), "extensions": len(extensions), "attest": h.cfg.Attest != nil,
 	})
+	if h.cfg.Attest != nil && h.cfg.Attest.writer() == nil {
+		t.Fatal("bind: the gate.attest extension did not bind its writer")
+	}
 }
 
 // close stops the listener and the renewal loop, releases the lease and

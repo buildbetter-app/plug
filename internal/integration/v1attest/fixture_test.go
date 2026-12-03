@@ -129,6 +129,7 @@ type seededBead struct {
 	Ref      model.Ref
 	Type     string
 	Revision uint64
+	Fields   object
 }
 
 // seedBead creates one bead through the host's no-authorizer pipeline.Writer
@@ -153,7 +154,12 @@ func (h *host) seedBead(t testing.TB, step, id, typ string, fields object) seede
 		"id": id, "type": typ, "project": project, "fields": fields, "revision": revision,
 		"principal": principalKey(fixturePrincipal()), "method": "bead.create",
 	})
-	return seededBead{Ref: nodeRef(id), Type: typ, Revision: revision}
+	seeded := seededBead{Ref: nodeRef(id), Type: typ, Revision: revision, Fields: fields}
+	if h.beads == nil {
+		h.beads = map[string]seededBead{}
+	}
+	h.beads[id] = seeded
+	return seeded
 }
 
 // seedPair seeds release-<suffix> and its review-<suffix> gate node.
@@ -216,10 +222,13 @@ type checkpointFixture struct {
 }
 
 // writeCheckpoints is the labelled checkpoint fixture writer. It follows the
-// protected write order of the checkpoint plane: read-fact locks, then
-// LoadCheckpoint under those locks, then Head, then StageCheckpoint
-// compare-and-set (ExpectCheckpoint for guards), published by CommitNoop as
-// the reserved fixture principal. Head, history and events never change.
+// V1 plan-then-guard order of the protected writers, which never read
+// through the store inside a write transaction: LoadCheckpoint of every key
+// before the transaction, then the read-fact locks, then Head, then
+// StageCheckpoint compare-and-set at the loaded generation (ExpectCheckpoint
+// for guards), published by CommitNoop as the reserved fixture principal. A
+// key that changed between the load and the commit fails the commit. Head,
+// history and events never change.
 func (h *host) writeCheckpoints(t testing.TB, step string, w checkpointFixture) map[string]driver.Checkpoint {
 	t.Helper()
 	if w.Stage == nil || len(w.Update) == 0 {
@@ -241,6 +250,15 @@ func (h *host) writeCheckpoints(t testing.TB, step string, w checkpointFixture) 
 	locks, err := mergeLocks(requests...)
 	check(t, err)
 	meta := h.meta(t)
+	current := map[string]driver.Checkpoint{}
+	for _, key := range append(append([]string{}, w.Update...), w.Guard...) {
+		if _, seen := current[key]; seen {
+			continue
+		}
+		cp, err := store.LoadCheckpoint(h.ctx, key)
+		check(t, err)
+		current[key] = cp
+	}
 	tx, err := h.store.Write(h.ctx, h.lease)
 	check(t, err)
 	defer tx.Close()
@@ -254,15 +272,6 @@ func (h *host) writeCheckpoints(t testing.TB, step string, w checkpointFixture) 
 	check(t, err)
 	if len(states) != len(locks) {
 		t.Fatalf("%s: checkpoint fixture lock set was not acquired", step)
-	}
-	current := map[string]driver.Checkpoint{}
-	for _, key := range append(append([]string{}, w.Update...), w.Guard...) {
-		if _, seen := current[key]; seen {
-			continue
-		}
-		cp, err := store.LoadCheckpoint(h.ctx, key)
-		check(t, err)
-		current[key] = cp
 	}
 	if _, err := tx.Head(h.ctx); err != nil {
 		t.Fatalf("%s: head: %s", step, redactText(err.Error()))
@@ -302,7 +311,7 @@ func (h *host) writeCheckpoints(t testing.TB, step string, w checkpointFixture) 
 	}); err != nil {
 		t.Fatalf("%s: checkpoint fixture %q commit: %s", step, w.Label, redactText(err.Error()))
 	}
-	h.rec.fixture(t, h.cell, step, "protected checkpoint-plane write (read-fact locks, LoadCheckpoint, Head, StageCheckpoint, CommitNoop): "+w.Label, object{
+	h.rec.fixture(t, h.cell, step, "protected checkpoint-plane write (LoadCheckpoint, read-fact locks, Head, StageCheckpoint, CommitNoop): "+w.Label, object{
 		"principal": principalKey(fixturePrincipal()), "locks": describeLocks(locks), "keys": keys, "guards": guards,
 	})
 	return published

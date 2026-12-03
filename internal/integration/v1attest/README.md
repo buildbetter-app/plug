@@ -48,15 +48,45 @@ integrated matrix once every component is composed.
   assessment `pending`, `accepted`, `declined`, no ordinary transition rule),
   the fixture callers, labelled bead seeding through a no-authorizer
   `pipeline.Writer` (CP7 denies `bead.create` on the fixed host), the
-  labelled checkpoint fixture writer (read-fact lock, `LoadCheckpoint`,
-  `Head`, `StageCheckpoint`, `CommitNoop` as `system:v1attest-fixture`) and
-  the rolled-back write probe.
+  labelled checkpoint fixture writer (plan-then-guard like the protected
+  writers: `LoadCheckpoint` before the transaction, then the read-fact locks,
+  `Head`, `StageCheckpoint` compare-and-set at the loaded generation and
+  `CommitNoop` as `system:v1attest-fixture`) and the rolled-back write probe.
+- `ports_test.go`: labelled test adapters for the `gate.attest` writer
+  ports. None permits by default. Principals: a checkpoint-plane fixture
+  registry (`v1attest-fixture/principal/<frame>`); `Resolve` and
+  `Contributor` read before the transaction, `Recheck` and `Live` read
+  nothing and guard the observed generation. Presence: fixture-confirmed
+  challenges (`v1attest-fixture/presence/<sha256(handle)>`) bound to a digest
+  of the method, the params without `humanPresence` and `_meta`, the
+  idempotency key, the gate statement with its sealed digests, the actor and
+  its credential; `Consume` refuses consumed (`replayed`), expired or
+  mismatched (`stale`) challenges and stages the consumed state by
+  compare-and-set inside the writer's transaction; an unknown handle is
+  `missing`. Authority: visibility through the real fixed chain
+  (`Checker.BindAuthorization(Read, Bead, "bead.get")`, fenced by the ACL read
+  fact) and the attest permit from an explicit, revocable tuple list; the
+  chain is empty. Fence: an in-memory admission slot with a trace and
+  stoppable actor keys, acquired inside the driver's publication boundary.
+  Instances: the ordinary track's `gate/instance` and `gate/subject` layout
+  with the frozen `gatestate` codec. Clock: real UTC time plus an explicit
+  forward offset.
+- `adapters_test.go`: the per-cell attestation fixture (permit tuples,
+  fence and clock survive a cold reopen; the extension and its store-bound
+  adapters are rebuilt on every bind), the production `StaticPolicies`,
+  `RecordGateNode{SortKey: b.Ontology.ReadySortKey}` and
+  `NewCheckpointStorage` ports, the principal registry and permit tuples of
+  PLAN.md section 5, sealed `deploy_review` gates `review-1` and `review-s`,
+  fixture-confirmed challenges, and the `AT0-adapters` smoke cell.
+  `host_test.go` attaches the `gate.attest` extension (`hostConfig.Attest`)
+  on every bind.
 
 ## Cells
 
 | Cell | Test | Proves |
 |---|---|---|
 | `AT0-harness` | `TestAT0Harness` | public `bead.get` of the seeded review returns `pending`; the logical digest is unchanged around that read, around a rolled-back `WriteTx` over the writer's key families and across one lease renewal interval; the checkpoint fixture writer changes only `checkpoints`; a cold reopen leaves the digest equal |
+| `AT0-adapters` | `TestAT0Adapters` | the `gate.attest` extension composed from the test adapters on the stock fixed host: a pending `ci_pass` changes only checkpoints and the receipt (observation, tally and group readable, one fence admission `begin, acquire, committed`); a present approval consumes its fixture-confirmed challenge once; the same request replays its original bytes with nothing written; a visible caller without a permit is `forbidden` and an invisible one `not_found` (identical to an unknown gate), both writing nothing; the engine events reader still reads the whole log |
 
 ## Running
 

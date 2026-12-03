@@ -24,7 +24,7 @@ type object = map[string]any
 // Each starts NOT_RUN in every run; only an executed subtest turns one PASS
 // or RED. AT1-evaluator is pure and reports from internal/core/gateattest.
 func cellCatalog() []string {
-	return []string{"AT0-harness", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT5-veto", "AT6-deploy-consume"}
+	return []string{"AT0-harness", "AT0-adapters", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT5-veto", "AT6-deploy-consume"}
 }
 
 // evidenceFiles are the per-engine JSON Lines evidence files. Every file is
