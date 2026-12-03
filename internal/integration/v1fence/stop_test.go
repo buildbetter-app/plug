@@ -263,8 +263,11 @@ func TestF4Stop(t *testing.T) {
 		}
 
 		// 4. Recovery: exactly one confirmation and one full acknowledgement.
-		floor.restart(t)
+		// The mark precedes the restart: after an outage the owner's floor
+		// sender resumes on its own with bounded backoff, so the one
+		// confirmation can land before the status retry asks for it.
 		mark = recorder.Mark()
+		floor.restart(t)
 		retry := h.statusBySecret(c, secret("f4-second"))
 		var confirmed owner.StopStatus
 		if retry.Status != http.StatusOK || json.Unmarshal([]byte(retry.Body), &confirmed) != nil || confirmed.Status != owner.StatusStopped || !confirmed.Confirmed || confirmed.StopID != pend.StopID {
@@ -334,10 +337,12 @@ func TestF4Stop(t *testing.T) {
 		ev.write("issuer-refusals", refusals)
 
 		// The issuer stops its own credential while the registry is
-		// unreachable: durable floor-pending and immediate denial; retrying
-		// the identical notice after recovery commits exactly one
-		// confirmation and returns one full acknowledgement; a completed
-		// replay makes zero writes.
+		// unreachable: durable floor-pending and immediate denial; after
+		// recovery exactly one confirmation is committed (by the floor
+		// sender's own resume or for the retried notice, so the generation
+		// and the mark precede the restart) and retrying the identical
+		// notice returns one full acknowledgement; a completed replay makes
+		// zero writes.
 		floor.kill(t)
 		notice := owner.IssuerNotice{Installation: installation, Notice: "notice-" + nonce()[:8], Key: string(publication.CredentialKey(third)), Lifetime: owner.LifetimeCredential}
 		issuerStopped := h.issuerStop(calls, notice)
@@ -347,19 +352,19 @@ func TestF4Stop(t *testing.T) {
 		}
 		h.renew()
 		refusedCall(t, c.call(third, "third", "bead.ready", map[string]any{"limit": 5}, map[string]any{"project": project}), http.StatusUnauthorized, "unauthenticated")
-		floor.restart(t)
 		issuerGeneration, _ := h.journalCheckpoint()
 		mark = recorder.Mark()
+		floor.restart(t)
 		retried := h.issuerStop(calls, notice)
 		var issuerAck owner.StopStatus
 		if retried.Status != http.StatusOK || json.Unmarshal([]byte(retried.Body), &issuerAck) != nil || issuerAck.Status != owner.StatusStopped || !issuerAck.Confirmed || issuerAck.StopID != issuerPending.StopID {
 			t.Fatalf("issuer retry after recovery: %s", describe(retried))
 		}
 		if after, _ := h.journalCheckpoint(); after != issuerGeneration+1 {
-			t.Fatalf("issuer retry committed %d journal publications, want exactly one", after-issuerGeneration)
+			t.Fatalf("recovery and the issuer retry committed %d journal publications, want exactly one", after-issuerGeneration)
 		}
 		if writes, _ := writesAndFloor(recorder.Since(mark)); writes != 1 {
-			t.Fatalf("issuer retry made %d store writes, want one confirmation", writes)
+			t.Fatalf("recovery and the issuer retry made %d store writes, want one confirmation", writes)
 		}
 		mark = recorder.Mark()
 		if again := h.issuerStop(calls, notice); again.Status != http.StatusOK || again.Body != retried.Body {
