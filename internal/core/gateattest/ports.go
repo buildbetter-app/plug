@@ -258,6 +258,16 @@ type Principals interface {
 	// Contributor resolves, before any write transaction, the current state
 	// of an earlier contributor from its persisted identity, recording the
 	// generation of every deciding fact in Contributor.Observed.
+	//
+	// V1 rechecks a stored positive only for being active, unexpired and the
+	// same identity it recorded. Its eligibility is recorded at submission
+	// and never re-evaluated: a change of membership (member_of), of a
+	// protected field or of an attest grant after submission leaves the
+	// stored positive counting, at settlement and at consumption, because
+	// Contributor carries no current fields, memberships or leaf context.
+	// Re-running leaf admission for every counted leaf under guards is a
+	// precondition of the B0 freeze (authority §§2-3: changed eligibility
+	// disqualifies the dependent positive).
 	Contributor(ctx context.Context, identity Identity, now time.Time) (Contributor, error)
 	// IdentityLockRequests returns share read-fact locks on the facts that
 	// decide an earlier contributor's persisted identity.
@@ -265,6 +275,22 @@ type Principals interface {
 	// Live runs inside tx after Lock and Head and reads nothing: it stages
 	// commit-time guards on exactly contributor.Observed and reports whether
 	// the contribution is still live at now (active and unexpired).
+	//
+	// V1 liveness is present-state only: neither Contributor nor Live asks
+	// whether the contribution stayed live since it was submitted, and no
+	// adapter compares the generations the Identity recorded. A contributor
+	// deactivated (or whose binding, credential or issuer was retired)
+	// after it attested and then made active again with the same identity
+	// counts again, so a deactivate-and-reactivate cycle brings its stored
+	// positive back, at settlement and at consumption (AT7-continuity-gap
+	// pins this on both engines). Authority §3 requires a remove/re-add to
+	// end the lifetime durably, including one a net-identical projection
+	// hides, while a generation change alone has no effect, so a plain
+	// generation comparison would refuse too much. Before the B0 freeze the
+	// registry keeps a per-principal lapse epoch that advances only on
+	// deactivation, revocation, retirement or lost eligibility, Identity
+	// records it at submission, and Contributor reports the contribution
+	// inactive once it moved.
 	Live(ctx context.Context, tx driver.WriteTx, contributor Contributor, now time.Time) (bool, error)
 }
 
@@ -442,8 +468,32 @@ type Authority interface {
 }
 
 // FenceIntent declares the commit a fenced writer is about to make: the
-// executing caller and the identities of every earlier contributor whose
-// proof the commit depends on, so a stop on any of them refuses it.
+// executing caller and, on a terminal commit, the identities of the earlier
+// contributors whose observations the decision counts.
+//
+// The fence enforces the caller's own stop keys, the ones the host derives
+// from this request's credential: a stopped caller is refused at its own
+// commit. Contributors is informational in V1 and no fence refuses on it.
+// Authority §3 (generalized-ontology-authority.md) separates two kinds of
+// stop on an earlier contributor:
+//
+//   - An ordinary logout, natural session expiry, clean owner turnover or
+//     self-stop ends that session's later admissions, but must not
+//     disqualify a positive it already recorded unless the counting leaf
+//     sets require_live_session (the V1 writer refuses such a policy as
+//     policy_unsupported). A fence must never refuse on such a key.
+//   - A credential, binding or issuer revocation, a revoked actor, changed
+//     eligibility or a verified session compromise disqualifies the
+//     dependent positive at settlement and at every later use.
+//
+// V1 does not enforce the second kind for contributors: a persisted
+// Identity carries no stop key a fence could match, and a stop leaves the
+// principal registry credential active, so only a contributor the registry
+// retires or whose credential expires stops counting (Principals.Contributor
+// and Live). The owner decision on adapter request R5 records this as a
+// HOLD for qualification slice D. Before the B0 freeze, revocation-kind
+// stops either reach the registry liveness Live checks, or this intent
+// gains revocation-kind keys filled by trusted composition.
 type FenceIntent struct {
 	Method         string
 	Actor          model.PrincipalRef

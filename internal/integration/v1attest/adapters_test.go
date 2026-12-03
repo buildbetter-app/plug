@@ -24,6 +24,9 @@ type attestFixture struct {
 	clock   *fixtureClock
 	permits *permitTuples
 	fence   *admissionFence
+	// races is the AT4-replay-race window hook; nil (no hook, no wrapper)
+	// on every other cell.
+	races *raceHooks
 
 	mu         sync.Mutex
 	ext        *authzrpc.AttestExtension
@@ -62,7 +65,10 @@ func (fx *attestFixture) writer() *gateattest.Writer {
 // ports is the AttestPortsFactory: test adapters for principals, presence,
 // the attest permit, the fence, sealed instances and the clock; the real
 // fixed chain for visibility; and the production policy registry, gate node
-// and checkpoint storage over the host's own store and ontology.
+// and checkpoint storage over the host's own store and ontology. On the
+// AT4-replay-race cell only, the checkpoint storage sits behind a labelled
+// pass-through (raceStorage) that forwards every call unchanged and can
+// hold one armed Peek in its race window.
 func (fx *attestFixture) ports(b *authzrpc.HostBinding) (gateattest.Ports, error) {
 	if b == nil || b.Checker == nil || b.Ontology == nil {
 		return gateattest.Ports{}, errors.New("attest fixture: the host binding lacks its checker or ontology")
@@ -71,9 +77,13 @@ func (fx *attestFixture) ports(b *authzrpc.HostBinding) (gateattest.Ports, error
 	if !ok {
 		return gateattest.Ports{}, driver.ErrUnsupported
 	}
-	storage, err := gateattest.NewCheckpointStorage(b.Store)
+	production, err := gateattest.NewCheckpointStorage(b.Store)
 	if err != nil {
 		return gateattest.Ports{}, err
+	}
+	var storage gateattest.Storage = production
+	if fx.races != nil {
+		storage = &raceStorage{Storage: production, races: fx.races}
 	}
 	acl, err := aclFence(b.Namespace)
 	if err != nil {
@@ -83,7 +93,7 @@ func (fx *attestFixture) ports(b *authzrpc.HostBinding) (gateattest.Ports, error
 	fx.binds++
 	fx.mu.Unlock()
 	return gateattest.Ports{
-		Principals: &fixturePrincipals{store: checkpoints},
+		Principals: &fixturePrincipals{store: checkpoints, races: fx.races},
 		Presence:   &fixturePresence{store: checkpoints},
 		Authority:  &fixtureAuthority{checker: b.Checker, acl: acl, permits: fx.permits},
 		Fence:      fx.fence,
@@ -232,6 +242,22 @@ func workloadCommitment(subject, gate string, artifact string) string {
 // sponsor absence.
 func (h *host) sealGate(t testing.TB, step string, fx *attestFixture, gateID, subjectID string, author model.PrincipalRef, sponsor *model.PrincipalRef) gatestate.Instance {
 	t.Helper()
+	duty := gatestate.Duty{Name: gateattest.DutySubjectAuthor, Actor: bareRef(author), SponsorPresent: sponsor != nil}
+	if sponsor != nil {
+		s := bareRef(*sponsor)
+		duty.Sponsor = &s
+	}
+	return h.sealInstance(t, step, fx, gateID, subjectID, []gatestate.Duty{duty},
+		"sealed instance written as the ordinary track would at subject creation",
+		object{"author": actorKeyOf(author), "sponsor_present": sponsor != nil})
+}
+
+// sealInstance seals one deploy_review instance (epoch 1) for gate on
+// subject with exactly duties, and its subject index, as one labelled
+// checkpoint fixture write in the ordinary track's layout. label and
+// describe name the fixture's shape in the evidence.
+func (h *host) sealInstance(t testing.TB, step string, fx *attestFixture, gateID, subjectID string, duties []gatestate.Duty, label string, describe object) gatestate.Instance {
+	t.Helper()
 	subject, ok := h.beads[subjectID]
 	if !ok {
 		t.Fatalf("%s: subject %s was not seeded", step, subjectID)
@@ -244,15 +270,10 @@ func (h *host) sealGate(t testing.TB, step string, fx *attestFixture, gateID, su
 		t.Fatalf("%s: deploy_review is not registered", step)
 	}
 	artifact, _ := subject.Fields["artifact_digest"].(string)
-	duty := gatestate.Duty{Name: gateattest.DutySubjectAuthor, Actor: bareRef(author), SponsorPresent: sponsor != nil}
-	if sponsor != nil {
-		s := bareRef(*sponsor)
-		duty.Sponsor = &s
-	}
 	instance := gatestate.Instance{
 		Gate: nodeRef(gateID), Subject: nodeRef(subjectID), Action: "deploy", Policy: gateattest.DeployReviewPolicy,
 		PolicyDigest: digest, Epoch: 1, WorkloadCommitment: workloadCommitment(subjectID, gateID, artifact),
-		Duties: []gatestate.Duty{duty}, CreationRevision: model.Natural64(subject.Revision),
+		Duties: duties, CreationRevision: model.Natural64(subject.Revision),
 	}
 	instanceBytes, err := instancePayload(instance)
 	check(t, err)
@@ -272,11 +293,15 @@ func (h *host) sealGate(t testing.TB, step string, fx *attestFixture, gateID, su
 	fx.mu.Lock()
 	fx.instances[gateID] = instance
 	fx.mu.Unlock()
-	h.rec.fixture(t, h.cell, step, "sealed instance written as the ordinary track would at subject creation", object{
+	data := object{
 		"gate": gateID, "subject": subjectID, "action": instance.Action, "policy": instance.Policy, "policy_digest": digest,
-		"epoch": instance.Epoch, "workload_commitment": instance.WorkloadCommitment, "author": actorKeyOf(author),
-		"sponsor_present": sponsor != nil, "creation_revision": subject.Revision, "instance_key": instanceKey, "subject_key": subjectKey,
-	})
+		"epoch": instance.Epoch, "workload_commitment": instance.WorkloadCommitment,
+		"creation_revision": subject.Revision, "instance_key": instanceKey, "subject_key": subjectKey,
+	}
+	for name, value := range describe {
+		data[name] = value
+	}
+	h.rec.fixture(t, h.cell, step, label, data)
 	return instance
 }
 
@@ -348,7 +373,12 @@ func (h *host) confirmChallenge(t testing.TB, step string, fx *attestFixture, id
 // agent:author-bot sponsored by user:reviewer).
 func newAttestHost(t *testing.T, e engine, rec *recorder, cell string) (*host, *attestFixture) {
 	t.Helper()
-	fx := newAttestFixture()
+	return newAttestHostWith(t, e, rec, cell, newAttestFixture())
+}
+
+// newAttestHostWith is newAttestHost over a prepared fixture.
+func newAttestHostWith(t *testing.T, e engine, rec *recorder, cell string, fx *attestFixture) (*host, *attestFixture) {
+	t.Helper()
 	h := newHost(t, e, rec, cell, hostConfig{Attest: fx})
 	h.registerPrincipals(t, "seed-principals", fx)
 	h.sealGate(t, "seal-review-1", fx, "review-1", "release-1", author(), nil)

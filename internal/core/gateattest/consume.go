@@ -19,21 +19,30 @@ import (
 //
 //  1. Plan runs before the action's write transaction. It resolves the
 //     action's sealed gate and epoch through the subject index, reads the
-//     sealed instance, the epoch's decision, the consumption key and the
-//     current state of every positive contributor the decision counted,
+//     sealed instance, the epoch's decision and the consumption key,
+//     resolves the sealed policy, and resolves the current state of every
+//     positive contributor the decision recorded live. It re-evaluates the
+//     policy over the contributors still live and every recorded veto,
 //     refuses an action the decision cannot authorize, and returns the
 //     plan, whose lock requests the action joins to its single lock set:
-//     share on the instance, the subject index, the decision and the
-//     contributors' facts, update on the consumption key.
+//     share on the instance, the subject index, the decision and the facts
+//     of the contributors the plan still relies on, update on the
+//     consumption key.
 //  2. Consume runs in the action's driver.WriteTx after the action acquired
 //     the union of locks and took Head. It reads nothing through the store
 //     (V1 forbids store reads inside a write transaction): it verifies the
 //     planned decision against the action again, guards every relied-on fact
-//     at its planned generation, rechecks the contributors' liveness at the
-//     consumption instant and stages the consumption record at generation
-//     zero. The record publishes atomically with the action's commit; a
-//     fact that changed since planning (another consumption included) fails
-//     that commit with driver.ErrCheckpointConflict and publishes nothing.
+//     at its planned generation, takes the relied-on contributors' liveness
+//     at the consumption instant from Principals.Live, re-evaluates the
+//     planned policy and stages the consumption record at generation zero.
+//     The record publishes atomically with the action's commit; a fact that
+//     changed since planning (another consumption included) fails that
+//     commit with driver.ErrCheckpointConflict and publishes nothing.
+//
+// A positive that lapsed after settlement stops counting, but the decision
+// stays consumable while the sealed policy still holds without it (authority
+// §3: one recorded continuous proof can suffice when another lapses, if the
+// policy still holds); a lapsed surplus approver alone never refuses.
 //
 // It never commits, rolls back or locks. Refusals are precondition_failed
 // with details.reason obligation_unsatisfied and a details.class, the
@@ -43,11 +52,14 @@ type DecisionConsumer struct {
 }
 
 // ConsumerPorts is the complete composition of a DecisionConsumer. Every
-// port is mandatory.
+// port is mandatory. Policies resolves the sealed policy the consumer
+// re-evaluates a decision under; compose the same registry the gate.attest
+// writer uses.
 type ConsumerPorts struct {
 	Storage    Storage
 	Instances  Instances
 	Principals Principals
+	Policies   Policies
 	Clock      Clock
 }
 
@@ -59,7 +71,7 @@ func (p ConsumerPorts) Validate() error {
 		name  string
 		value any
 	}{
-		{"Storage", p.Storage}, {"Instances", p.Instances}, {"Principals", p.Principals}, {"Clock", p.Clock},
+		{"Storage", p.Storage}, {"Instances", p.Instances}, {"Principals", p.Principals}, {"Policies", p.Policies}, {"Clock", p.Clock},
 	} {
 		if isNil(port.value) {
 			missing = append(missing, port.name)
@@ -137,14 +149,21 @@ type ConsumePlan struct {
 	decision       *Decision
 	consumptionKey string
 	consumptionGen uint64
-	contributors   []Contributor
-	locks          []driver.LockRequest
+	// policy is the sealed policy Plan resolved; Consume re-evaluates the
+	// decision under it.
+	policy Policy
+	// contributors is the planning-time state of every positive contributor
+	// the plan relies on, by observation key: recorded live by the decision
+	// and still live when Plan ran. A contributor that lapsed is dropped,
+	// never locked and never guarded.
+	contributors map[string]Contributor
+	locks        []driver.LockRequest
 }
 
 // LockRequests returns the plan's sorted read-fact locks: share on the
-// sealed instance, the subject index, the decision and every positive
-// contributor's facts, update on the consumption key. The action writer
-// merges them into its single lock set before Head.
+// sealed instance, the subject index, the decision and the facts of every
+// positive contributor the plan relies on, update on the consumption key.
+// The action writer merges them into its single lock set before Head.
 func (p *ConsumePlan) LockRequests() []driver.LockRequest {
 	if p == nil {
 		return nil
@@ -179,10 +198,14 @@ type ConsumptionReceipt struct {
 // sealed decision use names, and returns the plan Consume decides from. It
 // refuses with the obligation refusal, writing nothing, when the subject
 // action has no sealed gate or the epoch no decision (decision_missing),
-// the sealed instance or decision does not match the action
+// the sealed instance or decision does not match the action, or the
+// policies port holds no policy under the instance's sealed name and digest
 // (mismatch), the decision is not a success (decision_failed), it was
-// already consumed (consumed), or a positive contributor the decision
-// counted is no longer live (positive_lapsed).
+// already consumed (consumed), or the sealed policy no longer holds once
+// every positive contributor that lapsed since settlement stops counting
+// (positive_lapsed). Every positive contributor the decision recorded live
+// is resolved again; only those still live are locked, and every recorded
+// adverse observation still counts.
 func (c *DecisionConsumer) Plan(ctx context.Context, use DecisionUse) (*ConsumePlan, error) {
 	if c == nil || c.ports.Validate() != nil {
 		return nil, fmt.Errorf("%w: the decision consumer is not constructed", ErrNoPort)
@@ -243,14 +266,10 @@ func (c *DecisionConsumer) Plan(ctx context.Context, use DecisionUse) (*ConsumeP
 	if err := p.verify(); err != nil {
 		return nil, err
 	}
-	sets := [][]driver.LockRequest{}
-	add := func(set []driver.LockRequest, err error) error {
-		if err != nil {
-			return err
-		}
-		sets = append(sets, set)
-		return nil
+	if p.policy, err = c.sealedPolicy(instance); err != nil {
+		return nil, err
 	}
+	p.contributors = map[string]Contributor{}
 	for _, o := range p.decision.Observations {
 		if !o.Live {
 			continue
@@ -262,10 +281,25 @@ func (c *DecisionConsumer) Plan(ctx context.Context, use DecisionUse) (*ConsumeP
 		if err := contributor.Validate(); err != nil || !reflect.DeepEqual(contributor.Identity.normalized(), o.Identity.normalized()) {
 			return nil, errors.New("gateattest: the principals port resolved an invalid positive contributor")
 		}
-		if !contributor.Active || !now.Before(contributor.ExpiresAt) {
-			return nil, RefuseObligation(ObligationPositiveLapsed)
+		if contributor.Active && now.Before(contributor.ExpiresAt) {
+			p.contributors[o.Key] = contributor
 		}
-		p.contributors = append(p.contributors, contributor)
+	}
+	if err := p.reevaluate(func(key string) bool { _, relied := p.contributors[key]; return relied }); err != nil {
+		return nil, err
+	}
+	sets := [][]driver.LockRequest{}
+	add := func(set []driver.LockRequest, err error) error {
+		if err != nil {
+			return err
+		}
+		sets = append(sets, set)
+		return nil
+	}
+	for _, o := range p.decision.Observations {
+		if _, relied := p.contributors[o.Key]; !relied {
+			continue
+		}
 		if err := add(c.ports.Principals.IdentityLockRequests(o.Identity)); err != nil {
 			return nil, err
 		}
@@ -319,12 +353,60 @@ func (p *ConsumePlan) verify() error {
 	return nil
 }
 
+// sealedPolicy resolves the policy the gate's instance was sealed under the
+// way the writer binds it: by the instance's policy name and digest, so a
+// registry holding another digest under that name misses. A miss refuses as
+// mismatch, keeping the obligation refusal shape of the ordinary track's
+// hook contract (the writer refuses the same miss as policy_changed). A
+// policy the V1 evaluator cannot evaluate (a timeout or a live-session
+// leaf) never settles through the writer, so a decision sealed under one is
+// an internal error, never consumed.
+func (c *DecisionConsumer) sealedPolicy(instance gatestate.Instance) (Policy, error) {
+	policy, ok := c.ports.Policies.Policy(instance.Policy, instance.PolicyDigest)
+	if !ok {
+		return Policy{}, RefuseObligation(ObligationMismatch)
+	}
+	if err := policy.Validate(); err != nil {
+		return Policy{}, fmt.Errorf("gateattest: the policies port returned an invalid policy: %w", err)
+	}
+	if !evaluable(policy) {
+		return Policy{}, fmt.Errorf("gateattest: sealed policy %q needs lifetime tracking the V1 consumer does not have", instance.Policy)
+	}
+	return policy, nil
+}
+
+// reevaluate runs the pure evaluator over the sealed decision's
+// observations under the planned policy. A positive the decision recorded
+// live counts only while live(key) still holds; every other observation
+// counts as recorded, so a veto stays sticky. The decision stays consumable
+// only while the outcome is still a success: a lapse that leaves the
+// success tree short refuses positive_lapsed, and so does a counted key two
+// distinct duties share (ErrSharedDomain).
+func (p *ConsumePlan) reevaluate(live func(key string) bool) error {
+	tallied := make([]Tallied, len(p.decision.Observations))
+	for i, o := range p.decision.Observations {
+		tallied[i] = o.TallyEntry.Tallied(o.Live && live(o.Key))
+	}
+	result, err := Evaluate(p.policy, tallied)
+	if errors.Is(err, ErrSharedDomain) {
+		return RefuseObligation(ObligationPositiveLapsed)
+	}
+	if err != nil {
+		return fmt.Errorf("gateattest: re-evaluate the sealed decision: %w", err)
+	}
+	if result.Outcome != OutcomeSuccess {
+		return RefuseObligation(ObligationPositiveLapsed)
+	}
+	return nil
+}
+
 // Consume runs under the action's locks after Head and reads nothing
 // through the store. It verifies the planned decision against the action
 // again, guards the subject index, the sealed instance and the decision at
-// their planned generations, requires every planned positive contributor
-// to be live at the consumption instant (guarding the facts that decide
-// it), and stages the consumption record at generation zero, so a second
+// their planned generations, takes the liveness of every contributor the
+// plan relies on at the consumption instant from Principals.Live (which
+// guards the facts that decide it), re-evaluates the planned policy, and
+// stages the consumption record at generation zero, so a second
 // consumption of the same decision can never publish. It never commits,
 // rolls back or locks; any error leaves the action to roll back with
 // nothing published.
@@ -354,14 +436,20 @@ func (c *DecisionConsumer) Consume(ctx context.Context, tx driver.WriteTx, plan 
 	if err := c.ports.Storage.Expect(ctx, tx, plan.decisionKey, plan.decisionGen); err != nil {
 		return ConsumptionReceipt{}, err
 	}
-	for _, contributor := range plan.contributors {
-		live, err := c.ports.Principals.Live(ctx, tx, contributor, now)
+	live := make(map[string]bool, len(plan.contributors))
+	for _, o := range plan.decision.Observations {
+		contributor, relied := plan.contributors[o.Key]
+		if !relied {
+			continue
+		}
+		ok, err := c.ports.Principals.Live(ctx, tx, contributor, now)
 		if err != nil {
 			return ConsumptionReceipt{}, err
 		}
-		if !live {
-			return ConsumptionReceipt{}, RefuseObligation(ObligationPositiveLapsed)
-		}
+		live[o.Key] = ok
+	}
+	if err := plan.reevaluate(func(key string) bool { return live[key] }); err != nil {
+		return ConsumptionReceipt{}, err
 	}
 	consumption := Consumption{
 		Subject: plan.subject, Action: plan.use.Action, Gate: plan.gate, Epoch: plan.epoch, DecisionKey: plan.decisionKey,

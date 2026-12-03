@@ -3,6 +3,7 @@ package v1attest_test
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,7 +15,8 @@ import (
 // at6Subcells lists the AT6-deploy-consume sub-cells in execution and report
 // order.
 func at6Subcells() []string {
-	return []string{"decision-missing", "consume-once", "consumed", "decision-failed", "positive-lapsed"}
+	return []string{"decision-missing", "consume-once", "consumed", "decision-failed", "positive-lapsed",
+		"surplus-deactivated", "approvers-lapsed", "surplus-expired", "surplus-lapse-before-commit"}
 }
 
 // deployMethod labels the obligated action the diagnostic deploy stands in
@@ -37,9 +39,10 @@ func deployUse(t testing.TB, subjectID string) gateattest.DecisionUse {
 }
 
 // newDiagnosticConsumer composes the production DecisionConsumer over the
-// host's live store: the production checkpoint storage and the same
-// labelled test adapters the gate.attest extension uses for sealed
-// instances (ordinary-track layout), the principal registry and the clock.
+// host's live store: the production checkpoint storage and policy registry
+// (the same StaticPolicies the gate.attest extension's writer uses) and the
+// same labelled test adapters the extension uses for sealed instances
+// (ordinary-track layout), the principal registry and the clock.
 func (h *host) newDiagnosticConsumer(t testing.TB, fx *attestFixture) *gateattest.DecisionConsumer {
 	t.Helper()
 	checkpoints, ok := h.store.(driver.CheckpointStore)
@@ -49,7 +52,8 @@ func (h *host) newDiagnosticConsumer(t testing.TB, fx *attestFixture) *gateattes
 	storage, err := gateattest.NewCheckpointStorage(h.store)
 	check(t, err)
 	consumer, err := gateattest.NewDecisionConsumer(gateattest.ConsumerPorts{
-		Storage: storage, Instances: &fixtureInstances{store: checkpoints}, Principals: &fixturePrincipals{store: checkpoints}, Clock: fx.clock.Now,
+		Storage: storage, Instances: &fixtureInstances{store: checkpoints}, Principals: &fixturePrincipals{store: checkpoints},
+		Policies: gateattest.DeployReviewPolicies(), Clock: fx.clock.Now,
 	})
 	check(t, err)
 	return consumer
@@ -204,6 +208,26 @@ func (h *host) deactivatePrincipal(t testing.TB, step string, fx *attestFixture,
 //   - positive-lapsed: once a positive contributor of an accepted gate is
 //     deactivated, a plan taken before fails its commit and a fresh plan
 //     refuses positive_lapsed, both writing nothing.
+//
+// The decision consumer re-evaluates the sealed policy over the positives
+// still live, so a lapsed surplus approver alone never blocks the deploy
+// (authority section 3). Four more gates are each accepted with two
+// present approvals (human_approval needs one), by fresh approvers
+// registered as labelled fixture state, because a lapse is a global fact:
+//   - surplus-deactivated: approver b of review-10 is deactivated after
+//     settlement; the plan relies on approver a and service:ci only (its
+//     lock set holds no fact of b), and the deploy consumes exactly once;
+//   - approvers-lapsed: once approver a is deactivated too, a plan of
+//     review-11 taken before fails its commit and a fresh plan refuses
+//     positive_lapsed, both writing nothing;
+//   - surplus-expired: approver d's credential ends 20 minutes after its
+//     registration; after the fixture clock moves 21 minutes on, a plan of
+//     review-12 taken before the expiry still commits once (the
+//     consumption instant finds d expired and the policy holding without
+//     it), and a plan of review-13 taken after the expiry drops d;
+//   - surplus-lapse-before-commit: approver f of review-14 is deactivated
+//     between the plan and the commit, which fails with a checkpoint
+//     conflict and writes nothing; the replan drops f and consumes once.
 func TestAT6DeployConsume(t *testing.T) {
 	engines(t, func(t *testing.T, e engine) {
 		rec := newRecorder(t, e.name)
@@ -412,6 +436,206 @@ func TestAT6DeployConsume(t *testing.T) {
 				requireUnconsumed(step+"/consumption", "9")
 			})
 
+			// Surplus approvals. approver(name) is a fresh human registered
+			// below as labelled fixture state with its explicit approve
+			// permit tuple.
+			approver := func(name string) model.PrincipalRef { return userRef("approver-" + name) }
+			register := func(step string, p model.PrincipalRef, expires time.Time) {
+				h.registerPrincipalUntil(t, step, fx, principalSpec{actor: p, issuer: gateattest.IssuerPeople,
+					principalType: gateattest.PrincipalTypeHuman, employment: gateattest.EmploymentCurrent,
+					statements: []string{approve}}, installation, expires)
+			}
+			// approval is an authorized setup write: approver name's approve
+			// of gateID with a fixture-confirmed challenge bound to it is
+			// pending and consumes the challenge.
+			approval := func(step, gateID, name string) {
+				p := approver(name)
+				handle := "at6-" + gateID + "-" + name
+				params := attestParams(gateID, approve, key(gateID+"/approve/"+name), handle)
+				challenge := h.confirmChallenge(t, step+"/confirm", fx, handle, p, params, 5*time.Minute)
+				h.requirePending(t, step, fx, p, approve, params, []string{gateattest.LeafHumanApproval}, true)
+				requireChallengeState(t, h, step+"/challenge", challenge, 2, challengeConsumed)
+				h.rec.readback(t, h.cell, step, "authorized setup write, asserted pending (checkpoints and receipt only); excluded from the zero-write claims", object{"gate": gateID, "actor": actorKeyOf(p)})
+			}
+			// surplusAccepted is the decision service:ci's ci_pass seals on
+			// a gate both humans approved: human_approval counts both.
+			surplusAccepted := func(gate string, humans ...model.PrincipalRef) terminalWant {
+				want := accepted(gate, humans[0])
+				want.entries = nil
+				keys := make([]string, 0, len(humans))
+				for _, p := range humans {
+					want.entries = append(want.entries, decisionEntry{p, approve, true})
+					keys = append(keys, actorKeyOf(p))
+				}
+				want.entries = append(want.entries, decisionEntry{ciService(), ciPass, true})
+				slices.Sort(keys)
+				want.leaves[0] = gateattest.LeafResult{ID: gateattest.LeafHumanApproval, Min: 1, Count: len(humans), Satisfied: true, Keys: keys}
+				want.contributors = humans
+				return want
+			}
+			// requirePlanLocks requires plan's lock set to be share on the
+			// sealed instance, the subject index, the decision and exactly
+			// the relied-on contributors' registry facts, and update on the
+			// consumption key.
+			requirePlanLocks := func(t *testing.T, step, n string, plan *gateattest.ConsumePlan, relied ...model.PrincipalRef) {
+				gate, subject := nodeRef("review-"+n), nodeRef("release-"+n)
+				decisionKey, err := gateattest.DecisionKey(gate, 1)
+				check(t, err)
+				set := []driver.LockRequest{factLock(t, instanceKeyOf(gate), driver.LockShare), factLock(t, subjectKeyOf(subject), driver.LockShare),
+					factLock(t, decisionKey, driver.LockShare), factLock(t, consumptionKeyOf(n), driver.LockUpdate)}
+				names := make([]string, 0, len(relied))
+				for _, p := range relied {
+					set = append(set, factLock(t, principalKeyOf(p), driver.LockShare))
+					names = append(names, actorKeyOf(p))
+				}
+				want, err := gateattest.MergeLocks(set)
+				check(t, err)
+				h.rec.readback(t, h.cell, step+"/plan", "DecisionConsumer.Plan lock set: share on the instance, subject index, decision and the relied-on contributors' registry facts, update on the consumption key", object{
+					"locks": describeLocks(plan.LockRequests()), "want_locks": describeLocks(want), "relied_on": names,
+				})
+				if !reflect.DeepEqual(plan.LockRequests(), want) {
+					t.Fatalf("%s: plan locks %v, want %v (relied on %v)", step, describeLocks(plan.LockRequests()), describeLocks(want), names)
+				}
+			}
+			// consumeOnce runs plan's diagnostic consumption of review-n,
+			// which must commit with only the checkpoint plane changed and
+			// the exact consumption record read back, after which a fresh
+			// plan refuses consumed.
+			consumeOnce := func(t *testing.T, step, n string, plan *gateattest.ConsumePlan) {
+				gate, subject := nodeRef("review-"+n), nodeRef("release-"+n)
+				instance := fx.sealed(t, "review-"+n)
+				decisionKey, err := gateattest.DecisionKey(gate, 1)
+				check(t, err)
+				before := h.digest(t, step+"/before")
+				earliest := fx.clock.Now()
+				out := h.consumeDiagnostic(t, step+"/transaction", fx, consumer, plan)
+				latest := fx.clock.Now()
+				after := h.digest(t, step+"/after")
+				if out.err != nil {
+					t.Fatalf("%s: the consumption failed at %s: %s", step, out.phase, redactText(out.err.Error()))
+				}
+				h.assertCheckpointOnly(t, step, "a graph publication by the consumption's CommitNoop", before, after, false)
+				record, generation := checkpointReadback(t, h, step+"/consumption", consumptionKeyOf(n), gateattest.DecodeConsumption)
+				wantRecord := gateattest.Consumption{Subject: subject, Action: "deploy", Gate: gate, Epoch: 1, DecisionKey: decisionKey,
+					WorkloadCommitment: instance.WorkloadCommitment, Method: deployMethod, Actor: diagnosticPrincipal()}
+				consumedAt := record.ConsumedAt
+				record.ConsumedAt = time.Time{}
+				if generation != 1 || !reflect.DeepEqual(record, wantRecord) || consumedAt.Before(earliest) || consumedAt.After(latest) ||
+					!out.receipt.Consumption.ConsumedAt.Equal(consumedAt) {
+					t.Fatalf("%s: consumption readback generation %d %+v consumed at %s; want %+v consumed within [%s, %s]", step, generation, record, consumedAt, wantRecord, earliest, latest)
+				}
+				if r := out.receipt; r.DecisionKey != decisionKey || r.ConsumptionKey != consumptionKeyOf(n) || r.Decision.Outcome != gateattest.OutcomeSuccess ||
+					r.Decision.Gate.ID != "review-"+n || r.Instance.WorkloadCommitment != instance.WorkloadCommitment {
+					t.Fatalf("%s: consumption receipt %+v", step, r)
+				}
+				h.refusePlan(t, step+"/replan", consumer, deployUse(t, "release-"+n), gateattest.ObligationConsumed)
+			}
+
+			// Authorized setup writes 7-22: five more gates, six approvers
+			// (approver d's credential ends 20 minutes after registration),
+			// two present approvals per gate, then service:ci's ci_pass
+			// accepts each gate with both approvals counted.
+			for _, suffix := range []string{"10", "11", "12", "13", "14"} {
+				h.seedPair(t, "seed-pair-"+suffix, suffix)
+				h.sealGate(t, "seal-review-"+suffix, fx, "review-"+suffix, "release-"+suffix, author(), nil)
+			}
+			if events, err = h.eventsDiagnostic(t, "events-surplus-seeded"); err != nil {
+				t.Fatalf("events-surplus-seeded: the engine events reader failed: %s", redactText(err.Error()))
+			}
+			registered := fx.clock.Now()
+			for _, name := range []string{"a", "b", "c", "e", "f"} {
+				register("register-approver-"+name, approver(name), registered.Add(12*time.Hour))
+			}
+			dExpires := registered.Add(20 * time.Minute)
+			register("register-approver-d", approver("d"), dExpires)
+			for _, setup := range []struct {
+				n     string
+				names []string
+			}{{"10", []string{"a", "b"}}, {"11", []string{"a", "b"}}, {"12", []string{"c", "d"}}, {"13", []string{"c", "d"}}, {"14", []string{"e", "f"}}} {
+				humans := make([]model.PrincipalRef, 0, len(setup.names))
+				for _, name := range setup.names {
+					approval("setup-approve-review-"+setup.n+"-"+name, "review-"+setup.n, name)
+					humans = append(humans, approver(name))
+				}
+				settle("setup-settle-review-"+setup.n, surplusAccepted("review-"+setup.n, humans...))
+			}
+
+			var bLapsed bool
+			sub("surplus-deactivated", func(t *testing.T, step string) {
+				h.deactivatePrincipal(t, step+"/deactivate-b", fx, approver("b"), "deactivated")
+				bLapsed = true
+				plan, err := consumer.Plan(h.ctx, deployUse(t, "release-10"))
+				if err != nil {
+					t.Fatalf("%s: a lapsed surplus approver refused the plan: %v", step, err)
+				}
+				requirePlanLocks(t, step, "10", plan, approver("a"), ciService())
+				consumeOnce(t, step, "10", plan)
+			})
+
+			sub("approvers-lapsed", func(t *testing.T, step string) {
+				rec.requirePrior(t, cell, step, bLapsed, "sub-cell surplus-deactivated did not deactivate approver b")
+				use := deployUse(t, "release-11")
+				// A plan taken while approver a is still active relies on it.
+				plan, err := consumer.Plan(h.ctx, use)
+				check(t, err)
+				requirePlanLocks(t, step+"/stale", "11", plan, approver("a"), ciService())
+				h.deactivatePrincipal(t, step+"/deactivate-a", fx, approver("a"), "deactivated")
+				before := h.digest(t, step+"/stale-plan/before")
+				out := h.consumeDiagnostic(t, step+"/stale-plan", fx, consumer, plan)
+				after := h.digest(t, step+"/stale-plan/after")
+				if !errors.Is(out.err, driver.ErrCheckpointConflict) {
+					t.Fatalf("%s: a consumption planned before the last approver lapsed: phase %s err %v, want a checkpoint conflict", step, out.phase, out.err)
+				}
+				h.assertZeroWrite(t, step+"/stale-plan", "a consumption relying on a lapsed approver", before, after)
+				h.refusePlan(t, step+"/replan", consumer, use, gateattest.ObligationPositiveLapsed)
+				requireUnconsumed(step+"/consumption", "11")
+			})
+
+			sub("surplus-expired", func(t *testing.T, step string) {
+				early, err := consumer.Plan(h.ctx, deployUse(t, "release-12"))
+				check(t, err)
+				requirePlanLocks(t, step+"/early", "12", early, approver("c"), approver("d"), ciService())
+				fx.clock.advance(21 * time.Minute)
+				now := fx.clock.Now()
+				h.rec.fixture(t, h.cell, step+"/clock", "fixture clock moved forward past approver d's credential expiry (clock port of the writer, the consumer and the test adapters only)", object{
+					"advanced": "21m", "now": now, "approver_d_expires_at": dExpires.UTC(),
+				})
+				if now.Before(dExpires) {
+					t.Fatalf("%s: the fixture clock %s did not pass approver d's expiry %s", step, now, dExpires)
+				}
+				// The early plan relied on d; at the consumption instant d is
+				// expired and the policy still holds with approver c.
+				consumeOnce(t, step+"/early-plan", "12", early)
+				late, err := consumer.Plan(h.ctx, deployUse(t, "release-13"))
+				if err != nil {
+					t.Fatalf("%s: an expired surplus approver refused the plan: %v", step, err)
+				}
+				requirePlanLocks(t, step+"/late", "13", late, approver("c"), ciService())
+				consumeOnce(t, step+"/late-plan", "13", late)
+			})
+
+			sub("surplus-lapse-before-commit", func(t *testing.T, step string) {
+				use := deployUse(t, "release-14")
+				plan, err := consumer.Plan(h.ctx, use)
+				check(t, err)
+				requirePlanLocks(t, step, "14", plan, approver("e"), approver("f"), ciService())
+				h.deactivatePrincipal(t, step+"/deactivate-f", fx, approver("f"), "deactivated")
+				// The plan's guard on f's registry fact fails the commit.
+				before := h.digest(t, step+"/stale-plan/before")
+				out := h.consumeDiagnostic(t, step+"/stale-plan", fx, consumer, plan)
+				after := h.digest(t, step+"/stale-plan/after")
+				if !errors.Is(out.err, driver.ErrCheckpointConflict) {
+					t.Fatalf("%s: a consumption planned before a relied-on surplus approver lapsed: phase %s err %v, want a checkpoint conflict", step, out.phase, out.err)
+				}
+				h.assertZeroWrite(t, step+"/stale-plan", "a consumption relying on a lapsed surplus approver", before, after)
+				replan, err := consumer.Plan(h.ctx, use)
+				if err != nil {
+					t.Fatalf("%s: the replan after a surplus lapse: %v", step, err)
+				}
+				requirePlanLocks(t, step+"/replan", "14", replan, approver("e"), ciService())
+				consumeOnce(t, step+"/replanned", "14", replan)
+			})
+
 			// The log stays readable; consumptions publish no event.
 			after, err := h.eventsDiagnostic(t, "events-after")
 			if err != nil {
@@ -425,6 +649,7 @@ func TestAT6DeployConsume(t *testing.T) {
 				"engine": e.name, "head": final.Head, "receipts": final.Receipts, "checkpoints": final.Checkpoints,
 				"events": len(after), "fence_tickets": fx.fence.count(),
 				"consumptions": object{"review-7": consumedOnce},
+				"surplus":      object{"approver_b_lapsed": bLapsed, "gates": []string{"review-10", "review-11", "review-12", "review-13", "review-14"}},
 			})
 		})
 	})

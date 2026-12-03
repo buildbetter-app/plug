@@ -209,7 +209,9 @@ func TestAT4ReplayCold(t *testing.T) {
 			sub("changed-payload", func(t *testing.T, step string) {
 				rec.requirePrior(t, cell, step, haveB1, "sub-cell original did not record the reviewer's K1 receipt")
 				h.refuse(t, fx, step, planning(string(gateattest.CodeIdempotencyKeyReused), nil, "a changed request under a used key"),
-					func() rpcResult { return h.call(t, step, reviewer(), gateattest.Method, attestParams("review-1", ciPass, k1, "")) })
+					func() rpcResult {
+						return h.call(t, step, reviewer(), gateattest.Method, attestParams("review-1", ciPass, k1, ""))
+					})
 				h.requireReceipt(t, step+"/receipt", reviewer(), k1, "review-1", p1, b1.Result, h0)
 			})
 
@@ -271,7 +273,7 @@ func TestAT4ReplayCold(t *testing.T) {
 				h.refuse(t, fx, step+"/stale-bearer", refusalCase{refusalWant: refusalWant{status: http.StatusUnauthorized, code: string(gateattest.CodeUnauthenticated)},
 					phase: "transport", suspect: "a write by a request with a key of the closed host"},
 					func() rpcResult {
-						return h.rpc.call(t, h.ctx, h.cell, step+"/stale-bearer", "pre-reopen-bearer", stale, gateattest.Method, p1)
+						return h.exchange(t, step+"/stale-bearer", "pre-reopen-bearer", stale, gateattest.Method, p1)
 					})
 				reread, err := h.eventsDiagnostic(t, step+"/events")
 				if err != nil {

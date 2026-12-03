@@ -305,7 +305,8 @@ func TestPortsObservedFacts(t *testing.T) {
 }
 
 func TestPortsConsumerValidate(t *testing.T) {
-	complete := ConsumerPorts{Storage: unusedStorage{}, Instances: unusedInstances{}, Principals: unusedPort{}, Clock: func() time.Time { return at0() }}
+	complete := ConsumerPorts{Storage: unusedStorage{}, Instances: unusedInstances{}, Principals: unusedPort{}, Policies: DeployReviewPolicies(),
+		Clock: func() time.Time { return at0() }}
 	if err := complete.Validate(); err != nil {
 		t.Fatalf("complete consumer composition refused: %v", err)
 	}
@@ -313,6 +314,7 @@ func TestPortsConsumerValidate(t *testing.T) {
 		"Storage":    func(p *ConsumerPorts) { p.Storage = nil },
 		"Instances":  func(p *ConsumerPorts) { p.Instances = nil },
 		"Principals": func(p *ConsumerPorts) { p.Principals = nil },
+		"Policies":   func(p *ConsumerPorts) { p.Policies = nil },
 		"Clock":      func(p *ConsumerPorts) { p.Clock = nil },
 	} {
 		p := complete
@@ -327,12 +329,13 @@ func TestPortsConsumerValidate(t *testing.T) {
 	}
 	typed := complete
 	typed.Storage = (*CheckpointStorage)(nil)
+	typed.Policies = (*StaticPolicies)(nil)
 	var clock Clock
 	typed.Clock = clock
-	if err := typed.Validate(); !errors.Is(err, ErrNoPort) || !strings.HasSuffix(err.Error(), ": Storage, Clock") {
+	if err := typed.Validate(); !errors.Is(err, ErrNoPort) || !strings.HasSuffix(err.Error(), ": Storage, Policies, Clock") {
 		t.Errorf("typed nil consumer ports: %v", err)
 	}
-	if err := (ConsumerPorts{}).Validate(); !errors.Is(err, ErrNoPort) || !strings.HasSuffix(err.Error(), ": Storage, Instances, Principals, Clock") {
+	if err := (ConsumerPorts{}).Validate(); !errors.Is(err, ErrNoPort) || !strings.HasSuffix(err.Error(), ": Storage, Instances, Principals, Policies, Clock") {
 		t.Errorf("empty consumer composition: %v", err)
 	}
 	if _, err := NewDecisionConsumer(complete); err != nil {

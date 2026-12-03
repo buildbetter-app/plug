@@ -23,9 +23,12 @@ type object = map[string]any
 
 // cellCatalog lists every engine-level cell of this package in report order.
 // Each starts NOT_RUN in every run; only an executed subtest turns one PASS
-// or RED. AT1-evaluator is pure and reports from internal/core/gateattest.
+// or RED. The pure AT1-evaluator vectors report from internal/core/gateattest
+// (v1-attest/pure); the AT1-evaluator cell here is their engine projection
+// through the public route (see evaluator_test.go).
 func cellCatalog() []string {
-	return []string{"AT0-harness", "AT0-adapters", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT5-veto", "AT6-deploy-consume"}
+	return []string{"AT0-harness", "AT0-adapters", "AT1-evaluator", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT4-replay-race", "AT5-veto", "AT6-deploy-consume",
+		"AT7-continuity-gap"}
 }
 
 // subcellCatalog lists the predeclared sub-cells of a cell in report order.
@@ -34,14 +37,20 @@ func cellCatalog() []string {
 // of them ran and passed.
 func subcellCatalog(cell string) []string {
 	switch cell {
+	case "AT1-evaluator":
+		return at1Subcells()
 	case "AT3-refusals":
 		return at3Subcells()
 	case "AT4-replay-cold":
 		return at4Subcells()
+	case "AT4-replay-race":
+		return at4RaceSubcells()
 	case "AT5-veto":
 		return []string{"pass-then-veto", "approve-then-veto"}
 	case "AT6-deploy-consume":
 		return at6Subcells()
+	case "AT7-continuity-gap":
+		return at7Subcells()
 	}
 	return nil
 }
@@ -405,8 +414,26 @@ type rpcResult struct {
 	Code     string         // error.data.code
 	Details  map[string]any // error.data.details
 	Replayed bool           // envelope _meta.replayed
+	Started  time.Time
 	Elapsed  time.Duration
 	ParseErr string
+}
+
+// transient classifies the retryable transient refusals the host returns
+// when a bounded admission step runs out of time under load: HTTP 503
+// authn_unavailable (authentication's budget; no handler ran) and HTTP 200
+// authz_unavailable (the authorization chain's budget), each flagged
+// retryable. Every other exchange is not transient.
+func (r rpcResult) transient() string {
+	switch {
+	case r.Error == nil || !r.Error.Data.Retryable || len(r.Result) != 0:
+		return ""
+	case r.Status == http.StatusServiceUnavailable && r.Code == "authn_unavailable":
+		return "authn_unavailable"
+	case r.Status == http.StatusOK && r.Code == "authz_unavailable":
+		return "authz_unavailable"
+	}
+	return ""
 }
 
 // rpcClient sends exact JSON-RPC bytes to the public HTTP route and records
@@ -424,25 +451,43 @@ func (c *rpcClient) call(t testing.TB, ctx context.Context, cell, step, as, toke
 	return c.send(t, ctx, cell, step, as, token, method, request)
 }
 
-// send posts request exactly as given. as is the caller's non-secret label.
+// send posts request exactly as given and records the exchange. as is the
+// caller's non-secret label.
 func (c *rpcClient) send(t testing.TB, ctx context.Context, cell, step, as, token, method string, request []byte) rpcResult {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+httpjson.Path, bytes.NewReader(request))
+	out, err := c.post(ctx, token, request)
 	check(t, err)
+	c.record(t, cell, step, as, token, method, out)
+	return out
+}
+
+// post sends request exactly as given and parses the response envelope. It
+// never touches the test, so a helper goroutine may run it (a race sub-cell
+// sends the overlapping request from one); the test goroutine then records
+// the exchange with record.
+func (c *rpcClient) post(ctx context.Context, token string, request []byte) (rpcResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+httpjson.Path, bytes.NewReader(request))
+	if err != nil {
+		return rpcResult{}, err
+	}
 	req.Header.Set("Plug-RPC", "1")
 	req.Header.Set("Content-Type", "application/json")
-	auth := "none"
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
-		auth = "bearer-header"
 	}
 	started := time.Now()
 	res, err := c.http.Do(req)
-	check(t, err)
+	if err != nil {
+		return rpcResult{}, err
+	}
 	response, err := io.ReadAll(res.Body)
-	check(t, err)
-	check(t, res.Body.Close())
-	out := rpcResult{Status: res.StatusCode, Request: request, Response: response, Elapsed: time.Since(started)}
+	if closeErr := res.Body.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return rpcResult{}, err
+	}
+	out := rpcResult{Status: res.StatusCode, Request: request, Response: response, Started: started, Elapsed: time.Since(started)}
 	var envelope struct {
 		ID     json.RawMessage `json:"id"`
 		Result json.RawMessage `json:"result"`
@@ -468,16 +513,27 @@ func (c *rpcClient) send(t testing.TB, ctx context.Context, cell, step, as, toke
 			}
 		}
 	}
+	return out, nil
+}
+
+// record appends one exchange to wire.jsonl, both byte strings redacted of
+// credential material. The bearer travels only in the Authorization header
+// and is never recorded; auth says whether one was sent.
+func (c *rpcClient) record(t testing.TB, cell, step, as, token, method string, out rpcResult) {
+	t.Helper()
+	auth := "none"
+	if token != "" {
+		auth = "bearer-header"
+	}
 	c.rec.append(t, "wire.jsonl", object{
-		"utc": started.UTC().Format(time.RFC3339Nano), "engine": c.rec.engine, "cell": cell, "step": step,
-		"method": method, "as": as, "auth": auth, "http_status": res.StatusCode,
+		"utc": out.Started.UTC().Format(time.RFC3339Nano), "engine": c.rec.engine, "cell": cell, "step": step,
+		"method": method, "as": as, "auth": auth, "http_status": out.Status,
 		"elapsed_ns":     out.Elapsed.Nanoseconds(),
-		"request":        c.rec.redact(t, cell, step, "request", request),
-		"response":       c.rec.redact(t, cell, step, "response", response),
-		"request_sha256": sha256Hex(request), "response_sha256": sha256Hex(response),
+		"request":        c.rec.redact(t, cell, step, "request", out.Request),
+		"response":       c.rec.redact(t, cell, step, "response", out.Response),
+		"request_sha256": sha256Hex(out.Request), "response_sha256": sha256Hex(out.Response),
 		"error_code": out.Code, "replayed": out.Replayed, "parse_error": out.ParseErr,
 	})
-	return out
 }
 
 // requireResult fails unless the exchange returned a JSON-RPC result.
