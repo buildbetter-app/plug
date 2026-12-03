@@ -97,6 +97,12 @@ type terminalWant struct {
 	// contributors are the earlier contributors the commit's fence intent
 	// must name (live positives for a success, vetoes for a failure).
 	contributors []model.PrincipalRef
+	// presence is set when the terminal submission itself carries the
+	// presence proof it consumes (a settling approval).
+	presence bool
+	// exclusionKeys are the sorted duty keys the decision's author exclusion
+	// compared; nil means the default gate author user:author alone.
+	exclusionKeys []string
 }
 
 type decisionEntry struct {
@@ -138,7 +144,7 @@ func (h *host) requireTerminalCall(t testing.TB, step string, fx *attestFixture,
 	decisionKey, err := gateattest.DecisionKey(gate, 1)
 	check(t, err)
 	if call.Replayed || result.Gate.ID != want.gate || result.Epoch != 1 || result.Status != want.to || result.Revision.String() != revisionText(revision) ||
-		result.Observation.Statement != want.statement || result.Observation.Key != observationKey || result.Observation.Presence ||
+		result.Observation.Statement != want.statement || result.Observation.Key != observationKey || result.Observation.Presence != want.presence ||
 		result.Decision == nil || result.Decision.Outcome != want.outcome || result.Decision.Action != want.action ||
 		result.Decision.Key != decisionKey || result.Decision.Revision.String() != revisionText(revision) ||
 		!result.Decision.DecidedAt.Equal(result.Observation.SubmittedAt) {
@@ -176,7 +182,11 @@ func (h *host) requireTerminalCall(t testing.TB, step string, fx *attestFixture,
 	for i, o := range decision.Observations {
 		gotEntries[i] = object{"key": o.Key, "actor": o.ActorKey, "statement": o.Statement, "live": o.Live}
 	}
-	wantExclusions := []gateattest.DecisionExclusion{{Duty: gateattest.DutySubjectAuthor, Key: gateattest.ExcludePerson, Keys: []string{actorKeyOf(author())}}}
+	exclusionKeys := want.exclusionKeys
+	if exclusionKeys == nil {
+		exclusionKeys = []string{actorKeyOf(author())}
+	}
+	wantExclusions := []gateattest.DecisionExclusion{{Duty: gateattest.DutySubjectAuthor, Key: gateattest.ExcludePerson, Keys: exclusionKeys}}
 	if generation != 1 || decision.Gate.ID != want.gate || decision.Subject.ID != want.subject || decision.Action != instance.Action ||
 		decision.Policy != instance.Policy || decision.PolicyDigest != instance.PolicyDigest || decision.WorkloadCommitment != instance.WorkloadCommitment ||
 		decision.Epoch != 1 || decision.Outcome != want.outcome || decision.GateAction != want.action ||

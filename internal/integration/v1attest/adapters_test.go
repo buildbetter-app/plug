@@ -232,6 +232,22 @@ func workloadCommitment(subject, gate string, artifact string) string {
 // sponsor absence.
 func (h *host) sealGate(t testing.TB, step string, fx *attestFixture, gateID, subjectID string, author model.PrincipalRef, sponsor *model.PrincipalRef) gatestate.Instance {
 	t.Helper()
+	duty := gatestate.Duty{Name: gateattest.DutySubjectAuthor, Actor: bareRef(author), SponsorPresent: sponsor != nil}
+	if sponsor != nil {
+		s := bareRef(*sponsor)
+		duty.Sponsor = &s
+	}
+	return h.sealInstance(t, step, fx, gateID, subjectID, []gatestate.Duty{duty},
+		"sealed instance written as the ordinary track would at subject creation",
+		object{"author": actorKeyOf(author), "sponsor_present": sponsor != nil})
+}
+
+// sealInstance seals one deploy_review instance (epoch 1) for gate on
+// subject with exactly duties, and its subject index, as one labelled
+// checkpoint fixture write in the ordinary track's layout. label and
+// describe name the fixture's shape in the evidence.
+func (h *host) sealInstance(t testing.TB, step string, fx *attestFixture, gateID, subjectID string, duties []gatestate.Duty, label string, describe object) gatestate.Instance {
+	t.Helper()
 	subject, ok := h.beads[subjectID]
 	if !ok {
 		t.Fatalf("%s: subject %s was not seeded", step, subjectID)
@@ -244,15 +260,10 @@ func (h *host) sealGate(t testing.TB, step string, fx *attestFixture, gateID, su
 		t.Fatalf("%s: deploy_review is not registered", step)
 	}
 	artifact, _ := subject.Fields["artifact_digest"].(string)
-	duty := gatestate.Duty{Name: gateattest.DutySubjectAuthor, Actor: bareRef(author), SponsorPresent: sponsor != nil}
-	if sponsor != nil {
-		s := bareRef(*sponsor)
-		duty.Sponsor = &s
-	}
 	instance := gatestate.Instance{
 		Gate: nodeRef(gateID), Subject: nodeRef(subjectID), Action: "deploy", Policy: gateattest.DeployReviewPolicy,
 		PolicyDigest: digest, Epoch: 1, WorkloadCommitment: workloadCommitment(subjectID, gateID, artifact),
-		Duties: []gatestate.Duty{duty}, CreationRevision: model.Natural64(subject.Revision),
+		Duties: duties, CreationRevision: model.Natural64(subject.Revision),
 	}
 	instanceBytes, err := instancePayload(instance)
 	check(t, err)
@@ -272,11 +283,15 @@ func (h *host) sealGate(t testing.TB, step string, fx *attestFixture, gateID, su
 	fx.mu.Lock()
 	fx.instances[gateID] = instance
 	fx.mu.Unlock()
-	h.rec.fixture(t, h.cell, step, "sealed instance written as the ordinary track would at subject creation", object{
+	data := object{
 		"gate": gateID, "subject": subjectID, "action": instance.Action, "policy": instance.Policy, "policy_digest": digest,
-		"epoch": instance.Epoch, "workload_commitment": instance.WorkloadCommitment, "author": actorKeyOf(author),
-		"sponsor_present": sponsor != nil, "creation_revision": subject.Revision, "instance_key": instanceKey, "subject_key": subjectKey,
-	})
+		"epoch": instance.Epoch, "workload_commitment": instance.WorkloadCommitment,
+		"creation_revision": subject.Revision, "instance_key": instanceKey, "subject_key": subjectKey,
+	}
+	for name, value := range describe {
+		data[name] = value
+	}
+	h.rec.fixture(t, h.cell, step, label, data)
 	return instance
 }
 

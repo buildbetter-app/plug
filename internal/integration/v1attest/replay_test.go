@@ -209,7 +209,9 @@ func TestAT4ReplayCold(t *testing.T) {
 			sub("changed-payload", func(t *testing.T, step string) {
 				rec.requirePrior(t, cell, step, haveB1, "sub-cell original did not record the reviewer's K1 receipt")
 				h.refuse(t, fx, step, planning(string(gateattest.CodeIdempotencyKeyReused), nil, "a changed request under a used key"),
-					func() rpcResult { return h.call(t, step, reviewer(), gateattest.Method, attestParams("review-1", ciPass, k1, "")) })
+					func() rpcResult {
+						return h.call(t, step, reviewer(), gateattest.Method, attestParams("review-1", ciPass, k1, ""))
+					})
 				h.requireReceipt(t, step+"/receipt", reviewer(), k1, "review-1", p1, b1.Result, h0)
 			})
 

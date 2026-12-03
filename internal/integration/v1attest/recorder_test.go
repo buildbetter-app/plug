@@ -23,9 +23,11 @@ type object = map[string]any
 
 // cellCatalog lists every engine-level cell of this package in report order.
 // Each starts NOT_RUN in every run; only an executed subtest turns one PASS
-// or RED. AT1-evaluator is pure and reports from internal/core/gateattest.
+// or RED. The pure AT1-evaluator vectors report from internal/core/gateattest
+// (v1-attest/pure); the AT1-evaluator cell here is their engine projection
+// through the public route (see evaluator_test.go).
 func cellCatalog() []string {
-	return []string{"AT0-harness", "AT0-adapters", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT5-veto", "AT6-deploy-consume"}
+	return []string{"AT0-harness", "AT0-adapters", "AT1-evaluator", "AT2-commit", "AT3-refusals", "AT4-replay-cold", "AT5-veto", "AT6-deploy-consume"}
 }
 
 // subcellCatalog lists the predeclared sub-cells of a cell in report order.
@@ -34,6 +36,8 @@ func cellCatalog() []string {
 // of them ran and passed.
 func subcellCatalog(cell string) []string {
 	switch cell {
+	case "AT1-evaluator":
+		return at1Subcells()
 	case "AT3-refusals":
 		return at3Subcells()
 	case "AT4-replay-cold":
