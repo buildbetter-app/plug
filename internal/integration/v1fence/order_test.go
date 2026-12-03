@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,17 +16,29 @@ import (
 )
 
 // pauseGate blocks the first hook invocation that matches, reports it, and
-// releases it when the test says so. Later invocations pass through.
+// releases it when the test opens it. Later invocations pass through.
 type pauseGate struct {
 	match   func(publication.FrameInfo) bool
 	once    sync.Once
 	reached chan publication.FrameInfo
 	release chan struct{}
+	opened  sync.Once
 }
 
-func newPauseGate(match func(publication.FrameInfo) bool) *pauseGate {
-	return &pauseGate{match: match, reached: make(chan publication.FrameInfo, 1), release: make(chan struct{})}
+// newPauseGate returns a closed gate and registers its opening as a test
+// cleanup. Call it after newHost: cleanups run last-in first-out, so a test
+// that fails inside the pause window opens the gate before the host's
+// servers close (httptest.Server.Close waits for every active handler, so a
+// handler left blocked in the gate would hang the test binary).
+func newPauseGate(t *testing.T, match func(publication.FrameInfo) bool) *pauseGate {
+	t.Helper()
+	g := &pauseGate{match: match, reached: make(chan publication.FrameInfo, 1), release: make(chan struct{})}
+	t.Cleanup(g.open)
+	return g
 }
+
+// open releases the paused invocation. It is safe to call more than once.
+func (g *pauseGate) open() { g.opened.Do(func() { close(g.release) }) }
 
 func (g *pauseGate) hook(_ context.Context, info publication.FrameInfo) {
 	if !g.match(info) {
@@ -154,14 +165,14 @@ func TestF5Orderings(t *testing.T) {
 		// same live connection with its admitted sequence and exact bytes.
 		{
 			token := h.issue(worker("f5-a-rpc"))
-			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			gate := newPauseGate(t, keyed(token, owner.RouteRPC))
 			h.hooks.set(nil, gate.hook, nil)
 			c := h.conn(calls)
 			h.renew()
 			got := c.goCall(token, "a-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-a-rpc-stop")
-			close(gate.release)
+			gate.open()
 			call := await(t, got)
 			h.hooks.clear()
 			events := waitTrace(t, recorder, writeEnd(info))
@@ -181,14 +192,14 @@ func TestF5Orderings(t *testing.T) {
 		// refusal; a retry on a fresh connection rechecks current authority.
 		{
 			token := h.issue(worker("f5-b-rpc"))
-			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			gate := newPauseGate(t, keyed(token, owner.RouteRPC))
 			h.hooks.set(gate.hook, nil, nil)
 			c := h.conn(calls)
 			h.renew()
 			got := c.goCall(token, "b-rpc", "bead.ready", map[string]any{"limit": 50}, map[string]any{"project": project})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-b-rpc-stop")
-			close(gate.release)
+			gate.open()
 			call := await(t, got)
 			h.hooks.clear()
 			refusedCall(t, call, http.StatusUnauthorized, "unauthenticated")
@@ -220,12 +231,12 @@ func TestF5Orderings(t *testing.T) {
 			token := h.issue(readerUser)
 			c := h.conn(calls)
 			_, stream, _ := openWatch(t, h, c, token, "a-watch")
-			gate := newPauseGate(keyed(token, owner.RouteWatch))
+			gate := newPauseGate(t, keyed(token, owner.RouteWatch))
 			h.hooks.set(nil, gate.hook, nil)
 			createBead(t, h, h.conn(calls), creator, "creator", "f5 watch a")
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-a-watch-stop")
-			close(gate.release)
+			gate.open()
 			frame, ok := stream.next(10 * time.Second)
 			h.hooks.clear()
 			if !ok || frame.Err != nil || digest(frame.Bytes) != info.Digest || frame.Partial {
@@ -252,12 +263,12 @@ func TestF5Orderings(t *testing.T) {
 			token := h.issue(readerUser)
 			c := h.conn(calls)
 			_, stream, _ := openWatch(t, h, c, token, "b-watch")
-			gate := newPauseGate(keyed(token, owner.RouteWatch))
+			gate := newPauseGate(t, keyed(token, owner.RouteWatch))
 			h.hooks.set(gate.hook, nil, nil)
 			createBead(t, h, h.conn(calls), creator, "creator", "f5 watch b")
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-b-watch-stop")
-			close(gate.release)
+			gate.open()
 			frame, ok := stream.next(10 * time.Second)
 			h.hooks.clear()
 			if !ok || frame.Err == nil || len(frame.Bytes) != 0 {
@@ -272,14 +283,14 @@ func TestF5Orderings(t *testing.T) {
 		// (a) commit admitted before the stop: its receipt is released.
 		{
 			token := h.issue(worker("f5-a-commit"))
-			gate := newPauseGate(keyed(token, owner.RouteRPC))
+			gate := newPauseGate(t, keyed(token, owner.RouteRPC))
 			h.hooks.set(nil, gate.hook, nil)
 			c := h.conn(calls)
 			h.renew()
 			got := c.goCall(token, "a-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit a"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-a-commit"), "return": "full"})
 			info := gate.wait(t)
 			stop := selfStop(t, h, calls, token, "f5-a-commit-stop")
-			close(gate.release)
+			gate.open()
 			call := await(t, got)
 			h.hooks.clear()
 			if call.Status != http.StatusOK || call.Reply.Error != nil || call.BodySHA256 != info.Digest {
@@ -302,60 +313,127 @@ func TestF5Orderings(t *testing.T) {
 			results["a-commit"] = map[string]any{"frame": info, "stop": stop, "receipt": call.Body, "bead": id}
 		}
 
-		// (b) commit staged before the stop: zero stale commits and zero
-		// receipt bytes.
+		// (b) commit staged before the stop: the commit's write transaction
+		// is open when the stop installs its deny, and the native pre-COMMIT
+		// fence check refuses it: zero stale commits and zero receipt bytes.
+		//
+		// The commit is paused inside the store, just after the counting
+		// store's inner Write returned (writePause): its write and lock sets
+		// are built and its transaction is open, but it has not taken Lock or
+		// Head. That is the last point at which a staged commit can still
+		// interleave with a keyed stop. Graph writers serialize on Head (the
+		// SQLite head file lock, the PostgreSQL meta row FOR UPDATE), and the
+		// stop's journal publication takes Head before its own pre-COMMIT
+		// callback installs the deny. A commit paused at its pre-COMMIT fence
+		// check already holds Head, so the stop's journal commit, and with it
+		// deny_installed, would wait until that commit had passed the fence
+		// and committed: such a commit is entirely earlier than the stop,
+		// which is ordering (a) above, not (b).
 		{
 			token := h.issue(worker("f5-b-commit"))
-			reached, release := make(chan struct{}), make(chan struct{})
-			var first atomic.Bool
-			// Pause the first request of the live key after authentication
-			// admission and before dispatch: the commit is prepared only after
-			// the stop, so the native pre-COMMIT fence check must refuse it.
-			// Later requests (the stop itself uses the same credential) pass.
-			h.hooks.setAdmission(func(ctx context.Context, keys []publication.Key, methods []string) {
-				if len(methods) != 1 || methods[0] != "bead.create" || len(keys) != 1 || keys[0] != publication.CredentialKey(token) || !first.CompareAndSwap(false, true) {
-					return
-				}
-				close(reached)
-				<-release
-			})
+			key := publication.CredentialKey(token)
+			// Only bead.create's own Write matches: the stop's journal
+			// publication carries no caller keys and no RPC method
+			// (publicationContext), and the pause fires once.
+			pause := h.store.pauseWrite(t, matchKeyMethod(key, "bead.create"))
 			c := h.conn(calls)
 			h.renew()
 			headBefore := h.meta().Head
 			got := c.goCall(token, "b-commit", "bead.create", map[string]any{"type": "issue", "fields": map[string]any{"title": "f5 commit b"}}, map[string]any{"project": project, "idempotencyKey": idem("f5-b-commit"), "return": "full"})
-			select {
-			case <-reached:
-			case <-time.After(20 * time.Second):
-				t.Fatal("(b commit) post-admission pause not reached")
-			}
-			// A read during the paused preparation is served normally.
+			request := pause.wait(t)
+			// A read while the commit's write transaction is open is served
+			// normally.
 			bystander := h.issue(readerUser)
 			during := readyPage(t, h, h.conn(calls), bystander, "bystander")
 			if during.Status != http.StatusOK || during.Reply.Error != nil {
-				t.Fatalf("(b commit) read during the paused preparation: %s", describe(during))
+				t.Fatalf("(b commit) read during the paused commit: %s", describe(during))
 			}
 			stop := selfStop(t, h, calls, token, "f5-b-commit-stop")
-			close(release)
+			pause.open()
 			call := await(t, got)
-			h.hooks.clear()
 			refusedCall(t, call, http.StatusUnauthorized, "unauthenticated")
 			if headAfter := h.meta().Head; headAfter.String() != headBefore.String() {
 				t.Fatalf("(b commit) stale commit: head %s -> %s", headBefore, headAfter)
 			}
-			refused := false
-			for _, event := range recorder.Events() {
-				if event.Kind == publication.EventCommitRefused && event.Error == "stopped" && len(event.Keys) == 1 && event.Keys[0] == publication.CredentialKey(token) {
-					refused = true
-				}
+			order := stagedCommit(recorder.Events(), request, key)
+			// read_open and write_open of the paused commit precede the stop's
+			// deny_installed, which precedes the pre-COMMIT fence's refusal of
+			// that same transaction.
+			if !(order.ReadOpen >= 0 && order.ReadOpen < order.DenyInstalled && order.WriteOpen >= 0 && order.WriteOpen < order.WritePaused &&
+				order.WritePaused < order.DenyInstalled && order.DenyInstalled < order.WriteResumed && order.WriteResumed < order.CommitRefused) {
+				t.Fatalf("(b commit) order %+v", order)
 			}
-			if !refused {
-				t.Fatal("(b commit) the commit fence did not refuse the staged commit")
+			if order.WriteOpens != 1 {
+				t.Fatalf("(b commit) the request opened %d write transactions; the refused commit must be the paused one", order.WriteOpens)
 			}
-			results["b-commit"] = map[string]any{"stop": stop, "refusal": call, "head": headBefore.String(), "readDuringPause": during}
+			// Nothing was published: the fence never passed the commit and no
+			// response byte of the request was written (the head is unchanged
+			// and the 401 carries no result, checked above).
+			if order.CommitChecked != 0 || order.WriteBegins != 0 {
+				t.Fatalf("(b commit) published: commit_checked=%d write_begin=%d", order.CommitChecked, order.WriteBegins)
+			}
+			results["b-commit"] = map[string]any{"request": request, "stop": stop, "refusal": call, "head": headBefore.String(), "readDuringPause": during, "order": order}
+			ev.note("F5 ordering (b) commit: bead.create is paused inside its open store write transaction (TEST-ONLY write pause, just after the counting store's inner Write returned, before Lock and Head); a bystander read and the self-stop run while it is paused. The trace shows the commit's read_open and write_open before the stop's deny_installed, and the pre-COMMIT fence's commit_refused \"stopped\" of the same transaction after it. A pause at the pre-COMMIT fence check itself cannot interleave with a stop: by then the commit holds Head (the SQLite head file lock, the PostgreSQL meta row FOR UPDATE), and the stop's journal publication must take Head before its own pre-COMMIT callback installs the deny, so the stop waits until that commit has passed the fence and committed. Such a commit is entirely earlier than the stop, which is ordering (a).")
 		}
 
 		ev.write("orderings", results)
 	})
+}
+
+// stagedCommitOrder is the trace order of the F5 ordering (b) commit: the
+// trace positions (-1 when absent) of its request's first read_open and
+// write_open, the TEST-ONLY write_paused and write_resumed, the stop's
+// deny_installed, the commit fence's commit_refused "stopped" and the
+// release fence's admit_refused, and the counts that show the refused
+// commit is the paused transaction and that nothing of it was published.
+type stagedCommitOrder struct {
+	ReadOpen      int `json:"readOpen"`
+	WriteOpen     int `json:"writeOpen"`
+	WritePaused   int `json:"writePaused"`
+	DenyInstalled int `json:"denyInstalled"`
+	WriteResumed  int `json:"writeResumed"`
+	CommitRefused int `json:"commitRefused"`
+	AdmitRefused  int `json:"admitRefused"`
+	// WriteOpens counts the request's write transactions.
+	WriteOpens int `json:"writeOpens"`
+	// CommitChecked counts the request's commit fence passes and
+	// WriteBegins its response writes.
+	CommitChecked int `json:"commitChecked"`
+	WriteBegins   int `json:"writeBegins"`
+}
+
+func stagedCommit(events []publication.Event, request string, key publication.Key) stagedCommitOrder {
+	order := stagedCommitOrder{ReadOpen: -1, WriteOpen: -1, WritePaused: -1, DenyInstalled: denyIndex(events, key), WriteResumed: -1, CommitRefused: -1, AdmitRefused: -1}
+	first := func(at *int, i int) {
+		if *at < 0 {
+			*at = i
+		}
+	}
+	for i, event := range events {
+		if request == "" || event.Stream != request {
+			continue
+		}
+		switch {
+		case event.Source == publication.SourceStore && event.Kind == storeRead:
+			first(&order.ReadOpen, i)
+		case event.Source == publication.SourceStore && event.Kind == storeWriteOpen:
+			first(&order.WriteOpen, i)
+			order.WriteOpens++
+		case event.Source == publication.SourceStore && event.Kind == storeWritePaused:
+			first(&order.WritePaused, i)
+		case event.Source == publication.SourceStore && event.Kind == storeWriteResumed:
+			first(&order.WriteResumed, i)
+		case event.Source == publication.SourceFence && event.Kind == publication.EventCommitRefused && event.Error == "stopped" && len(event.Keys) == 1 && event.Keys[0] == key:
+			first(&order.CommitRefused, i)
+		case event.Source == publication.SourceFence && event.Kind == publication.EventCommitChecked:
+			order.CommitChecked++
+		case event.Source == publication.SourceFence && event.Kind == publication.EventAdmitRefused:
+			first(&order.AdmitRefused, i)
+		case event.Source == publication.SourceFence && event.Kind == publication.EventWriteBegin:
+			order.WriteBegins++
+		}
+	}
+	return order
 }
 
 // beadExists reads a bead through a read-only snapshot (labelled readback).

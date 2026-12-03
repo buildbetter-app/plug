@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +44,12 @@ const (
 	// storeFaultInjected marks the TEST-ONLY SIMULATED indeterminate commit
 	// (faults_test.go): COMMIT not performed, outcome reported unknown.
 	storeFaultInjected = "fault_injected"
+	// TEST-ONLY events of the write pause (writePause): the paused Write
+	// reports write_paused after its write_open and write_resumed when the
+	// test opens the pause, both with the request attribution. They are not
+	// writeKinds: the paused write is counted once, by its write_open.
+	storeWritePaused  = "write_paused"
+	storeWriteResumed = "write_resumed"
 )
 
 // writeKinds are the store-side kinds that open a write transaction or
@@ -100,13 +107,18 @@ var (
 // hidden, with one TEST-ONLY exception: while a SIMULATED indeterminate
 // commit is armed (faults_test.go), the armed request's SQLite write
 // transaction is returned inside a wrapper whose exported method set is
-// checked at runtime to equal the inner transaction's exactly.
+// checked at runtime to equal the inner transaction's exactly. A TEST-ONLY
+// write pause (writePause) can hold one Write before it returns; it wraps
+// nothing.
 type countingStore struct {
 	fullStore
 	tracer publication.Tracer
 
 	faultMu sync.Mutex
 	fault   *simulatedCommitFault
+
+	pauseMu sync.Mutex
+	pause   *writePause
 }
 
 func newCountingStore(t *testing.T, inner driver.Store, tracer publication.Tracer) *countingStore {
@@ -133,9 +145,98 @@ func (s *countingStore) Write(ctx context.Context, lease driver.ActiveLease) (dr
 	if err != nil {
 		return tx, err
 	}
+	// Unarmed (the normal case) this returns at once.
+	s.holdIfPaused(ctx)
 	// Unarmed (the normal case) this returns tx itself, unwrapped.
 	return s.simulatedFor(ctx, tx)
 }
+
+// TEST-ONLY write pause (F5 ordering (b), commit half).
+//
+// writePause holds the first Write whose context satisfies match just after
+// the inner Write returned. At that point the write transaction is open
+// (SQLite: its read snapshot is pinned; PostgreSQL: BEGIN ran and the lease
+// and meta rows were read, without a row lock) and a pipeline writer has
+// already built its write and lock sets (pipeline apply builds them before
+// it calls Write). The writer has not called Lock or Head yet, so it holds
+// no guard stripe, no record lock and no head lock. The paused Write reports
+// write_paused, closes reached and waits until open is called; it then
+// reports write_resumed and returns the inner transaction unchanged. Every
+// later Write passes straight through, including the paused request's own
+// later Writes. The pause wraps nothing and changes no store behavior.
+type writePause struct {
+	match   func(context.Context) bool
+	fired   atomic.Bool
+	reached chan struct{}
+	release chan struct{}
+	opened  sync.Once
+	// request is the paused Write's request identity
+	// (publication.RequestFrom). It is set before reached closes.
+	request string
+}
+
+// pauseWrite arms the write pause on the host's countingStore for the first
+// Write whose context satisfies match (matchKeyMethod, for example). match
+// runs on server goroutines and must not call testing.T failure methods.
+// Call it on the test goroutine after newHost: the cleanup registered here
+// runs before the host's (cleanups run last-in first-out), so a test that
+// fails inside the pause window opens the pause before the host's servers
+// close, which wait for every active handler, and then disarms it.
+func (s *countingStore) pauseWrite(t *testing.T, match func(context.Context) bool) *writePause {
+	t.Helper()
+	if match == nil {
+		t.Fatal("the write pause needs a request predicate")
+	}
+	p := &writePause{match: match, reached: make(chan struct{}), release: make(chan struct{})}
+	s.pauseMu.Lock()
+	if prior := s.pause; prior != nil && !prior.fired.Load() {
+		s.pauseMu.Unlock()
+		t.Fatal("a write pause is already armed on this store")
+	}
+	s.pause = p
+	s.pauseMu.Unlock()
+	t.Cleanup(func() {
+		p.open()
+		s.pauseMu.Lock()
+		if s.pause == p {
+			s.pause = nil
+		}
+		s.pauseMu.Unlock()
+	})
+	return p
+}
+
+// holdIfPaused runs the armed write pause for a Write whose transaction just
+// opened. Unarmed, spent or unmatched it returns at once.
+func (s *countingStore) holdIfPaused(ctx context.Context) {
+	s.pauseMu.Lock()
+	p := s.pause
+	s.pauseMu.Unlock()
+	if p == nil || p.fired.Load() || !p.match(ctx) || !p.fired.CompareAndSwap(false, true) {
+		return
+	}
+	p.request = publication.RequestFrom(ctx)
+	s.note(ctx, storeWritePaused, nil)
+	close(p.reached)
+	<-p.release
+	s.note(ctx, storeWriteResumed, nil)
+}
+
+// wait returns the paused Write's request identity once the pause is
+// reached, and fails the test after 20 s.
+func (p *writePause) wait(t *testing.T) string {
+	t.Helper()
+	select {
+	case <-p.reached:
+		return p.request
+	case <-time.After(20 * time.Second):
+		t.Fatal("the paused store write was not reached")
+		return ""
+	}
+}
+
+// open releases the paused Write. It is safe to call more than once.
+func (p *writePause) open() { p.opened.Do(func() { close(p.release) }) }
 
 func (s *countingStore) Read(ctx context.Context, view driver.View) (driver.Reader, error) {
 	s.note(ctx, storeReadBegin, nil)

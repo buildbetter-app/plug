@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -19,11 +22,40 @@ import (
 // registryProcessEnv switches the test binary into the registry process.
 const registryProcessEnv = "AUTHORITY_FLOOR_TEST_REGISTRY_PROCESS"
 
+// parentPIDEnv carries the test process ID to a registry child.
+const parentPIDEnv = "AUTHORITY_FLOOR_TEST_PARENT_PID"
+
 func TestMain(m *testing.M) {
 	if os.Getenv(registryProcessEnv) == "1" {
+		exitWithParent()
 		os.Exit(Main(os.Args[1:], os.Getenv))
 	}
 	os.Exit(m.Run())
+}
+
+// Child process lifetime. A go test timeout panic ends the test binary
+// without running t.Cleanup or deferred calls, so a registry child needs
+// guards that do not depend on this process exiting cleanly: the kernel
+// kills it when its parent dies (childProcAttr, Linux), and it exits itself
+// once reparented (exitWithParent). On a test failure its t.Cleanup ends it.
+
+// exitWithParent ends a registry child once the test process that started it
+// is gone: the child is reparented, so its parent process ID changes.
+func exitWithParent() {
+	parent := os.Getppid()
+	if want, err := strconv.Atoi(os.Getenv(parentPIDEnv)); err != nil || want != parent {
+		fmt.Fprintln(os.Stderr, "registry child: the starting test process is already gone")
+		os.Exit(3)
+	}
+	go func() {
+		for {
+			time.Sleep(200 * time.Millisecond)
+			if os.Getppid() != parent {
+				fmt.Fprintln(os.Stderr, "registry child: the test process ended; exiting")
+				os.Exit(3)
+			}
+		}
+	}()
 }
 
 // processFiles writes the fixture key files and returns the process flags.
@@ -50,10 +82,26 @@ type registryProcess struct {
 	cmd    *exec.Cmd
 	stderr bytes.Buffer
 	addr   string
+
+	// reaped runs cmd.Wait once, whether the test or its cleanup reaps
+	// the child first; waitErr is its result.
+	reaped  sync.Once
+	waitErr error
+}
+
+// wait reaps the child once and returns its exit error. Read stderr only
+// after it returns.
+func (p *registryProcess) wait() error {
+	p.reaped.Do(func() { p.waitErr = p.cmd.Wait() })
+	return p.waitErr
 }
 
 // startProcess re-executes the test binary as the registry process with a
-// minimal environment and waits for its bound address.
+// minimal environment and waits for its bound address. The child dies with
+// this test process on every exit path: a t.Cleanup registered right after
+// Start kills and reaps it unless the test already did, and a go test
+// timeout panic, which skips t.Cleanup, still ends it through the
+// parent-death signal (Linux) and its parent watch.
 func startProcess(t *testing.T, args []string, addrFile string) *registryProcess {
 	t.Helper()
 	executable, err := os.Executable()
@@ -61,17 +109,23 @@ func startProcess(t *testing.T, args []string, addrFile string) *registryProcess
 		t.Fatal(err)
 	}
 	p := &registryProcess{cmd: exec.Command(executable, args...)}
-	p.cmd.Env = []string{registryProcessEnv + "=1"}
+	p.cmd.Env = []string{registryProcessEnv + "=1", parentPIDEnv + "=" + strconv.Itoa(os.Getpid())}
+	p.cmd.SysProcAttr = childProcAttr()
 	p.cmd.Stderr = &p.stderr
 	if err := p.cmd.Start(); err != nil {
 		t.Fatalf("start registry process: %v", err)
 	}
+	t.Cleanup(func() {
+		// Kill is a no-op once the child was reaped (os.ErrProcessDone).
+		_ = p.cmd.Process.Kill()
+		_ = p.wait()
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	p.addr, err = WaitAddress(ctx, addrFile)
 	if err != nil {
 		_ = p.cmd.Process.Kill()
-		_ = p.cmd.Wait()
+		_ = p.wait()
 		t.Fatalf("registry process did not publish its address: %v; stderr:\n%s", err, p.stderr.String())
 	}
 	return p
@@ -111,7 +165,7 @@ func TestRegistryRunsAsItsOwnProcess(t *testing.T) {
 	if err := first.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	_ = first.cmd.Wait()
+	_ = first.wait()
 	_, err = client.ReadCurrent(ctx, instA)
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("read from a killed registry: %v", err)
@@ -148,7 +202,7 @@ func TestRegistryRunsAsItsOwnProcess(t *testing.T) {
 	if err := second.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.cmd.Wait(); err != nil {
+	if err := second.wait(); err != nil {
 		t.Fatalf("registry process exit after SIGTERM: %v; stderr:\n%s", err, second.stderr.String())
 	}
 	if _, err := os.Stat(addrFile); !errors.Is(err, os.ErrNotExist) {
