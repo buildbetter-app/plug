@@ -58,7 +58,7 @@ func TestStopCommitsWhenItsCallerLeavesDuringTheCommit(t *testing.T) {
 	// still ended with its caller would observe the cancellation before
 	// COMMIT.
 	time.Sleep(100 * time.Millisecond)
-	close(pause.release)
+	pause.unhold()
 	// The caller is gone, so the stop's reply fails after its commit (its
 	// floor reconcile reads with the caller's context).
 	if err := awaitErr(t, done, "the stop"); !errors.Is(err, context.Canceled) {

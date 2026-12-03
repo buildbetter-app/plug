@@ -75,16 +75,21 @@ var errJournalStoreDown = errors.New("TEST-ONLY: journal store unavailable")
 type commitPause struct {
 	reached chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func newCommitPause() *commitPause {
 	return &commitPause{reached: make(chan struct{}), release: make(chan struct{})}
 }
 
+// unhold releases the held publication (once).
+func (p *commitPause) unhold() { p.once.Do(func() { close(p.release) }) }
+
 // journalFaults wraps the owner journal's store. Unarmed it changes nothing.
 type journalFaults struct {
 	driver.Store
 	checkpoints driver.CheckpointStore
+	t           *testing.T
 
 	mu sync.Mutex
 	// fault applies to the next CommitNoop; undecided then refuses the next
@@ -104,7 +109,7 @@ func newJournalFaults(t *testing.T, store driver.Store) *journalFaults {
 	if !ok {
 		t.Fatalf("store %T has no checkpoints", store)
 	}
-	return &journalFaults{Store: store, checkpoints: checkpoints}
+	return &journalFaults{Store: store, checkpoints: checkpoints, t: t}
 }
 
 // arm sets the fault of the next CommitNoop. undecided also refuses the
@@ -116,8 +121,10 @@ func (s *journalFaults) arm(fault journalFault, undecided bool) {
 }
 
 // pauseNext holds the next CommitNoop after its fence gate was acquired.
+// The hold is released at cleanup before the store closes.
 func (s *journalFaults) pauseNext() *commitPause {
 	pause := newCommitPause()
+	s.t.Cleanup(pause.unhold)
 	s.mu.Lock()
 	s.pause = pause
 	s.mu.Unlock()
@@ -236,7 +243,11 @@ func (tx *journalTx) CommitNoop(ctx context.Context, h driver.ChangesetHeader) (
 type readPause struct {
 	reached chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
+
+// unhold releases the held read (once).
+func (p *readPause) unhold() { p.once.Do(func() { close(p.release) }) }
 
 // floorRegistry is a real authorityfloor.Registry on its own file.
 type floorRegistry struct {
@@ -298,9 +309,11 @@ func (r *floorRegistry) setDown(down bool) {
 	r.mu.Unlock()
 }
 
-// pauseRead holds the next ReadCurrent result until released.
+// pauseRead holds the next ReadCurrent result until released (at the
+// latest at cleanup).
 func (r *floorRegistry) pauseRead() *readPause {
 	pause := &readPause{reached: make(chan struct{}), release: make(chan struct{})}
+	r.t.Cleanup(pause.unhold)
 	r.mu.Lock()
 	r.pause = pause
 	r.mu.Unlock()

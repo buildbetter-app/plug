@@ -43,7 +43,7 @@ func TestRecoverRefusesAStopThatTurnedIndeterminate(t *testing.T) {
 	go func() { recovered <- h.owner.Recover(h.ctx) }()
 	awaitClosed(t, draining, "Recover draining the journal lock")
 	h.faults.setOnWrite(nil)
-	close(pause.release)
+	pause.unhold()
 
 	if err := awaitErr(t, recovered, "Recover"); !errors.Is(err, publication.ErrLatched) {
 		t.Fatalf("Recover across the stop's unknown outcome = %v; want ErrLatched", err)
@@ -93,7 +93,7 @@ func TestRecoverRefusesAFaultAfterItsFloorRead(t *testing.T) {
 	go func() { recovered <- h.owner.Recover(h.ctx) }()
 	awaitClosed(t, pause.reached, "Recover's floor read")
 	h.owner.Fence().Latch("a fault after the floor read")
-	close(pause.release)
+	pause.unhold()
 	if err := awaitErr(t, recovered, "Recover"); !errors.Is(err, publication.ErrLatched) {
 		t.Fatalf("Recover after a later fault = %v; want ErrLatched", err)
 	}
@@ -141,7 +141,7 @@ func TestRecoverHoldsTheFloorSenderAgainstARollback(t *testing.T) {
 	if got := h.floor.appends.Load(); got != appends {
 		t.Fatalf("a reconcile appended to the floor while Recover held the floor sender (%d appends)", got-appends)
 	}
-	close(pause.release)
+	pause.unhold()
 
 	if err := awaitErr(t, recovered, "Recover"); err != nil {
 		t.Fatalf("Recover with the floor read before the rollback: %v", err)

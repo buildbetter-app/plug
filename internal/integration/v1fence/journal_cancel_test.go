@@ -196,6 +196,8 @@ func TestJournalCancel(t *testing.T) {
 		floor := startRegistry(t, installation, e.storeDir())
 		hold := newCommitHold(t, owner.StopMethod)
 		h := newHost(t, e, floor, recorder, hostOptions{floorTimeout: 2 * time.Second, tracer: hold})
+		// Release a held writer before the host's cleanup closes its store.
+		t.Cleanup(hold.unhold)
 		h.start()
 		calls := &journal{}
 		ev.attach(recorder, calls)
@@ -334,6 +336,8 @@ func TestJournalUnknownOutcomeResolves(t *testing.T) {
 			ev.attachValue("proxy", func() any { return proxy.stats() })
 			hold := newCommitHold(t, owner.StopMethod)
 			h := newHost(t, e, floor, recorder, hostOptions{floorTimeout: 2 * time.Second, pgProxy: proxy, tracer: hold})
+			// Release a held writer before the host's cleanup closes its store.
+			t.Cleanup(hold.unhold)
 			h.start()
 			calls := &journal{}
 			ev.attach(recorder, calls)
