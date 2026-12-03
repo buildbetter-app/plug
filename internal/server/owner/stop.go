@@ -2,6 +2,7 @@ package owner
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -9,10 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
 	"github.com/buildbetter-app/plugs/internal/core/model"
 	"github.com/buildbetter-app/plugs/internal/core/publication"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 )
 
 // Stop result statuses. StatusStopped is the full acknowledgement: the local
@@ -30,8 +34,38 @@ const (
 	ClassIssuer = "issuer"
 )
 
-// LifetimeCredential names the lifetime of a bearer credential.
+// LifetimeCredential names the lifetime of a bearer credential. It is the
+// only stop lifetime V1 admits.
 const LifetimeCredential = "credential"
+
+const (
+	// credentialKeyPrefix and credentialKeyHex give the typed V1 stop key
+	// shape: publication.CredentialKey's "credential:" plus 64 lowercase hex.
+	credentialKeyPrefix = "credential:"
+	credentialKeyHex    = 64
+	// maxStopRequestID bounds a stop's request identity (an idempotency key
+	// or an issuer notice ID).
+	maxStopRequestID = 256
+	// maxIssuerID bounds a notice issuer identifier.
+	maxIssuerID = 128
+	// statusReadBudget bounds the detached journal read of a status request.
+	statusReadBudget = 5 * time.Second
+)
+
+// Trace kinds reported by the stop path.
+const (
+	// EventFloorPending reports a stop answered floor-pending: its wait for
+	// the floor confirmation ended first. Error names why.
+	EventFloorPending = "floor_pending"
+	// EventFloorContinuityFault reports a floor continuity fault; I
+	// admission is latched.
+	EventFloorContinuityFault = "floor_continuity_fault"
+	// EventIssuerStopRefused reports a verified issuer notice refused without
+	// any journal write or floor call. Method is the notice issuer and Error
+	// is "installation" (signed for another installation) or "namespace" (a
+	// key outside the issuer's credential namespace).
+	EventIssuerStopRefused = "issuer_stop_refused"
+)
 
 var (
 	// ErrFloorContinuity is a floor continuity fault: the registry refused or
@@ -44,6 +78,16 @@ var (
 	// ErrStatusDenied refuses a status read without the original status
 	// secret.
 	ErrStatusDenied = errors.New("owner: stop status is not available to this caller")
+	// ErrInvalidStop refuses, before any journal write, a stop whose request
+	// identity, key or lifetime breaks the external registry's field rules or
+	// the V1 typed credential key and lifetime: the registry would refuse its
+	// floor entry and the outbox could never drain.
+	ErrInvalidStop = errors.New("owner: invalid stop request")
+	// ErrIssuerNamespace refuses an issuer stop of a key outside the
+	// issuer's configured credential issuer namespace, including a key whose
+	// credential issuer this owner has not observed at authentication
+	// admission.
+	ErrIssuerNamespace = errors.New("owner: the key is outside the issuer's credential namespace")
 )
 
 // StopRequest is one validated stop intent. Only trusted code builds it: the
@@ -78,22 +122,57 @@ type StopStatus struct {
 }
 
 func (r StopRequest) validate() error {
-	if r.RequestID == "" || r.Key == "" || r.Lifetime == "" || len(r.RequestID) > 256 {
-		return fmt.Errorf("%w: request identity, key and lifetime are required", ErrStopConflict)
+	if len(r.RequestID) > maxStopRequestID || !authorityfloor.ValidField(r.RequestID) {
+		return fmt.Errorf("%w: a bounded request identity is required", ErrInvalidStop)
+	}
+	if err := validStopTarget(r.Key, r.Lifetime); err != nil {
+		return err
 	}
 	switch r.Class {
 	case ClassSelf:
 		if r.Initiator.Kind == "" || r.Initiator.ID == "" {
-			return fmt.Errorf("%w: a self stop needs its verified caller", ErrStopConflict)
+			return fmt.Errorf("%w: a self stop needs its verified caller", ErrInvalidStop)
 		}
 	case ClassIssuer:
-		if r.Issuer == "" {
-			return fmt.Errorf("%w: an issuer stop needs its verified issuer", ErrStopConflict)
+		if !validIssuerID(r.Issuer) {
+			return fmt.Errorf("%w: an issuer stop needs its verified issuer", ErrInvalidStop)
 		}
 	default:
-		return fmt.Errorf("%w: unknown stop class", ErrStopConflict)
+		return fmt.Errorf("%w: unknown stop class", ErrInvalidStop)
 	}
 	return nil
+}
+
+// validStopTarget admits only what the external registry accepts and V1
+// defines: a key and lifetime that pass the registry's field rule
+// (authorityfloor.ValidField), the credential lifetime, and the typed
+// credential key shape.
+func validStopTarget(key publication.Key, lifetime string) error {
+	if !authorityfloor.ValidField(string(key)) || !authorityfloor.ValidField(lifetime) {
+		return fmt.Errorf("%w: the key and lifetime must satisfy the floor registry's field rules", ErrInvalidStop)
+	}
+	if lifetime != LifetimeCredential {
+		return fmt.Errorf("%w: V1 stops have the %s lifetime only", ErrInvalidStop, LifetimeCredential)
+	}
+	if !validCredentialKey(key) {
+		return fmt.Errorf("%w: the key is not a typed credential stop key", ErrInvalidStop)
+	}
+	return nil
+}
+
+// validCredentialKey reports whether key has the shape of
+// publication.CredentialKey: "credential:" plus 64 lowercase hex digits.
+func validCredentialKey(key publication.Key) bool {
+	digits, ok := strings.CutPrefix(string(key), credentialKeyPrefix)
+	if !ok || len(digits) != credentialKeyHex {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if c := digits[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // scope is the request identity namespace: class plus initiator or issuer.
@@ -138,14 +217,21 @@ func statusOf(stop stopEntry, replayed bool) StopStatus {
 }
 
 // Stop commits the keyed deny and its outbox record under the publication
-// fence, then (outside every store lock and the fence) publishes pending
-// floor entries in order and persists their confirmations. It returns the
-// full acknowledgement only after the matching confirmation is durable, and
-// the durable floor-pending status when the floor cannot confirm.
+// fence, signals the single floor sender and answers from the durable entry.
+// The floor append and its confirmation run in the sender on the owner
+// lifetime context, never on ctx, so a caller that disconnects or runs out
+// of time cannot cancel them. The answer is the full acknowledgement when the
+// matching confirmation becomes durable within min(FloorTimeout, ctx's
+// remaining time), and otherwise the durable floor-pending status of the
+// committed entry. After the deny commits nothing is read on ctx: a
+// committed stop never answers busy.
 //
 // A replay of the same request returns the recorded stop; once it is
 // confirmed a replay performs no write and no floor call. A request against
-// an already stopped key returns that stop's status without a new stop.
+// an already stopped key returns that stop's status without a new stop. An
+// issuer stop is authorized against the issuer's credential namespace before
+// any journal write and rechecked by the committing writer
+// (ErrIssuerNamespace).
 func (o *Owner) Stop(ctx context.Context, request StopRequest) (StopStatus, error) {
 	if err := request.validate(); err != nil {
 		return StopStatus{}, err
@@ -162,7 +248,7 @@ func (o *Owner) Stop(ctx context.Context, request StopRequest) (StopStatus, erro
 	if err != nil {
 		return StopStatus{}, err
 	}
-	stop, replayed, err := o.existing(state, request, scope, digest)
+	stop, replayed, err := o.recorded(state, request, scope, digest)
 	if err != nil {
 		return StopStatus{}, err
 	}
@@ -172,32 +258,24 @@ func (o *Owner) Stop(ctx context.Context, request StopRequest) (StopStatus, erro
 			return StopStatus{}, err
 		}
 	}
-	if stop.Confirmation != nil {
-		return statusOf(stop, replayed), nil
-	}
-	if err := o.reconcile(ctx); err != nil {
-		if errors.Is(err, ErrFloorContinuity) {
-			// The local deny is durable and installed, but I admission is
-			// latched: no clean acknowledgement can be given.
-			return StopStatus{}, err
-		}
-		o.trace(publication.Event{Kind: "floor_pending", Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: err.Error()})
-	}
-	state, err = o.journal.load(ctx)
-	if err != nil {
-		return StopStatus{}, err
-	}
-	confirmed, _ := state.stopByKey(stop.Key)
-	return statusOf(confirmed, replayed), nil
+	return o.answer(ctx, stop, replayed)
 }
 
-// existing returns a recorded stop for this request or key.
-func (o *Owner) existing(state journalState, request StopRequest, scope, digest string) (stopEntry, bool, error) {
+// recorded returns the recorded stop that answers request, if any: the
+// replay of this request identity (refused if its payload differs), or,
+// after the request's stop authority is checked, the existing stop of its
+// key. A replay of an issuer's own recorded notice answers without the
+// namespace check: the stop was authorized when it committed, and only the
+// same verified issuer can present that request identity.
+func (o *Owner) recorded(state journalState, request StopRequest, scope, digest string) (stopEntry, bool, error) {
 	if stop, ok := state.stopByRequest(scope); ok {
 		if stop.RequestDigest != digest {
 			return stopEntry{}, false, ErrStopConflict
 		}
 		return stop, true, nil
+	}
+	if err := o.authorize(request); err != nil {
+		return stopEntry{}, false, err
 	}
 	if stop, ok := state.stopByKey(string(request.Key)); ok {
 		if stop.Lifetime != request.Lifetime {
@@ -208,6 +286,20 @@ func (o *Owner) existing(state journalState, request StopRequest, scope, digest 
 	return stopEntry{}, false, nil
 }
 
+// authorize checks the request's keyed stop authority. A self stop names
+// the caller's own presented credential. An issuer stop must name a key
+// whose credential issuer, observed at authentication admission, is in the
+// configured issuer's namespace.
+func (o *Owner) authorize(request StopRequest) error {
+	if request.Class != ClassIssuer {
+		return nil
+	}
+	if !o.issuerOwns(request.Issuer, request.Key) {
+		return ErrIssuerNamespace
+	}
+	return nil
+}
+
 func (o *Owner) commitStop(ctx context.Context, term authorityfloor.TermReceipt, request StopRequest, scope, digest string) (stopEntry, bool, error) {
 	var committed stopEntry
 	var replayed bool
@@ -215,8 +307,17 @@ func (o *Owner) commitStop(ctx context.Context, term authorityfloor.TermReceipt,
 	if request.Class == ClassSelf {
 		principal = request.Initiator
 	}
+	// One stop-path journal publication at a time: concurrent stops queue
+	// here within their own budget rather than racing the journal's
+	// optimistic checkpoint CAS.
+	if err := o.journalSlot.acquire(ctx); err != nil {
+		return stopEntry{}, false, err
+	}
+	defer o.journalSlot.release()
 	_, _, err := o.journal.mutate(ctx, publication.CommitIntent{Method: "identity.stop", Request: scope}, principal, func(state *journalState, gate *publication.CommitGate) (bool, error) {
-		stop, found, err := o.existing(*state, request, scope, digest)
+		// The committing writer rechecks the replay, the stop authority and
+		// the key against the snapshot it publishes over.
+		stop, found, err := o.recorded(*state, request, scope, digest)
 		if err != nil {
 			return false, err
 		}
@@ -241,6 +342,11 @@ func (o *Owner) commitStop(ctx context.Context, term authorityfloor.TermReceipt,
 		}
 		stop.Receipt = receiptDigest(o.cfg.Binding.Installation, stop)
 		stop.Chain = authorityfloor.ChainDigest(o.cfg.Binding.Installation, stop.floorEntry())
+		// Never commit an outbox entry the registry must refuse: it would
+		// latch admission on every append and block every later entry.
+		if err := authorityfloor.ValidateEntry(stop.floorEntry()); err != nil {
+			return false, fmt.Errorf("%w: %w", ErrInvalidStop, err)
+		}
 		if err := gate.Deny(stop.record()); err != nil {
 			return false, err
 		}
@@ -254,18 +360,236 @@ func (o *Owner) commitStop(ctx context.Context, term authorityfloor.TermReceipt,
 	return committed, replayed, nil
 }
 
-// reconcile is the single floor sender: it appends every unconfirmed local
-// stop in journal order, outside store locks and the fence, verifies each
-// signed receipt against the exact local outbox entry, and persists each
-// confirmation in its own fenced control transaction. It stops at the first
-// failure, leaving later entries pending.
-func (o *Owner) reconcile(ctx context.Context) error {
+// answer builds the response of a durable stop: the full acknowledgement
+// once its confirmation is durable, otherwise the floor-pending status of
+// the committed entry. It fails only with ErrFloorContinuity, when the
+// sender's pass for this stop latched I admission.
+func (o *Owner) answer(ctx context.Context, stop stopEntry, replayed bool) (StopStatus, error) {
+	if stop.Confirmation != nil {
+		return statusOf(stop, replayed), nil
+	}
+	confirmed, why, err := o.awaitConfirmation(ctx, stop)
+	if err != nil {
+		// The local deny is durable and installed, but I admission is
+		// latched: no clean acknowledgement can be given.
+		return StopStatus{}, err
+	}
+	if confirmed.Confirmation == nil {
+		o.trace(publication.Event{Kind: EventFloorPending, Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: why})
+	}
+	return statusOf(confirmed, replayed), nil
+}
+
+// ---- single floor sender ----
+
+// Bounded backoff of the floor sender after an outage: the next pass starts
+// no earlier than the backoff after a failed one. It doubles from
+// floorBackoffMin up to floorBackoffMax (and at most a quarter of
+// FloorTimeout), and a pass that succeeds resets it.
+const (
+	floorBackoffMin = 25 * time.Millisecond
+	floorBackoffMax = 400 * time.Millisecond
+)
+
+// floorSender is the owner's single floor sender (Authority §5.4, Storage
+// M3's separately scheduled owner reconciler). Request paths only signal it
+// and wait, within their own budget, for their entry's confirmation. At most
+// one goroutine runs passes, on the owner-lifetime context and under o.send;
+// every signal made while a pass runs is served by one later pass. The zero
+// value is ready.
+type floorSender struct {
+	mu sync.Mutex
+	// running is set while a sender goroutine runs passes.
+	running bool
+	// requested counts signals. completed is the value of requested at the
+	// start of the last finished pass, and result is that pass's outcome:
+	// a waiter whose signal is at or below completed has had a pass.
+	requested, completed uint64
+	result               error
+	// confirmed holds every durably confirmed stop a pass has read or
+	// confirmed, by stop ID. Confirmation is monotone, so it only grows.
+	confirmed map[string]stopEntry
+	// changed is closed (and replaced) whenever the sender learns of a new
+	// confirmation or a pass finishes.
+	changed chan struct{}
+	// notBefore and backoff bound the pass rate after an outage.
+	notBefore time.Time
+	backoff   time.Duration
+}
+
+// changedLocked returns the channel closed at the next change.
+func (s *floorSender) changedLocked() <-chan struct{} {
+	if s.changed == nil {
+		s.changed = make(chan struct{})
+	}
+	return s.changed
+}
+
+func (s *floorSender) broadcastLocked() {
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
+}
+
+// observe records the durably confirmed stops among stops.
+func (s *floorSender) observe(stops ...stopEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	added := false
+	for _, stop := range stops {
+		if stop.Confirmation == nil {
+			continue
+		}
+		if s.confirmed == nil {
+			s.confirmed = map[string]stopEntry{}
+		}
+		if _, known := s.confirmed[stop.StopID]; !known {
+			s.confirmed[stop.StopID] = stop
+			added = true
+		}
+	}
+	if added {
+		s.broadcastLocked()
+	}
+}
+
+// signalFloor asks the sender for a pass over every pending stop and returns
+// the signal's generation. It starts the sender goroutine unless one runs
+// or the owner lifetime has ended.
+func (o *Owner) signalFloor() uint64 {
+	life := o.life.context()
+	s := &o.sender
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requested++
+	if !s.running && life.Err() == nil {
+		s.running = true
+		go o.runFloorSender(life)
+	}
+	return s.requested
+}
+
+// runFloorSender runs passes while signals are outstanding, then exits.
+func (o *Owner) runFloorSender(life context.Context) {
+	s := &o.sender
+	for {
+		s.mu.Lock()
+		if s.completed >= s.requested || life.Err() != nil {
+			s.running = false
+			s.broadcastLocked()
+			s.mu.Unlock()
+			return
+		}
+		generation, delay := s.requested, time.Until(s.notBefore)
+		s.mu.Unlock()
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-life.Done():
+				timer.Stop()
+			}
+		}
+		err := life.Err()
+		if err == nil {
+			err = o.floorPass(life)
+		}
+		s.mu.Lock()
+		s.completed, s.result = generation, err
+		if err == nil || errors.Is(err, ErrFloorContinuity) {
+			s.backoff, s.notBefore = 0, time.Time{}
+		} else {
+			s.backoff = min(max(2*s.backoff, floorBackoffMin), floorBackoffMax, max(o.cfg.FloorTimeout/4, floorBackoffMin))
+			s.notBefore = time.Now().Add(s.backoff)
+		}
+		s.broadcastLocked()
+		s.mu.Unlock()
+	}
+}
+
+// awaitConfirmation signals the sender and waits for stop's durable
+// confirmation for at most FloorTimeout and never past ctx. It returns the
+// confirmed entry; or stop itself (floor-pending) with the reason the wait
+// ended, when ctx or the budget ends first or a pass that started after the
+// signal ended without confirming it. It fails only with ErrFloorContinuity,
+// when that pass latched I admission.
+func (o *Owner) awaitConfirmation(ctx context.Context, stop stopEntry) (stopEntry, string, error) {
+	generation := o.signalFloor()
+	life := o.life.context()
+	budget := time.NewTimer(o.cfg.FloorTimeout)
+	defer budget.Stop()
+	s := &o.sender
+	for {
+		s.mu.Lock()
+		if confirmed, ok := s.confirmed[stop.StopID]; ok {
+			s.mu.Unlock()
+			return confirmed, "", nil
+		}
+		if s.completed >= generation {
+			result := s.result
+			s.mu.Unlock()
+			if errors.Is(result, ErrFloorContinuity) {
+				return stopEntry{}, "", result
+			}
+			return stop, "floor pass: " + errorText(result), nil
+		}
+		changed := s.changedLocked()
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return stop, "caller deadline", nil
+			}
+			return stop, "caller cancelled", nil
+		case <-budget.C:
+			return stop, "floor wait budget", nil
+		case <-life.Done():
+			return stop, "owner closed", nil
+		}
+	}
+}
+
+// flushFloor signals the sender and waits, within ctx, for a pass that
+// started after the signal, returning that pass's result.
+func (o *Owner) flushFloor(ctx context.Context) error {
+	generation := o.signalFloor()
+	life := o.life.context()
+	s := &o.sender
+	for {
+		s.mu.Lock()
+		if s.completed >= generation {
+			result := s.result
+			s.mu.Unlock()
+			return result
+		}
+		changed := s.changedLocked()
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-life.Done():
+			return ErrNotStarted
+		}
+	}
+}
+
+// floorPass is one pass of the single floor sender. It appends every
+// unconfirmed local stop in journal order, outside store locks and the
+// fence, verifies each signed receipt against the exact local outbox entry,
+// and persists each confirmation in its own fenced control transaction. It
+// stops at the first failure, leaving later entries pending. ctx is the
+// owner lifetime, never a caller's context.
+func (o *Owner) floorPass(ctx context.Context) error {
 	o.send.Lock()
 	defer o.send.Unlock()
 	state, err := o.journal.load(ctx)
 	if err != nil {
 		return err
 	}
+	o.sender.observe(state.Stops...)
 	for _, stop := range state.Stops {
 		if stop.Confirmation != nil {
 			continue
@@ -289,9 +613,11 @@ func (o *Owner) reconcile(ctx context.Context) error {
 		if receipt.Entry != stop.floorEntry() || receipt.Installation != o.cfg.Binding.Installation || receipt.Owner != o.cfg.Binding.Owner {
 			return o.continuityFault(ctx, stop, errors.New("floor receipt does not match the outbox entry"))
 		}
-		if err := o.confirm(ctx, stop, receipt); err != nil {
+		confirmed, err := o.confirm(ctx, stop, receipt)
+		if err != nil {
 			return err
 		}
+		o.sender.observe(confirmed)
 	}
 	return nil
 }
@@ -314,11 +640,19 @@ func floorFault(err error) bool {
 func (o *Owner) continuityFault(ctx context.Context, stop stopEntry, cause error) error {
 	reason := "floor continuity fault at " + stop.StopID + ": " + cause.Error()
 	o.fence.Latch(reason)
-	o.trace(publication.Event{Kind: "floor_continuity_fault", Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: cause.Error()})
-	return fmt.Errorf("%w: %s: %v", ErrFloorContinuity, stop.StopID, cause)
+	o.trace(publication.Event{Kind: EventFloorContinuityFault, Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: cause.Error()})
+	return fmt.Errorf("%w: %s: %w", ErrFloorContinuity, stop.StopID, cause)
 }
 
-func (o *Owner) confirm(ctx context.Context, stop stopEntry, receipt authorityfloor.AppendReceipt) error {
+// confirm persists the verified receipt of stop in its own fenced control
+// transaction and returns the confirmed entry. Confirmations are strictly in
+// journal order; an already confirmed entry is returned unchanged.
+func (o *Owner) confirm(ctx context.Context, stop stopEntry, receipt authorityfloor.AppendReceipt) (stopEntry, error) {
+	if err := o.journalSlot.acquire(ctx); err != nil {
+		return stopEntry{}, err
+	}
+	defer o.journalSlot.release()
+	var confirmed stopEntry
 	_, _, err := o.journal.mutate(ctx, publication.CommitIntent{Control: true, Method: "owner.confirm", Request: stop.StopID}, ownerPrincipal, func(state *journalState, _ *publication.CommitGate) (bool, error) {
 		for i := range state.Stops {
 			current := &state.Stops[i]
@@ -329,6 +663,7 @@ func (o *Owner) confirm(ctx context.Context, stop stopEntry, receipt authorityfl
 				return false, fmt.Errorf("%w: outbox entry changed before confirmation", ErrContinuity)
 			}
 			if current.Confirmation != nil {
+				confirmed = *current
 				return false, nil
 			}
 			// Confirm strictly in journal order.
@@ -337,39 +672,47 @@ func (o *Owner) confirm(ctx context.Context, stop stopEntry, receipt authorityfl
 					return false, fmt.Errorf("%w: earlier stop %s is unconfirmed", ErrContinuity, earlier.StopID)
 				}
 			}
-			confirmed := receipt
+			verified := receipt
 			at := o.cfg.Clock().UTC()
-			current.Confirmation, current.ConfirmedAt = &confirmed, &at
+			current.Confirmation, current.ConfirmedAt = &verified, &at
+			confirmed = *current
 			return true, nil
 		}
 		return false, fmt.Errorf("%w: unknown stop %s", ErrContinuity, stop.StopID)
 	})
-	return err
+	if err != nil {
+		return stopEntry{}, err
+	}
+	return confirmed, nil
 }
 
 // StatusBySecret returns one operation's stop status to a caller that proves
 // its original high-entropy status secret, including a caller whose own
 // credential is now stopped. It conveys no data and restores no authority.
-// While the owner serves and the stop is pending, it first retries the floor
-// in order.
+// The stop is already durable, so its journal read is a short read detached
+// from ctx: an expired or cancelled poll never turns a committed stop into a
+// refusal. While the owner serves and the stop is pending, it signals the
+// floor sender and waits for the confirmation like Stop, bounded by
+// min(FloorTimeout, ctx's remaining time).
 func (o *Owner) StatusBySecret(ctx context.Context, secret string) (StopStatus, error) {
 	if len(secret) < minStatusSecret {
 		return StopStatus{}, ErrStatusDenied
 	}
 	want := StatusVerifier(secret)
-	find := func(state journalState) (stopEntry, bool) {
-		for _, candidate := range state.Stops {
-			if candidate.StatusVerifier != "" && subtle.ConstantTimeCompare([]byte(candidate.StatusVerifier), []byte(want)) == 1 {
-				return candidate, true
-			}
-		}
-		return stopEntry{}, false
-	}
-	state, err := o.journal.load(ctx)
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusReadBudget)
+	state, err := o.journal.load(readCtx)
+	cancel()
 	if err != nil {
 		return StopStatus{}, err
 	}
-	stop, found := find(state)
+	var stop stopEntry
+	found := false
+	for _, candidate := range state.Stops {
+		if candidate.StatusVerifier != "" && subtle.ConstantTimeCompare([]byte(candidate.StatusVerifier), []byte(want)) == 1 {
+			stop, found = candidate, true
+			break
+		}
+	}
 	if !found {
 		return StopStatus{}, ErrStatusDenied
 	}
@@ -379,25 +722,185 @@ func (o *Owner) StatusBySecret(ctx context.Context, secret string) (StopStatus, 
 	o.mu.Lock()
 	phase := o.phase
 	o.mu.Unlock()
-	if phase == "open" {
-		if err := o.reconcile(ctx); err != nil {
-			if errors.Is(err, ErrFloorContinuity) {
-				return StopStatus{}, err
-			}
-			o.trace(publication.Event{Kind: "floor_pending", Term: stop.Term, Sequence: stop.Sequence, Stream: stop.StopID, Error: err.Error()})
-		}
-		if state, err = o.journal.load(ctx); err != nil {
-			return StopStatus{}, err
-		}
-		stop, _ = find(state)
+	if phase != "open" {
+		return statusOf(stop, true), nil
 	}
-	return statusOf(stop, true), nil
+	return o.answer(ctx, stop, true)
 }
 
-// Reconcile publishes and confirms every pending stop now.
-func (o *Owner) Reconcile(ctx context.Context) error { return o.reconcile(ctx) }
+// Reconcile asks the single floor sender to publish and confirm every
+// pending stop now, and waits within ctx for that pass's result.
+func (o *Owner) Reconcile(ctx context.Context) error { return o.flushFloor(ctx) }
+
+// ---- owner lifetime and stop-path serialization ----
+
+// lifetime is the owner-lifetime context. New creates it and Close cancels
+// it once the term is sealed and the sender has drained. The floor sender
+// runs on it; no caller's context reaches a floor append or confirmation.
+// The zero value creates the context on first use.
+type lifetime struct {
+	once   sync.Once
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (l *lifetime) init() { l.ctx, l.cancel = context.WithCancel(context.Background()) }
+
+func (l *lifetime) context() context.Context {
+	l.once.Do(l.init)
+	return l.ctx
+}
+
+func (l *lifetime) end() {
+	l.once.Do(l.init)
+	l.cancel()
+}
+
+// slot is a one-slot semaphore acquired within a context. The zero value is
+// ready.
+type slot struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (s *slot) acquire(ctx context.Context) error {
+	s.once.Do(func() { s.ch = make(chan struct{}, 1) })
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *slot) release() { <-s.ch }
+
+// ---- issuer credential namespaces ----
+
+// maxCredentialIssuers bounds the admission provenance kept per owner; the
+// oldest record is evicted first.
+const maxCredentialIssuers = 1 << 16
+
+// credentialIssuers is the admission provenance of stop keys: for each key
+// that a credential provider admitted, the issuer ID it reported
+// (authn.Credential.Issuer). It never holds bearer material. A key two
+// issuers admitted is ambiguous and belongs to no namespace. The zero value
+// is ready.
+type credentialIssuers struct {
+	mu     sync.Mutex
+	byKey  map[publication.Key]credentialIssuer
+	order  []publication.Key
+	oldest int
+}
+
+type credentialIssuer struct {
+	issuer    string
+	ambiguous bool
+}
+
+// admitted is the owner's authentication After guard: it records the
+// credential issuer of an admitted credential under the bearer's stop key.
+// The bearer is used only to derive the key. Plain providers report no
+// credential and record nothing.
+func (c *credentialIssuers) admitted(_ context.Context, token string, principal model.PrincipalRef, credential *authn.Credential) error {
+	if credential == nil || credential.Kind != principal.Kind || credential.ID == "" || !authorityfloor.ValidField(credential.Issuer) {
+		return nil
+	}
+	c.record(publication.CredentialKey(token), credential.Issuer)
+	return nil
+}
+
+func (c *credentialIssuers) record(key publication.Key, issuer string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if prior, ok := c.byKey[key]; ok {
+		if prior.issuer != issuer {
+			c.byKey[key] = credentialIssuer{ambiguous: true}
+		}
+		return
+	}
+	if c.byKey == nil {
+		c.byKey = map[publication.Key]credentialIssuer{}
+	}
+	for len(c.byKey) >= maxCredentialIssuers && c.oldest < len(c.order) {
+		delete(c.byKey, c.order[c.oldest])
+		c.order[c.oldest] = ""
+		c.oldest++
+	}
+	if c.oldest > len(c.order)/2 {
+		c.order = append([]publication.Key(nil), c.order[c.oldest:]...)
+		c.oldest = 0
+	}
+	c.byKey[key] = credentialIssuer{issuer: issuer}
+	c.order = append(c.order, key)
+}
+
+// issuerOf returns the unambiguous credential issuer recorded for key.
+func (c *credentialIssuers) issuerOf(key publication.Key) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	record, ok := c.byKey[key]
+	if !ok || record.ambiguous {
+		return "", false
+	}
+	return record.issuer, true
+}
+
+// issuerOwns reports whether the configured notice issuer may stop key: the
+// credential issuer that admitted key is in the issuer's namespace.
+func (o *Owner) issuerOwns(issuer string, key publication.Key) bool {
+	config, ok := o.cfg.Issuers[issuer]
+	if !ok {
+		return false
+	}
+	credentialIssuer, ok := o.credentials.issuerOf(key)
+	if !ok {
+		return false
+	}
+	for _, owned := range config.Namespace {
+		if owned == credentialIssuer {
+			return true
+		}
+	}
+	return false
+}
 
 // validIssuerID bounds issuer identifiers used in request scopes.
 func validIssuerID(id string) bool {
-	return id != "" && len(id) <= 128 && !strings.ContainsAny(id, ":\x00")
+	return len(id) <= maxIssuerID && authorityfloor.ValidField(id) && !strings.Contains(id, ":")
+}
+
+// copyIssuers validates the configured notice issuers and returns a private
+// copy, so the issuer, key and namespace that the committing writer
+// rechecks cannot change after New.
+func copyIssuers(issuers map[string]IssuerConfig) (map[string]IssuerConfig, error) {
+	copied := make(map[string]IssuerConfig, len(issuers))
+	for id, issuer := range issuers {
+		if !validIssuerID(id) || len(issuer.Key) != ed25519.PublicKeySize || len(issuer.Namespace) == 0 {
+			return nil, fmt.Errorf("owner: issuer %q needs a bounded identifier, an Ed25519 notice key and a non-empty credential issuer namespace", id)
+		}
+		namespace := make([]string, 0, len(issuer.Namespace))
+		for _, credentialIssuer := range issuer.Namespace {
+			if !authorityfloor.ValidField(credentialIssuer) {
+				return nil, fmt.Errorf("owner: issuer %q has an invalid credential issuer in its namespace", id)
+			}
+			namespace = append(namespace, credentialIssuer)
+		}
+		copied[id] = IssuerConfig{Key: append(ed25519.PublicKey(nil), issuer.Key...), Namespace: namespace}
+	}
+	return copied, nil
+}
+
+// validNotice checks a decoded notice before its signature is verified: the
+// issuer and installation are bounded fields, the notice ID is a bounded
+// request identity, and the key and lifetime are exactly what the floor
+// registry accepts and V1 defines (a typed credential key and the credential
+// lifetime). A malformed notice is refused before any journal write.
+func validNotice(notice IssuerNotice) bool {
+	return validIssuerID(notice.Issuer) && authorityfloor.ValidField(notice.Installation) &&
+		len(notice.Notice) <= maxStopRequestID && authorityfloor.ValidField(notice.Notice) &&
+		validStopTarget(publication.Key(notice.Key), notice.Lifetime) == nil
 }
