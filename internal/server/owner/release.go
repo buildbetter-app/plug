@@ -223,9 +223,10 @@ func (o *Owner) admissionRefusal() error {
 // ordinary commit check at the native pre-COMMIT callback (checkCommit, whose
 // refusals are typed), dispatches into a buffer, and releases a dispatch
 // result only through the publication fence (release). A buffered result
-// that reports an unresolved indeterminate commit is never released: it
-// latches admission until the owner has resolved the commit
-// (resolveIndeterminate). It reads no request bytes itself: the transport
+// that reports an unresolved indeterminate commit is never released: an
+// ordinary commit latches admission until the owner has resolved it
+// (resolveIndeterminate), and an identity.stop's journal publication already
+// latched it. It reads no request bytes itself: the transport
 // authenticates first and reads the body under its own limits, deadline and
 // concurrency slot.
 func (o *Owner) serveRPC(w http.ResponseWriter, r *http.Request) {
@@ -273,11 +274,16 @@ func clientGone(ctx context.Context) bool { return errors.Is(ctx.Err(), context.
 func abandon() { panic(http.ErrAbortHandler) }
 
 // release answers one buffered /rpc/v1 dispatch. A result that reports an
-// unresolved indeterminate commit latches admission at once, is resolved on
-// the owner's own context (resolveIndeterminate: drain the native
-// transaction, then reopen when nothing else holds the latch) and is
-// replaced by a typed control response (answerIndeterminate) whose hint
-// tells whether admission is still latched. A transport control response
+// unresolved indeterminate commit is replaced by a typed control response
+// (answerIndeterminate) whose hint tells whether admission is still latched.
+// When an unresolved element is an ordinary commit, admission is latched at
+// once and the commit is resolved on the owner's own context
+// (resolveIndeterminate: drain the native transaction, then reopen when
+// nothing else holds the latch). An element that answers an identity.stop
+// call (ordinaryCommit) raises no latch of its own: its unknown outcome is
+// the owner journal's own publication, whose commit gate latched admission
+// for it already and left it to the journal's resolution or Owner.Recover,
+// so one outcome raises exactly one latch. A transport control response
 // (authentication, framing, limits, notifications) carries no dispatch
 // result and is written as is. The answer of a single identity.stop call is
 // released through the fence's control lane (releaseControl). Any other
@@ -285,12 +291,19 @@ func abandon() { panic(http.ErrAbortHandler) }
 // (releaseFrame). Nothing is written to a client that is gone (clientGone):
 // the latch and its resolution still happen, but the response is abandoned.
 func (o *Owner) release(ctx context.Context, w http.ResponseWriter, buffer *responseBuffer, cell *rpcRequest, frame publication.Frame) {
-	if unresolved, ok := indeterminateCommit(buffer.body.Bytes()); ok {
-		latched := o.resolveIndeterminate(ctx, frame.Connection, frame.Stream, cell.method(unresolved.id), unresolved.idempotencyKey)
+	if unresolved := unresolvedCommits(buffer.body.Bytes()); len(unresolved) != 0 {
+		answer := unresolved[0]
+		var latched bool
+		if ordinary, ok := cell.ordinaryCommit(unresolved); ok {
+			answer = ordinary
+			latched = o.resolveIndeterminate(ctx, frame.Connection, frame.Stream, cell.method(ordinary.id), ordinary.idempotencyKey)
+		} else {
+			latched = o.fence.Status().Latched
+		}
 		if clientGone(ctx) {
 			abandon()
 		}
-		o.answerIndeterminate(w, unresolved.idempotencyKey, latched)
+		o.answerIndeterminate(w, answer.idempotencyKey, latched)
 		return
 	}
 	status := buffer.status
@@ -418,21 +431,73 @@ var indeterminateCommitCode = []byte("-32016")
 // null carries nothing). Member names match exactly. A malformed body or
 // element matches nothing.
 func indeterminateCommit(body []byte) (unresolvedCommit, bool) {
+	unresolved := unresolvedCommits(body)
+	if len(unresolved) == 0 {
+		return unresolvedCommit{}, false
+	}
+	return unresolved[0], true
+}
+
+// unresolvedCommits returns every element of a buffered JSON-RPC response
+// body that reports an unresolved indeterminate commit, in order, as
+// indeterminateCommit classifies them.
+func unresolvedCommits(body []byte) []unresolvedCommit {
 	// The code is a JSON number literal, which has no escaped spelling: a
 	// body without it cannot match, so ordinary results skip the parse.
 	if !bytes.Contains(body, indeterminateCommitCode) {
-		return unresolvedCommit{}, false
+		return nil
 	}
 	body = bytes.TrimSpace(body)
 	elements := []json.RawMessage{body}
 	if len(body) > 0 && body[0] == '[' {
 		if json.Unmarshal(body, &elements) != nil {
-			return unresolvedCommit{}, false
+			return nil
 		}
 	}
+	var unresolved []unresolvedCommit
 	for _, element := range elements {
-		if unresolved, ok := unresolvedElement(element); ok {
-			return unresolved, true
+		if commit, ok := unresolvedElement(element); ok {
+			unresolved = append(unresolved, commit)
+		}
+	}
+	return unresolved
+}
+
+// stopAnswer reports whether the response element with raw id answers an
+// identity.stop call of the request, unambiguously: the single call of a
+// request that is not a batch, or the one batch call whose raw id equals id
+// (a null, missing or repeated id names no call).
+func (r *rpcRequest) stopAnswer(id json.RawMessage) bool {
+	if r == nil {
+		return false
+	}
+	if !r.batch {
+		return len(r.calls) == 1 && r.calls[0].method == StopMethod
+	}
+	id = bytes.TrimSpace(id)
+	if len(id) == 0 || bytes.Equal(id, []byte("null")) {
+		return false
+	}
+	matched, method := 0, ""
+	for _, call := range r.calls {
+		if bytes.Equal(bytes.TrimSpace(call.id), id) {
+			matched, method = matched+1, call.method
+		}
+	}
+	return matched == 1 && method == StopMethod
+}
+
+// ordinaryCommit returns the first of unresolved that reports an unresolved
+// ordinary commit: an element that does not answer an identity.stop call
+// (stopAnswer). identity.stop publishes only through the owner journal,
+// whose every unknown outcome latches admission in the journal itself (the
+// commit gate's Indeterminate, or a latch when the outcome is unknown
+// outside the fence) before the call answers, so its element is not a new
+// ordinary commit.
+func (r *rpcRequest) ordinaryCommit(unresolved []unresolvedCommit) (unresolvedCommit, bool) {
+	for _, element := range unresolved {
+		if !r.stopAnswer(element.id) {
+			return element, true
 		}
 	}
 	return unresolvedCommit{}, false
