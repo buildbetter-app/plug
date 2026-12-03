@@ -539,27 +539,58 @@ func (o *Owner) serveStopStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
-// IssuerNotice is a signed keyed stop notice from a trusted issuer.
-type IssuerNotice struct {
-	Issuer    string `json:"issuer"`
-	Notice    string `json:"notice"`
-	Key       string `json:"key"`
-	Lifetime  string `json:"lifetime"`
-	Signature string `json:"signature"`
+// IssuerConfig is one trusted notice issuer (fixture-only in V1).
+type IssuerConfig struct {
+	// Key verifies the issuer's Ed25519 notice signatures (NoticeBytes).
+	Key ed25519.PublicKey
+	// Namespace lists the credential issuer IDs (authn.Credential.Issuer)
+	// whose credentials this notice issuer may stop. A key belongs to a
+	// credential issuer when that issuer's credential admitted it at this
+	// owner's authentication admission; a key no credential provider
+	// attributed (for example one admitted only by a plain provider, or never
+	// presented here) belongs to no namespace. At least one ID is required.
+	Namespace []string
 }
 
-// NoticeBytes is the canonical signed form of an issuer notice.
+// IssuerNotice is a signed keyed stop notice from a trusted issuer. It is
+// bound to one installation: a notice signed for another installation is
+// refused even when the same issuer key is pinned there.
+type IssuerNotice struct {
+	Issuer       string `json:"issuer"`
+	Installation string `json:"installation"`
+	Notice       string `json:"notice"`
+	Key          string `json:"key"`
+	Lifetime     string `json:"lifetime"`
+	Signature    string `json:"signature"`
+}
+
+// noticeDomain separates issuer notice signatures from every other
+// signature. It names the installation-bound encoding.
+const noticeDomain = "plug.v1.owner.issuer-stop-notice"
+
+// NoticeBytes is the canonical signed form of an issuer notice: the domain,
+// issuer, installation, notice ID, key and lifetime, each prefixed with its
+// 32-bit big-endian length.
 func NoticeBytes(notice IssuerNotice) []byte {
 	var b bytes.Buffer
-	for _, part := range []string{"plug.v1.owner.issuer-stop", notice.Issuer, notice.Notice, notice.Key, notice.Lifetime} {
+	for _, part := range []string{noticeDomain, notice.Issuer, notice.Installation, notice.Notice, notice.Key, notice.Lifetime} {
+		n := uint32(len(part))
+		b.Write([]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)})
 		b.WriteString(part)
-		b.WriteByte(0)
 	}
 	return b.Bytes()
 }
 
 // serveIssuerStop verifies a signed issuer notice outside every lock and
-// commits the keyed stop with the same stop writer as identity.stop.
+// commits the keyed stop with the same stop writer as identity.stop. It
+// refuses, each without any journal write or floor call:
+//   - a malformed notice, including a key or lifetime the floor registry
+//     would refuse: 400 invalid_request;
+//   - an unknown issuer or a bad signature: 401 unauthenticated;
+//   - a notice signed for another installation: 403 forbidden;
+//   - a key outside the issuer's credential namespace: 403 forbidden (the
+//     stop writer checks it before its journal write and rechecks it in the
+//     committing transaction).
 func (o *Owner) serveIssuerStop(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -567,20 +598,31 @@ func (o *Owner) serveIssuerStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var notice IssuerNotice
-	if err := decodeStrict(r, &notice); err != nil || !validIssuerID(notice.Issuer) || notice.Notice == "" || notice.Key == "" || notice.Lifetime == "" {
+	if err := decodeStrict(r, &notice); err != nil || !validNotice(notice) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	key, ok := o.cfg.Issuers[notice.Issuer]
+	issuer, ok := o.cfg.Issuers[notice.Issuer]
 	signature, err := hex.DecodeString(notice.Signature)
-	if !ok || err != nil || len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, NoticeBytes(notice), signature) {
+	if !ok || err != nil || len(issuer.Key) != ed25519.PublicKeySize || !ed25519.Verify(issuer.Key, NoticeBytes(notice), signature) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 		return
 	}
-	status, err := o.Stop(r.Context(), StopRequest{RequestID: notice.Notice, Class: ClassIssuer, Key: publication.Key(notice.Key), Lifetime: notice.Lifetime, Issuer: notice.Issuer})
+	key := publication.Key(notice.Key)
+	if notice.Installation != o.cfg.Binding.Installation {
+		o.trace(publication.Event{Kind: EventIssuerStopRefused, Method: notice.Issuer, Keys: []publication.Key{key}, Error: "installation"})
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	status, err := o.Stop(r.Context(), StopRequest{RequestID: notice.Notice, Class: ClassIssuer, Key: key, Lifetime: notice.Lifetime, Issuer: notice.Issuer})
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, status)
+	case errors.Is(err, ErrInvalidStop):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+	case errors.Is(err, ErrIssuerNamespace):
+		o.trace(publication.Event{Kind: EventIssuerStopRefused, Method: notice.Issuer, Keys: []publication.Key{key}, Error: "namespace"})
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 	case errors.Is(err, ErrStopConflict):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "conflict"})
 	case errors.Is(err, ErrNotStarted), errors.Is(err, ErrContinuity):

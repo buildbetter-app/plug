@@ -18,6 +18,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/service"
 	"github.com/buildbetter-app/plugs/internal/plugins/authnapikey"
 	"github.com/buildbetter-app/plugs/internal/plugins/authzfixed"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/server/owner"
 	"github.com/buildbetter-app/plugs/internal/storage/conformance"
@@ -126,6 +127,9 @@ type hostOptions struct {
 	// the reporting goroutine, inside the fence where the fence reports a
 	// decision: a pause there holds that side of the fence.
 	tracer publication.Tracer
+	// provider, when set, builds the host's authentication provider around
+	// its API-key ring (F4 composes credential issuers for issuer stops).
+	provider func(*authnapikey.Provider) authn.Provider
 }
 
 // host is one owner instance on one engine.
@@ -228,9 +232,13 @@ func (h *host) bind() {
 	fence := h.opts.fence
 	fence.Hooks.Staged = h.hooks.onStaged
 	fence.Hooks.Admitted = h.hooks.onAdmitted
+	var provider authn.Provider = h.keys
+	if h.opts.provider != nil {
+		provider = h.opts.provider(h.keys)
+	}
 	h.owner, err = owner.New(h.ctx, owner.Config{
 		Host: authzrpc.Config{
-			Store: h.store, Lease: h.lease, Provider: h.keys, Facts: h.facts,
+			Store: h.store, Lease: h.lease, Provider: provider, Facts: h.facts,
 			Namespace: h.base.Namespace, DefaultProject: project, Hierarchy: true,
 			Audit: service.NewTrackedOntologyAudit(service.StaticOntologySource(sourceRef)),
 		},
@@ -240,7 +248,7 @@ func (h *host) bind() {
 		Fence:        fence,
 		Tracer:       h.ownerTracer(),
 		FloorTimeout: h.opts.floorTimeout,
-		Issuers:      map[string]ed25519.PublicKey{"v1fence-issuer": h.issuer.Public().(ed25519.PublicKey)},
+		Issuers:      map[string]owner.IssuerConfig{"v1fence-issuer": {Key: h.issuer.Public().(ed25519.PublicKey), Namespace: []string{"v1fence-issuer"}}},
 		Hooks:        owner.Hooks{AfterAdmission: h.hooks.onAdmission},
 	})
 	if err != nil {
@@ -332,7 +340,7 @@ func (h *host) reopen() {
 func (h *host) secondOwner(id string) *host {
 	h.t.Helper()
 	b := &host{t: h.t, ctx: h.ctx, e: h.e, recorder: h.recorder, floor: h.floor, keys: h.keys, issuer: h.issuer,
-		opts:  hostOptions{owner: id, fence: h.opts.fence, floorTimeout: h.opts.floorTimeout, pgProxy: h.opts.pgProxy},
+		opts:  hostOptions{owner: id, fence: h.opts.fence, floorTimeout: h.opts.floorTimeout, pgProxy: h.opts.pgProxy, provider: h.opts.provider},
 		hooks: &interceptor{}, probe: h.probe, raw: h.raw, store: h.store, lease: h.lease, base: h.base, seeded: true}
 	b.bind()
 	h.t.Cleanup(func() {

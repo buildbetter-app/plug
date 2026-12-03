@@ -38,6 +38,7 @@ import (
 	"github.com/buildbetter-app/plugs/internal/core/authorityfloor"
 	"github.com/buildbetter-app/plugs/internal/core/publication"
 	"github.com/buildbetter-app/plugs/internal/core/service"
+	"github.com/buildbetter-app/plugs/internal/server/authn"
 	"github.com/buildbetter-app/plugs/internal/server/authzrpc"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -117,12 +118,15 @@ type Config struct {
 	Fence publication.Config
 	// Tracer receives fence, store-side and floor events (optional).
 	Tracer publication.Tracer
-	// FloorTimeout bounds each external floor call on a stop's request path.
+	// FloorTimeout bounds each external floor call of the floor sender, and
+	// a stop request's wait for its floor confirmation.
 	FloorTimeout time.Duration
 	// DrainTimeout bounds the wait for admitted frames during Close.
 	DrainTimeout time.Duration
-	// Issuers verify trusted issuer stop notices (fixture-only in V1).
-	Issuers map[string]ed25519.PublicKey
+	// Issuers are the trusted notice issuers by issuer ID, each with its
+	// notice verification key and credential issuer namespace (fixture-only
+	// in V1).
+	Issuers map[string]IssuerConfig
 	Hooks   Hooks
 	// Clock is used for journal timestamps. Nil uses time.Now.
 	Clock func() time.Time
@@ -150,8 +154,17 @@ type Owner struct {
 	lineage string
 	phase   string
 
-	// send serializes the single floor sender (§5.4).
+	// send serializes the single floor sender (§5.4): each sender pass holds
+	// it. Request paths never take it; they signal the sender and wait.
 	send sync.Mutex
+	// life is the owner-lifetime context of the floor sender, sender its
+	// single background sender, journalSlot the serialization of stop-path
+	// journal publications, and credentials the admission provenance that
+	// scopes issuer stops.
+	life        lifetime
+	sender      floorSender
+	journalSlot slot
+	credentials credentialIssuers
 
 	public  http.Handler
 	trusted http.Handler
@@ -178,6 +191,11 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 	if config.Clock == nil {
 		config.Clock = time.Now
 	}
+	issuers, err := copyIssuers(config.Issuers)
+	if err != nil {
+		return nil, err
+	}
+	config.Issuers = issuers
 	// Every owner mounts a watch transport on its composition (the caller may
 	// supply its own *Watch among the extensions).
 	config.Host.Extensions = withOwnerWatch(config.Host)
@@ -188,12 +206,19 @@ func New(ctx context.Context, config Config) (*Owner, error) {
 		return nil, err
 	}
 	o := &Owner{cfg: config, store: config.Host.Store, lease: config.Host.Lease, fence: fence, registry: config.Registry, tracer: config.Tracer, phase: "new", instance: publication.NewNonce()}
+	// The owner-lifetime context exists from construction: the floor sender
+	// runs on it, never on a request's context. Close ends it.
+	_ = o.life.context()
 	provider, err := NewStopProvider(config.Host.Provider, fence, config.Tracer)
 	if err != nil {
 		return nil, err
 	}
 	host := config.Host
-	host.Provider = provider
+	// After every admission, record the credential issuer the provider
+	// reported under the bearer's stop key: issuer stops are scoped by it.
+	// A plain provider reports no credential, so its keys belong to no
+	// issuer namespace.
+	host.Provider = authn.Guard(provider, authn.Guards{After: o.credentials.admitted})
 	prior := host.HTTP.BeforeDispatch
 	host.HTTP.BeforeDispatch = func(ctx context.Context, data []byte) context.Context {
 		if prior != nil {
@@ -382,9 +407,12 @@ func (o *Owner) Start(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	return receipt, nil
 }
 
-// Close stops admission, drains admitted frames, confirms every pending stop,
-// seals the term at the registry binding its final sequence, chain digest and
-// every floor entry, and records the close locally.
+// Close stops admission, drains admitted frames, has the single floor sender
+// confirm every pending stop (on the owner-lifetime context; ctx bounds only
+// the wait), seals the term at the registry binding its final sequence,
+// chain digest and every floor entry, and records the close locally. Once
+// the term is sealed it ends the owner-lifetime context: the drained sender
+// never runs again. A failed Close leaves the lifetime open for a retry.
 func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -407,7 +435,7 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if err := o.reconcile(ctx); err != nil {
+	if err := o.flushFloor(ctx); err != nil {
 		return authorityfloor.TermReceipt{}, err
 	}
 	local, err := o.journal.load(ctx)
@@ -447,6 +475,9 @@ func (o *Owner) Close(ctx context.Context) (authorityfloor.TermReceipt, error) {
 	if w := o.watchTransport(); w != nil {
 		_ = w.Close()
 	}
+	// The sender drained above and admission is closed, so no stop can
+	// commit or wait again: end the owner lifetime.
+	o.life.end()
 	o.term, o.phase = receipt, "closed"
 	return receipt, nil
 }
