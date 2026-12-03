@@ -165,6 +165,9 @@ type Owner struct {
 	sender      floorSender
 	journalSlot slot
 	credentials credentialIssuers
+	// ordinary accounts for the latches of unresolved indeterminate ordinary
+	// commits (resolve.go).
+	ordinary ordinaryLatches
 
 	public  http.Handler
 	trusted http.Handler
