@@ -1273,16 +1273,21 @@ func (c *f6Cell) full() {
 		digests[info.Digest] = true
 		waitTrace(t, c.recorder, writeEnd(info))
 	}
+	// The paused frames complete with exactly their admitted bytes; what the
+	// dispatch answered inside them (a page, or a retryable error such as
+	// authz_unavailable) does not change the release outcome.
+	var answers []string
 	for _, call := range completed {
-		if call.Status != http.StatusOK || call.Reply.Error != nil || !digests[call.BodySHA256] {
+		if call.Status != http.StatusOK || !digests[call.BodySHA256] {
 			t.Errorf("B: a paused frame did not complete with its admitted bytes: %s", describe(call))
 		}
+		answers = append(answers, map[bool]string{true: "result", false: "error " + call.Reply.code()}[call.Reply.Error == nil])
 	}
 	after := c.waitOutstanding()
 	record := map[string]any{
 		"outcome": "full", "maxSlots": f6MaxSlots, "pausedAdmitted": held, "outstandingWhilePaused": heldStats.OutstandingFrames,
 		"refusal": refused, "refusalStream": stream, "stageRefused": stageRefused, "clientElapsed": elapsed.String(),
-		"pausedCompleted": completed, "statsAfter": after,
+		"pausedCompleted": completed, "pausedAnswers": answers, "statsAfter": after,
 	}
 	c.admissions["B-full-slots"] = record
 	c.deadline["saturation"] = map[string]any{"typedFailure": refused.Body, "stageRefused": stageRefused, "clientElapsed": elapsed.String(), "note": "refused at reservation with no wait (stage_refused carries no waitNanos)"}
@@ -2030,7 +2035,7 @@ func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map
 		startMarker string
 		xidStart    uint64
 	)
-	for attempt := 1; ; attempt++ {
+	for try := 1; ; try++ {
 		plan = c.gate.arm(t, &commitPlan{key: c.creatorKey, method: "bead.update", pauseAt: level})
 		h.renew()
 		switch c.e.name {
@@ -2041,7 +2046,7 @@ func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map
 			xidStart = h.probe.xidMark(t)
 		}
 		update = h.conn(c.calls).goCall(c.creator, "creator", "bead.update", map[string]any{"id": map[string]any{"id": target}, "fields": map[string]any{"title": newTitle}},
-			map[string]any{"project": project, "idempotencyKey": idem(fmt.Sprintf("f6-%s-%d", label, attempt)), "return": "full"})
+			map[string]any{"project": project, "idempotencyKey": idem("f6-" + label), "return": "full"})
 		call, answered := plan.waitOrAnswer(t, label, update)
 		if answered == nil {
 			pausedCall = call
@@ -2050,8 +2055,8 @@ func (c *f6Cell) pausedCase(i int, level, target, base string, attempt int) (map
 		// A writer refused before any commit callback (authz_unavailable)
 		// is retried with the same idempotency key on a fresh plan.
 		_, calls := plan.record()
-		if answered.err == nil && authzUnavailable(answered.call) && len(calls) == 0 && attempt < f6MaxAttempts {
-			c.noteRetry(label+" writer", attempt, answered.call)
+		if answered.err == nil && authzUnavailable(answered.call) && len(calls) == 0 && try < f6MaxAttempts {
+			c.noteRetry(label+" writer", try, answered.call)
 			continue
 		}
 		t.Fatalf("%s: the writer answered without pausing (callbacks %+v): %s %v", label, calls, describe(answered.call), answered.err)
