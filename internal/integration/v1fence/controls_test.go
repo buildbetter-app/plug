@@ -1786,34 +1786,52 @@ func (c *f6Cell) pausedPreparation() {
 	t.Helper()
 	conn := h.conn(c.calls)
 	target := createdBead(t, createBead(t, h, conn, c.creator, "creator", "f6 g target v0"))
+	// event.list from an empty cursor stops at the ontology changeset
+	// (revision 1) with a continuation cursor; every later list of the
+	// target continues from it.
+	first, initial, _, after := c.targetEvents(conn, target, "")
+	if initial != 0 || after == "" {
+		t.Fatalf("G: the first event.list page: %s", describe(first))
+	}
 	var cases []map[string]any
 	for i, level := range []string{"pipeline", "driver"} {
-		cases = append(cases, c.pausedCase(i, level, target))
+		cases = append(cases, c.pausedCase(i, level, target, after))
 	}
 	c.paused["target"] = target
+	c.paused["eventListFrom"] = "the continuation cursor after the ontology changeset (revision 1)"
 	c.paused["cases"] = cases
 }
 
-// targetEvents lists the durable events of one bead through event.list.
-func (c *f6Cell) targetEvents(conn *conn, target string) (wireCall, int, []string) {
+// targetEvents lists the durable events of one bead through event.list from
+// the cursor after ("" for the start) and returns the call, the event count,
+// the titles of their images and the page's continuation cursor.
+func (c *f6Cell) targetEvents(conn *conn, target, after string) (wireCall, int, []string, string) {
 	c.t.Helper()
-	call := conn.call(c.reader, "reader", owner.EventListMethod, map[string]any{"filter": map[string]any{"resources": []string{"bead/" + target}}, "limit": 100}, nil)
+	params := map[string]any{"filter": map[string]any{"resources": []string{"bead/" + target}}, "limit": 100}
+	if after != "" {
+		params["after"] = after
+	}
+	call := conn.call(c.reader, "reader", owner.EventListMethod, params, nil)
 	var page struct {
 		Events []json.RawMessage `json:"events"`
+		Cursor string            `json:"cursor"`
 	}
 	if call.Status != http.StatusOK || call.Reply.Error != nil || json.Unmarshal(call.Reply.Result, &page) != nil {
 		c.t.Fatalf("event.list for %s: %s", target, describe(call))
 	}
-	return call, len(page.Events), f6Titles(call.Reply.Result)
+	return call, len(page.Events), f6Titles(call.Reply.Result), page.Cursor
 }
 
-func (c *f6Cell) pausedCase(i int, level, target string) map[string]any {
+func (c *f6Cell) pausedCase(i int, level, target, after string) map[string]any {
 	t, h := c.t, c.h
 	t.Helper()
 	label := fmt.Sprintf("G%d-%s", i+1, level)
 	oldTitle, newTitle := fmt.Sprintf("f6 g target v%d", i), fmt.Sprintf("f6 g target v%d", i+1)
 	h.renew()
-	_, eventsBefore, _ := c.targetEvents(h.conn(c.calls), target)
+	_, eventsBefore, _, _ := c.targetEvents(h.conn(c.calls), target, after)
+	if eventsBefore != i+1 {
+		t.Errorf("%s: event.list shows %d events of the target before the update, want %d", label, eventsBefore, i+1)
+	}
 	plan := c.gate.arm(t, &commitPlan{key: c.creatorKey, method: "bead.update", pauseAt: level})
 	h.renew()
 	var startMarker string
@@ -1877,7 +1895,7 @@ func (c *f6Cell) pausedCase(i int, level, target string) map[string]any {
 	var listCount int
 	var listTitles []string
 	list, listCall := c.measureRPC(label+"-event.list", c.readerKey, func() wireCall {
-		call, count, titles := c.targetEvents(rc, target)
+		call, count, titles, _ := c.targetEvents(rc, target, after)
 		listCount, listTitles = count, titles
 		return call
 	})
@@ -1902,12 +1920,12 @@ func (c *f6Cell) pausedCase(i int, level, target string) map[string]any {
 		t.Fatalf("%s: the released writer: %s", label, describe(written))
 	}
 	h.renew()
-	after := h.conn(c.calls)
-	reread := after.call(c.reader, "reader", "bead.get", map[string]any{"id": map[string]any{"id": target}}, nil)
+	rereader := h.conn(c.calls)
+	reread := rereader.call(c.reader, "reader", "bead.get", map[string]any{"id": map[string]any{"id": target}}, nil)
 	if titles := f6Titles(reread.Reply.Result); !f6Contains(titles, newTitle) {
 		t.Errorf("%s: the re-read after the commit shows %v, want %q", label, titles, newTitle)
 	}
-	_, eventsAfter, _ := c.targetEvents(after, target)
+	_, eventsAfter, _, _ := c.targetEvents(rereader, target, after)
 	if eventsAfter != eventsBefore+1 {
 		t.Errorf("%s: event.list after the commit has %d events, want %d", label, eventsAfter, eventsBefore+1)
 	}
