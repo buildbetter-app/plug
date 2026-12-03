@@ -46,8 +46,10 @@ import (
 //     presence.protected or principal.protected intent); the typed JSON-RPC
 //     error is released through the fence as an HTTP 200 frame;
 //   - the owner release refusal (Owner.refuse): the fence refuses the
-//     response frame itself, so the owner writes HTTP 503 (id null) with the
-//     typed refusal and none of the handler's bytes.
+//     response frame itself, so the owner writes HTTP 503 with the typed
+//     refusal in its closed control shape and none of the handler's bytes.
+//     Its JSON-RPC id is recorded, not pinned (controlID): the owner answers
+//     null today although the request's id is known after dispatch.
 //
 // The step-up mapping is reached only by a sentinel that arrives after the
 // request's own check passed and before the protected gate acquires. The
@@ -57,14 +59,20 @@ import (
 // (_meta.deadlineMs) while the request still holds the shared side.
 //
 // The owner re-admits the request's bearer through the provider chain
-// before it stages the result frame. On a loaded host the provider can run
-// out of its admission budget on every re-admission attempt, and the owner
-// then answers a retryable authn_unavailable instead of the case's class,
-// after the injected fault was already refused at commit. Such an attempt
-// is verified exactly (the fault's commit refusal, the owner's
-// credential_refused, a rolled-back transaction and nothing durable
-// changed), recorded as a transient, cleared and driven again; every case
-// must still complete one attempt with all of its checks.
+// before it stages the result frame. The registry serves that re-admission
+// from its one-second admission copy, except in deadline-at-protected-gate,
+// whose pause past its 2 s dispatch deadline always outlives the copy, so its
+// re-admission reads the store; on a loaded host those reads can outrun the
+// authenticator's 50 ms budget on every re-admission attempt, and the owner
+// then answers a retryable authn_unavailable after the injected fault was
+// already refused at commit. Such an attempt is verified exactly (the
+// fault's commit refusal, the owner's credential_refused, a rolled-back
+// transaction and nothing durable changed), recorded as a transient in the
+// evidence table and summary.json, logged with t.Logf, cleared and driven
+// again. Only that case may be driven again, at most c4Attempts attempts in
+// all, and at most c4TransientCap transients per engine; a transient in any
+// other case, or one more on the engine, fails the cell. Every case must
+// still complete one attempt with all of its checks.
 //
 // ErrStopped (unauthenticated, not retryable) is driven end to end by
 // C2-stop-race and is not re-driven here. The step-up mapping table is
@@ -80,7 +88,7 @@ func TestC4ErrorTyping(t *testing.T) {
 			PublicationBudget: c4Budget,
 			Hooks:             publication.Hooks{Staged: stage.hook},
 		}})
-		c := &c4Cell{h: h, stage: stage, cat: newC4Catalog(t), stores: []*instrStore{h.store}}
+		c := &c4Cell{h: h, stage: stage, cat: newC4Catalog(t), stores: []*instrStore{h.store}, transients: []map[string]any{}}
 		if got := h.app.Fence().Config(); got.PublicationBudget != c4Budget || got.AdmissionBudget != c4AdmissionBudget {
 			t.Fatalf("fence publication budget %s and admission budget %s, want %s and %s", got.PublicationBudget, got.AdmissionBudget, c4Budget, c4AdmissionBudget)
 		}
@@ -141,7 +149,15 @@ func TestC4ErrorTyping(t *testing.T) {
 			},
 			"layers":     map[string]string{c4LayerCommitCheck: c4LayerCommitCheckText, c4LayerStepUp: c4LayerStepUpText, c4LayerRelease: c4LayerReleaseText},
 			"transients": c.transients,
+			"transientPolicy": map[string]any{
+				"count": len(c.transients), "capPerEngine": c4TransientCap, "attemptsPerCase": c4Attempts,
+				"redrivenCase": c4DeadlineAtGate.name,
+				"why":          "the case's pause past its dispatch deadline outlives the registry's one-second admission copy, so the owner's release re-admission reads the store and can find the provider unavailable on a loaded host; any other case's transient fails the cell",
+			},
 		})
+		if len(c.transients) != 0 {
+			t.Logf("C4 %s: %d release re-admission transient(s) re-driven (cap %d): %v", e.name, len(c.transients), c4TransientCap, c.transients)
+		}
 
 		// The strict store tripwire: no store-level call while a write
 		// transaction was open, on every wrapper this cell used (one per
@@ -167,13 +183,27 @@ const (
 	c4AdmissionBudget = 250 * time.Millisecond
 	// c4GateDeadline is the dispatch deadline (_meta.deadlineMs) of the
 	// deadline-at-protected-gate case; its tap callback outlasts it while
-	// the request's own passed check holds the shared side.
+	// the request's own passed check holds the shared side. It stays at 2 s,
+	// above the registry's 1 s admission copy, on purpose: the request must
+	// reach its own commit check before the deadline. On this host the
+	// case's dispatch-to-commit_checked delay reached 200 ms and 237 ms on
+	// PostgreSQL (fenceadapt-cells-03 and -08 traces), and its commit
+	// refusal to staging (the re-admission) took 115-195 ms. The copy is
+	// loaded at or before the request's admission, so no deadline under 1 s
+	// both surely reaches the gate and keeps the re-admission inside the
+	// copy. A late check would turn the case into the owner commit check's
+	// deadline, a layer flip that no re-drive can clear; the store read at
+	// re-admission is bounded instead (c4Attempts, c4TransientCap).
 	c4GateDeadline = 2 * time.Second
 	// c4HoldMethod labels the cell's exclusive hold in the fence trace.
 	c4HoldMethod = "test.hold"
-	// c4Attempts bounds the attempts of one case when the owner's release
-	// re-admission is transiently unavailable (drive).
+	// c4Attempts bounds the attempts of one deadline-at-protected-gate case
+	// when the owner's release re-admission is transiently unavailable
+	// (drive).
 	c4Attempts = 3
+	// c4TransientCap bounds the release re-admission transients one engine
+	// may absorb across the whole cell; one more fails the cell.
+	c4TransientCap = 2
 
 	c4LayerCommitCheck     = "owner-commit-check"
 	c4LayerStepUp          = "stepup"
@@ -204,6 +234,13 @@ type c4Fault struct {
 }
 
 var (
+	// c4DeadlineAtCommit pins the owner commit check's hint exactly: the hint
+	// is what tells the three deadline layers apart on the wire. Its "nothing
+	// was committed" is true for a step-up call, which publishes once, but an
+	// open fence finding (round-2 lifetime lens, minor 1, refusal.go:39) asks
+	// to drop the claim, which is false for requests that publish more than
+	// once. When the fence rewords commitRefusal's hint, this pin must follow
+	// it (see the v1-fenceadapt handoff).
 	c4DeadlineAtCommit = c4Fault{name: "deadline-at-commit", sentinel: "publication.ErrDeadline",
 		status: http.StatusOK, code: "busy", hint: "commit deadline; nothing was committed", layer: c4LayerCommitCheck, commit: "deadline", staged: true}
 	c4DeadlineThroughRelease = c4Fault{name: "deadline-through-release", sentinel: "publication.ErrDeadline",
@@ -264,6 +301,11 @@ type c4Row struct {
 	Release             string `json:"release"`
 	FenceOrder          string `json:"fenceOrder"`
 	Retry               string `json:"retry"`
+	// ResponseID is the refusal's raw JSON-RPC id: the request's id for a
+	// frame released through the fence, and for an owner release refusal
+	// whatever the owner answered (null today), recorded, not pinned.
+	ResponseID string `json:"responseId"`
+	Attempt    int    `json:"attempt"`
 }
 
 // c4Staged routes the fence's Staged hook (a trusted composition callback
@@ -402,10 +444,12 @@ func (c *c4Cell) complete(name string, fault c4Fault) {
 	c.drive(name, fault, c4Complete, fault.meta(params), begun.ChallengeID)
 }
 
-// drive runs one case. An attempt whose answer is the owner's transient
-// authn_unavailable from its re-admission of the bearer before release
-// (unavailableAtRelease) is verified, cleared and driven again, at most
-// c4Attempts times in all; every other answer is asserted exactly.
+// drive runs one case. An attempt of deadline-at-protected-gate whose answer
+// is the owner's transient authn_unavailable from its re-admission of the
+// bearer before release (unavailableAtRelease) is verified, cleared and
+// driven again, at most c4Attempts times in all and within the engine's
+// c4TransientCap; every other answer, and such an answer in any other case,
+// is asserted exactly.
 func (c *c4Cell) drive(name string, fault c4Fault, method string, params map[string]any, challengeID string) {
 	c.h.t.Helper()
 	for attempt := 1; !c.attempt(name, fault, method, params, challengeID, attempt); attempt++ {
@@ -473,7 +517,19 @@ func (c *c4Cell) attempt(name string, fault c4Fault, method string, params map[s
 		t.Fatalf("%s: release-path hook: %v", step, stagedErr)
 	}
 	if r.Status == http.StatusServiceUnavailable && r.Error != nil && r.Error.Data.Code == "authn_unavailable" {
-		c.unavailableAtRelease(step, fault, method, request, mark, calls, txs, before, stagedRan, r)
+		// Verified exactly first, so even a failing transient leaves its
+		// proof in the evidence, then bounded: only the gate deadline case,
+		// and at most c4TransientCap per engine.
+		transient := c.unavailableAtRelease(step, fault, method, request, mark, calls, txs, before, stagedRan, r)
+		t.Logf("%s: transient %d (attempt %d of %d): the owner's release re-admission answered authn_unavailable after the fault's commit refusal (request %s); nothing durable changed",
+			step, len(c.transients), attempt, c4Attempts, request)
+		if fault.name != c4DeadlineAtGate.name {
+			t.Fatalf("%s: a release re-admission transient in a case that is never driven again (only %s is): %v", step, c4DeadlineAtGate.name, transient)
+		}
+		if len(c.transients) > c4TransientCap {
+			t.Fatalf("%s: %d release re-admission transients on this engine, more than the cap of %d: %v", step, len(c.transients), c4TransientCap, c.transients)
+		}
+		c.clearTransient(step, fault)
 		return false
 	}
 	if stagedRan != fault.staged {
@@ -488,7 +544,7 @@ func (c *c4Cell) attempt(name string, fault c4Fault, method string, params map[s
 		t.Fatalf("%s: hint %q, want %q (%s)", step, r.Error.Data.Hint, fault.hint, r.Response)
 	}
 	c.cat.check(t, step, method, r)
-	c.envelope(step, r)
+	responseID := c.envelope(step, r)
 
 	// Nothing durable changed: the graph, head, protected records, other
 	// checkpoints and the owner journal are all unchanged (labelled
@@ -567,7 +623,7 @@ func (c *c4Cell) attempt(name string, fault c4Fault, method string, params map[s
 	row := c4Row{Case: name, Sentinel: c4SentinelOf(commitRefusal), Method: method, Term: term, Request: request, HTTPStatus: r.Status,
 		JSONRPCCode: r.Error.Code, Code: r.Error.Data.Code, Retryable: r.Error.Data.Retryable, Hint: r.Error.Data.Hint,
 		Layer: layer, CommitRefusal: commitRefusal, CommitRefusalMethod: refusalMethod, CommitWaitNanos: wait, Release: release,
-		FenceOrder: joined(order), Retry: outcome}
+		FenceOrder: joined(order), Retry: outcome, ResponseID: responseID, Attempt: attempt}
 	c.rows = append(c.rows, row)
 	h.ev.readback(step, "C4 case summary", row)
 	return true
@@ -576,26 +632,29 @@ func (c *c4Cell) attempt(name string, fault c4Fault, method string, params map[s
 // call sends the case's request as alice. A transport-admission
 // authn_unavailable arrives before dispatch, so the one-shot admission hook
 // has not fired and no fault was injected: like callToken, the cell records
-// it, requires it to change nothing durable and sends the request again.
-// Any other answer, including an authn_unavailable after the hook fired, is
-// returned unchanged.
+// and logs it, requires it to change nothing durable and sends the request
+// again, at most maxAdmissionRetries times. Any other answer, including an
+// authn_unavailable after the hook fired, is returned unchanged.
 func (c *c4Cell) call(step, method string, params map[string]any, fired *atomic.Bool) reply {
 	h := c.h
 	h.t.Helper()
 	for try := 1; ; try++ {
 		before := h.digest()
 		r := h.callOnce(step, "alice", h.ids["alice"].token, method, params, before)
-		if r.Status != http.StatusServiceUnavailable || r.Error == nil || r.Error.Data.Code != "authn_unavailable" || fired.Load() || try == 4 {
+		if r.Status != http.StatusServiceUnavailable || r.Error == nil || r.Error.Data.Code != "authn_unavailable" || fired.Load() || try > maxAdmissionRetries {
 			return r
 		}
 		h.conserve(step+"/transient-admission", before)
 		h.admissionRetries++
-		h.ev.readback(step, "transient admission unavailable (retryable 503 before dispatch, no fault injected); retried", map[string]any{"attempt": try})
+		detail := map[string]any{"attempt": try, "method": method}
+		h.ev.readback(step, "transient admission unavailable (retryable 503 before dispatch, no fault injected); retried", detail)
+		h.ev.transient("authn-before-dispatch", step, detail)
+		h.t.Logf("%s: attempt %d: HTTP 503 authn_unavailable before dispatch (the admission hook never fired, no fault injected); nothing durable changed; retry %d of %d", step, try, try, maxAdmissionRetries)
 		time.Sleep(25 * time.Millisecond)
 	}
 }
 
-// unavailableAtRelease verifies and clears one attempt whose answer was a
+// unavailableAtRelease verifies and records one attempt whose answer was a
 // transient authn_unavailable (HTTP 503, retryable) from the owner's
 // re-admission of the request's bearer before release: on a loaded host the
 // provider chain can run out of its admission budget on every one of the
@@ -605,9 +664,9 @@ func (c *c4Cell) call(step, method string, params map[string]any, fired *atomic.
 // fault's commit refusal and the owner's credential_refused
 // (authn_unavailable, route rpc, sequence 1, alice's key); its result frame
 // never entered the fence; its one transaction rolled back; and nothing
-// durable changed. The fault is then cleared (a latch is recovered, a
-// closing term reopened) so the case can be driven again.
-func (c *c4Cell) unavailableAtRelease(step string, fault c4Fault, method, request string, mark uint64, calls, txs int, before digest, stagedRan bool, r reply) {
+// durable changed. The transient is recorded in the evidence table and the
+// cell's summary.json; attempt decides whether the case may be driven again.
+func (c *c4Cell) unavailableAtRelease(step string, fault c4Fault, method, request string, mark uint64, calls, txs int, before digest, stagedRan bool, r reply) map[string]any {
 	h, t := c.h, c.h.t
 	t.Helper()
 	dispatched, events := h.requestEvents(mark, method)
@@ -637,6 +696,21 @@ func (c *c4Cell) unavailableAtRelease(step string, fault c4Fault, method, reques
 	}
 	h.conserve(step+"/transient-release", before)
 	c.requireRolledBack(step+"/transient-release", method, request, calls, txs)
+	transient := map[string]any{"step": step, "case": fault.name, "method": method, "request": request, "commitRefusal": refusal.Error, "commitRefusalMethod": refusal.Method,
+		"releaseRefusal": readmit.Error, "httpStatus": r.Status, "code": r.Error.Data.Code,
+		"msFromDispatchToReleaseRefusal": readmit.At.Sub(events[0].At).Milliseconds()}
+	c.transients = append(c.transients, transient)
+	h.ev.transient("c4-release-readmission", step, transient)
+	h.ev.readback(step, "transient: the owner's release re-admission found the provider unavailable after the fault's commit refusal; nothing durable changed", transient)
+	return transient
+}
+
+// clearTransient clears the fault of a verified transient attempt the way
+// the owner would (a closing term is reopened, a latch recovered), so the
+// case can be driven again.
+func (c *c4Cell) clearTransient(step string, fault c4Fault) {
+	h, t := c.h, c.h.t
+	t.Helper()
 	switch {
 	case fault.name == c4NotServing.name:
 		h.reopen(step + "/transient-reopen")
@@ -649,34 +723,43 @@ func (c *c4Cell) unavailableAtRelease(step string, fault c4Fault, method, reques
 	if !h.app.Fence().Serving() {
 		t.Fatalf("%s: the fence does not serve after clearing the transient attempt", step)
 	}
-	transient := map[string]any{"step": step, "request": request, "commitRefusal": refusal.Error, "commitRefusalMethod": refusal.Method,
-		"releaseRefusal": readmit.Error, "httpStatus": r.Status, "code": r.Error.Data.Code}
-	c.transients = append(c.transients, transient)
-	h.ev.readback(step, "transient: the owner's release re-admission found the provider unavailable after the fault's commit refusal; nothing durable changed; the case is driven again", transient)
 }
 
-// envelope requires the refusal's JSON-RPC envelope: a frame released
-// through the fence (HTTP 200) echoes the request's id, an owner release
-// refusal (HTTP 503) has id null, and neither carries data.details.
-func (c *c4Cell) envelope(step string, r reply) {
-	t := c.h.t
+// envelope requires the refusal's JSON-RPC envelope and returns its raw id.
+// A frame released through the fence (HTTP 200) is the dispatcher's own
+// error response and echoes the request's id exactly. An owner release
+// refusal (HTTP 503) is the owner's closed control shape (members error, id
+// and jsonrpc only; data members code, hint, retryable and traceId only, so
+// no result and none of the handler's bytes); its id is recorded, not
+// pinned (controlID): the owner answers null today although the request's
+// id is known after dispatch, a JSON-RPC 2.0 deviation the fence review's
+// round-2 f6 lens noted, so null or the request's own id is accepted. The
+// HTTP status, the absent result and details, and the trace's
+// admit_refused prove the refusal is the owner's. Neither carries
+// data.details.
+func (c *c4Cell) envelope(step string, r reply) string {
+	h, t := c.h, c.h.t
 	t.Helper()
-	var request, response struct {
-		ID any `json:"id"`
+	if r.Error.Data.Details != nil {
+		t.Fatalf("%s: details %v, want none (%s)", step, r.Error.Data.Details, r.Response)
 	}
-	if err := json.Unmarshal(r.Request, &request); err != nil || request.ID == nil {
+	if r.Status != http.StatusOK {
+		controlShape(t, step, r.Response, "code", "hint", "retryable", "traceId")
+		return h.controlID(step, r)
+	}
+	var request, response struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(r.Request, &request); err != nil || len(request.ID) == 0 {
 		t.Fatalf("%s: request id: %v", step, err)
 	}
 	if err := json.Unmarshal(r.Response, &response); err != nil {
 		t.Fatalf("%s: response envelope: %v", step, err)
 	}
-	want := request.ID
-	if r.Status != http.StatusOK {
-		want = nil
+	if string(response.ID) != string(request.ID) || string(request.ID) == "null" {
+		t.Fatalf("%s: response id %s, want the request's id %s (%s)", step, response.ID, request.ID, r.Response)
 	}
-	if response.ID != want || r.Error.Data.Details != nil {
-		t.Fatalf("%s: response id %v and details %v, want id %v and no details (%s)", step, response.ID, r.Error.Data.Details, want, r.Response)
-	}
+	return string(response.ID)
 }
 
 // c4Observed reads the request's commit refusal reason and intent method and
