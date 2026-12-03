@@ -31,7 +31,8 @@ import (
 // exactly one of them from the fence trace of the request, never from the
 // hint: the intent method of the request's single commit refusal and the
 // admit or admit_refused of its response frame. The hint tells the layers
-// apart only for a deadline ("commit deadline; nothing was committed",
+// apart only for a deadline ("commit deadline; this publication was rolled
+// back; retry with the same idempotency key",
 // "publication fence deadline; retry" and "release deadline"); latched and
 // not-serving refusals carry the same code and hint in every layer.
 //
@@ -235,14 +236,13 @@ type c4Fault struct {
 
 var (
 	// c4DeadlineAtCommit pins the owner commit check's hint exactly: the hint
-	// is what tells the three deadline layers apart on the wire. Its "nothing
-	// was committed" is true for a step-up call, which publishes once, but an
-	// open fence finding (round-2 lifetime lens, minor 1, refusal.go:39) asks
-	// to drop the claim, which is false for requests that publish more than
-	// once. When the fence rewords commitRefusal's hint, this pin must follow
-	// it (see the v1-fenceadapt handoff).
+	// is what tells the three deadline layers apart on the wire. The fence's
+	// round 2 reworded it (owner refusal.go commitRefusalHint): the earlier
+	// "nothing was committed" was false for requests that publish more than
+	// once, and the hint now says only that this publication was rolled back
+	// and names the safe retry. The pin follows the fence's wording exactly.
 	c4DeadlineAtCommit = c4Fault{name: "deadline-at-commit", sentinel: "publication.ErrDeadline",
-		status: http.StatusOK, code: "busy", hint: "commit deadline; nothing was committed", layer: c4LayerCommitCheck, commit: "deadline", staged: true}
+		status: http.StatusOK, code: "busy", hint: "commit deadline; this publication was rolled back; retry with the same idempotency key", layer: c4LayerCommitCheck, commit: "deadline", staged: true}
 	c4DeadlineThroughRelease = c4Fault{name: "deadline-through-release", sentinel: "publication.ErrDeadline",
 		status: http.StatusServiceUnavailable, code: "busy", hint: "release deadline", layer: c4LayerRelease, commit: "deadline", release: "deadline"}
 	c4Latched = c4Fault{name: "latched", sentinel: "publication.ErrLatched",

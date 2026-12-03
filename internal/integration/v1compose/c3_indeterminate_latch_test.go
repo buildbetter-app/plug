@@ -3,6 +3,7 @@ package v1compose_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -226,8 +227,13 @@ func TestC3IndeterminateLatch(t *testing.T) {
 
 		// Trace: exactly the request's dispatch, its commit check, the
 		// exclusive acquisition, the protected commit's own indeterminate
-		// outcome (which latched admission before it yielded the fence), and
-		// the owner's indeterminate_latched; nothing else in the window.
+		// outcome (which latched admission before it yielded the fence), the
+		// owner's indeterminate_latched, and the owner's own resolution of
+		// that latch, which the owner runs before it answers (release ->
+		// resolveIndeterminate): unresolved, because admission was already
+		// latched by another cause (the protected commit's Indeterminate),
+		// which is left to its own recovery. Nothing else is in the window:
+		// no drain reopened admission (no latch_recovered).
 		request, events := h.requestEvents(mark, "auth.stepUp.begin")
 		order := kinds(events)
 		want := []sourceKind{
@@ -236,6 +242,7 @@ func TestC3IndeterminateLatch(t *testing.T) {
 			{publication.SourceFence, publication.EventCommitBegin},
 			{publication.SourceFence, publication.EventIndeterminate},
 			{owner.SourceOwner, owner.EventIndeterminateLatched},
+			{owner.SourceOwner, owner.EventIndeterminateResolved},
 		}
 		if got := sourceKinds(events); !reflect.DeepEqual(got, want) {
 			t.Fatalf("lost-reply: request events %v, want %v", got, want)
@@ -243,7 +250,7 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		if window := h.record.Since(mark); len(window) != len(events) {
 			t.Fatalf("lost-reply: %d events in the window, %d of them the request's: %+v", len(window), len(events), window)
 		}
-		dispatch, checked, acquired, indeterminate, latchedEvent := events[0], events[1], events[2], events[3], events[4]
+		dispatch, checked, acquired, indeterminate, latchedEvent, resolvedEvent := events[0], events[1], events[2], events[3], events[4], events[5]
 		if dispatch.Route != owner.RouteRPC || dispatch.Method != "auth.stepUp.begin" || !onlyKey(dispatch.Keys, aliceKey) || dispatch.Connection == "" {
 			t.Fatalf("lost-reply: dispatch %+v", dispatch)
 		}
@@ -260,6 +267,18 @@ func TestC3IndeterminateLatch(t *testing.T) {
 		if latchedEvent.Route != owner.RouteRPC || latchedEvent.Connection != dispatch.Connection || latchedEvent.Stream != request ||
 			latchedEvent.Method != "auth.stepUp.begin" || latchedEvent.Detail != "" || len(latchedEvent.Keys) != 0 {
 			t.Fatalf("lost-reply: owner indeterminate_latched %+v", latchedEvent)
+		}
+		// The owner's release latch is the second advance (epochLatched); the
+		// protected commit's Indeterminate raised the first, so the owner's
+		// resolution names that epoch and leaves the latch in place.
+		wantDetail := fmt.Sprintf("not drained: admission was already latched by another cause before latch epoch %d, left to its own recovery", epochLatched)
+		if resolvedEvent.Route != owner.RouteRPC || resolvedEvent.Connection != dispatch.Connection || resolvedEvent.Stream != request ||
+			resolvedEvent.Method != "auth.stepUp.begin" || resolvedEvent.Error != owner.OrdinaryUnresolved || resolvedEvent.Detail != wantDetail ||
+			len(resolvedEvent.Keys) != 0 {
+			t.Fatalf("lost-reply: owner indeterminate_resolved %+v, want %q with detail %q", resolvedEvent, owner.OrdinaryUnresolved, wantDetail)
+		}
+		if after := h.app.Fence().Status(); !after.Latched || h.app.Fence().LatchEpoch() != epochLatched {
+			t.Fatalf("lost-reply: after the owner's resolution: status %+v, latch epoch %d; want admission still latched at epoch %d", after, h.app.Fence().LatchEpoch(), epochLatched)
 		}
 		h.ev.readback("lost-reply", "fence decisions of the lost-reply request", map[string]any{"request": request, "order": order, "events": events, "fenceStatus": status, "latchEpoch": map[string]uint64{"before": epochBefore, "after": epochLatched}})
 
