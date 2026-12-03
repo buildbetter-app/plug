@@ -38,10 +38,11 @@ const typedMixedHint = "mixed typed and ordinary creates are unsupported"
 
 // typedCreateDenied and typedTransitionDenied are the only refusals a typed
 // route returns once it depends on stored state or authority facts and until
-// the explicit permit decision admits the caller. A missing permit, a stored
-// node that is not an owned node, an inactive or unregistered project and an
-// unreadable stored image all refuse with exactly this hint, so a caller
-// without the permit learns nothing about the node, its type or the project
+// the explicit permit decision admits the caller. A missing permit, any other
+// non-Allow decision (a failed caveat included), a stored node that is not an
+// owned node, an inactive or unregistered project and an unreadable stored
+// image all refuse with exactly this hint, so a caller without the permit,
+// caveated or not, learns nothing about the node, its type or the project
 // registry (the stock CP7 and hierarchy routes are equally uniform). Distinct
 // hints remain only for refusals that depend on the request alone, and for
 // stored-state refusals of a caller the permit already admitted.
@@ -454,7 +455,11 @@ func validateTypedTransitionImages(row driver.Record, change port.Change, target
 }
 
 // checkTyped evaluates typed requests on the typed chain. Any decision other
-// than Allow refuses the whole proposal.
+// than Allow refuses the whole proposal with the route's uniform denial. The
+// decision's reasons are never the hint: the chain runs only after the stored
+// state checks passed, so a reason such as a failed caveat
+// (invalid_context_or_caveat) would tell a caveated caller which nodes are
+// owned nodes in active projects and which project names are active.
 func (c *Checker) checkTyped(ctx context.Context, s *slice, requests []authz.CheckRequest, denied string) error {
 	decisions, err := c.typedChain().Check(ctx, s, requests)
 	if err != nil {
@@ -464,13 +469,9 @@ func (c *Checker) checkTyped(ctx context.Context, s *slice, requests []authz.Che
 		return typedUnavailable()
 	}
 	for _, decision := range decisions {
-		if decision.Effect == authz.Allow {
-			continue
+		if decision.Effect != authz.Allow {
+			return forbidden(denied)
 		}
-		if len(decision.Reasons) != 0 {
-			return forbidden(strings.Join(decision.Reasons, ","))
-		}
-		return forbidden(denied)
 	}
 	return nil
 }

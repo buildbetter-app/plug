@@ -272,8 +272,10 @@ type hostOptions struct {
 }
 
 // Host profiles (owner decision 2026-12-02). Profile I is the V1 host
-// without the User-close lifecycle policy: the V1 cells and Q4, Q5 (claim
-// and null) and Q6 qualify there. Profile L is the same composition plus that
+// without the User-close lifecycle policy: the V1 cells and Q4 and Q5 (claim
+// and null) qualify there; Q6 runs there only as the ungrouped countOnly
+// total plus the unmarked groupByType refusal, and its grouped count is
+// NOT_RUN (O6-fixed-reads/I). Profile L is the same composition plus that
 // policy: O2's close alias runs there, and O6's Q5 is recorded literally on
 // it. Every evidence line names the profile.
 //
