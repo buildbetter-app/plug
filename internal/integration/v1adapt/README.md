@@ -96,9 +96,10 @@ wrapper. Composition, the owner term start, provisioning, the whole AD3
 flow (steps named `ad4-flow-*`) and the controls all run under it. The
 cell first checks the wrapper's method sets on this engine (a surface
 prerequisite; a failure stops the cell). Every AD3 expectation must hold.
-Then four controls run through the composer's own Fence adapter, each with
-its own request identity and the owner's commit check as the outer
-pre-COMMIT callback:
+Then four controls run through the composer's Fence adapter
+(`v1attestcompose.NewFence` over the owner's fence, as `Composer.Ports`
+builds it for the writer), each with its own request identity and the
+owner's commit check as the outer pre-COMMIT callback:
 
 - baseline: a protected write without a store call commits, so the
   refusals below come from the wrapper, not from the key, payload or gate;

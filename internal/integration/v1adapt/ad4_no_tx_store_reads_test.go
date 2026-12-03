@@ -29,10 +29,12 @@ import (
 //     transaction's methods (except the offline restore and history ones)
 //     and exports exactly the real store's methods;
 //   - every AD3 expectation holds on this host;
-//   - positive controls, through the composer's own Fence adapter and the
-//     owner's commit check: a baseline protected write commits; a store
-//     read after Lock/Head (phase head), inside the pre-COMMIT callback
-//     (phase commit) and after Lock (phase lock) are each refused once;
+//   - positive controls, through the composer's Fence adapter
+//     (v1attestcompose.NewFence over the owner's fence, as Composer.Ports
+//     builds it for the writer) and the owner's commit check: a baseline
+//     protected write commits; a store read after Lock/Head (phase head),
+//     inside the pre-COMMIT callback (phase commit) and after Lock (phase
+//     lock) are each refused once;
 //   - the violation list is exactly the three controls; the approval's
 //     no-op commit, the ci_pass commit and the deploy commit stage exactly
 //     their attestation keys, each attributed to its owner request, with
@@ -222,7 +224,8 @@ func gateKeys(f *fixture, g guarded) (string, string) {
 	return instanceKey, subjectKey
 }
 
-// adapterGate turns the composer's Fence adapter into a
+// adapterGate turns the composer's Fence adapter (v1attestcompose.NewFence
+// over the owner's fence, as Composer.Ports builds it) into a
 // principal.CommitGate for the controls: Begin with the control method, the
 // ticket's Acquire as the commit's pre-COMMIT callback, and the three-way
 // outcome map (nil Committed, driver.Indeterminate Indeterminate, anything
