@@ -120,8 +120,10 @@ func New(ctx context.Context, config Config) (*Composer, error) {
 	if !unmarked {
 		return nil, ErrMarkedAuthority
 	}
+	// The consumer resolves the sealed policy through the same Policies
+	// adapter the writer's ports use, so both judge a decision under one policy.
 	consumer, err := gateattest.NewDecisionConsumer(gateattest.ConsumerPorts{
-		Storage: storage, Instances: instances, Principals: principals, Clock: config.Clock,
+		Storage: storage, Instances: instances, Principals: principals, Policies: policies, Clock: config.Clock,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("v1attestcompose: %w", err)

@@ -1,0 +1,55 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+# Cells of the V1 attestation adapters (brief 70, ledger issue 0000000011)
+# on disposable SQLite and PostgreSQL: AD1-policy-digest and AD2-authority
+# on the stock Profile I host, AD3-obligation and AD4-no-tx-store-reads on
+# the V1 full host (v1compose.New profile I with the gate.attest
+# composition), all on loopback HTTP. TestMain starts one labelled
+# PostgreSQL container (PLUG_TEST_CONTAINER_LABEL, injected by the
+# local-bazel wrapper) and removes it by its exact name.
+go_test(
+    name = "v1adapt_test",
+    size = "enormous",
+    srcs = glob(["*_test.go"]),
+    args = ["-test.v"],
+    tags = [
+        "exclusive",
+        "local",
+        "requires-network",
+    ],
+    deps = [
+        "//internal/api/wire",
+        "//internal/core/authorityfloor",
+        "//internal/core/authz",
+        "//internal/core/gateattest",
+        "//internal/core/gatestate",
+        "//internal/core/model",
+        "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
+        "//internal/core/pipeline",
+        "//internal/core/presence",
+        "//internal/core/principal",
+        "//internal/core/publication",
+        "//internal/core/service",
+        "//internal/integration/v1presence/virtualauthn",
+        "//internal/plugins/authnapikey",
+        "//internal/plugins/authzfixed",
+        "//internal/plugins/authzpermits",
+        "//internal/server/authzrpc",
+        "//internal/server/owner",
+        "//internal/server/principalauthn",
+        "//internal/server/transport/httpjson",
+        "//internal/server/v1attestcompose",
+        "//internal/server/v1compose",
+        "//internal/storage/conformance",
+        "//internal/storage/driver",
+        "//internal/storage/postgres",
+        "//internal/storage/sqlite",
+    ],
+)
+
+filegroup(
+    name = "lexicon_files",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)

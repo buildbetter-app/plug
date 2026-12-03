@@ -178,6 +178,13 @@ func (a approval) attestParams(challengeID string) json.RawMessage {
 		`"humanPresence":{"mode":"verified_operation","challengeId":"` + challengeID + `"},"_meta":{"idempotencyKey":"` + a.key + `"}}`)
 }
 
+// attestParamsWithDeadlineMs are attestParams with a _meta.deadlineMs
+// member, which the begin call never binds.
+func (a approval) attestParamsWithDeadlineMs(challengeID, deadline string) json.RawMessage {
+	return json.RawMessage(`{"ref":{"id":"review-gate-1"},"epoch":1,"statement":"approve",` +
+		`"humanPresence":{"mode":"verified_operation","challengeId":"` + challengeID + `"},"_meta":{"idempotencyKey":"` + a.key + `","deadlineMs":` + deadline + `}}`)
+}
+
 // begin issues a challenge for the approval exactly as auth.stepUp.begin
 // does: the caller resolved by stepup.CallerFor from the admitted identity,
 // and a gate binding equal to the attest request's.
@@ -383,14 +390,61 @@ func TestBindingForMapsEveryField(t *testing.T) {
 	if other, err := bindingFor(meta, changed); err != nil || other.ParamsDigest == golden.ParamsDigest {
 		t.Fatalf("a changed member kept the params digest: %v", err)
 	}
-	// A number a double cannot hold exactly cannot be digested; the writer
-	// has parsed the params, so this is an internal error.
-	inexact := want
-	inexact.Params = json.RawMessage(`{"ref":{"id":"0000000002"},"epoch":9007199254740993,"statement":"approve"}`)
-	if _, err := bindingFor(meta, inexact); err == nil {
-		t.Fatal("params with an inexact number were digested")
-	} else if _, _, isRefusal := presence.RefusalOf(err); isRefusal {
-		t.Fatal("an undigestable request became a presence refusal")
+	// _meta.deadlineMs may hold an integer a double cannot hold exactly
+	// (2^53+1, MaxInt64): the catalog, the dispatcher and the writer accept
+	// it, and the binding never covers _meta, so the request binds exactly
+	// like the same request without the deadline.
+	for _, deadline := range largeDeadlines {
+		late := want
+		late.Params = attestParamsWithDeadline("handle-1", "key-1", deadline)
+		if other, err := bindingFor(meta, late); err != nil || !reflect.DeepEqual(other, golden) {
+			t.Fatalf("deadlineMs %s: binding %+v %v, want the golden binding", deadline, other, err)
+		}
+	}
+	// A bound member that spells zero as 0e<exponent beyond int64> passes
+	// the writer's branch-zero checks but cannot be digested: a typed
+	// invalid_params refusal, as presence.Service.Begin gives, never an
+	// internal error.
+	for name, params := range map[string]string{
+		"ref.branch":          `{"ref":{"id":"0000000002","branch":0e99999999999999999999},"epoch":1,"statement":"approve","_meta":{"idempotencyKey":"key-1"}}`,
+		"expect[].ref.branch": `{"ref":{"id":"0000000002"},"epoch":1,"statement":"approve","expect":[{"ref":{"id":"0000000002","branch":0e99999999999999999999},"revision":5}],"_meta":{"idempotencyKey":"key-1"}}`,
+	} {
+		undigestable := want
+		undigestable.Params = json.RawMessage(params)
+		_, err := bindingFor(meta, undigestable)
+		requireInvalidParams(t, name, err)
+	}
+	notObject := want
+	notObject.Params = json.RawMessage(`["ref"]`)
+	_, err = bindingFor(meta, notObject)
+	requireInvalidParams(t, "params that are not an object", err)
+}
+
+// largeDeadlines are _meta.deadlineMs values a double cannot hold exactly:
+// 2^53+1 and MaxInt64.
+var largeDeadlines = []string{"9007199254740993", "9223372036854775807"}
+
+// attestParamsWithDeadline is the golden approval request with a
+// _meta.deadlineMs member.
+func attestParamsWithDeadline(challengeID, key, deadline string) json.RawMessage {
+	return json.RawMessage(`{"statement":"approve","ref":{"id":"0000000002"},"epoch":1,` +
+		`"humanPresence":{"mode":"verified_operation","challengeId":"` + challengeID + `"},` +
+		`"_meta":{"idempotencyKey":"` + key + `","deadlineMs":` + deadline + `}}`)
+}
+
+// requireInvalidParams requires the attestation track's typed, not
+// retryable invalid_params refusal with the adapter's safe hint, and no
+// presence refusal.
+func requireInvalidParams(t *testing.T, name string, err error) {
+	t.Helper()
+	refusal, typed := gateattest.RefusalOf(err)
+	var failure *model.Error
+	if !typed || refusal.Code != gateattest.CodeInvalidParams || refusal.Hint != unboundParamsHint ||
+		!errors.As(err, &failure) || !failure.NotRetryable {
+		t.Fatalf("%s: %v (typed %t, %+v), want a not retryable invalid_params with the safe hint", name, err, typed, refusal)
+	}
+	if _, _, isPresence := presence.RefusalOf(err); isPresence {
+		t.Fatalf("%s: an undigestable request became a presence refusal", name)
 	}
 }
 
@@ -616,6 +670,59 @@ func TestPresenceOnBothEngines(t *testing.T) {
 			// Single use: the consumed challenge is refused.
 			_, _, err = p.consumeThrough(adapter, begun.ChallengeID, want, p.clock.Now())
 			refusedAs(t, err, presence.ClassReplayed, "challenge_consumed")
+		})
+
+		t.Run("a_large_deadline_plans_and_consumes", func(t *testing.T) {
+			// The begin call binds the operation params without _meta; the
+			// attest request carries _meta.deadlineMs values a double cannot
+			// hold exactly. Each plans and consumes its own confirmed
+			// challenge, with the binding digest begin stored.
+			for _, deadline := range largeDeadlines {
+				a := newApproval("deadline-" + deadline)
+				begun := p.begin(ctx, by, a)
+				p.complete(ctx, by, begun)
+				want := request(a, begun.ChallengeID, approver)
+				want.Params = a.attestParamsWithDeadlineMs(begun.ChallengeID, deadline)
+				receipt, tx, err := p.consumeThrough(adapter, begun.ChallengeID, want, p.clock.Now())
+				if err != nil {
+					t.Fatalf("deadlineMs %s: %v", deadline, err)
+				}
+				if receipt.BindingDigest != begun.BindingDigest || receipt.Validate() != nil || tx == nil || len(tx.guards) == 0 {
+					t.Fatalf("deadlineMs %s: receipt %+v, want the begin binding digest %s and the planned guards", deadline, receipt, begun.BindingDigest)
+				}
+				if consumed, _ := p.challenge(begun.ChallengeID); consumed.State != presence.StateConsumed {
+					t.Fatalf("deadlineMs %s: the challenge is %s, want consumed", deadline, consumed.State)
+				}
+			}
+			if got := p.store.recorded(); len(got) != 0 {
+				t.Fatalf("store-level calls inside the transactions: %v", got)
+			}
+		})
+
+		t.Run("an_undigestable_bound_member_is_invalid_params", func(t *testing.T) {
+			// ref.branch spelled 0e99999999999999999999 is branch zero to the
+			// writer but cannot be digested: Plan refuses invalid_params
+			// before the seam is asked, and the confirmed challenge stays
+			// confirmed.
+			counted := &countingSeam{Seam: p.service}
+			plain, err := NewPresence(p.store, counted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := newApproval("branch-0e")
+			begun := p.begin(ctx, by, a)
+			p.complete(ctx, by, begun)
+			_, before := p.challenge(begun.ChallengeID)
+			want := request(a, begun.ChallengeID, approver)
+			want.Params = json.RawMessage(strings.Replace(string(want.Params), `"ref":{"id":"review-gate-1"}`, `"ref":{"id":"review-gate-1","branch":0e99999999999999999999}`, 1))
+			_, err = plain.Plan(p.ctx, begun.ChallengeID, want)
+			requireInvalidParams(t, "ref.branch 0e99999999999999999999", err)
+			if plans, consumes := counted.counts(); plans != 0 || consumes != 0 {
+				t.Fatalf("the seam saw %d plans and %d consumptions, want none", plans, consumes)
+			}
+			if challenge, generation := p.challenge(begun.ChallengeID); challenge.State != presence.StateConfirmed || generation != before {
+				t.Fatalf("the refused plan changed the challenge: %s at generation %d", challenge.State, generation)
+			}
 		})
 
 		t.Run("the_receipt_instant_is_the_seam_clock", func(t *testing.T) {

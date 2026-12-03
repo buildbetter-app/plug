@@ -39,7 +39,10 @@ var _ decisionConsumer = (*gateattest.DecisionConsumer)(nil)
 // sealed instance, the decision and the consumption key, check that the
 // decision matches the action (gate, epoch, subject, action, policy and its
 // digest, workload commitment), that it is a success, that it was not
-// consumed, and that every positive contributor it counted is still live.
+// consumed, and that the sealed policy still holds over the contributors
+// still live. A lapsed contributor refuses the plan only when the policy no
+// longer holds without it (owner finding P-2); the consumer re-evaluates the
+// sealed policy, resolved through the same Policies adapter as the writer.
 // The plan's lock requests are returned to the pipeline, which joins them
 // to its single lock set. Any refusal is returned unchanged
 // (precondition_failed, details.reason obligation_unsatisfied, with a
