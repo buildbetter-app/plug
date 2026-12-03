@@ -24,7 +24,7 @@ import (
 
 func newConsumer(t *testing.T, f *writerFixture) *DecisionConsumer {
 	t.Helper()
-	c, err := NewDecisionConsumer(ConsumerPorts{Storage: f.storage, Instances: f.instances, Principals: f.principals, Clock: f.clock.Now})
+	c, err := NewDecisionConsumer(ConsumerPorts{Storage: f.storage, Instances: f.instances, Principals: f.principals, Policies: f.policies, Clock: f.clock.Now})
 	if err != nil {
 		t.Fatal(err)
 	}

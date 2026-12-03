@@ -1,5 +1,6 @@
 internal/core/gateattest/BUILD.bazel
 internal/core/gateattest/consume.go
+internal/core/gateattest/consume_reevaluate_test.go
 internal/core/gateattest/consume_test.go
 internal/core/gateattest/deploy.go
 internal/core/gateattest/doc.go

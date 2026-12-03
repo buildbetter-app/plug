@@ -37,9 +37,10 @@ func deployUse(t testing.TB, subjectID string) gateattest.DecisionUse {
 }
 
 // newDiagnosticConsumer composes the production DecisionConsumer over the
-// host's live store: the production checkpoint storage and the same
-// labelled test adapters the gate.attest extension uses for sealed
-// instances (ordinary-track layout), the principal registry and the clock.
+// host's live store: the production checkpoint storage and policy registry
+// (the same StaticPolicies the gate.attest extension's writer uses) and the
+// same labelled test adapters the extension uses for sealed instances
+// (ordinary-track layout), the principal registry and the clock.
 func (h *host) newDiagnosticConsumer(t testing.TB, fx *attestFixture) *gateattest.DecisionConsumer {
 	t.Helper()
 	checkpoints, ok := h.store.(driver.CheckpointStore)
@@ -49,7 +50,8 @@ func (h *host) newDiagnosticConsumer(t testing.TB, fx *attestFixture) *gateattes
 	storage, err := gateattest.NewCheckpointStorage(h.store)
 	check(t, err)
 	consumer, err := gateattest.NewDecisionConsumer(gateattest.ConsumerPorts{
-		Storage: storage, Instances: &fixtureInstances{store: checkpoints}, Principals: &fixturePrincipals{store: checkpoints}, Clock: fx.clock.Now,
+		Storage: storage, Instances: &fixtureInstances{store: checkpoints}, Principals: &fixturePrincipals{store: checkpoints},
+		Policies: gateattest.DeployReviewPolicies(), Clock: fx.clock.Now,
 	})
 	check(t, err)
 	return consumer
