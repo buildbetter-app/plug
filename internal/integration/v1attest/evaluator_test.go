@@ -311,10 +311,17 @@ func (h *host) grantPermit(t testing.TB, step string, fx *attestFixture, tuple p
 
 // registerPrincipalAt is a labelled fixture write of one more principal
 // registry record, registered at installation at, by compare-and-set from
-// absence, with its explicit permit tuples.
+// absence, with its explicit permit tuples. Its credential ends in 12 hours.
 func (h *host) registerPrincipalAt(t testing.TB, step string, fx *attestFixture, spec principalSpec, at string) {
 	t.Helper()
-	r := spec.record(fx.clock.Now().Add(12 * time.Hour))
+	h.registerPrincipalUntil(t, step, fx, spec, at, fx.clock.Now().Add(12*time.Hour))
+}
+
+// registerPrincipalUntil is registerPrincipalAt with an explicit credential
+// expiry.
+func (h *host) registerPrincipalUntil(t testing.TB, step string, fx *attestFixture, spec principalSpec, at string, expires time.Time) {
+	t.Helper()
+	r := spec.record(expires)
 	r.Installation = at
 	payload, err := encodePrincipal(r)
 	check(t, err)
@@ -337,6 +344,7 @@ func (h *host) registerPrincipalAt(t testing.TB, step string, fx *attestFixture,
 	h.rec.fixture(t, h.cell, step, "test adapter principal registry: one principal registered by compare-and-set, with its explicit permit tuples", object{
 		"actor": actorKeyOf(spec.actor), "key": key, "generation": published[key].Generation, "installation": at,
 		"issuer": r.Issuer, "principal_type": r.PrincipalType, "fields": r.Fields, "statements": spec.statements,
+		"expires_at": r.ExpiresAt,
 	})
 }
 
